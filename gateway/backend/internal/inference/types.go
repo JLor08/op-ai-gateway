@@ -196,8 +196,10 @@ const APIFlavorAnthropicMessages = "anthropic_messages"
 
 // OutputSchema asks a provider client for structured output: the model must
 // answer with JSON that matches Schema. Name labels the schema for the
-// upstream, Strict asks for strict schema adherence. Only the OpenAI
-// subscription Responses client renders it (text.format json_schema); every
+// upstream, Strict asks for strict schema adherence. Three clients
+// render it: the OpenAI subscription Responses client (text.format
+// json_schema), the OpenAI-compatible buffered client (response_format
+// json_schema) and the Ollama buffered client (top-level format); every
 // other provider client ignores it. Set only by the decision emulator
 // (compat.BuildDecisionEmulation, #380).
 type OutputSchema struct {

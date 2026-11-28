@@ -40,6 +40,9 @@ func (c *OllamaClient) Complete(ctx context.Context, target routing.Target, req 
 		"messages": ollamaMessages(req.Messages),
 	}
 	ollamaOptions(reqBody, req)
+	if req.OutputSchema != nil {
+		reqBody["format"] = req.OutputSchema.Schema
+	}
 	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return Response{}, fmt.Errorf("%w: encode request", ErrInvalidResponse)
