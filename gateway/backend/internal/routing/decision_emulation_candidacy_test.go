@@ -280,3 +280,39 @@ func TestMappingServesDecisionEndpointEmulate(t *testing.T) {
 		}
 	}
 }
+
+// specErrStore is fixedCapsStore whose runtime-spec read fails.
+type specErrStore struct {
+	fixedCapsStore
+}
+
+var errSpecRead = errors.New("spec read failed")
+
+func (specErrStore) RuntimeSpecByMapping(context.Context, string) (RuntimeSpec, bool, error) {
+	return RuntimeSpec{}, false, errSpecRead
+}
+
+func (s specErrStore) MappingCapabilities(_ context.Context, mappingID string) ([]CapabilityRow, error) {
+	return s.caps[mappingID], nil
+}
+
+// A server_agent candidate of a decision request whose runtime spec cannot be
+// read fails closed: filterCapable returns the error (as for a capability-read
+// error), and the session pin's affinity verdict is not satisfied, for an
+// opted-in token as for any other, verdicts on file or not.
+func TestEmulateServerAgentSpecReadErrorFailsClosed(t *testing.T) {
+	rows := []CapabilityRow{{Capability: CapabilityDecision, Verdict: CapabilityYes}}
+	store := specErrStore{fixedCapsStore{caps: map[string][]CapabilityRow{"agent": rows}}}
+	r := NewResolver(store, time.Now, nil)
+	app := Application{ID: "app_agent", Type: ProviderServerAgent, DecisionsMode: EndpointModeEmulate, SystemOneMode: EndpointModeEmulate}
+	cand := MappingCandidate{Server: AIServer{ID: "srv_agent"}, Application: app, Mapping: ModelMapping{ID: "agent"}}
+	for _, flavor := range decisionFlavors {
+		got, err := r.filterCapable(context.Background(), []MappingCandidate{cand}, []string{CapabilityAnyDecision}, flavor, true)
+		if !errors.Is(err, errSpecRead) || got != nil {
+			t.Fatalf("%s: filterCapable = (%v, %v), want the spec-read error and no candidate", flavor, got, err)
+		}
+		if _, satisfied := r.affinityCapabilityVerdict(context.Background(), "agent", app, []string{CapabilityAnyDecision}, flavor, true); satisfied {
+			t.Fatalf("%s: affinity verdict satisfied, want not satisfied on a spec-read error", flavor)
+		}
+	}
+}

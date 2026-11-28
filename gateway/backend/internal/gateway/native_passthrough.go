@@ -284,10 +284,13 @@ func upstreamPath(target routing.Target, apiFlavor string, endpoint sessionEndpo
 	// target (ADR-100). Translate calls the upstream's OpenAI /v1/decisions, any
 	// other route its own /v1/systemone; none of the provider fallbacks below
 	// applies (they would answer {prefix}/chat/completions).
-	// An emulated decision request (#380) is one buffered Responses call to the
-	// ChatGPT backend, whichever decision endpoint it arrived on.
+	// An emulated decision request (#380) is one buffered chat call, whichever
+	// decision endpoint it arrived on: the path is the one the provider client's
+	// chat call posts to (chatProviderPath: /responses on the ChatGPT backend,
+	// /api/chat on Ollama, {prefix}/chat/completions on an OpenAI-compatible
+	// server), never a decision path.
 	if target.DecisionEmulated && (apiFlavor == apiFlavorSystemOne || apiFlavor == apiFlavorOpenAIDecisions) {
-		return "/responses"
+		return chatProviderPath(target)
 	}
 	if apiFlavor == apiFlavorSystemOne {
 		if target.SystemOneMode == routing.EndpointModeTranslate {
@@ -310,6 +313,13 @@ func upstreamPath(target routing.Target, apiFlavor string, endpoint sessionEndpo
 	if p, mode := endpointModeFor(target, apiFlavor); mode == routing.EndpointModePassthrough {
 		return p
 	}
+	return chatProviderPath(target)
+}
+
+// chatProviderPath is the path the target's provider client posts a translated
+// (buffered or streamed) chat call to: upstreamPath's fallback for the text
+// flavors and the emulated decision route's path.
+func chatProviderPath(target routing.Target) string {
 	switch target.Provider {
 	case routing.ProviderOllama:
 		return "/api/chat"

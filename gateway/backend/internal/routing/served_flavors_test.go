@@ -661,3 +661,34 @@ func TestMappingServesDecisionEndpointJudgesEachEndpointByItsOwnMode(t *testing.
 func servesWithoutEmulation(app Application, eff EffectiveSpecFields, flavor string) bool {
 	return MappingServesAPIFlavor(app, eff, flavor, false)
 }
+
+// The cases MappingServesDecisionEndpoint narrowed when it began judging both
+// endpoints by the route function for the effective kind (#380 part 2): a stale
+// decisions passthrough on a kind without /v1/decisions is no longer listed, and
+// neither is a server_agent spec of such a kind with systemone translate.
+func TestMappingServesDecisionEndpointNarrowedCases(t *testing.T) {
+	agent := Application{Type: ProviderServerAgent, APIFlavors: []string{APIFlavorOpenAI, APIFlavorDecisions}, SystemOneMode: EndpointModeAuto, DecisionsMode: EndpointModeAuto}
+	for _, tc := range []struct {
+		name          string
+		app           Application
+		spec          RuntimeSpec
+		hasSpec       bool
+		requestFlavor string
+		want          bool
+	}{
+		{"llama_cpp decisions passthrough", Application{Type: ProviderLlamaCPP, APIFlavors: []string{APIFlavorDecisions}, DecisionsMode: EndpointModePassthrough, SystemOneMode: EndpointModeAuto}, RuntimeSpec{}, false, APIFlavorOpenAIDecisions, false},
+		{"vllm_sr decisions passthrough", Application{Type: ProviderVllmSR, APIFlavors: []string{APIFlavorDecisions}, DecisionsMode: EndpointModePassthrough, SystemOneMode: EndpointModeAuto}, RuntimeSpec{}, false, APIFlavorOpenAIDecisions, false},
+		{"vllm decisions passthrough", Application{Type: ProviderVLLM, APIFlavors: []string{APIFlavorDecisions}, DecisionsMode: EndpointModePassthrough, SystemOneMode: EndpointModeAuto}, RuntimeSpec{}, false, APIFlavorOpenAIDecisions, true},
+		{"server_agent llama_cpp spec systemone translate", agent, RuntimeSpec{Type: string(RuntimeSpecTypeLlamaCpp), APIFlavors: []string{APIFlavorDecisions}, SystemOneMode: EndpointModeTranslate, DecisionsMode: EndpointModeAuto}, true, APIFlavorDecisions, false},
+		{"server_agent vllm spec systemone translate", agent, RuntimeSpec{Type: string(RuntimeSpecTypeVLLM), APIFlavors: []string{APIFlavorDecisions}, SystemOneMode: EndpointModeTranslate, DecisionsMode: EndpointModeAuto}, true, APIFlavorDecisions, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eff := EffectiveFields(tc.app, tc.spec, tc.hasSpec)
+			for _, allowed := range []bool{false, true} {
+				if got := MappingServesDecisionEndpoint(tc.app, eff, tc.requestFlavor, allowed); got != tc.want {
+					t.Fatalf("served (emulationAllowed %v) = %v, want %v", allowed, got, tc.want)
+				}
+			}
+		})
+	}
+}

@@ -15,9 +15,13 @@ import (
 )
 
 // The emulated decision route (#380): a decision request the resolver sent to an
-// opted-in OpenAI subscription account (Target.DecisionEmulated) is answered by
-// its chat model. The OpenAI Decisions body becomes one buffered Responses call
-// with a strict JSON schema (compat.BuildDecisionEmulation), the model's JSON
+// opted-in OpenAI subscription account (Target.DecisionEmulated), or one whose
+// self-hosted target's stored mode for the endpoint is emulate
+// (settleSelfHostedEmulation), is answered by its chat model. The OpenAI
+// Decisions body becomes one buffered chat call with a strict JSON schema
+// (compat.BuildDecisionEmulation): the subscription's Responses call, the
+// OpenAI-compatible client's chat completion with response_format, Ollama's
+// /api/chat with format. The model's JSON
 // text becomes the OpenAI Decisions answer (compat.ParseDecisionEmulation), and
 // a /v1/systemone request is translated to OpenAI Decisions before and back
 // after. Every answer written once the route settled carries
@@ -52,9 +56,9 @@ func (s *Server) relaySystemOneEmulation(w http.ResponseWriter, r *http.Request,
 //
 //   - A body the emulator cannot express is its 400 with no provider call.
 //   - The call is the provider client's buffered Complete, with the
-//     subscription auth context and the capture sink a chat call gets
-//     (completeCaptureContext) and the target's timeout (the Responses client
-//     applies it).
+//     upstream auth context and the capture sink a chat call gets
+//     (completeCaptureContext) and the target's timeout (the client applies
+//     it). Only a subscription target keeps the emulator's reasoning effort.
 //   - A provider error is answered with the chat path's status
 //     (completionHTTPStatus) and code (completionErrorCode); the generic
 //     provider.unavailable becomes the endpoint's upstream_error. The row keeps
@@ -76,6 +80,12 @@ func (s *Server) relayDecisionEmulation(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	emuReq.APIFlavor = c.req.APIFlavor
+	// The emulator's low reasoning effort is meant for the OpenAI subscription's
+	// Responses call only; a self-hosted chat template or server may reject or
+	// misread reasoning_effort, so every other target gets none.
+	if !target.Subscription {
+		emuReq.ReasoningEffort = ""
+	}
 
 	id := nextRequestID()
 	capturing := s.capturingEnabled(c.token)
@@ -95,7 +105,7 @@ func (s *Server) relayDecisionEmulation(w http.ResponseWriter, r *http.Request, 
 		answer, _, err = compat.TranslateOpenAIDecisionsResponse(answer, *systemOne, c.req.Model)
 	}
 	if err != nil {
-		slog.Warn("emulated decisions answer could not be read", "path", r.URL.Path, "model", c.req.Model, "account", target.VendorAccountID, "err", err)
+		slog.Warn("emulated decisions answer could not be read", append(emulationTargetLogAttrs(s, target), "path", r.URL.Path, "model", c.req.Model, "err", err)...)
 		code := decisionsFailCode(dialect)
 		body := writeJSONCaptured(w, http.StatusBadGateway, apierror.Body{Error: apierror.ErrorBody{
 			Code:    code,
@@ -114,6 +124,16 @@ func (s *Server) relayDecisionEmulation(w http.ResponseWriter, r *http.Request, 
 	_, writeErr := w.Write(answer)
 	status, errorCode := s.nativeTerminalStatus(r, http.StatusOK, c.req, s.serverName(target.ServerID), false, writeErr, c.start)
 	s.recordDecisionEmulation(r, ex, emulationOutcome{resp, http.StatusOK, status, errorCode, answer, w.Header()})
+}
+
+// emulationTargetLogAttrs names the target of an emulated call in a log line:
+// the serving vendor account for a subscription target, the server and the
+// mapping (route id) for a self-hosted one.
+func emulationTargetLogAttrs(s *Server, target routing.Target) []any {
+	if target.VendorAccountID != "" {
+		return []any{"account", target.VendorAccountID}
+	}
+	return []any{"server", s.serverName(target.ServerID), "route_id", target.RouteID}
 }
 
 // emulationExchange is what an emulated call's answer and row need beyond the
@@ -155,14 +175,14 @@ func (s *Server) failDecisionEmulationProvider(w http.ResponseWriter, r *http.Re
 		envelope.Error.Code = decisionsFailCode(dialect)
 		envelope.Error.Type = decisionsUpstreamErrorType
 	}
-	slog.Error("emulated decisions call failed", "path", r.URL.Path, "model", ex.c.req.Model, "account", ex.target.VendorAccountID, "code", rowCode, "err", err)
+	slog.Error("emulated decisions call failed", append(emulationTargetLogAttrs(s, ex.target), "path", r.URL.Path, "model", ex.c.req.Model, "code", rowCode, "err", err)...)
 	body := writeJSONCaptured(w, status, envelope)
 	s.recordDecisionEmulation(r, ex, emulationOutcome{provider.Response{}, status, "error", rowCode, body, w.Header()})
 }
 
 // recordDecisionEmulation records an emulated call's row: token-metered from the
-// Responses usage, on the serving account, provider_path /responses
-// (upstreamPath), the emulation mark from the target, and the capture of the
+// chat call's usage, on the serving account or mapping, provider_path the chat
+// path the client posted to (upstreamPath), the emulation mark from the target, and the capture of the
 // bytes the client got with the translated exchange the sink holds.
 func (s *Server) recordDecisionEmulation(r *http.Request, ex emulationExchange, o emulationOutcome) {
 	c := ex.c

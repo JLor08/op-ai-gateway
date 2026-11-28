@@ -175,10 +175,12 @@ func (s *Server) relayDecisions(w http.ResponseWriter, r *http.Request, token au
 // decisionsRoute settles the concrete route of a resolved OpenAI Decisions
 // request (ADR-098): settleDecisionRoute with the target's effective decisions
 // mode and routing.EffectiveDecisionsRoute. On success the returned target
-// carries the route (translate or passthrough) as its DecisionsMode, which is
-// what upstreamPath and the usage row's provider_path read. An emulated target
-// (Target.DecisionEmulated, #380) takes the emulate route as it is, without
-// reading verdicts: it has no mapping and no native decision endpoint.
+// carries the route (translate, passthrough or emulate) as its DecisionsMode,
+// which is what upstreamPath and the usage row's provider_path read. A vendor
+// emulated target (Target.DecisionEmulated, #380) takes the emulate route as it
+// is, without reading verdicts: it has no mapping and no native decision
+// endpoint. A self-hosted target whose stored mode settles to emulate is marked
+// DecisionEmulated here (settleSelfHostedEmulation).
 func (s *Server) decisionsRoute(w http.ResponseWriter, r *http.Request, c decisionsCall, target routing.Target) (routing.Target, bool) {
 	if target.DecisionEmulated {
 		target.DecisionsMode = routing.EndpointModeEmulate
@@ -189,6 +191,28 @@ func (s *Server) decisionsRoute(w http.ResponseWriter, r *http.Request, c decisi
 		return routing.Target{}, false
 	}
 	target.DecisionsMode = route
+	return s.settleSelfHostedEmulation(w, r, c, target, route)
+}
+
+// settleSelfHostedEmulation is the last step of both post-resolve route
+// functions (#380 part 2): a route that settled to emulate (a self-hosted
+// application or server_agent runtime spec whose stored mode for the endpoint
+// is emulate, on a routing.DecisionEmulationCapableKind) marks the target's copy
+// DecisionEmulated, so the handler takes the emulated relay instead of the
+// native one. The token's decisions_emulation opt-in is checked again here (the
+// candidate filter already required it): without it the request is answered
+// 404 routing.model_not_capable and recorded like the other post-resolve
+// refusals. Any other route returns the target unchanged.
+func (s *Server) settleSelfHostedEmulation(w http.ResponseWriter, r *http.Request, c decisionsCall, target routing.Target, route routing.EndpointMode) (routing.Target, bool) {
+	if route != routing.EndpointModeEmulate {
+		return target, true
+	}
+	if !c.token.DecisionsEmulation {
+		slog.Debug("decision request rejected: the route is emulate and the token has not opted in", "path", r.URL.Path, "model", c.req.Model, "route_id", target.RouteID)
+		s.recordDecisionsRoutingFailure(w, r, c, target, routing.ErrModelNotCapable)
+		return routing.Target{}, false
+	}
+	target.DecisionEmulated = true
 	return target, true
 }
 
@@ -203,7 +227,8 @@ type decisionRouteFunc func(kind string, mode routing.EndpointMode, decision, de
 // endpoint is answered 404 disabledCode, a route whose verdict is missing 404
 // routing.model_not_capable, a verdict read that fails as the routing error it
 // is; each refusal is answered and recorded here, and ok is false. Otherwise
-// it returns the concrete route (translate or passthrough).
+// it returns the concrete route (translate, passthrough, or emulate for a stored
+// emulate on a capable kind, which settleSelfHostedEmulation takes from there).
 func (s *Server) settleDecisionRoute(w http.ResponseWriter, r *http.Request, c decisionsCall, target routing.Target, mode routing.EndpointMode, effective decisionRouteFunc, disabledCode string) (routing.EndpointMode, bool) {
 	decision, decisionOpenAI, err := s.decisionVerdicts(r.Context(), target)
 	if err != nil {

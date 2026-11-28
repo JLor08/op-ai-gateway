@@ -332,9 +332,11 @@ type Target struct {
 	// withVendorDecisionEmulation: account DecisionEmulation and token
 	// DecisionsEmulation, row upstream gpt-6-luna). Both decision modes are then
 	// EndpointModeEmulate and the gateway takes the emulate route without reading
-	// verdicts. Only vendorAccountModelTarget sets it, and only for a decision
-	// request, so a chat request for the same row keeps its target unchanged;
-	// false on every other target.
+	// verdicts. In the resolver only vendorAccountModelTarget sets it, and only
+	// for a decision request, so a chat request for the same row keeps its
+	// target unchanged. The gateway also sets it on its own copy of a
+	// self-hosted target whose stored mode for the endpoint settled to emulate
+	// (#380 part 2); false on every other target.
 	DecisionEmulated bool
 	// OpenAIPathPrefix is the URL path segment OpenAICompatibleClient puts between
 	// Endpoint and the OpenAI-dialect resource ("/chat/completions", "/models"):

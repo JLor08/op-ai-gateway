@@ -297,10 +297,11 @@ func (s *Server) translateSystemOneRelay(w http.ResponseWriter, r *http.Request,
 // routing.EffectiveSystemOneRoute. A disabled endpoint (a server_agent
 // application or spec can disable it per model; an ordinary application is no
 // candidate then) is answered 404 systemone.endpoint_disabled. On success the
-// returned target carries the route (translate or passthrough) as its
+// returned target carries the route (translate, passthrough or emulate) as its
 // SystemOneMode, which is what upstreamPath and the usage row's provider_path
-// read. An emulated target (Target.DecisionEmulated, #380) takes the emulate
-// route without reading verdicts, as in decisionsRoute.
+// read. A vendor emulated target (Target.DecisionEmulated, #380) takes the
+// emulate route without reading verdicts, and a self-hosted stored emulate is
+// marked DecisionEmulated (settleSelfHostedEmulation), as in decisionsRoute.
 func (s *Server) systemOneRoute(w http.ResponseWriter, r *http.Request, c decisionsCall, target routing.Target) (routing.Target, bool) {
 	if target.DecisionEmulated {
 		target.SystemOneMode = routing.EndpointModeEmulate
@@ -311,13 +312,13 @@ func (s *Server) systemOneRoute(w http.ResponseWriter, r *http.Request, c decisi
 		return routing.Target{}, false
 	}
 	target.SystemOneMode = route
-	return target, true
+	return s.settleSelfHostedEmulation(w, r, c, target, route)
 }
 
 // handleSystemOneModels serves GET /v1/systemone/models: the models a System One
 // client can name in POST /v1/systemone. It is /v1/models narrowed to the
 // decisions flavor and to the rows whose System One route is ok
-// (ModelDTO.Decision: passthrough or translate), so a model the gate or the
+// (ModelDTO.Decision: passthrough, translate, or emulate for an opted-in token), so a model the gate or the
 // route would refuse is never offered. Like /v1/models it is
 // bearer-only, reachable to a service token (llm:invoke), and lists the
 // portal's caller-visible rows (provisioning visibility, groups and aliases
