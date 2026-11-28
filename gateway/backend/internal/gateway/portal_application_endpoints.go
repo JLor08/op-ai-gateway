@@ -250,6 +250,22 @@ var portalApplicationErrRows = []errRow{
 			return strings.TrimPrefix(err.Error(), portal.ErrApplicationSystemOneTranslateConflict.Error()+": ")
 		},
 	},
+	{
+		err:    portal.ErrApplicationDecisionEmulationUnsupported,
+		status: http.StatusBadRequest,
+		code:   "application.decision_emulation_unsupported",
+		msgFn: func(err error) string {
+			return strings.TrimPrefix(err.Error(), portal.ErrApplicationDecisionEmulationUnsupported.Error()+": ")
+		},
+	},
+	{
+		err:    portal.ErrApplicationDecisionEmulationConflict,
+		status: http.StatusConflict,
+		code:   "application.decision_emulation_conflict",
+		msgFn: func(err error) string {
+			return strings.TrimPrefix(err.Error(), portal.ErrApplicationDecisionEmulationConflict.Error()+": ")
+		},
+	},
 	{err: store.ErrNotFound, status: http.StatusNotFound, code: portal.CodeApplicationNotFound, msg: msgApplicationNotFound},
 }
 

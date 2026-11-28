@@ -4621,19 +4621,26 @@ func TestViewRuntimeTypeStrataApplication(t *testing.T) {
 	}
 }
 
-// TestModeValidatorsRejectTheEmulateRouteValue pins that routing.EndpointModeEmulate
-// is a route value only (#380): no application mode validator accepts it, so it
-// can never be stored as a responses/messages, decisions or System One mode.
-func TestModeValidatorsRejectTheEmulateRouteValue(t *testing.T) {
+// TestModeValidatorsAndTheEmulateMode pins where routing.EndpointModeEmulate
+// may be stored (#380 part 2): the two decision-mode validators accept it
+// (trimmed, case-sensitive), and the responses/messages validator never does.
+func TestModeValidatorsAndTheEmulateMode(t *testing.T) {
 	for name, valid := range map[string]func(string) (routing.EndpointMode, bool){
-		"validEndpointMode":  validEndpointMode,
 		"validDecisionsMode": validDecisionsMode,
 		"validSystemOneMode": validSystemOneMode,
 	} {
-		for _, raw := range []string{string(routing.EndpointModeEmulate), " emulate ", "Emulate"} {
-			if m, ok := valid(raw); ok || m != "" {
-				t.Fatalf("%s(%q) = %q, %v; want rejected", name, raw, m, ok)
+		for _, raw := range []string{string(routing.EndpointModeEmulate), " emulate "} {
+			if m, ok := valid(raw); !ok || m != routing.EndpointModeEmulate {
+				t.Fatalf("%s(%q) = %q, %v; want emulate", name, raw, m, ok)
 			}
+		}
+		if m, ok := valid("Emulate"); ok || m != "" {
+			t.Fatalf("%s(%q) = %q, %v; want rejected", name, "Emulate", m, ok)
+		}
+	}
+	for _, raw := range []string{string(routing.EndpointModeEmulate), " emulate ", "Emulate"} {
+		if m, ok := validEndpointMode(raw); ok || m != "" {
+			t.Fatalf("validEndpointMode(%q) = %q, %v; want rejected", raw, m, ok)
 		}
 	}
 }

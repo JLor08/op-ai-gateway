@@ -227,6 +227,14 @@ var portalRuntimeSpecErrRows = []errRow{
 			return strings.TrimPrefix(err.Error(), portal.ErrRuntimeSpecSystemOneTranslateUnsupported.Error()+": ")
 		},
 	},
+	{
+		err:    portal.ErrRuntimeSpecDecisionEmulationUnsupported,
+		status: http.StatusBadRequest,
+		code:   "runtime_spec.decision_emulation_unsupported",
+		msgFn: func(err error) string {
+			return strings.TrimPrefix(err.Error(), portal.ErrRuntimeSpecDecisionEmulationUnsupported.Error()+": ")
+		},
+	},
 	// Dynamic message, same shape as the row above: the service wraps the
 	// sentinel with the offending file's name and the rule it broke (never its
 	// content), and the operator needs that to fix the entry.

@@ -295,7 +295,7 @@ func (s *Service) ModelOfferingFor(ctx context.Context, token auth.Token, flavor
 	if flavor == routing.APIFlavorDecisions {
 		// The listing's decisions flavor admits a name either decision
 		// endpoint serves; Callable is about the one this request asked.
-		keepNames(callable, decisionEndpointNames(visible, idx, overlay, requestFlavor))
+		keepNames(callable, decisionEndpointNames(visible, idx, overlay, requestFlavor, token.DecisionsEmulation))
 	}
 	existing := existingNamesForFlavor(views, idx, overlay, flavor)
 	// Fold in the token's vendor-account models (its principal's own and the shared
@@ -321,7 +321,7 @@ func (s *Service) ModelOfferingFor(ctx context.Context, token auth.Token, flavor
 		callable[name] = struct{}{}
 		existing[name] = struct{}{}
 	}
-	capable, err := s.capableNames(ctx, callable, visible, idx, overlay, requestFlavor, required)
+	capable, err := s.capableNames(ctx, callable, visible, idx, overlay, requestFlavor, required, token.DecisionsEmulation)
 	if err != nil {
 		return emptyModelOffering()
 	}
@@ -387,7 +387,7 @@ func addVendorDecisionCandidates(capable, callable map[string]struct{}, vendor m
 // reverse). A request requiring more than one folded capability gets the
 // intersection. An error is a failed capability read, which the caller turns
 // into the all-or-nothing empty offering.
-func (s *Service) capableNames(ctx context.Context, callable map[string]struct{}, views []mappingView, idx runtimeSpecIndex, overlay groupOverlayInputs, requestFlavor string, required []string) (map[string]struct{}, error) {
+func (s *Service) capableNames(ctx context.Context, callable map[string]struct{}, views []mappingView, idx runtimeSpecIndex, overlay groupOverlayInputs, requestFlavor string, required []string, emulationAllowed bool) (map[string]struct{}, error) {
 	if len(required) == 0 {
 		return callable, nil
 	}
@@ -406,10 +406,10 @@ func (s *Service) capableNames(ctx context.Context, callable map[string]struct{}
 	}
 	// The group fold reads only the overlay's members, which no flavor rule
 	// changes; the served rule is the one the listing's Image fold uses.
-	entries, _ := buildGroupOverlay(overlay, perNameFlavors(views, idx, servedFlavorRule(false)))
+	entries, _ := buildGroupOverlay(overlay, perNameFlavors(views, idx, servedFlavorRule(emulationAllowed)))
 	folds := make([]map[string]bool, len(required))
 	for i, capability := range required {
-		flags := capabilityFlagsByName(capability, requestFlavor, views, capsByMapping, idx)
+		flags := capabilityFlagsByName(capability, requestFlavor, views, capsByMapping, idx, emulationAllowed)
 		for name, flag := range groupCapabilityFlags(entries, flags) {
 			flags[name] = flag
 		}
@@ -460,7 +460,10 @@ func hasCapabilityFold(capability string) bool {
 // FAIL-CLOSED -- an empty map, so nothing is offered -- rather than the image fold:
 // a capability added to hasCapabilityFold but not to this switch must offer
 // nothing, not silently inherit another capability's answer.
-func capabilityFlagsByName(capability, requestFlavor string, views []mappingView, capsByMapping map[string][]routing.CapabilityRow, idx runtimeSpecIndex) map[string]bool {
+//
+// emulationAllowed is the token's decisions_emulation opt-in, which the two
+// decision folds need for an emulate route.
+func capabilityFlagsByName(capability, requestFlavor string, views []mappingView, capsByMapping map[string][]routing.CapabilityRow, idx runtimeSpecIndex, emulationAllowed bool) map[string]bool {
 	switch capability {
 	case routing.CapabilityImage:
 		return imageFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilityImage), idx)
@@ -471,11 +474,11 @@ func capabilityFlagsByName(capability, requestFlavor string, views []mappingView
 	case routing.CapabilityTranscription:
 		return transcriptionFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilityTranscription), idx)
 	case routing.CapabilityDecision:
-		return decisionFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilityDecision), capabilityRowsFor(capsByMapping, routing.CapabilityDecisionOpenAI), idx)
+		return decisionFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilityDecision), capabilityRowsFor(capsByMapping, routing.CapabilityDecisionOpenAI), idx, emulationAllowed)
 	case routing.CapabilityDecisionOpenAI:
 		return decisionOpenAIFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilityDecisionOpenAI), idx)
 	case routing.CapabilityAnyDecision:
-		return anyDecisionFlagsByName(views, capsByMapping, idx, requestFlavor)
+		return anyDecisionFlagsByName(views, capsByMapping, idx, requestFlavor, emulationAllowed)
 	default:
 		return map[string]bool{}
 	}
@@ -542,10 +545,11 @@ func callableNamesForFlavor(preSuppress map[string]map[string]struct{}, flavor s
 // coarse decisions, POST /v1/systemone, by systemone_mode), plus every group
 // with such an offerable member. Like the listing's flavor fold it reads an
 // application whose spec read failed by its own modes (fail-open), and idx must
-// cover views.
-func decisionEndpointNames(views []mappingView, idx runtimeSpecIndex, overlay groupOverlayInputs, requestFlavor string) map[string]struct{} {
+// cover views. emulationAllowed is the token's decisions_emulation opt-in,
+// without which an emulate route serves nothing.
+func decisionEndpointNames(views []mappingView, idx runtimeSpecIndex, overlay groupOverlayInputs, requestFlavor string, emulationAllowed bool) map[string]struct{} {
 	rule := func(app routing.Application, eff routing.EffectiveSpecFields, flavor string) bool {
-		return flavor == routing.APIFlavorDecisions && routing.MappingServesDecisionEndpoint(app, eff, requestFlavor, false)
+		return flavor == routing.APIFlavorDecisions && routing.MappingServesDecisionEndpoint(app, eff, requestFlavor, emulationAllowed)
 	}
 	perName := perNameFlavors(views, idx, rule)
 	out := make(map[string]struct{})

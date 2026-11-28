@@ -97,6 +97,11 @@ var (
 	// "translate" on a runtime spec whose effective type has no OpenAI
 	// /v1/decisions (llama_cpp, vllm_sr; ADR-100). HTTP 400.
 	ErrRuntimeSpecSystemOneTranslateUnsupported = errors.New("runtime_spec.systemone_translate_unsupported")
+	// ErrRuntimeSpecDecisionEmulationUnsupported rejects decisions_mode or
+	// systemone_mode "emulate" on a runtime spec whose effective type cannot
+	// emulate a decision endpoint (routing.DecisionEmulationCapableKind is
+	// false: vllm_sr, sglang_omni, the image/audio engines; #380). HTTP 400.
+	ErrRuntimeSpecDecisionEmulationUnsupported = errors.New("runtime_spec.decision_emulation_unsupported")
 	// ErrRuntimeSpecFlavorInvalid rejects an api_flavors entry that is not
 	// openai/anthropic. HTTP 400.
 	ErrRuntimeSpecFlavorInvalid = errors.New("runtime_spec.flavor_invalid")
@@ -1552,7 +1557,8 @@ func validateRuntimeSpecRequest(req PutRuntimeSpecRequest) (runtimeSpecFields, e
 	// decision only, never here.
 	// The args are not encoded yet, so an `sglang serve --model-type omni` spec reads as
 	// sglang here (routing.EffectiveRuntimeSpecType): harmless, because sglang and
-	// sglang_omni answer every check that reads this kind alike.
+	// sglang_omni answer every check that reads this kind alike (the emulate
+	// guard below, which they do not, reads the kind with the args).
 	effectiveSpecKind := routing.EffectiveRuntimeSpecType(routing.RuntimeSpec{Type: f.specType, Binary: f.binary})
 	f.liveTimingsCapable = routing.LiveTimingsCapableKind(string(effectiveSpecKind))
 	if req.ResponsesLiveTimingsEnabled != nil && *req.ResponsesLiveTimingsEnabled && !f.liveTimingsCapable {
@@ -1577,6 +1583,14 @@ func validateRuntimeSpecRequest(req PutRuntimeSpecRequest) (runtimeSpecFields, e
 	argsJSON, err := json.Marshal(args)
 	if err != nil {
 		return runtimeSpecFields{}, ErrRuntimeSpecArgsInvalid
+	}
+	// The emulate guard reads the kind WITH the args: unlike the checks above,
+	// it is one sglang and sglang_omni answer differently (an omni server is no
+	// chat engine that can emulate, routing.DecisionEmulationCapableKind).
+	emulationKind := routing.EffectiveRuntimeSpecType(routing.RuntimeSpec{Type: f.specType, Binary: f.binary, Args: string(argsJSON)})
+	if err := refuseIncapableDecisionEmulation(f.decisionsMode, f.systemOneMode, string(emulationKind), "a runtime spec of effective type",
+		ErrRuntimeSpecDecisionEmulationUnsupported); err != nil {
+		return runtimeSpecFields{}, err
 	}
 	env := req.Env
 	if env == nil {
