@@ -17,6 +17,10 @@ type EffectiveSpecFields struct {
 	DecisionsMode               EndpointMode
 	SystemOneMode               EndpointMode
 	ResponsesLiveTimingsEnabled bool
+	// Kind is the effective upstream kind the decision routes are judged for:
+	// EffectiveRuntimeSpecType of the spec for a server_agent mapping with a
+	// spec row, else the application type.
+	Kind string
 }
 
 // EffectiveFields resolves a mapping's effective flavors, endpoint modes and
@@ -28,7 +32,8 @@ type EffectiveSpecFields struct {
 // with no flavors counts as a spec, and spec.Enabled plays no part. In every
 // other case -- a server_agent mapping without a spec, or an ordinary
 // application, whose spec is never applied even when a caller hands one in --
-// all four come from the application. The four always come from one row:
+// all four come from the application. Kind follows the same row: the spec's
+// effective type, else the application type. The four always come from one row:
 // ResponsesLiveTimingsEnabled qualifies ResponsesMode, so it is read from
 // whichever row said what ResponsesMode says.
 //
@@ -42,6 +47,7 @@ func EffectiveFields(app Application, spec RuntimeSpec, hasSpec bool) EffectiveS
 			DecisionsMode:               spec.DecisionsMode,
 			SystemOneMode:               spec.SystemOneMode,
 			ResponsesLiveTimingsEnabled: spec.ResponsesLiveTimingsEnabled,
+			Kind:                        string(EffectiveRuntimeSpecType(spec)),
 		}
 	}
 	return EffectiveSpecFields{
@@ -51,6 +57,7 @@ func EffectiveFields(app Application, spec RuntimeSpec, hasSpec bool) EffectiveS
 		DecisionsMode:               app.DecisionsMode,
 		SystemOneMode:               app.SystemOneMode,
 		ResponsesLiveTimingsEnabled: app.ResponsesLiveTimingsEnabled,
+		Kind:                        app.Type,
 	}
 }
 
@@ -158,13 +165,18 @@ func MappingHasAPIFlavor(app Application, eff EffectiveSpecFields, flavor string
 // own). It reads eff's modes for an ordinary application and a server_agent
 // spec alike, so the two cannot disagree.
 //
+// emulationAllowed is the token's DecisionsEmulation opt-in (#380), handed to
+// MappingServesDecisionEndpoint for the decisions flavor and read by no other
+// flavor; a listing that has no token passes false.
+//
 // For an ordinary application whose messages endpoint is not disabled, and
-// whose two decision endpoints are not both disabled, the rule is exactly the
-// application's flavors among the five coarse flavors.
-func MappingServesAPIFlavor(app Application, eff EffectiveSpecFields, flavor string) bool {
+// whose two decision endpoints are not both disabled (nor emulate without
+// emulationAllowed), the rule is exactly the application's flavors among the
+// five coarse flavors.
+func MappingServesAPIFlavor(app Application, eff EffectiveSpecFields, flavor string, emulationAllowed bool) bool {
 	if flavor == APIFlavorDecisions {
-		return MappingServesDecisionEndpoint(app, eff, APIFlavorDecisions) ||
-			MappingServesDecisionEndpoint(app, eff, APIFlavorOpenAIDecisions)
+		return MappingServesDecisionEndpoint(app, eff, APIFlavorDecisions, emulationAllowed) ||
+			MappingServesDecisionEndpoint(app, eff, APIFlavorOpenAIDecisions, emulationAllowed)
 	}
 	endpoint, known := listedEndpoint(flavor)
 	if !known || !applicationServesEndpoint(app, endpoint) || !effectiveHasAPIFlavor(eff, flavor) {
@@ -181,27 +193,42 @@ func MappingServesAPIFlavor(app Application, eff EffectiveSpecFields, flavor str
 // with a spec row and the application's otherwise, the modes the two handlers
 // read after resolve. Any other flavor is false.
 //
+// The endpoint's route is judged for eff's kind (effectiveKind) with both
+// verdicts assumed yes: the listing has no verdicts here, so this is "some
+// route can exist", which excludes disabled, a translate row on a kind that has
+// no /v1/decisions to translate to, and an emulate mode on a kind that cannot
+// emulate (the per-model folds judge the verdicts). An emulate route is served
+// only when emulationAllowed, the token's DecisionsEmulation opt-in (#380); a
+// caller without a token passes false.
+//
 // The unknown-model redirect's ModelOffering.Callable and the Decision flag
 // GET /v1/systemone/models lists by ask it per endpoint; MappingServesAPIFlavor
 // ORs the two for the listings' decisions flavor.
-func MappingServesDecisionEndpoint(app Application, eff EffectiveSpecFields, requestFlavor string) bool {
-	var mode EndpointMode
+func MappingServesDecisionEndpoint(app Application, eff EffectiveSpecFields, requestFlavor string, emulationAllowed bool) bool {
+	kind := effectiveKind(app, eff)
+	var route EndpointMode
+	var ok bool
 	switch requestFlavor {
 	case APIFlavorDecisions:
-		// Judged by the System One route with both verdicts assumed yes: the
-		// listing has no verdicts here, so this is "some route can exist",
-		// which excludes disabled and a translate row on a kind that has no
-		// /v1/decisions to translate to (the per-model fold judges the verdicts).
-		if route, ok := EffectiveSystemOneRoute(app.Type, eff.SystemOneMode, true, true); !ok || route == EndpointModeDisabled {
-			return false
-		}
-		return MappingHasAPIFlavor(app, eff, APIFlavorDecisions)
+		route, ok = EffectiveSystemOneRoute(kind, eff.SystemOneMode, true, true)
 	case APIFlavorOpenAIDecisions:
-		mode = eff.DecisionsMode
+		route, ok = EffectiveDecisionsRoute(kind, eff.DecisionsMode, true, true)
 	default:
 		return false
 	}
-	return mode != EndpointModeDisabled && MappingHasAPIFlavor(app, eff, APIFlavorDecisions)
+	if !ok || route == EndpointModeDisabled || (route == EndpointModeEmulate && !emulationAllowed) {
+		return false
+	}
+	return MappingHasAPIFlavor(app, eff, APIFlavorDecisions)
+}
+
+// effectiveKind is eff's Kind, or the application type for an
+// EffectiveSpecFields built without one.
+func effectiveKind(app Application, eff EffectiveSpecFields) string {
+	if eff.Kind != "" {
+		return eff.Kind
+	}
+	return app.Type
 }
 
 // listedEndpoint is the fine flavor a listed coarse flavor stands for, the one

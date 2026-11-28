@@ -2012,16 +2012,18 @@ func openAIDecisionsInScope(app routing.Application, spec routing.RuntimeSpec, h
 // systemOneCandidateFor reports whether mp is one the pass asks about -- an
 // active mapping with an app model name whose EFFECTIVE flavors include
 // decisions (routing.MappingHasAPIFlavor over routing.EffectiveFields, so a
-// server_agent spec's flavors win) -- and builds its systemOneCandidate: the
-// app model name and the application's credential for an external
-// application, the launch spec's identity (agentSpecIdentity) and credential
+// server_agent spec's flavors win) and whose effective decision modes are not
+// each emulate or disabled (decisionEndpointsEmulatedOrOff) -- and builds its
+// systemOneCandidate: the app model name and the application's credential for
+// an external application, the launch spec's identity (agentSpecIdentity) and credential
 // (routing.SpecUpstreamAuth) for an agent-launched one.
 func systemOneCandidateFor(app routing.Application, mp routing.ModelMapping, view systemOneAppView) (systemOneCandidate, bool) {
 	if mp.Status != routing.ServerStatusActive || mp.AppModelName == "" {
 		return systemOneCandidate{}, false
 	}
 	spec, hasSpec := view.specs[mp.ID]
-	if !routing.MappingHasAPIFlavor(app, routing.EffectiveFields(app, spec, hasSpec), routing.APIFlavorDecisions) {
+	eff := routing.EffectiveFields(app, spec, hasSpec)
+	if !routing.MappingHasAPIFlavor(app, eff, routing.APIFlavorDecisions) || decisionEndpointsEmulatedOrOff(eff) {
 		return systemOneCandidate{}, false
 	}
 	c := systemOneCandidate{mp: mp, authToken: app.APIToken, authHeader: app.APITokenHeader, loaded: true}
@@ -2035,6 +2037,19 @@ func systemOneCandidateFor(app routing.Application, mp routing.ModelMapping, vie
 	c.decisionsKey = decisionsProbeKey(mp.ID, identity)
 	c.openAI = openAIDecisionsInScope(app, spec, hasSpec, view.agent)
 	return c, true
+}
+
+// decisionEndpointsEmulatedOrOff reports whether neither decision endpoint of
+// a mapping needs a verdict (#380): its effective decisions_mode and
+// systemone_mode are each emulate (answered by emulation on its chat model,
+// without a verdict) or disabled. Such a mapping is not probed; one native
+// endpoint is enough for the pass to ask as before, and a mode changed back
+// to a native one is asked on the next pass.
+func decisionEndpointsEmulatedOrOff(eff routing.EffectiveSpecFields) bool {
+	off := func(m routing.EndpointMode) bool {
+		return m == routing.EndpointModeEmulate || m == routing.EndpointModeDisabled
+	}
+	return off(eff.DecisionsMode) && off(eff.SystemOneMode)
 }
 
 // decisionProbers are the probes a pass may send: System One always, the

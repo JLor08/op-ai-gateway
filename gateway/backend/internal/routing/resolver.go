@@ -864,7 +864,7 @@ func (r *Resolver) Resolve(ctx context.Context, token auth.Token, req inference.
 	// apply (model-on-server + reachability/force) and which are deliberately bypassed
 	// (provisioning gate, affinity, the maintenance-status exclusion).
 	if req.ServerOverrideID != "" {
-		return r.resolveServerOverride(ctx, req, apiFlavor, now)
+		return r.resolveServerOverride(ctx, token, req, apiFlavor, now)
 	}
 	// Vendor-account precedence (Milestone 3). The master flag + routing mode are
 	// read through the injected accessors (nil-safe → OFF / vendor_first), and the
@@ -993,7 +993,7 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 	// posture (404, indistinguishable from an unknown model) the rest of the
 	// codebase takes and the e2e suite pins for chat.
 	capableFrom := len(candidates)
-	candidates, err = r.filterCapable(ctx, candidates, req.RequiredCapabilities, req.APIFlavor)
+	candidates, err = r.filterCapable(ctx, candidates, req.RequiredCapabilities, req.APIFlavor, token.DecisionsEmulation)
 	if err != nil {
 		return Target{}, err
 	}
@@ -1655,7 +1655,7 @@ func vendorSubscriptionOpenAITarget(acc VendorAccount, m VendorAccountModel, mod
 // slot has the server re-checked after every wait (overrideServes), and one that already
 // found every instance there gone has no host left (ErrNoHealthyHost, the answer an
 // unpinned request gets for it).
-func (r *Resolver) resolveServerOverride(ctx context.Context, req inference.Request, apiFlavor string, now time.Time) (Target, error) {
+func (r *Resolver) resolveServerOverride(ctx context.Context, token auth.Token, req inference.Request, apiFlavor string, now time.Time) (Target, error) {
 	candidates, err := r.store.ActiveMappingsForModel(ctx, req.Model, apiFlavor)
 	if err != nil {
 		return Target{}, fmt.Errorf("resolve mappings: %w", err)
@@ -1667,7 +1667,7 @@ func (r *Resolver) resolveServerOverride(ctx context.Context, req inference.Requ
 		}
 	}
 	mine = filterServesEndpoint(mine, req.APIFlavor)
-	mine, err = r.filterCapable(ctx, mine, req.RequiredCapabilities, req.APIFlavor)
+	mine, err = r.filterCapable(ctx, mine, req.RequiredCapabilities, req.APIFlavor, token.DecisionsEmulation)
 	if err != nil {
 		return Target{}, err
 	}
@@ -1785,7 +1785,15 @@ func (r *Resolver) filterProvisioned(ctx context.Context, principal auth.Token, 
 // only to be refused after resolve. For a decision request (fineFlavor) an
 // ordinary candidate must also have a route under its endpoint mode
 // (candidateCapable, decisionRouteServes).
-func (r *Resolver) filterCapable(ctx context.Context, cands []MappingCandidate, required []string, fineFlavor string) ([]MappingCandidate, error) {
+//
+// emulationAllowed is the token's DecisionsEmulation opt-in (#380): a
+// candidate whose effective mode for the decision endpoint is emulate is kept
+// without a decision verdict when it is set and the kind can emulate, and is
+// never kept when it is not (candidateCapable). A server_agent candidate's
+// effective mode and kind live on its runtime spec, which is read here for a
+// decision request (decisionFieldsFor); a spec read that fails refuses, as a
+// capability read does.
+func (r *Resolver) filterCapable(ctx context.Context, cands []MappingCandidate, required []string, fineFlavor string, emulationAllowed bool) ([]MappingCandidate, error) {
 	if len(required) == 0 || len(cands) == 0 {
 		return cands, nil
 	}
@@ -1803,11 +1811,46 @@ func (r *Resolver) filterCapable(ctx context.Context, cands []MappingCandidate, 
 	}
 	out := cands[:0:0]
 	for _, c := range cands {
-		if candidateCapable(c.Application, caps[c.Mapping.ID], required, fineFlavor) {
+		fields, err := r.decisionFieldsFor(ctx, c.Application, c.Mapping.ID, fineFlavor)
+		if err != nil {
+			return nil, fmt.Errorf("capability gate: %w", err)
+		}
+		if candidateCapable(c.Application, fields, caps[c.Mapping.ID], required, fineFlavor, emulationAllowed) {
 			out = append(out, c)
 		}
 	}
 	return out, nil
+}
+
+// decisionFields is what a decision request judges a candidate's route by:
+// the effective upstream kind and the two effective decision modes. For an
+// ordinary application they are its own type and modes; for a server_agent
+// mapping with a runtime spec they are the spec's (EffectiveFields), and
+// without one the application's (kind server_agent, which cannot emulate).
+type decisionFields struct {
+	kind          string
+	systemOneMode EndpointMode
+	decisionsMode EndpointMode
+}
+
+// decisionFieldsFor builds app's decisionFields for a request of fineFlavor.
+// Only a server_agent candidate of a decision request costs a store read (its
+// runtime spec); every other candidate, and every other request, reads the
+// application alone.
+func (r *Resolver) decisionFieldsFor(ctx context.Context, app Application, mappingID, fineFlavor string) (decisionFields, error) {
+	fields := decisionFields{kind: app.Type, systemOneMode: app.SystemOneMode, decisionsMode: app.DecisionsMode}
+	if app.Type != ProviderServerAgent {
+		return fields, nil
+	}
+	if _, decision := DecisionEndpointMode(fineFlavor, "", ""); !decision {
+		return fields, nil
+	}
+	spec, ok, err := r.store.RuntimeSpecByMapping(ctx, mappingID)
+	if err != nil {
+		return decisionFields{}, fmt.Errorf("load runtime spec of mapping %s: %w", mappingID, err)
+	}
+	eff := EffectiveFields(app, spec, ok)
+	return decisionFields{kind: eff.Kind, systemOneMode: eff.SystemOneMode, decisionsMode: eff.DecisionsMode}, nil
 }
 
 // candidateCapable is the capability verdict on one candidate, shared by
@@ -1815,7 +1858,17 @@ func (r *Resolver) filterCapable(ctx context.Context, cands []MappingCandidate, 
 // mapping's verdict rows, judged for app's kind (capabilityRowsForKind),
 // satisfy every required capability, and for a decision request app has a
 // route under its endpoint mode (decisionRouteServes).
-func candidateCapable(app Application, rows []CapabilityRow, required []string, fineFlavor string) bool {
+//
+// A decision request whose endpoint's effective mode (fields) is emulate
+// (#380) takes the emulate route whatever the verdicts say: the candidate is
+// capable iff emulationAllowed (the token opted in), fields' kind can emulate
+// (DecisionEmulationCapableKind) and the rows satisfy every OTHER required
+// capability; any_decision needs no verdict there. A token without the opt-in
+// never gets such a candidate, so a native sibling of the same name serves it.
+func candidateCapable(app Application, fields decisionFields, rows []CapabilityRow, required []string, fineFlavor string, emulationAllowed bool) bool {
+	if mode, decision := DecisionEndpointMode(fineFlavor, fields.systemOneMode, fields.decisionsMode); decision && mode == EndpointModeEmulate {
+		return emulationAllowed && DecisionEmulationCapableKind(fields.kind) && capabilityRowsSatisfy(rows, withoutAnyDecision(required))
+	}
 	rows = capabilityRowsForKind(rows, app.Type)
 	return capabilityRowsSatisfy(rows, required) && decisionRouteServes(app, rows, fineFlavor)
 }
@@ -1834,8 +1887,9 @@ func candidateCapable(app Application, rows []CapabilityRow, required []string, 
 // filterServesEndpoint already dropped it.
 //
 // A server_agent application is always true: its effective mode lives on the
-// runtime spec, unknown before resolve, so the post-resolve route decides
-// (settleDecisionRoute). Every other flavor is true.
+// runtime spec, and only the emulate case is judged before resolve
+// (candidateCapable over decisionFieldsFor); any other mode is left to the
+// post-resolve route (settleDecisionRoute). Every other flavor is true.
 func decisionRouteServes(app Application, rows []CapabilityRow, fineFlavor string) bool {
 	if app.Type == ProviderServerAgent {
 		return true
@@ -1843,6 +1897,22 @@ func decisionRouteServes(app Application, rows []CapabilityRow, fineFlavor strin
 	byName := CapabilityRowsByName(rows)
 	return DecisionRouteExists(fineFlavor, app.Type, app.SystemOneMode, app.DecisionsMode,
 		byName[CapabilityDecision].Verdict == CapabilityYes, byName[CapabilityDecisionOpenAI].Verdict == CapabilityYes)
+}
+
+// withoutAnyDecision returns required without CapabilityAnyDecision: the
+// emulate route answers either decision endpoint without a decision verdict.
+// required itself is returned when it names none.
+func withoutAnyDecision(required []string) []string {
+	if !slices.Contains(required, CapabilityAnyDecision) {
+		return required
+	}
+	out := make([]string, 0, len(required))
+	for _, name := range required {
+		if name != CapabilityAnyDecision {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // capabilityRowsSatisfy reports whether rows satisfy every required
@@ -2051,15 +2121,24 @@ func (r *Resolver) affinityServer(ctx context.Context, app Application) (server 
 // app is the pinned application and fineFlavor the request's fine flavor; the
 // gate judges the rows as filterCapable does for a fresh candidate
 // (candidateCapable: the rows for the app's kind, and for a decision request
-// the route under its endpoint mode).
-func (r *Resolver) affinityCapabilityVerdict(ctx context.Context, mappingID string, app Application, required []string, fineFlavor string) (liveProgressSupport string, satisfied bool) {
+// the route under its endpoint mode, with the emulate rule for
+// emulationAllowed, the token's DecisionsEmulation opt-in). A server_agent
+// pin's runtime spec read that fails is not-satisfied, like a capability read.
+func (r *Resolver) affinityCapabilityVerdict(ctx context.Context, mappingID string, app Application, required []string, fineFlavor string, emulationAllowed bool) (liveProgressSupport string, satisfied bool) {
 	caps, capErr := r.store.MappingCapabilities(ctx, mappingID)
 	if capErr == nil {
 		if row, ok := CapabilityRowsByName(caps)[CapabilityLiveProgress]; ok {
 			liveProgressSupport = LiveProgressSupportFromVerdict(row.Verdict)
 		}
 	}
-	if len(required) > 0 && (capErr != nil || !candidateCapable(app, caps, required, fineFlavor)) {
+	if len(required) == 0 {
+		return liveProgressSupport, true
+	}
+	if capErr != nil {
+		return liveProgressSupport, false
+	}
+	fields, err := r.decisionFieldsFor(ctx, app, mappingID, fineFlavor)
+	if err != nil || !candidateCapable(app, fields, caps, required, fineFlavor, emulationAllowed) {
 		return liveProgressSupport, false
 	}
 	return liveProgressSupport, true
@@ -2135,7 +2214,7 @@ func (r *Resolver) resolveAffinity(ctx context.Context, token auth.Token, key Af
 	// one of the pinned mapping's own on the pinned server) -- so unlike the two
 	// PIN-CREATING writes in Resolve and upsertGroupPin, this one is not guarded
 	// on the capability list, and does not need to be.
-	liveProgressSupport, capable := r.affinityCapabilityVerdict(ctx, mapping.ID, app, req.RequiredCapabilities, req.APIFlavor)
+	liveProgressSupport, capable := r.affinityCapabilityVerdict(ctx, mapping.ID, app, req.RequiredCapabilities, req.APIFlavor, token.DecisionsEmulation)
 	if !capable {
 		return Target{}, false, nil
 	}
@@ -3148,7 +3227,7 @@ func (r *Resolver) memberPool(ctx context.Context, token auth.Token, name, apiFl
 	// all capability-gated must read as memberNoMapping (unknown model), the same
 	// no-leak posture the provisioning gate above already uses, not as
 	// memberUnavailable (a gated-but-real member).
-	return r.filterCapable(ctx, cands, required, fineFlavor)
+	return r.filterCapable(ctx, cands, required, fineFlavor, token.DecisionsEmulation)
 }
 
 // groupVoiceScope is the group-level voice PRE-PASS: before any member is visited it

@@ -406,7 +406,7 @@ func (s *Service) capableNames(ctx context.Context, callable map[string]struct{}
 	}
 	// The group fold reads only the overlay's members, which no flavor rule
 	// changes; the served rule is the one the listing's Image fold uses.
-	entries, _ := buildGroupOverlay(overlay, perNameFlavors(views, idx, routing.MappingServesAPIFlavor))
+	entries, _ := buildGroupOverlay(overlay, perNameFlavors(views, idx, servedFlavorRule(false)))
 	folds := make([]map[string]bool, len(required))
 	for i, capability := range required {
 		flags := capabilityFlagsByName(capability, requestFlavor, views, capsByMapping, idx)
@@ -545,7 +545,7 @@ func callableNamesForFlavor(preSuppress map[string]map[string]struct{}, flavor s
 // cover views.
 func decisionEndpointNames(views []mappingView, idx runtimeSpecIndex, overlay groupOverlayInputs, requestFlavor string) map[string]struct{} {
 	rule := func(app routing.Application, eff routing.EffectiveSpecFields, flavor string) bool {
-		return flavor == routing.APIFlavorDecisions && routing.MappingServesDecisionEndpoint(app, eff, requestFlavor)
+		return flavor == routing.APIFlavorDecisions && routing.MappingServesDecisionEndpoint(app, eff, requestFlavor, false)
 	}
 	perName := perNameFlavors(views, idx, rule)
 	out := make(map[string]struct{})

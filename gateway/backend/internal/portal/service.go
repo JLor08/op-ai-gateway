@@ -3192,7 +3192,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// (routing.MappingServesAPIFlavor), from perNameFlavors, the fold
 			// flavorSetsFromViews applies for /v1/models too. Every model keeps
 			// its key, so one that no flavor serves is still listed, with [].
-			flavors := perNameFlavors(views, idx, routing.MappingServesAPIFlavor)
+			flavors := perNameFlavors(views, idx, servedFlavorRule(false))
 			// loadedOn: gateway model name -> set of server names where a mapping's
 			// upstream (app) model name is currently reported loaded.
 			loadedOn := make(map[string]map[string]struct{})
@@ -3717,7 +3717,7 @@ func viewServesSystemOne(view mappingView, idx runtimeSpecIndex) bool {
 	if _, failed := idx.failed[view.app.ID]; failed {
 		return false
 	}
-	return routing.MappingServesDecisionEndpoint(view.app, idx.effective(view), routing.APIFlavorDecisions)
+	return routing.MappingServesDecisionEndpoint(view.app, idx.effective(view), routing.APIFlavorDecisions, false)
 }
 
 // decisionOpenAIFlagsByName is decisionFlagsByName's twin for the
@@ -5681,6 +5681,15 @@ func (s *Service) modelFlavorSetsWithPreSuppress(ctx context.Context, token auth
 // half, which ModelOffering.Existing reads).
 type flavorRule func(app routing.Application, eff routing.EffectiveSpecFields, flavor string) bool
 
+// servedFlavorRule is routing.MappingServesAPIFlavor as a flavorRule for a
+// listing whose emulate decision routes (#380) count as served exactly when
+// emulationAllowed (the token's DecisionsEmulation opt-in).
+func servedFlavorRule(emulationAllowed bool) flavorRule {
+	return func(app routing.Application, eff routing.EffectiveSpecFields, flavor string) bool {
+		return routing.MappingServesAPIFlavor(app, eff, flavor, emulationAllowed)
+	}
+}
+
 // perNameFlavors is the one per-name flavor fold: it maps each mapping view's
 // gateway model name to the KNOWN API flavors under which rule admits at least
 // one of its mappings, given that mapping's effective flavors and modes
@@ -5744,7 +5753,7 @@ func flavorSetsFromViews(views []mappingView, idx runtimeSpecIndex, overlay *gro
 // Claude aliases are derived from (claudeAliasEligible), so a manual or a
 // generated alias can never become the target of one.
 func baseFlavorSets(views []mappingView, idx runtimeSpecIndex, overlay *groupOverlayInputs) (sets, preSuppress map[string]map[string]struct{}) {
-	sets = perNameFlavors(views, idx, routing.MappingServesAPIFlavor)
+	sets = perNameFlavors(views, idx, servedFlavorRule(false))
 	preSuppress = make(map[string]map[string]struct{}, len(sets))
 	for name, flavors := range sets {
 		preSuppress[name] = flavors

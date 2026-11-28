@@ -25,11 +25,14 @@ const (
 	// where the upstream serves /v1/decisions natively, translate it to
 	// System One otherwise (ADR-098).
 	EndpointModeAuto EndpointMode = "auto"
-	// EndpointModeEmulate is a ROUTE value only (#380): the resolver sets it as
-	// both decision modes of the target of a decision request it serves through
-	// an opted-in OpenAI subscription account (withVendorDecisionEmulation), whose
-	// chat model answers it by emulation. It is never stored and never accepted
-	// by any mode validator (portal validEndpointMode / validDecisionsMode / the
-	// System One mode validator), so no application can be configured with it.
+	// EndpointModeEmulate (#380) is the two decision endpoints' answer by
+	// emulation on a chat model. It is a STORED value of decisions_mode and
+	// systemone_mode only (applications and runtime specs of a
+	// DecisionEmulationCapableKind; never a responses or messages mode), which
+	// routes the endpoint to the mapping's chat model for a token that opted in
+	// (auth.Token.DecisionsEmulation) without any verdict; auto never picks it.
+	// The resolver also sets it as both decision modes of the target of a
+	// decision request it serves through an opted-in OpenAI subscription
+	// account (withVendorDecisionEmulation).
 	EndpointModeEmulate EndpointMode = "emulate"
 )

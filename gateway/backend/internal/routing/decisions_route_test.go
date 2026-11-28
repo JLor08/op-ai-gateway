@@ -116,23 +116,26 @@ func TestMappingServesDecisionEndpointSystemOneRoute(t *testing.T) {
 		{ProviderVllmSR, EndpointModeAuto, true},
 	} {
 		app := Application{Type: tc.kind, APIFlavors: flavors, SystemOneMode: tc.mode}
-		if got := MappingServesDecisionEndpoint(app, EffectiveFields(app, RuntimeSpec{}, false), APIFlavorDecisions); got != tc.want {
+		if got := MappingServesDecisionEndpoint(app, EffectiveFields(app, RuntimeSpec{}, false), APIFlavorDecisions, false); got != tc.want {
 			t.Errorf("%s/%q: served = %v, want %v", tc.kind, tc.mode, got, tc.want)
 		}
 	}
 }
 
-// The emulate route value (#380) is set only on a vendor target the gateway
-// branches on before it reads verdicts; neither route function may treat it as
-// auto, so a stray emulate mode fails closed whatever the verdicts say.
-func TestEffectiveDecisionRoutesFailClosedOnEmulate(t *testing.T) {
-	for _, kind := range []string{"vllm", ProviderVendorOpenAISubscription, ProviderLlamaCPP} {
+// A stored emulate mode (#380) is a route of its own: (emulate, capable kind),
+// whatever the verdicts say; it is never auto and never needs a verdict. The
+// token opt-in is the callers' gate, not the route functions'.
+func TestEffectiveDecisionRoutesEmulate(t *testing.T) {
+	for kind, capable := range map[string]bool{
+		ProviderVLLM: true, ProviderLlamaCPP: true, ProviderOllama: true, string(RuntimeSpecTypeSGLang): true,
+		ProviderVllmSR: false, ProviderStrata: false, ProviderVendorOpenAISubscription: false, ProviderServerAgent: false,
+	} {
 		for _, verdicts := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
-			if route, ok := EffectiveDecisionsRoute(kind, EndpointModeEmulate, verdicts[0], verdicts[1]); route != "" || ok {
-				t.Fatalf("EffectiveDecisionsRoute(%s, emulate, %v) = (%q,%v), want (\"\",false)", kind, verdicts, route, ok)
+			if route, ok := EffectiveDecisionsRoute(kind, EndpointModeEmulate, verdicts[0], verdicts[1]); route != EndpointModeEmulate || ok != capable {
+				t.Fatalf("EffectiveDecisionsRoute(%s, emulate, %v) = (%q,%v), want (emulate,%v)", kind, verdicts, route, ok, capable)
 			}
-			if route, ok := EffectiveSystemOneRoute(kind, EndpointModeEmulate, verdicts[0], verdicts[1]); route != "" || ok {
-				t.Fatalf("EffectiveSystemOneRoute(%s, emulate, %v) = (%q,%v), want (\"\",false)", kind, verdicts, route, ok)
+			if route, ok := EffectiveSystemOneRoute(kind, EndpointModeEmulate, verdicts[0], verdicts[1]); route != EndpointModeEmulate || ok != capable {
+				t.Fatalf("EffectiveSystemOneRoute(%s, emulate, %v) = (%q,%v), want (emulate,%v)", kind, verdicts, route, ok, capable)
 			}
 		}
 	}
