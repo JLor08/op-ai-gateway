@@ -230,7 +230,13 @@ type decisionRouteFunc func(kind string, mode routing.EndpointMode, decision, de
 // it returns the concrete route (translate, passthrough, or emulate for a stored
 // emulate on a capable kind, which settleSelfHostedEmulation takes from there).
 func (s *Server) settleDecisionRoute(w http.ResponseWriter, r *http.Request, c decisionsCall, target routing.Target, mode routing.EndpointMode, effective decisionRouteFunc, disabledCode string) (routing.EndpointMode, bool) {
-	decision, decisionOpenAI, err := s.decisionVerdicts(r.Context(), target)
+	// An emulate mode needs no verdict (the route function ignores them), so
+	// the rows are not read and a failing read cannot refuse the request.
+	var decision, decisionOpenAI bool
+	var err error
+	if mode != routing.EndpointModeEmulate {
+		decision, decisionOpenAI, err = s.decisionVerdicts(r.Context(), target)
+	}
 	if err != nil {
 		slog.Error("decision request: the mapping's verdicts could not be read", "path", r.URL.Path, "model", c.req.Model, "route_id", target.RouteID, "err", err)
 		s.recordDecisionsRoutingFailure(w, r, c, target, err)

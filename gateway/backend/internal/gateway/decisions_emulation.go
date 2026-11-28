@@ -94,6 +94,19 @@ func (s *Server) relayDecisionEmulation(w http.ResponseWriter, r *http.Request, 
 	providerReq := s.upstreamRequest(r.Context(), target, emuReq)
 	provCtx, sink := s.completeCaptureContext(r.Context(), capturing, target)
 	resp, err := s.completeProvider(r.Context(), provCtx, target, providerReq)
+	if err != nil && reselectsLostInstance(target, c.req, err) {
+		// The instance is gone (instance_reselect.go): nothing has been written to
+		// the client and nothing recorded. The attempt leaves the instance first
+		// (its active row removed), the mark set for an answer that is not
+		// written is dropped, and the request starts over with the instance
+		// excluded, as the native decision relays do through relayAgain. The
+		// once-rule keeps that run from being re-selected again.
+		slog.Info("emulated decisions: the routed instance is gone; re-selecting once", append(emulationTargetLogAttrs(s, target), "path", r.URL.Path, "model", c.req.Model, "instance", target.InstanceKey, "err", err)...)
+		s.Active.Remove(id)
+		w.Header().Del(headerDecisionEmulated)
+		s.relayDecisionCallAgain(w, r, c, withLostInstance(c.req, target))
+		return
+	}
 
 	ex := emulationExchange{c: c, target: target, id: id, capturing: capturing, sink: sink}
 	if err != nil {
@@ -124,6 +137,17 @@ func (s *Server) relayDecisionEmulation(w http.ResponseWriter, r *http.Request, 
 	_, writeErr := w.Write(answer)
 	status, errorCode := s.nativeTerminalStatus(r, http.StatusOK, c.req, s.serverName(target.ServerID), false, writeErr, c.start)
 	s.recordDecisionEmulation(r, ex, emulationOutcome{resp, http.StatusOK, status, errorCode, answer, w.Header()})
+}
+
+// relayDecisionCallAgain re-runs the whole decision path c arrived on with req
+// (the re-selection of a gone instance): relayDecisions for /v1/decisions,
+// relaySystemOne for /v1/systemone, each with the client's own body.
+func (s *Server) relayDecisionCallAgain(w http.ResponseWriter, r *http.Request, c decisionsCall, req inference.Request) {
+	if c.endpoint == endpointSystemOne {
+		s.relaySystemOne(w, r, c.token, req, c.raw)
+		return
+	}
+	s.relayDecisions(w, r, c.token, req, c.raw)
 }
 
 // emulationTargetLogAttrs names the target of an emulated call in a log line:
