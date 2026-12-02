@@ -71,13 +71,7 @@ export function decisionEmulationOffered(kind: string): boolean {
  */
 export function runtimeSpecEmulationKind(type: string, binary: string, args: string[]): string {
   if (type !== '') return type;
-  const name = (
-    binary
-      .trim()
-      .split('/')
-      .filter((part) => part !== '')
-      .at(-1) ?? ''
-  ).toLowerCase();
+  const name = lastPathSegment(binary.trim()).toLowerCase();
   if (
     !name.includes('sglang') ||
     ['sgl-omni', 'sgl_omni', 'sglang-omni', 'sglang_omni'].some((tag) => name.includes(tag))
@@ -87,6 +81,15 @@ export function runtimeSpecEmulationKind(type: string, binary: string, args: str
     (arg, i) => arg === '--model-type=omni' || (arg === '--model-type' && args[i + 1] === 'omni'),
   );
   return omni ? 'sglang_omni' : type;
+}
+
+/** The last non-empty `/`-separated segment of path (trailing slashes ignored), or "". */
+function lastPathSegment(path: string): string {
+  const parts = path.split('/');
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (parts[i] !== '') return parts[i];
+  }
+  return '';
 }
 
 /**
