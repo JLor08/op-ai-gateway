@@ -59,7 +59,9 @@ later, so the program is structured around pluggable targets.
 - No login/logout of Claude/OpenAI accounts; no edits to `auth.json`, keychain,
   shell startup files.
 - No background service / auto-update / scheduled sync.
-- No code signing / notarisation in v1 (see risks).
+- No code signing / notarisation (user decision: no Apple Developer account).
+  macOS friction is handled by the download path instead — see "macOS
+  Gatekeeper" below.
 - No re-implementation of TOML editing for Codex.
 
 ## Anti-goals (would make it a failure even if it "works")
@@ -185,6 +187,21 @@ New section in the API-Tokens view ("Anwendungen anbinden"):
   Informationen → Trotzdem ausführen"), quit the application before setup.
 - Empty state when binaries are not built (like the agent section).
 - i18n de + en.
+
+### macOS Gatekeeper (applies to gateway-connect **and** server-agent)
+
+Browsers set the `com.apple.quarantine` attribute; Gatekeeper then rejects a
+binary that is not Developer-ID-signed and notarised (Go's automatic ad-hoc
+signature does not count), and since macOS 15 the right-click → Öffnen bypass is
+gone (only System Settings → Datenschutz & Sicherheit → „Dennoch öffnen“).
+`curl` sets no quarantine attribute. Without an Apple Developer account:
+
+- For macOS the portal leads with the `curl` command (pre-selected tab), the
+  browser button stays secondary.
+- A hint names „Dennoch öffnen“ and `xattr -d com.apple.quarantine <datei>`.
+- The same hint and ordering are added to the existing server-agent download
+  section (`AgentTokenSection.tsx`), which already has curl commands.
+- Signing stays a later option (rcodesign in the builder) if an account appears.
 
 ### CLI surface
 
