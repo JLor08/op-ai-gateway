@@ -19,4 +19,5 @@ Plan: docs/superpowers/plans/2026-12-02-gateway-connect.md
 - [x] Task 15: Cross-compile in the agent-builder
 - [x] Task 16: Backend download routes
 - [x] Task 17: Portal section and macOS hints
-- [ ] Task 18: Documentation, end-to-end check, cleanup
+- [x] Task 18a: Documentation, user guide, manual end-to-end check against a loopback stub
+- [ ] Task 18b: Full verification, then removal of docs/superpowers and this file

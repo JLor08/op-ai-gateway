@@ -4,13 +4,13 @@
 #
 # Regenerate THIRD-PARTY-NOTICES.md from the actual dependency graphs.
 #
-# Go modules (backend + agent): github.com/google/go-licenses, run across several
+# Go modules (backend + agent + connect): github.com/google/go-licenses, run across several
 #   GOOS values so platform-specific deps (Windows/plan9/aix) are included, then
 #   unioned. Install once with:  go install github.com/google/go-licenses@latest
 # Frontend (npm): license-checker, via `npx --yes license-checker`.
 #
 # The project's own modules (op-ai-gateway, op-ai-server-agent,
-# op-ai-gateway-portal) are filtered out — they are the AGPL-3.0 work itself, not
+# op-ai-gateway-connect, op-ai-gateway-portal) are filtered out — they are the AGPL-3.0 work itself, not
 # third-party. If any AGPL-INCOMPATIBLE license shows up (GPL-2.0-only, SSPL,
 # BSL/proprietary), this script flags it on stderr; review before shipping.
 set -euo pipefail
@@ -24,7 +24,7 @@ export PATH="$PATH:$(go env GOPATH)/bin"
 # classify its cznic BSD-3-Clause LICENSE from the module path.
 csv_to_rows() {
   sed 's#^modernc.org/mathutil,Unknown,Unknown#modernc.org/mathutil,https://gitlab.com/cznic/mathutil/-/blob/master/LICENSE,BSD-3-Clause#' \
-    | grep -vE '^(op-ai-gateway|op-ai-server-agent),' \
+    | grep -vE '^(op-ai-gateway|op-ai-server-agent|op-ai-gateway-connect(/[^,]*)?),' \
     | sort -u -t, -k1,1 \
     | awk -F, 'NF>=3 {url=$2; lic=$3; printf "| `%s` | %s | %s |\n", $1, lic, (url=="Unknown"?"—":url)}'
 }
@@ -57,6 +57,12 @@ go_licenses_multi() {
   echo "| Module | License | Source |"
   echo "|--------|---------|--------|"
   go_licenses_multi "$ROOT/server-agent" "." linux darwin windows plan9 aix | csv_to_rows
+  echo
+  echo "## Gateway-Connect (Go module \`op-ai-gateway-connect\`)"
+  echo
+  echo "| Module | License | Source |"
+  echo "|--------|---------|--------|"
+  go_licenses_multi "$ROOT/gateway-connect" "." linux darwin windows | csv_to_rows
   echo
   echo "## Frontend (npm package \`op-ai-gateway-portal\`)"
   echo

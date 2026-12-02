@@ -8,6 +8,8 @@ Domain and technical terms used throughout this documentation.
 | **Gateway** | The Go backend service (`op-ai-gateway`) that terminates client APIs, routes/dispatches inference, and serves portal/system/agent APIs. |
 | **Portal** | The React/TypeScript SPA for administration and the chat playground, served under `/portal/`. |
 | **Server-Agent** | The standalone Go binary (`op-ai-server-agent`) installed next to an AI server that reports telemetry, can terminate mesh TLS, and can manage the local model server processes. |
+| **gateway-connect** | The cross-compiled Go program (`op-ai-gateway-connect`) that connects Claude Desktop, Claude Code and Codex to the gateway on a colleague's workstation (setup, on/off, model update). Downloaded from the portal's API-Tokens view together with `gateway-connect.json`. See [§5.5](05-building-block-view.md#55-level-2--gateway-connect-components). |
+| **`gateway-connect.json`** | The generated, token-free config file (`schema`, `gateway_url`, `auth_scheme`) downloaded next to the `gateway-connect` binary so nobody types the gateway URL. |
 | **AI server** | A host running an inference engine (Ollama, llama.cpp, or vLLM) that the gateway dispatches to. |
 | **Application** | A running inference endpoint on an AI server (type, port, scheme, API flavors, tuning fields). One AI server can have several. |
 | **Model mapping** | The link between a public gateway model name and an application's model name; routing operates over **active** mappings. |

@@ -14650,3 +14650,71 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
 [Data Model](reference/data-model.md#4-migration-history-120-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+
+## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
+
+**Context:** colleagues with a gateway API token should connect Claude Desktop,
+Claude Code and Codex without installing Python and without typing the gateway
+URL. Two Python script packages did this; they are replaced by one
+cross-compiled Go program offered in the portal's API-Tokens view, like the
+server-agent. More applications are expected, so it is built from targets.
+
+**Decision:**
+
+- **One generic binary plus a small downloaded `gateway-connect.json`** next to
+  it (`schema`, `gateway_url`, `auth_scheme`; no token, no identity). URL
+  precedence is `--url`, then the file (`--config`, next to the executable,
+  current directory), then a prompt; the file is untrusted and the URL is
+  validated like a typed one.
+- **URL source on the server:** an explicitly configured `PublicURL` that
+  passes the tool's rules, otherwise the request origin; the unconfigured
+  default counts as unset. The mesh URL is never used and
+  `NetbirdAgentDownloadOnly` does not gate these downloads.
+- **Terminal download route** `/api/connect/v1/download/…` with a normal API
+  token (`gateway:use`), alongside the session-authenticated portal routes;
+  shared serving code with the agent binaries.
+- **No code signing or notarisation** (no Apple Developer account). macOS
+  friction is handled by the download path (`curl` sets no quarantine flag,
+  terminal command first) and hints; signing (rcodesign in the builder) stays a
+  later option.
+- **Targets behind one interface** (`claude-desktop`, `claude-code`, `codex`;
+  `setup`, `on`, `off`, `update`; `status` global). Claude Code's on/off is new
+  behaviour: a `gateway-switch-state.json` next to `settings.json` holds the
+  managed keys of both modes, so after `off` it holds the **gateway token** and
+  is protected like `settings.json` (0600 / Windows ACL) and named in the
+  do-not-share warnings. Neither switch contacts the gateway.
+- **macOS Codex lookup prefers the app bundles** (`/Applications`, then
+  `~/Applications`) over `PATH`: an outdated Homebrew `codex` otherwise hid the
+  newer app-bundled one.
+- **`jsonobj` preserves key order** for user-edited JSON (`claude_desktop_config.json`
+  with `mcpServers`); sorted keys were rejected.
+- **The token is validated before anything is written** (GET on the model
+  endpoints; 401/403 → "token rejected", re-prompt), is entered masked (`*` per
+  character) and never appears in argv, logs, URLs or the downloaded config.
+
+**Rejected:**
+
+- **URL embedded at build time (`-ldflags -X`).** One file, but one binary per
+  gateway; a generic binary was preferred.
+- **Patching the URL into the binary on download.** Breaks the ad-hoc code
+  signature on darwin/arm64 and the manifest SHA-256.
+- **Signing and notarising now.** Needs an Apple Developer account that does
+  not exist; deferred.
+- **Visible fallback when raw mode is unavailable.** The token must never echo;
+  the program aborts instead, as the scripts did.
+
+**Consequence:**
+
+- Unsigned macOS and Windows binaries meet Gatekeeper and SmartScreen when
+  downloaded in a browser; this applies to the server-agent as well.
+- The client config formats are undocumented and move with application versions
+  ([Risks](11-risks-and-technical-debt.md#111-operational-risks)).
+- The plain-HTTP rule makes a manually configured non-loopback `http` Codex
+  provider impossible to update with the tool.
+- A third Go module in CI, Sonar, the pre-commit hook and the builder
+  ([Development Tooling & Quality Gates](cross-cutting/development-and-quality.md)).
+
+→ [Building Blocks §5.5](05-building-block-view.md#55-level-2--gateway-connect-components),
+[Deployment §7.7](07-deployment-view.md#77-gateway-connect-distribution),
+[HTTP API Surface](reference/api-surface.md), the user guide
+[`gateway-connect/README.md`](../../gateway-connect/README.md).

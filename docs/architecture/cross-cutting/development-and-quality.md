@@ -13,9 +13,9 @@ demand). Everything below is runnable headlessly by a coding agent.
 
 | Tool | Version | Used for |
 |---|---|---|
-| Go | 1.26+ | `gateway/backend` (`op-ai-gateway`, declares go 1.25.0) and `server-agent` (`op-ai-server-agent`, declares go 1.26) |
+| Go | 1.26+ | `gateway/backend` (`op-ai-gateway`, declares go 1.25.0), `server-agent` (`op-ai-server-agent`, declares go 1.26) and `gateway-connect` (`op-ai-gateway-connect`, declares go 1.26) |
 | Node.js / npm | Node 26 (LTS) | `gateway/frontend` (React/TS/Vite) and `gateway/e2e` (Playwright) |
-| golangci-lint | v2 (pinned in CI, currently v2.15.0) | Go formatting (`fmt`, gofumpt-based) + linting, both modules; CI pins Go 1.26 |
+| golangci-lint | v2 (pinned in CI, currently v2.15.0) | Go formatting (`fmt`, gofumpt-based) + linting, all three Go modules; CI pins Go 1.26 |
 | Docker | any recent | Deploy images, the Postgres test env, the local SonarQube server |
 | sonar-scanner | 8.0.1+ (optional) | The local SonarQube gate's native scanner, the default on arm64 hosts ([§7.3](#73-scanner-modes-docker-and-native)); `brew install sonar-scanner` |
 
@@ -80,12 +80,12 @@ screenshots in the same branch.
 | Target | What it does |
 |---|---|
 | `make test` | `test-go` + `test-ui` |
-| `make test-go` | `go test ./...` in `gateway/backend`, then in `server-agent` |
+| `make test-go` | `go test ./...` in `gateway/backend`, then in `server-agent`, then in `gateway-connect` |
 | `make test-ui` | `vitest run` in `gateway/frontend` |
 | `make test-e2e` | The base Playwright suite in `gateway/e2e` |
-| `make fmt` / `make lint-fix` | `golangci-lint fmt` / `run --fix` across both Go modules |
+| `make fmt` / `make lint-fix` | `golangci-lint fmt` / `run --fix` across all three Go modules |
 | `make lint` | `lint-go` + `lint-docs` — everything lintable |
-| `make lint-go` | `golangci-lint run` across both Go modules |
+| `make lint-go` | `golangci-lint run` across all three Go modules |
 | `make lint-docs` | The docs consistency check — see [§4.1](#41-documentation-consistency-make-lint-docs) |
 | `make lint-install` | Installs the pinned golangci-lint |
 | `make hooks` | `git config core.hooksPath scripts/git-hooks` (enables the pre-commit hook) |
@@ -93,14 +93,21 @@ screenshots in the same branch.
 | `make run-gateway` | Runs the gateway alone |
 | `make sonar-up` … `sonar-down` | The local SonarQube gate — see [§7](#7-sonarqube-quality-gate-local) |
 
-`server-agent` is its own module: build/test with `go build ./...` /
-`go test ./...` from `server-agent/`.
+`server-agent` and `gateway-connect` are their own modules: build/test with
+`go build ./...` / `go test ./...` from `server-agent/` or `gateway-connect/`.
+`gateway-connect` is the third module wired into the lint, format and test
+targets, the CI Go job (its own step), the pre-commit hook, the Sonar scan
+(`sonar.sources`, `gateway-connect/coverage.out`) and the agent-builder
+([Deployment §7.7](../07-deployment-view.md#77-gateway-connect-distribution)).
+Its Codex integration tests skip when no native Codex binary is found, so CI
+covers the Codex setup paths only through the fake Codex fixture; run them
+locally with Codex installed.
 
 ## 4. Formatting & linting
 
 - **Go**: one shared `.golangci.yml` (v2 config) at the repo root, run **per
   module** (`cd gateway/backend && golangci-lint run`, likewise
-  `server-agent`). Formatting is `golangci-lint fmt` (gofumpt-based);
+  `server-agent` and `gateway-connect`). Formatting is `golangci-lint fmt` (gofumpt-based);
   `golangci-lint fmt --diff` is the check form used by CI and the hook.
 - **Frontend**: ESLint (flat config, `gateway/frontend/eslint.config.js`) and
   Prettier, via `npm run lint` / `lint:fix` / `format` / `format:check`. The
@@ -111,8 +118,8 @@ screenshots in the same branch.
   see [§4.1](#41-documentation-consistency-make-lint-docs).
 - **Pre-commit hook** (`scripts/git-hooks/pre-commit`, enabled by
   `make hooks`): when markdown or a `docs/architecture/` YAML file is staged,
-  runs the docs check; when Go files are staged, format-check + lint on both
-  modules. Skip a single commit with `--no-verify`.
+  runs the docs check; when Go files are staged, format-check + lint on all
+  three Go modules. Skip a single commit with `--no-verify`.
 - **Frontend bundle layout** (`gateway/frontend/vite.config.ts`): the
   production build splits the always-loaded vendor libraries (`mui`,
   `vendor`) from the app chunk via `manualChunks` for browser-cache
@@ -204,7 +211,7 @@ reports success on a broken corpus is worse than no checker.
 
 `.github/workflows/ci.yml` runs on every push and pull request:
 
-- **Go job** (backend + server-agent, each in its own working directory):
+- **Go job** (backend, server-agent and gateway-connect, each in its own working directory):
   `golangci-lint fmt --diff`, `golangci-lint run`, `go test ./...`.
 - **Docs job**: `sh scripts/check-docs.test.sh` then `./scripts/check-docs.sh`
   ([§4.1](#41-documentation-consistency-make-lint-docs)). No toolchain setup —
@@ -383,7 +390,7 @@ reports success on a broken corpus is worse than no checker.
 > the three e2e fixture Go modules
 > (`e2e-certificates/fakeacme`, `e2e-smtp/mailcatcher`,
 > `e2e-runtime/fixtures/stubserver`) are outside `make lint`/`make fmt`/`make
-> test-go` (which enumerate `gateway/backend` and `server-agent` only) and
+> test-go` (which enumerate `gateway/backend`, `server-agent` and `gateway-connect` only) and
 > outside `sonar.sources`, so they are formatted, vetted and linted only by hand
 > in the module directory — which is also why a new fixture module needs no
 > registration anywhere. A reader who sees a rich suite catalogue should not

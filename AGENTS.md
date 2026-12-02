@@ -96,7 +96,7 @@ Monorepo. Top-level directories:
   `sonar-project.properties`, and the gitignored `data/`, `.worktrees/`,
   `.sonar-local/`.
 
-The authoritative component/package breakdown (both Go modules and the
+The authoritative component/package breakdown (all three Go modules and the
 frontend) is
 [`docs/architecture/05-building-block-view.md`](docs/architecture/05-building-block-view.md).
 Do not record live branch, worktree, or in-progress-feature state in this
@@ -309,7 +309,7 @@ cd gateway/frontend
 npm run build
 ```
 
-Lint (Go on both modules + the docs consistency check; pre-commit hook via
+Lint (Go on all three modules + the docs consistency check; pre-commit hook via
 `make hooks`). `make lint-go` and `make lint-docs` run the halves separately:
 
 ```bash
