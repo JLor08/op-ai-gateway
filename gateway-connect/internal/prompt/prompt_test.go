@@ -7,8 +7,11 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func masked(t *testing.T, in string) (string, string, error) {
@@ -195,5 +198,44 @@ func TestChooseReasksOnInvalidAndZeroAborts(t *testing.T) {
 	}
 	if _, err := prompter("", &bytes.Buffer{}).Choose("Ziel", opts); !errors.Is(err, ErrAborted) {
 		t.Fatalf("eof: %v", err)
+	}
+}
+
+func TestRestoreActiveRestoresOnceDuringToken(t *testing.T) {
+	var restores atomic.Int32
+	pr, pw := io.Pipe()
+	var out bytes.Buffer
+	p := Prompter{
+		In:  bufio.NewReader(pr),
+		Out: &out,
+		MakeRaw: func() (func() error, error) {
+			return func() error { restores.Add(1); return nil }, nil
+		},
+	}
+	done := make(chan error, 1)
+	go func() { _, err := p.Token("T: "); done <- err }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		RestoreActive()
+		if restores.Load() > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	RestoreActive() // idempotent
+	if got := restores.Load(); got != 1 {
+		t.Fatalf("restores after RestoreActive = %d, want 1", got)
+	}
+	_, _ = pw.Write([]byte("\r"))
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := restores.Load(); got != 1 {
+		t.Fatalf("restores after Token = %d, want 1", got)
+	}
+	RestoreActive() // nothing active: no-op
+	if got := restores.Load(); got != 1 {
+		t.Fatalf("restores after idle RestoreActive = %d, want 1", got)
 	}
 }

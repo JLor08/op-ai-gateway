@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"golang.org/x/term"
 )
@@ -63,9 +64,45 @@ func (p Prompter) Token(label string) (string, error) {
 	if err != nil {
 		return "", ErrNoTerminal
 	}
-	defer func() { _ = restore() }()
+	once := activate(restore)
+	defer once()
 	_, _ = io.WriteString(p.Out, label)
 	return ReadMasked(p.In, p.Out)
+}
+
+var (
+	activeMu      sync.Mutex
+	activeRestore func()
+)
+
+// activate registers restore as the active raw-mode restorer and returns an
+// idempotent wrapper that also deregisters it.
+func activate(restore func() error) func() {
+	var once sync.Once
+	fn := func() {
+		once.Do(func() {
+			activeMu.Lock()
+			activeRestore = nil
+			activeMu.Unlock()
+			_ = restore()
+		})
+	}
+	activeMu.Lock()
+	activeRestore = fn
+	activeMu.Unlock()
+	return fn
+}
+
+// RestoreActive restores the terminal if a Token prompt currently holds raw
+// mode. It is safe to call from a signal handler goroutine and idempotent with
+// Token's own deferred restore.
+func RestoreActive() {
+	activeMu.Lock()
+	fn := activeRestore
+	activeMu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // Line prompts for one trimmed line; end of input aborts.

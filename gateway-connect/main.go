@@ -5,9 +5,15 @@
 package main
 
 import (
-	"fmt"
-	"op-ai-gateway-connect/internal/version"
+	"context"
+	"op-ai-gateway-connect/internal/cli"
+	"op-ai-gateway-connect/internal/prompt"
+	"op-ai-gateway-connect/internal/target"
 	"os"
+	"os/signal"
+	"runtime"
+	"syscall"
+	"time"
 )
 
 func main() {
@@ -15,10 +21,39 @@ func main() {
 }
 
 func run(args []string) int {
-	if len(args) == 1 && args[0] == "--version" {
-		fmt.Println("gateway-connect " + version.Version)
-		return 0
-	}
-	fmt.Fprintln(os.Stderr, "usage: gateway-connect --version")
-	return 2
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, shutdownSignals()...)
+	go func() {
+		<-sigs
+		// Raw mode would otherwise survive the exit and leave echo off.
+		prompt.RestoreActive()
+		cancel()
+		os.Exit(130)
+	}()
+
+	home, _ := os.UserHomeDir()
+	exe, _ := os.Executable()
+	cwd, _ := os.Getwd()
+	return cli.Run(ctx, args, cli.Deps{
+		Targets: []target.Target{},
+		Prompt:  prompt.NewStdio(),
+		Env: target.Env{
+			Home:   home,
+			Getenv: os.Getenv,
+			GOOS:   runtime.GOOS,
+			Out:    os.Stdout,
+			Now:    time.Now,
+		},
+		ExePath: exe,
+		Cwd:     cwd,
+		Err:     os.Stderr,
+	})
+}
+
+// shutdownSignals are the signals that end the program; Ctrl+C in a raw-mode
+// token prompt arrives as a byte instead and is handled by the prompt.
+func shutdownSignals() []os.Signal {
+	return append([]os.Signal{os.Interrupt, syscall.SIGTERM}, extraShutdownSignals...)
 }
