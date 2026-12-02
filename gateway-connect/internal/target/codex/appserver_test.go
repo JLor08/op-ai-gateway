@@ -179,3 +179,26 @@ func assertReaped(t *testing.T, pidFile string) {
 		t.Fatalf("process %d still exists (not reaped)", pid)
 	}
 }
+
+func TestCLIJSONTimeoutReportsTimeout(t *testing.T) {
+	old := cliJSONTimeout
+	cliJSONTimeout = 100 * time.Millisecond
+	defer func() { cliJSONTimeout = old }()
+	t.Setenv("FAKECODEX_MODE", "hang")
+	start := time.Now()
+	_, err := CLIJSON(context.Background(), fakeBinary, "other")
+	if err == nil || !strings.Contains(err.Error(), "Zeitlimit") || strings.Contains(err.Error(), "Exit") {
+		t.Fatalf("got %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("took %v", time.Since(start))
+	}
+}
+
+func TestCLIJSONRejectsInvalidUTF8(t *testing.T) {
+	t.Setenv("FAKECODEX_MODE", "badutf8")
+	_, err := CLIJSON(context.Background(), fakeBinary, "other")
+	if err == nil || !strings.Contains(err.Error(), "JSON") || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("got %v", err)
+	}
+}

@@ -14,9 +14,11 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-const cliJSONTimeout = 60 * time.Second
+// cliJSONTimeout is a variable so tests can shorten it.
+var cliJSONTimeout = 60 * time.Second
 
 // CLIJSON runs the CLI (no shell) and decodes its UTF-8 JSON output. Failure
 // texts never contain the CLI's own output, which may hold credentials.
@@ -26,20 +28,21 @@ func CLIJSON(ctx context.Context, binary string, args ...string) (any, error) {
 	var stdout bytes.Buffer
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Stdout = &stdout
+	cmd.WaitDelay = time.Second // a descendant holding the pipe must not outlive the deadline
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, &targetutil.WrappedError{Msg: "Zeitlimit beim Aufruf von Codex erreicht.", Err: ctx.Err()}
+		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			return nil, targetutil.Fail(fmt.Sprintf("Codex-Aufruf fehlgeschlagen (Exit %d): %s",
 				exit.ExitCode(), strings.Join(args[:min(2, len(args))], " ")))
 		}
-		if ctx.Err() != nil {
-			return nil, &targetutil.WrappedError{Msg: "Zeitlimit beim Aufruf von Codex erreicht.", Err: ctx.Err()}
-		}
 		return nil, targetutil.Fail("Codex konnte nicht gestartet werden.")
 	}
 	var v any
 	data := bytes.TrimPrefix(stdout.Bytes(), []byte("\xef\xbb\xbf"))
-	if json.Unmarshal(data, &v) != nil {
+	if !utf8.Valid(data) || json.Unmarshal(data, &v) != nil {
 		return nil, targetutil.Fail("Codex liefert keine gültige JSON-Antwort.")
 	}
 	return v, nil

@@ -303,3 +303,30 @@ func TestNonExecutableExplicitIsRejected(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestStoreIsNotQueriedWhenEarlierCandidateHits(t *testing.T) {
+	local := `C:\Users\x\AppData\Local`
+	ffs := newFakeFS(`\`)
+	want := local + `\OpenAI\Codex\bin\h\codex.exe`
+	ffs.add(want, 1)
+	l := winLocator(ffs, map[string]string{"LOCALAPPDATA": local})
+	l.StoreLookup = func(context.Context) ([]string, error) {
+		t.Error("store queried despite cache hit")
+		return nil, nil
+	}
+	if got, err := l.Find(context.Background(), ""); err != nil || got != want {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestStoreIsQueriedOnlyAfterEarlierCandidatesMiss(t *testing.T) {
+	ffs := newFakeFS(`\`)
+	pkg := `E:\Pkg`
+	ffs.add(pkg+`\app\resources\codex.exe`, 1)
+	l := winLocator(ffs, map[string]string{"LOCALAPPDATA": `C:\L`})
+	calls := 0
+	l.StoreLookup = func(context.Context) ([]string, error) { calls++; return []string{pkg}, nil }
+	if got, err := l.Find(context.Background(), ""); err != nil || got != pkg+`\app\resources\codex.exe` || calls != 1 {
+		t.Fatalf("got %q, %v, calls=%d", got, err, calls)
+	}
+}

@@ -28,6 +28,8 @@ func main() {
 	case "args":
 		out, _ := json.Marshal(args)
 		fmt.Println(string(out))
+	case "badutf8":
+		fmt.Print("{\"a\":\"SECRET\xff\"}")
 	case "fail":
 		fmt.Println("SECRET-STDOUT")
 		fmt.Fprintln(os.Stderr, "SECRET-STDERR")

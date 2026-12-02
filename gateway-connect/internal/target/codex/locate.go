@@ -131,10 +131,16 @@ func (l Locator) Find(ctx context.Context, explicit string) (string, error) {
 	}
 
 	if l.windows() {
-		for _, c := range l.windowsCandidates(ctx) {
-			if bin, ok := l.nativePath(c); ok {
-				return bin, nil
+		var found string
+		l.windowsCandidates(ctx, func(c string) bool {
+			bin, ok := l.nativePath(c)
+			if ok {
+				found = bin
 			}
+			return ok
+		})
+		if found != "" {
+			return found, nil
 		}
 	}
 	names := []string{"codex"}
@@ -164,10 +170,10 @@ func (l Locator) Find(ctx context.Context, explicit string) (string, error) {
 		"auf die ausführbare Datei setzen (Windows: codex.exe, keine .cmd/.bat-Wrapper).")
 }
 
-// windowsCandidates lists the native-core locations in search order, never
+// windowsCandidates yields the native-core locations lazily in search order
+// (the Store is only queried once every earlier candidate was rejected), never
 // the desktop GUI executable or unfinished (dot-prefixed) extractions.
-func (l Locator) windowsCandidates(ctx context.Context) []string {
-	var out []string
+func (l Locator) windowsCandidates(ctx context.Context, yield func(string) bool) {
 	local := targetutil.Getenv(l.Env, "LOCALAPPDATA")
 	if local != "" {
 		cache := l.join(local, `OpenAI\Codex\bin`)
@@ -188,9 +194,13 @@ func (l Locator) windowsCandidates(ctx context.Context) []string {
 		}
 		sort.SliceStable(versions, func(i, j int) bool { return versions[i].mod.After(versions[j].mod) })
 		for _, v := range versions {
-			out = append(out, v.path)
+			if yield(v.path) {
+				return
+			}
 		}
-		out = append(out, l.join(cache, "codex.exe"))
+		if yield(l.join(cache, "codex.exe")) {
+			return
+		}
 	}
 
 	var roots []string
@@ -214,7 +224,9 @@ func (l Locator) windowsCandidates(ctx context.Context) []string {
 			`resources\codex.exe`, `resources\bin\codex.exe`,
 			`app\resources\codex.exe`, `app\resources\bin\codex.exe`, `bin\codex.exe`,
 		} {
-			out = append(out, l.join(root, rel))
+			if yield(l.join(root, rel)) {
+				return
+			}
 		}
 	}
 
@@ -233,11 +245,12 @@ func (l Locator) windowsCandidates(ctx context.Context) []string {
 				`app\resources\codex.exe`, `app\resources\bin\codex.exe`,
 				`resources\codex.exe`, `resources\bin\codex.exe`,
 			} {
-				out = append(out, l.join(root, rel))
+				if yield(l.join(root, rel)) {
+					return
+				}
 			}
 		}
 	}
-	return out
 }
 
 // isWindowsAbs reports whether p is a drive-letter or UNC path.
