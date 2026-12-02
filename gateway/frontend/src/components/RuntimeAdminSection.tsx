@@ -97,6 +97,7 @@ import {
 } from './shared/runtimeSpecTypeFlavors';
 import {
   decisionEmulationOffered,
+  runtimeSpecEmulationKind,
   decisionsModeForKind,
   decisionsModeOrDefault,
   decisionsPassthroughOffered,
@@ -3840,8 +3841,14 @@ export function RuntimeAdminSection({
       messages_mode: specMessagesMode,
       // Always sent: omitting them on this full-document PUT would reset them to
       // the defaults. passthrough is refused for llama_cpp, so it is coerced.
-      decisions_mode: decisionsModeForKind(specDecisionsMode, specType),
-      systemone_mode: systemOneModeForKind(specSystemOneMode, specType),
+      decisions_mode: decisionsModeForKind(
+        specDecisionsMode,
+        runtimeSpecEmulationKind(specType, binary, parseArgsText(argsText)),
+      ),
+      systemone_mode: systemOneModeForKind(
+        specSystemOneMode,
+        runtimeSpecEmulationKind(specType, binary, parseArgsText(argsText)),
+      ),
       // Two independent reasons to omit, and both must hold before the key is
       // sent.
       //
@@ -5598,7 +5605,9 @@ export function RuntimeAdminSection({
               systemOneMode={specSystemOneMode}
               decisionsPassthroughOffered={decisionsPassthroughOffered(specType)}
               systemOneTranslateOffered={systemOneTranslateOffered(specType)}
-              decisionEmulationOffered={decisionEmulationOffered(specType)}
+              decisionEmulationOffered={decisionEmulationOffered(
+                runtimeSpecEmulationKind(specType, binary, parseArgsText(argsText)),
+              )}
               onDecisionsModeChange={setSpecDecisionsMode}
               onSystemOneModeChange={setSpecSystemOneMode}
               onLiveTimingsChange={setSpecLiveTimings}

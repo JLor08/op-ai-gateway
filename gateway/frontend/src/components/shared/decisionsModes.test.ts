@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   decisionEmulationOffered,
+  runtimeSpecEmulationKind,
   decisionsModeForKind,
   decisionsPassthroughOffered,
   systemOneModeForKind,
@@ -48,5 +49,23 @@ describe('decision emulation predicate (#380)', () => {
     expect(decisionEmulationOffered(kind)).toBe(false);
     expect(decisionsModeForKind('emulate', kind)).toBe('auto');
     expect(systemOneModeForKind('emulate', kind)).toBe('auto');
+  });
+});
+
+describe('runtimeSpecEmulationKind (#380)', () => {
+  it('reads an Auto sglang binary with omni args as sglang_omni', () => {
+    expect(runtimeSpecEmulationKind('', '/opt/sglang', ['--model-type', 'omni'])).toBe(
+      'sglang_omni',
+    );
+    expect(runtimeSpecEmulationKind('', 'sglang', ['--model-type=omni'])).toBe('sglang_omni');
+    expect(
+      decisionEmulationOffered(runtimeSpecEmulationKind('', 'sglang', ['--model-type=omni'])),
+    ).toBe(false);
+  });
+  it('keeps everything else as the type alone says', () => {
+    expect(runtimeSpecEmulationKind('', 'sglang', ['--model-type', 'chat'])).toBe('');
+    expect(runtimeSpecEmulationKind('', 'vllm', ['--model-type=omni'])).toBe('');
+    expect(runtimeSpecEmulationKind('sglang', 'sglang', ['--model-type=omni'])).toBe('sglang');
+    expect(runtimeSpecEmulationKind('', 'sglang-omni', [])).toBe('');
   });
 });

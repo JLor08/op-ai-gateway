@@ -40,6 +40,8 @@ for (const locale of locales) {
     passthroughOffered = true,
     translateOffered = true,
     emulateOffered = false,
+    onDecisionsSpy,
+    onSystemOneSpy,
   }: {
     flavors?: string[];
     responses?: EndpointMode;
@@ -51,6 +53,8 @@ for (const locale of locales) {
     passthroughOffered?: boolean;
     translateOffered?: boolean;
     emulateOffered?: boolean;
+    onDecisionsSpy?: (mode: DecisionsMode) => void;
+    onSystemOneSpy?: (mode: SystemOneMode) => void;
   }) {
     const [apiFlavors, setApiFlavors] = useState<string[]>(flavors);
     const [responsesMode, setResponsesMode] = useState<EndpointMode>(responses);
@@ -75,8 +79,14 @@ for (const locale of locales) {
         decisionsPassthroughOffered={passthroughOffered}
         systemOneTranslateOffered={translateOffered}
         decisionEmulationOffered={emulateOffered}
-        onDecisionsModeChange={setDecisionsMode}
-        onSystemOneModeChange={setSystemOneMode}
+        onDecisionsModeChange={(m) => {
+          setDecisionsMode(m);
+          onDecisionsSpy?.(m);
+        }}
+        onSystemOneModeChange={(m) => {
+          setSystemOneMode(m);
+          onSystemOneSpy?.(m);
+        }}
       />
     );
   }
@@ -113,13 +123,24 @@ for (const locale of locales) {
   });
 
   it('selecting emulate stores the emulate mode (#380)', async () => {
-    render(<Harness flavors={['decisions']} emulateOffered />);
+    const onDecisions = vi.fn();
+    const onSystemOne = vi.fn();
+    render(
+      <Harness
+        flavors={['decisions']}
+        emulateOffered
+        onDecisionsSpy={onDecisions}
+        onSystemOneSpy={onSystemOne}
+      />,
+    );
     fireEvent.mouseDown(decisionsField());
     fireEvent.click(await screen.findByRole('option', { name: t.applicationModeEmulate }));
     expect(decisionsField()).toHaveTextContent(t.applicationModeEmulate);
+    expect(onDecisions).toHaveBeenLastCalledWith('emulate');
     fireEvent.mouseDown(systemOneField());
     fireEvent.click(await screen.findByRole('option', { name: t.applicationModeEmulate }));
     expect(systemOneField()).toHaveTextContent(t.applicationModeEmulate);
+    expect(onSystemOne).toHaveBeenLastCalledWith('emulate');
   });
 
   it('disables both decisions selects showing the defaults while the decisions flavor is unticked', () => {

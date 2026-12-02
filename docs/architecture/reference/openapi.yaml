@@ -1089,7 +1089,8 @@ paths:
         model's runtime spec must declare it too) and a mapping with a
         `decision` or a `decision_openai` verdict of `yes` (the derived
         `any_decision`; otherwise 404 `routing.model_not_capable`, an unprobed
-        model included). The effective `systemone_mode` (`auto`, `passthrough`,
+        model included; except a mapping whose effective `systemone_mode` is
+        `emulate`, for a token with `decisions_emulation`: no verdict needed). The effective `systemone_mode` (`auto`, `passthrough`,
         `translate`, `emulate`, `disabled`) then settles the route: passthrough to the
         upstream `/v1/systemone`, or translate to its `/v1/decisions`, or, for
         `emulate` on a self-hosted chat model and a token with

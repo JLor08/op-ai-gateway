@@ -62,6 +62,24 @@ export function decisionEmulationOffered(kind: string): boolean {
 }
 
 /**
+ * The kind the emulate guard judges a runtime spec form by. A HAND-COPY of the
+ * backend's routing.EffectiveRuntimeSpecType for the one case the type alone
+ * misses: under Auto (an empty type) a binary detected as sglang whose args
+ * hold `--model-type omni` or `--model-type=omni` is sglang_omni, which cannot
+ * emulate. An explicit type is taken as it is, as the backend does; an Auto
+ * binary that is no sglang binary keeps "" (the backend decides).
+ */
+export function runtimeSpecEmulationKind(type: string, binary: string, args: string[]): string {
+  if (type !== '') return type;
+  const name = (binary.trim().replace(/\/+$/, '').split('/').at(-1) ?? '').toLowerCase();
+  if (!name.includes('sglang') || /sgl[-_]omni|sglang[-_]omni/.test(name)) return type;
+  const omni = args.some(
+    (arg, i) => arg === '--model-type=omni' || (arg === '--model-type' && args[i + 1] === 'omni'),
+  );
+  return omni ? 'sglang_omni' : type;
+}
+
+/**
  * The mode to keep after the type changed: a selected passthrough becomes
  * "auto" for a kind that cannot serve it, anything else stays. Mirrors the
  * backend, which resets a stored passthrough on a type change to llama_cpp or
