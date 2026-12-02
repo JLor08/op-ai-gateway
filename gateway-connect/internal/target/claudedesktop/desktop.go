@@ -11,7 +11,6 @@ package claudedesktop
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io/fs"
 	"op-ai-gateway-connect/internal/claudecat"
 	"op-ai-gateway-connect/internal/fsx"
@@ -19,6 +18,7 @@ import (
 	"op-ai-gateway-connect/internal/gwurl"
 	"op-ai-gateway-connect/internal/jsonobj"
 	"op-ai-gateway-connect/internal/target"
+	"op-ai-gateway-connect/internal/targetutil"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -68,55 +68,29 @@ func (desktop) NeedsCredentials(a target.Action, _ target.Options) bool {
 	return a == target.ActionSetup
 }
 
-// wrappedError gives an OS error a German, credential-free message while
-// keeping the cause for errors.Is.
-type wrappedError struct {
-	msg string
-	err error
-}
-
-func (e *wrappedError) Error() string { return e.msg }
-
-func (e *wrappedError) Unwrap() error { return e.err }
-
-// translate replaces raw file-system errors (English, path-laden) with the
-// reference's German messages; all other errors pass through unchanged.
-func translate(err error, permission, generic string) error {
-	var pathErr *fs.PathError
-	var linkErr *os.LinkError
-	var sysErr *os.SyscallError
-	if err == nil || !errors.As(err, &pathErr) && !errors.As(err, &linkErr) && !errors.As(err, &sysErr) {
-		return err
-	}
-	if errors.Is(err, fs.ErrPermission) {
-		return &wrappedError{permission, err}
-	}
-	return &wrappedError{generic, err}
-}
-
 // libraryDir returns the explicit library dir (--config-library) or this
 // user's default one; hint names the options to give when neither exists.
 func libraryDir(env target.Env, dir, hint string) (string, error) {
 	if dir != "" {
-		return absolute(env, dir), nil
+		return targetutil.Absolute(env, dir), nil
 	}
 	dir = DefaultConfigLibrary(env)
 	if dir == "" {
-		return "", fail("Desktop-Bibliothek nicht automatisch erkannt; " + hint + " angeben.")
+		return "", targetutil.Fail("Desktop-Bibliothek nicht automatisch erkannt; " + hint + " angeben.")
 	}
-	return absolute(env, dir), nil
+	return targetutil.Absolute(env, dir), nil
 }
 
 func manifestPath(env target.Env, o target.Options) string {
 	if p := o.Extra["manifest"]; p != "" {
-		return absolute(env, p)
+		return targetutil.Absolute(env, p)
 	}
 	return filepath.Join(env.Home, ".claude", "desktop-gateway-models.json")
 }
 
 func backupRoot(env target.Env, o target.Options) string {
 	if p := o.Extra["backup-dir"]; p != "" {
-		return absolute(env, p)
+		return targetutil.Absolute(env, p)
 	}
 	return filepath.Join(env.Home, ".claude", "backups")
 }
@@ -135,18 +109,18 @@ func existingModels(config *jsonobj.Object) ([]claudecat.Model, map[string]*json
 	}
 	list, ok := v.([]any)
 	if !ok {
-		return nil, nil, fail("inferenceModels muss eine Liste sein.")
+		return nil, nil, targetutil.Fail("inferenceModels muss eine Liste sein.")
 	}
 	models := make([]claudecat.Model, 0, len(list))
 	byName := map[string]*jsonobj.Object{}
 	for _, e := range list {
 		entry, ok := e.(*jsonobj.Object)
 		if !ok {
-			return nil, nil, fail("Die vorhandene Desktop-Modellliste ist ungültig.")
+			return nil, nil, targetutil.Fail("Die vorhandene Desktop-Modellliste ist ungültig.")
 		}
 		m := make(claudecat.Model, entry.Len())
 		for _, k := range entry.Keys() {
-			m[k] = get(entry, k)
+			m[k] = targetutil.Get(entry, k)
 		}
 		if name, ok := m["name"].(string); ok {
 			byName[name] = entry
@@ -198,10 +172,10 @@ func validateToken(token string) error {
 		ascii = ascii && r < 128
 	}
 	if bad {
-		return fail("Der Gateway-Token ist leer oder enthält ungültige Zeichen.")
+		return targetutil.Fail("Der Gateway-Token ist leer oder enthält ungültige Zeichen.")
 	}
 	if !ascii {
-		return fail("Der Gateway-Token muss ASCII-Zeichen enthalten.")
+		return targetutil.Fail("Der Gateway-Token muss ASCII-Zeichen enthalten.")
 	}
 	return nil
 }
@@ -213,19 +187,19 @@ func setupScheme(s gatewayapi.AuthScheme) (gatewayapi.AuthScheme, error) {
 	case gatewayapi.Bearer, gatewayapi.XAPIKey:
 		return s, nil
 	}
-	return "", fail("Unbekanntes Authentifizierungsschema; erwartet bearer oder x-api-key.")
+	return "", targetutil.Fail("Unbekanntes Authentifizierungsschema; erwartet bearer oder x-api-key.")
 }
 
 // Setup creates or updates the gateway profile, writes the manifest and
 // activates third-party mode (port of setup_desktop_gateway.py run).
 func (desktop) Setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
 	res, err := setup(ctx, env, c, o)
-	return res, translate(err, msgSetupPermission, msgSetupFailed)
+	return res, targetutil.Translate(err, msgSetupPermission, msgSetupFailed)
 }
 
 func setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
 	if o.Extra["desktop-config"] != "" {
-		return target.Result{}, fail(msgDesktopConfigScope)
+		return target.Result{}, targetutil.Fail(msgDesktopConfigScope)
 	}
 	dir, err := libraryDir(env, o.Extra["config-library"], "--config-library")
 	if err != nil {
@@ -241,23 +215,23 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	_, manifestSeen := lib.expected.find(manifest)
 	if appSeen || manifestSeen || appPath == manifest ||
 		filepath.Dir(resolvePath(manifest)) == resolvePath(dir) {
-		return target.Result{}, fail(msgDistinct)
+		return target.Result{}, targetutil.Fail(msgDistinct)
 	}
-	appSnap, err := snapshot(appPath)
+	appSnap, err := targetutil.Snapshot(appPath)
 	if err != nil {
 		return target.Result{}, err
 	}
-	manifestSnap, err := snapshot(manifest)
+	manifestSnap, err := targetutil.Snapshot(manifest)
 	if err != nil {
 		return target.Result{}, err
 	}
 	lib.expected = append(lib.expected, appSnap, manifestSnap)
-	appConfig, err := objectOf(appSnap)
+	appConfig, err := targetutil.ObjectOf(appSnap)
 	if err != nil {
 		return target.Result{}, err
 	}
 	// Validate an existing manifest before the network, keeping corrupt data.
-	if _, err := objectOf(manifestSnap); err != nil {
+	if _, err := targetutil.ObjectOf(manifestSnap); err != nil {
 		return target.Result{}, err
 	}
 	existing, previous, err := existingModels(lib.config)
@@ -330,15 +304,15 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 // erasing profiles. It never contacts the gateway.
 func (desktop) Switch(_ context.Context, env target.Env, on bool, o target.Options) (target.Result, error) {
 	res, err := switchMode(env, on, o)
-	return res, translate(err, msgSetupPermission, msgSetupFailed)
+	return res, targetutil.Translate(err, msgSetupPermission, msgSetupFailed)
 }
 
 func switchMode(env target.Env, on bool, o target.Options) (target.Result, error) {
 	if o.Extra["auth-scheme"] != "" {
-		return target.Result{}, fail(msgAuthSchemeScope)
+		return target.Result{}, targetutil.Fail(msgAuthSchemeScope)
 	}
 	if o.Extra["desktop-config"] != "" {
-		return target.Result{}, fail(msgDesktopConfigScope)
+		return target.Result{}, targetutil.Fail(msgDesktopConfigScope)
 	}
 	dir, err := libraryDir(env, o.Extra["config-library"], "--config-library")
 	if err != nil {
@@ -349,29 +323,29 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 		return target.Result{}, err
 	}
 	appPath := filepath.Join(filepath.Dir(dir), appConfigName)
-	appSnap, err := snapshot(appPath)
+	appSnap, err := targetutil.Snapshot(appPath)
 	if err != nil {
 		return target.Result{}, err
 	}
 	lib.expected = append(lib.expected, appSnap)
-	appConfig, err := objectOf(appSnap)
+	appConfig, err := targetutil.ObjectOf(appSnap)
 	if err != nil {
 		return target.Result{}, err
 	}
 	config := lib.config
-	if truthy(get(lib.meta, "hybridPointer")) || bootstrapActive(config) {
-		return target.Result{}, fail("Das aktive Profil nutzt eine Bootstrap-/Organisationsverbindung. Den Modus dafür in Claude wechseln.")
+	if targetutil.Truthy(targetutil.Get(lib.meta, "hybridPointer")) || bootstrapActive(config) {
+		return target.Result{}, targetutil.Fail("Das aktive Profil nutzt eine Bootstrap-/Organisationsverbindung. Den Modus dafür in Claude wechseln.")
 	}
-	if mode := get(config, "deploymentMode"); mode != nil && mode != "any" || get(config, "disableDeploymentModeChooser") == true {
-		return target.Result{}, fail("Eine Modusvorgabe im aktiven Profil verhindert den freien Wechsel. Profil in Claude prüfen.")
+	if mode := targetutil.Get(config, "deploymentMode"); mode != nil && mode != "any" || targetutil.Get(config, "disableDeploymentModeChooser") == true {
+		return target.Result{}, targetutil.Fail("Eine Modusvorgabe im aktiven Profil verhindert den freien Wechsel. Profil in Claude prüfen.")
 	}
 	var want []desiredFile
 	mode, message := "1p", "Normaler Claude-Account ausgewählt. Claude vollständig neu starten; falls nötig dort anmelden."
 	if on {
-		if lib.configPath == "" || get(config, "inferenceProvider") != "gateway" {
-			return target.Result{}, fail("Kein aktives Gateway-Profil gespeichert. Zuerst Gateway einrichten oder das gewünschte Profil in Claude wählen.")
+		if lib.configPath == "" || targetutil.Get(config, "inferenceProvider") != "gateway" {
+			return target.Result{}, targetutil.Fail("Kein aktives Gateway-Profil gespeichert. Zuerst Gateway einrichten oder das gewünschte Profil in Claude wählen.")
 		}
-		base, _ := get(config, "inferenceGatewayBaseUrl").(string)
+		base, _ := targetutil.Get(config, "inferenceGatewayBaseUrl").(string)
 		root, err := gwurl.ClaudeRoot(base)
 		if err != nil {
 			return target.Result{}, err
@@ -400,7 +374,7 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 // or the default) together with the metadata snapshot it was selected from.
 func selectedConfig(env target.Env, explicit, library string) (string, *fsx.Snapshot, error) {
 	if explicit != "" {
-		return absolute(env, explicit), nil, nil
+		return targetutil.Absolute(env, explicit), nil, nil
 	}
 	dir, err := libraryDir(env, library, "--desktop-config oder --config-library")
 	if err != nil {
@@ -408,7 +382,7 @@ func selectedConfig(env target.Env, explicit, library string) (string, *fsx.Snap
 	}
 	metaPath := filepath.Join(dir, "_meta.json")
 	if !isFile(metaPath) {
-		return "", nil, fail("Keine aktive Claude-Konfigurationsbibliothek gefunden. Gateway-Profil in Claude einrichten " +
+		return "", nil, targetutil.Fail("Keine aktive Claude-Konfigurationsbibliothek gefunden. Gateway-Profil in Claude einrichten " +
 			"oder --desktop-config/--config-library angeben.")
 	}
 	snap, err := fsx.Read(metaPath)
@@ -422,30 +396,30 @@ func selectedConfig(env target.Env, explicit, library string) (string, *fsx.Snap
 	active := ""
 	ok := false
 	if meta, isObject := v.(*jsonobj.Object); isObject {
-		active, ok = get(meta, "appliedId").(string)
+		active, ok = targetutil.Get(meta, "appliedId").(string)
 	}
 	if !ok || !appliedIDPattern.MatchString(active) {
-		return "", nil, fail("Keine gültige appliedId in der Claude-Konfigurationsbibliothek.")
+		return "", nil, targetutil.Fail("Keine gültige appliedId in der Claude-Konfigurationsbibliothek.")
 	}
 	return filepath.Join(dir, active+".json"), &snap, nil
 }
 
 // gatewayCredentials extracts the stored static gateway connection.
 func gatewayCredentials(config *jsonobj.Object) (root, secret string, scheme gatewayapi.AuthScheme, err error) {
-	base, _ := get(config, "inferenceGatewayBaseUrl").(string)
+	base, _ := targetutil.Get(config, "inferenceGatewayBaseUrl").(string)
 	if base == "" {
-		return "", "", "", fail("inferenceGatewayBaseUrl fehlt.")
+		return "", "", "", targetutil.Fail("inferenceGatewayBaseUrl fehlt.")
 	}
 	if root, err = gwurl.ClaudeRoot(base); err != nil {
 		return "", "", "", err
 	}
 	kind, hasKind := config.Get("inferenceCredentialKind")
-	secret, ok := get(config, "inferenceGatewayApiKey").(string)
+	secret, ok := targetutil.Get(config, "inferenceGatewayApiKey").(string)
 	if hasKind && kind != "static" || !ok || strings.TrimSpace(secret) == "" {
-		return "", "", "", fail(msgNoStaticToken)
+		return "", "", "", targetutil.Fail(msgNoStaticToken)
 	}
 	if strings.ContainsAny(secret, "\r\n") {
-		return "", "", "", fail("Ungültiger statischer Gateway-Token.")
+		return "", "", "", targetutil.Fail("Ungültiger statischer Gateway-Token.")
 	}
 	scheme = gatewayapi.Bearer
 	if v, present := config.Get("inferenceGatewayAuthScheme"); present {
@@ -453,7 +427,7 @@ func gatewayCredentials(config *jsonobj.Object) (root, secret string, scheme gat
 		scheme = gatewayapi.AuthScheme(s)
 	}
 	if scheme != gatewayapi.Bearer && scheme != gatewayapi.XAPIKey {
-		return "", "", "", fail("Unbekanntes inferenceGatewayAuthScheme; erwartet bearer oder x-api-key.")
+		return "", "", "", targetutil.Fail("Unbekanntes inferenceGatewayAuthScheme; erwartet bearer oder x-api-key.")
 	}
 	return root, secret, scheme, nil
 }
@@ -462,12 +436,12 @@ func gatewayCredentials(config *jsonobj.Object) (root, secret string, scheme gat
 // the stored credentials (port of update_desktop_gateway_models.py run).
 func (desktop) Update(ctx context.Context, env target.Env, o target.Options) (target.Result, error) {
 	res, err := update(ctx, env, o)
-	return res, translate(err, msgUpdatePermission, msgUpdateFailed)
+	return res, targetutil.Translate(err, msgUpdatePermission, msgUpdateFailed)
 }
 
 func update(ctx context.Context, env target.Env, o target.Options) (target.Result, error) {
 	if o.Extra["auth-scheme"] != "" {
-		return target.Result{}, fail(msgAuthSchemeScope)
+		return target.Result{}, targetutil.Fail(msgAuthSchemeScope)
 	}
 	configPath, selection, err := selectedConfig(env, o.Extra["desktop-config"], o.Extra["config-library"])
 	if err != nil {
@@ -478,14 +452,14 @@ func update(ctx context.Context, env target.Env, o target.Options) (target.Resul
 		return target.Result{}, err
 	}
 	if !snap.Exists {
-		return target.Result{}, fail(msgConfigMissing + configPath)
+		return target.Result{}, targetutil.Fail(msgConfigMissing + configPath)
 	}
-	config, err := objectOf(snap)
+	config, err := targetutil.ObjectOf(snap)
 	if err != nil {
 		return target.Result{}, err
 	}
-	if get(config, "inferenceProvider") != "gateway" {
-		return target.Result{}, fail("Das aktive Desktop-Profil verwendet keinen Gateway-Provider.")
+	if targetutil.Get(config, "inferenceProvider") != "gateway" {
+		return target.Result{}, targetutil.Fail("Das aktive Desktop-Profil verwendet keinen Gateway-Provider.")
 	}
 	root, secret, scheme, err := gatewayCredentials(config)
 	if err != nil {
@@ -504,7 +478,7 @@ func update(ctx context.Context, env target.Env, o target.Options) (target.Resul
 		return target.Result{}, err
 	}
 	if hadAliases(existing) && !anyGenerated(rows) {
-		return target.Result{}, fail("Keine automatischen Aliase geliefert. Gateway-Schalter prüfen; bisherige Liste bleibt erhalten.")
+		return target.Result{}, targetutil.Fail("Keine automatischen Aliase geliefert. Gateway-Schalter prüfen; bisherige Liste bleibt erhalten.")
 	}
 	updated := jsonobj.DeepCopy(config).(*jsonobj.Object)
 	updated.Set("inferenceModels", modelList(models, previous))
@@ -520,7 +494,7 @@ func update(ctx context.Context, env target.Env, o target.Options) (target.Resul
 			return target.Result{}, err
 		}
 		if !now.Exists || !bytes.Equal(now.Data, selection.Data) {
-			return target.Result{}, fail("Das aktive Claude-Profil wurde parallel geändert. Abgleich erneut starten.")
+			return target.Result{}, targetutil.Fail("Das aktive Claude-Profil wurde parallel geändert. Abgleich erneut starten.")
 		}
 	}
 	synced, err := applySync(configPath, snap.Data, updated, manifestPath(env, o), catalog,
@@ -554,7 +528,7 @@ func hadAliases(models []claudecat.Model) bool {
 
 func anyGenerated(rows []gatewayapi.Row) bool {
 	for _, row := range rows {
-		if truthy(row["original_model_id"]) {
+		if targetutil.Truthy(row["original_model_id"]) {
 			return true
 		}
 	}
@@ -574,28 +548,28 @@ func (desktop) Status(_ context.Context, env target.Env, o target.Options) targe
 	}
 	st.Installed = true
 	if app, err := readObjectFile(filepath.Join(filepath.Dir(dir), appConfigName)); err == nil {
-		st.Active = get(app, "deploymentMode") == "3p"
+		st.Active = targetutil.Get(app, "deploymentMode") == "3p"
 	}
 	meta, err := readObjectFile(filepath.Join(dir, "_meta.json"))
 	if err != nil {
 		return st
 	}
-	active, _ := get(meta, "appliedId").(string)
+	active, _ := targetutil.Get(meta, "appliedId").(string)
 	if !appliedIDPattern.MatchString(active) {
 		return st
 	}
 	config, err := readObjectFile(filepath.Join(dir, active+".json"))
-	if err != nil || get(config, "inferenceProvider") != "gateway" {
+	if err != nil || targetutil.Get(config, "inferenceProvider") != "gateway" {
 		return st
 	}
 	st.Configured = true
-	if base, ok := get(config, "inferenceGatewayBaseUrl").(string); ok {
+	if base, ok := targetutil.Get(config, "inferenceGatewayBaseUrl").(string); ok {
 		if root, err := gwurl.ClaudeRoot(base); err == nil {
 			st.Detail = gwurl.ClaudeDisplayName(root)
 		}
 	}
 	if st.Detail == "" {
-		st.Detail, _ = get(config, "deploymentDisplayName").(string)
+		st.Detail, _ = targetutil.Get(config, "deploymentDisplayName").(string)
 	}
 	return st
 }
@@ -609,5 +583,5 @@ func readObjectFile(path string) (*jsonobj.Object, error) {
 	if !snap.Exists {
 		return nil, fs.ErrNotExist
 	}
-	return objectOf(snap)
+	return targetutil.ObjectOf(snap)
 }

@@ -9,9 +9,7 @@ package claudecode
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io/fs"
 	"op-ai-gateway-connect/internal/claudecat"
 	"op-ai-gateway-connect/internal/fsx"
 	"op-ai-gateway-connect/internal/gatewayapi"
@@ -19,6 +17,7 @@ import (
 	"op-ai-gateway-connect/internal/jsonobj"
 	"op-ai-gateway-connect/internal/target"
 	"op-ai-gateway-connect/internal/target/claudedesktop"
+	"op-ai-gateway-connect/internal/targetutil"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,18 +29,17 @@ const (
 	prefixSync  = "cli-gateway-sync-"
 	stateName   = "state.json"
 
-	msgRestart       = "Claude Code im Terminal neu starten und /model öffnen."
-	msgCurrent       = "Die CLI-Modellliste ist aktuell."
-	msgChanged       = "Claude-Dateien wurden parallel geändert; Einrichtung erneut starten."
-	msgDistinct      = "CLI-Einstellungen und Desktop-Quelldateien müssen verschiedene Dateien sein."
-	msgDesktopScope  = "--desktop-config/--config-library erfordern --from-desktop."
-	msgUpdateScope   = "--from-desktop, --desktop-config und --config-library sind nur bei der Einrichtung möglich."
-	msgAuthScope     = "--auth-scheme ist nur bei der Einrichtung möglich."
-	msgTokenInvalid  = "Der Gateway-Token ist leer oder enthält ungültige Zeichen."
-	msgTokenASCII    = "Der Gateway-Token muss ASCII-Zeichen enthalten."
-	msgOneToken      = "Genau einen Gateway-Token in den CLI-Einstellungen hinterlegen; zuerst gateway-connect claude-code setup ausführen."
-	msgRestrictions  = "Vorhandene Modellbeschränkungen bleiben aktiv und können die Auswahl einschränken."
-	msgSymlinkTarget = "Zieldateien dürfen keine symbolischen Links sein."
+	msgRestart      = "Claude Code im Terminal neu starten und /model öffnen."
+	msgCurrent      = "Die CLI-Modellliste ist aktuell."
+	msgChanged      = "Claude-Dateien wurden parallel geändert; Einrichtung erneut starten."
+	msgDistinct     = "CLI-Einstellungen und Desktop-Quelldateien müssen verschiedene Dateien sein."
+	msgDesktopScope = "--desktop-config/--config-library erfordern --from-desktop."
+	msgUpdateScope  = "--from-desktop, --desktop-config und --config-library sind nur bei der Einrichtung möglich."
+	msgAuthScope    = "--auth-scheme ist nur bei der Einrichtung möglich."
+	msgTokenInvalid = "Der Gateway-Token ist leer oder enthält ungültige Zeichen."
+	msgTokenASCII   = "Der Gateway-Token muss ASCII-Zeichen enthalten."
+	msgOneToken     = "Genau einen Gateway-Token in den CLI-Einstellungen hinterlegen; zuerst gateway-connect claude-code setup ausführen."
+	msgRestrictions = "Vorhandene Modellbeschränkungen bleiben aktiv und können die Auswahl einschränken."
 )
 
 // German user-facing messages containing "Konfiguration", which misspell
@@ -91,86 +89,18 @@ func (code) NeedsCredentials(a target.Action, o target.Options) bool {
 	return a == target.ActionSetup && !fromDesktop(o)
 }
 
-// wrappedError gives an OS error a German, credential-free message while
-// keeping the cause for errors.Is.
-type wrappedError struct {
-	msg string
-	err error
-}
-
-func (e *wrappedError) Error() string { return e.msg }
-
-func (e *wrappedError) Unwrap() error { return e.err }
-
-// translate replaces raw file-system errors (English, path-laden) with the
-// reference's German message; all other errors pass through unchanged.
-func translate(err error) error {
-	var pathErr *fs.PathError
-	var linkErr *os.LinkError
-	var sysErr *os.SyscallError
-	if err == nil || !errors.As(err, &pathErr) && !errors.As(err, &linkErr) && !errors.As(err, &sysErr) {
-		return err
-	}
-	return &wrappedError{msgSetupFailed, err}
-}
-
-// absolute expands "~" and makes p absolute without resolving symlinks.
-func absolute(env target.Env, p string) string {
-	p = expandUser(env, p)
-	if abs, err := filepath.Abs(p); err == nil {
-		return abs
-	}
-	return p
-}
-
 func settingsPath(env target.Env, o target.Options) string {
 	if p := o.Extra["settings"]; p != "" {
-		return absolute(env, p)
+		return targetutil.Absolute(env, p)
 	}
-	return absolute(env, DefaultSettingsPath(env))
+	return targetutil.Absolute(env, DefaultSettingsPath(env))
 }
 
 func backupRoot(env target.Env, o target.Options, settings string) string {
 	if p := o.Extra["backup-dir"]; p != "" {
-		return absolute(env, p)
+		return targetutil.Absolute(env, p)
 	}
 	return filepath.Join(filepath.Dir(settings), "backups")
-}
-
-// snapshot reads a target file, refusing symbolic links.
-func snapshot(path string) (fsx.Snapshot, error) {
-	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fsx.Snapshot{}, fail(msgSymlinkTarget)
-	}
-	return fsx.Read(path)
-}
-
-// objectOf decodes a snapshot that must hold a JSON object (key order
-// kept); a missing file is an empty object.
-func objectOf(s fsx.Snapshot) (*jsonobj.Object, error) {
-	if !s.Exists {
-		return &jsonobj.Object{}, nil
-	}
-	return jsonobj.DecodeObject(s.Data)
-}
-
-// truthy mirrors Python truthiness for decoded JSON values.
-func truthy(v any) bool {
-	switch t := v.(type) {
-	case nil:
-		return false
-	case bool:
-		return t
-	case string:
-		return t != ""
-	case json.Number:
-		return strings.Trim(t.String(), "0.-+eE") != ""
-	case *jsonobj.Object:
-		return t.Len() > 0
-	case []any:
-		return len(t) > 0
-	}
-	return true
 }
 
 // sameFile reports whether a and b are the same existing file (also across
@@ -190,10 +120,10 @@ func checkTypedToken(token string) error {
 		ascii = ascii && r < 128
 	}
 	if bad {
-		return fail(msgTokenInvalid)
+		return targetutil.Fail(msgTokenInvalid)
 	}
 	if !ascii {
-		return fail(msgTokenASCII)
+		return targetutil.Fail(msgTokenASCII)
 	}
 	return nil
 }
@@ -203,7 +133,7 @@ func setupScheme(s gatewayapi.AuthScheme) (gatewayapi.AuthScheme, error) {
 		return gatewayapi.Bearer, nil
 	}
 	if !validScheme(s) {
-		return "", fail(msgUnknownScheme)
+		return "", targetutil.Fail(msgUnknownScheme)
 	}
 	return s, nil
 }
@@ -220,12 +150,12 @@ func credentialsFromSettings(current *jsonobj.Object) (credentials, error) {
 	if err != nil {
 		return credentials{}, err
 	}
-	bearer, _ := get(env, "ANTHROPIC_AUTH_TOKEN").(string)
-	apiKey, _ := get(env, "ANTHROPIC_API_KEY").(string)
+	bearer, _ := targetutil.Get(env, "ANTHROPIC_AUTH_TOKEN").(string)
+	apiKey, _ := targetutil.Get(env, "ANTHROPIC_API_KEY").(string)
 	if (bearer != "") == (apiKey != "") {
-		return credentials{}, fail(msgOneToken)
+		return credentials{}, targetutil.Fail(msgOneToken)
 	}
-	base, _ := get(env, "ANTHROPIC_BASE_URL").(string)
+	base, _ := targetutil.Get(env, "ANTHROPIC_BASE_URL").(string)
 	root, err := gwurl.ClaudeRoot(base)
 	if err != nil {
 		return credentials{}, err
@@ -242,7 +172,7 @@ func credentialsFromSettings(current *jsonobj.Object) (credentials, error) {
 // setup_cli_gateway.py run).
 func (code) Setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
 	res, err := setup(ctx, env, c, o)
-	return res, translate(err)
+	return res, targetutil.Translate(err, msgSetupFailed, msgSetupFailed)
 }
 
 func setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
@@ -258,14 +188,14 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 		return syncSettings(ctx, env, o, path, &credentials{p.Root, p.Token, p.Scheme}, p.Models, p.Sources, prefixSetup)
 	}
 	if o.Extra["desktop-config"] != "" || o.Extra["config-library"] != "" {
-		return target.Result{}, fail(msgDesktopScope)
+		return target.Result{}, targetutil.Fail(msgDesktopScope)
 	}
 	// Refuse a malformed destination before using the credentials.
-	snap, err := snapshot(path)
+	snap, err := targetutil.Snapshot(path)
 	if err != nil {
 		return target.Result{}, err
 	}
-	if _, err := objectOf(snap); err != nil {
+	if _, err := targetutil.ObjectOf(snap); err != nil {
 		return target.Result{}, err
 	}
 	root, err := gwurl.ClaudeRoot(c.Root)
@@ -284,20 +214,20 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 
 // Switch is not supported yet (Supports reports false for on/off).
 func (code) Switch(context.Context, target.Env, bool, target.Options) (target.Result, error) {
-	return target.Result{}, fail("Claude Code (Terminal) unterstützt on/off noch nicht.")
+	return target.Result{}, targetutil.Fail("Claude Code (Terminal) unterstützt on/off noch nicht.")
 }
 
 // Update refreshes the model list with the credentials stored in
 // settings.json (port of update_cli_gateway_models.py main).
 func (code) Update(ctx context.Context, env target.Env, o target.Options) (target.Result, error) {
 	if o.Extra["auth-scheme"] != "" {
-		return target.Result{}, fail(msgAuthScope)
+		return target.Result{}, targetutil.Fail(msgAuthScope)
 	}
 	if fromDesktop(o) || o.Extra["desktop-config"] != "" || o.Extra["config-library"] != "" {
-		return target.Result{}, fail(msgUpdateScope)
+		return target.Result{}, targetutil.Fail(msgUpdateScope)
 	}
 	res, err := syncSettings(ctx, env, o, settingsPath(env, o), nil, nil, nil, prefixSync)
-	return res, translate(err)
+	return res, targetutil.Translate(err, msgSetupFailed, msgSetupFailed)
 }
 
 // syncSettings is the reference's sync_settings: validate the local
@@ -308,11 +238,11 @@ func (code) Update(ctx context.Context, env target.Env, o target.Options) (targe
 func syncSettings(ctx context.Context, env target.Env, o target.Options, path string, cred *credentials,
 	seed []claudecat.Model, sources []fsx.Snapshot, prefix string,
 ) (target.Result, error) {
-	snap, err := snapshot(path)
+	snap, err := targetutil.Snapshot(path)
 	if err != nil {
 		return target.Result{}, err
 	}
-	current, err := objectOf(snap)
+	current, err := targetutil.ObjectOf(snap)
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -331,7 +261,7 @@ func syncSettings(ctx context.Context, env target.Env, o target.Options, path st
 	}
 	for _, s := range sources {
 		if sameFile(path, s.Path) {
-			return target.Result{}, fail(msgDistinct)
+			return target.Result{}, targetutil.Fail(msgDistinct)
 		}
 	}
 	rows, enrichment, warnings, err := claudecat.Fetch(ctx, gatewayapi.New(cred.token, cred.scheme, o.Timeout), cred.root)
@@ -342,11 +272,11 @@ func syncSettings(ctx context.Context, env target.Env, o target.Options, path st
 	if err != nil {
 		return target.Result{}, err
 	}
-	if truthy(get(current, "availableModels")) || truthy(get(current, "deniedModels")) {
+	if targetutil.Truthy(targetutil.Get(current, "availableModels")) || targetutil.Truthy(targetutil.Get(current, "deniedModels")) {
 		warnings = append(warnings, msgRestrictions)
 	}
 	for _, k := range externalVariables {
-		if getenv(env, k) != "" {
+		if targetutil.Getenv(env, k) != "" {
 			warnings = append(warnings, msgExternalVars)
 			break
 		}
@@ -355,7 +285,7 @@ func syncSettings(ctx context.Context, env target.Env, o target.Options, path st
 	for _, s := range append(slices.Clone(sources), snap) {
 		if err := s.Check(); err != nil {
 			if errors.Is(err, fsx.ErrConcurrentEdit) {
-				err = fail(msgChanged)
+				err = targetutil.Fail(msgChanged)
 			}
 			return target.Result{}, err
 		}
@@ -370,7 +300,7 @@ func syncSettings(ctx context.Context, env target.Env, o target.Options, path st
 			DryRun: o.DryRun, Now: env.Now,
 		})
 		if errors.Is(err, fsx.ErrConcurrentEdit) {
-			err = fail(msgChanged)
+			err = targetutil.Fail(msgChanged)
 		}
 		if err != nil {
 			return target.Result{}, err
@@ -405,11 +335,11 @@ func (code) Status(_ context.Context, env target.Env, o target.Options) target.S
 	if err != nil {
 		return st
 	}
-	envObj, _ := get(current, "env").(*jsonobj.Object)
+	envObj, _ := targetutil.Get(current, "env").(*jsonobj.Object)
 	if envObj == nil {
 		return st
 	}
-	base, _ := get(envObj, "ANTHROPIC_BASE_URL").(string)
+	base, _ := targetutil.Get(envObj, "ANTHROPIC_BASE_URL").(string)
 	if base == "" {
 		return st
 	}

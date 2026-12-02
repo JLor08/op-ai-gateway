@@ -7,40 +7,11 @@ import (
 	"errors"
 	"io/fs"
 	"op-ai-gateway-connect/internal/target"
+	"op-ai-gateway-connect/internal/targetutil"
 	"os"
 	"path/filepath"
 	"strings"
 )
-
-func getenv(env target.Env, key string) string {
-	if env.Getenv == nil {
-		return ""
-	}
-	return env.Getenv(key)
-}
-
-// expandUser replaces a leading "~" with the user's home directory.
-func expandUser(env target.Env, p string) string {
-	if p == "~" {
-		return env.Home
-	}
-	if rest, ok := strings.CutPrefix(p, "~/"); ok {
-		return filepath.Join(env.Home, rest)
-	}
-	if rest, ok := strings.CutPrefix(p, `~\`); ok && env.GOOS == "windows" {
-		return filepath.Join(env.Home, rest)
-	}
-	return p
-}
-
-// absolute expands "~" and makes p absolute without resolving symlinks.
-func absolute(env target.Env, p string) string {
-	p = expandUser(env, p)
-	if abs, err := filepath.Abs(p); err == nil {
-		return abs
-	}
-	return p
-}
 
 func isFile(p string) bool {
 	fi, err := os.Stat(p)
@@ -52,16 +23,16 @@ func isFile(p string) bool {
 // without a Desktop app.
 func DefaultConfigLibrary(env target.Env) string {
 	// Desktop uses this override directly: no Claude-3p suffix.
-	if override := getenv(env, "CLAUDE_USER_DATA_DIR"); override != "" {
-		return filepath.Join(expandUser(env, override), "configLibrary")
+	if override := targetutil.Getenv(env, "CLAUDE_USER_DATA_DIR"); override != "" {
+		return filepath.Join(targetutil.ExpandUser(env, override), "configLibrary")
 	}
 	switch env.GOOS {
 	case "windows":
-		local := getenv(env, "LOCALAPPDATA")
+		local := targetutil.Getenv(env, "LOCALAPPDATA")
 		if local == "" {
 			local = filepath.Join(env.Home, "AppData", "Local")
 		}
-		roaming := getenv(env, "APPDATA")
+		roaming := targetutil.Getenv(env, "APPDATA")
 		if roaming == "" {
 			roaming = filepath.Join(env.Home, "AppData", "Roaming")
 		}

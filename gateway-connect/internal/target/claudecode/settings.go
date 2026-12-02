@@ -11,19 +11,12 @@ import (
 	"op-ai-gateway-connect/internal/gwurl"
 	"op-ai-gateway-connect/internal/jsonobj"
 	"op-ai-gateway-connect/internal/target"
+	"op-ai-gateway-connect/internal/targetutil"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode/utf8"
 )
-
-// userError is a user-facing (German) failure; the type avoids ST1005 on
-// capitalised errors.New messages.
-type userError struct{ msg string }
-
-func (e *userError) Error() string { return e.msg }
-
-func fail(msg string) error { return &userError{msg} }
 
 const (
 	msgEnv            = "env in den CLI-Einstellungen muss ein Objekt mit Textwerten sein."
@@ -61,51 +54,24 @@ var familyPins = func() []familyPin {
 	return out
 }()
 
-func getenv(env target.Env, key string) string {
-	if env.Getenv == nil {
-		return ""
-	}
-	return env.Getenv(key)
-}
-
-// expandUser replaces a leading "~" with the user's home directory.
-func expandUser(env target.Env, p string) string {
-	if p == "~" {
-		return env.Home
-	}
-	if rest, ok := strings.CutPrefix(p, "~/"); ok {
-		return filepath.Join(env.Home, rest)
-	}
-	if rest, ok := strings.CutPrefix(p, `~\`); ok && env.GOOS == "windows" {
-		return filepath.Join(env.Home, rest)
-	}
-	return p
-}
-
 // DefaultSettingsPath is Claude Code's user settings file: settings.json in
 // $CLAUDE_CONFIG_DIR when set, else ~/.claude/settings.json.
 func DefaultSettingsPath(env target.Env) string {
-	if dir := getenv(env, "CLAUDE_CONFIG_DIR"); dir != "" {
-		return filepath.Join(expandUser(env, dir), "settings.json")
+	if dir := targetutil.Getenv(env, "CLAUDE_CONFIG_DIR"); dir != "" {
+		return filepath.Join(targetutil.ExpandUser(env, dir), "settings.json")
 	}
 	return filepath.Join(env.Home, ".claude", "settings.json")
-}
-
-// get returns obj[key], nil when absent.
-func get(obj *jsonobj.Object, key string) any {
-	v, _ := obj.Get(key)
-	return v
 }
 
 // validateSecret accepts a static token of printable ASCII without
 // surrounding whitespace.
 func validateSecret(secret string) error {
 	if strings.TrimSpace(secret) == "" || secret != strings.TrimSpace(secret) {
-		return fail(msgSecret)
+		return targetutil.Fail(msgSecret)
 	}
 	for _, r := range secret {
 		if r < 32 || r > 126 {
-			return fail(msgSecret)
+			return targetutil.Fail(msgSecret)
 		}
 	}
 	return nil
@@ -124,22 +90,22 @@ func settingsEnv(current *jsonobj.Object) (*jsonobj.Object, error) {
 	}
 	env, ok := v.(*jsonobj.Object)
 	if !ok {
-		return nil, fail(msgEnv)
+		return nil, targetutil.Fail(msgEnv)
 	}
 	for _, k := range env.Keys() {
-		if _, isString := get(env, k).(string); !isString {
-			return nil, fail(msgEnv)
+		if _, isString := targetutil.Get(env, k).(string); !isString {
+			return nil, targetutil.Fail(msgEnv)
 		}
 	}
 	for _, key := range providerFlags {
-		value, _ := get(env, key).(string)
+		value, _ := targetutil.Get(env, key).(string)
 		switch strings.ToLower(value) {
 		case "1", "true", "yes", "on":
-			return nil, fail("Ein anderer CLI-Provider ist aktiviert: " + key + ". Vor der Gateway-Einrichtung prüfen.")
+			return nil, targetutil.Fail("Ein anderer CLI-Provider ist aktiviert: " + key + ". Vor der Gateway-Einrichtung prüfen.")
 		}
 	}
-	if headers, _ := get(env, "ANTHROPIC_CUSTOM_HEADERS").(string); customAuthHeader.MatchString(headers) {
-		return nil, fail(msgCustomHeaders)
+	if headers, _ := targetutil.Get(env, "ANTHROPIC_CUSTOM_HEADERS").(string); customAuthHeader.MatchString(headers) {
+		return nil, targetutil.Fail(msgCustomHeaders)
 	}
 	return env, nil
 }
@@ -154,24 +120,24 @@ func pickerIndex(current *jsonobj.Object) ([]string, map[string]*jsonobj.Object,
 	}
 	picker, ok := v.(*jsonobj.Object)
 	if !ok {
-		return nil, nil, fail(msgPicker)
+		return nil, nil, targetutil.Fail(msgPicker)
 	}
-	list, ok := get(picker, "options").([]any)
+	list, ok := targetutil.Get(picker, "options").([]any)
 	if !ok {
-		return nil, nil, fail(msgPicker)
+		return nil, nil, targetutil.Fail(msgPicker)
 	}
 	names := make([]string, 0, len(list))
 	for _, e := range list {
 		option, ok := e.(*jsonobj.Object)
 		if !ok {
-			return nil, nil, fail(msgPickerEntries)
+			return nil, nil, targetutil.Fail(msgPickerEntries)
 		}
-		name, ok := get(option, "model").(string)
+		name, ok := targetutil.Get(option, "model").(string)
 		_, dup := indexed[name]
 		label, hasLabel := option.Get("label")
 		_, labelIsString := label.(string)
 		if !ok || strings.TrimSpace(name) == "" || name != strings.TrimSpace(name) || dup || hasLabel && !labelIsString {
-			return nil, nil, fail(msgPickerEntries)
+			return nil, nil, targetutil.Fail(msgPickerEntries)
 		}
 		indexed[name] = option
 		names = append(names, name)
@@ -254,7 +220,7 @@ func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayap
 	rows, enrichment []gatewayapi.Row, seed []claudecat.Model,
 ) (*jsonobj.Object, error) {
 	if current == nil {
-		return nil, fail(msgNotObject)
+		return nil, targetutil.Fail(msgNotObject)
 	}
 	root, err := gwurl.ClaudeRoot(root)
 	if err != nil {
@@ -264,7 +230,7 @@ func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayap
 		return nil, err
 	}
 	if !validScheme(scheme) {
-		return nil, fail(msgUnknownScheme)
+		return nil, targetutil.Fail(msgUnknownScheme)
 	}
 	currentEnv, err := settingsEnv(current)
 	if err != nil {
@@ -286,7 +252,7 @@ func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayap
 	existing := make([]claudecat.Model, 0, len(names)+len(seed))
 	for _, name := range names {
 		m := claudecat.Model{"name": name}
-		if label, _ := get(old[name], "label").(string); label != "" {
+		if label, _ := targetutil.Get(old[name], "label").(string); label != "" {
 			m["labelOverride"] = label
 		}
 		existing = append(existing, m)
@@ -324,7 +290,7 @@ func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayap
 		options = append(options, option)
 		offered[name] = true
 	}
-	selected, _ := get(current, "model").(string)
+	selected, _ := targetutil.Get(current, "model").(string)
 	if !offered[selected] {
 		selected = models[0]["name"].(string)
 		for _, m := range models {
@@ -352,7 +318,7 @@ func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayap
 	// route to offered IDs too, including when a token grants only local
 	// models.
 	for _, f := range familyPins {
-		if pinned, _ := get(env, f.key).(string); offered[pinned] {
+		if pinned, _ := targetutil.Get(env, f.key).(string); offered[pinned] {
 			continue
 		}
 		pick := selected
@@ -364,8 +330,8 @@ func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayap
 		}
 		env.Set(f.key, pick)
 	}
-	if pinned, _ := get(env, "ANTHROPIC_SMALL_FAST_MODEL").(string); !offered[pinned] {
-		env.Set("ANTHROPIC_SMALL_FAST_MODEL", get(env, "ANTHROPIC_DEFAULT_HAIKU_MODEL"))
+	if pinned, _ := targetutil.Get(env, "ANTHROPIC_SMALL_FAST_MODEL").(string); !offered[pinned] {
+		env.Set("ANTHROPIC_SMALL_FAST_MODEL", targetutil.Get(env, "ANTHROPIC_DEFAULT_HAIKU_MODEL"))
 	}
 
 	updated := jsonobj.DeepCopy(current).(*jsonobj.Object)

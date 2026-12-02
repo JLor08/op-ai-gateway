@@ -6,25 +6,17 @@ package claudedesktop
 import (
 	"bytes"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"op-ai-gateway-connect/internal/fsx"
 	"op-ai-gateway-connect/internal/gwurl"
 	"op-ai-gateway-connect/internal/jsonobj"
+	"op-ai-gateway-connect/internal/targetutil"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 )
-
-// userError is a user-facing (German) failure; the type avoids ST1005 on
-// capitalised errors.New messages.
-type userError struct{ msg string }
-
-func (e *userError) Error() string { return e.msg }
-
-func fail(msg string) error { return &userError{msg} }
 
 const (
 	msgSetupChanged = "Claude-Dateien wurden parallel geändert; Einrichtung erneut starten."
@@ -50,55 +42,6 @@ const (
 // profileID is the shape of Desktop-created profile IDs (UUIDs).
 var profileID = regexp.MustCompile(`^[a-f0-9-]{36}$`)
 
-// get returns obj[key], nil when absent.
-func get(obj *jsonobj.Object, key string) any {
-	v, _ := obj.Get(key)
-	return v
-}
-
-// truthy mirrors Python truthiness for decoded JSON values.
-func truthy(v any) bool {
-	switch t := v.(type) {
-	case nil:
-		return false
-	case bool:
-		return t
-	case string:
-		return t != ""
-	case json.Number:
-		return strings.Trim(t.String(), "0.-+eE") != ""
-	case *jsonobj.Object:
-		return t.Len() > 0
-	case map[string]any:
-		return len(t) > 0
-	case []any:
-		return len(t) > 0
-	}
-	return true
-}
-
-func isSymlink(p string) bool {
-	fi, err := os.Lstat(p)
-	return err == nil && fi.Mode()&os.ModeSymlink != 0
-}
-
-// snapshot reads a target file, refusing symbolic links.
-func snapshot(path string) (fsx.Snapshot, error) {
-	if isSymlink(path) {
-		return fsx.Snapshot{}, fail("Zieldateien dürfen keine symbolischen Links sein.")
-	}
-	return fsx.Read(path)
-}
-
-// objectOf decodes a snapshot that must hold a JSON object (key order
-// kept); a missing file is an empty object.
-func objectOf(s fsx.Snapshot) (*jsonobj.Object, error) {
-	if !s.Exists {
-		return &jsonobj.Object{}, nil
-	}
-	return jsonobj.DecodeObject(s.Data)
-}
-
 // snapshots is the ordered set of files a run based its decisions on.
 type snapshots []fsx.Snapshot
 
@@ -116,7 +59,7 @@ func (s snapshots) check() error {
 	for _, snap := range s {
 		if err := snap.Check(); err != nil {
 			if errors.Is(err, fsx.ErrConcurrentEdit) {
-				return fail(msgSetupChanged)
+				return targetutil.Fail(msgSetupChanged)
 			}
 			return err
 		}
@@ -126,8 +69,8 @@ func (s snapshots) check() error {
 
 // bootstrapActive reports an organisation-managed (bootstrap) profile.
 func bootstrapActive(config *jsonobj.Object) bool {
-	enabled := get(config, "bootstrapEnabled")
-	return enabled == true || truthy(get(config, "bootstrapUrl")) && enabled != false
+	enabled := targetutil.Get(config, "bootstrapEnabled")
+	return enabled == true || targetutil.Truthy(targetutil.Get(config, "bootstrapUrl")) && enabled != false
 }
 
 // library is the parsed state of a Desktop profile library.
@@ -145,7 +88,7 @@ type library struct {
 func (l *library) metaPath() string { return filepath.Join(l.dir, "_meta.json") }
 
 func (l *library) appliedID() string {
-	id, _ := get(l.meta, "appliedId").(string)
+	id, _ := targetutil.Get(l.meta, "appliedId").(string)
 	return id
 }
 
@@ -168,37 +111,37 @@ func readMeta(snap fsx.Snapshot, dir string) (*jsonobj.Object, error) {
 	if !snap.Exists {
 		// An orphaned library needs an explicit repair, not new metadata.
 		if hasJSONFiles(dir) {
-			return nil, fail("Profildateien ohne _meta.json gefunden; Bibliothek zuerst prüfen.")
+			return nil, targetutil.Fail("Profildateien ohne _meta.json gefunden; Bibliothek zuerst prüfen.")
 		}
 		meta := &jsonobj.Object{}
 		meta.Set("appliedId", "")
 		meta.Set("entries", []any{})
 		return meta, nil
 	}
-	meta, err := objectOf(snap)
+	meta, err := targetutil.ObjectOf(snap)
 	if err != nil {
 		return nil, err
 	}
-	entries, okEntries := get(meta, "entries").([]any)
-	active, okActive := get(meta, "appliedId").(string)
+	entries, okEntries := targetutil.Get(meta, "entries").([]any)
+	active, okActive := targetutil.Get(meta, "appliedId").(string)
 	if !okEntries || !okActive {
-		return nil, fail("Die Claude-Profilbibliothek hat kein gültiges Metadatenformat.")
+		return nil, targetutil.Fail("Die Claude-Profilbibliothek hat kein gültiges Metadatenformat.")
 	}
 	ids := map[string]bool{}
 	for _, e := range entries {
 		entry, ok := e.(*jsonobj.Object)
 		if !ok {
-			return nil, fail("Die Claude-Profilbibliothek enthält ungültige Profileinträge.")
+			return nil, targetutil.Fail("Die Claude-Profilbibliothek enthält ungültige Profileinträge.")
 		}
-		id, okID := get(entry, "id").(string)
-		_, okName := get(entry, "name").(string)
+		id, okID := targetutil.Get(entry, "id").(string)
+		_, okName := targetutil.Get(entry, "name").(string)
 		if !okID || !profileID.MatchString(id) || !okName || ids[id] {
-			return nil, fail("Die Claude-Profilbibliothek enthält ungültige Profileinträge.")
+			return nil, targetutil.Fail("Die Claude-Profilbibliothek enthält ungültige Profileinträge.")
 		}
 		ids[id] = true
 	}
 	if !ids[active] && (active != "" || len(entries) > 0) {
-		return nil, fail("Das aktive Claude-Profil fehlt in der Profilbibliothek.")
+		return nil, targetutil.Fail("Das aktive Claude-Profil fehlt in der Profilbibliothek.")
 	}
 	return meta, nil
 }
@@ -208,11 +151,11 @@ func readMeta(snap fsx.Snapshot, dir string) (*jsonobj.Object, error) {
 // bootstrap pointer. With activate=false the applied profile is only
 // inspected (configPath may be "") and nothing is created.
 func readLibrary(dir string, activate bool) (*library, error) {
-	if isSymlink(dir) {
-		return nil, fail("Die Konfigurationsbibliothek darf kein symbolischer Link sein.")
+	if targetutil.IsSymlink(dir) {
+		return nil, targetutil.Fail("Die Konfigurationsbibliothek darf kein symbolischer Link sein.")
 	}
 	l := &library{dir: dir, config: &jsonobj.Object{}}
-	metaSnap, err := snapshot(l.metaPath())
+	metaSnap, err := targetutil.Snapshot(l.metaPath())
 	if err != nil {
 		return nil, err
 	}
@@ -223,15 +166,15 @@ func readLibrary(dir string, activate bool) (*library, error) {
 	selected := ""
 	if applied := l.appliedID(); applied != "" {
 		activePath := filepath.Join(dir, applied+".json")
-		activeSnap, err := snapshot(activePath)
+		activeSnap, err := targetutil.Snapshot(activePath)
 		if err != nil {
 			return nil, err
 		}
 		if !activeSnap.Exists {
-			return nil, fail("Die aktive Claude-Profildatei fehlt; Bibliothek zuerst prüfen.")
+			return nil, targetutil.Fail("Die aktive Claude-Profildatei fehlt; Bibliothek zuerst prüfen.")
 		}
 		l.expected = append(l.expected, activeSnap)
-		active, err := objectOf(activeSnap)
+		active, err := targetutil.ObjectOf(activeSnap)
 		if err != nil {
 			return nil, err
 		}
@@ -239,7 +182,7 @@ func readLibrary(dir string, activate bool) (*library, error) {
 			l.configPath, l.config = activePath, active
 			return l, nil
 		}
-		if get(active, "inferenceProvider") == "gateway" && !bootstrapActive(active) {
+		if targetutil.Get(active, "inferenceProvider") == "gateway" && !bootstrapActive(active) {
 			l.config, selected = active, applied
 		}
 	}
@@ -254,16 +197,16 @@ func readLibrary(dir string, activate bool) (*library, error) {
 		entry := &jsonobj.Object{}
 		entry.Set("id", selected)
 		entry.Set("name", "Gateway")
-		l.meta.Set("entries", append(get(l.meta, "entries").([]any), entry))
+		l.meta.Set("entries", append(targetutil.Get(l.meta, "entries").([]any), entry))
 	}
 	l.configPath = filepath.Join(dir, selected+".json")
 	if _, seen := l.expected.find(l.configPath); !seen {
-		snap, err := snapshot(l.configPath)
+		snap, err := targetutil.Snapshot(l.configPath)
 		if err != nil {
 			return nil, err
 		}
 		if snap.Exists {
-			return nil, fail("Neue Profil-ID ist bereits vorhanden; Einrichtung erneut starten.")
+			return nil, targetutil.Fail("Neue Profil-ID ist bereits vorhanden; Einrichtung erneut starten.")
 		}
 		l.expected = append(l.expected, snap)
 	}
@@ -277,9 +220,9 @@ func readLibrary(dir string, activate bool) (*library, error) {
 func nameGateway(meta, config *jsonobj.Object, id, root string) string {
 	name := gwurl.ClaudeDisplayName(root)
 	config.Set("deploymentDisplayName", name)
-	entries, _ := get(meta, "entries").([]any)
+	entries, _ := targetutil.Get(meta, "entries").([]any)
 	for _, e := range entries {
-		if entry, ok := e.(*jsonobj.Object); ok && get(entry, "id") == id {
+		if entry, ok := e.(*jsonobj.Object); ok && targetutil.Get(entry, "id") == id {
 			entry.Set("name", name)
 			break
 		}
@@ -321,7 +264,7 @@ func applySetup(expected snapshots, want []desiredFile, o fsx.ApplyOptions) (fsx
 	for _, s := range expected {
 		k := sameFileKey(s.Path)
 		if keys[k] {
-			return fsx.ApplyResult{}, fail(msgDistinct)
+			return fsx.ApplyResult{}, targetutil.Fail(msgDistinct)
 		}
 		keys[k] = true
 	}
@@ -346,7 +289,7 @@ func applySetup(expected snapshots, want []desiredFile, o fsx.ApplyOptions) (fsx
 	o.StateName = stateName
 	res, err := fsx.Apply(changes, o)
 	if errors.Is(err, fsx.ErrConcurrentEdit) {
-		err = fail(msgSetupChanged)
+		err = targetutil.Fail(msgSetupChanged)
 	}
 	return res, err
 }
@@ -364,17 +307,17 @@ func applySync(configPath string, expected []byte, newConfig any,
 	manifestPath string, manifest any, o fsx.ApplyOptions,
 ) (syncResult, error) {
 	if sameFileKey(configPath) == sameFileKey(manifestPath) {
-		return syncResult{}, fail(msgSyncDistinct)
+		return syncResult{}, targetutil.Fail(msgSyncDistinct)
 	}
-	if isSymlink(configPath) || isSymlink(manifestPath) {
-		return syncResult{}, fail(msgSyncSymlink)
+	if targetutil.IsSymlink(configPath) || targetutil.IsSymlink(manifestPath) {
+		return syncResult{}, targetutil.Fail(msgSyncSymlink)
 	}
 	cfg, err := fsx.Read(configPath)
 	if err != nil {
 		return syncResult{}, err
 	}
 	if !cfg.Exists || !bytes.Equal(cfg.Data, expected) {
-		return syncResult{}, fail(msgSyncConfigEdited)
+		return syncResult{}, targetutil.Fail(msgSyncConfigEdited)
 	}
 	if _, err := jsonobj.Decode(expected); err != nil {
 		return syncResult{}, err
@@ -410,7 +353,7 @@ func applySync(configPath string, expected []byte, newConfig any,
 	o.Prefix, o.StateName = prefixSync, stateName
 	res.Apply, err = fsx.Apply(changes, o)
 	if errors.Is(err, fsx.ErrConcurrentEdit) {
-		err = fail(msgSyncEdited)
+		err = targetutil.Fail(msgSyncEdited)
 	}
 	return res, err
 }

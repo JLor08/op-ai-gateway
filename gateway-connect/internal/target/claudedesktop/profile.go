@@ -8,6 +8,7 @@ import (
 	"op-ai-gateway-connect/internal/fsx"
 	"op-ai-gateway-connect/internal/gatewayapi"
 	"op-ai-gateway-connect/internal/target"
+	"op-ai-gateway-connect/internal/targetutil"
 )
 
 // Profile is the static gateway connection stored in a Desktop profile,
@@ -34,20 +35,20 @@ func ReadActiveProfile(env target.Env, library, config string) (Profile, error) 
 	if err != nil {
 		return Profile{}, err
 	}
-	snap, err := snapshot(path)
+	snap, err := targetutil.Snapshot(path)
 	if err != nil {
 		return Profile{}, err
 	}
 	if !snap.Exists {
-		return Profile{}, fail(msgConfigMissing + path)
+		return Profile{}, targetutil.Fail(msgConfigMissing + path)
 	}
-	profile, err := objectOf(snap)
+	profile, err := targetutil.ObjectOf(snap)
 	if err != nil {
 		return Profile{}, err
 	}
 	kind, hasKind := profile.Get("inferenceCredentialKind")
-	if get(profile, "inferenceProvider") != "gateway" || hasKind && kind != "static" {
-		return Profile{}, fail("Das Desktop-Profil muss einen Gateway mit statischem Token verwenden.")
+	if targetutil.Get(profile, "inferenceProvider") != "gateway" || hasKind && kind != "static" {
+		return Profile{}, targetutil.Fail("Das Desktop-Profil muss einen Gateway mit statischem Token verwenden.")
 	}
 	root, token, scheme, err := gatewayCredentials(profile)
 	if err != nil {
