@@ -230,11 +230,17 @@ var (
 	// ErrVendorAccountShareUsageEnabledRequired: a PUT .../share-usage body without
 	// `enabled` (a 400, answered after the 404/403 gate; nothing is written).
 	ErrVendorAccountShareUsageEnabledRequired = errors.New("vendor_account.share_usage_enabled_required")
-	ErrVendorAccountAdminGroupRequired        = errors.New("vendor_account.admin_group_required")
-	ErrVendorAccountAdminGroupInvalid         = errors.New("vendor_account.admin_group_invalid")
-	ErrVendorAccountAdminGroupParentMismatch  = errors.New("vendor_account.admin_group_parent_mismatch")
-	ErrVendorAccountRootMismatch              = errors.New("vendor_account.root_mismatch")
-	ErrVendorAccountNotShared                 = errors.New("vendor_account.not_shared")
+	// ErrVendorAccountDecisionEmulationEnabledRequired: a PUT .../decision-emulation
+	// body without `enabled` (a 400, answered after the 404/403 gate).
+	ErrVendorAccountDecisionEmulationEnabledRequired = errors.New("vendor_account.decision_emulation_enabled_required")
+	// ErrVendorAccountDecisionEmulationUnsupported: the account is not an OpenAI
+	// subscription account (a 409; nothing is written).
+	ErrVendorAccountDecisionEmulationUnsupported = errors.New("vendor_account.decision_emulation_unsupported")
+	ErrVendorAccountAdminGroupRequired           = errors.New("vendor_account.admin_group_required")
+	ErrVendorAccountAdminGroupInvalid            = errors.New("vendor_account.admin_group_invalid")
+	ErrVendorAccountAdminGroupParentMismatch     = errors.New("vendor_account.admin_group_parent_mismatch")
+	ErrVendorAccountRootMismatch                 = errors.New("vendor_account.root_mismatch")
+	ErrVendorAccountNotShared                    = errors.New("vendor_account.not_shared")
 
 	// Subscription connect (the OAuth code-paste flow and the token import).
 	// ErrVendorAccountNotSubscription: connect operates on an auth_type
@@ -1296,6 +1302,10 @@ type TokenDTO struct {
 	// default and ungated like ClaudeModelAliases; always emitted so a client
 	// reading a token and writing it back preserves it.
 	DecisionsConfidenceNormalize bool `json:"decisions_confidence_normalize"`
+	// DecisionsEmulation opts the token into /v1/decisions answered by an emulation
+	// on an opted-in OpenAI subscription chat model (#380). Plain opt-in flag, off by
+	// default and ungated; always emitted.
+	DecisionsEmulation bool `json:"decisions_emulation"`
 	// ClaudeCodeUsageDisplay reports that the token's secret carries the Claude
 	// Code shape, so Claude Code shows the usage limits. Always emitted. It
 	// changes only through rotation (RotateTokenRequest).
@@ -1396,6 +1406,9 @@ type CreateTokenRequest struct {
 	// DecisionsConfidenceNormalize opts the token into recomputed decision
 	// confidence (see TokenDTO). Off when omitted.
 	DecisionsConfidenceNormalize bool `json:"decisions_confidence_normalize"`
+	// DecisionsEmulation opts the new token into the decision emulation (see
+	// TokenDTO). Off when omitted.
+	DecisionsEmulation bool `json:"decisions_emulation"`
 	// ClaudeCodeUsageDisplay gives the new token's secret the Claude Code shape
 	// (see claudeCodeTokenSecret). Off when omitted.
 	ClaudeCodeUsageDisplay bool `json:"claude_code_usage_display"`
@@ -1458,6 +1471,8 @@ type UpdateTokenRequest struct {
 	// DecisionsConfidenceNormalize: nil = keep the stored flag, a non-nil value
 	// replaces it.
 	DecisionsConfidenceNormalize *bool `json:"decisions_confidence_normalize,omitempty"`
+	// DecisionsEmulation: nil = keep the stored flag, a non-nil value replaces it.
+	DecisionsEmulation *bool `json:"decisions_emulation,omitempty"`
 	// ClaudeCodeUsageDisplay: nil or equal to the stored value = no-op; a
 	// different value is ErrTokenClaudeCodeUsageDisplayRequiresRotation (the
 	// secret has to change with it, see RotateTokenRequest).
@@ -1569,7 +1584,8 @@ type ModelDTO struct {
 	// application's and, for an agent-launched model with a spec, the spec's)
 	// and has its effective systemone mode not disabled
 	// (routing.MappingServesDecisionEndpoint): AND aggregation, fail-closed,
-	// exactly like Speech. It is
+	// exactly like Speech. An emulate route (#380) needs no verdict and counts
+	// only for a token with the decisions_emulation opt-in. It is
 	// decisionFlagsByName's result, the one decision fold ModelOffering.Capable
 	// asks too, and GET /v1/systemone/models lists only the rows that carry it.
 	// Always present, like its sibling flags.
@@ -2126,6 +2142,7 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 		ClaudeModelAliases:           req.ClaudeModelAliases,
 		ClaudeEffortCompatibility:    req.ClaudeEffortCompatibility,
 		DecisionsConfidenceNormalize: req.DecisionsConfidenceNormalize,
+		DecisionsEmulation:           req.DecisionsEmulation,
 		ClaudeCodeUsageDisplay:       req.ClaudeCodeUsageDisplay,
 		SendUsageLimits:              req.SendUsageLimits,
 		CodexModelSwitchPrompt:       req.CodexModelSwitchPrompt,
@@ -2246,6 +2263,9 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 	}
 	if req.DecisionsConfidenceNormalize != nil {
 		record.DecisionsConfidenceNormalize = *req.DecisionsConfidenceNormalize
+	}
+	if req.DecisionsEmulation != nil {
+		record.DecisionsEmulation = *req.DecisionsEmulation
 	}
 	if req.SendUsageLimits != nil {
 		record.SendUsageLimits = *req.SendUsageLimits
@@ -3133,7 +3153,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// capability batch and the same runtime-spec index as the image folds,
 			// so the flag costs no further store read.
 			speechOn := speechFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilitySpeech), idx)
-			decisionOn := decisionFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilityDecision), capabilityRowsFor(capsByMapping, routing.CapabilityDecisionOpenAI), idx)
+			decisionOn := decisionFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilityDecision), capabilityRowsFor(capsByMapping, routing.CapabilityDecisionOpenAI), idx, token.DecisionsEmulation)
 			decisionOpenAIOn := decisionOpenAIFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilityDecisionOpenAI), idx)
 			// transcription is transcriptionFlagsByName, speech's twin and the one
 			// transcription fold the redirect asks too: the (transcription, yes)
@@ -3173,7 +3193,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// (routing.MappingServesAPIFlavor), from perNameFlavors, the fold
 			// flavorSetsFromViews applies for /v1/models too. Every model keeps
 			// its key, so one that no flavor serves is still listed, with [].
-			flavors := perNameFlavors(views, idx, routing.MappingServesAPIFlavor)
+			flavors := perNameFlavors(views, idx, servedFlavorRule(token.DecisionsEmulation))
 			// loadedOn: gateway model name -> set of server names where a mapping's
 			// upstream (app) model name is currently reported loaded.
 			loadedOn := make(map[string]map[string]struct{})
@@ -3666,13 +3686,18 @@ func speechFlagsByName(views []mappingView, speechRows map[string]routing.Capabi
 // Fail-closed, independent of every other capability. It backs
 // ModelDTO.Decision, GET /v1/systemone/models and the /v1/systemone redirect's
 // ModelOffering.Capable.
-func decisionFlagsByName(views []mappingView, decisionRows, openAIRows map[string]routing.CapabilityRow, idx runtimeSpecIndex) map[string]bool {
+//
+// An emulate route (a stored systemone_mode emulate on a
+// routing.DecisionEmulationCapableKind, #380) needs no verdict and counts only
+// when emulationAllowed (the token's decisions_emulation opt-in): for any other
+// token the mapping has no System One route.
+func decisionFlagsByName(views []mappingView, decisionRows, openAIRows map[string]routing.CapabilityRow, idx runtimeSpecIndex, emulationAllowed bool) map[string]bool {
 	return foldDecisionViews(views, decisionRows, openAIRows, idx, func(view mappingView, decision, openAI bool) bool {
-		if !viewServesSystemOne(view, idx) {
+		if !viewServesSystemOne(view, idx, emulationAllowed) {
 			return false
 		}
 		route, ok := routing.EffectiveSystemOneRoute(idx.kind(view), idx.effective(view).SystemOneMode, decision, openAI)
-		return ok && route != routing.EndpointModeDisabled
+		return ok && route != routing.EndpointModeDisabled && (route != routing.EndpointModeEmulate || emulationAllowed)
 	})
 }
 
@@ -3694,11 +3719,13 @@ func foldDecisionViews(views []mappingView, decisionRows, openAIRows map[string]
 // endpoint under its effective flavors and mode (the verdict-free half of the
 // route; decisionFlagsByName adds the verdicts), and an application whose spec
 // read failed passes nothing, since the unreadable spec may disable it.
-func viewServesSystemOne(view mappingView, idx runtimeSpecIndex) bool {
+// emulationAllowed is the token's decisions_emulation opt-in, without which an
+// emulate route serves nothing.
+func viewServesSystemOne(view mappingView, idx runtimeSpecIndex, emulationAllowed bool) bool {
 	if _, failed := idx.failed[view.app.ID]; failed {
 		return false
 	}
-	return routing.MappingServesDecisionEndpoint(view.app, idx.effective(view), routing.APIFlavorDecisions)
+	return routing.MappingServesDecisionEndpoint(view.app, idx.effective(view), routing.APIFlavorDecisions, emulationAllowed)
 }
 
 // decisionOpenAIFlagsByName is decisionFlagsByName's twin for the
@@ -3735,13 +3762,24 @@ func viewDecisionOpenAI(view mappingView, rows map[string]routing.CapabilityRow,
 // resolver does not until after resolve. It backs ModelOffering.Capable for the
 // two endpoints' unknown-model redirect, so the hint names only a model the
 // resolver would accept.
-func anyDecisionFlagsByName(views []mappingView, capsByMapping map[string][]routing.CapabilityRow, idx runtimeSpecIndex, requestFlavor string) map[string]bool {
+//
+// A mapping whose effective mode for the endpoint asked is emulate (#380) needs
+// no verdict: it counts iff emulationAllowed (the token's decisions_emulation
+// opt-in), its kind can emulate and it passes the flavor half, the rule the
+// resolver's candidate filter applies to it.
+func anyDecisionFlagsByName(views []mappingView, capsByMapping map[string][]routing.CapabilityRow, idx runtimeSpecIndex, requestFlavor string, emulationAllowed bool) map[string]bool {
 	return foldDecisionViews(views, capabilityRowsFor(capsByMapping, routing.CapabilityDecision), capabilityRowsFor(capsByMapping, routing.CapabilityDecisionOpenAI), idx,
 		func(view mappingView, decision, openAI bool) bool {
-			if !(decision || openAI) || !viewHasAPIFlavorFailClosed(view, idx, routing.APIFlavorDecisions) {
+			if !viewHasAPIFlavorFailClosed(view, idx, routing.APIFlavorDecisions) {
 				return false
 			}
 			eff := idx.effective(view)
+			if mode, ok := routing.DecisionEndpointMode(requestFlavor, eff.SystemOneMode, eff.DecisionsMode); ok && mode == routing.EndpointModeEmulate {
+				return emulationAllowed && routing.DecisionRouteExists(requestFlavor, idx.kind(view), eff.SystemOneMode, eff.DecisionsMode, false, false)
+			}
+			if !(decision || openAI) {
+				return false
+			}
 			return routing.DecisionRouteExists(requestFlavor, idx.kind(view), eff.SystemOneMode, eff.DecisionsMode, decision, openAI)
 		})
 }
@@ -5641,7 +5679,7 @@ func (s *Service) modelFlavorSetsWithPreSuppress(ctx context.Context, token auth
 	if loaded, gErr := s.loadGroupOverlayInputs(ctx); gErr == nil {
 		overlay = &loaded
 	}
-	sets, preSuppress = baseFlavorSets(views, s.runtimeSpecIndexForViews(ctx, views), overlay)
+	sets, preSuppress = baseFlavorSets(views, s.runtimeSpecIndexForViews(ctx, views), overlay, token.DecisionsEmulation)
 	// The generated Claude aliases come from the ALIAS-FREE sets just composed, so
 	// they are derived before the manual override overlay adds or removes a name,
 	// and they fail closed when the overlay was unavailable (overlay == nil: no
@@ -5661,6 +5699,15 @@ func (s *Service) modelFlavorSetsWithPreSuppress(ctx context.Context, token auth
 // ModelOffering.Callable read) or routing.MappingHasAPIFlavor (its flavor
 // half, which ModelOffering.Existing reads).
 type flavorRule func(app routing.Application, eff routing.EffectiveSpecFields, flavor string) bool
+
+// servedFlavorRule is routing.MappingServesAPIFlavor as a flavorRule for a
+// listing whose emulate decision routes (#380) count as served exactly when
+// emulationAllowed (the token's DecisionsEmulation opt-in).
+func servedFlavorRule(emulationAllowed bool) flavorRule {
+	return func(app routing.Application, eff routing.EffectiveSpecFields, flavor string) bool {
+		return routing.MappingServesAPIFlavor(app, eff, flavor, emulationAllowed)
+	}
+}
 
 // perNameFlavors is the one per-name flavor fold: it maps each mapping view's
 // gateway model name to the KNOWN API flavors under which rule admits at least
@@ -5711,7 +5758,7 @@ func perNameFlavors(views []mappingView, idx runtimeSpecIndex, rule flavorRule) 
 // baseFlavorSets and overlays them itself. ModelOfferingFor, which reads only
 // preSuppress, never wants them: an alias is not a routable name.
 func flavorSetsFromViews(views []mappingView, idx runtimeSpecIndex, overlay *groupOverlayInputs, token auth.Token) (sets, preSuppress map[string]map[string]struct{}) {
-	sets, preSuppress = baseFlavorSets(views, idx, overlay)
+	sets, preSuppress = baseFlavorSets(views, idx, overlay, token.DecisionsEmulation)
 	// Per-token override aliases (offered requested names + hidden targets).
 	// Last, so it overlays the finished listing: a name the token explicitly
 	// offers survives the group/visibility suppression above.
@@ -5724,8 +5771,12 @@ func flavorSetsFromViews(views []mappingView, idx runtimeSpecIndex, overlay *gro
 // with no per-token alias of any kind applied. Its sets are what the generated
 // Claude aliases are derived from (claudeAliasEligible), so a manual or a
 // generated alias can never become the target of one.
-func baseFlavorSets(views []mappingView, idx runtimeSpecIndex, overlay *groupOverlayInputs) (sets, preSuppress map[string]map[string]struct{}) {
-	sets = perNameFlavors(views, idx, routing.MappingServesAPIFlavor)
+//
+// emulationAllowed is the token's decisions_emulation opt-in: without it a
+// mapping whose decision endpoints are each emulate or off is not listed under
+// the decisions flavor (servedFlavorRule).
+func baseFlavorSets(views []mappingView, idx runtimeSpecIndex, overlay *groupOverlayInputs, emulationAllowed bool) (sets, preSuppress map[string]map[string]struct{}) {
+	sets = perNameFlavors(views, idx, servedFlavorRule(emulationAllowed))
 	preSuppress = make(map[string]map[string]struct{}, len(sets))
 	for name, flavors := range sets {
 		preSuppress[name] = flavors
@@ -6079,6 +6130,7 @@ func (s *Service) AuthorizeRunAsToken(ctx context.Context, principal auth.Token,
 		DecisionsConfidenceNormalize:   record.DecisionsConfidenceNormalize,
 		SendUsageLimits:                record.SendUsageLimits,
 		CodexModelSwitchPrompt:         record.CodexModelSwitchPrompt,
+		DecisionsEmulation:             record.DecisionsEmulation,
 	}
 	if !hasGatewayUse(runAs) {
 		return auth.Token{}, ErrTokenForbidden
@@ -6117,6 +6169,7 @@ func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) TokenD
 		ClaudeModelAliases:             record.ClaudeModelAliases,
 		ClaudeEffortCompatibility:      record.ClaudeEffortCompatibility,
 		DecisionsConfidenceNormalize:   record.DecisionsConfidenceNormalize,
+		DecisionsEmulation:             record.DecisionsEmulation,
 		ClaudeCodeUsageDisplay:         record.ClaudeCodeUsageDisplay,
 		SendUsageLimits:                record.SendUsageLimits,
 		CodexModelSwitchPrompt:         record.CodexModelSwitchPrompt,

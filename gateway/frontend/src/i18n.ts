@@ -1044,6 +1044,9 @@ const de = {
   applicationSystemOneMode: 'Entscheidungen (System One)',
   applicationDecisionsModeNote:
     'Gelten nur bei angehaktem decisions. OpenAI Decisions (/v1/decisions): Automatisch reicht an Upstreams durch, die es nativ beantworten, und wandelt sonst in System One um; Durchreichen ist für llama.cpp nicht verfügbar. System One (/v1/systemone): Automatisch reicht durch, wenn das Modell System One beantwortet, und wandelt sonst in OpenAI Decisions um, wenn das Modell dies beantwortet; Umwandlung ist für llama.cpp und vllm-sr nicht verfügbar. Ein OpenAI-Vendor-Konto mit API-Schlüssel bedient gpt-6-luna an beiden Decisions-Endpunkten (/v1/decisions durchgereicht, /v1/systemone umgewandelt).',
+  applicationModeEmulate: 'Emulieren (Chat-Modell)',
+  applicationDecisionEmulationNote:
+    'Emulieren beantwortet Entscheidungen über das Chat-Modell des Servers. Die Wahrscheinlichkeiten sind geschätzt und nicht kalibriert. Tokens müssen dafür per decisions_emulation freigeschaltet sein, und die Antworten sind als emuliert markiert.',
   applicationLoadedModelsLegend: 'Geladene Modelle',
   applicationLoadedModelsPath: 'Status-Pfad',
   applicationLoadedModelsFormat: 'Format',
@@ -2209,6 +2212,7 @@ const de = {
   capabilityDecisionOpenai: 'Entscheidungen (OpenAI)',
   mappingDecisionsRouteTranslate: 'Umwandlung',
   mappingDecisionsRoutePassthrough: 'Durchreichen',
+  mappingDecisionsRouteEmulate: 'Emuliert',
   mappingDecisionsRouteDisabled: 'Deaktiviert',
   mappingDecisionsRoute: (route: string) => `Entscheidungen: ${route}`,
   mappingSystemOneRoute: (route: string) => `System One: ${route}`,
@@ -2343,6 +2347,12 @@ const de = {
     'Diese Anwendung hat den Typ llama.cpp, der OpenAI Decisions nicht durchreichen kann. Ändern Sie zuerst den Typ, oder wählen Sie Automatisch oder Umwandlung.',
   errorRuntimeSpecDecisionsPassthroughUnsupported:
     'Durchreichen von OpenAI Decisions ist für die Art dieses Servers (llama.cpp) nicht verfügbar. Wählen Sie Automatisch oder Umwandlung.',
+  errorApplicationDecisionEmulationUnsupported:
+    'Emulieren ist für diesen Anwendungstyp nicht verfügbar. Wählen Sie einen anderen Modus; bei einer server_agent-Anwendung wird der Modus an der Laufzeit-Spezifikation gesetzt.',
+  errorApplicationDecisionEmulationConflict:
+    'Der Typ dieser Anwendung kann Entscheidungen nicht emulieren. Ändern Sie zuerst den Typ, oder wählen Sie einen anderen Modus.',
+  errorRuntimeSpecDecisionEmulationUnsupported:
+    'Emulieren ist für die Art dieses Servers nicht verfügbar. Wählen Sie einen anderen Modus.',
   errorApplicationSystemOneTranslateUnsupported:
     'Die Umwandlung von System One ist für llama.cpp und vllm-sr nicht verfügbar. Wählen Sie Automatisch oder Durchreichen.',
   errorApplicationSystemOneTranslateConflict:
@@ -3640,6 +3650,15 @@ const de = {
   tokenDecisionsConfidenceNormalize: 'Entscheidungs-Konfidenz normalisieren',
   tokenDecisionsConfidenceNormalizeHint:
     'Meldet die Konfidenz von Entscheidungen (/v1/decisions und /v1/systemone) immer auf einer Skala von 0 bis 1, auch wenn das Modell eine andere Skala verwendet.',
+  tokenDecisionsEmulation: 'Entscheidungen per Emulation beantworten',
+  tokenDecisionsEmulationHint:
+    'Erlaubt, dass die Entscheidungsanfragen dieses Tokens auf einem Konto, dessen Besitzer es zulässt, per Emulation beantwortet werden. Die Antworten sind als emuliert gekennzeichnet.',
+  vendorAccountDecisionEmulationTitle: 'Entscheidungs-Emulation',
+  vendorAccountDecisionEmulationLabel: 'Entscheidungen per Chat-Modell emulieren',
+  vendorAccountDecisionEmulationHelp:
+    'Entscheidungsanfragen werden beantwortet, indem das Chat-Modell des Kontos Wahrscheinlichkeiten schätzt. Die Werte sind nicht kalibriert, das Konto ersetzt kein natives Entscheidungsmodell. Jede Antwort ist als emuliert gekennzeichnet, und jeder Token muss zusätzlich zustimmen. Klassifikationsverkehr über ein Consumer-Abonnement erweitert die Nutzungsbedingungs-Hinweise des Abonnements.',
+  vendorAccountDecisionEmulationSaved: 'Einstellung gespeichert.',
+  usageDecisionEmulated: 'Emuliert',
   tokenClaudeCodeUsageDisplay: 'Claude-Code-Token-Format',
   tokenClaudeCodeUsageDisplayHint:
     'Das Geheimnis bekommt die Form, die Claude Code braucht, damit es Nutzungslimits liest, wenn dieser Token als ANTHROPIC_AUTH_TOKEN verwendet wird. Die Limits selbst werden nur mit „Nutzungslimits senden“ gesendet. Bei einem bestehenden Token erzeugt eine Änderung ein neues Geheimnis.',
@@ -5397,6 +5416,9 @@ const en: PortalMessages = {
   applicationSystemOneMode: 'Decisions (System One)',
   applicationDecisionsModeNote:
     'Only apply while decisions is ticked. OpenAI Decisions (/v1/decisions): Automatic passes through to upstreams that answer it natively and translates to System One otherwise; Pass-through is not available for llama.cpp. System One (/v1/systemone): Automatic passes through when the model answers System One and otherwise translates to OpenAI Decisions when the model answers that; Translate is not available for llama.cpp and vllm-sr. An OpenAI vendor account with an API key serves gpt-6-luna on both decision endpoints (/v1/decisions passes through, /v1/systemone is translated).',
+  applicationModeEmulate: 'Emulate (chat model)',
+  applicationDecisionEmulationNote:
+    "Emulate answers decisions through the server's chat model. The probabilities are estimated and uncalibrated. Tokens must opt in via decisions_emulation, and the answers are marked as emulated.",
   applicationLoadedModelsLegend: 'Loaded models',
   applicationLoadedModelsPath: 'Status path',
   applicationLoadedModelsFormat: 'Format',
@@ -6473,6 +6495,7 @@ const en: PortalMessages = {
   capabilityDecisionOpenai: 'Decisions (OpenAI)',
   mappingDecisionsRouteTranslate: 'Translate',
   mappingDecisionsRoutePassthrough: 'Pass-through',
+  mappingDecisionsRouteEmulate: 'Emulated',
   mappingDecisionsRouteDisabled: 'Disabled',
   mappingDecisionsRoute: (route: string) => `Decisions: ${route}`,
   mappingSystemOneRoute: (route: string) => `System One: ${route}`,
@@ -6594,6 +6617,12 @@ const en: PortalMessages = {
     'This application has the llama.cpp type, which cannot pass OpenAI Decisions through. Change the type first, or choose Automatic or Translate.',
   errorRuntimeSpecDecisionsPassthroughUnsupported:
     'Passing OpenAI Decisions through is not available for this server kind (llama.cpp). Choose Automatic or Translate.',
+  errorApplicationDecisionEmulationUnsupported:
+    'Emulate is not available for this application type. Choose another mode; for a server_agent application the mode is set on the runtime spec.',
+  errorApplicationDecisionEmulationConflict:
+    "This application's type cannot emulate decisions. Change the type first, or choose another mode.",
+  errorRuntimeSpecDecisionEmulationUnsupported:
+    'Emulate is not available for this server kind. Choose another mode.',
   errorApplicationSystemOneTranslateUnsupported:
     'Translating System One is not available for llama.cpp and vllm-sr. Choose Automatic or Pass-through.',
   errorApplicationSystemOneTranslateConflict:
@@ -7832,6 +7861,15 @@ const en: PortalMessages = {
   tokenDecisionsConfidenceNormalize: 'Normalize decision confidence',
   tokenDecisionsConfidenceNormalizeHint:
     'Reports the confidence of decisions (/v1/decisions and /v1/systemone) on a 0 to 1 scale whatever scale the model uses itself.',
+  tokenDecisionsEmulation: 'Answer decisions by emulation',
+  tokenDecisionsEmulationHint:
+    "Lets this token's decision requests be answered by emulation on an account whose owner allows it. The answers are marked as emulated.",
+  vendorAccountDecisionEmulationTitle: 'Decision emulation',
+  vendorAccountDecisionEmulationLabel: 'Emulate decisions with the chat model',
+  vendorAccountDecisionEmulationHelp:
+    "Decision requests are answered by asking the account's chat model to estimate probabilities. The values are uncalibrated and this is not a native decision model. Every answer is marked as emulated, and each token must opt in as well. Classification traffic through a consumer subscription adds to the subscription's Terms caveats.",
+  vendorAccountDecisionEmulationSaved: 'Setting saved.',
+  usageDecisionEmulated: 'Emulated',
   tokenClaudeCodeUsageDisplay: 'Claude Code token format',
   tokenClaudeCodeUsageDisplayHint:
     'Gives the secret the shape Claude Code needs before it reads usage limits when this token is used as ANTHROPIC_AUTH_TOKEN. The limits themselves are sent only with "Send usage limits". On an existing token, changing it creates a new secret.',

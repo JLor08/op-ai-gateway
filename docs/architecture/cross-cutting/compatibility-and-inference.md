@@ -1766,7 +1766,7 @@ capability-carrying request while a vendor model is matched by name and never by
 dropping the list would skip the gate **and** make a decision routable to a hosted vendor model of
 the same name. Since Phase 4 the exact list `[any_decision]` on the decisions flavor is the **one** list the
 vendor path admits, and for it only an OpenAI api-key account's decision model (`gpt-6-luna`) is considered
-(item 13); every other list, and a decisions-flavor request without it, stays off that path. For a `server_agent`
+(item 13), or, when the account and the token both opted in, an OpenAI subscription account's (the emulated route, item 15); every other list, and a decisions-flavor request without it, stays off that path. For a `server_agent`
 mapping the resolved runtime spec is the authority for its flavors
 (`resolveDecisionsTarget`, shared with `/v1/decisions`, applies `targetServesFlavor` after the resolve), so a spec that
 leaves `decisions` out is `404 routing.no_model_route`. `relaySystemOne` then settles the route (item 11) and hands the
@@ -1795,7 +1795,9 @@ over its `decision` and `decision_openai` verdicts and its effective `systemone_
 (the spec's mode for a `server_agent` mapping with a spec) returns a route that is not `disabled`
 (`decisionFlagsByName`, with `viewServesSystemOne`; `decision_openai` counts only on a
 `DecisionsPassthroughCapableKind`), so a model the gate or the mode would refuse is never
-offered. A decision model of an OpenAI api-key vendor account is listed too (item 13). The `decisions` flavor alone does not qualify a model here: in every listing it
+offered. A decision model of an OpenAI api-key vendor account is listed too (item 13), and so is an emulating subscription
+account's, for a token that opted in (item 15); a self-hosted mapping whose effective `systemone_mode` is `emulate` counts as a route
+only for a token with `decisions_emulation` (`decisionFlagsByName(..., emulationAllowed)`, `viewServesSystemOne`; §3.10 item 14). The `decisions` flavor alone does not qualify a model here: in every listing it
 means "at least one decision endpoint is served" (§6), so a model whose only served
 decision endpoint is `/v1/decisions` keeps it and is still left out. Visibility **mirrors `GET /v1/models` exactly** (`Portal.Models`):
 unfiltered by a service token's own allowlist, because the allowlist restricts
@@ -1820,7 +1822,10 @@ mapping form offers it as an unticked checkbox that a new runtime spec does not 
 **7. The verdict probe.** No agent reports a `decision` verdict and Phase 1 reads no model listing for one, so the gateway's health loop establishes
 it by asking: `probeSystemOne` (`cmd/gateway/app_health.go`) asks, for every active
 application that declares `decisions`, each of its mappings whose **effective** flavors
-include it. The provider half is
+include it, **except** a mapping whose effective `decisions_mode` and `systemone_mode` are each `emulate` or `disabled`
+(`decisionEndpointsEmulatedOrOff` in `systemOneCandidateFor`, [ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380) part 2 (j)): neither endpoint needs a verdict
+there, so asking a chat model the probe would only cost an inference; a mapping with one native endpoint is asked both probes as
+before, and a mode changed back to a native one is asked on the next pass. The provider half is
 `provider.SystemOneProber` / `probeSystemOne` (`internal/provider/systemone_probe.go`),
 one `POST {endpoint}/v1/systemone` with the exact body
 
@@ -1951,7 +1956,7 @@ API key is the listener's `api_keys` entry, sent as a Bearer; and the listener a
 defaults to 600000 ms, but the listener's deadline is the shorter bound.
 
 **11. Modes and the System One route (Phase 4, [ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)).** `systemone_mode` is
-`auto` | `passthrough` | `translate` | `disabled` (§6), on applications and `server_agent` runtime specs, with the same effective-value rule
+`auto` | `passthrough` | `translate` | `emulate` | `disabled` (§6; `emulate` since [ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380) part 2), on applications and `server_agent` runtime specs, with the same effective-value rule
 as `decisions_mode` (a resolved spec over its application). **New** application and spec rows of every type default to `auto`; an
 existing row keeps the `passthrough` it stored, so the change **needs no migration**
 (the `systemone_mode` column is plain text), and the route-aware candidate filter below keeps such a row's routing
@@ -1965,6 +1970,12 @@ for `EffectiveDecisionsRoute`; a blank mode behaves as `auto`):
 | `passthrough` | passthrough to the upstream's `/v1/systemone` | `decision: yes` | `404 routing.model_not_capable` |
 | `translate` | translate: the OpenAI Decisions body goes to the upstream's `/v1/decisions` | `decision_openai: yes` on a passthrough-capable kind | `404 routing.model_not_capable` |
 | `auto` (or blank) | **passthrough** when `decision: yes`, else **translate** when `decision_openai: yes` on a capable kind | either | `404 routing.model_not_capable` |
+| `emulate` | emulation on the mapping's chat model (§3.10 item 14) | no verdict; a `routing.DecisionEmulationCapableKind` and a token with `decisions_emulation` | `404 routing.model_not_capable` |
+
+`emulate` (`routing.EndpointModeEmulate`) is a **stored** mode since [ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380) part 2: `EffectiveSystemOneRoute` answers
+`(emulate, DecisionEmulationCapableKind(kind))` with the verdicts ignored, and stays token-free; the token gate is the candidate filter's
+and the listings' (below), rechecked after the resolve (`settleSelfHostedEmulation`). `auto` never picks it. The resolver also sets it, as a
+route value, on the target of an emulating OpenAI subscription account (item 15), which the handler takes as it is without reading verdicts.
 
 `routing.DecisionsPassthroughCapableKind` (false for `llama_cpp`, `vllm_sr` and `strata`, §3.10 item 11) is the
 "has an OpenAI `/v1/decisions`" test, so for those two kinds a `decision_openai` verdict is ignored (a stale or manual `yes`
@@ -1972,7 +1983,9 @@ never sends a translated body to an upstream that cannot parse it). `translate` 
 `400 application.systemone_translate_unsupported` (the request set `systemone_mode`, on create or on an update
 that sends `type`), `409 application.systemone_translate_conflict` (the incapable type is the stored one),
 `400 runtime_spec.systemone_translate_unsupported` (a runtime spec of that effective type); a stored `translate` is
-reset to `auto` when an application is retyped to one of them.
+reset to `auto` when an application is retyped to one of them. `emulate` has guards of its own, for a kind that is not
+`DecisionEmulationCapableKind`: `400 application.decision_emulation_unsupported`, `409 application.decision_emulation_conflict` and
+`400 runtime_spec.decision_emulation_unsupported` (§6).
 
 **The candidate filter is route-aware for an ordinary application.** `[any_decision]` admits a mapping with either verdict,
 but an ordinary application's mode is its own, so the resolver's capability filter (`filterCapable`, through
@@ -1981,9 +1994,13 @@ route: on `/v1/systemone` `routing.EffectiveSystemOneRoute` over the application
 `routing.EffectiveDecisionsRoute` over its `decisions_mode`, each over the mapping's two verdicts (`decisionRouteServes`).
 A mapping on an application with the stored `passthrough` and only a `decision_openai` verdict is therefore no `/v1/systemone`
 candidate, and a sibling with a `decision` verdict is chosen, as Phase 1's `[decision]` gate chose it; a name whose
-candidates all lack a route is `404 routing.model_not_capable`. A `server_agent` candidate keeps the plain `any_decision`
-check: it is never removed at candidacy, because its effective mode lives on the runtime spec, unknown before the resolve,
-and the post-resolve route decides. The handler takes the route from `systemOneRoute`
+candidates all lack a route is `404 routing.model_not_capable`. **An `emulate` mode** (the candidate's effective one) needs
+no verdict: `candidateCapable` keeps the candidate iff the token has `decisions_emulation`, the effective kind is
+`DecisionEmulationCapableKind` and the rows satisfy every required capability other than `any_decision`; a token without the
+opt-in never gets it, so a native sibling of the name serves the request. A `server_agent` candidate of a decision request has its
+runtime spec read at candidacy (`decisionFieldsFor`, `store.RuntimeSpecByMapping`; a failing read refuses as a failing capability read
+does), so the spec's effective kind and modes decide the emulate case before the resolve; for any other spec mode it keeps the plain
+`any_decision` check and the post-resolve route decides. The handler takes the route from `systemOneRoute`
 (`settleDecisionRoute`, shared with `decisionsRoute`: it reads the verdicts, applies the route function with the
 effective kind, and answers a disabled endpoint `404 systemone.endpoint_disabled` and a missing route `404
 routing.model_not_capable`; each refusal is recorded as a usage row that carries the resolved target's server, route and `provider_path`, see §3.10 item 3); the route is stored on
@@ -1992,14 +2009,18 @@ the handler's copy of the target's `SystemOneMode`, which `upstreamPath` and the
 `server_agent` target can reach it without a route. Every listing surface judges by the same route, not by
 the verdict alone: the per-model fold behind `ModelDTO.Decision` and the `decisions` flavor, `GET /v1/systemone/models`, the
 `/v1/systemone` unknown-model redirect, and the portal's mapping DTO, which carries
-`systemone_route` (`"passthrough"`, `"translate"`, `"disabled"`, or `""` when the effective flavors do not list `decisions` or no route exists),
+`systemone_route` (`"passthrough"`, `"translate"`, `"emulate"`, `"disabled"`, or `""` when the effective flavors do not list `decisions` or no route exists; `"emulate"` is token-free),
 `decisions_route`'s twin. **The unknown-model redirect hint is route-aware** (`anyDecisionFlagsByName`, which
 `ModelOffering.Capable` reads for both decision endpoints): besides a verdict and the decisions flavor half, every mapping of a name must have a route for the
 endpoint asked, `routing.DecisionRouteExists(requestFlavor, kind, systemone_mode, decisions_mode, decision, decision_openai)`, the rule the resolver's candidate
-filter (`decisionRouteServes`) shares. An ordinary mapping is judged by its own modes, a `server_agent` mapping by its runtime spec's effective kind and
+filter (`decisionRouteServes`) shares, plus the token gate for an `emulate` endpoint mode (`anyDecisionFlagsByName(..., requestFlavor,
+emulationAllowed)`: no verdict, but the opt-in and a capable kind). An ordinary mapping is judged by its own modes, a `server_agent` mapping by its runtime spec's effective kind and
 modes (the portal knows the spec where the resolver does not until after the resolve), so the hint names only a model the resolver would accept; vendor
 candidates are unchanged. The verdict-free half, `routing.MappingServesDecisionEndpoint`, asks the route with both verdicts assumed `yes`,
-so a disabled mode, and a `translate` row on a kind with no `/v1/decisions`, are not "served". It judges by the **application type** (`app.Type`), not the effective spec kind; the save guards refuse `translate` for an incapable spec type, so the spec case is practically unreachable. A gone instance re-runs the whole path
+so a disabled mode, a `translate` row on a kind with no `/v1/decisions`, and an `emulate` mode on a kind that cannot emulate are not
+"served"; an `emulate` route counts only with `emulationAllowed` (the token's `decisions_emulation`; a listing without a token passes
+`false`). It judges both endpoints by the **effective kind** (`EffectiveSpecFields.Kind`: the spec type of a `server_agent` mapping with
+a spec, else the application type), the kind the post-resolve route reads. A gone instance re-runs the whole path
 (`relayAgain`), route and translation included.
 
 **12. The reverse translator: System One to OpenAI Decisions (matrix B).** On the translate route
@@ -2057,7 +2078,8 @@ on this upstream`. A token with `decisions_confidence_normalize` has its confide
 (§3.10 item 8).
 
 **13. OpenAI api-key vendor accounts serve this endpoint ([ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)).** A decision model of an OpenAI **api-key** vendor account
-(`routing.IsOpenAIDecisionModel`, a fixed allowlist, today `gpt-6-luna`; the ChatGPT subscription has no Decisions endpoint) is reachable by name
+(`routing.IsOpenAIDecisionModel`, a fixed allowlist, today `gpt-6-luna`; the ChatGPT subscription has no Decisions endpoint, its opt-in
+emulation is item 15) is reachable by name
 through both decision endpoints without an application, a mapping or a probe. The resolver's vendor path admits exactly the derived `[any_decision]` list
 on the decisions flavor and considers only those accounts and rows; the target carries `decisions` in its flavors, `DecisionsMode: passthrough` and
 `SystemOneMode: translate`, and its verdicts are **synthesized** (`decision: no`, `decision_openai: yes`, no store read, `decisionVerdicts`), so
@@ -2070,6 +2092,20 @@ authenticated with the account's sealed key as `Authorization: Bearer`. The usag
 public Decisions API reference and guide. **Not verified:** a real OpenAI api-key account with `gpt-6-luna` through both `/v1/decisions` and `/v1/systemone`; the official SDK
 against the vendor route; OpenAI's real error envelope on `/v1/decisions`; whether the api-key `/v1/models` lists `gpt-6-luna` (a refresh keeps the row either way); and
 the zero-based score index the response translation assumes for a `score` answer's `probabilities[].value`.
+
+**15. The emulated route on `/v1/systemone` ([ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380)).** A token with `decisions_emulation` routed to an OpenAI
+subscription account with `decision_emulation` for `gpt-6-luna` takes the emulated route of §3.10 item 13; on this endpoint
+`relaySystemOneEmulation` wraps it in matrix B. `systemOneRoute` sets `SystemOneMode` to `emulate` on a `Target.DecisionEmulated`
+target without reading verdicts; `compat.TranslateSystemOneRequest` turns the body into OpenAI Decisions (its refusals unchanged,
+`400 systemone.question_type_unsupported` / `systemone.field_unsupported`), the emulator builds and reads the call on that body, and
+`compat.TranslateOpenAIDecisionsResponse` turns the emulated answer back (item 12's response side; a predicate answer gets its computed
+`no` and `confidence`). The emulator's own input rules then apply to the translated body, so an image URL that is neither `data:` nor
+`http(s)` is refused with **`400 decisions.input_unsupported`**, a `decisions.*` code on this endpoint. An answer that cannot be read
+or translated back is `502 systemone.upstream_error`; a provider error keeps the chat path's status, and its generic
+`provider.unavailable` becomes `systemone.upstream_error`. Every answer once the route settled carries `X-OP-Decision-Emulated: chat`,
+and every row `decision_emulated`. `GET /v1/systemone/models` lists the model for an opted-in token only (item 5). A self-hosted
+mapping whose effective `systemone_mode` is `emulate` takes the same relay (§3.10 item 14): `systemOneRoute` settles `emulate` and
+`settleSelfHostedEmulation` marks the target's copy `DecisionEmulated`.
 
 ### 3.10 OpenAI Decisions
 
@@ -2103,17 +2139,18 @@ capability requirement is the **derived** `any_decision`
 (`decisionsInferenceShape`): satisfied when the mapping has `(decision, yes)` **or**
 `(decision_openai, yes)`; it is never a row name, and an operator row of that name is
 refused (`mapping.capability_reserved`, the refusal a reserved verdict draws). Like System One's list (§3.9 item 3), it is the **one** capability list the vendor-account path admits
-([ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)): an OpenAI api-key account's decision model answers it by passthrough (§3.9 item 13). For a `server_agent` candidate `any_decision` is all the pre-resolve gate knows: which
-route a request then needs depends on its runtime spec's mode, which is only known once a target is chosen;
-for an ordinary application the filter also requires the route under the application's own mode
-(item 3). A name no application that declares `decisions` offers is `404
+([ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)): an OpenAI api-key account's decision model answers it by passthrough (§3.9 item 13), and, with both opt-ins, an OpenAI subscription account's chat model answers it by
+emulation (item 13). For a `server_agent` candidate `any_decision` is all the pre-resolve gate knows unless its runtime spec's
+mode for the endpoint is `emulate` (the spec is read at candidacy for a decision request, item 14): which other route a request needs
+is settled once a target is chosen; for an ordinary application the filter also requires the route under the application's own mode
+(item 3). An `emulate` endpoint mode replaces `any_decision` with the token's `decisions_emulation` and a capable kind (item 14). A name no application that declares `decisions` offers is `404
 routing.no_model_route`; a model with neither verdict (an unprobed one included) is `404
 routing.model_not_capable`; a session pin and a token's server override are held to the
 same gate as for System One (§3.9 item 3).
 
 **3. Modes and the effective route.** Each application and each `server_agent` runtime spec
-carries `decisions_mode` (`auto` | `translate` | `passthrough` | `disabled`, default `auto`)
-for this endpoint and `systemone_mode` (`auto` | `passthrough` | `translate` | `disabled`; default `passthrough` in Phase 2,
+carries `decisions_mode` (`auto` | `translate` | `passthrough` | `emulate` | `disabled`, default `auto`)
+for this endpoint and `systemone_mode` (`auto` | `passthrough` | `translate` | `emulate` | `disabled`; default `passthrough` in Phase 2,
 **`auto` for new rows since Phase 4**, §3.9 item 11) for `/v1/systemone` (§6). The mode half of the effective-served rule is applied in two
 places, because the mode and the verdicts are only known together after the resolve:
 
@@ -2134,6 +2171,12 @@ places, because the mode and the verdicts are only known together after the reso
 | `auto` (or blank) | **passthrough** when `decision_openai: yes`, else **translate** when `decision: yes` | either | `404 routing.model_not_capable` |
 | `translate` | translate | `decision: yes` | `404 routing.model_not_capable` |
 | `passthrough` | passthrough | `decision_openai: yes` | `404 routing.model_not_capable` |
+| `emulate` | emulation on the mapping's chat model (item 14) | no verdict; a `routing.DecisionEmulationCapableKind` and a token with `decisions_emulation` | `404 routing.model_not_capable` |
+
+  `emulate` is a stored mode since [ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380) part 2 (item 14): `EffectiveDecisionsRoute` answers
+  `(emulate, DecisionEmulationCapableKind(kind))` with the verdicts ignored, `auto` never picks it, and the token gate is applied at
+  candidacy and rechecked after the resolve (`settleSelfHostedEmulation`). An emulating OpenAI subscription account's target carries
+  it as a route value only (item 13).
 
   `systemone.endpoint_disabled` (`404`) is the System One twin, answered by
   `relaySystemOne` for a resolved `server_agent` target whose spec disables System One;
@@ -2164,7 +2207,8 @@ places, because the mode and the verdicts are only known together after the reso
   **before** the resolve (the resolver's own routing errors) keeps an empty target.
 
   The route taken is visible on the usage row's `provider_path`: `/v1/systemone` for a
-  translate, `/v1/decisions` for a passthrough (`upstreamPath` answers the route the
+  translate, `/v1/decisions` for a passthrough, the chat path for the emulated route (`/responses` for item 13's subscription,
+  `/v1/chat/completions` or Ollama's `/api/chat` for item 14; `upstreamPath` answers the route the
   handler stored on its copy of the target's `DecisionsMode`). There is no usage column
   for the mode. A gone instance re-runs the whole path (`relayAgain`) as on the other
   native relays, the route and the translation included.
@@ -2339,6 +2383,110 @@ official OpenAI SDK against either route; those remain operator steps. The vllm-
 **not verified against a running instance:** an Engine-mode router end to end (discovery, health, the
 `/v1/systemone` relay and a `/v1/decisions` translate) and an agent-launched `vllm-srun`
 through both endpoints.
+
+**13. The emulated route: an OpenAI subscription's chat model answers ([ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380), issue #380).** A ChatGPT subscription has no
+Decisions endpoint (§3.9 item 13), so an opted-in subscription account answers a decision request through its **chat model**, by
+structured output. Both opt-ins are needed: the vendor account's owner-set `decision_emulation` (OpenAI subscription accounts only) and the
+token's `decisions_emulation` (ungated, default off); either off and nothing here applies (the account is no decision candidate). The account
+side, admission and the model condition are [External Vendor Accounts §4.2](external-vendor-accounts.md#subscription-decision-emulation)
+(*Subscription decision emulation*); what the endpoint does:
+
+- **The route.** The target is `Target.DecisionEmulated` with both decision modes `emulate` (here a route value, not the stored
+  mode of item 14). `decisionsRoute`
+  takes it as it is, without reading verdicts, and `relayDecisions` hands the client's body to `relayDecisionEmulation`
+  (`internal/gateway/decisions_emulation.go`); `/v1/systemone` goes through the same function after matrix B (§3.9 item 15).
+- **The request** (`compat.BuildDecisionEmulation(raw, upstreamModel)`, `internal/compat/decisions_emulation.go`, pure). Matrix A's input
+  and question rules and codes (item 5) apply, with two differences: an `input_image` with an `http://` or `https://` `image_url` is
+  **accepted** besides `data:` (the vendor fetches it, the gateway does not), and a request with **no questions** is refused
+  `400 decisions.question_invalid`. A refusal is a `400` with no provider call, recorded like the other translator refusals. The neutral
+  request has `Stream: false`, `ReasoningEffort: "low"`, a fixed system instruction (estimate a probability for every option, reply with
+  only the schema's JSON) and **one** user message: the input pieces in order (text as text, `input_json` pretty-printed as text, an image
+  as an image part), then a numbered question list naming each question's schema key, type, name, instructions and options (`o<j>`,
+  with the typed value and description) or levels (`l<k>`, with the label and description). All questions go into **one** call.
+- **The schema** (`inference.Request.OutputSchema`, `json:"-"`; only the emulator sets it; the subscription Responses client renders
+  it as `text: {format: {type: "json_schema", name: "decisions", schema, strict: true}}`, and the self-hosted clients of item 14 as
+  their own structured-output field). `{answers: {q<i>: ...}}` with `q<i>` the
+  zero-based question index (a client's names can be anything, so they are not keys): a predicate `{yes: number}`, a choice
+  `{probabilities: {o<j>: number, ...}}`, a score `{probabilities: {l<k>: number, ...}}`. Every object is `additionalProperties: false` with
+  every property required.
+- **The call** is the provider client's buffered `Complete` (`completeProvider`), with the subscription auth context, the payload
+  capture sink a chat call gets (`completeCaptureContext`) and the target's timeout, and it is registered as an active request.
+- **The answer** (`compat.ParseDecisionEmulation(text, table, clientModel, usage)`). One surrounding code fence is tolerated; anything else
+  must be the JSON object. **Every verdict is derived from the numbers**: a predicate's `yes` is clamped to [0, 1] and is the
+  `probability`; a choice's or score's values must all be present, are **floored at 0 and renormalized** to sum 1 (no upper clamp; a sum of 0
+  is unusable), the argmax is the verdict (ties go to the first in request order) and `confidence` is its normalized probability; every derived
+  number is rounded to 12 decimals. The body is OpenAI's, in request order with the original `name` (absent or `null` comes back `null`, `""`
+  as `""`, as matrix A restores it): `{type:"predicate", name, probability}`, `{type:"choice", name, choice, confidence,
+  probabilities:[{value, probability}]}` with the **original typed** values, `{type:"score", name, score, confidence,
+  probabilities:[{value:i, label, probability}]}` with the zero-based level index; `model` is the client's name; `usage` is in the Responses
+  spelling (`input_tokens`, `input_tokens_details{cached_tokens, cache_write_tokens}`, `output_tokens`,
+  `output_tokens_details{reasoning_tokens}`, always `0` there, since the neutral usage has no such count, and `total_tokens`). A
+  token with `decisions_confidence_normalize` has the result normalized as on every other route (item 8). The probabilities are the
+  model's **uncalibrated self-estimates**: a threshold tuned on a native decision model does not carry over.
+- **Errors.** An answer that is not the schema's JSON, or misses a question or an option, is `502 decisions.upstream_error`
+  (`systemone.upstream_error` on `/v1/systemone`), recorded **with the tokens** the vendor reported (it answered and is paid). A provider
+  error is answered with the chat path's status (`completionHTTPStatus`) and code (`completionErrorCode`, `provider.timeout` say); only the
+  generic `provider.unavailable` becomes the endpoint's `*.upstream_error` with type `upstream_error`, while the row keeps the chat path's
+  code. There is **no vendor-group failover** on this route: a limit error from a group member is answered, not moved to the next member,
+  but the member's cooldown is set, so the next request goes to another member
+  ([External Vendor Accounts §12.4](external-vendor-accounts.md#124-failover-on-vendor-limit-errors)).
+- **The mark.** Every answer written once the route settled, success or error (a refusal of the emulator or of matrix B included), carries
+  **`X-OP-Decision-Emulated: chat`** (`markDecisionEmulated`); a request that never reaches the route (one without both opt-ins gets the
+  `404` it got before) carries none. There is **no body field**, so a strict SDK response model still parses the answer.
+- **Usage.** Token-metered from the Responses usage, cached tokens included (`recordUsage` splits them off), on the serving `AccountID`,
+  `provider_path` `/responses` (`upstreamPath`, either endpoint), cost 0, and `decision_emulated = true`, read off the target, so every row of an
+  emulated request carries it and no other row does ([Telemetry §8.4.1](telemetry-usage-observability.md#841-the-usage-event)).
+- **Listings.** The model is offered on the decision endpoints (the `decisions` flavor, `ModelDTO.Decision`, the preflight offering and
+  `GET /v1/systemone/models`) for an opted-in token only, through the same predicate the resolver uses (`routing.IsVendorDecisionEmulationModel`).
+- **Not verified live:** the Codex backend accepting `text.format` `json_schema` for `gpt-6-luna`, the shape of the answer text under it, and
+  the token accounting ([External Vendor Accounts §10](external-vendor-accounts.md#10-tos-experimental-status-and-verify-live)).
+
+**14. The emulated route on self-hosted chat models: a stored `emulate` mode ([ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380) part 2, issue #380).** An
+application or `server_agent` runtime spec may store `emulate` as its `decisions_mode`, its `systemone_mode`, or both (each endpoint
+opts in on its own); the endpoint is then answered by the mapping's **chat model** through item 13's emulator, request, schema, answer
+parsing, errors, mark and usage column included. What differs from item 13:
+
+- **Which kinds.** `routing.DecisionEmulationCapableKind` on the effective kind (the spec type for a `server_agent` mapping with a
+  spec, else the application type): `vllm`, `llama_cpp`, `llama_swap`, `litellm`, `ollama`, `sglang`, `tgi`, `custom`. Not `vllm_sr`,
+  `strata`, `stable_diffusion_cpp`, `audio_cpp`, `sglang_omni`, `mock`, a vendor type or the `server_agent` application type itself (a
+  mapping without a spec names no engine). The save guards are in §6; a stale `emulate` on an incapable kind has no route
+  (`404 routing.model_not_capable`, no upstream call).
+- **The one opt-in left is the token's.** There is no account switch: the operator's stored mode is the server side's opt-in, and the
+  token's `decisions_emulation` is still required. **No verdict is needed** (an unprobed chat model is a candidate), and `auto` never
+  picks `emulate`.
+- **Candidacy** (`candidateCapable`, shared by `filterCapable`, the session pin, the server override and the group member pool): a
+  candidate whose effective mode for the endpoint is `emulate` is kept iff the token opted in, its kind can emulate and its rows satisfy
+  every required capability other than `any_decision`. A token without the opt-in never gets it, so a native sibling of the same name
+  serves the request, or the name is `404 routing.model_not_capable`. A `server_agent` candidate's spec is read for this
+  (`decisionFieldsFor`: one `RuntimeSpecByMapping` per `server_agent` candidate, on the decision endpoints only), and a failing read
+  refuses (fail closed). A native and an emulating sibling of one name compete by the ordinary scoring.
+- **After the resolve.** `settleDecisionRoute` skips the verdict read for an `emulate` mode, the route function answers `emulate`, and
+  `settleSelfHostedEmulation` (the last step of `decisionsRoute` and `systemOneRoute`) re-checks the token's opt-in: without it the
+  request is `404 routing.model_not_capable`, recorded with the resolved target like the other post-resolve refusals; with it the
+  handler's copy of the target is marked `DecisionEmulated` and takes `relayDecisionEmulation` (on `/v1/systemone` through
+  `relaySystemOneEmulation`, matrix B around it, §3.9 item 15). The two endpoints of one mapping are independent: `decisions_mode:
+  emulate` with `systemone_mode: passthrough` emulates `/v1/decisions` and passes `/v1/systemone` through on its `decision` verdict.
+- **The upstream call** is the provider client's buffered `Complete` with the upstream's own auth. The OpenAI-compatible client renders
+  `OutputSchema` as `response_format: {"type": "json_schema", "json_schema": {"name", "schema", "strict"}}` (`openAIResponseFormat`),
+  the Ollama client as `format` (the schema object); streaming bodies are unchanged. The emulator's `ReasoningEffort: "low"` is
+  **cleared** for every target that is not a subscription (`target.Subscription`), before `upstreamRequest`, so no `reasoning_effort`
+  and no `chat_template_kwargs` effort reaches a self-hosted server.
+- **`provider_path`** is the chat path the client posts to (`chatProviderPath`, `upstreamPath`'s fallback for the text flavors):
+  `/api/chat` for Ollama, the OpenAI-compatible prefix plus `/chat/completions` otherwise, which is `/v1/chat/completions` for every
+  self-hosted target, a `server_agent` one included; an application's path suffix is in `Target.Endpoint`, as on every chat row. The
+  row is on the serving server and route, token-metered from the chat usage, with `decision_emulated = true`.
+- **A gone instance is re-selected once.** An agent-launched instance that turns out gone (`reselectsLostInstance`) is removed from
+  the active set, the not-yet-written mark is dropped, and the whole decision path is run again with the client's own body and the
+  instance excluded (`relayDecisionCallAgain`, `withLostInstance`), as the native relays do through `relayAgain`; the lost attempt
+  records no row.
+- **Listings.** `MappingServesDecisionEndpoint`, `MappingServesAPIFlavor`, the portal folds behind the `decisions` flavor,
+  `ModelDTO.Decision`, `GET /v1/systemone/models`, the Claude aliases and the unknown-model redirect (`ModelOffering.Callable` and
+  `Capable`) count an `emulate` route only for an opted-in token. `ModelDTO.DecisionOpenAI` stays the native verdict (false here); the
+  mapping DTO's `decisions_route` / `systemone_route` report `"emulate"` whatever the token.
+- **The probe** skips a mapping whose two decision modes are each `emulate` or `disabled` (§3.9 item 7). The decisions-only rule
+  (§3.9 item 6) is unchanged: an emulating chat model keeps serving chat only while its text flavors stay on.
+- **Not verified live:** `response_format` `json_schema` on each engine and Ollama's `format` with a schema. An engine that ignores the
+  schema answers text the parser refuses as `502 decisions.upstream_error` / `systemone.upstream_error`.
 
 ### 3.11 Realtime: the WebSocket relay
 
@@ -2946,7 +3094,9 @@ Observability
 fourth value besides the three above, `auto` (`routing.EndpointModeAuto`, valid for
 this field only); `systemone_mode` governs `POST /v1/systemone` and, since Phase 4
 ([ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)), takes the same four values: `auto`, `passthrough`, `translate` (System One in, the
-upstream's OpenAI `/v1/decisions` out, §3.9 items 11-12) and `disabled`. Both live on applications and on
+upstream's OpenAI `/v1/decisions` out, §3.9 items 11-12) and `disabled`. Both take a fifth value, `emulate`, since
+[ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380) part 2 (the chat model answers by emulation, §3.10 item 14; never a `responses_mode` or `messages_mode`,
+where it stays `*.endpoint_mode_invalid`). Both live on applications and on
 `server_agent` runtime specs next to `responses_mode`/`messages_mode` and follow the same
 **effective-value rule**: `routing.EffectiveFields` takes the spec's values when the
 mapping has one, the application's otherwise, onto `Target.DecisionsMode` and
@@ -2963,6 +3113,7 @@ row routes as it did in Phase 1; a `server_agent` candidate is judged after the 
 | `auto` | passthrough when the mapping has `decision_openai: yes`, else translate to System One | passthrough when the mapping has `decision: yes`, else translate to OpenAI Decisions when it has `decision_openai: yes` on a passthrough-capable kind |
 | `translate` | always translate to System One; needs `decision: yes` | always translate to the upstream's `/v1/decisions`; needs `decision_openai: yes` on a passthrough-capable kind; **refused at save** for `llama_cpp`, `vllm_sr` and `strata` |
 | `passthrough` | always pass through to the upstream's `/v1/decisions`; needs `decision_openai: yes` | always pass through to the upstream's `/v1/systemone`, the Phase 1 relay; needs `decision: yes` |
+| `emulate` | emulation on the mapping's chat model, no verdict; only for a token with `decisions_emulation`, on a `DecisionEmulationCapableKind`; **refused at save** for any other kind | the same |
 | `disabled` | not served | not served |
 
 The effective-served rule has the same two halves, with the mode half split around the
@@ -2976,13 +3127,13 @@ spec decides after the resolve: `404 decisions.endpoint_disabled` /
 **effective** modes instead, for an ordinary application and a `server_agent` spec alike:
 a model's `decisions` flavor (`routing.MappingServesAPIFlavor`, on `/api/portal/models`,
 `/v1/models` and every per-flavor listing) means **at least one** decision endpoint is
-served (effective `systemone_mode` or `decisions_mode` not `disabled`);
+served (effective `systemone_mode` or `decisions_mode` has a route that is not `disabled`, an `emulate` one only for an opted-in token);
 `GET /v1/systemone/models` lists by the effective System One route (§3.9 items 5 and 11); and the
 redirect's `ModelOffering.Callable` judges a name per endpoint
 (`routing.MappingServesDecisionEndpoint`): `/v1/decisions` asks under the fine
-`openai_decisions` (`offeringFlavor`) and is judged by `decisions_mode`, `/v1/systemone` by
-the System One **route** (`routing.EffectiveSystemOneRoute`, with both verdicts assumed `yes` where
-the listing has none; `GET /v1/systemone/models` and the portal's `systemone_route` read it too). A name whose endpoint is disabled stays `Existing`, the "exists but you
+`openai_decisions` (`offeringFlavor`) and is judged by the decisions **route** (`routing.EffectiveDecisionsRoute`), `/v1/systemone` by
+the System One **route** (`routing.EffectiveSystemOneRoute`), each on the effective kind with both verdicts assumed `yes` where
+the listing has none and an `emulate` route counted only for an opted-in token (`GET /v1/systemone/models` and the portal's `systemone_route` read the System One route too). A name whose endpoint is disabled stays `Existing`, the "exists but you
 cannot call it" case `UnknownModelRedirectBlocked` redirects. A forced mode whose verdict the mapping lacks is `404
 routing.model_not_capable` after the resolve (no re-selection), and `routing.EffectiveDecisionsRoute`
 is the one function that maps the effective kind, mode and verdicts to a route (for a kind without a native
@@ -2999,7 +3150,13 @@ and `runtime_spec.systemone_translate_unsupported` (400), by the same rules. A s
 (`passthrough`) and an incapable `systemone_mode` (`translate`) for such a kind is refused once, with one message that names both modes; the HTTP status and
 code are the decisions refusal's (the error matches both sentinels, and the mapping reads the decisions row first). An application **retyped** to `llama_cpp`, `vllm_sr` or `strata` with a stored
 `passthrough` (decisions) or `translate` (System One) is reset to `auto` rather than refused (the "clear when the type cannot carry
-it" rule `responses_live_timings_enabled` follows). An unrecognized mode is
+it" rule `responses_live_timings_enabled` follows). **`emulate` is refused for a kind that is not
+`routing.DecisionEmulationCapableKind`** (`refuseIncapableDecisionEmulation`, one sentinel for both modes, the message naming either or
+both): `application.decision_emulation_unsupported` (400, the request supplied the type), `application.decision_emulation_conflict` (409,
+the stored type; this refuses `emulate` on the `server_agent` application type, whose emulation is set on the runtime spec) and
+`runtime_spec.decision_emulation_unsupported` (400, the spec's effective type read **with its args**, so `sglang serve --model-type omni`
+counts as `sglang_omni`); a stored `emulate` is reset to `auto` per mode on a retype to such a kind when the request does not send that
+mode. An unrecognized mode is
 `application.endpoint_mode_invalid` / `runtime_spec.endpoint_mode_invalid`, for either field. API shapes are in [HTTP API
 Surface](../reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode).
 
@@ -5754,8 +5911,8 @@ Every inference error response uses the gateway-wide envelope
 | `decisions.model_required` / `decisions.questions_required` / `decisions.stream_unsupported` | 400 | `validateDecisionsRequest` (§3.10): `model` absent, not a string or blank; `questions` absent, not an array or empty; `stream` present and neither `false` nor `null` |
 | `decisions.input_unsupported` / `decisions.question_invalid` | 400 | the translate route's request translation (§3.10 item 5) refused an `input` or an instruction it cannot express (a non-user role, an item type other than `message`, an image that is not a `data:` URL, any other part type) or a malformed question (unknown type, no choices or levels, a choice value that is not a non-empty string or boolean, a choice description that is not a string, colliding choice keys); an empty `input` array, or messages that carry no parts at all (empty `content` arrays), is refused `input carries no content` (not `input: ""`); nothing was sent upstream. Once a target is resolved, the refusal's usage row carries it (§3.9 item 11, *Refusal rows*) |
 | `decisions.endpoint_disabled` / `systemone.endpoint_disabled` | 404 | the resolved target's effective `decisions_mode` / `systemone_mode` is `disabled` (§6); only a `server_agent` spec reaches it, an ordinary application with the mode disabled is no candidate (`routing.no_model_route`) |
-| `decisions.upstream_error` | the upstream's status (translate, non-2xx), else 502 | the gateway's own envelope: a translated request's non-2xx System One answer (message naming the upstream status and message; a 501 adds guidance), or `502` for a decisions answer that is over the buffer bound, broken off or untranslatable (§3.10 items 6-7); a passthrough non-2xx is relayed verbatim instead |
-| `systemone.upstream_error` | 502; the upstream's status for a translated non-2xx | `/v1/systemone`: for a token that opted into confidence normalization, an answer over the buffer bound or broken off (§3.9 item 9); on the **translate** route, a 2xx OpenAI Decisions answer that cannot be expressed in System One (a wrong type, a missing answer, an unusable body: `502`) and a non-2xx upstream answer (the upstream's own status, the message naming it; a `501` adds guidance) (§3.9 item 12) |
+| `decisions.upstream_error` | the upstream's status (translate, non-2xx), else 502 | the gateway's own envelope: a translated request's non-2xx System One answer (message naming the upstream status and message; a 501 adds guidance), or `502` for a decisions answer that is over the buffer bound, broken off or untranslatable (§3.10 items 6-7); a passthrough non-2xx is relayed verbatim instead. On the **emulated** route, `502` for a chat answer that is not the schema's JSON (tokens recorded), and the replacement of a provider error's generic `provider.unavailable` (§3.10 item 13) |
+| `systemone.upstream_error` | 502; the upstream's status for a translated non-2xx | `/v1/systemone`: for a token that opted into confidence normalization, an answer over the buffer bound or broken off (§3.9 item 9); on the **translate** route, a 2xx OpenAI Decisions answer that cannot be expressed in System One (a wrong type, a missing answer, an unusable body: `502`) and a non-2xx upstream answer (the upstream's own status, the message naming it; a `501` adds guidance) (§3.9 item 12); on the **emulated** route, as `decisions.upstream_error` there (§3.9 item 15) |
 | `systemone.refused` | 422 | the translate route's OpenAI Decisions upstream refused one or more questions; the message names the keys. It is the one decision error whose `type` is `refusal` (the upstream answered and declined, which is not an upstream failure); the others keep `upstream_error`. It wins over a malformed sibling answer, and the row records the upstream's tokens (§3.9 item 12) |
 | `systemone.question_type_unsupported` / `systemone.field_unsupported` | 400 | the translate route's request translation (§3.9 item 12) refused a question `type` other than `noul`, `choice` and `score`, or a field or shape OpenAI Decisions cannot express (an unsupported top-level field, a missing or scalar `state`, a duplicate or `null` question, a bad `images` entry, malformed criteria); nothing was sent upstream |
 | `speech.model_required` / `speech.input_required` | 400 | the speech body failed `validateSpeechRequest` (§3.6): no `model`, or no non-empty string `input` |

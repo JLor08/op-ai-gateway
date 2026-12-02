@@ -133,6 +133,11 @@ func (s fixedCapsStore) MappingCapabilitiesForMappings(context.Context, []string
 	return s.caps, nil
 }
 
+// RuntimeSpecByMapping: no candidate here has a runtime spec.
+func (fixedCapsStore) RuntimeSpecByMapping(context.Context, string) (RuntimeSpec, bool, error) {
+	return RuntimeSpec{}, false, nil
+}
+
 // TestFilterCapableAnyDecisionIsKindAware: a decision_openai verdict counts
 // toward any_decision only on a kind that can take a /v1/decisions passthrough
 // (DecisionsPassthroughCapableKind). A llama_cpp or vllm_sr candidate carrying
@@ -153,7 +158,7 @@ func TestFilterCapableAnyDecisionIsKindAware(t *testing.T) {
 	got, err := r.filterCapable(context.Background(), []MappingCandidate{
 		cand("llama_oa", ProviderLlamaCPP), cand("sr_oa", ProviderVllmSR), cand("vllm_oa", ProviderVLLM),
 		cand("llama_dec", ProviderLlamaCPP), cand("sr_dec", ProviderVllmSR),
-	}, []string{CapabilityAnyDecision}, "")
+	}, []string{CapabilityAnyDecision}, "", false)
 	if err != nil {
 		t.Fatalf("filterCapable: %v", err)
 	}

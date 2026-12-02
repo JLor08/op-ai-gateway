@@ -389,7 +389,7 @@ func TestMappingFlavorRules(t *testing.T) {
 			if got := flavorsWhere(MappingHasAPIFlavor, app, eff); !slices.Equal(got, tc.wantHas) {
 				t.Errorf("MappingHasAPIFlavor accepts %q, want %q", got, tc.wantHas)
 			}
-			if got := flavorsWhere(MappingServesAPIFlavor, app, eff); !slices.Equal(got, tc.wantServed) {
+			if got := flavorsWhere(servesWithoutEmulation, app, eff); !slices.Equal(got, tc.wantServed) {
 				t.Errorf("MappingServesAPIFlavor accepts %q, want %q", got, tc.wantServed)
 			}
 		})
@@ -409,7 +409,7 @@ func TestMappingFlavorRulesRejectOtherFlavors(t *testing.T) {
 			if MappingHasAPIFlavor(app, eff, flavor) {
 				t.Errorf("%s: MappingHasAPIFlavor(%q) = true, want false", appType, flavor)
 			}
-			if MappingServesAPIFlavor(app, eff, flavor) {
+			if MappingServesAPIFlavor(app, eff, flavor, false) {
 				t.Errorf("%s: MappingServesAPIFlavor(%q) = true, want false", appType, flavor)
 			}
 		}
@@ -458,7 +458,7 @@ func TestMappingServesAPIFlavorOrdinaryApplicationIsItsFlavors(t *testing.T) {
 			if got := flavorsWhere(MappingHasAPIFlavor, app, eff); !slices.Equal(got, flavors) {
 				t.Errorf("A=%q M=%q: MappingHasAPIFlavor accepts %q, want %q", app.APIFlavors, mode, got, flavors)
 			}
-			if got := flavorsWhere(MappingServesAPIFlavor, app, eff); !slices.Equal(got, wantServed) {
+			if got := flavorsWhere(servesWithoutEmulation, app, eff); !slices.Equal(got, wantServed) {
 				t.Errorf("A=%q M=%q: MappingServesAPIFlavor accepts %q, want %q", app.APIFlavors, mode, got, wantServed)
 			}
 		}
@@ -512,7 +512,7 @@ func TestMappingServedImpliesFlavorHalf(t *testing.T) {
 	for _, s := range mappingRuleShapes() {
 		eff := EffectiveFields(s.app, s.spec, s.hasSpec)
 		for _, f := range knownFlavorsForRules {
-			if MappingServesAPIFlavor(s.app, eff, f) && !MappingHasAPIFlavor(s.app, eff, f) {
+			if MappingServesAPIFlavor(s.app, eff, f, false) && !MappingHasAPIFlavor(s.app, eff, f) {
 				t.Errorf("%s A=%q M=%q, spec %v S=%q M=%q: served %q without its flavor half",
 					s.app.Type, s.app.APIFlavors, s.app.MessagesMode, s.hasSpec, s.spec.APIFlavors, s.spec.MessagesMode, f)
 			}
@@ -554,7 +554,7 @@ func TestMappingServesAPIFlavorDecisionsOnlyIsNotOpenAI(t *testing.T) {
 		app := Application{Type: ProviderLlamaCPP, APIFlavors: tc.flavors, MessagesMode: EndpointModePassthrough}
 		eff := EffectiveFields(app, RuntimeSpec{}, false)
 		for flavor, want := range tc.want {
-			if got := MappingServesAPIFlavor(app, eff, flavor); got != want {
+			if got := MappingServesAPIFlavor(app, eff, flavor, false); got != want {
 				t.Errorf("flavors %q: MappingServesAPIFlavor(%q) = %v, want %v", tc.flavors, flavor, got, want)
 			}
 			if got := MappingHasAPIFlavor(app, eff, flavor); got != want {
@@ -565,7 +565,7 @@ func TestMappingServesAPIFlavorDecisionsOnlyIsNotOpenAI(t *testing.T) {
 	both := Application{Type: ProviderLlamaCPP, APIFlavors: []string{APIFlavorOpenAI, APIFlavorAnthropic, APIFlavorDecisions}, MessagesMode: EndpointModePassthrough}
 	eff := EffectiveFields(both, RuntimeSpec{}, false)
 	for _, flavor := range []string{APIFlavorOpenAI, APIFlavorAnthropic, APIFlavorDecisions} {
-		if !MappingServesAPIFlavor(both, eff, flavor) {
+		if !MappingServesAPIFlavor(both, eff, flavor, false) {
 			t.Errorf("[openai anthropic decisions] must serve %q", flavor)
 		}
 	}
@@ -603,12 +603,12 @@ func TestMappingServesAPIFlavorDecisionsFollowsEitherEffectiveMode(t *testing.T)
 	}
 	for _, tc := range decisionModeCases {
 		plain := Application{Type: ProviderVLLM, APIFlavors: []string{APIFlavorDecisions}, SystemOneMode: tc.systemOne, DecisionsMode: tc.decision}
-		if got := MappingServesAPIFlavor(plain, EffectiveFields(plain, RuntimeSpec{}, false), APIFlavorDecisions); got != tc.listed {
+		if got := MappingServesAPIFlavor(plain, EffectiveFields(plain, RuntimeSpec{}, false), APIFlavorDecisions, false); got != tc.listed {
 			t.Errorf("%s, ordinary application: MappingServesAPIFlavor(decisions) = %v, want %v", tc.name, got, tc.listed)
 		}
 		agent := Application{Type: ProviderServerAgent, APIFlavors: []string{APIFlavorOpenAI, APIFlavorDecisions}, SystemOneMode: flip(tc.systemOne), DecisionsMode: flip(tc.decision)}
 		spec := RuntimeSpec{APIFlavors: []string{APIFlavorDecisions}, SystemOneMode: tc.systemOne, DecisionsMode: tc.decision}
-		if got := MappingServesAPIFlavor(agent, EffectiveFields(agent, spec, true), APIFlavorDecisions); got != tc.listed {
+		if got := MappingServesAPIFlavor(agent, EffectiveFields(agent, spec, true), APIFlavorDecisions, false); got != tc.listed {
 			t.Errorf("%s, server_agent spec: MappingServesAPIFlavor(decisions) = %v, want %v", tc.name, got, tc.listed)
 		}
 	}
@@ -636,13 +636,13 @@ func TestMappingServesDecisionEndpointJudgesEachEndpointByItsOwnMode(t *testing.
 			"ordinary application": {plain, EffectiveFields(plain, RuntimeSpec{}, false)},
 			"server_agent spec":    {agent, EffectiveFields(agent, spec, true)},
 		} {
-			if got := MappingServesDecisionEndpoint(m.app, m.eff, APIFlavorDecisions); got != tc.systemOneServed {
+			if got := MappingServesDecisionEndpoint(m.app, m.eff, APIFlavorDecisions, false); got != tc.systemOneServed {
 				t.Errorf("%s, %s: systemone endpoint served = %v, want %v", tc.name, label, got, tc.systemOneServed)
 			}
-			if got := MappingServesDecisionEndpoint(m.app, m.eff, APIFlavorOpenAIDecisions); got != tc.decisionsServed {
+			if got := MappingServesDecisionEndpoint(m.app, m.eff, APIFlavorOpenAIDecisions, false); got != tc.decisionsServed {
 				t.Errorf("%s, %s: decisions endpoint served = %v, want %v", tc.name, label, got, tc.decisionsServed)
 			}
-			if MappingServesDecisionEndpoint(m.app, m.eff, APIFlavorOpenAI) {
+			if MappingServesDecisionEndpoint(m.app, m.eff, APIFlavorOpenAI, false) {
 				t.Errorf("%s, %s: openai is no decision endpoint", tc.name, label)
 			}
 		}
@@ -651,7 +651,44 @@ func TestMappingServesDecisionEndpointJudgesEachEndpointByItsOwnMode(t *testing.
 	// serves neither endpoint, whatever its modes say.
 	textOnly := Application{Type: ProviderVLLM, APIFlavors: []string{APIFlavorOpenAI}}
 	eff := EffectiveFields(textOnly, RuntimeSpec{}, false)
-	if MappingServesDecisionEndpoint(textOnly, eff, APIFlavorDecisions) || MappingServesDecisionEndpoint(textOnly, eff, APIFlavorOpenAIDecisions) {
+	if MappingServesDecisionEndpoint(textOnly, eff, APIFlavorDecisions, false) || MappingServesDecisionEndpoint(textOnly, eff, APIFlavorOpenAIDecisions, false) {
 		t.Error("an application without the decisions flavor must serve no decision endpoint")
+	}
+}
+
+// servesWithoutEmulation is MappingServesAPIFlavor for a token without the
+// decision-emulation opt-in, in flavorsWhere's shape.
+func servesWithoutEmulation(app Application, eff EffectiveSpecFields, flavor string) bool {
+	return MappingServesAPIFlavor(app, eff, flavor, false)
+}
+
+// The cases MappingServesDecisionEndpoint narrowed when it began judging both
+// endpoints by the route function for the effective kind (#380 part 2): a stale
+// decisions passthrough on a kind without /v1/decisions is no longer listed, and
+// neither is a server_agent spec of such a kind with systemone translate.
+func TestMappingServesDecisionEndpointNarrowedCases(t *testing.T) {
+	agent := Application{Type: ProviderServerAgent, APIFlavors: []string{APIFlavorOpenAI, APIFlavorDecisions}, SystemOneMode: EndpointModeAuto, DecisionsMode: EndpointModeAuto}
+	for _, tc := range []struct {
+		name          string
+		app           Application
+		spec          RuntimeSpec
+		hasSpec       bool
+		requestFlavor string
+		want          bool
+	}{
+		{"llama_cpp decisions passthrough", Application{Type: ProviderLlamaCPP, APIFlavors: []string{APIFlavorDecisions}, DecisionsMode: EndpointModePassthrough, SystemOneMode: EndpointModeAuto}, RuntimeSpec{}, false, APIFlavorOpenAIDecisions, false},
+		{"vllm_sr decisions passthrough", Application{Type: ProviderVllmSR, APIFlavors: []string{APIFlavorDecisions}, DecisionsMode: EndpointModePassthrough, SystemOneMode: EndpointModeAuto}, RuntimeSpec{}, false, APIFlavorOpenAIDecisions, false},
+		{"vllm decisions passthrough", Application{Type: ProviderVLLM, APIFlavors: []string{APIFlavorDecisions}, DecisionsMode: EndpointModePassthrough, SystemOneMode: EndpointModeAuto}, RuntimeSpec{}, false, APIFlavorOpenAIDecisions, true},
+		{"server_agent llama_cpp spec systemone translate", agent, RuntimeSpec{Type: string(RuntimeSpecTypeLlamaCpp), APIFlavors: []string{APIFlavorDecisions}, SystemOneMode: EndpointModeTranslate, DecisionsMode: EndpointModeAuto}, true, APIFlavorDecisions, false},
+		{"server_agent vllm spec systemone translate", agent, RuntimeSpec{Type: string(RuntimeSpecTypeVLLM), APIFlavors: []string{APIFlavorDecisions}, SystemOneMode: EndpointModeTranslate, DecisionsMode: EndpointModeAuto}, true, APIFlavorDecisions, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eff := EffectiveFields(tc.app, tc.spec, tc.hasSpec)
+			for _, allowed := range []bool{false, true} {
+				if got := MappingServesDecisionEndpoint(tc.app, eff, tc.requestFlavor, allowed); got != tc.want {
+					t.Fatalf("served (emulationAllowed %v) = %v, want %v", allowed, got, tc.want)
+				}
+			}
+		})
 	}
 }

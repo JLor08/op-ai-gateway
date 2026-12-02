@@ -49,12 +49,25 @@ const endpointModeLabelByKey: Record<
   passthrough: 'applicationModePassthrough',
 };
 
-const decisionsModeOptions: DecisionsMode[] = ['auto', 'translate', 'passthrough', 'disabled'];
-const systemOneModeOptions: SystemOneMode[] = ['auto', 'passthrough', 'translate', 'disabled'];
+const decisionsModeOptions: DecisionsMode[] = [
+  'auto',
+  'translate',
+  'passthrough',
+  'emulate',
+  'disabled',
+];
+const systemOneModeOptions: SystemOneMode[] = [
+  'auto',
+  'passthrough',
+  'translate',
+  'emulate',
+  'disabled',
+];
 
 const decisionsModeLabelByKey: Record<
   DecisionsMode,
   | 'applicationDecisionsModeAuto'
+  | 'applicationModeEmulate'
   | 'applicationModeDisabled'
   | 'applicationModeTranslate'
   | 'applicationModePassthrough'
@@ -63,6 +76,7 @@ const decisionsModeLabelByKey: Record<
   disabled: 'applicationModeDisabled',
   translate: 'applicationModeTranslate',
   passthrough: 'applicationModePassthrough',
+  emulate: 'applicationModeEmulate',
 };
 
 function toggleFlavor(list: string[], flavor: string): string[] {
@@ -95,6 +109,7 @@ export function ApiVariantControls({
   systemOneMode,
   decisionsPassthroughOffered,
   systemOneTranslateOffered,
+  decisionEmulationOffered,
   onDecisionsModeChange,
   onSystemOneModeChange,
   flavorsError,
@@ -126,6 +141,8 @@ export function ApiVariantControls({
   decisionsPassthroughOffered: boolean;
   // false for the types the backend refuses systemone_mode translate for.
   systemOneTranslateOffered: boolean;
+  // false for the kinds that cannot answer decisions by emulation (#380).
+  decisionEmulationOffered: boolean;
   onDecisionsModeChange: (mode: DecisionsMode) => void;
   onSystemOneModeChange: (mode: SystemOneMode) => void;
   // A validation message for the flavor group, or undefined for none. The
@@ -192,7 +209,11 @@ export function ApiVariantControls({
         disabled={!decisionsEnabled}
       >
         {decisionsModeOptions
-          .filter((m) => m !== 'passthrough' || decisionsPassthroughOffered)
+          .filter(
+            (m) =>
+              (m !== 'passthrough' || decisionsPassthroughOffered) &&
+              (m !== 'emulate' || decisionEmulationOffered),
+          )
           .map((m) => (
             <option value={m} key={m}>
               {t[decisionsModeLabelByKey[m]]}
@@ -207,7 +228,11 @@ export function ApiVariantControls({
         disabled={!decisionsEnabled}
       >
         {systemOneModeOptions
-          .filter((m) => m !== 'translate' || systemOneTranslateOffered)
+          .filter(
+            (m) =>
+              (m !== 'translate' || systemOneTranslateOffered) &&
+              (m !== 'emulate' || decisionEmulationOffered),
+          )
           .map((m) => (
             <option value={m} key={m}>
               {t[decisionsModeLabelByKey[m]]}
@@ -217,6 +242,11 @@ export function ApiVariantControls({
       <Typography variant="caption" sx={{ color: 'text.secondary' }}>
         {t.applicationDecisionsModeNote}
       </Typography>
+      {decisionEmulationOffered && (
+        <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+          {t.applicationDecisionEmulationNote}
+        </Typography>
+      )}
       {liveTimingsLayout.checkbox ? (
         <>
           <FormControlLabel

@@ -41,6 +41,7 @@ import {
   stockApplicationHealthPath,
 } from './shared/applicationTypeDefaults';
 import {
+  decisionEmulationOffered,
   decisionsModeForKind,
   decisionsModeOrDefault,
   decisionsPassthroughOffered,
@@ -1009,6 +1010,7 @@ export function ApplicationSection({
               systemOneMode={systemOneMode}
               decisionsPassthroughOffered={decisionsPassthroughOffered(type)}
               systemOneTranslateOffered={systemOneTranslateOffered(type)}
+              decisionEmulationOffered={decisionEmulationOffered(type)}
               onDecisionsModeChange={setDecisionsMode}
               onSystemOneModeChange={setSystemOneMode}
               onLiveTimingsChange={setLiveTimings}

@@ -54,6 +54,9 @@ const (
 	liveInstSysSpec      = "spec-sys-inst"
 	liveInstSysMap       = "route-sys-inst"
 	liveInstSysUp        = "sys-up"
+	liveInstEmuSpec      = "spec-emu-inst"
+	liveInstEmuMap       = "route-emu-inst"
+	liveInstEmuUp        = "emu-up"
 )
 
 // routerRefusal is the error a fake agent router answers for an address.
@@ -178,14 +181,22 @@ func (a *instanceAgentRouter) serve(w http.ResponseWriter, r *http.Request) {
 		a.serveLive(w, r, strings.TrimPrefix(r.URL.Path, "/live/"))
 	case r.URL.Path == "/v1/chat/completions":
 		var body struct {
-			Model  string `json:"model"`
-			Stream bool   `json:"stream"`
+			Model          string          `json:"model"`
+			Stream         bool            `json:"stream"`
+			ResponseFormat json.RawMessage `json:"response_format"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if a.arrive(w, body.Model) {
 			return
 		}
 		a.stallFor(r, body.Model)
+		if len(body.ResponseFormat) > 0 {
+			// An emulated decision call (#380): the structured answer the
+			// emulator reads for a one-predicate request.
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`, body.Model, `{"answers":{"q0":{"yes":0.7}}}`)
+			return
+		}
 		if body.Stream {
 			a.mu.Lock()
 			content := a.chatAnswer
@@ -359,7 +370,7 @@ func newInstanceRouterServerWith(t *testing.T, agent *instanceAgentRouter, cfg i
 	tokens := auth.NewTokenStore()
 	directory := portal.NewMemoryDirectory(tokens)
 	directory.AddUser(store.User{ID: "usr_dev", Email: "dev@example.test", DisplayName: "Dev User", Role: "admin", Status: store.UserStatusActive, PreferredLanguage: "de", CreatedAt: now, UpdatedAt: now})
-	if err := directory.CreatePlainToken(ctx, store.TokenRecord{ID: "tok_dev", UserID: "usr_dev", Name: "Dev Token", Status: store.TokenStatusActive, Scopes: `["gateway:use","admin"]`, CreatedAt: now, UpdatedAt: now}, "dev-secret"); err != nil {
+	if err := directory.CreatePlainToken(ctx, store.TokenRecord{ID: "tok_dev", UserID: "usr_dev", Name: "Dev Token", Status: store.TokenStatusActive, Scopes: `["gateway:use","admin"]`, DecisionsEmulation: true, CreatedAt: now, UpdatedAt: now}, "dev-secret"); err != nil {
 		t.Fatalf("CreatePlainToken: %v", err)
 	}
 	up, err := url.Parse(agent.server.URL)
@@ -408,6 +419,10 @@ func newInstanceRouterServerWith(t *testing.T, agent *instanceAgentRouter, cfg i
 		}))
 		must("UpsertRuntimeSpec asr plain", routes.UpsertRuntimeSpec(ctx, routing.RuntimeSpec{ID: liveInstASRPlainSpec, MappingID: liveInstASRPlainMap, Enabled: true, Binary: "/usr/bin/audio-server", Args: "[]", Env: "{}", APIFlavors: []string{routing.APIFlavorOpenAIAudio}, CreatedAt: now, UpdatedAt: now}))
 	}
+	// emu-inst: a vllm spec whose two decision endpoints are emulated (#380),
+	// with no verdict; dev-secret opted into the emulation.
+	must("CreateMapping emu", routes.CreateMapping(ctx, routing.ModelMapping{ID: liveInstEmuMap, ApplicationID: "app-live-inst", GatewayModelName: "emu-inst", AppModelName: liveInstEmuUp, Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}))
+	must("UpsertRuntimeSpec emu", routes.UpsertRuntimeSpec(ctx, routing.RuntimeSpec{ID: liveInstEmuSpec, MappingID: liveInstEmuMap, Enabled: true, Type: string(routing.RuntimeSpecTypeVLLM), Binary: "/usr/bin/vllm", Args: "[]", Env: "{}", APIFlavors: []string{routing.APIFlavorOpenAI, routing.APIFlavorDecisions}, DecisionsMode: routing.EndpointModeEmulate, SystemOneMode: routing.EndpointModeEmulate, Replicable: replicable, MaxInstances: 4, CreatedAt: now, UpdatedAt: now}))
 	must("UpsertRuntimeSpec chat", routes.UpsertRuntimeSpec(ctx, routing.RuntimeSpec{ID: "spec-chat-inst", MappingID: liveInstChatMap, Enabled: true, Binary: "/usr/bin/llama-server", Args: "[]", Env: "{}", APIFlavors: []string{routing.APIFlavorOpenAI}, ResponsesMode: routing.EndpointModePassthrough, Replicable: replicable, MaxInstances: 4, CreatedAt: now, UpdatedAt: now}))
 	must("UpsertTelemetry", routes.UpsertTelemetry(ctx, routing.ServerTelemetry{ServerID: liveInstServer, ReportedAt: now, LatencyMS: 100, ProviderHealth: `{}`, Capabilities: `{}`, RawSummary: `{}`, UpdatedAt: now}))
 	recorder := usage.NewRecorder()

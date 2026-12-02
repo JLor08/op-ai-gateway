@@ -240,7 +240,7 @@ func (s *Server) partitionSpeechBenchmarkViews(ctx context.Context, views []port
 		switch why := speechBenchmarkSkip(rows, voice); {
 		case why != "":
 			skipped(v, why)
-		case !routing.MappingServesAPIFlavor(v.App, routing.EffectiveFields(v.App, spec, hasSpec), routing.APIFlavorOpenAIAudio):
+		case !routing.MappingServesAPIFlavor(v.App, routing.EffectiveFields(v.App, spec, hasSpec), routing.APIFlavorOpenAIAudio, false):
 			skipped(v, benchmarkSkippedNotSpeech)
 		default:
 			tgt := s.benchmarkTargetFor(ctx, v.Server, v.App, v.Mapping, spec, hasSpec)

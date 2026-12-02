@@ -16,6 +16,30 @@ func DecisionsPassthroughCapableKind(kind string) bool {
 	return kind != ProviderLlamaCPP && kind != ProviderVllmSR && kind != ProviderStrata
 }
 
+// DecisionEmulationCapableKind reports whether a mapping of the effective
+// upstream kind (the runtime spec type for a server_agent mapping with a spec,
+// else the application type) may answer a decision request by emulation on
+// its chat model (#380): a stored emulate decisions or systemone mode routes
+// there. The kinds are the self-hosted chat engines that take an
+// OpenAI-compatible response_format (or Ollama's format): the application
+// types vllm, llama_cpp, llama_swap, litellm and ollama, and the runtime spec
+// types vllm, llama_cpp, sglang, tgi, ollama and custom (ProviderVLLM ==
+// RuntimeSpecTypeVLLM, ProviderLlamaCPP == RuntimeSpecTypeLlamaCpp and
+// ProviderOllama == RuntimeSpecTypeOllama, so one switch covers both
+// vocabularies). Every other kind is not: vllm_sr and strata, the image and
+// audio servers, sglang_omni (a multimodal server whose structured-output
+// support is not established), mock, server_agent itself (a server_agent
+// mapping without a spec has no engine to name), and every vendor type
+// (vendor accounts keep the account switch, withVendorDecisionEmulation).
+func DecisionEmulationCapableKind(kind string) bool {
+	switch kind {
+	case ProviderVLLM, ProviderLlamaCPP, ProviderLlamaSwap, ProviderLiteLLM, ProviderOllama,
+		string(RuntimeSpecTypeSGLang), string(RuntimeSpecTypeTGI), string(RuntimeSpecTypeCustom):
+		return true
+	}
+	return false
+}
+
 // EffectiveDecisionsRoute computes the concrete route of an OpenAI Decisions
 // request from the effective decisions mode and the mapping's two verdicts
 // (ADR-098): decision (System One yes) and decisionOpenAI (native /v1/decisions
@@ -26,6 +50,10 @@ func DecisionsPassthroughCapableKind(kind string) bool {
 //     translate when it answers System One, else no route.
 //   - translate: translate, ok only with the decision verdict.
 //   - passthrough: passthrough, ok only with the decision_openai verdict.
+//   - emulate (#380): (emulate, DecisionEmulationCapableKind(kind)), verdicts
+//     ignored: the mapping answers by emulation on its chat model. The route
+//     functions stay token-free; every caller that admits or lists a mapping
+//     additionally requires the token's DecisionsEmulation opt-in for it.
 //
 // kind is the effective upstream kind (the runtime spec type for a server_agent
 // mapping with a spec, else the application type). For a kind that is not
@@ -42,6 +70,8 @@ func EffectiveDecisionsRoute(kind string, mode EndpointMode, decision, decisionO
 	switch mode {
 	case EndpointModeDisabled:
 		return EndpointModeDisabled, true
+	case EndpointModeEmulate:
+		return EndpointModeEmulate, DecisionEmulationCapableKind(kind)
 	case EndpointModeTranslate:
 		return EndpointModeTranslate, decision
 	case EndpointModePassthrough:
@@ -68,6 +98,8 @@ func EffectiveDecisionsRoute(kind string, mode EndpointMode, decision, decisionO
 //     only with the decisionOpenAI verdict on a DecisionsPassthroughCapableKind.
 //   - auto: passthrough when the mapping answers System One, else translate when
 //     it answers /v1/decisions on a capable kind, else no route.
+//   - emulate: (emulate, DecisionEmulationCapableKind(kind)), as for
+//     EffectiveDecisionsRoute.
 //
 // kind is the effective upstream kind, as for EffectiveDecisionsRoute. For a
 // kind that is not DecisionsPassthroughCapableKind a decisionOpenAI verdict is
@@ -80,6 +112,8 @@ func EffectiveSystemOneRoute(kind string, mode EndpointMode, decision, decisionO
 	switch mode {
 	case EndpointModeDisabled:
 		return EndpointModeDisabled, true
+	case EndpointModeEmulate:
+		return EndpointModeEmulate, DecisionEmulationCapableKind(kind)
 	case EndpointModePassthrough:
 		return EndpointModePassthrough, decision
 	case EndpointModeTranslate:
@@ -101,9 +135,12 @@ func EffectiveSystemOneRoute(kind string, mode EndpointMode, decision, decisionO
 // EffectiveDecisionsRoute over decisionsMode for /v1/decisions
 // (openai_decisions), each over the decision and decisionOpenAI verdicts. A
 // disabled mode is a route here (the endpoint-disabled answer is a separate
-// gate). Any other flavor is not a decision request and is true. It is the one
-// rule the resolver's candidate filter (decisionRouteServes) and the portal's
-// unknown-model redirect share.
+// gate), and so is an emulate mode on a DecisionEmulationCapableKind: this rule
+// is token-free, and a caller that admits or lists the mapping for a token
+// also requires the token's opt-in when the route is emulate (candidateCapable,
+// MappingServesDecisionEndpoint). Any other flavor is not a decision request
+// and is true. It is the one rule the resolver's candidate filter
+// (decisionRouteServes) and the portal's unknown-model redirect share.
 func DecisionRouteExists(fineFlavor, kind string, systemOneMode, decisionsMode EndpointMode, decision, decisionOpenAI bool) bool {
 	var ok bool
 	switch fineFlavor {
@@ -115,4 +152,18 @@ func DecisionRouteExists(fineFlavor, kind string, systemOneMode, decisionsMode E
 		return true
 	}
 	return ok
+}
+
+// DecisionEndpointMode is the effective mode a decision request of fineFlavor
+// reads: systemOneMode for /v1/systemone (the coarse decisions flavor),
+// decisionsMode for /v1/decisions (openai_decisions). ok is false for any
+// other flavor.
+func DecisionEndpointMode(fineFlavor string, systemOneMode, decisionsMode EndpointMode) (mode EndpointMode, ok bool) {
+	switch fineFlavor {
+	case APIFlavorDecisions:
+		return systemOneMode, true
+	case APIFlavorOpenAIDecisions:
+		return decisionsMode, true
+	}
+	return "", false
 }

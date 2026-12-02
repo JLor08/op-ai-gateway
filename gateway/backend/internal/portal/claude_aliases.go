@@ -341,7 +341,7 @@ func (s *Service) claudeAliasesForToken(ctx context.Context, token auth.Token) (
 	if err != nil {
 		return nil, nil
 	}
-	sets, preSuppress := baseFlavorSets(views, s.runtimeSpecIndexForViews(ctx, views), &overlay)
+	sets, preSuppress := baseFlavorSets(views, s.runtimeSpecIndexForViews(ctx, views), &overlay, token.DecisionsEmulation)
 	vendor, vendorLoaded := s.vendorModelFlavorSets(ctx, token)
 	return claudeAliasesFromListing(token, sets, preSuppress, vendor, true, vendorLoaded)
 }

@@ -57,11 +57,22 @@ var (
 	// ErrApplicationSystemOneTranslateConflict is the same refusal when the
 	// incapable type is the STORED one. HTTP 409.
 	ErrApplicationSystemOneTranslateConflict = errors.New("application.systemone_translate_conflict")
-	ErrApplicationStatusInvalid              = errors.New("application.status_invalid")
-	ErrApplicationTuningInvalid              = errors.New("application.tuning_invalid")
-	ErrApplicationHealthPathInvalid          = errors.New("application.health_path_invalid")
-	ErrApplicationHealthIntervalInvalid      = errors.New("application.health_interval_invalid")
-	ErrApplicationHealthModeInvalid          = errors.New("application.health_mode_invalid")
+	// ErrApplicationDecisionEmulationUnsupported rejects decisions_mode or
+	// systemone_mode "emulate" for an application type whose server is no chat
+	// engine that can emulate a decision endpoint
+	// (routing.DecisionEmulationCapableKind is false: vllm_sr, strata, the
+	// image/audio servers, server_agent itself, mock; #380), where the request
+	// supplied the type. HTTP 400. Emulate on a server_agent mapping is set on
+	// its runtime spec.
+	ErrApplicationDecisionEmulationUnsupported = errors.New("application.decision_emulation_unsupported")
+	// ErrApplicationDecisionEmulationConflict is the same refusal when the
+	// incapable type is the STORED one. HTTP 409.
+	ErrApplicationDecisionEmulationConflict = errors.New("application.decision_emulation_conflict")
+	ErrApplicationStatusInvalid             = errors.New("application.status_invalid")
+	ErrApplicationTuningInvalid             = errors.New("application.tuning_invalid")
+	ErrApplicationHealthPathInvalid         = errors.New("application.health_path_invalid")
+	ErrApplicationHealthIntervalInvalid     = errors.New("application.health_interval_invalid")
+	ErrApplicationHealthModeInvalid         = errors.New("application.health_mode_invalid")
 	// ErrApplicationBenchmarkIntervalInvalid rejects a negative or absurdly large
 	// scheduled-benchmark interval (0 = off is allowed).
 	ErrApplicationBenchmarkIntervalInvalid = errors.New("application.benchmark_interval_invalid")
@@ -500,9 +511,9 @@ type ApplicationDTO struct {
 	// Claude Code /v1/messages. Serialized as the lowercase enum string.
 	ResponsesMode string `json:"responses_mode"`
 	MessagesMode  string `json:"messages_mode"`
-	// DecisionsMode (auto | translate | passthrough | disabled) and
-	// SystemOneMode (auto | passthrough | translate | disabled) are the modes of
-	// POST /v1/decisions and POST /v1/systemone (ADR-098, ADR-100).
+	// DecisionsMode (auto | translate | passthrough | emulate | disabled) and
+	// SystemOneMode (auto | passthrough | translate | emulate | disabled) are the
+	// modes of POST /v1/decisions and POST /v1/systemone (ADR-098, ADR-100, #380).
 	DecisionsMode string `json:"decisions_mode"`
 	SystemOneMode string `json:"systemone_mode"`
 	// LoadedModelsPath / LoadedModelsFormat configure the optional loaded-model
@@ -1187,6 +1198,16 @@ func (s *Service) UpdateApplication(ctx context.Context, principal auth.Token, a
 			app.SystemOneMode = routing.EndpointModeAuto
 		}
 	}
+	// The same rule for a stored emulate (#380) on a type that cannot emulate:
+	// reset to auto; an explicit emulate request is refused below.
+	if !routing.DecisionEmulationCapableKind(app.Type) {
+		if req.DecisionsMode == nil && app.DecisionsMode == routing.EndpointModeEmulate {
+			app.DecisionsMode = routing.EndpointModeAuto
+		}
+		if req.SystemOneMode == nil && app.SystemOneMode == routing.EndpointModeEmulate {
+			app.SystemOneMode = routing.EndpointModeAuto
+		}
+	}
 	if req.LoadedModelsPath != nil {
 		app.LoadedModelsPath = strings.TrimSpace(*req.LoadedModelsPath)
 	}
@@ -1443,6 +1464,13 @@ func (s *Service) UpdateApplication(ctx context.Context, principal auth.Token, a
 	}
 	if err := refuseIncapableDecisionModes(decisionsMode, systemOneMode, app.Type, "an application of type",
 		decisionsRefusal, systemOneRefusal); err != nil {
+		return ApplicationDTO{}, err
+	}
+	emulationRefusal := ErrApplicationDecisionEmulationConflict
+	if req.Type != nil {
+		emulationRefusal = ErrApplicationDecisionEmulationUnsupported
+	}
+	if err := refuseIncapableDecisionEmulation(decisionsMode, systemOneMode, app.Type, "an application of type", emulationRefusal); err != nil {
 		return ApplicationDTO{}, err
 	}
 	warnProxyExclusionOwnTLS(server, app, previousProxyListenPort)
@@ -2050,19 +2078,24 @@ func validEndpointMode(raw string) (routing.EndpointMode, bool) {
 	}
 }
 
-// validDecisionsMode accepts the four decisions_mode values (auto is valid only
-// here, ADR-098). Case-sensitive and rejecting "" like validEndpointMode.
+// validDecisionsMode accepts the five decisions_mode values: auto (valid only
+// for the two decision modes, ADR-098) and emulate (the chat-model emulation,
+// #380; stored for the two decision modes only, never for responses/messages,
+// which validEndpointMode keeps refusing). Case-sensitive and rejecting "" like
+// validEndpointMode. Whether the type can emulate is the save guard's question
+// (refuseIncapableDecisionEmulation), not this one's.
 func validDecisionsMode(raw string) (routing.EndpointMode, bool) {
 	switch m := routing.EndpointMode(strings.TrimSpace(raw)); m {
-	case routing.EndpointModeAuto, routing.EndpointModeDisabled, routing.EndpointModeTranslate, routing.EndpointModePassthrough:
+	case routing.EndpointModeAuto, routing.EndpointModeDisabled, routing.EndpointModeTranslate, routing.EndpointModePassthrough,
+		routing.EndpointModeEmulate:
 		return m, true
 	default:
 		return "", false
 	}
 }
 
-// validSystemOneMode accepts the four systemone_mode values, the same set as
-// decisions_mode (ADR-100).
+// validSystemOneMode accepts the five systemone_mode values, the same set as
+// decisions_mode (ADR-100, #380).
 func validSystemOneMode(raw string) (routing.EndpointMode, bool) {
 	return validDecisionsMode(raw)
 }
@@ -2104,7 +2137,34 @@ func createDecisionModes(rawDecisions, rawSystemOne, appType string) (decisions,
 		ErrApplicationDecisionsPassthroughUnsupported, ErrApplicationSystemOneTranslateUnsupported); err != nil {
 		return "", "", err
 	}
+	if err := refuseIncapableDecisionEmulation(decisions, systemOne, appType, "an application of type",
+		ErrApplicationDecisionEmulationUnsupported); err != nil {
+		return "", "", err
+	}
 	return decisions, systemOne, nil
+}
+
+// refuseIncapableDecisionEmulation is the emulate save guard shared by
+// applications and runtime specs (#380): an emulate decisions_mode or
+// systemone_mode needs a chat engine whose buffered chat call can carry a JSON
+// schema, which a kind that is not routing.DecisionEmulationCapableKind lacks.
+// A blank mode (not sent) is never refused. One sentinel covers both modes;
+// subject completes "... not available for <subject> %q".
+func refuseIncapableDecisionEmulation(decisions, systemOne routing.EndpointMode, kind, subject string, sentinel error) error {
+	if routing.DecisionEmulationCapableKind(kind) {
+		return nil
+	}
+	badDecisions := decisions == routing.EndpointModeEmulate
+	badSystemOne := systemOne == routing.EndpointModeEmulate
+	switch {
+	case badDecisions && badSystemOne:
+		return fmt.Errorf("%w: decisions_mode emulate and systemone_mode emulate are not available for %s %q", sentinel, subject, kind)
+	case badDecisions:
+		return fmt.Errorf("%w: decisions_mode emulate is not available for %s %q", sentinel, subject, kind)
+	case badSystemOne:
+		return fmt.Errorf("%w: systemone_mode emulate is not available for %s %q", sentinel, subject, kind)
+	}
+	return nil
 }
 
 // refuseIncapableDecisionModes is the save guard shared by applications and
@@ -2293,14 +2353,17 @@ type ModelMappingDTO struct {
 	// DecisionsRoute is the route POST /v1/decisions takes for this mapping
 	// (ADR-098): "" when its effective flavors do not list decisions, or when
 	// the effective mode needs a verdict the mapping lacks; "disabled" when the
-	// effective decisions_mode is disabled; otherwise "translate" or
-	// "passthrough" (routing.EffectiveDecisionsRoute over the decision and
-	// decision_openai verdicts). Advisory and always present.
+	// effective decisions_mode is disabled; "emulate" when it is a stored
+	// emulate on a kind that can emulate (#380: no verdict needed, and served
+	// only to a token with the decisions_emulation opt-in); otherwise
+	// "translate" or "passthrough" (routing.EffectiveDecisionsRoute over the
+	// decision and decision_openai verdicts). Advisory and always present.
 	DecisionsRoute string `json:"decisions_route"`
 	// SystemOneRoute is DecisionsRoute's twin for POST /v1/systemone (ADR-100):
-	// "passthrough", "translate" or "disabled" by routing.EffectiveSystemOneRoute
-	// over the effective systemone_mode and the decision and decision_openai
-	// verdicts, "" when the flavors do not list decisions or no route exists.
+	// "passthrough", "translate", "emulate" or "disabled" by
+	// routing.EffectiveSystemOneRoute over the effective systemone_mode and the
+	// decision and decision_openai verdicts, "" when the flavors do not list
+	// decisions or no route exists.
 	SystemOneRoute string `json:"systemone_route"`
 }
 

@@ -26,7 +26,7 @@ func TestDecisionRouteFilterLeavesServerAgentCandidates(t *testing.T) {
 	store := fixedCapsStore{caps: map[string][]CapabilityRow{"agent": oa, "vllm": oa}}
 	r := NewResolver(store, time.Now, nil)
 	for _, flavor := range decisionFlavors {
-		got, err := r.filterCapable(context.Background(), []MappingCandidate{cand("agent", ProviderServerAgent), cand("vllm", ProviderVLLM)}, []string{CapabilityAnyDecision}, flavor)
+		got, err := r.filterCapable(context.Background(), []MappingCandidate{cand("agent", ProviderServerAgent), cand("vllm", ProviderVLLM)}, []string{CapabilityAnyDecision}, flavor, false)
 		if err != nil {
 			t.Fatalf("filterCapable(%s): %v", flavor, err)
 		}
@@ -46,10 +46,10 @@ func TestAffinityDecisionGateIsRouteAware(t *testing.T) {
 	r := NewResolver(store, func() time.Time { return now }, nil)
 	app := Application{ID: "app_oa", Type: ProviderVLLM, DecisionsMode: EndpointModeAuto, SystemOneMode: EndpointModePassthrough}
 	required := []string{CapabilityAnyDecision}
-	if _, ok := r.affinityCapabilityVerdict(context.Background(), "map_oa", app, required, APIFlavorDecisions); ok {
+	if _, ok := r.affinityCapabilityVerdict(context.Background(), "map_oa", app, required, APIFlavorDecisions, false); ok {
 		t.Error("System One: a stored passthrough without the decision verdict satisfied the affinity gate")
 	}
-	if _, ok := r.affinityCapabilityVerdict(context.Background(), "map_oa", app, required, APIFlavorOpenAIDecisions); !ok {
+	if _, ok := r.affinityCapabilityVerdict(context.Background(), "map_oa", app, required, APIFlavorOpenAIDecisions, false); !ok {
 		t.Error("/v1/decisions: an auto mapping with decision_openai was refused by the affinity gate")
 	}
 }

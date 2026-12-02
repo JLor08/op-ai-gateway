@@ -56,6 +56,7 @@ func (c *OpenAICompatibleClient) Complete(ctx context.Context, target routing.Ta
 	openAIToolFields(reqBody, req)
 	openAISamplingFields(reqBody, req)
 	openAIChatTemplateReasoningEffort(reqBody, req)
+	openAIResponseFormat(reqBody, req)
 	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return Response{}, fmt.Errorf("%w: encode request", ErrInvalidResponse)
@@ -453,6 +454,22 @@ func openAIToolFields(body map[string]any, req inference.Request) {
 		if req.ToolChoice != nil {
 			body["tool_choice"] = req.ToolChoice
 		}
+	}
+}
+
+// openAIResponseFormat renders req.OutputSchema as the chat-completions
+// structured-output block; absent when the request has no OutputSchema.
+func openAIResponseFormat(body map[string]any, req inference.Request) {
+	if req.OutputSchema == nil {
+		return
+	}
+	body["response_format"] = map[string]any{
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name":   req.OutputSchema.Name,
+			"schema": req.OutputSchema.Schema,
+			"strict": req.OutputSchema.Strict,
+		},
 	}
 }
 

@@ -1494,3 +1494,34 @@ func TestSdcppDiscoveryAndLoadedProbeAgree(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAICompatibleCompleteOutputSchema(t *testing.T) {
+	var got map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = nil
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatalf("Decode returned %v", err)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "{}"}}}})
+	}))
+	defer upstream.Close()
+	client := NewOpenAICompatibleClient(http.DefaultClient)
+	target := routing.Target{Endpoint: upstream.URL, ProviderModel: "m", Timeout: 5 * time.Second}
+	msgs := []inference.Message{{Role: inference.RoleUser, Content: []inference.ContentPart{{Type: inference.ContentText, Text: "hi"}}}}
+	schema := map[string]any{"type": "object", "properties": map[string]any{"a": map[string]any{"type": "string"}}}
+
+	if _, err := client.Complete(context.Background(), target, inference.Request{Messages: msgs, OutputSchema: &inference.OutputSchema{Name: "n", Schema: schema, Strict: true}}); err != nil {
+		t.Fatalf("Complete returned %v", err)
+	}
+	gotJSON, _ := json.Marshal(got["response_format"])
+	wantJSON, _ := json.Marshal(map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": "n", "schema": schema, "strict": true}})
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("response_format = %s, want %s", gotJSON, wantJSON)
+	}
+	if _, err := client.Complete(context.Background(), target, inference.Request{Messages: msgs}); err != nil {
+		t.Fatalf("Complete returned %v", err)
+	}
+	if _, ok := got["response_format"]; ok {
+		t.Fatalf("response_format present without an OutputSchema: %#v", got["response_format"])
+	}
+}

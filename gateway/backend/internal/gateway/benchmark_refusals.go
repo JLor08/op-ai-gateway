@@ -232,7 +232,7 @@ func mappingSpecIsDecisionsOnly(app routing.Application, spec routing.RuntimeSpe
 // capability row of a mapping it asks the automatic audio run about.
 func AudioTargetFlavors(app routing.Application, spec routing.RuntimeSpec, hasSpec bool) bool {
 	return !mappingSpecIsImagesOnly(app, spec, hasSpec) && mappingSpecIsAudioOnly(app, spec, hasSpec) &&
-		routing.MappingServesAPIFlavor(app, routing.EffectiveFields(app, spec, hasSpec), routing.APIFlavorOpenAIAudio)
+		routing.MappingServesAPIFlavor(app, routing.EffectiveFields(app, spec, hasSpec), routing.APIFlavorOpenAIAudio, false)
 }
 
 // loadRefusal is the one decision whether a Load of a mapping can succeed:

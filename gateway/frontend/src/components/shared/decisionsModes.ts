@@ -35,13 +35,73 @@ export function decisionsPassthroughOffered(kind: string): boolean {
 }
 
 /**
+ * Whether the stored "emulate" mode (#380) can be chosen for a server kind. A
+ * HAND-COPY of routing.DecisionEmulationCapableKind: vllm, llama_cpp,
+ * llama_swap, litellm, ollama and the sglang/tgi/custom runtime types answer
+ * decisions by emulation on their chat model. vllm_sr, strata, sglang_omni and
+ * the audio/image types are not capable, and neither is the server_agent
+ * APPLICATION type: there the mode is set on the runtime spec, judged by the
+ * spec type. "" (auto-detect) is offered, as for passthrough: the form cannot
+ * know the detected kind and the backend decides.
+ */
+export function decisionEmulationOffered(kind: string): boolean {
+  switch (kind) {
+    case '':
+    case 'vllm':
+    case 'llama_cpp':
+    case 'llama_swap':
+    case 'litellm':
+    case 'ollama':
+    case 'sglang':
+    case 'tgi':
+    case 'custom':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * The kind the emulate guard judges a runtime spec form by. A HAND-COPY of the
+ * backend's routing.EffectiveRuntimeSpecType for the one case the type alone
+ * misses: under Auto (an empty type) a binary detected as sglang whose args
+ * hold `--model-type omni` or `--model-type=omni` is sglang_omni, which cannot
+ * emulate. An explicit type is taken as it is, as the backend does; an Auto
+ * binary that is no sglang binary keeps "" (the backend decides).
+ */
+export function runtimeSpecEmulationKind(type: string, binary: string, args: string[]): string {
+  if (type !== '') return type;
+  const name = lastPathSegment(binary.trim()).toLowerCase();
+  if (
+    !name.includes('sglang') ||
+    ['sgl-omni', 'sgl_omni', 'sglang-omni', 'sglang_omni'].some((tag) => name.includes(tag))
+  )
+    return type;
+  const omni = args.some(
+    (arg, i) => arg === '--model-type=omni' || (arg === '--model-type' && args[i + 1] === 'omni'),
+  );
+  return omni ? 'sglang_omni' : type;
+}
+
+/** The last non-empty `/`-separated segment of path (trailing slashes ignored), or "". */
+function lastPathSegment(path: string): string {
+  const parts = path.split('/');
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (parts[i] !== '') return parts[i];
+  }
+  return '';
+}
+
+/**
  * The mode to keep after the type changed: a selected passthrough becomes
  * "auto" for a kind that cannot serve it, anything else stays. Mirrors the
  * backend, which resets a stored passthrough on a type change to llama_cpp or
  * vllm_sr.
  */
 export function decisionsModeForKind(mode: DecisionsMode, kind: string): DecisionsMode {
-  return mode === 'passthrough' && !decisionsPassthroughOffered(kind) ? 'auto' : mode;
+  if (mode === 'passthrough' && !decisionsPassthroughOffered(kind)) return 'auto';
+  if (mode === 'emulate' && !decisionEmulationOffered(kind)) return 'auto';
+  return mode;
 }
 
 /**
@@ -61,5 +121,7 @@ export function systemOneTranslateOffered(kind: string): boolean {
  * becomes "auto" for a kind that cannot serve it. Mirrors the backend reset.
  */
 export function systemOneModeForKind(mode: SystemOneMode, kind: string): SystemOneMode {
-  return mode === 'translate' && !systemOneTranslateOffered(kind) ? 'auto' : mode;
+  if (mode === 'translate' && !systemOneTranslateOffered(kind)) return 'auto';
+  if (mode === 'emulate' && !decisionEmulationOffered(kind)) return 'auto';
+  return mode;
 }

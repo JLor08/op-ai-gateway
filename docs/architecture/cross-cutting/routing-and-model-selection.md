@@ -1291,8 +1291,18 @@ the candidate's verdict rows as `capabilityRowsForKind` leaves them (`decisionRo
 refuse after the resolve is not a candidate: an application with the `systemone_mode: passthrough` migration 107 stored
 on every existing row and only a `decision_openai` verdict gives way to a sibling with `decision: yes`, as Phase 1's
 `[decision]` gate made it, and a forced `decisions_mode: passthrough` without `decision_openai` gives way to an `auto`
-sibling. A name none of whose candidates has a route is `404 routing.model_not_capable`. **A `server_agent` candidate
-keeps the plain `any_decision` check**: its effective mode lives on the runtime spec, not known before the resolve, so
+sibling. A name none of whose candidates has a route is `404 routing.model_not_capable`. **An `emulate` endpoint mode needs no
+verdict but the token's opt-in** ([ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380) part 2): for a decision request whose candidate's effective mode for the
+endpoint is `emulate`, `candidateCapable(app, fields, rows, required, fineFlavor, emulationAllowed)` answers `emulationAllowed`
+(`token.DecisionsEmulation`, threaded through `filterCapable`, `resolveServerOverride`, `memberPool` and
+`affinityCapabilityVerdict`) **and** `routing.DecisionEmulationCapableKind(fields.kind)` **and** the rows satisfying every required
+capability except `any_decision` (`withoutAnyDecision`); the verdicts play no part. A token without the opt-in never gets such a
+candidate, so a native sibling of the name serves it. `fields` (`decisionFields`: the effective kind and the two decision modes) come
+from the application, except for a `server_agent` candidate of a decision request, whose runtime spec is read here
+(`decisionFieldsFor`, `store.RuntimeSpecByMapping`, through `EffectiveFields`; without a spec the kind is `server_agent`, which cannot
+emulate). That is one keyed read per `server_agent` candidate on `/v1/systemone` and `/v1/decisions` only, and a failing read refuses
+(the funnel returns the error; the session pin counts as not satisfied). **For any other spec mode a `server_agent` candidate
+keeps the plain `any_decision` check**: `decisionRouteServes` still answers true for it, so
 the post-resolve step (`settleDecisionRoute`) refuses a forced spec mode whose verdict is missing with the same
 `404 routing.model_not_capable` and **does not re-select another candidate**. Two `server_agent` applications serving
 one model name with a forced spec mode that lacks its verdict on one of them therefore answer intermittently: an
@@ -1300,7 +1310,8 @@ operator configuration issue (use the same mode on both, or `auto`). An operator
 a `manual` row named `any_decision` is refused `mapping.capability_reserved`. The unknown-model redirect's
 `ModelOffering.Capable` has the matching fold (`anyDecisionFlagsByName`: every mapping of a
 name has either verdict, passes the decisions flavor half, and has a route for the endpoint asked, `routing.DecisionRouteExists`, the rule `decisionRouteServes` shares:
-an ordinary mapping is judged by its own modes, a `server_agent` mapping by its runtime spec's effective kind and modes; vendor candidates are unchanged, §3.9 item 11 of compatibility and inference); it and `ModelDTO.DecisionOpenAI`
+an ordinary mapping is judged by its own modes, a `server_agent` mapping by its runtime spec's effective kind and modes, and an `emulate` mode
+needs no verdict but the token's opt-in and a capable kind; vendor candidates are unchanged, §3.9 item 11 of compatibility and inference); it and `ModelDTO.DecisionOpenAI`
 count `decision_openai` only on a capable effective kind (the spec type of a `server_agent`
 mapping with a spec, else the application type).
 
@@ -1322,7 +1333,8 @@ self-hosted mappings, is not applied to it.
 
 **The System One route** (`routing.EffectiveSystemOneRoute(kind, mode, decision, decisionOpenAI)`, [ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)), the
 twin of `EffectiveDecisionsRoute`, settled after the resolve: `disabled` is disabled; `passthrough` needs `decision`;
-`translate` needs `decision_openai` on a `DecisionsPassthroughCapableKind`; `auto` passes through when `decision` is
+`translate` needs `decision_openai` on a `DecisionsPassthroughCapableKind`; `emulate` is `emulate` on a
+`DecisionEmulationCapableKind`, whatever the verdicts (the token gate is the caller's, above); `auto` passes through when `decision` is
 yes, else translates when `decision_openai` is yes on a capable kind, else there is no route
 (`404 routing.model_not_capable`). For a kind that is not capable, `decision_openai` is ignored. For an ordinary
 application the candidate filter has applied the route already (above); for a `server_agent` target the check does not
