@@ -23,6 +23,19 @@ type AuthScheme string
 const (
 	Bearer  AuthScheme = "bearer"
 	XAPIKey AuthScheme = "x-api-key"
+	// None sets no auth header; Header is passed through untouched.
+	None AuthScheme = "none"
+)
+
+// Flavor selects protocol details of the remote API.
+type Flavor int
+
+const (
+	// FlavorAnthropic (zero value) adds anthropic-version and rejects
+	// paginated (has_more) responses.
+	FlavorAnthropic Flavor = iota
+	// FlavorOpenAI sends only Accept plus Header and ignores has_more.
+	FlavorOpenAI
 )
 
 // maxBody caps the accepted response size (16 MiB, as the reference).
@@ -52,6 +65,7 @@ func (e *StatusError) Error() string {
 type Client struct {
 	Token   string
 	Scheme  AuthScheme
+	Flavor  Flavor
 	Header  http.Header // extra headers; cannot override the auth header
 	Timeout time.Duration
 	HTTP    *http.Client
@@ -84,17 +98,24 @@ func (c *Client) Rows(ctx context.Context, endpoint string) ([]Row, error) {
 	for k, v := range c.Header {
 		req.Header[http.CanonicalHeaderKey(k)] = append([]string(nil), v...)
 	}
-	req.Header.Del("Authorization")
-	req.Header.Del("X-Api-Key")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
+	if c.Scheme != None {
+		req.Header.Del("Authorization")
+		req.Header.Del("X-Api-Key")
+	}
+	if c.Flavor == FlavorAnthropic || req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "application/json")
+	}
+	if c.Flavor == FlavorAnthropic {
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
 	switch c.Scheme {
 	case Bearer:
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	case XAPIKey:
 		req.Header.Set("x-api-key", c.Token)
+	case None:
 	default:
-		return nil, &userError{"Unbekanntes Authentifizierungsschema; erwartet bearer oder x-api-key."}
+		return nil, &userError{"Unbekanntes Authentifizierungsschema; erwartet bearer, x-api-key oder none."}
 	}
 
 	client := c.HTTP
@@ -133,10 +154,10 @@ func (c *Client) Rows(ctx context.Context, endpoint string) ([]Row, error) {
 	if len(raw) > maxBody {
 		return nil, &userError{"Die Modellantwort überschreitet 16 MiB."}
 	}
-	return decodeRows(raw)
+	return decodeRows(raw, c.Flavor)
 }
 
-func decodeRows(raw []byte) ([]Row, error) {
+func decodeRows(raw []byte, flavor Flavor) ([]Row, error) {
 	bad := &userError{"Ungültige Modellantwort; erwartet wird ein JSON-Objekt mit data-Liste."}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -151,7 +172,7 @@ func decodeRows(raw []byte) ([]Row, error) {
 	if !ok {
 		return nil, bad
 	}
-	if more, _ := payload["has_more"].(bool); more {
+	if more, _ := payload["has_more"].(bool); more && flavor == FlavorAnthropic {
 		return nil, &userError{"Die Modellantwort ist paginiert/unvollständig; Abbruch."}
 	}
 	rows := make([]Row, 0, len(list))

@@ -68,18 +68,79 @@ func TestRedirectIsRejectedBeforeForwardingCredentials(t *testing.T) {
 }
 
 func TestIncompleteOrTrailingJSONResponseIsRejected(t *testing.T) {
-	for _, body := range []string{
-		``, `{"data":[{"id":"a"}`, `{"data":[]} {"data":[]}`, `{"data":[]}x`, `[]`, `{"data":{}}`,
-		`{"data":[1]}`, `{"data":[],"has_more":true}`, `{"data":[NaN]}`, `{}`,
+	const shape = "Ungültige Modellantwort"
+	const paged = "paginiert"
+	for body, want := range map[string]string{
+		``: shape, `{"data":[{"id":"a"}`: shape, `{"data":[]} {"data":[]}`: shape, `{"data":[]}x`: shape,
+		`[]`: shape, `{"data":{}}`: shape, `{"data":[1]}`: shape, `{"data":[NaN]}`: shape, `{}`: shape,
+		`{"data":[],"has_more":true}`: paged,
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(body))
 		}))
 		_, err := New(secret, Bearer, time.Second).Rows(context.Background(), srv.URL)
 		srv.Close()
-		if err == nil {
-			t.Errorf("body %q accepted", body)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("body %q: err = %v; want %q", body, err, want)
 		}
+	}
+}
+
+func capture(t *testing.T, body string, c *Client) (http.Header, []Row, error) {
+	t.Helper()
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	rows, err := c.Rows(context.Background(), srv.URL)
+	return got, rows, err
+}
+
+func TestOpenAIFlavorSendsNoAnthropicVersionAndAllowsHasMore(t *testing.T) {
+	c := New(secret, Bearer, time.Second)
+	c.Flavor = FlavorOpenAI
+	got, rows, err := capture(t, `{"data":[{"id":"a"}],"has_more":true}`, c)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows = %v, err = %v", rows, err)
+	}
+	if got.Get("Anthropic-Version") != "" || got.Get("Accept") != "application/json" {
+		t.Errorf("headers = %v", got)
+	}
+}
+
+func TestOpenAIFlavorHonoursAcceptFromHeader(t *testing.T) {
+	c := New(secret, Bearer, time.Second)
+	c.Flavor = FlavorOpenAI
+	c.Header = http.Header{"Accept": {"text/custom"}}
+	got, _, err := capture(t, `{"data":[]}`, c)
+	if err != nil || got.Get("Accept") != "text/custom" {
+		t.Errorf("accept = %q, err = %v", got.Get("Accept"), err)
+	}
+}
+
+func TestNoneSchemePassesHeaderAuthThrough(t *testing.T) {
+	c := New(secret, None, time.Second)
+	c.Header = http.Header{"Authorization": {"Bearer from-header"}, "X-Api-Key": {"k"}}
+	got, _, err := capture(t, `{"data":[]}`, c)
+	if err != nil || got.Get("Authorization") != "Bearer from-header" || got.Get("X-Api-Key") != "k" {
+		t.Errorf("headers = %v, err = %v", got, err)
+	}
+	c = New("", None, time.Second)
+	got, _, _ = capture(t, `{"data":[]}`, c)
+	if got.Get("Authorization") != "" || got.Get("X-Api-Key") != "" {
+		t.Errorf("none set auth: %v", got)
+	}
+}
+
+func TestBearerSchemeStillIgnoresHeaderAuth(t *testing.T) {
+	c := New(secret, Bearer, time.Second)
+	c.Flavor = FlavorOpenAI
+	c.Header = http.Header{"Authorization": {"Bearer evil"}, "X-Api-Key": {"evil"}}
+	got, _, err := capture(t, `{"data":[]}`, c)
+	if err != nil || got.Get("Authorization") != "Bearer "+secret || got.Get("X-Api-Key") != "" {
+		t.Errorf("headers = %v, err = %v", got, err)
 	}
 }
 
