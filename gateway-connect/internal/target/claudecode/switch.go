@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"op-ai-gateway-connect/internal/fsx"
-	"op-ai-gateway-connect/internal/gwurl"
 	"op-ai-gateway-connect/internal/jsonobj"
 	"op-ai-gateway-connect/internal/target"
 	"op-ai-gateway-connect/internal/targetutil"
@@ -218,8 +217,8 @@ func parseState(data []byte) (switchState, bool) {
 }
 
 // parseMode validates one stored mode: only managed keys and the env
-// marker, env values as strings, a valid gateway base URL for the gateway
-// and none for the account.
+// marker, env values as strings, a gateway base URL (any non-empty string)
+// for the gateway and none for the account.
 func parseMode(v any, gateway bool) (ModeValues, bool) {
 	if v == nil {
 		return nil, true
@@ -249,12 +248,9 @@ func parseMode(v any, gateway bool) (ModeValues, bool) {
 		}
 		out[k] = raw
 	}
-	base := stringValue(out, "env.ANTHROPIC_BASE_URL")
-	if gateway {
-		if _, err := gwurl.ClaudeRoot(base); err != nil {
-			return nil, false
-		}
-	} else if base != "" {
+	// The switch restores what the user had; the URL itself is checked by
+	// setup and update when they contact the gateway.
+	if hasBase := stringValue(out, "env.ANTHROPIC_BASE_URL") != ""; hasBase != gateway {
 		return nil, false
 	}
 	return out, true

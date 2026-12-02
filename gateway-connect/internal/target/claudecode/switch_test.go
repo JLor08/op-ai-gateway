@@ -510,7 +510,7 @@ func TestBrokenStateFileFailsWithoutChangingSettings(t *testing.T) {
 		"env value not string": `{"schema": 1, "gateway": null, "account": {"env.ANTHROPIC_MODEL": 1}}`,
 		"account with base":    `{"schema": 1, "gateway": null, "account": {"env.ANTHROPIC_BASE_URL": "https://ai.example.com"}}`,
 		"gateway without base": `{"schema": 1, "gateway": {"model": "x"}, "account": null}`,
-		"gateway bad base":     `{"schema": 1, "gateway": {"env.ANTHROPIC_BASE_URL": "https://u:p@ai.example.com", "env.ANTHROPIC_AUTH_TOKEN": "x"}, "account": null}`,
+		"gateway empty base":   `{"schema": 1, "gateway": {"env.ANTHROPIC_BASE_URL": "", "env.ANTHROPIC_AUTH_TOKEN": "x"}, "account": null}`,
 		"gateway ok, bad acct": `{"schema": 1, "gateway": ` + gateway + `, "account": {"model": "opus", "x": 1}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -582,5 +582,91 @@ func TestCaptureAndRestoreKeepAbsentAndEmptyApart(t *testing.T) {
 	}
 	if !jsonobj.Equal(settings, obj(t, `{"a": 1, "env": {"X": "1", "ANTHROPIC_MODEL": "", "ANTHROPIC_BASE_URL": "https://g.example"}, "model": "m"}`)) {
 		t.Fatal("Restore modified its input")
+	}
+}
+
+// foreignBases are gateway base URLs setup would refuse but a user may have
+// configured by hand: the switch stores and restores them as they are.
+func foreignBases(c *catalog) map[string]string {
+	return map[string]string{
+		"http non-loopback":     "http://proxy.example:8080",
+		"loopback with a query": c.url + "/anthropic/v1?via=proxy",
+	}
+}
+
+func foreignSettings(base string) string {
+	return `{
+  "env": {
+    "ANTHROPIC_BASE_URL": "` + base + `",
+    "ANTHROPIC_AUTH_TOKEN": "` + token + `",
+    "KEEP": "yes"
+  },
+  "model": "custom-model",
+  "theme": "dark"
+}
+`
+}
+
+func TestOffAndOnWithForeignBaseURLRoundTrip(t *testing.T) {
+	c := newCatalog(t)
+	c.fail = true
+	for name, base := range foreignBases(c) {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			original := foreignSettings(base)
+			writeFile(t, r.settings, original)
+			res := r.switchTo(t, false)
+			if !reflect.DeepEqual(res.Warnings, []string{msgNoAccountWant}) {
+				t.Fatalf("off: %+v", res)
+			}
+			firstOff := readFile(t, r.settings)
+			if want := map[string]any{"env": map[string]any{"KEEP": "yes"}, "theme": "dark"}; !reflect.DeepEqual(parse(t, firstOff), want) {
+				t.Fatalf("off: %s", firstOff)
+			}
+			if gw, _ := r.state(t)["gateway"].(map[string]any); gw["env.ANTHROPIC_BASE_URL"] != base {
+				t.Fatalf("stored gateway %v", gw)
+			}
+			r.switchTo(t, true)
+			if !sameJSON(t, readFile(t, r.settings), []byte(original)) {
+				t.Fatalf("on: %s", readFile(t, r.settings))
+			}
+			if st := New().Status(context.Background(), r.env, r.opts()); !st.Configured || !st.Active {
+				t.Fatalf("status %+v", st)
+			}
+			res = r.switchTo(t, false)
+			if len(res.Warnings) != 0 {
+				t.Fatalf("second off: %+v", res)
+			}
+			if !bytes.Equal(readFile(t, r.settings), firstOff) {
+				t.Fatalf("second off:\n%s\nwant\n%s", readFile(t, r.settings), firstOff)
+			}
+		})
+	}
+	if len(c.reqs()) != 0 {
+		t.Fatalf("requests %v", c.reqs())
+	}
+}
+
+func TestUpdateWhileOffWithForeignBaseURLFailsWithURLError(t *testing.T) {
+	c := newCatalog(t)
+	c.fail = true
+	for name, base := range foreignBases(c) {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			writeFile(t, r.settings, foreignSettings(base))
+			r.switchTo(t, false)
+			before := tree(t, r.root)
+			_, err := New().Update(context.Background(), r.env, r.opts())
+			if err == nil || err.Error() == msgBrokenWant || !strings.Contains(err.Error(), "Gateway-URL") &&
+				!strings.Contains(err.Error(), "HTTPS erforderlich") {
+				t.Fatalf("err %v", err)
+			}
+			if !reflect.DeepEqual(tree(t, r.root), before) {
+				t.Fatal("update wrote files")
+			}
+		})
+	}
+	if len(c.reqs()) != 0 {
+		t.Fatalf("requests %v", c.reqs())
 	}
 }
