@@ -404,3 +404,32 @@ func TestRunNeverEchoesPositionalArguments(t *testing.T) {
 		t.Fatalf("argv echoed: %q", all)
 	}
 }
+
+func TestRunTellsToQuitTheAppBeforeApplying(t *testing.T) {
+	const hint = "Claude Code vor dem Anwenden vollständig beenden.\n"
+	for _, c := range []struct {
+		args  []string
+		input string
+		want  bool
+	}{
+		{[]string{"claude-code", "setup"}, "https://typed.example\n" + secret + "\r", true},
+		{[]string{"claude-code", "on"}, "", true},
+		{[]string{"claude-code", "off"}, "", true},
+		{[]string{"claude-code", "update"}, "", false},
+		{[]string{"claude-code", "setup", "--dry-run", "--url", "https://flag.example"}, secret + "\r", false},
+		{[]string{"claude-code", "off", "--dry-run"}, "", false},
+	} {
+		r := newRig(t, c.input, newFake())
+		if code := Run(context.Background(), c.args, r.deps); code != 0 {
+			t.Fatalf("%v: code %d err %q", c.args, code, r.errw.String())
+		}
+		out := r.out.String()
+		if strings.Contains(out, hint) != c.want {
+			t.Fatalf("%v: hint shown = %v, want %v: %q", c.args, !c.want, c.want, out)
+		}
+		// Before setup the hint precedes the URL and token prompts.
+		if c.want && c.args[1] == "setup" && strings.Index(out, hint) > strings.Index(out, "Gateway-URL") {
+			t.Fatalf("hint after the prompt: %q", out)
+		}
+	}
+}

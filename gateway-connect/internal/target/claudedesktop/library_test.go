@@ -5,6 +5,7 @@ package claudedesktop
 
 import (
 	"op-ai-gateway-connect/internal/fsx"
+	"op-ai-gateway-connect/internal/jsonobj"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -52,18 +53,36 @@ func newSyncRig(t *testing.T) *syncRig {
 	return r
 }
 
+// mustObject decodes an object file into plain maps for easy assertions.
 func mustObject(t *testing.T, raw []byte) map[string]any {
 	t.Helper()
-	v, err := readJSON(raw)
+	obj, err := jsonobj.DecodeObject(raw)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%v: %s", err, raw)
 	}
-	m, ok := v.(map[string]any)
-	if !ok {
-		t.Fatalf("not an object: %s", raw)
-	}
-	return m
+	return plain(obj).(map[string]any)
 }
+
+func plain(v any) any {
+	switch t := v.(type) {
+	case *jsonobj.Object:
+		out := map[string]any{}
+		for _, k := range t.Keys() {
+			e, _ := t.Get(k)
+			out[k] = plain(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			out[i] = plain(e)
+		}
+		return out
+	}
+	return v
+}
+
+func sameValue(a, b any) bool { return jsonobj.Equal(a, b) }
 
 func (r *syncRig) apply(t *testing.T, newConfig map[string]any, dryRun bool) (syncResult, error) {
 	t.Helper()
@@ -285,41 +304,5 @@ func TestApplySyncRejectsSameFileAndSymlinks(t *testing.T) {
 	}
 	if exists(r.manifestPath) || exists(r.backupRoot) {
 		t.Fatal("written")
-	}
-}
-
-func TestReadJSONRejectsBOMTrailingDataInvalidUTF8AndNonFinite(t *testing.T) {
-	for _, raw := range []string{
-		"\xef\xbb\xbf{}", `{} trailing`, `{} {}`, "{\"a\":\"\xff\"}", `{"a": NaN}`, `{"a": Infinity}`, ``, `// c` + "\n{}",
-	} {
-		if _, err := readJSON([]byte(raw)); err == nil {
-			t.Fatalf("accepted %q", raw)
-		} else if !strings.Contains(err.Error(), "Ungültiges JSON") {
-			t.Fatalf("message %q", err)
-		}
-	}
-	v, err := readJSON([]byte(" {\"n\": 1.50, \"big\": 12345678901234567890} \n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := encodeJSON(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(out) != "{\n  \"big\": 12345678901234567890,\n  \"n\": 1.50\n}\n" {
-		t.Fatalf("numbers not preserved: %s", out)
-	}
-}
-
-func TestEncodeJSONMatchesReferenceFormatting(t *testing.T) {
-	out, err := encodeJSON(map[string]any{
-		"a": []any{}, "b": map[string]any{}, "c": "ä<&>", "d": []any{map[string]any{"x": true}, nil},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "{\n  \"a\": [],\n  \"b\": {},\n  \"c\": \"ä<&>\",\n  \"d\": [\n    {\n      \"x\": true\n    },\n    null\n  ]\n}\n"
-	if string(out) != want {
-		t.Fatalf("got %q\nwant %q", out, want)
 	}
 }

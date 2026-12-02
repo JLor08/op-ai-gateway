@@ -17,10 +17,12 @@ import (
 	"op-ai-gateway-connect/internal/fsx"
 	"op-ai-gateway-connect/internal/gatewayapi"
 	"op-ai-gateway-connect/internal/gwurl"
+	"op-ai-gateway-connect/internal/jsonobj"
 	"op-ai-gateway-connect/internal/target"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -121,31 +123,67 @@ func applyOptions(env target.Env, o target.Options, prefix string) fsx.ApplyOpti
 	return fsx.ApplyOptions{BackupRoot: backupRoot(env, o), Prefix: prefix, DryRun: o.DryRun, Now: env.Now}
 }
 
-// existingModels returns the profile's inferenceModels (absent = none).
-func existingModels(config map[string]any) ([]claudecat.Model, error) {
-	v, ok := config["inferenceModels"]
+// existingModels returns the profile's inferenceModels (absent = none) as
+// the maps claudecat works on, plus the original entries by name so the
+// result can be written back in their key order.
+func existingModels(config *jsonobj.Object) ([]claudecat.Model, map[string]*jsonobj.Object, error) {
+	v, ok := config.Get("inferenceModels")
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
 	list, ok := v.([]any)
 	if !ok {
-		return nil, fail("inferenceModels muss eine Liste sein.")
+		return nil, nil, fail("inferenceModels muss eine Liste sein.")
 	}
-	out := make([]claudecat.Model, 0, len(list))
+	models := make([]claudecat.Model, 0, len(list))
+	byName := map[string]*jsonobj.Object{}
 	for _, e := range list {
-		m, ok := e.(map[string]any)
+		entry, ok := e.(*jsonobj.Object)
 		if !ok {
-			return nil, fail("Die vorhandene Desktop-Modellliste ist ungültig.")
+			return nil, nil, fail("Die vorhandene Desktop-Modellliste ist ungültig.")
 		}
-		out = append(out, m)
+		m := make(claudecat.Model, entry.Len())
+		for _, k := range entry.Keys() {
+			m[k] = get(entry, k)
+		}
+		if name, ok := m["name"].(string); ok {
+			byName[name] = entry
+		}
+		models = append(models, m)
 	}
-	return out, nil
+	return models, byName, nil
 }
 
-func modelList(models []claudecat.Model) []any {
+// modelList converts claudecat's models back to ordered entries: keys of
+// the previous entry of the same name keep their order, a new entry starts
+// with "name", and keys claudecat added are appended (sorted).
+func modelList(models []claudecat.Model, previous map[string]*jsonobj.Object) []any {
 	out := make([]any, len(models))
 	for i, m := range models {
-		out[i] = m
+		var order []string
+		name, _ := m["name"].(string)
+		if old, ok := previous[name]; ok {
+			order = old.Keys()
+		} else {
+			order = []string{"name"}
+		}
+		entry := &jsonobj.Object{}
+		for _, k := range order {
+			if v, ok := m[k]; ok {
+				entry.Set(k, v)
+			}
+		}
+		rest := make([]string, 0, len(m))
+		for k := range m {
+			if _, done := entry.Get(k); !done {
+				rest = append(rest, k)
+			}
+		}
+		slices.Sort(rest)
+		for _, k := range rest {
+			entry.Set(k, m[k])
+		}
+		out[i] = entry
 	}
 	return out
 }
@@ -220,7 +258,7 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	if _, err := objectOf(manifestSnap); err != nil {
 		return target.Result{}, err
 	}
-	existing, err := existingModels(lib.config)
+	existing, previous, err := existingModels(lib.config)
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -249,17 +287,25 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 		return target.Result{}, err
 	}
 
-	updated := deepCopy(lib.config).(map[string]any)
-	for k, v := range map[string]any{
-		"inferenceProvider": "gateway", "inferenceCredentialKind": "static",
-		"inferenceGatewayBaseUrl": root, "inferenceGatewayApiKey": c.Token,
-		"inferenceGatewayAuthScheme": string(scheme), "inferenceModels": modelList(models),
-		"modelDiscoveryEnabled": true, "builtinBrowserEnabled": true,
+	updated := jsonobj.DeepCopy(lib.config).(*jsonobj.Object)
+	// Same order as the reference's dict.update, so new keys land alike.
+	for _, kv := range []struct {
+		key   string
+		value any
+	}{
+		{"inferenceProvider", "gateway"},
+		{"inferenceCredentialKind", "static"},
+		{"inferenceGatewayBaseUrl", root},
+		{"inferenceGatewayApiKey", c.Token},
+		{"inferenceGatewayAuthScheme", string(scheme)},
+		{"inferenceModels", modelList(models, previous)},
+		{"modelDiscoveryEnabled", true},
+		{"builtinBrowserEnabled", true},
 	} {
-		updated[k] = v
+		updated.Set(kv.key, kv.value)
 	}
-	nameGateway(lib.meta, updated, lib.meta["appliedId"].(string), root)
-	appConfig["deploymentMode"] = "3p"
+	nameGateway(lib.meta, updated, lib.appliedID(), root)
+	appConfig.Set("deploymentMode", "3p")
 	// Activate only after the profile and manifest are present.
 	applied, err := applySetup(lib.expected, []desiredFile{
 		{lib.configPath, updated}, {manifest, catalog}, {lib.metaPath(), lib.meta}, {appPath, appConfig},
@@ -311,30 +357,30 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 		return target.Result{}, err
 	}
 	config := lib.config
-	if truthy(lib.meta["hybridPointer"]) || bootstrapActive(config) {
+	if truthy(get(lib.meta, "hybridPointer")) || bootstrapActive(config) {
 		return target.Result{}, fail("Das aktive Profil nutzt eine Bootstrap-/Organisationsverbindung. Den Modus dafür in Claude wechseln.")
 	}
-	if mode := config["deploymentMode"]; mode != nil && mode != "any" || config["disableDeploymentModeChooser"] == true {
+	if mode := get(config, "deploymentMode"); mode != nil && mode != "any" || get(config, "disableDeploymentModeChooser") == true {
 		return target.Result{}, fail("Eine Modusvorgabe im aktiven Profil verhindert den freien Wechsel. Profil in Claude prüfen.")
 	}
 	var want []desiredFile
 	mode, message := "1p", "Normaler Claude-Account ausgewählt. Claude vollständig neu starten; falls nötig dort anmelden."
 	if on {
-		if lib.configPath == "" || config["inferenceProvider"] != "gateway" {
+		if lib.configPath == "" || get(config, "inferenceProvider") != "gateway" {
 			return target.Result{}, fail("Kein aktives Gateway-Profil gespeichert. Zuerst Gateway einrichten oder das gewünschte Profil in Claude wählen.")
 		}
-		base, _ := config["inferenceGatewayBaseUrl"].(string)
+		base, _ := get(config, "inferenceGatewayBaseUrl").(string)
 		root, err := gwurl.ClaudeRoot(base)
 		if err != nil {
 			return target.Result{}, err
 		}
-		updated := deepCopy(config).(map[string]any)
-		updated["builtinBrowserEnabled"] = true
-		nameGateway(lib.meta, updated, lib.meta["appliedId"].(string), root)
+		updated := jsonobj.DeepCopy(config).(*jsonobj.Object)
+		updated.Set("builtinBrowserEnabled", true)
+		nameGateway(lib.meta, updated, lib.appliedID(), root)
 		want = append(want, desiredFile{lib.configPath, updated}, desiredFile{lib.metaPath(), lib.meta})
 		mode, message = "3p", "Gateway aktiviert. Claude vollständig neu starten."
 	}
-	appConfig["deploymentMode"] = mode
+	appConfig.Set("deploymentMode", mode)
 	want = append(want, desiredFile{appPath, appConfig})
 	applied, err := applySetup(lib.expected, want, applyOptions(env, o, prefixSwitch))
 	if err != nil {
@@ -367,12 +413,15 @@ func selectedConfig(env target.Env, o target.Options) (string, *fsx.Snapshot, er
 	if err != nil {
 		return "", nil, err
 	}
-	v, err := readJSON(snap.Data)
+	v, err := jsonobj.Decode(snap.Data)
 	if err != nil {
 		return "", nil, err
 	}
-	meta, _ := v.(map[string]any)
-	active, ok := meta["appliedId"].(string)
+	active := ""
+	ok := false
+	if meta, isObject := v.(*jsonobj.Object); isObject {
+		active, ok = get(meta, "appliedId").(string)
+	}
 	if !ok || !appliedIDPattern.MatchString(active) {
 		return "", nil, fail("Keine gültige appliedId in der Claude-Konfigurationsbibliothek.")
 	}
@@ -380,16 +429,16 @@ func selectedConfig(env target.Env, o target.Options) (string, *fsx.Snapshot, er
 }
 
 // gatewayCredentials extracts the stored static gateway connection.
-func gatewayCredentials(config map[string]any) (root, secret string, scheme gatewayapi.AuthScheme, err error) {
-	base, _ := config["inferenceGatewayBaseUrl"].(string)
+func gatewayCredentials(config *jsonobj.Object) (root, secret string, scheme gatewayapi.AuthScheme, err error) {
+	base, _ := get(config, "inferenceGatewayBaseUrl").(string)
 	if base == "" {
 		return "", "", "", fail("inferenceGatewayBaseUrl fehlt.")
 	}
 	if root, err = gwurl.ClaudeRoot(base); err != nil {
 		return "", "", "", err
 	}
-	kind, hasKind := config["inferenceCredentialKind"]
-	secret, ok := config["inferenceGatewayApiKey"].(string)
+	kind, hasKind := config.Get("inferenceCredentialKind")
+	secret, ok := get(config, "inferenceGatewayApiKey").(string)
 	if hasKind && kind != "static" || !ok || strings.TrimSpace(secret) == "" {
 		return "", "", "", fail(msgNoStaticToken)
 	}
@@ -397,7 +446,7 @@ func gatewayCredentials(config map[string]any) (root, secret string, scheme gate
 		return "", "", "", fail("Ungültiger statischer Gateway-Token.")
 	}
 	scheme = gatewayapi.Bearer
-	if v, present := config["inferenceGatewayAuthScheme"]; present {
+	if v, present := config.Get("inferenceGatewayAuthScheme"); present {
 		s, _ := v.(string)
 		scheme = gatewayapi.AuthScheme(s)
 	}
@@ -433,14 +482,14 @@ func update(ctx context.Context, env target.Env, o target.Options) (target.Resul
 	if err != nil {
 		return target.Result{}, err
 	}
-	if config["inferenceProvider"] != "gateway" {
+	if get(config, "inferenceProvider") != "gateway" {
 		return target.Result{}, fail("Das aktive Desktop-Profil verwendet keinen Gateway-Provider.")
 	}
 	root, secret, scheme, err := gatewayCredentials(config)
 	if err != nil {
 		return target.Result{}, err
 	}
-	existing, err := existingModels(config)
+	existing, previous, err := existingModels(config)
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -455,10 +504,10 @@ func update(ctx context.Context, env target.Env, o target.Options) (target.Resul
 	if hadAliases(existing) && !anyGenerated(rows) {
 		return target.Result{}, fail("Keine automatischen Aliase geliefert. Gateway-Schalter prüfen; bisherige Liste bleibt erhalten.")
 	}
-	updated := deepCopy(config).(map[string]any)
-	updated["inferenceModels"] = modelList(models)
+	updated := jsonobj.DeepCopy(config).(*jsonobj.Object)
+	updated.Set("inferenceModels", modelList(models, previous))
 	// Desktop enriches the explicit list with /v1/models descriptions by exact ID.
-	updated["modelDiscoveryEnabled"] = true
+	updated.Set("modelDiscoveryEnabled", true)
 	catalog, err := claudecat.BuildManifest(root, rows, enrichment, models)
 	if err != nil {
 		return target.Result{}, err
@@ -523,34 +572,34 @@ func (desktop) Status(_ context.Context, env target.Env, o target.Options) targe
 	}
 	st.Installed = true
 	if app, err := readObjectFile(filepath.Join(filepath.Dir(dir), appConfigName)); err == nil {
-		st.Active = app["deploymentMode"] == "3p"
+		st.Active = get(app, "deploymentMode") == "3p"
 	}
 	meta, err := readObjectFile(filepath.Join(dir, "_meta.json"))
 	if err != nil {
 		return st
 	}
-	active, _ := meta["appliedId"].(string)
+	active, _ := get(meta, "appliedId").(string)
 	if !appliedIDPattern.MatchString(active) {
 		return st
 	}
 	config, err := readObjectFile(filepath.Join(dir, active+".json"))
-	if err != nil || config["inferenceProvider"] != "gateway" {
+	if err != nil || get(config, "inferenceProvider") != "gateway" {
 		return st
 	}
 	st.Configured = true
-	if base, ok := config["inferenceGatewayBaseUrl"].(string); ok {
+	if base, ok := get(config, "inferenceGatewayBaseUrl").(string); ok {
 		if root, err := gwurl.ClaudeRoot(base); err == nil {
 			st.Detail = gwurl.ClaudeDisplayName(root)
 		}
 	}
 	if st.Detail == "" {
-		st.Detail, _ = config["deploymentDisplayName"].(string)
+		st.Detail, _ = get(config, "deploymentDisplayName").(string)
 	}
 	return st
 }
 
 // readObjectFile reads an existing JSON object file.
-func readObjectFile(path string) (map[string]any, error) {
+func readObjectFile(path string) (*jsonobj.Object, error) {
 	snap, err := fsx.Read(path)
 	if err != nil {
 		return nil, err

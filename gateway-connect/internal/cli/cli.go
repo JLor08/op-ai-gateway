@@ -251,6 +251,10 @@ func finish(d Deps, err error) int {
 // execute runs one action on one target and prints its result.
 func execute(ctx context.Context, d Deps, t target.Target, a target.Action, g globals, extra map[string]string) error {
 	o := g.options(extra)
+	if a != target.ActionUpdate && !o.DryRun {
+		// As the reference scripts: before setup this precedes the prompts.
+		_, _ = fmt.Fprintln(d.Env.Out, t.Title()+" vor dem Anwenden vollständig beenden.")
+	}
 	var (
 		res target.Result
 		err error

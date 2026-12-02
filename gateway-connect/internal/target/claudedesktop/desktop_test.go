@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"op-ai-gateway-connect/internal/cli"
 	"op-ai-gateway-connect/internal/gatewayapi"
+	"op-ai-gateway-connect/internal/jsonobj"
 	"op-ai-gateway-connect/internal/prompt"
 	"op-ai-gateway-connect/internal/target"
 	"os"
@@ -1255,5 +1256,76 @@ func TestSwitchLeavesSemanticallyUnchangedFilesByteForByte(t *testing.T) {
 	}
 	if string(readFile(t, r.profile(oldID))) != profileBefore || string(readFile(t, r.meta())) != metaBefore {
 		t.Fatal("unchanged profile or metadata rewritten")
+	}
+}
+
+func keysOf(t *testing.T, path string) []string {
+	t.Helper()
+	obj, err := jsonobj.DecodeObject(readFile(t, path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return obj.Keys()
+}
+
+func TestSwitchKeepsKeyOrderOfDesktopConfig(t *testing.T) {
+	r := newRig(t)
+	r.existing(t, true)
+	writeFile(t, r.app, `{"zeta":1,"mcpServers":{"zz":{"command":"x","args":["b","a"]},"aa":{}},`+
+		`"deploymentMode":"3p","alpha":true}`)
+	if _, err := r.switchTo(t, false, r.opts()); err != nil {
+		t.Fatal(err)
+	}
+	// Byte-identical to the reference's encode_json of the same document.
+	want := "{\n  \"zeta\": 1,\n  \"mcpServers\": {\n    \"zz\": {\n      \"command\": \"x\",\n      \"args\": [\n" +
+		"        \"b\",\n        \"a\"\n      ]\n    },\n    \"aa\": {}\n  },\n  \"deploymentMode\": \"1p\",\n  \"alpha\": true\n}\n"
+	if got := string(readFile(t, r.app)); got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	// A config without the key gets it appended.
+	writeFile(t, r.app, `{"zeta":1,"mcpServers":{"zz":{},"aa":{}}}`)
+	config := readObject(t, r.profile(oldID))
+	config["inferenceGatewayBaseUrl"] = "https://gateway.example"
+	writeJSON(t, r.profile(oldID), config)
+	if _, err := r.switchTo(t, true, r.opts()); err != nil {
+		t.Fatal(err)
+	}
+	if got := keysOf(t, r.app); !reflect.DeepEqual(got, []string{"zeta", "mcpServers", "deploymentMode"}) {
+		t.Fatalf("keys %v", got)
+	}
+	servers, _ := jsonobj.DecodeObject(readFile(t, r.app))
+	inner, _ := servers.Get("mcpServers")
+	if got := inner.(*jsonobj.Object).Keys(); !reflect.DeepEqual(got, []string{"zz", "aa"}) {
+		t.Fatalf("mcpServers order %v", got)
+	}
+}
+
+func TestSetupKeepsProfileAndModelKeyOrder(t *testing.T) {
+	r := newRig(t)
+	r.existing(t, true)
+	writeFile(t, r.profile(oldID), `{"zCustom":{"z":1,"a":2},"inferenceModels":[{"name":"claude-sonnet-4-5",`+
+		`"labelOverride":"My Sonnet","zExtra":1,"aExtra":2}],"inferenceProvider":"gateway"}`)
+	g := newGateway(t, data(catalogRows()...))
+	r.mustSetup(t, g.url)
+	want := []string{
+		"zCustom", "inferenceModels", "inferenceProvider", "inferenceCredentialKind", "inferenceGatewayBaseUrl",
+		"inferenceGatewayApiKey", "inferenceGatewayAuthScheme", "modelDiscoveryEnabled", "builtinBrowserEnabled",
+		"deploymentDisplayName",
+	}
+	if got := keysOf(t, r.profile(oldID)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("profile keys %v", got)
+	}
+	profile, _ := jsonobj.DecodeObject(readFile(t, r.profile(oldID)))
+	custom, _ := profile.Get("zCustom")
+	if got := custom.(*jsonobj.Object).Keys(); !reflect.DeepEqual(got, []string{"z", "a"}) {
+		t.Fatalf("nested keys %v", got)
+	}
+	list, _ := profile.Get("inferenceModels")
+	models := list.([]any)
+	if got := models[0].(*jsonobj.Object).Keys(); !reflect.DeepEqual(got, []string{"name", "labelOverride", "zExtra", "aExtra"}) {
+		t.Fatalf("kept model keys %v", got)
+	}
+	if got := models[1].(*jsonobj.Object).Keys(); !reflect.DeepEqual(got, []string{"name", "labelOverride"}) {
+		t.Fatalf("new model keys %v", got)
 	}
 }
