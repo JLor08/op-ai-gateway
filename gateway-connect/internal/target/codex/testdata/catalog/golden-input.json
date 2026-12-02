@@ -1,0 +1,40 @@
+{
+  "provider": "api_gateway_example_net",
+  "bundled": {"models": [
+    {"slug": "gpt-5.4", "display_name": "GPT-5.4", "description": "Older official", "visibility": "list",
+     "priority": 2.0, "supported_in_api": true, "context_window": 272000, "input_modalities": ["text", "image"],
+     "supports_image_detail_original": true, "base_instructions": "Old prompt"},
+    {"slug": "gpt-5.5", "display_name": "GPT-5.5", "description": "Official metadata", "visibility": "list",
+     "priority": 5, "supported_in_api": true, "context_window": 272000, "max_context_window": 872000,
+     "input_modalities": ["text", "image"], "supports_image_detail_original": true,
+     "base_instructions": "You are GPT-5.5, a model by OpenAI.\nRule one.\n\nRule \"two\" — ünïcode."},
+    {"slug": "gpt-mini", "visibility": "list", "supported_in_api": true, "base_instructions": "Mini"},
+    {"slug": "internal-model", "visibility": "hide", "supported_in_api": true, "base_instructions": "Internal"}
+  ]},
+  "existing": {"top_level_extra": true, "models": [
+    {"slug": "unsloth/Qwen3.8-27B-MTP-GGUF:UD-Q4_K_XL-Fix", "display_name": "Qwen 3.8 27B Q4 (2)", "custom_key": [1, 2]},
+    {"slug": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL-Fix", "display_name": "Qwen 3.8 27B Q4"},
+    {"slug": "gpt-5.5", "display_name": "My GPT", "base_instructions": "Outdated"},
+    {"slug": "old-local", "display_name": "Ärger Modell", "visibility": "list", "context_window": 65536.0,
+     "max_context_window": 65536.0, "priority": 7},
+    {"slug": "removed-local", "display_name": "Keep me", "visibility": "list"},
+    {"slug": "vision-local", "display_name": "straße", "input_modalities": ["text", "image"],
+     "supports_image_detail_original": true, "supported_reasoning_levels": [{"effort": "low", "description": "x"}]}
+  ]},
+  "rows": [
+    {"id": "zeta-local", "context_length": 8192, "capabilities": {"trained_for_tool_use": true, "image": false}},
+    {"id": "gpt-5.5", "capabilities": {"vision": false}},
+    {"id": "gpt-6.2-sol", "context_length": 400000},
+    {"id": "unsloth/Qwen3.8-27B-MTP-GGUF:UD-Q4_K_XL-Fix", "context_length": 262144},
+    {"id": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL-Fix", "context_length": 262144, "capabilities": {"vision": true}},
+    {"id": "qwen3.8-best-loaded", "context_length": 131072, "capabilities": {"vision": true, "image": false, "image_edit": false, "trained_for_tool_use": true}},
+    {"id": "old-local"},
+    {"id": "new-local"},
+    {"id": "vision-local", "context_length": null, "capabilities": {"vision": false}},
+    {"id": "STRASSE-local", "context_length": 4096},
+    {"id": "gpt-oss-20b", "context_length": 131072},
+    {"id": "dup/Model-7b", "context_length": 1000},
+    {"id": "other/Model-7b", "context_length": 1000},
+    {"id": "gpt-mini"}
+  ]
+}

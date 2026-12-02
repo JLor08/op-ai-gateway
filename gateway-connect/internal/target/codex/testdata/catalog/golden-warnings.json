@@ -1,0 +1,5 @@
+[
+  "new-local: context_length fehlt; verwende 32768 Token.",
+  "old-local: context_length fehlt; verwende 65536 Token.",
+  "vision-local: context_length fehlt; verwende 32768 Token."
+]

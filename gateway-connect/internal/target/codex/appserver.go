@@ -23,6 +23,22 @@ var cliJSONTimeout = 60 * time.Second
 // CLIJSON runs the CLI (no shell) and decodes its UTF-8 JSON output. Failure
 // texts never contain the CLI's own output, which may hold credentials.
 func CLIJSON(ctx context.Context, binary string, args ...string) (any, error) {
+	data, err := runCLI(ctx, binary, args)
+	if err != nil {
+		return nil, err
+	}
+	var v any
+	if !utf8.Valid(data) || json.Unmarshal(data, &v) != nil {
+		return nil, errInvalidJSON
+	}
+	return v, nil
+}
+
+var errInvalidJSON = targetutil.Fail("Codex liefert keine gültige JSON-Antwort.")
+
+// runCLI runs the CLI (no shell) and returns its stdout without a UTF-8
+// byte order mark.
+func runCLI(ctx context.Context, binary string, args []string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, cliJSONTimeout)
 	defer cancel()
 	var stdout bytes.Buffer
@@ -40,12 +56,19 @@ func CLIJSON(ctx context.Context, binary string, args ...string) (any, error) {
 		}
 		return nil, targetutil.Fail("Codex konnte nicht gestartet werden.")
 	}
-	var v any
-	data := bytes.TrimPrefix(stdout.Bytes(), []byte("\xef\xbb\xbf"))
-	if !utf8.Valid(data) || json.Unmarshal(data, &v) != nil {
-		return nil, targetutil.Fail("Codex liefert keine gültige JSON-Antwort.")
+	return bytes.TrimPrefix(stdout.Bytes(), []byte("\xef\xbb\xbf")), nil
+}
+
+// catalogOverride is the `-c` argument pointing Codex at a catalog file; the
+// path is a JSON string, which is also a valid TOML basic string.
+func catalogOverride(path string) (string, error) {
+	var arg bytes.Buffer
+	enc := json.NewEncoder(&arg)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(path); err != nil {
+		return "", targetutil.Fail("Codex-Katalogpfad ist ungültig.")
 	}
-	return v, nil
+	return "model_catalog_json=" + strings.TrimSpace(arg.String()), nil
 }
 
 var (
@@ -59,14 +82,11 @@ var (
 func AppServerRequest(ctx context.Context, binary, bootstrapCatalog, method string, params any,
 	timeout time.Duration, env []string,
 ) (map[string]any, error) {
-	var arg bytes.Buffer
-	enc := json.NewEncoder(&arg)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(bootstrapCatalog); err != nil {
-		return nil, targetutil.Fail("Codex-Katalogpfad ist ungültig.")
+	override, err := catalogOverride(bootstrapCatalog)
+	if err != nil {
+		return nil, err
 	}
-	cmd := exec.Command(binary, "-c", "model_catalog_json="+strings.TrimSpace(arg.String()),
-		"app-server", "--stdio")
+	cmd := exec.Command(binary, "-c", override, "app-server", "--stdio")
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

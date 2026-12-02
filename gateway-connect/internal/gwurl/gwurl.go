@@ -75,7 +75,9 @@ func hasControlOrSpace(s string) bool {
 	return false
 }
 
-func isLoopback(host string) bool {
+// IsLoopback reports whether host (without port or brackets) is localhost or
+// a loopback IP address, the only hosts plain HTTP is allowed for.
+func IsLoopback(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
@@ -118,7 +120,7 @@ func parse(value string, m messages) (parts, error) {
 	if (scheme != "https" && scheme != "http") || host == "" || u.User != nil || strings.ContainsAny(value, "?#") {
 		return parts{}, fail(m.credentials)
 	}
-	if scheme == "http" && !isLoopback(host) {
+	if scheme == "http" && !IsLoopback(host) {
 		return parts{}, fail(m.https)
 	}
 	return parts{scheme: scheme, host: u.Host, path: u.Path, epath: u.EscapedPath()}, nil

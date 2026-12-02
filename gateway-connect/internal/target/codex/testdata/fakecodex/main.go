@@ -3,7 +3,9 @@
 
 // Command fakecodex is a minimal, deterministic stand-in for the Codex CLI
 // used by the package tests. FAKECODEX_MODE selects the behaviour of
-// `app-server --stdio`: ok, eof or hang. FAKECODEX_PIDFILE receives the pid.
+// `app-server --stdio`: ok, eof or hang. `-c model_catalog_json=<path>
+// debug models` echoes the catalog file (ok) or reports an empty selection
+// (reject-catalog). FAKECODEX_PIDFILE receives the pid.
 package main
 
 import (
@@ -12,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -21,7 +24,11 @@ func main() {
 		_ = os.WriteFile(p, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	}
 	if len(args) >= 3 && args[0] == "debug" && args[1] == "models" {
-		fmt.Println(`{"models":[{"slug":"fake"}]}`)
+		fmt.Println(`{"models":[{"slug":"fake","context_window":272000,"base_instructions":"Fake"}]}`)
+		return
+	}
+	if len(args) == 4 && args[0] == "-c" && args[2] == "debug" && args[3] == "models" {
+		loadCatalog(args[1])
 		return
 	}
 	switch os.Getenv("FAKECODEX_MODE") {
@@ -42,6 +49,24 @@ func main() {
 	default:
 		serve(args)
 	}
+}
+
+// loadCatalog mimics `debug models` with a catalog override: the loaded
+// catalog is the file itself unless the mode rejects it.
+func loadCatalog(override string) {
+	var path string
+	value, ok := strings.CutPrefix(override, "model_catalog_json=")
+	if !ok || json.Unmarshal([]byte(value), &path) != nil {
+		os.Exit(2)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		os.Exit(4)
+	}
+	if os.Getenv("FAKECODEX_MODE") == "reject-catalog" {
+		data = []byte(`{"models":[]}`)
+	}
+	fmt.Println(string(data))
 }
 
 func serve(args []string) {
