@@ -882,13 +882,17 @@ Activity renders it as never measured. Two things make it readable:
 
 **Emulated decision rows: the `decision_emulated` mark** (migration 120, #380, [ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380)). A decision
 request (`/v1/decisions`, `/v1/systemone`) answered by emulation on an OpenAI subscription account's chat model
-([Compatibility & Inference §3.10](compatibility-and-inference.md#310-openai-decisions) item 13) records
+([Compatibility & Inference §3.10](compatibility-and-inference.md#310-openai-decisions) item 13) or on a self-hosted chat model whose
+stored decision mode is `emulate` (item 14) records
 `usage.Event.DecisionEmulated` (`json:"decision_emulated"`, always emitted, the `usage_events.decision_emulated`
-column). `recordUsage` reads it off the target (`Target.DecisionEmulated`), which only the resolver sets and only on
-the target of such a request, so **every** row of an emulated request carries it (a success, an upstream or
+column). `recordUsage` reads it off the target (`Target.DecisionEmulated`), which the resolver sets on an emulating vendor
+target and the gateway on its copy of a self-hosted target whose route settled to `emulate` (`settleSelfHostedEmulation`), only for
+such a request, so **every** row of an emulated request carries it (a success, an upstream or
 provider failure, an unreadable answer, a translator or emulator refusal after the resolve) and no other row
-does. The row is otherwise a vendor row: token-metered from the Responses usage (cached tokens split off as
-above), `account_id` the serving account, `provider_path` `/responses`, cost 0. `usage.Row` embeds the event, so
+does. A subscription row is otherwise a vendor row: token-metered from the Responses usage (cached tokens split off as
+above), `account_id` the serving account, `provider_path` `/responses`, cost 0. A self-hosted row is otherwise that target's row:
+token-metered from the chat usage, on the serving server and route, `provider_path` the chat path the client posted to
+(`/v1/chat/completions`, Ollama's `/api/chat`). `usage.Row` embeds the event, so
 the flag reaches the Activity list API with no DTO change; the Activity table shows an outlined **Emulated** chip
 beside the model in the Model column (`ActivityTable.tsx`, i18n `usageDecisionEmulated`), so the mark is only
 visible while that column is shown (it is by default). The time-series projection does not read it.

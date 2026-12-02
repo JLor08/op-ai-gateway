@@ -1183,7 +1183,10 @@ decision read, and every answer says so.
   `client_version` (§6.6), so a stale setting leaves the account with no candidate.
 - **The target.** `withVendorDecisionEmulation(vendorSubscriptionOpenAITarget(...))`: the ordinary subscription target (ChatGPT backend,
   subscription auth) with `decisions` added to its `APIFlavors`, `DecisionsMode` and `SystemOneMode` both `routing.EndpointModeEmulate`
-  (`"emulate"`, a route value that nothing stores and no validator accepts), and `Target.DecisionEmulated`; `VendorDecisionModel` stays false.
+  (`"emulate"`, here a route value only: a vendor account has no stored mode), and `Target.DecisionEmulated`; `VendorDecisionModel` stays false.
+  Self-hosted applications and runtime specs may store `emulate` as a decision mode instead, with the token's opt-in alone
+  ([ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380) part 2, [Compatibility & Inference §3.10 item 14](compatibility-and-inference.md#310-openai-decisions)); nothing
+  there touches a vendor account, and an emulating account and an emulating self-hosted mapping of one name are candidates of their own paths.
   A chat or Responses request for the same row builds the unchanged target, so `gpt-6-luna` stays a chat model of the account.
 - **Account order, not a preference.** When an api-key account (native passthrough) and an emulating subscription account both serve the name
   for a token, the resolver's existing account order picks the first (`VendorAccountsForRouting`: own accounts, then shared ones, each in

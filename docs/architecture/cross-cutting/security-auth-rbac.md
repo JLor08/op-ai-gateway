@@ -320,6 +320,12 @@ switch widens reach: the account must still be one the token may use (its per-to
 §11](external-vendor-accounts.md#11-per-token-vendor-access), and the share grant), and the
 answer is marked (`X-OP-Decision-Emulated: chat`, the usage row's `decision_emulated`).
 
+On a **self-hosted** chat model ([ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380) part 2, [Compatibility & Inference §3.10](compatibility-and-inference.md#310-openai-decisions)
+item 14) the server-side opt-in is the stored `emulate` decision mode, written by whoever may already write the application or the
+runtime spec (no new permission: it spends that operator's own capacity), and the token's `decisions_emulation` is still required:
+the resolver never makes an emulating mapping a candidate for a token without it, the listings never offer it to one, and the handler
+re-checks the flag after the resolve (`404 routing.model_not_capable`).
+
 #### Claude Code token secret shape
 
 A user token can opt into `claude_code_usage_display` (default off). Claude Code shows an

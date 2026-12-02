@@ -1090,8 +1090,12 @@ paths:
         `decision` or a `decision_openai` verdict of `yes` (the derived
         `any_decision`; otherwise 404 `routing.model_not_capable`, an unprobed
         model included). The effective `systemone_mode` (`auto`, `passthrough`,
-        `translate`, `disabled`) then settles the route: passthrough to the
-        upstream `/v1/systemone`, or translate to its `/v1/decisions`. A
+        `translate`, `emulate`, `disabled`) then settles the route: passthrough to the
+        upstream `/v1/systemone`, or translate to its `/v1/decisions`, or, for
+        `emulate` on a self-hosted chat model and a token with
+        `decisions_emulation` only, emulation by one chat completion with a
+        JSON-schema `response_format` (no verdict needed; a token without
+        the flag gets no such candidate). A
         mapping with no route under an ordinary application's own mode is no
         candidate; a name left without one, or an agent-launched model whose
         spec mode lacks its verdict, is 404 `routing.model_not_capable` (no
@@ -1126,7 +1130,8 @@ paths:
         translated back; the emulator's own refusals keep their
         `decisions.*` codes, an unreadable answer is 502
         `systemone.upstream_error`). Every answer of the emulated route,
-        success or error, carries `X-OP-Decision-Emulated: chat`. Beyond those it answers the same
+        success or error, carries `X-OP-Decision-Emulated: chat`; so does every
+        answer of a self-hosted `emulate` route. Beyond those it answers the same
         statuses as every other inference path (429/402 from the principal
         limiter, 503 from the capacity queue or no healthy host).
       security: [{ bearerAuth: [] }]
@@ -1199,7 +1204,10 @@ paths:
         body is read under `OP_AI_GATEWAY_MAX_DECISIONS_BODY_BYTES` (default
         32 MiB; 413 `request.body_too_large`). After the resolve the
         effective `decisions_mode` of the application or runtime spec picks the
-        route: `disabled` is 404 `decisions.endpoint_disabled`; `auto` (the
+        route: `disabled` is 404 `decisions.endpoint_disabled`; `emulate` (a
+        self-hosted chat model, for a token with `decisions_emulation` only,
+        no verdict needed) answers by one chat completion with a JSON-schema
+        `response_format` (Ollama: `format`), marked as below; `auto` (the
         default) passes through when the mapping has `decision_openai: yes`
         and otherwise translates; `translate` needs `decision: yes` and
         `passthrough` needs `decision_openai: yes`, else 404
@@ -2934,6 +2942,16 @@ paths:
     patch:
       tags: [portal]
       summary: Update an application
+      description: >
+        decisions_mode and systemone_mode take auto, translate, passthrough,
+        emulate or disabled (responses_mode and messages_mode never take
+        emulate: 400 application.endpoint_mode_invalid). emulate is refused for
+        a type that cannot emulate a decision endpoint
+        (routing.DecisionEmulationCapableKind; e.g. vllm_sr, strata, the image
+        and audio servers, server_agent): 400
+        application.decision_emulation_unsupported when the request sends
+        type, else 409 application.decision_emulation_conflict. See
+        api-surface.md, Decision endpoint modes.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -2969,7 +2987,11 @@ paths:
       runtime_spec.gpu_vendor_invalid, runtime_spec.gpu_vendor_unsupported,
       runtime_spec.gpu_vendor_backend_mismatch and
       runtime_spec.vulkan_visible_devices_required (see api-surface.md, GPU
-      vendors on GPU rows).
+      vendors on GPU rows). decisions_mode and systemone_mode take auto,
+      translate, passthrough, emulate or disabled; emulate on a spec whose
+      effective type (read with the args) cannot emulate a decision endpoint
+      (e.g. vllm_sr, sglang omni, sd-server) is 400
+      runtime_spec.decision_emulation_unsupported.
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
     get:
