@@ -235,10 +235,10 @@ func (code) Update(ctx context.Context, env target.Env, o target.Options) (targe
 // stored in the settings; sources are Desktop files the run depends on,
 // which must stay unchanged and differ from settings.json.
 //
-// It keeps the switch state consistent: setup records the account values
-// on first use and stores the new gateway values (without the token, which
-// is in settings.json); update in account mode rebuilds the stored gateway
-// values and leaves settings.json untouched.
+// It keeps the switch state consistent: setup in account mode records the
+// current account values, and every setup stores the new gateway values
+// (without the token, which is in settings.json); update in account mode
+// rebuilds the stored gateway values and leaves settings.json untouched.
 func syncSettings(ctx context.Context, env target.Env, o target.Options, path string, cred *credentials,
 	seed []claudecat.Model, sources []fsx.Snapshot, setup bool,
 ) (target.Result, error) {
@@ -319,7 +319,9 @@ func syncSettings(ctx context.Context, env target.Env, o target.Options, path st
 	var changes []fsx.Change
 	switch {
 	case setup:
-		if saved.account == nil && mode == modeAccount {
+		// The account mode is active: its current values, hand edits
+		// included, are what off restores later.
+		if mode == modeAccount {
 			saved.account = Capture(current)
 		}
 		saved.gateway = withoutCredentials(Capture(updated))

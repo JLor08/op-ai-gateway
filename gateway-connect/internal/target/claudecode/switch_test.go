@@ -464,8 +464,19 @@ func TestSetupWhileOffActivatesGatewayAndKeepsAccountSnapshot(t *testing.T) {
 	writeFile(t, r.settings, accountSettings)
 	r.setupWith(t, c)
 	r.switchTo(t, false)
-	firstOff := readFile(t, r.settings)
-	account := r.state(t)["account"]
+	// Hand edits of managed keys while off: one value changed, one removed.
+	edited, err := jsonobj.DecodeObject(readFile(t, r.settings))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited.Set("model", "haiku")
+	editedEnv, _ := edited.Get("env")
+	editedEnv.(*jsonobj.Object).Delete("ANTHROPIC_MODEL")
+	raw, err := jsonobj.Encode(edited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, r.settings, string(raw))
 	r.setupWith(t, c)
 	if envOf(parse(t, readFile(t, r.settings)))["ANTHROPIC_BASE_URL"] != c.url {
 		t.Fatal("setup did not activate the gateway")
@@ -473,13 +484,14 @@ func TestSetupWhileOffActivatesGatewayAndKeepsAccountSnapshot(t *testing.T) {
 	if strings.Contains(string(readFile(t, r.statePath())), token) {
 		t.Fatal("token stored while the gateway is active")
 	}
-	if got := r.state(t)["account"]; !reflect.DeepEqual(got, account) {
-		t.Fatalf("account %v want %v", got, account)
+	wantAccount := map[string]any{"env": true, "env.ANTHROPIC_SMALL_FAST_MODEL": "", "model": "haiku"}
+	if got := r.state(t)["account"]; !reflect.DeepEqual(got, wantAccount) {
+		t.Fatalf("account %v want %v", got, wantAccount)
 	}
 	c.fail = true
 	r.switchTo(t, false)
-	if !bytes.Equal(readFile(t, r.settings), firstOff) {
-		t.Fatalf("off after second setup:\n%s\nwant\n%s", readFile(t, r.settings), firstOff)
+	if !bytes.Equal(readFile(t, r.settings), raw) {
+		t.Fatalf("off after second setup:\n%s\nwant the hand-edited account values\n%s", readFile(t, r.settings), raw)
 	}
 }
 
