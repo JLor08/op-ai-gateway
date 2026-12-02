@@ -18,5 +18,5 @@ Plan: docs/superpowers/plans/2026-12-02-gateway-connect.md
 - [x] Task 14: Codex target (setup, on/off, update)
 - [x] Task 15: Cross-compile in the agent-builder
 - [x] Task 16: Backend download routes
-- [ ] Task 17: Portal section and macOS hints
+- [x] Task 17: Portal section and macOS hints
 - [ ] Task 18: Documentation, end-to-end check, cleanup

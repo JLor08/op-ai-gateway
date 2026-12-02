@@ -8,6 +8,8 @@ import type { AgentBinaryEntry, AgentConfigMaterial, PortalServer } from '../api
 import type { Translation, PortalApi } from './shared/types';
 import { formatPortalError, formatDate } from './shared/format';
 import { Panel } from './shared/Panel';
+import { CurlRow } from './shared/CurlRow';
+import { targetKey, targetLabel } from './shared/downloadTargets';
 import { SecretReveal } from './shared/SecretReveal';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { Field } from './shared/Field';
@@ -21,15 +23,7 @@ import { useLatestFetch } from './shared/useLatestFetch';
 // value (0 means "follow the system setting").
 const defaultCustomAgentPresenceTimeoutSeconds = 30;
 
-// os-arch label + curl command builders (pure).
-const OS_LABEL: Record<string, string> = { linux: 'Linux', darwin: 'macOS', windows: 'Windows' };
-const ARCH_LABEL: Record<string, string> = { amd64: 'x86-64', arm64: 'ARM64' };
-function targetKey(b: { os: string; arch: string }) {
-  return `${b.os}-${b.arch}`;
-}
-function targetLabel(b: { os: string; arch: string }) {
-  return `${OS_LABEL[b.os] ?? b.os} (${ARCH_LABEL[b.arch] ?? b.arch})`;
-}
+// curl command builder (pure).
 function curlCommand(base: string, token: string, b: { os: string; arch: string }) {
   const url = `${base}/api/agent/v1/download/${targetKey(b)}`;
   if (b.os === 'windows')
@@ -352,43 +346,6 @@ function configCurlCommand(base: string, token: string) {
 
 // CurlRow renders a copyable curl command: the command in a horizontally-scrolling
 // <pre> (so a long line never overflows the page) plus a copy button beside it.
-function CurlRow({
-  command,
-  copyLabel,
-  testId,
-}: Readonly<{
-  command: string;
-  copyLabel: string;
-  testId?: string;
-}>) {
-  return (
-    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
-      <Box
-        data-testid={testId}
-        component="pre"
-        sx={{
-          flexGrow: 1,
-          minWidth: 0,
-          m: 0,
-          overflowX: 'auto',
-          p: 1,
-          bgcolor: 'action.hover',
-          borderRadius: 1,
-        }}
-      >
-        <code>{command}</code>
-      </Box>
-      <IconButton
-        size="small"
-        aria-label={copyLabel}
-        onClick={() => navigator.clipboard?.writeText(command)}
-      >
-        <ContentCopyIcon fontSize="small" />
-      </IconButton>
-    </Box>
-  );
-}
-
 export function AgentTokenSection({
   t,
   api,
@@ -450,6 +407,24 @@ export function AgentTokenSection({
   const configDownloadBase = status?.agent_download_base || window.location.origin;
   const selectedBinary =
     binaries?.binaries.find((b) => targetKey(b) === selectedTarget) ?? binaries?.binaries[0];
+  const genericBinary = selectedBinary;
+  // On macOS the terminal command leads (curl sets no quarantine attribute, a
+  // browser download is blocked by Gatekeeper), so it is built once and placed
+  // before or after the download list depending on the target.
+  const curlBlock = genericBinary && (
+    <Box sx={{ mt: 1 }}>
+      <CurlRow
+        command={curlCommand(base, '<AGENT_TOKEN>', genericBinary)}
+        copyLabel={t.agentDownloadCopyCurl}
+        testId="agent-curl-generic"
+      />
+      {genericBinary.os === 'darwin' && (
+        <Typography variant="caption" color="text.secondary">
+          {t.macGatekeeperHint('server-agent')}
+        </Typography>
+      )}
+    </Box>
+  );
   async function download(b: AgentBinaryEntry) {
     try {
       const blob = await api.downloadAgentBinary(targetKey(b));
@@ -598,6 +573,11 @@ export function AgentTokenSection({
                     copyLabel={t.agentDownloadCopyCurl}
                     testId="agent-curl"
                   />
+                  {selectedBinary.os === 'darwin' && (
+                    <Typography variant="caption" color="text.secondary">
+                      {t.macGatekeeperHint('server-agent')}
+                    </Typography>
+                  )}
                   {binaries.agent_download_base && (
                     <Typography variant="caption" color="text.secondary">
                       {t.agentDownloadMeshNote}
@@ -689,6 +669,7 @@ export function AgentTokenSection({
               {t.agentDownloadVersion}: {binaries.agent_version} ·{' '}
               {formatDate(binaries.built_at, '')}
             </Typography>
+            {genericBinary?.os === 'darwin' && curlBlock}
             <Box sx={{ display: 'grid', gap: 1, mt: 1 }}>
               {binaries.binaries.map((b) => (
                 <Box
@@ -711,19 +692,7 @@ export function AgentTokenSection({
                 </Box>
               ))}
             </Box>
-            {(selectedBinary ?? binaries.binaries[0]) && (
-              <Box sx={{ mt: 1 }}>
-                <CurlRow
-                  command={curlCommand(
-                    base,
-                    '<AGENT_TOKEN>',
-                    (selectedBinary ?? binaries.binaries[0])!,
-                  )}
-                  copyLabel={t.agentDownloadCopyCurl}
-                  testId="agent-curl-generic"
-                />
-              </Box>
-            )}
+            {genericBinary?.os !== 'darwin' && curlBlock}
           </>
         )}
         {status?.config && (
