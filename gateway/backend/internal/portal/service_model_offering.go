@@ -321,7 +321,7 @@ func (s *Service) ModelOfferingFor(ctx context.Context, token auth.Token, flavor
 		callable[name] = struct{}{}
 		existing[name] = struct{}{}
 	}
-	capable, err := s.capableNames(ctx, callable, visible, idx, overlay, requestFlavor, required, token.DecisionsEmulation)
+	capable, err := s.capableNames(ctx, callable, visible, idx, overlay, capabilityRequest{flavor: requestFlavor, required: required, emulationAllowed: token.DecisionsEmulation})
 	if err != nil {
 		return emptyModelOffering()
 	}
@@ -359,6 +359,15 @@ func addVendorDecisionCandidates(capable, callable map[string]struct{}, vendor m
 	}
 }
 
+// capabilityRequest is the request shape capableNames folds capabilities for:
+// the flavor, the required capabilities, and whether decision emulation is
+// allowed for the caller.
+type capabilityRequest struct {
+	flavor           string
+	required         []string
+	emulationAllowed bool
+}
+
 // capableNames narrows callable to the names that carry every capability in
 // required (ModelOffering.Capable). It folds over the same token-filtered views
 // the listing folds over for this token (Models() reads visibleMappingViews),
@@ -387,7 +396,8 @@ func addVendorDecisionCandidates(capable, callable map[string]struct{}, vendor m
 // reverse). A request requiring more than one folded capability gets the
 // intersection. An error is a failed capability read, which the caller turns
 // into the all-or-nothing empty offering.
-func (s *Service) capableNames(ctx context.Context, callable map[string]struct{}, views []mappingView, idx runtimeSpecIndex, overlay groupOverlayInputs, requestFlavor string, required []string, emulationAllowed bool) (map[string]struct{}, error) {
+func (s *Service) capableNames(ctx context.Context, callable map[string]struct{}, views []mappingView, idx runtimeSpecIndex, overlay groupOverlayInputs, req capabilityRequest) (map[string]struct{}, error) {
+	requestFlavor, required, emulationAllowed := req.flavor, req.required, req.emulationAllowed
 	if len(required) == 0 {
 		return callable, nil
 	}

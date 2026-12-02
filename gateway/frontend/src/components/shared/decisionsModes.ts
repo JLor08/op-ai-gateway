@@ -72,7 +72,11 @@ export function decisionEmulationOffered(kind: string): boolean {
 export function runtimeSpecEmulationKind(type: string, binary: string, args: string[]): string {
   if (type !== '') return type;
   const name = (binary.trim().replace(/\/+$/, '').split('/').at(-1) ?? '').toLowerCase();
-  if (!name.includes('sglang') || /sgl[-_]omni|sglang[-_]omni/.test(name)) return type;
+  if (
+    !name.includes('sglang') ||
+    ['sgl-omni', 'sgl_omni', 'sglang-omni', 'sglang_omni'].some((tag) => name.includes(tag))
+  )
+    return type;
   const omni = args.some(
     (arg, i) => arg === '--model-type=omni' || (arg === '--model-type' && args[i + 1] === 'omni'),
   );
