@@ -81,12 +81,12 @@ func validScheme(s gatewayapi.AuthScheme) bool {
 	return s == gatewayapi.Bearer || s == gatewayapi.XAPIKey
 }
 
-// settingsEnv returns the settings' env object (empty when absent) after
-// rejecting another enabled provider and custom auth headers.
-func settingsEnv(current *jsonobj.Object) (*jsonobj.Object, error) {
+// envObject returns the settings' env object (nil when absent), which
+// must be an object of strings.
+func envObject(current *jsonobj.Object) (*jsonobj.Object, error) {
 	v, ok := current.Get("env")
 	if !ok {
-		return &jsonobj.Object{}, nil
+		return nil, nil
 	}
 	env, ok := v.(*jsonobj.Object)
 	if !ok {
@@ -96,6 +96,19 @@ func settingsEnv(current *jsonobj.Object) (*jsonobj.Object, error) {
 		if _, isString := targetutil.Get(env, k).(string); !isString {
 			return nil, targetutil.Fail(msgEnv)
 		}
+	}
+	return env, nil
+}
+
+// settingsEnv returns the settings' env object (empty when absent) after
+// rejecting another enabled provider and custom auth headers.
+func settingsEnv(current *jsonobj.Object) (*jsonobj.Object, error) {
+	env, err := envObject(current)
+	if err != nil {
+		return nil, err
+	}
+	if env == nil {
+		return &jsonobj.Object{}, nil
 	}
 	for _, key := range providerFlags {
 		value, _ := targetutil.Get(env, key).(string)

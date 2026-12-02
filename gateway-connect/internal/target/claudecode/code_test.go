@@ -37,6 +37,7 @@ type catalog struct {
 	mu             sync.Mutex
 	primary, extra any
 	status         int
+	fail           bool // report any request as a test failure
 	requests       []request
 	url            string
 }
@@ -49,6 +50,9 @@ func newCatalog(t *testing.T) *catalog {
 		c.requests = append(c.requests, request{r.Method, r.URL.Path, r.Header.Clone()})
 		allowed := r.Method == http.MethodGet && (r.URL.Path == "/anthropic/v1/models" || r.URL.Path == "/v1/models")
 		status, payload := c.status, c.extra
+		if c.fail {
+			t.Errorf("unexpected gateway request %s %s", r.Method, r.URL.Path)
+		}
 		if r.URL.Path == "/anthropic/v1/models" {
 			payload = c.primary
 		}
@@ -228,7 +232,7 @@ func TestTargetDescribesItself(t *testing.T) {
 		t.Fatalf("%s / %s", tg.ID(), tg.Title())
 	}
 	for a, want := range map[target.Action]bool{
-		target.ActionSetup: true, target.ActionUpdate: true, target.ActionOn: false, target.ActionOff: false,
+		target.ActionSetup: true, target.ActionUpdate: true, target.ActionOn: true, target.ActionOff: true,
 	} {
 		if tg.Supports(a) != want {
 			t.Fatalf("Supports(%s) != %v", a, want)
@@ -728,7 +732,7 @@ func TestDryRunSetupReportsChangesWithoutWriting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(res.Changed, []string{r.settings}) || res.BackupDir != "" || res.Message != "" {
+	if !reflect.DeepEqual(res.Changed, []string{r.statePath(), r.settings}) || res.BackupDir != "" || res.Message != "" {
 		t.Fatalf("result %+v", res)
 	}
 	if exists(r.settings) || exists(r.backups) {

@@ -12,7 +12,7 @@ Plan: docs/superpowers/plans/2026-12-02-gateway-connect.md
 - [x] Task 8: Shared Claude catalog logic (`internal/claudecat`)
 - [x] Task 9: Claude Desktop target (`internal/target/claudedesktop`)
 - [x] Task 10: Claude Code CLI target — setup and update (`internal/target/claudecode`)
-- [ ] Task 11: Claude Code CLI on/off (new behaviour)
+- [x] Task 11: Claude Code CLI on/off (new behaviour)
 - [ ] Task 12: Codex binary discovery and app-server transport
 - [ ] Task 13: Codex model catalog
 - [ ] Task 14: Codex target (setup, on/off, update)

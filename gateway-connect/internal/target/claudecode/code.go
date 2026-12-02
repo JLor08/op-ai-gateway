@@ -65,9 +65,13 @@ func (code) ID() string { return "claude-code" }
 
 func (code) Title() string { return "Claude Code (Terminal)" }
 
-// Supports reports setup and update; on/off follow separately.
+// Supports reports all actions: setup, on, off and update.
 func (code) Supports(a target.Action) bool {
-	return a == target.ActionSetup || a == target.ActionUpdate
+	switch a {
+	case target.ActionSetup, target.ActionOn, target.ActionOff, target.ActionUpdate:
+		return true
+	}
+	return false
 }
 
 func (code) Flags() []target.FlagSpec {
@@ -185,7 +189,7 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 		if err := validateSecret(p.Token); err != nil {
 			return target.Result{}, err
 		}
-		return syncSettings(ctx, env, o, path, &credentials{p.Root, p.Token, p.Scheme}, p.Models, p.Sources, prefixSetup)
+		return syncSettings(ctx, env, o, path, &credentials{p.Root, p.Token, p.Scheme}, p.Models, p.Sources, true)
 	}
 	if o.Extra["desktop-config"] != "" || o.Extra["config-library"] != "" {
 		return target.Result{}, targetutil.Fail(msgDesktopScope)
@@ -209,12 +213,7 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	if err != nil {
 		return target.Result{}, err
 	}
-	return syncSettings(ctx, env, o, path, &credentials{root, c.Token, scheme}, nil, nil, prefixSetup)
-}
-
-// Switch is not supported yet (Supports reports false for on/off).
-func (code) Switch(context.Context, target.Env, bool, target.Options) (target.Result, error) {
-	return target.Result{}, targetutil.Fail("Claude Code (Terminal) unterstützt on/off noch nicht.")
+	return syncSettings(ctx, env, o, path, &credentials{root, c.Token, scheme}, nil, nil, true)
 }
 
 // Update refreshes the model list with the credentials stored in
@@ -226,17 +225,22 @@ func (code) Update(ctx context.Context, env target.Env, o target.Options) (targe
 	if fromDesktop(o) || o.Extra["desktop-config"] != "" || o.Extra["config-library"] != "" {
 		return target.Result{}, targetutil.Fail(msgUpdateScope)
 	}
-	res, err := syncSettings(ctx, env, o, settingsPath(env, o), nil, nil, nil, prefixSync)
+	res, err := syncSettings(ctx, env, o, settingsPath(env, o), nil, nil, nil, false)
 	return res, targetutil.Translate(err, msgSetupFailed, msgSetupFailed)
 }
 
 // syncSettings is the reference's sync_settings: validate the local
 // settings before contacting the gateway, fetch both catalogs, and write
-// settings.json only if its JSON content changes. cred nil means the
-// credentials stored in the settings; sources are Desktop files the run
-// depends on, which must stay unchanged and differ from settings.json.
+// only files whose JSON content changes. cred nil means the credentials
+// stored in the settings; sources are Desktop files the run depends on,
+// which must stay unchanged and differ from settings.json.
+//
+// It keeps the switch state consistent: setup records the account values
+// on first use and stores the new gateway values (without the token, which
+// is in settings.json); update in account mode rebuilds the stored gateway
+// values and leaves settings.json untouched.
 func syncSettings(ctx context.Context, env target.Env, o target.Options, path string, cred *credentials,
-	seed []claudecat.Model, sources []fsx.Snapshot, prefix string,
+	seed []claudecat.Model, sources []fsx.Snapshot, setup bool,
 ) (target.Result, error) {
 	snap, err := targetutil.Snapshot(path)
 	if err != nil {
@@ -252,8 +256,30 @@ func syncSettings(ctx context.Context, env target.Env, o target.Options, path st
 	if _, _, err := pickerIndex(current); err != nil {
 		return target.Result{}, err
 	}
+	mode := CurrentMode(current)
+	expected := append(slices.Clone(sources), snap)
+	var stateSnap fsx.Snapshot
+	var saved switchState
+	if setup || mode == modeAccount {
+		if stateSnap, saved, err = loadState(statePath(path)); err != nil {
+			return target.Result{}, err
+		}
+		expected = append(expected, stateSnap)
+	}
+	// Update in account mode works on the stored gateway values.
+	offline := !setup && mode == modeAccount && saved.gateway != nil
+	base := current
+	if offline {
+		base = Restore(current, saved.gateway)
+		if _, err := settingsEnv(base); err != nil {
+			return target.Result{}, err
+		}
+		if _, _, err := pickerIndex(base); err != nil {
+			return target.Result{}, err
+		}
+	}
 	if cred == nil {
-		stored, err := credentialsFromSettings(current)
+		stored, err := credentialsFromSettings(base)
 		if err != nil {
 			return target.Result{}, err
 		}
@@ -268,7 +294,7 @@ func syncSettings(ctx context.Context, env target.Env, o target.Options, path st
 	if err != nil {
 		return target.Result{}, err
 	}
-	updated, err := BuildSettings(current, cred.root, cred.token, cred.scheme, rows, enrichment, seed)
+	updated, err := BuildSettings(base, cred.root, cred.token, cred.scheme, rows, enrichment, seed)
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -282,7 +308,7 @@ func syncSettings(ctx context.Context, env target.Env, o target.Options, path st
 		}
 	}
 	res := target.Result{Warnings: warnings}
-	for _, s := range append(slices.Clone(sources), snap) {
+	for _, s := range expected {
 		if err := s.Check(); err != nil {
 			if errors.Is(err, fsx.ErrConcurrentEdit) {
 				err = targetutil.Fail(msgChanged)
@@ -290,25 +316,46 @@ func syncSettings(ctx context.Context, env target.Env, o target.Options, path st
 			return target.Result{}, err
 		}
 	}
-	if old, err := jsonobj.Decode(snap.Data); !snap.Exists || err != nil || !jsonobj.Equal(old, updated) {
-		raw, err := jsonobj.Encode(updated)
+	var changes []fsx.Change
+	switch {
+	case setup:
+		if saved.account == nil && mode == modeAccount {
+			saved.account = Capture(current)
+		}
+		saved.gateway = withoutCredentials(Capture(updated))
+		state, err := jsonChange(stateSnap, saved.object())
 		if err != nil {
 			return target.Result{}, err
 		}
-		applied, err := fsx.Apply([]fsx.Change{{Expected: snap, Data: raw}}, fsx.ApplyOptions{
-			BackupRoot: backupRoot(env, o, path), Prefix: prefix, StateName: stateName,
-			DryRun: o.DryRun, Now: env.Now,
-		})
-		if errors.Is(err, fsx.ErrConcurrentEdit) {
-			err = targetutil.Fail(msgChanged)
-		}
+		changes = append(changes, state)
+	case offline:
+		saved.gateway = Capture(updated)
+		state, err := jsonChange(stateSnap, saved.object())
 		if err != nil {
 			return target.Result{}, err
 		}
-		res.Changed, res.BackupDir = applied.Changed, applied.BackupDir
+		changes = append(changes, state)
 	}
+	if !offline {
+		settings, err := jsonChange(snap, updated)
+		if err != nil {
+			return target.Result{}, err
+		}
+		changes = append(changes, settings)
+	}
+	prefix := prefixSync
+	if setup {
+		prefix = prefixSetup
+	}
+	applied, err := applyChanges(env, o, path, prefix, msgChanged, changes...)
+	if err != nil {
+		return target.Result{}, err
+	}
+	res.Changed, res.BackupDir = applied.Changed, applied.BackupDir
 	switch {
 	case o.DryRun:
+	case len(res.Changed) > 0 && offline:
+		res.Message = msgStoredUpdated
 	case len(res.Changed) > 0:
 		res.Message = msgRestart
 	default:
@@ -317,9 +364,10 @@ func syncSettings(ctx context.Context, env target.Env, o target.Options, path st
 	return res, nil
 }
 
-// Status: Installed when the settings directory exists, Configured (and,
-// until on/off exists, Active) when settings.json names a gateway base URL.
-// It never fails.
+// Status: Installed when the settings directory exists; Configured when a
+// gateway is stored for switching or settings.json names one; Active when
+// settings.json uses the gateway. Detail names the active or stored
+// gateway. It never fails.
 func (code) Status(_ context.Context, env target.Env, o target.Options) target.Status {
 	var st target.Status
 	path := settingsPath(env, o)
@@ -328,23 +376,26 @@ func (code) Status(_ context.Context, env target.Env, o target.Options) target.S
 	}
 	st.Installed = true
 	snap, err := fsx.Read(path)
-	if err != nil || !snap.Exists {
-		return st
-	}
-	current, err := jsonobj.DecodeObject(snap.Data)
 	if err != nil {
 		return st
 	}
-	envObj, _ := targetutil.Get(current, "env").(*jsonobj.Object)
-	if envObj == nil {
-		return st
+	current := &jsonobj.Object{}
+	if snap.Exists {
+		if current, err = jsonobj.DecodeObject(snap.Data); err != nil {
+			return st
+		}
 	}
-	base, _ := targetutil.Get(envObj, "ANTHROPIC_BASE_URL").(string)
-	if base == "" {
-		return st
+	values := Capture(current)
+	st.Active = CurrentMode(current) == modeGateway
+	if !st.Active {
+		_, saved, err := loadState(statePath(path))
+		if err != nil || saved.gateway == nil {
+			return st
+		}
+		values = saved.gateway
 	}
-	st.Configured, st.Active = true, true
-	if root, err := gwurl.ClaudeRoot(base); err == nil {
+	st.Configured = true
+	if root, err := gwurl.ClaudeRoot(stringValue(values, "env.ANTHROPIC_BASE_URL")); err == nil {
 		st.Detail = gwurl.ClaudeDisplayName(root)
 	}
 	return st
