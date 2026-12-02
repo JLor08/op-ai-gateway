@@ -184,18 +184,32 @@ func agentBinariesPayload(m agentManifest, downloadOnly bool, base string) agent
 // ever matched against the whitelist + the manifest; the filename comes from the
 // manifest (builder-written), never from user input → no path traversal.
 func (s *Server) serveAgentBinary(w http.ResponseWriter, r *http.Request, m agentManifest, target string) {
+	serveManifestBinary(w, r, s.agentBinaryDir, m.Binaries, target)
+}
+
+// serveManifestBinary is the shared whitelist + manifest lookup + streaming used by
+// the server-agent and gateway-connect downloads: target must be a whitelisted
+// os-arch pair present in binaries, and the file is read from dir by the
+// manifest's filename (never user input).
+func serveManifestBinary(w http.ResponseWriter, r *http.Request, dir string, binaries []agentBinary, target string) {
+	serveManifestBinaryWithCode(w, r, dir, binaries, target, codeAgentBinaryNotFound)
+}
+
+// serveManifestBinaryWithCode is serveManifestBinary with the 404 error code
+// chosen by the caller, so each distribution reports its own code namespace.
+func serveManifestBinaryWithCode(w http.ResponseWriter, r *http.Request, dir string, binaries []agentBinary, target, notFoundCode string) {
 	if !agentTargetAllowed(target) {
-		writeJSON(w, http.StatusNotFound, apierror.Response(codeAgentBinaryNotFound, "unknown target", ""))
+		writeJSON(w, http.StatusNotFound, apierror.Response(notFoundCode, "unknown target", ""))
 		return
 	}
-	b, ok := m.find(target)
+	b, ok := agentManifest{Binaries: binaries}.find(target)
 	if !ok {
-		writeJSON(w, http.StatusNotFound, apierror.Response(codeAgentBinaryNotFound, "target not built", ""))
+		writeJSON(w, http.StatusNotFound, apierror.Response(notFoundCode, "target not built", ""))
 		return
 	}
-	f, err := os.Open(filepath.Join(s.agentBinaryDir, b.Filename))
+	f, err := os.Open(filepath.Join(dir, b.Filename))
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, apierror.Response(codeAgentBinaryNotFound, "binary missing", ""))
+		writeJSON(w, http.StatusNotFound, apierror.Response(notFoundCode, "binary missing", ""))
 		return
 	}
 	defer f.Close()

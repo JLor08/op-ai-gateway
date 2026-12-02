@@ -3564,6 +3564,33 @@ paths:
         '200': { description: Binary stream, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /api/portal/connect-binaries:
+    get:
+      tags: [portal]
+      summary: List gateway-connect release binaries and the gateway URL
+      description: >
+        Always 200: `binaries` is an empty array when gateway-connect is not
+        built, and `gateway_url` is empty when no usable HTTPS gateway URL
+        exists (see the config download).
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/connect-binaries/{path}:
+    get:
+      tags: [portal]
+      summary: Download a gateway-connect binary or gateway-connect.json
+      description: >
+        `path` is an os-arch target or `config`. The config holds only the
+        gateway URL (never a token); 409 `connect.gateway_url_unavailable`
+        when no HTTPS (or loopback HTTP) gateway URL is configured.
+      parameters:
+        - { name: path, in: path, required: true, schema: { type: string } }
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: Binary stream or gateway-connect.json, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: No usable HTTPS gateway URL for the config (connect.gateway_url_unavailable) }
+
   # ── 3. Portal: groups, projects, services, resource-groups ───────────────
   /api/portal/groups:
     description: >
@@ -5260,6 +5287,24 @@ paths:
       responses:
         '200': { description: Binary/manifest/config stream }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/connect/v1/download/{path}:
+    get:
+      tags: [agent]
+      summary: Download a gateway-connect binary/manifest/config
+      description: >
+        Token download for scripts: `path` is an os-arch target, `manifest`
+        or `config`. Needs a normal API token with `gateway:use` (service
+        tokens with only `llm:invoke` get 403). Served on the main listener
+        only and not subject to the NetBird agent-download restriction.
+      parameters:
+        - { name: path, in: path, required: true, schema: { type: string } }
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Binary/manifest/config stream }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: No usable HTTPS gateway URL for the config (connect.gateway_url_unavailable) }
 
   # ── 6. Health & public infrastructure ─────────────────────────────────────
   /healthz:
