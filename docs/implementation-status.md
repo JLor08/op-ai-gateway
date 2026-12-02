@@ -5,7 +5,7 @@ Plan: docs/superpowers/plans/2026-12-02-gateway-connect.md
 - [x] Task 1: Module skeleton and repo wiring
 - [x] Task 2: URL rules and domain names (`internal/gwurl`)
 - [x] Task 3: Config file (`internal/connectcfg`)
-- [ ] Task 4: Prompts with masked token input (`internal/prompt`)
+- [x] Task 4: Prompts with masked token input (`internal/prompt`)
 - [ ] Task 5: Gateway HTTP client (`internal/gatewayapi`)
 - [ ] Task 6: Transactional private file writes (`internal/fsx`)
 - [ ] Task 7: Target interface and CLI (`internal/target`, `internal/cli`)
