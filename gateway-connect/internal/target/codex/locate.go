@@ -147,17 +147,20 @@ func (l Locator) Find(ctx context.Context, explicit string) (string, error) {
 	if l.windows() {
 		names = []string{"codex.exe", "codex"}
 	}
+	// On macOS the CLI bundled with the desktop apps comes first, as the
+	// Windows search prefers the app's bin folders: an outdated CLI on PATH
+	// must not hide the app's current one.
 	var candidates []string
-	for _, n := range names {
-		if p, err := l.lookPath(n); err == nil {
-			candidates = append(candidates, p)
-		}
-	}
 	if l.Env.GOOS == "darwin" {
 		for _, apps := range []string{"/Applications", l.join(l.Env.Home, "Applications")} {
 			candidates = append(candidates,
 				l.join(apps, "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
 				l.join(apps, "Codex.app/Contents/Resources/codex"))
+		}
+	}
+	for _, n := range names {
+		if p, err := l.lookPath(n); err == nil {
+			candidates = append(candidates, p)
 		}
 	}
 	for _, c := range candidates {

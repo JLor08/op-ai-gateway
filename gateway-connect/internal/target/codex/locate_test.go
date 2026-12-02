@@ -238,17 +238,37 @@ func TestWindowsCmdAndBatOverridesAreRejected(t *testing.T) {
 	}
 }
 
-func TestMacOSFindsAppBundlesAfterPath(t *testing.T) {
+func TestMacOSPrefersAppBundlesOverPath(t *testing.T) {
 	ffs := newFakeFS("/")
-	want := "/Users/jorg/Applications/Codex.app/Contents/Resources/codex"
-	ffs.add(want, 1)
-	l := Locator{Env: envOf("darwin", nil), Stat: ffs.stat, LookPath: noPath}
-	if got, err := l.Find(context.Background(), ""); err != nil || got != want {
-		t.Fatalf("got %q, %v", got, err)
+	onPath := "/opt/homebrew/bin/codex"
+	ffs.add(onPath, 1)
+	lookPath := func(name string) (string, error) {
+		if name == "codex" {
+			return onPath, nil
+		}
+		return "", errors.New("not found")
 	}
-	ffs.add("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex", 1)
-	if got, _ := l.Find(context.Background(), ""); !strings.HasPrefix(got, "/Applications/ChatGPT.app") {
-		t.Fatalf("system Applications must win, got %q", got)
+	l := Locator{Env: envOf("darwin", nil), Stat: ffs.stat, LookPath: lookPath}
+	if got, err := l.Find(context.Background(), ""); err != nil || got != onPath {
+		t.Fatalf("PATH only: got %q, %v", got, err)
+	}
+	user := "/Users/jorg/Applications/Codex.app/Contents/Resources/codex"
+	ffs.add(user, 1)
+	if got, err := l.Find(context.Background(), ""); err != nil || got != user {
+		t.Fatalf("user app bundle must beat PATH, got %q, %v", got, err)
+	}
+	system := "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+	ffs.add(system, 1)
+	if got, err := l.Find(context.Background(), ""); err != nil || got != system {
+		t.Fatalf("system Applications must win, got %q, %v", got, err)
+	}
+	// Explicit choices still beat every bundle.
+	l.Env = envOf("darwin", map[string]string{"CODEX_CLI_PATH": onPath})
+	if got, err := l.Find(context.Background(), ""); err != nil || got != onPath {
+		t.Fatalf("CODEX_CLI_PATH: got %q, %v", got, err)
+	}
+	if got, err := l.Find(context.Background(), user); err != nil || got != user {
+		t.Fatalf("--codex: got %q, %v", got, err)
 	}
 }
 
