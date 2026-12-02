@@ -578,7 +578,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       renderSection(api);
       // darwin is first -> selected: hint under the curl block, curl before the list.
       const generic = await screen.findByTestId('agent-curl-generic');
-      expect(screen.getByText(/xattr -d com\.apple\.quarantine server-agent/)).toBeInTheDocument();
+      expect(screen.getAllByText(/xattr -d com\.apple\.quarantine server-agent/)).toHaveLength(1);
       const firstDownload = screen.getAllByRole('button', { name: t.agentDownloadButton })[0]!;
       expect(
         generic.compareDocumentPosition(firstDownload) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -586,6 +586,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       fireEvent.click(screen.getByText(t.agentTokenGenerate));
       await screen.findByText('sk-agent-XYZ');
+      expect(screen.getAllByText(/xattr -d/)).toHaveLength(1);
       fireEvent.mouseDown(screen.getByRole('combobox', { name: t.agentDownloadSelectSystem }));
       fireEvent.click(await screen.findByRole('option', { name: 'Linux (x86-64)' }));
       await waitFor(() => expect(screen.queryByText(/xattr -d/)).toBeNull());

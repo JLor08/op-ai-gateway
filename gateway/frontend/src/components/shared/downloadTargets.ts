@@ -35,3 +35,17 @@ export function detectClientTarget(nav: ClientNav): string | null {
   if (/linux/i.test(platform) || /Linux|X11/.test(ua)) return 'linux-amd64';
   return null;
 }
+
+// pickTarget chooses the download target for a detected client: the exact build,
+// else the same OS's amd64 build (runs under emulation on ARM), else the first.
+export function pickTarget(
+  detected: string | null,
+  list: ReadonlyArray<{ os: string; arch: string }>,
+): string {
+  const keys = list.map(targetKey);
+  if (detected && keys.includes(detected)) return detected;
+  const os = detected?.split('-')[0];
+  const fallback = `${os}-amd64`;
+  if (os && keys.includes(fallback)) return fallback;
+  return keys[0] ?? '';
+}

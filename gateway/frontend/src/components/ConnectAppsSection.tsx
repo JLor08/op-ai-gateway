@@ -3,12 +3,13 @@
 
 import { useEffect, useState } from 'react';
 import { Box, Button, Typography } from '@mui/material';
+import { PortalApiError } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { formatDate, formatPortalError } from './shared/format';
 import { Panel } from './shared/Panel';
 import { SelectField } from './shared/SelectField';
 import { CurlRow } from './shared/CurlRow';
-import { detectClientTarget, targetKey, targetLabel } from './shared/downloadTargets';
+import { detectClientTarget, pickTarget, targetKey, targetLabel } from './shared/downloadTargets';
 import { useToast } from './shared/ToastProvider';
 import { useLatestFetch } from './shared/useLatestFetch';
 
@@ -49,9 +50,7 @@ export function ConnectAppsSection({
   useEffect(() => {
     const list = manifest?.binaries ?? [];
     if (list.length === 0) return;
-    const detected = detectClientTarget(navigator);
-    const match = list.find((b) => targetKey(b) === detected);
-    setSelectedTarget(targetKey(match ?? list[0]!));
+    setSelectedTarget(pickTarget(detectClientTarget(navigator), list));
   }, [manifest]);
 
   const selected = manifest?.binaries.find((b) => targetKey(b) === selectedTarget);
@@ -73,6 +72,8 @@ export function ConnectAppsSection({
     }
   }
 
+  const forbidden =
+    manifestFetch.error instanceof PortalApiError && manifestFetch.error.status === 403;
   const isMac = selected?.os === 'darwin';
   const commandBlock = selected && (
     <Box sx={{ display: 'grid', gap: 1, minWidth: 0 }}>
@@ -107,10 +108,22 @@ export function ConnectAppsSection({
     </Box>
   );
 
+  if (forbidden) return null;
+
   return (
     <Box sx={{ mt: 3 }}>
       <Panel titleId="connect-apps-title" title={t.connectHeading} subtitle={t.connectIntro}>
-        {(!manifest || manifest.binaries.length === 0) && (
+        {manifestFetch.status === 'error' && (
+          <Typography variant="body2" color="error">
+            {formatPortalError(manifestFetch.error, t)}
+          </Typography>
+        )}
+        {(manifestFetch.status === 'idle' || manifestFetch.status === 'loading') && (
+          <Typography variant="body2" color="text.secondary">
+            {t.loading}
+          </Typography>
+        )}
+        {manifestFetch.status === 'ok' && manifest && manifest.binaries.length === 0 && (
           <Typography variant="body2" color="text.secondary">
             {t.connectEmpty}
           </Typography>

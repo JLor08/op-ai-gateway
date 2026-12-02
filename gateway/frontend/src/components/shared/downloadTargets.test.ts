@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { describe, it, expect } from 'vitest';
-import { detectClientTarget, targetKey, targetLabel } from './downloadTargets';
+import { detectClientTarget, pickTarget, targetKey, targetLabel } from './downloadTargets';
 
 const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15';
 
@@ -47,5 +47,20 @@ describe('target labels', () => {
   it('builds key and label', () => {
     expect(targetKey({ os: 'darwin', arch: 'arm64' })).toBe('darwin-arm64');
     expect(targetLabel({ os: 'darwin', arch: 'arm64' })).toBe('macOS (ARM64)');
+  });
+});
+
+describe('pickTarget', () => {
+  const list = [
+    { os: 'darwin', arch: 'amd64' },
+    { os: 'linux', arch: 'amd64' },
+    { os: 'windows', arch: 'amd64' },
+  ];
+  it('prefers the exact build, then same-OS amd64, then the first', () => {
+    expect(pickTarget('linux-amd64', list)).toBe('linux-amd64');
+    expect(pickTarget('windows-arm64', list)).toBe('windows-amd64');
+    expect(pickTarget('darwin-arm64', list)).toBe('darwin-amd64');
+    expect(pickTarget(null, list)).toBe('darwin-amd64');
+    expect(pickTarget('freebsd-arm64', list)).toBe('darwin-amd64');
   });
 });

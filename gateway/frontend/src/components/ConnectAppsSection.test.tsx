@@ -6,6 +6,7 @@ import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/re
 import { ConnectAppsSection } from './ConnectAppsSection';
 import { ToastProvider } from './shared/ToastProvider';
 import { messages } from '../i18n';
+import { PortalApiError } from '../api';
 
 const t = messages.de;
 
@@ -159,5 +160,36 @@ describe('ConnectAppsSection', () => {
     expect(created[0]!.size).toBe(3);
     expect(new Uint8Array(await readBuffer(created[0]!))).toEqual(new Uint8Array([1, 2, 3]));
     expect(new TextDecoder().decode(await readBuffer(created[1]!))).toBe('{"gateway_url":"x"}');
+  });
+
+  it('shows the error, not the empty text, when the manifest fails', async () => {
+    renderSection(
+      makeApi({
+        connectBinaries: vi.fn(async () => {
+          throw new PortalApiError(500, 'request.failed', 'boom');
+        }),
+      }),
+    );
+    expect(await screen.findByText(/boom|request/i)).toBeInTheDocument();
+    expect(screen.queryByText(t.connectEmpty)).toBeNull();
+  });
+
+  it('renders nothing on 403', async () => {
+    const api = makeApi({
+      connectBinaries: vi.fn(async () => {
+        throw new PortalApiError(403, 'auth.forbidden', 'no');
+      }),
+    });
+    renderSection(api);
+    await waitFor(() => expect(api.connectBinaries).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByText(t.connectHeading)).toBeNull());
+    expect(screen.queryByText(t.connectEmpty)).toBeNull();
+  });
+
+  it('falls back to the same-OS amd64 build when the detected one is missing', async () => {
+    setUserAgent('Mozilla/5.0 (Windows NT 10.0; ARM64)', 'Win32');
+    renderSection(makeApi());
+    const curl = await screen.findByTestId('connect-curl');
+    expect(curl.textContent).toContain('/download/windows-amd64');
   });
 });

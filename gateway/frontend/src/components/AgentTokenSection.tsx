@@ -407,18 +407,17 @@ export function AgentTokenSection({
   const configDownloadBase = status?.agent_download_base || window.location.origin;
   const selectedBinary =
     binaries?.binaries.find((b) => targetKey(b) === selectedTarget) ?? binaries?.binaries[0];
-  const genericBinary = selectedBinary;
   // On macOS the terminal command leads (curl sets no quarantine attribute, a
   // browser download is blocked by Gatekeeper), so it is built once and placed
   // before or after the download list depending on the target.
-  const curlBlock = genericBinary && (
+  const curlBlock = selectedBinary && (
     <Box sx={{ mt: 1 }}>
       <CurlRow
-        command={curlCommand(base, '<AGENT_TOKEN>', genericBinary)}
+        command={curlCommand(base, '<AGENT_TOKEN>', selectedBinary)}
         copyLabel={t.agentDownloadCopyCurl}
         testId="agent-curl-generic"
       />
-      {genericBinary.os === 'darwin' && (
+      {selectedBinary.os === 'darwin' && (
         <Typography variant="caption" color="text.secondary">
           {t.macGatekeeperHint('server-agent')}
         </Typography>
@@ -573,11 +572,6 @@ export function AgentTokenSection({
                     copyLabel={t.agentDownloadCopyCurl}
                     testId="agent-curl"
                   />
-                  {selectedBinary.os === 'darwin' && (
-                    <Typography variant="caption" color="text.secondary">
-                      {t.macGatekeeperHint('server-agent')}
-                    </Typography>
-                  )}
                   {binaries.agent_download_base && (
                     <Typography variant="caption" color="text.secondary">
                       {t.agentDownloadMeshNote}
@@ -669,7 +663,7 @@ export function AgentTokenSection({
               {t.agentDownloadVersion}: {binaries.agent_version} ·{' '}
               {formatDate(binaries.built_at, '')}
             </Typography>
-            {genericBinary?.os === 'darwin' && curlBlock}
+            {selectedBinary?.os === 'darwin' && curlBlock}
             <Box sx={{ display: 'grid', gap: 1, mt: 1 }}>
               {binaries.binaries.map((b) => (
                 <Box
@@ -692,7 +686,7 @@ export function AgentTokenSection({
                 </Box>
               ))}
             </Box>
-            {genericBinary?.os !== 'darwin' && curlBlock}
+            {selectedBinary?.os !== 'darwin' && curlBlock}
           </>
         )}
         {status?.config && (
