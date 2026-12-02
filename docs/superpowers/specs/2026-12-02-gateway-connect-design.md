@@ -32,12 +32,11 @@ later, so the program is structured around pluggable targets.
   The READMEs are the behavioural spec; the Python code is the reference
   implementation; the Python tests are the test inventory to port.
 - Targets in v1: `claude-desktop`, `claude-code` (CLI), `codex` (app + CLI share
-  one config). Actions per target follow the Python reference exactly:
-  `claude-desktop` and `codex` get `setup`, `on`, `off`, `update`;
-  `claude-code` gets `setup` and `update` only (the reference has no switch for
-  the CLI; adding one would be new behaviour without a reference — *design
-  call, not in v1*). `status` is global. The `Target` interface reports
-  unsupported actions so the menu hides them.
+  one config). Every target gets `setup`, `on`, `off`, `update`; `status` is
+  global. For `claude-desktop` and `codex` this is parity with the reference.
+  For `claude-code` the switch is **new behaviour** (user decision), designed
+  below. The `Target` interface still lets a future target declare an action
+  unsupported, so the menu can hide it.
 - **URL pre-filled** from a downloaded config file (see below); prompting for the
   URL only when no config file and no `--url` is present.
 - **Token entry with visual feedback**: every typed character echoes as `*`,
@@ -217,6 +216,30 @@ menu.
   `modelPicker.options` with `replaceBuiltInOptions`, `ANTHROPIC_DEFAULT_MODEL`,
   family/helper mappings, `--from-desktop`, embedded Anthropic reference
   descriptions (ported as embedded data, same reference date).
+- **Claude Code CLI — on/off (new, no reference).** Modelled on the Codex
+  switch semantics:
+  - *Managed keys* are exactly what setup writes: `env.ANTHROPIC_BASE_URL`,
+    `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`, `env.ANTHROPIC_MODEL`,
+    `env.ANTHROPIC_DEFAULT_MODEL`, `env.ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`,
+    `env.ANTHROPIC_SMALL_FAST_MODEL`, top-level `model`, `modelPicker`.
+    Everything else in `settings.json` is never touched by a switch.
+  - A state file `gateway-switch-state.json` next to `settings.json` keeps the
+    values of the managed keys for both modes (key absent ≠ key empty).
+    Because `off` removes the token from `settings.json`, the gateway mode's
+    values in this file **include the token**; it gets the same private
+    permissions (0600 / Windows ACL) as `settings.json` and is named in the
+    "do not share" warnings. *Design call.*
+  - First setup records the account-mode values before writing. `off` saves the
+    current gateway values, then restores the account values (keys that were
+    absent are removed). `on` saves the current account values, then restores
+    the gateway values. Neither sends a request to the gateway.
+  - A CLI set up before this tool existed (no state file): the first `off`
+    stores the active gateway values and removes the managed keys, as the Codex
+    script does for its legacy case.
+  - `update` while off refreshes the stored gateway values (model list,
+    defaults) without switching; while on it behaves like the reference.
+  - Desktop and CLI switch independently (same as the reference); the menu
+    may offer both in one step, as separate actions with separate backups.
 - **Codex**: locate the native Codex binary (Windows app bin dirs incl. version
   subdirs and `.staging-*` skip, Program Files, Store packages via PowerShell
   `Get-AppxPackage` with 10 s timeout, PATH; macOS PATH/Applications), reject
@@ -236,18 +259,16 @@ menu.
   content goes into `docs/architecture/` (building-block view, deployment view,
   an ADR for "generic binary + config file").
 
-## Delivery (*design call*)
+## Delivery
 
-A series of PRs, each green and self-contained on `main`:
+**One pull request** (user decision), built in internal phases on the branch:
 
 1. Module skeleton, shared packages (config file, masked prompt, HTTP client,
-   fsx), `claude-desktop` and `claude-code` targets, CI/lint wiring, ADR.
-2. `codex` target.
-3. Builder, backend routes, portal section, architecture docs for deployment.
-
-The portal only advertises the tool from PR 3 on, when all three targets have
-reached parity, so no feature gate is needed. Each PR carries its own
-`docs/architecture/` updates.
+   fsx), CI/lint wiring.
+2. `claude-desktop` and `claude-code` targets (incl. CLI on/off).
+3. `codex` target.
+4. Builder, backend routes, portal section.
+5. `docs/architecture/` updates + ADR, removal of `docs/superpowers/`.
 
 ## Testing
 
