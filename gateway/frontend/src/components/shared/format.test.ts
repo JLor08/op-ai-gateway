@@ -531,6 +531,9 @@ describe('errorLabelByCode (whole-map invariants)', () => {
       'application.systemone_translate_unsupported',
       'application.systemone_translate_conflict',
       'runtime_spec.systemone_translate_unsupported',
+      'application.decision_emulation_unsupported',
+      'application.decision_emulation_conflict',
+      'runtime_spec.decision_emulation_unsupported',
     ]) {
       expect(errorLabelByCode[code], `${code} is not mapped`).toBeDefined();
     }

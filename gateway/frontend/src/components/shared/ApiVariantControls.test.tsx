@@ -39,6 +39,7 @@ for (const locale of locales) {
     systemOne = 'passthrough',
     passthroughOffered = true,
     translateOffered = true,
+    emulateOffered = false,
   }: {
     flavors?: string[];
     responses?: EndpointMode;
@@ -49,6 +50,7 @@ for (const locale of locales) {
     systemOne?: SystemOneMode;
     passthroughOffered?: boolean;
     translateOffered?: boolean;
+    emulateOffered?: boolean;
   }) {
     const [apiFlavors, setApiFlavors] = useState<string[]>(flavors);
     const [responsesMode, setResponsesMode] = useState<EndpointMode>(responses);
@@ -72,6 +74,7 @@ for (const locale of locales) {
         systemOneMode={systemOneMode}
         decisionsPassthroughOffered={passthroughOffered}
         systemOneTranslateOffered={translateOffered}
+        decisionEmulationOffered={emulateOffered}
         onDecisionsModeChange={setDecisionsMode}
         onSystemOneModeChange={setSystemOneMode}
       />
@@ -94,6 +97,30 @@ for (const locale of locales) {
     fireEvent.mouseDown(field);
     return screen.getAllByRole('option').map((o) => o.textContent);
   };
+
+  it('offers the emulate mode on both decisions selects when the kind is capable (#380)', () => {
+    render(<Harness flavors={['decisions']} emulateOffered />);
+    expect(optionLabels(decisionsField())).toContain(t.applicationModeEmulate);
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Escape' });
+    expect(optionLabels(systemOneField())).toContain(t.applicationModeEmulate);
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Escape' });
+    expect(screen.getByText(t.applicationDecisionEmulationNote)).toBeInTheDocument();
+  });
+
+  it('does not offer emulate for an incapable kind (#380)', () => {
+    render(<Harness flavors={['decisions']} />);
+    expect(optionLabels(decisionsField())).not.toContain(t.applicationModeEmulate);
+  });
+
+  it('selecting emulate stores the emulate mode (#380)', async () => {
+    render(<Harness flavors={['decisions']} emulateOffered />);
+    fireEvent.mouseDown(decisionsField());
+    fireEvent.click(await screen.findByRole('option', { name: t.applicationModeEmulate }));
+    expect(decisionsField()).toHaveTextContent(t.applicationModeEmulate);
+    fireEvent.mouseDown(systemOneField());
+    fireEvent.click(await screen.findByRole('option', { name: t.applicationModeEmulate }));
+    expect(systemOneField()).toHaveTextContent(t.applicationModeEmulate);
+  });
 
   it('disables both decisions selects showing the defaults while the decisions flavor is unticked', () => {
     render(<Harness decisions="translate" systemOne="disabled" />);
@@ -207,6 +234,7 @@ for (const locale of locales) {
           systemOneMode="passthrough"
           decisionsPassthroughOffered
           systemOneTranslateOffered
+          decisionEmulationOffered
           onDecisionsModeChange={() => {}}
           onSystemOneModeChange={() => {}}
         />,

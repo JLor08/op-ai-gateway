@@ -35,13 +35,42 @@ export function decisionsPassthroughOffered(kind: string): boolean {
 }
 
 /**
+ * Whether the stored "emulate" mode (#380) can be chosen for a server kind. A
+ * HAND-COPY of routing.DecisionEmulationCapableKind: vllm, llama_cpp,
+ * llama_swap, litellm, ollama and the sglang/tgi/custom runtime types answer
+ * decisions by emulation on their chat model. vllm_sr, strata, sglang_omni and
+ * the audio/image types are not capable, and neither is the server_agent
+ * APPLICATION type: there the mode is set on the runtime spec, judged by the
+ * spec type. "" (auto-detect) is offered, as for passthrough: the form cannot
+ * know the detected kind and the backend decides.
+ */
+export function decisionEmulationOffered(kind: string): boolean {
+  switch (kind) {
+    case '':
+    case 'vllm':
+    case 'llama_cpp':
+    case 'llama_swap':
+    case 'litellm':
+    case 'ollama':
+    case 'sglang':
+    case 'tgi':
+    case 'custom':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
  * The mode to keep after the type changed: a selected passthrough becomes
  * "auto" for a kind that cannot serve it, anything else stays. Mirrors the
  * backend, which resets a stored passthrough on a type change to llama_cpp or
  * vllm_sr.
  */
 export function decisionsModeForKind(mode: DecisionsMode, kind: string): DecisionsMode {
-  return mode === 'passthrough' && !decisionsPassthroughOffered(kind) ? 'auto' : mode;
+  if (mode === 'passthrough' && !decisionsPassthroughOffered(kind)) return 'auto';
+  if (mode === 'emulate' && !decisionEmulationOffered(kind)) return 'auto';
+  return mode;
 }
 
 /**
@@ -61,5 +90,7 @@ export function systemOneTranslateOffered(kind: string): boolean {
  * becomes "auto" for a kind that cannot serve it. Mirrors the backend reset.
  */
 export function systemOneModeForKind(mode: SystemOneMode, kind: string): SystemOneMode {
-  return mode === 'translate' && !systemOneTranslateOffered(kind) ? 'auto' : mode;
+  if (mode === 'translate' && !systemOneTranslateOffered(kind)) return 'auto';
+  if (mode === 'emulate' && !decisionEmulationOffered(kind)) return 'auto';
+  return mode;
 }

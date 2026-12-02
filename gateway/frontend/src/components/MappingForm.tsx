@@ -119,6 +119,8 @@ function decisionsRouteText(route: string | undefined, t: Translation): string {
       return t.mappingDecisionsRouteTranslate;
     case 'passthrough':
       return t.mappingDecisionsRoutePassthrough;
+    case 'emulate':
+      return t.mappingDecisionsRouteEmulate;
     case 'disabled':
       return t.mappingDecisionsRouteDisabled;
     default:

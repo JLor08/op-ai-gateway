@@ -415,19 +415,21 @@ export type EndpointMode = 'disabled' | 'translate' | 'passthrough';
 // plus 'auto' (the default), which takes the model's verdicts to choose: the
 // native upstream path when it answers OpenAI Decisions, else translation to
 // System One.
-export type DecisionsRoute = '' | 'translate' | 'passthrough' | 'disabled';
+export type DecisionsRoute = '' | 'translate' | 'passthrough' | 'emulate' | 'disabled';
 
-export type DecisionsMode = 'auto' | EndpointMode;
+// 'emulate' (#380) answers on the model's chat completions with a JSON-schema
+// constrained prompt; only for kinds decisionEmulationOffered() accepts.
+export type DecisionsMode = 'auto' | EndpointMode | 'emulate';
 
 // POST /v1/systemone (#373 phase 4): 'auto' (the default) passes through when
 // the model answers System One and otherwise translates to OpenAI Decisions
 // when the model answers that; 'translate' always converts to OpenAI
 // Decisions (refused for llama_cpp and vllm_sr). For vllm_sr, auto behaves
 // like passthrough.
-export type SystemOneMode = 'auto' | 'passthrough' | 'translate' | 'disabled';
+export type SystemOneMode = 'auto' | 'passthrough' | 'translate' | 'emulate' | 'disabled';
 
 // The route POST /v1/systemone takes for a mapping; '' when it has none.
-export type SystemOneRoute = '' | 'passthrough' | 'translate' | 'disabled';
+export type SystemOneRoute = '' | 'passthrough' | 'translate' | 'emulate' | 'disabled';
 
 // How a group's members are walked: the manual priority order, or fastest
 // measured generation speed first.

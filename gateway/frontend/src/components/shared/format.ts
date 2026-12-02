@@ -92,6 +92,10 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'application.systemone_translate_unsupported': 'errorApplicationSystemOneTranslateUnsupported',
   'application.systemone_translate_conflict': 'errorApplicationSystemOneTranslateConflict',
   'runtime_spec.systemone_translate_unsupported': 'errorRuntimeSpecSystemOneTranslateUnsupported',
+  // #380: emulate is refused for kinds that cannot answer by emulation.
+  'application.decision_emulation_unsupported': 'errorApplicationDecisionEmulationUnsupported',
+  'application.decision_emulation_conflict': 'errorApplicationDecisionEmulationConflict',
+  'runtime_spec.decision_emulation_unsupported': 'errorRuntimeSpecDecisionEmulationUnsupported',
   'runtime_coresidency.pair_invalid': 'errorRuntimeCoresidencyPairInvalid',
   'runtime_coresidency.mode_invalid': 'errorRuntimeCoresidencyModeInvalid',
   'server.gpu_budget_invalid': 'errorServerGpuBudgetInvalid',

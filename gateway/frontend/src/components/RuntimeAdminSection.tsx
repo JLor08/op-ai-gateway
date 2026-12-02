@@ -96,6 +96,7 @@ import {
   type RuntimeSpecFlavorValues,
 } from './shared/runtimeSpecTypeFlavors';
 import {
+  decisionEmulationOffered,
   decisionsModeForKind,
   decisionsModeOrDefault,
   decisionsPassthroughOffered,
@@ -5597,6 +5598,7 @@ export function RuntimeAdminSection({
               systemOneMode={specSystemOneMode}
               decisionsPassthroughOffered={decisionsPassthroughOffered(specType)}
               systemOneTranslateOffered={systemOneTranslateOffered(specType)}
+              decisionEmulationOffered={decisionEmulationOffered(specType)}
               onDecisionsModeChange={setSpecDecisionsMode}
               onSystemOneModeChange={setSpecSystemOneMode}
               onLiveTimingsChange={setSpecLiveTimings}

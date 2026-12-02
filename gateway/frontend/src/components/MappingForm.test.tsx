@@ -753,6 +753,18 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       ).toBeInTheDocument();
     });
 
+    it('shows the emulated route label (#380)', () => {
+      renderForm({
+        row: makeMapping({ decisions_route: 'emulate', systemone_route: 'emulate' }),
+      });
+      expect(
+        screen.getByText(t.mappingDecisionsRoute(t.mappingDecisionsRouteEmulate)),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(t.mappingSystemOneRoute(t.mappingDecisionsRouteEmulate)),
+      ).toBeInTheDocument();
+    });
+
     it('shows no System One route when the mapping has none', () => {
       renderForm({ row: makeMapping({ systemone_route: '' }) });
       expect(screen.queryByText(t.mappingSystemOneRoute(''))).not.toBeInTheDocument();

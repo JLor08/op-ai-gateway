@@ -1044,6 +1044,9 @@ const de = {
   applicationSystemOneMode: 'Entscheidungen (System One)',
   applicationDecisionsModeNote:
     'Gelten nur bei angehaktem decisions. OpenAI Decisions (/v1/decisions): Automatisch reicht an Upstreams durch, die es nativ beantworten, und wandelt sonst in System One um; Durchreichen ist für llama.cpp nicht verfügbar. System One (/v1/systemone): Automatisch reicht durch, wenn das Modell System One beantwortet, und wandelt sonst in OpenAI Decisions um, wenn das Modell dies beantwortet; Umwandlung ist für llama.cpp und vllm-sr nicht verfügbar. Ein OpenAI-Vendor-Konto mit API-Schlüssel bedient gpt-6-luna an beiden Decisions-Endpunkten (/v1/decisions durchgereicht, /v1/systemone umgewandelt).',
+  applicationModeEmulate: 'Emulieren (Chat-Modell)',
+  applicationDecisionEmulationNote:
+    'Emulieren beantwortet Entscheidungen über das Chat-Modell des Servers. Die Wahrscheinlichkeiten sind geschätzt und nicht kalibriert. Tokens müssen dafür per decisions_emulation freigeschaltet sein, und die Antworten sind als emuliert markiert.',
   applicationLoadedModelsLegend: 'Geladene Modelle',
   applicationLoadedModelsPath: 'Status-Pfad',
   applicationLoadedModelsFormat: 'Format',
@@ -2209,6 +2212,7 @@ const de = {
   capabilityDecisionOpenai: 'Entscheidungen (OpenAI)',
   mappingDecisionsRouteTranslate: 'Umwandlung',
   mappingDecisionsRoutePassthrough: 'Durchreichen',
+  mappingDecisionsRouteEmulate: 'Emuliert',
   mappingDecisionsRouteDisabled: 'Deaktiviert',
   mappingDecisionsRoute: (route: string) => `Entscheidungen: ${route}`,
   mappingSystemOneRoute: (route: string) => `System One: ${route}`,
@@ -2343,6 +2347,12 @@ const de = {
     'Diese Anwendung hat den Typ llama.cpp, der OpenAI Decisions nicht durchreichen kann. Ändern Sie zuerst den Typ, oder wählen Sie Automatisch oder Umwandlung.',
   errorRuntimeSpecDecisionsPassthroughUnsupported:
     'Durchreichen von OpenAI Decisions ist für die Art dieses Servers (llama.cpp) nicht verfügbar. Wählen Sie Automatisch oder Umwandlung.',
+  errorApplicationDecisionEmulationUnsupported:
+    'Emulieren ist für diesen Anwendungstyp nicht verfügbar. Wählen Sie einen anderen Modus; bei einer server_agent-Anwendung wird der Modus an der Laufzeit-Spezifikation gesetzt.',
+  errorApplicationDecisionEmulationConflict:
+    'Der Typ dieser Anwendung kann Entscheidungen nicht emulieren. Ändern Sie zuerst den Typ, oder wählen Sie einen anderen Modus.',
+  errorRuntimeSpecDecisionEmulationUnsupported:
+    'Emulieren ist für die Art dieses Servers nicht verfügbar. Wählen Sie einen anderen Modus.',
   errorApplicationSystemOneTranslateUnsupported:
     'Die Umwandlung von System One ist für llama.cpp und vllm-sr nicht verfügbar. Wählen Sie Automatisch oder Durchreichen.',
   errorApplicationSystemOneTranslateConflict:
@@ -5406,6 +5416,9 @@ const en: PortalMessages = {
   applicationSystemOneMode: 'Decisions (System One)',
   applicationDecisionsModeNote:
     'Only apply while decisions is ticked. OpenAI Decisions (/v1/decisions): Automatic passes through to upstreams that answer it natively and translates to System One otherwise; Pass-through is not available for llama.cpp. System One (/v1/systemone): Automatic passes through when the model answers System One and otherwise translates to OpenAI Decisions when the model answers that; Translate is not available for llama.cpp and vllm-sr. An OpenAI vendor account with an API key serves gpt-6-luna on both decision endpoints (/v1/decisions passes through, /v1/systemone is translated).',
+  applicationModeEmulate: 'Emulate (chat model)',
+  applicationDecisionEmulationNote:
+    "Emulate answers decisions through the server's chat model. The probabilities are estimated and uncalibrated. Tokens must opt in via decisions_emulation, and the answers are marked as emulated.",
   applicationLoadedModelsLegend: 'Loaded models',
   applicationLoadedModelsPath: 'Status path',
   applicationLoadedModelsFormat: 'Format',
@@ -6482,6 +6495,7 @@ const en: PortalMessages = {
   capabilityDecisionOpenai: 'Decisions (OpenAI)',
   mappingDecisionsRouteTranslate: 'Translate',
   mappingDecisionsRoutePassthrough: 'Pass-through',
+  mappingDecisionsRouteEmulate: 'Emulated',
   mappingDecisionsRouteDisabled: 'Disabled',
   mappingDecisionsRoute: (route: string) => `Decisions: ${route}`,
   mappingSystemOneRoute: (route: string) => `System One: ${route}`,
@@ -6603,6 +6617,12 @@ const en: PortalMessages = {
     'This application has the llama.cpp type, which cannot pass OpenAI Decisions through. Change the type first, or choose Automatic or Translate.',
   errorRuntimeSpecDecisionsPassthroughUnsupported:
     'Passing OpenAI Decisions through is not available for this server kind (llama.cpp). Choose Automatic or Translate.',
+  errorApplicationDecisionEmulationUnsupported:
+    'Emulate is not available for this application type. Choose another mode; for a server_agent application the mode is set on the runtime spec.',
+  errorApplicationDecisionEmulationConflict:
+    "This application's type cannot emulate decisions. Change the type first, or choose another mode.",
+  errorRuntimeSpecDecisionEmulationUnsupported:
+    'Emulate is not available for this server kind. Choose another mode.',
   errorApplicationSystemOneTranslateUnsupported:
     'Translating System One is not available for llama.cpp and vllm-sr. Choose Automatic or Pass-through.',
   errorApplicationSystemOneTranslateConflict:
