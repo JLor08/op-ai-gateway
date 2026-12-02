@@ -490,6 +490,10 @@ cmd_coverage() {
     "server-agent/coverage.out" \
     bash -c "cd '$ROOT/server-agent' && go test ./... -coverprofile=coverage.out -covermode=atomic -timeout=25m"
 
+  run_timed "gateway-connect (go test -coverprofile)" \
+    "gateway-connect/coverage.out" \
+    bash -c "cd '$ROOT/gateway-connect' && go test ./... -coverprofile=coverage.out -covermode=atomic -timeout=25m"
+
   log ""
   log "coverage: all reports generated."
 }
