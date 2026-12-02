@@ -10,8 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"op-ai-gateway-connect/internal/jsonobj"
 	"op-ai-gateway-connect/internal/targetutil"
+	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -23,7 +26,12 @@ var cliJSONTimeout = 60 * time.Second
 // CLIJSON runs the CLI (no shell) and decodes its UTF-8 JSON output. Failure
 // texts never contain the CLI's own output, which may hold credentials.
 func CLIJSON(ctx context.Context, binary string, args ...string) (any, error) {
-	data, err := runCLI(ctx, binary, args)
+	return cliJSON(ctx, binary, nil, args...)
+}
+
+// cliJSON is CLIJSON with the child environment env (nil inherits).
+func cliJSON(ctx context.Context, binary string, env []string, args ...string) (any, error) {
+	data, err := runCLI(ctx, binary, args, env)
 	if err != nil {
 		return nil, err
 	}
@@ -36,13 +44,42 @@ func CLIJSON(ctx context.Context, binary string, args ...string) (any, error) {
 
 var errInvalidJSON = targetutil.Fail("Codex liefert keine gültige JSON-Antwort.")
 
-// runCLI runs the CLI (no shell) and returns its stdout without a UTF-8
-// byte order mark.
-func runCLI(ctx context.Context, binary string, args []string) ([]byte, error) {
+// codexEnv is the current environment with CODEX_HOME set to home: Codex
+// then reads and writes only there (the reference's isolated_home).
+func codexEnv(home string) []string {
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if name == "CODEX_HOME" || runtime.GOOS == "windows" && strings.EqualFold(name, "CODEX_HOME") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "CODEX_HOME="+home)
+}
+
+// workDir is the CODEX_HOME set in env ("" when env sets none). Codex runs
+// there, as the reference chdirs into its staging home, so no project
+// configuration of the caller's working directory takes part.
+func workDir(env []string) string {
+	dir := ""
+	for _, kv := range env {
+		if value, ok := strings.CutPrefix(kv, "CODEX_HOME="); ok {
+			dir = value
+		}
+	}
+	return dir
+}
+
+// runCLI runs the CLI (no shell) with the child environment env (nil
+// inherits) and returns its stdout without a UTF-8 byte order mark.
+func runCLI(ctx context.Context, binary string, args, env []string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, cliJSONTimeout)
 	defer cancel()
 	var stdout bytes.Buffer
 	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Env = env
+	cmd.Dir = workDir(env)
 	cmd.Stdout = &stdout
 	cmd.WaitDelay = time.Second // a descendant holding the pipe must not outlive the deadline
 	if err := cmd.Run(); err != nil {
@@ -76,18 +113,58 @@ var (
 	errTimeout   = targetutil.Fail("Zeitlimit beim Lesen der Codex-Einstellungen erreicht.")
 )
 
+var errNoResult = targetutil.Fail("Codex-App-Server liefert kein Ergebnis.")
+
 // AppServerRequest starts `codex app-server --stdio`, performs the JSON-RPC
 // handshake and returns the result of one request. env is the full child
-// environment (nil inherits the current one). The process is always reaped.
+// environment (nil inherits the current one); with CODEX_HOME set, Codex
+// runs in that directory. The process is always reaped.
 func AppServerRequest(ctx context.Context, binary, bootstrapCatalog, method string, params any,
 	timeout time.Duration, env []string,
 ) (map[string]any, error) {
+	raw, err := appServerRaw(ctx, binary, bootstrapCatalog, method, params, timeout, env)
+	if err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	if json.Unmarshal(raw, &result) != nil || result == nil {
+		return nil, errNoResult
+	}
+	return result, nil
+}
+
+// appServer is AppServerRequest with the result decoded in key order (so
+// values written back keep Codex's layout); params may hold
+// *jsonobj.Object. A variable so tests can change Codex's answers.
+var appServer = func(ctx context.Context, binary, bootstrapCatalog, method string, params any,
+	timeout time.Duration, env []string,
+) (*jsonobj.Object, error) {
+	encoded, err := jsonobj.Encode(params)
+	if err != nil {
+		return nil, targetutil.Fail("Codex-Anfrage konnte nicht kodiert werden.")
+	}
+	raw, err := appServerRaw(ctx, binary, bootstrapCatalog, method, json.RawMessage(encoded), timeout, env)
+	if err != nil {
+		return nil, err
+	}
+	result, err := jsonobj.DecodeObject(raw)
+	if err != nil {
+		return nil, errNoResult
+	}
+	return result, nil
+}
+
+// appServerRaw returns the undecoded result object of one request.
+func appServerRaw(ctx context.Context, binary, bootstrapCatalog, method string, params any,
+	timeout time.Duration, env []string,
+) (json.RawMessage, error) {
 	override, err := catalogOverride(bootstrapCatalog)
 	if err != nil {
 		return nil, err
 	}
 	cmd := exec.Command(binary, "-c", override, "app-server", "--stdio")
 	cmd.Env = env
+	cmd.Dir = workDir(env)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, targetutil.Fail("Codex-App-Server konnte nicht gestartet werden.")
@@ -144,7 +221,7 @@ func AppServerRequest(ctx context.Context, binary, bootstrapCatalog, method stri
 		}
 		return nil
 	}
-	receive := func(id float64) (map[string]any, error) {
+	receive := func(id float64) (json.RawMessage, error) {
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 		for {
@@ -177,11 +254,14 @@ func AppServerRequest(ctx context.Context, binary, bootstrapCatalog, method stri
 				}
 				return nil, targetutil.Fail(fmt.Sprintf("Codex-App-Server lehnt die Anfrage ab (Code %v).", code))
 			}
-			result, ok := resp["result"].(map[string]any)
-			if !ok {
-				return nil, targetutil.Fail("Codex-App-Server liefert kein Ergebnis.")
+			if _, ok := resp["result"].(map[string]any); !ok {
+				return nil, errNoResult
 			}
-			return result, nil
+			var raw struct{ Result json.RawMessage }
+			if err := json.Unmarshal(bytes.TrimSpace(line), &raw); err != nil {
+				return nil, errNoResult
+			}
+			return raw.Result, nil
 		}
 	}
 

@@ -638,11 +638,11 @@ func writeCatalogFile(t *testing.T, models ...string) string {
 func TestValidateCatalogComparesVisibleSelection(t *testing.T) {
 	p := writeCatalogFile(t, `{"slug": "a", "visibility": "list"}`, `{"slug": "b", "visibility": "hide"}`)
 	t.Setenv("FAKECODEX_MODE", "ok")
-	if err := ValidateCatalog(context.Background(), fakeBinary, p); err != nil {
+	if err := ValidateCatalog(context.Background(), fakeBinary, p, nil); err != nil {
 		t.Fatalf("ok mode: %v", err)
 	}
 	t.Setenv("FAKECODEX_MODE", "reject-catalog")
-	err := ValidateCatalog(context.Background(), fakeBinary, p)
+	err := ValidateCatalog(context.Background(), fakeBinary, p, nil)
 	if err == nil || !strings.Contains(err.Error(), "abweichende Modellauswahl") {
 		t.Fatalf("reject mode: %v", err)
 	}
@@ -657,14 +657,14 @@ func TestValidateCatalogPassesPathAsCatalogOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("FAKECODEX_MODE", "ok")
-	if err := ValidateCatalog(context.Background(), fakeBinary, p); err != nil {
+	if err := ValidateCatalog(context.Background(), fakeBinary, p, nil); err != nil {
 		t.Fatalf("unicode path: %v", err)
 	}
 }
 
 func TestBundledCatalogKeepsKeyOrderAndIntegers(t *testing.T) {
 	t.Setenv("FAKECODEX_MODE", "ok")
-	got, err := BundledCatalog(context.Background(), fakeBinary)
+	got, err := BundledCatalog(context.Background(), fakeBinary, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +693,7 @@ func TestValidationFailureNeverOverwritesCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("FAKECODEX_MODE", "reject-catalog")
-	if _, err := InstallCatalog(context.Background(), catalogFixture(t), path, fakeBinary, expected, false); err == nil {
+	if _, err := InstallCatalog(context.Background(), catalogFixture(t), path, fakeBinary, expected, false, nil); err == nil {
 		t.Fatal("expected validation error")
 	}
 	if now, _ := os.ReadFile(path); !bytes.Equal(now, original) {
@@ -716,7 +716,7 @@ func TestInstallIsBackedUpAndIdempotentAndDryRunDoesNotWrite(t *testing.T) {
 	t.Setenv("FAKECODEX_MODE", "ok")
 	ctx := context.Background()
 
-	if _, err := InstallCatalog(ctx, data, path, fakeBinary, oldSnap, true); err != nil {
+	if _, err := InstallCatalog(ctx, data, path, fakeBinary, oldSnap, true, nil); err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
 	if now, _ := os.ReadFile(path); !bytes.Equal(now, old) {
@@ -726,7 +726,7 @@ func TestInstallIsBackedUpAndIdempotentAndDryRunDoesNotWrite(t *testing.T) {
 		t.Fatalf("dry run created backups: %v", err)
 	}
 
-	res, err := InstallCatalog(ctx, data, path, fakeBinary, oldSnap, false)
+	res, err := InstallCatalog(ctx, data, path, fakeBinary, oldSnap, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -746,7 +746,7 @@ func TestInstallIsBackedUpAndIdempotentAndDryRunDoesNotWrite(t *testing.T) {
 	}
 
 	current, _ := fsx.Read(path)
-	res, err = InstallCatalog(ctx, data, path, fakeBinary, current, false)
+	res, err = InstallCatalog(ctx, data, path, fakeBinary, current, false, nil)
 	if err != nil || res.BackupDir != "" || len(res.Changed) != 0 {
 		t.Fatalf("idempotent run: %+v %v", res, err)
 	}
@@ -755,7 +755,7 @@ func TestInstallIsBackedUpAndIdempotentAndDryRunDoesNotWrite(t *testing.T) {
 		t.Errorf("backups %v", matches)
 	}
 
-	_, err = InstallCatalog(ctx, data, path, fakeBinary, oldSnap, false)
+	_, err = InstallCatalog(ctx, data, path, fakeBinary, oldSnap, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "zwischenzeitlich geändert") {
 		t.Fatalf("stale snapshot: %v", err)
 	}
@@ -764,7 +764,7 @@ func TestInstallIsBackedUpAndIdempotentAndDryRunDoesNotWrite(t *testing.T) {
 func TestInstallCreatesMissingCatalog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "model_catalog-local.json")
 	t.Setenv("FAKECODEX_MODE", "ok")
-	if _, err := InstallCatalog(context.Background(), catalogFixture(t), path, fakeBinary, fsx.Snapshot{Path: path}, false); err != nil {
+	if _, err := InstallCatalog(context.Background(), catalogFixture(t), path, fakeBinary, fsx.Snapshot{Path: path}, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); err != nil {

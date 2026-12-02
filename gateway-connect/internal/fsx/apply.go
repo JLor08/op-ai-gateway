@@ -28,6 +28,10 @@ type ApplyOptions struct {
 	BackupRoot, Prefix, StateName string
 	DryRun                        bool
 	Now                           func() time.Time
+	// BeforeWrite, when set, is called with each target path right before
+	// it is written; an error counts as a failed write of that file. It
+	// lets callers test their write order and rollback.
+	BeforeWrite func(path string) error
 }
 
 // ApplyResult reports what Apply did.
@@ -94,6 +98,12 @@ func Apply(changes []Change, o ApplyOptions) (ApplyResult, error) {
 			beforeWrite(i)
 		}
 		attempted = i + 1
+		if o.BeforeWrite != nil {
+			if failed = o.BeforeWrite(c.Expected.Path); failed != nil {
+				failedIdx = i
+				break
+			}
+		}
 		if failed = write(c); failed != nil {
 			failedIdx = i
 			break

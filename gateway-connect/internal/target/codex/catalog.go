@@ -772,9 +772,10 @@ func orderCatalogModels(merged *models, remote []remoteModel, builtins *models) 
 }
 
 // BundledCatalog returns `codex debug models --bundled`, keeping key order
-// and number literals so entries can be written back unchanged.
-func BundledCatalog(ctx context.Context, binary string) (*jsonobj.Object, error) {
-	data, err := runCLI(ctx, binary, []string{"debug", "models", "--bundled"})
+// and number literals so entries can be written back unchanged. env is the
+// child environment (nil inherits).
+func BundledCatalog(ctx context.Context, binary string, env []string) (*jsonobj.Object, error) {
+	data, err := runCLI(ctx, binary, []string{"debug", "models", "--bundled"}, env)
 	if err != nil {
 		return nil, err
 	}
@@ -820,13 +821,14 @@ func visibleSlugs(v any) (map[string]bool, bool) {
 }
 
 // ValidateCatalog loads the catalog file at path with Codex and checks that
-// Codex offers exactly the models the file lists as visible.
-func ValidateCatalog(ctx context.Context, binary, path string) error {
+// Codex offers exactly the models the file lists as visible. env is the
+// child environment (nil inherits).
+func ValidateCatalog(ctx context.Context, binary, path string, env []string) error {
 	override, err := catalogOverride(path)
 	if err != nil {
 		return err
 	}
-	loaded, err := CLIJSON(ctx, binary, "-c", override, "debug", "models")
+	loaded, err := cliJSON(ctx, binary, env, "-c", override, "debug", "models")
 	if err != nil {
 		return err
 	}
@@ -862,15 +864,16 @@ func mapsEqual(a, b map[string]bool) bool {
 // InstallCatalog validates catalog with Codex in a private temporary
 // directory, then replaces output if it still matches expected. The
 // previous file is backed up under backups/model-catalog-sync-… next to
-// output. An unchanged catalog and a dry run write nothing.
+// output. An unchanged catalog and a dry run write nothing. env is the
+// child environment of the validation (nil inherits).
 func InstallCatalog(ctx context.Context, catalog *jsonobj.Object, output, binary string,
-	expected fsx.Snapshot, dryRun bool,
+	expected fsx.Snapshot, dryRun bool, env []string,
 ) (fsx.ApplyResult, error) {
 	encoded, err := jsonobj.Encode(catalog)
 	if err != nil {
 		return fsx.ApplyResult{}, targetutil.Fail("Der Modellkatalog konnte nicht kodiert werden.")
 	}
-	if err := validateInTemp(ctx, binary, encoded); err != nil {
+	if err := validateInTemp(ctx, binary, encoded, env); err != nil {
 		return fsx.ApplyResult{}, err
 	}
 	current, err := fsx.Read(output)
@@ -890,7 +893,7 @@ func InstallCatalog(ctx context.Context, catalog *jsonobj.Object, output, binary
 }
 
 // validateInTemp validates even when the target does not exist yet.
-func validateInTemp(ctx context.Context, binary string, encoded []byte) error {
+func validateInTemp(ctx context.Context, binary string, encoded []byte, env []string) error {
 	dir, err := os.MkdirTemp("", "codex-catalog-check-")
 	if err != nil {
 		return targetutil.Translate(err, "Keine Berechtigung für ein temporäres Verzeichnis.",
@@ -902,7 +905,7 @@ func validateInTemp(ctx context.Context, binary string, encoded []byte) error {
 		return targetutil.Translate(err, "Keine Berechtigung für ein temporäres Verzeichnis.",
 			"Der Katalog konnte nicht zur Prüfung gespeichert werden.")
 	}
-	return ValidateCatalog(ctx, binary, candidate)
+	return ValidateCatalog(ctx, binary, candidate, env)
 }
 
 func translateCatalogErr(err error) error {

@@ -15,7 +15,7 @@ Plan: docs/superpowers/plans/2026-12-02-gateway-connect.md
 - [x] Task 11: Claude Code CLI on/off (new behaviour)
 - [x] Task 12: Codex binary discovery and app-server transport
 - [x] Task 13: Codex model catalog
-- [ ] Task 14: Codex target (setup, on/off, update)
+- [x] Task 14: Codex target (setup, on/off, update)
 - [ ] Task 15: Cross-compile in the agent-builder
 - [ ] Task 16: Backend download routes
 - [ ] Task 17: Portal section and macOS hints

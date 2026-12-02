@@ -339,3 +339,25 @@ func TestApplyDetectsForeignEditAfterLastWrite(t *testing.T) {
 		t.Fatalf("%q %q", read(t, a), read(t, b))
 	}
 }
+
+func TestApplyBeforeWriteSeesOrderAndItsErrorRollsBack(t *testing.T) {
+	e := newEnv(t)
+	a := e.file(t, "a", "a0")
+	b := e.file(t, "b", "b0")
+	o := e.opts()
+	var seen []string
+	o.BeforeWrite = func(p string) error {
+		seen = append(seen, filepath.Base(p))
+		if p == b {
+			return errors.New("simulated")
+		}
+		return nil
+	}
+	res, err := Apply([]Change{change(t, a, "a1"), change(t, b, "b1")}, o)
+	if err == nil || err.Error() != "simulated" || res.RollbackIncomplete {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if strings.Join(seen, ",") != "a,b" || read(t, a) != "a0" || read(t, b) != "b0" {
+		t.Fatalf("seen %v a %q b %q", seen, read(t, a), read(t, b))
+	}
+}
