@@ -28,16 +28,35 @@ func (e *Error) Error() string { return e.Msg }
 func fail(msg string) error { return &Error{Msg: msg} }
 
 const (
-	msgInvalid     = "Die Gateway-URL ist ungültig."
-	msgCredentials = "Die Gateway-URL darf keine Zugangsdaten, Query oder Fragment enthalten."
-	msgHTTPS       = "HTTPS erforderlich; HTTP ist nur für Loopback-Adressen erlaubt."
-
 	maxDisplayNameLen = 60
 	keptPrefixLen     = 51
 	hashLen           = 8
 )
 
 var nonNameChars = regexp.MustCompile(`[^a-z0-9]+`)
+
+// messages is the per-reference set of user-facing parse failures.
+type messages struct {
+	empty       string
+	invalid     string
+	credentials string
+	https       string
+}
+
+var (
+	claudeMessages = messages{
+		empty:       "Eine gültige Gateway-URL eingeben.",
+		invalid:     "Die Gateway-URL ist ungültig.",
+		credentials: "Die Gateway-URL darf keine Zugangsdaten, Query oder Fragment enthalten.",
+		https:       "HTTPS erforderlich; HTTP ist nur für Loopback-Adressen erlaubt.",
+	}
+	codexMessages = messages{
+		empty:       "Gateway-URL: HTTPS ohne Zugangsdaten, Query oder Fragment verwenden.",
+		invalid:     "Ungültige Gateway-URL.",
+		credentials: "Gateway-URL: HTTPS ohne Zugangsdaten, Query oder Fragment verwenden.",
+		https:       "HTTP ist nur für localhost oder eine Loopback-IP erlaubt.",
+	}
+)
 
 // parts is a syntactically validated gateway URL.
 type parts struct {
@@ -75,32 +94,32 @@ func hasDotSegment(path string) bool {
 
 // parse applies the checks common to both clients: shape, port range,
 // no userinfo/query/fragment, HTTPS unless loopback.
-func parse(value string) (parts, error) {
+func parse(value string, m messages) (parts, error) {
 	if value == "" {
-		return parts{}, fail("Eine gültige Gateway-URL eingeben.")
+		return parts{}, fail(m.empty)
 	}
 	if hasControlOrSpace(value) {
 		return parts{}, fail("Die Gateway-URL darf keine Leer- oder Steuerzeichen enthalten.")
 	}
 	if strings.Contains(value, `\`) {
-		return parts{}, fail(msgInvalid)
+		return parts{}, fail(m.invalid)
 	}
 	u, err := url.Parse(value)
 	if err != nil {
-		return parts{}, fail(msgInvalid)
+		return parts{}, fail(m.invalid)
 	}
 	if port := u.Port(); port != "" {
 		if n, perr := strconv.Atoi(port); perr != nil || n > 65535 {
-			return parts{}, fail(msgInvalid)
+			return parts{}, fail(m.invalid)
 		}
 	}
 	host := u.Hostname()
-	if host == "" || u.User != nil || strings.ContainsAny(value, "?#") {
-		return parts{}, fail(msgCredentials)
-	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && !(scheme == "http" && isLoopback(host)) {
-		return parts{}, fail(msgHTTPS)
+	if (scheme != "https" && scheme != "http") || host == "" || u.User != nil || strings.ContainsAny(value, "?#") {
+		return parts{}, fail(m.credentials)
+	}
+	if scheme == "http" && !isLoopback(host) {
+		return parts{}, fail(m.https)
 	}
 	return parts{scheme: scheme, host: u.Host, path: u.Path, epath: u.EscapedPath()}, nil
 }
@@ -108,12 +127,12 @@ func parse(value string) (parts, error) {
 // ClaudeRoot accepts a gateway root or a known model API suffix and returns
 // the root, retaining any custom path prefix.
 func ClaudeRoot(raw string) (string, error) {
-	p, err := parse(strings.TrimSpace(raw))
+	p, err := parse(strings.TrimSpace(raw), claudeMessages)
 	if err != nil {
 		return "", err
 	}
 	if hasDotSegment(p.path) {
-		return "", fail(msgInvalid)
+		return "", fail(claudeMessages.invalid)
 	}
 	path := strings.TrimRight(p.epath, "/")
 	for _, suffix := range []string{"/anthropic/v1/models", "/anthropic/v1", "/v1/models", "/v1"} {
@@ -132,7 +151,7 @@ func CodexBase(raw string) (string, error) {
 	if hasControlOrSpace(value) || strings.Contains(value, `\`) {
 		return "", fail("Die Gateway-URL enthält ungültige Zeichen.")
 	}
-	p, err := parse(value)
+	p, err := parse(value, codexMessages)
 	if err != nil {
 		return "", err
 	}

@@ -111,3 +111,41 @@ func TestProviderNameIsACompatibleDomainInsteadOfAGenericOrStaleLabel(t *testing
 		}
 	}
 }
+
+func TestErrorMessagesFollowEachReference(t *testing.T) {
+	const (
+		claudeCreds = "Die Gateway-URL darf keine Zugangsdaten, Query oder Fragment enthalten."
+		codexCreds  = "Gateway-URL: HTTPS ohne Zugangsdaten, Query oder Fragment verwenden."
+	)
+	claude := [][2]string{
+		{"", "Eine gültige Gateway-URL eingeben."},
+		{"https://gateway.example/a b", "Die Gateway-URL darf keine Leer- oder Steuerzeichen enthalten."},
+		{"https://gateway.example:bad", "Die Gateway-URL ist ungültig."},
+		{"https://gateway.example:99999", "Die Gateway-URL ist ungültig."},
+		{"https://gateway.example/../x", "Die Gateway-URL ist ungültig."},
+		{"https://user:pw@gateway.example", claudeCreds},
+		{"https://gateway.example?token=x", claudeCreds},
+		{"ftp://gateway.example", claudeCreds},
+		{"http://gateway.example", "HTTPS erforderlich; HTTP ist nur für Loopback-Adressen erlaubt."},
+	}
+	for _, c := range claude {
+		if _, err := ClaudeRoot(c[0]); err == nil || err.Error() != c[1] {
+			t.Errorf("ClaudeRoot(%q) error = %v; want %q", c[0], err, c[1])
+		}
+	}
+	codex := [][2]string{
+		{"", codexCreds},
+		{"https://gateway.example/\npath", "Die Gateway-URL enthält ungültige Zeichen."},
+		{"https://gateway.example:bad", "Ungültige Gateway-URL."},
+		{"https://u:p@gateway.example", codexCreds},
+		{"ftp://gateway.example", codexCreds},
+		{"http://gateway.example", "HTTP ist nur für localhost oder eine Loopback-IP erlaubt."},
+		{"https://gateway.example/other", "Gateway-URL muss die Basisadresse, /v1 oder /v1/models angeben."},
+		{"https://gateway.example/a/../v1", "Gateway-URL enthält einen mehrdeutigen Pfad."},
+	}
+	for _, c := range codex {
+		if _, err := CodexBase(c[0]); err == nil || err.Error() != c[1] {
+			t.Errorf("CodexBase(%q) error = %v; want %q", c[0], err, c[1])
+		}
+	}
+}
