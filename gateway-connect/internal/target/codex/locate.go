@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// Package codex finds the native Codex CLI shipped with the Codex desktop
+// app (or installed standalone) and talks to it: `codex debug models` and
+// the JSON-RPC `codex app-server --stdio`. Port of the reference's
+// update_model_catalog.py; the tool never edits Codex's config.toml itself.
+package codex
+
+import (
+	"context"
+	"encoding/json"
+	"op-ai-gateway-connect/internal/target"
+	"op-ai-gateway-connect/internal/targetutil"
+	"os"
+	"os/exec"
+	"path"
+	"sort"
+	"strings"
+	"time"
+)
+
+const storeTimeout = 10 * time.Second
+
+// Locator finds the Codex CLI. All OS access is injectable so the Windows
+// rules can be tested on any host; nil fields fall back to the real OS.
+type Locator struct {
+	Env target.Env
+	// StoreLookup returns the install directories of this user's registered
+	// Codex/ChatGPT Store packages (Windows only).
+	StoreLookup func(ctx context.Context) ([]string, error)
+	Stat        func(string) (os.FileInfo, error)
+	// ReadDir lists the entry names of a directory.
+	ReadDir func(string) ([]string, error)
+	// LookPath resolves a program name via PATH.
+	LookPath func(string) (string, error)
+}
+
+func (l Locator) stat(p string) (os.FileInfo, error) {
+	if l.Stat != nil {
+		return l.Stat(p)
+	}
+	return os.Stat(p)
+}
+
+func (l Locator) readDir(p string) ([]string, error) {
+	if l.ReadDir != nil {
+		return l.ReadDir(p)
+	}
+	entries, err := os.ReadDir(p)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name()
+	}
+	return names, nil
+}
+
+func (l Locator) lookPath(name string) (string, error) {
+	if l.LookPath != nil {
+		return l.LookPath(name)
+	}
+	return exec.LookPath(name)
+}
+
+func (l Locator) windows() bool { return l.Env.GOOS == "windows" }
+
+// join builds a path for the target OS regardless of the host OS.
+func (l Locator) join(parts ...string) string {
+	if l.windows() {
+		cleaned := make([]string, 0, len(parts))
+		for i, p := range parts {
+			p = strings.ReplaceAll(p, "/", `\`)
+			if i > 0 {
+				p = strings.Trim(p, `\`)
+			} else {
+				p = strings.TrimRight(p, `\`)
+			}
+			cleaned = append(cleaned, p)
+		}
+		return strings.Join(cleaned, `\`)
+	}
+	return path.Join(parts...)
+}
+
+func hasSuffixFold(s, suffix string) bool {
+	return len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix)
+}
+
+// nativePath returns candidate when it is a native, executable CLI file.
+func (l Locator) nativePath(candidate string) (string, bool) {
+	if candidate == "" {
+		return "", false
+	}
+	candidate = targetutil.ExpandUser(l.Env, candidate)
+	if hasSuffixFold(candidate, ".cmd") || hasSuffixFold(candidate, ".bat") {
+		return "", false
+	}
+	if l.windows() && !hasSuffixFold(candidate, ".exe") {
+		return "", false
+	}
+	info, err := l.stat(candidate)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	if !l.windows() && info.Mode().Perm()&0o111 == 0 {
+		return "", false
+	}
+	if l.windows() {
+		return candidate, true
+	}
+	return targetutil.Absolute(l.Env, candidate), true
+}
+
+// Find returns the native Codex CLI. An explicit path (--codex) beats
+// CODEX_CLI_PATH; an invalid explicit choice is an error and never falls
+// back to another installation.
+func (l Locator) Find(ctx context.Context, explicit string) (string, error) {
+	configured, source := explicit, "--codex"
+	if configured == "" {
+		configured, source = targetutil.Getenv(l.Env, "CODEX_CLI_PATH"), "CODEX_CLI_PATH"
+	}
+	if configured != "" {
+		if bin, ok := l.nativePath(configured); ok {
+			return bin, nil
+		}
+		return "", targetutil.Fail(source + " muss auf eine ausführbare Codex-Datei zeigen " +
+			"(Windows: native codex.exe; keine .cmd/.bat-Wrapper).")
+	}
+
+	if l.windows() {
+		for _, c := range l.windowsCandidates(ctx) {
+			if bin, ok := l.nativePath(c); ok {
+				return bin, nil
+			}
+		}
+	}
+	names := []string{"codex"}
+	if l.windows() {
+		names = []string{"codex.exe", "codex"}
+	}
+	var candidates []string
+	for _, n := range names {
+		if p, err := l.lookPath(n); err == nil {
+			candidates = append(candidates, p)
+		}
+	}
+	if l.Env.GOOS == "darwin" {
+		for _, apps := range []string{"/Applications", l.join(l.Env.Home, "Applications")} {
+			candidates = append(candidates,
+				l.join(apps, "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+				l.join(apps, "Codex.app/Contents/Resources/codex"))
+		}
+	}
+	for _, c := range candidates {
+		if bin, ok := l.nativePath(c); ok {
+			return bin, nil
+		}
+	}
+	return "", targetutil.Fail("Codex-Programmdatei nicht gefunden. Desktop-App installieren und einmal starten. " +
+		"Bei einem eigenen Installationspfad --codex oder CODEX_CLI_PATH " +
+		"auf die ausführbare Datei setzen (Windows: codex.exe, keine .cmd/.bat-Wrapper).")
+}
+
+// windowsCandidates lists the native-core locations in search order, never
+// the desktop GUI executable or unfinished (dot-prefixed) extractions.
+func (l Locator) windowsCandidates(ctx context.Context) []string {
+	var out []string
+	local := targetutil.Getenv(l.Env, "LOCALAPPDATA")
+	if local != "" {
+		cache := l.join(local, `OpenAI\Codex\bin`)
+		type versioned struct {
+			path string
+			mod  time.Time
+		}
+		var versions []versioned
+		names, _ := l.readDir(cache)
+		for _, n := range names {
+			if strings.HasPrefix(n, ".") {
+				continue
+			}
+			p := l.join(cache, n, "codex.exe")
+			if info, err := l.stat(p); err == nil { // an update may remove an old extraction
+				versions = append(versions, versioned{p, info.ModTime()})
+			}
+		}
+		sort.SliceStable(versions, func(i, j int) bool { return versions[i].mod.After(versions[j].mod) })
+		for _, v := range versions {
+			out = append(out, v.path)
+		}
+		out = append(out, l.join(cache, "codex.exe"))
+	}
+
+	var roots []string
+	if local != "" {
+		for _, f := range []string{
+			`Programs\Codex`, `Programs\OpenAI\Codex`, `Codex`,
+			`Programs\ChatGPT`, `Programs\OpenAI\ChatGPT`,
+		} {
+			roots = append(roots, l.join(local, f))
+		}
+	}
+	for _, key := range []string{"ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"} {
+		if v := targetutil.Getenv(l.Env, key); v != "" {
+			for _, f := range []string{`Codex`, `OpenAI\Codex`, `ChatGPT`, `OpenAI\ChatGPT`} {
+				roots = append(roots, l.join(v, f))
+			}
+		}
+	}
+	for _, root := range roots {
+		for _, rel := range []string{
+			`resources\codex.exe`, `resources\bin\codex.exe`,
+			`app\resources\codex.exe`, `app\resources\bin\codex.exe`, `bin\codex.exe`,
+		} {
+			out = append(out, l.join(root, rel))
+		}
+	}
+
+	lookup := l.StoreLookup
+	if lookup == nil {
+		lookup = DefaultStoreLookup
+	}
+	sctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	if locations, err := lookup(sctx); err == nil {
+		for _, root := range locations {
+			if !isWindowsAbs(root) {
+				continue
+			}
+			for _, rel := range []string{
+				`app\resources\codex.exe`, `app\resources\bin\codex.exe`,
+				`resources\codex.exe`, `resources\bin\codex.exe`,
+			} {
+				out = append(out, l.join(root, rel))
+			}
+		}
+	}
+	return out
+}
+
+// isWindowsAbs reports whether p is a drive-letter or UNC path.
+func isWindowsAbs(p string) bool {
+	if len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') &&
+		(p[0] >= 'A' && p[0] <= 'Z' || p[0] >= 'a' && p[0] <= 'z') {
+		return true
+	}
+	return strings.HasPrefix(p, `\\`)
+}
+
+const storeScript = "$ErrorActionPreference = 'Stop'; " +
+	"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); " +
+	"$locations = @(Get-AppxPackage | Where-Object { " +
+	"$_.Name -like 'OpenAI.Codex*' -or $_.Name -like 'OpenAI.ChatGPT*' " +
+	"} | Sort-Object Version -Descending | ForEach-Object { $_.InstallLocation }); " +
+	"ConvertTo-Json -InputObject $locations -Compress"
+
+// DefaultStoreLookup asks Windows PowerShell for this user's registered
+// Codex/ChatGPT Store packages, including installs on other drives.
+func DefaultStoreLookup(ctx context.Context) ([]string, error) {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		return nil, nil
+	}
+	ps := root + `\System32\WindowsPowerShell\v1.0\powershell.exe`
+	if info, err := os.Stat(ps); err != nil || !info.Mode().IsRegular() {
+		return nil, nil
+	}
+	cmd := exec.CommandContext(ctx, ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", storeScript)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	return parseStoreLocations(out), nil
+}
+
+// parseStoreLocations extracts absolute install directories from the
+// PowerShell JSON array; anything else yields nothing.
+func parseStoreLocations(out []byte) []string {
+	text := strings.TrimPrefix(strings.TrimSpace(string(out)), "\ufeff")
+	var items []any
+	if json.Unmarshal([]byte(text), &items) != nil {
+		return nil
+	}
+	var res []string
+	for _, it := range items {
+		if s, ok := it.(string); ok && isWindowsAbs(s) {
+			res = append(res, s)
+		}
+	}
+	return res
+}
