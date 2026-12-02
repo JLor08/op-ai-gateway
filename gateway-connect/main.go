@@ -9,6 +9,7 @@ import (
 	"op-ai-gateway-connect/internal/cli"
 	"op-ai-gateway-connect/internal/prompt"
 	"op-ai-gateway-connect/internal/target"
+	"op-ai-gateway-connect/internal/target/claudedesktop"
 	"os"
 	"os/signal"
 	"runtime"
@@ -33,7 +34,7 @@ func run(args []string) int {
 	exe, _ := os.Executable()
 	cwd, _ := os.Getwd()
 	return cli.Run(ctx, args, cli.Deps{
-		Targets: []target.Target{},
+		Targets: []target.Target{claudedesktop.New()},
 		Prompt:  prompt.NewStdio(),
 		Env: target.Env{
 			Home:   home,
