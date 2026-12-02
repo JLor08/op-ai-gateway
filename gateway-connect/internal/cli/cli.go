@@ -55,6 +55,16 @@ func (g globals) options(extra map[string]string) target.Options {
 	return target.Options{DryRun: g.dryRun, Timeout: g.timeout, Extra: extra}
 }
 
+// userError is a German, user-facing message (capitalised, so not errors.New).
+type userError string
+
+func (e userError) Error() string { return string(e) }
+
+var (
+	errBadFlags      error = userError("Ungültige Option oder ungültiger Wert.")
+	errUnexpectedArg error = userError("Unerwartetes Argument.")
+)
+
 // Run executes one invocation and returns the process exit code: 0 ok,
 // 1 error, 2 usage, 130 aborted.
 func Run(ctx context.Context, args []string, d Deps) int {
@@ -78,6 +88,14 @@ func Run(ctx context.Context, args []string, d Deps) int {
 		return runStatus(ctx, args[1:], d)
 	}
 	return runTarget(ctx, args, d)
+}
+
+func targetIDs(ts []target.Target) string {
+	ids := make([]string, len(ts))
+	for i, t := range ts {
+		ids[i] = t.ID()
+	}
+	return "Verfügbar: " + strings.Join(ids, ", ") + "."
 }
 
 func findTarget(ts []target.Target, id string) target.Target {
@@ -136,10 +154,12 @@ func parseFlags(args []string, specs []target.FlagSpec) (globals, map[string]str
 		}
 	}
 	if err := fs.Parse(args); err != nil {
-		return g, nil, err
+		// flag's messages quote values; keep argv out of the output.
+		return g, nil, errBadFlags
 	}
 	if fs.NArg() > 0 {
-		return g, nil, fmt.Errorf("unerwartetes Argument: %s", fs.Arg(0))
+		// Never echo argv values: a positional argument could be a token.
+		return g, nil, errUnexpectedArg
 	}
 	if *secs <= 0 {
 		return g, nil, errors.New("--timeout muss größer als 0 sein")
@@ -180,9 +200,9 @@ func statusLine(ctx context.Context, d Deps, t target.Target, o target.Options) 
 	if st.Active {
 		act = "aktiv"
 	}
-	line := fmt.Sprintf("%s: %s, %s", t.Title(), conf, act)
+	line := fmt.Sprintf("%s — %s, %s", t.Title(), conf, act)
 	if st.Detail != "" {
-		line += " (" + st.Detail + ")"
+		line += ", " + st.Detail
 	}
 	return line
 }
@@ -190,7 +210,7 @@ func statusLine(ctx context.Context, d Deps, t target.Target, o target.Options) 
 func runTarget(ctx context.Context, args []string, d Deps) int {
 	t := findTarget(d.Targets, args[0])
 	if t == nil {
-		return usageError(d, "Unbekannte Anwendung: "+args[0])
+		return usageError(d, "Unbekannte Anwendung. "+targetIDs(d.Targets))
 	}
 	if len(args) < 2 {
 		return usageError(d, "Aktion fehlt.")
@@ -199,7 +219,7 @@ func runTarget(ctx context.Context, args []string, d Deps) int {
 	switch action {
 	case target.ActionSetup, target.ActionOn, target.ActionOff, target.ActionUpdate:
 	default:
-		return usageError(d, "Unbekannte Aktion: "+args[1])
+		return usageError(d, "Unbekannte Aktion. Erlaubt: setup, on, off, update.")
 	}
 	if !t.Supports(action) {
 		return usageError(d, fmt.Sprintf("%s unterstützt die Aktion %s nicht.", t.Title(), action))

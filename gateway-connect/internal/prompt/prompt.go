@@ -95,14 +95,16 @@ func activate(restore func() error) func() {
 
 // RestoreActive restores the terminal if a Token prompt currently holds raw
 // mode. It is safe to call from a signal handler goroutine and idempotent with
-// Token's own deferred restore.
-func RestoreActive() {
+// Token's own deferred restore. It reports whether a prompt was active.
+func RestoreActive() bool {
 	activeMu.Lock()
 	fn := activeRestore
 	activeMu.Unlock()
-	if fn != nil {
-		fn()
+	if fn == nil {
+		return false
 	}
+	fn()
+	return true
 }
 
 // Line prompts for one trimmed line; end of input aborts.

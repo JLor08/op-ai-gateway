@@ -23,15 +23,11 @@ func main() {
 func run(args []string) int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	sigs := make(chan os.Signal, 1)
+	sigs := make(chan os.Signal, 2)
 	signal.Notify(sigs, shutdownSignals()...)
-	go func() {
-		<-sigs
-		// Raw mode would otherwise survive the exit and leave echo off.
-		prompt.RestoreActive()
-		cancel()
-		os.Exit(130)
-	}()
+	done := make(chan struct{})
+	defer close(done)
+	go watchShutdown(sigs, done, prompt.RestoreActive, cancel, os.Exit, shutdownGrace)
 
 	home, _ := os.UserHomeDir()
 	exe, _ := os.Executable()

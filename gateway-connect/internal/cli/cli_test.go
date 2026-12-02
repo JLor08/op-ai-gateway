@@ -90,6 +90,11 @@ func TestRunStatusListsEveryTarget(t *testing.T) {
 			t.Fatalf("missing %q in %q", want, out)
 		}
 	}
+	for _, want := range []string{"Claude Code — eingerichtet, aktiv, Modell X\n", "Codex — nicht eingerichtet, inaktiv\n"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing exact line %q in %q", want, out)
+		}
+	}
 	if n := strings.Count(strings.TrimSpace(out), "\n") + 1; n != 2 {
 		t.Fatalf("want 2 lines, got %d: %q", n, out)
 	}
@@ -377,5 +382,25 @@ func TestMenuEOFAtPauseEndsWithoutError(t *testing.T) {
 	r := newRig(t, "1\n3\n", f)
 	if code := Run(context.Background(), nil, r.deps); code != 0 {
 		t.Fatalf("code %d", code)
+	}
+}
+
+func TestRunNeverEchoesPositionalArguments(t *testing.T) {
+	f := newFake()
+	r := newRig(t, "", f)
+	cases := [][]string{
+		{secret, "setup"},
+		{"claude-code", secret},
+		{"claude-code", "setup", secret},
+		{"status", secret},
+		{"claude-code", "setup", "--timeout", secret},
+	}
+	for _, args := range cases {
+		if code := Run(context.Background(), args, r.deps); code != 2 {
+			t.Fatalf("%v: code %d", args, code)
+		}
+	}
+	if all := r.out.String() + r.errw.String(); strings.Contains(all, secret) {
+		t.Fatalf("argv echoed: %q", all)
 	}
 }
