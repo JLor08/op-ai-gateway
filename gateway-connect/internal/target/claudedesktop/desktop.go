@@ -94,11 +94,13 @@ func translate(err error, permission, generic string) error {
 	return &wrappedError{generic, err}
 }
 
-func libraryDir(env target.Env, o target.Options, hint string) (string, error) {
-	if dir := o.Extra["config-library"]; dir != "" {
+// libraryDir returns the explicit library dir (--config-library) or this
+// user's default one; hint names the options to give when neither exists.
+func libraryDir(env target.Env, dir, hint string) (string, error) {
+	if dir != "" {
 		return absolute(env, dir), nil
 	}
-	dir := DefaultConfigLibrary(env)
+	dir = DefaultConfigLibrary(env)
 	if dir == "" {
 		return "", fail("Desktop-Bibliothek nicht automatisch erkannt; " + hint + " angeben.")
 	}
@@ -225,7 +227,7 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	if o.Extra["desktop-config"] != "" {
 		return target.Result{}, fail(msgDesktopConfigScope)
 	}
-	dir, err := libraryDir(env, o, "--config-library")
+	dir, err := libraryDir(env, o.Extra["config-library"], "--config-library")
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -338,7 +340,7 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 	if o.Extra["desktop-config"] != "" {
 		return target.Result{}, fail(msgDesktopConfigScope)
 	}
-	dir, err := libraryDir(env, o, "--config-library")
+	dir, err := libraryDir(env, o.Extra["config-library"], "--config-library")
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -393,14 +395,14 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 	return res, nil
 }
 
-// selectedConfig returns the profile to update: the explicit
-// --desktop-config, or the library's applied profile together with the
-// metadata snapshot it was selected from.
-func selectedConfig(env target.Env, o target.Options) (string, *fsx.Snapshot, error) {
-	if explicit := o.Extra["desktop-config"]; explicit != "" {
+// selectedConfig returns the profile to use: the explicit profile file
+// (--desktop-config), or the applied profile of the library (--config-library
+// or the default) together with the metadata snapshot it was selected from.
+func selectedConfig(env target.Env, explicit, library string) (string, *fsx.Snapshot, error) {
+	if explicit != "" {
 		return absolute(env, explicit), nil, nil
 	}
-	dir, err := libraryDir(env, o, "--desktop-config oder --config-library")
+	dir, err := libraryDir(env, library, "--desktop-config oder --config-library")
 	if err != nil {
 		return "", nil, err
 	}
@@ -467,7 +469,7 @@ func update(ctx context.Context, env target.Env, o target.Options) (target.Resul
 	if o.Extra["auth-scheme"] != "" {
 		return target.Result{}, fail(msgAuthSchemeScope)
 	}
-	configPath, selection, err := selectedConfig(env, o)
+	configPath, selection, err := selectedConfig(env, o.Extra["desktop-config"], o.Extra["config-library"])
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -563,7 +565,7 @@ func anyGenerated(rows []gatewayapi.Row) bool {
 // profile is stored and third-party mode is selected. It never fails.
 func (desktop) Status(_ context.Context, env target.Env, o target.Options) target.Status {
 	var st target.Status
-	dir, err := libraryDir(env, o, "--config-library")
+	dir, err := libraryDir(env, o.Extra["config-library"], "--config-library")
 	if err != nil {
 		return st
 	}
