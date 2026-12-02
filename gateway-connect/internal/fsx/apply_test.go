@@ -277,3 +277,65 @@ func mustRead(t *testing.T, p string) Snapshot {
 	}
 	return s
 }
+
+func TestApplyRollsBackWriteThatFailsAfterRename(t *testing.T) {
+	e := newEnv(t)
+	a := e.file(t, "a", "a0")
+	b := e.file(t, "b", "b0")
+	afterRename = func(p string) error {
+		if p == b {
+			afterRename = nil // fail only once; rollback rewrites b
+			return errors.New("injected")
+		}
+		return nil
+	}
+	t.Cleanup(func() { afterRename = nil })
+	res, err := Apply([]Change{change(t, a, "a1"), change(t, b, "b1")}, e.opts())
+	if err == nil || res.RollbackIncomplete {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if read(t, a) != "a0" || read(t, b) != "b0" {
+		t.Fatalf("not restored: %q %q", read(t, a), read(t, b))
+	}
+}
+
+func TestApplyForeignEditToPendingTargetAbortsAndIsKept(t *testing.T) {
+	e := newEnv(t)
+	a := e.file(t, "a", "a0")
+	b := e.file(t, "b", "b0")
+	c := e.file(t, "c", "c0")
+	beforeWrite = func(i int) {
+		if i == 0 {
+			// runs before the first write; the check before write 1 sees it
+			_ = os.WriteFile(b, []byte("foreign"), 0o600)
+		}
+	}
+	t.Cleanup(func() { beforeWrite = nil })
+	res, err := Apply([]Change{change(t, a, "a1"), change(t, b, "b1"), change(t, c, "c1")}, e.opts())
+	if !errors.Is(err, ErrConcurrentEdit) || res.RollbackIncomplete {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if read(t, a) != "a0" || read(t, b) != "foreign" || read(t, c) != "c0" {
+		t.Fatalf("%q %q %q", read(t, a), read(t, b), read(t, c))
+	}
+}
+
+func TestApplyDetectsForeignEditAfterLastWrite(t *testing.T) {
+	e := newEnv(t)
+	a := e.file(t, "a", "a0")
+	b := e.file(t, "b", "b0")
+	afterRename = func(p string) error {
+		if p == b {
+			_ = os.WriteFile(a, []byte("foreign"), 0o600)
+		}
+		return nil
+	}
+	t.Cleanup(func() { afterRename = nil })
+	res, err := Apply([]Change{change(t, a, "a1"), change(t, b, "b1")}, e.opts())
+	if err == nil || !res.RollbackIncomplete {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if read(t, a) != "foreign" || read(t, b) != "b0" {
+		t.Fatalf("%q %q", read(t, a), read(t, b))
+	}
+}

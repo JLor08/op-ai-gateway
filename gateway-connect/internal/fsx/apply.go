@@ -83,28 +83,64 @@ func Apply(changes []Change, o ApplyOptions) (ApplyResult, error) {
 		return ApplyResult{}, err
 	}
 	res.BackupDir = backup
-	written := 0
+	var failed error
+	failedIdx := -1 // index whose write itself returned an error
+	attempted := 0  // changes whose write was started (the last may have failed)
 	for i, c := range todo {
+		if failed = verify(todo, i); failed != nil {
+			break
+		}
 		if beforeWrite != nil {
 			beforeWrite(i)
 		}
-		if err = write(c); err != nil {
+		attempted = i + 1
+		if failed = write(c); failed != nil {
+			failedIdx = i
 			break
 		}
-		written++
 	}
-	if err == nil {
+	if failed == nil {
+		if failed = verify(todo, len(todo)); failed != nil {
+			attempted = len(todo)
+		}
+	}
+	if failed == nil {
 		return res, nil
 	}
-	for i := written - 1; i >= 0; i-- {
-		if rollbackOne(todo[i]) != nil {
+	for i := attempted - 1; i >= 0; i-- {
+		if rollbackOne(todo[i], i == failedIdx) != nil {
 			res.RollbackIncomplete = true
 		}
 	}
 	if res.RollbackIncomplete {
-		return res, &Error{Msg: "Installation abgebrochen (" + err.Error() + "); Wiederherstellung aus Sicherung nötig: " + backup}
+		return res, &Error{Msg: "Installation abgebrochen (" + failed.Error() + "); Wiederherstellung aus Sicherung nötig: " + backup}
 	}
-	return res, err
+	return res, failed
+}
+
+// verify checks that the first written changes still hold exactly what this
+// run wrote and that all remaining ones still match their expected snapshot.
+func verify(todo []Change, written int) error {
+	for i, c := range todo {
+		if i >= written {
+			if err := c.Expected.Check(); err != nil {
+				return err
+			}
+			continue
+		}
+		now, err := Read(c.Expected.Path)
+		if err != nil {
+			return err
+		}
+		if c.Remove {
+			if now.Exists {
+				return ErrConcurrentEdit
+			}
+		} else if !now.Exists || !bytes.Equal(now.Data, c.Data) {
+			return ErrConcurrentEdit
+		}
+	}
+	return nil
 }
 
 func write(c Change) error {
@@ -114,11 +150,18 @@ func write(c Change) error {
 	return WritePrivate(c.Expected.Path, c.Data)
 }
 
-// rollbackOne undoes c only if the file still holds exactly what Apply wrote.
-func rollbackOne(c Change) error {
+// rollbackOne undoes c only if the file still holds exactly what Apply wrote
+// (or already matches the original).
+func rollbackOne(c Change, writeFailed bool) error {
 	now, err := Read(c.Expected.Path)
 	if err != nil {
+		if writeFailed {
+			return nil // unreadable (e.g. a directory): our write never landed
+		}
 		return err
+	}
+	if now.Exists == c.Expected.Exists && bytes.Equal(now.Data, c.Expected.Data) {
+		return nil // the write never took effect
 	}
 	if c.Remove {
 		if now.Exists {

@@ -9,7 +9,6 @@ package fsx
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -49,6 +48,9 @@ func (s Snapshot) Check() error {
 	return nil
 }
 
+// afterRename is a test hook simulating a failure right after the rename.
+var afterRename func(path string) error
+
 // WritePrivate atomically replaces path with data, mode 0600 (owner-only ACL
 // on Windows). Missing parent directories are created private.
 func WritePrivate(path string, data []byte) (err error) {
@@ -82,8 +84,11 @@ func WritePrivate(path string, data []byte) (err error) {
 	if err = os.Rename(name, path); err != nil {
 		return err
 	}
-	if err = SecurePath(path, false); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+	// The temp file was secured before it received data and keeps its
+	// protection across the rename, so nothing can fail after this point
+	// except the test hook.
+	if afterRename != nil {
+		return afterRename(path)
 	}
 	return nil
 }
