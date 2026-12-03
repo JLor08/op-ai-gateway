@@ -62,8 +62,9 @@ $s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.Netw
 `gateway-connect` (Windows: `gateway-connect.exe`).
 
 Beide Dateien müssen im **selben Ordner** liegen. Die Adresse in der Datei
-ist die, unter der das Portal erreichbar ist; sie enthält weder Token noch
-Benutzerangaben.
+ist die konfigurierte öffentliche Adresse des Gateways (ohne den Pfad
+`/portal`), sonst die, unter der das Portal aufgerufen wurde; sie enthält
+weder Token noch Benutzerangaben.
 
 ### macOS: Gatekeeper
 

@@ -20,4 +20,7 @@ Plan: docs/superpowers/plans/2026-12-02-gateway-connect.md
 - [x] Task 16: Backend download routes
 - [x] Task 17: Portal section and macOS hints
 - [x] Task 18a: Documentation, user guide, manual end-to-end check against a loopback stub
+- [x] Final whole-branch review fix wave (findings 1–13 in
+  `.superpowers/sdd/2026-12-02-gateway-connect/final-findings.md`; report
+  `final-fix-report.md`)
 - [ ] Task 18b: Full verification, then removal of docs/superpowers and this file
