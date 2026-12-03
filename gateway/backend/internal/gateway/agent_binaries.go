@@ -363,10 +363,14 @@ func (s *Server) resolveAgentConfigMaterial(ctx context.Context, fallbackOrigin 
 
 // requestOrigin reconstructs the scheme://host the client used. The bundled nginx sets
 // `Host $host` (the real public host) + `X-Forwarded-Proto $scheme`; the mesh listener
-// is reached directly (plain http). Falls back to r.TLS when no forwarded proto.
+// is reached directly (plain http). A chain of proxies sends X-Forwarded-Proto as a
+// comma-separated list whose first entry is the client-facing scheme: that entry,
+// trimmed and lowercased, is used when it is http or https. Without a forwarded proto,
+// or with any other value, r.TLS decides.
 func requestOrigin(r *http.Request) string {
-	scheme := r.Header.Get("X-Forwarded-Proto")
-	if scheme == "" {
+	first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	scheme := strings.ToLower(strings.TrimSpace(first))
+	if scheme != "http" && scheme != "https" {
 		if r.TLS != nil {
 			scheme = "https"
 		} else {

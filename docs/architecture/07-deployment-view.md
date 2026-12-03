@@ -219,9 +219,18 @@ host), is not the shipped default `http://localhost:8080` (with or without a
 path, so `http://localhost:8080/portal` counts as unset too), and — for a
 loopback host — the request itself comes from a loopback origin (a remote
 client cannot use `localhost`). Otherwise the origin the caller used to reach
-the portal is used, under the same rules and without a path; if neither
-qualifies the endpoint answers `409 connect.gateway_url_unavailable` and the
-portal shows a notice instead of the config button. The mesh URL is never put
+the portal is used whenever it carries no path and is HTTPS (or HTTP on a
+loopback host). The default-value exclusion applies to `PublicURL` only: a
+user who opens the default deployment's portal on the gateway host
+(`http://localhost:8080/portal`) reaches the gateway under exactly that origin
+and gets it in the file. If neither qualifies the endpoint answers
+`409 connect.gateway_url_unavailable` and the portal shows a notice instead of
+the config button. The request origin is the `Host` header with the scheme from
+the first comma-separated entry of `X-Forwarded-Proto` (chained proxies send a
+list such as `https, http`), trimmed and lowercased, when that entry is `http`
+or `https`; any other value, or none, falls back to whether the request arrived
+over TLS. The server-agent config download (`server-agent.json`) derives its
+fallback `gateway_url` with the same function. The mesh URL is never put
 into the file. The config, list and manifest responses carry
 `Cache-Control: no-store`; a connect manifest that exists but does not parse is
 logged as a warning and listed as no binaries.

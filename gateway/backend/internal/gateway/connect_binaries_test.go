@@ -382,3 +382,47 @@ func TestConnectRoutesIgnoreNetbirdAgentDownloadOnly(t *testing.T) {
 		}
 	}
 }
+
+// TestConnectGatewayURLUsesDefaultOriginOnTheGatewayHost: the default
+// http://localhost:8080 is skipped only as an (unconfigured) PublicURL. A user
+// who opens the default deployment's portal on the gateway host reaches the
+// gateway exactly under that origin, so it is a usable request origin.
+func TestConnectGatewayURLUsesDefaultOriginOnTheGatewayHost(t *testing.T) {
+	for _, pub := range []string{"", defaultPublicURL, "http://localhost:8080/portal"} {
+		got, ok := connectGatewayURL(pub, "http://localhost:8080")
+		if !ok || got != "http://localhost:8080" {
+			t.Errorf("public %q: got %q ok=%v, want http://localhost:8080", pub, got, ok)
+		}
+	}
+}
+
+func TestPortalConnectConfigServesDefaultOriginOnTheGatewayHost(t *testing.T) {
+	srv := newAgentBinTestServer(t, t.TempDir())
+	srv.PublicURL = defaultPublicURL
+	req := httptest.NewRequest(http.MethodGet, "/api/portal/connect-binaries/config", nil)
+	req.Host = "localhost:8080"
+	req.Header.Set("Authorization", "Bearer dev-secret")
+	rec := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != string(buildConnectConfigJSON("http://localhost:8080")) {
+		t.Errorf("body = %s", rec.Body.String())
+	}
+}
+
+// TestConnectConfigUsesFirstForwardedProto: a chain of proxies sends
+// X-Forwarded-Proto as a list; the first entry is the client-facing scheme.
+func TestConnectConfigUsesFirstForwardedProto(t *testing.T) {
+	srv := newAgentBinTestServer(t, t.TempDir())
+	srv.PublicURL = defaultPublicURL
+	rec := connectGet(t, srv, "/api/connect/v1/download/config",
+		map[string]string{"Authorization": "Bearer dev-secret", "X-Forwarded-Proto": "https, http"}) // host example.com
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != string(buildConnectConfigJSON("https://example.com")) {
+		t.Errorf("body = %s", rec.Body.String())
+	}
+}

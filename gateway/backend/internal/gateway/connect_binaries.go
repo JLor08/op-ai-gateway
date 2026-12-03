@@ -26,8 +26,9 @@ const (
 	msgConnectGatewayURLMissing    = "no HTTPS gateway URL configured (set OP_AI_GATEWAY_PUBLIC_URL)"
 
 	// defaultPublicURL is the unconfigured PublicURL default (internal/config
-	// Load: OP_AI_GATEWAY_PUBLIC_URL); it carries no information about how
-	// clients reach the gateway, so it is never put into gateway-connect.json.
+	// Load: OP_AI_GATEWAY_PUBLIC_URL); as a PublicURL it carries no information
+	// about how clients reach the gateway, so it is never taken from there (a
+	// request that really arrives under this origin may still use it).
 	// TestDefaultPublicURLMatchesConfigDefault pins it to the config default.
 	defaultPublicURL = "http://localhost:8080"
 )
@@ -81,11 +82,12 @@ func loadConnectManifest(dir string) (connectManifest, error) {
 // origin (scheme://host[:port]) of publicURL, else the request origin. publicURL
 // is reduced to its origin because the documented deployments set it to the
 // portal URL (…/portal); gateway-connect adds its own API paths. A candidate is
-// skipped when it is the unconfigured default (also with a path), carries
-// userinfo/query/fragment, is not https (http only for a loopback host), or —
-// for publicURL only — names a loopback host while the request does not come
-// from one: such a URL is useless on the client's machine. The request origin
-// itself must carry no path.
+// skipped when it carries userinfo/query/fragment or is not https (http only for
+// a loopback host). publicURL alone is also skipped when it is the unconfigured
+// default (also with a path) or names a loopback host while the request does not
+// come from one: such a URL is useless on the client's machine. The request
+// origin must carry no path; it may be the default origin itself, which is how a
+// user on the gateway host reaches the default deployment.
 func connectGatewayURL(publicURL, origin string) (string, bool) {
 	if root, ok := gatewayRoot(publicURL, true); ok && root != defaultPublicURL {
 		u, _ := url.Parse(root)
@@ -93,7 +95,7 @@ func connectGatewayURL(publicURL, origin string) (string, bool) {
 			return root, true
 		}
 	}
-	if root, ok := gatewayRoot(origin, false); ok && root != defaultPublicURL {
+	if root, ok := gatewayRoot(origin, false); ok {
 		return root, true
 	}
 	return "", false
