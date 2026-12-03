@@ -36,6 +36,9 @@ const (
 	msgDesktopConfigScope = "--desktop-config ist nur bei update möglich."
 	msgAuthSchemeScope    = "--auth-scheme ist nur bei der Einrichtung möglich, nicht mit on, off oder update."
 
+	// configLibraryOption names --config-library in hints.
+	configLibraryOption = "--" + target.FlagConfigLibrary
+
 	msgSetupPermission  = "Dateizugriff verweigert. Claude schließen und Dateiberechtigungen prüfen."
 	msgUpdatePermission = "Dateizugriff verweigert. Berechtigungen prüfen und Claude schließen, falls eine Datei gesperrt ist."
 )
@@ -56,11 +59,11 @@ func (desktop) Supports(target.Action) bool { return true }
 
 func (desktop) Flags() []target.FlagSpec {
 	return []target.FlagSpec{
-		{Name: "config-library", Usage: "Claude-Profilbibliothek (Standard: aktuelles Benutzerkonto)"},
-		{Name: "desktop-config", Usage: "Nur update: explizite Desktop-Profildatei statt aktivem Profil"},
+		{Name: target.FlagConfigLibrary, Usage: "Claude-Profilbibliothek (Standard: aktuelles Benutzerkonto)"},
+		{Name: target.FlagDesktopConfig, Usage: "Nur update: explizite Desktop-Profildatei statt aktivem Profil"},
 		{Name: "manifest", Usage: "Credential-freies Alias-Manifest (Standard: ~/.claude/desktop-gateway-models.json)"},
 		{Name: "backup-dir", Usage: "Verzeichnis für private Sicherungen (Standard: ~/.claude/backups)"},
-		{Name: "auth-scheme", Usage: "Nur setup: Gateway-Authentifizierung bearer oder x-api-key (Standard: bearer)"},
+		{Name: target.FlagAuthScheme, Usage: "Nur setup: Gateway-Authentifizierung bearer oder x-api-key (Standard: bearer)"},
 	}
 }
 
@@ -143,32 +146,35 @@ func existingModels(config *jsonobj.Object) ([]claudecat.Model, map[string]*json
 func modelList(models []claudecat.Model, previous map[string]*jsonobj.Object) []any {
 	out := make([]any, len(models))
 	for i, m := range models {
-		var order []string
-		name, _ := m["name"].(string)
-		if old, ok := previous[name]; ok {
-			order = old.Keys()
-		} else {
-			order = []string{"name"}
-		}
-		entry := &jsonobj.Object{}
-		for _, k := range order {
-			if v, ok := m[k]; ok {
-				entry.Set(k, v)
-			}
-		}
-		rest := make([]string, 0, len(m))
-		for k := range m {
-			if _, done := entry.Get(k); !done {
-				rest = append(rest, k)
-			}
-		}
-		slices.Sort(rest)
-		for _, k := range rest {
-			entry.Set(k, m[k])
-		}
-		out[i] = entry
+		out[i] = orderedEntry(m, previous)
 	}
 	return out
+}
+
+// orderedEntry is modelList for one model.
+func orderedEntry(m claudecat.Model, previous map[string]*jsonobj.Object) *jsonobj.Object {
+	order := []string{"name"}
+	name, _ := m["name"].(string)
+	if old, ok := previous[name]; ok {
+		order = old.Keys()
+	}
+	entry := &jsonobj.Object{}
+	for _, k := range order {
+		if v, ok := m[k]; ok {
+			entry.Set(k, v)
+		}
+	}
+	rest := make([]string, 0, len(m))
+	for k := range m {
+		if _, done := entry.Get(k); !done {
+			rest = append(rest, k)
+		}
+	}
+	slices.Sort(rest)
+	for _, k := range rest {
+		entry.Set(k, m[k])
+	}
+	return entry
 }
 
 func validateToken(token string) error {
@@ -205,55 +211,20 @@ func (desktop) Setup(ctx context.Context, env target.Env, c target.Connection, o
 }
 
 func setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
-	if o.Extra["desktop-config"] != "" {
+	if o.Extra[target.FlagDesktopConfig] != "" {
 		return target.Result{}, targetutil.Fail(msgDesktopConfigScope)
 	}
-	dir, err := libraryDir(env, o.Extra["config-library"], "--config-library")
+	files, err := readSetupFiles(env, o)
 	if err != nil {
 		return target.Result{}, err
 	}
-	lib, err := readLibrary(dir, true)
-	if err != nil {
-		return target.Result{}, err
-	}
-	appPath := filepath.Join(filepath.Dir(dir), appConfigName)
-	manifest := manifestPath(env, o)
-	_, appSeen := lib.expected.find(appPath)
-	_, manifestSeen := lib.expected.find(manifest)
-	if appSeen || manifestSeen || appPath == manifest ||
-		filepath.Dir(resolvePath(manifest)) == resolvePath(dir) {
-		return target.Result{}, targetutil.Fail(msgDistinct)
-	}
-	appSnap, err := targetutil.Snapshot(appPath)
-	if err != nil {
-		return target.Result{}, err
-	}
-	manifestSnap, err := targetutil.Snapshot(manifest)
-	if err != nil {
-		return target.Result{}, err
-	}
-	lib.expected = append(lib.expected, appSnap, manifestSnap)
-	appConfig, err := targetutil.ObjectOf(appSnap)
-	if err != nil {
-		return target.Result{}, err
-	}
-	// Validate an existing manifest before the network, keeping corrupt data.
-	if _, err := targetutil.ObjectOf(manifestSnap); err != nil {
-		return target.Result{}, err
-	}
+	lib := files.lib
 	existing, previous, err := existingModels(lib.config)
 	if err != nil {
 		return target.Result{}, err
 	}
 
-	root, err := gwurl.ClaudeRoot(c.Root)
-	if err != nil {
-		return target.Result{}, err
-	}
-	if err := validateToken(c.Token); err != nil {
-		return target.Result{}, err
-	}
-	scheme, err := setupScheme(c.Scheme)
+	root, scheme, err := checkConnection(c)
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -270,28 +241,12 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 		return target.Result{}, err
 	}
 
-	updated := jsonobj.DeepCopy(lib.config).(*jsonobj.Object)
-	// Same order as the reference's dict.update, so new keys land alike.
-	for _, kv := range []struct {
-		key   string
-		value any
-	}{
-		{"inferenceProvider", "gateway"},
-		{"inferenceCredentialKind", "static"},
-		{"inferenceGatewayBaseUrl", root},
-		{"inferenceGatewayApiKey", c.Token},
-		{"inferenceGatewayAuthScheme", string(scheme)},
-		{"inferenceModels", modelList(models, previous)},
-		{"modelDiscoveryEnabled", true},
-		{"builtinBrowserEnabled", true},
-	} {
-		updated.Set(kv.key, kv.value)
-	}
+	updated := gatewayProfile(lib.config, root, c.Token, scheme, modelList(models, previous))
 	nameGateway(lib.meta, updated, lib.appliedID(), root)
-	appConfig.Set("deploymentMode", "3p")
+	files.appConfig.Set("deploymentMode", "3p")
 	// Activate only after the profile and manifest are present.
 	applied, err := applySetup(lib.expected, []desiredFile{
-		{lib.configPath, updated}, {manifest, catalog}, {lib.metaPath(), lib.meta}, {appPath, appConfig},
+		{lib.configPath, updated}, {files.manifest, catalog}, {lib.metaPath(), lib.meta}, {files.appPath, files.appConfig},
 	}, applyOptions(env, o, prefixSetup))
 	if err != nil {
 		return target.Result{}, err
@@ -306,6 +261,90 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	return res, nil
 }
 
+// setupFiles are the local files setup reads and writes besides the
+// profile library.
+type setupFiles struct {
+	lib               *library
+	appPath, manifest string
+	appConfig         *jsonobj.Object
+}
+
+// readSetupFiles reads the library (activating a gateway profile), the app
+// config and the manifest, all validated before the network is used.
+func readSetupFiles(env target.Env, o target.Options) (setupFiles, error) {
+	dir, err := libraryDir(env, o.Extra[target.FlagConfigLibrary], configLibraryOption)
+	if err != nil {
+		return setupFiles{}, err
+	}
+	lib, err := readLibrary(dir, true)
+	if err != nil {
+		return setupFiles{}, err
+	}
+	f := setupFiles{lib: lib, appPath: filepath.Join(filepath.Dir(dir), appConfigName), manifest: manifestPath(env, o)}
+	_, appSeen := lib.expected.find(f.appPath)
+	_, manifestSeen := lib.expected.find(f.manifest)
+	if appSeen || manifestSeen || f.appPath == f.manifest ||
+		filepath.Dir(resolvePath(f.manifest)) == resolvePath(dir) {
+		return setupFiles{}, targetutil.Fail(msgDistinct)
+	}
+	appSnap, err := targetutil.Snapshot(f.appPath)
+	if err != nil {
+		return setupFiles{}, err
+	}
+	manifestSnap, err := targetutil.Snapshot(f.manifest)
+	if err != nil {
+		return setupFiles{}, err
+	}
+	lib.expected = append(lib.expected, appSnap, manifestSnap)
+	if f.appConfig, err = targetutil.ObjectOf(appSnap); err != nil {
+		return setupFiles{}, err
+	}
+	// Validate an existing manifest before the network, keeping corrupt data.
+	if _, err := targetutil.ObjectOf(manifestSnap); err != nil {
+		return setupFiles{}, err
+	}
+	return f, nil
+}
+
+// checkConnection validates the typed gateway coordinates and returns the
+// normalised root and the scheme.
+func checkConnection(c target.Connection) (string, gatewayapi.AuthScheme, error) {
+	root, err := gwurl.ClaudeRoot(c.Root)
+	if err != nil {
+		return "", "", err
+	}
+	if err := validateToken(c.Token); err != nil {
+		return "", "", err
+	}
+	scheme, err := setupScheme(c.Scheme)
+	if err != nil {
+		return "", "", err
+	}
+	return root, scheme, nil
+}
+
+// gatewayProfile returns a copy of config set up for the gateway.
+func gatewayProfile(config *jsonobj.Object, root, token string, scheme gatewayapi.AuthScheme, models []any) *jsonobj.Object {
+	updated := jsonobj.DeepCopy(config).(*jsonobj.Object)
+	// Same order as the reference's dict.update, so new keys land alike.
+	for _, kv := range []struct {
+		key   string
+		value any
+	}{
+		{"inferenceProvider", "gateway"},
+		{"inferenceCredentialKind", "static"},
+		{"inferenceGatewayBaseUrl", root},
+		{"inferenceGatewayApiKey", token},
+		{"inferenceGatewayAuthScheme", string(scheme)},
+		{"inferenceModels", models},
+		{"modelDiscoveryEnabled", true},
+		{"builtinBrowserEnabled", true},
+	} {
+		updated.Set(kv.key, kv.value)
+	}
+	return updated
+}
+
 // Switch changes Desktop's mode preference between the stored gateway
 // profile (on) and the normal Claude account (off) without signing out or
 // erasing profiles. It never contacts the gateway.
@@ -315,13 +354,13 @@ func (desktop) Switch(_ context.Context, env target.Env, on bool, o target.Optio
 }
 
 func switchMode(env target.Env, on bool, o target.Options) (target.Result, error) {
-	if o.Extra["auth-scheme"] != "" {
+	if o.Extra[target.FlagAuthScheme] != "" {
 		return target.Result{}, targetutil.Fail(msgAuthSchemeScope)
 	}
-	if o.Extra["desktop-config"] != "" {
+	if o.Extra[target.FlagDesktopConfig] != "" {
 		return target.Result{}, targetutil.Fail(msgDesktopConfigScope)
 	}
-	dir, err := libraryDir(env, o.Extra["config-library"], "--config-library")
+	dir, err := libraryDir(env, o.Extra[target.FlagConfigLibrary], configLibraryOption)
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -339,28 +378,15 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 	if err != nil {
 		return target.Result{}, err
 	}
-	config := lib.config
-	if targetutil.Truthy(targetutil.Get(lib.meta, "hybridPointer")) || bootstrapActive(config) {
-		return target.Result{}, targetutil.Fail("Das aktive Profil nutzt eine Bootstrap-/Organisationsverbindung. Den Modus dafür in Claude wechseln.")
-	}
-	if mode := targetutil.Get(config, "deploymentMode"); mode != nil && mode != "any" || targetutil.Get(config, "disableDeploymentModeChooser") == true {
-		return target.Result{}, targetutil.Fail("Eine Modusvorgabe im aktiven Profil verhindert den freien Wechsel. Profil in Claude prüfen.")
+	if err := checkModeChoosable(lib); err != nil {
+		return target.Result{}, err
 	}
 	var want []desiredFile
 	mode, message := "1p", "Normaler Claude-Account ausgewählt. Claude vollständig neu starten; falls nötig dort anmelden."
 	if on {
-		if lib.configPath == "" || targetutil.Get(config, "inferenceProvider") != "gateway" {
-			return target.Result{}, targetutil.Fail("Kein aktives Gateway-Profil gespeichert. Zuerst Gateway einrichten oder das gewünschte Profil in Claude wählen.")
-		}
-		base, _ := targetutil.Get(config, "inferenceGatewayBaseUrl").(string)
-		root, err := gwurl.ClaudeRoot(base)
-		if err != nil {
+		if want, err = gatewayActivation(lib); err != nil {
 			return target.Result{}, err
 		}
-		updated := jsonobj.DeepCopy(config).(*jsonobj.Object)
-		updated.Set("builtinBrowserEnabled", true)
-		nameGateway(lib.meta, updated, lib.appliedID(), root)
-		want = append(want, desiredFile{lib.configPath, updated}, desiredFile{lib.metaPath(), lib.meta})
 		mode, message = "3p", "Gateway aktiviert. Claude vollständig neu starten."
 	}
 	appConfig.Set("deploymentMode", mode)
@@ -374,6 +400,36 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 		res.Message = message
 	}
 	return res, nil
+}
+
+// checkModeChoosable rejects profiles whose mode Claude itself manages.
+func checkModeChoosable(lib *library) error {
+	config := lib.config
+	if targetutil.Truthy(targetutil.Get(lib.meta, "hybridPointer")) || bootstrapActive(config) {
+		return targetutil.Fail("Das aktive Profil nutzt eine Bootstrap-/Organisationsverbindung. Den Modus dafür in Claude wechseln.")
+	}
+	if mode := targetutil.Get(config, "deploymentMode"); mode != nil && mode != "any" || targetutil.Get(config, "disableDeploymentModeChooser") == true {
+		return targetutil.Fail("Eine Modusvorgabe im aktiven Profil verhindert den freien Wechsel. Profil in Claude prüfen.")
+	}
+	return nil
+}
+
+// gatewayActivation returns the profile and metadata to write when the
+// stored gateway profile is switched on.
+func gatewayActivation(lib *library) ([]desiredFile, error) {
+	config := lib.config
+	if lib.configPath == "" || targetutil.Get(config, "inferenceProvider") != "gateway" {
+		return nil, targetutil.Fail("Kein aktives Gateway-Profil gespeichert. Zuerst Gateway einrichten oder das gewünschte Profil in Claude wählen.")
+	}
+	base, _ := targetutil.Get(config, "inferenceGatewayBaseUrl").(string)
+	root, err := gwurl.ClaudeRoot(base)
+	if err != nil {
+		return nil, err
+	}
+	updated := jsonobj.DeepCopy(config).(*jsonobj.Object)
+	updated.Set("builtinBrowserEnabled", true)
+	nameGateway(lib.meta, updated, lib.appliedID(), root)
+	return []desiredFile{{lib.configPath, updated}, {lib.metaPath(), lib.meta}}, nil
 }
 
 // selectedConfig returns the profile to use: the explicit profile file
@@ -447,32 +503,18 @@ func (desktop) Update(ctx context.Context, env target.Env, o target.Options) (ta
 }
 
 func update(ctx context.Context, env target.Env, o target.Options) (target.Result, error) {
-	if o.Extra["auth-scheme"] != "" {
+	if o.Extra[target.FlagAuthScheme] != "" {
 		return target.Result{}, targetutil.Fail(msgAuthSchemeScope)
 	}
-	configPath, selection, err := selectedConfig(env, o.Extra["desktop-config"], o.Extra["config-library"])
+	p, err := readGatewayProfile(env, o)
 	if err != nil {
 		return target.Result{}, err
 	}
-	snap, err := fsx.Read(configPath)
+	root, secret, scheme, err := gatewayCredentials(p.config)
 	if err != nil {
 		return target.Result{}, err
 	}
-	if !snap.Exists {
-		return target.Result{}, targetutil.Fail(msgConfigMissing + configPath)
-	}
-	config, err := targetutil.ObjectOf(snap)
-	if err != nil {
-		return target.Result{}, err
-	}
-	if targetutil.Get(config, "inferenceProvider") != "gateway" {
-		return target.Result{}, targetutil.Fail("Das aktive Desktop-Profil verwendet keinen Gateway-Provider.")
-	}
-	root, secret, scheme, err := gatewayCredentials(config)
-	if err != nil {
-		return target.Result{}, err
-	}
-	existing, previous, err := existingModels(config)
+	existing, previous, err := existingModels(p.config)
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -487,7 +529,7 @@ func update(ctx context.Context, env target.Env, o target.Options) (target.Resul
 	if hadAliases(existing) && !anyGenerated(rows) {
 		return target.Result{}, targetutil.Fail("Keine automatischen Aliase geliefert. Gateway-Schalter prüfen; bisherige Liste bleibt erhalten.")
 	}
-	updated := jsonobj.DeepCopy(config).(*jsonobj.Object)
+	updated := jsonobj.DeepCopy(p.config).(*jsonobj.Object)
 	updated.Set("inferenceModels", modelList(models, previous))
 	// Desktop enriches the explicit list with /v1/models descriptions by exact ID.
 	updated.Set("modelDiscoveryEnabled", true)
@@ -495,33 +537,80 @@ func update(ctx context.Context, env target.Env, o target.Options) (target.Resul
 	if err != nil {
 		return target.Result{}, err
 	}
-	if selection != nil {
-		now, err := fsx.Read(selection.Path)
-		if err != nil {
-			return target.Result{}, err
-		}
-		if !now.Exists || !bytes.Equal(now.Data, selection.Data) {
-			return target.Result{}, targetutil.Fail("Das aktive Claude-Profil wurde parallel geändert. Abgleich erneut starten.")
-		}
+	if err := checkSelectionUnchanged(p.selection); err != nil {
+		return target.Result{}, err
 	}
-	synced, err := applySync(configPath, snap.Data, updated, manifestPath(env, o), catalog,
+	synced, err := applySync(p.path, p.snap.Data, updated, manifestPath(env, o), catalog,
 		applyOptions(env, o, prefixSync))
 	if err != nil {
 		return target.Result{}, err
 	}
-	res := target.Result{
+	return target.Result{
 		Changed: synced.Apply.Changed, BackupDir: synced.Apply.BackupDir,
 		Warnings: append(warnings, modelWarnings...),
+		Message:  updateMessage(synced.ConfigChanged, o.DryRun),
+	}, nil
+}
+
+// gatewayProfileFile is the profile update works on.
+type gatewayProfileFile struct {
+	path string
+	// selection is the _meta.json snapshot the profile was selected from;
+	// nil for an explicit --desktop-config.
+	selection *fsx.Snapshot
+	snap      fsx.Snapshot
+	config    *jsonobj.Object
+}
+
+// readGatewayProfile reads the selected profile and requires a gateway
+// provider.
+func readGatewayProfile(env target.Env, o target.Options) (gatewayProfileFile, error) {
+	configPath, selection, err := selectedConfig(env, o.Extra[target.FlagDesktopConfig], o.Extra[target.FlagConfigLibrary])
+	if err != nil {
+		return gatewayProfileFile{}, err
 	}
+	snap, err := fsx.Read(configPath)
+	if err != nil {
+		return gatewayProfileFile{}, err
+	}
+	if !snap.Exists {
+		return gatewayProfileFile{}, targetutil.Fail(msgConfigMissing + configPath)
+	}
+	config, err := targetutil.ObjectOf(snap)
+	if err != nil {
+		return gatewayProfileFile{}, err
+	}
+	if targetutil.Get(config, "inferenceProvider") != "gateway" {
+		return gatewayProfileFile{}, targetutil.Fail("Das aktive Desktop-Profil verwendet keinen Gateway-Provider.")
+	}
+	return gatewayProfileFile{path: configPath, selection: selection, snap: snap, config: config}, nil
+}
+
+// checkSelectionUnchanged fails when _meta.json changed since the profile
+// was selected from it.
+func checkSelectionUnchanged(selection *fsx.Snapshot) error {
+	if selection == nil {
+		return nil
+	}
+	now, err := fsx.Read(selection.Path)
+	if err != nil {
+		return err
+	}
+	if !now.Exists || !bytes.Equal(now.Data, selection.Data) {
+		return targetutil.Fail("Das aktive Claude-Profil wurde parallel geändert. Abgleich erneut starten.")
+	}
+	return nil
+}
+
+// updateMessage is the closing hint of update.
+func updateMessage(configChanged, dryRun bool) string {
 	switch {
-	case !synced.ConfigChanged:
-		res.Message = "Die Desktop-Modellliste ist aktuell; kein Neustart erforderlich."
-	case o.DryRun:
-		res.Message = "Vorschau: Claude nach dem Anwenden vollständig neu starten."
-	default:
-		res.Message = "Claude vollständig neu starten, damit die neue Modellliste geladen wird."
+	case !configChanged:
+		return "Die Desktop-Modellliste ist aktuell; kein Neustart erforderlich."
+	case dryRun:
+		return "Vorschau: Claude nach dem Anwenden vollständig neu starten."
 	}
-	return res, nil
+	return "Claude vollständig neu starten, damit die neue Modellliste geladen wird."
 }
 
 func hadAliases(models []claudecat.Model) bool {
@@ -546,7 +635,7 @@ func anyGenerated(rows []gatewayapi.Row) bool {
 // profile is stored and third-party mode is selected. It never fails.
 func (desktop) Status(_ context.Context, env target.Env, o target.Options) target.Status {
 	var st target.Status
-	dir, err := libraryDir(env, o.Extra["config-library"], "--config-library")
+	dir, err := libraryDir(env, o.Extra[target.FlagConfigLibrary], configLibraryOption)
 	if err != nil {
 		return st
 	}

@@ -163,56 +163,87 @@ func readLibrary(dir string, activate bool) (*library, error) {
 	if l.meta, err = readMeta(metaSnap, dir); err != nil {
 		return nil, err
 	}
-	selected := ""
-	if applied := l.appliedID(); applied != "" {
-		activePath := filepath.Join(dir, applied+".json")
-		activeSnap, err := targetutil.Snapshot(activePath)
-		if err != nil {
-			return nil, err
-		}
-		if !activeSnap.Exists {
-			return nil, targetutil.Fail("Die aktive Claude-Profildatei fehlt; Bibliothek zuerst prüfen.")
-		}
-		l.expected = append(l.expected, activeSnap)
-		active, err := targetutil.ObjectOf(activeSnap)
-		if err != nil {
-			return nil, err
-		}
-		if !activate {
-			l.configPath, l.config = activePath, active
-			return l, nil
-		}
-		if targetutil.Get(active, "inferenceProvider") == "gateway" && !bootstrapActive(active) {
-			l.config, selected = active, applied
-		}
+	active, activePath, err := l.readApplied()
+	if err != nil {
+		return nil, err
 	}
 	if !activate {
+		if active != nil {
+			l.configPath, l.config = activePath, active
+		}
 		return l, nil
 	}
-	if selected == "" {
-		l.created = true
-		if selected, err = newProfileID(); err != nil {
-			return nil, err
-		}
-		entry := &jsonobj.Object{}
-		entry.Set("id", selected)
-		entry.Set("name", "Gateway")
-		l.meta.Set("entries", append(targetutil.Get(l.meta, "entries").([]any), entry))
+	selected := ""
+	if active != nil && targetutil.Get(active, "inferenceProvider") == "gateway" && !bootstrapActive(active) {
+		l.config, selected = active, l.appliedID()
 	}
-	l.configPath = filepath.Join(dir, selected+".json")
+	if err := l.activate(selected); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// readApplied reads the applied profile and its path; nil when no profile
+// is applied.
+func (l *library) readApplied() (*jsonobj.Object, string, error) {
+	applied := l.appliedID()
+	if applied == "" {
+		return nil, "", nil
+	}
+	activePath := filepath.Join(l.dir, applied+".json")
+	activeSnap, err := targetutil.Snapshot(activePath)
+	if err != nil {
+		return nil, "", err
+	}
+	if !activeSnap.Exists {
+		return nil, "", targetutil.Fail("Die aktive Claude-Profildatei fehlt; Bibliothek zuerst prüfen.")
+	}
+	l.expected = append(l.expected, activeSnap)
+	active, err := targetutil.ObjectOf(activeSnap)
+	if err != nil {
+		return nil, "", err
+	}
+	return active, activePath, nil
+}
+
+// activate makes selected (or, when "", a newly created profile) the
+// applied gateway profile.
+func (l *library) activate(selected string) error {
+	if selected == "" {
+		id, err := l.addProfile()
+		if err != nil {
+			return err
+		}
+		selected = id
+	}
+	l.configPath = filepath.Join(l.dir, selected+".json")
 	if _, seen := l.expected.find(l.configPath); !seen {
 		snap, err := targetutil.Snapshot(l.configPath)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if snap.Exists {
-			return nil, targetutil.Fail("Neue Profil-ID ist bereits vorhanden; Einrichtung erneut starten.")
+			return targetutil.Fail("Neue Profil-ID ist bereits vorhanden; Einrichtung erneut starten.")
 		}
 		l.expected = append(l.expected, snap)
 	}
 	l.meta.Set("appliedId", selected)
 	l.meta.Delete("hybridPointer")
-	return l, nil
+	return nil
+}
+
+// addProfile adds a metadata entry for a new gateway profile.
+func (l *library) addProfile() (string, error) {
+	l.created = true
+	id, err := newProfileID()
+	if err != nil {
+		return "", err
+	}
+	entry := &jsonobj.Object{}
+	entry.Set("id", id)
+	entry.Set("name", "Gateway")
+	l.meta.Set("entries", append(targetutil.Get(l.meta, "entries").([]any), entry))
+	return id, nil
 }
 
 // nameGateway names the profile after the gateway domain, both in the
@@ -306,30 +337,9 @@ type syncResult struct {
 func applySync(configPath string, expected []byte, newConfig any,
 	manifestPath string, manifest any, o fsx.ApplyOptions,
 ) (syncResult, error) {
-	if sameFileKey(configPath) == sameFileKey(manifestPath) {
-		return syncResult{}, targetutil.Fail(msgSyncDistinct)
-	}
-	if targetutil.IsSymlink(configPath) || targetutil.IsSymlink(manifestPath) {
-		return syncResult{}, targetutil.Fail(msgSyncSymlink)
-	}
-	cfg, err := fsx.Read(configPath)
+	cfg, man, err := readSyncFiles(configPath, expected, manifestPath)
 	if err != nil {
 		return syncResult{}, err
-	}
-	if !cfg.Exists || !bytes.Equal(cfg.Data, expected) {
-		return syncResult{}, targetutil.Fail(msgSyncConfigEdited)
-	}
-	if _, err := jsonobj.Decode(expected); err != nil {
-		return syncResult{}, err
-	}
-	man, err := fsx.Read(manifestPath)
-	if err != nil {
-		return syncResult{}, err
-	}
-	if man.Exists {
-		if _, err := jsonobj.Decode(man.Data); err != nil {
-			return syncResult{}, err
-		}
 	}
 	res := syncResult{ConfigChanged: !unchanged(cfg, newConfig), ManifestChanged: !unchanged(man, manifest)}
 	var changes []fsx.Change
@@ -356,4 +366,33 @@ func applySync(configPath string, expected []byte, newConfig any,
 		err = targetutil.Fail(msgSyncEdited)
 	}
 	return res, err
+}
+
+// readSyncFiles checks that profile and manifest are distinct regular
+// files, that the profile still holds expected, and that both are JSON.
+func readSyncFiles(configPath string, expected []byte, manifestPath string) (cfg, man fsx.Snapshot, err error) {
+	if sameFileKey(configPath) == sameFileKey(manifestPath) {
+		return cfg, man, targetutil.Fail(msgSyncDistinct)
+	}
+	if targetutil.IsSymlink(configPath) || targetutil.IsSymlink(manifestPath) {
+		return cfg, man, targetutil.Fail(msgSyncSymlink)
+	}
+	if cfg, err = fsx.Read(configPath); err != nil {
+		return cfg, man, err
+	}
+	if !cfg.Exists || !bytes.Equal(cfg.Data, expected) {
+		return cfg, man, targetutil.Fail(msgSyncConfigEdited)
+	}
+	if _, err = jsonobj.Decode(expected); err != nil {
+		return cfg, man, err
+	}
+	if man, err = fsx.Read(manifestPath); err != nil {
+		return cfg, man, err
+	}
+	if man.Exists {
+		if _, err = jsonobj.Decode(man.Data); err != nil {
+			return cfg, man, err
+		}
+	}
+	return cfg, man, nil
 }

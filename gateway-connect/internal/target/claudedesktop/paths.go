@@ -13,6 +13,12 @@ import (
 	"strings"
 )
 
+// Desktop's third-party-mode data directory and its profile library.
+const (
+	dataDirName    = "Claude-3p"
+	libraryDirName = "configLibrary"
+)
+
 func isFile(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && fi.Mode().IsRegular()
@@ -24,7 +30,7 @@ func isFile(p string) bool {
 func DefaultConfigLibrary(env target.Env) string {
 	// Desktop uses this override directly: no Claude-3p suffix.
 	if override := targetutil.Getenv(env, "CLAUDE_USER_DATA_DIR"); override != "" {
-		return filepath.Join(targetutil.ExpandUser(env, override), "configLibrary")
+		return filepath.Join(targetutil.ExpandUser(env, override), libraryDirName)
 	}
 	switch env.GOOS {
 	case "windows":
@@ -36,8 +42,8 @@ func DefaultConfigLibrary(env target.Env) string {
 		if roaming == "" {
 			roaming = filepath.Join(env.Home, "AppData", "Roaming")
 		}
-		current := filepath.Join(local, "Claude-3p", "configLibrary")
-		legacy := filepath.Join(roaming, "Claude-3p", "configLibrary")
+		current := filepath.Join(local, dataDirName, libraryDirName)
+		legacy := filepath.Join(roaming, dataDirName, libraryDirName)
 		// Desktop migrates Roaming only while the entire Local root is
 		// absent, so an existing Local root wins even before its first
 		// profile.
@@ -51,7 +57,7 @@ func DefaultConfigLibrary(env target.Env) string {
 		}
 		return current
 	case "darwin":
-		return filepath.Join(env.Home, "Library", "Application Support", "Claude-3p", "configLibrary")
+		return filepath.Join(env.Home, "Library", "Application Support", dataDirName, libraryDirName)
 	}
 	return ""
 }
