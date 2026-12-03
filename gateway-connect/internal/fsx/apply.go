@@ -111,7 +111,7 @@ type writeOutcome struct {
 	attempted int // changes whose write was started (the last may have failed)
 }
 
-// writeAll writes todo in order, re-verifying before each write and once
+// writeAll writes the pending changes in order, re-verifying before each write and once
 // after the last.
 func writeAll(todo []Change, o ApplyOptions) writeOutcome {
 	for i, c := range todo {
