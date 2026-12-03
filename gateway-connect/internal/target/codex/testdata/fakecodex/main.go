@@ -5,7 +5,10 @@
 // used by the package tests. FAKECODEX_MODE selects the behaviour of
 // `app-server --stdio`: ok, eof, hang or config (see serveConfig). `-c
 // model_catalog_json=<path> debug models` echoes the catalog file (ok) or
-// reports an empty selection (reject-catalog). FAKECODEX_PIDFILE receives
+// reports an empty selection (reject-catalog); FAKECODEX_FAIL_CATALOG makes
+// it exit 1 and FAKECODEX_FAIL_BUNDLED makes `debug models --bundled` exit 1,
+// as an old Codex does. `--version` prints "codex-cli $FAKECODEX_VERSION"
+// (nothing when unset). FAKECODEX_PIDFILE receives
 // the pid; FAKECODEX_RECORD, when set, gets one JSON line per invocation
 // (argv, working directory, CODEX_HOME, whether CODEX_HOME holds a
 // config.toml) and per app-server request.
@@ -31,7 +34,16 @@ func main() {
 	cwd, _ := os.Getwd()
 	_, cfgErr := os.Stat(filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"))
 	record(map[string]any{"args": args, "cwd": cwd, "codex_home": os.Getenv("CODEX_HOME"), "config_present": cfgErr == nil})
+	if len(args) == 1 && args[0] == "--version" {
+		if v := os.Getenv("FAKECODEX_VERSION"); v != "" {
+			fmt.Println("codex-cli " + v)
+		}
+		return
+	}
 	if len(args) >= 3 && args[0] == "debug" && args[1] == "models" {
+		if os.Getenv("FAKECODEX_FAIL_BUNDLED") != "" {
+			os.Exit(1)
+		}
 		fmt.Println(`{"models":[{"slug":"fake","context_window":272000,"base_instructions":"Fake"}]}`)
 		return
 	}
@@ -72,6 +84,9 @@ func loadCatalog(override string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		os.Exit(4)
+	}
+	if os.Getenv("FAKECODEX_FAIL_CATALOG") != "" {
+		os.Exit(1) // like an old Codex that cannot parse the catalog
 	}
 	if os.Getenv("FAKECODEX_MODE") == "reject-catalog" {
 		data = []byte(`{"models":[]}`)

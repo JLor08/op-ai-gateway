@@ -492,11 +492,15 @@ func TestIntegrationUpdateActionDryRunPreservesCatalogAndConfiguration(t *testin
 func TestIntegrationStatusReflectsSetupAndSwitch(t *testing.T) {
 	r := newCodexRig(t)
 	cx := New()
-	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != (target.Status{Installed: true}) {
+	version := versionDetail(context.Background(), r.bin)
+	if !strings.HasPrefix(version, "Codex-CLI ") {
+		t.Fatalf("real Codex CLI reports no version: %q", version)
+	}
+	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != (target.Status{Installed: true, Detail: version}) {
 		t.Fatalf("fresh %+v", st)
 	}
 	r.mustSetup()
-	want := target.Status{Installed: true, Configured: true, Active: true, Detail: "gateway_127_0_0_1"}
+	want := target.Status{Installed: true, Configured: true, Active: true, Detail: "gateway_127_0_0_1, " + version}
 	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != want {
 		t.Fatalf("after setup %+v", st)
 	}

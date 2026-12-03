@@ -55,6 +55,17 @@ func Translate(err error, permission, generic string) error {
 	return &WrappedError{generic, err}
 }
 
+// JoinDetail joins the non-empty parts of a status detail with ", ".
+func JoinDetail(parts ...string) string {
+	kept := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, ", ")
+}
+
 // Getenv reads key from env ("" when env has no Getenv).
 func Getenv(env target.Env, key string) string {
 	if env.Getenv == nil {

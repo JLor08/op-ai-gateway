@@ -153,3 +153,16 @@ func TestGet(t *testing.T) {
 		t.Fatal("Get")
 	}
 }
+
+func TestJoinDetail(t *testing.T) {
+	for want, parts := range map[string][]string{
+		"":                    nil,
+		"a":                   {"a", ""},
+		"b":                   {"", "b"},
+		"gw, Codex-CLI 1.2.3": {"gw", "Codex-CLI 1.2.3"},
+	} {
+		if got := JoinDetail(parts...); got != want {
+			t.Errorf("JoinDetail(%q) = %q, want %q", parts, got, want)
+		}
+	}
+}
