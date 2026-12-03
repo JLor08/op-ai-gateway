@@ -33,11 +33,11 @@ function connectCommand(base: string, target: { os: string; arch: string }, with
       "$ProgressPreference='SilentlyContinue'; " +
       iwr(key, 'gateway-connect.exe') +
       (withConfig ? iwr('config', 'gateway-connect.json') : '') +
-      'Remove-Variable s,h; .\\gateway-connect.exe'
+      String.raw`Remove-Variable s,h; .\gateway-connect.exe`
     );
   }
   const curl = (path: string, out: string) =>
-    `printf 'Authorization: Bearer %s\\n' "$T" | curl -fL -H @- ${root}/${path} -o ${out} && `;
+    String.raw`printf 'Authorization: Bearer %s\n' "$T" | curl -fL -H @- ${root}/${path} -o ${out} && `;
   return (
     "(printf 'API-Token: '; stty -echo; read -r T; stty echo; echo; " +
     curl(key, 'gateway-connect') +
@@ -148,7 +148,7 @@ export function ConnectAppsSection({
             {t.loading}
           </Typography>
         )}
-        {manifestFetch.status === 'ok' && manifest && manifest.binaries.length === 0 && (
+        {manifestFetch.status === 'ok' && manifest?.binaries.length === 0 && (
           <Typography variant="body2" color="text.secondary">
             {t.connectEmpty}
           </Typography>
