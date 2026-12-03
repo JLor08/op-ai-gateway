@@ -6,6 +6,7 @@ package gateway
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -76,34 +77,60 @@ func loadConnectManifest(dir string) (connectManifest, error) {
 	return m, nil
 }
 
-// connectGatewayURL picks the first of publicURL and the request origin that is
-// a usable gateway root: not the unconfigured default, no path/userinfo/query/
-// fragment, and https (or http only for a loopback host).
+// connectGatewayURL picks the gateway root put into gateway-connect.json: the
+// origin (scheme://host[:port]) of publicURL, else the request origin. publicURL
+// is reduced to its origin because the documented deployments set it to the
+// portal URL (…/portal); gateway-connect adds its own API paths. A candidate is
+// skipped when it is the unconfigured default (also with a path), carries
+// userinfo/query/fragment, is not https (http only for a loopback host), or —
+// for publicURL only — names a loopback host while the request does not come
+// from one: such a URL is useless on the client's machine. The request origin
+// itself must carry no path.
 func connectGatewayURL(publicURL, origin string) (string, bool) {
-	for _, candidate := range []string{publicURL, origin} {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "" || strings.TrimRight(candidate, "/") == defaultPublicURL {
-			continue
+	if root, ok := gatewayRoot(publicURL, true); ok && root != defaultPublicURL {
+		u, _ := url.Parse(root)
+		if !isLoopbackHost(u.Hostname()) || originIsLoopback(origin) {
+			return root, true
 		}
-		u, err := url.Parse(candidate)
-		if err != nil || u.Host == "" || u.Hostname() == "" {
-			continue
-		}
-		if (u.Path != "" && u.Path != "/") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
-			continue
-		}
-		switch u.Scheme {
-		case "https":
-		case "http":
-			if !isLoopbackHost(u.Hostname()) {
-				continue
-			}
-		default:
-			continue
-		}
-		return u.Scheme + "://" + u.Host, true
+	}
+	if root, ok := gatewayRoot(origin, false); ok && root != defaultPublicURL {
+		return root, true
 	}
 	return "", false
+}
+
+// gatewayRoot parses raw and returns its scheme://host[:port] when it is a usable
+// gateway root; allowPath drops a path instead of rejecting it.
+func gatewayRoot(raw string, allowPath bool) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Hostname() == "" {
+		return "", false
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+		return "", false
+	}
+	if !allowPath && u.Path != "" && u.Path != "/" {
+		return "", false
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !isLoopbackHost(u.Hostname()) {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	return u.Scheme + "://" + u.Host, true
+}
+
+func originIsLoopback(origin string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	return err == nil && u.Hostname() != "" && isLoopbackHost(u.Hostname())
 }
 
 func isLoopbackHost(host string) bool {
@@ -125,6 +152,9 @@ func buildConnectConfigJSON(gatewayURL string) []byte {
 }
 
 func (s *Server) serveConnectConfig(w http.ResponseWriter, r *http.Request) {
+	// The answer depends on the request origin and the configuration; no cache
+	// may keep it, whatever the outcome.
+	w.Header().Set("Cache-Control", "no-store")
 	gatewayURL, ok := connectGatewayURL(s.PublicURL, requestOrigin(r))
 	if !ok {
 		writeJSON(w, http.StatusConflict, apierror.Response(codeConnectGatewayURLMissing, msgConnectGatewayURLMissing, ""))
@@ -150,9 +180,14 @@ func (s *Server) handlePortalConnectBinaries(w http.ResponseWriter, r *http.Requ
 	if _, ok := s.requireWebScope(w, r, scopeGatewayUse); !ok {
 		return
 	}
-	// Not built is not an error here: the portal still offers the config.
-	m, _ := loadConnectManifest(connectDir(s.agentBinaryDir))
+	// Not built is not an error here: the portal still offers the config. A
+	// manifest that exists but does not parse is logged, not hidden.
+	m, err := loadConnectManifest(connectDir(s.agentBinaryDir))
+	if err != nil && !errors.Is(err, errConnectBinariesUnavailable) {
+		slog.WarnContext(r.Context(), "gateway-connect manifest is malformed; listing no binaries", "err", err)
+	}
 	gatewayURL, _ := connectGatewayURL(s.PublicURL, requestOrigin(r))
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, connectListPayload(m, gatewayURL))
 }
 
@@ -194,6 +229,7 @@ func (s *Server) serveConnectTarget(w http.ResponseWriter, r *http.Request, targ
 	}
 	if target == "manifest" {
 		gatewayURL, _ := connectGatewayURL(s.PublicURL, requestOrigin(r))
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, connectListPayload(m, gatewayURL))
 		return
 	}

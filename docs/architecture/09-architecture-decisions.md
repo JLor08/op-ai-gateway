@@ -14666,9 +14666,11 @@ server-agent. More applications are expected, so it is built from targets.
   precedence is `--url`, then the file (`--config`, next to the executable,
   current directory), then a prompt; the file is untrusted and the URL is
   validated like a typed one.
-- **URL source on the server:** an explicitly configured `PublicURL` that
-  passes the tool's rules, otherwise the request origin; the unconfigured
-  default counts as unset. The mesh URL is never used and
+- **URL source on the server:** the origin of `PublicURL` (its path dropped,
+  as deployments set it to `…/portal`) when it passes the tool's rules and is
+  not a loopback host seen from a remote client, otherwise the request origin;
+  the unconfigured default `http://localhost:8080` counts as unset with or
+  without a path. The mesh URL is never used and
   `NetbirdAgentDownloadOnly` does not gate these downloads.
 - **Terminal download route** `/api/connect/v1/download/…` with a normal API
   token (`gateway:use`), alongside the session-authenticated portal routes;

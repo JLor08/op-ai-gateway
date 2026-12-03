@@ -211,12 +211,20 @@ workstations are not on the mesh. A service token with only `llm:invoke` gets
 
 **Config URL.** `gateway-connect.json` (`schema`, `gateway_url`,
 `auth_scheme`) is generated per response and never carries a token or user
-identity. The URL is `config.PublicURL` when it was explicitly set and passes
-the tool's own rules (HTTPS, or HTTP on a loopback host; the shipped default
-`http://localhost:8080` counts as unset), otherwise the origin the caller used
-to reach the portal; if neither qualifies the endpoint answers an error and the
+identity. The URL is the origin (`scheme://host[:port]`) of `config.PublicURL`:
+its path is dropped, because the documented deployments set it to the portal
+URL (`…/portal`) and the tool adds its own API paths. That origin is used when
+it carries no userinfo, query or fragment, is HTTPS (or HTTP on a loopback
+host), is not the shipped default `http://localhost:8080` (with or without a
+path, so `http://localhost:8080/portal` counts as unset too), and — for a
+loopback host — the request itself comes from a loopback origin (a remote
+client cannot use `localhost`). Otherwise the origin the caller used to reach
+the portal is used, under the same rules and without a path; if neither
+qualifies the endpoint answers `409 connect.gateway_url_unavailable` and the
 portal shows a notice instead of the config button. The mesh URL is never put
-into the file.
+into the file. The config, list and manifest responses carry
+`Cache-Control: no-store`; a connect manifest that exists but does not parse is
+logged as a warning and listed as no binaries.
 
 **Download flow and macOS Gatekeeper.** Browsers set `com.apple.quarantine`, and
 Gatekeeper rejects a binary that is not Developer-ID-signed and notarised

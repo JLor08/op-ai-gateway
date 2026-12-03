@@ -48,6 +48,8 @@ tags:
     description: System administration (scope `system` = system_admin role + step-up elevation)
   - name: agent
     description: ServerAgent ingest and distribution (/api/agent/v1/*, agent-token bearer)
+  - name: connect
+    description: gateway-connect distribution for workstations (/api/connect/v1/*, API-token bearer with gateway:use)
   - name: health
     description: Liveness and public infrastructure endpoints
 
@@ -3570,8 +3572,9 @@ paths:
       summary: List gateway-connect release binaries and the gateway URL
       description: >
         Always 200: `binaries` is an empty array when gateway-connect is not
-        built, and `gateway_url` is empty when no usable HTTPS gateway URL
-        exists (see the config download).
+        built (a malformed manifest is logged), and `gateway_url` is empty
+        when no usable HTTPS gateway URL exists (see the config download).
+        `Cache-Control: no-store`.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -3581,8 +3584,10 @@ paths:
       summary: Download a gateway-connect binary or gateway-connect.json
       description: >
         `path` is an os-arch target or `config`. The config holds only the
-        gateway URL (never a token); 409 `connect.gateway_url_unavailable`
-        when no HTTPS (or loopback HTTP) gateway URL is configured.
+        gateway URL (never a token): the origin of `OP_AI_GATEWAY_PUBLIC_URL`
+        (path dropped), else the request origin (rules in deployment §7.7);
+        409 `connect.gateway_url_unavailable` when neither is a usable HTTPS
+        (or loopback HTTP) URL. Config answers carry `Cache-Control: no-store`.
       parameters:
         - { name: path, in: path, required: true, schema: { type: string } }
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
@@ -5290,13 +5295,14 @@ paths:
 
   /api/connect/v1/download/{path}:
     get:
-      tags: [agent]
+      tags: [connect]
       summary: Download a gateway-connect binary/manifest/config
       description: >
         Token download for scripts: `path` is an os-arch target, `manifest`
         or `config`. Needs a normal API token with `gateway:use` (service
         tokens with only `llm:invoke` get 403). Served on the main listener
-        only and not subject to the NetBird agent-download restriction.
+        only and not subject to the NetBird agent-download restriction. The
+        config and manifest answers carry `Cache-Control: no-store`.
       parameters:
         - { name: path, in: path, required: true, schema: { type: string } }
       security: [{ bearerAuth: [] }]

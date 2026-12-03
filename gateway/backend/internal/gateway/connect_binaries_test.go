@@ -65,7 +65,7 @@ func TestConnectGatewayURLPrefersConfiguredHTTPSPublicURL(t *testing.T) {
 }
 
 func TestConnectGatewayURLFallsBackToOriginForDefaultOrHTTPPublicURL(t *testing.T) {
-	for _, pub := range []string{"", defaultPublicURL, "http://gw.example.test", "https://u:p@gw.example.test", "https://gw.example.test/x", "https://gw.example.test?q=1", "https://gw.example.test#f", "ftp://gw.example.test"} {
+	for _, pub := range []string{"", defaultPublicURL, "http://gw.example.test", "https://u:p@gw.example.test", "https://gw.example.test?q=1", "https://gw.example.test#f", "ftp://gw.example.test"} {
 		got, ok := connectGatewayURL(pub, "https://origin.example.test")
 		if !ok || got != "https://origin.example.test" {
 			t.Errorf("public %q: got %q ok=%v, want origin", pub, got, ok)
@@ -73,6 +73,56 @@ func TestConnectGatewayURLFallsBackToOriginForDefaultOrHTTPPublicURL(t *testing.
 	}
 	if got, ok := connectGatewayURL(defaultPublicURL, ""); ok {
 		t.Errorf("default only: got %q, want unusable", got)
+	}
+}
+
+func TestConnectGatewayURLReducesPublicURLToItsOrigin(t *testing.T) {
+	for pub, want := range map[string]string{
+		"https://gw.example.test/portal":       "https://gw.example.test",
+		"https://gw.example.test/portal/":      "https://gw.example.test",
+		"https://gw.example.test:8443/a/b":     "https://gw.example.test:8443",
+		"https://gw.example.test/x":            "https://gw.example.test",
+		"http://localhost:9090/portal":         "http://localhost:9090",
+		"http://127.0.0.1:8080/portal/":        "http://127.0.0.1:8080",
+		"  https://gw.example.test/portal  \t": "https://gw.example.test",
+	} {
+		got, ok := connectGatewayURL(pub, "http://localhost:3000")
+		if !ok || got != want {
+			t.Errorf("public %q: got %q ok=%v, want %q", pub, got, ok, want)
+		}
+	}
+}
+
+func TestConnectGatewayURLTreatsDefaultWithPathAsDefault(t *testing.T) {
+	// The documented deployments set http://localhost:8080/portal; its origin is
+	// the unconfigured default and carries no information either.
+	for _, pub := range []string{"http://localhost:8080/portal", "http://localhost:8080/portal/", "http://localhost:8080/"} {
+		got, ok := connectGatewayURL(pub, "https://origin.example.test")
+		if !ok || got != "https://origin.example.test" {
+			t.Errorf("public %q: got %q ok=%v, want origin", pub, got, ok)
+		}
+		if got, ok := connectGatewayURL(pub, ""); ok {
+			t.Errorf("public %q without origin: got %q, want unusable", pub, got)
+		}
+	}
+}
+
+func TestConnectGatewayURLSkipsLoopbackPublicURLForRemoteOrigin(t *testing.T) {
+	// A loopback PublicURL is only meaningful to a client on that same host.
+	got, ok := connectGatewayURL("http://localhost:9090/portal", "https://gw.example.test")
+	if !ok || got != "https://gw.example.test" {
+		t.Fatalf("remote origin: got %q ok=%v, want origin", got, ok)
+	}
+	got, ok = connectGatewayURL("https://127.0.0.1:9443", "https://gw.example.test")
+	if !ok || got != "https://gw.example.test" {
+		t.Fatalf("remote origin, https loopback: got %q ok=%v, want origin", got, ok)
+	}
+	if got, ok := connectGatewayURL("http://localhost:9090", "http://gw.example.test"); ok {
+		t.Fatalf("remote http origin: got %q, want unusable", got)
+	}
+	got, ok = connectGatewayURL("http://localhost:9090/portal", "http://127.0.0.1:3000")
+	if !ok || got != "http://localhost:9090" {
+		t.Fatalf("loopback origin: got %q ok=%v, want the loopback PublicURL", got, ok)
 	}
 }
 
@@ -137,6 +187,54 @@ func TestPortalConnectBinariesListsManifestAndURL(t *testing.T) {
 	}
 	if got.Version != "0.1.0" || got.GoVersion != "go1.26" || got.BuiltAt != "2026-12-02T00:00:00Z" || len(got.Binaries) != 1 || got.GatewayURL != "https://gw.example.test" {
 		t.Fatalf("unexpected payload: %+v", got)
+	}
+}
+
+func TestConnectResponsesAreNotCached(t *testing.T) {
+	srv := newAgentBinTestServer(t, writeConnectDir(t))
+	srv.PublicURL = "https://gw.example.test"
+	for _, p := range []string{"/api/portal/connect-binaries", "/api/portal/connect-binaries/config", "/api/portal/connect-binaries/manifest", "/api/connect/v1/download/config", "/api/connect/v1/download/manifest"} {
+		rec := connectGet(t, srv, p, devAuth)
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s: status = %d body=%s", p, rec.Code, rec.Body.String())
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, want no-store", p, cc)
+		}
+	}
+	// The 409 of an unusable config URL is not cacheable either.
+	srv.PublicURL = defaultPublicURL
+	rec := connectGet(t, srv, "/api/connect/v1/download/config", devAuth)
+	if rec.Code != http.StatusConflict || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("409 config: status = %d Cache-Control = %q", rec.Code, rec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestPortalConnectBinariesLogsMalformedManifest(t *testing.T) {
+	buf, restore := withCapturedSlog(t)
+	defer restore()
+	root := t.TempDir()
+	dir := filepath.Join(root, "connect")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeManifest(t, dir, `{"schema":1,"binaries":[`)
+	srv := newAgentBinTestServer(t, root)
+	srv.PublicURL = "https://gw.example.test"
+	rec := connectGet(t, srv, "/api/portal/connect-binaries", devAuth)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !findLogRecord(buf.Snapshot(), "WARN", "gateway-connect manifest") {
+		t.Fatalf("no WARN record for the malformed manifest; got %+v", buf.Snapshot())
+	}
+	// Not built (no manifest) stays silent.
+	buf2, restore2 := withCapturedSlog(t)
+	defer restore2()
+	empty := newAgentBinTestServer(t, t.TempDir())
+	_ = connectGet(t, empty, "/api/portal/connect-binaries", devAuth)
+	if findLogRecord(buf2.Snapshot(), "WARN", "gateway-connect manifest") {
+		t.Fatalf("not-built logged a warning: %+v", buf2.Snapshot())
 	}
 }
 
