@@ -556,5 +556,44 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(cfg.ca_cache_file).toBe(configMaterial.ca_cache_file);
       expect(cfg.ca_pem).toBe(configMaterial.ca_pem);
     });
+
+    it('shows the macOS Gatekeeper hint for darwin targets only', async () => {
+      const entry = (os: string, arch: string) => ({
+        os,
+        arch,
+        filename: `server-agent-${os}-${arch}`,
+        size: 1048576,
+        sha256: 'b'.repeat(64),
+      });
+      const api = makeApi({
+        agentBinaries: vi.fn(async () => ({
+          agent_version: '1',
+          go_version: 'go',
+          built_at: '2026-12-01T10:00:00Z',
+          binaries: [entry('darwin', 'arm64'), entry('linux', 'amd64')],
+          netbird_agent_download_only: false,
+          agent_download_base: '',
+        })),
+      });
+      renderSection(api);
+      // darwin is first -> selected: hint under the curl block, curl before the list.
+      const generic = await screen.findByTestId('agent-curl-generic');
+      // The hint names the file a browser download is saved as.
+      expect(
+        screen.getAllByText(/xattr -d com\.apple\.quarantine server-agent-darwin-arm64`/),
+      ).toHaveLength(1);
+      expect(screen.getAllByText(/chmod \+x server-agent-darwin-arm64`/)).toHaveLength(1);
+      const firstDownload = screen.getAllByRole('button', { name: t.agentDownloadButton })[0]!;
+      expect(
+        generic.compareDocumentPosition(firstDownload) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+
+      fireEvent.click(screen.getByText(t.agentTokenGenerate));
+      await screen.findByText('sk-agent-XYZ');
+      expect(screen.getAllByText(/xattr -d/)).toHaveLength(1);
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: t.agentDownloadSelectSystem }));
+      fireEvent.click(await screen.findByRole('option', { name: 'Linux (x86-64)' }));
+      await waitFor(() => expect(screen.queryByText(/xattr -d/)).toBeNull());
+    });
   });
 }

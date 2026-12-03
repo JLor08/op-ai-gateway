@@ -89,11 +89,14 @@ Monorepo. Top-level directories:
 - `server-agent/`: the standalone server agent (own Go module
   `op-ai-server-agent`, imports nothing from the gateway). Build/test from
   `server-agent/`.
+- `gateway-connect/`: the cross-compiled client-setup program (own Go module
+  `op-ai-gateway-connect`, imports nothing from the gateway). Build/test from
+  `gateway-connect/`.
 - Repo root: `Makefile`, `scripts/`, `docs/`, `.golangci.yml`,
   `sonar-project.properties`, and the gitignored `data/`, `.worktrees/`,
   `.sonar-local/`.
 
-The authoritative component/package breakdown (both Go modules and the
+The authoritative component/package breakdown (all three Go modules and the
 frontend) is
 [`docs/architecture/05-building-block-view.md`](docs/architecture/05-building-block-view.md).
 Do not record live branch, worktree, or in-progress-feature state in this
@@ -274,8 +277,8 @@ pushing.
 
 ## Build And Verification Commands
 
-Toolchain baseline: Go 1.26+ (backend declares 1.25.0, server-agent 1.26),
-Node.js 26 (LTS) + npm. The full tooling and
+Toolchain baseline: Go 1.26+ (backend declares 1.25.0, server-agent and
+gateway-connect 1.26), Node.js 26 (LTS) + npm. The full tooling and
 quality-gate reference (make targets, lint/format, CI, e2e suite catalog,
 SonarQube gate) is
 [`docs/architecture/cross-cutting/development-and-quality.md`](docs/architecture/cross-cutting/development-and-quality.md).
@@ -306,7 +309,7 @@ cd gateway/frontend
 npm run build
 ```
 
-Lint (Go on both modules + the docs consistency check; pre-commit hook via
+Lint (Go on all three modules + the docs consistency check; pre-commit hook via
 `make hooks`). `make lint-go` and `make lint-docs` run the halves separately:
 
 ```bash

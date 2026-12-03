@@ -1,0 +1,549 @@
+{
+  "models": [
+    {
+      "slug": "gpt-5.5",
+      "display_name": "GPT-5.5",
+      "description": "Modell-ID: gpt-5.5\nOfficial metadata\nFähigkeiten: Bildeingabe: ja.",
+      "visibility": "list",
+      "priority": 1,
+      "supported_in_api": true,
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true,
+      "base_instructions": "You are GPT-5.5, a model by OpenAI.\nRule one.\n\nRule \"two\" — ünïcode."
+    },
+    {
+      "slug": "gpt-mini",
+      "visibility": "list",
+      "supported_in_api": true,
+      "base_instructions": "Mini",
+      "description": "Modell-ID: gpt-mini\n",
+      "display_name": "gpt-mini",
+      "priority": 2
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "gpt-6.2-sol",
+      "display_name": "gpt 6.2 sol",
+      "priority": 3,
+      "description": "Modell-ID: gpt-6.2-sol\nLokales Modell über api_gateway_example_net. Kontext: 400000 Token (/v1/models).",
+      "visibility": "list",
+      "context_window": 400000,
+      "max_context_window": 400000
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "gpt-oss-20b",
+      "display_name": "GPT-OSS 20B",
+      "priority": 4,
+      "description": "Modell-ID: gpt-oss-20b\nLokales Modell über api_gateway_example_net. Kontext: 131072 Token (/v1/models).",
+      "visibility": "list",
+      "context_window": 131072,
+      "max_context_window": 131072
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "dup/Model-7b",
+      "display_name": "Model 7B",
+      "priority": 5,
+      "description": "Modell-ID: dup/Model-7b\nLokales Modell über api_gateway_example_net. Kontext: 1000 Token (/v1/models).",
+      "visibility": "list",
+      "context_window": 1000,
+      "max_context_window": 1000
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "other/Model-7b",
+      "display_name": "Model 7B (2)",
+      "priority": 6,
+      "description": "Modell-ID: other/Model-7b\nLokales Modell über api_gateway_example_net. Kontext: 1000 Token (/v1/models).",
+      "visibility": "list",
+      "context_window": 1000,
+      "max_context_window": 1000
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "new-local",
+      "display_name": "new local",
+      "priority": 7,
+      "description": "Modell-ID: new-local\nLokales Modell über api_gateway_example_net. Kontext nicht gemeldet; vorläufiges Limit: 32768 Token.",
+      "visibility": "list",
+      "context_window": 32768,
+      "max_context_window": 32768
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": "xhigh",
+      "supported_reasoning_levels": [
+        {
+          "effort": "none",
+          "description": "Thinking aus: direkte Antwort ohne Reasoning."
+        },
+        {
+          "effort": "low",
+          "description": "Geringer Reasoning-Aufwand: auf Geschwindigkeit und Kosten optimiert."
+        },
+        {
+          "effort": "medium",
+          "description": "Mittlerer Reasoning-Aufwand: ausgewogen zwischen Genauigkeit und Geschwindigkeit."
+        },
+        {
+          "effort": "xhigh",
+          "description": "Sehr hoher Reasoning-Aufwand: gründliche Analyse komplexer Aufgaben; Qwen-Standard."
+        }
+      ],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "unsloth/Qwen3.8-27B-MTP-GGUF:UD-Q4_K_XL-Fix",
+      "display_name": "Qwen 3.8 27B MTP Q4",
+      "custom_key": [
+        1,
+        2
+      ],
+      "priority": 8,
+      "description": "Modell-ID: unsloth/Qwen3.8-27B-MTP-GGUF:UD-Q4_K_XL-Fix\nLokales Modell über api_gateway_example_net. Kontext: 262144 Token (/v1/models).",
+      "visibility": "list",
+      "context_window": 262144,
+      "max_context_window": 262144
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": "xhigh",
+      "supported_reasoning_levels": [
+        {
+          "effort": "none",
+          "description": "Thinking aus: direkte Antwort ohne Reasoning."
+        },
+        {
+          "effort": "low",
+          "description": "Geringer Reasoning-Aufwand: auf Geschwindigkeit und Kosten optimiert."
+        },
+        {
+          "effort": "medium",
+          "description": "Mittlerer Reasoning-Aufwand: ausgewogen zwischen Genauigkeit und Geschwindigkeit."
+        },
+        {
+          "effort": "xhigh",
+          "description": "Sehr hoher Reasoning-Aufwand: gründliche Analyse komplexer Aufgaben; Qwen-Standard."
+        }
+      ],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL-Fix",
+      "display_name": "Qwen 3.8 27B Q4",
+      "priority": 9,
+      "description": "Modell-ID: unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL-Fix\nLokales Modell über api_gateway_example_net. Kontext: 262144 Token (/v1/models).\nFähigkeiten: Bildeingabe: ja.",
+      "visibility": "list",
+      "context_window": 262144,
+      "max_context_window": 262144
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": "xhigh",
+      "supported_reasoning_levels": [
+        {
+          "effort": "none",
+          "description": "Thinking aus: direkte Antwort ohne Reasoning."
+        },
+        {
+          "effort": "low",
+          "description": "Geringer Reasoning-Aufwand: auf Geschwindigkeit und Kosten optimiert."
+        },
+        {
+          "effort": "medium",
+          "description": "Mittlerer Reasoning-Aufwand: ausgewogen zwischen Genauigkeit und Geschwindigkeit."
+        },
+        {
+          "effort": "xhigh",
+          "description": "Sehr hoher Reasoning-Aufwand: gründliche Analyse komplexer Aufgaben; Qwen-Standard."
+        }
+      ],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "qwen3.8-best-loaded",
+      "display_name": "Qwen 3.8 Best Loaded",
+      "priority": 10,
+      "description": "Modell-ID: qwen3.8-best-loaded\nLokales Modell über api_gateway_example_net. Kontext: 131072 Token (/v1/models).\nFähigkeiten: Bildeingabe: ja; Bildgenerierung: nein; Bildbearbeitung: nein; Tool-Nutzung: ja.",
+      "visibility": "list",
+      "context_window": 131072,
+      "max_context_window": 131072
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "x"
+        }
+      ],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "vision-local",
+      "display_name": "straße",
+      "priority": 11,
+      "description": "Modell-ID: vision-local\nLokales Modell über api_gateway_example_net. Kontext nicht gemeldet; vorläufiges Limit: 32768 Token.\nFähigkeiten: Bildeingabe: nein.",
+      "visibility": "list",
+      "context_window": 32768,
+      "max_context_window": 32768
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "STRASSE-local",
+      "display_name": "STRASSE local",
+      "priority": 12,
+      "description": "Modell-ID: STRASSE-local\nLokales Modell über api_gateway_example_net. Kontext: 4096 Token (/v1/models).",
+      "visibility": "list",
+      "context_window": 4096,
+      "max_context_window": 4096
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "zeta-local",
+      "display_name": "zeta local",
+      "priority": 13,
+      "description": "Modell-ID: zeta-local\nLokales Modell über api_gateway_example_net. Kontext: 8192 Token (/v1/models).\nFähigkeiten: Bildgenerierung: nein; Tool-Nutzung: ja.",
+      "visibility": "list",
+      "context_window": 8192,
+      "max_context_window": 8192
+    },
+    {
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
+      "model_messages": null,
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
+      "shell_type": "shell_command",
+      "supported_in_api": true,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "effective_context_window_percent": 90,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_image_detail_original": false,
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "slug": "old-local",
+      "display_name": "Ärger Modell",
+      "visibility": "list",
+      "context_window": 65536.0,
+      "max_context_window": 65536.0,
+      "priority": 14,
+      "description": "Modell-ID: old-local\nLokales Modell über api_gateway_example_net. Kontext nicht gemeldet; vorläufiges Limit: 65536 Token."
+    },
+    {
+      "slug": "gpt-5.4",
+      "display_name": "GPT-5.4",
+      "description": "Older official",
+      "visibility": "hide",
+      "priority": 2.0,
+      "supported_in_api": true,
+      "context_window": 272000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true,
+      "base_instructions": "Old prompt"
+    },
+    {
+      "slug": "internal-model",
+      "visibility": "hide",
+      "supported_in_api": true,
+      "base_instructions": "Internal"
+    },
+    {
+      "slug": "removed-local",
+      "display_name": "Keep me",
+      "visibility": "hide"
+    }
+  ]
+}

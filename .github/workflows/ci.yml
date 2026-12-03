@@ -2,7 +2,8 @@
 # Copyright (C) 2026 OnPrem AI Gateway contributors
 #
 # Continuous integration: format check, lint, build, and test for the Go
-# backend + server-agent and the React/TypeScript frontend; the docs
+# modules (backend, server-agent, gateway-connect) and the React/TypeScript
+# frontend; the docs
 # consistency check; the offline tests of the local Sonar tooling; the offline
 # test of the opencode config generator (gen-opencode-config.sh); the
 # e2e:runtime Playwright suite; and the e2e:rpc-cluster suite against a real
@@ -19,7 +20,7 @@ permissions:
 
 jobs:
   go:
-    name: Go (backend + agent)
+    name: Go (backend + agent + connect)
     runs-on: ubuntu-latest
     # The store conformance suite runs against every driver, but its PostgreSQL
     # leg SKIPS itself unless OP_AI_GATEWAY_TEST_POSTGRES_DSN is set. Without
@@ -88,6 +89,16 @@ jobs:
           golangci-lint fmt --diff
           golangci-lint run
           go test ./...
+      - name: Format check + lint + test (gateway-connect)
+        working-directory: gateway-connect
+        run: |
+          golangci-lint fmt --diff
+          golangci-lint run
+          go test ./...
+          # The tool ships for Windows and macOS too; the Linux runner
+          # compiles neither GOOS's files otherwise.
+          GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...
 
   docs:
     name: Docs (links, index, openapi)

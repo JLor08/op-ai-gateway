@@ -37,6 +37,7 @@ import type { MessageKey, NavItem, PortalApi, Translation, View } from './shared
 import { Dashboard } from './Dashboard';
 import { Chat } from './Chat';
 import { TokenList } from './TokenList';
+import { ConnectAppsSection } from './ConnectAppsSection';
 import { Activity } from './Activity';
 import { ModelList } from './ModelList';
 import { ModelGroupSection } from './ModelGroupSection';
@@ -156,17 +157,20 @@ export const viewRegistry: Record<View, ViewEntry> = {
     icon: KeyRound,
     gate: alwaysVisible,
     render: (ctx) => (
-      <TokenList
-        t={ctx.t}
-        api={ctx.api}
-        tokens={ctx.tokens}
-        setTokens={ctx.setTokens}
-        role={ctx.role}
-        models={ctx.models}
-        servers={ctx.servers}
-        vendorAccountsEnabled={ctx.vendorAccountsEnabled}
-        loading={ctx.loading}
-      />
+      <>
+        <TokenList
+          t={ctx.t}
+          api={ctx.api}
+          tokens={ctx.tokens}
+          setTokens={ctx.setTokens}
+          role={ctx.role}
+          models={ctx.models}
+          servers={ctx.servers}
+          vendorAccountsEnabled={ctx.vendorAccountsEnabled}
+          loading={ctx.loading}
+        />
+        <ConnectAppsSection t={ctx.t} api={ctx.api} />
+      </>
     ),
   },
   projects: {

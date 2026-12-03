@@ -23,6 +23,7 @@ data/
 gateway/frontend/coverage/
 gateway/backend/coverage.out
 server-agent/coverage.out
+gateway-connect/coverage.out
 
 # macOS
 .DS_Store

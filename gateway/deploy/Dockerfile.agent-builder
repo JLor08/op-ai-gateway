@@ -22,7 +22,13 @@ WORKDIR /src
 COPY server-agent/go.mod server-agent/go.sum ./
 RUN go mod download
 COPY server-agent/ ./
+# Second module: gateway-connect (the operator-side connect CLI), built by the same
+# script into /agents/connect. Same layering and the same baked-in module cache.
+WORKDIR /src-connect
+COPY gateway-connect/go.mod gateway-connect/go.sum ./
+RUN go mod download
+COPY gateway-connect/ ./
 COPY gateway/deploy/build-agents.sh /usr/local/bin/build-agents.sh
 RUN chmod +x /usr/local/bin/build-agents.sh
-ENV AGENT_SRC_DIR=/src AGENT_OUT_DIR=/agents
+ENV AGENT_SRC_DIR=/src CONNECT_SRC_DIR=/src-connect AGENT_OUT_DIR=/agents
 ENTRYPOINT ["/usr/local/bin/build-agents.sh"]

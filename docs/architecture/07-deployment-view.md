@@ -11,7 +11,7 @@ Built from the `gateway/` build context (`gateway/deploy/`):
 |---|---|---|
 | **backend** (`Dockerfile.backend`) | `gcr.io/distroless/static-debian13:nonroot` | The static, CGO-free `op-ai-gateway` binary; a `/data` volume; the baked `deploy/themes/` at `/themes`; a `-healthcheck` subcommand for the container HEALTHCHECK (no shell in distroless). |
 | **frontend** (`Dockerfile.frontend`) | nginx | The built SPA served under `/portal/`, reverse-proxying backend paths (path-split mirrors the Vite dev/preview proxy: `/portal/*` → SPA, backend paths → gateway, `/` → `/portal/`). |
-| **agent-builder** (`Dockerfile.agent-builder`) | golang | One-shot cross-compiler that produces the `server-agent` binaries offered for download. |
+| **agent-builder** (`Dockerfile.agent-builder`) | golang | One-shot cross-compiler that produces the `server-agent` and `gateway-connect` binaries offered for download ([§7.7](#77-gateway-connect-distribution)). |
 | **netbird sidecar** (`Dockerfile.netbird`) | NetBird client | The stock client plus a small entrypoint wrapper that accepts a setup key at runtime via a shared-volume file. |
 
 ## 7.2 Docker Compose
@@ -180,3 +180,68 @@ sessions included), (opportunistic) benchmark scheduling, and the cluster
 reconciler, which every 30 s, at boot and whenever a runtime document was pushed
 or a head exited starts the llama.cpp RPC cluster heads that should be up
 ([Agent-Managed Model Runtime §3.7](cross-cutting/agent-runtime-manager.md#37-the-gateways-half-of-a-cluster)).
+
+## 7.7 gateway-connect distribution
+
+`gateway-connect` ([§5.5](05-building-block-view.md#55-level-2--gateway-connect-components))
+runs on colleagues' workstations, not on the gateway host. It reaches the
+gateway only through its normal API address.
+
+**Build.** The `agent-builder` image (`BUILD_AGENTS` gate, `gateway/deploy/build-agents.sh`)
+cross-compiles the module for the same six targets (linux, darwin, windows ×
+amd64, arm64) as the agent, with `CGO_ENABLED=0` and the version from
+`gateway-connect/internal/version`. Output goes to `<agent binary dir>/connect/`
+with its own `manifest.json` (key `version`, same schema as the agent
+manifest). The agent output is unchanged. When the directory is absent the
+portal shows an empty state, but the config download still works.
+
+**Routes** (`internal/gateway/connect_binaries.go`; full table in
+[HTTP API Surface](reference/api-surface.md)):
+
+| Route | Auth | Serves |
+|---|---|---|
+| `GET /api/portal/connect-binaries` | session, `gateway:use` | manifest and the gateway URL |
+| `GET /api/portal/connect-binaries/{os-arch}` and `/config` | session, `gateway:use` | one binary (whitelisted `os-arch`) or `gateway-connect.json` |
+| `GET /api/connect/v1/download/{os-arch\|manifest\|config}` | `Authorization: Bearer <API token>` with `gateway:use` | the same, for `curl`/PowerShell |
+
+The token route is registered on the main mux only and is **not** behind the
+NetBird agent gate (`NetbirdAgentDownloadOnly` concerns server-agents):
+workstations are not on the mesh. A service token with only `llm:invoke` gets
+403.
+
+**Config URL.** `gateway-connect.json` (`schema`, `gateway_url`,
+`auth_scheme`) is generated per response and never carries a token or user
+identity. The URL is the origin (`scheme://host[:port]`) of `config.PublicURL`:
+its path is dropped, because the documented deployments set it to the portal
+URL (`…/portal`) and the tool adds its own API paths. That origin is used when
+it carries no userinfo, query or fragment, is HTTPS (or HTTP on a loopback
+host), is not the shipped default `http://localhost:8080` (with or without a
+path, so `http://localhost:8080/portal` counts as unset too), and — for a
+loopback host — the request itself comes from a loopback origin (a remote
+client cannot use `localhost`). Otherwise the origin the caller used to reach
+the portal is used, under the same rules and without a path; if neither
+qualifies the endpoint answers `409 connect.gateway_url_unavailable` and the
+portal shows a notice instead of the config button. The mesh URL is never put
+into the file. The config, list and manifest responses carry
+`Cache-Control: no-store`; a connect manifest that exists but does not parse is
+logged as a warning and listed as no binaries.
+
+**Download flow and macOS Gatekeeper.** Browsers set `com.apple.quarantine`, and
+Gatekeeper rejects a binary that is not Developer-ID-signed and notarised
+(Go's automatic ad-hoc signature does not count). `curl` sets no quarantine
+attribute, so the portal leads with the terminal command on macOS and keeps the
+browser button secondary. The command never contains a token: the POSIX form
+reads it hidden (`stty -echo; read -r`, portable between bash and zsh) inside
+a subshell and hands it to `curl -H @-` through the `printf` builtin, the
+PowerShell form uses `Read-Host -AsSecureString`, so the token stays out of
+the shell history and of every process's argv; without a gateway URL both
+omit the config download. A browser download of the program is saved as
+`gateway-connect` (`gateway-connect.exe`), and the hint names that file with
+`chmod +x` (browsers drop the execute bit), `xattr -d com.apple.quarantine`
+and "Dennoch öffnen" in System Settings. The same ordering and hint apply to
+the server-agent section, which names the file its download is saved as
+(the manifest filename, e.g. `server-agent-darwin-arm64`). Windows SmartScreen needs "Weitere Informationen →
+Trotzdem ausführen". The binaries are not patched at download time (that would
+break the ad-hoc signature and the manifest SHA-256), which is why the URL
+travels in a separate file. See
+[ADR-124](09-architecture-decisions.md#adr-124--gateway-connect-generic-binary--downloaded-url-config-no-code-signing).

@@ -13,18 +13,20 @@ test: test-go test-ui
 lint-install:
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 
-# Format both Go modules in place (gofumpt + goimports via golangci-lint).
+# Format all Go modules in place (gofumpt + goimports via golangci-lint).
 fmt:
 	cd gateway/backend && golangci-lint fmt
 	cd server-agent && golangci-lint fmt
+	cd gateway-connect && golangci-lint fmt
 
-# Everything lintable: both Go modules, then the documentation corpus.
+# Everything lintable: all Go modules, then the documentation corpus.
 lint: lint-go lint-docs
 
-# Lint both Go modules against .golangci.yml.
+# Lint all Go modules against .golangci.yml.
 lint-go:
 	cd gateway/backend && golangci-lint run
 	cd server-agent && golangci-lint run
+	cd gateway-connect && golangci-lint run
 
 # Docs consistency: intra-repo markdown links and anchors, the
 # docs/architecture index, and the OpenAPI refs. bash + git + awk only;
@@ -36,17 +38,19 @@ lint-docs:
 lint-fix:
 	cd gateway/backend && golangci-lint run --fix
 	cd server-agent && golangci-lint run --fix
+	cd gateway-connect && golangci-lint run --fix
 
 # Install the repo's git hooks (pre-commit: fmt-check + lint).
 hooks:
 	git config core.hooksPath scripts/git-hooks
 
-# Both Go modules, mirroring CI, which tests them in separate steps. The
+# All Go modules, mirroring CI, which tests them in separate steps. The
 # name says `go`, not `backend`: a target that silently skipped server-agent
 # gave a local run false confidence about the module CI does cover.
 test-go:
 	cd gateway/backend && go test ./...
 	cd server-agent && go test ./...
+	cd gateway-connect && go test ./...
 
 test-ui:
 	cd gateway/frontend && npm test

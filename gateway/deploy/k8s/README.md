@@ -25,8 +25,8 @@ enrollment wrapper, which this pod runs too); the Kubernetes packaging itself is
 | `configmap.yaml` | `ConfigMap op-gateway-config` — non-secret `OP_AI_GATEWAY_*` env + `NB_MANAGEMENT_URL`/`NB_HOSTNAME` |
 | `secret.example.yaml` | **template** `Secret op-gateway-secrets` (CHANGE-ME placeholders) — **NOT** in the kustomization; apply separately |
 | `nginx-configmap.yaml` | `ConfigMap op-gateway-nginx` — the nginx SPA+proxy config (static upstream `op-gateway-backend:8080`) |
-| `pvc.yaml` | `op-gateway-netbird-state` (→ `/var/lib/netbird`) + `op-gateway-data` (→ `/data`) + `op-gateway-agent-bin` (→ `/agents`, the cross-compiled server-agent download binaries), all RWO |
-| `gateway.yaml` | `Deployment op-gateway` — custom `netbird` sidecar + `backend` in one pod, `replicas:1` + `strategy: Recreate`, shared in-memory `netbird-key` emptyDir for the self-enroll key handoff; a one-shot `agent-builder` initContainer cross-compiles the downloadable server-agent binaries into `op-gateway-agent-bin` when `BUILD_AGENTS=true` (see §9) |
+| `pvc.yaml` | `op-gateway-netbird-state` (→ `/var/lib/netbird`) + `op-gateway-data` (→ `/data`) + `op-gateway-agent-bin` (→ `/agents`, the cross-compiled server-agent and gateway-connect download binaries, the latter under `connect/`), all RWO |
+| `gateway.yaml` | `Deployment op-gateway` — custom `netbird` sidecar + `backend` in one pod, `replicas:1` + `strategy: Recreate`, shared in-memory `netbird-key` emptyDir for the self-enroll key handoff; a one-shot `agent-builder` initContainer cross-compiles the downloadable server-agent and gateway-connect binaries into `op-gateway-agent-bin` when `BUILD_AGENTS=true` (see §9) |
 | `backend-service.yaml` | `Service op-gateway-backend` (ClusterIP `:8080` only) |
 | `web.yaml` | `Deployment op-gateway-web` (nginx SPA) + `Service op-gateway-web` (`:80`) |
 | `postgres.yaml` | `StatefulSet op-gateway-db` (postgres:17-alpine) + headless `Service op-gateway-db` (`:5432`) |
@@ -264,10 +264,10 @@ re-selection needed**. The backend auto-migrates the DB schema on start
 `kubectl -n op-ai-gateway rollout restart deploy/op-gateway`.
 
 **Downloadable agent binaries.** The `agent-builder` initContainer rebuilds the
-`server-agent` download binaries only when `BUILD_AGENTS: "true"` in the ConfigMap;
+`server-agent` and `gateway-connect` download binaries only when `BUILD_AGENTS: "true"` in the ConfigMap;
 otherwise it is an instant no-op and the `op-gateway-agent-bin` PVC keeps the last
 build across restarts. Set it to `"true"` (and bump the `op-ai-gateway-agent-builder`
-image if the agent source changed) only when you want a fresh build, then
+image if the agent or gateway-connect source changed) only when you want a fresh build, then
 `kubectl apply -k …` — the pod re-runs the init build once. A first apply with
 `BUILD_AGENTS` unset/`"false"` leaves the PVC empty until you build once. Operators
 download a binary from the per-server **Server-Reporting-Agent** area in the portal,

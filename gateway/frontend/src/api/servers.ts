@@ -246,6 +246,14 @@ export type AgentBinaries = {
   agent_download_base: string;
 };
 
+export type ConnectBinaries = {
+  version: string;
+  go_version: string;
+  built_at: string;
+  binaries: AgentBinaryEntry[];
+  gateway_url: string;
+};
+
 export type CreateServerRequest = {
   name: string;
   domain: string;
@@ -714,6 +722,25 @@ function benchmarkModeSuffix(mode?: string): string {
   return mode ? `?mode=${encodeURIComponent(mode)}` : '';
 }
 
+// downloadPortalBlob fetches a session-authenticated binary and maps a failed
+// response onto PortalApiError (shared by the agent and connect downloads).
+async function downloadPortalBlob(fetcher: Fetcher, path: string): Promise<Blob> {
+  const response = await fetcher(path, { credentials: 'include' });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    const error =
+      payload && typeof payload === 'object'
+        ? (payload as { error?: { code?: string; message?: string } }).error
+        : undefined;
+    throw new PortalApiError(
+      response.status,
+      error?.code ?? 'request.failed',
+      error?.message ?? 'download failed',
+    );
+  }
+  return response.blob();
+}
+
 export function serversApi(fetcher: Fetcher) {
   return {
     // GET the decimated per-server performance history window.
@@ -846,24 +873,12 @@ export function serversApi(fetcher: Fetcher) {
         },
       ),
     agentBinaries: () => request<AgentBinaries>(fetcher, '/api/portal/agent-binaries'),
-    downloadAgentBinary: async (target: string): Promise<Blob> => {
-      const response = await fetcher(`/api/portal/agent-binaries/${encodeURIComponent(target)}`, {
-        credentials: 'include',
-      });
-      if (!response.ok) {
-        const payload = await response.json().catch(() => null);
-        const error =
-          payload && typeof payload === 'object'
-            ? (payload as { error?: { code?: string; message?: string } }).error
-            : undefined;
-        throw new PortalApiError(
-          response.status,
-          error?.code ?? 'request.failed',
-          error?.message ?? 'download failed',
-        );
-      }
-      return response.blob();
-    },
+    downloadAgentBinary: (target: string) =>
+      downloadPortalBlob(fetcher, `/api/portal/agent-binaries/${encodeURIComponent(target)}`),
+    connectBinaries: () => request<ConnectBinaries>(fetcher, '/api/portal/connect-binaries'),
+    downloadConnectBinary: (target: string) =>
+      downloadPortalBlob(fetcher, `/api/portal/connect-binaries/${encodeURIComponent(target)}`),
+    downloadConnectConfig: () => downloadPortalBlob(fetcher, '/api/portal/connect-binaries/config'),
     // The distinct gateway models a specific server offers, gated on the caller
     // MANAGING that server (404-no-leak for a non-manager or unknown id). Used to
     // narrow the model dropdown once a server override (token/chat) is selected.

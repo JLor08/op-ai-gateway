@@ -64,8 +64,18 @@ own licenses, listed below. This file is generated; regenerate it with
 | `github.com/tklauser/go-sysconf` | BSD-3-Clause | https://github.com/tklauser/go-sysconf/blob/v0.3.16/LICENSE |
 | `github.com/tklauser/numcpus` | Apache-2.0 | https://github.com/tklauser/numcpus/blob/v0.11.0/LICENSE |
 | `github.com/yusufpapurcu/wmi` | MIT | https://github.com/yusufpapurcu/wmi/blob/v1.2.4/LICENSE |
-| `golang.org/x/sys/unix` | BSD-3-Clause | https://cs.opensource.google/go/x/sys/+/v0.41.0:LICENSE |
-| `golang.org/x/sys/windows` | BSD-3-Clause | https://cs.opensource.google/go/x/sys/+/v0.41.0:LICENSE |
+| `golang.org/x/sys/unix` | BSD-3-Clause | https://cs.opensource.google/go/x/sys/+/v0.47.0:LICENSE |
+| `golang.org/x/sys/windows` | BSD-3-Clause | https://cs.opensource.google/go/x/sys/+/v0.47.0:LICENSE |
+
+## Gateway-Connect (Go module `op-ai-gateway-connect`)
+
+| Module | License | Source |
+|--------|---------|--------|
+| `golang.org/x/net/idna` | BSD-3-Clause | https://cs.opensource.google/go/x/net/+/v0.63.0:LICENSE |
+| `golang.org/x/sys/unix` | BSD-3-Clause | https://cs.opensource.google/go/x/sys/+/v0.50.0:LICENSE |
+| `golang.org/x/sys/windows` | BSD-3-Clause | https://cs.opensource.google/go/x/sys/+/v0.50.0:LICENSE |
+| `golang.org/x/term` | BSD-3-Clause | https://cs.opensource.google/go/x/term/+/v0.48.0:LICENSE |
+| `golang.org/x/text` | BSD-3-Clause | https://cs.opensource.google/go/x/text/+/v0.44.0:LICENSE |
 
 ## Frontend (npm package `op-ai-gateway-portal`)
 

@@ -15,6 +15,7 @@ flowchart TB
         db[("PostgreSQL / SQLite")]
     end
     agent["Server-Agent<br/>op-ai-server-agent (Go)"]
+    connect["gateway-connect<br/>op-ai-gateway-connect (Go)"]
     ai["AI server<br/>Ollama / llama.cpp / vLLM"]
 
     client --> nginx
@@ -24,6 +25,7 @@ flowchart TB
     gw --> db
     gw <-->|"dispatch + telemetry"| agent
     agent --> ai
+    connect -->|"GET /v1/models, /anthropic/v1/models"| nginx
     gw -->|"or direct dispatch"| ai
 ```
 
@@ -33,6 +35,7 @@ flowchart TB
 | **Portal SPA** | React 19 + TypeScript + Vite + MUI | Administration, server/model management, analytics, chat playground. Served under `/portal/`. |
 | **nginx (frontend image)** | nginx | Serves the built SPA and reverse-proxies backend paths (path-split mirrors the Vite dev proxy). |
 | **Server-Agent** | Go (`op-ai-server-agent`) | Host/GPU/power/temperature/hardware telemetry; optional mesh-TLS proxy in front of the AI server. Imports nothing from the gateway. |
+| **gateway-connect** | Go (`op-ai-gateway-connect`) | Client-side setup program run on a colleague's workstation: connects Claude Desktop, Claude Code and Codex to the gateway. Imports nothing from the gateway; downloaded from the portal ([§5.5](#55-level-2--gateway-connect-components)). |
 | **Store** | PostgreSQL / SQLite (memory for dev) | All persistent state, behind one dialect seam. |
 
 ## 5.2 Level 2 — Gateway backend components
@@ -369,3 +372,37 @@ analysable at all:
 The package name shadows the standard library's `runtime`, so importers alias it
 (`runtimectl`). Its only allowed module-internal import is `internal/gwapi` — see
 [Architecture Tests](cross-cutting/architecture-tests.md).
+
+## 5.5 Level 2 — gateway-connect components
+
+`gateway-connect/` is the third Go module (`op-ai-gateway-connect`, go 1.26,
+`CGO_ENABLED=0`, dependencies `golang.org/x/term`, `x/text`, `x/net` (IDNA)
+and the indirect `x/sys`). It
+imports nothing from the gateway or the agent and replaces the former Python
+setup scripts. One generic binary per OS/architecture is configured by a
+separate, downloaded `gateway-connect.json`
+([ADR-124](09-architecture-decisions.md#adr-124--gateway-connect-generic-binary--downloaded-url-config-no-code-signing)).
+Applications are pluggable *targets*: adding one is a new package and one
+registry line in `main.go`.
+
+| Package | Responsibility |
+|---|---|
+| `main.go`, `main_signal.go`, `signals_*.go` | Wiring; signal handling that restores the terminal and, when a prompt (token, line or menu) is waiting for input, exits 130 at once, otherwise cancels the run and waits up to 5 s so file transactions finish whole. |
+| `internal/cli` | Flag parsing, the interactive menu, `status` and the `<target> <action>` dispatch. Global flags `--url --config --timeout --dry-run`; target flags are declared per target. |
+| `internal/connectcfg` | Locates and parses `gateway-connect.json` (`--config` → next to the resolved executable → current directory) and resolves the URL (`--url` → file → prompt). The file is untrusted input. |
+| `internal/gwurl` | URL normalisation and validation: HTTPS, or HTTP on loopback only; no userinfo, query or fragment. |
+| `internal/gatewayapi` | HTTP client for `/v1/models` and `/anthropic/v1/models` (bearer or `x-api-key`, timeout, **no redirects**); maps 401/403 to the "token rejected" error. `FlavorOpenAI` serves the Codex catalog. |
+| `internal/prompt` | Masked token input (raw terminal; one `*` per character; aborts when raw mode is unavailable instead of echoing), menu and yes/no prompts. |
+| `internal/fsx` | Private atomic writes (0600; Windows ACL through `icacls`), snapshot comparison with a per-write concurrent-edit re-check, backup directories with a description file named by the caller (`state.json` for the Claude targets, `restore-info.json` for Codex), rollback. |
+| `internal/jsonobj` | Insertion-order-preserving JSON object with a Python-identical encoder, so user-edited files such as `claude_desktop_config.json` keep their key order. |
+| `internal/claudecat` | Shared Claude model-catalog logic for both Claude targets: fetching, alias detection, short names, `Loaded`/`MTP` labels, ordering. |
+| `internal/targetutil` | Helpers shared by the targets (user errors, path expansion, snapshots, JSON helpers). |
+| `internal/target` | The `Target` interface (`ID`, `Title`, `Supports`, `Flags`, `NeedsCredentials`, `Status`, `Setup`, `Switch`, `Update`; an action can be declared unsupported so the menu hides it), the optional `Preflighter` (`PreflightSetup`: checks the URL and the application before the token prompt), and a test fake. |
+| `internal/target/claudedesktop` | Config-library profile, `_meta.json`, `deploymentMode`, alias manifest `~/.claude/desktop-gateway-models.json`. |
+| `internal/target/claudecode` | `settings.json` managed keys, `modelPicker`, embedded Anthropic reference descriptions, and the on/off switch with `gateway-switch-state.json` (new behaviour, no Python reference). |
+| `internal/target/codex` | Native Codex locator (macOS: `/Applications` and `~/Applications` app bundles before `PATH`), `app-server --stdio` (`config/read`, `config/batchWrite`), `debug models`, catalog build, staged validation in a private temporary `CODEX_HOME` (a copy that could not be removed is reported, as it holds the token), switch state; backups `gateway-setup-…` (setup, switch) and `model-catalog-sync-…` (update) with `restore-info.json`. |
+| `internal/version` | The `Version` constant on a single line: the builder reads it with `sed` for the manifest, and the program compiles it in (no `-ldflags -X`). |
+
+Backend side: `internal/gateway/connect_binaries.go` serves the builder output
+([§7.7](07-deployment-view.md#77-gateway-connect-distribution)); the portal side
+is `ConnectAppsSection.tsx` in the API-Tokens view.

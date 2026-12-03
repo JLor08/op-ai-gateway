@@ -3,7 +3,7 @@
 
 # golangci-lint v2 configuration for OnPrem AI Gateway.
 # Run per module: `cd gateway/backend && golangci-lint run` and likewise in
-# `server-agent`. Format with `golangci-lint fmt`. See `make lint` / `make fmt`.
+# `server-agent` and `gateway-connect`. Format with `golangci-lint fmt`. See `make lint` / `make fmt`.
 version: "2"
 
 run:

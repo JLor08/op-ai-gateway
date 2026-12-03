@@ -1894,6 +1894,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/totp/", s.handlePortalTOTPItem)
 	s.mux.HandleFunc("/api/portal/agent-binaries", s.handlePortalAgentBinaries)
 	s.mux.HandleFunc("/api/portal/agent-binaries/", s.handlePortalAgentBinaryDownload)
+	s.mux.HandleFunc("/api/portal/connect-binaries", s.handlePortalConnectBinaries)
+	s.mux.HandleFunc("/api/portal/connect-binaries/", s.handlePortalConnectBinaryDownload)
+	// Token-authenticated gateway-connect download: main mux only, deliberately
+	// NOT behind the NetBird agent gate (workstations are not on the mesh).
+	s.mux.HandleFunc("/api/connect/v1/download/", s.handleConnectDownload)
 	// The ACME challenge route is PUBLIC + unauthenticated (Let's Encrypt
 	// validates anonymously) and deliberately NOT gated by netbird_only --
 	// public reachability is this feature's precondition, so it must stay

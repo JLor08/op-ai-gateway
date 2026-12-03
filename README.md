@@ -123,6 +123,12 @@ servers, models, launch specifications, users, and policies in a bilingual
   GPU, power, temperature, and hardware-inventory telemetry over
   HTTP/WebSocket; agent binaries and ready-to-use configs are downloadable
   through the gateway (portal, or the agent-token endpoint over the mesh).
+- **gateway-connect**: a cross-compiled setup program (macOS, Windows, Linux)
+  that connects Claude Desktop, Claude Code and Codex (app and CLI) to the
+  gateway: setup with masked token entry, switch the gateway on and off, and
+  update the model list. It is downloaded from the portal's **API-Tokens**
+  view together with a token-free config file that carries the gateway URL
+  (see the German user guide, [`gateway-connect/README.md`](gateway-connect/README.md)).
 - Optional **NetBird mesh** integration with gateway-managed peers and access
   policies, and certificates issued and rotated by the gateway (ACME or its
   own internal CA) for the edge and the mesh, including a TLS-terminating
@@ -296,6 +302,8 @@ Create an API token in the portal (**API Tokens**), then:
 | opencode | `scripts/gen-opencode-config.sh --url http://<gateway> --token <api-token>` writes an `opencode.json` with each model's context window |
 | Generic / mixed | Unprefixed `/v1/*` accepts both flavors' inference calls |
 
+**Claude Desktop, Claude Code and Codex in one step:** download `gateway-connect` from the portal's **API-Tokens** view (section "Anwendungen anbinden") and run it; it asks for the token with masked input and sets up the three applications, switches between gateway and normal account, and updates the model list. See the German user guide [`gateway-connect/README.md`](gateway-connect/README.md).
+
 ```bash
 curl -s http://localhost:8080/openai/v1/chat/completions \
   -H 'Authorization: Bearer <your-api-token>' \
@@ -345,11 +353,11 @@ The Server-Agent is its own Go module: build and test it with
 ### Tests & quality gates
 
 ```bash
-make test        # both Go modules (gateway + server-agent) and the frontend unit tests
+make test        # all three Go modules (gateway, server-agent, gateway-connect) and the frontend unit tests
 ```
 
 ```bash
-make lint        # golangci-lint on both Go modules + the docs consistency check (make fmt to format)
+make lint        # golangci-lint on all three Go modules + the docs consistency check (make fmt to format)
 ```
 
 ```bash
@@ -368,10 +376,10 @@ live in `gateway/e2e` as npm scripts. CI runs two of them: `e2e:runtime`
 real llama.cpp cluster: a `llama-server` head and a `ggml-rpc-server` member,
 each behind its own Server-Agent); every other suite, including the base
 suite, is a local-only gate. Besides those two e2e jobs, CI runs the Go job
-(format, lint, tests for both modules), the frontend job (format, lint, build,
+(format, lint, tests for all Go modules), the frontend job (format, lint, build,
 tests), the docs consistency check, and the offline tests of the Sonar scripts
 and of the opencode config generator. Architecture tests (frozen dependency
-rules for both Go modules and the frontend) run inside the normal test
+rules for the Go modules and the frontend) run inside the normal test
 suites, and a local, headless **SonarQube quality gate** is available via
 `make sonar-up` / `make sonar-gate`, with `make sonar-findings` /
 `make sonar-branch-findings` naming the findings a branch introduced. The full
@@ -394,6 +402,7 @@ Everything is configured through `OP_AI_GATEWAY_*` environment variables
 | **Portal** | `gateway/frontend/` (React + TypeScript + Vite + MUI) | Administration, server/model/runtime management, analytics, and the chat (text, image, speech, transcription, Voice Chat). Served under `/portal/`. |
 | **E2E tests** | `gateway/e2e/` (Playwright) | The end-to-end suites against a real gateway and the built portal. |
 | **Server-Agent** | `server-agent/` (Go module `op-ai-server-agent`) | Standalone binary installed next to an AI server; reports host/GPU/power/temperature/hardware telemetry, can terminate mesh TLS in front of the local server, and starts/stops the local model server processes (and RPC cluster members) on demand. See [`server-agent/README.md`](server-agent/README.md). |
+| **gateway-connect** | `gateway-connect/` (Go module `op-ai-gateway-connect`) | Cross-compiled client setup program (no Python): connects Claude Desktop, Claude Code and Codex to the gateway; offered for download in the portal. See [`gateway-connect/README.md`](gateway-connect/README.md) (German user guide). |
 | **Deploy** | `gateway/deploy/` | Dockerfiles, `docker-compose*.yml`, `k8s/`, `k8s-no-netbird/`, `nginx/`, deployable `themes/`, and operator runbooks. See [`gateway/deploy/README.md`](gateway/deploy/README.md). |
 | **Docs** | `docs/architecture/` | arc42 architecture documentation — the reference for how the system is built and why. |
 | **Scripts** | `scripts/` | The dev stack, the docs consistency check, the opencode config generator, the Sonar gate, git hooks. |
@@ -420,7 +429,7 @@ Everything is configured through `OP_AI_GATEWAY_*` environment variables
 
 Issues and pull requests are welcome. Before submitting, please run
 `make lint` and `make test` (CI enforces format, lint, build, and tests for
-both Go modules and the frontend). Repository conventions, test suites, and
+the Go modules and the frontend). Repository conventions, test suites, and
 the quality gates are documented in
 [Development Tooling & Quality Gates](docs/architecture/cross-cutting/development-and-quality.md).
 

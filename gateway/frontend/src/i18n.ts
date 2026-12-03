@@ -3175,6 +3175,21 @@ const de = {
   agentDownloadCopyCurl: 'curl-Befehl kopieren',
   agentDownloadMeshNote: 'URL nutzt den NetBird-DNS-Namen (nur über das Mesh erreichbar).',
   agentDownloadConfig: 'server-agent.json herunterladen',
+  macGatekeeperHint: (file: string) =>
+    `macOS blockiert im Browser geladene, nicht signierte Programme (Gatekeeper). Daher den Terminal-Befehl oben verwenden – curl setzt kein Quarantäne-Attribut. Wurde die Datei doch im Browser geladen: Der Browser speichert sie nicht ausführbar, daher im Terminal im Download-Ordner \`chmod +x ${file}\` ausführen, dann \`xattr -d com.apple.quarantine ${file}\` ausführen oder nach dem ersten Startversuch in den Systemeinstellungen unter Datenschutz & Sicherheit „Dennoch öffnen“ wählen.`,
+  connectHeading: 'Anwendungen anbinden',
+  connectIntro:
+    'gateway-connect verbindet Claude Desktop, Claude Code und Codex mit diesem Gateway. Der Terminal-Befehl lädt Programm und gateway-connect.json herunter und startet es; alternativ beides im Browser herunterladen.',
+  connectEmpty: 'Noch nicht gebaut. Deploy mit BUILD_AGENTS=true ausführen.',
+  connectDownloadProgram: 'Programm herunterladen',
+  connectDownloadConfig: 'Konfiguration herunterladen',
+  connectNoGatewayUrl:
+    'Die Gateway-URL ist nicht konfiguriert; die Konfigurationsdatei kann daher nicht heruntergeladen werden.',
+  connectTerminalLabel:
+    'Terminal-Befehl: fragt den eigenen API-Token verdeckt ab, er landet weder im Shell-Verlauf noch in der Prozessliste.',
+  connectWindowsHint:
+    'Windows SmartScreen kann das Programm blockieren: „Weitere Informationen → Trotzdem ausführen“ wählen.',
+  connectQuitHint: 'Vor der Einrichtung die jeweilige Anwendung vollständig beenden.',
   serverAgentPresenceTimeoutLabel: 'Agent-Presence-Timeout',
   serverAgentPresenceTimeoutDefault: 'Standard (Systemeinstellung)',
   serverAgentPresenceTimeoutCustom: 'Benutzerdefiniert',
@@ -7402,6 +7417,20 @@ const en: PortalMessages = {
   agentDownloadCopyCurl: 'Copy curl command',
   agentDownloadMeshNote: 'URL uses the NetBird DNS name (reachable only over the mesh).',
   agentDownloadConfig: 'Download server-agent.json',
+  macGatekeeperHint: (file: string) =>
+    `macOS blocks unsigned programs downloaded in the browser (Gatekeeper). Use the terminal command above instead – curl sets no quarantine attribute. If you downloaded the file in the browser anyway: the browser does not save it as executable, so run \`chmod +x ${file}\` in a terminal in the download folder, then run \`xattr -d com.apple.quarantine ${file}\` or, after the first launch attempt, choose "Open Anyway" under System Settings → Privacy & Security.`,
+  connectHeading: 'Connect applications',
+  connectIntro:
+    'gateway-connect connects Claude Desktop, Claude Code and Codex to this gateway. The terminal command downloads the program and gateway-connect.json and starts it; alternatively download both in the browser.',
+  connectEmpty: 'Not built yet. Deploy with BUILD_AGENTS=true.',
+  connectDownloadProgram: 'Download program',
+  connectDownloadConfig: 'Download configuration',
+  connectNoGatewayUrl:
+    'The gateway URL is not configured, so the configuration file cannot be downloaded.',
+  connectTerminalLabel:
+    'Terminal command: asks for your own API token without showing it; it stays out of the shell history and the process list.',
+  connectWindowsHint: 'Windows SmartScreen may block the program: choose "More info → Run anyway".',
+  connectQuitHint: 'Quit the respective application completely before setup.',
   serverAgentPresenceTimeoutLabel: 'Agent presence timeout',
   serverAgentPresenceTimeoutDefault: 'Default (system setting)',
   serverAgentPresenceTimeoutCustom: 'Custom',
