@@ -151,10 +151,16 @@ func buildConnectConfigJSON(gatewayURL string) []byte {
 	return append(out, '\n')
 }
 
+// setConnectNoStore forbids caching a connect answer: it depends on the
+// request origin and the configuration.
+func setConnectNoStore(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+}
+
 func (s *Server) serveConnectConfig(w http.ResponseWriter, r *http.Request) {
 	// The answer depends on the request origin and the configuration; no cache
 	// may keep it, whatever the outcome.
-	w.Header().Set("Cache-Control", "no-store")
+	setConnectNoStore(w)
 	gatewayURL, ok := connectGatewayURL(s.PublicURL, requestOrigin(r))
 	if !ok {
 		writeJSON(w, http.StatusConflict, apierror.Response(codeConnectGatewayURLMissing, msgConnectGatewayURLMissing, ""))
@@ -187,7 +193,7 @@ func (s *Server) handlePortalConnectBinaries(w http.ResponseWriter, r *http.Requ
 		slog.WarnContext(r.Context(), "gateway-connect manifest is malformed; listing no binaries", "err", err)
 	}
 	gatewayURL, _ := connectGatewayURL(s.PublicURL, requestOrigin(r))
-	w.Header().Set("Cache-Control", "no-store")
+	setConnectNoStore(w)
 	writeJSON(w, http.StatusOK, connectListPayload(m, gatewayURL))
 }
 
@@ -229,7 +235,7 @@ func (s *Server) serveConnectTarget(w http.ResponseWriter, r *http.Request, targ
 	}
 	if target == "manifest" {
 		gatewayURL, _ := connectGatewayURL(s.PublicURL, requestOrigin(r))
-		w.Header().Set("Cache-Control", "no-store")
+		setConnectNoStore(w)
 		writeJSON(w, http.StatusOK, connectListPayload(m, gatewayURL))
 		return
 	}
