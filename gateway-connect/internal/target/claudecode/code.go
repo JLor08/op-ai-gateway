@@ -78,14 +78,31 @@ func (code) Flags() []target.FlagSpec {
 	return []target.FlagSpec{
 		{Name: "settings", Usage: "Ziel: CLI-Benutzereinstellungen (Standard: ~/.claude/settings.json bzw. $CLAUDE_CONFIG_DIR/settings.json)"},
 		{Name: "backup-dir", Usage: "Private Sicherungen (Standard: backups neben settings.json)"},
-		{Name: "auth-scheme", Usage: "Nur setup: Gateway-Authentifizierung bearer oder x-api-key (Standard: bearer)"},
+		{Name: target.FlagAuthScheme, Usage: "Nur setup: Gateway-Authentifizierung bearer oder x-api-key (Standard: bearer)"},
 		{Name: "from-desktop", Usage: "Nur setup: URL, Token und Modellnamen aus dem aktiven Claude-Desktop-Profil übernehmen", Bool: true},
-		{Name: "desktop-config", Usage: "Nur mit --from-desktop: explizites Desktop-Profil"},
-		{Name: "config-library", Usage: "Nur mit --from-desktop: Desktop-Profilbibliothek"},
+		{Name: target.FlagDesktopConfig, Usage: "Nur mit --from-desktop: explizites Desktop-Profil"},
+		{Name: target.FlagConfigLibrary, Usage: "Nur mit --from-desktop: Desktop-Profilbibliothek"},
 	}
 }
 
 func fromDesktop(o target.Options) bool { return o.Extra["from-desktop"] == "true" }
+
+// desktopSourceSet reports whether an explicit Desktop profile or profile
+// library was given.
+func desktopSourceSet(o target.Options) bool {
+	return o.Extra[target.FlagDesktopConfig] != "" || o.Extra[target.FlagConfigLibrary] != ""
+}
+
+// checkNonSetupFlags rejects the setup-only flags for update and switch.
+func checkNonSetupFlags(o target.Options) error {
+	if o.Extra[target.FlagAuthScheme] != "" {
+		return targetutil.Fail(msgAuthScope)
+	}
+	if fromDesktop(o) || desktopSourceSet(o) {
+		return targetutil.Fail(msgUpdateScope)
+	}
+	return nil
+}
 
 // PreflightSetup rejects a gateway URL that setup would refuse, before
 // the token prompt.
@@ -189,16 +206,19 @@ func (code) Setup(ctx context.Context, env target.Env, c target.Connection, o ta
 func setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
 	path := settingsPath(env, o)
 	if fromDesktop(o) {
-		p, err := claudedesktop.ReadActiveProfile(env, o.Extra["config-library"], o.Extra["desktop-config"])
+		p, err := claudedesktop.ReadActiveProfile(env, o.Extra[target.FlagConfigLibrary], o.Extra[target.FlagDesktopConfig])
 		if err != nil {
 			return target.Result{}, err
 		}
 		if err := validateSecret(p.Token); err != nil {
 			return target.Result{}, err
 		}
-		return syncSettings(ctx, env, o, path, &credentials{p.Root, p.Token, p.Scheme}, p.Models, p.Sources, true)
+		return syncSettings(ctx, env, o, syncRequest{
+			path: path, cred: &credentials{p.Root, p.Token, p.Scheme},
+			seed: p.Models, sources: p.Sources, setup: true,
+		})
 	}
-	if o.Extra["desktop-config"] != "" || o.Extra["config-library"] != "" {
+	if desktopSourceSet(o) {
 		return target.Result{}, targetutil.Fail(msgDesktopScope)
 	}
 	// Refuse a malformed destination before using the credentials.
@@ -220,157 +240,228 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	if err != nil {
 		return target.Result{}, err
 	}
-	return syncSettings(ctx, env, o, path, &credentials{root, c.Token, scheme}, nil, nil, true)
+	return syncSettings(ctx, env, o, syncRequest{path: path, cred: &credentials{root, c.Token, scheme}, setup: true})
 }
 
 // Update refreshes the model list with the credentials stored in
 // settings.json (port of update_cli_gateway_models.py main).
 func (code) Update(ctx context.Context, env target.Env, o target.Options) (target.Result, error) {
-	if o.Extra["auth-scheme"] != "" {
-		return target.Result{}, targetutil.Fail(msgAuthScope)
+	if err := checkNonSetupFlags(o); err != nil {
+		return target.Result{}, err
 	}
-	if fromDesktop(o) || o.Extra["desktop-config"] != "" || o.Extra["config-library"] != "" {
-		return target.Result{}, targetutil.Fail(msgUpdateScope)
-	}
-	res, err := syncSettings(ctx, env, o, settingsPath(env, o), nil, nil, nil, false)
+	res, err := syncSettings(ctx, env, o, syncRequest{path: settingsPath(env, o)})
 	return res, targetutil.Translate(err, msgSetupFailed, msgSetupFailed)
+}
+
+// syncRequest describes one syncSettings run. cred nil means the
+// credentials stored in the settings; sources are Desktop files the run
+// depends on, which must stay unchanged and differ from settings.json.
+type syncRequest struct {
+	path    string
+	cred    *credentials
+	seed    []claudecat.Model
+	sources []fsx.Snapshot
+	setup   bool
+}
+
+// syncBase is the validated local state a sync run starts from.
+type syncBase struct {
+	snap      fsx.Snapshot
+	current   *jsonobj.Object
+	mode      string
+	stateSnap fsx.Snapshot
+	saved     switchState
+	// expected are the snapshots that must still hold before writing.
+	expected []fsx.Snapshot
+	// offline: update in account mode works on the stored gateway values.
+	offline bool
+	// base is the settings the model list is built on.
+	base *jsonobj.Object
 }
 
 // syncSettings is the reference's sync_settings: validate the local
 // settings before contacting the gateway, fetch both catalogs, and write
-// only files whose JSON content changes. cred nil means the credentials
-// stored in the settings; sources are Desktop files the run depends on,
-// which must stay unchanged and differ from settings.json.
+// only files whose JSON content changes.
 //
 // It keeps the switch state consistent: setup in account mode records the
 // current account values, and every setup stores the new gateway values
 // (without the token, which is in settings.json); update in account mode
 // rebuilds the stored gateway values and leaves settings.json untouched.
-func syncSettings(ctx context.Context, env target.Env, o target.Options, path string, cred *credentials,
-	seed []claudecat.Model, sources []fsx.Snapshot, setup bool,
-) (target.Result, error) {
-	snap, err := targetutil.Snapshot(path)
+func syncSettings(ctx context.Context, env target.Env, o target.Options, req syncRequest) (target.Result, error) {
+	b, err := loadSyncBase(req)
 	if err != nil {
 		return target.Result{}, err
 	}
-	current, err := targetutil.ObjectOf(snap)
+	cred, err := resolveCredentials(req.cred, b.base)
 	if err != nil {
 		return target.Result{}, err
 	}
-	if _, err := settingsEnv(current); err != nil {
+	if err := checkDistinct(req.path, req.sources); err != nil {
 		return target.Result{}, err
-	}
-	if _, _, err := pickerIndex(current); err != nil {
-		return target.Result{}, err
-	}
-	mode := CurrentMode(current)
-	expected := append(slices.Clone(sources), snap)
-	var stateSnap fsx.Snapshot
-	var saved switchState
-	if setup || mode == modeAccount {
-		if stateSnap, saved, err = loadState(statePath(path)); err != nil {
-			return target.Result{}, err
-		}
-		expected = append(expected, stateSnap)
-	}
-	// Update in account mode works on the stored gateway values.
-	offline := !setup && mode == modeAccount && saved.gateway != nil
-	base := current
-	if offline {
-		base = Restore(current, saved.gateway)
-		if _, err := settingsEnv(base); err != nil {
-			return target.Result{}, err
-		}
-		if _, _, err := pickerIndex(base); err != nil {
-			return target.Result{}, err
-		}
-	}
-	if cred == nil {
-		stored, err := credentialsFromSettings(base)
-		if err != nil {
-			return target.Result{}, err
-		}
-		cred = &stored
-	}
-	for _, s := range sources {
-		if sameFile(path, s.Path) {
-			return target.Result{}, targetutil.Fail(msgDistinct)
-		}
 	}
 	rows, enrichment, warnings, err := claudecat.Fetch(ctx, gatewayapi.New(cred.token, cred.scheme, o.Timeout), cred.root)
 	if err != nil {
 		return target.Result{}, err
 	}
-	updated, err := BuildSettings(base, cred.root, cred.token, cred.scheme, rows, enrichment, seed)
+	updated, err := BuildSettings(b.base, cred.root, cred.token, cred.scheme, rows, enrichment, req.seed)
 	if err != nil {
 		return target.Result{}, err
 	}
+	warnings = appendSyncWarnings(env, b.current, warnings)
+	if err := checkUnchanged(b.expected); err != nil {
+		return target.Result{}, err
+	}
+	changes, err := syncChanges(&b, updated, req.setup)
+	if err != nil {
+		return target.Result{}, err
+	}
+	prefix := prefixSync
+	if req.setup {
+		prefix = prefixSetup
+	}
+	applied, err := applyChanges(env, o, req.path, prefix, msgChanged, changes...)
+	if err != nil {
+		return target.Result{}, err
+	}
+	res := target.Result{Warnings: warnings, Changed: applied.Changed, BackupDir: applied.BackupDir}
+	res.Message = syncMessage(o.DryRun, len(res.Changed) > 0, b.offline)
+	return res, nil
+}
+
+// loadSyncBase reads and validates settings.json and, where the run needs
+// it, the switch state.
+func loadSyncBase(req syncRequest) (syncBase, error) {
+	snap, err := targetutil.Snapshot(req.path)
+	if err != nil {
+		return syncBase{}, err
+	}
+	current, err := targetutil.ObjectOf(snap)
+	if err != nil {
+		return syncBase{}, err
+	}
+	if err := validateSettings(current); err != nil {
+		return syncBase{}, err
+	}
+	b := syncBase{snap: snap, current: current, mode: CurrentMode(current), base: current}
+	b.expected = append(slices.Clone(req.sources), snap)
+	if req.setup || b.mode == modeAccount {
+		if b.stateSnap, b.saved, err = loadState(statePath(req.path)); err != nil {
+			return syncBase{}, err
+		}
+		b.expected = append(b.expected, b.stateSnap)
+	}
+	b.offline = !req.setup && b.mode == modeAccount && b.saved.gateway != nil
+	if b.offline {
+		b.base = Restore(current, b.saved.gateway)
+		if err := validateSettings(b.base); err != nil {
+			return syncBase{}, err
+		}
+	}
+	return b, nil
+}
+
+// validateSettings checks the env object and the model picker.
+func validateSettings(settings *jsonobj.Object) error {
+	if _, err := settingsEnv(settings); err != nil {
+		return err
+	}
+	_, _, err := pickerIndex(settings)
+	return err
+}
+
+// resolveCredentials returns cred, or the credentials stored in base.
+func resolveCredentials(cred *credentials, base *jsonobj.Object) (*credentials, error) {
+	if cred != nil {
+		return cred, nil
+	}
+	stored, err := credentialsFromSettings(base)
+	if err != nil {
+		return nil, err
+	}
+	return &stored, nil
+}
+
+// checkDistinct rejects Desktop source files that are settings.json itself.
+func checkDistinct(path string, sources []fsx.Snapshot) error {
+	for _, s := range sources {
+		if sameFile(path, s.Path) {
+			return targetutil.Fail(msgDistinct)
+		}
+	}
+	return nil
+}
+
+// appendSyncWarnings adds the hints about model restrictions and external
+// Claude variables.
+func appendSyncWarnings(env target.Env, current *jsonobj.Object, warnings []string) []string {
 	if targetutil.Truthy(targetutil.Get(current, "availableModels")) || targetutil.Truthy(targetutil.Get(current, "deniedModels")) {
 		warnings = append(warnings, msgRestrictions)
 	}
 	for _, k := range externalVariables {
 		if targetutil.Getenv(env, k) != "" {
-			warnings = append(warnings, msgExternalVars)
-			break
+			return append(warnings, msgExternalVars)
 		}
 	}
-	res := target.Result{Warnings: warnings}
+	return warnings
+}
+
+// checkUnchanged fails when one of the files the run depends on changed.
+func checkUnchanged(expected []fsx.Snapshot) error {
 	for _, s := range expected {
 		if err := s.Check(); err != nil {
 			if errors.Is(err, fsx.ErrConcurrentEdit) {
 				err = targetutil.Fail(msgChanged)
 			}
-			return target.Result{}, err
+			return err
 		}
 	}
+	return nil
+}
+
+// syncChanges returns the switch-state change (setup, or update in account
+// mode) followed by the settings.json change (unless offline).
+func syncChanges(b *syncBase, updated *jsonobj.Object, setup bool) ([]fsx.Change, error) {
 	var changes []fsx.Change
+	saved := b.saved
 	switch {
 	case setup:
 		// The account mode is active: its current values, hand edits
 		// included, are what off restores later.
-		if mode == modeAccount {
-			saved.account = Capture(current)
+		if b.mode == modeAccount {
+			saved.account = Capture(b.current)
 		}
 		saved.gateway = withoutCredentials(Capture(updated))
-		state, err := jsonChange(stateSnap, saved.object())
-		if err != nil {
-			return target.Result{}, err
-		}
-		changes = append(changes, state)
-	case offline:
+	case b.offline:
 		saved.gateway = Capture(updated)
-		state, err := jsonChange(stateSnap, saved.object())
+	}
+	if setup || b.offline {
+		state, err := jsonChange(b.stateSnap, saved.object())
 		if err != nil {
-			return target.Result{}, err
+			return nil, err
 		}
 		changes = append(changes, state)
 	}
-	if !offline {
-		settings, err := jsonChange(snap, updated)
+	if !b.offline {
+		settings, err := jsonChange(b.snap, updated)
 		if err != nil {
-			return target.Result{}, err
+			return nil, err
 		}
 		changes = append(changes, settings)
 	}
-	prefix := prefixSync
-	if setup {
-		prefix = prefixSetup
-	}
-	applied, err := applyChanges(env, o, path, prefix, msgChanged, changes...)
-	if err != nil {
-		return target.Result{}, err
-	}
-	res.Changed, res.BackupDir = applied.Changed, applied.BackupDir
+	return changes, nil
+}
+
+// syncMessage is the closing hint of a sync run.
+func syncMessage(dryRun, changed, offline bool) string {
 	switch {
-	case o.DryRun:
-	case len(res.Changed) > 0 && offline:
-		res.Message = msgStoredUpdated
-	case len(res.Changed) > 0:
-		res.Message = msgRestart
-	default:
-		res.Message = msgCurrent
+	case dryRun:
+		return ""
+	case changed && offline:
+		return msgStoredUpdated
+	case changed:
+		return msgRestart
 	}
-	return res, nil
+	return msgCurrent
 }
 
 // Status: Installed when the settings directory exists; Configured when a
@@ -404,7 +495,7 @@ func (code) Status(_ context.Context, env target.Env, o target.Options) target.S
 		values = saved.gateway
 	}
 	st.Configured = true
-	if root, err := gwurl.ClaudeRoot(stringValue(values, "env.ANTHROPIC_BASE_URL")); err == nil {
+	if root, err := gwurl.ClaudeRoot(stringValue(values, keyBaseURL)); err == nil {
 		st.Detail = gwurl.ClaudeDisplayName(root)
 	}
 	return st

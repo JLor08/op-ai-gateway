@@ -232,18 +232,9 @@ func descriptionFor(row gatewayapi.Row, extra map[string]gatewayapi.Row) string 
 func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayapi.AuthScheme,
 	rows, enrichment []gatewayapi.Row, seed []claudecat.Model,
 ) (*jsonobj.Object, error) {
-	if current == nil {
-		return nil, targetutil.Fail(msgNotObject)
-	}
-	root, err := gwurl.ClaudeRoot(root)
+	root, err := checkBuildInput(current, root, token, scheme)
 	if err != nil {
 		return nil, err
-	}
-	if err := validateSecret(token); err != nil {
-		return nil, err
-	}
-	if !validScheme(scheme) {
-		return nil, targetutil.Fail(msgUnknownScheme)
 	}
 	currentEnv, err := settingsEnv(current)
 	if err != nil {
@@ -262,6 +253,50 @@ func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayap
 	if err != nil {
 		return nil, err
 	}
+	models, _, err := claudecat.BuildModels(rows, existingPickerModels(names, old, seed))
+	if err != nil {
+		return nil, err
+	}
+	options, offered := pickerOptions(models, old, primary, extra)
+	selected := selectedModel(current, models, primary, offered)
+	setGatewayEnv(env, root, token, scheme, selected)
+	pinFamilies(env, models, selected, offered)
+
+	updated := jsonobj.DeepCopy(current).(*jsonobj.Object)
+	updated.Set("env", env)
+	updated.Set("model", selected)
+	picker := &jsonobj.Object{}
+	if v, ok := current.Get("modelPicker"); ok {
+		picker = jsonobj.DeepCopy(v).(*jsonobj.Object)
+	}
+	picker.Set("options", options)
+	picker.Set("replaceBuiltInOptions", true)
+	updated.Set("modelPicker", picker)
+	return updated, nil
+}
+
+// checkBuildInput validates the settings object and the gateway
+// coordinates and returns the normalised root.
+func checkBuildInput(current *jsonobj.Object, root, token string, scheme gatewayapi.AuthScheme) (string, error) {
+	if current == nil {
+		return "", targetutil.Fail(msgNotObject)
+	}
+	root, err := gwurl.ClaudeRoot(root)
+	if err != nil {
+		return "", err
+	}
+	if err := validateSecret(token); err != nil {
+		return "", err
+	}
+	if !validScheme(scheme) {
+		return "", targetutil.Fail(msgUnknownScheme)
+	}
+	return root, nil
+}
+
+// existingPickerModels turns the current picker entries, then the seed
+// entries not yet in the picker, into BuildModels' existing list.
+func existingPickerModels(names []string, old map[string]*jsonobj.Object, seed []claudecat.Model) []claudecat.Model {
 	existing := make([]claudecat.Model, 0, len(names)+len(seed))
 	for _, name := range names {
 		m := claudecat.Model{"name": name}
@@ -276,11 +311,14 @@ func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayap
 			existing = append(existing, entry)
 		}
 	}
-	models, _, err := claudecat.BuildModels(rows, existing)
-	if err != nil {
-		return nil, err
-	}
+	return existing
+}
 
+// pickerOptions builds the modelPicker options, keeping the other fields of
+// existing options, and the set of offered model names.
+func pickerOptions(models []claudecat.Model, old map[string]*jsonobj.Object,
+	primary, extra map[string]gatewayapi.Row,
+) ([]any, map[string]bool) {
 	options := make([]any, 0, len(models))
 	offered := map[string]bool{}
 	for _, m := range models {
@@ -303,18 +341,28 @@ func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayap
 		options = append(options, option)
 		offered[name] = true
 	}
+	return options, offered
+}
+
+// selectedModel keeps the current model when it is still offered, else
+// prefers the best-loaded alias, else the first model.
+func selectedModel(current *jsonobj.Object, models []claudecat.Model, primary map[string]gatewayapi.Row, offered map[string]bool) string {
 	selected, _ := targetutil.Get(current, "model").(string)
-	if !offered[selected] {
-		selected = models[0]["name"].(string)
-		for _, m := range models {
-			name := m["name"].(string)
-			if orig, _ := primary[name]["original_model_id"].(string); orig == bestLoadedTarget {
-				selected = name
-				break
-			}
+	if offered[selected] {
+		return selected
+	}
+	for _, m := range models {
+		name := m["name"].(string)
+		if orig, _ := primary[name]["original_model_id"].(string); orig == bestLoadedTarget {
+			return name
 		}
 	}
+	return models[0]["name"].(string)
+}
 
+// setGatewayEnv points env at the gateway with the token under the
+// scheme's variable and pins the default model.
+func setGatewayEnv(env *jsonobj.Object, root, token string, scheme gatewayapi.AuthScheme, selected string) {
 	env.Set("ANTHROPIC_BASE_URL", root)
 	chosen, other := "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"
 	if scheme == gatewayapi.XAPIKey {
@@ -327,35 +375,28 @@ func BuildSettings(current *jsonobj.Object, root, token string, scheme gatewayap
 	// Pin /model's Default row to an exact route instead of allowing the CLI
 	// to choose a family alias and implicitly append a [1m] variant.
 	env.Set("ANTHROPIC_DEFAULT_MODEL", selected)
-	// /model retains a Default row. Its family and background choices must
-	// route to offered IDs too, including when a token grants only local
-	// models.
+}
+
+// pinFamilies routes /model's Default row family and background choices to
+// offered IDs too, including when a token grants only local models.
+func pinFamilies(env *jsonobj.Object, models []claudecat.Model, selected string, offered map[string]bool) {
 	for _, f := range familyPins {
 		if pinned, _ := targetutil.Get(env, f.key).(string); offered[pinned] {
 			continue
 		}
-		pick := selected
-		for _, m := range models {
-			if name := m["name"].(string); f.re.MatchString(strings.ToLower(name)) {
-				pick = name
-				break
-			}
-		}
-		env.Set(f.key, pick)
+		env.Set(f.key, familyPick(f, models, selected))
 	}
 	if pinned, _ := targetutil.Get(env, "ANTHROPIC_SMALL_FAST_MODEL").(string); !offered[pinned] {
 		env.Set("ANTHROPIC_SMALL_FAST_MODEL", targetutil.Get(env, "ANTHROPIC_DEFAULT_HAIKU_MODEL"))
 	}
+}
 
-	updated := jsonobj.DeepCopy(current).(*jsonobj.Object)
-	updated.Set("env", env)
-	updated.Set("model", selected)
-	picker := &jsonobj.Object{}
-	if v, ok := current.Get("modelPicker"); ok {
-		picker = jsonobj.DeepCopy(v).(*jsonobj.Object)
+// familyPick returns the first model of the family, else selected.
+func familyPick(f familyPin, models []claudecat.Model, selected string) string {
+	for _, m := range models {
+		if name := m["name"].(string); f.re.MatchString(strings.ToLower(name)) {
+			return name
+		}
 	}
-	picker.Set("options", options)
-	picker.Set("replaceBuiltInOptions", true)
-	updated.Set("modelPicker", picker)
-	return updated, nil
+	return selected
 }

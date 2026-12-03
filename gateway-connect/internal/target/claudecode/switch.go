@@ -28,6 +28,11 @@ const (
 	modeGateway = "gateway"
 	modeAccount = "account"
 
+	// Managed keys read by name; "env." keys live in the env object.
+	keyBaseURL   = "env.ANTHROPIC_BASE_URL"
+	keyAuthToken = "env.ANTHROPIC_AUTH_TOKEN"
+	keyAPIKey    = "env.ANTHROPIC_API_KEY"
+
 	// envMarker in ModeValues records that settings.json had an env object.
 	envMarker = "env"
 
@@ -46,7 +51,7 @@ const (
 // managedKeys are exactly the settings setup writes; a switch never touches
 // anything else. "env." keys live in the env object.
 var managedKeys = []string{
-	"env.ANTHROPIC_BASE_URL", "env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_API_KEY",
+	keyBaseURL, keyAuthToken, keyAPIKey,
 	"env.ANTHROPIC_MODEL", "env.ANTHROPIC_DEFAULT_MODEL",
 	"env.ANTHROPIC_DEFAULT_OPUS_MODEL", "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
 	"env.ANTHROPIC_DEFAULT_HAIKU_MODEL", "env.ANTHROPIC_DEFAULT_FABLE_MODEL",
@@ -54,7 +59,7 @@ var managedKeys = []string{
 }
 
 // credentialKeys are the managed keys holding the gateway token.
-var credentialKeys = []string{"env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_API_KEY"}
+var credentialKeys = []string{keyAuthToken, keyAPIKey}
 
 // beforeSwitchApply is a test hook called right before the switch writes.
 var beforeSwitchApply func()
@@ -251,7 +256,7 @@ func parseMode(v any, gateway bool) (ModeValues, bool) {
 	}
 	// The switch restores what the user had; the URL itself is checked by
 	// setup and update when they contact the gateway.
-	if hasBase := stringValue(out, "env.ANTHROPIC_BASE_URL") != ""; hasBase != gateway {
+	if hasBase := stringValue(out, keyBaseURL) != ""; hasBase != gateway {
 		return nil, false
 	}
 	return out, true
@@ -331,11 +336,8 @@ func (code) Switch(_ context.Context, env target.Env, on bool, o target.Options)
 }
 
 func switchMode(env target.Env, on bool, o target.Options) (target.Result, error) {
-	if o.Extra["auth-scheme"] != "" {
-		return target.Result{}, targetutil.Fail(msgAuthScope)
-	}
-	if fromDesktop(o) || o.Extra["desktop-config"] != "" || o.Extra["config-library"] != "" {
-		return target.Result{}, targetutil.Fail(msgUpdateScope)
+	if err := checkNonSetupFlags(o); err != nil {
+		return target.Result{}, err
 	}
 	path := settingsPath(env, o)
 	snap, current, err := readSettings(path)
@@ -346,31 +348,13 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 	if err != nil {
 		return target.Result{}, err
 	}
-	var res target.Result
-	mode := CurrentMode(current)
-	if on == (mode == modeGateway) {
-		if !o.DryRun {
-			res.Message = msgAlreadyAccount
-			if on {
-				res.Message = msgAlreadyGateway
-			}
-		}
-		return res, nil
+	if on == (CurrentMode(current) == modeGateway) {
+		return alreadyInMode(on, o.DryRun), nil
 	}
-	var updated *jsonobj.Object
-	if on {
-		if stringValue(saved.gateway, "env.ANTHROPIC_AUTH_TOKEN") == "" && stringValue(saved.gateway, "env.ANTHROPIC_API_KEY") == "" {
-			return target.Result{}, targetutil.Fail(msgNoGateway)
-		}
-		saved.account = Capture(current)
-		updated = Restore(current, saved.gateway)
-		saved.gateway = withoutCredentials(saved.gateway)
-	} else {
-		saved.gateway = Capture(current)
-		if saved.account == nil {
-			res.Warnings = append(res.Warnings, msgNoAccount)
-		}
-		updated = Restore(current, saved.account)
+	var res target.Result
+	updated, err := exchangeModes(&saved, current, on, &res)
+	if err != nil {
+		return target.Result{}, err
 	}
 	stateChange, err := jsonChange(stateSnap, saved.object())
 	if err != nil {
@@ -389,13 +373,49 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 	}
 	res.Changed, res.BackupDir = applied.Changed, applied.BackupDir
 	if !o.DryRun {
-		res.Message = msgRestartOff
-		if on {
-			res.Message = msgRestart
-		} else {
-			// After off the token lives on in the switch state only.
-			res.Warnings = append(res.Warnings, msgTokenKept)
-		}
+		finishSwitch(&res, on)
 	}
 	return res, nil
+}
+
+// alreadyInMode is the result of switching to the active mode.
+func alreadyInMode(on, dryRun bool) target.Result {
+	var res target.Result
+	if !dryRun {
+		res.Message = msgAlreadyAccount
+		if on {
+			res.Message = msgAlreadyGateway
+		}
+	}
+	return res
+}
+
+// exchangeModes stores the current managed values for the mode being left
+// and returns the settings with the values of the mode being entered.
+func exchangeModes(saved *switchState, current *jsonobj.Object, on bool, res *target.Result) (*jsonobj.Object, error) {
+	if on {
+		if stringValue(saved.gateway, keyAuthToken) == "" && stringValue(saved.gateway, keyAPIKey) == "" {
+			return nil, targetutil.Fail(msgNoGateway)
+		}
+		saved.account = Capture(current)
+		updated := Restore(current, saved.gateway)
+		saved.gateway = withoutCredentials(saved.gateway)
+		return updated, nil
+	}
+	saved.gateway = Capture(current)
+	if saved.account == nil {
+		res.Warnings = append(res.Warnings, msgNoAccount)
+	}
+	return Restore(current, saved.account), nil
+}
+
+// finishSwitch sets the restart hint; after off the token lives on in the
+// switch state only.
+func finishSwitch(res *target.Result, on bool) {
+	if on {
+		res.Message = msgRestart
+		return
+	}
+	res.Message = msgRestartOff
+	res.Warnings = append(res.Warnings, msgTokenKept)
 }
