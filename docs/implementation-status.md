@@ -23,4 +23,9 @@ Plan: docs/superpowers/plans/2026-12-02-gateway-connect.md
 - [x] Final whole-branch review fix wave (findings 1–13 in
   `.superpowers/sdd/2026-12-02-gateway-connect/final-findings.md`; report
   `final-fix-report.md`)
+- [x] SonarQube fix wave: all 51 branch-attributed findings refactored
+  (cognitive complexity, duplicated literals, parameter count, String.raw,
+  optional chain) without behaviour change; report
+  `.superpowers/sdd/2026-12-02-gateway-connect/sonar-fix-report.md`;
+  controller re-scan pending
 - [ ] Task 18b: Full verification, then removal of docs/superpowers and this file
