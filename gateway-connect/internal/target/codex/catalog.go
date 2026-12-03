@@ -885,15 +885,15 @@ func orderCatalogModels(merged *models, remote []remoteModel, builtins *models) 
 
 // BundledCatalog returns `codex debug models --bundled`, keeping key order
 // and number literals so entries can be written back unchanged. env is the
-// child environment (nil inherits).
+// child environment (nil inherits). Its failures are CLI rejections.
 func BundledCatalog(ctx context.Context, binary string, env []string) (*jsonobj.Object, error) {
 	data, err := runCLI(ctx, binary, []string{"debug", "models", "--bundled"}, env)
 	if err != nil {
-		return nil, err
+		return nil, rejected(err)
 	}
 	catalog, err := jsonobj.DecodeObject(data)
 	if err != nil {
-		return nil, errInvalidJSON
+		return nil, rejected(errInvalidJSON)
 	}
 	return catalog, nil
 }
@@ -934,7 +934,8 @@ func visibleSlugs(v any) (map[string]bool, bool) {
 
 // ValidateCatalog loads the catalog file at path with Codex and checks that
 // Codex offers exactly the models the file lists as visible. env is the
-// child environment (nil inherits).
+// child environment (nil inherits). A failed load or a differing selection
+// is a CLI rejection.
 func ValidateCatalog(ctx context.Context, binary, path string, env []string) error {
 	override, err := catalogOverride(path)
 	if err != nil {
@@ -942,7 +943,7 @@ func ValidateCatalog(ctx context.Context, binary, path string, env []string) err
 	}
 	loaded, err := cliJSON(ctx, binary, env, "-c", override, "debug", "models")
 	if err != nil {
-		return err
+		return rejected(err)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -956,7 +957,7 @@ func ValidateCatalog(ctx context.Context, binary, path string, env []string) err
 	got, okGot := visibleSlugs(loaded)
 	want, okWant := visibleSlugs(expected)
 	if !okGot || !okWant || !mapsEqual(got, want) {
-		return targetutil.Fail("Codex liefert nach dem Laden eine abweichende Modellauswahl.")
+		return rejected(targetutil.Fail("Codex liefert nach dem Laden eine abweichende Modellauswahl."))
 	}
 	return nil
 }

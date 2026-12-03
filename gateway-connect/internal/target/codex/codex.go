@@ -129,7 +129,7 @@ func (cx) Setup(ctx context.Context, env target.Env, c target.Connection, o targ
 	})
 	if err != nil {
 		warnLeftover(env, out.leftover)
-		return target.Result{}, finalErr(err, c.Token)
+		return target.Result{}, withCLIHint(ctx, finalErr(err, c.Token), binary)
 	}
 	label := "Gateway eingerichtet"
 	if o.DryRun {
@@ -160,7 +160,7 @@ func (cx) Switch(ctx context.Context, env target.Env, on bool, o target.Options)
 	out, err := switchGateway(ctx, env, binary, codexHome(env, o), on, o.DryRun)
 	if err != nil {
 		warnLeftover(env, out.leftover)
-		return target.Result{}, finalErr(err, "")
+		return target.Result{}, withCLIHint(ctx, finalErr(err, ""), binary)
 	}
 	parts := []string{"Normaler OpenAI-Account aktiv."}
 	if on {
@@ -198,7 +198,7 @@ func (cx) Update(ctx context.Context, env target.Env, o target.Options) (target.
 	out, err := updateCatalog(ctx, binary, home, o.Extra["provider"], output, o)
 	if err != nil {
 		warnLeftover(env, out.leftover)
-		return target.Result{}, finalErr(err, "")
+		return target.Result{}, withCLIHint(ctx, finalErr(err, ""), binary)
 	}
 	lines := out.lines
 	if !o.DryRun {
@@ -213,17 +213,24 @@ func (cx) Update(ctx context.Context, env target.Env, o target.Options) (target.
 // Status: Installed when the Codex CLI is found; Configured when a gateway
 // provider is stored (active, or remembered in the switch state and still
 // in config.toml); Active when model_provider is that gateway. Detail is
-// the provider's display name. It never fails and never contacts the
+// the provider's display name and the CLI's version. It never fails and never contacts the
 // gateway; a staging home it could not remove is reported on env.Out.
 func (cx) Status(ctx context.Context, env target.Env, o target.Options) target.Status {
-	var st target.Status
 	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
 	binary, err := locate(ctx, env, o)
 	if err != nil {
-		return st
+		return target.Status{}
 	}
-	st.Installed = true
+	version := versionDetail(ctx, binary)
+	st := gatewayStatus(ctx, env, o, binary)
+	st.Detail = targetutil.JoinDetail(st.Detail, version)
+	return st
+}
+
+// gatewayStatus is Status for a found CLI, without the version.
+func gatewayStatus(ctx context.Context, env target.Env, o target.Options, binary string) target.Status {
+	st := target.Status{Installed: true}
 	home := codexHome(env, o)
 	configSnap, err := targetutil.Snapshot(filepath.Join(home, configFile))
 	if err != nil {

@@ -200,7 +200,11 @@ func credentialsFromSettings(current *jsonobj.Object) (credentials, error) {
 // setup_cli_gateway.py run).
 func (code) Setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
 	res, err := setup(ctx, env, c, o)
-	return res, targetutil.Translate(err, msgSetupFailed, msgSetupFailed)
+	if err != nil {
+		return res, targetutil.Translate(err, msgSetupFailed, msgSetupFailed)
+	}
+	res.Warnings = append(res.Warnings, versionWarning(ctx, env)...)
+	return res, nil
 }
 
 func setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
@@ -250,7 +254,11 @@ func (code) Update(ctx context.Context, env target.Env, o target.Options) (targe
 		return target.Result{}, err
 	}
 	res, err := syncSettings(ctx, env, o, syncRequest{path: settingsPath(env, o)})
-	return res, targetutil.Translate(err, msgSetupFailed, msgSetupFailed)
+	if err != nil {
+		return res, targetutil.Translate(err, msgSetupFailed, msgSetupFailed)
+	}
+	res.Warnings = append(res.Warnings, versionWarning(ctx, env)...)
+	return res, nil
 }
 
 // syncRequest describes one syncSettings run. cred nil means the
@@ -467,14 +475,23 @@ func syncMessage(dryRun, changed, offline bool) string {
 // Status: Installed when the settings directory exists; Configured when a
 // gateway is stored for switching or settings.json names one; Active when
 // settings.json uses the gateway. Detail names the active or stored
-// gateway. It never fails.
-func (code) Status(_ context.Context, env target.Env, o target.Options) target.Status {
-	var st target.Status
+// gateway and the version of the claude on PATH. It never fails.
+func (code) Status(ctx context.Context, env target.Env, o target.Options) target.Status {
 	path := settingsPath(env, o)
 	if fi, err := os.Stat(filepath.Dir(path)); err != nil || !fi.IsDir() {
-		return st
+		return target.Status{}
 	}
-	st.Installed = true
+	st := gatewayStatus(path)
+	if v, ok := installedVersion(ctx, env); ok {
+		st.Detail = targetutil.JoinDetail(st.Detail, "Claude Code "+v.String())
+	}
+	return st
+}
+
+// gatewayStatus is Status for an existing settings directory, without the
+// version.
+func gatewayStatus(path string) target.Status {
+	st := target.Status{Installed: true}
 	snap, err := fsx.Read(path)
 	if err != nil {
 		return st

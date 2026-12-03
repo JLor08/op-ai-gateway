@@ -219,9 +219,30 @@ host), is not the shipped default `http://localhost:8080` (with or without a
 path, so `http://localhost:8080/portal` counts as unset too), and — for a
 loopback host — the request itself comes from a loopback origin (a remote
 client cannot use `localhost`). Otherwise the origin the caller used to reach
-the portal is used, under the same rules and without a path; if neither
-qualifies the endpoint answers `409 connect.gateway_url_unavailable` and the
-portal shows a notice instead of the config button. The mesh URL is never put
+the portal is used whenever it carries no path and is HTTPS (or HTTP on a
+loopback host). The default-value exclusion applies to `PublicURL` only: a
+user who opens the default deployment's portal on the gateway host
+(`http://localhost:8080/portal`) reaches the gateway under exactly that origin
+and gets it in the file. A loopback HTTP request origin counts only for a
+request that carries none of `X-Forwarded-For`, `X-Forwarded-Proto` and
+`Forwarded`, i.e. that reached the backend directly (a published backend port,
+`make run-gateway`): the origin's host is the request's `Host`, and a proxy
+that forwards `Host: localhost:8080` (`proxy_pass` without
+`proxy_set_header Host`) would otherwise hand remote users a localhost config.
+Behind a proxy, including the bundled nginx, which sets both `X-Forwarded-*`
+headers, a loopback request origin is therefore never used: a browser on the
+gateway host that opens the bundled stack at `http://localhost:8080/portal`
+gets no config download (forwarding the original `Host` does not change that,
+the host stays loopback). Such deployments set `OP_AI_GATEWAY_PUBLIC_URL` to a
+non-default value; colleagues can always pass `--url` or type the URL instead.
+If neither qualifies the endpoint answers
+`409 connect.gateway_url_unavailable` and the portal shows a notice instead of
+the config button. The request origin is the `Host` header with the scheme from
+the first comma-separated entry of `X-Forwarded-Proto` (chained proxies send a
+list such as `https, http`), trimmed and lowercased, when that entry is `http`
+or `https`; any other value, or none, falls back to whether the request arrived
+over TLS. The server-agent config download (`server-agent.json`) derives its
+fallback `gateway_url` with the same function. The mesh URL is never put
 into the file. The config, list and manifest responses carry
 `Cache-Control: no-store`; a connect manifest that exists but does not parse is
 logged as a warning and listed as no binaries.
@@ -235,13 +256,21 @@ reads it hidden (`stty -echo; read -r`, portable between bash and zsh) inside
 a subshell and hands it to `curl -H @-` through the `printf` builtin, the
 PowerShell form uses `Read-Host -AsSecureString`, so the token stays out of
 the shell history and of every process's argv; without a gateway URL both
-omit the config download. A browser download of the program is saved as
-`gateway-connect` (`gateway-connect.exe`), and the hint names that file with
-`chmod +x` (browsers drop the execute bit), `xattr -d com.apple.quarantine`
-and "Dennoch öffnen" in System Settings. The same ordering and hint apply to
-the server-agent section, which names the file its download is saved as
-(the manifest filename, e.g. `server-agent-darwin-arm64`). Windows SmartScreen needs "Weitere Informationen →
-Trotzdem ausführen". The binaries are not patched at download time (that would
+omit the config download. Neither form starts the program after a failed
+download (it could be an older copy from an earlier run): the POSIX form chains
+with `&&`, the PowerShell form runs as one script block `& { … }` that sets
+`$ErrorActionPreference='Stop'`, so a failed `iwr` (401, 404, network) ends the
+block before `.\gateway-connect.exe`. The script block is the subshell's
+counterpart: it scopes the token variables and both preferences, so the user's
+session keeps none of them (one pasteable line, Windows PowerShell 5.1 and 7).
+A browser download of the program is saved as `gateway-connect`
+(`gateway-connect.exe`), and the hint names that file with `chmod +x`
+(browsers drop the execute bit), `xattr -d com.apple.quarantine` and
+"Dennoch öffnen" in System Settings. The same ordering and hint apply to the
+server-agent section, which names the file its download is saved as (the
+manifest filename, e.g. `server-agent-darwin-arm64`). Windows SmartScreen
+needs "Weitere Informationen → Trotzdem ausführen". The binaries are not
+patched at download time (that would
 break the ad-hoc signature and the manifest SHA-256), which is why the URL
 travels in a separate file. See
 [ADR-124](09-architecture-decisions.md#adr-124--gateway-connect-generic-binary--downloaded-url-config-no-code-signing).

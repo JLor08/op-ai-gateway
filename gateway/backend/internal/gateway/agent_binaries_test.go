@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"net/http"
@@ -835,4 +836,62 @@ func TestCachedGatewayPeerDNSCachesAcrossCalls(t *testing.T) {
 
 func bytesContains(body []byte, substr string) bool {
 	return strings.Contains(string(body), substr)
+}
+
+// TestRequestOriginForwardedProto: X-Forwarded-Proto may be a comma-separated
+// list (chained proxies); its first entry, trimmed and lowercased, is used
+// when it is http or https. Anything else falls back to TLS detection.
+func TestRequestOriginForwardedProto(t *testing.T) {
+	for _, tc := range []struct {
+		proto string
+		tls   bool
+		want  string
+	}{
+		{"", false, "http://gw.example.test"},
+		{"", true, "https://gw.example.test"},
+		{"https", false, "https://gw.example.test"},
+		{"http", true, "http://gw.example.test"},
+		{"https, http", false, "https://gw.example.test"},
+		{"https,http", false, "https://gw.example.test"},
+		{" HTTPS ,http", false, "https://gw.example.test"},
+		{"Http, https", true, "http://gw.example.test"},
+		{"wss", false, "http://gw.example.test"},
+		{"wss", true, "https://gw.example.test"},
+		{"javascript:alert(1)//", false, "http://gw.example.test"},
+		{", https", false, "http://gw.example.test"},
+		{"https://evil.example", true, "https://gw.example.test"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Host = "gw.example.test"
+		if tc.proto != "" {
+			r.Header.Set("X-Forwarded-Proto", tc.proto)
+		}
+		if tc.tls {
+			r.TLS = &tls.ConnectionState{}
+		}
+		if got := requestOrigin(r); got != tc.want {
+			t.Errorf("proto %q tls=%v: got %q, want %q", tc.proto, tc.tls, got, tc.want)
+		}
+	}
+}
+
+// TestHandleAgentDownloadConfigUsesFirstForwardedProto: the server-agent
+// config download shares requestOrigin and gets the same robustness.
+func TestHandleAgentDownloadConfigUsesFirstForwardedProto(t *testing.T) {
+	s := newAgentBinTestServer(t, t.TempDir())
+	req := httptest.NewRequest(http.MethodGet, "/api/agent/v1/download/config", nil)
+	req.Header.Set("Authorization", "Bearer valid-agent-secret")
+	req.Header.Set("X-Forwarded-Proto", "https, http")
+	rec := httptest.NewRecorder()
+	s.agentMux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(stripJSONCComments(rec.Body.String())), &cfg); err != nil {
+		t.Fatalf("config not valid JSON after comment-strip: %v", err)
+	}
+	if gw, _ := cfg["gateway_url"].(string); gw != "https://example.com" {
+		t.Errorf("gateway_url = %v, want https://example.com", cfg["gateway_url"])
+	}
 }

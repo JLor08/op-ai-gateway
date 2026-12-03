@@ -22,7 +22,11 @@ Gateway-Adresse muss nicht getippt werden: Sie steht in der Datei
   ohne ihn bricht das Programm ab, statt den Token sichtbar abzufragen).
 - Das jeweilige Programm muss installiert sein: Claude Desktop, Claude Code
   **ab Version 2.1.242** (`claude --version`; erst ab dieser Version zeigt
-  `/model` die Modellbeschreibungen) bzw. Codex.
+  `/model` die Modellbeschreibungen) bzw. Codex. Findet das Programm ein
+  älteres `claude` im `PATH`, richtet es trotzdem ein und warnt
+  (`Claude Code 2.1.200 ist älter als 2.1.242; …`); `status` zeigt die
+  gefundene Version. Unter Windows zählt dafür nur die native `claude.exe`,
+  nicht der `.cmd`-Wrapper einer npm-Installation.
 - Für Codex: das Gateway muss die **Responses-API** und `/v1/models` anbieten
   und eine ausreichend neue Codex-Programmdatei vorhanden sein (siehe
   [Codex-Programmdatei und Version](#codex-programmdatei-und-version)).
@@ -50,13 +54,21 @@ das Portal ein; ohne konfigurierte Gateway-URL fehlt der Teil für
 ```
 
 Die runden Klammern halten die Variable `T` in einer Subshell; nach dem
-Befehl existiert sie nicht mehr.
+Befehl existiert sie nicht mehr. `&&` startet das Programm nur, wenn alle
+Downloads geklappt haben.
 
 Windows (PowerShell):
 
 ```powershell
-$s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; $ProgressPreference='SilentlyContinue'; iwr -UseBasicParsing -Headers $h https://GATEWAY/api/connect/v1/download/windows-amd64 -OutFile gateway-connect.exe; iwr -UseBasicParsing -Headers $h https://GATEWAY/api/connect/v1/download/config -OutFile gateway-connect.json; Remove-Variable s,h; .\gateway-connect.exe
+& { $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; $s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; iwr -UseBasicParsing -Headers $h https://GATEWAY/api/connect/v1/download/windows-amd64 -OutFile gateway-connect.exe; iwr -UseBasicParsing -Headers $h https://GATEWAY/api/connect/v1/download/config -OutFile gateway-connect.json; .\gateway-connect.exe }
 ```
+
+Der Befehl läuft in Windows PowerShell 5.1 und PowerShell 7. Schlägt ein
+Download fehl (Token abgelehnt, Adresse falsch, Netzwerk), bricht er mit der
+Fehlermeldung ab und startet das Programm nicht, auch keine ältere Kopie im
+Ordner. Der Block `& { … }` hält Token, Header und die beiden Einstellungen
+(`$ErrorActionPreference`, `$ProgressPreference`) in einem eigenen Bereich;
+die PowerShell-Sitzung behält danach keine davon.
 
 Über die Browser-Knöpfe gespeichert heißt das Programm ebenfalls
 `gateway-connect` (Windows: `gateway-connect.exe`).
@@ -301,9 +313,23 @@ Das Programm sucht die Codex-Programmdatei in dieser Reihenfolge:
 
 Die gefundene Version muss `debug models --bundled`, `debug models`,
 `app-server --stdio` sowie die Aufrufe `config/read` und `config/batchWrite`
-unterstützen. Das Programm prüft die Versionsnummer nicht selbst: Ist die
-Version zu alt, schlägt der entsprechende Aufruf fehl und das Programm meldet
-den Fehler, ohne etwas zu ändern; dann die Codex-App aktualisieren.
+unterstützen und den Gateway-Katalog annehmen. Eine Mindestversion nennt das
+Programm nicht (Codex dokumentiert keine), es blockiert auch nicht wegen der
+Versionsnummer. `status` zeigt die gefundene Version (`Codex-CLI 0.137.0`).
+
+**Zu alte Codex-CLI.** Eine ältere CLI lehnt den Gateway-Katalog ab; beobachtet
+wurde das bei einer Homebrew-Codex 0.137, die ihn beim Laden mit einem
+„missing field …“-Fehler zurückweist. Schlägt die
+Katalogprüfung, `debug models` oder der Aufruf `config/batchWrite` fehl
+(nicht bei einem Zeitlimit und nicht, wenn Codex die Änderung wegen
+verwalteter Vorgaben ablehnt), ergänzt das Programm die Fehlermeldung um die
+benutzte Programmdatei und ihre Version,
+etwa: `Gefundene Codex-CLI: /opt/homebrew/bin/codex (Version 0.137.0). Ältere
+Versionen lehnen den Gateway-Katalog ab; die aktuelle Codex-App installieren
+oder mit --codex eine neuere CLI angeben.` Es ändert dabei nichts. Abhilfe:
+die Codex-App aktualisieren bzw. installieren (unter macOS wird ihre CLI
+bevorzugt) oder mit `--codex PFAD` bzw. `CODEX_CLI_PATH` eine neuere CLI
+angeben.
 
 ## Hinweise
 

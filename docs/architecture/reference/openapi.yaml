@@ -3585,7 +3585,13 @@ paths:
       description: >
         `path` is an os-arch target or `config`. The config holds only the
         gateway URL (never a token): the origin of `OP_AI_GATEWAY_PUBLIC_URL`
-        (path dropped), else the request origin (rules in deployment §7.7);
+        (path dropped; the unconfigured default `http://localhost:8080`
+        counts as unset), else the request origin, which may be
+        `http://localhost:8080` itself when the portal is opened there
+        (a loopback HTTP origin only without X-Forwarded-For,
+        X-Forwarded-Proto or Forwarded, i.e. not through a proxy); its
+        scheme is the first `X-Forwarded-Proto` entry when that is http or
+        https, else TLS detection (rules in deployment §7.7);
         409 `connect.gateway_url_unavailable` when neither is a usable HTTPS
         (or loopback HTTP) URL. Config answers carry `Cache-Control: no-store`.
       parameters:
@@ -5302,7 +5308,9 @@ paths:
         or `config`. Needs a normal API token with `gateway:use` (service
         tokens with only `llm:invoke` get 403). Served on the main listener
         only and not subject to the NetBird agent-download restriction. The
-        config and manifest answers carry `Cache-Control: no-store`.
+        config's gateway URL follows the same rules as
+        `/api/portal/connect-binaries/config`. The config and manifest
+        answers carry `Cache-Control: no-store`.
       parameters:
         - { name: path, in: path, required: true, schema: { type: string } }
       security: [{ bearerAuth: [] }]
