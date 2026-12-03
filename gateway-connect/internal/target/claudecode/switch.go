@@ -40,6 +40,7 @@ const (
 	msgSwitchChanged  = "Claude-Dateien wurden parallel geändert; Umschaltung erneut starten."
 	msgSwitchFailed   = "CLI-Umschaltung fehlgeschlagen; Dateien und Berechtigungen prüfen."
 	msgStoredUpdated  = "Die gespeicherte Gateway-Modellliste wurde aktualisiert; sie gilt nach dem Einschalten des Gateways."
+	msgTokenKept      = "Der Gateway-Token bleibt in gateway-switch-state.json gespeichert; Datei und Sicherungen nicht weitergeben."
 )
 
 // managedKeys are exactly the settings setup writes; a switch never touches
@@ -391,6 +392,9 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 		res.Message = msgRestartOff
 		if on {
 			res.Message = msgRestart
+		} else {
+			// After off the token lives on in the switch state only.
+			res.Warnings = append(res.Warnings, msgTokenKept)
 		}
 	}
 	return res, nil

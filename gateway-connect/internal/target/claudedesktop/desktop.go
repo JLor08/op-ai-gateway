@@ -64,6 +64,13 @@ func (desktop) Flags() []target.FlagSpec {
 	}
 }
 
+// PreflightSetup rejects a gateway URL that setup would refuse, before
+// the token prompt.
+func (desktop) PreflightSetup(_ context.Context, _ target.Env, rawURL string, _ target.Options) error {
+	_, err := gwurl.ClaudeRoot(rawURL)
+	return err
+}
+
 func (desktop) NeedsCredentials(a target.Action, _ target.Options) bool {
 	return a == target.ActionSetup
 }

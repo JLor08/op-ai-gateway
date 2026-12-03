@@ -75,8 +75,9 @@ var (
 	activeRestore func()
 )
 
-// activate registers restore as the active raw-mode restorer and returns an
-// idempotent wrapper that also deregisters it.
+// activate registers restore as the active prompt's restorer (a raw-mode
+// restore, or a no-op for a line prompt) and returns an idempotent wrapper
+// that also deregisters it.
 func activate(restore func() error) func() {
 	var once sync.Once
 	fn := func() {
@@ -95,7 +96,8 @@ func activate(restore func() error) func() {
 
 // RestoreActive restores the terminal if a Token prompt currently holds raw
 // mode. It is safe to call from a signal handler goroutine and idempotent with
-// Token's own deferred restore. It reports whether a prompt was active.
+// Token's own deferred restore. It reports whether a prompt (Token, Line or
+// Choose) was waiting for input, that is, no action was running.
 func RestoreActive() bool {
 	activeMu.Lock()
 	fn := activeRestore
@@ -107,10 +109,14 @@ func RestoreActive() bool {
 	return true
 }
 
-// Line prompts for one trimmed line; end of input aborts.
+// Line prompts for one trimmed line; end of input aborts. While it waits it
+// registers as reading input (with nothing to restore), so a signal ends
+// the program at once instead of waiting for an action that is not running.
 func (p Prompter) Line(label string) (string, error) {
 	_, _ = io.WriteString(p.Out, label)
+	done := activate(func() error { return nil })
 	s, err := p.In.ReadString('\n')
+	done()
 	if err != nil && strings.TrimSpace(s) == "" {
 		return "", ErrAborted
 	}

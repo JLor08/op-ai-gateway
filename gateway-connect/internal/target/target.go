@@ -86,3 +86,10 @@ type Target interface {
 	Switch(ctx context.Context, env Env, on bool, o Options) (Result, error)
 	Update(ctx context.Context, env Env, o Options) (Result, error)
 }
+
+// Preflighter is implemented by targets that can reject setup input before
+// the token prompt, so a bad URL or a missing application fails before the
+// user types a secret. It must not contact the gateway or write anything.
+type Preflighter interface {
+	PreflightSetup(ctx context.Context, env Env, rawURL string, o Options) error
+}

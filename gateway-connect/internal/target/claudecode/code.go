@@ -87,6 +87,13 @@ func (code) Flags() []target.FlagSpec {
 
 func fromDesktop(o target.Options) bool { return o.Extra["from-desktop"] == "true" }
 
+// PreflightSetup rejects a gateway URL that setup would refuse, before
+// the token prompt.
+func (code) PreflightSetup(_ context.Context, _ target.Env, rawURL string, _ target.Options) error {
+	_, err := gwurl.ClaudeRoot(rawURL)
+	return err
+}
+
 // NeedsCredentials: setup asks for URL and token unless they come from the
 // Desktop profile; update uses the stored ones.
 func (code) NeedsCredentials(a target.Action, o target.Options) bool {

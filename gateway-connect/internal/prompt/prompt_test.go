@@ -239,3 +239,37 @@ func TestRestoreActiveRestoresOnceDuringToken(t *testing.T) {
 		t.Fatalf("restores after idle RestoreActive = %d, want 1", got)
 	}
 }
+
+// waitActive polls RestoreActive until a prompt reports it is reading input.
+func waitActive(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !RestoreActive() {
+		if time.Now().After(deadline) {
+			t.Fatal("prompt never registered as reading input")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestLineAndChooseRegisterAsReadingInput(t *testing.T) {
+	// A signal while Line or Choose waits for input must exit at once: no
+	// action is running, so there is nothing to roll back.
+	for name, run := range map[string]func(p Prompter) (string, error){
+		"line":   func(p Prompter) (string, error) { return p.Line("URL: ") },
+		"choose": func(p Prompter) (string, error) { return p.Choose("T", []Option{{"1", "a"}}) },
+	} {
+		pr, pw := io.Pipe()
+		p := Prompter{In: bufio.NewReader(pr), Out: io.Discard}
+		done := make(chan string, 1)
+		go func() { s, _ := run(p); done <- s }()
+		waitActive(t)
+		_, _ = pw.Write([]byte("1\n"))
+		if got := <-done; got != "1" {
+			t.Fatalf("%s: got %q", name, got)
+		}
+		if RestoreActive() {
+			t.Fatalf("%s: still registered after returning", name)
+		}
+	}
+}

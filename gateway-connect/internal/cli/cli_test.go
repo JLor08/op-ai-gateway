@@ -433,3 +433,68 @@ func TestRunTellsToQuitTheAppBeforeApplying(t *testing.T) {
 		}
 	}
 }
+
+const tokenLabel = "Gateway-Token (Eingabe wird als * angezeigt): "
+
+func TestRunRejectsUnknownAuthSchemeBeforeAnyPrompt(t *testing.T) {
+	f := newFake()
+	f.FlagSpecs = []target.FlagSpec{{Name: "auth-scheme", Usage: "x"}}
+	r := newRig(t, "https://typed.example\n"+secret+"\r", f)
+	if code := Run(context.Background(), []string{"claude-code", "setup", "--auth-scheme", "basic"}, r.deps); code != 1 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if strings.Contains(r.out.String(), "Gateway-URL: ") || strings.Contains(r.out.String(), tokenLabel) {
+		t.Fatalf("prompted before rejecting the scheme: %q", r.out.String())
+	}
+	if !strings.Contains(r.errw.String(), "Unbekanntes Gateway-Authentifizierungsschema; erwartet bearer oder x-api-key.") {
+		t.Fatalf("err %q", r.errw.String())
+	}
+	if len(f.Calls) != 0 || len(f.Preflights) != 0 {
+		t.Fatalf("target ran: %+v %v", f.Calls, f.Preflights)
+	}
+}
+
+func TestRunPreflightsTheURLBeforeTheTokenPrompt(t *testing.T) {
+	f := newFake()
+	f.PreflightErr = userError("Ungültige Gateway-URL.")
+	r := newRig(t, "ftp://typed.example\n"+secret+"\r", f)
+	if code := Run(context.Background(), []string{"claude-code", "setup"}, r.deps); code != 1 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if strings.Contains(r.out.String(), tokenLabel) {
+		t.Fatalf("token prompted before the URL check: %q", r.out.String())
+	}
+	if !strings.Contains(r.errw.String(), "Ungültige Gateway-URL.") {
+		t.Fatalf("err %q", r.errw.String())
+	}
+	if len(f.Preflights) != 1 || f.Preflights[0] != "ftp://typed.example" || len(f.Calls) != 0 {
+		t.Fatalf("preflights %v calls %+v", f.Preflights, f.Calls)
+	}
+
+	// A passing preflight leads to the token prompt and Setup.
+	g := newFake()
+	r2 := newRig(t, secret+"\r", g)
+	r2.writeConfig(t, "https://cfg.example")
+	if code := Run(context.Background(), []string{"claude-code", "setup"}, r2.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r2.errw.String())
+	}
+	if len(g.Preflights) != 1 || g.Preflights[0] != "https://cfg.example" || len(g.Calls) != 1 {
+		t.Fatalf("preflights %v calls %+v", g.Preflights, g.Calls)
+	}
+}
+
+// plainTarget hides fake.Target's PreflightSetup: a target without the
+// optional interface still goes straight to the token prompt.
+type plainTarget struct{ target.Target }
+
+func TestRunSetupWorksWithoutPreflighter(t *testing.T) {
+	f := newFake()
+	r := newRig(t, secret+"\r", plainTarget{f})
+	r.writeConfig(t, "https://cfg.example")
+	if code := Run(context.Background(), []string{"claude-code", "setup"}, r.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if len(f.Preflights) != 0 || len(f.Calls) != 1 {
+		t.Fatalf("preflights %v calls %+v", f.Preflights, f.Calls)
+	}
+}

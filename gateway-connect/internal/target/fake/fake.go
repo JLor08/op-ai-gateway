@@ -32,8 +32,18 @@ type Target struct {
 	SetupAlways error
 	SwitchErr   error
 	UpdateErr   error
+	// PreflightErr is returned by PreflightSetup.
+	PreflightErr error
 
 	Calls []Call
+	// Preflights records the raw URLs PreflightSetup was called with.
+	Preflights []string
+}
+
+// PreflightSetup implements target.Preflighter.
+func (f *Target) PreflightSetup(_ context.Context, _ target.Env, rawURL string, _ target.Options) error {
+	f.Preflights = append(f.Preflights, rawURL)
+	return f.PreflightErr
 }
 
 // ID implements target.Target.

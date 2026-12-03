@@ -59,6 +59,19 @@ func (cx) NeedsCredentials(a target.Action, _ target.Options) bool {
 	return a == target.ActionSetup
 }
 
+// PreflightSetup runs setup's checks that need no token before the token
+// prompt: the --output scope, the gateway URL and the Codex CLI lookup.
+func (cx) PreflightSetup(ctx context.Context, env target.Env, rawURL string, o target.Options) error {
+	if o.Extra["output"] != "" {
+		return targetutil.Fail(msgOutputScope)
+	}
+	if _, err := gwurl.CodexBase(rawURL); err != nil {
+		return err
+	}
+	_, err := locate(ctx, env, o)
+	return err
+}
+
 // codexHome is --codex-home, else CODEX_HOME, else ~/.codex, absolute with
 // existing symlinks resolved (Python's Path.resolve()).
 func codexHome(env target.Env, o target.Options) string {

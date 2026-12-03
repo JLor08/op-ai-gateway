@@ -1200,3 +1200,28 @@ func TestStagingLeftoverIsReported(t *testing.T) {
 		t.Fatalf("failed setup output %q, stages %q", out.String(), *dirs)
 	}
 }
+
+func TestPreflightSetupChecksScopeURLAndCodex(t *testing.T) {
+	r := newFakeRig(t)
+	p, ok := New().(target.Preflighter)
+	if !ok {
+		t.Fatal("target does not preflight setup")
+	}
+	ctx := context.Background()
+	if err := p.PreflightSetup(ctx, r.env, r.gw.url(), r.opts(false)); err != nil {
+		t.Fatalf("valid: %v", err)
+	}
+	if err := p.PreflightSetup(ctx, r.env, "http://gw.example.test", r.opts(false)); err == nil {
+		t.Error("remote http URL accepted")
+	}
+	missing := r.opts(false, "codex", filepath.Join(t.TempDir(), "no-codex"))
+	if err := p.PreflightSetup(ctx, r.env, r.gw.url(), missing); err == nil || !strings.Contains(err.Error(), "--codex") {
+		t.Errorf("missing Codex: %v", err)
+	}
+	if err := p.PreflightSetup(ctx, r.env, r.gw.url(), r.opts(false, "output", "x.json")); err == nil || err.Error() != msgOutputScope {
+		t.Errorf("--output: %v", err)
+	}
+	if len(r.gw.requests()) != 0 || r.exists("") {
+		t.Fatal("preflight contacted the gateway or created CODEX_HOME")
+	}
+}

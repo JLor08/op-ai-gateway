@@ -19,6 +19,7 @@ import (
 
 const (
 	msgNoAccountWant = "Keine früheren Account-Einstellungen gespeichert; Claude-Standardeinstellungen werden verwendet."
+	msgTokenKeptWant = "Der Gateway-Token bleibt in gateway-switch-state.json gespeichert; Datei und Sicherungen nicht weitergeben."
 	msgNoGatewayWant = "Kein Gateway gespeichert. Zuerst „Gateway einrichten“ ausführen."
 	msgBrokenWant    = "Ungültige gateway-switch-state.json; private Sicherung wiederherstellen."
 	aliasC           = "anthropic-local-333333333333"
@@ -170,7 +171,7 @@ func TestSwitchOffRestoresAccountValuesAndKeepsOtherSettings(t *testing.T) {
 	r.setupWith(t, c)
 	c.fail = true
 	res := r.switchTo(t, false)
-	if res.Message != "Claude Code im Terminal neu starten." || len(res.Warnings) != 0 {
+	if res.Message != "Claude Code im Terminal neu starten." || !reflect.DeepEqual(res.Warnings, []string{msgTokenKeptWant}) {
 		t.Fatalf("result %+v", res)
 	}
 	if !reflect.DeepEqual(res.Changed, []string{r.statePath(), r.settings}) ||
@@ -255,7 +256,7 @@ func TestLegacyGatewayOffWithoutStateRemovesManagedKeysAndWarns(t *testing.T) {
 	gateway := readFile(t, r.settings)
 	c.fail = true
 	res := r.switchTo(t, false)
-	if !reflect.DeepEqual(res.Warnings, []string{msgNoAccountWant}) || res.Message != "Claude Code im Terminal neu starten." {
+	if !reflect.DeepEqual(res.Warnings, []string{msgNoAccountWant, msgTokenKeptWant}) || res.Message != "Claude Code im Terminal neu starten." {
 		t.Fatalf("result %+v", res)
 	}
 	want := map[string]any{"env": map[string]any{"KEEP": "yes"}, "permissions": map[string]any{"deny": []any{"Bash(rm *)"}}}
@@ -616,7 +617,7 @@ func TestOffAndOnWithForeignBaseURLRoundTrip(t *testing.T) {
 			original := foreignSettings(base)
 			writeFile(t, r.settings, original)
 			res := r.switchTo(t, false)
-			if !reflect.DeepEqual(res.Warnings, []string{msgNoAccountWant}) {
+			if !reflect.DeepEqual(res.Warnings, []string{msgNoAccountWant, msgTokenKeptWant}) {
 				t.Fatalf("off: %+v", res)
 			}
 			firstOff := readFile(t, r.settings)
@@ -634,7 +635,7 @@ func TestOffAndOnWithForeignBaseURLRoundTrip(t *testing.T) {
 				t.Fatalf("status %+v", st)
 			}
 			res = r.switchTo(t, false)
-			if len(res.Warnings) != 0 {
+			if !reflect.DeepEqual(res.Warnings, []string{msgTokenKeptWant}) {
 				t.Fatalf("second off: %+v", res)
 			}
 			if !bytes.Equal(readFile(t, r.settings), firstOff) {

@@ -787,3 +787,18 @@ func TestSemanticallyUnchangedSettingsAreNotRewritten(t *testing.T) {
 		t.Fatal("rewritten or backed up")
 	}
 }
+
+func TestPreflightSetupChecksTheGatewayURL(t *testing.T) {
+	p, ok := New().(target.Preflighter)
+	if !ok {
+		t.Fatal("target does not preflight setup")
+	}
+	if err := p.PreflightSetup(context.Background(), target.Env{}, "https://gw.example.test/v1", target.Options{}); err != nil {
+		t.Fatalf("valid URL: %v", err)
+	}
+	for _, raw := range []string{"", "ftp://gw.example.test", "http://gw.example.test", "https://gw.example.test/a/../b"} {
+		if err := p.PreflightSetup(context.Background(), target.Env{}, raw, target.Options{}); err == nil {
+			t.Errorf("%q accepted", raw)
+		}
+	}
+}

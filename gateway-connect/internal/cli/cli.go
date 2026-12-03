@@ -63,6 +63,7 @@ func (e userError) Error() string { return string(e) }
 var (
 	errBadFlags      error = userError("Ungültige Option oder ungültiger Wert.")
 	errUnexpectedArg error = userError("Unerwartetes Argument.")
+	errUnknownScheme error = userError("Unbekanntes Gateway-Authentifizierungsschema; erwartet bearer oder x-api-key.")
 )
 
 // Run executes one invocation and returns the process exit code: 0 ok,
@@ -280,6 +281,9 @@ func runSetup(ctx context.Context, d Deps, t target.Target, g globals, o target.
 	if !t.NeedsCredentials(target.ActionSetup, o) {
 		return t.Setup(ctx, d.Env, target.Connection{}, o)
 	}
+	if s := o.Extra["auth-scheme"]; s != "" && s != string(gatewayapi.Bearer) && s != string(gatewayapi.XAPIKey) {
+		return target.Result{}, errUnknownScheme
+	}
 	var cfg *connectcfg.File
 	path, found, err := connectcfg.Locate(g.config, d.ExePath, d.Cwd)
 	if err != nil {
@@ -297,6 +301,12 @@ func runSetup(ctx context.Context, d Deps, t target.Target, g globals, o target.
 	})
 	if err != nil {
 		return target.Result{}, err
+	}
+	// Reject a bad URL or a missing application before the token prompt.
+	if p, ok := t.(target.Preflighter); ok {
+		if err := p.PreflightSetup(ctx, d.Env, root, o); err != nil {
+			return target.Result{}, err
+		}
 	}
 	scheme := gatewayapi.Bearer
 	switch {

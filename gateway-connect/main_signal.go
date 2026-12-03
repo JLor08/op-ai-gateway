@@ -13,8 +13,8 @@ import (
 const shutdownGrace = 5 * time.Second
 
 // watchShutdown reacts to termination signals. On the first signal it restores
-// a raw-mode terminal; if a token prompt was active nothing is being written,
-// so it exits at once. Otherwise it cancels the context and gives the running
+// a raw-mode terminal; if a prompt (token, line or menu) was waiting for input
+// nothing is being written, so it exits at once. Otherwise it cancels the context and gives the running
 // action up to grace to return (so file transactions can roll back) before
 // exiting. A second signal exits immediately. It returns without exiting when
 // done is closed first. The exit code is always 130 after a signal.
