@@ -7,7 +7,8 @@
 // model_catalog_json=<path> debug models` echoes the catalog file (ok) or
 // reports an empty selection (reject-catalog). FAKECODEX_PIDFILE receives
 // the pid; FAKECODEX_RECORD, when set, gets one JSON line per invocation
-// (argv, working directory, CODEX_HOME) and per app-server request.
+// (argv, working directory, CODEX_HOME, whether CODEX_HOME holds a
+// config.toml) and per app-server request.
 package main
 
 import (
@@ -28,7 +29,8 @@ func main() {
 		_ = os.WriteFile(p, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	}
 	cwd, _ := os.Getwd()
-	record(map[string]any{"args": args, "cwd": cwd, "codex_home": os.Getenv("CODEX_HOME")})
+	_, cfgErr := os.Stat(filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"))
+	record(map[string]any{"args": args, "cwd": cwd, "codex_home": os.Getenv("CODEX_HOME"), "config_present": cfgErr == nil})
 	if len(args) >= 3 && args[0] == "debug" && args[1] == "models" {
 		fmt.Println(`{"models":[{"slug":"fake","context_window":272000,"base_instructions":"Fake"}]}`)
 		return

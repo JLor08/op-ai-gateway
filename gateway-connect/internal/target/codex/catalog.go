@@ -507,8 +507,11 @@ func BuildCatalog(rows []gatewayapi.Row, bundled, existing *jsonobj.Object, prov
 		return nil, nil, err
 	}
 	badBundled := targetutil.Fail("Codex hat keinen eingebauten Modellkatalog geliefert.")
+	if bundled == nil {
+		return nil, nil, badBundled
+	}
 	bundledList, ok := stringList(targetutil.Get(bundled, "models"))
-	if bundled == nil || !ok || len(bundledList) == 0 {
+	if !ok || len(bundledList) == 0 {
 		return nil, nil, badBundled
 	}
 	builtins, err := modelTable(bundledList, badBundled)

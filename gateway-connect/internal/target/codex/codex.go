@@ -115,6 +115,7 @@ func (cx) Setup(ctx context.Context, env target.Env, c target.Connection, o targ
 		providerID: o.Extra["provider"], model: o.Extra["model"],
 	})
 	if err != nil {
+		warnLeftover(env, out.leftover)
 		return target.Result{}, finalErr(err, c.Token)
 	}
 	label := "Gateway eingerichtet"
@@ -129,6 +130,7 @@ func (cx) Setup(ctx context.Context, env target.Env, c target.Connection, o targ
 	for _, n := range out.notices {
 		warnings = append(warnings, strings.ReplaceAll(n, c.Token, redacted))
 	}
+	warnings = append(warnings, out.leftover...)
 	return target.Result{Changed: out.applied.Changed, BackupDir: out.applied.BackupDir, Warnings: warnings, Message: msg}, nil
 }
 
@@ -144,6 +146,7 @@ func (cx) Switch(ctx context.Context, env target.Env, on bool, o target.Options)
 	}
 	out, err := switchGateway(ctx, env, binary, codexHome(env, o), on, o.DryRun)
 	if err != nil {
+		warnLeftover(env, out.leftover)
 		return target.Result{}, finalErr(err, "")
 	}
 	parts := []string{"Normaler OpenAI-Account aktiv."}
@@ -160,7 +163,7 @@ func (cx) Switch(ctx context.Context, env target.Env, on bool, o target.Options)
 	}
 	return target.Result{
 		Changed: out.applied.Changed, BackupDir: out.applied.BackupDir,
-		Warnings: out.warnings, Message: strings.Join(parts, " "),
+		Warnings: append(out.warnings, out.leftover...), Message: strings.Join(parts, " "),
 	}, nil
 }
 
@@ -181,6 +184,7 @@ func (cx) Update(ctx context.Context, env target.Env, o target.Options) (target.
 	}
 	out, err := updateCatalog(ctx, binary, home, o.Extra["provider"], output, o)
 	if err != nil {
+		warnLeftover(env, out.leftover)
 		return target.Result{}, finalErr(err, "")
 	}
 	lines := out.lines
@@ -189,7 +193,7 @@ func (cx) Update(ctx context.Context, env target.Env, o target.Options) (target.
 	}
 	return target.Result{
 		Changed: out.applied.Changed, BackupDir: out.applied.BackupDir,
-		Warnings: out.notices, Message: strings.Join(lines, "\n"),
+		Warnings: append(out.notices, out.leftover...), Message: strings.Join(lines, "\n"),
 	}, nil
 }
 
@@ -197,7 +201,7 @@ func (cx) Update(ctx context.Context, env target.Env, o target.Options) (target.
 // provider is stored (active, or remembered in the switch state and still
 // in config.toml); Active when model_provider is that gateway. Detail is
 // the provider's display name. It never fails and never contacts the
-// gateway.
+// gateway; a staging home it could not remove is reported on env.Out.
 func (cx) Status(ctx context.Context, env target.Env, o target.Options) target.Status {
 	var st target.Status
 	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
@@ -221,13 +225,21 @@ func (cx) Status(ctx context.Context, env target.Env, o target.Options) target.S
 	if !configSnap.Exists {
 		return st
 	}
-	stage, cleanup, err := newStage("codex-gateway-status-", configSnap)
-	defer cleanup()
+	stage, cleanup, err := newStage("codex-gateway-status-")
 	if err != nil {
 		return st
 	}
+	var leftover []string
+	defer func() {
+		closeStage(cleanup, &leftover)
+		warnLeftover(env, leftover)
+	}()
+	// Bundled metadata first, in the still empty stage, as in setup.
 	bundled, err := BundledCatalog(ctx, binary, stage.env)
 	if err != nil {
+		return st
+	}
+	if err := stage.copyConfig(configSnap); err != nil {
 		return st
 	}
 	bootstrap, err := stage.writeJSON("models.json", bundled)
@@ -249,6 +261,17 @@ func (cx) Status(ctx context.Context, env target.Env, o target.Options) target.S
 		st.Detail = providerTitle(config, stored)
 	}
 	return st
+}
+
+// warnLeftover prints staging-home warnings of a failed action or of a
+// status check, which have no Result to carry them.
+func warnLeftover(env target.Env, warnings []string) {
+	if env.Out == nil {
+		return
+	}
+	for _, w := range warnings {
+		_, _ = fmt.Fprintln(env.Out, "Warnung: "+w)
+	}
 }
 
 func providerTitle(config *jsonobj.Object, id string) string {

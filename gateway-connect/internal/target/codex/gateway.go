@@ -78,6 +78,8 @@ const (
 	msgTokenStored = "Der Token ist lokal in config.toml gespeichert; Konfiguration und Sicherungen nicht weitergeben."
 	msgPermission  = "Keine Berechtigung für die Codex-Konfiguration; Dateirechte prüfen."
 	msgFileFailed  = "Die Codex-Konfiguration konnte nicht gelesen oder geschrieben werden."
+	// msgStageLeftover names a staging home that could not be removed.
+	msgStageLeftover = "Temporäres Verzeichnis konnte nicht entfernt werden: %s (enthält eine Kopie der Codex-Konfiguration mit Token); bitte löschen."
 )
 
 // beforeInstallWrite is a test hook passed to fsx.Apply.
@@ -441,24 +443,46 @@ type stage struct {
 	env []string
 }
 
-func newStage(prefix string, config fsx.Snapshot) (*stage, func(), error) {
+// removeAll removes a staging home; tests replace it to make removal fail.
+var removeAll = os.RemoveAll
+
+// newStage creates an empty private staging home. The returned cleanup
+// removes it and reports a directory it could not remove: once
+// copyConfig ran, that directory holds a copy of config.toml with the
+// token, so the caller must warn about it.
+func newStage(prefix string) (*stage, func() error, error) {
 	dir, err := os.MkdirTemp("", prefix)
 	if err != nil {
-		return nil, func() {}, err
+		return nil, func() error { return nil }, err
 	}
-	cleanup := func() { _ = os.RemoveAll(dir) }
+	cleanup := func() error {
+		if err := removeAll(dir); err != nil {
+			return targetutil.Fail(fmt.Sprintf(msgStageLeftover, dir))
+		}
+		return nil
+	}
 	resolved, err := filepath.EvalSymlinks(dir)
 	if err == nil {
 		err = fsx.SecurePath(resolved, true)
 	}
-	if err == nil {
-		err = fsx.WritePrivate(filepath.Join(resolved, configFile), config.Data)
-	}
 	if err != nil {
-		cleanup()
-		return nil, func() {}, err
+		// Nothing was copied yet; a leftover holds no configuration.
+		_ = cleanup()
+		return nil, func() error { return nil }, err
 	}
 	return &stage{dir: resolved, env: codexEnv(resolved)}, cleanup, nil
+}
+
+// closeStage runs cleanup and adds its leftover warning to *warnings.
+func closeStage(cleanup func() error, warnings *[]string) {
+	if err := cleanup(); err != nil {
+		*warnings = append(*warnings, err.Error())
+	}
+}
+
+// copyConfig copies config.toml (empty when absent) into the stage.
+func (s *stage) copyConfig(config fsx.Snapshot) error {
+	return fsx.WritePrivate(s.path(configFile), config.Data)
 }
 
 func (s *stage) path(name string) string { return filepath.Join(s.dir, name) }
@@ -558,9 +582,12 @@ type setupOutcome struct {
 	visible         int
 	applied         fsx.ApplyResult
 	notices         []string
+	// leftover holds the warning for a staging home that could not be
+	// removed; it is set on success and on failure.
+	leftover []string
 }
 
-func runSetup(ctx context.Context, r setupRun) (setupOutcome, error) {
+func runSetup(ctx context.Context, r setupRun) (out setupOutcome, err error) {
 	configPath, catalogPath, switchPath := filepath.Join(r.home, configFile),
 		filepath.Join(r.home, catalogFile), filepath.Join(r.home, switchStateFile)
 	catalogSnap, err := targetutil.Snapshot(catalogPath)
@@ -585,15 +612,18 @@ func runSetup(ctx context.Context, r setupRun) (setupOutcome, error) {
 			return setupOutcome{}, err
 		}
 	}
-	st, cleanup, err := newStage("codex-gateway-setup-", configSnap)
-	defer cleanup()
+	st, cleanup, err := newStage("codex-gateway-setup-")
 	if err != nil {
 		return setupOutcome{}, err
 	}
-	// Bundled metadata first: the copied config may name a catalog that
-	// does not exist yet on a new installation.
+	defer closeStage(cleanup, &out.leftover)
+	// Bundled metadata first, in the still empty stage: the copied config
+	// may name a catalog that does not exist yet on a new installation.
 	bundled, err := BundledCatalog(ctx, r.binary, st.env)
 	if err != nil {
+		return setupOutcome{}, err
+	}
+	if err := st.copyConfig(configSnap); err != nil {
 		return setupOutcome{}, err
 	}
 	bootstrap, err := st.writeJSON("bootstrap-models.json", bundled)
@@ -798,9 +828,10 @@ func setupVerified(state *jsonobj.Object, providerID string, provider *jsonobj.O
 type switchOutcome struct {
 	applied  fsx.ApplyResult
 	warnings []string
+	leftover []string // see setupOutcome.leftover
 }
 
-func switchGateway(ctx context.Context, env target.Env, binary, home string, on, dryRun bool) (switchOutcome, error) {
+func switchGateway(ctx context.Context, env target.Env, binary, home string, on, dryRun bool) (out switchOutcome, err error) {
 	configPath, switchPath := filepath.Join(home, configFile), filepath.Join(home, switchStateFile)
 	switchSnap, err := targetutil.Snapshot(switchPath)
 	if err != nil {
@@ -815,13 +846,17 @@ func switchGateway(ctx context.Context, env target.Env, binary, home string, on,
 		return switchOutcome{}, err
 	}
 	var warnings []string
-	st, cleanup, err := newStage("codex-gateway-switch-", configSnap)
-	defer cleanup()
+	st, cleanup, err := newStage("codex-gateway-switch-")
 	if err != nil {
 		return switchOutcome{}, err
 	}
+	defer closeStage(cleanup, &out.leftover)
+	// Bundled metadata first, in the still empty stage, as in setup.
 	bundled, err := BundledCatalog(ctx, binary, st.env)
 	if err != nil {
+		return switchOutcome{}, err
+	}
+	if err := st.copyConfig(configSnap); err != nil {
 		return switchOutcome{}, err
 	}
 	bootstrap, err := st.writeJSON("models.json", bundled)
@@ -918,12 +953,13 @@ func switchVerified(state, wanted *jsonobj.Object, provider string) bool {
 // --- catalog update (port of update_gateway_catalog + updater main) ---
 
 type updateOutcome struct {
-	applied fsx.ApplyResult
-	lines   []string
-	notices []string
+	applied  fsx.ApplyResult
+	lines    []string
+	notices  []string
+	leftover []string // see setupOutcome.leftover
 }
 
-func updateCatalog(ctx context.Context, binary, home, explicit, output string, o target.Options) (updateOutcome, error) {
+func updateCatalog(ctx context.Context, binary, home, explicit, output string, o target.Options) (out updateOutcome, err error) {
 	if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
 		return updateOutcome{}, targetutil.Fail(msgNoHome)
 	}
@@ -945,9 +981,13 @@ func updateCatalog(ctx context.Context, binary, home, explicit, output string, o
 	if err != nil {
 		return updateOutcome{}, err
 	}
-	st, cleanup, err := newStage("codex-gateway-update-", configSnap)
-	defer cleanup()
+	st, cleanup, err := newStage("codex-gateway-update-")
 	if err != nil {
+		return updateOutcome{}, err
+	}
+	defer closeStage(cleanup, &out.leftover)
+	// The reference stages config.toml before the bundled read here.
+	if err := st.copyConfig(configSnap); err != nil {
 		return updateOutcome{}, err
 	}
 	bundled, err := BundledCatalog(ctx, binary, st.env)

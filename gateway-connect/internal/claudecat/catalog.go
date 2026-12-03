@@ -288,7 +288,7 @@ func BuildModels(rows []gatewayapi.Row, existingModels []Model) ([]Model, []stri
 		items = append(items, keyed{m, !falsy(indexed[name]["original_model_id"]), strings.ToLower(s), strings.ToLower(name)})
 	}
 	// Anthropic originals first, then local aliases by the label people see.
-	slices.SortFunc(items, func(a, b keyed) int {
+	slices.SortStableFunc(items, func(a, b keyed) int {
 		if a.local != b.local {
 			if !a.local {
 				return -1

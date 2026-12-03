@@ -405,6 +405,9 @@ func TestRejectsMissingBundledCatalogAndMalformedExisting(t *testing.T) {
 			t.Errorf("bundled %s accepted", bundled)
 		}
 	}
+	if _, _, err := BuildCatalog(rows, nil, emptyCatalog(t), ""); err == nil || !strings.Contains(err.Error(), "keinen eingebauten Modellkatalog") {
+		t.Errorf("nil bundled: err %v", err)
+	}
 	for _, existing := range []string{`{"models": {}}`, `{"models": null}`, `{"models": [1]}`, `{"models": [{"slug": null}]}`} {
 		if _, _, err := BuildCatalog(rows, testBundled(t), obj(t, existing), ""); err == nil {
 			t.Errorf("existing %s accepted", existing)

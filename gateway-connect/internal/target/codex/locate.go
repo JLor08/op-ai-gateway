@@ -108,10 +108,22 @@ func (l Locator) nativePath(candidate string) (string, bool) {
 	if !l.windows() && info.Mode().Perm()&0o111 == 0 {
 		return "", false
 	}
-	if l.windows() {
+	// Codex runs with its working directory in the staging home, so a
+	// relative path must be made absolute on every OS.
+	if l.windows() && windowsAbsolute(candidate) {
 		return candidate, true
 	}
 	return targetutil.Absolute(l.Env, candidate), true
+}
+
+// windowsAbsolute reports a drive-letter (C:\, C:/) or UNC path. It is
+// checked by hand so the Windows lookup can be exercised on any host.
+func windowsAbsolute(p string) bool {
+	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") {
+		return true
+	}
+	return len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') &&
+		('a' <= p[0] && p[0] <= 'z' || 'A' <= p[0] && p[0] <= 'Z')
 }
 
 // Find returns the native Codex CLI. An explicit path (--codex) beats

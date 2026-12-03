@@ -350,3 +350,39 @@ func TestStoreIsQueriedOnlyAfterEarlierCandidatesMiss(t *testing.T) {
 		t.Fatalf("got %q, %v, calls=%d", got, err, calls)
 	}
 }
+
+func TestRelativeExplicitCLIBecomesAbsoluteOnEveryOS(t *testing.T) {
+	// Codex runs with its working directory in the staging home, where a
+	// relative binary path would name another file.
+	dir := t.TempDir()
+	t.Chdir(dir)
+	bin := filepath.Join(dir, "rel", "codex")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("fixture"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l := Locator{Env: envOf("linux", nil), LookPath: noPath}
+	if got, err := l.Find(context.Background(), filepath.Join("rel", "codex")); err != nil || !filepath.IsAbs(got) {
+		t.Fatalf("linux: got %q, %v", got, err)
+	}
+
+	ffs := newFakeFS(`\`)
+	ffs.add(`tools\codex.exe`, 1)
+	ffs.add(`C:\tools\codex.exe`, 1)
+	for _, source := range []string{"--codex", "CODEX_CLI_PATH"} {
+		explicit, vars := `tools\codex.exe`, map[string]string(nil)
+		if source == "CODEX_CLI_PATH" {
+			explicit, vars = "", map[string]string{"CODEX_CLI_PATH": `tools\codex.exe`}
+		}
+		got, err := winLocator(ffs, vars).Find(context.Background(), explicit)
+		if err != nil || got == `tools\codex.exe` || !filepath.IsAbs(got) {
+			t.Fatalf("windows %s: got %q, %v", source, got, err)
+		}
+	}
+	// An absolute Windows path is kept as is.
+	if got, err := winLocator(ffs, nil).Find(context.Background(), `C:\tools\codex.exe`); err != nil || got != `C:\tools\codex.exe` {
+		t.Fatalf("windows absolute: got %q, %v", got, err)
+	}
+}

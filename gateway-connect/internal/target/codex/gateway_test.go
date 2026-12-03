@@ -1072,3 +1072,131 @@ func TestMalformedExistingCatalogStopsSetupBeforeCodexRuns(t *testing.T) {
 		}
 	}
 }
+
+// bundledRuns returns the recorded `debug models --bundled` invocations.
+func bundledRuns(t *testing.T, rec string) []map[string]any {
+	t.Helper()
+	var runs []map[string]any
+	for _, entry := range recorded(t, rec) {
+		args, _ := entry["args"].([]any)
+		if len(args) == 3 && args[0] == "debug" && args[1] == "models" && args[2] == "--bundled" {
+			runs = append(runs, entry)
+		}
+	}
+	return runs
+}
+
+func TestBundledCatalogRunsBeforeTheConfigIsStaged(t *testing.T) {
+	// The copied config may name a catalog that does not exist yet, so
+	// setup, switch and status read the bundled metadata in an empty stage
+	// (reference setup_gateway.py run_setup / switch_gateway).
+	r := newFakeRig(t)
+	r.write("config.toml", []byte(`{}`))
+	for name, run := range map[string]func(){
+		"setup":  func() { r.mustSetup() },
+		"switch": func() { r.mustSwitch(false) },
+		"status": func() { New().Status(context.Background(), r.env, r.opts(false)) },
+	} {
+		rec := recordFile(t)
+		run()
+		runs := bundledRuns(t, rec)
+		if len(runs) == 0 {
+			t.Fatalf("%s: no bundled run recorded", name)
+		}
+		for _, entry := range runs {
+			if entry["config_present"] != false {
+				t.Errorf("%s: bundled catalog read with config.toml already staged", name)
+			}
+		}
+	}
+}
+
+func TestFailedSetupLeavesNoStagingHome(t *testing.T) {
+	r := newFakeRig(t)
+	r.write("config.toml", []byte(`{}`))
+	r.gw.setStatus(http.StatusInternalServerError)
+	rec := recordFile(t)
+	if _, err := r.setup(false); err == nil {
+		t.Fatal("setup succeeded against a failing gateway")
+	}
+	runs := 0
+	for _, entry := range recorded(t, rec) {
+		staged, _ := entry["codex_home"].(string)
+		if staged == "" {
+			continue
+		}
+		runs++
+		if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("staging home %q left behind after a failed FetchModels", staged)
+		}
+	}
+	if runs == 0 {
+		t.Fatal("Codex never ran before FetchModels")
+	}
+}
+
+// failRemoval makes staging-home removal fail and cleans up afterwards.
+func failRemoval(t *testing.T) *[]string {
+	t.Helper()
+	var dirs []string
+	prev := removeAll
+	removeAll = func(dir string) error {
+		dirs = append(dirs, dir)
+		return errors.New("busy")
+	}
+	t.Cleanup(func() {
+		removeAll = prev
+		for _, d := range dirs {
+			_ = os.RemoveAll(d)
+		}
+	})
+	return &dirs
+}
+
+//nolint:misspell // German text
+func leftoverWarning(dir string) string {
+	return "Temporäres Verzeichnis konnte nicht entfernt werden: " + dir +
+		" (enthält eine Kopie der Codex-Konfiguration mit Token); bitte löschen."
+}
+
+func TestStagingLeftoverIsReported(t *testing.T) {
+	r := newFakeRig(t)
+	r.write("config.toml", []byte(`{}`))
+	dirs := failRemoval(t)
+	check := func(name string, res target.Result, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(*dirs) != 1 {
+			t.Fatalf("%s: %d stages removed, want 1", name, len(*dirs))
+		}
+		if !slices.Contains(res.Warnings, leftoverWarning((*dirs)[0])) {
+			t.Fatalf("%s: warnings %q lack the leftover %q", name, res.Warnings, (*dirs)[0])
+		}
+		*dirs = (*dirs)[:0]
+	}
+	res, err := r.setup(false)
+	check("setup", res, err)
+	res, err = r.update(false)
+	check("update", res, err)
+	res, err = r.switchTo(false, false)
+	check("switch", res, err)
+
+	var out bytes.Buffer
+	r.env.Out = &out
+	New().Status(context.Background(), r.env, r.opts(false))
+	if len(*dirs) != 1 || !strings.Contains(out.String(), "Warnung: "+leftoverWarning((*dirs)[0])) {
+		t.Fatalf("status output %q, stages %q", out.String(), *dirs)
+	}
+	*dirs = (*dirs)[:0]
+
+	out.Reset()
+	r.gw.setStatus(http.StatusInternalServerError)
+	if _, err := r.setup(false); err == nil {
+		t.Fatal("setup succeeded against a failing gateway")
+	}
+	if len(*dirs) != 1 || !strings.Contains(out.String(), "Warnung: "+leftoverWarning((*dirs)[0])) {
+		t.Fatalf("failed setup output %q, stages %q", out.String(), *dirs)
+	}
+}
