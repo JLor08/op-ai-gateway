@@ -40,6 +40,13 @@ func (e *userError) Error() string { return e.msg }
 
 func fail(msg string) error { return &userError{msg} }
 
+const (
+	errInvalidDisplayName  = "Ein Modell-Anzeigename ist ungültig."
+	errInvalidCapabilities = "Ungültige capabilities im Modellkatalog."
+	gptOSS                 = "GPT-OSS"
+	gptOSSPlaceholder      = "GPT_OSS"
+)
+
 // IndexRows validates rows (string, trimmed, non-empty, unique ids) and
 // indexes them by id.
 func IndexRows(rows []gatewayapi.Row) (map[string]gatewayapi.Row, error) {
@@ -97,11 +104,11 @@ func ShortName(name string, preserveMTP bool) string {
 		base = reMTPDash.ReplaceAllString(base, "")
 	}
 	base = reQwen.ReplaceAllString(base, "Qwen ${1}")
-	base = reGPTOSS.ReplaceAllString(base, "GPT-OSS")
-	base = strings.ReplaceAll(base, "GPT-OSS", "GPT_OSS")
+	base = reGPTOSS.ReplaceAllString(base, gptOSS)
+	base = strings.ReplaceAll(base, gptOSS, gptOSSPlaceholder)
 	base = strings.ReplaceAll(base, "Flash-Next", "Flash_Next")
 	base = strings.ReplaceAll(base, "-", " ")
-	base = strings.ReplaceAll(base, "GPT_OSS", "GPT-OSS")
+	base = strings.ReplaceAll(base, gptOSSPlaceholder, gptOSS)
 	base = strings.ReplaceAll(base, "Flash_Next", "Flash-Next")
 	base = reSizeB.ReplaceAllString(base, "${1}B")
 	base = reFP8.ReplaceAllString(base, "FP8")
@@ -196,6 +203,31 @@ func BuildModels(rows []gatewayapi.Row, existingModels []Model) ([]Model, []stri
 	if err != nil {
 		return nil, nil, err
 	}
+	targets, err := aliasTargets(rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	sel, err := selectModels(rows, targets, existing)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(sel.chosen) == 0 {
+		msg := "Keine verwendbaren Claude-Modelle gefunden; bestehende Liste bleibt erhalten."
+		if len(rows) > 0 && !sel.anyCompatible {
+			msg = "Keine verwendbaren Claude-Modelle gefunden. " + aliasHint
+		}
+		return nil, nil, fail(msg)
+	}
+	models, err := sortModels(sel.chosen, indexed)
+	if err != nil {
+		return nil, nil, err
+	}
+	return models, buildWarnings(sel.missingAliases, models, existingModels), nil
+}
+
+// aliasTargets validates every alias row and collects the original model
+// ids the aliases point at.
+func aliasTargets(rows []gatewayapi.Row) (map[string]bool, error) {
 	targets := map[string]bool{}
 	for _, row := range rows {
 		id := row["id"].(string)
@@ -204,74 +236,106 @@ func BuildModels(rows []gatewayapi.Row, existingModels []Model) ([]Model, []stri
 			continue
 		}
 		if !validTarget(row, id) {
-			return nil, nil, fail("Ein Alias hat keine gültige original_model_id. Automatische Gateway-Aliase prüfen.")
+			return nil, fail("Ein Alias hat keine gültige original_model_id. Automatische Gateway-Aliase prüfen.")
 		}
 		if !CompatibleID(id) {
-			return nil, nil, fail("Ein Gateway-Alias wird vom bekannten Claude-Modellfilter abgewiesen.")
+			return nil, fail("Ein Gateway-Alias wird vom bekannten Claude-Modellfilter abgewiesen.")
 		}
 		targets[originalOf(row)] = true
 	}
+	return targets, nil
+}
 
-	var chosen []Model
-	anyCompatible := false
-	missingAliases := false
+// selection is the unsorted outcome of selectModels.
+type selection struct {
+	chosen         []Model
+	anyCompatible  bool
+	missingAliases bool
+}
+
+// selectModels picks the Claude-compatible rows that are not themselves
+// alias targets, in catalog order.
+func selectModels(rows []gatewayapi.Row, targets map[string]bool, existing map[string]Model) (selection, error) {
+	var sel selection
 	for _, row := range rows {
 		id := row["id"].(string)
 		compatible := CompatibleID(id)
-		anyCompatible = anyCompatible || compatible
+		sel.anyCompatible = sel.anyCompatible || compatible
 		if !compatible && !targets[id] {
-			missingAliases = true
+			sel.missingAliases = true
 		}
 		if targets[id] || !compatible {
 			continue
 		}
-		entry := Model{"name": id}
-		if old, ok := existing[id]; ok {
-			entry = deepCopy(old).(map[string]any)
+		entry, err := modelEntry(row, id, existing)
+		if err != nil {
+			return selection{}, err
 		}
-		if target := originalOf(row); target != "" {
-			label := target
-			if !falsy(row["display_name"]) {
-				s, ok := row["display_name"].(string)
-				if !ok {
-					return nil, nil, fail("Ein Modell-Anzeigename ist ungültig.")
-				}
-				label = s
-			}
-			generated := ShortName(label, true)
-			if reTargetMTP.MatchString(target) && !reMTPWord.MatchString(generated) {
-				generated += " MTP"
-			}
-			if falsy(entry["labelOverride"]) || entry["labelOverride"] == ShortName(label, false) {
-				entry["labelOverride"] = generated
-			}
-			if strings.HasSuffix(strings.ToLower(target), "-loaded") {
-				cur, ok := entry["labelOverride"].(string)
-				if !ok {
-					return nil, nil, fail("Ein Modell-Anzeigename ist ungültig.")
-				}
-				if !reLoaded.MatchString(cur) {
-					entry["labelOverride"] = cur + " Loaded"
-				}
-			}
-		}
-		chosen = append(chosen, entry)
+		sel.chosen = append(sel.chosen, entry)
 	}
-	if len(chosen) == 0 {
-		msg := "Keine verwendbaren Claude-Modelle gefunden; bestehende Liste bleibt erhalten."
-		if len(rows) > 0 && !anyCompatible {
-			msg = "Keine verwendbaren Claude-Modelle gefunden. " + aliasHint
-		}
-		return nil, nil, fail(msg)
-	}
+	return sel, nil
+}
 
-	type keyed struct {
-		model Model
-		local bool
-		label string
-		name  string
+// modelEntry builds the inferenceModels entry for id, starting from a copy
+// of the existing entry so user settings survive.
+func modelEntry(row gatewayapi.Row, id string, existing map[string]Model) (Model, error) {
+	entry := Model{"name": id}
+	if old, ok := existing[id]; ok {
+		entry = deepCopy(old).(map[string]any)
 	}
-	items := make([]keyed, 0, len(chosen))
+	target := originalOf(row)
+	if target == "" {
+		return entry, nil
+	}
+	if err := applyAliasLabel(entry, row, target); err != nil {
+		return nil, err
+	}
+	return entry, nil
+}
+
+// applyAliasLabel sets the generated short label of an alias entry unless
+// the user overrode it, and marks "-loaded" targets.
+func applyAliasLabel(entry Model, row gatewayapi.Row, target string) error {
+	label := target
+	if !falsy(row["display_name"]) {
+		s, ok := row["display_name"].(string)
+		if !ok {
+			return fail(errInvalidDisplayName)
+		}
+		label = s
+	}
+	generated := ShortName(label, true)
+	if reTargetMTP.MatchString(target) && !reMTPWord.MatchString(generated) {
+		generated += " MTP"
+	}
+	if falsy(entry["labelOverride"]) || entry["labelOverride"] == ShortName(label, false) {
+		entry["labelOverride"] = generated
+	}
+	if !strings.HasSuffix(strings.ToLower(target), "-loaded") {
+		return nil
+	}
+	cur, ok := entry["labelOverride"].(string)
+	if !ok {
+		return fail(errInvalidDisplayName)
+	}
+	if !reLoaded.MatchString(cur) {
+		entry["labelOverride"] = cur + " Loaded"
+	}
+	return nil
+}
+
+// sortKey orders one chosen model.
+type sortKey struct {
+	model Model
+	local bool
+	label string
+	name  string
+}
+
+// sortModels orders Anthropic originals first, then local aliases by the
+// label people see, then by name.
+func sortModels(chosen []Model, indexed map[string]gatewayapi.Row) ([]Model, error) {
+	items := make([]sortKey, 0, len(chosen))
 	for _, m := range chosen {
 		name := m["name"].(string)
 		label := m["labelOverride"]
@@ -283,33 +347,41 @@ func BuildModels(rows []gatewayapi.Row, existingModels []Model) ([]Model, []stri
 		}
 		s, ok := label.(string)
 		if !ok {
-			return nil, nil, fail("Ein Modell-Anzeigename ist ungültig.")
+			return nil, fail(errInvalidDisplayName)
 		}
-		items = append(items, keyed{m, !falsy(indexed[name]["original_model_id"]), strings.ToLower(s), strings.ToLower(name)})
+		items = append(items, sortKey{m, !falsy(indexed[name]["original_model_id"]), strings.ToLower(s), strings.ToLower(name)})
 	}
-	// Anthropic originals first, then local aliases by the label people see.
-	slices.SortStableFunc(items, func(a, b keyed) int {
-		if a.local != b.local {
-			if !a.local {
-				return -1
-			}
-			return 1
-		}
-		if c := strings.Compare(a.label, b.label); c != 0 {
-			return c
-		}
-		return strings.Compare(a.name, b.name)
-	})
+	slices.SortStableFunc(items, compareSortKeys)
 	models := make([]Model, len(items))
-	kept := map[string]bool{}
 	for i, it := range items {
 		models[i] = it.model
-		kept[it.model["name"].(string)] = true
 	}
+	return models, nil
+}
 
+func compareSortKeys(a, b sortKey) int {
+	if a.local != b.local {
+		if !a.local {
+			return -1
+		}
+		return 1
+	}
+	if c := strings.Compare(a.label, b.label); c != 0 {
+		return c
+	}
+	return strings.Compare(a.name, b.name)
+}
+
+// buildWarnings returns the non-fatal hints: missing aliases and previously
+// offered local aliases that are gone.
+func buildWarnings(missingAliases bool, models, existingModels []Model) []string {
 	var warnings []string
 	if missingAliases {
 		warnings = append(warnings, aliasHint)
+	}
+	kept := map[string]bool{}
+	for _, m := range models {
+		kept[m["name"].(string)] = true
 	}
 	removed := 0
 	for _, m := range existingModels {
@@ -322,7 +394,7 @@ func BuildModels(rows []gatewayapi.Row, existingModels []Model) ([]Model, []stri
 		warnings = append(warnings, fmt.Sprintf(
 			"%d bisherige lokale Aliase werden nicht mehr angeboten. Gateway-URL und Aliasfunktion prüfen.", removed))
 	}
-	return models, warnings, nil
+	return warnings
 }
 
 // BuildManifest builds the credential-free alias manifest. Metadata joins by
@@ -338,54 +410,74 @@ func BuildManifest(root string, anthropicRows, openaiRows []gatewayapi.Row, mode
 	}
 	records := []map[string]any{}
 	for _, m := range models {
-		name, _ := m["name"].(string)
-		row, ok := primary[name]
-		if !ok {
-			return nil, fail("Ein Desktop-Modell fehlt im Anthropic-Katalog.")
+		record, err := manifestRecord(m, primary, extra)
+		if err != nil {
+			return nil, err
 		}
-		original := originalOf(row)
-		if original == "" {
-			continue
+		if record != nil {
+			records = append(records, record)
 		}
-		meta, ok := extra[name]
-		if !ok {
-			meta = extra[original]
-		}
-		length := pick(meta, row, "context_length")
-		record := map[string]any{"id": name, "target": original, "context_length": nil}
-		if length != nil {
-			n, ok := intOf(length)
-			if !ok {
-				return nil, fail("Ungültige context_length im Modellkatalog.")
-			}
-			record["context_length"] = n
-		}
-		label := m["labelOverride"]
-		if falsy(label) {
-			label = row["display_name"]
-		}
-		if falsy(label) {
-			label = original
-		}
-		record["label"] = label
-		if caps := pick(meta, row, "capabilities"); caps != nil {
-			capMap, ok := caps.(map[string]any)
-			if !ok {
-				return nil, fail("Ungültige capabilities im Modellkatalog.")
-			}
-			for _, v := range capMap {
-				if _, isBool := v.(bool); !isBool {
-					return nil, fail("Ungültige capabilities im Modellkatalog.")
-				}
-			}
-			record["capabilities"] = deepCopy(capMap)
-		}
-		records = append(records, record)
 	}
 	return map[string]any{
 		"schema_version": 1, "gateway": root,
 		"source": "/anthropic/v1/models", "models": records,
 	}, nil
+}
+
+// manifestRecord builds the manifest record of one desktop model; nil for
+// models that are not aliases.
+func manifestRecord(m Model, primary, extra map[string]gatewayapi.Row) (map[string]any, error) {
+	name, _ := m["name"].(string)
+	row, ok := primary[name]
+	if !ok {
+		return nil, fail("Ein Desktop-Modell fehlt im Anthropic-Katalog.")
+	}
+	original := originalOf(row)
+	if original == "" {
+		return nil, nil
+	}
+	meta, ok := extra[name]
+	if !ok {
+		meta = extra[original]
+	}
+	record := map[string]any{"id": name, "target": original, "context_length": nil}
+	if length := pick(meta, row, "context_length"); length != nil {
+		n, ok := intOf(length)
+		if !ok {
+			return nil, fail("Ungültige context_length im Modellkatalog.")
+		}
+		record["context_length"] = n
+	}
+	label := m["labelOverride"]
+	if falsy(label) {
+		label = row["display_name"]
+	}
+	if falsy(label) {
+		label = original
+	}
+	record["label"] = label
+	if caps := pick(meta, row, "capabilities"); caps != nil {
+		capMap, err := boolCapabilities(caps)
+		if err != nil {
+			return nil, err
+		}
+		record["capabilities"] = deepCopy(capMap)
+	}
+	return record, nil
+}
+
+// boolCapabilities accepts only an object of boolean flags.
+func boolCapabilities(caps any) (map[string]any, error) {
+	capMap, ok := caps.(map[string]any)
+	if !ok {
+		return nil, fail(errInvalidCapabilities)
+	}
+	for _, v := range capMap {
+		if _, isBool := v.(bool); !isBool {
+			return nil, fail(errInvalidCapabilities)
+		}
+	}
+	return capMap, nil
 }
 
 // pick returns meta[key] when the key is present (even null), else row[key].

@@ -91,6 +91,32 @@ func (c *Client) Rows(ctx context.Context, endpoint string) ([]Row, error) {
 		ctx, cancel = context.WithTimeout(ctx, c.Timeout)
 		defer cancel()
 	}
+	req, err := c.newRequest(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	client := c.HTTP
+	if client == nil {
+		client = New(c.Token, c.Scheme, c.Timeout).HTTP
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, transportError(ctx)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if err := statusError(resp.StatusCode); err != nil {
+		return nil, err
+	}
+	raw, err := readBody(ctx, resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	return decodeRows(raw, c.Flavor)
+}
+
+// newRequest builds the GET request with the extra headers, the flavor
+// headers and the credential of the configured scheme.
+func (c *Client) newRequest(ctx context.Context, endpoint string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
 		return nil, &userError{"Ungültige Gateway-Adresse."}
@@ -117,34 +143,37 @@ func (c *Client) Rows(ctx context.Context, endpoint string) ([]Row, error) {
 	default:
 		return nil, &userError{"Unbekanntes Authentifizierungsschema; erwartet bearer, x-api-key oder none."}
 	}
+	return req, nil
+}
 
-	client := c.HTTP
-	if client == nil {
-		client = New(c.Token, c.Scheme, c.Timeout).HTTP
+// transportError maps a failed request to its cause class; url.Error
+// embeds the URL, so it is not reported itself.
+func transportError(ctx context.Context) error {
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return &userError{"Gateway antwortete nicht rechtzeitig."}
+	case ctx.Err() != nil:
+		return ctx.Err()
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		// url.Error embeds the URL; report only the cause class.
-		switch {
-		case errors.Is(ctx.Err(), context.DeadlineExceeded):
-			return nil, &userError{"Gateway antwortete nicht rechtzeitig."}
-		case ctx.Err() != nil:
-			return nil, ctx.Err()
-		}
-		return nil, &userError{"Gateway nicht erreichbar oder TLS-Prüfung fehlgeschlagen."}
-	}
-	defer func() { _ = resp.Body.Close() }()
+	return &userError{"Gateway nicht erreichbar oder TLS-Prüfung fehlgeschlagen."}
+}
 
-	switch code := resp.StatusCode; {
+// statusError rejects redirects, credential failures and non-2xx codes.
+func statusError(code int) error {
+	switch {
 	case code >= 300 && code < 400:
-		return nil, &userError{"Weiterleitung abgelehnt; Gateway-URL prüfen."}
+		return &userError{"Weiterleitung abgelehnt; Gateway-URL prüfen."}
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
-		return nil, ErrUnauthorized
+		return ErrUnauthorized
 	case code < 200 || code >= 300:
-		return nil, &StatusError{Code: code}
+		return &StatusError{Code: code}
 	}
+	return nil
+}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+// readBody reads at most maxBody bytes of the response body.
+func readBody(ctx context.Context, body io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, maxBody+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -154,7 +183,7 @@ func (c *Client) Rows(ctx context.Context, endpoint string) ([]Row, error) {
 	if len(raw) > maxBody {
 		return nil, &userError{"Die Modellantwort überschreitet 16 MiB."}
 	}
-	return decodeRows(raw, c.Flavor)
+	return raw, nil
 }
 
 func decodeRows(raw []byte, flavor Flavor) ([]Row, error) {

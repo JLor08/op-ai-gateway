@@ -117,34 +117,44 @@ func decodeValue(dec *json.Decoder) (any, error) {
 	}
 	switch delim {
 	case '{':
-		obj := &Object{}
-		for dec.More() {
-			kt, err := dec.Token()
-			if err != nil {
-				return nil, err
-			}
-			key, _ := kt.(string)
-			v, err := decodeValue(dec)
-			if err != nil {
-				return nil, err
-			}
-			obj.Set(key, v)
-		}
-		_, err = dec.Token()
-		return obj, err
+		return decodeObjectBody(dec)
 	case '[':
-		list := []any{}
-		for dec.More() {
-			v, err := decodeValue(dec)
-			if err != nil {
-				return nil, err
-			}
-			list = append(list, v)
-		}
-		_, err = dec.Token()
-		return list, err
+		return decodeArrayBody(dec)
 	}
 	return nil, ErrInvalid
+}
+
+// decodeObjectBody decodes the members after '{' and consumes the '}'.
+func decodeObjectBody(dec *json.Decoder) (*Object, error) {
+	obj := &Object{}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, _ := kt.(string)
+		v, err := decodeValue(dec)
+		if err != nil {
+			return nil, err
+		}
+		obj.Set(key, v)
+	}
+	_, err := dec.Token()
+	return obj, err
+}
+
+// decodeArrayBody decodes the elements after '[' and consumes the ']'.
+func decodeArrayBody(dec *json.Decoder) ([]any, error) {
+	list := []any{}
+	for dec.More() {
+		v, err := decodeValue(dec)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, v)
+	}
+	_, err := dec.Token()
+	return list, err
 }
 
 // DeepCopy copies a JSON-shaped value (*Object, map[string]any, []any and
@@ -197,38 +207,49 @@ func equal(a, b any) bool {
 	switch x := a.(type) {
 	case *Object:
 		y, ok := b.(*Object)
-		if !ok || x.Len() != y.Len() {
-			return false
-		}
-		for _, k := range x.keys {
-			w, ok := y.vals[k]
-			if !ok || !equal(x.vals[k], w) {
-				return false
-			}
-		}
-		return true
+		return ok && equalObjects(x, y)
 	case []any:
 		y, ok := b.([]any)
-		if !ok || len(x) != len(y) {
-			return false
-		}
-		for i := range x {
-			if !equal(x[i], y[i]) {
-				return false
-			}
-		}
-		return true
+		return ok && equalLists(x, y)
 	case json.Number:
 		y, ok := b.(json.Number)
-		if !ok {
-			return false
-		}
-		rx, okX := new(big.Rat).SetString(x.String())
-		ry, okY := new(big.Rat).SetString(y.String())
-		if okX && okY {
-			return rx.Cmp(ry) == 0
-		}
-		return x == y
+		return ok && equalNumbers(x, y)
 	}
 	return a == b
+}
+
+func equalObjects(x, y *Object) bool {
+	if x.Len() != y.Len() {
+		return false
+	}
+	for _, k := range x.keys {
+		w, ok := y.vals[k]
+		if !ok || !equal(x.vals[k], w) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalLists(x, y []any) bool {
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		if !equal(x[i], y[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// equalNumbers compares by exact rational value, falling back to the
+// literal text.
+func equalNumbers(x, y json.Number) bool {
+	rx, okX := new(big.Rat).SetString(x.String())
+	ry, okY := new(big.Rat).SetString(y.String())
+	if okX && okY {
+		return rx.Cmp(ry) == 0
+	}
+	return x == y
 }

@@ -281,20 +281,12 @@ func runSetup(ctx context.Context, d Deps, t target.Target, g globals, o target.
 	if !t.NeedsCredentials(target.ActionSetup, o) {
 		return t.Setup(ctx, d.Env, target.Connection{}, o)
 	}
-	if s := o.Extra["auth-scheme"]; s != "" && s != string(gatewayapi.Bearer) && s != string(gatewayapi.XAPIKey) {
+	if s := o.Extra[target.FlagAuthScheme]; s != "" && s != string(gatewayapi.Bearer) && s != string(gatewayapi.XAPIKey) {
 		return target.Result{}, errUnknownScheme
 	}
-	var cfg *connectcfg.File
-	path, found, err := connectcfg.Locate(g.config, d.ExePath, d.Cwd)
+	cfg, err := loadConfig(g, d)
 	if err != nil {
 		return target.Result{}, err
-	}
-	if found {
-		f, err := connectcfg.Load(path)
-		if err != nil {
-			return target.Result{}, err
-		}
-		cfg = &f
 	}
 	root, err := connectcfg.ResolveURL(g.url, cfg, func() (string, error) {
 		return d.Prompt.Line("Gateway-URL: ")
@@ -308,13 +300,36 @@ func runSetup(ctx context.Context, d Deps, t target.Target, g globals, o target.
 			return target.Result{}, err
 		}
 	}
-	scheme := gatewayapi.Bearer
-	switch {
-	case o.Extra["auth-scheme"] != "":
-		scheme = gatewayapi.AuthScheme(o.Extra["auth-scheme"])
-	case cfg != nil && cfg.AuthScheme != "":
-		scheme = gatewayapi.AuthScheme(cfg.AuthScheme)
+	return setupWithTokenRetries(ctx, d, t, root, setupScheme(o, cfg), o)
+}
+
+// loadConfig returns the located gateway-connect.json, nil when none exists.
+func loadConfig(g globals, d Deps) (*connectcfg.File, error) {
+	path, found, err := connectcfg.Locate(g.config, d.ExePath, d.Cwd)
+	if err != nil || !found {
+		return nil, err
 	}
+	f, err := connectcfg.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// setupScheme picks the auth scheme: flag, then config file, then bearer.
+func setupScheme(o target.Options, cfg *connectcfg.File) gatewayapi.AuthScheme {
+	switch {
+	case o.Extra[target.FlagAuthScheme] != "":
+		return gatewayapi.AuthScheme(o.Extra[target.FlagAuthScheme])
+	case cfg != nil && cfg.AuthScheme != "":
+		return gatewayapi.AuthScheme(cfg.AuthScheme)
+	}
+	return gatewayapi.Bearer
+}
+
+// setupWithTokenRetries prompts for the token and runs setup, asking again
+// on a rejected token up to maxTokenTries times.
+func setupWithTokenRetries(ctx context.Context, d Deps, t target.Target, root string, scheme gatewayapi.AuthScheme, o target.Options) (target.Result, error) {
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return target.Result{}, err

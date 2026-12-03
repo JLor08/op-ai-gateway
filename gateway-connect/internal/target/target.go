@@ -51,6 +51,13 @@ type Options struct {
 	Extra map[string]string
 }
 
+// Extra-flag names shared by several targets and the CLI.
+const (
+	FlagAuthScheme    = "auth-scheme"
+	FlagConfigLibrary = "config-library"
+	FlagDesktopConfig = "desktop-config"
+)
+
 // FlagSpec declares one target-specific command-line flag.
 type FlagSpec struct {
 	Name  string

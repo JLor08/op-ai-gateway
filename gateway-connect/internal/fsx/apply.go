@@ -61,12 +61,7 @@ func (c Change) noop() bool {
 // written so far are restored in reverse order, unless another program has
 // modified them since.
 func Apply(changes []Change, o ApplyOptions) (ApplyResult, error) {
-	var todo []Change
-	for _, c := range changes {
-		if !c.noop() {
-			todo = append(todo, c)
-		}
-	}
+	todo := pending(changes)
 	if len(todo) == 0 {
 		return ApplyResult{}, nil
 	}
@@ -87,45 +82,75 @@ func Apply(changes []Change, o ApplyOptions) (ApplyResult, error) {
 		return ApplyResult{}, err
 	}
 	res.BackupDir = backup
-	var failed error
-	failedIdx := -1 // index whose write itself returned an error
-	attempted := 0  // changes whose write was started (the last may have failed)
+	out := writeAll(todo, o)
+	if out.err == nil {
+		return res, nil
+	}
+	res.RollbackIncomplete = !rollback(todo, out)
+	if res.RollbackIncomplete {
+		return res, &Error{Msg: "Installation abgebrochen (" + out.err.Error() + "); Wiederherstellung aus Sicherung nötig: " + backup}
+	}
+	return res, out.err
+}
+
+// pending drops the changes that would not alter anything.
+func pending(changes []Change) []Change {
+	var todo []Change
+	for _, c := range changes {
+		if !c.noop() {
+			todo = append(todo, c)
+		}
+	}
+	return todo
+}
+
+// writeOutcome records how far writeAll got.
+type writeOutcome struct {
+	err       error
+	failedIdx int // index whose write itself returned an error, -1 if none
+	attempted int // changes whose write was started (the last may have failed)
+}
+
+// writeAll writes todo in order, re-verifying before each write and once
+// after the last.
+func writeAll(todo []Change, o ApplyOptions) writeOutcome {
 	for i, c := range todo {
-		if failed = verify(todo, i); failed != nil {
-			break
+		if err := verify(todo, i); err != nil {
+			return writeOutcome{err: err, failedIdx: -1, attempted: i}
 		}
 		if beforeWrite != nil {
 			beforeWrite(i)
 		}
-		attempted = i + 1
-		if o.BeforeWrite != nil {
-			if failed = o.BeforeWrite(c.Expected.Path); failed != nil {
-				failedIdx = i
-				break
-			}
-		}
-		if failed = write(c); failed != nil {
-			failedIdx = i
-			break
+		if err := writeOne(c, o); err != nil {
+			return writeOutcome{err: err, failedIdx: i, attempted: i + 1}
 		}
 	}
-	if failed == nil {
-		if failed = verify(todo, len(todo)); failed != nil {
-			attempted = len(todo)
+	if err := verify(todo, len(todo)); err != nil {
+		return writeOutcome{err: err, failedIdx: -1, attempted: len(todo)}
+	}
+	return writeOutcome{failedIdx: -1, attempted: len(todo)}
+}
+
+// writeOne runs the BeforeWrite hook, then writes c.
+func writeOne(c Change, o ApplyOptions) error {
+	if o.BeforeWrite != nil {
+		if err := o.BeforeWrite(c.Expected.Path); err != nil {
+			return err
 		}
 	}
-	if failed == nil {
-		return res, nil
-	}
-	for i := attempted - 1; i >= 0; i-- {
-		if rollbackOne(todo[i], i == failedIdx) != nil {
-			res.RollbackIncomplete = true
+	return write(c)
+}
+
+// rollback undoes the attempted changes in reverse order and reports
+// whether every one of them could be restored.
+func rollback(todo []Change, out writeOutcome) bool {
+	complete := true
+	for i := out.attempted - 1; i >= 0; i-- {
+		if rollbackOne(todo[i], i == out.failedIdx) != nil {
+			complete = false
 		}
 	}
-	if res.RollbackIncomplete {
-		return res, &Error{Msg: "Installation abgebrochen (" + failed.Error() + "); Wiederherstellung aus Sicherung nötig: " + backup}
-	}
-	return res, failed
+	return complete
 }
 
 // verify checks that the first written changes still hold exactly what this
@@ -197,37 +222,16 @@ func writeBackup(todo []Change, o ApplyOptions) (string, error) {
 	if err := os.MkdirAll(o.BackupRoot, 0o700); err != nil {
 		return "", err
 	}
-	base := filepath.Join(o.BackupRoot, o.Prefix+t.Format("20060102-150405"))
-	dir := base
-	for n := 2; ; n++ {
-		err := os.Mkdir(dir, 0o700)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, fs.ErrExist) {
-			return "", err
-		}
-		dir = base + "-" + strconv.Itoa(n)
+	dir, err := makeUniqueDir(filepath.Join(o.BackupRoot, o.Prefix+t.Format("20060102-150405")))
+	if err != nil {
+		return "", err
 	}
 	if err := SecurePath(dir, true); err != nil {
 		return "", err
 	}
-	files := make([]stateFile, 0, len(todo))
-	used := map[string]bool{o.StateName: true}
-	for i, c := range todo {
-		sf := stateFile{Path: c.Expected.Path, Existed: c.Expected.Exists}
-		if c.Expected.Exists {
-			name := filepath.Base(c.Expected.Path)
-			if used[name] {
-				name = strconv.Itoa(i) + "-" + name
-			}
-			used[name] = true
-			if err := WritePrivate(filepath.Join(dir, name), c.Expected.Data); err != nil {
-				return "", err
-			}
-			sf.Backup = name
-		}
-		files = append(files, sf)
+	files, err := backupFiles(dir, todo, o.StateName)
+	if err != nil {
+		return "", err
 	}
 	state, err := json.MarshalIndent(map[string]any{
 		"created_at": t.Format(time.RFC3339),
@@ -240,4 +244,42 @@ func writeBackup(todo []Change, o ApplyOptions) (string, error) {
 		return "", err
 	}
 	return dir, nil
+}
+
+// makeUniqueDir creates base, or base-2, base-3, ... when it already exists.
+func makeUniqueDir(base string) (string, error) {
+	dir := base
+	for n := 2; ; n++ {
+		err := os.Mkdir(dir, 0o700)
+		if err == nil {
+			return dir, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+		dir = base + "-" + strconv.Itoa(n)
+	}
+}
+
+// backupFiles copies the existing originals into dir under unique names
+// and returns their state records.
+func backupFiles(dir string, todo []Change, stateName string) ([]stateFile, error) {
+	files := make([]stateFile, 0, len(todo))
+	used := map[string]bool{stateName: true}
+	for i, c := range todo {
+		sf := stateFile{Path: c.Expected.Path, Existed: c.Expected.Exists}
+		if c.Expected.Exists {
+			name := filepath.Base(c.Expected.Path)
+			if used[name] {
+				name = strconv.Itoa(i) + "-" + name
+			}
+			used[name] = true
+			if err := WritePrivate(filepath.Join(dir, name), c.Expected.Data); err != nil {
+				return nil, err
+			}
+			sf.Backup = name
+		}
+		files = append(files, sf)
+	}
+	return files, nil
 }

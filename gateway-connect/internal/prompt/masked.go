@@ -13,51 +13,81 @@ import (
 // to be in raw mode, where "\n" is not translated, so line ends are written as
 // "\r\n" explicitly.
 func ReadMasked(in io.ByteReader, out io.Writer) (string, error) {
-	var buf []byte
-	inPaste := false
-	abort := func() (string, error) {
-		_, _ = io.WriteString(out, "\r\n")
-		return "", ErrAborted
-	}
+	m := &maskedLine{in: in, out: out}
 	for {
-		b, err := in.ReadByte()
-		if err != nil {
-			return abort()
+		key := keyAbort
+		if b, err := in.ReadByte(); err == nil {
+			key = m.handle(b)
 		}
-		switch {
-		case b >= 0x20 && b <= 0x7e:
-			buf = append(buf, b)
-			_, _ = io.WriteString(out, "*")
-		case b == 0x7f || b == 0x08:
-			if len(buf) > 0 {
-				buf = buf[:len(buf)-1]
-				_, _ = io.WriteString(out, "\b \b")
-			}
-		case b == '\r' || b == '\n':
-			if inPaste {
-				continue
-			}
+		switch key {
+		case keyEnter:
 			_, _ = io.WriteString(out, "\r\n")
-			return string(buf), nil
-		case b == 0x03:
-			return abort()
-		case b == 0x04:
-			if len(buf) == 0 {
-				return abort()
-			}
-		case b == 0x1b:
-			seq, err := readEscape(in)
-			if err != nil {
-				return abort()
-			}
-			switch seq {
-			case "[200~":
-				inPaste = true
-			case "[201~":
-				inPaste = false
-			}
+			return string(m.buf), nil
+		case keyAbort:
+			_, _ = io.WriteString(out, "\r\n")
+			return "", ErrAborted
+		case keyContinue:
 		}
 	}
+}
+
+// keyOutcome is what one input byte does to the masked line.
+type keyOutcome int
+
+const (
+	keyContinue keyOutcome = iota
+	keyEnter
+	keyAbort
+)
+
+// maskedLine is the state of one ReadMasked call.
+type maskedLine struct {
+	in      io.ByteReader
+	out     io.Writer
+	buf     []byte
+	inPaste bool
+}
+
+// handle applies one input byte.
+func (m *maskedLine) handle(b byte) keyOutcome {
+	switch {
+	case b >= 0x20 && b <= 0x7e:
+		m.buf = append(m.buf, b)
+		_, _ = io.WriteString(m.out, "*")
+	case b == 0x7f || b == 0x08:
+		if len(m.buf) > 0 {
+			m.buf = m.buf[:len(m.buf)-1]
+			_, _ = io.WriteString(m.out, "\b \b")
+		}
+	case b == '\r' || b == '\n':
+		if !m.inPaste {
+			return keyEnter
+		}
+	case b == 0x03:
+		return keyAbort
+	case b == 0x04:
+		if len(m.buf) == 0 {
+			return keyAbort
+		}
+	case b == 0x1b:
+		return m.escape()
+	}
+	return keyContinue
+}
+
+// escape consumes an escape sequence and tracks bracketed-paste mode.
+func (m *maskedLine) escape() keyOutcome {
+	seq, err := readEscape(m.in)
+	if err != nil {
+		return keyAbort
+	}
+	switch seq {
+	case "[200~":
+		m.inPaste = true
+	case "[201~":
+		m.inPaste = false
+	}
+	return keyContinue
 }
 
 // readEscape consumes the rest of an escape sequence after ESC and returns it
