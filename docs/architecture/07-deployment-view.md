@@ -230,7 +230,11 @@ request that carries none of `X-Forwarded-For`, `X-Forwarded-Proto` and
 that forwards `Host: localhost:8080` (`proxy_pass` without
 `proxy_set_header Host`) would otherwise hand remote users a localhost config.
 Behind a proxy, including the bundled nginx, which sets both `X-Forwarded-*`
-headers, set `OP_AI_GATEWAY_PUBLIC_URL` or forward the original `Host`.
+headers, a loopback request origin is therefore never used: a browser on the
+gateway host that opens the bundled stack at `http://localhost:8080/portal`
+gets no config download (forwarding the original `Host` does not change that,
+the host stays loopback). Such deployments set `OP_AI_GATEWAY_PUBLIC_URL` to a
+non-default value; colleagues can always pass `--url` or type the URL instead.
 If neither qualifies the endpoint answers
 `409 connect.gateway_url_unavailable` and the portal shows a notice instead of
 the config button. The request origin is the `Host` header with the scheme from
@@ -265,7 +269,8 @@ A browser download of the program is saved as `gateway-connect`
 "Dennoch öffnen" in System Settings. The same ordering and hint apply to the
 server-agent section, which names the file its download is saved as (the
 manifest filename, e.g. `server-agent-darwin-arm64`). Windows SmartScreen
-needs "Weitere Informationen → Trotzdem ausführen". The binaries are not patched at download time (that would
+needs "Weitere Informationen → Trotzdem ausführen". The binaries are not
+patched at download time (that would
 break the ad-hoc signature and the manifest SHA-256), which is why the URL
 travels in a separate file. See
 [ADR-124](09-architecture-decisions.md#adr-124--gateway-connect-generic-binary--downloaded-url-config-no-code-signing).
