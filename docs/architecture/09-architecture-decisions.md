@@ -14672,7 +14672,10 @@ server-agent. More applications are expected, so it is built from targets.
   (no path, same https-or-loopback-http rule); as a `PublicURL` the
   unconfigured default `http://localhost:8080` counts as unset with or
   without a path, but as a request origin it is used, because a user on the
-  gateway host reaches the default deployment exactly there. The request
+  gateway host reaches the default deployment exactly there; a loopback HTTP
+  request origin counts only for a request without `X-Forwarded-For`,
+  `X-Forwarded-Proto` or `Forwarded` (a proxy may forward `Host: localhost`
+  for remote users). The request
   origin takes its scheme from the first `X-Forwarded-Proto` entry (`http`
   or `https` only, else TLS detection). The mesh URL is never used and
   `NetbirdAgentDownloadOnly` does not gate these downloads.

@@ -3587,7 +3587,9 @@ paths:
         gateway URL (never a token): the origin of `OP_AI_GATEWAY_PUBLIC_URL`
         (path dropped; the unconfigured default `http://localhost:8080`
         counts as unset), else the request origin, which may be
-        `http://localhost:8080` itself when the portal is opened there; its
+        `http://localhost:8080` itself when the portal is opened there
+        (a loopback HTTP origin only without X-Forwarded-For,
+        X-Forwarded-Proto or Forwarded, i.e. not through a proxy); its
         scheme is the first `X-Forwarded-Proto` entry when that is http or
         https, else TLS detection (rules in deployment §7.7);
         409 `connect.gateway_url_unavailable` when neither is a usable HTTPS

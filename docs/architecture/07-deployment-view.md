@@ -223,7 +223,15 @@ the portal is used whenever it carries no path and is HTTPS (or HTTP on a
 loopback host). The default-value exclusion applies to `PublicURL` only: a
 user who opens the default deployment's portal on the gateway host
 (`http://localhost:8080/portal`) reaches the gateway under exactly that origin
-and gets it in the file. If neither qualifies the endpoint answers
+and gets it in the file. A loopback HTTP request origin counts only for a
+request that carries none of `X-Forwarded-For`, `X-Forwarded-Proto` and
+`Forwarded`, i.e. that reached the backend directly (a published backend port,
+`make run-gateway`): the origin's host is the request's `Host`, and a proxy
+that forwards `Host: localhost:8080` (`proxy_pass` without
+`proxy_set_header Host`) would otherwise hand remote users a localhost config.
+Behind a proxy, including the bundled nginx, which sets both `X-Forwarded-*`
+headers, set `OP_AI_GATEWAY_PUBLIC_URL` or forward the original `Host`.
+If neither qualifies the endpoint answers
 `409 connect.gateway_url_unavailable` and the portal shows a notice instead of
 the config button. The request origin is the `Host` header with the scheme from
 the first comma-separated entry of `X-Forwarded-Proto` (chained proxies send a
@@ -251,12 +259,13 @@ with `&&`, the PowerShell form runs as one script block `& { … }` that sets
 block before `.\gateway-connect.exe`. The script block is the subshell's
 counterpart: it scopes the token variables and both preferences, so the user's
 session keeps none of them (one pasteable line, Windows PowerShell 5.1 and 7).
-A browser download of the program is saved as `gateway-connect` (`gateway-connect.exe`), and the hint names that file with
-`chmod +x` (browsers drop the execute bit), `xattr -d com.apple.quarantine`
-and "Dennoch öffnen" in System Settings. The same ordering and hint apply to
-the server-agent section, which names the file its download is saved as
-(the manifest filename, e.g. `server-agent-darwin-arm64`). Windows SmartScreen needs "Weitere Informationen →
-Trotzdem ausführen". The binaries are not patched at download time (that would
+A browser download of the program is saved as `gateway-connect`
+(`gateway-connect.exe`), and the hint names that file with `chmod +x`
+(browsers drop the execute bit), `xattr -d com.apple.quarantine` and
+"Dennoch öffnen" in System Settings. The same ordering and hint apply to the
+server-agent section, which names the file its download is saved as (the
+manifest filename, e.g. `server-agent-darwin-arm64`). Windows SmartScreen
+needs "Weitere Informationen → Trotzdem ausführen". The binaries are not patched at download time (that would
 break the ad-hoc signature and the manifest SHA-256), which is why the URL
 travels in a separate file. See
 [ADR-124](09-architecture-decisions.md#adr-124--gateway-connect-generic-binary--downloaded-url-config-no-code-signing).

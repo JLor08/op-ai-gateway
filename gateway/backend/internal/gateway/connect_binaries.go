@@ -87,8 +87,11 @@ func loadConnectManifest(dir string) (connectManifest, error) {
 // default (also with a path) or names a loopback host while the request does not
 // come from one: such a URL is useless on the client's machine. The request
 // origin must carry no path; it may be the default origin itself, which is how a
-// user on the gateway host reaches the default deployment.
-func connectGatewayURL(publicURL, origin string) (string, bool) {
+// user on the gateway host reaches the default deployment. A loopback http
+// request origin counts only when the request passed no proxy (proxied false):
+// its Host comes from the request, and a proxy that forwards `Host:
+// localhost:8080` would otherwise hand remote users a localhost config.
+func connectGatewayURL(publicURL, origin string, proxied bool) (string, bool) {
 	if root, ok := gatewayRoot(publicURL, true); ok && root != defaultPublicURL {
 		u, _ := url.Parse(root)
 		if !isLoopbackHost(u.Hostname()) || originIsLoopback(origin) {
@@ -96,9 +99,28 @@ func connectGatewayURL(publicURL, origin string) (string, bool) {
 		}
 	}
 	if root, ok := gatewayRoot(origin, false); ok {
-		return root, true
+		u, _ := url.Parse(root)
+		if !proxied || u.Scheme != "http" || !isLoopbackHost(u.Hostname()) {
+			return root, true
+		}
 	}
 	return "", false
+}
+
+// viaProxy reports whether r carries a proxy's forwarding headers
+// (X-Forwarded-For, X-Forwarded-Proto or Forwarded), present even if empty.
+func viaProxy(r *http.Request) bool {
+	for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Proto", "Forwarded"} {
+		if len(r.Header.Values(h)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// connectURL is connectGatewayURL for r.
+func (s *Server) connectURL(r *http.Request) (string, bool) {
+	return connectGatewayURL(s.PublicURL, requestOrigin(r), viaProxy(r))
 }
 
 // gatewayRoot parses raw and returns its scheme://host[:port] when it is a usable
@@ -163,7 +185,7 @@ func (s *Server) serveConnectConfig(w http.ResponseWriter, r *http.Request) {
 	// The answer depends on the request origin and the configuration; no cache
 	// may keep it, whatever the outcome.
 	setConnectNoStore(w)
-	gatewayURL, ok := connectGatewayURL(s.PublicURL, requestOrigin(r))
+	gatewayURL, ok := s.connectURL(r)
 	if !ok {
 		writeJSON(w, http.StatusConflict, apierror.Response(codeConnectGatewayURLMissing, msgConnectGatewayURLMissing, ""))
 		return
@@ -194,7 +216,7 @@ func (s *Server) handlePortalConnectBinaries(w http.ResponseWriter, r *http.Requ
 	if err != nil && !errors.Is(err, errConnectBinariesUnavailable) {
 		slog.WarnContext(r.Context(), "gateway-connect manifest is malformed; listing no binaries", "err", err)
 	}
-	gatewayURL, _ := connectGatewayURL(s.PublicURL, requestOrigin(r))
+	gatewayURL, _ := s.connectURL(r)
 	setConnectNoStore(w)
 	writeJSON(w, http.StatusOK, connectListPayload(m, gatewayURL))
 }
@@ -236,7 +258,7 @@ func (s *Server) serveConnectTarget(w http.ResponseWriter, r *http.Request, targ
 		return
 	}
 	if target == "manifest" {
-		gatewayURL, _ := connectGatewayURL(s.PublicURL, requestOrigin(r))
+		gatewayURL, _ := s.connectURL(r)
 		setConnectNoStore(w)
 		writeJSON(w, http.StatusOK, connectListPayload(m, gatewayURL))
 		return

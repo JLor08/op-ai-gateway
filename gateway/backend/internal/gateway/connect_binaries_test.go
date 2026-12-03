@@ -54,11 +54,11 @@ func connectGet(t *testing.T, srv *Server, path string, headers map[string]strin
 var devAuth = map[string]string{"Authorization": "Bearer dev-secret"}
 
 func TestConnectGatewayURLPrefersConfiguredHTTPSPublicURL(t *testing.T) {
-	got, ok := connectGatewayURL("https://gw.example.test/", "https://other.example.test")
+	got, ok := connectGatewayURL("https://gw.example.test/", "https://other.example.test", false)
 	if !ok || got != "https://gw.example.test" {
 		t.Fatalf("got %q ok=%v", got, ok)
 	}
-	got, ok = connectGatewayURL("https://gw.example.test:8443", "")
+	got, ok = connectGatewayURL("https://gw.example.test:8443", "", false)
 	if !ok || got != "https://gw.example.test:8443" {
 		t.Fatalf("got %q ok=%v", got, ok)
 	}
@@ -66,12 +66,12 @@ func TestConnectGatewayURLPrefersConfiguredHTTPSPublicURL(t *testing.T) {
 
 func TestConnectGatewayURLFallsBackToOriginForDefaultOrHTTPPublicURL(t *testing.T) {
 	for _, pub := range []string{"", defaultPublicURL, "http://gw.example.test", "https://u:p@gw.example.test", "https://gw.example.test?q=1", "https://gw.example.test#f", "ftp://gw.example.test"} {
-		got, ok := connectGatewayURL(pub, "https://origin.example.test")
+		got, ok := connectGatewayURL(pub, "https://origin.example.test", false)
 		if !ok || got != "https://origin.example.test" {
 			t.Errorf("public %q: got %q ok=%v, want origin", pub, got, ok)
 		}
 	}
-	if got, ok := connectGatewayURL(defaultPublicURL, ""); ok {
+	if got, ok := connectGatewayURL(defaultPublicURL, "", false); ok {
 		t.Errorf("default only: got %q, want unusable", got)
 	}
 }
@@ -86,7 +86,7 @@ func TestConnectGatewayURLReducesPublicURLToItsOrigin(t *testing.T) {
 		"http://127.0.0.1:8080/portal/":        "http://127.0.0.1:8080",
 		"  https://gw.example.test/portal  \t": "https://gw.example.test",
 	} {
-		got, ok := connectGatewayURL(pub, "http://localhost:3000")
+		got, ok := connectGatewayURL(pub, "http://localhost:3000", false)
 		if !ok || got != want {
 			t.Errorf("public %q: got %q ok=%v, want %q", pub, got, ok, want)
 		}
@@ -97,11 +97,11 @@ func TestConnectGatewayURLTreatsDefaultWithPathAsDefault(t *testing.T) {
 	// The documented deployments set http://localhost:8080/portal; its origin is
 	// the unconfigured default and carries no information either.
 	for _, pub := range []string{"http://localhost:8080/portal", "http://localhost:8080/portal/", "http://localhost:8080/"} {
-		got, ok := connectGatewayURL(pub, "https://origin.example.test")
+		got, ok := connectGatewayURL(pub, "https://origin.example.test", false)
 		if !ok || got != "https://origin.example.test" {
 			t.Errorf("public %q: got %q ok=%v, want origin", pub, got, ok)
 		}
-		if got, ok := connectGatewayURL(pub, ""); ok {
+		if got, ok := connectGatewayURL(pub, "", false); ok {
 			t.Errorf("public %q without origin: got %q, want unusable", pub, got)
 		}
 	}
@@ -109,18 +109,18 @@ func TestConnectGatewayURLTreatsDefaultWithPathAsDefault(t *testing.T) {
 
 func TestConnectGatewayURLSkipsLoopbackPublicURLForRemoteOrigin(t *testing.T) {
 	// A loopback PublicURL is only meaningful to a client on that same host.
-	got, ok := connectGatewayURL("http://localhost:9090/portal", "https://gw.example.test")
+	got, ok := connectGatewayURL("http://localhost:9090/portal", "https://gw.example.test", false)
 	if !ok || got != "https://gw.example.test" {
 		t.Fatalf("remote origin: got %q ok=%v, want origin", got, ok)
 	}
-	got, ok = connectGatewayURL("https://127.0.0.1:9443", "https://gw.example.test")
+	got, ok = connectGatewayURL("https://127.0.0.1:9443", "https://gw.example.test", false)
 	if !ok || got != "https://gw.example.test" {
 		t.Fatalf("remote origin, https loopback: got %q ok=%v, want origin", got, ok)
 	}
-	if got, ok := connectGatewayURL("http://localhost:9090", "http://gw.example.test"); ok {
+	if got, ok := connectGatewayURL("http://localhost:9090", "http://gw.example.test", false); ok {
 		t.Fatalf("remote http origin: got %q, want unusable", got)
 	}
-	got, ok = connectGatewayURL("http://localhost:9090/portal", "http://127.0.0.1:3000")
+	got, ok = connectGatewayURL("http://localhost:9090/portal", "http://127.0.0.1:3000", false)
 	if !ok || got != "http://localhost:9090" {
 		t.Fatalf("loopback origin: got %q ok=%v, want the loopback PublicURL", got, ok)
 	}
@@ -128,15 +128,15 @@ func TestConnectGatewayURLSkipsLoopbackPublicURLForRemoteOrigin(t *testing.T) {
 
 func TestConnectGatewayURLAcceptsLoopbackHTTPAndRejectsRemoteHTTP(t *testing.T) {
 	for _, origin := range []string{"http://127.0.0.1:9090", "http://localhost:3000", "http://[::1]:8080"} {
-		got, ok := connectGatewayURL("", origin)
+		got, ok := connectGatewayURL("", origin, false)
 		if !ok || got != origin {
 			t.Errorf("origin %q: got %q ok=%v", origin, got, ok)
 		}
 	}
-	if got, ok := connectGatewayURL("", "http://gw.example.test"); ok {
+	if got, ok := connectGatewayURL("", "http://gw.example.test", false); ok {
 		t.Errorf("remote http accepted: %q", got)
 	}
-	if got, ok := connectGatewayURL("http://10.0.0.5:8080", "http://10.0.0.5:8080"); ok {
+	if got, ok := connectGatewayURL("http://10.0.0.5:8080", "http://10.0.0.5:8080", false); ok {
 		t.Errorf("remote http accepted: %q", got)
 	}
 }
@@ -389,7 +389,7 @@ func TestConnectRoutesIgnoreNetbirdAgentDownloadOnly(t *testing.T) {
 // gateway exactly under that origin, so it is a usable request origin.
 func TestConnectGatewayURLUsesDefaultOriginOnTheGatewayHost(t *testing.T) {
 	for _, pub := range []string{"", defaultPublicURL, "http://localhost:8080/portal"} {
-		got, ok := connectGatewayURL(pub, "http://localhost:8080")
+		got, ok := connectGatewayURL(pub, "http://localhost:8080", false)
 		if !ok || got != "http://localhost:8080" {
 			t.Errorf("public %q: got %q ok=%v, want http://localhost:8080", pub, got, ok)
 		}
@@ -424,5 +424,47 @@ func TestConnectConfigUsesFirstForwardedProto(t *testing.T) {
 	}
 	if rec.Body.String() != string(buildConnectConfigJSON("https://example.com")) {
 		t.Errorf("body = %s", rec.Body.String())
+	}
+}
+
+// TestConnectGatewayURLSkipsProxiedLoopbackHTTPOrigin: a proxy that forwards
+// `Host: localhost:8080` (proxy_pass without proxy_set_header Host) would hand
+// remote users a localhost config. A loopback http request origin therefore
+// counts only for a request that passed no proxy.
+func TestConnectGatewayURLSkipsProxiedLoopbackHTTPOrigin(t *testing.T) {
+	for _, origin := range []string{"http://localhost:8080", "http://127.0.0.1:3000", "http://[::1]:8080"} {
+		if got, ok := connectGatewayURL(defaultPublicURL, origin, true); ok {
+			t.Errorf("proxied %q: got %q, want unusable", origin, got)
+		}
+		if got, ok := connectGatewayURL(defaultPublicURL, origin, false); !ok || got != origin {
+			t.Errorf("direct %q: got %q ok=%v", origin, got, ok)
+		}
+	}
+	// A usable PublicURL and a remote https origin are unaffected.
+	if got, ok := connectGatewayURL("https://gw.example.test/portal", "http://localhost:8080", true); !ok || got != "https://gw.example.test" {
+		t.Errorf("PublicURL: got %q ok=%v", got, ok)
+	}
+	if got, ok := connectGatewayURL(defaultPublicURL, "https://gw.example.test", true); !ok || got != "https://gw.example.test" {
+		t.Errorf("proxied https origin: got %q ok=%v", got, ok)
+	}
+}
+
+func TestPortalConnectConfigRefusesProxiedLocalhostHost(t *testing.T) {
+	for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Proto", "Forwarded"} {
+		srv := newAgentBinTestServer(t, t.TempDir())
+		srv.PublicURL = defaultPublicURL
+		req := httptest.NewRequest(http.MethodGet, "/api/portal/connect-binaries/config", nil)
+		req.Host = "localhost:8080"
+		req.Header.Set("Authorization", "Bearer dev-secret")
+		if h == "X-Forwarded-Proto" {
+			req.Header.Set(h, "http")
+		} else {
+			req.Header.Set(h, "for=203.0.113.9")
+		}
+		rec := httptest.NewRecorder()
+		srv.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Errorf("%s: status = %d body=%s", h, rec.Code, rec.Body.String())
+		}
 	}
 }
