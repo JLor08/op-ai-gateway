@@ -349,14 +349,7 @@ func originOf(raw string) (origin, bool) {
 // their order, competing authentication goes, and after an origin change
 // no old header or query value (possibly credentials) is kept.
 func gatewayProvider(existing *jsonobj.Object, base, token string) *jsonobj.Object {
-	provider := &jsonobj.Object{}
-	if existing != nil {
-		for _, k := range existing.Keys() {
-			if v, _ := existing.Get(k); v != nil {
-				provider.Set(k, jsonobj.DeepCopy(v))
-			}
-		}
-	}
+	provider := copyProviderOptions(existing)
 	oldOrigin, okOld := originOf(str(field(provider, "base_url")))
 	newOrigin, okNew := originOf(base)
 	if okOld != okNew || oldOrigin != newOrigin {
@@ -368,20 +361,9 @@ func gatewayProvider(existing *jsonobj.Object, base, token string) *jsonobj.Obje
 		provider.Delete(k)
 	}
 	for _, k := range []string{"http_headers", "env_http_headers"} {
-		headers := object(field(provider, k))
-		if headers == nil {
-			continue
+		if headers := object(field(provider, k)); headers != nil {
+			provider.Set(k, withoutAuthHeaders(headers))
 		}
-		kept := &jsonobj.Object{}
-		for _, name := range headers.Keys() {
-			switch strings.ToLower(name) {
-			case "authorization", "x-api-key", "api-key":
-			default:
-				v, _ := headers.Get(name)
-				kept.Set(name, v)
-			}
-		}
-		provider.Set(k, kept)
 	}
 	provider.Set("name", gwurl.CodexProviderName(base))
 	provider.Set("base_url", base)
@@ -389,6 +371,34 @@ func gatewayProvider(existing *jsonobj.Object, base, token string) *jsonobj.Obje
 	provider.Set("wire_api", "responses")
 	provider.Set("requires_openai_auth", false)
 	return provider
+}
+
+// copyProviderOptions copies the non-null options of existing in order.
+func copyProviderOptions(existing *jsonobj.Object) *jsonobj.Object {
+	provider := &jsonobj.Object{}
+	if existing == nil {
+		return provider
+	}
+	for _, k := range existing.Keys() {
+		if v, _ := existing.Get(k); v != nil {
+			provider.Set(k, jsonobj.DeepCopy(v))
+		}
+	}
+	return provider
+}
+
+// withoutAuthHeaders drops the headers that would compete with the token.
+func withoutAuthHeaders(headers *jsonobj.Object) *jsonobj.Object {
+	kept := &jsonobj.Object{}
+	for _, name := range headers.Keys() {
+		switch strings.ToLower(name) {
+		case "authorization", "x-api-key", "api-key":
+		default:
+			v, _ := headers.Get(name)
+			kept.Set(name, v)
+		}
+	}
+	return kept
 }
 
 // chooseProvider picks the provider ID: an explicit one, else the active
@@ -529,6 +539,71 @@ func (s *stage) writeConfig(ctx context.Context, binary, bootstrap string, state
 	return s.readConfig(ctx, binary, bootstrap, true)
 }
 
+// stagedRead is what Codex reported in a staging home.
+type stagedRead struct {
+	bundled   *jsonobj.Object
+	bootstrap string
+	state     *jsonobj.Object
+}
+
+// readBundledFirst reads the bundled metadata first, in the still empty
+// stage (the copied config may name a catalog that does not exist yet on a
+// new installation), then copies config.toml and reads the configuration
+// with layers, using the bundled catalog stored as bootstrapName.
+func (s *stage) readBundledFirst(ctx context.Context, binary string, config fsx.Snapshot, bootstrapName string) (stagedRead, error) {
+	bundled, err := BundledCatalog(ctx, binary, s.env)
+	if err != nil {
+		return stagedRead{}, err
+	}
+	if err := s.copyConfig(config); err != nil {
+		return stagedRead{}, err
+	}
+	return s.readWithBootstrap(ctx, binary, bundled, bootstrapName, true)
+}
+
+// readWithBootstrap stores bundled as bootstrapName and reads the staged
+// configuration with it.
+func (s *stage) readWithBootstrap(ctx context.Context, binary string, bundled *jsonobj.Object, bootstrapName string, layers bool) (stagedRead, error) {
+	bootstrap, err := s.writeJSON(bootstrapName, bundled)
+	if err != nil {
+		return stagedRead{}, err
+	}
+	state, err := s.readConfig(ctx, binary, bootstrap, layers)
+	if err != nil {
+		return stagedRead{}, err
+	}
+	return stagedRead{bundled: bundled, bootstrap: bootstrap, state: state}, nil
+}
+
+// validatedCatalog encodes catalog, stores it in the stage as name and lets
+// Codex validate it; it returns the encoding and the staged path.
+func (s *stage) validatedCatalog(ctx context.Context, binary string, catalog *jsonobj.Object, name string) ([]byte, string, error) {
+	encoded, err := jsonobj.Encode(catalog)
+	if err != nil {
+		return nil, "", err
+	}
+	candidate := s.path(name)
+	if err := fsx.WritePrivate(candidate, encoded); err != nil {
+		return nil, "", err
+	}
+	if err := ValidateCatalog(ctx, binary, candidate, s.env); err != nil {
+		return nil, "", err
+	}
+	return encoded, candidate, nil
+}
+
+// result returns the config.toml Codex wrote in the stage and the encoded
+// switch state.
+func (s *stage) result(saved *jsonobj.Object) (config, state []byte, err error) {
+	if config, err = os.ReadFile(s.path(configFile)); err != nil {
+		return nil, nil, err
+	}
+	if state, err = encodeSwitchState(saved); err != nil {
+		return nil, nil, err
+	}
+	return config, state, nil
+}
+
 // install writes the changes in order (catalog, switch state, config) after
 // checking that no file changed since it was read, with a private backup
 // under CODEX_HOME/backups/gateway-setup-….
@@ -588,81 +663,163 @@ type setupOutcome struct {
 }
 
 func runSetup(ctx context.Context, r setupRun) (out setupOutcome, err error) {
-	configPath, catalogPath, switchPath := filepath.Join(r.home, configFile),
-		filepath.Join(r.home, catalogFile), filepath.Join(r.home, switchStateFile)
-	catalogSnap, err := targetutil.Snapshot(catalogPath)
+	in, err := readSetupInputs(r.home)
 	if err != nil {
 		return setupOutcome{}, err
-	}
-	switchSnap, err := targetutil.Snapshot(switchPath)
-	if err != nil {
-		return setupOutcome{}, err
-	}
-	configSnap, err := targetutil.Snapshot(configPath)
-	if err != nil {
-		return setupOutcome{}, err
-	}
-	saved, err := loadSwitchState(switchSnap)
-	if err != nil {
-		return setupOutcome{}, err
-	}
-	previous := newEmptyCatalog()
-	if len(catalogSnap.Data) > 0 {
-		if previous, err = decodeCatalog(catalogSnap.Data); err != nil {
-			return setupOutcome{}, err
-		}
 	}
 	st, cleanup, err := newStage("codex-gateway-setup-")
 	if err != nil {
 		return setupOutcome{}, err
 	}
 	defer closeStage(cleanup, &out.leftover)
-	// Bundled metadata first, in the still empty stage: the copied config
-	// may name a catalog that does not exist yet on a new installation.
-	bundled, err := BundledCatalog(ctx, r.binary, st.env)
+	read, err := st.readBundledFirst(ctx, r.binary, in.configSnap, "bootstrap-models.json")
 	if err != nil {
 		return setupOutcome{}, err
 	}
-	if err := st.copyConfig(configSnap); err != nil {
-		return setupOutcome{}, err
-	}
-	bootstrap, err := st.writeJSON("bootstrap-models.json", bundled)
+	t, err := chooseSetupTarget(in.saved, read.state, r)
 	if err != nil {
 		return setupOutcome{}, err
 	}
-	state, err := st.readConfig(ctx, r.binary, bootstrap, true)
+	rows, err := FetchModels(ctx, plain(t.provider).(map[string]any), r.opts.Timeout)
 	if err != nil {
 		return setupOutcome{}, err
 	}
-	config := table(state, "config")
-	outgoing := rememberMode(saved, state)
-	priorGateway := object(field(saved, modeGateway))
-	selection := jsonobj.DeepCopy(config).(*jsonobj.Object)
-	if outgoing == modeOpenAI && priorGateway != nil {
-		selection.Set("model_provider", field(priorGateway, "model_provider"))
-	}
-	providerID, err := chooseProvider(selection, r.providerID, r.base)
-	if err != nil {
-		return setupOutcome{}, err
-	}
-	provider := gatewayProvider(object(field(table(config, "model_providers"), providerID)), r.base, r.token)
-	rows, err := FetchModels(ctx, plain(provider).(map[string]any), r.opts.Timeout)
-	if err != nil {
-		return setupOutcome{}, err
-	}
-	catalog, notices, err := BuildCatalog(rows, bundled, previous, providerID)
+	catalog, notices, err := BuildCatalog(rows, read.bundled, in.previous, t.providerID)
 	if err != nil {
 		return setupOutcome{}, err
 	}
 	visible, byID := selectableModels(catalog)
-	if priorGateway == nil {
-		priorGateway = &jsonobj.Object{}
+	selected, chosen, err := chooseModel(r.model, t.preferred(), visible, byID)
+	if err != nil {
+		return setupOutcome{}, err
 	}
-	preferred := config
-	if outgoing == modeOpenAI {
-		preferred = priorGateway
+	encoded, candidate, err := st.validatedCatalog(ctx, r.binary, catalog, "validated-models.json")
+	if err != nil {
+		return setupOutcome{}, err
 	}
-	selected := r.model
+	edits := setupEdits(t, selected, chosen, in.catalogPath)
+	verification, err := st.writeConfig(ctx, r.binary, candidate, read.state, edits)
+	if err != nil {
+		return setupOutcome{}, err
+	}
+	if !setupVerified(verification, t.providerID, t.provider, in.catalogPath, edits) {
+		return setupOutcome{}, targetutil.Fail(msgSetupBlocked)
+	}
+	in.saved.Set(modeGateway, modeSettings(verification))
+	candidateConfig, stateData, err := st.result(in.saved)
+	if err != nil {
+		return setupOutcome{}, err
+	}
+	applied, err := install(r.home, []fsx.Change{
+		{Expected: in.catalogSnap, Data: encoded},
+		{Expected: in.switchSnap, Data: stateData},
+		{Expected: in.configSnap, Data: candidateConfig},
+	}, r.opts.DryRun, r.env.Now)
+	if err != nil {
+		return setupOutcome{}, err
+	}
+	return setupOutcome{provider: t.providerID, model: selected, visible: len(visible), applied: applied, notices: notices}, nil
+}
+
+// switchInputs are the switch state and config.toml as read from
+// CODEX_HOME.
+type switchInputs struct {
+	switchSnap, configSnap fsx.Snapshot
+	saved                  *jsonobj.Object
+}
+
+// readSwitchInputs reads the switch state and config.toml snapshots and
+// parses the switch state.
+func readSwitchInputs(home string) (switchInputs, error) {
+	switchSnap, err := targetutil.Snapshot(filepath.Join(home, switchStateFile))
+	if err != nil {
+		return switchInputs{}, err
+	}
+	configSnap, err := targetutil.Snapshot(filepath.Join(home, configFile))
+	if err != nil {
+		return switchInputs{}, err
+	}
+	saved, err := loadSwitchState(switchSnap)
+	if err != nil {
+		return switchInputs{}, err
+	}
+	return switchInputs{switchSnap: switchSnap, configSnap: configSnap, saved: saved}, nil
+}
+
+// setupInputs are the CODEX_HOME files setup reads before staging.
+type setupInputs struct {
+	switchInputs
+	catalogPath string
+	catalogSnap fsx.Snapshot
+	// previous is the existing local catalog (empty when there is none).
+	previous *jsonobj.Object
+}
+
+// readSetupInputs reads the catalog, switch state and config.toml.
+func readSetupInputs(home string) (setupInputs, error) {
+	in := setupInputs{catalogPath: filepath.Join(home, catalogFile), previous: newEmptyCatalog()}
+	var err error
+	if in.catalogSnap, err = targetutil.Snapshot(in.catalogPath); err != nil {
+		return setupInputs{}, err
+	}
+	if in.switchInputs, err = readSwitchInputs(home); err != nil {
+		return setupInputs{}, err
+	}
+	if len(in.catalogSnap.Data) > 0 {
+		if in.previous, err = decodeCatalog(in.catalogSnap.Data); err != nil {
+			return setupInputs{}, err
+		}
+	}
+	return in, nil
+}
+
+// setupTarget is the provider setup writes and the mode it leaves.
+type setupTarget struct {
+	// config is the effective configuration before setup.
+	config   *jsonobj.Object
+	outgoing string
+	// priorGateway is the stored gateway mode (empty when none).
+	priorGateway *jsonobj.Object
+	providerID   string
+	provider     *jsonobj.Object
+}
+
+// chooseSetupTarget records the outgoing mode in saved and picks the
+// provider: in account mode the stored gateway's provider is reused.
+func chooseSetupTarget(saved, state *jsonobj.Object, r setupRun) (setupTarget, error) {
+	t := setupTarget{config: table(state, "config"), outgoing: rememberMode(saved, state)}
+	t.priorGateway = object(field(saved, modeGateway))
+	selection := jsonobj.DeepCopy(t.config).(*jsonobj.Object)
+	if t.outgoing == modeOpenAI && t.priorGateway != nil {
+		selection.Set("model_provider", field(t.priorGateway, "model_provider"))
+	}
+	providerID, err := chooseProvider(selection, r.providerID, r.base)
+	if err != nil {
+		return setupTarget{}, err
+	}
+	t.providerID = providerID
+	t.provider = gatewayProvider(object(field(table(t.config, "model_providers"), providerID)), r.base, r.token)
+	if t.priorGateway == nil {
+		t.priorGateway = &jsonobj.Object{}
+	}
+	return t, nil
+}
+
+// preferred holds the model choices to carry over: the stored gateway's
+// when leaving the account mode, else the current ones.
+func (t setupTarget) preferred() *jsonobj.Object {
+	if t.outgoing == modeOpenAI {
+		return t.priorGateway
+	}
+	return t.config
+}
+
+// chooseModel picks the requested model, else the preferred one when still
+// offered, else the default.
+func chooseModel(requested string, preferred *jsonobj.Object, visible []*jsonobj.Object,
+	byID map[string]*jsonobj.Object,
+) (string, *jsonobj.Object, error) {
+	selected := requested
 	if pm, ok := field(preferred, "model").(string); selected == "" && ok && byID[pm] != nil {
 		selected = pm
 	}
@@ -671,60 +828,31 @@ func runSetup(ctx context.Context, r setupRun) (out setupOutcome, err error) {
 	}
 	chosen := byID[selected]
 	if chosen == nil {
-		return setupOutcome{}, targetutil.Fail(msgModelMissing)
+		return "", nil, targetutil.Fail(msgModelMissing)
 	}
-	encoded, err := jsonobj.Encode(catalog)
-	if err != nil {
-		return setupOutcome{}, err
-	}
-	candidate := st.path("validated-models.json")
-	if err := fsx.WritePrivate(candidate, encoded); err != nil {
-		return setupOutcome{}, err
-	}
-	if err := ValidateCatalog(ctx, r.binary, candidate, st.env); err != nil {
-		return setupOutcome{}, err
-	}
-	effort := field(preferred, "model_reasoning_effort")
+	return selected, chosen, nil
+}
+
+// setupEdits are the config edits of setup; leaving the account mode also
+// restores the stored gateway's review and context settings.
+func setupEdits(t setupTarget, selected string, chosen *jsonobj.Object, catalogPath string) []edit {
+	effort := field(t.preferred(), "model_reasoning_effort")
 	if s, ok := effort.(string); !ok || !supportsEffort(chosen, s) {
 		effort = field(chosen, "default_reasoning_level")
 	}
 	edits := []edit{
-		{"model_providers." + providerID, provider},
-		{"model_provider", providerID},
+		{"model_providers." + t.providerID, t.provider},
+		{"model_provider", t.providerID},
 		{"model", selected},
 		{"model_catalog_json", catalogPath},
 		{"model_reasoning_effort", effort},
 	}
-	if outgoing == modeOpenAI {
+	if t.outgoing == modeOpenAI {
 		for _, k := range []string{"review_model", "model_context_window", "model_auto_compact_token_limit"} {
-			edits = append(edits, edit{k, field(priorGateway, k)})
+			edits = append(edits, edit{k, field(t.priorGateway, k)})
 		}
 	}
-	verification, err := st.writeConfig(ctx, r.binary, candidate, state, edits)
-	if err != nil {
-		return setupOutcome{}, err
-	}
-	if !setupVerified(verification, providerID, provider, catalogPath, edits) {
-		return setupOutcome{}, targetutil.Fail(msgSetupBlocked)
-	}
-	saved.Set(modeGateway, modeSettings(verification))
-	candidateConfig, err := os.ReadFile(st.path(configFile))
-	if err != nil {
-		return setupOutcome{}, err
-	}
-	stateData, err := encodeSwitchState(saved)
-	if err != nil {
-		return setupOutcome{}, err
-	}
-	applied, err := install(r.home, []fsx.Change{
-		{Expected: catalogSnap, Data: encoded},
-		{Expected: switchSnap, Data: stateData},
-		{Expected: configSnap, Data: candidateConfig},
-	}, r.opts.DryRun, r.env.Now)
-	if err != nil {
-		return setupOutcome{}, err
-	}
-	return setupOutcome{provider: providerID, model: selected, visible: len(visible), applied: applied, notices: notices}, nil
+	return edits
 }
 
 func newEmptyCatalog() *jsonobj.Object {
@@ -832,102 +960,95 @@ type switchOutcome struct {
 }
 
 func switchGateway(ctx context.Context, env target.Env, binary, home string, on, dryRun bool) (out switchOutcome, err error) {
-	configPath, switchPath := filepath.Join(home, configFile), filepath.Join(home, switchStateFile)
-	switchSnap, err := targetutil.Snapshot(switchPath)
+	in, err := readSwitchInputs(home)
 	if err != nil {
 		return switchOutcome{}, err
 	}
-	configSnap, err := targetutil.Snapshot(configPath)
-	if err != nil {
-		return switchOutcome{}, err
-	}
-	saved, err := loadSwitchState(switchSnap)
-	if err != nil {
-		return switchOutcome{}, err
-	}
-	var warnings []string
 	st, cleanup, err := newStage("codex-gateway-switch-")
 	if err != nil {
 		return switchOutcome{}, err
 	}
 	defer closeStage(cleanup, &out.leftover)
 	// Bundled metadata first, in the still empty stage, as in setup.
-	bundled, err := BundledCatalog(ctx, binary, st.env)
+	read, err := st.readBundledFirst(ctx, binary, in.configSnap, "models.json")
 	if err != nil {
 		return switchOutcome{}, err
 	}
-	if err := st.copyConfig(configSnap); err != nil {
-		return switchOutcome{}, err
-	}
-	bootstrap, err := st.writeJSON("models.json", bundled)
-	if err != nil {
-		return switchOutcome{}, err
-	}
-	state, err := st.readConfig(ctx, binary, bootstrap, true)
-	if err != nil {
-		return switchOutcome{}, err
-	}
-	outgoing := rememberMode(saved, state)
+	outgoing := rememberMode(in.saved, read.state)
 	if outgoing == "" {
 		return switchOutcome{}, targetutil.Fail(msgNoActive)
 	}
-	mode := modeOpenAI
-	if on {
-		mode = modeGateway
+	wanted, provider, err := switchTarget(in.saved, read.state, on)
+	if err != nil {
+		return switchOutcome{}, err
 	}
-	wanted := object(field(saved, mode))
-	if wanted == nil {
-		return switchOutcome{}, targetutil.Fail(msgNoGateway)
-	}
-	if !switchSnap.Exists && outgoing == modeGateway && !on {
-		warnings = append(warnings, msgNoAccountMode)
-	}
-	provider := str(fieldOr(wanted, "model_provider", modeOpenAI))
-	if on {
-		configured := table(table(table(state, "config"), "model_providers"), provider)
-		if !targetutil.Truthy(field(configured, "base_url")) || targetutil.Truthy(field(configured, "requires_openai_auth")) {
-			return switchOutcome{}, targetutil.Fail(msgProviderGone)
-		}
-	}
-	// Only the target mode's catalog must load: switching off also repairs
-	// an active gateway whose catalog was removed or broke.
-	if catalog := str(field(wanted, "model_catalog_json")); catalog != "" {
-		catalog = targetutil.ExpandUser(env, catalog)
-		if !filepath.IsAbs(catalog) {
-			catalog = filepath.Join(home, catalog)
-		}
-		if err := ValidateCatalog(ctx, binary, catalog, st.env); err != nil {
-			return switchOutcome{}, err
-		}
+	if err := st.validateModeCatalog(ctx, env, binary, home, wanted); err != nil {
+		return switchOutcome{}, err
 	}
 	edits := make([]edit, 0, len(modeKeys))
 	for _, k := range modeKeys {
 		edits = append(edits, edit{k, field(wanted, k)})
 	}
-	verification, err := st.writeConfig(ctx, binary, bootstrap, state, edits)
+	verification, err := st.writeConfig(ctx, binary, read.bootstrap, read.state, edits)
 	if err != nil {
 		return switchOutcome{}, err
 	}
 	if !switchVerified(verification, wanted, provider) {
 		return switchOutcome{}, targetutil.Fail(msgSwitchBlocked)
 	}
-	candidateConfig, err := os.ReadFile(st.path(configFile))
-	if err != nil {
-		return switchOutcome{}, err
-	}
-	stateData, err := encodeSwitchState(saved)
+	candidateConfig, stateData, err := st.result(in.saved)
 	if err != nil {
 		return switchOutcome{}, err
 	}
 	// No credential is duplicated in the switch state; providers stay in TOML.
 	applied, err := install(home, []fsx.Change{
-		{Expected: switchSnap, Data: stateData},
-		{Expected: configSnap, Data: candidateConfig},
+		{Expected: in.switchSnap, Data: stateData},
+		{Expected: in.configSnap, Data: candidateConfig},
 	}, dryRun, env.Now)
 	if err != nil {
 		return switchOutcome{}, err
 	}
+	var warnings []string
+	if !in.switchSnap.Exists && outgoing == modeGateway && !on {
+		warnings = append(warnings, msgNoAccountMode)
+	}
 	return switchOutcome{applied: applied, warnings: warnings}, nil
+}
+
+// switchTarget returns the stored settings of the mode to switch to and its
+// provider; switching on needs that provider still configured.
+func switchTarget(saved, state *jsonobj.Object, on bool) (*jsonobj.Object, string, error) {
+	mode := modeOpenAI
+	if on {
+		mode = modeGateway
+	}
+	wanted := object(field(saved, mode))
+	if wanted == nil {
+		return nil, "", targetutil.Fail(msgNoGateway)
+	}
+	provider := str(fieldOr(wanted, "model_provider", modeOpenAI))
+	if on {
+		configured := table(table(table(state, "config"), "model_providers"), provider)
+		if !targetutil.Truthy(field(configured, "base_url")) || targetutil.Truthy(field(configured, "requires_openai_auth")) {
+			return nil, "", targetutil.Fail(msgProviderGone)
+		}
+	}
+	return wanted, provider, nil
+}
+
+// validateModeCatalog checks that the target mode's catalog loads. Only
+// that one must: switching off also repairs an active gateway whose
+// catalog was removed or broke.
+func (s *stage) validateModeCatalog(ctx context.Context, env target.Env, binary, home string, wanted *jsonobj.Object) error {
+	catalog := str(field(wanted, "model_catalog_json"))
+	if catalog == "" {
+		return nil
+	}
+	catalog = targetutil.ExpandUser(env, catalog)
+	if !filepath.IsAbs(catalog) {
+		catalog = filepath.Join(home, catalog)
+	}
+	return ValidateCatalog(ctx, binary, catalog, s.env)
 }
 
 func switchVerified(state, wanted *jsonobj.Object, provider string) bool {
@@ -963,17 +1084,9 @@ func updateCatalog(ctx context.Context, binary, home, explicit, output string, o
 	if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
 		return updateOutcome{}, targetutil.Fail(msgNoHome)
 	}
-	fallback := ""
-	if explicit == "" {
-		switchSnap, err := targetutil.Snapshot(filepath.Join(home, switchStateFile))
-		if err != nil {
-			return updateOutcome{}, err
-		}
-		saved, err := loadSwitchState(switchSnap)
-		if err != nil {
-			return updateOutcome{}, err
-		}
-		fallback = str(field(object(field(saved, modeGateway)), "model_provider"))
+	fallback, err := savedGatewayProvider(home, explicit)
+	if err != nil {
+		return updateOutcome{}, err
 	}
 	// Codex's read-only commands may create logs and databases: they run
 	// in a private staging home, so even a dry run leaves CODEX_HOME as is.
@@ -994,42 +1107,17 @@ func updateCatalog(ctx context.Context, binary, home, explicit, output string, o
 	if err != nil {
 		return updateOutcome{}, err
 	}
-	bootstrap, err := st.writeJSON("models.json", bundled)
+	read, err := st.readWithBootstrap(ctx, binary, bundled, "models.json", false)
 	if err != nil {
 		return updateOutcome{}, err
 	}
-	state, err := st.readConfig(ctx, binary, bootstrap, false)
+	providerName, provider, err := updateProvider(table(read.state, "config"), explicit, fallback)
 	if err != nil {
 		return updateOutcome{}, err
 	}
-	config := table(state, "config")
-	name := any(explicit)
-	if explicit == "" {
-		// In account mode the saved gateway is updated; an active custom
-		// provider still takes precedence.
-		name = field(config, "model_provider")
-		if (name == nil || name == modeOpenAI) && fallback != "" {
-			name = fallback
-		}
-	}
-	providerName, _ := name.(string)
-	if strings.TrimSpace(providerName) == "" {
-		return updateOutcome{}, targetutil.Fail(msgNoProvider)
-	}
-	raw := field(table(config, "model_providers"), providerName)
-	provider := object(raw)
-	if !targetutil.Truthy(raw) || provider == nil {
-		return updateOutcome{}, targetutil.Fail("Provider nicht gefunden: " + providerName)
-	}
-	outputSnap, err := fsx.Read(output)
+	outputSnap, previous, err := readOutputCatalog(output)
 	if err != nil {
 		return updateOutcome{}, err
-	}
-	previous := newEmptyCatalog()
-	if outputSnap.Exists {
-		if previous, err = decodeCatalog(outputSnap.Data); err != nil {
-			return updateOutcome{}, err
-		}
 	}
 	rows, err := FetchModels(ctx, plain(provider).(map[string]any), o.Timeout)
 	if err != nil {
@@ -1044,6 +1132,62 @@ func updateCatalog(ctx context.Context, binary, home, explicit, output string, o
 		return updateOutcome{}, err
 	}
 	return updateOutcome{applied: applied, lines: updateSummary(catalog, previous, o.DryRun), notices: notices}, nil
+}
+
+// savedGatewayProvider is the provider of the stored gateway mode; it is
+// read only when no provider was given explicitly.
+func savedGatewayProvider(home, explicit string) (string, error) {
+	if explicit != "" {
+		return "", nil
+	}
+	switchSnap, err := targetutil.Snapshot(filepath.Join(home, switchStateFile))
+	if err != nil {
+		return "", err
+	}
+	saved, err := loadSwitchState(switchSnap)
+	if err != nil {
+		return "", err
+	}
+	return str(field(object(field(saved, modeGateway)), "model_provider")), nil
+}
+
+// updateProvider picks the provider to update: the explicit one, else the
+// active one. In account mode the saved gateway is updated; an active
+// custom provider still takes precedence.
+func updateProvider(config *jsonobj.Object, explicit, fallback string) (string, *jsonobj.Object, error) {
+	name := any(explicit)
+	if explicit == "" {
+		name = field(config, "model_provider")
+		if (name == nil || name == modeOpenAI) && fallback != "" {
+			name = fallback
+		}
+	}
+	providerName, _ := name.(string)
+	if strings.TrimSpace(providerName) == "" {
+		return "", nil, targetutil.Fail(msgNoProvider)
+	}
+	raw := field(table(config, "model_providers"), providerName)
+	provider := object(raw)
+	if !targetutil.Truthy(raw) || provider == nil {
+		return "", nil, targetutil.Fail("Provider nicht gefunden: " + providerName)
+	}
+	return providerName, provider, nil
+}
+
+// readOutputCatalog reads the catalog file to replace (empty when absent).
+func readOutputCatalog(output string) (fsx.Snapshot, *jsonobj.Object, error) {
+	outputSnap, err := fsx.Read(output)
+	if err != nil {
+		return fsx.Snapshot{}, nil, err
+	}
+	if !outputSnap.Exists {
+		return outputSnap, newEmptyCatalog(), nil
+	}
+	previous, err := decodeCatalog(outputSnap.Data)
+	if err != nil {
+		return fsx.Snapshot{}, nil, err
+	}
+	return outputSnap, previous, nil
 }
 
 // updateSummary is the updater's report: counts, image input and context
@@ -1064,37 +1208,50 @@ func updateSummary(catalog, previous *jsonobj.Object, dryRun bool) []string {
 	lines := []string{fmt.Sprintf("%s: %d sichtbare Modelle, %d ausgeblendete Einträge.", label, len(visible), len(all)-len(visible))}
 	withImages, priorImages := map[string]bool{}, map[string]bool{}
 	for _, m := range visible {
-		if slices.Contains(list(field(m, "input_modalities")), any("image")) {
+		if acceptsImages(m) {
 			withImages[str(field(m, "slug"))] = true
 		}
 	}
 	for slug, m := range prior {
-		if field(m, "visibility") == "list" && slices.Contains(list(field(m, "input_modalities")), any("image")) {
+		if field(m, "visibility") == "list" && acceptsImages(m) {
 			priorImages[slug] = true
 		}
 	}
-	added, removed := 0, 0
-	for s := range withImages {
-		if !priorImages[s] {
-			added++
+	lines = append(lines, fmt.Sprintf("Bildeingabe: %d Modelle (neu: %d, entfernt: %d).",
+		len(withImages), countMissing(withImages, priorImages), countMissing(priorImages, withImages)))
+	return append(lines, contextChanges(visible, prior)...)
+}
+
+// acceptsImages reports the image input modality.
+func acceptsImages(model *jsonobj.Object) bool {
+	return slices.Contains(list(field(model, "input_modalities")), any("image"))
+}
+
+// countMissing counts the keys of a that b lacks.
+func countMissing(a, b map[string]bool) int {
+	n := 0
+	for s := range a {
+		if !b[s] {
+			n++
 		}
 	}
-	for s := range priorImages {
-		if !withImages[s] {
-			removed++
-		}
-	}
-	lines = append(lines, fmt.Sprintf("Bildeingabe: %d Modelle (neu: %d, entfernt: %d).", len(withImages), added, removed))
+	return n
+}
+
+// contextChanges lists the visible models whose context window changed.
+func contextChanges(visible []*jsonobj.Object, prior map[string]*jsonobj.Object) []string {
+	var lines []string
 	for _, m := range visible {
 		before := field(prior[str(field(m, "slug"))], "context_window")
 		after := field(m, "context_window")
-		if !jsonobj.Equal(before, after) {
-			shown := "neu"
-			if targetutil.Truthy(before) {
-				shown = pyStr(before)
-			}
-			lines = append(lines, fmt.Sprintf("  Kontext %s: %s -> %s", pyStr(field(m, "display_name")), shown, pyStr(after)))
+		if jsonobj.Equal(before, after) {
+			continue
 		}
+		shown := "neu"
+		if targetutil.Truthy(before) {
+			shown = pyStr(before)
+		}
+		lines = append(lines, fmt.Sprintf("  Kontext %s: %s -> %s", pyStr(field(m, "display_name")), shown, pyStr(after)))
 	}
 	return lines
 }

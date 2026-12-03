@@ -126,42 +126,71 @@ func windowsAbsolute(p string) bool {
 		('a' <= p[0] && p[0] <= 'z' || 'A' <= p[0] && p[0] <= 'Z')
 }
 
+// codexExe is the native Codex executable on Windows.
+const codexExe = "codex.exe"
+
 // Find returns the native Codex CLI. An explicit path (--codex) beats
 // CODEX_CLI_PATH; an invalid explicit choice is an error and never falls
 // back to another installation.
 func (l Locator) Find(ctx context.Context, explicit string) (string, error) {
-	configured, source := explicit, "--codex"
-	if configured == "" {
-		configured, source = targetutil.Getenv(l.Env, "CODEX_CLI_PATH"), "CODEX_CLI_PATH"
+	if bin, configured, err := l.findConfigured(explicit); configured {
+		return bin, err
 	}
-	if configured != "" {
-		if bin, ok := l.nativePath(configured); ok {
-			return bin, nil
-		}
-		return "", targetutil.Fail(source + " muss auf eine ausführbare Codex-Datei zeigen " +
-			"(Windows: native codex.exe; keine .cmd/.bat-Wrapper).")
-	}
-
 	if l.windows() {
-		var found string
-		l.windowsCandidates(ctx, func(c string) bool {
-			bin, ok := l.nativePath(c)
-			if ok {
-				found = bin
-			}
-			return ok
-		})
-		if found != "" {
+		if found := l.firstWindowsNative(ctx); found != "" {
 			return found, nil
 		}
 	}
+	for _, c := range l.searchCandidates() {
+		if bin, ok := l.nativePath(c); ok {
+			return bin, nil
+		}
+	}
+	return "", targetutil.Fail("Codex-Programmdatei nicht gefunden. Desktop-App installieren und einmal starten. " +
+		"Bei einem eigenen Installationspfad --codex oder CODEX_CLI_PATH " +
+		"auf die ausführbare Datei setzen (Windows: codex.exe, keine .cmd/.bat-Wrapper).")
+}
+
+// findConfigured checks the explicit path, else CODEX_CLI_PATH; configured
+// is false when neither is set.
+func (l Locator) findConfigured(explicit string) (bin string, configured bool, err error) {
+	path, source := explicit, "--codex"
+	if path == "" {
+		path, source = targetutil.Getenv(l.Env, "CODEX_CLI_PATH"), "CODEX_CLI_PATH"
+	}
+	if path == "" {
+		return "", false, nil
+	}
+	if bin, ok := l.nativePath(path); ok {
+		return bin, true, nil
+	}
+	return "", true, targetutil.Fail(source + " muss auf eine ausführbare Codex-Datei zeigen " +
+		"(Windows: native codex.exe; keine .cmd/.bat-Wrapper).")
+}
+
+// firstWindowsNative returns the first native Windows candidate, "" when
+// none qualifies.
+func (l Locator) firstWindowsNative(ctx context.Context) string {
+	var found string
+	l.windowsCandidates(ctx, func(c string) bool {
+		bin, ok := l.nativePath(c)
+		if ok {
+			found = bin
+		}
+		return ok
+	})
+	return found
+}
+
+// searchCandidates are the app-bundled CLIs on macOS followed by the
+// executables on PATH. On macOS the CLI bundled with the desktop apps comes
+// first, as the Windows search prefers the app's bin folders: an outdated
+// CLI on PATH must not hide the app's current one.
+func (l Locator) searchCandidates() []string {
 	names := []string{"codex"}
 	if l.windows() {
-		names = []string{"codex.exe", "codex"}
+		names = []string{codexExe, "codex"}
 	}
-	// On macOS the CLI bundled with the desktop apps comes first, as the
-	// Windows search prefers the app's bin folders: an outdated CLI on PATH
-	// must not hide the app's current one.
 	var candidates []string
 	if l.Env.GOOS == "darwin" {
 		for _, apps := range []string{"/Applications", l.join(l.Env.Home, "Applications")} {
@@ -175,14 +204,7 @@ func (l Locator) Find(ctx context.Context, explicit string) (string, error) {
 			candidates = append(candidates, p)
 		}
 	}
-	for _, c := range candidates {
-		if bin, ok := l.nativePath(c); ok {
-			return bin, nil
-		}
-	}
-	return "", targetutil.Fail("Codex-Programmdatei nicht gefunden. Desktop-App installieren und einmal starten. " +
-		"Bei einem eigenen Installationspfad --codex oder CODEX_CLI_PATH " +
-		"auf die ausführbare Datei setzen (Windows: codex.exe, keine .cmd/.bat-Wrapper).")
+	return candidates
 }
 
 // windowsCandidates yields the native-core locations lazily in search order
@@ -190,34 +212,56 @@ func (l Locator) Find(ctx context.Context, explicit string) (string, error) {
 // the desktop GUI executable or unfinished (dot-prefixed) extractions.
 func (l Locator) windowsCandidates(ctx context.Context, yield func(string) bool) {
 	local := targetutil.Getenv(l.Env, "LOCALAPPDATA")
-	if local != "" {
-		cache := l.join(local, `OpenAI\Codex\bin`)
-		type versioned struct {
-			path string
-			mod  time.Time
-		}
-		var versions []versioned
-		names, _ := l.readDir(cache)
-		for _, n := range names {
-			if strings.HasPrefix(n, ".") {
-				continue
-			}
-			p := l.join(cache, n, "codex.exe")
-			if info, err := l.stat(p); err == nil { // an update may remove an old extraction
-				versions = append(versions, versioned{p, info.ModTime()})
-			}
-		}
-		sort.SliceStable(versions, func(i, j int) bool { return versions[i].mod.After(versions[j].mod) })
-		for _, v := range versions {
-			if yield(v.path) {
-				return
-			}
-		}
-		if yield(l.join(cache, "codex.exe")) {
-			return
+	if yieldEach(l.cacheCandidates(local), yield) || yieldEach(l.installCandidates(local), yield) {
+		return
+	}
+	yieldEach(l.storeCandidates(ctx), yield)
+}
+
+// yieldEach yields the candidates in order and reports whether one was
+// accepted.
+func yieldEach(candidates []string, yield func(string) bool) bool {
+	for _, c := range candidates {
+		if yield(c) {
+			return true
 		}
 	}
+	return false
+}
 
+// cacheCandidates are the versioned extractions in the Codex bin cache,
+// newest first, then the cache's own codex.exe.
+func (l Locator) cacheCandidates(local string) []string {
+	if local == "" {
+		return nil
+	}
+	cache := l.join(local, `OpenAI\Codex\bin`)
+	type versioned struct {
+		path string
+		mod  time.Time
+	}
+	var versions []versioned
+	names, _ := l.readDir(cache)
+	for _, n := range names {
+		if strings.HasPrefix(n, ".") {
+			continue
+		}
+		p := l.join(cache, n, codexExe)
+		if info, err := l.stat(p); err == nil { // an update may remove an old extraction
+			versions = append(versions, versioned{p, info.ModTime()})
+		}
+	}
+	sort.SliceStable(versions, func(i, j int) bool { return versions[i].mod.After(versions[j].mod) })
+	out := make([]string, 0, len(versions)+1)
+	for _, v := range versions {
+		out = append(out, v.path)
+	}
+	return append(out, l.join(cache, codexExe))
+}
+
+// installCandidates are the executables of per-user and machine-wide
+// installations.
+func (l Locator) installCandidates(local string) []string {
 	var roots []string
 	if local != "" {
 		for _, f := range []string{
@@ -234,38 +278,43 @@ func (l Locator) windowsCandidates(ctx context.Context, yield func(string) bool)
 			}
 		}
 	}
+	var out []string
 	for _, root := range roots {
 		for _, rel := range []string{
 			`resources\codex.exe`, `resources\bin\codex.exe`,
 			`app\resources\codex.exe`, `app\resources\bin\codex.exe`, `bin\codex.exe`,
 		} {
-			if yield(l.join(root, rel)) {
-				return
-			}
+			out = append(out, l.join(root, rel))
 		}
 	}
+	return out
+}
 
+// storeCandidates are the executables of the registered Store packages.
+func (l Locator) storeCandidates(ctx context.Context) []string {
 	lookup := l.StoreLookup
 	if lookup == nil {
 		lookup = DefaultStoreLookup
 	}
 	sctx, cancel := context.WithTimeout(ctx, storeTimeout)
 	defer cancel()
-	if locations, err := lookup(sctx); err == nil {
-		for _, root := range locations {
-			if !isWindowsAbs(root) {
-				continue
-			}
-			for _, rel := range []string{
-				`app\resources\codex.exe`, `app\resources\bin\codex.exe`,
-				`resources\codex.exe`, `resources\bin\codex.exe`,
-			} {
-				if yield(l.join(root, rel)) {
-					return
-				}
-			}
+	locations, err := lookup(sctx)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, root := range locations {
+		if !isWindowsAbs(root) {
+			continue
+		}
+		for _, rel := range []string{
+			`app\resources\codex.exe`, `app\resources\bin\codex.exe`,
+			`resources\codex.exe`, `resources\bin\codex.exe`,
+		} {
+			out = append(out, l.join(root, rel))
 		}
 	}
+	return out
 }
 
 // isWindowsAbs reports whether p is a drive-letter or UNC path.

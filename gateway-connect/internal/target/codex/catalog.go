@@ -251,6 +251,12 @@ var (
 	reGPTDigit   = regexp.MustCompile(`(?i)^gpt-\p{Nd}`)
 )
 
+// gptOSS keeps its dash in ShortName via gptOSSPlaceholder.
+const (
+	gptOSS            = "GPT-OSS"
+	gptOSSPlaceholder = "GPT_OSS"
+)
+
 // ShortName derives a compact display name from a gateway model ID.
 // preserveMTP=false reproduces the labels of older reference versions.
 func ShortName(slug string, preserveMTP bool) string {
@@ -262,10 +268,10 @@ func ShortName(slug string, preserveMTP bool) string {
 	}
 	base = reLoadedEnd.ReplaceAllString(base, " Loaded")
 	base = reQwen.ReplaceAllString(base, "Qwen ${1}")
-	base = reGPTOSS.ReplaceAllString(base, "GPT-OSS")
-	base = strings.NewReplacer("GPT-OSS", "GPT_OSS", "Flash-Next", "Flash_Next").Replace(base)
+	base = reGPTOSS.ReplaceAllString(base, gptOSS)
+	base = strings.NewReplacer(gptOSS, gptOSSPlaceholder, "Flash-Next", "Flash_Next").Replace(base)
 	base = strings.ReplaceAll(base, "-", " ")
-	base = strings.NewReplacer("GPT_OSS", "GPT-OSS", "Flash_Next", "Flash-Next").Replace(base)
+	base = strings.NewReplacer(gptOSSPlaceholder, gptOSS, "Flash_Next", "Flash-Next").Replace(base)
 	base = reBillions.ReplaceAllString(base, "${1}B")
 	base = reFP8.ReplaceAllString(base, "FP8")
 	base = reMTPWord.ReplaceAllString(base, "MTP")
@@ -334,42 +340,60 @@ func validateRows(rows []gatewayapi.Row) ([]remoteModel, error) {
 	seen := map[string]bool{}
 	out := make([]remoteModel, 0, len(rows))
 	for _, row := range rows {
-		if row == nil {
-			return nil, targetutil.Fail("Ungültiger Eintrag in /models.")
-		}
-		slug, ok := row["id"].(string)
-		if !ok || strings.TrimSpace(slug) == "" || strings.ContainsFunc(slug, func(r rune) bool { return r < 32 }) {
-			return nil, targetutil.Fail("Modell-ID fehlt oder ist ungültig.")
-		}
-		if seen[slug] {
-			return nil, targetutil.Fail("Doppelte Modell-ID: " + slug)
-		}
-		seen[slug] = true
-		m := remoteModel{slug: slug}
-		if v := row["context_length"]; v != nil {
-			n, ok := gatewayapi.Int(row, "context_length")
-			if !ok {
-				return nil, targetutil.Fail("Ungültige context_length für " + slug)
-			}
-			m.context = n
-		}
-		if v := row["capabilities"]; v != nil {
-			caps, ok := v.(map[string]any)
-			if !ok {
-				return nil, targetutil.Fail("capabilities muss ein Objekt sein: " + slug)
-			}
-			for _, c := range capabilityLabels {
-				if raw, present := caps[c[0]]; present {
-					if _, isBool := raw.(bool); !isBool {
-						return nil, targetutil.Fail(fmt.Sprintf("capabilities.%s muss true oder false sein: %s", c[0], slug))
-					}
-				}
-			}
-			m.capabilities = caps
+		m, err := validateRow(row, seen)
+		if err != nil {
+			return nil, err
 		}
 		out = append(out, m)
 	}
 	return out, nil
+}
+
+// validateRow validates one /models row; seen collects the slugs so far.
+func validateRow(row gatewayapi.Row, seen map[string]bool) (remoteModel, error) {
+	if row == nil {
+		return remoteModel{}, targetutil.Fail("Ungültiger Eintrag in /models.")
+	}
+	slug, ok := row["id"].(string)
+	if !ok || strings.TrimSpace(slug) == "" || strings.ContainsFunc(slug, func(r rune) bool { return r < 32 }) {
+		return remoteModel{}, targetutil.Fail("Modell-ID fehlt oder ist ungültig.")
+	}
+	if seen[slug] {
+		return remoteModel{}, targetutil.Fail("Doppelte Modell-ID: " + slug)
+	}
+	seen[slug] = true
+	m := remoteModel{slug: slug}
+	if v := row["context_length"]; v != nil {
+		n, ok := gatewayapi.Int(row, "context_length")
+		if !ok {
+			return remoteModel{}, targetutil.Fail("Ungültige context_length für " + slug)
+		}
+		m.context = n
+	}
+	if v := row["capabilities"]; v != nil {
+		caps, err := validCapabilities(v, slug)
+		if err != nil {
+			return remoteModel{}, err
+		}
+		m.capabilities = caps
+	}
+	return m, nil
+}
+
+// validCapabilities requires an object whose known flags are booleans.
+func validCapabilities(v any, slug string) (map[string]any, error) {
+	caps, ok := v.(map[string]any)
+	if !ok {
+		return nil, targetutil.Fail("capabilities muss ein Objekt sein: " + slug)
+	}
+	for _, c := range capabilityLabels {
+		if raw, present := caps[c[0]]; present {
+			if _, isBool := raw.(bool); !isBool {
+				return nil, targetutil.Fail(fmt.Sprintf("capabilities.%s muss true oder false sein: %s", c[0], slug))
+			}
+		}
+	}
+	return caps, nil
 }
 
 // localTemplate is the base entry of new local models: neutral metadata
@@ -506,6 +530,36 @@ func BuildCatalog(rows []gatewayapi.Row, bundled, existing *jsonobj.Object, prov
 	if err != nil {
 		return nil, nil, err
 	}
+	bundledList, builtins, err := bundledTable(bundled)
+	if err != nil {
+		return nil, nil, err
+	}
+	previous, err := previousTable(existing)
+	if err != nil {
+		return nil, nil, err
+	}
+	c := &catalogMerge{
+		builtins: builtins, merged: hiddenBase(builtins, previous), previous: previous,
+		generic: localTemplate(bundledList), providerName: providerName,
+	}
+
+	sortedRemote := slices.Clone(remote)
+	sort.Slice(sortedRemote, func(i, j int) bool { return sortedRemote[i].slug < sortedRemote[j].slug })
+	for index, row := range sortedRemote {
+		model, err := c.mergeModel(row, index)
+		if err != nil {
+			return nil, nil, err
+		}
+		c.merged.set(row.slug, model)
+	}
+	uniqueDisplayNames(c.merged, sortedRemote)
+	catalog := &jsonobj.Object{}
+	catalog.Set("models", orderCatalogModels(c.merged, remote, builtins))
+	return catalog, c.warnings, nil
+}
+
+// bundledTable validates Codex's bundled catalog and indexes its models.
+func bundledTable(bundled *jsonobj.Object) ([]any, *models, error) {
 	badBundled := targetutil.Fail("Codex hat keinen eingebauten Modellkatalog geliefert.")
 	if bundled == nil {
 		return nil, nil, badBundled
@@ -518,19 +572,28 @@ func BuildCatalog(rows []gatewayapi.Row, bundled, existing *jsonobj.Object, prov
 	if err != nil {
 		return nil, nil, err
 	}
+	return bundledList, builtins, nil
+}
+
+// previousTable indexes the models of the previous local catalog (nil:
+// none).
+func previousTable(existing *jsonobj.Object) (*models, error) {
 	var previousList []any
 	if existing != nil {
 		if v, present := existing.Get("models"); present {
-			if previousList, ok = stringList(v); !ok {
-				return nil, nil, targetutil.Fail("Der vorhandene Katalog hat kein models-Array.")
+			list, ok := stringList(v)
+			if !ok {
+				return nil, targetutil.Fail("Der vorhandene Katalog hat kein models-Array.")
 			}
+			previousList = list
 		}
 	}
-	previous, err := modelTable(previousList, targetutil.Fail("Der vorhandene Katalog enthält einen ungültigen Modelleintrag."))
-	if err != nil {
-		return nil, nil, err
-	}
+	return modelTable(previousList, targetutil.Fail("Der vorhandene Katalog enthält einen ungültigen Modelleintrag."))
+}
 
+// hiddenBase copies the bundled, then the remaining previous models, all
+// hidden until a remote row lists them again.
+func hiddenBase(builtins, previous *models) *models {
 	merged := &models{}
 	for _, slug := range builtins.order {
 		merged.set(slug, jsonobj.DeepCopy(builtins.bySlg[slug]).(*jsonobj.Object))
@@ -543,19 +606,12 @@ func BuildCatalog(rows []gatewayapi.Row, bundled, existing *jsonobj.Object, prov
 	for _, slug := range merged.order {
 		merged.bySlg[slug].Set("visibility", "hide")
 	}
-	generic := localTemplate(bundledList)
+	return merged
+}
 
-	sortedRemote := slices.Clone(remote)
-	sort.Slice(sortedRemote, func(i, j int) bool { return sortedRemote[i].slug < sortedRemote[j].slug })
-	var warnings []string
-	for index, row := range sortedRemote {
-		model, err := mergeModel(row, index, builtins, merged, previous, generic, providerName, &warnings)
-		if err != nil {
-			return nil, nil, err
-		}
-		merged.set(row.slug, model)
-	}
-
+// uniqueDisplayNames suffixes duplicate display names " (2)", " (3)", ...
+// in slug order.
+func uniqueDisplayNames(merged *models, sortedRemote []remoteModel) {
 	used := map[string]bool{}
 	for _, row := range sortedRemote {
 		model := merged.bySlg[row.slug]
@@ -570,15 +626,20 @@ func BuildCatalog(rows []gatewayapi.Row, bundled, existing *jsonobj.Object, prov
 		model.Set("display_name", unique)
 		used[unique] = true
 	}
-	catalog := &jsonobj.Object{}
-	catalog.Set("models", orderCatalogModels(merged, remote, builtins))
-	return catalog, warnings, nil
+}
+
+// catalogMerge holds the tables BuildCatalog merges remote models into and
+// collects its warnings.
+type catalogMerge struct {
+	builtins, merged, previous *models
+	// generic is the template of new local models.
+	generic      *jsonobj.Object
+	providerName string
+	warnings     []string
 }
 
 // mergeModel builds the visible entry for one remote model.
-func mergeModel(row remoteModel, index int, builtins, merged, previous *models, generic *jsonobj.Object,
-	providerName string, warnings *[]string,
-) (*jsonobj.Object, error) {
+func (c *catalogMerge) mergeModel(row remoteModel, index int) (*jsonobj.Object, error) {
 	slug := row.slug
 	var context any
 	if row.context > 0 {
@@ -586,105 +647,20 @@ func mergeModel(row remoteModel, index int, builtins, merged, previous *models, 
 	}
 	var model *jsonobj.Object
 	var detail string
-	builtin, isBuiltin := builtins.get(slug)
+	builtin, isBuiltin := c.builtins.get(slug)
 	if isBuiltin {
-		model, _ = merged.get(slug)
+		model, _ = c.merged.get(slug)
 		detail, _ = targetutil.Get(model, "description").(string)
 	} else {
-		model = jsonobj.DeepCopy(generic).(*jsonobj.Object)
-		if prev, ok := previous.get(slug); ok {
-			for _, k := range prev.Keys() {
-				v, _ := prev.Get(k)
-				model.Set(k, jsonobj.DeepCopy(v))
-			}
-		}
-		model.Set("slug", slug)
-		previousName := targetutil.Get(model, "display_name")
-		if !targetutil.Truthy(previousName) || previousName == slug || isGeneratedMTPName(slug, previousName) {
-			model.Set("display_name", ShortName(slug, true))
-		}
-		if _, present := model.Get("priority"); !present {
-			model.Set("priority", 100+index)
-		}
-		if context == nil {
-			context = int64(fallbackContext)
-			if cw := targetutil.Get(model, "context_window"); targetutil.Truthy(cw) {
-				context = cw
-			}
-			n, err := pyInt(context, slug)
-			if err != nil {
-				return nil, err
-			}
-			detail = fmt.Sprintf("Lokales Modell über %s. Kontext nicht gemeldet; vorläufiges Limit: %s Token.", providerName, n)
-			*warnings = append(*warnings, fmt.Sprintf("%s: context_length fehlt; verwende %s Token.", slug, n))
-		} else {
-			detail = fmt.Sprintf("Lokales Modell über %s. Kontext: %d Token (/v1/models).", providerName, row.context)
-		}
-		if strings.Contains(strings.ToLower(slug), "qwen3.8") {
-			if !targetutil.Truthy(targetutil.Get(model, "supported_reasoning_levels")) {
-				model.Set("supported_reasoning_levels", qwenReasoningLevels())
-			}
-			if !targetutil.Truthy(targetutil.Get(model, "default_reasoning_level")) {
-				model.Set("default_reasoning_level", "xhigh")
-			}
+		var err error
+		if model, context, detail, err = c.localModel(row, index); err != nil {
+			return nil, err
 		}
 	}
-	// Older catalogs omitted the loaded-group suffix; keep custom labels
-	// while restoring that distinction once, including on later syncs.
-	displayName, ok := targetutil.Get(model, "display_name").(string)
-	if !ok || displayName == "" {
-		displayName = ShortName(slug, true)
-	}
-	if strings.HasSuffix(strings.ToLower(slug), "-loaded") && !reLoadedWord.MatchString(displayName) {
-		model.Set("display_name", displayName+" Loaded")
-	}
-
-	capabilities := make(map[string]any, len(row.capabilities)+1)
-	for k, v := range row.capabilities {
-		capabilities[k] = v
-	}
-	// Keep Vision enabled for the known OpenAI routes, even when the gateway
-	// reports false. Local routes follow the gateway flag.
-	if isBuiltin {
-		if mods, ok := stringList(targetutil.Get(builtin, "input_modalities")); ok && contains(mods, "image") {
-			capabilities["vision"] = true
-		}
-	}
-	if vision, present := capabilities["vision"]; present {
-		// Reading images is separate from generating/editing them. Missing
-		// flags preserve existing metadata; local false overrides it.
-		current := []any{"text"}
-		if v, present := model.Get("input_modalities"); present {
-			if list, ok := stringList(v); ok {
-				current = list
-			}
-		}
-		modalities := []any{}
-		for _, m := range current {
-			if m != "image" {
-				modalities = append(modalities, m)
-			}
-		}
-		if vision == true {
-			modalities = append(modalities, "image")
-		} else {
-			model.Set("supports_image_detail_original", false)
-		}
-		model.Set("input_modalities", modalities)
-	}
-	var details []string
-	for _, c := range capabilityLabels {
-		if v, present := capabilities[c[0]]; present {
-			answer := "nein"
-			if v == true {
-				answer = "ja"
-			}
-			details = append(details, c[1]+": "+answer)
-		}
-	}
-	if len(details) > 0 {
-		detail += "\nFähigkeiten: " + strings.Join(details, "; ") + "."
-	}
+	restoreLoadedSuffix(model, slug)
+	capabilities := mergedCapabilities(row, builtin, isBuiltin)
+	applyVision(model, capabilities)
+	detail += capabilityDetails(capabilities)
 	model.Set("description", "Modell-ID: "+slug+"\n"+detail)
 	model.Set("visibility", "list")
 	model.Set("supported_in_api", true)
@@ -695,6 +671,139 @@ func mergeModel(row remoteModel, index int, builtins, merged, previous *models, 
 		}
 	}
 	return model, nil
+}
+
+// localModel builds a non-bundled entry from the template and the previous
+// entry; it returns the context to set and the description detail.
+func (c *catalogMerge) localModel(row remoteModel, index int) (*jsonobj.Object, any, string, error) {
+	slug := row.slug
+	model := jsonobj.DeepCopy(c.generic).(*jsonobj.Object)
+	if prev, ok := c.previous.get(slug); ok {
+		for _, k := range prev.Keys() {
+			v, _ := prev.Get(k)
+			model.Set(k, jsonobj.DeepCopy(v))
+		}
+	}
+	model.Set("slug", slug)
+	previousName := targetutil.Get(model, "display_name")
+	if !targetutil.Truthy(previousName) || previousName == slug || isGeneratedMTPName(slug, previousName) {
+		model.Set("display_name", ShortName(slug, true))
+	}
+	if _, present := model.Get("priority"); !present {
+		model.Set("priority", 100+index)
+	}
+	context, detail, err := c.localContext(model, row)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if strings.Contains(strings.ToLower(slug), "qwen3.8") {
+		setQwenDefaults(model)
+	}
+	return model, context, detail, nil
+}
+
+// localContext returns the context of a local model, the reported one or
+// a provisional limit (with a warning), and the description detail.
+func (c *catalogMerge) localContext(model *jsonobj.Object, row remoteModel) (any, string, error) {
+	if row.context > 0 {
+		return row.context, fmt.Sprintf("Lokales Modell über %s. Kontext: %d Token (/v1/models).", c.providerName, row.context), nil
+	}
+	context := any(int64(fallbackContext))
+	if cw := targetutil.Get(model, "context_window"); targetutil.Truthy(cw) {
+		context = cw
+	}
+	n, err := pyInt(context, row.slug)
+	if err != nil {
+		return nil, "", err
+	}
+	c.warnings = append(c.warnings, fmt.Sprintf("%s: context_length fehlt; verwende %s Token.", row.slug, n))
+	return context, fmt.Sprintf("Lokales Modell über %s. Kontext nicht gemeldet; vorläufiges Limit: %s Token.", c.providerName, n), nil
+}
+
+// setQwenDefaults fills Qwen 3.8's reasoning levels unless already set.
+func setQwenDefaults(model *jsonobj.Object) {
+	if !targetutil.Truthy(targetutil.Get(model, "supported_reasoning_levels")) {
+		model.Set("supported_reasoning_levels", qwenReasoningLevels())
+	}
+	if !targetutil.Truthy(targetutil.Get(model, "default_reasoning_level")) {
+		model.Set("default_reasoning_level", "xhigh")
+	}
+}
+
+// restoreLoadedSuffix: older catalogs omitted the loaded-group suffix; keep
+// custom labels while restoring that distinction once, including on later
+// syncs.
+func restoreLoadedSuffix(model *jsonobj.Object, slug string) {
+	displayName, ok := targetutil.Get(model, "display_name").(string)
+	if !ok || displayName == "" {
+		displayName = ShortName(slug, true)
+	}
+	if strings.HasSuffix(strings.ToLower(slug), "-loaded") && !reLoadedWord.MatchString(displayName) {
+		model.Set("display_name", displayName+" Loaded")
+	}
+}
+
+// mergedCapabilities copies the gateway flags. Vision stays enabled for the
+// known OpenAI routes, even when the gateway reports false; local routes
+// follow the gateway flag.
+func mergedCapabilities(row remoteModel, builtin *jsonobj.Object, isBuiltin bool) map[string]any {
+	capabilities := make(map[string]any, len(row.capabilities)+1)
+	for k, v := range row.capabilities {
+		capabilities[k] = v
+	}
+	if isBuiltin {
+		if mods, ok := stringList(targetutil.Get(builtin, "input_modalities")); ok && contains(mods, "image") {
+			capabilities["vision"] = true
+		}
+	}
+	return capabilities
+}
+
+// applyVision sets the image input modality from the vision flag. Reading
+// images is separate from generating/editing them. Missing flags preserve
+// existing metadata; local false overrides it.
+func applyVision(model *jsonobj.Object, capabilities map[string]any) {
+	vision, present := capabilities["vision"]
+	if !present {
+		return
+	}
+	current := []any{"text"}
+	if v, present := model.Get("input_modalities"); present {
+		if list, ok := stringList(v); ok {
+			current = list
+		}
+	}
+	modalities := []any{}
+	for _, m := range current {
+		if m != "image" {
+			modalities = append(modalities, m)
+		}
+	}
+	if vision == true {
+		modalities = append(modalities, "image")
+	} else {
+		model.Set("supports_image_detail_original", false)
+	}
+	model.Set("input_modalities", modalities)
+}
+
+// capabilityDetails is the "Fähigkeiten" line of the description, "" when
+// no known flag is reported.
+func capabilityDetails(capabilities map[string]any) string {
+	var details []string
+	for _, c := range capabilityLabels {
+		if v, present := capabilities[c[0]]; present {
+			answer := "nein"
+			if v == true {
+				answer = "ja"
+			}
+			details = append(details, c[1]+": "+answer)
+		}
+	}
+	if len(details) == 0 {
+		return ""
+	}
+	return "\nFähigkeiten: " + strings.Join(details, "; ") + "."
 }
 
 // pyIntPriority returns priority when it is a JSON integer, like the
