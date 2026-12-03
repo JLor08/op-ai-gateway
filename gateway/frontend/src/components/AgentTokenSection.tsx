@@ -419,7 +419,7 @@ export function AgentTokenSection({
       />
       {selectedBinary.os === 'darwin' && (
         <Typography variant="caption" color="text.secondary">
-          {t.macGatekeeperHint('server-agent')}
+          {t.macGatekeeperHint(selectedBinary.filename)}
         </Typography>
       )}
     </Box>

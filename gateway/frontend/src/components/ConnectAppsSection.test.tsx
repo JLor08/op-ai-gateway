@@ -82,27 +82,57 @@ describe('ConnectAppsSection', () => {
     // curl block precedes the (secondary) browser download button in the DOM
     expect(curl.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByText(/Dennoch öffnen/)).toBeInTheDocument();
-    expect(screen.getByText(/xattr -d com.apple.quarantine gateway-connect/)).toBeInTheDocument();
+    // The hint names the file the browser download is saved as.
+    expect(screen.getByText(/chmod \+x gateway-connect`/)).toBeInTheDocument();
+    expect(screen.getByText(/xattr -d com.apple.quarantine gateway-connect`/)).toBeInTheDocument();
   });
 
-  it('curl and PowerShell commands contain the placeholder and never a token', async () => {
+  it('curl and PowerShell commands read the token hidden and never contain one', async () => {
     setUserAgent('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
     const { unmount } = renderSection(makeApi());
     const curl = await screen.findByTestId('connect-curl');
     expect(curl.textContent).toBe(
-      'curl -fL -H "Authorization: Bearer <API-TOKEN>" https://gw.example.test/api/connect/v1/download/linux-amd64 -o gateway-connect && curl -fL -H "Authorization: Bearer <API-TOKEN>" https://gw.example.test/api/connect/v1/download/config -o gateway-connect.json && chmod +x gateway-connect && ./gateway-connect',
+      "(printf 'API-Token: '; stty -echo; read -r T; stty echo; echo; printf 'Authorization: Bearer %s\\n' \"$T\" | curl -fL -H @- https://gw.example.test/api/connect/v1/download/linux-amd64 -o gateway-connect && printf 'Authorization: Bearer %s\\n' \"$T\" | curl -fL -H @- https://gw.example.test/api/connect/v1/download/config -o gateway-connect.json && chmod +x gateway-connect) && ./gateway-connect",
     );
-    expect(curl.textContent).not.toMatch(/sk-/);
+    expect(curl.textContent).not.toMatch(/sk-|<API-TOKEN>/);
     expect(screen.queryByText(/xattr/)).toBeNull();
+    expect(screen.getByText(t.connectTerminalLabel)).toBeInTheDocument();
     unmount();
 
     setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Win32');
     renderSection(makeApi());
     const ps = await screen.findByTestId('connect-curl');
     expect(ps.textContent).toBe(
-      "$h=@{Authorization='Bearer <API-TOKEN>'}; iwr -Headers $h https://gw.example.test/api/connect/v1/download/windows-amd64 -OutFile gateway-connect.exe; iwr -Headers $h https://gw.example.test/api/connect/v1/download/config -OutFile gateway-connect.json; .\\gateway-connect.exe",
+      "$s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; $ProgressPreference='SilentlyContinue'; iwr -UseBasicParsing -Headers $h https://gw.example.test/api/connect/v1/download/windows-amd64 -OutFile gateway-connect.exe; iwr -UseBasicParsing -Headers $h https://gw.example.test/api/connect/v1/download/config -OutFile gateway-connect.json; Remove-Variable s,h; .\\gateway-connect.exe",
     );
+    expect(ps.textContent).not.toMatch(/<API-TOKEN>/);
     expect(screen.getByText(/Trotzdem ausführen/)).toBeInTheDocument();
+  });
+
+  it('omits the config download from both commands without gateway_url', async () => {
+    const noUrl = () =>
+      makeApi({
+        connectBinaries: vi.fn(async () => ({
+          version: '1',
+          go_version: 'go',
+          built_at: '2026-12-01T10:00:00Z',
+          binaries: allBinaries,
+          gateway_url: '',
+        })),
+      });
+    const base = `${window.location.origin}/api/connect/v1/download`;
+    setUserAgent('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
+    const { unmount } = renderSection(noUrl());
+    expect((await screen.findByTestId('connect-curl')).textContent).toBe(
+      `(printf 'API-Token: '; stty -echo; read -r T; stty echo; echo; printf 'Authorization: Bearer %s\\n' "$T" | curl -fL -H @- ${base}/linux-amd64 -o gateway-connect && chmod +x gateway-connect) && ./gateway-connect`,
+    );
+    unmount();
+
+    setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Win32');
+    renderSection(noUrl());
+    expect((await screen.findByTestId('connect-curl')).textContent).toBe(
+      `$s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; $ProgressPreference='SilentlyContinue'; iwr -UseBasicParsing -Headers $h ${base}/windows-amd64 -OutFile gateway-connect.exe; Remove-Variable s,h; .\\gateway-connect.exe`,
+    );
   });
 
   it('hides config download and shows notice without gateway_url', async () => {
@@ -138,6 +168,30 @@ describe('ConnectAppsSection', () => {
     );
     expect(await screen.findByText(t.connectEmpty)).toBeInTheDocument();
     expect(screen.queryByTestId('connect-curl')).toBeNull();
+  });
+
+  it('saves browser downloads as gateway-connect(.exe)', async () => {
+    const names: string[] = [];
+    Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL: vi.fn() });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      names.push(this.download);
+    });
+    const { unmount } = renderSection(makeApi());
+    await screen.findByTestId('connect-curl');
+    fireEvent.click(screen.getByRole('button', { name: t.connectDownloadProgram }));
+    fireEvent.click(screen.getByRole('button', { name: t.connectDownloadConfig }));
+    await waitFor(() => expect(names).toEqual(['gateway-connect', 'gateway-connect.json']));
+    unmount();
+
+    setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Win32');
+    renderSection(makeApi());
+    await screen.findByTestId('connect-curl');
+    fireEvent.click(screen.getByRole('button', { name: t.connectDownloadProgram }));
+    await waitFor(() =>
+      expect(names).toEqual(['gateway-connect', 'gateway-connect.json', 'gateway-connect.exe']),
+    );
   });
 
   it('downloads binary and config through the api', async () => {

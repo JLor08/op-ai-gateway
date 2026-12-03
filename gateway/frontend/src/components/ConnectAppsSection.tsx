@@ -13,18 +13,43 @@ import { detectClientTarget, pickTarget, targetKey, targetLabel } from './shared
 import { useToast } from './shared/ToastProvider';
 import { useLatestFetch } from './shared/useLatestFetch';
 
-const TOKEN_PLACEHOLDER = '<API-TOKEN>';
-
 // Terminal download commands (pure). The portal never holds a plaintext token,
-// so the placeholder is always literal text.
-function connectCommand(base: string, target: { os: string; arch: string }) {
+// so the commands read it hidden at run time: it stays out of the shell
+// history and out of every process's argv. POSIX: `stty -echo` + `read -r`
+// work in bash and zsh alike (zsh's `read` has no `-p`); `printf` is a
+// builtin in both and curl reads the header from stdin (`-H @-`). The
+// subshell scopes T, so the interactive shell never holds the token.
+// PowerShell: Read-Host -AsSecureString, header only in $h, removed after.
+// Without a gateway URL there is no config to download.
+function connectCommand(base: string, target: { os: string; arch: string }, withConfig: boolean) {
   const key = targetKey(target);
   const root = `${base}/api/connect/v1/download`;
   if (target.os === 'windows') {
-    return `$h=@{Authorization='Bearer ${TOKEN_PLACEHOLDER}'}; iwr -Headers $h ${root}/${key} -OutFile gateway-connect.exe; iwr -Headers $h ${root}/config -OutFile gateway-connect.json; .\\gateway-connect.exe`;
+    const iwr = (path: string, out: string) =>
+      `iwr -UseBasicParsing -Headers $h ${root}/${path} -OutFile ${out}; `;
+    return (
+      "$s=Read-Host 'API-Token' -AsSecureString; " +
+      "$h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; " +
+      "$ProgressPreference='SilentlyContinue'; " +
+      iwr(key, 'gateway-connect.exe') +
+      (withConfig ? iwr('config', 'gateway-connect.json') : '') +
+      'Remove-Variable s,h; .\\gateway-connect.exe'
+    );
   }
-  const auth = `-H "Authorization: Bearer ${TOKEN_PLACEHOLDER}"`;
-  return `curl -fL ${auth} ${root}/${key} -o gateway-connect && curl -fL ${auth} ${root}/config -o gateway-connect.json && chmod +x gateway-connect && ./gateway-connect`;
+  const curl = (path: string, out: string) =>
+    `printf 'Authorization: Bearer %s\\n' "$T" | curl -fL -H @- ${root}/${path} -o ${out} && `;
+  return (
+    "(printf 'API-Token: '; stty -echo; read -r T; stty echo; echo; " +
+    curl(key, 'gateway-connect') +
+    (withConfig ? curl('config', 'gateway-connect.json') : '') +
+    'chmod +x gateway-connect) && ./gateway-connect'
+  );
+}
+
+// The name a browser download of the program is saved as: the hints and the
+// user guide refer to it, whatever the manifest's per-target filename.
+function programFilename(target: { os: string }) {
+  return target.os === 'windows' ? 'gateway-connect.exe' : 'gateway-connect';
 }
 
 function saveBlob(blob: Blob, filename: string) {
@@ -59,7 +84,7 @@ export function ConnectAppsSection({
   async function downloadProgram() {
     if (!selected) return;
     try {
-      saveBlob(await api.downloadConnectBinary(targetKey(selected)), selected.filename);
+      saveBlob(await api.downloadConnectBinary(targetKey(selected)), programFilename(selected));
     } catch (err) {
       showError(formatPortalError(err, t));
     }
@@ -81,7 +106,7 @@ export function ConnectAppsSection({
         {t.connectTerminalLabel}
       </Typography>
       <CurlRow
-        command={connectCommand(base, selected)}
+        command={connectCommand(base, selected, Boolean(manifest?.gateway_url))}
         copyLabel={t.agentDownloadCopyCurl}
         testId="connect-curl"
       />
@@ -149,7 +174,7 @@ export function ConnectAppsSection({
               <>
                 {commandBlock}
                 <Typography variant="caption" color="text.secondary">
-                  {t.macGatekeeperHint('gateway-connect')}
+                  {t.macGatekeeperHint(programFilename(selected))}
                 </Typography>
                 {browserBlock}
               </>

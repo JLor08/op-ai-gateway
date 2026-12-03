@@ -578,7 +578,11 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       renderSection(api);
       // darwin is first -> selected: hint under the curl block, curl before the list.
       const generic = await screen.findByTestId('agent-curl-generic');
-      expect(screen.getAllByText(/xattr -d com\.apple\.quarantine server-agent/)).toHaveLength(1);
+      // The hint names the file a browser download is saved as.
+      expect(
+        screen.getAllByText(/xattr -d com\.apple\.quarantine server-agent-darwin-arm64`/),
+      ).toHaveLength(1);
+      expect(screen.getAllByText(/chmod \+x server-agent-darwin-arm64`/)).toHaveLength(1);
       const firstDownload = screen.getAllByRole('button', { name: t.agentDownloadButton })[0]!;
       expect(
         generic.compareDocumentPosition(firstDownload) & Node.DOCUMENT_POSITION_FOLLOWING,

@@ -34,27 +34,32 @@ macOS, Windows und Linux (jeweils `amd64` und `arm64`) sowie die Datei
 `gateway-connect.json`. Das Portal erkennt das Betriebssystem und wählt die
 passende Variante vor.
 
-**Empfohlen: der Terminal-Befehl.** Das Portal zeigt fertige Befehle; der
-Platzhalter `<API-TOKEN>` wird durch den eigenen Token ersetzt (das Portal
-kennt den Klartext des Tokens nicht).
+**Empfohlen: der Terminal-Befehl.** Das Portal zeigt einen fertigen Befehl
+zum Kopieren. Er fragt den eigenen API-Token **verdeckt** ab (`API-Token:`,
+die Eingabe erscheint nicht) und gibt ihn nur über die Standardeingabe an
+`curl` bzw. als PowerShell-Variable weiter: Der Token steht weder im
+Shell-Verlauf noch in der Prozessliste. Das Portal kennt den Klartext des
+Tokens nicht.
 
-macOS / Linux (Beispiel, die Adresse und die Plattform setzt das Portal ein):
+macOS / Linux, bash und zsh (Beispiel, die Adresse und die Plattform setzt
+das Portal ein; ohne konfigurierte Gateway-URL fehlt der Teil für
+`gateway-connect.json`):
 
 ```sh
-curl -fL -H "Authorization: Bearer <API-TOKEN>" https://GATEWAY/api/connect/v1/download/darwin-arm64 -o gateway-connect
-curl -fL -H "Authorization: Bearer <API-TOKEN>" https://GATEWAY/api/connect/v1/download/config -o gateway-connect.json
-chmod +x gateway-connect
-./gateway-connect
+(printf 'API-Token: '; stty -echo; read -r T; stty echo; echo; printf 'Authorization: Bearer %s\n' "$T" | curl -fL -H @- https://GATEWAY/api/connect/v1/download/darwin-arm64 -o gateway-connect && printf 'Authorization: Bearer %s\n' "$T" | curl -fL -H @- https://GATEWAY/api/connect/v1/download/config -o gateway-connect.json && chmod +x gateway-connect) && ./gateway-connect
 ```
+
+Die runden Klammern halten die Variable `T` in einer Subshell; nach dem
+Befehl existiert sie nicht mehr.
 
 Windows (PowerShell):
 
 ```powershell
-$h=@{Authorization='Bearer <API-TOKEN>'}
-iwr -Headers $h https://GATEWAY/api/connect/v1/download/windows-amd64 -OutFile gateway-connect.exe
-iwr -Headers $h https://GATEWAY/api/connect/v1/download/config -OutFile gateway-connect.json
-.\gateway-connect.exe
+$s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; $ProgressPreference='SilentlyContinue'; iwr -UseBasicParsing -Headers $h https://GATEWAY/api/connect/v1/download/windows-amd64 -OutFile gateway-connect.exe; iwr -UseBasicParsing -Headers $h https://GATEWAY/api/connect/v1/download/config -OutFile gateway-connect.json; Remove-Variable s,h; .\gateway-connect.exe
 ```
+
+Über die Browser-Knöpfe gespeichert heißt das Programm ebenfalls
+`gateway-connect` (Windows: `gateway-connect.exe`).
 
 Beide Dateien müssen im **selben Ordner** liegen. Die Adresse in der Datei
 ist die, unter der das Portal erreichbar ist; sie enthält weder Token noch
@@ -67,14 +72,16 @@ heruntergeladene Dateien trägt macOS nicht als „aus dem Internet geladen“ e
 sie starten ohne Rückfrage. Über den Browser heruntergeladene Dateien blockiert
 macOS dagegen. Dann:
 
-- **Systemeinstellungen → Datenschutz & Sicherheit**, nach unten scrollen und
+- nach `chmod +x gateway-connect` und einem ersten Startversuch
+  **Systemeinstellungen → Datenschutz & Sicherheit**, nach unten scrollen und
   bei der Meldung zu `gateway-connect` auf **„Dennoch öffnen“** klicken
   (seit macOS 15 gibt es dafür kein Rechtsklick → Öffnen mehr), oder
-- im Terminal die Markierung entfernen:
+- im Terminal im Download-Ordner die Datei ausführbar machen (der Browser
+  speichert sie ohne Ausführrecht) und die Markierung entfernen:
 
   ```sh
-  xattr -d com.apple.quarantine gateway-connect
   chmod +x gateway-connect
+  xattr -d com.apple.quarantine gateway-connect
   ```
 
 ### Windows: SmartScreen
@@ -226,9 +233,11 @@ Sicherung.
 |---|---|---|
 | Claude Desktop | `~/.claude/backups` (`--backup-dir`) | `desktop-gateway-setup-…`, `desktop-gateway-switch-…` |
 | Claude Code | `backups` neben der `settings.json` (`--backup-dir`) | `cli-gateway-setup-…`, `cli-gateway-switch-…` |
-| Codex | `backups` im Codex-Verzeichnis | `gateway-setup-…` |
+| Codex | `backups` im Codex-Verzeichnis (`setup`, `on`, `off`); bei `update` `backups` neben dem Katalog | `gateway-setup-…`; `update`: `model-catalog-sync-…` |
 
-In jedem Sicherungsordner nennt `state.json` die Originaldateien. Zum
+In jedem Sicherungsordner nennt eine Beschreibungsdatei die Originaldateien:
+`state.json` bei Claude Desktop und Claude Code, `restore-info.json` bei
+Codex. Zum
 Wiederherstellen das Programm beenden und die gesicherten Dateien an ihren
 ursprünglichen Ort zurückkopieren. Schlägt eine Änderung mitten im Schreiben
 fehl, macht das Programm sie selbst rückgängig.

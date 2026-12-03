@@ -230,9 +230,17 @@ logged as a warning and listed as no binaries.
 Gatekeeper rejects a binary that is not Developer-ID-signed and notarised
 (Go's automatic ad-hoc signature does not count). `curl` sets no quarantine
 attribute, so the portal leads with the terminal command on macOS and keeps the
-browser button secondary; the hints name "Dennoch öffnen" in System Settings
-and `xattr -d com.apple.quarantine`. The same ordering and hint apply to the
-server-agent section. Windows SmartScreen needs "Weitere Informationen →
+browser button secondary. The command never contains a token: the POSIX form
+reads it hidden (`stty -echo; read -r`, portable between bash and zsh) inside
+a subshell and hands it to `curl -H @-` through the `printf` builtin, the
+PowerShell form uses `Read-Host -AsSecureString`, so the token stays out of
+the shell history and of every process's argv; without a gateway URL both
+omit the config download. A browser download of the program is saved as
+`gateway-connect` (`gateway-connect.exe`), and the hint names that file with
+`chmod +x` (browsers drop the execute bit), `xattr -d com.apple.quarantine`
+and "Dennoch öffnen" in System Settings. The same ordering and hint apply to
+the server-agent section, which names the file its download is saved as
+(the manifest filename, e.g. `server-agent-darwin-arm64`). Windows SmartScreen needs "Weitere Informationen →
 Trotzdem ausführen". The binaries are not patched at download time (that would
 break the ad-hoc signature and the manifest SHA-256), which is why the URL
 travels in a separate file. See
