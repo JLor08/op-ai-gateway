@@ -18,8 +18,15 @@ import { useLatestFetch } from './shared/useLatestFetch';
 // history and out of every process's argv. POSIX: `stty -echo` + `read -r`
 // work in bash and zsh alike (zsh's `read` has no `-p`); `printf` is a
 // builtin in both and curl reads the header from stdin (`-H @-`). The
-// subshell scopes T, so the interactive shell never holds the token.
-// PowerShell: Read-Host -AsSecureString, header only in $h, removed after.
+// subshell scopes T, so the interactive shell never holds the token, and
+// `&&` runs the program only after every download succeeded.
+// PowerShell: Read-Host -AsSecureString, header only in $h. The script block
+// `& { … }` is the subshell's counterpart: it scopes $s, $h and both
+// preferences, so the session keeps none of them, and its
+// $ErrorActionPreference='Stop' makes a failed iwr (401, 404, network) end the
+// block before .\gateway-connect.exe runs (a `;` alone would run it anyway,
+// possibly an older copy from an earlier download). Works in Windows
+// PowerShell 5.1 and PowerShell 7.
 // Without a gateway URL there is no config to download.
 function connectCommand(base: string, target: { os: string; arch: string }, withConfig: boolean) {
   const key = targetKey(target);
@@ -28,12 +35,12 @@ function connectCommand(base: string, target: { os: string; arch: string }, with
     const iwr = (path: string, out: string) =>
       `iwr -UseBasicParsing -Headers $h ${root}/${path} -OutFile ${out}; `;
     return (
+      "& { $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; " +
       "$s=Read-Host 'API-Token' -AsSecureString; " +
       "$h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; " +
-      "$ProgressPreference='SilentlyContinue'; " +
       iwr(key, 'gateway-connect.exe') +
       (withConfig ? iwr('config', 'gateway-connect.json') : '') +
-      String.raw`Remove-Variable s,h; .\gateway-connect.exe`
+      String.raw`.\gateway-connect.exe }`
     );
   }
   const curl = (path: string, out: string) =>

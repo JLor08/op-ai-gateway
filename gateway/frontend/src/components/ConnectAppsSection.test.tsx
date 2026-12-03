@@ -103,7 +103,7 @@ describe('ConnectAppsSection', () => {
     renderSection(makeApi());
     const ps = await screen.findByTestId('connect-curl');
     expect(ps.textContent).toBe(
-      "$s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; $ProgressPreference='SilentlyContinue'; iwr -UseBasicParsing -Headers $h https://gw.example.test/api/connect/v1/download/windows-amd64 -OutFile gateway-connect.exe; iwr -UseBasicParsing -Headers $h https://gw.example.test/api/connect/v1/download/config -OutFile gateway-connect.json; Remove-Variable s,h; .\\gateway-connect.exe",
+      "& { $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; $s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; iwr -UseBasicParsing -Headers $h https://gw.example.test/api/connect/v1/download/windows-amd64 -OutFile gateway-connect.exe; iwr -UseBasicParsing -Headers $h https://gw.example.test/api/connect/v1/download/config -OutFile gateway-connect.json; .\\gateway-connect.exe }",
     );
     expect(ps.textContent).not.toMatch(/<API-TOKEN>/);
     expect(screen.getByText(/Trotzdem ausführen/)).toBeInTheDocument();
@@ -131,7 +131,7 @@ describe('ConnectAppsSection', () => {
     setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Win32');
     renderSection(noUrl());
     expect((await screen.findByTestId('connect-curl')).textContent).toBe(
-      `$s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; $ProgressPreference='SilentlyContinue'; iwr -UseBasicParsing -Headers $h ${base}/windows-amd64 -OutFile gateway-connect.exe; Remove-Variable s,h; .\\gateway-connect.exe`,
+      `& { $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; $s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; iwr -UseBasicParsing -Headers $h ${base}/windows-amd64 -OutFile gateway-connect.exe; .\\gateway-connect.exe }`,
     );
   });
 

@@ -50,13 +50,21 @@ das Portal ein; ohne konfigurierte Gateway-URL fehlt der Teil für
 ```
 
 Die runden Klammern halten die Variable `T` in einer Subshell; nach dem
-Befehl existiert sie nicht mehr.
+Befehl existiert sie nicht mehr. `&&` startet das Programm nur, wenn alle
+Downloads geklappt haben.
 
 Windows (PowerShell):
 
 ```powershell
-$s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; $ProgressPreference='SilentlyContinue'; iwr -UseBasicParsing -Headers $h https://GATEWAY/api/connect/v1/download/windows-amd64 -OutFile gateway-connect.exe; iwr -UseBasicParsing -Headers $h https://GATEWAY/api/connect/v1/download/config -OutFile gateway-connect.json; Remove-Variable s,h; .\gateway-connect.exe
+& { $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; $s=Read-Host 'API-Token' -AsSecureString; $h=@{Authorization='Bearer '+[Net.NetworkCredential]::new('',$s).Password}; iwr -UseBasicParsing -Headers $h https://GATEWAY/api/connect/v1/download/windows-amd64 -OutFile gateway-connect.exe; iwr -UseBasicParsing -Headers $h https://GATEWAY/api/connect/v1/download/config -OutFile gateway-connect.json; .\gateway-connect.exe }
 ```
+
+Der Befehl läuft in Windows PowerShell 5.1 und PowerShell 7. Schlägt ein
+Download fehl (Token abgelehnt, Adresse falsch, Netzwerk), bricht er mit der
+Fehlermeldung ab und startet das Programm nicht, auch keine ältere Kopie im
+Ordner. Der Block `& { … }` hält Token, Header und die beiden Einstellungen
+(`$ErrorActionPreference`, `$ProgressPreference`) in einem eigenen Bereich;
+die PowerShell-Sitzung behält danach keine davon.
 
 Über die Browser-Knöpfe gespeichert heißt das Programm ebenfalls
 `gateway-connect` (Windows: `gateway-connect.exe`).
