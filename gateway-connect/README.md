@@ -320,8 +320,10 @@ Versionsnummer. `status` zeigt die gefundene Version (`Codex-CLI 0.137.0`).
 **Zu alte Codex-CLI.** Eine ältere CLI lehnt den Gateway-Katalog ab; beobachtet
 wurde das bei einer Homebrew-Codex 0.137, die ihn beim Laden mit einem
 „missing field …“-Fehler zurückweist. Schlägt die
-Katalogprüfung, `debug models` oder `config/batchWrite` fehl, ergänzt das
-Programm die Fehlermeldung um die benutzte Programmdatei und ihre Version,
+Katalogprüfung, `debug models` oder der Aufruf `config/batchWrite` fehl
+(nicht bei einem Zeitlimit und nicht, wenn Codex die Änderung wegen
+verwalteter Vorgaben ablehnt), ergänzt das Programm die Fehlermeldung um die
+benutzte Programmdatei und ihre Version,
 etwa: `Gefundene Codex-CLI: /opt/homebrew/bin/codex (Version 0.137.0). Ältere
 Versionen lehnen den Gateway-Katalog ab; die aktuelle Codex-App installieren
 oder mit --codex eine neuere CLI angeben.` Es ändert dabei nichts. Abhilfe:

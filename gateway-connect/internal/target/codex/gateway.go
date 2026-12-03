@@ -517,8 +517,9 @@ type edit struct {
 }
 
 // writeConfig lets Codex apply the edits to the staged config.toml and
-// returns the configuration it reads afterwards. A failed or refused
-// config/batchWrite is a CLI rejection.
+// returns the configuration it reads afterwards. A config/batchWrite that
+// fails (JSON-RPC or transport error) is a CLI rejection; a non-ok status is
+// Codex refusing the edit (managed settings) and stays unmarked.
 func (s *stage) writeConfig(ctx context.Context, binary, bootstrap string, state *jsonobj.Object, edits []edit) (*jsonobj.Object, error) {
 	list := make([]any, 0, len(edits))
 	for _, e := range edits {
@@ -535,7 +536,8 @@ func (s *stage) writeConfig(ctx context.Context, binary, bootstrap string, state
 	bootstrapOverride := field(result, "status") == "okOverridden" &&
 		field(layerName, "type") == "sessionFlags" && field(overridden, "effectiveValue") == bootstrap
 	if field(result, "status") != "ok" && !bootstrapOverride {
-		return nil, rejected(targetutil.Fail(msgNotAccepted))
+		// Codex answered and refused: managed settings, not an old CLI.
+		return nil, targetutil.Fail(msgNotAccepted)
 	}
 	return s.readConfig(ctx, binary, bootstrap, true)
 }

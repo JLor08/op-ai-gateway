@@ -7,7 +7,9 @@
 // model_catalog_json=<path> debug models` echoes the catalog file (ok) or
 // reports an empty selection (reject-catalog); FAKECODEX_FAIL_CATALOG makes
 // it exit 1 and FAKECODEX_FAIL_BUNDLED makes `debug models --bundled` exit 1,
-// as an old Codex does. `--version` prints "codex-cli $FAKECODEX_VERSION"
+// as an old Codex does; FAKECODEX_SLEEP_CATALOG delays the catalog load and
+// FAKECODEX_WRITE_ERROR makes config/batchWrite answer a JSON-RPC error.
+// `--version` prints "codex-cli $FAKECODEX_VERSION"
 // (nothing when unset). FAKECODEX_PIDFILE receives
 // the pid; FAKECODEX_RECORD, when set, gets one JSON line per invocation
 // (argv, working directory, CODEX_HOME, whether CODEX_HOME holds a
@@ -84,6 +86,9 @@ func loadCatalog(override string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		os.Exit(4)
+	}
+	if d, err := time.ParseDuration(os.Getenv("FAKECODEX_SLEEP_CATALOG")); err == nil {
+		time.Sleep(d)
 	}
 	if os.Getenv("FAKECODEX_FAIL_CATALOG") != "" {
 		os.Exit(1) // like an old Codex that cannot parse the catalog
@@ -222,6 +227,9 @@ func readConfig() (any, any) {
 }
 
 func batchWrite(params map[string]any) (any, any) {
+	if os.Getenv("FAKECODEX_WRITE_ERROR") != "" {
+		return nil, map[string]any{"code": -32600}
+	}
 	path, _ := params["filePath"].(string)
 	current, version, err := loadJSON(path)
 	if err != nil {

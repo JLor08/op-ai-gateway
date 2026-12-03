@@ -19,7 +19,8 @@ const msgCLIHint = "Gefundene Codex-CLI: %s (Version %s). Ältere Versionen lehn
 	"die aktuelle Codex-App installieren oder mit --codex eine neuere CLI angeben."
 
 // cliRejection marks a failure of the Codex CLI itself — catalog validation,
-// `debug models` or config/batchWrite — which is how an outdated CLI fails.
+// `debug models`, or a config/batchWrite that errors (not one Codex answers
+// with a non-ok status) — which is how an outdated CLI fails.
 type cliRejection struct{ err error }
 
 func (e *cliRejection) Error() string { return e.err.Error() }
@@ -36,9 +37,13 @@ func rejected(err error) error {
 
 // withCLIHint appends the found CLI and its version to a CLI rejection; the
 // version is only read then, so a successful run starts no extra process.
+//
+// A timeout or cancellation gets no hint (it says nothing about the CLI's
+// age), and neither does any error once ctx is spent: --version would not
+// run, and "Version unbekannt" would only mislead.
 func withCLIHint(ctx context.Context, err error, binary string) error {
 	var rej *cliRejection
-	if !errors.As(err, &rej) {
+	if !errors.As(err, &rej) || ctx.Err() != nil || timedOut(err) {
 		return err
 	}
 	version := "unbekannt"
@@ -59,6 +64,11 @@ func readVersion(ctx context.Context, binary string) (cliversion.Version, bool) 
 	defer func() { _ = os.RemoveAll(dir) }()
 	env := codexEnv(dir)
 	return cliversion.Read(ctx, binary, env, workDir(env))
+}
+
+// timedOut reports a timeout or cancellation anywhere in err's chain.
+func timedOut(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, errTimeout)
 }
 
 // versionDetail is the Status detail for the CLI's version ("" when unknown).
