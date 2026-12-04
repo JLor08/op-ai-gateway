@@ -153,6 +153,7 @@ var migrations = []migration{
 	{version: 118, name: "runtime_spec_log_files", up: migration118Up},
 	{version: 119, name: "gpu_vendor_keys", rawUp: migration119RawUp},
 	{version: 120, name: "decision_emulation", up: migration120Up},
+	{version: 121, name: "pricing_price_list", up: migration121Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5371,4 +5372,20 @@ func migration120Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration121Up adds the single-row admin price list (the LiteLLM-shaped
+// list an admin loaded from a URL or uploaded; it replaces the embedded price
+// snapshot while present). The id column is pinned to 1 so there is at most
+// one row.
+func migration121Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	_, err := tx.ExecContext(ctx, `create table if not exists pricing_price_list (
+		id integer primary key check (id = 1),
+		source text not null,
+		source_ref text not null,
+		loaded_at `+dl.timestampType()+` not null,
+		model_count integer not null,
+		body text not null
+	)`)
+	return err
 }

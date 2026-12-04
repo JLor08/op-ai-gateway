@@ -11,6 +11,7 @@ import { PageTitle } from './shared/PageTitle';
 import { Panel } from './shared/Panel';
 import { SelectField } from './shared/SelectField';
 import { Field } from './shared/Field';
+import { PriceListPanel } from './PriceListPanel';
 import { useToast } from './shared/ToastProvider';
 import { availableUnits, fromEur, toEur, type CurrencyUnit } from '../currency';
 import type { VendorAccountRoutingMode } from '../api';
@@ -52,7 +53,16 @@ export function SystemSettings({
   onSaved,
 }: Readonly<{
   t: Translation;
-  api: Pick<PortalApi, 'getSystemSettings' | 'testSmtp' | 'updateSystemSettings'>;
+  api: Pick<
+    PortalApi,
+    | 'getSystemSettings'
+    | 'testSmtp'
+    | 'updateSystemSettings'
+    | 'getPriceList'
+    | 'loadPriceList'
+    | 'uploadPriceList'
+    | 'resetPriceList'
+  >;
   onSaved?: () => void;
 }>) {
   const { reloadTheme } = useThemeControls();
@@ -729,6 +739,8 @@ export function SystemSettings({
             />
           </Stack>
         </Panel>
+
+        <PriceListPanel t={t} api={api} />
 
         <Panel titleId="system-model-prices-heading" title={t.settingsModelPricesTitle}>
           <Stack spacing={2}>

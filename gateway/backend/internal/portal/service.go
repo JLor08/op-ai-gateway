@@ -358,6 +358,8 @@ type atomicSystemSettingsStore interface {
 var (
 	_ atomicSystemSettingsStore = (*MemorySystemSettings)(nil)
 	_ atomicSystemSettingsStore = (*store.SQLiteStore)(nil)
+	_ PriceListStore            = (*MemorySystemSettings)(nil)
+	_ PriceListStore            = (*store.SQLiteStore)(nil)
 )
 
 // UIPreferencesStore persists per-user UI preferences as opaque key/JSON-value
@@ -885,6 +887,10 @@ type netbirdState struct {
 type Service struct {
 	// priceTableWarned limits the corrupt-price-overrides warning to one log line.
 	priceTableWarned atomic.Bool
+	// priceLists stores the admin-loaded price list (nil: none can be stored).
+	priceLists PriceListStore
+	// priceCache memoises priceTable, see service_vendor_pricing.go.
+	priceCache priceTableCache
 	// vendorCooldowns is the routing limit-cooldown registry (nil: none shown).
 	vendorCooldowns   *routing.VendorLimitCooldowns
 	users             UserReader
@@ -1078,6 +1084,7 @@ func NewService(deps ServiceDeps) *Service {
 		routes:            deps.Routes,
 		models:            deps.ModelLister,
 		settings:          deps.SystemSettings,
+		priceLists:        priceListStoreOf(deps.SystemSettings),
 		uiPrefs:           deps.UIPrefs,
 		captures:          deps.Captures,
 		chats:             deps.Chats,

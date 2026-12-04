@@ -68,7 +68,11 @@ type Table struct {
 	overrides map[string]Price
 	commit    string
 	fetchedAt string
-	version   string
+	// base identifies the snapshot the table was built from: the source
+	// commit for the embedded snapshot, commit plus load source for an
+	// admin-loaded price list.
+	base    string
+	version string
 }
 
 type snapshotEntry struct {
@@ -109,9 +113,29 @@ func newTable(raw []byte) (*Table, error) {
 			OutputPerTokenAbove200k: e.OutputAbove,
 		}
 	}
-	t.version = t.commit + ":-"
+	t.base = t.commit
+	t.version = t.base + ":-"
 	return t, nil
 }
+
+// FromJSON builds a table from a filtered snapshot (the shape FilterLiteLLM
+// and the embedded snapshot share). source identifies where the list came
+// from (for example "url:<load time>"); it is part of Version(), so two loads
+// never share a version. An empty source behaves like the embedded table.
+func FromJSON(filtered []byte, source string) (*Table, error) {
+	t, err := newTable(filtered)
+	if err != nil {
+		return nil, err
+	}
+	if source != "" {
+		t.base = t.commit + "@" + source
+		t.version = t.base + ":-"
+	}
+	return t, nil
+}
+
+// ModelCount returns the number of models in the table's snapshot.
+func (t *Table) ModelCount() int { return len(t.models) }
 
 var (
 	embeddedOnce  sync.Once
@@ -138,10 +162,10 @@ func (t *Table) WithOverrides(o map[string]Price) *Table {
 		n.overrides[k] = v
 	}
 	if len(n.overrides) == 0 {
-		n.version = t.commit + ":-"
+		n.version = t.base + ":-"
 	} else {
 		sum := sha256.Sum256([]byte(FormatOverrides(n.overrides)))
-		n.version = t.commit + ":" + hex.EncodeToString(sum[:])
+		n.version = t.base + ":" + hex.EncodeToString(sum[:])
 	}
 	return &n
 }

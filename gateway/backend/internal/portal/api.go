@@ -8,6 +8,7 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
@@ -260,6 +261,10 @@ type API interface {
 	SyncApplicationModels(context.Context, auth.Token, string) (SyncResultDTO, error)
 	SyncApplicationModelsForApp(context.Context, routing.AIServer, routing.Application) (SyncResultDTO, error)
 	SystemAdminModeRequirePassword(context.Context) bool
+	PriceListStatus(context.Context, auth.Token) (PriceListStatusDTO, error)
+	LoadPriceListFromURL(context.Context, auth.Token) (PriceListStatusDTO, error)
+	UploadPriceList(context.Context, auth.Token, string, io.Reader) (PriceListStatusDTO, error)
+	ResetPriceList(context.Context, auth.Token) (PriceListStatusDTO, error)
 	SystemSettingsView(context.Context) SystemSettingsDTO
 	TOTPMode(context.Context) string
 	TestNetbird(context.Context, auth.Token, *NetbirdTestOverride) error

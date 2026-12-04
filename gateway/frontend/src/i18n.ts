@@ -3264,6 +3264,21 @@ const de = {
     'Jede Zeile braucht einen eindeutigen Modellnamen sowie Eingabe- und Ausgabepreis (nicht negativ).',
   settingsPriceListSnapshot: (commit: string, date: string) =>
     `Preisliste: LiteLLM ${commit}, ${date}`,
+  settingsPriceListTitle: 'Preisliste',
+  settingsPriceListIntro:
+    'Die Preisliste für Vendor-Modelle. Ohne eigene Liste gilt der eingebaute LiteLLM-Stand; eine geladene Liste ersetzt ihn, eigene Modellpreise darunter gelten weiterhin vorrangig.',
+  settingsPriceListSourceBuiltin: (ref: string, date: string) =>
+    `Eingebaut: LiteLLM ${ref}, Stand ${date}`,
+  settingsPriceListSourceUrl: (ref: string, date: string) => `Geladen von ${ref} am ${date}`,
+  settingsPriceListSourceUpload: (ref: string, date: string) =>
+    `Hochgeladen${ref ? `: ${ref}` : ''} am ${date}`,
+  settingsPriceListModelCount: (count: number) => `${count} Modelle`,
+  settingsPriceListSourceUrlLabel: 'Quell-URL',
+  settingsPriceListSourceUrlHelp:
+    'Wird nur auf Klick abgerufen, nie automatisch. Leer = LiteLLM (GitHub).',
+  settingsPriceListLoad: 'Jetzt laden',
+  settingsPriceListUpload: 'Datei hochladen',
+  settingsPriceListReset: 'Auf eingebaute zurücksetzen',
   systemCurrencyFactor: 'USD pro EUR',
   systemCurrencyFactorHelp:
     'Umrechnungsfaktor: wie viele USD ist 1 EUR (0 = USD-Optionen ausblenden).',
@@ -7520,6 +7535,21 @@ const en: PortalMessages = {
     'Each row needs a unique model name plus a non-negative input and output price.',
   settingsPriceListSnapshot: (commit: string, date: string) =>
     `Price list: LiteLLM ${commit}, ${date}`,
+  settingsPriceListTitle: 'Price list',
+  settingsPriceListIntro:
+    'The price list for vendor models. Without a list of your own the built-in LiteLLM snapshot applies; a loaded list replaces it, and your own model prices below still take precedence.',
+  settingsPriceListSourceBuiltin: (ref: string, date: string) =>
+    `Built-in: LiteLLM ${ref}, as of ${date}`,
+  settingsPriceListSourceUrl: (ref: string, date: string) => `Loaded from ${ref} on ${date}`,
+  settingsPriceListSourceUpload: (ref: string, date: string) =>
+    `Uploaded${ref ? `: ${ref}` : ''} on ${date}`,
+  settingsPriceListModelCount: (count: number) => `${count} models`,
+  settingsPriceListSourceUrlLabel: 'Source URL',
+  settingsPriceListSourceUrlHelp:
+    'Fetched only when you click, never automatically. Empty = LiteLLM (GitHub).',
+  settingsPriceListLoad: 'Load now',
+  settingsPriceListUpload: 'Upload file',
+  settingsPriceListReset: 'Reset to built-in',
   systemCurrencyFactor: 'USD per EUR',
   systemCurrencyFactorHelp: 'Conversion factor: how many USD per 1 EUR (0 = hide USD options).',
   smtpTitle: 'Email / SMTP',

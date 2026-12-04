@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
@@ -24,6 +25,10 @@ type settingsPortal interface {
 	SystemSettingsView(context.Context) portal.SystemSettingsDTO
 	CertMeshRequireTLSChecked(context.Context) bool
 	UpdateSystemSettings(context.Context, auth.Token, portal.UpdateSystemSettingsRequest) (portal.SystemSettingsDTO, error)
+	PriceListStatus(context.Context, auth.Token) (portal.PriceListStatusDTO, error)
+	LoadPriceListFromURL(context.Context, auth.Token) (portal.PriceListStatusDTO, error)
+	UploadPriceList(context.Context, auth.Token, string, io.Reader) (portal.PriceListStatusDTO, error)
+	ResetPriceList(context.Context, auth.Token) (portal.PriceListStatusDTO, error)
 }
 
 // settingsPortal returns s.Portal narrowed to the system-settings group's
@@ -148,6 +153,10 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			if errors.Is(err, portal.ErrPriceOverridesInvalid) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.price_overrides_invalid", "model price list is invalid: each model needs non-negative input and output prices", ""))
+				return
+			}
+			if errors.Is(err, portal.ErrPricingSourceURLInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("system.pricing_source_url_invalid", "price list URL must be an absolute http or https URL", ""))
 				return
 			}
 			if errors.Is(err, portal.ErrEnergyDefaultInvalid) {

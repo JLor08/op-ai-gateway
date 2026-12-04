@@ -106,7 +106,10 @@ export async function request<T>(
   if (isMutating) {
     headers['X-OP-CSRF'] = '1';
   }
-  if (options.body !== undefined) {
+  if (options.body instanceof FormData) {
+    // The browser sets the multipart Content-Type (with its boundary) itself.
+    init.body = options.body;
+  } else if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(options.body);
   }

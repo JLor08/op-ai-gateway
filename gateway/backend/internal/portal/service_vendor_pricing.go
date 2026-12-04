@@ -5,29 +5,176 @@ package portal
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/url"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/pricing"
+	"op-ai-gateway/internal/store"
+	"path"
+	"strings"
+	"sync"
+	"time"
 )
 
-// priceTable is the embedded LiteLLM price table with the admin overrides
-// from the vendor_model_price_overrides system setting applied. A settings
-// read or parse failure falls back to the embedded table (logged once), so
-// pricing never blocks a read.
-func (s *Service) priceTable(ctx context.Context) *pricing.Table {
-	base := pricing.Embedded()
-	if s.settings == nil {
-		return base
+const (
+	// defaultPricingSourceURL is where "Load now" fetches the LiteLLM price
+	// list from when the admin has stored no other URL.
+	defaultPricingSourceURL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+
+	priceListMaxBytes     = 20 << 20
+	priceListFetchTimeout = 30 * time.Second
+	priceListMaxRedirects = 10
+	priceListMaxRefLen    = 255
+
+	priceListSourceBuiltin = "builtin"
+	priceListSourceURL     = "url"
+	priceListSourceUpload  = "upload"
+)
+
+var (
+	// ErrPricingSourceURLInvalid rejects a pricing_source_url that is not an
+	// absolute http(s) URL.
+	ErrPricingSourceURLInvalid = errors.New("system.pricing_source_url_invalid")
+	// ErrPriceListInvalid: the loaded document has no usable models.
+	ErrPriceListInvalid = errors.New("price_list.invalid")
+	// ErrPriceListTooLarge: the document exceeds priceListMaxBytes.
+	ErrPriceListTooLarge = errors.New("price_list.too_large")
+	// ErrPriceListFetchFailed: the URL could not be fetched.
+	ErrPriceListFetchFailed = errors.New("price_list.fetch_failed")
+	// ErrPriceListUnavailable: this deployment cannot store a price list.
+	ErrPriceListUnavailable = errors.New("price_list.unavailable")
+)
+
+// PriceListStore persists the single admin-loaded price list. The system
+// settings stores (SQL and memory) implement it; Service finds it as an
+// optional capability of SystemSettingsStore.
+type PriceListStore interface {
+	ActivePriceList(ctx context.Context) (store.PriceList, bool, error)
+	SetActivePriceList(ctx context.Context, pl store.PriceList) error
+	ClearActivePriceList(ctx context.Context) error
+}
+
+func priceListStoreOf(s SystemSettingsStore) PriceListStore {
+	pl, _ := s.(PriceListStore)
+	return pl
+}
+
+// PriceListStatusDTO describes the active price list.
+type PriceListStatusDTO struct {
+	Source     string `json:"source"`     // "builtin" | "url" | "upload"
+	SourceRef  string `json:"source_ref"` // URL, file name, or the snapshot commit for builtin
+	LoadedAt   string `json:"loaded_at"`  // RFC 3339; snapshot fetched_at for builtin
+	ModelCount int    `json:"model_count"`
+	SourceURL  string `json:"source_url"` // the stored pricing_source_url (default applied)
+}
+
+// priceTableCache memoises the built table under the inputs that determine
+// it, so the parse and build run again only when they change.
+type priceTableCache struct {
+	mu    sync.Mutex
+	key   string
+	table *pricing.Table
+}
+
+// priceListHTTPClient fetches price lists: a dedicated client (not the vendor
+// clients) that refuses redirects to anything but http(s).
+func priceListHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: priceListFetchTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("redirect to %q refused", req.URL.Scheme)
+			}
+			if len(via) >= priceListMaxRedirects {
+				return errors.New("too many redirects")
+			}
+			return nil
+		},
 	}
-	values, err := s.settings.SystemSettings(ctx)
+}
+
+func validatePricingSourceURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("price list URL must be an absolute http or https URL")
+	}
+	return nil
+}
+
+// activePriceList reads the stored admin price list; a read failure counts as
+// "none" (logged once) so pricing never blocks a read.
+func (s *Service) activePriceList(ctx context.Context) (store.PriceList, bool) {
+	if s.priceLists == nil {
+		return store.PriceList{}, false
+	}
+	pl, ok, err := s.priceLists.ActivePriceList(ctx)
 	if err != nil {
 		s.warnPriceTable(err)
+		return store.PriceList{}, false
+	}
+	return pl, ok
+}
+
+// priceTable is the price table in force: the admin-loaded list (else the
+// embedded LiteLLM snapshot) with the admin overrides from the
+// vendor_model_price_overrides system setting applied. A read or parse
+// failure falls back to the embedded table or to no overrides (logged once),
+// so pricing never blocks a read. The built table is memoised on (overrides,
+// active list identity); only the two cheap reads happen per call.
+func (s *Service) priceTable(ctx context.Context) *pricing.Table {
+	var rawOverrides string
+	if s.settings != nil {
+		if values, err := s.settings.SystemSettings(ctx); err != nil {
+			s.warnPriceTable(err)
+		} else {
+			rawOverrides = values[vendorModelPriceOverridesKey]
+		}
+	}
+	list, hasList := s.activePriceList(ctx)
+	key := rawOverrides
+	if hasList {
+		key += "\x00" + priceListSource(list)
+	}
+
+	s.priceCache.mu.Lock()
+	defer s.priceCache.mu.Unlock()
+	if s.priceCache.table != nil && s.priceCache.key == key {
+		return s.priceCache.table
+	}
+	table := s.buildPriceTable(rawOverrides, list, hasList)
+	s.priceCache.key, s.priceCache.table = key, table
+	return table
+}
+
+// priceListSource identifies one load of a list (source plus load time).
+func priceListSource(pl store.PriceList) string {
+	return pl.Source + ":" + pl.LoadedAt.UTC().Format(time.RFC3339Nano)
+}
+
+func (s *Service) buildPriceTable(rawOverrides string, list store.PriceList, hasList bool) *pricing.Table {
+	base := pricing.Embedded()
+	if hasList {
+		t, err := pricing.FromJSON([]byte(list.Body), priceListSource(list))
+		if err != nil {
+			s.warnPriceTable(err)
+		} else {
+			base = t
+		}
+	}
+	if rawOverrides == "" {
 		return base
 	}
-	raw := values[vendorModelPriceOverridesKey]
-	if raw == "" {
-		return base
-	}
-	overrides, err := pricing.ParseOverrides(raw)
+	overrides, err := pricing.ParseOverrides(rawOverrides)
 	if err != nil {
 		s.warnPriceTable(err)
 		return base
@@ -37,6 +184,150 @@ func (s *Service) priceTable(ctx context.Context) *pricing.Table {
 
 func (s *Service) warnPriceTable(err error) {
 	if s.priceTableWarned.CompareAndSwap(false, true) {
-		slog.Warn("vendor price overrides unavailable; using the embedded price table", "err", err)
+		slog.Warn("vendor price data unavailable; falling back to the embedded price table or no overrides", "err", err)
 	}
+}
+
+// pricingSourceURL is the stored source URL with the default applied.
+func (s *Service) pricingSourceURL(ctx context.Context) string {
+	if s.settings != nil {
+		if values, err := s.settings.SystemSettings(ctx); err == nil {
+			if v := strings.TrimSpace(values[pricingSourceURLKey]); v != "" {
+				return v
+			}
+		}
+	}
+	return defaultPricingSourceURL
+}
+
+func (s *Service) priceListStatus(ctx context.Context) PriceListStatusDTO {
+	dto := PriceListStatusDTO{SourceURL: s.pricingSourceURL(ctx)}
+	if pl, ok := s.activePriceList(ctx); ok {
+		dto.Source, dto.SourceRef = pl.Source, pl.SourceRef
+		dto.LoadedAt, dto.ModelCount = pl.LoadedAt.UTC().Format(time.RFC3339), pl.ModelCount
+		return dto
+	}
+	emb := pricing.Embedded()
+	dto.Source = priceListSourceBuiltin
+	dto.SourceRef, dto.LoadedAt = emb.SnapshotInfo()
+	dto.ModelCount = emb.ModelCount()
+	return dto
+}
+
+// PriceListStatus reports the active price list. Admin only.
+func (s *Service) PriceListStatus(ctx context.Context, principal auth.Token) (PriceListStatusDTO, error) {
+	if !isSystem(principal) {
+		return PriceListStatusDTO{}, ErrPrincipalForbidden
+	}
+	return s.priceListStatus(ctx), nil
+}
+
+// LoadPriceListFromURL fetches the list from the stored pricing_source_url
+// (default: LiteLLM main) and makes it the active list. It runs only when an
+// admin asks; a failure leaves the stored list untouched.
+func (s *Service) LoadPriceListFromURL(ctx context.Context, principal auth.Token) (PriceListStatusDTO, error) {
+	if !isSystem(principal) {
+		return PriceListStatusDTO{}, ErrPrincipalForbidden
+	}
+	if s.priceLists == nil {
+		return PriceListStatusDTO{}, ErrPriceListUnavailable
+	}
+	src := s.pricingSourceURL(ctx)
+	if err := validatePricingSourceURL(src); err != nil {
+		return PriceListStatusDTO{}, fmt.Errorf("%w: %v", ErrPricingSourceURLInvalid, err)
+	}
+	raw, err := fetchPriceList(ctx, src)
+	if err != nil {
+		return PriceListStatusDTO{}, err
+	}
+	return s.storePriceList(ctx, priceListSourceURL, src, raw)
+}
+
+// UploadPriceList makes the uploaded LiteLLM-format file the active list.
+func (s *Service) UploadPriceList(ctx context.Context, principal auth.Token, filename string, body io.Reader) (PriceListStatusDTO, error) {
+	if !isSystem(principal) {
+		return PriceListStatusDTO{}, ErrPrincipalForbidden
+	}
+	if s.priceLists == nil {
+		return PriceListStatusDTO{}, ErrPriceListUnavailable
+	}
+	raw, err := readPriceListBody(body)
+	if err != nil {
+		return PriceListStatusDTO{}, err
+	}
+	ref := path.Base(strings.ReplaceAll(strings.TrimSpace(filename), `\`, "/"))
+	if ref == "." || ref == "/" {
+		ref = ""
+	}
+	if len(ref) > priceListMaxRefLen {
+		ref = ref[:priceListMaxRefLen]
+	}
+	return s.storePriceList(ctx, priceListSourceUpload, ref, raw)
+}
+
+// ResetPriceList removes the admin list so the embedded snapshot applies.
+func (s *Service) ResetPriceList(ctx context.Context, principal auth.Token) (PriceListStatusDTO, error) {
+	if !isSystem(principal) {
+		return PriceListStatusDTO{}, ErrPrincipalForbidden
+	}
+	if s.priceLists != nil {
+		if err := s.priceLists.ClearActivePriceList(ctx); err != nil {
+			return PriceListStatusDTO{}, err
+		}
+	}
+	return s.priceListStatus(ctx), nil
+}
+
+func (s *Service) storePriceList(ctx context.Context, source, ref string, raw []byte) (PriceListStatusDTO, error) {
+	filtered, count, err := pricing.FilterLiteLLM(raw)
+	if err != nil {
+		return PriceListStatusDTO{}, fmt.Errorf("%w: %v", ErrPriceListInvalid, err)
+	}
+	pl := store.PriceList{
+		Source: source, SourceRef: ref, LoadedAt: s.clock().UTC(),
+		ModelCount: count, Body: string(filtered),
+	}
+	if _, err := pricing.FromJSON(filtered, priceListSource(pl)); err != nil {
+		return PriceListStatusDTO{}, fmt.Errorf("%w: %v", ErrPriceListInvalid, err)
+	}
+	if err := s.priceLists.SetActivePriceList(ctx, pl); err != nil {
+		return PriceListStatusDTO{}, err
+	}
+	return s.priceListStatus(ctx), nil
+}
+
+// readPriceListBody reads at most priceListMaxBytes; one more byte is an error.
+func readPriceListBody(r io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, priceListMaxBytes+1))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return nil, ErrPriceListTooLarge
+		}
+		return nil, fmt.Errorf("%w: read failed: %v", ErrPriceListInvalid, err)
+	}
+	if len(raw) > priceListMaxBytes {
+		return nil, ErrPriceListTooLarge
+	}
+	return raw, nil
+}
+
+func fetchPriceList(ctx context.Context, src string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPriceListFetchFailed, err)
+	}
+	resp, err := priceListHTTPClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPriceListFetchFailed, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("%w: HTTP %d", ErrPriceListFetchFailed, resp.StatusCode)
+	}
+	raw, err := readPriceListBody(resp.Body)
+	if errors.Is(err, ErrPriceListInvalid) {
+		return nil, fmt.Errorf("%w: %v", ErrPriceListFetchFailed, err)
+	}
+	return raw, err
 }
