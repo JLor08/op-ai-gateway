@@ -274,8 +274,9 @@ func TestServiceUsageAccountNameNoLookupWithoutVendorRows(t *testing.T) {
 }
 
 // TestServiceUsageAccountNameLooksUpEachDistinctIDOnce: many rows sharing one
-// account id cost ONE lookup (no N+1), and a second distinct id costs exactly
-// one more.
+// account id cost ONE lookup per read-time pass (no N+1) -- the name pass and
+// the vendor-cost pass each resolve every distinct id once -- and a second
+// distinct id costs exactly one more per pass.
 func TestServiceUsageAccountNameLooksUpEachDistinctIDOnce(t *testing.T) {
 	f := newAccountNameFixture(t)
 	ctx := context.Background()
@@ -316,13 +317,13 @@ func TestServiceUsageAccountNameLooksUpEachDistinctIDOnce(t *testing.T) {
 			}
 		}
 	}
-	if c := f.routes.calls["vacc_1"]; c != 1 {
-		t.Fatalf("VendorAccountByID(vacc_1) called %d times for 5 rows, want 1", c)
+	if c := f.routes.calls["vacc_1"]; c != 2 {
+		t.Fatalf("VendorAccountByID(vacc_1) called %d times for 5 rows, want 2 (name pass + cost pass)", c)
 	}
-	if c := f.routes.calls["vacc_2"]; c != 1 {
-		t.Fatalf("VendorAccountByID(vacc_2) called %d times, want 1", c)
+	if c := f.routes.calls["vacc_2"]; c != 2 {
+		t.Fatalf("VendorAccountByID(vacc_2) called %d times, want 2 (name pass + cost pass)", c)
 	}
-	if n := f.routes.total(); n != 2 {
-		t.Fatalf("total VendorAccountByID calls = %d, want 2", n)
+	if n := f.routes.total(); n != 4 {
+		t.Fatalf("total VendorAccountByID calls = %d, want 4", n)
 	}
 }

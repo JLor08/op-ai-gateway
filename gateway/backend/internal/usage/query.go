@@ -189,6 +189,17 @@ type Row struct {
 	// cluster request -- the head first, then its members -- resolved at read
 	// time by the portal layer; nil (absent on the wire) for every other row.
 	EnergyParts []RowEnergyPart `json:"energy_parts,omitempty"`
+	// APIEquivUSD is what the row's tokens cost at the vendor's list price
+	// (nil when the model is unpriced or the row is not a token-metered vendor
+	// row); VendorCost/VendorCostUnit/VendorCostMethod carry the money actually
+	// attributed to the vendor request. All four are display-only, resolved at
+	// read time by the portal layer and never selected or stored; CostEUR keeps
+	// meaning energy cost only. VendorCostUnit is "EUR" or "USD"; the method is
+	// api_price|learned|fallback_learned|manual|none.
+	APIEquivUSD      *float64 `json:"api_equiv_usd,omitempty"`
+	VendorCost       *float64 `json:"vendor_cost,omitempty"`
+	VendorCostUnit   string   `json:"vendor_cost_unit,omitempty"`
+	VendorCostMethod string   `json:"vendor_cost_method,omitempty"`
 }
 
 // RowEnergyPart is one host's energy part of a cluster request as the
