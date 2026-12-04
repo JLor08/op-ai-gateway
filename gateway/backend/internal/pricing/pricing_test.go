@@ -14,6 +14,9 @@ const testSnapshot = `{
     "claude-sonnet-4-5": {"litellm_provider": "anthropic", "input_cost_per_token": 3e-6, "output_cost_per_token": 15e-6},
     "anthropic/claude-haiku-9": {"litellm_provider": "anthropic", "input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6},
     "claude-opus-4-1": {"litellm_provider": "anthropic", "input_cost_per_token": 15e-6, "output_cost_per_token": 75e-6},
+    "zero-model": {"litellm_provider": "gemini", "input_cost_per_token": 0, "output_cost_per_token": 0},
+    "gemini/zero-model": {"litellm_provider": "gemini", "input_cost_per_token": 0, "output_cost_per_token": 0},
+    "free-in": {"litellm_provider": "gemini", "input_cost_per_token": 0, "output_cost_per_token": 4e-6},
     "gpt-4.1": {"litellm_provider": "openai", "input_cost_per_token": 2e-6, "output_cost_per_token": 8e-6, "cache_read_input_token_cost": 5e-7},
     "openrouter/anthropic/claude-sonnet-4-5": {"litellm_provider": "openrouter", "input_cost_per_token": 3.3e-6, "output_cost_per_token": 16e-6}
   }
@@ -160,5 +163,35 @@ func TestEmbeddedHasCoreModels(t *testing.T) {
 		if !ok || p.InputPerToken <= 0 || p.OutputPerToken <= 0 {
 			t.Errorf("%s/%s missing or zero: %+v", c[0], c[1], p)
 		}
+	}
+}
+
+func TestLookupSkipsZeroPricedSnapshotEntry(t *testing.T) {
+	tb := testTable(t)
+	if _, ok := tb.Lookup("google", "zero-model", ""); ok {
+		t.Fatal("both-zero snapshot entry must be unpriced")
+	}
+	p, ok := tb.Lookup("google", "free-in", "")
+	if !ok {
+		t.Fatal("entry with zero input but non-zero output must be priced")
+	}
+	approx(t, p.OutputPerToken, 4e-6)
+}
+
+func TestParseOverridesRequiresInputAndOutput(t *testing.T) {
+	for _, raw := range []string{`{"m": {}}`, `{"m": {"input": 1}}`, `{"m": {"output": 1}}`} {
+		if _, err := ParseOverrides(raw); err == nil {
+			t.Errorf("ParseOverrides(%q) = nil error", raw)
+		}
+	}
+}
+
+func TestOverrideZeroIsPriced(t *testing.T) {
+	o, err := ParseOverrides(`{"zero-model": {"input": 0, "output": 0}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := testTable(t).WithOverrides(o).Lookup("google", "zero-model", ""); !ok {
+		t.Fatal("explicit zero override must count as priced")
 	}
 }

@@ -172,6 +172,14 @@ type overrideEntry struct {
 	CacheWrite float64 `json:"cache_write,omitempty"`
 }
 
+// overrideRaw is the wire form; input and output are required.
+type overrideRaw struct {
+	Input      *float64 `json:"input"`
+	Output     *float64 `json:"output"`
+	CacheRead  float64  `json:"cache_read"`
+	CacheWrite float64  `json:"cache_write"`
+}
+
 const perMillion = 1e6
 
 // ParseOverrides parses the admin price list: a JSON object mapping a model
@@ -181,7 +189,7 @@ func ParseOverrides(raw string) (map[string]Price, error) {
 	if strings.TrimSpace(raw) == "" {
 		return out, nil
 	}
-	var in map[string]overrideEntry
+	var in map[string]overrideRaw
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&in); err != nil {
@@ -191,14 +199,17 @@ func ParseOverrides(raw string) (map[string]Price, error) {
 		if strings.TrimSpace(model) == "" {
 			return nil, fmt.Errorf("pricing: price list has an empty model name")
 		}
-		for _, v := range []float64{e.Input, e.Output, e.CacheRead, e.CacheWrite} {
+		if e.Input == nil || e.Output == nil {
+			return nil, fmt.Errorf("pricing: model %q needs both input and output prices", model)
+		}
+		for _, v := range []float64{*e.Input, *e.Output, e.CacheRead, e.CacheWrite} {
 			if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 				return nil, fmt.Errorf("pricing: model %q has an invalid price", model)
 			}
 		}
 		out[model] = Price{
-			InputPerToken:      e.Input / perMillion,
-			OutputPerToken:     e.Output / perMillion,
+			InputPerToken:      *e.Input / perMillion,
+			OutputPerToken:     *e.Output / perMillion,
 			CacheReadPerToken:  e.CacheRead / perMillion,
 			CacheWritePerToken: e.CacheWrite / perMillion,
 		}

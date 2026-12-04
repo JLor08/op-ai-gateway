@@ -46,7 +46,8 @@ func (t *Table) Lookup(vendor, model, accountPrefix string) (Price, bool) {
 		}
 	}
 	for _, c := range candidates {
-		if p, ok := t.models[c]; ok {
+		// A snapshot entry priced at zero both ways carries no real price.
+		if p, ok := t.models[c]; ok && (p.InputPerToken != 0 || p.OutputPerToken != 0) {
 			return p, true
 		}
 	}
