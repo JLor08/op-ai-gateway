@@ -54,8 +54,8 @@ The per-request subscription share is an **estimate**, and is labelled as one.
 - Breaking on-prem operation: no mandatory network fetch for prices.
 - Changing the meaning of the existing `cost_eur` (energy cost) or the documented
   invariant that `CostBudget` matches the displayed energy cost.
-- Calling the vendor more often than today: calibration uses only data the
-  gateway already receives (response headers, the existing human-triggered pull).
+- Polling the vendor on an idle timer: the only new vendor call is the
+  **traffic-coupled** usage pull of §5.8 (user decision), never a background loop.
 
 ## 3. Constraints
 
@@ -228,18 +228,26 @@ never reports a long window uses `manual_factor` or shows API-equivalent only.
 
 ### 5.6 Credit plans (Phase 2)
 
-When the account's snapshot has spend control (`spend_limit` known, unit credits),
-the credit side is **deliberately simple**, because the credit figure only moves
-through the human-triggered active pull (vendor doc §5.2) and pull intervals can
-be days long — too coarse to separate outside use from gateway traffic:
+When the account's snapshot has spend control (`spend_limit` known, unit credits)
+the credit figure is the billing quantity. With the traffic-coupled pull of §5.8
+the gateway gets a credit reading about every 10 minutes while the account is in
+use, so credit plans are learned like the window method:
+
+- Every successful pull (automatic, on-view, manual, models refresh) appends a
+  **credit reading** (`at`, `spend_used`, `spend_limit`, `spend_reset_at`) to a new
+  table, kept 90 days.
+- Factor unit: **credits per USD of API-equivalent**, per credit period (keyed by
+  `spend_reset_at`). Segments are consecutive readings ≤ `G_credit` (default
+  20 min) apart; segment USD = API-equivalent of the account's rows created in
+  (t₁, t₂]. Same ratio-of-sums, outlier rule (R = 3) and fallback chain
+  (previous period → `manual_factor` → none); established at Σ USD ≥ $5 and
+  Σ Δ ≥ 3 credits.
+- Per-request cost = `api_equiv_usd × k_credit × monthly_price / spend_limit`.
 - **Account total (exact):** `spend_used / spend_limit × monthly_price` for the
-  current credit period (`spend_reset_at`), shown in the costs panel as "credits
-  used this period ≈ X". Assumes the credit period equals the billing month
-  (designer's call; the panel names the period dates it used).
-- **Per request:** if the account also reports a long window, the window method
-  (§5.5) prices the rows; otherwise the `manual_factor`; otherwise
-  API-equivalent only. No pull-interval learning in v1 (no new storage for past
-  pulls).
+  current period, shown in the costs panel, with the period dates. Assumes the
+  credit period equals the billing month (designer's call).
+- A credit plan that also reports a long window uses the credit method (credits
+  are what it is billed in).
 
 ### 5.7 Where it shows (Phase 1 + 2)
 
@@ -293,6 +301,31 @@ column.
   account-wide figures, same audience as the panel).
 - i18n de/en for every new string; the "≈"/estimate wording must be present in
   both.
+
+### 5.8 Traffic-coupled usage pull (Phase 2, user decision)
+
+Today the active usage pull (vendor doc §5.2, §5.5) runs only when someone opens
+or refreshes the account view; a background refresher was deliberately not built
+because the endpoint is reverse-engineered and ToS-restricted. Cost needs fresh
+credit figures, so the pull becomes **coupled to the account's own traffic**:
+
+- After a request served by an account with an active pull (OpenAI or Anthropic
+  subscription, OpenRouter or Kilo key) **and** the account's switch "Fetch usage
+  automatically" on, the gateway starts **one background pull** if the last
+  active pull (the existing in-memory per-account time of §5.5) is older than
+  **10 minutes**. Single-flight per account; best-effort; never delays or faults
+  the request; Debug log only.
+- No traffic → no pull. No timer, no loop.
+- The pull is the existing `RefreshVendorAccountUsage` path minus the principal
+  gate (it runs as the system on behalf of the request that just used the
+  account; token renewal follows the same rules the serving path already uses).
+- **The switch:** a per-account flag (`vendor_accounts.auto_usage_refresh`,
+  default off for every existing account). Saving the **first** subscription
+  price turns it on (the form says so); the owner or a co-manager (operate gate)
+  can turn it off. Shown with the price form.
+- Docs: the "background refresher is deliberately not built" passage in the
+  vendor doc §5.4/§5.5 is rewritten to describe this opt-in, traffic-coupled pull
+  and its reasoning (no idle polling, frequency bounded by the TTL).
 
 ## 6. API surface (outline; exact shapes are the builder's)
 
@@ -348,8 +381,9 @@ call with the user).
   priced with the default window's factor.
 - Header reading assumed to reflect the request start until verified live.
 - Constants G = 10 min, R = 3, U_min = $5 / 3 points.
-- Credit plans: exact account total per credit period; per request via the window
-  method or the manual factor; no pull-interval learning in v1.
+- Credit plans: credit readings from every pull (90 days kept), learned per
+  credit period with G_credit = 20 min; exact account total per period.
+- Auto pull: 10-minute minimum spacing, switch on with the first price.
 - Price history table; price read/written under the operate gate, visible only
   to those who pass it; € / $ selector, default €.
 - Embedded filtered LiteLLM snapshot + admin overrides; no online refresh in v1.
