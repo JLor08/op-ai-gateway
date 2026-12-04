@@ -2,7 +2,7 @@
 # Copyright (C) 2026 OnPrem AI Gateway contributors
 
 .PHONY: test test-go test-ui test-e2e dev run-gateway fmt lint lint-go lint-docs lint-fix \
-	lint-install hooks \
+	lint-install hooks update-model-prices \
 	sonar-up sonar-coverage sonar-scan sonar-gate sonar-findings sonar-branch-findings sonar-down
 
 test: test-go test-ui
@@ -18,6 +18,10 @@ fmt:
 	cd gateway/backend && golangci-lint fmt
 	cd server-agent && golangci-lint fmt
 	cd gateway-connect && golangci-lint fmt
+
+# Refresh the embedded LiteLLM vendor price snapshot (pinned commit, see script).
+update-model-prices:
+	./scripts/update-model-prices.sh
 
 # Everything lintable: all Go modules, then the documentation corpus.
 lint: lint-go lint-docs
