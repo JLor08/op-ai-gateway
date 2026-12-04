@@ -3248,6 +3248,22 @@ const de = {
   settingsEnergyPricePerKwh: 'Standard-Strompreis (pro kWh)',
   settingsEnergyPue: 'Standard-PUE',
   settingsEnergyWhPerToken: 'Standard Wh/Token',
+  errorSystemPriceOverridesInvalid:
+    'Ungültige Modellpreisliste: Jedes Modell braucht nicht-negative Eingabe- und Ausgabepreise',
+  settingsModelPricesTitle: 'Modellpreise (USD pro 1 Mio. Token)',
+  settingsModelPricesHelp:
+    'Überschreibt die mitgelieferte Preisliste für einzelne Modelle. Eingabe und Ausgabe sind Pflicht, Cache-Preise optional.',
+  settingsModelPricesModel: 'Modell',
+  settingsModelPricesInput: 'Eingabe',
+  settingsModelPricesOutput: 'Ausgabe',
+  settingsModelPricesCacheRead: 'Cache lesen',
+  settingsModelPricesCacheWrite: 'Cache schreiben',
+  settingsModelPricesAdd: 'Zeile hinzufügen',
+  settingsModelPricesRemove: 'Zeile entfernen',
+  settingsModelPricesInvalid:
+    'Jede Zeile braucht einen eindeutigen Modellnamen sowie Eingabe- und Ausgabepreis (nicht negativ).',
+  settingsPriceListSnapshot: (commit: string, date: string) =>
+    `Preisliste: LiteLLM ${commit}, ${date}`,
   systemCurrencyFactor: 'USD pro EUR',
   systemCurrencyFactorHelp:
     'Umrechnungsfaktor: wie viele USD ist 1 EUR (0 = USD-Optionen ausblenden).',
@@ -7488,6 +7504,22 @@ const en: PortalMessages = {
   settingsEnergyPricePerKwh: 'Default price (per kWh)',
   settingsEnergyPue: 'Default PUE',
   settingsEnergyWhPerToken: 'Default Wh/token',
+  errorSystemPriceOverridesInvalid:
+    'Invalid model price list: each model needs non-negative input and output prices',
+  settingsModelPricesTitle: 'Model prices (USD per 1M tokens)',
+  settingsModelPricesHelp:
+    'Overrides the bundled price list for individual models. Input and output are required, cache prices optional.',
+  settingsModelPricesModel: 'Model',
+  settingsModelPricesInput: 'Input',
+  settingsModelPricesOutput: 'Output',
+  settingsModelPricesCacheRead: 'Cache read',
+  settingsModelPricesCacheWrite: 'Cache write',
+  settingsModelPricesAdd: 'Add row',
+  settingsModelPricesRemove: 'Remove row',
+  settingsModelPricesInvalid:
+    'Each row needs a unique model name plus a non-negative input and output price.',
+  settingsPriceListSnapshot: (commit: string, date: string) =>
+    `Price list: LiteLLM ${commit}, ${date}`,
   systemCurrencyFactor: 'USD per EUR',
   systemCurrencyFactorHelp: 'Conversion factor: how many USD per 1 EUR (0 = hide USD options).',
   smtpTitle: 'Email / SMTP',

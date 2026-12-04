@@ -282,6 +282,7 @@ describe('formatPortalError', () => {
       'system.vendor_openai_codex_client_version_invalid',
       'errorSystemVendorOpenAICodexClientVersionInvalid',
     ],
+    [400, 'system.price_overrides_invalid', 'errorSystemPriceOverridesInvalid'],
   ] as const)('labels %i %s with %s, in both locales', (status, code, key) => {
     const err = new PortalApiError(status, code, 'raw server text');
     for (const locale of ['de', 'en'] as const) {

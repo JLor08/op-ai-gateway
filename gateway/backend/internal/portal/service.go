@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -882,6 +883,8 @@ type netbirdState struct {
 }
 
 type Service struct {
+	// priceTableWarned limits the corrupt-price-overrides warning to one log line.
+	priceTableWarned atomic.Bool
 	// vendorCooldowns is the routing limit-cooldown registry (nil: none shown).
 	vendorCooldowns   *routing.VendorLimitCooldowns
 	users             UserReader

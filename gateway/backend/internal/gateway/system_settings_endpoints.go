@@ -146,6 +146,10 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.vendor_openai_codex_client_version_invalid", "codex client version must be 1-64 characters of letters, digits, '.', '_', '+' or '-', starting with a digit", ""))
 				return
 			}
+			if errors.Is(err, portal.ErrPriceOverridesInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("system.price_overrides_invalid", "model price list is invalid: each model needs non-negative input and output prices", ""))
+				return
+			}
 			if errors.Is(err, portal.ErrEnergyDefaultInvalid) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.energy_default_invalid", "energy defaults must be non-negative", ""))
 				return

@@ -15,6 +15,13 @@ import { useToast } from './shared/ToastProvider';
 import { availableUnits, fromEur, toEur, type CurrencyUnit } from '../currency';
 import type { VendorAccountRoutingMode } from '../api';
 import { isValidCodexClientVersion } from './shared/vendorInputs';
+import {
+  ModelPriceTable,
+  parsePriceRows,
+  priceRowsValid,
+  serializePriceRows,
+  type ModelPriceRow,
+} from './ModelPriceTable';
 
 const LANGUAGE_LABELS: Record<string, string> = { de: 'Deutsch', en: 'English' };
 
@@ -100,6 +107,7 @@ export function SystemSettings({
   const [pendingEnergyPricePerKwh, setPendingEnergyPricePerKwh] = useState<string | null>(null);
   const [pendingPriceUnit, setPendingPriceUnit] = useState<CurrencyUnit | null>(null);
   const [pendingCurrencyFactor, setPendingCurrencyFactor] = useState<string | null>(null);
+  const [pendingPriceRows, setPendingPriceRows] = useState<ModelPriceRow[] | null>(null);
   const [pendingEnergyPue, setPendingEnergyPue] = useState<string | null>(null);
   const [pendingEnergyWhPerToken, setPendingEnergyWhPerToken] = useState<string | null>(null);
   const [pendingSmtpEnabled, setPendingSmtpEnabled] = useState<boolean | null>(null);
@@ -199,6 +207,10 @@ export function SystemSettings({
   const currencyFactorNum = Number(currencyFactorValue);
   const currencyFactorValid = Number.isFinite(currencyFactorNum) && currencyFactorNum >= 0;
 
+  const priceRows =
+    pendingPriceRows ?? parsePriceRows(settings?.vendor_model_price_overrides ?? '');
+  const priceRowsOk = priceRowsValid(priceRows);
+
   const priceUnit: CurrencyUnit =
     pendingPriceUnit ?? settings?.energy_default_price_unit ?? 'eur_cent';
   const priceUnitOptions = availableUnits(currencyFactorNum);
@@ -291,6 +303,10 @@ export function SystemSettings({
         energy_default_price_per_kwh: toEur(energyPricePerKwhNum, effectiveUnit, currencyFactorNum),
         energy_default_price_unit: effectiveUnit,
         currency_usd_per_eur: currencyFactorNum,
+        // Only when edited, so an unrelated save never rewrites the stored list.
+        ...(pendingPriceRows !== null
+          ? { vendor_model_price_overrides: serializePriceRows(pendingPriceRows) }
+          : {}),
         energy_default_pue: energyPueNum,
         energy_default_wh_per_token: energyWhPerTokenNum,
         smtp_enabled: smtpEnabled,
@@ -327,6 +343,7 @@ export function SystemSettings({
       setPendingEnergyPricePerKwh(null);
       setPendingPriceUnit(null);
       setPendingCurrencyFactor(null);
+      setPendingPriceRows(null);
       setPendingEnergyPue(null);
       setPendingEnergyWhPerToken(null);
       setPendingSmtpEnabled(null);
@@ -713,6 +730,25 @@ export function SystemSettings({
           </Stack>
         </Panel>
 
+        <Panel titleId="system-model-prices-heading" title={t.settingsModelPricesTitle}>
+          <Stack spacing={2}>
+            <ModelPriceTable
+              t={t}
+              rows={priceRows}
+              onChange={setPendingPriceRows}
+              valid={priceRowsOk}
+            />
+            {settings?.pricing_snapshot_commit ? (
+              <FormHelperText sx={{ ml: 0 }}>
+                {t.settingsPriceListSnapshot(
+                  settings.pricing_snapshot_commit,
+                  settings.pricing_snapshot_fetched_at,
+                )}
+              </FormHelperText>
+            ) : null}
+          </Stack>
+        </Panel>
+
         <Panel titleId="system-smtp-heading" title={t.smtpTitle} subtitle={t.smtpIntro}>
           <Stack spacing={3}>
             <Box>
@@ -881,6 +917,7 @@ export function SystemSettings({
               !intervalValid ||
               !agentPresenceTimeoutValid ||
               !currencyFactorValid ||
+              !priceRowsOk ||
               !energyPricePerKwhValid ||
               !energyPueValid ||
               !energyWhPerTokenValid ||

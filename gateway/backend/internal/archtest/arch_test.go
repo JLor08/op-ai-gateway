@@ -122,6 +122,7 @@ var allowedDeps = map[string][]string{
 		"internal/capture",
 		"internal/certissue",
 		"internal/netbird",
+		"internal/pricing",
 		"internal/provider",
 		"internal/routing",
 		"internal/store",

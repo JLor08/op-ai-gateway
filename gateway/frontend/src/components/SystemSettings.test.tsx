@@ -51,6 +51,9 @@ function makeSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemSetting
     energy_default_wh_per_token: 0,
     currency_usd_per_eur: 0,
     energy_default_price_unit: 'eur_cent',
+    vendor_model_price_overrides: '',
+    pricing_snapshot_commit: 'abc1234',
+    pricing_snapshot_fetched_at: '2026-12-01',
     netbird_enabled: false,
     netbird_url: '',
     netbird_groups: [],
@@ -881,6 +884,63 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
       expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({ currency_usd_per_eur: 1.1 });
+    });
+
+    it('edits the model price list and saves it as JSON in USD per 1M tokens', async () => {
+      const { updateSystemSettings } = renderSystemSettings(makeSettings());
+
+      expect(await screen.findByText(t.settingsModelPricesTitle)).toBeInTheDocument();
+      expect(
+        screen.getByText(t.settingsPriceListSnapshot('abc1234', '2026-12-01')),
+      ).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: t.settingsModelPricesAdd }));
+      fireEvent.change(screen.getByLabelText(t.settingsModelPricesModel), {
+        target: { value: 'x-model' },
+      });
+      fireEvent.change(screen.getByLabelText(t.settingsModelPricesInput), {
+        target: { value: '3' },
+      });
+
+      // Output is required: an incomplete row blocks Save.
+      const save = screen.getByRole('button', { name: t.save });
+      expect(save).toBeDisabled();
+      expect(screen.getByText(t.settingsModelPricesInvalid)).toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText(t.settingsModelPricesOutput), {
+        target: { value: '15' },
+      });
+      fireEvent.change(screen.getByLabelText(t.settingsModelPricesCacheRead), {
+        target: { value: '0.3' },
+      });
+      await waitFor(() => expect(save).not.toBeDisabled());
+      fireEvent.click(save);
+
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      const sent = updateSystemSettings.mock.calls[0][0] as {
+        vendor_model_price_overrides: string;
+      };
+      expect(JSON.parse(sent.vendor_model_price_overrides)).toEqual({
+        'x-model': { input: 3, output: 15, cache_read: 0.3 },
+      });
+    });
+
+    it('does not send the price list unless it was edited', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({
+          vendor_model_price_overrides: '{"x-model":{"input":3,"output":15}}',
+        }),
+      );
+      expect(
+        ((await screen.findByLabelText(t.settingsModelPricesModel)) as HTMLInputElement).value,
+      ).toBe('x-model');
+      const save = screen.getByRole('button', { name: t.save });
+      await waitFor(() => expect(save).not.toBeDisabled());
+      fireEvent.click(save);
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect(updateSystemSettings.mock.calls[0][0]).not.toHaveProperty(
+        'vendor_model_price_overrides',
+      );
     });
 
     it('re-displays the same underlying price after switching units, without reinterpreting the typed number', async () => {

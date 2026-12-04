@@ -49,6 +49,7 @@ var nonReconcileFields = []string{
 	"EnergyDefaultWhPerToken",
 	"EnergyDefaultPriceUnit",
 	"CurrencyUsdPerEur",
+	"VendorModelPriceOverrides",
 	"SystemAdminModeRequirePassword",
 	"NetbirdOnly",
 	"NetbirdAgentDownloadOnly",

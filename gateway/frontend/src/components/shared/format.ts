@@ -408,6 +408,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   // inline, so this is the backstop.
   'system.vendor_openai_codex_client_version_invalid':
     'errorSystemVendorOpenAICodexClientVersionInvalid',
+  'system.price_overrides_invalid': 'errorSystemPriceOverridesInvalid',
   // The plaintext gate's two arming-precondition refusals. Both are mapped, not
   // just the newer one: an operator seeing one translated and its sibling in raw
   // English would read the pair as inconsistent.
