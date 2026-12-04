@@ -41,8 +41,6 @@ The per-request subscription share is an **estimate**, and is labelled as one.
   `UsageAggregateSince` or the client-facing limit headers. Display only.
 - A later **soft limit with tolerance** on estimated vendor cost is a follow-up;
   the design only must not block it (§9).
-- Online refresh of the price table from the internet (follow-up; the snapshot
-  ships with releases, overrides cover drift).
 - Service-tier pricing (batch / flex / priority), long-context price tiers beyond
   what the LiteLLM entry itself expresses, the 1-hour Anthropic cache-write rate
   (cache writes are priced at the 5-minute rate; the token row carries no TTL).
@@ -114,6 +112,28 @@ Rollout in two phases: **Phase 1** price table + API-equivalent + API-key cost
 - **Formula:** `input×in + output×out + cached×cache_read + cache_write×cache_write`
   (the four disjoint columns of `usage.Event`). A missing cache price falls back
   to the input price.
+
+### 5.1a Admin-managed price list (Phase 1, user decision)
+
+The embedded snapshot is the fallback; an admin can replace it from the system
+settings, in two ways:
+
+- **From a URL:** a stored setting `pricing_source_url` (default: LiteLLM's raw
+  `model_prices_and_context_window.json` on GitHub; any http(s) URL, e.g. an
+  internal mirror). A button "Load now" fetches it **on demand only** — no
+  schedule, so on-prem deployments without internet are unaffected.
+- **Upload:** the admin uploads the same JSON format as a file.
+
+Either way the gateway applies the same filter as the snapshot generator
+(chat-mode entries of the served providers, price fields only), validates that at
+least one model parses, and stores the filtered table in the database as the
+**active price list** with its source (`url` / `upload`), the URL or file name,
+the load time and the model count. The active list replaces the embedded
+snapshot; "Reset to built-in" deletes it. Overrides still win over either.
+`Table.Version()` includes the active list's identity, so cost caches refresh.
+Limits: response/upload ≤ 20 MB, fetch timeout 30 s, redirects followed within
+http(s) only; a failed load leaves the active list unchanged and reports the
+error. Admin only (system settings gate).
 
 ### 5.2 API-equivalent and API-key cost (Phase 1)
 
@@ -360,7 +380,7 @@ call with the user).
 - Soft limits with tolerance on estimated vendor cost (needs a store-side aggregate
   like `UsageAggregateSince` that applies the per-window factor; v1 keeps all
   pricing inputs queryable to allow it).
-- Optional online refresh of the price table (admin-triggered, opt-in).
+- A scheduled price-list refresh (v1 loads only when an admin clicks).
 - Service tiers, 1-hour cache writes, non-token vendor units.
 - Durable docs: fold this into `docs/architecture/cross-cutting/external-vendor-accounts.md`
   §5, telemetry §8.4.5, data-model, api-surface, an ADR for "vendor cost is a
@@ -386,7 +406,7 @@ call with the user).
 - Auto pull: 10-minute minimum spacing, switch on with the first price.
 - Price history table; price read/written under the operate gate, visible only
   to those who pass it; € / $ selector, default €.
-- Embedded filtered LiteLLM snapshot + admin overrides; no online refresh in v1.
+- Embedded filtered LiteLLM snapshot as fallback; admin can load a replacement from a stored URL or by upload (on demand only, 20 MB / 30 s limits); overrides win over both.
 - Cache writes priced at the 5-minute rate.
 - When a figure cannot be converted to EUR (USD price or API-equivalent without
   `currency_usd_per_eur`), the DTO carries it with its unit and the UI formats it

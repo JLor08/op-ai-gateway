@@ -16,11 +16,11 @@
 - No idle polling of vendors: the only new vendor call is the traffic-coupled usage pull (Task 9), spaced >= 10 minutes per account and only after a served request.
 - Display only: vendor cost must NOT enter `CostBudget`, `UsageAggregateSince`, `PrincipalLimiter` or any client-facing limit header.
 - `cost_eur` on every DTO keeps its meaning (energy cost). Vendor cost travels in new transient fields; the frontend adds the two into the one cost column.
-- No mandatory network access: prices come from the embedded snapshot and the overrides only.
+- No mandatory network access: prices come from the embedded snapshot, an admin-loaded price list (URL fetch only on an admin's click, or upload) and the overrides.
 - Every user-visible string in both `de` and `en` (`gateway/frontend/src/i18n.ts`); a subscription-derived figure is always marked as an estimate ("≈").
 - New internal import edges go into `gateway/backend/internal/archtest/arch_test.go` `allowedDeps` in the same commit (run `go test ./internal/archtest/` yourself).
 - Store changes run against SQLite AND Postgres: set `OP_AI_GATEWAY_TEST_POSTGRES_DSN` like CI, otherwise the Postgres subtests skip silently.
-- Next migration number is **121** — re-check `migrations` in `internal/store/migrate.go` against `origin/main` before the PR and renumber if main moved.
+- Next migration numbers are **121** (Task 2b) and **122** (Task 7) — re-check `migrations` in `internal/store/migrate.go` against `origin/main` before the PR and renumber if main moved.
 - Frontend gates before every push: `npm run test`, `npm run build`, `npm run lint`, `npm run format:check` (in `gateway/frontend`). No ES2023 lib calls (`findLast` etc.).
 - Go gates: `golangci-lint fmt --diff` and `golangci-lint run` per module, `go test ./...` in `gateway/backend`.
 - Commits, PR text and repo docs in English. Never commit to `main`; work stays on `feat/vendor-cost-display`.
@@ -99,6 +99,38 @@
 - [ ] **Step 5: Implement**, run `npx vitest run src/components/SystemSettings.test.tsx` — PASS; run backend tests — PASS.
 - [ ] **Step 6: Commit** `feat: admin price overrides for vendor models`.
 
+### Task 2b: Admin-managed price list (stored URL or upload)
+
+**Files:**
+- Modify: `gateway/backend/internal/pricing/pricing.go` (+ test): `FilterLiteLLM(raw []byte) ([]byte, int, error)` — the same filter `scripts/update-model-prices.sh` applies (chat mode, providers openai/anthropic/gemini/xai/openrouter, price fields only), returning the filtered JSON and the model count; error when zero models parse; `FromJSON(filtered []byte, source string) (*Table, error)` builds a table whose `Version()` includes `source`
+- Modify: `gateway/backend/internal/store/migrate.go` — migration **121** `pricing_price_list`: table `pricing_price_list(id integer primary key check (id = 1), source text not null, source_ref text not null, loaded_at timestamp not null, model_count integer not null, body text not null)` (single row). **Task 7's migration becomes 122** (Ruling R2).
+- Create: `gateway/backend/internal/store/sqlite_pricing.go` (+ test): `ActivePriceList(ctx) (PriceList, bool, error)`, `SetActivePriceList(ctx, PriceList) error`, `ClearActivePriceList(ctx) error`; memory equivalent wherever the settings store has one
+- Modify: `gateway/backend/internal/portal/service_vendor_pricing.go` (+ test): `priceTable` uses the active list (when present) instead of `pricing.Embedded()`, then overrides; new methods `PriceListStatus(ctx, principal) (PriceListStatusDTO, error)`, `LoadPriceListFromURL(ctx, principal) (PriceListStatusDTO, error)` (URL from setting `pricing_source_url`, default `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`), `UploadPriceList(ctx, principal, filename string, body io.Reader) (PriceListStatusDTO, error)`, `ResetPriceList(ctx, principal) (PriceListStatusDTO, error)`; all admin-only (the gate the system settings use)
+- Modify: `gateway/backend/internal/portal/api.go`, `api_tracing_gen.go`, the system-settings HTTP handler file in `gateway/backend/internal/gateway/` (routes `GET /api/portal/system/price-list`, `POST /api/portal/system/price-list/load`, `POST /api/portal/system/price-list/upload` (multipart, field `file`), `DELETE /api/portal/system/price-list`; follow the existing system-settings route naming if it differs and note the final paths in the report)
+- Modify: `gateway/frontend/src/api/system.ts`, `gateway/frontend/src/components/SystemSettings.tsx` (+ test), `gateway/frontend/src/i18n.ts`
+
+**Interfaces:**
+- Consumes: Task 1 table, Task 2 `priceTable` and settings.
+- Produces:
+  ```go
+  type PriceListStatusDTO struct {
+      Source     string `json:"source"`      // "builtin" | "url" | "upload"
+      SourceRef  string `json:"source_ref"`  // URL, file name, or the snapshot commit for builtin
+      LoadedAt   string `json:"loaded_at"`   // RFC 3339; snapshot fetched_at for builtin
+      ModelCount int    `json:"model_count"`
+      SourceURL  string `json:"source_url"`  // the stored pricing_source_url (default applied)
+  }
+  const priceListMaxBytes = 20 << 20
+  const priceListFetchTimeout = 30 * time.Second
+  ```
+  Fetch rules: only `http`/`https`, redirects only to http(s), body read through `io.LimitReader(priceListMaxBytes+1)` (more → error `price_list.too_large`), non-2xx → `price_list.fetch_failed`, zero parsable models → `price_list.invalid`. A failed load or upload leaves the stored list untouched. Errors use the repo's `apierror` style and map to 400 (invalid/too large) or 502 (fetch failed).
+
+- [ ] **Step 1: Failing tests:** `FilterLiteLLM` keeps a chat-mode anthropic entry with its four price fields and drops an `embedding`-mode entry and an unknown provider; zero models → error. Store (both dialects): set/get/clear round-trip, a second set replaces the row. Portal (with an `httptest` server): load from URL stores the list and `priceTable` now finds a model only that list has; a 404 → `price_list.fetch_failed` and the previous list stays; a body of 20 MB + 1 → `price_list.too_large`; `ftp://` URL → invalid; upload of a valid file → source `upload` with the file name; reset → source `builtin`; a non-admin gets 403 on all four; `Version()` changes after a load. Frontend: the settings section "Preisliste" / "Price list" shows source, date and model count, an editable "Quell-URL" / "Source URL" with "Jetzt laden" / "Load now", "Datei hochladen" / "Upload file", "Auf eingebaute zurücksetzen" / "Reset to built-in", and shows the backend error text on failure.
+- [ ] **Step 2: Run** `go test ./internal/pricing/ ./internal/store/ ./internal/portal/ ./internal/gateway/ -run 'PriceList|FilterLiteLLM'` (Postgres DSN set) and `npx vitest run src/components/SystemSettings.test.tsx` — FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** — PASS; `go test ./internal/archtest/`.
+- [ ] **Step 5: Commit** `feat: admin-managed price list from a stored URL or upload`.
+
 ### Task 3: API-equivalent and API-key cost on Activity rows
 
 **Files:**
@@ -150,7 +182,7 @@
       AccountID     string
       ProviderModel string
       LongContext   bool       // input+cached+write > 200000 on the row (pricing.LongContext)
-      WindowResetAt *time.Time // Phase 2 (Task 7); always nil before migration 121
+      WindowResetAt *time.Time // Phase 2 (Task 7); always nil before migration 122
       Requests      int
       InputTokens, OutputTokens, CachedTokens, CacheWriteTokens int64
   }
@@ -200,7 +232,7 @@
 
 ### Task 6: Phase 1 docs
 
-**Files:** `docs/architecture/cross-cutting/external-vendor-accounts.md` (new §5.6 "Cost: price table and API-equivalent"; update the "Deferred" paragraph in §5.4 and the "cost is 0" sentences in §4.2), `docs/architecture/cross-cutting/telemetry-usage-observability.md` §8.4.5 (vendor cost is read-time, separate field, budgets stay energy-only, the invariant now covers `cost_eur`, not the combined display), `docs/architecture/reference/api-surface.md` (new DTO fields), `docs/architecture/reference/config-env.md` or the settings reference (`vendor_model_price_overrides`), `docs/architecture/09-architecture-decisions.md` (ADR: embedded LiteLLM snapshot + overrides, read-time vendor cost), `docs/architecture/12-glossary.md` ("API-equivalent"), `docs/architecture/05-building-block-view.md` (`internal/pricing`).
+**Files:** `docs/architecture/cross-cutting/external-vendor-accounts.md` (new §5.6 "Cost: price table and API-equivalent"; update the "Deferred" paragraph in §5.4 and the "cost is 0" sentences in §4.2), `docs/architecture/cross-cutting/telemetry-usage-observability.md` §8.4.5 (vendor cost is read-time, separate field, budgets stay energy-only, the invariant now covers `cost_eur`, not the combined display), `docs/architecture/reference/api-surface.md` (new DTO fields, the four price-list routes of Task 2b), `docs/architecture/reference/data-model.md` (migration 121 `pricing_price_list`), `docs/architecture/reference/config-env.md` or the settings reference (`vendor_model_price_overrides`, `pricing_source_url`; the admin price list: built-in snapshot, URL load on click, upload, reset), `docs/architecture/09-architecture-decisions.md` (ADR: embedded LiteLLM snapshot + overrides, read-time vendor cost), `docs/architecture/12-glossary.md` ("API-equivalent"), `docs/architecture/05-building-block-view.md` (`internal/pricing`).
 
 - [ ] **Step 1:** Write the sections; run `make lint-docs` — PASS.
 - [ ] **Step 2: Commit** `docs: vendor price table and API-equivalent cost`.
@@ -209,11 +241,11 @@
 
 ## Phase 2 — Subscription share
 
-### Task 7: Migration 121 — window readings, price history, credit readings, auto-pull switch
+### Task 7: Migration 122 — window readings, price history, credit readings, auto-pull switch
 
 **Files:**
-- Modify: `gateway/backend/internal/store/migrate.go` (`{version: 121, name: "vendor_cost", up: migration121Up}`)
-- Create: `gateway/backend/internal/store/migration121_vendor_cost_test.go`
+- Modify: `gateway/backend/internal/store/migrate.go` (`{version: 122, name: "vendor_cost", up: migration122Up}`)
+- Create: `gateway/backend/internal/store/migration122_vendor_cost_test.go`
 - Modify: `gateway/backend/internal/usage/recorder.go` (`Event` fields), `gateway/backend/internal/store/sqlite_usage.go` (`Record`, `scanUsageEvents`, `VendorTokenSums` GROUP BY adds `vendor_window_reset_at`), `gateway/backend/internal/routing/store.go` (types + interface), `gateway/backend/internal/routing/` memory store, `gateway/backend/internal/store/sqlite_vendor_accounts.go` (price methods; delete prices with the account)
 
 **Interfaces:**
@@ -515,7 +547,7 @@ UI copy (de / en):
 
 ### Task 15: Phase 2 docs, cleanup, PR readiness
 
-**Files:** `docs/architecture/cross-cutting/external-vendor-accounts.md` (§5.6 extended: subscription share, factor learning, VERIFY-LIVE start-reading assumption, credit plans and credit readings, cost panel and its gate, by-user totals; §5.4/§5.5: replace "a background refresher is deliberately not built" with the opt-in traffic-coupled pull and its reasoning), `docs/architecture/cross-cutting/telemetry-usage-observability.md` (§8.4.1 new event columns), `docs/architecture/reference/data-model.md` (migration 121), `docs/architecture/reference/api-surface.md` (`/price`, `/costs`), `docs/architecture/09-architecture-decisions.md` (ADR: subscription share is a read-time estimate from a learned per-window factor), `docs/architecture/11-risks-and-technical-debt.md` (estimate quality, outside use, header shapes), `docs/architecture/12-glossary.md` ("subscription share", "window factor"). Then delete `docs/superpowers/`.
+**Files:** `docs/architecture/cross-cutting/external-vendor-accounts.md` (§5.6 extended: subscription share, factor learning, VERIFY-LIVE start-reading assumption, credit plans and credit readings, cost panel and its gate, by-user totals; §5.4/§5.5: replace "a background refresher is deliberately not built" with the opt-in traffic-coupled pull and its reasoning), `docs/architecture/cross-cutting/telemetry-usage-observability.md` (§8.4.1 new event columns), `docs/architecture/reference/data-model.md` (migration 122), `docs/architecture/reference/api-surface.md` (`/price`, `/costs`), `docs/architecture/09-architecture-decisions.md` (ADR: subscription share is a read-time estimate from a learned per-window factor), `docs/architecture/11-risks-and-technical-debt.md` (estimate quality, outside use, header shapes), `docs/architecture/12-glossary.md` ("subscription share", "window factor"). Then delete `docs/superpowers/`.
 
 - [ ] **Step 1:** Write the sections; `make lint-docs` — PASS.
 - [ ] **Step 2:** `git rm -r docs/superpowers` and check `git diff --name-only main...HEAD | grep -E 'docs/superpowers|implementation-status'` prints nothing.
