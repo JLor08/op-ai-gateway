@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -48,6 +50,8 @@ func limitBlockedCode(kind LimitKind) string {
 		return codeLimitRequestQuotaExceeded
 	case LimitKindTokenQuota:
 		return codeLimitTokenQuotaExceeded
+	case LimitKindVendorCost:
+		return codeLimitVendorCostExceeded
 	default:
 		return codeLimitCostBudgetExceeded
 	}
@@ -60,6 +64,8 @@ func limitBlockedLabel(kind LimitKind) string {
 		return "request quota"
 	case LimitKindTokenQuota:
 		return "token quota"
+	case LimitKindVendorCost:
+		return "vendor cost limit"
 	default:
 		return "cost budget"
 	}
@@ -152,6 +158,20 @@ func overageUtilizationValue(u float64) string {
 	return fmt.Sprintf("0.%02d", overageUtilizationCents(u))
 }
 
+// standingUtilizationCents is the whole percent the success headers write for r:
+// overageUtilizationCents, except for a vendor reading inside its tolerance band,
+// which keeps its true floored percent (100 or more). Claude Code 2.1.335 shows
+// such a figure as "You've used 105% of your usage credits" and keeps sending
+// (stub check, vendor cost limits task 5); the band is where requests pass with a
+// warning, so the figure past 100 is the truth, not a race artefact as it is for
+// an energy reading.
+func standingUtilizationCents(r LimitReading) int {
+	if r.inWarningBand() {
+		return max(int(math.Floor(r.Utilization()*100+1e-9)), 100)
+	}
+	return overageUtilizationCents(r.Utilization())
+}
+
 // overageSurpassedThreshold is the threshold the written utilization has reached:
 // 0.95 from 95 %, 0.75 from 75 %, otherwise none. It is derived from the formatted
 // value, so a written 0.75 always carries threshold 0.75.
@@ -170,9 +190,10 @@ func overageSurpassedThreshold(cents int) string {
 // principal's own fullest limit r as the overage window (design spec §5). The
 // top-level status is allowed_warning when the overage window warns, or when a
 // subscription window already in dst warns or is rejected; otherwise allowed. No
-// -overage-period: the contract does not list it on a success.
+// -overage-period: the contract does not list it on a success. A vendor reading in
+// its tolerance band is written with its true utilization (standingUtilizationCents).
 func writeOverageStanding(dst http.Header, r LimitReading) {
-	cents := overageUtilizationCents(r.Utilization())
+	cents := standingUtilizationCents(r)
 	threshold := overageSurpassedThreshold(cents)
 	reset := strconv.FormatInt(r.Reset.Unix(), 10)
 
@@ -185,7 +206,7 @@ func writeOverageStanding(dst http.Header, r LimitReading) {
 		topStatus = "allowed_warning"
 	}
 
-	dst.Set(unifiedRateLimitPrefix+unifiedOverageUtilization, fmt.Sprintf("0.%02d", cents))
+	dst.Set(unifiedRateLimitPrefix+unifiedOverageUtilization, fmt.Sprintf("%d.%02d", cents/100, cents%100))
 	if threshold != "" {
 		dst.Set(unifiedRateLimitPrefix+unifiedOverageSurpassedThreshold, threshold)
 	} else {
@@ -196,6 +217,26 @@ func writeOverageStanding(dst http.Header, r LimitReading) {
 	dst.Set(unifiedRateLimitPrefix+unifiedReset, reset)
 	dst.Set(unifiedRateLimitPrefix+"representative-claim", "overage")
 	dst.Set(unifiedRateLimitPrefix+unifiedStatus, topStatus)
+	dst.Del(unifiedRateLimitPrefix + "overage-period")
+}
+
+// writeStatusOnlyStanding writes the success-path unified headers for a reading the
+// principal may see as a status only (HideFigures, at or past its limit): status
+// allowed_warning and the reset, with no utilization. The surpassed threshold 1 is
+// what keeps the warning: Claude Code 2.1.335 downgrades an allowed_warning that
+// carries neither a utilization nor a threshold to allowed, and with threshold 1 it
+// shows "Approaching usage credit limit · resets ..." without a figure (stub check,
+// vendor cost limits task 5). 1 states only that the limit is reached, which is the
+// status itself.
+func writeStatusOnlyStanding(dst http.Header, r LimitReading) {
+	reset := strconv.FormatInt(r.Reset.Unix(), 10)
+	dst.Del(unifiedRateLimitPrefix + unifiedOverageUtilization)
+	dst.Set(unifiedRateLimitPrefix+unifiedOverageSurpassedThreshold, "1")
+	dst.Set(unifiedRateLimitPrefix+unifiedOverageStatus, "allowed_warning")
+	dst.Set(unifiedRateLimitPrefix+unifiedOverageReset, reset)
+	dst.Set(unifiedRateLimitPrefix+unifiedReset, reset)
+	dst.Set(unifiedRateLimitPrefix+"representative-claim", "overage")
+	dst.Set(unifiedRateLimitPrefix+unifiedStatus, "allowed_warning")
 	dst.Del(unifiedRateLimitPrefix + "overage-period")
 }
 
@@ -229,38 +270,99 @@ func isSubscriptionWindowHeader(name string) bool {
 	return false
 }
 
-// limitStandingKey carries the principal's admission standing on the request
-// context, from handleAnthropicMessages to the attach points.
+// limitStandingKey carries the principal's standing on the request context, from
+// handleAnthropicMessages and handleOpenAIResponses to the attach points.
 type limitStandingKey struct{}
 
-// withLimitStanding returns ctx carrying the admission standing s.
-func withLimitStanding(ctx context.Context, s LimitStanding) context.Context {
-	return context.WithValue(ctx, limitStandingKey{}, s)
+// limitStandingBox is the standing a request context carries. It is appendable:
+// admission fills it (withLimitStanding) and every resolve of the request sets the
+// served target's vendor readings (setServedVendorStanding), which the success
+// writers read after the upstream answered. The mutex keeps a reader from seeing a
+// half-written update.
+type limitStandingBox struct {
+	mu sync.Mutex
+	s  LimitStanding
 }
 
-// limitStandingFrom returns the standing withLimitStanding stored, or nil.
+// withLimitStanding returns ctx carrying a standing that starts as a copy of the
+// admission standing s (which may be empty: vendor readings join it later).
+func withLimitStanding(ctx context.Context, s LimitStanding) context.Context {
+	return context.WithValue(ctx, limitStandingKey{}, &limitStandingBox{s: slices.Clone(s)})
+}
+
+// limitStandingFrom returns a copy of the standing ctx carries, or nil.
 func limitStandingFrom(ctx context.Context) LimitStanding {
-	s, _ := ctx.Value(limitStandingKey{}).(LimitStanding)
-	return s
+	b, _ := ctx.Value(limitStandingKey{}).(*limitStandingBox)
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.s)
+}
+
+// appendLimitStanding appends readings to the standing ctx carries. Without one
+// (a path whose success writers describe no standing) it does nothing.
+func appendLimitStanding(ctx context.Context, readings ...LimitReading) {
+	b, _ := ctx.Value(limitStandingKey{}).(*limitStandingBox)
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.s = append(b.s, readings...)
+}
+
+// setServedVendorStanding replaces the vendor readings of the standing ctx carries
+// with readings, the served target's. A request can resolve more than once (a
+// native passthrough that declines to the translate path, a vendor group failover),
+// and the standing describes the target that finally serves it: none for a
+// self-hosted one.
+func setServedVendorStanding(ctx context.Context, readings []LimitReading) {
+	b, _ := ctx.Value(limitStandingKey{}).(*limitStandingBox)
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.s = slices.DeleteFunc(b.s, func(r LimitReading) bool { return r.Kind == LimitKindVendorCost })
+	b.mu.Unlock()
+	appendLimitStanding(ctx, readings...)
+}
+
+// carriesLimitStanding reports whether ctx carries a standing at all, so a caller
+// can skip building readings nobody will describe.
+func carriesLimitStanding(ctx context.Context) bool {
+	b, _ := ctx.Value(limitStandingKey{}).(*limitStandingBox)
+	return b != nil
 }
 
 // attachPrincipalLimitStanding lays the principal's own fullest limit over a 2xx
 // /v1/messages response's client header set dst (design spec §5 and §8): every
 // unified header except the subscription windows' per-window fields is removed, then
 // the overage standing is written, so the gateway's cap owns the top-level fields
-// and the windows stay beside it. It does nothing unless ctx carries a standing with
-// a describable fullest limit, which keeps the #407 headers exactly as they were for
-// a principal without limits or with a failed read. dst must be the client header
-// set, never an upstream or capture set.
+// and the windows stay beside it. A hidden reading at or past its limit
+// (hiddenWarning) is written as a status only instead (writeStatusOnlyStanding),
+// unless the fullest reading is itself a vendor reading in its tolerance band: a
+// limit past its line says more than one approaching it. It does nothing unless ctx
+// carries a standing with something to describe, which keeps the #407 headers
+// exactly as they were for a principal without limits or with a failed energy
+// read. dst must be the client header set, never an upstream or capture set.
 func attachPrincipalLimitStanding(ctx context.Context, dst http.Header) {
-	r, ok := limitStandingFrom(ctx).Fullest()
-	if !ok {
+	s := limitStandingFrom(ctx)
+	r, ok := s.Fullest()
+	hidden, warns := s.hiddenWarning()
+	statusOnly := warns && (!ok || !r.inWarningBand())
+	if !ok && !statusOnly {
 		return
 	}
 	for name := range dst {
 		if isUnifiedRateLimitHeader(name) && !isSubscriptionWindowHeader(name) {
 			delete(dst, name)
 		}
+	}
+	if statusOnly {
+		writeStatusOnlyStanding(dst, hidden)
+		return
 	}
 	writeOverageStanding(dst, r)
 }

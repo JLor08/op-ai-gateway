@@ -72,13 +72,30 @@ func writeCodexPrimaryWindow(h http.Header, r LimitReading, usedPercent int, off
 	h.Set("X-Codex-Credits-Unlimited", "false")
 }
 
+// codexWarningBandPercent is the primary window a vendor reading in its tolerance
+// band is written at. The Codex CLI 0.137.0 keeps sending requests after a 200 that
+// carries the primary window at 100 % (stub check, vendor cost limits task 5), so
+// the band shows as the full window rather than a figure past it.
+const codexWarningBandPercent = 100
+
+// codexStandingPercent is the primary-window percent the success headers write for
+// r: codexWarningBandPercent for a vendor reading in its tolerance band and for a
+// hidden reading (hiddenWarning picks one only at or past its limit, and the
+// constant carries that status, no figure), otherwise overageUtilizationCents.
+func codexStandingPercent(r LimitReading) int {
+	if r.inWarningBand() || r.HideFigures {
+		return codexWarningBandPercent
+	}
+	return overageUtilizationCents(r.Utilization())
+}
+
 // writeCodexLimitStanding writes the success-path headers describing r in the Codex
 // CLI's default x-codex family, with the limit name so the CLI labels the bar.
 // offerModelSwitch (the token's codex_model_switch_prompt switch) leaves the credits
 // flag out, so Codex may offer its model-switch prompt; otherwise the credits flag
 // suppresses it.
 func writeCodexLimitStanding(dst http.Header, r LimitReading, offerModelSwitch bool) {
-	writeCodexPrimaryWindow(dst, r, overageUtilizationCents(r.Utilization()), offerModelSwitch)
+	writeCodexPrimaryWindow(dst, r, codexStandingPercent(r), offerModelSwitch)
 	dst.Set("X-Codex-Limit-Name", codexLimitName(r.Kind))
 }
 
@@ -105,12 +122,19 @@ func attachCodexPrincipalLimitStanding(ctx context.Context, dst http.Header, now
 const codexGatewayTakeoverPercent = 75
 
 // codexPrincipalLimitReading selects the reading the gateway describes to the Codex
-// CLI: the principal's fullest limit, only while its reset still lies after now. ok
-// is false when there is no describable standing (none, a failed reading, or a
-// reset that has passed). The standing writer and the takeover predicate share it so
-// both judge the same reading.
+// CLI: a hidden reading at or past its limit (hiddenWarning: Codex has no status
+// field, so it shows as codexWarningBandPercent) unless the fullest limit is itself a
+// vendor reading in its tolerance band, otherwise the principal's fullest limit;
+// either only while its reset still lies after now. ok is false when there is no
+// describable standing (none, a failed energy reading, or a reset that has passed).
+// The standing writer and the takeover predicate share it so both judge the same
+// reading.
 func codexPrincipalLimitReading(ctx context.Context, now time.Time) (LimitReading, bool) {
-	r, ok := limitStandingFrom(ctx).Fullest()
+	s := limitStandingFrom(ctx)
+	r, ok := s.Fullest()
+	if hidden, warns := s.hiddenWarning(); warns && (!ok || !r.inWarningBand()) && hidden.Reset.After(now) {
+		return hidden, true
+	}
 	if !ok || !r.Reset.After(now) {
 		return LimitReading{}, false
 	}
@@ -120,11 +144,11 @@ func codexPrincipalLimitReading(ctx context.Context, now time.Time) (LimitReadin
 // codexGatewayLimitTakesOver decides whether the cached subscription windows yield
 // to the gateway's own limit on a reply (ADR-109 amendment): true when the
 // principal's describable reading would be written at codexGatewayTakeoverPercent
-// or more. It compares the written (floored, clamped) percent, so it agrees with
+// or more. It compares the written percent (codexStandingPercent), so it agrees with
 // what the CLI would show.
 func codexGatewayLimitTakesOver(ctx context.Context, now time.Time) bool {
 	r, ok := codexPrincipalLimitReading(ctx, now)
-	return ok && overageUtilizationCents(r.Utilization()) >= codexGatewayTakeoverPercent
+	return ok && codexStandingPercent(r) >= codexGatewayTakeoverPercent
 }
 
 // attachTranslatedCodexUsageLimits fills the client header set of a translated

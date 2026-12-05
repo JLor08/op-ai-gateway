@@ -194,6 +194,32 @@ func (s *Server) vendorBudgetFallback(ctx context.Context, token *auth.Token, re
 	return target, nil, nil
 }
 
+// vendorLimitStanding turns the served target's vendor readings into standing
+// readings (kind vendor_cost, Used/Cap in the limit's currency). An account total
+// gets HideFigures unless the principal may see the account's figures: the rule is
+// rateLimitFiguresEntitled's (the owner, anyone when the owner shares usage with
+// members, a community manager of the shared account; cached), the same audience
+// MyVendorLimits shows the total's amounts to. A token without send_usage_limits
+// never has its standing rendered, so its total is hidden without the lookup (fail
+// closed). Budget and per_user figures are always the principal's own.
+func (s *Server) vendorLimitStanding(ctx context.Context, token auth.Token, target routing.Target, readings []portal.VendorLimitReading) []LimitReading {
+	if len(readings) == 0 {
+		return nil
+	}
+	hideTotal := true
+	if token.SendUsageLimits && slices.ContainsFunc(readings, func(r portal.VendorLimitReading) bool { return r.Kind == portal.VendorLimitTotal }) {
+		hideTotal = !s.rateLimitFiguresEntitled(ctx, token, target)
+	}
+	out := make([]LimitReading, 0, len(readings))
+	for _, r := range readings {
+		out = append(out, LimitReading{
+			Kind: LimitKindVendorCost, Used: r.Spend, Cap: r.Amount, Period: r.Period, Reset: r.Reset,
+			Failed: r.Failed, TolerancePct: r.TolerancePct, HideFigures: hideTotal && r.Kind == portal.VendorLimitTotal,
+		})
+	}
+	return out
+}
+
 // asVendorCostLimit returns the VendorCostLimitError err carries.
 func asVendorCostLimit(err error) (*VendorCostLimitError, bool) {
 	var vcl *VendorCostLimitError
