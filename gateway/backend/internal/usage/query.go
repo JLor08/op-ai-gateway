@@ -82,7 +82,10 @@ type Query struct {
 	AgentID       string
 	// Stream is a tri-state boolean filter on the stream column: "true" = only
 	// streamed rows, "false" = only non-streamed, "" (or anything else) = no filter.
-	Stream   string
+	Stream string
+	// IDs, when non-empty, restricts CompareTokenSums to these event ids, on
+	// top of every other filter. The other reads ignore it.
+	IDs      []string
 	From, To time.Time // window on created_at; zero = open end
 	// TZOffsetMinutes is the viewer's offset from UTC in minutes (east
 	// positive, e.g. 60 for CET). Only VendorTokenSums' groupBy "day" reads

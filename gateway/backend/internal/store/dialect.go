@@ -26,6 +26,10 @@ type dialect interface {
 	// timestamp column col at offsetMinutes east of UTC. The offset is an
 	// integer formatted into the text, never a caller's string.
 	localDayExpr(col string, offsetMinutes int) string
+	// epochMillisExpr is the SQL text of the timestamp column col as whole
+	// milliseconds since the Unix epoch (an integer), so two timestamps can be
+	// subtracted and a latency in ms taken off one.
+	epochMillisExpr(col string) string
 }
 
 type sqliteDialect struct{}
@@ -42,6 +46,16 @@ func (sqliteDialect) ilike() string          { return "like" }
 // date() shifts by the offset.
 func (sqliteDialect) localDayExpr(col string, offsetMinutes int) string {
 	return fmt.Sprintf("date(substr(%s, 1, 19), '%+d minutes')", col, offsetMinutes)
+}
+
+// epochMillisExpr: as in localDayExpr, col holds a UTC time.Time String()
+// text ("2006-01-02 15:04:05.999999999 +0000 UTC"). julianday() reads the
+// wall clock up to the space after the time (fractional seconds included,
+// to the millisecond); a value without that space is passed whole. 2440587.5
+// is the Julian day of the Unix epoch.
+func (sqliteDialect) epochMillisExpr(col string) string {
+	wall := fmt.Sprintf("case when instr(substr(%[1]s, 12), ' ') > 0 then substr(%[1]s, 1, 10 + instr(substr(%[1]s, 12), ' ')) else %[1]s end", col)
+	return fmt.Sprintf("cast(round((julianday(%s) - 2440587.5) * 86400000.0) as integer)", wall)
 }
 
 // isUniqueViolation / isForeignKeyViolation classify modernc.org/sqlite errors by
@@ -64,6 +78,10 @@ func (postgresDialect) ilike() string         { return "ilike" }
 
 func (postgresDialect) localDayExpr(col string, offsetMinutes int) string {
 	return fmt.Sprintf("to_char((%s at time zone 'UTC') + interval '%d minutes', 'YYYY-MM-DD')", col, offsetMinutes)
+}
+
+func (postgresDialect) epochMillisExpr(col string) string {
+	return fmt.Sprintf("cast(round(extract(epoch from %s) * 1000) as bigint)", col)
 }
 
 // rebind rewrites ?-style placeholders to $1,$2,… . The store's SQL never

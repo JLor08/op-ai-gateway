@@ -262,6 +262,15 @@ type Store interface {
 	// is a usageGroupColumn dimension and an unknown one is an error. The
 	// portal prices the buckets at read time.
 	VendorTokenSums(ctx context.Context, q Query, groupBy string) ([]VendorTokenBucket, error)
+	// CompareTokenSums sums the token-metered rows (billing_unit empty) of the
+	// filtered set, restricted to q.IDs when set, per (groupBy value,
+	// long-context flag), each row's prompt split by CompareSplit. A chained
+	// row's predecessor is looked up in its whole chain, so a predecessor
+	// outside the filter still counts. groupBy "" leaves Key empty;
+	// CompareGroupByEvent keys by event id; otherwise it is a usageGroupColumn
+	// dimension and an unknown one is an error. The portal prices the buckets
+	// with the compare model at read time.
+	CompareTokenSums(ctx context.Context, q Query, groupBy string) ([]CompareBucket, error)
 	// VendorAccountEvents lists the token-metered rows (billing_unit empty) of
 	// one vendor account whose created_at lies in [from, to], oldest first.
 	// The window-based subscription share derives its factor from them.
@@ -748,6 +757,97 @@ func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) (
 		out = append(out, *acc[id])
 	}
 	return out, nil
+}
+
+// CompareTokenSums mirrors the SQL store: the token-metered rows matching q
+// (and q.IDs when set) summed per (group value, long-context flag), each row
+// split by CompareSplit with its predecessor in its whole chain.
+func (r *Recorder) CompareTokenSums(_ context.Context, q Query, groupBy string) ([]CompareBucket, error) {
+	if groupBy != "" && groupBy != CompareGroupByEvent {
+		if _, ok := usageGroupKey(groupBy, Event{}); !ok {
+			return nil, fmt.Errorf("compare token sums: invalid group_by %q", groupBy)
+		}
+	}
+	var ids map[string]bool
+	if len(q.IDs) > 0 {
+		ids = make(map[string]bool, len(q.IDs))
+		for _, id := range q.IDs {
+			ids[id] = true
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	prevs := comparePredecessors(r.events)
+	type bucketID struct {
+		key  string
+		long bool
+	}
+	acc := make(map[bucketID]*CompareBucket)
+	var order []bucketID
+	for _, e := range r.events {
+		if (ids != nil && !ids[e.ID]) || !matchUsage(q, e, nil) {
+			continue
+		}
+		input, read, write, estimated, ok := CompareSplit(compareRowTokens(e, compareChained(e)), compareStart(e), prevs[e.ID])
+		if !ok {
+			continue
+		}
+		key := e.ID
+		if groupBy != CompareGroupByEvent {
+			key, _ = usageGroupKey(groupBy, e)
+		}
+		id := bucketID{key: key, long: input+read+write > LongContextPromptTokens}
+		b := acc[id]
+		if b == nil {
+			b = &CompareBucket{Key: id.key, LongContext: id.long}
+			acc[id] = b
+			order = append(order, id)
+		}
+		b.Requests++
+		if estimated {
+			b.Estimated++
+		}
+		b.InputTokens += input
+		b.CacheReadTokens += read
+		b.CacheWriteTokens += write
+		b.OutputTokens += int64(e.OutputTokens)
+	}
+	out := make([]CompareBucket, 0, len(order))
+	for _, id := range order {
+		out = append(out, *acc[id])
+	}
+	return out, nil
+}
+
+// comparePredecessors maps the id of each chained row of events that has a
+// predecessor in its chain to that predecessor. A chain is ordered by start,
+// then id.
+func comparePredecessors(events []Event) map[string]*ComparePrev {
+	chains := make(map[compareChainKey][]Event)
+	for _, e := range events {
+		if compareChained(e) {
+			k := newCompareChainKey(e)
+			chains[k] = append(chains[k], e)
+		}
+	}
+	prevs := make(map[string]*ComparePrev)
+	for _, chain := range chains {
+		sort.Slice(chain, func(i, j int) bool {
+			si, sj := compareStart(chain[i]), compareStart(chain[j])
+			if !si.Equal(sj) {
+				return si.Before(sj)
+			}
+			return chain[i].ID < chain[j].ID
+		})
+		for i := 1; i < len(chain); i++ {
+			p := chain[i-1]
+			prevs[chain[i].ID] = &ComparePrev{
+				Prompt:     int64(p.InputTokens + p.CachedTokens + p.CacheWriteTokens),
+				FinishedAt: p.CreatedAt,
+			}
+		}
+	}
+	return prevs
 }
 
 // vendorBucketID is what VendorTokenSums groups a row by.
