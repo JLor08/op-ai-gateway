@@ -837,6 +837,10 @@ type Server struct {
 	// meshWarn is the per-path throttle (warnThrottle -- ttlcache.go) for the mesh
 	// gate's refusal log line (shouldLogMeshGateRefusal).
 	meshWarn warnThrottle
+	// vendorLimitsWarn is the per-account throttle (warnThrottle -- ttlcache.go)
+	// for the vendor cost gate's "limits could not be read" Warn
+	// (shouldLogVendorLimitsReadFailure, vendor_cost_gate.go).
+	vendorLimitsWarn warnThrottle
 
 	// sourcePeerIP is the TTL cache (settingCache, TTL-only mode via GetTTL --
 	// ttlcache.go) cachedGatewayPeerIP (agent_netbird_gate.go) uses for the

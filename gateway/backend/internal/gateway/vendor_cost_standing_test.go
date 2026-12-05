@@ -284,7 +284,6 @@ func TestVendorStandingReplacedOnReResolve(t *testing.T) {
 	}
 	// Without a standing on the context nothing is kept and nothing panics.
 	setServedVendorStanding(context.Background(), []LimitReading{vendorCostReading(5, 10)})
-	appendLimitStanding(context.Background(), vendorCostReading(5, 10))
 	if got := limitStandingFrom(context.Background()); got != nil {
 		t.Fatalf("standing without withLimitStanding = %+v, want nil", got)
 	}

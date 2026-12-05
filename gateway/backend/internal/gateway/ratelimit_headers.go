@@ -188,6 +188,30 @@ func (s *Server) rateLimitFiguresEntitled(ctx context.Context, token auth.Token,
 	if target.VendorShareUsageWithMembers {
 		return true
 	}
+	return s.vendorAccountUsageManagerCached(ctx, token, target)
+}
+
+// vendorAccountOperator reports whether the caller operates the account target was
+// routed through: its owner (from the target, no lookup) or a community manager of
+// the shared account (portal.VendorAccountUsageManager, through the same cache as
+// rateLimitFiguresEntitled). The vendor cost refusal tells an operator to raise the
+// account's limit itself rather than to ask the owner. A self-hosted target has no
+// operator; a failed lookup is not one.
+func (s *Server) vendorAccountOperator(ctx context.Context, token auth.Token, target routing.Target) bool {
+	if target.VendorAccountID == "" {
+		return false
+	}
+	if token.UserID != "" && token.UserID == target.VendorAccountOwnerUserID {
+		return true
+	}
+	return s.vendorAccountUsageManagerCached(ctx, token, target)
+}
+
+// vendorAccountUsageManagerCached is portal.VendorAccountUsageManager for the
+// caller on target's account, cached per principal and account for
+// rateLimitEntitlementTTL (a failure, read as false, for
+// rateLimitEntitlementErrorTTL). No portal is false.
+func (s *Server) vendorAccountUsageManagerCached(ctx context.Context, token auth.Token, target routing.Target) bool {
 	if s.Portal == nil {
 		return false
 	}

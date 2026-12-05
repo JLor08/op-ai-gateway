@@ -302,12 +302,12 @@ func (s *Server) writeVoiceCoLoadRefusal(gateCtx context.Context, w http.Respons
 	if code == codeLimitVendorCostExceeded {
 		// A leg's vendor cost limit: 429 with the per-kind sentence, and no retry,
 		// as the /v1 endpoints answer it (writeVendorCostRefusal).
-		var kind portal.VendorLimitKind
+		message := vendorCostLimitMessage("", false)
 		if vcl, ok := asVendorCostLimit(err); ok {
-			kind = vcl.Kind
+			message = vcl.Message()
 		}
 		w.Header().Set("X-Should-Retry", "false")
-		writeJSON(w, http.StatusTooManyRequests, apierror.Response(code, vendorCostLimitMessage(kind), ""))
+		writeJSON(w, http.StatusTooManyRequests, apierror.Response(code, message, ""))
 		return
 	}
 	writeVoiceChatRefusal(w, code)

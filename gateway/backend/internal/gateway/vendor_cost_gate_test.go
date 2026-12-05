@@ -31,6 +31,16 @@ type fakeVendorLimits struct {
 	byAccount map[string][]portal.VendorLimitReading
 	err       error
 	asked     []string
+	// managers, when set, answers VendorAccountUsageManager: the user ids that
+	// manage every account. Nil asks the wrapped portal.
+	managers map[string]bool
+}
+
+func (f *fakeVendorLimits) VendorAccountUsageManager(ctx context.Context, principal auth.Token, accountID string) (bool, error) {
+	if f.managers == nil {
+		return f.API.VendorAccountUsageManager(ctx, principal, accountID)
+	}
+	return f.managers[principal.UserID], nil
 }
 
 func (f *fakeVendorLimits) VendorLimitsFor(_ context.Context, _ auth.Token, accountID string) ([]portal.VendorLimitReading, error) {
@@ -417,18 +427,154 @@ func TestVendorGateHTTPResponsesCodexShape(t *testing.T) {
 }
 
 func TestVendorCostLimitMessages(t *testing.T) {
-	for kind, want := range map[portal.VendorLimitKind]string{
-		portal.VendorLimitBudget:  "vendor cost budget exceeded; ask your gateway administrator to raise it",
-		portal.VendorLimitPerUser: "your share of this vendor account is used up; ask the account owner to raise it",
-		portal.VendorLimitTotal:   "this vendor account's cost limit is reached; ask the account owner to raise it",
+	for _, tc := range []struct {
+		kind     portal.VendorLimitKind
+		operator bool
+		want     string
+	}{
+		{portal.VendorLimitBudget, false, "vendor cost budget exceeded; ask your gateway administrator to raise it"},
+		{portal.VendorLimitPerUser, false, "your share of this vendor account is used up; ask the account owner to raise it"},
+		{portal.VendorLimitTotal, false, "this vendor account's cost limit is reached; ask the account owner to raise it"},
+		// Ruling R5: an operator of the account is told to raise its total itself.
+		{portal.VendorLimitTotal, true, "this vendor account's cost limit is reached; raise it in the account's limits"},
+		// Operator words only the total: the budget and the per-user cap are not
+		// the operator's to raise (the owner is exempt from the per-user cap).
+		{portal.VendorLimitBudget, true, "vendor cost budget exceeded; ask your gateway administrator to raise it"},
+		{portal.VendorLimitPerUser, true, "your share of this vendor account is used up; ask the account owner to raise it"},
 	} {
-		err := &VendorCostLimitError{Kind: kind}
-		if got := completionErrorResponse(err).Error.Message; got != want {
-			t.Errorf("%s: message = %q, want %q", kind, got, want)
+		err := &VendorCostLimitError{Kind: tc.kind, Operator: tc.operator}
+		if got := completionErrorResponse(err).Error.Message; got != tc.want {
+			t.Errorf("%s operator=%v: message = %q, want %q", tc.kind, tc.operator, got, tc.want)
 		}
 		if completionHTTPStatus(err) != http.StatusTooManyRequests || completionErrorCode(err) != "limit.vendor_cost_exceeded" {
-			t.Errorf("%s: status/code = %d/%s", kind, completionHTTPStatus(err), completionErrorCode(err))
+			t.Errorf("%s: status/code = %d/%s", tc.kind, completionHTTPStatus(err), completionErrorCode(err))
 		}
+	}
+}
+
+// The total-cap refusal carries whether the caller operates the blocked account:
+// the owner (from the target) and a community manager (the cached portal lookup)
+// do, any other principal does not. Other kinds never ask.
+func TestVendorGateTotalRefusalKnowsTheOperator(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		user     string
+		kind     portal.VendorLimitKind
+		operator bool
+	}{
+		{"owner", vgOwner, portal.VendorLimitTotal, true},
+		{"co-manager", "usr_cm", portal.VendorLimitTotal, true},
+		{"member", "usr_member", portal.VendorLimitTotal, false},
+		{"per-user cap of a member", "usr_cm", portal.VendorLimitPerUser, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newVendorGateServer(t)
+			f := installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+				"acc_a": {vendorReading(tc.kind, "acc_a", portal.VendorLimitBlocked)},
+				"acc_b": {vendorReading(tc.kind, "acc_b", portal.VendorLimitBlocked)},
+			})
+			f.managers = map[string]bool{"usr_cm": true}
+			owner := vgToken()
+			req := inference.Request{Model: vgGroupModel, APIFlavor: "openai_chat_completions"}
+			target, err := srv.Resolver.Resolve(ctx, owner, req)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			caller := owner
+			caller.UserID = tc.user
+			_, _, err = srv.vendorCostGate(ctx, &caller, req, target)
+			wantVendorCostLimit(t, err, tc.kind)
+			vcl, _ := asVendorCostLimit(err)
+			if vcl.Operator != tc.operator {
+				t.Fatalf("Operator = %v, want %v", vcl.Operator, tc.operator)
+			}
+		})
+	}
+}
+
+// An owner blocked by the account's total cap reads the operator sentence in
+// every refusal shape: the JSON 429, the Anthropic billing_error block and the
+// Codex usage_limit_reached block with its promo prefix.
+func TestVendorGateHTTPTotalOperatorSentence(t *testing.T) {
+	const want = "this vendor account's cost limit is reached; raise it in the account's limits"
+	srv, stub := newVendorGateHTTPServer(t)
+	installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_a": {vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitBlocked)},
+	})
+
+	rec := vgPost(t, srv, "/v1/chat/completions", `{"model":"a/`+vgUpstream+`","messages":[{"role":"user","content":"hi"}]}`)
+	var chat struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &chat); err != nil || rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("chat: status %d, decode %v; body = %s", rec.Code, err, rec.Body.String())
+	}
+	if chat.Error.Code != "limit.vendor_cost_exceeded" || chat.Error.Message != want {
+		t.Fatalf("chat error = %+v", chat.Error)
+	}
+
+	rec = vgPost(t, srv, "/v1/messages", `{"model":"a/`+vgUpstream+`","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	var messages limitBlockedBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &messages); err != nil || rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("messages: status %d, decode %v; body = %s", rec.Code, err, rec.Body.String())
+	}
+	if messages.Error.Message != want {
+		t.Fatalf("messages message = %q, want %q", messages.Error.Message, want)
+	}
+
+	rec = vgPost(t, srv, "/v1/responses", `{"model":"a/`+vgUpstream+`","input":"hi"}`)
+	var codex codexLimitBlockedBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &codex); err != nil || rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("responses: status %d, decode %v; body = %s", rec.Code, err, rec.Body.String())
+	}
+	if codex.Error.Message != want {
+		t.Fatalf("codex message = %q, want %q", codex.Error.Message, want)
+	}
+	if promo := rec.Header().Get("X-Codex-Promo-Message"); promo != "OP AI Gateway: "+want {
+		t.Fatalf("promo = %q", promo)
+	}
+	assertVendorRefusalNothingRecorded(t, srv, stub)
+}
+
+// A failing limits read is logged once per account per interval, not once per
+// request: the portal serves the cached failure to every request of an outage.
+func TestVendorGateLimitsReadFailureWarnThrottled(t *testing.T) {
+	srv, _ := newVendorGateServer(t)
+	f := installVendorLimits(srv, nil)
+	f.err = errors.New("config read failed")
+	buf, restore := withCapturedSlog(t)
+	defer restore()
+	for range 3 {
+		if _, _, err := gateResolve(t, srv, vgGroupModel); err != nil {
+			t.Fatalf("gate: %v, want fail open", err)
+		}
+	}
+	n := 0
+	for _, r := range buf.Snapshot() {
+		if r.Level == "WARN" && strings.Contains(r.Msg, "vendor cost limits could not be read") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("warn lines = %d, want 1 for three requests in one interval", n)
+	}
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	if !srv.shouldLogVendorLimitsReadFailure("acc_x", now) {
+		t.Fatal("first failure of acc_x not logged")
+	}
+	if srv.shouldLogVendorLimitsReadFailure("acc_x", now.Add(vendorLimitsReadWarnInterval-time.Second)) {
+		t.Fatal("second failure of acc_x within the interval logged")
+	}
+	if !srv.shouldLogVendorLimitsReadFailure("acc_y", now.Add(time.Second)) {
+		t.Fatal("another account's failure suppressed")
+	}
+	if !srv.shouldLogVendorLimitsReadFailure("acc_x", now.Add(vendorLimitsReadWarnInterval)) {
+		t.Fatal("acc_x failure after the interval not logged")
 	}
 }
 
@@ -444,7 +590,7 @@ func TestVendorGateUnknownKindRefusesWithoutFallback(t *testing.T) {
 	if asked := f.askedAccounts(); !reflect.DeepEqual(asked, []string{"acc_a"}) {
 		t.Fatalf("asked = %v, want [acc_a]: an unknown kind moves nowhere", asked)
 	}
-	if got := vendorCostLimitMessage("future_kind"); got == vendorCostLimitMessage(portal.VendorLimitBudget) {
+	if got := vendorCostLimitMessage("future_kind", false); got == vendorCostLimitMessage(portal.VendorLimitBudget, false) {
 		t.Fatalf("an unknown kind is worded as the budget: %q", got)
 	}
 	// A known kind outranks an unknown one.

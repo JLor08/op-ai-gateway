@@ -49,26 +49,40 @@ const codeLimitVendorCostExceeded = "limit.vendor_cost_exceeded"
 
 // VendorCostLimitError is the refusal of a request whose vendor cost limit is
 // used up past its tolerance and which has no allowed target left. Kind is the
-// blocking limit's kind and Reading its reading (period and reset).
+// blocking limit's kind and Reading its reading (period and reset). Operator is
+// set when the caller operates the blocked account (its owner or a community
+// manager, vendorAccountOperator); it is asked only for an account total, the one
+// account limit an operator is subject to and can raise.
 type VendorCostLimitError struct {
-	Kind    portal.VendorLimitKind
-	Reading portal.VendorLimitReading
+	Kind     portal.VendorLimitKind
+	Reading  portal.VendorLimitReading
+	Operator bool
 }
 
 func (e *VendorCostLimitError) Error() string {
-	return codeLimitVendorCostExceeded + ": " + vendorCostLimitMessage(e.Kind)
+	return codeLimitVendorCostExceeded + ": " + e.Message()
+}
+
+// Message is the refusal sentence the client is shown (vendorCostLimitMessage).
+func (e *VendorCostLimitError) Message() string {
+	return vendorCostLimitMessage(e.Kind, e.Operator)
 }
 
 // vendorCostLimitMessage is the refusal sentence of a block of kind. It names
 // the limit and whom to ask, never an amount: another user's spend must not
-// leak through it. A kind this gateway does not know gets a neutral sentence.
-func vendorCostLimitMessage(kind portal.VendorLimitKind) string {
+// leak through it. An operator of the account blocked by its total is told to
+// raise it in the account's limits instead of asking the owner. A kind this
+// gateway does not know gets a neutral sentence.
+func vendorCostLimitMessage(kind portal.VendorLimitKind, operator bool) string {
 	switch kind {
 	case portal.VendorLimitBudget:
 		return "vendor cost budget exceeded; ask your gateway administrator to raise it"
 	case portal.VendorLimitPerUser:
 		return "your share of this vendor account is used up; ask the account owner to raise it"
 	case portal.VendorLimitTotal:
+		if operator {
+			return "this vendor account's cost limit is reached; raise it in the account's limits"
+		}
 		return "this vendor account's cost limit is reached; ask the account owner to raise it"
 	default:
 		return "a vendor cost limit is reached; ask your gateway administrator"
@@ -117,6 +131,18 @@ func reResolvePassesThrough(err error) bool {
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// vendorLimitsReadWarnInterval throttles the gate's "limits could not be read"
+// Warn to one per account per interval: a failed configuration read is cached
+// only briefly in the portal, and every request during an outage reads that
+// cached failure.
+const vendorLimitsReadWarnInterval = time.Minute
+
+// shouldLogVendorLimitsReadFailure reports whether the gate logs a failed limits
+// read for accountID at now (warnThrottle, ttlcache.go).
+func (s *Server) shouldLogVendorLimitsReadFailure(accountID string, now time.Time) bool {
+	return s.vendorLimitsWarn.ShouldLog(accountID, now, vendorLimitsReadWarnInterval)
+}
+
 // vendorCostGate checks target, as resolved for req, against the vendor cost
 // limits of token's principal (see the comment at the top of this file). It
 // returns the target that serves the request -- target itself, another member of
@@ -136,7 +162,9 @@ func (s *Server) vendorCostGate(ctx context.Context, token *auth.Token, req infe
 	for {
 		readings, err := s.Portal.VendorLimitsFor(ctx, *token, target.VendorAccountID)
 		if err != nil {
-			slog.Warn("vendor cost limits could not be read; allowing the request", "account", target.VendorAccountID, "model", req.Model, "err", err)
+			if s.shouldLogVendorLimitsReadFailure(target.VendorAccountID, time.Now()) {
+				slog.Warn("vendor cost limits could not be read; allowing the request", "account", target.VendorAccountID, "model", req.Model, "err", err)
+			}
 			return target, nil, nil
 		}
 		blocked, ok := blockingVendorReading(readings)
@@ -145,6 +173,12 @@ func (s *Server) vendorCostGate(ctx context.Context, token *auth.Token, req infe
 		}
 		refusal := &VendorCostLimitError{Kind: blocked.Kind, Reading: blocked}
 		if first == nil {
+			// Only the first refusal can reach the client with an account
+			// total's sentence (a later member's ends in first), so only it
+			// asks who operates the account.
+			if blocked.Kind == portal.VendorLimitTotal {
+				refusal.Operator = s.vendorAccountOperator(ctx, *token, target)
+			}
 			first = refusal
 		}
 		switch blocked.Kind {
@@ -241,7 +275,7 @@ func writeVendorCostRefusal(w http.ResponseWriter, token auth.Token, apiFlavor s
 		return false
 	}
 	reading := LimitReading{Period: vcl.Reading.Period, Reset: vcl.Reading.Reset}
-	message := vendorCostLimitMessage(vcl.Kind)
+	message := vcl.Message()
 	now := time.Now()
 	switch apiFlavor {
 	case inference.APIFlavorAnthropicMessages:

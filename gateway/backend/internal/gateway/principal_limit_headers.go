@@ -302,18 +302,6 @@ func limitStandingFrom(ctx context.Context) LimitStanding {
 	return slices.Clone(b.s)
 }
 
-// appendLimitStanding appends readings to the standing ctx carries. Without one
-// (a path whose success writers describe no standing) it does nothing.
-func appendLimitStanding(ctx context.Context, readings ...LimitReading) {
-	b, _ := ctx.Value(limitStandingKey{}).(*limitStandingBox)
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.s = append(b.s, readings...)
-}
-
 // setServedVendorStanding replaces the vendor readings of the standing ctx carries
 // with readings, the served target's. A request can resolve more than once (a
 // native passthrough that declines to the translate path, a vendor group failover),

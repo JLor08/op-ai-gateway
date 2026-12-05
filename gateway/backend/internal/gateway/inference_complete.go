@@ -1223,7 +1223,7 @@ func completionErrorResponse(err error) apierror.Body {
 		message = "a live transcription session is already active for this model; retry once it ends"
 	}
 	if vcl, ok := asVendorCostLimit(err); ok {
-		message = vendorCostLimitMessage(vcl.Kind)
+		message = vcl.Message()
 	}
 	return apierror.Response(code, message, "")
 }
