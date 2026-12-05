@@ -2038,6 +2038,11 @@ paths:
       tags: [portal]
       summary: Own usage analytics (fleet-wide with `admin` scope + scope=all)
       description: >-
+        The optional query parameter `compare_model` names an API model; each row then
+        carries `compare_cost_usd` (what its tokens would have cost at that model's list
+        price; absent for a row that is not token-metered) and `compare_cost_estimated`
+        (true when the cache split was simulated). An id the price table does not price is
+        400 `usage.compare_model_unknown`. A failed compare read leaves the fields out.
         A row of a llama.cpp RPC cluster request carries `energy_parts` (absent on every
         other row): one object per host, head first, with `role` (`head` or `member`),
         `server_name` (only for a server the caller may see; a hidden member keeps its
@@ -2059,6 +2064,11 @@ paths:
     get:
       tags: [portal]
       summary: Usage grouped (by model/server/…)
+      description: >-
+        The optional query parameter `compare_model` names an API model; each group then
+        carries `compare_cost_usd` (the sum of its rows' values; absent for a group of only
+        non-token-metered rows) and `compare_cost_estimated`. An id the price table does
+        not price is 400 `usage.compare_model_unknown`.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -2218,6 +2228,20 @@ paths:
                 properties:
                   data: { $ref: '#/components/schemas/ModelImageOptions' }
         '400': { $ref: '#/components/responses/BadRequest' }
+  /api/portal/pricing/models:
+    get:
+      tags: [portal]
+      summary: Models the Activity view can compare its cost with (scope gateway:use)
+      description: >-
+        The effective price table (snapshot or loaded list, plus admin overrides): every
+        model with a usable price, sorted by `id`. Prices are effective USD per 1M tokens;
+        a cache price of 0 is reported as the input price, and an entry priced 0/0 is
+        left out. Answers `{data: [{id, has_cache_read, has_cache_write, input_per_mtok,
+        output_per_mtok, cache_read_per_mtok, cache_write_per_mtok}]}`. A failure is 500
+        `pricing.models_failed`.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/model-voices:
     get:
       tags: [portal]
