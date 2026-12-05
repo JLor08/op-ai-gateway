@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -357,6 +358,8 @@ type atomicSystemSettingsStore interface {
 var (
 	_ atomicSystemSettingsStore = (*MemorySystemSettings)(nil)
 	_ atomicSystemSettingsStore = (*store.SQLiteStore)(nil)
+	_ PriceListStore            = (*MemorySystemSettings)(nil)
+	_ PriceListStore            = (*store.SQLiteStore)(nil)
 )
 
 // UIPreferencesStore persists per-user UI preferences as opaque key/JSON-value
@@ -882,6 +885,15 @@ type netbirdState struct {
 }
 
 type Service struct {
+	// priceTableWarned limits the corrupt-price-overrides warning to one log line.
+	priceTableWarned atomic.Bool
+	// priceLists stores the admin-loaded price list (nil: none can be stored).
+	priceLists PriceListStore
+	// priceCache memoises priceTable, see service_vendor_pricing.go.
+	priceCache priceTableCache
+	// vendorCostCaches holds the subscription cost resolver's calibrations and
+	// window indexes, see vendor_cost_resolver.go. Display only.
+	vendorCostCaches vendorCostCaches
 	// vendorCooldowns is the routing limit-cooldown registry (nil: none shown).
 	vendorCooldowns   *routing.VendorLimitCooldowns
 	users             UserReader
@@ -980,6 +992,9 @@ type Service struct {
 	// vendor (in memory, zero value ready), so the on-view lazy usage refresh can
 	// skip a pull that is still fresh (see vendorUsagePullTracker).
 	vendorUsagePulls vendorUsagePullTracker
+	// vendorAutoPulls is the traffic-coupled usage pull's single-flight set and the
+	// credit-reading prune throttle (zero value ready).
+	vendorAutoPulls vendorAutoPullState
 	// vendorGroupPulls is the in-memory throttle of the group-triggered usage pull
 	// (RequestVendorUsagePull; zero value ready).
 	vendorGroupPulls vendorGroupPullState
@@ -1075,6 +1090,7 @@ func NewService(deps ServiceDeps) *Service {
 		routes:            deps.Routes,
 		models:            deps.ModelLister,
 		settings:          deps.SystemSettings,
+		priceLists:        priceListStoreOf(deps.SystemSettings),
 		uiPrefs:           deps.UIPrefs,
 		captures:          deps.Captures,
 		chats:             deps.Chats,
@@ -2581,6 +2597,7 @@ func (s *Service) Usage(principal auth.Token, q usage.Query) (usage.Page, error)
 		return page, fmt.Errorf("usage: %w", err)
 	}
 	s.attachUsageCost(context.Background(), principal, page.Data)
+	s.attachVendorCost(context.Background(), principal, page.Data)
 	s.attachUsageAccountNames(context.Background(), principal, page.Data)
 	if len(page.Data) == 0 || s.captures == nil {
 		return page, nil
@@ -2640,6 +2657,18 @@ func (s *Service) UsageStats(principal auth.Token, q usage.Query) (usage.Stats, 
 	for _, b := range s.filteredServerMemberParts(ctx, q, "") {
 		stats.Totals.TotalEnergyWh += b.EnergyWh
 		stats.Totals.TotalCostEUR += b.EnergyWh / 1000 * s.resolveUsagePrice(ctx, b.Host, sysDefault)
+	}
+	// Vendor cost is best-effort like the energy cost: a failed read leaves the
+	// vendor totals at zero rather than failing the tiles.
+	if buckets, err := s.usage.VendorTokenSums(ctx, q, ""); err != nil {
+		log.Printf("portal: vendor token sums failed: %v", err)
+	} else {
+		sums := s.priceVendorBuckets(ctx, q, "", buckets)[""]
+		stats.Totals.TotalAPIEquivUSD = sums.APIEquivUSD
+		stats.Totals.TotalVendorCostEUR = sums.CostEUR
+		stats.Totals.TotalVendorCostUSD = sums.CostUSD
+		stats.Totals.VendorUnpricedRequests = sums.Unpriced
+		stats.Totals.TotalVendorCostEstimated = sums.Estimated
 	}
 	return stats, nil
 }

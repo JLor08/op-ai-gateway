@@ -28,7 +28,10 @@ type Query struct {
 	// concerns stay independent; a non-admin's FilterUserID is ignored.
 	FilterUserID string
 	Model        string // exact match on model
-	Server       string // free-text: case-insensitive substring over server_name (host fallback)
+	// AccountID is an exact filter on the vendor account that served the row
+	// (usage_events.account_id); "" = no filter.
+	AccountID string
+	Server    string // free-text: case-insensitive substring over server_name (host fallback)
 	// ServerExact pins a single server by its EXACT (case-insensitive) server_name,
 	// with NO host fallback and NO substring — used by the per-server Performance
 	// view so a server named "prod" does not also match "prod-eu". Applied in
@@ -81,6 +84,12 @@ type Query struct {
 	// streamed rows, "false" = only non-streamed, "" (or anything else) = no filter.
 	Stream   string
 	From, To time.Time // window on created_at; zero = open end
+	// TZOffsetMinutes is the viewer's offset from UTC in minutes (east
+	// positive, e.g. 60 for CET). Only VendorTokenSums' groupBy "day" reads
+	// it: the bucket key is the local calendar day of created_at at it. One
+	// fixed offset for every row (no DST rule): the caller passes the
+	// viewer's offset at the end of the range.
+	TZOffsetMinutes int
 	// TimeFrom/TimeTo are additional lower/upper created_at bounds, ANDed with the
 	// range-derived From/To. Zero = no extra bound.
 	TimeFrom, TimeTo time.Time
@@ -168,6 +177,43 @@ type GroupBucket struct {
 	MemberParts bool
 }
 
+// LongContextPromptTokens is the prompt size (input + cache read + cache
+// write) above which a request is priced at the long-context tier. It mirrors
+// pricing.LongContext, which this package cannot import; a portal test pins
+// the two together.
+const LongContextPromptTokens = 200000
+
+// VendorGroupDay is VendorTokenSums' groupBy for the local calendar day: the
+// bucket Key is VendorDayKey(created_at, Query.TZOffsetMinutes). It is not a
+// UsageGroups dimension.
+const VendorGroupDay = "day"
+
+// VendorDayKey is the local calendar day ("2006-01-02") of t at offset
+// minutes east of UTC.
+func VendorDayKey(t time.Time, offsetMinutes int) string {
+	return t.UTC().Add(time.Duration(offsetMinutes) * time.Minute).Format(time.DateOnly)
+}
+
+// VendorTokenBucket is the token sum of the token-metered vendor rows that
+// share (Key, AccountID, ProviderModel, LongContext, WindowResetAt,
+// WindowMinutes). The portal prices each bucket at read time; LongContext
+// carries the per-row tier decision so summing rows never moves a request
+// across the tier boundary. WindowResetAt/WindowMinutes are the rows'
+// subscription window (nil / 0 unknown); FirstAt/LastAt the created_at span of
+// the bucket's rows, which lets the portal place rows without a window (or on
+// a credit plan) in time.
+type VendorTokenBucket struct {
+	Key                                                       string // group value; "" when groupBy == ""
+	AccountID                                                 string
+	ProviderModel                                             string // the model the row was priced on: provider_model, else model
+	LongContext                                               bool   // input+cached+write > LongContextPromptTokens on each row
+	WindowResetAt                                             *time.Time
+	WindowMinutes                                             int
+	FirstAt, LastAt                                           time.Time
+	Requests                                                  int
+	InputTokens, OutputTokens, CachedTokens, CacheWriteTokens int64
+}
+
 // Row is a read DTO: the full Event plus the resolved owner name, which is
 // filled only for ScopeAll queries. Event stays untouched; UserName is read-only.
 type Row struct {
@@ -189,6 +235,26 @@ type Row struct {
 	// cluster request -- the head first, then its members -- resolved at read
 	// time by the portal layer; nil (absent on the wire) for every other row.
 	EnergyParts []RowEnergyPart `json:"energy_parts,omitempty"`
+	// APIEquivUSD is what the row's tokens cost at the vendor's list price
+	// (nil when the model is unpriced or the row is not a token-metered vendor
+	// row); VendorCost/VendorCostUnit/VendorCostMethod carry the money actually
+	// attributed to the vendor request. All four are display-only, resolved at
+	// read time by the portal layer and never selected or stored; CostEUR keeps
+	// meaning energy cost only. VendorCostUnit is "EUR" or "USD"; the method is
+	// api_price|learned|fallback_learned|manual|none.
+	APIEquivUSD      *float64 `json:"api_equiv_usd,omitempty"`
+	VendorCost       *float64 `json:"vendor_cost,omitempty"`
+	VendorCostUnit   string   `json:"vendor_cost_unit,omitempty"`
+	VendorCostMethod string   `json:"vendor_cost_method,omitempty"`
+	// VendorCostFactor and VendorCostEvidenceUSD are the evidence of a
+	// subscription row's cost (Activity tooltip), transient like the four
+	// above: the factor the row was priced with (window points, or credits,
+	// per USD; learned, fallback_learned and manual) and the API-equivalent
+	// spend that factor was learned from (learned and fallback_learned only,
+	// and only for a viewer who may operate the account or an admin).
+	// nil for every other row.
+	VendorCostFactor      *float64 `json:"vendor_cost_factor,omitempty"`
+	VendorCostEvidenceUSD *float64 `json:"vendor_cost_evidence_usd,omitempty"`
 }
 
 // RowEnergyPart is one host's energy part of a cluster request as the
@@ -265,6 +331,18 @@ type StatTotals struct {
 	// implementations (SQL/memory) never populate it, since pricing needs
 	// the routing + system-settings stores this package does not depend on.
 	TotalCostEUR float64 `json:"total_cost_eur"`
+	// The vendor fields are set ONLY by the portal layer, like TotalCostEUR:
+	// TotalAPIEquivUSD is the token-metered vendor rows at the models' list
+	// prices; TotalVendorCostEUR/TotalVendorCostUSD the money attributed to
+	// api-key accounts (USD only the part that could not be converted to EUR);
+	// VendorUnpricedRequests the vendor requests whose model has no price.
+	// TotalVendorCostEstimated is true when the vendor cost holds a
+	// subscription share (an estimate); api-key cost alone is exact.
+	TotalAPIEquivUSD         float64 `json:"total_api_equiv_usd"`
+	TotalVendorCostEUR       float64 `json:"total_vendor_cost_eur"`
+	TotalVendorCostUSD       float64 `json:"total_vendor_cost_usd"`
+	VendorUnpricedRequests   int     `json:"vendor_unpriced_requests"`
+	TotalVendorCostEstimated bool    `json:"total_vendor_cost_estimated"`
 }
 
 // Stats is the aggregate response: tile totals plus two speed histograms.

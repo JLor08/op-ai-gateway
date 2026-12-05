@@ -1593,5 +1593,6 @@ func (s *Service) DeleteVendorAccount(ctx context.Context, principal auth.Token,
 	}
 	s.vendorUsagePulls.forget(acc.ID)
 	s.vendorGroupPulls.forget(acc.ID)
+	s.vendorAutoPulls.forget(acc.ID)
 	return true, nil
 }

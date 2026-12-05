@@ -1133,8 +1133,9 @@ learns one more kind of request.
   (§3.9 item 12) and a vendor answer that refuses a question is the gateway's 422 `systemone.refused`.
 - **Usage.** The row carries the serving `AccountID`, the route in `provider_path` (`/v1/decisions` for both
   routes, since both reach the vendor's endpoint) and the tokens read from the answer, **cached and cache-write
-  tokens included**. The **cost is 0**: the gateway's cost is derived from a mapping's energy and price-per-kWh,
-  which a vendor target does not have, and there is **no per-model pricing table** for vendor models.
+  tokens included**. The row's own **`cost_eur` is 0**: the gateway's energy cost is derived from a mapping's energy
+  and price-per-kWh, which a vendor target does not have. The vendor-side cost is a separate, read-time figure
+  priced from the price table (§5.6).
 - **No ChatGPT subscription.** The subscription backend (`chatgpt.com/backend-api/codex`) has no Decisions
   endpoint, so a subscription account is never a candidate and the seed catalog gives it no decision model. This
   follows what OpenAI's own Codex client does: it calls `https://api.openai.com/v1/decisions` with an **API key
@@ -1679,8 +1680,8 @@ token set, then the merge over the stored row and the store write) and
 `fetchCompatibleVendorUsage` for an OpenRouter or Kilo api key (the fetch with the
 opened key, then the store write of the snapshot as fetched, no merge; see the
 api-key pull below). Both are fail-soft and both have the same two callers.
-Nothing else triggers them: there is no background job and no startup step (a
-background refresher is a deferred follow-up, §5.4).
+Nothing else triggers them but the owner's opt-in **traffic-coupled pull** (§5.5): there
+is no timer, no background job and no startup step.
 
 1. **As the last, best-effort step of `RefreshVendorAccountModels`** (§6), so it
    runs wherever that does: on the explicit `POST .../models/refresh` ("Modelle
@@ -1950,16 +1951,18 @@ is on, so a deployment that leaves the flag off never makes the request. Because
 shows only what the gateway has already learned, its figures move with the served
 requests and the active pulls (§5.5), not with the vendor's own changes.
 
-**Deferred.** API-key accounts carry no subscription window; absolute €/$ spend
-accounting is deferred, and so are OpenRouter's period and free-tier figures and a
-Kilo organization's balance. A **background refresher** — a periodic active pull
-that would keep every OpenAI-subscription or OpenRouter/Kilo account's snapshot
-current without anyone opening its view — is deliberately **not** built, and would be an opt-in, default-off follow-up. The
-usage endpoint is reverse-engineered and ToS-restricted like the rest of the
-subscription path (§10), so the gateway asks it only when a person looks (§5.5:
-human-correlated and capped by the TTL), never on an idle timer: the usage is
-refreshed when somebody opens or refreshes it, or when the account is refreshed or
-connected.
+**Deferred.** API-key accounts carry no subscription window. A request's cost on a
+vendor account is priced at read time from the price table and shown beside the
+energy cost (§5.6); the account's own spend counter is not tracked, and neither are
+OpenRouter's period and free-tier figures or a Kilo organization's balance.
+
+**No timer.** There is no periodic refresher that would keep every account's snapshot
+current on an idle clock. The usage endpoint is reverse-engineered and ToS-restricted
+like the rest of the subscription path (§10), so the gateway asks it only when the
+account is in use or a person looks: when somebody opens or refreshes the usage
+(§5.5: human-correlated and capped by the TTL), when the account is refreshed or
+connected, and, for an account whose owner switched it on, after a request the
+account served (the **traffic-coupled pull**, §5.5). An idle account is never asked.
 
 ### 5.5 The dedicated usage refresh and its lazy TTL
 
@@ -2021,6 +2024,284 @@ vendor_account.usage_refresh_failed`).
 when the detail view of an account it can ask (an OpenAI subscription, an OpenRouter
 or Kilo api key) opens — a cheap stored read while the TTL holds — and the `?force=1`
 form from its refresh button. Nothing polls it.
+
+#### The traffic-coupled usage pull
+
+A subscription's cost share is learned from the vendor's window readings (§5.6), and
+a credit plan's from the usage pull's spend readings, so the figures must follow the
+account's own traffic rather than wait for someone to open its view. The per-account
+switch `auto_usage_refresh` (`vendor_accounts`, migration 122, **off by default**) makes
+a **served vendor request** start one background pull of that account's usage
+(`AutoRefreshVendorAccountUsage`, `internal/portal/vendor_usage_autopull.go`). It is
+set through `PUT .../price` (the first price stored turns it on unless the request
+says otherwise; a body with only `auto_usage_refresh` sets it with no price), by the
+owner or a co-manager who may operate the account.
+
+- **Trigger.** `recordUsage` calls it after a request whose recorded status is
+  `success` and whose target is a vendor account, right after the passive header
+  scrape. An error row is no sign the account is in use, so it never fires.
+- **Caller side, in memory only, never blocking.** The call books a per-account
+  **attempt slot of 10 minutes** (`vendorUsageAutoPullInterval`; an attempt counts
+  whatever its outcome, an ineligible account included) with single-flight per
+  account, and returns. A pull that someone else started within the interval (the
+  manual refresh, a models refresh, §5.5's TTL clock) also suppresses it. A restart
+  forgets the slots, costing at most one extra pull per account.
+- **The checks run in the background goroutine** under its own **15 s** context
+  (`vendorAutoPullTimeout`): the vendor-accounts master flag is on, the account exists,
+  its switch is on and it has an active pull. An account with the switch off therefore
+  costs one goroutine and two reads per interval and no vendor call. Then it runs
+  exactly the manual refresh's pull body (`pullVendorAccountUsage`), including the token
+  renewal through the gateway's locked refresher; there is no new auth logic. A failing
+  vendor or token refresh is retried at most once per interval. Store writes of the
+  pull are **detached** on their own **5 s** context (`vendorUsageStoreTimeout`), so a
+  vendor that answers just before the fetch deadline does not lose its snapshot.
+- **Changing the switch clears the slot**, so the next served request pulls at once.
+  Deleting the account drops it too.
+
+The reasoning for coupling to traffic rather than a timer: the pull is human- or
+traffic-correlated, so the gateway's request pattern towards the vendor's undocumented
+endpoint stays a function of real use, and an unused account is never polled. The cost
+is that a quiet account's snapshot is as old as its last use; the share is learned from
+readings taken around requests, so nothing needs the idle gap filled.
+
+### 5.6 Cost: price table and API-equivalent
+
+A vendor row has no energy, so its `cost_eur` stays `0` and nothing about it changes
+(budgets are energy-only, [Telemetry §8.4.5](telemetry-usage-observability.md#845-cost-and-currency)).
+What a vendor request costs in vendor terms is a **separate, read-time** figure, computed in
+`portal/service_vendor_cost.go` and never stored (no column on `usage_events`).
+
+**The price table (`internal/pricing`).** An immutable `Table` is a base list plus the
+admin's overrides. The base is the **admin price list** (below) when one is stored, else the
+**embedded snapshot** `litellm_snapshot.json`: a filtered copy of LiteLLM's
+`model_prices_and_context_window.json` at a pinned source commit (`_meta.source_commit`,
+`fetched_at`), reduced to the text models (LiteLLM `mode` `chat` or `responses`, the latter
+being the Responses-only Codex and `-pro` families) of the providers `openai`, `anthropic`,
+`gemini`, `xai` and `openrouter` and to the six numeric price fields (input, output,
+cache read, cache write, and the input/output price above 200k tokens). Prices are USD
+per token. `make update-model-prices` (`scripts/update-model-prices.sh`) regenerates the
+snapshot; the MIT license of the data is in `THIRD-PARTY-NOTICES.md`.
+
+- **`Lookup(vendor, model, accountPrefix)`**: an admin override matches by exact model name
+  first and wins even at 0; it matches **only** the exact name, so a dated request model
+  (`gpt-x-2026-01-01`) does not hit an undated override (`gpt-x`), and neither does a
+  prefixed or `<provider>/` form. Otherwise the first hit of: the exact name, `<provider>/<name>`
+  (`google` and `google_native` map to LiteLLM's `gemini`), the same two after stripping the
+  account's `model_prefix` plus `-`, then each of those with a trailing `-YYYY-MM-DD` or
+  `-YYYYMMDD` removed. A snapshot entry with **zero input and zero output price counts as
+  unpriced** and is skipped.
+- **`CostUSD(tokens)`**: input, output, cache read and cache write tokens at their prices; a
+  zero cache price falls back to the input price. A request whose prompt side (input + cache
+  read + cache write) exceeds **200,000** tokens uses the above-200k input/output price where
+  the entry has one. An aggregate is priced per request's tier (`CostUSDTier`), not by its
+  summed tokens.
+- **Overrides** are the system setting `vendor_model_price_overrides`: a JSON object
+  `{"<model>": {"input": …, "output": …, "cache_read"?: …, "cache_write"?: …}}` in **USD per
+  1M tokens** (`ParseOverrides`/`FormatOverrides`); an unknown field, a missing input or
+  output, or a negative or non-finite value is `400 system.price_overrides_invalid`.
+
+**The admin price list** replaces the embedded snapshot without a release. It is one stored
+row (`pricing_price_list`, migration 121), changed only when an admin acts, never on a timer:
+`POST /api/system/price-list/load` fetches the URL in the setting `pricing_source_url` (default:
+LiteLLM's raw `main` file; http or https only, redirects to other schemes refused),
+`POST /api/system/price-list/upload` takes a multipart file (field `file`), and `DELETE
+/api/system/price-list` returns to the built-in snapshot. All four routes (with `GET`, the
+status) are admin-only. **Load now fetches whatever host the URL names, internal hosts
+included** (no address filter): only a system admin can set `pricing_source_url` or trigger
+the load, and the answer echoes only the HTTP status of a non-2xx response or the transport
+error, never the fetched body (a 2xx body that is no price list yields `400
+price_list.invalid` with the JSON parse error, which names at most the offending character).
+Either input passes through `pricing.FilterLiteLLM`, so the stored
+body has the snapshot's shape; the limits are 20 MB and a 30 s fetch. The table is memoised
+on the overrides and the list's identity, and a read or parse failure falls back to the
+embedded table or to no overrides (one warning), so pricing never blocks a read.
+
+**What a row, a total and a group carry.** Only token-metered vendor rows (`account_id` set,
+empty `billing_unit`) are priced, at the effective provider model.
+
+- `api_equiv_usd`: the row's tokens at the list price, the same figure for every account type.
+- `vendor_cost` with `vendor_cost_unit` (`EUR` or `USD`) and `vendor_cost_method`: for an
+  **api-key** account the cost is the API-equivalent (method `api_price`), converted to EUR
+  when the system setting `currency_usd_per_eur` is positive and left in USD otherwise. A
+  **subscription** account whose owner entered a price gets its **share of the plan fee**
+  (methods `learned`, `fallback_learned` or `manual`, see "The subscription share"
+  below), converted the same way. A subscription account with no price, or a deleted
+  account, gets the API-equivalent only, method `none`.
+- A subscription row also carries `vendor_cost_factor` (the factor it was priced with) and,
+  for a learned factor, `vendor_cost_evidence_usd` (the API-equivalent spend that factor
+  was learned from), for the tooltip. That spend is the whole account's, so it is set only
+  when the viewer may operate the account (the owner, or a co-manager at `shared` or `full`)
+  or is an admin (admin or system admin, who may see every user's costs); a user who only
+  uses a shared account keeps the method and the
+  factor without it (`vendorEvidenceVisible`).
+- A model without a price carries no figure and counts toward `vendor_unpriced_requests`.
+- `GET /api/portal/usage/stats` totals `total_api_equiv_usd`, `total_vendor_cost_eur`,
+  `total_vendor_cost_usd` and `vendor_unpriced_requests`; `usage/groups` buckets carry
+  `api_equiv_usd`, `vendor_cost_eur`, `vendor_cost_usd` and `vendor_unpriced_requests`. Both
+  come from `usage.Store.VendorTokenSums` (token sums per group value, account, effective
+  model and long-context flag) priced by `priceVendorBuckets`, so a total does not depend on
+  a page of rows. EUR and USD totals stay apart when no factor is set. Each also carries an
+  estimate flag (`total_vendor_cost_estimated`, `vendor_cost_estimated`), set when the sum
+  holds a subscription share; the cost report's `estimated` is the same flag.
+
+**Display.** The portal shows one cost column: the energy cost plus the vendor cost, a `≈`
+before an estimated vendor figure (`learned`, `fallback_learned` or `manual`) and `+ $ x` for a
+USD amount that could not be converted to EUR. A subscription row's tooltip names the
+API-equivalent, the method and the factor ("learned from $12.50 of use"); a subscription
+row without a price shows the API-equivalent as a hint instead.
+
+#### The subscription share
+
+A subscription's plan fee is flat, so what one request "cost" is an estimate: the request's
+API-equivalent, turned into its share of the plan fee through a factor learned from the
+vendor's own usage readings. It is computed at read time (`portal/vendor_cost_resolver.go`,
+`vendor_cost_calibration.go`), never stored, and never enters `cost_eur`, budgets or limits
+([ADR-126](../09-architecture-decisions.md#adr-126--the-subscription-share-is-a-read-time-estimate-from-a-learned-per-window-factor)).
+An account is priced by one of two plans, both carried as one rule, a request costs
+`api_equiv * factor / 100 * window_price`:
+
+- **Window plan** (the default). The vendor's long usage window, keyed by its reset time.
+  The factor `k` is **window percentage points per USD** of API-equivalent; the window
+  price is `monthly_price * window_minutes / (30.4375 * 1440)`.
+- **Credit plan**, below.
+
+**What is stored per request.** Migration 122 adds four columns to `usage_events`: the long
+window's used percent, its reset time, its length in minutes and a marker that the response
+also carried another model family's reading. They come from the upstream response headers of
+a vendor-account request (`parseVendorWindowReading`): for Anthropic the
+`anthropic-ratelimit-unified-7d-utilization` fraction (scaled to a percent) and
+`anthropic-ratelimit-unified-7d-reset`, with the fixed length of seven days; for OpenAI (Codex) the
+`x-codex-secondary-used-percent`, `x-codex-secondary-reset-at` and `x-codex-secondary-window-minutes`. The reset is normalised to
+whole seconds UTC so one window is one key. A row without a reading stores percent `-1`, no
+reset and length `0`, as does every row from before the migration, so the upgrade changes no
+figure. **VERIFY-LIVE:** the header reading is assumed to reflect the request **start**
+(response headers precede a stream's output); the constant `windowReadingAtStart` orders rows
+by their start time and flipping it orders them by their end and changes segment membership.
+It is unverified against a live vendor (§10).
+
+**Which readings count.** A row's reading counts for a window only when the row has an
+account, its percent is `>= 0`, its reset is set **and equals that window's end**; a row that
+carries another window's reset is not evidence for this one. A row marked as another model
+family's reading is left out of the readings, but its spend still counts.
+
+**Learning the factor.** Per window, the readings are put in time order; two consecutive
+readings no further apart than **10 minutes** form a segment, and the rows that started in
+`[reading a, reading b)` are that segment's spend, priced at the **current** price table (a
+corrected price list reprices the history, and so the factors). A segment is dropped when:
+
+- one of its rows is unpriced (an unpriced row breaks the segment);
+- the rise is `0` and so is the spend;
+- the rise is above `max(1 point, 3 * kPrev * spend)`, i.e. use outside the gateway, where
+  `kPrev` is the factor of the most recent **established** window among the 8 before this
+  one; with no earlier established factor (`kPrev == 0`) this outlier rule is off, and only
+  the next rule drops segments;
+- there is a rise but no gateway spend.
+
+The window's factor is `sum(rise) / sum(spend)` of the kept segments, and it is
+**established** once those segments hold at least **5 USD** of spend and **3 points** of
+rise. The previous-window chain is computed back to the account's first window, so a window's
+`kPrev` does not depend on how far a request looks back.
+
+**Which factor prices a row.**
+
+| Situation | Method | Factor |
+|---|---|---|
+| the row's own window is established | `learned` | that window's factor |
+| the window is not, an earlier established window exists among the 8 before it | `fallback_learned` | the most recent of them |
+| a row **without a usable window** (no reset, an unknown length, a window the index does not know): an established window ends at or before the row's time | `fallback_learned` | the most recent established window at or before the row |
+| nothing established | `manual` | the owner's manual factor, over an assumed window of **10 080 minutes** for a row without a window |
+| no manual factor either | `none` | the API-equivalent only |
+
+The price in force is the one valid at the window's start (at the row's time for a row
+without a window); **before the first price entry the earliest price applies**, since the
+subscription existed before its price was entered. A later change applies from its
+`valid_from` on, but a window (or credit period) is priced with the price in force at its
+**start**, so a change in the middle of a window or credit period takes effect with the next
+one (a v1 approximation; the row path and the aggregate path agree on it). The window index (each distinct reset with its length, read from the
+account's rows) is cached for 60 s. A calibration is cached on the Service keyed by the
+plan kind, the account, the window's reset and length, the account's vendor and model
+prefix and the **price-table version**: a **closed** window (its reset has passed) is kept
+for 24 h, the open one for 60 s. The account's prices are read fresh on every call, so a
+new price needs no cache expiry.
+
+#### Credit plans
+
+A Business-style account whose usage snapshot carries a spend control counted in credits
+is a **credit plan**: it is detected only when the snapshot's `spend_unit` starts with
+`credit` (any case) and `spend_limit` parses as a number above zero (a capped USD spend,
+OpenRouter's or Kilo's, is not one). Its "window" is the **credit period**, keyed by
+`spend_reset_at`:
+
+- The factor is **credits per USD** of API-equivalent, so a request costs
+  `api_equiv * k * monthly_price / spend_limit`, and the **manual factor means credits per
+  $1** for such an account.
+- The readings are the pulls' own. Every usage pull records the spend used and limit of the
+  snapshot **as fetched, before the merge** into the stored row, in
+  `vendor_account_credit_readings` (migration 122; one row per pull whose spend amounts
+  parse), kept **90 days** and pruned at most once an hour. Segments use a **20 minute**
+  gap, and rows are placed by their end time. The same established thresholds apply (5 USD,
+  3 credits) and the same outlier rule, window chain and fallbacks.
+- A period spans from the previous period's end (the first one from 31 days before its
+  reset, or an earlier first reading) to its own reset, so a row belongs to the period by
+  its creation time alone.
+
+#### Price entry and the usage pull
+
+The owner (or a co-manager at `shared`) enters the monthly price in the account's detail
+view ("Subscription price" panel, subscription accounts only; operate rights, since a
+member never sees it): `PUT .../price` appends an entry with a currency (`EUR` or `USD`), an
+optional manual factor and an optional `valid_from`, and the history is append-only
+([API Surface](../reference/api-surface.md#vendor-accounts-anbieter)). A `EUR` price is
+shown in EUR; a `USD` price converts to EUR when `currency_usd_per_eur` is set and stays
+USD otherwise. The same panel carries the switch for the traffic-coupled pull (§5.5); the
+switch works before any price exists, since a price is only worth something once readings
+accumulate.
+
+#### The cost report
+
+`GET .../costs` is the account-wide report behind the account's "Costs" panel
+(`VendorAccountCosts`, `service_vendor_cost_report.go`): every request the account served,
+**whoever sent it**, as **totals only** (no request, prompt or time). It is a new, narrow
+read, an aggregate over `usage_events` filtered by `account_id` behind the vendor **operate**
+gate (the owner, or a co-manager at `shared` or `full`; a member who can only use the account
+gets `403`, a stranger `404`): it does not widen the Activity scope, and every figure is
+priced through the same `priceVendorBuckets` path Activity's stats and groups use, so the
+numbers agree.
+
+- **Range.** `from` and `to` are snapped to whole **local days** at `tz_offset` (the client's
+  offset at `to`, one fixed offset for the whole range, so a DST change inside it shifts the
+  days beyond it by the difference): `from` to the start of its day, `to` to the end of its.
+  The default range is the 31 days before `to`; the longest is **400 days**. The report
+  never resolves finer than a day, so an operator cannot narrow it to time another user's
+  requests.
+- **Rows** are per local day, ISO week (Monday) or month; the optional **breakdown** is per
+  model or per user. A user is labelled by display name, otherwise by the **first 8
+  characters of the id, never the e-mail address** (the viewer is the owner or a
+  co-manager, not necessarily an admin); a service token's requests count under the
+  **service**, not the user, so nothing counts twice. A user or service that no longer exists
+  is flagged `deleted` (the portal names it from the key). The largest API-equivalent comes
+  first.
+- **Cost.** Each figure block carries the cost in its own unit (`EUR`, `USD` or empty when
+  nothing in it has a cost), with `cost_usd_extra` for a USD part that cannot be converted
+  next to a EUR cost (never summed into it) and `estimated` for a subscription share.
+  Unpriced requests count in requests and tokens only.
+- **Subscription extras** (priced subscription accounts only): the **value line** of the
+  month the report ends in (the month's API-equivalent against the monthly price in force,
+  as a ratio, `0` when a EUR price cannot be converted); for a window plan one **window
+  control figure** per window that overlaps the range, and for a credit plan the **credit
+  period total** (`spend_used / spend_limit` times the monthly price in force now).
+- **The window control figure** compares the window's observed rise (last minus first
+  reading, never negative) valued at the window price with the gateway's own summed
+  per-request cost in that window, which includes the requests carrying the window's reset
+  **and the window-less requests** created in its span (from its start, or the previous
+  window's reset if later, to its reset), whatever factor priced them; the difference (never
+  negative) is the part the gateway's requests do not explain, i.e. use outside the gateway
+  or estimation error. Each window figure covers the **whole window**, whatever the range.
+
+The portal's Costs panel shows the report with a day/week/month and a by-model/by-user
+toggle and these control lines; the dashboard's vendor card carries a one-line
+current-month cost for an account the viewer may operate, read through the same endpoint
+and polled with the card.
 
 ## 6. Dynamic model discovery and the model prefix
 
@@ -2804,6 +3085,12 @@ reasons are recorded deliberately, not in denial of them
   token — and let a discovery and a prefix re-label undo each other. The feature is an operator-only experiment, so
   one gateway process is assumed.
 
+**VERIFY-LIVE (subscription share).** The window reading a response's headers carry is assumed
+to reflect the request **start** (`windowReadingAtStart`, §5.6); the Anthropic `7d` header shape
+and the Codex `secondary` window headers are reverse-engineered like the usage endpoints, and a
+vendor that changes them degrades the share to its `fallback_learned` / `manual` / `none` rows
+without an error.
+
 ## 11. Per-token vendor access
 
 An account is personal to its owner (§1) unless it is shared (§1.1), but in either case
@@ -2820,7 +3107,7 @@ deliberate, named choice**, because `all: true` never covers a shared account (�
 
 The policy is the token's `vendor_access` (wire) / `vendor_provider_access`
 (column, a JSON string on `api_tokens`, migration 85;
-[Data Model](../reference/data-model.md#4-migration-history-120-migrations)):
+[Data Model](../reference/data-model.md#4-migration-history-122-migrations)):
 
 ```json
 { "all": false,

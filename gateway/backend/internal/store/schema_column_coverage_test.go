@@ -108,7 +108,7 @@ func assertColumnCoverage(ctx context.Context, t *testing.T, s *SQLStore, table 
 func TestUsageEventsSchemaColumnsAllCovered(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, s *SQLStore) {
 		assertColumnCoverage(context.Background(), t, s, "usage_events", columnCoverage{
-			bools: []string{"decision_emulated", "stream"},
+			bools: []string{"decision_emulated", "stream", "vendor_window_family_other"},
 			seeded: []string{
 				"account_id", "agent_id", "api_flavor", "billing_quantity", "billing_unit",
 				"cache_write_tokens", "cached_tokens", "content_type", "created_at",
@@ -119,7 +119,7 @@ func TestUsageEventsSchemaColumnsAllCovered(t *testing.T) {
 				"requested_model", "route_id", "server_name", "service_id",
 				"service_name", "session_id", "session_source", "status",
 				"token_id", "token_name", "tokens_per_second", "total_tokens",
-				"user_id", "vendor_group_id",
+				"user_id", "vendor_group_id", "vendor_window_minutes", "vendor_window_pct", "vendor_window_reset_at",
 			},
 			ignored: map[string]string{
 				"request_id": "written by Record's INSERT but never selected back by any reader (id already identifies the row; usageEventColumns, ByUser and All all omit it)",

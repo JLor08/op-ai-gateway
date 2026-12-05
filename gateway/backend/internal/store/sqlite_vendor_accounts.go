@@ -30,7 +30,7 @@ const vendorAccountCreateColumns = vendorAccountInsertColumns + `, share_usage_w
 // vendorAccountColumns is the single column list every vendor_accounts reader
 // selects, in the order scanVendorAccount scans them: the insert columns, then
 // the three sharing columns the narrow writers own.
-const vendorAccountColumns = vendorAccountInsertColumns + `, share_level, system_group_id, share_usage_with_members, decision_emulation`
+const vendorAccountColumns = vendorAccountInsertColumns + `, share_level, system_group_id, share_usage_with_members, decision_emulation, auto_usage_refresh`
 
 // CreateVendorAccount inserts a new account. The credential columns are stored
 // exactly as given -- the caller seals them first. ShareLevel and SystemGroupID
@@ -196,6 +196,17 @@ func (s *SQLiteStore) UpdateVendorAccountDecisionEmulation(ctx context.Context, 
 	result, err := s.exec(ctx, `update vendor_accounts set decision_emulation = ? where id = ?`, enabled, id)
 	if err != nil {
 		return fmt.Errorf("update vendor account decision emulation: %w", err)
+	}
+	return requireAffected(result)
+}
+
+// SetVendorAccountAutoUsageRefresh writes only auto_usage_refresh (migration 122)
+// with a targeted UPDATE of that one column (updated_at is left alone). An
+// unknown id is ErrNotFound.
+func (s *SQLiteStore) SetVendorAccountAutoUsageRefresh(ctx context.Context, accountID string, on bool) error {
+	result, err := s.exec(ctx, `update vendor_accounts set auto_usage_refresh = ? where id = ?`, on, accountID)
+	if err != nil {
+		return fmt.Errorf("set vendor account auto usage refresh: %w", err)
 	}
 	return requireAffected(result)
 }
@@ -479,7 +490,7 @@ func scanVendorAccountUsage(row rowScanner) (routing.VendorAccountUsage, error) 
 
 func scanVendorAccount(row rowScanner) (routing.VendorAccount, error) {
 	var a routing.VendorAccount
-	err := row.Scan(&a.ID, &a.OwnerUserID, &a.Vendor, &a.AuthType, &a.Name, &a.Status, &a.APIKey, &a.OAuthTokens, &a.ModelPrefix, &a.BaseURL, &a.CreatedAt, &a.UpdatedAt, &a.ShareLevel, &a.SystemGroupID, &a.ShareUsageWithMembers, &a.DecisionEmulation)
+	err := row.Scan(&a.ID, &a.OwnerUserID, &a.Vendor, &a.AuthType, &a.Name, &a.Status, &a.APIKey, &a.OAuthTokens, &a.ModelPrefix, &a.BaseURL, &a.CreatedAt, &a.UpdatedAt, &a.ShareLevel, &a.SystemGroupID, &a.ShareUsageWithMembers, &a.DecisionEmulation, &a.AutoUsageRefresh)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.VendorAccount{}, ErrNotFound
 	}
@@ -502,4 +513,108 @@ func scanVendorAccounts(rows *sql.Rows) ([]routing.VendorAccount, error) {
 		return nil, fmt.Errorf("iterate vendor accounts: %w", err)
 	}
 	return accounts, nil
+}
+
+// VendorAccountPrices lists accountID's subscription price history, valid_from
+// ascending (created_at, id break ties). Always non-nil.
+func (s *SQLiteStore) VendorAccountPrices(ctx context.Context, accountID string) ([]routing.VendorAccountPrice, error) {
+	rows, err := s.query(ctx, `
+		select id, account_id, valid_from, monthly_price, currency, manual_factor, created_at, created_by
+		from vendor_account_prices where account_id = ?
+		order by valid_from, created_at, id`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("vendor account prices: %w", err)
+	}
+	defer rows.Close()
+	out := make([]routing.VendorAccountPrice, 0)
+	for rows.Next() {
+		var p routing.VendorAccountPrice
+		var factor sql.NullFloat64
+		if err := rows.Scan(&p.ID, &p.AccountID, &p.ValidFrom, &p.MonthlyPrice, &p.Currency, &factor, &p.CreatedAt, &p.CreatedBy); err != nil {
+			return nil, fmt.Errorf("scan vendor account price: %w", err)
+		}
+		if factor.Valid {
+			p.ManualFactor = &factor.Float64
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate vendor account prices: %w", err)
+	}
+	return out, nil
+}
+
+// AddVendorAccountPrice appends one price-history entry. An unknown account is
+// ErrNotFound (the FK); a duplicate id is ErrConflict.
+func (s *SQLiteStore) AddVendorAccountPrice(ctx context.Context, p routing.VendorAccountPrice) error {
+	_, err := s.exec(ctx, `insert into vendor_account_prices
+		(id, account_id, valid_from, monthly_price, currency, manual_factor, created_at, created_by)
+		values (?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.AccountID, p.ValidFrom, p.MonthlyPrice, p.Currency, p.ManualFactor, p.CreatedAt, p.CreatedBy)
+	if err != nil {
+		if s.dl.isForeignKeyViolation(err) {
+			return ErrNotFound
+		}
+		if s.dl.isUniqueViolation(err) {
+			return ErrConflict
+		}
+		return fmt.Errorf("add vendor account price: %w", err)
+	}
+	return nil
+}
+
+// AppendVendorCreditReading stores one spend reading. An unknown account is
+// ErrNotFound (the FK); a repeated (account, at) is ErrConflict.
+func (s *SQLiteStore) AppendVendorCreditReading(ctx context.Context, r routing.VendorCreditReading) error {
+	_, err := s.exec(ctx, `insert into vendor_account_credit_readings
+		(account_id, at, spend_used, spend_limit, spend_reset_at) values (?, ?, ?, ?, ?)`,
+		r.AccountID, r.At, r.SpendUsed, r.SpendLimit, r.SpendResetAt)
+	if err != nil {
+		if s.dl.isForeignKeyViolation(err) {
+			return ErrNotFound
+		}
+		if s.dl.isUniqueViolation(err) {
+			return ErrConflict
+		}
+		return fmt.Errorf("append vendor credit reading: %w", err)
+	}
+	return nil
+}
+
+// VendorCreditReadings lists accountID's readings with at in [from, to], at
+// ascending. Always non-nil.
+func (s *SQLiteStore) VendorCreditReadings(ctx context.Context, accountID string, from, to time.Time) ([]routing.VendorCreditReading, error) {
+	rows, err := s.query(ctx, `
+		select account_id, at, spend_used, spend_limit, spend_reset_at
+		from vendor_account_credit_readings
+		where account_id = ? and at >= ? and at <= ?
+		order by at`, accountID, from, to)
+	if err != nil {
+		return nil, fmt.Errorf("vendor credit readings: %w", err)
+	}
+	defer rows.Close()
+	out := make([]routing.VendorCreditReading, 0)
+	for rows.Next() {
+		var r routing.VendorCreditReading
+		var reset sql.NullTime
+		if err := rows.Scan(&r.AccountID, &r.At, &r.SpendUsed, &r.SpendLimit, &reset); err != nil {
+			return nil, fmt.Errorf("scan vendor credit reading: %w", err)
+		}
+		if reset.Valid {
+			r.SpendResetAt = &reset.Time
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate vendor credit readings: %w", err)
+	}
+	return out, nil
+}
+
+// PruneVendorCreditReadings deletes every reading with at before the cutoff.
+func (s *SQLiteStore) PruneVendorCreditReadings(ctx context.Context, before time.Time) error {
+	if _, err := s.exec(ctx, `delete from vendor_account_credit_readings where at < ?`, before); err != nil {
+		return fmt.Errorf("prune vendor credit readings: %w", err)
+	}
+	return nil
 }

@@ -27,6 +27,9 @@ const defaultUnpricedEventsLimit = 500
 // hand-built SELECTs below that read the usage_events table aliased as "e".
 const usageEventsFromClause = " from usage_events as e"
 
+// sqlGroupBy opens the group-by clause of the aggregate reads.
+const sqlGroupBy = " group by "
+
 // energyMaxRequestWindow bounds how far UsageEventsForServerWindow widens its
 // underlying created_at fetch on BOTH sides of [from,to], to catch a
 // long-running sibling request whose OWN [created_at-latency, created_at]
@@ -63,8 +66,9 @@ func (s *SQLiteStore) Record(event usage.Event) error {
 			total_tokens, latency_ms, cached_tokens, cache_write_tokens, prompt_per_second, tokens_per_second,
 			http_status, content_type, req_path, provider_path, provider_model, stream, token_name,
 			server_name, service_id, service_name, project_id, project_name, energy_wh, energy_marginal_wh, energy_source, created_at,
-			billing_unit, billing_quantity, decision_emulated
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			billing_unit, billing_quantity, decision_emulated,
+			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		event.ID,
 		event.ID,
 		event.UserID,
@@ -109,6 +113,10 @@ func (s *SQLiteStore) Record(event usage.Event) error {
 		event.BillingUnit,
 		event.BillingQuantity,
 		event.DecisionEmulated,
+		event.VendorWindowPct,
+		event.VendorWindowResetAt,
+		event.VendorWindowMinutes,
+		event.VendorWindowFamilyOther,
 	)
 	s.setLastUsageError("record", err)
 	if err != nil {
@@ -220,7 +228,8 @@ func (s *SQLiteStore) ByUser(userID string) []usage.Event {
 			error_code, cached_tokens, cache_write_tokens, prompt_per_second, tokens_per_second, http_status,
 			content_type, req_path, provider_path, provider_model, stream, token_name, server_name,
 			service_id, service_name, project_id, project_name, energy_wh, energy_marginal_wh, energy_source, created_at,
-			billing_unit, billing_quantity, decision_emulated
+			billing_unit, billing_quantity, decision_emulated,
+			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other
 		from usage_events
 		where user_id = ?
 		order by created_at, id`, userID)
@@ -244,7 +253,8 @@ func (s *SQLiteStore) All() []usage.Event {
 			error_code, cached_tokens, cache_write_tokens, prompt_per_second, tokens_per_second, http_status,
 			content_type, req_path, provider_path, provider_model, stream, token_name, server_name,
 			service_id, service_name, project_id, project_name, energy_wh, energy_marginal_wh, energy_source, created_at,
-			billing_unit, billing_quantity, decision_emulated
+			billing_unit, billing_quantity, decision_emulated,
+			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other
 		from usage_events
 		order by created_at, id`)
 	if err != nil {
@@ -372,7 +382,8 @@ func scanUsageEvents(rows *sql.Rows) ([]usage.Event, error) {
 	for rows.Next() {
 		var event usage.Event
 		var streamInt int64
-		var decisionEmulatedInt int64
+		var decisionEmulatedInt, windowFamilyOtherInt int64
+		var windowReset sql.NullTime
 		if err := rows.Scan(
 			&event.ID,
 			&event.UserID,
@@ -417,11 +428,19 @@ func scanUsageEvents(rows *sql.Rows) ([]usage.Event, error) {
 			&event.BillingUnit,
 			&event.BillingQuantity,
 			&decisionEmulatedInt,
+			&event.VendorWindowPct,
+			&windowReset,
+			&event.VendorWindowMinutes,
+			&windowFamilyOtherInt,
 		); err != nil {
 			return nil, fmt.Errorf("scan usage event: %w", err)
 		}
 		event.Stream = streamInt != 0
 		event.DecisionEmulated = decisionEmulatedInt != 0
+		event.VendorWindowFamilyOther = windowFamilyOtherInt != 0
+		if windowReset.Valid {
+			event.VendorWindowResetAt = &windowReset.Time
+		}
 		events = append(events, event)
 	}
 	if err := rows.Err(); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -437,7 +456,8 @@ const usageEventColumns = `e.id, e.user_id, e.token_id, e.session_id, e.session_
 	e.error_code, e.cached_tokens, e.cache_write_tokens, e.prompt_per_second, e.tokens_per_second, e.http_status,
 	e.content_type, e.req_path, e.provider_path, e.provider_model, e.stream, e.token_name, e.server_name,
 	e.service_id, e.service_name, e.project_id, e.project_name, e.energy_wh, e.energy_marginal_wh, e.energy_source, e.created_at,
-	e.billing_unit, e.billing_quantity, e.decision_emulated`
+	e.billing_unit, e.billing_quantity, e.decision_emulated,
+	e.vendor_window_pct, e.vendor_window_reset_at, e.vendor_window_minutes, e.vendor_window_family_other`
 
 var usageSortColumns = map[string]string{
 	"created_at":        "e.created_at",
@@ -498,6 +518,10 @@ func usageWhere(dl dialect, q usage.Query, ownerNameExpr string) (string, []any)
 	if q.HasTokenFilter {
 		conds = append(conds, "e.token_id = ?")
 		args = append(args, q.TokenID)
+	}
+	if q.AccountID != "" {
+		conds = append(conds, "e.account_id = ?")
+		args = append(args, q.AccountID)
 	}
 	if q.HasServiceFilter {
 		conds = append(conds, "e.service_id = ?")
@@ -724,7 +748,8 @@ func scanUsageRows(rows *sql.Rows) ([]usage.Row, error) {
 	for rows.Next() {
 		var row usage.Row
 		var streamInt int64
-		var decisionEmulatedInt int64
+		var decisionEmulatedInt, windowFamilyOtherInt int64
+		var windowReset sql.NullTime
 		if err := rows.Scan(
 			&row.ID,
 			&row.UserID,
@@ -769,12 +794,20 @@ func scanUsageRows(rows *sql.Rows) ([]usage.Row, error) {
 			&row.BillingUnit,
 			&row.BillingQuantity,
 			&decisionEmulatedInt,
+			&row.VendorWindowPct,
+			&windowReset,
+			&row.VendorWindowMinutes,
+			&windowFamilyOtherInt,
 			&row.UserName,
 		); err != nil {
 			return nil, fmt.Errorf("scan usage row: %w", err)
 		}
 		row.Stream = streamInt != 0
 		row.DecisionEmulated = decisionEmulatedInt != 0
+		row.VendorWindowFamilyOther = windowFamilyOtherInt != 0
+		if windowReset.Valid {
+			row.VendorWindowResetAt = &windowReset.Time
+		}
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -907,7 +940,7 @@ func (s *SQLiteStore) EnergyByServer(ctx context.Context, q usage.Query) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("energy by server: %w", err)
 	}
-	rows, err := s.query(ctx, "select "+pricing.host+", sum("+pricing.wh+") from usage_events as e"+pricing.join+where+" group by "+pricing.host, args...)
+	rows, err := s.query(ctx, "select "+pricing.host+", sum("+pricing.wh+") from usage_events as e"+pricing.join+where+sqlGroupBy+pricing.host, args...)
 	if err != nil {
 		return nil, fmt.Errorf("energy by server: %w", err)
 	}
@@ -1190,6 +1223,89 @@ func (s *SQLiteStore) UsageGroups(ctx context.Context, q usage.Query, groupBy st
 	return append(out, members...), nil
 }
 
+// VendorTokenSums sums the token-metered vendor rows (account_id set,
+// billing_unit empty) of the set usageWhere(q) selects, per (groupBy value,
+// account, effective provider model, long-context flag). The flag is decided
+// per row in SQL so a bucket never moves a request across the tier boundary.
+// groupBy "" leaves Key empty. The window reset (vendor_window_reset_at, nil
+// for a row without one) and length (vendor_window_minutes) are part of the
+// GROUP BY, so rows of different subscription windows land in separate
+// buckets; FirstAt/LastAt are the min/max created_at of a bucket's rows.
+// groupBy usage.VendorGroupDay keys by the local calendar day of created_at at
+// q.TZOffsetMinutes (dialect.localDayExpr), "2006-01-02" like
+// usage.VendorDayKey.
+func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupBy string) ([]usage.VendorTokenBucket, error) {
+	keyExpr := "''"
+	groupKey := ""
+	switch groupBy {
+	case "":
+	case usage.VendorGroupDay:
+		keyExpr = s.dl.localDayExpr("e.created_at", q.TZOffsetMinutes)
+		groupKey = keyExpr + ", "
+	default:
+		col, ok := usageGroupColumn(groupBy)
+		if !ok {
+			return nil, fmt.Errorf("vendor token sums: invalid group_by %q", groupBy)
+		}
+		keyExpr = "e." + col
+		groupKey = keyExpr + ", "
+	}
+	where, args := usageWhere(s.dl, q, "")
+	if where == "" {
+		where = " where "
+	} else {
+		where += " and "
+	}
+	where += "e.account_id <> '' and e.billing_unit = ''"
+	modelExpr := "case when e.provider_model <> '' then e.provider_model else e.model end"
+	longExpr := fmt.Sprintf("case when e.input_tokens + e.cached_tokens + e.cache_write_tokens > %d then 1 else 0 end", usage.LongContextPromptTokens)
+	rows, err := s.query(ctx,
+		"select "+keyExpr+", e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes, count(*),"+
+			" sum(e.input_tokens), sum(e.output_tokens), sum(e.cached_tokens), sum(e.cache_write_tokens),"+
+			" min(e.created_at), max(e.created_at)"+
+			usageEventsFromClause+where+
+			sqlGroupBy+groupKey+"e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes",
+		args...)
+	if err != nil {
+		return nil, fmt.Errorf("vendor token sums: %w", err)
+	}
+	defer rows.Close()
+	out := make([]usage.VendorTokenBucket, 0)
+	for rows.Next() {
+		var b usage.VendorTokenBucket
+		var long, count, minutes int64
+		var windowReset sql.NullTime
+		var first, last aggTime
+		if err := rows.Scan(&b.Key, &b.AccountID, &b.ProviderModel, &long, &windowReset, &minutes, &count,
+			&b.InputTokens, &b.OutputTokens, &b.CachedTokens, &b.CacheWriteTokens, &first, &last); err != nil {
+			return nil, fmt.Errorf("scan vendor token sums: %w", err)
+		}
+		b.LongContext, b.Requests, b.WindowMinutes = long != 0, int(count), int(minutes)
+		b.FirstAt, b.LastAt = first.Time, last.Time
+		if windowReset.Valid {
+			b.WindowResetAt = &windowReset.Time
+		}
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("iterate vendor token sums: %w", err)
+	}
+	return out, nil
+}
+
+// VendorAccountEvents lists the token-metered rows (billing_unit empty) of one
+// vendor account with created_at in [from, to], oldest first.
+func (s *SQLiteStore) VendorAccountEvents(ctx context.Context, accountID string, from, to time.Time) ([]usage.Event, error) {
+	rows, err := s.query(ctx, `select `+usageEventColumns+` from usage_events e
+		where e.account_id = ? and e.billing_unit = '' and e.created_at >= ? and e.created_at <= ?
+		order by e.created_at, e.id`, accountID, from, to)
+	if err != nil {
+		return nil, fmt.Errorf("vendor account events: %w", err)
+	}
+	defer rows.Close()
+	return scanUsageEvents(rows)
+}
+
 // MemberPartEnergy sums the energy parts drawn on one of hosts for the events
 // that match q apart from its server filter and that the server filter does
 // not select (by the same predicates usageWhere applies, on the request's own
@@ -1248,7 +1364,7 @@ func (s *SQLiteStore) memberPartBuckets(ctx context.Context, col, where string, 
 	}
 	rows, err := s.query(ctx, "select "+keyExpr+", p.server_id, sum(p.wh)"+usageEventsFromClause+
 		" join usage_event_energy_parts as p on p.event_id = e.id and p.server_id <> e.host"+where+
-		" group by "+groupExpr, args...)
+		sqlGroupBy+groupExpr, args...)
 	if err != nil {
 		return nil, fmt.Errorf("usage member parts: %w", err)
 	}

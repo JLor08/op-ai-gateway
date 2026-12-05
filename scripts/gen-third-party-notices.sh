@@ -79,6 +79,12 @@ go_licenses_multi() {
       | sort -u \
       | awk -F, 'NF>=2 {printf "| `%s` | %s |\n", $1, $2}'
   )
+  echo
+  echo "## Data"
+  echo
+  echo "| Data | License | Source |"
+  echo "|------|---------|--------|"
+  echo "| LiteLLM model price table (embedded snapshot, \`gateway/backend/internal/pricing/litellm_snapshot.json\`) | MIT | https://github.com/BerriAI/litellm/blob/main/LICENSE |"
 } > "$OUT"
 
 # Flag AGPL-incompatible licenses (best-effort).

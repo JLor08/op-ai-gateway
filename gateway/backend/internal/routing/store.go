@@ -395,8 +395,38 @@ type VendorAccount struct {
 	// by UpdateVendorAccountDecisionEmulation; CreateVendorAccount and
 	// UpdateVendorAccount never write it, so a new account starts off.
 	DecisionEmulation bool
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	// AutoUsageRefresh is the owner's per-account switch (migration 122) that
+	// lets the gateway pull the subscription's usage after a served request
+	// (traffic-coupled, rate-spaced) to derive the vendor-cost share. Written
+	// only by SetVendorAccountAutoUsageRefresh; CreateVendorAccount and
+	// UpdateVendorAccount never write it, so a new account starts off.
+	AutoUsageRefresh bool
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+// VendorAccountPrice is one entry of an account's subscription price history
+// (vendor_account_prices, migration 122): from ValidFrom on the subscription
+// costs MonthlyPrice in Currency ("EUR" or "USD"). ManualFactor, when set, is
+// the owner's own window-percent-per-USD figure replacing the derived one; nil
+// means none.
+type VendorAccountPrice struct {
+	ID, AccountID string
+	ValidFrom     time.Time
+	MonthlyPrice  float64
+	Currency      string // "EUR" | "USD"
+	ManualFactor  *float64
+	CreatedAt     time.Time
+	CreatedBy     string
+}
+
+// VendorCreditReading is one spend reading the usage pull took for an account
+// (vendor_account_credit_readings, migration 122), keyed by (AccountID, At).
+type VendorCreditReading struct {
+	AccountID             string
+	At                    time.Time
+	SpendUsed, SpendLimit float64
+	SpendResetAt          *time.Time
 }
 
 // VendorAccountOperatePatch is a change to the OPERATE columns of a vendor account
@@ -3711,6 +3741,10 @@ type VendorAccountStore interface {
 	// left alone. Who may change it is the service's job. An unknown id is
 	// ErrNotFound.
 	UpdateVendorAccountDecisionEmulation(ctx context.Context, id string, enabled bool) error
+	// SetVendorAccountAutoUsageRefresh writes only auto_usage_refresh (migration
+	// 122) with a targeted UPDATE of that one column; updated_at is left alone.
+	// An unknown id is ErrNotFound.
+	SetVendorAccountAutoUsageRefresh(ctx context.Context, accountID string, on bool) error
 	// UpdateVendorAccountSystemGroup writes only system_group_id -- the
 	// containment root (migration 91) -- with a targeted UPDATE of that one
 	// column, mirroring UpdateServerSystemGroup. An unknown id is ErrNotFound.
@@ -3765,6 +3799,22 @@ type VendorAccountStore interface {
 	// no snapshot has been scraped for that account yet (not an error), mirroring
 	// RuntimeSpecByMapping's absent-read contract.
 	VendorAccountUsageByID(ctx context.Context, accountID string) (VendorAccountUsage, bool, error)
+
+	// VendorAccountPrices lists accountID's subscription price history, ValidFrom
+	// ascending. Always non-nil (empty when none, or the account does not exist).
+	VendorAccountPrices(ctx context.Context, accountID string) ([]VendorAccountPrice, error)
+	// AddVendorAccountPrice appends one price-history entry (p.AccountID must
+	// exist, else ErrNotFound; a duplicate ID is ErrConflict).
+	AddVendorAccountPrice(ctx context.Context, p VendorAccountPrice) error
+	// AppendVendorCreditReading stores one spend reading; the account must exist
+	// (else ErrNotFound). A second reading at the same (account, At) is ErrConflict.
+	AppendVendorCreditReading(ctx context.Context, r VendorCreditReading) error
+	// VendorCreditReadings lists accountID's readings with At in [from, to], At
+	// ascending. Always non-nil.
+	VendorCreditReadings(ctx context.Context, accountID string, from, to time.Time) ([]VendorCreditReading, error)
+	// PruneVendorCreditReadings deletes every reading with At before the cutoff,
+	// of every account.
+	PruneVendorCreditReadings(ctx context.Context, before time.Time) error
 }
 
 // Store is the full routing persistence surface: the composition of every

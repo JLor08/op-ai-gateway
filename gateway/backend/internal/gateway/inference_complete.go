@@ -816,46 +816,59 @@ func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Re
 	// below — this call inserting a usage_events row is fire-and-forget from the
 	// HTTP response's perspective (the client already got its answer by the
 	// time recordUsage runs).
+	// Long-window reading (R4): every recorded row defaults to "unknown" (-1),
+	// self-hosted and header-less vendor rows included, because a zero-value
+	// Event would store 0%. This is the only place a usage.Event is built.
+	window := vendorWindowReading{Pct: -1}
+	if target.VendorAccountID != "" && upstreamHeaders != nil {
+		if r, ok := parseVendorWindowReading(target.Provider, upstreamHeaders); ok {
+			window = r
+		}
+	}
 	event := usage.Event{
-		ID:               id,
-		UserID:           token.UserID,
-		TokenID:          token.ID,
-		SessionID:        req.ClientSessionID,
-		SessionSource:    req.SessionSource,
-		AgentID:          req.AgentID,
-		APIFlavor:        req.APIFlavor,
-		Model:            req.Model,
-		RequestedModel:   req.RequestedModel,
-		RouteID:          target.RouteID,
-		Provider:         target.Provider,
-		Host:             target.ServerID,
-		AccountID:        target.VendorAccountID, // "" for the self-hosted path; the vendor account id otherwise
-		VendorGroupID:    target.VendorGroupID,   // "" unless a vendor account group routed the request
-		InputTokens:      freshInputTokens,
-		OutputTokens:     resp.Usage.OutputTokens,
-		TotalTokens:      resp.Usage.TotalTokens,
-		CachedTokens:     resp.Usage.CachedTokens,
-		CacheWriteTokens: resp.Usage.CacheWriteTokens,
-		PromptPerSecond:  resp.Usage.PromptPerSecond,
-		TokensPerSecond:  resp.Usage.TokensPerSecond,
-		HTTPStatus:       meta.HTTPStatus,
-		ContentType:      meta.ContentType,
-		ReqPath:          meta.ReqPath,
-		ProviderPath:     upstreamPath(target, req.APIFlavor, meta.Endpoint),
-		ProviderModel:    usageProviderModel(target, req.Model),
-		Stream:           req.Stream,
-		TokenName:        token.Name,
-		ServerName:       s.serverName(target.ServerID),
-		ServiceID:        token.ServiceID,
-		ServiceName:      token.ServiceName,
-		ProjectID:        token.ProjectID,
-		ProjectName:      token.ProjectName,
-		LatencyMS:        time.Since(start).Milliseconds(),
-		Status:           status,
-		ErrorCode:        errorCode,
-		CreatedAt:        time.Now().UTC(),
-		BillingUnit:      meta.BillingUnit,
-		BillingQuantity:  meta.BillingQuantity,
+		VendorWindowPct:         window.Pct,
+		VendorWindowResetAt:     window.ResetAt,
+		VendorWindowMinutes:     window.Minutes,
+		VendorWindowFamilyOther: window.FamilyOther,
+		ID:                      id,
+		UserID:                  token.UserID,
+		TokenID:                 token.ID,
+		SessionID:               req.ClientSessionID,
+		SessionSource:           req.SessionSource,
+		AgentID:                 req.AgentID,
+		APIFlavor:               req.APIFlavor,
+		Model:                   req.Model,
+		RequestedModel:          req.RequestedModel,
+		RouteID:                 target.RouteID,
+		Provider:                target.Provider,
+		Host:                    target.ServerID,
+		AccountID:               target.VendorAccountID, // "" for the self-hosted path; the vendor account id otherwise
+		VendorGroupID:           target.VendorGroupID,   // "" unless a vendor account group routed the request
+		InputTokens:             freshInputTokens,
+		OutputTokens:            resp.Usage.OutputTokens,
+		TotalTokens:             resp.Usage.TotalTokens,
+		CachedTokens:            resp.Usage.CachedTokens,
+		CacheWriteTokens:        resp.Usage.CacheWriteTokens,
+		PromptPerSecond:         resp.Usage.PromptPerSecond,
+		TokensPerSecond:         resp.Usage.TokensPerSecond,
+		HTTPStatus:              meta.HTTPStatus,
+		ContentType:             meta.ContentType,
+		ReqPath:                 meta.ReqPath,
+		ProviderPath:            upstreamPath(target, req.APIFlavor, meta.Endpoint),
+		ProviderModel:           usageProviderModel(target, req.Model),
+		Stream:                  req.Stream,
+		TokenName:               token.Name,
+		ServerName:              s.serverName(target.ServerID),
+		ServiceID:               token.ServiceID,
+		ServiceName:             token.ServiceName,
+		ProjectID:               token.ProjectID,
+		ProjectName:             token.ProjectName,
+		LatencyMS:               time.Since(start).Milliseconds(),
+		Status:                  status,
+		ErrorCode:               errorCode,
+		CreatedAt:               time.Now().UTC(),
+		BillingUnit:             meta.BillingUnit,
+		BillingQuantity:         meta.BillingQuantity,
 		// The emulated decision route's mark (#380): only the resolver sets it,
 		// and only on the target of a decision request it emulates, so every row
 		// of such a request -- success, upstream failure, or a refusal after the
@@ -906,6 +919,12 @@ func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Re
 	// no-op for a non-vendor target, a nil header set, or a response carrying no
 	// recognized headers; any failure is swallowed (never faults this request).
 	s.scrapeVendorAccountUsage(target, upstreamHeaders)
+	// Traffic-coupled usage pull: a served vendor request may start one background
+	// pull of the account's usage (the portal decides: switch, interval, single-flight).
+	// Served requests only: an error row is no sign the account is in use.
+	if target.VendorAccountID != "" && status == "success" && s.Portal != nil {
+		s.Portal.AutoRefreshVendorAccountUsage(target.VendorAccountID)
+	}
 	// Remember a subscription response's rate-limit windows for the caller so a later
 	// /v1/messages answer from another provider can carry them (Claude Code clears
 	// its usage display otherwise). Entitlement-gated; a no-op for other providers.

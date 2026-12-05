@@ -64,6 +64,18 @@ func (_d *RoutingStoreWithTracing) ActiveMappingsForModel(ctx context.Context, g
 	return _d.Store.ActiveMappingsForModel(ctx, gatewayModel, apiFlavor)
 }
 
+func (_d *RoutingStoreWithTracing) AddVendorAccountPrice(ctx context.Context, p _sourceRouting.VendorAccountPrice) (err error) {
+	ctx, span := Start(ctx, "routing.Store.AddVendorAccountPrice")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AddVendorAccountPrice(ctx, p)
+}
+
 func (_d *RoutingStoreWithTracing) Affinity(ctx context.Context, key _sourceRouting.AffinityKey) (r1 _sourceRouting.RouteAffinity, b1 bool, err error) {
 	ctx, span := Start(ctx, "routing.Store.Affinity")
 	defer span.End()
@@ -86,6 +98,18 @@ func (_d *RoutingStoreWithTracing) AgentTokenByServer(ctx context.Context, serve
 		}
 	}()
 	return _d.Store.AgentTokenByServer(ctx, serverID)
+}
+
+func (_d *RoutingStoreWithTracing) AppendVendorCreditReading(ctx context.Context, r _sourceRouting.VendorCreditReading) (err error) {
+	ctx, span := Start(ctx, "routing.Store.AppendVendorCreditReading")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AppendVendorCreditReading(ctx, r)
 }
 
 func (_d *RoutingStoreWithTracing) ApplicationByID(ctx context.Context, id string) (a1 _sourceRouting.Application, err error) {
@@ -928,6 +952,18 @@ func (_d *RoutingStoreWithTracing) PruneTelemetrySamples(ctx context.Context, be
 	return _d.Store.PruneTelemetrySamples(ctx, before)
 }
 
+func (_d *RoutingStoreWithTracing) PruneVendorCreditReadings(ctx context.Context, before time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.PruneVendorCreditReadings")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PruneVendorCreditReadings(ctx, before)
+}
+
 func (_d *RoutingStoreWithTracing) RPCMemberSpecByID(ctx context.Context, id string) (r1 _sourceRouting.RPCMemberSpec, b1 bool, err error) {
 	ctx, span := Start(ctx, "routing.Store.RPCMemberSpecByID")
 	defer span.End()
@@ -1706,6 +1742,18 @@ func (_d *RoutingStoreWithTracing) SetVendorAccountAdminGroup(ctx context.Contex
 		}
 	}()
 	return _d.Store.SetVendorAccountAdminGroup(ctx, accountID, groupID)
+}
+
+func (_d *RoutingStoreWithTracing) SetVendorAccountAutoUsageRefresh(ctx context.Context, accountID string, on bool) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetVendorAccountAutoUsageRefresh")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetVendorAccountAutoUsageRefresh(ctx, accountID, on)
 }
 
 func (_d *RoutingStoreWithTracing) SetVendorAccountGroupMembers(ctx context.Context, groupID string, accountIDs []string) (err error) {
@@ -2500,6 +2548,18 @@ func (_d *RoutingStoreWithTracing) VendorAccountModels(ctx context.Context, acco
 	return _d.Store.VendorAccountModels(ctx, accountID)
 }
 
+func (_d *RoutingStoreWithTracing) VendorAccountPrices(ctx context.Context, accountID string) (va1 []_sourceRouting.VendorAccountPrice, err error) {
+	ctx, span := Start(ctx, "routing.Store.VendorAccountPrices")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.VendorAccountPrices(ctx, accountID)
+}
+
 func (_d *RoutingStoreWithTracing) VendorAccountUsageByID(ctx context.Context, accountID string) (v1 _sourceRouting.VendorAccountUsage, b1 bool, err error) {
 	ctx, span := Start(ctx, "routing.Store.VendorAccountUsageByID")
 	defer span.End()
@@ -2546,4 +2606,16 @@ func (_d *RoutingStoreWithTracing) VendorAccountsByOwner(ctx context.Context, us
 		}
 	}()
 	return _d.Store.VendorAccountsByOwner(ctx, userID)
+}
+
+func (_d *RoutingStoreWithTracing) VendorCreditReadings(ctx context.Context, accountID string, from time.Time, to time.Time) (va1 []_sourceRouting.VendorCreditReading, err error) {
+	ctx, span := Start(ctx, "routing.Store.VendorCreditReadings")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.VendorCreditReadings(ctx, accountID, from, to)
 }

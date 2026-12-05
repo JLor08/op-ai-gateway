@@ -549,4 +549,88 @@ describe('vendorAccountsApi', () => {
     expect(init.headers['X-OP-CSRF']).toBe('1');
     expect(resp.ok).toBe(true);
   });
+
+  it('GETs .../price with the id URL-encoded', async () => {
+    const body = { current: null, history: [], usd_convertible: true, auto_usage_refresh: false };
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse(body));
+    const api = createPortalApi(fetcher);
+
+    const resp = await api.getVendorAccountPrice('va/1');
+
+    expect(fetcher).toHaveBeenCalledWith('/api/portal/vendor-accounts/va%2F1/price', {
+      headers: {},
+      credentials: 'include',
+    });
+    expect(resp).toEqual(body);
+  });
+
+  it('PUTs the price input as JSON with the CSRF header', async () => {
+    const body = { current: null, history: [], usd_convertible: true, auto_usage_refresh: true };
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse(body));
+    const api = createPortalApi(fetcher);
+
+    await api.setVendorAccountPrice('va_1', {
+      monthly_price: 100,
+      currency: 'USD',
+      manual_factor: null,
+    });
+
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe('/api/portal/vendor-accounts/va_1/price');
+    expect(init.method).toBe('PUT');
+    expect(init.headers['X-OP-CSRF']).toBe('1');
+    expect(JSON.parse(init.body)).toEqual({
+      monthly_price: 100,
+      currency: 'USD',
+      manual_factor: null,
+    });
+  });
+
+  it('PUTs the switch-only form with just auto_usage_refresh', async () => {
+    const body = { current: null, history: [], usd_convertible: true, auto_usage_refresh: true };
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse(body));
+    const api = createPortalApi(fetcher);
+
+    await api.setVendorAccountPrice('va_1', { auto_usage_refresh: true });
+
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ auto_usage_refresh: true });
+  });
+
+  it('GETs .../costs with period, RFC 3339 range, breakdown and tz_offset', async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ rows: [] }));
+    const api = createPortalApi(fetcher);
+
+    await api.getVendorAccountCosts('va/1', {
+      period: 'week',
+      from: '2026-12-01T00:00:00.000Z',
+      to: '2026-12-31T23:59:59.000Z',
+      by: 'user',
+      tzOffset: 60,
+    });
+
+    const [url] = fetcher.mock.calls[0];
+    const parsed = new URL(url, 'http://x');
+    expect(parsed.pathname).toBe('/api/portal/vendor-accounts/va%2F1/costs');
+    expect(parsed.searchParams.get('period')).toBe('week');
+    expect(parsed.searchParams.get('from')).toBe('2026-12-01T00:00:00.000Z');
+    expect(parsed.searchParams.get('to')).toBe('2026-12-31T23:59:59.000Z');
+    expect(parsed.searchParams.get('by')).toBe('user');
+    expect(parsed.searchParams.get('tz_offset')).toBe('60');
+  });
+
+  it('leaves out an empty breakdown', async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ rows: [] }));
+    const api = createPortalApi(fetcher);
+
+    await api.getVendorAccountCosts('va_1', {
+      period: 'day',
+      from: '2026-12-01T00:00:00.000Z',
+      to: '2026-12-02T00:00:00.000Z',
+      tzOffset: 0,
+    });
+
+    const parsed = new URL(fetcher.mock.calls[0][0], 'http://x');
+    expect(parsed.searchParams.has('by')).toBe(false);
+    expect(parsed.searchParams.get('tz_offset')).toBe('0');
+  });
 });

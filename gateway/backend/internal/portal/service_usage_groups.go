@@ -6,7 +6,9 @@ package portal
 import (
 	"context"
 	"errors"
+	"log"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
 	"sort"
 	"time"
@@ -37,8 +39,14 @@ type UsageGroupDTO struct {
 	CacheWriteTokens int     `json:"cache_write_tokens"`
 	EnergyWh         float64 `json:"energy_wh"`
 	CostEUR          float64 `json:"cost_eur"`
-	FirstAt          string  `json:"first_at"`
-	LastAt           string  `json:"last_at"`
+	// The vendor fields mirror usage.StatTotals (same meaning, per group).
+	APIEquivUSD            float64 `json:"api_equiv_usd"`
+	VendorCostEUR          float64 `json:"vendor_cost_eur"`
+	VendorCostUSD          float64 `json:"vendor_cost_usd"`
+	VendorUnpricedRequests int     `json:"vendor_unpriced_requests"`
+	VendorCostEstimated    bool    `json:"vendor_cost_estimated"`
+	FirstAt                string  `json:"first_at"`
+	LastAt                 string  `json:"last_at"`
 }
 
 // ErrUsageGroupByInvalid is returned by UsageGroups for an unrecognized group_by
@@ -130,9 +138,18 @@ func (s *Service) UsageGroups(principal auth.Token, q usage.Query, groupBy strin
 			a.last = b.LastAt
 		}
 	}
+	var vendorSums map[string]vendorCostSums
+	if vb, err := s.usage.VendorTokenSums(ctx, q, groupBy); err != nil {
+		log.Printf("portal: vendor token sums failed: %v", err)
+	} else {
+		vendorSums = s.priceVendorBuckets(ctx, q, groupBy, vb)
+	}
 	out := make([]UsageGroupDTO, 0, len(byKey))
 	for _, a := range byKey {
 		d := a.dto
+		vs := vendorSums[d.Key]
+		d.APIEquivUSD, d.VendorCostEUR, d.VendorCostUSD, d.VendorUnpricedRequests = vs.APIEquivUSD, vs.CostEUR, vs.CostUSD, vs.Unpriced
+		d.VendorCostEstimated = vs.Estimated
 		d.TotalTokens = d.InputTokens + d.OutputTokens + d.CachedTokens + d.CacheWriteTokens
 		d.KeyLabel = s.usageGroupLabel(ctx, groupBy, d.Key)
 		if !a.first.IsZero() {
@@ -171,6 +188,18 @@ func (s *Service) usageServerName(ctx context.Context, id string, names map[stri
 	return name
 }
 
+// userLabel is u's display name, else -- only when withEmail, for a viewer
+// who may see it -- its e-mail address; "" when neither applies.
+func userLabel(u store.User, withEmail bool) string {
+	if u.DisplayName != "" {
+		return u.DisplayName
+	}
+	if withEmail {
+		return u.Email
+	}
+	return ""
+}
+
 // usageGroupLabel resolves a display label for a group key. The default is the
 // raw key; for group-by-user it best-effort resolves the user's display name
 // (falling back to email, then the raw id); for group-by-service/group-by-project
@@ -185,11 +214,8 @@ func (s *Service) usageGroupLabel(ctx context.Context, groupBy, key string) stri
 	}
 	if groupBy == "user" && s.users != nil {
 		if u, err := s.users.UserByID(ctx, key); err == nil {
-			if u.DisplayName != "" {
-				return u.DisplayName
-			}
-			if u.Email != "" {
-				return u.Email
+			if label := userLabel(u, true); label != "" {
+				return label
 			}
 		}
 	}

@@ -97,15 +97,43 @@ const dashboard: DashboardResponse = {
   routes: [],
 };
 
-type UsageApi = Pick<PortalApi, 'vendorAccounts' | 'vendorAccountGroups'>;
+type UsageApi = Pick<PortalApi, 'vendorAccounts' | 'vendorAccountGroups' | 'getVendorAccountCosts'>;
 
 function makeApi(accounts: VendorAccount[]): {
   api: UsageApi;
   vendorAccounts: ReturnType<typeof vi.fn>;
+  getVendorAccountCosts: ReturnType<typeof vi.fn>;
 } {
   const vendorAccounts = vi.fn().mockResolvedValue({ data: accounts });
   const vendorAccountGroups = vi.fn().mockResolvedValue({ groups: [] });
-  return { api: { vendorAccounts, vendorAccountGroups } as unknown as UsageApi, vendorAccounts };
+  const getVendorAccountCosts = vi.fn().mockResolvedValue(monthReport());
+  return {
+    api: { vendorAccounts, vendorAccountGroups, getVendorAccountCosts } as unknown as UsageApi,
+    vendorAccounts,
+    getVendorAccountCosts,
+  };
+}
+
+// A month report whose single row is the current month: a subscription share
+// (estimated) of EUR 5 against an API-equivalent of USD 12.5.
+function monthReport() {
+  return {
+    rows: [
+      {
+        period_start: '2026-12-01',
+        requests: 4,
+        input_tokens: 1,
+        output_tokens: 1,
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        api_equiv_usd: 12.5,
+        cost: 5,
+        cost_unit: 'EUR',
+        estimated: true,
+        unpriced_requests: 0,
+      },
+    ],
+  };
 }
 
 function renderDashboard(
@@ -383,6 +411,87 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(await screen.findByText(t.vendorUsagePercentUsed(55))).toBeInTheDocument();
       expect(vendorAccounts.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(refreshUsage).not.toHaveBeenCalled();
+    });
+  });
+
+  describe(`Dashboard vendor cost line [${locale}]`, () => {
+    it('shows the month line on an operable account and asks for the month report', async () => {
+      const { api, getVendorAccountCosts } = makeApi([
+        makeAccount({ id: 'va_own', name: 'Mine', usage: makeUsage() }),
+      ]);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+
+      const card = await waitFor(() => cardOf('Mine'));
+      const line = await within(card).findByText(/≈ € 5\.0000/);
+      expect(line.textContent).toContain(t.vendorCostMonthLine('', '≈ € 5.0000', '12.50').slice(2));
+      expect(getVendorAccountCosts).toHaveBeenCalledTimes(1);
+      const [id, params] = getVendorAccountCosts.mock.calls[0];
+      expect(id).toBe('va_own');
+      expect(params.period).toBe('month');
+      expect(params.tzOffset).toBe(-new Date().getTimezoneOffset());
+    });
+
+    it('names the month from the report, not from the render time', async () => {
+      const { api, getVendorAccountCosts } = makeApi([
+        makeAccount({ id: 'va_own', name: 'Mine', usage: makeUsage() }),
+      ]);
+      const report = monthReport();
+      report.rows[0].period_start = '2025-03-01';
+      getVendorAccountCosts.mockResolvedValue(report);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      const card = await waitFor(() => cardOf('Mine'));
+      const line = await within(card).findByText(/12\.50/);
+      const march = new Date(2025, 2, 1).toLocaleDateString(undefined, { month: 'long' });
+      expect(line.textContent?.startsWith(`${march}:`)).toBe(true);
+    });
+
+    it('shows the line for a co-manager of a shared account', async () => {
+      const { api, getVendorAccountCosts } = makeApi([
+        makeAccount({
+          id: 'va_cm',
+          name: 'Team',
+          is_owner: false,
+          share_level: 'shared',
+          usage: makeUsage(),
+        }),
+      ]);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      const card = await waitFor(() => cardOf('Team'));
+      await within(card).findByText(/12\.50/);
+      expect(getVendorAccountCosts).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves the line and the call out for a member who cannot operate the account', async () => {
+      const { api, getVendorAccountCosts } = makeApi([
+        makeAccount({
+          id: 'va_member',
+          name: 'Shared',
+          is_owner: false,
+          shared_by: 'Olga',
+          share_level: '',
+          share_usage_with_members: true,
+          usage: makeUsage(),
+        }),
+      ]);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      const card = await waitFor(() => cardOf('Shared'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(within(card).queryByText(/12\.50/)).toBeNull();
+      expect(getVendorAccountCosts).not.toHaveBeenCalled();
+    });
+
+    it('keeps the card when the report cannot be read', async () => {
+      const { api, getVendorAccountCosts } = makeApi([
+        makeAccount({ id: 'va_own', name: 'Mine', usage: makeUsage() }),
+      ]);
+      getVendorAccountCosts.mockRejectedValue(new Error('403'));
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      const card = await waitFor(() => cardOf('Mine'));
+      await waitFor(() => expect(getVendorAccountCosts).toHaveBeenCalled());
+      expect(within(card).queryByText(/12\.50/)).toBeNull();
+      expect(within(card).getByText(t.vendorUsageFiveHour)).toBeInTheDocument();
     });
   });
 }

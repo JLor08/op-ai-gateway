@@ -137,6 +137,41 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(within(table).getByRole('cell', { name: '14 ms' })).toBeInTheDocument();
     });
 
+    describe('vendor cost in the cost column', () => {
+      it('renders energy + vendor cost with an API-equivalent tooltip', () => {
+        renderTable({
+          costUnit: 'eur',
+          columns: ACTIVITY_COLUMNS.filter((c) => c.id === 'cost_eur'),
+          rows: [
+            makeRow({
+              cost_eur: 0,
+              vendor_cost: 0.009091,
+              vendor_cost_unit: 'EUR',
+              vendor_cost_method: 'api_price',
+              api_equiv_usd: 0.01,
+            }),
+          ],
+        });
+        const cell = screen.getByText('€ 0.0091');
+        expect(cell.closest('[aria-label]')?.getAttribute('aria-label')).toContain(
+          locale === 'de' ? 'API-Gegenwert: $ 0.0100' : 'API-equivalent: $ 0.0100',
+        );
+      });
+
+      it('renders an unpriced vendor row as a dash with the override hint', () => {
+        renderTable({
+          costUnit: 'eur',
+          columns: ACTIVITY_COLUMNS.filter((c) => c.id === 'cost_eur'),
+          rows: [makeRow({ model: 'gpt-x', cost_eur: 0, vendor_cost_method: 'none' })],
+        });
+        const hint =
+          locale === 'de'
+            ? 'Kein Preis für Modell gpt-x — Override in den Systemeinstellungen anlegen'
+            : 'No price for model gpt-x — add an override in the system settings';
+        expect(screen.getByLabelText(hint)).toHaveTextContent('—');
+      });
+    });
+
     describe('Server cell for vendor-account rows (#182)', () => {
       const ACCOUNT_ID = 'va_0123456789abcdef0123456789abcdef';
       // A vendor row has NO server_name/host: the Server cell attributes it to the

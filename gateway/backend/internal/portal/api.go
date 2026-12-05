@@ -8,6 +8,7 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
@@ -45,6 +46,7 @@ type API interface {
 	AuthorizeRuntimeAction(context.Context, auth.Token, string) (RuntimeActionScope, error)
 	AuthorizeClusterMemberUsageReset(context.Context, auth.Token, string, string, *int) (routing.ClusterMember, error)
 	AuthorizeServerManage(context.Context, auth.Token, string) error
+	AutoRefreshVendorAccountUsage(string)
 	BeginVendorAccountConnect(context.Context, auth.Token, string) (string, error)
 	BeginVendorAccountDeviceConnect(context.Context, auth.Token, string) (string, string, error)
 	BenchmarkOverrideLeases(context.Context) (map[string]BenchmarkOverrideLease, error)
@@ -256,10 +258,15 @@ type API interface {
 	SetVendorAccountAdminGroups(context.Context, auth.Token, string, []string) (VendorAccountDTO, error)
 	SetVendorAccountShareLevel(context.Context, auth.Token, string, SetVendorAccountShareLevelRequest) (VendorAccountDTO, error)
 	SetVendorAccountShareUsage(context.Context, auth.Token, string, SetVendorAccountShareUsageRequest) (VendorAccountDTO, error)
+	SetVendorAccountPrice(context.Context, auth.Token, string, VendorAccountPriceInput) (VendorAccountPriceDTO, error)
 	SetVendorAccountDecisionEmulation(context.Context, auth.Token, string, SetVendorAccountDecisionEmulationRequest) (VendorAccountDTO, error)
 	SyncApplicationModels(context.Context, auth.Token, string) (SyncResultDTO, error)
 	SyncApplicationModelsForApp(context.Context, routing.AIServer, routing.Application) (SyncResultDTO, error)
 	SystemAdminModeRequirePassword(context.Context) bool
+	PriceListStatus(context.Context, auth.Token) (PriceListStatusDTO, error)
+	LoadPriceListFromURL(context.Context, auth.Token) (PriceListStatusDTO, error)
+	UploadPriceList(context.Context, auth.Token, string, io.Reader) (PriceListStatusDTO, error)
+	ResetPriceList(context.Context, auth.Token) (PriceListStatusDTO, error)
 	SystemSettingsView(context.Context) SystemSettingsDTO
 	TOTPMode(context.Context) string
 	TestNetbird(context.Context, auth.Token, *NetbirdTestOverride) error
@@ -285,6 +292,8 @@ type API interface {
 	UserPreferences(context.Context, string) (map[string]json.RawMessage, error)
 	UserTokens(context.Context, auth.Token, string) (TokenListResponse, error)
 	VendorAccountAdminGroupCandidates(context.Context, auth.Token) ([]AdminGroupCandidateDTO, error)
+	VendorAccountCosts(context.Context, auth.Token, string, VendorCostQuery) (VendorCostReportDTO, error)
+	VendorAccountPrice(context.Context, auth.Token, string) (VendorAccountPriceDTO, error)
 	VendorAccountResourceGroups(context.Context, auth.Token, string) ([]VendorAccountResourceGroupDTO, error)
 	VendorAccountRoutingMode(context.Context) string
 	VendorAccountSharingEnabled(context.Context) bool

@@ -61,6 +61,7 @@ flowchart TB
         geminiwire["geminiwire<br/>Gemini wire types + neutral converters"]
         vendorauth["vendorauth<br/>vendor OAuth connect + refresh"]
         usage["usage<br/>usage events"]
+        pricing["pricing<br/>vendor price table"]
         capture["capture<br/>payload capture"]
         netbird["netbird<br/>mesh peers/policies/token"]
         certissue["certissue<br/>CA + edge/mesh certs"]
@@ -79,7 +80,7 @@ flowchart TB
 
     cmd --> gateway
     gateway --> compat & apierror & account & auth & totp & portal
-    portal --> routing & usage & capture & netbird & certissue & theme
+    portal --> routing & usage & capture & netbird & certissue & theme & pricing
     gateway & portal --> vendorauth
     gateway & portal --> ttlcache
     routing --> inference --> provider
@@ -108,6 +109,7 @@ flowchart TB
 | `provider` | Provider client interface (incl. `ModelLister`), Ollama adapter, OpenAI-compatible adapter (vLLM/llama.cpp + the OpenAI api-key vendor path), the native **Anthropic Messages** client (translate for the `openai_*` flavors to any Anthropic account, plus a lossless native `/v1/messages` passthrough for `anthropic_messages` to an api-key **or** subscription account; the subscription's relay injects the Claude-Code system block, and both forward the client's `anthropic-beta`) and the **OpenAI Responses** translate client (the OpenAI subscription's), the native **Gemini** client (`GeminiClient`, `gemini.go`: `generateContent` / `streamGenerateContent` translated through `geminiwire`, `x-goog-api-key` auth, no redirect following, and a `ProxyNative` seam for the later passthrough; a `google_native` account's provider kind `vendor_gemini`, [ADR-054](09-architecture-decisions.md#adr-054--native-google-gemini-dialect-its-own-vendor-id-and-provider-kind-selected-by-the-preset-dialect-field-over-a-leaf-translation-package)), mock provider. |
 | `vendorauth` | The vendor OAuth subsystem for the subscription path: PKCE, authorize-URL build, code/device-code exchange, token-set sealing and refresh, plus the model-independent credential-validation probes (valid / invalid / unverifiable) and the model-discovery fetchers (one list GET per credential kind, `ok` / `unverifiable`): four fixed-URL pairs and two pairs, one for the OpenAI-compatible vendors and one for native Gemini (`x-goog-api-key`, paged `/v1beta/models`), that take their URL from the caller, so this package knows no preset or vendor root; the active usage fetches follow the same split (the ChatGPT subscription's at a fixed URL, OpenRouter's key limit and Kilo's balance at a caller-composed one). All reverse-engineered vendor constants live here (VERIFY-LIVE); imports `capture` only ([External Vendor Accounts §3](cross-cutting/external-vendor-accounts.md#3-connect-flows-internalvendorauth)). |
 | `usage` | Usage-event recording and aggregation inputs. |
+| `pricing` | The vendor price table: an embedded, filtered LiteLLM snapshot (`litellm_snapshot.json`) or an admin-loaded list, plus per-model overrides; `Lookup` rules, `CostUSD` with the above-200k tier, `FilterLiteLLM`/`FromJSON`, `ParseOverrides`/`FormatOverrides`. A pure leaf package (no store or network); `portal` owns loading, storing and read-time pricing ([External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent)). |
 | `capture` | Opt-in payload capture (encrypted-at-rest or volatile-RAM), header redaction. |
 | `netbird` | NetBird integration: peers, groups, policies, the gateway-managed PAT and its rotation. |
 | `certissue` | Internal CA; edge (public) and mesh certificate issuance/rotation. |

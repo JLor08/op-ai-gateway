@@ -274,3 +274,9 @@ excluded — it is not shipped to browsers):
 | `vfile@6.0.3` | MIT |
 | `yaml@1.10.3` | ISC |
 | `zwitch@2.0.4` | MIT |
+
+## Data
+
+| Data | License | Source |
+|------|---------|--------|
+| LiteLLM model price table (embedded snapshot, `gateway/backend/internal/pricing/litellm_snapshot.json`) | MIT | https://github.com/BerriAI/litellm/blob/main/LICENSE |

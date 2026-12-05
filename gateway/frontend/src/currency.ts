@@ -51,3 +51,9 @@ export function formatCost(eur: number | undefined, unit: CurrencyUnit, factor: 
   if (unit === 'usd') return `$ ${v}`;
   return `${v} ${SUFFIX[unit]}`;
 }
+
+// A USD amount as-is (no conversion), same 4-decimal convention; 0/undefined/non-finite → em dash.
+export function formatUsd(usd: number | undefined): string {
+  if (!usd || !Number.isFinite(usd)) return '—';
+  return `$ ${usd.toFixed(4)}`;
+}

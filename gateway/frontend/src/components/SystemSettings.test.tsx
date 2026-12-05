@@ -7,7 +7,11 @@ import { SystemSettings } from './SystemSettings';
 import { ToastProvider } from './shared/ToastProvider';
 import { ThemeControlsContext, type ThemeControls } from '../theme/useThemeControls';
 import { messages, type Locale } from '../i18n';
-import { PortalApiError, type SystemSettings as SystemSettingsDTO } from '../api';
+import {
+  PortalApiError,
+  type PriceListStatus,
+  type SystemSettings as SystemSettingsDTO,
+} from '../api';
 import type { PortalApi } from './shared/types';
 
 // NOTE on i18n key reuse: SystemSettings' NetBird panel renders ONLY the enable
@@ -16,6 +20,25 @@ import type { PortalApi } from './shared/types';
 // the separate NetbirdSettings view (see NetbirdSettings.test.tsx), which reuses
 // the SAME `settingsNetbird*` i18n keys for its own (different) panel; this is
 // intentional (the design explicitly reuses existing keys, no new ones).
+
+type SystemSettingsApi = Pick<
+  PortalApi,
+  | 'getSystemSettings'
+  | 'testSmtp'
+  | 'updateSystemSettings'
+  | 'getPriceList'
+  | 'loadPriceList'
+  | 'uploadPriceList'
+  | 'resetPriceList'
+>;
+
+const builtinPriceList: PriceListStatus = {
+  source: 'builtin',
+  source_ref: 'abc1234',
+  loaded_at: '2026-12-01T00:00:00Z',
+  model_count: 812,
+  source_url: 'https://example.test/default.json',
+};
 
 function makeSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemSettingsDTO {
   return {
@@ -51,6 +74,9 @@ function makeSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemSetting
     energy_default_wh_per_token: 0,
     currency_usd_per_eur: 0,
     energy_default_price_unit: 'eur_cent',
+    vendor_model_price_overrides: '',
+    pricing_snapshot_commit: 'abc1234',
+    pricing_snapshot_fetched_at: '2026-12-01',
     netbird_enabled: false,
     netbird_url: '',
     netbird_groups: [],
@@ -92,19 +118,21 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
   function renderSystemSettings(
     initial: SystemSettingsDTO,
-    overrides: Partial<
-      Pick<PortalApi, 'getSystemSettings' | 'testSmtp' | 'updateSystemSettings'>
-    > = {},
+    overrides: Partial<SystemSettingsApi> = {},
   ) {
     let current = initial;
     const updateSystemSettings = vi.fn(async (body: Record<string, unknown>) => {
       current = { ...current, ...body } as SystemSettingsDTO;
       return current;
     });
-    const fakeApi: Pick<PortalApi, 'getSystemSettings' | 'testSmtp' | 'updateSystemSettings'> = {
+    const fakeApi: SystemSettingsApi = {
       getSystemSettings: vi.fn(async () => current),
       updateSystemSettings,
       testSmtp: vi.fn(async () => ({ ok: true })),
+      getPriceList: vi.fn(async () => builtinPriceList),
+      loadPriceList: vi.fn(async () => builtinPriceList),
+      uploadPriceList: vi.fn(async () => builtinPriceList),
+      resetPriceList: vi.fn(async () => builtinPriceList),
       ...overrides,
     };
     const onSaved = vi.fn();
@@ -881,6 +909,158 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
       expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({ currency_usd_per_eur: 1.1 });
+    });
+
+    it('shows the active price list with its source URL and the three actions', async () => {
+      renderSystemSettings(makeSettings());
+      expect(await screen.findByText(t.settingsPriceListTitle)).toBeInTheDocument();
+      expect(
+        await screen.findByText(
+          `${t.settingsPriceListSourceBuiltin('abc1234', '2026-12-01')}, ${t.settingsPriceListModelCount(812)}`,
+        ),
+      ).toBeInTheDocument();
+      expect(
+        (screen.getByLabelText(t.settingsPriceListSourceUrlLabel) as HTMLInputElement).value,
+      ).toBe('https://example.test/default.json');
+      expect(screen.getByRole('button', { name: t.settingsPriceListLoad })).toBeEnabled();
+      expect(screen.getByRole('button', { name: t.settingsPriceListUpload })).toBeEnabled();
+      // Nothing to reset while the built-in list is active.
+      expect(screen.getByRole('button', { name: t.settingsPriceListReset })).toBeDisabled();
+    });
+
+    it('stores an edited source URL, loads the list and shows the new source', async () => {
+      const loaded: PriceListStatus = {
+        source: 'url',
+        source_ref: 'https://prices.test/p.json',
+        loaded_at: '2026-12-05T10:00:00Z',
+        model_count: 5,
+        source_url: 'https://prices.test/p.json',
+      };
+      const { fakeApi, updateSystemSettings } = renderSystemSettings(makeSettings(), {
+        loadPriceList: vi.fn(async () => loaded),
+      });
+      const urlField = await screen.findByLabelText(t.settingsPriceListSourceUrlLabel);
+      fireEvent.change(urlField, { target: { value: ' https://prices.test/p.json ' } });
+      fireEvent.click(screen.getByRole('button', { name: t.settingsPriceListLoad }));
+
+      expect(
+        await screen.findByText(
+          `${t.settingsPriceListSourceUrl('https://prices.test/p.json', '2026-12-05')}, ${t.settingsPriceListModelCount(5)}`,
+        ),
+      ).toBeInTheDocument();
+      expect(updateSystemSettings).toHaveBeenCalledWith({
+        pricing_source_url: 'https://prices.test/p.json',
+      });
+      expect(fakeApi.loadPriceList).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('button', { name: t.settingsPriceListReset })).toBeEnabled();
+    });
+
+    it('shows the backend error text when loading fails', async () => {
+      renderSystemSettings(makeSettings(), {
+        loadPriceList: vi.fn(async () => {
+          throw new PortalApiError(
+            502,
+            'price_list.fetch_failed',
+            'price_list.fetch_failed: HTTP 404',
+          );
+        }),
+      });
+      fireEvent.click(await screen.findByRole('button', { name: t.settingsPriceListLoad }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 404');
+      // The previous source stays on display.
+      expect(
+        screen.getByText(
+          `${t.settingsPriceListSourceBuiltin('abc1234', '2026-12-01')}, ${t.settingsPriceListModelCount(812)}`,
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it('uploads a chosen file and resets to the built-in list', async () => {
+      const uploaded: PriceListStatus = {
+        source: 'upload',
+        source_ref: 'mine.json',
+        loaded_at: '2026-12-05T10:00:00Z',
+        model_count: 2,
+        source_url: 'https://example.test/default.json',
+      };
+      const uploadPriceList = vi.fn(async () => uploaded);
+      const resetPriceList = vi.fn(async () => builtinPriceList);
+      renderSystemSettings(makeSettings(), { uploadPriceList, resetPriceList });
+      const input = (await screen.findByTestId('price-list-file')) as HTMLInputElement;
+      const file = new File(['{}'], 'mine.json', { type: 'application/json' });
+      fireEvent.change(input, { target: { files: [file] } });
+
+      expect(
+        await screen.findByText(
+          `${t.settingsPriceListSourceUpload('mine.json', '2026-12-05')}, ${t.settingsPriceListModelCount(2)}`,
+        ),
+      ).toBeInTheDocument();
+      expect(uploadPriceList).toHaveBeenCalledWith(file);
+
+      fireEvent.click(screen.getByRole('button', { name: t.settingsPriceListReset }));
+      expect(
+        await screen.findByText(
+          `${t.settingsPriceListSourceBuiltin('abc1234', '2026-12-01')}, ${t.settingsPriceListModelCount(812)}`,
+        ),
+      ).toBeInTheDocument();
+      expect(resetPriceList).toHaveBeenCalledTimes(1);
+    });
+
+    it('edits the model price list and saves it as JSON in USD per 1M tokens', async () => {
+      const { updateSystemSettings } = renderSystemSettings(makeSettings());
+
+      expect(await screen.findByText(t.settingsModelPricesTitle)).toBeInTheDocument();
+      expect(
+        screen.getByText(t.settingsPriceListSnapshot('abc1234', '2026-12-01')),
+      ).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: t.settingsModelPricesAdd }));
+      fireEvent.change(screen.getByLabelText(t.settingsModelPricesModel), {
+        target: { value: 'x-model' },
+      });
+      fireEvent.change(screen.getByLabelText(t.settingsModelPricesInput), {
+        target: { value: '3' },
+      });
+
+      // Output is required: an incomplete row blocks Save.
+      const save = screen.getByRole('button', { name: t.save });
+      expect(save).toBeDisabled();
+      expect(screen.getByText(t.settingsModelPricesInvalid)).toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText(t.settingsModelPricesOutput), {
+        target: { value: '15' },
+      });
+      fireEvent.change(screen.getByLabelText(t.settingsModelPricesCacheRead), {
+        target: { value: '0.3' },
+      });
+      await waitFor(() => expect(save).not.toBeDisabled());
+      fireEvent.click(save);
+
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      const sent = updateSystemSettings.mock.calls[0][0] as {
+        vendor_model_price_overrides: string;
+      };
+      expect(JSON.parse(sent.vendor_model_price_overrides)).toEqual({
+        'x-model': { input: 3, output: 15, cache_read: 0.3 },
+      });
+    });
+
+    it('does not send the price list unless it was edited', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({
+          vendor_model_price_overrides: '{"x-model":{"input":3,"output":15}}',
+        }),
+      );
+      expect(
+        ((await screen.findByLabelText(t.settingsModelPricesModel)) as HTMLInputElement).value,
+      ).toBe('x-model');
+      const save = screen.getByRole('button', { name: t.save });
+      await waitFor(() => expect(save).not.toBeDisabled());
+      fireEvent.click(save);
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect(updateSystemSettings.mock.calls[0][0]).not.toHaveProperty(
+        'vendor_model_price_overrides',
+      );
     });
 
     it('re-displays the same underlying price after switching units, without reinterpreting the typed number', async () => {

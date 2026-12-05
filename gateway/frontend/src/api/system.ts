@@ -48,6 +48,15 @@ export type ExternalThemeData = {
 // The two valid vendor_account_routing_mode values (see SystemSettings).
 export type VendorAccountRoutingMode = 'vendor_first' | 'fallback_only';
 
+// The active vendor price list: the built-in snapshot or an admin-loaded list.
+export type PriceListStatus = {
+  source: 'builtin' | 'url' | 'upload';
+  source_ref: string;
+  loaded_at: string;
+  model_count: number;
+  source_url: string;
+};
+
 export type SystemSettings = {
   theme: string;
   available_themes: ThemeOption[];
@@ -127,6 +136,12 @@ export type SystemSettings = {
   // price unit new servers/mappings display/enter cost in.
   currency_usd_per_eur: number;
   energy_default_price_unit: CurrencyUnit;
+  // Admin model price list: JSON {"<model>":{input,output,cache_read,cache_write}}
+  // in USD per 1M tokens ("" = none). The snapshot fields describe the embedded
+  // LiteLLM price list and are read-only.
+  vendor_model_price_overrides: string;
+  pricing_snapshot_commit: string;
+  pricing_snapshot_fetched_at: string;
   // NetBird module. netbird_token_set reports token presence only — never the value.
   netbird_enabled: boolean;
   netbird_url: string;
@@ -498,6 +513,20 @@ export function systemApi(fetcher: Fetcher) {
       }
     },
     getSystemSettings: () => request<SystemSettings>(fetcher, '/api/system/settings'),
+    getPriceList: () => request<PriceListStatus>(fetcher, '/api/system/price-list'),
+    // Fetches from the stored source URL; only ever on an admin's click.
+    loadPriceList: () =>
+      request<PriceListStatus>(fetcher, '/api/system/price-list/load', { method: 'POST' }),
+    uploadPriceList: (file: File) => {
+      const body = new FormData();
+      body.append('file', file);
+      return request<PriceListStatus>(fetcher, '/api/system/price-list/upload', {
+        method: 'POST',
+        body,
+      });
+    },
+    resetPriceList: () =>
+      request<PriceListStatus>(fetcher, '/api/system/price-list', { method: 'DELETE' }),
     updateSystemSettings: (body: {
       theme?: string;
       language?: string;
@@ -536,6 +565,10 @@ export function systemApi(fetcher: Fetcher) {
       // Currency conversion factor (USD per 1 EUR) + system-wide default price unit.
       currency_usd_per_eur?: number;
       energy_default_price_unit?: CurrencyUnit;
+      // Omitted keeps the stored value, "" clears the admin price list.
+      vendor_model_price_overrides?: string;
+      // Price-list source URL: "" = default, otherwise an http(s) URL.
+      pricing_source_url?: string;
       // NetBird: netbird_token is nil = keep / "" = clear / value = replace.
       netbird_enabled?: boolean;
       netbird_url?: string;

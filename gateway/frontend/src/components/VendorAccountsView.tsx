@@ -35,7 +35,10 @@ import { VendorAccountGroupsSection } from './VendorAccountGroupsSection';
 import { VendorAccountResourceGroupsSection } from './VendorAccountResourceGroupsSection';
 import { VendorAccountDecisionEmulationPanel } from './VendorAccountDecisionEmulationPanel';
 import { VendorAccountSharePanel, VendorAccountSharingOffPanel } from './VendorAccountSharePanel';
-import { VendorAccountUsageSection } from './VendorAccountUsagePanel';
+import { VendorAccountCostsPanel } from './VendorAccountCostsPanel';
+import { VendorAccountPricePanel } from './VendorAccountPricePanel';
+import { hasActiveUsagePull, VendorAccountUsageSection } from './VendorAccountUsagePanel';
+import { isCreditPlan } from '../vendorCost';
 import { VendorConnectionTest } from './VendorConnectionTest';
 import { VendorSubscriptionConnect } from './VendorSubscriptionConnect';
 
@@ -163,6 +166,9 @@ export function VendorAccountsView({
     | 'testConnection'
     | 'refreshModels'
     | 'refreshUsage'
+    | 'getVendorAccountPrice'
+    | 'setVendorAccountPrice'
+    | 'getVendorAccountCosts'
     | 'setVendorAccountShareLevel'
     | 'setVendorAccountShareUsage'
     | 'setVendorAccountDecisionEmulation'
@@ -1012,6 +1018,26 @@ export function VendorAccountsView({
           refreshKey={usageRefreshes}
           onRefresh={refreshAccountUsage}
           canRefresh={access.canRunUpstreamOps}
+        />
+
+        {/* The subscription price form and the cost report: operate rights only (the
+            backend answers a member 403, and a member never reaches this branch). The
+            price is a subscription's; an api-key account only has the cost report. */}
+        {account.auth_type === 'subscription' && (
+          <VendorAccountPricePanel
+            key={`price-${account.id}`}
+            t={t}
+            api={api}
+            accountId={account.id}
+            creditPlan={isCreditPlan(account.usage)}
+            activePull={hasActiveUsagePull(account)}
+          />
+        )}
+        <VendorAccountCostsPanel
+          key={`costs-${account.id}`}
+          t={t}
+          api={api}
+          accountId={account.id}
         />
 
         {/* No connect panel while the subscriptions switch is off: every connect

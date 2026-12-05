@@ -209,26 +209,41 @@ func (s *Service) RefreshVendorAccountUsage(ctx context.Context, principal auth.
 	if s.vendorUsagePulls.within(acc.ID, s.clock(), maxAge) {
 		return s.vendorUsageRefreshAnswer(ctx, acc.ID, VendorUsageRefreshFresh, "")
 	}
+	status, detail, err := s.pullVendorAccountUsage(ctx, acc)
+	if err != nil {
+		return nil, VendorUsageRefreshResult{}, err
+	}
+	return s.vendorUsageRefreshAnswer(ctx, acc.ID, status, detail)
+}
+
+// pullVendorAccountUsage is the pull body of RefreshVendorAccountUsage without any
+// gate: acc must already be authorized (or the pull system-initiated, see
+// AutoRefreshVendorAccountUsage) and known to have an active pull. It opens the
+// credential (an expired subscription token is renewed first, see
+// currentSubscriptionTokens), asks the vendor and stores the snapshot. The status
+// and detail are the refresh's answer (detail empty = the status' own phrase); the
+// error is only a credential that cannot be opened or a deleted account.
+func (s *Service) pullVendorAccountUsage(ctx context.Context, acc routing.VendorAccount) (status, detail string, err error) {
 	// An api-key account has no OAuth token set: branch BEFORE currentSubscriptionTokens,
 	// which would answer "not connected" for it.
 	if acc.AuthType == routing.VendorAuthAPIKey {
 		apiKey, note, err := s.currentUsageAPIKey(acc)
 		if err != nil {
-			return nil, VendorUsageRefreshResult{}, err
+			return "", "", err
 		}
 		if note != "" {
-			return s.vendorUsageRefreshAnswer(ctx, acc.ID, VendorUsageRefreshUnverifiable, note)
+			return VendorUsageRefreshUnverifiable, note, nil
 		}
-		return s.vendorUsageRefreshAnswer(ctx, acc.ID, s.fetchCompatibleVendorUsage(ctx, acc, apiKey), "")
+		return s.fetchCompatibleVendorUsage(ctx, acc, apiKey), "", nil
 	}
 	ts, note, err := s.currentSubscriptionTokens(ctx, acc)
 	if err != nil {
-		return nil, VendorUsageRefreshResult{}, err
+		return "", "", err
 	}
 	if note != "" {
-		return s.vendorUsageRefreshAnswer(ctx, acc.ID, VendorUsageRefreshUnverifiable, note)
+		return VendorUsageRefreshUnverifiable, note, nil
 	}
-	return s.vendorUsageRefreshAnswer(ctx, acc.ID, s.fetchVendorUsage(ctx, acc, ts), "")
+	return s.fetchVendorUsage(ctx, acc, ts), "", nil
 }
 
 // noVendorAPIKeyUsageNote is the note for an api-key account whose key is not set.

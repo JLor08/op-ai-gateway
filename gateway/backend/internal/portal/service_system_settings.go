@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/netbird"
+	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/theme"
 	"reflect"
 	"strconv"
@@ -34,6 +35,11 @@ var (
 	ErrVisionProbeModeInvalid          = errors.New("system.vision_probe_mode_invalid")
 	ErrRouteAffinitySessionModeInvalid = errors.New("system.route_affinity_session_mode_invalid")
 )
+
+// ErrPriceOverridesInvalid rejects a vendor_model_price_overrides value that
+// pricing.ParseOverrides refuses (malformed JSON, missing input/output,
+// negative or non-finite price).
+var ErrPriceOverridesInvalid = errors.New("system.price_overrides_invalid")
 
 // ErrEnergyDefaultInvalid rejects a negative value for any of the three
 // system-wide energy-attribution defaults (price_per_kwh/pue/wh_per_token —
@@ -108,6 +114,14 @@ const (
 // per 1 EUR); 0 = unset. Internal cost storage stays canonical EUR — this
 // factor is used only to derive a USD display value.
 const currencyUsdPerEurKey = "currency_usd_per_eur"
+
+// vendorModelPriceOverridesKey holds the admin price list for vendor models
+// (JSON, USD per 1M tokens; see pricing.ParseOverrides). Empty = no overrides.
+const vendorModelPriceOverridesKey = "vendor_model_price_overrides"
+
+// pricingSourceURLKey holds the URL the admin price list is loaded from on
+// "Load now" (empty = defaultPricingSourceURL). It is never fetched on a timer.
+const pricingSourceURLKey = "pricing_source_url"
 
 // DefaultTOTPMode is the totp_mode used when the setting is unset, blank, or
 // not one of the known modes.
@@ -990,6 +1004,15 @@ type SystemSettingsDTO struct {
 	// cost; 0 = unset (USD display unavailable).
 	CurrencyUsdPerEur float64 `json:"currency_usd_per_eur"`
 
+	// VendorModelPriceOverrides is the stored admin price list (JSON, USD per
+	// 1M tokens; "" = none). PricingSnapshotCommit / PricingSnapshotFetchedAt
+	// describe the embedded LiteLLM price table and are read-only.
+	VendorModelPriceOverrides string `json:"vendor_model_price_overrides"`
+	PricingSnapshotCommit     string `json:"pricing_snapshot_commit"`
+	PricingSnapshotFetchedAt  string `json:"pricing_snapshot_fetched_at"`
+	// PricingSourceURL is the stored price-list source URL ("" = default).
+	PricingSourceURL string `json:"pricing_source_url"`
+
 	SMTPEnabled     bool   `json:"smtp_enabled"`
 	SMTPHost        string `json:"smtp_host"`
 	SMTPPort        int    `json:"smtp_port"`
@@ -1164,6 +1187,14 @@ type UpdateSystemSettingsRequest struct {
 	// CurrencyUsdPerEur: nil = keep the stored value. Must be >= 0 when set
 	// (0 resets to "unset").
 	CurrencyUsdPerEur *float64 `json:"currency_usd_per_eur,omitempty"`
+
+	// VendorModelPriceOverrides: nil = keep the stored value, "" = clear,
+	// otherwise it must pass pricing.ParseOverrides (ErrPriceOverridesInvalid).
+	VendorModelPriceOverrides *string `json:"vendor_model_price_overrides,omitempty"`
+
+	// PricingSourceURL: nil = keep, "" = default, otherwise an http(s) URL
+	// (ErrPricingSourceURLInvalid).
+	PricingSourceURL *string `json:"pricing_source_url,omitempty"`
 
 	SMTPEnabled  *bool   `json:"smtp_enabled"`
 	SMTPHost     *string `json:"smtp_host"`
@@ -1681,6 +1712,7 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 		SMTPPort:    DefaultSMTPPort,
 		SMTPTLSMode: DefaultSMTPTLSMode,
 	}
+	dto.PricingSnapshotCommit, dto.PricingSnapshotFetchedAt = pricing.Embedded().SnapshotInfo()
 	if s.settings != nil {
 		if values, err := s.settings.SystemSettings(ctx); err == nil {
 			dto.VendorAccountsEnabled = VendorAccountsEnabled(values)
@@ -1697,6 +1729,8 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 			dto.EnergyDefaultPriceUnit = EnergyDefaultPriceUnit(values)
 
 			dto.CurrencyUsdPerEur = CurrencyUsdPerEur(values)
+			dto.VendorModelPriceOverrides = values[vendorModelPriceOverridesKey]
+			dto.PricingSourceURL = values[pricingSourceURLKey]
 
 			dto.SMTPEnabled = SMTPEnabled(values)
 			dto.SMTPHost = values[smtpHostKey]
@@ -1943,6 +1977,21 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 			return SystemSettingsDTO{}, err
 		}
 		writes = append(writes, settingWrite{currencyUsdPerEurKey, strconv.FormatFloat(*req.CurrencyUsdPerEur, 'f', -1, 64)})
+	}
+	if req.VendorModelPriceOverrides != nil {
+		parsed, err := pricing.ParseOverrides(*req.VendorModelPriceOverrides)
+		if err != nil {
+			return SystemSettingsDTO{}, fmt.Errorf("%w: %v", ErrPriceOverridesInvalid, err)
+		}
+		// Store the canonical form so reads and edits are stable.
+		writes = append(writes, settingWrite{vendorModelPriceOverridesKey, pricing.FormatOverrides(parsed)})
+	}
+	if req.PricingSourceURL != nil {
+		trimmed := strings.TrimSpace(*req.PricingSourceURL)
+		if err := validatePricingSourceURL(trimmed); err != nil {
+			return SystemSettingsDTO{}, fmt.Errorf("%w: %v", ErrPricingSourceURLInvalid, err)
+		}
+		writes = append(writes, settingWrite{pricingSourceURLKey, trimmed})
 	}
 	if req.SystemAdminModeRequirePassword != nil {
 		writes = append(writes, settingWrite{systemAdminModeRequirePasswordKey, strconv.FormatBool(*req.SystemAdminModeRequirePassword)})

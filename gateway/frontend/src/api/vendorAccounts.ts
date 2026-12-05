@@ -290,6 +290,106 @@ export type VendorAccountUsageRefresh = {
   refresh: VendorUsageRefresh;
 };
 
+// Subscription price of a vendor account -- mirrors portal.VendorAccountPriceDTO /
+// VendorAccountPriceInput (internal/portal/service_vendor_price.go). The history is
+// append-only (valid_from ascending); `current` is the entry in force now, null
+// without prices. manual_factor is credits per $1 API-equivalent for a credit-plan
+// account and window-percent per $1 otherwise. usd_convertible: whether the system
+// has a EUR->USD rate. The currency is exactly "EUR" or "USD" (case-sensitive).
+export type VendorAccountPriceEntry = {
+  valid_from: string;
+  monthly_price: number;
+  currency: string;
+  manual_factor: number | null;
+};
+export type VendorAccountPrice = {
+  current: VendorAccountPriceEntry | null;
+  history: VendorAccountPriceEntry[];
+  usd_convertible: boolean;
+  auto_usage_refresh: boolean;
+};
+// valid_from null/absent = now; auto_usage_refresh absent keeps the switch (the
+// first price stored turns it on). The second form, auto_usage_refresh alone, only
+// sets the switch: no price row is appended, and it works before any price exists.
+export type VendorAccountPriceInput =
+  | {
+      monthly_price: number;
+      currency: 'EUR' | 'USD';
+      manual_factor: number | null;
+      valid_from?: string | null;
+      auto_usage_refresh?: boolean;
+    }
+  | { auto_usage_refresh: boolean };
+
+// The account cost report -- mirrors portal.VendorCostReportDTO
+// (internal/portal/service_vendor_cost_report.go). cost is in cost_unit ("" when
+// nothing in it is priced); cost_usd_extra is a USD part that could not be converted
+// next to a EUR cost and is never summed into it.
+export type VendorCostFigures = {
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  cache_write_tokens: number;
+  api_equiv_usd: number;
+  cost: number;
+  cost_unit: 'EUR' | 'USD' | '';
+  cost_usd_extra?: number;
+  estimated: boolean;
+  unpriced_requests: number;
+};
+export type VendorCostRow = { period_start: string } & VendorCostFigures;
+// kind "service" is a service token's own requests; deleted marks a user or service
+// that no longer exists (label empty: the frontend names it from the key). A
+// kind "user" entry with key "" holds the rows with neither user nor service.
+export type VendorCostBreakdownEntry = {
+  key: string;
+  label: string;
+  kind: 'model' | 'user' | 'service';
+  deleted?: boolean;
+} & VendorCostFigures;
+export type VendorSubscriptionValue = {
+  month: string;
+  api_equiv_usd: number;
+  monthly_price: number;
+  currency: string;
+  ratio: number;
+};
+export type VendorWindowControl = {
+  reset_at: string;
+  minutes: number;
+  observed_pct_rise: number;
+  observed_cost: number;
+  gateway_cost: number;
+  unexplained_cost: number;
+  currency: string;
+  factor_established: boolean;
+};
+export type VendorCreditPeriod = {
+  period_end: string;
+  used: string;
+  limit: string;
+  cost: number;
+  currency: string;
+};
+export type VendorCostReport = {
+  rows: VendorCostRow[];
+  breakdown?: VendorCostBreakdownEntry[];
+  subscription?: VendorSubscriptionValue;
+  windows?: VendorWindowControl[];
+  credits?: VendorCreditPeriod;
+};
+export type VendorCostPeriod = 'day' | 'week' | 'month';
+// from and to are RFC 3339 (a bare date is a 400); tzOffset is the client's offset
+// in minutes east of UTC at `to`. The backend snaps the range to whole local days.
+export type VendorCostParams = {
+  period: VendorCostPeriod;
+  from: string;
+  to: string;
+  by?: 'model' | 'user';
+  tzOffset: number;
+};
+
 export function vendorAccountsApi(fetcher: Fetcher) {
   return {
     // The vendor-accounts MASTER flag (system setting vendor_accounts_enabled,
@@ -485,6 +585,36 @@ export function vendorAccountsApi(fetcher: Fetcher) {
         `/api/portal/vendor-accounts/${encodeURIComponent(id)}/usage/refresh${opts.force ? '?force=1' : ''}`,
         { method: 'POST' },
       ),
+    // The subscription price history of an account (GET .../price) and appending a
+    // price (PUT .../price; the history is append-only). Operate gate: the owner and
+    // the co-managers at shared/full; a member gets 403. A rejected input is a 400
+    // vendor_price.invalid.
+    getVendorAccountPrice: (id: string) =>
+      request<VendorAccountPrice>(
+        fetcher,
+        `/api/portal/vendor-accounts/${encodeURIComponent(id)}/price`,
+      ),
+    setVendorAccountPrice: (id: string, body: VendorAccountPriceInput) =>
+      request<VendorAccountPrice>(
+        fetcher,
+        `/api/portal/vendor-accounts/${encodeURIComponent(id)}/price`,
+        { method: 'PUT', body },
+      ),
+    // The account-wide cost report (GET .../costs), same gate as the price. A bad
+    // query is a 400 vendor_cost.invalid_query.
+    getVendorAccountCosts: (id: string, params: VendorCostParams) => {
+      const query = new URLSearchParams({
+        period: params.period,
+        from: params.from,
+        to: params.to,
+        tz_offset: String(params.tzOffset),
+      });
+      if (params.by) query.set('by', params.by);
+      return request<VendorCostReport>(
+        fetcher,
+        `/api/portal/vendor-accounts/${encodeURIComponent(id)}/costs?${query.toString()}`,
+      );
+    },
     // Subscription connect, path 1: attach tokens the user already holds. The
     // backend probes the access token once before it stores anything: a token the
     // vendor definitively rejects is a 400 vendor_account.connect_invalid_credentials

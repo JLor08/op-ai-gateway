@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { describe, expect, it } from 'vitest';
-import { CURRENCY_UNITS, availableUnits, formatCost, fromEur, toEur } from './currency';
+import { CURRENCY_UNITS, availableUnits, formatCost, formatUsd, fromEur, toEur } from './currency';
 
 describe('currency', () => {
   describe('fromEur', () => {
@@ -101,5 +101,15 @@ describe('currency', () => {
       expect(availableUnits(1.1)).toEqual(CURRENCY_UNITS);
       expect(availableUnits(1.1)).toEqual(['eur', 'eur_cent', 'usd', 'usd_cent']);
     });
+  });
+});
+
+describe('formatUsd', () => {
+  it('formats with 4 decimals and a $ prefix', () => {
+    expect(formatUsd(0.01)).toBe('$ 0.0100');
+  });
+  it('renders an em dash for 0/undefined', () => {
+    expect(formatUsd(0)).toBe('—');
+    expect(formatUsd(undefined)).toBe('—');
   });
 });

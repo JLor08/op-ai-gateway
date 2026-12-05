@@ -119,6 +119,18 @@ type Event struct {
 	// decision endpoint on a chat model (#380). false on every other request and
 	// on rows recorded before migration 120.
 	DecisionEmulated bool `json:"decision_emulated"`
+	// VendorWindow* are the subscription usage-window reading the vendor sent
+	// with this request's response (migration 122), stored so the share of the
+	// subscription a request used can be derived later. VendorWindowPct is the
+	// window's used percent (0..100), -1 when unknown (also on every row
+	// recorded before migration 122); VendorWindowResetAt is when that window
+	// resets (nil unknown), VendorWindowMinutes its length (0 unknown), and
+	// VendorWindowFamilyOther marks a reading of a model family other than the
+	// request's own.
+	VendorWindowPct         float64    `json:"vendor_window_pct"`
+	VendorWindowResetAt     *time.Time `json:"vendor_window_reset_at,omitempty"`
+	VendorWindowMinutes     int        `json:"vendor_window_minutes"`
+	VendorWindowFamilyOther bool       `json:"vendor_window_family_other"`
 	// CostEUR is a TRANSIENT, derived display field: (EnergyWh/1000) *
 	// price(Host), where price is the serving AI-server's own price_per_kwh
 	// when set (>0) else the system-wide energy_default_price_per_kwh
@@ -243,6 +255,17 @@ type Store interface {
 	// cluster requests in an aggregate filtered by that server, passing the
 	// filtered query itself. No hosts reads nothing.
 	MemberPartEnergy(ctx context.Context, q Query, hosts []string, groupBy string) ([]GroupBucket, error)
+	// VendorTokenSums sums the token-metered vendor rows (account_id set,
+	// billing_unit empty) of the filtered set per (groupBy value, account,
+	// effective provider model, long-context flag). groupBy "" leaves Key empty;
+	// VendorGroupDay keys by the local day at q.TZOffsetMinutes; otherwise it
+	// is a usageGroupColumn dimension and an unknown one is an error. The
+	// portal prices the buckets at read time.
+	VendorTokenSums(ctx context.Context, q Query, groupBy string) ([]VendorTokenBucket, error)
+	// VendorAccountEvents lists the token-metered rows (billing_unit empty) of
+	// one vendor account whose created_at lies in [from, to], oldest first.
+	// The window-based subscription share derives its factor from them.
+	VendorAccountEvents(ctx context.Context, accountID string, from, to time.Time) ([]Event, error)
 }
 
 type Recorder struct {
@@ -693,6 +716,123 @@ func (r *Recorder) UsageGroups(_ context.Context, q Query, groupBy string) ([]Gr
 	return append(out, r.memberPartBucketsLocked(q, groupBy, nil)...), nil
 }
 
+// VendorTokenSums mirrors the SQL store: token-metered vendor rows summed per
+// (group value, account, effective provider model, long-context flag, window
+// reset, window minutes), each bucket with its rows' created_at span. groupBy
+// "day" keys by the local day (VendorDayKey) at q.TZOffsetMinutes.
+func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) ([]VendorTokenBucket, error) {
+	if groupBy != "" && groupBy != VendorGroupDay {
+		if _, ok := usageGroupKey(groupBy, Event{}); !ok {
+			return nil, fmt.Errorf("vendor token sums: invalid group_by %q", groupBy)
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	acc := make(map[vendorBucketID]*VendorTokenBucket)
+	var order []vendorBucketID
+	for _, e := range r.events {
+		if e.AccountID == "" || e.BillingUnit != BillingUnitTokens || !matchUsage(q, e, nil) {
+			continue
+		}
+		id := newVendorBucketID(vendorGroupKey(groupBy, e, q.TZOffsetMinutes), e)
+		b := acc[id]
+		if b == nil {
+			b = id.bucket(e.CreatedAt)
+			acc[id] = b
+			order = append(order, id)
+		}
+		b.add(e)
+	}
+	out := make([]VendorTokenBucket, 0, len(order))
+	for _, id := range order {
+		out = append(out, *acc[id])
+	}
+	return out, nil
+}
+
+// vendorBucketID is what VendorTokenSums groups a row by.
+type vendorBucketID struct {
+	key, account, model string
+	long                bool
+	window              time.Time // zero when the row carries no window reset
+	hasWindow           bool
+	minutes             int
+}
+
+// vendorGroupKey is e's group value for VendorTokenSums: "" without a
+// grouping, the local day for VendorGroupDay, else usageGroupKey's value.
+func vendorGroupKey(groupBy string, e Event, tzOffsetMinutes int) string {
+	switch groupBy {
+	case "":
+		return ""
+	case VendorGroupDay:
+		return VendorDayKey(e.CreatedAt, tzOffsetMinutes)
+	default:
+		key, _ := usageGroupKey(groupBy, e)
+		return key
+	}
+}
+
+// newVendorBucketID is e's bucket identity under group value key.
+func newVendorBucketID(key string, e Event) vendorBucketID {
+	model := e.ProviderModel
+	if model == "" {
+		model = e.Model
+	}
+	id := vendorBucketID{
+		key: key, account: e.AccountID, model: model, minutes: e.VendorWindowMinutes,
+		long: e.InputTokens+e.CachedTokens+e.CacheWriteTokens > LongContextPromptTokens,
+	}
+	if e.VendorWindowResetAt != nil {
+		id.window, id.hasWindow = e.VendorWindowResetAt.UTC(), true
+	}
+	return id
+}
+
+// bucket is an empty bucket of id whose span starts and ends at created.
+func (id vendorBucketID) bucket(created time.Time) *VendorTokenBucket {
+	var window *time.Time
+	if id.hasWindow {
+		w := id.window
+		window = &w
+	}
+	return &VendorTokenBucket{
+		Key: id.key, AccountID: id.account, ProviderModel: id.model, LongContext: id.long,
+		WindowResetAt: window, WindowMinutes: id.minutes, FirstAt: created, LastAt: created,
+	}
+}
+
+// add counts row e into b: its tokens, and its creation time into the span.
+func (b *VendorTokenBucket) add(e Event) {
+	if e.CreatedAt.Before(b.FirstAt) {
+		b.FirstAt = e.CreatedAt
+	}
+	if e.CreatedAt.After(b.LastAt) {
+		b.LastAt = e.CreatedAt
+	}
+	b.Requests++
+	b.InputTokens += int64(e.InputTokens)
+	b.OutputTokens += int64(e.OutputTokens)
+	b.CachedTokens += int64(e.CachedTokens)
+	b.CacheWriteTokens += int64(e.CacheWriteTokens)
+}
+
+// VendorAccountEvents mirrors the SQL stores: the account's token-metered rows
+// in [from, to], oldest first.
+func (r *Recorder) VendorAccountEvents(_ context.Context, accountID string, from, to time.Time) ([]Event, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Event, 0)
+	for _, e := range r.events {
+		if e.AccountID != accountID || e.BillingUnit != BillingUnitTokens || e.CreatedAt.Before(from) || e.CreatedAt.After(to) {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
 // MemberPartEnergy sums the parts drawn on hosts for events served by any
 // other host, mirroring the SQL stores.
 func (r *Recorder) MemberPartEnergy(_ context.Context, q Query, hosts []string, groupBy string) ([]GroupBucket, error) {
@@ -818,6 +958,9 @@ func matchUsage(q Query, e Event, resolveName func(string) string) bool {
 		return false
 	}
 	if q.HasTokenFilter && e.TokenID != q.TokenID {
+		return false
+	}
+	if q.AccountID != "" && e.AccountID != q.AccountID {
 		return false
 	}
 	if q.HasServiceFilter && e.ServiceID != q.ServiceID {

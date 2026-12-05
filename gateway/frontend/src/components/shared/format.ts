@@ -316,6 +316,8 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'vendor_account.auth_type_invalid': 'errorVendorAccountAuthTypeInvalid',
   'vendor_account.status_invalid': 'errorVendorAccountStatusInvalid',
   'vendor_account.forbidden': 'errorVendorAccountForbidden',
+  'vendor_price.invalid': 'errorVendorPriceInvalid',
+  'vendor_cost.invalid_query': 'errorVendorCostInvalidQuery',
   'vendor_account.api_key_not_allowed': 'errorVendorAccountApiKeyNotAllowed',
   'vendor_account.api_key_invalid': 'errorVendorAccountApiKeyInvalid',
   'vendor_account.api_key_key_required': 'errorVendorAccountApiKeyKeyRequired',
@@ -408,6 +410,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   // inline, so this is the backstop.
   'system.vendor_openai_codex_client_version_invalid':
     'errorSystemVendorOpenAICodexClientVersionInvalid',
+  'system.price_overrides_invalid': 'errorSystemPriceOverridesInvalid',
   // The plaintext gate's two arming-precondition refusals. Both are mapped, not
   // just the newer one: an operator seeing one translated and its sibling in raw
   // English would read the pair as inconsistent.

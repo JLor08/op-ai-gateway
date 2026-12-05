@@ -182,6 +182,22 @@ These are read directly via `os.Getenv` in `cmd/gateway/main.go`, only apply whe
 | `OP_AI_GATEWAY_DEV_PASSWORD` | Password for the seeded dev user (`usr_dev` / `dev@example.test`, role `system_admin`) | `dev-secret` |
 | `OP_AI_GATEWAY_DEV_AGENT_TOKEN` | Agent bearer secret seeded for the mock AI server | `dev-agent-secret` |
 
+### Vendor price table (system settings, no env-var form)
+
+Two system settings, edited in the portal's System settings, configure the price table
+behind the read-time vendor cost ([External Vendor Accounts §5.6](../cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent)):
+
+| System setting | Values | Default | Effect |
+|---|---|---|---|
+| `vendor_model_price_overrides` | JSON object `{"<model>": {"input", "output", "cache_read"?, "cache_write"?}}`, USD per 1M tokens | empty (none) | Per-model prices that win over the price list, matched by exact model name, even at 0. Invalid input is `400 system.price_overrides_invalid`. |
+| `pricing_source_url` | absolute http(s) URL | LiteLLM's raw `model_prices_and_context_window.json` on `main` | Where the admin's **Load now** fetches the price list from. It is contacted only on that click, never on a timer. Invalid is `400 system.pricing_source_url_invalid`. |
+
+The price list itself is not a setting: it is the built-in snapshot (embedded in the binary,
+regenerated with `make update-model-prices`) until an admin loads one from the URL or uploads
+a LiteLLM-format file, and **Reset** returns to the built-in one
+([API surface](api-surface.md), `/api/system/price-list`). The vendor cost shows in EUR
+only when `currency_usd_per_eur` is set, otherwise in USD.
+
 ### Vendor accounts (system settings, no env-var form)
 
 The external-vendor-accounts ("Anbieter") feature is governed by **six system

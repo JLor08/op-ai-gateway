@@ -687,6 +687,12 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		"TestVendorAccountConnection": "operate",
 		"RefreshVendorAccountModels":  "operate",
 		"RefreshVendorAccountUsage":   "operate",
+		// The subscription price (service_vendor_price.go): read gate first, then the
+		// operate gate for both verbs (a member is told 403, system scope never writes).
+		"VendorAccountPrice":    "operate",
+		"SetVendorAccountPrice": "operate",
+		// The account-wide cost report (service_vendor_cost_report.go): the same gate.
+		"VendorAccountCosts": "operate",
 		// Credential gate (authorizeVendorAccountCredential), via connectableVendorAccount.
 		"ConnectVendorAccountImport":      "credential",
 		"BeginVendorAccountConnect":       "credential",
@@ -708,6 +714,10 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		// it reads a credential to ask the vendor but takes no principal and writes
 		// only the usage snapshot.
 		"RequestVendorUsagePull": "system",
+		// The traffic-coupled usage pull: system-initiated after a served request,
+		// gated by the account's own switch and a 10 minute interval; no principal,
+		// it writes only the usage snapshot and a credit reading.
+		"AutoRefreshVendorAccountUsage": "system",
 		// Vendor account groups (service_vendor_groups.go, pinned by
 		// service_vendor_groups_test.go): personal, owner-only, never a credential
 		// write. They only link accounts the owner can already reach.

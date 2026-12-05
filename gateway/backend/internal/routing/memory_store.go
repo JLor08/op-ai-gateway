@@ -194,6 +194,12 @@ type MemoryStore struct {
 	// deep-copy them (see copyVendorAccountUsage). Deleting the account drops its
 	// entry (see DeleteVendorAccount), mirroring the SQL ON DELETE CASCADE FK.
 	vendorAccountUsage map[string]VendorAccountUsage
+	// vendorAccountPrices mirrors vendor_account_prices: account id -> its price
+	// history in insertion order (VendorAccountPrices sorts by ValidFrom on read).
+	// vendorAccountCreditReadings mirrors vendor_account_credit_readings, account
+	// id -> readings (sorted on read). Both go with the account (DeleteVendorAccount).
+	vendorAccountPrices         map[string][]VendorAccountPrice
+	vendorAccountCreditReadings map[string][]VendorCreditReading
 	// vendorAccountAdminGroups mirrors vendor_account_admin_groups (migration
 	// v91): accountID -> groupID -> the time it was linked (a stable,
 	// insertion-ordered listing; a re-link keeps the first-seen time). Keyed
@@ -209,47 +215,49 @@ type MemoryStore struct {
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		servers:                  map[string]AIServer{},
-		telemetry:                map[string]ServerTelemetry{},
-		hardware:                 map[string]ServerHardware{},
-		samples:                  map[string][]TelemetrySample{},
-		availSamples:             map[string][]ServerAvailabilitySample{},
-		benchmarks:               map[string][]BenchmarkRun{},
-		affinities:               map[AffinityKey]RouteAffinity{},
-		owners:                   map[string]map[string]struct{}{},
-		serverAdminGroups:        map[string]map[string]time.Time{},
-		applications:             map[string]Application{},
-		mappings:                 map[string]ModelMapping{},
-		agentTokens:              map[string]agentTokenRecord{},
-		groups:                   map[string]ModelGroup{},
-		groupMembers:             map[string][]GroupMember{},
-		modelSettings:            map[string]ModelSetting{},
-		services:                 map[string]Service{},
-		serviceDelegates:         map[string]map[string]bool{},
-		serviceAllowed:           map[string]map[string]struct{}{},
-		serviceAdminGroups:       map[string]map[string]time.Time{},
-		resourceGroups:           map[string]ResourceGroup{},
-		resourceGroupAdminGroups: map[string]map[string]time.Time{},
-		resourceGroupServers:     map[string]map[string]time.Time{},
-		resourceGroupProvisions:  map[string]map[ResourceGroupProvision]struct{}{},
-		principalLimits:          map[string]map[string]LimitConfig{},
-		certificates:             map[string]Certificate{},
-		runtimeSpecs:             map[string]RuntimeSpec{},
-		runtimeSpecGPUs:          map[string][]RuntimeSpecGPU{},
-		coresidency:              map[string][]CoResidencyRule{},
-		coresidencyMode:          map[string]CoResidencyMode{},
-		gpuBudgets:               map[string][]ServerGPUBudget{},
-		serverBinaries:           map[string]map[string]ServerBinary{},
-		rpcMemberSpecs:           map[string]RPCMemberSpec{},
-		rpcMemberSpecGPUs:        map[string][]RPCMemberSpecGPU{},
-		clusterMembers:           map[string][]ClusterMember{},
-		clusterMemberGPUs:        map[string][]ClusterMemberGPU{},
-		runtimeReports:           map[string]ServerRuntimeReport{},
-		mappingCapabilities:      map[string]map[string]CapabilityRow{},
-		mappingCache:             map[string]map[modelMappingCacheKey]ModelMappingCacheRow{},
-		vendorAccounts:           map[string]VendorAccount{},
-		vendorAccountModels:      map[string][]VendorAccountModel{},
-		vendorAccountUsage:       map[string]VendorAccountUsage{},
+		servers:                     map[string]AIServer{},
+		telemetry:                   map[string]ServerTelemetry{},
+		hardware:                    map[string]ServerHardware{},
+		samples:                     map[string][]TelemetrySample{},
+		availSamples:                map[string][]ServerAvailabilitySample{},
+		benchmarks:                  map[string][]BenchmarkRun{},
+		affinities:                  map[AffinityKey]RouteAffinity{},
+		owners:                      map[string]map[string]struct{}{},
+		serverAdminGroups:           map[string]map[string]time.Time{},
+		applications:                map[string]Application{},
+		mappings:                    map[string]ModelMapping{},
+		agentTokens:                 map[string]agentTokenRecord{},
+		groups:                      map[string]ModelGroup{},
+		groupMembers:                map[string][]GroupMember{},
+		modelSettings:               map[string]ModelSetting{},
+		services:                    map[string]Service{},
+		serviceDelegates:            map[string]map[string]bool{},
+		serviceAllowed:              map[string]map[string]struct{}{},
+		serviceAdminGroups:          map[string]map[string]time.Time{},
+		resourceGroups:              map[string]ResourceGroup{},
+		resourceGroupAdminGroups:    map[string]map[string]time.Time{},
+		resourceGroupServers:        map[string]map[string]time.Time{},
+		resourceGroupProvisions:     map[string]map[ResourceGroupProvision]struct{}{},
+		principalLimits:             map[string]map[string]LimitConfig{},
+		certificates:                map[string]Certificate{},
+		runtimeSpecs:                map[string]RuntimeSpec{},
+		runtimeSpecGPUs:             map[string][]RuntimeSpecGPU{},
+		coresidency:                 map[string][]CoResidencyRule{},
+		coresidencyMode:             map[string]CoResidencyMode{},
+		gpuBudgets:                  map[string][]ServerGPUBudget{},
+		serverBinaries:              map[string]map[string]ServerBinary{},
+		rpcMemberSpecs:              map[string]RPCMemberSpec{},
+		rpcMemberSpecGPUs:           map[string][]RPCMemberSpecGPU{},
+		clusterMembers:              map[string][]ClusterMember{},
+		clusterMemberGPUs:           map[string][]ClusterMemberGPU{},
+		runtimeReports:              map[string]ServerRuntimeReport{},
+		mappingCapabilities:         map[string]map[string]CapabilityRow{},
+		mappingCache:                map[string]map[modelMappingCacheKey]ModelMappingCacheRow{},
+		vendorAccounts:              map[string]VendorAccount{},
+		vendorAccountModels:         map[string][]VendorAccountModel{},
+		vendorAccountUsage:          map[string]VendorAccountUsage{},
+		vendorAccountPrices:         map[string][]VendorAccountPrice{},
+		vendorAccountCreditReadings: map[string][]VendorCreditReading{},
 
 		resourceGroupVendorAccounts: map[string]map[string]time.Time{},
 		vendorAccountAdminGroups:    map[string]map[string]time.Time{},
@@ -3362,6 +3370,7 @@ func (m *MemoryStore) CreateVendorAccount(_ context.Context, a VendorAccount) er
 	a.ShareLevel = VendorShareLevelNone
 	a.SystemGroupID = ""
 	a.DecisionEmulation = false
+	a.AutoUsageRefresh = false
 	m.vendorAccounts[a.ID] = copyVendorAccount(a)
 	return nil
 }
@@ -3501,6 +3510,8 @@ func (m *MemoryStore) DeleteVendorAccount(_ context.Context, id string) error {
 	delete(m.vendorAccounts, id)
 	delete(m.vendorAccountModels, id)
 	delete(m.vendorAccountUsage, id)
+	delete(m.vendorAccountPrices, id)
+	delete(m.vendorAccountCreditReadings, id)
 	delete(m.vendorAccountAdminGroups, id) // vendor_account_admin_groups (keyed account-first: one delete)
 	m.dropVendorAccountFromResourceGroupsLocked(id)
 	m.dropVendorAccountFromGroupsLocked(id) // vendor_account_group_members
@@ -3560,6 +3571,20 @@ func (m *MemoryStore) UpdateVendorAccountDecisionEmulation(_ context.Context, id
 	}
 	cur.DecisionEmulation = enabled
 	m.vendorAccounts[id] = copyVendorAccount(cur)
+	return nil
+}
+
+// SetVendorAccountAutoUsageRefresh writes ONLY the auto-pull switch of an
+// existing account. An unknown id is ErrNotFound.
+func (m *MemoryStore) SetVendorAccountAutoUsageRefresh(_ context.Context, accountID string, on bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.vendorAccounts[accountID]
+	if !ok {
+		return storeerr.ErrNotFound
+	}
+	cur.AutoUsageRefresh = on
+	m.vendorAccounts[accountID] = copyVendorAccount(cur)
 	return nil
 }
 
@@ -3727,6 +3752,98 @@ func (m *MemoryStore) VendorAccountUsageByID(_ context.Context, accountID string
 		return VendorAccountUsage{}, false, nil
 	}
 	return copyVendorAccountUsage(u), true, nil
+}
+
+// VendorAccountPrices returns accountID's price history, ValidFrom ascending
+// (ties by insertion order); never nil.
+func (m *MemoryStore) VendorAccountPrices(_ context.Context, accountID string) ([]VendorAccountPrice, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	stored := m.vendorAccountPrices[accountID]
+	out := make([]VendorAccountPrice, len(stored))
+	for i, p := range stored {
+		if p.ManualFactor != nil {
+			f := *p.ManualFactor
+			p.ManualFactor = &f
+		}
+		out[i] = p
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ValidFrom.Before(out[j].ValidFrom) })
+	return out, nil
+}
+
+// AddVendorAccountPrice appends a price-history entry. An unknown account is
+// ErrNotFound (the FK); a duplicate id is ErrConflict (the primary key).
+func (m *MemoryStore) AddVendorAccountPrice(_ context.Context, p VendorAccountPrice) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.vendorAccounts[p.AccountID]; !ok {
+		return storeerr.ErrNotFound
+	}
+	for _, list := range m.vendorAccountPrices {
+		for _, q := range list {
+			if q.ID == p.ID {
+				return storeerr.ErrConflict
+			}
+		}
+	}
+	if p.ManualFactor != nil {
+		f := *p.ManualFactor
+		p.ManualFactor = &f
+	}
+	m.vendorAccountPrices[p.AccountID] = append(m.vendorAccountPrices[p.AccountID], p)
+	return nil
+}
+
+// AppendVendorCreditReading stores a spend reading. An unknown account is
+// ErrNotFound; a repeated (account, At) is ErrConflict (the primary key).
+func (m *MemoryStore) AppendVendorCreditReading(_ context.Context, r VendorCreditReading) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.vendorAccounts[r.AccountID]; !ok {
+		return storeerr.ErrNotFound
+	}
+	for _, q := range m.vendorAccountCreditReadings[r.AccountID] {
+		if q.At.Equal(r.At) {
+			return storeerr.ErrConflict
+		}
+	}
+	r.SpendResetAt = copyTimePtr(r.SpendResetAt)
+	m.vendorAccountCreditReadings[r.AccountID] = append(m.vendorAccountCreditReadings[r.AccountID], r)
+	return nil
+}
+
+// VendorCreditReadings returns accountID's readings with At in [from, to], At
+// ascending; never nil.
+func (m *MemoryStore) VendorCreditReadings(_ context.Context, accountID string, from, to time.Time) ([]VendorCreditReading, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]VendorCreditReading, 0)
+	for _, r := range m.vendorAccountCreditReadings[accountID] {
+		if r.At.Before(from) || r.At.After(to) {
+			continue
+		}
+		r.SpendResetAt = copyTimePtr(r.SpendResetAt)
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
+	return out, nil
+}
+
+// PruneVendorCreditReadings drops every reading with At before the cutoff.
+func (m *MemoryStore) PruneVendorCreditReadings(_ context.Context, before time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, list := range m.vendorAccountCreditReadings {
+		kept := list[:0:0]
+		for _, r := range list {
+			if !r.At.Before(before) {
+				kept = append(kept, r)
+			}
+		}
+		m.vendorAccountCreditReadings[id] = kept
+	}
+	return nil
 }
 
 // --- RPCClusterStore (migration 104) ------------------------------------------
