@@ -31,7 +31,7 @@ The prompt is `P = input_tokens + cached_tokens + cache_write_tokens`. In every 
 
 ### Chains
 
-- A chain is the rows with `account_id = ''`, `session_id <> ''` and `session_source` ∈ {`claude-code`, `codex`, `chat`, `header`}.
+- A chain is the rows with `account_id = ''`, `session_id <> ''`, `billing_unit = ''`, a prompt above 0 (`input_tokens + cached_tokens + cache_write_tokens > 0`; a failed request without usage does not touch the API cache) and `session_source` ∈ {`claude-code`, `codex`, `chat`, `header`}.
 - They are partitioned by (`user_id`, `session_id`, `agent_id`, `COALESCE(NULLIF(requested_model,''), model)`).
 - They are ordered by start = `created_at − latency_ms` (ms), with `id` as the tie-break.
 

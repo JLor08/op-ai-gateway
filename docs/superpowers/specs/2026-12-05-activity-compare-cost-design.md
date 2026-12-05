@@ -197,7 +197,7 @@ Limits of the estimate, stated in the docs:
 - The simulation needs each self-hosted chained row's predecessor. Compute it
   in the usage store with window functions over the chain partition:
   - `LAG` of the prompt expression and of `created_at`;
-  - partitioned by `session_id`, `agent_id` and the model expression;
+  - partitioned by `user_id`, `session_id`, `agent_id` and the model expression;
   - ordered by the start expression;
   - restricted to the chain-forming session sources.
 
