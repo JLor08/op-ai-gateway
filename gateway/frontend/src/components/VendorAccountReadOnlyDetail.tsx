@@ -3,11 +3,13 @@
 
 import { Box } from '@mui/material';
 import type { VendorAccount } from '../api';
-import type { Translation } from './shared/types';
+import type { PortalApi, Translation } from './shared/types';
 import { Panel } from './shared/Panel';
 import { Field } from './shared/Field';
 import { authTypeLabel, vendorLabel } from './shared/vendorLabel';
 import { vendorStatusLabel } from './shared/vendorStatus';
+import { useLatestFetch } from './shared/useLatestFetch';
+import { VendorLimitReadingLine } from './shared/vendorLimit';
 import { VendorAccountModels } from './VendorAccountModels';
 
 /**
@@ -32,14 +34,26 @@ import { VendorAccountModels } from './VendorAccountModels';
  */
 export function VendorAccountReadOnlyDetail({
   t,
+  api,
   account,
   status,
 }: Readonly<{
   t: Translation;
+  api: Pick<PortalApi, 'myVendorLimits'>;
   account: VendorAccount;
   status: string;
 }>) {
   const noop = () => undefined;
+  // The viewer's own readings on this account (their share, the account total). The
+  // read is auxiliary: while unread or failed the section is simply absent.
+  const { data: readings } = useLatestFetch(
+    // async: a missing call is a rejected promise, never a throw.
+    async () => api.myVendorLimits(),
+    [api],
+  );
+  const mine = (readings ?? []).filter(
+    (r) => r.account_id === account.id && (r.kind === 'per_user' || r.kind === 'total'),
+  );
   return (
     <>
       <Panel
@@ -96,6 +110,23 @@ export function VendorAccountReadOnlyDetail({
           )}
         </Box>
       </Panel>
+
+      {mine.length > 0 && (
+        <Box sx={{ mt: 3 }}>
+          <Panel titleId="vendor-account-member-limits-heading" title={t.vendorLimitsMineTitle}>
+            <Box sx={{ display: 'grid', gap: 1.5 }}>
+              {mine.map((r) => (
+                <VendorLimitReadingLine
+                  key={r.kind}
+                  t={t}
+                  reading={r}
+                  label={r.kind === 'total' ? t.vendorLimitKindTotal : t.vendorLimitKindPerUser}
+                />
+              ))}
+            </Box>
+          </Panel>
+        </Box>
+      )}
 
       {/* The models by gateway name, with no refresh (no onRefresh). */}
       <Box sx={{ mt: 3 }}>

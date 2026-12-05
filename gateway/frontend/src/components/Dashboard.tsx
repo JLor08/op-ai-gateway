@@ -43,7 +43,10 @@ export function Dashboard({
   // accounts from. Optional: without BOTH the section is not mounted, so it makes
   // no request and the dashboard is exactly what it was before the feature.
   vendorAccountsEnabled?: boolean;
-  api?: Pick<PortalApi, 'vendorAccounts' | 'vendorAccountGroups' | 'getVendorAccountCosts'>;
+  api?: Pick<
+    PortalApi,
+    'vendorAccounts' | 'vendorAccountGroups' | 'getVendorAccountCosts' | 'myVendorLimits'
+  >;
 }>) {
   const metricRows: Metric[] = dashboard
     ? [

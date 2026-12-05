@@ -2,15 +2,19 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { Box, Typography } from '@mui/material';
-import type { LimitConfig, LimitPeriod, LimitUsage } from '../../api';
+import type { LimitConfig, LimitPeriod, LimitUsage, VendorBudgetPeriod } from '../../api';
 import type { Translation } from './types';
 import { Field } from './Field';
 import { SelectField } from './SelectField';
+import { VendorLimitReadingLine } from './vendorLimit';
 
 // The 4 calendar periods a quota/budget threshold may be aligned to, plus ""
 // (= that limit is off) — mirrors routing.ValidLimitPeriod on the backend
 // (design spec §5/§7.3).
 const PERIODS: LimitPeriod[] = ['', 'hour', 'day', 'week', 'month'];
+
+// The vendor budget has no hourly period (the backend refuses it).
+const VENDOR_PERIODS: VendorBudgetPeriod[] = ['', 'day', 'week', 'month'];
 
 function periodLabel(t: Translation, period: LimitPeriod): string {
   switch (period) {
@@ -35,6 +39,15 @@ function parseNonNegative(raw: string): number {
   if (raw.trim() === '') return 0;
   const n = Number(raw);
   return Number.isNaN(n) || n < 0 ? 0 : n;
+}
+
+// Parses the tolerance input: blank means "the default" (null, sent as such),
+// otherwise a number clamped to the backend's 0-100 range.
+function parseTolerance(raw: string): number | null {
+  if (raw.trim() === '') return null;
+  const n = Number(raw);
+  if (Number.isNaN(n)) return null;
+  return Math.min(100, Math.max(0, n));
 }
 
 /**
@@ -75,6 +88,28 @@ export function LimitsEditor({
 }>) {
   function setField<K extends keyof LimitConfig>(key: K, v: LimitConfig[K]) {
     onChange({ ...value, [key]: v });
+  }
+
+  // The four vendor budget fields move together: a first amount fills in the
+  // defaults (EUR, month) so the shape is valid at once; an amount back at 0, or
+  // the period set to off, clears all four (the "off" shape the backend stores).
+  function setVendorAmount(amount: number) {
+    if (amount === 0) {
+      onChange({
+        ...value,
+        vendor_cost_budget: 0,
+        vendor_cost_budget_currency: '',
+        vendor_cost_budget_period: '',
+        vendor_cost_tolerance_pct: null,
+      });
+      return;
+    }
+    onChange({
+      ...value,
+      vendor_cost_budget: amount,
+      vendor_cost_budget_currency: value.vendor_cost_budget_currency || 'EUR',
+      vendor_cost_budget_period: value.vendor_cost_budget_period || 'month',
+    });
   }
 
   function periodOptions(idBase: string) {
@@ -232,6 +267,84 @@ export function LimitsEditor({
           </Typography>
         )}
       </Box>
+      {/* Vendor cost budget: amount + currency + period + tolerance. */}
+      <Box sx={{ display: 'grid', gap: 1 }}>
+        <Typography variant="body2" sx={{ fontWeight: 600 }}>
+          {t.vendorLimitBudgetTitle}
+        </Typography>
+        <Typography variant="caption" color="text.secondary">
+          {t.vendorLimitBudgetHelp}
+        </Typography>
+        <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap' }}>
+          <Box sx={{ minWidth: 160 }}>
+            <Field
+              id={`${idPrefix}-limit-vendor-cost-budget`}
+              type="number"
+              label={t.vendorLimitAmountLabel}
+              value={String(value.vendor_cost_budget)}
+              onChange={(e) => setVendorAmount(parseNonNegative(e.target.value))}
+              disabled={disabled}
+              inputProps={{ min: 0, step: 'any' }}
+            />
+          </Box>
+          <Box sx={{ minWidth: 100 }}>
+            <SelectField
+              id={`${idPrefix}-limit-vendor-cost-currency`}
+              label={t.vendorLimitCurrencyLabel}
+              value={value.vendor_cost_budget_currency || 'EUR'}
+              onChange={(e) =>
+                setField('vendor_cost_budget_currency', e.target.value as 'EUR' | 'USD')
+              }
+              disabled={disabled}
+            >
+              <option value="EUR">€</option>
+              <option value="USD">$</option>
+            </SelectField>
+          </Box>
+          <Box sx={{ minWidth: 160 }}>
+            <SelectField
+              id={`${idPrefix}-limit-vendor-cost-period`}
+              label={t.limitPeriodLabel}
+              value={value.vendor_cost_budget_period}
+              onChange={(e) => {
+                const p = e.target.value as VendorBudgetPeriod;
+                if (p === '') setVendorAmount(0);
+                else setField('vendor_cost_budget_period', p);
+              }}
+              disabled={disabled}
+            >
+              {VENDOR_PERIODS.map((p) => (
+                <option key={p === '' ? `${idPrefix}-vendor-off` : p} value={p}>
+                  {periodLabel(t, p)}
+                </option>
+              ))}
+            </SelectField>
+          </Box>
+          <Box sx={{ minWidth: 140 }}>
+            <Field
+              id={`${idPrefix}-limit-vendor-cost-tolerance`}
+              type="number"
+              label={t.vendorLimitToleranceLabel}
+              value={
+                value.vendor_cost_tolerance_pct === null
+                  ? ''
+                  : String(value.vendor_cost_tolerance_pct)
+              }
+              onChange={(e) =>
+                setField('vendor_cost_tolerance_pct', parseTolerance(e.target.value))
+              }
+              disabled={disabled || value.vendor_cost_budget === 0}
+              inputProps={{ min: 0, max: 100, step: 'any', placeholder: '10' }}
+            />
+          </Box>
+        </Box>
+        <Typography variant="caption" color="text.secondary">
+          {t.vendorLimitToleranceHelp}
+        </Typography>
+        {usage?.vendor_cost && value.vendor_cost_budget_period !== '' && (
+          <VendorLimitReadingLine t={t} reading={usage.vendor_cost} />
+        )}
+      </Box>
     </Box>
   );
 }
@@ -247,6 +360,8 @@ export function limitConfigHasPairMismatch(cfg: LimitConfig): boolean {
     cfg.rate_requests > 0 !== cfg.rate_window_seconds > 0 ||
     cfg.request_quota > 0 !== (cfg.request_quota_period !== '') ||
     cfg.token_quota > 0 !== (cfg.token_quota_period !== '') ||
-    cfg.cost_budget > 0 !== (cfg.cost_budget_period !== '')
+    cfg.cost_budget > 0 !== (cfg.cost_budget_period !== '') ||
+    cfg.vendor_cost_budget > 0 !== (cfg.vendor_cost_budget_period !== '') ||
+    cfg.vendor_cost_budget > 0 !== (cfg.vendor_cost_budget_currency !== '')
   );
 }
