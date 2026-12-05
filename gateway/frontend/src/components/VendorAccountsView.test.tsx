@@ -308,6 +308,13 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         auto_usage_refresh: false,
       })),
       setVendorAccountPrice: vi.fn<PortalApi['setVendorAccountPrice']>(),
+      getVendorAccountLimits: vi.fn<PortalApi['getVendorAccountLimits']>(async () => ({
+        per_user: null,
+        total: null,
+        users: [],
+      })),
+      setVendorAccountLimits: vi.fn<PortalApi['setVendorAccountLimits']>(),
+      myVendorLimits: vi.fn<PortalApi['myVendorLimits']>(async () => []),
       getVendorAccountCosts: vi.fn<PortalApi['getVendorAccountCosts']>(async () => ({ rows: [] })),
       leaveVendorAccountResourceGroup: vi.fn<PortalApi['leaveVendorAccountResourceGroup']>(
         async () => ({ ok: true }),

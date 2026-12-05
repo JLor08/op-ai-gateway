@@ -200,6 +200,9 @@ type MemoryStore struct {
 	// id -> readings (sorted on read). Both go with the account (DeleteVendorAccount).
 	vendorAccountPrices         map[string][]VendorAccountPrice
 	vendorAccountCreditReadings map[string][]VendorCreditReading
+	// vendorAccountCostLimits mirrors vendor_account_cost_limits: account id ->
+	// scope -> limit.
+	vendorAccountCostLimits map[string]map[VendorCostLimitScope]VendorAccountCostLimit
 	// vendorAccountAdminGroups mirrors vendor_account_admin_groups (migration
 	// v91): accountID -> groupID -> the time it was linked (a stable,
 	// insertion-ordered listing; a re-link keeps the first-seen time). Keyed
@@ -258,6 +261,7 @@ func NewMemoryStore() *MemoryStore {
 		vendorAccountUsage:          map[string]VendorAccountUsage{},
 		vendorAccountPrices:         map[string][]VendorAccountPrice{},
 		vendorAccountCreditReadings: map[string][]VendorCreditReading{},
+		vendorAccountCostLimits:     map[string]map[VendorCostLimitScope]VendorAccountCostLimit{},
 
 		resourceGroupVendorAccounts: map[string]map[string]time.Time{},
 		vendorAccountAdminGroups:    map[string]map[string]time.Time{},
@@ -3512,6 +3516,7 @@ func (m *MemoryStore) DeleteVendorAccount(_ context.Context, id string) error {
 	delete(m.vendorAccountUsage, id)
 	delete(m.vendorAccountPrices, id)
 	delete(m.vendorAccountCreditReadings, id)
+	delete(m.vendorAccountCostLimits, id)
 	delete(m.vendorAccountAdminGroups, id) // vendor_account_admin_groups (keyed account-first: one delete)
 	m.dropVendorAccountFromResourceGroupsLocked(id)
 	m.dropVendorAccountFromGroupsLocked(id) // vendor_account_group_members
@@ -4545,5 +4550,45 @@ func (m *MemoryStore) ClearServerGPUVendorNote(_ context.Context, serverID strin
 	}
 	server.GPUVendorNote = false
 	m.servers[serverID] = server
+	return nil
+}
+
+// VendorAccountCostLimits lists accountID's cost limits, per_user then total;
+// never nil.
+func (m *MemoryStore) VendorAccountCostLimits(_ context.Context, accountID string) ([]VendorAccountCostLimit, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]VendorAccountCostLimit, 0, 2)
+	for _, scope := range []VendorCostLimitScope{VendorCostLimitPerUser, VendorCostLimitTotal} {
+		if l, ok := m.vendorAccountCostLimits[accountID][scope]; ok {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+// SetVendorAccountCostLimit upserts the limit on (account, scope) and stamps
+// UpdatedAt. An unknown account is ErrNotFound (the FK).
+func (m *MemoryStore) SetVendorAccountCostLimit(_ context.Context, l VendorAccountCostLimit) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.vendorAccounts[l.AccountID]; !ok {
+		return storeerr.ErrNotFound
+	}
+	byScope, ok := m.vendorAccountCostLimits[l.AccountID]
+	if !ok {
+		byScope = map[VendorCostLimitScope]VendorAccountCostLimit{}
+		m.vendorAccountCostLimits[l.AccountID] = byScope
+	}
+	l.UpdatedAt = time.Now().UTC()
+	byScope[l.Scope] = l
+	return nil
+}
+
+// DeleteVendorAccountCostLimit removes one scope's limit; a missing row is nil.
+func (m *MemoryStore) DeleteVendorAccountCostLimit(_ context.Context, accountID string, scope VendorCostLimitScope) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.vendorAccountCostLimits[accountID], scope)
 	return nil
 }

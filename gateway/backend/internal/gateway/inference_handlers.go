@@ -116,10 +116,10 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// The principal's limit standing rides the request context to the success
-		// writers (native passthrough and the translate paths).
-		if len(pf.Standing) > 0 {
-			r = r.WithContext(withLimitStanding(r.Context(), pf.Standing))
-		}
+		// writers (native passthrough and the translate paths). It is installed even
+		// when admission found no limit: the served target's vendor cost readings join
+		// it at resolve time (setServedVendorStanding).
+		r = r.WithContext(withLimitStanding(r.Context(), pf.Standing))
 		// Native passthrough: if the resolved application supports Codex natively,
 		// proxy the raw body to the upstream /v1/responses instead of translating.
 		if s.tryProxyNative(w, r, &token, raw, inference.APIFlavorOpenAIResponses, endpointResponses, pf) {
@@ -145,9 +145,7 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 		if handled {
 			return
 		}
-		if len(pf.Standing) > 0 {
-			r = r.WithContext(withLimitStanding(r.Context(), pf.Standing))
-		}
+		r = r.WithContext(withLimitStanding(r.Context(), pf.Standing))
 	}
 	req = pf.mergeInto(req)
 	s.logInferenceRequest(r, token, req)
@@ -183,9 +181,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		if handled {
 			return
 		}
-		if len(pf.Standing) > 0 {
-			r = r.WithContext(withLimitStanding(r.Context(), pf.Standing))
-		}
+		r = r.WithContext(withLimitStanding(r.Context(), pf.Standing))
 		// Native passthrough: if the resolved application supports Claude Code natively,
 		// proxy the raw body to the upstream /v1/messages instead of translating (this
 		// is also the only way Anthropic streaming works, since the translate path
@@ -209,9 +205,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		if handled {
 			return
 		}
-		if len(pf.Standing) > 0 {
-			r = r.WithContext(withLimitStanding(r.Context(), pf.Standing))
-		}
+		r = r.WithContext(withLimitStanding(r.Context(), pf.Standing))
 	}
 	req = pf.mergeInto(req)
 	s.logInferenceRequest(r, token, req)

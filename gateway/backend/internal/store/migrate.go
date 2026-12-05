@@ -155,6 +155,7 @@ var migrations = []migration{
 	{version: 120, name: "decision_emulation", up: migration120Up},
 	{version: 121, name: "pricing_price_list", up: migration121Up},
 	{version: 122, name: "vendor_cost", up: migration122Up},
+	{version: 123, name: "vendor_cost_limits", up: migration123Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5443,4 +5444,36 @@ func migration122Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration123Up adds the storage for vendor cost limits:
+//   - principal_limits gets the admin vendor budget (vendor_cost_budget,
+//     currency, period, tolerance_pct); the defaults read "unset", so every
+//     existing row stays a no-op for the new limit;
+//   - vendor_account_cost_limits holds the owner-set limits of a vendor
+//     account, one row per scope (per_user | total), cascading with the account.
+//
+// addColumnIfMissing and the if-not-exists form keep it re-runnable.
+func migration123Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"vendor_cost_budget double precision not null default 0",
+		"vendor_cost_budget_currency text not null default ''",
+		"vendor_cost_budget_period text not null default ''",
+		"vendor_cost_tolerance_pct double precision not null default 0",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "principal_limits", col); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `create table if not exists vendor_account_cost_limits (
+		account_id text not null references vendor_accounts(id) on delete cascade,
+		scope text not null,
+		amount double precision not null,
+		currency text not null,
+		period text not null,
+		tolerance_pct double precision not null,
+		updated_at `+dl.timestampType()+` not null,
+		primary key (account_id, scope)
+	)`)
+	return err
 }

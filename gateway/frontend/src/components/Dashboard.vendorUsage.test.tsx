@@ -5,7 +5,12 @@ import { act, cleanup, render, screen, waitFor, within } from '@testing-library/
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Dashboard } from './Dashboard';
 import { messages, type Locale } from '../i18n';
-import type { DashboardResponse, VendorAccount, VendorAccountUsage } from '../api';
+import type {
+  DashboardResponse,
+  VendorAccount,
+  VendorAccountUsage,
+  VendorLimitReading,
+} from '../api';
 import type { PortalApi } from './shared/types';
 
 afterEach(() => {
@@ -97,9 +102,15 @@ const dashboard: DashboardResponse = {
   routes: [],
 };
 
-type UsageApi = Pick<PortalApi, 'vendorAccounts' | 'vendorAccountGroups' | 'getVendorAccountCosts'>;
+type UsageApi = Pick<
+  PortalApi,
+  'vendorAccounts' | 'vendorAccountGroups' | 'getVendorAccountCosts' | 'myVendorLimits'
+>;
 
-function makeApi(accounts: VendorAccount[]): {
+function makeApi(
+  accounts: VendorAccount[],
+  readings: VendorLimitReading[] = [],
+): {
   api: UsageApi;
   vendorAccounts: ReturnType<typeof vi.fn>;
   getVendorAccountCosts: ReturnType<typeof vi.fn>;
@@ -108,7 +119,12 @@ function makeApi(accounts: VendorAccount[]): {
   const vendorAccountGroups = vi.fn().mockResolvedValue({ groups: [] });
   const getVendorAccountCosts = vi.fn().mockResolvedValue(monthReport());
   return {
-    api: { vendorAccounts, vendorAccountGroups, getVendorAccountCosts } as unknown as UsageApi,
+    api: {
+      vendorAccounts,
+      vendorAccountGroups,
+      getVendorAccountCosts,
+      myVendorLimits: vi.fn().mockResolvedValue(readings),
+    } as unknown as UsageApi,
     vendorAccounts,
     getVendorAccountCosts,
   };
@@ -492,6 +508,69 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await waitFor(() => expect(getVendorAccountCosts).toHaveBeenCalled());
       expect(within(card).queryByText(/12\.50/)).toBeNull();
       expect(within(card).getByText(t.vendorUsageFiveHour)).toBeInTheDocument();
+    });
+  });
+
+  describe(`Dashboard vendor limit warning [${locale}]`, () => {
+    const reading = (status: VendorLimitReading['status']): VendorLimitReading => ({
+      kind: 'per_user',
+      account_id: 'va_own',
+      spend: 12,
+      amount: 10,
+      currency: 'EUR',
+      period: 'month',
+      reset: '2026-12-31T00:00:00Z',
+      tolerance_pct: 10,
+      status,
+    });
+    const accounts = () => [makeAccount({ id: 'va_own', name: 'Mine', usage: makeUsage() })];
+    // A reading whose spend could not be read: no spend, the fail-open ok status.
+    const failed: VendorLimitReading = {
+      kind: 'total',
+      account_id: 'va_own',
+      amount: 10,
+      currency: 'EUR',
+      period: 'month',
+      reset: '2026-12-31T00:00:00Z',
+      tolerance_pct: 10,
+      status: 'ok',
+      failed: true,
+    };
+
+    it('shows the tolerance warning for a warning reading', async () => {
+      const { api } = makeApi(accounts(), [reading('ok'), reading('warning')]);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      expect(await screen.findByText(t.vendorLimitsDashboardWarning)).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorLimitsDashboardBlocked)).toBeNull();
+    });
+
+    it('shows the blocked line, which wins over a warning', async () => {
+      const { api } = makeApi(accounts(), [reading('warning'), reading('blocked')]);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      expect(await screen.findByText(t.vendorLimitsDashboardBlocked)).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorLimitsDashboardWarning)).toBeNull();
+    });
+
+    it('shows no line when every reading is ok', async () => {
+      const { api } = makeApi(accounts(), [reading('ok')]);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      await waitFor(() => cardOf('Mine'));
+      expect(screen.queryByText(t.vendorLimitsDashboardWarning)).toBeNull();
+      expect(screen.queryByText(t.vendorLimitsDashboardBlocked)).toBeNull();
+      expect(screen.queryByText(t.vendorLimitsDashboardUnavailable)).toBeNull();
+    });
+
+    it('shows the unavailable line for a failed reading, never reading it as ok', async () => {
+      const { api } = makeApi(accounts(), [reading('ok'), failed]);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      expect(await screen.findByText(t.vendorLimitsDashboardUnavailable)).toBeInTheDocument();
+    });
+
+    it('lets a warning win over a failed reading', async () => {
+      const { api } = makeApi(accounts(), [failed, reading('warning')]);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      expect(await screen.findByText(t.vendorLimitsDashboardWarning)).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorLimitsDashboardUnavailable)).toBeNull();
     });
   });
 }

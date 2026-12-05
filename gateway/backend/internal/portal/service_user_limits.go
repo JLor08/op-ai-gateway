@@ -42,7 +42,7 @@ func (s *Service) UserLimits(ctx context.Context, userID string) (UserLimitsDTO,
 	}
 	return UserLimitsDTO{
 		Limits: limitConfigDTO(cfg),
-		Usage:  limitUsage(ctx, s.routes, routing.PrincipalTypeUser, userID, cfg, s.clock().UTC()),
+		Usage:  s.limitUsageFor(ctx, routing.PrincipalTypeUser, userID, cfg),
 	}, nil
 }
 
@@ -72,11 +72,14 @@ func (s *Service) SetUserLimits(ctx context.Context, principal auth.Token, userI
 	if err != nil {
 		return UserLimitsDTO{}, err
 	}
-	if err := s.routes.SetPrincipalLimits(ctx, routing.PrincipalTypeUser, userID, cfg); err != nil {
+	err = s.routes.SetPrincipalLimits(ctx, routing.PrincipalTypeUser, userID, cfg)
+	// Drop the cached configuration whatever the write ended in.
+	s.invalidateVendorLimitConfig("", routing.PrincipalTypeUser, userID)
+	if err != nil {
 		return UserLimitsDTO{}, err
 	}
 	return UserLimitsDTO{
 		Limits: limitConfigDTO(cfg),
-		Usage:  limitUsage(ctx, s.routes, routing.PrincipalTypeUser, userID, cfg, s.clock().UTC()),
+		Usage:  s.limitUsageFor(ctx, routing.PrincipalTypeUser, userID, cfg),
 	}, nil
 }

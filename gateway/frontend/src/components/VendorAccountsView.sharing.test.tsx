@@ -286,6 +286,13 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         auto_usage_refresh: false,
       })),
       setVendorAccountPrice: vi.fn<PortalApi['setVendorAccountPrice']>(),
+      getVendorAccountLimits: vi.fn<PortalApi['getVendorAccountLimits']>(async () => ({
+        per_user: null,
+        total: null,
+        users: [],
+      })),
+      setVendorAccountLimits: vi.fn<PortalApi['setVendorAccountLimits']>(),
+      myVendorLimits: vi.fn<PortalApi['myVendorLimits']>(async () => []),
       getVendorAccountCosts: vi.fn<PortalApi['getVendorAccountCosts']>(async () => ({ rows: [] })),
       leaveVendorAccountResourceGroup: vi.fn<PortalApi['leaveVendorAccountResourceGroup']>(
         async () => ({ ok: true }),
@@ -1271,6 +1278,97 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await screen.findByRole('region', { name: t.vendorAccountMemberTitle });
 
       expect(screen.queryByLabelText(t.vendorAccountBaseUrlLabel)).not.toBeInTheDocument();
+    });
+  });
+
+  describe(`VendorAccountsView vendor cost limits [${locale}]`, () => {
+    it('mounts the limits panel for the owner and for a co-manager', async () => {
+      const { fakeApi } = renderView({ accounts: [makeVendorAccount()] });
+      await openDetail();
+      expect(await screen.findByRole('region', { name: t.vendorLimitsTitle })).toBeInTheDocument();
+      await waitFor(() => expect(fakeApi.getVendorAccountLimits).toHaveBeenCalledWith('va_1'));
+      cleanup();
+
+      renderView({ accounts: [managed()] });
+      await openDetail();
+      expect(await screen.findByRole('region', { name: t.vendorLimitsTitle })).toBeInTheDocument();
+    });
+
+    it('mounts no limits panel for a member and reads only the own readings', async () => {
+      const { fakeApi } = renderView({ accounts: [member()] });
+      await openDetail();
+      await screen.findByRole('region', { name: t.vendorAccountMemberTitle });
+      expect(screen.queryByRole('region', { name: t.vendorLimitsTitle })).not.toBeInTheDocument();
+      expect(fakeApi.getVendorAccountLimits).not.toHaveBeenCalled();
+      await waitFor(() => expect(fakeApi.myVendorLimits).toHaveBeenCalled());
+    });
+
+    it('shows the member their own status and omits figures that are absent', async () => {
+      const { fakeApi } = renderView({ accounts: [member()] });
+      fakeApi.myVendorLimits.mockResolvedValue([
+        {
+          kind: 'per_user',
+          account_id: 'va_1',
+          spend: 4,
+          amount: 10,
+          currency: 'EUR',
+          period: 'month',
+          reset: '2026-12-31T00:00:00Z',
+          tolerance_pct: 10,
+          status: 'ok',
+        },
+        {
+          // The account total with its figures hidden: status and reset only.
+          kind: 'total',
+          account_id: 'va_1',
+          currency: 'EUR',
+          period: 'month',
+          reset: '2026-12-31T00:00:00Z',
+          tolerance_pct: 10,
+          status: 'warning',
+        },
+        {
+          // Another account's reading is not shown here.
+          kind: 'per_user',
+          account_id: 'va_other',
+          spend: 1,
+          amount: 2,
+          currency: 'EUR',
+          period: 'month',
+          reset: '2026-12-31T00:00:00Z',
+          tolerance_pct: 10,
+          status: 'blocked',
+        },
+      ]);
+      await openDetail();
+      expect(await screen.findByText(t.vendorLimitsMineTitle)).toBeInTheDocument();
+      expect(screen.getByText(t.vendorLimitFigures('4.00', '10.00', 'EUR'))).toBeInTheDocument();
+      expect(screen.getByText(t.vendorLimitStatusOk)).toBeInTheDocument();
+      expect(screen.getByText(t.vendorLimitStatusWarning)).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorLimitStatusBlocked)).not.toBeInTheDocument();
+      // Exactly one figures line: the hidden total has none.
+      expect(screen.queryByText(/NaN|undefined/)).not.toBeInTheDocument();
+      expect(screen.getAllByText(/\d+\.\d{2} \/ \d+\.\d{2}/)).toHaveLength(1);
+    });
+
+    it('shows the member a failed reading as unavailable, not OK', async () => {
+      const { fakeApi } = renderView({ accounts: [member()] });
+      fakeApi.myVendorLimits.mockResolvedValue([
+        {
+          kind: 'per_user',
+          account_id: 'va_1',
+          amount: 10,
+          currency: 'EUR',
+          period: 'month',
+          reset: '2026-12-31T00:00:00Z',
+          tolerance_pct: 10,
+          status: 'ok',
+          failed: true,
+        },
+      ]);
+      await openDetail();
+      expect(await screen.findByText(t.vendorLimitStatusUnavailable)).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorLimitStatusOk)).not.toBeInTheDocument();
     });
   });
 

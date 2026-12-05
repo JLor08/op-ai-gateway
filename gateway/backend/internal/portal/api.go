@@ -64,6 +64,7 @@ type API interface {
 	SetVendorAccountGroupMembers(context.Context, auth.Token, string, []string) (VendorAccountGroupDTO, error)
 	UpdateVendorAccountGroup(context.Context, auth.Token, string, UpdateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)
 	VendorAccountUsageManager(context.Context, auth.Token, string) (bool, error)
+	VendorAccountOperator(context.Context, auth.Token, string) (bool, error)
 	ClusterCandidates(context.Context, auth.Token, string, string, string) (ClusterCandidateList, error)
 	ClusterPlan(context.Context, string) (ClusterPlan, error)
 	CommitAssistant(context.Context, auth.Token, string, AssistantTurn, string) error
@@ -299,6 +300,10 @@ type API interface {
 	VendorAccountSharingEnabled(context.Context) bool
 	VendorAccountsEnabled(context.Context) bool
 	VendorAccountsForRouting(context.Context, auth.Token) ([]routing.VendorAccount, error)
+	VendorLimitsFor(context.Context, auth.Token, string) ([]VendorLimitReading, error)
+	MyVendorLimits(context.Context, auth.Token) ([]VendorLimitReadingDTO, error)
+	VendorAccountLimits(context.Context, auth.Token, string) (VendorAccountLimitsDTO, error)
+	SetVendorAccountLimits(context.Context, auth.Token, string, VendorAccountLimitsInput) (VendorAccountLimitsDTO, error)
 	VendorSubscriptionSharingEnabled(context.Context) bool
 	VendorSubscriptionsEnabled(context.Context) bool
 	VisibleUserIDs(context.Context, auth.Token) (map[string]bool, error)

@@ -72,6 +72,11 @@ paths:
         or spec) the same rule applies with the prefixes matched lowercase
         only, and the raw `/v1/messages` and `/v1/responses` passthrough body
         is scanned for image references as well.
+        A request served by a vendor account whose vendor cost limit is past
+        its tolerance band (ADR-127) is a 429 with the Error envelope, code
+        `limit.vendor_cost_exceeded` and `X-Should-Retry: false`, unless a
+        fallback is allowed (a self-hosted model for the admin budget, another
+        member of the same account group for the account's own limits).
       security: [{ bearerAuth: [] }, { sessionCookie: [], csrfHeader: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -119,7 +124,11 @@ paths:
             `x-codex-promo-message` and, only for a token with
             send_usage_limits, the default `x-codex` primary window at 100 %
             (credits flags only without codex_model_switch_prompt). See
-            compatibility-and-inference.md section 9.6.
+            compatibility-and-inference.md section 9.6. A vendor cost limit
+            of the vendor account that serves the request (ADR-127) refuses
+            in the same body shape with `code` `limit.vendor_cost_exceeded`,
+            a sentence per limit kind and the promo `OP AI Gateway: ` plus
+            that sentence.
           content:
             application/json:
               schema: { type: object }
@@ -145,7 +154,11 @@ paths:
             `x-codex-promo-message` and, only for a token with
             send_usage_limits, the default `x-codex` primary window at 100 %
             (credits flags only without codex_model_switch_prompt). See
-            compatibility-and-inference.md section 9.6.
+            compatibility-and-inference.md section 9.6. A vendor cost limit
+            of the vendor account that serves the request (ADR-127) refuses
+            in the same body shape with `code` `limit.vendor_cost_exceeded`,
+            a sentence per limit kind and the promo `OP AI Gateway: ` plus
+            that sentence.
           content:
             application/json:
               schema: { type: object }
@@ -168,7 +181,11 @@ paths:
         The anthropic-ratelimit-unified-* headers (relayed, cached or the
         gateway's own overage window, also on the 429 billing_error block)
         go out only for a token with send_usage_limits; Retry-After,
-        X-Should-Retry and the block body always do.
+        X-Should-Retry and the block body always do. A vendor cost limit of
+        the vendor account that serves the request (ADR-127) is refused with
+        the same 429 billing_error body, code `limit.vendor_cost_exceeded`
+        and a sentence per limit kind; inside its tolerance band the overage
+        window carries the true utilization (1 or more) with allowed_warning.
       security: [{ bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -3995,6 +4012,13 @@ paths:
     get:
       tags: [portal]
       summary: Per-user rate/quota/budget limits (admin; no self-service path)
+      description: >
+        Returns {limits, usage}. limits also carries the admin vendor cost
+        budget (vendor_cost_budget, vendor_cost_budget_currency EUR or USD,
+        vendor_cost_budget_period day, week or month, vendor_cost_tolerance_pct
+        0 to 100 or null for the default 10; all unset or 0 = off), and usage
+        carries its reading as vendor_cost (a VendorLimitReading), omitted
+        without a budget.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -4002,10 +4026,21 @@ paths:
     put:
       tags: [portal]
       summary: Set per-user limits (admin)
+      description: >
+        The body is the bare limit configuration (the object the GET answer
+        carries as limits), not wrapped in {limits}; the answer is
+        {limits, usage}. The whole limit configuration is written, so a body
+        without the four
+        vendor cost budget fields clears that budget. A rejected limit is a 400
+        limit.validation_failed, or 400 vendor_limit.invalid for the vendor
+        budget (any of its fields set needs an amount above 0 and a currency of
+        EUR or USD, a period of day, week or month, and a tolerance from 0 to
+        100); nothing is written.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
   # ── 3. Portal: vendor accounts (Anbieter) ─────────────────────────────────
@@ -4561,6 +4596,91 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/VendorAccountsUnavailable' }
+  /api/portal/vendor-accounts/{id}/limits:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Read a vendor account's cost limits (ADR-127)
+      description: >
+        The per-user cap (each other user or service, on this account; the
+        owner is exempt) and the total cap (every principal, the owner
+        included), the total's reading, and one row per non-owner user or
+        service with vendor requests on the account in the per-user cap's
+        current UTC period, largest first. A row's spend is 0 when none of
+        its requests has a price; the list is empty without a per-user cap.
+        per_user_conversion_missing (and conversion_missing on each affected
+        row) marks cost in the other currency that counted 0 against the
+        per-user cap for want of a conversion factor. The gate of the
+        price: the owner, or a CM of a shared or full account, also on a
+        subscription account (403 vendor_account.forbidden for a member who
+        can only use the account, 404 for a stranger); 409
+        vendor_accounts.module_disabled while the master flag is off; 500
+        vendor_account.limits_failed on a store failure.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: The limits view
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VendorAccountLimits' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/VendorAccountsUnavailable' }
+    put:
+      tags: [portal]
+      summary: Replace a vendor account's cost limits
+      description: >
+        Body {per_user, total}: a limit object sets that scope, null or an
+        absent field deletes it. period defaults to month and tolerance_pct
+        to 10. Both scopes are validated before either is written; a rejected
+        limit (amount not a positive finite number, a currency other than EUR
+        or USD, a period other than day, week or month, a tolerance outside 0
+        to 100) is a 400 vendor_limit.invalid, answered after the 404/403 gate
+        with nothing written. Returns the GET view. Same gate as GET.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VendorAccountLimitsInput' }
+      responses:
+        '200':
+          description: The limits view after the change
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VendorAccountLimits' }
+        '400':
+          description: vendor_limit.invalid, or request.invalid_json for a malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/VendorAccountsUnavailable' }
+  /api/portal/me/vendor-limits:
+    get:
+      tags: [portal]
+      summary: The caller's own vendor cost limits with their current spend (ADR-127)
+      description: >
+        The caller's admin vendor budget and, for every vendor account the
+        caller can route to, its per-user cap (not for the account's owner)
+        and its total cap; only limits that are set, each with the spend of
+        its current UTC period. A total's spend and amount are present only
+        for a caller who may operate the account or when the owner shares
+        usage with members; otherwise only the status and the reset. spend is
+        absent when the read failed. No accounts are listed while the vendor
+        module is off. 500 vendor_account.limits_failed on a store failure.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: The readings (never null)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/VendorLimitReading' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /api/portal/vendor-accounts/{id}/share-usage:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -6870,6 +6990,91 @@ components:
           items: { $ref: '#/components/schemas/VendorAccountPriceEntry' }
         usd_convertible: { type: boolean }
         auto_usage_refresh: { type: boolean }
+    VendorCostLimit:
+      type: object
+      description: >
+        One vendor cost limit (ADR-127). period and tolerance_pct are optional
+        on write (period absent or the empty string = month; tolerance_pct
+        absent or null = 10); on read both are always set, period to day, week
+        or month.
+      required: [amount, currency]
+      properties:
+        amount: { type: number, description: 'Above 0, finite.' }
+        currency: { type: string, enum: [EUR, USD] }
+        period: { type: string, enum: [day, week, month, ''], description: 'The empty string (write only) or an absent field = month.' }
+        tolerance_pct: { type: [number, 'null'], description: '0 to 100, the warning band above amount in percent; null or absent = the default 10.' }
+    VendorAccountLimitsInput:
+      type: object
+      description: A limit object sets that scope; null or an absent field deletes it.
+      properties:
+        per_user:
+          oneOf:
+            - { $ref: '#/components/schemas/VendorCostLimit' }
+            - { type: 'null' }
+        total:
+          oneOf:
+            - { $ref: '#/components/schemas/VendorCostLimit' }
+            - { type: 'null' }
+    VendorLimitReading:
+      type: object
+      description: >
+        One applicable vendor cost limit with the spend of its current UTC
+        calendar period. status is ok below amount, warning from amount up to
+        amount plus tolerance_pct, blocked from there on. spend and amount are
+        absent when the viewer may not see the figures (a non-operator's view
+        of an account total while the owner does not share usage), and spend
+        also when the read failed. failed marks that read: status is then the
+        fail-open ok, which says nothing about the spend, and a client shows
+        the status as unknown. conversion_missing marks cost in the other
+        currency that counted 0 for want of a conversion factor.
+      required: [kind, currency, period, reset, tolerance_pct, status]
+      properties:
+        kind: { type: string, enum: [budget, per_user, total] }
+        account_id: { type: string, description: 'Absent for the budget.' }
+        spend: { type: number }
+        amount: { type: number }
+        currency: { type: string, enum: [EUR, USD] }
+        period: { type: string, enum: [day, week, month] }
+        reset: { type: string, format: date-time, description: 'The end of the current period, RFC 3339 UTC.' }
+        tolerance_pct: { type: number }
+        status: { type: string, enum: [ok, warning, blocked] }
+        conversion_missing: { type: boolean }
+        failed: { type: boolean, description: 'The spend could not be read; absent otherwise.' }
+    VendorUserLimitRow:
+      type: object
+      description: >
+        One non-owner principal's spend on the account in the per-user cap's
+        period. label is a display name or service name, never an e-mail
+        address; deleted marks a principal that no longer exists.
+      required: [key, label, kind, spend, currency, status]
+      properties:
+        key: { type: string }
+        label: { type: string }
+        kind: { type: string, enum: [user, service] }
+        deleted: { type: boolean }
+        spend: { type: number }
+        currency: { type: string, enum: [EUR, USD] }
+        status: { type: string, enum: [ok, warning, blocked] }
+        conversion_missing: { type: boolean, description: 'Cost in the other currency counted 0 for want of a conversion factor.' }
+    VendorAccountLimits:
+      type: object
+      required: [per_user, total, users]
+      properties:
+        per_user:
+          oneOf:
+            - { $ref: '#/components/schemas/VendorCostLimit' }
+            - { type: 'null' }
+        total:
+          oneOf:
+            - { $ref: '#/components/schemas/VendorCostLimit' }
+            - { type: 'null' }
+        total_reading: { $ref: '#/components/schemas/VendorLimitReading' }
+        users:
+          type: array
+          items: { $ref: '#/components/schemas/VendorUserLimitRow' }
+        per_user_conversion_missing:
+          type: boolean
+          description: Set when any users row has conversion_missing; absent otherwise.
     VendorCostFigures:
       type: object
       description: >

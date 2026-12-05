@@ -166,7 +166,11 @@ type decisionsCall struct {
 // effective-flavor refusal), the decisions twin of recordSpeechRoutingFailure.
 // target is the resolved target when the refusal comes after the resolve (the
 // row is then attributed to it) and the zero Target when routing itself failed.
+// A vendor cost limit refusal is answered but records no row.
 func (s *Server) recordDecisionsRoutingFailure(w http.ResponseWriter, r *http.Request, c decisionsCall, target routing.Target, err error) {
+	if writeVendorCostRefusal(w, c.token, c.req.APIFlavor, err) {
+		return
+	}
 	status := completionHTTPStatus(err)
 	code := completionErrorCode(err)
 	if errors.Is(err, routing.ErrAdmissionQueueTimeout) || errors.Is(err, routing.ErrAdmissionQueueFull) {

@@ -833,3 +833,42 @@ func TestVendorTargetCarriesUsageSharingFacts(t *testing.T) {
 		t.Error("an account without the opt-in stamped VendorShareUsageWithMembers = true")
 	}
 }
+
+// TestResolveSkipVendorAccounts proves SkipVendorAccounts drops the vendor branch
+// in both routing modes: with a same-named self-hosted mapping the request goes
+// there even under vendor_first, and without one it finds no route (no vendor
+// fallback under fallback_only either).
+func TestResolveSkipVendorAccounts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
+	selfHosted := func(store *MemoryStore) {
+		must(t, store.CreateAIServer(ctx, AIServer{ID: "srv_fast", Name: "srv_fast", Domain: "srv_fast.test", Status: ServerStatusActive, HealthStatus: HealthHealthy, CreatedAt: now, UpdatedAt: now}))
+		must(t, store.CreateApplication(ctx, Application{ID: "app_fast", ServerID: "srv_fast", Type: ProviderMock, Port: 8000, Scheme: "http", APIFlavors: []string{APIFlavorOpenAI}, Priority: 10, Weight: 50, TimeoutMS: 30000, AffinityTTLSeconds: 1800, Status: ServerStatusActive, CreatedAt: now, UpdatedAt: now}))
+		must(t, store.CreateMapping(ctx, ModelMapping{ID: "map_fast", ApplicationID: "app_fast", GatewayModelName: "shared-model", AppModelName: "self-hosted-7b", Status: ServerStatusActive, CreatedAt: now, UpdatedAt: now}))
+		must(t, store.UpsertTelemetry(ctx, ServerTelemetry{ServerID: "srv_fast", ReportedAt: now, LatencyMS: 100, ProviderHealth: "{}", Capabilities: "{}", RawSummary: "{}", UpdatedAt: now}))
+	}
+	req := inference.Request{Model: "shared-model", APIFlavor: "openai_chat", SkipVendorAccounts: true}
+
+	t.Run("vendor_first serves the self-hosted mapping", func(t *testing.T) {
+		store := NewMemoryStore()
+		selfHosted(store)
+		seedVendorAccount(t, store, now, "acc_openai", vendorOwner, VendorOpenAI, vendorKey, "", "shared-model", APIFlavorOpenAI)
+		target, err := vendorResolver(store, now, true, vendorRoutingModeVendorFirst).Resolve(ctx, ownerToken(), req)
+		if err != nil {
+			t.Fatalf("Resolve = %v, want the self-hosted target", err)
+		}
+		if target.VendorAccountID != "" || target.RouteID != "map_fast" {
+			t.Fatalf("target = %#v, want the self-hosted map_fast target", target)
+		}
+	})
+	for _, mode := range []string{vendorRoutingModeVendorFirst, vendorRoutingModeFallbackOnly} {
+		t.Run(mode+" without a self-hosted route finds none", func(t *testing.T) {
+			store := NewMemoryStore()
+			seedVendorAccount(t, store, now, "acc_openai", vendorOwner, VendorOpenAI, vendorKey, "", "shared-model", APIFlavorOpenAI)
+			target, err := vendorResolver(store, now, true, mode).Resolve(ctx, ownerToken(), req)
+			if !errors.Is(err, ErrNoModelRoute) {
+				t.Fatalf("Resolve = %#v, %v; want ErrNoModelRoute (vendor accounts skipped)", target, err)
+			}
+		})
+	}
+}

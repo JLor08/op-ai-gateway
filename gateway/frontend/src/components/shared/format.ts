@@ -317,6 +317,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'vendor_account.status_invalid': 'errorVendorAccountStatusInvalid',
   'vendor_account.forbidden': 'errorVendorAccountForbidden',
   'vendor_price.invalid': 'errorVendorPriceInvalid',
+  'vendor_limit.invalid': 'errorVendorLimitInvalid',
   'vendor_cost.invalid_query': 'errorVendorCostInvalidQuery',
   'vendor_account.api_key_not_allowed': 'errorVendorAccountApiKeyNotAllowed',
   'vendor_account.api_key_invalid': 'errorVendorAccountApiKeyInvalid',

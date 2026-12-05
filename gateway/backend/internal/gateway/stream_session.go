@@ -96,6 +96,9 @@ func (s *Server) beginStream(w http.ResponseWriter, r *http.Request, token auth.
 	target, err := s.resolveTranslateTarget(r, &token, req)
 	if err != nil {
 		// pre-stream failure: the client has no stream yet, so return a normal JSON error
+		if writeVendorCostRefusal(w, token, req.APIFlavor, err) {
+			return nil, false
+		}
 		slog.Warn("inference stream resolve failed", "path", r.URL.Path, "api_flavor", req.APIFlavor, "model", req.Model, "code", completionErrorCode(err), "status", completionHTTPStatus(err), "err", err)
 		body := writeCompletionErrorCaptured(w, err)
 		s.recordUsage(start, token, req, routing.Target{}, provider.Response{}, completionErrorCode(err), "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: completionHTTPStatus(err), ContentType: "application/json"}, id, buildCaptureInput(capturing, token.UserID, token.Secret, r, raw, w.Header(), body, completionHTTPStatus(err), req.APIFlavor), nil)

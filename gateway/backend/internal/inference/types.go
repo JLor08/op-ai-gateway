@@ -345,6 +345,12 @@ type Request struct {
 	// group that is not excluded (vendorGroupFailover). Internal only: set by the
 	// gateway when it re-resolves, never parsed from a client body.
 	ExcludeVendorAccountIDs []string `json:"-"`
+	// SkipVendorAccounts makes the resolve ignore every vendor account: no
+	// own, shared or group account is considered, only the self-hosted and
+	// shared-server routes. The gateway sets it when the principal's vendor cost
+	// budget is used up, to find a self-hosted route of the same model. Internal
+	// only: never parsed from a client body.
+	SkipVendorAccounts bool `json:"-"`
 	// AdmissionStart, when set, is when this request's admission began (wall
 	// clock): a bounded admission-queue timeout counts from it instead of from
 	// the resolve's own start, so one client call that resolves more than once

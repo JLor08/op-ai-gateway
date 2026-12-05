@@ -3,6 +3,7 @@
 
 import { type Fetcher, request } from './transport';
 import type { PortalToken } from './tokens';
+import type { VendorLimitReading } from './vendorAccounts';
 
 export type AdminUser = {
   id: string;
@@ -46,6 +47,7 @@ export type UpdateUserRequest = {
 // means that specific limit is off — mirrors the backend's
 // portal.LimitConfigDTO exactly (field-for-field, same JSON tags).
 export type LimitPeriod = '' | 'hour' | 'day' | 'week' | 'month';
+export type VendorBudgetPeriod = '' | 'day' | 'week' | 'month';
 
 export type LimitConfig = {
   rate_requests: number;
@@ -56,6 +58,12 @@ export type LimitConfig = {
   token_quota_period: LimitPeriod;
   cost_budget: number;
   cost_budget_period: LimitPeriod;
+  // The vendor cost budget (amount in vendor_cost_budget_currency). All four
+  // fields cleared (0, "", "", null) = off; a null tolerance means the default 10.
+  vendor_cost_budget: number;
+  vendor_cost_budget_currency: '' | 'EUR' | 'USD';
+  vendor_cost_budget_period: VendorBudgetPeriod;
+  vendor_cost_tolerance_pct: number | null;
 };
 
 // Every limit off — the shared "clear all limits" / "nothing configured"
@@ -69,6 +77,10 @@ export const EMPTY_LIMIT_CONFIG: LimitConfig = {
   token_quota_period: '',
   cost_budget: 0,
   cost_budget_period: '',
+  vendor_cost_budget: 0,
+  vendor_cost_budget_currency: '',
+  vendor_cost_budget_period: '',
+  vendor_cost_tolerance_pct: null,
 };
 
 // A principal's CURRENT calendar-period usage against each of its configured
@@ -78,6 +90,8 @@ export type LimitUsage = {
   requests_this_period: number;
   tokens_this_period: number;
   cost_this_period: number;
+  // The vendor cost budget's reading; absent without a budget.
+  vendor_cost?: VendorLimitReading;
 };
 
 // GET/PUT /api/portal/admin/users/{id}/limits response shape.

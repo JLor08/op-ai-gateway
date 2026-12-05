@@ -22,7 +22,9 @@ func (s *SQLStore) PrincipalLimits(ctx context.Context, principalType, principal
 			rate_limit_requests, rate_limit_window_seconds,
 			request_quota_requests, request_quota_period,
 			token_quota_tokens, token_quota_period,
-			cost_budget_amount, cost_budget_period
+			cost_budget_amount, cost_budget_period,
+			vendor_cost_budget, vendor_cost_budget_currency,
+			vendor_cost_budget_period, vendor_cost_tolerance_pct
 		from principal_limits
 		where principal_type = ? and principal_id = ?`,
 		principalType, principalID)
@@ -33,6 +35,8 @@ func (s *SQLStore) PrincipalLimits(ctx context.Context, principalType, principal
 		&cfg.RequestQuota, &cfg.RequestQuotaPeriod,
 		&cfg.TokenQuota, &cfg.TokenQuotaPeriod,
 		&cfg.CostBudget, &cfg.CostBudgetPeriod,
+		&cfg.VendorCostBudget, &cfg.VendorCostBudgetCurrency,
+		&cfg.VendorCostBudgetPeriod, &cfg.VendorCostTolerancePct,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -54,8 +58,10 @@ func (s *SQLStore) SetPrincipalLimits(ctx context.Context, principalType, princi
 			request_quota_requests, request_quota_period,
 			token_quota_tokens, token_quota_period,
 			cost_budget_amount, cost_budget_period,
+			vendor_cost_budget, vendor_cost_budget_currency,
+			vendor_cost_budget_period, vendor_cost_tolerance_pct,
 			updated_at
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		on conflict(principal_type, principal_id) do update set
 			rate_limit_requests = excluded.rate_limit_requests,
 			rate_limit_window_seconds = excluded.rate_limit_window_seconds,
@@ -65,12 +71,18 @@ func (s *SQLStore) SetPrincipalLimits(ctx context.Context, principalType, princi
 			token_quota_period = excluded.token_quota_period,
 			cost_budget_amount = excluded.cost_budget_amount,
 			cost_budget_period = excluded.cost_budget_period,
+			vendor_cost_budget = excluded.vendor_cost_budget,
+			vendor_cost_budget_currency = excluded.vendor_cost_budget_currency,
+			vendor_cost_budget_period = excluded.vendor_cost_budget_period,
+			vendor_cost_tolerance_pct = excluded.vendor_cost_tolerance_pct,
 			updated_at = excluded.updated_at`,
 		principalType, principalID,
 		cfg.RateRequests, cfg.RateWindowSeconds,
 		cfg.RequestQuota, cfg.RequestQuotaPeriod,
 		cfg.TokenQuota, cfg.TokenQuotaPeriod,
 		cfg.CostBudget, cfg.CostBudgetPeriod,
+		cfg.VendorCostBudget, cfg.VendorCostBudgetCurrency,
+		cfg.VendorCostBudgetPeriod, cfg.VendorCostTolerancePct,
 		time.Now().UTC(),
 	)
 	if err != nil {

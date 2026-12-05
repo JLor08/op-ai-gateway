@@ -659,6 +659,28 @@ func (s *Service) VendorAccountUsageManager(ctx context.Context, principal auth.
 	return s.isManagerOfSharedVendorAccount(ctx, principal, acc)
 }
 
+// VendorAccountOperator reports whether principal may operate the vendor account:
+// exactly the set authorizeVendorAccountOperate admits, the owner at every level or a
+// CM of the account while it is `shared` or `full`. Unlike VendorAccountUsageManager,
+// system scope grants nothing here (it never bypasses a write), so this is the right
+// question for "can this caller raise the account's limits". It is built on the same
+// helpers as that gate (isVendorAccountOwner, isManagerOfSharedVendorAccount), so the
+// two cannot drift. An unknown account id is (false, nil); a store error is returned,
+// never read as true.
+func (s *Service) VendorAccountOperator(ctx context.Context, principal auth.Token, accountID string) (bool, error) {
+	acc, err := s.loadVendorAccount(ctx, accountID)
+	if err != nil {
+		if errors.Is(err, ErrVendorAccountNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if isVendorAccountOwner(principal, acc) {
+		return true, nil
+	}
+	return s.isManagerOfSharedVendorAccount(ctx, principal, acc)
+}
+
 // isMemberOfSharedVendorAccount reports whether principal can ROUTE to acc through a
 // resource group: the single-account form of the shared arm of the routing grant
 // (sharedVendorAccountsForRouting), so the member read and the list's member rows

@@ -188,6 +188,42 @@ func (s *Server) rateLimitFiguresEntitled(ctx context.Context, token auth.Token,
 	if target.VendorShareUsageWithMembers {
 		return true
 	}
+	return s.vendorAccountUsageManagerCached(ctx, token, target)
+}
+
+// vendorAccountOperator reports whether the caller operates the account target was
+// routed through: its owner (from the target, no lookup) or a community manager of
+// the shared account, exactly the set the /limits write gate admits
+// (portal.VendorAccountOperator). System scope alone does not make an operator: it
+// never bypasses a write, so a system admin who is neither would be sent to a page
+// that refuses them. The vendor cost refusal tells an operator to raise the account's
+// limit itself rather than to ask the owner. A self-hosted target has no operator; a
+// failed lookup is not one. The answer is cached in its own key namespace, apart from
+// the figure-entitlement answers, which do count system scope.
+func (s *Server) vendorAccountOperator(ctx context.Context, token auth.Token, target routing.Target) bool {
+	if target.VendorAccountID == "" {
+		return false
+	}
+	if token.UserID != "" && token.UserID == target.VendorAccountOwnerUserID {
+		return true
+	}
+	return s.vendorAccountLookupCached(ctx, token, target, true)
+}
+
+// vendorAccountUsageManagerCached is portal.VendorAccountUsageManager (system scope
+// or a community manager) for the caller on target's account, cached per principal
+// and account for rateLimitEntitlementTTL (a failure, read as false, for
+// rateLimitEntitlementErrorTTL). No portal is false.
+func (s *Server) vendorAccountUsageManagerCached(ctx context.Context, token auth.Token, target routing.Target) bool {
+	return s.vendorAccountLookupCached(ctx, token, target, false)
+}
+
+// vendorAccountLookupCached answers one of two portal questions through the shared
+// TTL cache: operator false asks VendorAccountUsageManager (figure entitlement),
+// operator true asks VendorAccountOperator (the write-gate set). The two differ for
+// system scope, so their entries live under distinct key namespaces and can never
+// answer for each other.
+func (s *Server) vendorAccountLookupCached(ctx context.Context, token auth.Token, target routing.Target, operator bool) bool {
 	if s.Portal == nil {
 		return false
 	}
@@ -195,7 +231,11 @@ func (s *Server) rateLimitFiguresEntitled(ctx context.Context, token auth.Token,
 	if token.IsService() {
 		principalType, principalID = "service", token.ServiceID
 	}
-	key := principalType + "\x00" + principalID + "\x00" + target.VendorAccountID
+	namespace := "manager"
+	if operator {
+		namespace = "operator"
+	}
+	key := namespace + "\x00" + principalType + "\x00" + principalID + "\x00" + target.VendorAccountID
 	now := time.Now()
 	c := &s.rateLimitEntitlements
 	c.mu.Lock()
@@ -207,7 +247,11 @@ func (s *Server) rateLimitFiguresEntitled(ctx context.Context, token auth.Token,
 
 	lookupCtx, cancel := context.WithTimeout(ctx, rateLimitEntitlementTimeout)
 	defer cancel()
-	ok, err := s.Portal.VendorAccountUsageManager(lookupCtx, token, target.VendorAccountID)
+	lookup := s.Portal.VendorAccountUsageManager
+	if operator {
+		lookup = s.Portal.VendorAccountOperator
+	}
+	ok, err := lookup(lookupCtx, token, target.VendorAccountID)
 	ttl := rateLimitEntitlementTTL
 	if err != nil {
 		ok, ttl = false, rateLimitEntitlementErrorTTL

@@ -96,6 +96,9 @@ var sharedErrorMap = []errRow{
 	{err: ErrRunAlreadyActive, status: http.StatusConflict, code: "portal.chat_run_active", msg: "a run is already active for this chat"},
 	{err: account.ErrUserNotFound, status: http.StatusNotFound, code: "admin.user_not_found", msg: "user not found"},
 	{err: portal.ErrLimitValidation, status: http.StatusBadRequest, code: "limit.validation_failed", msg: "limit configuration is invalid"},
+	// A rejected vendor cost limit: the vendor budget of a user or service and the
+	// account limits (PUT .../limits) share this code. Answered after any 404/403 gate.
+	{err: portal.ErrVendorLimitInvalid, status: http.StatusBadRequest, code: "vendor_limit.invalid", msg: "a vendor cost limit needs an amount above zero, a currency of EUR or USD, a period of day, week or month, and a tolerance_pct from 0 to 100"},
 	{err: portal.ErrGroupNameConflict, status: http.StatusConflict, code: "group.name_conflict", msg: "a group with this name already exists"},
 	{err: portal.ErrGroupNameInvalid, status: http.StatusBadRequest, code: "group.name_invalid", msg: "group name is invalid"},
 	{err: portal.ErrGroupParentInvalid, status: http.StatusBadRequest, code: "group.parent_invalid", msg: "parent group is invalid"},

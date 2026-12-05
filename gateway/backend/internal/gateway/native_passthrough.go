@@ -415,6 +415,12 @@ func (s *Server) tryProxyNative(w http.ResponseWriter, r *http.Request, token *a
 	// deduped this way — the resolve itself still runs twice, as documented above.
 	target, err := s.resolveTarget(r.Context(), token, req)
 	if err != nil {
+		// A vendor cost limit refusal is terminal too: the translate path would
+		// resolve and refuse again. It is answered here, in the request's flavor,
+		// and records no usage row.
+		if writeVendorCostRefusal(w, *token, apiFlavor, err) {
+			return true
+		}
 		// An admission-queue rejection (CP4: timeout or full) is TERMINAL for the request —
 		// surface the 503 here rather than returning false, otherwise the translate path
 		// would re-resolve and WAIT on the queue a second time (up to 2x the timeout). We
@@ -598,9 +604,13 @@ func (s *Server) failoverPassthrough(w http.ResponseWriter, r *http.Request, pr 
 // failPassthrough answers a /v1/responses or /v1/messages request that ends before any
 // relay -- an admission refusal, or a re-selection off a gone instance that found
 // nothing it can relay to -- with the gateway's error for err, and records its usage row
-// against target (routing.Target{} when routing resolved none).
+// against target (routing.Target{} when routing resolved none). A vendor cost limit
+// refusal is answered in the request's flavor and records no row.
 func (s *Server) failPassthrough(w http.ResponseWriter, r *http.Request, pr passthroughRequest, start time.Time, target routing.Target, err error) {
 	token, req, raw, apiFlavor := *pr.token, pr.pf.Req, pr.raw, pr.apiFlavor
+	if writeVendorCostRefusal(w, token, apiFlavor, err) {
+		return
+	}
 	id := nextRequestID()
 	capturing := s.capturingEnabled(token)
 	body := writeCompletionErrorCaptured(w, err)
@@ -1272,17 +1282,20 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		// usage display, unless the gateway's own limit takes over (written percent at
 		// codexGatewayTakeoverPercent or more): then the cached windows are skipped and
 		// the standing below is the only figure. A vendor group member's success drops
-		// them instead (attachCodexRateLimitWindows). Fresh upstream windows are never
-		// overlaid, and an error response keeps exactly what the upstream said.
+		// them instead (attachCodexRateLimitWindows). Fresh upstream windows are not
+		// overlaid by the cache, and an error response keeps exactly what the upstream
+		// said.
 		now := time.Now()
 		success := resp.StatusCode >= 200 && resp.StatusCode < 300
 		if sendUsage && success && !hasCodexRateLimitHeader(resp.Header) && !codexGatewayLimitTakesOver(r.Context(), now) {
 			s.attachCodexRateLimitWindows(rel.token, rel.target, w.Header())
 		}
-		// A principal with quotas or budgets then has its own fullest limit written in
-		// the default x-codex family on any 2xx that carries no Codex figures yet
-		// (including a vendor family withheld from a non-entitled caller, and the
-		// cached windows a takeover skipped). It writes the client header set only.
+		// A principal with quotas, budgets or vendor cost limits then has its own
+		// fullest limit written in the default x-codex family on any 2xx that carries
+		// no Codex figures yet (including a vendor family withheld from a non-entitled
+		// caller, and the cached windows a takeover skipped). Fresh upstream figures
+		// yield only to a vendor cost limit at or past its limit
+		// (codexTakesOverFreshWindows). It writes the client header set only.
 		if sendUsage && success {
 			attachCodexPrincipalLimitStanding(r.Context(), w.Header(), now, rel.token.CodexModelSwitchPrompt)
 		}

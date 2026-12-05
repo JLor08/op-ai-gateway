@@ -70,6 +70,11 @@ const (
 	// endpoint (GET/PUT .../price): a store failure.
 	codeVendorAccountPriceFailed = "vendor_account.price_failed"
 
+	// codeVendorAccountLimitsFailed is the uncategorized fallback of the cost
+	// limits endpoint (GET/PUT .../limits) and of the member's own limit reading
+	// (GET /api/portal/me/vendor-limits): a store failure.
+	codeVendorAccountLimitsFailed = "vendor_account.limits_failed"
+
 	// codeVendorAccountCostsFailed is the uncategorized fallback of the cost
 	// report (GET .../costs): a store failure.
 	codeVendorAccountCostsFailed = "vendor_account.costs_failed"
@@ -232,6 +237,10 @@ func (s *Server) routeVendorAccountSubpath(w http.ResponseWriter, r *http.Reques
 		s.handlePortalVendorAccountPrice(w, r, token, parts[0])
 		return true
 	}
+	if len(parts) == 2 && parts[0] != "" && parts[1] == "limits" {
+		s.handlePortalVendorAccountLimits(w, r, token, parts[0])
+		return true
+	}
 	if len(parts) == 2 && parts[0] != "" && parts[1] == "costs" {
 		s.handlePortalVendorAccountCosts(w, r, token, parts[0])
 		return true
@@ -348,6 +357,66 @@ func (s *Server) handlePortalVendorAccountPrice(w http.ResponseWriter, r *http.R
 		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPut)
 		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
 	}
+}
+
+// handlePortalVendorAccountLimits serves .../limits: GET returns the account's
+// vendor cost limits ({"per_user", "total", "total_reading", "users"}), PUT
+// replaces them with {"per_user": {...}|null, "total": {...}|null} (a null or
+// absent scope deletes that limit; each limit is {"amount", "currency":
+// "EUR"|"USD", "period"? day|week|month, "tolerance_pct"? 0-100}) and returns
+// the same view. The handler only decodes; portal.Service runs the read and
+// operate gates (owner, or a CM of a shared account; a member is 403, a
+// stranger 404) and the validation (400 vendor_limit.invalid).
+func (s *Server) handlePortalVendorAccountLimits(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	switch r.Method {
+	case http.MethodGet:
+		dto, err := s.Portal.VendorAccountLimits(r.Context(), token, id)
+		if err != nil {
+			writePortalVendorAccountError(w, err, codeVendorAccountLimitsFailed)
+			return
+		}
+		writeJSON(w, http.StatusOK, dto)
+	case http.MethodPut:
+		raw, ok := readRawJSON(w, r)
+		if !ok {
+			return
+		}
+		var in portal.VendorAccountLimitsInput
+		if err := json.Unmarshal(raw, &in); err != nil {
+			writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+			return
+		}
+		dto, err := s.Portal.SetVendorAccountLimits(r.Context(), token, id, in)
+		if err != nil {
+			writePortalVendorAccountError(w, err, codeVendorAccountLimitsFailed)
+			return
+		}
+		writeJSON(w, http.StatusOK, dto)
+	default:
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPut)
+		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
+	}
+}
+
+// handlePortalMyVendorLimits serves GET /api/portal/me/vendor-limits for any
+// portal user: their own vendor cost limits with the spend of the current
+// period (the admin budget, and the per-user and total limits of every vendor
+// account they can route to). An account total's figures are left out unless
+// the viewer manages the account or its owner shares usage with members.
+func (s *Server) handlePortalMyVendorLimits(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok {
+		return
+	}
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	list, err := s.Portal.MyVendorLimits(r.Context(), token)
+	if err != nil {
+		writePortalVendorAccountError(w, err, codeVendorAccountLimitsFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
 }
 
 // handlePortalVendorAccountCosts serves GET .../costs?period=day|week|month

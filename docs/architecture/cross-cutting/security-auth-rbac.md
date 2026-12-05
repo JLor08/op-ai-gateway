@@ -1132,6 +1132,23 @@ enforces nothing".**
   An unauthorized update is the usual no-existence-leak `ErrServiceNotFound`;
   an unauthorized create is `ErrServiceForbidden` (403 `service.forbidden`),
   there being no object yet to hide.
+- **Vendor cost limits** ([External Vendor Accounts §5.7](external-vendor-accounts.md#57-limits))
+  follow the same split, plus one surface of their own:
+  - the **admin vendor budget** of a user or service is four more fields of the same
+    limit configuration (`vendor_cost_budget`, `_currency`, `_period`,
+    `vendor_cost_tolerance_pct`), so it rides the two surfaces above with their gates
+    unchanged. The configuration is written whole, so a PUT that leaves the four fields out
+    clears the budget;
+  - the **per-user and total caps of a vendor account** are set by the account's owner or a
+    co-manager of a `shared` or `full` account (`GET`/`PUT
+    /api/portal/vendor-accounts/{id}/limits`, the operate gate of the account's price;
+    [External Vendor Accounts §8.1](external-vendor-accounts.md#81-the-matrix)), not by an
+    admin as such: a member who can use the account gets `403`, a stranger `404`;
+  - every principal may **read** its own applicable limits
+    (`GET /api/portal/me/vendor-limits`), but never set one. An account total's figures
+    (spend and amount, which add up other users' spend) reach a principal only when it may
+    operate the account or the owner shares usage with members; otherwise it sees the status
+    and the reset. The refusal sentences name no amounts.
 
 So the rule to carry away is the opposite of "enforces nothing internally":
 every *mutating* principal-limit path re-checks its own principal inside

@@ -677,7 +677,10 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		"VendorAccountsForRouting": "routing-grant",
 		// The usage-figure predicate (#407): a read-only yes/no on the management arm of
 		// authorizeVendorAccountRead (system scope, or a CM of a shared/full account). It
-		// writes nothing and opens no credential.
+		// writes nothing and opens no credential. VendorAccountOperator is the yes/no
+		// twin of authorizeVendorAccountOperate (owner, or a CM of a shared/full account;
+		// system scope grants nothing), likewise read-only.
+		"VendorAccountOperator":     "usage-reader",
 		"VendorAccountUsageManager": "usage-reader",
 		// Validates a chat-session vendor-access policy against the accounts the USER
 		// can route to (the same advisory check a user token's policy gets). It reads
@@ -693,6 +696,18 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		"SetVendorAccountPrice": "operate",
 		// The account-wide cost report (service_vendor_cost_report.go): the same gate.
 		"VendorAccountCosts": "operate",
+		// The vendor cost limits' spend (service_vendor_spend.go): the gateway's
+		// internal read of the limits that apply to the PRINCIPAL it serves on an
+		// account it already resolved. It authorizes no call on an account, writes
+		// nothing and opens no credential.
+		"VendorLimitsFor": "limit-reader",
+		// The owner's cost limits of an account (service_vendor_cost_limits.go): read
+		// gate, then the operate gate for both verbs, exactly like the price.
+		"VendorAccountLimits":    "operate",
+		"SetVendorAccountLimits": "operate",
+		// The principal's own limits across the accounts it can route to: no account
+		// is named, reach comes from the grant enumerator and nothing is written.
+		"MyVendorLimits": "limit-reader",
 		// Credential gate (authorizeVendorAccountCredential), via connectableVendorAccount.
 		"ConnectVendorAccountImport":      "credential",
 		"BeginVendorAccountConnect":       "credential",

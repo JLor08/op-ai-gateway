@@ -649,7 +649,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-122-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-123-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -709,7 +709,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-122-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-123-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -878,7 +878,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-122-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-123-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1090,7 +1090,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-122-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-123-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1305,7 +1305,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-122-migrations),
+[§4](reference/data-model.md#4-migration-history-123-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1531,7 +1531,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-122-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-123-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1678,7 +1678,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-122-migrations),
+[§4](reference/data-model.md#4-migration-history-123-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3649,7 +3649,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-122-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-123-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3889,7 +3889,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-122-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-123-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4921,7 +4921,7 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-122-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-123-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
@@ -5047,7 +5047,7 @@ decisions with different authority.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-122-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-123-migrations),
 [HTTP API Surface](reference/api-surface.md#claude-code-effort-compatibility).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
@@ -5194,7 +5194,7 @@ opt-in and owner-credentialed).
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-122-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-123-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7708,7 +7708,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-122-migrations),
+[Data Model](reference/data-model.md#4-migration-history-123-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7931,7 +7931,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-122-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-123-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8072,7 +8072,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-122-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-123-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8336,7 +8336,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-122-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-123-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12208,7 +12208,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-122-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-123-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13241,6 +13241,8 @@ relayed vendor figures still win whole. Below 75 %, for a principal without a qu
 after the moment of writing, nothing changes: the cached windows are attached and the gateway writes nothing. Why: a local-model request
 does not consume the subscription, and with cached windows living up to 7 days a capped user's first notice was the block.
 
+**Amended by [ADR-127](#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback) (a vendor cost warning takes over fresh windows).** "The subscription wins, whole" no longer holds for one case. A vendor cost limit reading (kind `vendor_cost`) in its tolerance band, or a total that the caller may see only as a status and that is at or past its limit, replaces fresh upstream `x-codex-*` figures on that reply: the whole Codex family is removed and the gateway's window is written at 100 % (`codexTakesOverFreshWindows`). Why: in the band the request passes with a warning and the next one may be refused, and the limit applies to this request on this account (the budget across all of the principal's vendor accounts, the per-user and total caps on this one), so its warning must not hide behind the answering account's own windows. Below its limit a vendor reading leaves fresh upstream windows alone, and every energy reading (quota or budget, at any utilization) keeps this ADR's rule.
+
 **Consequences and limits.**
 
 - A principal who also uses an OpenAI subscription sees the gateway's limit on responses that carry no fresh subscription figure from
@@ -13687,7 +13689,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-122-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-123-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13736,7 +13738,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-122-migrations).
+  [Data model](reference/data-model.md#4-migration-history-123-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14463,7 +14465,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-122-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-123-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14550,7 +14552,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-122-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-123-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14649,7 +14651,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-122-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-123-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14753,6 +14755,8 @@ prices, and LiteLLM maintains a machine-readable table of them.
 - **`cost_eur` stays energy**, and budgets and limits stay energy-only. The portal shows
   one combined column; the data model keeps the two figures apart.
 
+**Amended by [ADR-127](#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback) (vendor cost limits).** `cost_eur` and `CostBudget` stay energy-only, but vendor cost now has limits of its own: an admin vendor budget per user or service, and an owner's per-user and total caps per account. They read the same read-time vendor cost as the cost column and are enforced after resolve, apart from `PrincipalLimiter`.
+
 **Rejected:**
 
 - **Storing the cost on `usage_events`.** It would freeze a price that changes, and a
@@ -14775,7 +14779,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-122-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-123-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14791,7 +14795,10 @@ counter) but no per-request cost, and the gateway sees only its own share of the
   window plan, credits per USD for a credit plan. Nothing is written per request but the
   window reading its response carried (`usage_events`, migration 122); the figures can be
   reproduced and reprice themselves when the price list or a price entry changes. It never
-  enters `cost_eur`, budgets or limits.
+  enters `cost_eur`, budgets or limits. (*Amended by
+  [ADR-127](#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback):
+  the vendor cost limits count the share, with a tolerance band because it is an estimate;
+  it still never enters `cost_eur` or the energy budget.*)
 - **Learned per window.** The factor is the rise of the vendor's reading divided by the
   gateway's own spend over short segments between consecutive readings, with outside use
   filtered out (a rise far above what the previous factor predicts, or with no gateway
@@ -14836,4 +14843,116 @@ counter) but no per-request cost, and the gateway sees only its own share of the
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-122-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-123-migrations).
+
+## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
+
+**Context:** since ADR-125 and ADR-126 a vendor request has a cost: the list price on an
+api-key account, an estimated share of the plan fee on a subscription. Owners and admins
+want to cap it. The existing principal limits cannot: `CostBudget` is energy (`cost_eur`),
+and admission runs before the serving account is known. And because a subscription share
+is an estimate that moves as its factor is learned, a hard cut at exactly the estimated
+value would refuse on a figure that may itself be off.
+
+**Decision:**
+
+- **Three kinds of limit.**
+  - **Per-user cap** (`per_user`), set on a vendor account by its owner or a co-manager:
+    what each other user or service may spend on this account. The owner is exempt.
+  - **Vendor budget** (`budget`), set by an admin on a user or service (four new
+    `principal_limits` columns, the `vendor_cost_*` fields of `LimitConfigDTO`): what the
+    principal may spend on any vendor account.
+  - **Total cap** (`total`), set on a vendor account by its owner or a co-manager: the
+    account's spend by every principal, the owner included.
+
+  Each has an amount above 0, a currency (`EUR` or `USD`), a period (`day`, `week` or
+  `month`, default `month`) and a tolerance in percent (0 to 100, default 10). Every
+  applicable limit is judged, so the strictest one decides.
+- **Spend is the cost column's figure, computed at read time.** The spend of a limit is
+  `usage.Store.VendorTokenSums` over the limit's scope and its current UTC calendar period
+  (`routing.PeriodStart`, the boundaries of `CostBudgetPeriod`), priced by the same
+  `priceBuckets` path as Activity and the cost report. It counts the methods `api_price`,
+  `learned`, `fallback_learned`, `manual` and a credit plan's share. A row with method
+  `none` counts 0, and the API-equivalent never counts. A cost in the other currency is
+  converted with `currency_usd_per_eur`; without that factor it counts 0 and the reading
+  says `conversion_missing`. Nothing is stored per request.
+- **A tolerance band, not a hard cut.** With `ratio = spend / amount` a limit is `ok` below
+  1, `warning` from 1 up to `1 + tolerance/100`, and `blocked` from there on. A warning
+  serves the request, and the client display shows it.
+- **Cached and fail-open.** A spend reading is cached for 30 s per scope, period start and
+  currency, with concurrent misses sharing one load. The limit configuration is cached for
+  30 s too. Every limit write invalidates it in the process that served the write; other
+  gateway instances see the change within the 30 s TTL. A failed spend read is cached for 3 s and
+  gives a `Failed` reading, and the request is allowed. A failed configuration read allows
+  the request without readings.
+- **Enforced after resolve, at one seam.** `resolveTarget` runs the check right after
+  `Resolve` returns a target with a `VendorAccountID`, before the upstream call, so every
+  path that can reach a vendor account is gated in one place. Admission
+  (`PrincipalLimiter`) is unchanged and keeps the energy budget. A self-hosted target is
+  never checked. Realtime, images, speech, transcription and live transcription never reach
+  a vendor target, so the check never fires there.
+- **Where a blocked request may go.**
+  - **Vendor budget blocked:** one re-resolve with vendor accounts skipped
+    (`inference.Request.SkipVendorAccounts`). A self-hosted target of the same model serves
+    the request; otherwise it is refused. It never moves to another vendor account. The
+    budget ranks first, so it decides when an account limit is blocked as well.
+  - **Per-user or total cap blocked on a group member:** re-resolve with the blocked account
+    excluded, and accept only a member of the **same group**, as the group failover does on
+    a vendor 429. When no member is left the request is refused. The refusal names the kind
+    that blocked the first resolved account.
+  - **Per-user or total cap blocked on a single account:** refused. No fallback.
+- **One refusal.** `429`, code `limit.vendor_cost_exceeded`, `X-Should-Retry: false`, a
+  sentence per kind that names no amount of another user, and no usage row. An owner or
+  a co-manager of the account at `shared` or `full`, exactly whom the limits write gate
+  admits (system scope alone does not count, it never bypasses a write), who is blocked
+  by the account's total is told to raise it in the account's limits; everyone else is
+  told whom to ask. On
+  `/v1/messages` it is §9.4's `billing_error` body and on `/v1/responses` §9.6's
+  `usage_limit_reached` body (promo `OP AI Gateway: ` plus the sentence). Every other path
+  gets the `apierror` envelope.
+- **The client display carries the readings.** The served account's readings join the
+  request's standing as kind `vendor_cost` after the check. In the band Claude Code gets the
+  true utilization (100 % or more) with `allowed_warning`, and Codex gets the primary window at
+  100 %. A total that the caller may not see in figures goes out as a status only.
+- **This amends ADR-125 and ADR-126** (vendor cost, the subscription share included, now feeds limits of its own, while
+  `cost_eur` and `CostBudget` stay energy) **and ADR-109.** On a `/v1/responses` success a `vendor_cost` reading in its band,
+  or a hidden total at or past its limit, takes over fresh upstream `x-codex-*` figures on
+  that reply. Below its limit fresh upstream windows still win, and energy readings keep
+  ADR-109's rule.
+
+**Rejected:**
+
+- **Storing a cost on each row at write time.** It contradicts ADR-125 and ADR-126: a
+  subscription share reprices itself as the factor is learned, so the limit and the
+  displayed cost would drift apart.
+- **In-memory running counters.** They are lost on a restart and wrong with more than one
+  gateway instance, which does not fit monthly periods.
+- **Checking at admission.** The serving account is not known there, and two of the three
+  kinds are limits of that account.
+- **Falling through on a per-user or total block** to the next matching target, as
+  `vendor_first` does when no account is found. That would silently move a user to another
+  owner's account or to the user's own api-key account. Only another member of the same
+  group, which the user already shares, may serve instead.
+- **A vendor budget that also blocks self-hosted use.** It caps vendor cost, not use.
+
+**Consequence:**
+
+- A burst can overrun a limit by up to one cache window (30 s) of traffic plus the requests
+  already in flight. The tolerance band absorbs that.
+- A subscription share is an estimate. A limit's status can change when a factor is learned
+  or a price list changes, in either direction.
+- A store failure lets requests through (fail-open), as the energy budget does.
+- The memory driver keeps usage in the in-memory recorder, so vendor spend starts at 0 again
+  after a restart.
+- When a group runs out of members in `vendor_first` mode and a self-hosted mapping has the
+  group's model name, the re-resolve can wait in that mapping's admission queue. A timeout
+  there surfaces as the `503` admission error, not the `429`.
+- The display depends on client behavior verified only in Claude Code 2.1.335 and Codex CLI
+  0.137.0 (see the risk entry in [Risks & Technical Debt](11-risks-and-technical-debt.md#111-operational-risks)).
+
+→ [External Vendor Accounts §5.7](cross-cutting/external-vendor-accounts.md#57-limits),
+[Telemetry §8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
+[Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
+and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
+[HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
+[Data Model §4](reference/data-model.md#4-migration-history-123-migrations).

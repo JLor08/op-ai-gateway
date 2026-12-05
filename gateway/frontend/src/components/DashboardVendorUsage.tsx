@@ -11,6 +11,7 @@ import { vendorLabel } from './shared/vendorLabel';
 import { vendorStatusBadge, vendorStatusLabel } from './shared/vendorStatus';
 import { VendorAccountUsageRows, visibleUsageRows } from './VendorAccountUsageRows';
 import { vendorAccountAccess } from './shared/vendorAccountAccess';
+import { VendorLimitAlertLine, vendorLimitAlertLevel } from './DashboardVendorLimitAlert';
 import { formatReportCost, monthLabel } from '../vendorCost';
 
 // How often the stored snapshots are re-read while the dashboard is open. The list
@@ -138,18 +139,31 @@ function UsageCard({
 export function DashboardVendorUsage({
   t,
   api,
-}: Readonly<{ t: Translation; api: Pick<PortalApi, 'vendorAccounts' | 'getVendorAccountCosts'> }>) {
+}: Readonly<{
+  t: Translation;
+  api: Pick<PortalApi, 'vendorAccounts' | 'getVendorAccountCosts' | 'myVendorLimits'>;
+}>) {
   const { data } = usePolledFetch(() => api.vendorAccounts(), [api], {
     intervalMs: USAGE_POLL_MS,
     live: true,
   });
+  // The vendor cost limits that apply to the viewer: auxiliary, so a failed or
+  // missing read just leaves the warning line out.
+  const { data: readings } = usePolledFetch(
+    // async: a rejected or missing call is a rejected promise, never a throw.
+    async () => api.myVendorLimits(),
+    [api],
+    { intervalMs: USAGE_POLL_MS, live: true },
+  );
+  const alertLevel = vendorLimitAlertLevel(readings ?? []);
   const accounts = (data?.data ?? []).filter(
     (account) => canReportUsage(account) && visibleUsageRows(account.usage).length > 0,
   );
-  if (accounts.length === 0) return null;
+  if (accounts.length === 0 && !alertLevel) return null;
   return (
     <Box sx={{ mb: 3.5 }}>
       <Panel titleId="dashboard-vendor-usage-heading" title={t.dashboardVendorUsageTitle}>
+        {alertLevel && <VendorLimitAlertLine t={t} level={alertLevel} />}
         <Box
           component="ul"
           sx={{

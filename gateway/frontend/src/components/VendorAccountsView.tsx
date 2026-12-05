@@ -37,6 +37,7 @@ import { VendorAccountDecisionEmulationPanel } from './VendorAccountDecisionEmul
 import { VendorAccountSharePanel, VendorAccountSharingOffPanel } from './VendorAccountSharePanel';
 import { VendorAccountCostsPanel } from './VendorAccountCostsPanel';
 import { VendorAccountPricePanel } from './VendorAccountPricePanel';
+import { VendorAccountLimitsPanel } from './VendorAccountLimitsPanel';
 import { hasActiveUsagePull, VendorAccountUsageSection } from './VendorAccountUsagePanel';
 import { isCreditPlan } from '../vendorCost';
 import { VendorConnectionTest } from './VendorConnectionTest';
@@ -168,6 +169,9 @@ export function VendorAccountsView({
     | 'refreshUsage'
     | 'getVendorAccountPrice'
     | 'setVendorAccountPrice'
+    | 'getVendorAccountLimits'
+    | 'setVendorAccountLimits'
+    | 'myVendorLimits'
     | 'getVendorAccountCosts'
     | 'setVendorAccountShareLevel'
     | 'setVendorAccountShareUsage'
@@ -757,7 +761,12 @@ export function VendorAccountsView({
               {t.vendorAccountSubscriptionsDisabledNotice}
             </Alert>
           )}
-          <VendorAccountReadOnlyDetail t={t} account={account} status={effectiveStatus(account)} />
+          <VendorAccountReadOnlyDetail
+            t={t}
+            api={api}
+            account={account}
+            status={effectiveStatus(account)}
+          />
           {/* The usage figures only when the owner shared them (the backend omits
               `usage` from a member's view otherwise). Read-only: no refresh. */}
           {account.usage && (
@@ -1033,6 +1042,12 @@ export function VendorAccountsView({
             activePull={hasActiveUsagePull(account)}
           />
         )}
+        <VendorAccountLimitsPanel
+          key={`limits-${account.id}`}
+          t={t}
+          api={api}
+          accountId={account.id}
+        />
         <VendorAccountCostsPanel
           key={`costs-${account.id}`}
           t={t}

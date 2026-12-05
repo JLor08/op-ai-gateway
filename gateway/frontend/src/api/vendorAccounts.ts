@@ -321,6 +321,60 @@ export type VendorAccountPriceInput =
     }
   | { auto_usage_refresh: boolean };
 
+// Vendor cost limits (internal/portal/service_vendor_cost_limits.go). A limit has
+// an amount > 0, a currency EUR|USD, a period day|week|month and a tolerance band
+// in percent; tolerance_pct null on write means the default (10). A 400
+// vendor_limit.invalid rejects a malformed one.
+export type VendorCostLimit = {
+  amount: number;
+  currency: string;
+  period: string;
+  tolerance_pct: number | null;
+};
+export type VendorLimitKind = 'budget' | 'per_user' | 'total';
+export type VendorLimitStatus = 'ok' | 'warning' | 'blocked';
+// One applicable limit with the spend of its current UTC period. spend and amount
+// are absent while they are hidden from the viewer (or the spend was unreadable);
+// status and reset are always there. failed marks an unreadable spend: its status
+// is the backend's fail-open "ok" and is shown as unavailable, never as OK.
+export type VendorLimitReading = {
+  kind: VendorLimitKind;
+  account_id?: string;
+  spend?: number;
+  amount?: number;
+  currency: string;
+  period: string;
+  reset: string;
+  tolerance_pct: number;
+  status: VendorLimitStatus;
+  conversion_missing?: boolean;
+  failed?: boolean;
+};
+export type VendorUserLimitRow = {
+  key: string;
+  label: string;
+  kind: 'user' | 'service';
+  deleted?: boolean;
+  spend: number;
+  currency: string;
+  status: VendorLimitStatus;
+  // Cost in the other currency counted 0 for want of a conversion factor.
+  conversion_missing?: boolean;
+};
+export type VendorAccountLimits = {
+  per_user: VendorCostLimit | null;
+  total: VendorCostLimit | null;
+  total_reading?: VendorLimitReading;
+  users: VendorUserLimitRow[];
+  // Set when any users row has conversion_missing.
+  per_user_conversion_missing?: boolean;
+};
+// The PUT body replaces both scopes; null removes a scope's limit.
+export type VendorAccountLimitsInput = {
+  per_user: VendorCostLimit | null;
+  total: VendorCostLimit | null;
+};
+
 // The account cost report -- mirrors portal.VendorCostReportDTO
 // (internal/portal/service_vendor_cost_report.go). cost is in cost_unit ("" when
 // nothing in it is priced); cost_usd_extra is a USD part that could not be converted
@@ -600,6 +654,22 @@ export function vendorAccountsApi(fetcher: Fetcher) {
         `/api/portal/vendor-accounts/${encodeURIComponent(id)}/price`,
         { method: 'PUT', body },
       ),
+    // The owner's per-user and total caps of an account (GET|PUT .../limits), same
+    // operate gate as the price; a member gets 403. The PUT answers the full view.
+    getVendorAccountLimits: (id: string) =>
+      request<VendorAccountLimits>(
+        fetcher,
+        `/api/portal/vendor-accounts/${encodeURIComponent(id)}/limits`,
+      ),
+    setVendorAccountLimits: (id: string, body: VendorAccountLimitsInput) =>
+      request<VendorAccountLimits>(
+        fetcher,
+        `/api/portal/vendor-accounts/${encodeURIComponent(id)}/limits`,
+        { method: 'PUT', body },
+      ),
+    // The readings of the vendor cost limits that apply to the signed-in user (only
+    // limits that are set), for any signed-in user.
+    myVendorLimits: () => request<VendorLimitReading[]>(fetcher, '/api/portal/me/vendor-limits'),
     // The account-wide cost report (GET .../costs), same gate as the price. A bad
     // query is a 400 vendor_cost.invalid_query.
     getVendorAccountCosts: (id: string, params: VendorCostParams) => {

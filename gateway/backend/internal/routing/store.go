@@ -1210,6 +1210,34 @@ type LimitConfig struct {
 	TokenQuotaPeriod   string
 	CostBudget         float64
 	CostBudgetPeriod   string
+	// VendorCostBudget is the admin vendor-cost budget (migration 123): the
+	// principal's cost on vendor accounts per VendorCostBudgetPeriod, with a
+	// VendorCostTolerancePct warning band above it. Zero = unset.
+	VendorCostBudget         float64
+	VendorCostBudgetCurrency string // "EUR" | "USD"
+	VendorCostBudgetPeriod   string // LimitPeriod*
+	VendorCostTolerancePct   float64
+}
+
+// VendorCostLimitScope says whom a VendorAccountCostLimit caps: each user of
+// the account separately, or the account's total.
+type VendorCostLimitScope string
+
+const (
+	VendorCostLimitPerUser VendorCostLimitScope = "per_user"
+	VendorCostLimitTotal   VendorCostLimitScope = "total"
+)
+
+// VendorAccountCostLimit is one owner-set cost limit on a vendor account
+// (migration 123, vendor_account_cost_limits; at most one row per scope).
+type VendorAccountCostLimit struct {
+	AccountID    string
+	Scope        VendorCostLimitScope
+	Amount       float64
+	Currency     string
+	Period       string
+	TolerancePct float64
+	UpdatedAt    time.Time
 }
 
 type AgentToken struct {
@@ -3815,6 +3843,15 @@ type VendorAccountStore interface {
 	// PruneVendorCreditReadings deletes every reading with At before the cutoff,
 	// of every account.
 	PruneVendorCreditReadings(ctx context.Context, before time.Time) error
+
+	// VendorAccountCostLimits lists accountID's cost limits: 0..2 rows, ordered
+	// per_user then total. Always non-nil.
+	VendorAccountCostLimits(ctx context.Context, accountID string) ([]VendorAccountCostLimit, error)
+	// SetVendorAccountCostLimit upserts the limit on (AccountID, Scope); the
+	// store stamps UpdatedAt. An unknown account is ErrNotFound.
+	SetVendorAccountCostLimit(ctx context.Context, l VendorAccountCostLimit) error
+	// DeleteVendorAccountCostLimit removes one scope's limit; a missing row is nil.
+	DeleteVendorAccountCostLimit(ctx context.Context, accountID string, scope VendorCostLimitScope) error
 }
 
 // Store is the full routing persistence surface: the composition of every

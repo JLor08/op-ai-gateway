@@ -445,7 +445,10 @@ func (s *Service) CreateService(ctx context.Context, principal auth.Token, req C
 		return ServiceDTO{}, err
 	}
 	if hasLimits {
-		if err := s.routes.SetPrincipalLimits(ctx, routing.PrincipalTypeService, svc.ID, limitsCfg); err != nil {
+		err := s.routes.SetPrincipalLimits(ctx, routing.PrincipalTypeService, svc.ID, limitsCfg)
+		// Drop the cached configuration whatever the write ended in.
+		s.invalidateVendorLimitConfig("", routing.PrincipalTypeService, svc.ID)
+		if err != nil {
 			return ServiceDTO{}, err
 		}
 	}
@@ -598,7 +601,10 @@ func (s *Service) UpdateService(ctx context.Context, principal auth.Token, id st
 		}
 	}
 	if req.Limits != nil {
-		if err := s.routes.SetPrincipalLimits(ctx, routing.PrincipalTypeService, svc.ID, limitsCfg); err != nil {
+		err := s.routes.SetPrincipalLimits(ctx, routing.PrincipalTypeService, svc.ID, limitsCfg)
+		// Drop the cached configuration whatever the write ended in.
+		s.invalidateVendorLimitConfig("", routing.PrincipalTypeService, svc.ID)
+		if err != nil {
 			return ServiceDTO{}, err
 		}
 	}
@@ -756,6 +762,7 @@ func (s *Service) DeleteService(ctx context.Context, principal auth.Token, id st
 	// authenticate again and a leftover orphaned row (on a failed cleanup) is
 	// permanently harmless.
 	_ = s.routes.DeletePrincipalLimits(ctx, routing.PrincipalTypeService, id)
+	s.invalidateVendorLimitConfig("", routing.PrincipalTypeService, id)
 	return nil
 }
 
@@ -1309,7 +1316,7 @@ func (s *Service) serviceDTO(ctx context.Context, svc routing.Service) (ServiceD
 		AllowedModels:   models,
 		TokenCount:      tokenCount,
 		Limits:          limitConfigDTO(limitsCfg),
-		LimitsUsage:     limitUsage(ctx, s.routes, routing.PrincipalTypeService, svc.ID, limitsCfg, s.clock().UTC()),
+		LimitsUsage:     s.limitUsageFor(ctx, routing.PrincipalTypeService, svc.ID, limitsCfg),
 		AdminGroups:     adminGroups,
 		SystemGroupID:   svc.SystemGroupID,
 		SystemGroupName: systemGroupName,

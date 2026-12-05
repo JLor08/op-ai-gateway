@@ -616,6 +616,18 @@ func (_d *RoutingStoreWithTracing) DeleteVendorAccount(ctx context.Context, id s
 	return _d.Store.DeleteVendorAccount(ctx, id)
 }
 
+func (_d *RoutingStoreWithTracing) DeleteVendorAccountCostLimit(ctx context.Context, accountID string, scope _sourceRouting.VendorCostLimitScope) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteVendorAccountCostLimit")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteVendorAccountCostLimit(ctx, accountID, scope)
+}
+
 func (_d *RoutingStoreWithTracing) DeleteVendorAccountGroup(ctx context.Context, id string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.DeleteVendorAccountGroup")
 	defer span.End()
@@ -1756,6 +1768,18 @@ func (_d *RoutingStoreWithTracing) SetVendorAccountAutoUsageRefresh(ctx context.
 	return _d.Store.SetVendorAccountAutoUsageRefresh(ctx, accountID, on)
 }
 
+func (_d *RoutingStoreWithTracing) SetVendorAccountCostLimit(ctx context.Context, l _sourceRouting.VendorAccountCostLimit) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetVendorAccountCostLimit")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetVendorAccountCostLimit(ctx, l)
+}
+
 func (_d *RoutingStoreWithTracing) SetVendorAccountGroupMembers(ctx context.Context, groupID string, accountIDs []string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.SetVendorAccountGroupMembers")
 	defer span.End()
@@ -2498,6 +2522,18 @@ func (_d *RoutingStoreWithTracing) VendorAccountByID(ctx context.Context, id str
 		}
 	}()
 	return _d.Store.VendorAccountByID(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) VendorAccountCostLimits(ctx context.Context, accountID string) (va1 []_sourceRouting.VendorAccountCostLimit, err error) {
+	ctx, span := Start(ctx, "routing.Store.VendorAccountCostLimits")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.VendorAccountCostLimits(ctx, accountID)
 }
 
 func (_d *RoutingStoreWithTracing) VendorAccountGroupByID(ctx context.Context, id string) (v1 _sourceRouting.VendorAccountGroup, err error) {
