@@ -8,6 +8,7 @@ import (
 	"op-ai-gateway/internal/usage"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -15,15 +16,19 @@ import (
 // compareFixtureT0 is when r1, the first request of session S, finished.
 var compareFixtureT0 = time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
 
-// compareFixture is the CompareTokenSums fixture. It is duplicated, value for
-// value, in internal/usage/recorder_compare_test.go (package store cannot import
-// that test file): keep the two in sync, so the memory and the SQL stores are
-// held to the same expected buckets.
+// compareFixture is the one CompareTokenSums fixture: forEachCompareStore
+// holds the SQL stores (SQLite, Postgres) and the memory store to it.
 //
 // Session S (claude-code, user u) is one chain on model m: r1 and r2 differ in
 // how the model is recorded (r1 has no requested_model) but share the chain.
 // r11 (another user) and r12 (another model) share S's session id and would
-// break r2's continuation if the partition missed the user or the model.
+// break r2's continuation if the partition missed the user or the model. r13
+// is a failed request without usage between r1 and r2: it must not become
+// r2's predecessor.
+//
+// Session T (codex) holds t1 and t2, whose starts differ by less than a
+// millisecond in the opposite order of their ids. Both stores truncate to the
+// millisecond, so the starts tie and the id decides: t1 comes first.
 func compareFixture() []usage.Event {
 	t0 := compareFixtureT0
 	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
@@ -42,6 +47,13 @@ func compareFixture() []usage.Event {
 	r11.UserID = "u2"
 	r12 := s("r12", at(31), 1000, 5000, 0, 0)
 	r12.Model, r12.RequestedModel = "small", ""
+	r13 := s("r13", at(30), 500, 0, 0, 0)
+	r13.OutputTokens, r13.Status, r13.HTTPStatus = 0, "error", 503
+	t := func(id string, created time.Time, input int) usage.Event {
+		e := s(id, created, 1000, input, 0, 0)
+		e.SessionID, e.SessionSource = "T", "codex"
+		return e
+	}
 	return []usage.Event{
 		r1,
 		r2,
@@ -64,6 +76,9 @@ func compareFixture() []usage.Event {
 		},
 		r11,
 		r12,
+		r13,
+		t("t1", at(600).Add(600*time.Microsecond), 2000), // starts t0+599 s + 0.6 ms
+		t("t2", at(600).Add(400*time.Microsecond), 3000), // starts t0+599 s + 0.4 ms
 	}
 }
 
@@ -79,6 +94,9 @@ func compareFixtureQuery() usage.Query { return usage.Query{UserID: "u"} }
 //	r4  gap 360 s > TTL           read 0     write 600
 //	r10 continuation of r4        read 600   write 249400 (long context)
 //	r12 own chain (model small)   read 0     write 5000
+//	r13 empty prompt, no chain    all 0, counted, not estimated
+//	t1  chained, no predecessor   read 0     write 2000
+//	t2  continuation of t1        read 2000  write 1000
 //	r5  no session                input 800
 //	r6  vendor, no write          read 300   write 700  (estimated)
 //	r7  vendor with a write       input 100  read 500   write 400
@@ -86,14 +104,15 @@ func compareFixtureQuery() usage.Query { return usage.Query{UserID: "u"} }
 //	r8  image row                 excluded
 var compareFixtureWant = map[string][]usage.CompareBucket{
 	"": {
-		{Requests: 9, Estimated: 6, InputTokens: 1800, CacheReadTokens: 1800, CacheWriteTokens: 8600, OutputTokens: 90},
+		{Requests: 12, Estimated: 8, InputTokens: 1800, CacheReadTokens: 3800, CacheWriteTokens: 11600, OutputTokens: 110},
 		{LongContext: true, Requests: 1, Estimated: 1, CacheReadTokens: 600, CacheWriteTokens: 249400, OutputTokens: 10},
 	},
 	"session": {
 		{Key: "", Requests: 1, InputTokens: 800, OutputTokens: 10},
-		{Key: "S", Requests: 5, Estimated: 5, CacheReadTokens: 1000, CacheWriteTokens: 7500, OutputTokens: 50},
+		{Key: "S", Requests: 6, Estimated: 5, CacheReadTokens: 1000, CacheWriteTokens: 7500, OutputTokens: 50},
 		{Key: "S", LongContext: true, Requests: 1, Estimated: 1, CacheReadTokens: 600, CacheWriteTokens: 249400, OutputTokens: 10},
 		{Key: "S2", Requests: 1, InputTokens: 900, OutputTokens: 10},
+		{Key: "T", Requests: 2, Estimated: 2, CacheReadTokens: 2000, CacheWriteTokens: 3000, OutputTokens: 20},
 		{Key: "V", Requests: 2, Estimated: 1, InputTokens: 100, CacheReadTokens: 800, CacheWriteTokens: 1100, OutputTokens: 20},
 	},
 }
@@ -120,17 +139,23 @@ func sortCompareBuckets(b []usage.CompareBucket) {
 	})
 }
 
+// forEachCompareStore runs run against both SQL dialects (forEachDialect) and
+// the memory store, so all of them are held to the same fixture.
+func forEachCompareStore(t *testing.T, run func(t *testing.T, st usage.Store)) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) { run(t, s) })
+	t.Run("memory", func(t *testing.T) { run(t, usage.NewRecorder()) })
+}
+
 func TestConformanceCompareTokenSums(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+	forEachCompareStore(t, func(t *testing.T, st usage.Store) {
 		ctx := context.Background()
 		for _, e := range compareFixture() {
-			s.Record(e)
-			if err := s.LastUsageError(); err != nil {
+			if err := st.Record(e); err != nil {
 				t.Fatalf("record %s: %v", e.ID, err)
 			}
 		}
 		for _, groupBy := range []string{"", "session"} {
-			got, err := s.CompareTokenSums(ctx, compareFixtureQuery(), groupBy)
+			got, err := st.CompareTokenSums(ctx, compareFixtureQuery(), groupBy)
 			if err != nil {
 				t.Fatalf("groupBy %q: %v", groupBy, err)
 			}
@@ -139,32 +164,84 @@ func TestConformanceCompareTokenSums(t *testing.T) {
 				t.Fatalf("groupBy %q:\n got %+v\nwant %+v", groupBy, got, want)
 			}
 		}
-		got, err := s.CompareTokenSums(ctx, compareFixtureEventQuery(), usage.CompareGroupByEvent)
+		got, err := st.CompareTokenSums(ctx, compareFixtureEventQuery(), usage.CompareGroupByEvent)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(got, compareFixtureEventWant) {
 			t.Fatalf("event:\n got %+v\nwant %+v", got, compareFixtureEventWant)
 		}
-		if _, err := s.CompareTokenSums(ctx, compareFixtureQuery(), "nope"); err == nil {
+		// A non-nil empty IDs matches no row, like ProjectIDs.
+		none := compareFixtureQuery()
+		none.IDs = []string{}
+		if got, err := st.CompareTokenSums(ctx, none, ""); err != nil || len(got) != 0 {
+			t.Fatalf("empty IDs = %+v, %v; want no bucket", got, err)
+		}
+		if _, err := st.CompareTokenSums(ctx, compareFixtureQuery(), "nope"); err == nil {
 			t.Fatal("unknown groupBy: want an error")
 		}
 	})
 }
 
+// TestCompareTokenSumsUsesSessionIndex pins the SQLite plan of the chain scan:
+// without ANALYZE statistics the planner would drive it from the account_id
+// index and join the chain back with a nested loop (seconds on 300k rows).
+// It must probe idx_usage_events_session with the sessions of the filtered
+// set instead.
+func TestCompareTokenSumsUsesSessionIndex(t *testing.T) {
+	st := openMigratedTestSQLite(t)
+	defer st.Close()
+	ctx := context.Background()
+	for name, q := range map[string]usage.Query{
+		"user":       {UserID: "u"},
+		"admin from": {ScopeAll: true, From: compareFixtureT0},
+	} {
+		query, args, err := compareTokenSumsSQL(st.dl, q, "session")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := st.db.QueryContext(ctx, "explain query plan "+query, args...)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notUsed int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			plan = append(plan, detail)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		text := strings.Join(plan, "\n")
+		if !strings.Contains(text, "SEARCH c USING INDEX idx_usage_events_session (session_id=?)") {
+			t.Fatalf("%s: the chain scan does not use idx_usage_events_session:\n%s", name, text)
+		}
+		if strings.Contains(text, "idx_usage_events_account") {
+			t.Fatalf("%s: the plan uses the account index:\n%s", name, text)
+		}
+	}
+}
+
 // TestConformanceEpochMillisExpr pins dialect.epochMillisExpr, which the
 // compare chain's gap and start rest on, to time.Time.UnixMilli on both
-// dialects: with and without fractional seconds.
+// dialects: with and without fractional seconds, and truncating (not
+// rounding) a fraction finer than a millisecond.
 func TestConformanceEpochMillisExpr(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, s *SQLStore) {
 		ctx := context.Background()
 		times := map[string]time.Time{
 			"whole":    compareFixtureT0,
+			"short":    compareFixtureT0.Add(500 * time.Millisecond),
 			"fraction": compareFixtureT0.Add(1234 * time.Millisecond).Add(56 * time.Microsecond),
+			"truncate": compareFixtureT0.Add(1234 * time.Millisecond).Add(600 * time.Microsecond),
+			"nines":    compareFixtureT0.Add(time.Second - time.Microsecond),
 		}
 		for id, at := range times {
-			s.Record(usage.Event{ID: id, UserID: "u", Model: "m", CreatedAt: at})
-			if err := s.LastUsageError(); err != nil {
+			if err := s.Record(usage.Event{ID: id, UserID: "u", Model: "m", CreatedAt: at}); err != nil {
 				t.Fatalf("record %s: %v", id, err)
 			}
 		}

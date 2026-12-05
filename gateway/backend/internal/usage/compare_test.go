@@ -69,6 +69,13 @@ func TestCompareSplit(t *testing.T) {
 			want:  want{input: 0, read: 0, write: 1500, estimated: true, ok: true},
 		},
 		{
+			name:  "an empty prompt is never chained",
+			row:   CompareRowTokens{Output: 0, Chained: true},
+			start: t0.Add(60 * time.Second),
+			prev:  prev(1000, t0),
+			want:  want{ok: true},
+		},
+		{
 			name: "no chain is plain input",
 			row:  CompareRowTokens{Input: 800, Output: 3},
 			want: want{input: 800, read: 0, write: 0, ok: true},

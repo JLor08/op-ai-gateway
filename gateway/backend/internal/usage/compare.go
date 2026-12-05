@@ -61,7 +61,9 @@ type ComparePrev struct {
 //   - A chained self-hosted row reads its predecessor's prompt when it starts
 //     no later than CompareTTL after the predecessor finished and its own
 //     prompt did not shrink, and reads nothing otherwise; it writes the rest
-//     of the prompt; estimated.
+//     of the prompt; estimated. A row with an empty prompt is never chained
+//     (a failed request without usage does not touch the API cache), even
+//     when r.Chained says so.
 //   - Any other row is plain input.
 //
 // The SQL store encodes the same rule in CompareTokenSums.
@@ -75,7 +77,7 @@ func CompareSplit(r CompareRowTokens, start time.Time, prev *ComparePrev) (input
 		return r.Input, r.Cached, r.CacheWrite, false, true
 	case r.AccountID != "":
 		return 0, r.Cached, prompt - r.Cached, true, true
-	case r.Chained:
+	case r.Chained && prompt > 0:
 		if prev != nil && start.Sub(prev.FinishedAt) <= CompareTTL && prompt >= prev.Prompt {
 			read = prev.Prompt
 		}
@@ -85,10 +87,12 @@ func CompareSplit(r CompareRowTokens, start time.Time, prev *ComparePrev) (input
 }
 
 // compareChained reports whether e belongs to a compare chain: a self-hosted
-// (no vendor account), token-metered row with a session id from one of the
-// CompareChainSources. Its chain is the rows sharing newCompareChainKey(e).
+// (no vendor account), token-metered row with a prompt above 0 and a session
+// id from one of the CompareChainSources. Its chain is the rows sharing
+// newCompareChainKey(e).
 func compareChained(e Event) bool {
-	if e.AccountID != "" || e.BillingUnit != BillingUnitTokens || e.SessionID == "" {
+	if e.AccountID != "" || e.BillingUnit != BillingUnitTokens || e.SessionID == "" ||
+		e.InputTokens+e.CachedTokens+e.CacheWriteTokens <= 0 {
 		return false
 	}
 	for _, src := range CompareChainSources {
@@ -113,9 +117,16 @@ func newCompareChainKey(e Event) compareChainKey {
 	return compareChainKey{user: e.UserID, session: e.SessionID, agent: e.AgentID, model: model}
 }
 
-// compareStart is when e started: it finished at CreatedAt after LatencyMS.
+// compareEnd is when e finished (CreatedAt), truncated to the millisecond as
+// the SQL store reads it (dialect.epochMillisExpr), so both stores order and
+// gap chains alike.
+func compareEnd(e Event) time.Time {
+	return e.CreatedAt.Truncate(time.Millisecond)
+}
+
+// compareStart is when e started: it finished at compareEnd after LatencyMS.
 func compareStart(e Event) time.Time {
-	return e.CreatedAt.Add(-time.Duration(e.LatencyMS) * time.Millisecond)
+	return compareEnd(e).Add(-time.Duration(e.LatencyMS) * time.Millisecond)
 }
 
 // compareRowTokens is e as CompareSplit reads it.

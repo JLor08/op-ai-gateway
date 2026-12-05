@@ -83,8 +83,9 @@ type Query struct {
 	// Stream is a tri-state boolean filter on the stream column: "true" = only
 	// streamed rows, "false" = only non-streamed, "" (or anything else) = no filter.
 	Stream string
-	// IDs, when non-empty, restricts CompareTokenSums to these event ids, on
-	// top of every other filter. The other reads ignore it.
+	// IDs restricts CompareTokenSums to these event ids, on top of every
+	// other filter. Like ProjectIDs: nil = no id filter; a non-nil EMPTY
+	// slice matches no row. The other reads ignore it.
 	IDs      []string
 	From, To time.Time // window on created_at; zero = open end
 	// TZOffsetMinutes is the viewer's offset from UTC in minutes (east

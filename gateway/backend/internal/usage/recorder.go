@@ -263,7 +263,7 @@ type Store interface {
 	// portal prices the buckets at read time.
 	VendorTokenSums(ctx context.Context, q Query, groupBy string) ([]VendorTokenBucket, error)
 	// CompareTokenSums sums the token-metered rows (billing_unit empty) of the
-	// filtered set, restricted to q.IDs when set, per (groupBy value,
+	// filtered set, restricted to q.IDs when non-nil, per (groupBy value,
 	// long-context flag), each row's prompt split by CompareSplit. A chained
 	// row's predecessor is looked up in its whole chain, so a predecessor
 	// outside the filter still counts. groupBy "" leaves Key empty;
@@ -760,7 +760,7 @@ func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) (
 }
 
 // CompareTokenSums mirrors the SQL store: the token-metered rows matching q
-// (and q.IDs when set) summed per (group value, long-context flag), each row
+// (and q.IDs when non-nil) summed per (group value, long-context flag), each row
 // split by CompareSplit with its predecessor in its whole chain.
 func (r *Recorder) CompareTokenSums(_ context.Context, q Query, groupBy string) ([]CompareBucket, error) {
 	if groupBy != "" && groupBy != CompareGroupByEvent {
@@ -769,7 +769,7 @@ func (r *Recorder) CompareTokenSums(_ context.Context, q Query, groupBy string) 
 		}
 	}
 	var ids map[string]bool
-	if len(q.IDs) > 0 {
+	if q.IDs != nil {
 		ids = make(map[string]bool, len(q.IDs))
 		for _, id := range q.IDs {
 			ids[id] = true
@@ -843,7 +843,7 @@ func comparePredecessors(events []Event) map[string]*ComparePrev {
 			p := chain[i-1]
 			prevs[chain[i].ID] = &ComparePrev{
 				Prompt:     int64(p.InputTokens + p.CachedTokens + p.CacheWriteTokens),
-				FinishedAt: p.CreatedAt,
+				FinishedAt: compareEnd(p),
 			}
 		}
 	}
