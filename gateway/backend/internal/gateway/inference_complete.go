@@ -41,6 +41,9 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, token auth.Tok
 	capturing := s.capturingEnabled(token)
 	target, err := s.resolveTranslateTarget(r, &token, req)
 	if err != nil {
+		if writeVendorCostRefusal(w, r, token, req.APIFlavor, err) {
+			return
+		}
 		slog.Warn("inference resolve failed", "path", r.URL.Path, "api_flavor", req.APIFlavor, "model", req.Model, "code", completionErrorCode(err), "status", completionHTTPStatus(err), "err", err)
 		body := writeCompletionErrorCaptured(w, err)
 		s.recordUsage(start, token, req, routing.Target{}, provider.Response{}, completionErrorCode(err), "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: completionHTTPStatus(err), ContentType: "application/json"}, id, buildCaptureInput(capturing, token.UserID, token.Secret, r, raw, w.Header(), body, completionHTTPStatus(err), req.APIFlavor), nil)
@@ -1219,6 +1222,9 @@ func completionErrorResponse(err error) apierror.Body {
 	if errors.Is(err, errTranscriptionLiveBusy) {
 		message = "a live transcription session is already active for this model; retry once it ends"
 	}
+	if vcl, ok := asVendorCostLimit(err); ok {
+		message = vendorCostLimitMessage(vcl.Kind)
+	}
 	return apierror.Response(code, message, "")
 }
 
@@ -1237,6 +1243,12 @@ func completionHTTPStatus(err error) int {
 	}
 	if errors.Is(err, routing.ErrAdmissionQueueTimeout) || errors.Is(err, routing.ErrAdmissionQueueFull) {
 		return http.StatusServiceUnavailable
+	}
+	// A vendor cost limit refusal (VendorCostLimitError): 429, like the principal
+	// limits. The inference paths answer it with writeVendorCostRefusal; this case
+	// keeps any other path that writes a resolve error generically consistent.
+	if _, ok := asVendorCostLimit(err); ok {
+		return http.StatusTooManyRequests
 	}
 	if errors.Is(err, routing.ErrServerOverrideModelUnavailable) {
 		return http.StatusNotFound
@@ -1372,6 +1384,9 @@ func completionErrorCode(err error) string {
 	}
 	if code, ok := clusterRouterRefusal(err); ok {
 		return code
+	}
+	if _, ok := asVendorCostLimit(err); ok {
+		return codeLimitVendorCostExceeded
 	}
 	switch {
 	case errors.Is(err, routing.ErrModelNotCapable):

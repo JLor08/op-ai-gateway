@@ -104,6 +104,13 @@ func limitRetryAfterSeconds(reset, now time.Time) int {
 // overage-status stay absent on purpose: with them the client composes its own line
 // and drops ours.
 func writeLimitBlocked(w http.ResponseWriter, r LimitReading, now time.Time, sendUsage bool) {
+	writeLimitBlockedAs(w, r, limitBlockedCode(r.Kind), limitBlockedMessage(r), now, sendUsage)
+}
+
+// writeLimitBlockedAs is writeLimitBlocked with the body's code and sentence given
+// by the caller; r supplies only the period and the reset. The vendor cost limit
+// refusal (writeVendorCostRefusal) uses it with its own code and per-kind sentence.
+func writeLimitBlockedAs(w http.ResponseWriter, r LimitReading, code, message string, now time.Time, sendUsage bool) {
 	reset := strconv.FormatInt(r.Reset.Unix(), 10)
 	h := w.Header()
 	h.Set("Retry-After", strconv.Itoa(limitRetryAfterSeconds(r.Reset, now)))
@@ -123,8 +130,8 @@ func writeLimitBlocked(w http.ResponseWriter, r LimitReading, now time.Time, sen
 		Type: "error",
 		Error: limitBlockedError{
 			Type:    "billing_error",
-			Code:    limitBlockedCode(r.Kind),
-			Message: limitBlockedMessage(r),
+			Code:    code,
+			Message: message,
 		},
 	})
 }

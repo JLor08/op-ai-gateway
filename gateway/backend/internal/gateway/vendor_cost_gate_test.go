@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/inference"
+	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/provider"
+	"op-ai-gateway/internal/routing"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeVendorLimits answers VendorLimitsFor from canned readings per account and
+// records which accounts were asked about; every other portal.API method is the
+// wrapped real one.
+type fakeVendorLimits struct {
+	portal.API
+	mu        sync.Mutex
+	byAccount map[string][]portal.VendorLimitReading
+	err       error
+	asked     []string
+}
+
+func (f *fakeVendorLimits) VendorLimitsFor(_ context.Context, _ auth.Token, accountID string) ([]portal.VendorLimitReading, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asked = append(f.asked, accountID)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.byAccount[accountID], nil
+}
+
+func (f *fakeVendorLimits) askedAccounts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.asked...)
+}
+
+// installVendorLimits replaces srv's portal with a fakeVendorLimits over it.
+func installVendorLimits(srv *Server, byAccount map[string][]portal.VendorLimitReading) *fakeVendorLimits {
+	f := &fakeVendorLimits{API: srv.Portal, byAccount: byAccount}
+	srv.Portal = f
+	return f
+}
+
+var vgReset = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// vendorReading is a reading of kind on account with status.
+func vendorReading(kind portal.VendorLimitKind, account string, status portal.VendorLimitStatus) portal.VendorLimitReading {
+	r := portal.VendorLimitReading{Kind: kind, AccountID: account, Spend: 5, Amount: 10, Currency: "EUR", Period: "month", Reset: vgReset, TolerancePct: 10, Status: status}
+	if kind == portal.VendorLimitBudget {
+		r.AccountID = ""
+	}
+	return r
+}
+
+// vgToken is the group bearer's principal (newVendorGroupTestServer).
+func vgToken() auth.Token {
+	return auth.Token{ID: "tok_va_group", UserID: vgOwner, Name: "Group Token", Active: true, Scopes: []string{"gateway:use"}, VendorAccess: auth.VendorAccess{All: true, IncludeGroups: true}}
+}
+
+// gateResolve resolves model as the group bearer and runs the vendor cost gate
+// on the result, as resolveTarget does.
+func gateResolve(t *testing.T, srv *Server, model string) (routing.Target, []portal.VendorLimitReading, error) {
+	t.Helper()
+	ctx := context.Background()
+	token := vgToken()
+	req := inference.Request{Model: model, APIFlavor: "openai_chat_completions"}
+	target, err := srv.Resolver.Resolve(ctx, token, req)
+	if err != nil {
+		t.Fatalf("Resolve(%s) = %v, want a target", model, err)
+	}
+	return srv.vendorCostGate(ctx, &token, req, target)
+}
+
+// newVendorGateServer is the vendor group test server with the mock provider.
+func newVendorGateServer(t *testing.T) (*Server, *routing.MemoryStore) {
+	t.Helper()
+	srv, routes, cipher := newVendorGroupTestServer(t, provider.NewMock())
+	seedVendorGroupAccount(t, routes, cipher, "acc_a", routing.VendorOpenAICompatible, "http://a.invalid", "a/", "sk-a")
+	seedVendorGroupAccount(t, routes, cipher, "acc_b", routing.VendorOpenAICompatible, "http://b.invalid", "b/", "sk-b")
+	seedVendorGroup(t, routes, vgGroupID, routing.VendorOpenAICompatible, "grp/", "acc_a", "acc_b")
+	return srv, routes
+}
+
+// seedSelfHostedModel stores a healthy self-hosted mapping serving model.
+func seedSelfHostedModel(t *testing.T, routes *routing.MemoryStore, model string) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := routes.CreateAIServer(ctx, routing.AIServer{ID: "srv_self", Name: "srv_self", Domain: "srv_self.test", Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("CreateAIServer: %v", err)
+	}
+	if err := routes.CreateApplication(ctx, routing.Application{ID: "app_self", ServerID: "srv_self", Type: routing.ProviderMock, Port: 8000, Scheme: "http", APIFlavors: []string{routing.APIFlavorOpenAI}, Priority: 10, Weight: 50, TimeoutMS: 30000, AffinityTTLSeconds: 1800, Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("CreateApplication: %v", err)
+	}
+	if err := routes.CreateMapping(ctx, routing.ModelMapping{ID: "map_self", ApplicationID: "app_self", GatewayModelName: model, AppModelName: "self-7b", Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+	if err := routes.UpsertTelemetry(ctx, routing.ServerTelemetry{ServerID: "srv_self", ReportedAt: now, LatencyMS: 100, ProviderHealth: "{}", Capabilities: "{}", RawSummary: "{}", UpdatedAt: now}); err != nil {
+		t.Fatalf("UpsertTelemetry: %v", err)
+	}
+}
+
+// wantVendorCostLimit asserts err is a VendorCostLimitError of kind.
+func wantVendorCostLimit(t *testing.T, err error, kind portal.VendorLimitKind) {
+	t.Helper()
+	var vcl *VendorCostLimitError
+	if !errors.As(err, &vcl) {
+		t.Fatalf("err = %v, want a *VendorCostLimitError", err)
+	}
+	if vcl.Kind != kind || vcl.Reading.Kind != kind {
+		t.Fatalf("refusal kind = %q (reading %q), want %q", vcl.Kind, vcl.Reading.Kind, kind)
+	}
+}
+
+func TestVendorGateSelfHostedNotChecked(t *testing.T) {
+	srv, _ := newVendorGateServer(t)
+	f := installVendorLimits(srv, nil)
+	token := vgToken()
+	self := routing.Target{RouteID: "map_self", ServerID: "srv_self"}
+	got, readings, err := srv.vendorCostGate(context.Background(), &token, inference.Request{Model: "m"}, self)
+	if err != nil || !reflect.DeepEqual(got, self) || readings != nil {
+		t.Fatalf("gate = %#v, %v, %v; want the self-hosted target unchanged, no readings", got, readings, err)
+	}
+	if asked := f.askedAccounts(); len(asked) != 0 {
+		t.Fatalf("VendorLimitsFor asked about %v, want no read for a self-hosted target", asked)
+	}
+}
+
+func TestVendorGateBudgetFallsBackToSelfHosted(t *testing.T) {
+	srv, routes := newVendorGateServer(t)
+	seedSelfHostedModel(t, routes, "a/"+vgUpstream)
+	installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_a": {vendorReading(portal.VendorLimitBudget, "", portal.VendorLimitBlocked)},
+	})
+	target, readings, err := gateResolve(t, srv, "a/"+vgUpstream)
+	if err != nil {
+		t.Fatalf("gate err = %v, want the self-hosted fallback", err)
+	}
+	if target.VendorAccountID != "" || target.RouteID != "map_self" {
+		t.Fatalf("target = %+v, want the self-hosted map_self", target)
+	}
+	if len(readings) != 0 {
+		t.Fatalf("readings = %+v, want none for a self-hosted target", readings)
+	}
+}
+
+func TestVendorGateBudgetNoSelfHosted429(t *testing.T) {
+	srv, _ := newVendorGateServer(t)
+	f := installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_a": {vendorReading(portal.VendorLimitBudget, "", portal.VendorLimitBlocked)},
+		"acc_b": {vendorReading(portal.VendorLimitBudget, "", portal.VendorLimitOK)},
+	})
+	_, _, err := gateResolve(t, srv, vgGroupModel)
+	wantVendorCostLimit(t, err, portal.VendorLimitBudget)
+	if asked := f.askedAccounts(); !reflect.DeepEqual(asked, []string{"acc_a"}) {
+		t.Fatalf("asked = %v, want [acc_a]: a budget block never tries another vendor account", asked)
+	}
+}
+
+func TestVendorGateBudgetWinsOverTotal(t *testing.T) {
+	srv, routes := newVendorGateServer(t)
+	seedSelfHostedModel(t, routes, vgGroupModel)
+	installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_a": {
+			vendorReading(portal.VendorLimitBudget, "", portal.VendorLimitBlocked),
+			vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitBlocked),
+		},
+		"acc_b": {vendorReading(portal.VendorLimitBudget, "", portal.VendorLimitBlocked)},
+	})
+	target, _, err := gateResolve(t, srv, vgGroupModel)
+	if err != nil || target.RouteID != "map_self" {
+		t.Fatalf("gate = %+v, %v; want the self-hosted fallback (budget wins over total)", target, err)
+	}
+}
+
+func TestVendorGateGroupSkipsBlockedMember(t *testing.T) {
+	srv, _ := newVendorGateServer(t)
+	bReadings := []portal.VendorLimitReading{vendorReading(portal.VendorLimitTotal, "acc_b", portal.VendorLimitOK)}
+	f := installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_a": {vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitBlocked)},
+		"acc_b": bReadings,
+	})
+	target, readings, err := gateResolve(t, srv, vgGroupModel)
+	if err != nil {
+		t.Fatalf("gate err = %v, want acc_b", err)
+	}
+	if target.VendorAccountID != "acc_b" || target.VendorGroupID != vgGroupID {
+		t.Fatalf("target = %s/%s, want acc_b of %s", target.VendorAccountID, target.VendorGroupID, vgGroupID)
+	}
+	if !reflect.DeepEqual(readings, bReadings) {
+		t.Fatalf("readings = %+v, want acc_b's %+v", readings, bReadings)
+	}
+	if asked := f.askedAccounts(); !reflect.DeepEqual(asked, []string{"acc_a", "acc_b"}) {
+		t.Fatalf("asked = %v, want [acc_a acc_b]", asked)
+	}
+}
+
+func TestVendorGateGroupAllBlocked429(t *testing.T) {
+	srv, _ := newVendorGateServer(t)
+	f := installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_a": {vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitBlocked)},
+		"acc_b": {vendorReading(portal.VendorLimitPerUser, "acc_b", portal.VendorLimitBlocked)},
+	})
+	_, _, err := gateResolve(t, srv, vgGroupModel)
+	wantVendorCostLimit(t, err, portal.VendorLimitPerUser)
+	// Each member is checked once: an excluded member never comes back through the
+	// group's earliest-free fallback (off with exclusions set), so neither is asked
+	// about twice.
+	if asked := f.askedAccounts(); !reflect.DeepEqual(asked, []string{"acc_a", "acc_b"}) {
+		t.Fatalf("asked = %v, want [acc_a acc_b]", asked)
+	}
+}
+
+func TestVendorGateGroupMemberCoolingDownNoEarliestFree(t *testing.T) {
+	srv, _ := newVendorGateServer(t)
+	// acc_b is out of its vendor limit (cooldown); acc_a is blocked by its cost
+	// limit. With acc_a excluded the group has no free member, and the
+	// earliest-free fallback is off, so the request is refused rather than sent
+	// to acc_a again.
+	srv.vendorCooldowns.Set("acc_b", vgUpstream, time.Now().Add(time.Hour), time.Now().Add(time.Hour))
+	f := installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_a": {vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitBlocked)},
+	})
+	_, _, err := gateResolve(t, srv, vgGroupModel)
+	wantVendorCostLimit(t, err, portal.VendorLimitTotal)
+	if asked := f.askedAccounts(); !reflect.DeepEqual(asked, []string{"acc_a"}) {
+		t.Fatalf("asked = %v, want [acc_a]", asked)
+	}
+}
+
+func TestVendorGateGroupNeverLeavesTheGroup(t *testing.T) {
+	srv, routes := newVendorGateServer(t)
+	// An own account outside the group under the group's prefix, and a
+	// self-hosted mapping of the same name: neither may take a request whose
+	// members are all blocked by their cost limits.
+	seedVendorGroupAccount(t, routes, srv.Cipher, "acc_c", routing.VendorOpenAICompatible, "http://c.invalid", "grp/", "sk-c")
+	seedSelfHostedModel(t, routes, vgGroupModel)
+	f := installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_a": {vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitBlocked)},
+		"acc_b": {vendorReading(portal.VendorLimitTotal, "acc_b", portal.VendorLimitBlocked)},
+	})
+	_, _, err := gateResolve(t, srv, vgGroupModel)
+	wantVendorCostLimit(t, err, portal.VendorLimitTotal)
+	if asked := f.askedAccounts(); !reflect.DeepEqual(asked, []string{"acc_a", "acc_b"}) {
+		t.Fatalf("asked = %v, want [acc_a acc_b]", asked)
+	}
+}
+
+func TestVendorGateSingleAccountNoFallback(t *testing.T) {
+	srv, routes, cipher := newVendorGroupTestServer(t, provider.NewMock())
+	// Two of the user's own api-key accounts serve the same name; the first (id
+	// order) is blocked by its per-user cap. No group: no fallback to the second.
+	seedVendorGroupAccount(t, routes, cipher, "acc_s1", routing.VendorOpenAICompatible, "http://s1.invalid", "s/", "sk-1")
+	seedVendorGroupAccount(t, routes, cipher, "acc_s2", routing.VendorOpenAICompatible, "http://s2.invalid", "s/", "sk-2")
+	f := installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_s1": {vendorReading(portal.VendorLimitPerUser, "acc_s1", portal.VendorLimitBlocked)},
+	})
+	_, _, err := gateResolve(t, srv, "s/"+vgUpstream)
+	wantVendorCostLimit(t, err, portal.VendorLimitPerUser)
+	if asked := f.askedAccounts(); !reflect.DeepEqual(asked, []string{"acc_s1"}) {
+		t.Fatalf("asked = %v, want [acc_s1]", asked)
+	}
+}
+
+func TestVendorGateWarningServes(t *testing.T) {
+	srv, _ := newVendorGateServer(t)
+	aReadings := []portal.VendorLimitReading{
+		vendorReading(portal.VendorLimitBudget, "", portal.VendorLimitOK),
+		vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitWarning),
+	}
+	installVendorLimits(srv, map[string][]portal.VendorLimitReading{"acc_a": aReadings})
+	target, readings, err := gateResolve(t, srv, vgGroupModel)
+	if err != nil || target.VendorAccountID != "acc_a" {
+		t.Fatalf("gate = %s, %v; want acc_a served", target.VendorAccountID, err)
+	}
+	if !reflect.DeepEqual(readings, aReadings) {
+		t.Fatalf("readings = %+v, want %+v", readings, aReadings)
+	}
+}
+
+func TestVendorGateFailedReadingAllows(t *testing.T) {
+	srv, _ := newVendorGateServer(t)
+	failed := vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitBlocked)
+	failed.Failed = true
+	installVendorLimits(srv, map[string][]portal.VendorLimitReading{"acc_a": {failed}})
+	target, _, err := gateResolve(t, srv, vgGroupModel)
+	if err != nil || target.VendorAccountID != "acc_a" {
+		t.Fatalf("gate = %s, %v; want acc_a served (a failed reading never blocks)", target.VendorAccountID, err)
+	}
+}
+
+func TestVendorGateLimitsErrorFailsOpen(t *testing.T) {
+	srv, _ := newVendorGateServer(t)
+	f := installVendorLimits(srv, nil)
+	f.err = errors.New("config read failed")
+	target, readings, err := gateResolve(t, srv, vgGroupModel)
+	if err != nil || target.VendorAccountID != "acc_a" || readings != nil {
+		t.Fatalf("gate = %s, %+v, %v; want acc_a served with no readings (fail open)", target.VendorAccountID, readings, err)
+	}
+}
+
+// --- HTTP level -------------------------------------------------------------
+
+// newVendorGateHTTPServer is a single compat account acc_a ("a/") at stub, its
+// per-user cap blocked.
+func newVendorGateHTTPServer(t *testing.T) (*Server, *chatVendorStub) {
+	t.Helper()
+	stub := newChatVendorStub(t, "a", 0, "")
+	srv, routes, cipher := newVendorGroupTestServer(t, provider.NewMultiplexer(map[string]provider.Client{
+		routing.ProviderVendorOpenAI: provider.NewOpenAICompatibleClient(&http.Client{}),
+	}, provider.NewMock()))
+	seedVendorGroupAccount(t, routes, cipher, "acc_a", routing.VendorOpenAICompatible, stub.srv.URL, "a/", "sk-a")
+	installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_a": {vendorReading(portal.VendorLimitPerUser, "acc_a", portal.VendorLimitBlocked)},
+	})
+	return srv, stub
+}
+
+// assertVendorRefusalNothingRecorded checks the refusal never reached the vendor
+// and left no usage row.
+func assertVendorRefusalNothingRecorded(t *testing.T, srv *Server, stub *chatVendorStub) {
+	t.Helper()
+	if n := stub.calls.Load(); n != 0 {
+		t.Fatalf("vendor calls = %d, want 0", n)
+	}
+	if events := srv.Usage.ByUser(vgOwner); len(events) != 0 {
+		t.Fatalf("usage rows = %d, want none for a refused request: %+v", len(events), events)
+	}
+}
+
+func TestVendorGateHTTPChatCompletions429(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		srv, stub := newVendorGateHTTPServer(t)
+		body := `{"model":"a/` + vgUpstream + `","messages":[{"role":"user","content":"hi"}]` + map[bool]string{true: `,"stream":true}`, false: `}`}[stream]
+		rec := vgPost(t, srv, "/v1/chat/completions", body)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("stream=%v: status = %d, want 429; body = %s", stream, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("X-Should-Retry"); got != "false" {
+			t.Fatalf("stream=%v: X-Should-Retry = %q, want false", stream, got)
+		}
+		var got struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode: %v; body = %s", err, rec.Body.String())
+		}
+		if got.Error.Code != "limit.vendor_cost_exceeded" || got.Error.Message != "your share of this vendor account is used up; ask the account owner to raise it" {
+			t.Fatalf("stream=%v: error = %+v", stream, got.Error)
+		}
+		assertVendorRefusalNothingRecorded(t, srv, stub)
+	}
+}
+
+func TestVendorGateHTTPMessagesBlockedShape(t *testing.T) {
+	srv, stub := newVendorGateHTTPServer(t)
+	rec := vgPost(t, srv, "/v1/messages", `{"model":"a/`+vgUpstream+`","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429; body = %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Should-Retry"); got != "false" {
+		t.Fatalf("X-Should-Retry = %q, want false", got)
+	}
+	var got limitBlockedBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v; body = %s", err, rec.Body.String())
+	}
+	want := limitBlockedBody{Type: "error", Error: limitBlockedError{
+		Type: "billing_error", Code: "limit.vendor_cost_exceeded",
+		Message: "your share of this vendor account is used up; ask the account owner to raise it",
+	}}
+	if got != want {
+		t.Fatalf("body = %+v, want %+v", got, want)
+	}
+	assertVendorRefusalNothingRecorded(t, srv, stub)
+}
+
+func TestVendorGateHTTPResponsesCodexShape(t *testing.T) {
+	srv, stub := newVendorGateHTTPServer(t)
+	rec := vgPost(t, srv, "/v1/responses", `{"model":"a/`+vgUpstream+`","input":"hi"}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429; body = %s", rec.Code, rec.Body.String())
+	}
+	var got codexLimitBlockedBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v; body = %s", err, rec.Body.String())
+	}
+	if got.Error.Type != "usage_limit_reached" || got.Error.Code != "limit.vendor_cost_exceeded" ||
+		got.Error.Message != "your share of this vendor account is used up; ask the account owner to raise it" ||
+		got.Error.ResetsAt != vgReset.Unix() {
+		t.Fatalf("body = %+v", got.Error)
+	}
+	if promo := rec.Header().Get("X-Codex-Promo-Message"); promo != "OP AI Gateway: your share of this vendor account is used up; ask the account owner to raise it" {
+		t.Fatalf("promo = %q", promo)
+	}
+	assertVendorRefusalNothingRecorded(t, srv, stub)
+}
+
+func TestVendorCostLimitMessages(t *testing.T) {
+	for kind, want := range map[portal.VendorLimitKind]string{
+		portal.VendorLimitBudget:  "vendor cost budget exceeded; ask your gateway administrator to raise it",
+		portal.VendorLimitPerUser: "your share of this vendor account is used up; ask the account owner to raise it",
+		portal.VendorLimitTotal:   "this vendor account's cost limit is reached; ask the account owner to raise it",
+	} {
+		err := &VendorCostLimitError{Kind: kind}
+		if got := completionErrorResponse(err).Error.Message; got != want {
+			t.Errorf("%s: message = %q, want %q", kind, got, want)
+		}
+		if completionHTTPStatus(err) != http.StatusTooManyRequests || completionErrorCode(err) != "limit.vendor_cost_exceeded" {
+			t.Errorf("%s: status/code = %d/%s", kind, completionHTTPStatus(err), completionErrorCode(err))
+		}
+	}
+}

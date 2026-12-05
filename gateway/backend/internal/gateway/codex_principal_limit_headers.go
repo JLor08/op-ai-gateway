@@ -155,18 +155,32 @@ func (s *Server) attachTranslatedCodexUsageLimits(r *http.Request, token auth.To
 // send_usage_limits opt-in, #420) is set, and its credits flags only without
 // offerModelSwitch (codex_model_switch_prompt).
 func writeCodexLimitBlocked(w http.ResponseWriter, r LimitReading, now time.Time, sendUsage, offerModelSwitch bool) {
+	writeCodexLimitBlockedAs(w, r, codexBlock{code: limitBlockedCode(r.Kind), promo: codexPromoMessage(r.Kind), message: limitBlockedMessage(r)}, now, sendUsage, offerModelSwitch)
+}
+
+// codexBlock is the text of a Codex block: the body's code and message, and the
+// promo sentence the CLI prints (ASCII only).
+type codexBlock struct {
+	code, promo, message string
+}
+
+// writeCodexLimitBlockedAs is writeCodexLimitBlocked with the code and both
+// sentences given by the caller; r supplies only the period and the reset. The
+// vendor cost limit refusal (writeVendorCostRefusal) uses it with its own code and
+// per-kind sentence.
+func writeCodexLimitBlockedAs(w http.ResponseWriter, r LimitReading, b codexBlock, now time.Time, sendUsage, offerModelSwitch bool) {
 	h := w.Header()
 	h.Set("Retry-After", strconv.Itoa(limitRetryAfterSeconds(r.Reset, now)))
 	h.Set("X-Should-Retry", "false")
-	h.Set("X-Codex-Promo-Message", codexPromoMessage(r.Kind))
+	h.Set("X-Codex-Promo-Message", b.promo)
 	if sendUsage {
 		writeCodexPrimaryWindow(h, r, 100, offerModelSwitch)
 	}
 	writeJSON(w, http.StatusTooManyRequests, codexLimitBlockedBody{
 		Error: codexLimitBlockedError{
 			Type:     "usage_limit_reached",
-			Code:     limitBlockedCode(r.Kind),
-			Message:  limitBlockedMessage(r),
+			Code:     b.code,
+			Message:  b.message,
 			ResetsAt: r.Reset.Unix(),
 		},
 	})

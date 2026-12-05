@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package gateway
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/inference"
+	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
+	"slices"
+	"time"
+)
+
+// Vendor cost limits are enforced once routing knows the serving vendor account
+// (design spec 2026-12-05 §4.3). resolveTarget runs vendorCostGate on every
+// target it resolves, so every inference path that can be served by a vendor
+// account is covered by the one seam. A self-hosted target is never checked.
+//
+// The gate reads the limits that apply to the principal on the target's account
+// (portal.API.VendorLimitsFor: the principal's vendor budget, the account's
+// per-user cap, the account's total cap; cached there) and acts on the first
+// blocked one in the order budget, per_user, total:
+//
+//   - budget: the principal's vendor cost is capped, not its use. The request is
+//     resolved again with every vendor account skipped
+//     (inference.Request.SkipVendorAccounts); a self-hosted target of the same
+//     model serves it. Otherwise it is refused.
+//   - per_user or total on a group member: the request is resolved again with the
+//     member excluded (withExcludedVendorAccount), and only another member of the
+//     SAME group that is not excluded is accepted, as in the 429 failover
+//     (vendorGroupFailover); that member is checked in turn. Each round excludes
+//     one more distinct account, so the loop ends within the group's size. When no
+//     member is left the request is refused. It never falls through to another
+//     account or to a self-hosted model.
+//   - per_user or total on a single account: refused, no fallback.
+//
+// A reading whose spend could not be read (Failed) never blocks, and an error
+// from VendorLimitsFor (a limit configuration that could not be read) lets the
+// request through without readings: the check fails open.
+
+// codeLimitVendorCostExceeded is API surface: clients branch on it.
+const codeLimitVendorCostExceeded = "limit.vendor_cost_exceeded"
+
+// VendorCostLimitError is the refusal of a request whose vendor cost limit is
+// used up past its tolerance and which has no allowed target left. Kind is the
+// blocking limit's kind and Reading its reading (period and reset).
+type VendorCostLimitError struct {
+	Kind    portal.VendorLimitKind
+	Reading portal.VendorLimitReading
+}
+
+func (e *VendorCostLimitError) Error() string {
+	return codeLimitVendorCostExceeded + ": " + vendorCostLimitMessage(e.Kind)
+}
+
+// vendorCostLimitMessage is the refusal sentence of a block of kind. It names
+// the limit and whom to ask, never an amount: another user's spend must not
+// leak through it.
+func vendorCostLimitMessage(kind portal.VendorLimitKind) string {
+	switch kind {
+	case portal.VendorLimitPerUser:
+		return "your share of this vendor account is used up; ask the account owner to raise it"
+	case portal.VendorLimitTotal:
+		return "this vendor account's cost limit is reached; ask the account owner to raise it"
+	default:
+		return "vendor cost budget exceeded; ask your gateway administrator to raise it"
+	}
+}
+
+// vendorLimitRank orders the kinds for the choice of the blocking reading.
+var vendorLimitRank = map[portal.VendorLimitKind]int{
+	portal.VendorLimitBudget:  0,
+	portal.VendorLimitPerUser: 1,
+	portal.VendorLimitTotal:   2,
+}
+
+// blockingVendorReading returns the blocked reading that decides the request:
+// among the blocked readings that did not fail, the first in the order budget,
+// per_user, total. ok is false when none blocks.
+func blockingVendorReading(readings []portal.VendorLimitReading) (portal.VendorLimitReading, bool) {
+	var best portal.VendorLimitReading
+	found := false
+	for _, r := range readings {
+		if r.Failed || r.Status != portal.VendorLimitBlocked {
+			continue
+		}
+		if !found || vendorLimitRank[r.Kind] < vendorLimitRank[best.Kind] {
+			best, found = r, true
+		}
+	}
+	return best, found
+}
+
+// vendorCostGate checks target, as resolved for req, against the vendor cost
+// limits of token's principal (see the comment at the top of this file). It
+// returns the target that serves the request -- target itself, another member of
+// its group, or a self-hosted target -- with the readings of that target's
+// account (nil for a self-hosted one), or a *VendorCostLimitError. token is
+// passed to VendorLimitsFor as it is; that derives user or service from it.
+func (s *Server) vendorCostGate(ctx context.Context, token *auth.Token, req inference.Request, target routing.Target) (routing.Target, []portal.VendorLimitReading, error) {
+	if target.VendorAccountID == "" || s.Portal == nil {
+		return target, nil, nil
+	}
+	next := req
+	for {
+		readings, err := s.Portal.VendorLimitsFor(ctx, *token, target.VendorAccountID)
+		if err != nil {
+			slog.Warn("vendor cost limits could not be read; allowing the request", "account", target.VendorAccountID, "model", req.Model, "err", err)
+			return target, nil, nil
+		}
+		blocked, ok := blockingVendorReading(readings)
+		if !ok {
+			return target, readings, nil
+		}
+		refusal := &VendorCostLimitError{Kind: blocked.Kind, Reading: blocked}
+		if blocked.Kind == portal.VendorLimitBudget {
+			return s.vendorBudgetFallback(ctx, token, req, target, refusal)
+		}
+		if target.VendorGroupID == "" {
+			slog.Info("vendor cost limit reached; refusing the request", "kind", blocked.Kind, "account", target.VendorAccountID, "model", req.Model)
+			return routing.Target{}, nil, refusal
+		}
+		next = withExcludedVendorAccount(next, target.VendorAccountID)
+		member, err := s.Resolver.Resolve(ctx, *token, next)
+		if err != nil || member.VendorGroupID != target.VendorGroupID || slices.Contains(next.ExcludeVendorAccountIDs, member.VendorAccountID) {
+			slog.Info("vendor cost limit reached and no other group member can take the request; refusing it", "kind", blocked.Kind, "group", target.VendorGroupID, "account", target.VendorAccountID, "model", req.Model, "err", err)
+			return routing.Target{}, nil, refusal
+		}
+		slog.Debug("vendor cost limit reached; moving to the next group member", "kind", blocked.Kind, "group", target.VendorGroupID, "lost", target.VendorAccountID, "account", member.VendorAccountID, "model", req.Model)
+		target = member
+	}
+}
+
+// vendorBudgetFallback serves a request whose principal's vendor budget is used
+// up on a self-hosted target of the same model, resolved with every vendor
+// account skipped; without one it returns refusal.
+func (s *Server) vendorBudgetFallback(ctx context.Context, token *auth.Token, req inference.Request, blocked routing.Target, refusal *VendorCostLimitError) (routing.Target, []portal.VendorLimitReading, error) {
+	selfHosted := req
+	selfHosted.SkipVendorAccounts = true
+	target, err := s.Resolver.Resolve(ctx, *token, selfHosted)
+	if err != nil || target.VendorAccountID != "" {
+		slog.Info("vendor cost budget reached and no self-hosted route serves the model; refusing the request", "account", blocked.VendorAccountID, "model", req.Model, "err", err)
+		return routing.Target{}, nil, refusal
+	}
+	slog.Debug("vendor cost budget reached; serving the model self-hosted", "account", blocked.VendorAccountID, "model", req.Model, "route_id", target.RouteID)
+	return target, nil, nil
+}
+
+// asVendorCostLimit returns the VendorCostLimitError err carries.
+func asVendorCostLimit(err error) (*VendorCostLimitError, bool) {
+	var vcl *VendorCostLimitError
+	ok := errors.As(err, &vcl)
+	return vcl, ok
+}
+
+// writeVendorCostRefusal answers err when it is a vendor cost limit refusal and
+// reports whether it did; the caller then returns without recording a usage row,
+// as for an admission denial. The Anthropic Messages flavor gets the billing_error
+// block (writeLimitBlockedAs) and the OpenAI Responses flavor the Codex
+// usage_limit_reached block (writeCodexLimitBlockedAs), each with the per-kind
+// sentence; every other flavor the JSON error. All are 429 with X-Should-Retry
+// false: the limit holds until its period resets.
+func writeVendorCostRefusal(w http.ResponseWriter, r *http.Request, token auth.Token, apiFlavor string, err error) bool {
+	vcl, ok := asVendorCostLimit(err)
+	if !ok {
+		return false
+	}
+	slog.Info("inference request refused: vendor cost limit", "path", r.URL.Path, "api_flavor", apiFlavor, "kind", vcl.Kind, "account", vcl.Reading.AccountID)
+	reading := LimitReading{Period: vcl.Reading.Period, Reset: vcl.Reading.Reset}
+	message := vendorCostLimitMessage(vcl.Kind)
+	now := time.Now()
+	switch apiFlavor {
+	case inference.APIFlavorAnthropicMessages:
+		writeLimitBlockedAs(w, reading, codeLimitVendorCostExceeded, message, now, token.SendUsageLimits)
+	case inference.APIFlavorOpenAIResponses:
+		writeCodexLimitBlockedAs(w, reading, codexBlock{code: codeLimitVendorCostExceeded, promo: "OP AI Gateway: " + message, message: message}, now, token.SendUsageLimits, token.CodexModelSwitchPrompt)
+	default:
+		w.Header().Set("X-Should-Retry", "false")
+		writeJSON(w, http.StatusTooManyRequests, apierror.Response(codeLimitVendorCostExceeded, message, ""))
+	}
+	return true
+}

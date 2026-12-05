@@ -52,10 +52,21 @@ import (
 //
 // A write error is logged and swallowed: the marker is a convenience, never a
 // reason to fail a request that already has a live target.
+//
+// A target served through a vendor account passes the vendor cost gate
+// (vendorCostGate) here, before the marker, so every path that resolves through
+// this seam is subject to the vendor cost limits.
 func (s *Server) resolveTarget(ctx context.Context, token *auth.Token, req inference.Request) (routing.Target, error) {
 	target, err := s.Resolver.Resolve(ctx, *token, req)
 	if err != nil {
 		return target, err
+	}
+	// The vendor cost limits (vendor_cost_gate.go) may move the request to
+	// another group member or a self-hosted target, or refuse it; a refusal is a
+	// failed resolve, so it records no marker either.
+	target, _, err = s.vendorCostGate(ctx, token, req, target)
+	if err != nil {
+		return routing.Target{}, err
 	}
 	if token.ID != "" && req.Model != "" && req.Model != token.LastUsedModel && s.LastUsedModelWriter != nil {
 		if wErr := s.LastUsedModelWriter(ctx, token.ID, req.Model); wErr != nil {

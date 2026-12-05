@@ -880,6 +880,12 @@ func (r *Resolver) Resolve(ctx context.Context, token auth.Token, req inference.
 	//     the standard path has NO route (every ErrNoModelRoute exit — locked
 	//     group, affinity, and fresh selection — funnels through the one check
 	//     below, because resolveStandard returns ErrNoModelRoute at each of them).
+	// A request with SkipVendorAccounts (the gateway's re-resolve after the
+	// principal's vendor cost budget is used up) considers no vendor account at
+	// all, in either mode: only the self-hosted/shared path below.
+	if req.SkipVendorAccounts {
+		return r.resolveStandard(ctx, token, req, apiFlavor, now)
+	}
 	mode := r.vendorMode()
 	if mode == vendorRoutingModeVendorFirst {
 		if target, ok, err := r.resolveVendorAccount(ctx, token, req, apiFlavor); err != nil {

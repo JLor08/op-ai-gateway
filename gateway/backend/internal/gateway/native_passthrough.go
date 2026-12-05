@@ -415,6 +415,12 @@ func (s *Server) tryProxyNative(w http.ResponseWriter, r *http.Request, token *a
 	// deduped this way — the resolve itself still runs twice, as documented above.
 	target, err := s.resolveTarget(r.Context(), token, req)
 	if err != nil {
+		// A vendor cost limit refusal is terminal too: the translate path would
+		// resolve and refuse again. It is answered here, in the request's flavor,
+		// and records no usage row.
+		if writeVendorCostRefusal(w, r, *token, apiFlavor, err) {
+			return true
+		}
 		// An admission-queue rejection (CP4: timeout or full) is TERMINAL for the request —
 		// surface the 503 here rather than returning false, otherwise the translate path
 		// would re-resolve and WAIT on the queue a second time (up to 2x the timeout). We
@@ -598,9 +604,13 @@ func (s *Server) failoverPassthrough(w http.ResponseWriter, r *http.Request, pr 
 // failPassthrough answers a /v1/responses or /v1/messages request that ends before any
 // relay -- an admission refusal, or a re-selection off a gone instance that found
 // nothing it can relay to -- with the gateway's error for err, and records its usage row
-// against target (routing.Target{} when routing resolved none).
+// against target (routing.Target{} when routing resolved none). A vendor cost limit
+// refusal is answered in the request's flavor and records no row.
 func (s *Server) failPassthrough(w http.ResponseWriter, r *http.Request, pr passthroughRequest, start time.Time, target routing.Target, err error) {
 	token, req, raw, apiFlavor := *pr.token, pr.pf.Req, pr.raw, pr.apiFlavor
+	if writeVendorCostRefusal(w, r, token, apiFlavor, err) {
+		return
+	}
 	id := nextRequestID()
 	capturing := s.capturingEnabled(token)
 	body := writeCompletionErrorCaptured(w, err)
