@@ -121,17 +121,6 @@ func priceAt(prices []routing.VendorAccountPrice, at time.Time) (routing.VendorA
 	return best, found
 }
 
-// resolveWindowCost prices the window (or credit period) a request of acc at
-// at with the given window reading belongs to, by the account's plan.
-func (s *Service) resolveWindowCost(ctx context.Context, acc routing.VendorAccount, resetAt *time.Time, minutes int, at time.Time) windowCost {
-	vp := s.newVendorPricer(ctx)
-	plan := vp.plan(vendorAccountInfo{acc: acc, found: true})
-	if plan == nil {
-		return windowCost{Method: vendorCostNone}
-	}
-	return vp.share(plan, vp.slotFor(plan, at, resetAt, minutes))
-}
-
 // keyedTTLCache holds one TTL entry per key on ttlcache.Cache.
 type keyedTTLCache[T any] struct {
 	mu      sync.Mutex

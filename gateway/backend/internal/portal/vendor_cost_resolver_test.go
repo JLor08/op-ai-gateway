@@ -85,6 +85,18 @@ func subAccount(t *testing.T, svc *Service) routing.VendorAccount {
 	return acc
 }
 
+// windowCostFor prices the window (or credit period) a request of acc at at
+// with the given window reading belongs to, through the pricer's own plan,
+// slot and share path (what attachVendorCost uses per row).
+func windowCostFor(svc *Service, acc routing.VendorAccount, resetAt *time.Time, minutes int, at time.Time) windowCost {
+	vp := svc.newVendorPricer(context.Background())
+	plan := vp.plan(vendorAccountInfo{acc: acc, found: true})
+	if plan == nil {
+		return windowCost{Method: vendorCostNone}
+	}
+	return vp.share(plan, vp.slotFor(plan, at, resetAt, minutes))
+}
+
 // usageRowsByID runs the Activity list as u1 and indexes its rows.
 func usageRowsByID(t *testing.T, svc *Service) map[string]usage.Row {
 	t.Helper()
@@ -148,7 +160,7 @@ func TestResolveLearned(t *testing.T) {
 	events = append(events, subRow("t", at(2, 10, 30), 0.80, -1, &resW1, weekMinutes))
 	svc := subscriptionService(t, 1.10, []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil)}, events...)
 
-	wc := svc.resolveWindowCost(context.Background(), subAccount(t, svc), &resW1, weekMinutes, at(2, 10, 30))
+	wc := windowCostFor(svc, subAccount(t, svc), &resW1, weekMinutes, at(2, 10, 30))
 	if wc.Method != vendorCostLearned || !near(wc.Factor, 2) || !near(wc.WindowPrice, wantWindowPrice(100, weekMinutes)) ||
 		wc.Currency != "EUR" || !wc.Calibration.Established || !near(wc.Calibration.SumUSD, 6) {
 		t.Fatalf("window cost = %+v", wc)
@@ -244,10 +256,10 @@ func TestResolvePriceHistory(t *testing.T) {
 		subRow("new", at(5, 12, 0), 0.80, -1, &resLate, weekMinutes))
 	acc := subAccount(t, svc)
 
-	if wc := svc.resolveWindowCost(context.Background(), acc, &resW1, weekMinutes, at(4, 12, 0)); wc.Method != vendorCostManual || !near(wc.WindowPrice, wantWindowPrice(100, weekMinutes)) {
+	if wc := windowCostFor(svc, acc, &resW1, weekMinutes, at(4, 12, 0)); wc.Method != vendorCostManual || !near(wc.WindowPrice, wantWindowPrice(100, weekMinutes)) {
 		t.Fatalf("window started Dec 1 = %+v, want the old price", wc)
 	}
-	if wc := svc.resolveWindowCost(context.Background(), acc, &resLate, weekMinutes, at(5, 12, 0)); !near(wc.WindowPrice, wantWindowPrice(200, weekMinutes)) {
+	if wc := windowCostFor(svc, acc, &resLate, weekMinutes, at(5, 12, 0)); !near(wc.WindowPrice, wantWindowPrice(200, weekMinutes)) {
 		t.Fatalf("window started Dec 4 = %+v, want the new price", wc)
 	}
 	rows := usageRowsByID(t, svc)
@@ -268,7 +280,7 @@ func TestResolveCacheInvalidatedByOverride(t *testing.T) {
 	svc := subscriptionService(t, 1.10, []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil)},
 		learnedWindow("a", at(2, 10, 0), resW1, weekMinutes, 2)...)
 	acc := subAccount(t, svc)
-	if wc := svc.resolveWindowCost(context.Background(), acc, &resW1, weekMinutes, at(2, 10, 30)); !near(wc.Factor, 2) {
+	if wc := windowCostFor(svc, acc, &resW1, weekMinutes, at(2, 10, 30)); !near(wc.Factor, 2) {
 		t.Fatalf("factor before = %+v, want 2", wc)
 	}
 	// Doubling x-model's output price doubles every row's USD: the factor halves
@@ -277,7 +289,7 @@ func TestResolveCacheInvalidatedByOverride(t *testing.T) {
 	if _, err := svc.UpdateSystemSettings(context.Background(), systemToken(), req); err != nil {
 		t.Fatal(err)
 	}
-	if wc := svc.resolveWindowCost(context.Background(), acc, &resW1, weekMinutes, at(2, 10, 30)); !near(wc.Factor, 1) {
+	if wc := windowCostFor(svc, acc, &resW1, weekMinutes, at(2, 10, 30)); !near(wc.Factor, 1) {
 		t.Fatalf("factor after the override = %+v, want 1", wc)
 	}
 }

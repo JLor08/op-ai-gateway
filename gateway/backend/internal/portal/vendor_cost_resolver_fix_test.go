@@ -238,7 +238,7 @@ func TestResolveCalibrationCachedByWindowState(t *testing.T) {
 			svc.clock = func() time.Time { return now }
 			acc := subAccount(t, svc)
 			factor := func() float64 {
-				return svc.resolveWindowCost(context.Background(), acc, &resW1, weekMinutes, at(2, 10, 30)).Factor
+				return windowCostFor(svc, acc, &resW1, weekMinutes, at(2, 10, 30)).Factor
 			}
 			if f := factor(); !near(f, 2) {
 				t.Fatalf("factor = %v, want 2", f)
@@ -269,7 +269,7 @@ func TestResolveCalibrationKeyedByModelPrefix(t *testing.T) {
 		t.Fatal("test model not priced with the prefix")
 	}
 	acc := subAccount(t, svc)
-	if wc := svc.resolveWindowCost(context.Background(), acc, &resW1, weekMinutes, at(2, 10, 30)); wc.Calibration.Established {
+	if wc := windowCostFor(svc, acc, &resW1, weekMinutes, at(2, 10, 30)); wc.Calibration.Established {
 		t.Fatalf("unpriced rows established a factor: %+v", wc)
 	}
 	acc.ModelPrefix = "acme"
@@ -277,7 +277,7 @@ func TestResolveCalibrationKeyedByModelPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	acc = subAccount(t, svc)
-	if wc := svc.resolveWindowCost(context.Background(), acc, &resW1, weekMinutes, at(2, 10, 30)); !wc.Calibration.Established {
+	if wc := windowCostFor(svc, acc, &resW1, weekMinutes, at(2, 10, 30)); !wc.Calibration.Established {
 		t.Fatalf("after the prefix change = %+v, want an established factor", wc)
 	}
 }

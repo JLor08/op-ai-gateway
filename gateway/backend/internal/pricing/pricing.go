@@ -83,13 +83,12 @@ type Table struct {
 }
 
 type snapshotEntry struct {
-	Input         float64 `json:"input_cost_per_token"`
-	Output        float64 `json:"output_cost_per_token"`
-	CacheRead     float64 `json:"cache_read_input_token_cost"`
-	CacheWrite    float64 `json:"cache_creation_input_token_cost"`
-	InputAbove    float64 `json:"input_cost_per_token_above_200k_tokens"`
-	OutputAbove   float64 `json:"output_cost_per_token_above_200k_tokens"`
-	LiteLLMVendor string  `json:"litellm_provider"`
+	Input       float64 `json:"input_cost_per_token"`
+	Output      float64 `json:"output_cost_per_token"`
+	CacheRead   float64 `json:"cache_read_input_token_cost"`
+	CacheWrite  float64 `json:"cache_creation_input_token_cost"`
+	InputAbove  float64 `json:"input_cost_per_token_above_200k_tokens"`
+	OutputAbove float64 `json:"output_cost_per_token_above_200k_tokens"`
 }
 
 type snapshotFile struct {
