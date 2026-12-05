@@ -2122,7 +2122,10 @@ empty `billing_unit`) are priced, at the effective provider model.
   account, gets the API-equivalent only, method `none`.
 - A subscription row also carries `vendor_cost_factor` (the factor it was priced with) and,
   for a learned factor, `vendor_cost_evidence_usd` (the API-equivalent spend that factor
-  was learned from), for the tooltip.
+  was learned from), for the tooltip. That spend is the whole account's, so it is set only
+  when the viewer may operate the account (the owner, or a co-manager at `shared` or `full`)
+  or is a system admin; a user who only uses a shared account keeps the method and the
+  factor without it (`vendorEvidenceVisible`).
 - A model without a price carries no figure and counts toward `vendor_unpriced_requests`.
 - `GET /api/portal/usage/stats` totals `total_api_equiv_usd`, `total_vendor_cost_eur`,
   `total_vendor_cost_usd` and `vendor_unpriced_requests`; `usage/groups` buckets carry

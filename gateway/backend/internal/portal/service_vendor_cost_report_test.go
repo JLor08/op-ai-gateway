@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
@@ -474,6 +475,64 @@ func TestAttachVendorCostEvidence(t *testing.T) {
 	if r.VendorCostMethod != string(vendorCostFallbackLearn) || r.VendorCostFactor == nil || !near(*r.VendorCostFactor, 1) ||
 		r.VendorCostEvidenceUSD == nil || !near(*r.VendorCostEvidenceUSD, 6) {
 		t.Errorf("fallback row = %+v, want fallback_learned with W1's factor 1 and evidence $6", r)
+	}
+}
+
+// TestAttachVendorCostEvidenceOnlyForOperators: the learned-from spend is the
+// account's whole spend, so a row carries it only for a viewer who may
+// operate the account (its owner) or a system admin; another user of the
+// account keeps the method and the factor without it.
+func TestAttachVendorCostEvidenceOnlyForOperators(t *testing.T) {
+	other := subRow("other", at(2, 10, 30), 1, -1, &resW1, weekMinutes)
+	other.UserID = "u2"
+	events := append(learnedWindow("a", at(2, 10, 0), resW1, weekMinutes, 1), other)
+	svc := subscriptionService(t, 1.10, []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil)}, events...)
+
+	if r := usageRowsByID(t, svc)["a6"]; r.VendorCostEvidenceUSD == nil || !near(*r.VendorCostEvidenceUSD, 6) {
+		t.Errorf("owner row = %+v, want evidence $6", r)
+	}
+
+	page, err := svc.Usage(token("u2"), usage.Query{Limit: 100})
+	if err != nil || len(page.Data) != 1 {
+		t.Fatalf("u2 page = %+v, %v", page.Data, err)
+	}
+	r := page.Data[0]
+	if r.VendorCostMethod != string(vendorCostLearned) || r.VendorCostFactor == nil || !near(*r.VendorCostFactor, 1) {
+		t.Errorf("non-operator row = %+v, want method learned with factor 1", r)
+	}
+	if r.VendorCostEvidenceUSD != nil {
+		t.Errorf("non-operator row carries the account's spend %v", *r.VendorCostEvidenceUSD)
+	}
+
+	page, err = svc.Usage(systemToken(), usage.Query{Limit: 100, ScopeAll: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range page.Data {
+		if r.ID == "other" && (r.VendorCostEvidenceUSD == nil || !near(*r.VendorCostEvidenceUSD, 6)) {
+			t.Errorf("system admin row = %+v, want evidence $6", r)
+		}
+	}
+}
+
+// TestVendorEvidenceGateFollowsOperateRights: on a shared account the owner
+// and a co-manager may see the evidence, a member who only uses the account
+// may not, nor a stranger; a system admin always may.
+func TestVendorEvidenceGateFollowsOperateRights(t *testing.T) {
+	e := newCostEnv(t)
+	for name, c := range map[string]struct {
+		principal auth.Token
+		want      bool
+	}{
+		"owner":        {token(vendorAuthzOwnerID), true},
+		"co-manager":   {token("usr_cm", "admin"), true},
+		"member":       {e.member, false},
+		"stranger":     {token("usr_stranger"), false},
+		"system admin": {systemToken(), true},
+	} {
+		if got := e.svc.vendorEvidenceVisible(e.ctx, c.principal, e.acc); got != c.want {
+			t.Errorf("%s: vendorEvidenceVisible = %v, want %v", name, got, c.want)
+		}
 	}
 }
 

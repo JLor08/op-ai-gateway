@@ -45,7 +45,7 @@ func near(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 func TestAttachVendorCostAPIKey(t *testing.T) {
 	svc := vendorCostService(t, routing.VendorAuthAPIKey, 1.10)
 	rows := []usage.Row{vendorCostRow("acc_1", "x-model")}
-	svc.attachVendorCost(context.Background(), rows)
+	svc.attachVendorCost(context.Background(), vendorStatsPrincipal, rows)
 	r := rows[0]
 	if r.APIEquivUSD == nil || !near(*r.APIEquivUSD, 0.010) {
 		t.Fatalf("APIEquivUSD = %v, want 0.010", r.APIEquivUSD)
@@ -61,7 +61,7 @@ func TestAttachVendorCostAPIKey(t *testing.T) {
 func TestAttachVendorCostNoFactor(t *testing.T) {
 	svc := vendorCostService(t, routing.VendorAuthAPIKey, 0)
 	rows := []usage.Row{vendorCostRow("acc_1", "x-model")}
-	svc.attachVendorCost(context.Background(), rows)
+	svc.attachVendorCost(context.Background(), vendorStatsPrincipal, rows)
 	r := rows[0]
 	if r.VendorCost == nil || !near(*r.VendorCost, 0.010) || r.VendorCostUnit != "USD" || r.VendorCostMethod != "api_price" {
 		t.Fatalf("cost = %v %q %q", r.VendorCost, r.VendorCostUnit, r.VendorCostMethod)
@@ -71,7 +71,7 @@ func TestAttachVendorCostNoFactor(t *testing.T) {
 func TestAttachVendorCostUnknownModel(t *testing.T) {
 	svc := vendorCostService(t, routing.VendorAuthAPIKey, 1.10)
 	rows := []usage.Row{vendorCostRow("acc_1", "no-such-model-xyz")}
-	svc.attachVendorCost(context.Background(), rows)
+	svc.attachVendorCost(context.Background(), vendorStatsPrincipal, rows)
 	r := rows[0]
 	if r.APIEquivUSD != nil || r.VendorCost != nil || r.VendorCostMethod != "none" {
 		t.Fatalf("got %v %v %q", r.APIEquivUSD, r.VendorCost, r.VendorCostMethod)
@@ -87,7 +87,7 @@ func TestAttachVendorCostSubscriptionShare(t *testing.T) {
 	row.CreatedAt = time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 
 	rows := []usage.Row{row}
-	svc.attachVendorCost(context.Background(), rows)
+	svc.attachVendorCost(context.Background(), vendorStatsPrincipal, rows)
 	r := rows[0]
 	if r.APIEquivUSD == nil || !near(*r.APIEquivUSD, 0.010) || r.VendorCost != nil || r.VendorCostMethod != "none" {
 		t.Fatalf("without price: got %v %v %q", r.APIEquivUSD, r.VendorCost, r.VendorCostMethod)
@@ -100,7 +100,7 @@ func TestAttachVendorCostSubscriptionShare(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows = []usage.Row{row}
-	svc.attachVendorCost(context.Background(), rows)
+	svc.attachVendorCost(context.Background(), vendorStatsPrincipal, rows)
 	r = rows[0]
 	want := 0.010 * 1.5 / 100 * (100 * 7 / 30.4375)
 	if r.APIEquivUSD == nil || !near(*r.APIEquivUSD, 0.010) || r.VendorCost == nil || !near(*r.VendorCost, want) ||
@@ -118,7 +118,7 @@ func TestAttachVendorCostSkipsNonVendorAndNonTokenRows(t *testing.T) {
 	image := vendorCostRow("acc_1", "x-model")
 	image.BillingUnit = usage.BillingUnitImage
 	rows := []usage.Row{nonVendor, image}
-	svc.attachVendorCost(context.Background(), rows)
+	svc.attachVendorCost(context.Background(), vendorStatsPrincipal, rows)
 	for i, r := range rows {
 		if r.APIEquivUSD != nil || r.VendorCost != nil || r.VendorCostUnit != "" || r.VendorCostMethod != "" {
 			t.Fatalf("row %d not skipped: %+v", i, r)
@@ -129,7 +129,7 @@ func TestAttachVendorCostSkipsNonVendorAndNonTokenRows(t *testing.T) {
 func TestAttachVendorCostDeletedAccount(t *testing.T) {
 	svc := vendorCostService(t, routing.VendorAuthAPIKey, 1.10)
 	rows := []usage.Row{vendorCostRow("acc_gone", "x-model")}
-	svc.attachVendorCost(context.Background(), rows)
+	svc.attachVendorCost(context.Background(), vendorStatsPrincipal, rows)
 	r := rows[0]
 	if r.APIEquivUSD == nil || !near(*r.APIEquivUSD, 0.010) || r.VendorCost != nil || r.VendorCostMethod != "none" {
 		t.Fatalf("got %v %v %q", r.APIEquivUSD, r.VendorCost, r.VendorCostMethod)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
@@ -62,70 +63,125 @@ type vendorAccountInfo struct {
 // share of the plan fee (vendor_cost_resolver.go), resolved once per distinct
 // (account, window) rather than per row. Accounts are resolved once per
 // distinct id and the factor is read once per call. CostEUR is never touched,
-// and nothing here feeds budgets or limits.
-func (s *Service) attachVendorCost(ctx context.Context, rows []usage.Row) {
+// and nothing here feeds budgets or limits. viewer decides, per account,
+// whether a learned factor's evidence is shown (vendorEvidenceVisible).
+func (s *Service) attachVendorCost(ctx context.Context, viewer auth.Token, rows []usage.Row) {
 	vp := s.newVendorPricer(ctx)
-	shares := map[shareKey]windowCost{}
+	vp.viewer = viewer
 	for i := range rows {
 		row := &rows[i]
 		if row.AccountID == "" || row.BillingUnit != usage.BillingUnitTokens {
 			continue
 		}
-		info := vp.account(row.AccountID)
-		row.VendorCostMethod = string(vendorCostNone)
-		price, ok := vp.price(info, vendorModel(row.Event))
-		if !ok {
-			continue
-		}
-		equiv := price.CostUSD(vendorTokens(row.Event))
-		row.APIEquivUSD = &equiv
-		if !info.found {
-			continue
-		}
-		var amount float64
-		var currency string
-		var method vendorCostMethod
-		var evidence windowCost
-		switch info.acc.AuthType {
-		case routing.VendorAuthAPIKey:
-			amount, currency, method = equiv, vendorCostUnitUSD, vendorCostAPIPrice
-		case routing.VendorAuthSubscription:
-			plan := vp.plan(info)
-			if plan == nil {
-				continue
-			}
-			slot := vp.slotFor(plan, row.CreatedAt, row.VendorWindowResetAt, row.VendorWindowMinutes)
-			key := shareKey{account: info.acc.ID, slot: slot}
-			wc, seen := shares[key]
-			if !seen {
-				wc = vp.share(plan, slot)
-				shares[key] = wc
-			}
-			if wc.Method == vendorCostNone {
-				continue
-			}
-			amount, currency, method, evidence = equiv*wc.perUSD(), wc.Currency, wc.Method, wc
-		default:
-			continue
-		}
-		cost, unit := toEURIfPossible(amount, currency, vp.usdPerEUR())
-		if !finite(cost) {
-			// a bad price never yields an unmarshalable figure
-			continue
-		}
-		row.VendorCost, row.VendorCostUnit = &cost, unit
-		row.VendorCostMethod = string(method)
-		attachCostEvidence(row, evidence)
+		vp.priceRow(row)
 	}
 }
 
+// rowCost is what one vendor row costs before the currency conversion: the
+// amount in its currency, the method, and for a subscription share the window
+// cost it came from (the tooltip's evidence).
+type rowCost struct {
+	amount   float64
+	currency string
+	method   vendorCostMethod
+	share    windowCost
+}
+
+// priceRow sets row's API-equivalent and, when the account prices it, its
+// vendor cost and tooltip evidence. Method is none until a cost is set.
+func (vp *vendorPricer) priceRow(row *usage.Row) {
+	info := vp.account(row.AccountID)
+	row.VendorCostMethod = string(vendorCostNone)
+	price, ok := vp.price(info, vendorModel(row.Event))
+	if !ok {
+		return
+	}
+	equiv := price.CostUSD(vendorTokens(row.Event))
+	row.APIEquivUSD = &equiv
+	if !info.found {
+		return
+	}
+	rc, ok := vp.rowCost(info, row, equiv)
+	if !ok {
+		return
+	}
+	cost, unit := toEURIfPossible(rc.amount, rc.currency, vp.usdPerEUR())
+	if !finite(cost) {
+		// a bad price never yields an unmarshalable figure
+		return
+	}
+	row.VendorCost, row.VendorCostUnit = &cost, unit
+	row.VendorCostMethod = string(rc.method)
+	attachCostEvidence(row, rc.share, vp.evidenceVisible(info.acc))
+}
+
+// rowCost prices a row of a found account: an api-key request at its
+// API-equivalent, a subscription request at its share of the plan fee. ok is
+// false when the account prices nothing (no price, no factor, another type).
+func (vp *vendorPricer) rowCost(info vendorAccountInfo, row *usage.Row, equiv float64) (rowCost, bool) {
+	switch info.acc.AuthType {
+	case routing.VendorAuthAPIKey:
+		return rowCost{amount: equiv, currency: vendorCostUnitUSD, method: vendorCostAPIPrice}, true
+	case routing.VendorAuthSubscription:
+		wc, ok := vp.rowShare(info, row)
+		if !ok {
+			return rowCost{}, false
+		}
+		return rowCost{amount: equiv * wc.perUSD(), currency: wc.Currency, method: wc.Method, share: wc}, true
+	default:
+		return rowCost{}, false
+	}
+}
+
+// rowShare is the window cost a subscription row is priced with, memoized per
+// (account, slot); ok is false without a plan or when the method is none.
+func (vp *vendorPricer) rowShare(info vendorAccountInfo, row *usage.Row) (windowCost, bool) {
+	plan := vp.plan(info)
+	if plan == nil {
+		return windowCost{}, false
+	}
+	slot := vp.slotFor(plan, row.CreatedAt, row.VendorWindowResetAt, row.VendorWindowMinutes)
+	key := shareKey{account: info.acc.ID, slot: slot}
+	wc, seen := vp.shares[key]
+	if !seen {
+		wc = vp.share(plan, slot)
+		vp.shares[key] = wc
+	}
+	return wc, wc.Method != vendorCostNone
+}
+
+// evidenceVisible memoizes vendorEvidenceVisible for the pricer's viewer per
+// account.
+func (vp *vendorPricer) evidenceVisible(acc routing.VendorAccount) bool {
+	visible, ok := vp.evidence[acc.ID]
+	if !ok {
+		visible = vp.s.vendorEvidenceVisible(vp.ctx, vp.viewer, acc)
+		vp.evidence[acc.ID] = visible
+	}
+	return visible
+}
+
+// vendorEvidenceVisible reports whether principal may see the evidence of a
+// learned factor on acc's rows: the API-equivalent spend it was learned from
+// is the whole account's, every user's requests included. A system admin may;
+// otherwise the vendor operate gate decides (the owner, or a co-manager at
+// share level shared or full). A mere user of a shared account may not, and
+// a store error reads as no.
+func (s *Service) vendorEvidenceVisible(ctx context.Context, principal auth.Token, acc routing.VendorAccount) bool {
+	if isSystem(principal) {
+		return true
+	}
+	return s.authorizeVendorAccountOperate(ctx, principal, acc) == nil
+}
+
 // attachCostEvidence sets a subscription row's tooltip evidence: the factor it
-// was priced with, and for a learned one the spend it was learned from.
-// Nothing is set for a method without a factor or a non-finite figure.
-func attachCostEvidence(row *usage.Row, wc windowCost) {
+// was priced with, and for a learned one the spend it was learned from when
+// withSpend allows it. Nothing is set for a method without a factor or a
+// non-finite figure.
+func attachCostEvidence(row *usage.Row, wc windowCost, withSpend bool) {
 	switch wc.Method {
 	case vendorCostLearned, vendorCostFallbackLearn:
-		if usd := wc.Calibration.SumUSD; finite(usd) {
+		if usd := wc.Calibration.SumUSD; withSpend && finite(usd) {
 			row.VendorCostEvidenceUSD = &usd
 		}
 	case vendorCostManual:
@@ -162,10 +218,19 @@ type vendorPricer struct {
 	factorSet bool
 	accounts  map[string]vendorAccountInfo
 	plans     map[string]*subscriptionPlan
+	// shares memoizes a row's window cost per (account, slot).
+	shares map[shareKey]windowCost
+	// viewer is whom rows are priced for (attachVendorCost only); evidence
+	// memoizes, per account id, whether the viewer may see a factor's evidence.
+	viewer   auth.Token
+	evidence map[string]bool
 }
 
 func (s *Service) newVendorPricer(ctx context.Context) *vendorPricer {
-	return &vendorPricer{s: s, ctx: ctx, accounts: map[string]vendorAccountInfo{}, plans: map[string]*subscriptionPlan{}}
+	return &vendorPricer{
+		s: s, ctx: ctx, accounts: map[string]vendorAccountInfo{}, plans: map[string]*subscriptionPlan{},
+		shares: map[shareKey]windowCost{}, evidence: map[string]bool{},
+	}
 }
 
 // priceTable is the call's price table, read once.

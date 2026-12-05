@@ -2597,7 +2597,7 @@ func (s *Service) Usage(principal auth.Token, q usage.Query) (usage.Page, error)
 		return page, fmt.Errorf("usage: %w", err)
 	}
 	s.attachUsageCost(context.Background(), principal, page.Data)
-	s.attachVendorCost(context.Background(), page.Data)
+	s.attachVendorCost(context.Background(), principal, page.Data)
 	s.attachUsageAccountNames(context.Background(), principal, page.Data)
 	if len(page.Data) == 0 || s.captures == nil {
 		return page, nil

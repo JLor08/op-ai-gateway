@@ -250,7 +250,8 @@ type Row struct {
 	// subscription row's cost (Activity tooltip), transient like the four
 	// above: the factor the row was priced with (window points, or credits,
 	// per USD; learned, fallback_learned and manual) and the API-equivalent
-	// spend that factor was learned from (learned and fallback_learned only).
+	// spend that factor was learned from (learned and fallback_learned only,
+	// and only for a viewer who may operate the account or a system admin).
 	// nil for every other row.
 	VendorCostFactor      *float64 `json:"vendor_cost_factor,omitempty"`
 	VendorCostEvidenceUSD *float64 `json:"vendor_cost_evidence_usd,omitempty"`
