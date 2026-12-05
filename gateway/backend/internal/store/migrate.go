@@ -154,6 +154,7 @@ var migrations = []migration{
 	{version: 119, name: "gpu_vendor_keys", rawUp: migration119RawUp},
 	{version: 120, name: "decision_emulation", up: migration120Up},
 	{version: 121, name: "pricing_price_list", up: migration121Up},
+	{version: 122, name: "vendor_cost", up: migration122Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5388,4 +5389,58 @@ func migration121Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		body text not null
 	)`)
 	return err
+}
+
+// migration122Up adds the storage for the subscription share of vendor cost:
+//   - the window reading the vendor sent with each request on usage_events
+//     (vendor_window_pct, -1 = unknown; vendor_window_reset_at, NULL = unknown;
+//     vendor_window_minutes, 0 = unknown; vendor_window_family_other), so every
+//     pre-upgrade row reads "unknown" and the upgrade changes no figure;
+//   - the account index the per-account event read and the window sums use;
+//   - vendor_account_prices, the per-account subscription price history;
+//   - vendor_account_credit_readings, the spend readings of the usage pull;
+//   - vendor_accounts.auto_usage_refresh, the per-account auto-pull switch
+//     (off by default).
+//
+// The three new tables cascade with their account. addColumnIfMissing and the
+// if-not-exists forms keep it re-runnable.
+func migration122Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, c := range []struct{ table, col string }{
+		{"usage_events", "vendor_window_pct double precision not null default -1"},
+		{"usage_events", "vendor_window_reset_at " + dl.timestampType() + " null"},
+		{"usage_events", "vendor_window_minutes integer not null default 0"},
+		{"usage_events", "vendor_window_family_other integer not null default 0"},
+		{"vendor_accounts", "auto_usage_refresh integer not null default 0"},
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, c.table, c.col); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range []string{
+		`create index if not exists idx_usage_events_account_created on usage_events(account_id, created_at)`,
+		`create table if not exists vendor_account_prices (
+			id text primary key,
+			account_id text not null references vendor_accounts(id) on delete cascade,
+			valid_from ` + dl.timestampType() + ` not null,
+			monthly_price double precision not null,
+			currency text not null,
+			manual_factor double precision null,
+			created_at ` + dl.timestampType() + ` not null,
+			created_by text not null default ''
+		)`,
+		`create index if not exists idx_vendor_account_prices_account_valid on vendor_account_prices(account_id, valid_from)`,
+		`create table if not exists vendor_account_credit_readings (
+			account_id text not null references vendor_accounts(id) on delete cascade,
+			at ` + dl.timestampType() + ` not null,
+			spend_used double precision not null,
+			spend_limit double precision not null,
+			spend_reset_at ` + dl.timestampType() + ` null,
+			primary key (account_id, at)
+		)`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
