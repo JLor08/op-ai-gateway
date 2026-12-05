@@ -124,44 +124,20 @@ func priceAt(prices []routing.VendorAccountPrice, at time.Time) (routing.VendorA
 // keyedTTLCache holds one TTL entry per key on ttlcache.Cache.
 type keyedTTLCache[T any] struct {
 	mu      sync.Mutex
-	entries map[string]*keyedTTLEntry[T]
-}
-
-// keyedTTLEntry is one key's cached value; flight serializes getOnce's loads
-// of the key.
-type keyedTTLEntry[T any] struct {
-	flight sync.Mutex
-	cache  ttlcache.Cache[T]
+	entries map[string]*ttlcache.Cache[T]
 }
 
 func (c *keyedTTLCache[T]) get(ctx context.Context, key string, now func() time.Time, load func(context.Context) (T, time.Duration)) T {
-	return c.entry(key, now).cache.GetTTL(ctx, load)
-}
-
-// getOnce is get with concurrent misses of one key single-flighted: the key's
-// loads run one at a time, so a caller that waited for a load is served the
-// value it cached instead of loading again.
-func (c *keyedTTLCache[T]) getOnce(ctx context.Context, key string, now func() time.Time, load func(context.Context) (T, time.Duration)) T {
-	e := c.entry(key, now)
-	e.flight.Lock()
-	defer e.flight.Unlock()
-	return e.cache.GetTTL(ctx, load)
-}
-
-// entry is key's entry, created on first use. At calibrationCacheMax entries
-// the expired ones are dropped first, and all of them if none had expired.
-func (c *keyedTTLCache[T]) entry(key string, now func() time.Time) *keyedTTLEntry[T] {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.entries == nil {
-		c.entries = map[string]*keyedTTLEntry[T]{}
+		c.entries = map[string]*ttlcache.Cache[T]{}
 	}
 	e := c.entries[key]
 	if e == nil {
 		if len(c.entries) >= calibrationCacheMax {
 			t := now()
 			for k, old := range c.entries {
-				if !old.cache.ExpiresAt().After(t) {
+				if !old.ExpiresAt().After(t) {
 					delete(c.entries, k)
 				}
 			}
@@ -169,11 +145,11 @@ func (c *keyedTTLCache[T]) entry(key string, now func() time.Time) *keyedTTLEntr
 				clear(c.entries)
 			}
 		}
-		e = &keyedTTLEntry[T]{}
-		e.cache.Now = now
+		e = &ttlcache.Cache[T]{Now: now}
 		c.entries[key] = e
 	}
-	return e
+	c.mu.Unlock()
+	return e.GetTTL(ctx, load)
 }
 
 // vendorCostCaches are the Service's resolver caches: per-period calibrations

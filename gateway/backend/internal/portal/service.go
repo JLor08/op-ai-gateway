@@ -894,9 +894,9 @@ type Service struct {
 	// vendorCostCaches holds the subscription cost resolver's calibrations and
 	// window indexes, see vendor_cost_resolver.go. Display only.
 	vendorCostCaches vendorCostCaches
-	// vendorSpendCache holds the vendor cost limits' spend figures (30 s,
-	// single-flight per key), see service_vendor_spend.go.
-	vendorSpendCache keyedTTLCache[vendorSpend]
+	// vendorLimits holds the vendor cost limits' spend figures and limit
+	// configuration (30 s, single-flight per key), see service_vendor_spend.go.
+	vendorLimits vendorLimitCaches
 	// vendorCooldowns is the routing limit-cooldown registry (nil: none shown).
 	vendorCooldowns   *routing.VendorLimitCooldowns
 	users             UserReader

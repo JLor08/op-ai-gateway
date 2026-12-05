@@ -6,9 +6,13 @@ package portal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +27,9 @@ type vendorSpendEnv struct {
 	svc *Service
 	rec *usage.Recorder
 	now time.Time
+	// logs captures the failed-read log lines, keeping test output clean.
+	logMu sync.Mutex
+	logs  []string
 }
 
 const (
@@ -50,6 +57,11 @@ func newVendorSpendEnv(t *testing.T, usdPerEUR float64) *vendorSpendEnv {
 	}
 	e.svc = NewService(ServiceDeps{Routes: routes, SystemSettings: NewMemorySystemSettings(), Clock: func() time.Time { return e.now }})
 	e.svc.usage = e.rec
+	e.svc.vendorLimits.logf = func(format string, args ...any) {
+		e.logMu.Lock()
+		defer e.logMu.Unlock()
+		e.logs = append(e.logs, fmt.Sprintf(format, args...))
+	}
 	req := UpdateSystemSettingsRequest{VendorModelPriceOverrides: priceOverridePtr(`{"x-model":{"input":2,"output":8}}`)}
 	if usdPerEUR > 0 {
 		req.CurrencyUsdPerEur = floatPtr(usdPerEUR)
@@ -323,6 +335,9 @@ func TestVendorLimitsForReadErrorFailsOpen(t *testing.T) {
 	if len(got) != 1 || !got[0].Failed || got[0].Status != VendorLimitOK || got[0].Spend != 0 {
 		t.Fatalf("readings = %+v, want one failed ok reading", got)
 	}
+	if len(e.logs) != 1 || !strings.Contains(e.logs[0], "vendor spend read failed") {
+		t.Errorf("logs = %q, want one failed-read line", e.logs)
+	}
 }
 
 // TestVendorLimitsForCached: a second call within 30 s reads no usage, a call
@@ -351,49 +366,305 @@ func TestVendorLimitsForCached(t *testing.T) {
 		t.Errorf("call after 30 s = %v after %d reads, want a fresh 1.6 €", third[0].Spend, counter.reads.Load())
 	}
 
-	// A failed read is not cached: the next call reads again.
+	// A failed read is served for 3 s, then read again.
 	e.now = e.now.Add(time.Minute)
 	counter.err = errors.New("db down")
 	if got := e.limits(userPrincipal("u1"), spendAccA); !got[0].Failed {
 		t.Fatalf("reading = %+v, want failed", got[0])
 	}
 	counter.err = nil
+	reads = counter.reads.Load()
+	e.now = e.now.Add(2 * time.Second)
+	if got := e.limits(userPrincipal("u1"), spendAccA); !got[0].Failed || counter.reads.Load() != reads {
+		t.Errorf("reading 2 s after a failed read = %+v after %d reads, want the cached failure without a read", got[0], counter.reads.Load()-reads)
+	}
+	e.now = e.now.Add(time.Second)
 	if got := e.limits(userPrincipal("u1"), spendAccA); got[0].Failed || !near(got[0].Spend, 1.6) {
-		t.Errorf("reading after a failed read = %+v, want a fresh 1.6 €", got[0])
+		t.Errorf("reading 3 s after a failed read = %+v, want a fresh 1.6 €", got[0])
 	}
 }
 
-// TestVendorSpendCacheSingleFlight: concurrent misses of one key load once;
-// the callers that waited are served the value the load cached.
-func TestVendorSpendCacheSingleFlight(t *testing.T) {
-	var c keyedTTLCache[vendorSpend]
-	now := func() time.Time { return time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC) }
-	var loads atomic.Int32
-	started, release := make(chan struct{}), make(chan struct{})
-	load := func(context.Context) (vendorSpend, time.Duration) {
-		if loads.Add(1) == 1 {
-			close(started)
-			<-release
+// vendorLimitRoutes wraps a routing store: it counts the three limit
+// configuration reads, and VendorAccountByID reports not found while missing
+// is set.
+type vendorLimitRoutes struct {
+	routing.Store
+	principalReads, accountReads, ownerReads atomic.Int32
+	missing                                  bool
+}
+
+func (r *vendorLimitRoutes) PrincipalLimits(ctx context.Context, principalType, principalID string) (routing.LimitConfig, bool, error) {
+	r.principalReads.Add(1)
+	return r.Store.PrincipalLimits(ctx, principalType, principalID)
+}
+
+func (r *vendorLimitRoutes) VendorAccountCostLimits(ctx context.Context, accountID string) ([]routing.VendorAccountCostLimit, error) {
+	r.accountReads.Add(1)
+	return r.Store.VendorAccountCostLimits(ctx, accountID)
+}
+
+func (r *vendorLimitRoutes) VendorAccountByID(ctx context.Context, id string) (routing.VendorAccount, error) {
+	r.ownerReads.Add(1)
+	if r.missing {
+		return routing.VendorAccount{}, store.ErrNotFound
+	}
+	return r.Store.VendorAccountByID(ctx, id)
+}
+
+func (r *vendorLimitRoutes) counts() [3]int32 {
+	return [3]int32{r.principalReads.Load(), r.accountReads.Load(), r.ownerReads.Load()}
+}
+
+// TestVendorLimitsForCachesConfig: the principal's limits, the account's
+// limits and the owner are read once per 30 s, and invalidateVendorLimitConfig
+// makes the next call read them again.
+func TestVendorLimitsForCachesConfig(t *testing.T) {
+	e := newVendorSpendEnv(t, 1.25)
+	e.row("e1", spendAccA, "u1", "", 1, e.now.Add(-time.Hour))
+	e.accountLimit(spendAccA, routing.VendorCostLimitPerUser, 10, "EUR")
+	e.budget(routing.PrincipalTypeUser, "u1", 10, "EUR")
+	routes := &vendorLimitRoutes{Store: e.svc.routes}
+	e.svc.routes = routes
+
+	if got := e.limits(userPrincipal("u1"), spendAccA); !sameKinds(got, VendorLimitBudget, VendorLimitPerUser) {
+		t.Fatalf("kinds = %v", readingKinds(got))
+	}
+	first := routes.counts()
+	if first[0] != 1 || first[1] != 1 || first[2] == 0 {
+		t.Fatalf("first call reads (principal, account, owner+pricing) = %v, want 1, 1, >0", first)
+	}
+	e.now = e.now.Add(29 * time.Second)
+	e.limits(userPrincipal("u1"), spendAccA)
+	if got := routes.counts(); got != first {
+		t.Errorf("reads after a second call within 30 s = %v, want unchanged %v", got, first)
+	}
+
+	// A write invalidates: a new limit is seen at once.
+	e.accountLimit(spendAccA, routing.VendorCostLimitTotal, 10, "EUR")
+	e.svc.invalidateVendorLimitConfig(spendAccA, routing.PrincipalTypeUser, "u1")
+	if got := e.limits(userPrincipal("u1"), spendAccA); !sameKinds(got, VendorLimitBudget, VendorLimitPerUser, VendorLimitTotal) {
+		t.Fatalf("kinds after invalidate = %v, want the new total too", readingKinds(got))
+	}
+	if got := routes.counts(); got[0] != first[0]+1 || got[1] != first[1]+1 || got[2] <= first[2] {
+		t.Errorf("reads after invalidate = %v, want principal, account and owner read again (from %v)", got, first)
+	}
+}
+
+// TestVendorLimitsForNoPrincipal: a token with neither user nor service is
+// subject to the account's total only, even with a per-user limit set.
+func TestVendorLimitsForNoPrincipal(t *testing.T) {
+	e := newVendorSpendEnv(t, 1.25)
+	e.row("e1", spendAccA, "u1", "", 1, e.now.Add(-time.Hour))
+	e.accountLimit(spendAccA, routing.VendorCostLimitPerUser, 1, "EUR")
+	e.accountLimit(spendAccA, routing.VendorCostLimitTotal, 10, "EUR")
+	for _, tok := range []auth.Token{{}, {Kind: "service"}} {
+		got := e.limits(tok, spendAccA)
+		if !sameKinds(got, VendorLimitTotal) || !near(got[0].Spend, 0.8) {
+			t.Errorf("token %+v: readings = %+v, want the total (0.8 €) only", tok, got)
 		}
-		return vendorSpend{amount: 1}, vendorSpendTTL
 	}
+}
+
+// TestVendorLimitsForDeletedAccountOwner: when the owner lookup finds no
+// account, nobody is exempt from the per-user limit.
+func TestVendorLimitsForDeletedAccountOwner(t *testing.T) {
+	e := newVendorSpendEnv(t, 1.25)
+	e.accountLimit(spendAccA, routing.VendorCostLimitPerUser, 1, "EUR")
+	e.svc.routes = &vendorLimitRoutes{Store: e.svc.routes, missing: true}
+	got := e.limits(userPrincipal(spendOwner), spendAccA)
+	if !sameKinds(got, VendorLimitPerUser) {
+		t.Fatalf("kinds = %v, want per_user (no owner to exempt)", readingKinds(got))
+	}
+}
+
+// TestVendorLimitsForPeriods: day and week are UTC calendar periods (the week
+// starts Monday); an unknown or empty period reads as month.
+func TestVendorLimitsForPeriods(t *testing.T) {
+	// now is Tuesday 2026-12-15 12:00 UTC.
+	sunday := time.Date(2026, 12, 13, 23, 59, 59, 0, time.UTC)
+	monday := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	tuesday := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		period, wantPeriod string
+		spend              float64
+		reset              time.Time
+	}{
+		{routing.LimitPeriodDay, routing.LimitPeriodDay, 3.2, time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)},
+		{routing.LimitPeriodWeek, routing.LimitPeriodWeek, 4.8, time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)},
+		{"fortnight", routing.LimitPeriodMonth, 5.6, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{"", routing.LimitPeriodMonth, 5.6, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)},
+	} {
+		e := newVendorSpendEnv(t, 1.25)
+		e.row("e1", spendAccA, "u1", "", 1, sunday)  // 0.8 €
+		e.row("e2", spendAccA, "u1", "", 2, monday)  // 1.6 €
+		e.row("e3", spendAccA, "u1", "", 4, tuesday) // 3.2 €
+		if err := e.svc.routes.SetVendorAccountCostLimit(e.ctx, routing.VendorAccountCostLimit{
+			AccountID: spendAccA, Scope: routing.VendorCostLimitTotal, Amount: 100, Currency: "EUR", Period: tc.period, TolerancePct: 10,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := e.limits(userPrincipal("u1"), spendAccA)
+		if len(got) != 1 || got[0].Period != tc.wantPeriod || !near(got[0].Spend, tc.spend) || !got[0].Reset.Equal(tc.reset) {
+			t.Errorf("period %q: readings = %+v, want %s, %v €, reset %v", tc.period, got, tc.wantPeriod, tc.spend, tc.reset)
+		}
+	}
+}
+
+func TestSpendIn(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		eur, usd    float64
+		currency    string
+		factor      float64
+		want        float64
+		wantMissing bool
+	}{
+		{"EUR cost, USD limit, factor", 2, 0, "USD", 1.25, 2.5, false},
+		{"EUR cost, USD limit, no factor", 2, 0, "USD", 0, 0, true},
+		{"mixed, USD limit, no factor", 2, 3, "USD", 0, 3, true},
+		{"mixed, EUR limit, factor", 2, 2.5, "EUR", 1.25, 4, false},
+		{"USD cost, EUR limit, no factor", 0, 1, "EUR", 0, 0, true},
+		{"own currency only", 0, 1, "USD", 0, 1, false},
+		{"nothing", 0, 0, "EUR", 0, 0, false},
+	} {
+		got, missing := spendIn(vendorCostSums{CostEUR: tc.eur, CostUSD: tc.usd}, tc.currency, tc.factor)
+		if !near(got, tc.want) || missing != tc.wantMissing {
+			t.Errorf("%s: spendIn = %v, %v; want %v, %v", tc.name, got, missing, tc.want, tc.wantMissing)
+		}
+	}
+}
+
+// joinAll returns a cache hook that counts callers waiting on a load and a
+// channel closed once n of them do.
+func joinAll(n int32) (func(string), <-chan struct{}) {
+	var joined atomic.Int32
+	all := make(chan struct{})
+	return func(string) {
+		if joined.Add(1) == n {
+			close(all)
+		}
+	}, all
+}
+
+// TestSharedTTLCacheSharesOneLoad: concurrent misses of one key share one
+// load, a failed one included, and the result is cached for its TTL.
+func TestSharedTTLCacheSharesOneLoad(t *testing.T) {
 	const callers = 8
-	done := make(chan vendorSpend, callers)
-	go func() { done <- c.getOnce(context.Background(), "k", now, load) }()
-	<-started
-	for range callers - 1 {
-		go func() { done <- c.getOnce(context.Background(), "k", now, load) }()
+	clock := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	now := func() time.Time { return clock }
+	var c sharedTTLCache[vendorSpend]
+	hook, all := joinAll(callers)
+	c.joined = hook
+	var loads atomic.Int32
+	load := func(context.Context) (vendorSpend, time.Duration) {
+		loads.Add(1)
+		<-all // every caller waits on this load before it ends
+		return vendorSpend{failed: true}, vendorLimitFailedTTL
 	}
-	// Give the other callers time to reach the key while the load is in
-	// flight; the assertion holds however many of them made it.
-	time.Sleep(50 * time.Millisecond)
-	close(release)
+	var wg sync.WaitGroup
+	results := make(chan vendorSpend, callers)
 	for range callers {
-		if got := <-done; got.amount != 1 {
-			t.Fatalf("getOnce = %+v, want the loaded value", got)
+		wg.Go(func() {
+			v, err := c.get(context.Background(), "k", now, load)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- v
+		})
+	}
+	wg.Wait()
+	close(results)
+	for v := range results {
+		if !v.failed {
+			t.Errorf("result = %+v, want the shared failed load", v)
 		}
 	}
 	if n := loads.Load(); n != 1 {
 		t.Fatalf("loads = %d, want 1", n)
+	}
+	c.joined = nil
+	again := func(context.Context) (vendorSpend, time.Duration) {
+		loads.Add(1)
+		return vendorSpend{amount: 1}, vendorLimitTTL
+	}
+	if v, _ := c.get(context.Background(), "k", now, again); !v.failed || loads.Load() != 1 {
+		t.Errorf("get within the failed TTL = %+v after %d loads, want the cached failure", v, loads.Load())
+	}
+	clock = clock.Add(vendorLimitFailedTTL)
+	if v, _ := c.get(context.Background(), "k", now, again); v.amount != 1 || loads.Load() != 2 {
+		t.Errorf("get after the failed TTL = %+v after %d loads, want a fresh load", v, loads.Load())
+	}
+}
+
+// TestSharedTTLCacheWaiterHonoursContext: a caller whose ctx ends returns at
+// once with its error; the load runs on, detached, and caches for the next
+// caller.
+func TestSharedTTLCacheWaiterHonoursContext(t *testing.T) {
+	now := func() time.Time { return time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC) }
+	var c sharedTTLCache[vendorSpend]
+	started, release := make(chan struct{}), make(chan struct{})
+	load := func(ctx context.Context) (vendorSpend, time.Duration) {
+		close(started)
+		<-release
+		if ctx.Err() != nil {
+			return vendorSpend{failed: true}, 0
+		}
+		return vendorSpend{amount: 2}, vendorLimitTTL
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.get(ctx, "k", now, load)
+		done <- err
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled waiter did not return while the load was blocked")
+	}
+	// The load is detached from the cancelled caller: a new caller joins it
+	// and is served its value.
+	hook, joined := joinAll(1)
+	c.joined = hook
+	got := make(chan vendorSpend, 1)
+	go func() {
+		v, _ := c.get(context.Background(), "k", now, load)
+		got <- v
+	}()
+	<-joined
+	close(release)
+	if v := <-got; v.amount != 2 {
+		t.Errorf("value after the detached load = %+v, want 2", v)
+	}
+}
+
+// TestSharedTTLCacheInvalidateDuringLoad: a load in flight when the key is
+// invalidated does not publish, and the next caller loads afresh.
+func TestSharedTTLCacheInvalidateDuringLoad(t *testing.T) {
+	now := func() time.Time { return time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC) }
+	var c sharedTTLCache[int]
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		v, _ := c.get(context.Background(), "k", now, func(context.Context) (int, time.Duration) {
+			close(started)
+			<-release
+			return 1, time.Hour
+		})
+		done <- v
+	}()
+	<-started
+	c.invalidate("k")
+	close(release)
+	if v := <-done; v != 1 {
+		t.Fatalf("in-flight get = %d, want its own load's 1", v)
+	}
+	if v, _ := c.get(context.Background(), "k", now, func(context.Context) (int, time.Duration) { return 2, time.Hour }); v != 2 {
+		t.Errorf("get after invalidate = %d, want a fresh 2 (the stale load must not have published)", v)
 	}
 }
