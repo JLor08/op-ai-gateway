@@ -524,6 +524,18 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       status,
     });
     const accounts = () => [makeAccount({ id: 'va_own', name: 'Mine', usage: makeUsage() })];
+    // A reading whose spend could not be read: no spend, the fail-open ok status.
+    const failed: VendorLimitReading = {
+      kind: 'total',
+      account_id: 'va_own',
+      amount: 10,
+      currency: 'EUR',
+      period: 'month',
+      reset: '2026-12-31T00:00:00Z',
+      tolerance_pct: 10,
+      status: 'ok',
+      failed: true,
+    };
 
     it('shows the tolerance warning for a warning reading', async () => {
       const { api } = makeApi(accounts(), [reading('ok'), reading('warning')]);
@@ -545,6 +557,20 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await waitFor(() => cardOf('Mine'));
       expect(screen.queryByText(t.vendorLimitsDashboardWarning)).toBeNull();
       expect(screen.queryByText(t.vendorLimitsDashboardBlocked)).toBeNull();
+      expect(screen.queryByText(t.vendorLimitsDashboardUnavailable)).toBeNull();
+    });
+
+    it('shows the unavailable line for a failed reading, never reading it as ok', async () => {
+      const { api } = makeApi(accounts(), [reading('ok'), failed]);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      expect(await screen.findByText(t.vendorLimitsDashboardUnavailable)).toBeInTheDocument();
+    });
+
+    it('lets a warning win over a failed reading', async () => {
+      const { api } = makeApi(accounts(), [failed, reading('warning')]);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      expect(await screen.findByText(t.vendorLimitsDashboardWarning)).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorLimitsDashboardUnavailable)).toBeNull();
     });
   });
 }

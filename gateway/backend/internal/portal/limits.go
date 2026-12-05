@@ -40,8 +40,10 @@ type LimitConfigDTO struct {
 	CostBudgetPeriod   string  `json:"cost_budget_period"`
 	// The admin vendor-cost budget: the principal's cost on vendor accounts per
 	// UTC period, with a tolerance band above it (see validateVendorCostBudget).
-	// Amount 0 = off. A nil tolerance reads as the default on write; it is nil
-	// on read while no budget is set.
+	// Off is all four vendor fields cleared: amount 0, currency "", period ""
+	// and tolerance null; an amount of 0 with any of the others set is refused.
+	// A nil tolerance reads as the default on write; it is nil on read while no
+	// budget is set.
 	VendorCostBudget         float64  `json:"vendor_cost_budget"`
 	VendorCostBudgetCurrency string   `json:"vendor_cost_budget_currency"`
 	VendorCostBudgetPeriod   string   `json:"vendor_cost_budget_period"`

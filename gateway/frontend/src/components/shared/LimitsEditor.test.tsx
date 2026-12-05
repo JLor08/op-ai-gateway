@@ -264,6 +264,40 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(screen.getByText(t.vendorLimitConversionMissing)).toBeInTheDocument();
     });
 
+    it('shows a failed vendor spend read as unavailable, never as OK', () => {
+      const value: LimitConfig = {
+        ...EMPTY_LIMIT_CONFIG,
+        vendor_cost_budget: 50,
+        vendor_cost_budget_currency: 'EUR',
+        vendor_cost_budget_period: 'month',
+      };
+      render(
+        <LimitsEditor
+          t={t}
+          idPrefix="svc"
+          value={value}
+          onChange={() => {}}
+          usage={{
+            requests_this_period: 0,
+            tokens_this_period: 0,
+            cost_this_period: 0,
+            vendor_cost: {
+              kind: 'budget',
+              amount: 50,
+              currency: 'EUR',
+              period: 'month',
+              reset: '2026-12-31T00:00:00Z',
+              tolerance_pct: 10,
+              status: 'ok',
+              failed: true,
+            },
+          }}
+        />,
+      );
+      expect(screen.getByText(t.vendorLimitStatusUnavailable)).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorLimitStatusOk)).not.toBeInTheDocument();
+    });
+
     it('words the reset line in the future tense and shows the UTC calendar date', () => {
       const value: LimitConfig = {
         ...EMPTY_LIMIT_CONFIG,

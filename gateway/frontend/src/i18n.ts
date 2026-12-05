@@ -4649,6 +4649,7 @@ const de = {
   vendorLimitStatusOk: 'OK',
   vendorLimitStatusWarning: 'Warnung',
   vendorLimitStatusBlocked: 'Gesperrt',
+  vendorLimitStatusUnavailable: 'Stand nicht verfügbar',
   vendorLimitFigures: (spend: string, amount: string, currency: string) =>
     `${spend} / ${amount} ${currency}`,
   vendorLimitResetLine: (date: string) => `Setzt zurück am ${date}`,
@@ -4671,6 +4672,7 @@ const de = {
   vendorLimitsMineTitle: 'Meine Limits',
   vendorLimitsDashboardWarning: 'Anbieter-Limit erreicht (Toleranz läuft)',
   vendorLimitsDashboardBlocked: 'Anbieter-Limit überschritten – Anfragen gesperrt',
+  vendorLimitsDashboardUnavailable: 'Stand der Anbieter-Limits derzeit nicht verfügbar',
   errorVendorLimitInvalid:
     'Ungültiges Limit: Betrag positiv, Währung EUR oder USD, Periode Tag, Woche oder Monat, Toleranz 0 bis 100',
   errorLimitUserNotFound: 'Benutzer nicht gefunden.',
@@ -8985,6 +8987,7 @@ const en: PortalMessages = {
   vendorLimitStatusOk: 'OK',
   vendorLimitStatusWarning: 'Warning',
   vendorLimitStatusBlocked: 'Blocked',
+  vendorLimitStatusUnavailable: 'Status unavailable',
   vendorLimitFigures: (spend: string, amount: string, currency: string) =>
     `${spend} / ${amount} ${currency}`,
   vendorLimitResetLine: (date: string) => `Resets on ${date}`,
@@ -9007,6 +9010,7 @@ const en: PortalMessages = {
   vendorLimitsMineTitle: 'My limits',
   vendorLimitsDashboardWarning: 'Vendor limit reached (tolerance running)',
   vendorLimitsDashboardBlocked: 'Vendor limit exceeded – requests blocked',
+  vendorLimitsDashboardUnavailable: 'Vendor limit status currently unavailable',
   errorVendorLimitInvalid:
     'Invalid limit: amount positive, currency EUR or USD, period day, week or month, tolerance 0 to 100',
   errorLimitUserNotFound: 'User not found.',

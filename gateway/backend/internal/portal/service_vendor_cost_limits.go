@@ -9,6 +9,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
+	"slices"
 	"sort"
 	"time"
 )
@@ -50,7 +51,10 @@ type VendorAccountLimitsInput struct {
 // VendorLimitReadingDTO is one applicable limit with the spend of its current
 // UTC period. Spend and Amount are omitted when the viewer may not see the
 // figures (a member's view of an account total) or the spend could not be
-// read; Status and Reset are always there. Reset is RFC 3339 (UTC).
+// read; Status and Reset are always there. Reset is RFC 3339 (UTC). Failed
+// marks a spend that could not be read: Spend is absent and Status is the
+// fail-open "ok", which says nothing about the spend, so a client shows the
+// status as unknown.
 type VendorLimitReadingDTO struct {
 	Kind              string   `json:"kind"`
 	AccountID         string   `json:"account_id,omitempty"`
@@ -62,29 +66,37 @@ type VendorLimitReadingDTO struct {
 	TolerancePct      float64  `json:"tolerance_pct"`
 	Status            string   `json:"status"`
 	ConversionMissing bool     `json:"conversion_missing,omitempty"`
+	Failed            bool     `json:"failed,omitempty"`
 }
 
 // VendorUserLimitRowDTO is one non-owner principal's spend on the account in
 // the per-user limit's period. Kind is "user" or "service"; Label follows the
 // cost report (display name or service name, never an e-mail; empty and
-// Deleted for a principal that no longer exists).
+// Deleted for a principal that no longer exists). ConversionMissing marks a
+// spend that left out cost in the other currency because currency_usd_per_eur
+// is unset (as the enforcement counts it).
 type VendorUserLimitRowDTO struct {
-	Key      string  `json:"key"`
-	Label    string  `json:"label"`
-	Kind     string  `json:"kind"`
-	Deleted  bool    `json:"deleted,omitempty"`
-	Spend    float64 `json:"spend"`
-	Currency string  `json:"currency"`
-	Status   string  `json:"status"`
+	Key               string  `json:"key"`
+	Label             string  `json:"label"`
+	Kind              string  `json:"kind"`
+	Deleted           bool    `json:"deleted,omitempty"`
+	Spend             float64 `json:"spend"`
+	Currency          string  `json:"currency"`
+	Status            string  `json:"status"`
+	ConversionMissing bool    `json:"conversion_missing,omitempty"`
 }
 
 // VendorAccountLimitsDTO is the owner's (or co-manager's) view of an account's
 // limits. Users is never nil; it is empty without a per-user limit.
+// PerUserConversionMissing is set when any row's ConversionMissing is: the
+// per-user cap's currency differs from cost on the account and no factor
+// converts it, so that cost counts 0 against the cap.
 type VendorAccountLimitsDTO struct {
-	PerUser      *VendorCostLimitDTO     `json:"per_user"`
-	Total        *VendorCostLimitDTO     `json:"total"`
-	TotalReading *VendorLimitReadingDTO  `json:"total_reading,omitempty"`
-	Users        []VendorUserLimitRowDTO `json:"users"`
+	PerUser                  *VendorCostLimitDTO     `json:"per_user"`
+	Total                    *VendorCostLimitDTO     `json:"total"`
+	TotalReading             *VendorLimitReadingDTO  `json:"total_reading,omitempty"`
+	Users                    []VendorUserLimitRowDTO `json:"users"`
+	PerUserConversionMissing bool                    `json:"per_user_conversion_missing,omitempty"`
 }
 
 // validateVendorCost checks one vendor cost limit and returns its period (the
@@ -135,7 +147,7 @@ func vendorReadingDTO(r VendorLimitReading, figures bool) VendorLimitReadingDTO 
 	dto := VendorLimitReadingDTO{
 		Kind: string(r.Kind), AccountID: r.AccountID, Currency: r.Currency, Period: r.Period,
 		Reset: r.Reset.UTC().Format(time.RFC3339), TolerancePct: r.TolerancePct, Status: string(r.Status),
-		ConversionMissing: r.ConversionMissing,
+		ConversionMissing: r.ConversionMissing, Failed: r.Failed,
 	}
 	if figures {
 		amount := r.Amount
@@ -249,6 +261,7 @@ func (s *Service) vendorAccountLimitsDTO(ctx context.Context, acc routing.Vendor
 	}
 	if perUser != nil {
 		out.Users = s.vendorUserLimitRows(ctx, acc, *perUser, now)
+		out.PerUserConversionMissing = slices.ContainsFunc(out.Users, func(r VendorUserLimitRowDTO) bool { return r.ConversionMissing })
 	}
 	return out, nil
 }
@@ -281,14 +294,14 @@ func (s *Service) vendorUserLimitRows(ctx context.Context, acc routing.VendorAcc
 			if key == "" || (kind == "user" && key == acc.OwnerUserID) {
 				continue
 			}
-			spend, _ := spendIn(sum, lim.Currency, vp.usdPerEUR())
+			spend, missing := spendIn(sum, lim.Currency, vp.usdPerEUR())
 			label, deleted := s.vendorCostUserLabel(ctx, key)
 			if kind == "service" {
 				label, deleted = s.vendorCostServiceLabel(ctx, key)
 			}
 			out = append(out, VendorUserLimitRowDTO{
 				Key: key, Label: label, Kind: kind, Deleted: deleted, Spend: spend, Currency: lim.Currency,
-				Status: string(vendorLimitStatus(spend, lim.Amount, lim.TolerancePct)),
+				Status: string(vendorLimitStatus(spend, lim.Amount, lim.TolerancePct)), ConversionMissing: missing,
 			})
 		}
 	}

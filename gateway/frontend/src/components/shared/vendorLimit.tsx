@@ -48,14 +48,16 @@ function resetText(t: Translation, reset: string): string | null {
 
 /**
  * One reading as a line: the figures (only when present), the status chip, the reset
- * date and the missing-conversion hint.
+ * date and the missing-conversion hint. A failed reading (the spend could not be read)
+ * shows "status unavailable" instead of the chip: its status is the backend's
+ * fail-open "ok", which says nothing about the spend.
  */
 export function VendorLimitReadingLine({
   t,
   reading,
   label,
 }: Readonly<{ t: Translation; reading: VendorLimitReading; label?: string }>) {
-  const figures = vendorLimitFigures(t, reading);
+  const figures = reading.failed ? null : vendorLimitFigures(t, reading);
   const reset = resetText(t, reading.reset);
   return (
     <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
@@ -65,7 +67,13 @@ export function VendorLimitReadingLine({
         </Typography>
       )}
       {figures && <Typography variant="body2">{figures}</Typography>}
-      <VendorLimitStatusChip t={t} status={reading.status} />
+      {reading.failed ? (
+        <Typography variant="caption" color="text.secondary">
+          {t.vendorLimitStatusUnavailable}
+        </Typography>
+      ) : (
+        <VendorLimitStatusChip t={t} status={reading.status} />
+      )}
       {reset && (
         <Typography variant="caption" color="text.secondary">
           {reset}

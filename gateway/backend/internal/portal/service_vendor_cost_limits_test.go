@@ -421,3 +421,68 @@ func (e *vendorLimitsEnv) accountLimit(account string, scope routing.VendorCostL
 		e.t.Fatal(err)
 	}
 }
+
+// A per-user cap in EUR over USD cost with no currency factor counts that cost
+// 0, as the enforcement does, and says so: each affected row and the per-user
+// scope carry conversion_missing, so the owner sees why the cap never fires.
+func TestVendorAccountLimitsUserRowsConversionMissing(t *testing.T) {
+	e := newVendorLimitsEnv(t)
+	owner := token(vendorAuthzOwnerID)
+	e.row("m1", vendorMemberID, "", 3, e.now.Add(-time.Hour))
+
+	got, err := e.svc.SetVendorAccountLimits(e.ctx, owner, e.acc.ID, VendorAccountLimitsInput{
+		PerUser: &VendorCostLimitDTO{Amount: 1, Currency: "EUR"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Users) != 1 || got.Users[0].Spend != 0 || got.Users[0].Status != "ok" || !got.Users[0].ConversionMissing {
+		t.Fatalf("users = %+v, want the member at 0 with conversion_missing", got.Users)
+	}
+	if !got.PerUserConversionMissing {
+		t.Errorf("per_user_conversion_missing = false, want true")
+	}
+	enforced, err := e.svc.VendorLimitsFor(e.ctx, e.member, e.acc.ID)
+	if err != nil || len(enforced) != 1 || !enforced[0].ConversionMissing || enforced[0].Spend != 0 {
+		t.Fatalf("VendorLimitsFor = %+v, %v, want the same 0 with ConversionMissing", enforced, err)
+	}
+
+	// The cap in the cost's own currency needs no factor: no flag anywhere.
+	got, err = e.svc.SetVendorAccountLimits(e.ctx, owner, e.acc.ID, VendorAccountLimitsInput{
+		PerUser: &VendorCostLimitDTO{Amount: 1, Currency: "USD"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Users) != 1 || got.Users[0].Spend != 3 || got.Users[0].ConversionMissing || got.PerUserConversionMissing {
+		t.Fatalf("USD cap = %+v, want 3 $ and no conversion flag", got)
+	}
+}
+
+// A spend that could not be read reaches the DTO as failed, without a spend:
+// the fail-open "ok" status must not be shown as a statement about the spend.
+func TestVendorLimitReadingsCarryFailed(t *testing.T) {
+	e := newVendorLimitsEnv(t)
+	e.svc.vendorLimits.logf = func(string, ...any) {}
+	e.row("m1", vendorMemberID, "", 30, e.now.Add(-time.Hour))
+	e.accountLimit(e.acc.ID, routing.VendorCostLimitTotal, 10, "USD")
+	e.svc.usage = &vendorSpendUsage{Store: e.rec, err: errors.New("db down")}
+
+	view, err := e.svc.VendorAccountLimits(e.ctx, token(vendorAuthzOwnerID), e.acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr := view.TotalReading; tr == nil || !tr.Failed || tr.Spend != nil || tr.Amount == nil || *tr.Amount != 10 {
+		t.Fatalf("total_reading = %+v, want failed with the amount and no spend", tr)
+	}
+	mine, err := e.svc.MyVendorLimits(e.ctx, e.member)
+	if err != nil || len(mine) != 1 || !mine[0].Failed || mine[0].Spend != nil {
+		t.Fatalf("MyVendorLimits = %+v, %v, want one failed reading", mine, err)
+	}
+
+	// A reading that was read carries no failed flag.
+	read := vendorReadingDTO(VendorLimitReading{Kind: VendorLimitTotal, Spend: 3, Amount: 10, Status: VendorLimitOK}, true)
+	if read.Failed || read.Spend == nil {
+		t.Errorf("read reading = %+v", read)
+	}
+}

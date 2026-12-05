@@ -335,7 +335,8 @@ export type VendorLimitKind = 'budget' | 'per_user' | 'total';
 export type VendorLimitStatus = 'ok' | 'warning' | 'blocked';
 // One applicable limit with the spend of its current UTC period. spend and amount
 // are absent while they are hidden from the viewer (or the spend was unreadable);
-// status and reset are always there.
+// status and reset are always there. failed marks an unreadable spend: its status
+// is the backend's fail-open "ok" and is shown as unavailable, never as OK.
 export type VendorLimitReading = {
   kind: VendorLimitKind | string;
   account_id?: string;
@@ -347,6 +348,7 @@ export type VendorLimitReading = {
   tolerance_pct: number;
   status: VendorLimitStatus | string;
   conversion_missing?: boolean;
+  failed?: boolean;
 };
 export type VendorUserLimitRow = {
   key: string;
@@ -356,12 +358,16 @@ export type VendorUserLimitRow = {
   spend: number;
   currency: string;
   status: VendorLimitStatus | string;
+  // Cost in the other currency counted 0 for want of a conversion factor.
+  conversion_missing?: boolean;
 };
 export type VendorAccountLimits = {
   per_user: VendorCostLimit | null;
   total: VendorCostLimit | null;
   total_reading?: VendorLimitReading;
   users: VendorUserLimitRow[];
+  // Set when any users row has conversion_missing.
+  per_user_conversion_missing?: boolean;
 };
 // The PUT body replaces both scopes; null removes a scope's limit.
 export type VendorAccountLimitsInput = {

@@ -1350,6 +1350,26 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(screen.queryByText(/NaN|undefined/)).not.toBeInTheDocument();
       expect(screen.getAllByText(/\d+\.\d{2} \/ \d+\.\d{2}/)).toHaveLength(1);
     });
+
+    it('shows the member a failed reading as unavailable, not OK', async () => {
+      const { fakeApi } = renderView({ accounts: [member()] });
+      fakeApi.myVendorLimits.mockResolvedValue([
+        {
+          kind: 'per_user',
+          account_id: 'va_1',
+          amount: 10,
+          currency: 'EUR',
+          period: 'month',
+          reset: '2026-12-31T00:00:00Z',
+          tolerance_pct: 10,
+          status: 'ok',
+          failed: true,
+        },
+      ]);
+      await openDetail();
+      expect(await screen.findByText(t.vendorLimitStatusUnavailable)).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorLimitStatusOk)).not.toBeInTheDocument();
+    });
   });
 
   describe(`VendorAccountsView cost panels [${locale}]`, () => {

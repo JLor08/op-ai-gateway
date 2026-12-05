@@ -78,20 +78,30 @@ function ScopeRow({
   t,
   idBase,
   title,
+  hint,
   scope,
   onChange,
 }: Readonly<{
   t: Translation;
   idBase: string;
   title: string;
+  // A warning shown next to the title (the per-user scope's missing conversion factor).
+  hint?: string;
   scope: ScopeForm;
   onChange: (next: ScopeForm) => void;
 }>) {
   return (
     <Box sx={{ display: 'grid', gap: 1 }}>
-      <Typography variant="body2" sx={{ fontWeight: 600 }}>
-        {title}
-      </Typography>
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+        <Typography variant="body2" sx={{ fontWeight: 600 }}>
+          {title}
+        </Typography>
+        {hint && (
+          <Typography variant="caption" color="warning.main">
+            {hint}
+          </Typography>
+        )}
+      </Box>
       <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'flex-start' }}>
         <Box sx={{ minWidth: 150 }}>
           <Field
@@ -157,7 +167,9 @@ function ScopeRow({
  * The "Limits" panel of a vendor account's detail view: the owner's per-user cap
  * ("Pro Mitnutzer") and total cap ("Konto gesamt"), each an amount in EUR or USD per
  * day, week or month with a tolerance band, the current total against the total cap,
- * and per co-user the spend of the per-user cap's period with its status.
+ * and per co-user the spend of the per-user cap's period with its status. When the
+ * per-user cap's currency differs from cost on the account and no conversion factor is
+ * set, that cost counts 0 against the cap; the per-user scope then shows the hint.
  *
  * Mounted only for a viewer who may operate the account (the backend answers a member
  * 403). The PUT replaces both scopes and answers the full view; a scope with an empty
@@ -221,6 +233,7 @@ export function VendorAccountLimitsPanel({
               t={t}
               idBase="vendor-account-limits-per-user"
               title={t.vendorLimitsPerUser}
+              hint={limits.per_user_conversion_missing ? t.vendorLimitConversionMissing : undefined}
               scope={form.per_user}
               onChange={(next) => setForm({ ...form, per_user: next })}
             />

@@ -140,5 +140,59 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(within(bob).getByText(t.vendorLimitStatusBlocked)).toBeInTheDocument();
       expect(within(table).getByText(t.vendorLimitsDeletedUser)).toBeInTheDocument();
     });
+
+    it('shows the conversion hint next to the per-user scope when the backend flags it', async () => {
+      setup(locale, {
+        per_user: { amount: 50, currency: 'USD', period: 'month', tolerance_pct: 10 },
+        total: null,
+        users: [
+          {
+            key: 'u1',
+            label: 'Alice',
+            kind: 'user',
+            spend: 0,
+            currency: 'USD',
+            status: 'ok',
+            conversion_missing: true,
+          },
+        ],
+        per_user_conversion_missing: true,
+      });
+      const title = await screen.findByText(t.vendorLimitsPerUser);
+      const hint = screen.getByText(t.vendorLimitConversionMissing);
+      expect(title.parentElement).toContainElement(hint);
+    });
+
+    it('shows no conversion hint without the flag', async () => {
+      setup(locale, {
+        per_user: { amount: 50, currency: 'USD', period: 'month', tolerance_pct: 10 },
+        total: null,
+        users: [
+          { key: 'u1', label: 'Alice', kind: 'user', spend: 3, currency: 'USD', status: 'ok' },
+        ],
+      });
+      await screen.findByText(t.vendorLimitsPerUser);
+      expect(screen.queryByText(t.vendorLimitConversionMissing)).not.toBeInTheDocument();
+    });
+
+    it('shows a failed total reading as unavailable, not OK', async () => {
+      setup(locale, {
+        per_user: null,
+        total: { amount: 100, currency: 'EUR', period: 'month', tolerance_pct: 10 },
+        total_reading: {
+          kind: 'total',
+          amount: 100,
+          currency: 'EUR',
+          period: 'month',
+          reset: '2026-12-31T00:00:00Z',
+          tolerance_pct: 10,
+          status: 'ok',
+          failed: true,
+        },
+        users: [],
+      });
+      expect(await screen.findByText(t.vendorLimitStatusUnavailable)).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorLimitStatusOk)).not.toBeInTheDocument();
+    });
   });
 }
