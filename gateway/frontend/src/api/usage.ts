@@ -89,6 +89,11 @@ export type UsageEvent = {
   vendor_cost?: number | null;
   vendor_cost_unit?: 'EUR' | 'USD' | '';
   vendor_cost_method?: 'api_price' | 'learned' | 'fallback_learned' | 'manual' | 'none' | '';
+  // The factor a learned/manual price used (window-% or credits per $1 API-equivalent)
+  // and the USD of observed use it was learned from; null when none (list price rows,
+  // a manual factor has no evidence).
+  vendor_cost_factor?: number | null;
+  vendor_cost_evidence_usd?: number | null;
   // The energy of each host that served a llama.cpp RPC cluster request, head
   // first, resolved at read time; absent for every other row. A member server
   // the viewer may not see has no server_name and no cost, only its number.

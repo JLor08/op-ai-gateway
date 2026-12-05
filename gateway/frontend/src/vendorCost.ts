@@ -11,6 +11,8 @@ type CostRow = {
   vendor_cost?: number | null;
   vendor_cost_unit?: string;
   vendor_cost_method?: string;
+  vendor_cost_factor?: number | null;
+  vendor_cost_evidence_usd?: number | null;
 };
 
 // Methods whose vendor cost is an estimate, shown with an "≈" prefix.
@@ -84,7 +86,54 @@ export function vendorCostTooltip(row: CostRow, t: Translation): string | undefi
     t.vendorCostApiEquiv(formatUsd(row.api_equiv_usd ?? undefined)),
     methodLabel(method, t),
   ];
+  const factor = factorLabel(row, method, t);
+  if (factor) parts.push(factor);
   return parts.join(' · ');
+}
+
+// "Factor 2.5 (learned from $12.50 of use)" for an estimated row; a manual factor
+// has no evidence and shows the factor only. Undefined for a list-price row or when
+// the backend sent no factor.
+function factorLabel(row: CostRow, method: string, t: Translation): string | undefined {
+  if (!ESTIMATED_METHODS.has(method) || row.vendor_cost_factor == null) return undefined;
+  const factor = String(Number(row.vendor_cost_factor.toPrecision(4)));
+  const evidence = row.vendor_cost_evidence_usd;
+  if (method === 'manual' || evidence == null) return t.vendorCostFactor(factor);
+  return t.vendorCostFactorLearned(factor, evidence.toFixed(2));
+}
+
+type ReportFigures = {
+  cost: number;
+  cost_unit: string;
+  cost_usd_extra?: number;
+  estimated: boolean;
+};
+
+// A cost-report cost: the amount in its own unit ("EUR" or "USD"), a USD part that
+// could not be converted as a separate "+ $ x" (never summed into EUR), "≈ " for a
+// subscription share, and "—" when nothing is priced.
+export function formatReportCost(fig: ReportFigures): string {
+  const main =
+    fig.cost_unit === 'EUR'
+      ? formatCost(fig.cost, 'eur', 1)
+      : fig.cost_unit === 'USD'
+        ? formatUsd(fig.cost)
+        : '—';
+  const out = joinCostParts(main, formatUsd(fig.cost_usd_extra));
+  return out !== '—' && fig.estimated ? `≈ ${out}` : out;
+}
+
+// A money amount of the report's window and credit lines, in its own currency.
+export function formatReportMoney(amount: number, currency: string): string {
+  if (currency === 'EUR') return formatCost(amount, 'eur', 1);
+  if (currency === 'USD') return formatUsd(amount);
+  return '—';
+}
+
+// Whether the account's usage snapshot is a credit plan (a spend control counted in
+// credits): its manual price factor is then credits per $1, not window-% per $1.
+export function isCreditPlan(usage: { spend_unit: string } | null | undefined): boolean {
+  return (usage?.spend_unit ?? '').toLowerCase().startsWith('credit');
 }
 
 // Tooltip for an aggregate cost (group row / stat tile): energy vs providers,

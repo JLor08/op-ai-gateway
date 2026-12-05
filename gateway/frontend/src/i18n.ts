@@ -3863,6 +3863,55 @@ const de = {
   vendorCostUnpriced: (model: string) =>
     `Kein Preis für Modell ${model} — Override in den Systemeinstellungen anlegen`,
   vendorUnpricedNote: (n: number) => `${n} Anfragen ohne Preis nicht enthalten`,
+  vendorCostFactor: (factor: string) => `Faktor ${factor}`,
+  vendorCostFactorLearned: (factor: string, usd: string) =>
+    `Faktor ${factor} (aus ${usd} $ Nutzung gelernt)`,
+  vendorPriceTitle: 'Abo-Preis',
+  vendorPriceSave: 'Preis speichern',
+  vendorPriceMonthly: 'Preis pro Monat',
+  vendorPriceCurrency: 'Währung',
+  vendorPriceFactor: 'Fester Faktor (optional)',
+  vendorPriceFactorHelp:
+    'Wochen-% pro 1 $ API-Gegenwert, wird genutzt solange kein Faktor gelernt ist',
+  vendorPriceFactorHelpCredits:
+    'Credits pro 1 $ API-Gegenwert, wird genutzt solange kein Faktor gelernt ist',
+  vendorPriceAuto: 'Nutzung automatisch abrufen',
+  vendorPriceAutoHelp:
+    'Fragt die Nutzung beim Anbieter ab, solange über dieses Konto gearbeitet wird, höchstens alle 10 Minuten',
+  vendorPriceAutoFirstNote: 'Mit dem ersten gespeicherten Preis wird dies eingeschaltet.',
+  vendorPriceNoRateNote: 'Ohne Umrechnungskurs werden die Kosten dieses Kontos in $ angezeigt.',
+  vendorCostsTitle: 'Kosten',
+  vendorCostsPeriodLabel: 'Zeitraum',
+  vendorCostsPeriodDay: 'Tag',
+  vendorCostsPeriodWeek: 'Woche',
+  vendorCostsPeriodMonth: 'Monat',
+  vendorCostsBreakdownLabel: 'Aufschlüsselung',
+  vendorCostsByModel: 'nach Modell',
+  vendorCostsByUser: 'nach Benutzer',
+  vendorCostsColPeriod: 'Zeitraum',
+  vendorCostsColRequests: 'Anfragen',
+  vendorCostsColApiEquiv: 'API-Gegenwert',
+  vendorCostsColCost: 'Kosten',
+  vendorCostsColModel: 'Modell',
+  vendorCostsColUser: 'Benutzer',
+  vendorCostsEmpty: 'Keine Anfragen in diesem Zeitraum.',
+  vendorCostsSubscriptionLine: (month: string, usd: string, price: string, ratio: string) =>
+    `Abo-Wert ${month}: API-Gegenwert ${usd} $ bei ${price} Abo-Preis → ${ratio}×`,
+  vendorCostsSubscriptionLineNoRatio: (month: string, usd: string, price: string) =>
+    `Abo-Wert ${month}: API-Gegenwert ${usd} $ bei ${price} Abo-Preis`,
+  vendorCostsWindowLine: (date: string, pct: string, observed: string, gateway: string) =>
+    `Fenster bis ${date}: ${pct} % verbraucht ≈ ${observed}, davon über Gateway ≈ ${gateway}`,
+  vendorCostsCreditsLine: (date: string, used: string, limit: string, cost: string) =>
+    `Credits bis ${date}: ${used}/${limit} ≈ ${cost}`,
+  vendorCostsEstimateNote: '≈ geschätzt aus dem Nutzungsfenster des Anbieters',
+  vendorCostsDeletedUser: (id: string) => `Gelöschter Benutzer (${id})`,
+  vendorCostsDeletedService: (id: string) => `Gelöschter Dienst (${id})`,
+  vendorCostsNoUser: 'Ohne Benutzer',
+  vendorCostMonthLine: (month: string, cost: string, usd: string) =>
+    `${month}: ${cost} · API-Gegenwert ${usd} $`,
+  errorVendorPriceInvalid:
+    'Ungültiger Preis: Preis und Faktor müssen positiv sein, die Währung EUR oder USD',
+  errorVendorCostInvalidQuery: 'Ungültige Abfrage des Kostenberichts',
   vendorCostMethodApiPrice: 'Preis laut Preisliste',
   vendorCostMethodLearned: 'Geschätzt (aus Kontingent gelernt)',
   vendorCostMethodFallbackLearned: 'Geschätzt (Ersatz-Lernwert)',
@@ -8128,6 +8177,54 @@ const en: PortalMessages = {
   vendorCostUnpriced: (model: string) =>
     `No price for model ${model} — add an override in the system settings`,
   vendorUnpricedNote: (n: number) => `${n} requests without a price not included`,
+  vendorCostFactor: (factor: string) => `Factor ${factor}`,
+  vendorCostFactorLearned: (factor: string, usd: string) =>
+    `Factor ${factor} (learned from $${usd} of use)`,
+  vendorPriceTitle: 'Subscription price',
+  vendorPriceSave: 'Save price',
+  vendorPriceMonthly: 'Price per month',
+  vendorPriceCurrency: 'Currency',
+  vendorPriceFactor: 'Fixed factor (optional)',
+  vendorPriceFactorHelp: 'Window-% per $1 API-equivalent, used until a factor has been learned',
+  vendorPriceFactorHelpCredits:
+    'Credits per $1 API-equivalent, used until a factor has been learned',
+  vendorPriceAuto: 'Fetch usage automatically',
+  vendorPriceAutoHelp:
+    'Asks the provider for usage while this account is in use, at most every 10 minutes',
+  vendorPriceAutoFirstNote: 'Saving the first price turns this on.',
+  vendorPriceNoRateNote: "Without an exchange rate this account's costs are shown in $.",
+  vendorCostsTitle: 'Costs',
+  vendorCostsPeriodLabel: 'Period',
+  vendorCostsPeriodDay: 'Day',
+  vendorCostsPeriodWeek: 'Week',
+  vendorCostsPeriodMonth: 'Month',
+  vendorCostsBreakdownLabel: 'Breakdown',
+  vendorCostsByModel: 'by model',
+  vendorCostsByUser: 'by user',
+  vendorCostsColPeriod: 'Period',
+  vendorCostsColRequests: 'Requests',
+  vendorCostsColApiEquiv: 'API-equivalent',
+  vendorCostsColCost: 'Cost',
+  vendorCostsColModel: 'Model',
+  vendorCostsColUser: 'User',
+  vendorCostsEmpty: 'No requests in this period.',
+  vendorCostsSubscriptionLine: (month: string, usd: string, price: string, ratio: string) =>
+    `Subscription value ${month}: API-equivalent $${usd} at ${price} price → ${ratio}×`,
+  vendorCostsSubscriptionLineNoRatio: (month: string, usd: string, price: string) =>
+    `Subscription value ${month}: API-equivalent $${usd} at ${price} price`,
+  vendorCostsWindowLine: (date: string, pct: string, observed: string, gateway: string) =>
+    `Window until ${date}: ${pct}% used ≈ ${observed}, via gateway ≈ ${gateway}`,
+  vendorCostsCreditsLine: (date: string, used: string, limit: string, cost: string) =>
+    `Credits until ${date}: ${used}/${limit} ≈ ${cost}`,
+  vendorCostsEstimateNote: "≈ estimated from the provider's usage window",
+  vendorCostsDeletedUser: (id: string) => `Deleted user (${id})`,
+  vendorCostsDeletedService: (id: string) => `Deleted service (${id})`,
+  vendorCostsNoUser: 'No user',
+  vendorCostMonthLine: (month: string, cost: string, usd: string) =>
+    `${month}: ${cost} · API-equivalent $${usd}`,
+  errorVendorPriceInvalid:
+    'Invalid price: the price and the factor must be positive, the currency EUR or USD',
+  errorVendorCostInvalidQuery: 'Invalid cost report query',
   vendorCostMethodApiPrice: 'Price list',
   vendorCostMethodLearned: 'Estimated (learned from quota)',
   vendorCostMethodFallbackLearned: 'Estimated (fallback learned value)',

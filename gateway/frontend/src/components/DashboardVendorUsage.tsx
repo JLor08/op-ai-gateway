@@ -10,6 +10,8 @@ import { usePolledFetch } from './shared/usePolledFetch';
 import { vendorLabel } from './shared/vendorLabel';
 import { vendorStatusBadge, vendorStatusLabel } from './shared/vendorStatus';
 import { VendorAccountUsageRows, visibleUsageRows } from './VendorAccountUsageRows';
+import { vendorAccountAccess } from './shared/vendorAccountAccess';
+import { formatReportCost } from '../vendorCost';
 
 // How often the stored snapshots are re-read while the dashboard is open. The list
 // read is a database read of what the gateway already learned from the requests it
@@ -26,7 +28,56 @@ function canReportUsage(account: VendorAccount): boolean {
   return account.auth_type === 'api_key' || account.subscription_connected;
 }
 
-function UsageCard({ t, account }: Readonly<{ t: Translation; account: VendorAccount }>) {
+/**
+ * The card's "December: ≈ EUR 5.00 · API-equivalent $12.50" line: this month's cost
+ * report of an account the viewer may operate (the owner, a co-manager of a shared
+ * account; the backend answers anyone else 403, so nobody else is asked). It is
+ * polled on the same one-minute cadence as the list and is auxiliary: while it is
+ * unread, failed or empty the line is simply absent.
+ */
+function MonthCostLine({
+  t,
+  api,
+  accountId,
+}: Readonly<{ t: Translation; api: Pick<PortalApi, 'getVendorAccountCosts'>; accountId: string }>) {
+  const { data } = usePolledFetch(
+    // async: a rejected or missing call is a rejected promise, never a throw.
+    async () => {
+      const now = new Date();
+      return api.getVendorAccountCosts(accountId, {
+        period: 'month',
+        from: new Date(now.getFullYear(), now.getMonth(), 1).toISOString(),
+        to: now.toISOString(),
+        // Minutes east of UTC at `to`; getTimezoneOffset counts west.
+        tzOffset: -now.getTimezoneOffset(),
+      });
+    },
+    [api, accountId],
+    { intervalMs: USAGE_POLL_MS, live: true },
+  );
+  const row = data?.rows.at(-1);
+  if (!row) return null;
+  const cost = formatReportCost(row);
+  if (cost === '—' && row.api_equiv_usd <= 0) return null;
+  const month = new Date().toLocaleDateString(undefined, { month: 'long' });
+  return (
+    <Typography variant="body2" color="text.secondary">
+      {t.vendorCostMonthLine(month, cost, row.api_equiv_usd.toFixed(2))}
+    </Typography>
+  );
+}
+
+function UsageCard({
+  t,
+  api,
+  account,
+}: Readonly<{
+  t: Translation;
+  api: Pick<PortalApi, 'getVendorAccountCosts'>;
+  account: VendorAccount;
+}>) {
+  // Operate rights only (viewerIsAdmin does not affect them).
+  const canSeeCosts = vendorAccountAccess(account, false).canOperate;
   const headingId = `dashboard-vendor-usage-${account.id}`;
   return (
     <Paper
@@ -59,6 +110,7 @@ function UsageCard({ t, account }: Readonly<{ t: Translation; account: VendorAcc
         </Typography>
       </Box>
       {account.usage && <VendorAccountUsageRows t={t} usage={account.usage} dense />}
+      {canSeeCosts && <MonthCostLine t={t} api={api} accountId={account.id} />}
     </Paper>
   );
 }
@@ -84,7 +136,7 @@ function UsageCard({ t, account }: Readonly<{ t: Translation; account: VendorAcc
 export function DashboardVendorUsage({
   t,
   api,
-}: Readonly<{ t: Translation; api: Pick<PortalApi, 'vendorAccounts'> }>) {
+}: Readonly<{ t: Translation; api: Pick<PortalApi, 'vendorAccounts' | 'getVendorAccountCosts'> }>) {
   const { data } = usePolledFetch(() => api.vendorAccounts(), [api], {
     intervalMs: USAGE_POLL_MS,
     live: true,
@@ -108,7 +160,7 @@ export function DashboardVendorUsage({
           }}
         >
           {accounts.map((account) => (
-            <UsageCard key={account.id} t={t} account={account} />
+            <UsageCard key={account.id} t={t} api={api} account={account} />
           ))}
         </Box>
       </Panel>

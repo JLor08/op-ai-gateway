@@ -278,6 +278,15 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       updateVendorAccountGroup: vi.fn<PortalApi['updateVendorAccountGroup']>(),
       deleteVendorAccountGroup: vi.fn<PortalApi['deleteVendorAccountGroup']>(),
       setVendorAccountGroupMembers: vi.fn<PortalApi['setVendorAccountGroupMembers']>(),
+      // The cost panels (price form + costs report) of an operable account.
+      getVendorAccountPrice: vi.fn<PortalApi['getVendorAccountPrice']>(async () => ({
+        current: null,
+        history: [],
+        usd_convertible: true,
+        auto_usage_refresh: false,
+      })),
+      setVendorAccountPrice: vi.fn<PortalApi['setVendorAccountPrice']>(),
+      getVendorAccountCosts: vi.fn<PortalApi['getVendorAccountCosts']>(async () => ({ rows: [] })),
       leaveVendorAccountResourceGroup: vi.fn<PortalApi['leaveVendorAccountResourceGroup']>(
         async () => ({ ok: true }),
       ),
@@ -1209,6 +1218,16 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(fakeApi.vendorAccountAdminGroupCandidates).not.toHaveBeenCalled();
     });
 
+    it('mounts no price form or cost panel for a member and reads neither', async () => {
+      const { fakeApi } = renderView({ accounts: [member()] });
+      await openDetail();
+      await screen.findByRole('region', { name: t.vendorAccountMemberTitle });
+      expect(screen.queryByRole('region', { name: t.vendorPriceTitle })).not.toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: t.vendorCostsTitle })).not.toBeInTheDocument();
+      expect(fakeApi.getVendorAccountPrice).not.toHaveBeenCalled();
+      expect(fakeApi.getVendorAccountCosts).not.toHaveBeenCalled();
+    });
+
     it('shows the usage figures read-only when the owner shared them, with no refresh', async () => {
       const { fakeApi } = renderView({
         accounts: [
@@ -1252,6 +1271,34 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await screen.findByRole('region', { name: t.vendorAccountMemberTitle });
 
       expect(screen.queryByLabelText(t.vendorAccountBaseUrlLabel)).not.toBeInTheDocument();
+    });
+  });
+
+  describe(`VendorAccountsView cost panels [${locale}]`, () => {
+    it('mounts the price form and the costs panel for the owner of a subscription', async () => {
+      const { fakeApi } = renderView({
+        accounts: [makeVendorAccount({ ...OPENAI_SUBSCRIPTION })],
+      });
+      await openDetail();
+      expect(await screen.findByRole('region', { name: t.vendorPriceTitle })).toBeInTheDocument();
+      expect(await screen.findByRole('region', { name: t.vendorCostsTitle })).toBeInTheDocument();
+      await waitFor(() => expect(fakeApi.getVendorAccountPrice).toHaveBeenCalledWith('va_oai_sub'));
+      await waitFor(() => expect(fakeApi.getVendorAccountCosts).toHaveBeenCalled());
+    });
+
+    it('mounts them for a co-manager of a shared subscription too', async () => {
+      renderView({ accounts: [managed({ ...OPENAI_SUBSCRIPTION })] });
+      await openDetail();
+      expect(await screen.findByRole('region', { name: t.vendorPriceTitle })).toBeInTheDocument();
+      expect(await screen.findByRole('region', { name: t.vendorCostsTitle })).toBeInTheDocument();
+    });
+
+    it('offers only the costs panel for an api-key account, which has no subscription price', async () => {
+      const { fakeApi } = renderView({ accounts: [makeVendorAccount()] });
+      await openDetail();
+      expect(await screen.findByRole('region', { name: t.vendorCostsTitle })).toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: t.vendorPriceTitle })).not.toBeInTheDocument();
+      expect(fakeApi.getVendorAccountPrice).not.toHaveBeenCalled();
     });
   });
 }

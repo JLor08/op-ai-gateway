@@ -300,6 +300,15 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       updateVendorAccountGroup: vi.fn<PortalApi['updateVendorAccountGroup']>(),
       deleteVendorAccountGroup: vi.fn<PortalApi['deleteVendorAccountGroup']>(),
       setVendorAccountGroupMembers: vi.fn<PortalApi['setVendorAccountGroupMembers']>(),
+      // The cost panels (price form + costs report) of an operable account.
+      getVendorAccountPrice: vi.fn<PortalApi['getVendorAccountPrice']>(async () => ({
+        current: null,
+        history: [],
+        usd_convertible: true,
+        auto_usage_refresh: false,
+      })),
+      setVendorAccountPrice: vi.fn<PortalApi['setVendorAccountPrice']>(),
+      getVendorAccountCosts: vi.fn<PortalApi['getVendorAccountCosts']>(async () => ({ rows: [] })),
       leaveVendorAccountResourceGroup: vi.fn<PortalApi['leaveVendorAccountResourceGroup']>(
         async () => ({ ok: true }),
       ),

@@ -3,7 +3,13 @@
 
 import { describe, expect, it } from 'vitest';
 import { messages } from './i18n';
-import { combinedCostEur, formatCombinedCost, vendorCostTooltip } from './vendorCost';
+import {
+  combinedCostEur,
+  formatCombinedCost,
+  formatReportCost,
+  isCreditPlan,
+  vendorCostTooltip,
+} from './vendorCost';
 
 describe('combinedCostEur', () => {
   it('adds a EUR vendor cost to the energy cost', () => {
@@ -91,5 +97,77 @@ describe('vendorCostTooltip', () => {
     expect(vendorCostTooltip({ model: 'gpt-x', vendor_cost_method: 'none' }, messages.de)).toBe(
       'Kein Preis für Modell gpt-x — Override in den Systemeinstellungen anlegen',
     );
+  });
+});
+
+describe('vendorCostTooltip factor and evidence', () => {
+  const base = { model: 'm', api_equiv_usd: 0.01, vendor_cost: 0.009, vendor_cost_unit: 'EUR' };
+  it('shows the learned factor with its evidence', () => {
+    const s = vendorCostTooltip(
+      {
+        ...base,
+        vendor_cost_method: 'learned',
+        vendor_cost_factor: 2.5,
+        vendor_cost_evidence_usd: 12.5,
+      },
+      messages.en,
+    );
+    expect(s).toContain('Factor 2.5 (learned from $12.50 of use)');
+    const de = vendorCostTooltip(
+      {
+        ...base,
+        vendor_cost_method: 'fallback_learned',
+        vendor_cost_factor: 2.5,
+        vendor_cost_evidence_usd: 12.5,
+      },
+      messages.de,
+    );
+    expect(de).toContain('Faktor 2.5 (aus 12.50 $ Nutzung gelernt)');
+  });
+  it('shows only the factor for a manual row', () => {
+    const s = vendorCostTooltip(
+      {
+        ...base,
+        vendor_cost_method: 'manual',
+        vendor_cost_factor: 3,
+        vendor_cost_evidence_usd: null,
+      },
+      messages.en,
+    );
+    expect(s).toContain('Factor 3');
+    expect(s).not.toContain('learned from');
+  });
+  it('shows no factor for a list price row or a missing factor', () => {
+    expect(
+      vendorCostTooltip(
+        { ...base, vendor_cost_method: 'api_price', vendor_cost_factor: 2 },
+        messages.en,
+      ),
+    ).not.toContain('Factor');
+    expect(
+      vendorCostTooltip({ ...base, vendor_cost_method: 'learned' }, messages.en),
+    ).not.toContain('Factor');
+  });
+});
+
+describe('formatReportCost', () => {
+  it('formats EUR, marks an estimate and keeps unconvertible USD separate', () => {
+    expect(formatReportCost({ cost: 1.5, cost_unit: 'EUR', estimated: true })).toBe('≈ € 1.5000');
+    expect(
+      formatReportCost({ cost: 1.5, cost_unit: 'EUR', cost_usd_extra: 2, estimated: false }),
+    ).toBe('€ 1.5000 + $ 2.0000');
+    expect(formatReportCost({ cost: 3, cost_unit: 'USD', estimated: false })).toBe('$ 3.0000');
+  });
+  it('is an em dash when nothing is priced', () => {
+    expect(formatReportCost({ cost: 0, cost_unit: '', estimated: true })).toBe('—');
+  });
+});
+
+describe('isCreditPlan', () => {
+  it('detects a spend control in credits', () => {
+    expect(isCreditPlan({ spend_unit: 'credit' })).toBe(true);
+    expect(isCreditPlan({ spend_unit: 'Credits' })).toBe(true);
+    expect(isCreditPlan({ spend_unit: 'USD' })).toBe(false);
+    expect(isCreditPlan(undefined)).toBe(false);
   });
 });
