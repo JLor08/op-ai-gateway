@@ -6,7 +6,6 @@ package portal
 import (
 	"context"
 	"errors"
-	"math"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"time"
@@ -144,13 +143,13 @@ func (s *Service) authorizeVendorAccountPrice(ctx context.Context, principal aut
 // currency is matched case-sensitively; NaN and Inf are refused although the
 // JSON decoder cannot produce them, since internal callers can.
 func validateVendorPrice(in VendorAccountPriceInput, now time.Time) (time.Time, error) {
-	if !(in.MonthlyPrice > 0) || math.IsInf(in.MonthlyPrice, 0) {
+	if !finite(in.MonthlyPrice) || in.MonthlyPrice <= 0 {
 		return time.Time{}, ErrVendorPriceInvalid
 	}
 	if in.Currency != "EUR" && in.Currency != "USD" {
 		return time.Time{}, ErrVendorPriceInvalid
 	}
-	if f := in.ManualFactor; f != nil && (!(*f > 0) || math.IsInf(*f, 0)) {
+	if f := in.ManualFactor; f != nil && (!finite(*f) || *f <= 0) {
 		return time.Time{}, ErrVendorPriceInvalid
 	}
 	if in.ValidFrom == nil {

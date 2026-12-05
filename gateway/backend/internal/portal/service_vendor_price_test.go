@@ -190,6 +190,7 @@ func TestVendorAccountPriceValidation(t *testing.T) {
 		"negative price": {MonthlyPrice: -5, Currency: "EUR"},
 		"nan price":      {MonthlyPrice: nan, Currency: "EUR"},
 		"inf price":      {MonthlyPrice: inf, Currency: "EUR"},
+		"-inf price":     {MonthlyPrice: -inf, Currency: "EUR"},
 		"currency CHF":   {MonthlyPrice: 5, Currency: "CHF"},
 		"lower currency": {MonthlyPrice: 5, Currency: "eur"},
 		"empty currency": {MonthlyPrice: 5},

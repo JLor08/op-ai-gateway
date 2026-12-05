@@ -17,6 +17,10 @@ import (
 // limit while it reads.
 const priceListUploadMaxBody = 21 << 20
 
+// codePriceListInvalid is the error code of a price list (or upload request)
+// that cannot be read.
+const codePriceListInvalid = "price_list.invalid"
+
 // writePriceListError maps the price-list service errors to HTTP statuses.
 func writePriceListError(w http.ResponseWriter, err error) {
 	var tooLarge *http.MaxBytesError
@@ -26,7 +30,7 @@ func writePriceListError(w http.ResponseWriter, err error) {
 	case errors.Is(err, portal.ErrPriceListTooLarge), errors.As(err, &tooLarge):
 		writeJSON(w, http.StatusBadRequest, apierror.Response("price_list.too_large", "price list exceeds the 20 MB limit", ""))
 	case errors.Is(err, portal.ErrPriceListInvalid):
-		writeJSON(w, http.StatusBadRequest, apierror.Response("price_list.invalid", err.Error(), ""))
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codePriceListInvalid, err.Error(), ""))
 	case errors.Is(err, portal.ErrPricingSourceURLInvalid):
 		writeJSON(w, http.StatusBadRequest, apierror.Response("system.pricing_source_url_invalid", "price list URL must be an absolute http or https URL", ""))
 	case errors.Is(err, portal.ErrPriceListFetchFailed):
@@ -94,13 +98,13 @@ func (s *Server) handlePriceListUpload(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, priceListUploadMaxBody)
 	mr, err := r.MultipartReader()
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, apierror.Response("price_list.invalid", "request must be multipart/form-data with a file field", ""))
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codePriceListInvalid, "request must be multipart/form-data with a file field", ""))
 		return
 	}
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
-			writeJSON(w, http.StatusBadRequest, apierror.Response("price_list.invalid", "multipart field \"file\" is missing", ""))
+			writeJSON(w, http.StatusBadRequest, apierror.Response(codePriceListInvalid, "multipart field \"file\" is missing", ""))
 			return
 		}
 		if err != nil {

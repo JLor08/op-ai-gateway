@@ -27,6 +27,9 @@ const defaultUnpricedEventsLimit = 500
 // hand-built SELECTs below that read the usage_events table aliased as "e".
 const usageEventsFromClause = " from usage_events as e"
 
+// sqlGroupBy opens the group-by clause of the aggregate reads.
+const sqlGroupBy = " group by "
+
 // energyMaxRequestWindow bounds how far UsageEventsForServerWindow widens its
 // underlying created_at fetch on BOTH sides of [from,to], to catch a
 // long-running sibling request whose OWN [created_at-latency, created_at]
@@ -937,7 +940,7 @@ func (s *SQLiteStore) EnergyByServer(ctx context.Context, q usage.Query) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("energy by server: %w", err)
 	}
-	rows, err := s.query(ctx, "select "+pricing.host+", sum("+pricing.wh+") from usage_events as e"+pricing.join+where+" group by "+pricing.host, args...)
+	rows, err := s.query(ctx, "select "+pricing.host+", sum("+pricing.wh+") from usage_events as e"+pricing.join+where+sqlGroupBy+pricing.host, args...)
 	if err != nil {
 		return nil, fmt.Errorf("energy by server: %w", err)
 	}
@@ -1261,7 +1264,7 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 			" sum(e.input_tokens), sum(e.output_tokens), sum(e.cached_tokens), sum(e.cache_write_tokens),"+
 			" min(e.created_at), max(e.created_at)"+
 			usageEventsFromClause+where+
-			" group by "+groupKey+"e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes",
+			sqlGroupBy+groupKey+"e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes",
 		args...)
 	if err != nil {
 		return nil, fmt.Errorf("vendor token sums: %w", err)
@@ -1361,7 +1364,7 @@ func (s *SQLiteStore) memberPartBuckets(ctx context.Context, col, where string, 
 	}
 	rows, err := s.query(ctx, "select "+keyExpr+", p.server_id, sum(p.wh)"+usageEventsFromClause+
 		" join usage_event_energy_parts as p on p.event_id = e.id and p.server_id <> e.host"+where+
-		" group by "+groupExpr, args...)
+		sqlGroupBy+groupExpr, args...)
 	if err != nil {
 		return nil, fmt.Errorf("usage member parts: %w", err)
 	}
