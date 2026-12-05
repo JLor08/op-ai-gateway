@@ -258,6 +258,7 @@ type API interface {
 	SetVendorAccountAdminGroups(context.Context, auth.Token, string, []string) (VendorAccountDTO, error)
 	SetVendorAccountShareLevel(context.Context, auth.Token, string, SetVendorAccountShareLevelRequest) (VendorAccountDTO, error)
 	SetVendorAccountShareUsage(context.Context, auth.Token, string, SetVendorAccountShareUsageRequest) (VendorAccountDTO, error)
+	SetVendorAccountPrice(context.Context, auth.Token, string, VendorAccountPriceInput) (VendorAccountPriceDTO, error)
 	SetVendorAccountDecisionEmulation(context.Context, auth.Token, string, SetVendorAccountDecisionEmulationRequest) (VendorAccountDTO, error)
 	SyncApplicationModels(context.Context, auth.Token, string) (SyncResultDTO, error)
 	SyncApplicationModelsForApp(context.Context, routing.AIServer, routing.Application) (SyncResultDTO, error)
@@ -291,6 +292,7 @@ type API interface {
 	UserPreferences(context.Context, string) (map[string]json.RawMessage, error)
 	UserTokens(context.Context, auth.Token, string) (TokenListResponse, error)
 	VendorAccountAdminGroupCandidates(context.Context, auth.Token) ([]AdminGroupCandidateDTO, error)
+	VendorAccountPrice(context.Context, auth.Token, string) (VendorAccountPriceDTO, error)
 	VendorAccountResourceGroups(context.Context, auth.Token, string) ([]VendorAccountResourceGroupDTO, error)
 	VendorAccountRoutingMode(context.Context) string
 	VendorAccountSharingEnabled(context.Context) bool

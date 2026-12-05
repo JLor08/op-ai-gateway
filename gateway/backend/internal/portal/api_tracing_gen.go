@@ -2675,6 +2675,18 @@ func (_d *APIWithTracing) SetVendorAccountGroupMembers(ctx context.Context, t1 a
 	return _d.API.SetVendorAccountGroupMembers(ctx, t1, s1, sa1)
 }
 
+func (_d *APIWithTracing) SetVendorAccountPrice(ctx context.Context, t1 auth.Token, s1 string, v1 VendorAccountPriceInput) (v2 VendorAccountPriceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetVendorAccountPrice")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetVendorAccountPrice(ctx, t1, s1, v1)
+}
+
 func (_d *APIWithTracing) SetVendorAccountShareLevel(ctx context.Context, t1 auth.Token, s1 string, s2 SetVendorAccountShareLevelRequest) (v1 VendorAccountDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetVendorAccountShareLevel")
 	defer span.End()
@@ -3019,6 +3031,18 @@ func (_d *APIWithTracing) VendorAccountAdminGroupCandidates(ctx context.Context,
 		}
 	}()
 	return _d.API.VendorAccountAdminGroupCandidates(ctx, t1)
+}
+
+func (_d *APIWithTracing) VendorAccountPrice(ctx context.Context, t1 auth.Token, s1 string) (v1 VendorAccountPriceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VendorAccountPrice")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.VendorAccountPrice(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) VendorAccountResourceGroups(ctx context.Context, t1 auth.Token, s1 string) (va1 []VendorAccountResourceGroupDTO, err error) {

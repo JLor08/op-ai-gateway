@@ -64,6 +64,10 @@ const (
 	// codeVendorAccountUsageRefreshFailed is the uncategorized fallback of the
 	// dedicated usage refresh (POST .../usage/refresh): a store failure.
 	codeVendorAccountUsageRefreshFailed = "vendor_account.usage_refresh_failed"
+
+	// codeVendorAccountPriceFailed is the uncategorized fallback of the price
+	// endpoint (GET/PUT .../price): a store failure.
+	codeVendorAccountPriceFailed = "vendor_account.price_failed"
 )
 
 // handlePortalVendorAccountsEnabled reports four booleans for any portal user
@@ -152,6 +156,7 @@ func (s *Server) handlePortalVendorAccounts(w http.ResponseWriter, r *http.Reque
 // test-connection action "/api/portal/vendor-accounts/{id}/check" (POST), the
 // model-discovery action "/api/portal/vendor-accounts/{id}/models/refresh" (POST),
 // the usage-pull action "/api/portal/vendor-accounts/{id}/usage/refresh" (POST) and
+// the subscription price "/api/portal/vendor-accounts/{id}/price" (GET / PUT) and
 // the share-level lifecycle "/api/portal/vendor-accounts/{id}/share-level" (PUT) and
 // the management-group assignment "/api/portal/vendor-accounts/{id}/admin-groups" (PUT) and
 // the owner's resource-group self-service "/api/portal/vendor-accounts/{id}/resource-groups"
@@ -212,6 +217,10 @@ func (s *Server) routeVendorAccountSubpath(w http.ResponseWriter, r *http.Reques
 	}
 	if len(parts) == 3 && parts[0] != "" && parts[1] == "usage" && parts[2] == "refresh" {
 		s.handlePortalVendorAccountUsageRefresh(w, r, token, parts[0])
+		return true
+	}
+	if len(parts) == 2 && parts[0] != "" && parts[1] == "price" {
+		s.handlePortalVendorAccountPrice(w, r, token, parts[0])
 		return true
 	}
 	if len(parts) == 2 && parts[0] != "" && parts[1] == "share-level" {
@@ -288,6 +297,44 @@ func (s *Server) handlePortalVendorAccountPatch(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeJSON(w, http.StatusOK, dto)
+}
+
+// handlePortalVendorAccountPrice serves .../price: GET returns the account's
+// subscription price history (current entry, history, whether USD converts, the
+// auto-pull switch), PUT appends a price ({"monthly_price", "currency": "EUR"|"USD",
+// "manual_factor"?, "valid_from"? (RFC 3339), "auto_usage_refresh"?}) and returns the
+// same view. The handler only decodes; portal.Service runs the read and operate gates
+// (owner, or a CM of a shared account; a member is 403, a stranger 404) and the
+// validation (400 vendor_price.invalid).
+func (s *Server) handlePortalVendorAccountPrice(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	switch r.Method {
+	case http.MethodGet:
+		dto, err := s.Portal.VendorAccountPrice(r.Context(), token, id)
+		if err != nil {
+			writePortalVendorAccountError(w, err, codeVendorAccountPriceFailed)
+			return
+		}
+		writeJSON(w, http.StatusOK, dto)
+	case http.MethodPut:
+		raw, ok := readRawJSON(w, r)
+		if !ok {
+			return
+		}
+		var in portal.VendorAccountPriceInput
+		if err := json.Unmarshal(raw, &in); err != nil {
+			writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+			return
+		}
+		dto, err := s.Portal.SetVendorAccountPrice(r.Context(), token, id, in)
+		if err != nil {
+			writePortalVendorAccountError(w, err, codeVendorAccountPriceFailed)
+			return
+		}
+		writeJSON(w, http.StatusOK, dto)
+	default:
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPut)
+		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
+	}
 }
 
 // handlePortalVendorAccountShareLevel (PUT .../share-level) moves an account to the
@@ -751,6 +798,8 @@ var portalVendorAccountErrRows = []errRow{
 	// answered only AFTER the 404/403 gate, so none of them confirms an account to a
 	// caller who may not see it (the level's own shape is account-independent).
 	{err: portal.ErrVendorAccountShareLevelInvalid, status: http.StatusBadRequest, code: "vendor_account.share_level_invalid", msg: "the share level must be none, shared or full"},
+	// A rejected subscription price (PUT .../price), answered after the 404/403 gate.
+	{err: portal.ErrVendorPriceInvalid, status: http.StatusBadRequest, code: "vendor_price.invalid", msg: "monthly_price must be a positive number, currency EUR or USD, manual_factor positive, and valid_from an RFC 3339 time at most one year ahead"},
 	{err: portal.ErrVendorAccountShareUsageEnabledRequired, status: http.StatusBadRequest, code: codeRequestInvalidJSON, msg: "enabled is required"},
 	{err: portal.ErrVendorAccountDecisionEmulationEnabledRequired, status: http.StatusBadRequest, code: codeRequestInvalidJSON, msg: "enabled is required"},
 	{err: portal.ErrVendorAccountDecisionEmulationUnsupported, status: http.StatusConflict, code: "vendor_account.decision_emulation_unsupported", msg: "decision emulation is available only on an OpenAI subscription account"},
