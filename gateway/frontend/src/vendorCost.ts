@@ -3,6 +3,7 @@
 
 import { formatCost, formatUsd, type CurrencyUnit } from './currency';
 import type { Translation } from './components/shared/types';
+import type { CompareModel } from './api';
 
 type CostRow = {
   model?: string;
@@ -175,4 +176,45 @@ export function monthLabel(yearMonth: string, withYear = true): string {
     month: 'long',
     ...(withYear ? { year: 'numeric' as const } : {}),
   });
+}
+
+// A compare cost (USD at the compare model's API price) in the chosen unit: the
+// USD figure is converted by the EUR factor when there is one, else shown as
+// USD. "≈ " marks a simulated cache split; "—" when the row or group has none.
+export function formatCompareCost(
+  usd: number | null | undefined,
+  estimated: boolean | undefined,
+  unit: CurrencyUnit,
+  factor: number,
+): string {
+  if (usd == null) return '—';
+  const text = factor > 0 ? formatCost(usd / factor, unit, factor) : formatUsd(usd);
+  return markEstimate(text, estimated);
+}
+
+// A USD price per 1M tokens: at least two and at most four decimals.
+function formatPriceUsd(price: number): string {
+  return `$ ${price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+}
+
+// Tooltip of a compare-cost cell: the model, its four per-1M prices (when the
+// price table entry is known), where they come from, and the estimate note.
+export function compareCostTooltip(
+  t: Translation,
+  modelId: string,
+  model: CompareModel | undefined,
+  estimated: boolean | undefined,
+): string {
+  const lines = [modelId];
+  if (model) {
+    lines.push(
+      `${t.compareCostInput}: ${formatPriceUsd(model.input_per_mtok)}`,
+      `${t.compareCostOutput}: ${formatPriceUsd(model.output_per_mtok)}`,
+      `${t.compareCostCacheRead}: ${formatPriceUsd(model.cache_read_per_mtok)}`,
+      `${t.compareCostCacheWrite}: ${formatPriceUsd(model.cache_write_per_mtok)}`,
+    );
+  }
+  lines.push(t.compareCostPriceNote);
+  if (estimated) lines.push(t.compareCostEstimatedNote);
+  return lines.join('\n');
 }

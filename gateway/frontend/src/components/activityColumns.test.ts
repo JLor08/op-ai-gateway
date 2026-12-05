@@ -55,7 +55,7 @@ function installStorage() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('activityColumns catalogue', () => {
-  it('has the eight default-visible columns and nineteen optional columns', () => {
+  it('has the nine default-visible columns and nineteen optional columns', () => {
     const visible = ACTIVITY_COLUMNS.filter((c) => c.defaultVisible).map((c) => c.id);
     expect(visible).toEqual([
       'created_at',
@@ -65,6 +65,7 @@ describe('activityColumns catalogue', () => {
       'model',
       'http_status',
       'total_tokens',
+      'compare_cost',
       'latency_ms',
     ]);
     expect(DEFAULT_HIDDEN_COLUMNS).toEqual(
@@ -106,7 +107,9 @@ describe('activityColumns catalogue', () => {
     expect(DEFAULT_HIDDEN_COLUMNS).toContain('billing_quantity');
     // The billing pair is grouped immediately after the cost column, the way
     // cost_eur is grouped after energy_source.
-    expect(ids.indexOf('billing_unit')).toBe(ids.indexOf('cost_eur') + 1);
+    // compare_cost (the gated "would have cost" column) sits between them.
+    expect(ids.indexOf('compare_cost')).toBe(ids.indexOf('cost_eur') + 1);
+    expect(ids.indexOf('billing_unit')).toBe(ids.indexOf('compare_cost') + 1);
     expect(ids.indexOf('billing_quantity')).toBe(ids.indexOf('billing_unit') + 1);
     expect(DEFAULT_HIDDEN_COLUMNS).toHaveLength(21);
   });

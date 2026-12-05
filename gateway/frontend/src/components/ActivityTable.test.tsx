@@ -11,12 +11,14 @@ import type { UsageEvent } from '../api';
 // Default-visible columns now INCLUDE the "owner" column (scope-gating happens in
 // the Activity view, not in this table). Column visibility here is driven purely
 // by which ColumnDefs are passed in.
-const defaultColumns = ACTIVITY_COLUMNS.filter((c) => c.defaultVisible);
+// compare_cost is gated by the Activity view (only while a compare model is set), so the
+// default set leaves it out; the compare-cost tests below add it back.
+const defaultColumns = ACTIVITY_COLUMNS.filter((c) => c.defaultVisible && c.id !== 'compare_cost');
 // An "own-scope"-style column set: the Activity view drops the owner column.
 const ownColumns = defaultColumns.filter((c) => c.id !== 'owner');
 // Include the (default-hidden) server_name column for the render smoke test.
 const columnsWithServer = ACTIVITY_COLUMNS.filter(
-  (c) => c.defaultVisible || c.id === 'server_name',
+  (c) => (c.defaultVisible && c.id !== 'compare_cost') || c.id === 'server_name',
 );
 
 function makeRow(overrides: Partial<UsageEvent> = {}): UsageEvent {
@@ -101,6 +103,57 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
   }
 
   describe(`ActivityTable [${locale}]`, () => {
+    describe('compare_cost column', () => {
+      const compareColumns = [
+        ...defaultColumns,
+        ACTIVITY_COLUMNS.find((c) => c.id === 'compare_cost')!,
+      ];
+
+      it('names the compare model in its header', () => {
+        renderTable({ columns: compareColumns, compareModel: 'gpt-4o' });
+        expect(
+          screen.getByRole('columnheader', { name: t.activityColCompareCostModel('gpt-4o') }),
+        ).toBeInTheDocument();
+      });
+
+      it('renders the USD value as-is without a factor, with ≈ when estimated', () => {
+        renderTable({
+          columns: compareColumns,
+          compareModel: 'gpt-4o',
+          currencyFactor: 0,
+          rows: [
+            makeRow({ id: 'a', compare_cost_usd: 0.5 }),
+            makeRow({ id: 'b', compare_cost_usd: 0.25, compare_cost_estimated: true }),
+          ],
+        });
+        expect(screen.getByText('$ 0.5000')).toBeInTheDocument();
+        expect(screen.getByText('≈ $ 0.2500')).toBeInTheDocument();
+      });
+
+      it('converts to the cost unit with a factor', () => {
+        renderTable({
+          columns: compareColumns,
+          compareModel: 'gpt-4o',
+          costUnit: 'eur',
+          currencyFactor: 2,
+          rows: [makeRow({ compare_cost_usd: 1 })],
+        });
+        expect(screen.getByText('€ 0.5000')).toBeInTheDocument();
+      });
+
+      it('renders an em dash when the row has no compare value', () => {
+        renderTable({
+          columns: compareColumns,
+          compareModel: 'gpt-4o',
+          rows: [makeRow({ id: 'a' }), makeRow({ id: 'b', compare_cost_usd: null })],
+        });
+        const col = compareColumns.findIndex((c) => c.id === 'compare_cost');
+        for (const row of screen.getAllByRole('row').slice(1)) {
+          expect(within(row).getAllByRole('cell')[col]).toHaveTextContent('—');
+        }
+      });
+    });
+
     it('marks a decision row answered by emulation with the Emulated badge', () => {
       renderTable({ rows: [makeRow({ decision_emulated: true })] });
       expect(screen.getByText(t.usageDecisionEmulated)).toBeInTheDocument();
@@ -391,7 +444,10 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
     describe('session + agent columns', () => {
       const sessionColumns = ACTIVITY_COLUMNS.filter(
-        (c) => c.defaultVisible || c.id === 'session' || c.id === 'agent_id',
+        (c) =>
+          (c.defaultVisible && c.id !== 'compare_cost') ||
+          c.id === 'session' ||
+          c.id === 'agent_id',
       );
 
       it('renders the source chip + short id, with the full id in the title', () => {
@@ -445,7 +501,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
     describe('service column (Phase 1 service accounts)', () => {
       const serviceColumns = ACTIVITY_COLUMNS.filter(
-        (c) => c.defaultVisible || c.id === 'service_name',
+        (c) => (c.defaultVisible && c.id !== 'compare_cost') || c.id === 'service_name',
       );
 
       it('renders the service name when present', () => {
@@ -471,7 +527,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
     describe('energy_wh cell of a cluster request', () => {
       const energyColumns = ACTIVITY_COLUMNS.filter(
-        (c) => c.defaultVisible || c.id === 'energy_wh',
+        (c) => (c.defaultVisible && c.id !== 'compare_cost') || c.id === 'energy_wh',
       );
 
       it('lists every host with its cost in a keyboard-reachable tooltip, hidden members by number', async () => {
@@ -543,7 +599,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
     describe('energy_marginal_wh cell of a cluster request', () => {
       const marginalColumns = ACTIVITY_COLUMNS.filter(
-        (c) => c.defaultVisible || c.id === 'energy_marginal_wh',
+        (c) => (c.defaultVisible && c.id !== 'compare_cost') || c.id === 'energy_marginal_wh',
       );
 
       it('lists the marginal energy of every host in the same keyboard-reachable tooltip', async () => {
@@ -608,7 +664,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
 
     describe('cost_eur column (currency-unit selector, T5)', () => {
-      const costColumns = ACTIVITY_COLUMNS.filter((c) => c.defaultVisible || c.id === 'cost_eur');
+      const costColumns = [...defaultColumns, ACTIVITY_COLUMNS.find((c) => c.id === 'cost_eur')!];
 
       it('renders a sub-cent cost via formatCost in eur_cent (4 decimals, not rounded away)', () => {
         renderTable({
@@ -650,7 +706,10 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
     describe('tokens_per_second / prompt_per_second (never-measured convention)', () => {
       const speedColumns = ACTIVITY_COLUMNS.filter(
-        (c) => c.defaultVisible || c.id === 'prompt_per_second' || c.id === 'tokens_per_second',
+        (c) =>
+          (c.defaultVisible && c.id !== 'compare_cost') ||
+          c.id === 'prompt_per_second' ||
+          c.id === 'tokens_per_second',
       );
 
       it('renders an em dash, not 0.0, for a never-measured completed row', () => {

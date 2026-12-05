@@ -8,6 +8,7 @@ import {
   type AdminUser,
   type ActivityQuery,
   type CaptureDetail,
+  type CompareModel,
   type PortalToken,
   type UsageEvent,
 } from '../api';
@@ -146,6 +147,7 @@ export type ActivityProps = {
     | 'activityStats'
     | 'adminUsers'
     | 'captureDetail'
+    | 'compareModels'
     | 'deleteCapture'
     | 'getCurrency'
     | 'setCaptureSecret'
@@ -207,6 +209,11 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
   } else {
     effectiveChain = legacyGroupBy ? [legacyGroupBy] : [];
   }
+  // Price-table model the rows and groups are also priced with ("would have cost");
+  // '' = off. Persisted at the profile like the other Activity view preferences.
+  const [compareModel, setCompareModel] = usePreference<string>('activity.compareModel', '');
+  // The models the price table offers (null until loaded, or when the lookup failed).
+  const [compareModels, setCompareModels] = useState<CompareModel[] | null>(null);
   const [range, setRange] = useState<ActivityRange>('30d');
   // Custom absolute time range (datetime-local strings), used only when range ===
   // "custom". Persisted at the profile like the other Activity view preferences.
@@ -301,6 +308,7 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
       user_id: filterUserId,
       token_id: filterTokenId,
       stream: visibleColumnIds.has('stream') ? stream : '',
+      compare_model: compareModel || undefined,
       // Custom mode replaces the preset lower bound with an absolute from/to window
       // (range=all so the preset doesn't also clip) and sends the bounds UNGATED.
       // Every preset keeps the existing behavior byte-identical: the range preset
@@ -333,6 +341,7 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
     filterUserId,
     filterTokenId,
     stream,
+    compareModel,
     timeFrom,
     timeTo,
     textFilters,
@@ -342,6 +351,11 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
 
   const onUnauthorizedRef = useRef(onUnauthorized);
   onUnauthorizedRef.current = onUnauthorized;
+  // The backend refuses a compare model the price table no longer holds (400
+  // usage.compare_model_unknown): fall back to off, which refetches without it.
+  const setCompareModelRef = useRef(setCompareModel);
+  setCompareModelRef.current = setCompareModel;
+  const clearCompareModel = useCallback(() => setCompareModelRef.current(''), []);
   const tRef = useRef(t);
   tRef.current = t;
   const { showError } = useToast();
@@ -357,7 +371,16 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
   // verbatim into useActivityData; the container only supplies inputs and
   // renders the result.
   const { pageData, stats, timeSeries, active, loading, error, newCount, setNewCount, refresh } =
-    useActivityData({ api, query, newest, tsWindow, tsBucket, t, onUnauthorized });
+    useActivityData({
+      api,
+      query,
+      newest,
+      tsWindow,
+      tsBucket,
+      t,
+      onUnauthorized,
+      onCompareModelUnknown: clearCompareModel,
+    });
 
   // Load a capture detail when a row's View action selects it. Same monotonic
   // request-id guard + 401 handling as useActivityData's load(); a stale
@@ -468,6 +491,32 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
     };
   }, [api]);
 
+  // Models of the price table for the compare picker (best-effort: on error the
+  // list stays unknown and a stored model is kept as it is). A stored model the
+  // loaded list does not hold falls back to off and is cleared.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const resp = await api.compareModels();
+        if (cancelled) return;
+        setCompareModels(resp.data);
+      } catch {
+        /* best-effort */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+  // Checked against the loaded list on every change, so a profile value that
+  // arrives after the list is held to it too.
+  useEffect(() => {
+    if (compareModels && compareModel && !compareModels.some((m) => m.id === compareModel)) {
+      clearCompareModel();
+    }
+  }, [compareModels, compareModel, clearCompareModel]);
+
   // Admin user list for the "specific user" dropdown (best-effort; on error the
   // dropdown just stays empty). Fetched once per admin mount.
   useEffect(() => {
@@ -527,9 +576,11 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
       .map((id) => byId.get(id))
       .filter(
         (c): c is (typeof ACTIVITY_COLUMNS)[number] =>
-          Boolean(c) && (c!.id !== 'owner' || showOwnerColumn),
+          Boolean(c) &&
+          (c!.id !== 'owner' || showOwnerColumn) &&
+          (c!.id !== 'compare_cost' || compareModel !== ''),
       );
-  }, [columnOrder, showOwnerColumn]);
+  }, [columnOrder, showOwnerColumn, compareModel]);
   const visibleColumns = useMemo(
     () => orderedColumns.filter((c) => !hidden.includes(c.id)),
     [orderedColumns, hidden],
@@ -572,6 +623,8 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
   const effectiveCostUnit: CurrencyUnit = costUnitOptions.includes(costUnit)
     ? costUnit
     : 'eur_cent';
+
+  const compareModelInfo = compareModels?.find((m) => m.id === compareModel);
 
   return (
     <>
@@ -706,6 +759,9 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
             onCustomTo={(v) => resetToPageOne(() => setCustomRange((p) => ({ ...p, to: v })))}
             groupChain={effectiveChain}
             onGroupChain={(v) => resetToPageOne(() => setGroupChain(v))}
+            compareModel={compareModel}
+            onCompareModel={(v) => resetToPageOne(() => setCompareModel(v))}
+            compareModels={compareModels ?? []}
             onRefresh={() => void refresh({ silent: true })}
           />
         }
@@ -738,6 +794,9 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
             costUnit={effectiveCostUnit}
             currencyFactor={currencyFactor}
             timeDisplay={timeDisplay}
+            compareModel={compareModel}
+            compareModelInfo={compareModelInfo}
+            onCompareModelUnknown={clearCompareModel}
           />
         ) : (
           <ActivityTable
@@ -781,6 +840,8 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
             timeDisplay={timeDisplay}
             costUnit={effectiveCostUnit}
             currencyFactor={currencyFactor}
+            compareModel={compareModel}
+            compareModelInfo={compareModelInfo}
             onOpenColumns={(e: MouseEvent<HTMLElement>) => setColumnsAnchor(e.currentTarget)}
             onReorderColumn={reorderColumn}
           />

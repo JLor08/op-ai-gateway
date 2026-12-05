@@ -86,6 +86,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       userTokens: vi.fn(async () => ({ data: [] })),
       // Not exercised by this suite (SSE reconnect/backoff only).
       getCurrency: vi.fn(async () => ({ usd_per_eur: 0 })),
+      compareModels: vi.fn(async () => ({ data: [] })),
       usageGroups: vi.fn(async () => ({ data: [], group_by: 'server' })),
       captureDetail: vi.fn(async () => ({
         id: '',

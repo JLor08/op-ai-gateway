@@ -98,6 +98,7 @@ function makeApi() {
     })),
     // Not exercised by this suite (owner/token filter chips only).
     getCurrency: vi.fn(async () => ({ usd_per_eur: 0 })),
+    compareModels: vi.fn(async () => ({ data: [] })),
     usageGroups: vi.fn(async () => ({ data: [], group_by: 'server' })),
     captureDetail: vi.fn(async () => ({
       id: '',

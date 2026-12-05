@@ -5,6 +5,8 @@ import { Box, Button, TextField } from '@mui/material';
 import type { Translation } from './shared/types';
 import { SelectField } from './shared/SelectField';
 import { GroupByChainBuilder } from './GroupByChainBuilder';
+import { CompareModelSelect } from './CompareModelSelect';
+import type { CompareModel } from '../api';
 
 export type ActivityRange = '24h' | '7d' | '30d' | 'all' | 'custom';
 export type ActivityScope = 'own' | 'all' | 'user';
@@ -26,6 +28,9 @@ export function ActivityToolbar({
   onCustomTo,
   groupChain,
   onGroupChain,
+  compareModel,
+  onCompareModel,
+  compareModels,
   onRefresh,
 }: Readonly<{
   t: Translation;
@@ -40,11 +45,24 @@ export function ActivityToolbar({
   // it governs.
   groupChain: string[];
   onGroupChain: (value: string[]) => void;
+  // Price-table model the rows and groups are also priced with ('' = off), and
+  // the models the picker offers.
+  compareModel: string;
+  onCompareModel: (id: string) => void;
+  compareModels: readonly CompareModel[];
   onRefresh: () => void;
 }>) {
   return (
     <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-end', gap: 1.5 }}>
       <GroupByChainBuilder t={t} chain={groupChain} onChange={onGroupChain} />
+      <Box sx={{ minWidth: 220, maxWidth: 300 }}>
+        <CompareModelSelect
+          t={t}
+          value={compareModel}
+          onChange={onCompareModel}
+          models={compareModels}
+        />
+      </Box>
       <SelectField
         id="activity-range"
         label={t.activityRangeLabel}

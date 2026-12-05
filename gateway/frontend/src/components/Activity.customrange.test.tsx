@@ -77,6 +77,7 @@ function makeApi() {
     adminUsers: vi.fn(async () => ({ data: [] })),
     userTokens: vi.fn(async () => ({ data: [] })),
     getCurrency: vi.fn(async () => ({ usd_per_eur: 0 })),
+    compareModels: vi.fn(async () => ({ data: [] })),
     usageGroups: vi.fn(async () => ({ data: [], group_by: 'server' })),
     captureDetail: vi.fn(async () => ({
       id: '',

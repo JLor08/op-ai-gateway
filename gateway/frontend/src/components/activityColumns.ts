@@ -31,6 +31,7 @@ export type ColumnId =
   | 'energy_marginal_wh'
   | 'energy_source'
   | 'cost_eur'
+  | 'compare_cost'
   | 'billing_unit'
   | 'billing_quantity';
 
@@ -232,6 +233,16 @@ export const ACTIVITY_COLUMNS: ColumnDef[] = [
     id: 'cost_eur',
     labelKey: 'activityColCostEur',
     defaultVisible: false,
+    sortable: false,
+    numeric: true,
+  },
+  // What the row would have cost at the compare model's API price. Like `owner`
+  // it is gated in the view: present only while a compare model is chosen
+  // (Activity drops it from the columns and the column menu otherwise).
+  {
+    id: 'compare_cost',
+    labelKey: 'activityColCompareCost',
+    defaultVisible: true,
     sortable: false,
     numeric: true,
   },

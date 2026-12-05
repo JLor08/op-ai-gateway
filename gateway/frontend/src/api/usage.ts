@@ -81,6 +81,11 @@ export type UsageEvent = {
   // default). Never a DB column; a store-returned event never carries it until the
   // portal layer sets it, so it is optional here too (0/undefined = unknown/unpriced).
   cost_eur?: number;
+  // What the row would have cost at the compare model's API price (USD), when a
+  // compare model is asked for; absent when the row has no token-metered cost.
+  // compare_cost_estimated: the cache split behind it was simulated.
+  compare_cost_usd?: number | null;
+  compare_cost_estimated?: boolean;
   // Vendor-row pricing (read-time fields; absent on non-vendor rows).
   // api_equiv_usd = the API list price equivalent; vendor_cost = the cost in
   // vendor_cost_unit ("EUR" | "USD" | ""), null/absent when unpriced;
@@ -140,9 +145,25 @@ export type ActivityQuery = {
   provider_path?: string;
   // Tri-state stream filter: "true" | "false" | "" (unset).
   stream?: string;
+  // Price-table model id to price every row and group with ("" = off).
+  compare_model?: string;
   // Per-column numeric range params, keyed `<column>_min` / `<column>_max`
   // (e.g. total_tokens_min, latency_ms_max). Filtered server-side.
   [key: string]: string | number | undefined;
+};
+
+// One model of the effective price table the Activity view can compare its cost
+// with (GET /api/portal/pricing/models). The *_per_mtok figures are the
+// effective USD prices per 1M tokens (a missing cache price is the input price);
+// has_cache_* says whether the table has a price of its own for it.
+export type CompareModel = {
+  id: string;
+  has_cache_read: boolean;
+  has_cache_write: boolean;
+  input_per_mtok: number;
+  output_per_mtok: number;
+  cache_read_per_mtok: number;
+  cache_write_per_mtok: number;
 };
 
 // UsagePage.data mirrors Go's UsageRow (usage.Event + user_name). Since user_name is
@@ -184,6 +205,10 @@ export type UsageGroupRow = {
   vendor_unpriced_requests?: number;
   // True when the vendor cost holds a subscription share (an estimate, "≈").
   vendor_cost_estimated?: boolean;
+  // The group's cost at the compare model's API price (USD); absent without a
+  // token-metered request. compare_cost_estimated marks a simulated cache split.
+  compare_cost_usd?: number | null;
+  compare_cost_estimated?: boolean;
   first_at: string;
   last_at: string;
 };
@@ -348,6 +373,7 @@ export function usageApi(fetcher: Fetcher) {
     dashboard: () => request<DashboardResponse>(fetcher, '/api/portal/dashboard'),
     activity: (query: ActivityQuery = {}) =>
       request<UsagePage>(fetcher, `/api/portal/usage${buildQueryString(query)}`),
+    compareModels: () => request<{ data: CompareModel[] }>(fetcher, '/api/portal/pricing/models'),
     activityStats: (query: ActivityQuery = {}) =>
       request<UsageStats>(fetcher, `/api/portal/usage/stats${buildQueryString(query)}`),
     usageGroups: (query: ActivityQuery = {}) =>

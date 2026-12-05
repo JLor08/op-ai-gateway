@@ -5,7 +5,9 @@ import { describe, expect, it } from 'vitest';
 import { messages } from './i18n';
 import {
   combinedCostEur,
+  compareCostTooltip,
   formatCombinedCost,
+  formatCompareCost,
   formatReportCost,
   isCreditPlan,
   vendorCostTooltip,
@@ -169,5 +171,49 @@ describe('isCreditPlan', () => {
     expect(isCreditPlan({ spend_unit: 'Credits' })).toBe(true);
     expect(isCreditPlan({ spend_unit: 'USD' })).toBe(false);
     expect(isCreditPlan(undefined)).toBe(false);
+  });
+});
+
+describe('formatCompareCost', () => {
+  it('converts USD with the EUR factor and keeps USD without one', () => {
+    expect(formatCompareCost(0.5, false, 'eur', 2)).toBe('€ 0.2500');
+    expect(formatCompareCost(0.5, false, 'usd', 2)).toBe('$ 0.5000');
+    expect(formatCompareCost(0.5, false, 'eur', 0)).toBe('$ 0.5000');
+  });
+  it('marks an estimate and shows an em dash for no value', () => {
+    expect(formatCompareCost(0.5, true, 'eur', 0)).toBe('≈ $ 0.5000');
+    expect(formatCompareCost(undefined, true, 'eur', 2)).toBe('—');
+    expect(formatCompareCost(null, false, 'eur', 2)).toBe('—');
+  });
+});
+
+describe('compareCostTooltip', () => {
+  const model = {
+    id: 'm',
+    has_cache_read: true,
+    has_cache_write: false,
+    input_per_mtok: 3,
+    output_per_mtok: 15,
+    cache_read_per_mtok: 0.075,
+    cache_write_per_mtok: 3,
+  };
+  it('lists the model, the four prices and the price note', () => {
+    const t = messages.en;
+    expect(compareCostTooltip(t, 'm', model, false).split('\n')).toEqual([
+      'm',
+      'Input: $ 3.00',
+      'Output: $ 15.00',
+      'Cache read: $ 0.075',
+      'Cache write: $ 3.00',
+      'Prices per 1M tokens from the price table',
+    ]);
+  });
+  it('adds the estimate note, and omits prices for an unknown model', () => {
+    const t = messages.de;
+    expect(compareCostTooltip(t, 'm', undefined, true).split('\n')).toEqual([
+      'm',
+      'Preise pro 1 Mio. Token aus der Preistabelle',
+      'Cache-Aufteilung aus der Sitzung geschätzt',
+    ]);
   });
 });

@@ -18,12 +18,29 @@ import (
 var ErrCompareModelUnknown = errors.New("compare model unknown")
 
 // CompareModelDTO is one model the Activity view can compare its cost with:
-// its id, and whether the table prices cache reads and writes for it (without
-// a price they are billed as input).
+// its id, whether the table prices cache reads and writes for it (without a
+// price they are billed as input), and the effective per-token prices in USD
+// per 1M tokens that the cost is computed with. A cache price the table lacks
+// is reported as the input price, because that is what the cost uses.
 type CompareModelDTO struct {
-	ID            string `json:"id"`
-	HasCacheRead  bool   `json:"has_cache_read"`
-	HasCacheWrite bool   `json:"has_cache_write"`
+	ID                string  `json:"id"`
+	HasCacheRead      bool    `json:"has_cache_read"`
+	HasCacheWrite     bool    `json:"has_cache_write"`
+	InputPerMTok      float64 `json:"input_per_mtok"`
+	OutputPerMTok     float64 `json:"output_per_mtok"`
+	CacheReadPerMTok  float64 `json:"cache_read_per_mtok"`
+	CacheWritePerMTok float64 `json:"cache_write_per_mtok"`
+}
+
+// perMTok converts a per-token USD price to USD per 1M tokens.
+func perMTok(perToken float64) float64 { return perToken * 1e6 }
+
+// orInput is a cache price, or the input price when the table has none.
+func orInput(price, input float64) float64 {
+	if price == 0 {
+		return input
+	}
+	return price
 }
 
 // CompareModels lists the models of the effective price table (snapshot plus
@@ -33,9 +50,13 @@ func (s *Service) CompareModels(ctx context.Context) ([]CompareModelDTO, error) 
 	out := make([]CompareModelDTO, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, CompareModelDTO{
-			ID:            e.ID,
-			HasCacheRead:  e.Price.CacheReadPerToken > 0,
-			HasCacheWrite: e.Price.CacheWritePerToken > 0,
+			ID:                e.ID,
+			HasCacheRead:      e.Price.CacheReadPerToken > 0,
+			HasCacheWrite:     e.Price.CacheWritePerToken > 0,
+			InputPerMTok:      perMTok(e.Price.InputPerToken),
+			OutputPerMTok:     perMTok(e.Price.OutputPerToken),
+			CacheReadPerMTok:  perMTok(orInput(e.Price.CacheReadPerToken, e.Price.InputPerToken)),
+			CacheWritePerMTok: perMTok(orInput(e.Price.CacheWritePerToken, e.Price.InputPerToken)),
 		})
 	}
 	return out, nil

@@ -232,6 +232,15 @@ func TestCompareModels(t *testing.T) {
 	if m := byID["cmp-nowrite"]; !m.HasCacheRead || m.HasCacheWrite {
 		t.Fatalf("cmp-nowrite = %+v, want a read price only", m)
 	}
+	near := func(got, want float64) bool { return math.Abs(got-want) < 1e-9 }
+	if m := byID["cmp"]; !near(m.InputPerMTok, 1) || !near(m.OutputPerMTok, 2) ||
+		!near(m.CacheReadPerMTok, 0.1) || !near(m.CacheWritePerMTok, 1.25) {
+		t.Fatalf("cmp prices = %+v, want 1 / 2 / 0.1 / 1.25 per 1M", m)
+	}
+	// No cache-write price: the effective write price is the input price.
+	if m := byID["cmp-nowrite"]; !near(m.CacheReadPerMTok, 0.1) || !near(m.CacheWritePerMTok, 1) {
+		t.Fatalf("cmp-nowrite prices = %+v, want write billed as input (1)", m)
+	}
 	if len(models) < 10 {
 		t.Fatalf("only %d models; the snapshot models are missing", len(models))
 	}
