@@ -119,15 +119,23 @@ func newVendorGateServer(t *testing.T) (*Server, *routing.MemoryStore) {
 // seedSelfHostedModel stores a healthy self-hosted mapping serving model.
 func seedSelfHostedModel(t *testing.T, routes *routing.MemoryStore, model string) {
 	t.Helper()
+	seedSelfHostedModelWith(t, routes, model, 0, 0)
+}
+
+// seedSelfHostedModelWith is seedSelfHostedModel with the mapping capped at
+// maxConcurrency requests in flight on srv_self (0: no cap) and the application's
+// admission queue timeout set to queueTimeoutSecs.
+func seedSelfHostedModelWith(t *testing.T, routes *routing.MemoryStore, model string, maxConcurrency, queueTimeoutSecs int) {
+	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC()
 	if err := routes.CreateAIServer(ctx, routing.AIServer{ID: "srv_self", Name: "srv_self", Domain: "srv_self.test", Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("CreateAIServer: %v", err)
 	}
-	if err := routes.CreateApplication(ctx, routing.Application{ID: "app_self", ServerID: "srv_self", Type: routing.ProviderMock, Port: 8000, Scheme: "http", APIFlavors: []string{routing.APIFlavorOpenAI}, Priority: 10, Weight: 50, TimeoutMS: 30000, AffinityTTLSeconds: 1800, Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+	if err := routes.CreateApplication(ctx, routing.Application{ID: "app_self", ServerID: "srv_self", Type: routing.ProviderMock, Port: 8000, Scheme: "http", APIFlavors: []string{routing.APIFlavorOpenAI}, Priority: 10, Weight: 50, TimeoutMS: 30000, AffinityTTLSeconds: 1800, AdmissionQueueTimeoutSeconds: queueTimeoutSecs, Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("CreateApplication: %v", err)
 	}
-	if err := routes.CreateMapping(ctx, routing.ModelMapping{ID: "map_self", ApplicationID: "app_self", GatewayModelName: model, AppModelName: "self-7b", Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+	if err := routes.CreateMapping(ctx, routing.ModelMapping{ID: "map_self", ApplicationID: "app_self", GatewayModelName: model, AppModelName: "self-7b", MaxConcurrency: maxConcurrency, Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("CreateMapping: %v", err)
 	}
 	if err := routes.UpsertTelemetry(ctx, routing.ServerTelemetry{ServerID: "srv_self", ReportedAt: now, LatencyMS: 100, ProviderHealth: "{}", Capabilities: "{}", RawSummary: "{}", UpdatedAt: now}); err != nil {

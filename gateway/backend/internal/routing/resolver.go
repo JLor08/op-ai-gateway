@@ -859,6 +859,12 @@ func (r *Resolver) Resolve(ctx context.Context, token auth.Token, req inference.
 	}
 	now := r.clock()
 	apiFlavor := NormalizeAPIFlavor(req.APIFlavor)
+	// A probe (the gateway's look for another vendor group member) answers from the
+	// vendor accounts alone, before every path that could wait or write: see
+	// probeVendorAccounts.
+	if req.ProbeVendorAccounts {
+		return r.probeVendorAccounts(ctx, token, req, apiFlavor)
+	}
 	// Server-override force-branch: an explicit req.ServerOverrideID short-circuits
 	// EVERYTHING below it (model-group dispatch, affinity, the ActiveMappingsForModel
 	// candidate block) — it is a distinct, minimal routing path, not a filter layered
@@ -903,6 +909,37 @@ func (r *Resolver) Resolve(ctx context.Context, token auth.Token, req inference.
 		}
 	}
 	return target, err
+}
+
+// probeVendorAccounts answers a probe resolve (inference.Request.ProbeVendorAccounts):
+// the vendor target req gets from the vendor branch (resolveVendorAccount), or
+// ErrNoModelRoute when there is none. The self-hosted/shared path (resolveStandard)
+// and the server override (resolveServerOverride) never run, so a probe never parks in
+// an admission queue, writes, refreshes or deletes an affinity pin, reserves a session
+// slot, signals demand or asks the warmer for a load. The one effect it shares with a
+// real resolve is the group step's usage pull (requestVendorUsagePulls): a throttled,
+// non-blocking refresh of the members' usage snapshots, not routing state.
+//
+// The gateway's callers only ever accept a member of a vendor account group from a
+// re-resolve, so the vendor branch alone decides whether a real resolve is worth
+// running. The routing mode is not consulted: in fallback_only the vendor branch
+// serves only where the self-hosted path has no route, which held when the request
+// first reached the group; the caller's real resolve of an accepted probe runs the
+// mode's order again and is checked the same way. A request that skips vendor
+// accounts or names a server override never reaches a vendor account, so its probe
+// finds none.
+func (r *Resolver) probeVendorAccounts(ctx context.Context, token auth.Token, req inference.Request, apiFlavor string) (Target, error) {
+	if req.SkipVendorAccounts {
+		return Target{}, ErrNoModelRoute
+	}
+	target, ok, err := r.resolveVendorAccount(ctx, token, req, apiFlavor)
+	if err != nil {
+		return Target{}, err
+	}
+	if !ok {
+		return Target{}, ErrNoModelRoute
+	}
+	return target, nil
 }
 
 // resolveStandard is the self-hosted/shared resolution path: model-group dispatch,
