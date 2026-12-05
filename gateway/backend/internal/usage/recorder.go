@@ -728,65 +728,93 @@ func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) (
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	type bk struct {
-		key, account, model string
-		long                bool
-		window              time.Time // zero when the row carries no window reset
-		hasWindow           bool
-		minutes             int
-	}
-	acc := make(map[bk]*VendorTokenBucket)
-	var order []bk
+	acc := make(map[vendorBucketID]*VendorTokenBucket)
+	var order []vendorBucketID
 	for _, e := range r.events {
 		if e.AccountID == "" || e.BillingUnit != BillingUnitTokens || !matchUsage(q, e, nil) {
 			continue
 		}
-		key := ""
-		switch groupBy {
-		case "":
-		case VendorGroupDay:
-			key = VendorDayKey(e.CreatedAt, q.TZOffsetMinutes)
-		default:
-			key, _ = usageGroupKey(groupBy, e)
-		}
-		model := e.ProviderModel
-		if model == "" {
-			model = e.Model
-		}
-		long := e.InputTokens+e.CachedTokens+e.CacheWriteTokens > LongContextPromptTokens
-		id := bk{key: key, account: e.AccountID, model: model, long: long, minutes: e.VendorWindowMinutes}
-		var window *time.Time
-		if e.VendorWindowResetAt != nil {
-			id.window, id.hasWindow = e.VendorWindowResetAt.UTC(), true
-			w := id.window
-			window = &w
-		}
+		id := newVendorBucketID(vendorGroupKey(groupBy, e, q.TZOffsetMinutes), e)
 		b := acc[id]
 		if b == nil {
-			b = &VendorTokenBucket{
-				Key: key, AccountID: e.AccountID, ProviderModel: model, LongContext: long,
-				WindowResetAt: window, WindowMinutes: e.VendorWindowMinutes, FirstAt: e.CreatedAt, LastAt: e.CreatedAt,
-			}
+			b = id.bucket(e.CreatedAt)
 			acc[id] = b
 			order = append(order, id)
 		}
-		if e.CreatedAt.Before(b.FirstAt) {
-			b.FirstAt = e.CreatedAt
-		}
-		if e.CreatedAt.After(b.LastAt) {
-			b.LastAt = e.CreatedAt
-		}
-		b.Requests++
-		b.InputTokens += int64(e.InputTokens)
-		b.OutputTokens += int64(e.OutputTokens)
-		b.CachedTokens += int64(e.CachedTokens)
-		b.CacheWriteTokens += int64(e.CacheWriteTokens)
+		b.add(e)
 	}
 	out := make([]VendorTokenBucket, 0, len(order))
 	for _, id := range order {
 		out = append(out, *acc[id])
 	}
 	return out, nil
+}
+
+// vendorBucketID is what VendorTokenSums groups a row by.
+type vendorBucketID struct {
+	key, account, model string
+	long                bool
+	window              time.Time // zero when the row carries no window reset
+	hasWindow           bool
+	minutes             int
+}
+
+// vendorGroupKey is e's group value for VendorTokenSums: "" without a
+// grouping, the local day for VendorGroupDay, else usageGroupKey's value.
+func vendorGroupKey(groupBy string, e Event, tzOffsetMinutes int) string {
+	switch groupBy {
+	case "":
+		return ""
+	case VendorGroupDay:
+		return VendorDayKey(e.CreatedAt, tzOffsetMinutes)
+	default:
+		key, _ := usageGroupKey(groupBy, e)
+		return key
+	}
+}
+
+// newVendorBucketID is e's bucket identity under group value key.
+func newVendorBucketID(key string, e Event) vendorBucketID {
+	model := e.ProviderModel
+	if model == "" {
+		model = e.Model
+	}
+	id := vendorBucketID{
+		key: key, account: e.AccountID, model: model, minutes: e.VendorWindowMinutes,
+		long: e.InputTokens+e.CachedTokens+e.CacheWriteTokens > LongContextPromptTokens,
+	}
+	if e.VendorWindowResetAt != nil {
+		id.window, id.hasWindow = e.VendorWindowResetAt.UTC(), true
+	}
+	return id
+}
+
+// bucket is an empty bucket of id whose span starts and ends at created.
+func (id vendorBucketID) bucket(created time.Time) *VendorTokenBucket {
+	var window *time.Time
+	if id.hasWindow {
+		w := id.window
+		window = &w
+	}
+	return &VendorTokenBucket{
+		Key: id.key, AccountID: id.account, ProviderModel: id.model, LongContext: id.long,
+		WindowResetAt: window, WindowMinutes: id.minutes, FirstAt: created, LastAt: created,
+	}
+}
+
+// add counts row e into b: its tokens, and its creation time into the span.
+func (b *VendorTokenBucket) add(e Event) {
+	if e.CreatedAt.Before(b.FirstAt) {
+		b.FirstAt = e.CreatedAt
+	}
+	if e.CreatedAt.After(b.LastAt) {
+		b.LastAt = e.CreatedAt
+	}
+	b.Requests++
+	b.InputTokens += int64(e.InputTokens)
+	b.OutputTokens += int64(e.OutputTokens)
+	b.CachedTokens += int64(e.CachedTokens)
+	b.CacheWriteTokens += int64(e.CacheWriteTokens)
 }
 
 // VendorAccountEvents mirrors the SQL stores: the account's token-metered rows

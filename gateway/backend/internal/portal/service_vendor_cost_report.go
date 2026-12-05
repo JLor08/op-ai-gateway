@@ -537,74 +537,113 @@ func (s *Service) creditPeriod(snap routing.VendorAccountUsage, limit float64, p
 // gateway cost covers its whole span (see VendorWindowControlDTO), so a range
 // narrower than a window still reports the whole window.
 func (s *Service) windowControls(vp *vendorPricer, plan *subscriptionPlan, q VendorCostQuery) []VendorWindowControlDTO {
-	ctx, id := vp.ctx, plan.info.acc.ID
 	vp.windows(plan)
 	// Copies: pricing may insert windows into plan.periods, so indices are
 	// looked up again per window.
-	var picked []costPeriod
-	for _, per := range plan.periods {
-		if per.End.After(q.From) && !per.Start.After(q.To) {
-			picked = append(picked, per)
-		}
-	}
+	picked := overlappingPeriods(plan.periods, q.From, q.To)
 	if len(picked) == 0 {
 		return nil
 	}
-	wq := usage.Query{ScopeAll: true, AccountID: id, From: picked[0].Start.Add(-vendorWindowLookbehind), To: picked[len(picked)-1].End}
-	buckets, err := s.usage.VendorTokenSums(ctx, wq, "")
-	if err != nil {
-		log.Printf("portal: cost report window rows of %q failed: %v", id, err)
+	rows, ok := s.readWindowRows(vp, plan.info.acc.ID, picked)
+	if !ok {
 		return nil
-	}
-	byWindow := map[int64][]usage.VendorTokenBucket{}
-	var bare []usage.VendorTokenBucket
-	for _, b := range buckets {
-		if b.WindowResetAt == nil {
-			bare = append(bare, b)
-			continue
-		}
-		k := b.WindowResetAt.UTC().UnixNano()
-		byWindow[k] = append(byWindow[k], b)
 	}
 	out := make([]VendorWindowControlDTO, 0, len(picked))
 	for _, per := range picked {
-		i := plan.periodIndex(per.End)
-		price, ok := priceAt(plan.prices, per.Start)
-		if i < 0 || !ok || !finite(price.MonthlyPrice) || price.MonthlyPrice < 0 {
-			continue
+		if ctl, ok := s.windowControl(vp, plan, rows, per); ok {
+			out = append(out, ctl)
 		}
-		c := vp.calibration(plan, i)
-		rise := finiteOrZero(max(0, c.LastPct-c.FirstPct))
-		observed, unit := toEURIfPossible(rise/100*windowPrice(price.MonthlyPrice, per.Minutes), price.Currency, vp.usdPerEUR())
-		var sums vendorCostSums
-		if list := byWindow[per.End.UnixNano()]; len(list) > 0 {
-			sums = sums.plus(vp.priceBuckets(wq, "", list)[""])
-		}
-		// Window-less rows created in the window's span (from its start, or
-		// the previous window's reset if later, to its reset) are priced by
-		// the same per-row rule and counted here too.
-		lower := per.Start
-		if i > 0 && plan.periods[i-1].End.After(lower) {
-			lower = plan.periods[i-1].End
-		}
-		if bucketsOverlap(bare, lower, per.End) {
-			sums = sums.plus(s.windowlessCost(vp, wq, lower, per.End))
-		}
-		gateway := sums.CostUSD
-		if unit == vendorCostUnitEUR {
-			gateway = sums.CostEUR
-		}
-		observed, gateway = finiteOrZero(observed), finiteOrZero(gateway)
-		out = append(out, VendorWindowControlDTO{
-			ResetAt: per.End.UTC().Format(time.RFC3339), Minutes: per.Minutes, ObservedPctRise: rise,
-			ObservedCost: observed, GatewayCost: gateway, UnexplainedCost: max(0, observed-gateway),
-			Currency: unit, FactorEstablished: c.Established,
-		})
 	}
 	if len(out) == 0 {
 		return nil
 	}
 	return out
+}
+
+// overlappingPeriods copies the periods that overlap [from, to].
+func overlappingPeriods(periods []costPeriod, from, to time.Time) []costPeriod {
+	var picked []costPeriod
+	for _, per := range periods {
+		if per.End.After(from) && !per.Start.After(to) {
+			picked = append(picked, per)
+		}
+	}
+	return picked
+}
+
+// windowRows are the account's token buckets over the picked windows (and the
+// lookbehind before the first): those carrying a window reset, by reset, and
+// the window-less ones.
+type windowRows struct {
+	query    usage.Query
+	byWindow map[int64][]usage.VendorTokenBucket
+	bare     []usage.VendorTokenBucket
+}
+
+// readWindowRows reads the account's buckets once for every picked window;
+// ok is false when the read failed (logged).
+func (s *Service) readWindowRows(vp *vendorPricer, id string, picked []costPeriod) (windowRows, bool) {
+	rows := windowRows{
+		query:    usage.Query{ScopeAll: true, AccountID: id, From: picked[0].Start.Add(-vendorWindowLookbehind), To: picked[len(picked)-1].End},
+		byWindow: map[int64][]usage.VendorTokenBucket{},
+	}
+	buckets, err := s.usage.VendorTokenSums(vp.ctx, rows.query, "")
+	if err != nil {
+		log.Printf("portal: cost report window rows of %q failed: %v", id, err)
+		return rows, false
+	}
+	for _, b := range buckets {
+		if b.WindowResetAt == nil {
+			rows.bare = append(rows.bare, b)
+			continue
+		}
+		k := b.WindowResetAt.UTC().UnixNano()
+		rows.byWindow[k] = append(rows.byWindow[k], b)
+	}
+	return rows, true
+}
+
+// windowControl is one window's control figure; ok is false for a window
+// the plan no longer knows or without a usable price at its start.
+func (s *Service) windowControl(vp *vendorPricer, plan *subscriptionPlan, rows windowRows, per costPeriod) (VendorWindowControlDTO, bool) {
+	i := plan.periodIndex(per.End)
+	price, ok := priceAt(plan.prices, per.Start)
+	if i < 0 || !ok || !finite(price.MonthlyPrice) || price.MonthlyPrice < 0 {
+		return VendorWindowControlDTO{}, false
+	}
+	c := vp.calibration(plan, i)
+	rise := finiteOrZero(max(0, c.LastPct-c.FirstPct))
+	observed, unit := toEURIfPossible(rise/100*windowPrice(price.MonthlyPrice, per.Minutes), price.Currency, vp.usdPerEUR())
+	sums := s.windowGatewaySums(vp, plan, rows, i, per)
+	gateway := sums.CostUSD
+	if unit == vendorCostUnitEUR {
+		gateway = sums.CostEUR
+	}
+	observed, gateway = finiteOrZero(observed), finiteOrZero(gateway)
+	return VendorWindowControlDTO{
+		ResetAt: per.End.UTC().Format(time.RFC3339), Minutes: per.Minutes, ObservedPctRise: rise,
+		ObservedCost: observed, GatewayCost: gateway, UnexplainedCost: max(0, observed-gateway),
+		Currency: unit, FactorEstablished: c.Established,
+	}, true
+}
+
+// windowGatewaySums is the gateway's own cost in window per (period i): the
+// rows carrying its reset, plus the window-less rows created in its span (from
+// its start, or the previous window's reset if later, to its reset), priced by
+// the same per-row rule.
+func (s *Service) windowGatewaySums(vp *vendorPricer, plan *subscriptionPlan, rows windowRows, i int, per costPeriod) vendorCostSums {
+	var sums vendorCostSums
+	if list := rows.byWindow[per.End.UnixNano()]; len(list) > 0 {
+		sums = sums.plus(vp.priceBuckets(rows.query, "", list)[""])
+	}
+	lower := per.Start
+	if i > 0 && plan.periods[i-1].End.After(lower) {
+		lower = plan.periods[i-1].End
+	}
+	if bucketsOverlap(rows.bare, lower, per.End) {
+		sums = sums.plus(s.windowlessCost(vp, rows.query, lower, per.End))
+	}
+	return sums
 }
 
 // bucketsOverlap reports whether any bucket has rows that may lie in [lo, hi).

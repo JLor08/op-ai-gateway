@@ -303,46 +303,71 @@ func (s *Service) priceVendorBuckets(ctx context.Context, q usage.Query, groupBy
 // usage snapshot once.
 func (vp *vendorPricer) priceBuckets(q usage.Query, groupBy string, buckets []usage.VendorTokenBucket) map[string]vendorCostSums {
 	out := map[string]vendorCostSums{}
-	ambiguous := map[string][]pricedBucket{}
-	var ambiguousOrder []string
+	split := splitQueue{byAccount: map[string][]pricedBucket{}}
 	for _, b := range buckets {
 		sums := out[b.Key]
-		info := vp.account(b.AccountID)
-		price, ok := vp.price(info, b.ProviderModel)
-		if !ok {
-			sums.Unpriced += b.Requests
-			out[b.Key] = sums
-			continue
-		}
-		equiv := price.CostUSDTier(bucketTokens(b), b.LongContext)
-		sums.APIEquivUSD += equiv
-		switch {
-		case !info.found:
-		case info.acc.AuthType == routing.VendorAuthAPIKey:
-			vp.addCost(&sums, equiv, vendorCostUnitUSD, false)
-		case info.acc.AuthType == routing.VendorAuthSubscription:
-			plan := vp.plan(info)
-			if plan == nil {
-				break
-			}
-			first := vp.slotFor(plan, b.FirstAt, b.WindowResetAt, b.WindowMinutes)
-			if first != vp.slotFor(plan, b.LastAt, b.WindowResetAt, b.WindowMinutes) {
-				if _, seen := ambiguous[b.AccountID]; !seen {
-					ambiguousOrder = append(ambiguousOrder, b.AccountID)
-				}
-				ambiguous[b.AccountID] = append(ambiguous[b.AccountID], pricedBucket{bucket: b, price: price})
-				break
-			}
-			if wc := vp.share(plan, first); wc.Method != vendorCostNone {
-				vp.addCost(&sums, equiv*wc.perUSD(), wc.Currency, true)
-			}
-		}
+		vp.priceBucket(&sums, b, &split)
 		out[b.Key] = sums
 	}
-	for _, id := range ambiguousOrder {
-		vp.splitSubscriptionBuckets(q, groupBy, vp.plan(vp.account(id)), ambiguous[id], out)
+	for _, id := range split.order {
+		vp.splitSubscriptionBuckets(q, groupBy, vp.plan(vp.account(id)), split.byAccount[id], out)
 	}
 	return out
+}
+
+// splitQueue collects, per account in first-seen order, the subscription
+// buckets whose rows the per-row rule prices differently by creation time.
+type splitQueue struct {
+	order     []string
+	byAccount map[string][]pricedBucket
+}
+
+func (sq *splitQueue) add(pb pricedBucket) {
+	id := pb.bucket.AccountID
+	if _, seen := sq.byAccount[id]; !seen {
+		sq.order = append(sq.order, id)
+	}
+	sq.byAccount[id] = append(sq.byAccount[id], pb)
+}
+
+// priceBucket adds bucket b to sums: its requests as Unpriced when its model
+// has no price, else its API-equivalent and, by the account, its cost. A
+// subscription bucket that spans slots is queued on split instead, its cost
+// left to splitSubscriptionBuckets.
+func (vp *vendorPricer) priceBucket(sums *vendorCostSums, b usage.VendorTokenBucket, split *splitQueue) {
+	info := vp.account(b.AccountID)
+	price, ok := vp.price(info, b.ProviderModel)
+	if !ok {
+		sums.Unpriced += b.Requests
+		return
+	}
+	equiv := price.CostUSDTier(bucketTokens(b), b.LongContext)
+	sums.APIEquivUSD += equiv
+	switch {
+	case !info.found:
+	case info.acc.AuthType == routing.VendorAuthAPIKey:
+		vp.addCost(sums, equiv, vendorCostUnitUSD, false)
+	case info.acc.AuthType == routing.VendorAuthSubscription:
+		vp.priceSubscriptionBucket(sums, info, pricedBucket{bucket: b, price: price}, equiv, split)
+	}
+}
+
+// priceSubscriptionBucket adds a subscription bucket's share of the plan fee
+// when all its rows fall in one slot, and queues it on split otherwise.
+func (vp *vendorPricer) priceSubscriptionBucket(sums *vendorCostSums, info vendorAccountInfo, pb pricedBucket, equiv float64, split *splitQueue) {
+	plan := vp.plan(info)
+	if plan == nil {
+		return
+	}
+	b := pb.bucket
+	first := vp.slotFor(plan, b.FirstAt, b.WindowResetAt, b.WindowMinutes)
+	if first != vp.slotFor(plan, b.LastAt, b.WindowResetAt, b.WindowMinutes) {
+		split.add(pb)
+		return
+	}
+	if wc := vp.share(plan, first); wc.Method != vendorCostNone {
+		vp.addCost(sums, equiv*wc.perUSD(), wc.Currency, true)
+	}
 }
 
 // pricedBucket is a token bucket with its model price.
@@ -374,79 +399,125 @@ func bucketIdentity(b usage.VendorTokenBucket) string {
 // failed read leaves these buckets at their API-equivalent (best effort, like
 // every vendor total).
 func (vp *vendorPricer) splitSubscriptionBuckets(q usage.Query, groupBy string, plan *subscriptionPlan, list []pricedBucket, out map[string]vendorCostSums) {
+	bounds := vp.splitBounds(plan, list)
+	from, ok := vp.splitReads(q, groupBy, plan, bounds, latestRow(list))
+	if !ok {
+		return
+	}
+	for _, pb := range list {
+		sums := out[pb.bucket.Key]
+		vp.priceSplitBucket(&sums, plan, pb, bounds, from)
+		out[pb.bucket.Key] = sums
+	}
+}
+
+// latestRow is the creation time of the latest row the buckets hold.
+func latestRow(list []pricedBucket) time.Time {
 	hi := list[0].bucket.LastAt
 	for _, pb := range list[1:] {
 		if pb.bucket.LastAt.After(hi) {
 			hi = pb.bucket.LastAt
 		}
 	}
-	// changes reports whether bucket b's rows are priced differently on the two
-	// sides of bound; only such bounds cost a read.
-	changes := func(b usage.VendorTokenBucket, bound time.Time) bool {
-		return bound.After(b.FirstAt) && !bound.After(b.LastAt) &&
-			vp.slotFor(plan, bound.Add(-time.Nanosecond), b.WindowResetAt, b.WindowMinutes) !=
-				vp.slotFor(plan, bound, b.WindowResetAt, b.WindowMinutes)
-	}
+	return hi
+}
+
+// slotChanges reports whether bucket b's rows are priced differently on the
+// two sides of bound; only such bounds cost a read.
+func (vp *vendorPricer) slotChanges(plan *subscriptionPlan, b usage.VendorTokenBucket, bound time.Time) bool {
+	return bound.After(b.FirstAt) && !bound.After(b.LastAt) &&
+		vp.slotFor(plan, bound.Add(-time.Nanosecond), b.WindowResetAt, b.WindowMinutes) !=
+			vp.slotFor(plan, bound, b.WindowResetAt, b.WindowMinutes)
+}
+
+// splitBounds are the plan's boundaries, ascending and without repeats, at
+// which the slot of at least one bucket of list changes.
+func (vp *vendorPricer) splitBounds(plan *subscriptionPlan, list []pricedBucket) []time.Time {
 	var bounds []time.Time
 	for _, bound := range vp.boundaries(plan) {
 		if len(bounds) > 0 && bound.Equal(bounds[len(bounds)-1]) {
 			continue
 		}
-		for _, pb := range list {
-			if changes(pb.bucket, bound) {
-				bounds = append(bounds, bound)
-				break
-			}
+		if vp.anySlotChanges(plan, list, bound) {
+			bounds = append(bounds, bound)
 		}
 	}
+	return bounds
+}
+
+func (vp *vendorPricer) anySlotChanges(plan *subscriptionPlan, list []pricedBucket, bound time.Time) bool {
+	for _, pb := range list {
+		if vp.slotChanges(plan, pb.bucket, bound) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitReads reads, per bound, the account's buckets of rows created from
+// that bound to hi, keyed by bucketIdentity. ok is false when a read failed
+// (logged).
+func (vp *vendorPricer) splitReads(q usage.Query, groupBy string, plan *subscriptionPlan, bounds []time.Time, hi time.Time) ([]map[string]usage.VendorTokenBucket, bool) {
 	from := make([]map[string]usage.VendorTokenBucket, len(bounds))
 	for k, b := range bounds {
-		sq := q
-		sq.AccountID = plan.info.acc.ID
-		if sq.TimeFrom.Before(b) {
-			sq.TimeFrom = b
-		}
-		// Rows recorded after the aggregate must not enter a split read: cap
-		// it at the latest row the aggregate saw.
-		if sq.TimeTo.IsZero() || sq.TimeTo.After(hi) {
-			sq.TimeTo = hi
-		}
-		got, err := vp.s.usage.VendorTokenSums(vp.ctx, sq, groupBy)
+		got, err := vp.s.usage.VendorTokenSums(vp.ctx, splitQuery(q, plan.info.acc.ID, b, hi), groupBy)
 		if err != nil {
 			log.Printf("portal: vendor token sums split for %q failed: %v", plan.info.acc.ID, err)
-			return
+			return nil, false
 		}
 		from[k] = make(map[string]usage.VendorTokenBucket, len(got))
 		for _, g := range got {
 			from[k][bucketIdentity(g)] = g
 		}
 	}
-	for _, pb := range list {
-		b := pb.bucket
-		id := bucketIdentity(b)
-		sums := out[b.Key]
-		// remaining holds the tokens of b's rows created at or after at.
-		remaining, at := bucketTokens(b), b.FirstAt
-		priceUntil := func(rest pricing.Tokens) {
-			piece := pricing.Tokens{
-				Input: remaining.Input - rest.Input, Output: remaining.Output - rest.Output,
-				CacheRead: remaining.CacheRead - rest.CacheRead, CacheWrite: remaining.CacheWrite - rest.CacheWrite,
-			}
-			wc := vp.share(plan, vp.slotFor(plan, at, b.WindowResetAt, b.WindowMinutes))
-			if wc.Method != vendorCostNone {
-				vp.addCost(&sums, pb.price.CostUSDTier(piece, b.LongContext)*wc.perUSD(), wc.Currency, true)
-			}
-			remaining = rest
+	return from, true
+}
+
+// splitQuery restricts q to the account's rows created from bound on, and
+// at most up to hi: rows recorded after the aggregate must not enter a split
+// read, so it is capped at the latest row the aggregate saw.
+func splitQuery(q usage.Query, accountID string, bound, hi time.Time) usage.Query {
+	sq := q
+	sq.AccountID = accountID
+	if sq.TimeFrom.Before(bound) {
+		sq.TimeFrom = bound
+	}
+	if sq.TimeTo.IsZero() || sq.TimeTo.After(hi) {
+		sq.TimeTo = hi
+	}
+	return sq
+}
+
+// priceSplitBucket adds pb's cost to sums piecewise: the rows between two of
+// its slot changes are the difference of the reads at those bounds, priced at
+// the slot in force there.
+func (vp *vendorPricer) priceSplitBucket(sums *vendorCostSums, plan *subscriptionPlan, pb pricedBucket, bounds []time.Time, from []map[string]usage.VendorTokenBucket) {
+	b := pb.bucket
+	id := bucketIdentity(b)
+	// remaining holds the tokens of b's rows created at or after at.
+	remaining, at := bucketTokens(b), b.FirstAt
+	priceUntil := func(rest pricing.Tokens) {
+		wc := vp.share(plan, vp.slotFor(plan, at, b.WindowResetAt, b.WindowMinutes))
+		if wc.Method != vendorCostNone {
+			vp.addCost(sums, pb.price.CostUSDTier(tokensMinus(remaining, rest), b.LongContext)*wc.perUSD(), wc.Currency, true)
 		}
-		for k, bound := range bounds {
-			if !changes(b, bound) {
-				continue
-			}
-			priceUntil(bucketTokens(from[k][id]))
-			at = bound
+		remaining = rest
+	}
+	for k, bound := range bounds {
+		if !vp.slotChanges(plan, b, bound) {
+			continue
 		}
-		priceUntil(pricing.Tokens{})
-		out[b.Key] = sums
+		priceUntil(bucketTokens(from[k][id]))
+		at = bound
+	}
+	priceUntil(pricing.Tokens{})
+}
+
+// tokensMinus is a - b per token kind.
+func tokensMinus(a, b pricing.Tokens) pricing.Tokens {
+	return pricing.Tokens{
+		Input: a.Input - b.Input, Output: a.Output - b.Output,
+		CacheRead: a.CacheRead - b.CacheRead, CacheWrite: a.CacheWrite - b.CacheWrite,
 	}
 }
 

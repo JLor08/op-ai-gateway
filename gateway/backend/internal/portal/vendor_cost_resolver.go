@@ -243,6 +243,29 @@ func (vp *vendorPricer) creditPeriods(accountID string, snapReset *time.Time, sn
 	if err != nil {
 		log.Printf("portal: vendor credit readings of %q failed: %v", accountID, err)
 	}
+	byEnd := groupCreditReadings(readings)
+	if snapReset != nil {
+		end := snapReset.UTC()
+		if _, ok := byEnd[end.UnixNano()]; !ok {
+			byEnd[end.UnixNano()] = &costPeriod{Start: end.Add(-creditPeriodFallback), End: end}
+		}
+	}
+	out := make([]costPeriod, 0, len(byEnd))
+	for _, p := range byEnd {
+		if p.Limit <= 0 {
+			p.Limit = snapLimit
+		}
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].End.Before(out[j].End) })
+	setCreditLowerBounds(out)
+	return out
+}
+
+// groupCreditReadings makes one period per spend reset from the readings
+// that carry one and a finite spend: its earliest reading as Start, a
+// positive finite limit when one was read, and the readings themselves.
+func groupCreditReadings(readings []routing.VendorCreditReading) map[int64]*costPeriod {
 	byEnd := map[int64]*costPeriod{}
 	for _, r := range readings {
 		if r.SpendResetAt == nil || !finite(r.SpendUsed) {
@@ -262,31 +285,23 @@ func (vp *vendorPricer) creditPeriods(accountID string, snapReset *time.Time, sn
 		}
 		p.Readings = append(p.Readings, calibrationReading{At: r.At, Value: r.SpendUsed})
 	}
-	if snapReset != nil {
-		end := snapReset.UTC()
-		if _, ok := byEnd[end.UnixNano()]; !ok {
-			byEnd[end.UnixNano()] = &costPeriod{Start: end.Add(-creditPeriodFallback), End: end}
+	return byEnd
+}
+
+// setCreditLowerBounds sets each period's Lower (periods sorted by End): the
+// previous period's end, and for the first one creditPeriodFallback before
+// its end, or its first reading if earlier.
+func setCreditLowerBounds(periods []costPeriod) {
+	for i := range periods {
+		if i > 0 {
+			periods[i].Lower = periods[i-1].End
+			continue
+		}
+		periods[i].Lower = periods[i].End.Add(-creditPeriodFallback)
+		if periods[i].Start.Before(periods[i].Lower) {
+			periods[i].Lower = periods[i].Start
 		}
 	}
-	out := make([]costPeriod, 0, len(byEnd))
-	for _, p := range byEnd {
-		if p.Limit <= 0 {
-			p.Limit = snapLimit
-		}
-		out = append(out, *p)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].End.Before(out[j].End) })
-	for i := range out {
-		if i == 0 {
-			out[i].Lower = out[i].End.Add(-creditPeriodFallback)
-			if out[i].Start.Before(out[i].Lower) {
-				out[i].Lower = out[i].Start
-			}
-		} else {
-			out[i].Lower = out[i-1].End
-		}
-	}
-	return out
 }
 
 // windows loads the account's window index (each distinct reset with its
@@ -513,56 +528,75 @@ func (vp *vendorPricer) slotFor(p *subscriptionPlan, t time.Time, reset *time.Ti
 // the latest established one among the windowLookback before it
 // (fallback_learned), else the price's manual factor, else none.
 func (vp *vendorPricer) share(p *subscriptionPlan, slot shareSlot) windowCost {
-	var price routing.VendorAccountPrice
-	found := false
-	for _, pr := range p.prices {
-		if pr.ID == slot.price {
-			price, found = pr, true
-		}
-	}
-	if !found || slot.price == "" || !finite(price.MonthlyPrice) || price.MonthlyPrice < 0 {
+	price, ok := slotPrice(p.prices, slot.price)
+	if !ok {
 		return windowCost{Method: vendorCostNone}
-	}
-	// unit is the window price a factor of period per applies with.
-	unit := func(per costPeriod) float64 {
-		if p.credit {
-			return price.MonthlyPrice * 100 / per.Limit
-		}
-		return windowPrice(price.MonthlyPrice, per.Minutes)
-	}
-	out := windowCost{Currency: price.Currency}
-	manual := func(wp float64) windowCost {
-		if price.ManualFactor == nil || !finite(*price.ManualFactor) || *price.ManualFactor < 0 {
-			return windowCost{Method: vendorCostNone}
-		}
-		out.Method, out.Factor, out.WindowPrice = vendorCostManual, *price.ManualFactor, wp
-		return out
 	}
 	switch slot.kind {
 	case slotPeriod:
-		i := p.periodIndex(time.Unix(0, slot.end))
-		per := p.periods[i]
-		if c := vp.calibration(p, i); c.Established {
-			out.Method, out.Factor, out.WindowPrice, out.Calibration = vendorCostLearned, c.Factor(), unit(per), c
-			return out
-		}
-		if j := vp.establishedBefore(p, i); j >= 0 {
-			c := vp.calibration(p, j)
-			out.Method, out.Factor, out.WindowPrice, out.Calibration = vendorCostFallbackLearn, c.Factor(), unit(per), c
-			return out
-		}
-		return manual(unit(per))
+		return vp.periodShare(p, price, p.periodIndex(time.Unix(0, slot.end)))
 	case slotFallback:
 		j := p.periodIndex(time.Unix(0, slot.end))
 		c := vp.calibration(p, j)
-		out.Method, out.Factor, out.WindowPrice, out.Calibration = vendorCostFallbackLearn, c.Factor(), unit(p.periods[j]), c
-		return out
+		return learnedShare(vendorCostFallbackLearn, c, p.unitPrice(price, p.periods[j]), price.Currency)
 	default:
 		if p.credit {
-			return manual(unit(costPeriod{Limit: p.limit}))
+			return manualShare(price, p.unitPrice(price, costPeriod{Limit: p.limit}))
 		}
-		return manual(windowPrice(price.MonthlyPrice, assumedWindowMinutes))
+		return manualShare(price, windowPrice(price.MonthlyPrice, assumedWindowMinutes))
 	}
+}
+
+// slotPrice is the price entry a slot names; ok is false for none, an
+// unknown id, or a monthly price no share can be computed from.
+func slotPrice(prices []routing.VendorAccountPrice, id string) (routing.VendorAccountPrice, bool) {
+	if id == "" {
+		return routing.VendorAccountPrice{}, false
+	}
+	var price routing.VendorAccountPrice
+	found := false
+	for _, pr := range prices {
+		if pr.ID == id {
+			price, found = pr, true
+		}
+	}
+	return price, found && finite(price.MonthlyPrice) && price.MonthlyPrice >= 0
+}
+
+// periodShare prices a row of period i: the period's own established factor,
+// else the latest established one before it, else the manual factor.
+func (vp *vendorPricer) periodShare(p *subscriptionPlan, price routing.VendorAccountPrice, i int) windowCost {
+	unit := p.unitPrice(price, p.periods[i])
+	if c := vp.calibration(p, i); c.Established {
+		return learnedShare(vendorCostLearned, c, unit, price.Currency)
+	}
+	if j := vp.establishedBefore(p, i); j >= 0 {
+		return learnedShare(vendorCostFallbackLearn, vp.calibration(p, j), unit, price.Currency)
+	}
+	return manualShare(price, unit)
+}
+
+// unitPrice is the price a factor of period per applies with: the window
+// price, or for a credit plan the monthly price per percent of the limit.
+func (p *subscriptionPlan) unitPrice(price routing.VendorAccountPrice, per costPeriod) float64 {
+	if p.credit {
+		return price.MonthlyPrice * 100 / per.Limit
+	}
+	return windowPrice(price.MonthlyPrice, per.Minutes)
+}
+
+// learnedShare is a share priced with calibration c's factor.
+func learnedShare(method vendorCostMethod, c windowCalibration, unit float64, currency string) windowCost {
+	return windowCost{Currency: currency, Method: method, Factor: c.Factor(), WindowPrice: unit, Calibration: c}
+}
+
+// manualShare is a share priced with the price's manual factor; none without
+// a usable one.
+func manualShare(price routing.VendorAccountPrice, unit float64) windowCost {
+	if price.ManualFactor == nil || !finite(*price.ManualFactor) || *price.ManualFactor < 0 {
+		return windowCost{Method: vendorCostNone}
+	}
+	return windowCost{Currency: price.Currency, Method: vendorCostManual, Factor: *price.ManualFactor, WindowPrice: unit}
 }
 
 // boundaries are the instants at which a row's slot can change with its
