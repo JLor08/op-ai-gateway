@@ -2083,7 +2083,9 @@ per token. `make update-model-prices` (`scripts/update-model-prices.sh`) regener
 snapshot; the MIT license of the data is in `THIRD-PARTY-NOTICES.md`.
 
 - **`Lookup(vendor, model, accountPrefix)`**: an admin override matches by exact model name
-  first and wins even at 0. Otherwise the first hit of: the exact name, `<provider>/<name>`
+  first and wins even at 0; it matches **only** the exact name, so a dated request model
+  (`gpt-x-2026-01-01`) does not hit an undated override (`gpt-x`), and neither does a
+  prefixed or `<provider>/` form. Otherwise the first hit of: the exact name, `<provider>/<name>`
   (`google` and `google_native` map to LiteLLM's `gemini`), the same two after stripping the
   account's `model_prefix` plus `-`, then each of those with a trailing `-YYYY-MM-DD` or
   `-YYYYMMDD` removed. A snapshot entry with **zero input and zero output price counts as
@@ -2104,7 +2106,12 @@ row (`pricing_price_list`, migration 121), changed only when an admin acts, neve
 LiteLLM's raw `main` file; http or https only, redirects to other schemes refused),
 `POST /api/system/price-list/upload` takes a multipart file (field `file`), and `DELETE
 /api/system/price-list` returns to the built-in snapshot. All four routes (with `GET`, the
-status) are admin-only. Either input passes through `pricing.FilterLiteLLM`, so the stored
+status) are admin-only. **Load now fetches whatever host the URL names, internal hosts
+included** (no address filter): only a system admin can set `pricing_source_url` or trigger
+the load, and the answer echoes only the HTTP status of a non-2xx response or the transport
+error, never the fetched body (a 2xx body that is no price list yields `400
+price_list.invalid` with the JSON parse error, which names at most the offending character).
+Either input passes through `pricing.FilterLiteLLM`, so the stored
 body has the snapshot's shape; the limits are 20 MB and a 30 s fetch. The table is memoised
 on the overrides and the list's identity, and a read or parse failure falls back to the
 embedded table or to no overrides (one warning), so pricing never blocks a read.
@@ -2207,7 +2214,9 @@ rise. The previous-window chain is computed back to the account's first window, 
 The price in force is the one valid at the window's start (at the row's time for a row
 without a window); **before the first price entry the earliest price applies**, since the
 subscription existed before its price was entered. A later change applies from its
-`valid_from` on. The window index (each distinct reset with its length, read from the
+`valid_from` on, but a window (or credit period) is priced with the price in force at its
+**start**, so a change in the middle of a window or credit period takes effect with the next
+one (a v1 approximation; the row path and the aggregate path agree on it). The window index (each distinct reset with its length, read from the
 account's rows) is cached for 60 s. A calibration is cached on the Service keyed by the
 plan kind, the account, the window's reset and length, the account's vendor and model
 prefix and the **price-table version**: a **closed** window (its reset has passed) is kept

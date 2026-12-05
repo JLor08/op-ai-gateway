@@ -1533,6 +1533,12 @@ re-imposes its own, purpose-built bound on top. A non-streaming inference
 response is left with no write deadline at all — it is bounded only by the
 upstream call's own timeout.
 
+**The admin price-list fetch reaches any host.** `POST /api/system/price-list/load`
+fetches the URL in the system setting `pricing_source_url`, internal hosts included (http or
+https only, at most 20 MB and 30 s). Only a system admin can set that URL or trigger the
+load, and the error echoes only the HTTP status or the transport error, never the response
+body ([External Vendor Accounts §5.6](external-vendor-accounts.md#56-cost-price-table-and-api-equivalent)).
+
 ## 16. OIDC readiness
 
 The gateway's only implemented authentication method today is local
