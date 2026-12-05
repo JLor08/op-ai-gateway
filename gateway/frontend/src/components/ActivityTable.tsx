@@ -23,7 +23,8 @@ import SearchIcon from '@mui/icons-material/Search';
 import ViewColumnIcon from '@mui/icons-material/ViewColumn';
 import { Eye, Lock } from 'lucide-react';
 import type { UsageEvent } from '../api';
-import { formatCost, type CurrencyUnit } from '../currency';
+import type { CurrencyUnit } from '../currency';
+import { formatCombinedCost, vendorCostTooltip } from '../vendorCost';
 import { formatMetric } from './shared/format';
 import type { Translation } from './shared/types';
 import { IconAction } from './shared/IconAction';
@@ -275,7 +276,7 @@ export function ActivityTable({
       case 'token_name':
         return tokenCell(row);
       case 'cost_eur':
-        return formatCost(row.cost_eur, costUnit, currencyFactor);
+        return costCell(row);
       case 'energy_wh':
       case 'energy_marginal_wh':
         return (
@@ -290,6 +291,19 @@ export function ActivityTable({
       default:
         return renderCell(row, col.id, t);
     }
+  }
+
+  // The one cost column: energy + vendor cost; a vendor row also explains its
+  // price (API-equivalent, method) or why it has none.
+  function costCell(row: UsageEvent): ReactNode {
+    const text = formatCombinedCost(row, costUnit, currencyFactor);
+    const tip = vendorCostTooltip(row, t);
+    if (!tip) return text;
+    return (
+      <Tooltip title={tip}>
+        <Box component="span">{text}</Box>
+      </Tooltip>
+    );
   }
 
   function captureCell(row: UsageEvent): ReactNode {

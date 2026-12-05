@@ -116,6 +116,22 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
   }
 
   describe(`ActivityGroups [${locale}]`, () => {
+    it('combines energy and vendor cost in the group cost cell', async () => {
+      const usageGroups = vi.fn(async () => ({
+        data: [
+          makeGroup({
+            cost_eur: 0.5,
+            vendor_cost_eur: 0.25,
+            vendor_cost_usd: 0.03,
+            api_equiv_usd: 0.4,
+          }),
+        ],
+        group_by: 'server',
+      }));
+      renderGroups({ usageGroups });
+      expect(await screen.findByText('75.0000 ct + $ 0.0300')).toBeInTheDocument();
+    });
+
     it('renders aggregate rows with label, count and formatted energy/cost', async () => {
       const usageGroups = vi.fn(async () => ({
         data: [

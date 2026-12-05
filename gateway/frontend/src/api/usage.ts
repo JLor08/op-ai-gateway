@@ -81,6 +81,14 @@ export type UsageEvent = {
   // default). Never a DB column; a store-returned event never carries it until the
   // portal layer sets it, so it is optional here too (0/undefined = unknown/unpriced).
   cost_eur?: number;
+  // Vendor-row pricing (read-time fields; absent on non-vendor rows).
+  // api_equiv_usd = the API list price equivalent; vendor_cost = the cost in
+  // vendor_cost_unit ("EUR" | "USD" | ""), null/absent when unpriced;
+  // vendor_cost_method = how it was priced ("none" = unpriced vendor row).
+  api_equiv_usd?: number | null;
+  vendor_cost?: number | null;
+  vendor_cost_unit?: 'EUR' | 'USD' | '';
+  vendor_cost_method?: 'api_price' | 'learned' | 'fallback_learned' | 'manual' | 'none' | '';
   // The energy of each host that served a llama.cpp RPC cluster request, head
   // first, resolved at read time; absent for every other row. A member server
   // the viewer may not see has no server_name and no cost, only its number.
@@ -164,6 +172,11 @@ export type UsageGroupRow = {
   cache_write_tokens: number;
   energy_wh: number;
   cost_eur: number;
+  // Vendor cost aggregates (optional: an older response omits them).
+  api_equiv_usd?: number;
+  vendor_cost_eur?: number;
+  vendor_cost_usd?: number;
+  vendor_unpriced_requests?: number;
   first_at: string;
   last_at: string;
 };
@@ -294,6 +307,11 @@ export type StatTotals = {
   // UsageEvent above; treat as 0 when absent.
   total_energy_wh?: number;
   total_cost_eur?: number;
+  // Vendor cost totals (EUR and USD kept apart; optional on older responses).
+  total_api_equiv_usd?: number;
+  total_vendor_cost_eur?: number;
+  total_vendor_cost_usd?: number;
+  vendor_unpriced_requests?: number;
 };
 
 export type UsageStats = {

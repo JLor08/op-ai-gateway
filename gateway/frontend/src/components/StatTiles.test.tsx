@@ -179,6 +179,42 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         expect(screen.getByText(formatCost(0.5, 'eur', 1))).toBeInTheDocument();
       });
 
+      it('adds vendor EUR cost to the cost tile with a breakdown tooltip and a USD suffix', () => {
+        render(
+          <StatTiles
+            t={t}
+            totals={{
+              ...totalsWithEnergy,
+              total_vendor_cost_eur: 0.25,
+              total_vendor_cost_usd: 0.03,
+            }}
+            {...showAll}
+            costUnit="eur"
+            currencyFactor={1}
+          />,
+        );
+        const tile = tileFor(t.activityCostTile);
+        expect(within(tile).getByText('€ 0.7500 + $ 0.0300')).toBeInTheDocument();
+        const tip =
+          locale === 'de'
+            ? 'Strom € 0.5000 · Anbieter ≈ € 0.2500 + $ 0.0300'
+            : 'Energy € 0.5000 · Providers ≈ € 0.2500 + $ 0.0300';
+        expect(within(tile).getByLabelText(tip)).toBeInTheDocument();
+      });
+
+      it('has no suffix when there is no USD vendor cost', () => {
+        render(
+          <StatTiles
+            t={t}
+            totals={{ ...totalsWithEnergy, total_vendor_cost_eur: 0.25 }}
+            {...showAll}
+            costUnit="eur"
+            currencyFactor={1}
+          />,
+        );
+        expect(within(tileFor(t.activityCostTile)).getByText('€ 0.7500')).toBeInTheDocument();
+      });
+
       it('formats energy in kWh once at or above 1000 Wh', () => {
         expect(formatEnergyWh(999)).toBe('999.0 Wh');
         expect(formatEnergyWh(1000)).toBe('1.00 kWh');

@@ -2,9 +2,10 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { type ReactNode } from 'react';
-import { Box } from '@mui/material';
+import { Box, Tooltip } from '@mui/material';
 import type { StatTotals } from '../api';
-import { formatCost, type CurrencyUnit } from '../currency';
+import { formatCost, formatUsd, type CurrencyUnit } from '../currency';
+import { combinedCostEur, joinCostParts } from '../vendorCost';
 import type { Translation } from './shared/types';
 import { StatTile } from './shared/StatTile';
 import { TokenAggregateValue } from './TokenAggregateValue';
@@ -67,6 +68,30 @@ export function StatTiles({
       />
     ),
   });
+  // Cost tile: energy + EUR vendor cost in the chosen unit, "+ $ z" for USD
+  // vendor cost; a tooltip splits energy from providers when there is any.
+  function costTileValue(): ReactNode {
+    const vendorEur = totals.total_vendor_cost_eur ?? 0;
+    const vendorUsd = totals.total_vendor_cost_usd ?? 0;
+    const text = joinCostParts(
+      formatCost(combinedCostEur(totals.total_cost_eur, vendorEur), costUnit, currencyFactor),
+      formatUsd(vendorUsd),
+    );
+    if (vendorEur <= 0 && vendorUsd <= 0) return text;
+    const providers = joinCostParts(
+      formatCost(vendorEur, costUnit, currencyFactor),
+      formatUsd(vendorUsd),
+    );
+    const tip = t.activityCostBreakdown(
+      formatCost(totals.total_cost_eur, costUnit, currencyFactor),
+      providers,
+    );
+    return (
+      <Tooltip title={tip}>
+        <span>{text}</span>
+      </Tooltip>
+    );
+  }
   const byId: Record<TileId, { label: string; value: ReactNode }> = {
     running: { label: t.activityActiveTitle, value: String(runningCount ?? 0) },
     total_requests: { label: t.activityTotalRequests, value: String(totals.total_requests) },
@@ -78,7 +103,7 @@ export function StatTiles({
     energy: { label: t.activityEnergyTile, value: formatEnergyWh(totals.total_energy_wh ?? 0) },
     cost: {
       label: t.activityCostTile,
-      value: formatCost(totals.total_cost_eur, costUnit, currencyFactor),
+      value: costTileValue(),
     },
   };
   const visible = order.filter(

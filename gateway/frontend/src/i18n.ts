@@ -3859,6 +3859,15 @@ const de = {
   billingUnitHelpImage: 'Diese Anfrage wird pro Bild abgerechnet, nicht in Token.',
   billingUnitHelpAudioSecond: 'Diese Anfrage wird pro Audiosekunde abgerechnet, nicht in Token.',
   activityCostUnit: 'Kosten-Einheit',
+  vendorCostApiEquiv: (usd: string) => `API-Gegenwert: ${usd}`,
+  vendorCostUnpriced: (model: string) =>
+    `Kein Preis für Modell ${model} — Override in den Systemeinstellungen anlegen`,
+  vendorCostMethodApiPrice: 'Preis laut Preisliste',
+  vendorCostMethodLearned: 'Geschätzt (aus Kontingent gelernt)',
+  vendorCostMethodFallbackLearned: 'Geschätzt (Ersatz-Lernwert)',
+  vendorCostMethodManual: 'Manuell festgelegt',
+  activityCostBreakdown: (energy: string, vendor: string) =>
+    `Strom ${energy} · Anbieter ≈ ${vendor}`,
   activityGroupBy: 'Gruppieren nach',
   activityGroupAddLevel: '+ Ebene',
   activityGroupRemoveLevel: 'Ebene entfernen',
@@ -8114,6 +8123,15 @@ const en: PortalMessages = {
   billingUnitHelpImage: 'This request is billed per image, not in tokens.',
   billingUnitHelpAudioSecond: 'This request is billed per second of audio, not in tokens.',
   activityCostUnit: 'Cost unit',
+  vendorCostApiEquiv: (usd: string) => `API-equivalent: ${usd}`,
+  vendorCostUnpriced: (model: string) =>
+    `No price for model ${model} — add an override in the system settings`,
+  vendorCostMethodApiPrice: 'Price list',
+  vendorCostMethodLearned: 'Estimated (learned from quota)',
+  vendorCostMethodFallbackLearned: 'Estimated (fallback learned value)',
+  vendorCostMethodManual: 'Set manually',
+  activityCostBreakdown: (energy: string, vendor: string) =>
+    `Energy ${energy} · Providers ≈ ${vendor}`,
   activityGroupBy: 'Group by',
   activityGroupAddLevel: '+ Level',
   activityGroupRemoveLevel: 'Remove level',

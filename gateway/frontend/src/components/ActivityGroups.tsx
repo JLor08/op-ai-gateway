@@ -21,7 +21,8 @@ import KeyboardArrowDown from '@mui/icons-material/KeyboardArrowDown';
 import KeyboardArrowRight from '@mui/icons-material/KeyboardArrowRight';
 import { type ActivityQuery, type UsageEvent, type UsageGroupRow } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
-import { formatCost, type CurrencyUnit } from '../currency';
+import { formatCost, formatUsd, type CurrencyUnit } from '../currency';
+import { combinedCostEur, joinCostParts } from '../vendorCost';
 import { formatEnergyWh } from './StatTiles';
 import { isTokenMetered } from './billingUnit';
 import { TokenAggregateValue } from './TokenAggregateValue';
@@ -273,7 +274,10 @@ export function ActivityGroups({
       case 'energy_wh':
         return formatEnergyWh(row.energy_wh);
       case 'cost_eur':
-        return formatCost(row.cost_eur, costUnit, currencyFactor);
+        return joinCostParts(
+          formatCost(combinedCostEur(row.cost_eur, row.vendor_cost_eur), costUnit, currencyFactor),
+          formatUsd(row.vendor_cost_usd),
+        );
       case 'span':
         return `${timeCell(row.first_at)} – ${timeCell(row.last_at)}`;
     }
