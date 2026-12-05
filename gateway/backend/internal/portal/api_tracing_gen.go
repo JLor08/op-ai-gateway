@@ -279,6 +279,11 @@ func (_d *APIWithTracing) AuthorizeServerManage(ctx context.Context, t1 auth.Tok
 	return _d.API.AuthorizeServerManage(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) AutoRefreshVendorAccountUsage(s1 string) {
+	_d.API.AutoRefreshVendorAccountUsage(s1)
+	return
+}
+
 func (_d *APIWithTracing) BeginVendorAccountConnect(ctx context.Context, t1 auth.Token, s1 string) (s2 string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.BeginVendorAccountConnect")
 	defer span.End()

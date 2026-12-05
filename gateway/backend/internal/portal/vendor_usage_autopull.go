@@ -30,6 +30,11 @@ const vendorCreditReadingRetention = 90 * 24 * time.Hour
 // vendorCreditPruneEvery is the least time between two retention prunes.
 const vendorCreditPruneEvery = time.Hour
 
+// vendorUsageStoreTimeout bounds the store writes of a pull, which run on their
+// own context so a vendor that answers just before the fetch deadline does not
+// lose its snapshot.
+const vendorUsageStoreTimeout = 5 * time.Second
+
 // vendorAutoPullTimeout bounds one background pull (the Service has no lifecycle
 // context of its own to hang it on).
 const vendorAutoPullTimeout = 15 * time.Second
@@ -40,22 +45,42 @@ const vendorAutoPullTimeout = 15 * time.Second
 type vendorAutoPullState struct {
 	mu         sync.Mutex
 	inflight   map[string]struct{}
+	last       map[string]time.Time
 	lastPrune  time.Time
 	background sync.WaitGroup
 }
 
-// claim marks id in flight; false when a pull for it already runs.
-func (st *vendorAutoPullState) claim(id string) bool {
+// claim books the attempt slot of id at now: false while a pull for it runs or
+// the last attempt (any outcome, an ineligible account included) is younger than
+// vendorUsageAutoPullInterval. In-memory only.
+func (st *vendorAutoPullState) claim(id string, now time.Time) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if _, busy := st.inflight[id]; busy {
 		return false
 	}
+	if last, ok := st.last[id]; ok {
+		if age := now.Sub(last); age >= 0 && age < vendorUsageAutoPullInterval {
+			return false
+		}
+	}
 	if st.inflight == nil {
 		st.inflight = make(map[string]struct{})
 	}
+	if st.last == nil {
+		st.last = make(map[string]time.Time)
+	}
 	st.inflight[id] = struct{}{}
+	st.last[id] = now
 	return true
+}
+
+// forget drops id's attempt slot (the account was deleted, or its switch was
+// turned on): the next request may start a pull at once.
+func (st *vendorAutoPullState) forget(id string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	delete(st.last, id)
 }
 
 func (st *vendorAutoPullState) release(id string) {
@@ -76,48 +101,44 @@ func (st *vendorAutoPullState) pruneDue(now time.Time) bool {
 }
 
 // AutoRefreshVendorAccountUsage starts one background usage pull for accountID
-// when the gateway just served a request for it. It never blocks and never
-// errors: it returns at once unless the vendor-accounts master flag is on, the
-// account exists with its auto-refresh switch on and an active usage pull, its
-// last pull is older than vendorUsageAutoPullInterval and no pull for it is in
-// flight. The pull is system-initiated (no principal) and is exactly the manual
-// refresh's pull body: it renews an expired token through the gateway's locked
-// refresher like that one, and adds no auth logic. The attempt is recorded by the
-// pull itself, so a failing vendor is asked at most once per interval; a pull whose
-// context ended is recorded here, for the same reason.
+// when the gateway just served a request for it. The caller side is in memory
+// only and never blocks: it books a per-account attempt slot (one per
+// vendorUsageAutoPullInterval, also single-flight) and starts one goroutine. The
+// goroutine, under its own 15 s context, checks that the vendor-accounts master
+// flag is on and that the account exists with its auto-refresh switch on and an
+// active usage pull, then runs exactly the manual refresh's pull body (it renews
+// an expired token through the gateway's locked refresher like that one; no new
+// auth logic). An ineligible account (the switch is off by default) therefore
+// costs one goroutine and two reads per interval, and a failing vendor or token
+// refresh is retried at most once per interval too. A pull that was started by
+// someone else within the interval (the manual refresh, the models refresh) also
+// suppresses it. Turning the switch on must call vendorAutoPulls.forget so the
+// next request pulls at once.
 func (s *Service) AutoRefreshVendorAccountUsage(accountID string) {
-	if accountID == "" || s.vendorUsagePulls.within(accountID, s.clock(), vendorUsageAutoPullInterval) {
+	if accountID == "" {
 		return
 	}
-	ctx := context.Background()
-	if !s.VendorAccountsEnabled(ctx) {
+	now := s.clock()
+	if s.vendorUsagePulls.within(accountID, now, vendorUsageAutoPullInterval) {
 		return
 	}
-	acc, err := s.routes.VendorAccountByID(ctx, accountID)
-	if err != nil || !acc.AutoUsageRefresh || !hasActiveVendorUsagePull(acc) {
-		return
-	}
-	if !s.vendorAutoPulls.claim(accountID) {
-		return
-	}
-	// A pull that finished between the first check and the claim has recorded
-	// itself by now: do not repeat it.
-	if s.vendorUsagePulls.within(accountID, s.clock(), vendorUsageAutoPullInterval) {
-		s.vendorAutoPulls.release(accountID)
+	if !s.vendorAutoPulls.claim(accountID, now) {
 		return
 	}
 	s.vendorAutoPulls.background.Add(1)
 	go func() {
 		defer s.vendorAutoPulls.background.Done()
 		defer s.vendorAutoPulls.release(accountID)
-		pullCtx, cancel := context.WithTimeout(context.Background(), vendorAutoPullTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), vendorAutoPullTimeout)
 		defer cancel()
-		status, _, err := s.pullVendorAccountUsage(pullCtx, acc)
-		if pullCtx.Err() != nil {
-			// The vendor may never have answered, so the pull did not record
-			// itself; the attempt still waits out the interval.
-			s.vendorUsagePulls.record(accountID, s.clock())
+		if !s.VendorAccountsEnabled(ctx) {
+			return
 		}
+		acc, err := s.routes.VendorAccountByID(ctx, accountID)
+		if err != nil || !acc.AutoUsageRefresh || !hasActiveVendorUsagePull(acc) {
+			return
+		}
+		status, _, err := s.pullVendorAccountUsage(ctx, acc)
 		if err != nil || status != VendorUsageRefreshOK {
 			slog.Debug("vendor usage auto pull did not store a snapshot", "account", accountID, "status", status, "err", err)
 		}

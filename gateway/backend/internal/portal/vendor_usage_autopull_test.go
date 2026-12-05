@@ -9,6 +9,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/vendorauth"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -60,6 +61,7 @@ func TestAutoRefreshSkipsUnknownAccountAndDisabledMasterFlag(t *testing.T) {
 	fake.okUsage(usagePulled())
 	acc := autoPullAccount(t, svc, routeStore, true)
 	svc.AutoRefreshVendorAccountUsage("no-such-account")
+	svc.waitVendorAutoPulls() // the goroutine reads the settings the next line replaces
 	setVendorAccountsEnabled(t, svc, false)
 	svc.AutoRefreshVendorAccountUsage(acc.ID)
 	svc.waitVendorAutoPulls()
@@ -246,5 +248,138 @@ func TestCreditReadingUnparsableAmountsAppendNothing(t *testing.T) {
 	svc.recordCreditReading(context.Background(), routing.VendorAccountUsage{AccountID: acc.ID, SpendUsed: "abc", SpendLimit: "6000"})
 	if rows := creditReadings(t, routeStore, acc.ID); len(rows) != 0 {
 		t.Fatalf("readings = %+v", rows)
+	}
+}
+
+// autoPullRoutes counts account reads and fails the usage write on a dead context.
+type autoPullRoutes struct {
+	routing.Store
+	accountReads atomic.Int32
+}
+
+func (c *autoPullRoutes) VendorAccountByID(ctx context.Context, id string) (routing.VendorAccount, error) {
+	c.accountReads.Add(1)
+	return c.Store.VendorAccountByID(ctx, id)
+}
+
+func (c *autoPullRoutes) UpsertVendorAccountUsage(ctx context.Context, u routing.VendorAccountUsage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Store.UpsertVendorAccountUsage(ctx, u)
+}
+
+// blockingSettings holds every settings read until gate is closed.
+type blockingSettings struct {
+	SystemSettingsStore
+	gate chan struct{}
+}
+
+func (b *blockingSettings) SystemSettings(ctx context.Context) (map[string]string, error) {
+	<-b.gate
+	return b.SystemSettingsStore.SystemSettings(ctx)
+}
+
+func TestAutoRefreshCallerDoesNoStoreReads(t *testing.T) {
+	svc, routeStore, _ := newDiscoveryTestService(t)
+	acc := autoPullAccount(t, svc, routeStore, false)
+	counting := &autoPullRoutes{Store: svc.routes}
+	svc.routes = counting
+	gate := make(chan struct{})
+	svc.settings = &blockingSettings{SystemSettingsStore: svc.settings, gate: gate}
+
+	done := make(chan struct{})
+	go func() { svc.AutoRefreshVendorAccountUsage(acc.ID); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(50 * time.Millisecond):
+		close(gate)
+		t.Fatal("the caller waited on a settings read")
+	}
+	if n := counting.accountReads.Load(); n != 0 {
+		t.Fatalf("caller made %d account reads, want 0", n)
+	}
+	close(gate)
+	svc.waitVendorAutoPulls()
+}
+
+func TestAutoRefreshSwitchOffCostsOneCheckPerInterval(t *testing.T) {
+	svc, routeStore, fake := newDiscoveryTestService(t)
+	acc := autoPullAccount(t, svc, routeStore, false)
+	counting := &autoPullRoutes{Store: svc.routes}
+	svc.routes = counting
+	for range 3 {
+		svc.AutoRefreshVendorAccountUsage(acc.ID)
+		svc.waitVendorAutoPulls()
+	}
+	if n := counting.accountReads.Load(); n != 1 {
+		t.Fatalf("account reads = %d, want 1 within the interval", n)
+	}
+	setUsageClock(svc, discoveryTestNow.Add(vendorUsageAutoPullInterval+time.Second))
+	svc.AutoRefreshVendorAccountUsage(acc.ID)
+	svc.waitVendorAutoPulls()
+	if n := counting.accountReads.Load(); n != 2 {
+		t.Fatalf("account reads = %d, want 2 after the interval", n)
+	}
+	fake.requireNoUsageCalls(t, "with the switch off")
+}
+
+func TestAutoRefreshForgetLetsTheNextRequestPull(t *testing.T) {
+	svc, routeStore, fake := newDiscoveryTestService(t)
+	fake.okUsage(usagePulled())
+	acc := autoPullAccount(t, svc, routeStore, false)
+	svc.AutoRefreshVendorAccountUsage(acc.ID)
+	svc.waitVendorAutoPulls()
+	if err := routeStore.SetVendorAccountAutoUsageRefresh(context.Background(), acc.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	svc.vendorAutoPulls.forget(acc.ID)
+	svc.AutoRefreshVendorAccountUsage(acc.ID)
+	svc.waitVendorAutoPulls()
+	fake.onlyUsageCall(t)
+}
+
+func TestCreditReadingNotAppendedByAPullWithoutSpendAfterOneWith(t *testing.T) {
+	svc, routeStore, fake := newDiscoveryTestService(t)
+	fake.okUsage(autoSpendUsage())
+	acc := connectedSubscription(t, svc, routeStore, routing.VendorOpenAI, "")
+	ctx := context.Background()
+	if _, res, err := svc.RefreshVendorAccountUsage(ctx, ownerToken(), acc.ID, 0); err != nil || res.Status != VendorUsageRefreshOK {
+		t.Fatalf("refresh = %+v, %v", res, err)
+	}
+	fake.okUsage(usagePulled()) // no spend fields; the merge keeps the stored ones
+	setUsageClock(svc, discoveryTestNow.Add(time.Minute))
+	if _, res, err := svc.RefreshVendorAccountUsage(ctx, ownerToken(), acc.ID, 0); err != nil || res.Status != VendorUsageRefreshOK {
+		t.Fatalf("refresh = %+v, %v", res, err)
+	}
+	if rows := creditReadings(t, routeStore, acc.ID); len(rows) != 1 {
+		t.Fatalf("readings = %d, want 1 (the second pull carried no spend control)", len(rows))
+	}
+}
+
+func TestPullStoresTheSnapshotAfterTheFetchContextEnded(t *testing.T) {
+	svc, routeStore, fake := newDiscoveryTestService(t)
+	fake.okUsage(usagePulled())
+	acc := connectedSubscription(t, svc, routeStore, routing.VendorOpenAI, "")
+	svc.routes = &autoPullRoutes{Store: svc.routes}
+	ctx, cancel := context.WithCancel(context.Background())
+	d := svc.vendorDiscovery.discoverers
+	inner := d.OpenAIUsage
+	d.OpenAIUsage = func(c context.Context, cl *http.Client, a, id string) (vendorauth.OpenAISubscriptionUsage, vendorauth.DiscoveryStatus) {
+		u, st := inner(c, cl, a, id)
+		cancel() // the fetch deadline expires right after the vendor answered
+		return u, st
+	}
+	svc.vendorDiscovery.discoverers = d
+	row, err := routeStore.VendorAccountByID(context.Background(), acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _, err := svc.pullVendorAccountUsage(ctx, row)
+	if err != nil || status != VendorUsageRefreshOK {
+		t.Fatalf("pull = %q, %v, want ok", status, err)
+	}
+	if _, found := storedUsage(t, routeStore, acc.ID); !found {
+		t.Fatal("the snapshot was lost to the expired fetch context")
 	}
 }

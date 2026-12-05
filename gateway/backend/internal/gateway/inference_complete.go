@@ -921,7 +921,8 @@ func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Re
 	s.scrapeVendorAccountUsage(target, upstreamHeaders)
 	// Traffic-coupled usage pull: a served vendor request may start one background
 	// pull of the account's usage (the portal decides: switch, interval, single-flight).
-	if target.VendorAccountID != "" && s.Portal != nil {
+	// Served requests only: an error row is no sign the account is in use.
+	if target.VendorAccountID != "" && status == "success" && s.Portal != nil {
 		s.Portal.AutoRefreshVendorAccountUsage(target.VendorAccountID)
 	}
 	// Remember a subscription response's rate-limit windows for the caller so a later

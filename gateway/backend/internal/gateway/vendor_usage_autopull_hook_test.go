@@ -62,3 +62,15 @@ func TestRecordUsageVendorWithoutPortalDoesNotPanic(t *testing.T) {
 	vendor := routing.Target{RouteID: "vendor:acc_x:gpt-4o", Provider: routing.ProviderVendorOpenAI, VendorAccountID: "acc_x"}
 	srv.recordUsage(time.Now(), auth.Token{ID: "tok", UserID: "usr_nop"}, inference.Request{Model: "gpt-4o"}, vendor, provider.Response{}, "", "success", usageMeta{}, "req_auto_3", nil, nil)
 }
+
+// Only a served request triggers the pull: an error row does not.
+func TestRecordUsageErrorRowDoesNotTriggerTheVendorUsageAutoPull(t *testing.T) {
+	srv := NewTestServer()
+	stub := &autoPullPortalStub{}
+	srv.Portal = stub
+	vendor := routing.Target{RouteID: "vendor:acc_x:gpt-4o", Provider: routing.ProviderVendorOpenAI, VendorAccountID: "acc_x"}
+	srv.recordUsage(time.Now(), auth.Token{ID: "tok", UserID: "usr_err"}, inference.Request{Model: "gpt-4o"}, vendor, provider.Response{}, "upstream_error", "error", usageMeta{}, "req_auto_err", nil, nil)
+	if got := stub.recorded(); len(got) != 0 {
+		t.Fatalf("hook calls after an error row = %v, want none", got)
+	}
+}

@@ -713,6 +713,11 @@ func buildVendorUsageSnapshot(accountID string, usage vendorauth.OpenAISubscript
 // fetched, because merging with the zero value would turn every unknown percent (-1)
 // into a fabricated 0). Without it, the snapshot replaces the stored one as it is.
 func (s *Service) storeVendorUsageSnapshot(ctx context.Context, snapshot routing.VendorAccountUsage, merge bool) string {
+	// The writes run on their own short context, detached from the fetch's: a vendor
+	// that answered just before the fetch deadline must not lose its snapshot.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vendorUsageStoreTimeout)
+	defer cancel()
+	fetched := snapshot
 	if merge {
 		existing, found, err := s.routes.VendorAccountUsageByID(ctx, snapshot.AccountID)
 		if err != nil {
@@ -727,9 +732,11 @@ func (s *Service) storeVendorUsageSnapshot(ctx context.Context, snapshot routing
 		slog.Debug("vendor account usage write failed; the stored usage is kept", "account", snapshot.AccountID, "err", err)
 		return VendorUsageRefreshUnverifiable
 	}
-	// The single write choke point of every pull (Codex, Anthropic, api-key): the
-	// stored snapshot also yields one credit reading (a no-op without a spend control).
-	s.recordCreditReading(ctx, snapshot)
+	// The single write choke point of every pull (Codex, Anthropic, api-key): what the
+	// vendor reported NOW yields one credit reading (a no-op without a spend control).
+	// It is the fetched snapshot, not the merged one: a merge keeps the previous spend
+	// figures when this pull omits them, which would stamp a stale reading as new.
+	s.recordCreditReading(ctx, fetched)
 	return VendorUsageRefreshOK
 }
 
