@@ -299,6 +299,7 @@ type API interface {
 	VendorAccountSharingEnabled(context.Context) bool
 	VendorAccountsEnabled(context.Context) bool
 	VendorAccountsForRouting(context.Context, auth.Token) ([]routing.VendorAccount, error)
+	VendorLimitsFor(context.Context, auth.Token, string) ([]VendorLimitReading, error)
 	VendorSubscriptionSharingEnabled(context.Context) bool
 	VendorSubscriptionsEnabled(context.Context) bool
 	VisibleUserIDs(context.Context, auth.Token) (map[string]bool, error)

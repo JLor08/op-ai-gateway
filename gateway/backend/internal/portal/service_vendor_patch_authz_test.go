@@ -693,6 +693,11 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		"SetVendorAccountPrice": "operate",
 		// The account-wide cost report (service_vendor_cost_report.go): the same gate.
 		"VendorAccountCosts": "operate",
+		// The vendor cost limits' spend (service_vendor_spend.go): the gateway's
+		// internal read of the limits that apply to the PRINCIPAL it serves on an
+		// account it already resolved. It authorizes no call on an account, writes
+		// nothing and opens no credential.
+		"VendorLimitsFor": "limit-reader",
 		// Credential gate (authorizeVendorAccountCredential), via connectableVendorAccount.
 		"ConnectVendorAccountImport":      "credential",
 		"BeginVendorAccountConnect":       "credential",
