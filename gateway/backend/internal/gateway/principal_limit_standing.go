@@ -3,7 +3,10 @@
 
 package gateway
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // LimitKind names one of the three persistent limits a principal may carry. The
 // values are deliberately equal to the reason strings Admit returns on a denial,
@@ -88,10 +91,8 @@ type LimitStanding []LimitReading
 func (s LimitStanding) Fullest() (LimitReading, bool) {
 	var best LimitReading
 	found := false
-	for _, r := range s {
-		if r.Failed && r.Kind != LimitKindVendorCost {
-			return LimitReading{}, false
-		}
+	if s.energyFailed() {
+		return LimitReading{}, false
 	}
 	for _, r := range s {
 		if r.Failed || r.HideFigures {
@@ -109,12 +110,24 @@ func (s LimitStanding) Fullest() (LimitReading, bool) {
 	return best, found
 }
 
+// energyFailed reports whether an energy reading (quota or budget) failed. Such a
+// standing describes nothing at all, neither a percentage (Fullest) nor a status
+// (hiddenWarning): a partial picture could name the wrong limit (design spec §4.3,
+// "the energy behaviour stays as it is"). A failed vendor reading is only skipped.
+func (s LimitStanding) energyFailed() bool {
+	return slices.ContainsFunc(s, func(r LimitReading) bool { return r.Failed && r.Kind != LimitKindVendorCost })
+}
+
 // hiddenWarning returns a HideFigures reading that is at or past its limit, to be
 // shown as a status only (warning, and its reset); among several the later reset
-// wins, then the earlier position. ok is false when no hidden reading warns.
+// wins, then the earlier position. ok is false when no hidden reading warns, or
+// when an energy reading failed (energyFailed), exactly as for Fullest.
 func (s LimitStanding) hiddenWarning() (LimitReading, bool) {
 	var best LimitReading
 	found := false
+	if s.energyFailed() {
+		return LimitReading{}, false
+	}
 	for _, r := range s {
 		if !r.HideFigures || r.Failed || r.Cap <= 0 || r.Used < r.Cap {
 			continue

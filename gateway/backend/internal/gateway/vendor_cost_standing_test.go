@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // vendorCostReading is a vendor_cost reading of used against limitCap with a 10 %
@@ -343,5 +344,163 @@ func TestStandingAppendedAfterGate(t *testing.T) {
 			}
 			c.check(t, rec.Header())
 		})
+	}
+}
+
+func TestFailedEnergyReadingHidesVendorStatusToo(t *testing.T) {
+	failedEnergy := LimitReading{Kind: LimitKindTokenQuota, Cap: 100, Reset: codexTestReset, Failed: true}
+	for name, s := range map[string]LimitStanding{
+		"hidden warning": {failedEnergy, hiddenTotalReading(10.5, 10)},
+		"visible band":   {failedEnergy, vendorCostReading(10.5, 10)},
+	} {
+		ctx := withLimitStanding(context.Background(), s)
+		dst := http.Header{}
+		attachPrincipalLimitStanding(ctx, dst)
+		attachCodexPrincipalLimitStanding(ctx, dst, codexTestNow, false)
+		if len(dst) != 0 {
+			t.Errorf("%s with a failed energy reading: headers = %v, want none", name, dst)
+		}
+	}
+}
+
+func TestCodexVendorBandTakesOverFreshWindows(t *testing.T) {
+	fresh := func() http.Header { return codexWindowHeaders(codexTestNow, time.Hour, 24*time.Hour) }
+	takeover := []struct {
+		name     string
+		standing LimitStanding
+	}{
+		{"vendor reading in its band", LimitStanding{vendorCostReading(10.5, 10)}},
+		{"hidden total at its limit", LimitStanding{hiddenTotalReading(10, 10)}},
+	}
+	for _, c := range takeover {
+		t.Run(c.name, func(t *testing.T) {
+			dst := fresh()
+			attachCodexPrincipalLimitStanding(withLimitStanding(context.Background(), c.standing), dst, codexTestNow, false)
+			if got := dst.Get("X-Codex-Primary-Used-Percent"); got != "100" {
+				t.Errorf("used percent = %q, want 100", got)
+			}
+			if got := dst.Get("X-Codex-Limit-Name"); got != "OP AI Gateway vendor cost limit" {
+				t.Errorf("limit name = %q", got)
+			}
+			if got := dst.Get("X-Codex-Primary-Reset-At"); got != strconv.FormatInt(codexTestReset.Unix(), 10) {
+				t.Errorf("reset = %q, want the limit's", got)
+			}
+			for _, name := range []string{"X-Codex-Secondary-Used-Percent", "X-Codex-Secondary-Reset-At", "X-Codex-Credits-Balance", "X-Codex-Active-Limit"} {
+				if dst.Get(name) != "" {
+					t.Errorf("%s survived the takeover: %v", name, dst)
+				}
+			}
+			if dst.Get("Retry-After") != "30" {
+				t.Errorf("a header outside the Codex family was removed: %v", dst)
+			}
+		})
+	}
+	keep := []struct {
+		name     string
+		standing LimitStanding
+	}{
+		{"vendor reading below its limit", LimitStanding{vendorCostReading(9.9, 10)}},
+		{"energy reading at 95 %", LimitStanding{{Kind: LimitKindTokenQuota, Used: 95, Cap: 100, Reset: codexTestReset}}},
+		{"energy reading past its cap", LimitStanding{{Kind: LimitKindTokenQuota, Used: 120, Cap: 100, Reset: codexTestReset}}},
+	}
+	for _, c := range keep {
+		t.Run(c.name, func(t *testing.T) {
+			dst := fresh()
+			before := dst.Clone()
+			attachCodexPrincipalLimitStanding(withLimitStanding(context.Background(), c.standing), dst, codexTestNow, false)
+			if !reflect.DeepEqual(before, dst) {
+				t.Errorf("fresh upstream figures changed: %v -> %v", before, dst)
+			}
+		})
+	}
+}
+
+func TestCodexVendorBandTakesOverFreshWindowsOnPassthrough(t *testing.T) {
+	for _, c := range []struct {
+		name               string
+		spend              float64
+		percent, limitName string
+	}{
+		{"in the band", 10.5, "100", "OP AI Gateway vendor cost limit"},
+		{"below the limit", 9, "42.5", "codex"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCodexWindowsFixture(t, routing.EndpointModePassthrough)
+			f.cprov.mu.Lock()
+			f.cprov.vendorStatus, f.cprov.vendorHdr = http.StatusOK, codexWindowHeaders(time.Now(), time.Hour, 24*time.Hour)
+			f.cprov.mu.Unlock()
+			total := vendorReading(portal.VendorLimitTotal, codexWindowsAccountID, portal.VendorLimitWarning)
+			total.Spend = c.spend
+			installVendorLimits(f.srv, map[string][]portal.VendorLimitReading{codexWindowsAccountID: {total}})
+
+			rec := f.post(t, vaOwnerSecret, "/v1/responses", codexWindowsModel, false)
+			requireCodexStandingOK(t, rec)
+			h := rec.Result().Header
+			if got := h.Get("X-Codex-Primary-Used-Percent"); got != c.percent {
+				t.Errorf("used percent = %q, want %q: %v", got, c.percent, h)
+			}
+			if got := h.Get("X-Codex-Limit-Name"); got != c.limitName {
+				t.Errorf("limit name = %q, want %q", got, c.limitName)
+			}
+			wantSecondary := c.percent != "100"
+			if got := h.Get("X-Codex-Secondary-Used-Percent") != ""; got != wantSecondary {
+				t.Errorf("secondary window present = %v, want %v: %v", got, wantSecondary, h)
+			}
+		})
+	}
+}
+
+// TestHiddenTotalEndToEndMemberAndManager runs the HideFigures chain through the
+// handlers: a member of a shared account whose owner does not share usage gets the
+// account total as a status only; a community manager of the account gets its
+// figures (the portal lookup behind rateLimitFiguresEntitled).
+func TestHiddenTotalEndToEndMemberAndManager(t *testing.T) {
+	mf, accountID := vaMemberFixture(t, routing.VendorShareLevelShared)
+	srv := mf.srv
+	ctx := context.Background()
+	const model, memberSecret, managerSecret = "shared-vendor-model", "member-vendor-standing-secret", "manager-vendor-standing-secret"
+	if err := mf.routes.SetVendorAccountModels(ctx, accountID, []routing.VendorAccountModel{
+		{AccountID: accountID, GatewayModel: model, UpstreamModel: model, APIFlavor: routing.APIFlavorOpenAI},
+	}); err != nil {
+		t.Fatalf("SetVendorAccountModels: %v", err)
+	}
+	// The CM routes to the account like a member: provisioned into a resource group
+	// that holds it.
+	rg := mf.resourceGroup(t, "RG-CM", mf.ag)
+	if err := mf.routes.SetResourceGroupVendorAccount(ctx, rg, accountID); err != nil {
+		t.Fatalf("link the account into the CM's resource group: %v", err)
+	}
+	if err := mf.routes.SetResourceGroupProvision(ctx, rg, routing.ProvisionKindUser, "usr_va_cm"); err != nil {
+		t.Fatalf("provision the CM: %v", err)
+	}
+	access := auth.VendorAccess{Accounts: []auth.VendorAccessEntry{{AccountID: accountID}}}
+	srv.Tokens.(*auth.TokenStore).AddPlainToken(auth.Token{ID: "tok_vs_member", UserID: "usr_va_b", Active: true, SendUsageLimits: true, Scopes: []string{"gateway:use"}, VendorAccess: access}, memberSecret)
+	srv.Tokens.(*auth.TokenStore).AddPlainToken(auth.Token{ID: "tok_vs_manager", UserID: "usr_va_cm", Active: true, SendUsageLimits: true, Scopes: []string{"gateway:use"}, VendorAccess: access}, managerSecret)
+	prov := &windowsProvider{localStatus: http.StatusOK}
+	srv.Provider = prov
+	total := vendorReading(portal.VendorLimitTotal, accountID, portal.VendorLimitWarning)
+	total.Spend = 10.5
+	installVendorLimits(srv, map[string][]portal.VendorLimitReading{accountID: {total}})
+	f := &windowsFixture{srv: srv, prov: prov}
+
+	rec := f.post(t, memberSecret, "/v1/messages", model, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("member: status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	unix := strconv.FormatInt(vgReset.Unix(), 10)
+	want := map[string]string{
+		"Status": "allowed_warning", "Overage-Status": "allowed_warning", "Overage-Surpassed-Threshold": "1",
+		"Representative-Claim": "overage", "Reset": unix, "Overage-Reset": unix,
+	}
+	if got := unifiedHeaders(rec.Header()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("member: headers = %v, want the status only %v", got, want)
+	}
+
+	rec = f.post(t, managerSecret, "/v1/messages", model, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("manager: status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get(unifiedRateLimitPrefix + "overage-utilization"); got != "1.05" {
+		t.Fatalf("manager: overage-utilization = %q, want 1.05: %v", got, rec.Header())
 	}
 }

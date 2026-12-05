@@ -1282,17 +1282,20 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		// usage display, unless the gateway's own limit takes over (written percent at
 		// codexGatewayTakeoverPercent or more): then the cached windows are skipped and
 		// the standing below is the only figure. A vendor group member's success drops
-		// them instead (attachCodexRateLimitWindows). Fresh upstream windows are never
-		// overlaid, and an error response keeps exactly what the upstream said.
+		// them instead (attachCodexRateLimitWindows). Fresh upstream windows are not
+		// overlaid by the cache, and an error response keeps exactly what the upstream
+		// said.
 		now := time.Now()
 		success := resp.StatusCode >= 200 && resp.StatusCode < 300
 		if sendUsage && success && !hasCodexRateLimitHeader(resp.Header) && !codexGatewayLimitTakesOver(r.Context(), now) {
 			s.attachCodexRateLimitWindows(rel.token, rel.target, w.Header())
 		}
-		// A principal with quotas or budgets then has its own fullest limit written in
-		// the default x-codex family on any 2xx that carries no Codex figures yet
-		// (including a vendor family withheld from a non-entitled caller, and the
-		// cached windows a takeover skipped). It writes the client header set only.
+		// A principal with quotas, budgets or vendor cost limits then has its own
+		// fullest limit written in the default x-codex family on any 2xx that carries
+		// no Codex figures yet (including a vendor family withheld from a non-entitled
+		// caller, and the cached windows a takeover skipped). Fresh upstream figures
+		// yield only to a vendor cost limit at or past its limit
+		// (codexTakesOverFreshWindows). It writes the client header set only.
 		if sendUsage && success {
 			attachCodexPrincipalLimitStanding(r.Context(), w.Header(), now, rel.token.CodexModelSwitchPrompt)
 		}

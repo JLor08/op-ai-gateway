@@ -50,14 +50,15 @@ func limitBlockedCode(kind LimitKind) string {
 		return codeLimitRequestQuotaExceeded
 	case LimitKindTokenQuota:
 		return codeLimitTokenQuotaExceeded
-	case LimitKindVendorCost:
-		return codeLimitVendorCostExceeded
 	default:
 		return codeLimitCostBudgetExceeded
 	}
 }
 
-// limitBlockedLabel is the human name of a limit kind in the block sentence.
+// limitBlockedLabel is the human name of a limit kind in the block sentence, and in
+// the Codex limit name of a success (codexLimitName), which is where a vendor_cost
+// reading is named: a vendor cost refusal writes its own sentence
+// (writeVendorCostRefusal), so the block sentence never names one.
 func limitBlockedLabel(kind LimitKind) string {
 	switch kind {
 	case LimitKindRequestQuota:
@@ -324,9 +325,8 @@ func setServedVendorStanding(ctx context.Context, readings []LimitReading) {
 		return
 	}
 	b.mu.Lock()
-	b.s = slices.DeleteFunc(b.s, func(r LimitReading) bool { return r.Kind == LimitKindVendorCost })
-	b.mu.Unlock()
-	appendLimitStanding(ctx, readings...)
+	defer b.mu.Unlock()
+	b.s = append(slices.DeleteFunc(b.s, func(r LimitReading) bool { return r.Kind == LimitKindVendorCost }), readings...)
 }
 
 // carriesLimitStanding reports whether ctx carries a standing at all, so a caller

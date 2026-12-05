@@ -75,7 +75,10 @@ func writeCodexPrimaryWindow(h http.Header, r LimitReading, usedPercent int, off
 // codexWarningBandPercent is the primary window a vendor reading in its tolerance
 // band is written at. The Codex CLI 0.137.0 keeps sending requests after a 200 that
 // carries the primary window at 100 % (stub check, vendor cost limits task 5), so
-// the band shows as the full window rather than a figure past it.
+// the band shows as the full window rather than a figure past it. That holds
+// without the credits flags too (codex_model_switch_prompt on): the CLI then offers
+// its model-switch popup, as it does from 90 %, and keeps sending once the user
+// keeps the model.
 const codexWarningBandPercent = 100
 
 // codexStandingPercent is the primary-window percent the success headers write for
@@ -100,19 +103,41 @@ func writeCodexLimitStanding(dst http.Header, r LimitReading, offerModelSwitch b
 }
 
 // attachCodexPrincipalLimitStanding lays the principal's fullest limit onto a
-// response header set dst. It does nothing when dst already carries any Codex
-// rate-limit header (the subscription's figures win), when ctx has no describable
-// standing, or when the reset is not after now. offerModelSwitch is passed through
-// to writeCodexLimitStanding.
+// response header set dst. It does nothing when ctx has no describable standing or
+// when the reset is not after now. When dst already carries Codex rate-limit
+// headers (fresh upstream figures of a vendor subscription), those win, unless the
+// reading is a vendor cost limit at or past its limit (codexTakesOverFreshWindows):
+// then the whole Codex family is removed from dst and the gateway's reading written
+// instead, as the cached-window takeover leaves only the gateway's window (ruling
+// R4, vendor cost limits). offerModelSwitch is passed through to
+// writeCodexLimitStanding.
 func attachCodexPrincipalLimitStanding(ctx context.Context, dst http.Header, now time.Time, offerModelSwitch bool) {
-	if hasCodexRateLimitHeader(dst) {
-		return
-	}
 	r, ok := codexPrincipalLimitReading(ctx, now)
 	if !ok {
 		return
 	}
+	if hasCodexRateLimitHeader(dst) {
+		if !codexTakesOverFreshWindows(r) {
+			return
+		}
+		for name := range dst {
+			if isCodexRateLimitHeader(name) {
+				delete(dst, name)
+			}
+		}
+	}
 	writeCodexLimitStanding(dst, r, offerModelSwitch)
+}
+
+// codexTakesOverFreshWindows reports whether r replaces Codex figures an upstream
+// sent on the same reply: a vendor reading in its tolerance band, or a hidden one
+// (codexPrincipalLimitReading returns a HideFigures reading only when it is at or
+// past its limit). A request in the band passes with a warning, and the next one may
+// be refused, so the warning must not be hidden behind the subscription's own
+// windows. Below its limit, and for any energy reading, the upstream figures win
+// (ADR-109).
+func codexTakesOverFreshWindows(r LimitReading) bool {
+	return r.inWarningBand() || r.HideFigures
 }
 
 // codexGatewayTakeoverPercent is the written percent from which the gateway's own
