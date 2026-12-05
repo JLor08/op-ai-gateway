@@ -285,28 +285,46 @@ func (s *Service) vendorUserLimitRows(ctx context.Context, acc routing.VendorAcc
 	q := usage.Query{ScopeAll: true, AccountID: acc.ID, TimeFrom: routing.PeriodStart(period, now), TimeTo: now}
 	vp := s.newVendorPricer(ctx)
 	for _, kind := range []string{"user", "service"} {
-		buckets, err := s.usage.VendorTokenSums(ctx, q, kind)
-		if err != nil {
-			s.vendorLimits.logFailure("portal: vendor limit rows read failed (account %q): %v", acc.ID, err)
+		rows, ok := s.vendorUserLimitRowsOfKind(ctx, acc, lim, q, vp, kind)
+		if !ok {
 			return []VendorUserLimitRowDTO{}
 		}
-		for key, sum := range vp.priceBuckets(q, kind, buckets) {
-			if key == "" || (kind == "user" && key == acc.OwnerUserID) {
-				continue
-			}
-			spend, missing := spendIn(sum, lim.Currency, vp.usdPerEUR())
-			label, deleted := s.vendorCostUserLabel(ctx, key)
-			if kind == "service" {
-				label, deleted = s.vendorCostServiceLabel(ctx, key)
-			}
-			out = append(out, VendorUserLimitRowDTO{
-				Key: key, Label: label, Kind: kind, Deleted: deleted, Spend: spend, Currency: lim.Currency,
-				Status: string(vendorLimitStatus(spend, lim.Amount, lim.TolerancePct)), ConversionMissing: missing,
-			})
-		}
+		out = append(out, rows...)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
+	sortVendorUserLimitRows(out)
+	return out
+}
+
+// vendorUserLimitRowsOfKind is the unsorted rows of one principal kind ("user"
+// or "service") for vendorUserLimitRows; ok is false when the read failed.
+func (s *Service) vendorUserLimitRowsOfKind(ctx context.Context, acc routing.VendorAccount, lim routing.VendorAccountCostLimit, q usage.Query, vp *vendorPricer, kind string) ([]VendorUserLimitRowDTO, bool) {
+	buckets, err := s.usage.VendorTokenSums(ctx, q, kind)
+	if err != nil {
+		s.vendorLimits.logFailure("portal: vendor limit rows read failed (account %q): %v", acc.ID, err)
+		return nil, false
+	}
+	var out []VendorUserLimitRowDTO
+	for key, sum := range vp.priceBuckets(q, kind, buckets) {
+		if key == "" || (kind == "user" && key == acc.OwnerUserID) {
+			continue
+		}
+		spend, missing := spendIn(sum, lim.Currency, vp.usdPerEUR())
+		label, deleted := s.vendorCostUserLabel(ctx, key)
+		if kind == "service" {
+			label, deleted = s.vendorCostServiceLabel(ctx, key)
+		}
+		out = append(out, VendorUserLimitRowDTO{
+			Key: key, Label: label, Kind: kind, Deleted: deleted, Spend: spend, Currency: lim.Currency,
+			Status: string(vendorLimitStatus(spend, lim.Amount, lim.TolerancePct)), ConversionMissing: missing,
+		})
+	}
+	return out, true
+}
+
+// sortVendorUserLimitRows orders rows by spend (largest first), then kind, then key.
+func sortVendorUserLimitRows(rows []VendorUserLimitRowDTO) {
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
 		if a.Spend != b.Spend {
 			return a.Spend > b.Spend
 		}
@@ -315,7 +333,6 @@ func (s *Service) vendorUserLimitRows(ctx context.Context, acc routing.VendorAcc
 		}
 		return a.Key < b.Key
 	})
-	return out
 }
 
 // MyVendorLimits returns the principal's own vendor cost limits with their

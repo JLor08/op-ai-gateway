@@ -246,7 +246,22 @@ func (s *Service) applicableVendorLimits(ctx context.Context, principalType, pri
 	if err != nil {
 		return nil, fmt.Errorf("vendor limits: account limits: %w", err)
 	}
-	var perUser, total []vendorLimit
+	perUser, total := splitAccountCostLimits(rows, principalType, accountID)
+	if len(perUser) > 0 {
+		owner, err := s.ownsVendorAccount(ctx, principalType, principalID, accountID)
+		if err != nil {
+			return nil, err
+		}
+		if !owner {
+			out = append(out, perUser...)
+		}
+	}
+	return append(out, total...), nil
+}
+
+// splitAccountCostLimits sorts an account's configured limit rows into the
+// per-user limits (only for a request with a principal) and the totals.
+func splitAccountCostLimits(rows []routing.VendorAccountCostLimit, principalType, accountID string) (perUser, total []vendorLimit) {
 	for _, r := range rows {
 		l := vendorLimit{accountID: accountID, amount: r.Amount, currency: r.Currency, period: r.Period, tolerancePct: r.TolerancePct}
 		switch r.Scope {
@@ -260,16 +275,7 @@ func (s *Service) applicableVendorLimits(ctx context.Context, principalType, pri
 			total = append(total, l)
 		}
 	}
-	if len(perUser) > 0 {
-		owner, err := s.ownsVendorAccount(ctx, principalType, principalID, accountID)
-		if err != nil {
-			return nil, err
-		}
-		if !owner {
-			out = append(out, perUser...)
-		}
-	}
-	return append(out, total...), nil
+	return perUser, total
 }
 
 // readTTL is the cache lifetime of a configuration read that ended in err.

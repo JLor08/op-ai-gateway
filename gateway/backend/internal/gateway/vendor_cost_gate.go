@@ -162,9 +162,7 @@ func (s *Server) vendorCostGate(ctx context.Context, token *auth.Token, req infe
 	for {
 		readings, err := s.Portal.VendorLimitsFor(ctx, *token, target.VendorAccountID)
 		if err != nil {
-			if s.shouldLogVendorLimitsReadFailure(target.VendorAccountID, time.Now()) {
-				slog.Warn("vendor cost limits could not be read; allowing the request", "account", target.VendorAccountID, "model", req.Model, "err", err)
-			}
+			s.logVendorLimitsReadFailure(target, req, err)
 			return target, nil, nil
 		}
 		blocked, ok := blockingVendorReading(readings)
@@ -196,17 +194,37 @@ func (s *Server) vendorCostGate(ctx context.Context, token *auth.Token, req infe
 			return routing.Target{}, nil, refusal
 		}
 		next = withExcludedVendorAccount(next, target.VendorAccountID)
-		member, err := s.Resolver.Resolve(ctx, *token, next)
-		if reResolvePassesThrough(err) {
+		member, err := s.nextVendorGroupMember(ctx, token, next, target, first)
+		if err != nil {
 			return routing.Target{}, nil, err
-		}
-		if err != nil || member.VendorGroupID != target.VendorGroupID || slices.Contains(next.ExcludeVendorAccountIDs, member.VendorAccountID) {
-			slog.Info("vendor cost limit reached and no other group member can take the request; refusing it", "kind", first.Kind, "group", target.VendorGroupID, "account", target.VendorAccountID, "model", req.Model, "err", err)
-			return routing.Target{}, nil, first
 		}
 		slog.Debug("vendor cost limit reached; moving to the next group member", "kind", blocked.Kind, "group", target.VendorGroupID, "lost", target.VendorAccountID, "account", member.VendorAccountID, "model", req.Model)
 		target = member
 	}
+}
+
+// logVendorLimitsReadFailure Warns, throttled per account, that the limits of
+// target's account could not be read and the request is allowed.
+func (s *Server) logVendorLimitsReadFailure(target routing.Target, req inference.Request, err error) {
+	if s.shouldLogVendorLimitsReadFailure(target.VendorAccountID, time.Now()) {
+		slog.Warn("vendor cost limits could not be read; allowing the request", "account", target.VendorAccountID, "model", req.Model, "err", err)
+	}
+}
+
+// nextVendorGroupMember re-resolves next (which excludes the accounts already
+// lost) for another member of target's group. An admission or context error is
+// returned as it is (reResolvePassesThrough); when no other member can take the
+// request it returns first, the refusal of the first account.
+func (s *Server) nextVendorGroupMember(ctx context.Context, token *auth.Token, next inference.Request, target routing.Target, first *VendorCostLimitError) (routing.Target, error) {
+	member, err := s.Resolver.Resolve(ctx, *token, next)
+	if reResolvePassesThrough(err) {
+		return routing.Target{}, err
+	}
+	if err != nil || member.VendorGroupID != target.VendorGroupID || slices.Contains(next.ExcludeVendorAccountIDs, member.VendorAccountID) {
+		slog.Info("vendor cost limit reached and no other group member can take the request; refusing it", "kind", first.Kind, "group", target.VendorGroupID, "account", target.VendorAccountID, "model", next.Model, "err", err)
+		return routing.Target{}, first
+	}
+	return member, nil
 }
 
 // vendorBudgetFallback serves a request whose principal's vendor budget is used

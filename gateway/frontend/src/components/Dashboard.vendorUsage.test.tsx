@@ -512,7 +512,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
   });
 
   describe(`Dashboard vendor limit warning [${locale}]`, () => {
-    const reading = (status: string): VendorLimitReading => ({
+    const reading = (status: VendorLimitReading['status']): VendorLimitReading => ({
       kind: 'per_user',
       account_id: 'va_own',
       spend: 12,

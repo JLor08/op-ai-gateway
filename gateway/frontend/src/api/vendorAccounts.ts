@@ -338,7 +338,7 @@ export type VendorLimitStatus = 'ok' | 'warning' | 'blocked';
 // status and reset are always there. failed marks an unreadable spend: its status
 // is the backend's fail-open "ok" and is shown as unavailable, never as OK.
 export type VendorLimitReading = {
-  kind: VendorLimitKind | string;
+  kind: VendorLimitKind;
   account_id?: string;
   spend?: number;
   amount?: number;
@@ -346,18 +346,18 @@ export type VendorLimitReading = {
   period: string;
   reset: string;
   tolerance_pct: number;
-  status: VendorLimitStatus | string;
+  status: VendorLimitStatus;
   conversion_missing?: boolean;
   failed?: boolean;
 };
 export type VendorUserLimitRow = {
   key: string;
   label: string;
-  kind: 'user' | 'service' | string;
+  kind: 'user' | 'service';
   deleted?: boolean;
   spend: number;
   currency: string;
-  status: VendorLimitStatus | string;
+  status: VendorLimitStatus;
   // Cost in the other currency counted 0 for want of a conversion factor.
   conversion_missing?: boolean;
 };
