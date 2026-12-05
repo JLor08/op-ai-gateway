@@ -186,6 +186,72 @@ func scrapeCodexUsage(hdr map[string]string, snapshot *routing.VendorAccountUsag
 	return found
 }
 
+// hdrCodexSecondaryMinutes is the length of the Codex secondary (long) window.
+const hdrCodexSecondaryMinutes = "x-codex-secondary-window-minutes"
+
+// anthropicWeeklyWindowMinutes is the fixed length of Anthropic's seven-day window.
+const anthropicWeeklyWindowMinutes = 7 * 24 * 60
+
+// vendorWindowReading is the long-window (weekly) usage reading a vendor
+// response carried, stored on the usage row so a cost factor can be learned
+// from it later. Pct is 0..100; ResetAt is normalised to whole seconds (UTC) so
+// one window is one group key; Minutes is 0 when the vendor did not say;
+// FamilyOther marks a response that also carried another Codex model family.
+//
+// VERIFY-LIVE: the reading is assumed to reflect the request START (response
+// headers precede a stream's output); see windowReadingAtStart (Task 10).
+type vendorWindowReading struct {
+	Pct         float64
+	ResetAt     *time.Time
+	Minutes     int
+	FamilyOther bool
+}
+
+// parseVendorWindowReading extracts the long-window reading from the upstream
+// response headers. ok is false for a non-vendor provider or when the response
+// carries no usable long-window percent.
+func parseVendorWindowReading(provider string, h http.Header) (vendorWindowReading, bool) {
+	var r vendorWindowReading
+	var reset time.Time
+	var hasReset bool
+	if routing.IsOpenAIVendorProvider(provider) {
+		provider = routing.ProviderVendorOpenAI
+	}
+	switch provider {
+	case routing.ProviderVendorAnthropic:
+		hdr := lowerHeaderValues(h)
+		pct, ok := parseScaledPercent(hdr[hdrAnthropicWeeklyUtil], 100)
+		if !ok {
+			return vendorWindowReading{}, false
+		}
+		r.Pct, r.Minutes = pct, anthropicWeeklyWindowMinutes
+		reset, hasReset = parseEpochSeconds(hdr[hdrAnthropicWeeklyReset])
+	case routing.ProviderVendorOpenAI:
+		lower, families := collectCodexHeaders(h)
+		pct, ok := parseScaledPercent(lower[hdrCodexSecondaryPct], 1)
+		if !ok {
+			return vendorWindowReading{}, false
+		}
+		r.Pct = pct
+		if m, err := strconv.Atoi(strings.TrimSpace(lower[hdrCodexSecondaryMinutes])); err == nil && m > 0 {
+			r.Minutes = m
+		}
+		reset, hasReset = parseEpochSeconds(lower[hdrCodexSecondaryReset])
+		for fam := range families {
+			if fam != codexDefaultFamily {
+				r.FamilyOther = true
+			}
+		}
+	default:
+		return vendorWindowReading{}, false
+	}
+	if hasReset {
+		t := reset.UTC().Truncate(time.Second)
+		r.ResetAt = &t
+	}
+	return r, true
+}
+
 // lowerHeaderValues flattens h into a lowercased-key -> first-value map, so the
 // vendor header lookups are case/canonicalization tolerant.
 func lowerHeaderValues(h http.Header) map[string]string {
