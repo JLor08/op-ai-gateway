@@ -3271,7 +3271,7 @@ const de = {
     `Eingebaut: LiteLLM ${ref}, Stand ${date}`,
   settingsPriceListSourceUrl: (ref: string, date: string) => `Geladen von ${ref} am ${date}`,
   settingsPriceListSourceUpload: (ref: string, date: string) =>
-    `Hochgeladen${ref ? `: ${ref}` : ''} am ${date}`,
+    ref ? `Hochgeladen: ${ref} am ${date}` : `Hochgeladen am ${date}`,
   settingsPriceListModelCount: (count: number) => `${count} Modelle`,
   settingsPriceListSourceUrlLabel: 'Quell-URL',
   settingsPriceListSourceUrlHelp:
@@ -3916,8 +3916,7 @@ const de = {
   vendorCostMethodLearned: 'Geschätzt (aus Kontingent gelernt)',
   vendorCostMethodFallbackLearned: 'Geschätzt (Ersatz-Lernwert)',
   vendorCostMethodManual: 'Manuell festgelegt',
-  activityCostBreakdown: (energy: string, vendor: string) =>
-    `Strom ${energy} · Anbieter ${vendor}`,
+  activityCostBreakdown: (energy: string, vendor: string) => `Strom ${energy} · Anbieter ${vendor}`,
   activityGroupBy: 'Gruppieren nach',
   activityGroupAddLevel: '+ Ebene',
   activityGroupRemoveLevel: 'Ebene entfernen',
@@ -7601,7 +7600,7 @@ const en: PortalMessages = {
     `Built-in: LiteLLM ${ref}, as of ${date}`,
   settingsPriceListSourceUrl: (ref: string, date: string) => `Loaded from ${ref} on ${date}`,
   settingsPriceListSourceUpload: (ref: string, date: string) =>
-    `Uploaded${ref ? `: ${ref}` : ''} on ${date}`,
+    ref ? `Uploaded: ${ref} on ${date}` : `Uploaded on ${date}`,
   settingsPriceListModelCount: (count: number) => `${count} models`,
   settingsPriceListSourceUrlLabel: 'Source URL',
   settingsPriceListSourceUrlHelp:

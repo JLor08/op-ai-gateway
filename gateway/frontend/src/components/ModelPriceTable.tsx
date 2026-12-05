@@ -6,8 +6,11 @@ import type { Translation } from './shared/types';
 import { Field } from './shared/Field';
 
 // One editable row of the admin model price list; all prices are USD per 1M
-// tokens, kept as strings while the admin types.
+// tokens, kept as strings while the admin types. id keys the row in the editor
+// (stable while its model name is typed or another row is removed) and is
+// never sent.
 export type ModelPriceRow = {
+  id: string;
   model: string;
   input: string;
   output: string;
@@ -15,13 +18,23 @@ export type ModelPriceRow = {
   cacheWrite: string;
 };
 
-const EMPTY_ROW: ModelPriceRow = {
-  model: '',
-  input: '',
-  output: '',
-  cacheRead: '',
-  cacheWrite: '',
-};
+// The admin-entered fields of a row (everything but its id).
+const ENTRY_FIELDS = ['model', 'input', 'output', 'cacheRead', 'cacheWrite'] as const;
+
+let addedRows = 0;
+
+// A blank row with an id no stored or earlier added row has.
+function emptyRow(): ModelPriceRow {
+  addedRows += 1;
+  return {
+    id: `added-${addedRows}`,
+    model: '',
+    input: '',
+    output: '',
+    cacheRead: '',
+    cacheWrite: '',
+  };
+}
 
 // Rows for the stored JSON ({"<model>": {input, output, cache_read, cache_write}}).
 // An empty or unreadable value yields no rows (the backend never stores one).
@@ -32,7 +45,10 @@ export function parsePriceRows(raw: string): ModelPriceRow[] {
       string,
       { input?: number; output?: number; cache_read?: number; cache_write?: number }
     >;
-    return Object.entries(parsed).map(([model, p]) => ({
+    // Stored rows are keyed by position, so parsing the same value again
+    // yields the same ids.
+    return Object.entries(parsed).map(([model, p], index) => ({
+      id: `stored-${index}`,
       model,
       input: String(p.input ?? ''),
       output: String(p.output ?? ''),
@@ -45,7 +61,7 @@ export function parsePriceRows(raw: string): ModelPriceRow[] {
 }
 
 function blank(row: ModelPriceRow): boolean {
-  return Object.values(row).every((v) => v.trim() === '');
+  return ENTRY_FIELDS.every((field) => row[field].trim() === '');
 }
 
 function validPrice(v: string, required: boolean): boolean {
@@ -97,16 +113,20 @@ export function ModelPriceTable({
   rows,
   onChange,
   valid,
-}: {
+}: Readonly<{
   t: Translation;
   rows: ModelPriceRow[];
   onChange: (rows: ModelPriceRow[]) => void;
   valid: boolean;
-}) {
+}>) {
   function update(index: number, patch: Partial<ModelPriceRow>) {
     onChange(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
   }
-  const columns: Array<{ key: keyof ModelPriceRow; label: string; numeric: boolean }> = [
+  const columns: Array<{
+    key: (typeof ENTRY_FIELDS)[number];
+    label: string;
+    numeric: boolean;
+  }> = [
     { key: 'model', label: t.settingsModelPricesModel, numeric: false },
     { key: 'input', label: t.settingsModelPricesInput, numeric: true },
     { key: 'output', label: t.settingsModelPricesOutput, numeric: true },
@@ -117,9 +137,7 @@ export function ModelPriceTable({
     <Stack spacing={2}>
       <FormHelperText sx={{ ml: 0 }}>{t.settingsModelPricesHelp}</FormHelperText>
       {rows.map((row, index) => (
-        // Rows have no stable id while being edited; index keys are correct
-        // because rows are only appended or removed through this component.
-        <Box key={index} sx={{ display: 'flex', gap: 1.5, alignItems: 'flex-start' }}>
+        <Box key={row.id} sx={{ display: 'flex', gap: 1.5, alignItems: 'flex-start' }}>
           {columns.map((col) => (
             <Field
               key={col.key}
@@ -148,7 +166,7 @@ export function ModelPriceTable({
         </FormHelperText>
       )}
       <Box>
-        <Button type="button" size="small" onClick={() => onChange([...rows, { ...EMPTY_ROW }])}>
+        <Button type="button" size="small" onClick={() => onChange([...rows, emptyRow()])}>
           {t.settingsModelPricesAdd}
         </Button>
       </Box>
