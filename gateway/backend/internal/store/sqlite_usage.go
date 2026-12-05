@@ -1225,8 +1225,9 @@ func (s *SQLiteStore) UsageGroups(ctx context.Context, q usage.Query, groupBy st
 // account, effective provider model, long-context flag). The flag is decided
 // per row in SQL so a bucket never moves a request across the tier boundary.
 // groupBy "" leaves Key empty. The window reset (vendor_window_reset_at, nil
-// for a row without one) is part of the GROUP BY, so rows of different
-// subscription windows land in separate buckets.
+// for a row without one) and length (vendor_window_minutes) are part of the
+// GROUP BY, so rows of different subscription windows land in separate
+// buckets; FirstAt/LastAt are the min/max created_at of a bucket's rows.
 func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupBy string) ([]usage.VendorTokenBucket, error) {
 	keyExpr := "''"
 	groupKey := ""
@@ -1248,10 +1249,11 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 	modelExpr := "case when e.provider_model <> '' then e.provider_model else e.model end"
 	longExpr := fmt.Sprintf("case when e.input_tokens + e.cached_tokens + e.cache_write_tokens > %d then 1 else 0 end", usage.LongContextPromptTokens)
 	rows, err := s.query(ctx,
-		"select "+keyExpr+", e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, count(*),"+
-			" sum(e.input_tokens), sum(e.output_tokens), sum(e.cached_tokens), sum(e.cache_write_tokens)"+
+		"select "+keyExpr+", e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes, count(*),"+
+			" sum(e.input_tokens), sum(e.output_tokens), sum(e.cached_tokens), sum(e.cache_write_tokens),"+
+			" min(e.created_at), max(e.created_at)"+
 			usageEventsFromClause+where+
-			" group by "+groupKey+"e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at",
+			" group by "+groupKey+"e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes",
 		args...)
 	if err != nil {
 		return nil, fmt.Errorf("vendor token sums: %w", err)
@@ -1260,13 +1262,15 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 	out := make([]usage.VendorTokenBucket, 0)
 	for rows.Next() {
 		var b usage.VendorTokenBucket
-		var long, count int64
+		var long, count, minutes int64
 		var windowReset sql.NullTime
-		if err := rows.Scan(&b.Key, &b.AccountID, &b.ProviderModel, &long, &windowReset, &count,
-			&b.InputTokens, &b.OutputTokens, &b.CachedTokens, &b.CacheWriteTokens); err != nil {
+		var first, last aggTime
+		if err := rows.Scan(&b.Key, &b.AccountID, &b.ProviderModel, &long, &windowReset, &minutes, &count,
+			&b.InputTokens, &b.OutputTokens, &b.CachedTokens, &b.CacheWriteTokens, &first, &last); err != nil {
 			return nil, fmt.Errorf("scan vendor token sums: %w", err)
 		}
-		b.LongContext, b.Requests = long != 0, int(count)
+		b.LongContext, b.Requests, b.WindowMinutes = long != 0, int(count), int(minutes)
+		b.FirstAt, b.LastAt = first.Time, last.Time
 		if windowReset.Valid {
 			b.WindowResetAt = &windowReset.Time
 		}

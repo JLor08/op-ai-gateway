@@ -78,13 +78,37 @@ func TestAttachVendorCostUnknownModel(t *testing.T) {
 	}
 }
 
-func TestAttachVendorCostSubscriptionPhase1(t *testing.T) {
+// TestAttachVendorCostSubscriptionShare: a subscription row is priced as its
+// share of the plan fee (here through the manual factor, the row carrying no
+// window: 7-day window assumed); without a price it stays API-equivalent only.
+func TestAttachVendorCostSubscriptionShare(t *testing.T) {
 	svc := vendorCostService(t, routing.VendorAuthSubscription, 1.10)
-	rows := []usage.Row{vendorCostRow("acc_1", "x-model")}
+	row := vendorCostRow("acc_1", "x-model")
+	row.CreatedAt = time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	rows := []usage.Row{row}
 	svc.attachVendorCost(context.Background(), rows)
 	r := rows[0]
 	if r.APIEquivUSD == nil || !near(*r.APIEquivUSD, 0.010) || r.VendorCost != nil || r.VendorCostMethod != "none" {
-		t.Fatalf("got %v %v %q", r.APIEquivUSD, r.VendorCost, r.VendorCostMethod)
+		t.Fatalf("without price: got %v %v %q", r.APIEquivUSD, r.VendorCost, r.VendorCostMethod)
+	}
+
+	if err := svc.routes.AddVendorAccountPrice(context.Background(), routing.VendorAccountPrice{
+		ID: "p1", AccountID: "acc_1", ValidFrom: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		MonthlyPrice: 100, Currency: "EUR", ManualFactor: floatPtr(1.5),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows = []usage.Row{row}
+	svc.attachVendorCost(context.Background(), rows)
+	r = rows[0]
+	want := 0.010 * 1.5 / 100 * (100 * 7 / 30.4375)
+	if r.APIEquivUSD == nil || !near(*r.APIEquivUSD, 0.010) || r.VendorCost == nil || !near(*r.VendorCost, want) ||
+		r.VendorCostUnit != "EUR" || r.VendorCostMethod != "manual" {
+		t.Fatalf("with price: got %v %v %q %q, want %v EUR manual", r.APIEquivUSD, r.VendorCost, r.VendorCostUnit, r.VendorCostMethod, want)
+	}
+	if r.CostEUR != 0 {
+		t.Fatalf("CostEUR touched: %v", r.CostEUR)
 	}
 }
 

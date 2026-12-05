@@ -44,6 +44,40 @@ func TestRecorderVendorTokenSumsSplitsByWindow(t *testing.T) {
 	}
 }
 
+func TestRecorderVendorTokenSumsWindowMinutesAndSpan(t *testing.T) {
+	r := NewRecorder()
+	t0 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	w := t0.Add(48 * time.Hour)
+	for _, e := range []Event{
+		{ID: "a", UserID: "u1", AccountID: "acc-1", Model: "m", CreatedAt: t0, VendorWindowResetAt: &w, VendorWindowMinutes: 10080},
+		{ID: "b", UserID: "u1", AccountID: "acc-1", Model: "m", CreatedAt: t0.Add(time.Hour), VendorWindowResetAt: &w, VendorWindowMinutes: 10080},
+		{ID: "c", UserID: "u1", AccountID: "acc-1", Model: "m", CreatedAt: t0.Add(2 * time.Hour), VendorWindowResetAt: &w},
+	} {
+		_ = r.Record(e)
+	}
+	got, err := r.VendorTokenSums(context.Background(), Query{UserID: "u1"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("buckets = %+v, want 2 (known and unknown minutes)", got)
+	}
+	for _, b := range got {
+		switch b.WindowMinutes {
+		case 10080:
+			if b.Requests != 2 || !b.FirstAt.Equal(t0) || !b.LastAt.Equal(t0.Add(time.Hour)) {
+				t.Errorf("10080 bucket = %+v", b)
+			}
+		case 0:
+			if b.Requests != 1 || !b.FirstAt.Equal(t0.Add(2*time.Hour)) || !b.LastAt.Equal(t0.Add(2*time.Hour)) {
+				t.Errorf("unknown-minutes bucket = %+v", b)
+			}
+		default:
+			t.Errorf("unexpected bucket %+v", b)
+		}
+	}
+}
+
 func TestRecorderVendorAccountEvents(t *testing.T) {
 	r := NewRecorder()
 	now := time.Now().UTC().Truncate(time.Second)

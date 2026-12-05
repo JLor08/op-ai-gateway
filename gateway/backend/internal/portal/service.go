@@ -891,6 +891,9 @@ type Service struct {
 	priceLists PriceListStore
 	// priceCache memoises priceTable, see service_vendor_pricing.go.
 	priceCache priceTableCache
+	// vendorCostCaches holds the subscription cost resolver's calibrations and
+	// window indexes, see vendor_cost_resolver.go. Display only.
+	vendorCostCaches vendorCostCaches
 	// vendorCooldowns is the routing limit-cooldown registry (nil: none shown).
 	vendorCooldowns   *routing.VendorLimitCooldowns
 	users             UserReader
@@ -2660,7 +2663,7 @@ func (s *Service) UsageStats(principal auth.Token, q usage.Query) (usage.Stats, 
 	if buckets, err := s.usage.VendorTokenSums(ctx, q, ""); err != nil {
 		log.Printf("portal: vendor token sums failed: %v", err)
 	} else {
-		sums := s.priceVendorBuckets(ctx, buckets)[""]
+		sums := s.priceVendorBuckets(ctx, q, "", buckets)[""]
 		stats.Totals.TotalAPIEquivUSD = sums.APIEquivUSD
 		stats.Totals.TotalVendorCostEUR = sums.CostEUR
 		stats.Totals.TotalVendorCostUSD = sums.CostUSD

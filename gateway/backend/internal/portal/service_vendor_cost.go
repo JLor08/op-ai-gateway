@@ -6,11 +6,13 @@ package portal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
+	"time"
 )
 
 // vendorCostMethod says how a row's vendor cost was derived.
@@ -56,12 +58,14 @@ type vendorAccountInfo struct {
 // at read time, right after attachUsageCost: APIEquivUSD is the row's tokens
 // at the list price of its model, and an api-key account's request costs
 // exactly that (VendorCost, converted to EUR when currency_usd_per_eur is
-// set; otherwise it stays USD). Subscription accounts get only the
-// API-equivalent here. Accounts are resolved once per distinct id and the
-// factor is read once per call. CostEUR is never touched, and nothing here
-// feeds budgets, limits or aggregates.
+// set; otherwise it stays USD). A subscription account's request costs its
+// share of the plan fee (vendor_cost_resolver.go), resolved once per distinct
+// (account, window) rather than per row. Accounts are resolved once per
+// distinct id and the factor is read once per call. CostEUR is never touched,
+// and nothing here feeds budgets or limits.
 func (s *Service) attachVendorCost(ctx context.Context, rows []usage.Row) {
 	vp := s.newVendorPricer(ctx)
+	shares := map[shareKey]windowCost{}
 	for i := range rows {
 		row := &rows[i]
 		if row.AccountID == "" || row.BillingUnit != usage.BillingUnitTokens {
@@ -78,14 +82,41 @@ func (s *Service) attachVendorCost(ctx context.Context, rows []usage.Row) {
 		if !info.found {
 			continue
 		}
-		if info.acc.AuthType == routing.VendorAuthAPIKey {
-			cost, unit := toEURIfPossible(equiv, vendorCostUnitUSD, vp.usdPerEUR())
-			row.VendorCost, row.VendorCostUnit = &cost, unit
-			row.VendorCostMethod = string(vendorCostAPIPrice)
+		var amount float64
+		var currency string
+		var method vendorCostMethod
+		switch info.acc.AuthType {
+		case routing.VendorAuthAPIKey:
+			amount, currency, method = equiv, vendorCostUnitUSD, vendorCostAPIPrice
+		case routing.VendorAuthSubscription:
+			plan := vp.plan(info)
+			if plan == nil {
+				continue
+			}
+			slot := vp.slotFor(plan, row.CreatedAt, row.VendorWindowResetAt, row.VendorWindowMinutes)
+			key := shareKey{account: info.acc.ID, slot: slot}
+			wc, seen := shares[key]
+			if !seen {
+				wc = vp.share(plan, slot)
+				shares[key] = wc
+			}
+			if wc.Method == vendorCostNone {
+				continue
+			}
+			amount, currency, method = equiv*wc.perUSD(), wc.Currency, wc.Method
+		default:
+			continue
 		}
-		// Subscription accounts: their estimated share of the plan fee is
-		// attached here by a later task; until then the method stays none.
+		cost, unit := toEURIfPossible(amount, currency, vp.usdPerEUR())
+		row.VendorCost, row.VendorCostUnit = &cost, unit
+		row.VendorCostMethod = string(method)
 	}
+}
+
+// shareKey memoizes a priced slot per account within one call.
+type shareKey struct {
+	account string
+	slot    shareSlot
 }
 
 // vendorModel is the model a vendor row is priced on.
@@ -106,10 +137,19 @@ type vendorPricer struct {
 	factor    float64
 	factorSet bool
 	accounts  map[string]vendorAccountInfo
+	plans     map[string]*subscriptionPlan
 }
 
 func (s *Service) newVendorPricer(ctx context.Context) *vendorPricer {
-	return &vendorPricer{s: s, ctx: ctx, accounts: map[string]vendorAccountInfo{}}
+	return &vendorPricer{s: s, ctx: ctx, accounts: map[string]vendorAccountInfo{}, plans: map[string]*subscriptionPlan{}}
+}
+
+// priceTable is the call's price table, read once.
+func (vp *vendorPricer) priceTable() *pricing.Table {
+	if vp.table == nil {
+		vp.table = vp.s.priceTable(vp.ctx)
+	}
+	return vp.table
 }
 
 // account resolves id, memoized.
@@ -125,13 +165,11 @@ func (vp *vendorPricer) account(id string) vendorAccountInfo {
 // price looks model up for the account (a deleted account uses the
 // vendor-agnostic lookup).
 func (vp *vendorPricer) price(info vendorAccountInfo, model string) (pricing.Price, bool) {
-	if vp.table == nil {
-		vp.table = vp.s.priceTable(vp.ctx)
-	}
+	table := vp.priceTable()
 	if info.found {
-		return vp.table.Lookup(info.acc.Vendor, model, info.acc.ModelPrefix)
+		return table.Lookup(info.acc.Vendor, model, info.acc.ModelPrefix)
 	}
-	return vp.table.Lookup("", model, "")
+	return table.Lookup("", model, "")
 }
 
 // usdPerEUR is the configured currency factor (0 = unset), read once.
@@ -153,15 +191,21 @@ type vendorCostSums struct {
 	Unpriced                      int
 }
 
-// priceVendorBuckets prices token buckets (usage.Store.VendorTokenSums) and
-// totals them per bucket Key. The tier of a bucket comes from its LongContext
-// flag, not from its summed tokens. A bucket whose model has no price counts
-// its requests as Unpriced; subscription accounts and deleted accounts get the
-// API-equivalent only, an api-key account also its cost (EUR when a factor is
-// set, else USD).
-func (s *Service) priceVendorBuckets(ctx context.Context, buckets []usage.VendorTokenBucket) map[string]vendorCostSums {
+// priceVendorBuckets prices token buckets (usage.Store.VendorTokenSums of q
+// grouped by groupBy) and totals them per bucket Key. The tier of a bucket
+// comes from its LongContext flag, not from its summed tokens. A bucket whose
+// model has no price counts its requests as Unpriced; deleted accounts get the
+// API-equivalent only, an api-key account also its cost, a subscription
+// account its share of the plan fee by the same per-row rule as
+// attachVendorCost, per (account, window) (EUR when a factor is set, else
+// USD). A subscription bucket whose rows the rule prices differently by
+// creation time (a credit plan, or rows without a window) is split at the
+// instants where the price can change (splitSubscriptionBuckets).
+func (s *Service) priceVendorBuckets(ctx context.Context, q usage.Query, groupBy string, buckets []usage.VendorTokenBucket) map[string]vendorCostSums {
 	vp := s.newVendorPricer(ctx)
 	out := map[string]vendorCostSums{}
+	ambiguous := map[string][]pricedBucket{}
+	var ambiguousOrder []string
 	for _, b := range buckets {
 		sums := out[b.Key]
 		info := vp.account(b.AccountID)
@@ -171,21 +215,123 @@ func (s *Service) priceVendorBuckets(ctx context.Context, buckets []usage.Vendor
 			out[b.Key] = sums
 			continue
 		}
-		equiv := price.CostUSDTier(pricing.Tokens{
-			Input: b.InputTokens, Output: b.OutputTokens, CacheRead: b.CachedTokens, CacheWrite: b.CacheWriteTokens,
-		}, b.LongContext)
+		equiv := price.CostUSDTier(bucketTokens(b), b.LongContext)
 		sums.APIEquivUSD += equiv
-		if info.found && info.acc.AuthType == routing.VendorAuthAPIKey {
-			cost, unit := toEURIfPossible(equiv, vendorCostUnitUSD, vp.usdPerEUR())
-			if unit == vendorCostUnitEUR {
-				sums.CostEUR += cost
-			} else {
-				sums.CostUSD += cost
+		switch {
+		case !info.found:
+		case info.acc.AuthType == routing.VendorAuthAPIKey:
+			vp.addCost(&sums, equiv, vendorCostUnitUSD)
+		case info.acc.AuthType == routing.VendorAuthSubscription:
+			plan := vp.plan(info)
+			if plan == nil {
+				break
+			}
+			first := vp.slotFor(plan, b.FirstAt, b.WindowResetAt, b.WindowMinutes)
+			if first != vp.slotFor(plan, b.LastAt, b.WindowResetAt, b.WindowMinutes) {
+				if _, seen := ambiguous[b.AccountID]; !seen {
+					ambiguousOrder = append(ambiguousOrder, b.AccountID)
+				}
+				ambiguous[b.AccountID] = append(ambiguous[b.AccountID], pricedBucket{bucket: b, price: price})
+				break
+			}
+			if wc := vp.share(plan, first); wc.Method != vendorCostNone {
+				vp.addCost(&sums, equiv*wc.perUSD(), wc.Currency)
 			}
 		}
 		out[b.Key] = sums
 	}
+	for _, id := range ambiguousOrder {
+		vp.splitSubscriptionBuckets(q, groupBy, vp.plan(vp.account(id)), ambiguous[id], out)
+	}
 	return out
+}
+
+// pricedBucket is a token bucket with its model price.
+type pricedBucket struct {
+	bucket usage.VendorTokenBucket
+	price  pricing.Price
+}
+
+func bucketTokens(b usage.VendorTokenBucket) pricing.Tokens {
+	return pricing.Tokens{Input: b.InputTokens, Output: b.OutputTokens, CacheRead: b.CachedTokens, CacheWrite: b.CacheWriteTokens}
+}
+
+// bucketIdentity is what VendorTokenSums groups a bucket by.
+func bucketIdentity(b usage.VendorTokenBucket) string {
+	reset := int64(-1)
+	if b.WindowResetAt != nil {
+		reset = b.WindowResetAt.UnixNano()
+	}
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%d\x00%d", b.Key, b.AccountID, b.ProviderModel, b.LongContext, reset, b.WindowMinutes)
+}
+
+// splitSubscriptionBuckets prices buckets of one subscription account whose
+// rows span instants at which the per-row rule changes: for each such
+// boundary b it reads the same aggregate restricted to the account and to rows
+// created at or after b, so the rows between two boundaries are the
+// difference of two reads (exact, no time-precision edge) and each piece is
+// priced at its own slot. A failed read leaves these buckets at their
+// API-equivalent (best effort, like every vendor total).
+func (vp *vendorPricer) splitSubscriptionBuckets(q usage.Query, groupBy string, plan *subscriptionPlan, list []pricedBucket, out map[string]vendorCostSums) {
+	lo, hi := list[0].bucket.FirstAt, list[0].bucket.LastAt
+	for _, pb := range list[1:] {
+		if pb.bucket.FirstAt.Before(lo) {
+			lo = pb.bucket.FirstAt
+		}
+		if pb.bucket.LastAt.After(hi) {
+			hi = pb.bucket.LastAt
+		}
+	}
+	var bounds []time.Time
+	for _, b := range vp.boundaries(plan) {
+		if b.After(lo) && !b.After(hi) && (len(bounds) == 0 || !b.Equal(bounds[len(bounds)-1])) {
+			bounds = append(bounds, b)
+		}
+	}
+	from := make([]map[string]usage.VendorTokenBucket, len(bounds))
+	for k, b := range bounds {
+		sq := q
+		sq.AccountID = plan.info.acc.ID
+		if sq.TimeFrom.Before(b) {
+			sq.TimeFrom = b
+		}
+		got, err := vp.s.usage.VendorTokenSums(vp.ctx, sq, groupBy)
+		if err != nil {
+			log.Printf("portal: vendor token sums split for %q failed: %v", plan.info.acc.ID, err)
+			return
+		}
+		from[k] = make(map[string]usage.VendorTokenBucket, len(got))
+		for _, g := range got {
+			from[k][bucketIdentity(g)] = g
+		}
+	}
+	for _, pb := range list {
+		b := pb.bucket
+		id := bucketIdentity(b)
+		sums := out[b.Key]
+		// remaining holds the tokens of b's rows created at or after at.
+		remaining, at := bucketTokens(b), b.FirstAt
+		priceUntil := func(rest pricing.Tokens) {
+			piece := pricing.Tokens{
+				Input: remaining.Input - rest.Input, Output: remaining.Output - rest.Output,
+				CacheRead: remaining.CacheRead - rest.CacheRead, CacheWrite: remaining.CacheWrite - rest.CacheWrite,
+			}
+			wc := vp.share(plan, vp.slotFor(plan, at, b.WindowResetAt, b.WindowMinutes))
+			if wc.Method != vendorCostNone {
+				vp.addCost(&sums, pb.price.CostUSDTier(piece, b.LongContext)*wc.perUSD(), wc.Currency)
+			}
+			remaining = rest
+		}
+		for k, bound := range bounds {
+			if !bound.After(at) || bound.After(b.LastAt) {
+				continue
+			}
+			priceUntil(bucketTokens(from[k][id]))
+			at = bound
+		}
+		priceUntil(pricing.Tokens{})
+		out[b.Key] = sums
+	}
 }
 
 // lookupVendorAccountForCost resolves one account, fail-soft: a missing

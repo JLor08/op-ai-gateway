@@ -140,7 +140,7 @@ func (s *Service) UsageGroups(principal auth.Token, q usage.Query, groupBy strin
 	if vb, err := s.usage.VendorTokenSums(ctx, q, groupBy); err != nil {
 		log.Printf("portal: vendor token sums failed: %v", err)
 	} else {
-		vendorSums = s.priceVendorBuckets(ctx, vb)
+		vendorSums = s.priceVendorBuckets(ctx, q, groupBy, vb)
 	}
 	out := make([]UsageGroupDTO, 0, len(byKey))
 	for _, a := range byKey {

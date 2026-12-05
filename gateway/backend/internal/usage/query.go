@@ -178,15 +178,21 @@ type GroupBucket struct {
 const LongContextPromptTokens = 200000
 
 // VendorTokenBucket is the token sum of the token-metered vendor rows that
-// share (Key, AccountID, ProviderModel, LongContext[, WindowResetAt]). The
-// portal prices each bucket at read time; LongContext carries the per-row tier
-// decision so summing rows never moves a request across the tier boundary.
+// share (Key, AccountID, ProviderModel, LongContext, WindowResetAt,
+// WindowMinutes). The portal prices each bucket at read time; LongContext
+// carries the per-row tier decision so summing rows never moves a request
+// across the tier boundary. WindowResetAt/WindowMinutes are the rows'
+// subscription window (nil / 0 unknown); FirstAt/LastAt the created_at span of
+// the bucket's rows, which lets the portal place rows without a window (or on
+// a credit plan) in time.
 type VendorTokenBucket struct {
 	Key                                                       string // group value; "" when groupBy == ""
 	AccountID                                                 string
 	ProviderModel                                             string // the model the row was priced on: provider_model, else model
 	LongContext                                               bool   // input+cached+write > LongContextPromptTokens on each row
 	WindowResetAt                                             *time.Time
+	WindowMinutes                                             int
+	FirstAt, LastAt                                           time.Time
 	Requests                                                  int
 	InputTokens, OutputTokens, CachedTokens, CacheWriteTokens int64
 }

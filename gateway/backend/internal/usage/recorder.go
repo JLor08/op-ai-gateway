@@ -716,7 +716,8 @@ func (r *Recorder) UsageGroups(_ context.Context, q Query, groupBy string) ([]Gr
 }
 
 // VendorTokenSums mirrors the SQL store: token-metered vendor rows summed per
-// (group value, account, effective provider model, long-context flag).
+// (group value, account, effective provider model, long-context flag, window
+// reset, window minutes), each bucket with its rows' created_at span.
 func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) ([]VendorTokenBucket, error) {
 	if groupBy != "" {
 		if _, ok := usageGroupKey(groupBy, Event{}); !ok {
@@ -730,6 +731,7 @@ func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) (
 		long                bool
 		window              time.Time // zero when the row carries no window reset
 		hasWindow           bool
+		minutes             int
 	}
 	acc := make(map[bk]*VendorTokenBucket)
 	var order []bk
@@ -746,7 +748,7 @@ func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) (
 			model = e.Model
 		}
 		long := e.InputTokens+e.CachedTokens+e.CacheWriteTokens > LongContextPromptTokens
-		id := bk{key: key, account: e.AccountID, model: model, long: long}
+		id := bk{key: key, account: e.AccountID, model: model, long: long, minutes: e.VendorWindowMinutes}
 		var window *time.Time
 		if e.VendorWindowResetAt != nil {
 			id.window, id.hasWindow = e.VendorWindowResetAt.UTC(), true
@@ -755,9 +757,18 @@ func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) (
 		}
 		b := acc[id]
 		if b == nil {
-			b = &VendorTokenBucket{Key: key, AccountID: e.AccountID, ProviderModel: model, LongContext: long, WindowResetAt: window}
+			b = &VendorTokenBucket{
+				Key: key, AccountID: e.AccountID, ProviderModel: model, LongContext: long,
+				WindowResetAt: window, WindowMinutes: e.VendorWindowMinutes, FirstAt: e.CreatedAt, LastAt: e.CreatedAt,
+			}
 			acc[id] = b
 			order = append(order, id)
+		}
+		if e.CreatedAt.Before(b.FirstAt) {
+			b.FirstAt = e.CreatedAt
+		}
+		if e.CreatedAt.After(b.LastAt) {
+			b.LastAt = e.CreatedAt
 		}
 		b.Requests++
 		b.InputTokens += int64(e.InputTokens)

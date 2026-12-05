@@ -303,3 +303,44 @@ func TestConformanceVendorTokenSumsSplitsByWindow(t *testing.T) {
 		}
 	})
 }
+
+// TestConformanceVendorTokenSumsWindowMinutesAndSpan: the window length is
+// part of a bucket's identity (rows of one window that disagree on it split),
+// and each bucket carries the created_at span of its rows, so the portal can
+// price a bucket per (account, window) and place window-less rows in time.
+func TestConformanceVendorTokenSumsWindowMinutesAndSpan(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		t0 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		w := t0.Add(48 * time.Hour)
+		for _, e := range []usage.Event{
+			{ID: "a", UserID: "u1", AccountID: "acc-1", Model: "m", InputTokens: 10, CreatedAt: t0, VendorWindowPct: 5, VendorWindowResetAt: &w, VendorWindowMinutes: 10080},
+			{ID: "b", UserID: "u1", AccountID: "acc-1", Model: "m", InputTokens: 20, CreatedAt: t0.Add(time.Hour), VendorWindowPct: 6, VendorWindowResetAt: &w, VendorWindowMinutes: 10080},
+			{ID: "c", UserID: "u1", AccountID: "acc-1", Model: "m", InputTokens: 40, CreatedAt: t0.Add(2 * time.Hour), VendorWindowPct: 7, VendorWindowResetAt: &w},
+		} {
+			if err := s.Record(e); err != nil {
+				t.Fatalf("record %s: %v", e.ID, err)
+			}
+		}
+		got, err := s.VendorTokenSums(context.Background(), usage.Query{UserID: "u1"}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("buckets = %+v, want 2 (known and unknown minutes)", got)
+		}
+		for _, b := range got {
+			switch b.WindowMinutes {
+			case 10080:
+				if b.Requests != 2 || !b.FirstAt.Equal(t0) || !b.LastAt.Equal(t0.Add(time.Hour)) {
+					t.Errorf("10080 bucket = %+v", b)
+				}
+			case 0:
+				if b.Requests != 1 || !b.FirstAt.Equal(t0.Add(2*time.Hour)) || !b.LastAt.Equal(t0.Add(2*time.Hour)) {
+					t.Errorf("unknown-minutes bucket = %+v", b)
+				}
+			default:
+				t.Errorf("unexpected bucket %+v", b)
+			}
+		}
+	})
+}
