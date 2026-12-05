@@ -335,10 +335,13 @@ type StatTotals struct {
 	// prices; TotalVendorCostEUR/TotalVendorCostUSD the money attributed to
 	// api-key accounts (USD only the part that could not be converted to EUR);
 	// VendorUnpricedRequests the vendor requests whose model has no price.
-	TotalAPIEquivUSD       float64 `json:"total_api_equiv_usd"`
-	TotalVendorCostEUR     float64 `json:"total_vendor_cost_eur"`
-	TotalVendorCostUSD     float64 `json:"total_vendor_cost_usd"`
-	VendorUnpricedRequests int     `json:"vendor_unpriced_requests"`
+	// TotalVendorCostEstimated is true when the vendor cost holds a
+	// subscription share (an estimate); api-key cost alone is exact.
+	TotalAPIEquivUSD         float64 `json:"total_api_equiv_usd"`
+	TotalVendorCostEUR       float64 `json:"total_vendor_cost_eur"`
+	TotalVendorCostUSD       float64 `json:"total_vendor_cost_usd"`
+	VendorUnpricedRequests   int     `json:"vendor_unpriced_requests"`
+	TotalVendorCostEstimated bool    `json:"total_vendor_cost_estimated"`
 }
 
 // Stats is the aggregate response: tile totals plus two speed histograms.

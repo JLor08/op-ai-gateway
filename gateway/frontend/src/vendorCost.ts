@@ -39,6 +39,11 @@ export function joinCostParts(eur: string, usd: string): string {
   return `${eur} + ${usd}`;
 }
 
+// Prefixes "≈ " to a cost that holds an estimate; the em dash stays as it is.
+export function markEstimate(text: string, estimated: boolean | undefined): string {
+  return estimated && text !== '—' ? `≈ ${text}` : text;
+}
+
 // The one cost cell: energy + EUR vendor cost in the chosen unit, plus a USD
 // vendor cost rendered with formatUsd; "≈ " marks an estimated vendor price.
 export function formatCombinedCost(
@@ -52,9 +57,7 @@ export function formatCombinedCost(
     factor,
   );
   const usd = row.vendor_cost_unit === 'USD' ? formatUsd(row.vendor_cost ?? undefined) : '—';
-  const out = joinCostParts(eur, usd);
-  if (out !== '—' && ESTIMATED_METHODS.has(row.vendor_cost_method ?? '')) return `≈ ${out}`;
-  return out;
+  return markEstimate(joinCostParts(eur, usd), ESTIMATED_METHODS.has(row.vendor_cost_method ?? ''));
 }
 
 function methodLabel(method: string, t: Translation): string {
@@ -113,17 +116,12 @@ type ReportFigures = {
 // could not be converted as a separate "+ $ x" (never summed into EUR), "≈ " for a
 // subscription share, and "—" when nothing is priced.
 export function formatReportCost(fig: ReportFigures): string {
-  const main =
-    fig.cost_unit === 'EUR'
-      ? formatCost(fig.cost, 'eur', 1)
-      : fig.cost_unit === 'USD'
-        ? formatUsd(fig.cost)
-        : '—';
-  const out = joinCostParts(main, formatUsd(fig.cost_usd_extra));
-  return out !== '—' && fig.estimated ? `≈ ${out}` : out;
+  const main = formatReportMoney(fig.cost, fig.cost_unit);
+  return markEstimate(joinCostParts(main, formatUsd(fig.cost_usd_extra)), fig.estimated);
 }
 
-// A money amount of the report's window and credit lines, in its own currency.
+// A money amount of the report's window and credit lines, in its own currency;
+// the em dash for no currency.
 export function formatReportMoney(amount: number, currency: string): string {
   if (currency === 'EUR') return formatCost(amount, 'eur', 1);
   if (currency === 'USD') return formatUsd(amount);
@@ -136,9 +134,10 @@ export function isCreditPlan(usage: { spend_unit: string } | null | undefined): 
   return (usage?.spend_unit ?? '').toLowerCase().startsWith('credit');
 }
 
-// Tooltip for an aggregate cost (group row / stat tile): energy vs providers,
-// plus how many vendor requests were left out for lack of a price. Undefined
-// when there is nothing vendor-related to explain.
+// Tooltip for an aggregate cost (group row / stat tile): energy vs providers
+// ("≈" only when the provider part holds a subscription share), plus how many
+// vendor requests were left out for lack of a price. Undefined when there is
+// nothing vendor-related to explain.
 export function aggregateCostTooltip(
   t: Translation,
   agg: {
@@ -146,6 +145,7 @@ export function aggregateCostTooltip(
     vendorEur?: number;
     vendorUsd?: number;
     unpriced?: number;
+    estimated?: boolean;
   },
   unit: CurrencyUnit,
   factor: number,
@@ -156,7 +156,10 @@ export function aggregateCostTooltip(
   if (vendorEur <= 0 && vendorUsd <= 0 && unpriced <= 0) return undefined;
   const lines: string[] = [];
   if (vendorEur > 0 || vendorUsd > 0) {
-    const providers = joinCostParts(formatCost(vendorEur, unit, factor), formatUsd(vendorUsd));
+    const providers = markEstimate(
+      joinCostParts(formatCost(vendorEur, unit, factor), formatUsd(vendorUsd)),
+      agg.estimated,
+    );
     lines.push(t.activityCostBreakdown(formatCost(agg.energyEur, unit, factor), providers));
   }
   if (unpriced > 0) lines.push(t.vendorUnpricedNote(unpriced));

@@ -2129,7 +2129,9 @@ empty `billing_unit`) are priced, at the effective provider model.
   `api_equiv_usd`, `vendor_cost_eur`, `vendor_cost_usd` and `vendor_unpriced_requests`. Both
   come from `usage.Store.VendorTokenSums` (token sums per group value, account, effective
   model and long-context flag) priced by `priceVendorBuckets`, so a total does not depend on
-  a page of rows. EUR and USD totals stay apart when no factor is set.
+  a page of rows. EUR and USD totals stay apart when no factor is set. Each also carries an
+  estimate flag (`total_vendor_cost_estimated`, `vendor_cost_estimated`), set when the sum
+  holds a subscription share; the cost report's `estimated` is the same flag.
 
 **Display.** The portal shows one cost column: the energy cost plus the vendor cost, a `≈`
 before an estimated vendor figure (`learned`, `fallback_learned` or `manual`) and `+ $ x` for a

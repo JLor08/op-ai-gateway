@@ -129,6 +129,56 @@ func TestUsageGroupsVendorCost(t *testing.T) {
 	}
 }
 
+// vendorAggregatesEstimated runs the stats and the by-model groups and
+// returns the totals' estimate flag and the single group's.
+func vendorAggregatesEstimated(t *testing.T, svc *Service) (totals, group bool) {
+	t.Helper()
+	stats, err := svc.UsageStats(vendorStatsPrincipal, usage.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, err := svc.UsageGroups(vendorStatsPrincipal, usage.Query{}, "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 {
+		t.Fatalf("groups = %+v, want one", groups)
+	}
+	if stats.Totals.TotalVendorCostEUR == 0 && stats.Totals.TotalVendorCostUSD == 0 && (totals || group) {
+		t.Fatalf("estimate flagged without a cost: %+v", stats.Totals)
+	}
+	return stats.Totals.TotalVendorCostEstimated, groups[0].VendorCostEstimated
+}
+
+// TestVendorAggregatesMarkSubscriptionShareAsEstimate: an aggregate is an
+// estimate only when it holds a subscription share; api-key cost is exact.
+func TestVendorAggregatesMarkSubscriptionShareAsEstimate(t *testing.T) {
+	apiKey := vendorStatsService(t, routing.VendorAuthAPIKey, 1.10, vendorStatEvent("e1", "x-model"))
+	if tot, grp := vendorAggregatesEstimated(t, apiKey); tot || grp {
+		t.Fatalf("api-key sums estimated: totals %v group %v", tot, grp)
+	}
+
+	events := learnedWindow("a", at(2, 10, 0), resW1, weekMinutes, 2)
+	learned := subscriptionService(t, 1.10, []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil)}, events...)
+	if tot, grp := vendorAggregatesEstimated(t, learned); !tot || !grp {
+		t.Fatalf("learned subscription sums not estimated: totals %v group %v", tot, grp)
+	}
+
+	unpricedPlan := vendorStatsService(t, routing.VendorAuthSubscription, 1.10, vendorStatEvent("e1", "x-model"))
+	if tot, grp := vendorAggregatesEstimated(t, unpricedPlan); tot || grp {
+		t.Fatalf("API-equivalent-only sums estimated: totals %v group %v", tot, grp)
+	}
+}
+
+func TestVendorCostSumsPlusKeepsEstimate(t *testing.T) {
+	if !(vendorCostSums{CostEUR: 1}).plus(vendorCostSums{CostEUR: 2, Estimated: true}).Estimated {
+		t.Fatal("plus dropped the estimate flag")
+	}
+	if (vendorCostSums{CostEUR: 1}).plus(vendorCostSums{CostUSD: 2}).Estimated {
+		t.Fatal("plus invented an estimate")
+	}
+}
+
 func TestLongContextThresholdMatchesPricing(t *testing.T) {
 	if pricing.LongContext(pricing.Tokens{Input: usage.LongContextPromptTokens}) ||
 		!pricing.LongContext(pricing.Tokens{Input: usage.LongContextPromptTokens + 1}) {

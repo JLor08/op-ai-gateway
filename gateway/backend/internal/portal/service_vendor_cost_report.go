@@ -244,10 +244,10 @@ func (s *Service) vendorCostReport(ctx context.Context, acc routing.VendorAccoun
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		dto.Rows = append(dto.Rows, VendorCostRowDTO{PeriodStart: k, VendorCostFigures: periods[k].figures(subscription)})
+		dto.Rows = append(dto.Rows, VendorCostRowDTO{PeriodStart: k, VendorCostFigures: periods[k].figures()})
 	}
 	if q.By != "" {
-		if dto.Breakdown, err = s.vendorCostBreakdown(vp, base, q.By, subscription); err != nil {
+		if dto.Breakdown, err = s.vendorCostBreakdown(vp, base, q.By); err != nil {
 			return dto, err
 		}
 	}
@@ -278,12 +278,14 @@ func (a vendorCostSums) plus(b vendorCostSums) vendorCostSums {
 	return vendorCostSums{
 		APIEquivUSD: a.APIEquivUSD + b.APIEquivUSD, CostEUR: a.CostEUR + b.CostEUR,
 		CostUSD: a.CostUSD + b.CostUSD, Unpriced: a.Unpriced + b.Unpriced,
+		Estimated: a.Estimated || b.Estimated,
 	}
 }
 
-// figures renders t; a subscription's cost is an estimate. Non-finite sums
-// read as zero so the DTO always marshals.
-func (t vendorCostTotal) figures(subscription bool) VendorCostFigures {
+// figures renders t; a cost holding a subscription share is an estimate
+// (vendorCostSums.Estimated, the same flag Activity's stats and groups
+// carry). Non-finite sums read as zero so the DTO always marshals.
+func (t vendorCostTotal) figures() VendorCostFigures {
 	f := VendorCostFigures{
 		Requests: t.requests, InputTokens: t.input, OutputTokens: t.output, CachedTokens: t.cached, CacheWriteTokens: t.writes,
 		APIEquivUSD: finiteOrZero(t.sums.APIEquivUSD), UnpricedRequests: t.sums.Unpriced,
@@ -295,7 +297,7 @@ func (t vendorCostTotal) figures(subscription bool) VendorCostFigures {
 	case usd != 0:
 		f.Cost, f.CostUnit = usd, vendorCostUnitUSD
 	}
-	f.Estimated = subscription && f.CostUnit != ""
+	f.Estimated = t.sums.Estimated && f.CostUnit != ""
 	return f
 }
 
@@ -350,13 +352,13 @@ func vendorPeriodStart(day, period string) string {
 
 // vendorCostBreakdown totals the range per model, or per user with service
 // tokens' requests under their service, largest API-equivalent first.
-func (s *Service) vendorCostBreakdown(vp *vendorPricer, base usage.Query, by string, subscription bool) ([]VendorCostBreakdownDTO, error) {
+func (s *Service) vendorCostBreakdown(vp *vendorPricer, base usage.Query, by string) ([]VendorCostBreakdownDTO, error) {
 	ctx := vp.ctx
 	out := []VendorCostBreakdownDTO{}
 	addAll := func(kind string, totals map[string]vendorCostTotal, label func(string) (string, bool)) {
 		for key, t := range totals {
 			name, deleted := label(key)
-			out = append(out, VendorCostBreakdownDTO{Key: key, Label: name, Kind: kind, Deleted: deleted, VendorCostFigures: t.figures(subscription)})
+			out = append(out, VendorCostBreakdownDTO{Key: key, Label: name, Kind: kind, Deleted: deleted, VendorCostFigures: t.figures()})
 		}
 	}
 	switch by {

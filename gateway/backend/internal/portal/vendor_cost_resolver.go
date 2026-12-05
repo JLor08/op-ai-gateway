@@ -598,11 +598,13 @@ func (vp *vendorPricer) boundaries(p *subscriptionPlan) []time.Time {
 	return out
 }
 
-// addCost adds amount in currency to sums, in EUR when it converts.
-func (vp *vendorPricer) addCost(sums *vendorCostSums, amount float64, currency string) {
+// addCost adds amount in currency to sums, in EUR when it converts; estimated
+// marks a subscription share, which makes the whole sum an estimate.
+func (vp *vendorPricer) addCost(sums *vendorCostSums, amount float64, currency string, estimated bool) {
 	if amount == 0 || !finite(amount) {
 		return
 	}
+	sums.Estimated = sums.Estimated || estimated
 	cost, unit := toEURIfPossible(amount, currency, vp.usdPerEUR())
 	if unit == vendorCostUnitEUR {
 		sums.CostEUR += cost

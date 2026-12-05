@@ -3917,7 +3917,7 @@ const de = {
   vendorCostMethodFallbackLearned: 'Geschätzt (Ersatz-Lernwert)',
   vendorCostMethodManual: 'Manuell festgelegt',
   activityCostBreakdown: (energy: string, vendor: string) =>
-    `Strom ${energy} · Anbieter ≈ ${vendor}`,
+    `Strom ${energy} · Anbieter ${vendor}`,
   activityGroupBy: 'Gruppieren nach',
   activityGroupAddLevel: '+ Ebene',
   activityGroupRemoveLevel: 'Ebene entfernen',
@@ -8230,7 +8230,7 @@ const en: PortalMessages = {
   vendorCostMethodFallbackLearned: 'Estimated (fallback learned value)',
   vendorCostMethodManual: 'Set manually',
   activityCostBreakdown: (energy: string, vendor: string) =>
-    `Energy ${energy} · Providers ≈ ${vendor}`,
+    `Energy ${energy} · Providers ${vendor}`,
   activityGroupBy: 'Group by',
   activityGroupAddLevel: '+ Level',
   activityGroupRemoveLevel: 'Remove level',

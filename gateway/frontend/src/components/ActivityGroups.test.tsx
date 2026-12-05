@@ -149,14 +149,45 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       const tip = cell.closest('[aria-label]')?.getAttribute('aria-label') ?? '';
       expect(tip).toContain(
         locale === 'de'
-          ? 'Strom 50.0000 ct · Anbieter ≈ 25.0000 ct + $ 0.0300'
-          : 'Energy 50.0000 ct · Providers ≈ 25.0000 ct + $ 0.0300',
+          ? 'Strom 50.0000 ct · Anbieter 25.0000 ct + $ 0.0300'
+          : 'Energy 50.0000 ct · Providers 25.0000 ct + $ 0.0300',
       );
+      expect(tip).not.toContain('≈');
       expect(tip).toContain(
         locale === 'de'
           ? '3 Anfragen ohne Preis nicht enthalten'
           : '3 requests without a price not included',
       );
+    });
+
+    it('marks an estimated group cost and its tooltip with "≈"', async () => {
+      const usageGroups = vi.fn(async () => ({
+        data: [
+          makeGroup({
+            cost_eur: 0.5,
+            vendor_cost_eur: 0.25,
+            vendor_cost_estimated: true,
+          }),
+        ],
+        group_by: 'server',
+      }));
+      renderGroups({ usageGroups });
+      const cell = await screen.findByText('≈ 75.0000 ct');
+      expect(cell.closest('[aria-label]')?.getAttribute('aria-label')).toBe(
+        locale === 'de'
+          ? 'Strom 50.0000 ct · Anbieter ≈ 25.0000 ct'
+          : 'Energy 50.0000 ct · Providers ≈ 25.0000 ct',
+      );
+    });
+
+    it('has no "≈" on an exact group cost', async () => {
+      const usageGroups = vi.fn(async () => ({
+        data: [makeGroup({ cost_eur: 0.5, vendor_cost_eur: 0.25, vendor_cost_estimated: false })],
+        group_by: 'server',
+      }));
+      renderGroups({ usageGroups });
+      const cell = await screen.findByText('75.0000 ct');
+      expect(cell.closest('[aria-label]')?.getAttribute('aria-label')).not.toContain('≈');
     });
 
     it('has no cost tooltip for a group without vendor cost', async () => {

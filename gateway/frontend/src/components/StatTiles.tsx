@@ -5,7 +5,7 @@ import { type ReactNode } from 'react';
 import { Box, Tooltip } from '@mui/material';
 import type { StatTotals } from '../api';
 import { formatCost, formatUsd, type CurrencyUnit } from '../currency';
-import { aggregateCostTooltip, combinedCostEur, joinCostParts } from '../vendorCost';
+import { aggregateCostTooltip, combinedCostEur, joinCostParts, markEstimate } from '../vendorCost';
 import type { Translation } from './shared/types';
 import { StatTile } from './shared/StatTile';
 import { TokenAggregateValue } from './TokenAggregateValue';
@@ -69,13 +69,18 @@ export function StatTiles({
     ),
   });
   // Cost tile: energy + EUR vendor cost in the chosen unit, "+ $ z" for USD
-  // vendor cost; a tooltip splits energy from providers when there is any.
+  // vendor cost, "≈ " when the vendor cost holds a subscription share; a
+  // tooltip splits energy from providers when there is any.
   function costTileValue(): ReactNode {
     const vendorEur = totals.total_vendor_cost_eur ?? 0;
     const vendorUsd = totals.total_vendor_cost_usd ?? 0;
-    const text = joinCostParts(
-      formatCost(combinedCostEur(totals.total_cost_eur, vendorEur), costUnit, currencyFactor),
-      formatUsd(vendorUsd),
+    const estimated = totals.total_vendor_cost_estimated;
+    const text = markEstimate(
+      joinCostParts(
+        formatCost(combinedCostEur(totals.total_cost_eur, vendorEur), costUnit, currencyFactor),
+        formatUsd(vendorUsd),
+      ),
+      estimated,
     );
     const tip = aggregateCostTooltip(
       t,
@@ -84,6 +89,7 @@ export function StatTiles({
         vendorEur,
         vendorUsd,
         unpriced: totals.vendor_unpriced_requests,
+        estimated,
       },
       costUnit,
       currencyFactor,

@@ -2668,6 +2668,7 @@ func (s *Service) UsageStats(principal auth.Token, q usage.Query) (usage.Stats, 
 		stats.Totals.TotalVendorCostEUR = sums.CostEUR
 		stats.Totals.TotalVendorCostUSD = sums.CostUSD
 		stats.Totals.VendorUnpricedRequests = sums.Unpriced
+		stats.Totals.TotalVendorCostEstimated = sums.Estimated
 	}
 	return stats, nil
 }

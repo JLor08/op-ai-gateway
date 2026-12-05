@@ -182,6 +182,8 @@ export type UsageGroupRow = {
   vendor_cost_eur?: number;
   vendor_cost_usd?: number;
   vendor_unpriced_requests?: number;
+  // True when the vendor cost holds a subscription share (an estimate, "≈").
+  vendor_cost_estimated?: boolean;
   first_at: string;
   last_at: string;
 };
@@ -317,6 +319,8 @@ export type StatTotals = {
   total_vendor_cost_eur?: number;
   total_vendor_cost_usd?: number;
   vendor_unpriced_requests?: number;
+  // True when the vendor cost holds a subscription share (an estimate, "≈").
+  total_vendor_cost_estimated?: boolean;
 };
 
 export type UsageStats = {

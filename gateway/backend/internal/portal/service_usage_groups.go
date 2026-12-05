@@ -44,6 +44,7 @@ type UsageGroupDTO struct {
 	VendorCostEUR          float64 `json:"vendor_cost_eur"`
 	VendorCostUSD          float64 `json:"vendor_cost_usd"`
 	VendorUnpricedRequests int     `json:"vendor_unpriced_requests"`
+	VendorCostEstimated    bool    `json:"vendor_cost_estimated"`
 	FirstAt                string  `json:"first_at"`
 	LastAt                 string  `json:"last_at"`
 }
@@ -148,6 +149,7 @@ func (s *Service) UsageGroups(principal auth.Token, q usage.Query, groupBy strin
 		d := a.dto
 		vs := vendorSums[d.Key]
 		d.APIEquivUSD, d.VendorCostEUR, d.VendorCostUSD, d.VendorUnpricedRequests = vs.APIEquivUSD, vs.CostEUR, vs.CostUSD, vs.Unpriced
+		d.VendorCostEstimated = vs.Estimated
 		d.TotalTokens = d.InputTokens + d.OutputTokens + d.CachedTokens + d.CacheWriteTokens
 		d.KeyLabel = s.usageGroupLabel(ctx, groupBy, d.Key)
 		if !a.first.IsZero() {

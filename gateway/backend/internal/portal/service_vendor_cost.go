@@ -210,9 +210,13 @@ func (vp *vendorPricer) usdPerEUR() float64 {
 }
 
 // vendorCostSums is the priced total of a set of vendor token buckets.
+// Estimated is set once a subscription share (method learned,
+// fallback_learned or manual) entered CostEUR or CostUSD; api-key cost is
+// exact and leaves it unset.
 type vendorCostSums struct {
 	APIEquivUSD, CostEUR, CostUSD float64
 	Unpriced                      int
+	Estimated                     bool
 }
 
 // priceVendorBuckets prices token buckets (usage.Store.VendorTokenSums of q
@@ -250,7 +254,7 @@ func (vp *vendorPricer) priceBuckets(q usage.Query, groupBy string, buckets []us
 		switch {
 		case !info.found:
 		case info.acc.AuthType == routing.VendorAuthAPIKey:
-			vp.addCost(&sums, equiv, vendorCostUnitUSD)
+			vp.addCost(&sums, equiv, vendorCostUnitUSD, false)
 		case info.acc.AuthType == routing.VendorAuthSubscription:
 			plan := vp.plan(info)
 			if plan == nil {
@@ -265,7 +269,7 @@ func (vp *vendorPricer) priceBuckets(q usage.Query, groupBy string, buckets []us
 				break
 			}
 			if wc := vp.share(plan, first); wc.Method != vendorCostNone {
-				vp.addCost(&sums, equiv*wc.perUSD(), wc.Currency)
+				vp.addCost(&sums, equiv*wc.perUSD(), wc.Currency, true)
 			}
 		}
 		out[b.Key] = sums
@@ -365,7 +369,7 @@ func (vp *vendorPricer) splitSubscriptionBuckets(q usage.Query, groupBy string, 
 			}
 			wc := vp.share(plan, vp.slotFor(plan, at, b.WindowResetAt, b.WindowMinutes))
 			if wc.Method != vendorCostNone {
-				vp.addCost(&sums, pb.price.CostUSDTier(piece, b.LongContext)*wc.perUSD(), wc.Currency)
+				vp.addCost(&sums, pb.price.CostUSDTier(piece, b.LongContext)*wc.perUSD(), wc.Currency, true)
 			}
 			remaining = rest
 		}
