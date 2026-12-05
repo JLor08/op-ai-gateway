@@ -41,7 +41,9 @@ export function vendorLimitFigures(t: Translation, r: VendorLimitReading): strin
 
 function resetText(t: Translation, reset: string): string | null {
   const date = new Date(reset);
-  return Number.isNaN(date.getTime()) ? null : t.vendorLimitResetLine(date.toLocaleDateString());
+  return Number.isNaN(date.getTime())
+    ? null
+    : t.vendorLimitResetLine(date.toLocaleDateString(undefined, { timeZone: 'UTC' }));
 }
 
 /**

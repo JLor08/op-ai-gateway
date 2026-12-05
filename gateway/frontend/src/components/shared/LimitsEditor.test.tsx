@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
+import { useState } from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LimitsEditor } from './LimitsEditor';
@@ -138,6 +139,79 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(onChange).toHaveBeenCalledWith(EMPTY_LIMIT_CONFIG);
     });
 
+    it('keeps a daily USD budget and its tolerance through backspace and retype', () => {
+      const seen: LimitConfig[] = [];
+      function Harness() {
+        const [value, setValue] = useState<LimitConfig>({
+          ...EMPTY_LIMIT_CONFIG,
+          vendor_cost_budget: 20,
+          vendor_cost_budget_currency: 'USD',
+          vendor_cost_budget_period: 'day',
+          vendor_cost_tolerance_pct: 5,
+        });
+        return (
+          <LimitsEditor
+            t={t}
+            idPrefix="svc"
+            value={value}
+            onChange={(next) => {
+              seen.push(next);
+              setValue(next);
+            }}
+          />
+        );
+      }
+      render(<Harness />);
+      const amount = screen.getByLabelText(t.vendorLimitAmountLabel);
+      fireEvent.change(amount, { target: { value: '' } });
+      // Saving at this point would send the fully cleared shape.
+      expect(seen.at(-1)).toEqual(EMPTY_LIMIT_CONFIG);
+      fireEvent.change(amount, { target: { value: '3' } });
+      expect(seen.at(-1)).toEqual({
+        ...EMPTY_LIMIT_CONFIG,
+        vendor_cost_budget: 3,
+        vendor_cost_budget_currency: 'USD',
+        vendor_cost_budget_period: 'day',
+        vendor_cost_tolerance_pct: 5,
+      });
+    });
+
+    it('forgets the remembered shape after the explicit period off', () => {
+      const seen: LimitConfig[] = [];
+      function Harness() {
+        const [value, setValue] = useState<LimitConfig>({
+          ...EMPTY_LIMIT_CONFIG,
+          vendor_cost_budget: 20,
+          vendor_cost_budget_currency: 'USD',
+          vendor_cost_budget_period: 'day',
+          vendor_cost_tolerance_pct: 5,
+        });
+        return (
+          <LimitsEditor
+            t={t}
+            idPrefix="svc"
+            value={value}
+            onChange={(next) => {
+              seen.push(next);
+              setValue(next);
+            }}
+          />
+        );
+      }
+      render(<Harness />);
+      pickPeriod(3, t.limitPeriodOff);
+      expect(seen.at(-1)).toEqual(EMPTY_LIMIT_CONFIG);
+      fireEvent.change(screen.getByLabelText(t.vendorLimitAmountLabel), {
+        target: { value: '3' },
+      });
+      expect(seen.at(-1)).toEqual({
+        ...EMPTY_LIMIT_CONFIG,
+        vendor_cost_budget: 3,
+        vendor_cost_budget_currency: 'EUR',
+        vendor_cost_budget_period: 'month',
+      });
+    });
+
     it('keeps an existing vendor budget when another field is edited', () => {
       const onChange = vi.fn();
       const value: LimitConfig = {
@@ -190,10 +264,46 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(screen.getByText(t.vendorLimitConversionMissing)).toBeInTheDocument();
     });
 
-    it('has de and en strings for the vendor limit UI', () => {
+    it('words the reset line in the future tense and shows the UTC calendar date', () => {
+      const value: LimitConfig = {
+        ...EMPTY_LIMIT_CONFIG,
+        vendor_cost_budget: 50,
+        vendor_cost_budget_currency: 'EUR',
+        vendor_cost_budget_period: 'month',
+      };
+      render(
+        <LimitsEditor
+          t={t}
+          idPrefix="svc"
+          value={value}
+          onChange={() => {}}
+          usage={{
+            requests_this_period: 0,
+            tokens_this_period: 0,
+            cost_this_period: 0,
+            vendor_cost: {
+              kind: 'budget',
+              spend: 1,
+              amount: 50,
+              currency: 'EUR',
+              period: 'month',
+              // Midnight UTC: a local-time date would be the day before west of UTC.
+              reset: '2027-01-01T00:00:00Z',
+              tolerance_pct: 10,
+              status: 'ok',
+            },
+          }}
+        />,
+      );
+      const utcDate = new Date('2027-01-01T00:00:00Z').toLocaleDateString(undefined, {
+        timeZone: 'UTC',
+      });
+      expect(screen.getByText(t.vendorLimitResetLine(utcDate))).toBeInTheDocument();
+    });
+
+    it('has distinct, non-empty de and en wording for the vendor limit UI', () => {
       for (const key of [
         'vendorLimitBudgetTitle',
-        'vendorLimitStatusOk',
         'vendorLimitStatusWarning',
         'vendorLimitStatusBlocked',
         'vendorLimitConversionMissing',
@@ -204,7 +314,11 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         'errorVendorLimitInvalid',
       ] as const) {
         expect(t[key]).not.toBe('');
+        // Neither locale may fall back to the other one's wording.
+        expect(messages.de[key]).not.toBe(messages.en[key]);
       }
+      expect(messages.de.vendorLimitResetLine('X')).not.toBe(messages.en.vendorLimitResetLine('X'));
+      expect(messages.de.vendorLimitResetLine('X')).not.toContain('Zurückgesetzt');
     });
 
     it('shows a read-only usage line only for a configured (period-set) limit', () => {

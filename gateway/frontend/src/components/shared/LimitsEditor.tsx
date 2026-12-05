@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
+import { useRef } from 'react';
 import { Box, Typography } from '@mui/material';
 import type { LimitConfig, LimitPeriod, LimitUsage, VendorBudgetPeriod } from '../../api';
 import type { Translation } from './types';
@@ -93,8 +94,27 @@ export function LimitsEditor({
   // The four vendor budget fields move together: a first amount fills in the
   // defaults (EUR, month) so the shape is valid at once; an amount back at 0, or
   // the period set to off, clears all four (the "off" shape the backend stores).
-  function setVendorAmount(amount: number) {
+  // While the amount is emptied mid-edit (backspace, then retype) the cleared
+  // currency/period/tolerance are remembered and restored once the amount is above 0
+  // again, so a daily USD budget does not silently turn into a monthly EUR one. Only
+  // the explicit period "off" forgets them. What is SENT is unaffected: an empty or 0
+  // amount is always the fully cleared shape.
+  const lastVendorShape = useRef<Pick<
+    LimitConfig,
+    'vendor_cost_budget_currency' | 'vendor_cost_budget_period' | 'vendor_cost_tolerance_pct'
+  > | null>(null);
+
+  function setVendorAmount(amount: number, forget = false) {
     if (amount === 0) {
+      if (forget) {
+        lastVendorShape.current = null;
+      } else if (value.vendor_cost_budget > 0) {
+        lastVendorShape.current = {
+          vendor_cost_budget_currency: value.vendor_cost_budget_currency,
+          vendor_cost_budget_period: value.vendor_cost_budget_period,
+          vendor_cost_tolerance_pct: value.vendor_cost_tolerance_pct,
+        };
+      }
       onChange({
         ...value,
         vendor_cost_budget: 0,
@@ -104,11 +124,17 @@ export function LimitsEditor({
       });
       return;
     }
+    const remembered = value.vendor_cost_budget === 0 ? lastVendorShape.current : null;
+    lastVendorShape.current = null;
     onChange({
       ...value,
       vendor_cost_budget: amount,
-      vendor_cost_budget_currency: value.vendor_cost_budget_currency || 'EUR',
-      vendor_cost_budget_period: value.vendor_cost_budget_period || 'month',
+      vendor_cost_budget_currency:
+        value.vendor_cost_budget_currency || remembered?.vendor_cost_budget_currency || 'EUR',
+      vendor_cost_budget_period:
+        value.vendor_cost_budget_period || remembered?.vendor_cost_budget_period || 'month',
+      vendor_cost_tolerance_pct:
+        value.vendor_cost_tolerance_pct ?? remembered?.vendor_cost_tolerance_pct ?? null,
     });
   }
 
@@ -308,7 +334,7 @@ export function LimitsEditor({
               value={value.vendor_cost_budget_period}
               onChange={(e) => {
                 const p = e.target.value as VendorBudgetPeriod;
-                if (p === '') setVendorAmount(0);
+                if (p === '') setVendorAmount(0, true);
                 else setField('vendor_cost_budget_period', p);
               }}
               disabled={disabled}
