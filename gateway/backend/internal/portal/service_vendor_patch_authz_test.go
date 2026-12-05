@@ -691,6 +691,8 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		// operate gate for both verbs (a member is told 403, system scope never writes).
 		"VendorAccountPrice":    "operate",
 		"SetVendorAccountPrice": "operate",
+		// The account-wide cost report (service_vendor_cost_report.go): the same gate.
+		"VendorAccountCosts": "operate",
 		// Credential gate (authorizeVendorAccountCredential), via connectableVendorAccount.
 		"ConnectVendorAccountImport":      "credential",
 		"BeginVendorAccountConnect":       "credential",

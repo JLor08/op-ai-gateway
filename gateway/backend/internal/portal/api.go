@@ -292,6 +292,7 @@ type API interface {
 	UserPreferences(context.Context, string) (map[string]json.RawMessage, error)
 	UserTokens(context.Context, auth.Token, string) (TokenListResponse, error)
 	VendorAccountAdminGroupCandidates(context.Context, auth.Token) ([]AdminGroupCandidateDTO, error)
+	VendorAccountCosts(context.Context, auth.Token, string, VendorCostQuery) (VendorCostReportDTO, error)
 	VendorAccountPrice(context.Context, auth.Token, string) (VendorAccountPriceDTO, error)
 	VendorAccountResourceGroups(context.Context, auth.Token, string) ([]VendorAccountResourceGroupDTO, error)
 	VendorAccountRoutingMode(context.Context) string

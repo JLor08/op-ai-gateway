@@ -74,3 +74,44 @@ func TestRecorderVendorTokenSums(t *testing.T) {
 		t.Fatal("invalid group_by must error")
 	}
 }
+
+// TestRecorderVendorTokenSumsByLocalDay mirrors the store's conformance test
+// TestConformanceVendorTokenSumsByLocalDay: groupBy "day" keys by the local
+// day at Query.TZOffsetMinutes. Want maps day -> input tokens.
+func TestRecorderVendorTokenSumsByLocalDay(t *testing.T) {
+	r := NewRecorder()
+	for _, e := range []Event{
+		{ID: "d1", UserID: "u1", AccountID: "acc-1", Model: "m", InputTokens: 1, CreatedAt: time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)},
+		{ID: "d2", UserID: "u1", AccountID: "acc-1", Model: "m", InputTokens: 2, CreatedAt: time.Date(2026, 12, 5, 23, 30, 0, 0, time.UTC)},
+		{ID: "d3", UserID: "u2", AccountID: "acc-1", Model: "m", InputTokens: 4, CreatedAt: time.Date(2026, 12, 6, 0, 30, 0, 0, time.UTC)},
+		{ID: "x1", UserID: "u1", AccountID: "acc-2", Model: "m", InputTokens: 8, CreatedAt: time.Date(2026, 12, 6, 0, 30, 0, 0, time.UTC)},
+	} {
+		_ = r.Record(e)
+	}
+	for offset, want := range map[int]map[string]int64{
+		0:    {"2026-12-05": 3, "2026-12-06": 4},
+		60:   {"2026-12-05": 1, "2026-12-06": 6},
+		-120: {"2026-12-04": 1, "2026-12-05": 6},
+		-90:  {"2026-12-04": 1, "2026-12-05": 6},
+		330:  {"2026-12-05": 1, "2026-12-06": 6},
+	} {
+		got, err := r.VendorTokenSums(context.Background(), Query{ScopeAll: true, AccountID: "acc-1", TZOffsetMinutes: offset}, "day")
+		if err != nil {
+			t.Fatalf("offset %d: %v", offset, err)
+		}
+		days := map[string]int64{}
+		for _, b := range got {
+			days[b.Key] += b.InputTokens
+		}
+		if len(days) != len(want) {
+			t.Errorf("offset %d: days = %v, want %v", offset, days, want)
+			continue
+		}
+		for k, v := range want {
+			if days[k] != v {
+				t.Errorf("offset %d: days = %v, want %v", offset, days, want)
+				break
+			}
+		}
+	}
+}

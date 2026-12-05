@@ -258,8 +258,9 @@ type Store interface {
 	// VendorTokenSums sums the token-metered vendor rows (account_id set,
 	// billing_unit empty) of the filtered set per (groupBy value, account,
 	// effective provider model, long-context flag). groupBy "" leaves Key empty;
-	// otherwise it is a usageGroupColumn dimension and an unknown one is an
-	// error. The portal prices the buckets at read time.
+	// VendorGroupDay keys by the local day at q.TZOffsetMinutes; otherwise it
+	// is a usageGroupColumn dimension and an unknown one is an error. The
+	// portal prices the buckets at read time.
 	VendorTokenSums(ctx context.Context, q Query, groupBy string) ([]VendorTokenBucket, error)
 	// VendorAccountEvents lists the token-metered rows (billing_unit empty) of
 	// one vendor account whose created_at lies in [from, to], oldest first.
@@ -717,9 +718,10 @@ func (r *Recorder) UsageGroups(_ context.Context, q Query, groupBy string) ([]Gr
 
 // VendorTokenSums mirrors the SQL store: token-metered vendor rows summed per
 // (group value, account, effective provider model, long-context flag, window
-// reset, window minutes), each bucket with its rows' created_at span.
+// reset, window minutes), each bucket with its rows' created_at span. groupBy
+// "day" keys by the local day (VendorDayKey) at q.TZOffsetMinutes.
 func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) ([]VendorTokenBucket, error) {
-	if groupBy != "" {
+	if groupBy != "" && groupBy != VendorGroupDay {
 		if _, ok := usageGroupKey(groupBy, Event{}); !ok {
 			return nil, fmt.Errorf("vendor token sums: invalid group_by %q", groupBy)
 		}
@@ -740,7 +742,11 @@ func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) (
 			continue
 		}
 		key := ""
-		if groupBy != "" {
+		switch groupBy {
+		case "":
+		case VendorGroupDay:
+			key = VendorDayKey(e.CreatedAt, q.TZOffsetMinutes)
+		default:
 			key, _ = usageGroupKey(groupBy, e)
 		}
 		model := e.ProviderModel

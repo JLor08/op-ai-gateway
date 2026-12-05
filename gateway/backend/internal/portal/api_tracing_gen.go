@@ -3033,6 +3033,18 @@ func (_d *APIWithTracing) VendorAccountAdminGroupCandidates(ctx context.Context,
 	return _d.API.VendorAccountAdminGroupCandidates(ctx, t1)
 }
 
+func (_d *APIWithTracing) VendorAccountCosts(ctx context.Context, t1 auth.Token, s1 string, v1 VendorCostQuery) (v2 VendorCostReportDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VendorAccountCosts")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.VendorAccountCosts(ctx, t1, s1, v1)
+}
+
 func (_d *APIWithTracing) VendorAccountPrice(ctx context.Context, t1 auth.Token, s1 string) (v1 VendorAccountPriceDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VendorAccountPrice")
 	defer span.End()

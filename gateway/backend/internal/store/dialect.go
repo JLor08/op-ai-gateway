@@ -5,6 +5,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -21,6 +22,10 @@ type dialect interface {
 	ilike() string         // "like" (sqlite LIKE is ASCII case-insensitive) | "ilike"
 	isUniqueViolation(err error) bool
 	isForeignKeyViolation(err error) bool
+	// localDayExpr is the SQL text of the calendar day ("YYYY-MM-DD") of the
+	// timestamp column col at offsetMinutes east of UTC. The offset is an
+	// integer formatted into the text, never a caller's string.
+	localDayExpr(col string, offsetMinutes int) string
 }
 
 type sqliteDialect struct{}
@@ -30,6 +35,14 @@ func (sqliteDialect) rebind(q string) string { return q } // sqlite uses ? nativ
 func (sqliteDialect) blobType() string       { return "blob" }
 func (sqliteDialect) timestampType() string  { return "timestamp" }
 func (sqliteDialect) ilike() string          { return "like" }
+
+// localDayExpr: modernc stores a time.Time as its String() text; the store
+// writes UTC instants (as every created_at range filter here already
+// assumes), so the first 19 characters are the UTC wall clock that SQLite's
+// date() shifts by the offset.
+func (sqliteDialect) localDayExpr(col string, offsetMinutes int) string {
+	return fmt.Sprintf("date(substr(%s, 1, 19), '%+d minutes')", col, offsetMinutes)
+}
 
 // isUniqueViolation / isForeignKeyViolation classify modernc.org/sqlite errors by
 // message text (moved verbatim from the old isSQLiteConstraintError/…ForeignKeyError).
@@ -48,6 +61,10 @@ func (postgresDialect) name() string          { return "postgres" }
 func (postgresDialect) blobType() string      { return "bytea" }
 func (postgresDialect) timestampType() string { return "timestamptz" }
 func (postgresDialect) ilike() string         { return "ilike" }
+
+func (postgresDialect) localDayExpr(col string, offsetMinutes int) string {
+	return fmt.Sprintf("to_char((%s at time zone 'UTC') + interval '%d minutes', 'YYYY-MM-DD')", col, offsetMinutes)
+}
 
 // rebind rewrites ?-style placeholders to $1,$2,… . The store's SQL never
 // contains a literal '?' outside a placeholder position (verified), so a simple

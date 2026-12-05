@@ -1228,10 +1228,18 @@ func (s *SQLiteStore) UsageGroups(ctx context.Context, q usage.Query, groupBy st
 // for a row without one) and length (vendor_window_minutes) are part of the
 // GROUP BY, so rows of different subscription windows land in separate
 // buckets; FirstAt/LastAt are the min/max created_at of a bucket's rows.
+// groupBy usage.VendorGroupDay keys by the local calendar day of created_at at
+// q.TZOffsetMinutes (dialect.localDayExpr), "2006-01-02" like
+// usage.VendorDayKey.
 func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupBy string) ([]usage.VendorTokenBucket, error) {
 	keyExpr := "''"
 	groupKey := ""
-	if groupBy != "" {
+	switch groupBy {
+	case "":
+	case usage.VendorGroupDay:
+		keyExpr = s.dl.localDayExpr("e.created_at", q.TZOffsetMinutes)
+		groupKey = keyExpr + ", "
+	default:
 		col, ok := usageGroupColumn(groupBy)
 		if !ok {
 			return nil, fmt.Errorf("vendor token sums: invalid group_by %q", groupBy)

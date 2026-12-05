@@ -85,6 +85,7 @@ func (s *Service) attachVendorCost(ctx context.Context, rows []usage.Row) {
 		var amount float64
 		var currency string
 		var method vendorCostMethod
+		var evidence windowCost
 		switch info.acc.AuthType {
 		case routing.VendorAuthAPIKey:
 			amount, currency, method = equiv, vendorCostUnitUSD, vendorCostAPIPrice
@@ -103,7 +104,7 @@ func (s *Service) attachVendorCost(ctx context.Context, rows []usage.Row) {
 			if wc.Method == vendorCostNone {
 				continue
 			}
-			amount, currency, method = equiv*wc.perUSD(), wc.Currency, wc.Method
+			amount, currency, method, evidence = equiv*wc.perUSD(), wc.Currency, wc.Method, wc
 		default:
 			continue
 		}
@@ -114,6 +115,25 @@ func (s *Service) attachVendorCost(ctx context.Context, rows []usage.Row) {
 		}
 		row.VendorCost, row.VendorCostUnit = &cost, unit
 		row.VendorCostMethod = string(method)
+		attachCostEvidence(row, evidence)
+	}
+}
+
+// attachCostEvidence sets a subscription row's tooltip evidence: the factor it
+// was priced with, and for a learned one the spend it was learned from.
+// Nothing is set for a method without a factor or a non-finite figure.
+func attachCostEvidence(row *usage.Row, wc windowCost) {
+	switch wc.Method {
+	case vendorCostLearned, vendorCostFallbackLearn:
+		if usd := wc.Calibration.SumUSD; finite(usd) {
+			row.VendorCostEvidenceUSD = &usd
+		}
+	case vendorCostManual:
+	default:
+		return
+	}
+	if f := wc.Factor; finite(f) {
+		row.VendorCostFactor = &f
 	}
 }
 

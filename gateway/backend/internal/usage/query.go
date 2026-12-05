@@ -84,6 +84,10 @@ type Query struct {
 	// streamed rows, "false" = only non-streamed, "" (or anything else) = no filter.
 	Stream   string
 	From, To time.Time // window on created_at; zero = open end
+	// TZOffsetMinutes is the viewer's offset from UTC in minutes (east
+	// positive, e.g. 60 for CET). Only VendorTokenSums' groupBy "day" reads
+	// it: the bucket key is the local calendar day of created_at at it.
+	TZOffsetMinutes int
 	// TimeFrom/TimeTo are additional lower/upper created_at bounds, ANDed with the
 	// range-derived From/To. Zero = no extra bound.
 	TimeFrom, TimeTo time.Time
@@ -177,6 +181,17 @@ type GroupBucket struct {
 // the two together.
 const LongContextPromptTokens = 200000
 
+// VendorGroupDay is VendorTokenSums' groupBy for the local calendar day: the
+// bucket Key is VendorDayKey(created_at, Query.TZOffsetMinutes). It is not a
+// UsageGroups dimension.
+const VendorGroupDay = "day"
+
+// VendorDayKey is the local calendar day ("2006-01-02") of t at offset
+// minutes east of UTC.
+func VendorDayKey(t time.Time, offsetMinutes int) string {
+	return t.UTC().Add(time.Duration(offsetMinutes) * time.Minute).Format(time.DateOnly)
+}
+
 // VendorTokenBucket is the token sum of the token-metered vendor rows that
 // share (Key, AccountID, ProviderModel, LongContext, WindowResetAt,
 // WindowMinutes). The portal prices each bucket at read time; LongContext
@@ -229,6 +244,14 @@ type Row struct {
 	VendorCost       *float64 `json:"vendor_cost,omitempty"`
 	VendorCostUnit   string   `json:"vendor_cost_unit,omitempty"`
 	VendorCostMethod string   `json:"vendor_cost_method,omitempty"`
+	// VendorCostFactor and VendorCostEvidenceUSD are the evidence of a
+	// subscription row's cost (Activity tooltip), transient like the four
+	// above: the factor the row was priced with (window points, or credits,
+	// per USD; learned, fallback_learned and manual) and the API-equivalent
+	// spend that factor was learned from (learned and fallback_learned only).
+	// nil for every other row.
+	VendorCostFactor      *float64 `json:"vendor_cost_factor,omitempty"`
+	VendorCostEvidenceUSD *float64 `json:"vendor_cost_evidence_usd,omitempty"`
 }
 
 // RowEnergyPart is one host's energy part of a cluster request as the
