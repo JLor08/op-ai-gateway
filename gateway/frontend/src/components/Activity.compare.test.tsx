@@ -4,6 +4,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Activity } from './Activity';
+import { DEFAULT_COLUMN_ORDER } from './activityColumns';
 import { ToastProvider } from './shared/ToastProvider';
 import { PreferencesProvider } from './shared/preferences';
 import { messages, type Locale } from '../i18n';
@@ -283,6 +284,56 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(await screen.findByText('$ 0.7500')).toBeInTheDocument();
       expect(screen.getAllByRole('columnheader', { name: header })).toHaveLength(2);
       expect(lastQuery(api.activity).compare_model).toBe('gpt-4o');
+    });
+
+    it('puts the column right after the cost column for a saved order that predates it', async () => {
+      const saved = DEFAULT_COLUMN_ORDER.filter((id) => id !== 'compare_cost');
+      renderActivity({
+        activity: vi.fn(async () => makePage([makeRow({ compare_cost_usd: 0.5 })])),
+        prefs: {
+          'activity.compareModel': 'gpt-4o',
+          'table.activity.order': saved,
+          'table.activity.hidden': [],
+        },
+      });
+      const header = t.activityColCompareCostModel('gpt-4o');
+      await screen.findByRole('columnheader', { name: header });
+      const texts = screen.getAllByRole('columnheader').map((h) => h.textContent ?? '');
+      const cost = texts.findIndex((x) => x.startsWith(t.activityColCostEur));
+      expect(cost).toBeGreaterThan(-1);
+      expect(texts[cost + 1].startsWith(header)).toBe(true);
+    });
+
+    it('does the same in the group view for a saved group order', async () => {
+      renderActivity({
+        usageGroups: vi.fn(async () => ({
+          data: [makeGroup({ compare_cost_usd: 1 })],
+          group_by: 'server',
+        })),
+        prefs: {
+          'activity.compareModel': 'gpt-4o',
+          'activity.groupByChain': ['server'],
+          'activity.groups.order': [
+            'count',
+            'error_count',
+            'non_token_requests',
+            'total_tokens',
+            'input_tokens',
+            'cached_tokens',
+            'cache_write_tokens',
+            'output_tokens',
+            'energy_wh',
+            'cost_eur',
+            'span',
+          ],
+        },
+      });
+      const header = t.activityColCompareCostModel('gpt-4o');
+      await screen.findByRole('columnheader', { name: header });
+      const texts = screen.getAllByRole('columnheader').map((h) => h.textContent ?? '');
+      const cost = texts.findIndex((x) => x === t.activityColCostEur);
+      expect(cost).toBeGreaterThan(-1);
+      expect(texts[cost + 1]).toBe(header);
     });
 
     it('falls back to off when a stored model is not in the loaded list', async () => {

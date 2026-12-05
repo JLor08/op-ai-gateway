@@ -178,6 +178,19 @@ export function monthLabel(yearMonth: string, withYear = true): string {
   });
 }
 
+// A zero amount in the cost unit (USD without a factor), same 4-decimal convention.
+function formatZero(unit: CurrencyUnit, factor: number): string {
+  const v = (0).toFixed(4);
+  if (factor <= 0) return `$ ${v}`;
+  if (unit === 'eur') return `€ ${v}`;
+  if (unit === 'usd') return `$ ${v}`;
+  return unit === 'eur_cent' ? `${v} ct` : `${v} US-ct`;
+}
+
+function formatNonZero(usd: number, unit: CurrencyUnit, factor: number): string {
+  return factor > 0 ? formatCost(usd / factor, unit, factor) : formatUsd(usd);
+}
+
 // A compare cost (USD at the compare model's API price) in the chosen unit: the
 // USD figure is converted by the EUR factor when there is one, else shown as
 // USD. "≈ " marks a simulated cache split; "—" when the row or group has none.
@@ -188,7 +201,9 @@ export function formatCompareCost(
   factor: number,
 ): string {
   if (usd == null) return '—';
-  const text = factor > 0 ? formatCost(usd / factor, unit, factor) : formatUsd(usd);
+  // formatCost/formatUsd show a falsy amount as "—", which here would read as
+  // "no value": a real zero is a zero amount in the unit.
+  const text = usd === 0 ? formatZero(unit, factor) : formatNonZero(usd, unit, factor);
   return markEstimate(text, estimated);
 }
 

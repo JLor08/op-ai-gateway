@@ -22,16 +22,30 @@ describe('reconcileOrder', () => {
     expect(reconcileOrder(['c', 'a', 'b', 'd'], def)).toEqual(['c', 'a', 'b', 'd']);
   });
 
-  it('appends known ids missing from the persisted order (new columns) in default order', () => {
-    expect(reconcileOrder(['c', 'a'], def)).toEqual(['c', 'a', 'b', 'd']);
+  it('appends known ids missing after the last persisted id (new columns) in default order', () => {
+    expect(reconcileOrder(['a', 'b'], def)).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('inserts a new id right after its preceding default entry', () => {
+    // b follows a, d follows c: each lands next to its neighbour, not at the end.
+    expect(reconcileOrder(['c', 'a'], def)).toEqual(['c', 'd', 'a', 'b']);
+    expect(reconcileOrder(['a', 'c', 'd'], def)).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('puts a new first id at the front', () => {
+    expect(reconcileOrder(['c', 'b', 'd'], def)).toEqual(['a', 'c', 'b', 'd']);
+  });
+
+  it('follows a chain of new ids behind the same anchor', () => {
+    expect(reconcileOrder(['d', 'a'], def)).toEqual(['d', 'a', 'b', 'c']);
   });
 
   it('drops unknown ids and de-duplicates', () => {
-    expect(reconcileOrder(['c', 'zzz', 'a', 'a', 'c'], def)).toEqual(['c', 'a', 'b', 'd']);
+    expect(reconcileOrder(['c', 'zzz', 'a', 'a', 'c'], def)).toEqual(['c', 'd', 'a', 'b']);
   });
 
   it('ignores non-string entries', () => {
-    expect(reconcileOrder(['b', 5, null, 'a'], def)).toEqual(['b', 'a', 'c', 'd']);
+    expect(reconcileOrder(['b', 5, null, 'a'], def)).toEqual(['b', 'c', 'd', 'a']);
   });
 });
 

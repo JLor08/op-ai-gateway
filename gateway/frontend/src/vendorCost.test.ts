@@ -180,6 +180,14 @@ describe('formatCompareCost', () => {
     expect(formatCompareCost(0.5, false, 'usd', 2)).toBe('$ 0.5000');
     expect(formatCompareCost(0.5, false, 'eur', 0)).toBe('$ 0.5000');
   });
+  it('shows a real zero as a zero amount, not as no value', () => {
+    expect(formatCompareCost(0, false, 'eur_cent', 2)).toBe('0.0000 ct');
+    expect(formatCompareCost(0, false, 'eur', 2)).toBe('€ 0.0000');
+    expect(formatCompareCost(0, false, 'usd', 2)).toBe('$ 0.0000');
+    expect(formatCompareCost(0, false, 'usd_cent', 2)).toBe('0.0000 US-ct');
+    expect(formatCompareCost(0, false, 'eur', 0)).toBe('$ 0.0000');
+    expect(formatCompareCost(0, true, 'eur_cent', 2)).toBe('≈ 0.0000 ct');
+  });
   it('marks an estimate and shows an em dash for no value', () => {
     expect(formatCompareCost(0.5, true, 'eur', 0)).toBe('≈ $ 0.5000');
     expect(formatCompareCost(undefined, true, 'eur', 2)).toBe('—');
