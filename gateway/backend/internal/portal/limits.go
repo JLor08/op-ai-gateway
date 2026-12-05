@@ -38,6 +38,14 @@ type LimitConfigDTO struct {
 	TokenQuotaPeriod   string  `json:"token_quota_period"`
 	CostBudget         float64 `json:"cost_budget"`
 	CostBudgetPeriod   string  `json:"cost_budget_period"`
+	// The admin vendor-cost budget: the principal's cost on vendor accounts per
+	// UTC period, with a tolerance band above it (see validateVendorCostBudget).
+	// Amount 0 = off. A nil tolerance reads as the default on write; it is nil
+	// on read while no budget is set.
+	VendorCostBudget         float64  `json:"vendor_cost_budget"`
+	VendorCostBudgetCurrency string   `json:"vendor_cost_budget_currency"`
+	VendorCostBudgetPeriod   string   `json:"vendor_cost_budget_period"`
+	VendorCostTolerancePct   *float64 `json:"vendor_cost_tolerance_pct"`
 }
 
 // LimitUsageDTO is a principal's CURRENT calendar-period usage against each
@@ -50,12 +58,14 @@ type LimitUsageDTO struct {
 	RequestsThisPeriod int64   `json:"requests_this_period"`
 	TokensThisPeriod   int64   `json:"tokens_this_period"`
 	CostThisPeriod     float64 `json:"cost_this_period"`
+	// VendorCost is the vendor budget's reading; nil when no budget is set.
+	VendorCost *VendorLimitReadingDTO `json:"vendor_cost,omitempty"`
 }
 
 // limitConfigDTO maps a routing.LimitConfig onto its wire shape (the read
 // direction — see validateLimitConfig for the write/validate direction).
 func limitConfigDTO(cfg routing.LimitConfig) LimitConfigDTO {
-	return LimitConfigDTO{
+	dto := LimitConfigDTO{
 		RateRequests:       cfg.RateRequests,
 		RateWindowSeconds:  cfg.RateWindowSeconds,
 		RequestQuota:       cfg.RequestQuota,
@@ -65,6 +75,14 @@ func limitConfigDTO(cfg routing.LimitConfig) LimitConfigDTO {
 		CostBudget:         cfg.CostBudget,
 		CostBudgetPeriod:   cfg.CostBudgetPeriod,
 	}
+	if cfg.VendorCostBudget > 0 {
+		tol := cfg.VendorCostTolerancePct
+		dto.VendorCostBudget = cfg.VendorCostBudget
+		dto.VendorCostBudgetCurrency = cfg.VendorCostBudgetCurrency
+		dto.VendorCostBudgetPeriod = cfg.VendorCostBudgetPeriod
+		dto.VendorCostTolerancePct = &tol
+	}
+	return dto
 }
 
 // validateLimitConfig validates dto against design spec §7.3's rules and
@@ -101,7 +119,7 @@ func validateLimitConfig(dto LimitConfigDTO) (routing.LimitConfig, error) {
 	if !routing.ValidLimitPeriod(dto.CostBudgetPeriod) || (dto.CostBudget > 0) != (dto.CostBudgetPeriod != "") {
 		return routing.LimitConfig{}, ErrLimitValidation
 	}
-	return routing.LimitConfig{
+	cfg := routing.LimitConfig{
 		RateRequests:       dto.RateRequests,
 		RateWindowSeconds:  dto.RateWindowSeconds,
 		RequestQuota:       dto.RequestQuota,
@@ -110,7 +128,13 @@ func validateLimitConfig(dto LimitConfigDTO) (routing.LimitConfig, error) {
 		TokenQuotaPeriod:   dto.TokenQuotaPeriod,
 		CostBudget:         dto.CostBudget,
 		CostBudgetPeriod:   dto.CostBudgetPeriod,
-	}, nil
+	}
+	amount, currency, period, tol, err := validateVendorCostBudget(dto)
+	if err != nil {
+		return routing.LimitConfig{}, err
+	}
+	cfg.VendorCostBudget, cfg.VendorCostBudgetCurrency, cfg.VendorCostBudgetPeriod, cfg.VendorCostTolerancePct = amount, currency, period, tol
+	return cfg, nil
 }
 
 // principalLimits reads a principal's stored rate/quota/budget config,

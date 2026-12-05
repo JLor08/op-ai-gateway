@@ -1841,6 +1841,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/servers", s.handlePortalServers)
 	s.mux.HandleFunc("/api/portal/servers/", s.handlePortalServerItem)
 	s.mux.HandleFunc("/api/portal/vendor-accounts", s.handlePortalVendorAccounts)
+	s.mux.HandleFunc("/api/portal/me/vendor-limits", s.handlePortalMyVendorLimits)
 	s.mux.HandleFunc("/api/portal/vendor-accounts/enabled", s.handlePortalVendorAccountsEnabled)
 	s.mux.HandleFunc("/api/portal/vendor-accounts/", s.handlePortalVendorAccountItem)
 	s.mux.HandleFunc(pathPortalVendorGroups, s.handlePortalVendorGroups)

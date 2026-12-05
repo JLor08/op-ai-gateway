@@ -698,6 +698,13 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		// account it already resolved. It authorizes no call on an account, writes
 		// nothing and opens no credential.
 		"VendorLimitsFor": "limit-reader",
+		// The owner's cost limits of an account (service_vendor_cost_limits.go): read
+		// gate, then the operate gate for both verbs, exactly like the price.
+		"VendorAccountLimits":    "operate",
+		"SetVendorAccountLimits": "operate",
+		// The principal's own limits across the accounts it can route to: no account
+		// is named, reach comes from the grant enumerator and nothing is written.
+		"MyVendorLimits": "limit-reader",
 		// Credential gate (authorizeVendorAccountCredential), via connectableVendorAccount.
 		"ConnectVendorAccountImport":      "credential",
 		"BeginVendorAccountConnect":       "credential",

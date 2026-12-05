@@ -300,6 +300,9 @@ type API interface {
 	VendorAccountsEnabled(context.Context) bool
 	VendorAccountsForRouting(context.Context, auth.Token) ([]routing.VendorAccount, error)
 	VendorLimitsFor(context.Context, auth.Token, string) ([]VendorLimitReading, error)
+	MyVendorLimits(context.Context, auth.Token) ([]VendorLimitReadingDTO, error)
+	VendorAccountLimits(context.Context, auth.Token, string) (VendorAccountLimitsDTO, error)
+	SetVendorAccountLimits(context.Context, auth.Token, string, VendorAccountLimitsInput) (VendorAccountLimitsDTO, error)
 	VendorSubscriptionSharingEnabled(context.Context) bool
 	VendorSubscriptionsEnabled(context.Context) bool
 	VisibleUserIDs(context.Context, auth.Token) (map[string]bool, error)

@@ -1529,6 +1529,18 @@ func (_d *APIWithTracing) MyProjects(ctx context.Context, t1 auth.Token) (pa1 []
 	return _d.API.MyProjects(ctx, t1)
 }
 
+func (_d *APIWithTracing) MyVendorLimits(ctx context.Context, t1 auth.Token) (va1 []VendorLimitReadingDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MyVendorLimits")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MyVendorLimits(ctx, t1)
+}
+
 func (_d *APIWithTracing) NetbirdAgentDownloadOnly(ctx context.Context) (b1 bool) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.NetbirdAgentDownloadOnly")
 	defer span.End()
@@ -2678,6 +2690,18 @@ func (_d *APIWithTracing) SetVendorAccountGroupMembers(ctx context.Context, t1 a
 	return _d.API.SetVendorAccountGroupMembers(ctx, t1, s1, sa1)
 }
 
+func (_d *APIWithTracing) SetVendorAccountLimits(ctx context.Context, t1 auth.Token, s1 string, v1 VendorAccountLimitsInput) (v2 VendorAccountLimitsDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetVendorAccountLimits")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetVendorAccountLimits(ctx, t1, s1, v1)
+}
+
 func (_d *APIWithTracing) SetVendorAccountPrice(ctx context.Context, t1 auth.Token, s1 string, v1 VendorAccountPriceInput) (v2 VendorAccountPriceDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetVendorAccountPrice")
 	defer span.End()
@@ -3046,6 +3070,18 @@ func (_d *APIWithTracing) VendorAccountCosts(ctx context.Context, t1 auth.Token,
 		}
 	}()
 	return _d.API.VendorAccountCosts(ctx, t1, s1, v1)
+}
+
+func (_d *APIWithTracing) VendorAccountLimits(ctx context.Context, t1 auth.Token, s1 string) (v1 VendorAccountLimitsDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VendorAccountLimits")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.VendorAccountLimits(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) VendorAccountPrice(ctx context.Context, t1 auth.Token, s1 string) (v1 VendorAccountPriceDTO, err error) {
