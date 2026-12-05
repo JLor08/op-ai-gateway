@@ -96,9 +96,7 @@ func (s *Service) UsageGroups(principal auth.Token, q usage.Query, groupBy strin
 	}
 	var compareSums map[string]compareSum
 	if q.CompareModel != "" {
-		if compareSums, err = s.compareGroupSums(ctx, q, comparePrice, groupBy); err != nil {
-			return nil, err
-		}
+		compareSums = s.compareGroupSums(ctx, q, comparePrice, groupBy)
 	}
 	// Filtered by a server, the server's share of other servers' cluster
 	// requests counts too, as energy only.

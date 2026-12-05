@@ -2608,9 +2608,7 @@ func (s *Service) Usage(principal auth.Token, q usage.Query) (usage.Page, error)
 		return page, fmt.Errorf("usage: %w", err)
 	}
 	if q.CompareModel != "" {
-		if err := s.attachCompareCost(context.Background(), q, comparePrice, page.Data); err != nil {
-			return usage.Page{}, err
-		}
+		s.attachCompareCost(context.Background(), q, comparePrice, page.Data)
 	}
 	s.attachUsageCost(context.Background(), principal, page.Data)
 	s.attachVendorCost(context.Background(), principal, page.Data)

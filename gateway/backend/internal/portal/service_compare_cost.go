@@ -6,7 +6,7 @@ package portal
 import (
 	"context"
 	"errors"
-	"fmt"
+	"log"
 	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/usage"
 )
@@ -92,18 +92,27 @@ func (cs compareSum) cost() *float64 {
 // attachCompareCost prices the rows of one page with p. q is the scoped query
 // the page was read with; the compare read is restricted to the page's ids (an
 // empty page reads nothing), while the store still sees each row's whole chain.
-func (s *Service) attachCompareCost(ctx context.Context, q usage.Query, p pricing.Price, rows []usage.Row) error {
+// It is best-effort like the vendor sums: a failed read is logged and leaves
+// every compare value nil.
+//
+// The page's owner filter is dropped: the list matches it against the user id
+// or, in the all-users scope, the display name, the compare read only against
+// the user id, so keeping it would blank rows an owner-name filter selected.
+// The ids already pin the rows, and every scope field stays.
+func (s *Service) attachCompareCost(ctx context.Context, q usage.Query, p pricing.Price, rows []usage.Row) {
 	if len(rows) == 0 {
-		return nil
+		return
 	}
 	ids := make([]string, len(rows))
 	for i := range rows {
 		ids[i] = rows[i].ID
 	}
 	q.IDs = ids
+	q.Owner = ""
 	buckets, err := s.usage.CompareTokenSums(ctx, q, usage.CompareGroupByEvent)
 	if err != nil {
-		return fmt.Errorf("usage compare: %w", err)
+		log.Printf("portal: compare token sums failed: %v", err)
+		return
 	}
 	sums := priceCompareBuckets(p, buckets)
 	for i := range rows {
@@ -116,14 +125,17 @@ func (s *Service) attachCompareCost(ctx context.Context, q usage.Query, p pricin
 			rows[i].CompareCostEstimated = sum.estimated
 		}
 	}
-	return nil
 }
 
-// compareGroupSums prices the groups of q (grouped by groupBy) with p.
-func (s *Service) compareGroupSums(ctx context.Context, q usage.Query, p pricing.Price, groupBy string) (map[string]compareSum, error) {
+// compareGroupSums prices the groups of q (grouped by groupBy) with p. Like the
+// vendor sums it is best-effort: a failed read is logged and yields no sums.
+// The groups' own aggregate matches the owner filter against the user id only,
+// as the compare read does, so q is passed as it is.
+func (s *Service) compareGroupSums(ctx context.Context, q usage.Query, p pricing.Price, groupBy string) map[string]compareSum {
 	buckets, err := s.usage.CompareTokenSums(ctx, q, groupBy)
 	if err != nil {
-		return nil, fmt.Errorf("usage compare: %w", err)
+		log.Printf("portal: compare token sums failed: %v", err)
+		return nil
 	}
-	return priceCompareBuckets(p, buckets), nil
+	return priceCompareBuckets(p, buckets)
 }
