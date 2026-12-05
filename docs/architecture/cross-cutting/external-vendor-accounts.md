@@ -2409,8 +2409,10 @@ refusal there ends the failover with the vendor's own answer.
   spend, status, reset and the conversion hint. An account's management view has a
   **Limits** panel for the per-user and total caps; it shows the total's reading and, per
   user or service, the spend against the per-user cap, read once grouped by user and once by
-  service over that cap's period. The owner is not listed, labels follow the cost report (no
-  e-mail address), and a failed read leaves the list empty.
+  service over that cap's period. Every non-owner principal with vendor requests on the
+  account in that period has a row, also one whose requests are all unpriced (spend 0). The
+  owner is not listed, labels follow the cost report (no e-mail address), and a failed read
+  leaves the list empty.
 - **Self view.** `GET /api/portal/me/vendor-limits` returns the readings that apply to the
   caller: the budget, and per account it can route to its `per_user` (unless it owns the
   account) and `total`. A `total` carries `spend` and `amount` only for a caller who may

@@ -13241,7 +13241,7 @@ relayed vendor figures still win whole. Below 75 %, for a principal without a qu
 after the moment of writing, nothing changes: the cached windows are attached and the gateway writes nothing. Why: a local-model request
 does not consume the subscription, and with cached windows living up to 7 days a capped user's first notice was the block.
 
-**Amended by [ADR-127](#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback) (a vendor cost warning takes over fresh windows).** "The subscription wins, whole" no longer holds for one case. A vendor cost limit reading (kind `vendor_cost`) in its tolerance band, or a total that the caller may see only as a status and that is at or past its limit, replaces fresh upstream `x-codex-*` figures on that reply: the whole Codex family is removed and the gateway's window is written at 100 % (`codexTakesOverFreshWindows`). Why: in the band the request passes with a warning and the next one may be refused, and the limit is a limit of the very account that answered, so its warning must not hide behind that account's own windows. Below its limit a vendor reading leaves fresh upstream windows alone, and every energy reading (quota or budget, at any utilization) keeps this ADR's rule.
+**Amended by [ADR-127](#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback) (a vendor cost warning takes over fresh windows).** "The subscription wins, whole" no longer holds for one case. A vendor cost limit reading (kind `vendor_cost`) in its tolerance band, or a total that the caller may see only as a status and that is at or past its limit, replaces fresh upstream `x-codex-*` figures on that reply: the whole Codex family is removed and the gateway's window is written at 100 % (`codexTakesOverFreshWindows`). Why: in the band the request passes with a warning and the next one may be refused, and the limit applies to this request on this account (the budget across all of the principal's vendor accounts, the per-user and total caps on this one), so its warning must not hide behind the answering account's own windows. Below its limit a vendor reading leaves fresh upstream windows alone, and every energy reading (quota or budget, at any utilization) keeps this ADR's rule.
 
 **Consequences and limits.**
 
@@ -14907,9 +14907,10 @@ value would refuse on a figure that may itself be off.
   gets the `apierror` envelope.
 - **The client display carries the readings.** The served account's readings join the
   request's standing as kind `vendor_cost` after the check. In the band Claude Code gets the
-  true utilization (above 100 %) with `allowed_warning`, and Codex gets the primary window at
+  true utilization (100 % or more) with `allowed_warning`, and Codex gets the primary window at
   100 %. A total that the caller may not see in figures goes out as a status only.
-- **This amends ADR-109.** On a `/v1/responses` success a `vendor_cost` reading in its band,
+- **This amends ADR-125 and ADR-126** (vendor cost, the subscription share included, now feeds limits of its own, while
+  `cost_eur` and `CostBudget` stay energy) **and ADR-109.** On a `/v1/responses` success a `vendor_cost` reading in its band,
   or a hidden total at or past its limit, takes over fresh upstream `x-codex-*` figures on
   that reply. Below its limit fresh upstream windows still win, and energy readings keep
   ADR-109's rule.

@@ -185,7 +185,7 @@ paths:
         the vendor account that serves the request (ADR-127) is refused with
         the same 429 billing_error body, code `limit.vendor_cost_exceeded`
         and a sentence per limit kind; inside its tolerance band the overage
-        window carries the true utilization (above 1) with allowed_warning.
+        window carries the true utilization (1 or more) with allowed_warning.
       security: [{ bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -4027,7 +4027,10 @@ paths:
       tags: [portal]
       summary: Set per-user limits (admin)
       description: >
-        The whole limit configuration is written, so a body without the four
+        The body is the bare limit configuration (the object the GET answer
+        carries as limits), not wrapped in {limits}; the answer is
+        {limits, usage}. The whole limit configuration is written, so a body
+        without the four
         vendor cost budget fields clears that budget. A rejected limit is a 400
         limit.validation_failed, or 400 vendor_limit.invalid for the vendor
         budget (any of its fields set needs an amount above 0 and a currency of
@@ -4603,8 +4606,8 @@ paths:
         The per-user cap (each other user or service, on this account; the
         owner is exempt) and the total cap (every principal, the owner
         included), the total's reading, and one row per non-owner user or
-        service with spend on the account in the per-user cap's current UTC
-        period (largest first; empty without a per-user cap). The gate of the
+        service with vendor requests on the account in the per-user cap's
+        current UTC period (spend 0 when none of them has a price) (largest first; empty without a per-user cap). The gate of the
         price: the owner, or a CM of a shared or full account, also on a
         subscription account (403 vendor_account.forbidden for a member who
         can only use the account, 404 for a stranger); 409
@@ -6986,14 +6989,15 @@ components:
     VendorCostLimit:
       type: object
       description: >
-        One vendor cost limit (ADR-127). On write period defaults to month and
-        a null or absent tolerance_pct to 10; on read both are always set.
-      required: [amount, currency, period, tolerance_pct]
+        One vendor cost limit (ADR-127). period and tolerance_pct are optional
+        on write (period absent or empty = month; tolerance_pct absent or null
+        = 10); on read both are always set.
+      required: [amount, currency]
       properties:
         amount: { type: number, description: 'Above 0, finite.' }
         currency: { type: string, enum: [EUR, USD] }
-        period: { type: string, enum: [day, week, month] }
-        tolerance_pct: { type: [number, 'null'], description: '0 to 100; the warning band above amount, in percent.' }
+        period: { type: string, enum: [day, week, month], description: 'Default month.' }
+        tolerance_pct: { type: [number, 'null'], description: '0 to 100, the warning band above amount in percent; null or absent = the default 10.' }
     VendorAccountLimitsInput:
       type: object
       description: A limit object sets that scope; null or an absent field deletes it.
