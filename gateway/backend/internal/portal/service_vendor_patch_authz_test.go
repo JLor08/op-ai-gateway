@@ -708,6 +708,10 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		// it reads a credential to ask the vendor but takes no principal and writes
 		// only the usage snapshot.
 		"RequestVendorUsagePull": "system",
+		// The traffic-coupled usage pull: system-initiated after a served request,
+		// gated by the account's own switch and a 10 minute interval; no principal,
+		// it writes only the usage snapshot and a credit reading.
+		"AutoRefreshVendorAccountUsage": "system",
 		// Vendor account groups (service_vendor_groups.go, pinned by
 		// service_vendor_groups_test.go): personal, owner-only, never a credential
 		// write. They only link accounts the owner can already reach.

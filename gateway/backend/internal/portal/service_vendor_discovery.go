@@ -727,6 +727,9 @@ func (s *Service) storeVendorUsageSnapshot(ctx context.Context, snapshot routing
 		slog.Debug("vendor account usage write failed; the stored usage is kept", "account", snapshot.AccountID, "err", err)
 		return VendorUsageRefreshUnverifiable
 	}
+	// The single write choke point of every pull (Codex, Anthropic, api-key): the
+	// stored snapshot also yields one credit reading (a no-op without a spend control).
+	s.recordCreditReading(ctx, snapshot)
 	return VendorUsageRefreshOK
 }
 

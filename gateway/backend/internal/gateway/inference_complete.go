@@ -919,6 +919,11 @@ func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Re
 	// no-op for a non-vendor target, a nil header set, or a response carrying no
 	// recognized headers; any failure is swallowed (never faults this request).
 	s.scrapeVendorAccountUsage(target, upstreamHeaders)
+	// Traffic-coupled usage pull: a served vendor request may start one background
+	// pull of the account's usage (the portal decides: switch, interval, single-flight).
+	if target.VendorAccountID != "" && s.Portal != nil {
+		s.Portal.AutoRefreshVendorAccountUsage(target.VendorAccountID)
+	}
 	// Remember a subscription response's rate-limit windows for the caller so a later
 	// /v1/messages answer from another provider can carry them (Claude Code clears
 	// its usage display otherwise). Entitlement-gated; a no-op for other providers.

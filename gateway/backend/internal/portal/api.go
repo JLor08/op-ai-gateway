@@ -42,6 +42,7 @@ type API interface {
 	AnthropicPromptCachingEnabled(context.Context) bool
 	ApplicationClusterCandidates(context.Context, auth.Token, string, string, string) (ClusterCandidateList, error)
 	AuthorizeBenchmarkScope(context.Context, auth.Token, string, string) (routing.AIServer, []BenchmarkTargetView, error)
+	AutoRefreshVendorAccountUsage(string)
 	AuthorizeRunAsToken(context.Context, auth.Token, string) (auth.Token, error)
 	AuthorizeRuntimeAction(context.Context, auth.Token, string) (RuntimeActionScope, error)
 	AuthorizeClusterMemberUsageReset(context.Context, auth.Token, string, string, *int) (routing.ClusterMember, error)

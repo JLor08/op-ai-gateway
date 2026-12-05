@@ -989,6 +989,9 @@ type Service struct {
 	// vendor (in memory, zero value ready), so the on-view lazy usage refresh can
 	// skip a pull that is still fresh (see vendorUsagePullTracker).
 	vendorUsagePulls vendorUsagePullTracker
+	// vendorAutoPulls is the traffic-coupled usage pull's single-flight set and the
+	// credit-reading prune throttle (zero value ready).
+	vendorAutoPulls vendorAutoPullState
 	// vendorGroupPulls is the in-memory throttle of the group-triggered usage pull
 	// (RequestVendorUsagePull; zero value ready).
 	vendorGroupPulls vendorGroupPullState
