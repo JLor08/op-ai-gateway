@@ -163,12 +163,13 @@ func (vp *vendorPricer) evidenceVisible(acc routing.VendorAccount) bool {
 
 // vendorEvidenceVisible reports whether principal may see the evidence of a
 // learned factor on acc's rows: the API-equivalent spend it was learned from
-// is the whole account's, every user's requests included. A system admin may;
-// otherwise the vendor operate gate decides (the owner, or a co-manager at
-// share level shared or full). A mere user of a shared account may not, and
-// a store error reads as no.
+// is the whole account's, every user's requests included. An admin (admin or
+// system_admin, who may see every user's costs) may; otherwise the vendor
+// operate gate decides (the owner, or a co-manager at share level shared or
+// full). A mere user of a shared account may not, and a store error reads as
+// no.
 func (s *Service) vendorEvidenceVisible(ctx context.Context, principal auth.Token, acc routing.VendorAccount) bool {
-	if isSystem(principal) {
+	if isAdmin(principal) {
 		return true
 	}
 	return s.authorizeVendorAccountOperate(ctx, principal, acc) == nil

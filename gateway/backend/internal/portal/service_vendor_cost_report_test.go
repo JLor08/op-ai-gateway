@@ -480,7 +480,7 @@ func TestAttachVendorCostEvidence(t *testing.T) {
 
 // TestAttachVendorCostEvidenceOnlyForOperators: the learned-from spend is the
 // account's whole spend, so a row carries it only for a viewer who may
-// operate the account (its owner) or a system admin; another user of the
+// operate the account (its owner) or an admin; another user of the
 // account keeps the method and the factor without it.
 func TestAttachVendorCostEvidenceOnlyForOperators(t *testing.T) {
 	other := subRow("other", at(2, 10, 30), 1, -1, &resW1, weekMinutes)
@@ -504,20 +504,30 @@ func TestAttachVendorCostEvidenceOnlyForOperators(t *testing.T) {
 		t.Errorf("non-operator row carries the account's spend %v", *r.VendorCostEvidenceUSD)
 	}
 
-	page, err = svc.Usage(systemToken(), usage.Query{Limit: 100, ScopeAll: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range page.Data {
-		if r.ID == "other" && (r.VendorCostEvidenceUSD == nil || !near(*r.VendorCostEvidenceUSD, 6)) {
-			t.Errorf("system admin row = %+v, want evidence $6", r)
+	for name, admin := range map[string]auth.Token{"plain admin": token("usr_admin", "admin"), "system admin": systemToken()} {
+		page, err = svc.Usage(admin, usage.Query{Limit: 100, ScopeAll: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := false
+		for _, r := range page.Data {
+			if r.ID != "other" {
+				continue
+			}
+			seen = true
+			if r.VendorCostEvidenceUSD == nil || !near(*r.VendorCostEvidenceUSD, 6) {
+				t.Errorf("%s: row = %+v, want evidence $6", name, r)
+			}
+		}
+		if !seen {
+			t.Errorf("%s: u2's row not in the fleet-wide page", name)
 		}
 	}
 }
 
 // TestVendorEvidenceGateFollowsOperateRights: on a shared account the owner
 // and a co-manager may see the evidence, a member who only uses the account
-// may not, nor a stranger; a system admin always may.
+// may not, nor a stranger; an admin always may, operator or not.
 func TestVendorEvidenceGateFollowsOperateRights(t *testing.T) {
 	e := newCostEnv(t)
 	for name, c := range map[string]struct {
@@ -528,6 +538,7 @@ func TestVendorEvidenceGateFollowsOperateRights(t *testing.T) {
 		"co-manager":   {token("usr_cm", "admin"), true},
 		"member":       {e.member, false},
 		"stranger":     {token("usr_stranger"), false},
+		"plain admin":  {token("usr_admin", "admin"), true},
 		"system admin": {systemToken(), true},
 	} {
 		if got := e.svc.vendorEvidenceVisible(e.ctx, c.principal, e.acc); got != c.want {

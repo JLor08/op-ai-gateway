@@ -251,7 +251,7 @@ type Row struct {
 	// above: the factor the row was priced with (window points, or credits,
 	// per USD; learned, fallback_learned and manual) and the API-equivalent
 	// spend that factor was learned from (learned and fallback_learned only,
-	// and only for a viewer who may operate the account or a system admin).
+	// and only for a viewer who may operate the account or an admin).
 	// nil for every other row.
 	VendorCostFactor      *float64 `json:"vendor_cost_factor,omitempty"`
 	VendorCostEvidenceUSD *float64 `json:"vendor_cost_evidence_usd,omitempty"`

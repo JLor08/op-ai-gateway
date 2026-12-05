@@ -2131,7 +2131,8 @@ empty `billing_unit`) are priced, at the effective provider model.
   for a learned factor, `vendor_cost_evidence_usd` (the API-equivalent spend that factor
   was learned from), for the tooltip. That spend is the whole account's, so it is set only
   when the viewer may operate the account (the owner, or a co-manager at `shared` or `full`)
-  or is a system admin; a user who only uses a shared account keeps the method and the
+  or is an admin (admin or system admin, who may see every user's costs); a user who only
+  uses a shared account keeps the method and the
   factor without it (`vendorEvidenceVisible`).
 - A model without a price carries no figure and counts toward `vendor_unpriced_requests`.
 - `GET /api/portal/usage/stats` totals `total_api_equiv_usd`, `total_vendor_cost_eur`,
