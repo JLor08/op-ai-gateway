@@ -243,6 +243,12 @@ type Store interface {
 	// cluster requests in an aggregate filtered by that server, passing the
 	// filtered query itself. No hosts reads nothing.
 	MemberPartEnergy(ctx context.Context, q Query, hosts []string, groupBy string) ([]GroupBucket, error)
+	// VendorTokenSums sums the token-metered vendor rows (account_id set,
+	// billing_unit empty) of the filtered set per (groupBy value, account,
+	// effective provider model, long-context flag). groupBy "" leaves Key empty;
+	// otherwise it is a usageGroupColumn dimension and an unknown one is an
+	// error. The portal prices the buckets at read time.
+	VendorTokenSums(ctx context.Context, q Query, groupBy string) ([]VendorTokenBucket, error)
 }
 
 type Recorder struct {
@@ -693,6 +699,55 @@ func (r *Recorder) UsageGroups(_ context.Context, q Query, groupBy string) ([]Gr
 	return append(out, r.memberPartBucketsLocked(q, groupBy, nil)...), nil
 }
 
+// VendorTokenSums mirrors the SQL store: token-metered vendor rows summed per
+// (group value, account, effective provider model, long-context flag).
+func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) ([]VendorTokenBucket, error) {
+	if groupBy != "" {
+		if _, ok := usageGroupKey(groupBy, Event{}); !ok {
+			return nil, fmt.Errorf("vendor token sums: invalid group_by %q", groupBy)
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	type bk struct {
+		key, account, model string
+		long                bool
+	}
+	acc := make(map[bk]*VendorTokenBucket)
+	var order []bk
+	for _, e := range r.events {
+		if e.AccountID == "" || e.BillingUnit != BillingUnitTokens || !matchUsage(q, e, nil) {
+			continue
+		}
+		key := ""
+		if groupBy != "" {
+			key, _ = usageGroupKey(groupBy, e)
+		}
+		model := e.ProviderModel
+		if model == "" {
+			model = e.Model
+		}
+		long := e.InputTokens+e.CachedTokens+e.CacheWriteTokens > LongContextPromptTokens
+		id := bk{key, e.AccountID, model, long}
+		b := acc[id]
+		if b == nil {
+			b = &VendorTokenBucket{Key: key, AccountID: e.AccountID, ProviderModel: model, LongContext: long}
+			acc[id] = b
+			order = append(order, id)
+		}
+		b.Requests++
+		b.InputTokens += int64(e.InputTokens)
+		b.OutputTokens += int64(e.OutputTokens)
+		b.CachedTokens += int64(e.CachedTokens)
+		b.CacheWriteTokens += int64(e.CacheWriteTokens)
+	}
+	out := make([]VendorTokenBucket, 0, len(order))
+	for _, id := range order {
+		out = append(out, *acc[id])
+	}
+	return out, nil
+}
+
 // MemberPartEnergy sums the parts drawn on hosts for events served by any
 // other host, mirroring the SQL stores.
 func (r *Recorder) MemberPartEnergy(_ context.Context, q Query, hosts []string, groupBy string) ([]GroupBucket, error) {
@@ -818,6 +873,9 @@ func matchUsage(q Query, e Event, resolveName func(string) string) bool {
 		return false
 	}
 	if q.HasTokenFilter && e.TokenID != q.TokenID {
+		return false
+	}
+	if q.AccountID != "" && e.AccountID != q.AccountID {
 		return false
 	}
 	if q.HasServiceFilter && e.ServiceID != q.ServiceID {

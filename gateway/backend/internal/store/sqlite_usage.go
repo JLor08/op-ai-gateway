@@ -499,6 +499,10 @@ func usageWhere(dl dialect, q usage.Query, ownerNameExpr string) (string, []any)
 		conds = append(conds, "e.token_id = ?")
 		args = append(args, q.TokenID)
 	}
+	if q.AccountID != "" {
+		conds = append(conds, "e.account_id = ?")
+		args = append(args, q.AccountID)
+	}
 	if q.HasServiceFilter {
 		conds = append(conds, "e.service_id = ?")
 		args = append(args, q.ServiceID)
@@ -1188,6 +1192,58 @@ func (s *SQLiteStore) UsageGroups(ctx context.Context, q usage.Query, groupBy st
 		return nil, err
 	}
 	return append(out, members...), nil
+}
+
+// VendorTokenSums sums the token-metered vendor rows (account_id set,
+// billing_unit empty) of the set usageWhere(q) selects, per (groupBy value,
+// account, effective provider model, long-context flag). The flag is decided
+// per row in SQL so a bucket never moves a request across the tier boundary.
+// groupBy "" leaves Key empty. Phase 2 adds the window column to the GROUP BY.
+func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupBy string) ([]usage.VendorTokenBucket, error) {
+	keyExpr := "''"
+	groupKey := ""
+	if groupBy != "" {
+		col, ok := usageGroupColumn(groupBy)
+		if !ok {
+			return nil, fmt.Errorf("vendor token sums: invalid group_by %q", groupBy)
+		}
+		keyExpr = "e." + col
+		groupKey = keyExpr + ", "
+	}
+	where, args := usageWhere(s.dl, q, "")
+	if where == "" {
+		where = " where "
+	} else {
+		where += " and "
+	}
+	where += "e.account_id <> '' and e.billing_unit = ''"
+	modelExpr := "case when e.provider_model <> '' then e.provider_model else e.model end"
+	longExpr := fmt.Sprintf("case when e.input_tokens + e.cached_tokens + e.cache_write_tokens > %d then 1 else 0 end", usage.LongContextPromptTokens)
+	rows, err := s.query(ctx,
+		"select "+keyExpr+", e.account_id, "+modelExpr+", "+longExpr+", count(*),"+
+			" sum(e.input_tokens), sum(e.output_tokens), sum(e.cached_tokens), sum(e.cache_write_tokens)"+
+			usageEventsFromClause+where+
+			" group by "+groupKey+"e.account_id, "+modelExpr+", "+longExpr,
+		args...)
+	if err != nil {
+		return nil, fmt.Errorf("vendor token sums: %w", err)
+	}
+	defer rows.Close()
+	out := make([]usage.VendorTokenBucket, 0)
+	for rows.Next() {
+		var b usage.VendorTokenBucket
+		var long, count int64
+		if err := rows.Scan(&b.Key, &b.AccountID, &b.ProviderModel, &long, &count,
+			&b.InputTokens, &b.OutputTokens, &b.CachedTokens, &b.CacheWriteTokens); err != nil {
+			return nil, fmt.Errorf("scan vendor token sums: %w", err)
+		}
+		b.LongContext, b.Requests = long != 0, int(count)
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("iterate vendor token sums: %w", err)
+	}
+	return out, nil
 }
 
 // MemberPartEnergy sums the energy parts drawn on one of hosts for the events

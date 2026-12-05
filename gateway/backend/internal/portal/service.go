@@ -2652,6 +2652,17 @@ func (s *Service) UsageStats(principal auth.Token, q usage.Query) (usage.Stats, 
 		stats.Totals.TotalEnergyWh += b.EnergyWh
 		stats.Totals.TotalCostEUR += b.EnergyWh / 1000 * s.resolveUsagePrice(ctx, b.Host, sysDefault)
 	}
+	// Vendor cost is best-effort like the energy cost: a failed read leaves the
+	// vendor totals at zero rather than failing the tiles.
+	if buckets, err := s.usage.VendorTokenSums(ctx, q, ""); err != nil {
+		log.Printf("portal: vendor token sums failed: %v", err)
+	} else {
+		sums := s.priceVendorBuckets(ctx, buckets)[""]
+		stats.Totals.TotalAPIEquivUSD = sums.APIEquivUSD
+		stats.Totals.TotalVendorCostEUR = sums.CostEUR
+		stats.Totals.TotalVendorCostUSD = sums.CostUSD
+		stats.Totals.VendorUnpricedRequests = sums.Unpriced
+	}
 	return stats, nil
 }
 

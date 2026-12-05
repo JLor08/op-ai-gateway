@@ -1355,6 +1355,10 @@ func (f *fakeUsage) UsageGroups(ctx context.Context, q usage.Query, groupBy stri
 	return f.recorder().UsageGroups(ctx, q, groupBy)
 }
 
+func (f *fakeUsage) VendorTokenSums(ctx context.Context, q usage.Query, groupBy string) ([]usage.VendorTokenBucket, error) {
+	return f.recorder().VendorTokenSums(ctx, q, groupBy)
+}
+
 // recorder replays the fake's events into a real usage.Recorder so Query/Stats
 // reuse the production filter/sort/paginate/histogram semantics.
 func (f *fakeUsage) recorder() *usage.Recorder {

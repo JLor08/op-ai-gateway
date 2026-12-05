@@ -6,6 +6,7 @@ package portal
 import (
 	"context"
 	"errors"
+	"log"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/usage"
 	"sort"
@@ -37,8 +38,13 @@ type UsageGroupDTO struct {
 	CacheWriteTokens int     `json:"cache_write_tokens"`
 	EnergyWh         float64 `json:"energy_wh"`
 	CostEUR          float64 `json:"cost_eur"`
-	FirstAt          string  `json:"first_at"`
-	LastAt           string  `json:"last_at"`
+	// The vendor fields mirror usage.StatTotals (same meaning, per group).
+	APIEquivUSD            float64 `json:"api_equiv_usd"`
+	VendorCostEUR          float64 `json:"vendor_cost_eur"`
+	VendorCostUSD          float64 `json:"vendor_cost_usd"`
+	VendorUnpricedRequests int     `json:"vendor_unpriced_requests"`
+	FirstAt                string  `json:"first_at"`
+	LastAt                 string  `json:"last_at"`
 }
 
 // ErrUsageGroupByInvalid is returned by UsageGroups for an unrecognized group_by
@@ -130,9 +136,17 @@ func (s *Service) UsageGroups(principal auth.Token, q usage.Query, groupBy strin
 			a.last = b.LastAt
 		}
 	}
+	var vendorSums map[string]vendorCostSums
+	if vb, err := s.usage.VendorTokenSums(ctx, q, groupBy); err != nil {
+		log.Printf("portal: vendor token sums failed: %v", err)
+	} else {
+		vendorSums = s.priceVendorBuckets(ctx, vb)
+	}
 	out := make([]UsageGroupDTO, 0, len(byKey))
 	for _, a := range byKey {
 		d := a.dto
+		vs := vendorSums[d.Key]
+		d.APIEquivUSD, d.VendorCostEUR, d.VendorCostUSD, d.VendorUnpricedRequests = vs.APIEquivUSD, vs.CostEUR, vs.CostUSD, vs.Unpriced
 		d.TotalTokens = d.InputTokens + d.OutputTokens + d.CachedTokens + d.CacheWriteTokens
 		d.KeyLabel = s.usageGroupLabel(ctx, groupBy, d.Key)
 		if !a.first.IsZero() {

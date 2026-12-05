@@ -28,7 +28,10 @@ type Query struct {
 	// concerns stay independent; a non-admin's FilterUserID is ignored.
 	FilterUserID string
 	Model        string // exact match on model
-	Server       string // free-text: case-insensitive substring over server_name (host fallback)
+	// AccountID is an exact filter on the vendor account that served the row
+	// (usage_events.account_id); "" = no filter.
+	AccountID string
+	Server    string // free-text: case-insensitive substring over server_name (host fallback)
 	// ServerExact pins a single server by its EXACT (case-insensitive) server_name,
 	// with NO host fallback and NO substring — used by the per-server Performance
 	// view so a server named "prod" does not also match "prod-eu". Applied in
@@ -168,6 +171,26 @@ type GroupBucket struct {
 	MemberParts bool
 }
 
+// LongContextPromptTokens is the prompt size (input + cache read + cache
+// write) above which a request is priced at the long-context tier. It mirrors
+// pricing.LongContext, which this package cannot import; a portal test pins
+// the two together.
+const LongContextPromptTokens = 200000
+
+// VendorTokenBucket is the token sum of the token-metered vendor rows that
+// share (Key, AccountID, ProviderModel, LongContext[, WindowResetAt]). The
+// portal prices each bucket at read time; LongContext carries the per-row tier
+// decision so summing rows never moves a request across the tier boundary.
+type VendorTokenBucket struct {
+	Key                                                       string // group value; "" when groupBy == ""
+	AccountID                                                 string
+	ProviderModel                                             string // the model the row was priced on: provider_model, else model
+	LongContext                                               bool   // input+cached+write > LongContextPromptTokens on each row
+	WindowResetAt                                             *time.Time
+	Requests                                                  int
+	InputTokens, OutputTokens, CachedTokens, CacheWriteTokens int64
+}
+
 // Row is a read DTO: the full Event plus the resolved owner name, which is
 // filled only for ScopeAll queries. Event stays untouched; UserName is read-only.
 type Row struct {
@@ -276,6 +299,15 @@ type StatTotals struct {
 	// implementations (SQL/memory) never populate it, since pricing needs
 	// the routing + system-settings stores this package does not depend on.
 	TotalCostEUR float64 `json:"total_cost_eur"`
+	// The vendor fields are set ONLY by the portal layer, like TotalCostEUR:
+	// TotalAPIEquivUSD is the token-metered vendor rows at the models' list
+	// prices; TotalVendorCostEUR/TotalVendorCostUSD the money attributed to
+	// api-key accounts (USD only the part that could not be converted to EUR);
+	// VendorUnpricedRequests the vendor requests whose model has no price.
+	TotalAPIEquivUSD       float64 `json:"total_api_equiv_usd"`
+	TotalVendorCostEUR     float64 `json:"total_vendor_cost_eur"`
+	TotalVendorCostUSD     float64 `json:"total_vendor_cost_usd"`
+	VendorUnpricedRequests int     `json:"vendor_unpriced_requests"`
 }
 
 // Stats is the aggregate response: tile totals plus two speed histograms.

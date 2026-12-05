@@ -40,10 +40,17 @@ func LongContext(tk Tokens) bool {
 	return tk.Input+tk.CacheRead+tk.CacheWrite > longContextThreshold
 }
 
-// CostUSD returns the cost of tk at price p.
+// CostUSD returns the cost of tk at price p; the tier follows LongContext(tk).
 func (p Price) CostUSD(tk Tokens) float64 {
+	return p.CostUSDTier(tk, LongContext(tk))
+}
+
+// CostUSDTier returns the cost of tk at price p with the tier chosen by the
+// caller: an aggregate of requests is priced per request's tier, which the sum
+// of their tokens cannot tell.
+func (p Price) CostUSDTier(tk Tokens, long bool) float64 {
 	in, out := p.InputPerToken, p.OutputPerToken
-	if LongContext(tk) {
+	if long {
 		if p.InputPerTokenAbove200k > 0 {
 			in = p.InputPerTokenAbove200k
 		}
