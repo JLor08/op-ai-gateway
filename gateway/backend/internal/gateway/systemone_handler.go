@@ -168,7 +168,7 @@ type decisionsCall struct {
 // row is then attributed to it) and the zero Target when routing itself failed.
 // A vendor cost limit refusal is answered but records no row.
 func (s *Server) recordDecisionsRoutingFailure(w http.ResponseWriter, r *http.Request, c decisionsCall, target routing.Target, err error) {
-	if writeVendorCostRefusal(w, r, c.token, c.req.APIFlavor, err) {
+	if writeVendorCostRefusal(w, c.token, c.req.APIFlavor, err) {
 		return
 	}
 	status := completionHTTPStatus(err)

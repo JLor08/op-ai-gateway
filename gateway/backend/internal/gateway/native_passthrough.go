@@ -418,7 +418,7 @@ func (s *Server) tryProxyNative(w http.ResponseWriter, r *http.Request, token *a
 		// A vendor cost limit refusal is terminal too: the translate path would
 		// resolve and refuse again. It is answered here, in the request's flavor,
 		// and records no usage row.
-		if writeVendorCostRefusal(w, r, *token, apiFlavor, err) {
+		if writeVendorCostRefusal(w, *token, apiFlavor, err) {
 			return true
 		}
 		// An admission-queue rejection (CP4: timeout or full) is TERMINAL for the request —
@@ -608,7 +608,7 @@ func (s *Server) failoverPassthrough(w http.ResponseWriter, r *http.Request, pr 
 // refusal is answered in the request's flavor and records no row.
 func (s *Server) failPassthrough(w http.ResponseWriter, r *http.Request, pr passthroughRequest, start time.Time, target routing.Target, err error) {
 	token, req, raw, apiFlavor := *pr.token, pr.pf.Req, pr.raw, pr.apiFlavor
-	if writeVendorCostRefusal(w, r, token, apiFlavor, err) {
+	if writeVendorCostRefusal(w, token, apiFlavor, err) {
 		return
 	}
 	id := nextRequestID()

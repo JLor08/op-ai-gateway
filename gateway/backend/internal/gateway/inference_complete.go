@@ -41,7 +41,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, token auth.Tok
 	capturing := s.capturingEnabled(token)
 	target, err := s.resolveTranslateTarget(r, &token, req)
 	if err != nil {
-		if writeVendorCostRefusal(w, r, token, req.APIFlavor, err) {
+		if writeVendorCostRefusal(w, token, req.APIFlavor, err) {
 			return
 		}
 		slog.Warn("inference resolve failed", "path", r.URL.Path, "api_flavor", req.APIFlavor, "model", req.Model, "code", completionErrorCode(err), "status", completionHTTPStatus(err), "err", err)

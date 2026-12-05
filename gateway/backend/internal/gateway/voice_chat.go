@@ -150,7 +150,8 @@ func (l voiceGateLeg) agentManaged() bool {
 //     capability, the effective-served flavor, a streaming verdict, and an offerable
 //     model). The ASR and TTS legs must also keep up with real time
 //     (inference.Request.RealtimeRequired): a leg whose every candidate was measured
-//     too slow is voiceChatNoRealtimeModel, naming the leg. Any other failure is that
+//     too slow is voiceChatNoRealtimeModel, naming the leg. A leg whose vendor account's
+//     cost limit refuses it (VendorCostLimitError) is limit.vendor_cost_exceeded. Any other failure is that
 //     leg's *Unavailable code, and nothing has been started.
 //     The gate spends no admission of its own: each /v1 core spends it per turn.
 //  2. Ensure each AGENT-MANAGED leg (provider.RuntimeEnsurer, through the same
@@ -219,6 +220,13 @@ func (s *Server) voiceCoLoadGate(ctx context.Context, token *auth.Token, asrMode
 		if errors.Is(err, routing.ErrNoRealtimeCandidate) {
 			slog.Debug("voice chat gate: leg measured too slow for real time", "leg", step.leg, "model", step.model)
 			return refuse(voiceChatNoRealtimeModel, &voiceLegError{leg: step.leg, err: err})
+		}
+		// A leg served through a vendor account whose cost limit is used up
+		// (vendor_cost_gate.go) is the principal's limit, not an unusable model:
+		// the ticket answers it as the /v1 endpoints do (writeVoiceCoLoadRefusal).
+		if _, ok := asVendorCostLimit(err); ok {
+			slog.Debug("voice chat gate: leg refused by a vendor cost limit", "leg", step.leg, "model", step.model, "err", err)
+			return refuse(codeLimitVendorCostExceeded, &voiceLegError{leg: step.leg, err: err})
 		}
 		if err != nil {
 			slog.Debug("voice chat gate: leg refused", "leg", step.leg, "model", step.model, "err", err)

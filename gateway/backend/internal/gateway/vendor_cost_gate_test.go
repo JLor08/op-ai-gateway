@@ -7,13 +7,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -214,7 +217,9 @@ func TestVendorGateGroupAllBlocked429(t *testing.T) {
 		"acc_b": {vendorReading(portal.VendorLimitPerUser, "acc_b", portal.VendorLimitBlocked)},
 	})
 	_, _, err := gateResolve(t, srv, vgGroupModel)
-	wantVendorCostLimit(t, err, portal.VendorLimitPerUser)
+	// The refusal names what blocked the first account the request resolved to
+	// (acc_a's total), not the last member's kind.
+	wantVendorCostLimit(t, err, portal.VendorLimitTotal)
 	// Each member is checked once: an excluded member never comes back through the
 	// group's earliest-free fallback (off with exclusions set), so neither is asked
 	// about twice.
@@ -424,5 +429,118 @@ func TestVendorCostLimitMessages(t *testing.T) {
 		if completionHTTPStatus(err) != http.StatusTooManyRequests || completionErrorCode(err) != "limit.vendor_cost_exceeded" {
 			t.Errorf("%s: status/code = %d/%s", kind, completionHTTPStatus(err), completionErrorCode(err))
 		}
+	}
+}
+
+func TestVendorGateUnknownKindRefusesWithoutFallback(t *testing.T) {
+	srv, routes := newVendorGateServer(t)
+	seedSelfHostedModel(t, routes, vgGroupModel)
+	unknown := vendorReading("future_kind", "acc_a", portal.VendorLimitBlocked)
+	f := installVendorLimits(srv, map[string][]portal.VendorLimitReading{
+		"acc_a": {unknown, vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitWarning)},
+	})
+	_, _, err := gateResolve(t, srv, vgGroupModel)
+	wantVendorCostLimit(t, err, "future_kind")
+	if asked := f.askedAccounts(); !reflect.DeepEqual(asked, []string{"acc_a"}) {
+		t.Fatalf("asked = %v, want [acc_a]: an unknown kind moves nowhere", asked)
+	}
+	if got := vendorCostLimitMessage("future_kind"); got == vendorCostLimitMessage(portal.VendorLimitBudget) {
+		t.Fatalf("an unknown kind is worded as the budget: %q", got)
+	}
+	// A known kind outranks an unknown one.
+	if got, _ := blockingVendorReading([]portal.VendorLimitReading{unknown, vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitBlocked)}); got.Kind != portal.VendorLimitTotal {
+		t.Fatalf("blocking kind = %q, want total before an unknown kind", got.Kind)
+	}
+}
+
+func TestVendorGateReResolvePassesThrough(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{routing.ErrAdmissionQueueTimeout, true},
+		{routing.ErrAdmissionQueueFull, true},
+		{context.Canceled, true},
+		{context.DeadlineExceeded, true},
+		{fmt.Errorf("resolve: %w", context.Canceled), true},
+		{routing.ErrNoModelRoute, false},
+		{routing.ErrNoHealthyHost, false},
+		{nil, false},
+	} {
+		if got := reResolvePassesThrough(tc.err); got != tc.want {
+			t.Errorf("reResolvePassesThrough(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+// The vendor limit periods (day, week, month) reach the Claude Code and Codex
+// blocks as the period names those clients read.
+func TestVendorGateRefusalPeriods(t *testing.T) {
+	for period, want := range map[string]struct{ unified, codexMinutes string }{
+		"day":   {"daily", "1440"},
+		"week":  {"weekly", "10080"},
+		"month": {"monthly", "43200"},
+	} {
+		reading := vendorReading(portal.VendorLimitTotal, "acc_a", portal.VendorLimitBlocked)
+		reading.Period = period
+		err := &VendorCostLimitError{Kind: reading.Kind, Reading: reading}
+		token := auth.Token{SendUsageLimits: true}
+
+		rec := httptest.NewRecorder()
+		writeVendorCostRefusal(rec, token, inference.APIFlavorAnthropicMessages, err)
+		if got := rec.Header().Get(unifiedRateLimitPrefix + "overage-period"); got != want.unified {
+			t.Errorf("%s: anthropic overage-period = %q, want %q", period, got, want.unified)
+		}
+		rec = httptest.NewRecorder()
+		writeVendorCostRefusal(rec, token, inference.APIFlavorOpenAIResponses, err)
+		if got := rec.Header().Get("X-Codex-Primary-Window-Minutes"); got != want.codexMinutes {
+			t.Errorf("%s: codex window minutes = %q, want %q", period, got, want.codexMinutes)
+		}
+	}
+}
+
+// The voice-chat ticket mint resolves its chat leg through resolveTranslateTarget,
+// so a vendor account's cost limit refuses it there too: 429 with the limit's code
+// and sentence, not the leg's "unavailable", and no ticket.
+func TestVendorGateVoiceTicketRefusesLLMLeg(t *testing.T) {
+	w := newVoiceTicketWorld(t, &voiceGateFake{})
+	ctx := context.Background()
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	if err := w.routes.CreateVendorAccount(ctx, routing.VendorAccount{
+		ID: "acc_voice", OwnerUserID: "usr_voice", Vendor: routing.VendorOpenAI, AuthType: routing.VendorAuthAPIKey, Name: "acc_voice",
+		Status: routing.VendorAccountStatusActive, APIKey: "enc:voice-key", ModelPrefix: "v/", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateVendorAccount: %v", err)
+	}
+	if err := w.routes.SetVendorAccountModels(ctx, "acc_voice", []routing.VendorAccountModel{
+		{AccountID: "acc_voice", GatewayModel: "v/vendor-llm", UpstreamModel: "vendor-llm", APIFlavor: routing.APIFlavorOpenAI},
+	}); err != nil {
+		t.Fatalf("SetVendorAccountModels: %v", err)
+	}
+	w.srv.Resolver.SetVendorAccountAccessors(func() bool { return true }, func() string { return "vendor_first" }, nil)
+	w.srv.Tokens.(*auth.TokenStore).AddPlainToken(auth.Token{
+		ID: "tok_voice_vendor", UserID: "usr_voice", Name: "Voice Vendor", Active: true, Scopes: []string{"gateway:use"},
+		VendorAccess: auth.VendorAccess{All: true},
+	}, "voice-vendor-secret")
+	f := installVendorLimits(w.srv, map[string][]portal.VendorLimitReading{
+		"acc_voice": {vendorReading(portal.VendorLimitBudget, "", portal.VendorLimitBlocked)},
+	})
+	chatID := w.newChat(t, "usr_voice", `{}`)
+
+	rec := w.post(voiceTicketBody(chatID, "voice-asr", "v/vendor-llm", "voice-tts"), map[string]string{"Authorization": "Bearer voice-vendor-secret"})
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429; body = %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Should-Retry"); got != "false" {
+		t.Fatalf("X-Should-Retry = %q, want false", got)
+	}
+	requireErrorCode(t, rec.Body.String(), "limit.vendor_cost_exceeded")
+	if !strings.Contains(rec.Body.String(), "vendor cost budget exceeded; ask your gateway administrator to raise it") {
+		t.Fatalf("body = %s, want the budget sentence", rec.Body.String())
+	}
+	requireNoTicket(t, rec)
+	if asked := f.askedAccounts(); !reflect.DeepEqual(asked, []string{"acc_voice"}) {
+		t.Fatalf("asked = %v, want [acc_voice]", asked)
 	}
 }
