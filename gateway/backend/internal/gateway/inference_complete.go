@@ -94,7 +94,7 @@ func (s *Server) completeOn(w http.ResponseWriter, r *http.Request, token auth.T
 		// written to the client and nothing recorded. The request moves to the next
 		// member as a fresh attempt, which answers and records in this one's place;
 		// with no member left, this attempt's error is the answer below.
-		if next, nextTarget, ok := s.vendorGroupFailover(&token, req, target, limit.Header, limit.RetryAfter, s.translateTargetResolver(r)); ok {
+		if next, nextTarget, ok := s.vendorGroupFailover(r.Context(), &token, req, target, limit.Header, limit.RetryAfter, s.translateTargetResolver(r)); ok {
 			s.Active.Remove(id)
 			s.completeOn(w, r, token, next, raw, render, completeAttempt{target: nextTarget, start: time.Now(), id: nextRequestID()})
 			return

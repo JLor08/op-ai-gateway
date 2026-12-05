@@ -14898,8 +14898,10 @@ value would refuse on a figure that may itself be off.
     budget ranks first, so it decides when an account limit is blocked as well.
   - **Per-user or total cap blocked on a group member:** re-resolve with the blocked account
     excluded, and accept only a member of the **same group**, as the group failover does on
-    a vendor 429. When no member is left the request is refused. The refusal names the kind
-    that blocked the first resolved account.
+    a vendor 429. The re-resolve probes first (`inference.Request.ProbeVendorAccounts`, the
+    vendor accounts alone, no admission wait, pin or demand signal) and resolves for real
+    only for the member it found. When no member is left the request is refused. The refusal
+    names the kind that blocked the first resolved account.
   - **Per-user or total cap blocked on a single account:** refused. No fallback.
 - **One refusal.** `429`, code `limit.vendor_cost_exceeded`, `X-Should-Retry: false`, a
   sentence per kind that names no amount of another user, and no usage row. An owner or
@@ -14944,9 +14946,13 @@ value would refuse on a figure that may itself be off.
 - A store failure lets requests through (fail-open), as the energy budget does.
 - The memory driver keeps usage in the in-memory recorder, so vendor spend starts at 0 again
   after a restart.
-- When a group runs out of members in `vendor_first` mode and a self-hosted mapping has the
-  group's model name, the re-resolve can wait in that mapping's admission queue. A timeout
-  there surfaces as the `503` admission error, not the `429`.
+- A group that runs out of members is refused with the `429` at once. Both re-resolves that
+  look for another member (this gate and the 429 failover) probe first
+  (`inference.Request.ProbeVendorAccounts`): the probe answers from the vendor accounts alone,
+  so it never waits in the admission queue of a self-hosted mapping with the group's model
+  name and never writes an affinity pin or a demand signal for a target that is discarded.
+  Only the member the probe found is resolved for real. Before the probe, such a group in
+  `vendor_first` mode surfaced the mapping's `503` admission timeout instead of the `429`.
 - The display depends on client behavior verified only in Claude Code 2.1.335 and Codex CLI
   0.137.0 (see the risk entry in [Risks & Technical Debt](11-risks-and-technical-debt.md#111-operational-risks)).
 

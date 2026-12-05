@@ -587,7 +587,7 @@ func (s *Server) failoverPassthrough(w http.ResponseWriter, r *http.Request, pr 
 	resolve := func(token *auth.Token, req inference.Request) (routing.Target, error) {
 		return s.resolveTarget(r.Context(), token, req)
 	}
-	next, target, ok := s.vendorGroupFailover(pr.token, pr.pf.Req, lost, h, retryAfter, resolve)
+	next, target, ok := s.vendorGroupFailover(r.Context(), pr.token, pr.pf.Req, lost, h, retryAfter, resolve)
 	if !ok {
 		return false
 	}

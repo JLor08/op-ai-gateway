@@ -351,6 +351,16 @@ type Request struct {
 	// budget is used up, to find a self-hosted route of the same model. Internal
 	// only: never parsed from a client body.
 	SkipVendorAccounts bool `json:"-"`
+	// ProbeVendorAccounts makes the resolve a probe: it answers the vendor
+	// target the request would get from the vendor accounts alone and never
+	// runs the self-hosted/shared path, so it never waits in an admission
+	// queue, writes or refreshes an affinity pin, reserves a session slot or
+	// signals demand. Without a vendor target it answers
+	// routing.ErrNoModelRoute. The gateway probes before it re-resolves for
+	// another member of a vendor account group (vendorGroupFailover, the
+	// vendor cost gate), and resolves for real only when the probe found one.
+	// Internal only: never parsed from a client body.
+	ProbeVendorAccounts bool `json:"-"`
 	// AdmissionStart, when set, is when this request's admission began (wall
 	// clock): a bounded admission-queue timeout counts from it instead of from
 	// the resolve's own start, so one client call that resolves more than once

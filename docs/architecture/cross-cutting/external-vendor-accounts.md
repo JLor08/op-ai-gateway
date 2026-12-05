@@ -2375,15 +2375,20 @@ ineligible for vendor routing), so the check never fires there. Admission
   tried also when an account limit is blocked too.
 - **`per_user` or `total` blocked on a group member (§12):** re-resolve with the blocked
   account in `ExcludeVendorAccountIDs`, and accept only a target of the **same group** that
-  is not excluded, as the 429 failover does (§12.4). The new member is checked in turn. When
-  no member is left, the request is refused, and the refusal names the kind that blocked the
-  **first** resolved account. Excluded members do not return through the group's
-  earliest-free fallback, which is off while exclusions are set.
+  is not excluded, as the 429 failover does (§12.4). The re-resolve probes first
+  (`ProbeVendorAccounts`) and resolves for real only for the member the probe found, so a
+  group out of members is refused at once, without waiting in the admission queue of a
+  self-hosted mapping of the same name and without an affinity pin or a demand signal. The
+  new member is checked in turn. When no member is left, the request is refused, and the
+  refusal names the kind that blocked the **first** resolved account. Excluded members do not
+  return through the group's earliest-free fallback, which is off while exclusions are set.
 - **`per_user` or `total` blocked on a single account:** refused at once, without a
   re-resolve, so a blocked account never silently lands on another account or on a
   self-hosted model.
 - An admission timeout or a cancelled context during a re-resolve is passed through as that
-  error, not turned into the refusal.
+  error, not turned into the refusal. Only the budget fallback's self-hosted resolve can wait
+  in an admission queue; a group member's probe cannot, and the real resolve after it parks
+  only when the routing changed in between.
 
 **The refusal.** `429`, code `limit.vendor_cost_exceeded`, `X-Should-Retry: false`, and one
 sentence per kind, which names no amount:
@@ -3620,11 +3625,20 @@ gateway moves the request to the next eligible member, and the client never sees
    registry is process-local and unpersisted, it only bridges the time until the next scrape or pull tells the truth,
    and a restart forgets it.
 4. The request is **resolved again with that member excluded** (`Request.ExcludeVendorAccountIDs`, mirroring
-   `ExcludeInstanceKeys`), by the resolve step of the path in hand, and runs on the new target as a fresh attempt. The
-   failover proceeds **only** when the re-resolved target belongs to the **same group** and is not excluded: the
-   resolver's own-account step ignores the exclusion list, so where a group prefix shadows an own account's, a
-   re-resolve could return the very account that refused, outside the group; that, an error, or no target ends the
-   failover and the original answer is relayed.
+   `ExcludeInstanceKeys`), in two steps. First a **probe** (`Request.ProbeVendorAccounts`, `probeOtherGroupMember`):
+   the resolver answers from the vendor branch alone and never runs the self-hosted path, so the probe never waits in
+   an admission queue, writes, refreshes or deletes an affinity pin, reserves a session slot or signals demand; with
+   no vendor target it answers `ErrNoModelRoute`. Only when the probe found another member does the resolve step of
+   the path in hand run for real, and the request runs on its target as a fresh attempt. Both answers are taken
+   **only** when they are a target of the **same group** that is not excluded (`isOtherGroupMember`): the resolver's
+   own-account step ignores the exclusion list, so where a group prefix shadows an own account's, a re-resolve could
+   return the very account that refused, outside the group; that, an error, or no target ends the failover and the
+   original answer is relayed. Without the probe, a group that had run out of members in `vendor_first` mode fell
+   through to a self-hosted mapping of the same model name: the re-resolve then waited in that mapping's admission
+   queue and pinned the token to a target it discarded. The probe does not consult the routing mode; in
+   `fallback_only` the real resolve of an accepted probe runs the mode's order again and is checked the same way, so
+   it can still park only when a self-hosted route appeared in between. The one effect a probe shares with a real
+   resolve is the group step's usage pull (§12.5), a throttled, non-blocking refresh of the members' snapshots.
 5. A limit answer on the new member fails over again with the exclusion list grown, so **each member is tried at most
    once** per request. With none left the client gets the **last** vendor answer: verbatim on the passthrough, and the
    translate path's `502 provider.unavailable` (changing that mapping is out of scope).
@@ -3637,7 +3651,8 @@ account behaves exactly as it always has. The request body must be replayable (i
 call: a member whose per-user or total cap is past its tolerance band is excluded and the request re-resolved, and only
 a non-excluded member of the same group is accepted. Each failover re-resolve runs that check too, so a member that is
 over its cost limit is never the next member; a cost refusal there ends the failover, and the client gets the vendor's
-own limit answer as above.
+own limit answer as above. That re-resolve probes first as well, so a group out of members is refused at once with
+the cost limit's `429`, never with a self-hosted mapping's `503` admission timeout, and leaves nothing behind.
 
 **Where it hooks in.**
 
