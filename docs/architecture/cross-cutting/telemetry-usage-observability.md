@@ -723,8 +723,21 @@ account id that served it (`account_id`, `''` off the vendor path; the account's
 display name is a separate, read-time-only `account_name` on the list DTO, see
 "Vendor-account rows" below), API flavor, model
 (requested + effective provider model), route/provider/host, token counts, latency,
-HTTP status/error code, content type, the decision-emulation mark (`decision_emulated`, below), and
-(additively) energy/cost.
+HTTP status/error code, content type, the decision-emulation mark (`decision_emulated`, below), the
+vendor **window reading** (below), and (additively) energy/cost.
+
+**The window reading** (migration 122) is four columns on a vendor-account row:
+`vendor_window_pct` (the vendor's long usage window, used percent `0..100`, `-1` = unknown),
+`vendor_window_reset_at` (the window's reset, whole seconds UTC, `NULL` = unknown),
+`vendor_window_minutes` (its length, `0` = unknown) and `vendor_window_family_other` (the
+response also carried another Codex model family's window). `recordUsage` parses them from
+the upstream response headers of a vendor-account request (`parseVendorWindowReading`:
+Anthropic's `7d` utilization and reset, Codex's `secondary` percent, reset and minutes); every
+other row, and every row recorded before the migration, stores the unknown sentinels, because a
+zero-value `Event` would otherwise store 0 %. They are evidence only: the subscription share of
+a request is derived from them at read time and never stored
+([External Vendor Accounts §5.6](external-vendor-accounts.md#56-cost-price-table-and-api-equivalent)).
+The per-account reads index `usage_events(account_id, created_at)`.
 
 The model name is carried through three stages, each its own column: `requested_model`
 (the client's original name, before any per-token resolution) → `model` (the
@@ -1898,7 +1911,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-121-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-122-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2402,7 +2415,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-121-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-122-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open
@@ -3367,7 +3380,8 @@ base unit.
 
 **Vendor cost is a second, separate read-time figure and does not enter `CostEUR`.** A
 token-metered vendor row (`account_id` set) is priced from the price table into
-`api_equiv_usd` and, for an api-key account, `vendor_cost`; the `UsageStats`/`UsageGroups`
+`api_equiv_usd` and, for an api-key account or a priced subscription account (its share of the
+plan fee, an estimate), `vendor_cost`; the `UsageStats`/`UsageGroups`
 totals use `usage.Store.VendorTokenSums`, so a total never depends on a page of rows. It is
 attached after `attachUsageCost`, writes none of the energy fields and is never stored
 ([External Vendor Accounts

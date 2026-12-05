@@ -4455,6 +4455,112 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/VendorAccountsUnavailable' }
+  /api/portal/vendor-accounts/{id}/price:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Read a vendor account's subscription price history
+      description: >
+        The entry in force now (null without prices), the whole history
+        (valid_from ascending), whether the system has a EUR to USD factor and
+        the account's auto-usage-refresh switch. An operate call: the owner, or
+        a CM of a shared or full account (403 vendor_account.forbidden for a
+        member who can only use the account, 404 for a stranger); 409
+        vendor_accounts.module_disabled while the master flag is off; 500
+        vendor_account.price_failed on a store failure.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: The price view
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VendorAccountPrice' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/VendorAccountsUnavailable' }
+    put:
+      tags: [portal]
+      summary: Append a subscription price and/or set the auto-usage-refresh switch
+      description: >
+        Body {monthly_price, currency, manual_factor?, valid_from?,
+        auto_usage_refresh?}. The history is append-only. A body carrying only
+        auto_usage_refresh is the switch-only form: it sets the switch and
+        appends no price (also when none is stored yet). Otherwise
+        monthly_price must be positive, currency EUR or USD, manual_factor
+        positive when given (credits per USD on a credit plan, window percent
+        per USD otherwise) and valid_from an RFC 3339 time at most one year
+        ahead (default now); anything else is a 400 vendor_price.invalid,
+        answered after the 404/403 gate with nothing written. Without
+        auto_usage_refresh the first price stored turns the switch on; a switch
+        that changes releases the account's attempt slot so the next served
+        request may pull at once. Same gate as GET.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                monthly_price: { type: number }
+                currency: { type: string, enum: [EUR, USD] }
+                manual_factor: { type: [number, 'null'] }
+                valid_from: { type: [string, 'null'], format: date-time }
+                auto_usage_refresh: { type: [boolean, 'null'] }
+      responses:
+        '200':
+          description: The price view after the change
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VendorAccountPrice' }
+        '400':
+          description: vendor_price.invalid, or request.invalid_json for a malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/VendorAccountsUnavailable' }
+  /api/portal/vendor-accounts/{id}/costs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: The account-wide cost report of a vendor account
+      description: >
+        Every request the account served, whoever sent it, totalled per local
+        day, ISO week or calendar month, optionally broken down by model or by
+        user, and for a priced subscription the month's value line, the
+        per-window control figures and a credit plan's period total. from and
+        to are snapped to whole local days at tz_offset (the client's offset at
+        to, one fixed offset for the whole range); the default range is the 31
+        days before to and the longest is 400 days. Totals only, no request,
+        prompt or time. An operate call like the price (403 for a member, 404
+        for a stranger); an invalid query is a 400 vendor_cost.invalid_query
+        answered after that gate; 500 vendor_account.costs_failed on a store
+        failure.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: period, in: query, required: false, description: 'day (default), week or month.', schema: { type: string, enum: [day, week, month] } }
+        - { name: from, in: query, required: false, schema: { type: string, format: date-time } }
+        - { name: to, in: query, required: false, schema: { type: string, format: date-time } }
+        - { name: by, in: query, required: false, description: 'Empty, model or user.', schema: { type: string, enum: ['', model, user] } }
+        - { name: tz_offset, in: query, required: false, description: 'Minutes east of UTC, within plus or minus 840.', schema: { type: integer } }
+      responses:
+        '200':
+          description: The report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VendorCostReport' }
+        '400':
+          description: vendor_cost.invalid_query
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/VendorAccountsUnavailable' }
   /api/portal/vendor-accounts/{id}/share-usage:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -6743,6 +6849,109 @@ components:
         subscriptions_enabled: { type: boolean, description: The vendor_subscriptions_enabled switch (default true). }
         sharing_enabled: { type: boolean, description: The vendor_account_sharing_enabled master switch (default false). }
         subscription_sharing_enabled: { type: boolean, description: The vendor_subscription_sharing_enabled switch (default false), whether a subscription account may be raised to shared. }
+    VendorAccountPriceEntry:
+      type: object
+      required: [valid_from, monthly_price, currency, manual_factor]
+      properties:
+        valid_from: { type: string, format: date-time }
+        monthly_price: { type: number }
+        currency: { type: string, enum: [EUR, USD] }
+        manual_factor: { type: [number, 'null'] }
+    VendorAccountPrice:
+      type: object
+      required: [current, history, usd_convertible, auto_usage_refresh]
+      properties:
+        current:
+          oneOf:
+            - { $ref: '#/components/schemas/VendorAccountPriceEntry' }
+            - { type: 'null' }
+        history:
+          type: array
+          items: { $ref: '#/components/schemas/VendorAccountPriceEntry' }
+        usd_convertible: { type: boolean }
+        auto_usage_refresh: { type: boolean }
+    VendorCostFigures:
+      type: object
+      description: >
+        cost is in cost_unit (EUR, USD, or empty when nothing in it has a
+        cost); cost_usd_extra is a USD part that could not be converted next to
+        a EUR cost and is never summed into it; estimated marks a subscription
+        share; unpriced requests count in requests and tokens only.
+      required: [requests, input_tokens, output_tokens, cached_tokens, cache_write_tokens, api_equiv_usd, cost, cost_unit, estimated, unpriced_requests]
+      properties:
+        requests: { type: integer }
+        input_tokens: { type: integer }
+        output_tokens: { type: integer }
+        cached_tokens: { type: integer }
+        cache_write_tokens: { type: integer }
+        api_equiv_usd: { type: number }
+        cost: { type: number }
+        cost_unit: { type: string }
+        cost_usd_extra: { type: number }
+        estimated: { type: boolean }
+        unpriced_requests: { type: integer }
+    VendorCostReport:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          description: Ascending by period; period_start is the local date of the period's first day.
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/VendorCostFigures' }
+              - type: object
+                required: [period_start]
+                properties:
+                  period_start: { type: string }
+        breakdown:
+          type: array
+          description: Set when by is model or user. kind is model, user or service; a deleted user or service has an empty label.
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/VendorCostFigures' }
+              - type: object
+                required: [key, label, kind]
+                properties:
+                  key: { type: string }
+                  label: { type: string }
+                  kind: { type: string, enum: [model, user, service] }
+                  deleted: { type: boolean }
+        subscription:
+          type: object
+          description: The value line of the month the report ends in (priced subscription accounts only).
+          required: [month, api_equiv_usd, monthly_price, currency, ratio]
+          properties:
+            month: { type: string }
+            api_equiv_usd: { type: number }
+            monthly_price: { type: number }
+            currency: { type: string }
+            ratio: { type: number }
+        windows:
+          type: array
+          description: Control figure per usage window overlapping the range (window plans only).
+          items:
+            type: object
+            required: [reset_at, minutes, observed_pct_rise, observed_cost, gateway_cost, unexplained_cost, currency, factor_established]
+            properties:
+              reset_at: { type: string, format: date-time }
+              minutes: { type: integer }
+              observed_pct_rise: { type: number }
+              observed_cost: { type: number }
+              gateway_cost: { type: number }
+              unexplained_cost: { type: number }
+              currency: { type: string }
+              factor_established: { type: boolean }
+        credits:
+          type: object
+          description: A credit plan's exact total of its current period.
+          required: [period_end, used, limit, cost, currency]
+          properties:
+            period_end: { type: string }
+            used: { type: string }
+            limit: { type: string }
+            cost: { type: number }
+            currency: { type: string }
     VendorAccountShareUsageRequest:
       type: object
       description: portal.SetVendorAccountShareUsageRequest.
