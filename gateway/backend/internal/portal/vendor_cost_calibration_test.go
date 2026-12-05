@@ -47,6 +47,10 @@ func TestCalibrateCreditReadings(t *testing.T) {
 	if !got.Established {
 		t.Fatalf("want established: %+v", got)
 	}
+	// a wrong boundary moves each row into the neighbouring segment: 18 / 9 / 1
+	if got.SumUSD != 20 || got.SumDeltaPct != 10 || got.DroppedDeltaPct != 0 {
+		t.Fatalf("segments: %+v", got)
+	}
 	if got.FirstPct != 0 || got.LastPct != 10 || got.TotalUSD != 20 {
 		t.Fatalf("first/last/total = %v/%v/%v", got.FirstPct, got.LastPct, got.TotalUSD)
 	}
@@ -172,6 +176,13 @@ func TestCalibrateNonFiniteInputSkipped(t *testing.T) {
 			t.Fatalf("non-finite result: %+v", got)
 		}
 	}
+	// the NaN/Inf-USD rows count as unpriced: excluded from the total
+	if math.Abs(got.TotalUSD-(want.TotalUSD+0.2)) > 1e-9 {
+		t.Fatalf("TotalUSD = %v, want %v", got.TotalUSD, want.TotalUSD+0.2)
+	}
+	if got.SumUSD >= want.SumUSD+0.2 {
+		t.Fatalf("non-finite USD rows must break segments: SumUSD %v vs clean %v", got.SumUSD, want.SumUSD)
+	}
 	if math.Abs(got.Factor()-want.Factor()) > 0.1 {
 		t.Fatalf("factor drifted: got %v want %v", got.Factor(), want.Factor())
 	}
@@ -186,5 +197,91 @@ func TestCalibrateDoesNotMutateInput(t *testing.T) {
 		if rows[i] != snapshot[i] {
 			t.Fatalf("row %d mutated", i)
 		}
+	}
+}
+
+func calAt(min float64) time.Time {
+	return calT0.Add(time.Duration(min * float64(time.Minute)))
+}
+
+func calRow(at time.Time, usd float64) calibrationRow {
+	return calibrationRow{Start: at, End: at, USD: usd, Priced: true}
+}
+
+func TestCalibrateStartModeBoundary(t *testing.T) {
+	readings := []calibrationReading{{At: calAt(0), Value: 0}, {At: calAt(5), Value: 2}, {At: calAt(10), Value: 4}}
+	rows := []calibrationRow{calRow(calAt(0), 1), calRow(calAt(5), 2), calRow(calAt(10), 5)}
+	// [t0,t1) holds $1, [t1,t2) holds $2; the $5 at t2 belongs to no segment
+	got := calibrateReadings(readings, rows, 0, calibrationGap, true)
+	if got.SumUSD != 3 || got.SumDeltaPct != 4 || got.DroppedDeltaPct != 0 {
+		t.Fatalf("start-mode segments: %+v", got)
+	}
+}
+
+func TestCalibrateGapEdgeCounts(t *testing.T) {
+	rows := []calibrationRow{
+		{Start: calT0, End: calT0, USD: 1, Priced: true, HasReading: true, Pct: 0},
+		{Start: calT0.Add(calibrationGap), End: calT0.Add(calibrationGap), Priced: true, HasReading: true, Pct: 2},
+	}
+	got := calibrateWindow(rows, 0)
+	if got.SumUSD != 1 || got.SumDeltaPct != 2 {
+		t.Fatalf("a pair exactly one gap apart must count: %+v", got)
+	}
+	rows[1].Start = rows[1].Start.Add(time.Nanosecond)
+	if got := calibrateWindow(rows, 0); got.SumUSD != 0 {
+		t.Fatalf("a pair beyond the gap must not count: %+v", got)
+	}
+}
+
+func TestCalibrateOutlierBand(t *testing.T) {
+	pair := func(delta float64) windowCalibration {
+		return calibrateWindow([]calibrationRow{
+			{Start: calAt(0), End: calAt(0), USD: 1, Priced: true, HasReading: true, Pct: 0},
+			{Start: calAt(1), End: calAt(1), Priced: true, HasReading: true, Pct: delta},
+		}, 2)
+	}
+	// limit = max(1, 3*2*$1) = 6
+	if got := pair(7); got.DroppedDeltaPct != 7 || got.SumDeltaPct != 0 {
+		t.Fatalf("delta 7 must be dropped: %+v", got)
+	}
+	if got := pair(5); got.DroppedDeltaPct != 0 || got.SumDeltaPct != 5 {
+		t.Fatalf("delta 5 must be kept: %+v", got)
+	}
+}
+
+func TestCalibrateNoKPrevKeepsLargeRise(t *testing.T) {
+	got := calibrateWindow([]calibrationRow{
+		{Start: calAt(0), End: calAt(0), USD: 1, Priced: true, HasReading: true, Pct: 0},
+		{Start: calAt(1), End: calAt(1), Priced: true, HasReading: true, Pct: 4},
+	}, 0)
+	if got.SumDeltaPct != 4 || got.SumUSD != 1 || got.DroppedDeltaPct != 0 {
+		t.Fatalf("kPrev 0 disables the outlier rule: %+v", got)
+	}
+}
+
+func TestCalibrateTiedReadingsOrderIndependent(t *testing.T) {
+	a := calibrationReading{At: calAt(0), Value: 0}
+	b := calibrationReading{At: calAt(1), Value: 5}
+	c := calibrationReading{At: calAt(1), Value: 3}
+	rows := []calibrationRow{calRow(calAt(0), 1)}
+	want := calibrateReadings([]calibrationReading{a, b, c}, rows, 0, calibrationGap, true)
+	got := calibrateReadings([]calibrationReading{a, c, b}, rows, 0, calibrationGap, true)
+	if got != want {
+		t.Fatalf("permuted input differs: %+v vs %+v", got, want)
+	}
+}
+
+func TestCalibrateNonFiniteUSDBreaksSegment(t *testing.T) {
+	rows := []calibrationRow{
+		{Start: calAt(0), End: calAt(0), USD: 3, Priced: true, HasReading: true, Pct: 10},
+		{Start: calAt(1), End: calAt(1), USD: math.NaN(), Priced: true},
+		{Start: calAt(2), End: calAt(2), USD: 3, Priced: true, HasReading: true, Pct: 14},
+	}
+	got := calibrateWindow(rows, 0)
+	if got.SumUSD != 0 || got.SumDeltaPct != 0 {
+		t.Fatalf("non-finite USD must break the segment: %+v", got)
+	}
+	if got.TotalUSD != 6 {
+		t.Fatalf("TotalUSD = %v, want 6", got.TotalUSD)
 	}
 }

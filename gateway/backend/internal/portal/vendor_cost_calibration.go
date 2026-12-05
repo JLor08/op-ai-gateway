@@ -92,7 +92,8 @@ func calibrateWindow(rows []calibrationRow, kPrev float64) windowCalibration {
 // time is Start when readingAtStart, else End. Segment (a, b) holds the rows
 // with t in [t(a), t(b)) at start, (t(a), t(b)] otherwise. Credit plans pass
 // pull readings, creditCalibrationGap and readingAtStart false. Inputs are
-// not mutated; non-finite USD rows and readings are skipped.
+// not mutated; non-finite USD counts as unpriced (breaks the segment);
+// non-finite readings are skipped.
 func calibrateReadings(readings []calibrationReading, rows []calibrationRow, kPrev float64, gap time.Duration, readingAtStart bool) windowCalibration {
 	var out windowCalibration
 
@@ -105,10 +106,9 @@ func calibrateReadings(readings []calibrationReading, rows []calibrationRow, kPr
 
 	rs := make([]calibrationRow, 0, len(rows))
 	for _, r := range rows {
-		if !r.Priced {
-			r.USD = 0
-		} else if !finite(r.USD) {
-			continue
+		if !r.Priced || !finite(r.USD) {
+			// a non-finite price is no price: the row breaks its segment
+			r.Priced, r.USD = false, 0
 		}
 		rs = append(rs, r)
 	}
@@ -133,7 +133,13 @@ func calibrateReadings(readings []calibrationReading, rows []calibrationRow, kPr
 			rd = append(rd, r)
 		}
 	}
-	sort.SliceStable(rd, func(i, j int) bool { return rd[i].At.Before(rd[j].At) })
+	// ties on At break by Value so permuted input gives the same result
+	sort.SliceStable(rd, func(i, j int) bool {
+		if !rd[i].At.Equal(rd[j].At) {
+			return rd[i].At.Before(rd[j].At)
+		}
+		return rd[i].Value < rd[j].Value
+	})
 	if len(rd) > 0 {
 		out.FirstPct = rd[0].Value
 		out.LastPct = rd[len(rd)-1].Value
@@ -157,9 +163,7 @@ func calibrateReadings(readings []calibrationReading, rows []calibrationRow, kPr
 		}
 		// at start: [a, b); otherwise (a, b]. Both are [lo, hi) over indices.
 		lo, hi := bound(a.At, !readingAtStart), bound(b.At, !readingAtStart)
-		if hi < lo {
-			continue
-		}
+		// readings are sorted by time, so lo <= hi
 		if unpriced[hi]-unpriced[lo] > 0 {
 			continue
 		}
@@ -168,6 +172,10 @@ func calibrateReadings(readings []calibrationReading, rows []calibrationRow, kPr
 		if usd == 0 && d == 0 {
 			continue
 		}
+		// Outlier rule: a rise above max(1 point, R * kPrev * USD) is outside
+		// use. With kPrev == 0 (no established factor yet) the rule is off and
+		// only the zero-USD rule below drops segments; the literal reading
+		// would drop every rise over one point in an account's first window.
 		if kPrev > 0 && d > math.Max(1, calibrationOutlierR*kPrev*usd) {
 			out.DroppedDeltaPct += d
 			continue
