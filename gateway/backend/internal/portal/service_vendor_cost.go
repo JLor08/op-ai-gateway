@@ -226,7 +226,13 @@ type vendorCostSums struct {
 // creation time (a credit plan, or rows without a window) is split at the
 // instants where the price can change (splitSubscriptionBuckets).
 func (s *Service) priceVendorBuckets(ctx context.Context, q usage.Query, groupBy string, buckets []usage.VendorTokenBucket) map[string]vendorCostSums {
-	vp := s.newVendorPricer(ctx)
+	return s.newVendorPricer(ctx).priceBuckets(q, groupBy, buckets)
+}
+
+// priceBuckets is priceVendorBuckets on an existing pricer, so a caller that
+// prices several sets of buckets reads each account, its prices and its
+// usage snapshot once.
+func (vp *vendorPricer) priceBuckets(q usage.Query, groupBy string, buckets []usage.VendorTokenBucket) map[string]vendorCostSums {
 	out := map[string]vendorCostSums{}
 	ambiguous := map[string][]pricedBucket{}
 	var ambiguousOrder []string

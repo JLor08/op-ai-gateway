@@ -353,7 +353,10 @@ func (s *Server) handlePortalVendorAccountPrice(w http.ResponseWriter, r *http.R
 // handlePortalVendorAccountCosts serves GET .../costs?period=day|week|month
 // &from=&to= (RFC 3339) &by=|model|user &tz_offset= (minutes east of UTC): the
 // account-wide cost report. A missing period is a day report; a missing from or
-// to is the service's default range. The handler only parses; portal.Service
+// to is the service's default range; from and to are snapped to whole local
+// days. tz_offset is the client's offset at `to`, applied to the whole range
+// (one fixed offset; a DST change inside the range is not followed). The
+// handler only parses; portal.Service
 // runs the read and operate gates (owner, or a CM of a shared account; a member
 // is 403, a stranger 404) and only then validates the query (400
 // vendor_cost.invalid_query). A parameter that does not parse is passed on as

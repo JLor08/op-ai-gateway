@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
 	"sort"
 	"time"
@@ -185,6 +186,18 @@ func (s *Service) usageServerName(ctx context.Context, id string, names map[stri
 	return name
 }
 
+// userLabel is u's display name, else -- only when withEmail, for a viewer
+// who may see it -- its e-mail address; "" when neither applies.
+func userLabel(u store.User, withEmail bool) string {
+	if u.DisplayName != "" {
+		return u.DisplayName
+	}
+	if withEmail {
+		return u.Email
+	}
+	return ""
+}
+
 // usageGroupLabel resolves a display label for a group key. The default is the
 // raw key; for group-by-user it best-effort resolves the user's display name
 // (falling back to email, then the raw id); for group-by-service/group-by-project
@@ -199,11 +212,8 @@ func (s *Service) usageGroupLabel(ctx context.Context, groupBy, key string) stri
 	}
 	if groupBy == "user" && s.users != nil {
 		if u, err := s.users.UserByID(ctx, key); err == nil {
-			if u.DisplayName != "" {
-				return u.DisplayName
-			}
-			if u.Email != "" {
-				return u.Email
+			if label := userLabel(u, true); label != "" {
+				return label
 			}
 		}
 	}

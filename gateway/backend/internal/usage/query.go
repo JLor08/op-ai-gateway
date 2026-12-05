@@ -86,7 +86,9 @@ type Query struct {
 	From, To time.Time // window on created_at; zero = open end
 	// TZOffsetMinutes is the viewer's offset from UTC in minutes (east
 	// positive, e.g. 60 for CET). Only VendorTokenSums' groupBy "day" reads
-	// it: the bucket key is the local calendar day of created_at at it.
+	// it: the bucket key is the local calendar day of created_at at it. One
+	// fixed offset for every row (no DST rule): the caller passes the
+	// viewer's offset at the end of the range.
 	TZOffsetMinutes int
 	// TimeFrom/TimeTo are additional lower/upper created_at bounds, ANDed with the
 	// range-derived From/To. Zero = no extra bound.

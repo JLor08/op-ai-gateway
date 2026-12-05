@@ -50,9 +50,13 @@ const (
 )
 
 // VendorCostQuery selects an account's cost report. From/To bound created_at
-// (both inclusive; To zero = now, From zero = To minus 31 days);
+// (To zero = now, From zero = To minus 31 days) and are snapped to whole local
+// days: From to the start of its local day, To to the end of its.
 // TZOffsetMinutes is the viewer's offset from UTC (east positive) that day,
-// week and month boundaries follow.
+// week and month boundaries follow. It is one fixed offset -- the client's
+// offset at To -- applied to the whole range, so across a DST change the days
+// on the other side are shifted by the DST difference (an accepted
+// approximation for a display figure).
 type VendorCostQuery struct {
 	Period          string // day | week | month
 	From, To        time.Time
@@ -118,10 +122,14 @@ type VendorSubscriptionValueDTO struct {
 // VendorWindowControlDTO is the control figure of one usage window that
 // overlaps the range (spec §5.5): ObservedCost is what the window's observed
 // rise (last minus first reading, never negative) is worth at the window
-// price, GatewayCost the summed per-request cost of the window's requests,
-// UnexplainedCost the part of the rise the gateway's requests do not explain
-// (outside use or estimation error; never negative). Currency is EUR when the
-// price converts, else the price's own.
+// price; GatewayCost is the summed per-request cost (the Activity rule) of the
+// requests that carry this window's reset plus the window-less requests
+// created in its span -- from its start, or the previous window's reset if
+// that is later, up to its reset -- whatever factor priced them (a fallback,
+// manual, or none); UnexplainedCost is the part of the rise the gateway's
+// requests do not explain (outside use or estimation error; never negative).
+// Each figure covers the whole window, whatever the report's range. Currency
+// is EUR when the price converts, else the price's own.
 type VendorWindowControlDTO struct {
 	ResetAt           string  `json:"reset_at"`
 	Minutes           int     `json:"minutes"`
@@ -171,7 +179,11 @@ func (s *Service) VendorAccountCosts(ctx context.Context, principal auth.Token, 
 	return s.vendorCostReport(ctx, acc, q)
 }
 
-// normalizeVendorCostQuery validates q and fills the default range.
+// normalizeVendorCostQuery validates q, fills the default range and snaps it
+// to whole local days: From down to local midnight, To up to the end of its
+// local day. The report then never resolves anything finer than a day, so an
+// operator cannot narrow the range to time other users' requests (spec §5.7:
+// totals only).
 func normalizeVendorCostQuery(q VendorCostQuery, now time.Time) (VendorCostQuery, error) {
 	switch q.Period {
 	case vendorCostPeriodDay, vendorCostPeriodWeek, vendorCostPeriodMonth:
@@ -195,21 +207,29 @@ func normalizeVendorCostQuery(q VendorCostQuery, now time.Time) (VendorCostQuery
 	if q.From.After(q.To) || q.To.Sub(q.From) > vendorCostMaxRange {
 		return q, ErrVendorCostQueryInvalid
 	}
-	q.From, q.To = q.From.UTC(), q.To.UTC()
+	loc := time.FixedZone("", q.TZOffsetMinutes*60)
+	from, to := q.From.In(loc), q.To.In(loc)
+	q.From = time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, loc).UTC()
+	// To is inclusive: the last nanosecond of the local day (Postgres truncates
+	// it to the last microsecond, its own precision).
+	q.To = time.Date(to.Year(), to.Month(), to.Day()+1, 0, 0, 0, 0, loc).Add(-time.Nanosecond).UTC()
 	return q, nil
 }
 
 // vendorCostReport builds the report of acc for a validated query. The usage
 // query is built here, ScopeAll and pinned to the account: the gate above is
-// the account's, not the Activity scope's.
+// the account's, not the Activity scope's. One pricer serves the whole report,
+// so the account, its prices and its usage snapshot are read once.
 func (s *Service) vendorCostReport(ctx context.Context, acc routing.VendorAccount, q VendorCostQuery) (VendorCostReportDTO, error) {
 	dto := VendorCostReportDTO{Rows: []VendorCostRowDTO{}}
 	if s.usage == nil {
 		return dto, nil
 	}
+	vp := s.newVendorPricer(ctx)
+	vp.accounts[acc.ID] = vendorAccountInfo{acc: acc, found: true}
 	subscription := acc.AuthType == routing.VendorAuthSubscription
 	base := usage.Query{ScopeAll: true, AccountID: acc.ID, From: q.From, To: q.To, TZOffsetMinutes: q.TZOffsetMinutes}
-	days, err := s.vendorCostTotals(ctx, base, usage.VendorGroupDay)
+	days, err := s.vendorCostTotals(vp, base, usage.VendorGroupDay)
 	if err != nil {
 		return dto, err
 	}
@@ -227,12 +247,12 @@ func (s *Service) vendorCostReport(ctx context.Context, acc routing.VendorAccoun
 		dto.Rows = append(dto.Rows, VendorCostRowDTO{PeriodStart: k, VendorCostFigures: periods[k].figures(subscription)})
 	}
 	if q.By != "" {
-		if dto.Breakdown, err = s.vendorCostBreakdown(ctx, base, q.By, subscription); err != nil {
+		if dto.Breakdown, err = s.vendorCostBreakdown(vp, base, q.By, subscription); err != nil {
 			return dto, err
 		}
 	}
 	if subscription {
-		s.addSubscriptionFigures(ctx, acc, q, &dto)
+		s.addSubscriptionFigures(vp, acc, q, &dto)
 	}
 	return dto, nil
 }
@@ -250,11 +270,15 @@ func (t vendorCostTotal) add(o vendorCostTotal) vendorCostTotal {
 	t.output += o.output
 	t.cached += o.cached
 	t.writes += o.writes
-	t.sums.APIEquivUSD += o.sums.APIEquivUSD
-	t.sums.CostEUR += o.sums.CostEUR
-	t.sums.CostUSD += o.sums.CostUSD
-	t.sums.Unpriced += o.sums.Unpriced
+	t.sums = t.sums.plus(o.sums)
 	return t
+}
+
+func (a vendorCostSums) plus(b vendorCostSums) vendorCostSums {
+	return vendorCostSums{
+		APIEquivUSD: a.APIEquivUSD + b.APIEquivUSD, CostEUR: a.CostEUR + b.CostEUR,
+		CostUSD: a.CostUSD + b.CostUSD, Unpriced: a.Unpriced + b.Unpriced,
+	}
 }
 
 // figures renders t; a subscription's cost is an estimate. Non-finite sums
@@ -283,13 +307,13 @@ func finiteOrZero(v float64) float64 {
 }
 
 // vendorCostTotals reads q's vendor token buckets grouped by groupBy and
-// prices them (priceVendorBuckets), totalled per group key.
-func (s *Service) vendorCostTotals(ctx context.Context, q usage.Query, groupBy string) (map[string]vendorCostTotal, error) {
-	buckets, err := s.usage.VendorTokenSums(ctx, q, groupBy)
+// prices them with vp (the priceVendorBuckets rule), totalled per group key.
+func (s *Service) vendorCostTotals(vp *vendorPricer, q usage.Query, groupBy string) (map[string]vendorCostTotal, error) {
+	buckets, err := s.usage.VendorTokenSums(vp.ctx, q, groupBy)
 	if err != nil {
 		return nil, err
 	}
-	priced := s.priceVendorBuckets(ctx, q, groupBy, buckets)
+	priced := vp.priceBuckets(q, groupBy, buckets)
 	out := make(map[string]vendorCostTotal, len(priced))
 	for _, b := range buckets {
 		t := out[b.Key]
@@ -326,7 +350,8 @@ func vendorPeriodStart(day, period string) string {
 
 // vendorCostBreakdown totals the range per model, or per user with service
 // tokens' requests under their service, largest API-equivalent first.
-func (s *Service) vendorCostBreakdown(ctx context.Context, base usage.Query, by string, subscription bool) ([]VendorCostBreakdownDTO, error) {
+func (s *Service) vendorCostBreakdown(vp *vendorPricer, base usage.Query, by string, subscription bool) ([]VendorCostBreakdownDTO, error) {
+	ctx := vp.ctx
 	out := []VendorCostBreakdownDTO{}
 	addAll := func(kind string, totals map[string]vendorCostTotal, label func(string) (string, bool)) {
 		for key, t := range totals {
@@ -336,7 +361,7 @@ func (s *Service) vendorCostBreakdown(ctx context.Context, base usage.Query, by 
 	}
 	switch by {
 	case vendorCostByModel:
-		totals, err := s.vendorCostTotals(ctx, base, "model")
+		totals, err := s.vendorCostTotals(vp, base, "model")
 		if err != nil {
 			return nil, err
 		}
@@ -346,11 +371,11 @@ func (s *Service) vendorCostBreakdown(ctx context.Context, base usage.Query, by 
 		// takes only the requests without one, so nothing counts twice.
 		own := base
 		own.HasServiceFilter, own.ServiceID = true, ""
-		users, err := s.vendorCostTotals(ctx, own, "user")
+		users, err := s.vendorCostTotals(vp, own, "user")
 		if err != nil {
 			return nil, err
 		}
-		services, err := s.vendorCostTotals(ctx, base, "service")
+		services, err := s.vendorCostTotals(vp, base, "service")
 		if err != nil {
 			return nil, err
 		}
@@ -374,25 +399,36 @@ func (s *Service) vendorCostBreakdown(ctx context.Context, base usage.Query, by 
 	return out, nil
 }
 
-// vendorCostUserLabel is a user's display name (else e-mail, else the id);
-// deleted is true for a user that no longer exists.
+// vendorCostUserLabel is a user's display name, else the first 8 characters
+// of the id; never the e-mail address (the viewer is the account's owner or a
+// co-manager, not necessarily an admin). deleted is true for a user that no
+// longer exists.
 func (s *Service) vendorCostUserLabel(ctx context.Context, id string) (string, bool) {
-	if id == "" || s.users == nil {
-		return id, false
+	if id == "" {
+		return "", false
 	}
-	u, err := s.users.UserByID(ctx, id)
-	switch {
-	case errors.Is(err, store.ErrNotFound):
-		return "", true
-	case err != nil:
-		log.Printf("portal: cost report user lookup failed for %q: %v", id, err)
-		return id, false
-	case u.DisplayName != "":
-		return u.DisplayName, false
-	case u.Email != "":
-		return u.Email, false
+	if s.users != nil {
+		u, err := s.users.UserByID(ctx, id)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return "", true
+		case err != nil:
+			log.Printf("portal: cost report user lookup failed for %q: %v", id, err)
+		default:
+			if label := userLabel(u, false); label != "" {
+				return label, false
+			}
+		}
 	}
-	return id, false
+	return shortUserID(id), false
+}
+
+// shortUserID is the neutral label of a user without a display name.
+func shortUserID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }
 
 // vendorCostServiceLabel is a service's current name (else the id); deleted is
@@ -415,42 +451,33 @@ func (s *Service) vendorCostServiceLabel(ctx context.Context, id string) (string
 }
 
 // addSubscriptionFigures adds a priced subscription's value line and either
-// its credit period (a credit plan) or its window control figures. Best
-// effort like every vendor total: a failed read leaves a block out.
-func (s *Service) addSubscriptionFigures(ctx context.Context, acc routing.VendorAccount, q VendorCostQuery, dto *VendorCostReportDTO) {
-	if s.routes == nil {
+// its credit period (a credit plan) or its window control figures, from the
+// plan vp already read (prices and usage snapshot). Best effort like every
+// vendor total: a failed read leaves a block out. None of the three can be
+// narrowed below a day: the value line covers a whole local month, each
+// window figure a whole window, the credit block the snapshot's period.
+func (s *Service) addSubscriptionFigures(vp *vendorPricer, acc routing.VendorAccount, q VendorCostQuery, dto *VendorCostReportDTO) {
+	plan := vp.plan(vp.account(acc.ID))
+	if plan == nil {
 		return
 	}
-	prices, err := s.routes.VendorAccountPrices(ctx, acc.ID)
-	if err != nil {
-		log.Printf("portal: cost report prices of %q failed: %v", acc.ID, err)
-		return
-	}
-	if len(prices) == 0 {
-		return
-	}
-	vp := s.newVendorPricer(ctx)
-	dto.Subscription = s.subscriptionValue(ctx, acc, q, prices, vp.usdPerEUR())
-	snap, ok, err := s.routes.VendorAccountUsageByID(ctx, acc.ID)
-	if err != nil {
-		log.Printf("portal: cost report usage snapshot of %q failed: %v", acc.ID, err)
-	}
-	if ok {
-		if limit, credit := creditPlanLimit(snap); credit {
-			dto.Credits = s.creditPeriod(snap, limit, prices, vp.usdPerEUR())
-			return
+	dto.Subscription = s.subscriptionValue(vp, acc, q, plan.prices)
+	if plan.credit {
+		if plan.snap != nil {
+			dto.Credits = s.creditPeriod(*plan.snap, plan.limit, plan.prices, vp.usdPerEUR())
 		}
+		return
 	}
-	dto.Windows = s.windowControls(ctx, vp, acc, q, prices)
+	dto.Windows = s.windowControls(vp, plan, q)
 }
 
 // subscriptionValue is the value line of the local month the report ends in.
-func (s *Service) subscriptionValue(ctx context.Context, acc routing.VendorAccount, q VendorCostQuery, prices []routing.VendorAccountPrice, usdPerEUR float64) *VendorSubscriptionValueDTO {
+func (s *Service) subscriptionValue(vp *vendorPricer, acc routing.VendorAccount, q VendorCostQuery, prices []routing.VendorAccountPrice) *VendorSubscriptionValueDTO {
 	loc := time.FixedZone("", q.TZOffsetMinutes*60)
 	end := q.To.In(loc)
 	start := time.Date(end.Year(), end.Month(), 1, 0, 0, 0, 0, loc)
-	last := start.AddDate(0, 1, 0).Add(-time.Microsecond)
-	totals, err := s.vendorCostTotals(ctx, usage.Query{ScopeAll: true, AccountID: acc.ID, From: start.UTC(), To: last.UTC()}, "")
+	last := start.AddDate(0, 1, 0).Add(-time.Nanosecond)
+	totals, err := s.vendorCostTotals(vp, usage.Query{ScopeAll: true, AccountID: acc.ID, From: start.UTC(), To: last.UTC()}, "")
 	if err != nil {
 		log.Printf("portal: cost report month total of %q failed: %v", acc.ID, err)
 		return nil
@@ -469,7 +496,7 @@ func (s *Service) subscriptionValue(ctx context.Context, acc routing.VendorAccou
 	}
 	inPriceCurrency, convertible := equiv, true
 	if price.Currency != vendorCostUnitUSD {
-		if usdPerEUR > 0 {
+		if usdPerEUR := vp.usdPerEUR(); usdPerEUR > 0 {
 			inPriceCurrency = equiv / usdPerEUR
 		} else {
 			convertible = false
@@ -504,54 +531,66 @@ func (s *Service) creditPeriod(snap routing.VendorAccountUsage, limit float64, p
 }
 
 // windowControls is the control figure of every window that overlaps the
-// range, in reset order. A window's own requests (those carrying its reset)
-// are priced through priceVendorBuckets like every other total.
-func (s *Service) windowControls(ctx context.Context, vp *vendorPricer, acc routing.VendorAccount, q VendorCostQuery, prices []routing.VendorAccountPrice) []VendorWindowControlDTO {
-	plan := vp.plan(vendorAccountInfo{acc: acc, found: true})
-	if plan == nil || plan.credit {
-		return nil
-	}
+// range, in reset order, priced with vp like every other total. A window's
+// gateway cost covers its whole span (see VendorWindowControlDTO), so a range
+// narrower than a window still reports the whole window.
+func (s *Service) windowControls(vp *vendorPricer, plan *subscriptionPlan, q VendorCostQuery) []VendorWindowControlDTO {
+	ctx, id := vp.ctx, plan.info.acc.ID
 	vp.windows(plan)
-	var picked []int
-	for i, per := range plan.periods {
+	// Copies: pricing may insert windows into plan.periods, so indices are
+	// looked up again per window.
+	var picked []costPeriod
+	for _, per := range plan.periods {
 		if per.End.After(q.From) && !per.Start.After(q.To) {
-			picked = append(picked, i)
+			picked = append(picked, per)
 		}
 	}
 	if len(picked) == 0 {
 		return nil
 	}
-	first, last := plan.periods[picked[0]], plan.periods[picked[len(picked)-1]]
-	wq := usage.Query{ScopeAll: true, AccountID: acc.ID, From: first.Start.Add(-vendorWindowLookbehind), To: last.End}
+	wq := usage.Query{ScopeAll: true, AccountID: id, From: picked[0].Start.Add(-vendorWindowLookbehind), To: picked[len(picked)-1].End}
 	buckets, err := s.usage.VendorTokenSums(ctx, wq, "")
 	if err != nil {
-		log.Printf("portal: cost report window rows of %q failed: %v", acc.ID, err)
+		log.Printf("portal: cost report window rows of %q failed: %v", id, err)
 		return nil
 	}
 	byWindow := map[int64][]usage.VendorTokenBucket{}
+	var bare []usage.VendorTokenBucket
 	for _, b := range buckets {
-		if b.WindowResetAt != nil {
-			k := b.WindowResetAt.UTC().UnixNano()
-			byWindow[k] = append(byWindow[k], b)
+		if b.WindowResetAt == nil {
+			bare = append(bare, b)
+			continue
 		}
+		k := b.WindowResetAt.UTC().UnixNano()
+		byWindow[k] = append(byWindow[k], b)
 	}
 	out := make([]VendorWindowControlDTO, 0, len(picked))
-	for _, i := range picked {
-		per := plan.periods[i]
-		price, ok := priceAt(prices, per.Start)
-		if !ok || !finite(price.MonthlyPrice) || price.MonthlyPrice < 0 {
+	for _, per := range picked {
+		i := plan.periodIndex(per.End)
+		price, ok := priceAt(plan.prices, per.Start)
+		if i < 0 || !ok || !finite(price.MonthlyPrice) || price.MonthlyPrice < 0 {
 			continue
 		}
 		c := vp.calibration(plan, i)
 		rise := finiteOrZero(max(0, c.LastPct-c.FirstPct))
 		observed, unit := toEURIfPossible(rise/100*windowPrice(price.MonthlyPrice, per.Minutes), price.Currency, vp.usdPerEUR())
-		var gateway float64
+		var sums vendorCostSums
 		if list := byWindow[per.End.UnixNano()]; len(list) > 0 {
-			sums := s.priceVendorBuckets(ctx, wq, "", list)[""]
-			gateway = sums.CostUSD
-			if unit == vendorCostUnitEUR {
-				gateway = sums.CostEUR
-			}
+			sums = sums.plus(vp.priceBuckets(wq, "", list)[""])
+		}
+		// Window-less rows created in the window's span (from its start, or
+		// the previous window's reset if later, to its reset) are priced by
+		// the same per-row rule and counted here too.
+		lower := per.Start
+		if i > 0 && plan.periods[i-1].End.After(lower) {
+			lower = plan.periods[i-1].End
+		}
+		if bucketsOverlap(bare, lower, per.End) {
+			sums = sums.plus(s.windowlessCost(vp, wq, lower, per.End))
+		}
+		gateway := sums.CostUSD
+		if unit == vendorCostUnitEUR {
+			gateway = sums.CostEUR
 		}
 		observed, gateway = finiteOrZero(observed), finiteOrZero(gateway)
 		out = append(out, VendorWindowControlDTO{
@@ -564,4 +603,35 @@ func (s *Service) windowControls(ctx context.Context, vp *vendorPricer, acc rout
 		return nil
 	}
 	return out
+}
+
+// bucketsOverlap reports whether any bucket has rows that may lie in [lo, hi).
+func bucketsOverlap(list []usage.VendorTokenBucket, lo, hi time.Time) bool {
+	for _, b := range list {
+		if b.FirstAt.Before(hi) && !b.LastAt.Before(lo) {
+			return true
+		}
+	}
+	return false
+}
+
+// windowlessCost prices the window-less rows of wq created in [lo, hi).
+func (s *Service) windowlessCost(vp *vendorPricer, wq usage.Query, lo, hi time.Time) vendorCostSums {
+	sq := wq
+	sq.TimeFrom, sq.TimeTo = lo, hi.Add(-time.Nanosecond)
+	got, err := s.usage.VendorTokenSums(vp.ctx, sq, "")
+	if err != nil {
+		log.Printf("portal: cost report window-less rows of %q failed: %v", wq.AccountID, err)
+		return vendorCostSums{}
+	}
+	bare := got[:0]
+	for _, b := range got {
+		if b.WindowResetAt == nil {
+			bare = append(bare, b)
+		}
+	}
+	if len(bare) == 0 {
+		return vendorCostSums{}
+	}
+	return vp.priceBuckets(sq, "", bare)[""]
 }

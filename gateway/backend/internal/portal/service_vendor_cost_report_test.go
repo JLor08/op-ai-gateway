@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
 	"strings"
 	"testing"
@@ -464,5 +465,206 @@ func TestAttachVendorCostEvidence(t *testing.T) {
 	r = usageRowsByID(t, svc)["k"]
 	if r.VendorCostMethod != string(vendorCostAPIPrice) || r.VendorCostFactor != nil || r.VendorCostEvidenceUSD != nil {
 		t.Errorf("api-key row = %+v, want no evidence", r)
+	}
+
+	// A row of a window not established yet borrows W1's factor and evidence.
+	events := append(learnedWindow("a", at(2, 10, 0), resW1, weekMinutes, 1), subRow("f", at(9, 10, 0), 1, 3, &resW2, weekMinutes))
+	svc = subscriptionService(t, 1.10, []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil)}, events...)
+	r = usageRowsByID(t, svc)["f"]
+	if r.VendorCostMethod != string(vendorCostFallbackLearn) || r.VendorCostFactor == nil || !near(*r.VendorCostFactor, 1) ||
+		r.VendorCostEvidenceUSD == nil || !near(*r.VendorCostEvidenceUSD, 6) {
+		t.Errorf("fallback row = %+v, want fallback_learned with W1's factor 1 and evidence $6", r)
+	}
+}
+
+// Fix round 1, Important #1: from and to snap to whole local days, so an
+// operator cannot narrow the range to time other users' requests.
+func TestVendorAccountCostsSnapsToWholeDays(t *testing.T) {
+	e := newCostEnv(t)
+	e.row("m", vendorMemberID, "", 1000, time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC))
+	e.row("n", vendorMemberID, "", 2000, time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC))
+	e.row("e", vendorMemberID, "", 4000, time.Date(2026, 12, 2, 20, 0, 0, 0, time.UTC))
+	e.row("late", vendorMemberID, "", 8000, time.Date(2026, 12, 2, 23, 30, 0, 0, time.UTC)) // Dec 3 at UTC+1
+	owner := token(vendorAuthzOwnerID)
+	noon := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	narrow := VendorCostQuery{Period: "day", By: "user", From: noon.Add(-time.Second), To: noon.Add(time.Second)}
+	dto, err := e.svc.VendorAccountCosts(e.ctx, owner, e.acc.ID, narrow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dto.Rows) != 1 || dto.Rows[0].Requests != 4 || dto.Rows[0].OutputTokens != 15000 ||
+		len(dto.Breakdown) != 1 || dto.Breakdown[0].Requests != 4 {
+		t.Errorf("a two-second range = rows %+v breakdown %+v, want the whole day (4 requests)", dto.Rows, dto.Breakdown)
+	}
+
+	// At UTC+1 the same instants are Dec 2 13:00 local: the local day ends at
+	// Dec 2 23:00 UTC, so the 23:30 UTC row (Dec 3 local) is out.
+	narrow.TZOffsetMinutes = 60
+	dto, err = e.svc.VendorAccountCosts(e.ctx, owner, e.acc.ID, narrow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dto.Rows) != 1 || dto.Rows[0].PeriodStart != "2026-12-02" || dto.Rows[0].Requests != 3 || dto.Rows[0].OutputTokens != 7000 {
+		t.Errorf("a two-second range at UTC+1 = %+v, want local Dec 2 (3 requests)", dto.Rows)
+	}
+}
+
+// Fix round 1, minor 4: a user without a display name is labelled by an id
+// prefix, never by the e-mail address (the owner is not an admin).
+func TestVendorAccountCostsUserLabelHidesEmail(t *testing.T) {
+	e := newCostEnv(t)
+	if err := e.dir.CreateUser(e.ctx, store.User{
+		ID: "usr_noname_1234", Email: "secret.person@example.test", Role: "user", Status: store.UserStatusActive,
+		CreatedAt: e.now, UpdatedAt: e.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.row("x", "usr_noname_1234", "", 1000, time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC))
+	dto, err := e.svc.VendorAccountCosts(e.ctx, token(vendorAuthzOwnerID), e.acc.ID, decemberQuery("day", "user"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dto.Breakdown) != 1 || dto.Breakdown[0].Label != "usr_nona" || dto.Breakdown[0].Deleted {
+		t.Errorf("breakdown = %+v, want the label usr_nona", dto.Breakdown)
+	}
+	if raw, _ := json.Marshal(dto); strings.Contains(string(raw), "@") {
+		t.Errorf("the report carries an e-mail address: %s", raw)
+	}
+	// The admin Activity groups keep their e-mail fallback.
+	if got := e.svc.usageGroupLabel(e.ctx, "user", "usr_noname_1234"); got != "secret.person@example.test" {
+		t.Errorf("usageGroupLabel = %q, want the e-mail (unchanged)", got)
+	}
+}
+
+// Fix round 1, minor 6: an api-key account's report totals equal the
+// Activity stats of the same rows.
+func TestVendorAccountCostsAPIKeyMatchesStats(t *testing.T) {
+	e := newCostEnv(t)
+	for i := range 5 {
+		e.row(fmt.Sprintf("k%d", i), vendorAuthzOwnerID, "", 1000*(i+1), time.Date(2026, 12, 2+i, 10, 0, 0, 0, time.UTC))
+	}
+	owner := token(vendorAuthzOwnerID)
+	dto, err := e.svc.VendorAccountCosts(e.ctx, owner, e.acc.ID, decemberQuery("week", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cost, equiv float64
+	for _, r := range dto.Rows {
+		if r.CostUnit != "USD" {
+			t.Fatalf("row %+v, want USD (no currency factor)", r)
+		}
+		cost, equiv = cost+r.Cost, equiv+r.APIEquivUSD
+	}
+	stats, err := e.svc.UsageStats(owner, usage.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !near(cost, stats.Totals.TotalVendorCostUSD) || !near(equiv, stats.Totals.TotalAPIEquivUSD) || cost == 0 {
+		t.Errorf("report cost %v / USD %v, stats %v / %v", cost, equiv, stats.Totals.TotalVendorCostUSD, stats.Totals.TotalAPIEquivUSD)
+	}
+}
+
+// Fix round 1, minor 6: with a non-zero offset the report's local days (one
+// straddling a price change) still add up to the Activity stats of the same,
+// snapped range.
+func TestVendorAccountCostsWithOffsetMatchesStats(t *testing.T) {
+	manual := 2.0
+	prices := []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, &manual), eurPrice("p2", at(3, 12, 0), 200, &manual)}
+	svc := subscriptionService(t, 1.10, prices,
+		subRow("eve", at(2, 23, 30), 1, -1, nil, 0), // Dec 3 at UTC+1
+		subRow("before", at(3, 10, 0), 2, -1, nil, 0),
+		subRow("after", at(3, 14, 0), 3, -1, nil, 0),
+		subRow("late", at(3, 23, 30), 4, -1, nil, 0), // Dec 4 at UTC+1
+	)
+	q, err := normalizeVendorCostQuery(VendorCostQuery{Period: "day", TZOffsetMinutes: 60, From: at(1, 0, 0), To: at(31, 0, 0)}, svc.costNow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dto, err := svc.vendorCostReport(context.Background(), subAccount(t, svc), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dto.Rows) != 2 || dto.Rows[0].PeriodStart != "2026-12-03" || dto.Rows[0].Requests != 3 || dto.Rows[1].PeriodStart != "2026-12-04" {
+		t.Fatalf("rows = %+v, want local Dec 3 (3 requests) and Dec 4", dto.Rows)
+	}
+	stats, err := svc.UsageStats(vendorStatsPrincipal, usage.Query{From: q.From, To: q.To})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total := dto.Rows[0].Cost + dto.Rows[1].Cost; !near(total, stats.Totals.TotalVendorCostEUR) || total == 0 {
+		t.Errorf("report total %v, stats %v", total, stats.Totals.TotalVendorCostEUR)
+	}
+}
+
+// Fix round 1, minor 2: a window's gateway cost includes the window-less rows
+// created inside it (priced with the fallback factor), not only the rows that
+// carry its reset.
+func TestVendorCostReportWindowCountsWindowlessRows(t *testing.T) {
+	r2 := resW2
+	events := append(controlWindowEvents(),
+		subRow("w2", at(9, 10, 0), 1, 3, &r2, weekMinutes), // W2, fallback to W1's factor 1
+		subRow("bare", at(10, 10, 0), 2, -1, nil, 0),       // no window, in W2's span: fallback, factor 1
+	)
+	svc := subscriptionService(t, 1.10, []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil)}, events...)
+	dto, err := svc.vendorCostReport(context.Background(), subAccount(t, svc), decemberQuery("month", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dto.Windows) != 2 {
+		t.Fatalf("windows = %+v, want W1 and W2", dto.Windows)
+	}
+	wp := wantWindowPrice(100, weekMinutes)
+	if w := dto.Windows[1]; w.ResetAt != "2026-12-15T00:00:00Z" || !near(w.GatewayCost, 3*1.0/100*wp) {
+		t.Errorf("W2 = %+v, want gateway cost %v ($1 windowed + $2 window-less)", w, 3*1.0/100*wp)
+	}
+	if w := dto.Windows[0]; !near(w.GatewayCost, 8*1.0/100*wp) {
+		t.Errorf("W1 = %+v, want gateway cost %v", w, 8*1.0/100*wp)
+	}
+	if total := dto.Rows[0].Cost; !near(total, 11*1.0/100*wp) {
+		t.Errorf("month cost %v, want %v (the windows add up to the rows)", total, 11*1.0/100*wp)
+	}
+}
+
+// costReadCounter counts the per-account reads a report makes.
+type costReadCounter struct {
+	routing.Store
+	accounts, prices, snapshots int
+}
+
+func (c *costReadCounter) VendorAccountByID(ctx context.Context, id string) (routing.VendorAccount, error) {
+	c.accounts++
+	return c.Store.VendorAccountByID(ctx, id)
+}
+
+func (c *costReadCounter) VendorAccountPrices(ctx context.Context, id string) ([]routing.VendorAccountPrice, error) {
+	c.prices++
+	return c.Store.VendorAccountPrices(ctx, id)
+}
+
+func (c *costReadCounter) VendorAccountUsageByID(ctx context.Context, id string) (routing.VendorAccountUsage, bool, error) {
+	c.snapshots++
+	return c.Store.VendorAccountUsageByID(ctx, id)
+}
+
+// Fix round 1, minor 3: one report reads the account, its prices and its
+// usage snapshot once each, however many windows it shows.
+func TestVendorCostReportReadsAccountOnce(t *testing.T) {
+	r2 := resW2
+	events := append(controlWindowEvents(), subRow("w2", at(9, 10, 0), 1, 3, &r2, weekMinutes))
+	svc := subscriptionService(t, 1.10, []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil)}, events...)
+	acc := subAccount(t, svc)
+	counter := &costReadCounter{Store: svc.routes}
+	svc.routes = counter
+	dto, err := svc.vendorCostReport(context.Background(), acc, decemberQuery("week", "model"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dto.Windows) != 2 || dto.Subscription == nil {
+		t.Fatalf("report = %+v, want two windows and the value line", dto)
+	}
+	t.Logf("reads: account %d, prices %d, snapshot %d", counter.accounts, counter.prices, counter.snapshots)
+	if counter.accounts > 1 || counter.prices != 1 || counter.snapshots != 1 {
+		t.Errorf("reads: account %d, prices %d, snapshot %d; want at most 1, 1, 1", counter.accounts, counter.prices, counter.snapshots)
 	}
 }

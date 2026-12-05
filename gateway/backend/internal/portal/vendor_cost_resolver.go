@@ -196,6 +196,7 @@ type subscriptionPlan struct {
 	periods []costPeriod // End ascending
 	indexed bool         // window plan: periods loaded
 	calibs  map[windowKey]windowCalibration
+	snap    *routing.VendorAccountUsage // the usage snapshot read with the plan; nil without one
 }
 
 // plan loads the account's subscription plan once per call; nil for an
@@ -222,6 +223,7 @@ func (vp *vendorPricer) plan(info vendorAccountInfo) *subscriptionPlan {
 	if snap, ok, err := s.routes.VendorAccountUsageByID(vp.ctx, info.acc.ID); err != nil {
 		log.Printf("portal: vendor cost usage snapshot of %q failed: %v", info.acc.ID, err)
 	} else if ok {
+		p.snap = &snap
 		if limit, ok := creditPlanLimit(snap); ok {
 			p.credit, p.limit = true, limit
 			p.periods = vp.creditPeriods(info.acc.ID, snap.SpendResetAt, limit)
