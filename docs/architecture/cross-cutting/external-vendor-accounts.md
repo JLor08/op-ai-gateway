@@ -2075,7 +2075,8 @@ What a vendor request costs in vendor terms is a **separate, read-time** figure,
 admin's overrides. The base is the **admin price list** (below) when one is stored, else the
 **embedded snapshot** `litellm_snapshot.json`: a filtered copy of LiteLLM's
 `model_prices_and_context_window.json` at a pinned source commit (`_meta.source_commit`,
-`fetched_at`), reduced to `chat`-mode models of the providers `openai`, `anthropic`,
+`fetched_at`), reduced to the text models (LiteLLM `mode` `chat` or `responses`, the latter
+being the Responses-only Codex and `-pro` families) of the providers `openai`, `anthropic`,
 `gemini`, `xai` and `openrouter` and to the six numeric price fields (input, output,
 cache read, cache write, and the input/output price above 200k tokens). Prices are USD
 per token. `make update-model-prices` (`scripts/update-model-prices.sh`) regenerates the

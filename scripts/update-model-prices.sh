@@ -9,7 +9,10 @@
 # LiteLLM price table (MIT licensed, data only). The upstream file is fetched
 # at a pinned commit into a fresh temporary directory, filtered with jq, and
 # only the filtered result is written into the repository. Nothing from the
-# download is ever executed.
+# download is ever executed. The filter keeps text models (LiteLLM mode "chat"
+# or "responses"; the Codex and pro families are responses-only) of the
+# providers openai, anthropic, gemini, xai and openrouter, with their price
+# fields only.
 #
 # Override the pinned commit with LITELLM_COMMIT=<sha>.
 #
@@ -39,7 +42,7 @@ jq -S --arg commit "$LITELLM_COMMIT" --arg at "$FETCHED_AT" '
       to_entries
       | map(select(.key != "sample_spec"
                    and (.value | type) == "object"
-                   and .value.mode == "chat"
+                   and (.value.mode == "chat" or .value.mode == "responses")
                    and (.value.litellm_provider as $p
                         | ["openai", "anthropic", "gemini", "xai", "openrouter"] | index($p))))
       | map({key: .key,

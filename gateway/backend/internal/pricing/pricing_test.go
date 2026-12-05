@@ -195,3 +195,10 @@ func TestOverrideZeroIsPriced(t *testing.T) {
 		t.Fatal("explicit zero override must count as priced")
 	}
 }
+
+func TestEmbeddedPricesResponsesModeCodexModel(t *testing.T) {
+	p, ok := Embedded().Lookup("openai", "gpt-5-codex", "")
+	if !ok || p.InputPerToken <= 0 || p.OutputPerToken <= 0 {
+		t.Fatalf("gpt-5-codex missing or zero in embedded snapshot: %+v ok=%v", p, ok)
+	}
+}

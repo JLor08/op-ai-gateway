@@ -84,3 +84,33 @@ func TestFromJSONVersionIncludesSource(t *testing.T) {
 		t.Fatalf("override version = %q", withO.Version())
 	}
 }
+
+func TestFilterLiteLLMKeepsResponsesModeAndDropsNonTextModes(t *testing.T) {
+	raw := `{
+  "codex-x": {"mode": "responses", "litellm_provider": "openai", "input_cost_per_token": 1.25e-6, "output_cost_per_token": 1e-5},
+  "chat-x": {"mode": "chat", "litellm_provider": "openai", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+  "embed-x": {"mode": "embedding", "litellm_provider": "openai", "input_cost_per_token": 1e-7},
+  "image-x": {"mode": "image_generation", "litellm_provider": "openai", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}
+}`
+	filtered, n, err := FilterLiteLLM([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Models map[string]map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(filtered, &f); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 || len(f.Models) != 2 {
+		t.Fatalf("models = %v, want codex-x and chat-x", f.Models)
+	}
+	if e, ok := f.Models["codex-x"]; !ok || e["output_cost_per_token"] != 1e-5 {
+		t.Fatalf("responses-mode entry not kept: %v", f.Models)
+	}
+	for _, dropped := range []string{"embed-x", "image-x"} {
+		if _, ok := f.Models[dropped]; ok {
+			t.Fatalf("%s kept", dropped)
+		}
+	}
+}

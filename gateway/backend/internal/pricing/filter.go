@@ -14,19 +14,23 @@ import (
 // an admin-loaded LiteLLM list and the embedded snapshot share one shape.
 var (
 	filterProviders = map[string]bool{"openai": true, "anthropic": true, "gemini": true, "xai": true, "openrouter": true}
-	filterFields    = []string{
+	// filterModes are the LiteLLM modes of text models: "responses" covers
+	// the Codex and pro families that LiteLLM lists for the Responses API
+	// only.
+	filterModes  = map[string]bool{"chat": true, "responses": true}
+	filterFields = []string{
 		"input_cost_per_token", "output_cost_per_token",
 		"cache_read_input_token_cost", "cache_creation_input_token_cost",
 		"input_cost_per_token_above_200k_tokens", "output_cost_per_token_above_200k_tokens",
 	}
 )
 
-// ErrNoModels is returned by FilterLiteLLM when no chat model of a known
+// ErrNoModels is returned by FilterLiteLLM when no text model of a known
 // provider could be read from the input.
 var ErrNoModels = errors.New("pricing: no usable models in price list")
 
 // FilterLiteLLM reduces a raw LiteLLM model_prices_and_context_window.json to
-// the filtered snapshot shape: chat-mode models of the providers openai,
+// the filtered snapshot shape: chat- and responses-mode models of the providers openai,
 // anthropic, gemini, xai and openrouter, with the provider and the numeric
 // price fields only. _meta carries an empty source_commit and the current time
 // as fetched_at. It returns the filtered JSON and the model count, and
@@ -61,7 +65,7 @@ func FilterLiteLLM(raw []byte) ([]byte, int, error) {
 	return filtered, len(models), nil
 }
 
-// filterEntry keeps a chat-mode entry of a known provider with its numeric
+// filterEntry keeps a chat- or responses-mode entry of a known provider with its numeric
 // price fields.
 func filterEntry(rawEntry json.RawMessage) (map[string]any, bool) {
 	var entry map[string]json.RawMessage
@@ -69,7 +73,7 @@ func filterEntry(rawEntry json.RawMessage) (map[string]any, bool) {
 		return nil, false
 	}
 	var mode, provider string
-	if json.Unmarshal(entry["mode"], &mode) != nil || mode != "chat" {
+	if json.Unmarshal(entry["mode"], &mode) != nil || !filterModes[mode] {
 		return nil, false
 	}
 	if json.Unmarshal(entry["litellm_provider"], &provider) != nil || !filterProviders[provider] {
