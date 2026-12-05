@@ -169,14 +169,8 @@ func (s *Server) vendorCostGate(ctx context.Context, token *auth.Token, req infe
 		if !ok {
 			return target, readings, nil
 		}
-		refusal := &VendorCostLimitError{Kind: blocked.Kind, Reading: blocked}
+		refusal := s.newVendorCostRefusal(ctx, token, target, blocked, first == nil)
 		if first == nil {
-			// Only the first refusal can reach the client with an account
-			// total's sentence (a later member's ends in first), so only it
-			// asks who operates the account.
-			if blocked.Kind == portal.VendorLimitTotal {
-				refusal.Operator = s.vendorAccountOperator(ctx, *token, target)
-			}
 			first = refusal
 		}
 		switch blocked.Kind {
@@ -201,6 +195,18 @@ func (s *Server) vendorCostGate(ctx context.Context, token *auth.Token, req infe
 		slog.Debug("vendor cost limit reached; moving to the next group member", "kind", blocked.Kind, "group", target.VendorGroupID, "lost", target.VendorAccountID, "account", member.VendorAccountID, "model", req.Model)
 		target = member
 	}
+}
+
+// newVendorCostRefusal is the refusal for the blocked reading of target's
+// account. Only the first refusal of a request can reach the client with an
+// account total's sentence (a later member's ends in the first), so only it
+// (isFirst) asks who operates the account.
+func (s *Server) newVendorCostRefusal(ctx context.Context, token *auth.Token, target routing.Target, blocked portal.VendorLimitReading, isFirst bool) *VendorCostLimitError {
+	refusal := &VendorCostLimitError{Kind: blocked.Kind, Reading: blocked}
+	if isFirst && blocked.Kind == portal.VendorLimitTotal {
+		refusal.Operator = s.vendorAccountOperator(ctx, *token, target)
+	}
+	return refusal
 }
 
 // logVendorLimitsReadFailure Warns, throttled per account, that the limits of
