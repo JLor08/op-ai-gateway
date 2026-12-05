@@ -9,7 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"op-ai-gateway/internal/routing"
-	"op-ai-gateway/internal/storeerr"
+	"op-ai-gateway/internal/store"
 	"strconv"
 	"strings"
 	"sync"
@@ -166,7 +166,7 @@ func (s *Service) recordCreditReading(ctx context.Context, snap routing.VendorAc
 		reset := snap.SpendResetAt.UTC().Truncate(time.Second)
 		reading.SpendResetAt = &reset
 	}
-	if err := s.routes.AppendVendorCreditReading(ctx, reading); err != nil && !errors.Is(err, storeerr.ErrConflict) {
+	if err := s.routes.AppendVendorCreditReading(ctx, reading); err != nil && !errors.Is(err, store.ErrConflict) {
 		slog.Debug("vendor credit reading write failed", "account", snap.AccountID, "err", err)
 	}
 	if s.vendorAutoPulls.pruneDue(now) {
