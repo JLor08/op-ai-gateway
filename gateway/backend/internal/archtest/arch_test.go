@@ -126,6 +126,7 @@ var allowedDeps = map[string][]string{
 		"internal/provider",
 		"internal/routing",
 		"internal/store",
+		"internal/storeerr",
 		"internal/theme",
 		"internal/ttlcache",
 		"internal/usage",
