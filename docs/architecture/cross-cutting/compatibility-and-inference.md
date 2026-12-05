@@ -4317,8 +4317,9 @@ with a slow first byte, a long buffered completion) carries the old period's uti
 past; the next response corrects it.
 
 **Success (2xx, `/v1/messages`).** `LimitStanding.Fullest` picks the reading to describe: highest utilization, ties to
-the later reset, then to the fixed order. It reports no reading when the standing is empty or any reading failed, because
-a partial picture could name the wrong limit; no gateway header is then written and §9.3's headers stay as they were. A
+the later reset, then to the fixed order. It reports no reading when the standing is empty or any energy reading failed,
+because a partial picture could name the wrong limit; no gateway header is then written and §9.3's headers stay as they were.
+A failed vendor cost reading is only skipped (*Vendor cost limits*, below). A
 principal with no quota or budget is unaffected byte for byte. `attachPrincipalLimitStanding`
 (`principal_limit_headers.go`) runs as the last header step at the three attach points of §9.3: the native passthrough on
 any 2xx before the status line, and on the translate path (through `attachTranslatedUsageLimits`) the buffered JSON
@@ -4378,8 +4379,48 @@ stop retrying into a block that holds until the period resets. `/v1/responses` i
 budget denial is Codex's 429 `usage_limit_reached`, see [§9.6](#96-codex-display-of-the-gateways-own-limits). The rate
 denial keeps its `Retry-After` and no `X-Should-Retry`.
 
+**Vendor cost limits** ([ADR-127](../09-architecture-decisions.md#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback),
+[External Vendor Accounts §5.7](external-vendor-accounts.md#57-limits)). The limits of the vendor account that serves the
+request reach the same display, with a tolerance band the energy limits do not have:
+
+- **Readings after resolve, not at admission.** `resolveTarget` turns the readings of the vendor cost check into
+  `LimitReading`s of kind `vendor_cost` (used and cap in the limit's currency, the period, the reset, `TolerancePct`) and
+  sets them on the request's standing (`setServedVendorStanding`). Each resolve replaces the previous vendor readings, so
+  after a declined native passthrough or a group failover the standing describes the account that finally serves the
+  request, and nothing for a self-hosted one. `handleAnthropicMessages` (and `handleOpenAIResponses`) now always installs a
+  standing, so a principal without energy limits still gets its vendor readings. The standing holds the energy readings
+  first (request quota, token quota, cost budget), then the vendor readings (budget, per-user, total).
+- **Failure.** A failed vendor reading is skipped. A failed energy reading still suppresses everything, the vendor
+  readings and the status-only form below included.
+- **The band.** A vendor reading is breached only at `used / cap ≥ 1 + tolerance/100`, the portal's own comparison. In the
+  band (at or past the cap, not breached) `overage-utilization` is the **true** floored ratio, `1.05` for 105 %, instead of
+  the 0.99 clamp; the threshold is then `0.95` and the status `allowed_warning`. Below the cap the clamp is unchanged.
+- **A total shown as a status only.** A non-operator may see an account total's figures only while the owner shares usage
+  with members. The gateway reads that entitlement from `rateLimitFiguresEntitled` (the owner, the share opt-in, or a
+  manager of the account; cached 60 s, fail-closed) and otherwise marks the total `HideFigures`: it is never the
+  percentage source of `Fullest`. When such a total is at or past its cap and the fullest reading is not itself a vendor
+  reading in its band, `writeStatusOnlyStanding` writes `status` and `overage-status` `allowed_warning`,
+  `overage-surpassed-threshold: 1`, `representative-claim: overage` and both resets, and no utilization. The per-user cap
+  and the budget are the principal's own figures and are never hidden.
+- **The refusal** is this section's block with the vendor code and sentence (`writeLimitBlockedAs`): code
+  `limit.vendor_cost_exceeded`, the per-kind sentence of External Vendor Accounts §5.7 without a reset in it, and the same
+  headers (the overage period `daily`, `weekly` or `monthly`). It happens after resolve, so it reaches any flavor; the
+  other flavors answer the `apierror` envelope with the same code, `429` and `X-Should-Retry: false`.
+
+Verified in Claude Code 2.1.335 with a loopback stub and an isolated `CLAUDE_CONFIG_DIR` (`claude -p "say ok"
+--output-format stream-json --verbose --max-turns 1` with a JWT-shaped `ANTHROPIC_AUTH_TOKEN`, then the TUI in tmux):
+
+- `overage-utilization: 1.05` with threshold `0.95` and `allowed_warning` produced `rate_limit_event` `utilization: 1.05`,
+  `surpassedThreshold: 0.95`; the TUI footer read `You've used 105% of your usage credits · resets …`, and further prompts in
+  the same session were sent and answered. Claude Code does not clamp the overage window, so the band shows its true ratio.
+- Without utilization and threshold the client downgraded `allowed_warning` to `allowed` and showed nothing. With
+  `overage-surpassed-threshold: 1` it kept `allowed_warning` and the footer read `Approaching usage credit limit · resets …`
+  with no figure (a threshold of 1 or more is not printed), and the next prompt was still answered. That is the status-only
+  form.
+
 **Memory driver.** It holds no `usage_events`, so every aggregate is zero and a configured principal reads 0 %, which
-matches what enforcement sees (quotas and budgets are a persistent-store feature).
+matches what enforcement sees (quotas and budgets are a persistent-store feature). Vendor cost readings are the exception:
+they read the in-memory usage recorder, so they show the spend since the last restart.
 
 **End to end.** Run against Claude Code 2.1.328 with a sqlite-mode gateway and a stub upstream. The gateway's own
 response at 88 % of a daily token quota carried `allowed_warning` with threshold `0.75`. Claude Code's overage
@@ -4511,7 +4552,7 @@ after the relay and the cache attach and before the status line; and on the tran
 `attachTranslatedCodexUsageLimits` (which runs `attachCodexRateLimitWindows` first, unless the gateway's limit takes over, below), the buffered JSON answer and the SSE
 header block written with the 200. A token without `send_usage_limits` gets nothing. It changes only the client header set, never the upstream set that `recordUsage`, the window
 caches and the vendor usage scrape read. `LimitStanding.Fullest` picks the reading as in §9.4 (highest utilization, ties to
-the later reset, then the fixed order; none when the standing is empty or any reading failed). Nothing is written when it
+the later reset, then the fixed order; none when the standing is empty or any energy reading failed). Nothing is written when it
 reports none, or when the reading's reset is not after the moment of writing: a response that outlives the period boundary
 stays headerless, and the next one corrects it (§9.4 writes the stale reset there; Codex would show a reset in the past).
 Otherwise `writeCodexLimitStanding` writes the primary window of the default family:
@@ -4529,7 +4570,8 @@ There is no secondary window, no `x-codex-credits-balance` and no `x-codex-activ
 `daily 62% left` (an hourly limit takes the fallback label `usage`), the `/status` row
 `OP AI Gateway token quota Daily limit: […] 62% left (resets …)`, its warnings at 75, 90 and 95 %, and no popup.
 
-**Precedence with §9.5.** Fresh figures win whole; cached ones yield from 75 %. The gateway writes nothing when, after §9.5's
+**Precedence with §9.5.** Fresh figures win whole, except against a vendor cost limit in its band (*Vendor cost limits*,
+below); cached ones yield from 75 %. The gateway writes nothing when, after §9.5's
 relay or cache attach, the client header set already carries any Codex rate-limit header (`hasCodexRateLimitHeader`, over the family
 of §6): one family per response leaves room for only one of the two, and fresh vendor figures stay exactly as ADR-108 writes them.
 `retry-after` and `x-should-retry` are not in the family and do not count.
@@ -4574,6 +4616,37 @@ uses native passthrough (`vendorAccountTarget`, `vendorSubscriptionOpenAITarget`
 - Codex carries credits over between responses: once a gateway response, a takeover reply included, has set
   `x-codex-credits-has-credits: true`, a later local-model reply that carries only cached subscription windows also suppresses the
   subscription's popup, until the next vendor response sends its own credits headers.
+
+**Vendor cost limits** ([ADR-127](../09-architecture-decisions.md#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback),
+[External Vendor Accounts §5.7](external-vendor-accounts.md#57-limits)). The `vendor_cost` readings of §9.4 reach Codex
+through the same writer, with three differences:
+
+- **The band is a full window.** A vendor reading in its band is written as `x-codex-primary-used-percent: 100`
+  (`codexWarningBandPercent`), with its window minutes, reset and `x-codex-limit-name: OP AI Gateway vendor cost limit`.
+  Below its cap the 0 to 99 clamp is unchanged. Codex has no status field, so a total that the caller may see only as a
+  status (§9.4) and that is at or past its cap is also written at 100, a figure that carries the status and nothing
+  derived from the spend; it wins over a fullest reading that is not itself a vendor reading in its band.
+- **It takes over fresh windows.** A vendor reading in its band, or such a hidden total, replaces fresh upstream
+  `x-codex-*` figures on that reply (`codexTakesOverFreshWindows`): the whole Codex family is removed from the client
+  header set and the gateway's window written, as the cached-window takeover does. This is the case of an entitled caller
+  on a native passthrough to an OpenAI subscription account, whose own windows would otherwise hide the warning that comes
+  before the refusal. A vendor reading below its cap, and every energy reading at any utilization, leave fresh figures
+  alone (ADR-109, amended by ADR-127). The upstream's windows come back with the next reply below the limit.
+- **The refusal** is this section's block with the vendor code and sentence (`writeCodexLimitBlockedAs`): `code`
+  `limit.vendor_cost_exceeded`, the per-kind sentence as `message` (without a reset), the reading's reset as `resets_at`,
+  and `x-codex-promo-message` `OP AI Gateway: ` plus that sentence, so Codex names the gateway as the source of the block.
+
+Verified in Codex CLI 0.137.0 with a loopback stub and an isolated `CODEX_HOME` (a custom provider, `wire_api =
+"responses"`; `codex exec --skip-git-repo-check "say ok"` twice, then the TUI in tmux). Every 200 carried the primary
+window at 100 % (43200 minutes, a reset, the limit name):
+
+- With the credits flags (the default): both `codex exec` runs exited 0 and printed `ok`, the rollout recorded
+  `used_percent: 100.0` under the limit name, and in one TUI session a second prompt was sent and answered; the status line
+  read `monthly 0% left`.
+- Without the credits flags (`codex_model_switch_prompt`): after the first answer the TUI showed `Approaching rate limits`
+  and the `Switch to gpt-5.4-mini` popup; after `Keep current model` the next prompt was sent and answered.
+
+Codex keeps sending after a 200 at 100 %, so the band is written at 100, not at 99.
 
 **Popup switch (`codex_model_switch_prompt`).** A per-token boolean, default off, effective only together with `send_usage_limits` (without
 it no `x-codex-*` header is written at all). When on, the gateway never writes its own `x-codex-credits-has-credits` or
@@ -5892,6 +5965,7 @@ Every inference error response uses the gateway-wide envelope
 | `model.not_allowed` | 403 | service-token allowlist (§6 step 2) |
 | `limit.rate_limited` / `.request_quota_exceeded` / `.token_quota_exceeded` | 429 | `PrincipalLimiter` admission gate; the two quota codes also carry `X-Should-Retry: false`, and on `/v1/messages` they come as a `billing_error` body (§9.4), on `/v1/responses` as a Codex `usage_limit_reached` body (§9.6); the usage-limit headers of those two blocks go out only for a token with `send_usage_limits`, the status, `Retry-After`, `X-Should-Retry`, the body and (Codex) `x-codex-promo-message` always; `.token_quota_exceeded` is also the usage-row code of a `/v1/realtime` session a re-check ended (close 1008, §3.11) |
 | `limit.cost_budget_exceeded` | 402 (429 `billing_error` on `/v1/messages`, §9.4; 429 `usage_limit_reached` on `/v1/responses`, §9.6; their usage-limit headers only for a token with `send_usage_limits`) | `PrincipalLimiter` admission gate, with `X-Should-Retry: false`; also the usage-row code of a `/v1/realtime` session a re-check ended (close 1008, §3.11) |
+| `limit.vendor_cost_exceeded` | 429 (a `billing_error` body on `/v1/messages`, §9.4; a `usage_limit_reached` body on `/v1/responses`, §9.6) | the vendor cost check after `Resolve` picked a vendor account: a budget, per-user or total limit past its tolerance band with no allowed fallback, with `X-Should-Retry: false` and a sentence per kind; no usage row ([External Vendor Accounts §5.7](external-vendor-accounts.md#57-limits)) |
 | `server_override.forbidden` | 403 | re-authorization failure (§6) |
 | `responses.endpoint_disabled` | 404 | the resolved application/spec's effective `ResponsesMode` is `disabled` (§6) |
 | `messages.endpoint_disabled` | 404 | the resolved application/spec's effective `MessagesMode` is `disabled` (§6) |

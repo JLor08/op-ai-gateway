@@ -2067,7 +2067,8 @@ readings taken around requests, so nothing needs the idle gap filled.
 ### 5.6 Cost: price table and API-equivalent
 
 A vendor row has no energy, so its `cost_eur` stays `0` and nothing about it changes
-(budgets are energy-only, [Telemetry §8.4.5](telemetry-usage-observability.md#845-cost-and-currency)).
+(`cost_eur` and `CostBudget` are energy-only, [Telemetry §8.4.5](telemetry-usage-observability.md#845-cost-and-currency);
+vendor cost has limits of its own, §5.7).
 What a vendor request costs in vendor terms is a **separate, read-time** figure, computed in
 `portal/service_vendor_cost.go` and never stored (no column on `usage_events`).
 
@@ -2155,7 +2156,8 @@ row without a price shows the API-equivalent as a hint instead.
 A subscription's plan fee is flat, so what one request "cost" is an estimate: the request's
 API-equivalent, turned into its share of the plan fee through a factor learned from the
 vendor's own usage readings. It is computed at read time (`portal/vendor_cost_resolver.go`,
-`vendor_cost_calibration.go`), never stored, and never enters `cost_eur`, budgets or limits
+`vendor_cost_calibration.go`), never stored, and never enters `cost_eur` or the energy
+budget; the vendor cost limits of §5.7 count it
 ([ADR-126](../09-architecture-decisions.md#adr-126--the-subscription-share-is-a-read-time-estimate-from-a-learned-per-window-factor)).
 An account is priced by one of two plans, both carried as one rule, a request costs
 `api_equiv * factor / 100 * window_price`:
@@ -2302,6 +2304,129 @@ The portal's Costs panel shows the report with a day/week/month and a by-model/b
 toggle and these control lines; the dashboard's vendor card carries a one-line
 current-month cost for an account the viewer may operate, read through the same endpoint
 and polled with the card.
+
+### 5.7 Limits
+
+Vendor cost can be capped per period, with a **tolerance band** above each cap: past the cap
+requests still pass with a warning, and only past cap plus tolerance are they refused
+([ADR-127](../09-architecture-decisions.md#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback)).
+The band exists because a subscription share is an estimate (§5.6). The limits are separate
+from the principal limiter's energy `CostBudget`, which is unchanged.
+
+**Three kinds.**
+
+| Kind | Set by | Caps | Stored in |
+|---|---|---|---|
+| `per_user` | the account's owner or a co-manager (§8.1) | what each other user or service spends **on this account**; the owner is exempt | `vendor_account_cost_limits`, scope `per_user` |
+| `budget` | an admin, on a user or a service | what the principal spends on **any** vendor account | four `principal_limits` columns (`vendor_cost_budget`, `_currency`, `_period`, `vendor_cost_tolerance_pct`) |
+| `total` | the account's owner or a co-manager | the account's spend by **every** principal, the owner included | `vendor_account_cost_limits`, scope `total` |
+
+Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-123-migrations));
+the account rows cascade with the account. Each limit has an `amount` above 0, a `currency`
+(`EUR` or `USD`, case-sensitive), a `period` (`day`, `week` or `month`, default `month`) and a
+`tolerance_pct` from 0 to 100 (default 10, and 0 is a hard cut). Anything else is
+`400 vendor_limit.invalid`, and nothing is written. One per-user cap applies to every other
+principal; there are no per-user overrides.
+
+**What counts as spend.** The spend of a limit is the vendor cost of its scope in its current
+**UTC calendar period** (`routing.PeriodStart`, the boundaries of `CostBudgetPeriod`, so a
+user's energy and vendor budgets roll over together), computed by `VendorLimitsFor`
+(`portal/service_vendor_spend.go`) with no stored figure:
+
+- It reads `usage.Store.VendorTokenSums` and prices the buckets through `priceBuckets`, the
+  path of the cost column (§5.6). It counts `api_price`, `learned`, `fallback_learned`,
+  `manual` and a credit plan's share; a row with method `none` counts 0, and the
+  API-equivalent never counts.
+- The scope is set on the query directly, not through the viewer's usage scope: `per_user`
+  is the account plus the principal, `budget` the principal on any account, `total` the
+  account with every principal. A user principal filters by `user_id`, a service principal
+  by `service_id` (service-token rows carry no user, so the two never overlap). A service
+  token without a service id counts as no principal, so only the total applies to it.
+- A cost in the other currency is converted with `currency_usd_per_eur`. Without that
+  factor it counts 0, and the reading carries `conversion_missing` (the portal shows
+  "Umrechnungsfaktor fehlt" / "conversion factor missing").
+- **Status:** with `ratio = spend / amount` the limit is `ok` below 1, `warning` from 1 up to
+  `1 + tolerance/100`, and `blocked` from there on. The gateway's client display uses the
+  same comparison, so both agree at the edge.
+- **Cache:** a spend reading is cached for 30 s per (kind, account, principal, period start,
+  currency); concurrent misses share one load, which runs detached from the caller with a
+  10 s cap. The limit configuration (principal limits, account limits, the owner lookup) is
+  cached for 30 s as well, and every limit write invalidates it. A failed read is cached for
+  3 s.
+- **Fail-open:** a spend read that fails gives a `Failed` reading and the request is allowed;
+  a configuration read that fails allows the request with no readings.
+
+**Enforcement.** `resolveTarget` (`internal/gateway/inference_resolve.go`) runs the check
+(`vendorCostGate`, `vendor_cost_gate.go`) right after `Resolve` returns a target with a
+`VendorAccountID`, before the upstream call. Every path that can serve through a vendor
+account resolves there: chat completions, Messages, Responses (native passthrough and
+translate), Decisions and System One, the voice-chat legs and the vendor group failover's
+re-resolve. Self-hosted targets are never checked. Realtime, images, speech, transcription and
+live transcription never reach a vendor target (their required capabilities make them
+ineligible for vendor routing), so the check never fires there. Admission
+(`PrincipalLimiter`) is unchanged. A blocked reading moves the request as follows:
+
+- **`budget` blocked:** one re-resolve with `inference.Request.SkipVendorAccounts` set, which
+  skips both vendor branches of the resolver. A self-hosted mapping of the same model serves
+  the request, with no vendor readings; otherwise it is refused. It never moves to another
+  vendor account. `budget` ranks before `per_user` and `total`, so the self-hosted fallback is
+  tried also when an account limit is blocked too.
+- **`per_user` or `total` blocked on a group member (§12):** re-resolve with the blocked
+  account in `ExcludeVendorAccountIDs`, and accept only a target of the **same group** that
+  is not excluded, as the 429 failover does (§12.4). The new member is checked in turn. When
+  no member is left, the request is refused, and the refusal names the kind that blocked the
+  **first** resolved account. Excluded members do not return through the group's
+  earliest-free fallback, which is off while exclusions are set.
+- **`per_user` or `total` blocked on a single account:** refused at once, without a
+  re-resolve, so a blocked account never silently lands on another account or on a
+  self-hosted model.
+- An admission timeout or a cancelled context during a re-resolve is passed through as that
+  error, not turned into the refusal.
+
+**The refusal.** `429`, code `limit.vendor_cost_exceeded`, `X-Should-Retry: false`, and one
+sentence per kind, which names no amount:
+
+| Kind | Sentence |
+|---|---|
+| `budget` | `vendor cost budget exceeded; ask your gateway administrator to raise it` |
+| `per_user` | `your share of this vendor account is used up; ask the account owner to raise it` |
+| `total` | `this vendor account's cost limit is reached; ask the account owner to raise it` |
+
+On `/v1/messages` it is the `billing_error` body of [Compatibility & Inference
+§9.4](compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits), and on
+`/v1/responses` the `usage_limit_reached` body of
+[§9.6](compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits) with the promo
+`OP AI Gateway: ` plus the sentence; their usage-limit headers go out only for a token with
+`send_usage_limits`. Every other path answers the `apierror` envelope, and the voice-chat
+ticket refuses the same way when its LLM leg is blocked. A refused request writes no usage
+row. After a vendor 429 the group failover re-resolves through the same check, and a cost
+refusal there ends the failover with the vendor's own answer.
+
+**Display.**
+
+- **Portal.** The admin's limits editor for a user or service (`LimitsEditor`) has a
+  "Vendor cost budget" group (amount, currency, period, tolerance) and shows the current
+  spend, status, reset and the conversion hint. An account's management view has a
+  **Limits** panel for the per-user and total caps; it shows the total's reading and, per
+  user or service, the spend against the per-user cap, read once grouped by user and once by
+  service over that cap's period. The owner is not listed, labels follow the cost report (no
+  e-mail address), and a failed read leaves the list empty.
+- **Self view.** `GET /api/portal/me/vendor-limits` returns the readings that apply to the
+  caller: the budget, and per account it can route to its `per_user` (unless it owns the
+  account) and `total`. A `total` carries `spend` and `amount` only for a caller who may
+  operate the account or when the owner shares usage with members (§1.3); otherwise it
+  carries only the status and the reset. The member's read-only account view shows these
+  readings, and the dashboard's vendor card shows a warning line when one is in its band or
+  blocked (blocked wins).
+- **Claude Code and Codex.** The served account's readings join the request's standing as
+  kind `vendor_cost` after the check. In the band Claude Code shows the true percentage and
+  Codex a full window, and a `total` the caller may not see in figures goes out as a status
+  only ([Compatibility & Inference §9.4](compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits),
+  [§9.6](compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits)).
+
+Every displayed figure goes through the same spend helper and cache as enforcement, never
+through the cost report's local-day ranges, so the figure shown is the figure enforced, up to
+the 30 s cache.
 
 ## 6. Dynamic model discovery and the model prefix
 
@@ -2735,6 +2860,7 @@ credential upstream, so they are authorized like a write, not like a metadata re
 | **Read** (key-free DTO) | owner, system scope | owner, CM, member (minimal view), system scope | owner, CM, member (minimal view), system scope |
 | **Use** via a resource group plus a token opt-in | owner | owner, member | owner, member (a CM too, once provisioned and opted in) |
 | **Operate**: status, model prefix, rename, connection test, model refresh, usage refresh | owner | owner, CM (¹) | owner, CM (¹) |
+| **Price, cost report and cost limits** (`.../price`, `.../costs`, `.../limits`, §5.6, §5.7) | owner | owner, CM | owner, CM |
 | **Credential**: connect, reconnect, device connect, import, set or change the api key | owner | owner | owner, CM |
 | **Management-group assignment**; resource-group link | not available | owner | owner, CM |
 | **Delete** | owner | owner | owner, CM |
@@ -2843,6 +2969,15 @@ Notes on how the matrix is enforced:
   an unreadable stored value) and drives each endpoint as a CM and as the owner.
 - **Management is not usage** (§4.6): a CM who is not provisioned into a containing
   resource group can read and operate but cannot route through the account.
+- **Who sets which vendor cost limit** (§5.7). The account's `per_user` and `total` caps
+  (`GET`/`PUT .../limits`) take the price's gate (`authorizeVendorAccountPrice`: the read
+  gate, then operate): the owner, or a CM of a `shared` or `full` account, also on a
+  subscription account, since the limits open no credential. A member who can only use the
+  account gets `403 vendor_account.forbidden`, a stranger `404`. The admin vendor budget of
+  a user or service is not an account operation: it rides the principal limits, whose gates
+  are [Security §12](security-auth-rbac.md#12-delegated--resource-scoped-authorization).
+  Anyone reads their own applicable limits (`GET /api/portal/me/vendor-limits`); a
+  member sees an account total's figures only when the owner shares usage with members.
 
 ### 8.2 What each viewer reads
 
@@ -3107,7 +3242,7 @@ deliberate, named choice**, because `all: true` never covers a shared account (�
 
 The policy is the token's `vendor_access` (wire) / `vendor_provider_access`
 (column, a JSON string on `api_tokens`, migration 85;
-[Data Model](../reference/data-model.md#4-migration-history-122-migrations)):
+[Data Model](../reference/data-model.md#4-migration-history-123-migrations)):
 
 ```json
 { "all": false,
@@ -3475,6 +3610,12 @@ gateway moves the request to the next eligible member, and the client never sees
 Only the attempt that answers writes the request's usage row (one row per request, with `account_id` the serving
 member and `vendor_group_id` the group, §12.6). A target that did not come from a group never fails over, and a single
 account behaves exactly as it always has. The request body must be replayable (it is buffered before dispatch).
+
+**The gateway's own vendor cost limits** (§5.7) move a request inside the group the same way, but before the upstream
+call: a member whose per-user or total cap is past its tolerance band is excluded and the request re-resolved, and only
+a non-excluded member of the same group is accepted. Each failover re-resolve runs that check too, so a member that is
+over its cost limit is never the next member; a cost refusal there ends the failover, and the client gets the vendor's
+own limit answer as above.
 
 **Where it hooks in.**
 

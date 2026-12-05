@@ -1911,7 +1911,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-122-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-123-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2415,7 +2415,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-122-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-123-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open
@@ -3387,8 +3387,40 @@ attached after `attachUsageCost`, writes none of the energy fields and is never 
 ([External Vendor Accounts
 §5.6](external-vendor-accounts.md#56-cost-price-table-and-api-equivalent)). The invariant
 that the portal's cost and a `CostBudget` threshold agree therefore covers **`cost_eur`**
-(energy), not the combined figure the portal shows in its cost column: **budgets and limits
-stay energy-only** and no code path feeds vendor cost into `UsageAggregateSince`.
+(energy), not the combined figure the portal shows in its cost column: **`CostBudget` and
+the principal limiter stay energy-only** and no code path feeds vendor cost into
+`UsageAggregateSince`.
+
+**Budgets are no longer energy-only: vendor cost has limits of its own.** An admin vendor
+budget on a user or service, and an owner's per-user and total caps on a vendor account,
+cap the read-time vendor cost above, each per UTC calendar period and with a tolerance band
+([External Vendor Accounts §5.7](external-vendor-accounts.md#57-limits),
+[ADR-127](../09-architecture-decisions.md#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback)).
+They differ from `CostBudget` on every axis that matters here:
+
+- **Source.** Their spend is the vendor cost as the cost column prices it
+  (`VendorTokenSums` priced by `priceBuckets`, in the limit's currency, converted with
+  `currency_usd_per_eur`), not `UsageAggregateSince`. So the limit and the displayed vendor
+  cost agree, the subscription share included, and a later price or factor change moves
+  both.
+- **Where.** They are checked after `Resolve` has picked a vendor account (`resolveTarget`),
+  not at admission, and only for a vendor target; `PrincipalLimiter.Admit`, `Evaluate` and
+  `Check` do not read them. A principal whose only limit is a vendor budget no longer takes
+  the zero-config short-circuit, but its limiter reads no aggregate either, since none of
+  its rate, quota or cost-budget limits is configured.
+- **Band.** Past the amount a request passes with a warning until the tolerance is used up,
+  and only then is it refused (`429 limit.vendor_cost_exceeded`).
+- **Cache and failure.** A spend reading is cached for 30 s (a failed one for 3 s), the
+  configuration for 30 s with invalidation on every write. A read failure fails open: the
+  request is allowed with a `Failed` reading, which the client display skips without hiding
+  the energy readings.
+- **Memory driver.** The spend is read from the in-memory usage recorder, so vendor limits
+  are enforced there too, from 0 after every restart.
+
+A vendor reading joins the request's `LimitStanding` as kind `vendor_cost` after the check, so
+the success writers describe it beside the energy readings ([Compatibility & Inference
+§9.4](compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits) and
+[§9.6](compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits)).
 
 **`CostBudget` is enforced against a SECOND derivation of the same figure, and
 `routing.Store.UsageAggregateSince` is its source of truth.** The read-time
@@ -3427,7 +3459,7 @@ reads the aggregate of **every** configured limit through the same caches, befor
 `Admission`: the verdict and a `LimitStanding` with one `LimitReading` per configured limit (used, cap, period, reset).
 A rate denial stops before any read and a principal with no configured quota or budget has no standing. An aggregate
 read that fails gives a `Failed` reading: admission still fails open on it as before, but it is distinguishable from
-zero used, and a standing with a failed reading is not reported to the client. The standing travels with the request, so
+zero used, and a standing with a failed reading is not reported to the client (a failed vendor cost reading is only skipped). The standing travels with the request, so
 the response path does no store I/O. How Claude Code displays it: [Compatibility & Inference
 §9.4](compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits); how Codex displays it: [Compatibility &
 Inference §9.6](compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits).
