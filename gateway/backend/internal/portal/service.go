@@ -17,6 +17,7 @@ import (
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/certissue"
 	"op-ai-gateway/internal/netbird"
+	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
@@ -2594,10 +2595,22 @@ func validateTokenScopes(owner auth.Token, requested []string) ([]string, error)
 // gateway handler) must map it to a 500 rather than render the accompanying
 // zero-value Page as "no matching rows" (see usage.Store.Query).
 func (s *Service) Usage(principal auth.Token, q usage.Query) (usage.Page, error) {
+	var comparePrice pricing.Price
+	if q.CompareModel != "" {
+		var err error
+		if comparePrice, err = s.compareModelPrice(context.Background(), q.CompareModel); err != nil {
+			return usage.Page{}, err
+		}
+	}
 	s.applyUsageScope(context.Background(), &q, principal)
 	page, err := s.usage.Query(q)
 	if err != nil {
 		return page, fmt.Errorf("usage: %w", err)
+	}
+	if q.CompareModel != "" {
+		if err := s.attachCompareCost(context.Background(), q, comparePrice, page.Data); err != nil {
+			return usage.Page{}, err
+		}
 	}
 	s.attachUsageCost(context.Background(), principal, page.Data)
 	s.attachVendorCost(context.Background(), principal, page.Data)

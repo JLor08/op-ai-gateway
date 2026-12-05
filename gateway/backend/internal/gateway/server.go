@@ -1822,6 +1822,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/usage", s.handlePortalUsage)
 	s.mux.HandleFunc("/api/portal/usage/stats", s.handlePortalUsageStats)
 	s.mux.HandleFunc("/api/portal/usage/groups", s.handlePortalUsageGroups)
+	s.mux.HandleFunc("/api/portal/pricing/models", s.handlePortalPricingModels)
 	s.mux.HandleFunc("/api/portal/usage/timeseries", s.handlePortalUsageTimeSeries)
 	s.mux.HandleFunc("/api/portal/usage/events", s.handlePortalUsageEvents)
 	s.mux.HandleFunc("/api/portal/usage/active", s.handlePortalUsageActive)

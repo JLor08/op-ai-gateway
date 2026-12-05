@@ -20,6 +20,13 @@ import (
 // parseUsageTimeSeriesQuery translate it to TokenID="" with HasTokenFilter=true.
 const NoTokenWire = "__none__"
 
+// The 400 the usage list and the usage groups answer for a compare_model the
+// price table does not know.
+const (
+	codeUsageCompareModelUnknown = "usage.compare_model_unknown"
+	msgUsageCompareModelUnknown  = "compare_model is not a model with a known price"
+)
+
 // parseUsageQuery maps the raw HTTP query params to a usage.Query, clamping every
 // field to its whitelist/default and mapping range -> From. It records the scope INTENT
 // (ScopeAll = scope=="all"); authority is enforced later in Service.Usage/UsageStats.
@@ -37,6 +44,7 @@ func parseUsageQuery(r *http.Request, now time.Time) usage.Query {
 		SessionID:     strings.TrimSpace(q.Get("session_id")),
 		SessionSource: strings.TrimSpace(q.Get("session_source")),
 		AgentID:       strings.TrimSpace(q.Get("agent_id")),
+		CompareModel:  strings.TrimSpace(q.Get("compare_model")),
 
 		GroupBy: strings.TrimSpace(q.Get("group_by")),
 	}
@@ -311,6 +319,10 @@ func (s *Server) handlePortalUsageGroups(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		if errors.Is(err, portal.ErrUsageGroupByInvalid) {
 			writeJSON(w, http.StatusBadRequest, apierror.Response("usage.group_by_invalid", "group_by must be session, server, user, token or model", ""))
+			return
+		}
+		if errors.Is(err, portal.ErrCompareModelUnknown) {
+			writeJSON(w, http.StatusBadRequest, apierror.Response(codeUsageCompareModelUnknown, msgUsageCompareModelUnknown, ""))
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, apierror.Response("usage.groups_failed", "usage groups failed", ""))

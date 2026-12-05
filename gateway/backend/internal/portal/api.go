@@ -70,6 +70,7 @@ type API interface {
 	CommitAssistant(context.Context, auth.Token, string, AssistantTurn, string) error
 	CommitVoiceTurn(context.Context, auth.Token, string, string, AssistantTurn, string) error
 	CompleteVendorAccountConnect(context.Context, auth.Token, string, string) (VendorAccountDTO, error)
+	CompareModels(context.Context) ([]CompareModelDTO, error)
 	ConnectVendorAccountImport(context.Context, auth.Token, string, ConnectVendorAccountImportRequest) (VendorAccountDTO, error)
 	CreateApplication(context.Context, auth.Token, string, CreateApplicationRequest) (ApplicationDTO, error)
 	CreateChat(context.Context, auth.Token, CreateChatRequest) (ChatDTO, error)

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/store"
 	"time"
 )
@@ -17,6 +18,24 @@ const (
 	codeCaptureNotFound = "capture.not_found"
 	msgCaptureNotFound  = "capture not found"
 )
+
+// handlePortalPricingModels lists the models the Activity view can compare
+// its cost with (the effective price table, overrides included).
+func (s *Server) handlePortalPricingModels(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if _, ok := s.requireWebScope(w, r, scopeGatewayUse); !ok {
+		return
+	}
+	models, err := s.Portal.CompareModels(r.Context())
+	if err != nil {
+		log.Printf("portal: pricing models failed: %v", err)
+		writeJSON(w, http.StatusInternalServerError, apierror.Response("pricing.models_failed", "pricing models failed", ""))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": models})
+}
 
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
@@ -39,6 +58,10 @@ func (s *Server) handlePortalUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	page, err := s.Portal.Usage(token, parseUsageQuery(r, time.Now().UTC()))
 	if err != nil {
+		if errors.Is(err, portal.ErrCompareModelUnknown) {
+			writeJSON(w, http.StatusBadRequest, apierror.Response(codeUsageCompareModelUnknown, msgUsageCompareModelUnknown, ""))
+			return
+		}
 		log.Printf("portal: usage query failed: %v", err)
 		writeJSON(w, http.StatusInternalServerError, apierror.Response("usage.query_failed", "usage query failed", ""))
 		return
