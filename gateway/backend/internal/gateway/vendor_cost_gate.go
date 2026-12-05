@@ -34,7 +34,9 @@ import (
 //   - per_user or total on a group member: the request is resolved again with the
 //     member excluded (withExcludedVendorAccount), and only another member of the
 //     SAME group that is not excluded is accepted, as in the 429 failover
-//     (vendorGroupFailover); that member is checked in turn. Each round excludes
+//     (vendorGroupFailover). The re-resolve probes first (nextVendorGroupMember),
+//     so a group out of members is refused at once and leaves no affinity pin or
+//     demand signal behind; that member is checked in turn. Each round excludes
 //     one more distinct account, so the loop ends within the group's size. When no
 //     member is left the request is refused. It never falls through to another
 //     account or to a self-hosted model.
@@ -125,7 +127,9 @@ func blockingVendorReading(readings []portal.VendorLimitReading) (portal.VendorL
 // is answered as itself rather than as the cost refusal: an admission queue that
 // timed out or is full, or a context that ended (canceled or past its deadline).
 // Only "no target" (any other routing error) and "a vendor target again" mean
-// the request is refused for its cost limit.
+// the request is refused for its cost limit. The admission errors come from the
+// budget fallback's self-hosted resolve; a group member's probe never parks
+// (nextVendorGroupMember).
 func reResolvePassesThrough(err error) bool {
 	return errors.Is(err, routing.ErrAdmissionQueueTimeout) || errors.Is(err, routing.ErrAdmissionQueueFull) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
@@ -218,16 +222,30 @@ func (s *Server) logVendorLimitsReadFailure(target routing.Target, req inference
 }
 
 // nextVendorGroupMember re-resolves next (which excludes the accounts already
-// lost) for another member of target's group. An admission or context error is
-// returned as it is (reResolvePassesThrough); when no other member can take the
-// request it returns first, the refusal of the first account.
+// lost) for another member of target's group: first as a probe
+// (probeOtherGroupMember), which never waits in an admission queue, pins or signals
+// demand, then for real only when the probe found a member. A group that has run out
+// of members is therefore refused with first, the refusal of the first account, at
+// once -- never by the admission timeout of a self-hosted mapping of the same name --
+// and without side effects. An admission or context error of either resolve is
+// returned as it is (reResolvePassesThrough); the probe can only end with a context
+// error, the real resolve of an accepted probe parks only when the routing changed in
+// between (fallback_only, a self-hosted route that appeared).
 func (s *Server) nextVendorGroupMember(ctx context.Context, token *auth.Token, next inference.Request, target routing.Target, first *VendorCostLimitError) (routing.Target, error) {
+	found, err := s.probeOtherGroupMember(ctx, *token, next, target.VendorGroupID)
+	if reResolvePassesThrough(err) {
+		return routing.Target{}, err
+	}
+	if !found {
+		slog.Info("vendor cost limit reached and no other group member can take the request; refusing it", "kind", first.Kind, "group", target.VendorGroupID, "account", target.VendorAccountID, "model", next.Model, "err", err)
+		return routing.Target{}, first
+	}
 	member, err := s.Resolver.Resolve(ctx, *token, next)
 	if reResolvePassesThrough(err) {
 		return routing.Target{}, err
 	}
-	if err != nil || member.VendorGroupID != target.VendorGroupID || slices.Contains(next.ExcludeVendorAccountIDs, member.VendorAccountID) {
-		slog.Info("vendor cost limit reached and no other group member can take the request; refusing it", "kind", first.Kind, "group", target.VendorGroupID, "account", target.VendorAccountID, "model", next.Model, "err", err)
+	if err != nil || !isOtherGroupMember(member, target.VendorGroupID, next) {
+		slog.Info("vendor cost limit reached and the re-resolve did not land on the member the probe found; refusing the request", "kind", first.Kind, "group", target.VendorGroupID, "account", target.VendorAccountID, "model", next.Model, "err", err)
 		return routing.Target{}, first
 	}
 	return member, nil

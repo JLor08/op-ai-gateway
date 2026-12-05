@@ -353,7 +353,7 @@ func (ss *streamSession) vendorFailover(err error) bool {
 		defer ss.watchdog.Reset(ss.idle)
 	}
 	token := ss.token
-	req, target, ok := ss.s.vendorGroupFailover(&token, ss.req, ss.target, limit.Header, limit.RetryAfter, ss.s.translateTargetResolver(ss.r))
+	req, target, ok := ss.s.vendorGroupFailover(ss.r.Context(), &token, ss.req, ss.target, limit.Header, limit.RetryAfter, ss.s.translateTargetResolver(ss.r))
 	if !ok {
 		return false
 	}
