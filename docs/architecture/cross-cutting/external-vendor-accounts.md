@@ -2344,17 +2344,19 @@ user's energy and vendor budgets roll over together), computed by `VendorLimitsF
   token without a service id counts as no principal, so only the total applies to it.
 - A cost in the other currency is converted with `currency_usd_per_eur`. Without that
   factor it counts 0, and the reading carries `conversion_missing` (the portal shows
-  "Umrechnungsfaktor fehlt" / "conversion factor missing").
+  "Umrechnungsfaktor fehlt" / "Conversion rate missing").
 - **Status:** with `ratio = spend / amount` the limit is `ok` below 1, `warning` from 1 up to
   `1 + tolerance/100`, and `blocked` from there on. The gateway's client display uses the
   same comparison, so both agree at the edge.
 - **Cache:** a spend reading is cached for 30 s per (kind, account, principal, period start,
   currency); concurrent misses share one load, which runs detached from the caller with a
   10 s cap. The limit configuration (principal limits, account limits, the owner lookup) is
-  cached for 30 s as well, and every limit write invalidates it. A failed read is cached for
-  3 s.
+  cached for 30 s as well. Every limit write invalidates it in the process that served the
+  write; other gateway instances see the change within the 30 s TTL. A failed read is cached
+  for 3 s.
 - **Fail-open:** a spend read that fails gives a `Failed` reading and the request is allowed;
-  a configuration read that fails allows the request with no readings.
+  a configuration read that fails allows the request with no readings, and the gateway logs
+  that failure at most once a minute per account.
 
 **Enforcement.** `resolveTarget` (`internal/gateway/inference_resolve.go`) runs the check
 (`vendorCostGate`, `vendor_cost_gate.go`) right after `Resolve` returns a target with a
@@ -2391,6 +2393,11 @@ sentence per kind, which names no amount:
 | `budget` | `vendor cost budget exceeded; ask your gateway administrator to raise it` |
 | `per_user` | `your share of this vendor account is used up; ask the account owner to raise it` |
 | `total` | `this vendor account's cost limit is reached; ask the account owner to raise it` |
+| `total`, the caller operates the account | `this vendor account's cost limit is reached; raise it in the account's limits` |
+
+The caller operates the account when it is the owner (known from the routing target) or a
+co-manager of the shared account (the cached lookup the rate-limit figures use,
+`rateLimitFiguresEntitled`). A failed lookup gives the non-operator sentence.
 
 On `/v1/messages` it is the `billing_error` body of [Compatibility & Inference
 §9.4](compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits), and on
@@ -2412,7 +2419,14 @@ refusal there ends the failover with the vendor's own answer.
   service over that cap's period. Every non-owner principal with vendor requests on the
   account in that period has a row, also one whose requests are all unpriced (spend 0). The
   owner is not listed, labels follow the cost report (no e-mail address), and a failed read
-  leaves the list empty.
+  leaves the list empty. When the per-user cap's currency differs from cost on the account
+  and no factor is set, each affected row carries `conversion_missing` and the view
+  `per_user_conversion_missing`, and the panel shows the conversion hint next to the
+  per-user scope.
+- **A failed spend read** reaches every portal reading as `failed: true` without a spend.
+  The editor, the panel and the read-only view show its status as unavailable, never as OK,
+  and the dashboard's vendor card shows an "unavailable" line when no other reading is in
+  its band or blocked.
 - **Self view.** `GET /api/portal/me/vendor-limits` returns the readings that apply to the
   caller: the budget, and per account it can route to its `per_user` (unless it owns the
   account) and `total`. A `total` carries `spend` and `amount` only for a caller who may

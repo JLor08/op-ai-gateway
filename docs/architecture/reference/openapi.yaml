@@ -4607,7 +4607,11 @@ paths:
         owner is exempt) and the total cap (every principal, the owner
         included), the total's reading, and one row per non-owner user or
         service with vendor requests on the account in the per-user cap's
-        current UTC period (spend 0 when none of them has a price) (largest first; empty without a per-user cap). The gate of the
+        current UTC period, largest first. A row's spend is 0 when none of
+        its requests has a price; the list is empty without a per-user cap.
+        per_user_conversion_missing (and conversion_missing on each affected
+        row) marks cost in the other currency that counted 0 against the
+        per-user cap for want of a conversion factor. The gate of the
         price: the owner, or a CM of a shared or full account, also on a
         subscription account (403 vendor_account.forbidden for a member who
         can only use the account, 404 for a stranger); 409
@@ -6990,13 +6994,14 @@ components:
       type: object
       description: >
         One vendor cost limit (ADR-127). period and tolerance_pct are optional
-        on write (period absent or empty = month; tolerance_pct absent or null
-        = 10); on read both are always set.
+        on write (period absent or the empty string = month; tolerance_pct
+        absent or null = 10); on read both are always set, period to day, week
+        or month.
       required: [amount, currency]
       properties:
         amount: { type: number, description: 'Above 0, finite.' }
         currency: { type: string, enum: [EUR, USD] }
-        period: { type: string, enum: [day, week, month], description: 'Default month.' }
+        period: { type: string, enum: [day, week, month, ''], description: 'The empty string (write only) or an absent field = month.' }
         tolerance_pct: { type: [number, 'null'], description: '0 to 100, the warning band above amount in percent; null or absent = the default 10.' }
     VendorAccountLimitsInput:
       type: object
@@ -7018,9 +7023,10 @@ components:
         amount plus tolerance_pct, blocked from there on. spend and amount are
         absent when the viewer may not see the figures (a non-operator's view
         of an account total while the owner does not share usage), and spend
-        also when the read failed (status ok, fail-open). conversion_missing
-        marks cost in the other currency that counted 0 for want of a
-        conversion factor.
+        also when the read failed. failed marks that read: status is then the
+        fail-open ok, which says nothing about the spend, and a client shows
+        the status as unknown. conversion_missing marks cost in the other
+        currency that counted 0 for want of a conversion factor.
       required: [kind, currency, period, reset, tolerance_pct, status]
       properties:
         kind: { type: string, enum: [budget, per_user, total] }
@@ -7033,6 +7039,7 @@ components:
         tolerance_pct: { type: number }
         status: { type: string, enum: [ok, warning, blocked] }
         conversion_missing: { type: boolean }
+        failed: { type: boolean, description: 'The spend could not be read; absent otherwise.' }
     VendorUserLimitRow:
       type: object
       description: >
@@ -7048,6 +7055,7 @@ components:
         spend: { type: number }
         currency: { type: string, enum: [EUR, USD] }
         status: { type: string, enum: [ok, warning, blocked] }
+        conversion_missing: { type: boolean, description: 'Cost in the other currency counted 0 for want of a conversion factor.' }
     VendorAccountLimits:
       type: object
       required: [per_user, total, users]
@@ -7064,6 +7072,9 @@ components:
         users:
           type: array
           items: { $ref: '#/components/schemas/VendorUserLimitRow' }
+        per_user_conversion_missing:
+          type: boolean
+          description: Set when any users row has conversion_missing; absent otherwise.
     VendorCostFigures:
       type: object
       description: >

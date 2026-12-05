@@ -14881,7 +14881,8 @@ value would refuse on a figure that may itself be off.
   serves the request, and the client display shows it.
 - **Cached and fail-open.** A spend reading is cached for 30 s per scope, period start and
   currency, with concurrent misses sharing one load. The limit configuration is cached for
-  30 s too, and every limit write invalidates it. A failed spend read is cached for 3 s and
+  30 s too. Every limit write invalidates it in the process that served the write; other
+  gateway instances see the change within the 30 s TTL. A failed spend read is cached for 3 s and
   gives a `Failed` reading, and the request is allowed. A failed configuration read allows
   the request without readings.
 - **Enforced after resolve, at one seam.** `resolveTarget` runs the check right after
@@ -14901,7 +14902,9 @@ value would refuse on a figure that may itself be off.
     that blocked the first resolved account.
   - **Per-user or total cap blocked on a single account:** refused. No fallback.
 - **One refusal.** `429`, code `limit.vendor_cost_exceeded`, `X-Should-Retry: false`, a
-  sentence per kind that names no amount of another user, and no usage row. On
+  sentence per kind that names no amount of another user, and no usage row. An owner or
+  co-manager blocked by the account's total is told to raise it in the account's limits;
+  everyone else is told whom to ask. On
   `/v1/messages` it is §9.4's `billing_error` body and on `/v1/responses` §9.6's
   `usage_limit_reached` body (promo `OP AI Gateway: ` plus the sentence). Every other path
   gets the `apierror` envelope.
