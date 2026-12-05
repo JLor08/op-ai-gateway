@@ -2395,9 +2395,15 @@ sentence per kind, which names no amount:
 | `total` | `this vendor account's cost limit is reached; ask the account owner to raise it` |
 | `total`, the caller operates the account | `this vendor account's cost limit is reached; raise it in the account's limits` |
 
-The caller operates the account when it is the owner (known from the routing target) or a
-co-manager of the shared account (the cached lookup the rate-limit figures use,
-`rateLimitFiguresEntitled`). A failed lookup gives the non-operator sentence.
+The caller operates the account when it is exactly whom the `/limits` write gate
+(`authorizeVendorAccountOperate`) admits: the owner (known from the routing target), or a
+co-manager while the account is `shared` or `full`. System scope alone does not count,
+because it never bypasses a write and the limits page would refuse that caller; a
+system-scope token whose user is a co-manager does. The co-manager arm is the portal's
+`VendorAccountOperator`, built on the same helpers as the gate, cached per principal and
+account with the TTLs of `rateLimitFiguresEntitled` but under its own key namespace, since
+the figures question (`VendorAccountUsageManager`) does admit system scope. A failed lookup
+gives the non-operator sentence.
 
 On `/v1/messages` it is the `billing_error` body of [Compatibility & Inference
 §9.4](compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits), and on

@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"testing"
 )
@@ -66,4 +67,36 @@ func TestVendorAccountUsageManager(t *testing.T) {
 			t.Errorf("got %v, %v, want false, nil", got, err)
 		}
 	})
+}
+
+// TestVendorAccountOperatorMirrorsTheOperateGate: VendorAccountOperator is the
+// question behind the vendor cost refusal's "raise it in the account's limits", so
+// it must answer exactly what the /limits write gate admits, at every level and for
+// every principal. System scope alone is not an operator (it never bypasses a write),
+// while a system-scope token whose user is a CM still is.
+func TestVendorAccountOperatorMirrorsTheOperateGate(t *testing.T) {
+	e := newVendorAuthzEnv(t)
+	principals := append(vendorAuthzPrincipals(), struct {
+		name string
+		tok  auth.Token
+	}{"system scope that is also a cm", token("usr_cm", "system", "admin")})
+	for _, level := range []string{routing.VendorShareLevelNone, routing.VendorShareLevelShared, routing.VendorShareLevelFull} {
+		acc := e.accounts[level]
+		for _, p := range principals {
+			got, err := e.svc.VendorAccountOperator(e.ctx, p.tok, acc.ID)
+			if err != nil {
+				t.Fatalf("%s/%s: err = %v", level, p.name, err)
+			}
+			want := e.svc.authorizeVendorAccountOperate(e.ctx, p.tok, acc) == nil
+			if got != want {
+				t.Errorf("%s/%s: VendorAccountOperator = %v, operate gate admits = %v", level, p.name, got, want)
+			}
+			if p.name == "system scope" && got {
+				t.Errorf("%s: system scope alone must not be an operator", level)
+			}
+		}
+	}
+	if got, err := e.svc.VendorAccountOperator(e.ctx, token("usr_cm", "admin"), "vacc_does_not_exist"); err != nil || got {
+		t.Errorf("unknown id = %v, %v, want false, nil", got, err)
+	}
 }

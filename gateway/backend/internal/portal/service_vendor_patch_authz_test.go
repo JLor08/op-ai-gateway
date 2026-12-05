@@ -677,7 +677,10 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		"VendorAccountsForRouting": "routing-grant",
 		// The usage-figure predicate (#407): a read-only yes/no on the management arm of
 		// authorizeVendorAccountRead (system scope, or a CM of a shared/full account). It
-		// writes nothing and opens no credential.
+		// writes nothing and opens no credential. VendorAccountOperator is the yes/no
+		// twin of authorizeVendorAccountOperate (owner, or a CM of a shared/full account;
+		// system scope grants nothing), likewise read-only.
+		"VendorAccountOperator":     "usage-reader",
 		"VendorAccountUsageManager": "usage-reader",
 		// Validates a chat-session vendor-access policy against the accounts the USER
 		// can route to (the same advisory check a user token's policy gets). It reads

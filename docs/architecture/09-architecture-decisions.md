@@ -14903,8 +14903,10 @@ value would refuse on a figure that may itself be off.
   - **Per-user or total cap blocked on a single account:** refused. No fallback.
 - **One refusal.** `429`, code `limit.vendor_cost_exceeded`, `X-Should-Retry: false`, a
   sentence per kind that names no amount of another user, and no usage row. An owner or
-  co-manager blocked by the account's total is told to raise it in the account's limits;
-  everyone else is told whom to ask. On
+  a co-manager of the account at `shared` or `full`, exactly whom the limits write gate
+  admits (system scope alone does not count, it never bypasses a write), who is blocked
+  by the account's total is told to raise it in the account's limits; everyone else is
+  told whom to ask. On
   `/v1/messages` it is §9.4's `billing_error` body and on `/v1/responses` §9.6's
   `usage_limit_reached` body (promo `OP AI Gateway: ` plus the sentence). Every other path
   gets the `apierror` envelope.

@@ -64,6 +64,7 @@ type API interface {
 	SetVendorAccountGroupMembers(context.Context, auth.Token, string, []string) (VendorAccountGroupDTO, error)
 	UpdateVendorAccountGroup(context.Context, auth.Token, string, UpdateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)
 	VendorAccountUsageManager(context.Context, auth.Token, string) (bool, error)
+	VendorAccountOperator(context.Context, auth.Token, string) (bool, error)
 	ClusterCandidates(context.Context, auth.Token, string, string, string) (ClusterCandidateList, error)
 	ClusterPlan(context.Context, string) (ClusterPlan, error)
 	CommitAssistant(context.Context, auth.Token, string, AssistantTurn, string) error

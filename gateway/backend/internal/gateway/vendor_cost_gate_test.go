@@ -31,14 +31,24 @@ type fakeVendorLimits struct {
 	byAccount map[string][]portal.VendorLimitReading
 	err       error
 	asked     []string
-	// managers, when set, answers VendorAccountUsageManager: the user ids that
-	// manage every account. Nil asks the wrapped portal.
+	// managers, when set, answers the two portal questions the way the real
+	// portal does: the user ids that are co-managers of every account. The
+	// figures question (VendorAccountUsageManager) also admits system scope; the
+	// operator question (VendorAccountOperator) never does. Nil asks the wrapped
+	// portal.
 	managers map[string]bool
 }
 
 func (f *fakeVendorLimits) VendorAccountUsageManager(ctx context.Context, principal auth.Token, accountID string) (bool, error) {
 	if f.managers == nil {
 		return f.API.VendorAccountUsageManager(ctx, principal, accountID)
+	}
+	return principal.HasScope("system") || f.managers[principal.UserID], nil
+}
+
+func (f *fakeVendorLimits) VendorAccountOperator(ctx context.Context, principal auth.Token, accountID string) (bool, error) {
+	if f.managers == nil {
+		return f.API.VendorAccountOperator(ctx, principal, accountID)
 	}
 	return f.managers[principal.UserID], nil
 }
@@ -460,13 +470,18 @@ func TestVendorGateTotalRefusalKnowsTheOperator(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		user     string
+		scopes   []string
 		kind     portal.VendorLimitKind
 		operator bool
 	}{
-		{"owner", vgOwner, portal.VendorLimitTotal, true},
-		{"co-manager", "usr_cm", portal.VendorLimitTotal, true},
-		{"member", "usr_member", portal.VendorLimitTotal, false},
-		{"per-user cap of a member", "usr_cm", portal.VendorLimitPerUser, false},
+		{"owner", vgOwner, nil, portal.VendorLimitTotal, true},
+		{"co-manager", "usr_cm", nil, portal.VendorLimitTotal, true},
+		{"member", "usr_member", nil, portal.VendorLimitTotal, false},
+		// System scope alone never bypasses the /limits write gate, so it is not an
+		// operator; a system-scope token whose user is a co-manager still is.
+		{"system scope, not a co-manager", "usr_sysadmin", []string{"system"}, portal.VendorLimitTotal, false},
+		{"system scope, co-manager", "usr_cm", []string{"system"}, portal.VendorLimitTotal, true},
+		{"per-user cap of a member", "usr_cm", nil, portal.VendorLimitPerUser, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _ := newVendorGateServer(t)
@@ -483,6 +498,7 @@ func TestVendorGateTotalRefusalKnowsTheOperator(t *testing.T) {
 			}
 			caller := owner
 			caller.UserID = tc.user
+			caller.Scopes = append(append([]string(nil), caller.Scopes...), tc.scopes...)
 			_, _, err = srv.vendorCostGate(ctx, &caller, req, target)
 			wantVendorCostLimit(t, err, tc.kind)
 			vcl, _ := asVendorCostLimit(err)
@@ -490,6 +506,36 @@ func TestVendorGateTotalRefusalKnowsTheOperator(t *testing.T) {
 				t.Fatalf("Operator = %v, want %v", vcl.Operator, tc.operator)
 			}
 		})
+	}
+}
+
+// The operator answer and the figure-entitlement answer differ for system scope and
+// share one TTL cache, so they must never answer for each other, in either order.
+func TestVendorOperatorAndFiguresEntitlementDoNotShareCacheEntries(t *testing.T) {
+	ctx := context.Background()
+	sysadmin := auth.Token{ID: "tok_sys", UserID: "usr_sysadmin", Active: true, Scopes: []string{"system"}}
+	for _, figuresFirst := range []bool{true, false} {
+		srv, _ := newVendorGateServer(t)
+		f := installVendorLimits(srv, nil)
+		f.managers = map[string]bool{"usr_cm": true}
+		target, err := srv.Resolver.Resolve(ctx, vgToken(), inference.Request{Model: vgGroupModel, APIFlavor: "openai_chat_completions"})
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		var figures, operator bool
+		if figuresFirst {
+			figures = srv.rateLimitFiguresEntitled(ctx, sysadmin, target)
+			operator = srv.vendorAccountOperator(ctx, sysadmin, target)
+		} else {
+			operator = srv.vendorAccountOperator(ctx, sysadmin, target)
+			figures = srv.rateLimitFiguresEntitled(ctx, sysadmin, target)
+		}
+		if !figures {
+			t.Errorf("figuresFirst=%v: system scope must still be entitled to the figures", figuresFirst)
+		}
+		if operator {
+			t.Errorf("figuresFirst=%v: system scope alone must not be an operator", figuresFirst)
+		}
 	}
 }
 
