@@ -52,6 +52,14 @@ func TestVendorAccountPriceOverHTTP(t *testing.T) {
 		t.Errorf("cm PUT body = %+v", dto)
 	}
 
+	// The switch-only form flips the switch and appends no price; an empty body is invalid.
+	if rec := vaDo(t, f.srv, http.MethodPut, path, vaSystemSecret, `{"auto_usage_refresh":true}`); rec.Code != http.StatusOK {
+		t.Errorf("switch-only PUT = %d %s", rec.Code, rec.Body.String())
+	} else if dto := decode(rec.Body.Bytes()); len(dto.History) != 2 || !dto.AutoUsageRefresh {
+		t.Errorf("switch-only PUT body = %+v", dto)
+	}
+	requireStatusCode(t, "empty body", vaDo(t, f.srv, http.MethodPut, path, vaSystemSecret, `{}`), http.StatusBadRequest, "vendor_price.invalid")
+
 	// A user with only usage access: 403 on both verbs.
 	requireStatusCode(t, "member GET", vaDo(t, f.srv, http.MethodGet, path, vaOtherSecret, ""), http.StatusForbidden, "vendor_account.forbidden")
 	requireStatusCode(t, "member PUT", vaDo(t, f.srv, http.MethodPut, path, vaOtherSecret, `{"monthly_price":1,"currency":"EUR"}`), http.StatusForbidden, "vendor_account.forbidden")

@@ -29,16 +29,22 @@ function setup(
   props: { creditPlan?: boolean; activePull?: boolean } = {},
 ) {
   const getVendorAccountPrice = vi.fn<PortalApi['getVendorAccountPrice']>(async () => initial);
-  const setVendorAccountPrice = vi.fn<PortalApi['setVendorAccountPrice']>(async (_id, input) => ({
-    ...initial,
-    current: {
-      valid_from: '2026-12-05T00:00:00Z',
-      monthly_price: input.monthly_price,
-      currency: input.currency,
-      manual_factor: input.manual_factor ?? null,
-    },
-    auto_usage_refresh: input.auto_usage_refresh ?? initial.auto_usage_refresh,
-  }));
+  const setVendorAccountPrice = vi.fn<PortalApi['setVendorAccountPrice']>(async (_id, input) => {
+    // The switch-only form changes the switch and leaves the price as it is.
+    if (!('monthly_price' in input)) {
+      return { ...initial, auto_usage_refresh: input.auto_usage_refresh };
+    }
+    return {
+      ...initial,
+      current: {
+        valid_from: '2026-12-05T00:00:00Z',
+        monthly_price: input.monthly_price,
+        currency: input.currency,
+        manual_factor: input.manual_factor ?? null,
+      },
+      auto_usage_refresh: input.auto_usage_refresh ?? initial.auto_usage_refresh,
+    };
+  });
   const api = { getVendorAccountPrice, setVendorAccountPrice } as PriceApi;
   render(
     <ToastProvider>
@@ -126,7 +132,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(screen.getByLabelText(t.vendorPriceFactor)).toHaveValue(4);
     });
 
-    it('toggling the switch sends auto_usage_refresh with the current price', async () => {
+    it('toggling the switch sends only auto_usage_refresh, not a price', async () => {
       const { setVendorAccountPrice } = setup(
         locale,
         makePrice({
@@ -143,22 +149,22 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(toggle).not.toBeChecked();
       fireEvent.click(toggle);
       await waitFor(() =>
-        expect(setVendorAccountPrice).toHaveBeenCalledWith('va_1', {
-          monthly_price: 200,
-          currency: 'EUR',
-          manual_factor: null,
-          auto_usage_refresh: true,
-        }),
+        expect(setVendorAccountPrice).toHaveBeenCalledWith('va_1', { auto_usage_refresh: true }),
       );
       await waitFor(() => expect(toggle).toBeChecked());
+      expect(setVendorAccountPrice).toHaveBeenCalledTimes(1);
     });
 
-    it('says that saving the first price turns the switch on, and has it disabled until then', async () => {
-      setup(locale, makePrice());
+    it('says that saving the first price turns the switch on, and lets it be set before a price exists', async () => {
+      const { setVendorAccountPrice } = setup(locale, makePrice());
       const toggle = await screen.findByRole('switch', { name: t.vendorPriceAuto });
-      expect(toggle).toBeDisabled();
+      expect(toggle).toBeEnabled();
       expect(screen.getByText(t.vendorPriceAutoFirstNote)).toBeTruthy();
       expect(screen.getByText(t.vendorPriceAutoHelp)).toBeTruthy();
+      fireEvent.click(toggle);
+      await waitFor(() =>
+        expect(setVendorAccountPrice).toHaveBeenCalledWith('va_1', { auto_usage_refresh: true }),
+      );
     });
 
     it('hides the switch for an account without an active pull', async () => {

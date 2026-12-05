@@ -41,7 +41,10 @@ type VendorAccountPriceDTO struct {
 
 // VendorAccountPriceInput appends a price. ValidFrom nil means now;
 // AutoUsageRefresh nil keeps the switch, except that the first price stored
-// turns it on.
+// turns it on. An input with no price field at all (no price, currency, factor
+// or valid_from) and only AutoUsageRefresh set is the switch-only form: it sets
+// the switch and appends no price, also when none is stored yet. An input with
+// neither, or with only some of the price fields, is invalid.
 type VendorAccountPriceInput struct {
 	MonthlyPrice     float64  `json:"monthly_price"`
 	Currency         string   `json:"currency"`
@@ -67,6 +70,9 @@ func (s *Service) SetVendorAccountPrice(ctx context.Context, principal auth.Toke
 	acc, err := s.authorizeVendorAccountPrice(ctx, principal, id)
 	if err != nil {
 		return VendorAccountPriceDTO{}, err
+	}
+	if in.MonthlyPrice == 0 && in.Currency == "" && in.ManualFactor == nil && in.ValidFrom == nil && in.AutoUsageRefresh != nil {
+		return s.setVendorAutoUsageRefreshOnly(ctx, acc, *in.AutoUsageRefresh)
 	}
 	now := s.clock().UTC()
 	validFrom, err := validateVendorPrice(in, now)
@@ -100,6 +106,18 @@ func (s *Service) SetVendorAccountPrice(ctx context.Context, principal auth.Toke
 			return VendorAccountPriceDTO{}, err
 		}
 		// A switch turned on must not wait out the attempt slot of the last pull.
+		s.vendorAutoPulls.forget(acc.ID)
+		acc.AutoUsageRefresh = auto
+	}
+	return s.vendorAccountPriceDTO(ctx, acc)
+}
+
+// setVendorAutoUsageRefreshOnly is the switch-only PUT: no price row is written.
+func (s *Service) setVendorAutoUsageRefreshOnly(ctx context.Context, acc routing.VendorAccount, auto bool) (VendorAccountPriceDTO, error) {
+	if auto != acc.AutoUsageRefresh {
+		if err := s.routes.SetVendorAccountAutoUsageRefresh(ctx, acc.ID, auto); err != nil {
+			return VendorAccountPriceDTO{}, err
+		}
 		s.vendorAutoPulls.forget(acc.ID)
 		acc.AutoUsageRefresh = auto
 	}

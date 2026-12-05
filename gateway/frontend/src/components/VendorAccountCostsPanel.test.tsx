@@ -72,6 +72,48 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(screen.getByText(t.vendorCostsEstimateNote)).toBeTruthy();
     });
 
+    it('names the estimate in a tooltip on estimated cells, lines included', async () => {
+      setup(locale, () =>
+        report({
+          subscription: {
+            month: '2026-12',
+            api_equiv_usd: 150,
+            monthly_price: 100,
+            currency: 'EUR',
+            ratio: 1.5,
+          },
+          windows: [
+            {
+              reset_at: '2026-12-10T10:00:00Z',
+              minutes: 10080,
+              observed_pct_rise: 12,
+              observed_cost: 3,
+              gateway_cost: 2,
+              unexplained_cost: 1,
+              currency: 'EUR',
+              factor_established: true,
+            },
+          ],
+          credits: {
+            period_end: '2026-12-31T00:00:00Z',
+            used: '42.5',
+            limit: '6000',
+            cost: 0.7,
+            currency: 'EUR',
+          },
+        }),
+      );
+      const cell = await screen.findByText('≈ € 0.5000');
+      expect(cell).toHaveAttribute('aria-label', t.vendorCostsEstimateNote);
+      // An exact cost has no such tooltip.
+      expect(screen.getByText('€ 0.2500')).not.toHaveAttribute('aria-label');
+      expect(screen.getByText(/12 %|12%/)).toHaveAttribute('aria-label', t.vendorCostsEstimateNote);
+      expect(screen.getByText(/42\.5\/6000/)).toHaveAttribute(
+        'aria-label',
+        t.vendorCostsEstimateNote,
+      );
+    });
+
     it('switches to week and month', async () => {
       const { getVendorAccountCosts } = setup(locale, () => report());
       await screen.findByRole('row', { name: /2026-12-03/ });

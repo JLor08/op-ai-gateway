@@ -44,8 +44,9 @@ function positive(text: string): number | null {
  * Mounted only for a viewer who may operate the account (the backend answers a
  * member 403). `creditPlan` words the factor help for a credit-plan account (credits
  * per $1) instead of a window account (window-% per $1); `activePull` shows the pull
- * switch (only an account the gateway can actively ask has one). The switch needs a
- * stored price, and saving the first price turns it on (the backend does that).
+ * switch (only an account the gateway can actively ask has one). The switch is a
+ * switch-only update (no price row) and works before a price exists; saving the
+ * first price turns it on (the backend does that).
  */
 export function VendorAccountPricePanel({
   t,
@@ -98,19 +99,12 @@ export function VendorAccountPricePanel({
     }
   }
 
-  // The switch re-sends the price in force (the endpoint is append-only and always
-  // takes a price), not what is typed into the form but not saved yet.
+  // The switch-only form: the backend sets the switch and appends no price row, so
+  // the history stays clean and a stale price can never overwrite a newer one.
   async function toggleAuto(enabled: boolean) {
-    const current = price?.current;
-    if (!current) return;
     setBusy(true);
     try {
-      const next = await api.setVendorAccountPrice(accountId, {
-        monthly_price: current.monthly_price,
-        currency: current.currency === 'USD' ? 'USD' : 'EUR',
-        manual_factor: current.manual_factor,
-        auto_usage_refresh: enabled,
-      });
+      const next = await api.setVendorAccountPrice(accountId, { auto_usage_refresh: enabled });
       setPrice(next);
     } catch (err) {
       showError(formatPortalError(err, t));
@@ -178,7 +172,7 @@ export function VendorAccountPricePanel({
                   control={
                     <Switch
                       checked={price.auto_usage_refresh}
-                      disabled={busy || price.current === null}
+                      disabled={busy}
                       onChange={(e) => void toggleAuto(e.target.checked)}
                     />
                   }

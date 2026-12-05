@@ -27,7 +27,7 @@ import type { PortalApi, Translation } from './shared/types';
 import { formatPortalError } from './shared/format';
 import { Panel } from './shared/Panel';
 import { useLatestFetch } from './shared/useLatestFetch';
-import { formatReportCost, formatReportMoney } from '../vendorCost';
+import { formatReportCost, formatReportMoney, monthLabel } from '../vendorCost';
 
 type By = 'model' | 'user';
 
@@ -35,16 +35,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 // How far back each period grain looks: a month of days, a quarter of weeks, a
 // year of months. The backend snaps the range to whole local days.
 const RANGE_DAYS: Record<VendorCostPeriod, number> = { day: 30, week: 90, month: 365 };
-
-// "2026-12" -> "December 2026" in the browser's language.
-function monthLabel(month: string): string {
-  const [year, mon] = month.split('-').map(Number);
-  if (!year || !mon) return month;
-  return new Date(year, mon - 1, 1).toLocaleDateString(undefined, {
-    month: 'long',
-    year: 'numeric',
-  });
-}
 
 function dateLabel(iso: string): string {
   const parsed = new Date(iso);
@@ -67,11 +57,17 @@ function entryLabel(t: Translation, entry: VendorCostBreakdownEntry): string {
   return entry.label || entry.key;
 }
 
+// The tooltip of an estimated figure names the estimate; unpriced requests add their
+// own line.
 function CostCell({ t, fig }: Readonly<{ t: Translation; fig: VendorCostFigures }>) {
   const text = formatReportCost(fig);
-  if (fig.unpriced_requests <= 0) return <>{text}</>;
+  const lines = [
+    ...(fig.estimated && text !== '—' ? [t.vendorCostsEstimateNote] : []),
+    ...(fig.unpriced_requests > 0 ? [t.vendorUnpricedNote(fig.unpriced_requests)] : []),
+  ];
+  if (lines.length === 0) return <>{text}</>;
   return (
-    <Tooltip title={t.vendorUnpricedNote(fig.unpriced_requests)}>
+    <Tooltip title={lines.join('\n')}>
       <Box component="span">{text}</Box>
     </Tooltip>
   );
@@ -113,24 +109,28 @@ function ControlLines({ t, report }: Readonly<{ t: Translation; report: VendorCo
         </Typography>
       )}
       {windows?.map((w) => (
-        <Typography key={w.reset_at} variant="body2">
-          {t.vendorCostsWindowLine(
-            dateLabel(w.reset_at),
-            String(Number(w.observed_pct_rise.toFixed(1))),
-            formatReportMoney(w.observed_cost, w.currency),
-            formatReportMoney(w.gateway_cost, w.currency),
-          )}
-        </Typography>
+        <Tooltip key={w.reset_at} title={t.vendorCostsEstimateNote}>
+          <Typography variant="body2">
+            {t.vendorCostsWindowLine(
+              dateLabel(w.reset_at),
+              String(Number(w.observed_pct_rise.toFixed(1))),
+              formatReportMoney(w.observed_cost, w.currency),
+              formatReportMoney(w.gateway_cost, w.currency),
+            )}
+          </Typography>
+        </Tooltip>
       ))}
       {credits && (
-        <Typography variant="body2">
-          {t.vendorCostsCreditsLine(
-            dateLabel(credits.period_end),
-            credits.used,
-            credits.limit,
-            formatReportMoney(credits.cost, credits.currency),
-          )}
-        </Typography>
+        <Tooltip title={t.vendorCostsEstimateNote}>
+          <Typography variant="body2">
+            {t.vendorCostsCreditsLine(
+              dateLabel(credits.period_end),
+              credits.used,
+              credits.limit,
+              formatReportMoney(credits.cost, credits.currency),
+            )}
+          </Typography>
+        </Tooltip>
       )}
     </Box>
   );

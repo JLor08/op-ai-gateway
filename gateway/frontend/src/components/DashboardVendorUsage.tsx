@@ -11,7 +11,7 @@ import { vendorLabel } from './shared/vendorLabel';
 import { vendorStatusBadge, vendorStatusLabel } from './shared/vendorStatus';
 import { VendorAccountUsageRows, visibleUsageRows } from './VendorAccountUsageRows';
 import { vendorAccountAccess } from './shared/vendorAccountAccess';
-import { formatReportCost } from '../vendorCost';
+import { formatReportCost, monthLabel } from '../vendorCost';
 
 // How often the stored snapshots are re-read while the dashboard is open. The list
 // read is a database read of what the gateway already learned from the requests it
@@ -59,7 +59,9 @@ function MonthCostLine({
   if (!row) return null;
   const cost = formatReportCost(row);
   if (cost === '—' && row.api_equiv_usd <= 0) return null;
-  const month = new Date().toLocaleDateString(undefined, { month: 'long' });
+  // Named from the report itself (its month, else the row's period start), not from
+  // the render time, so the label always matches the figures beside it.
+  const month = monthLabel(data?.subscription?.month ?? row.period_start.slice(0, 7), false);
   return (
     <Typography variant="body2" color="text.secondary">
       {t.vendorCostMonthLine(month, cost, row.api_equiv_usd.toFixed(2))}

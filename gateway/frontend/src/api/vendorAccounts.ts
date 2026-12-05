@@ -309,14 +309,17 @@ export type VendorAccountPrice = {
   auto_usage_refresh: boolean;
 };
 // valid_from null/absent = now; auto_usage_refresh absent keeps the switch (the
-// first price stored turns it on).
-export type VendorAccountPriceInput = {
-  monthly_price: number;
-  currency: 'EUR' | 'USD';
-  manual_factor: number | null;
-  valid_from?: string | null;
-  auto_usage_refresh?: boolean;
-};
+// first price stored turns it on). The second form, auto_usage_refresh alone, only
+// sets the switch: no price row is appended, and it works before any price exists.
+export type VendorAccountPriceInput =
+  | {
+      monthly_price: number;
+      currency: 'EUR' | 'USD';
+      manual_factor: number | null;
+      valid_from?: string | null;
+      auto_usage_refresh?: boolean;
+    }
+  | { auto_usage_refresh: boolean };
 
 // The account cost report -- mirrors portal.VendorCostReportDTO
 // (internal/portal/service_vendor_cost_report.go). cost is in cost_unit ("" when

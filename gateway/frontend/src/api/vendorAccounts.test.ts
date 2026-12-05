@@ -586,6 +586,16 @@ describe('vendorAccountsApi', () => {
     });
   });
 
+  it('PUTs the switch-only form with just auto_usage_refresh', async () => {
+    const body = { current: null, history: [], usd_convertible: true, auto_usage_refresh: true };
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse(body));
+    const api = createPortalApi(fetcher);
+
+    await api.setVendorAccountPrice('va_1', { auto_usage_refresh: true });
+
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ auto_usage_refresh: true });
+  });
+
   it('GETs .../costs with period, RFC 3339 range, breakdown and tz_offset', async () => {
     const fetcher = vi.fn().mockResolvedValue(jsonResponse({ rows: [] }));
     const api = createPortalApi(fetcher);

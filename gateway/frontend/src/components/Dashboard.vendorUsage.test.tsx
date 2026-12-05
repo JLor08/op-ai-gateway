@@ -431,6 +431,20 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(params.tzOffset).toBe(-new Date().getTimezoneOffset());
     });
 
+    it('names the month from the report, not from the render time', async () => {
+      const { api, getVendorAccountCosts } = makeApi([
+        makeAccount({ id: 'va_own', name: 'Mine', usage: makeUsage() }),
+      ]);
+      const report = monthReport();
+      report.rows[0].period_start = '2025-03-01';
+      getVendorAccountCosts.mockResolvedValue(report);
+      renderDashboard(t, { api, vendorAccountsEnabled: true });
+      const card = await waitFor(() => cardOf('Mine'));
+      const line = await within(card).findByText(/12\.50/);
+      const march = new Date(2025, 2, 1).toLocaleDateString(undefined, { month: 'long' });
+      expect(line.textContent?.startsWith(`${march}:`)).toBe(true);
+    });
+
     it('shows the line for a co-manager of a shared account', async () => {
       const { api, getVendorAccountCosts } = makeApi([
         makeAccount({

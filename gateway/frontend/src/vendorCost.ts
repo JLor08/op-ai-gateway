@@ -162,3 +162,14 @@ export function aggregateCostTooltip(
   if (unpriced > 0) lines.push(t.vendorUnpricedNote(unpriced));
   return lines.join('\n');
 }
+
+// "2026-12" (or a "2026-12-01" period start) -> "December 2026" in the browser's
+// language; the month alone when `withYear` is false.
+export function monthLabel(yearMonth: string, withYear = true): string {
+  const [year, mon] = yearMonth.split('-').map(Number);
+  if (!year || !mon) return yearMonth;
+  return new Date(year, mon - 1, 1).toLocaleDateString(undefined, {
+    month: 'long',
+    ...(withYear ? { year: 'numeric' as const } : {}),
+  });
+}

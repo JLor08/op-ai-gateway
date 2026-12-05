@@ -230,3 +230,75 @@ func TestVendorAccountPriceUSDConvertible(t *testing.T) {
 		t.Fatalf("with a factor: %+v, %v", dto, err)
 	}
 }
+
+// A PUT carrying only auto_usage_refresh flips the switch and appends no price,
+// also when no price is stored yet; a member is still refused.
+func TestVendorAccountPriceSwitchOnlyUpdate(t *testing.T) {
+	e := newVendorMemberEnv(t)
+	acc := e.accounts[routing.VendorShareLevelShared]
+	e.link(acc.ID)
+	owner := token(vendorAuthzOwnerID)
+
+	dto, err := e.svc.SetVendorAccountPrice(e.ctx, owner, acc.ID, VendorAccountPriceInput{AutoUsageRefresh: boolPtr(true)})
+	if err != nil {
+		t.Fatalf("switch-only PUT without a price: %v", err)
+	}
+	if !dto.AutoUsageRefresh || len(dto.History) != 0 || dto.Current != nil || !e.reload(acc.ID).AutoUsageRefresh {
+		t.Fatalf("switch-only PUT = %+v, want switch on and no history", dto)
+	}
+
+	if _, err := e.svc.SetVendorAccountPrice(e.ctx, owner, acc.ID, VendorAccountPriceInput{MonthlyPrice: 10, Currency: "EUR"}); err != nil {
+		t.Fatal(err)
+	}
+	dto, err = e.svc.SetVendorAccountPrice(e.ctx, owner, acc.ID, VendorAccountPriceInput{AutoUsageRefresh: boolPtr(false)})
+	if err != nil {
+		t.Fatalf("switch-only off: %v", err)
+	}
+	if dto.AutoUsageRefresh || len(dto.History) != 1 || dto.Current == nil || dto.Current.MonthlyPrice != 10 {
+		t.Fatalf("switch-only off = %+v, want switch off, history still 1", dto)
+	}
+
+	if _, err := e.svc.SetVendorAccountPrice(e.ctx, e.member, acc.ID, VendorAccountPriceInput{AutoUsageRefresh: boolPtr(true)}); !errors.Is(err, ErrVendorAccountForbidden) {
+		t.Errorf("member switch-only err = %v, want forbidden", err)
+	}
+}
+
+func TestVendorAccountPriceSwitchOnlyForgetsTheAutoPullSlot(t *testing.T) {
+	e := newVendorMemberEnv(t)
+	acc := e.accounts[routing.VendorShareLevelNone]
+	now := e.svc.clock()
+	if !e.svc.vendorAutoPulls.claim(acc.ID, now) {
+		t.Fatal("setup claim failed")
+	}
+	e.svc.vendorAutoPulls.release(acc.ID)
+	if _, err := e.svc.SetVendorAccountPrice(e.ctx, token(vendorAuthzOwnerID), acc.ID, VendorAccountPriceInput{AutoUsageRefresh: boolPtr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.svc.vendorAutoPulls.claim(acc.ID, now) {
+		t.Error("the slot was not forgotten after the switch-only change")
+	}
+}
+
+func TestVendorAccountPriceEmptyAndPartialInputsAreInvalid(t *testing.T) {
+	e := newVendorMemberEnv(t)
+	acc := e.accounts[routing.VendorShareLevelNone]
+	owner := token(vendorAuthzOwnerID)
+	factor := 2.0
+	from := e.svc.clock().UTC().Format(time.RFC3339)
+	cases := map[string]VendorAccountPriceInput{
+		"nothing":                {},
+		"currency only":          {Currency: "EUR", AutoUsageRefresh: boolPtr(true)},
+		"factor only":            {ManualFactor: &factor, AutoUsageRefresh: boolPtr(true)},
+		"valid_from only":        {ValidFrom: &from, AutoUsageRefresh: boolPtr(true)},
+		"price without currency": {MonthlyPrice: 5, AutoUsageRefresh: boolPtr(true)},
+	}
+	for name, in := range cases {
+		if _, err := e.svc.SetVendorAccountPrice(e.ctx, owner, acc.ID, in); !errors.Is(err, ErrVendorPriceInvalid) {
+			t.Errorf("%s: err = %v, want ErrVendorPriceInvalid", name, err)
+		}
+	}
+	prices, _ := e.routes.VendorAccountPrices(e.ctx, acc.ID)
+	if len(prices) != 0 || e.reload(acc.ID).AutoUsageRefresh {
+		t.Errorf("an invalid input changed state: %d prices", len(prices))
+	}
+}
