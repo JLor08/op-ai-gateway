@@ -7,12 +7,10 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"math"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/ttlcache"
 	"op-ai-gateway/internal/usage"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +79,15 @@ type windowCost struct {
 // perUSD is the cost of one USD of API-equivalent, in Currency.
 func (c windowCost) perUSD() float64 { return c.Factor / 100 * c.WindowPrice }
 
+// calibrationTTL is how long a period's calibration is reused: a day once
+// its reset (end) has passed, a minute while it is open.
+func calibrationTTL(end, now time.Time) time.Duration {
+	if end.Before(now) {
+		return closedPeriodTTL
+	}
+	return openPeriodTTL
+}
+
 // windowPrice is what one window of minutes costs at monthly per month.
 func windowPrice(monthly float64, minutes int) float64 {
 	if minutes <= 0 {
@@ -90,17 +97,26 @@ func windowPrice(monthly float64, minutes int) float64 {
 }
 
 // priceAt is the price in force at at: the latest ValidFrom <= at (a later
-// entry wins a tie). ok is false before the first price.
+// entry wins a tie). Before every price it is the earliest one (ruling R9:
+// the subscription existed before its first price was entered, so that price
+// covers the earlier use; later changes apply from their ValidFrom only). ok
+// is false only without prices.
 func priceAt(prices []routing.VendorAccountPrice, at time.Time) (routing.VendorAccountPrice, bool) {
-	var best routing.VendorAccountPrice
+	var best, earliest routing.VendorAccountPrice
 	found := false
-	for _, p := range prices {
+	for i, p := range prices {
+		if i == 0 || p.ValidFrom.Before(earliest.ValidFrom) {
+			earliest = p
+		}
 		if p.ValidFrom.After(at) {
 			continue
 		}
 		if !found || !p.ValidFrom.Before(best.ValidFrom) {
 			best, found = p, true
 		}
+	}
+	if !found && len(prices) > 0 {
+		return earliest, true
 	}
 	return best, found
 }
@@ -206,7 +222,7 @@ func (vp *vendorPricer) plan(info vendorAccountInfo) *subscriptionPlan {
 	if snap, ok, err := s.routes.VendorAccountUsageByID(vp.ctx, info.acc.ID); err != nil {
 		log.Printf("portal: vendor cost usage snapshot of %q failed: %v", info.acc.ID, err)
 	} else if ok {
-		if limit, ok := parseSpendLimit(snap.SpendLimit); ok {
+		if limit, ok := creditPlanLimit(snap); ok {
 			p.credit, p.limit = true, limit
 			p.periods = vp.creditPeriods(info.acc.ID, snap.SpendResetAt, limit)
 		}
@@ -214,10 +230,17 @@ func (vp *vendorPricer) plan(info vendorAccountInfo) *subscriptionPlan {
 	return p
 }
 
-// parseSpendLimit reads the vendor's raw spend limit string.
-func parseSpendLimit(raw string) (float64, bool) {
-	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil || !finite(v) || v <= 0 {
+// creditPlanLimit is the spend limit of a credit plan (spec §5.6: spend limit
+// known, unit credits). The Codex usage pull stores the vendor's unit as sent
+// ("credit"); a capped USD spend (OpenRouter/Kilo) is no credit plan. The
+// amount is parsed like the credit readings (parseCreditAmount) so plan
+// detection and readings cannot drift.
+func creditPlanLimit(snap routing.VendorAccountUsage) (float64, bool) {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(snap.SpendUnit)), "credit") {
+		return 0, false
+	}
+	v, ok := parseCreditAmount(snap.SpendLimit)
+	if !ok || v <= 0 {
 		return 0, false
 	}
 	return v, true
@@ -327,6 +350,13 @@ func (p *subscriptionPlan) periodIndex(end time.Time) int {
 // windowFor resolves a row's window reading to the index's window, adding a
 // window the (cached) index does not know yet. ok is false when the length is
 // unknown both on the row and in the index.
+//
+// Transient: the index is cached for openPeriodTTL, and a window it does not
+// know is added from the reading at hand. Until the index reloads, a window
+// whose rows disagree on its length (some 0) can resolve differently in the
+// row list (a row with minutes 0 falls back per R7) than in the totals (a
+// bucket with the length adds the window), so the two may differ for up to a
+// minute after such a window first appears.
 func (vp *vendorPricer) windowFor(p *subscriptionPlan, reset time.Time, minutes int) (costPeriod, bool) {
 	vp.windows(p)
 	reset = reset.UTC()
@@ -358,7 +388,11 @@ func (vp *vendorPricer) calibration(p *subscriptionPlan, i int) windowCalibratio
 	if p.credit {
 		kind = "c"
 	}
-	key := fmt.Sprintf("%s|%s|%d|%d|%s", kind, wk.AccountID, wk.ResetAt.UnixNano(), per.Minutes, vp.priceTable().Version())
+	// Vendor and model prefix decide each row's price lookup, so they key the
+	// calibration with the price-table version.
+	acc := p.info.acc
+	key := fmt.Sprintf("%s|%s|%d|%d|%s|%s|%s", kind, wk.AccountID, wk.ResetAt.UnixNano(), per.Minutes,
+		acc.Vendor, acc.ModelPrefix, vp.priceTable().Version())
 	s := vp.s
 	c := s.vendorCostCaches.calibrations.get(vp.ctx, key, s.costNow, func(ctx context.Context) (windowCalibration, time.Duration) {
 		var kPrev float64
@@ -375,10 +409,7 @@ func (vp *vendorPricer) calibration(p *subscriptionPlan, i int) windowCalibratio
 		} else {
 			out = calibrateWindow(rows, kPrev)
 		}
-		if per.End.Before(s.costNow()) {
-			return out, closedPeriodTTL
-		}
-		return out, openPeriodTTL
+		return out, calibrationTTL(per.End, s.costNow())
 	})
 	p.calibs[wk] = c
 	return c
@@ -498,7 +529,7 @@ func (vp *vendorPricer) share(p *subscriptionPlan, slot shareSlot) windowCost {
 			price, found = pr, true
 		}
 	}
-	if !found || slot.price == "" {
+	if !found || slot.price == "" || !finite(price.MonthlyPrice) || price.MonthlyPrice < 0 {
 		return windowCost{Method: vendorCostNone}
 	}
 	// unit is the window price a factor of period per applies with.
@@ -567,7 +598,7 @@ func (vp *vendorPricer) boundaries(p *subscriptionPlan) []time.Time {
 
 // addCost adds amount in currency to sums, in EUR when it converts.
 func (vp *vendorPricer) addCost(sums *vendorCostSums, amount float64, currency string) {
-	if amount == 0 || math.IsNaN(amount) {
+	if amount == 0 || !finite(amount) {
 		return
 	}
 	cost, unit := toEURIfPossible(amount, currency, vp.usdPerEUR())

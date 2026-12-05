@@ -133,8 +133,13 @@ func TestPriceAt(t *testing.T) {
 	if p, ok := priceAt(prices, at(3, 0, 0)); !ok || p.ID != "p2" {
 		t.Fatalf("Dec 3 -> %+v %v, want p2 (ValidFrom <= at)", p, ok)
 	}
-	if _, ok := priceAt(prices, priceFrom.Add(-time.Second)); ok {
-		t.Fatal("a time before every price found one")
+	// R9: the subscription existed before its first price was entered, so a
+	// time before every price takes the earliest one.
+	if p, ok := priceAt(prices, priceFrom.Add(-time.Second)); !ok || p.ID != "p1" {
+		t.Fatalf("before every price -> %+v %v, want the earliest (p1)", p, ok)
+	}
+	if _, ok := priceAt(nil, at(2, 0, 0)); ok {
+		t.Fatal("no prices found one")
 	}
 }
 

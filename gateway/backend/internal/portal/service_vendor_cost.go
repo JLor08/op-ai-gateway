@@ -108,6 +108,10 @@ func (s *Service) attachVendorCost(ctx context.Context, rows []usage.Row) {
 			continue
 		}
 		cost, unit := toEURIfPossible(amount, currency, vp.usdPerEUR())
+		if !finite(cost) {
+			// a bad price never yields an unmarshalable figure
+			continue
+		}
 		row.VendorCost, row.VendorCostUnit = &cost, unit
 		row.VendorCostMethod = string(method)
 	}
@@ -266,26 +270,38 @@ func bucketIdentity(b usage.VendorTokenBucket) string {
 }
 
 // splitSubscriptionBuckets prices buckets of one subscription account whose
-// rows span instants at which the per-row rule changes: for each such
-// boundary b it reads the same aggregate restricted to the account and to rows
-// created at or after b, so the rows between two boundaries are the
-// difference of two reads (exact, no time-precision edge) and each piece is
-// priced at its own slot. A failed read leaves these buckets at their
-// API-equivalent (best effort, like every vendor total).
+// rows span instants at which the per-row rule changes: for each boundary b
+// at which some bucket's slot actually changes, it reads the same aggregate
+// restricted to the account and to rows created in [b, latest row the
+// aggregate saw], so the rows between two boundaries are the difference of
+// two reads (exact, no time-precision edge) and each piece is priced at its
+// own slot. These reads are not cached: one per such boundary per call. A
+// failed read leaves these buckets at their API-equivalent (best effort, like
+// every vendor total).
 func (vp *vendorPricer) splitSubscriptionBuckets(q usage.Query, groupBy string, plan *subscriptionPlan, list []pricedBucket, out map[string]vendorCostSums) {
-	lo, hi := list[0].bucket.FirstAt, list[0].bucket.LastAt
+	hi := list[0].bucket.LastAt
 	for _, pb := range list[1:] {
-		if pb.bucket.FirstAt.Before(lo) {
-			lo = pb.bucket.FirstAt
-		}
 		if pb.bucket.LastAt.After(hi) {
 			hi = pb.bucket.LastAt
 		}
 	}
+	// changes reports whether bucket b's rows are priced differently on the two
+	// sides of bound; only such bounds cost a read.
+	changes := func(b usage.VendorTokenBucket, bound time.Time) bool {
+		return bound.After(b.FirstAt) && !bound.After(b.LastAt) &&
+			vp.slotFor(plan, bound.Add(-time.Nanosecond), b.WindowResetAt, b.WindowMinutes) !=
+				vp.slotFor(plan, bound, b.WindowResetAt, b.WindowMinutes)
+	}
 	var bounds []time.Time
-	for _, b := range vp.boundaries(plan) {
-		if b.After(lo) && !b.After(hi) && (len(bounds) == 0 || !b.Equal(bounds[len(bounds)-1])) {
-			bounds = append(bounds, b)
+	for _, bound := range vp.boundaries(plan) {
+		if len(bounds) > 0 && bound.Equal(bounds[len(bounds)-1]) {
+			continue
+		}
+		for _, pb := range list {
+			if changes(pb.bucket, bound) {
+				bounds = append(bounds, bound)
+				break
+			}
 		}
 	}
 	from := make([]map[string]usage.VendorTokenBucket, len(bounds))
@@ -294,6 +310,11 @@ func (vp *vendorPricer) splitSubscriptionBuckets(q usage.Query, groupBy string, 
 		sq.AccountID = plan.info.acc.ID
 		if sq.TimeFrom.Before(b) {
 			sq.TimeFrom = b
+		}
+		// Rows recorded after the aggregate must not enter a split read: cap
+		// it at the latest row the aggregate saw.
+		if sq.TimeTo.IsZero() || sq.TimeTo.After(hi) {
+			sq.TimeTo = hi
 		}
 		got, err := vp.s.usage.VendorTokenSums(vp.ctx, sq, groupBy)
 		if err != nil {
@@ -323,7 +344,7 @@ func (vp *vendorPricer) splitSubscriptionBuckets(q usage.Query, groupBy string, 
 			remaining = rest
 		}
 		for k, bound := range bounds {
-			if !bound.After(at) || bound.After(b.LastAt) {
+			if !changes(b, bound) {
 				continue
 			}
 			priceUntil(bucketTokens(from[k][id]))
