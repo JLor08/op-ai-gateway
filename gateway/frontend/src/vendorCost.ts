@@ -74,10 +74,42 @@ function methodLabel(method: string, t: Translation): string {
 export function vendorCostTooltip(row: CostRow, t: Translation): string | undefined {
   const method = row.vendor_cost_method;
   if (!method) return undefined;
-  if (method === 'none') return t.vendorCostUnpriced(row.model ?? '');
+  // 'none' with an API-equivalent is a subscription row (priced model, no
+  // per-request cost): API-equivalent only. Without one the model has no price.
+  if (method === 'none' && row.api_equiv_usd == null) {
+    return t.vendorCostUnpriced(row.model ?? '');
+  }
+  if (method === 'none') return t.vendorCostApiEquiv(formatUsd(row.api_equiv_usd ?? undefined));
   const parts = [
     t.vendorCostApiEquiv(formatUsd(row.api_equiv_usd ?? undefined)),
     methodLabel(method, t),
   ];
   return parts.join(' · ');
+}
+
+// Tooltip for an aggregate cost (group row / stat tile): energy vs providers,
+// plus how many vendor requests were left out for lack of a price. Undefined
+// when there is nothing vendor-related to explain.
+export function aggregateCostTooltip(
+  t: Translation,
+  agg: {
+    energyEur?: number;
+    vendorEur?: number;
+    vendorUsd?: number;
+    unpriced?: number;
+  },
+  unit: CurrencyUnit,
+  factor: number,
+): string | undefined {
+  const vendorEur = agg.vendorEur ?? 0;
+  const vendorUsd = agg.vendorUsd ?? 0;
+  const unpriced = agg.unpriced ?? 0;
+  if (vendorEur <= 0 && vendorUsd <= 0 && unpriced <= 0) return undefined;
+  const lines: string[] = [];
+  if (vendorEur > 0 || vendorUsd > 0) {
+    const providers = joinCostParts(formatCost(vendorEur, unit, factor), formatUsd(vendorUsd));
+    lines.push(t.activityCostBreakdown(formatCost(agg.energyEur, unit, factor), providers));
+  }
+  if (unpriced > 0) lines.push(t.vendorUnpricedNote(unpriced));
+  return lines.join('\n');
 }

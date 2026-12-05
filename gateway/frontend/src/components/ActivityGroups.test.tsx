@@ -132,6 +132,43 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(await screen.findByText('75.0000 ct + $ 0.0300')).toBeInTheDocument();
     });
 
+    it('explains the group cost with a breakdown and the unpriced count', async () => {
+      const usageGroups = vi.fn(async () => ({
+        data: [
+          makeGroup({
+            cost_eur: 0.5,
+            vendor_cost_eur: 0.25,
+            vendor_cost_usd: 0.03,
+            vendor_unpriced_requests: 3,
+          }),
+        ],
+        group_by: 'server',
+      }));
+      renderGroups({ usageGroups });
+      const cell = await screen.findByText('75.0000 ct + $ 0.0300');
+      const tip = cell.closest('[aria-label]')?.getAttribute('aria-label') ?? '';
+      expect(tip).toContain(
+        locale === 'de'
+          ? 'Strom 50.0000 ct · Anbieter ≈ 25.0000 ct + $ 0.0300'
+          : 'Energy 50.0000 ct · Providers ≈ 25.0000 ct + $ 0.0300',
+      );
+      expect(tip).toContain(
+        locale === 'de'
+          ? '3 Anfragen ohne Preis nicht enthalten'
+          : '3 requests without a price not included',
+      );
+    });
+
+    it('has no cost tooltip for a group without vendor cost', async () => {
+      const usageGroups = vi.fn(async () => ({
+        data: [makeGroup({ cost_eur: 0.5 })],
+        group_by: 'server',
+      }));
+      renderGroups({ usageGroups });
+      const cell = await screen.findByText('50.0000 ct');
+      expect(cell.closest('[aria-label]')).toBeNull();
+    });
+
     it('renders aggregate rows with label, count and formatted energy/cost', async () => {
       const usageGroups = vi.fn(async () => ({
         data: [

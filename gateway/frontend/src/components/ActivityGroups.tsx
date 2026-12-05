@@ -22,7 +22,7 @@ import KeyboardArrowRight from '@mui/icons-material/KeyboardArrowRight';
 import { type ActivityQuery, type UsageEvent, type UsageGroupRow } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
 import { formatCost, formatUsd, type CurrencyUnit } from '../currency';
-import { combinedCostEur, joinCostParts } from '../vendorCost';
+import { aggregateCostTooltip, combinedCostEur, joinCostParts } from '../vendorCost';
 import { formatEnergyWh } from './StatTiles';
 import { isTokenMetered } from './billingUnit';
 import { TokenAggregateValue } from './TokenAggregateValue';
@@ -253,6 +253,30 @@ export function ActivityGroups({
   }
 
   // Rendered content of a configurable metric cell for a group row.
+  function groupCostCell(row: UsageGroupRow): ReactNode {
+    const text = joinCostParts(
+      formatCost(combinedCostEur(row.cost_eur, row.vendor_cost_eur), costUnit, currencyFactor),
+      formatUsd(row.vendor_cost_usd),
+    );
+    const tip = aggregateCostTooltip(
+      t,
+      {
+        energyEur: row.cost_eur,
+        vendorEur: row.vendor_cost_eur,
+        vendorUsd: row.vendor_cost_usd,
+        unpriced: row.vendor_unpriced_requests,
+      },
+      costUnit,
+      currencyFactor,
+    );
+    if (!tip) return text;
+    return (
+      <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
+        <span aria-label={tip}>{text}</span>
+      </Tooltip>
+    );
+  }
+
   function cellValue(id: GroupColId, row: UsageGroupRow): ReactNode {
     switch (id) {
       case 'count':
@@ -274,10 +298,7 @@ export function ActivityGroups({
       case 'energy_wh':
         return formatEnergyWh(row.energy_wh);
       case 'cost_eur':
-        return joinCostParts(
-          formatCost(combinedCostEur(row.cost_eur, row.vendor_cost_eur), costUnit, currencyFactor),
-          formatUsd(row.vendor_cost_usd),
-        );
+        return groupCostCell(row);
       case 'span':
         return `${timeCell(row.first_at)} – ${timeCell(row.last_at)}`;
     }

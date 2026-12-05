@@ -3862,6 +3862,7 @@ const de = {
   vendorCostApiEquiv: (usd: string) => `API-Gegenwert: ${usd}`,
   vendorCostUnpriced: (model: string) =>
     `Kein Preis für Modell ${model} — Override in den Systemeinstellungen anlegen`,
+  vendorUnpricedNote: (n: number) => `${n} Anfragen ohne Preis nicht enthalten`,
   vendorCostMethodApiPrice: 'Preis laut Preisliste',
   vendorCostMethodLearned: 'Geschätzt (aus Kontingent gelernt)',
   vendorCostMethodFallbackLearned: 'Geschätzt (Ersatz-Lernwert)',
@@ -8126,6 +8127,7 @@ const en: PortalMessages = {
   vendorCostApiEquiv: (usd: string) => `API-equivalent: ${usd}`,
   vendorCostUnpriced: (model: string) =>
     `No price for model ${model} — add an override in the system settings`,
+  vendorUnpricedNote: (n: number) => `${n} requests without a price not included`,
   vendorCostMethodApiPrice: 'Price list',
   vendorCostMethodLearned: 'Estimated (learned from quota)',
   vendorCostMethodFallbackLearned: 'Estimated (fallback learned value)',

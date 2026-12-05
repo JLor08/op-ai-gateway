@@ -77,6 +77,13 @@ describe('vendorCostTooltip', () => {
     expect(s).toContain('API-equivalent: $ 0.0100');
     expect(s).toContain(t.vendorCostMethodLearned);
   });
+  it('shows only the API-equivalent for a none row that has one (subscription)', () => {
+    const s = vendorCostTooltip(
+      { model: 'm', api_equiv_usd: 0.01, vendor_cost_method: 'none' },
+      messages.en,
+    );
+    expect(s).toBe('API-equivalent: $ 0.0100');
+  });
   it('explains an unpriced vendor row', () => {
     expect(vendorCostTooltip({ model: 'gpt-x', vendor_cost_method: 'none' }, t)).toBe(
       'No price for model gpt-x — add an override in the system settings',

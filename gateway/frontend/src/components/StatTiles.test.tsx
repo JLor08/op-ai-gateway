@@ -202,6 +202,24 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         expect(within(tile).getByLabelText(tip)).toBeInTheDocument();
       });
 
+      it('notes requests left out for lack of a price in the cost tile tooltip', () => {
+        render(
+          <StatTiles
+            t={t}
+            totals={{ ...totalsWithEnergy, vendor_unpriced_requests: 4 }}
+            {...showAll}
+            costUnit="eur"
+            currencyFactor={1}
+          />,
+        );
+        const note =
+          locale === 'de'
+            ? '4 Anfragen ohne Preis nicht enthalten'
+            : '4 requests without a price not included';
+        const el = within(tileFor(t.activityCostTile)).getByText('€ 0.5000');
+        expect(el.closest('[aria-label]')?.getAttribute('aria-label')).toContain(note);
+      });
+
       it('has no suffix when there is no USD vendor cost', () => {
         render(
           <StatTiles

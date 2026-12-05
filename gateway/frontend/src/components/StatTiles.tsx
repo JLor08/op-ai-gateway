@@ -5,7 +5,7 @@ import { type ReactNode } from 'react';
 import { Box, Tooltip } from '@mui/material';
 import type { StatTotals } from '../api';
 import { formatCost, formatUsd, type CurrencyUnit } from '../currency';
-import { combinedCostEur, joinCostParts } from '../vendorCost';
+import { aggregateCostTooltip, combinedCostEur, joinCostParts } from '../vendorCost';
 import type { Translation } from './shared/types';
 import { StatTile } from './shared/StatTile';
 import { TokenAggregateValue } from './TokenAggregateValue';
@@ -77,18 +77,21 @@ export function StatTiles({
       formatCost(combinedCostEur(totals.total_cost_eur, vendorEur), costUnit, currencyFactor),
       formatUsd(vendorUsd),
     );
-    if (vendorEur <= 0 && vendorUsd <= 0) return text;
-    const providers = joinCostParts(
-      formatCost(vendorEur, costUnit, currencyFactor),
-      formatUsd(vendorUsd),
+    const tip = aggregateCostTooltip(
+      t,
+      {
+        energyEur: totals.total_cost_eur,
+        vendorEur,
+        vendorUsd,
+        unpriced: totals.vendor_unpriced_requests,
+      },
+      costUnit,
+      currencyFactor,
     );
-    const tip = t.activityCostBreakdown(
-      formatCost(totals.total_cost_eur, costUnit, currencyFactor),
-      providers,
-    );
+    if (!tip) return text;
     return (
-      <Tooltip title={tip}>
-        <span>{text}</span>
+      <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
+        <span aria-label={tip}>{text}</span>
       </Tooltip>
     );
   }
