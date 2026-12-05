@@ -1133,8 +1133,9 @@ learns one more kind of request.
   (§3.9 item 12) and a vendor answer that refuses a question is the gateway's 422 `systemone.refused`.
 - **Usage.** The row carries the serving `AccountID`, the route in `provider_path` (`/v1/decisions` for both
   routes, since both reach the vendor's endpoint) and the tokens read from the answer, **cached and cache-write
-  tokens included**. The **cost is 0**: the gateway's cost is derived from a mapping's energy and price-per-kWh,
-  which a vendor target does not have, and there is **no per-model pricing table** for vendor models.
+  tokens included**. The row's own **`cost_eur` is 0**: the gateway's energy cost is derived from a mapping's energy
+  and price-per-kWh, which a vendor target does not have. The vendor-side cost is a separate, read-time figure
+  priced from the price table (§5.6).
 - **No ChatGPT subscription.** The subscription backend (`chatgpt.com/backend-api/codex`) has no Decisions
   endpoint, so a subscription account is never a candidate and the seed catalog gives it no decision model. This
   follows what OpenAI's own Codex client does: it calls `https://api.openai.com/v1/decisions` with an **API key
@@ -1950,9 +1951,10 @@ is on, so a deployment that leaves the flag off never makes the request. Because
 shows only what the gateway has already learned, its figures move with the served
 requests and the active pulls (§5.5), not with the vendor's own changes.
 
-**Deferred.** API-key accounts carry no subscription window; absolute €/$ spend
-accounting is deferred, and so are OpenRouter's period and free-tier figures and a
-Kilo organization's balance. A **background refresher** — a periodic active pull
+**Deferred.** API-key accounts carry no subscription window. A request's cost on a
+vendor account is priced at read time from the price table and shown beside the
+energy cost (§5.6); the account's own spend counter is not tracked, and neither are
+OpenRouter's period and free-tier figures or a Kilo organization's balance. A **background refresher** — a periodic active pull
 that would keep every OpenAI-subscription or OpenRouter/Kilo account's snapshot
 current without anyone opening its view — is deliberately **not** built, and would be an opt-in, default-off follow-up. The
 usage endpoint is reverse-engineered and ToS-restricted like the rest of the
@@ -2021,6 +2023,73 @@ vendor_account.usage_refresh_failed`).
 when the detail view of an account it can ask (an OpenAI subscription, an OpenRouter
 or Kilo api key) opens — a cheap stored read while the TTL holds — and the `?force=1`
 form from its refresh button. Nothing polls it.
+
+### 5.6 Cost: price table and API-equivalent
+
+A vendor row has no energy, so its `cost_eur` stays `0` and nothing about it changes
+(budgets are energy-only, [Telemetry §8.4.5](telemetry-usage-observability.md#845-cost-and-currency)).
+What a vendor request costs in vendor terms is a **separate, read-time** figure, computed in
+`portal/service_vendor_cost.go` and never stored (no column on `usage_events`).
+
+**The price table (`internal/pricing`).** An immutable `Table` is a base list plus the
+admin's overrides. The base is the **admin price list** (below) when one is stored, else the
+**embedded snapshot** `litellm_snapshot.json`: a filtered copy of LiteLLM's
+`model_prices_and_context_window.json` at a pinned source commit (`_meta.source_commit`,
+`fetched_at`), reduced to `chat`-mode models of the providers `openai`, `anthropic`,
+`gemini`, `xai` and `openrouter` and to the six numeric price fields (input, output,
+cache read, cache write, and the input/output price above 200k tokens). Prices are USD
+per token. `make update-model-prices` (`scripts/update-model-prices.sh`) regenerates the
+snapshot; the MIT license of the data is in `THIRD-PARTY-NOTICES.md`.
+
+- **`Lookup(vendor, model, accountPrefix)`**: an admin override matches by exact model name
+  first and wins even at 0. Otherwise the first hit of: the exact name, `<provider>/<name>`
+  (`google` and `google_native` map to LiteLLM's `gemini`), the same two after stripping the
+  account's `model_prefix` plus `-`, then each of those with a trailing `-YYYY-MM-DD` or
+  `-YYYYMMDD` removed. A snapshot entry with **zero input and zero output price counts as
+  unpriced** and is skipped.
+- **`CostUSD(tokens)`**: input, output, cache read and cache write tokens at their prices; a
+  zero cache price falls back to the input price. A request whose prompt side (input + cache
+  read + cache write) exceeds **200,000** tokens uses the above-200k input/output price where
+  the entry has one. An aggregate is priced per request's tier (`CostUSDTier`), not by its
+  summed tokens.
+- **Overrides** are the system setting `vendor_model_price_overrides`: a JSON object
+  `{"<model>": {"input": …, "output": …, "cache_read"?: …, "cache_write"?: …}}` in **USD per
+  1M tokens** (`ParseOverrides`/`FormatOverrides`); an unknown field, a missing input or
+  output, or a negative or non-finite value is `400 system.price_overrides_invalid`.
+
+**The admin price list** replaces the embedded snapshot without a release. It is one stored
+row (`pricing_price_list`, migration 121), changed only when an admin acts, never on a timer:
+`POST /api/system/price-list/load` fetches the URL in the setting `pricing_source_url` (default:
+LiteLLM's raw `main` file; http or https only, redirects to other schemes refused),
+`POST /api/system/price-list/upload` takes a multipart file (field `file`), and `DELETE
+/api/system/price-list` returns to the built-in snapshot. All four routes (with `GET`, the
+status) are admin-only. Either input passes through `pricing.FilterLiteLLM`, so the stored
+body has the snapshot's shape; the limits are 20 MB and a 30 s fetch. The table is memoised
+on the overrides and the list's identity, and a read or parse failure falls back to the
+embedded table or to no overrides (one warning), so pricing never blocks a read.
+
+**What a row, a total and a group carry.** Only token-metered vendor rows (`account_id` set,
+empty `billing_unit`) are priced, at the effective provider model.
+
+- `api_equiv_usd`: the row's tokens at the list price, the same figure for every account type.
+- `vendor_cost` with `vendor_cost_unit` (`EUR` or `USD`) and `vendor_cost_method`: for an
+  **api-key** account the cost is the API-equivalent (method `api_price`), converted to EUR
+  when the system setting `currency_usd_per_eur` is positive and left in USD otherwise. A
+  **subscription** (or deleted) account gets the API-equivalent only, method `none`, because
+  its plan fee is flat. The method values `learned`, `fallback_learned` and `manual` are
+  defined but not produced yet.
+- A model without a price carries no figure and counts toward `vendor_unpriced_requests`.
+- `GET /api/portal/usage/stats` totals `total_api_equiv_usd`, `total_vendor_cost_eur`,
+  `total_vendor_cost_usd` and `vendor_unpriced_requests`; `usage/groups` buckets carry
+  `api_equiv_usd`, `vendor_cost_eur`, `vendor_cost_usd` and `vendor_unpriced_requests`. Both
+  come from `usage.Store.VendorTokenSums` (token sums per group value, account, effective
+  model and long-context flag) priced by `priceVendorBuckets`, so a total does not depend on
+  a page of rows. EUR and USD totals stay apart when no factor is set.
+
+**Display.** The portal shows one cost column: the energy cost plus the vendor cost, a `≈`
+before an estimated vendor figure (one of the not-yet-produced methods) and `+ $ x` for a
+USD amount that could not be converted to EUR. For a subscription row the API-equivalent is
+shown as a hint instead.
 
 ## 6. Dynamic model discovery and the model prefix
 
@@ -2820,7 +2889,7 @@ deliberate, named choice**, because `all: true` never covers a shared account (�
 
 The policy is the token's `vendor_access` (wire) / `vendor_provider_access`
 (column, a JSON string on `api_tokens`, migration 85;
-[Data Model](../reference/data-model.md#4-migration-history-120-migrations)):
+[Data Model](../reference/data-model.md#4-migration-history-121-migrations)):
 
 ```json
 { "all": false,

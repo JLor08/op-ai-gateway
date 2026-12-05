@@ -4880,6 +4880,37 @@ paths:
       responses:
         '200': { description: Asset bytes }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/system/price-list:
+    get:
+      tags: [system]
+      summary: Active vendor price list (admin; builtin, url or upload)
+      security: [{ sessionCookie: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [system]
+      summary: Reset to the built-in price snapshot (admin)
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/system/price-list/load:
+    post:
+      tags: [system]
+      summary: Load the price list from pricing_source_url (admin; 502 on fetch failure)
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/system/price-list/upload:
+    post:
+      tags: [system]
+      summary: Upload a LiteLLM-format price list (admin; multipart field file, 20 MB)
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /api/system/settings:
     description: >
       The request and response bodies are opaque JSON here; see api-surface.md.

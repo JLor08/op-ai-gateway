@@ -1898,7 +1898,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-120-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-121-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2402,7 +2402,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-120-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-121-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open
@@ -3364,6 +3364,17 @@ that drew it:
 display-only `PriceUnit` (migration 37) so the operator's configured currency/unit
 label round-trips even though the underlying figure is always computed in the same
 base unit.
+
+**Vendor cost is a second, separate read-time figure and does not enter `CostEUR`.** A
+token-metered vendor row (`account_id` set) is priced from the price table into
+`api_equiv_usd` and, for an api-key account, `vendor_cost`; the `UsageStats`/`UsageGroups`
+totals use `usage.Store.VendorTokenSums`, so a total never depends on a page of rows. It is
+attached after `attachUsageCost`, writes none of the energy fields and is never stored
+([External Vendor Accounts
+§5.6](external-vendor-accounts.md#56-cost-price-table-and-api-equivalent)). The invariant
+that the portal's cost and a `CostBudget` threshold agree therefore covers **`cost_eur`**
+(energy), not the combined figure the portal shows in its cost column: **budgets and limits
+stay energy-only** and no code path feeds vendor cost into `UsageAggregateSince`.
 
 **`CostBudget` is enforced against a SECOND derivation of the same figure, and
 `routing.Store.UsageAggregateSince` is its source of truth.** The read-time
