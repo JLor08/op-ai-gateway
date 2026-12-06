@@ -173,7 +173,13 @@ paths:
         The request's `output_config.effort` is mapped onto the levels of the
         serving mapping's reasoning configuration for a llama.cpp, vLLM or
         llama-swap target, whatever the token's (retired)
-        claude_effort_compatibility setting says.
+        claude_effort_compatibility setting says; `thinking: {"type":
+        "disabled"}` is read as effort `off`. A non-object `output_config` or
+        a non-string `output_config.effort` is a 400
+        `messages.invalid_output_config` on the translate path for any
+        backend. On native passthrough to a llama.cpp, vLLM or llama-swap
+        target a non-object `chat_template_kwargs` or conflicting effort
+        fields give the same 400; other targets receive the body unchanged.
         The anthropic-ratelimit-unified-* headers (relayed, cached or the
         gateway's own overage window, also on the 429 billing_error block)
         go out only for a token with send_usage_limits; Retry-After,
@@ -1671,7 +1677,9 @@ paths:
                         vendor_access: { $ref: '#/components/schemas/TokenVendorAccess' }
                         claude_model_aliases: { type: boolean }
                         claude_effort_compatibility:
-                          { type: boolean, deprecated: true, description: 'No effect since per-model reasoning levels; accepted for compatibility' }
+                          type: boolean
+                          deprecated: true
+                          description: 'No effect since per-model reasoning levels; accepted for compatibility'
                         decisions_confidence_normalize: { type: boolean }
                         decisions_emulation: { type: boolean }
                         claude_code_usage_display: { type: boolean }
@@ -1717,8 +1725,8 @@ paths:
                   type: boolean
                   deprecated: true
                   description: >
-                    No effect since per-model reasoning levels; accepted for compatibility. Absent means
-                    off. MANAGEMENT-ONLY: true is accepted only from a portal
+                    No effect since per-model reasoning levels; accepted for compatibility.
+                    Absent means off. MANAGEMENT-ONLY: true is accepted only from a portal
                     session or an admin-scope bearer (otherwise 403
                     portal.principal_forbidden); false needs no privilege.
                 decisions_confidence_normalize:
@@ -1793,7 +1801,8 @@ paths:
                   type: boolean
                   deprecated: true
                   description: >
-                    No effect since per-model reasoning levels; accepted for compatibility. Replaces the stored flag when present (true or false);
+                    No effect since per-model reasoning levels; accepted for compatibility.
+                    Replaces the stored flag when present (true or false);
                     absent keeps it. MANAGEMENT-ONLY: ANY present value, on
                     this token or another, is accepted only from a portal
                     session or an admin-scope bearer (otherwise 403
@@ -6813,7 +6822,8 @@ components:
           type: boolean
           deprecated: true
           description: >
-            No effect since per-model reasoning levels; accepted for compatibility. MANAGEMENT-ONLY: any present value from an inference-only bearer is
+            No effect since per-model reasoning levels; accepted for compatibility.
+            MANAGEMENT-ONLY: any present value from an inference-only bearer is
             a 403 portal.principal_forbidden and nothing is written.
         decisions_confidence_normalize: { type: boolean }
         decisions_emulation: { type: boolean }

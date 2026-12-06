@@ -1310,8 +1310,9 @@ type TokenDTO struct {
 	// anthropic-local-<hash> ids. Plain opt-in flag, off by default; always
 	// emitted so a client reading a token and writing it back preserves it.
 	ClaudeModelAliases bool `json:"claude_model_aliases"`
-	// ClaudeEffortCompatibility is a retired switch. Deprecated: no effect since per-model reasoning levels; kept stored and returned for API compatibility.
-	// Setting it still needs the management right (principalMayManageTokenSetting).
+	// ClaudeEffortCompatibility is retired: no effect since per-model reasoning
+	// levels, kept stored and returned for API compatibility. Setting it still
+	// needs the management right (principalMayManageTokenSetting).
 	ClaudeEffortCompatibility bool `json:"claude_effort_compatibility"`
 	// DecisionsConfidenceNormalize opts the token into the gateway recomputing
 	// `confidence` on /v1/decisions answers (ADR-098). Plain opt-in flag, off by

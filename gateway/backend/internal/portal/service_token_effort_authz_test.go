@@ -400,3 +400,24 @@ func TestPrincipalMayManageTokenSetting(t *testing.T) {
 		}
 	}
 }
+
+// TestUpdateTokenWithoutEffortFieldKeepsStoredFlag: the retired flag is kept
+// through an update that does not carry it (nil = keep), even for a management
+// principal.
+func TestUpdateTokenWithoutEffortFieldKeepsStoredFlag(t *testing.T) {
+	ctx := context.Background()
+	f, _ := newEffortAuthzFixture(t)
+	created, err := f.svc.CreateToken(ctx, f.owner, CreateTokenRequest{
+		Name: "kept", Scopes: []string{"gateway:use"}, ClaudeEffortCompatibility: true,
+	})
+	if err != nil {
+		t.Fatalf("seed CreateToken: %v", err)
+	}
+	dto, err := f.svc.UpdateToken(ctx, f.owner, created.Token.ID, UpdateTokenRequest{Name: strPtr("kept-renamed")})
+	if err != nil {
+		t.Fatalf("UpdateToken(without the field) = %v", err)
+	}
+	if dto.Name != "kept-renamed" || !dto.ClaudeEffortCompatibility || !storedClaudeEffortCompatibility(t, f.dir, created.Token.ID) {
+		t.Fatalf("an update without the field lost the stored flag: %+v", dto)
+	}
+}

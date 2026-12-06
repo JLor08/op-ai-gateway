@@ -174,7 +174,6 @@ export function ServiceTokensSection({
   const [tokenUnknownFallback, setTokenUnknownFallback] = useState('');
   // Opt-in Claude-compatible model aliases — see TokenList.
   const [tokenClaudeAliases, setTokenClaudeAliases] = useState(false);
-  // Opt-in Claude Code effort compatibility — see TokenList.
   const [tokenDecisionsNormalize, setTokenDecisionsNormalize] = useState(false);
   const [tokenDecisionsEmulation, setTokenDecisionsEmulation] = useState(false);
   // Usage-limit opt-ins (#420) — see TokenList.

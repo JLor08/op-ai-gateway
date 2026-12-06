@@ -185,9 +185,9 @@ type TokenRecord struct {
 	// model ids by family can still select them. Stored as
 	// api_tokens.claude_model_aliases; off means no behaviour change.
 	ClaudeModelAliases bool
-	// ClaudeEffortCompatibility is a retired opt-in (api_tokens.claude_effort_compatibility).
-	// Retired: no effect since per-model reasoning levels; kept stored and returned for API compatibility.
-	// Nothing on the request path reads it.
+	// ClaudeEffortCompatibility (api_tokens.claude_effort_compatibility) is
+	// retired: no effect since per-model reasoning levels, kept stored and
+	// returned for API compatibility. Nothing on the request path reads it.
 	ClaudeEffortCompatibility bool
 	// DecisionsConfidenceNormalize is the opt-in (default false) that makes the
 	// gateway recompute `confidence` on a /v1/decisions answer for this token

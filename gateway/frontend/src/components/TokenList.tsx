@@ -168,8 +168,6 @@ export function TokenList({
   // Opt-in Claude-compatible model aliases: also offers neutral
   // anthropic-local-… aliases of the models this token may use.
   const [claudeAliases, setClaudeAliases] = useState(false);
-  // Opt-in Claude Code effort compatibility: delivers the reasoning effort
-  // Claude Code selects to chat-template-driven local backends.
   // Opt-in decision-confidence normalization (#373): /v1/decisions and
   // /v1/systemone report a 0..1 confidence whatever the model's own scale is.
   const [decisionsNormalize, setDecisionsNormalize] = useState(false);
