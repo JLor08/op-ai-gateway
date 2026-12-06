@@ -57,19 +57,3 @@ export function reasoningLevelLabel(level: ReasoningLevel, t: Translation): stri
 export function sortReasoningLevels(levels: readonly ReasoningLevel[]): ReasoningLevel[] {
   return reasoningLevelOrder.filter((l) => levels.includes(l));
 }
-
-/**
- * The default the form proposes for a set of levels: the highest level other
- * than off up to high, else the lowest level other than off, else '' -- the
- * rule `routing.ProbedReasoningDefault` applies to probed levels, so a level
- * set the operator ticks gets the default a probe would have given it. Never
- * off, which would turn thinking off by default.
- */
-export function suggestedReasoningDefault(levels: readonly ReasoningLevel[]): ReasoningLevel | '' {
-  const candidates = sortReasoningLevels(levels).filter((l) => l !== 'off');
-  const upToHigh = candidates.filter(
-    (l) => reasoningLevelOrder.indexOf(l) <= reasoningLevelOrder.indexOf('high'),
-  );
-  if (upToHigh.length > 0) return upToHigh[upToHigh.length - 1];
-  return candidates[0] ?? '';
-}

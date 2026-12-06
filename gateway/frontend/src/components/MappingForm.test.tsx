@@ -1394,10 +1394,11 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
       fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelHigh }));
       fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelLow }));
-      // The first ticked level that a probe would pick becomes the default.
+      // No default is suggested: "Wie Vorlage (nicht gesetzt)" until one is picked.
       expect(screen.getByRole('combobox', { name: t.mappingReasoningDefault }).textContent).toBe(
-        t.reasoningLevelHigh,
+        t.mappingReasoningDefaultUnset,
       );
+      expect(screen.getByText(t.mappingReasoningDefaultHint)).toBeTruthy();
       await pickOption(t.mappingReasoningDefault, t.reasoningLevelLow);
       await save();
       expect(submitted).toHaveLength(1);
@@ -1405,6 +1406,31 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         mode: 'levels',
         levels: ['low', 'high'],
         default: 'low',
+      });
+    });
+
+    it('submits manual levels without a default', async () => {
+      const { submitted } = renderForm({ row: makeMapping(), reasoningKind: 'llama_cpp' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelLow }));
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelXhigh }));
+      await save();
+      expect(submitted).toHaveLength(1);
+      expect(submitted[0].reasoning).toEqual({ mode: 'levels', levels: ['low', 'xhigh'] });
+    });
+
+    it('a probed set switched to "Stufen festlegen" starts without a default', async () => {
+      // An older build stored a derived default on the probed row; the
+      // operator's manual set starts from "Wie Vorlage" all the same.
+      const { submitted } = renderForm({ row: probed(), reasoningKind: 'llama_cpp' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      expect(screen.getByRole('combobox', { name: t.mappingReasoningDefault }).textContent).toBe(
+        t.mappingReasoningDefaultUnset,
+      );
+      await save();
+      expect(submitted[0].reasoning).toEqual({
+        mode: 'levels',
+        levels: ['low', 'medium', 'high'],
       });
     });
 
@@ -1419,21 +1445,38 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       }
       fireEvent.mouseDown(screen.getByRole('combobox', { name: t.mappingReasoningDefault }));
       expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual([
+        t.mappingReasoningDefaultUnset,
         t.reasoningLevelLow,
         t.reasoningLevelMedium,
         t.reasoningLevelXhigh,
       ]);
       fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
 
-      // The first tick set the default and later ticks keep it; unticking it
-      // moves the default to a level that is still ticked.
+      // A picked default stays while it is ticked; unticking it falls back
+      // to "Wie Vorlage", never to a guessed level.
+      await pickOption(t.mappingReasoningDefault, t.reasoningLevelXhigh);
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelLow }));
       expect(screen.getByRole('combobox', { name: t.mappingReasoningDefault }).textContent).toBe(
         t.reasoningLevelXhigh,
       );
       fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelXhigh }));
       expect(screen.getByRole('combobox', { name: t.mappingReasoningDefault }).textContent).toBe(
-        t.reasoningLevelMedium,
+        t.mappingReasoningDefaultUnset,
       );
+    });
+
+    it('holds back a save of "Aus" alone with the German message', async () => {
+      const { submitted } = renderForm({ row: makeMapping(), reasoningKind: 'llama_cpp' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelOff }));
+      expect(screen.getByText(t.mappingReasoningOffOnly)).toBeTruthy();
+      await save();
+      expect(submitted).toHaveLength(0);
+      // A second level makes it valid.
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelHigh }));
+      expect(screen.queryByText(t.mappingReasoningOffOnly)).toBeNull();
+      await save();
+      expect(submitted).toHaveLength(1);
     });
 
     it('holds back a save of "Stufen festlegen" without a level', async () => {

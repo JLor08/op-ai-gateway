@@ -309,7 +309,7 @@ export type ChatStore = {
   // default). Reset to "" when the selected model does not offer it.
   reasoningEffort: string;
   // The levels the effective model offers (undefined: none, or not in the list yet).
-  effectiveReasoning: { levels: string[]; default: string } | undefined;
+  effectiveReasoning: { levels: string[]; default?: string } | undefined;
   setReasoningEffort: Dispatch<SetStateAction<string>>;
   // True when the selected run-as token carries its OWN server override: the
   // chat's own server-override controls must be locked (disabled) and display

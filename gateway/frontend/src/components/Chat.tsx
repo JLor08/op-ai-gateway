@@ -252,18 +252,20 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
         }));
 
   // The reasoning picker: present only when the selected model offers levels. The
-  // empty value is "the model's own default", named with its German label.
+  // empty value is "the model's own default": named with the level the gateway
+  // then sends when the model publishes one, plain when it publishes none (the
+  // backend's own default applies).
   const selectedReasoning = c.effectiveReasoning;
   const reasoningOptions: SearchableOption[] | null =
     selectedReasoning && selectedReasoning.levels.length > 0
       ? [
           {
             value: '',
-            label: t.chatReasoningModelDefault(
-              selectedReasoning.default
-                ? reasoningLevelLabel(selectedReasoning.default as ReasoningLevel, t)
-                : '-',
-            ),
+            label: selectedReasoning.default
+              ? t.chatReasoningModelDefault(
+                  reasoningLevelLabel(selectedReasoning.default as ReasoningLevel, t),
+                )
+              : t.chatReasoningModelDefaultUnset,
           },
           ...selectedReasoning.levels.map((level) => ({
             value: level,

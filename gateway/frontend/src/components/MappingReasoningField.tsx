@@ -10,10 +10,13 @@ import {
   reasoningLevelLabel,
   reasoningLevelOrder,
   sortReasoningLevels,
-  suggestedReasoningDefault,
 } from './shared/reasoningLevels';
 
-/** What the "Reasoning-Stufen" field edits: the mode and, for 'levels', the set and default. */
+/**
+ * What the "Reasoning-Stufen" field edits: the mode and, for 'levels', the set
+ * and the optional default ('' = "Wie Vorlage (nicht gesetzt)": a request
+ * naming no level then sends none, and the backend's own default applies).
+ */
 export type ReasoningFormState = {
   mode: MappingReasoningInput['mode'];
   levels: ReasoningLevel[];
@@ -58,9 +61,17 @@ export function reasoningChanged(state: ReasoningFormState, seed: ReasoningFormS
   return JSON.stringify(reasoningInputFor(state)) !== JSON.stringify(reasoningInputFor(seed));
 }
 
-/** Mode 'levels' with nothing ticked: the form refuses to save it. */
+/** Mode 'levels' with "Aus" as the only ticked level, which the backend refuses. */
+function reasoningOffOnly(state: ReasoningFormState): boolean {
+  return state.mode === 'levels' && state.levels.length === 1 && state.levels[0] === 'off';
+}
+
+/**
+ * Mode 'levels' with nothing ticked, or with "Aus" alone
+ * (routing.ErrReasoningOffOnly): the form refuses to save it.
+ */
 export function reasoningIncomplete(state: ReasoningFormState): boolean {
-  return state.mode === 'levels' && state.levels.length === 0;
+  return (state.mode === 'levels' && state.levels.length === 0) || reasoningOffOnly(state);
 }
 
 /**
@@ -90,7 +101,8 @@ function detectedText(row: PortalModelMapping | null, t: Translation): string {
 /**
  * The mapping form's "Reasoning-Stufen" field: a mode select (automatisch /
  * Stufen festlegen / kein Reasoning) and, for "Stufen festlegen", a checkbox
- * per canonical level plus a default select offering only the ticked levels.
+ * per canonical level plus a default select offering "Wie Vorlage (nicht
+ * gesetzt)" and the ticked levels.
  * Controlled: the form holds the state and its seed, and sends `reasoning`
  * only when `reasoningChanged` says so.
  */
@@ -109,19 +121,18 @@ export function MappingReasoningField({
     const levels = sortReasoningLevels(
       checked ? [...value.levels, level] : value.levels.filter((l) => l !== level),
     );
-    // Keep the default while it is still ticked; otherwise propose the one a
-    // probe would derive for this set.
+    // Keep the default while it is still ticked; otherwise fall back to
+    // "Wie Vorlage", never to a guessed level.
     const keep = value.default !== '' && levels.includes(value.default);
-    onChange({
-      ...value,
-      levels,
-      default: keep ? value.default : suggestedReasoningDefault(levels),
-    });
+    onChange({ ...value, levels, default: keep ? value.default : '' });
   }
 
   function changeMode(mode: ReasoningFormState['mode']) {
-    if (mode === 'levels' && value.levels.length > 0 && value.default === '') {
-      onChange({ ...value, mode, default: suggestedReasoningDefault(value.levels) });
+    // Entering "Stufen festlegen" starts from "Wie Vorlage": a default is
+    // what the gateway sends for every request naming no level, so it is
+    // only ever the operator's explicit choice.
+    if (mode === 'levels' && value.mode !== 'levels') {
+      onChange({ ...value, mode, default: '' });
       return;
     }
     onChange({ ...value, mode });
@@ -169,14 +180,23 @@ export function MappingReasoningField({
                 {t.mappingReasoningLevelsRequired}
               </Typography>
             )}
+            {reasoningOffOnly(value) && (
+              <Typography variant="caption" color="error" component="p">
+                {t.mappingReasoningOffOnly}
+              </Typography>
+            )}
           </Box>
           {value.levels.length > 0 && (
             <SelectField
               id="mapping-reasoning-default"
               label={t.mappingReasoningDefault}
               value={value.default}
-              onChange={(e) => onChange({ ...value, default: e.target.value as ReasoningLevel })}
+              onChange={(e) =>
+                onChange({ ...value, default: e.target.value as ReasoningLevel | '' })
+              }
+              helperText={t.mappingReasoningDefaultHint}
             >
+              <option value="">{t.mappingReasoningDefaultUnset}</option>
               {value.levels.map((level) => (
                 <option value={level} key={level}>
                   {reasoningLevelLabel(level, t)}

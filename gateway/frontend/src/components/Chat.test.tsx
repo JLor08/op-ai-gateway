@@ -6005,6 +6005,30 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(screen.getByRole('combobox', { name: t.chatReasoningLevel })).toBeInTheDocument();
     });
 
+    it('default entry without a model default is plain', async () => {
+      const noDefault: ModelOption[] = [
+        {
+          id: 'qwen-probed',
+          display_name: 'qwen-probed',
+          flavors: ['openai'],
+          loading_on_count: 0,
+          reasoning: { levels: ['low', 'high'] },
+        },
+      ];
+      renderChat(tokens, noDefault);
+      await waitForChatReady();
+      openSettings();
+      await pickOption(t.chatModel, 'qwen-probed');
+
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: t.chatReasoningLevel }));
+      const labels = (await screen.findAllByRole('option')).map((o) => o.textContent);
+      expect(labels).toEqual([
+        t.chatReasoningModelDefaultUnset,
+        t.reasoningLevelLow,
+        t.reasoningLevelHigh,
+      ]);
+    });
+
     it('default entry names the model default', async () => {
       renderChat(tokens, reasoningCatalog);
       await waitForChatReady();

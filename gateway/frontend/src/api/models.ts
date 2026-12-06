@@ -300,6 +300,7 @@ export type ReasoningLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xh
 
 export type MappingReasoning = {
   levels: ReasoningLevel[];
+  // '' when no default is set: a request naming no level sends none.
   default: ReasoningLevel | '';
   // 'manual' or 'llama_cpp_props'; a string so a future source still reads.
   source: string;
@@ -319,6 +320,7 @@ export type MappingReasoning = {
 export type MappingReasoningInput = {
   mode: 'auto' | 'levels' | 'none';
   levels?: ReasoningLevel[];
+  // Optional: absent stores no default.
   default?: ReasoningLevel;
 };
 
@@ -582,9 +584,11 @@ export type ModelOption = {
   visibility?: ModelVisibility;
   // True when this "model" is actually a model group (synthetic offered name).
   is_group?: boolean;
-  // The reasoning levels the model offers (canonical order) and the level used
-  // when a request names none. Absent when the model has no levels.
-  reasoning?: { levels: string[]; default: string };
+  // The reasoning levels the model offers (canonical order) and the level the
+  // gateway sends when a request names none -- absent when the model has no
+  // default, so nothing is sent and the backend's own default applies. The
+  // whole object is absent when the model has no levels.
+  reasoning?: { levels: string[]; default?: string };
   // True when this model — and, for a group, EVERY offered member — is
   // vision-capable (accepts image input). The backend AND-aggregates this
   // across all offering mappings/members (fail-closed).
