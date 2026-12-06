@@ -65,15 +65,53 @@ func TestRewriteNativeReasoningEffort(t *testing.T) {
 		wantRequested string
 		wantApplied   string
 		wantErr       error
+		// defaultApplies is a Responses or Messages relay, where the
+		// mapping's default is written when nothing is requested.
+		defaultApplies bool
+		// offNone is a llama.cpp target: off also writes the top-level
+		// reasoning_effort "none".
+		offNone bool
+		// wantNoLookup asserts the mapping's setting is never read.
+		wantNoLookup bool
 	}{
 		// --- nothing requested: forward unchanged, never an error ---
-		{name: "no effort field", in: `{"model":"m","messages":[]}`, setting: qwen4Levels, hasSetting: true},
+		{name: "no effort field", in: `{"model":"m","messages":[]}`, setting: qwen4Levels, hasSetting: true, wantNoLookup: true},
 		{name: "output_config null", in: `{"model":"m","output_config":null}`, setting: qwen4Levels, hasSetting: true},
 		{name: "output_config without effort", in: `{"model":"m","output_config":{"format":{"type":"json_schema"}}}`, setting: qwen4Levels, hasSetting: true},
 		{name: "output_config is not an object", in: `{"model":"m","output_config":"high"}`, setting: qwen4Levels, hasSetting: true},
 		{name: "reasoning without effort", in: `{"model":"m","reasoning":{"summary":"auto"}}`, setting: qwen4Levels, hasSetting: true},
 		{name: "thinking adaptive is no request", in: `{"model":"m","thinking":{"type":"adaptive"}}`, setting: qwen4Levels, hasSetting: true},
 		{name: "no effort and a non-object chat_template_kwargs is left alone", in: `{"model":"m","chat_template_kwargs":"x"}`, setting: qwen4Levels, hasSetting: true},
+		{name: "a default is never written into a non-object chat_template_kwargs", in: `{"model":"m","chat_template_kwargs":"x"}`, setting: qwen4Levels, hasSetting: true, defaultApplies: true},
+
+		// --- nothing requested on a Responses or Messages relay: the default ---
+		{
+			name: "no effort field gets the mapping's default", in: `{"model":"m","messages":[]}`,
+			setting: qwen4Levels, hasSetting: true, defaultApplies: true,
+			want:        `{"model":"m","messages":[],"chat_template_kwargs":{"reasoning_effort":"high"}}`,
+			wantApplied: "high",
+		},
+		{
+			name: "an unknown level is no request: the default applies", in: `{"reasoning":{"effort":"turbo"}}`,
+			setting: qwen4Levels, hasSetting: true, defaultApplies: true,
+			want:          `{"chat_template_kwargs":{"reasoning_effort":"high"}}`,
+			wantRequested: "turbo", wantApplied: "high",
+		},
+		{
+			name: "a default of off on llama.cpp writes enable_thinking=false and the top-level none", in: `{"model":"m"}`,
+			setting: routing.ReasoningSetting{Levels: []string{"off", "low", "high"}, Default: "off"}, hasSetting: true, defaultApplies: true, offNone: true,
+			want:        `{"model":"m","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":false}}`,
+			wantApplied: "off",
+		},
+		{name: "a mapping without a default writes nothing", in: `{"model":"m"}`, setting: routing.ReasoningSetting{Levels: []string{"low", "high"}}, hasSetting: true, defaultApplies: true},
+		{name: "no setting writes nothing", in: `{"model":"m"}`, setting: routing.ReasoningSetting{}, hasSetting: false, defaultApplies: true},
+		{name: "client enable_thinking false: no default, no read", in: `{"model":"m","chat_template_kwargs":{"enable_thinking":false}}`, setting: qwen4Levels, hasSetting: true, defaultApplies: true, wantNoLookup: true},
+		{
+			name: "client enable_thinking true gets the default beside it", in: `{"model":"m","chat_template_kwargs":{"enable_thinking":true}}`,
+			setting: qwen4Levels, hasSetting: true, defaultApplies: true,
+			want:        `{"model":"m","chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"high"}}`,
+			wantApplied: "high",
+		},
 
 		// --- an effort field with no value is still removed ---
 		{name: "effort null is removed", in: `{"model":"m","output_config":{"effort":null}}`, setting: qwen4Levels, hasSetting: true, want: `{"model":"m"}`},
@@ -154,6 +192,27 @@ func TestRewriteNativeReasoningEffort(t *testing.T) {
 			wantRequested: "none", wantApplied: "off",
 		},
 		{
+			name:    "off on llama.cpp adds the top-level none",
+			in:      `{"reasoning":{"effort":"none"},"chat_template_kwargs":{"foo":1}}`,
+			setting: qwen4Levels, hasSetting: true, offNone: true,
+			want:          `{"reasoning_effort":"none","chat_template_kwargs":{"foo":1,"enable_thinking":false}}`,
+			wantRequested: "none", wantApplied: "off",
+		},
+		{
+			name:    "thinking disabled on llama.cpp: kwargs off, the top-level none, thinking dropped",
+			in:      `{"thinking":{"type":"disabled"},"max_tokens":64}`,
+			setting: qwen4Levels, hasSetting: true, offNone: true,
+			want:          `{"max_tokens":64,"reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":false}}`,
+			wantRequested: "off", wantApplied: "off",
+		},
+		{
+			name:    "a mapped level on llama.cpp gets no top-level none",
+			in:      `{"reasoning_effort":"medium"}`,
+			setting: qwen4Levels, hasSetting: true, offNone: true,
+			want:          `{"chat_template_kwargs":{"reasoning_effort":"high"}}`,
+			wantRequested: "medium", wantApplied: "high",
+		},
+		{
 			name:    "thinking disabled reads as off and is replaced by enable_thinking=false",
 			in:      `{"thinking":{"type":"disabled"}}`,
 			setting: qwen4Levels, hasSetting: true,
@@ -225,12 +284,33 @@ func TestRewriteNativeReasoningEffort(t *testing.T) {
 			wantRequested: "turbo",
 		},
 
-		// --- the client's own enable_thinking: body unchanged ---
+		// --- the client's own enable_thinking: the effort fields always go ---
 		{
-			name:    "client enable_thinking leaves the body unchanged",
-			in:      `{"output_config":{"effort":"low"},"chat_template_kwargs":{"enable_thinking":true}}`,
+			name:    "client enable_thinking true gets the mapped level beside it",
+			in:      `{"output_config":{"effort":"medium"},"chat_template_kwargs":{"enable_thinking":true}}`,
 			setting: qwen4Levels, hasSetting: true,
+			want:          `{"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"high"}}`,
+			wantRequested: "medium", wantApplied: "high",
+		},
+		{
+			name:    "client enable_thinking false: the effort is stripped, nothing written",
+			in:      `{"output_config":{"effort":"low"},"reasoning_effort":"low","chat_template_kwargs":{"enable_thinking":false,"reasoning_effort":"low"}}`,
+			setting: qwen4Levels, hasSetting: true, offNone: true, wantNoLookup: true,
+			want:          `{"chat_template_kwargs":{"enable_thinking":false}}`,
 			wantRequested: "low",
+		},
+		{
+			name:    "client enable_thinking null is absent",
+			in:      `{"reasoning":{"effort":"low"},"chat_template_kwargs":{"enable_thinking":null}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"chat_template_kwargs":{"enable_thinking":null,"reasoning_effort":"low"}}`,
+			wantRequested: "low", wantApplied: "low",
+		},
+		{
+			name:    "client enable_thinking true outranks an off: nothing written",
+			in:      `{"thinking":{"type":"disabled"},"chat_template_kwargs":{"enable_thinking":true}}`,
+			setting: qwen4Levels, hasSetting: true, offNone: true,
+			wantRequested: "off",
 		},
 
 		// --- conflicts ---
@@ -238,11 +318,24 @@ func TestRewriteNativeReasoningEffort(t *testing.T) {
 		{name: "Responses effort differs from top-level", in: `{"reasoning":{"effort":"low"},"reasoning_effort":"high"}`, setting: qwen4Levels, hasSetting: true, wantErr: errReasoningEffortConflict},
 		{name: "non-string kwargs effort beside a value", in: `{"output_config":{"effort":"low"},"chat_template_kwargs":{"reasoning_effort":3}}`, setting: qwen4Levels, hasSetting: true, wantErr: errReasoningEffortConflict},
 		{name: "a conflict is refused without a setting too", in: `{"output_config":{"effort":"low"},"reasoning_effort":"high"}`, setting: routing.ReasoningSetting{}, hasSetting: false, wantErr: errReasoningEffortConflict},
+		{name: "two non-string values conflict even under the same key name", in: `{"reasoning_effort":3,"chat_template_kwargs":{"reasoning_effort":3}}`, setting: qwen4Levels, hasSetting: true, wantErr: errReasoningEffortConflict},
 
 		// --- non-object chat_template_kwargs beside an effort ---
 		{name: "kwargs is a string", in: `{"output_config":{"effort":"low"},"chat_template_kwargs":"x"}`, setting: qwen4Levels, hasSetting: true, wantErr: errChatTemplateKwargsNotObject},
 		{name: "kwargs is an array", in: `{"reasoning":{"effort":"low"},"chat_template_kwargs":[]}`, setting: qwen4Levels, hasSetting: true, wantErr: errChatTemplateKwargsNotObject},
 		{name: "kwargs is a number", in: `{"thinking":{"type":"disabled"},"chat_template_kwargs":1}`, setting: qwen4Levels, hasSetting: true, wantErr: errChatTemplateKwargsNotObject},
+		// Only when a value will actually be written: without levels the
+		// effort is stripped and the kwargs left as the client sent them.
+		{
+			name: "kwargs is a string, but nothing is written without levels", in: `{"output_config":{"effort":"low"},"chat_template_kwargs":"x"}`,
+			setting: none, hasSetting: true,
+			want: `{"chat_template_kwargs":"x"}`, wantRequested: "low",
+		},
+		{
+			name: "kwargs is a string, but nothing is written without a setting", in: `{"reasoning_effort":"low","chat_template_kwargs":"x"}`,
+			setting: routing.ReasoningSetting{}, hasSetting: false,
+			want: `{"chat_template_kwargs":"x"}`, wantRequested: "low",
+		},
 
 		// --- malformed output_config.effort ---
 		{name: "effort is a number", in: `{"output_config":{"effort":3}}`, setting: qwen4Levels, hasSetting: true, wantErr: errOutputConfigEffortNotString},
@@ -266,7 +359,21 @@ func TestRewriteNativeReasoningEffort(t *testing.T) {
 			}
 			before := bytes.Clone(in)
 
-			out, requested, applied, err := rewriteNativeReasoningEffort(in, tc.setting, tc.hasSetting)
+			lookups := 0
+			out, requested, applied, err := rewriteNativeReasoningEffort(in, nativeEffortTarget{
+				lookup: func() (routing.ReasoningSetting, bool) {
+					lookups++
+					return tc.setting, tc.hasSetting
+				},
+				defaultApplies:  tc.defaultApplies,
+				offTopLevelNone: tc.offNone,
+			})
+			if tc.wantNoLookup && lookups != 0 {
+				t.Fatalf("the mapping's setting was read %d times, want 0", lookups)
+			}
+			if lookups > 1 {
+				t.Fatalf("the mapping's setting was read %d times, want at most 1", lookups)
+			}
 
 			if !bytes.Equal(in, before) {
 				t.Fatalf("the input slice was mutated: now %s, was %s", in, before)
@@ -307,7 +414,7 @@ func TestRewriteNativeReasoningEffort(t *testing.T) {
 func TestRewriteNativeReasoningEffortKeepsLiteralNumbers(t *testing.T) {
 	in := []byte(`{"a":9007199254740993,"b":1.50,"output_config":{"effort":"low"}}`)
 
-	out, _, applied, err := rewriteNativeReasoningEffort(in, qwen4Levels, true)
+	out, _, applied, err := rewriteNativeReasoningEffort(in, nativeEffortTarget{lookup: func() (routing.ReasoningSetting, bool) { return qwen4Levels, true }})
 	if err != nil || applied != "low" {
 		t.Fatalf("applied = %q, err = %v, want low", applied, err)
 	}
@@ -559,8 +666,11 @@ func TestNativePassthroughRewritesClientEffortToMappedLevel(t *testing.T) {
 
 // TestNativePassthroughOffWritesEnableThinkingOnly: every way a client says
 // "off" reaches a mapping with an off level as chat_template_kwargs
-// enable_thinking=false, and no reasoning_effort survives anywhere in the body
-// (llama.cpp rejects enable_thinking false beside an effort).
+// enable_thinking=false and no level anywhere in the body (llama.cpp rejects
+// enable_thinking false beside a level). A llama.cpp kind, direct or
+// agent-managed, also gets the top-level reasoning_effort "none", which
+// llama.cpp reads as off itself (and renders as kwargs none for a template
+// that lists none); vLLM and llama-swap get the kwargs alone.
 func TestNativePassthroughOffWritesEnableThinkingOnly(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -572,22 +682,73 @@ func TestNativePassthroughOffWritesEnableThinkingOnly(t *testing.T) {
 		{"messages thinking disabled", true, `{"model":"gw-model","max_tokens":64,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`},
 		{"messages kwargs effort off", true, `{"model":"gw-model","max_tokens":64,"chat_template_kwargs":{"reasoning_effort":"off"},"messages":[{"role":"user","content":"hi"}]}`},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var got []byte
-			if tc.messages {
-				prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
-				got = relayMessages(t, newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}), prov, tc.body)
-			} else {
-				prov := &recordingProxyProvider{respBody: terminalOnlyResponsesStream}
-				got = relayResponses(t, newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}), prov, tc.body)
+	topLevelNone := map[string]bool{"direct llama.cpp": true, "agent-managed llama.cpp": true}
+	for _, sc := range coveredEffortSeeds(&qwen4Levels) {
+		for _, tc := range cases {
+			t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+				var got []byte
+				if tc.messages {
+					prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+					got = relayMessages(t, newEffortCompatTestServer(t, prov, sc.seed), prov, tc.body)
+				} else {
+					prov := &recordingProxyProvider{respBody: terminalOnlyResponsesStream}
+					got = relayResponses(t, newEffortCompatTestServer(t, prov, sc.seed), prov, tc.body)
+				}
+				upstream := decodeJSONObject(t, got)
+				if kwargs, _ := upstream["chat_template_kwargs"].(map[string]any); !reflect.DeepEqual(kwargs, map[string]any{"enable_thinking": false}) {
+					t.Fatalf("chat_template_kwargs = %#v, want exactly {enable_thinking:false}; body = %s", upstream["chat_template_kwargs"], got)
+				}
+				if bytes.Contains(got, []byte(`"effort"`)) {
+					t.Fatalf("an effort field survived beside enable_thinking=false: %s", got)
+				}
+				top, hasTop := upstream["reasoning_effort"]
+				switch {
+				case topLevelNone[sc.name] && top != "none":
+					t.Fatalf("top-level reasoning_effort = %#v (present %v), want \"none\" for a llama.cpp kind; body = %s", top, hasTop, got)
+				case !topLevelNone[sc.name] && hasTop:
+					t.Fatalf("top-level reasoning_effort = %#v, want none for %s; body = %s", top, sc.name, got)
+				}
+			})
+		}
+	}
+}
+
+// TestNativePassthroughAppliesTheDefault: a Responses or Messages relay that
+// requests no effort gets the mapping's default written as if it had been
+// requested, on every covered kind; a mapping without a default gets nothing,
+// and the body reaches the upstream as sent apart from the model.
+func TestNativePassthroughAppliesTheDefault(t *testing.T) {
+	noDefault := routing.ReasoningSetting{Levels: []string{"off", "low", "high", "xhigh"}, Source: routing.CapabilitySourceLlamaCppProps}
+	responses := `{"model":"gw-model","stream":false,"input":"hi","reasoning":{"summary":"auto"}}`
+	messages := `{"model":"gw-model","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+	for _, sc := range coveredEffortSeeds(&qwen4Levels) {
+		t.Run(sc.name+"/responses", func(t *testing.T) {
+			prov := &recordingProxyProvider{respBody: terminalOnlyResponsesStream}
+			got := relayResponses(t, newEffortCompatTestServer(t, prov, sc.seed), prov, responses)
+			want := decodeJSONObject(t, []byte(responses))
+			want["model"] = "upstream-model"
+			want["chat_template_kwargs"] = map[string]any{"reasoning_effort": "high"}
+			if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, want) {
+				t.Fatalf("upstream body = %s\nwant the default high in the kwargs", got)
 			}
-			upstream := decodeJSONObject(t, got)
-			if kwargs, _ := upstream["chat_template_kwargs"].(map[string]any); !reflect.DeepEqual(kwargs, map[string]any{"enable_thinking": false}) {
-				t.Fatalf("chat_template_kwargs = %#v, want exactly {enable_thinking:false}; body = %s", upstream["chat_template_kwargs"], got)
+		})
+		t.Run(sc.name+"/messages", func(t *testing.T) {
+			prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+			got := relayMessages(t, newEffortCompatTestServer(t, prov, sc.seed), prov, messages)
+			want := decodeJSONObject(t, []byte(messages))
+			want["model"] = "upstream-model"
+			want["chat_template_kwargs"] = map[string]any{"reasoning_effort": "high"}
+			if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, want) {
+				t.Fatalf("upstream body = %s\nwant the default high in the kwargs", got)
 			}
-			if bytes.Contains(got, []byte("reasoning_effort")) || bytes.Contains(got, []byte(`"effort"`)) {
-				t.Fatalf("an effort field survived beside enable_thinking=false: %s", got)
+		})
+	}
+	for _, sc := range coveredEffortSeeds(&noDefault) {
+		t.Run(sc.name+"/without a default", func(t *testing.T) {
+			prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+			got := relayMessages(t, newEffortCompatTestServer(t, prov, sc.seed), prov, messages)
+			if want := rewriteModelField([]byte(messages), "upstream-model"); !bytes.Equal(got, want) {
+				t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
 			}
 		})
 	}
@@ -704,30 +865,36 @@ func TestNativePassthroughConflictStill400(t *testing.T) {
 }
 
 // TestNativePassthroughKeepsClientEnableThinking: a client that sets
-// chat_template_kwargs.enable_thinking itself has made the call, so its body
-// reaches the upstream exactly as sent (only the model rewritten), effort
-// fields included, and the gateway adds nothing.
+// chat_template_kwargs.enable_thinking itself keeps it, but its effort fields
+// are still consumed. enable_thinking true gets the mapped level beside it;
+// enable_thinking false gets nothing written (a level beside it is the very
+// conflict llama.cpp rejects).
 func TestNativePassthroughKeepsClientEnableThinking(t *testing.T) {
-	t.Run("messages", func(t *testing.T) {
+	t.Run("messages, enable_thinking true", func(t *testing.T) {
 		prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
 		srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels})
-		client := claudeCodeBody(false, `"high"`, `,"chat_template_kwargs":{"enable_thinking":true}`)
+		client := claudeCodeBody(false, `"medium"`, `,"chat_template_kwargs":{"enable_thinking":true}`)
 
 		got := relayMessages(t, srv, prov, client)
 
-		if want := rewriteModelField([]byte(client), "upstream-model"); !bytes.Equal(got, want) {
-			t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
+		want := decodeJSONObject(t, []byte(client))
+		want["model"] = "upstream-model"
+		delete(want, "output_config")
+		want["chat_template_kwargs"] = map[string]any{"enable_thinking": true, "reasoning_effort": "high"}
+		if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, want) {
+			t.Fatalf("upstream body = %s\nwant the effort consumed and high written beside enable_thinking true", got)
 		}
 	})
-	t.Run("responses", func(t *testing.T) {
+	t.Run("responses, enable_thinking false", func(t *testing.T) {
 		prov := &recordingProxyProvider{respBody: terminalOnlyResponsesStream}
 		srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels})
 		client := `{"model":"gw-model","input":"hi","reasoning":{"effort":"medium"},"chat_template_kwargs":{"enable_thinking":false}}`
 
 		got := relayResponses(t, srv, prov, client)
 
-		if want := rewriteModelField([]byte(client), "upstream-model"); !bytes.Equal(got, want) {
-			t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
+		want := `{"model":"upstream-model","input":"hi","chat_template_kwargs":{"enable_thinking":false}}`
+		if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, decodeJSONObject(t, []byte(want))) {
+			t.Fatalf("upstream body = %s\nwant %s (the effort stripped, nothing written)", got, want)
 		}
 	})
 }
@@ -845,7 +1012,9 @@ func TestNativePassthroughDebugLineRecordsTheEffortRewrite(t *testing.T) {
 	}{
 		{"mapped onto the levels", effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}, claudeCodeBody(false, `"medium"`, ``), "medium", "high"},
 		{"no levels", effortSeed{appType: routing.ProviderLlamaCPP}, claudeCodeBody(false, `"medium"`, ``), "medium", ""},
-		{"nothing requested", effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}, claudeCodeBody(false, `""`, ``), "", ""},
+		{"nothing requested, the default applies", effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}, claudeCodeBody(false, `""`, ``), "unset", "high"},
+		{"an unknown string is logged as unknown, never raw", effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}, claudeCodeBody(false, `"<x>turbo"`, ``), "unknown", "high"},
+		{"the requested spelling is logged canonical", effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}, claudeCodeBody(false, `" HIGH "`, ``), "high", "high"},
 		{"uncovered target", effortSeed{appType: routing.ProviderOllama, reasoning: &qwen4Levels}, claudeCodeBody(false, `"low"`, ``), "", ""},
 	}
 	for _, tc := range cases {
@@ -883,7 +1052,8 @@ func TestNativePassthroughDebugLineRecordsTheEffortRewrite(t *testing.T) {
 // TestNativePassthroughDropsContradictingThinkingDisabled: when the gateway
 // consumes the client's effort on a covered target, a thinking:disabled that
 // would contradict the written kwargs is removed from the Messages body
-// (llama.cpp can turn it into enable_thinking=false beside reasoning_effort,
+// (llama.cpp's Anthropic converter may, on some builds, turn it into
+// enable_thinking=false beside reasoning_effort,
 // which Qwen templates reject), while an enabled thinking is kept.
 func TestNativePassthroughDropsContradictingThinkingDisabled(t *testing.T) {
 	lowHigh := routing.ReasoningSetting{Levels: []string{"low", "high"}, Default: "high", Source: routing.CapabilitySourceManual}

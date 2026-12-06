@@ -786,16 +786,23 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// output_config.effort or thinking:disabled, a top-level reasoning_effort or
 	// its own chat_template_kwargs.reasoning_effort -- and the model reads it
 	// only from chat_template_kwargs, and only in a level its template knows.
-	// So every effort field is removed and the MAPPED level is written in their
-	// place (chat_template_kwargs.reasoning_effort, or enable_thinking=false for
-	// off), the same rule the translate path applies in applyReasoningPolicy;
-	// with no levels on the mapping nothing is written and the model default
-	// applies. The token plays no part.
+	// So every effort field is removed and the RESOLVED level is written in
+	// their place (chat_template_kwargs.reasoning_effort, or
+	// enable_thinking=false for off, with the top-level "none" for llama.cpp),
+	// the same rule the translate path applies in applyReasoningPolicy: the
+	// requested level mapped onto the mapping's levels, or -- on a Responses or
+	// Messages relay that requests none -- the mapping's default. With no
+	// levels, or neither a request nor a default, nothing is written and the
+	// model default applies. The token plays no part.
 	//
-	// The mapping's levels are read live on every covered JSON relay
-	// (reasoningFor, one primary-key lookup) so an operator's change applies to
-	// the very next request. An uncovered target's body is never inspected, so
-	// it keeps today's behaviour, Responses reasoning.effort included.
+	// The mapping's levels are read live (reasoningFor, one primary-key
+	// lookup), after the body is decoded and only when the answer can change
+	// it: a level was requested, or a default may apply (every Responses and
+	// Messages relay without a client enable_thinking off). An operator's
+	// change applies to the very next request. The requested effort is logged
+	// canonical (routing.ReasoningLogLevel), never as the raw client string.
+	// An uncovered target's body is never inspected, so it keeps today's
+	// behaviour, Responses reasoning.effort included.
 	//
 	// Applied last, over the body the two edits above produced, and like them
 	// via a helper that returns a fresh slice when it changes anything and the
@@ -809,13 +816,18 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// rejection costs the upstream nothing; see rejectInvalidOutputConfig.
 	var requestedEffort, appliedEffort string
 	if relayContentType == jsonContentType && wantsChatTemplateEffort(rel.target) {
-		setting, hasSetting := s.reasoningFor(r.Context(), rel.target)
+		var requested string
 		var effortErr error
-		upstreamBody, requestedEffort, appliedEffort, effortErr = rewriteNativeReasoningEffort(upstreamBody, setting, hasSetting)
+		upstreamBody, requested, appliedEffort, effortErr = rewriteNativeReasoningEffort(upstreamBody, nativeEffortTarget{
+			lookup:          func() (routing.ReasoningSetting, bool) { return s.reasoningFor(r.Context(), rel.target) },
+			defaultApplies:  nativeEffortDefaultApplies(rel.pfReq.APIFlavor),
+			offTopLevelNone: targetTakesTopLevelNoneForOff(rel.target),
+		})
 		if effortErr != nil {
 			s.rejectInvalidOutputConfig(w, r, ex, effortErr)
 			return
 		}
+		requestedEffort = routing.ReasoningLogLevel(requested)
 	}
 
 	// The provider-switch edit (switch_history.go), applied after the three above

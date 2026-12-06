@@ -16,14 +16,22 @@ import (
 // A covered target (targetUsesChatTemplateKwargs: llama.cpp, vLLM, llama-swap,
 // direct or agent-managed) carries per-mapping reasoning levels:
 //
-//   - levels set: the request is mapped onto them (routing.MapReasoningLevel:
-//     exact match, off without an off level to the lowest level, else the
-//     nearest level, the higher one on a tie) and sent through
-//     chat_template_kwargs (ReasoningEffortViaTemplateKwargs). A request that
-//     is no known level is dropped, so the model default applies.
+//   - levels set: routing.ResolveReasoningLevel picks the level -- the
+//     request mapped onto the levels (exact match, off without an off level
+//     to the lowest level, else the nearest level, the higher one on a tie),
+//     or, when nothing is requested or the request is no known level, the
+//     mapping's default. It is sent through chat_template_kwargs
+//     (ReasoningEffortViaTemplateKwargs); off to a llama.cpp kind also carries
+//     the top-level "none" (ReasoningOffTopLevelNone). With neither a usable
+//     request nor a default nothing is sent, so the backend's own default
+//     applies.
 //   - no levels (explicit "none", never probed, or an unreadable row): the
 //     effort is dropped, so a value the backend does not know can never make
 //     it fail.
+//
+// The row is read for every request to a covered target, with or without an
+// effort, because a default can apply to either (one primary-key read; see
+// reasoningFor).
 //
 // Every other target keeps its behaviour from before efforts were read from
 // every format: an effort from the chat `reasoning_effort` or the Anthropic
@@ -37,9 +45,6 @@ import (
 // recorded in usage. The token's claude_effort_compatibility switch plays no
 // part.
 func (s *Server) applyReasoningPolicy(ctx context.Context, target routing.Target, req *inference.Request) {
-	if req.ReasoningEffort == "" {
-		return
-	}
 	if !targetUsesChatTemplateKwargs(target) {
 		switch req.ReasoningEffortSource {
 		case inference.ReasoningEffortSourceChat, inference.ReasoningEffortSourceAnthropic:
@@ -50,16 +55,31 @@ func (s *Server) applyReasoningPolicy(ctx context.Context, target routing.Target
 	requested := req.ReasoningEffort
 	req.ReasoningEffort = ""
 	rs, ok := s.reasoningFor(ctx, target)
-	if !ok || len(rs.Levels) == 0 {
+	if !ok {
 		return
 	}
-	applied, ok := routing.MapReasoningLevel(requested, rs.Levels)
+	applied, ok := routing.ResolveReasoningLevel(requested, rs)
 	if !ok {
 		return
 	}
 	req.ReasoningEffort = applied
 	req.ReasoningEffortViaTemplateKwargs = true
-	if normalized, _ := routing.NormalizeReasoningLevel(requested); normalized != applied {
-		slog.Debug("reasoning effort mapped onto the mapping's levels", "requested", requested, "applied", applied, "mapping", target.RouteID, "model", req.Model)
+	req.ReasoningOffTopLevelNone = applied == reasoningLevelOff && targetTakesTopLevelNoneForOff(target)
+	logReasoningMapping(requested, applied, target.RouteID, req.Model)
+}
+
+// reasoningLevelOff is the canonical "thinking off" level.
+const reasoningLevelOff = "off"
+
+// logReasoningMapping writes the one structured debug line for a request whose
+// effort the gateway changed -- mapped onto another level, or a default applied
+// where none was requested. The requested effort is logged as
+// routing.ReasoningLogLevel gives it (canonical, "unset" or "unknown"), never
+// as the raw client string.
+func logReasoningMapping(requested, applied, mapping, model string) {
+	logged := routing.ReasoningLogLevel(requested)
+	if logged == applied {
+		return
 	}
+	slog.Debug("reasoning effort mapped onto the mapping's levels", "requested", logged, "applied", applied, "mapping", mapping, "model", model)
 }

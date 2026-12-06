@@ -32,9 +32,22 @@ import "op-ai-gateway/internal/routing"
 // same strings as routing.ProviderLlamaCPP and routing.ProviderVLLM, which
 // TestChatTemplateKwargsKindsShareOneStringAcrossBothVocabularies pins.
 func targetUsesChatTemplateKwargs(target routing.Target) bool {
-	kind := target.Provider
+	return routing.KindUsesChatTemplateKwargs(targetReasoningKind(target))
+}
+
+// targetTakesTopLevelNoneForOff reports whether off is sent to the target with
+// the top-level reasoning_effort "none" beside enable_thinking=false: a
+// llama.cpp kind, direct or agent-managed (routing.KindTakesTopLevelNoneForOff).
+func targetTakesTopLevelNoneForOff(target routing.Target) bool {
+	return routing.KindTakesTopLevelNoneForOff(targetReasoningKind(target))
+}
+
+// targetReasoningKind is the target's effective upstream kind as described on
+// targetUsesChatTemplateKwargs: target.Provider, or the resolved spec type for
+// a server_agent mapping.
+func targetReasoningKind(target routing.Target) string {
 	if target.Provider == routing.ProviderServerAgent {
-		kind = target.LiveProgressSpecType
+		return target.LiveProgressSpecType
 	}
-	return routing.KindUsesChatTemplateKwargs(kind)
+	return target.Provider
 }

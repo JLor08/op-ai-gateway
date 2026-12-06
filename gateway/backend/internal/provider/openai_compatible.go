@@ -474,9 +474,11 @@ func openAIResponseFormat(body map[string]any, req inference.Request) {
 }
 
 // openAISamplingFields adds temperature/max_tokens/stop/reasoning_effort to the
-// request body when set. The level "off" is never a reasoning_effort value:
-// it only exists as chat_template_kwargs.enable_thinking (see
-// openAIChatTemplateReasoningEffort).
+// request body when set. The level "off" is never sent as a reasoning_effort
+// level: it is chat_template_kwargs.enable_thinking = false (see
+// openAIChatTemplateReasoningEffort), plus the top-level reasoning_effort
+// "none" when the gateway marked the target as llama.cpp
+// (req.ReasoningOffTopLevelNone).
 func openAISamplingFields(body map[string]any, req inference.Request) {
 	if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
@@ -487,7 +489,12 @@ func openAISamplingFields(body map[string]any, req inference.Request) {
 	if len(req.Stop) > 0 {
 		body["stop"] = req.Stop
 	}
-	if req.ReasoningEffort != "" && req.ReasoningEffort != reasoningLevelOff {
+	switch {
+	case req.ReasoningEffort == reasoningLevelOff:
+		if req.ReasoningEffortViaTemplateKwargs && req.ReasoningOffTopLevelNone {
+			body["reasoning_effort"] = "none"
+		}
+	case req.ReasoningEffort != "":
 		body["reasoning_effort"] = req.ReasoningEffort
 	}
 }
@@ -501,8 +508,9 @@ const reasoningLevelOff = "off"
 // (llama.cpp, vLLM, llama-swap) applies: a level as
 // chat_template_kwargs.reasoning_effort (the top-level reasoning_effort from
 // openAISamplingFields is kept too), "off" as
-// chat_template_kwargs.enable_thinking = false and nothing else -- llama.cpp
-// rejects enable_thinking false beside an effort. Gated by the gateway
+// chat_template_kwargs.enable_thinking = false and no level -- llama.cpp
+// rejects enable_thinking false beside a level (the top-level "none" for a
+// llama.cpp target is no level: llama.cpp reads it as off). Gated by the gateway
 // directive, which the reasoning policy sets only for such a target. The body
 // is built by the gateway (no client passthrough of chat_template_kwargs on
 // this path), so the merge only has to tolerate an absent kwargs object. A

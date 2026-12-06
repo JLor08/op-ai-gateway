@@ -28,6 +28,8 @@ func TestApplyReasoningPolicy(t *testing.T) {
 	vllm := routing.Target{Provider: routing.ProviderVLLM, RouteID: "with-levels"}
 	swap := routing.Target{Provider: routing.ProviderLlamaSwap, RouteID: "with-levels"}
 	agentLlama := routing.Target{Provider: routing.ProviderServerAgent, LiveProgressSpecType: string(routing.RuntimeSpecTypeLlamaCpp), RouteID: "with-levels"}
+	agentVLLM := routing.Target{Provider: routing.ProviderServerAgent, LiveProgressSpecType: string(routing.RuntimeSpecTypeVLLM), RouteID: "with-levels"}
+	noDefault := routing.Target{Provider: routing.ProviderLlamaCPP, RouteID: "no-default"}
 	noLevels := routing.Target{Provider: routing.ProviderLlamaCPP, RouteID: "no-levels"}
 	noRow := routing.Target{Provider: routing.ProviderLlamaCPP, RouteID: "no-row"}
 	const (
@@ -42,34 +44,50 @@ func TestApplyReasoningPolicy(t *testing.T) {
 		source     string
 		want       bool
 		wantEffort string
+		// wantNone is the top-level reasoning_effort "none" beside off,
+		// for a llama.cpp kind only.
+		wantNone bool
 	}{
-		{"anthropic low + llama.cpp", llama, "low", anthropic, true, "low"},
-		{"anthropic medium + vLLM maps to high", vllm, "medium", anthropic, true, "high"},
-		{"chat max + agent-managed llama.cpp maps to xhigh", agentLlama, "max", chat, true, "xhigh"},
-		{"responses medium + llama.cpp maps to high", llama, "medium", responses, true, "high"},
-		{"chat none + llama-swap is off", swap, "none", chat, true, "off"},
-		{"internal low + llama.cpp (decision emulation)", llama, "low", "", true, "low"},
-		{"unknown string + llama.cpp is dropped", llama, "turbo", chat, false, ""},
-		{"covered mapping with explicit no levels drops", noLevels, "high", responses, false, ""},
-		{"covered mapping without a row drops", noRow, "high", anthropic, false, ""},
-		{"no effort + llama.cpp", llama, "", "", false, ""},
+		{"anthropic low + llama.cpp", llama, "low", anthropic, true, "low", false},
+		{"anthropic medium + vLLM maps to high", vllm, "medium", anthropic, true, "high", false},
+		{"chat max + agent-managed llama.cpp maps to xhigh", agentLlama, "max", chat, true, "xhigh", false},
+		{"responses medium + llama.cpp maps to high", llama, "medium", responses, true, "high", false},
+		{"chat none + llama-swap is off, kwargs only", swap, "none", chat, true, "off", false},
+		{"chat none + llama.cpp is off with top-level none", llama, "none", chat, true, "off", true},
+		{"anthropic disabled + agent-managed llama.cpp is off with top-level none", agentLlama, "disabled", anthropic, true, "off", true},
+		{"responses none + vLLM is off, kwargs only", vllm, "none", responses, true, "off", false},
+		{"chat none + agent-managed vLLM is off, kwargs only", agentVLLM, "none", chat, true, "off", false},
+		{"internal low + llama.cpp (decision emulation)", llama, "low", "", true, "low", false},
+		{"unknown string + llama.cpp applies the default", llama, "turbo", chat, true, "high", false},
+		{"unknown string + mapping without a default is dropped", noDefault, "turbo", chat, false, "", false},
+		{"covered mapping with explicit no levels drops", noLevels, "high", responses, false, "", false},
+		{"covered mapping without a row drops", noRow, "high", anthropic, false, "", false},
+		{"no effort + llama.cpp applies the default", llama, "", "", true, "high", false},
+		{"no effort + vLLM applies the default", vllm, "", "", true, "high", false},
+		{"no effort + mapping without a default sends nothing", noDefault, "", "", false, "", false},
+		{"no effort + explicit no levels sends nothing", noLevels, "", "", false, "", false},
+		{"medium + mapping without a default maps as usual", noDefault, "medium", chat, true, "high", false},
 		// Uncovered targets: chat and Anthropic cleared, Responses and internal kept.
-		{"anthropic + ollama cleared", routing.Target{Provider: routing.ProviderOllama, RouteID: "with-levels"}, "low", anthropic, false, ""},
-		{"chat + vendor OpenAI cleared", routing.Target{Provider: routing.ProviderVendorOpenAI}, "low", chat, false, ""},
-		{"anthropic + vendor Gemini cleared", routing.Target{Provider: routing.ProviderVendorGemini}, "low", anthropic, false, ""},
-		{"responses + vendor Gemini kept", routing.Target{Provider: routing.ProviderVendorGemini}, "low", responses, false, "low"},
-		{"responses + ollama kept as written", routing.Target{Provider: routing.ProviderOllama}, "medium", responses, false, "medium"},
-		{"internal + subscription kept", routing.Target{Provider: routing.ProviderVendorOpenAISubscription, Subscription: true}, "low", "", false, "low"},
-		{"anthropic + zero target cleared", routing.Target{}, "low", anthropic, false, ""},
+		{"anthropic + ollama cleared", routing.Target{Provider: routing.ProviderOllama, RouteID: "with-levels"}, "low", anthropic, false, "", false},
+		{"chat + vendor OpenAI cleared", routing.Target{Provider: routing.ProviderVendorOpenAI}, "low", chat, false, "", false},
+		{"anthropic + vendor Gemini cleared", routing.Target{Provider: routing.ProviderVendorGemini}, "low", anthropic, false, "", false},
+		{"responses + vendor Gemini kept", routing.Target{Provider: routing.ProviderVendorGemini}, "low", responses, false, "low", false},
+		{"responses + ollama kept as written", routing.Target{Provider: routing.ProviderOllama}, "medium", responses, false, "medium", false},
+		{"internal + subscription kept", routing.Target{Provider: routing.ProviderVendorOpenAISubscription, Subscription: true}, "low", "", false, "low", false},
+		{"anthropic + zero target cleared", routing.Target{}, "low", anthropic, false, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := &Server{Routes: &reasoningStoreStub{rows: map[string]routing.ReasoningSetting{
 				"with-levels": qwen4Levels,
 				"no-levels":   {Levels: []string{}, Source: routing.CapabilitySourceManual},
+				"no-default":  {Levels: []string{"low", "high"}, Source: routing.CapabilitySourceLlamaCppProps},
 			}}}
 			req := inference.Request{ReasoningEffort: tc.effort, ReasoningEffortSource: tc.source}
 			srv.applyReasoningPolicy(context.Background(), tc.target, &req)
+			if req.ReasoningOffTopLevelNone != tc.wantNone {
+				t.Fatalf("ReasoningOffTopLevelNone = %v, want %v", req.ReasoningOffTopLevelNone, tc.wantNone)
+			}
 			if req.ReasoningEffortViaTemplateKwargs != tc.want {
 				t.Fatalf("ReasoningEffortViaTemplateKwargs = %v, want %v", req.ReasoningEffortViaTemplateKwargs, tc.want)
 			}

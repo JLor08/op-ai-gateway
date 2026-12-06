@@ -338,11 +338,21 @@ type Request struct {
 	// (llama.cpp, vLLM, llama-swap) actually applies it: a level as
 	// chat_template_kwargs.reasoning_effort (plus the top-level
 	// reasoning_effort), the level "off" as chat_template_kwargs.enable_thinking
-	// = false and no reasoning_effort anywhere. Internal only: set by the
+	// = false and no level anywhere (see ReasoningOffTopLevelNone for the
+	// top-level "none" llama.cpp also gets). Internal only: set by the
 	// gateway reasoning policy (gateway.applyReasoningPolicy) once the effort is
 	// mapped onto the routed mapping's levels; never parsed from or serialized
 	// to a client body.
 	ReasoningEffortViaTemplateKwargs bool `json:"-"`
+	// ReasoningOffTopLevelNone, when true alongside ReasoningEffort "off" and
+	// ReasoningEffortViaTemplateKwargs, adds the top-level reasoning_effort
+	// "none" beside chat_template_kwargs.enable_thinking = false. Set by the
+	// gateway reasoning policy for a llama.cpp kind only: llama.cpp's server
+	// turns a top-level none into enable_thinking=false itself and, for a
+	// template that lists none, renders kwargs reasoning_effort=none too
+	// (tools/server/server-common.cpp). vLLM validates reasoning_effort and
+	// llama-swap may front vLLM, so neither gets it. Internal only.
+	ReasoningOffTopLevelNone bool `json:"-"`
 	// LiveSession marks the resolve of a live-transcription session, which
 	// holds its instance's one live slot for its whole life. Routing then
 	// passes over an instance whose live slot is already held, and parks the
