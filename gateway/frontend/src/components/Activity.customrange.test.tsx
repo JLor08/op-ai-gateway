@@ -130,6 +130,10 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     >;
   }
 
+  // 2026-01-01T00:00 and 2026-02-01T00:00 local, as sent.
+  const customFrom = new Date(2026, 0, 1, 0, 0).toISOString();
+  const customTo = new Date(2026, 1, 1, 0, 0, 59, 999).toISOString();
+
   describe(`Activity custom absolute time range [${locale}]`, () => {
     it('sends range=all + the absolute from/to bounds (not range=custom) when custom is chosen', async () => {
       installStorage();
@@ -145,9 +149,11 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         target: { value: '2026-02-01T00:00' },
       });
 
-      await waitFor(() => expect(lastArg(api.activity).time_from).toBe('2026-01-01T00:00'));
+      await waitFor(() => expect(lastArg(api.activity).time_from).toBe(customFrom));
       const q = lastArg(api.activity);
-      expect(q.time_to).toBe('2026-02-01T00:00');
+      // The bounds go out as UTC instants of the local wall clock typed; the
+      // upper one covers its whole last minute.
+      expect(q.time_to).toBe(customTo);
       // range is coerced to "all" so the preset lower bound doesn't also clip; the
       // client never sends the "custom" pseudo-value to the backend.
       expect(q.range).toBe('all');
@@ -162,12 +168,12 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.change(screen.getByLabelText(t.activityRangeFrom), {
         target: { value: '2026-01-01T00:00' },
       });
-      await waitFor(() => expect(lastArg(api.activity).time_from).toBe('2026-01-01T00:00'));
+      await waitFor(() => expect(lastArg(api.activity).time_from).toBe(customFrom));
 
       // Back to a preset: the query must carry range=7d and no longer the custom bound.
       await pick(t.activityRangeLabel, t.activityRange7d);
       await waitFor(() => expect(lastArg(api.activity).range).toBe('7d'));
-      expect(lastArg(api.activity).time_from).not.toBe('2026-01-01T00:00');
+      expect(lastArg(api.activity).time_from).not.toBe(customFrom);
       // The datetime inputs are gone (custom-only).
       expect(screen.queryByLabelText(t.activityRangeFrom)).not.toBeInTheDocument();
     });

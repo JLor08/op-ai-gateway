@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	// modernc.org/sqlite registers the "sqlite" database/sql driver.
 	_ "modernc.org/sqlite"
@@ -91,34 +92,49 @@ func (s *SQLStore) queryRow(ctx context.Context, q string, args ...any) *sql.Row
 	return s.db.QueryRowContext(ctx, s.dl.rebind(q), sanitizeArgs(args)...)
 }
 
-// sanitizeArgs converts every bool argument to an int64 0/1. Every boolean flag
-// in this store's schema (chat_log_communication, chat_secret, log_communication,
-// secret, always_reachable, stream, ...) is a plain integer column on BOTH
-// dialects — there is no SQL BOOLEAN type in play. modernc.org/sqlite happens to
-// silently coerce a Go bool into an integer column, but pgx's stdlib driver does
-// not ("unable to encode false into binary format for int4: cannot find encode
-// plan") — a real dialect bug the conformance suite caught (every write of a bool
-// DTO field failed against real Postgres). Converting once at this single seam
-// keeps every call site free to pass a native Go bool while staying valid on
-// both drivers, instead of requiring each DTO-to-args mapping to remember an
-// explicit int64(0)/int64(1) conversion by hand.
+// sanitizeArgs converts the argument types the two drivers bind differently,
+// once at this single seam, so every call site can pass native Go values:
+//
+//   - A bool becomes an int64 0/1. Every boolean flag in this store's schema
+//     (chat_log_communication, chat_secret, log_communication, secret,
+//     always_reachable, stream, ...) is a plain integer column on BOTH
+//     dialects — there is no SQL BOOLEAN type in play. modernc.org/sqlite
+//     silently coerces a Go bool into an integer column, but pgx's stdlib
+//     driver does not ("unable to encode false into binary format for int4:
+//     cannot find encode plan") — a real dialect bug the conformance suite
+//     caught (every write of a bool DTO field failed against real Postgres).
+//   - A time.Time (or a non-nil *time.Time) becomes the same instant in UTC.
+//     modernc.org/sqlite binds a time.Time as its String() text, which keeps
+//     the value's zone and any monotonic-clock "m=±…" suffix, and SQLite
+//     compares that text with the stored UTC text character by character. A
+//     bound in another zone therefore selects the wrong rows (a "created_at
+//     >= ?" bound at 14:15 +0100 reads as later than a row at 13:30 UTC).
+//     Postgres compares timestamptz by instant, so UTC changes nothing there.
 func sanitizeArgs(args []any) []any {
 	out := args
 	copied := false
-	for i, a := range args {
-		b, ok := a.(bool)
-		if !ok {
-			continue
-		}
+	set := func(i int, v any) {
 		if !copied {
 			// copy-on-write: never mutate the caller's backing array.
 			out = append([]any(nil), args...)
 			copied = true
 		}
-		if b {
-			out[i] = int64(1)
-		} else {
-			out[i] = int64(0)
+		out[i] = v
+	}
+	for i, a := range args {
+		switch v := a.(type) {
+		case bool:
+			if v {
+				set(i, int64(1))
+			} else {
+				set(i, int64(0))
+			}
+		case time.Time:
+			set(i, v.UTC())
+		case *time.Time:
+			if v != nil {
+				set(i, v.UTC())
+			}
 		}
 	}
 	return out

@@ -1309,7 +1309,12 @@ same `dialect` seam) exposes:
   per-column filters (model/server/session/content-type/provider-path/...),
   numeric range filters over a whitelisted column set (`UsageNumericColumns`), exact
   drill-down pins (`ServerExact`/`SessionIDExact`/`ModelExact`/`ProjectIDExact`) used
-  to expand a folded group back into its member rows.
+  to expand a folded group back into its member rows. The `created_at` bounds
+  `time_from`/`time_to` (both inclusive) accept RFC3339 or a zoneless
+  `datetime-local` form, which the server reads as UTC. The Activity page shows
+  `created_at` in the browser's local time, so it sends the bounds typed in its
+  custom range and `created_at` column filter as UTC instants of that local wall
+  clock (`localBoundToUTC`), the upper one extended to the end of its last minute.
 - **`Stats`** — tile totals (`total_requests`, `error_count`, token sums,
   `total_energy_wh`, `non_token_requests`) plus Sturges-binned histograms
   (`ComputeHistogram`, 5–20 bins, P50/P95/P99) of prompt/completion
