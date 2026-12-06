@@ -471,6 +471,18 @@ func (_d *APIWithTracing) CommitVoiceTurn(ctx context.Context, t1 auth.Token, s1
 	return _d.API.CommitVoiceTurn(ctx, t1, s1, s2, a1, s3)
 }
 
+func (_d *APIWithTracing) CompareModels(ctx context.Context) (ca1 []CompareModelDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CompareModels")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CompareModels(ctx)
+}
+
 func (_d *APIWithTracing) CompleteVendorAccountConnect(ctx context.Context, t1 auth.Token, s1 string, s2 string) (v1 VendorAccountDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CompleteVendorAccountConnect")
 	defer span.End()

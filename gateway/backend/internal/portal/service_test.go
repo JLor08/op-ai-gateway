@@ -1359,6 +1359,10 @@ func (f *fakeUsage) VendorTokenSums(ctx context.Context, q usage.Query, groupBy 
 	return f.recorder().VendorTokenSums(ctx, q, groupBy)
 }
 
+func (f *fakeUsage) CompareTokenSums(ctx context.Context, q usage.Query, groupBy string) ([]usage.CompareBucket, error) {
+	return f.recorder().CompareTokenSums(ctx, q, groupBy)
+}
+
 func (f *fakeUsage) VendorAccountEvents(ctx context.Context, accountID string, from, to time.Time) ([]usage.Event, error) {
 	return f.recorder().VendorAccountEvents(ctx, accountID, from, to)
 }

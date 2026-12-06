@@ -1911,7 +1911,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-123-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-124-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2415,7 +2415,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-123-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-124-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open
@@ -3537,6 +3537,151 @@ flowchart LR
     D -.-> F
     H -.-> I
 ```
+
+### 8.4.6 Comparison cost
+
+The Activity view can price every token-metered request with an **API model of the user's
+choice** and show it in an extra column, "would have cost" (`compare_cost_usd`), so a user
+sees what the self-hosted models and vendor subscriptions save
+([ADR-128](../09-architecture-decisions.md#adr-128--comparison-cost-is-priced-at-read-time-on-the-server-with-the-api-cache-split-simulated-per-conversation-chain)).
+It is a read-time figure like the vendor cost ([External Vendor Accounts
+§5.6](external-vendor-accounts.md#56-cost-price-table-and-api-equivalent)): never stored,
+never in `cost_eur`, a budget or a limit. It is requested with `compare_model=<id>` on
+`GET /api/portal/usage` and `GET /api/portal/usage/groups` (`/usage/stats` ignores it). The
+model is priced with the effective table (`Service.priceTable`: the embedded or loaded list
+plus admin overrides) through `Lookup("", model, "")`; one that resolves to no usable price
+is `400 usage.compare_model_unknown`, answered before any query.
+
+**The token split.** The API's cache is simulated, because the recorded split depends on
+where a request ran. With the prompt `P = input_tokens + cached_tokens + cache_write_tokens`
+the split is `input = P - read - write` and output as recorded:
+
+| Row | read | write | estimated |
+|---|---|---|---|
+| `billing_unit <> ''` (image, audio) | excluded entirely: no compare value | | |
+| Vendor row (`account_id <> ''`) with `cache_write_tokens > 0` | recorded `cached_tokens` | recorded `cache_write_tokens` | no |
+| Other vendor row (`account_id <> ''`) | recorded `cached_tokens` | `P - read` | yes |
+| Self-hosted row in a chain | simulated (below) | `P - read` | yes |
+| Any other row (no chain) | 0 | 0 (all input) | no |
+
+**The chain.** A chain is the set of rows with `account_id = ''`, `session_id <> ''`,
+`billing_unit = ''`, a prompt above 0 (a failed request without usage does not touch the API
+cache) and a `session_source` of `claude-code`, `codex`, `chat` or `header`. They are
+partitioned by (`user_id`, `session_id`, `agent_id`, `COALESCE(NULLIF(requested_model,''),
+model)`) and ordered by start, `created_at - latency_ms` in milliseconds (`created_at` is when
+a request finished), with the event id as the tie-break. The model term keeps side calls such
+as a title on a small model out of the conversation, and `COALESCE` covers rows from before
+migration 61, which have no requested model. The other session sources (the fallbacks of
+`session_extract.go`) can join interleaved conversations, so their rows are no chain.
+
+For the chained row n:
+
+- With no predecessor: `read = 0`.
+- Otherwise `read = P(n-1)` when both hold: `start(n) - created_at(n-1) <= 300 s` and
+  `P(n) >= P(n-1)`.
+- Otherwise `read = 0`: the prompt shrank (a compaction, or a restart from a summary when the
+  context window was full) or the TTL expired. The TTL is the constant
+  `usage.CompareTTL`, not a setting.
+
+**The window runs over the whole chain, not over the filtered rows.** A predecessor outside the
+page, or outside the time range within the bound below, still counts; the filter
+(`usageWhere`) only decides which rows are returned and summed. `usage.Store.CompareTokenSums(q, groupBy)` computes it with window
+functions (`LAG` over the chain partition) in SQL, and a Go mirror in the memory store
+(`usage.CompareSplit`) applies the same rule. Migration 124 adds
+`idx_usage_events_session` on `usage_events(session_id, created_at)` for it. It returns
+`CompareBucket`s per key and per long-context tier: input, cache read, cache write and output
+sums, the number of token-metered rows and the number whose split was estimated. The key is
+the row id (`CompareGroupByEvent`) for a page of rows, or the group value for a group.
+
+**The chain read is bounded in time.** When the query has a lower `created_at` bound (the
+range's start or the custom "from" time, whichever is later), the chain read takes only the
+chain rows that finished at or after that bound minus `usage.CompareChainLookback`, which is
+`CompareTTL` plus `usage.CompareLatencyMargin` (1 h); `usage.CompareChainFrom(q)` computes it,
+and the SQL and memory stores apply the same bound. The session index then reads a range of
+each touched session instead of its whole history. The bound is exact for every request that
+ran at most an hour: such a row finished at or after the filter's bound, so it started no
+earlier than an hour before it, and a predecessor that finished more than the TTL before
+that start only ever yields a read of 0. The two cases it can change are listed under the
+limits below. A query without a lower bound (the "all" range without a custom "from") reads
+every chain row of the sessions it touches, so an all-time view scales with the table. On
+SQLite the chain scan tests `account_id` through an expression (`dialect.unindexedExpr`)
+that keeps the statistics-free planner off the account index; Postgres plans from
+statistics and tests the plain column.
+
+**Pricing.** The portal layer prices each bucket with `Price.CostUSDTier(Tokens{Input, Output,
+CacheRead, CacheWrite}, long)`. The tier is per row (`pricing.LongContext`, a prompt above
+200000 tokens), so summing never moves a request across the boundary. A cache price of 0
+falls back to the input price, so an OpenAI target never charges writes and reads are billed
+as input when the table has no read price. Values are USD; the portal converts them with
+`currency_usd_per_eur`, and shows `$` without a factor.
+
+**Fields.** A row and a group carry `compare_cost_usd` and `compare_cost_estimated`, both
+`omitempty`. An absent `compare_cost_usd` means no value: an image or audio row, or a group of
+only such rows, has none. A token-metered row with zero tokens has `0`. A group's value is the
+sum of its rows' values at every group level, because rows and groups come from one
+computation.
+
+**Failure and filters.** The compare read is best-effort: a failed read is logged and the page
+still answers, without compare values. The row-level read ignores the owner-name filter,
+because it is restricted to the page's row ids, which already pin the filter; the list matches
+the owner against the user id or, in the all-users scope, the display name, and the compare
+read would match only the user id. The group read matches the owner against the user id, as
+the group aggregate does, so the query is passed unchanged.
+
+**The model list.** `GET /api/portal/pricing/models` (`gateway:use`) returns `{data: [{id,
+has_cache_read, has_cache_write, input_per_mtok, output_per_mtok, cache_read_per_mtok,
+cache_write_per_mtok}]}`: the effective table's models with a usable price, admin overrides
+included, sorted by id. The prices are effective USD per 1M tokens; a cache price of 0 is
+reported as the input price. An entry priced 0/0 is left out, as `Lookup` treats it as unpriced.
+Ids are listed as the table stores them, including provider-prefixed ones (`gemini/...`) and
+override names absent from the snapshot. The portal picks one in a searchable select above the
+Activity list ("Off" by default) and stores the choice as the preference
+`activity.compareModel`; a stored model the table no longer holds falls back to Off, as does a
+400 `usage.compare_model_unknown` on the list, on a group level or on the background refetch
+after a live update. An override priced 0/0 is refused with that 400 too, as the list leaves
+it out.
+
+**The cell.** The column sits next to the cost column and only shows while a model is chosen.
+An estimated value carries `≈`. The tooltip shows the model id, its four prices (input,
+output, cache read, cache write per 1M tokens, from the model list), the note that the
+prices are per 1M tokens from the price table, and, for an estimate, the note that the cache
+split was estimated from the session. The per-row token split is not shown. A saved column
+order puts the new column after its preceding catalogue column: `reconcileOrder` inserts a
+column new to the catalogue there instead of at the end, for every table that uses
+`useColumnSettings`; a new column with no preceding catalogue column (the first in the
+catalogue) goes to the front. When the model list fails to load, the picker still shows the
+active model under its id, with "Off" to turn it off.
+
+**Limits of the estimate.**
+
+- Codex and OpenAI rows have no `agent_id` (it is read only on `/v1/messages`), so their chains
+  do not separate sub-agents; parallel sub-agents of Claude Code that share an `agent_id` look
+  like one chain.
+- Requests of one chain that overlap in time count as a continuation, and so does a branch (an
+  edit, then a retry).
+- A compaction that leaves the prompt as long as before, or longer, is not seen.
+- An API cache breakpoint short of the prompt's end would cache less, and the model assumes the
+  API caches automatically to the end of each prompt, as Claude Code places its breakpoint.
+- A row in no chain (no session id, an unreliable session source, a failed request without
+  usage) is priced as plain input, since nothing indicates the client would have used a
+  prompt cache. For a request that would have hit an API cache this overstates the API cost,
+  and so the savings.
+- The time bound changes a value in two cases: a request that ran longer than
+  `CompareLatencyMargin` (1 h) reads 0 instead of its predecessor's prompt, and of
+  overlapping requests that straddle the cutoff, an earlier-starting but later-finishing row
+  can stand in for a predecessor left out (the overlap limit above). An all-time view is
+  unbounded and its compare read grows with the table: on a synthetic 1.35M-row table it took
+  about 3.5 s on Postgres and 10 s on SQLite, against about 0.5 s and 1.1 s for the last 30
+  days.
+- The comparison can disclose one figure the viewer cannot otherwise see. Chains are
+  partitioned by user, not by what the viewer may see: where a project membership widens the
+  view (a member sees the other members' rows of that project), a visible row's predecessor
+  can be the same user's row in the same session under a token of another project, which the
+  viewer does not see. Its prompt is the visible row's simulated cache read, and from the
+  value, the row's own tokens and the per-1M prices in the tooltip the viewer can work out
+  that hidden request's prompt size. It needs one conversation that switches between tokens
+  of different projects within the TTL, and it is one integer.
+- A list price is not an invoice: batch pricing, discounts and credits are not modelled.
 
 ## 8.5 Observability: tracing and logs
 

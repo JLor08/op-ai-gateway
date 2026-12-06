@@ -1293,6 +1293,156 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 	return out, nil
 }
 
+// CompareTokenSums sums the token-metered rows (billing_unit empty) of the set
+// usageWhere(q) selects, restricted to q.IDs when non-nil, per (groupBy value,
+// long-context flag), each row's prompt split into input, cache read and cache
+// write by the rule of usage.CompareSplit, which this SQL encodes:
+//
+//   - The chain CTE computes, over the chain-eligible rows (no vendor account,
+//     token-metered, a prompt above 0, a session id from
+//     usage.CompareChainSources) of every session the filtered set touches,
+//     each row's predecessor prompt and the gap from that predecessor's end
+//     to the row's start, partitioned by (user, session, agent,
+//     requested-else-served model) and ordered by start (created_at -
+//     latency_ms), then id. It deliberately does not apply the filter itself,
+//     so a predecessor outside the time range or the id list still counts.
+//     It reads only the chain rows that finished at or after
+//     usage.CompareChainFrom(q) (the filter's lower bound minus
+//     usage.CompareChainLookback), so the (session_id, created_at) index
+//     bounds the scan; without a lower bound it reads every chain row.
+//   - The filtered rows join it by id; a row with a chain entry is chained.
+//   - kind 0 keeps the recorded split (a vendor row with a cache write), kind
+//     1 derives the write as prompt - read (another vendor row, or a chained
+//     row; estimated), kind 2 is plain input.
+//
+// groupBy "" leaves Key empty; usage.CompareGroupByEvent keys by event id;
+// otherwise it is a usageGroupColumn dimension and an unknown one is an error.
+func (s *SQLiteStore) CompareTokenSums(ctx context.Context, q usage.Query, groupBy string) ([]usage.CompareBucket, error) {
+	query, args, err := compareTokenSumsSQL(s.dl, q, groupBy)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("compare token sums: %w", err)
+	}
+	defer rows.Close()
+	out := make([]usage.CompareBucket, 0)
+	for rows.Next() {
+		var b usage.CompareBucket
+		var long int64
+		if err := rows.Scan(&b.Key, &long, &b.Requests, &b.Estimated,
+			&b.InputTokens, &b.CacheReadTokens, &b.CacheWriteTokens, &b.OutputTokens); err != nil {
+			return nil, fmt.Errorf("scan compare token sums: %w", err)
+		}
+		b.LongContext = long != 0
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("iterate compare token sums: %w", err)
+	}
+	return out, nil
+}
+
+// compareTokenSumsSQL is CompareTokenSums' statement (in ?-placeholder form)
+// and its arguments.
+//
+// The chain scan tests the account id through dialect.unindexedExpr on
+// purpose. On SQLite that concatenates the empty string to c.account_id: the
+// store never runs ANALYZE, and without statistics SQLite's planner would
+// otherwise drive the scan from the account_id index (every self-hosted row of
+// all time) and join the chain back with a nested loop. The expression keeps
+// that index out of the plan, so the scan probes idx_usage_events_session with
+// the sessions of the filtered set instead
+// (TestCompareTokenSumsUsesSessionIndex). Postgres keeps the plain column: it
+// plans from statistics, and the expression only blinds its row estimate.
+func compareTokenSumsSQL(dl dialect, q usage.Query, groupBy string) (string, []any, error) {
+	keyExpr := "''"
+	switch groupBy {
+	case "":
+	case usage.CompareGroupByEvent:
+		keyExpr = "e.id"
+	default:
+		col, ok := usageGroupColumn(groupBy)
+		if !ok {
+			return "", nil, fmt.Errorf("compare token sums: invalid group_by %q", groupBy)
+		}
+		keyExpr = "e." + col
+	}
+	where, whereArgs := compareWhere(dl, q)
+	sources := make([]string, len(usage.CompareChainSources))
+	args := make([]any, 0, len(sources)+1+2*len(whereArgs))
+	for i, src := range usage.CompareChainSources {
+		sources[i] = "?"
+		args = append(args, src)
+	}
+	chainFrom := ""
+	if from := usage.CompareChainFrom(q); !from.IsZero() {
+		chainFrom = " and c.created_at >= ?"
+		args = append(args, from)
+	}
+	args = append(args, whereArgs...)
+	args = append(args, whereArgs...)
+	endMS := dl.epochMillisExpr("c.created_at")
+	chainPrompt := "c.input_tokens + c.cached_tokens + c.cache_write_tokens"
+	prompt := "e.input_tokens + e.cached_tokens + e.cache_write_tokens"
+	query := "with chain as (" +
+		" select c.id, lag(c.prompt) over w as prev_prompt, c.start_ms - lag(c.end_ms) over w as gap_ms" +
+		" from (select c.id, c.user_id, c.session_id, c.agent_id," +
+		" coalesce(nullif(c.requested_model, ''), c.model) as chain_model," +
+		" " + chainPrompt + " as prompt," +
+		" " + endMS + " as end_ms, " + endMS + " - c.latency_ms as start_ms" +
+		" from usage_events as c" +
+		" where " + dl.unindexedExpr("c.account_id") + " = '' and c.billing_unit = '' and c.session_id <> ''" +
+		" and " + chainPrompt + " > 0" +
+		" and c.session_source in (" + strings.Join(sources, ", ") + ")" + chainFrom +
+		" and c.session_id in (select e.session_id" + usageEventsFromClause + where + " and e.session_id <> '')) as c" +
+		" window w as (partition by c.user_id, c.session_id, c.agent_id, c.chain_model order by c.start_ms, c.id))" +
+		" select k, lc, count(*), sum(est), sum(p - rd - wr), sum(rd), sum(wr), sum(o) from (" +
+		" select k, lc, p, o, rd," +
+		" case kind when 0 then cw when 1 then p - rd else 0 end as wr," +
+		" case kind when 1 then 1 else 0 end as est" +
+		" from (select " + keyExpr + " as k," +
+		fmt.Sprintf(" case when %s > %d then 1 else 0 end as lc,", prompt, usage.LongContextPromptTokens) +
+		" " + prompt + " as p, e.output_tokens as o, e.cache_write_tokens as cw," +
+		" case when e.account_id <> '' then e.cached_tokens" +
+		" when ch.prev_prompt is not null" +
+		fmt.Sprintf(" and ch.gap_ms <= %d", usage.CompareTTL.Milliseconds()) +
+		" and " + prompt + " >= ch.prev_prompt then ch.prev_prompt" +
+		" else 0 end as rd," +
+		" case when e.account_id <> '' and e.cache_write_tokens > 0 then 0" +
+		" when e.account_id <> '' or ch.id is not null then 1" +
+		" else 2 end as kind" +
+		usageEventsFromClause + " left join chain as ch on ch.id = e.id" + where + ") as r) as x" +
+		sqlGroupBy + "k, lc"
+	return query, args, nil
+}
+
+// compareWhere is usageWhere(q) narrowed to the token-metered rows and, when
+// q.IDs is non-nil, to those event ids (a non-nil empty q.IDs matches no row,
+// like q.ProjectIDs).
+func compareWhere(dl dialect, q usage.Query) (string, []any) {
+	where, args := usageWhere(dl, q, "")
+	if where == "" {
+		where = " where "
+	} else {
+		where += " and "
+	}
+	where += "e.billing_unit = ''"
+	if q.IDs != nil {
+		if len(q.IDs) == 0 {
+			return where + " and 1 = 0", args
+		}
+		placeholders := make([]string, len(q.IDs))
+		for i, id := range q.IDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		where += " and e.id in (" + strings.Join(placeholders, ", ") + ")"
+	}
+	return where, args
+}
+
 // VendorAccountEvents lists the token-metered rows (billing_unit empty) of one
 // vendor account with created_at in [from, to], oldest first.
 func (s *SQLiteStore) VendorAccountEvents(ctx context.Context, accountID string, from, to time.Time) ([]usage.Event, error) {

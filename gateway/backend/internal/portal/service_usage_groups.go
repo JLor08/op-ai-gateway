@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
 	"sort"
@@ -45,8 +46,13 @@ type UsageGroupDTO struct {
 	VendorCostUSD          float64 `json:"vendor_cost_usd"`
 	VendorUnpricedRequests int     `json:"vendor_unpriced_requests"`
 	VendorCostEstimated    bool    `json:"vendor_cost_estimated"`
-	FirstAt                string  `json:"first_at"`
-	LastAt                 string  `json:"last_at"`
+	// CompareCostUSD is the group's tokens priced with Query.CompareModel's API
+	// price and a simulated cache split (see usage.CompareBucket); nil when
+	// there is no comparison or the group holds no token-metered request.
+	CompareCostUSD       *float64 `json:"compare_cost_usd,omitempty"`
+	CompareCostEstimated bool     `json:"compare_cost_estimated,omitempty"`
+	FirstAt              string   `json:"first_at"`
+	LastAt               string   `json:"last_at"`
 }
 
 // ErrUsageGroupByInvalid is returned by UsageGroups for an unrecognized group_by
@@ -76,10 +82,21 @@ func (s *Service) UsageGroups(principal auth.Token, q usage.Query, groupBy strin
 		return nil, ErrUsageGroupByInvalid
 	}
 	ctx := context.Background()
+	var comparePrice pricing.Price
+	if q.CompareModel != "" {
+		var err error
+		if comparePrice, err = s.compareModelPrice(ctx, q.CompareModel); err != nil {
+			return nil, err
+		}
+	}
 	s.applyUsageScope(ctx, &q, principal)
 	buckets, err := s.usage.UsageGroups(ctx, q, groupBy)
 	if err != nil {
 		return nil, err
+	}
+	var compareSums map[string]compareSum
+	if q.CompareModel != "" {
+		compareSums = s.compareGroupSums(ctx, q, comparePrice, groupBy)
 	}
 	// Filtered by a server, the server's share of other servers' cluster
 	// requests counts too, as energy only.
@@ -150,6 +167,11 @@ func (s *Service) UsageGroups(principal auth.Token, q usage.Query, groupBy strin
 		vs := vendorSums[d.Key]
 		d.APIEquivUSD, d.VendorCostEUR, d.VendorCostUSD, d.VendorUnpricedRequests = vs.APIEquivUSD, vs.CostEUR, vs.CostUSD, vs.Unpriced
 		d.VendorCostEstimated = vs.Estimated
+		if cs, ok := compareSums[d.Key]; ok {
+			if d.CompareCostUSD = cs.cost(); d.CompareCostUSD != nil {
+				d.CompareCostEstimated = cs.estimated
+			}
+		}
 		d.TotalTokens = d.InputTokens + d.OutputTokens + d.CachedTokens + d.CacheWriteTokens
 		d.KeyLabel = s.usageGroupLabel(ctx, groupBy, d.Key)
 		if !a.first.IsZero() {

@@ -19,13 +19,21 @@ import {
 } from '@mui/material';
 import KeyboardArrowDown from '@mui/icons-material/KeyboardArrowDown';
 import KeyboardArrowRight from '@mui/icons-material/KeyboardArrowRight';
-import { type ActivityQuery, type UsageEvent, type UsageGroupRow } from '../api';
+import {
+  PortalApiError,
+  type ActivityQuery,
+  type CompareModel,
+  type UsageEvent,
+  type UsageGroupRow,
+} from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
 import { formatCost, formatUsd, type CurrencyUnit } from '../currency';
 import { aggregateCostTooltip, combinedCostEur, joinCostParts, markEstimate } from '../vendorCost';
 import { formatEnergyWh } from './StatTiles';
 import { isTokenMetered } from './billingUnit';
 import { TokenAggregateValue } from './TokenAggregateValue';
+import { CompareCostCell } from './CompareCostCell';
+import { COMPARE_MODEL_UNKNOWN } from './useActivityData';
 import { SettingsMenu } from './SettingsMenu';
 import { useColumnSettings } from './shared/useColumnSettings';
 import { ServerLabelText } from './shared/ServerLabelText';
@@ -50,6 +58,7 @@ type GroupColId =
   | 'cache_write_tokens'
   | 'energy_wh'
   | 'cost_eur'
+  | 'compare_cost'
   | 'span';
 
 type GroupColDef = {
@@ -91,6 +100,8 @@ const GROUP_COLUMNS: GroupColDef[] = [
   { id: 'output_tokens', labelKey: 'activityColOutput', align: 'right', defaultVisible: true },
   { id: 'energy_wh', labelKey: 'activityEnergyTile', align: 'right', defaultVisible: true },
   { id: 'cost_eur', labelKey: 'activityColCostEur', align: 'right', defaultVisible: true },
+  // Gated like the table's compare_cost column: shown only while a compare model is set.
+  { id: 'compare_cost', labelKey: 'activityColCompareCost', align: 'right', defaultVisible: true },
   { id: 'span', labelKey: 'activityGroupSpan', align: 'left', defaultVisible: true },
 ];
 
@@ -156,6 +167,11 @@ export type ActivityGroupsProps = {
   costUnit: CurrencyUnit;
   currencyFactor: number;
   timeDisplay: 'absolute' | 'relative';
+  // The compare model ('' = off) behind the compare_cost column, its price-table entry
+  // (for the tooltip), and the callback for a model the backend calls unknown.
+  compareModel?: string;
+  compareModelInfo?: CompareModel;
+  onCompareModelUnknown?: () => void;
 };
 
 export function ActivityGroups({
@@ -168,6 +184,9 @@ export function ActivityGroups({
   costUnit,
   currencyFactor,
   timeDisplay,
+  compareModel = '',
+  compareModelInfo,
+  onCompareModelUnknown,
 }: Readonly<ActivityGroupsProps>) {
   const groupBy = chain[level] ?? '';
   const isLastLevel = level >= chain.length - 1;
@@ -199,8 +218,35 @@ export function ActivityGroups({
   } = useColumnSettings<GroupColId>('activity.groups', DEFAULT_GROUP_ORDER, DEFAULT_GROUP_HIDDEN);
   const visibleCols = useMemo(() => {
     const byId = new Map(GROUP_COLUMNS.map((c) => [c.id, c]));
-    return visibleColIds.map((id) => byId.get(id) as GroupColDef);
-  }, [visibleColIds]);
+    return visibleColIds
+      .filter((id) => id !== 'compare_cost' || compareModel !== '')
+      .map((id) => byId.get(id) as GroupColDef);
+  }, [visibleColIds, compareModel]);
+  // The columns the settings menu offers: compare_cost only while a model is set.
+  const settingsCols = useMemo(
+    () => GROUP_COLUMNS.filter((c) => c.id !== 'compare_cost' || compareModel !== ''),
+    [compareModel],
+  );
+
+  // Header text of a metric column: the compare-cost column names its model.
+  function colLabel(c: GroupColDef): string {
+    return c.id === 'compare_cost' ? t.activityColCompareCostModel(compareModel) : t[c.labelKey];
+  }
+
+  // The compare-cost cell of a group or member row.
+  function compareCell(usd: number | null | undefined, estimated: boolean | undefined): ReactNode {
+    return (
+      <CompareCostCell
+        t={t}
+        usd={usd}
+        estimated={estimated}
+        modelId={compareModel}
+        model={compareModelInfo}
+        unit={costUnit}
+        factor={currencyFactor}
+      />
+    );
+  }
 
   // Member (expanded group) state; a single set since only one group is open.
   const [memberRows, setMemberRows] = useState<UsageEvent[]>([]);
@@ -211,6 +257,8 @@ export function ActivityGroups({
 
   // Latest-wins guards (mirror Activity.tsx): only the newest fetch commits, so a
   // slow response can't clobber a newer one.
+  const onCompareModelUnknownRef = useRef(onCompareModelUnknown);
+  onCompareModelUnknownRef.current = onCompareModelUnknown;
   const reqIdRef = useRef(0);
   const memberReqIdRef = useRef(0);
 
@@ -303,6 +351,8 @@ export function ActivityGroups({
         return formatEnergyWh(row.energy_wh);
       case 'cost_eur':
         return groupCostCell(row);
+      case 'compare_cost':
+        return compareCell(row.compare_cost_usd, row.compare_cost_estimated);
       case 'span':
         return `${timeCell(row.first_at)} – ${timeCell(row.last_at)}`;
     }
@@ -314,7 +364,7 @@ export function ActivityGroups({
   const settingsBar = (
     <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 1 }}>
       <SettingsMenu
-        items={GROUP_COLUMNS.map((c) => ({ id: c.id, label: t[c.labelKey] }))}
+        items={settingsCols.map((c) => ({ id: c.id, label: t[c.labelKey] }))}
         hidden={hiddenCols}
         order={colOrder}
         onToggle={toggleCol}
@@ -340,8 +390,11 @@ export function ActivityGroups({
         const resp = await api.usageGroups({ ...stableQuery, group_by: groupBy });
         if (reqIdRef.current !== myId) return;
         setRows(resp.data);
-      } catch {
+      } catch (err) {
         if (reqIdRef.current !== myId) return;
+        if (err instanceof PortalApiError && err.code === COMPARE_MODEL_UNKNOWN) {
+          onCompareModelUnknownRef.current?.();
+        }
         setRows([]);
       }
     })();
@@ -435,6 +488,9 @@ export function ActivityGroups({
               <TableCell>{t.tableHost}</TableCell>
               <TableCell align="right">{t.tableTokens}</TableCell>
               <TableCell align="right">{t.tableStatus}</TableCell>
+              {compareModel !== '' && (
+                <TableCell align="right">{t.activityColCompareCostModel(compareModel)}</TableCell>
+              )}
               <TableCell>{t.activityColTime}</TableCell>
             </TableRow>
           </TableHead>
@@ -457,6 +513,11 @@ export function ActivityGroups({
                 <TableCell align="right">
                   {m.http_status || (m.status === 'error' ? t.no : t.yes)}
                 </TableCell>
+                {compareModel !== '' && (
+                  <TableCell align="right">
+                    {compareCell(m.compare_cost_usd, m.compare_cost_estimated)}
+                  </TableCell>
+                )}
                 <TableCell>{timeCell(m.created_at)}</TableCell>
               </TableRow>
             ))}
@@ -506,7 +567,7 @@ export function ActivityGroups({
               <TableCell>{dimLabel(t, groupBy)}</TableCell>
               {visibleCols.map((c) => (
                 <TableCell key={c.id} align={c.align === 'right' ? 'right' : 'left'}>
-                  {t[c.labelKey]}
+                  {colLabel(c)}
                 </TableCell>
               ))}
             </TableRow>
@@ -560,6 +621,9 @@ export function ActivityGroups({
                               costUnit={costUnit}
                               currencyFactor={currencyFactor}
                               timeDisplay={timeDisplay}
+                              compareModel={compareModel}
+                              compareModelInfo={compareModelInfo}
+                              onCompareModelUnknown={onCompareModelUnknown}
                             />
                           )}
                         </Box>

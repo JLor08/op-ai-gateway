@@ -103,6 +103,7 @@ function makeApi(
     setCaptureSecret: over.setCaptureSecret ?? vi.fn(async () => ({ ok: true })),
     // Not exercised by this suite (capture drill-down only).
     getCurrency: vi.fn(async () => ({ usd_per_eur: 0 })),
+    compareModels: vi.fn(async () => ({ data: [] })),
     usageGroups: vi.fn(async () => ({ data: [], group_by: 'server' })),
   };
   return { api, unsubscribe };

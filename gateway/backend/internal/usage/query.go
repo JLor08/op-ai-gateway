@@ -82,8 +82,16 @@ type Query struct {
 	AgentID       string
 	// Stream is a tri-state boolean filter on the stream column: "true" = only
 	// streamed rows, "false" = only non-streamed, "" (or anything else) = no filter.
-	Stream   string
-	From, To time.Time // window on created_at; zero = open end
+	Stream string
+	// IDs restricts CompareTokenSums to these event ids, on top of every
+	// other filter. Like ProjectIDs: nil = no id filter; a non-nil EMPTY
+	// slice matches no row. The other reads ignore it.
+	IDs []string
+	// CompareModel is the API model whose price the portal layer prices rows
+	// and groups with (Row.CompareCostUSD); "" = no comparison. No store reads
+	// it.
+	CompareModel string
+	From, To     time.Time // window on created_at; zero = open end
 	// TZOffsetMinutes is the viewer's offset from UTC in minutes (east
 	// positive, e.g. 60 for CET). Only VendorTokenSums' groupBy "day" reads
 	// it: the bucket key is the local calendar day of created_at at it. One
@@ -255,6 +263,14 @@ type Row struct {
 	// nil for every other row.
 	VendorCostFactor      *float64 `json:"vendor_cost_factor,omitempty"`
 	VendorCostEvidenceUSD *float64 `json:"vendor_cost_evidence_usd,omitempty"`
+	// CompareCostUSD is what the row's tokens would have cost at the API price
+	// of Query.CompareModel, with the cache split as that API would have
+	// produced it; nil (absent on the wire) when there is no comparison or the
+	// row is not token-metered. CompareCostEstimated marks a split that was
+	// simulated or derived. Display-only, resolved at read time by the portal
+	// layer.
+	CompareCostUSD       *float64 `json:"compare_cost_usd,omitempty"`
+	CompareCostEstimated bool     `json:"compare_cost_estimated,omitempty"`
 }
 
 // RowEnergyPart is one host's energy part of a cluster request as the

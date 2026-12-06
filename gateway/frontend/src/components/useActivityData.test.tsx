@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { act, renderHook } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useActivityData, type UseActivityDataArgs } from './useActivityData';
+import {
+  COMPARE_MODEL_UNKNOWN,
+  useActivityData,
+  type UseActivityDataArgs,
+} from './useActivityData';
 import { messages } from '../i18n';
-import type { ActiveRequest, UsagePage, UsageStats } from '../api';
+import { PortalApiError, type ActiveRequest, type UsagePage, type UsageStats } from '../api';
 
 const t = messages.de;
 
@@ -122,5 +126,60 @@ describe('useActivityData active-requests poll', () => {
       await vi.advanceTimersByTimeAsync(10000);
     });
     expect(activeRequests).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('useActivityData compare model refused on an SSE refetch', () => {
+  // The mount load succeeds; the model is removed afterwards, so the SSE-driven
+  // refetch of the newest view is the first request the backend refuses.
+  function setup(newest: boolean) {
+    let calls = 0;
+    const api = makeApi(vi.fn(async () => ({ data: [] })));
+    api.activity = vi.fn(async () => {
+      calls += 1;
+      if (calls > 1) {
+        throw new PortalApiError(400, COMPARE_MODEL_UNKNOWN, 'unknown compare model');
+      }
+      return makeEmptyPage();
+    });
+    let signal: () => void = () => {};
+    api.subscribeActivity = vi.fn((onEvent: () => void) => {
+      signal = onEvent;
+      return vi.fn();
+    });
+    const query: UseActivityDataArgs['query'] = { compare_model: 'gone-model' };
+    const onCompareModelUnknown = vi.fn();
+    const { result } = renderHook(() =>
+      useActivityData({
+        api,
+        query,
+        newest,
+        tsWindow: '5m',
+        tsBucket: 5,
+        t,
+        onUnauthorized: vi.fn(),
+        onCompareModelUnknown,
+      }),
+    );
+    return { api, result, onCompareModelUnknown, signal: () => signal() };
+  }
+
+  it('clears the compare model like the normal load does', async () => {
+    const { api, result, onCompareModelUnknown, signal } = setup(true);
+    await waitFor(() => expect(result.current.pageData).not.toBeNull());
+    expect(onCompareModelUnknown).not.toHaveBeenCalled();
+    act(() => signal());
+    await waitFor(() => expect(onCompareModelUnknown).toHaveBeenCalledTimes(1));
+    expect(api.activity).toHaveBeenCalledTimes(2);
+    expect(result.current.error).toBe('');
+  });
+
+  it('does not refetch the list, and so clears nothing, off the newest view', async () => {
+    const { api, result, onCompareModelUnknown, signal } = setup(false);
+    await waitFor(() => expect(result.current.pageData).not.toBeNull());
+    act(() => signal());
+    await waitFor(() => expect(api.activityStats).toHaveBeenCalledTimes(2));
+    expect(api.activity).toHaveBeenCalledTimes(1);
+    expect(onCompareModelUnknown).not.toHaveBeenCalled();
   });
 });

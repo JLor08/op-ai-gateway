@@ -35,6 +35,12 @@ type Price struct {
 // Tokens is the token usage of one request or an aggregate of requests.
 type Tokens struct{ Input, Output, CacheRead, CacheWrite int64 }
 
+// Priced reports whether p carries a real price: an entry priced at zero both
+// ways (input and output) carries none, and Table.Models leaves it out.
+func (p Price) Priced() bool {
+	return p.InputPerToken != 0 || p.OutputPerToken != 0
+}
+
 // LongContext reports whether the prompt side exceeds the 200k tier threshold.
 func LongContext(tk Tokens) bool {
 	return tk.Input+tk.CacheRead+tk.CacheWrite > longContextThreshold

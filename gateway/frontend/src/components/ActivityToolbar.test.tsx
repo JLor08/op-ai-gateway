@@ -17,6 +17,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       onCustomFrom: vi.fn(),
       onCustomTo: vi.fn(),
       onGroupChain: vi.fn(),
+      onCompareModel: vi.fn(),
       onRefresh: vi.fn(),
     };
     render(
@@ -26,6 +27,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         customFrom=""
         customTo=""
         groupChain={[]}
+        compareModel=""
+        compareModels={[]}
         {...handlers}
         {...overrides}
       />,

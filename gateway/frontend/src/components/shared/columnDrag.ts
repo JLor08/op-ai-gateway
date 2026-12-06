@@ -13,9 +13,11 @@ export type DragPlace = 'before' | 'after';
 
 /**
  * Reconcile a persisted order against the current set of known columns:
- * keep persisted ids that still exist (in their persisted order), then append
- * any known ids not present (in default order — so newly-added columns show up),
- * and drop unknown/duplicate ids. Non-array input yields the default order.
+ * keep persisted ids that still exist (in their persisted order), then insert
+ * each known id not present (a newly-added column) right after the default-order
+ * entry that precedes it (at the front when none does), so it lands next to its
+ * neighbour instead of at the end; drop unknown/duplicate ids. Non-array input
+ * yields the default order.
  */
 export function reconcileOrder(persisted: unknown, defaultOrder: string[]): string[] {
   const known = new Set(defaultOrder);
@@ -29,12 +31,14 @@ export function reconcileOrder(persisted: unknown, defaultOrder: string[]): stri
       }
     }
   }
-  for (const id of defaultOrder) {
-    if (!seen.has(id)) {
-      out.push(id);
-      seen.add(id);
-    }
-  }
+  defaultOrder.forEach((id, i) => {
+    if (seen.has(id)) return;
+    // The preceding default entry is already in `out` here: saved, or inserted
+    // by the previous iteration.
+    const at = i === 0 ? 0 : out.indexOf(defaultOrder[i - 1]) + 1;
+    out.splice(at, 0, id);
+    seen.add(id);
+  });
   return out;
 }
 

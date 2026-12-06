@@ -31,8 +31,9 @@ export function reconcileHiddenIds<Id extends string>(
 }
 
 export type ColumnSettings<Id extends string> = {
-  /** Reconciled order: known ids in persisted order, then any known ids not
-   *  present (in catalogue order — so newly-added ids show up); unknown ids
+  /** Reconciled order: known ids in persisted order, with any known id not
+   *  present (a newly-added column) inserted right after the catalogue column
+   *  that precedes it, so it shows up next to its neighbour; unknown ids
    *  dropped. See reconcileOrder. */
   order: Id[];
   /** Reconciled hidden-id set: a non-array persisted value resets to

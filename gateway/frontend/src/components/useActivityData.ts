@@ -22,6 +22,8 @@ import { formatPortalError } from './shared/format';
 import type { TsBucket, TsWindow } from './activityColumns';
 
 const SSE_THROTTLE_MS = 1000;
+// Error code of a compare_model the price table does not hold.
+export const COMPARE_MODEL_UNKNOWN = 'usage.compare_model_unknown';
 // The running-connections list is otherwise refetched only on the payload-free
 // start/end SSE pokes, so during ONE long stream the live tokens/s and TTFT cells
 // would freeze for the whole request -- exactly the case they exist for. Polling
@@ -47,6 +49,9 @@ export type UseActivityDataArgs = {
   tsBucket: TsBucket;
   t: Translation;
   onUnauthorized: () => void;
+  // Called when the backend refuses the query's compare_model as unknown (400
+  // usage.compare_model_unknown); the caller clears it, which refetches.
+  onCompareModelUnknown?: () => void;
 };
 
 export type UseActivityDataResult = {
@@ -83,6 +88,7 @@ export function useActivityData({
   tsBucket,
   t,
   onUnauthorized,
+  onCompareModelUnknown,
 }: UseActivityDataArgs): UseActivityDataResult {
   const [pageData, setPageData] = useState<UsagePage | null>(null);
   const [stats, setStats] = useState<UsageStats | null>(null);
@@ -94,6 +100,8 @@ export function useActivityData({
 
   const onUnauthorizedRef = useRef(onUnauthorized);
   onUnauthorizedRef.current = onUnauthorized;
+  const onCompareModelUnknownRef = useRef(onCompareModelUnknown);
+  onCompareModelUnknownRef.current = onCompareModelUnknown;
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -201,6 +209,14 @@ export function useActivityData({
           onUnauthorizedRef.current();
           return;
         }
+        if (
+          err instanceof PortalApiError &&
+          err.code === COMPARE_MODEL_UNKNOWN &&
+          onCompareModelUnknownRef.current
+        ) {
+          onCompareModelUnknownRef.current();
+          return;
+        }
         setError(
           err instanceof PortalApiError ? err.message : formatPortalError(err, tRef.current),
         );
@@ -280,8 +296,19 @@ export function useActivityData({
         setNewCount(0);
         listCommitted = true;
       }
-    } catch {
-      /* transient SSE refetch error; nav stays put */
+    } catch (err) {
+      // A compare model removed since the page loaded is refused here too: the
+      // caller clears it like after load(), which refetches without it. Only while
+      // this refetch still owns the list; any other error is transient (no toast,
+      // nav stays put).
+      if (
+        isNewest &&
+        reqIdRef.current === myListId &&
+        err instanceof PortalApiError &&
+        err.code === COMPARE_MODEL_UNKNOWN
+      ) {
+        onCompareModelUnknownRef.current?.();
+      }
     } finally {
       // Release a guard we advanced but did NOT commit against, so a still-in-flight
       // earlier load() can commit its half. Pre-increment is sequential+synchronous at

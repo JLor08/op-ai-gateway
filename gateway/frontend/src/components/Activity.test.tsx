@@ -104,6 +104,7 @@ type ApiOverrides = {
   getCurrency?: PortalApi['getCurrency'];
   preferences?: PortalApi['preferences'];
   usageGroups?: PortalApi['usageGroups'];
+  compareModels?: PortalApi['compareModels'];
 };
 
 function makeApi(over: ApiOverrides = {}) {
@@ -125,6 +126,7 @@ function makeApi(over: ApiOverrides = {}) {
     // Defaults to USD-unavailable (factor 0) -- matches the pre-T5 behavior
     // (Euro-cent-only) for every test that doesn't care about the selector.
     getCurrency: over.getCurrency ?? vi.fn(async () => ({ usd_per_eur: 0 })),
+    compareModels: over.compareModels ?? vi.fn(async () => ({ data: [] })),
     preferences: over.preferences ?? vi.fn(async () => ({})),
     setPreference: vi.fn(async () => ({ ok: true })),
     // Capture drill-down (never opened by these tests; see Activity.capture.test.tsx).

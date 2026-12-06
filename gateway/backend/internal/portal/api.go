@@ -69,6 +69,7 @@ type API interface {
 	ClusterPlan(context.Context, string) (ClusterPlan, error)
 	CommitAssistant(context.Context, auth.Token, string, AssistantTurn, string) error
 	CommitVoiceTurn(context.Context, auth.Token, string, string, AssistantTurn, string) error
+	CompareModels(context.Context) ([]CompareModelDTO, error)
 	CompleteVendorAccountConnect(context.Context, auth.Token, string, string) (VendorAccountDTO, error)
 	ConnectVendorAccountImport(context.Context, auth.Token, string, ConnectVendorAccountImportRequest) (VendorAccountDTO, error)
 	CreateApplication(context.Context, auth.Token, string, CreateApplicationRequest) (ApplicationDTO, error)

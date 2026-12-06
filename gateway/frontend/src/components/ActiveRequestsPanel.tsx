@@ -232,10 +232,11 @@ export function ActiveRequestsPanel({
     // persisted hidden value is not an array, so an operator who has ever toggled a
     // column on this panel carries a stored array that cannot mention a column
     // added after it, and sees this one VISIBLE. Independently, reconcileOrder
-    // appends a catalogue id missing from a stored order at the END — after
-    // `elapsed` — for an operator who has ever reordered or reset. Both are
-    // inherited by every optional column in this codebase rather than anything this
-    // one does, and the column menu's reset restores both to the values here.
+    // inserts a catalogue id missing from a stored order right after the catalogue
+    // column that precedes it (here: after `live_tps`), not at the end, for an
+    // operator who has ever reordered or reset. Both are inherited by every
+    // optional column in this codebase rather than anything this one does, and the
+    // column menu's reset restores both to the values here.
     //
     // A row that is not token-metered (an image, a second of speech: its
     // billing_unit is non-empty) has no token count at all, so its zero is NOT

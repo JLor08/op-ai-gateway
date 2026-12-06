@@ -22,7 +22,7 @@ import {
 import SearchIcon from '@mui/icons-material/Search';
 import ViewColumnIcon from '@mui/icons-material/ViewColumn';
 import { Eye, Lock } from 'lucide-react';
-import type { UsageEvent } from '../api';
+import type { CompareModel, UsageEvent } from '../api';
 import type { CurrencyUnit } from '../currency';
 import { formatCombinedCost, vendorCostTooltip } from '../vendorCost';
 import { formatMetric } from './shared/format';
@@ -33,6 +33,7 @@ import { StatusChip } from './shared/StatusChip';
 import { usageChipStatus } from './shared/status';
 import { ColumnFilter } from './shared/ColumnFilter';
 import { EnergyPartsCell } from './EnergyPartsCell';
+import { CompareCostCell } from './CompareCostCell';
 import { useColumnDrag, columnDragSx, type DragPlace } from './shared/columnDrag';
 import type { ColumnDef, ColumnId } from './activityColumns';
 import { BILLING_UNIT_HELP_KEYS, ENERGY_SOURCE_HELP_KEYS, isTokenMetered } from './billingUnit';
@@ -198,6 +199,8 @@ export function ActivityTable({
   timeDisplay,
   costUnit,
   currencyFactor,
+  compareModel = '',
+  compareModelInfo,
   onOpenColumns,
   onReorderColumn,
 }: Readonly<{
@@ -238,6 +241,10 @@ export function ActivityTable({
   // USD-per-EUR factor formatCost needs to convert (0 => USD unreachable).
   costUnit: CurrencyUnit;
   currencyFactor: number;
+  // The compare model ('' = off) behind the compare_cost column, and its price-table
+  // entry (for the cell tooltip's per-1M prices; undefined while unknown).
+  compareModel?: string;
+  compareModelInfo?: CompareModel;
   onOpenColumns: (event: MouseEvent<HTMLElement>) => void;
   // Reorder the data columns (the trailing view/Ansicht column stays fixed).
   onReorderColumn: (sourceId: string, targetId: string, place: DragPlace) => void;
@@ -277,6 +284,18 @@ export function ActivityTable({
         return tokenCell(row);
       case 'cost_eur':
         return costCell(row);
+      case 'compare_cost':
+        return (
+          <CompareCostCell
+            t={t}
+            usd={row.compare_cost_usd}
+            estimated={row.compare_cost_estimated}
+            modelId={compareModel}
+            model={compareModelInfo}
+            unit={costUnit}
+            factor={currencyFactor}
+          />
+        );
       case 'energy_wh':
       case 'energy_marginal_wh':
         return (
@@ -304,6 +323,13 @@ export function ActivityTable({
         <Box component="span">{text}</Box>
       </Tooltip>
     );
+  }
+
+  // Header text of a column: the compare-cost column names its model.
+  function columnLabel(col: ColumnDef): string {
+    return col.id === 'compare_cost'
+      ? t.activityColCompareCostModel(compareModel)
+      : t[col.labelKey];
   }
 
   function captureCell(row: UsageEvent): ReactNode {
@@ -479,10 +505,10 @@ export function ActivityTable({
                         direction={sort === col.id ? order : 'asc'}
                         onClick={() => onSort(col.id)}
                       >
-                        {t[col.labelKey]}
+                        {columnLabel(col)}
                       </TableSortLabel>
                     ) : (
-                      t[col.labelKey]
+                      columnLabel(col)
                     )}
                     {headerFilter(col)}
                   </Box>

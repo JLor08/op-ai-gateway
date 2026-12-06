@@ -156,6 +156,7 @@ var migrations = []migration{
 	{version: 121, name: "pricing_price_list", up: migration121Up},
 	{version: 122, name: "vendor_cost", up: migration122Up},
 	{version: 123, name: "vendor_cost_limits", up: migration123Up},
+	{version: 124, name: "usage_events_session_index", up: migration124Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5476,4 +5477,11 @@ func migration123Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		primary key (account_id, scope)
 	)`)
 	return err
+}
+
+// migration124Up indexes usage_events by (session_id, created_at), so
+// CompareTokenSums can read the conversation chains of the sessions a filtered
+// set touches without scanning the table.
+func migration124Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return execTx(ctx, tx, dl, `create index if not exists idx_usage_events_session on usage_events(session_id, created_at)`)
 }

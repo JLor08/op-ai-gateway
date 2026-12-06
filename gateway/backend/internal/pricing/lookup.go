@@ -5,6 +5,7 @@ package pricing
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -47,9 +48,37 @@ func (t *Table) Lookup(vendor, model, accountPrefix string) (Price, bool) {
 	}
 	for _, c := range candidates {
 		// A snapshot entry priced at zero both ways carries no real price.
-		if p, ok := t.models[c]; ok && (p.InputPerToken != 0 || p.OutputPerToken != 0) {
+		if p, ok := t.models[c]; ok && p.Priced() {
 			return p, true
 		}
 	}
 	return Price{}, false
+}
+
+// ModelEntry is one priced model of a Table.
+type ModelEntry struct {
+	ID    string
+	Price Price
+}
+
+// Models lists the models the table prices, sorted by id: the overrides and
+// the snapshot entries, an override replacing the snapshot entry of the same
+// id. Like Lookup it leaves out an entry priced at zero both ways. Ids are
+// listed as the table stores them (including provider-prefixed ones).
+func (t *Table) Models() []ModelEntry {
+	merged := make(map[string]Price, len(t.models)+len(t.overrides))
+	for id, p := range t.models {
+		merged[id] = p
+	}
+	for id, p := range t.overrides {
+		merged[id] = p
+	}
+	out := make([]ModelEntry, 0, len(merged))
+	for id, p := range merged {
+		if p.Priced() {
+			out = append(out, ModelEntry{ID: id, Price: p})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }
