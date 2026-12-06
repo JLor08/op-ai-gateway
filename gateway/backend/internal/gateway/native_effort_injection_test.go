@@ -175,11 +175,17 @@ func TestRewriteNativeReasoningEffort(t *testing.T) {
 			wantRequested: "none", wantApplied: "low",
 		},
 		{
-			name:    "thinking disabled without a setting is dropped with nothing written",
+			name:    "thinking disabled without a setting changes nothing",
 			in:      `{"thinking":{"type":"disabled"}}`,
 			setting: routing.ReasoningSetting{}, hasSetting: false,
-			want:          `{}`,
 			wantRequested: "off",
+		},
+		{
+			name:    "no levels strips the effort but keeps thinking disabled",
+			in:      `{"thinking":{"type":"disabled"},"output_config":{"effort":"low"}}`,
+			setting: none, hasSetting: true,
+			want:          `{"thinking":{"type":"disabled"}}`,
+			wantRequested: "low",
 		},
 		{
 			name:    "thinking disabled without an off level maps to the lowest level and is dropped",
@@ -927,5 +933,35 @@ func TestNativePassthroughDropsContradictingThinkingDisabled(t *testing.T) {
 				t.Fatalf("chat_template_kwargs = %#v, want %#v: %s", upstream["chat_template_kwargs"], tc.wantKwargs, got)
 			}
 		})
+	}
+}
+
+// TestNativePassthroughKeepsThinkingDisabledWithoutLevels: on a covered mapping
+// without levels the gateway writes nothing into chat_template_kwargs, so a
+// thinking:disabled contradicts nothing and is the client's own native off
+// switch for a model that knows only enable_thinking (a Qwen 3 class model).
+// It must reach the upstream as sent; only the effort fields are stripped.
+func TestNativePassthroughKeepsThinkingDisabledWithoutLevels(t *testing.T) {
+	noReasoning := routing.ReasoningSetting{Source: routing.CapabilitySourceManual}
+	bodies := map[string]string{
+		"thinking disabled alone":         `{"model":"gw-model","max_tokens":64,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`,
+		"thinking disabled beside effort": `{"model":"gw-model","max_tokens":64,"thinking":{"type":"disabled"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`,
+	}
+	for name, reasoning := range map[string]*routing.ReasoningSetting{"no reasoning row": nil, "explicit no reasoning": &noReasoning} {
+		for bodyName, body := range bodies {
+			t.Run(name+"/"+bodyName, func(t *testing.T) {
+				prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+				srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: reasoning})
+
+				got := relayMessages(t, srv, prov, body)
+
+				want := decodeJSONObject(t, []byte(body))
+				want["model"] = "upstream-model"
+				delete(want, "output_config")
+				if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, want) {
+					t.Fatalf("upstream body = %s\nwant the client body with thinking:disabled kept, the effort stripped and no chat_template_kwargs", got)
+				}
+			})
+		}
 	}
 }
