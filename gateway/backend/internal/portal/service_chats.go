@@ -13,6 +13,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -1631,12 +1632,8 @@ func (s *Service) healReasoningEffort(ctx context.Context, owner auth.Token, set
 		if m.ID != model {
 			continue
 		}
-		if m.Reasoning != nil {
-			for _, l := range m.Reasoning.Levels {
-				if l == effort {
-					return effort
-				}
-			}
+		if modelOffersReasoningLevel(m, effort) {
+			return effort
 		}
 		return ""
 	}
@@ -1644,6 +1641,11 @@ func (s *Service) healReasoningEffort(ctx context.Context, owner auth.Token, set
 		return effort
 	}
 	return ""
+}
+
+// modelOffersReasoningLevel reports whether the listed model offers level.
+func modelOffersReasoningLevel(m ModelDTO, level string) bool {
+	return m.Reasoning != nil && slices.Contains(m.Reasoning.Levels, level)
 }
 
 // runAsEffectiveModel is the model a run-as token sends a request for model to:

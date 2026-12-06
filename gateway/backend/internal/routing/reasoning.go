@@ -115,18 +115,32 @@ func MapReasoningLevel(requested string, levels []string) (string, bool) {
 	if slices.Contains(levels, req) {
 		return req, true
 	}
+	lowest := lowestOfferedLevel(levels)
+	best := nearestOfferedLevel(reasoningRank(req), levels)
+	if req == "off" || best == "" {
+		return lowest, lowest != ""
+	}
+	return best, true
+}
+
+// lowestOfferedLevel is the lowest-ranked known level in levels, "" when none.
+func lowestOfferedLevel(levels []string) string {
 	lowest, lowestRank := "", len(ReasoningLevelOrder)
-	best, bestDist, bestRank := "", len(ReasoningLevelOrder)+1, -1
-	reqRank := reasoningRank(req)
 	for _, l := range levels {
-		r := reasoningRank(l)
-		if r < 0 {
-			continue
-		}
-		if r < lowestRank {
+		if r := reasoningRank(l); r >= 0 && r < lowestRank {
 			lowest, lowestRank = l, r
 		}
-		if l == "off" {
+	}
+	return lowest
+}
+
+// nearestOfferedLevel is the level in levels (off excluded) whose rank is
+// closest to reqRank, the higher one on a tie; "" when none qualifies.
+func nearestOfferedLevel(reqRank int, levels []string) string {
+	best, bestDist, bestRank := "", len(ReasoningLevelOrder)+1, -1
+	for _, l := range levels {
+		r := reasoningRank(l)
+		if r < 0 || l == "off" {
 			continue
 		}
 		d := r - reqRank
@@ -137,10 +151,7 @@ func MapReasoningLevel(requested string, levels []string) (string, bool) {
 			best, bestDist, bestRank = l, d, r
 		}
 	}
-	if req == "off" || best == "" {
-		return lowest, lowest != ""
-	}
-	return best, true
+	return best
 }
 
 // ResolveReasoningLevel is the level a covered mapping is sent for a request:

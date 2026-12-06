@@ -156,10 +156,8 @@ func nativeEffortDefaultApplies(apiFlavor string) bool {
 // or decodes to a nil map (a bare `null`), injectTimingsPerToken's own guards,
 // and when json.Marshal fails, which no decoded value can make it do.
 func rewriteNativeReasoningEffort(raw []byte, t nativeEffortTarget) (out []byte, requested, applied string, err error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var obj map[string]any
-	if dec.Decode(&obj) != nil || obj == nil {
+	obj := decodeNativeBodyObject(raw)
+	if obj == nil {
 		return raw, "", "", nil
 	}
 
@@ -169,59 +167,22 @@ func rewriteNativeReasoningEffort(raw []byte, t nativeEffortTarget) (out []byte,
 	}
 	requested = fields.requested
 
-	kwargsValue, hasKwargs := obj[chatTemplateKwargsKey]
-	kwargs, kwargsIsObject := kwargsValue.(map[string]any)
-	clientThinking := kwargs[enableThinkingKey]
-	clientThinkingOn := clientThinking == true
-	clientThinkingOff := clientThinking != nil && !clientThinkingOn
+	kw := readClientKwargs(obj)
 
 	// Whether the setting can matter: something was requested, or nothing
 	// was and a default may apply. Never beside a client enable_thinking off.
-	consult := !clientThinkingOff && (requested != "" || t.defaultApplies)
+	consult := !kw.thinkingOff && (requested != "" || t.defaultApplies)
 	if !fields.found && !consult {
 		return raw, requested, "", nil
 	}
 
 	changed := removeNativeEffortFields(obj)
-	if consult && t.lookup != nil {
-		if setting, ok := t.lookup(); ok {
-			if !t.defaultApplies {
-				setting.Default = ""
-			}
-			applied, _ = routing.ResolveReasoningLevel(requested, setting)
-		}
-	}
-	if applied == reasoningLevelOff && clientThinkingOn {
-		applied = "" // the client's explicit enable_thinking true stands
-	}
-	if applied != "" && hasKwargs && kwargsValue != nil && !kwargsIsObject {
-		if _, fromRequest := routing.NormalizeReasoningLevel(requested); fromRequest {
-			return raw, "", "", errChatTemplateKwargsNotObject
-		}
-		applied = "" // a default is never written into a non-object
+	applied, err = resolveNativeAppliedLevel(requested, t, consult, kw)
+	if err != nil {
+		return raw, "", "", err
 	}
 	if applied != "" {
-		if kwargs == nil {
-			kwargs = map[string]any{}
-		}
-		if applied == reasoningLevelOff {
-			kwargs[enableThinkingKey] = false
-			if t.offTopLevelNone {
-				obj[reasoningEffortKey] = "none"
-			}
-		} else {
-			kwargs[reasoningEffortKey] = applied
-		}
-		obj[chatTemplateKwargsKey] = kwargs
-		// A thinking:disabled would contradict what was just written:
-		// llama.cpp's Anthropic converter may, on some builds, turn it into
-		// enable_thinking=false beside our reasoning_effort, which Qwen
-		// templates reject. Without a written value it stays (above), because
-		// there it is the client's own off switch for a model that knows only
-		// enable_thinking.
-		if thinkingDisabledField(obj[thinkingKey]) {
-			delete(obj, thinkingKey)
-		}
+		writeNativeAppliedLevel(obj, kw, applied, t.offTopLevelNone)
 		changed = true
 	}
 	if !changed {
@@ -233,6 +194,102 @@ func rewriteNativeReasoningEffort(raw []byte, t nativeEffortTarget) (out []byte,
 		return raw, requested, "", nil
 	}
 	return out, requested, applied, nil
+}
+
+// decodeNativeBodyObject decodes raw as one JSON object with numbers kept
+// lossless. It returns nil when raw is not a JSON object or decodes to a nil
+// map (a bare `null`).
+func decodeNativeBodyObject(raw []byte) map[string]any {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var obj map[string]any
+	if dec.Decode(&obj) != nil {
+		return nil
+	}
+	return obj
+}
+
+// nativeClientKwargs is the client's chat_template_kwargs as the rewrite reads
+// it: the raw value and whether the key is present, the object when it is one,
+// and the client's own enable_thinking switch (null counts as absent).
+type nativeClientKwargs struct {
+	value       any
+	present     bool
+	object      map[string]any
+	isObject    bool
+	thinkingOn  bool
+	thinkingOff bool
+}
+
+func readClientKwargs(obj map[string]any) nativeClientKwargs {
+	var kw nativeClientKwargs
+	kw.value, kw.present = obj[chatTemplateKwargsKey]
+	kw.object, kw.isObject = kw.value.(map[string]any)
+	clientThinking := kw.object[enableThinkingKey]
+	kw.thinkingOn = clientThinking == true
+	kw.thinkingOff = clientThinking != nil && !kw.thinkingOn
+	return kw
+}
+
+// lookupNativeLevel is the level the target's setting resolves for requested,
+// "" when the setting is not consulted, not found, or nothing applies.
+func lookupNativeLevel(requested string, t nativeEffortTarget, consult bool) string {
+	if !consult || t.lookup == nil {
+		return ""
+	}
+	setting, ok := t.lookup()
+	if !ok {
+		return ""
+	}
+	if !t.defaultApplies {
+		setting.Default = ""
+	}
+	applied, _ := routing.ResolveReasoningLevel(requested, setting)
+	return applied
+}
+
+// resolveNativeAppliedLevel is the level to write: the setting's resolution,
+// cleared where the client's own enable_thinking outranks it or a default
+// would land in a non-object chat_template_kwargs; errChatTemplateKwargsNotObject
+// when a level from the client's request would.
+func resolveNativeAppliedLevel(requested string, t nativeEffortTarget, consult bool, kw nativeClientKwargs) (string, error) {
+	applied := lookupNativeLevel(requested, t, consult)
+	if applied == reasoningLevelOff && kw.thinkingOn {
+		return "", nil // the client's explicit enable_thinking true stands
+	}
+	if applied != "" && kw.present && kw.value != nil && !kw.isObject {
+		if _, fromRequest := routing.NormalizeReasoningLevel(requested); fromRequest {
+			return "", errChatTemplateKwargsNotObject
+		}
+		return "", nil // a default is never written into a non-object
+	}
+	return applied, nil
+}
+
+// writeNativeAppliedLevel writes the applied level into obj (off as
+// enable_thinking=false, plus top-level "none" when offTopLevelNone) and
+// removes a thinking:disabled that would contradict it: llama.cpp's Anthropic
+// converter may, on some builds, turn it into enable_thinking=false beside our
+// reasoning_effort, which Qwen templates reject. Without a written value it
+// stays, because there it is the client's own off switch for a model that
+// knows only enable_thinking.
+func writeNativeAppliedLevel(obj map[string]any, kw nativeClientKwargs, applied string, offTopLevelNone bool) {
+	kwargs := kw.object
+	if kwargs == nil {
+		kwargs = map[string]any{}
+	}
+	if applied == reasoningLevelOff {
+		kwargs[enableThinkingKey] = false
+		if offTopLevelNone {
+			obj[reasoningEffortKey] = "none"
+		}
+	} else {
+		kwargs[reasoningEffortKey] = applied
+	}
+	obj[chatTemplateKwargsKey] = kwargs
+	if thinkingDisabledField(obj[thinkingKey]) {
+		delete(obj, thinkingKey)
+	}
 }
 
 // nativeEffortFields is what readNativeEffortFields found: whether any of the
@@ -249,61 +306,96 @@ type nativeEffortFields struct {
 // fields that agree are equal after normalisation anyway.
 func readNativeEffortFields(body map[string]any) (nativeEffortFields, error) {
 	var res nativeEffortFields
-	outputConfig, _ := body[outputConfigKey].(map[string]any)
-	reasoning, _ := body[responsesReasoningKey].(map[string]any)
-	kwargs, _ := body[chatTemplateKwargsKey].(map[string]any)
-	sources := []struct {
-		container map[string]any
-		key       string
-		strict    bool
-	}{
-		{outputConfig, outputConfigEffortKey, true},
-		{reasoning, outputConfigEffortKey, false},
-		{body, reasoningEffortKey, false},
-		{kwargs, reasoningEffortKey, false},
-	}
-
-	var agreed string // the normalised value every set field must equal
-	hasValue := false
-	for i, src := range sources {
+	var agreement effortAgreement
+	for i, src := range nativeEffortSources(body) {
 		value, present := src.container[src.key]
 		if !present {
 			continue
 		}
 		res.found = true
-		if value == nil {
+		key, s, isString, usable, err := effortSourceKey(i, src, value)
+		if err != nil {
+			return nativeEffortFields{}, err
+		}
+		if !usable {
 			continue
 		}
-		s, isString := value.(string)
-		if !isString && src.strict {
-			return nativeEffortFields{}, errOutputConfigEffortNotString
-		}
-		s = strings.TrimSpace(s)
-		if isString && s == "" {
-			continue
-		}
-		// A non-string value is no level, and it equals nothing: its key is
-		// the NUL-prefixed source index, which no normalised string and no
-		// other source's value can spell, so any second value conflicts
-		// with it -- even a second non-string under the same key name.
-		key := "\x00" + strconv.Itoa(i)
-		if isString {
-			key = normalizedEffortKey(s)
-		}
-		if hasValue && key != agreed {
-			return nativeEffortFields{}, errReasoningEffortConflict
-		}
-		if !hasValue {
-			hasValue, agreed = true, key
-			if isString {
-				res.requested = s
-			}
+		if err := agreement.add(key, s, isString); err != nil {
+			return nativeEffortFields{}, err
 		}
 	}
-	if !hasValue && thinkingDisabledField(body[thinkingKey]) {
+	res.requested = agreement.requested
+	if !agreement.hasValue && thinkingDisabledField(body[thinkingKey]) {
 		res.requested = "off"
 	}
 	return res, nil
+}
+
+// nativeEffortSource is one place an effort value may sit; strict means a
+// non-string value there is an error rather than merely no level.
+type nativeEffortSource struct {
+	container map[string]any
+	key       string
+	strict    bool
+}
+
+func nativeEffortSources(body map[string]any) []nativeEffortSource {
+	outputConfig, _ := body[outputConfigKey].(map[string]any)
+	reasoning, _ := body[responsesReasoningKey].(map[string]any)
+	kwargs, _ := body[chatTemplateKwargsKey].(map[string]any)
+	return []nativeEffortSource{
+		{outputConfig, outputConfigEffortKey, true},
+		{reasoning, outputConfigEffortKey, false},
+		{body, reasoningEffortKey, false},
+		{kwargs, reasoningEffortKey, false},
+	}
+}
+
+// effortSourceKey is the comparison key of one present effort value: usable is
+// false for a null or blank value (no level, no conflict). s is the trimmed
+// string when isString.
+func effortSourceKey(i int, src nativeEffortSource, value any) (key, s string, isString, usable bool, err error) {
+	if value == nil {
+		return "", "", false, false, nil
+	}
+	s, isString = value.(string)
+	if !isString && src.strict {
+		return "", "", false, false, errOutputConfigEffortNotString
+	}
+	s = strings.TrimSpace(s)
+	if isString && s == "" {
+		return "", "", false, false, nil
+	}
+	// A non-string value is no level, and it equals nothing: its key is
+	// the NUL-prefixed source index, which no normalised string and no
+	// other source's value can spell, so any second value conflicts
+	// with it -- even a second non-string under the same key name.
+	if isString {
+		return normalizedEffortKey(s), s, true, true, nil
+	}
+	return "\x00" + strconv.Itoa(i), s, false, true, nil
+}
+
+// effortAgreement tracks the normalised value every set effort field must
+// equal, and the spelling of the first one when it was a string.
+type effortAgreement struct {
+	agreed    string
+	requested string
+	hasValue  bool
+}
+
+func (a *effortAgreement) add(key, s string, isString bool) error {
+	if a.hasValue {
+		if key != a.agreed {
+			return errReasoningEffortConflict
+		}
+		return nil
+	}
+	a.hasValue, a.agreed = true, key
+	if isString {
+		a.requested = s
+	}
+	return nil
 }
 
 // normalizedEffortKey is the spelling two effort values are compared by: the
