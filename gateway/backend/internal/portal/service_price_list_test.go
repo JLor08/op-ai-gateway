@@ -8,6 +8,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-gateway/internal/pricing"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -233,5 +235,56 @@ func TestPriceTableIsMemoised(t *testing.T) {
 	}
 	if _, ok := withList.Lookup("anthropic", "x-model", ""); !ok {
 		t.Fatal("override lost after list change")
+	}
+}
+
+func TestPriceListModels(t *testing.T) {
+	svc, _ := priceListService(t)
+	ctx := context.Background()
+	if _, err := svc.PriceListModels(ctx, ownerToken()); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("non-system = %v, want ErrPrincipalForbidden", err)
+	}
+
+	listID, zeroID := "", ""
+	for id, p := range pricing.Embedded().Entries().List {
+		switch {
+		case p.Priced() && !strings.Contains(id, "/"):
+			listID = id
+		case !p.Priced():
+			zeroID = id
+		}
+	}
+	if listID == "" {
+		t.Fatal("no priced embedded list id")
+	}
+	raw := `{"gpt-x":{"input":3,"output":4},"` + listID + `":{"input":1,"output":2,"cache_read":0.5}}`
+	if _, err := svc.UpdateSystemSettings(ctx, systemToken(), UpdateSystemSettingsRequest{VendorModelPriceOverrides: &raw}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.PriceListModels(ctx, systemToken())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sort.SliceIsSorted(got, func(i, j int) bool { return got[i].ID < got[j].ID }) {
+		t.Fatal("result not sorted")
+	}
+	by := map[string]PriceListModelDTO{}
+	for _, m := range got {
+		by[m.ID] = m
+	}
+	x := by["gpt-x"]
+	if x.List != nil || x.Override == nil || x.Override.InputPerMTok != 3 || x.Override.OutputPerMTok != 4 {
+		t.Fatalf("gpt-x = %+v", x)
+	}
+	l := by[listID]
+	if l.List == nil || l.Override == nil || l.Override.InputPerMTok != 1 || l.Override.CacheReadPerMTok != 0.5 {
+		t.Fatalf("%s = %+v", listID, l)
+	}
+	if zeroID == "" {
+		t.Fatal("embedded list has no 0/0 entry to check")
+	}
+	z, ok := by[zeroID]
+	if !ok || z.List == nil || z.List.InputPerMTok != 0 || z.List.OutputPerMTok != 0 || z.Override != nil {
+		t.Fatalf("0/0 entry %s = %+v, %v", zeroID, z, ok)
 	}
 }

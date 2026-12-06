@@ -24,12 +24,12 @@ func litellmProvider(vendor string) string {
 
 // Lookup finds the price of model for a vendor account. Order, first hit
 // wins: the exact name; "<provider>/<name>"; the same two after stripping
-// accountPrefix+"-"; then each of those with a trailing date removed.
-// Overrides are matched by exact model name before the snapshot.
+// accountPrefix+"-"; then each of those with a trailing date removed. At
+// each candidate an override is checked before the snapshot entry, so an
+// override set on a listed id (for example "gemini/gemini-x") also applies to
+// the bare name, while a more specific snapshot entry (a dated one) still
+// beats an override on the undated name.
 func (t *Table) Lookup(vendor, model, accountPrefix string) (Price, bool) {
-	if p, ok := t.overrides[model]; ok {
-		return p, true
-	}
 	provider := litellmProvider(vendor)
 	names := []string{model}
 	if accountPrefix != "" {
@@ -47,6 +47,9 @@ func (t *Table) Lookup(vendor, model, accountPrefix string) (Price, bool) {
 		}
 	}
 	for _, c := range candidates {
+		if p, ok := t.overrides[c]; ok {
+			return p, true
+		}
 		// A snapshot entry priced at zero both ways carries no real price.
 		if p, ok := t.models[c]; ok && p.Priced() {
 			return p, true
@@ -81,4 +84,23 @@ func (t *Table) Models() []ModelEntry {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// Entries are the two halves of a Table: the snapshot's list entries (every
+// one, including those priced at zero both ways) and the admin overrides.
+type Entries struct{ List, Overrides map[string]Price }
+
+// Entries returns copies of the table's list entries and overrides.
+func (t *Table) Entries() Entries {
+	e := Entries{
+		List:      make(map[string]Price, len(t.models)),
+		Overrides: make(map[string]Price, len(t.overrides)),
+	}
+	for id, p := range t.models {
+		e.List[id] = p
+	}
+	for id, p := range t.overrides {
+		e.Overrides[id] = p
+	}
+	return e
 }

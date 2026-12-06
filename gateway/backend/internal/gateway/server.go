@@ -1878,6 +1878,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/system/themes/", s.handleSystemThemeAsset)
 	s.mux.HandleFunc("/api/system/settings", s.handleSystemSettings)
 	s.mux.HandleFunc("/api/system/price-list", s.handlePriceList)
+	s.mux.HandleFunc("/api/system/price-list/models", s.handlePriceListModels)
 	s.mux.HandleFunc("/api/system/price-list/load", s.handlePriceListLoad)
 	s.mux.HandleFunc("/api/system/price-list/upload", s.handlePriceListUpload)
 	s.mux.HandleFunc("/api/system/smtp/test", s.handleSystemSMTPTest)

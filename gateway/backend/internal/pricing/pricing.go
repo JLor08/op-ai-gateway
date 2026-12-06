@@ -259,6 +259,10 @@ func roundPerMillion(perToken float64) float64 {
 	return math.Round(perToken*perMillion*1e9) / 1e9
 }
 
+// PerMillion is a per-token price as USD per 1M tokens, rounded like
+// FormatOverrides.
+func PerMillion(perToken float64) float64 { return roundPerMillion(perToken) }
+
 // FormatOverrides is the inverse of ParseOverrides, with stable key order.
 func FormatOverrides(o map[string]Price) string {
 	if len(o) == 0 {

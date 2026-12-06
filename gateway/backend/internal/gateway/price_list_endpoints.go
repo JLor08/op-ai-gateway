@@ -67,6 +67,24 @@ func (s *Server) handlePriceList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dto)
 }
 
+// handlePriceListModels lists the active price list's models with the admin
+// overrides.
+func (s *Server) handlePriceListModels(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	token, ok := s.requireWebScope(w, r, "system")
+	if !ok {
+		return
+	}
+	models, err := s.settingsPortal().PriceListModels(r.Context(), token)
+	if err != nil {
+		writePriceListError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": models})
+}
+
 // handlePriceListLoad fetches the list from the stored source URL. It is the
 // only place the gateway contacts a price source, and only on an admin's call.
 func (s *Server) handlePriceListLoad(w http.ResponseWriter, r *http.Request) {

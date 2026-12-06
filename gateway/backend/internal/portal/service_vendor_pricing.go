@@ -15,6 +15,7 @@ import (
 	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/store"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -70,6 +71,35 @@ type PriceListStatusDTO struct {
 	LoadedAt   string `json:"loaded_at"`  // RFC 3339; snapshot fetched_at for builtin
 	ModelCount int    `json:"model_count"`
 	SourceURL  string `json:"source_url"` // the stored pricing_source_url (default applied)
+}
+
+// PriceListModelPricesDTO is one set of prices in USD per 1M tokens.
+type PriceListModelPricesDTO struct {
+	InputPerMTok           float64 `json:"input_per_mtok"`
+	OutputPerMTok          float64 `json:"output_per_mtok"`
+	CacheReadPerMTok       float64 `json:"cache_read_per_mtok"`
+	CacheWritePerMTok      float64 `json:"cache_write_per_mtok"`
+	InputAbove200kPerMTok  float64 `json:"input_above_200k_per_mtok,omitempty"`
+	OutputAbove200kPerMTok float64 `json:"output_above_200k_per_mtok,omitempty"`
+}
+
+// PriceListModelDTO is one model of the active price list with its admin
+// override. An override whose id is not in the list carries Override only.
+type PriceListModelDTO struct {
+	ID       string                   `json:"id"`
+	List     *PriceListModelPricesDTO `json:"list,omitempty"`
+	Override *PriceListModelPricesDTO `json:"override,omitempty"` // above-200k fields are always zero
+}
+
+func priceListModelPrices(p pricing.Price) *PriceListModelPricesDTO {
+	return &PriceListModelPricesDTO{
+		InputPerMTok:           pricing.PerMillion(p.InputPerToken),
+		OutputPerMTok:          pricing.PerMillion(p.OutputPerToken),
+		CacheReadPerMTok:       pricing.PerMillion(p.CacheReadPerToken),
+		CacheWritePerMTok:      pricing.PerMillion(p.CacheWritePerToken),
+		InputAbove200kPerMTok:  pricing.PerMillion(p.InputPerTokenAbove200k),
+		OutputAbove200kPerMTok: pricing.PerMillion(p.OutputPerTokenAbove200k),
+	}
 }
 
 // priceTableCache memoises the built table under the inputs that determine
@@ -220,6 +250,36 @@ func (s *Service) PriceListStatus(ctx context.Context, principal auth.Token) (Pr
 		return PriceListStatusDTO{}, ErrPrincipalForbidden
 	}
 	return s.priceListStatus(ctx), nil
+}
+
+// PriceListModels lists every model of the active price list (including those
+// priced at zero) with its admin override, plus the overrides whose id is not
+// in the list, sorted by id. Admin only.
+func (s *Service) PriceListModels(ctx context.Context, principal auth.Token) ([]PriceListModelDTO, error) {
+	if !isSystem(principal) {
+		return nil, ErrPrincipalForbidden
+	}
+	e := s.priceTable(ctx).Entries()
+	byID := make(map[string]*PriceListModelDTO, len(e.List)+len(e.Overrides))
+	for id, p := range e.List {
+		byID[id] = &PriceListModelDTO{ID: id, List: priceListModelPrices(p)}
+	}
+	for id, p := range e.Overrides {
+		m, ok := byID[id]
+		if !ok {
+			m = &PriceListModelDTO{ID: id}
+			byID[id] = m
+		}
+		o := priceListModelPrices(p)
+		o.InputAbove200kPerMTok, o.OutputAbove200kPerMTok = 0, 0
+		m.Override = o
+	}
+	out := make([]PriceListModelDTO, 0, len(byID))
+	for _, m := range byID {
+		out = append(out, *m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
 }
 
 // LoadPriceListFromURL fetches the list from the stored pricing_source_url

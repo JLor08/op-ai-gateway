@@ -266,6 +266,7 @@ type API interface {
 	SyncApplicationModelsForApp(context.Context, routing.AIServer, routing.Application) (SyncResultDTO, error)
 	SystemAdminModeRequirePassword(context.Context) bool
 	PriceListStatus(context.Context, auth.Token) (PriceListStatusDTO, error)
+	PriceListModels(context.Context, auth.Token) ([]PriceListModelDTO, error)
 	LoadPriceListFromURL(context.Context, auth.Token) (PriceListStatusDTO, error)
 	UploadPriceList(context.Context, auth.Token, string, io.Reader) (PriceListStatusDTO, error)
 	ResetPriceList(context.Context, auth.Token) (PriceListStatusDTO, error)

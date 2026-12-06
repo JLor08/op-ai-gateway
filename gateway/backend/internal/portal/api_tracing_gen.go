@@ -1690,6 +1690,18 @@ func (_d *APIWithTracing) PrepareChatRun(ctx context.Context, t1 auth.Token, s1 
 	return _d.API.PrepareChatRun(ctx, t1, s1, p1)
 }
 
+func (_d *APIWithTracing) PriceListModels(ctx context.Context, t1 auth.Token) (pa1 []PriceListModelDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PriceListModels")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PriceListModels(ctx, t1)
+}
+
 func (_d *APIWithTracing) PriceListStatus(ctx context.Context, t1 auth.Token) (p1 PriceListStatusDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PriceListStatus")
 	defer span.End()
