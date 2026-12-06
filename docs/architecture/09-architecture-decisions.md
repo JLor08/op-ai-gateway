@@ -14755,6 +14755,8 @@ prices, and LiteLLM maintains a machine-readable table of them.
 - **`cost_eur` stays energy**, and budgets and limits stay energy-only. The portal shows
   one combined column; the data model keeps the two figures apart.
 
+**Amended by [ADR-129](#adr-129--price-overrides-match-along-the-lookup-chain-and-are-edited-in-the-price-browser) (override matching).** An override is no longer matched by exact name only: it is checked before the list entry at every candidate of the lookup chain (exact, `<provider>/`, prefix-stripped, date-stripped), and is edited in the System settings price browser.
+
 **Amended by [ADR-127](#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback) (vendor cost limits).** `cost_eur` and `CostBudget` stay energy-only, but vendor cost now has limits of its own: an admin vendor budget per user or service, and an owner's per-user and total caps per account. They read the same read-time vendor cost as the cost column and are enforced after resolve, apart from `PrincipalLimiter`.
 
 **Rejected:**
@@ -15074,3 +15076,59 @@ reports reads but never writes. Only the Anthropic sources report both.
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
 [Data Model §4](reference/data-model.md#4-migration-history-124-migrations).
+
+## ADR-129 — Price overrides match along the lookup chain and are edited in the price browser
+
+**Context:** [ADR-125](#adr-125--vendor-cost-is-priced-at-read-time-from-an-embedded-litellm-snapshot-plus-admin-overrides-and-stays-out-of-energy-cost-and-budgets)
+let an admin override a model's price, matched by exact model name only. That was hard to use:
+the admin could not see which ids the list holds, an override on a listed id such as
+`gemini/<name>` was never hit by a request for the bare name, a dated request missed an
+undated override, and the override editor was a free-text table in System settings with no
+view of the list prices.
+
+**Decision:**
+
+- **An override is matched along the same candidate chain as a list entry.** `Lookup` builds
+  its candidates as before (exact name, `<provider>/name`, the account-prefix-stripped
+  variants, then the date-stripped variants) and at each candidate checks the override first
+  and the list entry second. The first hit wins. An exact-name override still wins over
+  everything and a dated list entry still beats an override on the undated name; an override
+  on a listed id applies wherever that entry would, and a 0/0 override also catches undated
+  fallbacks. An override has no long-context tier and replaces the whole price, the list's
+  above-200k prices included.
+- **One editor: the price browser.** A modal in System settings, fed by the new
+  `GET /api/system/price-list/models` (`system` scope), shows every list model with its list
+  prices, its override and the overrides outside the list. It saves through the unchanged
+  `PUT /api/system/settings` field `vendor_model_price_overrides` and writes only the existing
+  overrides plus the rows the admin applied or added. The former "Model prices" panel is
+  removed.
+- **The route is strict.** If the settings read or the override parse fails it answers
+  `500 price_list.failed`, because the modal writes the whole set back and an empty list
+  would let a save drop the overrides. Pricing reads stay fail-soft.
+- **Duplicate ids are shown, not merged.** Four Gemini models are listed bare and as
+  `gemini/<name>`; the bare entry wins for a bare request, and the modal says so on the
+  prefixed row.
+
+**Rejected:**
+
+- **Keeping exact-name matching and only adding the browser.** The admin would see a row
+  whose override silently never applies to the requests that matter.
+- **Giving an override a long-context tier.** It would double the editor's fields for a case
+  an admin can cover by pricing the model explicitly; the override replaces the whole price.
+- **Fail-soft on the browser route.** An empty override list on a read failure turns a
+  transient error into data loss on the next save.
+
+**Consequence:**
+
+- A request can now hit an override it did not hit before (a dated request on an undated
+  override's name, a prefixed or `<provider>/` id). An existing override can change a cost
+  that was priced from the list; an admin who relied on exact-only matching reviews them in
+  the browser.
+- Saving does not change, and the price table stays read-time
+  ([ADR-125](#adr-125--vendor-cost-is-priced-at-read-time-from-an-embedded-litellm-snapshot-plus-admin-overrides-and-stays-out-of-energy-cost-and-budgets)).
+
+**Amends [ADR-125](#adr-125--vendor-cost-is-priced-at-read-time-from-an-embedded-litellm-snapshot-plus-admin-overrides-and-stays-out-of-energy-cost-and-budgets)** (override matching).
+
+→ [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
+[HTTP API Surface](reference/api-surface.md).
+
