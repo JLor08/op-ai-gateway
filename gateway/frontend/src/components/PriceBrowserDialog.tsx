@@ -216,7 +216,8 @@ function PriceCells({ t, row }: Readonly<{ t: Translation; row: BrowserRow }>) {
 function Above200kCell({ t, row }: Readonly<{ t: Translation; row: BrowserRow }>) {
   const input = row.list?.input_above_200k_per_mtok;
   const output = row.list?.output_above_200k_per_mtok;
-  const listTier = input || output ? `${String(input ?? 0)} / ${String(output ?? 0)}` : '';
+  const hasTier = (input ?? 0) > 0 || (output ?? 0) > 0;
+  const listTier = hasTier ? `${String(input ?? 0)} / ${String(output ?? 0)}` : '';
   if (row.override) {
     // An override replaces the whole price: long requests bill at its input
     // and output, so the list's tier is shown only as the list figure.
@@ -291,7 +292,8 @@ export function PriceBrowserDialog({
   const [error, setError] = useState('');
   // The stored overrides cannot be parsed: the only way on is clearing them.
   const [unreadable, setUnreadable] = useState(false);
-  const [saved, setSaved] = useState(false);
+  // The success note beside the table (saved or cleared); empty for none.
+  const [note, setNote] = useState('');
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   // Where keyboard focus goes once the row editor closes: the edit button of
@@ -316,7 +318,7 @@ export function PriceBrowserDialog({
     setPage(0);
     setError('');
     setUnreadable(false);
-    setSaved(false);
+    setNote('');
     api
       .getPriceListModels()
       .then((m) => {
@@ -336,7 +338,10 @@ export function PriceBrowserDialog({
     if (draft !== null || focusAfterEdit.current === null) return;
     const { rowId } = focusAfterEdit.current;
     focusAfterEdit.current = null;
-    const target = rowId === null ? addButton.current : editButtons.current.get(rowId);
+    // A row that is not shown (another page, filtered out) has no button:
+    // Add model stays visible and enabled once the editor is closed.
+    const target =
+      (rowId === null ? undefined : editButtons.current.get(rowId)) ?? addButton.current;
     target?.focus();
   }, [draft]);
 
@@ -373,24 +378,28 @@ export function PriceBrowserDialog({
   // What Save would do, for the summary beside it: staged rows can sit on
   // another page or behind the filter.
   const summary = useMemo(() => {
-    const known = new Set((models ?? []).map((m) => m.id));
+    const stored = new Set((models ?? []).filter((m) => m.override).map((m) => m.id));
     let changed = 0;
     let removed = 0;
     let added = 0;
     for (const [id, prices] of staged) {
       if (prices === null) removed++;
-      else if (known.has(id)) changed++;
+      else if (stored.has(id)) changed++;
       else added++;
     }
     return { changed, removed, added };
   }, [models, staged]);
 
+  function hasStoredOverride(id: string): boolean {
+    return (models ?? []).some((m) => m.id === id && m.override !== undefined);
+  }
+
   function stage(id: string, prices: PriceListModelPrices | null) {
-    setSaved(false);
+    setNote('');
     setStaged((prev) => {
       const next = new Map(prev);
-      // Removing an override that was only staged leaves nothing to save.
-      if (prices === null && !(models ?? []).some((m) => m.id === id)) next.delete(id);
+      // Removing an override that is not stored leaves nothing to save.
+      if (prices === null && !hasStoredOverride(id)) next.delete(id);
       else next.set(id, prices);
       return next;
     });
@@ -454,7 +463,7 @@ export function PriceBrowserDialog({
     // Written: the page learns of it even when the reload below fails.
     setStaged(new Map());
     setDraft(null);
-    setSaved(true);
+    setNote(t.settingsPriceBrowserSaved);
     onSaved();
     await reload();
     setBusy(false);
@@ -473,6 +482,7 @@ export function PriceBrowserDialog({
       setBusy(false);
       return;
     }
+    setNote(t.settingsPriceBrowserCleared);
     onSaved();
     await reload();
     setBusy(false);
@@ -612,9 +622,9 @@ export function PriceBrowserDialog({
                 ) : null}
               </Stack>
             ) : null}
-            {saved ? (
+            {note ? (
               <FormHelperText role="status" sx={{ ml: 0 }}>
-                {t.settingsPriceBrowserSaved}
+                {note}
               </FormHelperText>
             ) : null}
             {models === null && !error ? (

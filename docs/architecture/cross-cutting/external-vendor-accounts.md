@@ -2121,7 +2121,7 @@ opening a row does not create an override. Because the modal writes back the who
 read is strict: if the settings read or the read or parse of the active list fails, the route
 answers `500 price_list.failed` instead of an empty override list or the built-in list, so a
 save can never drop overrides that merely failed to load. Stored overrides that no longer
-parse are `500 price_list.overrides_unreadable`; the modal shows a localised message with an
+parse are `409 price_list.overrides_unreadable`; the modal shows a localised message with an
 action to clear the stored overrides (confirmed, then an empty
 `vendor_model_price_overrides`). Pricing reads stay fail-soft (below). Four Gemini models appear
 twice in the list, bare and as `gemini/<name>`; for a bare request the bare entry is reached

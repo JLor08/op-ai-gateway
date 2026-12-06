@@ -5148,12 +5148,17 @@ paths:
   /api/system/price-list/models:
     get:
       tags: [system]
-      summary: Price list models with the admin overrides (admin; 500 price_list.failed if the settings or the active list cannot be read, 500 price_list.overrides_unreadable if the stored overrides do not parse)
+      summary: Price list models with the admin overrides (admin; 500 price_list.failed if the settings or the active list cannot be read, 409 price_list.overrides_unreadable if the stored overrides do not parse)
       security: [{ sessionCookie: [] }, { bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: The Error envelope with code price_list.overrides_unreadable (the stored overrides no longer parse; clear them with PUT /api/system/settings and an empty vendor_model_price_overrides).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /api/system/price-list/load:
     post:
       tags: [system]

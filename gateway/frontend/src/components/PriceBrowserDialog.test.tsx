@@ -486,6 +486,7 @@ describe('PriceBrowserDialog guards and feedback', () => {
     // Discarding the input hands the controls back.
     fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserEditCancel }));
     expect(screen.getByLabelText(t.settingsPriceBrowserSearch)).toBeEnabled();
+    expect(screen.getByLabelText(t.settingsPriceBrowserOverridesOnly)).toBeEnabled();
     expect(screen.getByRole('button', { name: /next page/i })).toBeEnabled();
   });
 
@@ -550,6 +551,8 @@ describe('PriceBrowserDialog guards and feedback', () => {
     const confirm = (await screen.findByText(t.settingsPriceBrowserClearOverridesTitle)).closest(
       '[role="dialog"]',
     ) as HTMLElement;
+    expect(within(confirm).getByText(/cannot be undone/)).toBeInTheDocument();
+    expect(within(confirm).getByText(/system settings/)).toBeInTheDocument();
     fireEvent.click(within(confirm).getByRole('button', { name: t.cancel }));
     await waitFor(() =>
       expect(screen.queryByText(t.settingsPriceBrowserClearOverridesTitle)).toBeNull(),
@@ -570,6 +573,7 @@ describe('PriceBrowserDialog guards and feedback', () => {
     expect(screen.queryByText(/price_list\.overrides_unreadable/)).toBeNull();
     expect(onSaved).toHaveBeenCalledTimes(1);
     expect(getPriceListModels).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(t.settingsPriceBrowserCleared)).toBeInTheDocument();
   });
 
   it('does not offer clearing for other load failures', async () => {
@@ -634,10 +638,15 @@ describe('PriceBrowserDialog guards and feedback', () => {
     expect(screen.queryByText(/changed|removed|added/)).toBeNull();
 
     fireEvent.click(
-      screen.getByRole('button', { name: `${t.settingsPriceBrowserRemoveOverride} over-d` }),
+      screen.getByRole('button', { name: `${t.settingsPriceBrowserRemoveOverride} custom-e` }),
     );
     expect(screen.getByText('1 removed')).toBeInTheDocument();
 
+    // over-d has a stored override: a new price is a change.
+    fireEvent.click(screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} over-d` }));
+    type(fieldFor(t.settingsModelPricesInput, 'over-d'), '9');
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
+    // gpt-b is only listed: a price on it is a new override, so "added".
     fireEvent.click(screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} gpt-b` }));
     type(fieldFor(t.settingsModelPricesInput, 'gpt-b'), '2');
     fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
@@ -646,17 +655,55 @@ describe('PriceBrowserDialog guards and feedback', () => {
     type(t.settingsModelPricesInput, '1');
     type(t.settingsModelPricesOutput, '4');
     fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
-    expect(screen.getByText('1 changed, 1 removed, 1 added')).toBeInTheDocument();
+    expect(screen.getByText('1 changed, 1 removed, 2 added')).toBeInTheDocument();
 
     // Removing a model that was only staged leaves nothing to save for it.
     fireEvent.click(
       screen.getByRole('button', { name: `${t.settingsPriceBrowserRemoveOverride} brand-new` }),
     );
-    expect(screen.getByText('1 changed, 1 removed')).toBeInTheDocument();
+    expect(screen.getByText('1 changed, 1 removed, 1 added')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: t.save }));
     await screen.findByText(t.settingsPriceBrowserSaved);
     expect(screen.queryByText(/changed|removed|added/)).toBeNull();
+  });
+
+  it('treats staging and removing an override that is not stored as a no-op', async () => {
+    const { onClose } = setup();
+    await screen.findByText('claude-a');
+    fireEvent.click(screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} gpt-b` }));
+    type(fieldFor(t.settingsModelPricesInput, 'gpt-b'), '2');
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
+    expect(screen.getByText('1 added')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: `${t.settingsPriceBrowserRemoveOverride} gpt-b` }),
+    );
+    expect(screen.queryByText(/changed|removed|added/)).toBeNull();
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+    // Nothing is staged, so closing asks nothing.
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserClose }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(t.settingsPriceBrowserDiscardTitle)).toBeNull();
+  });
+
+  it('moves focus to Add model after Apply on a row that is not shown', async () => {
+    const many: PriceListModel[] = Array.from({ length: 120 }, (_, i) => ({
+      id: `m-${String(i).padStart(3, '0')}`,
+      list: PRICED,
+    }));
+    setup(many);
+    await screen.findByText('m-000');
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserAddModel }));
+    type(t.settingsModelPricesModel, 'zzz-last');
+    type(t.settingsModelPricesInput, '1');
+    type(t.settingsModelPricesOutput, '2');
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
+    // zzz-last sorts onto the last page, so it has no Edit button here.
+    expect(screen.queryByText('zzz-last')).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: t.settingsPriceBrowserAddModel })).toHaveFocus(),
+    );
   });
 
   it('asks before closing with staged changes on Escape', async () => {
@@ -705,6 +752,14 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       );
       expect(lt.settingsPriceBrowserStagedSummary(2, 1, 1)).toBe(
         locale === 'de' ? '2 geändert, 1 entfernt, 1 hinzugefügt' : '2 changed, 1 removed, 1 added',
+      );
+      expect(lt.settingsPriceBrowserCleared).toBe(
+        locale === 'de' ? 'Gespeicherte Overrides gelöscht' : 'Stored overrides cleared',
+      );
+      expect(lt.settingsPriceBrowserClearOverridesBody).toMatch(
+        locale === 'de'
+          ? /nicht rückgängig.*Systemeinstellungen/
+          : /cannot be undone.*system settings/,
       );
       expect(lt.settingsPriceBrowserClearOverrides).toBe(
         locale === 'de' ? 'Gespeicherte Overrides löschen' : 'Clear stored overrides',

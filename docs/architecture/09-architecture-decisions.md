@@ -15106,7 +15106,7 @@ view of the list prices.
   parse of the stored overrides fails, it answers an error instead of a fallback, because the
   modal writes the whole set back (an empty override list would let a save drop the overrides)
   and prefills list prices (the built-in list would be the wrong source). Stored overrides that
-  no longer parse are `500 price_list.overrides_unreadable`; the modal then offers to clear them
+  no longer parse are `409 price_list.overrides_unreadable`; the modal then offers to clear them
   with an empty `vendor_model_price_overrides`, since nothing else could repair the value. Any
   other failure is `500 price_list.failed`. Pricing reads stay fail-soft.
 - **Duplicate ids are shown, not merged.** Four Gemini models are listed bare and as

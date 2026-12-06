@@ -269,6 +269,15 @@ func (s *Service) PriceListModels(ctx context.Context, principal auth.Token) ([]
 	if !isSystem(principal) {
 		return nil, ErrPrincipalForbidden
 	}
+	out, err := s.priceListModels(ctx)
+	if err != nil {
+		// The response carries only a code; the cause is logged here, once.
+		slog.Warn("price list models unavailable", "err", err)
+	}
+	return out, err
+}
+
+func (s *Service) priceListModels(ctx context.Context) ([]PriceListModelDTO, error) {
 	var rawOverrides string
 	if s.settings != nil {
 		values, err := s.settings.SystemSettings(ctx)

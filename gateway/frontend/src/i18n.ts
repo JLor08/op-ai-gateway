@@ -3293,7 +3293,8 @@ const de = {
   settingsPriceBrowserClearOverrides: 'Gespeicherte Overrides löschen',
   settingsPriceBrowserClearOverridesTitle: 'Gespeicherte Overrides löschen?',
   settingsPriceBrowserClearOverridesBody:
-    'Alle gespeicherten Modellpreis-Overrides werden entfernt. Die Preisliste bleibt unverändert.',
+    'Alle gespeicherten Modellpreis-Overrides werden entfernt. Das lässt sich nicht rückgängig machen; den gespeicherten Wert können Sie vorher aus den Systemeinstellungen kopieren. Die Preisliste bleibt unverändert.',
+  settingsPriceBrowserCleared: 'Gespeicherte Overrides gelöscht',
   settingsPriceBrowserEdit: 'Bearbeiten',
   settingsPriceBrowserApply: 'Übernehmen',
   settingsPriceBrowserEditCancel: 'Eingabe verwerfen',
@@ -7710,7 +7711,8 @@ const en: PortalMessages = {
   settingsPriceBrowserClearOverrides: 'Clear stored overrides',
   settingsPriceBrowserClearOverridesTitle: 'Clear stored overrides?',
   settingsPriceBrowserClearOverridesBody:
-    'All stored model price overrides are removed. The price list stays unchanged.',
+    'All stored model price overrides are removed. This cannot be undone; you can copy the stored value from the system settings first. The price list stays unchanged.',
+  settingsPriceBrowserCleared: 'Stored overrides cleared',
   settingsPriceBrowserEdit: 'Edit',
   settingsPriceBrowserApply: 'Apply',
   settingsPriceBrowserEditCancel: 'Discard input',

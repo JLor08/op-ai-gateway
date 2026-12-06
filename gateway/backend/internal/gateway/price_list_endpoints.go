@@ -36,7 +36,7 @@ func writePriceListError(w http.ResponseWriter, err error) {
 	case errors.Is(err, portal.ErrPriceListFetchFailed):
 		writeJSON(w, http.StatusBadGateway, apierror.Response("price_list.fetch_failed", err.Error(), ""))
 	case errors.Is(err, portal.ErrPriceListOverridesUnreadable):
-		writeJSON(w, http.StatusInternalServerError, apierror.Response("price_list.overrides_unreadable", "the stored model price overrides cannot be read", ""))
+		writeJSON(w, http.StatusConflict, apierror.Response("price_list.overrides_unreadable", "the stored model price overrides cannot be read", ""))
 	case errors.Is(err, portal.ErrPriceListUnavailable):
 		writeJSON(w, http.StatusServiceUnavailable, apierror.Response("price_list.unavailable", "this deployment cannot store a price list", ""))
 	default:

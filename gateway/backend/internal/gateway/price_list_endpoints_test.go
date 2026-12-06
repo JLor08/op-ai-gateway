@@ -164,11 +164,12 @@ func TestPriceListEndpoints(t *testing.T) {
 }
 
 // Stored overrides that no longer parse get their own code, so the portal can
-// offer to clear them; the status is a server error, not a client one.
+// offer to clear them; the status is 409 (a known, deterministic state, as for
+// vendor_account.credential_unreadable), not a 400 or 500.
 func TestWritePriceListErrorOverridesUnreadable(t *testing.T) {
 	rec := httptest.NewRecorder()
 	writePriceListError(rec, fmt.Errorf("%w: bad", portal.ErrPriceListOverridesUnreadable))
-	if rec.Code != http.StatusInternalServerError || decodeErrorCode(t, rec.Body.Bytes()) != "price_list.overrides_unreadable" {
+	if rec.Code != http.StatusConflict || decodeErrorCode(t, rec.Body.Bytes()) != "price_list.overrides_unreadable" {
 		t.Fatalf("unreadable overrides = %d %s", rec.Code, rec.Body.String())
 	}
 }
