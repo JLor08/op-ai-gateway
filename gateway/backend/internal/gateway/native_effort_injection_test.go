@@ -39,164 +39,202 @@ func decodeJSONObject(t *testing.T, raw []byte) map[string]any {
 	return obj
 }
 
-// TestInjectChatTemplateReasoningEffort walks the helper over every branch of
-// the merge contract (spec 4.4/4.5 of #230). Three invariants are asserted for
-// EVERY row rather than per-row, because each is the kind of thing a single
-// forgotten row would let regress:
+// TestRewriteNativeReasoningEffort walks the helper over every branch of the
+// rewrite contract against Qwen 4's levels (off, low, high, xhigh). Three
+// invariants are asserted for EVERY row rather than per-row, because each is
+// the kind of thing a single forgotten row would let regress:
 //
 //   - the INPUT slice is never written to. proxyNative reads rel.raw again after
 //     dispatch to build the payload capture, so an in-place edit would put a key
 //     the client never sent into the capture;
 //   - a changed body is a FRESH slice: scribbling over it afterwards must leave
-//     the input untouched (a returned slice that aliased the input would pass the
-//     first check and still corrupt the capture on the next write);
+//     the input untouched;
 //   - an unchanged body is the ORIGINAL bytes, byte for byte.
-func TestInjectChatTemplateReasoningEffort(t *testing.T) {
+func TestRewriteNativeReasoningEffort(t *testing.T) {
 	const bigInt = "9007199254740993" // 2^53+1: a float64 round-trip would make it ...992
+	none := routing.ReasoningSetting{Source: routing.CapabilitySourceManual}
 
 	cases := []struct {
-		name string
-		in   string
-		// want is the exact value-equal body expected when the helper injects;
-		// empty means the body must come back unchanged.
-		want         string
-		wantInjected bool
-		wantErr      error
+		name       string
+		in         string
+		setting    routing.ReasoningSetting
+		hasSetting bool
+		// want is the exact value-equal body expected when the helper changes
+		// it; empty means the body must come back unchanged.
+		want          string
+		wantRequested string
+		wantApplied   string
+		wantErr       error
 	}{
-		// --- no effort supplied: forward unchanged, never an error ---
-		{name: "no output_config", in: `{"model":"m","messages":[]}`},
-		{name: "output_config null", in: `{"model":"m","output_config":null}`},
-		{name: "output_config without effort", in: `{"model":"m","output_config":{"format":{"type":"json_schema"}}}`},
-		{name: "effort null", in: `{"model":"m","output_config":{"effort":null}}`},
-		{name: "effort empty", in: `{"model":"m","output_config":{"effort":""}}`},
-		{name: "effort whitespace only", in: `{"model":"m","output_config":{"effort":"  \t"}}`},
+		// --- nothing requested: forward unchanged, never an error ---
+		{name: "no effort field", in: `{"model":"m","messages":[]}`, setting: qwen4Levels, hasSetting: true},
+		{name: "output_config null", in: `{"model":"m","output_config":null}`, setting: qwen4Levels, hasSetting: true},
+		{name: "output_config without effort", in: `{"model":"m","output_config":{"format":{"type":"json_schema"}}}`, setting: qwen4Levels, hasSetting: true},
+		{name: "output_config is not an object", in: `{"model":"m","output_config":"high"}`, setting: qwen4Levels, hasSetting: true},
+		{name: "reasoning without effort", in: `{"model":"m","reasoning":{"summary":"auto"}}`, setting: qwen4Levels, hasSetting: true},
+		{name: "thinking adaptive is no request", in: `{"model":"m","thinking":{"type":"adaptive"}}`, setting: qwen4Levels, hasSetting: true},
+		{name: "no effort and a non-object chat_template_kwargs is left alone", in: `{"model":"m","chat_template_kwargs":"x"}`, setting: qwen4Levels, hasSetting: true},
+
+		// --- an effort field with no value is still removed ---
+		{name: "effort null is removed", in: `{"model":"m","output_config":{"effort":null}}`, setting: qwen4Levels, hasSetting: true, want: `{"model":"m"}`},
+		{name: "effort blank is removed", in: `{"model":"m","output_config":{"effort":"  \t","format":{"type":"json_schema"}}}`, setting: qwen4Levels, hasSetting: true, want: `{"model":"m","output_config":{"format":{"type":"json_schema"}}}`},
+		{name: "non-string reasoning_effort alone is removed, nothing applied", in: `{"model":"m","reasoning_effort":5}`, setting: qwen4Levels, hasSetting: true, want: `{"model":"m"}`},
+
+		// --- mapping onto the levels (Review Focus 1) ---
 		{
-			// output_config is a Claude-Code field with no footprint here; a value
-			// that is not an object simply carries no effort. It must not turn into
-			// a rejection the client never earned.
-			name: "output_config is not an object",
-			in:   `{"model":"m","output_config":"high"}`,
+			name:    "Responses medium maps to high, reasoning keeps its other keys",
+			in:      `{"model":"m","input":"hi","reasoning":{"effort":"medium","summary":"auto"}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"model":"m","input":"hi","reasoning":{"summary":"auto"},"chat_template_kwargs":{"reasoning_effort":"high"}}`,
+			wantRequested: "medium", wantApplied: "high",
 		},
 		{
-			// With nothing to inject there is nothing to conflict with, so a
-			// malformed chat_template_kwargs is the client's own business.
-			name: "no effort and a non-object chat_template_kwargs is left alone",
-			in:   `{"model":"m","chat_template_kwargs":"x"}`,
+			name:    "Anthropic max maps to xhigh and the emptied output_config is dropped",
+			in:      `{"model":"m","output_config":{"effort":"max"},"thinking":{"type":"adaptive"}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"model":"m","thinking":{"type":"adaptive"},"chat_template_kwargs":{"reasoning_effort":"xhigh"}}`,
+			wantRequested: "max", wantApplied: "xhigh",
+		},
+		{
+			name:    "top-level reasoning_effort is moved into the kwargs",
+			in:      `{"model":"m","reasoning_effort":"low"}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"model":"m","chat_template_kwargs":{"reasoning_effort":"low"}}`,
+			wantRequested: "low", wantApplied: "low",
+		},
+		{
+			name:    "a client kwargs effort is mapped too, other kwargs kept",
+			in:      `{"model":"m","chat_template_kwargs":{"reasoning_effort":"minimal","nested":{"a":[1,2]}}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"model":"m","chat_template_kwargs":{"reasoning_effort":"low","nested":{"a":[1,2]}}}`,
+			wantRequested: "minimal", wantApplied: "low",
+		},
+		{
+			name:    "the requested spelling is trimmed, the applied one canonical",
+			in:      `{"output_config":{"effort":"  HIGH\n"}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"chat_template_kwargs":{"reasoning_effort":"high"}}`,
+			wantRequested: "HIGH", wantApplied: "high",
+		},
+		{
+			name:    "an exact match the client already sent in the kwargs is kept as the one field",
+			in:      `{"output_config":{"effort":"high"},"chat_template_kwargs":{"reasoning_effort":"high"}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"chat_template_kwargs":{"reasoning_effort":"high"}}`,
+			wantRequested: "high", wantApplied: "high",
+		},
+		{
+			name:    "agreeing fields after normalisation are consistent and mapped once",
+			in:      `{"reasoning":{"effort":"medium"},"reasoning_effort":" Medium "}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"chat_template_kwargs":{"reasoning_effort":"high"}}`,
+			wantRequested: "medium", wantApplied: "high",
+		},
+		{
+			name:    "kwargs null is treated as absent",
+			in:      `{"output_config":{"effort":"low"},"chat_template_kwargs":null}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"chat_template_kwargs":{"reasoning_effort":"low"}}`,
+			wantRequested: "low", wantApplied: "low",
+		},
+		{
+			name:    "numbers elsewhere in the body stay lossless",
+			in:      `{"max_tokens":` + bigInt + `,"temperature":0.30000000000000004,"x":{"y":[1.50,1e3]},"output_config":{"effort":"low"}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"max_tokens":` + bigInt + `,"temperature":0.30000000000000004,"x":{"y":[1.50,1e3]},"chat_template_kwargs":{"reasoning_effort":"low"}}`,
+			wantRequested: "low", wantApplied: "low",
 		},
 
-		// --- injection ---
+		// --- off ---
 		{
-			name:         "effort low with no existing kwargs",
-			in:           `{"model":"m","output_config":{"effort":"low"},"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"Read"}]}`,
-			want:         `{"model":"m","output_config":{"effort":"low"},"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"Read"}],"chat_template_kwargs":{"reasoning_effort":"low"}}`,
-			wantInjected: true,
+			name:    "off writes enable_thinking=false only",
+			in:      `{"reasoning":{"effort":"none"},"chat_template_kwargs":{"foo":1}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"chat_template_kwargs":{"foo":1,"enable_thinking":false}}`,
+			wantRequested: "none", wantApplied: "off",
 		},
 		{
-			name:         "surrounding whitespace is trimmed",
-			in:           `{"output_config":{"effort":"  high\n"}}`,
-			want:         `{"output_config":{"effort":"  high\n"},"chat_template_kwargs":{"reasoning_effort":"high"}}`,
-			wantInjected: true,
+			name:    "thinking disabled reads as off and thinking itself is kept",
+			in:      `{"thinking":{"type":"disabled"}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"thinking":{"type":"disabled"},"chat_template_kwargs":{"enable_thinking":false}}`,
+			wantRequested: "off", wantApplied: "off",
 		},
 		{
-			// No Qwen enum and no high->xhigh mapping: the name goes through as the
-			// client wrote it, whatever it is.
-			name:         "effort name is forwarded verbatim (xhigh)",
-			in:           `{"output_config":{"effort":"xhigh"}}`,
-			want:         `{"output_config":{"effort":"xhigh"},"chat_template_kwargs":{"reasoning_effort":"xhigh"}}`,
-			wantInjected: true,
+			name:    "output_config.effort wins over thinking disabled",
+			in:      `{"thinking":{"type":"disabled"},"output_config":{"effort":"low"}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"thinking":{"type":"disabled"},"chat_template_kwargs":{"reasoning_effort":"low"}}`,
+			wantRequested: "low", wantApplied: "low",
 		},
 		{
-			name:         "effort name is forwarded verbatim (max)",
-			in:           `{"output_config":{"effort":"max"}}`,
-			want:         `{"output_config":{"effort":"max"},"chat_template_kwargs":{"reasoning_effort":"max"}}`,
-			wantInjected: true,
+			name:    "off without an off level maps to the lowest level",
+			in:      `{"output_config":{"effort":"none"}}`,
+			setting: routing.ReasoningSetting{Levels: []string{"low", "high"}, Default: "high"}, hasSetting: true,
+			want:          `{"chat_template_kwargs":{"reasoning_effort":"low"}}`,
+			wantRequested: "none", wantApplied: "low",
 		},
 		{
-			name:         "unrelated output_config properties are ignored and kept",
-			in:           `{"output_config":{"effort":"medium","format":{"type":"json_schema"}}}`,
-			want:         `{"output_config":{"effort":"medium","format":{"type":"json_schema"}},"chat_template_kwargs":{"reasoning_effort":"medium"}}`,
-			wantInjected: true,
-		},
-		{
-			name:         "existing unrelated kwargs are merged, not replaced",
-			in:           `{"output_config":{"effort":"low"},"chat_template_kwargs":{"enable_thinking":true,"nested":{"a":[1,2]}}}`,
-			want:         `{"output_config":{"effort":"low"},"chat_template_kwargs":{"enable_thinking":true,"nested":{"a":[1,2]},"reasoning_effort":"low"}}`,
-			wantInjected: true,
-		},
-		{
-			name:         "empty existing kwargs object receives the key",
-			in:           `{"output_config":{"effort":"low"},"chat_template_kwargs":{}}`,
-			want:         `{"output_config":{"effort":"low"},"chat_template_kwargs":{"reasoning_effort":"low"}}`,
-			wantInjected: true,
-		},
-		{
-			// UseNumber is what keeps the rest of the body value-lossless: without
-			// it this literal comes back as 9007199254740992.
-			name:         "numbers elsewhere in the body stay lossless",
-			in:           `{"max_tokens":` + bigInt + `,"temperature":0.30000000000000004,"x":{"y":[1.50,1e3]},"output_config":{"effort":"low"}}`,
-			want:         `{"max_tokens":` + bigInt + `,"temperature":0.30000000000000004,"x":{"y":[1.50,1e3]},"output_config":{"effort":"low"},"chat_template_kwargs":{"reasoning_effort":"low"}}`,
-			wantInjected: true,
+			name:    "thinking disabled without a setting changes nothing",
+			in:      `{"thinking":{"type":"disabled"}}`,
+			setting: routing.ReasoningSetting{}, hasSetting: false,
+			wantRequested: "off",
 		},
 
-		// --- same value already there: no-op ---
+		// --- no levels: strip, write nothing (Review Focus 2) ---
 		{
-			name: "identical reasoning_effort already present",
-			in:   `{"output_config":{"effort":"low"},"chat_template_kwargs":{"reasoning_effort":"low","foo":1}}`,
+			name:    "no setting strips the effort",
+			in:      `{"output_config":{"effort":"max"},"reasoning_effort":"max"}`,
+			setting: routing.ReasoningSetting{}, hasSetting: false,
+			want:          `{}`,
+			wantRequested: "max",
 		},
 		{
-			// The comparison is against the TRIMMED effort, so the client's padded
-			// spelling still matches its own already-present kwarg.
-			name: "identical reasoning_effort already present, effort padded",
-			in:   `{"output_config":{"effort":" low "},"chat_template_kwargs":{"reasoning_effort":"low"}}`,
+			name:    "explicit no-reasoning setting strips the effort",
+			in:      `{"reasoning":{"effort":"medium"},"chat_template_kwargs":{"reasoning_effort":"medium"}}`,
+			setting: none, hasSetting: true,
+			want:          `{}`,
+			wantRequested: "medium",
+		},
+		{
+			name:    "an unknown level is stripped, not forwarded",
+			in:      `{"reasoning":{"effort":"turbo"}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{}`,
+			wantRequested: "turbo",
+		},
+
+		// --- the client's own enable_thinking: body unchanged ---
+		{
+			name:    "client enable_thinking leaves the body unchanged",
+			in:      `{"output_config":{"effort":"low"},"chat_template_kwargs":{"enable_thinking":true}}`,
+			setting: qwen4Levels, hasSetting: true,
+			wantRequested: "low",
 		},
 
 		// --- conflicts ---
-		{
-			name:    "different reasoning_effort already present",
-			in:      `{"output_config":{"effort":"low"},"chat_template_kwargs":{"reasoning_effort":"medium"}}`,
-			wantErr: errReasoningEffortConflict,
-		},
-		{
-			// A non-string existing value cannot equal the effort, so it conflicts
-			// rather than being overwritten.
-			name:    "non-string reasoning_effort already present",
-			in:      `{"output_config":{"effort":"low"},"chat_template_kwargs":{"reasoning_effort":3}}`,
-			wantErr: errReasoningEffortConflict,
-		},
-		{
-			name:    "null reasoning_effort already present",
-			in:      `{"output_config":{"effort":"low"},"chat_template_kwargs":{"reasoning_effort":null}}`,
-			wantErr: errReasoningEffortConflict,
-		},
+		{name: "kwargs effort differs from output_config", in: `{"output_config":{"effort":"low"},"chat_template_kwargs":{"reasoning_effort":"medium"}}`, setting: qwen4Levels, hasSetting: true, wantErr: errReasoningEffortConflict},
+		{name: "Responses effort differs from top-level", in: `{"reasoning":{"effort":"low"},"reasoning_effort":"high"}`, setting: qwen4Levels, hasSetting: true, wantErr: errReasoningEffortConflict},
+		{name: "non-string kwargs effort beside a value", in: `{"output_config":{"effort":"low"},"chat_template_kwargs":{"reasoning_effort":3}}`, setting: qwen4Levels, hasSetting: true, wantErr: errReasoningEffortConflict},
+		{name: "a conflict is refused without a setting too", in: `{"output_config":{"effort":"low"},"reasoning_effort":"high"}`, setting: routing.ReasoningSetting{}, hasSetting: false, wantErr: errReasoningEffortConflict},
 
-		// --- non-object chat_template_kwargs ---
-		{name: "kwargs is a string", in: `{"output_config":{"effort":"low"},"chat_template_kwargs":"x"}`, wantErr: errChatTemplateKwargsNotObject},
-		{name: "kwargs is an array", in: `{"output_config":{"effort":"low"},"chat_template_kwargs":[]}`, wantErr: errChatTemplateKwargsNotObject},
-		{name: "kwargs is a number", in: `{"output_config":{"effort":"low"},"chat_template_kwargs":1}`, wantErr: errChatTemplateKwargsNotObject},
-		{
-			// A JSON null carries no value, so it is read as absent and a fresh
-			// kwargs object is injected. output_config.effort:null already means
-			// "absent" in this same helper, and reading the sibling null the
-			// opposite way would be an internal contradiction. No real client
-			// sends chat_template_kwargs at all, so nothing is overwritten.
-			name:         "kwargs is null is treated as absent and injected",
-			in:           `{"output_config":{"effort":"low"},"chat_template_kwargs":null}`,
-			want:         `{"output_config":{"effort":"low"},"chat_template_kwargs":{"reasoning_effort":"low"}}`,
-			wantInjected: true,
-		},
+		// --- non-object chat_template_kwargs beside an effort ---
+		{name: "kwargs is a string", in: `{"output_config":{"effort":"low"},"chat_template_kwargs":"x"}`, setting: qwen4Levels, hasSetting: true, wantErr: errChatTemplateKwargsNotObject},
+		{name: "kwargs is an array", in: `{"reasoning":{"effort":"low"},"chat_template_kwargs":[]}`, setting: qwen4Levels, hasSetting: true, wantErr: errChatTemplateKwargsNotObject},
+		{name: "kwargs is a number", in: `{"thinking":{"type":"disabled"},"chat_template_kwargs":1}`, setting: qwen4Levels, hasSetting: true, wantErr: errChatTemplateKwargsNotObject},
 
-		// --- malformed effort ---
-		{name: "effort is a number", in: `{"output_config":{"effort":3}}`, wantErr: errOutputConfigEffortNotString},
-		{name: "effort is a bool", in: `{"output_config":{"effort":true}}`, wantErr: errOutputConfigEffortNotString},
-		{name: "effort is an object", in: `{"output_config":{"effort":{"level":"low"}}}`, wantErr: errOutputConfigEffortNotString},
-		{name: "effort is an array", in: `{"output_config":{"effort":["low"]}}`, wantErr: errOutputConfigEffortNotString},
+		// --- malformed output_config.effort ---
+		{name: "effort is a number", in: `{"output_config":{"effort":3}}`, setting: qwen4Levels, hasSetting: true, wantErr: errOutputConfigEffortNotString},
+		{name: "effort is a bool", in: `{"output_config":{"effort":true}}`, setting: qwen4Levels, hasSetting: true, wantErr: errOutputConfigEffortNotString},
+		{name: "effort is an object", in: `{"output_config":{"effort":{"level":"low"}}}`, setting: qwen4Levels, hasSetting: true, wantErr: errOutputConfigEffortNotString},
+		{name: "effort is an array", in: `{"output_config":{"effort":["low"]}}`, setting: qwen4Levels, hasSetting: true, wantErr: errOutputConfigEffortNotString},
 
 		// --- not a usable object body: same guards as injectTimingsPerToken ---
-		{name: "nil body", in: ``},
-		{name: "null body", in: `null`},
-		{name: "array body", in: `[{"output_config":{"effort":"low"}}]`},
-		{name: "truncated body", in: `{"output_config":{"effort":"low"`},
-		{name: "not json", in: `hello`},
+		{name: "nil body", in: ``, setting: qwen4Levels, hasSetting: true},
+		{name: "null body", in: `null`, setting: qwen4Levels, hasSetting: true},
+		{name: "array body", in: `[{"output_config":{"effort":"low"}}]`, setting: qwen4Levels, hasSetting: true},
+		{name: "truncated body", in: `{"output_config":{"effort":"low"`, setting: qwen4Levels, hasSetting: true},
+		{name: "not json", in: `hello`, setting: qwen4Levels, hasSetting: true},
 	}
 
 	for _, tc := range cases {
@@ -207,7 +245,7 @@ func TestInjectChatTemplateReasoningEffort(t *testing.T) {
 			}
 			before := bytes.Clone(in)
 
-			out, injected, err := injectChatTemplateReasoningEffort(in)
+			out, requested, applied, err := rewriteNativeReasoningEffort(in, tc.setting, tc.hasSetting)
 
 			if !bytes.Equal(in, before) {
 				t.Fatalf("the input slice was mutated: now %s, was %s", in, before)
@@ -215,8 +253,8 @@ func TestInjectChatTemplateReasoningEffort(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
-			if injected != tc.wantInjected {
-				t.Fatalf("injected = %v, want %v", injected, tc.wantInjected)
+			if requested != tc.wantRequested || applied != tc.wantApplied {
+				t.Fatalf("requested, applied = %q, %q; want %q, %q", requested, applied, tc.wantRequested, tc.wantApplied)
 			}
 
 			if tc.want == "" {
@@ -227,14 +265,11 @@ func TestInjectChatTemplateReasoningEffort(t *testing.T) {
 			}
 
 			if len(out) > 0 && len(in) > 0 && &out[0] == &in[0] {
-				t.Fatal("an injected body must be a FRESH slice, but it shares the input's backing array")
+				t.Fatal("a rewritten body must be a FRESH slice, but it shares the input's backing array")
 			}
 			if got, want := decodeJSONObject(t, out), decodeJSONObject(t, []byte(tc.want)); !reflect.DeepEqual(got, want) {
 				t.Fatalf("body = %s\nwant a value-equal %s", out, tc.want)
 			}
-			// Scribbling over the returned slice must not reach the input: a
-			// returned slice that aliased rel.raw would corrupt the capture the next
-			// time anything wrote to the outgoing bytes.
 			for i := range out {
 				out[i] = 'X'
 			}
@@ -245,15 +280,15 @@ func TestInjectChatTemplateReasoningEffort(t *testing.T) {
 	}
 }
 
-// TestInjectChatTemplateReasoningEffortKeepsLiteralNumbers pins the claim in
-// the table above at the byte level: the big integer and the trailing zero of a
+// TestRewriteNativeReasoningEffortKeepsLiteralNumbers pins the claim in the
+// table above at the byte level: the big integer and the trailing zero of a
 // float survive as the client's own text, which a decode into float64 cannot do.
-func TestInjectChatTemplateReasoningEffortKeepsLiteralNumbers(t *testing.T) {
+func TestRewriteNativeReasoningEffortKeepsLiteralNumbers(t *testing.T) {
 	in := []byte(`{"a":9007199254740993,"b":1.50,"output_config":{"effort":"low"}}`)
 
-	out, injected, err := injectChatTemplateReasoningEffort(in)
-	if err != nil || !injected {
-		t.Fatalf("injected = %v, err = %v, want an injection", injected, err)
+	out, _, applied, err := rewriteNativeReasoningEffort(in, qwen4Levels, true)
+	if err != nil || applied != "low" {
+		t.Fatalf("applied = %q, err = %v, want low", applied, err)
 	}
 	for _, literal := range []string{`"a":9007199254740993`, `"b":1.50`} {
 		if !bytes.Contains(out, []byte(literal)) {
@@ -275,7 +310,8 @@ type effortSeed struct {
 	// spec, when non-nil, is upserted against the mapping. For a server_agent
 	// application it supplies the effective runtime kind.
 	spec *routing.RuntimeSpec
-	// flag is the token's claude_effort_compatibility switch.
+	// flag is the token's claude_effort_compatibility switch, which nothing
+	// reads any more; it stays so tests can prove that.
 	flag bool
 	// translate puts the Messages endpoint on TRANSLATE (to /v1/chat/completions)
 	// instead of passthrough, for the tests of the translate-path effort handling.
@@ -394,159 +430,6 @@ func relayMessages(t *testing.T, srv *Server, prov *recordingProxyProvider, body
 	return prov.gotBody
 }
 
-// TestNativeMessagesInjectsChatTemplateReasoningEffort is the primary case of
-// #230: an opted-in token, a chat_template_kwargs-capable passthrough target and
-// an effort in the client's output_config. The upstream receives the SAME
-// Messages body with the effort also delivered as chat_template_kwargs and
-// nothing else changed apart from the mapped model name.
-//
-// The expectation is built from the CLIENT's own body by value, so a dropped
-// field, a lossy number or a rewritten sibling fails it without the test having
-// to list every field. Every kind of capable target is a row: direct llama.cpp,
-// vLLM and llama-swap (matched through Target.Provider) and agent-managed
-// llama.cpp and vLLM (matched through the resolved spec's type).
-func TestNativeMessagesInjectsChatTemplateReasoningEffort(t *testing.T) {
-	seeds := []struct {
-		name string
-		seed effortSeed
-	}{
-		{"direct llama.cpp", effortSeed{appType: routing.ProviderLlamaCPP, flag: true}},
-		{"direct vLLM", effortSeed{appType: routing.ProviderVLLM, flag: true}},
-		{"direct llama-swap", effortSeed{appType: routing.ProviderLlamaSwap, flag: true}},
-		{"agent-managed llama.cpp", effortSeed{appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeLlamaCpp), flag: true}},
-		{"agent-managed vLLM", effortSeed{appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeVLLM), flag: true}},
-	}
-	for _, sc := range seeds {
-		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", sc.name, stream), func(t *testing.T) {
-				prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
-				srv := newEffortCompatTestServer(t, prov, sc.seed)
-				client := claudeCodeBody(stream, `"medium"`, ``)
-
-				got := relayMessages(t, srv, prov, client)
-
-				want := decodeJSONObject(t, []byte(client))
-				want["model"] = "upstream-model"
-				want["chat_template_kwargs"] = map[string]any{"reasoning_effort": "medium"}
-				if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, want) {
-					t.Fatalf("upstream body = %s\nwant the client body with model=upstream-model and chat_template_kwargs.reasoning_effort=medium", got)
-				}
-				if !bytes.Contains(got, []byte(`9007199254740993`)) {
-					t.Fatalf("a number elsewhere in the body lost precision: %s", got)
-				}
-			})
-		}
-	}
-}
-
-// TestNativeMessagesEffortMergeKeepsUnrelatedKwargsAndNoOpsOnAMatch covers the
-// two non-error merge rules end to end: unrelated chat_template_kwargs survive
-// the merge, and a kwarg that already carries the same value leaves the body
-// exactly as it would have been without the feature.
-func TestNativeMessagesEffortMergeKeepsUnrelatedKwargsAndNoOpsOnAMatch(t *testing.T) {
-	t.Run("unrelated kwargs are preserved", func(t *testing.T) {
-		prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
-		srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: true})
-		client := claudeCodeBody(false, `"high"`, `,"chat_template_kwargs":{"enable_thinking":true}`)
-
-		got := relayMessages(t, srv, prov, client)
-
-		want := decodeJSONObject(t, []byte(client))
-		want["model"] = "upstream-model"
-		want["chat_template_kwargs"] = map[string]any{"enable_thinking": true, "reasoning_effort": "high"}
-		if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, want) {
-			t.Fatalf("upstream body = %s\nwant enable_thinking preserved next to reasoning_effort=high", got)
-		}
-	})
-
-	t.Run("a matching reasoning_effort is a no-op", func(t *testing.T) {
-		prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
-		srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: true})
-		client := claudeCodeBody(false, `"high"`, `,"chat_template_kwargs":{"reasoning_effort":"high"}`)
-
-		got := relayMessages(t, srv, prov, client)
-
-		if want := rewriteModelField([]byte(client), "upstream-model"); !bytes.Equal(got, want) {
-			t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
-		}
-	})
-}
-
-// TestNativeMessagesEffortLeavesTheBodyUnchanged is the "true no-op" half: the
-// relayed body is the client's bytes with ONLY the model rewritten, compared
-// byte for byte against rewriteModelField's own output. A row passing means the
-// third edit either did not run or declined to change anything.
-//
-// Every refusal here is on a fixture where the OTHER conditions hold, so the one
-// under test is what refuses: flag off on a capable target; flag on but a target
-// that does not read the kwarg (ollama, an agent-managed ollama);
-// and flag on with a capable target but no usable effort to deliver.
-func TestNativeMessagesEffortLeavesTheBodyUnchanged(t *testing.T) {
-	llama := effortSeed{appType: routing.ProviderLlamaCPP, flag: true}
-	cases := []struct {
-		name string
-		seed effortSeed
-		body string
-	}{
-		{"flag off on a llama.cpp target", effortSeed{appType: routing.ProviderLlamaCPP, flag: false}, claudeCodeBody(true, `"medium"`, ``)},
-		{"flag off on a vLLM target", effortSeed{appType: routing.ProviderVLLM, flag: false}, claudeCodeBody(true, `"medium"`, ``)},
-		{"flag on, ollama target", effortSeed{appType: routing.ProviderOllama, flag: true}, claudeCodeBody(true, `"medium"`, ``)},
-		{"flag on, agent-managed ollama", effortSeed{appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeOllama), flag: true}, claudeCodeBody(true, `"medium"`, ``)},
-		{"flag on, capable target, blank effort", llama, claudeCodeBody(true, `"   "`, ``)},
-		{"flag on, capable target, null effort", llama, claudeCodeBody(true, `null`, ``)},
-		{"flag on, capable target, no output_config", llama, `{"model":"gw-model","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
-			srv := newEffortCompatTestServer(t, prov, tc.seed)
-
-			got := relayMessages(t, srv, prov, tc.body)
-
-			if want := rewriteModelField([]byte(tc.body), "upstream-model"); !bytes.Equal(got, want) {
-				t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
-			}
-			if bytes.Contains(got, []byte("chat_template_kwargs")) {
-				t.Fatalf("the relayed body grew chat_template_kwargs although the gate had to refuse: %s", got)
-			}
-		})
-	}
-}
-
-// TestNativeMessagesEffortIsNeverRejectedWhereItDoesNotApply pins the standing
-// rule that the new validation exists only on an applicable, opted-in route. The
-// three malformed bodies are exactly the ones that are rejected when everything
-// applies (below); here every one of them must instead reach the upstream
-// untouched, with the flag off and with a target that does not read the kwarg.
-func TestNativeMessagesEffortIsNeverRejectedWhereItDoesNotApply(t *testing.T) {
-	bodies := map[string]string{
-		"effort is not a string":       claudeCodeBody(false, `3`, ``),
-		"kwargs is not an object":      claudeCodeBody(false, `"low"`, `,"chat_template_kwargs":"x"`),
-		"conflicting reasoning_effort": claudeCodeBody(false, `"low"`, `,"chat_template_kwargs":{"reasoning_effort":"medium"}`),
-	}
-	seeds := map[string]effortSeed{
-		"flag off":        {appType: routing.ProviderLlamaCPP, flag: false},
-		"non-capable":     {appType: routing.ProviderOllama, flag: true},
-		"flag off, vLLM":  {appType: routing.ProviderVLLM, flag: false},
-		"flag off, agent": {appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeLlamaCpp), flag: false},
-		"agent ollama on": {appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeOllama), flag: true},
-	}
-	for seedName, seed := range seeds {
-		for bodyName, body := range bodies {
-			t.Run(seedName+"/"+bodyName, func(t *testing.T) {
-				prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
-				srv := newEffortCompatTestServer(t, prov, seed)
-
-				got := relayMessages(t, srv, prov, body)
-
-				if want := rewriteModelField([]byte(body), "upstream-model"); !bytes.Equal(got, want) {
-					t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
-				}
-			})
-		}
-	}
-}
-
 // captureEnvelopeFor loads and decodes the payload capture stored for a usage
 // event. No cipher is wired, so persistCapture takes its RAM fallback and the
 // blob is plain gzip.
@@ -571,33 +454,194 @@ func captureEnvelopeFor(t *testing.T, captures *store.MemoryCaptureStore, eventI
 	return env
 }
 
-// TestNativeMessagesEffortRejectsInvalidRequestsBeforeDispatch drives the three
-// invalid-request cases through the real server on an applicable, opted-in
-// route. Each must answer 400 with the stable code and a distinct message, send
-// NOTHING upstream, leave no running-connections row behind (the rejection
-// happens before the active row is added), and be recorded and CAPTURED like the
-// endpoint-disabled rejection -- which is the whole reason this does not go
-// through writeRequestError: an uncaptured 400 would be invisible in
-// Activity/Logs.
-func TestNativeMessagesEffortRejectsInvalidRequestsBeforeDispatch(t *testing.T) {
+// coveredEffortSeeds are the chat-template targets the native rewrite applies
+// to, each with Qwen 4's levels: direct llama.cpp, vLLM and llama-swap (matched
+// through Target.Provider) and agent-managed llama.cpp and vLLM (matched
+// through the resolved spec's type).
+func coveredEffortSeeds(reasoning *routing.ReasoningSetting) []struct {
+	name string
+	seed effortSeed
+} {
+	return []struct {
+		name string
+		seed effortSeed
+	}{
+		{"direct llama.cpp", effortSeed{appType: routing.ProviderLlamaCPP, reasoning: reasoning}},
+		{"direct vLLM", effortSeed{appType: routing.ProviderVLLM, reasoning: reasoning}},
+		{"direct llama-swap", effortSeed{appType: routing.ProviderLlamaSwap, reasoning: reasoning}},
+		{"agent-managed llama.cpp", effortSeed{appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeLlamaCpp), reasoning: reasoning}},
+		{"agent-managed vLLM", effortSeed{appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeVLLM), reasoning: reasoning}},
+	}
+}
+
+// codexResponsesBody is a Codex-shaped /v1/responses request carrying
+// reasoning.effort next to a summary setting, which must survive the rewrite.
+func codexResponsesBody(stream bool, effort string) string {
+	return fmt.Sprintf(`{"model":"gw-model","stream":%t,"input":"hi","reasoning":{"effort":%q,"summary":"auto"},"metadata":{"big":9007199254740993}}`, stream, effort)
+}
+
+// relayResponses posts body to /v1/responses and returns the upstream body.
+func relayResponses(t *testing.T, srv *Server, prov *recordingProxyProvider, body string) []byte {
+	t.Helper()
+	got := postPassthrough(t, srv, prov, "/v1/responses", body)
+	if prov.gotPath != "/v1/responses" {
+		t.Fatalf("upstream path = %q, want /v1/responses", prov.gotPath)
+	}
+	return []byte(got)
+}
+
+// TestNativePassthroughRewritesClientEffortToMappedLevel is Review Focus 1 on
+// native passthrough: a Codex `medium` and a Claude Code `max` to Qwen 4 (off,
+// low, high, xhigh) reach the upstream as chat_template_kwargs high / xhigh,
+// with the client's own effort field gone and nothing else changed apart from
+// the mapped model name. Every covered target kind is a row, streamed and
+// buffered.
+func TestNativePassthroughRewritesClientEffortToMappedLevel(t *testing.T) {
+	for _, sc := range coveredEffortSeeds(&qwen4Levels) {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t/responses medium", sc.name, stream), func(t *testing.T) {
+				prov := &recordingProxyProvider{respBody: terminalOnlyResponsesStream}
+				srv := newEffortCompatTestServer(t, prov, sc.seed)
+				client := codexResponsesBody(stream, "medium")
+
+				got := relayResponses(t, srv, prov, client)
+
+				want := decodeJSONObject(t, []byte(client))
+				want["model"] = "upstream-model"
+				want["reasoning"] = map[string]any{"summary": "auto"}
+				want["chat_template_kwargs"] = map[string]any{"reasoning_effort": "high"}
+				if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, want) {
+					t.Fatalf("upstream body = %s\nwant the client body without reasoning.effort and with chat_template_kwargs.reasoning_effort=high", got)
+				}
+			})
+			t.Run(fmt.Sprintf("%s/stream=%t/messages max", sc.name, stream), func(t *testing.T) {
+				prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+				srv := newEffortCompatTestServer(t, prov, sc.seed)
+				client := claudeCodeBody(stream, `"max"`, ``)
+
+				got := relayMessages(t, srv, prov, client)
+
+				want := decodeJSONObject(t, []byte(client))
+				want["model"] = "upstream-model"
+				delete(want, "output_config") // held only the effort, so it is dropped
+				want["chat_template_kwargs"] = map[string]any{"reasoning_effort": "xhigh"}
+				if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, want) {
+					t.Fatalf("upstream body = %s\nwant the client body without output_config and with chat_template_kwargs.reasoning_effort=xhigh", got)
+				}
+				if !bytes.Contains(got, []byte(`9007199254740993`)) {
+					t.Fatalf("a number elsewhere in the body lost precision: %s", got)
+				}
+			})
+		}
+	}
+}
+
+// TestNativePassthroughOffWritesEnableThinkingOnly: every way a client says
+// "off" reaches a mapping with an off level as chat_template_kwargs
+// enable_thinking=false, and no reasoning_effort survives anywhere in the body
+// (llama.cpp rejects enable_thinking false beside an effort).
+func TestNativePassthroughOffWritesEnableThinkingOnly(t *testing.T) {
+	cases := []struct {
+		name     string
+		messages bool
+		body     string
+	}{
+		{"responses effort none", false, `{"model":"gw-model","input":"hi","reasoning":{"effort":"none"},"reasoning_effort":"off"}`},
+		{"messages effort none", true, claudeCodeBody(false, `"none"`, ``)},
+		{"messages thinking disabled", true, `{"model":"gw-model","max_tokens":64,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`},
+		{"messages kwargs effort off", true, `{"model":"gw-model","max_tokens":64,"chat_template_kwargs":{"reasoning_effort":"off"},"messages":[{"role":"user","content":"hi"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []byte
+			if tc.messages {
+				prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+				got = relayMessages(t, newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}), prov, tc.body)
+			} else {
+				prov := &recordingProxyProvider{respBody: terminalOnlyResponsesStream}
+				got = relayResponses(t, newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}), prov, tc.body)
+			}
+			upstream := decodeJSONObject(t, got)
+			if kwargs, _ := upstream["chat_template_kwargs"].(map[string]any); !reflect.DeepEqual(kwargs, map[string]any{"enable_thinking": false}) {
+				t.Fatalf("chat_template_kwargs = %#v, want exactly {enable_thinking:false}; body = %s", upstream["chat_template_kwargs"], got)
+			}
+			if bytes.Contains(got, []byte("reasoning_effort")) || bytes.Contains(got, []byte(`"effort"`)) {
+				t.Fatalf("an effort field survived beside enable_thinking=false: %s", got)
+			}
+		})
+	}
+}
+
+// TestNativePassthroughStripsEffortWithoutLevels is Review Focus 2 on native
+// passthrough: a covered mapping with no levels (never probed, or the
+// operator's explicit "no reasoning") gets the client's effort removed, never
+// forwarded, and nothing written in its place.
+func TestNativePassthroughStripsEffortWithoutLevels(t *testing.T) {
+	noReasoning := routing.ReasoningSetting{Source: routing.CapabilitySourceManual}
+	for name, reasoning := range map[string]*routing.ReasoningSetting{"no reasoning row": nil, "explicit no reasoning": &noReasoning} {
+		for _, sc := range coveredEffortSeeds(reasoning) {
+			t.Run(name+"/"+sc.name+"/responses", func(t *testing.T) {
+				prov := &recordingProxyProvider{respBody: terminalOnlyResponsesStream}
+				srv := newEffortCompatTestServer(t, prov, sc.seed)
+				client := codexResponsesBody(false, "medium")
+
+				got := relayResponses(t, srv, prov, client)
+
+				want := decodeJSONObject(t, []byte(client))
+				want["model"] = "upstream-model"
+				want["reasoning"] = map[string]any{"summary": "auto"}
+				if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, want) {
+					t.Fatalf("upstream body = %s\nwant the client body with reasoning.effort removed and nothing added", got)
+				}
+			})
+			t.Run(name+"/"+sc.name+"/messages", func(t *testing.T) {
+				prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+				srv := newEffortCompatTestServer(t, prov, sc.seed)
+				client := claudeCodeBody(false, `"max"`, ``)
+
+				got := relayMessages(t, srv, prov, client)
+
+				want := decodeJSONObject(t, []byte(client))
+				want["model"] = "upstream-model"
+				delete(want, "output_config")
+				if upstream := decodeJSONObject(t, got); !reflect.DeepEqual(upstream, want) {
+					t.Fatalf("upstream body = %s\nwant the client body with output_config removed and nothing added", got)
+				}
+			})
+		}
+	}
+}
+
+// TestNativePassthroughConflictStill400 drives the three invalid-request cases
+// through the real server on a covered route (the token switch off, which no
+// longer matters). Each must answer 400 with the stable code and a distinct
+// message, send NOTHING upstream, leave no running-connections row behind, and
+// be recorded and CAPTURED like the endpoint-disabled rejection. A conflict is
+// compared before mapping, so it is refused whatever the levels are.
+func TestNativePassthroughConflictStill400(t *testing.T) {
 	cases := []struct {
 		name        string
+		path        string
 		body        string
 		wantMessage string
 	}{
-		{"effort is not a string", claudeCodeBody(true, `3`, ``), "output_config.effort must be a string"},
-		{"kwargs is not an object", claudeCodeBody(true, `"low"`, `,"chat_template_kwargs":"x"`), "chat_template_kwargs must be an object"},
-		{"conflicting reasoning_effort", claudeCodeBody(true, `"low"`, `,"chat_template_kwargs":{"reasoning_effort":"medium"}`), "conflicts with output_config.effort"},
+		{"effort is not a string", "/v1/messages", claudeCodeBody(true, `3`, ``), "output_config.effort must be a string"},
+		{"kwargs is not an object", "/v1/messages", claudeCodeBody(true, `"low"`, `,"chat_template_kwargs":"x"`), "chat_template_kwargs must be an object"},
+		{"conflicting kwargs reasoning_effort", "/v1/messages", claudeCodeBody(true, `"low"`, `,"chat_template_kwargs":{"reasoning_effort":"medium"}`), "reasoning effort fields conflict"},
+		{"conflicting responses fields", "/v1/responses", `{"model":"gw-model","input":"hi","reasoning":{"effort":"low"},"reasoning_effort":"high"}`, "reasoning effort fields conflict"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			captures := store.NewMemoryCaptureStore(0)
 			prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
-			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: true})
+			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels})
 			srv.Captures = captures
 			srv.CaptureOverride = func() bool { return true }
 
-			rec := postMessages(srv, tc.body)
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer dev-secret")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400, body = %s", rec.Code, rec.Body.String())
@@ -638,58 +682,150 @@ func TestNativeMessagesEffortRejectsInvalidRequestsBeforeDispatch(t *testing.T) 
 	}
 }
 
-// TestNativeMessagesEffortCaptureStillRecordsTheClientsBody is the injection's
+// TestNativePassthroughKeepsClientEnableThinking: a client that sets
+// chat_template_kwargs.enable_thinking itself has made the call, so its body
+// reaches the upstream exactly as sent (only the model rewritten), effort
+// fields included, and the gateway adds nothing.
+func TestNativePassthroughKeepsClientEnableThinking(t *testing.T) {
+	t.Run("messages", func(t *testing.T) {
+		prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+		srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels})
+		client := claudeCodeBody(false, `"high"`, `,"chat_template_kwargs":{"enable_thinking":true}`)
+
+		got := relayMessages(t, srv, prov, client)
+
+		if want := rewriteModelField([]byte(client), "upstream-model"); !bytes.Equal(got, want) {
+			t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
+		}
+	})
+	t.Run("responses", func(t *testing.T) {
+		prov := &recordingProxyProvider{respBody: terminalOnlyResponsesStream}
+		srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels})
+		client := `{"model":"gw-model","input":"hi","reasoning":{"effort":"medium"},"chat_template_kwargs":{"enable_thinking":false}}`
+
+		got := relayResponses(t, srv, prov, client)
+
+		if want := rewriteModelField([]byte(client), "upstream-model"); !bytes.Equal(got, want) {
+			t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
+		}
+	})
+}
+
+// TestNativePassthroughUncoveredTargetUntouched: a target that does not read
+// chat_template_kwargs keeps today's behaviour. Its body is never inspected,
+// so every effort field -- Responses reasoning.effort included -- flows as the
+// client sent it, and even the bodies a covered target rejects are forwarded
+// untouched.
+func TestNativePassthroughUncoveredTargetUntouched(t *testing.T) {
+	seeds := map[string]effortSeed{
+		"ollama":               {appType: routing.ProviderOllama, reasoning: &qwen4Levels},
+		"agent-managed ollama": {appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeOllama), reasoning: &qwen4Levels},
+	}
+	messages := map[string]string{
+		"effort":                       claudeCodeBody(false, `"max"`, ``),
+		"effort is not a string":       claudeCodeBody(false, `3`, ``),
+		"kwargs is not an object":      claudeCodeBody(false, `"low"`, `,"chat_template_kwargs":"x"`),
+		"conflicting reasoning_effort": claudeCodeBody(false, `"low"`, `,"chat_template_kwargs":{"reasoning_effort":"medium"}`),
+	}
+	for seedName, seed := range seeds {
+		for bodyName, body := range messages {
+			t.Run(seedName+"/messages/"+bodyName, func(t *testing.T) {
+				prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+				srv := newEffortCompatTestServer(t, prov, seed)
+
+				got := relayMessages(t, srv, prov, body)
+
+				if want := rewriteModelField([]byte(body), "upstream-model"); !bytes.Equal(got, want) {
+					t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
+				}
+			})
+		}
+		t.Run(seedName+"/responses effort keeps flowing", func(t *testing.T) {
+			prov := &recordingProxyProvider{respBody: terminalOnlyResponsesStream}
+			srv := newEffortCompatTestServer(t, prov, seed)
+			body := codexResponsesBody(false, "medium")
+
+			got := relayResponses(t, srv, prov, body)
+
+			if want := rewriteModelField([]byte(body), "upstream-model"); !bytes.Equal(got, want) {
+				t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
+			}
+		})
+	}
+}
+
+// TestNativePassthroughIgnoresTokenFlag: the token's
+// claude_effort_compatibility switch no longer plays any part. With it on and
+// off, the same request reaches a covered target as the same mapped body, and
+// a request reaches an uncovered one untouched either way.
+func TestNativePassthroughIgnoresTokenFlag(t *testing.T) {
+	relay := func(t *testing.T, seed effortSeed) []byte {
+		t.Helper()
+		prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+		return relayMessages(t, newEffortCompatTestServer(t, prov, seed), prov, claudeCodeBody(false, `"medium"`, ``))
+	}
+	for _, appType := range []string{routing.ProviderLlamaCPP, routing.ProviderOllama} {
+		t.Run(appType, func(t *testing.T) {
+			on := relay(t, effortSeed{appType: appType, flag: true, reasoning: &qwen4Levels})
+			off := relay(t, effortSeed{appType: appType, flag: false, reasoning: &qwen4Levels})
+			if !bytes.Equal(on, off) {
+				t.Fatalf("the token switch changed the upstream body:\non:  %s\noff: %s", on, off)
+			}
+			mapped := bytes.Contains(on, []byte(`"chat_template_kwargs":{"reasoning_effort":"high"}`))
+			if covered := appType == routing.ProviderLlamaCPP; mapped != covered {
+				t.Fatalf("mapped = %v, want %v for %s: %s", mapped, covered, appType, on)
+			}
+		})
+	}
+}
+
+// TestNativePassthroughCaptureStillRecordsTheClientsBody is the rewrite's
 // counterpart of TestPassthroughResponsesCaptureStillRecordsTheClientsBody, and
 // the integration-level proof that rel.raw is never written to: proxyNative
-// reads it AFTER dispatch to build the capture, so an in-place edit by the
-// helper would put chat_template_kwargs -- a key the client never sent -- into
-// the record an operator reads as the client's request.
-//
-// The relayed body is re-asserted first, because comparing two identical bodies
-// would pass for the wrong reason.
-func TestNativeMessagesEffortCaptureStillRecordsTheClientsBody(t *testing.T) {
+// reads it AFTER dispatch to build the capture, so an in-place edit would put
+// the gateway's chat_template_kwargs into the record an operator reads as the
+// client's request. The relayed body is re-asserted first, because comparing
+// two identical bodies would pass for the wrong reason.
+func TestNativePassthroughCaptureStillRecordsTheClientsBody(t *testing.T) {
 	captures := store.NewMemoryCaptureStore(0)
 	prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
-	srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: true})
+	srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels})
 	srv.Captures = captures
 	srv.CaptureOverride = func() bool { return true }
 	client := claudeCodeBody(false, `"medium"`, ``)
 
 	relayed := relayMessages(t, srv, prov, client)
 
-	if !bytes.Contains(relayed, []byte(`"reasoning_effort":"medium"`)) {
-		t.Fatalf("the relayed body carries no injected effort, so this test would compare two identical bodies: %s", relayed)
+	if !bytes.Contains(relayed, []byte(`"reasoning_effort":"high"`)) {
+		t.Fatalf("the relayed body carries no mapped effort, so this test would compare two identical bodies: %s", relayed)
 	}
 	events := srv.Usage.All()
 	if len(events) != 1 {
 		t.Fatalf("usage events = %d, want exactly 1 (the capture is keyed by that event's id)", len(events))
 	}
 	env := captureEnvelopeFor(t, captures, events[0].ID)
-	if strings.Contains(env.ReqBody, "chat_template_kwargs") {
-		t.Fatalf("the capture recorded the gateway's injected key, so it no longer shows what the client sent: %s", env.ReqBody)
-	}
 	if env.ReqBody != client {
 		t.Fatalf("captured request body = %s, want the client's own bytes %s", env.ReqBody, client)
 	}
 }
 
-// TestNativeMessagesDebugLineRecordsTheEffortInjection mirrors the
-// timings_per_token debug-line test: the capture records the CLIENT's bytes, so
-// the per-request debug line is the one place an operator debugging an upstream
-// 400 learns that the gateway added chat_template_kwargs at all. Asserted in
-// both directions on purpose -- a field emitted only when true is
-// indistinguishable from a build that never had it.
-func TestNativeMessagesDebugLineRecordsTheEffortInjection(t *testing.T) {
+// TestNativePassthroughDebugLineRecordsTheEffortRewrite: the capture records
+// the CLIENT's bytes, so the per-request debug line is the one place an
+// operator learns what effort was requested and what the gateway sent. Both
+// fields are asserted on every row, empty values included -- a field emitted
+// only when set is indistinguishable from a build that never had it.
+func TestNativePassthroughDebugLineRecordsTheEffortRewrite(t *testing.T) {
 	cases := []struct {
-		name string
-		seed effortSeed
-		body string
-		want bool
+		name          string
+		seed          effortSeed
+		body          string
+		wantRequested string
+		wantApplied   string
 	}{
-		{"the gate allowed and the effort was delivered", effortSeed{appType: routing.ProviderLlamaCPP, flag: true}, claudeCodeBody(false, `"low"`, ``), true},
-		{"the flag is off", effortSeed{appType: routing.ProviderLlamaCPP, flag: false}, claudeCodeBody(false, `"low"`, ``), false},
-		{"no effort to deliver", effortSeed{appType: routing.ProviderLlamaCPP, flag: true}, claudeCodeBody(false, `""`, ``), false},
-		{"the client had already sent the same value", effortSeed{appType: routing.ProviderLlamaCPP, flag: true}, claudeCodeBody(false, `"low"`, `,"chat_template_kwargs":{"reasoning_effort":"low"}`), false},
+		{"mapped onto the levels", effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}, claudeCodeBody(false, `"medium"`, ``), "medium", "high"},
+		{"no levels", effortSeed{appType: routing.ProviderLlamaCPP}, claudeCodeBody(false, `"medium"`, ``), "medium", ""},
+		{"nothing requested", effortSeed{appType: routing.ProviderLlamaCPP, reasoning: &qwen4Levels}, claudeCodeBody(false, `""`, ``), "", ""},
+		{"uncovered target", effortSeed{appType: routing.ProviderOllama, reasoning: &qwen4Levels}, claudeCodeBody(false, `"low"`, ``), "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -706,36 +842,19 @@ func TestNativeMessagesDebugLineRecordsTheEffortInjection(t *testing.T) {
 					continue
 				}
 				found = true
-				got, ok := rec.Attrs["reasoning_effort_injected"]
-				if !ok {
-					t.Fatalf("the per-request debug line carries no reasoning_effort_injected field: attrs = %+v", rec.Attrs)
-				}
-				if got != tc.want {
-					t.Fatalf("reasoning_effort_injected = %#v, want %v", got, tc.want)
+				for key, want := range map[string]string{"reasoning_effort_requested": tc.wantRequested, "reasoning_effort_applied": tc.wantApplied} {
+					got, ok := rec.Attrs[key]
+					if !ok {
+						t.Fatalf("the per-request debug line carries no %s field: attrs = %+v", key, rec.Attrs)
+					}
+					if got != want {
+						t.Fatalf("%s = %#v, want %q", key, got, want)
+					}
 				}
 			}
 			if !found {
 				t.Fatalf("no %q debug record was emitted at all", "inference request (native passthrough)")
 			}
 		})
-	}
-}
-
-// TestNativeResponsesRequestNeverGetsTheMessagesEffortEdit is the only test
-// that can catch a gate which forgot the flavor: the Messages tests above reach
-// proxyNative with the Anthropic flavor by construction, so a
-// wantsChatTemplateEffort that dropped its flavor conjunct would stay green
-// there. A /v1/responses request on an opted-in token and a capable target has
-// the other two conjuncts true, so the flavor is what must refuse -- even for a
-// body that happens to carry an output_config.
-func TestNativeResponsesRequestNeverGetsTheMessagesEffortEdit(t *testing.T) {
-	prov := &recordingProxyProvider{respBody: terminalOnlyResponsesStream}
-	srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: true})
-	body := `{"model":"gw-model","input":"hi","output_config":{"effort":"low"},"chat_template_kwargs":"x"}`
-
-	got := postPassthrough(t, srv, prov, "/v1/responses", body)
-
-	if want := rewriteModelField([]byte(body), "upstream-model"); got != string(want) {
-		t.Fatalf("upstream body = %s\nwant exactly the model-rewritten client body %s", got, want)
 	}
 }

@@ -625,10 +625,10 @@ func (s *Server) failPassthrough(w http.ResponseWriter, r *http.Request, pr pass
 // all described at the body-building step below: the `model` field is rewritten
 // to the upstream's mapped name; -- only where the operator switched it on for
 // a capable upstream -- llama.cpp's `timings_per_token` is added; and -- only
-// for a token that opted in, on a chat_template_kwargs-capable target, for an
-// Anthropic Messages request -- Claude Code's `output_config.effort` is also
-// delivered as `chat_template_kwargs.reasoning_effort`. Every other field
-// reaches the upstream as the client wrote it. One more edit can happen
+// on a chat_template_kwargs-capable target -- the client's reasoning effort
+// fields are replaced by the level mapped onto the routed mapping's levels, in
+// `chat_template_kwargs`. Every other field reaches the upstream as the client
+// wrote it. One more edit can happen
 // below this layer, in the provider client rather than here: an Anthropic
 // subscription target (Masquerade == claude_code) has the Claude-Code system
 // block injected by AnthropicClient.ProxyNative (also value-lossless, idempotent);
@@ -685,8 +685,8 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// The only edits ever made to a relayed body. Passthrough still means
 	// the client's bytes reach the upstream as the client wrote them, apart
 	// from the mapped model name, -- under the operator's opt-in below --
-	// llama.cpp's `timings_per_token`, -- under the token's opt-in, third
-	// below -- Claude Code's effort as `chat_template_kwargs.reasoning_effort`,
+	// llama.cpp's `timings_per_token`, -- on a chat-template target, third
+	// below -- the client's effort mapped into `chat_template_kwargs`,
 	// and the removal of replayed reasoning the target cannot read (the
 	// provider-switch edit, last). The first two are described here; the other
 	// two have their own paragraphs after them.
@@ -779,39 +779,39 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		upstreamBody, injectedLiveTimings = injectTimingsPerToken(upstreamBody)
 	}
 
-	// The THIRD edit (#230), the token-level opt-in that delivers Claude Code's
-	// effort to a chat-template backend. Claude Code states its reasoning effort
-	// as `output_config.effort`, which llama.cpp and vLLM do not read, so
-	// without this the level the user picked never reaches the model's chat
-	// template. With it the same value also travels as
-	// `chat_template_kwargs.reasoning_effort`, the one field their templates
-	// consume; `output_config` and everything else stay exactly as the client
-	// wrote them.
+	// The THIRD edit: the reasoning effort, rewritten onto the routed mapping's
+	// levels for a chat-template backend (llama.cpp, vLLM, llama-swap, direct or
+	// agent-managed; see wantsChatTemplateEffort). The client states its effort
+	// in its own format's field -- Responses reasoning.effort, Anthropic
+	// output_config.effort or thinking:disabled, a top-level reasoning_effort or
+	// its own chat_template_kwargs.reasoning_effort -- and the model reads it
+	// only from chat_template_kwargs, and only in a level its template knows.
+	// So every effort field is removed and the MAPPED level is written in their
+	// place (chat_template_kwargs.reasoning_effort, or enable_thinking=false for
+	// off), the same rule the translate path applies in applyReasoningPolicy;
+	// with no levels on the mapping nothing is written and the model default
+	// applies. The token plays no part.
 	//
-	// Three things must all hold, none of which this request path can infer
-	// later: the TOKEN opted in (an operator's decision per credential, off by
-	// default), the resolved target is a chat_template_kwargs reader -- llama.cpp
-	// or vLLM, direct or agent-managed, see targetUsesChatTemplateKwargs -- and
-	// the flavor is Anthropic Messages. With any of them false the body is not
-	// even inspected, so a request carrying a malformed output_config is never
-	// newly rejected on a route this feature does not apply to.
+	// The mapping's levels are read live on every covered JSON relay
+	// (reasoningFor, one primary-key lookup) so an operator's change applies to
+	// the very next request. An uncovered target's body is never inspected, so
+	// it keeps today's behaviour, Responses reasoning.effort included.
 	//
-	// Applied last, over the body the two edits above produced, so a request
-	// that needs several gets all of them; and, like them, via a helper that
-	// returns a fresh slice when it changes anything and the original otherwise,
-	// so `raw` is never written to.
+	// Applied last, over the body the two edits above produced, and like them
+	// via a helper that returns a fresh slice when it changes anything and the
+	// original otherwise, so `raw` is never written to.
 	//
-	// It is the only one of the three edits that can REJECT. A conflicting
-	// reasoning_effort, a non-object chat_template_kwargs and a non-string effort
-	// are invalid requests, and delivering the effort would mean overriding or
-	// discarding a value the client sent. They are refused here -- before the
-	// deadline policy, before the active row is added, before anything is sent
-	// upstream -- so a rejection costs the upstream nothing; see
-	// rejectInvalidOutputConfig.
-	injectedReasoningEffort := false
-	if relayContentType == jsonContentType && wantsChatTemplateEffort(rel.token, rel.target, rel.pfReq.APIFlavor) {
+	// It is the only one of the three edits that can REJECT: two effort fields
+	// that disagree, a non-object chat_template_kwargs beside an effort and a
+	// non-string output_config.effort are invalid requests the gateway refuses
+	// to guess at. They are refused here -- before the deadline policy, before
+	// the active row is added, before anything is sent upstream -- so a
+	// rejection costs the upstream nothing; see rejectInvalidOutputConfig.
+	var requestedEffort, appliedEffort string
+	if relayContentType == jsonContentType && wantsChatTemplateEffort(rel.target) {
+		setting, hasSetting := s.reasoningFor(r.Context(), rel.target)
 		var effortErr error
-		upstreamBody, injectedReasoningEffort, effortErr = injectChatTemplateReasoningEffort(upstreamBody)
+		upstreamBody, requestedEffort, appliedEffort, effortErr = rewriteNativeReasoningEffort(upstreamBody, setting, hasSetting)
 		if effortErr != nil {
 			s.rejectInvalidOutputConfig(w, r, ex, effortErr)
 			return
@@ -897,7 +897,7 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	s.Active.Add(ActiveRequest{ID: id, UserID: rel.token.UserID, TokenID: rel.token.ID, TokenName: rel.token.Name, ServiceID: rel.token.ServiceID, ServiceName: rel.token.ServiceName, ServerName: serverName, ServerID: rel.target.ServerID, InstanceKey: rel.target.InstanceKey, Model: rel.pfReq.Model, RequestedModel: rel.pfReq.RequestedModel, APIFlavor: rel.pfReq.APIFlavor, BillingUnit: billingUnitFor(rel.pfReq.APIFlavor), ReqPath: r.URL.Path, ProviderPath: rel.path, ProviderModel: effectiveProviderModel(rel.target, rel.pfReq.Model), SessionID: si.ClientSession, SessionSource: si.Source, AgentID: si.AgentID, Stream: rel.pfReq.Stream, StartedAt: start, Progress: progress})
 	defer s.Active.Remove(id)
 
-	slog.Debug("inference request (native passthrough)", "path", r.URL.Path, "api_flavor", rel.pfReq.APIFlavor, "model", rel.pfReq.Model, "stream", rel.pfReq.Stream, "server", serverName, "upstream_path", rel.path, "token_id", rel.token.ID, "user_id", rel.token.UserID, "timings_per_token_injected", injectedLiveTimings, "reasoning_effort_injected", injectedReasoningEffort)
+	slog.Debug("inference request (native passthrough)", "path", r.URL.Path, "api_flavor", rel.pfReq.APIFlavor, "model", rel.pfReq.Model, "stream", rel.pfReq.Stream, "server", serverName, "upstream_path", rel.path, "token_id", rel.token.ID, "user_id", rel.token.UserID, "timings_per_token_injected", injectedLiveTimings, "reasoning_effort_requested", requestedEffort, "reasoning_effort_applied", appliedEffort)
 
 	// Attach the resolved application's per-app upstream credential (fail-open),
 	// plus -- for an Anthropic passthrough only -- the client's anthropic-beta

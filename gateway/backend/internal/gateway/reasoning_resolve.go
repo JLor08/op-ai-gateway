@@ -18,8 +18,10 @@ import (
 //
 // Not cached. The read is one primary-key lookup (about 10 µs on SQLite), the
 // request path already makes a couple of dozen routing reads per request, and
-// it runs only for a covered target whose request carries an effort. Reading
-// it live means an operator's manual change applies to the very next request.
+// it runs only for a covered target: on the translate path when the request
+// carries an effort, on native passthrough for every JSON relay (the body is
+// parsed after the read). Reading it live means an operator's manual change
+// applies to the very next request.
 func (s *Server) reasoningFor(ctx context.Context, target routing.Target) (routing.ReasoningSetting, bool) {
 	if s.Routes == nil || target.RouteID == "" {
 		return routing.ReasoningSetting{}, false
