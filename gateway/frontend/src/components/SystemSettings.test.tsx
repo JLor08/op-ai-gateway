@@ -30,6 +30,7 @@ type SystemSettingsApi = Pick<
   | 'loadPriceList'
   | 'uploadPriceList'
   | 'resetPriceList'
+  | 'getPriceListModels'
 >;
 
 const builtinPriceList: PriceListStatus = {
@@ -133,6 +134,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       loadPriceList: vi.fn(async () => builtinPriceList),
       uploadPriceList: vi.fn(async () => builtinPriceList),
       resetPriceList: vi.fn(async () => builtinPriceList),
+      getPriceListModels: vi.fn(async () => []),
       ...overrides,
     };
     const onSaved = vi.fn();
@@ -1006,54 +1008,17 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(resetPriceList).toHaveBeenCalledTimes(1);
     });
 
-    it('edits the model price list and saves it as JSON in USD per 1M tokens', async () => {
-      const { updateSystemSettings } = renderSystemSettings(makeSettings());
-
-      expect(await screen.findByText(t.settingsModelPricesTitle)).toBeInTheDocument();
-      expect(
-        screen.getByText(t.settingsPriceListSnapshot('abc1234', '2026-12-01')),
-      ).toBeInTheDocument();
-
-      fireEvent.click(screen.getByRole('button', { name: t.settingsModelPricesAdd }));
-      fireEvent.change(screen.getByLabelText(t.settingsModelPricesModel), {
-        target: { value: 'x-model' },
-      });
-      fireEvent.change(screen.getByLabelText(t.settingsModelPricesInput), {
-        target: { value: '3' },
-      });
-
-      // Output is required: an incomplete row blocks Save.
-      const save = screen.getByRole('button', { name: t.save });
-      expect(save).toBeDisabled();
-      expect(screen.getByText(t.settingsModelPricesInvalid)).toBeInTheDocument();
-
-      fireEvent.change(screen.getByLabelText(t.settingsModelPricesOutput), {
-        target: { value: '15' },
-      });
-      fireEvent.change(screen.getByLabelText(t.settingsModelPricesCacheRead), {
-        target: { value: '0.3' },
-      });
-      await waitFor(() => expect(save).not.toBeDisabled());
-      fireEvent.click(save);
-
-      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
-      const sent = updateSystemSettings.mock.calls[0][0] as {
-        vendor_model_price_overrides: string;
-      };
-      expect(JSON.parse(sent.vendor_model_price_overrides)).toEqual({
-        'x-model': { input: 3, output: 15, cache_read: 0.3 },
-      });
-    });
-
-    it('does not send the price list unless it was edited', async () => {
+    it('has no model price panel and its global Save never sends the overrides', async () => {
       const { updateSystemSettings } = renderSystemSettings(
         makeSettings({
           vendor_model_price_overrides: '{"x-model":{"input":3,"output":15}}',
         }),
       );
       expect(
-        ((await screen.findByLabelText(t.settingsModelPricesModel)) as HTMLInputElement).value,
-      ).toBe('x-model');
+        await screen.findByRole('button', { name: t.settingsPriceBrowserOpen }),
+      ).toBeInTheDocument();
+      expect(screen.queryByLabelText(t.settingsModelPricesModel)).not.toBeInTheDocument();
+      expect(screen.getByText(t.settingsPriceBrowserOverrideCount(1))).toBeInTheDocument();
       const save = screen.getByRole('button', { name: t.save });
       await waitFor(() => expect(save).not.toBeDisabled());
       fireEvent.click(save);

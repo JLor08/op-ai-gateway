@@ -57,6 +57,25 @@ export type PriceListStatus = {
   source_url: string;
 };
 
+// One model of the active price list with its admin override. Figures are USD
+// per 1M tokens; a cache price of 0 means "none, the input price applies". A
+// model absent from the list carries only an override.
+export type PriceListModelPrices = {
+  input_per_mtok: number;
+  output_per_mtok: number;
+  cache_read_per_mtok: number;
+  cache_write_per_mtok: number;
+};
+
+export type PriceListModel = {
+  id: string;
+  list?: PriceListModelPrices & {
+    input_above_200k_per_mtok?: number;
+    output_above_200k_per_mtok?: number;
+  };
+  override?: PriceListModelPrices;
+};
+
 export type SystemSettings = {
   theme: string;
   available_themes: ThemeOption[];
@@ -514,6 +533,8 @@ export function systemApi(fetcher: Fetcher) {
     },
     getSystemSettings: () => request<SystemSettings>(fetcher, '/api/system/settings'),
     getPriceList: () => request<PriceListStatus>(fetcher, '/api/system/price-list'),
+    getPriceListModels: async () =>
+      (await request<{ data: PriceListModel[] }>(fetcher, '/api/system/price-list/models')).data,
     // Fetches from the stored source URL; only ever on an admin's click.
     loadPriceList: () =>
       request<PriceListStatus>(fetcher, '/api/system/price-list/load', { method: 'POST' }),
