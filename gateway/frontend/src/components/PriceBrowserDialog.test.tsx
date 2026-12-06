@@ -525,7 +525,7 @@ describe('PriceBrowserDialog guards and feedback', () => {
     const getPriceListModels = vi
       .fn<() => Promise<PriceListModel[]>>()
       .mockRejectedValueOnce(
-        new PortalApiError(500, 'price_list.overrides_unreadable', 'cannot be read'),
+        new PortalApiError(409, 'price_list.overrides_unreadable', 'cannot be read'),
       )
       .mockResolvedValue(MODELS.filter((m) => !m.override));
     const updateSystemSettings = vi.fn(async (_body: Record<string, unknown>) => ({}) as never);

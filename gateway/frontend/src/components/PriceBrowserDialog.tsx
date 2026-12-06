@@ -264,6 +264,65 @@ function Hint({ children }: Readonly<{ children: string }>) {
   );
 }
 
+type StagedMap = ReadonlyMap<string, PriceListModelPrices | null>;
+
+// The table's rows: the list entries plus the effective overrides (stored,
+// with the staged changes applied), sorted by id.
+function buildRows(models: readonly PriceListModel[], staged: StagedMap): BrowserRow[] {
+  const byId = new Map<string, BrowserRow>();
+  for (const m of models) byId.set(m.id, { id: m.id, list: m.list, override: m.override });
+  for (const [id, prices] of staged) {
+    byId.set(id, { id, list: byId.get(id)?.list, override: prices ?? undefined });
+  }
+  return [...byId.values()]
+    .filter((r) => r.list !== undefined || r.override !== undefined)
+    .sort(compareIds);
+}
+
+function filterRows(
+  rows: readonly BrowserRow[],
+  search: string,
+  overridesOnly: boolean,
+): BrowserRow[] {
+  const q = search.trim().toLowerCase();
+  return rows.filter(
+    (r) => (!overridesOnly || r.override) && (q === '' || r.id.toLowerCase().includes(q)),
+  );
+}
+
+// What Save would do, for the summary beside it: a staged price is a change
+// when the id has a stored override and an addition otherwise; null removes.
+function summarizeStaged(models: readonly PriceListModel[], staged: StagedMap) {
+  const stored = new Set(models.filter((m) => m.override).map((m) => m.id));
+  let changed = 0;
+  let removed = 0;
+  let added = 0;
+  for (const [id, prices] of staged) {
+    if (prices === null) removed++;
+    else if (stored.has(id)) changed++;
+    else added++;
+  }
+  return { changed, removed, added };
+}
+
+// The staged map after one change. Removing an override that is not stored
+// leaves nothing to save, so the entry is dropped instead of kept as null.
+function applyStaged(
+  prev: StagedMap,
+  id: string,
+  prices: PriceListModelPrices | null,
+  storedOverride: boolean,
+): StagedMap {
+  const next = new Map(prev);
+  if (prices === null && !storedOverride) next.delete(id);
+  else next.set(id, prices);
+  return next;
+}
+
+function draftComplete(d: Draft | null): boolean {
+  return d !== null && d.model.trim() !== '' && d.input.trim() !== '' && d.output.trim() !== '';
+}
+
 // The vendor price list as the admin sees it: every model with its list prices
 // and override. It is the only place where overrides are edited. Changes are
 // staged and written together as the full override set on Save; list rows
@@ -283,7 +342,7 @@ export function PriceBrowserDialog({
 }>) {
   const [models, setModels] = useState<PriceListModel[] | null>(null);
   // Staged changes by model id: prices set an override, null removes it.
-  const [staged, setStaged] = useState<ReadonlyMap<string, PriceListModelPrices | null>>(new Map());
+  const [staged, setStaged] = useState<StagedMap>(new Map());
   const [search, setSearch] = useState('');
   const [overridesOnly, setOverridesOnly] = useState(false);
   const [page, setPage] = useState(0);
@@ -345,26 +404,15 @@ export function PriceBrowserDialog({
     target?.focus();
   }, [draft]);
 
-  const rows = useMemo<BrowserRow[]>(() => {
-    const byId = new Map<string, BrowserRow>();
-    for (const m of models ?? []) byId.set(m.id, { id: m.id, list: m.list, override: m.override });
-    for (const [id, prices] of staged) {
-      byId.set(id, { id, list: byId.get(id)?.list, override: prices ?? undefined });
-    }
-    return [...byId.values()]
-      .filter((r) => r.list !== undefined || r.override !== undefined)
-      .sort(compareIds);
-  }, [models, staged]);
+  const rows = useMemo(() => buildRows(models ?? [], staged), [models, staged]);
 
   const reachableIds = useMemo(() => new Set(rows.filter(reachable).map((r) => r.id)), [rows]);
   const datedByBase = useMemo(() => datedVariants(rows), [rows]);
 
-  const visible = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return rows.filter(
-      (r) => (!overridesOnly || r.override) && (q === '' || r.id.toLowerCase().includes(q)),
-    );
-  }, [rows, search, overridesOnly]);
+  const visible = useMemo(
+    () => filterRows(rows, search, overridesOnly),
+    [rows, search, overridesOnly],
+  );
 
   const lastPage = Math.max(0, Math.ceil(visible.length / PAGE_SIZE) - 1);
   const shown = visible.slice(Math.min(page, lastPage) * PAGE_SIZE).slice(0, PAGE_SIZE);
@@ -377,18 +425,7 @@ export function PriceBrowserDialog({
 
   // What Save would do, for the summary beside it: staged rows can sit on
   // another page or behind the filter.
-  const summary = useMemo(() => {
-    const stored = new Set((models ?? []).filter((m) => m.override).map((m) => m.id));
-    let changed = 0;
-    let removed = 0;
-    let added = 0;
-    for (const [id, prices] of staged) {
-      if (prices === null) removed++;
-      else if (stored.has(id)) changed++;
-      else added++;
-    }
-    return { changed, removed, added };
-  }, [models, staged]);
+  const summary = useMemo(() => summarizeStaged(models ?? [], staged), [models, staged]);
 
   function hasStoredOverride(id: string): boolean {
     return (models ?? []).some((m) => m.id === id && m.override !== undefined);
@@ -396,24 +433,14 @@ export function PriceBrowserDialog({
 
   function stage(id: string, prices: PriceListModelPrices | null) {
     setNote('');
-    setStaged((prev) => {
-      const next = new Map(prev);
-      // Removing an override that is not stored leaves nothing to save.
-      if (prices === null && !hasStoredOverride(id)) next.delete(id);
-      else next.set(id, prices);
-      return next;
-    });
+    const stored = hasStoredOverride(id);
+    setStaged((prev) => applyStaged(prev, id, prices, stored));
   }
 
   const draftOthers = rows
     .filter((r) => r.override && r.id !== draft?.id)
     .map((r) => overrideRow(r.id, r.override as PriceListModelPrices));
   const draftValid = draft ? priceRowsValid([...draftOthers, draftRow(draft)]) : true;
-  const draftComplete =
-    draft !== null &&
-    draft.model.trim() !== '' &&
-    draft.input.trim() !== '' &&
-    draft.output.trim() !== '';
 
   function applyDraft() {
     if (!draft) return;
@@ -532,7 +559,7 @@ export function PriceBrowserDialog({
         type="button"
         size="small"
         variant="contained"
-        disabled={!draftValid || !draftComplete}
+        disabled={!draftValid || !draftComplete(draft)}
         onClick={applyDraft}
       >
         {t.settingsPriceBrowserApply}

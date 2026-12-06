@@ -286,7 +286,7 @@ describe('formatPortalError', () => {
     [400, 'price_list.too_large', 'errorPriceListTooLarge'],
     [503, 'price_list.unavailable', 'errorPriceListUnavailable'],
     [500, 'price_list.failed', 'errorPriceListFailed'],
-    [500, 'price_list.overrides_unreadable', 'errorPriceListOverridesUnreadable'],
+    [409, 'price_list.overrides_unreadable', 'errorPriceListOverridesUnreadable'],
     [400, 'system.pricing_source_url_invalid', 'errorSystemPricingSourceUrlInvalid'],
   ] as const)('labels %i %s with %s, in both locales', (status, code, key) => {
     const err = new PortalApiError(status, code, 'raw server text');

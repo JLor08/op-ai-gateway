@@ -278,6 +278,21 @@ func (s *Service) PriceListModels(ctx context.Context, principal auth.Token) ([]
 }
 
 func (s *Service) priceListModels(ctx context.Context) ([]PriceListModelDTO, error) {
+	overrides, err := s.storedOverridesStrict(ctx)
+	if err != nil {
+		return nil, err
+	}
+	base, err := s.activeTableStrict(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return priceListModelDTOs(base.WithOverrides(overrides).Entries()), nil
+}
+
+// storedOverridesStrict reads and parses the stored overrides; a failed read
+// or an unparseable value is an error (ErrPriceListOverridesUnreadable for the
+// latter), never "no overrides".
+func (s *Service) storedOverridesStrict(ctx context.Context) (map[string]pricing.Price, error) {
 	var rawOverrides string
 	if s.settings != nil {
 		values, err := s.settings.SystemSettings(ctx)
@@ -290,19 +305,33 @@ func (s *Service) priceListModels(ctx context.Context) ([]PriceListModelDTO, err
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPriceListOverridesUnreadable, err)
 	}
-	base := pricing.Embedded()
-	if s.priceLists != nil {
-		pl, ok, err := s.priceLists.ActivePriceList(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("read active price list: %w", err)
-		}
-		if ok {
-			if base, err = pricing.FromJSON([]byte(pl.Body), priceListSource(pl)); err != nil {
-				return nil, fmt.Errorf("parse active price list: %w", err)
-			}
-		}
+	return overrides, nil
+}
+
+// activeTableStrict is the active price list (else the embedded snapshot); a
+// failed read or an unparseable stored body is an error, never the embedded
+// list.
+func (s *Service) activeTableStrict(ctx context.Context) (*pricing.Table, error) {
+	if s.priceLists == nil {
+		return pricing.Embedded(), nil
 	}
-	e := base.WithOverrides(overrides).Entries()
+	pl, ok, err := s.priceLists.ActivePriceList(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read active price list: %w", err)
+	}
+	if !ok {
+		return pricing.Embedded(), nil
+	}
+	base, err := pricing.FromJSON([]byte(pl.Body), priceListSource(pl))
+	if err != nil {
+		return nil, fmt.Errorf("parse active price list: %w", err)
+	}
+	return base, nil
+}
+
+// priceListModelDTOs merges the list entries and the overrides by id, sorted
+// by id. An override has no long-context tier.
+func priceListModelDTOs(e pricing.Entries) []PriceListModelDTO {
 	byID := make(map[string]*PriceListModelDTO, len(e.List)+len(e.Overrides))
 	for id, p := range e.List {
 		byID[id] = &PriceListModelDTO{ID: id, List: priceListModelPrices(p)}
@@ -322,7 +351,7 @@ func (s *Service) priceListModels(ctx context.Context) ([]PriceListModelDTO, err
 		out = append(out, *m)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
+	return out
 }
 
 // LoadPriceListFromURL fetches the list from the stored pricing_source_url
