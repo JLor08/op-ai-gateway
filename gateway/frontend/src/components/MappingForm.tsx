@@ -10,7 +10,12 @@ import {
   FormControlLabel,
   Typography,
 } from '@mui/material';
-import type { ApplicationStatus, CapabilityVerdictInput, PortalModelMapping } from '../api';
+import type {
+  ApplicationStatus,
+  CapabilityVerdictInput,
+  MappingReasoningInput,
+  PortalModelMapping,
+} from '../api';
 import type { Translation, PortalApi } from './shared/types';
 import { formatPortalError, parseMetricInput } from './shared/format';
 import { applicationStatusOptions, applicationStatusLabelByKey } from './shared/application';
@@ -26,6 +31,15 @@ import {
   type AudioConcurrencyLimit,
   type AudioMetricsForm,
 } from './shared/audioMetrics';
+import { kindTakesReasoningLevels } from './shared/reasoningLevels';
+import {
+  MappingReasoningField,
+  reasoningChanged,
+  reasoningFormSeed,
+  reasoningIncomplete,
+  reasoningInputFor,
+  type ReasoningFormState,
+} from './MappingReasoningField';
 
 /**
  * Everything the mask edits, named exactly like the mapping API's fields so a
@@ -82,6 +96,13 @@ export type MappingFormValues = {
   audio_ttfa_ms?: number;
   audio_realtime_concurrency?: number;
   audio_concurrency_limit?: string;
+  /**
+   * The "Reasoning-Stufen" field, emitted only when the operator changed it
+   * from the seed (MappingReasoningField's reasoningChanged), like
+   * capability_verdicts: re-stating a probed set would pin it as a manual
+   * row no probe overwrites. Never emitted for a kind without levels.
+   */
+  reasoning?: MappingReasoningInput;
 };
 
 const text = (n: number | undefined) => (n ? String(n) : '');
@@ -251,6 +272,7 @@ export function MappingForm({
   contextProbeDerived = false,
   row,
   appNameReadOnly = false,
+  reasoningKind,
   busy,
   onSubmit,
   onCancel,
@@ -299,6 +321,15 @@ export function MappingForm({
    * special-cases `server_agent`.
    */
   appNameReadOnly?: boolean;
+  /**
+   * The mapping's effective upstream kind: the application `type`, or for a
+   * server_agent mapping its runtime spec's `effective_type`. The
+   * "Reasoning-Stufen" field is shown only for a kind that carries levels
+   * (llama_cpp, vllm, llama_swap -- shared/reasoningLevels.ts), which is the
+   * rule the backend refuses `reasoning` by (400
+   * mapping.reasoning_unsupported_kind). Absent hides the field.
+   */
+  reasoningKind?: string;
   busy: boolean;
   onSubmit: (values: MappingFormValues) => void;
   onCancel: () => void;
@@ -407,6 +438,11 @@ export function MappingForm({
   const [audioSeed] = useState<AudioMetricsForm>(() => audioMetricsForm(row));
   const [audio, setAudio] = useState<AudioMetricsForm>(() => audioMetricsForm(row));
   const audioCountRef = useRef<HTMLInputElement>(null);
+  // The reasoning field: seed and value, lazy from `row` like the controls
+  // above. Two initializers, so the two objects never alias.
+  const showReasoning = kindTakesReasoningLevels(reasoningKind);
+  const [reasoningSeed] = useState<ReasoningFormState>(() => reasoningFormSeed(row));
+  const [reasoning, setReasoning] = useState<ReasoningFormState>(() => reasoningFormSeed(row));
 
   // Manual context-size probe: running state + whether this server is busy with
   // a benchmark/probe run (polled while editing so the button disables).
@@ -559,6 +595,13 @@ export function MappingForm({
       audioCountRef.current?.focus();
       return;
     }
+    // "Stufen festlegen" with nothing ticked names what is missing under the
+    // checkboxes; the save stops there rather than sending a 400.
+    if (showReasoning && reasoningIncomplete(reasoning)) return;
+    const reasoningBody: Pick<MappingFormValues, 'reasoning'> =
+      showReasoning && reasoningChanged(reasoning, reasoningSeed)
+        ? { reasoning: reasoningInputFor(reasoning) }
+        : {};
     onSubmit({
       gateway_model_name: gatewayName,
       app_model_name: appName,
@@ -566,6 +609,7 @@ export function MappingForm({
       ...metrics,
       ...audioMetricsBody(audio, audioSeed),
       ...capabilities,
+      ...reasoningBody,
       metrics_locked: metricsLocked,
     });
   }
@@ -1059,6 +1103,12 @@ export function MappingForm({
           <option value="yes">{t.mappingCapabilityYes}</option>
           <option value="no">{t.mappingCapabilityNo}</option>
         </SelectField>
+        {/* Reasoning levels: only for a kind that reads chat_template_kwargs
+            (llama.cpp, vLLM, llama-swap); elsewhere the gateway never sends a
+            level, so the field would claim an effect that does not exist. */}
+        {showReasoning && (
+          <MappingReasoningField t={t} row={row} value={reasoning} onChange={setReasoning} />
+        )}
         {/* metrics_locked stays a CHECKBOX: it is a policy flag over the
             numeric metrics, not a capability, and ADR-039 is explicit that it
             does not guard the capability table at all any more. */}

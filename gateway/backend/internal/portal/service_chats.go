@@ -13,6 +13,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -405,6 +406,11 @@ type ChatRunSettings struct {
 	// if the resolver deems it unreachable/under maintenance. Always false
 	// whenever ServerOverride is "" — see the self-heal in PrepareChatRun.
 	ServerOverrideForceUnreachable bool `json:"server_override_force_unreachable,omitempty"`
+	// ReasoningEffort is the canonical reasoning level the chat asked for ("" =
+	// the model's own default). It is self-healed in PrepareChatRun against the
+	// levels the chat model offers the owner NOW, and sent as the chat-completions
+	// reasoning_effort, which the gateway maps onto the mapping's levels.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	// Kind pins what this thread's runs are: "" (text, the default and every
 	// pre-existing chat), "image", "speech" or "transcription". It is established
 	// by the FIRST send and then forced by PrepareChatRun on every later send,
@@ -777,6 +783,13 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 	if req.Settings.ServerOverride == "" {
 		req.Settings.ServerOverrideForceUnreachable = false
 	}
+
+	// Self-heal the reasoning level the same way: a level the chat's model does
+	// not offer (the model was switched, or its levels changed or were removed)
+	// is silently cleared and the cleared settings are persisted below, never
+	// failing the run or sending a stale level. The owner's listing (Models)
+	// is the source of truth for "offers"; it is only read when a level is set.
+	req.Settings.ReasoningEffort = s.healReasoningEffort(ctx, owner, req.Settings)
 
 	// The stored kind wins over whatever the client submitted. doc.Settings is
 	// about to be REPLACED wholesale by the submitted settings (below), so the
@@ -1587,4 +1600,72 @@ func (s *Service) CommitVoiceTurn(ctx context.Context, owner auth.Token, chatID,
 	}
 	doc.Messages = append(doc.Messages, userMsg, assistantMsg)
 	return s.commitTurnWithRetention(ctx, chatID, row, doc, turn, status, newTurnFrom)
+}
+
+// healReasoningEffort returns the settings' reasoning level when the model the
+// run will use offers it, and "" otherwise. Blank in stays blank out without
+// reading any listing.
+//
+// Without a run-as token the owner's listing is the source of truth (a model
+// with no entry, or without the level, clears it). With one, the portal picker
+// offers levels from that token's scoped listing, so the heal reads the same
+// listing: the token is re-authorized as the owner's own (AuthorizeRunAsToken,
+// the gate every run-as path uses; a token that fails it clears the level), and
+// the model checked is the one the token's overrides send the run to. A model
+// the scoped listing does not carry at all (a remapped or unlisted target) keeps
+// the level: it cannot be judged there, and the gateway maps any canonical level
+// onto the mapping anyway. Only a model that IS listed without the level clears.
+func (s *Service) healReasoningEffort(ctx context.Context, owner auth.Token, settings ChatRunSettings) string {
+	effort := strings.TrimSpace(settings.ReasoningEffort)
+	if effort == "" {
+		return ""
+	}
+	principal, model, scoped := owner, settings.Model, false
+	if id := strings.TrimSpace(settings.RunAsTokenID); id != "" {
+		runAs, err := s.AuthorizeRunAsToken(ctx, owner, id)
+		if err != nil {
+			return ""
+		}
+		principal, model, scoped = runAs, runAsEffectiveModel(runAs, settings.Model), true
+	}
+	for _, m := range s.Models(ctx, principal).Data {
+		if m.ID != model {
+			continue
+		}
+		if modelOffersReasoningLevel(m, effort) {
+			return effort
+		}
+		return ""
+	}
+	if scoped {
+		return effort
+	}
+	return ""
+}
+
+// modelOffersReasoningLevel reports whether the listed model offers level.
+func modelOffersReasoningLevel(m ModelDTO, level string) bool {
+	return m.Reasoning != nil && slices.Contains(m.Reasoning.Levels, level)
+}
+
+// runAsEffectiveModel is the model a run-as token sends a request for model to:
+// an offered per-model alias stays itself (it is its own listing row), another
+// per-model rule wins with its target, then the catch-all, else the model.
+//
+// It is the portal's counterpart of gateway.resolveModelOverride
+// (internal/gateway/inference_handlers.go), which this package cannot import;
+// a change to the override order there belongs here too. It differs where
+// the portal needs a listing row rather than an upstream name: an offered
+// alias is kept as itself, and there is no Claude-alias step.
+func runAsEffectiveModel(runAs auth.Token, model string) string {
+	if rule, ok := runAs.ModelOverrideRules[model]; ok {
+		if rule.Offer || rule.To == "" {
+			return model
+		}
+		return rule.To
+	}
+	if runAs.ModelOverride != "" {
+		return runAs.ModelOverride
+	}
+	return model
 }

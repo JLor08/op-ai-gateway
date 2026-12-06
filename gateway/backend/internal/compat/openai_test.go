@@ -597,8 +597,8 @@ func TestParseOpenAIResponsesThreadsReasoning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if req.ReasoningEffort != "high" {
-		t.Fatalf("ReasoningEffort = %q, want high", req.ReasoningEffort)
+	if req.ReasoningEffort != "high" || req.ReasoningEffortSource != inference.ReasoningEffortSourceResponses {
+		t.Fatalf("ReasoningEffort = %q (source %q), want high from responses", req.ReasoningEffort, req.ReasoningEffortSource)
 	}
 	// Expect: user, assistant(tool_calls c1, reasoning attached), tool(c1), assistant("Done.", reasoning attached).
 	if len(req.Messages) != 4 {
@@ -797,4 +797,44 @@ func TestParseOpenAIChatContentWrongTypeReturnsError(t *testing.T) {
 	_, err := ParseOpenAIChatCompletions(raw)
 
 	requireInferenceError(t, err, "openai.content_unsupported")
+}
+
+// TestParseChatCompletionsReadsReasoningEffort pins that the chat-completions
+// parser reads `reasoning_effort` as written (trimmed) and marks its source,
+// and that a missing, blank or non-string value requests nothing and is never
+// rejected.
+func TestParseChatCompletionsReadsReasoningEffort(t *testing.T) {
+	cases := []struct {
+		name, field, want string
+	}{
+		{"low", `,"reasoning_effort":"low"`, "low"},
+		{"trimmed", `,"reasoning_effort":" high "`, "high"},
+		{"alias kept as written", `,"reasoning_effort":"none"`, "none"},
+		{"absent", ``, ""},
+		{"null", `,"reasoning_effort":null`, ""},
+		{"blank", `,"reasoning_effort":"  "`, ""},
+		{"non-string is ignored", `,"reasoning_effort":3`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]` + tc.field + `}`)
+			req, err := ParseOpenAIChatCompletions(raw)
+			if err != nil {
+				t.Fatalf("ParseOpenAIChatCompletions returned %v", err)
+			}
+			if req.ReasoningEffort != tc.want {
+				t.Fatalf("ReasoningEffort = %q, want %q", req.ReasoningEffort, tc.want)
+			}
+			wantSource := ""
+			if tc.want != "" {
+				wantSource = inference.ReasoningEffortSourceChat
+			}
+			if req.ReasoningEffortSource != wantSource {
+				t.Fatalf("ReasoningEffortSource = %q, want %q", req.ReasoningEffortSource, wantSource)
+			}
+			if req.ReasoningEffortViaTemplateKwargs {
+				t.Fatal("the parser must never set the template-kwargs directive")
+			}
+		})
+	}
 }

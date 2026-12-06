@@ -51,11 +51,13 @@ servers, models, launch specifications, users, and policies in a bilingual
 - One gateway model name can map to different backend model names per server;
   requests are translated between flavors when client and backend differ.
 - Works as the backend for coding agents: Codex (Responses API) and
-  Claude Code (Messages API) run against it unchanged; per API token, the
-  gateway can also offer Claude-compatible alias names for local models and
-  pass Claude Code's effort setting on to llama.cpp and vLLM, and show a
-  vendor subscription's usage limits in Claude Code (opt-in token format)
-  and in Codex, each only for tokens that switch on `send_usage_limits`.
+  Claude Code (Messages API) run against it unchanged. The reasoning effort
+  they request is mapped onto the per-model reasoning levels of llama.cpp,
+  vLLM and llama-swap models, which the gateway detects or an operator sets.
+  Per API token, the gateway can also offer Claude-compatible alias names for
+  local models, and show a vendor subscription's usage limits in Claude Code
+  (opt-in token format) and in Codex, each only for tokens that switch on
+  `send_usage_limits`.
 
 **Portal chat**
 

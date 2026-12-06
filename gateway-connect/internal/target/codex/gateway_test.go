@@ -42,7 +42,10 @@ type testGateway struct {
 func newTestGateway(t *testing.T) *testGateway {
 	t.Helper()
 	g := &testGateway{rows: []map[string]any{
-		{"id": "qwen3.8-27b-loaded", "context_length": 64000, "capabilities": map[string]any{"vision": true}},
+		{
+			"id": "qwen3.8-27b-loaded", "context_length": 64000, "capabilities": map[string]any{"vision": true},
+			"reasoning": map[string]any{"levels": []any{"off", "low", "high", "xhigh"}, "default": "xhigh"},
+		},
 	}}
 	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()

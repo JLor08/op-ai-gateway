@@ -272,6 +272,9 @@ export function MappingSection({
             serverId={server.id}
             contextProbePath={application.context_probe_path ?? ''}
             row={editRow}
+            // An ordinary application has no runtime spec: its own type is the
+            // mapping's effective kind, which gates the reasoning field.
+            reasoningKind={application.type}
             // An ordinary application has no runtime spec, so nothing else
             // writes its app_model_name: this screen owns BOTH names.
             busy={busy}

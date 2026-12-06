@@ -508,6 +508,18 @@ func (_d *RoutingStoreWithTracing) DeleteMappingCapability(ctx context.Context, 
 	return _d.Store.DeleteMappingCapability(ctx, mappingID, capability)
 }
 
+func (_d *RoutingStoreWithTracing) DeleteMappingReasoning(ctx context.Context, mappingID string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteMappingReasoning")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteMappingReasoning(ctx, mappingID)
+}
+
 func (_d *RoutingStoreWithTracing) DeleteModelGroup(ctx context.Context, id string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.DeleteModelGroup")
 	defer span.End()
@@ -758,6 +770,30 @@ func (_d *RoutingStoreWithTracing) MappingCapabilitiesForMappings(ctx context.Co
 		}
 	}()
 	return _d.Store.MappingCapabilitiesForMappings(ctx, mappingIDs)
+}
+
+func (_d *RoutingStoreWithTracing) MappingReasoning(ctx context.Context, mappingID string) (r1 _sourceRouting.ReasoningSetting, b1 bool, err error) {
+	ctx, span := Start(ctx, "routing.Store.MappingReasoning")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.MappingReasoning(ctx, mappingID)
+}
+
+func (_d *RoutingStoreWithTracing) MappingReasoningForMappings(ctx context.Context, mappingIDs []string) (m1 map[string]_sourceRouting.ReasoningSetting, err error) {
+	ctx, span := Start(ctx, "routing.Store.MappingReasoningForMappings")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.MappingReasoningForMappings(ctx, mappingIDs)
 }
 
 func (_d *RoutingStoreWithTracing) MappingsByApplication(ctx context.Context, applicationID string) (ma1 []_sourceRouting.ModelMapping, err error) {
@@ -2390,6 +2426,18 @@ func (_d *RoutingStoreWithTracing) UpsertMappingCapabilities(ctx context.Context
 		}
 	}()
 	return _d.Store.UpsertMappingCapabilities(ctx, mappingID, rows)
+}
+
+func (_d *RoutingStoreWithTracing) UpsertMappingReasoning(ctx context.Context, mappingID string, rs _sourceRouting.ReasoningSetting) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpsertMappingReasoning")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpsertMappingReasoning(ctx, mappingID, rs)
 }
 
 func (_d *RoutingStoreWithTracing) UpsertModelMappingCache(ctx context.Context, row _sourceRouting.ModelMappingCacheRow) (err error) {

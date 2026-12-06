@@ -178,6 +178,10 @@ export type ChatSettings = {
   // server-side on every run (PrepareChatRun), same as the token's.
   server_override: string;
   server_override_force_unreachable: boolean;
+  // The canonical reasoning level the chat asked for ("" or absent = the model's
+  // own default). Only meaningful for a model whose ModelOption.reasoning offers
+  // it; the store resets it on a model switch and the backend self-heals it.
+  reasoning_effort?: string;
   // The thread's pinned kind: "" (text — the default and every pre-existing
   // chat), "image", "speech" or "transcription". Established by the FIRST send and then
   // FORCED by the backend on every later send (PrepareChatRun), because the composer's
@@ -262,6 +266,8 @@ export type StartChatRunBody = {
     run_as_token_id: string;
     server_override: string;
     server_override_force_unreachable: boolean;
+    // Mirrors ChatSettings.reasoning_effort above ("" = the model's default).
+    reasoning_effort?: string;
     // Mirrors ChatSettings.kind above (this shape is the run POST body, which
     // is a separate declaration of the same settings). On a thread's FIRST
     // send this value establishes the pin; afterwards the backend ignores it

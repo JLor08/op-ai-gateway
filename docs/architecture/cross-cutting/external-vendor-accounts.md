@@ -2097,7 +2097,7 @@ snapshot; the MIT license of the data is in `THIRD-PARTY-NOTICES.md`.
   unpriced** and is skipped; an override is never skipped, whatever its price. An override has
   no long-context tier: it replaces the whole price, including the list's above-200k prices.
   `Entries` returns the active table's models for the browser below
-  ([ADR-129](../09-architecture-decisions.md#adr-129--price-overrides-match-along-the-lookup-chain-and-are-edited-in-the-price-browser)).
+  ([ADR-130](../09-architecture-decisions.md#adr-130--price-overrides-match-along-the-lookup-chain-and-are-edited-in-the-price-browser)).
 - **`CostUSD(tokens)`**: input, output, cache read and cache write tokens at their prices; a
   zero cache price falls back to the input price. A request whose prompt side (input + cache
   read + cache write) exceeds **200,000** tokens uses the above-200k input/output price where
@@ -2354,7 +2354,7 @@ from the principal limiter's energy `CostBudget`, which is unchanged.
 | `budget` | an admin, on a user or a service | what the principal spends on **any** vendor account | four `principal_limits` columns (`vendor_cost_budget`, `_currency`, `_period`, `vendor_cost_tolerance_pct`) |
 | `total` | the account's owner or a co-manager | the account's spend by **every** principal, the owner included | `vendor_account_cost_limits`, scope `total` |
 
-Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-124-migrations));
+Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-125-migrations));
 the account rows cascade with the account. Each limit has an `amount` above 0, a `currency`
 (`EUR` or `USD`, case-sensitive), a `period` (`day`, `week` or `month`, default `month`) and a
 `tolerance_pct` from 0 to 100 (default 10, and 0 is a hard cut). Anything else is
@@ -3302,7 +3302,7 @@ deliberate, named choice**, because `all: true` never covers a shared account (Â
 
 The policy is the token's `vendor_access` (wire) / `vendor_provider_access`
 (column, a JSON string on `api_tokens`, migration 85;
-[Data Model](../reference/data-model.md#4-migration-history-124-migrations)):
+[Data Model](../reference/data-model.md#4-migration-history-125-migrations)):
 
 ```json
 { "all": false,

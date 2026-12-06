@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MappingForm, type MappingFormValues } from './MappingForm';
 import { ToastProvider } from './shared/ToastProvider';
 import { messages, type Locale } from '../i18n';
+import { formatDate } from './shared/format';
 import type { BenchmarkStatus, PortalModelMapping } from '../api';
 import type { PortalApi } from './shared/types';
 
@@ -55,6 +56,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       contextProbePath?: string;
       contextProbeDerived?: boolean;
       benchmarkStatus?: () => Promise<BenchmarkStatus>;
+      reasoningKind?: string;
     } = {},
   ) {
     const submitted: MappingFormValues[] = [];
@@ -73,6 +75,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           contextProbeDerived={opts.contextProbeDerived}
           row={nextRow}
           appNameReadOnly={opts.appNameReadOnly}
+          reasoningKind={opts.reasoningKind}
           busy={false}
           onSubmit={(values) => submitted.push(values)}
           onCancel={() => {}}
@@ -1323,6 +1326,203 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(hint.textContent).not.toMatch(/0 = (unbekannt|unknown)/i);
       expect(hint.textContent).toContain(t.audioRealtimeConcurrency(0, 'performance'));
       expect(hint.textContent).toContain(t.audioRealtimeConcurrency(0, 'resources'));
+    });
+  });
+
+  describe(`MappingForm reasoning levels [${locale}]`, () => {
+    const probedAt = '2026-12-01T08:30:00Z';
+    const probed = () =>
+      makeMapping({
+        reasoning: {
+          levels: ['low', 'medium', 'high'],
+          default: 'high',
+          source: 'llama_cpp_props',
+          checked_at: probedAt,
+        },
+      });
+    const manual = () =>
+      makeMapping({
+        reasoning: {
+          levels: ['off', 'low', 'high', 'xhigh'],
+          default: 'high',
+          source: 'manual',
+          checked_at: probedAt,
+        },
+      });
+    const modeSelect = () => screen.getByRole('combobox', { name: t.mappingReasoning });
+
+    it('shows detected levels with source hint', () => {
+      renderForm({ row: probed(), reasoningKind: 'llama_cpp' });
+      expect(modeSelect().textContent).toBe(t.mappingReasoningModeAuto);
+      expect(
+        screen.getByText(t.mappingReasoningSourceProbed(formatDate(probedAt, '—'))),
+      ).toBeTruthy();
+      const detected = [
+        t.reasoningLevelLow,
+        t.reasoningLevelMedium,
+        t.mappingReasoningDefaultMark(t.reasoningLevelHigh),
+      ].join(', ');
+      expect(screen.getByText(t.mappingReasoningDetected(detected))).toBeTruthy();
+      // The probed set is shown, not offered for editing, while automatisch holds.
+      expect(screen.queryByRole('checkbox', { name: t.reasoningLevelLow })).toBeNull();
+      cleanup();
+
+      // A manual row seeds "Stufen festlegen" with its levels and says manuell.
+      renderForm({ row: manual(), reasoningKind: 'llama_cpp' });
+      expect(modeSelect().textContent).toBe(t.mappingReasoningModeLevels);
+      expect(screen.getByText(t.mappingReasoningSourceManual)).toBeTruthy();
+      expect(
+        (screen.getByRole('checkbox', { name: t.reasoningLevelOff }) as HTMLInputElement).checked,
+      ).toBe(true);
+      expect(
+        (screen.getByRole('checkbox', { name: t.reasoningLevelMedium }) as HTMLInputElement)
+          .checked,
+      ).toBe(false);
+      expect(screen.getByRole('combobox', { name: t.mappingReasoningDefault }).textContent).toBe(
+        t.reasoningLevelHigh,
+      );
+      cleanup();
+
+      // Nothing on file: automatisch, with the hint on what to do.
+      renderForm({ row: makeMapping(), reasoningKind: 'vllm' });
+      expect(modeSelect().textContent).toBe(t.mappingReasoningModeAuto);
+      expect(screen.getByText(t.mappingReasoningUnknownHint)).toBeTruthy();
+    });
+
+    it('submits manual levels and default', async () => {
+      const { submitted } = renderForm({ row: makeMapping(), reasoningKind: 'vllm' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelHigh }));
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelLow }));
+      // No default is suggested: "Wie Vorlage (nicht gesetzt)" until one is picked.
+      expect(screen.getByRole('combobox', { name: t.mappingReasoningDefault }).textContent).toBe(
+        t.mappingReasoningDefaultUnset,
+      );
+      expect(screen.getByText(t.mappingReasoningDefaultHint)).toBeTruthy();
+      await pickOption(t.mappingReasoningDefault, t.reasoningLevelLow);
+      await save();
+      expect(submitted).toHaveLength(1);
+      expect(submitted[0].reasoning).toEqual({
+        mode: 'levels',
+        levels: ['low', 'high'],
+        default: 'low',
+      });
+    });
+
+    it('submits manual levels without a default', async () => {
+      const { submitted } = renderForm({ row: makeMapping(), reasoningKind: 'llama_cpp' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelLow }));
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelXhigh }));
+      await save();
+      expect(submitted).toHaveLength(1);
+      expect(submitted[0].reasoning).toEqual({ mode: 'levels', levels: ['low', 'xhigh'] });
+    });
+
+    it('a probed set switched to "Stufen festlegen" starts without a default', async () => {
+      // An older build stored a derived default on the probed row; the
+      // operator's manual set starts from "Wie Vorlage" all the same.
+      const { submitted } = renderForm({ row: probed(), reasoningKind: 'llama_cpp' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      expect(screen.getByRole('combobox', { name: t.mappingReasoningDefault }).textContent).toBe(
+        t.mappingReasoningDefaultUnset,
+      );
+      await save();
+      expect(submitted[0].reasoning).toEqual({
+        mode: 'levels',
+        levels: ['low', 'medium', 'high'],
+      });
+    });
+
+    it('default select only offers checked levels', async () => {
+      renderForm({ row: makeMapping(), reasoningKind: 'llama_swap' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      // Nothing ticked yet: no default select, and the save is held back.
+      expect(screen.queryByRole('combobox', { name: t.mappingReasoningDefault })).toBeNull();
+      expect(screen.getByText(t.mappingReasoningLevelsRequired)).toBeTruthy();
+      for (const label of [t.reasoningLevelXhigh, t.reasoningLevelLow, t.reasoningLevelMedium]) {
+        fireEvent.click(screen.getByRole('checkbox', { name: label }));
+      }
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: t.mappingReasoningDefault }));
+      expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual([
+        t.mappingReasoningDefaultUnset,
+        t.reasoningLevelLow,
+        t.reasoningLevelMedium,
+        t.reasoningLevelXhigh,
+      ]);
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+
+      // A picked default stays while it is ticked; unticking it falls back
+      // to "Wie Vorlage", never to a guessed level.
+      await pickOption(t.mappingReasoningDefault, t.reasoningLevelXhigh);
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelLow }));
+      expect(screen.getByRole('combobox', { name: t.mappingReasoningDefault }).textContent).toBe(
+        t.reasoningLevelXhigh,
+      );
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelXhigh }));
+      expect(screen.getByRole('combobox', { name: t.mappingReasoningDefault }).textContent).toBe(
+        t.mappingReasoningDefaultUnset,
+      );
+    });
+
+    it('holds back a save of "Aus" alone with the German message', async () => {
+      const { submitted } = renderForm({ row: makeMapping(), reasoningKind: 'llama_cpp' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelOff }));
+      expect(screen.getByText(t.mappingReasoningOffOnly)).toBeTruthy();
+      await save();
+      expect(submitted).toHaveLength(0);
+      // A second level makes it valid.
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelHigh }));
+      expect(screen.queryByText(t.mappingReasoningOffOnly)).toBeNull();
+      await save();
+      expect(submitted).toHaveLength(1);
+    });
+
+    it('holds back a save of "Stufen festlegen" without a level', async () => {
+      const { submitted } = renderForm({ row: makeMapping(), reasoningKind: 'llama_cpp' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      await save();
+      expect(submitted).toHaveLength(0);
+    });
+
+    it('switching to automatisch sends mode auto', async () => {
+      const { submitted } = renderForm({ row: manual(), reasoningKind: 'llama_cpp' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeAuto);
+      await save();
+      expect(submitted[0].reasoning).toEqual({ mode: 'auto' });
+    });
+
+    it('switching to kein Reasoning sends mode none', async () => {
+      const { submitted } = renderForm({ row: probed(), reasoningKind: 'llama_cpp' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeNone);
+      await save();
+      expect(submitted[0].reasoning).toEqual({ mode: 'none' });
+    });
+
+    it('hides reasoning field for vendor servers', async () => {
+      for (const kind of ['vendor_openai', 'ollama', 'server_agent', 'custom', undefined]) {
+        const { submitted } = renderForm({ row: manual(), reasoningKind: kind });
+        expect(screen.queryByRole('combobox', { name: t.mappingReasoning })).toBeNull();
+        await save();
+        expect(submitted[0]).not.toHaveProperty('reasoning');
+        cleanup();
+      }
+    });
+
+    it('sends no reasoning when unchanged', async () => {
+      // A probed set left on automatisch is not pinned as a manual row.
+      const first = renderForm({ row: probed(), reasoningKind: 'llama_cpp' });
+      await save();
+      expect(first.submitted[0]).not.toHaveProperty('reasoning');
+      cleanup();
+
+      // A manual set ticked off and on again is no change either.
+      const second = renderForm({ row: manual(), reasoningKind: 'llama_cpp' });
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelXhigh }));
+      fireEvent.click(screen.getByRole('checkbox', { name: t.reasoningLevelXhigh }));
+      await save();
+      expect(second.submitted[0]).not.toHaveProperty('reasoning');
     });
   });
 }

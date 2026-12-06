@@ -194,6 +194,18 @@ const APIFlavorOpenAIResponses = "openai_responses"
 // Messages request (/v1/messages), the counterpart of APIFlavorOpenAIResponses.
 const APIFlavorAnthropicMessages = "anthropic_messages"
 
+// The values of Request.ReasoningEffortSource: the client field a reasoning
+// effort was read from.
+const (
+	// ReasoningEffortSourceChat is the chat-completions `reasoning_effort`.
+	ReasoningEffortSourceChat = "chat"
+	// ReasoningEffortSourceResponses is the Responses `reasoning.effort`.
+	ReasoningEffortSourceResponses = "responses"
+	// ReasoningEffortSourceAnthropic is the Messages `output_config.effort`
+	// or `thinking: {"type":"disabled"}`.
+	ReasoningEffortSourceAnthropic = "anthropic"
+)
+
 // OutputSchema asks a provider client for structured output: the model must
 // answer with JSON that matches Schema. Name labels the schema for the
 // upstream, Strict asks for strict schema adherence. Three clients
@@ -286,10 +298,21 @@ type Request struct {
 	Temperature  *float64 `json:"temperature,omitempty"`
 	// Stop holds stop sequences forwarded to the upstream verbatim; empty means none.
 	Stop []string `json:"stop,omitempty"`
-	// ReasoningEffort is the requested reasoning effort ("low"/"medium"/"high",
-	// from the Responses `reasoning.effort`); forwarded to the upstream as
-	// `reasoning_effort`. Empty means the upstream default.
+	// ReasoningEffort is the requested reasoning effort, as the client wrote it
+	// (trimmed): the chat `reasoning_effort`, the Responses `reasoning.effort`,
+	// or the Anthropic `output_config.effort` (`thinking: {"type":"disabled"}`
+	// reads as "off"). Empty means the upstream default. On the upstream copy
+	// the gateway reasoning policy (gateway.applyReasoningPolicy) replaces it
+	// with the level the routed mapping offers, or clears it.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// ReasoningEffortSource names the client field ReasoningEffort was read
+	// from: ReasoningEffortSourceChat, ReasoningEffortSourceResponses,
+	// ReasoningEffortSourceAnthropic, or "" for an internally set effort
+	// (decision emulation). The reasoning policy clears a chat or Anthropic
+	// effort on a target without per-mapping levels and keeps a Responses one,
+	// as before those fields were read. Internal only: set by the parsers,
+	// never parsed from or serialized to a client body.
+	ReasoningEffortSource string `json:"-"`
 	// ServerOverrideID, when non-empty, forces routing.Resolver to serve this request
 	// from exactly this AI-server id, bypassing resource-group provisioning, route
 	// affinity, and the maintenance-status routing exclusion — the gateway handler is
@@ -310,15 +333,26 @@ type Request struct {
 	// or serialized to a client body.
 	OutputSchema *OutputSchema `json:"-"`
 	// ReasoningEffortViaTemplateKwargs, when true alongside a non-empty
-	// ReasoningEffort, directs the OpenAI-compatible provider to ALSO send the
-	// effort as chat_template_kwargs.reasoning_effort (the top-level
-	// reasoning_effort is kept), so a chat-template-driven backend (Qwen on
-	// llama.cpp / vLLM) actually applies it. Internal only: set by the gateway
-	// effort policy (gateway.applyChatTemplateEffortPolicy) for an
-	// Anthropic-translate request whose resolved target reads chat_template_kwargs;
-	// never parsed from or serialized to a client body, so a direct OpenAI chat
-	// request that merely sets reasoning_effort stays top-level only.
+	// ReasoningEffort, directs the OpenAI-compatible provider to send the
+	// effort through chat_template_kwargs, so a chat-template-driven backend
+	// (llama.cpp, vLLM, llama-swap) actually applies it: a level as
+	// chat_template_kwargs.reasoning_effort (plus the top-level
+	// reasoning_effort), the level "off" as chat_template_kwargs.enable_thinking
+	// = false and no level anywhere (see ReasoningOffTopLevelNone for the
+	// top-level "none" llama.cpp also gets). Internal only: set by the
+	// gateway reasoning policy (gateway.applyReasoningPolicy) once the effort is
+	// mapped onto the routed mapping's levels; never parsed from or serialized
+	// to a client body.
 	ReasoningEffortViaTemplateKwargs bool `json:"-"`
+	// ReasoningOffTopLevelNone, when true alongside ReasoningEffort "off" and
+	// ReasoningEffortViaTemplateKwargs, adds the top-level reasoning_effort
+	// "none" beside chat_template_kwargs.enable_thinking = false. Set by the
+	// gateway reasoning policy for a llama.cpp kind only: llama.cpp's server
+	// turns a top-level none into enable_thinking=false itself and, for a
+	// template that lists none, renders kwargs reasoning_effort=none too
+	// (tools/server/server-common.cpp). vLLM validates reasoning_effort and
+	// llama-swap may front vLLM, so neither gets it. Internal only.
+	ReasoningOffTopLevelNone bool `json:"-"`
 	// LiveSession marks the resolve of a live-transcription session, which
 	// holds its instance's one live slot for its whole life. Routing then
 	// passes over an instance whose live slot is already held, and parks the

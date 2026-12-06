@@ -197,6 +197,51 @@ func TestIntegrationReusesExistingGatewayClearsOldAuthAndPreservesOptions(t *tes
 	r.requestsAre(modelsRequest())
 }
 
+// TestIntegrationCodexAcceptsEveryGatewayReasoningLevel installs a catalog
+// with all canonical levels ("off" as "none") and checks that Codex loads it
+// and applies the gateway's default as the effective effort.
+func TestIntegrationCodexAcceptsEveryGatewayReasoningLevel(t *testing.T) {
+	r := newCodexRig(t)
+	r.gw.setRows(map[string]any{"id": "local-reasoning", "context_length": 8192, "reasoning": map[string]any{
+		"levels":  []any{"off", "minimal", "low", "medium", "high", "xhigh", "max"},
+		"default": "max",
+	}})
+	r.mustSetup()
+	r.mustContain("config.toml", `model = "local-reasoning"`, `model_reasoning_effort = "max"`)
+	effective, err := AppServerRequest(context.Background(), r.bin, r.path("model_catalog-local.json"),
+		"config/read", map[string]any{"includeLayers": false}, 30*time.Second, codexEnv(r.home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg := effective["config"].(map[string]any); cfg["model_reasoning_effort"] != "max" {
+		t.Fatalf("effective effort %v", cfg["model_reasoning_effort"])
+	}
+}
+
+// TestIntegrationCodexAcceptsLevelsWithoutDefault installs a catalog entry
+// with reasoning levels and default_reasoning_level null (the gateway
+// publishes no default) and checks that Codex loads it, and that setup
+// leaves no effort configured, so Codex sends none and the backend's own
+// default applies.
+func TestIntegrationCodexAcceptsLevelsWithoutDefault(t *testing.T) {
+	r := newCodexRig(t)
+	r.gw.setRows(map[string]any{"id": "local-nodefault", "context_length": 8192, "reasoning": map[string]any{
+		"levels": []any{"off", "low", "high", "xhigh"},
+	}})
+	r.mustSetup()
+	r.mustContain("config.toml", `model = "local-nodefault"`)
+	r.mustNotContain("config.toml", "model_reasoning_effort")
+	r.mustContain("model_catalog-local.json", `"default_reasoning_level": null`)
+	effective, err := AppServerRequest(context.Background(), r.bin, r.path("model_catalog-local.json"),
+		"config/read", map[string]any{"includeLayers": false}, 30*time.Second, codexEnv(r.home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg := effective["config"].(map[string]any); cfg["model"] != "local-nodefault" || cfg["model_reasoning_effort"] != nil {
+		t.Fatalf("effective model %v effort %v, want local-nodefault and no effort", cfg["model"], cfg["model_reasoning_effort"])
+	}
+}
+
 func TestIntegrationNonreasoningModelRemovesIncompatibleOldEffort(t *testing.T) {
 	r := newCodexRig(t)
 	r.gw.setRows(map[string]any{"id": "local-direct", "context_length": 8192})

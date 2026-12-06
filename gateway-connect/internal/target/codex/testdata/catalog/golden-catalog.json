@@ -208,25 +208,8 @@
     {
       "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
       "model_messages": null,
-      "default_reasoning_level": "xhigh",
-      "supported_reasoning_levels": [
-        {
-          "effort": "none",
-          "description": "Thinking aus: direkte Antwort ohne Reasoning."
-        },
-        {
-          "effort": "low",
-          "description": "Geringer Reasoning-Aufwand: auf Geschwindigkeit und Kosten optimiert."
-        },
-        {
-          "effort": "medium",
-          "description": "Mittlerer Reasoning-Aufwand: ausgewogen zwischen Genauigkeit und Geschwindigkeit."
-        },
-        {
-          "effort": "xhigh",
-          "description": "Sehr hoher Reasoning-Aufwand: gründliche Analyse komplexer Aufgaben; Qwen-Standard."
-        }
-      ],
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
       "shell_type": "shell_command",
       "supported_in_api": true,
       "additional_speed_tiers": [],
@@ -265,25 +248,8 @@
     {
       "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
       "model_messages": null,
-      "default_reasoning_level": "xhigh",
-      "supported_reasoning_levels": [
-        {
-          "effort": "none",
-          "description": "Thinking aus: direkte Antwort ohne Reasoning."
-        },
-        {
-          "effort": "low",
-          "description": "Geringer Reasoning-Aufwand: auf Geschwindigkeit und Kosten optimiert."
-        },
-        {
-          "effort": "medium",
-          "description": "Mittlerer Reasoning-Aufwand: ausgewogen zwischen Genauigkeit und Geschwindigkeit."
-        },
-        {
-          "effort": "xhigh",
-          "description": "Sehr hoher Reasoning-Aufwand: gründliche Analyse komplexer Aufgaben; Qwen-Standard."
-        }
-      ],
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
       "shell_type": "shell_command",
       "supported_in_api": true,
       "additional_speed_tiers": [],
@@ -319,23 +285,23 @@
     {
       "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; help the user complete their requested work.\nRule one.\n\nRule \"two\" — ünïcode.",
       "model_messages": null,
-      "default_reasoning_level": "xhigh",
+      "default_reasoning_level": "high",
       "supported_reasoning_levels": [
         {
           "effort": "none",
-          "description": "Thinking aus: direkte Antwort ohne Reasoning."
+          "description": "Kein Reasoning; direkte Antwort"
         },
         {
           "effort": "low",
-          "description": "Geringer Reasoning-Aufwand: auf Geschwindigkeit und Kosten optimiert."
+          "description": "Weniger Reasoning-Aufwand"
         },
         {
-          "effort": "medium",
-          "description": "Mittlerer Reasoning-Aufwand: ausgewogen zwischen Genauigkeit und Geschwindigkeit."
+          "effort": "high",
+          "description": "Hoher Reasoning-Aufwand"
         },
         {
           "effort": "xhigh",
-          "description": "Sehr hoher Reasoning-Aufwand: gründliche Analyse komplexer Aufgaben; Qwen-Standard."
+          "description": "Sehr hoher Reasoning-Aufwand"
         }
       ],
       "shell_type": "shell_command",
@@ -361,7 +327,7 @@
       "supports_image_detail_original": false,
       "supports_search_tool": false,
       "use_responses_lite": false,
-      "supports_reasoning_effort_updates": false,
+      "supports_reasoning_effort_updates": true,
       "slug": "qwen3.8-best-loaded",
       "display_name": "Qwen 3.8 Best Loaded",
       "priority": 10,

@@ -452,6 +452,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'portal.chat_run_active': 'errorChatRunActive',
   'portal.chat_run_limit': 'errorChatRunLimit',
   'mapping.capability_reserved': 'errorMappingCapabilityReserved',
+  'mapping.reasoning_unsupported_kind': 'errorMappingReasoningUnsupportedKind',
   // A metric edit the gateway cannot store (portal.ErrMappingMetricInvalid,
   // portal_mapping_endpoints.go): a negative text metric and, since #340, an
   // invalid audio metric -- a negative value, or a real-time concurrency

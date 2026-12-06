@@ -649,7 +649,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -709,7 +709,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -878,7 +878,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1090,7 +1090,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1305,7 +1305,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-124-migrations),
+[§4](reference/data-model.md#4-migration-history-125-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1531,7 +1531,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-124-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-125-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1678,7 +1678,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-124-migrations),
+[§4](reference/data-model.md#4-migration-history-125-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3649,7 +3649,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-124-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-125-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3889,7 +3889,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-124-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-125-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4921,10 +4921,12 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
+
+**Status: superseded by [ADR-129](#adr-129--reasoning-levels-are-a-per-mapping-setting-the-gateway-maps-every-requested-effort-onto).** The per-token opt-in, the verbatim forwarding and the llama.cpp/vLLM-only scope below no longer hold: the effort is always read, mapped onto per-mapping reasoning levels and covers llama-swap too, and `claude_effort_compatibility` is a retired no-op. What survives is (a), delivery as `chat_template_kwargs.reasoning_effort`, and the shape of the native edit (d) with its `400 messages.invalid_output_config`. The text is kept as the history of those decisions.
 
 **Context:** Claude Code states its reasoning effort (`/effort low|medium|xhigh`)
 as `output_config.effort` on every Messages request. A local Qwen served by
@@ -5043,12 +5045,12 @@ it on the alias flag, or folding both into one setting** — they are independen
 decisions with different authority.
 
 → [API Compatibility & Inference
-§9.2](cross-cutting/compatibility-and-inference.md#92-claude-code-reasoning-effort-compatibility),
+§9.2](cross-cutting/compatibility-and-inference.md#92-per-model-reasoning-levels),
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations),
-[HTTP API Surface](reference/api-surface.md#claude-code-effort-compatibility).
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations),
+[HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
 
@@ -5194,7 +5196,7 @@ opt-in and owner-credentialed).
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-124-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-125-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7708,7 +7710,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-124-migrations),
+[Data Model](reference/data-model.md#4-migration-history-125-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7931,7 +7933,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-124-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-125-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8072,7 +8074,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-124-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-125-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8336,7 +8338,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-124-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-125-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12208,7 +12210,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13689,7 +13691,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-124-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-125-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13738,7 +13740,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-124-migrations).
+  [Data model](reference/data-model.md#4-migration-history-125-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14465,7 +14467,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-124-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-125-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14552,7 +14554,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-124-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-125-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14651,7 +14653,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-124-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-125-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14755,7 +14757,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 - **`cost_eur` stays energy**, and budgets and limits stay energy-only. The portal shows
   one combined column; the data model keeps the two figures apart.
 
-**Amended by [ADR-129](#adr-129--price-overrides-match-along-the-lookup-chain-and-are-edited-in-the-price-browser) (override matching).** An override is no longer matched by exact name only: it is checked before the list entry at every candidate of the lookup chain (exact, `<provider>/`, prefix-stripped, date-stripped), and is edited in the System settings price browser.
+**Amended by [ADR-130](#adr-130--price-overrides-match-along-the-lookup-chain-and-are-edited-in-the-price-browser) (override matching).** An override is no longer matched by exact name only: it is checked before the list entry at every candidate of the lookup chain (exact, `<provider>/`, prefix-stripped, date-stripped), and is edited in the System settings price browser.
 
 **Amended by [ADR-127](#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback) (vendor cost limits).** `cost_eur` and `CostBudget` stay energy-only, but vendor cost now has limits of its own: an admin vendor budget per user or service, and an owner's per-user and total caps per account. They read the same read-time vendor cost as the cost column and are enforced after resolve, apart from `PrincipalLimiter`.
 
@@ -14784,7 +14786,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14848,7 +14850,7 @@ counter) but no per-request cost, and the gateway sees only its own share of the
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations).
 
 ## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
 
@@ -14966,7 +14968,7 @@ value would refuse on a figure that may itself be off.
 [Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
 and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
 [HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations).
 
 ## ADR-128 — Comparison cost is priced at read time on the server, with the API cache split simulated per conversation chain
 
@@ -15075,9 +15077,41 @@ reports reads but never writes. Only the Anthropic sources report both.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-124-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-125-migrations).
 
-## ADR-129 — Price overrides match along the lookup chain and are edited in the price browser
+## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
+
+**Context:** Qwen 4 arrived with levels (`off`, `low`, `high`, `xhigh`, default `high`, no `medium`) that differ from Qwen 3.8's (`low`, `medium`, `xhigh`), and a value the chat template does not know makes the backend fail. [ADR-059](#adr-059--claude-code-effort-is-delivered-as-a-chat-template-kwarg-on-both-paths-for-llamacpp-and-vllm-and-is-a-management-only-token-setting) forwarded Claude Code's effort verbatim for opted-in tokens and nothing else read an effort: OpenAI chat `reasoning_effort` was ignored on translation, the portal chat could not send one, and gateway-connect hard-coded Qwen 3.8's levels by model name. Each decision below has a cheaper obvious answer that is wrong in a way no happy-path test would catch.
+
+**(a) The levels are a property of the mapping (a table next to the capabilities), not of the model and not capability rows.** `model_mapping_reasoning` (migration 125) holds ordered levels, an optional default, a source and `checked_at`, one row per mapping. Levels originate on the server that serves the model, which is where the probe runs, so a per-mapping row writes where the probe reads, reuses the capability rank rule (`manual` outranks `llama_cpp_props`) and represents different backend builds behind one model. A setting on the model fits automatic detection badly (the probe runs per server); yes/no capability rows (`reasoning_low`, ...) do not fit an order or a default and need a new capability per level. The absence of a row is "automatic"; an empty `levels` array is the operator's explicit "no reasoning".
+
+**(b) One canonical order and a nearest-level mapping, never a pass-through.** `off < minimal < low < medium < high < xhigh < max`, `none` and `disabled` as aliases of `off`. A requested level is used when offered; `off` without an `off` level becomes the lowest level; otherwise the nearest non-`off` level, the higher one on a tie. A request must never fail because of the effort, so an unknown or unoffered value is mapped or dropped, never forwarded. Without levels (explicit none, never probed, unreadable row) the effort is dropped.
+
+**(c) The default is optional and means what runs when no effort is requested; detection never invents one.** A published default is a promise: on a covered mapping with levels, a request that names no effort (or an unknown string) is sent the default as if it had been requested, and a mapping without a default sends nothing, so the backend's template default applies. The app-health `/props` probe reads `chat_template_caps.reasoning_effort_levels`; no server-agent change and no agent version bump, so the agent-reported capability path carries no reasoning. A probed `none` is canonicalised to `off` (llama.cpp turns it into `enable_thinking=false`, which makes Qwen 4's off automatic). `/props` has no template default and no toggle field, so a probed row stores **no default**: a derived one would now be sent on every request that names none, overriding the template's own default with a guess. `off` appears only from a listed `none` or a manual entry. The mapping form's default starts as „Wie Vorlage (nicht gesetzt)“. A manual row is never overwritten, and "automatisch" deletes the row so the next probe may write.
+
+**(d) The covered set is llama.cpp, vLLM and llama-swap, selected by the resolved target's effective kind.** llama-swap joins because it fronts llama-server (or vLLM), forwards `chat_template_kwargs` and is probed through the `{model}` `/props` path. The set is `routing.KindUsesChatTemplateKwargs`, asked of `Target.Provider` or, for `server_agent`, `Target.LiveProgressSpecType` (`routing.EffectiveMappingKind` on the mapping side). Mode `auto` is accepted on every kind (it clears a stale row); `levels` and `none` are refused on an uncovered kind. Every other target keeps its earlier behavior, except that the newly read sources (chat `reasoning_effort`, Anthropic `output_config` / `thinking`) are cleared on it.
+
+**(e) Sending: a level is a kwarg, `off` is `enable_thinking=false` (plus the top-level `none` for llama.cpp), and never a level beside it.** A non-`off` level goes as `chat_template_kwargs.reasoning_effort` (plus the top-level field on translation). `off` goes as `chat_template_kwargs.enable_thinking=false`, because llama.cpp rejects `enable_thinking: false` beside a level. To a llama.cpp kind the top-level `reasoning_effort: "none"` goes with it: llama.cpp's `oaicompat_chat_params_parse` (`tools/server/server-common.cpp`) sets `enable_thinking=false` for a top-level `none` and, when the template's probed levels list `none` (Qwen 4), also sets the kwargs `reasoning_effort` to `none`, the off case such a template renders; `enable_thinking` alone does not reach it. vLLM validates `reasoning_effort` and llama-swap may front vLLM, so they get the kwargs alone. A top-level `reasoning_effort` of `off` is never forwarded. On native passthrough the gateway rewrites the body: it always removes the client's four effort fields and writes only the resolved result (the default on a Responses or Messages relay that requests none), and it removes `thinking: {"type":"disabled"}` only when it writes a value into the kwargs (on a mapping without levels it is the client's own native off switch and stays, or thinking would silently turn on). A client `chat_template_kwargs.enable_thinking` stays: `false` gets nothing more written, `true` gets the resolved level beside it (never `off`). The existing conflict `400 messages.invalid_output_config` stays, now for every token; its non-object-kwargs case fires only when a requested level is about to be written.
+
+**(f) Aggregation is fail-closed, and a group follows its own priority.** A model offered by several mappings shows the intersection of their levels; a covered mapping with no row or an explicit none empties it, like Vision and Image, so an older backend is fixed by manual entry. The default is the common default when all agree on a non-empty one; otherwise the first member's default mapped onto the intersection, or none when the first member has none. A model group aggregates its members in `OrderedOfferableMembers` order (the group's own priority), not alphabetically, and a member with no covered view empties the group.
+
+**(g) The token switch is retired as a no-op, and the setting is read per request without a cache.** `claude_effort_compatibility` is no longer consulted anywhere; the column stays (no destructive migration), the token API still accepts and returns it as a deprecated field and it stays management-only to set. `reasoningFor` reads the mapping row on every covered translate request (a default can apply with or without an effort) and on a covered JSON native passthrough relay whose answer can change the body (a requested level, or a Responses or Messages relay where a default may apply), at about 10 microseconds on SQLite and one query on PostgreSQL, because a cache would delay an operator's manual change and the request path already makes a couple of dozen routing reads. Covered native bodies are therefore decoded, and re-marshalled when changed: value-identical, with possible key reordering and HTML escaping and lossless numbers.
+
+**(h) Clients read the setting instead of hard-coding it.** `/v1/models` and the LM Studio listing publish `reasoning`; the portal chat offers a per-chat level and heals a stored level the run-as token's model does not offer; the gateway-connect Codex catalog takes its levels from the listing (`off` becomes Codex's `none`), writes `default_reasoning_level: null` when the gateway publishes no default (no fallback guess; the old Qwen 3.8 `xhigh` default needs a manual default on its mapping now), and keeps an entry's old levels when the gateway stops reporting `reasoning`.
+
+**Consequence.** A covered translate request pays one primary-key read, and a covered JSON native relay pays one body decode (plus the read and a re-marshal when its answer can change the body). A backend that reports no levels has none until an operator enters them, a model on the `{model}` probe path that was never loaded has none until it is, a probed row publishes no default until an operator sets one, and a stale probe after a backend upgrade persists until the next app-health cycle. The deployed template still decides what a delivered level does; the gateway only guarantees it is one the mapping lists. That llama.cpp renders Qwen 4's off case from the top-level `none` is read from its source, not yet verified on hardware.
+
+**Rejected:** **A setting on the model** — the probe runs per server. — **Yes/no capability rows per level** — no order, no default. — **Forwarding the requested level verbatim** — a level the template does not know fails the request. — **Deriving a default from a probe** — the gateway would send its guess on every request that names no level, overriding the template's own default. — **Publishing a default the gateway does not send** — clients would display a level that does not run. — **The top-level `none` to vLLM** — vLLM validates `reasoning_effort`. — **Sending `enable_thinking: false` with an effort** — llama.cpp rejects it. — **A shared cache of the row** — a manual change would lag. — **Keeping the token switch** — it gates nothing a mapping's levels do not already decide. — **Removing the column** — a destructive migration for no gain.
+
+→ [API Compatibility & Inference §9.2](cross-cutting/compatibility-and-inference.md#92-per-model-reasoning-levels),
+[Security, Authentication & Authorization
+§4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
+[HTTP API Surface](reference/api-surface.md#reasoning-levels),
+[Data Model](reference/data-model.md#4-migration-history-125-migrations),
+[Building Block View](05-building-block-view.md),
+[Risks & Technical Debt](11-risks-and-technical-debt.md).
+
+## ADR-130 — Price overrides match along the lookup chain and are edited in the price browser
 
 **Context:** [ADR-125](#adr-125--vendor-cost-is-priced-at-read-time-from-an-embedded-litellm-snapshot-plus-admin-overrides-and-stays-out-of-energy-cost-and-budgets)
 let an admin override a model's price, matched by exact model name only. That was hard to use:
