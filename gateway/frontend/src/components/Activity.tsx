@@ -42,6 +42,7 @@ import {
   type ActivityStatusFilter,
 } from './ActivityToolbar';
 import { ColumnMenu } from './ColumnMenu';
+import { localBoundToUTC } from './activityTimeBounds';
 import { usePreference } from './shared/preferences';
 import { useColumnSettings } from './shared/useColumnSettings';
 import {
@@ -311,19 +312,20 @@ export function Activity({ t, api, role, onUnauthorized }: Readonly<ActivityProp
       compare_model: compareModel || undefined,
       // Custom mode replaces the preset lower bound with an absolute from/to window
       // (range=all so the preset doesn't also clip) and sends the bounds UNGATED.
-      // Every preset keeps the existing behavior byte-identical: the range preset
-      // plus the per-column created_at datetime filter (only while that column is
-      // visible, ANDed on top).
+      // Every preset keeps the range preset plus the per-column created_at datetime
+      // filter (only while that column is visible, ANDed on top). Both kinds of
+      // bound are the browser's local wall clock (as the table shows created_at)
+      // and go out as UTC instants; the upper one covers its whole last minute.
       ...(range === 'custom'
         ? {
             range: 'all' as const,
-            time_from: customRange.from || undefined,
-            time_to: customRange.to || undefined,
+            time_from: localBoundToUTC(customRange.from),
+            time_to: localBoundToUTC(customRange.to, true),
           }
         : {
             range,
-            time_from: visibleColumnIds.has('created_at') ? timeFrom : '',
-            time_to: visibleColumnIds.has('created_at') ? timeTo : '',
+            time_from: visibleColumnIds.has('created_at') ? localBoundToUTC(timeFrom) : undefined,
+            time_to: visibleColumnIds.has('created_at') ? localBoundToUTC(timeTo, true) : undefined,
           }),
       ...textParams,
       ...numericParams,
