@@ -124,7 +124,9 @@ func MapReasoningLevel(requested string, levels []string) (string, bool) {
 }
 
 // ProbedReasoningDefault picks the default for probed levels: the template
-// default if offered, else the highest level up to high, else the lowest.
+// default if offered (off only when the template itself says so), else the
+// highest non-off level up to high, else the lowest non-off level. It never
+// derives off, which would silently disable thinking by default.
 func ProbedReasoningDefault(levels []string, templateDefault string) string {
 	if len(levels) == 0 {
 		return ""
@@ -138,6 +140,9 @@ func ProbedReasoningDefault(levels []string, templateDefault string) string {
 	for _, l := range levels {
 		r := reasoningRank(l)
 		if r < 0 {
+			continue
+		}
+		if l == "off" {
 			continue
 		}
 		if r <= highRank && r > bestRank {

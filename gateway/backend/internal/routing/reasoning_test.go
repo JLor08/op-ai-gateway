@@ -56,6 +56,12 @@ func TestMapReasoningLevelSingle(t *testing.T) {
 	})
 }
 
+func TestMapReasoningLevelOffHigh(t *testing.T) {
+	assertMap(t, []string{"off", "high"}, map[string]string{
+		"off": "off", "minimal": "high", "medium": "high", "max": "high",
+	})
+}
+
 func TestMapReasoningLevelEmptyOrUnknown(t *testing.T) {
 	if _, ok := MapReasoningLevel("high", nil); ok {
 		t.Error("empty levels must give ok=false")
@@ -103,6 +109,9 @@ func TestProbedReasoningDefault(t *testing.T) {
 		{[]string{"low", "high", "xhigh"}, "xhigh", "xhigh"},
 		{[]string{"xhigh", "max"}, "", "xhigh"},
 		{[]string{"low", "medium"}, "", "medium"},
+		{[]string{"off", "xhigh"}, "", "xhigh"},
+		{[]string{"off", "low", "high"}, "", "high"},
+		{[]string{"off", "low", "high"}, "off", "off"},
 		{nil, "high", ""},
 	}
 	for _, c := range cases {
