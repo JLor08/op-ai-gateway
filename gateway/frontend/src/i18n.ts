@@ -16,6 +16,7 @@ type PortalMessageValue =
   | ((a: AudioConcurrencyLimit | '') => string)
   | ((a: number, b: AudioConcurrencyLimit | '') => string)
   | ((a: number, b: number, c: number | null) => string)
+  | ((a: number, b: number, c: number) => string)
   | ((a: string, b: string, c: string) => string)
   | ((a: string, b: string, c: string, d: string, e: boolean) => string)
   | ((a: string, b: number, c: number) => string)
@@ -3282,23 +3283,66 @@ const de = {
   settingsEnergyWhPerToken: 'Standard Wh/Token',
   errorSystemPriceOverridesInvalid:
     'Ungültige Modellpreisliste: Jedes Modell braucht nicht-negative Eingabe- und Ausgabepreise',
-  settingsModelPricesTitle: 'Modellpreise (USD pro 1 Mio. Token)',
-  settingsModelPricesHelp:
-    'Überschreibt die mitgelieferte Preisliste für einzelne Modelle. Eingabe und Ausgabe sind Pflicht, Cache-Preise optional.',
+  errorPriceListInvalid: 'Die Preisliste enthält keine verwendbaren Modelle',
+  errorPriceListTooLarge: 'Die Preisliste überschreitet das Limit von 20 MB',
+  errorPriceListFetchFailed: 'Die Preisliste konnte nicht von der Quell-URL geladen werden',
+  errorPriceListUnavailable: 'Diese Installation kann keine Preisliste speichern',
+  errorPriceListFailed: 'Die Preislisten-Aktion ist fehlgeschlagen',
+  errorPriceListOverridesUnreadable:
+    'Die gespeicherten Modellpreis-Overrides sind nicht lesbar. Löschen Sie sie, um sie neu anzulegen.',
+  errorSystemPricingSourceUrlInvalid:
+    'Die Preislisten-URL muss eine absolute http- oder https-URL sein',
   settingsModelPricesModel: 'Modell',
   settingsModelPricesInput: 'Eingabe',
   settingsModelPricesOutput: 'Ausgabe',
   settingsModelPricesCacheRead: 'Cache lesen',
   settingsModelPricesCacheWrite: 'Cache schreiben',
-  settingsModelPricesAdd: 'Zeile hinzufügen',
-  settingsModelPricesRemove: 'Zeile entfernen',
-  settingsModelPricesInvalid:
+  settingsPriceBrowserOpen: 'Modelle & Preise',
+  settingsPriceBrowserOverrideCount: (count: number) =>
+    count === 1 ? '1 Override aktiv' : `${count} Overrides aktiv`,
+  settingsPriceBrowserTitle: 'Modelle & Preise (USD pro 1 Mio. Token)',
+  settingsPriceBrowserSearch: 'Modell suchen',
+  settingsPriceBrowserOverridesOnly: 'Nur Overrides',
+  settingsPriceBrowserAbove200k: '>200k Ein/Aus',
+  settingsPriceBrowserState: 'Status',
+  settingsPriceBrowserOverrideChip: 'Override',
+  settingsPriceBrowserList: (text: string) => `Liste: ${text}`,
+  settingsPriceBrowserNoPrice: 'kein Preis',
+  settingsPriceBrowserCacheFallback: 'wie Eingabe',
+  settingsPriceBrowserBareHint: (name: string) => `Anfragen ohne Präfix nutzen die Zeile ‚${name}‘`,
+  settingsPriceBrowserDatedHint: (ids: string) =>
+    `Gilt nicht für Anfragen auf gelistete Versionen (${ids}); dafür die jeweilige Zeile überschreiben`,
+  settingsPriceBrowserFieldFor: (label: string, model: string) => `${label} für ${model}`,
+  settingsPriceBrowserActions: 'Aktionen',
+  settingsPriceBrowserStagedSummary: (changed: number, removed: number, added: number) =>
+    [
+      changed > 0 ? `${changed} geändert` : '',
+      removed > 0 ? `${removed} entfernt` : '',
+      added > 0 ? `${added} hinzugefügt` : '',
+    ]
+      .filter(Boolean)
+      .join(', '),
+  settingsPriceBrowserClearOverrides: 'Gespeicherte Overrides löschen',
+  settingsPriceBrowserClearOverridesTitle: 'Gespeicherte Overrides löschen?',
+  settingsPriceBrowserClearOverridesBody:
+    'Alle gespeicherten Modellpreis-Overrides werden entfernt. Das lässt sich nicht rückgängig machen; den gespeicherten Wert können Sie vorher aus den Systemeinstellungen kopieren. Die Preisliste bleibt unverändert.',
+  settingsPriceBrowserCleared: 'Gespeicherte Overrides gelöscht',
+  settingsPriceBrowserEdit: 'Bearbeiten',
+  settingsPriceBrowserApply: 'Übernehmen',
+  settingsPriceBrowserEditCancel: 'Eingabe verwerfen',
+  settingsPriceBrowserRemoveOverride: 'Override entfernen',
+  settingsPriceBrowserAddModel: 'Modell hinzufügen',
+  settingsPriceBrowserEmpty: 'Keine Modelle',
+  settingsPriceBrowserClose: 'Schließen',
+  settingsPriceBrowserSaved: 'Overrides gespeichert',
+  settingsPriceBrowserNoLongTier: 'kein Long-Context-Tarif',
+  settingsPriceBrowserDiscardTitle: 'Ungespeicherte Änderungen verwerfen?',
+  settingsPriceBrowserDiscard: 'Verwerfen',
+  settingsPriceBrowserInvalid:
     'Jede Zeile braucht einen eindeutigen Modellnamen sowie Eingabe- und Ausgabepreis (nicht negativ).',
-  settingsPriceListSnapshot: (commit: string, date: string) =>
-    `Preisliste: LiteLLM ${commit}, ${date}`,
   settingsPriceListTitle: 'Preisliste',
   settingsPriceListIntro:
-    'Die Preisliste für Vendor-Modelle. Ohne eigene Liste gilt der eingebaute LiteLLM-Stand; eine geladene Liste ersetzt ihn, eigene Modellpreise darunter gelten weiterhin vorrangig.',
+    'Die Preisliste für Vendor-Modelle. Ohne eigene Liste gilt der eingebaute LiteLLM-Stand; eine geladene Liste ersetzt ihn, eigene Modellpreise (Overrides), die Sie unter „Modelle & Preise“ pflegen, gelten weiterhin vorrangig.',
   settingsPriceListSourceBuiltin: (ref: string, date: string) =>
     `Eingebaut: LiteLLM ${ref}, Stand ${date}`,
   settingsPriceListSourceUrl: (ref: string, date: string) => `Geladen von ${ref} am ${date}`,
@@ -7684,23 +7728,66 @@ const en: PortalMessages = {
   settingsEnergyWhPerToken: 'Default Wh/token',
   errorSystemPriceOverridesInvalid:
     'Invalid model price list: each model needs non-negative input and output prices',
-  settingsModelPricesTitle: 'Model prices (USD per 1M tokens)',
-  settingsModelPricesHelp:
-    'Overrides the bundled price list for individual models. Input and output are required, cache prices optional.',
+  errorPriceListInvalid: 'The price list contains no usable models',
+  errorPriceListTooLarge: 'The price list exceeds the 20 MB limit',
+  errorPriceListFetchFailed: 'The price list could not be loaded from the source URL',
+  errorPriceListUnavailable: 'This deployment cannot store a price list',
+  errorPriceListFailed: 'The price list operation failed',
+  errorPriceListOverridesUnreadable:
+    'The stored model price overrides cannot be read. Clear them to start over.',
+  errorSystemPricingSourceUrlInvalid: 'The price list URL must be an absolute http or https URL',
   settingsModelPricesModel: 'Model',
   settingsModelPricesInput: 'Input',
   settingsModelPricesOutput: 'Output',
   settingsModelPricesCacheRead: 'Cache read',
   settingsModelPricesCacheWrite: 'Cache write',
-  settingsModelPricesAdd: 'Add row',
-  settingsModelPricesRemove: 'Remove row',
-  settingsModelPricesInvalid:
+  settingsPriceBrowserOpen: 'Models & prices',
+  settingsPriceBrowserOverrideCount: (count: number) =>
+    count === 1 ? '1 override active' : `${count} overrides active`,
+  settingsPriceBrowserTitle: 'Models & prices (USD per 1M tokens)',
+  settingsPriceBrowserSearch: 'Search models',
+  settingsPriceBrowserOverridesOnly: 'Overrides only',
+  settingsPriceBrowserAbove200k: '>200k in/out',
+  settingsPriceBrowserState: 'State',
+  settingsPriceBrowserOverrideChip: 'Override',
+  settingsPriceBrowserList: (text: string) => `List: ${text}`,
+  settingsPriceBrowserNoPrice: 'no price',
+  settingsPriceBrowserCacheFallback: 'as input',
+  settingsPriceBrowserBareHint: (name: string) =>
+    `Requests without the prefix use the row '${name}'`,
+  settingsPriceBrowserDatedHint: (ids: string) =>
+    `Does not apply to requests for the listed versions (${ids}); override those rows instead`,
+  settingsPriceBrowserFieldFor: (label: string, model: string) => `${label} for ${model}`,
+  settingsPriceBrowserActions: 'Actions',
+  settingsPriceBrowserStagedSummary: (changed: number, removed: number, added: number) =>
+    [
+      changed > 0 ? `${changed} changed` : '',
+      removed > 0 ? `${removed} removed` : '',
+      added > 0 ? `${added} added` : '',
+    ]
+      .filter(Boolean)
+      .join(', '),
+  settingsPriceBrowserClearOverrides: 'Clear stored overrides',
+  settingsPriceBrowserClearOverridesTitle: 'Clear stored overrides?',
+  settingsPriceBrowserClearOverridesBody:
+    'All stored model price overrides are removed. This cannot be undone; you can copy the stored value from the system settings first. The price list stays unchanged.',
+  settingsPriceBrowserCleared: 'Stored overrides cleared',
+  settingsPriceBrowserEdit: 'Edit',
+  settingsPriceBrowserApply: 'Apply',
+  settingsPriceBrowserEditCancel: 'Discard input',
+  settingsPriceBrowserRemoveOverride: 'Remove override',
+  settingsPriceBrowserAddModel: 'Add model',
+  settingsPriceBrowserEmpty: 'No models',
+  settingsPriceBrowserClose: 'Close',
+  settingsPriceBrowserSaved: 'Overrides saved',
+  settingsPriceBrowserNoLongTier: 'no long-context tier',
+  settingsPriceBrowserDiscardTitle: 'Discard unsaved changes?',
+  settingsPriceBrowserDiscard: 'Discard',
+  settingsPriceBrowserInvalid:
     'Each row needs a unique model name plus a non-negative input and output price.',
-  settingsPriceListSnapshot: (commit: string, date: string) =>
-    `Price list: LiteLLM ${commit}, ${date}`,
   settingsPriceListTitle: 'Price list',
   settingsPriceListIntro:
-    'The price list for vendor models. Without a list of your own the built-in LiteLLM snapshot applies; a loaded list replaces it, and your own model prices below still take precedence.',
+    'The price list for vendor models. Without a list of your own the built-in LiteLLM snapshot applies; a loaded list replaces it, and your own model prices (overrides), which you maintain under “Models & prices”, still take precedence.',
   settingsPriceListSourceBuiltin: (ref: string, date: string) =>
     `Built-in: LiteLLM ${ref}, as of ${date}`,
   settingsPriceListSourceUrl: (ref: string, date: string) => `Loaded from ${ref} on ${date}`,

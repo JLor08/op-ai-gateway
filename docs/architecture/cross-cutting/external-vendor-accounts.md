@@ -2083,14 +2083,21 @@ cache read, cache write, and the input/output price above 200k tokens). Prices a
 per token. `make update-model-prices` (`scripts/update-model-prices.sh`) regenerates the
 snapshot; the MIT license of the data is in `THIRD-PARTY-NOTICES.md`.
 
-- **`Lookup(vendor, model, accountPrefix)`**: an admin override matches by exact model name
-  first and wins even at 0; it matches **only** the exact name, so a dated request model
-  (`gpt-x-2026-01-01`) does not hit an undated override (`gpt-x`), and neither does a
-  prefixed or `<provider>/` form. Otherwise the first hit of: the exact name, `<provider>/<name>`
-  (`google` and `google_native` map to LiteLLM's `gemini`), the same two after stripping the
-  account's `model_prefix` plus `-`, then each of those with a trailing `-YYYY-MM-DD` or
-  `-YYYYMMDD` removed. A snapshot entry with **zero input and zero output price counts as
-  unpriced** and is skipped.
+- **`Lookup(vendor, model, accountPrefix)`** walks one candidate chain, in this order: the
+  exact name, `<provider>/<name>` (`google` and `google_native` map to LiteLLM's `gemini`), the
+  same two after stripping the account's `model_prefix` plus `-`, then each of those with a
+  trailing `-YYYY-MM-DD` or `-YYYYMMDD` removed. At **each candidate** it checks the admin
+  override first and the snapshot entry second, and the first hit wins. An override therefore
+  applies wherever the entry of the same name would: an override on a listed id such as
+  `gemini/<name>` is hit by a request that reaches that candidate; an exact-name override
+  still wins over everything, even at 0; a dated list entry still beats an override on the
+  undated name (the dated candidate comes first, the undated one only after the date is
+  stripped); and a 0/0 override now also catches a request that would otherwise fall back to
+  an undated entry. A snapshot entry with **zero input and zero output price counts as
+  unpriced** and is skipped; an override is never skipped, whatever its price. An override has
+  no long-context tier: it replaces the whole price, including the list's above-200k prices.
+  `Entries` returns the active table's models for the browser below
+  ([ADR-130](../09-architecture-decisions.md#adr-130--price-overrides-match-along-the-lookup-chain-and-are-edited-in-the-price-browser)).
 - **`CostUSD(tokens)`**: input, output, cache read and cache write tokens at their prices; a
   zero cache price falls back to the input price. A request whose prompt side (input + cache
   read + cache write) exceeds **200,000** tokens uses the above-200k input/output price where
@@ -2100,6 +2107,31 @@ snapshot; the MIT license of the data is in `THIRD-PARTY-NOTICES.md`.
   `{"<model>": {"input": …, "output": …, "cache_read"?: …, "cache_write"?: …}}` in **USD per
   1M tokens** (`ParseOverrides`/`FormatOverrides`); an unknown field, a missing input or
   output, or a negative or non-finite value is `400 system.price_overrides_invalid`.
+
+**The price browser** is the only override editor. In System settings the price list section
+has a **Models & prices** button that opens a modal fed by `GET /api/system/price-list/models`
+(admin only): every model of the active list with its list prices (the above-200k prices
+included), the admin's override beside it, and the overrides whose id is not in the list.
+The list is returned sorted by id and includes the entries priced 0/0, shown as "no price".
+The modal searches, filters to the overrides, and edits a row's four base prices; **Apply**
+keeps an edit, **Add model** adds an id that is not listed, and **Save** writes through the
+unchanged `PUT /api/system/settings` with `vendor_model_price_overrides`. The saved object
+holds the existing overrides plus the rows the admin applied or added, and nothing else:
+opening a row does not create an override. Because the modal writes back the whole set, the
+read is strict: if the settings read or the read or parse of the active list fails, the route
+answers `500 price_list.failed` instead of an empty override list or the built-in list, so a
+save can never drop overrides that merely failed to load. Stored overrides that no longer
+parse are `409 price_list.overrides_unreadable`; the modal shows a localised message with an
+action to clear the stored overrides (confirmed, then an empty
+`vendor_model_price_overrides`). Pricing reads stay fail-soft (below). Four Gemini models appear
+twice in the list, bare and as `gemini/<name>`; for a bare request the bare entry is reached
+first (when it is priced), so the modal hints on the prefixed row which row such requests use.
+In the same way about forty dated ids are listed next to their undated base id; a request for
+a listed dated id uses its own entry, so an override on the undated row does not reach it
+(an unlisted dated id does), and the undated row carries a hint naming the listed versions.
+Staged changes stay in the modal until **Save**, with a summary of them beside it; while a row
+is being edited, search, the overrides filter and paging are disabled. The former "Model
+prices" panel in System settings is gone.
 
 **The admin price list** replaces the embedded snapshot without a release. It is one stored
 row (`pricing_price_list`, migration 121), changed only when an admin acts, never on a timer:
@@ -2115,7 +2147,8 @@ price_list.invalid` with the JSON parse error, which names at most the offending
 Either input passes through `pricing.FilterLiteLLM`, so the stored
 body has the snapshot's shape; the limits are 20 MB and a 30 s fetch. The table is memoised
 on the overrides and the list's identity, and a read or parse failure falls back to the
-embedded table or to no overrides (one warning), so pricing never blocks a read.
+embedded table or to no overrides (one warning), so pricing never blocks a read. Only the
+price browser's route (`GET /api/system/price-list/models`) is strict about that failure.
 
 **What a row, a total and a group carry.** Only token-metered vendor rows (`account_id` set,
 empty `billing_unit`) are priced, at the effective provider model.

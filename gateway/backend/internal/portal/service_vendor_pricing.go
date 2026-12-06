@@ -15,6 +15,7 @@ import (
 	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/store"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,9 @@ var (
 	ErrPriceListFetchFailed = errors.New("price_list.fetch_failed")
 	// ErrPriceListUnavailable: this deployment cannot store a price list.
 	ErrPriceListUnavailable = errors.New("price_list.unavailable")
+	// ErrPriceListOverridesUnreadable: the stored vendor_model_price_overrides
+	// value no longer parses, so the override editor cannot show or rewrite it.
+	ErrPriceListOverridesUnreadable = errors.New("price_list.overrides_unreadable")
 )
 
 // PriceListStore persists the single admin-loaded price list. The system
@@ -70,6 +74,35 @@ type PriceListStatusDTO struct {
 	LoadedAt   string `json:"loaded_at"`  // RFC 3339; snapshot fetched_at for builtin
 	ModelCount int    `json:"model_count"`
 	SourceURL  string `json:"source_url"` // the stored pricing_source_url (default applied)
+}
+
+// PriceListModelPricesDTO is one set of prices in USD per 1M tokens.
+type PriceListModelPricesDTO struct {
+	InputPerMTok           float64 `json:"input_per_mtok"`
+	OutputPerMTok          float64 `json:"output_per_mtok"`
+	CacheReadPerMTok       float64 `json:"cache_read_per_mtok"`
+	CacheWritePerMTok      float64 `json:"cache_write_per_mtok"`
+	InputAbove200kPerMTok  float64 `json:"input_above_200k_per_mtok,omitempty"`
+	OutputAbove200kPerMTok float64 `json:"output_above_200k_per_mtok,omitempty"`
+}
+
+// PriceListModelDTO is one model of the active price list with its admin
+// override. An override whose id is not in the list carries Override only.
+type PriceListModelDTO struct {
+	ID       string                   `json:"id"`
+	List     *PriceListModelPricesDTO `json:"list,omitempty"`
+	Override *PriceListModelPricesDTO `json:"override,omitempty"` // above-200k fields are always zero
+}
+
+func priceListModelPrices(p pricing.Price) *PriceListModelPricesDTO {
+	return &PriceListModelPricesDTO{
+		InputPerMTok:           pricing.PerMillion(p.InputPerToken),
+		OutputPerMTok:          pricing.PerMillion(p.OutputPerToken),
+		CacheReadPerMTok:       pricing.PerMillion(p.CacheReadPerToken),
+		CacheWritePerMTok:      pricing.PerMillion(p.CacheWritePerToken),
+		InputAbove200kPerMTok:  pricing.PerMillion(p.InputPerTokenAbove200k),
+		OutputAbove200kPerMTok: pricing.PerMillion(p.OutputPerTokenAbove200k),
+	}
 }
 
 // priceTableCache memoises the built table under the inputs that determine
@@ -220,6 +253,105 @@ func (s *Service) PriceListStatus(ctx context.Context, principal auth.Token) (Pr
 		return PriceListStatusDTO{}, ErrPrincipalForbidden
 	}
 	return s.priceListStatus(ctx), nil
+}
+
+// PriceListModels lists every model of the active price list (including those
+// priced at zero) with its admin override, plus the overrides whose id is not
+// in the list, sorted by id. Admin only.
+//
+// Unlike priceTable, this is strict: the admin editor writes back the whole
+// override set it sees here, so a failed settings read or unparseable stored
+// overrides are errors, never "no overrides" (one save would then wipe them),
+// and a failed read of the active list is an error too, never the built-in
+// list (an Edit would prefill list prices from the wrong list). Unparseable
+// stored overrides are ErrPriceListOverridesUnreadable.
+func (s *Service) PriceListModels(ctx context.Context, principal auth.Token) ([]PriceListModelDTO, error) {
+	if !isSystem(principal) {
+		return nil, ErrPrincipalForbidden
+	}
+	out, err := s.priceListModels(ctx)
+	if err != nil {
+		// The response carries only a code; the cause is logged here, once.
+		slog.Warn("price list models unavailable", "err", err)
+	}
+	return out, err
+}
+
+func (s *Service) priceListModels(ctx context.Context) ([]PriceListModelDTO, error) {
+	overrides, err := s.storedOverridesStrict(ctx)
+	if err != nil {
+		return nil, err
+	}
+	base, err := s.activeTableStrict(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return priceListModelDTOs(base.WithOverrides(overrides).Entries()), nil
+}
+
+// storedOverridesStrict reads and parses the stored overrides; a failed read
+// or an unparseable value is an error (ErrPriceListOverridesUnreadable for the
+// latter), never "no overrides".
+func (s *Service) storedOverridesStrict(ctx context.Context) (map[string]pricing.Price, error) {
+	var rawOverrides string
+	if s.settings != nil {
+		values, err := s.settings.SystemSettings(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read vendor model price overrides: %w", err)
+		}
+		rawOverrides = values[vendorModelPriceOverridesKey]
+	}
+	overrides, err := pricing.ParseOverrides(rawOverrides)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPriceListOverridesUnreadable, err)
+	}
+	return overrides, nil
+}
+
+// activeTableStrict is the active price list (else the embedded snapshot); a
+// failed read or an unparseable stored body is an error, never the embedded
+// list.
+func (s *Service) activeTableStrict(ctx context.Context) (*pricing.Table, error) {
+	if s.priceLists == nil {
+		return pricing.Embedded(), nil
+	}
+	pl, ok, err := s.priceLists.ActivePriceList(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read active price list: %w", err)
+	}
+	if !ok {
+		return pricing.Embedded(), nil
+	}
+	base, err := pricing.FromJSON([]byte(pl.Body), priceListSource(pl))
+	if err != nil {
+		return nil, fmt.Errorf("parse active price list: %w", err)
+	}
+	return base, nil
+}
+
+// priceListModelDTOs merges the list entries and the overrides by id, sorted
+// by id. An override has no long-context tier.
+func priceListModelDTOs(e pricing.Entries) []PriceListModelDTO {
+	byID := make(map[string]*PriceListModelDTO, len(e.List)+len(e.Overrides))
+	for id, p := range e.List {
+		byID[id] = &PriceListModelDTO{ID: id, List: priceListModelPrices(p)}
+	}
+	for id, p := range e.Overrides {
+		m, ok := byID[id]
+		if !ok {
+			m = &PriceListModelDTO{ID: id}
+			byID[id] = m
+		}
+		o := priceListModelPrices(p)
+		o.InputAbove200kPerMTok, o.OutputAbove200kPerMTok = 0, 0
+		m.Override = o
+	}
+	out := make([]PriceListModelDTO, 0, len(byID))
+	for _, m := range byID {
+		out = append(out, *m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }
 
 // LoadPriceListFromURL fetches the list from the stored pricing_source_url

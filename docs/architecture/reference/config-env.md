@@ -189,7 +189,7 @@ behind the read-time vendor cost ([External Vendor Accounts §5.6](../cross-cutt
 
 | System setting | Values | Default | Effect |
 |---|---|---|---|
-| `vendor_model_price_overrides` | JSON object `{"<model>": {"input", "output", "cache_read"?, "cache_write"?}}`, USD per 1M tokens | empty (none) | Per-model prices that win over the price list, matched by exact model name, even at 0. Invalid input is `400 system.price_overrides_invalid`. |
+| `vendor_model_price_overrides` | JSON object `{"<model>": {"input", "output", "cache_read"?, "cache_write"?}}`, USD per 1M tokens | empty (none) | Per-model prices that win over the price list, even at 0. An override is matched along the same candidate chain as a list entry (exact name, `<provider>/name`, prefix-stripped, date-stripped; the override is checked before the list entry at each candidate, [ADR-130](../09-architecture-decisions.md#adr-130--price-overrides-match-along-the-lookup-chain-and-are-edited-in-the-price-browser)). Edited in the System settings price browser (**Models & prices**); an override has no long-context tier. Invalid input is `400 system.price_overrides_invalid`. |
 | `pricing_source_url` | absolute http(s) URL | LiteLLM's raw `model_prices_and_context_window.json` on `main` | Where the admin's **Load now** fetches the price list from. It is contacted only on that click, never on a timer. Invalid is `400 system.pricing_source_url_invalid`. |
 
 The price list itself is not a setting: it is the built-in snapshot (embedded in the binary,

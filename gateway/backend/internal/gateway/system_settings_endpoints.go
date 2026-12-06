@@ -26,6 +26,7 @@ type settingsPortal interface {
 	CertMeshRequireTLSChecked(context.Context) bool
 	UpdateSystemSettings(context.Context, auth.Token, portal.UpdateSystemSettingsRequest) (portal.SystemSettingsDTO, error)
 	PriceListStatus(context.Context, auth.Token) (portal.PriceListStatusDTO, error)
+	PriceListModels(context.Context, auth.Token) ([]portal.PriceListModelDTO, error)
 	LoadPriceListFromURL(context.Context, auth.Token) (portal.PriceListStatusDTO, error)
 	UploadPriceList(context.Context, auth.Token, string, io.Reader) (portal.PriceListStatusDTO, error)
 	ResetPriceList(context.Context, auth.Token) (portal.PriceListStatusDTO, error)

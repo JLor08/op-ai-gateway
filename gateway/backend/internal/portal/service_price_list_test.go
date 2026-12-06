@@ -8,6 +8,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-gateway/internal/pricing"
+	"op-ai-gateway/internal/store"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -233,5 +236,122 @@ func TestPriceTableIsMemoised(t *testing.T) {
 	}
 	if _, ok := withList.Lookup("anthropic", "x-model", ""); !ok {
 		t.Fatal("override lost after list change")
+	}
+}
+
+// The editor writes back the override set it reads here, so a failed settings
+// read or unparseable stored overrides must be errors, not "no overrides".
+func TestPriceListModelsFailsOnSettingsReadError(t *testing.T) {
+	svc, _ := priceListService(t)
+	svc.settings = &failingSettings{SystemSettingsStore: svc.settings, fail: true}
+	if _, err := svc.PriceListModels(context.Background(), systemToken()); err == nil {
+		t.Fatal("PriceListModels = nil error on a failed settings read, want an error")
+	}
+}
+
+func TestPriceListModelsFailsOnUnparseableStoredOverrides(t *testing.T) {
+	svc, _ := priceListService(t)
+	if err := svc.settings.SetSystemSetting(context.Background(), vendorModelPriceOverridesKey, "{not json", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PriceListModels(context.Background(), systemToken()); !errors.Is(err, ErrPriceListOverridesUnreadable) {
+		t.Fatalf("PriceListModels err = %v, want ErrPriceListOverridesUnreadable", err)
+	}
+	// Pricing reads stay fail-soft.
+	if svc.priceTable(context.Background()) == nil {
+		t.Fatal("priceTable must still fall back")
+	}
+}
+
+// failingPriceLists is a price list store whose active-list read fails.
+type failingPriceLists struct{ PriceListStore }
+
+func (failingPriceLists) ActivePriceList(context.Context) (store.PriceList, bool, error) {
+	return store.PriceList{}, false, errors.New("price list read failed")
+}
+
+// The browser feeds an editor that prefills list prices, so a failed read of
+// the active list (or a stored body that no longer parses) is an error, never
+// the built-in list; priceTable keeps its fail-soft fallback.
+func TestPriceListModelsFailsOnActiveListError(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := priceListService(t)
+	svc.priceLists = failingPriceLists{svc.priceLists}
+	if _, err := svc.PriceListModels(ctx, systemToken()); err == nil {
+		t.Fatal("PriceListModels = nil error on a failed active-list read, want an error")
+	}
+	if svc.priceTable(ctx) == nil {
+		t.Fatal("priceTable must still fall back")
+	}
+
+	svc, _ = priceListService(t)
+	bad := store.PriceList{Source: "upload", SourceRef: "x.json", Body: "not json", LoadedAt: time.Now()}
+	if err := svc.priceLists.SetActivePriceList(ctx, bad); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PriceListModels(ctx, systemToken()); err == nil {
+		t.Fatal("PriceListModels = nil error on an unparseable active list, want an error")
+	}
+	if svc.priceTable(ctx) == nil {
+		t.Fatal("priceTable must still fall back")
+	}
+}
+
+func TestPriceListModels(t *testing.T) {
+	svc, _ := priceListService(t)
+	ctx := context.Background()
+	if _, err := svc.PriceListModels(ctx, ownerToken()); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("non-system = %v, want ErrPrincipalForbidden", err)
+	}
+
+	// The first sorted qualifying ids, so the pick does not vary with map order.
+	embedded := pricing.Embedded().Entries().List
+	ids := make([]string, 0, len(embedded))
+	for id := range embedded {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	listID, zeroID := "", ""
+	for _, id := range ids {
+		p := embedded[id]
+		if listID == "" && p.Priced() && !strings.Contains(id, "/") {
+			listID = id
+		}
+		if zeroID == "" && !p.Priced() {
+			zeroID = id
+		}
+	}
+	if listID == "" {
+		t.Fatal("no priced embedded list id")
+	}
+	raw := `{"gpt-x":{"input":3,"output":4},"` + listID + `":{"input":1,"output":2,"cache_read":0.5}}`
+	if _, err := svc.UpdateSystemSettings(ctx, systemToken(), UpdateSystemSettingsRequest{VendorModelPriceOverrides: &raw}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.PriceListModels(ctx, systemToken())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sort.SliceIsSorted(got, func(i, j int) bool { return got[i].ID < got[j].ID }) {
+		t.Fatal("result not sorted")
+	}
+	by := map[string]PriceListModelDTO{}
+	for _, m := range got {
+		by[m.ID] = m
+	}
+	x := by["gpt-x"]
+	if x.List != nil || x.Override == nil || x.Override.InputPerMTok != 3 || x.Override.OutputPerMTok != 4 {
+		t.Fatalf("gpt-x = %+v", x)
+	}
+	l := by[listID]
+	if l.List == nil || l.Override == nil || l.Override.InputPerMTok != 1 || l.Override.CacheReadPerMTok != 0.5 {
+		t.Fatalf("%s = %+v", listID, l)
+	}
+	if zeroID == "" {
+		t.Fatal("embedded list has no 0/0 entry to check")
+	}
+	z, ok := by[zeroID]
+	if !ok || z.List == nil || z.List.InputPerMTok != 0 || z.List.OutputPerMTok != 0 || z.Override != nil {
+		t.Fatalf("0/0 entry %s = %+v, %v", zeroID, z, ok)
 	}
 }

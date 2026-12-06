@@ -35,6 +35,8 @@ func writePriceListError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusBadRequest, apierror.Response("system.pricing_source_url_invalid", "price list URL must be an absolute http or https URL", ""))
 	case errors.Is(err, portal.ErrPriceListFetchFailed):
 		writeJSON(w, http.StatusBadGateway, apierror.Response("price_list.fetch_failed", err.Error(), ""))
+	case errors.Is(err, portal.ErrPriceListOverridesUnreadable):
+		writeJSON(w, http.StatusConflict, apierror.Response("price_list.overrides_unreadable", "the stored model price overrides cannot be read", ""))
 	case errors.Is(err, portal.ErrPriceListUnavailable):
 		writeJSON(w, http.StatusServiceUnavailable, apierror.Response("price_list.unavailable", "this deployment cannot store a price list", ""))
 	default:
@@ -65,6 +67,24 @@ func (s *Server) handlePriceList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, dto)
+}
+
+// handlePriceListModels lists the active price list's models with the admin
+// overrides.
+func (s *Server) handlePriceListModels(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	token, ok := s.requireWebScope(w, r, "system")
+	if !ok {
+		return
+	}
+	models, err := s.settingsPortal().PriceListModels(r.Context(), token)
+	if err != nil {
+		writePriceListError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": models})
 }
 
 // handlePriceListLoad fetches the list from the stored source URL. It is the

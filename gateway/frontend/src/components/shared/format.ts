@@ -412,6 +412,16 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'system.vendor_openai_codex_client_version_invalid':
     'errorSystemVendorOpenAICodexClientVersionInvalid',
   'system.price_overrides_invalid': 'errorSystemPriceOverridesInvalid',
+  // The price-list routes (writePriceListError in gateway/price_list_endpoints.go),
+  // including the strict price browser route's two 500s: the generic failure and
+  // stored overrides that no longer parse.
+  'price_list.invalid': 'errorPriceListInvalid',
+  'price_list.too_large': 'errorPriceListTooLarge',
+  'price_list.fetch_failed': 'errorPriceListFetchFailed',
+  'price_list.unavailable': 'errorPriceListUnavailable',
+  'price_list.failed': 'errorPriceListFailed',
+  'price_list.overrides_unreadable': 'errorPriceListOverridesUnreadable',
+  'system.pricing_source_url_invalid': 'errorSystemPricingSourceUrlInvalid',
   // The plaintext gate's two arming-precondition refusals. Both are mapped, not
   // just the newer one: an operator seeing one translated and its sibling in raw
   // English would read the pair as inconsistent.
@@ -573,6 +583,10 @@ const clusterDetailCodes: ReadonlySet<string> = new Set([
   'runtime_spec.cluster_member_budget_required',
   'runtime_spec.cluster_tensor_split_required',
   'runtime.cluster_member_in_use',
+  // The price-list load's diagnosis: the fetch's HTTP status or transport
+  // error, the parse error of a body that is no price list.
+  'price_list.fetch_failed',
+  'price_list.invalid',
 ]);
 
 export function formatPortalError(err: unknown, t: Translation): string {

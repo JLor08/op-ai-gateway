@@ -8,10 +8,17 @@ import type { PortalApi, Translation } from './shared/types';
 import { Field } from './shared/Field';
 import { formatPortalError } from './shared/format';
 import { Panel } from './shared/Panel';
+import { PriceBrowserDialog } from './PriceBrowserDialog';
+import { parsePriceRows } from './priceRows';
 
 type PriceListApi = Pick<
   PortalApi,
-  'getPriceList' | 'loadPriceList' | 'uploadPriceList' | 'resetPriceList' | 'updateSystemSettings'
+  | 'getPriceList'
+  | 'loadPriceList'
+  | 'uploadPriceList'
+  | 'resetPriceList'
+  | 'updateSystemSettings'
+  | 'getPriceListModels'
 >;
 
 function describeSource(t: Translation, s: PriceListStatus): string {
@@ -33,7 +40,20 @@ function describeSource(t: Translation, s: PriceListStatus): string {
 // The admin-managed vendor price list: shows what is active, loads a list from
 // the stored source URL (only on click), takes an uploaded file, and resets to
 // the built-in snapshot. Backend errors are shown as they come.
-export function PriceListPanel({ t, api }: Readonly<{ t: Translation; api: PriceListApi }>) {
+export function PriceListPanel({
+  t,
+  api,
+  overrides,
+  onOverridesSaved,
+}: Readonly<{
+  t: Translation;
+  api: PriceListApi;
+  // The stored vendor_model_price_overrides JSON; only counted here.
+  overrides: string;
+  // Called after the price browser saved, so the page can reload its settings.
+  onOverridesSaved: () => void;
+}>) {
+  const [browserOpen, setBrowserOpen] = useState(false);
   const [status, setStatus] = useState<PriceListStatus | null>(null);
   const [urlDraft, setUrlDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -70,6 +90,7 @@ export function PriceListPanel({ t, api }: Readonly<{ t: Translation; api: Price
     }
   }
 
+  const overrideCount = parsePriceRows(overrides).length;
   const sourceUrl = urlDraft ?? status?.source_url ?? '';
 
   return (
@@ -115,6 +136,9 @@ export function PriceListPanel({ t, api }: Readonly<{ t: Translation; api: Price
           >
             {t.settingsPriceListReset}
           </Button>
+          <Button variant="outlined" disabled={busy} onClick={() => setBrowserOpen(true)}>
+            {t.settingsPriceBrowserOpen}
+          </Button>
           <input
             ref={fileInput}
             type="file"
@@ -128,12 +152,24 @@ export function PriceListPanel({ t, api }: Readonly<{ t: Translation; api: Price
             }}
           />
         </Box>
+        {overrideCount > 0 ? (
+          <FormHelperText sx={{ ml: 0 }}>
+            {t.settingsPriceBrowserOverrideCount(overrideCount)}
+          </FormHelperText>
+        ) : null}
         {error ? (
           <FormHelperText error role="alert" sx={{ ml: 0 }}>
             {error}
           </FormHelperText>
         ) : null}
       </Stack>
+      <PriceBrowserDialog
+        open={browserOpen}
+        onClose={() => setBrowserOpen(false)}
+        t={t}
+        api={api}
+        onSaved={onOverridesSaved}
+      />
     </Panel>
   );
 }

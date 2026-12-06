@@ -6,6 +6,7 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,50 @@ func priceListMultipart(t *testing.T, field, filename, content string) (*bytes.B
 		t.Fatal(err)
 	}
 	return &buf, mw.FormDataContentType()
+}
+
+func TestPriceListModelsEndpoint(t *testing.T) {
+	srv, dir := newAuthTestServer(t)
+	seedLoginUser(t, dir, "usr_admin", "admin@example.test", "password-1", "admin")
+	seedLoginUser(t, dir, "usr_sysadmin", "sysadmin@example.test", "password-1", "system_admin")
+	const path = "/api/system/price-list/models"
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no auth = %d, want 401 (%s)", rec.Code, rec.Body.String())
+	}
+
+	adminCookie := loginAs(t, srv, "admin@example.test", "password-1")
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set(csrfHeaderName, "1")
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("admin = %d, want 403 (%s)", rec.Code, rec.Body.String())
+	}
+
+	cookie := loginAs(t, srv, "sysadmin@example.test", "password-1")
+	elevateSystemAdmin(t, srv, cookie, "password-1")
+	do := func(method string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set(csrfHeaderName, "1")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	rec = do(http.MethodGet)
+	var body struct {
+		Data []portal.PriceListModelDTO `json:"data"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil || len(body.Data) == 0 {
+		t.Fatalf("GET = %d %.200s", rec.Code, rec.Body.String())
+	}
+	if rec = do(http.MethodPost); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST = %d, want 405", rec.Code)
+	}
 }
 
 func TestPriceListEndpoints(t *testing.T) {
@@ -115,5 +160,16 @@ func TestPriceListEndpoints(t *testing.T) {
 	rec = do(http.MethodDelete, "/api/system/price-list", nil, "")
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &st) != nil || st.Source != "builtin" {
 		t.Fatalf("DELETE = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Stored overrides that no longer parse get their own code, so the portal can
+// offer to clear them; the status is 409 (a known, deterministic state, as for
+// vendor_account.credential_unreadable), not a 400 or 500.
+func TestWritePriceListErrorOverridesUnreadable(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writePriceListError(rec, fmt.Errorf("%w: bad", portal.ErrPriceListOverridesUnreadable))
+	if rec.Code != http.StatusConflict || decodeErrorCode(t, rec.Body.Bytes()) != "price_list.overrides_unreadable" {
+		t.Fatalf("unreadable overrides = %d %s", rec.Code, rec.Body.String())
 	}
 }
