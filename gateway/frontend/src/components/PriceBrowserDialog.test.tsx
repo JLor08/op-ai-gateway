@@ -118,6 +118,11 @@ function sentOverrides(update: ReturnType<typeof setup>['updateSystemSettings'])
   return JSON.parse(body.vendor_model_price_overrides);
 }
 
+// The accessible name of a row editor input: the field label plus the model.
+function fieldFor(label: string, model: string): string {
+  return t.settingsPriceBrowserFieldFor(label, model);
+}
+
 function type(label: string, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
@@ -195,8 +200,20 @@ describe('PriceBrowserDialog', () => {
     fireEvent.click(
       screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} unpriced-c` }),
     );
-    expect((screen.getByLabelText(t.settingsModelPricesInput) as HTMLInputElement).value).toBe('');
-    expect((screen.getByLabelText(t.settingsModelPricesOutput) as HTMLInputElement).value).toBe('');
+    expect(
+      (
+        screen.getByLabelText(
+          fieldFor(t.settingsModelPricesInput, 'unpriced-c'),
+        ) as HTMLInputElement
+      ).value,
+    ).toBe('');
+    expect(
+      (
+        screen.getByLabelText(
+          fieldFor(t.settingsModelPricesOutput, 'unpriced-c'),
+        ) as HTMLInputElement
+      ).value,
+    ).toBe('');
     expect(screen.getByRole('button', { name: t.settingsPriceBrowserApply })).toBeDisabled();
   });
 
@@ -222,7 +239,7 @@ describe('PriceBrowserDialog', () => {
     const { onClose } = setup();
     await screen.findByText('claude-a');
     fireEvent.click(screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} gpt-b` }));
-    type(t.settingsModelPricesInput, '9');
+    type(fieldFor(t.settingsModelPricesInput, 'gpt-b'), '9');
     fireEvent.click(screen.getByRole('button', { name: t.cancel }));
     expect(await screen.findByText(t.settingsPriceBrowserDiscardTitle)).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
@@ -248,11 +265,12 @@ describe('PriceBrowserDialog', () => {
 
     fireEvent.click(screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} gpt-b` }));
     // Prefilled from the list; an empty cache price stays empty.
-    expect((screen.getByLabelText(t.settingsModelPricesInput) as HTMLInputElement).value).toBe(
-      '1.25',
-    );
-    type(t.settingsModelPricesInput, '2');
-    type(t.settingsModelPricesCacheRead, '0.2');
+    expect(
+      (screen.getByLabelText(fieldFor(t.settingsModelPricesInput, 'gpt-b')) as HTMLInputElement)
+        .value,
+    ).toBe('1.25');
+    type(fieldFor(t.settingsModelPricesInput, 'gpt-b'), '2');
+    type(fieldFor(t.settingsModelPricesCacheRead, 'gpt-b'), '0.2');
     fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
     fireEvent.click(screen.getByRole('button', { name: t.save }));
 
@@ -304,10 +322,10 @@ describe('PriceBrowserDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} gpt-b` }));
     const apply = screen.getByRole('button', { name: t.settingsPriceBrowserApply });
     expect(apply).not.toBeDisabled();
-    type(t.settingsModelPricesOutput, '-1');
+    type(fieldFor(t.settingsModelPricesOutput, 'gpt-b'), '-1');
     expect(apply).toBeDisabled();
     expect(screen.getByText(t.settingsPriceBrowserInvalid)).toBeInTheDocument();
-    type(t.settingsModelPricesOutput, '');
+    type(fieldFor(t.settingsModelPricesOutput, 'gpt-b'), '');
     expect(apply).toBeDisabled();
   });
 
@@ -390,6 +408,310 @@ describe('PriceBrowserDialog', () => {
     expect(screen.queryByText('m-000')).not.toBeInTheDocument();
   });
 });
+
+const PRICED = {
+  input_per_mtok: 1,
+  output_per_mtok: 2,
+  cache_read_per_mtok: 0,
+  cache_write_per_mtok: 0,
+};
+const UNPRICED = { ...PRICED, input_per_mtok: 0, output_per_mtok: 0 };
+
+describe('PriceBrowserDialog guards and feedback', () => {
+  afterEach(cleanup);
+
+  it('hints on an undated row whose priced dated versions keep their own price', async () => {
+    const models: PriceListModel[] = [
+      { id: 'gpt-4o', list: PRICED },
+      { id: 'gpt-4o-2024-08-06', list: PRICED },
+      { id: 'gpt-4o-2024-11-20', list: PRICED },
+      { id: 'm', list: PRICED },
+      { id: 'm-20250101', list: PRICED },
+      { id: 'm-20250202', list: PRICED },
+      { id: 'm-20250303', list: PRICED },
+      { id: 'm-20250404', list: PRICED },
+      { id: 'solo', list: PRICED },
+      // The only dated version is unpriced, so Lookup skips it: no hint.
+      { id: 'u', list: PRICED },
+      { id: 'u-2025-01-01', list: UNPRICED },
+    ];
+    setup(models);
+    await screen.findByText('gpt-4o');
+    expect(
+      within(row('gpt-4o')).getByText(
+        t.settingsPriceBrowserDatedHint('gpt-4o-2024-08-06, gpt-4o-2024-11-20'),
+      ),
+    ).toBeInTheDocument();
+    // A long list is cut after three ids and counts the rest.
+    expect(
+      within(row('m')).getByText(
+        t.settingsPriceBrowserDatedHint('m-20250101, m-20250202, m-20250303 +1'),
+      ),
+    ).toBeInTheDocument();
+    expect(within(row('solo')).queryByText(/Does not apply/)).not.toBeInTheDocument();
+    expect(within(row('u')).queryByText(/Does not apply/)).not.toBeInTheDocument();
+    // Dated rows themselves carry no hint.
+    expect(within(row('gpt-4o-2024-08-06')).queryByText(/Does not apply/)).not.toBeInTheDocument();
+  });
+
+  it('gives no bare-name hint when the bare row is unpriced', async () => {
+    const models: PriceListModel[] = [
+      { id: 'foo', list: UNPRICED },
+      { id: 'gemini/foo', list: PRICED },
+      { id: 'bar', list: PRICED },
+      { id: 'gemini/bar', list: PRICED },
+    ];
+    setup(models);
+    await screen.findByText('gemini/foo');
+    expect(within(row('gemini/foo')).queryByText(/Requests without the prefix/)).toBeNull();
+    expect(
+      within(row('gemini/bar')).getByText(t.settingsPriceBrowserBareHint('bar')),
+    ).toBeInTheDocument();
+  });
+
+  it('never hides the open editor behind search, the filter or the pager', async () => {
+    const many: PriceListModel[] = Array.from({ length: 120 }, (_, i) => ({
+      id: `m-${String(i).padStart(3, '0')}`,
+      list: PRICED,
+    }));
+    setup(many);
+    await screen.findByText('m-000');
+    fireEvent.click(screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} m-000` }));
+    expect(screen.getByLabelText(t.settingsPriceBrowserSearch)).toBeDisabled();
+    expect(screen.getByLabelText(t.settingsPriceBrowserOverridesOnly)).toBeDisabled();
+    expect(screen.getByRole('button', { name: /next page/i })).toBeDisabled();
+    expect(
+      screen.getByLabelText(fieldFor(t.settingsModelPricesInput, 'm-000')),
+    ).toBeInTheDocument();
+    // Discarding the input hands the controls back.
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserEditCancel }));
+    expect(screen.getByLabelText(t.settingsPriceBrowserSearch)).toBeEnabled();
+    expect(screen.getByRole('button', { name: /next page/i })).toBeEnabled();
+  });
+
+  it('keeps stored model names verbatim on save', async () => {
+    const models: PriceListModel[] = [
+      { id: ' spaced', override: { ...PRICED, input_per_mtok: 3 } },
+      { id: 'gpt-b', list: PRICED },
+    ];
+    const { updateSystemSettings } = setup(models);
+    await screen.findByText('gpt-b');
+    fireEvent.click(screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} gpt-b` }));
+    type(fieldFor(t.settingsModelPricesInput, 'gpt-b'), '5');
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+    expect(sentOverrides(updateSystemSettings)).toEqual({
+      ' spaced': { input: 3, output: 2 },
+      'gpt-b': { input: 5, output: 2 },
+    });
+  });
+
+  it('trims only the name typed for a new model', async () => {
+    const { updateSystemSettings } = setup();
+    await screen.findByText('claude-a');
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserAddModel }));
+    type(t.settingsModelPricesModel, '  fresh  ');
+    type(t.settingsModelPricesInput, '1');
+    type(t.settingsModelPricesOutput, '2');
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+    expect(sentOverrides(updateSystemSettings)).toMatchObject({ fresh: { input: 1, output: 2 } });
+  });
+
+  it('offers to clear stored overrides that cannot be read', async () => {
+    const getPriceListModels = vi
+      .fn<() => Promise<PriceListModel[]>>()
+      .mockRejectedValueOnce(
+        new PortalApiError(500, 'price_list.overrides_unreadable', 'cannot be read'),
+      )
+      .mockResolvedValue(MODELS.filter((m) => !m.override));
+    const updateSystemSettings = vi.fn(async (_body: Record<string, unknown>) => ({}) as never);
+    const onSaved = vi.fn();
+    render(
+      <PriceBrowserDialog
+        open
+        onClose={vi.fn()}
+        t={t}
+        api={{ getPriceListModels, updateSystemSettings }}
+        onSaved={onSaved}
+      />,
+    );
+    expect(
+      await screen.findByText(
+        `price_list.overrides_unreadable: ${t.errorPriceListOverridesUnreadable}`,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+
+    // Declining the confirmation sends nothing.
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserClearOverrides }));
+    const confirm = (await screen.findByText(t.settingsPriceBrowserClearOverridesTitle)).closest(
+      '[role="dialog"]',
+    ) as HTMLElement;
+    fireEvent.click(within(confirm).getByRole('button', { name: t.cancel }));
+    await waitFor(() =>
+      expect(screen.queryByText(t.settingsPriceBrowserClearOverridesTitle)).toBeNull(),
+    );
+    expect(updateSystemSettings).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserClearOverrides }));
+    const again = (await screen.findByText(t.settingsPriceBrowserClearOverridesTitle)).closest(
+      '[role="dialog"]',
+    ) as HTMLElement;
+    fireEvent.click(
+      within(again).getByRole('button', { name: t.settingsPriceBrowserClearOverrides }),
+    );
+    await waitFor(() =>
+      expect(updateSystemSettings).toHaveBeenCalledWith({ vendor_model_price_overrides: '' }),
+    );
+    expect(await screen.findByText('claude-a')).toBeInTheDocument();
+    expect(screen.queryByText(/price_list\.overrides_unreadable/)).toBeNull();
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(getPriceListModels).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not offer clearing for other load failures', async () => {
+    const getPriceListModels = vi.fn(async () => {
+      throw new PortalApiError(500, 'price_list.failed', 'price list operation failed');
+    });
+    render(
+      <PriceBrowserDialog
+        open
+        onClose={vi.fn()}
+        t={t}
+        api={{ getPriceListModels, updateSystemSettings: vi.fn() }}
+        onSaved={vi.fn()}
+      />,
+    );
+    expect(
+      await screen.findByText(`price_list.failed: ${t.errorPriceListFailed}`),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: t.settingsPriceBrowserClearOverrides })).toBeNull();
+  });
+
+  it('moves focus into the editor and back to the row afterwards', async () => {
+    setup();
+    await screen.findByText('claude-a');
+    const editGptB = () =>
+      screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} gpt-b` });
+
+    fireEvent.click(editGptB());
+    expect(screen.getByLabelText(fieldFor(t.settingsModelPricesInput, 'gpt-b'))).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserEditCancel }));
+    await waitFor(() => expect(editGptB()).toHaveFocus());
+
+    fireEvent.click(editGptB());
+    type(fieldFor(t.settingsModelPricesInput, 'gpt-b'), '2');
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
+    await waitFor(() => expect(editGptB()).toHaveFocus());
+  });
+
+  it('moves focus into the model field of a new row and back to Add model on discard', async () => {
+    setup();
+    await screen.findByText('claude-a');
+    const add = screen.getByRole('button', { name: t.settingsPriceBrowserAddModel });
+    fireEvent.click(add);
+    expect(screen.getByLabelText(t.settingsModelPricesModel)).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserEditCancel }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: t.settingsPriceBrowserAddModel })).toHaveFocus(),
+    );
+  });
+
+  it('names the actions column', async () => {
+    setup();
+    await screen.findByText('claude-a');
+    expect(
+      screen.getByRole('columnheader', { name: t.settingsPriceBrowserActions }),
+    ).toBeInTheDocument();
+  });
+
+  it('summarises the staged changes beside Save', async () => {
+    setup();
+    await screen.findByText('claude-a');
+    expect(screen.queryByText(/changed|removed|added/)).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: `${t.settingsPriceBrowserRemoveOverride} over-d` }),
+    );
+    expect(screen.getByText('1 removed')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} gpt-b` }));
+    type(fieldFor(t.settingsModelPricesInput, 'gpt-b'), '2');
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserAddModel }));
+    type(t.settingsModelPricesModel, 'brand-new');
+    type(t.settingsModelPricesInput, '1');
+    type(t.settingsModelPricesOutput, '4');
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserApply }));
+    expect(screen.getByText('1 changed, 1 removed, 1 added')).toBeInTheDocument();
+
+    // Removing a model that was only staged leaves nothing to save for it.
+    fireEvent.click(
+      screen.getByRole('button', { name: `${t.settingsPriceBrowserRemoveOverride} brand-new` }),
+    );
+    expect(screen.getByText('1 changed, 1 removed')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await screen.findByText(t.settingsPriceBrowserSaved);
+    expect(screen.queryByText(/changed|removed|added/)).toBeNull();
+  });
+
+  it('asks before closing with staged changes on Escape', async () => {
+    const { onClose } = setup();
+    await screen.findByText('claude-a');
+    fireEvent.click(
+      screen.getByRole('button', { name: `${t.settingsPriceBrowserRemoveOverride} over-d` }),
+    );
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(await screen.findByText(t.settingsPriceBrowserDiscardTitle)).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('asks before closing with staged changes on a backdrop click', async () => {
+    const { onClose } = setup();
+    await screen.findByText('claude-a');
+    fireEvent.click(
+      screen.getByRole('button', { name: `${t.settingsPriceBrowserRemoveOverride} over-d` }),
+    );
+    const container = document.querySelector('.MuiDialog-container') as HTMLElement;
+    fireEvent.mouseDown(container);
+    fireEvent.click(container);
+    expect(await screen.findByText(t.settingsPriceBrowserDiscardTitle)).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+for (const locale of ['de', 'en'] as readonly Locale[]) {
+  describe(`PriceBrowserDialog wording [${locale}]`, () => {
+    const lt = messages[locale];
+
+    it('says override or overrides by count', () => {
+      expect(lt.settingsPriceBrowserOverrideCount(1)).toBe(
+        locale === 'de' ? '1 Override aktiv' : '1 override active',
+      );
+      expect(lt.settingsPriceBrowserOverrideCount(0)).toBe(
+        locale === 'de' ? '0 Overrides aktiv' : '0 overrides active',
+      );
+    });
+
+    it('words the dated-version hint and the staged summary', () => {
+      expect(lt.settingsPriceBrowserDatedHint('a, b')).toBe(
+        locale === 'de'
+          ? 'Gilt nicht für Anfragen auf gelistete Versionen (a, b); dafür die jeweilige Zeile überschreiben'
+          : 'Does not apply to requests for the listed versions (a, b); override those rows instead',
+      );
+      expect(lt.settingsPriceBrowserStagedSummary(2, 1, 1)).toBe(
+        locale === 'de' ? '2 geändert, 1 entfernt, 1 hinzugefügt' : '2 changed, 1 removed, 1 added',
+      );
+      expect(lt.settingsPriceBrowserClearOverrides).toBe(
+        locale === 'de' ? 'Gespeicherte Overrides löschen' : 'Clear stored overrides',
+      );
+    });
+  });
+}
 
 for (const locale of ['de', 'en'] as readonly Locale[]) {
   describe(`PriceBrowserDialog bare-name hint [${locale}]`, () => {

@@ -136,7 +136,7 @@ export function PriceListPanel({
           >
             {t.settingsPriceListReset}
           </Button>
-          <Button variant="outlined" onClick={() => setBrowserOpen(true)}>
+          <Button variant="outlined" disabled={busy} onClick={() => setBrowserOpen(true)}>
             {t.settingsPriceBrowserOpen}
           </Button>
           <input

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PriceListPanel } from './PriceListPanel';
 import { messages } from '../i18n';
@@ -42,6 +42,16 @@ describe('PriceListPanel', () => {
     setup('');
     await screen.findByText(/abc1234/);
     expect(screen.queryByText(/overrides active/)).not.toBeInTheDocument();
+  });
+
+  it('keeps the price browser closed while a load, upload or reset runs', async () => {
+    const api = setup('');
+    api.loadPriceList.mockReturnValue(new Promise<PriceListStatus>(() => {}));
+    await screen.findByText(/abc1234/);
+    const open = screen.getByRole('button', { name: t.settingsPriceBrowserOpen });
+    expect(open).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceListLoad }));
+    await waitFor(() => expect(open).toBeDisabled());
   });
 
   it('opens the price browser from its button', async () => {

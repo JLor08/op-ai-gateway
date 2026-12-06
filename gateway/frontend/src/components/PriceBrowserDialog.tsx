@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
   Button,
@@ -24,7 +24,7 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import type { PriceListModel, PriceListModelPrices } from '../api';
+import { PortalApiError, type PriceListModel, type PriceListModelPrices } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { formatPortalError } from './shared/format';
@@ -32,11 +32,24 @@ import { priceRowsValid, serializePriceRows, type ModelPriceRow } from './priceR
 
 const PAGE_SIZE = 50;
 
+// The backend's code for stored overrides that no longer parse.
+const OVERRIDES_UNREADABLE_CODE = 'price_list.overrides_unreadable';
+
+// The same trailing model date the backend strips (-YYYY-MM-DD or -YYYYMMDD).
+const DATE_SUFFIX = /-(\d{4}-\d{2}-\d{2}|\d{8})$/;
+
+// How many dated ids the undated row's hint names before it counts the rest.
+const DATED_HINT_IDS = 3;
+
 type PriceBrowserApi = Pick<PortalApi, 'getPriceListModels' | 'updateSystemSettings'>;
 
 // A model as the table shows it: the list entry plus the effective override
 // (the stored one with the staged changes applied).
-type BrowserRow = { id: string; list?: PriceListModel['list']; override?: PriceListModelPrices };
+type BrowserRow = {
+  id: string;
+  list?: NonNullable<PriceListModel['list']>;
+  override?: PriceListModelPrices;
+};
 
 // The inputs of the row being edited. id is null for a model that is being
 // added; the strings are what the admin typed.
@@ -49,14 +62,23 @@ type Draft = {
   cacheWrite: string;
 };
 
-const EDITOR_ROW_ID = 'editor';
+type DraftKey = 'model' | 'input' | 'output' | 'cacheRead' | 'cacheWrite';
 
-function text(n: number): string {
-  return String(n);
-}
+const EDITOR_ROW_ID = 'editor';
 
 function unpriced(list: BrowserRow['list']): boolean {
   return !list || (list.input_per_mtok === 0 && list.output_per_mtok === 0);
+}
+
+// Whether a request for the row's own id is priced by the row: Lookup skips a
+// list entry priced 0/0 but always takes an override.
+function reachable(row: BrowserRow): boolean {
+  return row.override !== undefined || !unpriced(row.list);
+}
+
+function compareIds(a: BrowserRow, b: BrowserRow): number {
+  if (a.id < b.id) return -1;
+  return a.id > b.id ? 1 : 0;
 }
 
 function draftFor(row: BrowserRow): Draft {
@@ -66,17 +88,23 @@ function draftFor(row: BrowserRow): Draft {
   return {
     id: row.id,
     model: row.id,
-    input: p ? text(p.input_per_mtok) : '',
-    output: p ? text(p.output_per_mtok) : '',
-    cacheRead: p?.cache_read_per_mtok ? text(p.cache_read_per_mtok) : '',
-    cacheWrite: p?.cache_write_per_mtok ? text(p.cache_write_per_mtok) : '',
+    input: p ? String(p.input_per_mtok) : '',
+    output: p ? String(p.output_per_mtok) : '',
+    cacheRead: p?.cache_read_per_mtok ? String(p.cache_read_per_mtok) : '',
+    cacheWrite: p?.cache_write_per_mtok ? String(p.cache_write_per_mtok) : '',
   };
+}
+
+// The id a draft is stored under: a stored model keeps its name verbatim, only
+// a name the admin typed for a new model is trimmed.
+function draftModel(d: Draft): string {
+  return d.id ?? d.model.trim();
 }
 
 function draftRow(d: Draft): ModelPriceRow {
   return {
     id: EDITOR_ROW_ID,
-    model: d.model,
+    model: draftModel(d),
     input: d.input,
     output: d.output,
     cacheRead: d.cacheRead,
@@ -97,21 +125,40 @@ function overrideRow(id: string, p: PriceListModelPrices): ModelPriceRow {
   return {
     id,
     model: id,
-    input: text(p.input_per_mtok),
-    output: text(p.output_per_mtok),
-    cacheRead: p.cache_read_per_mtok ? text(p.cache_read_per_mtok) : '',
-    cacheWrite: p.cache_write_per_mtok ? text(p.cache_write_per_mtok) : '',
+    input: String(p.input_per_mtok),
+    output: String(p.output_per_mtok),
+    cacheRead: p.cache_read_per_mtok ? String(p.cache_read_per_mtok) : '',
+    cacheWrite: p.cache_write_per_mtok ? String(p.cache_write_per_mtok) : '',
   };
 }
 
 // Where a bare request lands: for "<provider>/<name>" rows whose "<name>" is
-// itself a list id, a request without the prefix uses the bare row, so an
+// itself a priced row, a request without the prefix uses the bare row, so an
 // override on the prefixed row is not what such a request sees.
-function bareTwin(id: string, listIds: ReadonlySet<string>): string | null {
+function bareTwin(id: string, reachableIds: ReadonlySet<string>): string | null {
   const slash = id.indexOf('/');
   if (slash < 0) return null;
   const bare = id.slice(slash + 1);
-  return listIds.has(bare) ? bare : null;
+  return reachableIds.has(bare) ? bare : null;
+}
+
+// The priced dated rows of each undated id ("m-2025-01-01" under "m"): a
+// request for such a dated id uses its own row, so an override on the undated
+// row does not reach it. Ids come out sorted because rows are.
+function datedVariants(rows: readonly BrowserRow[]): ReadonlyMap<string, readonly string[]> {
+  const byBase = new Map<string, string[]>();
+  for (const row of rows) {
+    if (!reachable(row)) continue;
+    const base = row.id.replace(DATE_SUFFIX, '');
+    if (base === row.id) continue;
+    byBase.set(base, [...(byBase.get(base) ?? []), row.id]);
+  }
+  return byBase;
+}
+
+function describeIds(ids: readonly string[]): string {
+  if (ids.length <= DATED_HINT_IDS) return ids.join(', ');
+  return `${ids.slice(0, DATED_HINT_IDS).join(', ')} +${ids.length - DATED_HINT_IDS}`;
 }
 
 function CacheCell({
@@ -119,10 +166,10 @@ function CacheCell({
   price,
   input,
 }: Readonly<{ t: Translation; price: number; input: number }>) {
-  if (price !== 0) return <>{text(price)}</>;
+  if (price !== 0) return <>{String(price)}</>;
   return (
     <Box component="span" sx={{ color: 'text.secondary' }}>
-      {text(input)}
+      {String(input)}
       <Typography component="span" variant="caption" sx={{ ml: 0.5 }}>
         ({t.settingsPriceBrowserCacheFallback})
       </Typography>
@@ -143,19 +190,19 @@ function PriceCells({ t, row }: Readonly<{ t: Translation; row: BrowserRow }>) {
     );
   }
   const listText = row.list
-    ? `${text(row.list.input_per_mtok)} / ${text(row.list.output_per_mtok)}`
+    ? `${String(row.list.input_per_mtok)} / ${String(row.list.output_per_mtok)}`
     : '';
   return (
     <>
       <TableCell align="right">
-        {text(p.input_per_mtok)}
+        {String(p.input_per_mtok)}
         {row.override && row.list ? (
           <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
             {t.settingsPriceBrowserList(listText)}
           </Typography>
         ) : null}
       </TableCell>
-      <TableCell align="right">{text(p.output_per_mtok)}</TableCell>
+      <TableCell align="right">{String(p.output_per_mtok)}</TableCell>
       <TableCell align="right">
         <CacheCell t={t} price={p.cache_read_per_mtok} input={p.input_per_mtok} />
       </TableCell>
@@ -169,7 +216,7 @@ function PriceCells({ t, row }: Readonly<{ t: Translation; row: BrowserRow }>) {
 function Above200kCell({ t, row }: Readonly<{ t: Translation; row: BrowserRow }>) {
   const input = row.list?.input_above_200k_per_mtok;
   const output = row.list?.output_above_200k_per_mtok;
-  const listTier = input || output ? `${text(input ?? 0)} / ${text(output ?? 0)}` : '';
+  const listTier = input || output ? `${String(input ?? 0)} / ${String(output ?? 0)}` : '';
   if (row.override) {
     // An override replaces the whole price: long requests bill at its input
     // and output, so the list's tier is shown only as the list figure.
@@ -186,6 +233,34 @@ function Above200kCell({ t, row }: Readonly<{ t: Translation; row: BrowserRow }>
   }
   if (!listTier) return <TableCell align="right">—</TableCell>;
   return <TableCell align="right">{listTier}</TableCell>;
+}
+
+function StateCell({ t, row }: Readonly<{ t: Translation; row: BrowserRow }>) {
+  if (row.override) {
+    return (
+      <TableCell>
+        <Chip size="small" color="primary" label={t.settingsPriceBrowserOverrideChip} />
+      </TableCell>
+    );
+  }
+  if (unpriced(row.list)) {
+    return (
+      <TableCell>
+        <Typography variant="caption" color="text.secondary">
+          {t.settingsPriceBrowserNoPrice}
+        </Typography>
+      </TableCell>
+    );
+  }
+  return <TableCell />;
+}
+
+function Hint({ children }: Readonly<{ children: string }>) {
+  return (
+    <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+      {children}
+    </Typography>
+  );
 }
 
 // The vendor price list as the admin sees it: every model with its list prices
@@ -214,8 +289,21 @@ export function PriceBrowserDialog({
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  // The stored overrides cannot be parsed: the only way on is clearing them.
+  const [unreadable, setUnreadable] = useState(false);
   const [saved, setSaved] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  // Where keyboard focus goes once the row editor closes: the edit button of
+  // that row id, or the Add model button for a model that was being added.
+  const editButtons = useRef(new Map<string, HTMLButtonElement>());
+  const addButton = useRef<HTMLButtonElement | null>(null);
+  const focusAfterEdit = useRef<{ rowId: string | null } | null>(null);
+
+  function fail(e: unknown) {
+    setError(formatPortalError(e, t));
+    setUnreadable(e instanceof PortalApiError && e.code === OVERRIDES_UNREADABLE_CODE);
+  }
 
   useEffect(() => {
     if (!open) return;
@@ -227,6 +315,7 @@ export function PriceBrowserDialog({
     setOverridesOnly(false);
     setPage(0);
     setError('');
+    setUnreadable(false);
     setSaved(false);
     api
       .getPriceListModels()
@@ -234,7 +323,7 @@ export function PriceBrowserDialog({
         if (live) setModels(m);
       })
       .catch((e: unknown) => {
-        if (live) setError(formatPortalError(e, t));
+        if (live) fail(e);
       });
     return () => {
       live = false;
@@ -243,6 +332,14 @@ export function PriceBrowserDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  useEffect(() => {
+    if (draft !== null || focusAfterEdit.current === null) return;
+    const { rowId } = focusAfterEdit.current;
+    focusAfterEdit.current = null;
+    const target = rowId === null ? addButton.current : editButtons.current.get(rowId);
+    target?.focus();
+  }, [draft]);
+
   const rows = useMemo<BrowserRow[]>(() => {
     const byId = new Map<string, BrowserRow>();
     for (const m of models ?? []) byId.set(m.id, { id: m.id, list: m.list, override: m.override });
@@ -250,11 +347,12 @@ export function PriceBrowserDialog({
       byId.set(id, { id, list: byId.get(id)?.list, override: prices ?? undefined });
     }
     return [...byId.values()]
-      .filter((r) => r.list || r.override)
-      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      .filter((r) => r.list !== undefined || r.override !== undefined)
+      .sort(compareIds);
   }, [models, staged]);
 
-  const listIds = useMemo(() => new Set(rows.filter((r) => r.list).map((r) => r.id)), [rows]);
+  const reachableIds = useMemo(() => new Set(rows.filter(reachable).map((r) => r.id)), [rows]);
+  const datedByBase = useMemo(() => datedVariants(rows), [rows]);
 
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -269,10 +367,33 @@ export function PriceBrowserDialog({
   const dirty = staged.size > 0;
   // Typed but unapplied input is unsaved work too.
   const unsaved = dirty || draft !== null;
+  // While a row is edited, the view stays put so the editor is never hidden.
+  const editing = draft !== null;
+
+  // What Save would do, for the summary beside it: staged rows can sit on
+  // another page or behind the filter.
+  const summary = useMemo(() => {
+    const known = new Set((models ?? []).map((m) => m.id));
+    let changed = 0;
+    let removed = 0;
+    let added = 0;
+    for (const [id, prices] of staged) {
+      if (prices === null) removed++;
+      else if (known.has(id)) changed++;
+      else added++;
+    }
+    return { changed, removed, added };
+  }, [models, staged]);
 
   function stage(id: string, prices: PriceListModelPrices | null) {
     setSaved(false);
-    setStaged((prev) => new Map(prev).set(id, prices));
+    setStaged((prev) => {
+      const next = new Map(prev);
+      // Removing an override that was only staged leaves nothing to save.
+      if (prices === null && !(models ?? []).some((m) => m.id === id)) next.delete(id);
+      else next.set(id, prices);
+      return next;
+    });
   }
 
   const draftOthers = rows
@@ -287,7 +408,14 @@ export function PriceBrowserDialog({
 
   function applyDraft() {
     if (!draft) return;
-    stage(draft.model.trim(), pricesOf(draft));
+    const id = draftModel(draft);
+    stage(id, pricesOf(draft));
+    focusAfterEdit.current = { rowId: id };
+    setDraft(null);
+  }
+
+  function discardDraft() {
+    focusAfterEdit.current = { rowId: draft?.id ?? null };
     setDraft(null);
   }
 
@@ -295,6 +423,17 @@ export function PriceBrowserDialog({
     if (busy) return;
     if (unsaved) setConfirmDiscard(true);
     else onClose();
+  }
+
+  // Re-reads the list after a write; without a trustworthy list nothing may
+  // be edited or saved.
+  async function reload() {
+    try {
+      setModels(await api.getPriceListModels());
+    } catch (e) {
+      setModels(null);
+      fail(e);
+    }
   }
 
   async function save() {
@@ -308,7 +447,7 @@ export function PriceBrowserDialog({
         vendor_model_price_overrides: serializePriceRows(overrides),
       });
     } catch (e) {
-      setError(formatPortalError(e, t));
+      fail(e);
       setBusy(false);
       return;
     }
@@ -317,27 +456,44 @@ export function PriceBrowserDialog({
     setDraft(null);
     setSaved(true);
     onSaved();
-    try {
-      setModels(await api.getPriceListModels());
-    } catch (e) {
-      // Without a trustworthy list nothing may be edited or saved.
-      setModels(null);
-      setError(formatPortalError(e, t));
-    } finally {
-      setBusy(false);
-    }
+    await reload();
+    setBusy(false);
   }
 
-  function field(key: 'model' | 'input' | 'output' | 'cacheRead' | 'cacheWrite', label: string) {
+  async function clearStoredOverrides() {
+    setConfirmClear(false);
+    setBusy(true);
+    setError('');
+    setUnreadable(false);
+    try {
+      await api.updateSystemSettings({ vendor_model_price_overrides: '' });
+    } catch (e) {
+      setError(formatPortalError(e, t));
+      setUnreadable(true);
+      setBusy(false);
+      return;
+    }
+    onSaved();
+    await reload();
+    setBusy(false);
+  }
+
+  function field(key: DraftKey, label: string, autoFocus = false) {
+    // A stored model's inputs name the model, so a screen reader hears which
+    // row is being edited.
+    const editedId = draft?.id;
+    const name =
+      typeof editedId === 'string' ? t.settingsPriceBrowserFieldFor(label, editedId) : label;
     return (
       <TextField
         size="small"
         type={key === 'model' ? 'text' : 'number'}
         value={draft?.[key] ?? ''}
+        autoFocus={autoFocus}
         onChange={(event) => setDraft((d) => (d ? { ...d, [key]: event.target.value } : d))}
         slotProps={{
           htmlInput: {
-            'aria-label': label,
+            'aria-label': name,
             ...(key === 'model' ? {} : { min: 0, step: 'any' }),
           },
         }}
@@ -350,9 +506,9 @@ export function PriceBrowserDialog({
     return (
       <>
         <TableCell>
-          {isNew ? field('model', t.settingsModelPricesModel) : (draft?.model ?? '')}
+          {isNew ? field('model', t.settingsModelPricesModel, true) : (draft?.model ?? '')}
         </TableCell>
-        <TableCell align="right">{field('input', t.settingsModelPricesInput)}</TableCell>
+        <TableCell align="right">{field('input', t.settingsModelPricesInput, !isNew)}</TableCell>
         <TableCell align="right">{field('output', t.settingsModelPricesOutput)}</TableCell>
         <TableCell align="right">{field('cacheRead', t.settingsModelPricesCacheRead)}</TableCell>
         <TableCell align="right">{field('cacheWrite', t.settingsModelPricesCacheWrite)}</TableCell>
@@ -371,10 +527,16 @@ export function PriceBrowserDialog({
       >
         {t.settingsPriceBrowserApply}
       </Button>
-      <Button type="button" size="small" onClick={() => setDraft(null)}>
+      <Button type="button" size="small" onClick={discardDraft}>
         {t.settingsPriceBrowserEditCancel}
       </Button>
     </Stack>
+  );
+
+  const summaryText = t.settingsPriceBrowserStagedSummary(
+    summary.changed,
+    summary.removed,
+    summary.added,
   );
 
   return (
@@ -388,6 +550,7 @@ export function PriceBrowserDialog({
                 size="small"
                 label={t.settingsPriceBrowserSearch}
                 value={search}
+                disabled={editing}
                 onChange={(event) => {
                   setSearch(event.target.value);
                   setPage(0);
@@ -398,6 +561,7 @@ export function PriceBrowserDialog({
                 control={
                   <Switch
                     checked={overridesOnly}
+                    disabled={editing}
                     onChange={(event) => {
                       setOverridesOnly(event.target.checked);
                       setPage(0);
@@ -409,7 +573,8 @@ export function PriceBrowserDialog({
               <Button
                 type="button"
                 size="small"
-                disabled={draft !== null || models === null}
+                ref={addButton}
+                disabled={editing || models === null}
                 onClick={() =>
                   setDraft({
                     id: null,
@@ -430,9 +595,22 @@ export function PriceBrowserDialog({
               </FormHelperText>
             ) : null}
             {error ? (
-              <FormHelperText error role="alert" sx={{ ml: 0 }}>
-                {error}
-              </FormHelperText>
+              <Stack direction="row" spacing={2} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                <FormHelperText error role="alert" sx={{ ml: 0 }}>
+                  {error}
+                </FormHelperText>
+                {unreadable ? (
+                  <Button
+                    type="button"
+                    size="small"
+                    color="error"
+                    disabled={busy}
+                    onClick={() => setConfirmClear(true)}
+                  >
+                    {t.settingsPriceBrowserClearOverrides}
+                  </Button>
+                ) : null}
+              </Stack>
             ) : null}
             {saved ? (
               <FormHelperText role="status" sx={{ ml: 0 }}>
@@ -454,7 +632,21 @@ export function PriceBrowserDialog({
                       <TableCell align="right">{t.settingsModelPricesCacheWrite}</TableCell>
                       <TableCell align="right">{t.settingsPriceBrowserAbove200k}</TableCell>
                       <TableCell>{t.settingsPriceBrowserState}</TableCell>
-                      <TableCell />
+                      <TableCell align="right">
+                        <Box
+                          component="span"
+                          sx={{
+                            position: 'absolute',
+                            width: 1,
+                            height: 1,
+                            overflow: 'hidden',
+                            clip: 'rect(0 0 0 0)',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {t.settingsPriceBrowserActions}
+                        </Box>
+                      </TableCell>
                     </TableRow>
                   </TableHead>
                   <TableBody>
@@ -467,52 +659,40 @@ export function PriceBrowserDialog({
                       </TableRow>
                     ) : null}
                     {shown.map((row) => {
-                      const editing = draft?.id === row.id;
-                      const twin = bareTwin(row.id, listIds);
+                      const isEditing = draft?.id === row.id;
+                      const twin = bareTwin(row.id, reachableIds);
+                      const dated = datedByBase.get(row.id);
                       return (
                         <TableRow key={row.id} hover>
-                          {editing ? (
+                          {isEditing ? (
                             editorCells(false)
                           ) : (
                             <>
                               <TableCell sx={{ wordBreak: 'break-all' }}>
                                 {row.id}
-                                {twin ? (
-                                  <Typography
-                                    variant="caption"
-                                    color="text.secondary"
-                                    sx={{ display: 'block' }}
-                                  >
-                                    {t.settingsPriceBrowserBareHint(twin)}
-                                  </Typography>
+                                {twin ? <Hint>{t.settingsPriceBrowserBareHint(twin)}</Hint> : null}
+                                {dated ? (
+                                  <Hint>{t.settingsPriceBrowserDatedHint(describeIds(dated))}</Hint>
                                 ) : null}
                               </TableCell>
                               <PriceCells t={t} row={row} />
                             </>
                           )}
                           <Above200kCell t={t} row={row} />
-                          <TableCell>
-                            {row.override ? (
-                              <Chip
-                                size="small"
-                                color="primary"
-                                label={t.settingsPriceBrowserOverrideChip}
-                              />
-                            ) : unpriced(row.list) ? (
-                              <Typography variant="caption" color="text.secondary">
-                                {t.settingsPriceBrowserNoPrice}
-                              </Typography>
-                            ) : null}
-                          </TableCell>
+                          <StateCell t={t} row={row} />
                           <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
-                            {editing ? (
+                            {isEditing ? (
                               editorActions
                             ) : (
                               <>
                                 <Button
                                   type="button"
                                   size="small"
-                                  disabled={draft !== null}
+                                  disabled={editing}
+                                  ref={(el: HTMLButtonElement | null) => {
+                                    if (el) editButtons.current.set(row.id, el);
+                                    else editButtons.current.delete(row.id);
+                                  }}
                                   onClick={() => setDraft(draftFor(row))}
                                   aria-label={`${t.settingsPriceBrowserEdit} ${row.id}`}
                                 >
@@ -522,7 +702,7 @@ export function PriceBrowserDialog({
                                   <Button
                                     type="button"
                                     size="small"
-                                    disabled={draft !== null}
+                                    disabled={editing}
                                     onClick={() => stage(row.id, null)}
                                     aria-label={`${t.settingsPriceBrowserRemoveOverride} ${row.id}`}
                                   >
@@ -553,6 +733,11 @@ export function PriceBrowserDialog({
               rowsPerPage={PAGE_SIZE}
               rowsPerPageOptions={[]}
               onPageChange={(_, p) => setPage(p)}
+              slotProps={{
+                actions: editing
+                  ? { previousButton: { disabled: true }, nextButton: { disabled: true } }
+                  : undefined,
+              }}
               getItemAriaLabel={(type) => {
                 if (type === 'next') return t.activityNextPage;
                 if (type === 'previous') return t.activityPrevPage;
@@ -565,13 +750,18 @@ export function PriceBrowserDialog({
           </Stack>
         </DialogContent>
         <DialogActions>
+          {summaryText ? (
+            <Typography variant="body2" aria-live="polite" sx={{ mr: 'auto', ml: 1 }}>
+              {summaryText}
+            </Typography>
+          ) : null}
           <Button type="button" color="secondary" disabled={busy} onClick={requestClose}>
             {unsaved ? t.cancel : t.settingsPriceBrowserClose}
           </Button>
           <Button
             type="button"
             variant="contained"
-            disabled={!dirty || busy || draft !== null || models === null}
+            disabled={!dirty || busy || editing || models === null}
             onClick={() => void save()}
           >
             {t.save}
@@ -588,6 +778,15 @@ export function PriceBrowserDialog({
           setConfirmDiscard(false);
           onClose();
         }}
+      />
+      <ConfirmDialog
+        open={confirmClear}
+        title={t.settingsPriceBrowserClearOverridesTitle}
+        body={t.settingsPriceBrowserClearOverridesBody}
+        confirmLabel={t.settingsPriceBrowserClearOverrides}
+        cancelLabel={t.cancel}
+        onCancel={() => setConfirmClear(false)}
+        onConfirm={() => void clearStoredOverrides()}
       />
     </>
   );

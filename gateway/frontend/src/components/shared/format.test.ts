@@ -283,12 +283,33 @@ describe('formatPortalError', () => {
       'errorSystemVendorOpenAICodexClientVersionInvalid',
     ],
     [400, 'system.price_overrides_invalid', 'errorSystemPriceOverridesInvalid'],
+    [400, 'price_list.too_large', 'errorPriceListTooLarge'],
+    [503, 'price_list.unavailable', 'errorPriceListUnavailable'],
+    [500, 'price_list.failed', 'errorPriceListFailed'],
+    [500, 'price_list.overrides_unreadable', 'errorPriceListOverridesUnreadable'],
+    [400, 'system.pricing_source_url_invalid', 'errorSystemPricingSourceUrlInvalid'],
   ] as const)('labels %i %s with %s, in both locales', (status, code, key) => {
     const err = new PortalApiError(status, code, 'raw server text');
     for (const locale of ['de', 'en'] as const) {
       const label = messages[locale][key];
       expect(label.length).toBeGreaterThan(0);
       expect(formatPortalError(err, messages[locale])).toBe(`${code}: ${label}`);
+    }
+    expect(messages.de[key]).not.toBe(messages.en[key]);
+  });
+
+  // The price-list load's two refusals carry a diagnosis (the HTTP status of
+  // the fetch, the parse error of the body) that the label alone would drop,
+  // so the server's text follows the label.
+  it.each([
+    [400, 'price_list.invalid', 'errorPriceListInvalid'],
+    [502, 'price_list.fetch_failed', 'errorPriceListFetchFailed'],
+  ] as const)('labels %i %s with %s and appends the diagnosis', (status, code, key) => {
+    const err = new PortalApiError(status, code, 'HTTP 404');
+    for (const locale of ['de', 'en'] as const) {
+      expect(formatPortalError(err, messages[locale])).toBe(
+        `${code}: ${messages[locale][key]} (HTTP 404)`,
+      );
     }
     expect(messages.de[key]).not.toBe(messages.en[key]);
   });

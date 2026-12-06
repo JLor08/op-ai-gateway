@@ -33,4 +33,13 @@ describe('price rows', () => {
     expect(serializePriceRows([])).toBe('');
     expect(parsePriceRows('not json')).toEqual([]);
   });
+
+  it('keeps stored model names verbatim, spaces included', () => {
+    const rows = parsePriceRows('{" gpt-x":{"input":1,"output":2},"gpt-x":{"input":3,"output":4}}');
+    expect(priceRowsValid(rows)).toBe(true);
+    expect(JSON.parse(serializePriceRows(rows))).toEqual({
+      ' gpt-x': { input: 1, output: 2 },
+      'gpt-x': { input: 3, output: 4 },
+    });
+  });
 });

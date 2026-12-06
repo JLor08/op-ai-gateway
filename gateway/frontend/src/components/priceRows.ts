@@ -57,9 +57,10 @@ export function priceRowsValid(rows: ModelPriceRow[]): boolean {
   const seen = new Set<string>();
   for (const row of rows) {
     if (blank(row)) continue;
-    const model = row.model.trim();
-    if (model === '' || seen.has(model)) return false;
-    seen.add(model);
+    // Names are compared verbatim: a stored name with surrounding spaces is
+    // kept as it is (callers trim only what an admin typed for a new model).
+    if (row.model.trim() === '' || seen.has(row.model)) return false;
+    seen.add(row.model);
     if (
       !validPrice(row.input, true) ||
       !validPrice(row.output, true) ||
@@ -84,7 +85,7 @@ export function serializePriceRows(rows: ModelPriceRow[]): string {
     };
     if (row.cacheRead.trim() !== '') entry.cache_read = Number(row.cacheRead);
     if (row.cacheWrite.trim() !== '') entry.cache_write = Number(row.cacheWrite);
-    out[row.model.trim()] = entry;
+    out[row.model] = entry;
   }
   return Object.keys(out).length === 0 ? '' : JSON.stringify(out);
 }
