@@ -187,15 +187,25 @@ func TestConformanceCompareTokenSums(t *testing.T) {
 // without ANALYZE statistics the planner would drive it from the account_id
 // index and join the chain back with a nested loop (seconds on 300k rows).
 // It must probe idx_usage_events_session with the sessions of the filtered
-// set instead.
+// set instead, and with a lower time bound (usage.CompareChainFrom) as a
+// range on the index's created_at.
 func TestCompareTokenSumsUsesSessionIndex(t *testing.T) {
 	st := openMigratedTestSQLite(t)
 	defer st.Close()
 	ctx := context.Background()
-	for name, q := range map[string]usage.Query{
-		"user":       {UserID: "u"},
-		"admin from": {ScopeAll: true, From: compareFixtureT0},
+	const (
+		probe      = "SEARCH c USING INDEX idx_usage_events_session (session_id=?)"
+		rangeProbe = "SEARCH c USING INDEX idx_usage_events_session (session_id=? AND created_at>?)"
+	)
+	for name, tc := range map[string]struct {
+		q    usage.Query
+		want string
+	}{
+		"user":           {usage.Query{UserID: "u"}, probe},
+		"admin from":     {usage.Query{ScopeAll: true, From: compareFixtureT0}, rangeProbe},
+		"user time from": {usage.Query{UserID: "u", TimeFrom: compareFixtureT0}, rangeProbe},
 	} {
+		q := tc.q
 		query, args, err := compareTokenSumsSQL(st.dl, q, "session")
 		if err != nil {
 			t.Fatal(err)
@@ -217,8 +227,8 @@ func TestCompareTokenSumsUsesSessionIndex(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		text := strings.Join(plan, "\n")
-		if !strings.Contains(text, "SEARCH c USING INDEX idx_usage_events_session (session_id=?)") {
-			t.Fatalf("%s: the chain scan does not use idx_usage_events_session:\n%s", name, text)
+		if !strings.Contains(text, tc.want) {
+			t.Fatalf("%s: the chain scan does not use idx_usage_events_session as %q:\n%s", name, tc.want, text)
 		}
 		if strings.Contains(text, "idx_usage_events_account") {
 			t.Fatalf("%s: the plan uses the account index:\n%s", name, text)

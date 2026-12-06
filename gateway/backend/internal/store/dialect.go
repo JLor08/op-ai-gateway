@@ -31,6 +31,13 @@ type dialect interface {
 	// time.Time.UnixMilli), so two timestamps can be subtracted and a latency
 	// in ms taken off one.
 	epochMillisExpr(col string) string
+	// unindexedExpr is the SQL text of the text column col in a form that
+	// selects the same rows but keeps the planner from driving the scan from
+	// an index on col. SQLite needs it where its planner, which runs without
+	// ANALYZE statistics here, would otherwise pick a far worse index;
+	// Postgres plans from statistics and would only misestimate the
+	// expression, so it keeps col as it is.
+	unindexedExpr(col string) string
 }
 
 type sqliteDialect struct{}
@@ -60,6 +67,10 @@ func (sqliteDialect) epochMillisExpr(col string) string {
 	return fmt.Sprintf("cast(round((julianday(%s) - 2440587.5) * 86400000.0) as integer)", wall)
 }
 
+// unindexedExpr appends the empty string: the result equals col, and SQLite
+// never uses an index for an expression over a column.
+func (sqliteDialect) unindexedExpr(col string) string { return col + " || ''" }
+
 // isUniqueViolation / isForeignKeyViolation classify modernc.org/sqlite errors by
 // message text (moved verbatim from the old isSQLiteConstraintError/…ForeignKeyError).
 func (sqliteDialect) isUniqueViolation(err error) bool {
@@ -87,6 +98,8 @@ func (postgresDialect) localDayExpr(col string, offsetMinutes int) string {
 func (postgresDialect) epochMillisExpr(col string) string {
 	return fmt.Sprintf("cast(floor(extract(epoch from %s) * 1000) as bigint)", col)
 }
+
+func (postgresDialect) unindexedExpr(col string) string { return col }
 
 // rebind rewrites ?-style placeholders to $1,$2,… . The store's SQL never
 // contains a literal '?' outside a placeholder position (verified), so a simple

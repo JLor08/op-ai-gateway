@@ -100,3 +100,27 @@ func TestCompareSplit(t *testing.T) {
 		})
 	}
 }
+
+func TestCompareChainFrom(t *testing.T) {
+	early := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	late := early.Add(24 * time.Hour)
+	for name, tc := range map[string]struct {
+		q    Query
+		want time.Time
+	}{
+		"no bound":      {Query{}, time.Time{}},
+		"upper ignored": {Query{To: late, TimeTo: late}, time.Time{}},
+		"From":          {Query{From: early}, early.Add(-CompareChainLookback)},
+		"TimeFrom":      {Query{TimeFrom: early}, early.Add(-CompareChainLookback)},
+		"later wins":    {Query{From: early, TimeFrom: late}, late.Add(-CompareChainLookback)},
+		"later From":    {Query{From: late, TimeFrom: early}, late.Add(-CompareChainLookback)},
+		"in UTC":        {Query{From: early.In(time.FixedZone("CET", 3600))}, early.Add(-CompareChainLookback)},
+	} {
+		if got := CompareChainFrom(tc.q); !got.Equal(tc.want) || (!got.IsZero() && got.Location() != time.UTC) {
+			t.Fatalf("%s: CompareChainFrom = %v, want %v (UTC)", name, got, tc.want)
+		}
+	}
+	if CompareChainLookback != CompareTTL+time.Hour {
+		t.Fatalf("CompareChainLookback = %v, want the TTL plus one hour", CompareChainLookback)
+	}
+}

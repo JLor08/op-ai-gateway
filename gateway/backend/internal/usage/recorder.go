@@ -761,71 +761,102 @@ func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) (
 
 // CompareTokenSums mirrors the SQL store: the token-metered rows matching q
 // (and q.IDs when non-nil) summed per (group value, long-context flag), each row
-// split by CompareSplit with its predecessor in its whole chain.
+// split by CompareSplit with its predecessor in its whole chain, read from
+// CompareChainFrom(q) on.
 func (r *Recorder) CompareTokenSums(_ context.Context, q Query, groupBy string) ([]CompareBucket, error) {
 	if groupBy != "" && groupBy != CompareGroupByEvent {
 		if _, ok := usageGroupKey(groupBy, Event{}); !ok {
 			return nil, fmt.Errorf("compare token sums: invalid group_by %q", groupBy)
 		}
 	}
-	var ids map[string]bool
-	if q.IDs != nil {
-		ids = make(map[string]bool, len(q.IDs))
-		for _, id := range q.IDs {
-			ids[id] = true
-		}
-	}
+	ids := compareIDSet(q.IDs)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	prevs := comparePredecessors(r.events)
-	type bucketID struct {
-		key  string
-		long bool
-	}
-	acc := make(map[bucketID]*CompareBucket)
-	var order []bucketID
+	prevs := comparePredecessors(r.events, CompareChainFrom(q))
+	acc := newCompareAcc()
 	for _, e := range r.events {
 		if (ids != nil && !ids[e.ID]) || !matchUsage(q, e, nil) {
-			continue
-		}
-		input, read, write, estimated, ok := CompareSplit(compareRowTokens(e, compareChained(e)), compareStart(e), prevs[e.ID])
-		if !ok {
 			continue
 		}
 		key := e.ID
 		if groupBy != CompareGroupByEvent {
 			key, _ = usageGroupKey(groupBy, e)
 		}
-		id := bucketID{key: key, long: input+read+write > LongContextPromptTokens}
-		b := acc[id]
-		if b == nil {
-			b = &CompareBucket{Key: id.key, LongContext: id.long}
-			acc[id] = b
-			order = append(order, id)
-		}
-		b.Requests++
-		if estimated {
-			b.Estimated++
-		}
-		b.InputTokens += input
-		b.CacheReadTokens += read
-		b.CacheWriteTokens += write
-		b.OutputTokens += int64(e.OutputTokens)
+		acc.add(key, e, prevs[e.ID])
 	}
-	out := make([]CompareBucket, 0, len(order))
-	for _, id := range order {
-		out = append(out, *acc[id])
+	return acc.buckets(), nil
+}
+
+// compareIDSet is ids as a set; nil for a nil ids (no id filter), an empty set
+// for a non-nil empty one (no row matches).
+func compareIDSet(ids []string) map[string]bool {
+	if ids == nil {
+		return nil
 	}
-	return out, nil
+	set := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		set[id] = true
+	}
+	return set
+}
+
+// compareBucketID is what CompareTokenSums sums a row by.
+type compareBucketID struct {
+	key  string
+	long bool
+}
+
+// compareAcc accumulates CompareBuckets in first-seen order.
+type compareAcc struct {
+	byID  map[compareBucketID]*CompareBucket
+	order []compareBucketID
+}
+
+func newCompareAcc() *compareAcc {
+	return &compareAcc{byID: make(map[compareBucketID]*CompareBucket)}
+}
+
+// add splits e by CompareSplit with its chain predecessor prev and adds it to
+// the bucket of (key, e's long-context flag). A row without a split (not
+// token-metered) is skipped.
+func (a *compareAcc) add(key string, e Event, prev *ComparePrev) {
+	input, read, write, estimated, ok := CompareSplit(compareRowTokens(e, compareChained(e)), compareStart(e), prev)
+	if !ok {
+		return
+	}
+	id := compareBucketID{key: key, long: input+read+write > LongContextPromptTokens}
+	b := a.byID[id]
+	if b == nil {
+		b = &CompareBucket{Key: id.key, LongContext: id.long}
+		a.byID[id] = b
+		a.order = append(a.order, id)
+	}
+	b.Requests++
+	if estimated {
+		b.Estimated++
+	}
+	b.InputTokens += input
+	b.CacheReadTokens += read
+	b.CacheWriteTokens += write
+	b.OutputTokens += int64(e.OutputTokens)
+}
+
+func (a *compareAcc) buckets() []CompareBucket {
+	out := make([]CompareBucket, 0, len(a.order))
+	for _, id := range a.order {
+		out = append(out, *a.byID[id])
+	}
+	return out
 }
 
 // comparePredecessors maps the id of each chained row of events that has a
 // predecessor in its chain to that predecessor. A chain is ordered by start,
-// then id.
-func comparePredecessors(events []Event) map[string]*ComparePrev {
+// then id, and holds only the rows that finished at or after from (all of
+// them when from is zero), as the SQL store's bounded chain read does.
+func comparePredecessors(events []Event, from time.Time) map[string]*ComparePrev {
 	chains := make(map[compareChainKey][]Event)
 	for _, e := range events {
-		if compareChained(e) {
+		if compareChained(e) && !e.CreatedAt.Before(from) {
 			k := newCompareChainKey(e)
 			chains[k] = append(chains[k], e)
 		}

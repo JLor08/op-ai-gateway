@@ -9,6 +9,43 @@ import "time"
 // the request that wrote it finished: the API default of Anthropic and OpenAI.
 const CompareTTL = 5 * time.Minute
 
+// CompareLatencyMargin is how long a request may run and still have its chain
+// predecessor found when the read is bounded in time (CompareChainFrom).
+//
+// The bound is exact for every request that ran at most this long: such a row
+// finished at or after the filter's lower bound, so it started no earlier than
+// the bound minus this margin, and a predecessor that finished more than
+// CompareTTL before that start only ever yields a cache read of 0. Leaving
+// those older chain rows out therefore changes no result, with two
+// exceptions:
+//
+//   - a request that ran longer than this margin gets read 0 instead of its
+//     predecessor's prompt;
+//   - for overlapping requests that straddle the cutoff, when the true
+//     predecessor is left out, an earlier-starting but later-finishing row of
+//     the same chain can take its place, which is the documented "overlapping
+//     requests count as a continuation" limit.
+const CompareLatencyMargin = time.Hour
+
+// CompareChainLookback is how far before the filter's lower created_at bound
+// the chain rows are read: CompareTTL plus CompareLatencyMargin.
+const CompareChainLookback = CompareTTL + CompareLatencyMargin
+
+// CompareChainFrom is the earliest created_at a chain row needs for the rows q
+// selects: q's lower created_at bound (the later of From and TimeFrom) minus
+// CompareChainLookback. It is zero when q has no lower bound; the chain read is
+// then unbounded and scales with the table (an all-time view).
+func CompareChainFrom(q Query) time.Time {
+	from := q.From
+	if q.TimeFrom.After(from) {
+		from = q.TimeFrom
+	}
+	if from.IsZero() {
+		return time.Time{}
+	}
+	return from.Add(-CompareChainLookback).UTC()
+}
+
 // CompareChainSources are the session sources whose session id names one
 // conversation. Only their self-hosted rows form compare chains; the other
 // sources (a body user field, other clients' metadata, a prompt cache key)

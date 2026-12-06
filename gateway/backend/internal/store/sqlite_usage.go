@@ -1300,12 +1300,16 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 //
 //   - The chain CTE computes, over the chain-eligible rows (no vendor account,
 //     token-metered, a prompt above 0, a session id from
-//     usage.CompareChainSources) of every session the filtered set touches, each row's predecessor prompt
-//     and the gap from that predecessor's end to the row's start, partitioned
-//     by (user, session, agent, requested-else-served model) and ordered by
-//     start (created_at - latency_ms), then id. It deliberately does not
-//     apply the filter itself, so a predecessor outside the time range or
-//     the id list still counts.
+//     usage.CompareChainSources) of every session the filtered set touches,
+//     each row's predecessor prompt and the gap from that predecessor's end
+//     to the row's start, partitioned by (user, session, agent,
+//     requested-else-served model) and ordered by start (created_at -
+//     latency_ms), then id. It deliberately does not apply the filter itself,
+//     so a predecessor outside the time range or the id list still counts.
+//     It reads only the chain rows that finished at or after
+//     usage.CompareChainFrom(q) (the filter's lower bound minus
+//     usage.CompareChainLookback), so the (session_id, created_at) index
+//     bounds the scan; without a lower bound it reads every chain row.
 //   - The filtered rows join it by id; a row with a chain entry is chained.
 //   - kind 0 keeps the recorded split (a vendor row with a cache write), kind
 //     1 derives the write as prompt - read (another vendor row, or a chained
@@ -1343,12 +1347,15 @@ func (s *SQLiteStore) CompareTokenSums(ctx context.Context, q usage.Query, group
 // compareTokenSumsSQL is CompareTokenSums' statement (in ?-placeholder form)
 // and its arguments.
 //
-// The chain scan writes `c.account_id || ” = ”` on purpose: the store never
-// runs ANALYZE, and without statistics SQLite's planner would otherwise drive
-// the scan from the account_id index (every self-hosted row of all time) and
-// join the chain back with a nested loop. The expression keeps that index out
-// of the plan, so the scan probes idx_usage_events_session with the sessions
-// of the filtered set instead (TestCompareTokenSumsUsesSessionIndex).
+// The chain scan tests the account id through dialect.unindexedExpr on
+// purpose. On SQLite that concatenates the empty string to c.account_id: the
+// store never runs ANALYZE, and without statistics SQLite's planner would
+// otherwise drive the scan from the account_id index (every self-hosted row of
+// all time) and join the chain back with a nested loop. The expression keeps
+// that index out of the plan, so the scan probes idx_usage_events_session with
+// the sessions of the filtered set instead
+// (TestCompareTokenSumsUsesSessionIndex). Postgres keeps the plain column: it
+// plans from statistics, and the expression only blinds its row estimate.
 func compareTokenSumsSQL(dl dialect, q usage.Query, groupBy string) (string, []any, error) {
 	keyExpr := "''"
 	switch groupBy {
@@ -1364,10 +1371,15 @@ func compareTokenSumsSQL(dl dialect, q usage.Query, groupBy string) (string, []a
 	}
 	where, whereArgs := compareWhere(dl, q)
 	sources := make([]string, len(usage.CompareChainSources))
-	args := make([]any, 0, len(sources)+2*len(whereArgs))
+	args := make([]any, 0, len(sources)+1+2*len(whereArgs))
 	for i, src := range usage.CompareChainSources {
 		sources[i] = "?"
 		args = append(args, src)
+	}
+	chainFrom := ""
+	if from := usage.CompareChainFrom(q); !from.IsZero() {
+		chainFrom = " and c.created_at >= ?"
+		args = append(args, from)
 	}
 	args = append(args, whereArgs...)
 	args = append(args, whereArgs...)
@@ -1381,9 +1393,9 @@ func compareTokenSumsSQL(dl dialect, q usage.Query, groupBy string) (string, []a
 		" " + chainPrompt + " as prompt," +
 		" " + endMS + " as end_ms, " + endMS + " - c.latency_ms as start_ms" +
 		" from usage_events as c" +
-		" where c.account_id || '' = '' and c.billing_unit = '' and c.session_id <> ''" +
+		" where " + dl.unindexedExpr("c.account_id") + " = '' and c.billing_unit = '' and c.session_id <> ''" +
 		" and " + chainPrompt + " > 0" +
-		" and c.session_source in (" + strings.Join(sources, ", ") + ")" +
+		" and c.session_source in (" + strings.Join(sources, ", ") + ")" + chainFrom +
 		" and c.session_id in (select e.session_id" + usageEventsFromClause + where + " and e.session_id <> '')) as c" +
 		" window w as (partition by c.user_id, c.session_id, c.agent_id, c.chain_model order by c.start_ms, c.id))" +
 		" select k, lc, count(*), sum(est), sum(p - rd - wr), sum(rd), sum(wr), sum(o) from (" +
