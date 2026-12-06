@@ -5979,6 +5979,80 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
   });
 
+  describe(`Chat: reasoning level picker [${locale}]`, () => {
+    const reasoningCatalog: ModelOption[] = [
+      {
+        id: 'qwen-think',
+        display_name: 'qwen-think',
+        flavors: ['openai'],
+        loading_on_count: 0,
+        reasoning: { levels: ['off', 'low', 'high'], default: 'high' },
+      },
+      { id: 'plain-model', display_name: 'plain-model', flavors: ['openai'], loading_on_count: 0 },
+    ];
+
+    it('shows reasoning select only for models with levels', async () => {
+      renderChat(tokens, reasoningCatalog);
+      await waitForChatReady();
+      openSettings();
+
+      await pickOption(t.chatModel, 'plain-model');
+      expect(
+        screen.queryByRole('combobox', { name: t.chatReasoningLevel }),
+      ).not.toBeInTheDocument();
+
+      await pickOption(t.chatModel, 'qwen-think');
+      expect(screen.getByRole('combobox', { name: t.chatReasoningLevel })).toBeInTheDocument();
+    });
+
+    it('default entry names the model default', async () => {
+      renderChat(tokens, reasoningCatalog);
+      await waitForChatReady();
+      openSettings();
+      await pickOption(t.chatModel, 'qwen-think');
+
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: t.chatReasoningLevel }));
+      const labels = (await screen.findAllByRole('option')).map((o) => o.textContent);
+      expect(labels).toEqual([
+        t.chatReasoningModelDefault(t.reasoningLevelHigh),
+        t.reasoningLevelOff,
+        t.reasoningLevelLow,
+        t.reasoningLevelHigh,
+      ]);
+    });
+
+    it('persists the chosen level in the chat settings', async () => {
+      renderChat(tokens, reasoningCatalog);
+      await waitForChatReady();
+      openSettings();
+      await pickOption(t.chatModel, 'qwen-think');
+      await pickOption(t.chatReasoningLevel, t.reasoningLevelLow);
+
+      fireEvent.change(screen.getByLabelText(t.messageLabel), { target: { value: 'hi' } });
+      fireEvent.click(screen.getByRole('button', { name: t.send }));
+
+      await waitFor(() => expect(chatApi.spies.startChatRun).toHaveBeenCalled());
+      const body = chatApi.spies.startChatRun.mock.calls[0][1] as StartChatRunBody;
+      expect(body.settings.reasoning_effort).toBe('low');
+    });
+
+    it('resets the level when switching to a model without it', async () => {
+      renderChat(tokens, reasoningCatalog);
+      await waitForChatReady();
+      openSettings();
+      await pickOption(t.chatModel, 'qwen-think');
+      await pickOption(t.chatReasoningLevel, t.reasoningLevelLow);
+
+      await pickOption(t.chatModel, 'plain-model');
+      fireEvent.change(screen.getByLabelText(t.messageLabel), { target: { value: 'hi' } });
+      fireEvent.click(screen.getByRole('button', { name: t.send }));
+
+      await waitFor(() => expect(chatApi.spies.startChatRun).toHaveBeenCalled());
+      const body = chatApi.spies.startChatRun.mock.calls[0][1] as StartChatRunBody;
+      expect(body.settings.reasoning_effort ?? '').toBe('');
+    });
+  });
+
   describe(`Chat: run-as token locks the server-override control (T2) [${locale}]`, () => {
     it("keeps the chat's own server-override control editable for a run-as token without a server override", async () => {
       renderChat(tokens, models, [makeServer({ id: 'srv_a', name: 'Server A' })]);

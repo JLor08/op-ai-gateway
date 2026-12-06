@@ -140,6 +140,14 @@ export const ACTIVE_ID_KEY = 'op.chat.activeId';
 // Debounced server-save cadence for the active chat.
 export const SAVE_DEBOUNCE_MS = 800;
 
+/**
+ * The `reasoning_effort` settings key, present only for a chosen level (the
+ * backend's `omitempty` twin): "" is "the model's default" and is never written.
+ */
+export function reasoningSetting(level: string): { reasoning_effort?: string } {
+  return level === '' ? {} : { reasoning_effort: level };
+}
+
 // Setting defaults when a chat's content omits them (or on a fresh chat).
 export const DEFAULTS: ChatSettings = {
   model: '',
@@ -1182,6 +1190,9 @@ export function normalizeDoc(content: unknown): ActiveChatDoc {
         typeof s.server_override_force_unreachable === 'boolean'
           ? s.server_override_force_unreachable
           : DEFAULTS.server_override_force_unreachable,
+      // Written only when set (see reasoningSetting), so a chat that never chose
+      // a level keeps byte-identical settings.
+      ...reasoningSetting(typeof s.reasoning_effort === 'string' ? s.reasoning_effort : ''),
       // The thread's pinned kind. It MUST be loaded here even though nothing
       // in normalizeDoc's own output interprets it: the save path rebuilds
       // `settings` from the state this seeds, and the backend's PUT

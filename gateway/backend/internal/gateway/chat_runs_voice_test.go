@@ -1735,3 +1735,23 @@ func TestVoiceRun_AudioAnswerReflectsCommittedAudio(t *testing.T) {
 		}
 	})
 }
+
+func TestChatRunBodyCarriesReasoningEffort(t *testing.T) {
+	decode := func(effort string) map[string]any {
+		body, err := buildChatCompletionsBody(PrepareRunResult{Settings: portal.ChatRunSettings{Model: "m", ReasoningEffort: effort}})
+		if err != nil {
+			t.Fatalf("buildChatCompletionsBody: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(body, &m); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return m
+	}
+	if got := decode("high")["reasoning_effort"]; got != "high" {
+		t.Fatalf("reasoning_effort = %v, want high", got)
+	}
+	if _, ok := decode("")["reasoning_effort"]; ok {
+		t.Fatal("reasoning_effort present for an empty level")
+	}
+}

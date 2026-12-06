@@ -37,6 +37,8 @@ function makeStore(overrides: Partial<ChatStore> = {}): ChatStore {
     manageableServers: [],
     serverOverride: '',
     serverOverrideForceUnreachable: false,
+    reasoningEffort: '',
+    setReasoningEffort: vi.fn(),
     setServerOverride: vi.fn(),
     setServerOverrideForceUnreachable: vi.fn(),
     serverOverrideLocksChat: false,

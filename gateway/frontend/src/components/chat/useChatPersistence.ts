@@ -25,6 +25,7 @@ import {
   byNewest,
   imageSetting,
   kindSetting,
+  reasoningSetting,
   pruneEmptyAssistantTail,
   SAVE_DEBOUNCE_MS,
   transcriptionSetting,
@@ -90,6 +91,7 @@ export function useChatPersistence(
     selectedTokenIdRef: RefObject<string>;
     serverOverrideRef: RefObject<string>;
     serverOverrideForceUnreachableRef: RefObject<boolean>;
+    reasoningEffortRef: RefObject<string>;
     // The active thread's pinned kind ("" text | "image" | "speech" | "transcription"). Read
     // here because buildDoc has to write it back: the backend's PUT full-replaces the
     // opaque content blob with NO merge, so any setting missing from buildDoc
@@ -122,6 +124,7 @@ export function useChatPersistence(
     selectedTokenId: string;
     serverOverride: string;
     serverOverrideForceUnreachable: boolean;
+    reasoningEffort: string;
     // A NEW PERSISTED SETTING NEEDS THREE LOCKSTEP EDITS IN THIS FILE: this
     // type, the destructure below, and the debounced effect's EXPLICIT dep
     // array (it sits under an eslint-disable for exhaustive-deps, so a missed
@@ -148,6 +151,7 @@ export function useChatPersistence(
     selectedTokenIdRef,
     serverOverrideRef,
     serverOverrideForceUnreachableRef,
+    reasoningEffortRef,
     chatKindRef,
     activeTitleRef,
     apiRef,
@@ -168,6 +172,7 @@ export function useChatPersistence(
     selectedTokenId,
     serverOverride,
     serverOverrideForceUnreachable,
+    reasoningEffort,
     kind,
   } = state;
 
@@ -196,6 +201,8 @@ export function useChatPersistence(
         run_as_token_id: selectedTokenIdRef.current,
         server_override: serverOverrideRef.current,
         server_override_force_unreachable: serverOverrideForceUnreachableRef.current,
+        // Present only for a chosen level: a level this omits is erased by the next PUT.
+        ...reasoningSetting(reasoningEffortRef.current),
         // Omitted entirely for a text thread, mirroring the backend's
         // `omitempty` -- see kindSetting in chatDoc.ts.
         ...kindSetting(chatKindRef.current),
@@ -226,6 +233,7 @@ export function useChatPersistence(
       selectedTokenIdRef,
       serverOverrideRef,
       serverOverrideForceUnreachableRef,
+      reasoningEffortRef,
       chatKindRef,
       messagesRef,
     ],
@@ -300,6 +308,7 @@ export function useChatPersistence(
     selectedTokenId,
     serverOverride,
     serverOverrideForceUnreachable,
+    reasoningEffort,
     kind,
     activeChatId,
     flushSave,

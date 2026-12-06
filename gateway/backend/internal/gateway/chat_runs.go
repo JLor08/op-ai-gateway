@@ -1432,5 +1432,8 @@ func buildChatCompletionsBody(prep PrepareRunResult) ([]byte, error) {
 	if prep.Settings.MaxTokens > 0 {
 		payload["max_tokens"] = prep.Settings.MaxTokens
 	}
+	if prep.Settings.ReasoningEffort != "" {
+		payload["reasoning_effort"] = prep.Settings.ReasoningEffort
+	}
 	return json.Marshal(payload)
 }

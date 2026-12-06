@@ -405,6 +405,11 @@ type ChatRunSettings struct {
 	// if the resolver deems it unreachable/under maintenance. Always false
 	// whenever ServerOverride is "" — see the self-heal in PrepareChatRun.
 	ServerOverrideForceUnreachable bool `json:"server_override_force_unreachable,omitempty"`
+	// ReasoningEffort is the canonical reasoning level the chat asked for ("" =
+	// the model's own default). It is self-healed in PrepareChatRun against the
+	// levels the chat model offers the owner NOW, and sent as the chat-completions
+	// reasoning_effort, which the gateway maps onto the mapping's levels.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	// Kind pins what this thread's runs are: "" (text, the default and every
 	// pre-existing chat), "image", "speech" or "transcription". It is established
 	// by the FIRST send and then forced by PrepareChatRun on every later send,
@@ -777,6 +782,13 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 	if req.Settings.ServerOverride == "" {
 		req.Settings.ServerOverrideForceUnreachable = false
 	}
+
+	// Self-heal the reasoning level the same way: a level the chat's model does
+	// not offer (the model was switched, or its levels changed or were removed)
+	// is silently cleared and the cleared settings are persisted below, never
+	// failing the run or sending a stale level. The owner's listing (Models)
+	// is the source of truth for "offers"; it is only read when a level is set.
+	req.Settings.ReasoningEffort = s.healReasoningEffort(ctx, owner, req.Settings.Model, req.Settings.ReasoningEffort)
 
 	// The stored kind wins over whatever the client submitted. doc.Settings is
 	// about to be REPLACED wholesale by the submitted settings (below), so the
@@ -1587,4 +1599,25 @@ func (s *Service) CommitVoiceTurn(ctx context.Context, owner auth.Token, chatID,
 	}
 	doc.Messages = append(doc.Messages, userMsg, assistantMsg)
 	return s.commitTurnWithRetention(ctx, chatID, row, doc, turn, status, newTurnFrom)
+}
+
+// healReasoningEffort returns effort when the owner's current model listing
+// offers it for model, and "" otherwise (no such model, no levels, level not in
+// the list). Blank in stays blank out without reading the listing.
+func (s *Service) healReasoningEffort(ctx context.Context, owner auth.Token, model, effort string) string {
+	effort = strings.TrimSpace(effort)
+	if effort == "" {
+		return ""
+	}
+	for _, m := range s.Models(ctx, owner).Data {
+		if m.ID != model || m.Reasoning == nil {
+			continue
+		}
+		for _, l := range m.Reasoning.Levels {
+			if l == effort {
+				return effort
+			}
+		}
+	}
+	return ""
 }
