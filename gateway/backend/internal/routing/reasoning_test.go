@@ -160,3 +160,22 @@ func TestSortReasoningLevels(t *testing.T) {
 		t.Errorf("got %v; want %v", got, want)
 	}
 }
+
+func TestKindUsesChatTemplateKwargs(t *testing.T) {
+	for kind, want := range map[string]bool{
+		ProviderLlamaCPP:              true,
+		ProviderVLLM:                  true,
+		ProviderLlamaSwap:             true,
+		ProviderOllama:                false,
+		ProviderLiteLLM:               false,
+		ProviderServerAgent:           false,
+		string(RuntimeSpecTypeTGI):    false,
+		string(RuntimeSpecTypeCustom): false,
+		"llama":                       false,
+		"":                            false,
+	} {
+		if got := KindUsesChatTemplateKwargs(kind); got != want {
+			t.Errorf("KindUsesChatTemplateKwargs(%q) = %v, want %v", kind, got, want)
+		}
+	}
+}

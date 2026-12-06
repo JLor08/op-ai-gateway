@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"op-ai-gateway/internal/routing"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -213,12 +215,21 @@ func detectLiveProgressSupport(body []byte) string {
 // value means "nothing determined", and no field may be written to storage
 // when it is "" -- an undetermined capability simply gets no
 // model_mapping_capabilities row (see routing.CapabilityRow).
+//
+// The reasoning fields are not verdicts and feed a table of their own
+// (routing.ReasoningSetting, written by the app-health probe):
+// ReasoningProbed is true only when the document carried
+// chat_template_caps.reasoning_effort_levels as an array, and ReasoningLevels
+// is that array in canonical order with non-canonical names dropped (empty,
+// non-nil, when the template renders no level distinctly).
 type Capabilities struct {
-	Vision string
-	Video  string
-	Audio  string
-	Tools  string
-	Extra  []string
+	Vision          string
+	Video           string
+	Audio           string
+	Tools           string
+	Extra           []string
+	ReasoningLevels []string
+	ReasoningProbed bool
 }
 
 // detectCapabilities is the capability detector for a llama.cpp /props
@@ -235,6 +246,9 @@ type Capabilities struct {
 //     for every model through a generic handler, so "no" here means degraded
 //     prompt quality, not a rejected request. The whole object is absent on
 //     servers older than 2026-01-22, which is "" -- not "no".
+//   - chat_template_caps.reasoning_effort_levels: the reasoning_effort values
+//     the template renders distinctly, lowest first (llama.cpp's
+//     common_chat_templates_get_caps). See probedReasoningLevels.
 //
 // A caveat that must travel with the "video" verdict wherever it is shown:
 // upstream's modalities.video is true when the BINARY was built with video
@@ -254,7 +268,10 @@ type Capabilities struct {
 // purpose" precedent at gateway/backend/internal/provider/memory_probe.go:111.
 // Whoever changes this rule must change that copy identically, or the two
 // halves of this feature will drift. A reviewer finding them divergent is a
-// real finding; finding them duplicated is expected.
+// real finding; finding them duplicated is expected. The one deliberate
+// exception is the reasoning extraction: only the gateway's own app-health
+// probe writes reasoning levels, so the agent copy (and the agent ingest)
+// stays without it.
 func detectCapabilities(body []byte) Capabilities {
 	var obj map[string]any
 	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
@@ -271,8 +288,39 @@ func detectCapabilities(body []byte) Capabilities {
 	}
 	if caps, ok := obj["chat_template_caps"].(map[string]any); ok {
 		out.Tools = capVerdict(caps["supports_tools"])
+		if raw, ok := caps["reasoning_effort_levels"].([]any); ok {
+			out.ReasoningLevels = probedReasoningLevels(raw)
+			out.ReasoningProbed = true
+		}
 	}
 	return out
+}
+
+// probedReasoningLevels turns /props' reasoning_effort_levels into canonical
+// levels (routing.SortReasoningLevels). Any other entry is dropped and logged
+// at debug level, the rest kept.
+//
+// off is never produced. /props reports no thinking on/off toggle:
+// chat_template_caps is caps::to_map()'s booleans (supports_tools,
+// supports_reasoning_effort, supports_preserve_reasoning, ...) plus the
+// reasoning_effort_levels / reasoning_effort_rejected arrays, and there is no
+// template default effort field either. llama.cpp's level probe also tries
+// "none", which a template that renders it distinctly lists; that is a
+// reasoning_effort value, not a toggle, so it is dropped here like any other
+// non-canonical name (routing.NormalizeReasoningLevel's none->off alias is
+// for client requests, not for probed levels). off comes only from a manual
+// setting.
+func probedReasoningLevels(raw []any) []string {
+	names := make([]string, 0, len(raw))
+	for _, v := range raw {
+		s, ok := v.(string)
+		if !ok || s == "off" || !slices.Contains(routing.ReasoningLevelOrder, s) {
+			slog.Debug("props probe: dropping non-canonical reasoning level", "level", v)
+			continue
+		}
+		names = append(names, s)
+	}
+	return routing.SortReasoningLevels(names)
 }
 
 // capVerdict maps a JSON bool to "yes"/"no" and everything else -- absent,
@@ -288,14 +336,16 @@ func capVerdict(v any) string {
 	return "no"
 }
 
-// capsAny reports whether c carries any determined verdict or Extra entry --
-// the "something to report" test parseModelInfo's nameless-entry branch and
-// PickModelCapabilities both need. Capabilities carries a []string field
-// (Extra), which makes it non-comparable with == (unlike LiveProgressSupport's
-// plain string), so this is the explicit field-by-field equivalent of a
-// `caps != Capabilities{}` check.
+// capsAny reports whether c carries any determined verdict, Extra entry or
+// reasoning probe result -- the "something to report" test parseModelInfo's
+// nameless-entry branch and PickModelCapabilities both need. Capabilities
+// carries []string fields (Extra, ReasoningLevels), which make it
+// non-comparable with == (unlike LiveProgressSupport's plain string), so this
+// is the explicit field-by-field equivalent of a `caps != Capabilities{}`
+// check.
 func capsAny(c Capabilities) bool {
-	return c.Vision != "" || c.Video != "" || c.Audio != "" || c.Tools != "" || len(c.Extra) > 0
+	return c.Vision != "" || c.Video != "" || c.Audio != "" || c.Tools != "" || len(c.Extra) > 0 ||
+		c.ReasoningProbed
 }
 
 // ExpandModelPath substitutes the {model} placeholder in a probe path with the upstream model

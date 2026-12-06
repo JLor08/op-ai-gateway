@@ -45,7 +45,7 @@ func TestApplyChatTemplateEffortPolicy(t *testing.T) {
 		// reaches the generic-OpenAI top-level field, the Gemini thinkingConfig, or a
 		// Responses reasoning.effort. (§3 scope / §4.7 "other backends unchanged".)
 		{"anthropic + effort + ollama (does not read the kwarg)", routing.Target{Provider: routing.ProviderOllama}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, false, ""},
-		{"anthropic + effort + llama_swap (not llama.cpp)", routing.Target{Provider: routing.ProviderLlamaSwap}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, false, ""},
+		{"anthropic + effort + llama_swap (fronts llama-server)", routing.Target{Provider: routing.ProviderLlamaSwap}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, true, "low"},
 		{"anthropic + effort + vendor OpenAI (no top-level reasoning_effort leak)", routing.Target{Provider: routing.ProviderVendorOpenAI}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, false, ""},
 		{"anthropic + effort + vendor Gemini (no thinkingConfig leak)", routing.Target{Provider: routing.ProviderVendorGemini}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, false, ""},
 		{"anthropic + effort + zero target", routing.Target{}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, false, ""},

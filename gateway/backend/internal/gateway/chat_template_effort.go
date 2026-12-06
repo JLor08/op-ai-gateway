@@ -7,9 +7,10 @@ import "op-ai-gateway/internal/routing"
 
 // targetUsesChatTemplateKwargs reports whether the resolved target's backend
 // honors chat_template_kwargs.reasoning_effort: llama.cpp or vLLM, whether
-// registered directly or launched by an agent-managed runtime. The #230
-// effort-compatibility paths use it to decide where Claude Code's effort level
-// may be forwarded as a chat-template kwarg instead of being dropped.
+// registered directly or launched by an agent-managed runtime, and llama-swap,
+// which fronts llama-server (or vLLM), forwards chat_template_kwargs and is
+// probed through its {model} /props path. These targets carry per-model
+// reasoning levels; every other target keeps its own effort behaviour.
 //
 // The kind under test is the EFFECTIVE upstream kind, found the same way
 // wantsResponsesLiveTimings finds it: target.Provider for an ordinary
@@ -20,13 +21,13 @@ import "op-ai-gateway/internal/routing"
 // a DIRECT llama.cpp or vLLM application has an empty LiveProgressSpecType, so
 // testing that field alone would miss it.
 //
-// The comparison is deliberate string equality against exactly two kinds, not a
-// substring or family match. llama_swap proxies to arbitrary downstreams, so it
-// is not llama.cpp and must not be selected; ollama, TGI, custom runtimes,
-// generic providers and the vendor APIs do not read the kwarg either. This is
-// NOT routing.LiveTimingsCapableKind: that is a different policy (which
-// upstreams accept llama.cpp's live-progress parameters) whose membership only
-// coincides with this one's for llama.cpp today. The equality relies on
+// Membership lives in routing.KindUsesChatTemplateKwargs, shared with the
+// app-health /props probe that writes the levels, so the request path and the
+// probe cannot disagree about which mappings have them. It is exact string
+// equality, not a substring or family match: ollama, TGI, custom runtimes,
+// generic providers and the vendor APIs do not read the kwarg. This is NOT
+// routing.LiveTimingsCapableKind: that is a different policy (which upstreams
+// accept llama.cpp's live-progress parameters). The equality relies on
 // routing.RuntimeSpecTypeLlamaCpp and routing.RuntimeSpecTypeVLLM spelling the
 // same strings as routing.ProviderLlamaCPP and routing.ProviderVLLM, which
 // TestChatTemplateKwargsKindsShareOneStringAcrossBothVocabularies pins.
@@ -35,5 +36,5 @@ func targetUsesChatTemplateKwargs(target routing.Target) bool {
 	if target.Provider == routing.ProviderServerAgent {
 		kind = target.LiveProgressSpecType
 	}
-	return kind == routing.ProviderLlamaCPP || kind == routing.ProviderVLLM
+	return routing.KindUsesChatTemplateKwargs(kind)
 }

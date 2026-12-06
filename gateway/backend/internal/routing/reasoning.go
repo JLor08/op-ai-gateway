@@ -202,3 +202,19 @@ func SortReasoningLevels(levels []string) []string {
 	}
 	return out
 }
+
+// KindUsesChatTemplateKwargs reports whether an effective upstream kind --
+// an application type, or a server_agent mapping's effective runtime spec
+// type -- reads chat_template_kwargs.reasoning_effort: llama.cpp, vLLM, and
+// llama-swap, which fronts llama-server (or vLLM) and forwards the kwargs.
+// These are the kinds that carry reasoning levels. The comparison is exact
+// string equality; it relies on RuntimeSpecTypeLlamaCpp and
+// RuntimeSpecTypeVLLM spelling the same strings as ProviderLlamaCPP and
+// ProviderVLLM.
+func KindUsesChatTemplateKwargs(kind string) bool {
+	switch kind {
+	case ProviderLlamaCPP, ProviderVLLM, ProviderLlamaSwap:
+		return true
+	}
+	return false
+}

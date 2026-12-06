@@ -467,3 +467,106 @@ func TestExpandModelPath(t *testing.T) {
 		})
 	}
 }
+
+// propsReasoningCaps is a chat_template_caps object in the shape current
+// llama.cpp serves on /props (common_chat_templates_get_caps: caps::to_map()'s
+// booleans plus the reasoning_effort_levels / reasoning_effort_rejected
+// arrays), with levels spliced in.
+func propsReasoningCaps(levels string) string {
+	return `{"chat_template_caps":{"supports_object_arguments":false,"supports_parallel_tool_calls":true,` +
+		`"supports_preserve_reasoning":false,"supports_reasoning_effort":true,"supports_string_content":true,` +
+		`"supports_system_role":true,"supports_tool_calls":true,"supports_tools":true,"supports_typed_content":false,` +
+		`"reasoning_effort_levels":` + levels + `,"reasoning_effort_rejected":[]}}`
+}
+
+func TestDetectCapabilitiesReadsReasoningLevels(t *testing.T) {
+	for name, body := range map[string]string{
+		"brief fixture": `{"chat_template_caps":{"supports_reasoning_effort":true,"reasoning_effort_levels":["low","high","xhigh"]}}`,
+		"real shape":    propsReasoningCaps(`["low","high","xhigh"]`),
+		"out of order":  propsReasoningCaps(`["xhigh","low","high"]`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := detectCapabilities([]byte(body))
+			if !got.ReasoningProbed {
+				t.Fatalf("ReasoningProbed = false, want true")
+			}
+			if want := []string{"low", "high", "xhigh"}; !reflect.DeepEqual(got.ReasoningLevels, want) {
+				t.Fatalf("ReasoningLevels = %v, want %v", got.ReasoningLevels, want)
+			}
+		})
+	}
+}
+
+// An older llama.cpp (or a template without reasoning_effort support that
+// predates the array) reports no reasoning_effort_levels: nothing was probed,
+// so nothing may be written.
+func TestDetectCapabilitiesWithoutReasoningField(t *testing.T) {
+	for name, body := range map[string]string{
+		"caps without the field":   `{"chat_template_caps":{"supports_tools":true,"supports_reasoning_effort":true}}`,
+		"no chat_template_caps":    `{"modalities":{"vision":true}}`,
+		"levels not an array":      `{"chat_template_caps":{"reasoning_effort_levels":"low"}}`,
+		"levels null":              `{"chat_template_caps":{"reasoning_effort_levels":null}}`,
+		"router dummy with levels": `{"role":"router","chat_template_caps":{"reasoning_effort_levels":["low"]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := detectCapabilities([]byte(body))
+			if got.ReasoningProbed || got.ReasoningLevels != nil {
+				t.Fatalf("got probed=%v levels=%v, want not probed", got.ReasoningProbed, got.ReasoningLevels)
+			}
+		})
+	}
+}
+
+// An empty array is a probe result too: the template renders no level
+// distinctly (supports_reasoning_effort false), which is "no reasoning".
+func TestDetectCapabilitiesEmptyReasoningLevelsIsProbed(t *testing.T) {
+	got := detectCapabilities([]byte(propsReasoningCaps(`[]`)))
+	if !got.ReasoningProbed || len(got.ReasoningLevels) != 0 {
+		t.Fatalf("got probed=%v levels=%v, want probed with no levels", got.ReasoningProbed, got.ReasoningLevels)
+	}
+	if !capsAny(got) {
+		t.Fatalf("capsAny = false for a probed reasoning result")
+	}
+}
+
+func TestDetectCapabilitiesDropsUnknownLevel(t *testing.T) {
+	got := detectCapabilities([]byte(propsReasoningCaps(`["low","turbo",7,"low"]`)))
+	if want := []string{"low"}; !got.ReasoningProbed || !reflect.DeepEqual(got.ReasoningLevels, want) {
+		t.Fatalf("got probed=%v levels=%v, want probed %v", got.ReasoningProbed, got.ReasoningLevels, want)
+	}
+}
+
+// /props carries no thinking on/off toggle field (chat_template_caps holds
+// only caps::to_map()'s booleans plus the two level arrays), so the probe
+// never adds off. llama.cpp's level probe also tries "none", and a template
+// that renders it distinctly lists it; that is a reasoning_effort value, not
+// a toggle, and is dropped like any other non-canonical name.
+func TestDetectCapabilitiesNeverAddsOff(t *testing.T) {
+	for name, levels := range map[string]string{
+		"plain levels":     `["low","medium","high"]`,
+		"none is listed":   `["none","low","high"]`,
+		"off is listed":    `["off","low"]`,
+		"disabled listed":  `["disabled","high"]`,
+		"only none listed": `["none"]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := detectCapabilities([]byte(propsReasoningCaps(levels)))
+			if !got.ReasoningProbed {
+				t.Fatalf("ReasoningProbed = false, want true")
+			}
+			for _, l := range got.ReasoningLevels {
+				if l == "off" {
+					t.Fatalf("ReasoningLevels = %v, want no off", got.ReasoningLevels)
+				}
+			}
+		})
+	}
+}
+
+func TestPickModelCapabilitiesCarriesReasoningOnlyEvidence(t *testing.T) {
+	infos := []ModelInfo{{Name: "x", Caps: Capabilities{ReasoningProbed: true, ReasoningLevels: []string{"high"}}}}
+	got := PickModelCapabilities(infos, "m")
+	if !got.ReasoningProbed || !reflect.DeepEqual(got.ReasoningLevels, []string{"high"}) {
+		t.Fatalf("PickModelCapabilities = %+v, want the reasoning-only entry", got)
+	}
+}

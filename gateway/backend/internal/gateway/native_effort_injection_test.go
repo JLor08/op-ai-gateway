@@ -393,9 +393,9 @@ func relayMessages(t *testing.T, srv *Server, prov *recordingProxyProvider, body
 //
 // The expectation is built from the CLIENT's own body by value, so a dropped
 // field, a lossy number or a rewritten sibling fails it without the test having
-// to list every field. Every kind of capable target is a row: direct llama.cpp
-// and vLLM (matched through Target.Provider) and agent-managed llama.cpp and
-// vLLM (matched through the resolved spec's type).
+// to list every field. Every kind of capable target is a row: direct llama.cpp,
+// vLLM and llama-swap (matched through Target.Provider) and agent-managed
+// llama.cpp and vLLM (matched through the resolved spec's type).
 func TestNativeMessagesInjectsChatTemplateReasoningEffort(t *testing.T) {
 	seeds := []struct {
 		name string
@@ -403,6 +403,7 @@ func TestNativeMessagesInjectsChatTemplateReasoningEffort(t *testing.T) {
 	}{
 		{"direct llama.cpp", effortSeed{appType: routing.ProviderLlamaCPP, flag: true}},
 		{"direct vLLM", effortSeed{appType: routing.ProviderVLLM, flag: true}},
+		{"direct llama-swap", effortSeed{appType: routing.ProviderLlamaSwap, flag: true}},
 		{"agent-managed llama.cpp", effortSeed{appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeLlamaCpp), flag: true}},
 		{"agent-managed vLLM", effortSeed{appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeVLLM), flag: true}},
 	}
@@ -469,7 +470,7 @@ func TestNativeMessagesEffortMergeKeepsUnrelatedKwargsAndNoOpsOnAMatch(t *testin
 //
 // Every refusal here is on a fixture where the OTHER conditions hold, so the one
 // under test is what refuses: flag off on a capable target; flag on but a target
-// that does not read the kwarg (llama_swap, ollama, an agent-managed ollama);
+// that does not read the kwarg (ollama, an agent-managed ollama);
 // and flag on with a capable target but no usable effort to deliver.
 func TestNativeMessagesEffortLeavesTheBodyUnchanged(t *testing.T) {
 	llama := effortSeed{appType: routing.ProviderLlamaCPP, flag: true}
@@ -480,7 +481,6 @@ func TestNativeMessagesEffortLeavesTheBodyUnchanged(t *testing.T) {
 	}{
 		{"flag off on a llama.cpp target", effortSeed{appType: routing.ProviderLlamaCPP, flag: false}, claudeCodeBody(true, `"medium"`, ``)},
 		{"flag off on a vLLM target", effortSeed{appType: routing.ProviderVLLM, flag: false}, claudeCodeBody(true, `"medium"`, ``)},
-		{"flag on, llama_swap target", effortSeed{appType: routing.ProviderLlamaSwap, flag: true}, claudeCodeBody(true, `"medium"`, ``)},
 		{"flag on, ollama target", effortSeed{appType: routing.ProviderOllama, flag: true}, claudeCodeBody(true, `"medium"`, ``)},
 		{"flag on, agent-managed ollama", effortSeed{appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeOllama), flag: true}, claudeCodeBody(true, `"medium"`, ``)},
 		{"flag on, capable target, blank effort", llama, claudeCodeBody(true, `"   "`, ``)},
@@ -518,7 +518,6 @@ func TestNativeMessagesEffortIsNeverRejectedWhereItDoesNotApply(t *testing.T) {
 	seeds := map[string]effortSeed{
 		"flag off":        {appType: routing.ProviderLlamaCPP, flag: false},
 		"non-capable":     {appType: routing.ProviderOllama, flag: true},
-		"llama_swap":      {appType: routing.ProviderLlamaSwap, flag: true},
 		"flag off, vLLM":  {appType: routing.ProviderVLLM, flag: false},
 		"flag off, agent": {appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeLlamaCpp), flag: false},
 		"agent ollama on": {appType: routing.ProviderServerAgent, spec: agentSpec(routing.RuntimeSpecTypeOllama), flag: true},
