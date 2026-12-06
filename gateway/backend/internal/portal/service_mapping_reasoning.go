@@ -25,7 +25,7 @@ const (
 )
 
 var (
-	// ErrMappingReasoningUnsupportedKind rejects a reasoning input on a
+	// ErrMappingReasoningUnsupportedKind rejects mode levels or none on a
 	// mapping whose effective upstream kind (routing.EffectiveMappingKind) does
 	// not read chat_template_kwargs (routing.KindUsesChatTemplateKwargs). The
 	// gateway never sends a reasoning level to such a mapping, so a stored
@@ -74,19 +74,27 @@ type mappingReasoningIntent struct {
 }
 
 // normalizeMappingReasoning validates in for a mapping of the effective kind
-// and returns what to write, or nil when in is nil (leave the row alone). The
-// kind is checked first: on an uncovered kind every mode is refused, auto
-// included, because the field does not apply there at all.
+// and returns what to write, or nil when in is nil (leave the row alone).
+//
+// Mode auto (delete the row) is accepted on every kind: clearing is always
+// safe, and it is the only way to remove a row left behind after a mapping's
+// kind changed away from a covered one. Levels and none write a row, so on an
+// uncovered kind they are ErrMappingReasoningUnsupportedKind -- the gateway
+// never sends such a mapping a level, and a stored setting would be inert.
 func normalizeMappingReasoning(in *MappingReasoningInput, kind string, now time.Time) (*mappingReasoningIntent, error) {
 	if in == nil {
 		return nil, nil
+	}
+	if in.Mode == MappingReasoningModeAuto {
+		return &mappingReasoningIntent{clear: true}, nil
+	}
+	if in.Mode != MappingReasoningModeLevels && in.Mode != MappingReasoningModeNone {
+		return nil, ErrMappingReasoningModeInvalid
 	}
 	if !routing.KindUsesChatTemplateKwargs(kind) {
 		return nil, ErrMappingReasoningUnsupportedKind
 	}
 	switch in.Mode {
-	case MappingReasoningModeAuto:
-		return &mappingReasoningIntent{clear: true}, nil
 	case MappingReasoningModeNone:
 		return &mappingReasoningIntent{setting: routing.ReasoningSetting{
 			Levels: []string{}, Source: routing.CapabilitySourceManual, CheckedAt: now,

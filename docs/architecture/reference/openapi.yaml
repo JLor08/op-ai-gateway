@@ -3019,8 +3019,8 @@ paths:
         stored reasoning row as `reasoning` (ModelMappingReasoning), omitted
         when the mapping has none. The create body (POST
         /api/portal/applications/{id}/mappings) takes the same `reasoning`
-        field; there mode auto writes nothing, and a server_agent mapping is
-        refused because it has no runtime spec yet.
+        field; there mode auto writes nothing, and levels/none on a
+        server_agent mapping are refused because it has no runtime spec yet.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody:
         required: true
@@ -6736,9 +6736,10 @@ components:
         llama.cpp /props probe never overwrites; `none` stores a manual row
         with empty levels ("kein Reasoning"); `auto` deletes the row, so the
         probe's value (or unknown) applies again. `levels` and `default` are
-        read for mode `levels` only. Accepted only on a mapping whose
-        effective kind is llama_cpp, vllm or llama_swap (a server_agent
-        mapping by its runtime spec's effective type); any mode elsewhere is a
+        read for mode `levels` only. `auto` is accepted on every mapping, so a
+        stale row can always be cleared; `levels` and `none` only on a mapping
+        whose effective kind is llama_cpp, vllm or llama_swap (a server_agent
+        mapping by its runtime spec's effective type), and elsewhere they are a
         400 mapping.reasoning_unsupported_kind. An unknown mode, mode `levels`
         without levels, levels that are not canonical, unique and in canonical
         order, a default outside the levels and `off` as the only level are a

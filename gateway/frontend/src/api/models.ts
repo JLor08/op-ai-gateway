@@ -310,10 +310,11 @@ export type MappingReasoning = {
  * The reasoning half of a mapping create/update. Absent leaves the stored row
  * alone. 'levels' writes `levels`/`default` as a manual row no probe
  * overwrites, 'none' a manual row with empty levels ("kein Reasoning"), 'auto'
- * deletes the row so the /props probe's value applies again. Only a
- * llama_cpp/vllm/llama_swap mapping takes it (400
- * mapping.reasoning_unsupported_kind elsewhere); invalid levels are a 400
- * mapping.reasoning_invalid with a German message.
+ * deletes the row so the /props probe's value applies again; 'auto' is
+ * accepted on every mapping, 'levels'/'none' only on a
+ * llama_cpp/vllm/llama_swap one (400 mapping.reasoning_unsupported_kind
+ * elsewhere). Invalid levels are a 400 mapping.reasoning_invalid with a
+ * German message.
  */
 export type MappingReasoningInput = {
   mode: 'auto' | 'levels' | 'none';

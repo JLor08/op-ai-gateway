@@ -134,4 +134,9 @@ func TestPortalMappingReasoningRejectionsReturn400(t *testing.T) {
 			}
 		})
 	}
+
+	// Clearing is never refused: auto on the uncovered mapping is a 200.
+	if rec := patchMapping(t, srv, ollama.ID, `{"reasoning":{"mode":"auto"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("auto on an uncovered kind: status = %d, body = %s", rec.Code, rec.Body.String())
+	}
 }

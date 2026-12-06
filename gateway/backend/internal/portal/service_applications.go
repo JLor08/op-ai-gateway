@@ -2426,10 +2426,10 @@ type CreateMappingRequest struct {
 	// relinquish).
 	CapabilityVerdicts map[string]string `json:"capability_verdicts,omitempty"`
 	// Reasoning sets the new mapping's reasoning levels (MappingReasoningInput):
-	// mode levels or none writes a manual row, auto writes nothing. Refused
-	// with ErrMappingReasoningUnsupportedKind unless the application's kind
-	// reads chat_template_kwargs -- a server_agent mapping has no runtime spec
-	// yet at create, so it is refused there too.
+	// mode levels or none writes a manual row, auto writes nothing. Levels and
+	// none are refused with ErrMappingReasoningUnsupportedKind unless the
+	// application's kind reads chat_template_kwargs -- a server_agent mapping
+	// has no runtime spec yet at create, so they are refused there too.
 	Reasoning *MappingReasoningInput `json:"reasoning,omitempty"`
 }
 
@@ -2528,8 +2528,10 @@ type UpdateMappingRequest struct {
 	CapabilityVerdicts map[string]string `json:"capability_verdicts,omitempty"`
 	// Reasoning changes the mapping's reasoning levels (MappingReasoningInput);
 	// absent leaves the row unchanged. Mode levels or none writes a manual row,
-	// auto deletes the row. Refused with ErrMappingReasoningUnsupportedKind
-	// unless the mapping's effective kind reads chat_template_kwargs.
+	// auto deletes the row, on any kind (so a stale row can always be
+	// cleared). Levels and none are refused with
+	// ErrMappingReasoningUnsupportedKind unless the mapping's effective kind
+	// reads chat_template_kwargs.
 	Reasoning *MappingReasoningInput `json:"reasoning,omitempty"`
 }
 

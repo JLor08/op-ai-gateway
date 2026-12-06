@@ -216,7 +216,7 @@ func TestMappingReasoningUncoveredKindRejected(t *testing.T) {
 				t.Fatalf("create err = %v, want ErrMappingReasoningUnsupportedKind", err)
 			}
 			dto := f.createMapping(t, "g", nil)
-			for _, mode := range []string{"levels", "none", "auto"} {
+			for _, mode := range []string{"levels", "none"} {
 				in := *input
 				in.Mode = mode
 				_, err = f.svc.UpdateMapping(context.Background(), ownerToken(), dto.ID, UpdateMappingRequest{Reasoning: &in})
@@ -246,6 +246,47 @@ func TestMappingReasoningUncoveredKindRejected(t *testing.T) {
 	}
 	if updated.Reasoning == nil || updated.Reasoning.Source != routing.CapabilitySourceManual {
 		t.Fatalf("update response reasoning = %+v, want the manual row", updated.Reasoning)
+	}
+}
+
+// TestMappingReasoningAutoClearsOnUncoveredKind pins that clearing is never
+// refused: a row left behind after a mapping's kind changed away from a
+// covered one (seeded straight into the store here) is removed by mode auto
+// on an uncovered kind, with a 200 and no reasoning in the response.
+func TestMappingReasoningAutoClearsOnUncoveredKind(t *testing.T) {
+	for _, appType := range []string{routing.ProviderOllama, routing.ProviderServerAgent} {
+		t.Run(appType, func(t *testing.T) {
+			f := newReasoningTestFixture(t, appType)
+			dto := f.createMapping(t, "stale", nil)
+			if err := f.routes.UpsertMappingReasoning(context.Background(), dto.ID, routing.ReasoningSetting{
+				Levels: []string{"low", "high"}, Default: "high",
+				Source: routing.CapabilitySourceManual, CheckedAt: f.now,
+			}); err != nil {
+				t.Fatalf("seed stale row: %v", err)
+			}
+			updated, err := f.svc.UpdateMapping(context.Background(), ownerToken(), dto.ID, UpdateMappingRequest{
+				Reasoning: &MappingReasoningInput{Mode: "auto"},
+			})
+			if err != nil {
+				t.Fatalf("UpdateMapping (auto on %s): %v", appType, err)
+			}
+			if _, ok := f.storedReasoning(t, dto.ID); ok {
+				t.Fatal("mode auto left the stale row in place")
+			}
+			if updated.Reasoning != nil {
+				t.Fatalf("update response reasoning = %+v, want nil", updated.Reasoning)
+			}
+			// auto on create is a no-op on any kind, not a refusal.
+			created, err := f.svc.CreateMapping(context.Background(), ownerToken(), f.appID, CreateMappingRequest{
+				GatewayModelName: "fresh", AppModelName: "fresh-up", Reasoning: &MappingReasoningInput{Mode: "auto"},
+			})
+			if err != nil {
+				t.Fatalf("CreateMapping (auto on %s): %v", appType, err)
+			}
+			if created.Reasoning != nil {
+				t.Fatalf("create response reasoning = %+v, want nil", created.Reasoning)
+			}
+		})
 	}
 }
 
