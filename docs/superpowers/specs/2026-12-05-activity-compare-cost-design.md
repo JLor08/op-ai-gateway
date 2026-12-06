@@ -229,9 +229,12 @@ Limits of the estimate, stated in the docs:
 - Each row gets `compare_cost_usd` (number or null) and
   `compare_cost_estimated` (bool, omitempty).
 - Each group gets `compare_cost_usd` and `compare_cost_estimated`.
-- The scope rules are those of the endpoints today. The comparison adds no
-  data the viewer could not already see; it only uses their own rows'
-  tokens.
+- The scope rules are those of the endpoints today. The comparison adds
+  almost no data the viewer could not already see. One exception: where a
+  project membership widens the view, a visible row's chain predecessor can
+  be the same user's row under another project's token, which the viewer
+  cannot see, and the value then reveals that hidden request's prompt size
+  (documented in ADR-128 and telemetry §8.4.6).
 
 ### 4.6 Frontend
 

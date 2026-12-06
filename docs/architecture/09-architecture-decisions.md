@@ -14776,6 +14776,9 @@ prices, and LiteLLM maintains a machine-readable table of them.
 - A USD amount without a configured factor stays USD and is shown beside the EUR part.
 - Subscription accounts showed an API-equivalent only; their share of the plan fee is
   [ADR-126](#adr-126--the-subscription-share-is-a-read-time-estimate-from-a-learned-per-window-factor).
+- The same table prices the Activity view's comparison cost, which builds on this decision
+  without changing it
+  ([ADR-128](#adr-128--comparison-cost-is-priced-at-read-time-on-the-server-with-the-api-cache-split-simulated-per-conversation-chain)).
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
@@ -14997,7 +15000,18 @@ reports reads but never writes. Only the Anthropic sources report both.
   ordered by start (`created_at - latency_ms`, then id). The other session sources (a body
   `user` field, other clients' metadata, a prompt cache key) can join interleaved
   conversations, so their rows are no chain. The window runs over the whole chain, not over
-  the filtered rows, so a page boundary or a time filter does not change a value.
+  the filtered rows, so a page boundary does not change a value.
+- **The chain read is bounded in time.** With a lower `created_at` bound on the query (the
+  later of the range's start and the custom "from" time), only chain rows that finished at or
+  after that bound minus `usage.CompareChainLookback` are read: `CompareTTL` plus
+  `usage.CompareLatencyMargin` (1 h). A predecessor that finished more than the TTL before a
+  row started only ever yields a read of 0, so the bound changes a value only for a request
+  that ran longer than an hour, or for overlapping requests that straddle the cutoff. The
+  session index then reads a range per session instead of its whole history. A query without
+  a lower bound (an all-time view) reads every chain row of the sessions it touches. Both
+  stores apply the same bound. The `account_id` expression that keeps SQLite's
+  statistics-free planner off the account index is SQLite-only (`dialect.unindexedExpr`); on
+  Postgres it only blinded the row estimate.
 - **An estimate is marked.** A value whose split was simulated or derived carries
   `compare_cost_estimated` and the portal's `≈`; an exact one (a vendor row with a recorded
   cache write, or a row in no chain) does not.
@@ -15011,7 +15025,8 @@ reports reads but never writes. Only the Anthropic sources report both.
   whether the table prices cache reads and writes. The compare read ignores the page's
   owner-name filter, because the page's row ids already pin its rows.
 - **Migration 124** adds the index `idx_usage_events_session` on
-  `usage_events(session_id, created_at)`, so the chain read does not scan the table.
+  `usage_events(session_id, created_at)`, so the chain read probes the touched sessions (a
+  time range of each when the query has a lower bound) instead of scanning the table.
 
 **Rejected:**
 
@@ -15032,11 +15047,29 @@ reports reads but never writes. Only the Anthropic sources report both.
   have no `agent_id` at all (it is read only on `/v1/messages`), requests of one chain that
   overlap in time count as a continuation, and a branch (an edit, then a retry) counts as a
   continuation. A compaction that leaves the prompt as long as before is not seen.
-- A row with no chain is priced as plain input, so a self-hosted request without a usable
-  session shows the least favourable figure for the API, not the most.
+- A row with no chain is priced as plain uncached input. For a request that would have hit an
+  API prompt cache, that is more than the API would have charged, so for such rows the
+  comparison overstates the API cost and with it the savings. (For a single request with
+  nothing to read, a model that charges cache writes above input would have charged slightly
+  more than plain input.)
+- The time bound can change a value in two cases: a request that ran longer than an hour
+  reads 0 instead of its predecessor's prompt, and of overlapping requests that straddle the
+  cutoff, an earlier-starting but later-finishing row can stand in for a predecessor left out
+  (the overlap limit above). An all-time view is not bounded, so its compare read grows with
+  the table: on a synthetic 1.35M-row table it took about 3.5 s on Postgres, against about
+  0.5 s for the last 30 days.
+- The comparison can disclose one figure the viewer cannot otherwise see. The chain is
+  partitioned by user, not by visibility: where a project membership widens what a member
+  sees (the other members' rows of that project), a visible row's predecessor can be the
+  same user's row in the same session under a token of another project, which the viewer
+  does not see. That predecessor's prompt is the row's simulated cache read, and from the
+  value, the row's own tokens and the per-1M prices in the tooltip the viewer can work out
+  that hidden request's prompt size. It needs one conversation that switches between tokens
+  of different projects within the TTL, and it is one integer; it is a documented limit.
 - Every table that uses `useColumnSettings` now places a column new to its catalogue after
   its preceding catalogue column in a saved order, not at the end (the compare column sits
-  next to the cost column for a profile that already saved an order).
+  next to the cost column for a profile that already saved an order); a new column that is
+  first in its catalogue goes to the front.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
