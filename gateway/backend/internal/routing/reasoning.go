@@ -218,3 +218,16 @@ func KindUsesChatTemplateKwargs(kind string) bool {
 	}
 	return false
 }
+
+// EffectiveMappingKind is a mapping's effective upstream kind, the string
+// KindUsesChatTemplateKwargs is asked about: the effective runtime spec type
+// of a server_agent mapping (the zero spec, i.e. custom, when it has no spec
+// row -- as Resolver.targetFrom resolves it), the application type otherwise.
+// The app-health /props probe and the portal mapping API both decide by it
+// whether a mapping carries reasoning levels.
+func EffectiveMappingKind(app Application, spec RuntimeSpec) string {
+	if app.Type == ProviderServerAgent {
+		return string(EffectiveRuntimeSpecType(spec))
+	}
+	return app.Type
+}

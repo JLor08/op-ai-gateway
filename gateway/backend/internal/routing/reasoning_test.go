@@ -179,3 +179,23 @@ func TestKindUsesChatTemplateKwargs(t *testing.T) {
 		}
 	}
 }
+
+func TestEffectiveMappingKind(t *testing.T) {
+	agent := Application{Type: ProviderServerAgent}
+	for _, tc := range []struct {
+		name string
+		app  Application
+		spec RuntimeSpec
+		want string
+	}{
+		{"plain application", Application{Type: ProviderLlamaCPP}, RuntimeSpec{}, ProviderLlamaCPP},
+		{"plain application ignores a spec", Application{Type: ProviderOllama}, RuntimeSpec{Type: "vllm"}, ProviderOllama},
+		{"server_agent with an explicit spec type", agent, RuntimeSpec{Type: "vllm"}, ProviderVLLM},
+		{"server_agent detects the binary", agent, RuntimeSpec{Binary: "/opt/llama-server"}, ProviderLlamaCPP},
+		{"server_agent without a spec is custom", agent, RuntimeSpec{}, string(RuntimeSpecTypeCustom)},
+	} {
+		if got := EffectiveMappingKind(tc.app, tc.spec); got != tc.want {
+			t.Errorf("%s: EffectiveMappingKind = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

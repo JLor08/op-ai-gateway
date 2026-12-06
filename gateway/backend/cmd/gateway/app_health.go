@@ -708,21 +708,10 @@ func (r *appHealthRunner) runOnce(ctx context.Context, state *cycleState) time.D
 // in front of writeCapabilityRows, which holds the write path itself and every
 // guard on it -- see there. The same document's reasoning levels go to
 // writeProbedReasoning, which needs the mapping's effective upstream kind
-// (probeMappingKind): only a covered kind carries reasoning levels.
+// (routing.EffectiveMappingKind): only a covered kind carries reasoning levels.
 func (r *appHealthRunner) applyCapabilityWrite(ctx context.Context, mp routing.ModelMapping, kind string, caps provider.Capabilities, liveProgress string, at time.Time) {
 	r.writeCapabilityRows(ctx, mp, probedCapabilityRows(caps, liveProgress, at))
 	r.writeProbedReasoning(ctx, mp, kind, caps, at)
-}
-
-// probeMappingKind is a mapping's effective upstream kind for the probe pass:
-// the effective runtime spec type of a server_agent mapping (the zero spec,
-// i.e. custom, when it has no spec row -- as routing.Resolver.targetFrom
-// resolves it), the application type otherwise.
-func probeMappingKind(app routing.Application, spec routing.RuntimeSpec) string {
-	if app.Type == routing.ProviderServerAgent {
-		return string(routing.EffectiveRuntimeSpecType(spec))
-	}
-	return app.Type
 }
 
 // writeProbedReasoning stores the reasoning levels one /props document
@@ -2691,7 +2680,7 @@ func (r *appHealthRunner) probeServer(ctx context.Context, server routing.AIServ
 						// see writeCapabilityRows' doc; an unknown verdict
 						// becomes no row, an unchanged one no write, and a human's
 						// or the benchmark's verdict is never overwritten.
-						r.applyCapabilityWrite(ctx, mp, probeMappingKind(app, specByMapping[mp.ID]),
+						r.applyCapabilityWrite(ctx, mp, routing.EffectiveMappingKind(app, specByMapping[mp.ID]),
 							provider.PickModelCapabilities(infos, mp.AppModelName),
 							provider.PickModelLiveProgressSupport(infos, mp.AppModelName),
 							r.now())
@@ -2763,7 +2752,7 @@ func (r *appHealthRunner) probeServer(ctx context.Context, server routing.AIServ
 						if info.Name != "" && mp.AppModelName != info.Name {
 							continue
 						}
-						r.applyCapabilityWrite(ctx, mp, probeMappingKind(app, specByMapping[mp.ID]), info.Caps, info.LiveProgressSupport, r.now())
+						r.applyCapabilityWrite(ctx, mp, routing.EffectiveMappingKind(app, specByMapping[mp.ID]), info.Caps, info.LiveProgressSupport, r.now())
 					}
 				}
 			}(app, probePath)

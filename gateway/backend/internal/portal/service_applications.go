@@ -2365,6 +2365,11 @@ type ModelMappingDTO struct {
 	// decision and decision_openai verdicts, "" when the flavors do not list
 	// decisions or no route exists.
 	SystemOneRoute string `json:"systemone_route"`
+	// Reasoning is the mapping's stored reasoning row (manual or probed from
+	// llama.cpp /props), omitted when there is none -- unknown, or "automatisch"
+	// with nothing probed yet. MappingForm seeds its "Reasoning-Stufen" field
+	// from it and shows its source.
+	Reasoning *MappingReasoningDTO `json:"reasoning,omitempty"`
 }
 
 type MappingListResponse struct {
@@ -2420,6 +2425,12 @@ type CreateMappingRequest struct {
 	// a reset, and on this path a no-op -- a brand-new mapping has no row to
 	// relinquish).
 	CapabilityVerdicts map[string]string `json:"capability_verdicts,omitempty"`
+	// Reasoning sets the new mapping's reasoning levels (MappingReasoningInput):
+	// mode levels or none writes a manual row, auto writes nothing. Refused
+	// with ErrMappingReasoningUnsupportedKind unless the application's kind
+	// reads chat_template_kwargs -- a server_agent mapping has no runtime spec
+	// yet at create, so it is refused there too.
+	Reasoning *MappingReasoningInput `json:"reasoning,omitempty"`
 }
 
 type UpdateMappingRequest struct {
@@ -2515,6 +2526,11 @@ type UpdateMappingRequest struct {
 	// IsMTP/VisionCapable are `*bool` with `omitempty`, so
 	// `{"vision_capable": null}` is indistinguishable from an absent key.
 	CapabilityVerdicts map[string]string `json:"capability_verdicts,omitempty"`
+	// Reasoning changes the mapping's reasoning levels (MappingReasoningInput);
+	// absent leaves the row unchanged. Mode levels or none writes a manual row,
+	// auto deletes the row. Refused with ErrMappingReasoningUnsupportedKind
+	// unless the mapping's effective kind reads chat_template_kwargs.
+	Reasoning *MappingReasoningInput `json:"reasoning,omitempty"`
 }
 
 // SyncResultDTO summarizes a SyncApplicationModels reconciliation.
@@ -2555,10 +2571,19 @@ func (s *Service) ListMappings(ctx context.Context, principal auth.Token, appID 
 	if err != nil {
 		return MappingListResponse{}, err
 	}
+	// Not best-effort either, for the same seeding reason: the form's
+	// "Reasoning-Stufen" field is seeded from this row.
+	reasoningByMapping, err := s.routes.MappingReasoningForMappings(ctx, mappingIDs)
+	if err != nil {
+		return MappingListResponse{}, err
+	}
 	markers := s.mappingsFlavorMarkers(ctx, app, mappings)
 	out := make([]ModelMappingDTO, 0, len(mappings))
 	for _, mapping := range mappings {
-		out = append(out, mappingDTO(mapping, routing.CapabilityRowsByName(capsByMapping[mapping.ID]), markers[mapping.ID]))
+		dto := mappingDTO(mapping, routing.CapabilityRowsByName(capsByMapping[mapping.ID]), markers[mapping.ID])
+		rs, ok := reasoningByMapping[mapping.ID]
+		dto.Reasoning = mappingReasoningDTO(rs, ok)
+		out = append(out, dto)
 	}
 	return MappingListResponse{Data: out}, nil
 }
@@ -2586,6 +2611,13 @@ func (s *Service) CreateMapping(ctx context.Context, principal auth.Token, appID
 	// there is no presence to reject a conflict on. The map WINS instead --
 	// see the capability rows further down.
 	capIntents, err := normalizeCapabilityVerdicts(req.CapabilityVerdicts, nil)
+	if err != nil {
+		return ModelMappingDTO{}, err
+	}
+	// A brand-new mapping has no runtime spec, so its kind is the
+	// application's (custom for a server_agent application).
+	reasoningIntent, err := normalizeMappingReasoning(req.Reasoning,
+		routing.EffectiveMappingKind(app, routing.RuntimeSpec{}), s.clock().UTC())
 	if err != nil {
 		return ModelMappingDTO{}, err
 	}
@@ -2738,13 +2770,27 @@ func (s *Service) CreateMapping(ctx context.Context, principal auth.Token, appID
 	if s.writeOperatorCapabilities(ctx, mapping.ID, capRows) {
 		capsByName = routing.CapabilityRowsByName(capRows)
 	}
+	// The reasoning row, best-effort like the capability rows above and for
+	// the same reason: the mapping itself has landed, and the DTO reports only
+	// what the store holds. Mode auto has nothing to delete under a new id.
+	var reasoning *MappingReasoningDTO
+	if reasoningIntent != nil && !reasoningIntent.clear {
+		if err := s.applyMappingReasoning(ctx, mapping.ID, reasoningIntent); err != nil {
+			slog.Warn("portal: reasoning row write failed for a new mapping; it starts without one",
+				"mapping_id", mapping.ID, "err", err)
+		} else {
+			reasoning = mappingReasoningDTO(reasoningIntent.setting, true)
+		}
+	}
 	// Best-effort, after the successful store write: a mapping under the
 	// server_agent application is a runtime-config input (its two model-name
 	// fields are a spec's model/upstream_model). See
 	// notifyRuntimeChangedForMapping -- the gate is the owning application's
 	// type, not which field this request set.
 	s.notifyRuntimeChangedForMapping(server.ID, app.Type)
-	return mappingDTO(mapping, capsByName, s.mappingFlavorMarkersFor(ctx, app, mapping.ID)), nil
+	dto := mappingDTO(mapping, capsByName, s.mappingFlavorMarkersFor(ctx, app, mapping.ID))
+	dto.Reasoning = reasoning
+	return dto, nil
 }
 
 // UpdateMapping partially updates a mapping, re-validating any changed fields.
@@ -2760,6 +2806,17 @@ func (s *Service) UpdateMapping(ctx context.Context, principal auth.Token, mappi
 	})
 	if err != nil {
 		return ModelMappingDTO{}, err
+	}
+	var reasoningIntent *mappingReasoningIntent
+	if req.Reasoning != nil {
+		kind, err := s.mappingReasoningKind(ctx, app, mapping.ID)
+		if err != nil {
+			return ModelMappingDTO{}, err
+		}
+		reasoningIntent, err = normalizeMappingReasoning(req.Reasoning, kind, s.clock().UTC())
+		if err != nil {
+			return ModelMappingDTO{}, err
+		}
 	}
 	var gatewayName, appModelName, status string
 	if req.GatewayModelName != nil {
@@ -2932,6 +2989,17 @@ func (s *Service) UpdateMapping(ctx context.Context, principal auth.Token, mappi
 		return ModelMappingDTO{}, err
 	}
 	capsByName := routing.CapabilityRowsByName(storedCaps)
+	// The reasoning row the DTO reports when this request leaves it alone,
+	// read before the write for the same reason as the capability rows: a
+	// failed read aborts instead of seeding the form with a guess.
+	var reasoning *MappingReasoningDTO
+	if reasoningIntent == nil {
+		rs, ok, err := s.routes.MappingReasoning(ctx, mapping.ID)
+		if err != nil {
+			return ModelMappingDTO{}, err
+		}
+		reasoning = mappingReasoningDTO(rs, ok)
+	}
 	capChangedAt := s.clock().UTC()
 	capRows := make([]routing.CapabilityRow, 0, 2+len(capIntents))
 	if req.VisionCapable != nil && *req.VisionCapable != capabilityVerdictBool(capsByName, routing.CapabilityVision) {
@@ -2988,13 +3056,25 @@ func (s *Service) UpdateMapping(ctx context.Context, principal auth.Token, mappi
 			capsByName[row.Capability] = row
 		}
 	}
+	// The reasoning write is NOT best-effort, like the capability reset: the
+	// operator's choice is the whole effect, so a failure must not answer 200.
+	if reasoningIntent != nil {
+		if err := s.applyMappingReasoning(ctx, mapping.ID, reasoningIntent); err != nil {
+			return ModelMappingDTO{}, err
+		}
+		if !reasoningIntent.clear {
+			reasoning = mappingReasoningDTO(reasoningIntent.setting, true)
+		}
+	}
 	// Best-effort, after the successful store write: renaming a mapping under
 	// the server_agent application rewrites its spec's model/upstream_model in
 	// the agent's document, and without this the new gateway model name 404s at
 	// the agent's router for up to a minute while the old one still routes. See
 	// notifyRuntimeChangedForMapping.
 	s.notifyRuntimeChangedForMapping(server.ID, app.Type)
-	return mappingDTO(mapping, capsByName, s.mappingFlavorMarkersFor(ctx, app, mapping.ID)), nil
+	dto := mappingDTO(mapping, capsByName, s.mappingFlavorMarkersFor(ctx, app, mapping.ID))
+	dto.Reasoning = reasoning
+	return dto, nil
 }
 
 // DeleteMapping removes the mapping.

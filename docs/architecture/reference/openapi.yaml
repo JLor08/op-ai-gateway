@@ -3012,10 +3012,24 @@ paths:
     patch:
       tags: [portal]
       summary: Update a model mapping
+      description: >
+        Partial update; every field is optional and an absent one is left as
+        stored. Only `reasoning` is spelled out here (the other fields are in
+        api-surface.md). The response is the mapping DTO, which carries the
+        stored reasoning row as `reasoning` (ModelMappingReasoning), omitted
+        when the mapping has none. The create body (POST
+        /api/portal/applications/{id}/mappings) takes the same `reasoning`
+        field; there mode auto writes nothing, and a server_agent mapping is
+        refused because it has no runtime spec yet.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
-      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMappingRequest' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
     delete:
       tags: [portal]
       summary: Delete a model mapping
@@ -6706,6 +6720,53 @@ components:
         decisions_emulation: { type: boolean }
         send_usage_limits: { type: boolean }
         codex_model_switch_prompt: { type: boolean }
+    UpdateMappingRequest:
+      type: object
+      description: >
+        PATCH /api/portal/mappings/{id}. Only `reasoning` is described here;
+        the metric, capability and name fields are listed in api-surface.md.
+      additionalProperties: true
+      properties:
+        reasoning: { $ref: '#/components/schemas/MappingReasoningInput' }
+    MappingReasoningInput:
+      type: object
+      description: >
+        A mapping's reasoning levels. Absent leaves the stored row unchanged.
+        `levels` stores `levels` and `default` as a manual row, which the
+        llama.cpp /props probe never overwrites; `none` stores a manual row
+        with empty levels ("kein Reasoning"); `auto` deletes the row, so the
+        probe's value (or unknown) applies again. `levels` and `default` are
+        read for mode `levels` only. Accepted only on a mapping whose
+        effective kind is llama_cpp, vllm or llama_swap (a server_agent
+        mapping by its runtime spec's effective type); any mode elsewhere is a
+        400 mapping.reasoning_unsupported_kind. An unknown mode, mode `levels`
+        without levels, levels that are not canonical, unique and in canonical
+        order, a default outside the levels and `off` as the only level are a
+        400 mapping.reasoning_invalid whose message is German and meant for
+        display.
+      required: [mode]
+      properties:
+        mode: { type: string, enum: [auto, levels, none] }
+        levels:
+          type: array
+          items: { type: string, enum: ['off', minimal, low, medium, high, xhigh, max] }
+          description: Canonical order, lowest first.
+        default: { type: string, description: One of `levels`. }
+    ModelMappingReasoning:
+      type: object
+      description: >
+        The mapping DTO's `reasoning`: the stored row. An empty `levels`
+        array is an explicit "no reasoning" (then `default` is ""). `source`
+        is manual or llama_cpp_props. A probed row's `checked_at` moves only
+        when the probed levels change, so it is when they were detected.
+      required: [levels, default, source]
+      properties:
+        levels:
+          type: array
+          items: { type: string, enum: ['off', minimal, low, medium, high, xhigh, max] }
+        default: { type: string }
+        source: { type: string, enum: [manual, llama_cpp_props] }
+        checked_at: { type: string, format: date-time }
     UpdateServiceTokenRequest:
       type: object
       description: >
