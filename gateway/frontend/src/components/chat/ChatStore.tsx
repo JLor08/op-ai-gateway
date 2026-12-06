@@ -63,7 +63,6 @@ import {
   historyHasImage,
   holdsStoredAudio,
   imageSetting,
-  reasoningSetting,
   imageSettingsFrom,
   isChatBlobUrl,
   keepLastAudioOf,
@@ -79,6 +78,7 @@ import {
   parseTranscriptionPassthrough,
   pruneAudioBeyond,
   readLegacyDoc,
+  reasoningSetting,
   resolveTokenOverride,
   speechPassthroughInvalid,
   summaryOf,
@@ -308,6 +308,8 @@ export type ChatStore = {
   // The reasoning level the chat asks for ("" = the selected model's own
   // default). Reset to "" when the selected model does not offer it.
   reasoningEffort: string;
+  // The levels the effective model offers (undefined: none, or not in the list yet).
+  effectiveReasoning: { levels: string[]; default: string } | undefined;
   setReasoningEffort: Dispatch<SetStateAction<string>>;
   // True when the selected run-as token carries its OWN server override: the
   // chat's own server-override controls must be locked (disabled) and display
@@ -934,20 +936,6 @@ export function ChatStoreProvider({
     return chatModels;
   }, [chatModels, model]);
 
-  // The selected model's reasoning levels, if it offers any (only a model found in
-  // the reachable list counts: a saved-but-unlisted model has none to show).
-  const modelReasoning = chatModels.find((option) => option.id === model)?.reasoning;
-
-  // A chosen level the selected model does not offer (the model was switched, or its
-  // levels changed) is reset to the model's default. Waits for the model to appear in
-  // the list, so a still-loading picker never wipes a saved level. The backend
-  // self-heals the same case on every run (PrepareChatRun).
-  useEffect(() => {
-    if (reasoningEffort === '') return;
-    const known = chatModels.some((option) => option.id === model);
-    if (known && !modelReasoning?.levels.includes(reasoningEffort)) setReasoningEffort('');
-  }, [chatModels, model, modelReasoning, reasoningEffort]);
-
   const selectedToken = usableTokens.find((tk) => tk.id === selectedTokenId);
   // The run-as token's override for the CURRENTLY-selected model: an exact
   // per-model map entry wins, otherwise the catch-all (model_override), otherwise
@@ -1031,6 +1019,17 @@ export function ChatStoreProvider({
   // composer here (the kind precedence is image → speech → transcription).
   const effectiveOption = chatModels.find((option) => option.id === effectiveModel);
   const modelSpeechCapable = speechOffered(effectiveOption);
+  // The reasoning levels of the model the next run actually uses (a run-as token's
+  // override wins over the picked model), from the same listing the picker shows.
+  const effectiveReasoning = effectiveOption?.reasoning;
+  // A chosen level the effective model does not offer (the model was switched, or its
+  // levels changed) is reset to the model's default. Waits for the model to appear in
+  // the list, so a still-loading picker never wipes a saved level. The backend
+  // self-heals the same case on every run (PrepareChatRun).
+  useEffect(() => {
+    if (reasoningEffort === '' || effectiveOption === undefined) return;
+    if (!effectiveReasoning?.levels.includes(reasoningEffort)) setReasoningEffort('');
+  }, [effectiveOption, effectiveReasoning, reasoningEffort]);
   // Whether the effective model is a voice-CLONE model driven by its configured PRESET voices
   // (#301; presetCloneOffered). The voices effect below starts such a model on the first preset
   // voice it lists.
@@ -3216,6 +3215,7 @@ export function ChatStoreProvider({
     setServerOverride,
     setServerOverrideForceUnreachable,
     reasoningEffort,
+    effectiveReasoning,
     setReasoningEffort,
     serverOverrideLocksChat,
     effectiveServerOverride,

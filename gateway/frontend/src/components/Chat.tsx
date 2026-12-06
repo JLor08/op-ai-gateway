@@ -253,7 +253,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
 
   // The reasoning picker: present only when the selected model offers levels. The
   // empty value is "the model's own default", named with its German label.
-  const selectedReasoning = c.modelOptions.find((option) => option.id === c.model)?.reasoning;
+  const selectedReasoning = c.effectiveReasoning;
   const reasoningOptions: SearchableOption[] | null =
     selectedReasoning && selectedReasoning.levels.length > 0
       ? [

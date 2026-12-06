@@ -788,7 +788,7 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 	// is silently cleared and the cleared settings are persisted below, never
 	// failing the run or sending a stale level. The owner's listing (Models)
 	// is the source of truth for "offers"; it is only read when a level is set.
-	req.Settings.ReasoningEffort = s.healReasoningEffort(ctx, owner, req.Settings.Model, req.Settings.ReasoningEffort)
+	req.Settings.ReasoningEffort = s.healReasoningEffort(ctx, owner, req.Settings)
 
 	// The stored kind wins over whatever the client submitted. doc.Settings is
 	// about to be REPLACED wholesale by the submitted settings (below), so the
@@ -1601,23 +1601,63 @@ func (s *Service) CommitVoiceTurn(ctx context.Context, owner auth.Token, chatID,
 	return s.commitTurnWithRetention(ctx, chatID, row, doc, turn, status, newTurnFrom)
 }
 
-// healReasoningEffort returns effort when the owner's current model listing
-// offers it for model, and "" otherwise (no such model, no levels, level not in
-// the list). Blank in stays blank out without reading the listing.
-func (s *Service) healReasoningEffort(ctx context.Context, owner auth.Token, model, effort string) string {
-	effort = strings.TrimSpace(effort)
+// healReasoningEffort returns the settings' reasoning level when the model the
+// run will use offers it, and "" otherwise. Blank in stays blank out without
+// reading any listing.
+//
+// Without a run-as token the owner's listing is the source of truth (a model
+// with no entry, or without the level, clears it). With one, the portal picker
+// offers levels from that token's scoped listing, so the heal reads the same
+// listing: the token is re-authorized as the owner's own (AuthorizeRunAsToken,
+// the gate every run-as path uses; a token that fails it clears the level), and
+// the model checked is the one the token's overrides send the run to. A model
+// the scoped listing does not carry at all (a remapped or unlisted target) keeps
+// the level: it cannot be judged there, and the gateway maps any canonical level
+// onto the mapping anyway. Only a model that IS listed without the level clears.
+func (s *Service) healReasoningEffort(ctx context.Context, owner auth.Token, settings ChatRunSettings) string {
+	effort := strings.TrimSpace(settings.ReasoningEffort)
 	if effort == "" {
 		return ""
 	}
-	for _, m := range s.Models(ctx, owner).Data {
-		if m.ID != model || m.Reasoning == nil {
+	principal, model, scoped := owner, settings.Model, false
+	if id := strings.TrimSpace(settings.RunAsTokenID); id != "" {
+		runAs, err := s.AuthorizeRunAsToken(ctx, owner, id)
+		if err != nil {
+			return ""
+		}
+		principal, model, scoped = runAs, runAsEffectiveModel(runAs, settings.Model), true
+	}
+	for _, m := range s.Models(ctx, principal).Data {
+		if m.ID != model {
 			continue
 		}
-		for _, l := range m.Reasoning.Levels {
-			if l == effort {
-				return effort
+		if m.Reasoning != nil {
+			for _, l := range m.Reasoning.Levels {
+				if l == effort {
+					return effort
+				}
 			}
 		}
+		return ""
+	}
+	if scoped {
+		return effort
 	}
 	return ""
+}
+
+// runAsEffectiveModel is the model a run-as token sends a request for model to:
+// an offered per-model alias stays itself (it is its own listing row), another
+// per-model rule wins with its target, then the catch-all, else the model.
+func runAsEffectiveModel(runAs auth.Token, model string) string {
+	if rule, ok := runAs.ModelOverrideRules[model]; ok {
+		if rule.Offer || rule.To == "" {
+			return model
+		}
+		return rule.To
+	}
+	if runAs.ModelOverride != "" {
+		return runAs.ModelOverride
+	}
+	return model
 }
