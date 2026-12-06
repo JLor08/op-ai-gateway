@@ -157,6 +157,7 @@ var migrations = []migration{
 	{version: 122, name: "vendor_cost", up: migration122Up},
 	{version: 123, name: "vendor_cost_limits", up: migration123Up},
 	{version: 124, name: "usage_events_session_index", up: migration124Up},
+	{version: 125, name: "model_mapping_reasoning", up: migration125Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5484,4 +5485,19 @@ func migration123Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // set touches without scanning the table.
 func migration124Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return execTx(ctx, tx, dl, `create index if not exists idx_usage_events_session on usage_events(session_id, created_at)`)
+}
+
+// migration125Up adds model_mapping_reasoning: the reasoning levels one model
+// mapping offers, one row per mapping, cascading with the mapping. levels is a
+// JSON array of canonical level names (empty array = "no reasoning"); source
+// is the provenance that ranks writers (manual outranks a probe), mirroring
+// model_mapping_capabilities. No row means "automatic / not probed yet".
+func migration125Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return execTx(ctx, tx, dl, `create table if not exists model_mapping_reasoning (
+		mapping_id text primary key references model_mappings(id) on delete cascade,
+		levels text not null,
+		default_level text not null,
+		source text not null,
+		checked_at `+dl.timestampType()+` not null
+	)`)
 }

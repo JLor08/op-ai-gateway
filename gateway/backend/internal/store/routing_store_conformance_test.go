@@ -3467,3 +3467,252 @@ func TestRoutingStoreMappingFullRowAudioValidation(t *testing.T) {
 		}
 	})
 }
+
+// --- Reasoning rows (model_mapping_reasoning, migration 125) ----------------
+
+// seedReasoningMappings creates server + application + the named mappings
+// through the routing.Store API, which both backends accept.
+func seedReasoningMappings(t *testing.T, s routing.Store, now time.Time, ids ...string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := s.CreateAIServer(ctx, routing.AIServer{
+		ID: "srv_r", Name: "R", Domain: "srv-r.local", Provider: routing.ProviderLlamaCPP,
+		Endpoint: "http://srv-r.local:8080", Status: routing.ServerStatusActive,
+		HealthStatus: routing.HealthHealthy, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	if err := s.CreateApplication(ctx, routing.Application{
+		ID: "app_r", ServerID: "srv_r", Type: "llama_cpp", Port: 8080, Scheme: "http",
+		APIFlavors: []string{routing.APIFlavorOpenAI}, Priority: 1, Weight: 1,
+		TimeoutMS: 30000, AffinityTTLSeconds: 300, Status: routing.ServerStatusActive,
+		HealthCheckMode: routing.HealthCheckModeAlwaysReachable, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create application: %v", err)
+	}
+	for _, id := range ids {
+		if err := s.CreateMapping(ctx, routing.ModelMapping{
+			ID: id, ApplicationID: "app_r", GatewayModelName: id + "-model",
+			AppModelName: id + "-up", Status: routing.ServerStatusActive,
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("create mapping %s: %v", id, err)
+		}
+	}
+}
+
+func reasoningSetting(source string, at time.Time, def string, levels ...string) routing.ReasoningSetting {
+	return routing.ReasoningSetting{Levels: levels, Default: def, Source: source, CheckedAt: at}
+}
+
+func mustReasoning(t *testing.T, s routing.Store, id string) (routing.ReasoningSetting, bool) {
+	t.Helper()
+	rs, ok, err := s.MappingReasoning(context.Background(), id)
+	if err != nil {
+		t.Fatalf("MappingReasoning(%s): %v", id, err)
+	}
+	return rs, ok
+}
+
+func TestReasoningUpsertAndRead(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		seedReasoningMappings(t, s, now, "m1")
+
+		if _, ok := mustReasoning(t, s, "m1"); ok {
+			t.Fatal("a mapping without a row must report ok=false")
+		}
+		in := reasoningSetting(routing.CapabilitySourceLlamaCppProps, now, "low", "off", "low", "high")
+		if err := s.UpsertMappingReasoning(ctx, "m1", in); err != nil {
+			t.Fatalf("upsert: %v", err)
+		}
+		got, ok := mustReasoning(t, s, "m1")
+		if !ok || !reflect.DeepEqual(got.Levels, in.Levels) || got.Default != "low" ||
+			got.Source != in.Source || !got.CheckedAt.Equal(now) {
+			t.Fatalf("read = %+v ok=%v, want %+v", got, ok, in)
+		}
+		// Same rank replaces in place.
+		in2 := reasoningSetting(routing.CapabilitySourceLlamaCppProps, now.Add(time.Hour), "high", "low", "high")
+		if err := s.UpsertMappingReasoning(ctx, "m1", in2); err != nil {
+			t.Fatalf("re-upsert: %v", err)
+		}
+		got, _ = mustReasoning(t, s, "m1")
+		if !reflect.DeepEqual(got.Levels, in2.Levels) || got.Default != "high" {
+			t.Fatalf("re-upsert read = %+v", got)
+		}
+		// Explicit "no reasoning": a manual row with empty levels is a row.
+		none := reasoningSetting(routing.CapabilitySourceManual, now, "")
+		if err := s.UpsertMappingReasoning(ctx, "m1", none); err != nil {
+			t.Fatalf("manual none: %v", err)
+		}
+		got, ok = mustReasoning(t, s, "m1")
+		if !ok || got.Levels == nil || len(got.Levels) != 0 || got.Source != routing.CapabilitySourceManual {
+			t.Fatalf("no-reasoning row = %+v ok=%v, want empty non-nil levels", got, ok)
+		}
+		// An unknown mapping fails and leaves nothing behind.
+		if err := s.UpsertMappingReasoning(ctx, "nope", in); err == nil {
+			t.Fatal("upsert for an unknown mapping must fail")
+		}
+		if _, ok := mustReasoning(t, s, "nope"); ok {
+			t.Fatal("a rejected write must not leave a row")
+		}
+	})
+}
+
+func TestReasoningProbeDoesNotOverwriteManual(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		seedReasoningMappings(t, s, now, "m1")
+		manual := reasoningSetting(routing.CapabilitySourceManual, now, "high", "low", "high")
+		if err := s.UpsertMappingReasoning(ctx, "m1", manual); err != nil {
+			t.Fatalf("manual: %v", err)
+		}
+		probe := reasoningSetting(routing.CapabilitySourceLlamaCppProps, now.Add(time.Hour), "medium", "off", "medium")
+		if err := s.UpsertMappingReasoning(ctx, "m1", probe); err != nil {
+			t.Fatalf("probe write must be a silent no-op, got %v", err)
+		}
+		got, _ := mustReasoning(t, s, "m1")
+		if !reflect.DeepEqual(got.Levels, manual.Levels) || got.Source != routing.CapabilitySourceManual || got.Default != "high" {
+			t.Fatalf("probe overwrote manual: %+v", got)
+		}
+	})
+}
+
+func TestReasoningManualOverwritesProbe(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		seedReasoningMappings(t, s, now, "m1")
+		if err := s.UpsertMappingReasoning(ctx, "m1", reasoningSetting(routing.CapabilitySourceLlamaCppProps, now, "medium", "off", "medium")); err != nil {
+			t.Fatalf("probe: %v", err)
+		}
+		manual := reasoningSetting(routing.CapabilitySourceManual, now.Add(time.Hour), "low", "low", "high")
+		if err := s.UpsertMappingReasoning(ctx, "m1", manual); err != nil {
+			t.Fatalf("manual: %v", err)
+		}
+		got, _ := mustReasoning(t, s, "m1")
+		if !reflect.DeepEqual(got.Levels, manual.Levels) || got.Source != routing.CapabilitySourceManual {
+			t.Fatalf("manual did not overwrite probe: %+v", got)
+		}
+	})
+}
+
+func TestReasoningDeleteRestoresAuto(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		seedReasoningMappings(t, s, now, "m1")
+		if err := s.UpsertMappingReasoning(ctx, "m1", reasoningSetting(routing.CapabilitySourceManual, now, "low", "low", "high")); err != nil {
+			t.Fatalf("manual: %v", err)
+		}
+		if err := s.DeleteMappingReasoning(ctx, "m1"); err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+		if _, ok := mustReasoning(t, s, "m1"); ok {
+			t.Fatal("delete left the row behind")
+		}
+		// With the manual row gone a probe may write again.
+		probe := reasoningSetting(routing.CapabilitySourceLlamaCppProps, now, "medium", "off", "medium")
+		if err := s.UpsertMappingReasoning(ctx, "m1", probe); err != nil {
+			t.Fatalf("probe after delete: %v", err)
+		}
+		if got, ok := mustReasoning(t, s, "m1"); !ok || got.Source != routing.CapabilitySourceLlamaCppProps {
+			t.Fatalf("probe after delete = %+v ok=%v", got, ok)
+		}
+		// Deleting an absent row (or an unknown mapping) is a no-op.
+		if err := s.DeleteMappingReasoning(ctx, "m1"); err != nil {
+			t.Fatalf("delete present: %v", err)
+		}
+		if err := s.DeleteMappingReasoning(ctx, "m1"); err != nil {
+			t.Fatalf("delete absent must be a no-op: %v", err)
+		}
+		if err := s.DeleteMappingReasoning(ctx, "nope"); err != nil {
+			t.Fatalf("delete unknown must be a no-op: %v", err)
+		}
+	})
+}
+
+func TestReasoningCascadesOnMappingDelete(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		seedReasoningMappings(t, s, now, "m1", "m2")
+		for _, id := range []string{"m1", "m2"} {
+			if err := s.UpsertMappingReasoning(ctx, id, reasoningSetting(routing.CapabilitySourceManual, now, "low", "low", "high")); err != nil {
+				t.Fatalf("upsert %s: %v", id, err)
+			}
+		}
+		if err := s.DeleteMapping(ctx, "m1"); err != nil {
+			t.Fatalf("delete mapping: %v", err)
+		}
+		if _, ok := mustReasoning(t, s, "m1"); ok {
+			t.Fatal("deleting a mapping must cascade its reasoning row")
+		}
+		if _, ok := mustReasoning(t, s, "m2"); !ok {
+			t.Fatal("the cascade must not touch another mapping's row")
+		}
+	})
+}
+
+func TestReasoningBatchRead(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		// More ids than one chunk (1000) so the chunk loop runs more than once.
+		const n = 1100
+		ids := make([]string, n)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("bm%04d", i)
+		}
+		seedReasoningMappings(t, s, now, ids...)
+		for _, i := range []int{0, 5, 999, 1000, 1099} {
+			if err := s.UpsertMappingReasoning(ctx, ids[i], reasoningSetting(routing.CapabilitySourceManual, now, "high", "low", "high")); err != nil {
+				t.Fatalf("upsert %s: %v", ids[i], err)
+			}
+		}
+		// A repeated id must not change the result.
+		query := append(append([]string{}, ids...), ids[0], "unknown-id")
+		got, err := s.MappingReasoningForMappings(ctx, query)
+		if err != nil {
+			t.Fatalf("batch read: %v", err)
+		}
+		if len(got) != 5 {
+			t.Fatalf("batch returned %d rows, want 5: keys %v", len(got), got)
+		}
+		for _, i := range []int{0, 5, 999, 1000, 1099} {
+			rs, ok := got[ids[i]]
+			if !ok || !reflect.DeepEqual(rs.Levels, []string{"low", "high"}) {
+				t.Fatalf("%s = %+v ok=%v", ids[i], rs, ok)
+			}
+		}
+		if _, ok := got[ids[1]]; ok {
+			t.Fatal("a mapping without a row must contribute no key")
+		}
+	})
+}
+
+func TestReasoningRejectsInvalidSetting(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		seedReasoningMappings(t, s, now, "m1")
+		src := routing.CapabilitySourceManual
+		for name, bad := range map[string]routing.ReasoningSetting{
+			"unknown level":      reasoningSetting(src, now, "low", "low", "bogus"),
+			"out of order":       reasoningSetting(src, now, "low", "high", "low"),
+			"duplicate":          reasoningSetting(src, now, "low", "low", "low"),
+			"default missing":    reasoningSetting(src, now, "high", "low", "medium"),
+			"off only":           reasoningSetting(src, now, "off", "off"),
+			"empty with default": reasoningSetting(src, now, "low"),
+		} {
+			if err := s.UpsertMappingReasoning(ctx, "m1", bad); err == nil {
+				t.Errorf("%s: upsert accepted %+v", name, bad)
+			}
+		}
+		if _, ok := mustReasoning(t, s, "m1"); ok {
+			t.Fatal("a rejected setting must not leave a row")
+		}
+	})
+}

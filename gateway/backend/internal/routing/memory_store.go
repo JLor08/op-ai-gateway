@@ -169,6 +169,9 @@ type MemoryStore struct {
 	// assignment is a full copy (mirrors certificates above). Deleting a
 	// mapping cascades its whole entry (see deleteMappingLocked).
 	mappingCapabilities map[string]map[string]CapabilityRow
+	// mappingReasoning mirrors model_mapping_reasoning (migration 125):
+	// mappingID -> its ReasoningSetting (Levels copied on write and read).
+	mappingReasoning map[string]ReasoningSetting
 	// mappingCache mirrors model_mapping_cache (migration 94, #251): mappingID
 	// -> (cache type, scope key) -> its ModelMappingCacheRow. The composite is
 	// the inner map KEY, so an upsert is a natural replacement (the SQL side's
@@ -255,6 +258,7 @@ func NewMemoryStore() *MemoryStore {
 		clusterMemberGPUs:           map[string][]ClusterMemberGPU{},
 		runtimeReports:              map[string]ServerRuntimeReport{},
 		mappingCapabilities:         map[string]map[string]CapabilityRow{},
+		mappingReasoning:            map[string]ReasoningSetting{},
 		mappingCache:                map[string]map[modelMappingCacheKey]ModelMappingCacheRow{},
 		vendorAccounts:              map[string]VendorAccount{},
 		vendorAccountModels:         map[string][]VendorAccountModel{},
@@ -1110,7 +1114,8 @@ func (m *MemoryStore) deleteMappingsForApplicationLocked(applicationID string) {
 // deleteMappingLocked removes one mapping plus everything the SQL FK graph
 // cascades from `model_mappings`: its benchmark runs
 // (model_mapping_benchmarks.mapping_id), its capability rows
-// (model_mapping_capabilities.mapping_id), its cache rows
+// (model_mapping_capabilities.mapping_id), its reasoning row
+// (model_mapping_reasoning.mapping_id), its cache rows
 // (model_mapping_cache.mapping_id), its runtime spec
 // (agent_runtime_specs.mapping_id) and that spec's per-GPU rows
 // (agent_runtime_spec_gpus.spec_id, a second hop), and any co-residency pair
@@ -1122,6 +1127,7 @@ func (m *MemoryStore) deleteMappingLocked(mappingID string) {
 	delete(m.mappings, mappingID)
 	delete(m.benchmarks, mappingID)
 	delete(m.mappingCapabilities, mappingID)
+	delete(m.mappingReasoning, mappingID)
 	delete(m.mappingCache, mappingID)
 	for specID, spec := range m.runtimeSpecs {
 		if spec.MappingID == mappingID {
@@ -4590,5 +4596,65 @@ func (m *MemoryStore) DeleteVendorAccountCostLimit(_ context.Context, accountID 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.vendorAccountCostLimits[accountID], scope)
+	return nil
+}
+
+// cloneReasoning copies rs so the store never aliases a caller's Levels slice.
+// Levels stays non-nil (an empty slice, not nil) to match the SQL reader.
+func cloneReasoning(rs ReasoningSetting) ReasoningSetting {
+	rs.Levels = append([]string{}, rs.Levels...)
+	return rs
+}
+
+// MappingReasoning mirrors the SQL reader: ok is false when there is no row.
+func (m *MemoryStore) MappingReasoning(_ context.Context, mappingID string) (ReasoningSetting, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rs, ok := m.mappingReasoning[mappingID]
+	if !ok {
+		return ReasoningSetting{}, false, nil
+	}
+	return cloneReasoning(rs), true, nil
+}
+
+// MappingReasoningForMappings mirrors the SQL bulk reader: a mapping without a
+// row contributes no key.
+func (m *MemoryStore) MappingReasoningForMappings(_ context.Context, mappingIDs []string) (map[string]ReasoningSetting, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]ReasoningSetting, len(mappingIDs))
+	for _, id := range mappingIDs {
+		if rs, ok := m.mappingReasoning[id]; ok {
+			out[id] = cloneReasoning(rs)
+		}
+	}
+	return out, nil
+}
+
+// UpsertMappingReasoning validates and writes rs, skipping the write when the
+// stored row's source outranks the incoming one (mirrors the SQL on-conflict
+// WHERE). The mapping must exist, like UpsertMappingCapabilities.
+func (m *MemoryStore) UpsertMappingReasoning(_ context.Context, mappingID string, rs ReasoningSetting) error {
+	if err := ValidateReasoningSetting(rs); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.mappings[mappingID]; !ok {
+		return storeerr.ErrNotFound
+	}
+	if existing, ok := m.mappingReasoning[mappingID]; ok &&
+		capabilitySourceRank(rs.Source) < capabilitySourceRank(existing.Source) {
+		return nil
+	}
+	m.mappingReasoning[mappingID] = cloneReasoning(rs)
+	return nil
+}
+
+// DeleteMappingReasoning removes the row; an absent row is a benign no-op.
+func (m *MemoryStore) DeleteMappingReasoning(_ context.Context, mappingID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.mappingReasoning, mappingID)
 	return nil
 }
