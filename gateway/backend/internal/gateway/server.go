@@ -2636,12 +2636,13 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 	}
 	// The account id (sent as chatgpt-account-id for an OpenAI target) comes from
 	// the token set; when a refresh response omitted it, fall back to the claim
-	// baked into the access-token JWT itself. Harmless for Anthropic — its access
-	// token is not an OpenAI JWT, so this yields "" and Anthropic dispatch never
-	// reads the value anyway.
+	// baked into the access-token JWT itself, checked like an imported one (a
+	// failing claim is dropped). Harmless for Anthropic — its access token is
+	// not an OpenAI JWT, so this yields "" and Anthropic dispatch never reads
+	// the value anyway.
 	accID := fresh.AccountID
 	if accID == "" {
-		accID, _ = vendorauth.OpenAIClaimsFromJWT(fresh.AccessToken)
+		accID = portal.OpenAIAccountIDClaim(fresh.AccessToken)
 	}
 	return fresh.AccessToken, accID, true
 }

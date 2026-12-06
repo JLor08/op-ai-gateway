@@ -325,9 +325,20 @@ func TestConnectVendorAccountImportOnAKeylessDiskStoreIsAKeyRequiredError(t *tes
 	svc, routeStore := newVendorAccountTestServiceWithCipher(t, now, nil, false)
 	acc := createSubscriptionAccount(t, svc, ownerToken(), routing.VendorAnthropic, "Claude Max")
 
+	// A store that cannot seal the token set is found out before the token is
+	// sent to the vendor: the probe must not run at all.
+	probed := false
+	svc.vendorValidation.validators.AnthropicSubscription = func(context.Context, *http.Client, string) vendorauth.CredentialCheck {
+		probed = true
+		return vendorauth.CredentialCheck{Status: vendorauth.StatusValid}
+	}
+
 	_, err := svc.ConnectVendorAccountImport(context.Background(), ownerToken(), acc.ID, ConnectVendorAccountImportRequest{AccessToken: connectTestAccess})
 	if !errors.Is(err, ErrVendorAccountConnectKeyRequired) || !errors.Is(err, capture.ErrKeyRequired) {
 		t.Fatalf("err = %v, want ErrVendorAccountConnectKeyRequired wrapping capture.ErrKeyRequired", err)
+	}
+	if probed {
+		t.Fatal("the token was probed at the vendor although it could not be stored")
 	}
 	row, err := routeStore.VendorAccountByID(context.Background(), acc.ID)
 	if err != nil || row.OAuthTokens != "" {

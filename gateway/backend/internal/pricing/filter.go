@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -25,6 +26,23 @@ var (
 	}
 )
 
+// maxPricePerToken is the highest per-token price a loaded list may carry:
+// 0.01 USD per token (10,000 USD per 1M tokens), well above every text model
+// LiteLLM lists. A larger value is a broken or hostile list, not a price.
+const maxPricePerToken = 0.01
+
+// maxModelNameLen bounds a model id of a loaded list; LiteLLM ids are far
+// shorter, and an id is rendered in the portal and kept in memory per lookup.
+const maxModelNameLen = 256
+
+// plausiblePrice reports whether v can be a per-token price: finite, not
+// negative and at most maxPricePerToken. The prices drive the enforced vendor
+// cost limits, so a negative price would turn spend negative (no limit ever
+// trips) and an overflowing one would be dropped as non-finite downstream.
+func plausiblePrice(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= maxPricePerToken
+}
+
 // ErrNoModels is returned by FilterLiteLLM when no text model of a known
 // provider could be read from the input.
 var ErrNoModels = errors.New("pricing: no usable models in price list")
@@ -42,7 +60,7 @@ func FilterLiteLLM(raw []byte) ([]byte, int, error) {
 	}
 	models := map[string]map[string]any{}
 	for name, rawEntry := range in {
-		if name == "sample_spec" {
+		if name == "sample_spec" || len(name) > maxModelNameLen {
 			continue
 		}
 		if out, ok := filterEntry(rawEntry); ok {
@@ -66,7 +84,8 @@ func FilterLiteLLM(raw []byte) ([]byte, int, error) {
 }
 
 // filterEntry keeps a chat- or responses-mode entry of a known provider with its numeric
-// price fields.
+// price fields; a price that is not plausiblePrice is dropped like a
+// non-numeric one.
 func filterEntry(rawEntry json.RawMessage) (map[string]any, bool) {
 	var entry map[string]json.RawMessage
 	if json.Unmarshal(rawEntry, &entry) != nil {
@@ -82,7 +101,7 @@ func filterEntry(rawEntry json.RawMessage) (map[string]any, bool) {
 	out := map[string]any{"litellm_provider": provider}
 	for _, f := range filterFields {
 		var v float64
-		if json.Unmarshal(entry[f], &v) == nil && string(entry[f]) != "null" {
+		if json.Unmarshal(entry[f], &v) == nil && string(entry[f]) != "null" && plausiblePrice(v) {
 			out[f] = v
 		}
 	}
