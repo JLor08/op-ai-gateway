@@ -1554,9 +1554,11 @@ re-imposes its own, purpose-built bound on top. A non-streaming inference
 response is left with no write deadline at all — it is bounded only by the
 upstream call's own timeout.
 
-**The admin price-list fetch reaches any host.** `POST /api/system/price-list/load`
-fetches the URL in the system setting `pricing_source_url`, internal hosts included (http or
-https only, at most 20 MB and 30 s). Only a system admin can set that URL or trigger the
+**The admin price-list fetch reaches internal hosts.** `POST /api/system/price-list/load`
+fetches the URL in the system setting `pricing_source_url`, private and loopback hosts
+included (http or https only, at most 20 MB and 30 s); link-local targets (among them the
+cloud metadata address `169.254.169.254`), unspecified and multicast ones are refused on the
+resolved address of every connection, redirects included. Only a system admin can set that URL or trigger the
 load, and the error echoes only the HTTP status of a non-2xx response or the transport
 error, never the response body (a 2xx body that is no price list yields the JSON parse
 error, which names at most the offending character) ([External Vendor Accounts §5.6](external-vendor-accounts.md#56-cost-price-table-and-api-equivalent)).

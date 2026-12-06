@@ -249,6 +249,11 @@ func (s *Service) ConnectVendorAccountImport(ctx context.Context, principal auth
 	if access == "" {
 		return VendorAccountDTO{}, ErrVendorAccountConnectTokenRequired
 	}
+	// A store that cannot seal the token set (a keyless disk store) is found
+	// out before the pasted token is sent to the vendor in the probe.
+	if err := s.requireVendorTokensSealable(); err != nil {
+		return VendorAccountDTO{}, err
+	}
 	ts := importedTokenSet(acc.Vendor, access, req)
 	check := s.checkSubscriptionTokenSet(ctx, acc.Vendor, ts)
 	if check.Status == vendorauth.StatusInvalid {

@@ -355,3 +355,33 @@ func TestPriceListModels(t *testing.T) {
 		t.Fatalf("0/0 entry %s = %+v, %v", zeroID, z, ok)
 	}
 }
+
+// "Load now" fetches an admin-set URL from the gateway host. Link-local
+// (including the cloud metadata address 169.254.169.254), unspecified and
+// multicast targets are never a price-list source: they are refused at dial
+// time, so a redirect or a DNS name pointing there is refused too.
+func TestPriceListFetchRefusesLinkLocalAndMetadataTargets(t *testing.T) {
+	svc, _ := priceListService(t)
+	ctx := context.Background()
+	for _, u := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[fe80::1]/p.json",
+		"http://0.0.0.0/p.json",
+		"http://[ff02::1]/p.json",
+	} {
+		setPricingSourceURL(t, svc, u)
+		_, err := svc.LoadPriceListFromURL(ctx, systemToken())
+		if !errors.Is(err, ErrPriceListFetchFailed) || !strings.Contains(err.Error(), errPriceListAddressRefused.Error()) {
+			t.Fatalf("%s: err = %v, want a refused fetch", u, err)
+		}
+	}
+
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer redirect.Close()
+	setPricingSourceURL(t, svc, redirect.URL)
+	if _, err := svc.LoadPriceListFromURL(ctx, systemToken()); !errors.Is(err, ErrPriceListFetchFailed) || !strings.Contains(err.Error(), errPriceListAddressRefused.Error()) {
+		t.Fatalf("redirect to metadata: err = %v, want a refused fetch", err)
+	}
+}

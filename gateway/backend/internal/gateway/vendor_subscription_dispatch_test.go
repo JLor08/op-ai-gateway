@@ -896,3 +896,33 @@ func TestUpstreamAuthCtxKeysOnSubscriptionFlagNotAccountID(t *testing.T) {
 		}
 	})
 }
+
+// TestResolveSubscriptionBearerValidatesTheJWTAccountIDFallback: a token set
+// without an account id falls back to the access token's chatgpt_account_id
+// claim. The token was pasted by a user, so the claim gets the same check the
+// import applies (printable ASCII, bounded length): a failing value is dropped
+// rather than sent as the chatgpt-account-id header on every request.
+func TestResolveSubscriptionBearerValidatesTheJWTAccountIDFallback(t *testing.T) {
+	cipher := newDispatchCipher(t)
+	store := routing.NewMemoryStore()
+	for id, claim := range map[string]string{
+		"acc_ok":      "acct-good-1",
+		"acc_long":    strings.Repeat("a", 4096),
+		"acc_control": "acct\x7fbad",
+	} {
+		seedSubscriptionAccount(t, store, cipher, id, routing.VendorOpenAI, vendorauth.TokenSet{
+			AccessToken: vaDeviceJWT(t, claim, "pro"), RefreshToken: "r", ExpiresAt: time.Now().Add(time.Hour),
+		})
+	}
+	s := &Server{Cipher: cipher, Routes: store}
+	want := map[string]string{"acc_ok": "acct-good-1", "acc_long": "", "acc_control": ""}
+	for id, wantID := range want {
+		bearer, accID, ok := s.resolveSubscriptionBearer(context.Background(), id)
+		if !ok || bearer == "" {
+			t.Fatalf("%s: no bearer", id)
+		}
+		if accID != wantID {
+			t.Fatalf("%s: account id = %.40q (len %d), want %q", id, accID, len(accID), wantID)
+		}
+	}
+}

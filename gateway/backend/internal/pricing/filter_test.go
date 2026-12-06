@@ -114,3 +114,67 @@ func TestFilterLiteLLMKeepsResponsesModeAndDropsNonTextModes(t *testing.T) {
 		}
 	}
 }
+
+// A price list is admin-loaded but its content comes from a file or a URL the
+// admin does not control byte for byte; its prices drive the enforced vendor
+// cost limits. A negative, absurdly large or overflowing price is dropped like
+// a non-numeric one, so it can neither turn spend negative nor block everyone.
+func TestFilterLiteLLMDropsImplausiblePrices(t *testing.T) {
+	raw := `{
+	  "neg": {"mode": "chat", "litellm_provider": "openai", "input_cost_per_token": -1, "output_cost_per_token": 2e-6},
+	  "huge": {"mode": "chat", "litellm_provider": "openai", "input_cost_per_token": 1e308, "output_cost_per_token": 0.5},
+	  "ok": {"mode": "chat", "litellm_provider": "openai", "input_cost_per_token": 6e-4, "output_cost_per_token": 0}
+	}`
+	filtered, n, err := FilterLiteLLM([]byte(raw))
+	if err != nil || n != 3 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	var f struct {
+		Models map[string]map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(filtered, &f); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := f.Models["neg"]["input_cost_per_token"]; has || f.Models["neg"]["output_cost_per_token"] != 2e-6 {
+		t.Fatalf("neg = %v", f.Models["neg"])
+	}
+	if len(f.Models["huge"]) != 1 {
+		t.Fatalf("huge kept a price: %v", f.Models["huge"])
+	}
+	if f.Models["ok"]["input_cost_per_token"] != 6e-4 || f.Models["ok"]["output_cost_per_token"] != 0.0 {
+		t.Fatalf("ok = %v", f.Models["ok"])
+	}
+}
+
+func TestFilterLiteLLMDropsOverlongModelNames(t *testing.T) {
+	long := strings.Repeat("m", maxModelNameLen+1)
+	raw := `{"` + long + `": {"mode": "chat", "litellm_provider": "openai", "input_cost_per_token": 1e-6},
+	  "short": {"mode": "chat", "litellm_provider": "openai", "input_cost_per_token": 1e-6}}`
+	_, n, err := FilterLiteLLM([]byte(raw))
+	if err != nil || n != 1 {
+		t.Fatalf("n=%d err=%v, want only the short name kept", n, err)
+	}
+}
+
+// A list stored before the filter checked prices is sanitised when it is
+// built into a table, so an old bad list cannot keep corrupting the limits
+// nor break the price browser's JSON (PerMillion(1e308) is +Inf).
+func TestFromJSONDropsImplausibleStoredPrices(t *testing.T) {
+	stored := `{"_meta":{"source_commit":"","fetched_at":""},"models":{
+	  "m": {"litellm_provider":"openai","input_cost_per_token":-1,"output_cost_per_token":2e-6,
+	        "cache_read_input_token_cost":1e308},
+	  "bad": {"litellm_provider":"openai","input_cost_per_token":-1,"output_cost_per_token":1e308}}}`
+	tab, err := FromJSON([]byte(stored), "upload:x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, ok := tab.Lookup("openai", "m", "")
+	if !ok || p.InputPerToken != 0 || p.OutputPerToken != 2e-6 || p.CacheReadPerToken != 0 {
+		t.Fatalf("m = %+v ok=%v", p, ok)
+	}
+	// Both prices implausible: the model counts as unpriced, as a list
+	// without a price for it would.
+	if p, ok := tab.Lookup("openai", "bad", ""); ok {
+		t.Fatalf("bad priced: %+v", p)
+	}
+}

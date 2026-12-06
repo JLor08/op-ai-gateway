@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/pricing"
@@ -18,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -113,11 +116,39 @@ type priceTableCache struct {
 	table *pricing.Table
 }
 
+// errPriceListAddressRefused is the dial error for a target address a price
+// list is never fetched from.
+var errPriceListAddressRefused = errors.New("price list host address refused")
+
+// refusePriceListAddress is the dialer Control hook of the price-list client:
+// it runs on the resolved address of every connection (so a redirect or a DNS
+// name cannot get around it) and refuses link-local targets, which include
+// the cloud instance-metadata address 169.254.169.254, plus unspecified and
+// multicast ones. Private and loopback addresses stay allowed: an internal
+// mirror of the list is a legitimate source on premises.
+func refusePriceListAddress(_, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: %s", errPriceListAddressRefused, address)
+	}
+	ip := ap.Addr().Unmap()
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() {
+		return fmt.Errorf("%w: %s", errPriceListAddressRefused, ip)
+	}
+	return nil
+}
+
 // priceListHTTPClient fetches price lists: a dedicated client (not the vendor
-// clients) that refuses redirects to anything but http(s).
+// clients) that refuses redirects to anything but http(s) and connections to
+// the addresses refusePriceListAddress names.
 func priceListHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	dialer := &net.Dialer{Timeout: priceListFetchTimeout, KeepAlive: 30 * time.Second, Control: refusePriceListAddress}
+	transport.DialContext = dialer.DialContext
 	return &http.Client{
-		Timeout: priceListFetchTimeout,
+		Transport: transport,
+		Timeout:   priceListFetchTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("redirect to %q refused", req.URL.Scheme)

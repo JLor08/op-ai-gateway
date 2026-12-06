@@ -115,19 +115,32 @@ func newTable(raw []byte) (*Table, error) {
 		commit:    f.Meta.SourceCommit,
 		fetchedAt: f.Meta.FetchedAt,
 	}
+	// A stored list may predate the price check of FilterLiteLLM: apply it
+	// again so an implausible price counts as missing (0), never as a price.
 	for k, e := range f.Models {
+		if len(k) > maxModelNameLen {
+			continue
+		}
 		t.models[k] = Price{
-			InputPerToken:           e.Input,
-			OutputPerToken:          e.Output,
-			CacheReadPerToken:       e.CacheRead,
-			CacheWritePerToken:      e.CacheWrite,
-			InputPerTokenAbove200k:  e.InputAbove,
-			OutputPerTokenAbove200k: e.OutputAbove,
+			InputPerToken:           plausibleOrZero(e.Input),
+			OutputPerToken:          plausibleOrZero(e.Output),
+			CacheReadPerToken:       plausibleOrZero(e.CacheRead),
+			CacheWritePerToken:      plausibleOrZero(e.CacheWrite),
+			InputPerTokenAbove200k:  plausibleOrZero(e.InputAbove),
+			OutputPerTokenAbove200k: plausibleOrZero(e.OutputAbove),
 		}
 	}
 	t.base = t.commit
 	t.version = t.base + ":-"
 	return t, nil
+}
+
+// plausibleOrZero is v when it is a plausiblePrice, else 0 (no price).
+func plausibleOrZero(v float64) float64 {
+	if plausiblePrice(v) {
+		return v
+	}
+	return 0
 }
 
 // FromJSON builds a table from a filtered snapshot (the shape FilterLiteLLM

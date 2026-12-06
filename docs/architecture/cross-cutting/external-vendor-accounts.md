@@ -277,8 +277,10 @@ under `POST /api/portal/vendor-accounts/{id}/connect/*`
 ### 3.1 Token import (both vendors) — the quick start
 
 The user supplies OAuth tokens they already hold (`POST .../connect/import` with
-`{access_token, refresh_token?, expires_at?}`). Before anything is stored, the
-access token is checked once against the vendor (§3.5): a token the vendor
+`{access_token, refresh_token?, expires_at?}`). A store that cannot seal the
+token set (a disk-backed store without an encryption key) is refused first with
+`400 vendor_account.connect_key_required`, before the token is sent anywhere.
+Before anything is stored, the access token is checked once against the vendor (§3.5): a token the vendor
 definitively rejects is refused with `400 vendor_account.connect_invalid_credentials`
 and nothing is persisted, while an unreachable vendor or an inconclusive answer
 still lets the import through. The backend then seals the tokens into
@@ -1000,7 +1002,10 @@ deployment that has the vendor-accounts module on (§7).
   only**. Static headers `OpenAI-Beta: responses=experimental` and
   `originator: codex_cli_rs`; the per-account `chatgpt-account-id` header is added
   at dispatch from the sealed token set (not baked into the shared `Target`, which
-  is copied before the per-request header is added). No masquerade.
+  is copied before the per-request header is added). A token set without an
+  account id falls back to the access token's `chatgpt_account_id` claim, held to
+  the import's check (non-empty printable ASCII, at most 128 bytes; a failing
+  claim is dropped, never sent). No masquerade.
 
 The subscription path splits by the inbound request shape:
 
@@ -2136,16 +2141,26 @@ prices" panel in System settings is gone.
 **The admin price list** replaces the embedded snapshot without a release. It is one stored
 row (`pricing_price_list`, migration 121), changed only when an admin acts, never on a timer:
 `POST /api/system/price-list/load` fetches the URL in the setting `pricing_source_url` (default:
-LiteLLM's raw `main` file; http or https only, redirects to other schemes refused),
+LiteLLM's raw `main` file; http or https only, redirects to other schemes refused,
+link-local, unspecified and multicast addresses refused at dial time),
 `POST /api/system/price-list/upload` takes a multipart file (field `file`), and `DELETE
 /api/system/price-list` returns to the built-in snapshot. All four routes (with `GET`, the
-status) are admin-only. **Load now fetches whatever host the URL names, internal hosts
-included** (no address filter): only a system admin can set `pricing_source_url` or trigger
+status) are admin-only. **Load now fetches whatever host the URL names, private and
+loopback hosts included** (an internal mirror is a legitimate source): only link-local
+targets (among them the cloud metadata address `169.254.169.254`), unspecified and multicast
+ones are refused, checked on the resolved address of every connection so neither a DNS name
+nor a redirect gets around it. Only a system admin can set `pricing_source_url` or trigger
 the load, and the answer echoes only the HTTP status of a non-2xx response or the transport
 error, never the fetched body (a 2xx body that is no price list yields `400
 price_list.invalid` with the JSON parse error, which names at most the offending character).
 Either input passes through `pricing.FilterLiteLLM`, so the stored
-body has the snapshot's shape; the limits are 20 MB and a 30 s fetch. The table is memoised
+body has the snapshot's shape; the limits are 20 MB and a 30 s fetch. The filter keeps a
+price only when it is finite, not negative and at most 0.01 USD per token (10,000 USD per
+1M tokens), and a model only when its id has at most 256 bytes: the list's prices drive the
+enforced cost limits, so a negative price would turn spend negative (no limit ever trips),
+an overflowing one would be dropped as non-finite and a huge one would block every limited
+user. Building a table from a stored list applies the same checks again (an implausible
+price counts as missing), so a list stored before them cannot keep its bad values. The table is memoised
 on the overrides and the list's identity, and a read or parse failure falls back to the
 embedded table or to no overrides (one warning), so pricing never blocks a read. Only the
 price browser's route (`GET /api/system/price-list/models`) is strict about that failure.

@@ -252,6 +252,17 @@ func vendorIdentityValue(raw string) (string, bool) {
 	return raw, true
 }
 
+// OpenAIAccountIDClaim returns the chatgpt_account_id claim of an OpenAI
+// access token when it passes the vendorIdentityValue check, else "". The
+// claim is unverified (the token may have been pasted by a user), and the
+// dispatch sends it as the chatgpt-account-id header, so it is held to the
+// same check the import applies.
+func OpenAIAccountIDClaim(accessToken string) string {
+	accountID, _ := vendorauth.OpenAIClaimsFromJWT(accessToken)
+	v, _ := vendorIdentityValue(accountID)
+	return v
+}
+
 // backfillOpenAIIdentity fills a token set's missing ChatGPT account id (and the
 // matching plan) from a Valid OpenAI subscription verdict: a pasted access token
 // that carries no chatgpt_account_id claim would otherwise be dispatched without
