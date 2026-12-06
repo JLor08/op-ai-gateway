@@ -245,6 +245,9 @@ Rules that keep this safe over time:
   the alias flag, this one is **management-only** to set
   ([Security, Authentication & Authorization
   §4](security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting)).
+  The column is **retired with no effect** since per-model reasoning levels
+  (migration 125, `model_mapping_reasoning`, [ADR-129](../09-architecture-decisions.md#adr-129--reasoning-levels-are-a-per-mapping-setting-the-gateway-maps-every-requested-effort-onto)):
+  it is kept, never dropped, and nothing reads it.
   `TestMigration89AddsTokenClaudeEffortCompatibility` pins it against a genuine
   v88 database the way the migration-88 test does, and the migration-40 rebuild
   test re-applies this column too. Migration 108

@@ -12,4 +12,4 @@ Plan: docs/superpowers/plans/2026-12-06-model-reasoning-levels.md
 - [x] Task 8: Retire the token switch
 - [x] Task 9: Portal chat
 - [x] Task 10: gateway-connect reads reasoning
-- [ ] Task 11: Architecture docs, verification, cleanup
+- [ ] Task 11: architecture docs done (ADR-129, 9.2 rewritten); verification, Sonar and cleanup pending (controller)

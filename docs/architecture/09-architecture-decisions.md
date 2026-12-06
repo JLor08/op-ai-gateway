@@ -4926,6 +4926,8 @@ resolution.
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
 
+**Status: superseded by [ADR-129](#adr-129--reasoning-levels-are-a-per-mapping-setting-the-gateway-maps-every-requested-effort-onto).** The per-token opt-in, the verbatim forwarding and the llama.cpp/vLLM-only scope below no longer hold: the effort is always read, mapped onto per-mapping reasoning levels and covers llama-swap too, and `claude_effort_compatibility` is a retired no-op. What survives is (a), delivery as `chat_template_kwargs.reasoning_effort`, and the shape of the native edit (d) with its `400 messages.invalid_output_config`. The text is kept as the history of those decisions.
+
 **Context:** Claude Code states its reasoning effort (`/effort low|medium|xhigh`)
 as `output_config.effort` on every Messages request. A local Qwen served by
 llama.cpp or vLLM ignores it: Qwen's chat template, including the fixed one
@@ -5043,12 +5045,12 @@ it on the alias flag, or folding both into one setting** — they are independen
 decisions with different authority.
 
 → [API Compatibility & Inference
-§9.2](cross-cutting/compatibility-and-inference.md#92-claude-code-reasoning-effort-compatibility),
+§9.2](cross-cutting/compatibility-and-inference.md#92-per-model-reasoning-levels),
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
 [Data Model §4](reference/data-model.md#4-migration-history-125-migrations),
-[HTTP API Surface](reference/api-surface.md#claude-code-effort-compatibility).
+[HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
 
@@ -15074,3 +15076,35 @@ reports reads but never writes. Only the Anthropic sources report both.
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
 [Data Model §4](reference/data-model.md#4-migration-history-125-migrations).
+
+## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
+
+**Context:** Qwen 4 arrived with levels (`off`, `low`, `high`, `xhigh`, default `high`, no `medium`) that differ from Qwen 3.8's (`low`, `medium`, `xhigh`), and a value the chat template does not know makes the backend fail. [ADR-059](#adr-059--claude-code-effort-is-delivered-as-a-chat-template-kwarg-on-both-paths-for-llamacpp-and-vllm-and-is-a-management-only-token-setting) forwarded Claude Code's effort verbatim for opted-in tokens and nothing else read an effort: OpenAI chat `reasoning_effort` was ignored on translation, the portal chat could not send one, and gateway-connect hard-coded Qwen 3.8's levels by model name. Each decision below has a cheaper obvious answer that is wrong in a way no happy-path test would catch.
+
+**(a) The levels are a property of the mapping (a table next to the capabilities), not of the model and not capability rows.** `model_mapping_reasoning` (migration 125) holds ordered levels, a default, a source and `checked_at`, one row per mapping. Levels originate on the server that serves the model, which is where the probe runs, so a per-mapping row writes where the probe reads, reuses the capability rank rule (`manual` outranks `llama_cpp_props`) and represents different backend builds behind one model. A setting on the model fits automatic detection badly (the probe runs per server); yes/no capability rows (`reasoning_low`, ...) do not fit an order or a default and need a new capability per level. The absence of a row is "automatic"; an empty `levels` array is the operator's explicit "no reasoning".
+
+**(b) One canonical order and a nearest-level mapping, never a pass-through.** `off < minimal < low < medium < high < xhigh < max`, `none` and `disabled` as aliases of `off`. A requested level is used when offered; `off` without an `off` level becomes the lowest level; otherwise the nearest non-`off` level, the higher one on a tie. A request must never fail because of the effort, so an unknown or unoffered value is mapped or dropped, never forwarded. Without levels (explicit none, never probed, unreadable row) the effort is dropped.
+
+**(c) Detection is gateway-side and never turns thinking off by default.** The app-health `/props` probe reads `chat_template_caps.reasoning_effort_levels`; no server-agent change and no agent version bump, so the agent-reported capability path carries no reasoning. A probed `none` is canonicalised to `off` (llama.cpp turns it into `enable_thinking=false`, which makes Qwen 4's off automatic). `/props` has no template default and no toggle field, so the probe default is the highest level up to `high`, else the lowest non-`off` level, and **never `off`** (a probe must not silently disable thinking): `off` appears only from a listed `none` or a manual entry. A manual row is never overwritten, and "automatisch" deletes the row so the next probe may write.
+
+**(d) The covered set is llama.cpp, vLLM and llama-swap, selected by the resolved target's effective kind.** llama-swap joins because it fronts llama-server (or vLLM), forwards `chat_template_kwargs` and is probed through the `{model}` `/props` path. The set is `routing.KindUsesChatTemplateKwargs`, asked of `Target.Provider` or, for `server_agent`, `Target.LiveProgressSpecType` (`routing.EffectiveMappingKind` on the mapping side). Mode `auto` is accepted on every kind (it clears a stale row); `levels` and `none` are refused on an uncovered kind. Every other target keeps its earlier behavior, except that the newly read sources (chat `reasoning_effort`, Anthropic `output_config` / `thinking`) are cleared on it.
+
+**(e) Sending: a level is a kwarg, `off` is `enable_thinking=false`, and never both.** A non-`off` level goes as `chat_template_kwargs.reasoning_effort` (plus the top-level field on translation); `off` goes as `chat_template_kwargs.enable_thinking=false` only, because llama.cpp rejects `enable_thinking: false` beside an effort. A top-level `reasoning_effort` of `off` is never forwarded. On native passthrough the gateway rewrites the body: it removes the client's four effort fields and writes only the mapped result, and it removes `thinking: {"type":"disabled"}` only when it writes a value into the kwargs (on a mapping without levels it is the client's own native off switch and stays, or thinking would silently turn on). The existing conflict `400 messages.invalid_output_config` stays, now for every token.
+
+**(f) Aggregation is fail-closed, and a group follows its own priority.** A model offered by several mappings shows the intersection of their levels; a covered mapping with no row or an explicit none empties it, like Vision and Image, so an older backend is fixed by manual entry. The default is the common default, else the intersection level nearest to the first member's. A model group aggregates its members in `OrderedOfferableMembers` order (the group's own priority), not alphabetically, and a member with no covered view empties the group.
+
+**(g) The token switch is retired as a no-op, and the setting is read per request without a cache.** `claude_effort_compatibility` is no longer consulted anywhere; the column stays (no destructive migration), the token API still accepts and returns it as a deprecated field and it stays management-only to set. `reasoningFor` reads the mapping row on every covered request that carries an effort and on every covered JSON native passthrough relay (about 10 microseconds on SQLite, one query on PostgreSQL), because a cache would delay an operator's manual change and the request path already makes a couple of dozen routing reads. Covered native bodies are therefore decoded and re-marshalled: value-identical, with possible key reordering and HTML escaping and lossless numbers.
+
+**(h) Clients read the setting instead of hard-coding it.** `/v1/models` and the LM Studio listing publish `reasoning`; the portal chat offers a per-chat level and heals a stored level the run-as token's model does not offer; the gateway-connect Codex catalog takes its levels from the listing (`off` becomes Codex's `none`) and keeps an entry's old levels when the gateway stops reporting `reasoning`.
+
+**Consequence.** A covered request pays one primary-key read when it carries an effort, and a covered JSON native relay pays one body decode and re-marshal. A backend that reports no levels has none until an operator enters them, and a stale probe after a backend upgrade persists until the next app-health cycle. The deployed template still decides what a delivered level does; the gateway only guarantees it is one the mapping lists.
+
+**Rejected:** **A setting on the model** — the probe runs per server. — **Yes/no capability rows per level** — no order, no default. — **Forwarding the requested level verbatim** — a level the template does not know fails the request. — **Deriving `off` or a low default from a probe** — it would disable thinking by default. — **Sending `enable_thinking: false` with an effort** — llama.cpp rejects it. — **A shared cache of the row** — a manual change would lag. — **Keeping the token switch** — it gates nothing a mapping's levels do not already decide. — **Removing the column** — a destructive migration for no gain.
+
+→ [API Compatibility & Inference §9.2](cross-cutting/compatibility-and-inference.md#92-per-model-reasoning-levels),
+[Security, Authentication & Authorization
+§4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
+[HTTP API Surface](reference/api-surface.md#reasoning-levels),
+[Data Model](reference/data-model.md#4-migration-history-125-migrations),
+[Building Block View](05-building-block-view.md),
+[Risks & Technical Debt](11-risks-and-technical-debt.md).

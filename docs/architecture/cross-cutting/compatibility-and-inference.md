@@ -308,11 +308,12 @@ requires native passthrough.
 subset from the OpenAI-canonical `InputTokens` so the two numbers never
 double-count.
 
-**Effort.** Claude Code's `output_config.effort` is not translated by default:
-the parser leaves `output_config` alone. A token with `claude_effort_compatibility`
-on gets it read into the neutral `ReasoningEffort` and delivered to a llama.cpp
-or vLLM target as `chat_template_kwargs.reasoning_effort`, on this path and on
-native passthrough alike ([§9.2](#92-claude-code-reasoning-effort-compatibility)).
+**Effort.** Claude Code's `output_config.effort` (and `thinking: {"type":"disabled"}`,
+read as `off`) is always read into the neutral `ReasoningEffort`, with no token
+switch. After resolution it is mapped onto the routed mapping's reasoning levels
+and delivered to a llama.cpp, vLLM or llama-swap target as
+`chat_template_kwargs`, and cleared for every other translate target
+([§9.2](#92-per-model-reasoning-levels)).
 
 Rendering (`compat.AnthropicMessageResponse`) emits content blocks in
 Anthropic's required order: `thinking` (if any) → `text` (if any, or always
@@ -4030,166 +4031,244 @@ here — the gateway provides the contract above. Genuine Anthropic model ids ar
 never aliased or altered: a vendor-account model, an Anthropic account's
 included, is not a mapping view and never receives an alias.
 
-### 9.2 Claude Code reasoning-effort compatibility
+### 9.2 Per-model reasoning levels
 
-A token that opts in with the `claude_effort_compatibility` setting (a plain
-boolean, **off by default**, on user and service tokens alike, and
-**management-only** to set — [Security, Authentication & Authorization
-§4](security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting))
-makes the reasoning effort Claude Code selects control a chat-template-driven
-local backend: Qwen served by llama.cpp or vLLM. Claude Code states the level
-as `output_config.effort` on every Messages request (its per-session `/effort`
-command picks it; the levels Qwen's template knows are `low`, `medium` and
-`xhigh`, `xhigh` being its default, and `/effort auto` was observed to be
-unreliable), and without this setting that field never reaches the model's chat
-template, so the picker changes nothing. The setting is **independent of
-`claude_model_aliases`** (§9.1): either, both or neither may be on, and enabling
-one never enables the other.
+Every chat-template-driven local mapping carries its own **reasoning setting**:
+an ordered list of the levels the model accepts, a default and a source. The
+gateway publishes it in the model listings, reads the reasoning effort from every
+request format, maps it onto the levels of the mapping the request was routed to
+and delivers it in the one form the backend accepts. It replaces the per-token
+`claude_effort_compatibility` opt-in, which this section used to describe: that
+switch is **retired** and nothing on the request path reads it any more (see
+"The retired token switch" below; the reasoning is recorded in
+[ADR-129](../09-architecture-decisions.md#adr-129--reasoning-levels-are-a-per-mapping-setting-the-gateway-maps-every-requested-effort-onto) and the
+earlier design in [ADR-059](../09-architecture-decisions.md#adr-059--claude-code-effort-is-delivered-as-a-chat-template-kwarg-on-both-paths-for-llamacpp-and-vllm-and-is-a-management-only-token-setting),
+now superseded).
 
-**One mechanism, because only one field reaches the template.** Qwen's chat
-template, including the fixed one this deployment runs
-(`froggeric/Qwen-Fixed-Chat-Templates`, `chat_template.jinja`), reads effort
-**only** from the jinja variable `reasoning_effort`, which the server fills from
-`chat_template_kwargs`. A jinja template cannot read a raw request field, so
-Anthropic's `output_config.effort` has no effect on its own, and what else sets
-the variable differs per backend:
+**Why a per-mapping setting.** Models disagree on their levels (Qwen 3.8 knows
+`low`, `medium` and `xhigh`; Qwen 4 knows `off`, `low`, `high` and `xhigh` and
+has no `medium`), and a value the template does not know makes the backend fail.
+Qwen's chat template reads effort only from the jinja variable
+`reasoning_effort`, which the server fills from `chat_template_kwargs`; a jinja
+template cannot read a raw request field, so `output_config.effort` or a
+top-level field have no effect on their own on every backend and build. The
+gateway therefore delivers a level as `chat_template_kwargs.reasoning_effort`
+(llama.cpp's Anthropic converter at the pinned build drops both
+`output_config.effort` and a top-level `reasoning_effort`; a released vLLM reads
+the kwargs always and the top-level field only on current builds). Ollama has no
+reliable per-level effort and is out of scope.
 
-| Backend and endpoint | What sets Qwen's `reasoning_effort` | Status |
-|---|---|---|
-| llama.cpp native `/v1/messages` | `chat_template_kwargs.reasoning_effort` **only**: its Anthropic-to-OpenAI converter drops both `output_config.effort` and a top-level `reasoning_effort` (read in the source at the pinned build `08698c81`) | verified in source |
-| llama.cpp `/v1/chat/completions` | a top-level `reasoning_effort` **or** `chat_template_kwargs.reasoning_effort` (the request parser maps the top-level field into the kwargs) | verified |
-| vLLM `/v1/chat/completions` | `chat_template_kwargs.reasoning_effort` always; a top-level `reasoning_effort` only on current builds | kwargs verified, top-level version-dependent |
-| vLLM native `/v1/messages` | its Anthropic endpoint understands `output_config.effort` on capable builds; `chat_template_kwargs` is robust on all | version-gated |
-| Ollama | no reliable per-level effort for Qwen, no effort field on its Anthropic route, no `chat_template_kwargs` injection | out of scope |
+**Canonical levels and the mapping rule**
+(`internal/routing/reasoning.go`). The order is
+`off < minimal < low < medium < high < xhigh < max`. On input `none` and
+`disabled` are aliases of `off`; any other unknown string is "no request", so the
+model default applies. A requested level is mapped onto the mapping's levels `L`
+by `MapReasoningLevel`:
 
-So the gateway delivers the level as `chat_template_kwargs.reasoning_effort`, on
-**both** the native Messages passthrough and the Anthropic-to-OpenAI translate
-path, for the two backends whose template reads it. A top-level
-`reasoning_effort` is not the lever: it is enough for llama.cpp and the newest
-vLLM and harmless elsewhere, but not sufficient for a released vLLM.
+- in `L`: used as it is;
+- `off` and `L` has no `off`: the lowest level of `L`;
+- otherwise the level of `L` with the smallest rank distance, `off` excluded, the
+  **higher** one on a tie (`medium` on Qwen 4 becomes `high`; `max` above `L`
+  becomes the highest level, `minimal` below it the lowest non-`off` level).
 
-**Which targets: a resolved-type selector.** `targetUsesChatTemplateKwargs`
+A mapped level that differs from the requested one writes one structured debug
+log line (requested, applied, mapping, model). A setting is valid when its levels
+are canonical, unique and in canonical order, the default is one of them and
+`off` is not the only level (`ValidateReasoningSetting`); empty levels mean "no
+reasoning" and carry an empty default.
+
+**Where the setting lives and where it comes from.** One row per mapping in
+`model_mapping_reasoning` (migration 125, [Data
+Model](../reference/data-model.md)). The absence of a row is "automatic" (never
+probed, or reset). The source is `manual` or `llama_cpp_props`; a manual row
+always wins over a probe by the same rank rule as the capability verdicts.
+
+- *Probe.* The app-health `/props` capability probe
+  (`provider/model_info.go`, written by `cmd/gateway/app_health.go`) also reads
+  `chat_template_caps.reasoning_effort_levels` (llama.cpp reports them ordered
+  low to high). The probe is **gateway-side only**: the agent copy of the
+  capabilities and the agent ingest carry no reasoning. Names go through
+  `NormalizeReasoningLevel`, so a probed `none` becomes `off` (llama.cpp turns
+  `none` into `enable_thinking=false`, which makes Qwen 4's off automatic); any
+  other name outside the canonical list is dropped and logged and the rest is
+  kept. `/props` has **no template-default or thinking-toggle field**, so the
+  probe default is `ProbedReasoningDefault(levels, "")`: the highest level up to
+  `high`, else the lowest non-`off` level, and **never `off`**, because a probe
+  must not disable thinking by default; `off` comes only from a listed `none` or
+  from a manual entry. A probe writes nothing when the document carries no
+  `reasoning_effort_levels` (an older build leaves the setting unknown), and a
+  probed empty list is stored as "no reasoning". A row stays after a backend
+  downgrade (by design) and its `checked_at` moves only when the result changes.
+- *Manual.* The mapping form (`mapping` create/update API
+  `reasoning: {"mode": "auto"|"levels"|"none", "levels": [...], "default": "..."}`)
+  offers **automatisch** (deletes the row so the next probe may write),
+  **Stufen festlegen** (a manual ordered list plus a default) and **kein
+  Reasoning** (a manual row with empty levels that no probe overwrites). Mode
+  `auto` is accepted on every kind, which clears a stale row; `levels` and `none`
+  are refused on an uncovered kind (`mapping.reasoning_unsupported_kind`).
+
+**Covered targets.** `targetUsesChatTemplateKwargs`
 (`internal/gateway/chat_template_effort.go`) answers from the **resolved**
-`routing.Target`, the way `wantsResponsesLiveTimings` does: the kind is
-`Target.Provider`, or, when that is the literal `server_agent`,
-`Target.LiveProgressSpecType`, and it is capable only when that kind is
-`llama_cpp` or `vllm`. A direct llama.cpp or vLLM application and an
-agent-managed one both qualify. `llama_swap` (it proxies to an arbitrary
-downstream), Ollama, a generic OpenAI-compatible application, a native Anthropic
-application and any vendor account do not, and the answer is **never** inferred
-from an alias name, a model family or the mere presence of `/v1/messages`. It is
-deliberately not `routing.LiveTimingsCapableKind`, which answers a different
-question (which upstreams take llama.cpp's live-progress parameters) and agrees
-with it only for llama.cpp today. Both vocabularies spell the two kinds with one
-string, which `TestChatTemplateKwargsKindsShareOneStringAcrossBothVocabularies`
-pins.
+`routing.Target`: the kind is `Target.Provider`, or, when that is the literal
+`server_agent`, `Target.LiveProgressSpecType`, and it is covered when the kind is
+`llama_cpp`, `vllm` or `llama_swap` (`routing.KindUsesChatTemplateKwargs`). `llama_swap`
+joined the set because it fronts llama-server (or vLLM), forwards
+`chat_template_kwargs` and is probed through the `{model}` `/props` path. Ollama,
+a generic OpenAI-compatible application, a native Anthropic application and any
+vendor account are not covered, and the answer is never inferred from an alias
+name, a model family or the presence of `/v1/messages`.
+`routing.EffectiveMappingKind` is the mapping-side twin (the effective runtime
+spec type for a `server_agent` mapping) used by the probe and by the portal
+mapping API. A row left on a mapping whose kind later changes is ignored at read
+time.
 
-**The value is forwarded verbatim.** The effort is a JSON string, trimmed of
-surrounding whitespace, passed on by name: there is no enum check and no
-`high`-to-`xhigh` mapping, because the template aliases names itself and a
-mapping here would be the gateway second-guessing a template it cannot see. A
-missing, `null` or blank effort means the client supplied none, so nothing is
-injected and **no default is invented**; unrelated `output_config` properties are
-ignored. The cost is a documented limitation: a different Qwen template that
-only reads `low`, `medium` and `high` would see the raw value.
+**Reading the effort, resolution and sending.** The effort is read from every
+format with no token switch: OpenAI chat `reasoning_effort`, Responses
+`reasoning.effort`, Anthropic `output_config.effort` and Anthropic
+`thinking: {"type":"disabled"}` read as `off`; `output_config.effort` outranks
+`thinking`. After routing picked the mapping, `applyReasoningPolicy`
+(`internal/gateway/chat_template_effort_policy.go`) edits the **upstream copy**
+of the request (like `applyAnthropicCachePolicy`, so nothing leaks into the
+response echo or the usage record):
 
-**Native passthrough: the third body edit.** `proxyNative` makes at most three
-edits to a relayed body, all value-lossless: the `model` rewrite, llama.cpp's
-`timings_per_token` (§6) and this one. The edit
-(`injectChatTemplateReasoningEffort`, `native_effort_injection.go`) runs only
-when **all three** hold: the token opted in, the resolved target is
-`chat_template_kwargs`-capable, and the request is the Anthropic Messages flavor
-with a JSON body (`wantsChatTemplateEffort`). With any of them false the body is
-not even inspected. It then reads `output_config.effort` and merges it into
-`chat_template_kwargs.reasoning_effort`, **preserving** every other key of an
-existing `chat_template_kwargs`; `output_config`, `thinking`, `messages`, `tools`
-and everything else stay as the client wrote them. The rules for an existing
-value are a contract:
-
-| Existing `chat_template_kwargs` in the body | Result |
+| Target | Result |
 |---|---|
-| absent, or JSON `null` (read as absent, like `effort: null`) | created, holding only `reasoning_effort` |
-| an object without `reasoning_effort` | `reasoning_effort` added beside its other keys |
-| an object already holding the **same** string | no-op, forwarded unchanged |
-| an object holding **anything else** under `reasoning_effort` (a different string, a non-string, `null`) | `400 messages.invalid_output_config` |
-| not an object (string, number, array, boolean) | `400 messages.invalid_output_config` |
+| covered, mapping has levels | the requested level is mapped; a request that is no known level is dropped and the model default applies |
+| covered, no levels (explicit "none", never probed, unreadable row, no store) | the requested effort is **dropped**, so a value the backend does not know can never make it fail |
+| covered, no effort requested | nothing is sent; no default is invented |
+| not covered | an effort that came from the chat `reasoning_effort` or from Anthropic `output_config` / `thinking` is cleared (those fields were not read before, forwarding them would change vendor cost and behavior); a Responses `reasoning.effort` and an internally set effort (decision emulation) are left as they are |
 
-A non-string `output_config.effort` is the same 400. All three refuse to guess,
-because delivering the effort would otherwise override or discard a value the
-client sent deliberately. The rejection is the native relay's own pre-dispatch
-refusal, written with `writeJSONCaptured` and recorded as a failed usage row
-against the resolved target, **not** through `writeRequestError`, so it is
-**captured and shows in Activity and Logs**, like the endpoint-disabled refusal
-(§6) and unlike a parse failure; it runs before the running-connections row is
-added and before anything is sent upstream, so it costs the upstream nothing. The
-message names fields, never values. The edit returns a **fresh** slice and never
+The mapping is read through `reasoningFor` (`reasoning_resolve.go`), **uncached**:
+one primary-key lookup (about 10 microseconds on SQLite, one query on PostgreSQL)
+per covered request that carries an effort, and per covered JSON native
+passthrough relay. Reading it live makes an operator's manual change apply to the
+very next request, and the request path already makes a couple of dozen routing
+reads. Any not-ok read (no row, no store, a read error logged at warn) is treated
+like empty levels: the effort is dropped, never forwarded unmapped.
+
+The provider (`provider/openai_compatible.go`) sends the applied level in the
+form the backend accepts:
+
+- a level other than `off`: `chat_template_kwargs.reasoning_effort = level`
+  (internal directive `ReasoningEffortViaTemplateKwargs`, `json:"-"`, never
+  parsed from or serialized to a client body) **plus** the top-level
+  `reasoning_effort`; never `enable_thinking`;
+- `off`: `chat_template_kwargs.enable_thinking = false` only, with no
+  `reasoning_effort` in the kwargs and none at the top level. A top-level
+  `reasoning_effort` of `off` is **never forwarded**, whatever the target,
+  because `off` is not a value any backend knows.
+
+llama.cpp rejects `enable_thinking: false` together with an effort, which is why
+the two forms are exclusive.
+
+**Native passthrough.** `proxyNative` makes at most three edits to a relayed
+body: the `model` rewrite, llama.cpp's `timings_per_token` (§6) and this one
+(`rewriteNativeReasoningEffort`, `native_effort_injection.go`). It runs for every
+**covered** target and every API flavor, with a JSON content type
+(`wantsChatTemplateEffort`); for any other target the body is never inspected.
+The requested level is read from the client's own fields, each a trimmed string
+with absent, `null` or blank meaning no value: Responses `reasoning.effort`,
+Anthropic `output_config.effort`, a top-level `reasoning_effort` and a client
+`chat_template_kwargs.reasoning_effort`. Two fields that both carry a value must
+agree after normalisation (`none` equals `off`), else
+`400 messages.invalid_output_config`; so `medium` in both fields is consistent
+and then mapped. Anthropic `thinking: {"type":"disabled"}` counts as `off` only
+when none of those fields carries a value. Once a level is requested, **all four
+effort fields are removed** (an object that becomes empty is dropped, other keys
+stay) and only the mapped result is written: `chat_template_kwargs.reasoning_effort`
+for a level, `chat_template_kwargs.enable_thinking = false` for `off`, nothing
+when the mapping has no levels or the request is no known level. Rules:
+
+- A `thinking: {"type":"disabled"}` is removed **only when the gateway writes a
+  value** into `chat_template_kwargs` (llama.cpp's Messages endpoint would turn
+  it into `enable_thinking=false` beside the written effort, the conflict
+  templates reject). When nothing is written it stays as the client sent it: on
+  a mapping without levels it is the client's own native off switch for a model
+  that knows only `enable_thinking`. `thinking` of any other type is always
+  forwarded.
+- A client-supplied `chat_template_kwargs.enable_thinking` is the client's own
+  choice and is left as sent; the gateway adds no effort then.
+- A body with no effort field and no `thinking: disabled` is forwarded as sent.
+
+The 400s are the native relay's own pre-dispatch refusal
+(`messages.invalid_output_config`): a non-string `output_config.effort`, a
+`chat_template_kwargs` that is present, not `null` and not an object while a
+level is requested, and two effort fields that disagree. They are written with
+`writeJSONCaptured` and recorded as a failed usage row against the resolved
+target, so they appear in Activity and Logs; they run before the
+running-connections row is added and before anything is sent upstream, and the
+message names fields, never values. The translate path judges a malformed
+`output_config` where the parser reads it: `output_config` that is neither an
+object nor `null`, or a non-string `effort`, is `400 messages.invalid_output_config`
+on **every** translate request, whatever backend it resolved to. It is a plain
+parse failure and, like every `request.*` body error (§13), leaves no usage row;
+the native relay checks only after resolution and only for a covered target, so
+the very same malformed body bound for an uncovered backend is forwarded by the
+native path and refused by the translate parser. The asymmetry is immaterial to
+a real client, whose effort is always a well-formed string. A JSON `null`
+`chat_template_kwargs.reasoning_effort` counts as no value.
+
+**Every covered JSON native passthrough body is decoded and re-marshalled**
+(`json.Decoder` with `UseNumber`), because the gateway cannot know it has nothing
+to rewrite without reading it. The result is value-identical, not byte-identical:
+keys may reorder and `<`, `>` and `&` are HTML-escaped, while numbers stay
+lossless. The rewrite is a pure function that returns a **fresh** slice and never
 writes into the client's bytes (`rel.raw`), which are read again after dispatch
-to build the payload capture, so the capture holds what the client sent; the body
-is re-serialized with numbers kept lossless, so it is value-identical rather than
-byte-identical (keys may reorder, `<`, `>` and `&` are HTML-escaped). A body that
-is not a JSON object, or is a bare `null`, is forwarded unchanged. An
-`output_config` that is not an object holds no effort and is not rejected.
+to build the payload capture, so the capture holds what the client sent. A body
+that is not a JSON object, or is a bare `null`, is forwarded unchanged.
 
-**Translate path: a neutral request plus an internal directive.** With the flag
-on, `compat.ParseAnthropicMessagesWithOptions` (`ParseAnthropicMessages`
-delegates with the zero options) reads `output_config.effort` into the neutral
-`inference.Request.ReasoningEffort`, the field the Responses parser already
-fills. With the flag **off** the parser never inspects `output_config`, exactly
-as before, and `CountAnthropicTokens` stays off. The parser takes a bool from the
-handler and never touches token storage. After target resolution
-`applyChatTemplateEffortPolicy` (`internal/gateway/chat_template_effort_policy.go`)
-edits the **upstream copy** of the request, the way `applyAnthropicCachePolicy`
-does, so nothing leaks into the response echo or the usage record:
+**Other providers are untouched.** The OpenAI Responses provider keeps its
+effort and default, Gemini keeps its `thinkingConfig` mapping, the Anthropic
+vendor still drops the effort, and decision emulation's constant `low` passes
+through the same mapping when its target is a covered kind.
 
-- **A capable target** (llama.cpp or vLLM, direct or agent-managed) gets the
-  internal directive `ReasoningEffortViaTemplateKwargs` (`json:"-"`, never parsed
-  from or serialized to a client body). The OpenAI-compatible provider then
-  emits `chat_template_kwargs.reasoning_effort` **in addition to** the existing
-  top-level `reasoning_effort`, in both the buffered and the streaming request
-  builders.
-- **Any other translate target has the effort cleared.** On this path the field is
-  only ever filled by this feature, so clearing removes exactly what the feature
-  added. Without it the setting would leak off its scope: a generic or vendor
-  OpenAI-compatible target would receive a top-level `reasoning_effort`, a Gemini
-  target a `thinkingConfig`, and an OpenAI Responses target an overridden effort
-  default. The feature is **strictly scoped to llama.cpp and vLLM**; every other
-  backend behaves as if it were off.
-- A **direct** OpenAI chat or Responses request that merely sets a reasoning
-  effort of its own never meets the policy (it acts only on the Anthropic
-  Messages flavor), so it keeps today's top-level-only behavior.
+**Publishing the setting.** `GET /v1/models` and the LM Studio listing add
+`"reasoning": {"levels": [...], "default": "..."}` to a model row that has levels;
+the key is absent otherwise. A model offered by several mappings shows the
+**intersection** of their levels in canonical order; an empty intersection means
+no `reasoning` key. Aggregation is **fail-closed**, like Vision and Image: a
+covered mapping with no row (unknown) or with an explicit "none" empties the
+intersection, so an older backend build is fixed by entering its levels by hand;
+mappings of uncovered kinds do not take part. The default is the common default
+when all mappings agree, else the intersection level nearest to the first
+member's default by the mapping rule (`IntersectReasoning`). For a **model
+group** the intersection runs over its members in the group's own priority order
+(`OrderedOfferableMembers`), not alphabetically, so the first member's default
+steers the group's; a member with no covered view empties the whole group. The
+portal's `ModelDTO` carries the same aggregate (`/api/portal/models`), which
+feeds the chat's reasoning select and `/v1/models`. The chat stores the choice in
+the run settings and `PrepareChatRun` clears a stored level the chat's current
+model (the run-as token's view) does not offer, so it self-heals.
 
-On the translate path a malformed effort is judged where the parser reads it:
-for an opted-in token a non-string `output_config.effort`, or an `output_config`
-that is neither an object nor `null`, is `400 messages.invalid_output_config` whatever backend
-the request resolved to. It is a plain parse failure, so, like every
-`request.*` body error (§13), it leaves no usage row. This is deliberately
-stricter than the native relay above, which checks only after resolution and only
-for a capable target, so the very same malformed body bound for a non-llama.cpp
-/vLLM backend is forwarded by the native path and refused by the translate parser.
-The asymmetry follows from each path reading `output_config` at a different point —
-the parser before resolution, the native edit after — and is immaterial to a real
-Claude Code client, whose `effort` is always a well-formed string.
+**gateway-connect.** The Codex catalog takes `supported_reasoning_levels`
+(`off` becomes Codex's `none`), `default_reasoning_level` and
+`supports_reasoning_effort_updates` from `/v1/models` `reasoning`; the former
+hard-coded Qwen 3.8 name rule is gone. When the gateway reports **no**
+`reasoning` for a model, an existing catalog entry **keeps its previous levels**
+(the same "preserve local settings" rule as for other local edits), so after the
+gateway stops reporting reasoning, or after levels change, re-run the update.
+Claude Code model descriptions gain a "Reasoning" label when levels exist.
 
-**The on/off contract.** With the flag off, every path keeps its exact previous
-behavior: a native body is never inspected, the translate parser never reads
-`output_config`, and a request that carries one, however malformed, is **never
-newly rejected**. With it on, the only changes are the two above on a llama.cpp
-or vLLM target, plus the validation of a body that cannot be delivered. Native
-Anthropic and other native Messages providers, Ollama, `llama_swap`, generic
-OpenAI-compatible, and direct OpenAI chat and Responses requests, streaming and
-non-streaming alike, are unchanged, and routing, model permissions, quotas and
-requested-versus-served attribution are untouched. A passthrough route is never
-forced into translation.
+**The retired token switch.** `api_tokens.claude_effort_compatibility` stays: no
+destructive migration, and the token API keeps accepting and returning it as a
+deprecated no-op (marked so in `openapi.yaml`), still management-only to set so
+existing clients do not break. The portal toggles are gone, and a token with the
+flag behaves exactly like one without.
 
-**Limits.** Only the two chat-template-kwargs backends are covered; Ollama is
-out of scope, and so are a thinking on/off switch, `thinking.budget_tokens`
-translation and a graphical effort selector in Claude Desktop, all of which are
-separate from effort. The upstream model must itself honor the effort level: the
-gateway delivers a value, it does not make a model reason differently. A
-llama.cpp that maps `output_config.effort` itself would be an alternative to the
-native edit; the deployed build and template are what decide, and a manual smoke
-test that the template actually consumes the injected value, not merely that the
-gateway sent it, is the check to run. The reasoning is recorded in [ADR-059](../09-architecture-decisions.md#adr-059--claude-code-effort-is-delivered-as-a-chat-template-kwarg-on-both-paths-for-llamacpp-and-vllm-and-is-a-management-only-token-setting).
+**The on/off contract.** Without a reasoning row for a covered target nothing is
+forwarded (the model's own default applies), and every uncovered target behaves
+as before the feature, apart from the clearing of the newly read effort sources
+described above. Routing, model permissions, quotas and requested-versus-served
+attribution are untouched, and a passthrough route is never forced into
+translation.
+
+**Limits.** Only the three chat-template-kwargs kinds carry levels; Ollama and
+sd.cpp are out of scope, and so are a reasoning budget (`budget_tokens`) and a
+graphical effort control in Claude Desktop. The upstream model must itself honor
+the level: the gateway delivers a value, it does not make a model reason
+differently. Backends that report no `reasoning_effort_levels` in `/props` need
+the levels entered by hand, and a stale probe after a backend upgrade persists
+until the next app-health cycle.
 
 ### 9.3 Claude Code usage-limit display
 
@@ -5969,7 +6048,7 @@ Every inference error response uses the gateway-wide envelope
 | `server_override.forbidden` | 403 | re-authorization failure (§6) |
 | `responses.endpoint_disabled` | 404 | the resolved application/spec's effective `ResponsesMode` is `disabled` (§6) |
 | `messages.endpoint_disabled` | 404 | the resolved application/spec's effective `MessagesMode` is `disabled` (§6) |
-| `messages.invalid_output_config` | 400 | an opted-in token (`claude_effort_compatibility`) whose `/v1/messages` effort cannot be delivered: on a native llama.cpp or vLLM relay a non-string `output_config.effort`, a non-object `chat_template_kwargs`, or a `chat_template_kwargs.reasoning_effort` that conflicts with the effort; on the translate path a non-string effort or an `output_config` that is neither an object nor `null` (§9.2) |
+| `messages.invalid_output_config` | 400 | a request whose reasoning effort cannot be read without guessing, for every token: on a native relay to a covered target (llama.cpp, vLLM, llama-swap) a non-string `output_config.effort`, a non-object `chat_template_kwargs` while a level is requested, or two effort fields that disagree; on every translate request a non-string effort or an `output_config` that is neither an object nor `null` (§9.2) |
 | `images.model_required` / `images.prompt_required` | 400 | the images body failed `validateImagesRequest` (§3.4), or the edit form failed its twin `validateImageEditRequest` (§3.5) |
 | `images.response_format_unsupported` | 400 | a `response_format` other than `b64_json` or absent — including OpenAI's own documented default, `url`, and any non-string value (§3.4) |
 | `images.stream_unsupported` | 400 | an images request asking for a streamed response (`stream: true`, or a non-boolean `stream`); this endpoint is pinned to the buffered path (§3.4) |

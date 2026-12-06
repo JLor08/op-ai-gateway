@@ -1618,10 +1618,10 @@ by shape, so tests pin both:
   for it, and never over a value the client set itself.** It is the one request
   parameter the gateway adds on this path on the operator's behalf, and the
   second of the three body edits `proxyNative` makes — the others being the model
-  rewrite and, for a token that opted in, Claude Code's effort delivered as
-  `chat_template_kwargs.reasoning_effort` on an Anthropic Messages relay ([API
+  rewrite and the reasoning-effort rewrite onto the mapping's levels as
+  `chat_template_kwargs` on a covered target's JSON relay ([API
   Compatibility & Inference
-  §9.2](compatibility-and-inference.md#92-claude-code-reasoning-effort-compatibility)).
+  §9.2](compatibility-and-inference.md#92-per-model-reasoning-levels)).
   `wantsResponsesLiveTimings` (`responses_live_timings.go`) is the whole of what
   the operator's CONFIGURATION permits, and it answers true only when **all
   five** of these hold:
