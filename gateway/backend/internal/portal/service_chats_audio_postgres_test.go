@@ -44,26 +44,39 @@ import (
 // needs no quoting.
 const retentionPostgresDBPrefix = "op_portal_retention_"
 
-// retentionPostgresTimeout bounds create, open, migrate and drop (the test body is not
+// ownPostgresTimeout bounds create, open, migrate and drop (the test body is not
 // bounded by it): each is under a few seconds against a local server.
-const retentionPostgresTimeout = 90 * time.Second
+const ownPostgresTimeout = 90 * time.Second
 
 // newPostgresRetentionEnv is the PostgreSQL counterpart of one forEachRetentionLeg leg:
 // a Service over a freshly migrated database that exists only for the calling test.
-// It skips, like every PostgreSQL leg, when the DSN is not set; it also skips (saying
-// why) when the DSN cannot be used to create a database, because the store's own
-// tests need no more than a schema to drop and so a restricted role can run them.
 func newPostgresRetentionEnv(t *testing.T) *retentionEnv {
+	t.Helper()
+	st := openOwnPostgresStore(t, retentionPostgresDBPrefix)
+	owner := chatToken("usr_a")
+	seedRetentionOwner(t, st, owner)
+	rec := &recordingChatStore{ChatStore: st}
+	return &retentionEnv{svc: NewService(ServiceDeps{Chats: rec}), rec: rec, owner: owner}
+}
+
+// openOwnPostgresStore creates a database named prefix plus a random hex suffix on
+// the server of OP_AI_GATEWAY_TEST_POSTGRES_DSN, migrates it and returns a store over
+// it; the database is dropped when the test ends (see the comment above for why a
+// portal test never uses the shared database itself). It skips, like every
+// PostgreSQL leg, when the DSN is not set; it also skips (saying why) when the DSN
+// cannot be used to create a database, because the store's own tests need no more
+// than a schema to drop and so a restricted role can run them.
+func openOwnPostgresStore(t *testing.T, prefix string) *store.SQLStore {
 	t.Helper()
 	dsn := os.Getenv("OP_AI_GATEWAY_TEST_POSTGRES_DSN")
 	if dsn == "" {
-		t.Skip("set OP_AI_GATEWAY_TEST_POSTGRES_DSN to run the postgres retention test")
+		t.Skip("set OP_AI_GATEWAY_TEST_POSTGRES_DSN to run the portal's postgres tests")
 	}
 	u, err := url.Parse(dsn)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
-		t.Skip("the postgres retention test needs a URL-form DSN to derive its own database's DSN from")
+		t.Skip("the portal's postgres tests need a URL-form DSN to derive their own database's DSN from")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), retentionPostgresTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), ownPostgresTimeout)
 	defer cancel()
 
 	// The admin connection only issues CREATE DATABASE and DROP DATABASE; it never
@@ -79,7 +92,7 @@ func newPostgresRetentionEnv(t *testing.T) *retentionEnv {
 	if _, err := rand.Read(suffix[:]); err != nil {
 		t.Fatalf("random database name: %v", err)
 	}
-	name := retentionPostgresDBPrefix + hex.EncodeToString(suffix[:])
+	name := prefix + hex.EncodeToString(suffix[:])
 	if _, err := admin.ExecContext(ctx, `create database `+name+` template template0`); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "42501" { // insufficient_privilege
@@ -88,7 +101,7 @@ func newPostgresRetentionEnv(t *testing.T) *retentionEnv {
 		t.Fatalf("create database %s: %v", name, err)
 	}
 	t.Cleanup(func() {
-		dropCtx, dropCancel := context.WithTimeout(context.Background(), retentionPostgresTimeout)
+		dropCtx, dropCancel := context.WithTimeout(context.Background(), ownPostgresTimeout)
 		defer dropCancel()
 		// WITH (FORCE) so a connection the test failed to close cannot leave the
 		// database behind. It needs PostgreSQL 13 or later (CI runs postgres:17); an
@@ -111,11 +124,7 @@ func newPostgresRetentionEnv(t *testing.T) *retentionEnv {
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate(%s): %v", name, err)
 	}
-
-	owner := chatToken("usr_a")
-	seedRetentionOwner(t, st, owner)
-	rec := &recordingChatStore{ChatStore: st}
-	return &retentionEnv{svc: NewService(ServiceDeps{Chats: rec}), rec: rec, owner: owner}
+	return st
 }
 
 // The retroactive prune of TestPruneChatAudioToKeepLast, word for word, over the
