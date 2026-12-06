@@ -1191,30 +1191,15 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       );
     });
 
-    it('defaults to off and sends claude_effort_compatibility: false when creating a service token', async () => {
+    it('token form has no effort toggle and creating sends no effort field', async () => {
       const { fakeApi, createDialog } = await openCreateDialog('svc_effort_default');
-      expect(createDialog.getByRole('checkbox', { name: t.tokenClaudeEffort })).not.toBeChecked();
-      expect(createDialog.getByText(t.tokenClaudeEffortHint)).toBeInTheDocument();
+      expect(createDialog.queryByRole('checkbox', { name: /effort/i })).not.toBeInTheDocument();
       fireEvent.click(createDialog.getByRole('button', { name: t.serviceTokenCreate }));
 
       await waitFor(() => expect(fakeApi.createServiceToken).toHaveBeenCalled());
-      expect(fakeApi.createServiceToken).toHaveBeenCalledWith(
-        'svc_effort_default',
-        expect.objectContaining({ claude_effort_compatibility: false }),
-      );
-    });
-
-    it('sends claude_effort_compatibility: true when the checkbox is toggled before creating', async () => {
-      const { fakeApi, createDialog } = await openCreateDialog('svc_effort_on');
-      fireEvent.click(createDialog.getByRole('checkbox', { name: t.tokenClaudeEffort }));
-      expect(createDialog.getByRole('checkbox', { name: t.tokenClaudeEffort })).toBeChecked();
-      fireEvent.click(createDialog.getByRole('button', { name: t.serviceTokenCreate }));
-
-      await waitFor(() => expect(fakeApi.createServiceToken).toHaveBeenCalled());
-      expect(fakeApi.createServiceToken).toHaveBeenCalledWith(
-        'svc_effort_on',
-        expect.objectContaining({ claude_effort_compatibility: true }),
-      );
+      const [, body] = (fakeApi.createServiceToken as { mock: { calls: unknown[][] } }).mock
+        .calls[0];
+      expect(body).not.toHaveProperty('claude_effort_compatibility');
     });
   });
 
@@ -1701,7 +1686,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         editDialog.getByRole('checkbox', { name: t.tokenUnknownRedirectBlocked }),
       ).toBeChecked();
       expect(editDialog.getByRole('checkbox', { name: t.tokenClaudeAliases })).toBeChecked();
-      expect(editDialog.getByRole('checkbox', { name: t.tokenClaudeEffort })).not.toBeChecked();
+      expect(editDialog.queryByRole('checkbox', { name: /effort/i })).not.toBeInTheDocument();
       expect(
         editDialog.getByRole('checkbox', { name: t.tokenDecisionsConfidenceNormalize }),
       ).toBeChecked();
@@ -1767,14 +1752,13 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(updateBody(fakeApi).decisions_emulation).toBe(false);
     });
 
-    it('sends the effort flag only when it changed', async () => {
+    it('edit never sends the retired effort flag', async () => {
       const { fakeApi, editDialog } = await openEditDialog();
 
-      fireEvent.click(editDialog.getByRole('checkbox', { name: t.tokenClaudeEffort }));
       fireEvent.click(editDialog.getByRole('button', { name: t.tokenActionSave }));
 
       await waitFor(() => expect(fakeApi.updateServiceToken).toHaveBeenCalledTimes(1));
-      expect(updateBody(fakeApi).claude_effort_compatibility).toBe(true);
+      expect(updateBody(fakeApi)).not.toHaveProperty('claude_effort_compatibility');
     });
 
     it.each([

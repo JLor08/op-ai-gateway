@@ -170,14 +170,18 @@ paths:
         Bearer-only, scope `gateway:use` or `llm:invoke`. Native passthrough
         when the target application supports it — the only path where
         Anthropic streaming works end-to-end. Alias: /anthropic/v1/messages.
-        A token with the claude_effort_compatibility setting additionally has
-        the request's `output_config.effort` delivered to a llama.cpp or vLLM
-        target as `chat_template_kwargs.reasoning_effort` (on native
-        passthrough and on translation alike; the value is forwarded
-        verbatim). On that opted-in route a non-string effort, a
-        non-object `chat_template_kwargs` or a `chat_template_kwargs.reasoning_effort`
-        that conflicts with the effort is a 400 `messages.invalid_output_config`;
-        a token without the setting is never rejected for `output_config`.
+        The request's `output_config.effort` is mapped onto the levels of the
+        serving mapping's reasoning configuration for a llama.cpp, vLLM or
+        llama-swap target (a request naming no effort gets the mapping's
+        default, when it has one), whatever the token's (retired)
+        claude_effort_compatibility setting says; `thinking: {"type":
+        "disabled"}` is read as effort `off`. A non-object `output_config` or
+        a non-string `output_config.effort` is a 400
+        `messages.invalid_output_config` on the translate path for any
+        backend. On native passthrough to a llama.cpp, vLLM or llama-swap
+        target a non-object `chat_template_kwargs` that a requested level would
+        be written into, or conflicting effort fields, give the same 400; other
+        targets receive the body unchanged.
         The anthropic-ratelimit-unified-* headers (relayed, cached or the
         gateway's own overage window, also on the 429 billing_error block)
         go out only for a token with send_usage_limits; Retry-After,
@@ -1353,8 +1357,9 @@ paths:
         with the claude_model_aliases setting also sees its generated Claude
         alias rows (`anthropic-local-<hash>` ids), which alone carry
         original_model_id and the honest display_name as siblings of
-        `capabilities` (see the OriginalModelId schema). Alias:
-        /openai/v1/models.
+        `capabilities` (see the OriginalModelId schema). A model with
+        reasoning levels also carries `reasoning` (see ModelReasoning), left
+        out when it has none. Alias: /openai/v1/models.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -1619,10 +1624,9 @@ paths:
       present on a read): when true, its eligible local models and groups are
       additionally listed and resolved under generated `anthropic-local-<hash>`
       ids (see the OriginalModelId schema and api-surface.md). A token also
-      carries the opt-in claude_effort_compatibility flag (default false,
-      always present on a read): when true, Claude Code's output_config.effort
-      is delivered to a llama.cpp or vLLM target as
-      chat_template_kwargs.reasoning_effort. Unlike claude_model_aliases it is
+      carries the retired claude_effort_compatibility flag (default false,
+      always present on a read; no effect since per-model reasoning levels,
+      accepted for compatibility). Unlike claude_model_aliases it is
       MANAGEMENT-ONLY to set: only a portal session or an admin-scope bearer
       may create a token with it true or send it on an update; an
       inference-only bearer (even on its own token) gets 403
@@ -1674,7 +1678,10 @@ paths:
                       properties:
                         vendor_access: { $ref: '#/components/schemas/TokenVendorAccess' }
                         claude_model_aliases: { type: boolean }
-                        claude_effort_compatibility: { type: boolean }
+                        claude_effort_compatibility:
+                          type: boolean
+                          deprecated: true
+                          description: 'No effect since per-model reasoning levels; accepted for compatibility'
                         decisions_confidence_normalize: { type: boolean }
                         decisions_emulation: { type: boolean }
                         claude_code_usage_display: { type: boolean }
@@ -1718,9 +1725,10 @@ paths:
                   description: Opt into the generated Claude model aliases. Absent means off.
                 claude_effort_compatibility:
                   type: boolean
+                  deprecated: true
                   description: >
-                    Opt into Claude Code effort compatibility. Absent means
-                    off. MANAGEMENT-ONLY: true is accepted only from a portal
+                    No effect since per-model reasoning levels; accepted for compatibility.
+                    Absent means off. MANAGEMENT-ONLY: true is accepted only from a portal
                     session or an admin-scope bearer (otherwise 403
                     portal.principal_forbidden); false needs no privilege.
                 decisions_confidence_normalize:
@@ -1793,7 +1801,9 @@ paths:
                   description: Replaces the stored flag when present; absent keeps it.
                 claude_effort_compatibility:
                   type: boolean
+                  deprecated: true
                   description: >
+                    No effect since per-model reasoning levels; accepted for compatibility.
                     Replaces the stored flag when present (true or false);
                     absent keeps it. MANAGEMENT-ONLY: ANY present value, on
                     this token or another, is accepted only from a portal
@@ -3012,10 +3022,28 @@ paths:
     patch:
       tags: [portal]
       summary: Update a model mapping
+      description: >
+        Partial update; every field is optional and an absent one is left as
+        stored. Only `reasoning` is spelled out here (the other fields are in
+        api-surface.md). The response is the mapping DTO, which carries the
+        stored reasoning row as `reasoning` (ModelMappingReasoning), omitted
+        when the mapping has none. The create body (POST
+        /api/portal/applications/{id}/mappings) takes the same `reasoning`
+        field; there mode auto writes nothing, and levels/none on a
+        server_agent mapping are refused because it has no runtime spec yet.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
-      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMappingRequest' }
       responses:
-        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '200':
+          description: The updated mapping.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelMappingResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
     delete:
       tags: [portal]
       summary: Delete a model mapping
@@ -6586,6 +6614,23 @@ components:
               id: { type: string, description: The gateway model name. }
               object: { type: string, const: model }
               api: { type: string, const: systemone }
+    ModelReasoning:
+      type: object
+      description: >
+        The reasoning levels a model offers, canonical and in canonical order
+        (off, minimal, low, medium, high, xhigh, max). Aggregation is
+        fail-closed: the intersection of the levels of every mapping that
+        reads chat_template_kwargs (llama.cpp, vLLM, llama-swap); an unknown or
+        "none" mapping empties the set, other mappings are ignored, and a
+        group takes the intersection of its offerable members. Present on a
+        listing row only when the levels are non-empty. `default` is the level
+        the gateway sends when a request names none, and is omitted when the
+        model has no default (the gateway then sends no level and the
+        backend's own default applies).
+      required: [levels]
+      properties:
+        levels: { type: array, minItems: 1, items: { type: string, enum: ['off', minimal, low, medium, high, xhigh, max] } }
+        default: { type: string, enum: ['off', minimal, low, medium, high, xhigh, max], description: A member of levels; omitted when the model has no default. }
     OpenAIModelList:
       type: object
       description: The OpenAI-shaped model listing of /v1/models.
@@ -6609,6 +6654,7 @@ components:
                   The model's usable context window in tokens: the minimum
                   known across its offering mappings. Omitted, never 0, when no
                   mapping reports one.
+              reasoning: { $ref: '#/components/schemas/ModelReasoning' }
               original_model_id: { $ref: '#/components/schemas/OriginalModelId' }
               display_name:
                 type: string
@@ -6652,6 +6698,7 @@ components:
                       properties:
                         context_length: { type: integer, minimum: 0 }
               capabilities: { $ref: '#/components/schemas/ModelCapabilities' }
+              reasoning: { $ref: '#/components/schemas/ModelReasoning' }
               original_model_id: { $ref: '#/components/schemas/OriginalModelId' }
     AnthropicModelList:
       type: object
@@ -6701,11 +6748,71 @@ components:
         unknown_model_fallback: { type: string }
         vendor_access: { $ref: '#/components/schemas/TokenVendorAccess' }
         claude_model_aliases: { type: boolean }
-        claude_effort_compatibility: { type: boolean }
+        claude_effort_compatibility:
+          type: boolean
+          deprecated: true
+          description: No effect since per-model reasoning levels; accepted for compatibility
         decisions_confidence_normalize: { type: boolean }
         decisions_emulation: { type: boolean }
         send_usage_limits: { type: boolean }
         codex_model_switch_prompt: { type: boolean }
+    UpdateMappingRequest:
+      type: object
+      description: >
+        PATCH /api/portal/mappings/{id}. Only `reasoning` is described here;
+        the metric, capability and name fields are listed in api-surface.md.
+      additionalProperties: true
+      properties:
+        reasoning: { $ref: '#/components/schemas/MappingReasoningInput' }
+    MappingReasoningInput:
+      type: object
+      description: >
+        A mapping's reasoning levels. Absent leaves the stored row unchanged.
+        `levels` stores `levels` and the optional `default` as a manual row, which the
+        llama.cpp /props probe never overwrites; `none` stores a manual row
+        with empty levels ("kein Reasoning"); `auto` deletes the row, so the
+        probe's value (or unknown) applies again. `levels` and `default` are
+        read for mode `levels` only. `auto` is accepted on every mapping, so a
+        stale row can always be cleared; `levels` and `none` only on a mapping
+        whose effective kind is llama_cpp, vllm or llama_swap (a server_agent
+        mapping by its runtime spec's effective type), and elsewhere they are a
+        400 mapping.reasoning_unsupported_kind. An unknown mode, mode `levels`
+        without levels, levels that are not canonical, unique and in canonical
+        order, a non-empty default outside the levels and `off` as the only level are a
+        400 mapping.reasoning_invalid whose message is German and meant for
+        display.
+      required: [mode]
+      properties:
+        mode: { type: string, enum: [auto, levels, none] }
+        levels:
+          type: array
+          items: { type: string, enum: ['off', minimal, low, medium, high, xhigh, max] }
+          description: Canonical order, lowest first.
+        default: { type: string, description: 'Optional: one of `levels`; absent or empty stores no default, so a request naming no level sends none.' }
+    ModelMappingResponse:
+      type: object
+      description: >
+        The mapping DTO a mapping create or update answers with. Only
+        `reasoning` is described here; the other fields are in api-surface.md.
+      additionalProperties: true
+      properties:
+        reasoning: { $ref: '#/components/schemas/ModelMappingReasoning' }
+    ModelMappingReasoning:
+      type: object
+      description: >
+        The mapping DTO's `reasoning`: the stored row. An empty `levels`
+        array is an explicit "no reasoning" (then `default` is ""); a row
+        with levels and `default` "" has no default. `source`
+        is manual or llama_cpp_props. A probed row's `checked_at` moves only
+        when the probed levels change, so it is when they were detected.
+      required: [levels, default, source]
+      properties:
+        levels:
+          type: array
+          items: { type: string, enum: ['off', minimal, low, medium, high, xhigh, max] }
+        default: { type: string }
+        source: { type: string, enum: [manual, llama_cpp_props] }
+        checked_at: { type: string, format: date-time }
     UpdateServiceTokenRequest:
       type: object
       description: >
@@ -6731,7 +6838,9 @@ components:
         claude_model_aliases: { type: boolean }
         claude_effort_compatibility:
           type: boolean
+          deprecated: true
           description: >
+            No effect since per-model reasoning levels; accepted for compatibility.
             MANAGEMENT-ONLY: any present value from an inference-only bearer is
             a 403 portal.principal_forbidden and nothing is written.
         decisions_confidence_normalize: { type: boolean }

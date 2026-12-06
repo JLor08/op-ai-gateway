@@ -31,12 +31,16 @@ import (
 // Codex's bundled catalog and the previous local catalog, validate the
 // result with Codex itself and install it with a backup.
 
-// qwenLevels are the reasoning levels offered for new Qwen 3.8 entries.
-var qwenLevels = [][2]string{
-	{"none", "Thinking aus: direkte Antwort ohne Reasoning."},
-	{"low", "Geringer Reasoning-Aufwand: auf Geschwindigkeit und Kosten optimiert."},
-	{"medium", "Mittlerer Reasoning-Aufwand: ausgewogen zwischen Genauigkeit und Geschwindigkeit."},
-	{"xhigh", "Sehr hoher Reasoning-Aufwand: gründliche Analyse komplexer Aufgaben; Qwen-Standard."},
+// reasoningLevels are the gateway's canonical reasoning levels in rank
+// order, each with its Codex effort name and generic description.
+var reasoningLevels = []struct{ name, effort, description string }{
+	{"off", "none", "Kein Reasoning; direkte Antwort"},
+	{"minimal", "minimal", "Minimaler Reasoning-Aufwand"},
+	{"low", "low", "Weniger Reasoning-Aufwand"},
+	{"medium", "medium", "Mittlerer Reasoning-Aufwand"},
+	{"high", "high", "Hoher Reasoning-Aufwand"},
+	{"xhigh", "xhigh", "Sehr hoher Reasoning-Aufwand"},
+	{"max", "max", "Maximaler Reasoning-Aufwand"},
 }
 
 // capabilityLabels lists the reported capabilities in tooltip order.
@@ -331,6 +335,15 @@ type remoteModel struct {
 	slug         string
 	context      int64 // 0: not reported
 	capabilities map[string]any
+	reasoning    *remoteReasoning // nil: no levels reported
+}
+
+// remoteReasoning are a model's reasoning levels from /models: known
+// canonical names in rank order and the default among them ("" when the
+// gateway publishes none).
+type remoteReasoning struct {
+	levels []string
+	def    string
 }
 
 func validateRows(rows []gatewayapi.Row) ([]remoteModel, error) {
@@ -377,7 +390,56 @@ func validateRow(row gatewayapi.Row, seen map[string]bool) (remoteModel, error) 
 		}
 		m.capabilities = caps
 	}
+	if v := row["reasoning"]; v != nil {
+		reasoning, err := validReasoning(v, slug)
+		if err != nil {
+			return remoteModel{}, err
+		}
+		m.reasoning = reasoning
+	}
 	return m, nil
+}
+
+// validReasoning requires an object with a string array "levels" and an
+// optional string "default". Unknown level names are dropped and the rest
+// put in rank order; nil means no known level remains. The default is the
+// level the gateway sends when no effort is requested; one that is absent,
+// empty or not offered is no default (""), and no level is guessed in its
+// place.
+func validReasoning(v any, slug string) (*remoteReasoning, error) {
+	reasoning, ok := v.(map[string]any)
+	if !ok {
+		return nil, targetutil.Fail("reasoning muss ein Objekt sein: " + slug)
+	}
+	list, ok := reasoning["levels"].([]any)
+	if !ok {
+		return nil, targetutil.Fail("reasoning.levels muss eine Liste von Zeichenketten sein: " + slug)
+	}
+	offered := map[string]bool{}
+	for _, item := range list {
+		name, ok := item.(string)
+		if !ok {
+			return nil, targetutil.Fail("reasoning.levels muss eine Liste von Zeichenketten sein: " + slug)
+		}
+		offered[name] = true
+	}
+	def, ok := reasoning["default"].(string)
+	if raw := reasoning["default"]; raw != nil && !ok {
+		return nil, targetutil.Fail("reasoning.default muss eine Zeichenkette sein: " + slug)
+	}
+	out := &remoteReasoning{}
+	for _, level := range reasoningLevels {
+		if offered[level.name] {
+			out.levels = append(out.levels, level.name)
+		}
+	}
+	if len(out.levels) == 0 {
+		return nil, nil
+	}
+	if slices.Contains(out.levels, def) {
+		out.def = def
+	}
+	return out, nil
 }
 
 // validCapabilities requires an object whose known flags are booleans.
@@ -451,17 +513,6 @@ func localTemplate(bundled []any) *jsonobj.Object {
 		t.Set(kv.k, kv.v)
 	}
 	return t
-}
-
-func qwenReasoningLevels() []any {
-	out := make([]any, 0, len(qwenLevels))
-	for _, l := range qwenLevels {
-		o := &jsonobj.Object{}
-		o.Set("effort", l[0])
-		o.Set("description", l[1])
-		out = append(out, o)
-	}
-	return out
 }
 
 // hasMTPToken reports "mtp" (any case) not adjacent to an ASCII letter or
@@ -660,6 +711,7 @@ func (c *catalogMerge) mergeModel(row remoteModel, index int) (*jsonobj.Object, 
 	restoreLoadedSuffix(model, slug)
 	capabilities := mergedCapabilities(row, builtin, isBuiltin)
 	applyVision(model, capabilities)
+	applyReasoning(model, row.reasoning)
 	detail += capabilityDetails(capabilities)
 	model.Set("description", "Modell-ID: "+slug+"\n"+detail)
 	model.Set("visibility", "list")
@@ -696,9 +748,6 @@ func (c *catalogMerge) localModel(row remoteModel, index int) (*jsonobj.Object, 
 	if err != nil {
 		return nil, nil, "", err
 	}
-	if strings.Contains(strings.ToLower(slug), "qwen3.8") {
-		setQwenDefaults(model)
-	}
 	return model, context, detail, nil
 }
 
@@ -720,14 +769,32 @@ func (c *catalogMerge) localContext(model *jsonobj.Object, row remoteModel) (any
 	return context, fmt.Sprintf("Lokales Modell über %s. Kontext nicht gemeldet; vorläufiges Limit: %s Token.", c.providerName, n), nil
 }
 
-// setQwenDefaults fills Qwen 3.8's reasoning levels unless already set.
-func setQwenDefaults(model *jsonobj.Object) {
-	if !targetutil.Truthy(targetutil.Get(model, "supported_reasoning_levels")) {
-		model.Set("supported_reasoning_levels", qwenReasoningLevels())
+// applyReasoning writes the gateway's reasoning levels and default into
+// the entry, with "off" as Codex's "none"; without a published default the
+// entry's default_reasoning_level is null, so Codex sends no effort unless
+// the user picks one. Without reported levels the entry keeps its levels
+// and default.
+func applyReasoning(model *jsonobj.Object, reasoning *remoteReasoning) {
+	if reasoning == nil {
+		return
 	}
-	if !targetutil.Truthy(targetutil.Get(model, "default_reasoning_level")) {
-		model.Set("default_reasoning_level", "xhigh")
+	levels := make([]any, 0, len(reasoning.levels))
+	var def any
+	for _, level := range reasoningLevels {
+		if !slices.Contains(reasoning.levels, level.name) {
+			continue
+		}
+		o := &jsonobj.Object{}
+		o.Set("effort", level.effort)
+		o.Set("description", level.description)
+		levels = append(levels, o)
+		if level.name == reasoning.def {
+			def = level.effort
+		}
 	}
+	model.Set("default_reasoning_level", def)
+	model.Set("supported_reasoning_levels", levels)
+	model.Set("supports_reasoning_effort_updates", true)
 }
 
 // restoreLoadedSuffix: older catalogs omitted the loaded-group suffix; keep

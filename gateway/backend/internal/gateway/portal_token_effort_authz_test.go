@@ -267,3 +267,32 @@ func TestSessionPrincipalCarriesNoTokenID(t *testing.T) {
 		}
 	}
 }
+
+// TestTokenEffortFieldAcceptedAsNoOp: the retired flag still round-trips
+// through the API (create with true answers 201, the DTO and the list return
+// it), and it changes nothing for the token's inference requests: the model
+// listing a token with the flag on gets is identical to the one an otherwise
+// identical token with the flag off gets.
+func TestTokenEffortFieldAcceptedAsNoOp(t *testing.T) {
+	f := newEffortTokenFixture(t)
+	on := f.createViaSession(`{"name":"on","scopes":["gateway:use"],"claude_effort_compatibility":true}`)
+	off := f.createViaSession(`{"name":"off","scopes":["gateway:use"],"claude_effort_compatibility":false}`)
+
+	if !on.Token.ClaudeEffortCompatibility || off.Token.ClaudeEffortCompatibility {
+		t.Fatalf("create did not return the flag as sent: on=%v off=%v",
+			on.Token.ClaudeEffortCompatibility, off.Token.ClaudeEffortCompatibility)
+	}
+	listed := f.listed()
+	if !listed[on.Token.ID].ClaudeEffortCompatibility || listed[off.Token.ID].ClaudeEffortCompatibility {
+		t.Fatalf("list did not return the stored flag: %+v", listed)
+	}
+
+	recOn := f.bearer(http.MethodGet, "/v1/models", "", on.Secret)
+	recOff := f.bearer(http.MethodGet, "/v1/models", "", off.Secret)
+	if recOn.Code != http.StatusOK || recOff.Code != http.StatusOK {
+		t.Fatalf("GET /v1/models = %d (flag on) / %d (flag off), want 200 both", recOn.Code, recOff.Code)
+	}
+	if recOn.Body.String() != recOff.Body.String() {
+		t.Fatalf("the flag changed the model listing:\n on: %s\noff: %s", recOn.Body.String(), recOff.Body.String())
+	}
+}

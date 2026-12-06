@@ -18,13 +18,14 @@ import {
 import CloseIcon from '@mui/icons-material/Close';
 import AddPhotoAlternateIcon from '@mui/icons-material/AddPhotoAlternate';
 import LayersIcon from '@mui/icons-material/Layers';
-import type { ImageModelOptions } from '../api';
+import type { ImageModelOptions, ReasoningLevel } from '../api';
 import type { Translation } from './shared/types';
 import type { ChatContent } from './shared/chatContent';
 import { MASK_THUMBNAIL_BACKGROUND } from './shared/maskThumbnail';
 import { PageTitle } from './shared/PageTitle';
 import { keyedUrls } from './shared/urlKeys';
 import { SearchableSelect, type SearchableOption } from './shared/SearchableSelect';
+import { reasoningLevelLabel } from './shared/reasoningLevels';
 import { AudioRetentionControl } from './AudioRetentionControl';
 import { ChatMessage } from './ChatMessage';
 import { SpeechVoiceField } from './SpeechVoiceField';
@@ -250,6 +251,29 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
               : t.chatModelLoaded,
         }));
 
+  // The reasoning picker: present only when the selected model offers levels. The
+  // empty value is "the model's own default": named with the level the gateway
+  // then sends when the model publishes one, plain when it publishes none (the
+  // backend's own default applies).
+  const selectedReasoning = c.effectiveReasoning;
+  const reasoningOptions: SearchableOption[] | null =
+    selectedReasoning && selectedReasoning.levels.length > 0
+      ? [
+          {
+            value: '',
+            label: selectedReasoning.default
+              ? t.chatReasoningModelDefault(
+                  reasoningLevelLabel(selectedReasoning.default as ReasoningLevel, t),
+                )
+              : t.chatReasoningModelDefaultUnset,
+          },
+          ...selectedReasoning.levels.map((level) => ({
+            value: level,
+            label: reasoningLevelLabel(level as ReasoningLevel, t),
+          })),
+        ]
+      : null;
+
   // The THREAD's kind, not the picked model's capability: a text thread stays
   // a text thread even if an image model is selected afterwards (the backend
   // pins the kind at the first send and forces it from then on), and an image
@@ -474,6 +498,16 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                       onChange={(event) => c.setMaxTokens(Number(event.target.value))}
                       disabled={c.streaming}
                     />
+                    {reasoningOptions && (
+                      <SearchableSelect
+                        id="chat-reasoning"
+                        label={t.chatReasoningLevel}
+                        value={c.reasoningEffort}
+                        onChange={(value) => c.setReasoningEffort(value)}
+                        disabled={c.streaming}
+                        options={reasoningOptions}
+                      />
+                    )}
                   </Box>
                 </>
               )}

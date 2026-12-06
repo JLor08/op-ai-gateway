@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
@@ -156,10 +157,21 @@ var portalMappingErrRows = []errRow{
 	{err: portal.ErrMappingCapabilityConflict, status: http.StatusBadRequest, code: "mapping.capability_conflict", msg: "a capability cannot be stated in capability_verdicts and in its is_mtp/vision_capable boolean in the same request"},
 	{err: portal.ErrMappingCapabilityDuplicate, status: http.StatusBadRequest, code: "mapping.capability_duplicate", msg: "capability_verdicts must not contain two keys naming the same capability"},
 	{err: portal.ErrMappingCapabilityReserved, status: http.StatusBadRequest, code: "mapping.capability_reserved", msg: `capability_verdicts must not state "no" for "live_progress" nor any verdict for "speculation_observed"; an empty verdict still resets either`},
+	{err: portal.ErrMappingReasoningUnsupportedKind, status: http.StatusBadRequest, code: "mapping.reasoning_unsupported_kind", msg: "reasoning levels apply only to llama.cpp, vLLM and llama-swap mappings"},
 	{err: portal.ErrMappingGatewayNameConflict, status: http.StatusConflict, code: "mapping.gateway_name_conflict", msg: "mapping gateway model name already in use"},
 	{err: store.ErrNotFound, status: http.StatusNotFound, code: portal.CodeMappingNotFound, msg: msgMappingNotFound},
 }
 
+// writePortalMappingError answers every routing.ReasoningValidationError --
+// the store's reasoning sentinels and the portal's mode checks -- with 400
+// mapping.reasoning_invalid and the error's own German message, which the
+// portal shows as is. It is matched by type rather than by row because each
+// sentinel carries a different message under the one code.
 func writePortalMappingError(w http.ResponseWriter, err error) {
+	var reasoningErr *routing.ReasoningValidationError
+	if errors.As(err, &reasoningErr) {
+		writeJSON(w, http.StatusBadRequest, apierror.Response("mapping.reasoning_invalid", reasoningErr.Message, ""))
+		return
+	}
 	writeMappedError(w, err, portalMappingErrRows, http.StatusInternalServerError, "mapping.request_failed", "mapping request failed")
 }

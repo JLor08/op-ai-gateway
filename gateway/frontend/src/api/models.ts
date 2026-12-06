@@ -288,6 +288,40 @@ export type PortalModelMapping = {
   audio_realtime_concurrency?: number;
   audio_concurrency_limit?: string;
   audio_metrics_updated_at?: string | null;
+  // The stored reasoning row (ModelMappingDTO.Reasoning), absent when there is
+  // none: unknown, or "automatisch" with nothing probed yet. Empty `levels` is
+  // an explicit "kein Reasoning". A llama_cpp_props row's checked_at moves only
+  // when the probed levels change, so it is when they were detected.
+  reasoning?: MappingReasoning;
+};
+
+/** The canonical reasoning levels, lowest first (routing.ReasoningLevelOrder). */
+export type ReasoningLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export type MappingReasoning = {
+  levels: ReasoningLevel[];
+  // '' when no default is set: a request naming no level sends none.
+  default: ReasoningLevel | '';
+  // 'manual' or 'llama_cpp_props'; a string so a future source still reads.
+  source: string;
+  checked_at?: string;
+};
+
+/**
+ * The reasoning half of a mapping create/update. Absent leaves the stored row
+ * alone. 'levels' writes `levels`/`default` as a manual row no probe
+ * overwrites, 'none' a manual row with empty levels ("kein Reasoning"), 'auto'
+ * deletes the row so the /props probe's value applies again; 'auto' is
+ * accepted on every mapping, 'levels'/'none' only on a
+ * llama_cpp/vllm/llama_swap one (400 mapping.reasoning_unsupported_kind
+ * elsewhere). Invalid levels are a 400 mapping.reasoning_invalid with a
+ * German message.
+ */
+export type MappingReasoningInput = {
+  mode: 'auto' | 'levels' | 'none';
+  levels?: ReasoningLevel[];
+  // Optional: absent stores no default.
+  default?: ReasoningLevel;
 };
 
 export type PortalMappingListResponse = { data: PortalModelMapping[] };
@@ -328,6 +362,7 @@ export type CreateMappingRequest = {
   // resets. MappingForm sends 'mtp' and 'vision' only, so no form can produce
   // that refusal.
   capability_verdicts?: Record<string, CapabilityVerdictInput>;
+  reasoning?: MappingReasoningInput;
 };
 
 export type UpdateMappingRequest = {
@@ -392,6 +427,7 @@ export type UpdateMappingRequest = {
   // is_mtp/vision_capable are optional, so `{vision_capable: null}` is
   // indistinguishable from an absent key.
   capability_verdicts?: Record<string, CapabilityVerdictInput>;
+  reasoning?: MappingReasoningInput;
 };
 
 export type SyncResult = {
@@ -548,6 +584,11 @@ export type ModelOption = {
   visibility?: ModelVisibility;
   // True when this "model" is actually a model group (synthetic offered name).
   is_group?: boolean;
+  // The reasoning levels the model offers (canonical order) and the level the
+  // gateway sends when a request names none -- absent when the model has no
+  // default, so nothing is sent and the backend's own default applies. The
+  // whole object is absent when the model has no levels.
+  reasoning?: { levels: string[]; default?: string };
   // True when this model — and, for a group, EVERY offered member — is
   // vision-capable (accepts image input). The backend AND-aggregates this
   // across all offering mappings/members (fail-closed).

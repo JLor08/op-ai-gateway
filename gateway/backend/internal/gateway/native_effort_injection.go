@@ -10,169 +10,442 @@ import (
 	"log/slog"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
-	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
+	"strconv"
 	"strings"
 )
 
 // codeMessagesInvalidOutputConfig is the stable error code (AGENTS.md: dotted
 // lowercase noun.reason; the code string is the wire contract) of the 400 a
-// native Messages request earns when Claude Code's effort cannot be delivered
-// as chat_template_kwargs.reasoning_effort without silently overriding or
-// corrupting something the client sent. One code for all three causes; the
-// message says which.
+// native passthrough request earns when its reasoning effort fields cannot be
+// read without guessing. One code for all three causes; the message says which.
 const codeMessagesInvalidOutputConfig = "messages.invalid_output_config"
 
-// The JSON keys of the effort edit, named once.
+// The JSON keys of the effort rewrite, named once.
 const (
 	outputConfigKey       = "output_config"
 	outputConfigEffortKey = "effort"
+	responsesReasoningKey = "reasoning"
+	thinkingKey           = "thinking"
 	chatTemplateKwargsKey = "chat_template_kwargs"
 	reasoningEffortKey    = "reasoning_effort"
+	enableThinkingKey     = "enable_thinking"
 )
 
-// The three ways the effort edit can find the client's body unusable. Each is
-// an invalid REQUEST, not a gateway fault, and each is a refusal to guess:
-// the alternative to rejecting is overwriting or discarding a value the client
-// sent. The error text is the client-facing message, so it names fields and
-// never values.
+// The three ways the effort rewrite can find the client's body unusable. Each
+// is an invalid REQUEST, not a gateway fault, and each is a refusal to guess:
+// the alternative to rejecting is picking one of two values the client sent,
+// or discarding one. The error text is the client-facing message, so it names
+// fields and never values.
 var (
 	errOutputConfigEffortNotString = errors.New("output_config.effort must be a string")
-	errChatTemplateKwargsNotObject = errors.New("chat_template_kwargs must be an object when output_config.effort is set")
-	errReasoningEffortConflict     = errors.New("chat_template_kwargs.reasoning_effort conflicts with output_config.effort; send one of them or make them equal")
+	errChatTemplateKwargsNotObject = errors.New("chat_template_kwargs must be an object when a reasoning effort is set")
+	errReasoningEffortConflict     = errors.New("the reasoning effort fields conflict (output_config.effort, reasoning.effort, reasoning_effort, chat_template_kwargs.reasoning_effort); send one of them or make them equal")
 )
 
-// wantsChatTemplateEffort reports whether the native Messages relay for this
-// request gets the effort edit (#230): the token opted in, the resolved target
-// reads chat_template_kwargs.reasoning_effort, and the request is a Claude Code
-// Messages one. Pure, and all three conjuncts are the caller's own state --
-// nothing here reads the body, which is why the rejection of a malformed body
-// can safely live behind it: a request that fails any conjunct is never
-// inspected, so a body carrying a malformed output_config is forwarded exactly
-// as it was before this feature existed.
+// wantsChatTemplateEffort reports whether a native passthrough relay to this
+// target gets the effort rewrite: the target reads chat_template_kwargs
+// (llama.cpp, vLLM, llama-swap, direct or agent-managed; see
+// targetUsesChatTemplateKwargs). Every API flavor of a covered target goes
+// through it, and the token plays no part. A target it refuses never has its
+// body inspected, so a body carrying malformed effort fields is forwarded to
+// it exactly as before.
 //
-// The JSON content-type condition is the caller's, next to the other two edits:
-// it is a property of the relay, not of the request's identity.
-func wantsChatTemplateEffort(token auth.Token, target routing.Target, apiFlavor string) bool {
-	return token.ClaudeEffortCompatibility &&
-		apiFlavor == "anthropic_messages" &&
-		targetUsesChatTemplateKwargs(target)
+// The JSON content-type condition is the caller's, next to the other edits:
+// it is a property of the relay, not of the target.
+func wantsChatTemplateEffort(target routing.Target) bool {
+	return targetUsesChatTemplateKwargs(target)
 }
 
-// injectChatTemplateReasoningEffort delivers Claude Code's effort to a
-// chat-template backend: it reads output_config.effort from the Messages body
-// and merges it into chat_template_kwargs.reasoning_effort, leaving every other
-// field exactly as the client wrote it. It returns the body, whether it changed
-// it, and an invalid-request error for the three cases it refuses to guess at.
+// nativeEffortTarget is what rewriteNativeReasoningEffort needs to know about
+// the relay besides the body.
+type nativeEffortTarget struct {
+	// lookup reads the routed mapping's reasoning setting (reasoningFor). It
+	// is called at most once, and only when its answer can change the body:
+	// a level was requested, or a default could apply. A body that names no
+	// effort on a relay where no default applies costs no read.
+	lookup func() (routing.ReasoningSetting, bool)
+	// defaultApplies marks a relay where the mapping's default is written when
+	// the client requests no effort: the Responses and Messages flavors, the
+	// coding-agent passthrough. Other JSON relays (decisions, images, speech)
+	// get only what the client asked for.
+	defaultApplies bool
+	// offTopLevelNone marks a llama.cpp target (targetTakesTopLevelNoneForOff):
+	// off also writes the top-level reasoning_effort "none".
+	offTopLevelNone bool
+}
+
+// nativeEffortDefaultApplies reports whether a native relay of apiFlavor gets
+// the mapping's default when the client requests no effort: the Responses and
+// Messages flavors only (nativeEffortTarget.defaultApplies).
+func nativeEffortDefaultApplies(apiFlavor string) bool {
+	return apiFlavor == inference.APIFlavorOpenAIResponses || apiFlavor == inference.APIFlavorAnthropicMessages
+}
+
+// rewriteNativeReasoningEffort turns the reasoning effort a native passthrough
+// client asked for into what a chat-template backend is sent, the same rule
+// the translate path applies (applyReasoningPolicy): the level is resolved on
+// the routed mapping's setting (routing.ResolveReasoningLevel: the request
+// mapped onto the levels, or the default when nothing usable is requested and
+// t.defaultApplies) and delivered as chat_template_kwargs.
 //
-// Like injectTimingsPerToken and rewriteModelField it is a pure function of its
-// argument: the input slice is never written to, and a changed body is always a
-// FRESH slice from json.Marshal. That is load-bearing at the call site --
-// proxyNative reads the CLIENT's bytes (rel.raw) again after dispatch to build
-// the payload capture, and the earlier edits return those same bytes unchanged
-// from their no-op branches, so an in-place edit here would put a key the client
-// never sent into the capture. The body is re-serialized, so it is VALUE-lossless
-// rather than byte-identical (keys reordered, <>& HTML-escaped), and UseNumber
-// keeps numbers lossless too: without it a literal such as 9007199254740993
-// would come back as 9007199254740992.
+// The requested level is read from the client's own fields:
 //
-// What the effort is, and what it is not:
+//   - Responses `reasoning.effort`, Anthropic `output_config.effort`, the
+//     top-level `reasoning_effort` and a client
+//     `chat_template_kwargs.reasoning_effort`. Each is a trimmed string;
+//     absent, null or blank is no value. Two fields that both carry a value
+//     must agree after normalisation (routing.NormalizeReasoningLevel, so
+//     "none" equals "off"; an unknown name compares case-insensitively), else
+//     errReasoningEffortConflict. A non-string output_config.effort is
+//     errOutputConfigEffortNotString; a non-string value in one of the other
+//     three is no level, conflicts with any other value, and is removed.
+//   - Anthropic `thinking: {"type":"disabled"}` reads as "off", but only when
+//     none of the fields above carries a value -- output_config.effort wins,
+//     as on the translate path.
 //
-//   - A JSON string, trimmed of surrounding whitespace and forwarded by NAME.
-//     There is no enum and no high->xhigh mapping: the chat template aliases
-//     names itself, and mapping here would be the gateway second-guessing a
-//     template it cannot see.
-//   - Absent, null or blank means the client supplied no effort, so there is
-//     nothing to deliver and NO default is invented. An output_config that is
-//     not an object has no effort in it either, and is not a reason to reject.
-//     Unrelated output_config properties are ignored.
-//   - Present but not a string is errOutputConfigEffortNotString.
+// Every one of the four effort fields present is removed (an output_config /
+// reasoning / chat_template_kwargs object keeps its other keys and is dropped
+// when it becomes empty), whatever else the body says, and only the resolved
+// result is written:
 //
-// The merge into chat_template_kwargs, once there is an effort to deliver:
+//   - a level: chat_template_kwargs.reasoning_effort=<level>;
+//   - off: chat_template_kwargs.enable_thinking=false and no level anywhere,
+//     plus the top-level reasoning_effort "none" for a llama.cpp target
+//     (t.offTopLevelNone), which llama.cpp reads as off itself;
+//   - no setting, no levels, or neither a usable request nor a default:
+//     nothing, so the model's own default applies and a value the backend
+//     does not know never reaches it.
 //
-//   - absent, or JSON null: the object is created holding only reasoning_effort.
-//     null is read as absent here exactly as output_config.effort:null is above:
-//     it carries no value, so there is nothing to overwrite, and reading the two
-//     sibling nulls opposite ways in one helper would be an internal contradiction;
-//   - an object: reasoning_effort is added next to whatever else it holds, which
-//     is kept as is;
-//   - an object already holding the SAME string: the body is returned unchanged
-//     (a no-op, with false), because there is nothing to add;
-//   - an object already holding anything else under reasoning_effort -- a
-//     different string, a non-string, null: errReasoningEffortConflict. The
-//     client set that value deliberately, and overwriting it would be the silent
-//     rewriting of a client request that this path refuses to do;
-//   - anything else that is not an object (a string, number, array, bool):
-//     errChatTemplateKwargsNotObject.
+// A client chat_template_kwargs.enable_thinking (null counts as absent) is
+// the client's own switch and stays as sent. false -- or any other non-null
+// value that is not true -- means nothing is written (a level beside it is
+// the conflict chat templates reject), and the setting is not even read. true
+// gets the resolved level written beside it, except off, which the client's
+// explicit true outranks.
 //
-// The body is returned unchanged, with false and a nil error, when it is not a
-// JSON object or decodes to a nil map (a bare `null`). Those are
-// injectTimingsPerToken's own guards, and for the same reason: a missing or
-// null body is the caller's concern upstream of this edit, and this helper
-// neither assumes that guard nor turns it into a rejection. A json.Marshal
-// failure returns the body unchanged as well; no value a JSON decode can
-// produce is one Marshal rejects.
-func injectChatTemplateReasoningEffort(raw []byte) ([]byte, bool, error) {
+// When a value IS written, a `thinking` whose type is "disabled" is removed as
+// well: llama.cpp's Anthropic converter may, on some builds, turn it into
+// enable_thinking=false beside the written reasoning_effort, the very
+// conflict chat templates reject, and the written value already carries the
+// client's off. When nothing is written it is kept as sent -- on a mapping
+// without levels it is the client's own native off switch for a model that
+// knows only enable_thinking, and removing it would silently turn thinking
+// on. A `thinking` of any other type (enabled with a budget, adaptive) never
+// contradicts and is always forwarded as the client wrote it.
+//
+// A chat_template_kwargs that is present, not null and not an object is
+// errChatTemplateKwargsNotObject only when a value from the client's own
+// request is about to be written into it; a default is simply not written
+// there (a request that named no effort never fails because of one), and with
+// nothing to write the value is the client's own business.
+//
+// It returns the body, the requested level as the client wrote it (trimmed;
+// "off" for thinking:disabled), the level applied ("" when none), and an
+// invalid-request error. Apart from t.lookup it is a pure function of its
+// arguments: the input slice is never written to, and a changed body is
+// always a FRESH slice from json.Marshal. That is load-bearing at the call
+// site -- proxyNative reads the CLIENT's bytes (rel.raw) again after dispatch
+// to build the payload capture. The body is re-serialized, so it is
+// VALUE-lossless rather than byte-identical (keys reordered, <>& HTML-escaped),
+// and UseNumber keeps numbers lossless too.
+//
+// The body is returned unchanged with a nil error when it is not a JSON object
+// or decodes to a nil map (a bare `null`), injectTimingsPerToken's own guards,
+// and when json.Marshal fails, which no decoded value can make it do.
+func rewriteNativeReasoningEffort(raw []byte, t nativeEffortTarget) (out []byte, requested, applied string, err error) {
+	obj := decodeNativeBodyObject(raw)
+	if obj == nil {
+		return raw, "", "", nil
+	}
+
+	fields, err := readNativeEffortFields(obj)
+	if err != nil {
+		return raw, "", "", err
+	}
+	requested = fields.requested
+
+	kw := readClientKwargs(obj)
+
+	// Whether the setting can matter: something was requested, or nothing
+	// was and a default may apply. Never beside a client enable_thinking off.
+	consult := !kw.thinkingOff && (requested != "" || t.defaultApplies)
+	if !fields.found && !consult {
+		return raw, requested, "", nil
+	}
+
+	changed := removeNativeEffortFields(obj)
+	applied, err = resolveNativeAppliedLevel(requested, t, consult, kw)
+	if err != nil {
+		return raw, "", "", err
+	}
+	if applied != "" {
+		writeNativeAppliedLevel(obj, kw, applied, t.offTopLevelNone)
+		changed = true
+	}
+	if !changed {
+		return raw, requested, "", nil
+	}
+
+	out, err = json.Marshal(obj)
+	if err != nil {
+		return raw, requested, "", nil
+	}
+	return out, requested, applied, nil
+}
+
+// decodeNativeBodyObject decodes raw as one JSON object with numbers kept
+// lossless. It returns nil when raw is not a JSON object or decodes to a nil
+// map (a bare `null`).
+func decodeNativeBodyObject(raw []byte) map[string]any {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil {
-		return raw, false, nil
+	if dec.Decode(&obj) != nil {
+		return nil
 	}
-	if obj == nil {
-		return raw, false, nil
-	}
-
-	effort, supplied, err := outputConfigEffort(obj)
-	if err != nil {
-		return raw, false, err
-	}
-	if !supplied {
-		return raw, false, nil
-	}
-
-	kwargs := map[string]any{}
-	if existing, present := obj[chatTemplateKwargsKey]; present && existing != nil {
-		asObject, isObject := existing.(map[string]any)
-		if !isObject {
-			return raw, false, errChatTemplateKwargsNotObject
-		}
-		if current, has := asObject[reasoningEffortKey]; has {
-			if s, isString := current.(string); isString && s == effort {
-				return raw, false, nil
-			}
-			return raw, false, errReasoningEffortConflict
-		}
-		kwargs = asObject
-	}
-	kwargs[reasoningEffortKey] = effort
-	obj[chatTemplateKwargsKey] = kwargs
-
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return raw, false, nil
-	}
-	return out, true, nil
+	return obj
 }
 
-// outputConfigEffort reads output_config.effort out of a decoded Messages body:
-// the trimmed effort and whether the client supplied a usable one. An absent or
-// null output_config, one that is not an object, and an effort that is absent,
-// null or blank after trimming all answer ("", false, nil) -- "no effort
-// supplied" -- and only an effort that is present and not a string is an error.
-func outputConfigEffort(body map[string]any) (string, bool, error) {
-	config, _ := body[outputConfigKey].(map[string]any)
-	value, present := config[outputConfigEffortKey]
-	if !present || value == nil {
-		return "", false, nil
+// nativeClientKwargs is the client's chat_template_kwargs as the rewrite reads
+// it: the raw value and whether the key is present, the object when it is one,
+// and the client's own enable_thinking switch (null counts as absent).
+type nativeClientKwargs struct {
+	value       any
+	present     bool
+	object      map[string]any
+	isObject    bool
+	thinkingOn  bool
+	thinkingOff bool
+}
+
+func readClientKwargs(obj map[string]any) nativeClientKwargs {
+	var kw nativeClientKwargs
+	kw.value, kw.present = obj[chatTemplateKwargsKey]
+	kw.object, kw.isObject = kw.value.(map[string]any)
+	clientThinking := kw.object[enableThinkingKey]
+	kw.thinkingOn = clientThinking == true
+	kw.thinkingOff = clientThinking != nil && !kw.thinkingOn
+	return kw
+}
+
+// lookupNativeLevel is the level the target's setting resolves for requested,
+// "" when the setting is not consulted, not found, or nothing applies.
+func lookupNativeLevel(requested string, t nativeEffortTarget, consult bool) string {
+	if !consult || t.lookup == nil {
+		return ""
 	}
-	s, isString := value.(string)
-	if !isString {
-		return "", false, errOutputConfigEffortNotString
+	setting, ok := t.lookup()
+	if !ok {
+		return ""
+	}
+	if !t.defaultApplies {
+		setting.Default = ""
+	}
+	applied, _ := routing.ResolveReasoningLevel(requested, setting)
+	return applied
+}
+
+// resolveNativeAppliedLevel is the level to write: the setting's resolution,
+// cleared where the client's own enable_thinking outranks it or a default
+// would land in a non-object chat_template_kwargs; errChatTemplateKwargsNotObject
+// when a level from the client's request would.
+func resolveNativeAppliedLevel(requested string, t nativeEffortTarget, consult bool, kw nativeClientKwargs) (string, error) {
+	applied := lookupNativeLevel(requested, t, consult)
+	if applied == reasoningLevelOff && kw.thinkingOn {
+		return "", nil // the client's explicit enable_thinking true stands
+	}
+	if applied != "" && kw.present && kw.value != nil && !kw.isObject {
+		if _, fromRequest := routing.NormalizeReasoningLevel(requested); fromRequest {
+			return "", errChatTemplateKwargsNotObject
+		}
+		return "", nil // a default is never written into a non-object
+	}
+	return applied, nil
+}
+
+// writeNativeAppliedLevel writes the applied level into obj (off as
+// enable_thinking=false, plus top-level "none" when offTopLevelNone) and
+// removes a thinking:disabled that would contradict it: llama.cpp's Anthropic
+// converter may, on some builds, turn it into enable_thinking=false beside our
+// reasoning_effort, which Qwen templates reject. Without a written value it
+// stays, because there it is the client's own off switch for a model that
+// knows only enable_thinking.
+func writeNativeAppliedLevel(obj map[string]any, kw nativeClientKwargs, applied string, offTopLevelNone bool) {
+	kwargs := kw.object
+	if kwargs == nil {
+		kwargs = map[string]any{}
+	}
+	if applied == reasoningLevelOff {
+		kwargs[enableThinkingKey] = false
+		if offTopLevelNone {
+			obj[reasoningEffortKey] = "none"
+		}
+	} else {
+		kwargs[reasoningEffortKey] = applied
+	}
+	obj[chatTemplateKwargsKey] = kwargs
+	if thinkingDisabledField(obj[thinkingKey]) {
+		delete(obj, thinkingKey)
+	}
+}
+
+// nativeEffortFields is what readNativeEffortFields found: whether any of the
+// four effort fields is present at all (with any value, so it is removed), and
+// the requested level ("" when nothing usable is requested).
+type nativeEffortFields struct {
+	found     bool
+	requested string
+}
+
+// readNativeEffortFields reads the client's effort fields out of a decoded
+// body and checks them against each other (see rewriteNativeReasoningEffort).
+// The order of the fields is the precedence of the returned spelling only:
+// fields that agree are equal after normalisation anyway.
+func readNativeEffortFields(body map[string]any) (nativeEffortFields, error) {
+	var res nativeEffortFields
+	var agreement effortAgreement
+	for i, src := range nativeEffortSources(body) {
+		value, present := src.container[src.key]
+		if !present {
+			continue
+		}
+		res.found = true
+		key, s, isString, usable, err := effortSourceKey(i, src, value)
+		if err != nil {
+			return nativeEffortFields{}, err
+		}
+		if !usable {
+			continue
+		}
+		if err := agreement.add(key, s, isString); err != nil {
+			return nativeEffortFields{}, err
+		}
+	}
+	res.requested = agreement.requested
+	if !agreement.hasValue && thinkingDisabledField(body[thinkingKey]) {
+		res.requested = "off"
+	}
+	return res, nil
+}
+
+// nativeEffortSource is one place an effort value may sit; strict means a
+// non-string value there is an error rather than merely no level.
+type nativeEffortSource struct {
+	container map[string]any
+	key       string
+	strict    bool
+}
+
+func nativeEffortSources(body map[string]any) []nativeEffortSource {
+	outputConfig, _ := body[outputConfigKey].(map[string]any)
+	reasoning, _ := body[responsesReasoningKey].(map[string]any)
+	kwargs, _ := body[chatTemplateKwargsKey].(map[string]any)
+	return []nativeEffortSource{
+		{outputConfig, outputConfigEffortKey, true},
+		{reasoning, outputConfigEffortKey, false},
+		{body, reasoningEffortKey, false},
+		{kwargs, reasoningEffortKey, false},
+	}
+}
+
+// effortSourceKey is the comparison key of one present effort value: usable is
+// false for a null or blank value (no level, no conflict). s is the trimmed
+// string when isString.
+func effortSourceKey(i int, src nativeEffortSource, value any) (key, s string, isString, usable bool, err error) {
+	if value == nil {
+		return "", "", false, false, nil
+	}
+	s, isString = value.(string)
+	if !isString && src.strict {
+		return "", "", false, false, errOutputConfigEffortNotString
 	}
 	s = strings.TrimSpace(s)
-	return s, s != "", nil
+	if isString && s == "" {
+		return "", "", false, false, nil
+	}
+	// A non-string value is no level, and it equals nothing: its key is
+	// the NUL-prefixed source index, which no normalised string and no
+	// other source's value can spell, so any second value conflicts
+	// with it -- even a second non-string under the same key name.
+	if isString {
+		return normalizedEffortKey(s), s, true, true, nil
+	}
+	return "\x00" + strconv.Itoa(i), s, false, true, nil
+}
+
+// effortAgreement tracks the normalised value every set effort field must
+// equal, and the spelling of the first one when it was a string.
+type effortAgreement struct {
+	agreed    string
+	requested string
+	hasValue  bool
+}
+
+func (a *effortAgreement) add(key, s string, isString bool) error {
+	if a.hasValue {
+		if key != a.agreed {
+			return errReasoningEffortConflict
+		}
+		return nil
+	}
+	a.hasValue, a.agreed = true, key
+	if isString {
+		a.requested = s
+	}
+	return nil
+}
+
+// normalizedEffortKey is the spelling two effort values are compared by: the
+// canonical level when the value is one (aliases applied), else the value
+// lowercased, so " Medium " equals "medium" and "none" equals "off".
+func normalizedEffortKey(s string) string {
+	if level, ok := routing.NormalizeReasoningLevel(s); ok {
+		return level
+	}
+	return strings.ToLower(s)
+}
+
+// thinkingDisabledField reports whether a decoded Anthropic `thinking` value is
+// an object whose type is "disabled". Any other value is no request, never an
+// error -- the translate path's thinkingDisabled reads it the same way.
+func thinkingDisabledField(value any) bool {
+	thinking, _ := value.(map[string]any)
+	typ, _ := thinking["type"].(string)
+	return strings.TrimSpace(typ) == "disabled"
+}
+
+// removeNativeEffortFields deletes the four effort fields from a decoded body:
+// the effort key out of output_config, reasoning and chat_template_kwargs
+// (each object dropped when that leaves it empty) and the top-level
+// reasoning_effort. It reports whether it removed anything.
+func removeNativeEffortFields(body map[string]any) bool {
+	removed := false
+	for _, nested := range []struct{ container, key string }{
+		{outputConfigKey, outputConfigEffortKey},
+		{responsesReasoningKey, outputConfigEffortKey},
+		{chatTemplateKwargsKey, reasoningEffortKey},
+	} {
+		obj, isObject := body[nested.container].(map[string]any)
+		if !isObject {
+			continue
+		}
+		if _, present := obj[nested.key]; !present {
+			continue
+		}
+		delete(obj, nested.key)
+		if len(obj) == 0 {
+			delete(body, nested.container)
+		}
+		removed = true
+	}
+	if _, present := body[reasoningEffortKey]; present {
+		delete(body, reasoningEffortKey)
+		removed = true
+	}
+	return removed
 }
 
 // rejectInvalidOutputConfig answers an effort-edit failure: HTTP 400 with

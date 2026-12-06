@@ -883,6 +883,13 @@ func TestOpenAISamplingForwardsReasoningEffort(t *testing.T) {
 	if _, ok := body2["reasoning_effort"]; ok {
 		t.Fatalf("reasoning_effort must be omitted when unset: %v", body2)
 	}
+	// "off" is never a reasoning_effort value: it exists only as
+	// chat_template_kwargs.enable_thinking.
+	body3 := map[string]any{}
+	openAISamplingFields(body3, inference.Request{ReasoningEffort: "off", ReasoningEffortViaTemplateKwargs: true})
+	if _, ok := body3["reasoning_effort"]; ok {
+		t.Fatalf("reasoning_effort must be omitted for off: %v", body3)
+	}
 }
 
 // liveProgressUpstream is a test upstream for the live-progress retry: it records

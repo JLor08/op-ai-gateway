@@ -1576,74 +1576,29 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
   });
 
-  describe(`TokenList Claude Code effort compatibility toggle (#230) [${locale}]`, () => {
-    function updateBody(fakeApi: { updateToken: unknown }) {
+  describe(`TokenList has no Claude Code effort toggle [${locale}]`, () => {
+    it('token form has no effort toggle on create or edit and sends no effort field', async () => {
+      const { fakeApi, created } = renderTokenList({
+        tokens: [makeToken({ id: 'tok_edit', claude_effort_compatibility: true })],
+      });
+      openCreate();
+      expect(screen.queryByRole('checkbox', { name: /effort/i })).not.toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText(t.tokenNameLabel), { target: { value: 'neu' } });
+      fireEvent.click(screen.getByRole('button', { name: t.tokenCreate }));
+      await waitFor(() => expect(fakeApi.createToken).toHaveBeenCalled());
+      expect(created[0]).not.toHaveProperty('claude_effort_compatibility');
+    });
+
+    it('edit dialog has no effort toggle and its update body omits the field', async () => {
+      const { fakeApi } = renderTokenList({
+        tokens: [makeToken({ id: 'tok_edit', claude_effort_compatibility: true })],
+      });
+      openEdit();
+      expect(screen.queryByRole('checkbox', { name: /effort/i })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
+      await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
       const [, body] = (fakeApi.updateToken as { mock: { calls: unknown[][] } }).mock.calls[0];
-      return body;
-    }
-
-    it('defaults to off and sends claude_effort_compatibility: false on create', async () => {
-      const { fakeApi, created } = renderTokenList({});
-      openCreate();
-      expect(screen.getByRole('checkbox', { name: t.tokenClaudeEffort })).not.toBeChecked();
-      expect(screen.getByText(t.tokenClaudeEffortHint)).toBeInTheDocument();
-      fireEvent.change(screen.getByLabelText(t.tokenNameLabel), { target: { value: 'neu' } });
-      fireEvent.click(screen.getByRole('button', { name: t.tokenCreate }));
-
-      await waitFor(() => expect(fakeApi.createToken).toHaveBeenCalled());
-      expect(created[0]).toMatchObject({ claude_effort_compatibility: false });
-    });
-
-    it('sends claude_effort_compatibility: true on create once the checkbox is toggled', async () => {
-      const { fakeApi, created } = renderTokenList({});
-      openCreate();
-      fireEvent.change(screen.getByLabelText(t.tokenNameLabel), { target: { value: 'neu' } });
-      fireEvent.click(screen.getByRole('checkbox', { name: t.tokenClaudeEffort }));
-      expect(screen.getByRole('checkbox', { name: t.tokenClaudeEffort })).toBeChecked();
-      fireEvent.click(screen.getByRole('button', { name: t.tokenCreate }));
-
-      await waitFor(() => expect(fakeApi.createToken).toHaveBeenCalled());
-      expect(created[0]).toMatchObject({ claude_effort_compatibility: true });
-    });
-
-    it("seeds the checkbox from the token's current value on edit and resends it on save", async () => {
-      const { fakeApi } = renderTokenList({
-        tokens: [makeToken({ id: 'tok_edit', claude_effort_compatibility: true })],
-      });
-
-      openEdit();
-      expect(screen.getByRole('checkbox', { name: t.tokenClaudeEffort })).toBeChecked();
-
-      fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
-
-      await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
-      expect(updateBody(fakeApi)).toMatchObject({ claude_effort_compatibility: true });
-    });
-
-    it('sends the toggled value in the update body when the checkbox is changed on edit', async () => {
-      const { fakeApi } = renderTokenList({
-        tokens: [makeToken({ id: 'tok_edit', claude_effort_compatibility: true })],
-      });
-
-      openEdit();
-      fireEvent.click(screen.getByRole('checkbox', { name: t.tokenClaudeEffort }));
-      expect(screen.getByRole('checkbox', { name: t.tokenClaudeEffort })).not.toBeChecked();
-      fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
-
-      await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
-      expect(updateBody(fakeApi)).toMatchObject({ claude_effort_compatibility: false });
-    });
-
-    it('treats a token without the field as off on edit and enables it on save when toggled', async () => {
-      const { fakeApi } = renderTokenList({ tokens: [makeToken({ id: 'tok_edit' })] });
-
-      openEdit();
-      expect(screen.getByRole('checkbox', { name: t.tokenClaudeEffort })).not.toBeChecked();
-      fireEvent.click(screen.getByRole('checkbox', { name: t.tokenClaudeEffort }));
-      fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
-
-      await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
-      expect(updateBody(fakeApi)).toMatchObject({ claude_effort_compatibility: true });
+      expect(body).not.toHaveProperty('claude_effort_compatibility');
     });
   });
 

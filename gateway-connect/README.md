@@ -215,7 +215,8 @@ Die Profilbibliothek liegt unter macOS in
 | `gateway-switch-state.json` neben der `settings.json` | gespeicherte Werte beider Betriebsarten |
 
 Danach Claude Code neu starten und `/model` öffnen. Eigene Modelle erhalten
-Beschreibungen (Kontextgröße, Vision, Tools); für Original-Anthropic-Modelle
+Beschreibungen (Kontextgröße, Vision, Tools, „Reasoning“ bei Modellen mit
+Reasoning-Stufen); für Original-Anthropic-Modelle
 liegen die Texte aus Claude Code 2.1.292 bei. Die Einstellungen können durch
 im Terminal gesetzte Variablen (z. B. `ANTHROPIC_MODEL`), Projekt-Einstellungen
 oder organisatorische Richtlinien übersteuert werden; das Programm warnt
@@ -235,6 +236,39 @@ Modellnamen aus dem aktiven Claude-Desktop-Profil.
 
 App und CLI lesen dieselbe Konfiguration. Die Änderung wird vor dem
 Aktivieren mit Codex selbst in einem temporären Verzeichnis geprüft.
+
+**Reasoning-Stufen.** Welche Reasoning-Stufen Codex für ein Modell anbietet,
+bestimmt das Gateway: Meldet `/v1/models` für ein Modell ein
+`reasoning`-Objekt, übernimmt der Katalog dessen Stufen (aufsteigend
+geordnet) und dessen Standardstufe; die Stufe „aus“ (`off`) heißt in Codex
+`none`. Die Beschreibungen sind allgemein gehalten:
+
+| Stufe in Codex | Beschreibung |
+|---|---|
+| `none` | Kein Reasoning; direkte Antwort |
+| `minimal` | Minimaler Reasoning-Aufwand |
+| `low` | Weniger Reasoning-Aufwand |
+| `medium` | Mittlerer Reasoning-Aufwand |
+| `high` | Hoher Reasoning-Aufwand |
+| `xhigh` | Sehr hoher Reasoning-Aufwand |
+| `max` | Maximaler Reasoning-Aufwand |
+
+Unbekannte Stufennamen werden übergangen. Die Standardstufe ist die Stufe,
+die das Gateway sendet, wenn ein Client keine angibt; sie ist optional.
+Nennt das Gateway keine (oder eine, die es nicht anbietet), schreibt der
+Katalog `default_reasoning_level: null` und behält die Stufen: Codex sendet
+dann keine Stufe, solange keine gewählt ist, und das Modell nutzt seinen
+eigenen Standard. Ohne `reasoning`-Objekt behält ein Modell die Stufen aus
+dem eingebauten bzw. dem bisherigen Katalog. Die Stufen und die
+Standardstufe pflegt die Administration im Gateway am Modell-Mapping; nach
+einer Änderung `gateway-connect codex update` ausführen.
+
+**Hinweis zum Update.** Frühere Versionen setzten für Qwen 3.8 per
+Namensregel die Standardstufe `xhigh`, später leitete gateway-connect eine
+fehlende Standardstufe aus den Stufen ab. Beides entfällt: Ohne Standardstufe
+im Gateway hat ein Modell nach `gateway-connect codex update` keine. Wer für
+Qwen 3.8 weiter `xhigh` als Standard möchte, setzt am Mapping im Gateway
+„Stufen festlegen“ mit der Standard-Stufe „Sehr hoch“.
 
 ## Sicherungen und Wiederherstellung
 

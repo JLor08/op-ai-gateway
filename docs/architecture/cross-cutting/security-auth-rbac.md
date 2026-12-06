@@ -149,7 +149,7 @@ principal, or the internal loopback all eventually resolve into. Key fields:
 | `ModelOverride` / `ModelOverrideRules` | catch-all / per-requested-name rewrite applied before routing; a rule is `{to, offer, hide_target}`, the two switches shaping only this token's model *listing* |
 | `UnknownModelRedirect` / `UnknownModelRedirectBlocked` / `UnknownModelFallback` / `LastUsedModel` | the opt-in unknown-model redirect and the marker it aims at — see [Routing & Model Selection §2.1](routing-and-model-selection.md) |
 | `ClaudeModelAliases` | the opt-in (default off) that additionally offers the token's eligible local models and groups under generated `anthropic-local-<hash>` ids, in discovery and in resolution — see [below](#claude-model-aliases-are-discovery-and-resolution-not-authorization) |
-| `ClaudeEffortCompatibility` | the opt-in (default off) that delivers Claude Code's `output_config.effort` to a llama.cpp or vLLM target as `chat_template_kwargs.reasoning_effort` — and, unlike `ClaudeModelAliases`, is **management-only** to set — see [below](#claude-code-effort-compatibility-is-a-management-only-setting) |
+| `ClaudeEffortCompatibility` | the **retired** opt-in (default off): no code on the request path reads it any more, because per-model reasoning levels replaced it ([API Compatibility & Inference §9.2](compatibility-and-inference.md#92-per-model-reasoning-levels)); the field is still accepted, stored and returned, and still **management-only** to set — see [below](#claude-code-effort-compatibility-is-a-management-only-setting) |
 | `AllowedModels` | non-empty only on a service token; a per-model allowlist (empty = every model) |
 | `LogCommunication`, `Secret` | this principal's opt-in/secret-visibility flags for [payload capture](#14-capture-redaction-of-sensitive-headers) |
 | `ProjectID` | usage-attribution project, user tokens only |
@@ -223,17 +223,21 @@ reach**:
 
 #### Claude Code effort compatibility is a management-only setting
 
-The per-token `claude_effort_compatibility` setting (a plain boolean, default
-off, on user tokens and service tokens, at creation and on update) makes Claude Code's
-`output_config.effort` reach a llama.cpp or vLLM target as
-`chat_template_kwargs.reasoning_effort` ([API Compatibility & Inference
-§9.2](compatibility-and-inference.md#92-claude-code-reasoning-effort-compatibility)).
-It is documented beside `claude_model_aliases` because it is its sibling, and it
-differs from it in exactly one respect: **who may set it**. The alias flag is an
-ordinary token setting that any holder of `gateway:use` may change on their own
-tokens. The effort flag changes what the gateway sends to the upstream, and an
-operator, not an inference credential, decides that, so it is a **management**
-operation:
+**The setting is retired.** The per-token `claude_effort_compatibility` setting
+(a plain boolean, default off, on user tokens and service tokens, at creation and
+on update) once made Claude Code's `output_config.effort` reach a llama.cpp or
+vLLM target. Per-model reasoning levels replaced it ([API Compatibility &
+Inference §9.2](compatibility-and-inference.md#92-per-model-reasoning-levels),
+[ADR-129](../09-architecture-decisions.md#adr-129--reasoning-levels-are-a-per-mapping-setting-the-gateway-maps-every-requested-effort-onto)):
+the effort is always read and mapped, nothing on the request path reads the
+column, and the portal no longer shows a toggle. The field is still accepted,
+stored and returned, as a deprecated no-op, so existing clients do not break, and
+its **authorization rule is unchanged**: it differs from `claude_model_aliases` in
+exactly one respect, **who may set it**. The alias flag is an ordinary token
+setting that any holder of `gateway:use` may change on their own tokens. The
+effort flag was a switch that changed what the gateway sends to the upstream, and
+an operator, not an inference credential, decided that, so it stayed a
+**management** operation:
 
 - **Who may set it.** An authenticated **portal session** (cookie and CSRF, which
   `authenticateWebSession` already enforced before the handler body runs) or a

@@ -58,7 +58,9 @@ func (s *Server) relaySystemOneEmulation(w http.ResponseWriter, r *http.Request,
 //   - The call is the provider client's buffered Complete, with the
 //     upstream auth context and the capture sink a chat call gets
 //     (completeCaptureContext) and the target's timeout (the client applies
-//     it). Only a subscription target keeps the emulator's reasoning effort.
+//     it). Only a subscription target keeps the emulator's reasoning effort
+//     as is; a target with per-mapping reasoning levels gets it mapped onto
+//     them (applyReasoningPolicy), every other target none.
 //   - A provider error is answered with the chat path's status
 //     (completionHTTPStatus) and code (completionErrorCode); the generic
 //     provider.unavailable becomes the endpoint's upstream_error. The row keeps
@@ -81,9 +83,11 @@ func (s *Server) relayDecisionEmulation(w http.ResponseWriter, r *http.Request, 
 	}
 	emuReq.APIFlavor = c.req.APIFlavor
 	// The emulator's low reasoning effort is meant for the OpenAI subscription's
-	// Responses call only; a self-hosted chat template or server may reject or
-	// misread reasoning_effort, so every other target gets none.
-	if !target.Subscription {
+	// Responses call, and for a target with per-mapping reasoning levels
+	// (llama.cpp, vLLM, llama-swap), where upstreamRequest maps it onto the
+	// mapping's levels like a client's effort (or drops it without levels).
+	// Any other server may reject or misread reasoning_effort, so it gets none.
+	if !target.Subscription && !targetUsesChatTemplateKwargs(target) {
 		emuReq.ReasoningEffort = ""
 	}
 

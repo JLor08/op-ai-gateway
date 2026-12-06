@@ -290,3 +290,119 @@ func TestPrepareChatRunServerOverrideBlankStaysBlank(t *testing.T) {
 		t.Fatalf("effective = %+v, want both blank/false", effective)
 	}
 }
+
+// reasoningChatEnv seeds a chat plus a "qwen" llama.cpp mapping offering
+// off/low/high and a "plain" mapping without levels.
+func reasoningChatEnv(t *testing.T) (*chatServerOverrideEnv, auth.Token, string) {
+	t.Helper()
+	e := newChatServerOverrideEnv(t, nil)
+	e.createUser("usr_owner", "user")
+	offerReasoningMapping(t, e.routeStore, "q", "qwen", routing.ProviderLlamaCPP, &routing.ReasoningSetting{Levels: levels("off", "low", "high"), Default: "low"})
+	offerReasoningMapping(t, e.routeStore, "p", "plain", routing.ProviderLlamaCPP, &routing.ReasoningSetting{})
+	owner := chatToken("usr_owner")
+	created, err := e.svc.CreateChat(e.ctx, owner, CreateChatRequest{Content: json.RawMessage(`{"settings":{},"messages":[]}`)})
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	return e, owner, created.ID
+}
+
+func TestPrepareChatRunClearsUnofferedReasoningEffort(t *testing.T) {
+	for _, tc := range []struct{ name, model, effort string }{
+		{"model without levels", "plain", "high"},
+		{"level not offered", "qwen", "xhigh"},
+		{"unknown model", "ghost", "low"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, owner, chatID := reasoningChatEnv(t)
+			_, effective, err := e.svc.PrepareChatRun(e.ctx, owner, chatID, PrepareRunRequest{
+				UserMessage: json.RawMessage(`"hi"`),
+				Settings:    ChatRunSettings{Model: tc.model, ReasoningEffort: tc.effort},
+			})
+			if err != nil {
+				t.Fatalf("PrepareChatRun must not fail: %v", err)
+			}
+			if effective.ReasoningEffort != "" {
+				t.Fatalf("effective.ReasoningEffort = %q, want cleared", effective.ReasoningEffort)
+			}
+			got, err := e.svc.GetChat(e.ctx, owner, chatID)
+			if err != nil {
+				t.Fatalf("GetChat: %v", err)
+			}
+			if p := runSettingsFromContent(t, got.Content); p.ReasoningEffort != "" {
+				t.Fatalf("persisted ReasoningEffort = %q, want cleared", p.ReasoningEffort)
+			}
+		})
+	}
+}
+
+func TestPrepareChatRunKeepsOfferedReasoningEffort(t *testing.T) {
+	e, owner, chatID := reasoningChatEnv(t)
+	_, effective, err := e.svc.PrepareChatRun(e.ctx, owner, chatID, PrepareRunRequest{
+		UserMessage: json.RawMessage(`"hi"`),
+		Settings:    ChatRunSettings{Model: "qwen", ReasoningEffort: "high"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareChatRun: %v", err)
+	}
+	if effective.ReasoningEffort != "high" {
+		t.Fatalf("effective.ReasoningEffort = %q, want high", effective.ReasoningEffort)
+	}
+	got, err := e.svc.GetChat(e.ctx, owner, chatID)
+	if err != nil {
+		t.Fatalf("GetChat: %v", err)
+	}
+	if p := runSettingsFromContent(t, got.Content); p.ReasoningEffort != "high" {
+		t.Fatalf("persisted ReasoningEffort = %q, want high", p.ReasoningEffort)
+	}
+}
+
+// A run-as token is judged against ITS listing and the model its overrides send
+// the run to (the same view the portal picker uses), not the chat's own model
+// name against the owner's listing.
+func TestPrepareChatRunHealsReasoningEffortAgainstRunAsToken(t *testing.T) {
+	for _, tc := range []struct {
+		name, chatModel, catchAll, effort, want string
+	}{
+		{"override target offers the level", "ghost", "qwen", "high", "high"},
+		{"override target lacks levels", "qwen", "plain", "high", ""},
+		{"override target lacks the level", "plain", "qwen", "xhigh", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, owner, chatID := reasoningChatEnv(t)
+			resp, err := e.svc.CreateToken(e.ctx, owner, CreateTokenRequest{Name: "tok", Scopes: []string{"gateway:use"}, ModelOverride: tc.catchAll})
+			if err != nil {
+				t.Fatalf("CreateToken: %v", err)
+			}
+			_, effective, err := e.svc.PrepareChatRun(e.ctx, owner, chatID, PrepareRunRequest{
+				UserMessage: json.RawMessage(`"hi"`),
+				Settings:    ChatRunSettings{Model: tc.chatModel, RunAsTokenID: resp.Token.ID, ReasoningEffort: tc.effort},
+			})
+			if err != nil {
+				t.Fatalf("PrepareChatRun: %v", err)
+			}
+			if effective.ReasoningEffort != tc.want {
+				t.Fatalf("effective.ReasoningEffort = %q, want %q", effective.ReasoningEffort, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrepareChatRunClearsReasoningEffortForForeignRunAsToken(t *testing.T) {
+	e, owner, chatID := reasoningChatEnv(t)
+	e.createUser("usr_other", "user")
+	resp, err := e.svc.CreateToken(e.ctx, chatToken("usr_other"), CreateTokenRequest{Name: "tok", Scopes: []string{"gateway:use"}})
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	_, effective, err := e.svc.PrepareChatRun(e.ctx, owner, chatID, PrepareRunRequest{
+		UserMessage: json.RawMessage(`"hi"`),
+		Settings:    ChatRunSettings{Model: "qwen", RunAsTokenID: resp.Token.ID, ReasoningEffort: "high"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareChatRun: %v", err)
+	}
+	if effective.ReasoningEffort != "" {
+		t.Fatalf("effective.ReasoningEffort = %q, want cleared", effective.ReasoningEffort)
+	}
+}

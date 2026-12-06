@@ -204,7 +204,7 @@ Rules that keep this safe over time:
 
 - **Forward-only, append-only.** New entries are appended with the next
   version number; an already-shipped migration is never edited or reordered.
-- **Only-pending.** A fresh install runs all 124 migrations in order, same as
+- **Only-pending.** A fresh install runs all 125 migrations in order, same as
   an upgrade from any earlier version — there is no separate "fresh schema"
   path that could drift from the migration history. `baselineUp` (version 1)
   is a frozen v1 snapshot; every table introduced later (`user_groups`,
@@ -252,6 +252,9 @@ Rules that keep this safe over time:
   the alias flag, this one is **management-only** to set
   ([Security, Authentication & Authorization
   §4](security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting)).
+  The column is **retired with no effect** since per-model reasoning levels
+  (migration 125, `model_mapping_reasoning`, [ADR-129](../09-architecture-decisions.md#adr-129--reasoning-levels-are-a-per-mapping-setting-the-gateway-maps-every-requested-effort-onto)):
+  it is kept, never dropped, and nothing reads it.
   `TestMigration89AddsTokenClaudeEffortCompatibility` pins it against a genuine
   v88 database the way the migration-88 test does, and the migration-40 rebuild
   test re-applies this column too. Migration 108

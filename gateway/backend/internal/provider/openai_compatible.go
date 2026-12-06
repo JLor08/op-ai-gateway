@@ -474,7 +474,11 @@ func openAIResponseFormat(body map[string]any, req inference.Request) {
 }
 
 // openAISamplingFields adds temperature/max_tokens/stop/reasoning_effort to the
-// request body when set.
+// request body when set. The level "off" is never sent as a reasoning_effort
+// level: it is chat_template_kwargs.enable_thinking = false (see
+// openAIChatTemplateReasoningEffort), plus the top-level reasoning_effort
+// "none" when the gateway marked the target as llama.cpp
+// (req.ReasoningOffTopLevelNone).
 func openAISamplingFields(body map[string]any, req inference.Request) {
 	if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
@@ -485,20 +489,33 @@ func openAISamplingFields(body map[string]any, req inference.Request) {
 	if len(req.Stop) > 0 {
 		body["stop"] = req.Stop
 	}
-	if req.ReasoningEffort != "" {
+	switch {
+	case req.ReasoningEffort == reasoningLevelOff:
+		if req.ReasoningEffortViaTemplateKwargs && req.ReasoningOffTopLevelNone {
+			body["reasoning_effort"] = "none"
+		}
+	case req.ReasoningEffort != "":
 		body["reasoning_effort"] = req.ReasoningEffort
 	}
 }
 
-// openAIChatTemplateReasoningEffort adds chat_template_kwargs.reasoning_effort so
-// a chat-template-driven backend (Qwen on llama.cpp / vLLM) actually applies the
-// effort; the top-level reasoning_effort from openAISamplingFields is kept too.
-// Gated by the gateway directive, so only the opted-in Anthropic-translate path
-// sets it and a direct OpenAI chat request stays top-level only. The body is
-// built by the gateway (no client passthrough of chat_template_kwargs on this
-// path), so the merge only has to tolerate an absent kwargs object. A pure
-// function of its arguments, like the surrounding helpers, so the stream retry
-// rebuilds cleanly.
+// reasoningLevelOff is the canonical "thinking off" level the gateway
+// reasoning policy may hand the provider.
+const reasoningLevelOff = "off"
+
+// openAIChatTemplateReasoningEffort delivers the mapped reasoning level
+// through chat_template_kwargs, which is what a chat-template-driven backend
+// (llama.cpp, vLLM, llama-swap) applies: a level as
+// chat_template_kwargs.reasoning_effort (the top-level reasoning_effort from
+// openAISamplingFields is kept too), "off" as
+// chat_template_kwargs.enable_thinking = false and no level -- llama.cpp
+// rejects enable_thinking false beside a level (the top-level "none" for a
+// llama.cpp target is no level: llama.cpp reads it as off). Gated by the gateway
+// directive, which the reasoning policy sets only for such a target. The body
+// is built by the gateway (no client passthrough of chat_template_kwargs on
+// this path), so the merge only has to tolerate an absent kwargs object. A
+// pure function of its arguments, like the surrounding helpers, so the stream
+// retry rebuilds cleanly.
 func openAIChatTemplateReasoningEffort(body map[string]any, req inference.Request) {
 	if !req.ReasoningEffortViaTemplateKwargs || req.ReasoningEffort == "" {
 		return
@@ -507,7 +524,12 @@ func openAIChatTemplateReasoningEffort(body map[string]any, req inference.Reques
 	if !ok || kwargs == nil {
 		kwargs = map[string]any{}
 	}
-	kwargs["reasoning_effort"] = req.ReasoningEffort
+	if req.ReasoningEffort == reasoningLevelOff {
+		delete(kwargs, "reasoning_effort")
+		kwargs["enable_thinking"] = false
+	} else {
+		kwargs["reasoning_effort"] = req.ReasoningEffort
+	}
 	body["chat_template_kwargs"] = kwargs
 }
 

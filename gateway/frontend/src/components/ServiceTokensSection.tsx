@@ -105,9 +105,7 @@ function comparableVendorAccounts(accounts: readonly VendorAccessAccountDTO[]): 
  *
  * Edit (#421) reuses the create dialog prefilled from the row and sends the
  * form's full settings, with two deliberate omissions that keep an untouched
- * setting out of the body (absent = keep): claude_effort_compatibility unless it
- * changed (the backend 403s any value from a principal that may not manage token
- * settings), and vendor_access unless the flag is on, the account list loaded and
+ * setting out of the body (absent = keep): vendor_access unless the flag is on, the account list loaded and
  * the selection changed (a stored account the dialog does not offer is kept).
  */
 export function ServiceTokensSection({
@@ -176,8 +174,6 @@ export function ServiceTokensSection({
   const [tokenUnknownFallback, setTokenUnknownFallback] = useState('');
   // Opt-in Claude-compatible model aliases — see TokenList.
   const [tokenClaudeAliases, setTokenClaudeAliases] = useState(false);
-  // Opt-in Claude Code effort compatibility — see TokenList.
-  const [tokenClaudeEffort, setTokenClaudeEffort] = useState(false);
   const [tokenDecisionsNormalize, setTokenDecisionsNormalize] = useState(false);
   const [tokenDecisionsEmulation, setTokenDecisionsEmulation] = useState(false);
   // Usage-limit opt-ins (#420) — see TokenList.
@@ -232,7 +228,6 @@ export function ServiceTokensSection({
     setTokenUnknownRedirectBlocked(false);
     setTokenUnknownFallback('');
     setTokenClaudeAliases(false);
-    setTokenClaudeEffort(false);
     setTokenDecisionsNormalize(false);
     setTokenDecisionsEmulation(false);
     setTokenSendUsageLimits(false);
@@ -262,7 +257,6 @@ export function ServiceTokensSection({
     setTokenUnknownRedirectBlocked(row.unknown_model_redirect_blocked ?? false);
     setTokenUnknownFallback(row.unknown_model_fallback ?? '');
     setTokenClaudeAliases(row.claude_model_aliases ?? false);
-    setTokenClaudeEffort(row.claude_effort_compatibility ?? false);
     setTokenDecisionsNormalize(row.decisions_confidence_normalize ?? false);
     setTokenDecisionsEmulation(row.decisions_emulation ?? false);
     setTokenSendUsageLimits(row.send_usage_limits ?? false);
@@ -321,9 +315,6 @@ export function ServiceTokensSection({
       log_communication: tokenLogCommunication,
       secret: tokenSecretFlag,
     };
-    if (tokenClaudeEffort !== (row.claude_effort_compatibility ?? false)) {
-      body.claude_effort_compatibility = tokenClaudeEffort;
-    }
     const vendorAccess = buildVendorAccessUpdate(row);
     if (vendorAccess) body.vendor_access = vendorAccess;
     const updated = await api.updateServiceToken(service.id, row.id, body);
@@ -361,7 +352,6 @@ export function ServiceTokensSection({
         unknown_model_redirect_blocked: tokenUnknownRedirectBlocked,
         unknown_model_fallback: tokenUnknownFallback,
         claude_model_aliases: tokenClaudeAliases,
-        claude_effort_compatibility: tokenClaudeEffort,
         decisions_confidence_normalize: tokenDecisionsNormalize,
         decisions_emulation: tokenDecisionsEmulation,
         send_usage_limits: tokenSendUsageLimits,
@@ -646,20 +636,6 @@ export function ServiceTokensSection({
               />
               <Typography variant="caption" color="text.secondary">
                 {t.tokenClaudeAliasesHint}
-              </Typography>
-            </Box>
-            <Box sx={{ display: 'grid', gap: 1 }}>
-              <FormControlLabel
-                control={
-                  <Checkbox
-                    checked={tokenClaudeEffort}
-                    onChange={(e) => setTokenClaudeEffort(e.target.checked)}
-                  />
-                }
-                label={t.tokenClaudeEffort}
-              />
-              <Typography variant="caption" color="text.secondary">
-                {t.tokenClaudeEffortHint}
               </Typography>
             </Box>
             <Box sx={{ display: 'grid', gap: 1 }}>

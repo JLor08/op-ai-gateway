@@ -2876,6 +2876,26 @@ type MappingStore interface {
 	// row is how "not determined" is expressed -- the state the pre-78 bool
 	// columns could not represent.
 	DeleteMappingCapability(ctx context.Context, mappingID, capability string) error
+	// MappingReasoning returns the reasoning levels a mapping offers
+	// (migration 125). ok is false when the mapping has no row (automatic: not
+	// probed yet, or the operator reset it); a row with empty Levels is the
+	// operator's explicit "no reasoning".
+	MappingReasoning(ctx context.Context, mappingID string) (ReasoningSetting, bool, error)
+	// MappingReasoningForMappings is the bulk reader, keyed by mapping id; a
+	// mapping without a row contributes no key. Chunked like
+	// MappingCapabilitiesForMappings.
+	MappingReasoningForMappings(ctx context.Context, mappingIDs []string) (map[string]ReasoningSetting, error)
+	// UpsertMappingReasoning validates rs (ValidateReasoningSetting) and its
+	// source (ValidateReasoningSource: manual or llama_cpp_props) and writes it, replacing the mapping's row only when
+	// CapabilitySourceRank(rs.Source) >= the stored source's rank, so a probe
+	// never overwrites a manual row. The guard sits inside the write (a
+	// backstop for the interleaving a caller's read-then-write cannot see),
+	// and a refused write is a silent no-op. An unknown mappingID fails (FK on
+	// SQL, ErrNotFound on memory), like UpsertMappingCapabilities.
+	UpsertMappingReasoning(ctx context.Context, mappingID string, rs ReasoningSetting) error
+	// DeleteMappingReasoning removes the row ("automatisch"); deleting an
+	// absent row is a benign no-op.
+	DeleteMappingReasoning(ctx context.Context, mappingID string) error
 	// UpsertModelMappingCache writes one cache row (migration 94, #251),
 	// replacing any row for the same (mapping, cache type, scope key) in place.
 	// The row is validated (ValidateModelMappingCacheRow) before anything is

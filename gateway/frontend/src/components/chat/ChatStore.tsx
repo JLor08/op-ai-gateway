@@ -78,6 +78,7 @@ import {
   parseTranscriptionPassthrough,
   pruneAudioBeyond,
   readLegacyDoc,
+  reasoningSetting,
   resolveTokenOverride,
   speechPassthroughInvalid,
   summaryOf,
@@ -304,6 +305,12 @@ export type ChatStore = {
   serverOverrideForceUnreachable: boolean;
   setServerOverride: Dispatch<SetStateAction<string>>;
   setServerOverrideForceUnreachable: Dispatch<SetStateAction<boolean>>;
+  // The reasoning level the chat asks for ("" = the selected model's own
+  // default). Reset to "" when the selected model does not offer it.
+  reasoningEffort: string;
+  // The levels the effective model offers (undefined: none, or not in the list yet).
+  effectiveReasoning: { levels: string[]; default?: string } | undefined;
+  setReasoningEffort: Dispatch<SetStateAction<string>>;
   // True when the selected run-as token carries its OWN server override: the
   // chat's own server-override controls must be locked (disabled) and display
   // the TOKEN's server/force values instead (see effectiveServerOverride/
@@ -778,6 +785,7 @@ export function ChatStoreProvider({
   const [composerFocusRequest, setComposerFocusRequest] = useState(0);
   const [selectedTokenId, setSelectedTokenId] = useState<string>(DEFAULTS.run_as_token_id);
   const [serverOverride, setServerOverride] = useState<string>(DEFAULTS.server_override);
+  const [reasoningEffort, setReasoningEffort] = useState<string>('');
   const [serverOverrideForceUnreachable, setServerOverrideForceUnreachable] = useState<boolean>(
     DEFAULTS.server_override_force_unreachable,
   );
@@ -1011,6 +1019,17 @@ export function ChatStoreProvider({
   // composer here (the kind precedence is image → speech → transcription).
   const effectiveOption = chatModels.find((option) => option.id === effectiveModel);
   const modelSpeechCapable = speechOffered(effectiveOption);
+  // The reasoning levels of the model the next run actually uses (a run-as token's
+  // override wins over the picked model), from the same listing the picker shows.
+  const effectiveReasoning = effectiveOption?.reasoning;
+  // A chosen level the effective model does not offer (the model was switched, or its
+  // levels changed) is reset to the model's default. Waits for the model to appear in
+  // the list, so a still-loading picker never wipes a saved level. The backend
+  // self-heals the same case on every run (PrepareChatRun).
+  useEffect(() => {
+    if (reasoningEffort === '' || effectiveOption === undefined) return;
+    if (!effectiveReasoning?.levels.includes(reasoningEffort)) setReasoningEffort('');
+  }, [effectiveOption, effectiveReasoning, reasoningEffort]);
   // Whether the effective model is a voice-CLONE model driven by its configured PRESET voices
   // (#301; presetCloneOffered). The voices effect below starts such a model on the first preset
   // voice it lists.
@@ -1142,6 +1161,7 @@ export function ChatStoreProvider({
   const voiceSettingsRef = useRef(voiceSettings);
   const selectedTokenIdRef = useRef(selectedTokenId);
   const serverOverrideRef = useRef(serverOverride);
+  const reasoningEffortRef = useRef(reasoningEffort);
   const serverOverrideForceUnreachableRef = useRef(serverOverrideForceUnreachable);
 
   const chatsRef = useRef(chats);
@@ -1383,6 +1403,7 @@ export function ChatStoreProvider({
       selectedTokenIdRef,
       serverOverrideRef,
       serverOverrideForceUnreachableRef,
+      reasoningEffortRef,
       chatKindRef,
       activeTitleRef,
       apiRef,
@@ -1403,6 +1424,7 @@ export function ChatStoreProvider({
       selectedTokenId,
       serverOverride,
       serverOverrideForceUnreachable,
+      reasoningEffort,
       kind: chatKind,
     },
     isTranscriptHeld,
@@ -1448,6 +1470,7 @@ export function ChatStoreProvider({
     selectedTokenIdRef.current = selectedTokenId;
     serverOverrideRef.current = serverOverride;
     serverOverrideForceUnreachableRef.current = serverOverrideForceUnreachable;
+    reasoningEffortRef.current = reasoningEffort;
     chatsRef.current = chats;
     activeChatIdRef.current = activeChatId;
   });
@@ -1476,6 +1499,7 @@ export function ChatStoreProvider({
       setSelectedTokenId(doc.settings.run_as_token_id);
       setServerOverride(doc.settings.server_override);
       setServerOverrideForceUnreachable(doc.settings.server_override_force_unreachable);
+      setReasoningEffort(doc.settings.reasoning_effort ?? '');
       // The thread's pinned kind, like every other setting: seeded from the
       // loaded document. A setting activateChat does NOT seed reverts to its
       // default here and is then written over the stored value by the next
@@ -1570,6 +1594,8 @@ export function ChatStoreProvider({
       run_as_token_id: selectedTokenIdRef.current,
       server_override: serverOverrideRef.current,
       server_override_force_unreachable: serverOverrideForceUnreachableRef.current,
+      // Sent only for a chosen level; the backend re-checks it against the model's levels.
+      ...reasoningSetting(reasoningEffortRef.current),
       // On the thread's FIRST send this establishes the pin; on every later
       // send the backend ignores it and forces the stored one, so sending the
       // thread's own kind is both correct and a no-op there.
@@ -3188,6 +3214,9 @@ export function ChatStoreProvider({
     serverOverrideForceUnreachable,
     setServerOverride,
     setServerOverrideForceUnreachable,
+    reasoningEffort,
+    effectiveReasoning,
+    setReasoningEffort,
     serverOverrideLocksChat,
     effectiveServerOverride,
     effectiveServerOverrideForce,

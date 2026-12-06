@@ -488,6 +488,29 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
   });
 
+  describe(`MappingSection reasoning levels [${locale}]`, () => {
+    it("gates the reasoning field on the application's type", async () => {
+      // vllm carries levels: the field shows and a change is sent.
+      const { updated } = renderSection({ mappings: [makeMapping({ id: 'map_1' })] });
+      await screen.findByText('gw-model');
+      fireEvent.click(screen.getByRole('button', { name: t.mappingEdit }));
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeNone);
+      fireEvent.click(screen.getByRole('button', { name: t.mappingSave }));
+      await waitFor(() => expect(updated).toHaveLength(1));
+      expect(updated[0].body.reasoning).toEqual({ mode: 'none' });
+      cleanup();
+
+      // ollama does not: no field.
+      renderSection({
+        mappings: [makeMapping({ id: 'map_1' })],
+        application: { ...application, type: 'ollama' },
+      });
+      await screen.findByText('gw-model');
+      fireEvent.click(screen.getByRole('button', { name: t.mappingEdit }));
+      expect(screen.queryByRole('combobox', { name: t.mappingReasoning })).toBeNull();
+    });
+  });
+
   describe(`MappingSection vision column [${locale}]`, () => {
     it('renders the Vision column value per row (visible by default)', async () => {
       renderSection({

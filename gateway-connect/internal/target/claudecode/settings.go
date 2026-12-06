@@ -218,6 +218,9 @@ func descriptionFor(row gatewayapi.Row, extra map[string]gatewayapi.Row) string 
 			}
 		}
 	}
+	if offersReasoning(lookup(meta, row, "reasoning")) {
+		parts = append(parts, reasoningLabel)
+	}
 	for len(parts) > 0 && utf8.RuneCountInString(strings.Join(parts, " · ")) > descriptionMaxLen {
 		parts = parts[:len(parts)-1]
 	}

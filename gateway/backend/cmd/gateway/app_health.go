@@ -91,6 +91,12 @@ type healthStore interface {
 	// precedence rule of its own -- this caller does, via
 	// routing.WritableCapabilityRows.
 	UpsertMappingCapabilities(ctx context.Context, mappingID string, rows []routing.CapabilityRow) error
+	// MappingReasoning and UpsertMappingReasoning are the reasoning-levels
+	// read and write (migration 125): the /props probe reads the row on file
+	// to leave a manual one alone and to skip an unchanged one, then writes.
+	// See routing.MappingStore for the contract of both.
+	MappingReasoning(ctx context.Context, mappingID string) (routing.ReasoningSetting, bool, error)
+	UpsertMappingReasoning(ctx context.Context, mappingID string, rs routing.ReasoningSetting) error
 	// ModelMappingCache and UpsertModelMappingCache are the voices cache's read
 	// and write (#251): writeVoicesCache reads the row on file to detect a
 	// change and writes only when the normalized payload differs. See
@@ -700,9 +706,56 @@ func (r *appHealthRunner) runOnce(ctx context.Context, state *cycleState) time.D
 //
 // It is the /props projection (probedCapabilityRows, source llama_cpp_props)
 // in front of writeCapabilityRows, which holds the write path itself and every
-// guard on it -- see there.
-func (r *appHealthRunner) applyCapabilityWrite(ctx context.Context, mp routing.ModelMapping, caps provider.Capabilities, liveProgress string, at time.Time) {
+// guard on it -- see there. The same document's reasoning levels go to
+// writeProbedReasoning, which needs the mapping's effective upstream kind
+// (routing.EffectiveMappingKind): only a covered kind carries reasoning levels.
+func (r *appHealthRunner) applyCapabilityWrite(ctx context.Context, mp routing.ModelMapping, kind string, caps provider.Capabilities, liveProgress string, at time.Time) {
 	r.writeCapabilityRows(ctx, mp, probedCapabilityRows(caps, liveProgress, at))
+	r.writeProbedReasoning(ctx, mp, kind, caps, at)
+}
+
+// writeProbedReasoning stores the reasoning levels one /props document
+// reported for a mapping (source llama_cpp_props), with no default: /props
+// reports no template default, and a published default means "what runs when
+// no effort is requested" -- the gateway would send it -- so it is left empty
+// and the backend's own default applies. An operator sets one manually.
+//
+// It writes nothing when the document carried no reasoning_effort_levels (an
+// older llama.cpp: a stored row stays as it is), when the mapping's kind does
+// not read chat_template_kwargs (routing.KindUsesChatTemplateKwargs), when a
+// manual row is on file (the store's rank guard would refuse the write anyway;
+// checking first keeps this ~30s pass from issuing it), or when the stored row
+// already holds the same levels. Best-effort like writeCapabilityRows.
+func (r *appHealthRunner) writeProbedReasoning(ctx context.Context, mp routing.ModelMapping, kind string, caps provider.Capabilities, at time.Time) {
+	if !caps.ReasoningProbed || !routing.KindUsesChatTemplateKwargs(kind) {
+		return
+	}
+	levels := caps.ReasoningLevels
+	if levels == nil {
+		levels = []string{}
+	}
+	rs := routing.ReasoningSetting{
+		Levels:    levels,
+		Default:   "",
+		Source:    routing.CapabilitySourceLlamaCppProps,
+		CheckedAt: at,
+	}
+	stored, ok, err := r.store.MappingReasoning(ctx, mp.ID)
+	if err != nil {
+		log.Printf("app health: reasoning read for mapping %s failed: %v", mp.ID, err)
+		return
+	}
+	if ok {
+		if routing.CapabilitySourceRank(stored.Source) > routing.CapabilitySourceRank(rs.Source) {
+			return // a manual row: the operator's levels win
+		}
+		if stored.Source == rs.Source && slices.Equal(stored.Levels, rs.Levels) && stored.Default == rs.Default {
+			return // unchanged
+		}
+	}
+	if err := r.store.UpsertMappingReasoning(ctx, mp.ID, rs); err != nil {
+		log.Printf("app health: reasoning write for mapping %s failed: %v", mp.ID, err)
+	}
 }
 
 // writeCapabilityRows is this pass's one capability write path: it persists
@@ -2629,7 +2682,7 @@ func (r *appHealthRunner) probeServer(ctx context.Context, server routing.AIServ
 						// see writeCapabilityRows' doc; an unknown verdict
 						// becomes no row, an unchanged one no write, and a human's
 						// or the benchmark's verdict is never overwritten.
-						r.applyCapabilityWrite(ctx, mp,
+						r.applyCapabilityWrite(ctx, mp, routing.EffectiveMappingKind(app, specByMapping[mp.ID]),
 							provider.PickModelCapabilities(infos, mp.AppModelName),
 							provider.PickModelLiveProgressSupport(infos, mp.AppModelName),
 							r.now())
@@ -2701,7 +2754,7 @@ func (r *appHealthRunner) probeServer(ctx context.Context, server routing.AIServ
 						if info.Name != "" && mp.AppModelName != info.Name {
 							continue
 						}
-						r.applyCapabilityWrite(ctx, mp, info.Caps, info.LiveProgressSupport, r.now())
+						r.applyCapabilityWrite(ctx, mp, routing.EffectiveMappingKind(app, specByMapping[mp.ID]), info.Caps, info.LiveProgressSupport, r.now())
 					}
 				}
 			}(app, probePath)

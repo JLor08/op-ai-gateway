@@ -20,9 +20,9 @@ import (
 //     the literal "server_agent" and whose backend kind lives in
 //     LiveProgressSpecType.
 //
-// llama_swap is the near-miss the equality exists to refuse: it proxies to
-// arbitrary downstreams, so "llama" appearing in its name says nothing about
-// what serves, and a chat template there may not read reasoning_effort at all.
+// llama_swap is selected: it fronts llama-server (or vLLM) and forwards
+// chat_template_kwargs, so its mappings carry reasoning levels like a direct
+// llama.cpp application's.
 func TestTargetUsesChatTemplateKwargs(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -108,15 +108,17 @@ func TestTargetUsesChatTemplateKwargs(t *testing.T) {
 		{
 			name:   "llama_swap",
 			target: routing.Target{Provider: routing.ProviderLlamaSwap},
-			want:   false,
+			want:   true,
 		},
 		{
-			name: "llama_swap with a llama_cpp spec type",
+			// The substitution is one-way here too: llama_swap is the kind,
+			// whatever stray spec type rides along.
+			name: "llama_swap with a stray ollama spec type",
 			target: routing.Target{
 				Provider:             routing.ProviderLlamaSwap,
-				LiveProgressSpecType: string(routing.RuntimeSpecTypeLlamaCpp),
+				LiveProgressSpecType: string(routing.RuntimeSpecTypeOllama),
 			},
-			want: false,
+			want: true,
 		},
 		{
 			name:   "ollama",
@@ -159,10 +161,13 @@ func TestTargetUsesChatTemplateKwargs(t *testing.T) {
 // string equality targetUsesChatTemplateKwargs relies on: it tests ONE kind --
 // Provider for an ordinary application, LiveProgressSpecType (a
 // routing.RuntimeSpecType rendered as a string) for a server_agent one --
-// against routing.ProviderLlamaCPP and routing.ProviderVLLM alone. Rename a
-// RuntimeSpecType value and the agent-managed half of the selector goes dark
-// without any other test noticing, because the table above builds its
-// server_agent rows FROM the spec-type constants and so follows the rename.
+// against the provider constants routing.KindUsesChatTemplateKwargs lists.
+// Rename a RuntimeSpecType value and the agent-managed half of the selector
+// goes dark without any other test noticing, because the table above builds
+// its server_agent rows FROM the spec-type constants and so follows the
+// rename. llama_swap has no runtime spec type (it is an application type
+// only), so it has no pair here; the second loop pins that both spec types
+// are selected through the shared membership.
 func TestChatTemplateKwargsKindsShareOneStringAcrossBothVocabularies(t *testing.T) {
 	for _, pair := range []struct {
 		provider string
@@ -174,6 +179,11 @@ func TestChatTemplateKwargsKindsShareOneStringAcrossBothVocabularies(t *testing.
 		if pair.provider != string(pair.specType) {
 			t.Errorf("provider %q and runtime spec type %q no longer share one string: targetUsesChatTemplateKwargs substitutes one vocabulary for the other on a server_agent target and would stop recognising agent-managed runtimes",
 				pair.provider, pair.specType)
+		}
+	}
+	for _, specType := range []routing.RuntimeSpecType{routing.RuntimeSpecTypeLlamaCpp, routing.RuntimeSpecTypeVLLM} {
+		if !routing.KindUsesChatTemplateKwargs(string(specType)) {
+			t.Errorf("routing.KindUsesChatTemplateKwargs(%q) = false: an agent-managed %s runtime would lose its reasoning levels", specType, specType)
 		}
 	}
 }

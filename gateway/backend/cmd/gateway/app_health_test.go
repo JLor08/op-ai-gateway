@@ -64,6 +64,12 @@ type fakeHealthStore struct {
 	cacheReadsBy  map[string]int // ModelMappingCache calls by cache type, a failing one included
 	cacheReadErr  bool
 	cacheWriteErr bool
+	// reasoning is the model_mapping_reasoning table (migration 125), keyed
+	// by mapping id; reasoningWrites counts UpsertMappingReasoning calls
+	// (refused ones included), the spy the precedence and no-rewrite
+	// assertions turn on.
+	reasoning       map[string]routing.ReasoningSetting
+	reasoningWrites int
 }
 
 // modelMappingCacheKey is the (cache type, scope key) half of the cache table's
@@ -375,6 +381,57 @@ func (f *fakeHealthStore) cachePayloadOf(mappingID, cacheType string) (string, b
 // InsertServerAvailabilitySample records an availability sample so the sampling
 // tests can assert what the health loop wrote. When failInsert is set it returns
 // an error WITHOUT recording, exercising the loop's best-effort retry invariant.
+// MappingReasoning mirrors the store contract: ok is false when the mapping
+// has no row.
+func (f *fakeHealthStore) MappingReasoning(_ context.Context, mappingID string) (routing.ReasoningSetting, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rs, ok := f.reasoning[mappingID]
+	return rs, ok, nil
+}
+
+// UpsertMappingReasoning mirrors the store contract: the setting is validated
+// first, and a write whose source ranks below the stored row's is a silent
+// no-op (the rank guard that keeps a probe off a manual row).
+func (f *fakeHealthStore) UpsertMappingReasoning(_ context.Context, mappingID string, rs routing.ReasoningSetting) error {
+	if err := routing.ValidateReasoningSetting(rs); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reasoningWrites++
+	if stored, ok := f.reasoning[mappingID]; ok && routing.CapabilitySourceRank(rs.Source) < routing.CapabilitySourceRank(stored.Source) {
+		return nil
+	}
+	if f.reasoning == nil {
+		f.reasoning = map[string]routing.ReasoningSetting{}
+	}
+	f.reasoning[mappingID] = rs
+	return nil
+}
+
+func (f *fakeHealthStore) seedReasoning(mappingID string, rs routing.ReasoningSetting) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.reasoning == nil {
+		f.reasoning = map[string]routing.ReasoningSetting{}
+	}
+	f.reasoning[mappingID] = rs
+}
+
+func (f *fakeHealthStore) reasoningOf(mappingID string) (routing.ReasoningSetting, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rs, ok := f.reasoning[mappingID]
+	return rs, ok
+}
+
+func (f *fakeHealthStore) reasoningWriteCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reasoningWrites
+}
+
 func (f *fakeHealthStore) InsertServerAvailabilitySample(_ context.Context, sample routing.ServerAvailabilitySample) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -7721,5 +7778,202 @@ func TestSpeechRateLoopGateAgreesWithTheBenchmarkPartition(t *testing.T) {
 				t.Fatalf("the loop asked static %d / agent %d times, want %d: the partition runnable = %v and the model streams = %v, so the two gates disagree", staticAsked, agentAsked, want, runnable, streams)
 			}
 		})
+	}
+}
+
+// reasoningProbeCase describes one application shape for the /props
+// reasoning write: the application type, whether its probe path is the
+// single literal /props or the per-model {model} template, and the runtime
+// spec of its one mapping (server_agent only; nil means no spec row).
+type reasoningProbeCase struct {
+	name     string
+	appType  string
+	template bool
+	spec     *routing.RuntimeSpec
+}
+
+// runReasoningProbe runs one app-health cycle (two when twice is set) over a
+// single mapping m1 ("up") whose /props probe reports caps, and returns the
+// store. seed, when non-nil, is put on file as m1's reasoning row first.
+func runReasoningProbe(t *testing.T, tc reasoningProbeCase, caps provider.Capabilities, seed *routing.ReasoningSetting, twice bool) *fakeHealthStore {
+	t.Helper()
+	shrinkRetryGap(t)
+	app := ctxProbeApp("a1", "s1", 8001)
+	if tc.template {
+		app = ctxTemplateApp("a1", "s1", 8001)
+	}
+	app.Type = tc.appType
+	st := newHealthTestStore(app)
+	st.mappings = map[string][]routing.ModelMapping{
+		"a1": {{ID: "m1", ApplicationID: "a1", GatewayModelName: "g-up", AppModelName: "up", Status: routing.ServerStatusActive}},
+	}
+	if tc.spec != nil {
+		spec := *tc.spec
+		spec.MappingID = "m1"
+		st.runtimeSpecs = []routing.RuntimeSpec{spec}
+	}
+	if seed != nil {
+		st.seedReasoning("m1", *seed)
+	}
+	prober := newFakeProber()
+	info := []provider.ModelInfo{{Name: "up", ContextSize: 8192, Caps: caps}}
+	var loaded *gateway.LoadedModelRegistry
+	if tc.template {
+		prober.modelInfoByPath["/upstream/up/props"] = info
+		loaded = gateway.NewLoadedModelRegistry()
+		loaded.SetGatewayProbe("a1", []string{"up"})
+	} else {
+		prober.modelInfo["http://s1.local:8001"] = info
+	}
+	runner := &appHealthRunner{store: st, prober: prober, syncer: nil, registry: gateway.NewAppHealthRegistry(nil), loaded: loaded, agents: nil, groups: nil, settings: st, probeTimeout: time.Second, cipher: nil, now: time.Now}
+	runner.runOnce(context.Background(), &cycleState{lastProbed: map[string]time.Time{}, lastAvail: make(map[string]availWriteState)})
+	if twice {
+		runner.runOnce(context.Background(), &cycleState{lastProbed: map[string]time.Time{}, lastAvail: make(map[string]availWriteState)})
+	}
+	return st
+}
+
+// probedReasoningCaps is what detectCapabilities yields for a /props body
+// whose chat_template_caps.reasoning_effort_levels is levels.
+func probedReasoningCaps(levels ...string) provider.Capabilities {
+	return provider.Capabilities{Tools: routing.CapabilityYes, ReasoningProbed: true, ReasoningLevels: levels}
+}
+
+// TestProbeWritesReasoningForCoveredKind proves the /props probe stores the
+// probed levels, with no default (/props reports none) and the llama_cpp_props source, for
+// every covered kind on both probe branches -- and that an identical second
+// cycle issues no second write.
+func TestProbeWritesReasoningForCoveredKind(t *testing.T) {
+	for _, tc := range []reasoningProbeCase{
+		{name: "llama.cpp single probe", appType: routing.ProviderLlamaCPP},
+		{name: "vLLM single probe", appType: routing.ProviderVLLM},
+		{name: "llama-swap {model} probe", appType: routing.ProviderLlamaSwap, template: true},
+		{name: "server_agent llama.cpp runtime", appType: routing.ProviderServerAgent, template: true, spec: &routing.RuntimeSpec{Type: "llama_cpp"}},
+		{name: "server_agent vLLM runtime", appType: routing.ProviderServerAgent, template: true, spec: &routing.RuntimeSpec{Type: "vllm"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := runReasoningProbe(t, tc, probedReasoningCaps("low", "high", "xhigh"), nil, true)
+			rs, ok := st.reasoningOf("m1")
+			if !ok {
+				t.Fatalf("m1 has no reasoning row, want the probed levels")
+			}
+			if !reflect.DeepEqual(rs.Levels, []string{"low", "high", "xhigh"}) || rs.Default != "" ||
+				rs.Source != routing.CapabilitySourceLlamaCppProps || rs.CheckedAt.IsZero() {
+				t.Fatalf("m1 reasoning = %+v, want [low high xhigh] without a default from llama_cpp_props, stamped", rs)
+			}
+			if n := st.reasoningWriteCount(); n != 1 {
+				t.Fatalf("UpsertMappingReasoning called %d times across two identical cycles, want 1", n)
+			}
+		})
+	}
+}
+
+// TestProbeSkipsReasoningForUncoveredKind proves a kind outside the
+// chat-template set gets no reasoning row from the same /props evidence,
+// while the probe's capability rows are still written.
+func TestProbeSkipsReasoningForUncoveredKind(t *testing.T) {
+	for _, tc := range []reasoningProbeCase{
+		{name: "ollama", appType: routing.ProviderOllama},
+		{name: "litellm (OpenAI-compatible proxy)", appType: routing.ProviderLiteLLM},
+		{name: "server_agent ollama runtime", appType: routing.ProviderServerAgent, template: true, spec: &routing.RuntimeSpec{Type: "ollama"}},
+		{name: "server_agent without a spec", appType: routing.ProviderServerAgent, template: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := runReasoningProbe(t, tc, probedReasoningCaps("low", "high"), nil, false)
+			if rs, ok := st.reasoningOf("m1"); ok {
+				t.Fatalf("m1 has reasoning row %+v, want none for an uncovered kind", rs)
+			}
+			if n := st.reasoningWriteCount(); n != 0 {
+				t.Fatalf("UpsertMappingReasoning called %d times, want 0", n)
+			}
+			st.assertCapability(t, "m1", routing.CapabilityTools, routing.CapabilityYes, routing.CapabilitySourceLlamaCppProps)
+		})
+	}
+}
+
+// TestProbeDoesNotOverwriteManualReasoning (Review Focus 3): an operator's
+// manual row -- levels or the explicit "no reasoning" -- survives every probe,
+// including one reporting different levels, and the probe does not even
+// issue the write the store's rank guard would refuse.
+func TestProbeDoesNotOverwriteManualReasoning(t *testing.T) {
+	for name, manual := range map[string]routing.ReasoningSetting{
+		"manual levels":       {Levels: []string{"off", "low"}, Default: "low", Source: routing.CapabilitySourceManual},
+		"manual no reasoning": {Levels: []string{}, Default: "", Source: routing.CapabilitySourceManual},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc := reasoningProbeCase{appType: routing.ProviderLlamaCPP}
+			st := runReasoningProbe(t, tc, probedReasoningCaps("low", "high", "xhigh"), &manual, true)
+			rs, ok := st.reasoningOf("m1")
+			if !ok || !reflect.DeepEqual(rs, manual) {
+				t.Fatalf("m1 reasoning = %+v (ok=%v), want the manual row %+v untouched", rs, ok, manual)
+			}
+			if n := st.reasoningWriteCount(); n != 0 {
+				t.Fatalf("UpsertMappingReasoning called %d times over a manual row, want 0", n)
+			}
+		})
+	}
+}
+
+// TestProbeWithoutReasoningFieldLeavesRowUntouched proves a /props body
+// without chat_template_caps.reasoning_effort_levels (an older llama.cpp)
+// neither clears a stored row nor creates one.
+func TestProbeWithoutReasoningFieldLeavesRowUntouched(t *testing.T) {
+	tc := reasoningProbeCase{appType: routing.ProviderLlamaCPP}
+	caps := provider.Capabilities{Tools: routing.CapabilityYes}
+
+	t.Run("stored probed row stays", func(t *testing.T) {
+		probed := routing.ReasoningSetting{Levels: []string{"low", "high"}, Default: "high", Source: routing.CapabilitySourceLlamaCppProps}
+		st := runReasoningProbe(t, tc, caps, &probed, false)
+		if rs, ok := st.reasoningOf("m1"); !ok || !reflect.DeepEqual(rs, probed) {
+			t.Fatalf("m1 reasoning = %+v (ok=%v), want %+v untouched", rs, ok, probed)
+		}
+		if n := st.reasoningWriteCount(); n != 0 {
+			t.Fatalf("UpsertMappingReasoning called %d times, want 0", n)
+		}
+	})
+	t.Run("no row stays no row", func(t *testing.T) {
+		st := runReasoningProbe(t, tc, caps, nil, false)
+		if rs, ok := st.reasoningOf("m1"); ok {
+			t.Fatalf("m1 has reasoning row %+v, want none", rs)
+		}
+	})
+}
+
+// TestProbeReplacesChangedProbedReasoning proves a later probe reporting
+// different levels (a backend or template upgrade) replaces the earlier
+// probe's row.
+func TestProbeReplacesChangedProbedReasoning(t *testing.T) {
+	stale := routing.ReasoningSetting{Levels: []string{"low", "high"}, Default: "high", Source: routing.CapabilitySourceLlamaCppProps}
+	st := runReasoningProbe(t, reasoningProbeCase{appType: routing.ProviderLlamaCPP}, probedReasoningCaps("low", "medium", "high", "max"), &stale, false)
+	rs, _ := st.reasoningOf("m1")
+	if !reflect.DeepEqual(rs.Levels, []string{"low", "medium", "high", "max"}) || rs.Default != "" || rs.Source != routing.CapabilitySourceLlamaCppProps {
+		t.Fatalf("m1 reasoning = %+v, want the new probed levels", rs)
+	}
+	if n := st.reasoningWriteCount(); n != 1 {
+		t.Fatalf("UpsertMappingReasoning called %d times, want 1", n)
+	}
+}
+
+// TestProbeClearsDerivedDefaultOnProbedRow proves a probed row an earlier
+// build stored with a derived default (the retired highest-up-to-high rule)
+// is rewritten without one by the next probe of the same levels: /props
+// reports no default, so a probed row publishes none.
+func TestProbeClearsDerivedDefaultOnProbedRow(t *testing.T) {
+	stale := routing.ReasoningSetting{Levels: []string{"low", "high"}, Default: "high", Source: routing.CapabilitySourceLlamaCppProps}
+	st := runReasoningProbe(t, reasoningProbeCase{appType: routing.ProviderLlamaCPP}, probedReasoningCaps("low", "high"), &stale, false)
+	rs, _ := st.reasoningOf("m1")
+	if !reflect.DeepEqual(rs.Levels, []string{"low", "high"}) || rs.Default != "" {
+		t.Fatalf("m1 reasoning = %+v, want [low high] without a default", rs)
+	}
+}
+
+// TestProbeStoresEmptyProbedLevels proves an empty reasoning_effort_levels
+// array -- the template renders no level distinctly -- is stored as a probed
+// "no reasoning" row, not skipped.
+func TestProbeStoresEmptyProbedLevels(t *testing.T) {
+	st := runReasoningProbe(t, reasoningProbeCase{appType: routing.ProviderLlamaCPP}, probedReasoningCaps(), nil, false)
+	rs, ok := st.reasoningOf("m1")
+	if !ok || len(rs.Levels) != 0 || rs.Default != "" || rs.Source != routing.CapabilitySourceLlamaCppProps {
+		t.Fatalf("m1 reasoning = %+v (ok=%v), want an empty probed row", rs, ok)
 	}
 }

@@ -5394,6 +5394,10 @@ export function RuntimeAdminSection({
             // application HAS a runtime spec, and the spec owns the application
             // model name (its `upstream_model`).
             appNameReadOnly
+            // A server_agent mapping's effective kind is its launch spec's
+            // effective_type (routing.EffectiveMappingKind); without a spec
+            // there is no covered kind, so the reasoning field stays hidden.
+            reasoningKind={specsById[mappingEdit.id]?.effective_type}
             busy={busy}
             onSubmit={(values) => void saveMappingFromTab(mappingEdit.id, values)}
             onCancel={() => setMappingEdit(null)}

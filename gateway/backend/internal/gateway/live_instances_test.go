@@ -89,6 +89,14 @@ type instanceAgentRouter struct {
 	liveBytes   map[string]int // PCM bytes each live address received
 	onArrive    func(model string)
 	chatAnswer  string
+	chatBodies  []map[string]any // every chat completion body, in arrival order
+}
+
+// chatBodiesSeen returns every chat completion body the router received.
+func (a *instanceAgentRouter) chatBodiesSeen() []map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.chatBodies)
 }
 
 // setChatAnswer sets the content every streamed chat completion answers with.
@@ -185,7 +193,13 @@ func (a *instanceAgentRouter) serve(w http.ResponseWriter, r *http.Request) {
 			Stream         bool            `json:"stream"`
 			ResponseFormat json.RawMessage `json:"response_format"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		var whole map[string]any
+		_ = json.Unmarshal(raw, &whole)
+		a.mu.Lock()
+		a.chatBodies = append(a.chatBodies, whole)
+		a.mu.Unlock()
 		if a.arrive(w, body.Model) {
 			return
 		}

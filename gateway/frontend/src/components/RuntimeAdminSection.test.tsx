@@ -8989,6 +8989,30 @@ describe('RuntimeAdminSection model-mapping tab', () => {
     expect(updatedMappings[0].body).not.toHaveProperty('app_model_name');
   });
 
+  it("shows the reasoning field by the launch spec's effective type", async () => {
+    // A llama_cpp spec carries levels: the field shows.
+    renderSection({
+      mappings: [makeMapping({ id: 'map_1', gateway_model_name: 'gw-model' })],
+      specsByMappingId: {
+        map_1: makeSpec({ configured: true, binary: 'llama-server', effective_type: 'llama_cpp' }),
+      },
+    });
+    await screen.findByText('gw-model');
+    fireEvent.click(screen.getByRole('tab', { name: t.runtimeMappingTab }));
+    fireEvent.click(await screen.findByRole('button', { name: t.mappingEdit }));
+    await screen.findByLabelText(t.mappingGatewayName);
+    expect(screen.getByRole('combobox', { name: t.mappingReasoning })).toBeInTheDocument();
+    cleanup();
+
+    // Without a spec there is no covered kind (the backend reads custom).
+    renderSection({ mappings: [makeMapping({ id: 'map_1', gateway_model_name: 'gw-model' })] });
+    await screen.findByText('gw-model');
+    fireEvent.click(screen.getByRole('tab', { name: t.runtimeMappingTab }));
+    fireEvent.click(await screen.findByRole('button', { name: t.mappingEdit }));
+    await screen.findByLabelText(t.mappingGatewayName);
+    expect(screen.queryByRole('combobox', { name: t.mappingReasoning })).toBeNull();
+  });
+
   it("runs the shared mask's context probe on this tab and fills the field", async () => {
     const probeMappingContext = vi.fn(async () => ({
       running: true,

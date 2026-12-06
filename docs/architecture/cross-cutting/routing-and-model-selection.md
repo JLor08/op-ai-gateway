@@ -1550,13 +1550,16 @@ and then, uncached, one mapping traversal, one group-overlay load, one
 runtime-spec read per `server_agent` application and the vendor-model read —
 the profile of `ModelOfferingFor` (§2.1).
 
-A sibling opt-in, `claude_effort_compatibility`, also looks at the **resolved**
-target but adds no name and changes no routing: after resolution it asks whether
-the target's effective kind (`Target.Provider`, or `Target.LiveProgressSpecType`
-for a `server_agent` application) is `llama_cpp` or `vllm`, and only then
-delivers Claude Code's effort as `chat_template_kwargs.reasoning_effort`
-([API Compatibility & Inference
-§9.2](compatibility-and-inference.md#92-claude-code-reasoning-effort-compatibility)).
+Per-model reasoning levels also look at the **resolved** target but add no name
+and change no routing: after resolution `applyReasoningPolicy` asks whether the
+target's effective kind (`Target.Provider`, or `Target.LiveProgressSpecType` for
+a `server_agent` application) is `llama_cpp`, `vllm` or `llama_swap`, reads the
+routed mapping's reasoning row (`Target.RouteID`) and maps the requested effort
+onto its levels, or applies the row's default when none is requested. A
+re-resolve (a gone agent instance re-selected onto another mapping) resolves the
+effort afresh from the client's request against the new mapping; there is no
+token switch ([API Compatibility &
+Inference §9.2](compatibility-and-inference.md#92-per-model-reasoning-levels)).
 
 ### 2.5 The voice filter (speech only, fail-open)
 

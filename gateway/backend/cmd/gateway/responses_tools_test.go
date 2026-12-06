@@ -139,7 +139,9 @@ func TestResponsesToolCallTranslateEndToEnd(t *testing.T) {
 // the request carries `reasoning.effort`. It asserts, through the REAL
 // OpenAICompatibleClient, that the upstream Chat Completions body receives the
 // assistant `reasoning_content` (chain-of-thought continuity, like llama.cpp) AND
-// `reasoning_effort` — so a reasoning model keeps its train of thought across turns.
+// `reasoning_effort` (the vLLM mapping offers the level, so it is also sent as
+// chat_template_kwargs.reasoning_effort) — so a reasoning model keeps its train
+// of thought across turns.
 func TestResponsesReasoningThreadedToUpstream(t *testing.T) {
 	ctx := context.Background()
 
@@ -187,6 +189,11 @@ func TestResponsesReasoningThreadedToUpstream(t *testing.T) {
 	if err := seed.CreateMapping(ctx, routing.ModelMapping{ID: "m", ApplicationID: "a", GatewayModelName: "gw", AppModelName: "up", Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("mapping: %v", err)
 	}
+	// The vLLM mapping offers reasoning levels; without them the gateway drops
+	// a requested effort instead of forwarding it.
+	if err := seed.UpsertMappingReasoning(ctx, "m", routing.ReasoningSetting{Levels: []string{"low", "medium", "high"}, Default: "high", Source: routing.CapabilitySourceManual, CheckedAt: now}); err != nil {
+		t.Fatalf("reasoning: %v", err)
+	}
 	_ = seed.Close()
 
 	srv, cleanup, err := buildGatewayServer(config.Config{Addr: "127.0.0.1:8080", DBDriver: "sqlite", SQLitePath: dbPath, AutoMigrate: true})
@@ -224,5 +231,8 @@ func TestResponsesReasoningThreadedToUpstream(t *testing.T) {
 	}
 	if !strings.Contains(up, `"reasoning_effort":"high"`) {
 		t.Fatalf("upstream body missing reasoning_effort:\n%s", up)
+	}
+	if !strings.Contains(up, `"chat_template_kwargs":{"reasoning_effort":"high"}`) {
+		t.Fatalf("upstream body missing chat_template_kwargs.reasoning_effort:\n%s", up)
 	}
 }

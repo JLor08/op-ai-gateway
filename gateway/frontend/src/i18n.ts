@@ -314,6 +314,9 @@ const de = {
   chatSystemPrompt: 'System-Prompt',
   chatTemperature: 'Temperatur',
   chatMaxTokens: 'Max. Tokens',
+  chatReasoningLevel: 'Reasoning',
+  chatReasoningModelDefault: (label: string) => `Standard des Modells (${label})`,
+  chatReasoningModelDefaultUnset: 'Standard des Modells',
   chatStop: 'Stopp',
   chatNewChat: 'Neuer Chat',
   chatRunAsTokenLabel: 'Als Token senden',
@@ -1239,6 +1242,33 @@ const de = {
   mappingRealtimeCapable: 'Realtime (WebSocket)',
   mappingRealtimeCapableUnknownHint:
     'Unbekannt = kein Urteil hinterlegt. Das Gateway erkennt Realtime-Modelle nicht selbst. /v1/realtime leitet ein Modell nur weiter, wenn hier Ja steht, auf einem sglang_omni-Server, der mit --enable-realtime gestartet wurde und dessen Agent mindestens 0.20.0 ist.',
+  // Reasoning-Stufen eines Mappings (llama.cpp, vLLM, llama-swap): automatisch
+  // aus /props erkannt oder vom Betreiber festgelegt.
+  mappingReasoning: 'Reasoning-Stufen',
+  mappingReasoningModeAuto: 'automatisch',
+  mappingReasoningModeLevels: 'Stufen festlegen',
+  mappingReasoningModeNone: 'kein Reasoning',
+  mappingReasoningLevels: 'Angebotene Stufen',
+  mappingReasoningDefault: 'Standard-Stufe',
+  mappingReasoningDefaultUnset: 'Wie Vorlage (nicht gesetzt)',
+  mappingReasoningDefaultHint: 'Wird gesendet, wenn ein Client keine Stufe angibt.',
+  mappingReasoningLevelsRequired: 'Wähle mindestens eine Stufe.',
+  mappingReasoningOffOnly: '„Aus“ darf nicht die einzige Reasoning-Stufe sein.',
+  mappingReasoningSourceProbed: (date: string) =>
+    `automatisch erkannt (llama.cpp) · erkannt am ${date}`,
+  mappingReasoningSourceManual: 'manuell',
+  mappingReasoningUnknownHint:
+    'Noch nichts erkannt: Neuere llama.cpp-Versionen melden ihre Stufen in /props, ältere Backends und vLLM nicht. Über llama-swap oder einen Agent-Router wird ein Modell nur geprüft, solange es geladen ist; ein nie geladenes Modell bleibt unerkannt. Ohne Stufen leitet das Gateway keine angefragte Reasoning-Stufe weiter; lege sie dann hier fest.',
+  mappingReasoningDetected: (levels: string) => `Erkannte Stufen: ${levels}`,
+  mappingReasoningDetectedNone: 'Erkannte Stufen: keine',
+  mappingReasoningDefaultMark: (label: string) => `${label} (Standard)`,
+  reasoningLevelOff: 'Aus',
+  reasoningLevelMinimal: 'Minimal',
+  reasoningLevelLow: 'Niedrig',
+  reasoningLevelMedium: 'Mittel',
+  reasoningLevelHigh: 'Hoch',
+  reasoningLevelXhigh: 'Sehr hoch',
+  reasoningLevelMax: 'Maximal',
   mappingMetricsLocked: 'Metriken gesperrt',
   mappingMaxConcurrency: 'Max. Parallelität',
   mappingRecommendedConcurrency: 'Empfohlene Parallelität',
@@ -2984,6 +3014,8 @@ const de = {
     'Für diesen Chat läuft bereits eine Antwort. Bitte warten Sie, bis sie fertig ist.',
   errorChatRunLimit:
     'Zu viele Antworten laufen gleichzeitig. Bitte warten Sie, bis eine davon fertig ist.',
+  errorMappingReasoningUnsupportedKind:
+    'Reasoning-Stufen gibt es nur für Mappings auf llama.cpp, vLLM und llama-swap.',
   errorMappingCapabilityReserved:
     '„live_progress“ darf nicht auf „no“ gesetzt werden, und „speculation_observed“ akzeptiert keinen manuellen Wert – ein leerer Wert setzt beide zurück.',
   errorMappingMetricInvalid:
@@ -3690,9 +3722,6 @@ const de = {
   tokenClaudeAliases: 'Claude-Desktop-Modell-Aliase',
   tokenClaudeAliasesHint:
     'Bietet zusätzlich zu jedem Modell, das dieser Token nutzen darf, einen neutralen Alias (anthropic-local-…) an, damit Claude Desktop und Claude Code lokale Modelle auswählen können, deren Namen sie sonst ausfiltern. Die Anzeigenamen bleiben ehrlich, und die Originalmodelle bleiben unverändert verfügbar.',
-  tokenClaudeEffort: 'Claude-Code-Effort-Kompatibilität',
-  tokenClaudeEffortHint:
-    'Reicht die in Claude Code gewählte Denktiefe (Effort) an das lokale Modell weiter, damit sie dessen Reasoning tatsächlich steuert. Das Upstream-Modell muss Reasoning-Effort unterstützen, etwa Qwen auf llama.cpp oder vLLM.',
   tokenDecisionsConfidenceNormalize: 'Entscheidungs-Konfidenz normalisieren',
   tokenDecisionsConfidenceNormalizeHint:
     'Meldet die Konfidenz von Entscheidungen (/v1/decisions und /v1/systemone) immer auf einer Skala von 0 bis 1, auch wenn das Modell eine andere Skala verwendet.',
@@ -5055,6 +5084,9 @@ const en: PortalMessages = {
   chatSystemPrompt: 'System prompt',
   chatTemperature: 'Temperature',
   chatMaxTokens: 'Max tokens',
+  chatReasoningLevel: 'Reasoning',
+  chatReasoningModelDefault: (label: string) => `Model default (${label})`,
+  chatReasoningModelDefaultUnset: 'Model default',
   chatStop: 'Stop',
   chatNewChat: 'New chat',
   chatRunAsTokenLabel: 'Send as token',
@@ -5750,6 +5782,31 @@ const en: PortalMessages = {
   mappingRealtimeCapable: 'Realtime (WebSocket)',
   mappingRealtimeCapableUnknownHint:
     'Unknown = no verdict on file. Nothing detects realtime models; /v1/realtime routes a model only when this is Yes, on an sglang_omni server started with --enable-realtime whose agent is 0.20.0 or later.',
+  mappingReasoning: 'Reasoning levels',
+  mappingReasoningModeAuto: 'automatic',
+  mappingReasoningModeLevels: 'set levels',
+  mappingReasoningModeNone: 'no reasoning',
+  mappingReasoningLevels: 'Offered levels',
+  mappingReasoningDefault: 'Default level',
+  mappingReasoningDefaultUnset: 'Template default (not set)',
+  mappingReasoningDefaultHint: 'Sent when a client requests no level.',
+  mappingReasoningLevelsRequired: 'Select at least one level.',
+  mappingReasoningOffOnly: '“Off” must not be the only reasoning level.',
+  mappingReasoningSourceProbed: (date: string) =>
+    `detected automatically (llama.cpp) · detected on ${date}`,
+  mappingReasoningSourceManual: 'manual',
+  mappingReasoningUnknownHint:
+    'Nothing detected yet: recent llama.cpp builds report their levels in /props, older backends and vLLM do not. Behind llama-swap or an agent router a model is checked only while it is loaded; a model that was never loaded stays undetected. Without levels the gateway forwards no requested reasoning level; set them here in that case.',
+  mappingReasoningDetected: (levels: string) => `Detected levels: ${levels}`,
+  mappingReasoningDetectedNone: 'Detected levels: none',
+  mappingReasoningDefaultMark: (label: string) => `${label} (default)`,
+  reasoningLevelOff: 'Off',
+  reasoningLevelMinimal: 'Minimal',
+  reasoningLevelLow: 'Low',
+  reasoningLevelMedium: 'Medium',
+  reasoningLevelHigh: 'High',
+  reasoningLevelXhigh: 'Very high',
+  reasoningLevelMax: 'Maximum',
   mappingMetricsLocked: 'Metrics locked',
   mappingMaxConcurrency: 'Max concurrency',
   mappingRecommendedConcurrency: 'Recommended concurrency',
@@ -7381,6 +7438,8 @@ const en: PortalMessages = {
     "This chat's saved history could not be loaded. Your response is on the server, but this tab will not save the chat again until you reload.",
   errorChatRunActive: 'A response is already running for this chat. Please wait until it finishes.',
   errorChatRunLimit: 'Too many responses are running at once. Please wait for one to finish.',
+  errorMappingReasoningUnsupportedKind:
+    'Reasoning levels apply only to llama.cpp, vLLM and llama-swap mappings.',
   errorMappingCapabilityReserved:
     '"live_progress" cannot be set to "no", and "speculation_observed" accepts no manual verdict at all — an empty verdict resets either.',
   errorMappingMetricInvalid:
@@ -8050,9 +8109,6 @@ const en: PortalMessages = {
   tokenClaudeAliases: 'Claude Desktop model aliases',
   tokenClaudeAliasesHint:
     'In addition to every model this token may use, offers a neutral alias (anthropic-local-…) so Claude Desktop and Claude Code can select local models whose names they would otherwise filter out. Display names stay honest, and the original models remain available unchanged.',
-  tokenClaudeEffort: 'Claude Code effort compatibility',
-  tokenClaudeEffortHint:
-    'Passes the reasoning effort chosen in Claude Code on to the local model so it actually controls its reasoning. The upstream model must support reasoning effort, for example Qwen on llama.cpp or vLLM.',
   tokenDecisionsConfidenceNormalize: 'Normalize decision confidence',
   tokenDecisionsConfidenceNormalizeHint:
     'Reports the confidence of decisions (/v1/decisions and /v1/systemone) on a 0 to 1 scale whatever scale the model uses itself.',
