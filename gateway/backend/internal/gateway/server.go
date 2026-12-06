@@ -2066,6 +2066,7 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 		if m.ContextSize > 0 {
 			item["context_length"] = m.ContextSize
 		}
+		addReasoningMetadata(item, m)
 		addClaudeAliasMetadata(item, m)
 		data = append(data, item)
 	}
@@ -2142,10 +2143,21 @@ func lmStudioV1ModelsFromDTOs(models []portal.ModelDTO) []map[string]any {
 			"loaded_instances":   loaded,
 			"capabilities":       modelCapabilities(m),
 		}
+		addReasoningMetadata(item, m)
 		addClaudeAliasMetadata(item, m)
 		out = append(out, item)
 	}
 	return out
+}
+
+// addReasoningMetadata adds the model's aggregated reasoning levels to a
+// listing item as reasoning: {levels, default}. A model without levels gets no
+// key at all.
+func addReasoningMetadata(item map[string]any, m portal.ModelDTO) {
+	if m.Reasoning == nil || len(m.Reasoning.Levels) == 0 {
+		return
+	}
+	item["reasoning"] = m.Reasoning
 }
 
 // openAIModelDTOs keeps the portal model rows whose flavors carry openai: the

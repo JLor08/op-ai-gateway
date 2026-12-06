@@ -1531,6 +1531,14 @@ type ModelsResponse struct {
 	Data []ModelDTO `json:"data"`
 }
 
+// ModelReasoningDTO is the reasoning levels a model offers: the canonical
+// levels every covered mapping of the name supports (or, for a group, every
+// offerable member) and the level used when a request names none.
+type ModelReasoningDTO struct {
+	Levels  []string `json:"levels"`
+	Default string   `json:"default"`
+}
+
 type ModelDTO struct {
 	ID          string   `json:"id"`
 	DisplayName string   `json:"display_name"`
@@ -1688,6 +1696,9 @@ type ModelDTO struct {
 	// it is true. (The chat speech run re-folds the verdict itself, over the
 	// run's offerable speech mappings, before it forwards a description.)
 	SpeechVoiceDesign bool `json:"speech_voice_design"`
+	// Reasoning is the model's aggregated reasoning levels (see
+	// reasoningByName); nil, and omitted, when there are none.
+	Reasoning *ModelReasoningDTO `json:"reasoning,omitempty"`
 	// Role is the model's single derived role -- one of the routing.ModelRole
 	// values ("asr", "tts", "image", "embedding", "reranker", "chat", "other"),
 	// never empty: routing.DeriveRole over each offering mapping's runtime type
@@ -3148,6 +3159,16 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					"mappings", len(mappingIDs), "err", capErr)
 				capsByMapping = nil
 			}
+			// Reasoning levels for the same mappings, one batch read too.
+			// Best-effort and FAIL-CLOSED: a store error leaves the map empty, so
+			// every covered mapping reads as having no levels and no model
+			// advertises any.
+			reasoningRows, rErr := s.routes.MappingReasoningForMappings(ctx, mappingIDs)
+			if rErr != nil {
+				slog.Warn("portal: models-listing reasoning read failed; reasoning levels withheld for every model",
+					"mappings", len(mappingIDs), "err", rErr)
+				reasoningRows = nil
+			}
 			// The voices cache for the same mappings, in one batch read too (no
 			// per-mapping N+1), for speech_clone_voices below. Best-effort and
 			// FAIL-CLOSED like the capability read: a store error leaves
@@ -3232,6 +3253,9 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// capability batch and runtime-spec index, reconciled per name. NOT an
 			// AND, and not fail-closed: see ModelDTO.Role.
 			roleOn := roleByName(views, capsByMapping, idx)
+			// reasoningOn is reasoningByName: the intersection of the covered
+			// mappings' levels, fail-closed. A name with none is absent.
+			reasoningOn := reasoningByName(views, reasoningRows, idx)
 			// Each model's flavors are the ones dispatch serves it under
 			// (routing.MappingServesAPIFlavor), from perNameFlavors, the fold
 			// flavorSetsFromViews applies for /v1/models too. Every model keeps
@@ -3397,6 +3421,8 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				groupSpeechVoiceDesign := groupCapabilityFlags(entries, speechVoiceDesignOn)
 				// A group's role is the best-ranked role of its offerable members.
 				groupRole := groupRoleByName(entries, roleOn)
+				// A group's reasoning is the intersection of its offerable members'.
+				groupReasoning := groupReasoningByName(entries, reasoningOn)
 				// Suppress hidden/locked models from the standalone listing (the
 				// inference/chat path). The admin management path (suppress==false)
 				// retains them so they stay editable / group-addable.
@@ -3443,6 +3469,11 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					rerankOn[e.Name] = groupRerank[e.Name]
 					speechVoiceDesignOn[e.Name] = groupSpeechVoiceDesign[e.Name]
 					roleOn[e.Name] = groupRole[e.Name]
+					if rs, ok := groupReasoning[e.Name]; ok {
+						reasoningOn[e.Name] = rs
+					} else {
+						delete(reasoningOn, e.Name)
+					}
 					isGroup[e.Name] = struct{}{}
 				}
 			}
@@ -3540,6 +3571,11 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					if v, ok := roleOn[target]; ok {
 						roleOn[name] = v
 					}
+					if v, ok := reasoningOn[target]; ok {
+						reasoningOn[name] = v
+					} else {
+						delete(reasoningOn, name)
+					}
 					if _, ok := isGroup[target]; ok {
 						isGroup[name] = struct{}{}
 					}
@@ -3617,6 +3653,9 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				dto.Rerank = rerankOn[id]
 				dto.SpeechVoiceDesign = speechVoiceDesignOn[id]
 				dto.Role = string(roleOrOther(roleOn[id]))
+				if rs, ok := reasoningOn[id]; ok {
+					dto.Reasoning = &ModelReasoningDTO{Levels: append([]string{}, rs.Levels...), Default: rs.Default}
+				}
 				if v, ok := visibility[id]; ok {
 					dto.Visibility = v
 				}
@@ -3929,6 +3968,69 @@ func roleByName(views []mappingView, capsByMapping map[string][]routing.Capabili
 		role := routing.DeriveRole(viewRuntimeType(view, idx), routing.YesCapabilities(capsByMapping[view.mapping.ID]))
 		if best, seen := out[name]; !seen || routing.RoleRank(role) < routing.RoleRank(best) {
 			out[name] = role
+		}
+	}
+	return out
+}
+
+// reasoningByName is THE reasoning fold: per gateway model name among views,
+// the levels every covered mapping offers (routing.IntersectReasoning over the
+// settings sorted by mapping id). Only mappings whose effective kind reads
+// chat_template_kwargs (routing.KindUsesChatTemplateKwargs) take part; a
+// covered mapping without a row counts as empty, which empties the name
+// (fail-closed), and uncovered mappings are skipped. A name with no covered
+// mapping, or an empty intersection, is absent.
+func reasoningByName(views []mappingView, rows map[string]routing.ReasoningSetting, idx runtimeSpecIndex) map[string]routing.ReasoningSetting {
+	type entry struct {
+		id      string
+		setting routing.ReasoningSetting
+	}
+	byName := make(map[string][]entry)
+	for _, view := range views {
+		if !routing.KindUsesChatTemplateKwargs(idx.kind(view)) {
+			continue
+		}
+		name := view.mapping.GatewayModelName
+		byName[name] = append(byName[name], entry{id: view.mapping.ID, setting: rows[view.mapping.ID]})
+	}
+	out := make(map[string]routing.ReasoningSetting, len(byName))
+	for name, entries := range byName {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].id < entries[j].id })
+		settings := make([]routing.ReasoningSetting, len(entries))
+		for i, e := range entries {
+			settings[i] = e.setting
+		}
+		if rs, ok := routing.IntersectReasoning(settings); ok {
+			out[name] = rs
+		}
+	}
+	return out
+}
+
+// groupReasoningByName is reasoningByName's group half: each group's reasoning
+// is the intersection of its offerable members' results (members ordered by
+// name for a stable default). A member without reasoning empties the group
+// (fail-closed), as does a group with no offerable member.
+func groupReasoningByName(entries []groupOverlayEntry, reasoning map[string]routing.ReasoningSetting) map[string]routing.ReasoningSetting {
+	out := make(map[string]routing.ReasoningSetting, len(entries))
+	for _, e := range entries {
+		members := append([]string{}, e.OrderedOfferableMembers...)
+		sort.Strings(members)
+		settings := make([]routing.ReasoningSetting, 0, len(members))
+		complete := len(members) > 0
+		for _, m := range members {
+			rs, ok := reasoning[m]
+			if !ok {
+				complete = false
+				break
+			}
+			settings = append(settings, rs)
+		}
+		if !complete {
+			continue
+		}
+		if rs, ok := routing.IntersectReasoning(settings); ok {
+			out[e.Name] = rs
 		}
 	}
 	return out

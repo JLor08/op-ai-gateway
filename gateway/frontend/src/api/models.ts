@@ -561,6 +561,9 @@ export type PortalRoute = {
 
 export type ModelOption = {
   id: string;
+  // The reasoning levels the model offers (canonical order) and the level used
+  // when a request names none. Absent when the model has no levels.
+  reasoning?: { levels: string[]; default: string };
   display_name: string;
   flavors: string[];
   // True when this model is currently loaded on at least one reachable
