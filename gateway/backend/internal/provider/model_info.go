@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"op-ai-gateway/internal/routing"
 	"path"
-	"slices"
 	"strings"
 )
 
@@ -297,30 +296,36 @@ func detectCapabilities(body []byte) Capabilities {
 }
 
 // probedReasoningLevels turns /props' reasoning_effort_levels into canonical
-// levels (routing.SortReasoningLevels). Any other entry is dropped and logged
-// at debug level, the rest kept.
+// levels (routing.SortReasoningLevels), each name through
+// routing.NormalizeReasoningLevel. Any other entry is dropped and logged at
+// debug level, the rest kept.
 //
-// off is never produced. /props reports no thinking on/off toggle:
-// chat_template_caps is caps::to_map()'s booleans (supports_tools,
-// supports_reasoning_effort, supports_preserve_reasoning, ...) plus the
-// reasoning_effort_levels / reasoning_effort_rejected arrays, and there is no
-// template default effort field either. llama.cpp's level probe also tries
-// "none", which a template that renders it distinctly lists; that is a
-// reasoning_effort value, not a toggle, so it is dropped here like any other
-// non-canonical name (routing.NormalizeReasoningLevel's none->off alias is
-// for client requests, not for probed levels). off comes only from a manual
-// setting.
+// off comes only from a listed "none". llama.cpp's level probe tries none
+// before minimal..max, and lists it when the template renders it distinctly,
+// i.e. the template has an off case; llama.cpp itself turns a none effort
+// into enable_thinking=false (llama.cpp #32753), which is exactly how off is
+// sent. /props has no other on/off signal: chat_template_caps is
+// caps::to_map()'s booleans (supports_tools, supports_reasoning_effort,
+// supports_preserve_reasoning, ...) plus the reasoning_effort_levels /
+// reasoning_effort_rejected arrays, with no toggle and no template default
+// effort field. A list that normalizes to off alone yields no levels, since
+// off must not be the only level (routing.ValidateReasoningSetting).
 func probedReasoningLevels(raw []any) []string {
 	names := make([]string, 0, len(raw))
 	for _, v := range raw {
-		s, ok := v.(string)
-		if !ok || s == "off" || !slices.Contains(routing.ReasoningLevelOrder, s) {
+		s, _ := v.(string)
+		level, ok := routing.NormalizeReasoningLevel(s)
+		if !ok {
 			slog.Debug("props probe: dropping non-canonical reasoning level", "level", v)
 			continue
 		}
-		names = append(names, s)
+		names = append(names, level)
 	}
-	return routing.SortReasoningLevels(names)
+	levels := routing.SortReasoningLevels(names)
+	if len(levels) == 1 && levels[0] == "off" {
+		return []string{}
+	}
+	return levels
 }
 
 // capVerdict maps a JSON bool to "yes"/"no" and everything else -- absent,

@@ -536,28 +536,35 @@ func TestDetectCapabilitiesDropsUnknownLevel(t *testing.T) {
 	}
 }
 
+// A listed "none" means the template renders the off case distinctly
+// (llama.cpp sends a none effort as enable_thinking=false), so it becomes
+// canonical off; the derived default is never off.
+func TestDetectCapabilitiesListedNoneMeansOff(t *testing.T) {
+	got := detectCapabilities([]byte(propsReasoningCaps(`["none","low","high","xhigh"]`)))
+	want := []string{"off", "low", "high", "xhigh"}
+	if !got.ReasoningProbed || !reflect.DeepEqual(got.ReasoningLevels, want) {
+		t.Fatalf("got probed=%v levels=%v, want probed %v", got.ReasoningProbed, got.ReasoningLevels, want)
+	}
+	if def := routing.ProbedReasoningDefault(got.ReasoningLevels, ""); def != "high" {
+		t.Fatalf("ProbedReasoningDefault(%v) = %q, want high", got.ReasoningLevels, def)
+	}
+}
+
 // /props carries no thinking on/off toggle field (chat_template_caps holds
-// only caps::to_map()'s booleans plus the two level arrays), so the probe
-// never adds off. llama.cpp's level probe also tries "none", and a template
-// that renders it distinctly lists it; that is a reasoning_effort value, not
-// a toggle, and is dropped like any other non-canonical name.
-func TestDetectCapabilitiesNeverAddsOff(t *testing.T) {
-	for name, levels := range map[string]string{
-		"plain levels":     `["low","medium","high"]`,
-		"none is listed":   `["none","low","high"]`,
-		"off is listed":    `["off","low"]`,
-		"disabled listed":  `["disabled","high"]`,
-		"only none listed": `["none"]`,
+// only caps::to_map()'s booleans plus the two level arrays), so off appears
+// only when none is listed -- and a list that is off alone yields no levels.
+func TestDetectCapabilitiesOffOnlyFromListedNone(t *testing.T) {
+	for name, tc := range map[string]struct {
+		levels string
+		want   []string
+	}{
+		"plain levels":     {`["low","medium","high"]`, []string{"low", "medium", "high"}},
+		"only none listed": {`["none"]`, []string{}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := detectCapabilities([]byte(propsReasoningCaps(levels)))
-			if !got.ReasoningProbed {
-				t.Fatalf("ReasoningProbed = false, want true")
-			}
-			for _, l := range got.ReasoningLevels {
-				if l == "off" {
-					t.Fatalf("ReasoningLevels = %v, want no off", got.ReasoningLevels)
-				}
+			got := detectCapabilities([]byte(propsReasoningCaps(tc.levels)))
+			if !got.ReasoningProbed || !reflect.DeepEqual(got.ReasoningLevels, tc.want) {
+				t.Fatalf("got probed=%v levels=%v, want probed %v", got.ReasoningProbed, got.ReasoningLevels, tc.want)
 			}
 		})
 	}
