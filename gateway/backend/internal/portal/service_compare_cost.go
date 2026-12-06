@@ -62,10 +62,13 @@ func (s *Service) CompareModels(ctx context.Context) ([]CompareModelDTO, error) 
 	return out, nil
 }
 
-// compareModelPrice resolves the price of the compare model model.
+// compareModelPrice resolves the price of the compare model model. A model
+// the table does not price, or an override priced at zero both ways (which
+// Lookup returns but CompareModels leaves out), is ErrCompareModelUnknown: a
+// choice the picker hides answers 400, not a cost of 0.
 func (s *Service) compareModelPrice(ctx context.Context, model string) (pricing.Price, error) {
 	p, ok := s.priceTable(ctx).Lookup("", model, "")
-	if !ok {
+	if !ok || !p.Priced() {
 		return pricing.Price{}, ErrCompareModelUnknown
 	}
 	return p, nil

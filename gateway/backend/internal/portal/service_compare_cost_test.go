@@ -15,9 +15,13 @@ import (
 )
 
 // compareTestOverrides prices "cmp" per 1M tokens at input 1, output 2, cache
-// read 0.1, cache write 1.25; "cmp-nowrite" has no cache-write price.
+// read 0.1, cache write 1.25; "cmp-nowrite" has no cache-write price,
+// "cmp-noread" no cache-read price, and "cmp-zero" is priced at zero both
+// ways (no usable price).
 const compareTestOverrides = `{"cmp":{"input":1,"output":2,"cache_read":0.1,"cache_write":1.25},` +
-	`"cmp-nowrite":{"input":1,"output":2,"cache_read":0.1}}`
+	`"cmp-nowrite":{"input":1,"output":2,"cache_read":0.1},` +
+	`"cmp-noread":{"input":1,"output":2,"cache_write":1.25},` +
+	`"cmp-zero":{"input":0,"output":0}}`
 
 func compareTestToken() auth.Token {
 	return auth.Token{UserID: "usr_1", Scopes: []string{"gateway:use"}}
@@ -142,6 +146,37 @@ func TestUsageCompareCostWritesAsInputWithoutWritePrice(t *testing.T) {
 	approx12(t, "r2", rows["r2"].CompareCostUSD, 1000*1e-7+500*1e-6+10*2e-6)
 }
 
+func TestUsageCompareCostReadsAsInputWithoutReadPrice(t *testing.T) {
+	svc := compareTestService(t, compareTestEvents())
+	rows := compareRows(t, svc, usage.Query{CompareModel: "cmp-noread"})
+	// r2 reads 1000 and writes 500: the read is billed at the input price.
+	approx12(t, "r2", rows["r2"].CompareCostUSD, 1000*1e-6+500*1.25e-6+10*2e-6)
+	// r7 keeps its recorded split (read 500, write 400).
+	approx12(t, "r7", rows["r7"].CompareCostUSD, 100*1e-6+500*1e-6+400*1.25e-6+10*2e-6)
+}
+
+// TestUsageCompareModelZeroPriced proves an override priced at zero both ways,
+// which the picker does not list, is refused like an unknown model instead of
+// answering a cost of 0.
+func TestUsageCompareModelZeroPriced(t *testing.T) {
+	svc := compareTestService(t, compareTestEvents())
+	if _, err := svc.Usage(compareTestToken(), usage.Query{CompareModel: "cmp-zero"}); !errors.Is(err, ErrCompareModelUnknown) {
+		t.Fatalf("Usage err = %v, want ErrCompareModelUnknown", err)
+	}
+	if _, err := svc.UsageGroups(compareTestToken(), usage.Query{CompareModel: "cmp-zero"}, "session"); !errors.Is(err, ErrCompareModelUnknown) {
+		t.Fatalf("UsageGroups err = %v, want ErrCompareModelUnknown", err)
+	}
+	models, err := svc.CompareModels(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range models {
+		if m.ID == "cmp-zero" {
+			t.Fatal("CompareModels lists cmp-zero")
+		}
+	}
+}
+
 func TestUsageGroupsCompareCostEqualsRowSum(t *testing.T) {
 	svc := compareTestService(t, compareTestEvents())
 	groups, err := svc.UsageGroups(compareTestToken(), usage.Query{CompareModel: "cmp"}, "session")
@@ -154,15 +189,15 @@ func TestUsageGroupsCompareCostEqualsRowSum(t *testing.T) {
 	for _, g := range groups {
 		rows := compareRows(t, svc, usage.Query{CompareModel: "cmp", SessionIDExact: g.Key, HasSessionIDExact: true})
 		var sum float64
-		var any, estimated bool
+		var metered, estimated bool
 		for _, r := range rows {
 			if r.CompareCostUSD != nil {
 				sum += *r.CompareCostUSD
-				any = true
+				metered = true
 			}
 			estimated = estimated || r.CompareCostEstimated
 		}
-		if !any {
+		if !metered {
 			if g.CompareCostUSD != nil {
 				t.Fatalf("group %q = %v, want nil (no token-metered row)", g.Key, *g.CompareCostUSD)
 			}
@@ -240,6 +275,10 @@ func TestCompareModels(t *testing.T) {
 	// No cache-write price: the effective write price is the input price.
 	if m := byID["cmp-nowrite"]; !near(m.CacheReadPerMTok, 0.1) || !near(m.CacheWritePerMTok, 1) {
 		t.Fatalf("cmp-nowrite prices = %+v, want write billed as input (1)", m)
+	}
+	// No cache-read price: the effective read price is the input price.
+	if m := byID["cmp-noread"]; m.HasCacheRead || !m.HasCacheWrite || !near(m.CacheReadPerMTok, 1) || !near(m.CacheWritePerMTok, 1.25) {
+		t.Fatalf("cmp-noread = %+v, want read billed as input (1) and a write price of 1.25", m)
 	}
 	if len(models) < 10 {
 		t.Fatalf("only %d models; the snapshot models are missing", len(models))

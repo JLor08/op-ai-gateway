@@ -48,7 +48,7 @@ func (t *Table) Lookup(vendor, model, accountPrefix string) (Price, bool) {
 	}
 	for _, c := range candidates {
 		// A snapshot entry priced at zero both ways carries no real price.
-		if p, ok := t.models[c]; ok && (p.InputPerToken != 0 || p.OutputPerToken != 0) {
+		if p, ok := t.models[c]; ok && p.Priced() {
 			return p, true
 		}
 	}
@@ -75,7 +75,7 @@ func (t *Table) Models() []ModelEntry {
 	}
 	out := make([]ModelEntry, 0, len(merged))
 	for id, p := range merged {
-		if p.InputPerToken != 0 || p.OutputPerToken != 0 {
+		if p.Priced() {
 			out = append(out, ModelEntry{ID: id, Price: p})
 		}
 	}
