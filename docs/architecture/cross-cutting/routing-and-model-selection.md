@@ -1555,7 +1555,10 @@ and change no routing: after resolution `applyReasoningPolicy` asks whether the
 target's effective kind (`Target.Provider`, or `Target.LiveProgressSpecType` for
 a `server_agent` application) is `llama_cpp`, `vllm` or `llama_swap`, reads the
 routed mapping's reasoning row (`Target.RouteID`) and maps the requested effort
-onto its levels; there is no token switch ([API Compatibility &
+onto its levels, or applies the row's default when none is requested. A
+re-resolve (a gone agent instance re-selected onto another mapping) resolves the
+effort afresh from the client's request against the new mapping; there is no
+token switch ([API Compatibility &
 Inference §9.2](compatibility-and-inference.md#92-per-model-reasoning-levels)).
 
 ### 2.5 The voice filter (speech only, fail-open)

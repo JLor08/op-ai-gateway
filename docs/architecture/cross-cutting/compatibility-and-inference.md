@@ -4034,7 +4034,8 @@ included, is not a mapping view and never receives an alias.
 ### 9.2 Per-model reasoning levels
 
 Every chat-template-driven local mapping carries its own **reasoning setting**:
-an ordered list of the levels the model accepts, a default and a source. The
+an ordered list of the levels the model accepts, an optional default and a
+source. The
 gateway publishes it in the model listings, reads the reasoning effort from every
 request format, maps it onto the levels of the mapping the request was routed to
 and delivers it in the one form the backend accepts. It replaces the per-token
@@ -4062,8 +4063,8 @@ reliable per-level effort and is out of scope.
 (`internal/routing/reasoning.go`). The order is
 `off < minimal < low < medium < high < xhigh < max`. On input `none` and
 `disabled` are aliases of `off`; any other unknown string is "no request", so the
-model default applies. A requested level is mapped onto the mapping's levels `L`
-by `MapReasoningLevel`:
+mapping's default applies when it has one. A requested level is mapped onto the
+mapping's levels `L` by `MapReasoningLevel`:
 
 - in `L`: used as it is;
 - `off` and `L` has no `off`: the lowest level of `L`;
@@ -4071,11 +4072,23 @@ by `MapReasoningLevel`:
   **higher** one on a tie (`medium` on Qwen 4 becomes `high`; `max` above `L`
   becomes the highest level, `minimal` below it the lowest non-`off` level).
 
-A mapped level that differs from the requested one writes one structured debug
-log line (requested, applied, mapping, model). A setting is valid when its levels
-are canonical, unique and in canonical order, the default is one of them and
-`off` is not the only level (`ValidateReasoningSetting`); empty levels mean "no
-reasoning" and carry an empty default.
+**The default is optional and means "what runs when no effort is requested".**
+`ResolveReasoningLevel` picks the level a covered mapping is sent: the request
+mapped as above when it names a known level, otherwise (nothing requested, or an
+unknown string) the mapping's default, and nothing at all when the mapping has
+no default. A published default is therefore a promise the gateway keeps by
+sending it; a mapping without one sends nothing and the backend's own template
+default applies, which the gateway cannot see.
+
+An applied level that differs from the requested one (mapped, or a default
+applied where none was requested) writes one structured debug log line
+(requested, applied, mapping, model). The requested effort is logged as
+`ReasoningLogLevel` gives it: the canonical level, `unset`, or `unknown`, never
+the raw client string. A setting is valid when its levels are canonical, unique
+and in canonical order, `off` is not the only level and a non-empty default is
+one of the levels (`ValidateReasoningSetting`); empty levels mean "no reasoning"
+and carry an empty default. The store also refuses a source other than `manual`
+or `llama_cpp_props` (`ValidateReasoningSource`).
 
 **Where the setting lives and where it comes from.** One row per mapping in
 `model_mapping_reasoning` (migration 125, [Data
@@ -4091,19 +4104,27 @@ always wins over a probe by the same rank rule as the capability verdicts.
   `NormalizeReasoningLevel`, so a probed `none` becomes `off` (llama.cpp turns
   `none` into `enable_thinking=false`, which makes Qwen 4's off automatic); any
   other name outside the canonical list is dropped and logged and the rest is
-  kept. `/props` has **no template-default or thinking-toggle field**, so the
-  probe default is `ProbedReasoningDefault(levels, "")`: the highest level up to
-  `high`, else the lowest non-`off` level, and **never `off`**, because a probe
-  must not disable thinking by default; `off` comes only from a listed `none` or
-  from a manual entry. A probe writes nothing when the document carries no
+  kept. `/props` has **no template-default or thinking-toggle field**, so a
+  probed row stores **no default**: deriving one would make the gateway send a
+  level on every request that names none, overriding the template's own
+  default with a guess. `off` comes only from a listed `none` or from a manual
+  entry. A probe writes nothing when the document carries no
   `reasoning_effort_levels` (an older build leaves the setting unknown), and a
   probed empty list is stored as "no reasoning". A row stays after a backend
-  downgrade (by design) and its `checked_at` moves only when the result changes.
+  downgrade (by design) and its `checked_at` moves only when the result
+  changes; a probed row an earlier build stored with a derived default is
+  rewritten without one by the next probe.
+  On the `{model}` probe path (llama-swap and agent-managed runtimes behind the
+  agent router) only models loaded at probe time are asked, so a model that was
+  never loaded has **no row** and, being fail-closed, no levels until it is
+  loaded once or an operator enters them.
 - *Manual.* The mapping form (`mapping` create/update API
   `reasoning: {"mode": "auto"|"levels"|"none", "levels": [...], "default": "..."}`)
   offers **automatisch** (deletes the row so the next probe may write),
-  **Stufen festlegen** (a manual ordered list plus a default) and **kein
-  Reasoning** (a manual row with empty levels that no probe overwrites). Mode
+  **Stufen festlegen** (a manual ordered list plus an optional default, which
+  starts as „Wie Vorlage (nicht gesetzt)“ and is sent when a client requests no
+  level) and **kein Reasoning** (a manual row with empty levels that no probe
+  overwrites). The form refuses „Aus“ alone, as the backend does. Mode
   `auto` is accepted on every kind, which clears a stale row; `levels` and `none`
   are refused on an uncovered kind (`mapping.reasoning_unsupported_kind`).
 
@@ -4127,21 +4148,23 @@ format with no token switch: OpenAI chat `reasoning_effort`, Responses
 `reasoning.effort`, Anthropic `output_config.effort` and Anthropic
 `thinking: {"type":"disabled"}` read as `off`; `output_config.effort` outranks
 `thinking`. After routing picked the mapping, `applyReasoningPolicy`
-(`internal/gateway/chat_template_effort_policy.go`) edits the **upstream copy**
+(`internal/gateway/reasoning_policy.go`) edits the **upstream copy**
 of the request (like `applyAnthropicCachePolicy`, so nothing leaks into the
 response echo or the usage record):
 
 | Target | Result |
 |---|---|
-| covered, mapping has levels | the requested level is mapped; a request that is no known level is dropped and the model default applies |
+| covered, mapping has levels | the requested level is mapped; a request that is no known level counts as no request |
+| covered, levels, no (usable) request, mapping has a default | the default is sent as if it had been requested |
+| covered, levels, no (usable) request, no default | nothing is sent; the backend's own default applies |
 | covered, no levels (explicit "none", never probed, unreadable row, no store) | the requested effort is **dropped**, so a value the backend does not know can never make it fail |
-| covered, no effort requested | nothing is sent; no default is invented |
 | not covered | an effort that came from the chat `reasoning_effort` or from Anthropic `output_config` / `thinking` is cleared (those fields were not read before, forwarding them would change vendor cost and behavior); a Responses `reasoning.effort` and an internally set effort (decision emulation) are left as they are |
 
 The mapping is read through `reasoningFor` (`reasoning_resolve.go`), **uncached**:
 one primary-key lookup (about 10 microseconds on SQLite, one query on PostgreSQL)
-per covered request that carries an effort, and per covered JSON native
-passthrough relay. Reading it live makes an operator's manual change apply to the
+per covered translate request (with or without an effort, since a default can
+apply to either), and per covered JSON native passthrough relay whose answer can
+change the body (see below). Reading it live makes an operator's manual change apply to the
 very next request, and the request path already makes a couple of dozen routing
 reads. Any not-ok read (no row, no store, a read error logged at warn) is treated
 like empty levels: the effort is dropped, never forwarded unmapped.
@@ -4153,13 +4176,27 @@ form the backend accepts:
   (internal directive `ReasoningEffortViaTemplateKwargs`, `json:"-"`, never
   parsed from or serialized to a client body) **plus** the top-level
   `reasoning_effort`; never `enable_thinking`;
-- `off`: `chat_template_kwargs.enable_thinking = false` only, with no
-  `reasoning_effort` in the kwargs and none at the top level. A top-level
+- `off`: `chat_template_kwargs.enable_thinking = false`, with no level in the
+  kwargs. To a **llama.cpp** kind (direct, or agent-managed with spec type
+  `llama_cpp`; `routing.KindTakesTopLevelNoneForOff`, directive
+  `ReasoningOffTopLevelNone`) the top-level `reasoning_effort: "none"` goes with
+  it. llama.cpp's server (`oaicompat_chat_params_parse` in
+  `tools/server/server-common.cpp`) turns a top-level `none` into
+  `enable_thinking = false` itself and, when the template's probed
+  `reasoning_effort_levels` list `none` (Qwen 4), also sets the kwargs
+  `reasoning_effort` to `none`, the off case such a template renders; for a
+  template that does not list it, it removes any kwargs `reasoning_effort`.
+  enable_thinking alone does not reach a template that reads its off case from
+  the effort variable. vLLM validates `reasoning_effort` against its own enum
+  and llama-swap may front vLLM, so both get the kwargs alone. A top-level
   `reasoning_effort` of `off` is **never forwarded**, whatever the target,
   because `off` is not a value any backend knows.
 
-llama.cpp rejects `enable_thinking: false` together with an effort, which is why
-the two forms are exclusive.
+llama.cpp rejects `enable_thinking: false` together with a level, which is why
+a level and `enable_thinking: false` are exclusive (the top-level `none` is not
+a level: llama.cpp reads it as off). That llama.cpp renders Qwen 4's off case
+this way is established from its source, not yet on hardware (see [Risks &
+Technical Debt](../11-risks-and-technical-debt.md)).
 
 **Native passthrough.** `proxyNative` makes at most three edits to a relayed
 body: the `model` rewrite, llama.cpp's `timings_per_token` (§6) and this one
@@ -4173,27 +4210,44 @@ Anthropic `output_config.effort`, a top-level `reasoning_effort` and a client
 agree after normalisation (`none` equals `off`), else
 `400 messages.invalid_output_config`; so `medium` in both fields is consistent
 and then mapped. Anthropic `thinking: {"type":"disabled"}` counts as `off` only
-when none of those fields carries a value. Once a level is requested, **all four
-effort fields are removed** (an object that becomes empty is dropped, other keys
-stay) and only the mapped result is written: `chat_template_kwargs.reasoning_effort`
-for a level, `chat_template_kwargs.enable_thinking = false` for `off`, nothing
-when the mapping has no levels or the request is no known level. Rules:
+when none of those fields carries a value. **All four effort fields are always
+removed** when present (an object that becomes empty is dropped, other keys
+stay), and only the resolved result is written: `chat_template_kwargs.reasoning_effort`
+for a level, `chat_template_kwargs.enable_thinking = false` for `off` (plus the
+top-level `reasoning_effort: "none"` for a llama.cpp kind, as on translation),
+nothing when the mapping has no levels or neither a usable request nor a
+default applies. Rules:
 
+- **The default** is written when the client requests nothing on a **Responses
+  or Messages** relay (the coding-agent passthrough); other JSON relays
+  (decisions, System One, images, speech) get only what the client asked for.
+- **Cost.** The body is decoded first; the mapping row is read only when its
+  answer can change the body: a level was requested, or a default may apply
+  (every Responses or Messages relay without a client `enable_thinking` off).
+  A body naming no effort on any other relay costs no read.
 - A `thinking: {"type":"disabled"}` is removed **only when the gateway writes a
-  value** into `chat_template_kwargs` (llama.cpp's Messages endpoint would turn
-  it into `enable_thinking=false` beside the written effort, the conflict
-  templates reject). When nothing is written it stays as the client sent it: on
-  a mapping without levels it is the client's own native off switch for a model
-  that knows only `enable_thinking`. `thinking` of any other type is always
-  forwarded.
-- A client-supplied `chat_template_kwargs.enable_thinking` is the client's own
-  choice and is left as sent; the gateway adds no effort then.
-- A body with no effort field and no `thinking: disabled` is forwarded as sent.
+  value** into `chat_template_kwargs` (llama.cpp's Anthropic converter may, on
+  some builds, turn it into `enable_thinking=false` beside the written level,
+  the conflict templates reject). When nothing is written it stays as the
+  client sent it: on a mapping without levels it is the client's own native off
+  switch for a model that knows only `enable_thinking`. `thinking` of any other
+  type is always forwarded.
+- A client-supplied `chat_template_kwargs.enable_thinking` (`null` counts as
+  absent) stays as sent, and the effort fields are still removed. `false` (or
+  any other non-null value that is not `true`) means nothing more is written
+  and the row is not read, since a level beside it is the conflict llama.cpp
+  rejects; `true` gets the resolved level written beside it, except `off`,
+  which the client's explicit `true` outranks.
+- A body with no effort field and no `thinking: disabled`, on a relay where no
+  default applies, is forwarded as sent.
 
 The 400s are the native relay's own pre-dispatch refusal
 (`messages.invalid_output_config`): a non-string `output_config.effort`, a
-`chat_template_kwargs` that is present, not `null` and not an object while a
-level is requested, and two effort fields that disagree. They are written with
+`chat_template_kwargs` that is present, not `null` and not an object when a
+level the client requested is about to be written into it (a default is simply
+not written there, and with nothing to write the value is the client's own
+business), and two effort fields that disagree (a non-string value conflicts
+with any other value, even a second non-string one under the same key name). They are written with
 `writeJSONCaptured` and recorded as a failed usage row against the resolved
 target, so they appear in Activity and Logs; they run before the
 running-connections row is added and before anything is sent upstream, and the
@@ -4208,9 +4262,9 @@ native path and refused by the translate parser. The asymmetry is immaterial to
 a real client, whose effort is always a well-formed string. A JSON `null`
 `chat_template_kwargs.reasoning_effort` counts as no value.
 
-**Every covered JSON native passthrough body is decoded and re-marshalled**
-(`json.Decoder` with `UseNumber`), because the gateway cannot know it has nothing
-to rewrite without reading it. The result is value-identical, not byte-identical:
+**Every covered JSON native passthrough body is decoded**, and re-marshalled
+when the rewrite changes it (`json.Decoder` with `UseNumber`), because the
+gateway cannot know it has nothing to rewrite without reading it. The result is value-identical, not byte-identical:
 keys may reorder and `<`, `>` and `&` are HTML-escaped, while numbers stay
 lossless. The rewrite is a pure function that returns a **fresh** slice and never
 writes into the client's bytes (`rel.raw`), which are read again after dispatch
@@ -4224,26 +4278,33 @@ through the same mapping when its target is a covered kind.
 
 **Publishing the setting.** `GET /v1/models` and the LM Studio listing add
 `"reasoning": {"levels": [...], "default": "..."}` to a model row that has levels;
-the key is absent otherwise. A model offered by several mappings shows the
+the key is absent otherwise, and `default` is omitted when the model has none. A model offered by several mappings shows the
 **intersection** of their levels in canonical order; an empty intersection means
 no `reasoning` key. Aggregation is **fail-closed**, like Vision and Image: a
 covered mapping with no row (unknown) or with an explicit "none" empties the
 intersection, so an older backend build is fixed by entering its levels by hand;
 mappings of uncovered kinds do not take part. The default is the common default
-when all mappings agree, else the intersection level nearest to the first
-member's default by the mapping rule (`IntersectReasoning`). For a **model
+when all mappings agree on a non-empty one; otherwise the first mapping's (lowest
+id) default mapped onto the intersection by the mapping rule, or none when the
+first mapping has none (`IntersectReasoning`). For a **model
 group** the intersection runs over its members in the group's own priority order
 (`OrderedOfferableMembers`), not alphabetically, so the first member's default
-steers the group's; a member with no covered view empties the whole group. The
+(or its lack of one) steers the group's; a member with no covered view empties the whole group. The
 portal's `ModelDTO` carries the same aggregate (`/api/portal/models`), which
-feeds the chat's reasoning select and `/v1/models`. The chat stores the choice in
+feeds the chat's reasoning select and `/v1/models`. The select's empty entry is
+„Standard des Modells (<level>)“ when the model publishes a default and plain
+„Standard des Modells“ when it does not. The chat stores the choice in
 the run settings and `PrepareChatRun` clears a stored level the chat's current
 model (the run-as token's view) does not offer, so it self-heals.
 
 **gateway-connect.** The Codex catalog takes `supported_reasoning_levels`
 (`off` becomes Codex's `none`), `default_reasoning_level` and
 `supports_reasoning_effort_updates` from `/v1/models` `reasoning`; the former
-hard-coded Qwen 3.8 name rule is gone. When the gateway reports **no**
+hard-coded Qwen 3.8 name rule is gone. Without a published default (absent,
+empty, or not offered) the entry gets `default_reasoning_level: null` and keeps
+its levels, with no fallback guess, so Codex sends no effort until the user
+picks one; Codex accepts such a catalog (pinned by an integration test against
+the real CLI). When the gateway reports **no**
 `reasoning` for a model, an existing catalog entry **keeps its previous levels**
 (the same "preserve local settings" rule as for other local edits), so after the
 gateway stops reporting reasoning, or after levels change, re-run the update.
@@ -4256,7 +4317,8 @@ existing clients do not break. The portal toggles are gone, and a token with the
 flag behaves exactly like one without.
 
 **The on/off contract.** Without a reasoning row for a covered target nothing is
-forwarded (the model's own default applies), and every uncovered target behaves
+forwarded (the model's own default applies), a row without a default sends
+nothing when nothing is requested, and every uncovered target behaves
 as before the feature, apart from the clearing of the newly read effort sources
 described above. Routing, model permissions, quotas and requested-versus-served
 attribution are untouched, and a passthrough route is never forced into
@@ -4267,8 +4329,10 @@ sd.cpp are out of scope, and so are a reasoning budget (`budget_tokens`) and a
 graphical effort control in Claude Desktop. The upstream model must itself honor
 the level: the gateway delivers a value, it does not make a model reason
 differently. Backends that report no `reasoning_effort_levels` in `/props` need
-the levels entered by hand, and a stale probe after a backend upgrade persists
-until the next app-health cycle.
+the levels entered by hand, a model on the `{model}` probe path that was never
+loaded has none until it is, a probed row publishes no default until an
+operator sets one, and a stale probe after a backend upgrade persists until the
+next app-health cycle.
 
 ### 9.3 Claude Code usage-limit display
 
