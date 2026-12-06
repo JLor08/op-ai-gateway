@@ -255,11 +255,27 @@ func (s *Service) PriceListStatus(ctx context.Context, principal auth.Token) (Pr
 // PriceListModels lists every model of the active price list (including those
 // priced at zero) with its admin override, plus the overrides whose id is not
 // in the list, sorted by id. Admin only.
+//
+// Unlike priceTable, this is strict: the admin editor writes back the whole
+// override set it sees here, so a failed settings read or unparseable stored
+// overrides are errors, never "no overrides" (one save would then wipe them).
 func (s *Service) PriceListModels(ctx context.Context, principal auth.Token) ([]PriceListModelDTO, error) {
 	if !isSystem(principal) {
 		return nil, ErrPrincipalForbidden
 	}
-	e := s.priceTable(ctx).Entries()
+	var rawOverrides string
+	if s.settings != nil {
+		values, err := s.settings.SystemSettings(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read vendor model price overrides: %w", err)
+		}
+		rawOverrides = values[vendorModelPriceOverridesKey]
+	}
+	if _, err := pricing.ParseOverrides(rawOverrides); err != nil {
+		return nil, fmt.Errorf("stored vendor model price overrides: %w", err)
+	}
+	list, hasList := s.activePriceList(ctx)
+	e := s.buildPriceTable(rawOverrides, list, hasList).Entries()
 	byID := make(map[string]*PriceListModelDTO, len(e.List)+len(e.Overrides))
 	for id, p := range e.List {
 		byID[id] = &PriceListModelDTO{ID: id, List: priceListModelPrices(p)}

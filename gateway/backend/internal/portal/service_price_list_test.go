@@ -238,6 +238,30 @@ func TestPriceTableIsMemoised(t *testing.T) {
 	}
 }
 
+// The editor writes back the override set it reads here, so a failed settings
+// read or unparseable stored overrides must be errors, not "no overrides".
+func TestPriceListModelsFailsOnSettingsReadError(t *testing.T) {
+	svc, _ := priceListService(t)
+	svc.settings = &failingSettings{SystemSettingsStore: svc.settings, fail: true}
+	if _, err := svc.PriceListModels(context.Background(), systemToken()); err == nil {
+		t.Fatal("PriceListModels = nil error on a failed settings read, want an error")
+	}
+}
+
+func TestPriceListModelsFailsOnUnparseableStoredOverrides(t *testing.T) {
+	svc, _ := priceListService(t)
+	if err := svc.settings.SetSystemSetting(context.Background(), vendorModelPriceOverridesKey, "{not json", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PriceListModels(context.Background(), systemToken()); err == nil {
+		t.Fatal("PriceListModels = nil error on invalid stored overrides, want an error")
+	}
+	// Pricing reads stay fail-soft.
+	if svc.priceTable(context.Background()) == nil {
+		t.Fatal("priceTable must still fall back")
+	}
+}
+
 func TestPriceListModels(t *testing.T) {
 	svc, _ := priceListService(t)
 	ctx := context.Background()
