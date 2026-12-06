@@ -561,9 +561,6 @@ export type PortalRoute = {
 
 export type ModelOption = {
   id: string;
-  // The reasoning levels the model offers (canonical order) and the level used
-  // when a request names none. Absent when the model has no levels.
-  reasoning?: { levels: string[]; default: string };
   display_name: string;
   flavors: string[];
   // True when this model is currently loaded on at least one reachable
@@ -585,6 +582,9 @@ export type ModelOption = {
   visibility?: ModelVisibility;
   // True when this "model" is actually a model group (synthetic offered name).
   is_group?: boolean;
+  // The reasoning levels the model offers (canonical order) and the level used
+  // when a request names none. Absent when the model has no levels.
+  reasoning?: { levels: string[]; default: string };
   // True when this model — and, for a group, EVERY offered member — is
   // vision-capable (accepts image input). The backend AND-aggregates this
   // across all offering mappings/members (fail-closed).

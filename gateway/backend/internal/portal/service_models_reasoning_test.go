@@ -5,6 +5,7 @@ package portal
 
 import (
 	"context"
+	"errors"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"reflect"
@@ -107,5 +108,42 @@ func TestModelsReasoningGroupIntersectsMembers(t *testing.T) {
 	}
 	if r := byID["g-bad"].Reasoning; r != nil {
 		t.Fatalf("g-bad reasoning = %#v, want nil (a member without levels)", r)
+	}
+}
+
+// A group's default follows its member priority, not the member names: zz is
+// first in priority (default low), aa second (default high).
+func TestModelsReasoningGroupDefaultFollowsPriority(t *testing.T) {
+	rs := routing.NewMemoryStore()
+	offerReasoningMapping(t, rs, "a", "zz", routing.ProviderLlamaCPP, &routing.ReasoningSetting{Levels: levels("low", "high"), Default: "low"})
+	offerReasoningMapping(t, rs, "b", "aa", routing.ProviderLlamaCPP, &routing.ReasoningSetting{Levels: levels("low", "high"), Default: "high"})
+	offerGroup(t, rs, "grp_p", "g-prio", "zz", "aa")
+	got := reasoningModels(t, rs)["g-prio"].Reasoning
+	want := &ModelReasoningDTO{Levels: levels("low", "high"), Default: "low"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reasoning = %#v, want %#v", got, want)
+	}
+}
+
+type failingReasoningStore struct {
+	*routing.MemoryStore
+	err error
+}
+
+func (f *failingReasoningStore) MappingReasoningForMappings(context.Context, []string) (map[string]routing.ReasoningSetting, error) {
+	return nil, f.err
+}
+
+// A failing reasoning read still lists the models, with no reasoning anywhere.
+func TestModelsReasoningReadFailureIsFailClosed(t *testing.T) {
+	rs := routing.NewMemoryStore()
+	offerReasoningMapping(t, rs, "a", "qwen", routing.ProviderLlamaCPP, &routing.ReasoningSetting{Levels: levels("low", "high"), Default: "high"})
+	svc := offerSvc(&failingReasoningStore{MemoryStore: rs, err: errors.New("reasoning store down")}, nil)
+	got, ok := modelsByID(svc.Models(context.Background(), auth.Token{UserID: "usr_1"}))["qwen"]
+	if !ok {
+		t.Fatal("qwen missing from the listing")
+	}
+	if got.Reasoning != nil {
+		t.Fatalf("reasoning = %#v, want nil", got.Reasoning)
 	}
 }

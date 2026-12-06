@@ -4008,14 +4008,14 @@ func reasoningByName(views []mappingView, rows map[string]routing.ReasoningSetti
 }
 
 // groupReasoningByName is reasoningByName's group half: each group's reasoning
-// is the intersection of its offerable members' results (members ordered by
-// name for a stable default). A member without reasoning empties the group
+// is the intersection of its offerable members' results, taken in the group's
+// own priority order (OrderedOfferableMembers), so the default follows the
+// highest-priority member. A member without reasoning empties the group
 // (fail-closed), as does a group with no offerable member.
 func groupReasoningByName(entries []groupOverlayEntry, reasoning map[string]routing.ReasoningSetting) map[string]routing.ReasoningSetting {
 	out := make(map[string]routing.ReasoningSetting, len(entries))
 	for _, e := range entries {
-		members := append([]string{}, e.OrderedOfferableMembers...)
-		sort.Strings(members)
+		members := e.OrderedOfferableMembers
 		settings := make([]routing.ReasoningSetting, 0, len(members))
 		complete := len(members) > 0
 		for _, m := range members {
