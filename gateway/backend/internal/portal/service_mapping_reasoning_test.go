@@ -88,6 +88,21 @@ func TestCreateMappingWithManualReasoning(t *testing.T) {
 	}
 }
 
+// A manual row's default is optional ("Wie Vorlage (nicht gesetzt)"): levels
+// without a default are stored and reported with an empty default, so a
+// request naming no effort sends none.
+func TestCreateMappingWithManualLevelsWithoutDefault(t *testing.T) {
+	f := newReasoningTestFixture(t, routing.ProviderLlamaCPP)
+	dto := f.createMapping(t, "qwen", &MappingReasoningInput{Mode: "levels", Levels: []string{"low", "high"}})
+	rs, ok := f.storedReasoning(t, dto.ID)
+	if !ok || !slices.Equal(rs.Levels, []string{"low", "high"}) || rs.Default != "" || rs.Source != routing.CapabilitySourceManual {
+		t.Fatalf("stored reasoning = %+v (ok %v), want manual low/high without a default", rs, ok)
+	}
+	if dto.Reasoning == nil || dto.Reasoning.Default != "" || !slices.Equal(dto.Reasoning.Levels, []string{"low", "high"}) {
+		t.Fatalf("create response reasoning = %+v, want low/high without a default", dto.Reasoning)
+	}
+}
+
 func TestUpdateMappingReasoningAutoDeletesRow(t *testing.T) {
 	f := newReasoningTestFixture(t, routing.ProviderVLLM)
 	dto := f.createMapping(t, "m", &MappingReasoningInput{Mode: "levels", Levels: []string{"low", "high"}, Default: "low"})
@@ -165,7 +180,6 @@ func TestMappingReasoningInvalidRejected(t *testing.T) {
 		{"duplicate", MappingReasoningInput{Mode: "levels", Levels: []string{"low", "low"}, Default: "low"}, routing.ErrReasoningLevelOrder},
 		{"unknown level", MappingReasoningInput{Mode: "levels", Levels: []string{"low", "turbo"}, Default: "low"}, routing.ErrReasoningLevelInvalid},
 		{"default not offered", MappingReasoningInput{Mode: "levels", Levels: []string{"low", "high"}, Default: "medium"}, routing.ErrReasoningDefaultInvalid},
-		{"empty default", MappingReasoningInput{Mode: "levels", Levels: []string{"low", "high"}}, routing.ErrReasoningDefaultInvalid},
 		{"off only", MappingReasoningInput{Mode: "levels", Levels: []string{"off"}, Default: "off"}, routing.ErrReasoningOffOnly},
 		{"levels mode without levels", MappingReasoningInput{Mode: "levels"}, ErrMappingReasoningLevelsRequired},
 		{"unknown mode", MappingReasoningInput{Mode: "manual"}, ErrMappingReasoningModeInvalid},

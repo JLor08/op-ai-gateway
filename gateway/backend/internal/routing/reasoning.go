@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -32,6 +33,23 @@ var (
 	ErrReasoningOffOnly        = &ReasoningValidationError{"„Aus“ darf nicht die einzige Reasoning-Stufe sein."}
 )
 
+// ErrReasoningSourceInvalid rejects a reasoning row whose source is neither
+// CapabilitySourceManual nor CapabilitySourceLlamaCppProps. Sources are set by
+// the gateway itself (the mapping API and the /props probe), never by a
+// client, so this is a programming error rather than a user-facing one.
+var ErrReasoningSourceInvalid = errors.New("routing: reasoning source must be manual or llama_cpp_props")
+
+// ValidateReasoningSource checks a reasoning row's source before a store
+// writes it: manual or llama_cpp_props, nothing else (the rank guard would
+// otherwise rank an unknown source lowest and store it silently).
+func ValidateReasoningSource(source string) error {
+	switch source {
+	case CapabilitySourceManual, CapabilitySourceLlamaCppProps:
+		return nil
+	}
+	return ErrReasoningSourceInvalid
+}
+
 // reasoningRank returns the canonical rank of a level, or -1 if unknown.
 func reasoningRank(level string) int {
 	return slices.Index(ReasoningLevelOrder, level)
@@ -51,8 +69,10 @@ func NormalizeReasoningLevel(s string) (string, bool) {
 }
 
 // ValidateReasoningSetting checks that levels are canonical, unique and in
-// canonical order, the default is one of them, off is not the only level, and
-// empty levels come with an empty default.
+// canonical order, off is not the only level, a non-empty default is one of
+// the levels, and empty levels come with an empty default. An empty default
+// with levels is valid: it means "no default", so a request without an
+// effort sends none and the backend's own default applies.
 func ValidateReasoningSetting(rs ReasoningSetting) error {
 	if len(rs.Levels) == 0 {
 		if rs.Default != "" {
@@ -74,7 +94,7 @@ func ValidateReasoningSetting(rs ReasoningSetting) error {
 	if len(rs.Levels) == 1 && rs.Levels[0] == "off" {
 		return ErrReasoningOffOnly
 	}
-	if !slices.Contains(rs.Levels, rs.Default) {
+	if rs.Default != "" && !slices.Contains(rs.Levels, rs.Default) {
 		return ErrReasoningDefaultInvalid
 	}
 	return nil
@@ -123,45 +143,45 @@ func MapReasoningLevel(requested string, levels []string) (string, bool) {
 	return best, true
 }
 
-// ProbedReasoningDefault picks the default for probed levels: the template
-// default if offered (off only when the template itself says so), else the
-// highest non-off level up to high, else the lowest non-off level. It never
-// derives off, which would silently disable thinking by default.
-func ProbedReasoningDefault(levels []string, templateDefault string) string {
-	if len(levels) == 0 {
-		return ""
+// ResolveReasoningLevel is the level a covered mapping is sent for a request:
+// the requested level mapped onto rs.Levels (MapReasoningLevel) when it is a
+// known level; otherwise -- nothing requested, or an unknown string, which
+// counts as no request -- the mapping's default, when it has one. ok is false
+// when rs has no levels, or nothing applies (no usable request and no
+// default): the gateway then sends no effort and the backend's own default
+// applies.
+func ResolveReasoningLevel(requested string, rs ReasoningSetting) (string, bool) {
+	if len(rs.Levels) == 0 {
+		return "", false
 	}
-	if templateDefault != "" && slices.Contains(levels, templateDefault) {
-		return templateDefault
+	if applied, ok := MapReasoningLevel(requested, rs.Levels); ok {
+		return applied, true
 	}
-	highRank := reasoningRank("high")
-	best, bestRank := "", -1
-	lowest, lowestRank := "", len(ReasoningLevelOrder)
-	for _, l := range levels {
-		r := reasoningRank(l)
-		if r < 0 {
-			continue
-		}
-		if l == "off" {
-			continue
-		}
-		if r <= highRank && r > bestRank {
-			best, bestRank = l, r
-		}
-		if r < lowestRank {
-			lowest, lowestRank = l, r
-		}
+	if rs.Default == "" {
+		return "", false
 	}
-	if best != "" {
-		return best
+	return MapReasoningLevel(rs.Default, rs.Levels)
+}
+
+// ReasoningLogLevel is a requested effort as it may be logged: the canonical
+// level, "unset" for none, and "unknown" for anything else -- never the raw
+// client string, which is unbounded and client-controlled.
+func ReasoningLogLevel(requested string) string {
+	if strings.TrimSpace(requested) == "" {
+		return "unset"
 	}
-	return lowest
+	if level, ok := NormalizeReasoningLevel(requested); ok {
+		return level
+	}
+	return "unknown"
 }
 
 // IntersectReasoning folds settings (ordered by mapping ID by the caller)
 // into the levels all of them offer. It returns false if any entry has empty
 // levels or the intersection is empty. The default is the common default when
-// all agree, else the intersection level nearest to the first entry's default.
+// all agree and it is non-empty; otherwise the first entry's default mapped
+// onto the intersection (nearest level, MapReasoningLevel), or none when the
+// first entry has no default.
 func IntersectReasoning(settings []ReasoningSetting) (ReasoningSetting, bool) {
 	if len(settings) == 0 {
 		return ReasoningSetting{}, false
@@ -181,12 +201,8 @@ func IntersectReasoning(settings []ReasoningSetting) (ReasoningSetting, bool) {
 		return ReasoningSetting{}, false
 	}
 	def := settings[0].Default
-	if !agree || !slices.Contains(inter, def) {
-		if m, ok := MapReasoningLevel(settings[0].Default, inter); ok {
-			def = m
-		} else {
-			def = ProbedReasoningDefault(inter, "")
-		}
+	if def != "" && (!agree || !slices.Contains(inter, def)) {
+		def, _ = MapReasoningLevel(def, inter)
 	}
 	return ReasoningSetting{Levels: inter, Default: def}, true
 }
@@ -217,6 +233,20 @@ func KindUsesChatTemplateKwargs(kind string) bool {
 		return true
 	}
 	return false
+}
+
+// KindTakesTopLevelNoneForOff reports whether an effective upstream kind gets
+// the top-level reasoning_effort "none" beside
+// chat_template_kwargs.enable_thinking=false when off is sent: llama.cpp only.
+// llama.cpp's server turns a top-level none into enable_thinking=false and,
+// for a template that lists none among its levels (Qwen 4), also sets the
+// kwargs reasoning_effort to none, the off case such a template renders
+// (tools/server/server-common.cpp). vLLM validates reasoning_effort against
+// its own enum, and llama-swap may front vLLM, so both get the kwargs alone.
+// Exact equality, relying on RuntimeSpecTypeLlamaCpp spelling the same string
+// as ProviderLlamaCPP.
+func KindTakesTopLevelNoneForOff(kind string) bool {
+	return kind == ProviderLlamaCPP
 }
 
 // EffectiveMappingKind is a mapping's effective upstream kind, the string

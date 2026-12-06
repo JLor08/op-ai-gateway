@@ -107,7 +107,8 @@ func scanReasoningRowsInto(rows *sql.Rows, out map[string]routing.ReasoningSetti
 	return nil
 }
 
-// UpsertMappingReasoning validates rs and writes it, replacing the mapping's
+// UpsertMappingReasoning validates rs and its source
+// (routing.ValidateReasoningSource) and writes it, replacing the mapping's
 // row only when the incoming source's rank is at least the stored one's
 // (capabilityRankCase, the same backstop as UpsertMappingCapabilities), so a
 // probe never overwrites a manual row. A refused write is a silent no-op. An
@@ -115,6 +116,9 @@ func scanReasoningRowsInto(rows *sql.Rows, out map[string]routing.ReasoningSetti
 // references model_mappings), mirroring MemoryStore's ErrNotFound.
 func (s *SQLiteStore) UpsertMappingReasoning(ctx context.Context, mappingID string, rs routing.ReasoningSetting) error {
 	if err := routing.ValidateReasoningSetting(rs); err != nil {
+		return err
+	}
+	if err := routing.ValidateReasoningSource(rs.Source); err != nil {
 		return err
 	}
 	levels, err := json.Marshal(append([]string{}, rs.Levels...))

@@ -16,8 +16,8 @@ const (
 	// MappingReasoningModeAuto deletes the mapping's reasoning row, so the
 	// app-health /props probe's value (or unknown) applies again.
 	MappingReasoningModeAuto = "auto"
-	// MappingReasoningModeLevels stores the stated levels and default as a
-	// manual row, which no probe overwrites.
+	// MappingReasoningModeLevels stores the stated levels and the optional
+	// default as a manual row, which no probe overwrites.
 	MappingReasoningModeLevels = "levels"
 	// MappingReasoningModeNone stores a manual row with empty levels: an
 	// explicit "kein Reasoning" that no probe overwrites.
@@ -46,7 +46,9 @@ var (
 // MappingReasoningInput is the reasoning half of a mapping create or update.
 // Absent (nil) leaves the stored row as it is. Levels and Default are read for
 // mode levels only; they must be canonical names, unique and in canonical order
-// (routing.ValidateReasoningSetting), and Default must be one of them.
+// (routing.ValidateReasoningSetting). Default is optional: empty means "no
+// default" (a request naming no effort sends none), otherwise it must be one
+// of the levels.
 type MappingReasoningInput struct {
 	Mode    string   `json:"mode"`
 	Levels  []string `json:"levels,omitempty"`
@@ -55,7 +57,7 @@ type MappingReasoningInput struct {
 
 // MappingReasoningDTO is a mapping's stored reasoning row as the portal reads
 // it: Levels in canonical order (an empty array is an explicit "no reasoning"),
-// Default ("" when Levels is empty), Source (manual or llama_cpp_props) and
+// Default ("" when Levels is empty or no default is set), Source (manual or llama_cpp_props) and
 // CheckedAt. A probed row's CheckedAt moves only when the probed result
 // changes, so it is when the levels were detected, not when they were last
 // checked.

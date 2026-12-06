@@ -4631,11 +4631,14 @@ func (m *MemoryStore) MappingReasoningForMappings(_ context.Context, mappingIDs 
 	return out, nil
 }
 
-// UpsertMappingReasoning validates and writes rs, skipping the write when the
+// UpsertMappingReasoning validates rs and its source and writes it, skipping the write when the
 // stored row's source outranks the incoming one (mirrors the SQL on-conflict
 // WHERE). The mapping must exist, like UpsertMappingCapabilities.
 func (m *MemoryStore) UpsertMappingReasoning(_ context.Context, mappingID string, rs ReasoningSetting) error {
 	if err := ValidateReasoningSetting(rs); err != nil {
+		return err
+	}
+	if err := ValidateReasoningSource(rs.Source); err != nil {
 		return err
 	}
 	m.mu.Lock()

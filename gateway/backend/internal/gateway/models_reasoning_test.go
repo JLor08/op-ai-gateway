@@ -16,9 +16,10 @@ import (
 	"time"
 )
 
-// newReasoningListingServer serves two openai-flavored vLLM models: "with-levels"
-// carries a manual reasoning row, "plain" has none and so (a covered mapping
-// without a row) advertises no reasoning.
+// newReasoningListingServer serves three openai-flavored vLLM models:
+// "with-levels" carries a manual reasoning row with a default, "no-default" one
+// without a default, and "plain" has none and so (a covered mapping without a
+// row) advertises no reasoning.
 func newReasoningListingServer(t *testing.T) *Server {
 	t.Helper()
 	ctx := context.Background()
@@ -33,7 +34,7 @@ func newReasoningListingServer(t *testing.T) *Server {
 		t.Fatalf("CreatePlainToken: %v", err)
 	}
 	routeStore := routing.NewMemoryStore()
-	for _, name := range []string{"with-levels", "plain"} {
+	for _, name := range []string{"with-levels", "no-default", "plain"} {
 		if err := routeStore.CreateAIServer(ctx, routing.AIServer{ID: "srv_" + name, Name: name, Domain: name + ".example.test", Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy, CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatalf("CreateAIServer: %v", err)
 		}
@@ -49,6 +50,11 @@ func newReasoningListingServer(t *testing.T) *Server {
 	}); err != nil {
 		t.Fatalf("UpsertMappingReasoning: %v", err)
 	}
+	if err := routeStore.UpsertMappingReasoning(ctx, "map_no-default", routing.ReasoningSetting{
+		Levels: []string{"low", "high"}, Source: routing.CapabilitySourceLlamaCppProps, CheckedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertMappingReasoning: %v", err)
+	}
 	recorder := usage.NewRecorder()
 	return New(ServerDeps{
 		Tokens: tokens, Usage: recorder, Provider: provider.NewMock(), Routes: routeStore,
@@ -56,14 +62,18 @@ func newReasoningListingServer(t *testing.T) *Server {
 	})
 }
 
-// TestOpenAIModelsCarriesReasoning pins the exact wire object, and that a model
-// without levels has no reasoning key at all.
+// TestOpenAIModelsCarriesReasoning pins the exact wire object, that a model
+// without a default publishes its levels alone (no default key), and that a
+// model without levels has no reasoning key at all.
 func TestOpenAIModelsCarriesReasoning(t *testing.T) {
 	for _, path := range openAIModelsPaths {
 		t.Run(path, func(t *testing.T) {
 			byID := openAIModelEntryByID(t, openAIModelEntries(t, newReasoningListingServer(t), "reasoning-secret", path))
 			if got, want := string(byID["with-levels"]["reasoning"]), `{"levels":["off","low","high","xhigh"],"default":"high"}`; got != want {
 				t.Fatalf("reasoning = %s, want %s", got, want)
+			}
+			if got, want := string(byID["no-default"]["reasoning"]), `{"levels":["low","high"]}`; got != want {
+				t.Fatalf("reasoning without a default = %s, want %s", got, want)
 			}
 			if raw, present := byID["plain"]["reasoning"]; present {
 				t.Fatalf("model without levels carries reasoning %s", raw)
@@ -91,6 +101,9 @@ func TestLMStudioModelsCarriesReasoning(t *testing.T) {
 			entries := lmStudioV1Entries(t, lmStudioV1Body(t, newReasoningListingServer(t), "reasoning-secret", path))
 			if got, want := string(entries["with-levels"]["reasoning"]), `{"levels":["off","low","high","xhigh"],"default":"high"}`; got != want {
 				t.Fatalf("reasoning = %s, want %s", got, want)
+			}
+			if got, want := string(entries["no-default"]["reasoning"]), `{"levels":["low","high"]}`; got != want {
+				t.Fatalf("reasoning without a default = %s, want %s", got, want)
 			}
 			if raw, present := entries["plain"]["reasoning"]; present {
 				t.Fatalf("model without levels carries reasoning %s", raw)

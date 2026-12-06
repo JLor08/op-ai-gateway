@@ -87,7 +87,7 @@ func TestValidateReasoningSetting(t *testing.T) {
 		{"wrong order", ReasoningSetting{Levels: []string{"high", "low"}, Default: "low"}, ErrReasoningLevelOrder},
 		{"duplicate", ReasoningSetting{Levels: []string{"low", "low"}, Default: "low"}, ErrReasoningLevelOrder},
 		{"default missing", ReasoningSetting{Levels: []string{"low", "high"}, Default: "medium"}, ErrReasoningDefaultInvalid},
-		{"empty default with levels", ReasoningSetting{Levels: []string{"low", "high"}}, ErrReasoningDefaultInvalid},
+		{"empty default with levels", ReasoningSetting{Levels: []string{"low", "high"}}, nil},
 		{"off only", ReasoningSetting{Levels: []string{"off"}, Default: "off"}, ErrReasoningOffOnly},
 		{"default without levels", ReasoningSetting{Default: "high"}, ErrReasoningDefaultInvalid},
 	}
@@ -95,28 +95,6 @@ func TestValidateReasoningSetting(t *testing.T) {
 		err := ValidateReasoningSetting(c.rs)
 		if !errors.Is(err, c.want) {
 			t.Errorf("%s: err = %v; want %v", c.name, err, c.want)
-		}
-	}
-}
-
-func TestProbedReasoningDefault(t *testing.T) {
-	cases := []struct {
-		levels []string
-		tmpl   string
-		want   string
-	}{
-		{[]string{"low", "high", "xhigh"}, "", "high"},
-		{[]string{"low", "high", "xhigh"}, "xhigh", "xhigh"},
-		{[]string{"xhigh", "max"}, "", "xhigh"},
-		{[]string{"low", "medium"}, "", "medium"},
-		{[]string{"off", "xhigh"}, "", "xhigh"},
-		{[]string{"off", "low", "high"}, "", "high"},
-		{[]string{"off", "low", "high"}, "off", "off"},
-		{nil, "high", ""},
-	}
-	for _, c := range cases {
-		if got := ProbedReasoningDefault(c.levels, c.tmpl); got != c.want {
-			t.Errorf("ProbedReasoningDefault(%v,%q) = %q; want %q", c.levels, c.tmpl, got, c.want)
 		}
 	}
 }
@@ -141,6 +119,25 @@ func TestIntersectReasoning(t *testing.T) {
 	got, ok = IntersectReasoning([]ReasoningSetting{e, f})
 	if !ok || !reflect.DeepEqual(got.Levels, []string{"low", "xhigh"}) || got.Default != "xhigh" {
 		t.Errorf("nearest to first default: %+v %v", got, ok)
+	}
+
+	// first entry without a default: the intersection publishes none, even
+	// when a later entry has one.
+	g := ReasoningSetting{Levels: []string{"low", "high", "xhigh"}}
+	h := ReasoningSetting{Levels: []string{"low", "high"}, Default: "high"}
+	got, ok = IntersectReasoning([]ReasoningSetting{g, h})
+	if !ok || !reflect.DeepEqual(got.Levels, []string{"low", "high"}) || got.Default != "" {
+		t.Errorf("first without default: %+v %v", got, ok)
+	}
+	// all agree on no default: none.
+	got, ok = IntersectReasoning([]ReasoningSetting{g, {Levels: []string{"low", "xhigh"}}})
+	if !ok || !reflect.DeepEqual(got.Levels, []string{"low", "xhigh"}) || got.Default != "" {
+		t.Errorf("agreeing on none: %+v %v", got, ok)
+	}
+	// first has a default, a later one has none: the first's default maps in.
+	got, ok = IntersectReasoning([]ReasoningSetting{h, g})
+	if !ok || !reflect.DeepEqual(got.Levels, []string{"low", "high"}) || got.Default != "high" {
+		t.Errorf("first with default, later without: %+v %v", got, ok)
 	}
 
 	if _, ok = IntersectReasoning([]ReasoningSetting{a, {}}); ok {
@@ -196,6 +193,56 @@ func TestEffectiveMappingKind(t *testing.T) {
 	} {
 		if got := EffectiveMappingKind(tc.app, tc.spec); got != tc.want {
 			t.Errorf("%s: EffectiveMappingKind = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestResolveReasoningLevel(t *testing.T) {
+	withDefault := ReasoningSetting{Levels: []string{"off", "low", "high", "xhigh"}, Default: "high"}
+	noDefault := ReasoningSetting{Levels: []string{"off", "low", "high", "xhigh"}}
+	cases := []struct {
+		name      string
+		requested string
+		rs        ReasoningSetting
+		want      string
+		wantOK    bool
+	}{
+		{"requested level maps", "medium", withDefault, "high", true},
+		{"requested off", "none", withDefault, "off", true},
+		{"nothing requested applies the default", "", withDefault, "high", true},
+		{"unknown request applies the default", "turbo", withDefault, "high", true},
+		{"nothing requested without a default", "", noDefault, "", false},
+		{"unknown request without a default", "turbo", noDefault, "", false},
+		{"requested level without a default maps", "max", noDefault, "xhigh", true},
+		{"no levels", "high", ReasoningSetting{Levels: []string{}}, "", false},
+	}
+	for _, c := range cases {
+		got, ok := ResolveReasoningLevel(c.requested, c.rs)
+		if got != c.want || ok != c.wantOK {
+			t.Errorf("%s: ResolveReasoningLevel(%q) = %q,%v; want %q,%v", c.name, c.requested, got, ok, c.want, c.wantOK)
+		}
+	}
+}
+
+func TestKindTakesTopLevelNoneForOff(t *testing.T) {
+	for kind, want := range map[string]bool{
+		ProviderLlamaCPP:              true,
+		ProviderVLLM:                  false,
+		ProviderLlamaSwap:             false,
+		ProviderOllama:                false,
+		string(RuntimeSpecTypeCustom): false,
+		ProviderVendorOpenAI:          false,
+	} {
+		if got := KindTakesTopLevelNoneForOff(kind); got != want {
+			t.Errorf("KindTakesTopLevelNoneForOff(%q) = %v; want %v", kind, got, want)
+		}
+	}
+}
+
+func TestReasoningLogLevel(t *testing.T) {
+	for in, want := range map[string]string{"": "unset", "HIGH": "high", "none": "off", "x<script>": "unknown"} {
+		if got := ReasoningLogLevel(in); got != want {
+			t.Errorf("ReasoningLogLevel(%q) = %q; want %q", in, got, want)
 		}
 	}
 }

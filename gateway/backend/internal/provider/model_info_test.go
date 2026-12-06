@@ -538,15 +538,12 @@ func TestDetectCapabilitiesDropsUnknownLevel(t *testing.T) {
 
 // A listed "none" means the template renders the off case distinctly
 // (llama.cpp sends a none effort as enable_thinking=false), so it becomes
-// canonical off; the derived default is never off.
+// canonical off.
 func TestDetectCapabilitiesListedNoneMeansOff(t *testing.T) {
 	got := detectCapabilities([]byte(propsReasoningCaps(`["none","low","high","xhigh"]`)))
 	want := []string{"off", "low", "high", "xhigh"}
 	if !got.ReasoningProbed || !reflect.DeepEqual(got.ReasoningLevels, want) {
 		t.Fatalf("got probed=%v levels=%v, want probed %v", got.ReasoningProbed, got.ReasoningLevels, want)
-	}
-	if def := routing.ProbedReasoningDefault(got.ReasoningLevels, ""); def != "high" {
-		t.Fatalf("ProbedReasoningDefault(%v) = %q, want high", got.ReasoningLevels, def)
 	}
 }
 

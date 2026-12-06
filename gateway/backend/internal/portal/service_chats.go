@@ -1649,6 +1649,12 @@ func (s *Service) healReasoningEffort(ctx context.Context, owner auth.Token, set
 // runAsEffectiveModel is the model a run-as token sends a request for model to:
 // an offered per-model alias stays itself (it is its own listing row), another
 // per-model rule wins with its target, then the catch-all, else the model.
+//
+// It is the portal's counterpart of gateway.resolveModelOverride
+// (internal/gateway/inference_handlers.go), which this package cannot import;
+// a change to the override order there belongs here too. It differs where
+// the portal needs a listing row rather than an upstream name: an offered
+// alias is kept as itself, and there is no Claude-alias step.
 func runAsEffectiveModel(runAs auth.Token, model string) string {
 	if rule, ok := runAs.ModelOverrideRules[model]; ok {
 		if rule.Offer || rule.To == "" {

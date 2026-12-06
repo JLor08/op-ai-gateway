@@ -1530,10 +1530,12 @@ type ModelsResponse struct {
 
 // ModelReasoningDTO is the reasoning levels a model offers: the canonical
 // levels every covered mapping of the name supports (or, for a group, every
-// offerable member) and the level used when a request names none.
+// offerable member) and the level the gateway sends when a request names none.
+// Default is optional and omitted when empty: the gateway then sends no effort
+// and the backend's own default applies.
 type ModelReasoningDTO struct {
 	Levels  []string `json:"levels"`
-	Default string   `json:"default"`
+	Default string   `json:"default,omitempty"`
 }
 
 type ModelDTO struct {
@@ -3972,8 +3974,9 @@ func roleByName(views []mappingView, capsByMapping map[string][]routing.Capabili
 
 // reasoningByName is THE reasoning fold: per gateway model name among views,
 // the levels every covered mapping offers (routing.IntersectReasoning over the
-// settings sorted by mapping id). Only mappings whose effective kind reads
-// chat_template_kwargs (routing.KindUsesChatTemplateKwargs) take part; a
+// settings sorted by mapping id). Only mappings whose effective kind
+// (routing.EffectiveMappingKind, the kind the probe and the mapping API decide
+// by) reads chat_template_kwargs (routing.KindUsesChatTemplateKwargs) take part; a
 // covered mapping without a row counts as empty, which empties the name
 // (fail-closed), and uncovered mappings are skipped. A name with no covered
 // mapping, or an empty intersection, is absent.
@@ -3984,7 +3987,7 @@ func reasoningByName(views []mappingView, rows map[string]routing.ReasoningSetti
 	}
 	byName := make(map[string][]entry)
 	for _, view := range views {
-		if !routing.KindUsesChatTemplateKwargs(idx.kind(view)) {
+		if !routing.KindUsesChatTemplateKwargs(routing.EffectiveMappingKind(view.app, idx.specs[view.mapping.ID])) {
 			continue
 		}
 		name := view.mapping.GatewayModelName

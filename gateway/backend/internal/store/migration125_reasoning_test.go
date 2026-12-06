@@ -13,7 +13,9 @@ import (
 
 // TestMigration125CreatesReasoningTable runs migration 125 on a genuine
 // version-124 database that already holds a mapping: the table appears empty
-// (no row = automatic), a row round-trips, and deleting the mapping cascades it.
+// (no row = automatic), a row round-trips, and re-running the migration is a
+// no-op. The cascade on a mapping delete is the conformance suite's
+// TestReasoningCascadesOnMappingDelete, on every driver.
 func TestMigration125CreatesReasoningTable(t *testing.T) {
 	forEachDialectMigratedTo(t, 124, func(t *testing.T, s *SQLStore) {
 		ctx := context.Background()

@@ -5,6 +5,7 @@ package portal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
@@ -145,5 +146,26 @@ func TestModelsReasoningReadFailureIsFailClosed(t *testing.T) {
 	}
 	if got.Reasoning != nil {
 		t.Fatalf("reasoning = %#v, want nil", got.Reasoning)
+	}
+}
+
+// A default means "what runs when no effort is requested", so the lowest
+// mapping id (a) having none publishes none even though b has one, and the
+// /api/portal/models wire object then carries the levels alone.
+func TestModelsReasoningWithoutDefaultOmitsIt(t *testing.T) {
+	rs := routing.NewMemoryStore()
+	offerReasoningMapping(t, rs, "a", "qwen", routing.ProviderLlamaCPP, &routing.ReasoningSetting{Levels: levels("low", "high", "xhigh")})
+	offerReasoningMapping(t, rs, "b", "qwen", routing.ProviderVLLM, &routing.ReasoningSetting{Levels: levels("low", "high"), Default: "high"})
+	got := reasoningModels(t, rs)["qwen"].Reasoning
+	want := &ModelReasoningDTO{Levels: levels("low", "high")}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reasoning = %#v, want %#v", got, want)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(raw) != `{"levels":["low","high"]}` {
+		t.Fatalf("wire = %s, want the levels without a default key", raw)
 	}
 }

@@ -2885,8 +2885,8 @@ type MappingStore interface {
 	// mapping without a row contributes no key. Chunked like
 	// MappingCapabilitiesForMappings.
 	MappingReasoningForMappings(ctx context.Context, mappingIDs []string) (map[string]ReasoningSetting, error)
-	// UpsertMappingReasoning validates rs (ValidateReasoningSetting) and
-	// writes it, replacing the mapping's row only when
+	// UpsertMappingReasoning validates rs (ValidateReasoningSetting) and its
+	// source (ValidateReasoningSource: manual or llama_cpp_props) and writes it, replacing the mapping's row only when
 	// CapabilitySourceRank(rs.Source) >= the stored source's rank, so a probe
 	// never overwrites a manual row. The guard sits inside the write (a
 	// backstop for the interleaving a caller's read-then-write cannot see),

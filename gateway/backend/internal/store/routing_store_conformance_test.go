@@ -3550,6 +3550,23 @@ func TestReasoningUpsertAndRead(t *testing.T) {
 		if !ok || got.Levels == nil || len(got.Levels) != 0 || got.Source != routing.CapabilitySourceManual {
 			t.Fatalf("no-reasoning row = %+v ok=%v, want empty non-nil levels", got, ok)
 		}
+		// Levels without a default are a valid row: the default is optional.
+		noDefault := reasoningSetting(routing.CapabilitySourceManual, now, "", "low", "high")
+		if err := s.UpsertMappingReasoning(ctx, "m1", noDefault); err != nil {
+			t.Fatalf("levels without a default: %v", err)
+		}
+		got, ok = mustReasoning(t, s, "m1")
+		if !ok || !reflect.DeepEqual(got.Levels, noDefault.Levels) || got.Default != "" {
+			t.Fatalf("levels without a default read = %+v ok=%v, want low/high and no default", got, ok)
+		}
+		// A source outside manual and llama_cpp_props is refused and writes nothing.
+		bogus := reasoningSetting("vendor_probe", now, "", "low")
+		if err := s.UpsertMappingReasoning(ctx, "m1", bogus); !errors.Is(err, routing.ErrReasoningSourceInvalid) {
+			t.Fatalf("unknown source err = %v, want ErrReasoningSourceInvalid", err)
+		}
+		if got, _ = mustReasoning(t, s, "m1"); !reflect.DeepEqual(got.Levels, noDefault.Levels) {
+			t.Fatalf("a refused source changed the row to %+v", got)
+		}
 		// An unknown mapping fails and leaves nothing behind.
 		if err := s.UpsertMappingReasoning(ctx, "nope", in); err == nil {
 			t.Fatal("upsert for an unknown mapping must fail")

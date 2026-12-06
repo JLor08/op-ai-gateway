@@ -7840,7 +7840,7 @@ func probedReasoningCaps(levels ...string) provider.Capabilities {
 }
 
 // TestProbeWritesReasoningForCoveredKind proves the /props probe stores the
-// probed levels, with the derived default and the llama_cpp_props source, for
+// probed levels, with no default (/props reports none) and the llama_cpp_props source, for
 // every covered kind on both probe branches -- and that an identical second
 // cycle issues no second write.
 func TestProbeWritesReasoningForCoveredKind(t *testing.T) {
@@ -7857,9 +7857,9 @@ func TestProbeWritesReasoningForCoveredKind(t *testing.T) {
 			if !ok {
 				t.Fatalf("m1 has no reasoning row, want the probed levels")
 			}
-			if !reflect.DeepEqual(rs.Levels, []string{"low", "high", "xhigh"}) || rs.Default != "high" ||
+			if !reflect.DeepEqual(rs.Levels, []string{"low", "high", "xhigh"}) || rs.Default != "" ||
 				rs.Source != routing.CapabilitySourceLlamaCppProps || rs.CheckedAt.IsZero() {
-				t.Fatalf("m1 reasoning = %+v, want [low high xhigh] default high from llama_cpp_props, stamped", rs)
+				t.Fatalf("m1 reasoning = %+v, want [low high xhigh] without a default from llama_cpp_props, stamped", rs)
 			}
 			if n := st.reasoningWriteCount(); n != 1 {
 				t.Fatalf("UpsertMappingReasoning called %d times across two identical cycles, want 1", n)
@@ -7946,11 +7946,24 @@ func TestProbeReplacesChangedProbedReasoning(t *testing.T) {
 	stale := routing.ReasoningSetting{Levels: []string{"low", "high"}, Default: "high", Source: routing.CapabilitySourceLlamaCppProps}
 	st := runReasoningProbe(t, reasoningProbeCase{appType: routing.ProviderLlamaCPP}, probedReasoningCaps("low", "medium", "high", "max"), &stale, false)
 	rs, _ := st.reasoningOf("m1")
-	if !reflect.DeepEqual(rs.Levels, []string{"low", "medium", "high", "max"}) || rs.Default != "high" || rs.Source != routing.CapabilitySourceLlamaCppProps {
+	if !reflect.DeepEqual(rs.Levels, []string{"low", "medium", "high", "max"}) || rs.Default != "" || rs.Source != routing.CapabilitySourceLlamaCppProps {
 		t.Fatalf("m1 reasoning = %+v, want the new probed levels", rs)
 	}
 	if n := st.reasoningWriteCount(); n != 1 {
 		t.Fatalf("UpsertMappingReasoning called %d times, want 1", n)
+	}
+}
+
+// TestProbeClearsDerivedDefaultOnProbedRow proves a probed row an earlier
+// build stored with a derived default (the retired highest-up-to-high rule)
+// is rewritten without one by the next probe of the same levels: /props
+// reports no default, so a probed row publishes none.
+func TestProbeClearsDerivedDefaultOnProbedRow(t *testing.T) {
+	stale := routing.ReasoningSetting{Levels: []string{"low", "high"}, Default: "high", Source: routing.CapabilitySourceLlamaCppProps}
+	st := runReasoningProbe(t, reasoningProbeCase{appType: routing.ProviderLlamaCPP}, probedReasoningCaps("low", "high"), &stale, false)
+	rs, _ := st.reasoningOf("m1")
+	if !reflect.DeepEqual(rs.Levels, []string{"low", "high"}) || rs.Default != "" {
+		t.Fatalf("m1 reasoning = %+v, want [low high] without a default", rs)
 	}
 }
 

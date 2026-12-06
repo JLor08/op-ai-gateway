@@ -715,8 +715,10 @@ func (r *appHealthRunner) applyCapabilityWrite(ctx context.Context, mp routing.M
 }
 
 // writeProbedReasoning stores the reasoning levels one /props document
-// reported for a mapping (source llama_cpp_props), with the default derived by
-// routing.ProbedReasoningDefault -- /props reports no template default.
+// reported for a mapping (source llama_cpp_props), with no default: /props
+// reports no template default, and a published default means "what runs when
+// no effort is requested" -- the gateway would send it -- so it is left empty
+// and the backend's own default applies. An operator sets one manually.
 //
 // It writes nothing when the document carried no reasoning_effort_levels (an
 // older llama.cpp: a stored row stays as it is), when the mapping's kind does
@@ -734,7 +736,7 @@ func (r *appHealthRunner) writeProbedReasoning(ctx context.Context, mp routing.M
 	}
 	rs := routing.ReasoningSetting{
 		Levels:    levels,
-		Default:   routing.ProbedReasoningDefault(levels, ""),
+		Default:   "",
 		Source:    routing.CapabilitySourceLlamaCppProps,
 		CheckedAt: at,
 	}
