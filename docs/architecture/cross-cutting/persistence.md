@@ -95,7 +95,14 @@ type dialect interface {
   dialects, and while `modernc.org/sqlite` silently coerces a Go `bool` into
   an integer column, pgx's stdlib driver refuses to encode a bare `bool`
   into an `int4` column at all — a real dialect divergence the conformance
-  suite caught.
+  suite caught. The same seam binds every `time.Time` (and non-nil
+  `*time.Time`) argument as the same instant in UTC: `modernc.org/sqlite`
+  binds a time as its `String()` text, which keeps the value's zone and any
+  monotonic-clock `m=±…` suffix, and SQLite compares that text with the
+  stored UTC text character by character, so a bound in another zone would
+  select rows by its wall clock, not its instant (an Activity `time_from` with
+  a `+01:00` offset missed the hour after it). Postgres compares `timestamptz`
+  by instant, so the conversion changes nothing there.
 
 ```mermaid
 flowchart TB
@@ -745,7 +752,7 @@ membership it names (an open one of a membership deleted meanwhile is closed on
 the member server's next sample), and its closed rows are pruned with the
 telemetry retention. The SQL store binds every cluster time it writes or
 compares in UTC (session bounds, `measured_at`, `run_started_at`, the
-`usage_event_hosts` time), whatever zone the caller's value carries: SQLite
+`usage_event_hosts` time), whatever zone the caller's value carries (`sanitizeArgs`, above): SQLite
 stores and compares times as text, so a value in another zone would compare by
 its wall clock, not its instant, and a request would get the wrong member hosts.
 `MemoryStore.DeleteAIServer` drops the server's binaries,
