@@ -60,7 +60,9 @@ function unpriced(list: BrowserRow['list']): boolean {
 }
 
 function draftFor(row: BrowserRow): Draft {
-  const p = row.override ?? row.list;
+  // An unpriced 0/0 list row starts empty, so a price has to be typed: one
+  // Apply must never store a 0/0 override (it would make requests free).
+  const p = !row.override && unpriced(row.list) ? undefined : (row.override ?? row.list);
   return {
     id: row.id,
     model: row.id,
@@ -164,15 +166,26 @@ function PriceCells({ t, row }: Readonly<{ t: Translation; row: BrowserRow }>) {
   );
 }
 
-function Above200kCell({ list }: Readonly<{ list: BrowserRow['list'] }>) {
-  const input = list?.input_above_200k_per_mtok;
-  const output = list?.output_above_200k_per_mtok;
-  if (!input && !output) return <TableCell align="right">—</TableCell>;
-  return (
-    <TableCell align="right">
-      {text(input ?? 0)} / {text(output ?? 0)}
-    </TableCell>
-  );
+function Above200kCell({ t, row }: Readonly<{ t: Translation; row: BrowserRow }>) {
+  const input = row.list?.input_above_200k_per_mtok;
+  const output = row.list?.output_above_200k_per_mtok;
+  const listTier = input || output ? `${text(input ?? 0)} / ${text(output ?? 0)}` : '';
+  if (row.override) {
+    // An override replaces the whole price: long requests bill at its input
+    // and output, so the list's tier is shown only as the list figure.
+    return (
+      <TableCell align="right">
+        —
+        <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+          {listTier ? t.settingsPriceBrowserList(listTier) : null}
+          {listTier ? ' · ' : ''}
+          {t.settingsPriceBrowserNoLongTier}
+        </Typography>
+      </TableCell>
+    );
+  }
+  if (!listTier) return <TableCell align="right">—</TableCell>;
+  return <TableCell align="right">{listTier}</TableCell>;
 }
 
 // The vendor price list as the admin sees it: every model with its list prices
@@ -201,6 +214,7 @@ export function PriceBrowserDialog({
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   useEffect(() => {
@@ -213,6 +227,7 @@ export function PriceBrowserDialog({
     setOverridesOnly(false);
     setPage(0);
     setError('');
+    setSaved(false);
     api
       .getPriceListModels()
       .then((m) => {
@@ -252,8 +267,11 @@ export function PriceBrowserDialog({
   const shown = visible.slice(Math.min(page, lastPage) * PAGE_SIZE).slice(0, PAGE_SIZE);
 
   const dirty = staged.size > 0;
+  // Typed but unapplied input is unsaved work too.
+  const unsaved = dirty || draft !== null;
 
   function stage(id: string, prices: PriceListModelPrices | null) {
+    setSaved(false);
     setStaged((prev) => new Map(prev).set(id, prices));
   }
 
@@ -275,7 +293,7 @@ export function PriceBrowserDialog({
 
   function requestClose() {
     if (busy) return;
-    if (dirty) setConfirmDiscard(true);
+    if (unsaved) setConfirmDiscard(true);
     else onClose();
   }
 
@@ -289,11 +307,21 @@ export function PriceBrowserDialog({
       await api.updateSystemSettings({
         vendor_model_price_overrides: serializePriceRows(overrides),
       });
-      setModels(await api.getPriceListModels());
-      setStaged(new Map());
-      setDraft(null);
-      onSaved();
     } catch (e) {
+      setError(formatPortalError(e, t));
+      setBusy(false);
+      return;
+    }
+    // Written: the page learns of it even when the reload below fails.
+    setStaged(new Map());
+    setDraft(null);
+    setSaved(true);
+    onSaved();
+    try {
+      setModels(await api.getPriceListModels());
+    } catch (e) {
+      // Without a trustworthy list nothing may be edited or saved.
+      setModels(null);
       setError(formatPortalError(e, t));
     } finally {
       setBusy(false);
@@ -406,6 +434,11 @@ export function PriceBrowserDialog({
                 {error}
               </FormHelperText>
             ) : null}
+            {saved ? (
+              <FormHelperText role="status" sx={{ ml: 0 }}>
+                {t.settingsPriceBrowserSaved}
+              </FormHelperText>
+            ) : null}
             {models === null && !error ? (
               <Typography color="text.secondary">{t.loading}</Typography>
             ) : null}
@@ -457,7 +490,7 @@ export function PriceBrowserDialog({
                               <PriceCells t={t} row={row} />
                             </>
                           )}
-                          <Above200kCell list={row.list} />
+                          <Above200kCell t={t} row={row} />
                           <TableCell>
                             {row.override ? (
                               <Chip
@@ -520,6 +553,11 @@ export function PriceBrowserDialog({
               rowsPerPage={PAGE_SIZE}
               rowsPerPageOptions={[]}
               onPageChange={(_, p) => setPage(p)}
+              getItemAriaLabel={(type) => {
+                if (type === 'next') return t.activityNextPage;
+                if (type === 'previous') return t.activityPrevPage;
+                return type;
+              }}
               labelDisplayedRows={({ from, to, count }) =>
                 `${from}–${to} ${t.listRangeOf} ${count}`
               }
@@ -528,12 +566,12 @@ export function PriceBrowserDialog({
         </DialogContent>
         <DialogActions>
           <Button type="button" color="secondary" disabled={busy} onClick={requestClose}>
-            {t.cancel}
+            {unsaved ? t.cancel : t.settingsPriceBrowserClose}
           </Button>
           <Button
             type="button"
             variant="contained"
-            disabled={!dirty || busy || draft !== null}
+            disabled={!dirty || busy || draft !== null || models === null}
             onClick={() => void save()}
           >
             {t.save}

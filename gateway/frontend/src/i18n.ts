@@ -3273,13 +3273,16 @@ const de = {
   settingsPriceBrowserRemoveOverride: 'Override entfernen',
   settingsPriceBrowserAddModel: 'Modell hinzufügen',
   settingsPriceBrowserEmpty: 'Keine Modelle',
+  settingsPriceBrowserClose: 'Schließen',
+  settingsPriceBrowserSaved: 'Overrides gespeichert',
+  settingsPriceBrowserNoLongTier: 'kein Long-Context-Tarif',
   settingsPriceBrowserDiscardTitle: 'Ungespeicherte Änderungen verwerfen?',
   settingsPriceBrowserDiscard: 'Verwerfen',
   settingsPriceBrowserInvalid:
     'Jede Zeile braucht einen eindeutigen Modellnamen sowie Eingabe- und Ausgabepreis (nicht negativ).',
   settingsPriceListTitle: 'Preisliste',
   settingsPriceListIntro:
-    'Die Preisliste für Vendor-Modelle. Ohne eigene Liste gilt der eingebaute LiteLLM-Stand; eine geladene Liste ersetzt ihn, eigene Modellpreise darunter gelten weiterhin vorrangig.',
+    'Die Preisliste für Vendor-Modelle. Ohne eigene Liste gilt der eingebaute LiteLLM-Stand; eine geladene Liste ersetzt ihn, eigene Modellpreise (Overrides), die Sie unter „Modelle & Preise“ pflegen, gelten weiterhin vorrangig.',
   settingsPriceListSourceBuiltin: (ref: string, date: string) =>
     `Eingebaut: LiteLLM ${ref}, Stand ${date}`,
   settingsPriceListSourceUrl: (ref: string, date: string) => `Geladen von ${ref} am ${date}`,
@@ -7662,13 +7665,16 @@ const en: PortalMessages = {
   settingsPriceBrowserRemoveOverride: 'Remove override',
   settingsPriceBrowserAddModel: 'Add model',
   settingsPriceBrowserEmpty: 'No models',
+  settingsPriceBrowserClose: 'Close',
+  settingsPriceBrowserSaved: 'Overrides saved',
+  settingsPriceBrowserNoLongTier: 'no long-context tier',
   settingsPriceBrowserDiscardTitle: 'Discard unsaved changes?',
   settingsPriceBrowserDiscard: 'Discard',
   settingsPriceBrowserInvalid:
     'Each row needs a unique model name plus a non-negative input and output price.',
   settingsPriceListTitle: 'Price list',
   settingsPriceListIntro:
-    'The price list for vendor models. Without a list of your own the built-in LiteLLM snapshot applies; a loaded list replaces it, and your own model prices below still take precedence.',
+    'The price list for vendor models. Without a list of your own the built-in LiteLLM snapshot applies; a loaded list replaces it, and your own model prices (overrides), which you maintain under “Models & prices”, still take precedence.',
   settingsPriceListSourceBuiltin: (ref: string, date: string) =>
     `Built-in: LiteLLM ${ref}, as of ${date}`,
   settingsPriceListSourceUrl: (ref: string, date: string) => `Loaded from ${ref} on ${date}`,

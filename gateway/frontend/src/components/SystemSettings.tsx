@@ -733,7 +733,7 @@ export function SystemSettings({
             api
               .getSystemSettings()
               .then(setSettings)
-              .catch(() => undefined);
+              .catch((err: unknown) => showError(formatPortalError(err, t)));
           }}
         />
 

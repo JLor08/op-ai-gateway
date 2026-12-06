@@ -64,6 +64,8 @@ const MODELS: PriceListModel[] = [
       output_per_mtok: 10,
       cache_read_per_mtok: 0,
       cache_write_per_mtok: 0,
+      input_above_200k_per_mtok: 11,
+      output_above_200k_per_mtok: 20,
     },
     override: {
       input_per_mtok: 6,
@@ -176,6 +178,69 @@ describe('PriceBrowserDialog', () => {
     expect(within(row('claude-a')).getByText('6 / 22.5')).toBeInTheDocument();
   });
 
+  it('does not show the list long-context tier as in force on an overridden row', async () => {
+    setup();
+    await screen.findByText('claude-a');
+    const cell = within(row('over-d')).getAllByRole('cell')[5];
+    // The override replaces the whole price, so the tier is only a list figure.
+    expect(cell).toHaveTextContent(/^—/);
+    expect(cell).toHaveTextContent(t.settingsPriceBrowserList('11 / 20'));
+    expect(cell).toHaveTextContent(t.settingsPriceBrowserNoLongTier);
+    expect(within(row('over-d')).queryByText('11 / 20')).not.toBeInTheDocument();
+  });
+
+  it('prefills an unpriced row empty so a price has to be typed', async () => {
+    setup();
+    await screen.findByText('claude-a');
+    fireEvent.click(
+      screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} unpriced-c` }),
+    );
+    expect((screen.getByLabelText(t.settingsModelPricesInput) as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText(t.settingsModelPricesOutput) as HTMLInputElement).value).toBe('');
+    expect(screen.getByRole('button', { name: t.settingsPriceBrowserApply })).toBeDisabled();
+  });
+
+  it('keeps Save disabled while the list failed to load', async () => {
+    const getPriceListModels = vi.fn(async () => {
+      throw new PortalApiError(500, 'price_list.failed', 'price list operation failed');
+    });
+    render(
+      <PriceBrowserDialog
+        open
+        onClose={vi.fn()}
+        t={t}
+        api={{ getPriceListModels, updateSystemSettings: vi.fn() }}
+        onSaved={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(/price_list\.failed/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+    expect(screen.getByRole('button', { name: t.settingsPriceBrowserAddModel })).toBeDisabled();
+  });
+
+  it('counts typed but unapplied input as unsaved', async () => {
+    const { onClose } = setup();
+    await screen.findByText('claude-a');
+    fireEvent.click(screen.getByRole('button', { name: `${t.settingsPriceBrowserEdit} gpt-b` }));
+    type(t.settingsModelPricesInput, '9');
+    fireEvent.click(screen.getByRole('button', { name: t.cancel }));
+    expect(await screen.findByText(t.settingsPriceBrowserDiscardTitle)).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('confirms a save and offers Close instead of Cancel once nothing is staged', async () => {
+    setup();
+    await screen.findByText('claude-a');
+    expect(screen.getByRole('button', { name: t.settingsPriceBrowserClose })).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole('button', { name: `${t.settingsPriceBrowserRemoveOverride} over-d` }),
+    );
+    expect(screen.queryByRole('button', { name: t.settingsPriceBrowserClose })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    expect(await screen.findByText(t.settingsPriceBrowserSaved)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.settingsPriceBrowserClose })).toBeInTheDocument();
+  });
+
   it('writes the previous overrides plus only the edited row', async () => {
     const { updateSystemSettings, getPriceListModels, onSaved } = setup();
     await screen.findByText('claude-a');
@@ -283,7 +348,7 @@ describe('PriceBrowserDialog', () => {
   it('closes at once without staged changes', async () => {
     const { onClose } = setup();
     await screen.findByText('claude-a');
-    fireEvent.click(screen.getByRole('button', { name: t.cancel }));
+    fireEvent.click(screen.getByRole('button', { name: t.settingsPriceBrowserClose }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(t.settingsPriceBrowserDiscardTitle)).not.toBeInTheDocument();
   });
