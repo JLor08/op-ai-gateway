@@ -44,3 +44,18 @@ var capabilityLabels = []struct{ key, label string }{
 	{"image", "Bildgenerierung"},
 	{"image_edit", "Bildbearbeitung"},
 }
+
+// reasoningLabel follows the capability labels when the gateway offers
+// reasoning levels for the model.
+const reasoningLabel = "Reasoning"
+
+// offersReasoning reports whether v is a /v1/models reasoning object with
+// at least one level; anything else makes no claim.
+func offersReasoning(v any) bool {
+	reasoning, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	levels, ok := reasoning["levels"].([]any)
+	return ok && len(levels) > 0
+}

@@ -215,7 +215,8 @@ Die Profilbibliothek liegt unter macOS in
 | `gateway-switch-state.json` neben der `settings.json` | gespeicherte Werte beider Betriebsarten |
 
 Danach Claude Code neu starten und `/model` öffnen. Eigene Modelle erhalten
-Beschreibungen (Kontextgröße, Vision, Tools); für Original-Anthropic-Modelle
+Beschreibungen (Kontextgröße, Vision, Tools, „Reasoning“ bei Modellen mit
+Reasoning-Stufen); für Original-Anthropic-Modelle
 liegen die Texte aus Claude Code 2.1.292 bei. Die Einstellungen können durch
 im Terminal gesetzte Variablen (z. B. `ANTHROPIC_MODEL`), Projekt-Einstellungen
 oder organisatorische Richtlinien übersteuert werden; das Programm warnt
@@ -235,6 +236,29 @@ Modellnamen aus dem aktiven Claude-Desktop-Profil.
 
 App und CLI lesen dieselbe Konfiguration. Die Änderung wird vor dem
 Aktivieren mit Codex selbst in einem temporären Verzeichnis geprüft.
+
+**Reasoning-Stufen.** Welche Reasoning-Stufen Codex für ein Modell anbietet,
+bestimmt das Gateway: Meldet `/v1/models` für ein Modell ein
+`reasoning`-Objekt, übernimmt der Katalog dessen Stufen (aufsteigend
+geordnet) und dessen Standardstufe; die Stufe „aus“ (`off`) heißt in Codex
+`none`. Die Beschreibungen sind allgemein gehalten:
+
+| Stufe in Codex | Beschreibung |
+|---|---|
+| `none` | Kein Reasoning; direkte Antwort |
+| `minimal` | Minimaler Reasoning-Aufwand |
+| `low` | Weniger Reasoning-Aufwand |
+| `medium` | Mittlerer Reasoning-Aufwand |
+| `high` | Hoher Reasoning-Aufwand |
+| `xhigh` | Sehr hoher Reasoning-Aufwand |
+| `max` | Maximaler Reasoning-Aufwand |
+
+Unbekannte Stufennamen werden übergangen; nennt das Gateway eine
+Standardstufe, die es nicht anbietet, gilt die erste angebotene Stufe ab
+`high`, sonst die höchste. Ohne `reasoning`-Objekt behält ein Modell die
+Stufen aus dem eingebauten bzw. dem bisherigen Katalog. Die Stufen pflegt die
+Administration im Gateway am Modell-Mapping; nach einer Änderung
+`gateway-connect codex update` ausführen.
 
 ## Sicherungen und Wiederherstellung
 

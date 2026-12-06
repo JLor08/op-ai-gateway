@@ -130,7 +130,7 @@ func asInt(v any) int64 {
 	return -1
 }
 
-func TestBuildsWithoutOldCatalogAndExposesNewQwenOptions(t *testing.T) {
+func TestBuildsWithoutOldCatalogAndExposesNewLocalModel(t *testing.T) {
 	data, warnings := build(t, `[{"id": "gpt-current"},
 		{"id": "unsloth/Qwen3.8-27B-MTP-GGUF:UD-Q4_K_XL-Fix", "context_length": 262144}]`,
 		testBundled(t), emptyCatalog(t))
@@ -140,12 +140,6 @@ func TestBuildsWithoutOldCatalogAndExposesNewQwenOptions(t *testing.T) {
 	}
 	if d := targetutil.Get(qwen, "description").(string); !strings.Contains(d, "unsloth/Qwen3.8-27B-MTP-GGUF:UD-Q4_K_XL-Fix") {
 		t.Errorf("description %q", d)
-	}
-	if got := efforts(t, qwen); !reflect.DeepEqual(got, []string{"none", "low", "medium", "xhigh"}) {
-		t.Errorf("efforts %v", got)
-	}
-	if got := targetutil.Get(qwen, "default_reasoning_level"); got != "xhigh" {
-		t.Errorf("default reasoning %v", got)
 	}
 	if got := asInt(targetutil.Get(qwen, "context_window")); got != 262144 {
 		t.Errorf("context %v", got)
@@ -294,9 +288,6 @@ func TestGatewayVisionEnablesImagesWithoutClaimingOriginalImageDetail(t *testing
 			t.Errorf("description %q lacks %q", d, want)
 		}
 	}
-	if got := efforts(t, m); !reflect.DeepEqual(got, []string{"none", "low", "medium", "xhigh"}) {
-		t.Errorf("efforts %v", got)
-	}
 }
 
 func TestGatewayVisionFalseOverridesLocalButPreservesOpenAIImageSupport(t *testing.T) {
@@ -425,7 +416,10 @@ func TestRejectsMissingBundledCatalogAndMalformedExisting(t *testing.T) {
 // reference build_catalog + json.dumps(indent=2, ensure_ascii=False) for an
 // input covering templates, migrations, vision, fallbacks, duplicates,
 // case-folded ordering and hidden entries (testdata/catalog, generated with
-// CX/update_model_catalog.py).
+// CX/update_model_catalog.py). The reasoning levels have no reference: since
+// they come from the gateway's /v1/models (qwen3.8-best-loaded carries a
+// reasoning object, the reference's Qwen 3.8 rule is gone) that part was
+// regenerated from this implementation and reviewed by hand.
 func TestBuildCatalogMatchesReferenceBytes(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("testdata", "catalog", "golden-input.json"))
 	if err != nil {
@@ -772,5 +766,144 @@ func TestInstallCreatesMissingCatalog(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// reasoningOf returns a model's levels as effort -> description pairs, its
+// default and its supports_reasoning_effort_updates flag.
+func reasoningOf(t *testing.T, m *jsonobj.Object) ([][2]string, any, any) {
+	t.Helper()
+	var levels [][2]string
+	for _, l := range targetutil.Get(m, "supported_reasoning_levels").([]any) {
+		o := l.(*jsonobj.Object)
+		levels = append(levels, [2]string{targetutil.Get(o, "effort").(string), targetutil.Get(o, "description").(string)})
+	}
+	return levels, targetutil.Get(m, "default_reasoning_level"), targetutil.Get(m, "supports_reasoning_effort_updates")
+}
+
+func TestCatalogTakesReasoningFromGateway(t *testing.T) {
+	data, _ := build(t, `[{"id": "local", "context_length": 8192,
+		"reasoning": {"levels": ["minimal", "low", "medium", "high", "xhigh", "max"], "default": "medium"}}]`,
+		testBundled(t), emptyCatalog(t))
+	levels, def, updates := reasoningOf(t, bySlug(t, data)["local"])
+	want := [][2]string{
+		{"minimal", "Minimaler Reasoning-Aufwand"},
+		{"low", "Weniger Reasoning-Aufwand"},
+		{"medium", "Mittlerer Reasoning-Aufwand"},
+		{"high", "Hoher Reasoning-Aufwand"},
+		{"xhigh", "Sehr hoher Reasoning-Aufwand"},
+		{"max", "Maximaler Reasoning-Aufwand"},
+	}
+	if !reflect.DeepEqual(levels, want) || def != "medium" || updates != true {
+		t.Fatalf("levels %v default %v updates %v", levels, def, updates)
+	}
+}
+
+func TestCatalogGatewayReasoningReplacesPreviousLevels(t *testing.T) {
+	old := obj(t, `{"models": [{"slug": "local", "default_reasoning_level": "xhigh",
+		"supported_reasoning_levels": [{"effort": "xhigh", "description": "alt"}]}]}`)
+	data, _ := build(t, `[{"id": "local", "reasoning": {"levels": ["low", "high"], "default": "low"}}]`,
+		testBundled(t), old)
+	levels, def, _ := reasoningOf(t, bySlug(t, data)["local"])
+	if !reflect.DeepEqual(levels, [][2]string{{"low", "Weniger Reasoning-Aufwand"}, {"high", "Hoher Reasoning-Aufwand"}}) || def != "low" {
+		t.Fatalf("levels %v default %v", levels, def)
+	}
+}
+
+func TestCatalogMapsOffToNone(t *testing.T) {
+	data, _ := build(t, `[{"id": "qwen4", "reasoning": {"levels": ["off", "low", "high", "xhigh"], "default": "off"}}]`,
+		testBundled(t), emptyCatalog(t))
+	levels, def, _ := reasoningOf(t, bySlug(t, data)["qwen4"])
+	if len(levels) == 0 || levels[0] != [2]string{"none", "Kein Reasoning; direkte Antwort"} || def != "none" {
+		t.Fatalf("levels %v default %v", levels, def)
+	}
+	if got := efforts(t, bySlug(t, data)["qwen4"]); !reflect.DeepEqual(got, []string{"none", "low", "high", "xhigh"}) {
+		t.Fatalf("efforts %v", got)
+	}
+}
+
+func TestCatalogNormalisesGatewayReasoning(t *testing.T) {
+	for _, tc := range []struct {
+		name, reasoning string
+		efforts         []string
+		def             string
+	}{
+		{"unknown names dropped", `{"levels": ["low", "turbo", "high"], "default": "high"}`, []string{"low", "high"}, "high"},
+		{"canonical order and unique", `{"levels": ["xhigh", "off", "low", "low"], "default": "low"}`, []string{"none", "low", "xhigh"}, "low"},
+		{"default not offered: first at least high", `{"levels": ["off", "low", "xhigh", "max"], "default": "medium"}`, []string{"none", "low", "xhigh", "max"}, "xhigh"},
+		{"default unknown: last level", `{"levels": ["off", "low", "medium"], "default": "turbo"}`, []string{"none", "low", "medium"}, "medium"},
+		{"default missing", `{"levels": ["low", "high"]}`, []string{"low", "high"}, "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, _ := build(t, `[{"id": "local", "reasoning": `+tc.reasoning+`}]`, testBundled(t), emptyCatalog(t))
+			m := bySlug(t, data)["local"]
+			if got := efforts(t, m); !reflect.DeepEqual(got, tc.efforts) {
+				t.Errorf("efforts %v want %v", got, tc.efforts)
+			}
+			if got := targetutil.Get(m, "default_reasoning_level"); got != tc.def {
+				t.Errorf("default %v want %v", got, tc.def)
+			}
+		})
+	}
+}
+
+func TestCatalogKeepsExistingLevelsWithoutReasoning(t *testing.T) {
+	old := obj(t, `{"models": [{"slug": "local", "default_reasoning_level": "high",
+		"supports_reasoning_effort_updates": false,
+		"supported_reasoning_levels": [{"effort": "high", "description": "eigene"}]}]}`)
+	for _, rows := range []string{
+		`[{"id": "local"}]`,
+		`[{"id": "local", "reasoning": null}]`,
+		`[{"id": "local", "reasoning": {"levels": ["turbo"]}}]`,
+	} {
+		data, _ := build(t, rows, testBundled(t), old)
+		levels, def, updates := reasoningOf(t, bySlug(t, data)["local"])
+		if !reflect.DeepEqual(levels, [][2]string{{"high", "eigene"}}) || def != "high" || updates != false {
+			t.Errorf("%s: levels %v default %v updates %v", rows, levels, def, updates)
+		}
+	}
+	data, _ := build(t, `[{"id": "gpt-current"}]`, obj(t, `{"models": [{"slug": "gpt-current",
+		"default_reasoning_level": "medium", "supported_reasoning_levels": [{"effort": "medium", "description": "Official"}]}]}`),
+		emptyCatalog(t))
+	if levels, def, _ := reasoningOf(t, bySlug(t, data)["gpt-current"]); !reflect.DeepEqual(levels, [][2]string{{"medium", "Official"}}) || def != "medium" {
+		t.Errorf("bundled: levels %v default %v", levels, def)
+	}
+}
+
+func TestCatalogHasNoQwenRule(t *testing.T) {
+	data, _ := build(t, `[{"id": "unsloth/Qwen3.8-27B-MTP-GGUF:UD-Q4_K_XL-Fix", "context_length": 262144},
+		{"id": "qwen3.8-best-loaded"}]`, testBundled(t), emptyCatalog(t))
+	for slug, m := range bySlug(t, data) {
+		if slug == "gpt-current" || slug == "internal-model" {
+			continue
+		}
+		levels, def, updates := reasoningOf(t, m)
+		if len(levels) != 0 || def != nil || updates != false {
+			t.Errorf("%s: levels %v default %v updates %v", slug, levels, def, updates)
+		}
+	}
+}
+
+func TestCatalogRejectsMalformedReasoning(t *testing.T) {
+	for _, reasoning := range []string{
+		`"high"`, `[]`, `{}`, `{"levels": "high"}`, `{"levels": null}`, `{"levels": {"high": true}}`,
+		`{"levels": ["high", 1]}`, `{"levels": ["high"], "default": 5}`,
+	} {
+		_, _, err := BuildCatalog(rowsOf(t, `[{"id": "local", "reasoning": `+reasoning+`}]`), testBundled(t), emptyCatalog(t), "")
+		var ue *targetutil.UserError
+		if !errors.As(err, &ue) || !strings.Contains(err.Error(), "reasoning") || !strings.Contains(err.Error(), "local") {
+			t.Errorf("%s: err %v", reasoning, err)
+		}
+	}
+	// Setup with a malformed row fails before anything is written.
+	r := newFakeRig(t)
+	r.gw.setRows(map[string]any{"id": "local", "reasoning": map[string]any{"levels": "high"}})
+	original := []byte(`{"approval_policy": "on-request"}`)
+	r.write("config.toml", original)
+	if _, err := r.setup(false); err == nil || !strings.Contains(err.Error(), "reasoning.levels") {
+		t.Fatalf("setup err %v", err)
+	}
+	if got := r.files(); !reflect.DeepEqual(got, map[string]string{"config.toml": string(original)}) || r.exists("backups") {
+		t.Fatalf("files changed: %v backups %v", got, r.backups())
 	}
 }

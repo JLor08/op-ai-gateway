@@ -229,6 +229,38 @@ func TestDescriptionsUseExactAliasMetadataAndOnlyTrueFlags(t *testing.T) {
 	}
 }
 
+func TestDescriptionAddsReasoningLabel(t *testing.T) {
+	reasoning := map[string]any{"levels": []any{"off", "low", "high", "xhigh"}, "default": "high"}
+	extra := []gatewayapi.Row{{
+		"id": aliasA, "context_length": num("1000000000000"),
+		"capabilities": map[string]any{"vision": true, "trained_for_tool_use": true, "image": true, "image_edit": true},
+		"reasoning":    reasoning,
+	}}
+	// 97 characters: the label still fits.
+	full := byModel(t, mustBuild(t, buildArgs{primary: rows()[:1], extr: extra}))[aliasA]["description"].(string)
+	if full != "1.000.000.000.000 Tokens Kontext · Vision · Tools · Bildgenerierung · Bildbearbeitung · Reasoning" {
+		t.Fatalf("got %q", full)
+	}
+	// Two digit groups more (101 characters): the label is trimmed first.
+	extra[0]["context_length"] = num("1000000000000000")
+	trimmed := byModel(t, mustBuild(t, buildArgs{primary: rows()[:1], extr: extra}))[aliasA]["description"].(string)
+	if trimmed != "1.000.000.000.000.000 Tokens Kontext · Vision · Tools · Bildgenerierung · Bildbearbeitung" {
+		t.Fatalf("got %q", trimmed)
+	}
+	// Without capabilities the label follows the context.
+	extra = []gatewayapi.Row{{"id": aliasA, "context_length": num("262144"), "reasoning": reasoning}}
+	if got := byModel(t, mustBuild(t, buildArgs{primary: rows()[:1], extr: extra}))[aliasA]["description"]; got != "262.144 Tokens Kontext · Reasoning" {
+		t.Fatalf("got %q", got)
+	}
+	// No or empty reasoning makes no claim.
+	for _, r := range []any{nil, map[string]any{"levels": []any{}}, "high"} {
+		extra[0]["reasoning"] = r
+		if got := byModel(t, mustBuild(t, buildArgs{primary: rows()[:1], extr: extra}))[aliasA]["description"]; got != "262.144 Tokens Kontext" {
+			t.Errorf("%v: got %q", r, got)
+		}
+	}
+}
+
 func TestDescriptionIsTrimmedToHundredCharacters(t *testing.T) {
 	extra := []gatewayapi.Row{{
 		"id": aliasA, "context_length": num("1000000000000000"),

@@ -197,6 +197,27 @@ func TestIntegrationReusesExistingGatewayClearsOldAuthAndPreservesOptions(t *tes
 	r.requestsAre(modelsRequest())
 }
 
+// TestIntegrationCodexAcceptsEveryGatewayReasoningLevel installs a catalog
+// with all canonical levels ("off" as "none") and checks that Codex loads it
+// and applies the gateway's default as the effective effort.
+func TestIntegrationCodexAcceptsEveryGatewayReasoningLevel(t *testing.T) {
+	r := newCodexRig(t)
+	r.gw.setRows(map[string]any{"id": "local-reasoning", "context_length": 8192, "reasoning": map[string]any{
+		"levels":  []any{"off", "minimal", "low", "medium", "high", "xhigh", "max"},
+		"default": "max",
+	}})
+	r.mustSetup()
+	r.mustContain("config.toml", `model = "local-reasoning"`, `model_reasoning_effort = "max"`)
+	effective, err := AppServerRequest(context.Background(), r.bin, r.path("model_catalog-local.json"),
+		"config/read", map[string]any{"includeLayers": false}, 30*time.Second, codexEnv(r.home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg := effective["config"].(map[string]any); cfg["model_reasoning_effort"] != "max" {
+		t.Fatalf("effective effort %v", cfg["model_reasoning_effort"])
+	}
+}
+
 func TestIntegrationNonreasoningModelRemovesIncompatibleOldEffort(t *testing.T) {
 	r := newCodexRig(t)
 	r.gw.setRows(map[string]any{"id": "local-direct", "context_length": 8192})
