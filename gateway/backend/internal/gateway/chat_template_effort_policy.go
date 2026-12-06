@@ -4,46 +4,62 @@
 package gateway
 
 import (
+	"context"
+	"log/slog"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/routing"
 )
 
-// applyChatTemplateEffortPolicy confines Claude-effort translation to the backends
-// the feature is scoped to -- llama.cpp and vLLM, the ones whose chat template reads
-// chat_template_kwargs (see targetUsesChatTemplateKwargs). For such a target it sets
-// req.ReasoningEffortViaTemplateKwargs, and the provider then sends the effort as
-// chat_template_kwargs.reasoning_effort in addition to the top-level reasoning_effort,
-// which is what makes a chat-template-driven backend (Qwen) actually apply it.
+// applyReasoningPolicy turns the reasoning effort a client requested into what
+// the routed target is sent, once routing has picked the mapping.
 //
-// For any OTHER resolved Anthropic-translate target it CLEARS req.ReasoningEffort.
-// The effort is only ever populated on this path when the token's Claude-effort flag
-// was on (compat.ParseAnthropicMessagesWithOptions reads output_config only then), so
-// a set ReasoningEffort here can only have come from this feature -- clearing it
-// removes exactly what the feature added and nothing the client sent. Without this,
-// the feature would leak off its scope: a generic/vendor OpenAI target would receive
-// a top-level reasoning_effort (openAISamplingFields), a Gemini target would get a
-// thinkingConfig (geminiwire), and a Responses target would override its effort
-// default -- silent behavior and cost changes on routes the operator only enabled the
-// flag for Qwen on (§3 scope / §4.7 "other backends unchanged").
+// A covered target (targetUsesChatTemplateKwargs: llama.cpp, vLLM, llama-swap,
+// direct or agent-managed) carries per-mapping reasoning levels:
 //
-// The APIFlavor gate is what keeps a request that is NOT an Anthropic translate -- a
-// direct OpenAI chat or Responses request that merely set a reasoning effort of its
-// own -- out of this policy entirely, so its field is left exactly as the caller sent
-// it and neither cleared nor redirected into the directive.
+//   - levels set: the request is mapped onto them (routing.MapReasoningLevel:
+//     exact match, off without an off level to the lowest level, else the
+//     nearest level, the higher one on a tie) and sent through
+//     chat_template_kwargs (ReasoningEffortViaTemplateKwargs). A request that
+//     is no known level is dropped, so the model default applies.
+//   - no levels (explicit "none", never probed, or an unreadable row): the
+//     effort is dropped, so a value the backend does not know can never make
+//     it fail.
 //
-// Like applyAnthropicCachePolicy it is handed the UPSTREAM copy of the request, never
-// the client-facing one, so neither the directive nor the clear leaks into what is
-// echoed back or recorded in usage.
-func applyChatTemplateEffortPolicy(target routing.Target, req *inference.Request) {
-	if req.APIFlavor != "anthropic_messages" {
-		return
-	}
+// Every other target keeps its behaviour from before efforts were read from
+// every format: an effort from the chat `reasoning_effort` or the Anthropic
+// output_config / thinking is cleared (those fields were not read for it, and
+// forwarding them would change vendor cost and behaviour), while a Responses
+// `reasoning.effort` and an internally set effort (decision emulation, which
+// clears its own off-scope effort) are left as they are.
+//
+// Like applyAnthropicCachePolicy it is handed the UPSTREAM copy of the request,
+// so neither the mapping nor the clear leaks into what is echoed back or
+// recorded in usage. The token's claude_effort_compatibility switch plays no
+// part.
+func (s *Server) applyReasoningPolicy(ctx context.Context, target routing.Target, req *inference.Request) {
 	if req.ReasoningEffort == "" {
 		return
 	}
 	if !targetUsesChatTemplateKwargs(target) {
-		req.ReasoningEffort = ""
+		switch req.ReasoningEffortSource {
+		case inference.ReasoningEffortSourceChat, inference.ReasoningEffortSourceAnthropic:
+			req.ReasoningEffort = ""
+		}
 		return
 	}
+	requested := req.ReasoningEffort
+	req.ReasoningEffort = ""
+	rs, ok := s.reasoningFor(ctx, target)
+	if !ok || len(rs.Levels) == 0 {
+		return
+	}
+	applied, ok := routing.MapReasoningLevel(requested, rs.Levels)
+	if !ok {
+		return
+	}
+	req.ReasoningEffort = applied
 	req.ReasoningEffortViaTemplateKwargs = true
+	if normalized, _ := routing.NormalizeReasoningLevel(requested); normalized != applied {
+		slog.Debug("reasoning effort mapped onto the mapping's levels", "requested", requested, "applied", applied, "mapping", target.RouteID, "model", req.Model)
+	}
 }

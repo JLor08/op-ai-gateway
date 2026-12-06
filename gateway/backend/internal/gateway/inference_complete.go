@@ -182,16 +182,16 @@ func (s *Server) attachTranslatedLimitHeaders(r *http.Request, token auth.Token,
 
 // upstreamRequest is req as it is sent to target: the target's provider model in
 // place of the client's, Anthropic prompt caching when the flag is on and the request
-// is eligible, and Claude Code's effort as chat_template_kwargs for a capable
-// translate target. Only this upstream copy is touched; the client-facing req (echoed
-// in the response and recorded in usage) is unchanged.
+// is eligible, and the requested reasoning effort mapped onto the routed mapping's
+// levels (applyReasoningPolicy). Only this upstream copy is touched; the
+// client-facing req (echoed in the response and recorded in usage) is unchanged.
 func (s *Server) upstreamRequest(ctx context.Context, target routing.Target, req inference.Request) inference.Request {
 	providerReq := req
 	if target.ProviderModel != "" {
 		providerReq.Model = target.ProviderModel
 	}
 	s.applyAnthropicCachePolicy(ctx, target, &providerReq)
-	applyChatTemplateEffortPolicy(target, &providerReq)
+	s.applyReasoningPolicy(ctx, target, &providerReq)
 	return providerReq
 }
 

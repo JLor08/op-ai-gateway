@@ -101,6 +101,7 @@ type selfEmuFixture struct {
 	spec                     bool // a server_agent runtime spec carries the modes
 	specType                 string
 	specDecisions, specS1Mod routing.EndpointMode
+	reasoning                *routing.ReasoningSetting // the mapping's reasoning row, when set
 }
 
 // newSelfEmuServer builds a gateway with one application of f.appType at
@@ -149,6 +150,11 @@ func newSelfEmuServer(t *testing.T, upstreamURL string, f selfEmuFixture) *Serve
 	if len(rows) > 0 {
 		if err := routeStore.UpsertMappingCapabilities(ctx, selfEmuRouteID, rows); err != nil {
 			t.Fatalf("UpsertMappingCapabilities: %v", err)
+		}
+	}
+	if f.reasoning != nil {
+		if err := routeStore.UpsertMappingReasoning(ctx, selfEmuRouteID, *f.reasoning); err != nil {
+			t.Fatalf("UpsertMappingReasoning: %v", err)
 		}
 	}
 	if f.spec {
@@ -260,6 +266,30 @@ func TestSelfHostedEmulationDecisionsOnVLLM(t *testing.T) {
 	requireJSONEqual(t, "answer", rec.Body.Bytes(), selfEmuDecisionsAnswer)
 	requireOneChatCall(t, calls(), "/v1/chat/completions", "response_format")
 	requireSelfEmuRow(t, onlySelfEmuRow(t, srv), "/v1/decisions", "/v1/chat/completions")
+}
+
+// The emulator's constant low effort goes through the reasoning policy like a
+// client's: on a vLLM mapping with levels it is mapped onto them (low on
+// offered levels without low becomes the nearest, medium) and sent through
+// chat_template_kwargs. Without levels it is dropped (the test above).
+func TestSelfHostedEmulationMapsItsEffortOntoTheLevels(t *testing.T) {
+	up, calls := newSelfEmuUpstream(t)
+	srv := newSelfEmuServer(t, up.URL, selfEmuFixture{
+		appType: routing.ProviderVLLM, decisionsMode: routing.EndpointModeEmulate, s1Mode: routing.EndpointModeAuto,
+		reasoning: &routing.ReasoningSetting{Levels: []string{"off", "medium", "xhigh"}, Default: "xhigh", Source: routing.CapabilitySourceManual},
+	})
+
+	rec := postDecisions(t, srv, selfEmuOptInSecret, decisionsRequestFor(selfEmuModel))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s, want 200", rec.Code, rec.Body.String())
+	}
+	got := calls()
+	if len(got) != 1 {
+		t.Fatalf("upstream calls = %+v, want exactly one", got)
+	}
+	effort, _ := json.Marshal(map[string]any{"reasoning_effort": got[0].body["reasoning_effort"], "chat_template_kwargs": got[0].body["chat_template_kwargs"]})
+	requireJSONEqual(t, "upstream reasoning fields", effort, `{"reasoning_effort":"medium","chat_template_kwargs":{"reasoning_effort":"medium"}}`)
 }
 
 // POST /v1/systemone on systemone_mode emulate: translated, emulated, and

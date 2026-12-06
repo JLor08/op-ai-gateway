@@ -280,6 +280,8 @@ type effortSeed struct {
 	// translate puts the Messages endpoint on TRANSLATE (to /v1/chat/completions)
 	// instead of passthrough, for the tests of the translate-path effort handling.
 	translate bool
+	// reasoning, when non-nil, is stored as the mapping's reasoning row.
+	reasoning *routing.ReasoningSetting
 }
 
 // agentSpec is a server_agent runtime spec of the given kind with Messages on
@@ -323,6 +325,13 @@ func newEffortCompatTestServer(t *testing.T, prov provider.Client, seed effortSe
 	}
 	if err := routeStore.CreateMapping(ctx, routing.ModelMapping{ID: "route-ec", ApplicationID: "app-ec", GatewayModelName: "gw-model", AppModelName: "upstream-model", Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("CreateMapping: %v", err)
+	}
+	if seed.reasoning != nil {
+		rs := *seed.reasoning
+		rs.CheckedAt = now
+		if err := routeStore.UpsertMappingReasoning(ctx, "route-ec", rs); err != nil {
+			t.Fatalf("UpsertMappingReasoning: %v", err)
+		}
 	}
 	if seed.spec != nil {
 		spec := *seed.spec

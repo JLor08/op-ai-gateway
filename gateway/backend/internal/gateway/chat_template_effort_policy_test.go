@@ -6,6 +6,8 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway/internal/inference"
@@ -16,52 +18,58 @@ import (
 	"testing"
 )
 
-// TestApplyChatTemplateEffortPolicy walks the directive over the request flavors
-// and target kinds that matter. The APIFlavor rows are the load-bearing ones: a
-// DIRECT OpenAI chat request (or a Responses request) that merely carries a
-// reasoning effort is addressed to a target that already understands the
-// top-level field, and must never acquire the chat_template_kwargs directive.
-func TestApplyChatTemplateEffortPolicy(t *testing.T) {
-	llama := routing.Target{Provider: routing.ProviderLlamaCPP}
-	vllm := routing.Target{Provider: routing.ProviderVLLM}
-	agentLlama := routing.Target{Provider: routing.ProviderServerAgent, LiveProgressSpecType: string(routing.RuntimeSpecTypeLlamaCpp)}
+// TestApplyReasoningPolicy walks the policy over the effort sources and target
+// kinds that matter. A covered target maps the request onto the routed
+// mapping's levels (Qwen 4 here: off, low, high, xhigh) and sets the
+// chat_template_kwargs directive; an uncovered target clears a chat or
+// Anthropic effort and keeps a Responses or internal one.
+func TestApplyReasoningPolicy(t *testing.T) {
+	llama := routing.Target{Provider: routing.ProviderLlamaCPP, RouteID: "with-levels"}
+	vllm := routing.Target{Provider: routing.ProviderVLLM, RouteID: "with-levels"}
+	swap := routing.Target{Provider: routing.ProviderLlamaSwap, RouteID: "with-levels"}
+	agentLlama := routing.Target{Provider: routing.ProviderServerAgent, LiveProgressSpecType: string(routing.RuntimeSpecTypeLlamaCpp), RouteID: "with-levels"}
+	noLevels := routing.Target{Provider: routing.ProviderLlamaCPP, RouteID: "no-levels"}
+	noRow := routing.Target{Provider: routing.ProviderLlamaCPP, RouteID: "no-row"}
+	const (
+		chat      = inference.ReasoningEffortSourceChat
+		responses = inference.ReasoningEffortSourceResponses
+		anthropic = inference.ReasoningEffortSourceAnthropic
+	)
 	cases := []struct {
-		name string
-		// target and req are the inputs; want is the directive the policy must set,
-		// wantEffort is the ReasoningEffort the policy must LEAVE on the request.
-		// For an Anthropic-translate request whose target does NOT read
-		// chat_template_kwargs the effort is cleared (confining the whole feature --
-		// top-level reasoning_effort, the kwargs directive, and the Gemini/Responses
-		// renderings -- to capable targets); every other row leaves it untouched.
+		name       string
 		target     routing.Target
-		req        inference.Request
+		effort     string
+		source     string
 		want       bool
 		wantEffort string
 	}{
-		{"anthropic + effort + llama.cpp", llama, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, true, "low"},
-		{"anthropic + effort + vLLM", vllm, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "high"}, true, "high"},
-		{"anthropic + effort + agent-managed llama.cpp", agentLlama, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "medium"}, true, "medium"},
-		// Non-capable Anthropic-translate targets: the effort is CLEARED, so it never
-		// reaches the generic-OpenAI top-level field, the Gemini thinkingConfig, or a
-		// Responses reasoning.effort. (§3 scope / §4.7 "other backends unchanged".)
-		{"anthropic + effort + ollama (does not read the kwarg)", routing.Target{Provider: routing.ProviderOllama}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, false, ""},
-		{"anthropic + effort + llama_swap (fronts llama-server)", routing.Target{Provider: routing.ProviderLlamaSwap}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, true, "low"},
-		{"anthropic + effort + vendor OpenAI (no top-level reasoning_effort leak)", routing.Target{Provider: routing.ProviderVendorOpenAI}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, false, ""},
-		{"anthropic + effort + vendor Gemini (no thinkingConfig leak)", routing.Target{Provider: routing.ProviderVendorGemini}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, false, ""},
-		{"anthropic + effort + zero target", routing.Target{}, inference.Request{APIFlavor: "anthropic_messages", ReasoningEffort: "low"}, false, ""},
-		{"anthropic + no effort + llama.cpp", llama, inference.Request{APIFlavor: "anthropic_messages"}, false, ""},
-		// The direct-OpenAI guard: reasoning_effort set, capable target, wrong flavor.
-		// These early-return on the APIFlavor gate, so the effort is left as the
-		// caller sent it -- the gateway must not touch a direct request's own field.
-		{"direct openai chat + reasoning_effort + llama.cpp", llama, inference.Request{APIFlavor: "openai_chat_completions", ReasoningEffort: "low"}, false, "low"},
-		{"direct openai chat + reasoning_effort + vLLM", vllm, inference.Request{APIFlavor: "openai_chat_completions", ReasoningEffort: "high"}, false, "high"},
-		{"openai responses + reasoning.effort + llama.cpp", llama, inference.Request{APIFlavor: inference.APIFlavorOpenAIResponses, ReasoningEffort: "low"}, false, "low"},
-		{"unset flavor + effort + llama.cpp", llama, inference.Request{ReasoningEffort: "low"}, false, "low"},
+		{"anthropic low + llama.cpp", llama, "low", anthropic, true, "low"},
+		{"anthropic medium + vLLM maps to high", vllm, "medium", anthropic, true, "high"},
+		{"chat max + agent-managed llama.cpp maps to xhigh", agentLlama, "max", chat, true, "xhigh"},
+		{"responses medium + llama.cpp maps to high", llama, "medium", responses, true, "high"},
+		{"chat none + llama-swap is off", swap, "none", chat, true, "off"},
+		{"internal low + llama.cpp (decision emulation)", llama, "low", "", true, "low"},
+		{"unknown string + llama.cpp is dropped", llama, "turbo", chat, false, ""},
+		{"covered mapping with explicit no levels drops", noLevels, "high", responses, false, ""},
+		{"covered mapping without a row drops", noRow, "high", anthropic, false, ""},
+		{"no effort + llama.cpp", llama, "", "", false, ""},
+		// Uncovered targets: chat and Anthropic cleared, Responses and internal kept.
+		{"anthropic + ollama cleared", routing.Target{Provider: routing.ProviderOllama, RouteID: "with-levels"}, "low", anthropic, false, ""},
+		{"chat + vendor OpenAI cleared", routing.Target{Provider: routing.ProviderVendorOpenAI}, "low", chat, false, ""},
+		{"anthropic + vendor Gemini cleared", routing.Target{Provider: routing.ProviderVendorGemini}, "low", anthropic, false, ""},
+		{"responses + vendor Gemini kept", routing.Target{Provider: routing.ProviderVendorGemini}, "low", responses, false, "low"},
+		{"responses + ollama kept as written", routing.Target{Provider: routing.ProviderOllama}, "medium", responses, false, "medium"},
+		{"internal + subscription kept", routing.Target{Provider: routing.ProviderVendorOpenAISubscription, Subscription: true}, "low", "", false, "low"},
+		{"anthropic + zero target cleared", routing.Target{}, "low", anthropic, false, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := tc.req
-			applyChatTemplateEffortPolicy(tc.target, &req)
+			srv := &Server{Routes: &reasoningStoreStub{rows: map[string]routing.ReasoningSetting{
+				"with-levels": qwen4Levels,
+				"no-levels":   {Levels: []string{}, Source: routing.CapabilitySourceManual},
+			}}}
+			req := inference.Request{ReasoningEffort: tc.effort, ReasoningEffortSource: tc.source}
+			srv.applyReasoningPolicy(context.Background(), tc.target, &req)
 			if req.ReasoningEffortViaTemplateKwargs != tc.want {
 				t.Fatalf("ReasoningEffortViaTemplateKwargs = %v, want %v", req.ReasoningEffortViaTemplateKwargs, tc.want)
 			}
@@ -71,11 +79,21 @@ func TestApplyChatTemplateEffortPolicy(t *testing.T) {
 		})
 	}
 
-	// The policy mutates only the directive on the copy it is handed.
-	t.Run("mutates only the directive", func(t *testing.T) {
-		req := inference.Request{APIFlavor: "anthropic_messages", Model: "m", ReasoningEffort: "low", MaxTokens: 7}
-		applyChatTemplateEffortPolicy(llama, &req)
-		if !req.ReasoningEffortViaTemplateKwargs || req.Model != "m" || req.MaxTokens != 7 || req.APIFlavor != "anthropic_messages" {
+	t.Run("a failed read drops the effort", func(t *testing.T) {
+		srv := &Server{Routes: &reasoningStoreStub{err: errors.New("db down")}}
+		req := inference.Request{ReasoningEffort: "high", ReasoningEffortSource: chat}
+		srv.applyReasoningPolicy(context.Background(), llama, &req)
+		if req.ReasoningEffort != "" || req.ReasoningEffortViaTemplateKwargs {
+			t.Fatalf("effort=%q directive=%v, want both cleared", req.ReasoningEffort, req.ReasoningEffortViaTemplateKwargs)
+		}
+	})
+
+	// The policy mutates only the effort fields of the copy it is handed.
+	t.Run("mutates only the effort fields", func(t *testing.T) {
+		srv := &Server{Routes: &reasoningStoreStub{rows: map[string]routing.ReasoningSetting{"with-levels": qwen4Levels}}}
+		req := inference.Request{APIFlavor: "anthropic_messages", Model: "m", ReasoningEffort: "low", ReasoningEffortSource: anthropic, MaxTokens: 7}
+		srv.applyReasoningPolicy(context.Background(), llama, &req)
+		if !req.ReasoningEffortViaTemplateKwargs || req.Model != "m" || req.MaxTokens != 7 || req.APIFlavor != "anthropic_messages" || req.ReasoningEffortSource != anthropic {
 			t.Fatalf("unexpected request after policy: %+v", req)
 		}
 	})
@@ -140,32 +158,33 @@ func postTo(srv *Server, path, body string) *httptest.ResponseRecorder {
 }
 
 // TestTranslateEffortReachesTheProviderAtBothDispatchSites drives real
-// /v1/messages requests through the whole server onto the TRANSLATE path and
-// asserts what the provider is handed: the effort and the template-kwargs
-// directive when the token flag is on and the target is capable, and neither
-// when the flag is off, even for a malformed output_config (which must not be
-// newly rejected). Covered for stream:false (inference_complete.go) and
-// stream:true (stream_session.go).
+// /v1/messages and /v1/chat/completions requests through the whole server onto
+// the TRANSLATE path and asserts what the provider is handed: the mapped level
+// and the template-kwargs directive on a covered target with levels, whatever
+// the token flag, and neither on an uncovered target. Covered for
+// stream:false (inference_complete.go) and stream:true (stream_session.go).
 func TestTranslateEffortReachesTheProviderAtBothDispatchSites(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		suffix := map[bool]string{false: "/buffered", true: "/stream"}[stream]
 
-		t.Run("flag on + llama.cpp sets effort and directive"+suffix, func(t *testing.T) {
-			prov := &completeRecorder{}
-			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: true, translate: true})
-			rec := postTo(srv, "/v1/messages", translateMessagesBody(stream, `{"effort":"low"}`))
-			if rec.Code != http.StatusOK {
-				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-			}
-			got := prov.only(t)
-			if got.ReasoningEffort != "low" || !got.ReasoningEffortViaTemplateKwargs {
-				t.Fatalf("provider request effort=%q directive=%v, want low + directive", got.ReasoningEffort, got.ReasoningEffortViaTemplateKwargs)
-			}
-		})
+		for _, flag := range []bool{false, true} {
+			t.Run(fmt.Sprintf("llama.cpp maps the effort and sets the directive (flag %t)%s", flag, suffix), func(t *testing.T) {
+				prov := &completeRecorder{}
+				srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: flag, translate: true, reasoning: &qwen4Levels})
+				rec := postTo(srv, "/v1/messages", translateMessagesBody(stream, `{"effort":"medium"}`))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+				}
+				got := prov.only(t)
+				if got.ReasoningEffort != "high" || !got.ReasoningEffortViaTemplateKwargs {
+					t.Fatalf("provider request effort=%q directive=%v, want high + directive", got.ReasoningEffort, got.ReasoningEffortViaTemplateKwargs)
+				}
+			})
+		}
 
-		t.Run("flag on + vLLM sets effort and directive"+suffix, func(t *testing.T) {
+		t.Run("vLLM sets effort and directive"+suffix, func(t *testing.T) {
 			prov := &completeRecorder{}
-			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderVLLM, flag: true, translate: true})
+			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderVLLM, translate: true, reasoning: &qwen4Levels})
 			if rec := postTo(srv, "/v1/messages", translateMessagesBody(stream, `{"effort":"high"}`)); rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 			}
@@ -175,12 +194,23 @@ func TestTranslateEffortReachesTheProviderAtBothDispatchSites(t *testing.T) {
 			}
 		})
 
-		t.Run("flag on + non-capable target clears the effort and sets no directive"+suffix, func(t *testing.T) {
-			// A non-capable Anthropic-translate target (ollama here, same for
+		t.Run("llama.cpp without levels drops the effort"+suffix, func(t *testing.T) {
+			prov := &completeRecorder{}
+			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: true, translate: true})
+			if rec := postTo(srv, "/v1/messages", translateMessagesBody(stream, `{"effort":"low"}`)); rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+			got := prov.only(t)
+			if got.ReasoningEffort != "" || got.ReasoningEffortViaTemplateKwargs {
+				t.Fatalf("provider request effort=%q directive=%v, want neither", got.ReasoningEffort, got.ReasoningEffortViaTemplateKwargs)
+			}
+		})
+
+		t.Run("non-covered target clears the effort and sets no directive"+suffix, func(t *testing.T) {
+			// An uncovered Anthropic-translate target (ollama here, same for
 			// generic-OpenAI and Gemini) must see NEITHER the directive NOR a
 			// surviving ReasoningEffort: a leaked effort would turn into a top-level
-			// reasoning_effort (openAISamplingFields) or a Gemini thinkingConfig on a
-			// backend the operator never opted that route into (§3 scope / §4.7).
+			// reasoning_effort (openAISamplingFields) or a Gemini thinkingConfig.
 			prov := &completeRecorder{}
 			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderOllama, flag: true, translate: true})
 			if rec := postTo(srv, "/v1/messages", translateMessagesBody(stream, `{"effort":"low"}`)); rec.Code != http.StatusOK {
@@ -192,60 +222,37 @@ func TestTranslateEffortReachesTheProviderAtBothDispatchSites(t *testing.T) {
 			}
 		})
 
-		t.Run("flag off ignores output_config entirely"+suffix, func(t *testing.T) {
-			prov := &completeRecorder{}
-			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: false, translate: true})
-			if rec := postTo(srv, "/v1/messages", translateMessagesBody(stream, `{"effort":"low"}`)); rec.Code != http.StatusOK {
-				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-			}
-			got := prov.only(t)
-			if got.ReasoningEffort != "" || got.ReasoningEffortViaTemplateKwargs {
-				t.Fatalf("flag off: effort=%q directive=%v, want neither", got.ReasoningEffort, got.ReasoningEffortViaTemplateKwargs)
-			}
-		})
+		for _, flag := range []bool{false, true} {
+			t.Run(fmt.Sprintf("a malformed effort is rejected before dispatch (flag %t)%s", flag, suffix), func(t *testing.T) {
+				prov := &completeRecorder{}
+				srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: flag, translate: true, reasoning: &qwen4Levels})
+				rec := postTo(srv, "/v1/messages", translateMessagesBody(stream, `{"effort":3}`))
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400, body = %s", rec.Code, rec.Body.String())
+				}
+				if !strings.Contains(rec.Body.String(), "messages.invalid_output_config") {
+					t.Fatalf("body = %s, want the messages.invalid_output_config code", rec.Body.String())
+				}
+				prov.mu.Lock()
+				defer prov.mu.Unlock()
+				if len(prov.reqs) != 0 {
+					t.Fatalf("provider saw %d requests, want 0 (rejected before upstream)", len(prov.reqs))
+				}
+			})
+		}
 
-		t.Run("flag off never rejects a malformed output_config"+suffix, func(t *testing.T) {
+		// A direct OpenAI chat request's reasoning_effort is now read and mapped
+		// like any other format's.
+		t.Run("direct OpenAI chat is mapped on llama.cpp"+suffix, func(t *testing.T) {
 			prov := &completeRecorder{}
-			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: false, translate: true})
-			rec := postTo(srv, "/v1/messages", translateMessagesBody(stream, `{"effort":3}`))
-			if rec.Code != http.StatusOK {
-				t.Fatalf("a flag-off request with a malformed output_config must parse as before: status = %d, body = %s", rec.Code, rec.Body.String())
-			}
-			got := prov.only(t)
-			if got.ReasoningEffort != "" || got.ReasoningEffortViaTemplateKwargs {
-				t.Fatalf("flag off: effort=%q directive=%v, want neither", got.ReasoningEffort, got.ReasoningEffortViaTemplateKwargs)
-			}
-		})
-
-		t.Run("flag on rejects a malformed effort before dispatch"+suffix, func(t *testing.T) {
-			prov := &completeRecorder{}
-			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: true, translate: true})
-			rec := postTo(srv, "/v1/messages", translateMessagesBody(stream, `{"effort":3}`))
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("status = %d, want 400, body = %s", rec.Code, rec.Body.String())
-			}
-			if !strings.Contains(rec.Body.String(), "messages.invalid_output_config") {
-				t.Fatalf("body = %s, want the messages.invalid_output_config code", rec.Body.String())
-			}
-			prov.mu.Lock()
-			defer prov.mu.Unlock()
-			if len(prov.reqs) != 0 {
-				t.Fatalf("provider saw %d requests, want 0 (rejected before upstream)", len(prov.reqs))
-			}
-		})
-
-		// The direct-OpenAI guard at the dispatch level: a plain chat-completions
-		// request never carries the directive, whatever the token flag or target.
-		t.Run("direct OpenAI chat stays directive-free on llama.cpp"+suffix, func(t *testing.T) {
-			prov := &completeRecorder{}
-			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, flag: true, translate: true})
+			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, translate: true, reasoning: &qwen4Levels})
 			b, _ := json.Marshal(stream)
-			body := `{"model":"gw-model","stream":` + string(b) + `,"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`
+			body := `{"model":"gw-model","stream":` + string(b) + `,"reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`
 			if rec := postTo(srv, "/v1/chat/completions", body); rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 			}
-			if got := prov.only(t); got.ReasoningEffortViaTemplateKwargs {
-				t.Fatalf("a direct OpenAI chat request must not acquire the directive: %+v", got)
+			if got := prov.only(t); got.ReasoningEffort != "high" || !got.ReasoningEffortViaTemplateKwargs {
+				t.Fatalf("provider request effort=%q directive=%v, want high + directive", got.ReasoningEffort, got.ReasoningEffortViaTemplateKwargs)
 			}
 		})
 	}

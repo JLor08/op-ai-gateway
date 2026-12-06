@@ -35,6 +35,22 @@ type openAIChatRequest struct {
 	} `json:"stream_options"`
 	Temperature *float64 `json:"temperature"`
 	MaxTokens   int      `json:"max_tokens"`
+	// ReasoningEffort is kept RAW and read tolerantly (chatReasoningEffort): a
+	// typed string field would make the whole body fail to decode on a
+	// non-string value, newly rejecting a request the parser used to accept
+	// when it did not read the field at all.
+	ReasoningEffort json.RawMessage `json:"reasoning_effort"`
+}
+
+// chatReasoningEffort is the trimmed chat-completions `reasoning_effort`, or
+// empty when it is absent, null, blank or not a string. The value is passed on
+// as written; the gateway reasoning policy maps it once the target is known.
+func chatReasoningEffort(raw json.RawMessage) string {
+	var effort string
+	if len(raw) == 0 || json.Unmarshal(raw, &effort) != nil {
+		return ""
+	}
+	return strings.TrimSpace(effort)
 }
 
 type openAIChatMessage struct {
@@ -90,6 +106,10 @@ func ParseOpenAIChatCompletions(raw []byte) (inference.Request, error) {
 	}
 	if input.StreamOptions != nil {
 		req.IncludeUsage = input.StreamOptions.IncludeUsage
+	}
+	if effort := chatReasoningEffort(input.ReasoningEffort); effort != "" {
+		req.ReasoningEffort = effort
+		req.ReasoningEffortSource = inference.ReasoningEffortSourceChat
 	}
 	for _, msg := range input.Messages {
 		role := inference.Role(msg.Role)
@@ -191,7 +211,10 @@ func ParseOpenAIResponses(raw []byte) (inference.Request, error) {
 		ToolChoice:  input.ToolChoice,
 	}
 	if input.Reasoning != nil {
-		req.ReasoningEffort = strings.TrimSpace(input.Reasoning.Effort)
+		if effort := strings.TrimSpace(input.Reasoning.Effort); effort != "" {
+			req.ReasoningEffort = effort
+			req.ReasoningEffortSource = inference.ReasoningEffortSourceResponses
+		}
 	}
 	for _, tool := range input.Tools {
 		// Only function tools can be forwarded to the Chat Completions upstream;

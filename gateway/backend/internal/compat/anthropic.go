@@ -21,25 +21,28 @@ type anthropicMessagesRequest struct {
 	Stream        bool                 `json:"stream"`
 	Temperature   *float64             `json:"temperature"`
 	StopSequences []string             `json:"stop_sequences"`
-	// OutputConfig is kept RAW and sub-decoded only when the effort switch is on
-	// (see outputConfigEffort): a typed field here would make json.Unmarshal of
-	// the whole body fail on a malformed output_config even with the switch off,
-	// newly rejecting requests the parser has always accepted.
+	// OutputConfig is kept RAW and sub-decoded by outputConfigEffort, so its
+	// malformed shapes get their own error code instead of a generic decode
+	// failure of the whole body.
 	OutputConfig json.RawMessage `json:"output_config"`
+	// Thinking is kept RAW and read tolerantly (thinkingDisabled): only
+	// {"type":"disabled"} means anything to the parser, and no shape of it is
+	// ever rejected.
+	Thinking json.RawMessage `json:"thinking"`
 }
 
-// outputConfig is the part of Anthropic's `output_config` the effort switch
-// reads. Effort is a pointer so absent and null are distinguishable from a
-// value, and a non-string value makes the decode fail.
+// outputConfig is the part of Anthropic's `output_config` the parser reads.
+// Effort is a pointer so absent and null are distinguishable from a value, and
+// a non-string value makes the decode fail.
 type outputConfig struct {
 	Effort *string `json:"effort"`
 }
 
 // outputConfigEffort extracts the trimmed `output_config.effort` from the raw
-// field (empty when absent, null or blank). The value is passed on verbatim, with
-// no enum check: the upstream decides which levels it knows. A body whose
-// output_config is not an object, or whose effort is not a string, is an invalid
-// request. Called only when the effort switch is on.
+// field (empty when absent, null or blank). The value is passed on as written;
+// the gateway reasoning policy maps it once the target is known. A body whose
+// output_config is not an object, or whose effort is not a string, is an
+// invalid request.
 func outputConfigEffort(raw json.RawMessage) (string, error) {
 	if len(raw) == 0 {
 		return "", nil
@@ -52,6 +55,35 @@ func outputConfigEffort(raw json.RawMessage) (string, error) {
 		return "", nil
 	}
 	return strings.TrimSpace(*cfg.Effort), nil
+}
+
+// thinkingDisabled reports whether the raw `thinking` field is an object whose
+// type is "disabled", Anthropic's way of switching extended thinking off. Any
+// other value -- absent, null, "enabled", "adaptive", a malformed shape -- is
+// no request.
+func thinkingDisabled(raw json.RawMessage) bool {
+	var cfg struct {
+		Type string `json:"type"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &cfg) != nil {
+		return false
+	}
+	return strings.TrimSpace(cfg.Type) == "disabled"
+}
+
+// anthropicReasoningEffort is the effort a Messages body requests:
+// output_config.effort when set, else "off" for thinking {"type":"disabled"},
+// else none. output_config wins because it names a level and is what Claude
+// Code's /effort sets.
+func anthropicReasoningEffort(input anthropicMessagesRequest) (string, error) {
+	effort, err := outputConfigEffort(input.OutputConfig)
+	if err != nil || effort != "" {
+		return effort, err
+	}
+	if thinkingDisabled(input.Thinking) {
+		return "off", nil
+	}
+	return "", nil
 }
 
 type anthropicMessage struct {
@@ -79,23 +111,13 @@ type anthropicToolChoice struct {
 // is TOLERANT of block types it does not model (image, thinking, …): those are
 // skipped, never rejected, so an evolving client is never blocked.
 func ParseAnthropicMessages(raw []byte) (inference.Request, error) {
-	return ParseAnthropicMessagesWithOptions(raw, ParseAnthropicOptions{})
+	return parseAnthropicMessages(raw, true)
 }
 
-// ParseAnthropicOptions are the per-request switches of the Messages parser. The
-// zero value is today's behavior exactly.
-type ParseAnthropicOptions struct {
-	// EffortTranslationEnabled, set from the token's Claude-effort-compatibility
-	// flag, makes the parser read `output_config.effort` into
-	// inference.Request.ReasoningEffort and reject a non-string effort. When false
-	// `output_config` is not inspected at all, so a request carrying one -- even
-	// a malformed one -- parses exactly as it did before the feature existed.
-	EffortTranslationEnabled bool
-}
-
-// ParseAnthropicMessagesWithOptions is ParseAnthropicMessages with opts; see
-// ParseAnthropicOptions and outputConfigEffort for what the effort switch adds.
-func ParseAnthropicMessagesWithOptions(raw []byte, opts ParseAnthropicOptions) (inference.Request, error) {
+// parseAnthropicMessages is ParseAnthropicMessages; readEffort false skips the
+// reasoning fields entirely (CountAnthropicTokens, which has no use for them
+// and must not newly reject a malformed output_config).
+func parseAnthropicMessages(raw []byte, readEffort bool) (inference.Request, error) {
 	var input anthropicMessagesRequest
 	if err := json.Unmarshal(raw, &input); err != nil {
 		return inference.Request{}, err
@@ -104,9 +126,9 @@ func ParseAnthropicMessagesWithOptions(raw []byte, opts ParseAnthropicOptions) (
 		return inference.Request{}, &inference.Error{Code: "request.messages_required", Message: "at least one message is required"}
 	}
 	var effort string
-	if opts.EffortTranslationEnabled {
+	if readEffort {
 		var err error
-		if effort, err = outputConfigEffort(input.OutputConfig); err != nil {
+		if effort, err = anthropicReasoningEffort(input); err != nil {
 			return inference.Request{}, err
 		}
 	}
@@ -127,15 +149,17 @@ func ParseAnthropicMessagesWithOptions(raw []byte, opts ParseAnthropicOptions) (
 	}
 
 	req := inference.Request{
-		APIFlavor:   "anthropic_messages",
-		Model:       input.Model,
-		Messages:    messages,
-		MaxTokens:   input.MaxTokens,
-		Stream:      input.Stream,
-		Temperature: input.Temperature,
-		Stop:        input.StopSequences,
-		// ReasoningEffort stays empty unless the effort switch was on.
+		APIFlavor:       "anthropic_messages",
+		Model:           input.Model,
+		Messages:        messages,
+		MaxTokens:       input.MaxTokens,
+		Stream:          input.Stream,
+		Temperature:     input.Temperature,
+		Stop:            input.StopSequences,
 		ReasoningEffort: effort,
+	}
+	if effort != "" {
+		req.ReasoningEffortSource = inference.ReasoningEffortSourceAnthropic
 	}
 	for _, tool := range input.Tools {
 		if strings.TrimSpace(tool.Name) == "" {
@@ -382,7 +406,7 @@ type AnthropicTokenCount struct {
 }
 
 func CountAnthropicTokens(raw []byte) (AnthropicTokenCount, error) {
-	req, err := ParseAnthropicMessages(raw)
+	req, err := parseAnthropicMessages(raw, false)
 	if err != nil {
 		return AnthropicTokenCount{}, err
 	}
