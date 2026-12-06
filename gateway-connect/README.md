@@ -253,12 +253,22 @@ geordnet) und dessen Standardstufe; die Stufe „aus“ (`off`) heißt in Codex
 | `xhigh` | Sehr hoher Reasoning-Aufwand |
 | `max` | Maximaler Reasoning-Aufwand |
 
-Unbekannte Stufennamen werden übergangen; nennt das Gateway eine
-Standardstufe, die es nicht anbietet, gilt die erste angebotene Stufe ab
-`high`, sonst die höchste. Ohne `reasoning`-Objekt behält ein Modell die
-Stufen aus dem eingebauten bzw. dem bisherigen Katalog. Die Stufen pflegt die
-Administration im Gateway am Modell-Mapping; nach einer Änderung
-`gateway-connect codex update` ausführen.
+Unbekannte Stufennamen werden übergangen. Die Standardstufe ist die Stufe,
+die das Gateway sendet, wenn ein Client keine angibt; sie ist optional.
+Nennt das Gateway keine (oder eine, die es nicht anbietet), schreibt der
+Katalog `default_reasoning_level: null` und behält die Stufen: Codex sendet
+dann keine Stufe, solange keine gewählt ist, und das Modell nutzt seinen
+eigenen Standard. Ohne `reasoning`-Objekt behält ein Modell die Stufen aus
+dem eingebauten bzw. dem bisherigen Katalog. Die Stufen und die
+Standardstufe pflegt die Administration im Gateway am Modell-Mapping; nach
+einer Änderung `gateway-connect codex update` ausführen.
+
+**Hinweis zum Update.** Frühere Versionen setzten für Qwen 3.8 per
+Namensregel die Standardstufe `xhigh`, später leitete gateway-connect eine
+fehlende Standardstufe aus den Stufen ab. Beides entfällt: Ohne Standardstufe
+im Gateway hat ein Modell nach `gateway-connect codex update` keine. Wer für
+Qwen 3.8 weiter `xhigh` als Standard möchte, setzt am Mapping im Gateway
+„Stufen festlegen“ mit der Standard-Stufe „Sehr hoch“.
 
 ## Sicherungen und Wiederherstellung
 

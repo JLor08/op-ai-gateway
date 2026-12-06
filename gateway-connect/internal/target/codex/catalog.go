@@ -43,9 +43,6 @@ var reasoningLevels = []struct{ name, effort, description string }{
 	{"max", "max", "Maximaler Reasoning-Aufwand"},
 }
 
-// highRank is the rank of "high", the floor of the fallback default.
-const highRank = 4
-
 // capabilityLabels lists the reported capabilities in tooltip order.
 var capabilityLabels = [][2]string{
 	{"vision", "Bildeingabe"},
@@ -342,7 +339,8 @@ type remoteModel struct {
 }
 
 // remoteReasoning are a model's reasoning levels from /models: known
-// canonical names in rank order and a default among them.
+// canonical names in rank order and the default among them ("" when the
+// gateway publishes none).
 type remoteReasoning struct {
 	levels []string
 	def    string
@@ -404,8 +402,10 @@ func validateRow(row gatewayapi.Row, seen map[string]bool) (remoteModel, error) 
 
 // validReasoning requires an object with a string array "levels" and an
 // optional string "default". Unknown level names are dropped and the rest
-// put in rank order; nil means no known level remains. A default that is
-// not offered becomes the first level from "high" up, else the last level.
+// put in rank order; nil means no known level remains. The default is the
+// level the gateway sends when no effort is requested; one that is absent,
+// empty or not offered is no default (""), and no level is guessed in its
+// place.
 func validReasoning(v any, slug string) (*remoteReasoning, error) {
 	reasoning, ok := v.(map[string]any)
 	if !ok {
@@ -428,26 +428,17 @@ func validReasoning(v any, slug string) (*remoteReasoning, error) {
 		return nil, targetutil.Fail("reasoning.default muss eine Zeichenkette sein: " + slug)
 	}
 	out := &remoteReasoning{}
-	fallback := ""
-	for rank, level := range reasoningLevels {
-		if !offered[level.name] {
-			continue
-		}
-		out.levels = append(out.levels, level.name)
-		if rank >= highRank && fallback == "" {
-			fallback = level.name
+	for _, level := range reasoningLevels {
+		if offered[level.name] {
+			out.levels = append(out.levels, level.name)
 		}
 	}
 	if len(out.levels) == 0 {
 		return nil, nil
 	}
-	if !slices.Contains(out.levels, def) {
-		def = fallback
-		if def == "" {
-			def = out.levels[len(out.levels)-1]
-		}
+	if slices.Contains(out.levels, def) {
+		out.def = def
 	}
-	out.def = def
 	return out, nil
 }
 
@@ -779,14 +770,16 @@ func (c *catalogMerge) localContext(model *jsonobj.Object, row remoteModel) (any
 }
 
 // applyReasoning writes the gateway's reasoning levels and default into
-// the entry, with "off" as Codex's "none"; without reported levels the
-// entry keeps its levels and default.
+// the entry, with "off" as Codex's "none"; without a published default the
+// entry's default_reasoning_level is null, so Codex sends no effort unless
+// the user picks one. Without reported levels the entry keeps its levels
+// and default.
 func applyReasoning(model *jsonobj.Object, reasoning *remoteReasoning) {
 	if reasoning == nil {
 		return
 	}
 	levels := make([]any, 0, len(reasoning.levels))
-	def := ""
+	var def any
 	for _, level := range reasoningLevels {
 		if !slices.Contains(reasoning.levels, level.name) {
 			continue

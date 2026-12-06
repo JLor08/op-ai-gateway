@@ -830,9 +830,6 @@ func TestCatalogNormalisesGatewayReasoning(t *testing.T) {
 	}{
 		{"unknown names dropped", `{"levels": ["low", "turbo", "high"], "default": "high"}`, []string{"low", "high"}, "high"},
 		{"canonical order and unique", `{"levels": ["xhigh", "off", "low", "low"], "default": "low"}`, []string{"none", "low", "xhigh"}, "low"},
-		{"default not offered: first at least high", `{"levels": ["off", "low", "xhigh", "max"], "default": "medium"}`, []string{"none", "low", "xhigh", "max"}, "xhigh"},
-		{"default unknown: last level", `{"levels": ["off", "low", "medium"], "default": "turbo"}`, []string{"none", "low", "medium"}, "medium"},
-		{"default missing", `{"levels": ["low", "high"]}`, []string{"low", "high"}, "high"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data, _ := build(t, `[{"id": "local", "reasoning": `+tc.reasoning+`}]`, testBundled(t), emptyCatalog(t))
@@ -844,6 +841,36 @@ func TestCatalogNormalisesGatewayReasoning(t *testing.T) {
 				t.Errorf("default %v want %v", got, tc.def)
 			}
 		})
+	}
+}
+
+// TestCatalogWithoutGatewayDefaultWritesNullDefault: a default means "what
+// the gateway sends when no effort is requested", so without one -- absent,
+// empty, or not among the levels -- the entry keeps the levels and gets
+// default_reasoning_level null. No level is guessed (the old Qwen 3.8 rule
+// picked xhigh).
+func TestCatalogWithoutGatewayDefaultWritesNullDefault(t *testing.T) {
+	old := obj(t, `{"models": [{"slug": "local", "default_reasoning_level": "xhigh",
+		"supported_reasoning_levels": [{"effort": "xhigh", "description": "alt"}]}]}`)
+	for _, reasoning := range []string{
+		`{"levels": ["low", "medium", "xhigh"]}`,
+		`{"levels": ["low", "medium", "xhigh"], "default": null}`,
+		`{"levels": ["low", "medium", "xhigh"], "default": ""}`,
+		`{"levels": ["low", "medium", "xhigh"], "default": "high"}`,
+		`{"levels": ["low", "medium", "xhigh"], "default": "turbo"}`,
+	} {
+		data, _ := build(t, `[{"id": "local", "reasoning": `+reasoning+`}]`, testBundled(t), old)
+		m := bySlug(t, data)["local"]
+		levels, def, updates := reasoningOf(t, m)
+		if got := efforts(t, m); !reflect.DeepEqual(got, []string{"low", "medium", "xhigh"}) || len(levels) != 3 {
+			t.Errorf("%s: efforts %v", reasoning, got)
+		}
+		if def != nil || updates != true {
+			t.Errorf("%s: default %#v updates %v, want null and true", reasoning, def, updates)
+		}
+		if v, present := m.Get("default_reasoning_level"); !present || v != nil {
+			t.Errorf("%s: default_reasoning_level = %#v (present %v), want an explicit null", reasoning, v, present)
+		}
 	}
 }
 
