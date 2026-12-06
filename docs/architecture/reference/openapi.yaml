@@ -170,14 +170,10 @@ paths:
         Bearer-only, scope `gateway:use` or `llm:invoke`. Native passthrough
         when the target application supports it — the only path where
         Anthropic streaming works end-to-end. Alias: /anthropic/v1/messages.
-        A token with the claude_effort_compatibility setting additionally has
-        the request's `output_config.effort` delivered to a llama.cpp or vLLM
-        target as `chat_template_kwargs.reasoning_effort` (on native
-        passthrough and on translation alike; the value is forwarded
-        verbatim). On that opted-in route a non-string effort, a
-        non-object `chat_template_kwargs` or a `chat_template_kwargs.reasoning_effort`
-        that conflicts with the effort is a 400 `messages.invalid_output_config`;
-        a token without the setting is never rejected for `output_config`.
+        The request's `output_config.effort` is mapped onto the levels of the
+        serving mapping's reasoning configuration for a llama.cpp, vLLM or
+        llama-swap target, whatever the token's (retired)
+        claude_effort_compatibility setting says.
         The anthropic-ratelimit-unified-* headers (relayed, cached or the
         gateway's own overage window, also on the 429 billing_error block)
         go out only for a token with send_usage_limits; Retry-After,
@@ -1620,10 +1616,9 @@ paths:
       present on a read): when true, its eligible local models and groups are
       additionally listed and resolved under generated `anthropic-local-<hash>`
       ids (see the OriginalModelId schema and api-surface.md). A token also
-      carries the opt-in claude_effort_compatibility flag (default false,
-      always present on a read): when true, Claude Code's output_config.effort
-      is delivered to a llama.cpp or vLLM target as
-      chat_template_kwargs.reasoning_effort. Unlike claude_model_aliases it is
+      carries the retired claude_effort_compatibility flag (default false,
+      always present on a read; no effect since per-model reasoning levels,
+      accepted for compatibility). Unlike claude_model_aliases it is
       MANAGEMENT-ONLY to set: only a portal session or an admin-scope bearer
       may create a token with it true or send it on an update; an
       inference-only bearer (even on its own token) gets 403
@@ -1675,7 +1670,8 @@ paths:
                       properties:
                         vendor_access: { $ref: '#/components/schemas/TokenVendorAccess' }
                         claude_model_aliases: { type: boolean }
-                        claude_effort_compatibility: { type: boolean }
+                        claude_effort_compatibility:
+                          { type: boolean, deprecated: true, description: 'No effect since per-model reasoning levels; accepted for compatibility' }
                         decisions_confidence_normalize: { type: boolean }
                         decisions_emulation: { type: boolean }
                         claude_code_usage_display: { type: boolean }
@@ -1719,8 +1715,9 @@ paths:
                   description: Opt into the generated Claude model aliases. Absent means off.
                 claude_effort_compatibility:
                   type: boolean
+                  deprecated: true
                   description: >
-                    Opt into Claude Code effort compatibility. Absent means
+                    No effect since per-model reasoning levels; accepted for compatibility. Absent means
                     off. MANAGEMENT-ONLY: true is accepted only from a portal
                     session or an admin-scope bearer (otherwise 403
                     portal.principal_forbidden); false needs no privilege.
@@ -1794,8 +1791,9 @@ paths:
                   description: Replaces the stored flag when present; absent keeps it.
                 claude_effort_compatibility:
                   type: boolean
+                  deprecated: true
                   description: >
-                    Replaces the stored flag when present (true or false);
+                    No effect since per-model reasoning levels; accepted for compatibility. Replaces the stored flag when present (true or false);
                     absent keeps it. MANAGEMENT-ONLY: ANY present value, on
                     this token or another, is accepted only from a portal
                     session or an admin-scope bearer (otherwise 403
@@ -6732,7 +6730,10 @@ components:
         unknown_model_fallback: { type: string }
         vendor_access: { $ref: '#/components/schemas/TokenVendorAccess' }
         claude_model_aliases: { type: boolean }
-        claude_effort_compatibility: { type: boolean }
+        claude_effort_compatibility:
+          type: boolean
+          deprecated: true
+          description: No effect since per-model reasoning levels; accepted for compatibility
         decisions_confidence_normalize: { type: boolean }
         decisions_emulation: { type: boolean }
         send_usage_limits: { type: boolean }
@@ -6810,8 +6811,9 @@ components:
         claude_model_aliases: { type: boolean }
         claude_effort_compatibility:
           type: boolean
+          deprecated: true
           description: >
-            MANAGEMENT-ONLY: any present value from an inference-only bearer is
+            No effect since per-model reasoning levels; accepted for compatibility. MANAGEMENT-ONLY: any present value from an inference-only bearer is
             a 403 portal.principal_forbidden and nothing is written.
         decisions_confidence_normalize: { type: boolean }
         decisions_emulation: { type: boolean }

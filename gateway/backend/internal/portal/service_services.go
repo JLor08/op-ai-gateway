@@ -156,10 +156,9 @@ type ServiceTokenDTO struct {
 	// identical in meaning to TokenDTO's — see there. Settable on create and on
 	// UpdateServiceToken (#421).
 	ClaudeModelAliases bool `json:"claude_model_aliases"`
-	// ClaudeEffortCompatibility opts the token into Claude Code effort
-	// compatibility, identical in meaning to TokenDTO's — see there. Settable on
-	// create and on update, like ClaudeModelAliases, but a management setting on
-	// both (see principalMayManageTokenSetting).
+	// ClaudeEffortCompatibility is a retired switch, identical to TokenDTO's.
+	// Retired: no effect since per-model reasoning levels; kept stored and returned for API compatibility.
+	// Still a management setting (see principalMayManageTokenSetting).
 	ClaudeEffortCompatibility bool `json:"claude_effort_compatibility"`
 	// DecisionsConfidenceNormalize opts the token into recomputed /v1/decisions
 	// confidence (ADR-098), ungated like ClaudeModelAliases; create and update.
@@ -201,8 +200,8 @@ type CreateServiceTokenRequest struct {
 	// ClaudeModelAliases opts the new token into the Claude-compatible model
 	// aliases (see TokenDTO). Off when omitted.
 	ClaudeModelAliases bool `json:"claude_model_aliases"`
-	// ClaudeEffortCompatibility opts the new token into Claude Code effort
-	// compatibility (see TokenDTO). Off when omitted.
+	// ClaudeEffortCompatibility is retired (see TokenDTO): accepted, stored and
+	// returned, but without effect.
 	ClaudeEffortCompatibility bool `json:"claude_effort_compatibility"`
 	// DecisionsConfidenceNormalize opts the new token into recomputed
 	// /v1/decisions confidence (ADR-098). Off when omitted.

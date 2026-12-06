@@ -110,8 +110,8 @@ export type ServiceTokenDTO = {
   // Opt-in Claude-compatible model aliases, identical in meaning to
   // PortalToken's.
   claude_model_aliases?: boolean;
-  // Opt-in Claude Code effort compatibility, identical in meaning to
-  // PortalToken's.
+  // @deprecated No effect since per-model reasoning levels; the API still
+  // accepts and returns it for compatibility.
   claude_effort_compatibility?: boolean;
   // Opt-in decision-confidence normalization, identical in meaning to
   // PortalToken's.
@@ -143,7 +143,8 @@ export type CreateServiceTokenRequest = {
   unknown_model_fallback?: string;
   // Claude-compatible model aliases (see ServiceTokenDTO); omitted = off.
   claude_model_aliases?: boolean;
-  // Claude Code effort compatibility (see ServiceTokenDTO); omitted = off.
+  // @deprecated No effect since per-model reasoning levels; the API still
+  // accepts and returns it for compatibility.
   claude_effort_compatibility?: boolean;
   // Decision-confidence normalization (see ServiceTokenDTO); omitted = off.
   decisions_confidence_normalize?: boolean;
@@ -163,9 +164,7 @@ export type CreateServiceTokenRequest = {
 // The field-level update of a service token (#421, PATCH): every field is
 // optional — absent keeps the stored value, present replaces it (vendor_access
 // wholesale). Exactly the create request's settings minus expires_at; scopes,
-// status and last_used_model are not editable. claude_effort_compatibility
-// present (on OR off) from a principal that may not manage token settings is a
-// 403 portal.principal_forbidden, so callers send it only when it changed.
+// status and last_used_model are not editable.
 export type UpdateServiceTokenRequest = Partial<Omit<CreateServiceTokenRequest, 'expires_at'>>;
 
 // The one-time reveal response for both create and rotate.

@@ -1310,12 +1310,8 @@ type TokenDTO struct {
 	// anthropic-local-<hash> ids. Plain opt-in flag, off by default; always
 	// emitted so a client reading a token and writing it back preserves it.
 	ClaudeModelAliases bool `json:"claude_model_aliases"`
-	// ClaudeEffortCompatibility opts the token into Claude Code effort
-	// compatibility: an Anthropic-style output_config.effort is forwarded to a
-	// llama.cpp/vLLM target as chat_template_kwargs.reasoning_effort. A separate
-	// switch from ClaudeModelAliases (enabling one never enables the other).
-	// Plain opt-in flag, off by default; always emitted so a client reading a
-	// token and writing it back preserves it.
+	// ClaudeEffortCompatibility is a retired switch. Deprecated: no effect since per-model reasoning levels; kept stored and returned for API compatibility.
+	// Setting it still needs the management right (principalMayManageTokenSetting).
 	ClaudeEffortCompatibility bool `json:"claude_effort_compatibility"`
 	// DecisionsConfidenceNormalize opts the token into the gateway recomputing
 	// `confidence` on /v1/decisions answers (ADR-098). Plain opt-in flag, off by
@@ -1420,8 +1416,8 @@ type CreateTokenRequest struct {
 	// ClaudeModelAliases opts the token into the Claude-compatible model aliases
 	// (see TokenDTO). Off when omitted.
 	ClaudeModelAliases bool `json:"claude_model_aliases"`
-	// ClaudeEffortCompatibility opts the token into Claude Code effort
-	// compatibility (see TokenDTO). Off when omitted.
+	// ClaudeEffortCompatibility is retired (see TokenDTO): accepted, stored and
+	// returned, but without effect.
 	ClaudeEffortCompatibility bool `json:"claude_effort_compatibility"`
 	// DecisionsConfidenceNormalize opts the token into recomputed decision
 	// confidence (see TokenDTO). Off when omitted.

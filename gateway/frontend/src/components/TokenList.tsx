@@ -170,7 +170,6 @@ export function TokenList({
   const [claudeAliases, setClaudeAliases] = useState(false);
   // Opt-in Claude Code effort compatibility: delivers the reasoning effort
   // Claude Code selects to chat-template-driven local backends.
-  const [claudeEffort, setClaudeEffort] = useState(false);
   // Opt-in decision-confidence normalization (#373): /v1/decisions and
   // /v1/systemone report a 0..1 confidence whatever the model's own scale is.
   const [decisionsNormalize, setDecisionsNormalize] = useState(false);
@@ -306,7 +305,6 @@ export function TokenList({
     setUnknownRedirectBlocked(false);
     setUnknownFallback('');
     setClaudeAliases(false);
-    setClaudeEffort(false);
     setDecisionsNormalize(false);
     setDecisionsEmulation(false);
     setClaudeCodeUsage(false);
@@ -346,7 +344,6 @@ export function TokenList({
     setUnknownRedirectBlocked(row.unknown_model_redirect_blocked ?? false);
     setUnknownFallback(row.unknown_model_fallback ?? '');
     setClaudeAliases(row.claude_model_aliases ?? false);
-    setClaudeEffort(row.claude_effort_compatibility ?? false);
     setDecisionsNormalize(row.decisions_confidence_normalize ?? false);
     setDecisionsEmulation(row.decisions_emulation ?? false);
     setClaudeCodeUsage(row.claude_code_usage_display);
@@ -386,7 +383,6 @@ export function TokenList({
         unknown_model_redirect_blocked: unknownRedirectBlocked,
         unknown_model_fallback: unknownFallback,
         claude_model_aliases: claudeAliases,
-        claude_effort_compatibility: claudeEffort,
         decisions_confidence_normalize: decisionsNormalize,
         decisions_emulation: decisionsEmulation,
         claude_code_usage_display: claudeCodeUsage,
@@ -425,7 +421,6 @@ export function TokenList({
       body.unknown_model_redirect_blocked = unknownRedirectBlocked;
       body.unknown_model_fallback = unknownFallback;
       body.claude_model_aliases = claudeAliases;
-      body.claude_effort_compatibility = claudeEffort;
       body.decisions_confidence_normalize = decisionsNormalize;
       body.decisions_emulation = decisionsEmulation;
       body.send_usage_limits = sendUsageLimits;
@@ -806,20 +801,6 @@ export function TokenList({
               />
               <Typography variant="caption" color="text.secondary">
                 {t.tokenClaudeAliasesHint}
-              </Typography>
-            </Box>
-            <Box sx={{ display: 'grid', gap: 1 }}>
-              <FormControlLabel
-                control={
-                  <Checkbox
-                    checked={claudeEffort}
-                    onChange={(e) => setClaudeEffort(e.target.checked)}
-                  />
-                }
-                label={t.tokenClaudeEffort}
-              />
-              <Typography variant="caption" color="text.secondary">
-                {t.tokenClaudeEffortHint}
               </Typography>
             </Box>
             <Box sx={{ display: 'grid', gap: 1 }}>
