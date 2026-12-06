@@ -154,17 +154,17 @@ func TestRewriteNativeReasoningEffort(t *testing.T) {
 			wantRequested: "none", wantApplied: "off",
 		},
 		{
-			name:    "thinking disabled reads as off and thinking itself is kept",
+			name:    "thinking disabled reads as off and is replaced by enable_thinking=false",
 			in:      `{"thinking":{"type":"disabled"}}`,
 			setting: qwen4Levels, hasSetting: true,
-			want:          `{"thinking":{"type":"disabled"},"chat_template_kwargs":{"enable_thinking":false}}`,
+			want:          `{"chat_template_kwargs":{"enable_thinking":false}}`,
 			wantRequested: "off", wantApplied: "off",
 		},
 		{
-			name:    "output_config.effort wins over thinking disabled",
+			name:    "output_config.effort wins over thinking disabled, which is dropped",
 			in:      `{"thinking":{"type":"disabled"},"output_config":{"effort":"low"}}`,
 			setting: qwen4Levels, hasSetting: true,
-			want:          `{"thinking":{"type":"disabled"},"chat_template_kwargs":{"reasoning_effort":"low"}}`,
+			want:          `{"chat_template_kwargs":{"reasoning_effort":"low"}}`,
 			wantRequested: "low", wantApplied: "low",
 		},
 		{
@@ -175,10 +175,25 @@ func TestRewriteNativeReasoningEffort(t *testing.T) {
 			wantRequested: "none", wantApplied: "low",
 		},
 		{
-			name:    "thinking disabled without a setting changes nothing",
+			name:    "thinking disabled without a setting is dropped with nothing written",
 			in:      `{"thinking":{"type":"disabled"}}`,
 			setting: routing.ReasoningSetting{}, hasSetting: false,
+			want:          `{}`,
 			wantRequested: "off",
+		},
+		{
+			name:    "thinking disabled without an off level maps to the lowest level and is dropped",
+			in:      `{"thinking":{"type":"disabled"},"max_tokens":64}`,
+			setting: routing.ReasoningSetting{Levels: []string{"low", "high"}, Default: "high"}, hasSetting: true,
+			want:          `{"max_tokens":64,"chat_template_kwargs":{"reasoning_effort":"low"}}`,
+			wantRequested: "off", wantApplied: "low",
+		},
+		{
+			name:    "thinking enabled with a budget is kept beside the mapped level",
+			in:      `{"thinking":{"type":"enabled","budget_tokens":2048},"output_config":{"effort":"high"}}`,
+			setting: qwen4Levels, hasSetting: true,
+			want:          `{"thinking":{"type":"enabled","budget_tokens":2048},"chat_template_kwargs":{"reasoning_effort":"high"}}`,
+			wantRequested: "high", wantApplied: "high",
 		},
 
 		// --- no levels: strip, write nothing (Review Focus 2) ---
@@ -854,6 +869,62 @@ func TestNativePassthroughDebugLineRecordsTheEffortRewrite(t *testing.T) {
 			}
 			if !found {
 				t.Fatalf("no %q debug record was emitted at all", "inference request (native passthrough)")
+			}
+		})
+	}
+}
+
+// TestNativePassthroughDropsContradictingThinkingDisabled: when the gateway
+// consumes the client's effort on a covered target, a thinking:disabled that
+// would contradict the written kwargs is removed from the Messages body
+// (llama.cpp can turn it into enable_thinking=false beside reasoning_effort,
+// which Qwen templates reject), while an enabled thinking is kept.
+func TestNativePassthroughDropsContradictingThinkingDisabled(t *testing.T) {
+	lowHigh := routing.ReasoningSetting{Levels: []string{"low", "high"}, Default: "high", Source: routing.CapabilitySourceManual}
+	cases := []struct {
+		name         string
+		reasoning    *routing.ReasoningSetting
+		body         string
+		wantThinking any
+		wantKwargs   map[string]any
+	}{
+		{
+			name:       "thinking disabled on a mapping with off",
+			reasoning:  &qwen4Levels,
+			body:       `{"model":"gw-model","max_tokens":64,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantKwargs: map[string]any{"enable_thinking": false},
+		},
+		{
+			name:       "thinking disabled on a mapping without off",
+			reasoning:  &lowHigh,
+			body:       `{"model":"gw-model","max_tokens":64,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantKwargs: map[string]any{"reasoning_effort": "low"},
+		},
+		{
+			name:         "thinking enabled beside output_config.effort high",
+			reasoning:    &qwen4Levels,
+			body:         `{"model":"gw-model","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":2048},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantThinking: map[string]any{"type": "enabled", "budget_tokens": json.Number("2048")},
+			wantKwargs:   map[string]any{"reasoning_effort": "high"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &recordingProxyProvider{respBody: anthropicTerminalStream}
+			srv := newEffortCompatTestServer(t, prov, effortSeed{appType: routing.ProviderLlamaCPP, reasoning: tc.reasoning})
+
+			got := relayMessages(t, srv, prov, tc.body)
+
+			upstream := decodeJSONObject(t, got)
+			thinking, hasThinking := upstream["thinking"]
+			if tc.wantThinking == nil && hasThinking {
+				t.Fatalf("thinking = %#v survived beside the gateway's kwargs: %s", thinking, got)
+			}
+			if tc.wantThinking != nil && !reflect.DeepEqual(thinking, tc.wantThinking) {
+				t.Fatalf("thinking = %#v, want %#v kept: %s", thinking, tc.wantThinking, got)
+			}
+			if kwargs, _ := upstream["chat_template_kwargs"].(map[string]any); !reflect.DeepEqual(kwargs, tc.wantKwargs) {
+				t.Fatalf("chat_template_kwargs = %#v, want %#v: %s", upstream["chat_template_kwargs"], tc.wantKwargs, got)
 			}
 		})
 	}

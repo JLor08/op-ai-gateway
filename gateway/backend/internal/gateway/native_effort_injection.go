@@ -76,13 +76,16 @@ func wantsChatTemplateEffort(target routing.Target) bool {
 //     three is no level, conflicts with any other value, and is removed.
 //   - Anthropic `thinking: {"type":"disabled"}` reads as "off", but only when
 //     none of the fields above carries a value -- output_config.effort wins,
-//     as on the translate path. `thinking` itself is not an effort field and is
-//     forwarded as the client wrote it.
+//     as on the translate path.
 //
 // Once something is requested, every one of the four effort fields is removed
 // (an output_config / reasoning / chat_template_kwargs object keeps its other
-// keys and is dropped when it becomes empty), and only the mapped result is
-// written:
+// keys and is dropped when it becomes empty), and so is a `thinking` whose
+// type is "disabled": llama.cpp's Messages endpoint can turn it into
+// enable_thinking=false beside the written reasoning_effort, the very conflict
+// chat templates reject. A `thinking` of any other type (enabled with a
+// budget, adaptive) does not contradict and is forwarded as the client wrote
+// it. Then only the mapped result is written:
 //
 //   - a level: chat_template_kwargs.reasoning_effort=<level>;
 //   - off: chat_template_kwargs.enable_thinking=false, and no reasoning_effort
@@ -138,6 +141,14 @@ func rewriteNativeReasoningEffort(raw []byte, setting routing.ReasoningSetting, 
 	}
 
 	changed := removeNativeEffortFields(obj)
+	// The client's effort is consumed here, so a thinking:disabled that would
+	// contradict what is written (llama.cpp's Messages endpoint can turn it into
+	// enable_thinking=false beside our reasoning_effort, which Qwen templates
+	// reject) goes with it. An enabled thinking does not contradict and stays.
+	if thinkingDisabledField(obj[thinkingKey]) {
+		delete(obj, thinkingKey)
+		changed = true
+	}
 	if hasSetting {
 		if level, ok := routing.MapReasoningLevel(requested, setting.Levels); ok {
 			applied = level
