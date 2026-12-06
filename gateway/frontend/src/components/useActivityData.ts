@@ -296,8 +296,19 @@ export function useActivityData({
         setNewCount(0);
         listCommitted = true;
       }
-    } catch {
-      /* transient SSE refetch error; nav stays put */
+    } catch (err) {
+      // A compare model removed since the page loaded is refused here too: the
+      // caller clears it like after load(), which refetches without it. Only while
+      // this refetch still owns the list; any other error is transient (no toast,
+      // nav stays put).
+      if (
+        isNewest &&
+        reqIdRef.current === myListId &&
+        err instanceof PortalApiError &&
+        err.code === COMPARE_MODEL_UNKNOWN
+      ) {
+        onCompareModelUnknownRef.current?.();
+      }
     } finally {
       // Release a guard we advanced but did NOT commit against, so a still-in-flight
       // earlier load() can commit its half. Pre-increment is sequential+synchronous at

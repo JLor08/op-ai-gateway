@@ -99,6 +99,7 @@ type Over = {
   activity?: PortalApi['activity'];
   usageGroups?: PortalApi['usageGroups'];
   getCurrency?: PortalApi['getCurrency'];
+  compareModels?: PortalApi['compareModels'];
   prefs?: Record<string, unknown>;
 };
 
@@ -126,7 +127,7 @@ function makeApi(over: Over = {}) {
     adminUsers: vi.fn(async () => ({ data: [] })),
     userTokens: vi.fn(async () => ({ data: [] })),
     getCurrency: over.getCurrency ?? vi.fn(async () => ({ usd_per_eur: 0 })),
-    compareModels: vi.fn(async () => ({ data: MODELS })),
+    compareModels: over.compareModels ?? vi.fn(async () => ({ data: MODELS })),
     preferences: vi.fn(async () => over.prefs ?? {}),
     setPreference: vi.fn(async () => ({ ok: true })),
     captureDetail: vi.fn(),
@@ -366,6 +367,52 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(asked.indexOf('gpt-4o')).toBeLessThan(asked.length - 1);
       expect(await screen.findByRole('cell', { name: 'qwen-coder' })).toBeInTheDocument();
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('falls back to off when the groups endpoint calls the model unknown', async () => {
+      const asked: (string | undefined)[] = [];
+      const usageGroups = vi.fn(async (q?: ActivityQuery & { group_by?: string }) => {
+        asked.push(q?.compare_model);
+        if (q?.compare_model) {
+          throw new PortalApiError(400, 'usage.compare_model_unknown', 'unknown compare model');
+        }
+        return { data: [makeGroup()], group_by: 'server' };
+      });
+      const api = renderActivity({
+        usageGroups: usageGroups as unknown as PortalApi['usageGroups'],
+        prefs: { 'activity.compareModel': 'gpt-4o', 'activity.groupByChain': ['server'] },
+      });
+      // The stored model is tried (and refused), then the groups are refetched without it.
+      await waitFor(() => expect(asked).toContain('gpt-4o'));
+      await waitFor(() => expect(lastQuery(usageGroups).compare_model).toBeUndefined());
+      await waitFor(() =>
+        expect(api.setPreference).toHaveBeenCalledWith('activity.compareModel', ''),
+      );
+      expect(await screen.findByRole('button', { name: 'GPU A' })).toBeInTheDocument();
+      expect(
+        screen.queryByRole('columnheader', { name: t.activityColCompareCostModel('gpt-4o') }),
+      ).not.toBeInTheDocument();
+    });
+
+    it('keeps showing the active model when the model list fails to load', async () => {
+      const api = renderActivity({
+        compareModels: vi.fn(async () => {
+          throw new Error('price table unavailable');
+        }),
+        prefs: { 'activity.compareModel': 'gpt-4o' },
+      });
+      const header = t.activityColCompareCostModel('gpt-4o');
+      expect(await screen.findByRole('columnheader', { name: header })).toBeInTheDocument();
+      await waitFor(() => expect(api.compareModels).toHaveBeenCalled());
+      const box = screen.getByRole<HTMLInputElement>('combobox', { name: t.compareModelLabel });
+      expect(box.value).toBe('gpt-4o');
+      // Off is still there and turns the comparison off.
+      fireEvent.mouseDown(box);
+      fireEvent.click(await screen.findByRole('option', { name: t.compareModelOff }));
+      await waitFor(() =>
+        expect(screen.queryByRole('columnheader', { name: header })).not.toBeInTheDocument(),
+      );
+      expect(lastQuery(api.activity).compare_model).toBeUndefined();
     });
   });
 }

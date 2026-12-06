@@ -55,5 +55,18 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.click(screen.getByRole('option', { name: t.compareModelOff }));
       expect(onChange).toHaveBeenCalledWith('');
     });
+
+    it('shows an active model the list does not hold, with Off still offered', () => {
+      const onChange = vi.fn();
+      // The model list failed to load: no models, but a model is active.
+      render(<CompareModelSelect t={t} value="gpt-4o" onChange={onChange} models={[]} />);
+      const box = screen.getByRole<HTMLInputElement>('combobox', { name: t.compareModelLabel });
+      expect(box.value).toBe('gpt-4o');
+      fireEvent.mouseDown(box);
+      const names = screen.getAllByRole('option').map((o) => o.textContent);
+      expect(names).toEqual([t.compareModelOff, 'gpt-4o']);
+      fireEvent.click(screen.getByRole('option', { name: t.compareModelOff }));
+      expect(onChange).toHaveBeenCalledWith('');
+    });
   });
 }

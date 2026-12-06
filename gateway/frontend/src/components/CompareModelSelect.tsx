@@ -9,8 +9,10 @@ import { SearchableSelect, type SearchableOption } from './shared/SearchableSele
 // The Activity toolbar's "compare with API model" picker: a searchable select
 // (the price table lists about 245 models) with an "Off" entry first. `value` is
 // a price-table model id, or '' for off; clearing the field is off as well. A
-// value the list does not hold shows an empty field -- the container is what
-// falls such a stored preference back to off (see Activity).
+// value the list does not hold is still offered and shown under its id, so the
+// picker never looks unset while a model is active (the model list failed to
+// load, or has not loaded yet); a stored preference the loaded list no longer
+// holds is what the container falls back to off (see Activity).
 export function CompareModelSelect({
   t,
   value,
@@ -22,13 +24,12 @@ export function CompareModelSelect({
   onChange: (id: string) => void;
   models: readonly CompareModel[];
 }>) {
-  const options = useMemo<SearchableOption[]>(
-    () => [
-      { value: '', label: t.compareModelOff },
-      ...models.map((m) => ({ value: m.id, label: m.id })),
-    ],
-    [models, t.compareModelOff],
-  );
+  const options = useMemo<SearchableOption[]>(() => {
+    const listed = models.map((m) => ({ value: m.id, label: m.id }));
+    const active =
+      value !== '' && !models.some((m) => m.id === value) ? [{ value, label: value }] : [];
+    return [{ value: '', label: t.compareModelOff }, ...active, ...listed];
+  }, [models, value, t.compareModelOff]);
   return (
     <SearchableSelect
       id="activity-compare-model"
