@@ -2118,12 +2118,20 @@ keeps an edit, **Add model** adds an id that is not listed, and **Save** writes 
 unchanged `PUT /api/system/settings` with `vendor_model_price_overrides`. The saved object
 holds the existing overrides plus the rows the admin applied or added, and nothing else:
 opening a row does not create an override. Because the modal writes back the whole set, the
-read is strict: if the settings read or the override parse fails, the route answers
-`500 price_list.failed` instead of an empty override list, so a save can never drop overrides
-that merely failed to load. Pricing reads stay fail-soft (below). Four Gemini models appear
+read is strict: if the settings read or the read or parse of the active list fails, the route
+answers `500 price_list.failed` instead of an empty override list or the built-in list, so a
+save can never drop overrides that merely failed to load. Stored overrides that no longer
+parse are `500 price_list.overrides_unreadable`; the modal shows a localised message with an
+action to clear the stored overrides (confirmed, then an empty
+`vendor_model_price_overrides`). Pricing reads stay fail-soft (below). Four Gemini models appear
 twice in the list, bare and as `gemini/<name>`; for a bare request the bare entry is reached
-first, so the modal hints on the prefixed row which row such requests use. The former
-"Model prices" panel in System settings is gone.
+first (when it is priced), so the modal hints on the prefixed row which row such requests use.
+In the same way about forty dated ids are listed next to their undated base id; a request for
+a listed dated id uses its own entry, so an override on the undated row does not reach it
+(an unlisted dated id does), and the undated row carries a hint naming the listed versions.
+Staged changes stay in the modal until **Save**, with a summary of them beside it; while a row
+is being edited, search, the overrides filter and paging are disabled. The former "Model
+prices" panel in System settings is gone.
 
 **The admin price list** replaces the embedded snapshot without a release. It is one stored
 row (`pricing_price_list`, migration 121), changed only when an admin acts, never on a timer:

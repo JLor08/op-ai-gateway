@@ -6,6 +6,7 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -159,5 +160,15 @@ func TestPriceListEndpoints(t *testing.T) {
 	rec = do(http.MethodDelete, "/api/system/price-list", nil, "")
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &st) != nil || st.Source != "builtin" {
 		t.Fatalf("DELETE = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Stored overrides that no longer parse get their own code, so the portal can
+// offer to clear them; the status is a server error, not a client one.
+func TestWritePriceListErrorOverridesUnreadable(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writePriceListError(rec, fmt.Errorf("%w: bad", portal.ErrPriceListOverridesUnreadable))
+	if rec.Code != http.StatusInternalServerError || decodeErrorCode(t, rec.Body.Bytes()) != "price_list.overrides_unreadable" {
+		t.Fatalf("unreadable overrides = %d %s", rec.Code, rec.Body.String())
 	}
 }

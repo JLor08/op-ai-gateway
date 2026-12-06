@@ -79,6 +79,22 @@ func TestLookupExactOverrideWins(t *testing.T) {
 	approx(t, p.InputPerToken, 7e-6)
 }
 
+// An account's model_prefix is stripped before the override check, so an
+// override on the bare model prices "<prefix>-model" requests.
+func TestLookupOverrideReachedThroughAccountPrefix(t *testing.T) {
+	tb := overrideTable(t, `{"models":{}}`,
+		map[string]Price{"model": {InputPerToken: 4e-6, OutputPerToken: 5e-6}})
+	p, ok := tb.Lookup("anthropic", "acme-model", "acme")
+	if !ok {
+		t.Fatal("no price through the stripped account prefix")
+	}
+	approx(t, p.InputPerToken, 4e-6)
+	approx(t, p.OutputPerToken, 5e-6)
+	if _, ok := tb.Lookup("anthropic", "acme-model", ""); ok {
+		t.Fatal("prefixed name must not match without the account prefix")
+	}
+}
+
 func TestLookupDatedSnapshotBeatsUndatedOverride(t *testing.T) {
 	tb := overrideTable(t, `{"models":{"m-2025-01-01":{"input_cost_per_token":1e-6,"output_cost_per_token":2e-6}}}`,
 		map[string]Price{"m": {InputPerToken: 9e-6, OutputPerToken: 9e-6}})

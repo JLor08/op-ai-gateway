@@ -15102,12 +15102,20 @@ view of the list prices.
   `PUT /api/system/settings` field `vendor_model_price_overrides` and writes only the existing
   overrides plus the rows the admin applied or added. The former "Model prices" panel is
   removed.
-- **The route is strict.** If the settings read or the override parse fails it answers
-  `500 price_list.failed`, because the modal writes the whole set back and an empty list
-  would let a save drop the overrides. Pricing reads stay fail-soft.
+- **The route is strict.** If the settings read, the read or parse of the active list, or the
+  parse of the stored overrides fails, it answers an error instead of a fallback, because the
+  modal writes the whole set back (an empty override list would let a save drop the overrides)
+  and prefills list prices (the built-in list would be the wrong source). Stored overrides that
+  no longer parse are `500 price_list.overrides_unreadable`; the modal then offers to clear them
+  with an empty `vendor_model_price_overrides`, since nothing else could repair the value. Any
+  other failure is `500 price_list.failed`. Pricing reads stay fail-soft.
 - **Duplicate ids are shown, not merged.** Four Gemini models are listed bare and as
   `gemini/<name>`; the bare entry wins for a bare request, and the modal says so on the
-  prefixed row.
+  prefixed row (only when the bare row is priced, since `Lookup` skips an unpriced entry).
+- **Dated list entries keep their own price.** About forty dated ids are listed next to their
+  undated base id (`gpt-4o-2024-08-06` and `gpt-4o`). A request for a listed dated id uses that
+  entry, so an override on the undated row does not reach it, while an unlisted dated id does
+  reach the override. The modal says so on an undated row that has priced dated variants.
 
 **Rejected:**
 
@@ -15124,11 +15132,10 @@ view of the list prices.
   override's name, a prefixed or `<provider>/` id). An existing override can change a cost
   that was priced from the list; an admin who relied on exact-only matching reviews them in
   the browser.
-- Saving does not change, and the price table stays read-time
-  ([ADR-125](#adr-125--vendor-cost-is-priced-at-read-time-from-an-embedded-litellm-snapshot-plus-admin-overrides-and-stays-out-of-energy-cost-and-budgets)).
+- Saving writes only the override setting and never rewrites past usage: the price table
+  stays read-time ([ADR-125](#adr-125--vendor-cost-is-priced-at-read-time-from-an-embedded-litellm-snapshot-plus-admin-overrides-and-stays-out-of-energy-cost-and-budgets)).
 
 **Amends [ADR-125](#adr-125--vendor-cost-is-priced-at-read-time-from-an-embedded-litellm-snapshot-plus-admin-overrides-and-stays-out-of-energy-cost-and-budgets)** (override matching).
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md).
-

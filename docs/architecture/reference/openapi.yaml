@@ -5148,7 +5148,7 @@ paths:
   /api/system/price-list/models:
     get:
       tags: [system]
-      summary: Price list models with the admin overrides (admin; 500 price_list.failed if the overrides cannot be read)
+      summary: Price list models with the admin overrides (admin; 500 price_list.failed if the settings or the active list cannot be read, 500 price_list.overrides_unreadable if the stored overrides do not parse)
       security: [{ sessionCookie: [] }, { bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

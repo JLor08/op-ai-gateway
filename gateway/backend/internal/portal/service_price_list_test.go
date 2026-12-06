@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway/internal/pricing"
+	"op-ai-gateway/internal/store"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -253,11 +254,45 @@ func TestPriceListModelsFailsOnUnparseableStoredOverrides(t *testing.T) {
 	if err := svc.settings.SetSystemSetting(context.Background(), vendorModelPriceOverridesKey, "{not json", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.PriceListModels(context.Background(), systemToken()); err == nil {
-		t.Fatal("PriceListModels = nil error on invalid stored overrides, want an error")
+	if _, err := svc.PriceListModels(context.Background(), systemToken()); !errors.Is(err, ErrPriceListOverridesUnreadable) {
+		t.Fatalf("PriceListModels err = %v, want ErrPriceListOverridesUnreadable", err)
 	}
 	// Pricing reads stay fail-soft.
 	if svc.priceTable(context.Background()) == nil {
+		t.Fatal("priceTable must still fall back")
+	}
+}
+
+// failingPriceLists is a price list store whose active-list read fails.
+type failingPriceLists struct{ PriceListStore }
+
+func (failingPriceLists) ActivePriceList(context.Context) (store.PriceList, bool, error) {
+	return store.PriceList{}, false, errors.New("price list read failed")
+}
+
+// The browser feeds an editor that prefills list prices, so a failed read of
+// the active list (or a stored body that no longer parses) is an error, never
+// the built-in list; priceTable keeps its fail-soft fallback.
+func TestPriceListModelsFailsOnActiveListError(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := priceListService(t)
+	svc.priceLists = failingPriceLists{svc.priceLists}
+	if _, err := svc.PriceListModels(ctx, systemToken()); err == nil {
+		t.Fatal("PriceListModels = nil error on a failed active-list read, want an error")
+	}
+	if svc.priceTable(ctx) == nil {
+		t.Fatal("priceTable must still fall back")
+	}
+
+	svc, _ = priceListService(t)
+	bad := store.PriceList{Source: "upload", SourceRef: "x.json", Body: "not json", LoadedAt: time.Now()}
+	if err := svc.priceLists.SetActivePriceList(ctx, bad); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PriceListModels(ctx, systemToken()); err == nil {
+		t.Fatal("PriceListModels = nil error on an unparseable active list, want an error")
+	}
+	if svc.priceTable(ctx) == nil {
 		t.Fatal("priceTable must still fall back")
 	}
 }
@@ -269,12 +304,20 @@ func TestPriceListModels(t *testing.T) {
 		t.Fatalf("non-system = %v, want ErrPrincipalForbidden", err)
 	}
 
+	// The first sorted qualifying ids, so the pick does not vary with map order.
+	embedded := pricing.Embedded().Entries().List
+	ids := make([]string, 0, len(embedded))
+	for id := range embedded {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
 	listID, zeroID := "", ""
-	for id, p := range pricing.Embedded().Entries().List {
-		switch {
-		case p.Priced() && !strings.Contains(id, "/"):
+	for _, id := range ids {
+		p := embedded[id]
+		if listID == "" && p.Priced() && !strings.Contains(id, "/") {
 			listID = id
-		case !p.Priced():
+		}
+		if zeroID == "" && !p.Priced() {
 			zeroID = id
 		}
 	}

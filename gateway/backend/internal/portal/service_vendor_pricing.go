@@ -48,6 +48,9 @@ var (
 	ErrPriceListFetchFailed = errors.New("price_list.fetch_failed")
 	// ErrPriceListUnavailable: this deployment cannot store a price list.
 	ErrPriceListUnavailable = errors.New("price_list.unavailable")
+	// ErrPriceListOverridesUnreadable: the stored vendor_model_price_overrides
+	// value no longer parses, so the override editor cannot show or rewrite it.
+	ErrPriceListOverridesUnreadable = errors.New("price_list.overrides_unreadable")
 )
 
 // PriceListStore persists the single admin-loaded price list. The system
@@ -258,7 +261,10 @@ func (s *Service) PriceListStatus(ctx context.Context, principal auth.Token) (Pr
 //
 // Unlike priceTable, this is strict: the admin editor writes back the whole
 // override set it sees here, so a failed settings read or unparseable stored
-// overrides are errors, never "no overrides" (one save would then wipe them).
+// overrides are errors, never "no overrides" (one save would then wipe them),
+// and a failed read of the active list is an error too, never the built-in
+// list (an Edit would prefill list prices from the wrong list). Unparseable
+// stored overrides are ErrPriceListOverridesUnreadable.
 func (s *Service) PriceListModels(ctx context.Context, principal auth.Token) ([]PriceListModelDTO, error) {
 	if !isSystem(principal) {
 		return nil, ErrPrincipalForbidden
@@ -271,11 +277,23 @@ func (s *Service) PriceListModels(ctx context.Context, principal auth.Token) ([]
 		}
 		rawOverrides = values[vendorModelPriceOverridesKey]
 	}
-	if _, err := pricing.ParseOverrides(rawOverrides); err != nil {
-		return nil, fmt.Errorf("stored vendor model price overrides: %w", err)
+	overrides, err := pricing.ParseOverrides(rawOverrides)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPriceListOverridesUnreadable, err)
 	}
-	list, hasList := s.activePriceList(ctx)
-	e := s.buildPriceTable(rawOverrides, list, hasList).Entries()
+	base := pricing.Embedded()
+	if s.priceLists != nil {
+		pl, ok, err := s.priceLists.ActivePriceList(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read active price list: %w", err)
+		}
+		if ok {
+			if base, err = pricing.FromJSON([]byte(pl.Body), priceListSource(pl)); err != nil {
+				return nil, fmt.Errorf("parse active price list: %w", err)
+			}
+		}
+	}
+	e := base.WithOverrides(overrides).Entries()
 	byID := make(map[string]*PriceListModelDTO, len(e.List)+len(e.Overrides))
 	for id, p := range e.List {
 		byID[id] = &PriceListModelDTO{ID: id, List: priceListModelPrices(p)}
