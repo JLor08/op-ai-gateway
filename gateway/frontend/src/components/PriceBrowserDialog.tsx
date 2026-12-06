@@ -323,6 +323,149 @@ function draftComplete(d: Draft | null): boolean {
   return d !== null && d.model.trim() !== '' && d.input.trim() !== '' && d.output.trim() !== '';
 }
 
+function isOverridesUnreadable(e: unknown): boolean {
+  return e instanceof PortalApiError && e.code === OVERRIDES_UNREADABLE_CODE;
+}
+
+// Where focus goes once the row editor closes. A row that is not shown
+// (another page, filtered out) has no button: Add model stays visible and
+// enabled, so it is the fallback.
+function focusTarget(
+  rowId: string | null,
+  editButtons: ReadonlyMap<string, HTMLButtonElement>,
+  addButton: HTMLButtonElement | null,
+): HTMLButtonElement | null {
+  const rowButton = rowId === null ? undefined : editButtons.get(rowId);
+  return rowButton ?? addButton;
+}
+
+// The load or save error, with the action to clear stored overrides that
+// cannot be read.
+function ErrorLine({
+  t,
+  error,
+  unreadable,
+  busy,
+  onClear,
+}: Readonly<{
+  t: Translation;
+  error: string;
+  unreadable: boolean;
+  busy: boolean;
+  onClear: () => void;
+}>) {
+  if (!error) return null;
+  return (
+    <Stack direction="row" spacing={2} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+      <FormHelperText error role="alert" sx={{ ml: 0 }}>
+        {error}
+      </FormHelperText>
+      {unreadable ? (
+        <Button type="button" size="small" color="error" disabled={busy} onClick={onClear}>
+          {t.settingsPriceBrowserClearOverrides}
+        </Button>
+      ) : null}
+    </Stack>
+  );
+}
+
+// The pager; while a row is edited it is disabled so the editor stays in view.
+function Pager({
+  t,
+  count,
+  page,
+  editing,
+  onPage,
+}: Readonly<{
+  t: Translation;
+  count: number;
+  page: number;
+  editing: boolean;
+  onPage: (page: number) => void;
+}>) {
+  return (
+    <TablePagination
+      component="div"
+      count={count}
+      page={page}
+      rowsPerPage={PAGE_SIZE}
+      rowsPerPageOptions={[]}
+      onPageChange={(_, p) => onPage(p)}
+      slotProps={{
+        actions: editing
+          ? { previousButton: { disabled: true }, nextButton: { disabled: true } }
+          : undefined,
+      }}
+      getItemAriaLabel={(type) => {
+        if (type === 'next') return t.activityNextPage;
+        if (type === 'previous') return t.activityPrevPage;
+        return type;
+      }}
+      labelDisplayedRows={({ from, to, count: total }) => `${from}–${to} ${t.listRangeOf} ${total}`}
+    />
+  );
+}
+
+// A row's id with the hints on which request lands elsewhere.
+function IdCell({
+  t,
+  id,
+  twin,
+  dated,
+}: Readonly<{ t: Translation; id: string; twin: string | null; dated?: readonly string[] }>) {
+  return (
+    <TableCell sx={{ wordBreak: 'break-all' }}>
+      {id}
+      {twin ? <Hint>{t.settingsPriceBrowserBareHint(twin)}</Hint> : null}
+      {dated ? <Hint>{t.settingsPriceBrowserDatedHint(describeIds(dated))}</Hint> : null}
+    </TableCell>
+  );
+}
+
+// A row's Edit and Remove override buttons; all are disabled while a row is
+// edited. The Edit button registers itself so focus can return to it.
+function RowActions({
+  t,
+  row,
+  disabled,
+  register,
+  onEdit,
+  onRemove,
+}: Readonly<{
+  t: Translation;
+  row: BrowserRow;
+  disabled: boolean;
+  register: (id: string, el: HTMLButtonElement | null) => void;
+  onEdit: () => void;
+  onRemove: () => void;
+}>) {
+  return (
+    <>
+      <Button
+        type="button"
+        size="small"
+        disabled={disabled}
+        ref={(el: HTMLButtonElement | null) => register(row.id, el)}
+        onClick={onEdit}
+        aria-label={`${t.settingsPriceBrowserEdit} ${row.id}`}
+      >
+        {t.settingsPriceBrowserEdit}
+      </Button>
+      {row.override ? (
+        <Button
+          type="button"
+          size="small"
+          disabled={disabled}
+          onClick={onRemove}
+          aria-label={`${t.settingsPriceBrowserRemoveOverride} ${row.id}`}
+        >
+          {t.settingsPriceBrowserRemoveOverride}
+        </Button>
+      ) : null}
+    </>
+  );
+}
+
 // The vendor price list as the admin sees it: every model with its list prices
 // and override. It is the only place where overrides are edited. Changes are
 // staged and written together as the full override set on Save; list rows
@@ -363,7 +506,7 @@ export function PriceBrowserDialog({
 
   function fail(e: unknown) {
     setError(formatPortalError(e, t));
-    setUnreadable(e instanceof PortalApiError && e.code === OVERRIDES_UNREADABLE_CODE);
+    setUnreadable(isOverridesUnreadable(e));
   }
 
   useEffect(() => {
@@ -397,11 +540,7 @@ export function PriceBrowserDialog({
     if (draft !== null || focusAfterEdit.current === null) return;
     const { rowId } = focusAfterEdit.current;
     focusAfterEdit.current = null;
-    // A row that is not shown (another page, filtered out) has no button:
-    // Add model stays visible and enabled once the editor is closed.
-    const target =
-      (rowId === null ? undefined : editButtons.current.get(rowId)) ?? addButton.current;
-    target?.focus();
+    focusTarget(rowId, editButtons.current, addButton.current)?.focus();
   }, [draft]);
 
   const rows = useMemo(() => buildRows(models ?? [], staged), [models, staged]);
@@ -426,6 +565,11 @@ export function PriceBrowserDialog({
   // What Save would do, for the summary beside it: staged rows can sit on
   // another page or behind the filter.
   const summary = useMemo(() => summarizeStaged(models ?? [], staged), [models, staged]);
+
+  function registerEditButton(id: string, el: HTMLButtonElement | null) {
+    if (el) editButtons.current.set(id, el);
+    else editButtons.current.delete(id);
+  }
 
   function hasStoredOverride(id: string): boolean {
     return (models ?? []).some((m) => m.id === id && m.override !== undefined);
@@ -472,47 +616,42 @@ export function PriceBrowserDialog({
     }
   }
 
-  async function save() {
-    const overrides = rows
-      .filter((r) => r.override)
-      .map((r) => overrideRow(r.id, r.override as PriceListModelPrices));
+  // Writes the override setting, then tells the page and re-reads the list.
+  // A failed write keeps the editor as it was; failure is shown as an error.
+  async function writeOverrides(value: string, doneNote: string, afterFail: () => void) {
     setBusy(true);
     setError('');
     try {
-      await api.updateSystemSettings({
-        vendor_model_price_overrides: serializePriceRows(overrides),
-      });
+      await api.updateSystemSettings({ vendor_model_price_overrides: value });
     } catch (e) {
-      fail(e);
+      afterFail();
+      setError(formatPortalError(e, t));
       setBusy(false);
       return;
     }
     // Written: the page learns of it even when the reload below fails.
     setStaged(new Map());
     setDraft(null);
-    setNote(t.settingsPriceBrowserSaved);
+    setNote(doneNote);
     onSaved();
     await reload();
     setBusy(false);
   }
 
-  async function clearStoredOverrides() {
+  function save() {
+    const overrides = rows
+      .filter((r) => r.override)
+      .map((r) => overrideRow(r.id, r.override as PriceListModelPrices));
+    return writeOverrides(serializePriceRows(overrides), t.settingsPriceBrowserSaved, () =>
+      setUnreadable(false),
+    );
+  }
+
+  function clearStoredOverrides() {
     setConfirmClear(false);
-    setBusy(true);
-    setError('');
     setUnreadable(false);
-    try {
-      await api.updateSystemSettings({ vendor_model_price_overrides: '' });
-    } catch (e) {
-      setError(formatPortalError(e, t));
-      setUnreadable(true);
-      setBusy(false);
-      return;
-    }
-    setNote(t.settingsPriceBrowserCleared);
-    onSaved();
-    await reload();
-    setBusy(false);
+    // A failed clear leaves the overrides unreadable, so the action stays.
+    return writeOverrides('', t.settingsPriceBrowserCleared, () => setUnreadable(true));
   }
 
   function field(key: DraftKey, label: string, autoFocus = false) {
@@ -631,24 +770,13 @@ export function PriceBrowserDialog({
                 {t.settingsPriceBrowserInvalid}
               </FormHelperText>
             ) : null}
-            {error ? (
-              <Stack direction="row" spacing={2} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-                <FormHelperText error role="alert" sx={{ ml: 0 }}>
-                  {error}
-                </FormHelperText>
-                {unreadable ? (
-                  <Button
-                    type="button"
-                    size="small"
-                    color="error"
-                    disabled={busy}
-                    onClick={() => setConfirmClear(true)}
-                  >
-                    {t.settingsPriceBrowserClearOverrides}
-                  </Button>
-                ) : null}
-              </Stack>
-            ) : null}
+            <ErrorLine
+              t={t}
+              error={error}
+              unreadable={unreadable}
+              busy={busy}
+              onClear={() => setConfirmClear(true)}
+            />
             {note ? (
               <FormHelperText role="status" sx={{ ml: 0 }}>
                 {note}
@@ -705,13 +833,7 @@ export function PriceBrowserDialog({
                             editorCells(false)
                           ) : (
                             <>
-                              <TableCell sx={{ wordBreak: 'break-all' }}>
-                                {row.id}
-                                {twin ? <Hint>{t.settingsPriceBrowserBareHint(twin)}</Hint> : null}
-                                {dated ? (
-                                  <Hint>{t.settingsPriceBrowserDatedHint(describeIds(dated))}</Hint>
-                                ) : null}
-                              </TableCell>
+                              <IdCell t={t} id={row.id} twin={twin} dated={dated} />
                               <PriceCells t={t} row={row} />
                             </>
                           )}
@@ -721,32 +843,14 @@ export function PriceBrowserDialog({
                             {isEditing ? (
                               editorActions
                             ) : (
-                              <>
-                                <Button
-                                  type="button"
-                                  size="small"
-                                  disabled={editing}
-                                  ref={(el: HTMLButtonElement | null) => {
-                                    if (el) editButtons.current.set(row.id, el);
-                                    else editButtons.current.delete(row.id);
-                                  }}
-                                  onClick={() => setDraft(draftFor(row))}
-                                  aria-label={`${t.settingsPriceBrowserEdit} ${row.id}`}
-                                >
-                                  {t.settingsPriceBrowserEdit}
-                                </Button>
-                                {row.override ? (
-                                  <Button
-                                    type="button"
-                                    size="small"
-                                    disabled={editing}
-                                    onClick={() => stage(row.id, null)}
-                                    aria-label={`${t.settingsPriceBrowserRemoveOverride} ${row.id}`}
-                                  >
-                                    {t.settingsPriceBrowserRemoveOverride}
-                                  </Button>
-                                ) : null}
-                              </>
+                              <RowActions
+                                t={t}
+                                row={row}
+                                disabled={editing}
+                                register={registerEditButton}
+                                onEdit={() => setDraft(draftFor(row))}
+                                onRemove={() => stage(row.id, null)}
+                              />
                             )}
                           </TableCell>
                         </TableRow>
@@ -763,26 +867,12 @@ export function PriceBrowserDialog({
                 </Table>
               </TableContainer>
             ) : null}
-            <TablePagination
-              component="div"
+            <Pager
+              t={t}
               count={visible.length}
               page={Math.min(page, lastPage)}
-              rowsPerPage={PAGE_SIZE}
-              rowsPerPageOptions={[]}
-              onPageChange={(_, p) => setPage(p)}
-              slotProps={{
-                actions: editing
-                  ? { previousButton: { disabled: true }, nextButton: { disabled: true } }
-                  : undefined,
-              }}
-              getItemAriaLabel={(type) => {
-                if (type === 'next') return t.activityNextPage;
-                if (type === 'previous') return t.activityPrevPage;
-                return type;
-              }}
-              labelDisplayedRows={({ from, to, count }) =>
-                `${from}–${to} ${t.listRangeOf} ${count}`
-              }
+              editing={editing}
+              onPage={setPage}
             />
           </Stack>
         </DialogContent>
