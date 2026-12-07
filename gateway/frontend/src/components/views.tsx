@@ -233,6 +233,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
     gate: alwaysVisible,
     render: (ctx) => (
       <ServerList
+        key="ai"
         t={ctx.t}
         api={ctx.api}
         servers={ctx.servers}
@@ -254,6 +255,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
     gate: alwaysVisible,
     render: (ctx) => (
       <ServerList
+        key="storage"
         t={ctx.t}
         api={ctx.api}
         servers={ctx.servers}

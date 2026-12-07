@@ -3787,3 +3787,37 @@ describe('storage-servers view registration', () => {
     expect(viewRegistry.storageServers.gate(gateCtx)).toBe(viewRegistry.servers.gate(gateCtx));
   });
 });
+
+describe('switching between the AI and storage nav entries', () => {
+  it('does not carry the open edit form over to the other section', async () => {
+    const { viewRegistry } = await import('./views');
+    const aiServer = makeServer('ai1', 'healthy');
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      serverAdminGroupCandidates: vi.fn(async () => defaultAdminGroupCandidates),
+      listStorageServers: vi.fn(async () => ({ data: [] })),
+    };
+    const ctx = {
+      t,
+      api: fakeApi,
+      servers: [aiServer],
+      setServers: vi.fn(),
+      role: 'admin',
+      systemAdminMode: false,
+      onModelsChanged: vi.fn(),
+      loading: false,
+    } as unknown as Parameters<typeof viewRegistry.servers.render>[0];
+
+    const { rerender } = render(<ToastProvider>{viewRegistry.servers.render(ctx)}</ToastProvider>);
+    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    expect(await screen.findByText(t.serverEditTitle, { selector: 'h2' })).toBeInTheDocument();
+
+    rerender(<ToastProvider>{viewRegistry.storageServers.render(ctx)}</ToastProvider>);
+    // Back at the storage list, not still inside the AI server's edit form.
+    expect(await screen.findByRole('heading', { name: t.storageServers })).toBeInTheDocument();
+    expect(screen.queryByText(t.serverEditTitle)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(t.serverNameLabel)).not.toBeInTheDocument();
+  });
+});
