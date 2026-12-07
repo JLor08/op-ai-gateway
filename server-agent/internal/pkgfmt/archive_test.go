@@ -14,10 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fixtureEntry struct {
@@ -73,11 +75,10 @@ func buildZip(t *testing.T, entries []fixtureEntry) string {
 	return p
 }
 
-func tarGzBytes(t *testing.T, entries []fixtureEntry) []byte {
+func tarBytes(t *testing.T, entries []fixtureEntry) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gw)
+	tw := tar.NewWriter(&buf)
 	for _, e := range entries {
 		h := &tar.Header{Name: e.name, Typeflag: e.typ, Mode: e.mode, Linkname: e.linkname}
 		if e.typ == tar.TypeReg {
@@ -95,11 +96,74 @@ func tarGzBytes(t *testing.T, entries []fixtureEntry) []byte {
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return buf.Bytes()
+}
+
+func gzipBytes(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(b); err != nil {
+		t.Fatal(err)
+	}
 	if err := gw.Close(); err != nil {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
 }
+
+func tarGzBytes(t *testing.T, entries []fixtureEntry) []byte {
+	t.Helper()
+	return gzipBytes(t, tarBytes(t, entries))
+}
+
+// rawTarHeader hand-builds a 512-byte ustar header (the Go writer refuses
+// some of the hostile shapes the tests need).
+func rawTarHeader(name string, flag byte, size int64, mode int64) []byte {
+	return rawTarHeaderMagic(name, flag, size, mode, "ustar\x0000")
+}
+
+func rawTarHeaderMagic(name string, flag byte, size, mode int64, magic string) []byte {
+	h := make([]byte, 512)
+	copy(h[0:], name)
+	copy(h[100:], fmt.Sprintf("%07o\x00", mode))
+	copy(h[108:], "0000000\x00")
+	copy(h[116:], "0000000\x00")
+	copy(h[124:], fmt.Sprintf("%011o\x00", size))
+	copy(h[136:], "00000000000\x00")
+	copy(h[148:], "        ")
+	h[156] = flag
+	copy(h[257:], magic)
+	sum := 0
+	for _, b := range h {
+		sum += int(b)
+	}
+	copy(h[148:], fmt.Sprintf("%06o\x00 ", sum))
+	return h
+}
+
+func padBlock(b []byte) []byte {
+	if r := len(b) % 512; r != 0 {
+		b = append(b, make([]byte, 512-r)...)
+	}
+	return b
+}
+
+// paxRecord encodes one pax extended-header record "<len> key=value\n".
+func paxRecord(key, value string) string {
+	rest := " " + key + "=" + value + "\n"
+	n := len(rest)
+	for {
+		total := len(fmt.Sprint(n)) + len(rest)
+		if total == n {
+			break
+		}
+		n = total
+	}
+	return fmt.Sprintf("%d%s", n, rest)
+}
+
+func finishTar(b []byte) []byte { return append(b, make([]byte, 1024)...) }
 
 func buildTarGz(t *testing.T, entries []fixtureEntry) string {
 	t.Helper()
@@ -152,6 +216,20 @@ func TestInspectRefusesHostileArchives(t *testing.T) {
 		{"file then dir child", []fixtureEntry{reg("lib", "1"), reg("lib/x", "2")}, "archive.duplicate", true},
 		{"dir child then file", []fixtureEntry{reg("lib/x", "2"), reg("lib", "1")}, "archive.duplicate", true},
 		{"case dir conflict", []fixtureEntry{reg("Lib/x", "1"), reg("lib/y", "2")}, "archive.duplicate", true},
+		{"control byte", []fixtureEntry{reg("a\x01b", "x")}, "archive.unsafe_path", true},
+		{"del byte", []fixtureEntry{reg("a\x7fb", "x")}, "archive.unsafe_path", true},
+		{"unicode sigma", []fixtureEntry{reg("σ.dll", "1")}, "archive.unsafe_path", true},
+		{"unicode final sigma", []fixtureEntry{reg("ς.dll", "1")}, "archive.unsafe_path", true},
+		{"unicode micro", []fixtureEntry{reg("\u00b5", "1"), reg("\u03bc", "2")}, "archive.unsafe_path", true},
+		{"unicode nfd", []fixtureEntry{reg("e\u0301", "1"), reg("\u00e9", "2")}, "archive.unsafe_path", true},
+		{"windows device", []fixtureEntry{reg("CON", "x")}, "archive.unsafe_path", true},
+		{"windows device ext", []fixtureEntry{reg("x/aux.txt", "x")}, "archive.unsafe_path", true},
+		{"windows colon", []fixtureEntry{reg("x/C:y", "x")}, "archive.unsafe_path", true},
+		{"trailing dot", []fixtureEntry{reg("a.", "x")}, "archive.unsafe_path", true},
+		{"trailing space", []fixtureEntry{reg("a ", "x")}, "archive.unsafe_path", true},
+		{"over-long name", []fixtureEntry{reg(strings.Repeat("a", 5000), "x")}, "archive.unsafe_path", true},
+		{"too deep", []fixtureEntry{reg(strings.Repeat("a/", 65)+"a", "x")}, "archive.unsafe_path", true},
+		{"block device", []fixtureEntry{{name: "b", typ: tar.TypeBlock, mode: 0o644}}, "archive.special_file", false},
 		{"too many entries", big(DefaultLimits.MaxEntries + 1), "archive.too_many_entries", true},
 	}
 	for _, c := range cases {
@@ -171,6 +249,16 @@ func TestInspectRefusesHostileArchives(t *testing.T) {
 			wantCode(t, err, c.code)
 		})
 	}
+
+	t.Run("long name is not quadratic", func(t *testing.T) {
+		p := buildTarGz(t, []fixtureEntry{reg(strings.Repeat("a/", 40000)+"a", "x")})
+		start := time.Now()
+		_, err := Inspect(p, FormatTarGz, DefaultLimits)
+		wantCode(t, err, "archive.unsafe_path")
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("took %v", d)
+		}
+	})
 
 	t.Run("accepts exactly MaxEntries", func(t *testing.T) {
 		p := buildTarGz(t, big(DefaultLimits.MaxEntries))
@@ -319,4 +407,197 @@ func TestInspectListsEntriesWithHashesAndExecBit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInspectHardening(t *testing.T) {
+	writeTemp := func(t *testing.T, name string, b []byte) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	tgz := func(t *testing.T, b []byte) string { return writeTemp(t, "a.tar.gz", b) }
+	good := tarGzBytes(t, []fixtureEntry{reg("a", strings.Repeat("hello ", 1000))})
+
+	t.Run("pax sparse is refused", func(t *testing.T) {
+		// GNU pax sparse format 0.0: the reader expands it transparently and
+		// reports a regular file of the real (here 100 MB) size.
+		pax := paxRecord("GNU.sparse.size", "100000000") + paxRecord("GNU.sparse.numblocks", "1") +
+			paxRecord("GNU.sparse.offset", "0") + paxRecord("GNU.sparse.numbytes", "5")
+		var b []byte
+		b = append(b, rawTarHeader("PaxHeaders/big", 'x', int64(len(pax)), 0o644)...)
+		b = append(b, padBlock([]byte(pax))...)
+		b = append(b, rawTarHeader("big", '0', 5, 0o644)...)
+		b = append(b, padBlock([]byte("hello"))...)
+		_, err := Inspect(tgz(t, gzipBytes(t, finishTar(b))), FormatTarGz, DefaultLimits)
+		wantCode(t, err, "archive.special_file")
+	})
+
+	t.Run("gnu sparse type is refused", func(t *testing.T) {
+		b := append(rawTarHeaderMagic("s", 'S', 0, 0o644, "ustar  \x00"), finishTar(nil)...)
+		_, err := Inspect(tgz(t, gzipBytes(t, b)), FormatTarGz, DefaultLimits)
+		wantCode(t, err, "archive.special_file")
+	})
+
+	t.Run("tar directory with data", func(t *testing.T) {
+		b := append(rawTarHeader("d/", '5', 10, 0o755), finishTar(nil)...)
+		_, err := Inspect(tgz(t, gzipBytes(t, b)), FormatTarGz, DefaultLimits)
+		wantCode(t, err, "archive.corrupt")
+	})
+
+	gzCases := map[string]func() []byte{
+		"truncated trailer": func() []byte { return good[:len(good)-4] },
+		"bad crc": func() []byte {
+			b := bytes.Clone(good)
+			b[len(b)-8] ^= 0xff
+			return b
+		},
+		"bad isize": func() []byte {
+			b := bytes.Clone(good)
+			b[len(b)-1] ^= 0xff
+			return b
+		},
+		"appended garbage":   func() []byte { return append(bytes.Clone(good), "garbage"...) },
+		"second gzip member": func() []byte { return append(bytes.Clone(good), good...) },
+		"second tar in same gzip": func() []byte {
+			return gzipBytes(t, append(tarBytes(t, []fixtureEntry{reg("a", "1")}), tarBytes(t, []fixtureEntry{reg("b", "2")})...))
+		},
+	}
+	for name, mk := range gzCases {
+		t.Run("gzip "+name, func(t *testing.T) {
+			_, err := Inspect(tgz(t, mk()), FormatTarGz, DefaultLimits)
+			wantCode(t, err, "archive.corrupt")
+		})
+	}
+
+	t.Run("zero padding after end marker is fine", func(t *testing.T) {
+		raw := append(tarBytes(t, []fixtureEntry{reg("a", "1")}), make([]byte, 8192)...)
+		if _, err := Inspect(tgz(t, gzipBytes(t, raw)), FormatTarGz, DefaultLimits); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("pax global header is skipped and counted", func(t *testing.T) {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeXGlobalHeader, Name: "pax_global_header", PAXRecords: map[string]string{"comment": "c"}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range []string{"a", "b"} {
+			if err := tw.WriteHeader(&tar.Header{Name: n, Typeflag: tar.TypeReg, Mode: 0o644}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		p := tgz(t, gzipBytes(t, buf.Bytes()))
+		l, err := Inspect(p, FormatTarGz, Limits{MaxEntries: 3, MaxUnpackedBytes: 1 << 20})
+		if err != nil || len(l.Entries) != 2 {
+			t.Fatalf("listing %+v err %v", l.Entries, err)
+		}
+		_, err = Inspect(p, FormatTarGz, Limits{MaxEntries: 2, MaxUnpackedBytes: 1 << 20})
+		wantCode(t, err, "archive.too_many_entries")
+	})
+
+	t.Run("dot root entry is skipped and counted", func(t *testing.T) {
+		p := buildTarGz(t, []fixtureEntry{{name: "./", typ: tar.TypeDir, mode: 0o755}, reg("a", "1")})
+		l, err := Inspect(p, FormatTarGz, Limits{MaxEntries: 2, MaxUnpackedBytes: 1 << 20})
+		if err != nil || len(l.Entries) != 1 {
+			t.Fatalf("listing %+v err %v", l.Entries, err)
+		}
+		_, err = Inspect(p, FormatTarGz, Limits{MaxEntries: 1, MaxUnpackedBytes: 1 << 20})
+		wantCode(t, err, "archive.too_many_entries")
+	})
+
+	t.Run("repeated directory is listed once", func(t *testing.T) {
+		p := buildTarGz(t, []fixtureEntry{{name: "d/", typ: tar.TypeDir, mode: 0o755}, {name: "d", typ: tar.TypeDir, mode: 0o755}, reg("d/x", "1")})
+		l, err := Inspect(p, FormatTarGz, DefaultLimits)
+		if err != nil || len(l.Entries) != 2 {
+			t.Fatalf("listing %+v err %v", l.Entries, err)
+		}
+	})
+
+	t.Run("max int64 limit does not overflow", func(t *testing.T) {
+		p := buildTarGz(t, []fixtureEntry{reg("a", "12345")})
+		l, err := Inspect(p, FormatTarGz, Limits{MaxEntries: 10, MaxUnpackedBytes: math.MaxInt64})
+		if err != nil || l.UnpackedBytes != 5 {
+			t.Fatalf("listing %+v err %v", l, err)
+		}
+	})
+
+	t.Run("zip crc mismatch", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.CreateRaw(&zip.FileHeader{Name: "a", Method: zip.Store, CRC32: 0xdeadbeef, CompressedSize64: 5, UncompressedSize64: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("hello"))
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Inspect(writeTemp(t, "a.zip", buf.Bytes()), FormatZip, DefaultLimits)
+		wantCode(t, err, "archive.corrupt")
+	})
+
+	t.Run("zip directory with data", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.CreateRaw(&zip.FileHeader{Name: "d/", Method: zip.Store, CRC32: crc32.ChecksumIEEE([]byte("hello")), CompressedSize64: 5, UncompressedSize64: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("hello"))
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Inspect(writeTemp(t, "a.zip", buf.Bytes()), FormatZip, DefaultLimits)
+		wantCode(t, err, "archive.corrupt")
+	})
+
+	t.Run("zip local header differs from central directory", func(t *testing.T) {
+		p := buildZip(t, []fixtureEntry{reg("aaaa", "x")})
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := bytes.Index(raw, []byte("aaaa"))
+		if i != 30 {
+			t.Fatalf("local name at %d", i)
+		}
+		copy(raw[i:], "../a")
+		_, err = Inspect(writeTemp(t, "a.zip", raw), FormatZip, DefaultLimits)
+		wantCode(t, err, "archive.corrupt")
+	})
+
+	patchBoth := func(raw []byte, flags, method int) []byte {
+		// local header at 0 (flags @6, method @8); central header found by signature.
+		c := bytes.Index(raw, []byte{0x50, 0x4b, 0x01, 0x02})
+		for _, off := range []int{0, c} {
+			fo, mo := off+6, off+8
+			if off == c {
+				fo, mo = off+8, off+10
+			}
+			if flags >= 0 {
+				raw[fo] |= byte(flags)
+			}
+			if method >= 0 {
+				raw[mo], raw[mo+1] = byte(method), byte(method>>8)
+			}
+		}
+		return raw
+	}
+	t.Run("zip encrypted entry", func(t *testing.T) {
+		raw, _ := os.ReadFile(buildZip(t, []fixtureEntry{reg("a", "x")}))
+		_, err := Inspect(writeTemp(t, "a.zip", patchBoth(raw, 1, -1)), FormatZip, DefaultLimits)
+		wantCode(t, err, "archive.format")
+	})
+	t.Run("zip unsupported method", func(t *testing.T) {
+		raw, _ := os.ReadFile(buildZip(t, []fixtureEntry{reg("a", "x")}))
+		_, err := Inspect(writeTemp(t, "a.zip", patchBoth(raw, -1, 99)), FormatZip, DefaultLimits)
+		wantCode(t, err, "archive.format")
+	})
 }

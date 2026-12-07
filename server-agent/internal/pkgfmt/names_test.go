@@ -47,9 +47,11 @@ func TestSegmentVectorsMatchGateway(t *testing.T) {
 			t.Errorf("ValidSegment(%q) = %v, want %v", v.in, got, v.want)
 		}
 	}
+}
 
+func TestRelPathVectorsMatchGateway(t *testing.T) {
 	// BEGIN STORAGE RELPATH VECTORS
-	relVectors := []struct {
+	vectors := []struct {
 		in   string
 		want bool
 	}{
@@ -68,7 +70,7 @@ func TestSegmentVectorsMatchGateway(t *testing.T) {
 		{"a/b.", false},
 	}
 	// END STORAGE RELPATH VECTORS
-	for _, v := range relVectors {
+	for _, v := range vectors {
 		if got := ValidRelPath(v.in); got != v.want {
 			t.Errorf("ValidRelPath(%q) = %v, want %v", v.in, got, v.want)
 		}
