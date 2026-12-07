@@ -76,6 +76,7 @@ type GatewaySource struct {
 	mu            sync.Mutex
 	cached        Document
 	etag          string
+	held          bool // a document is held: from the cache, a 200 or a valid push
 	loggedMissing bool // a 404 was logged; reset by any non-404 answer
 }
 
@@ -96,6 +97,7 @@ func NewGatewaySource(gatewayURL, token string, client *http.Client, cachePath s
 	if doc, ok := loadCachedDocument(cachePath); ok {
 		s.cached = doc
 		s.etag = doc.ETag
+		s.held = true
 	}
 	return s
 }
@@ -183,11 +185,22 @@ func (s *GatewaySource) ApplyPushed(raw []byte) (Document, bool, error) {
 	return doc, true, nil
 }
 
+// Held reports whether a real document is held (loaded from the cache or
+// received in a 200 or a valid push). Until then Load and ApplyPushed return
+// the zero Document, which must never be mistaken for the gateway's desired
+// state.
+func (s *GatewaySource) Held() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.held
+}
+
 // persist adopts doc in memory and best-effort writes the disk cache.
 func (s *GatewaySource) persist(doc Document) {
 	s.mu.Lock()
 	s.cached = doc
 	s.etag = doc.ETag
+	s.held = true
 	s.mu.Unlock()
 
 	if s.cachePath == "" {

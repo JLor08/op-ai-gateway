@@ -1324,7 +1324,7 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 		a.runtimeWake = w.RuntimeUpdates()
 	}
 	a.transfers = d.Transfers
-	if w, ok := d.Poster.(transferWaker); ok {
+	if w, ok := d.Poster.(transferWaker); ok && d.Transfers != nil {
 		a.transferWake = w.TransferUpdates()
 	}
 	if p, ok := d.Poster.(transferReportPoster); ok {

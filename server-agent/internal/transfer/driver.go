@@ -57,6 +57,12 @@ func (d *Driver) Sync(ctx context.Context, pushed json.RawMessage) {
 	if err != nil {
 		slog.Warn("transfer: pushed transfer document invalid; keeping current document")
 	}
+	if !d.src.Held() {
+		// No document has ever been held (no cache, no 200, no valid push):
+		// the zero Document is not desired state, and a consumer treating its
+		// first Apply as authoritative could discard in-progress work.
+		return
+	}
 	if !changed && d.applied {
 		return
 	}

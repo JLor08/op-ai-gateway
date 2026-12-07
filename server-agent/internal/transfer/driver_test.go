@@ -94,3 +94,30 @@ func TestTransferDriverMergesReports(t *testing.T) {
 		t.Fatal("empty report must be false")
 	}
 }
+
+func TestTransferDriverNeverAppliesBeforeADocumentIsHeld(t *testing.T) {
+	var up atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !up.Load() {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(docV1))
+	}))
+	defer srv.Close()
+	c := &fakeConsumer{}
+	src := newTestSource(t, srv.URL, "")
+	d := NewDriver(src, func(context.Context) bool { return true }, c)
+
+	d.Sync(context.Background(), nil)
+	d.Sync(context.Background(), json.RawMessage(`{"etag":`)) // malformed push
+	if len(c.applied) != 0 || d.Applied() || src.Held() {
+		t.Fatalf("applied %d before any document was held", len(c.applied))
+	}
+	up.Store(true)
+	d.Sync(context.Background(), nil)
+	d.Sync(context.Background(), nil)
+	if len(c.applied) != 1 || c.applied[0].ETag != "v1" || !d.Applied() {
+		t.Fatalf("after 200: applied=%+v", c.applied)
+	}
+}
