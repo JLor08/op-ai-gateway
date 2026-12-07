@@ -33,6 +33,22 @@ const reasoningLevelKinds: ReadonlySet<string> = new Set([
   'strata',
 ]);
 
+/**
+ * The built-in reasoning levels of a kind, which a mapping of it has while no
+ * row is on file (source 'builtin'; never stored). A HAND-COPY of
+ * `routing.BuiltinReasoningForKind`, pinned by the same Go test: Strata
+ * documents off, low, medium and high for every model, with no default.
+ */
+const builtinReasoningLevelsByKind: ReadonlyMap<string, readonly ReasoningLevel[]> = new Map([
+  ['strata', ['off', 'low', 'medium', 'high']],
+]);
+
+/** The kind's built-in levels, or undefined when it has none. */
+export function builtinReasoningLevels(kind: string | undefined): ReasoningLevel[] | undefined {
+  const levels = kind === undefined ? undefined : builtinReasoningLevelsByKind.get(kind);
+  return levels ? [...levels] : undefined;
+}
+
 /** Whether a mapping of this effective kind takes reasoning levels. */
 export function kindTakesReasoningLevels(kind: string | undefined): boolean {
   return kind !== undefined && reasoningLevelKinds.has(kind);

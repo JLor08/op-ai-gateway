@@ -1541,6 +1541,32 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       });
     });
 
+    it('shows the built-in Strata levels on create, before any row exists', async () => {
+      const { submitted } = renderForm({ row: null, reasoningKind: 'strata' });
+      expect(modeSelect().textContent).toBe(t.mappingReasoningModeAuto);
+      expect(screen.getByText(t.mappingReasoningSourceBuiltin)).toBeTruthy();
+      expect(screen.queryByText(t.mappingReasoningUnknownHint)).toBeNull();
+      const labels = [
+        t.reasoningLevelOff,
+        t.reasoningLevelLow,
+        t.reasoningLevelMedium,
+        t.reasoningLevelHigh,
+      ].join(', ');
+      expect(screen.getByText(t.mappingReasoningBuiltinLevels(labels))).toBeTruthy();
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      expect(
+        (screen.getByRole('checkbox', { name: t.reasoningLevelMedium }) as HTMLInputElement)
+          .checked,
+      ).toBe(true);
+      cleanup();
+
+      // A llama.cpp mapping without a row keeps the "nothing detected" hint.
+      renderForm({ row: null, reasoningKind: 'llama_cpp' });
+      expect(screen.getByText(t.mappingReasoningUnknownHint)).toBeTruthy();
+      expect(screen.queryByText(t.mappingReasoningSourceBuiltin)).toBeNull();
+      expect(submitted).toHaveLength(0);
+    });
+
     it('sends no reasoning when unchanged', async () => {
       // A probed set left on automatisch is not pinned as a manual row.
       const first = renderForm({ row: probed(), reasoningKind: 'llama_cpp' });
