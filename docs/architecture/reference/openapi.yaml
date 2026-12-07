@@ -2953,17 +2953,45 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
     post:
       tags: [portal]
-      summary: Register an AI server
+      summary: Register a server (optional roles, default ["ai"])
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/storage-servers:
+    get:
+      tags: [portal]
+      summary: Storage-role servers the caller manages on the storage side
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/servers/{id}/roles:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the roles of a server
+      description: >
+        Body {"roles": ["ai", "storage"]} (at least one; canonical order is
+        applied). Needs the right of every role the server carries: 404 when
+        none is held, 403 server.role_right_missing when only some are.
+        409 server.role_in_use when ai is removed while the server has
+        applications; 400 server.roles_empty or server.role_unknown.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/servers/{id}:
     description: >
       Per-server management surface. Sub-paths (see api-surface.md):
       energy, admin-groups, applications, agent-token, resource-groups,
       models, certificate, https-switch-override, ping, gpu-budgets,
-      gpu-vendor-note/dismiss. The server DTO carries gpu_legacy_vendor (the
+      gpu-vendor-note/dismiss, roles. The server DTO carries roles (ai,
+      storage; an older row reads ai), gpu_legacy_vendor (the
       vendor an empty GPU vendor stands for on this server, omitted when none
       is stored) and gpu_vendor_note (true while the legacy-vendor review note
       is raised, omitted otherwise).
@@ -3965,6 +3993,30 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OkTrue' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/resource-groups/{id}/storage-provisions:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Storage-access targets of a resource group
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [portal]
+      summary: Replace the storage-access targets of a resource group
+      description: >
+        Body {"provisions": [{"kind", "target_id"}]}, the shape of /provisions.
+        A separate set that never grants routing. Needs the storage right on a
+        storage-role server in the group (system bypasses), else 403
+        resource_group.storage_provision_forbidden.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/portal/resource-groups/{id}/vendor-accounts:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -4039,6 +4091,11 @@ paths:
     get:
       tags: [portal]
       summary: Addable admin-group candidates for servers
+      description: >
+        Optional query roles (comma-separated, ai and storage): the groups
+        where the caller holds the right of every named role. Absent means ai.
+      parameters:
+        - { name: roles, in: query, required: false, schema: { type: string } }
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

@@ -296,6 +296,20 @@ when it changed. It re-derives the server's `lan` clusters only when the
 effective LAN address, the head identity addresses or the fallback state
 changed; an old agent sends no field and the row stays "never reported" ([ADR-119](../09-architecture-decisions.md#adr-119--a-host-local-agent-key-keyed-interface-ids-and-a-sealed-token-cache-a-lan-servers-address-follows-its-reported-interfaces)).
 
+### 8.2.9 Disk telemetry
+
+With `storage_*_dir` or `install_*_dir` configured, the sample carries `disks[]`,
+one entry per volume: `volume` (mount point or drive), `dirs` (the kinds that live
+there, never the paths), `total_bytes`, `free_bytes` and optional `read_bytes` /
+`write_bytes` counters. Directories on one volume merge; a directory whose volume
+cannot be resolved is one entry `unresolved:<kind>` without counters; a failing or
+hung directory is skipped because every call is bounded by the collect timeout.
+The gateway drops entries with `free > total`, `total == 0`, an empty volume or no
+known kind, strips unknown kinds, keeps the first entry of a duplicate volume and at
+most 16 entries, and stores the result in `server_telemetry_samples.disks_json`
+(migration 127). The performance history and the live view carry it as `disks`, and
+the portal shows it in the "Speicher" panel ([Storage Servers §5](storage-servers.md#5-disk-telemetry)).
+
 ## 8.3 Telemetry ingest: agent → gateway
 
 ### 8.3.1 Transports
@@ -1916,7 +1930,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-125-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-127-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2420,7 +2434,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-125-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-127-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open

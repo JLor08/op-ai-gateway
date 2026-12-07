@@ -55,6 +55,7 @@ flowchart TD
 - [Theming & Internationalization](cross-cutting/theming-and-i18n.md)
 - [Licensing & Third-Party Notices](cross-cutting/licensing.md)
 - [Configuration](cross-cutting/configuration.md)
+- [Storage Servers (roles, rights, storage access, disk telemetry)](cross-cutting/storage-servers.md)
 - [Architecture Tests](cross-cutting/architecture-tests.md)
 - [Development Tooling & Quality Gates](cross-cutting/development-and-quality.md)
 

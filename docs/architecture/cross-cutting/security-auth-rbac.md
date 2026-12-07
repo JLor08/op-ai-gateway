@@ -922,12 +922,14 @@ flowchart TB
 
     OWN -->|"all 6 flags implicitly"| MGR
     MGR -->|"can_manage_servers"| SRV["server_admin_groups<br/>-> AI server(s)"]
+    MGR -->|"can_manage_storage_servers"| STO["server_admin_groups<br/>-> storage server(s)"]
     MGR -->|"can_manage_services"| SVC["service_admin_groups<br/>-> service account(s)"]
     MGR -->|"can_manage_resources"| RG["resource_group_admin_groups<br/>-> resource group(s)"]
     MGR -->|"can_manage_vendor_accounts"| VA["vendor_account_admin_groups<br/>-> vendor account(s)"]
     MGR -->|"can_manage_users"| USRS["users assignable<br/>into the group"]
 
     SRV -.->|"owner-equivalent,<br/>scoped to that resource"| ADS
+    STO -.->|"owner-equivalent,<br/>scoped to that resource"| ADS
     SVC -.->|"owner-equivalent,<br/>scoped to that resource"| ADS
     RG -.->|"owner-equivalent,<br/>scoped to that resource"| ADS
     VA -.->|"by share level,<br/>scoped to that account"| ADS
@@ -961,12 +963,31 @@ when the Load starter would authorize it. The same no-existence-leak collapsing 
 (a missing/forbidden target both surface as "not found") is reused for user
 management (`ManageableUserIDs`) and every resource type below.
 
+**Server roles and the infrastructure rule.** A server carries the role `ai`,
+`storage` or both, and each role has its own right (`can_manage_servers`,
+`can_manage_storage_servers`). The AI-side choke point above stays
+`authorizeServer`, which now also requires the `ai` role; `authorizeStorageServer`
+is its storage twin and `authorizeServerView` admits a holder of any carried
+role. Server **infrastructure** (update, admin-group links, delete, energy
+config, agent-token generate/revoke, NetBird key, certificate and HTTPS-switch
+overrides, resource-group membership, role changes) goes through
+`authorizeServerInfra`: the caller needs the right of **every** role the server
+carries, otherwise 404 when none is held (no existence leak) or
+`403 server.role_right_missing` when only some are. Owners and `system` always
+pass, and an `ai`-only server behaves exactly as before
+([Storage Servers §2](storage-servers.md#2-rights),
+[ADR-131](../09-architecture-decisions.md#adr-131--server-roles-and-the-per-role-infrastructure-rule)).
+Storage-access provisions on a resource group are a separate set that needs the
+storage right on a storage server in the group
+([ADR-132](../09-architecture-decisions.md#adr-132--storage-access-provisions-are-a-separate-set-and-never-grant-routing)).
+
 Authorization reach differs meaningfully by resource type — the following
 table is the load-bearing reference for "who can actually touch this":
 
 | Resource | `system` scope | Direct owner list | Admin-group delegation | Plain `admin` scope alone |
 |---|---|---|---|---|
 | AI server / application / model mapping | always authorized | `server_owners` | `server_admin_groups` + `can_manage_servers` | **not sufficient** |
+| Storage server (a server carrying the `storage` role) | always authorized | `server_owners` | `server_admin_groups` + `can_manage_storage_servers` (never granted by `can_manage_servers`, and it never grants AI management) | **not sufficient** |
 | Service account | always authorized | — (no owner list; see delegates) | `service_admin_groups` + `can_manage_services` (grant is Full, equivalent to a Full-Delegate) | **not sufficient** (Full-Delegate or the above required) |
 | Resource group | always authorized | — (no owner list at all) | `resource_group_admin_groups` + `can_manage_resources` | **not sufficient** |
 | Vendor account | **read only**, never a write | `owner_user_id` (exactly one owner) | `vendor_account_admin_groups` + `can_manage_vendor_accounts`, **by share level** (operate at `shared`; credential, assignment, delete and lowering at `full` only) | **not sufficient**, needed only to *raise* the level (and then as the owner) |
