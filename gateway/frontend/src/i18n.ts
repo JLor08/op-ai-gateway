@@ -3020,7 +3020,7 @@ const de = {
   errorChatRunLimit:
     'Zu viele Antworten laufen gleichzeitig. Bitte warten Sie, bis eine davon fertig ist.',
   errorMappingReasoningUnsupportedKind:
-    'Reasoning-Stufen gibt es nur für Mappings auf llama.cpp, vLLM und llama-swap.',
+    'Reasoning-Stufen gibt es nur für Mappings auf llama.cpp, vLLM, llama-swap und Strata.',
   errorMappingCapabilityReserved:
     '„live_progress“ darf nicht auf „no“ gesetzt werden, und „speculation_observed“ akzeptiert keinen manuellen Wert – ein leerer Wert setzt beide zurück.',
   errorMappingMetricInvalid:
@@ -7490,7 +7490,7 @@ const en: PortalMessages = {
   errorChatRunActive: 'A response is already running for this chat. Please wait until it finishes.',
   errorChatRunLimit: 'Too many responses are running at once. Please wait for one to finish.',
   errorMappingReasoningUnsupportedKind:
-    'Reasoning levels apply only to llama.cpp, vLLM and llama-swap mappings.',
+    'Reasoning levels apply only to llama.cpp, vLLM, llama-swap and Strata mappings.',
   errorMappingCapabilityReserved:
     '"live_progress" cannot be set to "no", and "speculation_observed" accepts no manual verdict at all — an empty verdict resets either.',
   errorMappingMetricInvalid:

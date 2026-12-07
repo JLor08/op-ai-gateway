@@ -312,7 +312,9 @@ double-count.
 read as `off`) is always read into the neutral `ReasoningEffort`, with no token
 switch. After resolution it is mapped onto the routed mapping's reasoning levels
 and delivered to a llama.cpp, vLLM or llama-swap target as
-`chat_template_kwargs`, and cleared for every other translate target
+`chat_template_kwargs` (to a Strata target as the top-level `reasoning_effort`
+plus the kwargs, `off` as `enable_thinking=false`), and cleared for every other
+translate target
 ([§9.2](#92-per-model-reasoning-levels)).
 
 Rendering (`compat.AnthropicMessageResponse`) emits content blocks in
@@ -4072,6 +4074,21 @@ mapping's levels `L` by `MapReasoningLevel`:
   **higher** one on a tie (`medium` on Qwen 4 becomes `high`; `max` above `L`
   becomes the highest level, `minimal` below it the lowest non-`off` level).
 
+**A per-kind request alias (Strata).** Before the rule runs, the requested
+level goes through `routing.KindRequestAlias`: for a Strata target (direct, or
+an agent-launched runtime of spec type `strata`) a requested `minimal` is
+`off`. Strata groups `none` and `minimal` as one level, no thinking (its
+Responses API takes `none`/`minimal` as one value at the pinned
+`Niko1221/Strata@c6f6427`), and before Strata was covered a Codex `minimal`
+reached it verbatim and meant no thinking; the general rule would make it
+`low`. The translate path (`applyReasoningPolicy`) and native passthrough
+(`rewriteNativeReasoningEffort`) both apply it, so a Strata `minimal` is sent
+as `chat_template_kwargs.enable_thinking=false` on translation, as `thinking:
+{"type":"disabled"}` on a Messages relay and as `reasoning.effort: "none"` on a
+Responses relay. It applies to a manual Strata row too (where `off` without an
+`off` level becomes the lowest level). Every other kind maps `minimal` by the
+rule above.
+
 **The default is optional and means "what runs when no effort is requested".**
 `ResolveReasoningLevel` picks the level a covered mapping is sent: the request
 mapped as above when it names a known level, otherwise (nothing requested, or an
@@ -4331,8 +4348,11 @@ on file), and nothing is written into `chat_template_kwargs` or as a top-level
   mapped level in the client's format.
 - With no request and no default nothing is written (the built-in setting has
   no default), so a body naming no effort reaches Strata byte for byte. A level
-  Strata supports arrives in the field the client used, unchanged; `xhigh` and
-  `max` become `high`, `minimal` becomes `low`, `none` becomes `off`.
+  Strata supports that the client sent in `output_config.effort` (Messages) or
+  `reasoning.effort` (Responses) arrives there unchanged; one sent as a
+  top-level `reasoning_effort` or a kwargs `reasoning_effort` is moved into that
+  field. `xhigh` and `max` become `high`, `none` becomes `off`, and `minimal`
+  becomes `off` too (the Strata alias below).
 
 The 400s are the native relay's own pre-dispatch refusal
 (`messages.invalid_output_config`): a non-string `output_config.effort`, a
@@ -6210,7 +6230,7 @@ Every inference error response uses the gateway-wide envelope
 | `server_override.forbidden` | 403 | re-authorization failure (§6) |
 | `responses.endpoint_disabled` | 404 | the resolved application/spec's effective `ResponsesMode` is `disabled` (§6) |
 | `messages.endpoint_disabled` | 404 | the resolved application/spec's effective `MessagesMode` is `disabled` (§6) |
-| `messages.invalid_output_config` | 400 | a request whose reasoning effort cannot be read without guessing, for every token: on a native relay to a covered target (llama.cpp, vLLM, llama-swap) a non-string `output_config.effort`, a non-object `chat_template_kwargs` while a level is requested, or two effort fields that disagree; on every translate request a non-string effort or an `output_config` that is neither an object nor `null` (§9.2) |
+| `messages.invalid_output_config` | 400 | a request whose reasoning effort cannot be read without guessing, for every token: on a native relay to a covered target (llama.cpp, vLLM, llama-swap, Strata) a non-string `output_config.effort`, a non-object `chat_template_kwargs` (Strata: `output_config` on Messages, `reasoning` on Responses) while a requested level is about to be written into it, or two effort fields that disagree; on every translate request a non-string effort or an `output_config` that is neither an object nor `null` (§9.2) |
 | `images.model_required` / `images.prompt_required` | 400 | the images body failed `validateImagesRequest` (§3.4), or the edit form failed its twin `validateImageEditRequest` (§3.5) |
 | `images.response_format_unsupported` | 400 | a `response_format` other than `b64_json` or absent — including OpenAI's own documented default, `url`, and any non-string value (§3.4) |
 | `images.stream_unsupported` | 400 | an images request asking for a streamed response (`stream: true`, or a non-boolean `stream`); this endpoint is pinned to the buffered path (§3.4) |

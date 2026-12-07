@@ -334,8 +334,9 @@ type Request struct {
 	OutputSchema *OutputSchema `json:"-"`
 	// ReasoningEffortViaTemplateKwargs, when true alongside a non-empty
 	// ReasoningEffort, directs the OpenAI-compatible provider to send the
-	// effort through chat_template_kwargs, so a chat-template-driven backend
-	// (llama.cpp, vLLM, llama-swap) actually applies it: a level as
+	// effort through chat_template_kwargs, so a covered backend (llama.cpp,
+	// vLLM, llama-swap; Strata reads the top-level field and the kwargs
+	// enable_thinking) actually applies it: a level as
 	// chat_template_kwargs.reasoning_effort (plus the top-level
 	// reasoning_effort), the level "off" as chat_template_kwargs.enable_thinking
 	// = false and no level anywhere (see ReasoningOffTopLevelNone for the
