@@ -79,6 +79,7 @@ var allowedDeps = map[string][]string{
 		"internal/sample",
 	},
 	"internal/collector": {
+		"internal/diskspace",
 		"internal/sample",
 	},
 	"internal/config": {
@@ -86,6 +87,7 @@ var allowedDeps = map[string][]string{
 		"internal/sample",
 		"internal/wslentry",
 	},
+	"internal/diskspace": {},
 	"internal/gwapi":     {},
 	"internal/helper":    {"internal/collector", "internal/sample"},
 	"internal/hostpower": {"internal/collector"},
@@ -93,8 +95,9 @@ var allowedDeps = map[string][]string{
 		"internal/certfiles",
 		"internal/gwapi",
 	},
-	"internal/pkgfmt":   {},
-	"internal/rpcrelay": {},
+	"internal/pkgfmt":    {},
+	"internal/resumable": {},
+	"internal/rpcrelay":  {},
 	"internal/runtime": {
 		"internal/gwapi",
 		"internal/wslentry",

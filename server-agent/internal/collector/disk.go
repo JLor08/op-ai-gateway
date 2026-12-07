@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/sample"
 	"path/filepath"
 	"strings"
@@ -200,34 +201,20 @@ func (c *diskCollector) clearErr(path string) {
 // volumeFor returns the partition with the longest mount point that contains
 // path.
 func volumeFor(parts []disk.PartitionStat, path string) (disk.PartitionStat, bool) {
-	var best disk.PartitionStat
-	found := false
+	mounts := make([]string, len(parts))
+	for i, p := range parts {
+		mounts[i] = p.Mountpoint
+	}
+	m := diskspace.LongestMountPoint(path, mounts)
+	if m == "" {
+		return disk.PartitionStat{}, false
+	}
 	for _, p := range parts {
-		if p.Mountpoint == "" || !mountContains(p.Mountpoint, path) {
-			continue
-		}
-		if !found || len(p.Mountpoint) > len(best.Mountpoint) {
-			best, found = p, true
+		if p.Mountpoint == m {
+			return p, true
 		}
 	}
-	return best, found
-}
-
-// mountContains reports whether path is the mount point or lies beneath it,
-// on a path-boundary (so /srv does not contain /srv2). Windows drive letters
-// compare case-insensitively.
-func mountContains(mount, path string) bool {
-	m, p := filepath.Clean(mount), filepath.Clean(path)
-	if filepath.VolumeName(m) != "" {
-		m, p = strings.ToLower(m), strings.ToLower(p)
-	}
-	if m == p {
-		return true
-	}
-	if !strings.HasSuffix(m, string(filepath.Separator)) {
-		m += string(filepath.Separator)
-	}
-	return strings.HasPrefix(p, m)
+	return disk.PartitionStat{}, false
 }
 
 // deviceKey maps a partition device to its IOCounters key: the base name
