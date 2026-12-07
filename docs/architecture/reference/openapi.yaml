@@ -6819,13 +6819,17 @@ components:
         with levels and `default` "" has no default. `source`
         is manual or llama_cpp_props. A probed row's `checked_at` moves only
         when the probed levels change, so it is when they were detected.
+        A Strata mapping (application type or runtime spec type strata)
+        without a row carries its built-in setting instead: levels off,
+        low, medium, high, `default` "" and `source` builtin, without
+        `checked_at`. builtin is read-only and never stored.
       required: [levels, default, source]
       properties:
         levels:
           type: array
           items: { type: string, enum: ['off', minimal, low, medium, high, xhigh, max] }
         default: { type: string }
-        source: { type: string, enum: [manual, llama_cpp_props] }
+        source: { type: string, enum: [manual, llama_cpp_props, builtin] }
         checked_at: { type: string, format: date-time }
     UpdateServiceTokenRequest:
       type: object
