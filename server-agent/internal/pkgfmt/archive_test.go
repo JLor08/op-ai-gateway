@@ -823,20 +823,22 @@ func TestInspectZipStructure(t *testing.T) {
 		wantCode(t, err, "archive.corrupt")
 	})
 
-	t.Run("root entry with matching headers", func(t *testing.T) {
-		_, err := inspect(t, rawZip([]rawEntry{newRaw("./", nil)}, false, false))
-		wantCode(t, err, "archive.unsafe_path")
+	t.Run("empty root directory entry is skipped", func(t *testing.T) {
+		l, err := inspect(t, rawZip([]rawEntry{newRaw("./", nil), newRaw("a", hello)}, false, false))
+		if err != nil || len(l.Entries) != 1 || l.Entries[0].Path != "a" {
+			t.Fatalf("listing %+v err %v", l.Entries, err)
+		}
 	})
 	t.Run("root entry file named dot", func(t *testing.T) {
 		_, err := inspect(t, rawZip([]rawEntry{newRaw(".", hello)}, false, false))
 		wantCode(t, err, "archive.unsafe_path")
 	})
 	t.Run("root entry whose local header says ../evil", func(t *testing.T) {
-		e := newRaw("./", hello)
-		e.localName = "../evil" // different length, headers disagree
-		_, err := inspect(t, rawZip([]rawEntry{e}, false, false))
-		if err == nil {
-			t.Fatal("accepted")
+		for _, body := range [][]byte{hello, nil} {
+			e := newRaw("./", body)
+			e.localName = "../evil" // different length, headers disagree
+			_, err := inspect(t, rawZip([]rawEntry{e}, false, false))
+			wantCode(t, err, "archive.corrupt")
 		}
 	})
 
@@ -1180,4 +1182,85 @@ func TestInspectZipReaderDifferentials(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// bsdtarEntry builds an entry the way libarchive's zip writer does: Unix
+// creator 2.0, a UT extra field, directories (and here empty files) stored,
+// files deflated with a signed data descriptor.
+func bsdtarEntry(t *testing.T, name string, mode uint32, data []byte) rawEntry {
+	t.Helper()
+	ut := extra(0x5455, cat([]byte{3}, le32(0x6b173d53), le32(0x6b173d53)))
+	e := rawEntry{name: name, localName: name, madeBy: 3<<8 | 20, extAttrs: mode << 16, localExtra: ut, centralExtra: ut}
+	if mode&0o170000 == 0o040000 || data == nil {
+		return e // stored, empty
+	}
+	var comp bytes.Buffer
+	fw, err := flate.NewWriter(&comp, flate.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write(data)
+	_ = fw.Close()
+	e.method, e.flags, e.body = 8, flagDataDescr, comp.Bytes()
+	e.central = zipVals{crc32.ChecksumIEEE(data), uint64(comp.Len()), uint64(len(data))}
+	e.desc = cat(le32(sigDescriptor), le32(e.central.crc), le32(uint32(comp.Len())), le32(uint32(len(data))))
+	return e
+}
+
+func TestInspectZipRootEntry(t *testing.T) {
+	inspect := func(t *testing.T, entries ...rawEntry) (Listing, error) {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "a.zip")
+		if err := os.WriteFile(p, rawZip(entries, false, false), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Inspect(p, FormatZip, DefaultLimits)
+	}
+	file := bsdtarEntry(t, "./README.txt", 0o100644, []byte("hello\n"))
+
+	t.Run("bsdtar layout with a root directory entry passes", func(t *testing.T) {
+		l, err := inspect(t,
+			bsdtarEntry(t, "./", 0o040755, nil),
+			bsdtarEntry(t, "./bin/", 0o040755, nil),
+			file,
+			bsdtarEntry(t, "./bin/server", 0o100755, []byte("\x7fELF binary")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, e := range l.Entries {
+			got = append(got, fmt.Sprintf("%s dir=%v exec=%v", e.Path, e.Dir, e.Executable))
+		}
+		want := "bin dir=true exec=false|README.txt dir=false exec=false|bin/server dir=false exec=true"
+		if strings.Join(got, "|") != want {
+			t.Fatalf("entries %q", got)
+		}
+	})
+	t.Run("dot root with directory mode and no slash passes", func(t *testing.T) {
+		if _, err := inspect(t, bsdtarEntry(t, ".", 0o040755, nil), file); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	refused := map[string]rawEntry{}
+	withData := bsdtarEntry(t, "./", 0o040755, nil)
+	withData.body, withData.central, withData.local = []byte("x"), zipVals{crc32.ChecksumIEEE([]byte("x")), 1, 1}, zipVals{crc32.ChecksumIEEE([]byte("x")), 1, 1}
+	refused["root directory carrying data"] = withData
+	// A skipped root is never read, so its CRC can lie; the sizes must
+	// refuse it on their own.
+	zeroCRC := bsdtarEntry(t, "./", 0o040755, nil)
+	zeroCRC.body, zeroCRC.central, zeroCRC.local = []byte("x"), zipVals{0, 1, 1}, zipVals{0, 1, 1}
+	refused["root directory carrying data with a zero crc"] = zeroCRC
+	withCRC := bsdtarEntry(t, "./", 0o040755, nil)
+	withCRC.central.crc, withCRC.local.crc = 1, 1
+	refused["root directory with a non-zero crc"] = withCRC
+	refused["root with a slash but a regular unix type"] = bsdtarEntry(t, "./", 0o100644, nil)
+	refused["dot root without directory mode"] = bsdtarEntry(t, ".", 0o100644, nil)
+	refused["dot root under an MS-DOS creator"] = newRaw(".", nil)
+	for name, e := range refused {
+		t.Run(name, func(t *testing.T) {
+			_, err := inspect(t, e, file)
+			wantCode(t, err, "archive.unsafe_path")
+		})
+	}
 }

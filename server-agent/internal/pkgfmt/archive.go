@@ -378,6 +378,13 @@ func (in *inspector) zip(r io.ReaderAt, size int64) error {
 			return err
 		}
 		if name == "" {
+			// libarchive (bsdtar, Windows tar.exe -a) writes the archive root
+			// as "./". It is skipped only as an empty directory; its local
+			// header already passed walkZip.
+			if (mode.IsDir() || strings.HasSuffix(zf.Name, "/")) && unixType != unixRegular &&
+				zf.CompressedSize64 == 0 && zf.UncompressedSize64 == 0 && zf.CRC32 == 0 {
+				continue
+			}
 			return archiveErr(CodeUnsafePath, zf.Name, "archive root entry")
 		}
 		if mode.IsDir() || strings.HasSuffix(zf.Name, "/") {
