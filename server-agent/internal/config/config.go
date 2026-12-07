@@ -544,11 +544,11 @@ type fileConfig struct {
 	InstallBinariesDir string `json:"install_binaries_dir"`
 	InstallModelsDir   string `json:"install_models_dir"`
 	StorageListen      string `json:"storage_listen"`
-	StorageListenPort  int    `json:"storage_listen_port"`
+	StorageListenPort  *int   `json:"storage_listen_port"`
 	StorageHFTokenEnv  string `json:"storage_hf_token_env"`
 	StorageHFEndpoint  string `json:"storage_hf_endpoint"`
 
-	StorageMaxConcurrentTransfers int    `json:"storage_max_concurrent_transfers"`
+	StorageMaxConcurrentTransfers *int   `json:"storage_max_concurrent_transfers"`
 	StorageMaxTransferMbps        int    `json:"storage_max_transfer_mbps"`
 	RuntimeCachePath              string `json:"runtime_cache"`
 	ConfigFilesDir                string `json:"config_files_dir"`
@@ -693,10 +693,10 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		InstallBinariesDir:            resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
 		InstallModelsDir:              resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
 		StorageListen:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_LISTEN"), file.StorageListen),
-		StorageListenPort:             resolveInt(getenv("OP_AGENT_STORAGE_LISTEN_PORT"), file.StorageListenPort),
+		StorageListenPort:             resolveOptInt(getenv("OP_AGENT_STORAGE_LISTEN_PORT"), file.StorageListenPort, DefaultStorageListenPort),
 		StorageHFTokenEnv:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_TOKEN_ENV"), file.StorageHFTokenEnv),
 		StorageHFEndpoint:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_ENDPOINT"), file.StorageHFEndpoint),
-		StorageMaxConcurrentTransfers: resolveInt(getenv("OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS"), file.StorageMaxConcurrentTransfers),
+		StorageMaxConcurrentTransfers: resolveOptInt(getenv("OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS"), file.StorageMaxConcurrentTransfers, DefaultStorageMaxConcurrentTransfers),
 		StorageMaxTransferMbps:        resolveInt(getenv("OP_AGENT_STORAGE_MAX_TRANSFER_MBPS"), file.StorageMaxTransferMbps),
 		RuntimeCachePath:              strings.TrimSpace(resolveStr("runtime-cache", *runtimeCachePath, "OP_AGENT_RUNTIME_CACHE", file.RuntimeCachePath)),
 		ConfigFilesDir:                strings.TrimSpace(resolveStr("config-files-dir", *configFilesDir, "OP_AGENT_CONFIG_FILES_DIR", file.ConfigFilesDir)),
@@ -724,14 +724,8 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	if cfg.RuntimeSource == "" {
 		cfg.RuntimeSource = RuntimeSourceGateway
 	}
-	if cfg.StorageListenPort == 0 {
-		cfg.StorageListenPort = DefaultStorageListenPort
-	}
 	if cfg.StorageHFEndpoint == "" {
 		cfg.StorageHFEndpoint = DefaultStorageHFEndpoint
-	}
-	if cfg.StorageMaxConcurrentTransfers == 0 {
-		cfg.StorageMaxConcurrentTransfers = DefaultStorageMaxConcurrentTransfers
 	}
 	if cfg.RuntimeCachePath == "" {
 		cfg.RuntimeCachePath = defaultRuntimeCachePath()
@@ -744,6 +738,14 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	cfg.RuntimeConfigPath = resolvePathAgainstConfig(cfg.RuntimeConfigPath, path)
 	cfg.RuntimeCachePath = resolvePathAgainstConfig(cfg.RuntimeCachePath, path)
 	cfg.ConfigFilesDir = resolvePathAgainstConfig(cfg.ConfigFilesDir, path)
+	// Absent values were defaulted above, so a zero here was set explicitly
+	// (file or env) and is refused whatever the role state.
+	if cfg.StorageListenPort == 0 {
+		return Config{}, fmt.Errorf("storage_listen_port must be 1..65535, got 0")
+	}
+	if cfg.StorageMaxConcurrentTransfers == 0 {
+		return Config{}, fmt.Errorf("storage_max_concurrent_transfers must be 1..16, got 0")
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -948,6 +950,21 @@ func resolveInt(envVal string, fileVal int) int {
 		}
 	}
 	return fileVal
+}
+
+// resolveOptInt is resolveInt with a default for an ABSENT value: env (when a
+// base-10 integer; a blank or malformed env value falls through, exactly like
+// resolveInt) > file (a pointer, so an explicit 0 is kept) > def.
+func resolveOptInt(envVal string, fileVal *int, def int) int {
+	if v := strings.TrimSpace(envVal); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	if fileVal != nil {
+		return *fileVal
+	}
+	return def
 }
 
 // resolveVRAMHeadroomMB parses the env-only OP_AGENT_VRAM_HEADROOM_MB: a
@@ -1354,23 +1371,33 @@ func (c Config) Validate() error {
 			return fmt.Errorf("%s must be an absolute path, got %q", d.key, d.value)
 		}
 	}
-	// The storage-server settings only matter (and are only checked) once a
-	// storage directory is configured.
-	if c.StorageConfigured() {
+	// The port and concurrency ranges are enforced when a storage directory is
+	// configured, or whenever a non-zero value is out of range (Load
+	// substitutes the defaults for absent values, so a zero here comes only
+	// from a hand-built Config that does not use the role).
+	if c.StorageConfigured() || c.StorageListenPort != 0 {
 		if c.StorageListenPort < 1 || c.StorageListenPort > 65535 {
 			return fmt.Errorf("storage_listen_port must be 1..65535, got %d", c.StorageListenPort)
 		}
+	}
+	if c.StorageConfigured() || c.StorageMaxConcurrentTransfers != 0 {
 		if c.StorageMaxConcurrentTransfers < 1 || c.StorageMaxConcurrentTransfers > 16 {
 			return fmt.Errorf("storage_max_concurrent_transfers must be 1..16, got %d", c.StorageMaxConcurrentTransfers)
 		}
-		if c.StorageMaxTransferMbps < 0 {
-			return fmt.Errorf("storage_max_transfer_mbps must be >= 0, got %d", c.StorageMaxTransferMbps)
-		}
-		if c.StorageHFTokenEnv != "" && !storageHFTokenEnvRE.MatchString(c.StorageHFTokenEnv) {
-			return fmt.Errorf("storage_hf_token_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*), got %q", c.StorageHFTokenEnv)
-		}
-		if hf, err := url.Parse(c.StorageHFEndpoint); err != nil || (hf.Scheme != "http" && hf.Scheme != "https") || hf.Host == "" {
-			return fmt.Errorf("storage_hf_endpoint must be an absolute http(s) URL, got %q", c.StorageHFEndpoint)
+	}
+	if c.StorageMaxTransferMbps < 0 {
+		return fmt.Errorf("storage_max_transfer_mbps must be >= 0, got %d", c.StorageMaxTransferMbps)
+	}
+	if c.StorageHFTokenEnv != "" && !storageHFTokenEnvRE.MatchString(c.StorageHFTokenEnv) {
+		return fmt.Errorf("storage_hf_token_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*), got %q", c.StorageHFTokenEnv)
+	}
+	// An empty endpoint means the default (Load fills it in).
+	if c.StorageHFEndpoint != "" {
+		hf, err := url.Parse(c.StorageHFEndpoint)
+		// The value is never echoed: it may carry credentials.
+		if err != nil || (hf.Scheme != "http" && hf.Scheme != "https") || hf.Host == "" ||
+			hf.User != nil || hf.RawQuery != "" || hf.ForceQuery || hf.Fragment != "" {
+			return fmt.Errorf("storage_hf_endpoint must be an absolute http(s) URL without credentials, query or fragment")
 		}
 	}
 	u, err := url.Parse(c.GatewayURL)

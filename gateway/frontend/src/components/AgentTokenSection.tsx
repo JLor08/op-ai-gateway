@@ -353,7 +353,8 @@ export function buildServerAgentConfig(
   "storage_listen": "",
 
   // TCP port of the storage-server listener. File or environment only
-  // (OP_AGENT_STORAGE_LISTEN_PORT), no flag. Default 8700; valid 1..65535.
+  // (OP_AGENT_STORAGE_LISTEN_PORT), no flag. Default 8700 when absent; valid 1..65535 (an explicit 0 is
+  // refused).
   "storage_listen_port": 8700,
 
   // NAME of the environment variable holding the Hugging Face access token
@@ -365,11 +366,12 @@ export function buildServerAgentConfig(
   // Hugging Face base URL used for storage downloads. File or environment only
   // (OP_AGENT_STORAGE_HF_ENDPOINT), no flag. Must be an absolute http(s) URL;
   // empty means the default https://huggingface.co.
+  // Credentials, a query or a fragment in the URL are refused.
   "storage_hf_endpoint": "https://huggingface.co",
 
   // Maximum parallel storage transfers. File or environment only
-  // (OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS), no flag. Default 2; valid
-  // 1..16; 0 or empty means the default.
+  // (OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS), no flag. Default 2 when
+  // absent; valid 1..16 (an explicit 0 is refused).
   "storage_max_concurrent_transfers": 2,
 
   // Aggregate rate cap for storage transfers in Mbit/s. File or environment

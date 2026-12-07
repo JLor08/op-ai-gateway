@@ -2595,3 +2595,52 @@ func TestValidateRejectsBadStorageSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadRejectsExplicitZeroStorageSettings(t *testing.T) {
+	noEnv := func(string) string { return "" }
+	for key, env := range map[string]string{
+		"storage_listen_port":              "OP_AGENT_STORAGE_LISTEN_PORT",
+		"storage_max_concurrent_transfers": "OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS",
+	} {
+		path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","`+key+`":0}`)
+		if _, err := Load([]string{"-config", path}, noEnv); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("file %s=0: err = %v, want an error naming the setting", key, err)
+		}
+		base := []string{"-gateway-url=https://gw.example", "-token=x"}
+		if _, err := Load(base, func(k string) string {
+			if k == env {
+				return "0"
+			}
+			return ""
+		}); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("env %s=0: err = %v, want an error naming the setting", key, err)
+		}
+		// A malformed env value falls through (resolveInt behaviour) to the default.
+		cfg, err := Load(base, func(k string) string {
+			if k == env {
+				return "abc"
+			}
+			return ""
+		})
+		if err != nil || (cfg.StorageListenPort != 8700 || cfg.StorageMaxConcurrentTransfers != 2) {
+			t.Errorf("env %s=abc: cfg ports %d/%d err %v, want defaults", key, cfg.StorageListenPort, cfg.StorageMaxConcurrentTransfers, err)
+		}
+	}
+}
+
+func TestValidateStorageEndpointNeverEchoesCredentials(t *testing.T) {
+	for name, ep := range map[string]string{
+		"userinfo": "https://user:s3cr3t@hf.example",
+		"query":    "https://hf.example/?token=s3cr3t",
+		"fragment": "https://hf.example/#s3cr3t",
+	} {
+		c := Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second,
+			Transport: TransportWebSocket, CertMode: CertModeOff, StorageHFEndpoint: ep,
+		}
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "storage_hf_endpoint") || strings.Contains(err.Error(), "s3cr3t") {
+			t.Errorf("%s: Validate() = %v, want a setting-named error without the secret", name, err)
+		}
+	}
+}

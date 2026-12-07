@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-server-agent/internal/certfiles"
 	"os"
 	"path/filepath"
 	"sort"
@@ -783,5 +784,18 @@ func TestLeafHolderReloadAndGetCertificate(t *testing.T) {
 	cert, err := h.GetCertificate(nil)
 	if err != nil || cert == nil {
 		t.Fatalf("GetCertificate = %v, %v", cert, err)
+	}
+	// A failed Reload keeps the previous leaf.
+	if err := os.WriteFile(filepath.Join(dir, certfiles.Fullchain), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Reload(); err == nil {
+		t.Fatal("Reload of a corrupt chain must error")
+	}
+	if !h.Loaded() {
+		t.Fatal("a failed Reload dropped the old leaf")
+	}
+	if kept, err := h.GetCertificate(nil); err != nil || kept != cert {
+		t.Fatalf("GetCertificate after failed Reload = %v, %v; want the old leaf", kept, err)
 	}
 }
