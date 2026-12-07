@@ -280,6 +280,11 @@ type AIServer struct {
 	// sanitized JSON array, "" = never reported, "[]" = reported empty. Written
 	// only by UpdateServerLANInterfaces, never by UpdateAIServer.
 	LANInterfaces string
+	// Roles is what the server is for (migration 126): ServerRoleAI and/or
+	// ServerRoleStorage in canonical order. nil/empty reads as [ai]. Set by
+	// CreateAIServer and written afterwards only by UpdateServerRoles, never by
+	// UpdateAIServer.
+	Roles []string
 	// RPCMemberEnabled offers the server as an automatic llama.cpp RPC
 	// cluster member (migration 103).
 	RPCMemberEnabled bool
@@ -1495,11 +1500,11 @@ const (
 type ServerStore interface {
 	CreateAIServer(ctx context.Context, host AIServer) error
 	// UpdateAIServer writes the server row from host, except netbird_ip,
-	// lan_interfaces, gpu_legacy_vendor and gpu_vendor_note: the mesh address
+	// lan_interfaces, roles, gpu_legacy_vendor and gpu_vendor_note: the mesh address
 	// is written only by the NetBird state writes below
 	// (UpdateServerNetbirdState, UpdateServerNetbirdLink,
 	// ClearServerNetbirdIP), the reported interface list only by
-	// UpdateServerLANInterfaces and the two GPU-vendor fields only by the
+	// UpdateServerLANInterfaces, the roles only by UpdateServerRoles and the two GPU-vendor fields only by the
 	// GPU-vendor backfill writers, so a full-row write from a stale read
 	// cannot bring an old value back.
 	UpdateAIServer(ctx context.Context, host AIServer) error
@@ -3106,6 +3111,18 @@ type ResourceGroupStore interface {
 	// group provisioned for ANY of targetIDs under kind (deduped). An empty
 	// targetIDs returns an empty result without issuing a query.
 	ResourceGroupIDsByProvisionTargets(ctx context.Context, kind string, targetIDs []string) ([]string, error)
+	// SetResourceGroupStorageProvisions atomically REPLACES the whole
+	// storage-access set of rgID (resource_group_storage_provisions, migration
+	// 126): the principals that may use the group's storage-role servers. It is
+	// a separate set from the routing provisions above and never grants
+	// routing. An unknown rgID is ErrNotFound; a duplicate pair collapses.
+	SetResourceGroupStorageProvisions(ctx context.Context, rgID string, provisions []ResourceGroupProvision) error
+	// ResourceGroupStorageProvisions lists rgID's storage-access pairs ordered
+	// by (kind, target_id). Always non-nil, empty when none.
+	ResourceGroupStorageProvisions(ctx context.Context, rgID string) ([]ResourceGroupProvision, error)
+	// ResourceGroupIDsByStorageProvisionTargets is
+	// ResourceGroupIDsByProvisionTargets over the storage-access set.
+	ResourceGroupIDsByStorageProvisionTargets(ctx context.Context, kind string, targetIDs []string) ([]string, error)
 	// ProvisionedResourceGroupIDs returns the set of every resource group id
 	// that carries at least one provision (of any kind).
 	ProvisionedResourceGroupIDs(ctx context.Context) (map[string]bool, error)
@@ -3884,6 +3901,7 @@ type VendorAccountStore interface {
 type Store interface {
 	ServerStore
 	LANInterfacesStore
+	ServerRolesStore
 	NetbirdStateStore
 	AgentTokenStore
 	TelemetryStore

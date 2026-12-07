@@ -1204,6 +1204,18 @@ func (_d *RoutingStoreWithTracing) ResourceGroupIDsByProvisionTargets(ctx contex
 	return _d.Store.ResourceGroupIDsByProvisionTargets(ctx, kind, targetIDs)
 }
 
+func (_d *RoutingStoreWithTracing) ResourceGroupIDsByStorageProvisionTargets(ctx context.Context, kind string, targetIDs []string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.ResourceGroupIDsByStorageProvisionTargets")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ResourceGroupIDsByStorageProvisionTargets(ctx, kind, targetIDs)
+}
+
 func (_d *RoutingStoreWithTracing) ResourceGroupProvisions(ctx context.Context, rgID string) (ra1 []_sourceRouting.ResourceGroupProvision, err error) {
 	ctx, span := Start(ctx, "routing.Store.ResourceGroupProvisions")
 	defer span.End()
@@ -1226,6 +1238,18 @@ func (_d *RoutingStoreWithTracing) ResourceGroupServers(ctx context.Context, rgI
 		}
 	}()
 	return _d.Store.ResourceGroupServers(ctx, rgID)
+}
+
+func (_d *RoutingStoreWithTracing) ResourceGroupStorageProvisions(ctx context.Context, rgID string) (ra1 []_sourceRouting.ResourceGroupProvision, err error) {
+	ctx, span := Start(ctx, "routing.Store.ResourceGroupStorageProvisions")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ResourceGroupStorageProvisions(ctx, rgID)
 }
 
 func (_d *RoutingStoreWithTracing) ResourceGroupVendorAccounts(ctx context.Context, rgID string) (sa1 []string, err error) {
@@ -1658,6 +1682,18 @@ func (_d *RoutingStoreWithTracing) SetResourceGroupServer(ctx context.Context, r
 		}
 	}()
 	return _d.Store.SetResourceGroupServer(ctx, rgID, serverID)
+}
+
+func (_d *RoutingStoreWithTracing) SetResourceGroupStorageProvisions(ctx context.Context, rgID string, provisions []_sourceRouting.ResourceGroupProvision) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetResourceGroupStorageProvisions")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetResourceGroupStorageProvisions(ctx, rgID, provisions)
 }
 
 func (_d *RoutingStoreWithTracing) SetResourceGroupVendorAccount(ctx context.Context, rgID string, accountID string) (err error) {
@@ -2246,6 +2282,18 @@ func (_d *RoutingStoreWithTracing) UpdateServerNetbirdState(ctx context.Context,
 		}
 	}()
 	return _d.Store.UpdateServerNetbirdState(ctx, id, domain, peerID, ip, connected)
+}
+
+func (_d *RoutingStoreWithTracing) UpdateServerRoles(ctx context.Context, id string, roles []string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateServerRoles")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateServerRoles(ctx, id, roles)
 }
 
 func (_d *RoutingStoreWithTracing) UpdateServerSystemGroup(ctx context.Context, serverID string, systemGroupID string) (err error) {

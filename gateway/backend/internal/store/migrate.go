@@ -158,6 +158,7 @@ var migrations = []migration{
 	{version: 123, name: "vendor_cost_limits", up: migration123Up},
 	{version: 124, name: "usage_events_session_index", up: migration124Up},
 	{version: 125, name: "model_mapping_reasoning", up: migration125Up},
+	{version: 126, name: "storage_servers_foundation", up: migration126Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5500,4 +5501,39 @@ func migration125Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		source text not null,
 		checked_at `+dl.timestampType()+` not null
 	)`)
+}
+
+// migration126Up lays the storage-servers foundation. ai_servers.roles is the
+// comma-joined role list in canonical order (ai, storage), defaulting to 'ai'
+// so every existing row reads back as an AI server only.
+// user_group_managers.can_manage_storage_servers is the co-manager right over
+// storage-role servers; unlike the older can_manage_* flags it defaults to 0
+// (a new write right is granted explicitly). resource_group_storage_provisions
+// is the storage-access set of a resource group, shaped exactly like
+// resource_group_provisions (migration 55) but a separate table: storage
+// access never grants routing and routing provisions never grant storage.
+func migration126Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := addColumnIfMissing(ctx, tx, dl, "ai_servers", "roles text not null default 'ai'"); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(ctx, tx, dl, "user_group_managers", "can_manage_storage_servers integer not null default 0"); err != nil {
+		return err
+	}
+	for _, stmt := range []string{
+		`create table if not exists resource_group_storage_provisions (
+			resource_group_id text not null,
+			target_kind text not null,
+			target_id text not null,
+			created_at ` + dl.timestampType() + ` not null,
+			unique(resource_group_id, target_kind, target_id),
+			foreign key(resource_group_id) references resource_groups(id) on delete cascade
+		)`,
+		`create index if not exists idx_rg_storage_provisions_kind_target
+			on resource_group_storage_provisions(target_kind, target_id)`,
+	} {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
