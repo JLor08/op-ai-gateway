@@ -211,6 +211,13 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+		case "transfer_report":
+			// A store error is logged by the ingest's caller and not fatal:
+			// the agent repeats a terminal outcome until the job leaves its
+			// document. A malformed frame is skipped, the stream kept.
+			if err := s.ingestTransferReport(context.Background(), serverID, f.Data); err != nil {
+				slog.Debug("agent stream: transfer_report not ingested", "server_id", serverID, "err", err)
+			}
 		case "runtime_log":
 			// Relay only: parsed, clamped, fanned out to whoever is watching,
 			// and forgotten. NOTHING on this path touches the store, and no

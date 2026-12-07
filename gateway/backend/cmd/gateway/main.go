@@ -431,6 +431,10 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetRuntimeConfigChangedHook != nil {
 		deps.SetRuntimeConfigChangedHook(srv.PushRuntimeConfig)
 	}
+	// The transfer document's push, wired the same way and for the same reason.
+	if deps.SetTransferDocumentChangedHook != nil {
+		deps.SetTransferDocumentChangedHook(srv.PushTransferDocument)
+	}
 	// The same conduit, for the same reason, in the other direction: the
 	// portal's launch-spec write refuses while a benchmark run holds that
 	// server's reservation, and the BenchmarkRegistry that knows only exists
@@ -504,6 +508,10 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	cancelEnergy := startCancellable(func(ctx context.Context) {
 		srv.StartEnergyReconciler(ctx, time.Duration(cfg.EnergyReconcileIntervalSeconds)*time.Second)
 	})
+	// Start the storage job sweeper: it fails storage jobs whose agent went
+	// silent and uploads that stopped receiving chunks. Joined at cleanup like
+	// the other loops.
+	cancelStorageSweeper := startCancellable(srv.StartStorageSweeper)
 	// Start the cluster reconciler: the members-first start of every pinned or
 	// force_running llama.cpp RPC cluster head, at boot (the immediate pass),
 	// on every pushed runtime document and exited head (the trigger), and on
@@ -519,6 +527,7 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	cleanup = func() error {
 		stopScheduler()
 		cancelEnergy()
+		cancelStorageSweeper()
 		cancelClusters()
 		// The server's lifetime is cancelled before this cleanup runs (main
 		// defers cancelBase after cleanup, so it runs first), which ends every
@@ -1150,6 +1159,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		// setter's doc and ServerDeps.SetRuntimeConfigChangedHook's doc for
 		// why this indirection exists instead of a direct field value.
 		SetRuntimeConfigChangedHook:     portalService.SetRuntimeConfigChangedHook,
+		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
 		SetBenchmarkReservationHook:     portalService.SetBenchmarkReservationHook,
 		SetVendorTokenRefresher:         portalService.SetVendorTokenRefresher,
 		SetVendorLimitCooldowns:         portalService.SetVendorLimitCooldowns,

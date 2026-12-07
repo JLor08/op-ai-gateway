@@ -134,6 +134,12 @@ type agentTelemetryRequest struct {
 	// configured storage/install directory. Additive + optional; see
 	// sanitizeDiskReports for the ingest validation.
 	Disks []agentDiskReport `json:"disks"`
+	// Storage and StorageInventory carry the storage-server role's
+	// capabilities and on-disk inventory (feature storage_role). Both are
+	// additive and optional; see validStorageCaps and sanitizeStorageInventory.
+	// StorageInventory is a pointer: absent means "unchanged", [] means "none".
+	Storage          *json.RawMessage                `json:"storage"`
+	StorageInventory *[]agentStoragePackageInventory `json:"storage_inventory"`
 }
 
 // agentDiskReport is the wire shape of one reported volume (mirrors the agent's
@@ -2549,6 +2555,8 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	// Best-effort replacement of the agent-reported binary inventory. A
 	// no-op unless this sample carries the field. Never rejects the sample.
 	s.writeBackBinaries(ctx, serverID, req.Binaries, now)
+	// Best-effort: the storage role's capabilities and on-disk inventory.
+	s.ingestStorageTelemetry(ctx, serverID, req)
 	// Best-effort write of the agent-reported LAN interfaces; notifies the
 	// server's clusters only when its effective LAN address changed.
 	s.writeBackLANInterfaces(ctx, serverID, req.Interfaces)

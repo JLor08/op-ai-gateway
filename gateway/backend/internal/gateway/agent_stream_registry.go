@@ -326,6 +326,37 @@ func (r *AgentStreamRegistry) NotifyRuntimeConfig(serverID string, payload json.
 	return enqueued
 }
 
+// NotifyTransferDocument is NotifyRuntimeConfig for the transfer document: every
+// open connection of serverID gets a transfer_config frame whose payload is the
+// WHOLE document, already marshalled by the caller (self-contained and
+// idempotent, last one wins). It returns the number of connections that took
+// the frame; an empty payload or server id is a no-op.
+func (r *AgentStreamRegistry) NotifyTransferDocument(serverID string, payload json.RawMessage) (enqueued int) {
+	if r == nil || serverID == "" || len(payload) == 0 {
+		return 0
+	}
+	b, err := marshalStreamFrame("transfer_config", payload)
+	if err != nil {
+		slog.Debug("agent stream: transfer_config marshal failed", "server_id", serverID, "err", err)
+		return 0
+	}
+	r.mu.RLock()
+	set := r.conns[serverID]
+	conns := make([]*agentStreamConn, 0, len(set))
+	for c := range set {
+		conns = append(conns, c)
+	}
+	r.mu.RUnlock()
+	for _, c := range conns {
+		if !c.enqueue(b) {
+			slog.Debug("agent stream: transfer_config queue full, frame dropped", "server_id", serverID)
+			continue
+		}
+		enqueued++
+	}
+	return enqueued
+}
+
 // runtimeLogWatchFrame is the ENTIRE wire payload of a runtime_log_config
 // frame: the full set of spec ids whose managed-process output the gateway
 // currently wants streamed. Full set, never a delta -- the same

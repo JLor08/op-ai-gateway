@@ -1,0 +1,672 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
+	"sync"
+	"time"
+)
+
+// AgentFeatureStorageRole is the feature an agent declares when it can run the
+// storage-server role (a storage directory configured, the listener built in).
+// Nothing is delivered to or accepted from an agent without it.
+const AgentFeatureStorageRole = "storage_role"
+
+// Timeouts of the storage job sweeper (SweepStorageJobs).
+const (
+	// StorageJobSilentTimeout fails a running agent-driven job whose agent
+	// neither reported nor was started within it.
+	StorageJobSilentTimeout = 10 * time.Minute
+	// StorageUploadIdleTimeout expires a running upload that received no chunk
+	// within it.
+	StorageUploadIdleTimeout = 24 * time.Hour
+)
+
+// Error codes the gateway records on a job it fails itself.
+const (
+	StorageErrAgentSilent   = "job.agent_silent"
+	StorageErrUploadExpired = "upload.expired"
+	storageErrJobFailed     = "job.failed"
+)
+
+// Bounds of what an agent-reported outcome may store on a job.
+const (
+	maxStorageErrorCodeLen    = 128
+	maxStorageErrorMessageLen = 512
+	maxStorageResultBytes     = 1 << 20
+)
+
+// The DTOs below mirror server-agent/internal/transfer/document.go byte for
+// byte (the modules share no code): JSON names, omitempty and field order are
+// a contract. Phase 2 never emits "target".
+
+// AgentTransferDocumentDTO is the whole desired state of one agent
+// (GET /api/agent/v1/transfers and the transfer_config frame).
+type AgentTransferDocumentDTO struct {
+	ETag    string                  `json:"etag"`
+	Storage *AgentStorageSectionDTO `json:"storage,omitempty"`
+}
+
+// AgentStorageSectionDTO is what a storage server has to serve or do.
+type AgentStorageSectionDTO struct {
+	Uploads   []AgentUploadSessionDTO `json:"uploads"`
+	HFLists   []AgentHFListRequestDTO `json:"hf_lists"`
+	HFImports []AgentHFImportDTO      `json:"hf_imports"`
+	Deletes   []AgentPackageDeleteDTO `json:"deletes"`
+}
+
+// AgentPackageSpecDTO describes one package.
+type AgentPackageSpecDTO struct {
+	ID            string             `json:"id"`
+	Kind          string             `json:"kind"`
+	Category      string             `json:"category"`
+	Name          string             `json:"name"`
+	Version       string             `json:"version"`
+	ArchiveFormat string             `json:"archive_format"`
+	Files         []AgentFileSpecDTO `json:"files"`
+}
+
+// AgentFileSpecDTO is one file of a package.
+type AgentFileSpecDTO struct {
+	RelPath string `json:"rel_path"`
+	Size    int64  `json:"size"`
+	SHA256  string `json:"sha256,omitempty"`
+}
+
+// AgentUploadSessionDTO is one browser upload the storage server accepts.
+type AgentUploadSessionDTO struct {
+	JobID          string              `json:"job_id"`
+	SecretSHA256   string              `json:"secret_sha256"`
+	Package        AgentPackageSpecDTO `json:"package"`
+	ExpectedSHA256 map[string]string   `json:"expected_sha256,omitempty"`
+}
+
+// AgentHFListRequestDTO asks the storage server to list a repository.
+type AgentHFListRequestDTO struct {
+	RequestID string `json:"request_id"`
+	Repo      string `json:"repo"`
+	Revision  string `json:"revision"`
+}
+
+// AgentHFImportDTO is one Hugging Face import job.
+type AgentHFImportDTO struct {
+	JobID   string               `json:"job_id"`
+	Package AgentPackageSpecDTO  `json:"package"`
+	Repo    string               `json:"repo"`
+	Commit  string               `json:"commit"`
+	Files   []AgentHFFileSpecDTO `json:"files"`
+}
+
+// AgentHFFileSpecDTO is one repository file of an import.
+type AgentHFFileSpecDTO struct {
+	Path      string `json:"path"`
+	RelPath   string `json:"rel_path"`
+	Size      int64  `json:"size"`
+	LFSSHA256 string `json:"lfs_sha256,omitempty"`
+	BlobID    string `json:"blob_id,omitempty"`
+}
+
+// AgentPackageDeleteDTO asks the storage server to remove a package.
+type AgentPackageDeleteDTO struct {
+	JobID     string `json:"job_id"`
+	PackageID string `json:"package_id"`
+}
+
+// AgentTransferReport is the agent's upward state: one entry per job still in
+// its document and the results of Hugging Face list requests.
+type AgentTransferReport struct {
+	Jobs    []AgentTransferJobReport `json:"jobs"`
+	HFLists []AgentHFListResult      `json:"hf_lists,omitempty"`
+}
+
+// AgentTransferJobReport is one job's progress or outcome.
+type AgentTransferJobReport struct {
+	JobID        string                  `json:"job_id"`
+	Phase        string                  `json:"phase"`
+	BytesDone    int64                   `json:"bytes_done"`
+	BytesTotal   int64                   `json:"bytes_total"`
+	RateBPS      int64                   `json:"rate_bps"`
+	CurrentFile  string                  `json:"current_file,omitempty"`
+	ErrorCode    string                  `json:"error_code,omitempty"`
+	ErrorMessage string                  `json:"error_message,omitempty"`
+	Result       *AgentTransferJobResult `json:"result,omitempty"`
+}
+
+// AgentTransferJobResult is what a finished job produced.
+type AgentTransferJobResult struct {
+	Files         []AgentFileSpecDTO `json:"files,omitempty"`
+	Entries       json.RawMessage    `json:"entries,omitempty"`
+	UnpackedBytes int64              `json:"unpacked_bytes,omitempty"`
+	Path          string             `json:"path,omitempty"`
+}
+
+// AgentHFListResult is the outcome of one Hugging Face list request.
+type AgentHFListResult struct {
+	RequestID    string               `json:"request_id"`
+	Commit       string               `json:"commit,omitempty"`
+	Files        []AgentHFFileSpecDTO `json:"files,omitempty"`
+	Truncated    bool                 `json:"truncated,omitempty"`
+	ErrorCode    string               `json:"error_code,omitempty"`
+	ErrorMessage string               `json:"error_message,omitempty"`
+}
+
+// Job phases an agent reports (server-agent/internal/transfer PhaseDone ...).
+const (
+	transferPhaseDone      = "done"
+	transferPhaseFailed    = "failed"
+	transferPhaseCancelled = "cancelled"
+)
+
+// StorageJobSnapshot is the JSON a storage job keeps in
+// routing.StorageJob.PackageSnapshot: the package as it was when the job was
+// created, so the document can be derived from the job alone and the history
+// survives the package's deletion. Files carry the expected SHA-256 of an
+// upload (empty when unknown); an import also carries the repository's commit
+// and file list.
+type StorageJobSnapshot struct {
+	ID            string                `json:"id"`
+	Kind          string                `json:"kind"`
+	Category      string                `json:"category,omitempty"`
+	Name          string                `json:"name"`
+	Version       string                `json:"version,omitempty"`
+	ArchiveFormat string                `json:"archive_format,omitempty"`
+	Files         []StorageSnapshotFile `json:"files"`
+	HFRepo        string                `json:"hf_repo,omitempty"`
+	HFCommit      string                `json:"hf_commit,omitempty"`
+	HFFiles       []AgentHFFileSpecDTO  `json:"hf_files,omitempty"`
+}
+
+// StorageSnapshotFile is one file of a StorageJobSnapshot.
+type StorageSnapshotFile struct {
+	RelPath string `json:"rel_path"`
+	Size    int64  `json:"size"`
+	SHA256  string `json:"sha256,omitempty"`
+}
+
+// storageRuntime is the volatile storage state of a Service: usable at its
+// zero value, guarded by mu (a leaf lock).
+type storageRuntime struct {
+	mu         sync.Mutex
+	capsDigest map[string][sha256.Size]byte // last transfer capabilities written, per server
+	chunkAt    map[string]time.Time         // last relayed upload chunk, per job
+}
+
+// SetTransferDocumentChangedHook sets (or replaces) the best-effort callback
+// run after a write that changes serverID's transfer document. The hook must
+// be fast and non-blocking (the gateway's PushTransferDocument is). A setter
+// for the same construction-order reason as SetRuntimeConfigChangedHook.
+func (s *Service) SetTransferDocumentChangedHook(fn func(serverID string)) {
+	s.transferChanged = fn
+}
+
+// transferDocumentChanged runs the hook; nil-safe.
+func (s *Service) transferDocumentChanged(serverID string) {
+	if s.transferChanged != nil && serverID != "" {
+		s.transferChanged(serverID)
+	}
+}
+
+// NoteUploadChunk records that a chunk of the upload job was relayed at the
+// given time; the sweeper measures an upload's idleness from it.
+func (s *Service) NoteUploadChunk(jobID string, at time.Time) {
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	if s.storage.chunkAt == nil {
+		s.storage.chunkAt = map[string]time.Time{}
+	}
+	s.storage.chunkAt[jobID] = at
+}
+
+func (s *Service) lastUploadChunk(jobID string) (time.Time, bool) {
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	at, ok := s.storage.chunkAt[jobID]
+	return at, ok
+}
+
+func (s *Service) forgetUploadChunk(jobID string) {
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	delete(s.storage.chunkAt, jobID)
+}
+
+// pendingHFListRequests is the seam for the volatile Hugging Face list requests
+// of serverID (Task 12 keeps them in a short-lived cache and replaces this).
+func (s *Service) pendingHFListRequests(string) []AgentHFListRequestDTO {
+	return nil
+}
+
+// recordHFListResults is the seam for the list results an agent reports (Task
+// 12 stores them and drops the answered requests from the document).
+func (s *Service) recordHFListResults(context.Context, string, []AgentHFListResult) {}
+
+// AgentTransferDocument derives serverID's transfer document: the running
+// uploads, imports and deletes whose source is the server, plus its pending
+// Hugging Face list requests, in a storage section present only while the
+// server holds the storage role. A store error is returned: the agent treats
+// the first document it applies as authoritative, so a document derived from
+// a failed read must never be served as an empty one.
+func (s *Service) AgentTransferDocument(ctx context.Context, serverID string) (AgentTransferDocumentDTO, error) {
+	var doc AgentTransferDocumentDTO
+	srv, err := s.routes.AIServerByID(ctx, serverID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return AgentTransferDocumentDTO{}, err
+	}
+	if err == nil && srv.HasRole(routing.ServerRoleStorage) {
+		section, err := s.storageSection(ctx, serverID)
+		if err != nil {
+			return AgentTransferDocumentDTO{}, err
+		}
+		doc.Storage = section
+	}
+	doc.ETag = agentTransferDocumentETag(doc)
+	return doc, nil
+}
+
+// agentTransferDocumentETag hashes doc with its own ETag blanked, mirroring
+// agentRuntimeConfigETag.
+func agentTransferDocumentETag(doc AgentTransferDocumentDTO) string {
+	doc.ETag = ""
+	raw, _ := json.Marshal(doc)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentStorageSectionDTO, error) {
+	jobs, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sec := &AgentStorageSectionDTO{
+		Uploads:   []AgentUploadSessionDTO{},
+		HFLists:   []AgentHFListRequestDTO{},
+		HFImports: []AgentHFImportDTO{},
+		Deletes:   []AgentPackageDeleteDTO{},
+	}
+	for _, job := range jobs {
+		if job.State != routing.StorageJobRunning || job.SourceServerID != serverID {
+			continue
+		}
+		switch job.Kind {
+		case routing.StorageJobUpload, routing.StorageJobHFImport:
+			snap, ok := parseStorageSnapshot(job)
+			if !ok {
+				continue
+			}
+			if job.Kind == routing.StorageJobUpload {
+				up, err := s.uploadSession(job, snap)
+				if err != nil {
+					return nil, err
+				}
+				sec.Uploads = append(sec.Uploads, up)
+			} else {
+				sec.HFImports = append(sec.HFImports, hfImportEntry(job, snap))
+			}
+		case routing.StorageJobStorageDelete:
+			sec.Deletes = append(sec.Deletes, AgentPackageDeleteDTO{JobID: job.ID, PackageID: job.PackageID})
+		}
+	}
+	if reqs := s.pendingHFListRequests(serverID); len(reqs) > 0 {
+		sec.HFLists = append(sec.HFLists, reqs...)
+	}
+	return sec, nil
+}
+
+// parseStorageSnapshot decodes a job's package snapshot. A job whose snapshot
+// cannot be read can never run; it is skipped (and logged) so it cannot block
+// every other job of the server.
+func parseStorageSnapshot(job routing.StorageJob) (StorageJobSnapshot, bool) {
+	var snap StorageJobSnapshot
+	if err := json.Unmarshal([]byte(job.PackageSnapshot), &snap); err != nil {
+		slog.Error("storage job has an unreadable package snapshot; left out of the transfer document", "job_id", job.ID, "err", err)
+		return StorageJobSnapshot{}, false
+	}
+	return snap, true
+}
+
+func packageSpecOf(job routing.StorageJob, snap StorageJobSnapshot) AgentPackageSpecDTO {
+	id := snap.ID
+	if id == "" {
+		id = job.PackageID
+	}
+	files := make([]AgentFileSpecDTO, 0, len(snap.Files))
+	for _, f := range snap.Files {
+		files = append(files, AgentFileSpecDTO{RelPath: f.RelPath, Size: f.Size})
+	}
+	return AgentPackageSpecDTO{
+		ID: id, Kind: snap.Kind, Category: snap.Category, Name: snap.Name,
+		Version: snap.Version, ArchiveFormat: snap.ArchiveFormat, Files: files,
+	}
+}
+
+// uploadSession builds the upload entry; only the SHA-256 of the opened session
+// secret travels. A secret that cannot be opened is an error (a configuration
+// problem that heals), not a reason to drop a session the agent is serving.
+func (s *Service) uploadSession(job routing.StorageJob, snap StorageJobSnapshot) (AgentUploadSessionDTO, error) {
+	secret, err := s.openSecret(job.SecretSealed)
+	if err != nil {
+		return AgentUploadSessionDTO{}, fmt.Errorf("open upload secret of job %s: %w", job.ID, err)
+	}
+	sum := sha256.Sum256([]byte(secret))
+	up := AgentUploadSessionDTO{
+		JobID:        job.ID,
+		SecretSHA256: hex.EncodeToString(sum[:]),
+		Package:      packageSpecOf(job, snap),
+	}
+	for _, f := range snap.Files {
+		if f.SHA256 != "" {
+			if up.ExpectedSHA256 == nil {
+				up.ExpectedSHA256 = map[string]string{}
+			}
+			up.ExpectedSHA256[f.RelPath] = f.SHA256
+		}
+	}
+	return up, nil
+}
+
+func hfImportEntry(job routing.StorageJob, snap StorageJobSnapshot) AgentHFImportDTO {
+	files := snap.HFFiles
+	if files == nil {
+		files = []AgentHFFileSpecDTO{}
+	}
+	return AgentHFImportDTO{
+		JobID: job.ID, Package: packageSpecOf(job, snap),
+		Repo: snap.HFRepo, Commit: snap.HFCommit, Files: files,
+	}
+}
+
+// StorageJobReportedBy reports whether serverID is the server that reports
+// the job's progress: its source for every Phase 2 job kind.
+func StorageJobReportedBy(job routing.StorageJob, serverID string) bool {
+	switch job.Kind {
+	case routing.StorageJobUpload, routing.StorageJobHFImport, routing.StorageJobStorageDelete:
+		return job.SourceServerID == serverID
+	}
+	return false
+}
+
+// storageOutcome is a job's terminal result, from an agent report or from the
+// sweeper.
+type storageOutcome struct {
+	State        string
+	ErrorCode    string
+	ErrorMessage string
+	Result       *AgentTransferJobResult
+}
+
+func (o storageOutcome) resultJSON() string {
+	if o.Result == nil {
+		return ""
+	}
+	raw, err := json.Marshal(o.Result)
+	if err != nil || len(raw) > maxStorageResultBytes {
+		return ""
+	}
+	return string(raw)
+}
+
+func clampText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+// RecordTransferReport ingests an agent's report. An entry is dropped when its
+// job is unknown, not running, or does not name serverID as the reporting
+// server; a terminal phase finishes the job through the per-kind handler. A
+// store error other than "job not found" is returned so the agent, which keeps
+// reporting a terminal outcome, retries.
+func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep AgentTransferReport) error {
+	var firstErr error
+	for _, jr := range rep.Jobs {
+		job, err := s.routes.StorageJob(ctx, jr.JobID)
+		if err != nil {
+			if !errors.Is(err, routing.ErrStorageJobNotFound) && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if job.State != routing.StorageJobRunning || !StorageJobReportedBy(job, serverID) {
+			continue
+		}
+		var state string
+		switch jr.Phase {
+		case transferPhaseDone:
+			state = routing.StorageJobDone
+		case transferPhaseFailed:
+			state = routing.StorageJobFailed
+		case transferPhaseCancelled:
+			state = routing.StorageJobCancelled
+		default:
+			continue
+		}
+		out := storageOutcome{
+			State:        state,
+			ErrorCode:    clampText(jr.ErrorCode, maxStorageErrorCodeLen),
+			ErrorMessage: clampText(jr.ErrorMessage, maxStorageErrorMessageLen),
+			Result:       jr.Result,
+		}
+		if state == routing.StorageJobFailed && out.ErrorCode == "" {
+			out.ErrorCode = storageErrJobFailed
+		}
+		if err := s.dispatchStorageOutcome(ctx, job, out); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	s.recordHFListResults(ctx, serverID, rep.HFLists)
+	return firstErr
+}
+
+// dispatchStorageOutcome hands a terminal outcome to the handler of the job's
+// kind.
+func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	switch job.Kind {
+	case routing.StorageJobUpload:
+		return s.recordUploadOutcome(ctx, job, out)
+	case routing.StorageJobHFImport:
+		return s.recordHFImportOutcome(ctx, job, out)
+	case routing.StorageJobStorageDelete:
+		return s.recordStorageDeleteOutcome(ctx, job, out)
+	}
+	return nil
+}
+
+// The three handlers below finish the job with the reported state and error
+// and republish the document; the package-state handling of each kind is added
+// by the catalog, upload and import tasks.
+
+func (s *Service) recordUploadOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	return s.finishStorageJob(ctx, job, out)
+}
+
+func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	return s.finishStorageJob(ctx, job, out)
+}
+
+func (s *Service) recordStorageDeleteOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	return s.finishStorageJob(ctx, job, out)
+}
+
+// finishStorageJob moves the job to its terminal state (a job already finished
+// is not an error: the agent repeats an outcome until the job leaves its
+// document) and republishes the source server's document.
+func (s *Service) finishStorageJob(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	err := s.routes.FinishStorageJob(ctx, job.ID, out.State, s.clock().UTC(), out.ErrorCode, out.ErrorMessage, out.resultJSON())
+	if err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
+		return err
+	}
+	s.forgetUploadChunk(job.ID)
+	s.transferDocumentChanged(job.SourceServerID)
+	return nil
+}
+
+// SweepStorageJobs fails the running agent-driven jobs that went silent: a job
+// whose newest sign of life -- start, or the agent's last report -- is
+// StorageJobSilentTimeout old (job.agent_silent), and an upload with no relayed
+// chunk for StorageUploadIdleTimeout (upload.expired). lastReport answers the
+// gateway's newest report time of a job. A failing job does not stop the sweep.
+func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastReport func(jobID string) (time.Time, bool)) {
+	jobs, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		slog.Error("storage sweep: listing active jobs failed", "err", err)
+		return
+	}
+	for _, job := range jobs {
+		if job.State != routing.StorageJobRunning {
+			continue
+		}
+		last := job.CreatedAt
+		if job.StartedAt != nil {
+			last = *job.StartedAt
+		}
+		timeout, code, msg := StorageJobSilentTimeout, StorageErrAgentSilent, "the agent stopped reporting on this job"
+		if job.Kind == routing.StorageJobUpload {
+			timeout, code, msg = StorageUploadIdleTimeout, StorageErrUploadExpired, "the upload received no data for too long"
+			if at, ok := s.lastUploadChunk(job.ID); ok && at.After(last) {
+				last = at
+			}
+		} else if lastReport != nil {
+			if at, ok := lastReport(job.ID); ok && at.After(last) {
+				last = at
+			}
+		}
+		if now.Sub(last) < timeout {
+			continue
+		}
+		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: code, ErrorMessage: msg}
+		if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
+			slog.Error("storage sweep: failing job failed", "job_id", job.ID, "err", err)
+		}
+	}
+}
+
+// RecordTransferCapabilities stores the agent-reported storage/install
+// capability documents of serverID, only when they differ from what this
+// process last wrote for the server (a nil document leaves its column alone).
+func (s *Service) RecordTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string) error {
+	if storageJSON == nil && installJSON == nil {
+		return nil
+	}
+	h := sha256.New()
+	for _, p := range []*string{storageJSON, installJSON} {
+		if p == nil {
+			h.Write([]byte{0})
+			continue
+		}
+		h.Write([]byte{1})
+		fmt.Fprintf(h, "%d:", len(*p))
+		h.Write([]byte(*p))
+	}
+	var digest [sha256.Size]byte
+	copy(digest[:], h.Sum(nil))
+	s.storage.mu.Lock()
+	prev, ok := s.storage.capsDigest[serverID]
+	s.storage.mu.Unlock()
+	if ok && prev == digest {
+		return nil
+	}
+	if err := s.routes.UpsertTransferCapabilities(ctx, serverID, storageJSON, installJSON, s.clock().UTC()); err != nil {
+		return err
+	}
+	s.storage.mu.Lock()
+	if s.storage.capsDigest == nil {
+		s.storage.capsDigest = map[string][sha256.Size]byte{}
+	}
+	s.storage.capsDigest[serverID] = digest
+	s.storage.mu.Unlock()
+	return nil
+}
+
+// StorageInventoryEntry is one package of an agent-reported on-disk inventory.
+type StorageInventoryEntry struct {
+	PackageID string
+	Files     []StorageInventoryFile
+}
+
+// StorageInventoryFile is one inventory file; Size -1 means missing.
+type StorageInventoryFile struct {
+	RelPath string
+	Size    int64
+}
+
+// RecordStorageInventory is the seam for the drift detection of the catalog
+// task: until then an inventory is accepted and ignored.
+func (s *Service) RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error {
+	return nil
+}
+
+// StorageAgentStatusDTO is the live state of a server's storage role.
+// Effective means the role is carried, the agent declared storage_role, it
+// reported capabilities and at least one storage directory is configured.
+type StorageAgentStatusDTO struct {
+	Effective              bool `json:"effective"`
+	Declared               bool `json:"declared"`
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	Listening              bool `json:"listening"`
+	TLS                    bool `json:"tls"`
+	HFTokenConfigured      bool `json:"hf_token_configured"`
+	ListenPort             int  `json:"listen_port"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+}
+
+// storageStatus derives srv's storage status from the declared features and
+// the stored capabilities. A read error counts as "no capabilities".
+func (s *Service) storageStatus(ctx context.Context, srv routing.AIServer) StorageAgentStatusDTO {
+	var st StorageAgentStatusDTO
+	if !srv.HasRole(routing.ServerRoleStorage) {
+		return st
+	}
+	st.Declared = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureStorageRole)
+	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
+	if err != nil {
+		slog.Warn("storage status: capabilities read failed", "server_id", srv.ID, "err", err)
+		return st
+	}
+	if !ok || caps.StorageJSON == "" {
+		return st
+	}
+	var raw struct {
+		BinariesDir            bool `json:"binaries_dir"`
+		ModelsDir              bool `json:"models_dir"`
+		ListenPort             int  `json:"listen_port"`
+		Listening              bool `json:"listening"`
+		TLS                    bool `json:"tls"`
+		HFTokenConfigured      bool `json:"hf_token_configured"`
+		MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+		MaxTransferMbps        int  `json:"max_transfer_mbps"`
+	}
+	if err := json.Unmarshal([]byte(caps.StorageJSON), &raw); err != nil {
+		return st
+	}
+	st.BinariesDir, st.ModelsDir = raw.BinariesDir, raw.ModelsDir
+	st.Listening, st.TLS, st.HFTokenConfigured = raw.Listening, raw.TLS, raw.HFTokenConfigured
+	st.ListenPort, st.MaxConcurrentTransfers, st.MaxTransferMbps = raw.ListenPort, raw.MaxConcurrentTransfers, raw.MaxTransferMbps
+	st.Effective = st.Declared && (st.BinariesDir || st.ModelsDir)
+	return st
+}
+
+// StorageJobProgressDTO is the live progress of a running storage job, kept by
+// the gateway from the agent's reports (gateway.storageProgressRegistry) and
+// overlaid on the job by the portal endpoints.
+type StorageJobProgressDTO struct {
+	Phase       string    `json:"phase"`
+	BytesDone   int64     `json:"bytes_done"`
+	BytesTotal  int64     `json:"bytes_total"`
+	RateBPS     int64     `json:"rate_bps"`
+	ETASeconds  *int64    `json:"eta_seconds"`
+	CurrentFile string    `json:"current_file,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}

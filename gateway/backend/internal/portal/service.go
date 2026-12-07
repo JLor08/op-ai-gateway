@@ -973,6 +973,11 @@ type Service struct {
 	// ServiceDeps.OnRuntimeConfigChanged / SetRuntimeConfigChangedHook).
 	// nil-safe: called only through notifyRuntimeChanged (service_runtime.go).
 	runtimeChanged func(serverID string)
+	// transferChanged is the transfer-document-changed hook (see
+	// SetTransferDocumentChangedHook); nil-safe via transferDocumentChanged.
+	transferChanged func(serverID string)
+	// storage is the volatile storage-role state (service_storage_document.go).
+	storage storageRuntime
 	// benchmarkReserved answers "is a benchmark run holding this server right
 	// now" (see SetBenchmarkReservationHook). nil-safe: read only through
 	// serverIsBenchmarking (service_runtime.go), where nil means no.

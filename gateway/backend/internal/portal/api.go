@@ -31,6 +31,11 @@ type API interface {
 	AgentCertificate(context.Context, string) (AgentCertificateDTO, error)
 	AgentProxyRoutes(context.Context, string) (AgentProxyRoutesDTO, error)
 	AgentRuntimeConfig(context.Context, string) (AgentRuntimeConfigDTO, error)
+	AgentTransferDocument(context.Context, string) (AgentTransferDocumentDTO, error)
+	RecordTransferReport(context.Context, string, AgentTransferReport) error
+	RecordTransferCapabilities(context.Context, string, *string, *string) error
+	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
+	SweepStorageJobs(context.Context, time.Time, func(jobID string) (time.Time, bool))
 	CreateVendorAccountGroup(context.Context, auth.Token, CreateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)
 	DeleteVendorAccountGroup(context.Context, auth.Token, string) error
 	GetVendorAccountGroup(context.Context, auth.Token, string) (VendorAccountGroupDTO, error)
