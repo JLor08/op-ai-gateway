@@ -2584,7 +2584,7 @@ func (s *Service) ListMappings(ctx context.Context, principal auth.Token, appID 
 	for _, mapping := range mappings {
 		dto := mappingDTO(mapping, routing.CapabilityRowsByName(capsByMapping[mapping.ID]), markers[mapping.ID])
 		rs, ok := reasoningByMapping[mapping.ID]
-		dto.Reasoning = mappingReasoningDTO(rs, ok)
+		dto.Reasoning = withBuiltinMappingReasoning(mappingReasoningDTO(rs, ok), markers[mapping.ID].DecisionsKind)
 		out = append(out, dto)
 	}
 	return MappingListResponse{Data: out}, nil
@@ -2790,8 +2790,9 @@ func (s *Service) CreateMapping(ctx context.Context, principal auth.Token, appID
 	// notifyRuntimeChangedForMapping -- the gate is the owning application's
 	// type, not which field this request set.
 	s.notifyRuntimeChangedForMapping(server.ID, app.Type)
-	dto := mappingDTO(mapping, capsByName, s.mappingFlavorMarkersFor(ctx, app, mapping.ID))
-	dto.Reasoning = reasoning
+	markers := s.mappingFlavorMarkersFor(ctx, app, mapping.ID)
+	dto := mappingDTO(mapping, capsByName, markers)
+	dto.Reasoning = withBuiltinMappingReasoning(reasoning, markers.DecisionsKind)
 	return dto, nil
 }
 
@@ -3074,8 +3075,9 @@ func (s *Service) UpdateMapping(ctx context.Context, principal auth.Token, mappi
 	// the agent's router for up to a minute while the old one still routes. See
 	// notifyRuntimeChangedForMapping.
 	s.notifyRuntimeChangedForMapping(server.ID, app.Type)
-	dto := mappingDTO(mapping, capsByName, s.mappingFlavorMarkersFor(ctx, app, mapping.ID))
-	dto.Reasoning = reasoning
+	markers := s.mappingFlavorMarkersFor(ctx, app, mapping.ID)
+	dto := mappingDTO(mapping, capsByName, markers)
+	dto.Reasoning = withBuiltinMappingReasoning(reasoning, markers.DecisionsKind)
 	return dto, nil
 }
 

@@ -57,8 +57,10 @@ type MappingReasoningInput struct {
 
 // MappingReasoningDTO is a mapping's stored reasoning row as the portal reads
 // it: Levels in canonical order (an empty array is an explicit "no reasoning"),
-// Default ("" when Levels is empty or no default is set), Source (manual or llama_cpp_props) and
-// CheckedAt. A probed row's CheckedAt moves only when the probed result
+// Default ("" when Levels is empty or no default is set), Source (manual or
+// llama_cpp_props; builtin for a covered mapping without a row whose kind has
+// a built-in setting, routing.BuiltinReasoningForKind, which is never stored)
+// and CheckedAt. A probed row's CheckedAt moves only when the probed result
 // changes, so it is when the levels were detected, not when they were last
 // checked.
 type MappingReasoningDTO struct {
@@ -142,6 +144,21 @@ func (s *Service) applyMappingReasoning(ctx context.Context, mappingID string, i
 		return s.routes.DeleteMappingReasoning(ctx, mappingID)
 	}
 	return s.routes.UpsertMappingReasoning(ctx, mappingID, intent.setting)
+}
+
+// withBuiltinMappingReasoning is the ModelMappingDTO.Reasoning a mapping of the
+// effective kind reports: dto when a row is on file, else the kind's built-in
+// setting (routing.BuiltinReasoningForKind, source builtin, no checked_at),
+// else nil. kind is mappingFlavorMarkers.DecisionsKind, the effective upstream
+// kind the DTO is already built from (the runtime spec type for a server_agent
+// mapping with a spec, the application type otherwise; a failed spec read
+// leaves it empty, so no built-in setting is guessed).
+func withBuiltinMappingReasoning(dto *MappingReasoningDTO, kind string) *MappingReasoningDTO {
+	if dto != nil {
+		return dto
+	}
+	rs, ok := routing.BuiltinReasoningForKind(kind)
+	return mappingReasoningDTO(rs, ok)
 }
 
 // mappingReasoningDTO is ModelMappingDTO.Reasoning: nil without a row, else the

@@ -1243,8 +1243,9 @@ const de = {
   mappingRealtimeCapable: 'Realtime (WebSocket)',
   mappingRealtimeCapableUnknownHint:
     'Unbekannt = kein Urteil hinterlegt. Das Gateway erkennt Realtime-Modelle nicht selbst. /v1/realtime leitet ein Modell nur weiter, wenn hier Ja steht, auf einem sglang_omni-Server, der mit --enable-realtime gestartet wurde und dessen Agent mindestens 0.20.0 ist.',
-  // Reasoning-Stufen eines Mappings (llama.cpp, vLLM, llama-swap): automatisch
-  // aus /props erkannt oder vom Betreiber festgelegt.
+  // Reasoning-Stufen eines Mappings (llama.cpp, vLLM, llama-swap, Strata):
+  // automatisch aus /props erkannt, für Strata eingebaut, oder vom Betreiber
+  // festgelegt.
   mappingReasoning: 'Reasoning-Stufen',
   mappingReasoningModeAuto: 'automatisch',
   mappingReasoningModeLevels: 'Stufen festlegen',
@@ -1258,10 +1259,13 @@ const de = {
   mappingReasoningSourceProbed: (date: string) =>
     `automatisch erkannt (llama.cpp) · erkannt am ${date}`,
   mappingReasoningSourceManual: 'manuell',
+  mappingReasoningSourceBuiltin: 'Strata-Standard',
   mappingReasoningUnknownHint:
     'Noch nichts erkannt: Neuere llama.cpp-Versionen melden ihre Stufen in /props, ältere Backends und vLLM nicht. Über llama-swap oder einen Agent-Router wird ein Modell nur geprüft, solange es geladen ist; ein nie geladenes Modell bleibt unerkannt. Ohne Stufen leitet das Gateway keine angefragte Reasoning-Stufe weiter; lege sie dann hier fest.',
   mappingReasoningDetected: (levels: string) => `Erkannte Stufen: ${levels}`,
   mappingReasoningDetectedNone: 'Erkannte Stufen: keine',
+  mappingReasoningBuiltinLevels: (levels: string) =>
+    `Von Strata dokumentierte Stufen: ${levels}. Ohne angefragte Stufe entscheidet Strata.`,
   mappingReasoningDefaultMark: (label: string) => `${label} (Standard)`,
   reasoningLevelOff: 'Aus',
   reasoningLevelMinimal: 'Minimal',
@@ -3016,7 +3020,7 @@ const de = {
   errorChatRunLimit:
     'Zu viele Antworten laufen gleichzeitig. Bitte warten Sie, bis eine davon fertig ist.',
   errorMappingReasoningUnsupportedKind:
-    'Reasoning-Stufen gibt es nur für Mappings auf llama.cpp, vLLM und llama-swap.',
+    'Reasoning-Stufen gibt es nur für Mappings auf llama.cpp, vLLM, llama-swap und Strata.',
   errorMappingCapabilityReserved:
     '„live_progress“ darf nicht auf „no“ gesetzt werden, und „speculation_observed“ akzeptiert keinen manuellen Wert – ein leerer Wert setzt beide zurück.',
   errorMappingMetricInvalid:
@@ -5839,10 +5843,13 @@ const en: PortalMessages = {
   mappingReasoningSourceProbed: (date: string) =>
     `detected automatically (llama.cpp) · detected on ${date}`,
   mappingReasoningSourceManual: 'manual',
+  mappingReasoningSourceBuiltin: 'Strata default',
   mappingReasoningUnknownHint:
     'Nothing detected yet: recent llama.cpp builds report their levels in /props, older backends and vLLM do not. Behind llama-swap or an agent router a model is checked only while it is loaded; a model that was never loaded stays undetected. Without levels the gateway forwards no requested reasoning level; set them here in that case.',
   mappingReasoningDetected: (levels: string) => `Detected levels: ${levels}`,
   mappingReasoningDetectedNone: 'Detected levels: none',
+  mappingReasoningBuiltinLevels: (levels: string) =>
+    `Levels documented by Strata: ${levels}. Without a requested level Strata decides.`,
   mappingReasoningDefaultMark: (label: string) => `${label} (default)`,
   reasoningLevelOff: 'Off',
   reasoningLevelMinimal: 'Minimal',
@@ -7483,7 +7490,7 @@ const en: PortalMessages = {
   errorChatRunActive: 'A response is already running for this chat. Please wait until it finishes.',
   errorChatRunLimit: 'Too many responses are running at once. Please wait for one to finish.',
   errorMappingReasoningUnsupportedKind:
-    'Reasoning levels apply only to llama.cpp, vLLM and llama-swap mappings.',
+    'Reasoning levels apply only to llama.cpp, vLLM, llama-swap and Strata mappings.',
   errorMappingCapabilityReserved:
     '"live_progress" cannot be set to "no", and "speculation_observed" accepts no manual verdict at all — an empty verdict resets either.',
   errorMappingMetricInvalid:

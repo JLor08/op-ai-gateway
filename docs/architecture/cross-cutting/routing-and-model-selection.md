@@ -1553,9 +1553,10 @@ the profile of `ModelOfferingFor` (§2.1).
 Per-model reasoning levels also look at the **resolved** target but add no name
 and change no routing: after resolution `applyReasoningPolicy` asks whether the
 target's effective kind (`Target.Provider`, or `Target.LiveProgressSpecType` for
-a `server_agent` application) is `llama_cpp`, `vllm` or `llama_swap`, reads the
-routed mapping's reasoning row (`Target.RouteID`) and maps the requested effort
-onto its levels, or applies the row's default when none is requested. A
+a `server_agent` application) is `llama_cpp`, `vllm`, `llama_swap` or `strata`,
+reads the routed mapping's reasoning row (`Target.RouteID`; a Strata mapping
+without one has the built-in Strata levels) and maps the requested effort onto
+its levels, or applies the row's default when none is requested. A
 re-resolve (a gone agent instance re-selected onto another mapping) resolves the
 effort afresh from the client's request against the new mapping; there is no
 token switch ([API Compatibility &

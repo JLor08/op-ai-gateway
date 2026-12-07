@@ -505,7 +505,8 @@ const reasoningLevelOff = "off"
 
 // openAIChatTemplateReasoningEffort delivers the mapped reasoning level
 // through chat_template_kwargs, which is what a chat-template-driven backend
-// (llama.cpp, vLLM, llama-swap) applies: a level as
+// (llama.cpp, vLLM, llama-swap) applies -- Strata, also covered, reads the
+// top-level reasoning_effort and the kwargs enable_thinking: a level as
 // chat_template_kwargs.reasoning_effort (the top-level reasoning_effort from
 // openAISamplingFields is kept too), "off" as
 // chat_template_kwargs.enable_thinking = false and no level -- llama.cpp

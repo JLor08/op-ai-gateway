@@ -19,6 +19,9 @@ const portalReasoningLevelsPath = "../../../frontend/src/components/shared/reaso
 var (
 	portalReasoningOrderRe = regexp.MustCompile(`(?s)reasoningLevelOrder\b[^=]*=\s*\[(.*?)\]`)
 	portalReasoningKindsRe = regexp.MustCompile(`(?s)reasoningLevelKinds\b[^=]*=\s*new Set\(\[(.*?)\]\)`)
+	// builtinReasoningLevelsByKind = new Map([ ['strata', ['off', ...]], ... ]);
+	portalBuiltinMapRe   = regexp.MustCompile(`(?s)builtinReasoningLevelsByKind\b[^=]*=\s*new Map\(\[(.*?)\]\);`)
+	portalBuiltinEntryRe = regexp.MustCompile(`(?s)\[\s*'([a-z_]+)'\s*,\s*\[(.*?)\]\s*\]`)
 )
 
 // TestReasoningPortalHandCopiesMatch pins the mapping form's two hand-copies:
@@ -58,6 +61,36 @@ func TestReasoningPortalHandCopiesMatch(t *testing.T) {
 	sort.Strings(want)
 	if !slices.Equal(kinds, want) {
 		t.Fatalf("portal reasoningLevelKinds = %v, want the KindUsesChatTemplateKwargs kinds %v", kinds, want)
+	}
+
+	// The built-in levels the form shows on create, before the mapping API
+	// can report them: one entry per kind BuiltinReasoningForKind answers,
+	// with the same levels in the same order.
+	m := portalBuiltinMapRe.FindStringSubmatch(src)
+	if m == nil {
+		t.Fatalf("could not find builtinReasoningLevelsByKind in %s: renamed or reshaped -- repoint the regex, do not delete the guard", portalReasoningLevelsPath)
+	}
+	portal := map[string][]string{}
+	for _, e := range portalBuiltinEntryRe.FindAllStringSubmatch(m[1], -1) {
+		var lv []string
+		for _, q := range portalQuotedRe.FindAllStringSubmatch(e[2], -1) {
+			lv = append(lv, q[1])
+		}
+		portal[e[1]] = lv
+	}
+	goSide := map[string][]string{}
+	for _, k := range want {
+		if rs, ok := BuiltinReasoningForKind(k); ok {
+			goSide[k] = rs.Levels
+		}
+	}
+	if len(goSide) == 0 || len(portal) != len(goSide) {
+		t.Fatalf("portal builtinReasoningLevelsByKind = %v, want routing.BuiltinReasoningForKind's %v", portal, goSide)
+	}
+	for k, lv := range goSide {
+		if !slices.Equal(portal[k], lv) {
+			t.Fatalf("portal builtinReasoningLevelsByKind[%q] = %v, want %v", k, portal[k], lv)
+		}
 	}
 }
 

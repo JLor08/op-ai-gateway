@@ -722,7 +722,9 @@ func (r *appHealthRunner) applyCapabilityWrite(ctx context.Context, mp routing.M
 //
 // It writes nothing when the document carried no reasoning_effort_levels (an
 // older llama.cpp: a stored row stays as it is), when the mapping's kind does
-// not read chat_template_kwargs (routing.KindUsesChatTemplateKwargs), when a
+// not read chat_template_kwargs (routing.KindUsesChatTemplateKwargs), when the
+// probed list is empty on a kind with built-in levels
+// (routing.BuiltinReasoningForKind: Strata; a stored row stays), when a
 // manual row is on file (the store's rank guard would refuse the write anyway;
 // checking first keeps this ~30s pass from issuing it), or when the stored row
 // already holds the same levels. Best-effort like writeCapabilityRows.
@@ -731,6 +733,14 @@ func (r *appHealthRunner) writeProbedReasoning(ctx context.Context, mp routing.M
 		return
 	}
 	levels := caps.ReasoningLevels
+	if len(levels) == 0 {
+		if _, builtin := routing.BuiltinReasoningForKind(kind); builtin {
+			// A kind with documented built-in levels (Strata) keeps them: a
+			// probed "no reasoning" row would replace them and drop every
+			// effort a client sends it.
+			return
+		}
+	}
 	if levels == nil {
 		levels = []string{}
 	}

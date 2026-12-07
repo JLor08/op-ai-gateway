@@ -325,7 +325,7 @@ export function MappingForm({
    * The mapping's effective upstream kind: the application `type`, or for a
    * server_agent mapping its runtime spec's `effective_type`. The
    * "Reasoning-Stufen" field is shown only for a kind that carries levels
-   * (llama_cpp, vllm, llama_swap -- shared/reasoningLevels.ts), which is the
+   * (llama_cpp, vllm, llama_swap, strata -- shared/reasoningLevels.ts), which is the
    * rule the backend refuses `reasoning` by (400
    * mapping.reasoning_unsupported_kind). Absent hides the field.
    */
@@ -441,8 +441,10 @@ export function MappingForm({
   // The reasoning field: seed and value, lazy from `row` like the controls
   // above. Two initializers, so the two objects never alias.
   const showReasoning = kindTakesReasoningLevels(reasoningKind);
-  const [reasoningSeed] = useState<ReasoningFormState>(() => reasoningFormSeed(row));
-  const [reasoning, setReasoning] = useState<ReasoningFormState>(() => reasoningFormSeed(row));
+  const [reasoningSeed] = useState<ReasoningFormState>(() => reasoningFormSeed(row, reasoningKind));
+  const [reasoning, setReasoning] = useState<ReasoningFormState>(() =>
+    reasoningFormSeed(row, reasoningKind),
+  );
 
   // Manual context-size probe: running state + whether this server is busy with
   // a benchmark/probe run (polled while editing so the button disables).
@@ -1103,11 +1105,17 @@ export function MappingForm({
           <option value="yes">{t.mappingCapabilityYes}</option>
           <option value="no">{t.mappingCapabilityNo}</option>
         </SelectField>
-        {/* Reasoning levels: only for a kind that reads chat_template_kwargs
-            (llama.cpp, vLLM, llama-swap); elsewhere the gateway never sends a
-            level, so the field would claim an effect that does not exist. */}
+        {/* Reasoning levels: only for a covered kind (llama.cpp, vLLM,
+            llama-swap, Strata); elsewhere the gateway never sends a level,
+            so the field would claim an effect that does not exist. */}
         {showReasoning && (
-          <MappingReasoningField t={t} row={row} value={reasoning} onChange={setReasoning} />
+          <MappingReasoningField
+            t={t}
+            row={row}
+            kind={reasoningKind}
+            value={reasoning}
+            onChange={setReasoning}
+          />
         )}
         {/* metrics_locked stays a CHECKBOX: it is a policy flag over the
             numeric metrics, not a capability, and ADR-039 is explicit that it

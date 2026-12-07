@@ -3163,6 +3163,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// every covered mapping reads as having no levels and no model
 			// advertises any.
 			reasoningRows, rErr := s.routes.MappingReasoningForMappings(ctx, mappingIDs)
+			reasoningRowsRead := rErr == nil
 			if rErr != nil {
 				slog.Warn("portal: models-listing reasoning read failed; reasoning levels withheld for every model",
 					"mappings", len(mappingIDs), "err", rErr)
@@ -3254,7 +3255,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			roleOn := roleByName(views, capsByMapping, idx)
 			// reasoningOn is reasoningByName: the intersection of the covered
 			// mappings' levels, fail-closed. A name with none is absent.
-			reasoningOn := reasoningByName(views, reasoningRows, idx)
+			reasoningOn := reasoningByName(views, reasoningRows, reasoningRowsRead, idx)
 			// Each model's flavors are the ones dispatch serves it under
 			// (routing.MappingServesAPIFlavor), from perNameFlavors, the fold
 			// flavorSetsFromViews applies for /v1/models too. Every model keeps
@@ -3977,21 +3978,30 @@ func roleByName(views []mappingView, capsByMapping map[string][]routing.Capabili
 // settings sorted by mapping id). Only mappings whose effective kind
 // (routing.EffectiveMappingKind, the kind the probe and the mapping API decide
 // by) reads chat_template_kwargs (routing.KindUsesChatTemplateKwargs) take part; a
-// covered mapping without a row counts as empty, which empties the name
-// (fail-closed), and uncovered mappings are skipped. A name with no covered
-// mapping, or an empty intersection, is absent.
-func reasoningByName(views []mappingView, rows map[string]routing.ReasoningSetting, idx runtimeSpecIndex) map[string]routing.ReasoningSetting {
+// covered mapping without a row has its kind's built-in setting
+// (routing.BuiltinReasoningForKind: Strata's levels) and otherwise counts as
+// empty, which empties the name (fail-closed); uncovered mappings are skipped.
+// rowsRead is false when the batch read failed: then no mapping has a row and
+// none gets a built-in setting either, since a manual "kein Reasoning" row may
+// be on file. A name with no covered mapping, or an empty intersection, is
+// absent.
+func reasoningByName(views []mappingView, rows map[string]routing.ReasoningSetting, rowsRead bool, idx runtimeSpecIndex) map[string]routing.ReasoningSetting {
 	type entry struct {
 		id      string
 		setting routing.ReasoningSetting
 	}
 	byName := make(map[string][]entry)
 	for _, view := range views {
-		if !routing.KindUsesChatTemplateKwargs(routing.EffectiveMappingKind(view.app, idx.specs[view.mapping.ID])) {
+		kind := routing.EffectiveMappingKind(view.app, idx.specs[view.mapping.ID])
+		if !routing.KindUsesChatTemplateKwargs(kind) {
 			continue
 		}
+		setting, ok := rows[view.mapping.ID]
+		if !ok && rowsRead {
+			setting, _ = routing.BuiltinReasoningForKind(kind)
+		}
 		name := view.mapping.GatewayModelName
-		byName[name] = append(byName[name], entry{id: view.mapping.ID, setting: rows[view.mapping.ID]})
+		byName[name] = append(byName[name], entry{id: view.mapping.ID, setting: setting})
 	}
 	out := make(map[string]routing.ReasoningSetting, len(byName))
 	for name, entries := range byName {

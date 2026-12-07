@@ -5,12 +5,18 @@ package gateway
 
 import "op-ai-gateway/internal/routing"
 
-// targetUsesChatTemplateKwargs reports whether the resolved target's backend
-// honors chat_template_kwargs.reasoning_effort: llama.cpp or vLLM, whether
-// registered directly or launched by an agent-managed runtime, and llama-swap,
-// which fronts llama-server (or vLLM), forwards chat_template_kwargs and is
-// probed through its {model} /props path. These targets carry per-model
-// reasoning levels; every other target keeps its own effort behaviour.
+// targetUsesChatTemplateKwargs reports whether the resolved target is a
+// covered reasoning backend: llama.cpp or vLLM, whether registered directly or
+// launched by an agent-managed runtime, and llama-swap, which fronts
+// llama-server (or vLLM), forwards chat_template_kwargs and is probed through
+// its {model} /props path -- all three honor
+// chat_template_kwargs.reasoning_effort -- and Strata, direct or
+// agent-managed, which reads the top-level reasoning_effort on its chat path
+// and the client's own field on native passthrough
+// (routing.KindRewritesEffortInPlace). These targets carry per-model
+// reasoning levels (a Strata mapping without a row the built-in Strata set,
+// routing.BuiltinReasoningForKind); every other target keeps its own effort
+// behaviour.
 //
 // The kind under test is the EFFECTIVE upstream kind, found the same way
 // wantsResponsesLiveTimings finds it: target.Provider for an ordinary
@@ -28,9 +34,10 @@ import "op-ai-gateway/internal/routing"
 // generic providers and the vendor APIs do not read the kwarg. This is NOT
 // routing.LiveTimingsCapableKind: that is a different policy (which upstreams
 // accept llama.cpp's live-progress parameters). The equality relies on
-// routing.RuntimeSpecTypeLlamaCpp and routing.RuntimeSpecTypeVLLM spelling the
-// same strings as routing.ProviderLlamaCPP and routing.ProviderVLLM, which
-// TestChatTemplateKwargsKindsShareOneStringAcrossBothVocabularies pins.
+// routing.RuntimeSpecTypeLlamaCpp, routing.RuntimeSpecTypeVLLM and
+// routing.RuntimeSpecTypeStrata spelling the same strings as
+// routing.ProviderLlamaCPP, routing.ProviderVLLM and routing.ProviderStrata,
+// which TestChatTemplateKwargsKindsShareOneStringAcrossBothVocabularies pins.
 func targetUsesChatTemplateKwargs(target routing.Target) bool {
 	return routing.KindUsesChatTemplateKwargs(targetReasoningKind(target))
 }

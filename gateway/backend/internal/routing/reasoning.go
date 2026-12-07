@@ -232,18 +232,79 @@ func SortReasoningLevels(levels []string) []string {
 
 // KindUsesChatTemplateKwargs reports whether an effective upstream kind --
 // an application type, or a server_agent mapping's effective runtime spec
-// type -- reads chat_template_kwargs.reasoning_effort: llama.cpp, vLLM, and
-// llama-swap, which fronts llama-server (or vLLM) and forwards the kwargs.
-// These are the kinds that carry reasoning levels. The comparison is exact
-// string equality; it relies on RuntimeSpecTypeLlamaCpp and
-// RuntimeSpecTypeVLLM spelling the same strings as ProviderLlamaCPP and
-// ProviderVLLM.
+// type -- is a covered reasoning backend, one whose mappings carry reasoning
+// levels: llama.cpp, vLLM, llama-swap, which fronts llama-server (or vLLM) and
+// forwards the kwargs, and Strata. The first three read
+// chat_template_kwargs.reasoning_effort; Strata reads the top-level
+// reasoning_effort on its chat path and the client's own field on /v1/messages
+// and /v1/responses (KindRewritesEffortInPlace). The comparison is exact
+// string equality; it relies on RuntimeSpecTypeLlamaCpp, RuntimeSpecTypeVLLM
+// and RuntimeSpecTypeStrata spelling the same strings as ProviderLlamaCPP,
+// ProviderVLLM and ProviderStrata.
 func KindUsesChatTemplateKwargs(kind string) bool {
 	switch kind {
-	case ProviderLlamaCPP, ProviderVLLM, ProviderLlamaSwap:
+	case ProviderLlamaCPP, ProviderVLLM, ProviderLlamaSwap, ProviderStrata:
 		return true
 	}
 	return false
+}
+
+// ReasoningSourceBuiltin is the source of a built-in reasoning setting
+// (BuiltinReasoningForKind). It is a READ vocabulary only: the portal reports
+// it on a mapping without a row, and ValidateReasoningSource refuses it, so
+// no store ever holds it.
+const ReasoningSourceBuiltin = "builtin"
+
+// strataReasoningLevels are the levels Strata documents for every model it
+// serves (docs/DETAILS.md "Thinking levels" at the pinned
+// Niko1221/Strata@c6f6427: reasoning_effort none, low, medium or high; none is
+// the gateway's off). Its /props, where it answers at all (the desktop app's
+// LAN share answers 404), reports no reasoning_effort_levels, so they cannot
+// be probed.
+var strataReasoningLevels = []string{"off", "low", "medium", "high"}
+
+// BuiltinReasoningForKind is the reasoning setting a covered mapping of kind
+// has when no row is on file: Strata's documented levels with NO default
+// (Strata applies its own: the model's, or the run config's
+// reasoning_effort), source ReasoningSourceBuiltin. Every other kind has none,
+// so its missing row keeps meaning "unknown" (fail-closed). A row -- manual,
+// or probed -- always replaces it. Without it, Strata joining the covered set
+// would drop every effort a client sends it, since a covered mapping without
+// levels drops the effort. The levels are a fresh slice on every call.
+func BuiltinReasoningForKind(kind string) (ReasoningSetting, bool) {
+	if kind != ProviderStrata {
+		return ReasoningSetting{}, false
+	}
+	return ReasoningSetting{Levels: slices.Clone(strataReasoningLevels), Source: ReasoningSourceBuiltin}, true
+}
+
+// KindRequestAlias is a requested effort as a mapping of kind reads it, before
+// it is mapped onto the levels (ResolveReasoningLevel): for Strata a requested
+// minimal is off, because Strata groups none and minimal as one level (no
+// thinking; its Responses API takes "none/minimal" as one value at the pinned
+// Niko1221/Strata@c6f6427), and before Strata was covered a client's minimal
+// reached it verbatim and meant no thinking. The general mapping rule would
+// make it low. Every other kind and every other value is returned as given.
+// The translate path and native passthrough both apply it, so they agree.
+func KindRequestAlias(kind, requested string) string {
+	if kind != ProviderStrata {
+		return requested
+	}
+	if level, ok := NormalizeReasoningLevel(requested); ok && level == "minimal" {
+		return "off"
+	}
+	return requested
+}
+
+// KindRewritesEffortInPlace reports whether a native passthrough body to an
+// effective upstream kind gets its resolved reasoning level written back into
+// the client's own field instead of chat_template_kwargs: Strata only, whose
+// /v1/messages reads output_config.effort and thinking and whose /v1/responses
+// reads reasoning.effort (its kwargs support there is undocumented). Exact
+// equality, relying on RuntimeSpecTypeStrata spelling the same string as
+// ProviderStrata.
+func KindRewritesEffortInPlace(kind string) bool {
+	return kind == ProviderStrata
 }
 
 // KindTakesTopLevelNoneForOff reports whether an effective upstream kind gets

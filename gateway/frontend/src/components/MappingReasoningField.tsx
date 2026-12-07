@@ -2,11 +2,17 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { Box, Checkbox, FormControlLabel, Typography } from '@mui/material';
-import type { MappingReasoningInput, PortalModelMapping, ReasoningLevel } from '../api';
+import type {
+  MappingReasoning,
+  MappingReasoningInput,
+  PortalModelMapping,
+  ReasoningLevel,
+} from '../api';
 import type { Translation } from './shared/types';
 import { formatDate } from './shared/format';
 import { SelectField } from './shared/SelectField';
 import {
+  builtinReasoningLevels,
   reasoningLevelLabel,
   reasoningLevelOrder,
   sortReasoningLevels,
@@ -24,13 +30,33 @@ export type ReasoningFormState = {
 };
 
 /**
- * The field's seed from the mapping's stored reasoning row: no row is
- * 'auto'; a manual row is 'none' when its levels are empty and 'levels'
- * otherwise; a probed row is 'auto' (the probe's value applies), with its
- * levels pre-filled so switching to "Stufen festlegen" starts from them.
+ * The reasoning the field shows: the mapping's row as the API reports it
+ * (which on a Strata mapping without a stored row is already the built-in
+ * setting, source 'builtin'), else -- on create, before any row exists -- the
+ * kind's built-in setting from the hand-copy, else undefined.
  */
-export function reasoningFormSeed(row: PortalModelMapping | null): ReasoningFormState {
-  const stored = row?.reasoning;
+function effectiveReasoning(
+  row: PortalModelMapping | null,
+  kind: string | undefined,
+): MappingReasoning | undefined {
+  if (row?.reasoning) return row.reasoning;
+  const levels = builtinReasoningLevels(kind);
+  return levels ? { levels, default: '', source: 'builtin' } : undefined;
+}
+
+/**
+ * The field's seed from the mapping's stored reasoning row (or the kind's
+ * built-in setting when there is none, see effectiveReasoning): no row is
+ * 'auto'; a manual row is 'none' when its levels are empty and 'levels'
+ * otherwise; a probed row, or a Strata mapping's built-in setting (source
+ * 'builtin', never stored), is 'auto' (that value applies), with its levels
+ * pre-filled so switching to "Stufen festlegen" starts from them.
+ */
+export function reasoningFormSeed(
+  row: PortalModelMapping | null,
+  kind?: string,
+): ReasoningFormState {
+  const stored = effectiveReasoning(row, kind);
   if (!stored) return { mode: 'auto', levels: [], default: '' };
   const levels = sortReasoningLevels(stored.levels);
   if (stored.source === 'manual') {
@@ -78,24 +104,33 @@ export function reasoningIncomplete(state: ReasoningFormState): boolean {
  * The source hint under the mode select, from the STORED row rather than the
  * current choice: "automatisch erkannt (llama.cpp) · erkannt am <date>" for a
  * probed row (its checked_at moves only when the probed levels change),
- * "manuell" for a manual row, and what to do when nothing is on file.
+ * "manuell" for a manual row, „Strata-Standard“ for a Strata mapping's
+ * built-in setting, and what to do when nothing is on file.
  */
-function sourceHint(row: PortalModelMapping | null, t: Translation): string {
-  const stored = row?.reasoning;
+function sourceHint(stored: MappingReasoning | undefined, t: Translation): string {
   if (!stored) return t.mappingReasoningUnknownHint;
   if (stored.source === 'manual') return t.mappingReasoningSourceManual;
+  if (stored.source === 'builtin') return t.mappingReasoningSourceBuiltin;
   return t.mappingReasoningSourceProbed(formatDate(stored.checked_at, '—'));
 }
 
-/** The probed levels, labelled, with the default marked. */
-function detectedText(row: PortalModelMapping | null, t: Translation): string {
-  const stored = row?.reasoning;
+/** The levels, labelled, with the default marked. */
+function levelLabels(levels: readonly ReasoningLevel[], def: string, t: Translation): string {
+  return sortReasoningLevels(levels)
+    .map((l) => {
+      const label = reasoningLevelLabel(l, t);
+      return l === def ? t.mappingReasoningDefaultMark(label) : label;
+    })
+    .join(', ');
+}
+
+/** The probed or built-in levels under "automatisch". */
+function detectedText(stored: MappingReasoning | undefined, t: Translation): string {
+  if (stored?.source === 'builtin') {
+    return t.mappingReasoningBuiltinLevels(levelLabels(stored.levels, stored.default, t));
+  }
   if (!stored || stored.levels.length === 0) return t.mappingReasoningDetectedNone;
-  const labels = sortReasoningLevels(stored.levels).map((l) => {
-    const label = reasoningLevelLabel(l, t);
-    return l === stored.default ? t.mappingReasoningDefaultMark(label) : label;
-  });
-  return t.mappingReasoningDetected(labels.join(', '));
+  return t.mappingReasoningDetected(levelLabels(stored.levels, stored.default, t));
 }
 
 /**
@@ -109,11 +144,14 @@ function detectedText(row: PortalModelMapping | null, t: Translation): string {
 export function MappingReasoningField({
   t,
   row,
+  kind,
   value,
   onChange,
 }: Readonly<{
   t: Translation;
   row: PortalModelMapping | null;
+  /** The mapping's effective kind, for the built-in setting on create. */
+  kind?: string;
   value: ReasoningFormState;
   onChange: (next: ReasoningFormState) => void;
 }>) {
@@ -138,7 +176,10 @@ export function MappingReasoningField({
     onChange({ ...value, mode });
   }
 
-  const showDetected = value.mode === 'auto' && row?.reasoning?.source === 'llama_cpp_props';
+  const shown = effectiveReasoning(row, kind);
+  const autoSource = shown?.source;
+  const showDetected =
+    value.mode === 'auto' && (autoSource === 'llama_cpp_props' || autoSource === 'builtin');
   return (
     <Box sx={{ display: 'grid', gap: 1 }}>
       <SelectField
@@ -146,7 +187,7 @@ export function MappingReasoningField({
         label={t.mappingReasoning}
         value={value.mode}
         onChange={(e) => changeMode(e.target.value as ReasoningFormState['mode'])}
-        helperText={sourceHint(row, t)}
+        helperText={sourceHint(shown, t)}
       >
         <option value="auto">{t.mappingReasoningModeAuto}</option>
         <option value="levels">{t.mappingReasoningModeLevels}</option>
@@ -154,7 +195,7 @@ export function MappingReasoningField({
       </SelectField>
       {showDetected && (
         <Typography variant="caption" color="text.secondary">
-          {detectedText(row, t)}
+          {detectedText(shown, t)}
         </Typography>
       )}
       {value.mode === 'levels' && (

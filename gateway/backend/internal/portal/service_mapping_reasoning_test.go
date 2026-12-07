@@ -340,3 +340,88 @@ func TestMappingDTOShowsReasoningSource(t *testing.T) {
 		t.Fatalf("mapping without a row reports %+v, want nil", got)
 	}
 }
+
+// TestMappingDTOShowsStrataBuiltinReasoning: a Strata mapping without a row
+// reads the built-in Strata levels with source builtin and no default -- in
+// the listing, the create response and the update responses (untouched, and
+// after mode auto deleted a manual row) -- and the store holds no row for
+// it, since builtin is a read vocabulary only. A manual row wins.
+func TestMappingDTOShowsStrataBuiltinReasoning(t *testing.T) {
+	f := newReasoningTestFixture(t, routing.ProviderStrata)
+	requireBuiltin := func(t *testing.T, what string, got *MappingReasoningDTO) {
+		t.Helper()
+		if got == nil || got.Source != routing.ReasoningSourceBuiltin || got.Default != "" || got.CheckedAt != nil ||
+			!slices.Equal(got.Levels, []string{"off", "low", "medium", "high"}) {
+			t.Fatalf("%s reasoning = %+v, want builtin off/low/medium/high without a default", what, got)
+		}
+	}
+	created := f.createMapping(t, "inkling", nil)
+	requireBuiltin(t, "create response", created.Reasoning)
+	if _, ok := f.storedReasoning(t, created.ID); ok {
+		t.Fatal("the built-in setting was stored")
+	}
+	ctxSize := 8192
+	untouched, err := f.svc.UpdateMapping(context.Background(), ownerToken(), created.ID, UpdateMappingRequest{ContextSize: &ctxSize})
+	if err != nil {
+		t.Fatalf("UpdateMapping: %v", err)
+	}
+	requireBuiltin(t, "update response", untouched.Reasoning)
+
+	manual, err := f.svc.UpdateMapping(context.Background(), ownerToken(), created.ID, UpdateMappingRequest{
+		Reasoning: &MappingReasoningInput{Mode: "levels", Levels: []string{"low", "high"}},
+	})
+	if err != nil {
+		t.Fatalf("UpdateMapping (levels on strata): %v", err)
+	}
+	if manual.Reasoning == nil || manual.Reasoning.Source != routing.CapabilitySourceManual {
+		t.Fatalf("update response reasoning = %+v, want the manual row", manual.Reasoning)
+	}
+	list, err := f.svc.ListMappings(context.Background(), ownerToken(), f.appID)
+	if err != nil {
+		t.Fatalf("ListMappings: %v", err)
+	}
+	if got := list.Data[0].Reasoning; got == nil || got.Source != routing.CapabilitySourceManual {
+		t.Fatalf("listed reasoning = %+v, want the manual row", got)
+	}
+
+	auto, err := f.svc.UpdateMapping(context.Background(), ownerToken(), created.ID, UpdateMappingRequest{
+		Reasoning: &MappingReasoningInput{Mode: "auto"},
+	})
+	if err != nil {
+		t.Fatalf("UpdateMapping (auto): %v", err)
+	}
+	requireBuiltin(t, "update response after auto", auto.Reasoning)
+	list, err = f.svc.ListMappings(context.Background(), ownerToken(), f.appID)
+	if err != nil {
+		t.Fatalf("ListMappings: %v", err)
+	}
+	requireBuiltin(t, "listed", list.Data[0].Reasoning)
+}
+
+// TestMappingDTOShowsAgentStrataBuiltinReasoning: a server_agent mapping whose
+// runtime spec is strata reads the built-in levels in the listing; one with
+// another spec type does not.
+func TestMappingDTOShowsAgentStrataBuiltinReasoning(t *testing.T) {
+	f := newReasoningTestFixture(t, routing.ProviderServerAgent)
+	strata := f.createMapping(t, "inkling", nil)
+	custom := f.createMapping(t, "other", nil)
+	if err := f.routes.UpsertRuntimeSpec(context.Background(), routing.RuntimeSpec{
+		ID: "spec_strata", MappingID: strata.ID, Type: string(routing.RuntimeSpecTypeStrata),
+	}); err != nil {
+		t.Fatalf("UpsertRuntimeSpec: %v", err)
+	}
+	list, err := f.svc.ListMappings(context.Background(), ownerToken(), f.appID)
+	if err != nil {
+		t.Fatalf("ListMappings: %v", err)
+	}
+	byID := map[string]ModelMappingDTO{}
+	for _, dto := range list.Data {
+		byID[dto.ID] = dto
+	}
+	if got := byID[strata.ID].Reasoning; got == nil || got.Source != routing.ReasoningSourceBuiltin {
+		t.Fatalf("agent strata reasoning = %+v, want builtin", got)
+	}
+	if got := byID[custom.ID].Reasoning; got != nil {
+		t.Fatalf("agent custom reasoning = %+v, want nil", got)
+	}
+}

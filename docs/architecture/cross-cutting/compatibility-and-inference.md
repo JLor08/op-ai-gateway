@@ -312,7 +312,9 @@ double-count.
 read as `off`) is always read into the neutral `ReasoningEffort`, with no token
 switch. After resolution it is mapped onto the routed mapping's reasoning levels
 and delivered to a llama.cpp, vLLM or llama-swap target as
-`chat_template_kwargs`, and cleared for every other translate target
+`chat_template_kwargs` (to a Strata target as the top-level `reasoning_effort`
+plus the kwargs, `off` as `enable_thinking=false`), and cleared for every other
+translate target
 ([§9.2](#92-per-model-reasoning-levels)).
 
 Rendering (`compat.AnthropicMessageResponse`) emits content blocks in
@@ -4033,9 +4035,9 @@ included, is not a mapping view and never receives an alias.
 
 ### 9.2 Per-model reasoning levels
 
-Every chat-template-driven local mapping carries its own **reasoning setting**:
-an ordered list of the levels the model accepts, an optional default and a
-source. The
+Every chat-template-driven local mapping, and every Strata mapping, carries its
+own **reasoning setting**: an ordered list of the levels the model accepts, an
+optional default and a source. The
 gateway publishes it in the model listings, reads the reasoning effort from every
 request format, maps it onto the levels of the mapping the request was routed to
 and delivers it in the one form the backend accepts. It replaces the per-token
@@ -4072,6 +4074,21 @@ mapping's levels `L` by `MapReasoningLevel`:
   **higher** one on a tie (`medium` on Qwen 4 becomes `high`; `max` above `L`
   becomes the highest level, `minimal` below it the lowest non-`off` level).
 
+**A per-kind request alias (Strata).** Before the rule runs, the requested
+level goes through `routing.KindRequestAlias`: for a Strata target (direct, or
+an agent-launched runtime of spec type `strata`) a requested `minimal` is
+`off`. Strata groups `none` and `minimal` as one level, no thinking (its
+Responses API takes `none`/`minimal` as one value at the pinned
+`Niko1221/Strata@c6f6427`), and before Strata was covered a Codex `minimal`
+reached it verbatim and meant no thinking; the general rule would make it
+`low`. The translate path (`applyReasoningPolicy`) and native passthrough
+(`rewriteNativeReasoningEffort`) both apply it, so a Strata `minimal` is sent
+as `chat_template_kwargs.enable_thinking=false` on translation, as `thinking:
+{"type":"disabled"}` on a Messages relay and as `reasoning.effort: "none"` on a
+Responses relay. It applies to a manual Strata row too (where `off` without an
+`off` level becomes the lowest level). Every other kind maps `minimal` by the
+rule above.
+
 **The default is optional and means "what runs when no effort is requested".**
 `ResolveReasoningLevel` picks the level a covered mapping is sent: the request
 mapped as above when it names a known level, otherwise (nothing requested, or an
@@ -4088,13 +4105,41 @@ the raw client string. A setting is valid when its levels are canonical, unique
 and in canonical order, `off` is not the only level and a non-empty default is
 one of the levels (`ValidateReasoningSetting`); empty levels mean "no reasoning"
 and carry an empty default. The store also refuses a source other than `manual`
-or `llama_cpp_props` (`ValidateReasoningSource`).
+or `llama_cpp_props` (`ValidateReasoningSource`), so the read-only source
+`builtin` (below) is never stored.
 
 **Where the setting lives and where it comes from.** One row per mapping in
 `model_mapping_reasoning` (migration 125, [Data
 Model](../reference/data-model.md)). The absence of a row is "automatic" (never
 probed, or reset). The source is `manual` or `llama_cpp_props`; a manual row
 always wins over a probe by the same rank rule as the capability verdicts.
+
+- *Built-in (Strata).* A covered mapping without a row has its kind's
+  **built-in setting** where there is one (`routing.BuiltinReasoningForKind`):
+  for Strata (the application type `strata` and the runtime spec type `strata`,
+  one string, [ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-string-for-an-application-and-a-runtime-spec-a-main-last-gpu-placeholder-and-an-opt-in-windows-job-object-process-tree))
+  the levels `off`, `low`, `medium`, `high` with **no default**, source
+  `builtin`. These are the levels Strata documents for every model
+  (`docs/DETAILS.md` "Thinking levels" at the pinned `Niko1221/Strata@c6f6427`:
+  `reasoning_effort` `none`, `low`, `medium` or `high`, `none` being the
+  gateway's `off`); without a requested level Strata applies its own default
+  (the model's, `high` per that document, or the run config's
+  `reasoning_effort`), so the gateway sends none. The levels cannot be probed
+  there: the desktop app's LAN share answers `/props` with 404, and whether
+  `strata serve`'s `/props` reports `reasoning_effort_levels` is unknown. A
+  manual row always replaces the built-in setting, and so does a probed row
+  with levels; an empty probed list is **not** stored for a kind with a built-in
+  setting (a probed "no reasoning" would replace Strata's documented levels and
+  drop every effort a client sends). The built-in setting is used everywhere a
+  missing row is evaluated: on the request path (`reasoningFor`, translate and
+  native), in the listing aggregation (`reasoningByName`) and in the mapping
+  API's read DTO (`reasoning` with `source: "builtin"`, no `checked_at`). It is
+  a read vocabulary only and never stored. Without it, Strata joining the
+  covered set would drop every effort Claude Code and Codex send to it, since a
+  covered mapping without levels drops the effort. A failed row read gets no
+  built-in setting (it cannot rule out a manual "kein Reasoning" row): the
+  effort is dropped and the listing withholds the levels, fail-closed as for
+  every kind.
 
 - *Probe.* The app-health `/props` capability probe
   (`provider/model_info.go`, written by `cmd/gateway/app_health.go`) also reads
@@ -4137,15 +4182,25 @@ always wins over a probe by the same rank rule as the capability verdicts.
   level) and **kein Reasoning** (a manual row with empty levels that no probe
   overwrites). The form refuses „Aus“ alone, as the backend does. Mode
   `auto` is accepted on every kind, which clears a stale row; `levels` and `none`
-  are refused on an uncovered kind (`mapping.reasoning_unsupported_kind`).
+  are refused on an uncovered kind (`mapping.reasoning_unsupported_kind`). On a
+  Strata mapping without a row the field stands on **automatisch** with the hint
+  „Strata-Standard“ and the built-in levels listed beneath it; switching to
+  **Stufen festlegen** starts from them, and a form left on automatisch writes
+  nothing.
 
 **Covered targets.** `targetUsesChatTemplateKwargs`
 (`internal/gateway/chat_template_effort.go`) answers from the **resolved**
 `routing.Target`: the kind is `Target.Provider`, or, when that is the literal
 `server_agent`, `Target.LiveProgressSpecType`, and it is covered when the kind is
-`llama_cpp`, `vllm` or `llama_swap` (`routing.KindUsesChatTemplateKwargs`). `llama_swap`
+`llama_cpp`, `vllm`, `llama_swap` or `strata` (`routing.KindUsesChatTemplateKwargs`;
+the name predates Strata, which reads the top-level `reasoning_effort` rather
+than the kwargs). `llama_swap`
 joined the set because it fronts llama-server (or vLLM), forwards
-`chat_template_kwargs` and is probed through the `{model}` `/props` path. Ollama,
+`chat_template_kwargs` and is probed through the `{model}` `/props` path. Strata
+joined it, direct or as an agent-launched runtime, with its built-in levels
+(above) and its own native rewrite (below). The portal's hand-copy of the set
+(`reasoningLevelKinds` in `frontend/src/components/shared/reasoningLevels.ts`)
+is pinned to it by `TestReasoningPortalHandCopiesMatch`. Ollama,
 a generic OpenAI-compatible application, a native Anthropic application and any
 vendor account are not covered, and the answer is never inferred from an alias
 name, a model family or the presence of `/v1/messages`.
@@ -4168,7 +4223,7 @@ response echo or the usage record):
 | covered, mapping has levels | the requested level is mapped; a request that is no known level counts as no request |
 | covered, levels, no (usable) request, mapping has a default | the default is sent as if it had been requested |
 | covered, levels, no (usable) request, no default | nothing is sent; the backend's own default applies |
-| covered, no levels (explicit "none", never probed, unreadable row, no store) | the requested effort is **dropped**, so a value the backend does not know can never make it fail |
+| covered, no levels (explicit "none", never probed without a built-in setting, unreadable row) | the requested effort is **dropped**, so a value the backend does not know can never make it fail; a Strata mapping without a row is not in this row, it has the built-in levels |
 | not covered | an effort that came from the chat `reasoning_effort` or from Anthropic `output_config` / `thinking` is cleared (those fields were not read before, forwarding them would change vendor cost and behavior); a Responses `reasoning.effort` and an internally set effort (decision emulation) are left as they are |
 
 The mapping is read through `reasoningFor` (`reasoning_resolve.go`), **uncached**:
@@ -4177,8 +4232,10 @@ per covered translate request (with or without an effort, since a default can
 apply to either), and per covered JSON native passthrough relay whose answer can
 change the body (see below). Reading it live makes an operator's manual change apply to the
 very next request, and the request path already makes a couple of dozen routing
-reads. Any not-ok read (no row, no store, a read error logged at warn) is treated
-like empty levels: the effort is dropped, never forwarded unmapped.
+reads. No row (and no store or mapping id to read one by) is the kind's built-in
+setting where there is one (Strata) and not-ok otherwise; a read error (logged
+at warn) is not-ok for every kind. A not-ok answer is treated like empty levels:
+the effort is dropped, never forwarded unmapped.
 
 The provider (`provider/openai_compatible.go`) sends the applied level in the
 form the backend accepts:
@@ -4199,7 +4256,13 @@ form the backend accepts:
   template that does not list it, it removes any kwargs `reasoning_effort`.
   enable_thinking alone does not reach a template that reads its off case from
   the effort variable. vLLM validates `reasoning_effort` against its own enum
-  and llama-swap may front vLLM, so both get the kwargs alone. A top-level
+  and llama-swap may front vLLM, so both get the kwargs alone. Strata gets the
+  kwargs alone too: `enable_thinking: false` is its documented off switch, and
+  the top-level `none` is llama.cpp's. A level goes to Strata like to every
+  covered kind, as the top-level `reasoning_effort` (the field Strata reads)
+  plus `chat_template_kwargs.reasoning_effort`; Strata's pinned `DETAILS.md`
+  documents only `enable_thinking` inside the kwargs, so the kwargs level is an
+  undocumented extra beside the field it does read. A top-level
   `reasoning_effort` of `off` is **never forwarded**, whatever the target,
   because `off` is not a value any backend knows.
 
@@ -4212,7 +4275,8 @@ Technical Debt](../11-risks-and-technical-debt.md)).
 **Native passthrough.** `proxyNative` makes at most three edits to a relayed
 body: the `model` rewrite, llama.cpp's `timings_per_token` (§6) and this one
 (`rewriteNativeReasoningEffort`, `native_effort_injection.go`). It runs for every
-**covered** target and every API flavor, with a JSON content type
+**covered** target and every API flavor (Strata: Messages and Responses only,
+see below), with a JSON content type
 (`wantsChatTemplateEffort`); for any other target the body is never inspected.
 The requested level is read from the client's own fields, each a trimmed string
 with absent, `null` or blank meaning no value: Responses `reasoning.effort`,
@@ -4251,6 +4315,44 @@ default applies. Rules:
   which the client's explicit `true` outranks.
 - A body with no effort field and no `thinking: disabled`, on a relay where no
   default applies, is forwarded as sent.
+
+**Native passthrough to Strata: the level goes back into the client's own
+field.** Strata's `/v1/messages` reads `output_config.effort` and `thinking`,
+and its `/v1/responses` reads `reasoning.effort`; its kwargs support there is
+undocumented. So for a kind where `routing.KindRewritesEffortInPlace` holds
+(Strata, direct or agent-managed) the rewrite runs on **Messages and Responses
+relays only** (any other JSON relay to it is forwarded uninspected, as before)
+and differs only in where the result is written (`nativeEffortWriteFormat`):
+the four effort fields are read, checked and removed exactly as above, the
+level is resolved on the mapping's setting (the built-in levels when no row is
+on file), and nothing is written into `chat_template_kwargs` or as a top-level
+`reasoning_effort`:
+
+- *Messages:* a level is `output_config.effort` (merged into an existing
+  `output_config` object, its other keys kept); a `thinking: {"type":"disabled"}`
+  beside it is removed, as on the kwargs path, while any other `thinking`
+  (an `enabled` one with `budget_tokens` included) stays. `off` removes
+  `output_config.effort` and sets `thinking: {"type":"disabled"}`, replacing
+  any client `thinking`.
+- *Responses:* a level is `reasoning.effort` (merged into an existing
+  `reasoning` object, `summary` kept); `off` is `reasoning.effort: "none"`,
+  which Strata's Responses API accepts (`none`/`minimal`, `low`, `medium`,
+  `high`/`xhigh` at the pinned commit).
+- The non-object refusal applies to the object written into: an `output_config`
+  (Messages level) or `reasoning` that is present, not `null` and not an object
+  is `400 messages.invalid_output_config` when a requested level would be
+  written there, and a default is simply not written; a non-object client
+  `chat_template_kwargs` is no obstacle, since nothing is written into it.
+- A client `chat_template_kwargs.enable_thinking` keeps its meaning: `false`
+  writes nothing (the effort fields are still removed), `true` writes the
+  mapped level in the client's format.
+- With no request and no default nothing is written (the built-in setting has
+  no default), so a body naming no effort reaches Strata byte for byte. A level
+  Strata supports that the client sent in `output_config.effort` (Messages) or
+  `reasoning.effort` (Responses) arrives there unchanged; one sent as a
+  top-level `reasoning_effort` or a kwargs `reasoning_effort` is moved into that
+  field. `xhigh` and `max` become `high`, `none` becomes `off`, and `minimal`
+  becomes `off` too (the Strata alias below).
 
 The 400s are the native relay's own pre-dispatch refusal
 (`messages.invalid_output_config`): a non-string `output_config.effort`, a
@@ -4294,7 +4396,10 @@ the key is absent otherwise, and `default` is omitted when the model has none. A
 no `reasoning` key. Aggregation is **fail-closed**, like Vision and Image: a
 covered mapping with no row (unknown) or with an explicit "none" empties the
 intersection, so an older backend build is fixed by entering its levels by hand;
-mappings of uncovered kinds do not take part. The default is the common default
+mappings of uncovered kinds do not take part. A Strata mapping with no row takes
+part with its built-in levels (no default), so a Strata model publishes
+`{"levels":["off","low","medium","high"]}`; when the batch row read fails, no
+mapping gets a built-in setting and the levels are withheld. The default is the common default
 when all mappings agree on a non-empty one; otherwise the first mapping's (lowest
 id) default mapped onto the intersection by the mapping rule, or none when the
 first mapping has none (`IntersectReasoning`). For a **model
@@ -4328,14 +4433,16 @@ existing clients do not break. The portal toggles are gone, and a token with the
 flag behaves exactly like one without.
 
 **The on/off contract.** Without a reasoning row for a covered target nothing is
-forwarded (the model's own default applies), a row without a default sends
+forwarded (the model's own default applies) -- except on Strata, whose built-in
+levels map the effort -- a row without a default sends
 nothing when nothing is requested, and every uncovered target behaves
 as before the feature, apart from the clearing of the newly read effort sources
 described above. Routing, model permissions, quotas and requested-versus-served
 attribution are untouched, and a passthrough route is never forced into
 translation.
 
-**Limits.** Only the three chat-template-kwargs kinds carry levels; Ollama and
+**Limits.** Only the four covered kinds (llama.cpp, vLLM, llama-swap, Strata)
+carry levels; Ollama and
 sd.cpp are out of scope, and so are a reasoning budget (`budget_tokens`) and a
 graphical effort control in Claude Desktop. The upstream model must itself honor
 the level: the gateway delivers a value, it does not make a model reason
@@ -6123,7 +6230,7 @@ Every inference error response uses the gateway-wide envelope
 | `server_override.forbidden` | 403 | re-authorization failure (§6) |
 | `responses.endpoint_disabled` | 404 | the resolved application/spec's effective `ResponsesMode` is `disabled` (§6) |
 | `messages.endpoint_disabled` | 404 | the resolved application/spec's effective `MessagesMode` is `disabled` (§6) |
-| `messages.invalid_output_config` | 400 | a request whose reasoning effort cannot be read without guessing, for every token: on a native relay to a covered target (llama.cpp, vLLM, llama-swap) a non-string `output_config.effort`, a non-object `chat_template_kwargs` while a level is requested, or two effort fields that disagree; on every translate request a non-string effort or an `output_config` that is neither an object nor `null` (§9.2) |
+| `messages.invalid_output_config` | 400 | a request whose reasoning effort cannot be read without guessing, for every token: on a native relay to a covered target (llama.cpp, vLLM, llama-swap, Strata) a non-string `output_config.effort`, a non-object `chat_template_kwargs` (Strata: `output_config` on Messages, `reasoning` on Responses) while a requested level is about to be written into it, or two effort fields that disagree; on every translate request a non-string effort or an `output_config` that is neither an object nor `null` (§9.2) |
 | `images.model_required` / `images.prompt_required` | 400 | the images body failed `validateImagesRequest` (§3.4), or the edit form failed its twin `validateImageEditRequest` (§3.5) |
 | `images.response_format_unsupported` | 400 | a `response_format` other than `b64_json` or absent — including OpenAI's own documented default, `url`, and any non-string value (§3.4) |
 | `images.stream_unsupported` | 400 | an images request asking for a streamed response (`stream: true`, or a non-boolean `stream`); this endpoint is pinned to the buffered path (§3.4) |

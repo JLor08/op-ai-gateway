@@ -84,7 +84,7 @@ func (s *Server) relayDecisionEmulation(w http.ResponseWriter, r *http.Request, 
 	emuReq.APIFlavor = c.req.APIFlavor
 	// The emulator's low reasoning effort is meant for the OpenAI subscription's
 	// Responses call, and for a target with per-mapping reasoning levels
-	// (llama.cpp, vLLM, llama-swap), where upstreamRequest maps it onto the
+	// (llama.cpp, vLLM, llama-swap, Strata), where upstreamRequest maps it onto the
 	// mapping's levels like a client's effort (or drops it without levels).
 	// Any other server may reject or misread reasoning_effort, so it gets none.
 	if !target.Subscription && !targetUsesChatTemplateKwargs(target) {

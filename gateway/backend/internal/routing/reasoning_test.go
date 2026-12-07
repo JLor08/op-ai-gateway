@@ -163,6 +163,7 @@ func TestKindUsesChatTemplateKwargs(t *testing.T) {
 		ProviderLlamaCPP:              true,
 		ProviderVLLM:                  true,
 		ProviderLlamaSwap:             true,
+		ProviderStrata:                true,
 		ProviderOllama:                false,
 		ProviderLiteLLM:               false,
 		ProviderServerAgent:           false,
@@ -174,6 +175,95 @@ func TestKindUsesChatTemplateKwargs(t *testing.T) {
 		if got := KindUsesChatTemplateKwargs(kind); got != want {
 			t.Errorf("KindUsesChatTemplateKwargs(%q) = %v, want %v", kind, got, want)
 		}
+	}
+}
+
+// TestBuiltinReasoningForKind pins the built-in setting a covered mapping
+// without a reasoning row gets: Strata (application type and runtime spec type,
+// one string) documents off, low, medium and high and decides its own default,
+// so the setting has no default and is never stored (source builtin). Every
+// other kind has none, so its "no row" stays fail-closed.
+func TestBuiltinReasoningForKind(t *testing.T) {
+	for _, kind := range []string{ProviderStrata, string(RuntimeSpecTypeStrata)} {
+		rs, ok := BuiltinReasoningForKind(kind)
+		if !ok {
+			t.Fatalf("BuiltinReasoningForKind(%q) = not ok, want Strata's levels", kind)
+		}
+		if want := []string{"off", "low", "medium", "high"}; !reflect.DeepEqual(rs.Levels, want) {
+			t.Errorf("BuiltinReasoningForKind(%q).Levels = %v, want %v", kind, rs.Levels, want)
+		}
+		if rs.Default != "" {
+			t.Errorf("BuiltinReasoningForKind(%q).Default = %q, want none (Strata decides)", kind, rs.Default)
+		}
+		if rs.Source != ReasoningSourceBuiltin {
+			t.Errorf("BuiltinReasoningForKind(%q).Source = %q, want %q", kind, rs.Source, ReasoningSourceBuiltin)
+		}
+		if err := ValidateReasoningSetting(rs); err != nil {
+			t.Errorf("BuiltinReasoningForKind(%q) is not a valid setting: %v", kind, err)
+		}
+		// A caller that edits its copy must not change the next answer.
+		rs.Levels[0] = "max"
+		if again, _ := BuiltinReasoningForKind(kind); again.Levels[0] != "off" {
+			t.Fatalf("BuiltinReasoningForKind(%q) hands out a shared slice", kind)
+		}
+	}
+	for _, kind := range []string{ProviderLlamaCPP, ProviderVLLM, ProviderLlamaSwap, ProviderOllama, ProviderServerAgent, ProviderVendorAnthropic, string(RuntimeSpecTypeCustom), ""} {
+		if rs, ok := BuiltinReasoningForKind(kind); ok {
+			t.Errorf("BuiltinReasoningForKind(%q) = %+v, want none", kind, rs)
+		}
+	}
+	if err := ValidateReasoningSource(ReasoningSourceBuiltin); err == nil {
+		t.Error("ValidateReasoningSource(builtin) = nil, want an error: a built-in setting is never stored")
+	}
+}
+
+// TestKindRewritesEffortInPlace pins the native-passthrough predicate: Strata
+// reads the effort from the client's own field (output_config / thinking on
+// /v1/messages, reasoning.effort on /v1/responses), so its rewrite stays there;
+// every chat-template kind gets chat_template_kwargs.
+func TestKindRewritesEffortInPlace(t *testing.T) {
+	for kind, want := range map[string]bool{
+		ProviderStrata:                true, // == RuntimeSpecTypeStrata
+		ProviderLlamaCPP:              false,
+		ProviderVLLM:                  false,
+		ProviderLlamaSwap:             false,
+		ProviderOllama:                false,
+		string(RuntimeSpecTypeCustom): false,
+		"":                            false,
+	} {
+		if got := KindRewritesEffortInPlace(kind); got != want {
+			t.Errorf("KindRewritesEffortInPlace(%q) = %v, want %v", kind, got, want)
+		}
+	}
+	if KindTakesTopLevelNoneForOff(ProviderStrata) {
+		t.Error("KindTakesTopLevelNoneForOff(strata) = true, want false: the top-level none is llama.cpp's")
+	}
+}
+
+// TestKindRequestAlias pins the per-kind request alias: Strata groups
+// none/minimal as one level (no thinking; DETAILS.md at the pinned commit), so
+// a requested minimal is off for a Strata kind before it is mapped; every
+// other kind and every other level is left as requested.
+func TestKindRequestAlias(t *testing.T) {
+	for _, tc := range []struct{ kind, requested, want string }{
+		{ProviderStrata, "minimal", "off"},
+		{ProviderStrata, " Minimal ", "off"},
+		{ProviderStrata, "low", "low"},
+		{ProviderStrata, "none", "none"},
+		{ProviderStrata, "", ""},
+		{ProviderStrata, "turbo", "turbo"},
+		{ProviderLlamaCPP, "minimal", "minimal"},
+		{ProviderVLLM, "minimal", "minimal"},
+		{"", "minimal", "minimal"},
+	} {
+		if got := KindRequestAlias(tc.kind, tc.requested); got != tc.want {
+			t.Errorf("KindRequestAlias(%q, %q) = %q, want %q", tc.kind, tc.requested, got, tc.want)
+		}
+	}
+	// Mapped through the built-in Strata levels, minimal is off.
+	rs, _ := BuiltinReasoningForKind(ProviderStrata)
+	if got, ok := ResolveReasoningLevel(KindRequestAlias(ProviderStrata, "minimal"), rs); !ok || got != "off" {
+		t.Errorf("Strata minimal resolves to %q (ok=%v), want off", got, ok)
 	}
 }
 
@@ -190,6 +280,8 @@ func TestEffectiveMappingKind(t *testing.T) {
 		{"server_agent with an explicit spec type", agent, RuntimeSpec{Type: "vllm"}, ProviderVLLM},
 		{"server_agent detects the binary", agent, RuntimeSpec{Binary: "/opt/llama-server"}, ProviderLlamaCPP},
 		{"server_agent without a spec is custom", agent, RuntimeSpec{}, string(RuntimeSpecTypeCustom)},
+		{"plain strata application", Application{Type: ProviderStrata}, RuntimeSpec{}, ProviderStrata},
+		{"server_agent with a strata spec", agent, RuntimeSpec{Type: string(RuntimeSpecTypeStrata)}, ProviderStrata},
 	} {
 		if got := EffectiveMappingKind(tc.app, tc.spec); got != tc.want {
 			t.Errorf("%s: EffectiveMappingKind = %q, want %q", tc.name, got, tc.want)

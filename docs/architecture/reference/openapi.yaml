@@ -171,17 +171,22 @@ paths:
         when the target application supports it — the only path where
         Anthropic streaming works end-to-end. Alias: /anthropic/v1/messages.
         The request's `output_config.effort` is mapped onto the levels of the
-        serving mapping's reasoning configuration for a llama.cpp, vLLM or
-        llama-swap target (a request naming no effort gets the mapping's
-        default, when it has one), whatever the token's (retired)
+        serving mapping's reasoning configuration for a llama.cpp, vLLM,
+        llama-swap or Strata target (a Strata mapping without a row uses the
+        built-in levels off, low, medium, high; a request naming no effort
+        gets the mapping's default, when it has one), whatever the token's
+        (retired)
         claude_effort_compatibility setting says; `thinking: {"type":
         "disabled"}` is read as effort `off`. A non-object `output_config` or
         a non-string `output_config.effort` is a 400
         `messages.invalid_output_config` on the translate path for any
         backend. On native passthrough to a llama.cpp, vLLM or llama-swap
         target a non-object `chat_template_kwargs` that a requested level would
-        be written into, or conflicting effort fields, give the same 400; other
-        targets receive the body unchanged.
+        be written into, or conflicting effort fields, give the same 400; to a
+        Strata target the level is written back into `output_config.effort`
+        (off: `thinking` disabled), and a non-object `output_config` that a
+        requested level would be written into, or conflicting effort fields,
+        give the same 400. Other targets receive the body unchanged.
         The anthropic-ratelimit-unified-* headers (relayed, cached or the
         gateway's own overage window, also on the 429 billing_error block)
         go out only for a token with send_usage_limits; Retry-After,
@@ -6633,9 +6638,11 @@ components:
       description: >
         The reasoning levels a model offers, canonical and in canonical order
         (off, minimal, low, medium, high, xhigh, max). Aggregation is
-        fail-closed: the intersection of the levels of every mapping that
-        reads chat_template_kwargs (llama.cpp, vLLM, llama-swap); an unknown or
-        "none" mapping empties the set, other mappings are ignored, and a
+        fail-closed: the intersection of the levels of every mapping of a
+        covered kind (llama.cpp, vLLM, llama-swap, Strata); a Strata mapping
+        without a row takes part with its built-in levels (off, low, medium,
+        high, no default), otherwise an unknown or "none" mapping empties the
+        set; other mappings are ignored, and a
         group takes the intersection of its offerable members. Present on a
         listing row only when the levels are non-empty. `default` is the level
         the gateway sends when a request names none, and is omitted when the
@@ -6787,8 +6794,9 @@ components:
         with empty levels ("kein Reasoning"); `auto` deletes the row, so the
         probe's value (or unknown) applies again. `levels` and `default` are
         read for mode `levels` only. `auto` is accepted on every mapping, so a
-        stale row can always be cleared; `levels` and `none` only on a mapping
-        whose effective kind is llama_cpp, vllm or llama_swap (a server_agent
+        stale row can always be cleared (on a Strata mapping the built-in
+        levels then apply again); `levels` and `none` only on a mapping
+        whose effective kind is llama_cpp, vllm, llama_swap or strata (a server_agent
         mapping by its runtime spec's effective type), and elsewhere they are a
         400 mapping.reasoning_unsupported_kind. An unknown mode, mode `levels`
         without levels, levels that are not canonical, unique and in canonical
@@ -6819,13 +6827,17 @@ components:
         with levels and `default` "" has no default. `source`
         is manual or llama_cpp_props. A probed row's `checked_at` moves only
         when the probed levels change, so it is when they were detected.
+        A Strata mapping (application type or runtime spec type strata)
+        without a row carries its built-in setting instead: levels off,
+        low, medium, high, `default` "" and `source` builtin, without
+        `checked_at`. builtin is read-only and never stored.
       required: [levels, default, source]
       properties:
         levels:
           type: array
           items: { type: string, enum: ['off', minimal, low, medium, high, xhigh, max] }
         default: { type: string }
-        source: { type: string, enum: [manual, llama_cpp_props] }
+        source: { type: string, enum: [manual, llama_cpp_props, builtin] }
         checked_at: { type: string, format: date-time }
     UpdateServiceTokenRequest:
       type: object
