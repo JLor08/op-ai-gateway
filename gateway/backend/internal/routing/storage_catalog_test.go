@@ -66,7 +66,9 @@ func TestValidStorageRelPathVectors(t *testing.T) {
 		{"a/", false},
 		{"a/../b", false},
 		{"a/b/c/d/e/f/g/h/i", false},
-		{strings.Repeat(strings.Repeat("a", 100)+"/", 5) + strings.Repeat("a", 12), false},
+		{strings.Repeat(strings.Repeat("a", 100)+"/", 5) + strings.Repeat("a", 8), false}, // 513 bytes, length asserted below
+		{"a/CON/b", false},
+		{"a/b.", false},
 	}
 	// END STORAGE RELPATH VECTORS
 	for _, v := range vectors {
