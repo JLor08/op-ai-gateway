@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"sort"
 	"strings"
 )
 
@@ -88,11 +89,15 @@ func (e *ArchiveError) Error() string {
 	return msg
 }
 
-func archiveErr(code, entry, detail string) error {
+func truncEntry(entry string) string {
 	if len(entry) > maxErrEntryLen {
-		entry = entry[:maxErrEntryLen] + "..."
+		return entry[:maxErrEntryLen] + "..."
 	}
-	return &ArchiveError{Code: code, Entry: entry, Detail: detail}
+	return entry
+}
+
+func archiveErr(code, entry, detail string) error {
+	return &ArchiveError{Code: code, Entry: truncEntry(entry), Detail: detail}
 }
 
 // Inspect reads the archive at path completely, validates every entry and
@@ -172,8 +177,8 @@ func cleanName(raw string) (string, error) {
 			return bad("name is not printable ASCII")
 		}
 	}
-	if strings.ContainsAny(raw, `\:`) {
-		return bad("backslash or colon in name")
+	if strings.ContainsAny(raw, "\\:<>\"|?*") {
+		return bad("name contains a character that is not allowed")
 	}
 	if strings.HasPrefix(raw, "/") {
 		return bad("absolute path")
@@ -272,7 +277,7 @@ func (in *inspector) addFileEntry(p string, exec bool, r io.Reader) error {
 	if err != nil {
 		var ae *ArchiveError
 		if errors.As(err, &ae) {
-			ae.Entry = p
+			ae.Entry = truncEntry(p)
 			return ae
 		}
 		return archiveErr(CodeCorrupt, p, "cannot read entry data")
@@ -316,11 +321,13 @@ func (in *inspector) zip(r io.ReaderAt, size int64) error {
 	if len(zr.File) > in.lim.MaxEntries {
 		return archiveErr(CodeTooManyEntries, "", fmt.Sprintf("more than %d entries", in.lim.MaxEntries))
 	}
-	central, err := readCentralDir(r, size, len(zr.File))
-	if err != nil || len(central) != len(zr.File) {
-		return archiveErr(CodeCorrupt, "", "unreadable zip central directory")
+	// Every local header is cross-checked against the central directory that
+	// archive/zip itself uses before any entry is looked at, so no extractor
+	// can be steered to a header this inspection did not see.
+	if err := walkZip(r, size, zr.File); err != nil {
+		return err
 	}
-	for i, zf := range zr.File {
+	for _, zf := range zr.File {
 		if err := in.begin(); err != nil {
 			return err
 		}
@@ -335,14 +342,10 @@ func (in *inspector) zip(r io.ReaderAt, size int64) error {
 		if err != nil {
 			return err
 		}
-		isDir := mode.IsDir() || strings.HasSuffix(zf.Name, "/")
 		if name == "" {
-			continue
+			return archiveErr(CodeUnsafePath, zf.Name, "archive root entry")
 		}
-		if err := checkLocalHeader(r, central[i], zf); err != nil {
-			return err
-		}
-		if isDir {
+		if mode.IsDir() || strings.HasSuffix(zf.Name, "/") {
 			if zf.UncompressedSize64 != 0 || zf.CompressedSize64 != 0 {
 				return archiveErr(CodeCorrupt, name, "directory entry carries data")
 			}
@@ -388,156 +391,253 @@ func openZipRaw(zf *zip.File) (io.ReadCloser, error) {
 	return flate.NewReader(raw), nil
 }
 
-// centralRecord is what the zip central directory says about one entry.
-type centralRecord struct {
-	name        string
-	flags       uint16
-	method      uint16
-	localOffset uint64
-}
-
 const (
-	sigEOCD       = 0x06054b50
-	sigEOCD64     = 0x06064b50
-	sigLoc64      = 0x07064b50
-	sigCentral    = 0x02014b50
-	sigLocal      = 0x04034b50
-	flagDataDescr = 0x8
+	sigEOCD        = 0x06054b50
+	sigEOCD64      = 0x06064b50
+	sigLoc64       = 0x07064b50
+	sigLocal       = 0x04034b50
+	sigDescriptor  = 0x08074b50
+	localHdrLen    = 30
+	flagDataDescr  = 0x8
+	extraZip64     = 0x0001
+	extraUnicodePt = 0x7075
+	eocdLen        = 22
+	loc64Len       = 20
+	end64Len       = 56
 )
 
-// readCentralDir parses the central directory itself (archive/zip does not
-// export the local header offsets) so each local header can be cross-checked.
-func readCentralDir(r io.ReaderAt, size int64, want int) ([]centralRecord, error) {
-	tailLen := min(size, 65535+22+20)
-	tail := make([]byte, tailLen)
-	if _, err := r.ReadAt(tail, size-tailLen); err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-	pos := -1
-	for i := len(tail) - 22; i >= 0; i-- {
-		if binary.LittleEndian.Uint32(tail[i:]) == sigEOCD {
-			pos = i
+// zipCentralStart finds the central directory exactly the way archive/zip
+// does (findDirectoryEnd, findDirectory64End, readDirectory64End) and returns
+// its offset. It requires baseOffset 0, i.e. offset+size == the offset of the
+// end record that was used (the zip64 record if present, else the EOCD).
+func zipCentralStart(r io.ReaderAt, size int64) (int64, error) {
+	bad := errors.New("zip: unusable end of central directory")
+	var buf []byte
+	var endOff int64
+	for i, bLen := range []int64{1024, 65 * 1024} {
+		if bLen > size {
+			bLen = size
+		}
+		buf = make([]byte, int(bLen))
+		if _, err := r.ReadAt(buf, size-bLen); err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		if p := findEOCD(buf); p >= 0 {
+			buf = buf[p:]
+			endOff = size - bLen + int64(p)
 			break
 		}
+		if i == 1 || bLen == size {
+			return 0, bad
+		}
 	}
-	if pos < 0 {
-		return nil, errors.New("no end of central directory")
-	}
-	e := tail[pos:]
-	count := uint64(binary.LittleEndian.Uint16(e[10:]))
-	cdSize := uint64(binary.LittleEndian.Uint32(e[12:]))
-	cdOff := uint64(binary.LittleEndian.Uint32(e[16:]))
-	if count == 0xFFFF || cdSize == 0xFFFFFFFF || cdOff == 0xFFFFFFFF {
-		if pos < 20 || binary.LittleEndian.Uint32(tail[pos-20:]) != sigLoc64 {
-			return nil, errors.New("missing zip64 locator")
-		}
-		off64 := binary.LittleEndian.Uint64(tail[pos-20+8:])
-		var z [56]byte
-		if _, err := r.ReadAt(z[:], int64(off64)); err != nil {
-			return nil, err
-		}
-		if binary.LittleEndian.Uint32(z[:]) != sigEOCD64 {
-			return nil, errors.New("bad zip64 end record")
-		}
-		count = binary.LittleEndian.Uint64(z[32:])
-		cdSize = binary.LittleEndian.Uint64(z[40:])
-		cdOff = binary.LittleEndian.Uint64(z[48:])
-	}
-	if count != uint64(want) || cdOff > uint64(size) || cdSize > uint64(size)-cdOff {
-		return nil, errors.New("inconsistent central directory")
-	}
-	br := bufio.NewReader(io.NewSectionReader(r, int64(cdOff), int64(cdSize)))
-	out := make([]centralRecord, 0, want)
-	for range count {
-		var h [46]byte
-		if _, err := io.ReadFull(br, h[:]); err != nil || binary.LittleEndian.Uint32(h[:]) != sigCentral {
-			return nil, errors.New("bad central record")
-		}
-		nameLen := int(binary.LittleEndian.Uint16(h[28:]))
-		extraLen := int(binary.LittleEndian.Uint16(h[30:]))
-		commentLen := int(binary.LittleEndian.Uint16(h[32:]))
-		buf := make([]byte, nameLen+extraLen+commentLen)
-		if _, err := io.ReadFull(br, buf); err != nil {
-			return nil, err
-		}
-		rec := centralRecord{
-			name:        string(buf[:nameLen]),
-			flags:       binary.LittleEndian.Uint16(h[8:]),
-			method:      binary.LittleEndian.Uint16(h[10:]),
-			localOffset: uint64(binary.LittleEndian.Uint32(h[42:])),
-		}
-		if rec.localOffset == 0xFFFFFFFF {
-			off, ok := zip64LocalOffset(buf[nameLen:nameLen+extraLen],
-				binary.LittleEndian.Uint32(h[24:]) == 0xFFFFFFFF, binary.LittleEndian.Uint32(h[20:]) == 0xFFFFFFFF)
-			if !ok {
-				return nil, errors.New("bad zip64 extra")
+	records := uint64(binary.LittleEndian.Uint16(buf[10:]))
+	cdSize := uint64(binary.LittleEndian.Uint32(buf[12:]))
+	cdOff := uint64(binary.LittleEndian.Uint32(buf[16:]))
+	if records == 0xffff || cdSize == 0xffff || cdOff == 0xffffffff {
+		if loc := endOff - loc64Len; loc >= 0 {
+			var l [loc64Len]byte
+			if _, err := r.ReadAt(l[:], loc); err != nil {
+				return 0, err
 			}
-			rec.localOffset = off
+			if binary.LittleEndian.Uint32(l[0:]) == sigLoc64 &&
+				binary.LittleEndian.Uint32(l[4:]) == 0 &&
+				binary.LittleEndian.Uint32(l[16:]) == 1 {
+				p := int64(binary.LittleEndian.Uint64(l[8:]))
+				var z [end64Len]byte
+				if _, err := r.ReadAt(z[:], p); err != nil {
+					return 0, err
+				}
+				if binary.LittleEndian.Uint32(z[0:]) != sigEOCD64 {
+					return 0, bad
+				}
+				endOff = p
+				cdSize = binary.LittleEndian.Uint64(z[40:])
+				cdOff = binary.LittleEndian.Uint64(z[48:])
+			}
 		}
-		out = append(out, rec)
 	}
-	return out, nil
+	const maxInt64 = uint64(1<<63 - 1)
+	if cdSize > maxInt64 || cdOff > maxInt64 || cdOff+cdSize != uint64(endOff) {
+		return 0, bad
+	}
+	return int64(cdOff), nil
 }
 
-// zip64LocalOffset extracts the local header offset from a zip64 extra field.
-func zip64LocalOffset(extra []byte, usize, csize bool) (uint64, bool) {
+// findEOCD mirrors archive/zip findSignatureInBlock.
+func findEOCD(b []byte) int {
+	for i := len(b) - eocdLen; i >= 0; i-- {
+		if binary.LittleEndian.Uint32(b[i:]) == sigEOCD {
+			n := int(b[i+eocdLen-2]) | int(b[i+eocdLen-1])<<8
+			if n+eocdLen+i > len(b) {
+				return -1
+			}
+			return i
+		}
+	}
+	return -1
+}
+
+// extraField returns the data of the first extra field with the given id.
+func extraField(extra []byte, id uint16) ([]byte, bool) {
 	for len(extra) >= 4 {
-		id, n := binary.LittleEndian.Uint16(extra), int(binary.LittleEndian.Uint16(extra[2:]))
+		fid, n := binary.LittleEndian.Uint16(extra), int(binary.LittleEndian.Uint16(extra[2:]))
 		extra = extra[4:]
 		if n > len(extra) {
-			return 0, false
+			return nil, false
 		}
-		if id == 1 {
-			d := extra[:n]
-			if usize {
-				if len(d) < 8 {
-					return 0, false
-				}
-				d = d[8:]
-			}
-			if csize {
-				if len(d) < 8 {
-					return 0, false
-				}
-				d = d[8:]
-			}
-			if len(d) < 8 {
-				return 0, false
-			}
-			return binary.LittleEndian.Uint64(d), true
+		if fid == id {
+			return extra[:n], true
 		}
 		extra = extra[n:]
 	}
-	return 0, false
+	return nil, false
 }
 
-// checkLocalHeader requires the local file header to agree with the central
-// directory on name, method and flags (data-descriptor bit aside).
-func checkLocalHeader(r io.ReaderAt, c centralRecord, zf *zip.File) error {
-	mismatch := func() error {
-		return archiveErr(CodeCorrupt, zf.Name, "local header does not match the central directory")
+// walkZip walks the local headers forward from offset 0 in data-offset order
+// and requires that they tile the file exactly up to the central directory.
+func walkZip(r io.ReaderAt, size int64, files []*zip.File) error {
+	corrupt := func(f *zip.File, why string) error {
+		name := ""
+		if f != nil {
+			name = f.Name
+		}
+		return archiveErr(CodeCorrupt, name, why)
 	}
-	if c.name != zf.Name {
-		return mismatch()
+	cdStart, err := zipCentralStart(r, size)
+	if err != nil {
+		return corrupt(nil, "unusable zip central directory")
 	}
-	var h [30]byte
-	if c.localOffset > math.MaxInt64 {
-		return mismatch()
+	type item struct {
+		f   *zip.File
+		off int64
 	}
-	if _, err := r.ReadAt(h[:], int64(c.localOffset)); err != nil || binary.LittleEndian.Uint32(h[:]) != sigLocal {
-		return mismatch()
+	items := make([]item, len(files))
+	for i, f := range files {
+		off, err := f.DataOffset()
+		if err != nil {
+			return corrupt(f, "local header is unreadable")
+		}
+		items[i] = item{f, off}
 	}
-	nameLen := int(binary.LittleEndian.Uint16(h[26:]))
-	if nameLen != len(c.name) ||
-		binary.LittleEndian.Uint16(h[8:]) != c.method ||
-		binary.LittleEndian.Uint16(h[6:])&^flagDataDescr != c.flags&^flagDataDescr {
-		return mismatch()
+	sort.SliceStable(items, func(a, b int) bool { return items[a].off < items[b].off })
+
+	var pos int64
+	for i, it := range items {
+		f := it.f
+		var h [localHdrLen]byte
+		if _, err := r.ReadAt(h[:], pos); err != nil || binary.LittleEndian.Uint32(h[:]) != sigLocal {
+			return corrupt(f, "local header is missing or misplaced")
+		}
+		flags, method := binary.LittleEndian.Uint16(h[6:]), binary.LittleEndian.Uint16(h[8:])
+		nameLen, extraLen := int(binary.LittleEndian.Uint16(h[26:])), int(binary.LittleEndian.Uint16(h[28:]))
+		buf := make([]byte, nameLen+extraLen)
+		if _, err := r.ReadAt(buf, pos+localHdrLen); err != nil {
+			return corrupt(f, "local header is truncated")
+		}
+		localExtra := buf[nameLen:]
+		if string(buf[:nameLen]) != f.Name || method != f.Method || flags != f.Flags ||
+			pos+localHdrLen+int64(len(buf)) != it.off {
+			return corrupt(f, "local header does not match the central directory")
+		}
+		for _, ex := range [][]byte{localExtra, f.Extra} {
+			if _, ok := extraField(ex, extraUnicodePt); ok {
+				return archiveErr(CodeUnsafePath, f.Name, "unicode path extra field")
+			}
+		}
+		crc, cs, us := binary.LittleEndian.Uint32(h[14:]), uint64(binary.LittleEndian.Uint32(h[18:])), uint64(binary.LittleEndian.Uint32(h[22:]))
+		if cs == 0xffffffff || us == 0xffffffff {
+			d, ok := extraField(localExtra, extraZip64)
+			if !ok {
+				return corrupt(f, "local header sizes are unreadable")
+			}
+			if us == 0xffffffff {
+				if len(d) < 8 {
+					return corrupt(f, "local header sizes are unreadable")
+				}
+				us, d = binary.LittleEndian.Uint64(d), d[8:]
+			}
+			if cs == 0xffffffff {
+				if len(d) < 8 {
+					return corrupt(f, "local header sizes are unreadable")
+				}
+				cs = binary.LittleEndian.Uint64(d)
+			}
+		}
+		same := crc == f.CRC32 && cs == f.CompressedSize64 && us == f.UncompressedSize64
+		zero := crc == 0 && cs == 0 && us == 0
+		if !same && !(flags&flagDataDescr != 0 && (zero || partialMatch(crc, cs, us, f))) {
+			return corrupt(f, "local header sizes differ from the central directory")
+		}
+		if f.CompressedSize64 > uint64(size) {
+			return corrupt(f, "entry is larger than the archive")
+		}
+		pos = it.off + int64(f.CompressedSize64)
+		if flags&flagDataDescr == 0 {
+			continue
+		}
+		end, ok := matchDescriptor(r, pos, f, func(e int64) bool {
+			if i == len(items)-1 {
+				return e == cdStart
+			}
+			var sg [4]byte
+			_, err := r.ReadAt(sg[:], e)
+			return err == nil && binary.LittleEndian.Uint32(sg[:]) == sigLocal
+		})
+		if !ok {
+			return corrupt(f, "data descriptor is missing or does not match")
+		}
+		pos = end
 	}
-	name := make([]byte, nameLen)
-	if _, err := r.ReadAt(name, int64(c.localOffset)+30); err != nil || string(name) != c.name {
-		return mismatch()
+	if pos != cdStart {
+		return corrupt(nil, "data between the last entry and the central directory")
 	}
 	return nil
+}
+
+// partialMatch accepts a local header whose descriptor-deferred fields are
+// each either zero or equal to the central directory's value.
+func partialMatch(crc uint32, cs, us uint64, f *zip.File) bool {
+	return (crc == 0 || crc == f.CRC32) && (cs == 0 || cs == f.CompressedSize64) && (us == 0 || us == f.UncompressedSize64)
+}
+
+// matchDescriptor finds the data descriptor variant (with or without the
+// optional signature, 32 or 64 bit sizes) that agrees with the central
+// directory and ends where endOK says the next structure begins.
+func matchDescriptor(r io.ReaderAt, pos int64, f *zip.File, endOK func(int64) bool) (int64, bool) {
+	var b [24]byte
+	n, _ := r.ReadAt(b[:], pos)
+	buf := b[:n]
+	for _, v := range []struct {
+		sig, wide bool
+	}{{true, false}, {true, true}, {false, false}, {false, true}} {
+		off := 0
+		if v.sig {
+			if len(buf) < 4 || binary.LittleEndian.Uint32(buf) != sigDescriptor {
+				continue
+			}
+			off = 4
+		}
+		w := 4
+		if v.wide {
+			w = 8
+		}
+		if len(buf) < off+4+2*w {
+			continue
+		}
+		crc := binary.LittleEndian.Uint32(buf[off:])
+		var cs, us uint64
+		if v.wide {
+			cs, us = binary.LittleEndian.Uint64(buf[off+4:]), binary.LittleEndian.Uint64(buf[off+12:])
+		} else {
+			cs, us = uint64(binary.LittleEndian.Uint32(buf[off+4:])), uint64(binary.LittleEndian.Uint32(buf[off+8:]))
+		}
+		end := pos + int64(off+4+2*w)
+		if crc == f.CRC32 && cs == f.CompressedSize64 && us == f.UncompressedSize64 && endOK(end) {
+			return end, true
+		}
+	}
+	return 0, false
 }
 
 // ---- tar.gz ----
@@ -610,12 +710,19 @@ func (in *inspector) tarEntry(tr *tar.Reader, hdr *tar.Header) error {
 	default:
 		return archiveErr(CodeSpecialFile, hdr.Name, fmt.Sprintf("entry type %q is not allowed", string(hdr.Typeflag)))
 	}
+	if hdr.Typeflag == tar.TypeReg && strings.HasSuffix(hdr.Name, "/") {
+		return archiveErr(CodeUnsafePath, hdr.Name, "file name ends with a slash")
+	}
 	name, err := cleanName(hdr.Name)
 	if err != nil {
 		return err
 	}
 	if name == "" {
-		return nil
+		// The archive root is only acceptable as an empty directory entry.
+		if hdr.Typeflag == tar.TypeDir && hdr.Size == 0 {
+			return nil
+		}
+		return archiveErr(CodeUnsafePath, hdr.Name, "archive root entry")
 	}
 	if hdr.Typeflag == tar.TypeDir {
 		if hdr.Size != 0 {

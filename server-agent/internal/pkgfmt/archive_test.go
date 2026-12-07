@@ -10,6 +10,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -599,5 +600,233 @@ func TestInspectHardening(t *testing.T) {
 		raw, _ := os.ReadFile(buildZip(t, []fixtureEntry{reg("a", "x")}))
 		_, err := Inspect(writeTemp(t, "a.zip", patchBoth(raw, -1, 99)), FormatZip, DefaultLimits)
 		wantCode(t, err, "archive.format")
+	})
+}
+
+// ---- hand-built zip fixtures ----
+
+type zipVals struct {
+	crc    uint32
+	cs, us uint64
+}
+
+type rawEntry struct {
+	name, localName string
+	flags           uint16
+	body            []byte // bytes after the local header (stored data)
+	central, local  zipVals
+	desc            []byte // data descriptor bytes following the body
+	localExtra      []byte
+	centralExtra    []byte
+}
+
+func newRaw(name string, data []byte) rawEntry {
+	v := zipVals{crc32.ChecksumIEEE(data), uint64(len(data)), uint64(len(data))}
+	return rawEntry{name: name, localName: name, body: data, central: v, local: v}
+}
+
+func le16(v uint16) []byte { return binary.LittleEndian.AppendUint16(nil, v) }
+func le32(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
+func le64(v uint64) []byte { return binary.LittleEndian.AppendUint64(nil, v) }
+func cat(parts ...[]byte) []byte {
+	return bytes.Join(parts, nil)
+}
+func extra(id uint16, data []byte) []byte { return cat(le16(id), le16(uint16(len(data))), data) }
+
+// rawZip lays out the entries; zip64 uses 0xFFFFFFFF markers with zip64
+// extras, zip64 end records and a locator; sizeTrigger puts 0xFFFF into the
+// EOCD directory size (the second zip64 trigger of archive/zip).
+func rawZip(entries []rawEntry, zip64, sizeTrigger bool) []byte {
+	var out, cd []byte
+	for _, e := range entries {
+		off := uint64(len(out))
+		lcrc, lcs, lus, lex := e.local.crc, uint32(e.local.cs), uint32(e.local.us), e.localExtra
+		ccs, cus, cex, coff := uint32(e.central.cs), uint32(e.central.us), e.centralExtra, uint32(off)
+		if zip64 {
+			lcs, lus = 0xffffffff, 0xffffffff
+			lex = cat(lex, extra(extraZip64, cat(le64(e.local.us), le64(e.local.cs))))
+			ccs, cus, coff = 0xffffffff, 0xffffffff, 0xffffffff
+			cex = cat(cex, extra(extraZip64, cat(le64(e.central.us), le64(e.central.cs), le64(off))))
+		}
+		out = cat(out, le32(sigLocal), le16(45), le16(e.flags), le16(0), le32(0), le32(lcrc), le32(lcs), le32(lus),
+			le16(uint16(len(e.localName))), le16(uint16(len(lex))), []byte(e.localName), lex, e.body, e.desc)
+		cd = cat(cd, le32(0x02014b50), le16(45), le16(45), le16(e.flags), le16(0), le32(0), le32(e.central.crc), le32(ccs), le32(cus),
+			le16(uint16(len(e.name))), le16(uint16(len(cex))), le16(0), le16(0), le16(0), le32(0), le32(coff), []byte(e.name), cex)
+	}
+	cdOff := uint64(len(out))
+	out = cat(out, cd)
+	n := uint16(len(entries))
+	if !zip64 {
+		return cat(out, le32(sigEOCD), le16(0), le16(0), le16(n), le16(n), le32(uint32(len(cd))), le32(uint32(cdOff)), le16(0))
+	}
+	end64 := uint64(len(out))
+	out = cat(out, le32(sigEOCD64), le64(44), le16(45), le16(45), le32(0), le32(0), le64(uint64(n)), le64(uint64(n)), le64(uint64(len(cd))), le64(cdOff),
+		le32(sigLoc64), le32(0), le64(end64), le32(1))
+	if sizeTrigger {
+		return cat(out, le32(sigEOCD), le16(0), le16(0), le16(n), le16(n), le32(0xffff), le32(uint32(cdOff)), le16(0))
+	}
+	return cat(out, le32(sigEOCD), le16(0), le16(0), le16(0xffff), le16(0xffff), le32(uint32(len(cd))), le32(0xffffffff), le16(0))
+}
+
+func TestInspectZipStructure(t *testing.T) {
+	hello := []byte("hello")
+	write := func(t *testing.T, b []byte) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "a.zip")
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	inspect := func(t *testing.T, b []byte) (Listing, error) {
+		t.Helper()
+		return Inspect(write(t, b), FormatZip, DefaultLimits)
+	}
+	mustPass := func(t *testing.T, b []byte) {
+		t.Helper()
+		l, err := inspect(t, b)
+		if err != nil || len(l.Entries) != 1 || l.Entries[0].Path != "a" || l.Entries[0].Size != 5 {
+			t.Fatalf("listing %+v err %v", l.Entries, err)
+		}
+	}
+
+	t.Run("plain raw zip passes", func(t *testing.T) { mustPass(t, rawZip([]rawEntry{newRaw("a", hello)}, false, false)) })
+	t.Run("zip64 archive passes (records trigger)", func(t *testing.T) { mustPass(t, rawZip([]rawEntry{newRaw("a", hello)}, true, false)) })
+	t.Run("zip64 archive passes (directory size trigger)", func(t *testing.T) {
+		mustPass(t, rawZip([]rawEntry{newRaw("a", hello)}, true, true))
+	})
+	t.Run("zip64 local name differs", func(t *testing.T) {
+		e := newRaw("aaa", hello)
+		e.localName = "../"
+		_, err := inspect(t, rawZip([]rawEntry{e}, true, true))
+		wantCode(t, err, "archive.corrupt")
+	})
+
+	t.Run("descriptor without signature passes", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.flags, e.local = flagDataDescr, zipVals{}
+		e.desc = cat(le32(e.central.crc), le32(5), le32(5))
+		mustPass(t, rawZip([]rawEntry{e}, false, false))
+	})
+	t.Run("descriptor with signature passes", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.flags, e.local = flagDataDescr, zipVals{}
+		e.desc = cat(le32(sigDescriptor), le32(e.central.crc), le32(5), le32(5))
+		mustPass(t, rawZip([]rawEntry{e}, false, false))
+	})
+	t.Run("descriptor with wrong crc", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.flags, e.local = flagDataDescr, zipVals{}
+		e.desc = cat(le32(1), le32(5), le32(5))
+		_, err := inspect(t, rawZip([]rawEntry{e}, false, false))
+		wantCode(t, err, "archive.corrupt")
+	})
+	t.Run("go writer zip with descriptors passes", func(t *testing.T) {
+		l, err := Inspect(buildZip(t, []fixtureEntry{{name: "d/", typ: tar.TypeDir, mode: 0o755}, reg("d/x", "xx"), reg("y", "yyy")}), FormatZip, DefaultLimits)
+		if err != nil || len(l.Entries) != 3 {
+			t.Fatalf("listing %+v err %v", l.Entries, err)
+		}
+	})
+
+	t.Run("prepended data", func(t *testing.T) {
+		_, err := inspect(t, cat([]byte("MZ-stub-0123456789"), rawZip([]rawEntry{newRaw("a", hello)}, false, false)))
+		wantCode(t, err, "archive.corrupt")
+	})
+	t.Run("prepended data on a zip64 archive", func(t *testing.T) {
+		_, err := inspect(t, cat([]byte("MZ-stub-0123456789"), rawZip([]rawEntry{newRaw("a", hello)}, true, true)))
+		wantCode(t, err, "archive.corrupt")
+	})
+	t.Run("gap between entries", func(t *testing.T) {
+		e1 := newRaw("a", hello)
+		e1.body = cat(hello, []byte("GAP"))
+		e1.central.cs = 5
+		_, err := inspect(t, rawZip([]rawEntry{e1}, false, false))
+		wantCode(t, err, "archive.corrupt")
+	})
+
+	t.Run("sizes-zero smuggling", func(t *testing.T) {
+		inner := cat(le32(sigLocal), le16(20), le16(0), le16(0), le32(0), le32(crc32.ChecksumIEEE(hello)), le32(5), le32(5),
+			le16(7), le16(0), []byte("../evil"), hello)
+		e := newRaw("a", inner)
+		e.local = zipVals{} // local says nothing, no descriptor flag
+		_, err := inspect(t, rawZip([]rawEntry{e}, false, false))
+		wantCode(t, err, "archive.corrupt")
+	})
+
+	t.Run("root entry with matching headers", func(t *testing.T) {
+		_, err := inspect(t, rawZip([]rawEntry{newRaw("./", nil)}, false, false))
+		wantCode(t, err, "archive.unsafe_path")
+	})
+	t.Run("root entry file named dot", func(t *testing.T) {
+		_, err := inspect(t, rawZip([]rawEntry{newRaw(".", hello)}, false, false))
+		wantCode(t, err, "archive.unsafe_path")
+	})
+	t.Run("root entry whose local header says ../evil", func(t *testing.T) {
+		e := newRaw("./", hello)
+		e.localName = "../evil" // different length, headers disagree
+		_, err := inspect(t, rawZip([]rawEntry{e}, false, false))
+		if err == nil {
+			t.Fatal("accepted")
+		}
+	})
+
+	t.Run("unicode path extra field", func(t *testing.T) {
+		e := newRaw("a", hello)
+		x := extra(extraUnicodePt, cat([]byte{1}, le32(0), []byte("../evil")))
+		e.localExtra, e.centralExtra = x, x
+		_, err := inspect(t, rawZip([]rawEntry{e}, false, false))
+		wantCode(t, err, "archive.unsafe_path")
+	})
+	t.Run("unicode path extra field only in central", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.centralExtra = extra(extraUnicodePt, cat([]byte{1}, le32(0), []byte("../evil")))
+		_, err := inspect(t, rawZip([]rawEntry{e}, false, false))
+		wantCode(t, err, "archive.unsafe_path")
+	})
+}
+
+func TestInspectMiscHardening(t *testing.T) {
+	for _, n := range []string{"a<b", "a>b", `a"b`, "a|b", "a?b", "a*b"} {
+		t.Run("forbidden char "+n, func(t *testing.T) {
+			_, err := Inspect(buildTarGz(t, []fixtureEntry{reg(n, "x")}), FormatTarGz, DefaultLimits)
+			wantCode(t, err, "archive.unsafe_path")
+		})
+	}
+	t.Run("tar root entry with data", func(t *testing.T) {
+		raw := finishTar(append(rawTarHeader("./", '0', 1, 0o644), padBlock([]byte("x"))...))
+		p := filepath.Join(t.TempDir(), "r.tar.gz")
+		if err := os.WriteFile(p, gzipBytes(t, raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Inspect(p, FormatTarGz, DefaultLimits)
+		wantCode(t, err, "archive.unsafe_path")
+		_, err = Inspect(buildTarGz(t, []fixtureEntry{reg(".", "x")}), FormatTarGz, DefaultLimits)
+		wantCode(t, err, "archive.unsafe_path")
+	})
+	t.Run("tar file name ending in slash", func(t *testing.T) {
+		raw := finishTar(append(rawTarHeader("a/", '0', 1, 0o644), padBlock([]byte("x"))...))
+		p := filepath.Join(t.TempDir(), "r.tar.gz")
+		if err := os.WriteFile(p, gzipBytes(t, raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Inspect(p, FormatTarGz, DefaultLimits)
+		wantCode(t, err, "archive.unsafe_path")
+	})
+	t.Run("gzip cut by 20 bytes", func(t *testing.T) {
+		good := tarGzBytes(t, []fixtureEntry{reg("a", strings.Repeat("hello ", 1000))})
+		p := filepath.Join(t.TempDir(), "c.tar.gz")
+		if err := os.WriteFile(p, good[:len(good)-20], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Inspect(p, FormatTarGz, DefaultLimits)
+		wantCode(t, err, "archive.corrupt")
+	})
+	t.Run("error entry name is truncated", func(t *testing.T) {
+		n := "dir/" + strings.Repeat("a", 3000) + ".dll"
+		_, err := Inspect(buildTarGz(t, []fixtureEntry{reg(n, "1"), reg(strings.ToUpper(n), "2")}), FormatTarGz, DefaultLimits)
+		wantCode(t, err, "archive.duplicate")
+		if len(err.Error()) > 400 {
+			t.Fatalf("error is %d bytes", len(err.Error()))
+		}
 	})
 }
