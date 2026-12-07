@@ -344,3 +344,35 @@ func readPerfSSEFrame(t *testing.T, r *bufio.Reader, timeout time.Duration) (str
 	}
 	return "", ""
 }
+
+func TestPerfPointCarriesDisks(t *testing.T) {
+	rd, wr := uint64(7), uint64(9)
+	p := perfPointFromSample(routing.TelemetrySample{
+		ReportedAt: time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC),
+		Disks: []routing.DiskSample{
+			{Volume: "/data", Dirs: []string{"storage_models"}, TotalBytes: 100, FreeBytes: 40, ReadBytes: &rd, WriteBytes: &wr},
+			{Volume: "unresolved:install_models", Dirs: []string{"install_models"}, TotalBytes: 1, FreeBytes: 1},
+		},
+	})
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back struct {
+		Disks []map[string]any `json:"disks"`
+	}
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if len(back.Disks) != 2 || back.Disks[0]["volume"] != "/data" || back.Disks[0]["total_bytes"] != float64(100) ||
+		back.Disks[0]["free_bytes"] != float64(40) || back.Disks[0]["read_bytes"] != float64(7) || back.Disks[0]["write_bytes"] != float64(9) {
+		t.Fatalf("disks = %v", back.Disks)
+	}
+	if _, has := back.Disks[1]["read_bytes"]; has {
+		t.Errorf("absent counter must be omitted: %v", back.Disks[1])
+	}
+	empty, _ := json.Marshal(perfPointFromSample(routing.TelemetrySample{}))
+	if !strings.Contains(string(empty), `"disks":[]`) {
+		t.Errorf("no disks must serialize to [], got %s", empty)
+	}
+}

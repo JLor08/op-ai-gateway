@@ -60,6 +60,17 @@ type perfNetDTO struct {
 	TxBytes int64  `json:"tx_bytes"`
 }
 
+// perfDiskDTO is one volume of a telemetry point. The counters are cumulative
+// and omitted when the agent could not attribute a device.
+type perfDiskDTO struct {
+	Volume     string   `json:"volume"`
+	Dirs       []string `json:"dirs"`
+	TotalBytes uint64   `json:"total_bytes"`
+	FreeBytes  uint64   `json:"free_bytes"`
+	ReadBytes  *uint64  `json:"read_bytes,omitempty"`
+	WriteBytes *uint64  `json:"write_bytes,omitempty"`
+}
+
 // perfPointDTO renders one telemetry sample for the chart: host scalars plus the
 // per-GPU and per-nic slices. `t` is the sample timestamp at millisecond
 // resolution (see perfPointTimeLayout).
@@ -82,7 +93,8 @@ type perfPointDTO struct {
 	CPUPowerW    *float64 `json:"cpu_power_w"`
 	SystemPowerW *float64 `json:"system_power_w"`
 	// Nullable CPU package temperature (°C); nil marshals to JSON null ("not measured").
-	CPUTempC *float64 `json:"cpu_temp_c"`
+	CPUTempC *float64      `json:"cpu_temp_c"`
+	Disks    []perfDiskDTO `json:"disks"`
 }
 
 // perfHistoryDTO is the GET /perf body: the decimated window of points plus its
@@ -129,6 +141,17 @@ func perfPointFromSample(sample routing.TelemetrySample) perfPointDTO {
 	for _, n := range sample.Net {
 		net = append(net, perfNetDTO{Name: n.Name, RxBytes: n.RxBytes, TxBytes: n.TxBytes})
 	}
+	disks := make([]perfDiskDTO, 0, len(sample.Disks))
+	for _, d := range sample.Disks {
+		dirs := d.Dirs
+		if dirs == nil {
+			dirs = []string{}
+		}
+		disks = append(disks, perfDiskDTO{
+			Volume: d.Volume, Dirs: dirs, TotalBytes: d.TotalBytes, FreeBytes: d.FreeBytes,
+			ReadBytes: d.ReadBytes, WriteBytes: d.WriteBytes,
+		})
+	}
 	cores := sample.CPUCores
 	if cores == nil {
 		cores = []float64{} // never serialize null (DB-history rows carry no per-core)
@@ -151,6 +174,7 @@ func perfPointFromSample(sample routing.TelemetrySample) perfPointDTO {
 		CPUPowerW:      sample.CPUPowerW,
 		SystemPowerW:   sample.SystemPowerW,
 		CPUTempC:       sample.CPUTempC,
+		Disks:          disks,
 	}
 }
 

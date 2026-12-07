@@ -8,6 +8,7 @@ import {
   gpuSeries,
   cpuCoreSeries,
   netRateSeries,
+  diskRateSeries,
   pct,
   gpuColorAt,
   THROUGHPUT_POLL_MS,
@@ -51,6 +52,7 @@ function makePoint(iso: string, over: Partial<PerfPoint> = {}): PerfPoint {
     cpu_power_w: null,
     system_power_w: null,
     cpu_temp_c: null,
+    disks: [],
     ...over,
   };
 }
@@ -235,6 +237,29 @@ describe('PerformanceSection helpers', () => {
     expect(netRateSeries(points, 'rx_bytes')).toEqual([0, 1000, 0]);
   });
 
+  it('diskRateSeries derives per-volume B/s, zeroing resets and missing counters', () => {
+    const disk = (read?: number, write?: number) => [
+      {
+        volume: '/data',
+        dirs: ['storage_models'],
+        total_bytes: 100,
+        free_bytes: 50,
+        read_bytes: read,
+        write_bytes: write,
+      },
+    ];
+    const points: PerfPoint[] = [
+      makePoint('2026-07-19T12:00:00Z', { disks: disk(1000, 0) }),
+      makePoint('2026-07-19T12:00:05Z', { disks: disk(6000, 500) }),
+      makePoint('2026-07-19T12:00:10Z', { disks: disk(3000, 1000) }),
+      makePoint('2026-07-19T12:00:15Z', { disks: disk(undefined, undefined) }),
+    ];
+    // first -> 0; (6000-1000)/5 = 1000; reset -> 0; counter missing -> 0.
+    expect(diskRateSeries(points, '/data', 'read_bytes')).toEqual([0, 1000, 0, 0]);
+    expect(diskRateSeries(points, '/data', 'write_bytes')).toEqual([0, 100, 100, 0]);
+    expect(diskRateSeries(points, '/absent', 'read_bytes')).toEqual([0, 0, 0, 0]);
+  });
+
   it('pct guards divide-by-zero', () => {
     expect(pct(5, 0)).toBe(0);
     expect(pct(5, 10)).toBe(50);
@@ -267,6 +292,67 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       });
       render(<PerformanceSection t={t} api={api} server={makeServer()} />);
       expect(await screen.findByRole('img', { name: t.serverPerfCpuCores })).toBeInTheDocument();
+    });
+
+    it('shows no storage panel when no point carries disks', async () => {
+      const { api } = makeApi();
+      render(<PerformanceSection t={t} api={api} server={makeServer()} />);
+      await screen.findByRole('img', { name: t.serverPerfGpuUtil });
+      expect(screen.queryByText(t.serverPerfDisks)).not.toBeInTheDocument();
+    });
+
+    it('draws the storage panel with kind labels, free/total and an I/O chart', async () => {
+      const disks = (read: number) => [
+        {
+          volume: '/data',
+          dirs: ['storage_binaries', 'storage_models', 'install_binaries', 'install_models'],
+          total_bytes: 2 * 1024 ** 3,
+          free_bytes: 1024 ** 3,
+          read_bytes: read,
+          write_bytes: read,
+        },
+      ];
+      const { api } = makeApi({
+        history: makeHistory([
+          makePoint('2026-07-19T12:00:00Z', { disks: disks(0) }),
+          makePoint('2026-07-19T12:00:05Z', { disks: disks(5000) }),
+        ]),
+      });
+      render(<PerformanceSection t={t} api={api} server={makeServer()} />);
+      expect(await screen.findByText(t.serverPerfDisks)).toBeInTheDocument();
+      expect(screen.getByText('/data')).toBeInTheDocument();
+      expect(screen.getByText(t.serverPerfDiskFree('1.0 GiB', '2.0 GiB'))).toBeInTheDocument();
+      const kinds = [
+        t.serverPerfDiskKindStorageBinaries,
+        t.serverPerfDiskKindStorageModels,
+        t.serverPerfDiskKindInstallBinaries,
+        t.serverPerfDiskKindInstallModels,
+      ];
+      expect(screen.getByText(kinds.join(', '))).toBeInTheDocument();
+      expect(screen.getByRole('img', { name: t.serverPerfDiskIo('/data') })).toBeInTheDocument();
+    });
+
+    it('labels an unresolved volume instead of showing the raw marker', async () => {
+      const { api } = makeApi({
+        history: makeHistory([
+          makePoint('2026-07-19T12:00:00Z', {
+            disks: [
+              {
+                volume: 'unresolved:install_models',
+                dirs: ['install_models'],
+                total_bytes: 1024 ** 3,
+                free_bytes: 1024 ** 3,
+              },
+            ],
+          }),
+        ]),
+      });
+      render(<PerformanceSection t={t} api={api} server={makeServer()} />);
+      expect(await screen.findByText(t.serverPerfDiskUnresolved)).toBeInTheDocument();
+      expect(screen.queryByText(/unresolved:/)).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('img', { name: t.serverPerfDiskIo(t.serverPerfDiskUnresolved) }),
+      ).not.toBeInTheDocument();
     });
 
     it('appends a live sample from the SSE callback', async () => {

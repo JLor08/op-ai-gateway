@@ -159,6 +159,7 @@ var migrations = []migration{
 	{version: 124, name: "usage_events_session_index", up: migration124Up},
 	{version: 125, name: "model_mapping_reasoning", up: migration125Up},
 	{version: 126, name: "storage_servers_foundation", up: migration126Up},
+	{version: 127, name: "server_telemetry_samples_disks", up: migration127Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5536,4 +5537,11 @@ func migration126Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration127Up adds the disk telemetry of a sample (per-volume capacity, free
+// space and I/O counters of the agent's storage/install volumes) as a JSON
+// column next to gpus_json/net_json. Existing rows read back as no disks.
+func migration127Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "server_telemetry_samples", "disks_json text not null default '[]'")
 }

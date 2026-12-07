@@ -2840,6 +2840,7 @@ func copyTelemetrySample(sample TelemetrySample) TelemetrySample {
 	sample.CPUCores = append([]float64(nil), sample.CPUCores...)
 	sample.GPUs = append([]GPUSample(nil), sample.GPUs...)
 	sample.Net = append([]NetSample(nil), sample.Net...)
+	sample.Disks = append([]DiskSample(nil), sample.Disks...)
 	return sample
 }
 

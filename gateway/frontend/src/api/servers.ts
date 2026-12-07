@@ -372,6 +372,18 @@ export type PerfGPU = {
   fan_pct: number;
 };
 export type PerfNet = { name: string; rx_bytes: number; tx_bytes: number };
+// One volume holding a configured storage/install directory. `dirs` are wire
+// kinds (storage_binaries, storage_models, install_binaries, install_models);
+// `volume` may be "unresolved:<kind>" when the agent could not resolve it. The
+// counters are cumulative device bytes and absent when unattributed.
+export type PerfDisk = {
+  volume: string;
+  dirs: string[];
+  total_bytes: number;
+  free_bytes: number;
+  read_bytes?: number;
+  write_bytes?: number;
+};
 export type PerfPoint = {
   t: string;
   cpu_util_pct: number;
@@ -392,6 +404,8 @@ export type PerfPoint = {
   system_power_w: number | null;
   // Nullable CPU package temperature in degrees Celsius. null = not measured.
   cpu_temp_c: number | null;
+  // Per-volume disk telemetry of the storage/install directories; [] when none.
+  disks: PerfDisk[];
 };
 export type PerfHistory = { points: PerfPoint[]; from: string; to: string };
 

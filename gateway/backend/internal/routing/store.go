@@ -682,6 +682,24 @@ type TelemetrySample struct {
 	SystemPowerW *float64
 	// CPUTempC is the best-effort, NULLABLE CPU package temperature (°C); nil = not measured.
 	CPUTempC *float64
+	// Disks is the per-volume capacity and I/O counters of the volumes holding
+	// the agent's configured storage/install directories (disk_telemetry).
+	// Persisted (migration 127); empty when the agent reports none.
+	Disks []DiskSample
+}
+
+// DiskSample is one volume of a telemetry sample. Dirs holds only the wire kind
+// names (storage_binaries, storage_models, install_binaries, install_models),
+// never paths. Volume is the mount point / drive, or "unresolved:<kind>" when
+// the agent could not resolve it. ReadBytes/WriteBytes are cumulative device
+// counters (nil = unknown); consumers derive rates.
+type DiskSample struct {
+	Volume     string   `json:"volume"`
+	Dirs       []string `json:"dirs"`
+	TotalBytes uint64   `json:"total_bytes"`
+	FreeBytes  uint64   `json:"free_bytes"`
+	ReadBytes  *uint64  `json:"read_bytes,omitempty"`
+	WriteBytes *uint64  `json:"write_bytes,omitempty"`
 }
 
 // ServerAvailabilitySample is one point in a server's availability history: the

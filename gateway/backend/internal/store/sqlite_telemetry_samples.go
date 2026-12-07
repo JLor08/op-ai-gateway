@@ -26,13 +26,17 @@ func (s *SQLiteStore) InsertTelemetrySample(ctx context.Context, sample routing.
 	if err != nil {
 		return fmt.Errorf("encode net: %w", err)
 	}
+	disks, err := json.Marshal(nonNilDisks(sample.Disks))
+	if err != nil {
+		return fmt.Errorf("encode disks: %w", err)
+	}
 	_, err = s.exec(ctx, `
 		insert into server_telemetry_samples (
 			id, server_id, reported_at, cpu_util_pct, mem_used_bytes, mem_total_bytes,
 			swap_used_bytes, swap_total_bytes, load1, load5, load15,
 			active_requests, queue_depth, gpus_json, net_json, cpu_power_w, system_power_w,
-			cpu_temp_c
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			cpu_temp_c, disks_json
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		newTelemetrySampleID(),
 		sample.ServerID,
 		sample.ReportedAt,
@@ -51,6 +55,7 @@ func (s *SQLiteStore) InsertTelemetrySample(ctx context.Context, sample routing.
 		nullFloatArg(sample.CPUPowerW),
 		nullFloatArg(sample.SystemPowerW),
 		nullFloatArg(sample.CPUTempC),
+		string(disks),
 	)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
@@ -70,7 +75,7 @@ func (s *SQLiteStore) TelemetrySamples(ctx context.Context, serverID string, fro
 		select server_id, reported_at, cpu_util_pct, mem_used_bytes, mem_total_bytes,
 			swap_used_bytes, swap_total_bytes, load1, load5, load15,
 			active_requests, queue_depth, gpus_json, net_json, cpu_power_w, system_power_w,
-			cpu_temp_c
+			cpu_temp_c, disks_json
 		from server_telemetry_samples
 		where server_id = ? and reported_at >= ? and reported_at <= ?
 		order by reported_at asc`, serverID, from, to)
@@ -102,13 +107,13 @@ func (s *SQLiteStore) PruneTelemetrySamples(ctx context.Context, before time.Tim
 
 func scanTelemetrySample(row rowScanner) (routing.TelemetrySample, error) {
 	var sample routing.TelemetrySample
-	var gpusJSON, netJSON string
+	var gpusJSON, netJSON, disksJSON string
 	var cpuPower, sysPower, cpuTemp sql.NullFloat64
 	if err := row.Scan(
 		&sample.ServerID, &sample.ReportedAt, &sample.CPUUtilPct,
 		&sample.MemUsedBytes, &sample.MemTotalBytes, &sample.SwapUsedBytes, &sample.SwapTotalBytes,
 		&sample.Load1, &sample.Load5, &sample.Load15,
-		&sample.ActiveRequests, &sample.QueueDepth, &gpusJSON, &netJSON, &cpuPower, &sysPower, &cpuTemp,
+		&sample.ActiveRequests, &sample.QueueDepth, &gpusJSON, &netJSON, &cpuPower, &sysPower, &cpuTemp, &disksJSON,
 	); err != nil {
 		return routing.TelemetrySample{}, fmt.Errorf("scan telemetry sample: %w", err)
 	}
@@ -117,6 +122,12 @@ func scanTelemetrySample(row rowScanner) (routing.TelemetrySample, error) {
 	}
 	if err := json.Unmarshal([]byte(netJSON), &sample.Net); err != nil {
 		return routing.TelemetrySample{}, fmt.Errorf("decode net: %w", err)
+	}
+	if err := json.Unmarshal([]byte(disksJSON), &sample.Disks); err != nil {
+		return routing.TelemetrySample{}, fmt.Errorf("decode disks: %w", err)
+	}
+	if sample.Disks == nil {
+		sample.Disks = []routing.DiskSample{}
 	}
 	if cpuPower.Valid {
 		v := cpuPower.Float64
@@ -145,6 +156,13 @@ func nonNilNet(n []routing.NetSample) []routing.NetSample {
 		return []routing.NetSample{}
 	}
 	return n
+}
+
+func nonNilDisks(d []routing.DiskSample) []routing.DiskSample {
+	if d == nil {
+		return []routing.DiskSample{}
+	}
+	return d
 }
 
 // nullFloatArg binds a nullable *float64 as a SQL parameter: a nil pointer becomes
