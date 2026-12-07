@@ -24,9 +24,14 @@ export const reasoningLevelOrder: readonly ReasoningLevel[] = [
  * The effective upstream kinds that carry reasoning levels. A HAND-COPY of
  * `routing.KindUsesChatTemplateKwargs`, pinned by the same Go test. The kind is
  * an application `type`, or a server_agent mapping's runtime spec
- * `effective_type` (the two vocabularies spell these three alike).
+ * `effective_type` (the two vocabularies spell these alike).
  */
-const reasoningLevelKinds: ReadonlySet<string> = new Set(['llama_cpp', 'vllm', 'llama_swap']);
+const reasoningLevelKinds: ReadonlySet<string> = new Set([
+  'llama_cpp',
+  'vllm',
+  'llama_swap',
+  'strata',
+]);
 
 /** Whether a mapping of this effective kind takes reasoning levels. */
 export function kindTakesReasoningLevels(kind: string | undefined): boolean {

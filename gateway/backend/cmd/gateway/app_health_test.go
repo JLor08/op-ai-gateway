@@ -7977,3 +7977,33 @@ func TestProbeStoresEmptyProbedLevels(t *testing.T) {
 		t.Fatalf("m1 reasoning = %+v (ok=%v), want an empty probed row", rs, ok)
 	}
 }
+
+// TestProbeStrataReasoning: a Strata mapping (direct, or an agent-launched
+// strata runtime) is a covered kind, so levels a strata serve /props reports
+// replace its built-in levels as a probed row. An empty probed list is NOT
+// stored for it: Strata documents its levels (routing.BuiltinReasoningForKind),
+// and a probed "no reasoning" row would replace them and drop every effort a
+// client sends, so the mapping keeps the built-in setting.
+func TestProbeStrataReasoning(t *testing.T) {
+	for _, tc := range []reasoningProbeCase{
+		{name: "strata single probe", appType: routing.ProviderStrata},
+		{name: "server_agent strata runtime", appType: routing.ProviderServerAgent, template: true, spec: &routing.RuntimeSpec{Type: "strata"}},
+	} {
+		t.Run(tc.name+"/levels", func(t *testing.T) {
+			st := runReasoningProbe(t, tc, probedReasoningCaps("low", "high"), nil, false)
+			rs, ok := st.reasoningOf("m1")
+			if !ok || !reflect.DeepEqual(rs.Levels, []string{"low", "high"}) || rs.Source != routing.CapabilitySourceLlamaCppProps {
+				t.Fatalf("m1 reasoning = %+v (ok=%v), want the probed [low high]", rs, ok)
+			}
+		})
+		t.Run(tc.name+"/empty list", func(t *testing.T) {
+			st := runReasoningProbe(t, tc, probedReasoningCaps(), nil, false)
+			if rs, ok := st.reasoningOf("m1"); ok {
+				t.Fatalf("m1 has reasoning row %+v, want none: the built-in Strata levels stay", rs)
+			}
+			if n := st.reasoningWriteCount(); n != 0 {
+				t.Fatalf("UpsertMappingReasoning called %d times, want 0", n)
+			}
+		})
+	}
+}

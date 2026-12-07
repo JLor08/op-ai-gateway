@@ -169,3 +169,69 @@ func TestModelsReasoningWithoutDefaultOmitsIt(t *testing.T) {
 		t.Fatalf("wire = %s, want the levels without a default key", raw)
 	}
 }
+
+// A Strata mapping without a row offers the built-in Strata levels (off, low,
+// medium, high) with no default, so Strata decides what runs when nothing is
+// requested, and the wire object carries no default key. A manual row wins
+// over the built-in setting, and the built-in levels take part in the
+// intersection like any other mapping's.
+func TestModelsReasoningStrataBuiltinLevels(t *testing.T) {
+	rs := routing.NewMemoryStore()
+	offerReasoningMapping(t, rs, "a", "inkling", routing.ProviderStrata, nil)
+	offerReasoningMapping(t, rs, "b", "manual", routing.ProviderStrata, &routing.ReasoningSetting{Levels: levels("low", "high"), Default: "low"})
+	offerReasoningMapping(t, rs, "c", "mixed", routing.ProviderStrata, nil)
+	offerReasoningMapping(t, rs, "d", "mixed", routing.ProviderLlamaCPP, &routing.ReasoningSetting{Levels: levels("off", "low", "high", "xhigh")})
+	offerReasoningMapping(t, rs, "e", "none", routing.ProviderStrata, &routing.ReasoningSetting{})
+	byID := reasoningModels(t, rs)
+
+	got := byID["inkling"].Reasoning
+	if want := (&ModelReasoningDTO{Levels: levels("off", "low", "medium", "high")}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("inkling reasoning = %#v, want %#v", got, want)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(raw) != `{"levels":["off","low","medium","high"]}` {
+		t.Fatalf("wire = %s, want the built-in levels without a default key", raw)
+	}
+	if got, want := byID["manual"].Reasoning, (&ModelReasoningDTO{Levels: levels("low", "high"), Default: "low"}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("manual reasoning = %#v, want the manual row %#v", got, want)
+	}
+	if got, want := byID["mixed"].Reasoning, (&ModelReasoningDTO{Levels: levels("off", "low", "high")}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("mixed reasoning = %#v, want the intersection %#v", got, want)
+	}
+	if got := byID["none"].Reasoning; got != nil {
+		t.Fatalf("none reasoning = %#v, want nil: an explicit kein Reasoning row wins over the built-in levels", got)
+	}
+}
+
+// An agent-launched Strata runtime (a server_agent mapping whose spec type is
+// strata) gets the same built-in levels.
+func TestModelsReasoningAgentStrataBuiltinLevels(t *testing.T) {
+	rs := routing.NewMemoryStore()
+	offerReasoningMapping(t, rs, "a", "inkling", routing.ProviderServerAgent, nil)
+	if err := rs.UpsertRuntimeSpec(context.Background(), routing.RuntimeSpec{ID: "spec_a", MappingID: "map_a", Type: string(routing.RuntimeSpecTypeStrata), Enabled: true, CreatedAt: offeringTime, UpdatedAt: offeringTime}); err != nil {
+		t.Fatalf("UpsertRuntimeSpec: %v", err)
+	}
+	got := reasoningModels(t, rs)["inkling"].Reasoning
+	if want := (&ModelReasoningDTO{Levels: levels("off", "low", "medium", "high")}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("reasoning = %#v, want %#v", got, want)
+	}
+}
+
+// A failed reasoning read withholds the built-in levels too: the read cannot
+// say whether a manual "kein Reasoning" row is on file, so the listing stays
+// fail-closed.
+func TestModelsReasoningReadFailureWithholdsStrataBuiltin(t *testing.T) {
+	rs := routing.NewMemoryStore()
+	offerReasoningMapping(t, rs, "a", "inkling", routing.ProviderStrata, nil)
+	svc := offerSvc(&failingReasoningStore{MemoryStore: rs, err: errors.New("reasoning store down")}, nil)
+	got, ok := modelsByID(svc.Models(context.Background(), auth.Token{UserID: "usr_1"}))["inkling"]
+	if !ok {
+		t.Fatal("inkling missing from the listing")
+	}
+	if got.Reasoning != nil {
+		t.Fatalf("reasoning = %#v, want nil", got.Reasoning)
+	}
+}

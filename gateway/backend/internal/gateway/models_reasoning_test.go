@@ -19,7 +19,8 @@ import (
 // newReasoningListingServer serves three openai-flavored vLLM models:
 // "with-levels" carries a manual reasoning row with a default, "no-default" one
 // without a default, and "plain" has none and so (a covered mapping without a
-// row) advertises no reasoning.
+// row) advertises no reasoning. "strata" is a Strata application without a
+// row, which advertises the built-in Strata levels with no default.
 func newReasoningListingServer(t *testing.T) *Server {
 	t.Helper()
 	ctx := context.Background()
@@ -34,11 +35,15 @@ func newReasoningListingServer(t *testing.T) *Server {
 		t.Fatalf("CreatePlainToken: %v", err)
 	}
 	routeStore := routing.NewMemoryStore()
-	for _, name := range []string{"with-levels", "no-default", "plain"} {
+	for _, name := range []string{"with-levels", "no-default", "plain", "strata"} {
+		appType := routing.ProviderVLLM
+		if name == "strata" {
+			appType = routing.ProviderStrata
+		}
 		if err := routeStore.CreateAIServer(ctx, routing.AIServer{ID: "srv_" + name, Name: name, Domain: name + ".example.test", Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy, CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatalf("CreateAIServer: %v", err)
 		}
-		if err := routeStore.CreateApplication(ctx, routing.Application{ID: "app_" + name, ServerID: "srv_" + name, Type: routing.ProviderVLLM, Port: 8000, Scheme: "http", APIFlavors: []string{routing.APIFlavorOpenAI}, Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		if err := routeStore.CreateApplication(ctx, routing.Application{ID: "app_" + name, ServerID: "srv_" + name, Type: appType, Port: 8000, Scheme: "http", APIFlavors: []string{routing.APIFlavorOpenAI}, Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatalf("CreateApplication: %v", err)
 		}
 		if err := routeStore.CreateMapping(ctx, routing.ModelMapping{ID: "map_" + name, ApplicationID: "app_" + name, GatewayModelName: name, AppModelName: name, Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
@@ -77,6 +82,9 @@ func TestOpenAIModelsCarriesReasoning(t *testing.T) {
 			}
 			if raw, present := byID["plain"]["reasoning"]; present {
 				t.Fatalf("model without levels carries reasoning %s", raw)
+			}
+			if got, want := string(byID["strata"]["reasoning"]), `{"levels":["off","low","medium","high"]}`; got != want {
+				t.Fatalf("strata reasoning = %s, want the built-in %s", got, want)
 			}
 		})
 	}
