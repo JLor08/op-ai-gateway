@@ -446,7 +446,9 @@ func (s *Server) handlePortalServerGPUBudgets(w http.ResponseWriter, r *http.Req
 // handleServerAdminGroupCandidates backs GET /api/portal/server-admin-group-candidates:
 // the admin-tier groups the caller may create/link a server into (system
 // scope -> every admin-tier group; anyone else -> the groups they may manage
-// servers through). Drives the create-server / linkage-editor picker.
+// servers through). Drives the create-server / linkage-editor picker. The
+// optional query roles=ai,storage names the roles the server will carry (absent:
+// ai); an unknown role is 400 server.role_unknown.
 func (s *Server) handleServerAdminGroupCandidates(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -455,7 +457,11 @@ func (s *Server) handleServerAdminGroupCandidates(w http.ResponseWriter, r *http
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	data, err := s.Portal.ServerAdminGroupCandidates(r.Context(), token)
+	var roles []string
+	if raw := r.URL.Query().Get("roles"); raw != "" {
+		roles = strings.Split(raw, ",")
+	}
+	data, err := s.Portal.ServerAdminGroupCandidates(r.Context(), token, roles)
 	if err != nil {
 		writePortalServerError(w, err, "server.admin_group_candidates_failed")
 		return

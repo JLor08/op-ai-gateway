@@ -4933,11 +4933,20 @@ func (s *Service) SetServerAdminGroups(ctx context.Context, principal auth.Token
 // ServerAdminGroupCandidates lists the admin-tier groups the caller may
 // create/link a server into (drives the create-server / linkage-editor
 // picker's auto-select-one / mandatory-choose-many / no-groups-hint logic).
-// This is the AI-role list: a system-scope principal gets EVERY admin-tier
-// group (may link into any of them, per validateAdminGroupIDs); anyone else
-// gets exactly the groups manageGroupsForRoles([ai]) returns (owner or
-// can_manage_servers co-manager).
-func (s *Service) ServerAdminGroupCandidates(ctx context.Context, principal auth.Token) ([]AdminGroupCandidateDTO, error) {
+// roles are the roles the server will carry (nil or empty: [ai], the
+// pre-storage behaviour; an unknown role is routing.ErrServerRoleUnknown). A
+// system-scope principal gets EVERY admin-tier group (may link into any of
+// them, per validateAdminGroupIDs); anyone else gets exactly the groups
+// manageGroupsForRoles(roles) returns, i.e. those where they hold the right of
+// every role (owner or the matching co-manager flag).
+func (s *Service) ServerAdminGroupCandidates(ctx context.Context, principal auth.Token, roles []string) ([]AdminGroupCandidateDTO, error) {
+	if len(roles) == 0 {
+		roles = []string{routing.ServerRoleAI}
+	}
+	roles, err := routing.NormalizeServerRoles(roles)
+	if err != nil {
+		return nil, err
+	}
 	var groups []store.UserGroup
 	if isSystem(principal) {
 		all, err := s.groups.ListUserGroupsByTier(ctx, store.GroupTierAdmin)
@@ -4946,7 +4955,7 @@ func (s *Service) ServerAdminGroupCandidates(ctx context.Context, principal auth
 		}
 		groups = all
 	} else {
-		manageGroups, err := s.manageGroupsForRoles(ctx, principal, []string{routing.ServerRoleAI})
+		manageGroups, err := s.manageGroupsForRoles(ctx, principal, roles)
 		if err != nil {
 			return nil, err
 		}

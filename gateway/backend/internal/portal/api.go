@@ -39,6 +39,9 @@ type API interface {
 	KeptUpClusterHeads(context.Context) ([]string, error)
 	ReconcileRPCPolicies(context.Context) []RPCPolicyWrite
 	AllowedServerIDs(context.Context, auth.Token, []string) (map[string]bool, error)
+	StorageVisibleServerIDs(context.Context, auth.Token) (map[string]bool, error)
+	ResourceGroupStorageProvisionsView(context.Context, auth.Token, string) ([]ResourceGroupProvisionDTO, error)
+	SetResourceGroupStorageProvisions(context.Context, auth.Token, string, []routing.ResourceGroupProvision) error
 	AnthropicPromptCachingEnabled(context.Context) bool
 	ApplicationClusterCandidates(context.Context, auth.Token, string, string, string) (ClusterCandidateList, error)
 	AuthorizeBenchmarkScope(context.Context, auth.Token, string, string) (routing.AIServer, []BenchmarkTargetView, error)
@@ -226,7 +229,7 @@ type API interface {
 	RuntimeWarnings(context.Context, auth.Token, string) ([]string, error)
 	SMTPRuntimeConfig(context.Context) (SMTPRuntimeConfig, error)
 	SaveChat(context.Context, auth.Token, string, UpdateChatRequest) (ChatDTO, error)
-	ServerAdminGroupCandidates(context.Context, auth.Token) ([]AdminGroupCandidateDTO, error)
+	ServerAdminGroupCandidates(context.Context, auth.Token, []string) ([]AdminGroupCandidateDTO, error)
 	ServerAvailability(context.Context, auth.Token, string, time.Duration) ([]routing.ServerAvailabilitySample, error)
 	ServerHardware(context.Context, auth.Token, string) (routing.ServerHardware, bool, error)
 	ServerModels(context.Context, auth.Token, string) ([]ServerModelDTO, error)

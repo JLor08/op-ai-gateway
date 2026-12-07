@@ -2182,6 +2182,18 @@ func (_d *APIWithTracing) ResourceGroupServerCandidates(ctx context.Context, t1 
 	return _d.API.ResourceGroupServerCandidates(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) ResourceGroupStorageProvisionsView(ctx context.Context, t1 auth.Token, s1 string) (ra1 []ResourceGroupProvisionDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResourceGroupStorageProvisionsView")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ResourceGroupStorageProvisionsView(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) ResourceGroupVendorAccountCandidates(ctx context.Context, t1 auth.Token, s1 string) (ra1 []ResourceGroupVendorAccountRefDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResourceGroupVendorAccountCandidates")
 	defer span.End()
@@ -2302,7 +2314,7 @@ func (_d *APIWithTracing) SaveChat(ctx context.Context, t1 auth.Token, s1 string
 	return _d.API.SaveChat(ctx, t1, s1, u1)
 }
 
-func (_d *APIWithTracing) ServerAdminGroupCandidates(ctx context.Context, t1 auth.Token) (aa1 []AdminGroupCandidateDTO, err error) {
+func (_d *APIWithTracing) ServerAdminGroupCandidates(ctx context.Context, t1 auth.Token, sa1 []string) (aa1 []AdminGroupCandidateDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ServerAdminGroupCandidates")
 	defer span.End()
 	defer func() {
@@ -2311,7 +2323,7 @@ func (_d *APIWithTracing) ServerAdminGroupCandidates(ctx context.Context, t1 aut
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.API.ServerAdminGroupCandidates(ctx, t1)
+	return _d.API.ServerAdminGroupCandidates(ctx, t1, sa1)
 }
 
 func (_d *APIWithTracing) ServerAvailability(ctx context.Context, t1 auth.Token, s1 string, d1 time.Duration) (sa1 []routing.ServerAvailabilitySample, err error) {
@@ -2570,6 +2582,18 @@ func (_d *APIWithTracing) SetResourceGroupServers(ctx context.Context, t1 auth.T
 	return _d.API.SetResourceGroupServers(ctx, t1, s1, sa1)
 }
 
+func (_d *APIWithTracing) SetResourceGroupStorageProvisions(ctx context.Context, t1 auth.Token, s1 string, ra1 []routing.ResourceGroupProvision) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetResourceGroupStorageProvisions")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetResourceGroupStorageProvisions(ctx, t1, s1, ra1)
+}
+
 func (_d *APIWithTracing) SetResourceGroupVendorAccounts(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (r1 ResourceGroupDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetResourceGroupVendorAccounts")
 	defer span.End()
@@ -2784,6 +2808,18 @@ func (_d *APIWithTracing) SetVendorAccountShareUsage(ctx context.Context, t1 aut
 		}
 	}()
 	return _d.API.SetVendorAccountShareUsage(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) StorageVisibleServerIDs(ctx context.Context, t1 auth.Token) (m1 map[string]bool, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.StorageVisibleServerIDs")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.StorageVisibleServerIDs(ctx, t1)
 }
 
 func (_d *APIWithTracing) SyncApplicationModels(ctx context.Context, t1 auth.Token, s1 string) (s2 SyncResultDTO, err error) {

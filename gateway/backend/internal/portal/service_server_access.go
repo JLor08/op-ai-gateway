@@ -159,46 +159,51 @@ func (s *Service) authorizeServerInfra(ctx context.Context, principal auth.Token
 	}
 }
 
+// storageManagedServers returns the servers the caller manages on the storage
+// side (system: every server), role filtering is left to the caller.
+func (s *Service) storageManagedServers(ctx context.Context, principal auth.Token) ([]routing.AIServer, error) {
+	if isSystem(principal) {
+		return s.routes.AIServers(ctx)
+	}
+	manageGroups, err := s.storageManageGroupIDs(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	groupIDs := make([]string, 0, len(manageGroups))
+	for gid := range manageGroups {
+		groupIDs = append(groupIDs, gid)
+	}
+	var byGroup []routing.AIServer
+	if len(groupIDs) > 0 {
+		byGroup, err = s.routes.ServersByAdminGroups(ctx, groupIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	byOwner, err := s.routes.ServersByOwner(ctx, principal.UserID)
+	if err != nil {
+		return nil, err
+	}
+	var servers []routing.AIServer
+	seen := make(map[string]bool, len(byGroup)+len(byOwner))
+	for _, list := range [][]routing.AIServer{byGroup, byOwner} {
+		for _, srv := range list {
+			if seen[srv.ID] {
+				continue
+			}
+			seen[srv.ID] = true
+			servers = append(servers, srv)
+		}
+	}
+	return servers, nil
+}
+
 // ListStorageServers returns the storage-role servers the caller manages on the
 // storage side (system: every server carrying the role).
 func (s *Service) ListStorageServers(ctx context.Context, principal auth.Token) (ServerListResponse, error) {
-	var servers []routing.AIServer
-	if isSystem(principal) {
-		all, err := s.routes.AIServers(ctx)
-		if err != nil {
-			return ServerListResponse{}, err
-		}
-		servers = all
-	} else {
-		manageGroups, err := s.storageManageGroupIDs(ctx, principal)
-		if err != nil {
-			return ServerListResponse{}, err
-		}
-		groupIDs := make([]string, 0, len(manageGroups))
-		for gid := range manageGroups {
-			groupIDs = append(groupIDs, gid)
-		}
-		var byGroup []routing.AIServer
-		if len(groupIDs) > 0 {
-			byGroup, err = s.routes.ServersByAdminGroups(ctx, groupIDs)
-			if err != nil {
-				return ServerListResponse{}, err
-			}
-		}
-		byOwner, err := s.routes.ServersByOwner(ctx, principal.UserID)
-		if err != nil {
-			return ServerListResponse{}, err
-		}
-		seen := make(map[string]bool, len(byGroup)+len(byOwner))
-		for _, list := range [][]routing.AIServer{byGroup, byOwner} {
-			for _, srv := range list {
-				if seen[srv.ID] {
-					continue
-				}
-				seen[srv.ID] = true
-				servers = append(servers, srv)
-			}
-		}
+	servers, err := s.storageManagedServers(ctx, principal)
+	if err != nil {
+		return ServerListResponse{}, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
 	out := make([]ServerDTO, 0, len(servers))
