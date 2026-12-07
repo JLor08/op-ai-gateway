@@ -150,6 +150,7 @@ type API interface {
 	ListServers(context.Context, auth.Token) (ServerListResponse, error)
 	ListServiceTokens(context.Context, auth.Token, string) ([]ServiceTokenDTO, error)
 	ListServices(context.Context, auth.Token) ([]ServiceDTO, error)
+	ListStorageServers(context.Context, auth.Token) (ServerListResponse, error)
 	ListTokens(context.Context, auth.Token) (TokenListResponse, error)
 	ListVendorAccounts(context.Context, auth.Token) (VendorAccountListResponse, error)
 	ManageableUserIDs(context.Context, auth.Token) (map[string]bool, error)
@@ -254,6 +255,7 @@ type API interface {
 	SetServerGPUBudgets(context.Context, auth.Token, string, SetGPUBudgetsRequest) ([]GPUBudgetDTO, error)
 	SetServerHTTPSSwitchOverride(context.Context, auth.Token, string, string) (ServerDTO, error)
 	SetServerNetbird(context.Context, auth.Token, string, bool, string, []string, bool, string, bool, bool) (ServerDTO, error)
+	SetServerRoles(context.Context, auth.Token, string, []string) (ServerDTO, error)
 	SetServiceAdminGroups(context.Context, auth.Token, string, []string) (ServiceDTO, error)
 	SetUserLimits(context.Context, auth.Token, string, LimitConfigDTO) (UserLimitsDTO, error)
 	SetUserPreference(context.Context, string, string, json.RawMessage) error

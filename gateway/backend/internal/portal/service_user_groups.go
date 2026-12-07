@@ -424,6 +424,12 @@ type UserGroupDTO struct {
 	// Independent of CanManage/CanManageUsers/CanManageServers/
 	// CanManageServices/CanManageResources, same pattern.
 	CanManageVendorAccounts bool `json:"can_manage_vendor_accounts"`
+	// CanManageStorageServers is principal-relative: may the caller manage
+	// the STORAGE-role servers linked to this group's admin tier -- owner, OR
+	// a co-manager whose CanManageStorageServers flag is set, OR a
+	// system_admin. Independent of CanManageServers (which only covers AI
+	// servers), same pattern.
+	CanManageStorageServers bool `json:"can_manage_storage_servers"`
 	MemberCount             int  `json:"member_count"`
 	ManagerCount            int  `json:"manager_count"`
 	// CoupledProjects lists the projects coupled to this group (spec 2026-08-09):
@@ -473,6 +479,7 @@ type UserGroupMemberDTO struct {
 	CanManageServices       bool `json:"can_manage_services"`
 	CanManageResources      bool `json:"can_manage_resources"`
 	CanManageVendorAccounts bool `json:"can_manage_vendor_accounts"`
+	CanManageStorageServers bool `json:"can_manage_storage_servers"`
 }
 
 // isAdminRole reports whether role can own/manage/be-promoted-into an admin
@@ -880,6 +887,7 @@ func (s *Service) groupDTO(ctx context.Context, principal auth.Token, g store.Us
 		dto.CanManageServices = isSystem(principal)
 		dto.CanManageResources = isSystem(principal)
 		dto.CanManageVendorAccounts = isSystem(principal)
+		dto.CanManageStorageServers = isSystem(principal)
 	case g.OwnerUserID != "" && g.OwnerUserID == principal.UserID:
 		dto.MyRole = "owner"
 		dto.CanManage = true
@@ -888,6 +896,7 @@ func (s *Service) groupDTO(ctx context.Context, principal auth.Token, g store.Us
 		dto.CanManageServices = true
 		dto.CanManageResources = true
 		dto.CanManageVendorAccounts = true
+		dto.CanManageStorageServers = true
 	case isManager:
 		// A co-manager's facets are independent -- CanManage (structure),
 		// CanManageUsers, CanManageServers, CanManageServices,
@@ -901,6 +910,7 @@ func (s *Service) groupDTO(ctx context.Context, principal auth.Token, g store.Us
 		dto.CanManageServices = myPerm.CanManageServices
 		dto.CanManageResources = myPerm.CanManageResources
 		dto.CanManageVendorAccounts = myPerm.CanManageVendorAccounts
+		dto.CanManageStorageServers = myPerm.CanManageStorageServers
 	case isSystem(principal):
 		if isMember {
 			dto.MyRole = "member"
@@ -911,6 +921,7 @@ func (s *Service) groupDTO(ctx context.Context, principal auth.Token, g store.Us
 		dto.CanManageServices = true
 		dto.CanManageResources = true
 		dto.CanManageVendorAccounts = true
+		dto.CanManageStorageServers = true
 	case isMember:
 		dto.MyRole = "member"
 	}
@@ -1531,6 +1542,7 @@ func (s *Service) GroupMembers(ctx context.Context, principal auth.Token, groupI
 			CanManageServices:       p.CanManageServices,
 			CanManageResources:      p.CanManageResources,
 			CanManageVendorAccounts: p.CanManageVendorAccounts,
+			CanManageStorageServers: p.CanManageStorageServers,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1569,8 +1581,10 @@ func (s *Service) authorizeOwnerAction(ctx context.Context, principal auth.Token
 // ManagerPermissions is the set of per-permission flags a co-manager of a
 // group holds (per-Admin-Group co-manager permissions, spec 2026-08-10 +
 // Phase B 2026-08-10 + Phase C 2026-08-10 + Resource Groups Phase 1
-// 2026-08-11 + shared vendor accounts, issue #183). All six true reproduces
-// the pre-feature "a co-manager can do everything" behavior byte-for-byte.
+// 2026-08-11 + shared vendor accounts, issue #183 + storage servers). The
+// first six all true reproduce the pre-feature "a co-manager can do
+// everything" behavior byte-for-byte; CanManageStorageServers is a newer write
+// right that defaults off and is granted explicitly.
 // PromoteManager and SetManagerPermissions take it as one value so each flag
 // is set BY NAME -- there is no positional order to transpose.
 type ManagerPermissions struct {
@@ -1580,6 +1594,7 @@ type ManagerPermissions struct {
 	CanManageServices       bool
 	CanManageResources      bool
 	CanManageVendorAccounts bool
+	CanManageStorageServers bool
 }
 
 // PromoteManager promotes userID to co-manager of groupID (owner/system_admin
@@ -1619,7 +1634,7 @@ func (s *Service) PromoteManager(ctx context.Context, principal auth.Token, grou
 	return s.groups.SetUserGroupManagerPermissions(ctx, groupID, store.UserGroupManagerPerm{
 		UserID: userID, CanManageUsers: perms.CanManageUsers, CanManageGroup: perms.CanManageGroup,
 		CanManageServers: perms.CanManageServers, CanManageServices: perms.CanManageServices, CanManageResources: perms.CanManageResources,
-		CanManageVendorAccounts: perms.CanManageVendorAccounts,
+		CanManageVendorAccounts: perms.CanManageVendorAccounts, CanManageStorageServers: perms.CanManageStorageServers,
 	})
 }
 
@@ -1640,7 +1655,7 @@ func (s *Service) SetManagerPermissions(ctx context.Context, principal auth.Toke
 	if err := s.groups.SetUserGroupManagerPermissions(ctx, groupID, store.UserGroupManagerPerm{
 		UserID: userID, CanManageUsers: perms.CanManageUsers, CanManageGroup: perms.CanManageGroup,
 		CanManageServers: perms.CanManageServers, CanManageServices: perms.CanManageServices, CanManageResources: perms.CanManageResources,
-		CanManageVendorAccounts: perms.CanManageVendorAccounts,
+		CanManageVendorAccounts: perms.CanManageVendorAccounts, CanManageStorageServers: perms.CanManageStorageServers,
 	}); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return ErrGroupCandidateInvalid

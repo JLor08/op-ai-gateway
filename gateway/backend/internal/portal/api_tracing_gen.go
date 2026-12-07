@@ -1379,6 +1379,18 @@ func (_d *APIWithTracing) ListServices(ctx context.Context, t1 auth.Token) (sa1 
 	return _d.API.ListServices(ctx, t1)
 }
 
+func (_d *APIWithTracing) ListStorageServers(ctx context.Context, t1 auth.Token) (s1 ServerListResponse, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListStorageServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListStorageServers(ctx, t1)
+}
+
 func (_d *APIWithTracing) ListTokens(ctx context.Context, t1 auth.Token) (t2 TokenListResponse, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListTokens")
 	defer span.End()
@@ -2640,6 +2652,18 @@ func (_d *APIWithTracing) SetServerNetbird(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.SetServerNetbird(ctx, t1, s1, b1, s2, sa1, b2, s3, b3, b4)
+}
+
+func (_d *APIWithTracing) SetServerRoles(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (s2 ServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetServerRoles")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetServerRoles(ctx, t1, s1, sa1)
 }
 
 func (_d *APIWithTracing) SetServiceAdminGroups(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (s2 ServiceDTO, err error) {

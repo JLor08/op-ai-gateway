@@ -21,7 +21,7 @@ const CodeResourceGroupNotFound = "resource_group.not_found"
 // ErrResourceGroupNotFound is returned by authorizeResourceGroup (and any
 // caller that surfaces it) for BOTH an unknown resource-group id and a
 // principal with no reach into an existing one -- the 404-no-leak contract
-// shared by authorizeServer/authorizeServiceRead.
+// shared by authorizeServerInfra/authorizeServiceRead.
 var ErrResourceGroupNotFound = errors.New(CodeResourceGroupNotFound)
 
 // Resource-group WRITE path sentinels (Resource Groups Phase 1, Task 4, spec
@@ -56,13 +56,13 @@ var (
 // 5, spec 2026-08-11) -- the one genuinely new authorization rule in this
 // feature: to ENTER a server into a resource group the caller must manage
 // BOTH the resource group (authorizeResourceGroup) AND the server
-// (authorizeServer, service.go's existing Phase B choke-point), and the
+// (authorizeServerInfra: the right of every role the server carries), and the
 // server must sit under the SAME system group as the resource group.
 // ErrResourceGroupServerForbidden: a candidate server the caller may not
-// authorizeServer-reach (a 404-no-leak on the SERVER, surfaced as this
+// authorizeServerInfra-reach (a 404-no-leak on the SERVER, surfaced as this
 // distinct 404-mapped sentinel so the resource-group's own not-found stays
 // unambiguous) -- the caller never learns whether the server exists at all
-// vs. exists-but-forbidden, since authorizeServer itself returns the same
+// vs. exists-but-forbidden, since authorizeServerInfra itself returns the same
 // ErrServerNotFound in both cases.
 // ErrResourceGroupServerSystemGroupMismatch: a candidate server whose
 // SystemGroupID differs from (or is empty against) the resource group's --
@@ -622,7 +622,7 @@ func (s *Service) DeleteResourceGroup(ctx context.Context, principal auth.Token,
 //     the resource group itself -- a stranger and an unknown id are
 //     indistinguishable).
 //  2. For every id in the DESIRED set that is not already a current member,
-//     authorizeServer(id) must ALSO pass -- a server the caller may not
+//     authorizeServerInfra(id) must ALSO pass -- a server the caller may not
 //     otherwise manage is not addable via this route, full stop; that
 //     failure aborts the ENTIRE call with ErrResourceGroupServerForbidden
 //     (no partial application -- see the loop below, which validates every
@@ -633,7 +633,7 @@ func (s *Service) DeleteResourceGroup(ctx context.Context, principal auth.Token,
 // REMOVAL needs none of the above: dropping a current member from the
 // desired set only re-touches resource_group_servers, which is already
 // gated by step 1 (authorizeResourceGroup) -- a server the caller can no
-// longer authorizeServer-reach (ownership changed, group unlinked, ...)
+// longer authorizeServerInfra-reach (ownership changed, group unlinked, ...)
 // can still be dropped by whoever manages the resource group. A server may
 // belong to MULTIPLE resource groups simultaneously; this method only ever
 // touches id's own membership row set, never another resource group's.
@@ -699,16 +699,18 @@ func (s *Service) SetResourceGroupServers(ctx context.Context, principal auth.To
 	return s.resourceGroupDTO(ctx, rg)
 }
 
-// ResourceGroupServerCandidates lists the AI-servers the caller may enter
+// ResourceGroupServerCandidates lists the servers (any role) the caller may enter
 // into resource group id (drives the membership-editor picker): the
 // resource group's own visibility gate (authorizeResourceGroup) runs first
 // (404-no-leak), then the caller's MANAGEABLE servers are enumerated --
 // system-scope -> every server (s.routes.AIServers); anyone else -> the
-// SAME owner-union-admin-group union ListServers uses (ServersByAdminGroups
-// over serverManageGroupIDs, deduped against ServersByOwner) -- and finally
-// FILTERED down to those whose SystemGroupID equals rg.SystemGroupID (the
-// same containment rule SetResourceGroupServers enforces on add, surfaced
-// here so the picker never offers a server the write path would reject).
+// owner-union-admin-group union of the AI and the storage manage sets
+// (ServersByAdminGroups, deduped against ServersByOwner) -- then each
+// candidate passes authorizeServerInfra (the right of every role it carries,
+// so a dual-role server needs both) -- and finally FILTERED down to those
+// whose SystemGroupID equals rg.SystemGroupID (the same containment rule
+// SetResourceGroupServers enforces on add, surfaced here so the picker never
+// offers a server the write path would reject).
 func (s *Service) ResourceGroupServerCandidates(ctx context.Context, principal auth.Token, id string) ([]ResourceGroupServerRefDTO, error) {
 	rg, err := s.authorizeResourceGroup(ctx, principal, id)
 	if err != nil {

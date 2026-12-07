@@ -49,7 +49,7 @@ type groupMembersRequest struct {
 // + Phase B 2026-08-10 (CanManageServers) + Phase C 2026-08-10
 // (CanManageServices) + Resource Groups Phase 1 2026-08-11
 // (CanManageResources) + shared vendor accounts, issue #183
-// (CanManageVendorAccounts).
+// (CanManageVendorAccounts) + storage servers (CanManageStorageServers).
 type groupManagerRequest struct {
 	UserID                  string `json:"user_id"`
 	CanManageUsers          bool   `json:"can_manage_users"`
@@ -58,9 +58,10 @@ type groupManagerRequest struct {
 	CanManageServices       bool   `json:"can_manage_services"`
 	CanManageResources      bool   `json:"can_manage_resources"`
 	CanManageVendorAccounts bool   `json:"can_manage_vendor_accounts"`
+	CanManageStorageServers bool   `json:"can_manage_storage_servers"`
 }
 
-// perms projects the six permission flags onto the portal's ManagerPermissions
+// perms projects the seven permission flags onto the portal's ManagerPermissions
 // (the wire fields and their JSON tags are unchanged).
 func (r groupManagerRequest) perms() portal.ManagerPermissions {
 	return portal.ManagerPermissions{
@@ -70,6 +71,7 @@ func (r groupManagerRequest) perms() portal.ManagerPermissions {
 		CanManageServices:       r.CanManageServices,
 		CanManageResources:      r.CanManageResources,
 		CanManageVendorAccounts: r.CanManageVendorAccounts,
+		CanManageStorageServers: r.CanManageStorageServers,
 	}
 }
 

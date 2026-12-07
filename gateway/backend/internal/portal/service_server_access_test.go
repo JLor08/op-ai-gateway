@@ -14,7 +14,8 @@ import (
 type accessFixture struct {
 	e                                 *groupTestEnv
 	system, owner, aiCM, stCM, bothCM auth.Token
-	stranger                          auth.Token
+	stranger, agOwner                 auth.Token
+	sg, ag                            UserGroupDTO
 	ai, st, both                      routing.AIServer
 }
 
@@ -69,10 +70,10 @@ func newAccessFixture(t *testing.T) accessFixture {
 	return accessFixture{
 		e: e, system: sysAdmin, owner: token("usr_owner", "admin"),
 		aiCM: token("usr_ai", "admin"), stCM: token("usr_st", "admin"), bothCM: token("usr_both", "admin"),
-		stranger: token("usr_stranger"),
-		ai:       mk("srv_ai", []string{routing.ServerRoleAI}),
-		st:       mk("srv_st", []string{routing.ServerRoleStorage}),
-		both:     mk("srv_both", []string{routing.ServerRoleAI, routing.ServerRoleStorage}),
+		stranger: token("usr_stranger"), agOwner: agOwner, sg: sg, ag: ag,
+		ai:   mk("srv_ai", []string{routing.ServerRoleAI}),
+		st:   mk("srv_st", []string{routing.ServerRoleStorage}),
+		both: mk("srv_both", []string{routing.ServerRoleAI, routing.ServerRoleStorage}),
 	}
 }
 

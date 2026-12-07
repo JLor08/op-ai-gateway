@@ -5,17 +5,10 @@ package portal
 
 import (
 	"context"
-	"errors"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 )
-
-// ErrServerRoleRightMissing is returned when the caller can see a server (they
-// manage at least one of its roles) but lacks the right of another role the
-// server carries for an infrastructure action (HTTP 403). A caller who manages
-// none of the server's roles gets ErrServerNotFound instead, so nothing leaks.
-var ErrServerRoleRightMissing = errors.New("server.role_right_missing")
 
 // storageManageGroupIDs returns the admin-tier groups the principal may manage
 // STORAGE servers through (owner or co-manager with CanManageStorageServers).

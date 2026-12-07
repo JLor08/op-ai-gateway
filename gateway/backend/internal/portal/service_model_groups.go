@@ -689,6 +689,7 @@ func (s *Service) gatewayModelExists(ctx context.Context, name string) (bool, er
 	if err != nil {
 		return false, err
 	}
+	servers = aiRoleServers(servers)
 	for _, srv := range servers {
 		mappings, err := s.routes.MappingsByServer(ctx, srv.ID)
 		if err != nil {
@@ -747,6 +748,7 @@ func (s *Service) nameTakenGlobally(ctx context.Context, name, excludeGroupID st
 	if err != nil {
 		return false, err
 	}
+	servers = aiRoleServers(servers)
 	for _, srv := range servers {
 		taken, err := s.gatewayNameTakenOnServer(ctx, srv.ID, name, "")
 		if err != nil {

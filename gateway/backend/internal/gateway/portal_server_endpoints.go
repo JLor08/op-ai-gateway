@@ -11,6 +11,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"strings"
 )
@@ -56,6 +57,49 @@ func (s *Server) handlePortalServers(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handlePortalStorageServers backs GET /api/portal/storage-servers: the
+// storage-role servers the caller manages on the storage side.
+func (s *Server) handlePortalStorageServers(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok {
+		return
+	}
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	resp, err := s.Portal.ListStorageServers(r.Context(), token)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, apierror.Response("server.list_failed", "storage server list failed", ""))
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handlePortalServerRoles backs PUT /api/portal/servers/{id}/roles with
+// {"roles":[...]}: it replaces the server's roles (Portal.SetServerRoles).
+func (s *Server) handlePortalServerRoles(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Roles []string `json:"roles"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+		return
+	}
+	dto, err := s.Portal.SetServerRoles(r.Context(), token, serverID, req.Roles)
+	if err != nil {
+		writePortalServerError(w, err, codeServerUpdateFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
 func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -65,6 +109,10 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 	parts := strings.Split(rest, "/")
 	if len(parts) == 2 && parts[1] == "applications" && parts[0] != "" {
 		s.handlePortalServerApplications(w, r, token, parts[0])
+		return
+	}
+	if len(parts) == 2 && parts[1] == "roles" && parts[0] != "" {
+		s.handlePortalServerRoles(w, r, token, parts[0])
 		return
 	}
 	if len(parts) == 2 && parts[1] == "agent-token" && parts[0] != "" {
@@ -468,6 +516,9 @@ var portalServerErrRows = []errRow{
 	{err: portal.ErrServerAdminGroupParentMismatch, status: http.StatusBadRequest, code: "server.admin_group_parent_mismatch", msg: "admin groups must share one parent system group"},
 	{err: portal.ErrServerForbidden, status: http.StatusForbidden, code: "server.forbidden", msg: "not allowed"},
 	{err: portal.ErrServerRoleRightMissing, status: http.StatusForbidden, code: "server.role_right_missing", msg: "the right for one of the server roles is missing"},
+	{err: portal.ErrServerRoleInUse, status: http.StatusConflict, code: "server.role_in_use", msg: "the ai role cannot be removed while the server has applications"},
+	{err: routing.ErrServerRolesEmpty, status: http.StatusBadRequest, code: "server.roles_empty", msg: "a server needs at least one role"},
+	{err: routing.ErrServerRoleUnknown, status: http.StatusBadRequest, code: "server.role_unknown", msg: "unknown server role"},
 	{err: portal.ErrNetbirdModuleDisabled, status: http.StatusConflict, code: "netbird.module_disabled", msg: "netbird module is not enabled"},
 	{err: portal.ErrNetbirdPeerInUse, status: http.StatusConflict, code: "netbird.peer_in_use", msg: "netbird peer is already linked to another server"},
 	{err: portal.ErrNetbirdPeerNotManaged, status: http.StatusConflict, code: "netbird.peer_not_managed", msg: "netbird peer is not managed by the gateway"},

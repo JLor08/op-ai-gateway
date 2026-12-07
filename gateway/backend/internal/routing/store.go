@@ -1500,13 +1500,13 @@ const (
 type ServerStore interface {
 	CreateAIServer(ctx context.Context, host AIServer) error
 	// UpdateAIServer writes the server row from host, except netbird_ip,
-	// lan_interfaces, roles, gpu_legacy_vendor and gpu_vendor_note: the mesh address
-	// is written only by the NetBird state writes below
+	// lan_interfaces, roles, gpu_legacy_vendor and gpu_vendor_note: the mesh
+	// address is written only by the NetBird state writes below
 	// (UpdateServerNetbirdState, UpdateServerNetbirdLink,
 	// ClearServerNetbirdIP), the reported interface list only by
-	// UpdateServerLANInterfaces, the roles only by UpdateServerRoles and the two GPU-vendor fields only by the
-	// GPU-vendor backfill writers, so a full-row write from a stale read
-	// cannot bring an old value back.
+	// UpdateServerLANInterfaces, the roles only by UpdateServerRoles and the
+	// two GPU-vendor fields only by the GPU-vendor backfill writers, so a
+	// full-row write from a stale read cannot bring an old value back.
 	UpdateAIServer(ctx context.Context, host AIServer) error
 	// UpdateServerLastSeen writes only last_seen_at and updated_at, the agent
 	// telemetry heartbeat, so a sample cannot write back a row it read before
