@@ -5,6 +5,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"op-ai-server-agent/internal/sample"
 	"path/filepath"
@@ -54,24 +55,64 @@ type diskCollector struct {
 	partitions []disk.PartitionStat
 	loadedAt   time.Time
 	loaded     bool
-	lastErr    map[string]string // per path: last logged error text
+	lastErr    map[string]string   // per key: last logged error text
+	inflight   map[string]struct{} // keys with a source call still outstanding
 }
 
 // NewDiskCollector returns the gopsutil-backed collector.
 func NewDiskCollector() DiskCollector { return newDiskCollector(gopsutilDiskSource{}) }
 
 func newDiskCollector(src diskSource) *diskCollector {
-	return &diskCollector{src: src, now: time.Now, lastErr: map[string]string{}}
+	return &diskCollector{src: src, now: time.Now, lastErr: map[string]string{}, inflight: map[string]struct{}{}}
+}
+
+var errDiskCallOutstanding = errors.New("an earlier call is still blocked")
+
+// callBounded runs fn off the caller's goroutine and waits for it or for ctx.
+// The gopsutil calls take no context, so a hung network mount would otherwise
+// block the whole collect loop. On timeout the goroutine is left to finish
+// later; while it is outstanding no second call is started for the same key.
+func callBounded[T any](ctx context.Context, c *diskCollector, key string, fn func() (T, error)) (T, error) {
+	var zero T
+	c.mu.Lock()
+	if _, busy := c.inflight[key]; busy {
+		c.mu.Unlock()
+		return zero, errDiskCallOutstanding
+	}
+	c.inflight[key] = struct{}{}
+	c.mu.Unlock()
+
+	type result struct {
+		v   T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := fn()
+		c.mu.Lock()
+		delete(c.inflight, key)
+		c.mu.Unlock()
+		ch <- result{v, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
 }
 
 // Collect reports one entry per volume, in the order the volumes first appear
-// in dirs. Directories on one volume are merged. A directory whose usage
-// cannot be read is skipped (logged once per change of error).
+// in dirs. Directories on one volume are merged. A directory whose volume
+// cannot be resolved is reported on its own under the opaque volume label
+// "unresolved:<kind>" without I/O counters -- never under its path, which
+// stays on the host. A directory whose usage cannot be read in time is
+// skipped (logged once per change of error).
 func (c *diskCollector) Collect(ctx context.Context, dirs []DiskDir) []sample.Disk {
 	if len(dirs) == 0 {
 		return nil
 	}
-	parts := c.cachedPartitions()
+	parts := c.cachedPartitions(ctx)
 	var counters map[string]disk.IOCountersStat
 	countersLoaded := false
 
@@ -81,34 +122,34 @@ func (c *diskCollector) Collect(ctx context.Context, dirs []DiskDir) []sample.Di
 		if ctx.Err() != nil {
 			break
 		}
-		usage, err := c.src.Usage(d.Path)
+		path := d.Path
+		usage, err := callBounded(ctx, c, "usage:"+path, func() (*disk.UsageStat, error) { return c.src.Usage(path) })
 		if err != nil || usage == nil {
 			c.logOnce(d, err)
 			continue
 		}
 		c.clearErr(d.Path)
 		part, ok := volumeFor(parts, d.Path)
-		volume := part.Mountpoint
 		if !ok {
-			volume = d.Path
+			out = append(out, sample.Disk{Volume: "unresolved:" + d.Kind, Dirs: []string{d.Kind}, TotalBytes: usage.Total, FreeBytes: usage.Free})
+			continue
 		}
+		volume := part.Mountpoint
 		if i, seen := index[volume]; seen {
 			out[i].Dirs = append(out[i].Dirs, d.Kind)
 			continue
 		}
 		entry := sample.Disk{Volume: volume, Dirs: []string{d.Kind}, TotalBytes: usage.Total, FreeBytes: usage.Free}
-		if ok {
-			if !countersLoaded {
-				counters, err = c.src.IOCounters()
-				if err != nil {
-					slog.Debug("disk io counters unavailable", "err", err)
-				}
-				countersLoaded = true
+		if !countersLoaded {
+			counters, err = callBounded(ctx, c, "iocounters", c.src.IOCounters)
+			if err != nil {
+				slog.Debug("disk io counters unavailable", "err", err)
 			}
-			if st, found := counters[deviceKey(part.Device)]; found {
-				r, w := st.ReadBytes, st.WriteBytes
-				entry.ReadBytes, entry.WriteBytes = &r, &w
-			}
+			countersLoaded = true
+		}
+		if st, found := counters[deviceKey(part.Device)]; found {
+			r, w := st.ReadBytes, st.WriteBytes
+			entry.ReadBytes, entry.WriteBytes = &r, &w
 		}
 		index[volume] = len(out)
 		out = append(out, entry)
@@ -116,13 +157,17 @@ func (c *diskCollector) Collect(ctx context.Context, dirs []DiskDir) []sample.Di
 	return out
 }
 
-func (c *diskCollector) cachedPartitions() []disk.PartitionStat {
+func (c *diskCollector) cachedPartitions(ctx context.Context) []disk.PartitionStat {
+	c.mu.Lock()
+	if c.loaded && c.now().Sub(c.loadedAt) < diskPartitionTTL {
+		parts := c.partitions
+		c.mu.Unlock()
+		return parts
+	}
+	c.mu.Unlock()
+	parts, err := callBounded(ctx, c, "partitions", c.src.Partitions)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.loaded && c.now().Sub(c.loadedAt) < diskPartitionTTL {
-		return c.partitions
-	}
-	parts, err := c.src.Partitions()
 	if err != nil {
 		slog.Debug("disk partitions unavailable", "err", err)
 		// Keep serving the stale table rather than losing the volume names.

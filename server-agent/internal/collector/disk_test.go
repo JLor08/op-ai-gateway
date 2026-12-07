@@ -4,10 +4,15 @@
 package collector
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"op-ai-server-agent/internal/sample"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
 )
@@ -83,16 +88,112 @@ func TestDiskCollectorSkipsFailingDir(t *testing.T) {
 			{Device: "/dev/sda1", Mountpoint: "/"},
 		},
 	}
-	got := newDiskCollector(src).Collect(context.Background(), []sample.DiskDir{
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	c := newDiskCollector(src)
+	dirs := []sample.DiskDir{
 		{Kind: "storage_models", Path: "/bad"},
 		{Kind: "install_models", Path: "/ok"},
-	})
-	if len(got) != 1 || got[0].Dirs[0] != "install_models" || got[0].TotalBytes != 10 {
-		t.Fatalf("disks = %+v, want only the working dir", got)
 	}
-	// A second pass with the same failure must not panic or duplicate.
-	if again := newDiskCollector(src).Collect(context.Background(), nil); len(again) != 0 {
-		t.Errorf("no dirs => no disks, got %+v", again)
+	for range 2 {
+		got := c.Collect(context.Background(), dirs)
+		if len(got) != 1 || got[0].Dirs[0] != "install_models" || got[0].TotalBytes != 10 {
+			t.Fatalf("disks = %+v, want only the working dir", got)
+		}
+	}
+	if n := strings.Count(logs.String(), "boom"); n != 1 {
+		t.Errorf("error logged %d times, want once: %s", n, logs.String())
+	}
+}
+
+func TestDiskCollectorUnresolvedVolumeIsOpaque(t *testing.T) {
+	src := &fakeDiskSource{
+		usage: map[string]*disk.UsageStat{
+			"/secret/a": {Total: 100, Free: 30},
+			"/secret/b": {Total: 100, Free: 30},
+		},
+		counters: map[string]disk.IOCountersStat{"sda": {ReadBytes: 1, WriteBytes: 2}},
+		// No partition contains the dirs.
+		partitions: []disk.PartitionStat{{Device: "/dev/sda", Mountpoint: "/elsewhere"}},
+	}
+	got := newDiskCollector(src).Collect(context.Background(), []sample.DiskDir{
+		{Kind: "storage_models", Path: "/secret/a"},
+		{Kind: "install_models", Path: "/secret/b"},
+	})
+	if len(got) != 2 {
+		t.Fatalf("disks = %+v, want one entry per unresolved dir", got)
+	}
+	for i, kind := range []string{"storage_models", "install_models"} {
+		d := got[i]
+		if d.Volume != "unresolved:"+kind || len(d.Dirs) != 1 || d.Dirs[0] != kind {
+			t.Errorf("entry %d = %+v", i, d)
+		}
+		if d.TotalBytes != 100 || d.FreeBytes != 30 {
+			t.Errorf("entry %d must still carry space: %+v", i, d)
+		}
+		if d.ReadBytes != nil || d.WriteBytes != nil {
+			t.Errorf("entry %d must have no counters: %+v", i, d)
+		}
+		if strings.Contains(d.Volume, "secret") {
+			t.Errorf("volume leaks the path: %q", d.Volume)
+		}
+	}
+}
+
+// blockingDiskSource blocks Usage until released and counts the calls.
+type blockingDiskSource struct {
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (b *blockingDiskSource) Usage(string) (*disk.UsageStat, error) {
+	b.calls.Add(1)
+	<-b.release
+	return &disk.UsageStat{Total: 10, Free: 5}, nil
+}
+
+func (b *blockingDiskSource) Partitions() ([]disk.PartitionStat, error) {
+	return []disk.PartitionStat{{Device: "/dev/sda1", Mountpoint: "/"}}, nil
+}
+
+func (b *blockingDiskSource) IOCounters() (map[string]disk.IOCountersStat, error) { return nil, nil }
+
+func TestDiskCollectorBoundsAHungMount(t *testing.T) {
+	src := &blockingDiskSource{release: make(chan struct{})}
+	c := newDiskCollector(src)
+	dirs := []sample.DiskDir{{Kind: "storage_models", Path: "/hung"}}
+
+	for range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		start := time.Now()
+		got := c.Collect(ctx, dirs)
+		cancel()
+		if len(got) != 0 {
+			t.Fatalf("hung dir reported: %+v", got)
+		}
+		if el := time.Since(start); el > 2*time.Second {
+			t.Fatalf("Collect blocked for %v on a hung mount", el)
+		}
+	}
+	if n := src.calls.Load(); n != 1 {
+		t.Errorf("Usage started %d times, want 1 (no second call while one is outstanding)", n)
+	}
+
+	// Once the hung call finishes the dir is collected again.
+	close(src.release)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := c.Collect(context.Background(), dirs)
+		if len(got) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("dir never recovered after the blocked call returned")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -120,7 +221,7 @@ func TestDiskCollectorReal(t *testing.T) {
 	if got[0].TotalBytes == 0 || got[0].FreeBytes > got[0].TotalBytes {
 		t.Errorf("implausible usage: %+v", got[0])
 	}
-	if got[0].Volume == "" {
-		t.Errorf("empty volume: %+v", got[0])
+	if got[0].Volume == "" || got[0].Volume == dir || strings.HasPrefix(got[0].Volume, "unresolved:") {
+		t.Errorf("volume must be a real mount point or drive, got %q (dir %q)", got[0].Volume, dir)
 	}
 }
