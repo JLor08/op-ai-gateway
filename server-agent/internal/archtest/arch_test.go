@@ -93,6 +93,7 @@ var allowedDeps = map[string][]string{
 		"internal/certfiles",
 		"internal/gwapi",
 	},
+	"internal/pkgfmt":   {},
 	"internal/rpcrelay": {},
 	"internal/runtime": {
 		"internal/gwapi",
