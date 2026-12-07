@@ -780,15 +780,18 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	}
 
 	// The THIRD edit: the reasoning effort, rewritten onto the routed mapping's
-	// levels for a chat-template backend (llama.cpp, vLLM, llama-swap, direct or
-	// agent-managed; see wantsChatTemplateEffort). The client states its effort
-	// in its own format's field -- Responses reasoning.effort, Anthropic
+	// levels for a covered backend (llama.cpp, vLLM, llama-swap, Strata, direct
+	// or agent-managed; see wantsChatTemplateEffort). The client states its
+	// effort in its own format's field -- Responses reasoning.effort, Anthropic
 	// output_config.effort or thinking:disabled, a top-level reasoning_effort or
-	// its own chat_template_kwargs.reasoning_effort -- and the model reads it
-	// only from chat_template_kwargs, and only in a level its template knows.
-	// So every effort field is removed and the RESOLVED level is written in
-	// their place (chat_template_kwargs.reasoning_effort, or
-	// enable_thinking=false for off, with the top-level "none" for llama.cpp),
+	// its own chat_template_kwargs.reasoning_effort -- and a chat-template model
+	// reads it only from chat_template_kwargs, and only in a level its template
+	// knows. So every effort field is removed and the RESOLVED level is written
+	// in their place (chat_template_kwargs.reasoning_effort, or
+	// enable_thinking=false for off, with the top-level "none" for llama.cpp;
+	// for Strata, which reads the client's own field, the Messages
+	// output_config.effort or thinking disabled, or the Responses
+	// reasoning.effort -- nativeEffortWriteFormat),
 	// the same rule the translate path applies in applyReasoningPolicy: the
 	// requested level mapped onto the mapping's levels, or -- on a Responses or
 	// Messages relay that requests none -- the mapping's default. With no
@@ -815,13 +818,14 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// the active row is added, before anything is sent upstream -- so a
 	// rejection costs the upstream nothing; see rejectInvalidOutputConfig.
 	var requestedEffort, appliedEffort string
-	if relayContentType == jsonContentType && wantsChatTemplateEffort(rel.target) {
+	if relayContentType == jsonContentType && wantsChatTemplateEffort(rel.target, rel.pfReq.APIFlavor) {
 		var requested string
 		var effortErr error
 		upstreamBody, requested, appliedEffort, effortErr = rewriteNativeReasoningEffort(upstreamBody, nativeEffortTarget{
 			lookup:          func() (routing.ReasoningSetting, bool) { return s.reasoningFor(r.Context(), rel.target) },
 			defaultApplies:  nativeEffortDefaultApplies(rel.pfReq.APIFlavor),
 			offTopLevelNone: targetTakesTopLevelNoneForOff(rel.target),
+			write:           nativeEffortWriteFormat(rel.target, rel.pfReq.APIFlavor),
 		})
 		if effortErr != nil {
 			s.rejectInvalidOutputConfig(w, r, ex, effortErr)

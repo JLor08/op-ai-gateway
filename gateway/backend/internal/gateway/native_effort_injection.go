@@ -42,21 +42,64 @@ const (
 var (
 	errOutputConfigEffortNotString = errors.New("output_config.effort must be a string")
 	errChatTemplateKwargsNotObject = errors.New("chat_template_kwargs must be an object when a reasoning effort is set")
+	errOutputConfigNotObject       = errors.New("output_config must be an object when a reasoning effort is set")
+	errResponsesReasoningNotObject = errors.New("reasoning must be an object when a reasoning effort is set")
 	errReasoningEffortConflict     = errors.New("the reasoning effort fields conflict (output_config.effort, reasoning.effort, reasoning_effort, chat_template_kwargs.reasoning_effort); send one of them or make them equal")
 )
 
-// wantsChatTemplateEffort reports whether a native passthrough relay to this
-// target gets the effort rewrite: the target reads chat_template_kwargs
-// (llama.cpp, vLLM, llama-swap, direct or agent-managed; see
-// targetUsesChatTemplateKwargs). Every API flavor of a covered target goes
-// through it, and the token plays no part. A target it refuses never has its
-// body inspected, so a body carrying malformed effort fields is forwarded to
-// it exactly as before.
+// wantsChatTemplateEffort reports whether a native passthrough relay of
+// apiFlavor to this target gets the effort rewrite: the target is a covered
+// reasoning backend (llama.cpp, vLLM, llama-swap or Strata, direct or
+// agent-managed; see targetUsesChatTemplateKwargs). Every API flavor of a
+// chat-template target goes through it; a target that takes the effort in the
+// client's own field (Strata, nativeEffortWriteFormat) only on the Messages and
+// Responses flavors, the two formats whose effort field it is rewritten in --
+// any other relay to it is forwarded as before. The token plays no part. A
+// relay it refuses never has its body inspected, so a body carrying malformed
+// effort fields is forwarded exactly as before.
 //
 // The JSON content-type condition is the caller's, next to the other edits:
 // it is a property of the relay, not of the target.
-func wantsChatTemplateEffort(target routing.Target) bool {
-	return targetUsesChatTemplateKwargs(target)
+func wantsChatTemplateEffort(target routing.Target, apiFlavor string) bool {
+	if !targetUsesChatTemplateKwargs(target) {
+		return false
+	}
+	return nativeEffortWriteFormat(target, apiFlavor) != nativeEffortWriteNone
+}
+
+// nativeEffortWrite is where the native rewrite writes the resolved level.
+type nativeEffortWrite int
+
+const (
+	// nativeEffortWriteNone: the relay is not rewritten.
+	nativeEffortWriteNone nativeEffortWrite = iota
+	// nativeEffortWriteKwargs: chat_template_kwargs, for a chat-template
+	// backend (llama.cpp, vLLM, llama-swap), whatever the client's format.
+	nativeEffortWriteKwargs
+	// nativeEffortWriteMessages: the Anthropic Messages fields,
+	// output_config.effort for a level and thinking disabled for off (Strata).
+	nativeEffortWriteMessages
+	// nativeEffortWriteResponses: the Responses reasoning.effort, "none" for
+	// off (Strata).
+	nativeEffortWriteResponses
+)
+
+// nativeEffortWriteFormat is where a relay of apiFlavor to target gets its
+// resolved level: chat_template_kwargs for a chat-template kind, and for a
+// kind that reads the client's own field (routing.KindRewritesEffortInPlace:
+// Strata) that field on a Messages or Responses relay and nowhere on any
+// other. It does not check coverage; wantsChatTemplateEffort does.
+func nativeEffortWriteFormat(target routing.Target, apiFlavor string) nativeEffortWrite {
+	if !routing.KindRewritesEffortInPlace(targetReasoningKind(target)) {
+		return nativeEffortWriteKwargs
+	}
+	switch apiFlavor {
+	case inference.APIFlavorAnthropicMessages:
+		return nativeEffortWriteMessages
+	case inference.APIFlavorOpenAIResponses:
+		return nativeEffortWriteResponses
+	}
+	return nativeEffortWriteNone
 }
 
 // nativeEffortTarget is what rewriteNativeReasoningEffort needs to know about
@@ -73,8 +116,21 @@ type nativeEffortTarget struct {
 	// get only what the client asked for.
 	defaultApplies bool
 	// offTopLevelNone marks a llama.cpp target (targetTakesTopLevelNoneForOff):
-	// off also writes the top-level reasoning_effort "none".
+	// off also writes the top-level reasoning_effort "none". Read for
+	// nativeEffortWriteKwargs only.
 	offTopLevelNone bool
+	// write is where the resolved level goes (nativeEffortWriteFormat). The
+	// zero value nativeEffortWriteNone is read as nativeEffortWriteKwargs, so a
+	// caller that names no format gets the chat-template rewrite.
+	write nativeEffortWrite
+}
+
+// writeFormat is t.write with the zero value read as kwargs.
+func (t nativeEffortTarget) writeFormat() nativeEffortWrite {
+	if t.write == nativeEffortWriteNone {
+		return nativeEffortWriteKwargs
+	}
+	return t.write
 }
 
 // nativeEffortDefaultApplies reports whether a native relay of apiFlavor gets
@@ -85,11 +141,13 @@ func nativeEffortDefaultApplies(apiFlavor string) bool {
 }
 
 // rewriteNativeReasoningEffort turns the reasoning effort a native passthrough
-// client asked for into what a chat-template backend is sent, the same rule
-// the translate path applies (applyReasoningPolicy): the level is resolved on
-// the routed mapping's setting (routing.ResolveReasoningLevel: the request
-// mapped onto the levels, or the default when nothing usable is requested and
-// t.defaultApplies) and delivered as chat_template_kwargs.
+// client asked for into what a covered backend is sent, the same rule the
+// translate path applies (applyReasoningPolicy): the level is resolved on the
+// routed mapping's setting (routing.ResolveReasoningLevel: the request mapped
+// onto the levels, or the default when nothing usable is requested and
+// t.defaultApplies) and delivered as chat_template_kwargs -- or, for a target
+// that reads the client's own field (t.write Messages or Responses: Strata),
+// in that field; see writeNativeAppliedLevel.
 //
 // The requested level is read from the client's own fields:
 //
@@ -111,10 +169,13 @@ func nativeEffortDefaultApplies(apiFlavor string) bool {
 // when it becomes empty), whatever else the body says, and only the resolved
 // result is written:
 //
-//   - a level: chat_template_kwargs.reasoning_effort=<level>;
+//   - a level: chat_template_kwargs.reasoning_effort=<level>; in place, the
+//     Messages output_config.effort or the Responses reasoning.effort;
 //   - off: chat_template_kwargs.enable_thinking=false and no level anywhere,
 //     plus the top-level reasoning_effort "none" for a llama.cpp target
-//     (t.offTopLevelNone), which llama.cpp reads as off itself;
+//     (t.offTopLevelNone), which llama.cpp reads as off itself; in place,
+//     the Messages thinking {"type":"disabled"} or the Responses
+//     reasoning.effort "none";
 //   - no setting, no levels, or neither a usable request nor a default:
 //     nothing, so the model's own default applies and a value the backend
 //     does not know never reaches it.
@@ -140,7 +201,10 @@ func nativeEffortDefaultApplies(apiFlavor string) bool {
 // errChatTemplateKwargsNotObject only when a value from the client's own
 // request is about to be written into it; a default is simply not written
 // there (a request that named no effort never fails because of one), and with
-// nothing to write the value is the client's own business.
+// nothing to write the value is the client's own business. The in-place
+// formats apply the same rule to the object they write into: output_config
+// (errOutputConfigNotObject, a Messages level) and reasoning
+// (errResponsesReasoningNotObject).
 //
 // It returns the body, the requested level as the client wrote it (trimmed;
 // "off" for thinking:disabled), the level applied ("" when none), and an
@@ -177,12 +241,12 @@ func rewriteNativeReasoningEffort(raw []byte, t nativeEffortTarget) (out []byte,
 	}
 
 	changed := removeNativeEffortFields(obj)
-	applied, err = resolveNativeAppliedLevel(requested, t, consult, kw)
+	applied, err = resolveNativeAppliedLevel(obj, requested, t, consult, kw)
 	if err != nil {
 		return raw, "", "", err
 	}
 	if applied != "" {
-		writeNativeAppliedLevel(obj, kw, applied, t.offTopLevelNone)
+		writeNativeAppliedLevel(obj, kw, applied, t)
 		changed = true
 	}
 	if !changed {
@@ -250,30 +314,105 @@ func lookupNativeLevel(requested string, t nativeEffortTarget, consult bool) str
 
 // resolveNativeAppliedLevel is the level to write: the setting's resolution,
 // cleared where the client's own enable_thinking outranks it or a default
-// would land in a non-object chat_template_kwargs; errChatTemplateKwargsNotObject
-// when a level from the client's request would.
-func resolveNativeAppliedLevel(requested string, t nativeEffortTarget, consult bool, kw nativeClientKwargs) (string, error) {
+// would land in a non-object container (nativeWriteContainer); that
+// container's not-an-object error when a level from the client's request
+// would.
+func resolveNativeAppliedLevel(obj map[string]any, requested string, t nativeEffortTarget, consult bool, kw nativeClientKwargs) (string, error) {
 	applied := lookupNativeLevel(requested, t, consult)
 	if applied == reasoningLevelOff && kw.thinkingOn {
 		return "", nil // the client's explicit enable_thinking true stands
 	}
-	if applied != "" && kw.present && kw.value != nil && !kw.isObject {
-		if _, fromRequest := routing.NormalizeReasoningLevel(requested); fromRequest {
-			return "", errChatTemplateKwargsNotObject
+	if applied == "" {
+		return "", nil
+	}
+	key, notObject := nativeWriteContainer(t.writeFormat(), applied)
+	if value, present := obj[key]; key != "" && present && value != nil {
+		if _, isObject := value.(map[string]any); !isObject {
+			if _, fromRequest := routing.NormalizeReasoningLevel(requested); fromRequest {
+				return "", notObject
+			}
+			return "", nil // a default is never written into a non-object
 		}
-		return "", nil // a default is never written into a non-object
 	}
 	return applied, nil
 }
 
-// writeNativeAppliedLevel writes the applied level into obj (off as
-// enable_thinking=false, plus top-level "none" when offTopLevelNone) and
-// removes a thinking:disabled that would contradict it: llama.cpp's Anthropic
+// nativeWriteContainer is the body key of the object applied is written into
+// for format, and the error a non-object there earns: chat_template_kwargs,
+// output_config for a Messages level, reasoning for Responses. A Messages off
+// is written as the top-level thinking, so it has none ("").
+func nativeWriteContainer(format nativeEffortWrite, applied string) (string, error) {
+	switch format {
+	case nativeEffortWriteMessages:
+		if applied == reasoningLevelOff {
+			return "", nil
+		}
+		return outputConfigKey, errOutputConfigNotObject
+	case nativeEffortWriteResponses:
+		return responsesReasoningKey, errResponsesReasoningNotObject
+	default:
+		return chatTemplateKwargsKey, errChatTemplateKwargsNotObject
+	}
+}
+
+// writeNativeAppliedLevel writes the applied level into obj in t's format.
+//
+// chat_template_kwargs (writeNativeKwargsLevel): off as enable_thinking=false,
+// plus top-level "none" when t.offTopLevelNone, and a thinking:disabled that
+// would contradict the written value is removed: llama.cpp's Anthropic
 // converter may, on some builds, turn it into enable_thinking=false beside our
 // reasoning_effort, which Qwen templates reject. Without a written value it
 // stays, because there it is the client's own off switch for a model that
 // knows only enable_thinking.
-func writeNativeAppliedLevel(obj map[string]any, kw nativeClientKwargs, applied string, offTopLevelNone bool) {
+//
+// In place (Strata), the client's own fields, never chat_template_kwargs and
+// never a top-level reasoning_effort:
+//
+//   - Messages: a level is output_config.effort (merged into an existing
+//     output_config object), and a thinking:disabled beside it is removed,
+//     as for kwargs; off is thinking {"type":"disabled"}, which replaces any
+//     client thinking (an enabled budget included) and leaves no
+//     output_config.effort. A thinking of any other type stays beside a
+//     level: an enabled budget_tokens is the client's own thinking cap.
+//   - Responses: reasoning.effort (merged into an existing reasoning object),
+//     "none" for off, the value Strata's Responses API reads as no thinking.
+func writeNativeAppliedLevel(obj map[string]any, kw nativeClientKwargs, applied string, t nativeEffortTarget) {
+	switch t.writeFormat() {
+	case nativeEffortWriteMessages:
+		if applied == reasoningLevelOff {
+			obj[thinkingKey] = map[string]any{"type": "disabled"}
+			return
+		}
+		nativeObjectAt(obj, outputConfigKey)[outputConfigEffortKey] = applied
+		if thinkingDisabledField(obj[thinkingKey]) {
+			delete(obj, thinkingKey)
+		}
+	case nativeEffortWriteResponses:
+		level := applied
+		if level == reasoningLevelOff {
+			level = "none"
+		}
+		nativeObjectAt(obj, responsesReasoningKey)[outputConfigEffortKey] = level
+	default:
+		writeNativeKwargsLevel(obj, kw, applied, t.offTopLevelNone)
+	}
+}
+
+// nativeObjectAt is the object under key in obj, created (replacing an absent
+// or null value) when there is none. resolveNativeAppliedLevel has already
+// refused or skipped a non-object there.
+func nativeObjectAt(obj map[string]any, key string) map[string]any {
+	inner, ok := obj[key].(map[string]any)
+	if !ok {
+		inner = map[string]any{}
+		obj[key] = inner
+	}
+	return inner
+}
+
+// writeNativeKwargsLevel is writeNativeAppliedLevel's chat_template_kwargs
+// format.
+func writeNativeKwargsLevel(obj map[string]any, kw nativeClientKwargs, applied string, offTopLevelNone bool) {
 	kwargs := kw.object
 	if kwargs == nil {
 		kwargs = map[string]any{}

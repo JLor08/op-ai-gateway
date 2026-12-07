@@ -14,7 +14,8 @@ import (
 // the routed target is sent, once routing has picked the mapping.
 //
 // A covered target (targetUsesChatTemplateKwargs: llama.cpp, vLLM, llama-swap,
-// direct or agent-managed) carries per-mapping reasoning levels:
+// Strata, direct or agent-managed) carries per-mapping reasoning levels (a
+// Strata mapping without a row the built-in Strata set, see reasoningFor):
 //
 //   - levels set: routing.ResolveReasoningLevel picks the level -- the
 //     request mapped onto the levels (exact match, off without an off level
@@ -22,10 +23,13 @@ import (
 //     or, when nothing is requested or the request is no known level, the
 //     mapping's default. It is sent through chat_template_kwargs
 //     (ReasoningEffortViaTemplateKwargs); off to a llama.cpp kind also carries
-//     the top-level "none" (ReasoningOffTopLevelNone). With neither a usable
+//     the top-level "none" (ReasoningOffTopLevelNone; Strata, like vLLM and
+//     llama-swap, gets the kwargs enable_thinking=false alone, its documented
+//     off switch). With neither a usable
 //     request nor a default nothing is sent, so the backend's own default
 //     applies.
-//   - no levels (explicit "none", never probed, or an unreadable row): the
+//   - no levels (explicit "none", never probed without a built-in setting, or
+//     an unreadable row): the
 //     effort is dropped, so a value the backend does not know can never make
 //     it fail.
 //

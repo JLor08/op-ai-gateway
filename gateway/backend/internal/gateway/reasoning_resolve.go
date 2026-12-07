@@ -10,11 +10,14 @@ import (
 )
 
 // reasoningFor returns the reasoning levels the routed mapping offers
-// (target.RouteID is the mapping id). ok is false when the mapping has no
-// reasoning row (never probed, or reset to automatic), when there is no store,
-// and when the read fails; a row with empty Levels is the operator's explicit
-// "no reasoning". The caller treats every not-ok answer like empty levels: the
-// requested effort is dropped, never forwarded unmapped.
+// (target.RouteID is the mapping id): its row, a row with empty Levels being
+// the operator's explicit "no reasoning". Without a row -- never probed, reset
+// to automatic, or no store or mapping id to read one by -- it is the target
+// kind's built-in setting (routing.BuiltinReasoningForKind: Strata's levels,
+// no default) where there is one, and not-ok otherwise. A failed read is
+// not-ok whatever the kind: it cannot rule out a manual "kein Reasoning" row.
+// The caller treats every not-ok answer like empty levels: the requested
+// effort is dropped, never forwarded unmapped.
 //
 // Not cached. The read is one primary-key lookup (about 10 µs on SQLite), the
 // request path already makes a couple of dozen routing reads per request, and
@@ -24,12 +27,15 @@ import (
 // applies to the very next request.
 func (s *Server) reasoningFor(ctx context.Context, target routing.Target) (routing.ReasoningSetting, bool) {
 	if s.Routes == nil || target.RouteID == "" {
-		return routing.ReasoningSetting{}, false
+		return routing.BuiltinReasoningForKind(targetReasoningKind(target))
 	}
 	rs, ok, err := s.Routes.MappingReasoning(ctx, target.RouteID)
 	if err != nil {
 		slog.Warn("reading the mapping's reasoning levels failed; the requested effort is dropped", "mapping", target.RouteID, "err", err)
 		return routing.ReasoningSetting{}, false
 	}
-	return rs, ok
+	if !ok {
+		return routing.BuiltinReasoningForKind(targetReasoningKind(target))
+	}
+	return rs, true
 }

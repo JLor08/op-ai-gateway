@@ -121,6 +121,21 @@ func TestTargetUsesChatTemplateKwargs(t *testing.T) {
 			want: true,
 		},
 		{
+			// Strata is covered: its mappings carry reasoning levels (the
+			// built-in Strata set when no row is on file).
+			name:   "direct strata",
+			target: routing.Target{Provider: routing.ProviderStrata},
+			want:   true,
+		},
+		{
+			name: "server_agent whose runtime is strata",
+			target: routing.Target{
+				Provider:             routing.ProviderServerAgent,
+				LiveProgressSpecType: string(routing.RuntimeSpecTypeStrata),
+			},
+			want: true,
+		},
+		{
 			name:   "ollama",
 			target: routing.Target{Provider: routing.ProviderOllama},
 			want:   false,
@@ -166,7 +181,7 @@ func TestTargetUsesChatTemplateKwargs(t *testing.T) {
 // goes dark without any other test noticing, because the table above builds
 // its server_agent rows FROM the spec-type constants and so follows the
 // rename. llama_swap has no runtime spec type (it is an application type
-// only), so it has no pair here; the second loop pins that both spec types
+// only), so it has no pair here; the second loop pins that every spec type
 // are selected through the shared membership.
 func TestChatTemplateKwargsKindsShareOneStringAcrossBothVocabularies(t *testing.T) {
 	for _, pair := range []struct {
@@ -175,13 +190,14 @@ func TestChatTemplateKwargsKindsShareOneStringAcrossBothVocabularies(t *testing.
 	}{
 		{routing.ProviderLlamaCPP, routing.RuntimeSpecTypeLlamaCpp},
 		{routing.ProviderVLLM, routing.RuntimeSpecTypeVLLM},
+		{routing.ProviderStrata, routing.RuntimeSpecTypeStrata},
 	} {
 		if pair.provider != string(pair.specType) {
 			t.Errorf("provider %q and runtime spec type %q no longer share one string: targetUsesChatTemplateKwargs substitutes one vocabulary for the other on a server_agent target and would stop recognising agent-managed runtimes",
 				pair.provider, pair.specType)
 		}
 	}
-	for _, specType := range []routing.RuntimeSpecType{routing.RuntimeSpecTypeLlamaCpp, routing.RuntimeSpecTypeVLLM} {
+	for _, specType := range []routing.RuntimeSpecType{routing.RuntimeSpecTypeLlamaCpp, routing.RuntimeSpecTypeVLLM, routing.RuntimeSpecTypeStrata} {
 		if !routing.KindUsesChatTemplateKwargs(string(specType)) {
 			t.Errorf("routing.KindUsesChatTemplateKwargs(%q) = false: an agent-managed %s runtime would lose its reasoning levels", specType, specType)
 		}
