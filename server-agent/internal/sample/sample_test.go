@@ -27,6 +27,9 @@ type wireSample struct {
 	GPUs           []wireGPU       `json:"gpus"`
 	// Disks mirrors the gateway's agentTelemetryRequest Disks tag.
 	Disks []wireDisk `json:"disks,omitempty"`
+	// Storage and StorageInventory mirror the gateway's tags.
+	Storage          *wireStorageCaps        `json:"storage,omitempty"`
+	StorageInventory *[]wireStorageInventory `json:"storage_inventory,omitempty"`
 	// Phase 2 certificate-distribution fields (mirrors the gateway's
 	// agentTelemetryRequest CertFingerprint/CertNotAfter/CertMode/
 	// CertCAFingerprints tags exactly).
@@ -119,6 +122,27 @@ type wireGPU struct {
 	VRAMTempC     int     `json:"vram_temp_c"`
 	PowerW        float64 `json:"power_w"`
 	FanPct        float64 `json:"fan_pct"`
+}
+
+type wireStorageCaps struct {
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	ListenPort             int  `json:"listen_port"`
+	Listening              bool `json:"listening"`
+	TLS                    bool `json:"tls"`
+	HFTokenConfigured      bool `json:"hf_token_configured"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+}
+
+type wireStorageFile struct {
+	RelPath string `json:"rel_path"`
+	Size    int64  `json:"size"`
+}
+
+type wireStorageInventory struct {
+	PackageID string            `json:"package_id"`
+	Files     []wireStorageFile `json:"files"`
 }
 
 type wireDisk struct {
@@ -1036,5 +1060,59 @@ func TestCapabilitySourceLiteralsMatchTheGateway(t *testing.T) {
 		if tc.got != tc.want {
 			t.Errorf("%s = %q, want %q", tc.name, tc.got, tc.want)
 		}
+	}
+}
+
+func TestSampleStorageWireShape(t *testing.T) {
+	s := Sample{AgentVersion: "0.1.0"}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(raw, []byte(`"storage"`)) || bytes.Contains(raw, []byte(`"storage_inventory"`)) {
+		t.Errorf("a sample without storage must carry neither key: %s", raw)
+	}
+
+	empty := []StoragePackageInventory{}
+	s = Sample{AgentVersion: "0.1.0", StorageInventory: &empty}
+	s.Normalize()
+	raw, _ = json.Marshal(&s)
+	if !bytes.Contains(raw, []byte(`"storage_inventory":[]`)) {
+		t.Errorf("empty inventory must travel as []: %s", raw)
+	}
+
+	inv := []StoragePackageInventory{
+		{PackageID: "p1", Files: []StorageFileInventory{{RelPath: "a/b.gguf", Size: 12}, {RelPath: "c", Size: -1}}},
+		{PackageID: "p2"},
+	}
+	s = Sample{
+		AgentVersion: "0.1.0",
+		Storage: &StorageCaps{
+			BinariesDir: true, ModelsDir: true, ListenPort: 8700, Listening: true, TLS: true,
+			HFTokenConfigured: true, MaxConcurrentTransfers: 2, MaxTransferMbps: 100,
+		},
+		StorageInventory: &inv,
+	}
+	s.Normalize()
+	raw, err = json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, want := range []string{
+		`"storage":{"binaries_dir":true,"models_dir":true,"listen_port":8700,"listening":true,"tls":true,"hf_token_configured":true,"max_concurrent_transfers":2,"max_transfer_mbps":100}`,
+		`"storage_inventory":[{"package_id":"p1","files":[{"rel_path":"a/b.gguf","size":12},{"rel_path":"c","size":-1}]},{"package_id":"p2","files":[]}]`,
+	} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Errorf("raw JSON missing %s; got %s", want, raw)
+		}
+	}
+	var got wireSample
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Storage == nil || got.Storage.ListenPort != 8700 || !got.Storage.TLS || got.StorageInventory == nil ||
+		len(*got.StorageInventory) != 2 || (*got.StorageInventory)[0].Files[1].Size != -1 {
+		t.Errorf("round trip = %+v / %+v", got.Storage, got.StorageInventory)
 	}
 }

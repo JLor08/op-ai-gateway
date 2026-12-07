@@ -2481,7 +2481,10 @@ func TestValidateRejectsRelativeStorageDir(t *testing.T) {
 		"install_binaries_dir": func(c *Config) { c.InstallBinariesDir = "rel/dir" },
 		"install_models_dir":   func(c *Config) { c.InstallModelsDir = "rel/dir" },
 	} {
-		c := Config{GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff}
+		c := Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+			StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		}
 		if err := c.Validate(); err != nil {
 			t.Fatalf("%s: baseline Validate: %v", name, err)
 		}
@@ -2493,6 +2496,102 @@ func TestValidateRejectsRelativeStorageDir(t *testing.T) {
 		c.StorageBinariesDir, c.StorageModelsDir, c.InstallBinariesDir, c.InstallModelsDir = abs, abs, abs, abs
 		if err := c.Validate(); err != nil {
 			t.Errorf("%s: absolute dirs rejected: %v", name, err)
+		}
+	}
+}
+
+func TestLoadStorageServerSettings(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noEnv := func(string) string { return "" }
+
+	cfg, err := Load(base, noEnv)
+	if err != nil {
+		t.Fatalf("Load(defaults): %v", err)
+	}
+	if cfg.StorageListen != "" || cfg.StorageListenPort != 8700 ||
+		cfg.StorageHFTokenEnv != "" || cfg.StorageHFEndpoint != "https://huggingface.co" ||
+		cfg.StorageMaxConcurrentTransfers != 2 || cfg.StorageMaxTransferMbps != 0 {
+		t.Errorf("defaults = %+v", cfg)
+	}
+	if cfg.StorageConfigured() {
+		t.Errorf("StorageConfigured() with no dir = true")
+	}
+
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x",
+		"storage_models_dir":"/srv/sm",
+		"storage_listen":"10.0.0.5","storage_listen_port":9100,
+		"storage_hf_token_env":"HF_TOKEN","storage_hf_endpoint":"https://hf.example",
+		"storage_max_concurrent_transfers":4,"storage_max_transfer_mbps":250}`)
+	cfg, err = Load([]string{"-config", path}, noEnv)
+	if err != nil {
+		t.Fatalf("Load(file): %v", err)
+	}
+	if cfg.StorageListen != "10.0.0.5" || cfg.StorageListenPort != 9100 ||
+		cfg.StorageHFTokenEnv != "HF_TOKEN" || cfg.StorageHFEndpoint != "https://hf.example" ||
+		cfg.StorageMaxConcurrentTransfers != 4 || cfg.StorageMaxTransferMbps != 250 {
+		t.Errorf("file = %+v", cfg)
+	}
+	if !cfg.StorageConfigured() {
+		t.Errorf("StorageConfigured() with a models dir = false")
+	}
+	if got, want := cfg.TransferCachePath(), filepath.Join(filepath.Dir(cfg.RuntimeCachePath), "server-agent-transfers.cache.json"); got != want {
+		t.Errorf("TransferCachePath() = %q, want %q", got, want)
+	}
+
+	env := map[string]string{
+		"OP_AGENT_STORAGE_LISTEN":                   " 127.0.0.1 ",
+		"OP_AGENT_STORAGE_LISTEN_PORT":              "9200",
+		"OP_AGENT_STORAGE_HF_TOKEN_ENV":             "MY_HF",
+		"OP_AGENT_STORAGE_HF_ENDPOINT":              "http://mirror.local",
+		"OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS": "8",
+		"OP_AGENT_STORAGE_MAX_TRANSFER_MBPS":        "10",
+	}
+	cfg, err = Load([]string{"-config", path}, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load(env): %v", err)
+	}
+	if cfg.StorageListen != "127.0.0.1" || cfg.StorageListenPort != 9200 ||
+		cfg.StorageHFTokenEnv != "MY_HF" || cfg.StorageHFEndpoint != "http://mirror.local" ||
+		cfg.StorageMaxConcurrentTransfers != 8 || cfg.StorageMaxTransferMbps != 10 {
+		t.Errorf("env = %+v", cfg)
+	}
+}
+
+func TestValidateRejectsBadStorageSettings(t *testing.T) {
+	good := func() Config {
+		return Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second,
+			Transport: TransportWebSocket, CertMode: CertModeOff, StorageModelsDir: "/srv/sm",
+			StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		}
+	}
+	if err := good().Validate(); err != nil {
+		t.Fatalf("baseline Validate: %v", err)
+	}
+	for name, set := range map[string]func(*Config){
+		"storage_listen_port":              func(c *Config) { c.StorageListenPort = 0 },
+		"storage_max_concurrent_transfers": func(c *Config) { c.StorageMaxConcurrentTransfers = 17 },
+		"storage_max_transfer_mbps":        func(c *Config) { c.StorageMaxTransferMbps = -1 },
+		"storage_hf_token_env":             func(c *Config) { c.StorageHFTokenEnv = "1BAD" },
+		"storage_hf_endpoint":              func(c *Config) { c.StorageHFEndpoint = "ftp://x" },
+	} {
+		c := good()
+		set(&c)
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: Validate() = %v, want an error naming the setting", name, err)
+		}
+	}
+	for name, set := range map[string]func(*Config){
+		"port 65535": func(c *Config) { c.StorageListenPort = 65535 },
+		"conc 16":    func(c *Config) { c.StorageMaxConcurrentTransfers = 16 },
+		"mbps 100":   func(c *Config) { c.StorageMaxTransferMbps = 100 },
+		"token env":  func(c *Config) { c.StorageHFTokenEnv = "_HF_token9" },
+		"http endpt": func(c *Config) { c.StorageHFEndpoint = "http://10.0.0.1:8080" },
+	} {
+		c := good()
+		set(&c)
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: rejected: %v", name, err)
 		}
 	}
 }

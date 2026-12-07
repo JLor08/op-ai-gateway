@@ -468,6 +468,13 @@ var Features = []Feature{
 	// Since is 0.28.0: agent.Features gains an entry, so the rule is a MINOR
 	// bump (see agent.go's Version block). This is the branch's single bump.
 	{Name: FeatureDiskTelemetry, Since: "0.28.0"},
+	// storage_role: this agent can act as a storage server (serving and
+	// receiving package files from its storage directories). Whether a storage
+	// directory is configured travels in Sample.Storage, not here: the
+	// registry is static.
+	//
+	// Since is 0.28.0 (the branch's single bump).
+	{Name: FeatureStorageRole, Since: "0.28.0"},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -514,6 +521,9 @@ const FeatureRPCClusterSameHost = "rpc_cluster_same_host"
 // entry above): volume capacity, free space and I/O counters of the
 // configured storage/install directories.
 const FeatureDiskTelemetry = "disk_telemetry"
+
+// FeatureStorageRole names the storage_role feature (see its registry entry).
+const FeatureStorageRole = "storage_role"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

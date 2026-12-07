@@ -20,6 +20,7 @@ import (
 	"op-ai-server-agent/internal/wslentry"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -282,6 +283,20 @@ type Config struct {
 	StorageModelsDir   string
 	InstallBinariesDir string
 	InstallModelsDir   string
+	// StorageListen is the bind host of the storage-server listener (empty =
+	// derive it like the runtime router: the leaf's SAN, else loopback).
+	// StorageListenPort is its TCP port (default 8700). StorageHFTokenEnv
+	// names the environment variable holding the Hugging Face token (the
+	// token itself is never configured here). StorageHFEndpoint is the
+	// Hugging Face base URL. StorageMaxConcurrentTransfers bounds parallel
+	// transfers; StorageMaxTransferMbps caps their aggregate rate in Mbit/s
+	// (0 = unlimited). File or environment only, no flag form.
+	StorageListen                 string
+	StorageListenPort             int
+	StorageHFTokenEnv             string
+	StorageHFEndpoint             string
+	StorageMaxConcurrentTransfers int
+	StorageMaxTransferMbps        int
 	// RuntimeCachePath is where the runtime process-state cache is
 	// persisted. Defaults to defaultRuntimeCacheName next to the binary. A
 	// relative value from the config file is anchored beside that config
@@ -522,15 +537,22 @@ type fileConfig struct {
 	RuntimeAllowBinaryDirs *bool `json:"runtime_allow_binary_dirs"`
 	// The WSL launcher settings; see the matching Config fields. (The three
 	// removed WSL allowlist keys are detected by readConfigFile, not decoded.)
-	RuntimeWSLExe         string `json:"runtime_wsl_exe"`
-	RuntimeWSLUser        string `json:"runtime_wsl_user"`
-	StorageBinariesDir    string `json:"storage_binaries_dir"`
-	StorageModelsDir      string `json:"storage_models_dir"`
-	InstallBinariesDir    string `json:"install_binaries_dir"`
-	InstallModelsDir      string `json:"install_models_dir"`
-	RuntimeCachePath      string `json:"runtime_cache"`
-	ConfigFilesDir        string `json:"config_files_dir"`
-	RuntimeRouterBindHost string `json:"runtime_router_bind"`
+	RuntimeWSLExe      string `json:"runtime_wsl_exe"`
+	RuntimeWSLUser     string `json:"runtime_wsl_user"`
+	StorageBinariesDir string `json:"storage_binaries_dir"`
+	StorageModelsDir   string `json:"storage_models_dir"`
+	InstallBinariesDir string `json:"install_binaries_dir"`
+	InstallModelsDir   string `json:"install_models_dir"`
+	StorageListen      string `json:"storage_listen"`
+	StorageListenPort  int    `json:"storage_listen_port"`
+	StorageHFTokenEnv  string `json:"storage_hf_token_env"`
+	StorageHFEndpoint  string `json:"storage_hf_endpoint"`
+
+	StorageMaxConcurrentTransfers int    `json:"storage_max_concurrent_transfers"`
+	StorageMaxTransferMbps        int    `json:"storage_max_transfer_mbps"`
+	RuntimeCachePath              string `json:"runtime_cache"`
+	ConfigFilesDir                string `json:"config_files_dir"`
+	RuntimeRouterBindHost         string `json:"runtime_router_bind"`
 
 	RuntimeLogBufferBytes      int `json:"runtime_log_buffer_bytes"`
 	RuntimeLogBufferTotalBytes int `json:"runtime_log_buffer_total_bytes"`
@@ -657,22 +679,28 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		TLSInsecure:             resolveBool(set["tls-insecure"], *tlsInsecure, getenv("OP_AGENT_TLS_INSECURE"), file.TLSInsecure),
 		Verbose:                 resolveBool(set["v"] || set["verbose"], *vShort || *vLong, getenv("OP_AGENT_VERBOSE"), file.Verbose),
 
-		RuntimeSource:          strings.ToLower(strings.TrimSpace(resolveStr("runtime-source", *runtimeSource, "OP_AGENT_RUNTIME_SOURCE", file.RuntimeSource))),
-		RuntimeConfigPath:      strings.TrimSpace(resolveStr("runtime-config", *runtimeConfigPath, "OP_AGENT_RUNTIME_CONFIG", file.RuntimeConfigPath)),
-		RuntimeAllowedBinaries: resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_BINARIES"), file.RuntimeAllowedBinaries),
-		RuntimeAllowedDirs:     resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_DIRS"), file.RuntimeAllowedDirs),
-		RuntimeAllowedLogDirs:  resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_LOG_DIRS"), file.RuntimeAllowedLogDirs),
-		RuntimeAllowBinaryDirs: resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_BINARY_DIRS"), file.RuntimeAllowBinaryDirs),
-		RuntimeWSLExe:          resolveWSLExe(getenv("OP_AGENT_RUNTIME_WSL_EXE"), file.RuntimeWSLExe),
-		AgentKey:               resolveTrimmed(getenv("OP_AGENT_AGENT_KEY"), file.AgentKey),
-		RuntimeWSLUser:         resolveTrimmed(getenv("OP_AGENT_RUNTIME_WSL_USER"), file.RuntimeWSLUser),
-		StorageBinariesDir:     resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
-		StorageModelsDir:       resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
-		InstallBinariesDir:     resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
-		InstallModelsDir:       resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
-		RuntimeCachePath:       strings.TrimSpace(resolveStr("runtime-cache", *runtimeCachePath, "OP_AGENT_RUNTIME_CACHE", file.RuntimeCachePath)),
-		ConfigFilesDir:         strings.TrimSpace(resolveStr("config-files-dir", *configFilesDir, "OP_AGENT_CONFIG_FILES_DIR", file.ConfigFilesDir)),
-		RuntimeRouterBindHost:  strings.TrimSpace(resolveStr("runtime-router-bind", *runtimeRouterBindHost, "OP_AGENT_RUNTIME_ROUTER_BIND", file.RuntimeRouterBindHost)),
+		RuntimeSource:                 strings.ToLower(strings.TrimSpace(resolveStr("runtime-source", *runtimeSource, "OP_AGENT_RUNTIME_SOURCE", file.RuntimeSource))),
+		RuntimeConfigPath:             strings.TrimSpace(resolveStr("runtime-config", *runtimeConfigPath, "OP_AGENT_RUNTIME_CONFIG", file.RuntimeConfigPath)),
+		RuntimeAllowedBinaries:        resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_BINARIES"), file.RuntimeAllowedBinaries),
+		RuntimeAllowedDirs:            resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_DIRS"), file.RuntimeAllowedDirs),
+		RuntimeAllowedLogDirs:         resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_LOG_DIRS"), file.RuntimeAllowedLogDirs),
+		RuntimeAllowBinaryDirs:        resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_BINARY_DIRS"), file.RuntimeAllowBinaryDirs),
+		RuntimeWSLExe:                 resolveWSLExe(getenv("OP_AGENT_RUNTIME_WSL_EXE"), file.RuntimeWSLExe),
+		AgentKey:                      resolveTrimmed(getenv("OP_AGENT_AGENT_KEY"), file.AgentKey),
+		RuntimeWSLUser:                resolveTrimmed(getenv("OP_AGENT_RUNTIME_WSL_USER"), file.RuntimeWSLUser),
+		StorageBinariesDir:            resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
+		StorageModelsDir:              resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
+		InstallBinariesDir:            resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
+		InstallModelsDir:              resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
+		StorageListen:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_LISTEN"), file.StorageListen),
+		StorageListenPort:             resolveInt(getenv("OP_AGENT_STORAGE_LISTEN_PORT"), file.StorageListenPort),
+		StorageHFTokenEnv:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_TOKEN_ENV"), file.StorageHFTokenEnv),
+		StorageHFEndpoint:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_ENDPOINT"), file.StorageHFEndpoint),
+		StorageMaxConcurrentTransfers: resolveInt(getenv("OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS"), file.StorageMaxConcurrentTransfers),
+		StorageMaxTransferMbps:        resolveInt(getenv("OP_AGENT_STORAGE_MAX_TRANSFER_MBPS"), file.StorageMaxTransferMbps),
+		RuntimeCachePath:              strings.TrimSpace(resolveStr("runtime-cache", *runtimeCachePath, "OP_AGENT_RUNTIME_CACHE", file.RuntimeCachePath)),
+		ConfigFilesDir:                strings.TrimSpace(resolveStr("config-files-dir", *configFilesDir, "OP_AGENT_CONFIG_FILES_DIR", file.ConfigFilesDir)),
+		RuntimeRouterBindHost:         strings.TrimSpace(resolveStr("runtime-router-bind", *runtimeRouterBindHost, "OP_AGENT_RUNTIME_ROUTER_BIND", file.RuntimeRouterBindHost)),
 
 		RuntimeLogBufferBytes:      resolveInt(getenv("OP_AGENT_RUNTIME_LOG_BUFFER_BYTES"), file.RuntimeLogBufferBytes),
 		RuntimeLogBufferTotalBytes: resolveInt(getenv("OP_AGENT_RUNTIME_LOG_BUFFER_TOTAL_BYTES"), file.RuntimeLogBufferTotalBytes),
@@ -695,6 +723,15 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	}
 	if cfg.RuntimeSource == "" {
 		cfg.RuntimeSource = RuntimeSourceGateway
+	}
+	if cfg.StorageListenPort == 0 {
+		cfg.StorageListenPort = DefaultStorageListenPort
+	}
+	if cfg.StorageHFEndpoint == "" {
+		cfg.StorageHFEndpoint = DefaultStorageHFEndpoint
+	}
+	if cfg.StorageMaxConcurrentTransfers == 0 {
+		cfg.StorageMaxConcurrentTransfers = DefaultStorageMaxConcurrentTransfers
 	}
 	if cfg.RuntimeCachePath == "" {
 		cfg.RuntimeCachePath = defaultRuntimeCachePath()
@@ -1253,6 +1290,26 @@ func stripJSONLineComments(data []byte) []byte {
 	return bytes.Join(kept, []byte("\n"))
 }
 
+// Defaults of the storage-server settings.
+const (
+	DefaultStorageListenPort             = 8700
+	DefaultStorageHFEndpoint             = "https://huggingface.co"
+	DefaultStorageMaxConcurrentTransfers = 2
+)
+
+var storageHFTokenEnvRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// StorageConfigured reports whether either storage directory is set.
+func (c Config) StorageConfigured() bool {
+	return c.StorageBinariesDir != "" || c.StorageModelsDir != ""
+}
+
+// TransferCachePath is where the last known-good transfer document is cached,
+// beside the runtime cache.
+func (c Config) TransferCachePath() string {
+	return filepath.Join(filepath.Dir(c.RuntimeCachePath), "server-agent-transfers.cache.json")
+}
+
 // DiskDir is a configured storage/install directory (see sample.DiskDir).
 type DiskDir = sample.DiskDir
 
@@ -1295,6 +1352,25 @@ func (c Config) Validate() error {
 	} {
 		if d.value != "" && !filepath.IsAbs(d.value) {
 			return fmt.Errorf("%s must be an absolute path, got %q", d.key, d.value)
+		}
+	}
+	// The storage-server settings only matter (and are only checked) once a
+	// storage directory is configured.
+	if c.StorageConfigured() {
+		if c.StorageListenPort < 1 || c.StorageListenPort > 65535 {
+			return fmt.Errorf("storage_listen_port must be 1..65535, got %d", c.StorageListenPort)
+		}
+		if c.StorageMaxConcurrentTransfers < 1 || c.StorageMaxConcurrentTransfers > 16 {
+			return fmt.Errorf("storage_max_concurrent_transfers must be 1..16, got %d", c.StorageMaxConcurrentTransfers)
+		}
+		if c.StorageMaxTransferMbps < 0 {
+			return fmt.Errorf("storage_max_transfer_mbps must be >= 0, got %d", c.StorageMaxTransferMbps)
+		}
+		if c.StorageHFTokenEnv != "" && !storageHFTokenEnvRE.MatchString(c.StorageHFTokenEnv) {
+			return fmt.Errorf("storage_hf_token_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*), got %q", c.StorageHFTokenEnv)
+		}
+		if hf, err := url.Parse(c.StorageHFEndpoint); err != nil || (hf.Scheme != "http" && hf.Scheme != "https") || hf.Host == "" {
+			return fmt.Errorf("storage_hf_endpoint must be an absolute http(s) URL, got %q", c.StorageHFEndpoint)
 		}
 	}
 	u, err := url.Parse(c.GatewayURL)

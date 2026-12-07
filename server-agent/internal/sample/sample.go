@@ -103,6 +103,37 @@ type Sample struct {
 	// hold the configured storage/install directories (feature
 	// "disk_telemetry"). Absent when no directory is configured.
 	Disks []Disk `json:"disks,omitempty"`
+	// Storage reports the storage-server capabilities and live state (feature
+	// "storage_role"). Absent when no storage directory is configured.
+	Storage *StorageCaps `json:"storage,omitempty"`
+	// StorageInventory is the on-disk inventory per storage package. A pointer
+	// so that "none" still travels as [] while nil means "unchanged since the
+	// last delivery" and omits the field (the Binaries convention).
+	StorageInventory *[]StoragePackageInventory `json:"storage_inventory,omitempty"`
+}
+
+// StorageCaps describes this agent's storage-server role.
+type StorageCaps struct {
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	ListenPort             int  `json:"listen_port"`
+	Listening              bool `json:"listening"`
+	TLS                    bool `json:"tls"`
+	HFTokenConfigured      bool `json:"hf_token_configured"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+}
+
+// StoragePackageInventory lists the files of one package found on disk.
+type StoragePackageInventory struct {
+	PackageID string                 `json:"package_id"`
+	Files     []StorageFileInventory `json:"files"`
+}
+
+// StorageFileInventory is one file's relative path and size (-1 = missing).
+type StorageFileInventory struct {
+	RelPath string `json:"rel_path"`
+	Size    int64  `json:"size"`
 }
 
 // DiskDir is one configured storage/install directory: its wire Kind and the
@@ -620,6 +651,13 @@ func (s *Sample) Normalize() {
 	for i := range s.Disks {
 		if s.Disks[i].Dirs == nil {
 			s.Disks[i].Dirs = []string{}
+		}
+	}
+	if s.StorageInventory != nil {
+		for i := range *s.StorageInventory {
+			if (*s.StorageInventory)[i].Files == nil {
+				(*s.StorageInventory)[i].Files = []StorageFileInventory{}
+			}
 		}
 	}
 	for i := range s.Runtimes {

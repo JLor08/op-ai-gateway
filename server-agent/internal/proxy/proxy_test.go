@@ -760,3 +760,28 @@ func TestManagerStopDrainsOffLock(t *testing.T) {
 	releaseUpstream()
 	clientDone.Wait()
 }
+
+func TestLeafHolderReloadAndGetCertificate(t *testing.T) {
+	dir := t.TempDir()
+	h := NewLeafHolder(dir)
+	if h.Loaded() {
+		t.Fatal("Loaded() with no leaf = true")
+	}
+	if _, err := h.GetCertificate(nil); err == nil {
+		t.Fatal("GetCertificate with no leaf must error")
+	}
+	if err := h.Reload(); err == nil {
+		t.Fatal("Reload with an empty dir must error")
+	}
+	writeTestLeaf(t, dir)
+	if err := h.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if !h.Loaded() {
+		t.Fatal("Loaded() after Reload = false")
+	}
+	cert, err := h.GetCertificate(nil)
+	if err != nil || cert == nil {
+		t.Fatalf("GetCertificate = %v, %v", cert, err)
+	}
+}

@@ -154,6 +154,27 @@ func (h *certHolder) loaded() bool {
 	return h.current.Load() != nil
 }
 
+// LeafHolder is the exported face of certHolder for packages that must not
+// import proxy: main.go hands its GetCertificate and Loaded to them.
+type LeafHolder struct {
+	dir string
+	h   certHolder
+}
+
+// NewLeafHolder returns a holder for the leaf in certDir; call Reload to load it.
+func NewLeafHolder(certDir string) *LeafHolder { return &LeafHolder{dir: certDir} }
+
+// Reload (re)loads the leaf from the directory; on error the previous leaf stays.
+func (l *LeafHolder) Reload() error { return l.h.LoadFromDir(l.dir) }
+
+// GetCertificate is the tls.Config callback.
+func (l *LeafHolder) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return l.h.GetCertificate(hello)
+}
+
+// Loaded reports whether a leaf is installed.
+func (l *LeafHolder) Loaded() bool { return l.h.loaded() }
+
 // bindHost derives the listener bind address from the current leaf's own
 // identity: its first IP SAN, else its first DNS SAN. This is precisely the mesh
 // address the certificate is issued for, so the proxy binds exactly where mesh

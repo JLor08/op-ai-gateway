@@ -808,3 +808,18 @@ func TestFeaturesDeclareDiskTelemetry(t *testing.T) {
 	}
 	t.Fatal("Features does not declare disk_telemetry")
 }
+
+func TestFeaturesDeclareStorageRole(t *testing.T) {
+	if FeatureStorageRole != "storage_role" {
+		t.Fatalf("FeatureStorageRole = %q, want the wire literal storage_role", FeatureStorageRole)
+	}
+	for _, f := range Features {
+		if f.Name == FeatureStorageRole {
+			if f.Since != "0.28.0" {
+				t.Fatalf("storage_role Since = %q, want 0.28.0", f.Since)
+			}
+			return
+		}
+	}
+	t.Fatal("Features does not declare storage_role")
+}

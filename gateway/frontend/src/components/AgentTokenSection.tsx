@@ -346,6 +346,37 @@ export function buildServerAgentConfig(
   // default) means not configured. For now it only drives disk telemetry.
   "install_models_dir": "",
 
+  // Bind host of the storage-server listener. File or environment only
+  // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent
+  // derives it from its gateway-issued certificate, else loopback. Only used
+  // when storage_binaries_dir or storage_models_dir is set.
+  "storage_listen": "",
+
+  // TCP port of the storage-server listener. File or environment only
+  // (OP_AGENT_STORAGE_LISTEN_PORT), no flag. Default 8700; valid 1..65535.
+  "storage_listen_port": 8700,
+
+  // NAME of the environment variable holding the Hugging Face access token
+  // (never the token itself). File or environment only
+  // (OP_AGENT_STORAGE_HF_TOKEN_ENV), no flag. Empty (the default) means no
+  // token: only public repositories can be fetched.
+  "storage_hf_token_env": "",
+
+  // Hugging Face base URL used for storage downloads. File or environment only
+  // (OP_AGENT_STORAGE_HF_ENDPOINT), no flag. Must be an absolute http(s) URL;
+  // empty means the default https://huggingface.co.
+  "storage_hf_endpoint": "https://huggingface.co",
+
+  // Maximum parallel storage transfers. File or environment only
+  // (OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS), no flag. Default 2; valid
+  // 1..16; 0 or empty means the default.
+  "storage_max_concurrent_transfers": 2,
+
+  // Aggregate rate cap for storage transfers in Mbit/s. File or environment
+  // only (OP_AGENT_STORAGE_MAX_TRANSFER_MBPS), no flag. 0 (the default) means
+  // unlimited.
+  "storage_max_transfer_mbps": 0,
+
   // Skip TLS certificate verification. Self-signed dev gateways only. Default false.
   "tls_insecure": false,
 
