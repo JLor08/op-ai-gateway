@@ -105,7 +105,7 @@ func (s *Service) generateNetbirdSetupKey(ctx context.Context, cfg NetbirdConfig
 // linkage (peer_id="", connected=false; domain unchanged — never-clear-domain). A
 // NetBird error there is Debug-logged and never aborts key generation.
 func (s *Service) RegenerateNetbirdKey(ctx context.Context, principal auth.Token, serverID string) (key string, command string, err error) {
-	server, err := s.authorizeServer(ctx, principal, serverID)
+	server, err := s.authorizeServerInfra(ctx, principal, serverID)
 	if err != nil {
 		return "", "", err
 	}

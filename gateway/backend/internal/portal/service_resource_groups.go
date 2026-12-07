@@ -674,7 +674,7 @@ func (s *Service) SetResourceGroupServers(ctx context.Context, principal auth.To
 		if currentSet[sid] {
 			continue
 		}
-		srv, err := s.authorizeServer(ctx, principal, sid)
+		srv, err := s.authorizeServerInfra(ctx, principal, sid)
 		if err != nil {
 			return ResourceGroupDTO{}, ErrResourceGroupServerForbidden
 		}
@@ -722,9 +722,18 @@ func (s *Service) ResourceGroupServerCandidates(ctx context.Context, principal a
 		}
 		servers = all
 	} else {
+		// Gather by the union of both manage sets, then let the infra gate
+		// (the one SetResourceGroupServers applies) decide per server.
 		manageGroups, err := s.serverManageGroupIDs(ctx, principal)
 		if err != nil {
 			return nil, err
+		}
+		storageGroups, err := s.storageManageGroupIDs(ctx, principal)
+		if err != nil {
+			return nil, err
+		}
+		for gid := range storageGroups {
+			manageGroups[gid] = true
 		}
 		groupIDs := make([]string, 0, len(manageGroups))
 		for gid := range manageGroups {
@@ -757,6 +766,14 @@ func (s *Service) ResourceGroupServerCandidates(ctx context.Context, principal a
 	for _, srv := range servers {
 		if srv.SystemGroupID != rg.SystemGroupID {
 			continue
+		}
+		if !isSystem(principal) {
+			if _, err := s.authorizeServerInfra(ctx, principal, srv.ID); err != nil {
+				if errors.Is(err, ErrServerNotFound) || errors.Is(err, ErrServerRoleRightMissing) {
+					continue
+				}
+				return nil, err
+			}
 		}
 		out = append(out, ResourceGroupServerRefDTO{ID: srv.ID, Name: srv.Name})
 	}

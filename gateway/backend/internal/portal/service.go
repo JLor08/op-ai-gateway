@@ -1738,12 +1738,14 @@ type ServerDTO struct {
 	Domain string `json:"domain"`
 	// ServerPathSuffix is an optional URL path segment appended to the origin
 	// (scheme://domain:port) when composing the reachable base URL. Empty = none.
-	ServerPathSuffix string           `json:"server_path_suffix"`
-	Status           string           `json:"status"`
-	HealthStatus     string           `json:"health_status"`
-	Owners           []ServerOwnerDTO `json:"owners"`
-	LastSeenAt       *time.Time       `json:"last_seen_at"`
-	CreatedAt        time.Time        `json:"created_at"`
+	ServerPathSuffix string `json:"server_path_suffix"`
+	// Roles are the roles the server carries (ai, storage), canonical order.
+	Roles        []string         `json:"roles"`
+	Status       string           `json:"status"`
+	HealthStatus string           `json:"health_status"`
+	Owners       []ServerOwnerDTO `json:"owners"`
+	LastSeenAt   *time.Time       `json:"last_seen_at"`
+	CreatedAt    time.Time        `json:"created_at"`
 	// NetBird integration. NetbirdEnabled marks the server as a NetBird peer;
 	// NetbirdSetupKeyID / NetbirdGroupID / NetbirdPeerID / NetbirdConnected surface
 	// the enrolled + synced state (a non-secret reference — the tracking-group id is
@@ -4391,6 +4393,9 @@ func (s *Service) ListServers(ctx context.Context, principal auth.Token) (Server
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
 	out := make([]ServerDTO, 0, len(servers))
 	for _, srv := range servers {
+		if !srv.HasRole(routing.ServerRoleAI) {
+			continue
+		}
 		dto, err := s.serverDTOWith(ctx, principal, srv, values, settingsOK)
 		if err != nil {
 			return ServerListResponse{}, err
@@ -4468,7 +4473,7 @@ func (s *Service) CreateServer(ctx context.Context, principal auth.Token, req Cr
 	// Admin-group linkage (Phase B, spec 2026-08-10): validated LAST among the
 	// request-shape checks, still strictly BEFORE the server row is created --
 	// see the function doc.
-	adminGroupIDs, systemGroupID, err := s.validateAdminGroupIDs(ctx, principal, req.AdminGroupIDs, req.SystemGroupID)
+	adminGroupIDs, systemGroupID, err := s.validateAdminGroupIDs(ctx, principal, req.AdminGroupIDs, req.SystemGroupID, []string{routing.ServerRoleAI})
 	if err != nil {
 		return ServerDTO{}, err
 	}
@@ -4598,7 +4603,7 @@ func (s *Service) CreateServer(ctx context.Context, principal auth.Token, req Cr
 }
 
 func (s *Service) GetServer(ctx context.Context, principal auth.Token, id string) (ServerDTO, error) {
-	server, err := s.authorizeServer(ctx, principal, id)
+	server, err := s.authorizeServerView(ctx, principal, id)
 	if err != nil {
 		return ServerDTO{}, err
 	}
@@ -4606,7 +4611,7 @@ func (s *Service) GetServer(ctx context.Context, principal auth.Token, id string
 }
 
 func (s *Service) UpdateServer(ctx context.Context, principal auth.Token, id string, req UpdateServerRequest) (ServerDTO, error) {
-	server, err := s.authorizeServer(ctx, principal, id)
+	server, err := s.authorizeServerInfra(ctx, principal, id)
 	if err != nil {
 		return ServerDTO{}, err
 	}
@@ -4845,11 +4850,11 @@ func (s *Service) UpdateServer(ctx context.Context, principal auth.Token, id str
 // UNGROUPED legacy server (SystemGroupID=="") gets its first link -- once
 // set, the guard above holds it fixed on every later call.
 func (s *Service) SetServerAdminGroups(ctx context.Context, principal auth.Token, id string, groupIDs []string) (ServerDTO, error) {
-	server, err := s.authorizeServer(ctx, principal, id)
+	server, err := s.authorizeServerInfra(ctx, principal, id)
 	if err != nil {
 		return ServerDTO{}, err
 	}
-	ids, systemGroupID, err := s.validateAdminGroupIDs(ctx, principal, groupIDs, "")
+	ids, systemGroupID, err := s.validateAdminGroupIDs(ctx, principal, groupIDs, "", serverRolesOf(server))
 	if err != nil {
 		return ServerDTO{}, err
 	}
@@ -4914,7 +4919,7 @@ func (s *Service) ServerAdminGroupCandidates(ctx context.Context, principal auth
 		}
 		groups = all
 	} else {
-		manageGroups, err := s.serverManageGroupIDs(ctx, principal)
+		manageGroups, err := s.manageGroupsForRoles(ctx, principal, []string{routing.ServerRoleAI})
 		if err != nil {
 			return nil, err
 		}
@@ -4998,7 +5003,7 @@ func (s *Service) reconcileServerPeerName(ctx context.Context, id, peerID, serve
 // NetBird call is best-effort + timeout-bounded: a failure is reported via the
 // returned netbirdCleanupFailed flag but NEVER fails the row delete.
 func (s *Service) DeleteServer(ctx context.Context, principal auth.Token, id string, deletePeer bool) (bool, error) {
-	server, err := s.authorizeServer(ctx, principal, id)
+	server, err := s.authorizeServerInfra(ctx, principal, id)
 	if err != nil {
 		return false, err
 	}
@@ -5077,7 +5082,7 @@ const netbirdCallTimeout = 15 * time.Second
 // columns (the section always edits them together), so it never clobbers a
 // sibling column.
 func (s *Service) SetServerEnergyConfig(ctx context.Context, principal auth.Token, id string, estimatedWatts, idleWatts, pricePerKwh, pue float64, priceUnit string) (ServerDTO, error) {
-	if _, err := s.authorizeServer(ctx, principal, id); err != nil {
+	if _, err := s.authorizeServerInfra(ctx, principal, id); err != nil {
 		return ServerDTO{}, err
 	}
 	if estimatedWatts < 0 || idleWatts < 0 || pricePerKwh < 0 || pue < 0 {
@@ -5106,38 +5111,14 @@ func (s *Service) SetServerEnergyConfig(ctx context.Context, principal auth.Toke
 // mappings via authorizeApplication/authorizeMapping) is re-scoped uniformly
 // by this rewrite.
 func (s *Service) authorizeServer(ctx context.Context, principal auth.Token, id string) (routing.AIServer, error) {
-	server, err := s.routes.AIServerByID(ctx, id)
+	server, access, err := s.loadServerAccess(ctx, principal, id)
 	if err != nil {
+		return routing.AIServer{}, err
+	}
+	if !server.HasRole(routing.ServerRoleAI) || !access.AI {
 		return routing.AIServer{}, ErrServerNotFound
 	}
-	if isSystem(principal) {
-		return server, nil
-	}
-	owners, err := s.routes.ServerOwners(ctx, id)
-	if err != nil {
-		return routing.AIServer{}, err
-	}
-	for _, ownerID := range owners {
-		if ownerID == principal.UserID {
-			return server, nil
-		}
-	}
-	groupIDs, err := s.routes.ServerAdminGroups(ctx, id)
-	if err != nil {
-		return routing.AIServer{}, err
-	}
-	if len(groupIDs) > 0 {
-		manageGroups, err := s.serverManageGroupIDs(ctx, principal)
-		if err != nil {
-			return routing.AIServer{}, err
-		}
-		for _, gid := range groupIDs {
-			if manageGroups[gid] {
-				return server, nil
-			}
-		}
-	}
-	return routing.AIServer{}, ErrServerNotFound
+	return server, nil
 }
 
 // serverPerfHistoryCap bounds how many telemetry samples a single history read
@@ -5148,7 +5129,7 @@ const serverPerfHistoryCap = 2000
 // the window, owner/admin-gated via authorizeServer (no existence leak). The
 // store decimates to serverPerfHistoryCap; the handler decimates no further.
 func (s *Service) ServerPerfHistory(ctx context.Context, principal auth.Token, serverID string, window time.Duration) ([]routing.TelemetrySample, error) {
-	if _, err := s.authorizeServer(ctx, principal, serverID); err != nil {
+	if _, err := s.authorizeServerView(ctx, principal, serverID); err != nil {
 		return nil, err
 	}
 	if window <= 0 {
@@ -5167,7 +5148,7 @@ const serverAvailabilityHistoryCap = 20000
 // owner/admin-gated via authorizeServer (no existence leak). The store applies a
 // transition-preserving reduction, so the result is small.
 func (s *Service) ServerAvailability(ctx context.Context, principal auth.Token, serverID string, window time.Duration) ([]routing.ServerAvailabilitySample, error) {
-	if _, err := s.authorizeServer(ctx, principal, serverID); err != nil {
+	if _, err := s.authorizeServerView(ctx, principal, serverID); err != nil {
 		return nil, err
 	}
 	if window <= 0 {
@@ -5182,7 +5163,7 @@ func (s *Service) ServerAvailability(ctx context.Context, principal auth.Token, 
 // owner/admin-gated via authorizeServer (no existence leak). found==false means
 // no ServerAgent has reported hardware yet.
 func (s *Service) ServerHardware(ctx context.Context, principal auth.Token, serverID string) (routing.ServerHardware, bool, error) {
-	if _, err := s.authorizeServer(ctx, principal, serverID); err != nil {
+	if _, err := s.authorizeServerView(ctx, principal, serverID); err != nil {
 		return routing.ServerHardware{}, false, err
 	}
 	return s.routes.ServerHardwareByServer(ctx, serverID)
@@ -5223,8 +5204,11 @@ func (s *Service) validateOwnerIDs(ctx context.Context, ids []string) ([]string,
 // cross-check, CreateServerRequest.SystemGroupID), that resolved root must
 // equal it too. Returns the deduped ids (order preserved) and the resolved
 // systemGroupID.
-func (s *Service) validateAdminGroupIDs(ctx context.Context, principal auth.Token, rawIDs []string, systemGroupHint string) ([]string, string, error) {
-	return s.validateAdminGroupScope(ctx, principal, rawIDs, systemGroupHint, s.serverManageGroupIDs, adminGroupSentinels{
+func (s *Service) validateAdminGroupIDs(ctx context.Context, principal auth.Token, rawIDs []string, systemGroupHint string, roles []string) ([]string, string, error) {
+	manageGroups := func(ctx context.Context, p auth.Token) (map[string]bool, error) {
+		return s.manageGroupsForRoles(ctx, p, roles)
+	}
+	return s.validateAdminGroupScope(ctx, principal, rawIDs, systemGroupHint, manageGroups, adminGroupSentinels{
 		Required:       ErrServerAdminGroupRequired,
 		Invalid:        ErrServerAdminGroupInvalid,
 		ParentMismatch: ErrServerAdminGroupParentMismatch,
@@ -5405,6 +5389,7 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 		AdminGroups:                 adminGroups,
 		SystemGroupID:               server.SystemGroupID,
 		SystemGroupName:             systemGroupName,
+		Roles:                       serverRolesOf(server),
 		NetbirdIP:                   server.NetbirdIP,
 		LANAddress:                  server.LANAddress,
 		LANBindOnly:                 server.LANBindOnly,

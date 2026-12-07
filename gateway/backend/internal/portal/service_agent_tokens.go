@@ -24,7 +24,7 @@ type GenerateAgentTokenResponse struct {
 }
 
 func (s *Service) GenerateAgentToken(ctx context.Context, principal auth.Token, serverID string) (GenerateAgentTokenResponse, error) {
-	server, err := s.authorizeServer(ctx, principal, serverID)
+	server, err := s.authorizeServerInfra(ctx, principal, serverID)
 	if err != nil {
 		return GenerateAgentTokenResponse{}, err
 	}
@@ -51,7 +51,7 @@ func (s *Service) GenerateAgentToken(ctx context.Context, principal auth.Token, 
 }
 
 func (s *Service) AgentTokenStatus(ctx context.Context, principal auth.Token, serverID string) (AgentTokenDTO, error) {
-	server, err := s.authorizeServer(ctx, principal, serverID)
+	server, err := s.authorizeServerView(ctx, principal, serverID)
 	if err != nil {
 		return AgentTokenDTO{}, err
 	}
@@ -66,7 +66,7 @@ func (s *Service) AgentTokenStatus(ctx context.Context, principal auth.Token, se
 }
 
 func (s *Service) RevokeAgentToken(ctx context.Context, principal auth.Token, serverID string) error {
-	server, err := s.authorizeServer(ctx, principal, serverID)
+	server, err := s.authorizeServerInfra(ctx, principal, serverID)
 	if err != nil {
 		return err
 	}

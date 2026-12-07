@@ -2064,7 +2064,7 @@ func (s *Service) SetServerCertificateOverride(ctx context.Context, token auth.T
 	default:
 		return ServerDTO{}, ErrCertInvalid
 	}
-	server, err := s.authorizeServer(ctx, token, serverID)
+	server, err := s.authorizeServerInfra(ctx, token, serverID)
 	if err != nil {
 		return ServerDTO{}, err
 	}
@@ -2091,7 +2091,7 @@ func (s *Service) SetServerHTTPSSwitchOverride(ctx context.Context, token auth.T
 	default:
 		return ServerDTO{}, ErrCertInvalid
 	}
-	server, err := s.authorizeServer(ctx, token, serverID)
+	server, err := s.authorizeServerInfra(ctx, token, serverID)
 	if err != nil {
 		return ServerDTO{}, err
 	}

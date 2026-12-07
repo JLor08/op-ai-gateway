@@ -467,6 +467,7 @@ var portalServerErrRows = []errRow{
 	{err: portal.ErrServerAdminGroupInvalid, status: http.StatusBadRequest, code: "server.admin_group_invalid", msg: "admin group is invalid"},
 	{err: portal.ErrServerAdminGroupParentMismatch, status: http.StatusBadRequest, code: "server.admin_group_parent_mismatch", msg: "admin groups must share one parent system group"},
 	{err: portal.ErrServerForbidden, status: http.StatusForbidden, code: "server.forbidden", msg: "not allowed"},
+	{err: portal.ErrServerRoleRightMissing, status: http.StatusForbidden, code: "server.role_right_missing", msg: "the right for one of the server roles is missing"},
 	{err: portal.ErrNetbirdModuleDisabled, status: http.StatusConflict, code: "netbird.module_disabled", msg: "netbird module is not enabled"},
 	{err: portal.ErrNetbirdPeerInUse, status: http.StatusConflict, code: "netbird.peer_in_use", msg: "netbird peer is already linked to another server"},
 	{err: portal.ErrNetbirdPeerNotManaged, status: http.StatusConflict, code: "netbird.peer_not_managed", msg: "netbird peer is not managed by the gateway"},
