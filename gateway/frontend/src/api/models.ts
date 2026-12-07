@@ -289,8 +289,9 @@ export type PortalModelMapping = {
   audio_concurrency_limit?: string;
   audio_metrics_updated_at?: string | null;
   // The stored reasoning row (ModelMappingDTO.Reasoning), absent when there is
-  // none: unknown, or "automatisch" with nothing probed yet. Empty `levels` is
-  // an explicit "kein Reasoning". A llama_cpp_props row's checked_at moves only
+  // none: unknown, or "automatisch" with nothing probed yet -- except on a
+  // Strata mapping, which then reports its built-in levels (source 'builtin').
+  // Empty `levels` is an explicit "kein Reasoning". A llama_cpp_props row's checked_at moves only
   // when the probed levels change, so it is when they were detected.
   reasoning?: MappingReasoning;
 };
@@ -302,7 +303,9 @@ export type MappingReasoning = {
   levels: ReasoningLevel[];
   // '' when no default is set: a request naming no level sends none.
   default: ReasoningLevel | '';
-  // 'manual' or 'llama_cpp_props'; a string so a future source still reads.
+  // 'manual' or 'llama_cpp_props' for a stored row; 'builtin' (read-only,
+  // never stored) for a Strata mapping without a row, whose built-in levels
+  // apply. A string so a future source still reads.
   source: string;
   checked_at?: string;
 };
@@ -313,7 +316,7 @@ export type MappingReasoning = {
  * overwrites, 'none' a manual row with empty levels ("kein Reasoning"), 'auto'
  * deletes the row so the /props probe's value applies again; 'auto' is
  * accepted on every mapping, 'levels'/'none' only on a
- * llama_cpp/vllm/llama_swap one (400 mapping.reasoning_unsupported_kind
+ * llama_cpp/vllm/llama_swap/strata one (400 mapping.reasoning_unsupported_kind
  * elsewhere). Invalid levels are a 400 mapping.reasoning_invalid with a
  * German message.
  */

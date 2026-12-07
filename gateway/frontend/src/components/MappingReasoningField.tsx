@@ -26,8 +26,9 @@ export type ReasoningFormState = {
 /**
  * The field's seed from the mapping's stored reasoning row: no row is
  * 'auto'; a manual row is 'none' when its levels are empty and 'levels'
- * otherwise; a probed row is 'auto' (the probe's value applies), with its
- * levels pre-filled so switching to "Stufen festlegen" starts from them.
+ * otherwise; a probed row, or a Strata mapping's built-in setting (source
+ * 'builtin', never stored), is 'auto' (that value applies), with its levels
+ * pre-filled so switching to "Stufen festlegen" starts from them.
  */
 export function reasoningFormSeed(row: PortalModelMapping | null): ReasoningFormState {
   const stored = row?.reasoning;
@@ -78,24 +79,35 @@ export function reasoningIncomplete(state: ReasoningFormState): boolean {
  * The source hint under the mode select, from the STORED row rather than the
  * current choice: "automatisch erkannt (llama.cpp) · erkannt am <date>" for a
  * probed row (its checked_at moves only when the probed levels change),
- * "manuell" for a manual row, and what to do when nothing is on file.
+ * "manuell" for a manual row, „Strata-Standard“ for a Strata mapping's
+ * built-in setting, and what to do when nothing is on file.
  */
 function sourceHint(row: PortalModelMapping | null, t: Translation): string {
   const stored = row?.reasoning;
   if (!stored) return t.mappingReasoningUnknownHint;
   if (stored.source === 'manual') return t.mappingReasoningSourceManual;
+  if (stored.source === 'builtin') return t.mappingReasoningSourceBuiltin;
   return t.mappingReasoningSourceProbed(formatDate(stored.checked_at, '—'));
 }
 
-/** The probed levels, labelled, with the default marked. */
+/** The levels, labelled, with the default marked. */
+function levelLabels(levels: readonly ReasoningLevel[], def: string, t: Translation): string {
+  return sortReasoningLevels(levels)
+    .map((l) => {
+      const label = reasoningLevelLabel(l, t);
+      return l === def ? t.mappingReasoningDefaultMark(label) : label;
+    })
+    .join(', ');
+}
+
+/** The probed or built-in levels under "automatisch". */
 function detectedText(row: PortalModelMapping | null, t: Translation): string {
   const stored = row?.reasoning;
+  if (stored?.source === 'builtin') {
+    return t.mappingReasoningBuiltinLevels(levelLabels(stored.levels, stored.default, t));
+  }
   if (!stored || stored.levels.length === 0) return t.mappingReasoningDetectedNone;
-  const labels = sortReasoningLevels(stored.levels).map((l) => {
-    const label = reasoningLevelLabel(l, t);
-    return l === stored.default ? t.mappingReasoningDefaultMark(label) : label;
-  });
-  return t.mappingReasoningDetected(labels.join(', '));
+  return t.mappingReasoningDetected(levelLabels(stored.levels, stored.default, t));
 }
 
 /**
@@ -138,7 +150,9 @@ export function MappingReasoningField({
     onChange({ ...value, mode });
   }
 
-  const showDetected = value.mode === 'auto' && row?.reasoning?.source === 'llama_cpp_props';
+  const autoSource = row?.reasoning?.source;
+  const showDetected =
+    value.mode === 'auto' && (autoSource === 'llama_cpp_props' || autoSource === 'builtin');
   return (
     <Box sx={{ display: 'grid', gap: 1 }}>
       <SelectField

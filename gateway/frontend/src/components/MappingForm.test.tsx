@@ -1510,6 +1510,37 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       }
     });
 
+    it('shows the built-in Strata levels with the Strata default hint', async () => {
+      const builtin = () =>
+        makeMapping({
+          reasoning: { levels: ['off', 'low', 'medium', 'high'], default: '', source: 'builtin' },
+        });
+      const { submitted } = renderForm({ row: builtin(), reasoningKind: 'strata' });
+      expect(modeSelect().textContent).toBe(t.mappingReasoningModeAuto);
+      expect(screen.getByText(t.mappingReasoningSourceBuiltin)).toBeTruthy();
+      const labels = [
+        t.reasoningLevelOff,
+        t.reasoningLevelLow,
+        t.reasoningLevelMedium,
+        t.reasoningLevelHigh,
+      ].join(', ');
+      expect(screen.getByText(t.mappingReasoningBuiltinLevels(labels))).toBeTruthy();
+      expect(screen.queryByText(t.mappingReasoningUnknownHint)).toBeNull();
+      // Left on automatisch, the built-in set is never pinned as a manual row.
+      await save();
+      expect(submitted[0]).not.toHaveProperty('reasoning');
+      cleanup();
+
+      // "Stufen festlegen" starts from the built-in levels, without a default.
+      const second = renderForm({ row: builtin(), reasoningKind: 'strata' });
+      await pickOption(t.mappingReasoning, t.mappingReasoningModeLevels);
+      await save();
+      expect(second.submitted[0].reasoning).toEqual({
+        mode: 'levels',
+        levels: ['off', 'low', 'medium', 'high'],
+      });
+    });
+
     it('sends no reasoning when unchanged', async () => {
       // A probed set left on automatisch is not pinned as a manual row.
       const first = renderForm({ row: probed(), reasoningKind: 'llama_cpp' });
