@@ -21,10 +21,33 @@ import (
 // request plus its safety margin on top of other jobs' reservations.
 var ErrInsufficientSpace = errors.New("diskspace: insufficient free space")
 
-const (
-	partitionTTL     = 5 * time.Minute
-	partitionTimeout = 5 * time.Second
-)
+// ErrSpaceUnknown is returned by Reserve when the free-space or volume lookup
+// does not answer in time (e.g. a hung network mount).
+var ErrSpaceUnknown = errors.New("diskspace: free space could not be determined in time")
+
+// lookupTimeout bounds Reserve's free and volumeOf calls.
+var lookupTimeout = 5 * time.Second
+
+func bounded[T any](fn func() (T, error)) (T, error) {
+	type result struct {
+		v   T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := fn()
+		ch <- result{v, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-time.After(lookupTimeout):
+		var zero T
+		return zero, ErrSpaceUnknown
+	}
+}
+
+const partitionTTL = 5 * time.Minute
 
 // Free reports the free bytes on the volume holding path.
 func Free(path string) (uint64, error) {
@@ -71,23 +94,39 @@ func mountContains(mount, path string) bool {
 	return strings.HasPrefix(p, m)
 }
 
+// Injectable for tests.
 var (
-	partMu     sync.Mutex
-	partMounts []string
-	partLoaded time.Time
-	partOK     bool
+	partitionsFn = func() ([]string, error) {
+		parts, err := disk.Partitions(false)
+		mounts := make([]string, 0, len(parts))
+		for _, p := range parts {
+			mounts = append(mounts, p.Mountpoint)
+		}
+		return mounts, err
+	}
+	partitionTimeout = 5 * time.Second
+	partMu           sync.Mutex
+	partMounts       []string
+	partLoaded       time.Time // last successful load
+	partOK           bool
+	partRetryAt      time.Time // no new attempt before this after a failure
+	partInflight     bool      // a fetch is still outstanding
 )
 
 // partitionMounts returns the mount points, cached for partitionTTL. The
 // gopsutil call takes no context and can hang on a dead network mount, so it
-// runs off-thread with a timeout; on failure the stale cache is used.
+// runs off-thread with a timeout. Only one fetch is ever outstanding; other
+// callers get the stale cache (possibly nil) at once, and a failed or timed
+// out fetch is not retried before another partitionTTL has passed.
 func partitionMounts() []string {
 	partMu.Lock()
-	if partOK && time.Since(partLoaded) < partitionTTL {
+	now := time.Now()
+	if (partOK && now.Sub(partLoaded) < partitionTTL) || partInflight || now.Before(partRetryAt) {
 		m := partMounts
 		partMu.Unlock()
 		return m
 	}
+	partInflight = true
 	partMu.Unlock()
 
 	type result struct {
@@ -96,27 +135,29 @@ func partitionMounts() []string {
 	}
 	ch := make(chan result, 1)
 	go func() {
-		parts, err := disk.Partitions(false)
-		mounts := make([]string, 0, len(parts))
-		for _, p := range parts {
-			mounts = append(mounts, p.Mountpoint)
+		mounts, err := partitionsFn()
+		partMu.Lock()
+		partInflight = false
+		if err != nil {
+			partRetryAt = time.Now().Add(partitionTTL)
+		} else {
+			partMounts, partLoaded, partOK, partRetryAt = mounts, time.Now(), true, time.Time{}
 		}
+		partMu.Unlock()
 		ch <- result{mounts, err}
 	}()
 	select {
-	case r := <-ch:
-		partMu.Lock()
-		defer partMu.Unlock()
-		if r.err != nil {
-			return partMounts
-		}
-		partMounts, partLoaded, partOK = r.mounts, time.Now(), true
-		return partMounts
+	case <-ch:
 	case <-time.After(partitionTimeout):
 		partMu.Lock()
-		defer partMu.Unlock()
-		return partMounts
+		if partInflight { // still hung: back off for a TTL
+			partRetryAt = time.Now().Add(partitionTTL)
+		}
+		partMu.Unlock()
 	}
+	partMu.Lock()
+	defer partMu.Unlock()
+	return partMounts
 }
 
 // VolumeOf returns the mount point of the volume holding path, or path itself
@@ -154,8 +195,14 @@ func NewReservations(free func(string) (uint64, error), volumeOf func(string) st
 // that volume is below bytes plus SafetyMargin(bytes). A repeated Reserve for
 // the same job replaces its earlier claim.
 func (r *Reservations) Reserve(jobID, dir string, bytes int64) error {
-	vol := r.volumeOf(dir)
-	free, err := r.free(dir)
+	if bytes < 0 {
+		return fmt.Errorf("diskspace: negative reservation %d", bytes)
+	}
+	vol, err := bounded(func() (string, error) { return r.volumeOf(dir), nil })
+	if err != nil {
+		return err
+	}
+	free, err := bounded(func() (uint64, error) { return r.free(dir) })
 	if err != nil {
 		return err
 	}

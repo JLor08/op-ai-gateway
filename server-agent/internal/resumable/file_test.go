@@ -106,7 +106,7 @@ func TestResumableStateWriteIsAtomic(t *testing.T) {
 	var tmps []string
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if strings.Contains(e.Name(), ".tmp") && e.Name() != ".f.bin.state.tmp123" {
+		if strings.Contains(e.Name(), ".tmp") {
 			tmps = append(tmps, e.Name())
 		}
 	}
@@ -205,5 +205,47 @@ func TestResumableStaysInsideRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(outside); err == nil {
 		t.Fatal("file created outside root")
+	}
+}
+
+func TestResumableRejectsBadRel(t *testing.T) {
+	root, dir := newRoot(t)
+	for _, rel := range []string{"", `a\b.bin`, filepath.Join(dir, "abs.bin"), "/abs.bin"} {
+		if f, err := OpenIn(root, rel); err == nil {
+			_ = f.Close()
+			t.Errorf("OpenIn(%q) succeeded", rel)
+		}
+		if err := RemoveIn(root, rel); err == nil && (rel == "" || strings.Contains(rel, `\`)) {
+			t.Errorf("RemoveIn(%q) succeeded", rel)
+		}
+	}
+}
+
+func TestResumableSymlinkEscapeRefused(t *testing.T) {
+	root, dir := newRoot(t)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(dir, "link")); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	if f, err := OpenIn(root, "link/f.bin"); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenIn followed a symlink out of the root")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "f.bin")); err == nil {
+		t.Fatal("file created outside root")
+	}
+}
+
+func TestResumableRemoveSweepsTemps(t *testing.T) {
+	root, dir := newRoot(t)
+	tmp := filepath.Join(dir, ".f.bin.state.tmpabc")
+	if err := os.WriteFile(tmp, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveIn(root, "f.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("temp survived: %v", err)
 	}
 }

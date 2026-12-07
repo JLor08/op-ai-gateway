@@ -19,6 +19,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"strings"
 )
 
 const stateSuffix = ".state"
@@ -40,11 +41,17 @@ type File struct {
 	offset int64
 }
 
-// OpenIn opens or creates rel inside root. When a valid checkpoint exists the
+// OpenIn opens or creates rel inside root. rel is slash-separated (a
+// backslash is rejected on every platform) and must stay inside root; stale
+// checkpoint temp files of rel are removed. When a valid checkpoint exists the
 // data is truncated to the checkpointed offset and the digest restored; any
 // other state (no checkpoint, unreadable or corrupt checkpoint, offset past
 // the end of the file) starts over at offset 0 with the file truncated.
 func OpenIn(root *os.Root, rel string) (*File, error) {
+	if err := checkRel(rel); err != nil {
+		return nil, err
+	}
+	sweepTemps(root, rel)
 	f, err := root.OpenFile(rel, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
@@ -72,6 +79,31 @@ func OpenIn(root *os.Root, rel string) (*File, error) {
 		return nil, err
 	}
 	return &File{root: root, rel: rel, f: f, h: h, offset: offset}, nil
+}
+
+func checkRel(rel string) error {
+	if rel == "" || strings.Contains(rel, "\\") {
+		return fmt.Errorf("resumable: invalid relative path %q (slash-separated, non-empty)", rel)
+	}
+	return nil
+}
+
+// sweepTemps removes leftover ".<name>.state.tmp*" files from crashed
+// checkpoints. Best effort.
+func sweepTemps(root *os.Root, rel string) {
+	dir := path.Dir(rel)
+	prefix := "." + path.Base(rel) + stateSuffix + ".tmp"
+	d, err := root.Open(dir)
+	if err != nil {
+		return
+	}
+	names, _ := d.Readdirnames(-1)
+	_ = d.Close()
+	for _, n := range names {
+		if strings.HasPrefix(n, prefix) {
+			_ = root.Remove(path.Join(dir, n))
+		}
+	}
 }
 
 func fileSize(f *os.File) (int64, error) {
@@ -163,9 +195,13 @@ func writeAtomic(root *os.Root, rel string, b []byte) (err error) {
 // Close closes the data file. It does not checkpoint.
 func (f *File) Close() error { return f.f.Close() }
 
-// RemoveIn deletes the data file and its state file; absent files are not an
-// error.
+// RemoveIn deletes the data file, its state file and stale checkpoint temp
+// files; absent files are not an error. rel follows the OpenIn contract.
 func RemoveIn(root *os.Root, rel string) error {
+	if err := checkRel(rel); err != nil {
+		return err
+	}
+	sweepTemps(root, rel)
 	var first error
 	for _, n := range []string{rel, rel + stateSuffix} {
 		if err := root.Remove(n); err != nil && !errors.Is(err, fs.ErrNotExist) && first == nil {
