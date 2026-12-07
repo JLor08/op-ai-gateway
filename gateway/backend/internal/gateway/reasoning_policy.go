@@ -18,7 +18,8 @@ import (
 // Strata mapping without a row the built-in Strata set, see reasoningFor):
 //
 //   - levels set: routing.ResolveReasoningLevel picks the level -- the
-//     request mapped onto the levels (exact match, off without an off level
+//     request (after the kind's routing.KindRequestAlias: Strata reads
+//     minimal as off) mapped onto the levels (exact match, off without an off level
 //     to the lowest level, else the nearest level, the higher one on a tie),
 //     or, when nothing is requested or the request is no known level, the
 //     mapping's default. It is sent through chat_template_kwargs
@@ -62,7 +63,7 @@ func (s *Server) applyReasoningPolicy(ctx context.Context, target routing.Target
 	if !ok {
 		return
 	}
-	applied, ok := routing.ResolveReasoningLevel(requested, rs)
+	applied, ok := routing.ResolveReasoningLevel(routing.KindRequestAlias(targetReasoningKind(target), requested), rs)
 	if !ok {
 		return
 	}

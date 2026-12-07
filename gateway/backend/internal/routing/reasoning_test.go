@@ -240,6 +240,33 @@ func TestKindRewritesEffortInPlace(t *testing.T) {
 	}
 }
 
+// TestKindRequestAlias pins the per-kind request alias: Strata groups
+// none/minimal as one level (no thinking; DETAILS.md at the pinned commit), so
+// a requested minimal is off for a Strata kind before it is mapped; every
+// other kind and every other level is left as requested.
+func TestKindRequestAlias(t *testing.T) {
+	for _, tc := range []struct{ kind, requested, want string }{
+		{ProviderStrata, "minimal", "off"},
+		{ProviderStrata, " Minimal ", "off"},
+		{ProviderStrata, "low", "low"},
+		{ProviderStrata, "none", "none"},
+		{ProviderStrata, "", ""},
+		{ProviderStrata, "turbo", "turbo"},
+		{ProviderLlamaCPP, "minimal", "minimal"},
+		{ProviderVLLM, "minimal", "minimal"},
+		{"", "minimal", "minimal"},
+	} {
+		if got := KindRequestAlias(tc.kind, tc.requested); got != tc.want {
+			t.Errorf("KindRequestAlias(%q, %q) = %q, want %q", tc.kind, tc.requested, got, tc.want)
+		}
+	}
+	// Mapped through the built-in Strata levels, minimal is off.
+	rs, _ := BuiltinReasoningForKind(ProviderStrata)
+	if got, ok := ResolveReasoningLevel(KindRequestAlias(ProviderStrata, "minimal"), rs); !ok || got != "off" {
+		t.Errorf("Strata minimal resolves to %q (ok=%v), want off", got, ok)
+	}
+}
+
 func TestEffectiveMappingKind(t *testing.T) {
 	agent := Application{Type: ProviderServerAgent}
 	for _, tc := range []struct {

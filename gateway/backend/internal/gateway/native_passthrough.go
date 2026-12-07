@@ -825,6 +825,7 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 			lookup:          func() (routing.ReasoningSetting, bool) { return s.reasoningFor(r.Context(), rel.target) },
 			defaultApplies:  nativeEffortDefaultApplies(rel.pfReq.APIFlavor),
 			offTopLevelNone: targetTakesTopLevelNoneForOff(rel.target),
+			kind:            targetReasoningKind(rel.target),
 			write:           nativeEffortWriteFormat(rel.target, rel.pfReq.APIFlavor),
 		})
 		if effortErr != nil {

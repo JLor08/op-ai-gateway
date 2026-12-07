@@ -125,10 +125,18 @@ func TestNativeStrataMessagesEffort(t *testing.T) {
 		},
 		{
 			name:   "a client kwargs reasoning_effort moves into output_config.effort",
-			client: strataMessagesBody("", "", `,"chat_template_kwargs":{"reasoning_effort":"minimal"}`),
+			client: strataMessagesBody("", "", `,"chat_template_kwargs":{"reasoning_effort":"medium"}`),
 			edit: func(m map[string]any) {
 				delete(m, "chat_template_kwargs")
-				m["output_config"] = map[string]any{"effort": "low"}
+				m["output_config"] = map[string]any{"effort": "medium"}
+			},
+		},
+		{
+			name:   "minimal is off on Strata: thinking disabled and no effort",
+			client: strataMessagesBody(`{"type":"adaptive"}`, `{"effort":"minimal"}`, ""),
+			edit: func(m map[string]any) {
+				delete(m, "output_config")
+				m["thinking"] = map[string]any{"type": "disabled"}
 			},
 		},
 		{
@@ -159,7 +167,8 @@ func TestNativeStrataResponsesEffort(t *testing.T) {
 			{"xhigh", "high"},
 			{"none", "none"},
 			{"off", "none"},
-			{"minimal", "low"},
+			// Strata groups none/minimal as one level (no thinking).
+			{"minimal", "none"},
 		} {
 			t.Run(seedName+"/"+tc.requested, func(t *testing.T) {
 				client := codexResponsesBody(false, tc.requested)

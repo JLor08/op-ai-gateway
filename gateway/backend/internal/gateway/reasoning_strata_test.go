@@ -25,7 +25,6 @@ func TestTranslatePathStrataBuiltinMapsTheEffort(t *testing.T) {
 	cases := []struct{ requested, applied string }{
 		{"xhigh", "high"},
 		{"max", "high"},
-		{"minimal", "low"},
 		{"low", "low"},
 		{"medium", "medium"},
 	}
@@ -47,6 +46,11 @@ func TestTranslatePathStrataBuiltinMapsTheEffort(t *testing.T) {
 func TestTranslatePathStrataOffSendsEnableThinkingOnly(t *testing.T) {
 	for _, rq := range []struct{ name, path, body string }{
 		{"chat none", "/v1/chat/completions", reasoningFormats[0].body(reasoningFormats[0].effort("none"))},
+		// Strata groups none/minimal as one level (no thinking), so minimal
+		// is off for it -- not low, as the general mapping rule would give.
+		{"chat minimal", "/v1/chat/completions", reasoningFormats[0].body(reasoningFormats[0].effort("minimal"))},
+		{"responses minimal", "/v1/responses", reasoningFormats[1].body(reasoningFormats[1].effort("minimal"))},
+		{"anthropic minimal", "/v1/messages", reasoningFormats[2].body(reasoningFormats[2].effort("minimal"))},
 		{"responses none", "/v1/responses", reasoningFormats[1].body(reasoningFormats[1].effort("none"))},
 		{"anthropic thinking disabled", "/v1/messages", reasoningFormats[2].body(`,"thinking":{"type":"disabled"}`)},
 	} {

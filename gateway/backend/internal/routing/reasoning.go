@@ -278,6 +278,24 @@ func BuiltinReasoningForKind(kind string) (ReasoningSetting, bool) {
 	return ReasoningSetting{Levels: slices.Clone(strataReasoningLevels), Source: ReasoningSourceBuiltin}, true
 }
 
+// KindRequestAlias is a requested effort as a mapping of kind reads it, before
+// it is mapped onto the levels (ResolveReasoningLevel): for Strata a requested
+// minimal is off, because Strata groups none and minimal as one level (no
+// thinking; its Responses API takes "none/minimal" as one value at the pinned
+// Niko1221/Strata@c6f6427), and before Strata was covered a client's minimal
+// reached it verbatim and meant no thinking. The general mapping rule would
+// make it low. Every other kind and every other value is returned as given.
+// The translate path and native passthrough both apply it, so they agree.
+func KindRequestAlias(kind, requested string) string {
+	if kind != ProviderStrata {
+		return requested
+	}
+	if level, ok := NormalizeReasoningLevel(requested); ok && level == "minimal" {
+		return "off"
+	}
+	return requested
+}
+
 // KindRewritesEffortInPlace reports whether a native passthrough body to an
 // effective upstream kind gets its resolved reasoning level written back into
 // the client's own field instead of chat_template_kwargs: Strata only, whose

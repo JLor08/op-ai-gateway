@@ -119,6 +119,10 @@ type nativeEffortTarget struct {
 	// off also writes the top-level reasoning_effort "none". Read for
 	// nativeEffortWriteKwargs only.
 	offTopLevelNone bool
+	// kind is the target's effective upstream kind (targetReasoningKind),
+	// whose routing.KindRequestAlias applies to the requested level before it
+	// is resolved (Strata: minimal is off), as on the translate path.
+	kind string
 	// write is where the resolved level goes (nativeEffortWriteFormat). The
 	// zero value nativeEffortWriteNone is read as nativeEffortWriteKwargs, so a
 	// caller that names no format gets the chat-template rewrite.
@@ -308,7 +312,7 @@ func lookupNativeLevel(requested string, t nativeEffortTarget, consult bool) str
 	if !t.defaultApplies {
 		setting.Default = ""
 	}
-	applied, _ := routing.ResolveReasoningLevel(requested, setting)
+	applied, _ := routing.ResolveReasoningLevel(routing.KindRequestAlias(t.kind, requested), setting)
 	return applied
 }
 
