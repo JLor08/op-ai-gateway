@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"op-ai-gateway/internal/routing"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -288,11 +289,28 @@ func detectCapabilities(body []byte) Capabilities {
 	if caps, ok := obj["chat_template_caps"].(map[string]any); ok {
 		out.Tools = capVerdict(caps["supports_tools"])
 		if raw, ok := caps["reasoning_effort_levels"].([]any); ok {
-			out.ReasoningLevels = probedReasoningLevels(raw)
+			template, _ := obj["chat_template"].(string)
+			out.ReasoningLevels = withTemplateOff(probedReasoningLevels(raw), template)
 			out.ReasoningProbed = true
 		}
 	}
 	return out
+}
+
+// withTemplateOff adds off to probed levels when the chat template itself
+// reads enable_thinking. llama.cpp's level probe (caps_get in
+// common/jinja/caps.cpp) renders every candidate with enable_thinking=true and
+// never tries "off", so a template whose off switch is enable_thinking (Qwen 4,
+// the froggeric Qwen 3.x templates) never lists an off level even though it
+// has one; the gateway sends off as exactly that, enable_thinking=false. The
+// full template text is part of /props. Off is only added next to at least one
+// other level (off must not be the only level), and a level list that already
+// carries off (from a listed "none") is returned unchanged.
+func withTemplateOff(levels []string, template string) []string {
+	if len(levels) == 0 || slices.Contains(levels, "off") || !strings.Contains(template, "enable_thinking") {
+		return levels
+	}
+	return append([]string{"off"}, levels...)
 }
 
 // probedReasoningLevels turns /props' reasoning_effort_levels into canonical
@@ -300,16 +318,17 @@ func detectCapabilities(body []byte) Capabilities {
 // routing.NormalizeReasoningLevel. Any other entry is dropped and logged at
 // debug level, the rest kept.
 //
-// off comes only from a listed "none". llama.cpp's level probe tries none
-// before minimal..max, and lists it when the template renders it distinctly,
-// i.e. the template has an off case; llama.cpp itself turns a none effort
-// into enable_thinking=false (llama.cpp #32753), which is exactly how off is
-// sent. /props has no other on/off signal: chat_template_caps is
-// caps::to_map()'s booleans (supports_tools, supports_reasoning_effort,
-// supports_preserve_reasoning, ...) plus the reasoning_effort_levels /
-// reasoning_effort_rejected arrays, with no toggle and no template default
-// effort field. A list that normalizes to off alone yields no levels, since
-// off must not be the only level (routing.ValidateReasoningSetting).
+// off comes from a listed "none", or from the template text (withTemplateOff).
+// llama.cpp's level probe tries none before minimal..max, and lists it when the
+// template renders it distinctly, i.e. the template has an off case; llama.cpp
+// itself turns a none effort into enable_thinking=false (llama.cpp #32753),
+// which is exactly how off is sent. chat_template_caps itself has no on/off
+// signal: it is caps::to_map()'s booleans (supports_tools,
+// supports_reasoning_effort, supports_preserve_reasoning, ...) plus the
+// reasoning_effort_levels / reasoning_effort_rejected arrays, with no toggle
+// and no template default effort field. A list that normalizes to off alone
+// yields no levels, since off must not be the only level
+// (routing.ValidateReasoningSetting).
 func probedReasoningLevels(raw []any) []string {
 	names := make([]string, 0, len(raw))
 	for _, v := range raw {

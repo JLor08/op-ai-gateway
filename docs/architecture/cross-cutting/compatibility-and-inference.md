@@ -4102,13 +4102,24 @@ always wins over a probe by the same rank rule as the capability verdicts.
   low to high). The probe is **gateway-side only**: the agent copy of the
   capabilities and the agent ingest carry no reasoning. Names go through
   `NormalizeReasoningLevel`, so a probed `none` becomes `off` (llama.cpp turns
-  `none` into `enable_thinking=false`, which makes Qwen 4's off automatic); any
-  other name outside the canonical list is dropped and logged and the rest is
-  kept. `/props` has **no template-default or thinking-toggle field**, so a
+  `none` into `enable_thinking=false`); any other name outside the canonical
+  list is dropped and logged and the rest is kept. llama.cpp's level probe
+  (`caps_get` in `common/jinja/caps.cpp`) renders every candidate with
+  `enable_thinking=true` and never tries `off`, so a template whose off switch
+  is `enable_thinking` (Qwen 4, the froggeric Qwen 3.x templates) never lists
+  an off level. The probe therefore also adds `off` when the `/props`
+  `chat_template` text reads `enable_thinking` and at least one other level was
+  probed — `off` is sent as exactly that switch. The same probe cannot see a
+  template's **own default** level: it compares each candidate with an unknown
+  value, and a template that falls back to its default for unknown values
+  renders the default identically, so llama.cpp drops it (froggeric's Qwen 3.x
+  template, default `medium`, reports `low, max`; `max` is the highest of the
+  aliases `high`/`xhigh`/`max` that render alike). Such a level needs a manual
+  entry. `/props` has **no template-default or thinking-toggle field**, so a
   probed row stores **no default**: deriving one would make the gateway send a
   level on every request that names none, overriding the template's own
-  default with a guess. `off` comes only from a listed `none` or from a manual
-  entry. A probe writes nothing when the document carries no
+  default with a guess. `off` comes from a listed `none`, from a template that
+  reads `enable_thinking`, or from a manual entry. A probe writes nothing when the document carries no
   `reasoning_effort_levels` (an older build leaves the setting unknown), and a
   probed empty list is stored as "no reasoning". A row stays after a backend
   downgrade (by design) and its `checked_at` moves only when the result

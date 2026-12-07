@@ -574,3 +574,48 @@ func TestPickModelCapabilitiesCarriesReasoningOnlyEvidence(t *testing.T) {
 		t.Fatalf("PickModelCapabilities = %+v, want the reasoning-only entry", got)
 	}
 }
+
+// llama.cpp's level probe renders every candidate with enable_thinking=true
+// and never tries "off", so a template whose off switch is enable_thinking
+// (Qwen 4, the froggeric Qwen 3.x templates) never lists an off level. When
+// the template itself reads enable_thinking, off is available: the gateway
+// sends off as enable_thinking=false.
+func TestDetectCapabilitiesTemplateTogglingThinkingAddsOff(t *testing.T) {
+	withToggle := `{"chat_template":"{%- if enable_thinking is defined and enable_thinking is false %}x{% endif %}",` +
+		`"chat_template_caps":{"supports_reasoning_effort":true,"reasoning_effort_levels":["low","max"]}}`
+	got := detectCapabilities([]byte(withToggle))
+	if want := []string{"off", "low", "max"}; !got.ReasoningProbed || !reflect.DeepEqual(got.ReasoningLevels, want) {
+		t.Fatalf("got probed=%v levels=%v, want %v", got.ReasoningProbed, got.ReasoningLevels, want)
+	}
+}
+
+func TestDetectCapabilitiesOffNeedsToggleAndALevel(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body string
+		want []string
+	}{
+		"template without enable_thinking": {
+			body: `{"chat_template":"{{ reasoning_effort }}","chat_template_caps":{"reasoning_effort_levels":["low","high"]}}`,
+			want: []string{"low", "high"},
+		},
+		"no chat_template field": {
+			body: `{"chat_template_caps":{"reasoning_effort_levels":["low","high"]}}`,
+			want: []string{"low", "high"},
+		},
+		"toggle but no level (off must not be alone)": {
+			body: `{"chat_template":"enable_thinking","chat_template_caps":{"reasoning_effort_levels":[]}}`,
+			want: []string{},
+		},
+		"listed none and toggle stay one off": {
+			body: `{"chat_template":"enable_thinking","chat_template_caps":{"reasoning_effort_levels":["none","low"]}}`,
+			want: []string{"off", "low"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := detectCapabilities([]byte(tc.body))
+			if !got.ReasoningProbed || !reflect.DeepEqual(got.ReasoningLevels, tc.want) {
+				t.Fatalf("got probed=%v levels=%v, want %v", got.ReasoningProbed, got.ReasoningLevels, tc.want)
+			}
+		})
+	}
+}
