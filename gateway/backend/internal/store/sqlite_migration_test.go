@@ -400,3 +400,16 @@ func TestMigration67RuntimeReportsTable(t *testing.T) {
 		t.Fatal("table server_runtime_reports missing after migrate")
 	}
 }
+
+// TestMigration128StorageCatalogTables proves migration 128 creates the
+// storage catalog, its file list, the persisted jobs and the per-server
+// transfer capabilities.
+func TestMigration128StorageCatalogTables(t *testing.T) {
+	s := openMigratedTestSQLite(t)
+	defer s.Close()
+	for _, table := range []string{"storage_packages", "storage_package_files", "storage_jobs", "server_transfer_capabilities"} {
+		if !sqliteTableExists(t, s.db, table) {
+			t.Fatalf("table %s missing after migrate", table)
+		}
+	}
+}

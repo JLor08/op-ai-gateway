@@ -3920,6 +3920,7 @@ type Store interface {
 	ServerStore
 	LANInterfacesStore
 	ServerRolesStore
+	StorageCatalogStore
 	NetbirdStateStore
 	AgentTokenStore
 	TelemetryStore

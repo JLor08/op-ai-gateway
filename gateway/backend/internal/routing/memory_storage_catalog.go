@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package routing
+
+import (
+	"context"
+	"op-ai-gateway/internal/storeerr"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+func cloneStoragePackage(p StoragePackage) StoragePackage {
+	p.Files = slices.Clone(p.Files)
+	return p
+}
+
+func sortStorageFiles(files []StoragePackageFile) []StoragePackageFile {
+	out := slices.Clone(files)
+	sort.Slice(out, func(i, j int) bool { return out[i].RelPath < out[j].RelPath })
+	return out
+}
+
+func cloneStorageJob(j StorageJob) StorageJob {
+	for _, p := range []**time.Time{&j.StartedAt, &j.FinishedAt, &j.ExpiresAt} {
+		if *p != nil {
+			v := **p
+			*p = &v
+		}
+	}
+	return j
+}
+
+// CreateStoragePackage mirrors the unique key (server, kind, category, name,
+// version).
+func (m *MemoryStore) CreateStoragePackage(_ context.Context, pkg StoragePackage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range m.storagePackages {
+		if p.ID == pkg.ID || (p.ServerID == pkg.ServerID && p.Kind == pkg.Kind && p.Category == pkg.Category && p.Name == pkg.Name && p.Version == pkg.Version) {
+			return ErrStoragePackageExists
+		}
+	}
+	pkg.Files = sortStorageFiles(pkg.Files)
+	m.storagePackages[pkg.ID] = pkg
+	return nil
+}
+
+func (m *MemoryStore) StoragePackage(_ context.Context, id string) (StoragePackage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	p, ok := m.storagePackages[id]
+	if !ok {
+		return StoragePackage{}, ErrStoragePackageNotFound
+	}
+	return cloneStoragePackage(p), nil
+}
+
+func (m *MemoryStore) StoragePackagesByServer(_ context.Context, serverID string) ([]StoragePackage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]StoragePackage, 0)
+	for _, p := range m.storagePackages {
+		if p.ServerID == serverID {
+			out = append(out, cloneStoragePackage(p))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		return strings.Join([]string{a.Kind, a.Category, a.Name, a.Version, a.ID}, "\x00") <
+			strings.Join([]string{b.Kind, b.Category, b.Name, b.Version, b.ID}, "\x00")
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, files []StoragePackageFile, entriesJSON string, sizeBytes, unpackedBytes int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.storagePackages[id]
+	if !ok {
+		return ErrStoragePackageNotFound
+	}
+	p.State, p.Error = StoragePackageReady, ""
+	p.Files = sortStorageFiles(files)
+	p.EntriesJSON, p.SizeBytes, p.UnpackedBytes = entriesJSON, sizeBytes, unpackedBytes
+	p.UpdatedAt = time.Now().UTC()
+	m.storagePackages[id] = p
+	return nil
+}
+
+func (m *MemoryStore) SetStoragePackageState(_ context.Context, id, state, errMsg string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.storagePackages[id]
+	if !ok {
+		return ErrStoragePackageNotFound
+	}
+	p.State, p.Error = state, errMsg
+	p.UpdatedAt = time.Now().UTC()
+	m.storagePackages[id] = p
+	return nil
+}
+
+func (m *MemoryStore) DeleteStoragePackage(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.storagePackages[id]; !ok {
+		return ErrStoragePackageNotFound
+	}
+	delete(m.storagePackages, id)
+	return nil
+}
+
+func (m *MemoryStore) CreateStorageJob(_ context.Context, job StorageJob) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.storageJobs[job.ID]; ok {
+		return storeerr.ErrConflict
+	}
+	m.storageJobs[job.ID] = cloneStorageJob(job)
+	return nil
+}
+
+func (m *MemoryStore) StorageJob(_ context.Context, id string) (StorageJob, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	j, ok := m.storageJobs[id]
+	if !ok {
+		return StorageJob{}, ErrStorageJobNotFound
+	}
+	return cloneStorageJob(j), nil
+}
+
+func (m *MemoryStore) StartStorageJob(_ context.Context, id string, at time.Time, expiresAt *time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.storageJobs[id]
+	if !ok {
+		return ErrStorageJobNotFound
+	}
+	if j.State != StorageJobQueued {
+		return ErrStorageJobNotQueued
+	}
+	j.State = StorageJobRunning
+	j.StartedAt = &at
+	j.ExpiresAt = expiresAt
+	m.storageJobs[id] = cloneStorageJob(j)
+	return nil
+}
+
+func (m *MemoryStore) FinishStorageJob(_ context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.storageJobs[id]
+	if !ok {
+		return ErrStorageJobNotFound
+	}
+	if IsTerminalStorageJobState(j.State) {
+		return ErrStorageJobFinished
+	}
+	j.State, j.FinishedAt = state, &at
+	j.ErrorCode, j.ErrorMessage, j.ResultJSON = errCode, errMsg, resultJSON
+	j.SecretSealed = ""
+	m.storageJobs[id] = cloneStorageJob(j)
+	return nil
+}
+
+func (m *MemoryStore) SetStorageJobSecret(_ context.Context, id, sealed string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.storageJobs[id]
+	if !ok {
+		return ErrStorageJobNotFound
+	}
+	j.SecretSealed = sealed
+	m.storageJobs[id] = j
+	return nil
+}
+
+func (m *MemoryStore) StorageJobsByServer(_ context.Context, serverID string, active bool, limit int) ([]StorageJob, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]StorageJob, 0)
+	for _, j := range m.storageJobs {
+		if j.SourceServerID != serverID && j.TargetServerID != serverID {
+			continue
+		}
+		if active && j.State != StorageJobQueued && j.State != StorageJobRunning {
+			continue
+		}
+		out = append(out, cloneStorageJob(j))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ActiveStorageJobs(_ context.Context) ([]StorageJob, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]StorageJob, 0)
+	for _, j := range m.storageJobs {
+		if j.State == StorageJobQueued || j.State == StorageJobRunning {
+			out = append(out, cloneStorageJob(j))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) UpsertTransferCapabilities(_ context.Context, serverID string, storageJSON, installJSON *string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.transferCaps[serverID]
+	c.ServerID = serverID
+	if storageJSON != nil {
+		c.StorageJSON = *storageJSON
+	}
+	if installJSON != nil {
+		c.InstallJSON = *installJSON
+	}
+	c.UpdatedAt = at
+	m.transferCaps[serverID] = c
+	return nil
+}
+
+func (m *MemoryStore) TransferCapabilities(_ context.Context, serverID string) (TransferCapabilities, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.transferCaps[serverID]
+	return c, ok, nil
+}
+
+// deleteStorageForServerLocked mirrors the ON DELETE CASCADE of
+// storage_packages (and its files) and server_transfer_capabilities. Jobs have
+// no foreign key and stay as history.
+func (m *MemoryStore) deleteStorageForServerLocked(serverID string) {
+	for id, p := range m.storagePackages {
+		if p.ServerID == serverID {
+			delete(m.storagePackages, id)
+		}
+	}
+	delete(m.transferCaps, serverID)
+}

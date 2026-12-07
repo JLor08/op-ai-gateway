@@ -95,6 +95,12 @@ type MemoryStore struct {
 	// (migration 126): the same shape as resourceGroupProvisions, a separate
 	// set that never grants routing.
 	resourceGroupStorageProvisions map[string]map[ResourceGroupProvision]struct{}
+	// storagePackages, storageJobs and transferCaps mirror storage_packages
+	// (+ storage_package_files), storage_jobs and server_transfer_capabilities
+	// (migration 128).
+	storagePackages map[string]StoragePackage
+	storageJobs     map[string]StorageJob
+	transferCaps    map[string]TransferCapabilities
 	// principalLimits mirrors principal_limits: principalType -> principalID ->
 	// LimitConfig (Phase 2 of the service-accounts work).
 	principalLimits map[string]map[string]LimitConfig
@@ -249,6 +255,9 @@ func NewMemoryStore() *MemoryStore {
 		resourceGroupServers:           map[string]map[string]time.Time{},
 		resourceGroupProvisions:        map[string]map[ResourceGroupProvision]struct{}{},
 		resourceGroupStorageProvisions: map[string]map[ResourceGroupProvision]struct{}{},
+		storagePackages:                map[string]StoragePackage{},
+		storageJobs:                    map[string]StorageJob{},
+		transferCaps:                   map[string]TransferCapabilities{},
 		principalLimits:                map[string]map[string]LimitConfig{},
 		certificates:                   map[string]Certificate{},
 		runtimeSpecs:                   map[string]RuntimeSpec{},
@@ -578,6 +587,7 @@ func (m *MemoryStore) DeleteAIServer(_ context.Context, id string) error {
 	delete(m.availSamples, id)            // server_availability_samples
 	delete(m.gpuBudgets, id)              // ai_server_gpu_budgets
 	delete(m.serverBinaries, id)          // server_binaries
+	m.deleteStorageForServerLocked(id)    // storage_packages, server_transfer_capabilities
 	m.deleteRPCServerStateLocked(id)      // rpc_member_specs, rpc_cluster_members
 	delete(m.runtimeReports, id)          // server_runtime_reports
 	m.deleteAffinitiesForServerLocked(id) // route_affinity.server_id

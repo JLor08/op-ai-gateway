@@ -160,6 +160,7 @@ var migrations = []migration{
 	{version: 125, name: "model_mapping_reasoning", up: migration125Up},
 	{version: 126, name: "storage_servers_foundation", up: migration126Up},
 	{version: 127, name: "server_telemetry_samples_disks", up: migration127Up},
+	{version: 128, name: "storage_catalog", up: migration128Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5544,4 +5545,80 @@ func migration126Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // column next to gpus_json/net_json. Existing rows read back as no disks.
 func migration127Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "server_telemetry_samples", "disks_json text not null default '[]'")
+}
+
+// migration128Up lays the storage catalog. storage_packages is the gateway-held
+// catalog of packages on storage servers (unique per server, kind, category,
+// name and version; sizes are bigint for multi-hundred-GiB models, ADR-005);
+// storage_package_files lists a ready package's files and cascades with it.
+// storage_jobs persists transfer jobs and deliberately has no foreign keys:
+// the history (with its package snapshot) outlives both packages and servers.
+// server_transfer_capabilities keeps each agent's reported storage/install
+// capability documents verbatim.
+func migration128Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	for _, stmt := range []string{
+		`create table if not exists storage_packages (
+			id text primary key,
+			server_id text not null references ai_servers(id) on delete cascade,
+			kind text not null,
+			category text not null default '',
+			name text not null,
+			version text not null,
+			archive_format text not null default '',
+			source text not null default 'upload',
+			hf_repo text not null default '',
+			hf_revision text not null default '',
+			state text not null,
+			error text not null default '',
+			entries_json text not null default '',
+			created_by text not null default '',
+			size_bytes bigint not null default 0,
+			unpacked_bytes bigint not null default 0,
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null,
+			unique(server_id, kind, category, name, version)
+		)`,
+		`create table if not exists storage_package_files (
+			package_id text not null references storage_packages(id) on delete cascade,
+			rel_path text not null,
+			size bigint not null default 0,
+			sha256 text not null default '',
+			hf_path text not null default '',
+			unique(package_id, rel_path)
+		)`,
+		`create table if not exists storage_jobs (
+			id text primary key,
+			kind text not null,
+			state text not null,
+			initiated_by text not null default '',
+			source_server_id text not null default '',
+			target_server_id text not null default '',
+			package_id text not null default '',
+			package_snapshot text not null default '',
+			secret_sealed text not null default '',
+			error_code text not null default '',
+			error_message text not null default '',
+			result_json text not null default '',
+			bytes_total bigint not null default 0,
+			created_at ` + ts + ` not null,
+			started_at ` + ts + `,
+			finished_at ` + ts + `,
+			expires_at ` + ts + `
+		)`,
+		`create index if not exists idx_storage_jobs_source on storage_jobs(source_server_id, created_at)`,
+		`create index if not exists idx_storage_jobs_target on storage_jobs(target_server_id, created_at)`,
+		`create index if not exists idx_storage_jobs_state on storage_jobs(state)`,
+		`create table if not exists server_transfer_capabilities (
+			server_id text primary key references ai_servers(id) on delete cascade,
+			storage_json text not null default '',
+			install_json text not null default '',
+			updated_at ` + ts + ` not null
+		)`,
+	} {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
