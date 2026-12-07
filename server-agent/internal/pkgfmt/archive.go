@@ -359,7 +359,15 @@ func (in *inspector) zip(r io.ReaderAt, size int64) error {
 			return err
 		}
 		mode := zf.Mode()
+		// archive/zip reads the Unix mode only for Unix and macOS creators;
+		// Info-ZIP unzip also for others (BeOS, Atari, VMS, ...) and Python
+		// for every creator. The type bits must be safe whoever reads them.
+		unixType := (zf.ExternalAttrs >> 16) & unixTypeMask
 		switch {
+		case unixType == unixSymlink:
+			return archiveErr(CodeSymlink, zf.Name, "symbolic link")
+		case unixType != 0 && unixType != unixRegular && unixType != unixDir:
+			return archiveErr(CodeSpecialFile, zf.Name, "not a regular file or directory")
 		case mode&fs.ModeSymlink != 0:
 			return archiveErr(CodeSymlink, zf.Name, "symbolic link")
 		case mode&fs.ModeType&^fs.ModeDir != 0:
@@ -450,6 +458,10 @@ const (
 	flagDataDescr  = 0x8
 	extraZip64     = 0x0001
 	extraUnicodePt = 0x7075
+	unixTypeMask   = 0o170000
+	unixRegular    = 0o100000
+	unixDir        = 0o040000
+	unixSymlink    = 0o120000
 	eocdLen        = 22
 	loc64Len       = 20
 	end64Len       = 56
@@ -458,7 +470,9 @@ const (
 // zipCentralStart finds the central directory exactly the way archive/zip
 // does (findDirectoryEnd, findDirectory64End, readDirectory64End) and returns
 // its offset. It requires baseOffset 0, i.e. offset+size == the offset of the
-// end record that was used (the zip64 record if present, else the EOCD).
+// end record that was used (the zip64 record if present, else the EOCD), and
+// refuses end structures that other common readers (Python's zipfile,
+// libarchive, Info-ZIP, .NET) would resolve to a different directory.
 func zipCentralStart(r io.ReaderAt, size int64) (cdStart, cdLen int64, err error) {
 	bad := errors.New("zip: unusable end of central directory")
 	zero := func(err error) (int64, int64, error) { return 0, 0, err }
@@ -481,41 +495,89 @@ func zipCentralStart(r io.ReaderAt, size int64) (cdStart, cdLen int64, err error
 			return zero(bad)
 		}
 	}
-	// The 32-bit end record's comment must end exactly at the end of the file.
-	if endOff+eocdLen+int64(binary.LittleEndian.Uint16(buf[20:])) != size {
+	// The 32-bit end record's comment must end exactly at the end of the file,
+	// and must not carry anything another reader could take for structure.
+	commentLen := int64(binary.LittleEndian.Uint16(buf[20:]))
+	if endOff+eocdLen+commentLen != size || hasZipSignature(buf[eocdLen:eocdLen+commentLen]) {
 		return zero(bad)
 	}
 	records := uint64(binary.LittleEndian.Uint16(buf[10:]))
 	cdSize := uint64(binary.LittleEndian.Uint32(buf[12:]))
 	cdOff := uint64(binary.LittleEndian.Uint32(buf[16:]))
-	if records == 0xffff || cdSize == 0xffff || cdOff == 0xffffffff {
-		if loc := endOff - loc64Len; loc >= 0 {
-			var l [loc64Len]byte
-			if _, err := r.ReadAt(l[:], loc); err != nil {
-				return zero(err)
-			}
-			if binary.LittleEndian.Uint32(l[0:]) == sigLoc64 &&
-				binary.LittleEndian.Uint32(l[4:]) == 0 &&
-				binary.LittleEndian.Uint32(l[16:]) == 1 {
-				p := int64(binary.LittleEndian.Uint64(l[8:]))
-				var z [end64Len]byte
-				if _, err := r.ReadAt(z[:], p); err != nil {
-					return zero(err)
-				}
-				if binary.LittleEndian.Uint32(z[0:]) != sigEOCD64 {
-					return zero(bad)
-				}
-				endOff = p
-				cdSize = binary.LittleEndian.Uint64(z[40:])
-				cdOff = binary.LittleEndian.Uint64(z[48:])
-			}
+	// Python's zipfile and libarchive follow a zip64 locator right before the
+	// EOCD whenever one is there; archive/zip only after a trigger and only
+	// when its disk fields are 0 and 1. A locator archive/zip did not use is
+	// therefore a second directory for those readers.
+	var l [loc64Len]byte
+	loc := endOff - loc64Len
+	hasLoc := false
+	if loc >= 0 {
+		if _, err := r.ReadAt(l[:], loc); err != nil {
+			return zero(err)
 		}
+		hasLoc = binary.LittleEndian.Uint32(l[0:]) == sigLoc64
+	}
+	used64 := false
+	if (records == 0xffff || cdSize == 0xffff || cdOff == 0xffffffff) && hasLoc &&
+		binary.LittleEndian.Uint32(l[4:]) == 0 && binary.LittleEndian.Uint32(l[16:]) == 1 {
+		p := binary.LittleEndian.Uint64(l[8:])
+		if p > math.MaxInt64 {
+			return zero(bad)
+		}
+		var z [end64Len]byte
+		if _, err := r.ReadAt(z[:], int64(p)); err != nil {
+			return zero(err)
+		}
+		// Python reads the zip64 end record at locator-56, so the record
+		// must sit exactly there and carry no extensible data.
+		if binary.LittleEndian.Uint32(z[0:]) != sigEOCD64 ||
+			binary.LittleEndian.Uint64(z[4:]) != end64Len-12 || int64(p)+end64Len != loc {
+			return zero(bad)
+		}
+		// Readers that replace only the saturated 32-bit fields (.NET's
+		// ZipArchive, for one) must arrive at the same values.
+		thisDisk64, records64 := binary.LittleEndian.Uint64(z[24:]), binary.LittleEndian.Uint64(z[32:])
+		size64, off64 := binary.LittleEndian.Uint64(z[40:]), binary.LittleEndian.Uint64(z[48:])
+		thisDisk32 := uint64(binary.LittleEndian.Uint16(buf[8:]))
+		if !satOrEqual(thisDisk32, 0xffff, thisDisk64) || !satOrEqual(records, 0xffff, records64) ||
+			!satOrEqual(cdSize, 0xffffffff, size64) || !satOrEqual(cdOff, 0xffffffff, off64) {
+			return zero(bad)
+		}
+		used64 = true
+		endOff = int64(p)
+		cdSize, cdOff = size64, off64
+	}
+	if hasLoc && !used64 {
+		return zero(bad)
 	}
 	const maxInt64 = uint64(1<<63 - 1)
 	if cdSize > maxInt64 || cdOff > maxInt64 || cdOff+cdSize != uint64(endOff) {
 		return zero(bad)
 	}
 	return int64(cdOff), int64(cdSize), nil
+}
+
+// satOrEqual reports that a 32-bit end record field is either its zip64
+// marker or the zip64 record's value.
+func satOrEqual(v32, marker, v64 uint64) bool { return v32 == marker || v32 == v64 }
+
+// zipSignatures are the record signatures zip readers search for.
+var zipSignatures = [][]byte{
+	{'P', 'K', 1, 2},
+	{'P', 'K', 3, 4},
+	{'P', 'K', 5, 6},
+	{'P', 'K', 6, 6},
+	{'P', 'K', 6, 7},
+	{'P', 'K', 7, 8},
+}
+
+func hasZipSignature(b []byte) bool {
+	for _, s := range zipSignatures {
+		if bytes.Contains(b, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // findEOCD mirrors archive/zip findSignatureInBlock.
@@ -546,6 +608,23 @@ func extraField(extra []byte, id uint16) ([]byte, bool) {
 		extra = extra[n:]
 	}
 	return nil, false
+}
+
+// countExtra counts the extra fields with the given id.
+func countExtra(extra []byte, id uint16) int {
+	n := 0
+	for len(extra) >= 4 {
+		fid, l := binary.LittleEndian.Uint16(extra), int(binary.LittleEndian.Uint16(extra[2:]))
+		extra = extra[4:]
+		if l > len(extra) {
+			break
+		}
+		if fid == id {
+			n++
+		}
+		extra = extra[l:]
+	}
+	return n
 }
 
 // walkZip walks the local headers forward from offset 0 in data-offset order
@@ -601,6 +680,11 @@ func walkZip(r io.ReaderAt, size int64, files []*zip.File) error {
 			if _, ok := extraField(ex, extraUnicodePt); ok {
 				return archiveErr(CodeUnsafePath, f.Name, "unicode path extra field")
 			}
+		}
+		// Readers that apply every zip64 field (Python's zipfile) could take
+		// sizes or the offset from a second one that archive/zip ignores.
+		if countExtra(localExtra, extraZip64) > 1 {
+			return corrupt(f, "more than one zip64 extra field")
 		}
 		crc, cs, us := binary.LittleEndian.Uint32(h[14:]), uint64(binary.LittleEndian.Uint32(h[18:])), uint64(binary.LittleEndian.Uint32(h[22:]))
 		if cs == 0xffffffff || us == 0xffffffff {
@@ -670,12 +754,20 @@ func checkCentral(r io.ReaderAt, start, length int64, files []*zip.File, headerP
 		if string(d[:nameLen]) != f.Name {
 			return bad(f, "central directory record names a different entry")
 		}
+		// archive/zip never interprets an entry comment; other readers can
+		// find records hidden in one.
+		if commentLen != 0 {
+			return bad(f, "entry comment")
+		}
 		off := uint64(binary.LittleEndian.Uint32(h[42:]))
 		needUS, needCS, needOff := binary.LittleEndian.Uint32(h[24:]) == 0xffffffff, binary.LittleEndian.Uint32(h[20:]) == 0xffffffff, off == 0xffffffff
 		// Resolve the zip64 values exactly as archive/zip does: the first
 		// zip64 field supplies uncompressed size, compressed size and offset,
 		// each only when its 32-bit value is saturated.
 		ex := d[nameLen : nameLen+extraLen]
+		if countExtra(ex, extraZip64) > 1 {
+			return bad(f, "more than one zip64 extra field")
+		}
 		for len(ex) >= 4 {
 			tag, n := binary.LittleEndian.Uint16(ex), int(binary.LittleEndian.Uint16(ex[2:]))
 			ex = ex[4:]

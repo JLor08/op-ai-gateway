@@ -621,6 +621,9 @@ type rawEntry struct {
 	method          uint16
 	hasCentralOff   bool
 	centralOff      uint64
+	comment         []byte // central record comment
+	madeBy          uint16 // central "version made by"; 0 means 45 (MS-DOS)
+	extAttrs        uint32
 }
 
 func newRaw(name string, data []byte) rawEntry {
@@ -640,6 +643,7 @@ type zipOpts struct {
 	zip64, sizeTrigger bool
 	cdPad              []byte // bytes inside the central directory after the last record (counted in its size)
 	trailer            []byte // bytes after the end record
+	comment            []byte // end record comment
 }
 
 func localBytes(e rawEntry, zip64 bool) []byte {
@@ -658,8 +662,13 @@ func centralBytes(e rawEntry, zip64 bool, off uint64) []byte {
 		ccs, cus, coff = 0xffffffff, 0xffffffff, 0xffffffff
 		cex = cat(cex, extra(extraZip64, cat(le64(e.central.us), le64(e.central.cs), le64(off))))
 	}
-	return cat(le32(sigCentral), le16(45), le16(45), le16(e.flags), le16(e.method), le32(0), le32(e.central.crc), le32(ccs), le32(cus),
-		le16(uint16(len(e.name))), le16(uint16(len(cex))), le16(0), le16(0), le16(0), le32(0), le32(coff), []byte(e.name), cex)
+	madeBy := e.madeBy
+	if madeBy == 0 {
+		madeBy = 45
+	}
+	return cat(le32(sigCentral), le16(madeBy), le16(45), le16(e.flags), le16(e.method), le32(0), le32(e.central.crc), le32(ccs), le32(cus),
+		le16(uint16(len(e.name))), le16(uint16(len(cex))), le16(uint16(len(e.comment))), le16(0), le16(0), le32(e.extAttrs), le32(coff),
+		[]byte(e.name), cex, e.comment)
 }
 
 // rawZip lays out the entries; zip64 uses 0xFFFFFFFF markers with zip64
@@ -685,16 +694,25 @@ func rawZipOpts(entries []rawEntry, o zipOpts) []byte {
 	cdOff := uint64(len(out))
 	out = cat(out, cd)
 	n := uint16(len(entries))
+	com := cat(le16(uint16(len(o.comment))), o.comment)
 	if !o.zip64 {
-		return cat(out, le32(sigEOCD), le16(0), le16(0), le16(n), le16(n), le32(uint32(len(cd))), le32(uint32(cdOff)), le16(0), o.trailer)
+		return cat(out, le32(sigEOCD), le16(0), le16(0), le16(n), le16(n), le32(uint32(len(cd))), le32(uint32(cdOff)), com, o.trailer)
 	}
 	end64 := uint64(len(out))
 	out = cat(out, le32(sigEOCD64), le64(44), le16(45), le16(45), le32(0), le32(0), le64(uint64(n)), le64(uint64(n)), le64(uint64(len(cd))), le64(cdOff),
 		le32(sigLoc64), le32(0), le64(end64), le32(1))
 	if o.sizeTrigger {
-		return cat(out, le32(sigEOCD), le16(0), le16(0), le16(n), le16(n), le32(0xffff), le32(uint32(cdOff)), le16(0), o.trailer)
+		return cat(out, le32(sigEOCD), le16(0), le16(0), le16(n), le16(n), le32(0xffff), le32(uint32(cdOff)), com, o.trailer)
 	}
-	return cat(out, le32(sigEOCD), le16(0), le16(0), le16(0xffff), le16(0xffff), le32(uint32(len(cd))), le32(0xffffffff), le16(0), o.trailer)
+	return cat(out, le32(sigEOCD), le16(0), le16(0), le16(0xffff), le16(0xffff), le32(uint32(len(cd))), le32(0xffffffff), com, o.trailer)
+}
+
+// padCentralTo pads e's central extra field so that its zip64 central record
+// is exactly n bytes long.
+func padCentralTo(e rawEntry, n int) rawEntry {
+	have := len(centralBytes(e, true, 0))
+	e.centralExtra = cat(e.centralExtra, extra(0xcafe, make([]byte, n-have-4)))
+	return e
 }
 
 func TestInspectZipStructure(t *testing.T) {
@@ -722,7 +740,9 @@ func TestInspectZipStructure(t *testing.T) {
 	t.Run("plain raw zip passes", func(t *testing.T) { mustPass(t, rawZip([]rawEntry{newRaw("a", hello)}, false, false)) })
 	t.Run("zip64 archive passes (records trigger)", func(t *testing.T) { mustPass(t, rawZip([]rawEntry{newRaw("a", hello)}, true, false)) })
 	t.Run("zip64 archive passes (directory size trigger)", func(t *testing.T) {
-		mustPass(t, rawZip([]rawEntry{newRaw("a", hello)}, true, true))
+		// The directory is exactly 0xFFFF bytes, so the 32-bit size agrees
+		// with the zip64 record and still fires archive/zip's trigger.
+		mustPass(t, rawZip([]rawEntry{padCentralTo(newRaw("a", hello), 0xffff)}, true, true))
 	})
 	t.Run("zip64 local name differs", func(t *testing.T) {
 		e := newRaw("aaa", hello)
@@ -753,6 +773,27 @@ func TestInspectZipStructure(t *testing.T) {
 	t.Run("go writer zip with descriptors passes", func(t *testing.T) {
 		l, err := Inspect(buildZip(t, []fixtureEntry{{name: "d/", typ: tar.TypeDir, mode: 0o755}, reg("d/x", "xx"), reg("y", "yyy")}), FormatZip, DefaultLimits)
 		if err != nil || len(l.Entries) != 3 {
+			t.Fatalf("listing %+v err %v", l.Entries, err)
+		}
+	})
+
+	t.Run("go writer deflate zip with descriptors passes", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for name, body := range map[string]string{"bin/server": strings.Repeat("ELF ", 4000), "README.txt": "PK\x07\x08 inside deflate is fine"} {
+			w, err := zw.Create(name) // Deflate, sizes in a data descriptor
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		l, err := inspect(t, buf.Bytes())
+		if err != nil || len(l.Entries) != 2 {
 			t.Fatalf("listing %+v err %v", l.Entries, err)
 		}
 	})
@@ -983,5 +1024,160 @@ func TestInspectZipHiddenStructures(t *testing.T) {
 			t.Fatalf("fixture is not what archive/zip reads as the real archive: %v", err)
 		}
 		wantCode(t, inspect(t, out), "archive.corrupt")
+	})
+}
+
+// hiddenRecords returns a central directory record for name (local header at
+// offset 0, Unix mode mode) followed by a zip64 end record pointing at it,
+// laid out as if it started at offset base.
+func hiddenRecords(base uint64, name string, data []byte, mode uint32) []byte {
+	n := uint32(len(data))
+	rec := cat(le32(sigCentral), le16(3<<8|20), le16(20), le16(0), le16(0), le32(0), le32(crc32.ChecksumIEEE(data)), le32(n), le32(n),
+		le16(uint16(len(name))), le16(0), le16(0), le16(0), le16(0), le32(mode<<16), le32(0), []byte(name))
+	return cat(rec, le32(sigEOCD64), le64(44), le16(45), le16(45), le32(0), le32(0), le64(1), le64(1), le64(uint64(len(rec))), le64(base))
+}
+
+func loc64(end64 uint64, disks uint32) []byte {
+	return cat(le32(sigLoc64), le32(0), le64(end64), le32(disks))
+}
+
+// hiddenDir is hiddenRecords plus a locator for its zip64 end record.
+func hiddenDir(base uint64, name string, data []byte, mode uint32, disks uint32) []byte {
+	recs := hiddenRecords(base, name, data, mode)
+	return cat(recs, loc64(base+uint64(len(recs))-end64Len, disks))
+}
+
+func TestInspectZipReaderDifferentials(t *testing.T) {
+	hello := []byte("hello")
+	target := []byte("../../../../../tmp/target")
+	const symlinkMode = 0o120777
+	inspect := func(t *testing.T, b []byte) error {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "a.zip")
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Inspect(p, FormatZip, DefaultLimits)
+		return err
+	}
+	// archive/zip must see one regular file good.txt, so the refusal is
+	// about what other readers see.
+	regularForGo := func(t *testing.T, b []byte) {
+		t.Helper()
+		zr, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
+		if err != nil || len(zr.File) != 1 || zr.File[0].Name != "good.txt" || !zr.File[0].Mode().IsRegular() {
+			t.Fatalf("fixture does not read as one regular file in archive/zip: %v", err)
+		}
+	}
+	good := newRaw("good.txt", target)
+	cdOff := uint64(len(localBytes(good, false)) + len(target))
+	recHead := uint64(46 + len("good.txt"))
+
+	t.Run("zip64 locator hidden in the last entry comment", func(t *testing.T) {
+		e := good
+		e.comment = hiddenDir(cdOff+recHead, "good.txt", target, symlinkMode, 1)
+		b := rawZip([]rawEntry{e}, false, false)
+		regularForGo(t, b)
+		wantCode(t, inspect(t, b), "archive.corrupt")
+	})
+	t.Run("zip64 locator hidden in the last entry extra field", func(t *testing.T) {
+		e := good
+		e.centralExtra = extra(0xcafe, hiddenDir(cdOff+recHead+4, "good.txt", target, symlinkMode, 1))
+		b := rawZip([]rawEntry{e}, false, false)
+		regularForGo(t, b)
+		wantCode(t, inspect(t, b), "archive.corrupt")
+	})
+	t.Run("zip64 trigger fires but the locator disk fields are invalid", func(t *testing.T) {
+		// The directory is exactly 0xFFFF bytes, so archive/zip looks for
+		// the locator, rejects total disks 0 and uses the 32-bit record;
+		// Python only refuses disks > 1 and follows it.
+		e := good
+		hid := hiddenDir(0, "good.txt", target, symlinkMode, 0)
+		pad := 0xffff - int(recHead) - 4 - len(hid)
+		e.centralExtra = extra(0xcafe, cat(make([]byte, pad), hiddenDir(cdOff+recHead+4+uint64(pad), "good.txt", target, symlinkMode, 0)))
+		b := rawZip([]rawEntry{e}, false, false)
+		if got := len(b) - int(cdOff) - eocdLen; got != 0xffff {
+			t.Fatalf("directory is %d bytes", got)
+		}
+		regularForGo(t, b)
+		wantCode(t, inspect(t, b), "archive.corrupt")
+	})
+	t.Run("zip64 end record not directly before the locator", func(t *testing.T) {
+		// archive/zip follows the locator to the real zip64 record; Python
+		// reads the record at locator-56, a second one pointing at a
+		// second directory.
+		cd := centralBytes(good, false, 0)
+		out := cat(localBytes(good, false), target, cd)
+		p := uint64(len(out))
+		out = cat(out, le32(sigEOCD64), le64(44), le16(45), le16(45), le32(0), le32(0), le64(1), le64(1), le64(uint64(len(cd))), le64(cdOff))
+		out = cat(out, hiddenRecords(uint64(len(out)), "good.txt", target, symlinkMode), loc64(p, 1),
+			le32(sigEOCD), le16(0), le16(0), le16(0xffff), le16(0xffff), le32(uint32(len(cd))), le32(0xffffffff), le16(0))
+		regularForGo(t, out)
+		wantCode(t, inspect(t, out), "archive.corrupt")
+	})
+	t.Run("zip64 end record with extensible data", func(t *testing.T) {
+		b := rawZip([]rawEntry{newRaw("a", hello)}, true, false)
+		i := bytes.Index(b, cat(le32(sigEOCD64), le64(44)))
+		binary.LittleEndian.PutUint64(b[i+4:], 45)
+		wantCode(t, inspect(t, b), "archive.corrupt")
+	})
+	t.Run("32-bit directory size disagrees with the zip64 record", func(t *testing.T) {
+		// The 0xFFFF size fires archive/zip's trigger but is not the zip64
+		// marker, so a reader replacing only saturated fields keeps it.
+		wantCode(t, inspect(t, rawZip([]rawEntry{newRaw("a", hello)}, true, true)), "archive.corrupt")
+	})
+	t.Run("32-bit directory offset disagrees with the zip64 record", func(t *testing.T) {
+		b := rawZip([]rawEntry{newRaw("a", hello)}, true, false)
+		binary.LittleEndian.PutUint32(b[len(b)-6:], 7) // EOCD offset field: not 0xFFFFFFFF, not the real offset
+		wantCode(t, inspect(t, b), "archive.corrupt")
+	})
+	t.Run("entry comment", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.comment = []byte("built by ci")
+		wantCode(t, inspect(t, rawZip([]rawEntry{e}, false, false)), "archive.corrupt")
+	})
+	for _, sig := range zipSignatures {
+		t.Run(fmt.Sprintf("end record comment containing PK %d %d", sig[2], sig[3]), func(t *testing.T) {
+			com := cat([]byte("release notes "), sig, []byte(" end"))
+			wantCode(t, inspect(t, rawZipOpts([]rawEntry{newRaw("a", hello)}, zipOpts{comment: com})), "archive.corrupt")
+		})
+	}
+	t.Run("plain end record comment passes", func(t *testing.T) {
+		if err := inspect(t, rawZipOpts([]rawEntry{newRaw("a", hello)}, zipOpts{comment: []byte("release 1.2.3 (PKZIP compatible)")})); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("second zip64 field in the central record", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.centralExtra = extra(extraZip64, cat(le64(5), le64(5), le64(0)))
+		b := rawZip([]rawEntry{e}, true, false)
+		if _, err := zip.NewReader(bytes.NewReader(b), int64(len(b))); err != nil {
+			t.Fatal(err)
+		}
+		wantCode(t, inspect(t, b), "archive.corrupt")
+	})
+	t.Run("second zip64 field in the local header", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.localExtra = extra(extraZip64, cat(le64(5), le64(5)))
+		wantCode(t, inspect(t, rawZip([]rawEntry{e}, true, false)), "archive.corrupt")
+	})
+	t.Run("unix symlink mode under a non-unix creator", func(t *testing.T) {
+		e := newRaw("good.txt", target)
+		e.madeBy, e.extAttrs = 16<<8|20, symlinkMode<<16 // BeOS: unzip honours the mode, archive/zip does not
+		b := rawZip([]rawEntry{e}, false, false)
+		regularForGo(t, b)
+		wantCode(t, inspect(t, b), "archive.symlink")
+	})
+	t.Run("unix device mode under an MS-DOS creator", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.extAttrs = 0o020644 << 16
+		wantCode(t, inspect(t, rawZip([]rawEntry{e}, false, false)), "archive.special_file")
+	})
+	t.Run("unix regular mode under an MS-DOS creator passes", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.extAttrs = 0o100644<<16 | 0x20
+		if err := inspect(t, rawZip([]rawEntry{e}, false, false)); err != nil {
+			t.Fatal(err)
+		}
 	})
 }
