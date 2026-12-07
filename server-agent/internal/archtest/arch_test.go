@@ -83,6 +83,7 @@ var allowedDeps = map[string][]string{
 	},
 	"internal/config": {
 		"internal/agentkey",
+		"internal/sample",
 		"internal/wslentry",
 	},
 	"internal/gwapi":     {},

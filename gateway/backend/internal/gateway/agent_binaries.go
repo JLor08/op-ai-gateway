@@ -651,6 +651,27 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // first. Raised to at least the number above plus 4 x 64 KiB.
   "runtime_log_buffer_total_bytes": 0,
 
+  // Absolute directory for storage-server binaries. File or environment only
+  // (OP_AGENT_STORAGE_BINARIES_DIR), no flag. Empty (the default) means not
+  // configured. For now it only drives the disk telemetry the agent reports
+  // (volume capacity and free space); nothing is read from or written to it.
+  "storage_binaries_dir": "",
+
+  // Absolute directory for storage-server models. File or environment only
+  // (OP_AGENT_STORAGE_MODELS_DIR), no flag. Empty (the default) means not
+  // configured. For now it only drives disk telemetry.
+  "storage_models_dir": "",
+
+  // Absolute directory for installed binaries on this server. File or
+  // environment only (OP_AGENT_INSTALL_BINARIES_DIR), no flag. Empty (the
+  // default) means not configured. For now it only drives disk telemetry.
+  "install_binaries_dir": "",
+
+  // Absolute directory for installed models on this server. File or
+  // environment only (OP_AGENT_INSTALL_MODELS_DIR), no flag. Empty (the
+  // default) means not configured. For now it only drives disk telemetry.
+  "install_models_dir": "",
+
   // Skip TLS certificate verification. Self-signed dev gateways only. Default false.
   "tls_insecure": false,
 

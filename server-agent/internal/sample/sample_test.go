@@ -25,6 +25,8 @@ type wireSample struct {
 	Capabilities   json.RawMessage `json:"capabilities"`
 	Host           *wireHost       `json:"host,omitempty"`
 	GPUs           []wireGPU       `json:"gpus"`
+	// Disks mirrors the gateway's agentTelemetryRequest Disks tag.
+	Disks []wireDisk `json:"disks,omitempty"`
 	// Phase 2 certificate-distribution fields (mirrors the gateway's
 	// agentTelemetryRequest CertFingerprint/CertNotAfter/CertMode/
 	// CertCAFingerprints tags exactly).
@@ -117,6 +119,61 @@ type wireGPU struct {
 	VRAMTempC     int     `json:"vram_temp_c"`
 	PowerW        float64 `json:"power_w"`
 	FanPct        float64 `json:"fan_pct"`
+}
+
+type wireDisk struct {
+	Volume     string   `json:"volume"`
+	Dirs       []string `json:"dirs"`
+	TotalBytes uint64   `json:"total_bytes"`
+	FreeBytes  uint64   `json:"free_bytes"`
+	ReadBytes  *uint64  `json:"read_bytes,omitempty"`
+	WriteBytes *uint64  `json:"write_bytes,omitempty"`
+}
+
+func TestSampleDisksOmittedWhenNone(t *testing.T) {
+	s := Sample{AgentVersion: "0.1.0"}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(raw, []byte(`"disks"`)) {
+		t.Errorf("a sample without disks must not carry the key: %s", raw)
+	}
+}
+
+func TestSampleDisksWireShape(t *testing.T) {
+	read, write := uint64(5), uint64(0)
+	s := Sample{
+		AgentVersion: "0.1.0",
+		Disks: []Disk{
+			{Volume: "/srv", Dirs: []string{"storage_models"}, TotalBytes: 100, FreeBytes: 40, ReadBytes: &read, WriteBytes: &write},
+			{Volume: "C:", TotalBytes: 9, FreeBytes: 1},
+		},
+	}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, want := range []string{
+		`"disks":[{"volume":"/srv","dirs":["storage_models"],"total_bytes":100,"free_bytes":40,"read_bytes":5,"write_bytes":0}`,
+		`{"volume":"C:","dirs":[],"total_bytes":9,"free_bytes":1}`,
+	} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Errorf("raw JSON missing %s; got %s", want, raw)
+		}
+	}
+	if bytes.Contains(raw, []byte(`null`)) {
+		t.Errorf("raw JSON contains null: %s", raw)
+	}
+	var got wireSample
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got.Disks) != 2 || got.Disks[0].ReadBytes == nil || *got.Disks[0].ReadBytes != 5 || got.Disks[1].ReadBytes != nil {
+		t.Errorf("round trip = %+v", got.Disks)
+	}
 }
 
 func TestSampleMarshalMatchesWireContract(t *testing.T) {

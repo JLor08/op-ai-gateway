@@ -2418,3 +2418,81 @@ func TestRuntimeAllowedLogDirsWarnings(t *testing.T) {
 		t.Errorf("runtime_allowed_dirs relative entry warned: %v", got)
 	}
 }
+
+func TestLoadStorageAndInstallDirs(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noEnv := func(string) string { return "" }
+
+	cfg, err := Load(base, noEnv)
+	if err != nil {
+		t.Fatalf("Load(absent): %v", err)
+	}
+	if dirs := cfg.DiskDirs(); len(dirs) != 0 {
+		t.Errorf("DiskDirs() with nothing configured = %v, want none", dirs)
+	}
+
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x",
+		"storage_binaries_dir":"/srv/sb","storage_models_dir":"/srv/sm",
+		"install_binaries_dir":"/opt/ib","install_models_dir":"/opt/im"}`)
+	cfg, err = Load([]string{"-config", path}, noEnv)
+	if err != nil {
+		t.Fatalf("Load(file): %v", err)
+	}
+	want := []DiskDir{
+		{Kind: "storage_binaries", Path: "/srv/sb"},
+		{Kind: "storage_models", Path: "/srv/sm"},
+		{Kind: "install_binaries", Path: "/opt/ib"},
+		{Kind: "install_models", Path: "/opt/im"},
+	}
+	if got := cfg.DiskDirs(); !reflect.DeepEqual(got, want) {
+		t.Errorf("DiskDirs() = %v, want %v", got, want)
+	}
+
+	// Env beats the file and is trimmed; only configured kinds are listed.
+	env := map[string]string{
+		"OP_AGENT_STORAGE_MODELS_DIR":   " /env/sm ",
+		"OP_AGENT_INSTALL_BINARIES_DIR": "/env/ib",
+	}
+	cfg, err = Load(base, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load(env): %v", err)
+	}
+	want = []DiskDir{
+		{Kind: "storage_models", Path: "/env/sm"},
+		{Kind: "install_binaries", Path: "/env/ib"},
+	}
+	if got := cfg.DiskDirs(); !reflect.DeepEqual(got, want) {
+		t.Errorf("DiskDirs(env) = %v, want %v", got, want)
+	}
+	cfg, err = Load([]string{"-config", path}, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load(both): %v", err)
+	}
+	if cfg.StorageModelsDir != "/env/sm" || cfg.StorageBinariesDir != "/srv/sb" {
+		t.Errorf("env must win per key: %+v", cfg)
+	}
+}
+
+func TestValidateRejectsRelativeStorageDir(t *testing.T) {
+	abs := t.TempDir()
+	for name, set := range map[string]func(*Config){
+		"storage_binaries_dir": func(c *Config) { c.StorageBinariesDir = "rel/dir" },
+		"storage_models_dir":   func(c *Config) { c.StorageModelsDir = "rel/dir" },
+		"install_binaries_dir": func(c *Config) { c.InstallBinariesDir = "rel/dir" },
+		"install_models_dir":   func(c *Config) { c.InstallModelsDir = "rel/dir" },
+	} {
+		c := Config{GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("%s: baseline Validate: %v", name, err)
+		}
+		set(&c)
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: Validate() = %v, want an error naming the setting", name, err)
+		}
+		c.StorageBinariesDir, c.StorageModelsDir, c.InstallBinariesDir, c.InstallModelsDir = abs, abs, abs, abs
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: absolute dirs rejected: %v", name, err)
+		}
+	}
+}

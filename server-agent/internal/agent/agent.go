@@ -540,7 +540,17 @@ import (
 // gpuInventoryRetryMax times, one per gpuInventoryRetryInterval) instead of
 // leaving the report GPU-less until a restart. No agent.Features entry is
 // added.
-const Version = "0.27.1"
+//
+// 0.27.1 -> 0.28.0 is the single bump for the storage-server work. MINOR: the
+// agent gains the optional settings storage_binaries_dir, storage_models_dir,
+// install_binaries_dir and install_models_dir (absolute paths, file or
+// environment only) and, when any is set, reports `disks` on every sample --
+// per volume its mount point or drive, the directory kinds on it, total and
+// free bytes and cumulative read/write byte counters -- declared as the
+// feature flag disk_telemetry (Since 0.28.0). The directory paths never leave
+// the host and nothing is read or written there yet. This is the ONE bump for
+// the whole branch; later commits on it do not bump again.
+const Version = "0.28.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
@@ -932,6 +942,7 @@ type Agent struct {
 	loaded  collector.LoadedModelLister
 	power   collector.PowerCollector
 	temp    collector.TempCollector
+	disks   collector.DiskCollector
 	poster  poster
 	report  reporter
 	hw      *sample.SystemReport
@@ -1143,7 +1154,10 @@ type Deps struct {
 	Loaded  collector.LoadedModelLister
 	Power   collector.PowerCollector
 	Temp    collector.TempCollector
-	Poster  poster
+	// Disks reports the volumes of the configured storage/install
+	// directories; nil reports none.
+	Disks  collector.DiskCollector
+	Poster poster
 	// Interfaces reports the host's LAN interfaces on the telemetry sample;
 	// nil (the default) reports none.
 	Interfaces    *collector.InterfaceCollector
@@ -1227,6 +1241,7 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 		loaded:          d.Loaded,
 		power:           d.Power,
 		temp:            d.Temp,
+		disks:           d.Disks,
 		poster:          d.Poster,
 		certSync:        d.CertSync,
 		trustSync:       d.TrustSync,
@@ -2859,6 +2874,13 @@ func (a *Agent) collectOnce(ctx context.Context) {
 			continue
 		}
 		s.GPUs = append(s.GPUs, gpus...)
+	}
+	if dirs := a.cfg.DiskDirs(); a.disks != nil && len(dirs) > 0 {
+		// Best-effort and bounded like the other collectors: a wedged mount
+		// (a hung network filesystem) must not stall the loop.
+		cctx, cancel := context.WithTimeout(ctx, collectTimeout)
+		s.Disks = a.disks.Collect(cctx, dirs)
+		cancel()
 	}
 	a.telemetryGPUs = a.telemetryGPUs[:0]
 	for _, g := range s.GPUs {

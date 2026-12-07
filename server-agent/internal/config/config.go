@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/url"
 	"op-ai-server-agent/internal/agentkey"
+	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wslentry"
 	"os"
 	"path/filepath"
@@ -273,6 +274,14 @@ type Config struct {
 	// There is no default and "root" is refused by the local policy: the agent
 	// never hands a gateway-supplied argv or env to a root process.
 	RuntimeWSLUser string
+	// StorageBinariesDir, StorageModelsDir, InstallBinariesDir and
+	// InstallModelsDir are optional absolute directories. For now they only
+	// drive disk telemetry (DiskDirs); nothing is read or written there.
+	// File or environment only, no flag form.
+	StorageBinariesDir string
+	StorageModelsDir   string
+	InstallBinariesDir string
+	InstallModelsDir   string
 	// RuntimeCachePath is where the runtime process-state cache is
 	// persisted. Defaults to defaultRuntimeCacheName next to the binary. A
 	// relative value from the config file is anchored beside that config
@@ -515,6 +524,10 @@ type fileConfig struct {
 	// removed WSL allowlist keys are detected by readConfigFile, not decoded.)
 	RuntimeWSLExe         string `json:"runtime_wsl_exe"`
 	RuntimeWSLUser        string `json:"runtime_wsl_user"`
+	StorageBinariesDir    string `json:"storage_binaries_dir"`
+	StorageModelsDir      string `json:"storage_models_dir"`
+	InstallBinariesDir    string `json:"install_binaries_dir"`
+	InstallModelsDir      string `json:"install_models_dir"`
 	RuntimeCachePath      string `json:"runtime_cache"`
 	ConfigFilesDir        string `json:"config_files_dir"`
 	RuntimeRouterBindHost string `json:"runtime_router_bind"`
@@ -653,6 +666,10 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		RuntimeWSLExe:          resolveWSLExe(getenv("OP_AGENT_RUNTIME_WSL_EXE"), file.RuntimeWSLExe),
 		AgentKey:               resolveTrimmed(getenv("OP_AGENT_AGENT_KEY"), file.AgentKey),
 		RuntimeWSLUser:         resolveTrimmed(getenv("OP_AGENT_RUNTIME_WSL_USER"), file.RuntimeWSLUser),
+		StorageBinariesDir:     resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
+		StorageModelsDir:       resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
+		InstallBinariesDir:     resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
+		InstallModelsDir:       resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
 		RuntimeCachePath:       strings.TrimSpace(resolveStr("runtime-cache", *runtimeCachePath, "OP_AGENT_RUNTIME_CACHE", file.RuntimeCachePath)),
 		ConfigFilesDir:         strings.TrimSpace(resolveStr("config-files-dir", *configFilesDir, "OP_AGENT_CONFIG_FILES_DIR", file.ConfigFilesDir)),
 		RuntimeRouterBindHost:  strings.TrimSpace(resolveStr("runtime-router-bind", *runtimeRouterBindHost, "OP_AGENT_RUNTIME_ROUTER_BIND", file.RuntimeRouterBindHost)),
@@ -1236,6 +1253,26 @@ func stripJSONLineComments(data []byte) []byte {
 	return bytes.Join(kept, []byte("\n"))
 }
 
+// DiskDir is a configured storage/install directory (see sample.DiskDir).
+type DiskDir = sample.DiskDir
+
+// DiskDirs lists the configured storage/install directories, in a fixed kind
+// order; unset ones are left out.
+func (c Config) DiskDirs() []DiskDir {
+	var dirs []DiskDir
+	for _, d := range []DiskDir{
+		{Kind: sample.DiskKindStorageBinaries, Path: c.StorageBinariesDir},
+		{Kind: sample.DiskKindStorageModels, Path: c.StorageModelsDir},
+		{Kind: sample.DiskKindInstallBinaries, Path: c.InstallBinariesDir},
+		{Kind: sample.DiskKindInstallModels, Path: c.InstallModelsDir},
+	} {
+		if d.Path != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
+}
+
 // Validate ensures the required fields are present and well-formed.
 func (c Config) Validate() error {
 	if c.GatewayURL == "" {
@@ -1249,6 +1286,16 @@ func (c Config) Validate() error {
 	}
 	if c.Interval <= 0 {
 		return fmt.Errorf("interval must be greater than zero")
+	}
+	for _, d := range []struct{ key, value string }{
+		{"storage_binaries_dir", c.StorageBinariesDir},
+		{"storage_models_dir", c.StorageModelsDir},
+		{"install_binaries_dir", c.InstallBinariesDir},
+		{"install_models_dir", c.InstallModelsDir},
+	} {
+		if d.value != "" && !filepath.IsAbs(d.value) {
+			return fmt.Errorf("%s must be an absolute path, got %q", d.key, d.value)
+		}
 	}
 	u, err := url.Parse(c.GatewayURL)
 	if err != nil {

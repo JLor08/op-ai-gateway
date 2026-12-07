@@ -456,6 +456,18 @@ var Features = []Feature{
 	// Since is 0.27.0: agent.Features gains an entry, so the rule is a MINOR
 	// bump (see agent.go's Version block). This is the branch's single bump.
 	{Name: FeatureRPCClusterSameHost, Since: "0.27.0"},
+	// disk_telemetry: with storage_binaries_dir, storage_models_dir,
+	// install_binaries_dir or install_models_dir configured, this agent reports
+	// `disks` on its telemetry sample: per volume the mount point or drive, the
+	// directory kinds on it, total and free bytes and cumulative read/write byte
+	// counters. The directory paths themselves never travel.
+	//
+	// The GATEWAY decodes `disks` regardless; the flag tells it (and the portal)
+	// whether an agent can ever send them.
+	//
+	// Since is 0.28.0: agent.Features gains an entry, so the rule is a MINOR
+	// bump (see agent.go's Version block). This is the branch's single bump.
+	{Name: FeatureDiskTelemetry, Since: "0.28.0"},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -497,6 +509,11 @@ const FeatureGPUVendorIdentity = "gpu_vendor_identity"
 // FeatureRPCClusterSameHost names the rpc_cluster_same_host feature (see its
 // registry entry above): a loopback RPC member told apart from a same-host head.
 const FeatureRPCClusterSameHost = "rpc_cluster_same_host"
+
+// FeatureDiskTelemetry names the disk_telemetry feature (see its registry
+// entry above): volume capacity, free space and I/O counters of the
+// configured storage/install directories.
+const FeatureDiskTelemetry = "disk_telemetry"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

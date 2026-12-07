@@ -119,7 +119,7 @@ func main() {
 	// interface wrapping a nil *trust.Refresher) when gateway-trust refresh is
 	// not configured -- see NewFromDeps's and New's docs on the
 	// typed-nil-interface trap this avoids.
-	deps := agent.Deps{Host: host, GPUs: gpus, Scraper: scraper, Loaded: loaded, Power: power, Temp: temp, CertSync: certInstaller}
+	deps := agent.Deps{Host: host, GPUs: gpus, Scraper: scraper, Loaded: loaded, Power: power, Temp: temp, Disks: collector.NewDiskCollector(), CertSync: certInstaller}
 	if trustRefresher != nil {
 		deps.TrustSync = trustRefresher
 	}
@@ -592,6 +592,10 @@ func resolvedConfigAttrs(cfg config.Config) []any {
 		"runtime_allowed_dirs", len(cfg.RuntimeAllowedDirs),
 		"runtime_allowed_log_dirs", len(cfg.RuntimeAllowedLogDirs),
 		"runtime_allow_binary_dirs", cfg.RuntimeAllowBinaryDirs,
+		"storage_binaries_dir", cfg.StorageBinariesDir,
+		"storage_models_dir", cfg.StorageModelsDir,
+		"install_binaries_dir", cfg.InstallBinariesDir,
+		"install_models_dir", cfg.InstallModelsDir,
 		"vram_headroom_mb", cfg.VRAMHeadroomMB,
 		"host_ram_reserve_mb", cfg.HostRAMReserveMB,
 		"wsl_ram_reserve_mb", cfg.WSLRAMReserveMB,
