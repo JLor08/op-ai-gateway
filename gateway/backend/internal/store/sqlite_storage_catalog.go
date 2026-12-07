@@ -77,7 +77,11 @@ func (s *SQLStore) storagePackageFiles(ctx context.Context, id string) ([]routin
 		}
 		out = append(out, f)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	routing.SortStorageFiles(out)
+	return out, nil
 }
 
 // StoragePackage returns the package with its files ordered by rel_path.
@@ -117,6 +121,7 @@ func (s *SQLStore) StoragePackagesByServer(ctx context.Context, serverID string)
 		return nil, err
 	}
 	rows.Close()
+	routing.SortStoragePackages(out)
 	for i := range out {
 		if out[i].Files, err = s.storagePackageFiles(ctx, out[i].ID); err != nil {
 			return nil, err
@@ -306,7 +311,10 @@ func (s *SQLStore) listStorageJobs(ctx context.Context, q string, args ...any) (
 		}
 		out = append(out, j)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // StorageJobsByServer lists jobs where the server is source or target, newest
@@ -323,13 +331,23 @@ func (s *SQLStore) StorageJobsByServer(ctx context.Context, serverID string, act
 		q += ` limit ?`
 		args = append(args, limit)
 	}
-	return s.listStorageJobs(ctx, q, args...)
+	jobs, err := s.listStorageJobs(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	routing.SortStorageJobsNewestFirst(jobs)
+	return jobs, nil
 }
 
 // ActiveStorageJobs lists every queued or running job, oldest first.
 func (s *SQLStore) ActiveStorageJobs(ctx context.Context) ([]routing.StorageJob, error) {
-	return s.listStorageJobs(ctx, `select `+storageJobColumns+` from storage_jobs where state in (?, ?)
+	jobs, err := s.listStorageJobs(ctx, `select `+storageJobColumns+` from storage_jobs where state in (?, ?)
 		order by created_at, id`, routing.StorageJobQueued, routing.StorageJobRunning)
+	if err != nil {
+		return nil, err
+	}
+	routing.SortStorageJobsOldestFirst(jobs)
+	return jobs, nil
 }
 
 // UpsertTransferCapabilities writes the non-nil documents of serverID; a nil

@@ -199,3 +199,44 @@ type StorageCatalogStore interface {
 func IsTerminalStorageJobState(state string) bool {
 	return state == StorageJobDone || state == StorageJobFailed || state == StorageJobCancelled
 }
+
+// SortStorageFiles orders files by rel_path in byte order. Every driver sorts
+// with it after reading so a database collation cannot reorder them.
+func SortStorageFiles(files []StoragePackageFile) {
+	slices.SortFunc(files, func(a, b StoragePackageFile) int { return strings.Compare(a.RelPath, b.RelPath) })
+}
+
+// StoragePackageSortKey is the byte-order listing key of a package: kind,
+// category, name, version, id.
+func StoragePackageSortKey(p StoragePackage) string {
+	return strings.Join([]string{p.Kind, p.Category, p.Name, p.Version, p.ID}, "\x00")
+}
+
+// SortStoragePackages orders packages by StoragePackageSortKey.
+func SortStoragePackages(pkgs []StoragePackage) {
+	slices.SortFunc(pkgs, func(a, b StoragePackage) int {
+		return strings.Compare(StoragePackageSortKey(a), StoragePackageSortKey(b))
+	})
+}
+
+// SortStorageJobsNewestFirst orders jobs by created_at descending, then id
+// descending in byte order.
+func SortStorageJobsNewestFirst(jobs []StorageJob) {
+	slices.SortFunc(jobs, func(a, b StorageJob) int {
+		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+}
+
+// SortStorageJobsOldestFirst orders jobs by created_at ascending, then id
+// ascending in byte order.
+func SortStorageJobsOldestFirst(jobs []StorageJob) {
+	slices.SortFunc(jobs, func(a, b StorageJob) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+}

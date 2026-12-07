@@ -62,6 +62,23 @@ func TestConformanceStoragePackageLifecycle(t *testing.T) {
 			t.Fatalf("ready package = %+v", got)
 		}
 		wantFiles := []routing.StoragePackageFile{files[1], files[0]}
+		// Byte-order collation vector: '-' < '.' < '/' on every driver.
+		coll := storageTestPackage("pkg_coll", "srv_a", now)
+		coll.Name = "coll"
+		if err := s.CreateStoragePackage(ctx, coll); err != nil {
+			t.Fatal(err)
+		}
+		collFiles := []routing.StoragePackageFile{{RelPath: "a/b"}, {RelPath: "a.b"}, {RelPath: "a-b"}}
+		if err := s.SetStoragePackageReady(ctx, "pkg_coll", collFiles, "", 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		gc, _ := s.StoragePackage(ctx, "pkg_coll")
+		if len(gc.Files) != 3 || gc.Files[0].RelPath != "a-b" || gc.Files[1].RelPath != "a.b" || gc.Files[2].RelPath != "a/b" {
+			t.Fatalf("collation order = %+v", gc.Files)
+		}
+		if err := s.DeleteStoragePackage(ctx, "pkg_coll"); err != nil {
+			t.Fatal(err)
+		}
 		if !reflect.DeepEqual(got.Files, wantFiles) {
 			t.Fatalf("files = %+v, want %+v", got.Files, wantFiles)
 		}
@@ -140,8 +157,17 @@ func TestConformanceStorageJobTransitions(t *testing.T) {
 		if got.State != routing.StorageJobRunning || got.StartedAt == nil || !got.StartedAt.Equal(now.Add(time.Second)) || got.ExpiresAt == nil || !got.ExpiresAt.Equal(exp) {
 			t.Fatalf("running job = %+v", got)
 		}
-		if err := s.StartStorageJob(ctx, "job_1", now, nil); err == nil {
-			t.Fatal("second start succeeded")
+		if err := s.StartStorageJob(ctx, "job_1", now, nil); !errors.Is(err, routing.ErrStorageJobNotQueued) {
+			t.Fatalf("second start = %v, want ErrStorageJobNotQueued", err)
+		}
+		if err := s.StartStorageJob(ctx, "job_nope", now, nil); !errors.Is(err, routing.ErrStorageJobNotFound) {
+			t.Fatalf("start unknown = %v, want ErrStorageJobNotFound", err)
+		}
+		if err := s.FinishStorageJob(ctx, "job_1", routing.StorageJobRunning, now, "", "", ""); err == nil {
+			t.Fatal("finish with a non-terminal state succeeded")
+		}
+		if got, _ := s.StorageJob(ctx, "job_1"); got.State != routing.StorageJobRunning {
+			t.Fatalf("rejected finish changed state to %q", got.State)
 		}
 		if err := s.SetStorageJobSecret(ctx, "job_1", "sealed2"); err != nil {
 			t.Fatal(err)
@@ -159,8 +185,18 @@ func TestConformanceStorageJobTransitions(t *testing.T) {
 		if err := s.FinishStorageJob(ctx, "job_1", routing.StorageJobFailed, now, "x", "y", ""); !errors.Is(err, routing.ErrStorageJobFinished) {
 			t.Fatalf("second finish = %v", err)
 		}
-		if err := s.StartStorageJob(ctx, "job_1", now, nil); err == nil {
-			t.Fatal("start after finish succeeded")
+		if err := s.StartStorageJob(ctx, "job_1", now, nil); !errors.Is(err, routing.ErrStorageJobNotQueued) {
+			t.Fatalf("start after finish = %v, want ErrStorageJobNotQueued", err)
+		}
+		// Finishing straight from queued is allowed.
+		if err := s.CreateStorageJob(ctx, mk("job_q", "srv_q", "", now)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FinishStorageJob(ctx, "job_q", routing.StorageJobCancelled, now, "cancelled", "by user", ""); err != nil {
+			t.Fatalf("finish from queued: %v", err)
+		}
+		if q, _ := s.StorageJob(ctx, "job_q"); q.State != routing.StorageJobCancelled || q.SecretSealed != "" || q.ErrorCode != "cancelled" {
+			t.Fatalf("cancelled queued job = %+v", q)
 		}
 		if err := s.FinishStorageJob(ctx, "job_nope", routing.StorageJobFailed, now, "", "", ""); !errors.Is(err, routing.ErrStorageJobNotFound) {
 			t.Fatalf("finish unknown = %v", err)

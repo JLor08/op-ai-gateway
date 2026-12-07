@@ -35,6 +35,12 @@ func TestValidStorageSegmentVectors(t *testing.T) {
 		{"trailing.", false},
 		{strings.Repeat("a", 129), false},
 		{"ä", false},
+		{"aux.log", false},
+		{"COM0", true},
+		{"COM10", true},
+		{"...", false},
+		{"a b", false},
+		{"Con", false},
 	}
 	// END STORAGE SEGMENT VECTORS
 	for _, v := range vectors {

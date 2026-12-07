@@ -5,10 +5,9 @@ package routing
 
 import (
 	"context"
+	"fmt"
 	"op-ai-gateway/internal/storeerr"
 	"slices"
-	"sort"
-	"strings"
 	"time"
 )
 
@@ -19,7 +18,7 @@ func cloneStoragePackage(p StoragePackage) StoragePackage {
 
 func sortStorageFiles(files []StoragePackageFile) []StoragePackageFile {
 	out := slices.Clone(files)
-	sort.Slice(out, func(i, j int) bool { return out[i].RelPath < out[j].RelPath })
+	SortStorageFiles(out)
 	return out
 }
 
@@ -67,11 +66,7 @@ func (m *MemoryStore) StoragePackagesByServer(_ context.Context, serverID string
 			out = append(out, cloneStoragePackage(p))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		return strings.Join([]string{a.Kind, a.Category, a.Name, a.Version, a.ID}, "\x00") <
-			strings.Join([]string{b.Kind, b.Category, b.Name, b.Version, b.ID}, "\x00")
-	})
+	SortStoragePackages(out)
 	return out, nil
 }
 
@@ -151,6 +146,9 @@ func (m *MemoryStore) StartStorageJob(_ context.Context, id string, at time.Time
 }
 
 func (m *MemoryStore) FinishStorageJob(_ context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error {
+	if !IsTerminalStorageJobState(state) {
+		return fmt.Errorf("finish storage job: %q is not a terminal state", state)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j, ok := m.storageJobs[id]
@@ -192,12 +190,7 @@ func (m *MemoryStore) StorageJobsByServer(_ context.Context, serverID string, ac
 		}
 		out = append(out, cloneStorageJob(j))
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.After(out[j].CreatedAt)
-		}
-		return out[i].ID > out[j].ID
-	})
+	SortStorageJobsNewestFirst(out)
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
@@ -213,12 +206,7 @@ func (m *MemoryStore) ActiveStorageJobs(_ context.Context) ([]StorageJob, error)
 			out = append(out, cloneStorageJob(j))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
-		}
-		return out[i].ID < out[j].ID
-	})
+	SortStorageJobsOldestFirst(out)
 	return out, nil
 }
 
