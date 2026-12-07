@@ -2840,8 +2840,36 @@ func copyTelemetrySample(sample TelemetrySample) TelemetrySample {
 	sample.CPUCores = append([]float64(nil), sample.CPUCores...)
 	sample.GPUs = append([]GPUSample(nil), sample.GPUs...)
 	sample.Net = append([]NetSample(nil), sample.Net...)
-	sample.Disks = append([]DiskSample(nil), sample.Disks...)
+	sample.CPUPowerW = copyFloatPtr(sample.CPUPowerW)
+	sample.SystemPowerW = copyFloatPtr(sample.SystemPowerW)
+	sample.CPUTempC = copyFloatPtr(sample.CPUTempC)
+	if sample.Disks != nil {
+		disks := make([]DiskSample, len(sample.Disks))
+		for i, d := range sample.Disks {
+			d.Dirs = append([]string(nil), d.Dirs...)
+			d.ReadBytes = copyUint64Ptr(d.ReadBytes)
+			d.WriteBytes = copyUint64Ptr(d.WriteBytes)
+			disks[i] = d
+		}
+		sample.Disks = disks
+	}
 	return sample
+}
+
+func copyFloatPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func copyUint64Ptr(p *uint64) *uint64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func copyApplication(app Application) Application {

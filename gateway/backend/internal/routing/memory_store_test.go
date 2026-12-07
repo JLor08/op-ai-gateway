@@ -1501,3 +1501,46 @@ func TestMemoryStoreRuntimeSpecIsolatesAPIFlavors(t *testing.T) {
 		t.Fatalf("RuntimeSpecByMapping leaked a mutable slice: %#v", again.APIFlavors)
 	}
 }
+
+func TestMemoryStoreTelemetrySampleIsolation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 7, 16, 12, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+	if err := store.CreateAIServer(ctx, AIServer{ID: "s1", Name: "S", Provider: ProviderMock, Endpoint: "mock://s", Status: ServerStatusActive, HealthStatus: HealthUnknown, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	cpu, sys, temp := 1.5, 2.5, 3.5
+	rd, wr := uint64(10), uint64(20)
+	in := TelemetrySample{
+		ServerID: "s1", ReportedAt: now, CPUCores: []float64{1}, CPUPowerW: &cpu, SystemPowerW: &sys, CPUTempC: &temp,
+		Disks: []DiskSample{{Volume: "/d", Dirs: []string{"storage_models"}, TotalBytes: 9, FreeBytes: 1, ReadBytes: &rd, WriteBytes: &wr}},
+	}
+	if err := store.InsertTelemetrySample(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	// Mutating the inserted sample must not reach the store.
+	cpu, sys, temp, rd, wr = 0, 0, 0, 0, 0
+	in.Disks[0].Dirs[0] = "mutated"
+	in.CPUCores[0] = 99
+
+	check := func(label string) []TelemetrySample {
+		got, err := store.TelemetrySamples(ctx, "s1", now, now.Add(time.Minute), 10)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("%s: err=%v len=%d", label, err, len(got))
+		}
+		g := got[0]
+		d := g.Disks[0]
+		if *g.CPUPowerW != 1.5 || *g.SystemPowerW != 2.5 || *g.CPUTempC != 3.5 || *d.ReadBytes != 10 || *d.WriteBytes != 20 ||
+			d.Dirs[0] != "storage_models" || g.CPUCores[0] != 1 {
+			t.Fatalf("%s: store corrupted: %+v %+v", label, g, d)
+		}
+		return got
+	}
+	got := check("after insert")
+	// Mutating a returned sample must not reach the store either.
+	*got[0].CPUPowerW, *got[0].SystemPowerW, *got[0].CPUTempC = 0, 0, 0
+	*got[0].Disks[0].ReadBytes, *got[0].Disks[0].WriteBytes = 0, 0
+	got[0].Disks[0].Dirs[0] = "mutated"
+	got[0].CPUCores[0] = 99
+	check("after read mutation")
+}

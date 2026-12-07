@@ -40,7 +40,8 @@ func TestIngestDropsImplausibleDiskEntries(t *testing.T) {
 		{"volume":"/zero","dirs":["storage_models"],"total_bytes":0,"free_bytes":0},
 		{"volume":"/unknown-kind","dirs":["bogus"],"total_bytes":10,"free_bytes":1},
 		{"volume":"","dirs":["storage_models"],"total_bytes":10,"free_bytes":1},
-		{"volume":"/mixed","dirs":["bogus","install_models"],"total_bytes":10,"free_bytes":1}`)
+		{"volume":"/mixed","dirs":["bogus","install_models"],"total_bytes":10,"free_bytes":1},
+		{"volume":"/mixed","dirs":["storage_models"],"total_bytes":99,"free_bytes":9}`)
 	for i := 0; i < 16; i++ {
 		fmt.Fprintf(&b, `,{"volume":"/v%d","dirs":["storage_binaries"],"total_bytes":10,"free_bytes":1}`, i)
 	}
@@ -60,6 +61,9 @@ func TestIngestDropsImplausibleDiskEntries(t *testing.T) {
 		if strings.HasPrefix(d.Volume, "/free") || d.Volume == "/zero" || d.Volume == "/unknown-kind" || d.Volume == "" {
 			t.Errorf("implausible entry kept: %+v", d)
 		}
+	}
+	if s.Disks[0].TotalBytes != 10 {
+		t.Errorf("duplicate volume must keep the first entry, got %+v", s.Disks[0])
 	}
 	if s.Disks[15].Volume != "/v14" {
 		t.Errorf("17th valid entry must be dropped, last = %s", s.Disks[15].Volume)

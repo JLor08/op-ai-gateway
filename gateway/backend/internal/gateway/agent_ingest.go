@@ -163,12 +163,18 @@ var diskDirKinds = map[string]struct{}{
 // collapsed). At most maxDiskReports entries survive; the result is never nil.
 func sanitizeDiskReports(in []agentDiskReport) []routing.DiskSample {
 	out := make([]routing.DiskSample, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
 	for _, d := range in {
 		if len(out) >= maxDiskReports {
 			break
 		}
 		volume := clampHardwareString(strings.TrimSpace(d.Volume))
 		if volume == "" || d.TotalBytes == 0 || d.FreeBytes > d.TotalBytes {
+			continue
+		}
+		// The portal keys and matches rate series on the volume: keep the first
+		// entry of a volume, drop later duplicates (no merging).
+		if _, dup := seen[volume]; dup {
 			continue
 		}
 		dirs := make([]string, 0, len(d.Dirs))
@@ -181,6 +187,7 @@ func sanitizeDiskReports(in []agentDiskReport) []routing.DiskSample {
 		if len(dirs) == 0 {
 			continue
 		}
+		seen[volume] = struct{}{}
 		out = append(out, routing.DiskSample{
 			Volume: volume, Dirs: dirs, TotalBytes: d.TotalBytes, FreeBytes: d.FreeBytes,
 			ReadBytes: d.ReadBytes, WriteBytes: d.WriteBytes,
