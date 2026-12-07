@@ -498,3 +498,30 @@ which list each sits on follow §7 of the runtime-manager chapter.
   resource-group visibility, disk telemetry; (2) storage catalog, upload,
   Hugging Face import; (3) copy jobs and progress; (4) install ledger, the
   installed-binary opt-in, installed inventory and delete.
+
+## 8. Decisions of 2026-12-07 (second round) — binding for the plans
+
+- **Delivery:** all four phases on one branch, **one pull request** (user's
+  decision). One agent version bump for the whole branch (0.28.0).
+- **Binary archives:** `.zip` **and** `.tar.gz` (user's decision). Both are
+  validated at ingest and at extraction with the same rules (§5.4): regular
+  files and directories only, no symlinks/hard links/devices, relative
+  `filepath.IsLocal` paths, no duplicates (case-insensitive), bounded entry
+  count and uncompressed size. The package records `archive_format`
+  (`zip`|`tar.gz`). Unix permission bits stored in the archive are kept for
+  the owner-execute bit only (0755 for entries marked executable, 0644
+  otherwise) **(designer's call)**.
+- **Bandwidth:** optional agent-local `storage_max_transfer_mbps` on the
+  storage server (default 0 = unlimited), applied across all transfers it
+  serves (user's decision on the designer's recommendation). No per-job
+  setting in the portal.
+- **End-to-end test:** locally on the developer machine only (one gateway, two
+  agents: one storage, one AI). The user's GPU test VMs are not used.
+- **Binary package name/version** are prefilled from the archive file name in
+  the upload dialog and editable **(designer's call)**.
+- **Job history** is never pruned automatically; it is the audit trail
+  **(designer's call)**.
+- **Catalog drift:** the storage agent reports its package inventory (ids and
+  per-file size); a catalogued file missing or changed in size on the storage
+  disk marks the package `missing`, which is not copyable until it is deleted
+  or the files return **(designer's call)**.
