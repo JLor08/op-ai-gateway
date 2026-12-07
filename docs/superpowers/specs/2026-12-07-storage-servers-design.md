@@ -30,8 +30,8 @@ protected against manipulation by checksums.
 1. A server can carry the **storage role**; storage servers get their own portal
    section and their own management right.
 2. On a storage server an authorized operator can **upload a binary ZIP**,
-   **upload single model files**, and **download model files from Hugging
-   Face**.
+   **upload model files** (one or several per package), and **download model
+   files from Hugging Face**.
 3. An operator who manages an AI server can **copy a package from a storage
    server they may see onto that AI server**.
 4. Copy, upload and Hugging Face download show **live progress** (phase, bytes,
@@ -175,14 +175,32 @@ A new `authorizeStorageServer` is the single choke point, mirroring
 `authorizeServer`. `can_manage_servers` alone does **not** grant storage
 management, and vice versa.
 
+**Who manages the server itself** (create with a role set, enrollment and
+agent token, NetBird and certificate settings, admin-group links, role
+changes, resource-group membership, delete) — user's decision: the caller
+needs the right of **every role the server carries**. A storage-only server
+needs `can_manage_storage_servers`; an `ai`-only server needs
+`can_manage_servers` exactly as today; a server with both roles needs both.
+Owners (`server_owners`) and `system` always pass. Creating a server needs the
+right of every role it is created with; adding a role needs that role's right.
+`authorizeServer` therefore becomes role-aware for these infrastructure
+actions; for `ai`-only servers its behaviour is unchanged.
+
 **Who may see a storage server's catalog and copy from it:**
 
 - everyone who manages it (above), and
-- every principal provisioned into a **resource group** that contains the
-  storage server (`resource_group_servers`, reused).
-- Unlike routing's opt-in mode, a storage server in **no** resource group is
-  visible only to its managers, regardless of
-  `resource_provisioning_enforce` **(designer's call: fail closed)**.
+- every principal holding a **storage-access provision** in a resource group
+  that contains the storage server — user's decision: a **new provision type,
+  separate from routing**. A routing provision never grants catalog access,
+  and a storage-access provision never grants routing, so one resource group
+  can hold AI servers and storage servers without coupling the two.
+  Adding or removing a storage-access provision requires managing the
+  resource group **and** the storage-server right on at least one storage
+  server in it (`authorizeStorageServer`), so a resource-group co-manager
+  cannot widen a catalog's audience alone **(designer's call)**.
+- A storage server in **no** resource group is visible only to its managers,
+  regardless of `resource_provisioning_enforce` **(designer's call: fail
+  closed)**.
 
 **Who may copy onto an AI server:** `authorizeServer(target)` must pass **and**
 the source must be visible as above **and** the target must carry the `ai`
@@ -217,7 +235,12 @@ storage agent also keeps the files under its own directories (§5.9) laid out as
 
 All ingest runs as a persisted **ingest job** (§5.7) with live progress.
 
-**Upload through the portal (binary ZIP or single model files).**
+**Upload through the portal (binary ZIP, or one or more model files).**
+
+- A model upload may carry **several files into one package** (user's
+  decision), e.g. GGUF shards plus an `mmproj`. Each file is its own resumable
+  upload inside one upload session; the package becomes `ready` only when
+  every file has arrived and been hashed, and is immutable afterwards.
 
 - Chunked and resumable: the browser sends fixed-size chunks; after a broken
   connection it asks which chunks have arrived and continues.
@@ -433,7 +456,8 @@ which list each sits on follow §7 of the runtime-manager chapter.
   paste into a runtime spec), disk usage, running and past copy jobs, delete.
 - **Admin groups**: the new `can_manage_storage_servers` co-manager flag.
 - **Resource groups**: storage servers can be members (reuses the existing
-  server membership picker).
+  server membership picker), and the provision list gains the storage-access
+  type beside routing.
 - All strings in both portal languages.
 
 ## 6. Security summary
@@ -441,7 +465,7 @@ which list each sits on follow §7 of the runtime-manager chapter.
 | Threat | Defence |
 |---|---|
 | Someone copies onto a server they don't manage | `authorizeServer(target)` on job creation; job bound to target server; 404 for invisible servers |
-| Someone reads a storage server they may not see | resource-group visibility, fail closed outside any group |
+| Someone reads a storage server they may not see | separate storage-access provision in resource groups (never coupled to routing), fail closed outside any group |
 | A third party pulls from a storage listener | one-time job secret, bound to package, requesting server and expiry; TLS or mesh |
 | Manipulated file at the storage server or in transit | target verifies every file against the gateway catalog's SHA-256 before it becomes visible; storage re-checks before serving |
 | Path traversal (names, ZIP entries) | names are single validated segments, final paths computed by the agent; ZIP validated at ingest and at extraction via `os.Root` |
