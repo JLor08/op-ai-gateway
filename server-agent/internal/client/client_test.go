@@ -325,3 +325,25 @@ func TestPostUsesInjectedHTTPClientForTLS(t *testing.T) {
 		t.Fatalf("TLS calls = %d, want 1", got)
 	}
 }
+
+// TestClientPostTransferReportPath: bearer auth, the exact path, and the body
+// byte for byte.
+func TestClientPostTransferReportPath(t *testing.T) {
+	var gotAuth, gotPath, gotMethod string
+	var gotBody []byte
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth, gotPath, gotMethod = r.Header.Get("Authorization"), r.URL.Path, r.Method
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	c := New(ts.URL, "secret", nil)
+	raw := json.RawMessage(`{"jobs":[]}`)
+	if err := c.PostTransferReport(context.Background(), raw); err != nil {
+		t.Fatalf("PostTransferReport: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotAuth != "Bearer secret" || gotPath != "/api/agent/v1/transfer-report" || string(gotBody) != string(raw) {
+		t.Fatalf("method=%s auth=%q path=%q body=%s", gotMethod, gotAuth, gotPath, gotBody)
+	}
+}

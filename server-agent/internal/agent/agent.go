@@ -27,6 +27,7 @@ import (
 	// doc calls out this exact collision and names "runtimectl" as the
 	// alias every importer that needs both should use.
 	runtimectl "op-ai-server-agent/internal/runtime"
+	"op-ai-server-agent/internal/transfer"
 	"runtime"
 	"slices"
 	"sort"
@@ -756,6 +757,30 @@ type runtimeLogPort interface {
 	DrainLogFrames() []json.RawMessage
 }
 
+// transferDriver is the optional storage-transfer hook: *transfer.Driver
+// satisfies it. Sync reconciles the transfer document (a pushed payload, or nil
+// to fetch over HTTP); Report returns the merged upward report, false when it
+// is empty. A nil Deps.Transfers leaves Run exactly as it was: no poll, no
+// report ticker, no wake.
+type transferDriver interface {
+	Sync(ctx context.Context, pushed json.RawMessage)
+	Report() (json.RawMessage, bool)
+}
+
+// transferWaker is the optional interface a poster may implement to deliver
+// the transfer document's doorbell: a pushed transfer_config document or a nil
+// payload on every (re)connect. Only *client.WSSender implements it.
+type transferWaker interface {
+	TransferUpdates() <-chan json.RawMessage
+}
+
+// transferReportPoster is the optional interface a poster may implement to
+// carry the transfer report upward: *client.WSSender (a frame) and
+// *client.Client (POST /api/agent/v1/transfer-report) both do.
+type transferReportPoster interface {
+	PostTransferReport(ctx context.Context, raw json.RawMessage) error
+}
+
 // gatewayFeatureSource is the gateway's declared feature set, as
 // runtimectl.FeaturesClient serves it (Fetch returns the last known-good set
 // on a transient failure, and an empty set for a gateway that predates the
@@ -815,6 +840,17 @@ var trustRefreshInterval = 15 * time.Minute
 // by waiting out this ticker), so unlike this file's other timing knobs it
 // stays a plain const.
 const runtimePollInterval = 60 * time.Second
+
+// transferPollInterval is the transfer document's periodic backstop, the same
+// cadence and reasoning as runtimePollInterval.
+const transferPollInterval = 60 * time.Second
+
+// transferReportInterval is how often Run posts the transfer report while it is
+// non-empty. It is a var so a test can shrink it. The report is re-sent whole
+// every tick (terminal outcomes included, until the job leaves the document),
+// which is what repairs a dropped frame or a reconnect without any resend
+// bookkeeping.
+var transferReportInterval = time.Second
 
 // runtimeLogFlushInterval is how often Run drains whatever managed-process
 // output has been queued for the specs someone is watching, and writes one
@@ -1039,6 +1075,14 @@ type Agent struct {
 	// and the startup call can all fire arbitrarily close together. See
 	// runtimeSyncState and triggerRuntimeSync.
 	runtimeSync runtimeSyncState
+	// transfers is the optional storage-transfer driver; nil = feature absent.
+	// transferWake and transferPoster are derived from the poster (nil when it
+	// does not support them), and transferSync is the single-flight state of
+	// triggerTransferSync, the same type and rules as runtimeSync.
+	transfers      transferDriver
+	transferWake   <-chan json.RawMessage
+	transferPoster transferReportPoster
+	transferSync   runtimeSyncState
 	// runtimeReportResender is the optional periodic file-mode-report
 	// resend hook derived from runtimeDriver (see the interface doc above);
 	// nil when there is no driver, or the driver does not implement it.
@@ -1088,6 +1132,9 @@ type Agent struct {
 	// gatewayFeatureRecheckInterval has passed. Same single-goroutine access
 	// pattern as runtimeCapabilityCache -- no mutex needed.
 	gatewayFeatureMemo gatewayFeatureMemo
+	// gatewayFeatureMu guards gatewayFeatureMemo: the collect cycle and the
+	// transfer driver's sync goroutine (via TransferGate) both ask.
+	gatewayFeatureMu sync.Mutex
 	// now is the clock gatewayDeclares reads: time.Now from NewFromDeps, a
 	// fake in a test (the same seam as the WebSocket sender's clock). nil,
 	// in an Agent built as a struct literal, reads as time.Now.
@@ -1165,6 +1212,9 @@ type Deps struct {
 	TrustSync     trustSyncer
 	ProxyDriver   certProxyDriver
 	RuntimeDriver runtimeDriver
+	// Transfers is the storage-transfer hook (nil = feature absent; assign only
+	// a proven-non-nil value). Its gate is Agent.TransferGate.
+	Transfers transferDriver
 	// HostInfo receives each collect cycle's device totals and available RAM
 	// for runtime admission (see hostInfoSink). Same typed-nil caveat as
 	// TrustSync: assign only a proven-non-nil value (main.go's
@@ -1273,6 +1323,13 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 	if w, ok := d.Poster.(runtimeWaker); ok {
 		a.runtimeWake = w.RuntimeUpdates()
 	}
+	a.transfers = d.Transfers
+	if w, ok := d.Poster.(transferWaker); ok {
+		a.transferWake = w.TransferUpdates()
+	}
+	if p, ok := d.Poster.(transferReportPoster); ok {
+		a.transferPoster = p
+	}
 	if w, ok := d.RuntimeDriver.(runtimeTransitionsWaker); ok {
 		a.runtimeTransitions = w.Transitions()
 	}
@@ -1380,6 +1437,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	// HTTP", the same convention client.WSSender.RuntimeUpdates uses for a
 	// fresh connect.
 	a.triggerRuntimeSync(ctx, nil)
+	a.triggerTransferSync(ctx, nil)
 
 	a.collectOnce(ctx)
 	ticker := time.NewTicker(a.cfg.Interval)
@@ -1403,6 +1461,14 @@ func (a *Agent) Run(ctx context.Context) error {
 	runtimeTicker, runtimeTickerC := a.newRuntimeTicker()
 	if runtimeTicker != nil {
 		defer runtimeTicker.Stop()
+	}
+	transferPoll, transferPollC := a.newTransferTicker(transferPollInterval)
+	if transferPoll != nil {
+		defer transferPoll.Stop()
+	}
+	transferReport, transferReportC := a.newTransferReportTicker()
+	if transferReport != nil {
+		defer transferReport.Stop()
 	}
 	logTicker, logTickerC := a.newRuntimeLogTicker()
 	if logTicker != nil {
@@ -1443,6 +1509,12 @@ func (a *Agent) Run(ctx context.Context) error {
 				a.resendInterfaces()
 			}
 			a.triggerRuntimeSync(ctx, data)
+		case <-transferPollC:
+			a.triggerTransferSync(ctx, nil)
+		case data := <-a.transferWake:
+			a.triggerTransferSync(ctx, data)
+		case <-transferReportC:
+			a.postTransferReport(ctx)
 		case data := <-a.runtimeLogWake:
 			// Applying the gateway's watch command is a bounded, purely
 			// in-memory map swap (internal/runtime.LogStore.SetWatch), so
@@ -1526,6 +1598,93 @@ func (a *Agent) newRuntimeTicker() (*time.Ticker, <-chan time.Time) {
 	}
 	t := time.NewTicker(runtimePollInterval)
 	return t, t.C
+}
+
+// newTransferTicker builds the transfer document's poll ticker, or a nil
+// ticker and channel when there is no transfer driver.
+func (a *Agent) newTransferTicker(every time.Duration) (*time.Ticker, <-chan time.Time) {
+	if a.transfers == nil {
+		return nil, nil
+	}
+	t := time.NewTicker(every)
+	return t, t.C
+}
+
+// newTransferReportTicker builds the report ticker, or a nil ticker and channel
+// unless there is both a driver to report from and a poster to carry it.
+func (a *Agent) newTransferReportTicker() (*time.Ticker, <-chan time.Time) {
+	if a.transfers == nil || a.transferPoster == nil {
+		return nil, nil
+	}
+	t := time.NewTicker(transferReportInterval)
+	return t, t.C
+}
+
+// postTransferReport posts the transfer driver's current report when it is
+// non-empty. It runs INLINE on Run's goroutine for the reason flushRuntimeLogs
+// documents: the WebSocket frames are meant to come from one goroutine. A
+// failure is logged without the payload (it names jobs) and left to the next
+// tick, which re-sends the whole report.
+func (a *Agent) postTransferReport(ctx context.Context) {
+	if a.transfers == nil || a.transferPoster == nil {
+		return
+	}
+	raw, ok := a.transfers.Report()
+	if !ok {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, collectTimeout)
+	defer cancel()
+	if err := a.transferPoster.PostTransferReport(pctx, raw); err != nil {
+		slog.Debug("transfer report not delivered", "err", err)
+	}
+}
+
+// TransferGate returns the gate a transfer.Driver is built with: whether the
+// gateway currently declares transfer.GatewayFeature. It answers from
+// gatewayDeclares' memo, so it costs at most one conditional GET per
+// gatewayFeatureRecheckInterval however often it is asked.
+func (a *Agent) TransferGate() func(context.Context) bool {
+	return func(ctx context.Context) bool { return a.gatewayDeclares(ctx, transfer.GatewayFeature) }
+}
+
+// triggerTransferSync is triggerRuntimeSync for the transfer document: at most
+// one Sync at a time, never blocking Run, and every wake that arrives during a
+// sync coalesces into ONE trailing sync carrying the last wake's payload.
+func (a *Agent) triggerTransferSync(ctx context.Context, data json.RawMessage) {
+	if a.transfers == nil {
+		return
+	}
+	s := &a.transferSync
+	s.mu.Lock()
+	if s.running {
+		s.owed = true
+		s.next = data
+		s.mu.Unlock()
+		return
+	}
+	s.running = true
+	s.mu.Unlock()
+	go a.runTransferSyncs(ctx, data)
+}
+
+// runTransferSyncs is runRuntimeSyncs for the transfer driver, including the
+// one-critical-section rule: running is cleared in the same critical section
+// that finds nothing owed.
+func (a *Agent) runTransferSyncs(ctx context.Context, data json.RawMessage) {
+	s := &a.transferSync
+	for {
+		a.transfers.Sync(ctx, data)
+		s.mu.Lock()
+		if !s.owed || ctx.Err() != nil {
+			s.running, s.owed, s.next = false, false, nil
+			s.mu.Unlock()
+			return
+		}
+		data = s.next
+		s.owed, s.next = false, nil
+		s.mu.Unlock()
+	}
 }
 
 // newRuntimeLogTicker builds the managed-process log flush ticker, or a nil
@@ -2302,10 +2461,18 @@ func (a *Agent) gatewayDeclares(ctx context.Context, name string) bool {
 		return false
 	}
 	now := a.clock()
-	if m := a.gatewayFeatureMemo; !m.fetched || now.Sub(m.fetchedAt) >= gatewayFeatureRecheckInterval {
-		a.gatewayFeatureMemo = gatewayFeatureMemo{names: a.fetchGatewayFeatures(ctx), fetchedAt: now, fetched: true}
+	a.gatewayFeatureMu.Lock()
+	m := a.gatewayFeatureMemo
+	a.gatewayFeatureMu.Unlock()
+	if !m.fetched || now.Sub(m.fetchedAt) >= gatewayFeatureRecheckInterval {
+		// The fetch runs outside the lock: two askers may fetch at once, which
+		// costs one extra conditional GET and never a wrong answer.
+		m = gatewayFeatureMemo{names: a.fetchGatewayFeatures(ctx), fetchedAt: now, fetched: true}
+		a.gatewayFeatureMu.Lock()
+		a.gatewayFeatureMemo = m
+		a.gatewayFeatureMu.Unlock()
 	}
-	return slices.Contains(a.gatewayFeatureMemo.names, name)
+	return slices.Contains(m.names, name)
 }
 
 // fetchGatewayFeatures asks the gateway for its declared feature set once,

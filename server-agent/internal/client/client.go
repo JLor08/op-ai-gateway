@@ -28,6 +28,9 @@ const systemReportPath = "/api/agent/v1/system-report"
 // ingest route (docs/architecture/reference/api-surface.md §5.2).
 const runtimeReportPath = "/api/agent/v1/runtime-report"
 
+// transferReportPath is the gateway's transfer-report ingest endpoint.
+const transferReportPath = "/api/agent/v1/transfer-report"
+
 // maxAttempts bounds the number of POST tries per Post call.
 const maxAttempts = 3
 
@@ -98,6 +101,13 @@ func (c *Client) PostSystemReport(ctx context.Context, r *sample.SystemReport) e
 // re-introducing) anything it was handed.
 func (c *Client) PostRuntimeReport(ctx context.Context, raw json.RawMessage) error {
 	return c.postBody(ctx, c.gatewayURL+runtimeReportPath, raw)
+}
+
+// PostTransferReport POSTs an already-marshalled transfer report (see
+// internal/transfer.Driver.Report) with the same bearer + retry discipline as
+// PostRuntimeReport; raw is sent byte for byte.
+func (c *Client) PostTransferReport(ctx context.Context, raw json.RawMessage) error {
+	return c.postBody(ctx, c.gatewayURL+transferReportPath, raw)
 }
 
 // postBody runs the bearer-authenticated POST-with-retry loop against url.

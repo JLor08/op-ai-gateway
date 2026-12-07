@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package transfer
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"sync"
+)
+
+// Driver is the agent's one transfer-document object: Sync loads the desired
+// document (a pushed one, else over HTTP) and applies it to every consumer;
+// Report merges the consumers' upward state.
+type Driver struct {
+	src       *GatewaySource
+	gate      func(context.Context) bool
+	consumers []Consumer
+
+	syncMu  sync.Mutex
+	applied bool // the held document has reached the consumers at least once
+}
+
+// NewDriver builds a Driver. gate says whether the gateway declares
+// GatewayFeature; while it does not, Sync fetches and applies nothing. A nil
+// gate never opens.
+func NewDriver(src *GatewaySource, gate func(context.Context) bool, consumers ...Consumer) *Driver {
+	return &Driver{src: src, gate: gate, consumers: consumers}
+}
+
+// Sync reconciles once. pushed, when non-empty, is a WS-delivered document
+// consumed without a round trip; nil means fetch over HTTP. The document is
+// applied when it changed or has never been applied in this process -- the
+// source seeds its etag from the disk cache, so "unchanged" alone would never
+// hand a cached document to the consumers after a restart.
+func (d *Driver) Sync(ctx context.Context, pushed json.RawMessage) {
+	if d == nil || d.src == nil {
+		return
+	}
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+
+	if d.gate == nil || !d.gate(ctx) {
+		return
+	}
+	var (
+		doc     Document
+		changed bool
+		err     error
+	)
+	if len(pushed) > 0 {
+		doc, changed, err = d.src.ApplyPushed(pushed)
+	} else {
+		doc, changed, err = d.src.Load(ctx)
+	}
+	if err != nil {
+		slog.Warn("transfer: pushed transfer document invalid; keeping current document")
+	}
+	if !changed && d.applied {
+		return
+	}
+	for _, c := range d.consumers {
+		c.Apply(doc)
+	}
+	d.applied = true
+}
+
+// Applied reports whether any document has been applied to the consumers.
+func (d *Driver) Applied() bool {
+	if d == nil {
+		return false
+	}
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+	return d.applied
+}
+
+// Report merges every consumer's report and marshals it; false when it is empty.
+func (d *Driver) Report() (json.RawMessage, bool) {
+	if d == nil {
+		return nil, false
+	}
+	merged := Report{Jobs: []JobReport{}}
+	for _, c := range d.consumers {
+		r := c.Report()
+		merged.Jobs = append(merged.Jobs, r.Jobs...)
+		merged.HFLists = append(merged.HFLists, r.HFLists...)
+	}
+	if len(merged.Jobs) == 0 && len(merged.HFLists) == 0 {
+		return nil, false
+	}
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		slog.Debug("transfer: marshal report failed")
+		return nil, false
+	}
+	return raw, true
+}

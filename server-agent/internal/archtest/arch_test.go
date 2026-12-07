@@ -66,6 +66,7 @@ var allowedDeps = map[string][]string{
 		"internal/rpcrelay",
 		"internal/runtime",
 		"internal/sample",
+		"internal/transfer",
 		"internal/wslentry",
 	},
 	"internal/agentkey":  {},
@@ -102,7 +103,8 @@ var allowedDeps = map[string][]string{
 		"internal/gwapi",
 		"internal/wslentry",
 	},
-	"internal/sample": {},
+	"internal/sample":   {},
+	"internal/transfer": {"internal/gwapi"},
 	"internal/trust": {
 		"internal/certfiles",
 		"internal/gwapi",
