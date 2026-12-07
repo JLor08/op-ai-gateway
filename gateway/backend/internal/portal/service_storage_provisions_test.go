@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"context"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
@@ -116,7 +117,10 @@ func TestStorageServerOutsideGroupsVisibleToManagersOnly(t *testing.T) {
 			}
 		}
 		// The AI-only co-manager manages no storage side anywhere.
-		vis, _ := f.e.svc.StorageVisibleServerIDs(f.e.ctx, f.aiCM)
+		vis, err := f.e.svc.StorageVisibleServerIDs(f.e.ctx, f.aiCM)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(vis) != 0 {
 			t.Fatalf("enforce=%v aiCM visible = %v, want none", enforce, vis)
 		}
@@ -150,11 +154,52 @@ func TestStorageProvisionViaUserGroupAndService(t *testing.T) {
 		t.Fatalf("service visible = %v, want only %s", vis, f.st.ID)
 	}
 	other := auth.Token{Kind: "service", ServiceID: "svc_other"}
-	if vis, _ = e.svc.StorageVisibleServerIDs(e.ctx, other); len(vis) != 0 {
-		t.Fatalf("other service visible = %v, want none", vis)
+	vis, err = e.svc.StorageVisibleServerIDs(e.ctx, other)
+	if err != nil || len(vis) != 0 {
+		t.Fatalf("other service visible = %v, %v; want none", vis, err)
 	}
-	if vis, _ = e.svc.StorageVisibleServerIDs(e.ctx, f.stranger); len(vis) != 0 {
-		t.Fatalf("stranger visible = %v, want none", vis)
+	vis, err = e.svc.StorageVisibleServerIDs(e.ctx, f.stranger)
+	if err != nil || len(vis) != 0 {
+		t.Fatalf("stranger visible = %v, %v; want none", vis, err)
+	}
+}
+
+func TestStorageProvisionViaAdminGroup(t *testing.T) {
+	f := newStorageProvisionFixture(t)
+	f.e.mustAddMembers(f.agOwner, f.ag.ID, "usr_member")
+	f.storageProvision(routing.ProvisionKindAdminGroup, f.ag.ID)
+	vis, err := f.e.svc.StorageVisibleServerIDs(f.e.ctx, f.member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vis[f.st.ID] || vis[f.ai.ID] {
+		t.Fatalf("admin-group member visible = %v, want only %s", vis, f.st.ID)
+	}
+	vis, err = f.e.svc.StorageVisibleServerIDs(f.e.ctx, f.stranger)
+	if err != nil || len(vis) != 0 {
+		t.Fatalf("non-member visible = %v, %v; want none", vis, err)
+	}
+}
+
+// ghostMemberStore reports a resource-group member that no longer exists, a
+// dangling row the memory store would otherwise cascade away.
+type ghostMemberStore struct{ routing.Store }
+
+func (g ghostMemberStore) ResourceGroupServers(ctx context.Context, rgID string) ([]string, error) {
+	ids, err := g.Store.ResourceGroupServers(ctx, rgID)
+	return append(ids, "srv_ghost"), err
+}
+
+func TestStorageVisibilitySkipsDanglingMember(t *testing.T) {
+	f := newStorageProvisionFixture(t)
+	f.storageProvision(routing.ProvisionKindUser, "usr_member")
+	f.e.svc.routes = ghostMemberStore{f.e.svc.routes}
+	vis, err := f.e.svc.StorageVisibleServerIDs(f.e.ctx, f.member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vis[f.st.ID] || vis["srv_ghost"] {
+		t.Fatalf("visible = %v, want the real storage server and no ghost", vis)
 	}
 }
 

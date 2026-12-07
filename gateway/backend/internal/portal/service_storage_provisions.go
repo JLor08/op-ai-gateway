@@ -8,6 +8,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 )
 
 // ErrStorageProvisionForbidden is returned when the caller manages the
@@ -113,6 +114,9 @@ func (s *Service) StorageVisibleServerIDs(ctx context.Context, principal auth.To
 				continue
 			}
 			srv, err := s.routes.AIServerByID(ctx, sid)
+			if errors.Is(err, store.ErrNotFound) {
+				continue // dangling membership row: nothing to expose
+			}
 			if err != nil {
 				return map[string]bool{}, err
 			}
