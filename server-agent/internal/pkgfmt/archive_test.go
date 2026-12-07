@@ -618,6 +618,9 @@ type rawEntry struct {
 	desc            []byte // data descriptor bytes following the body
 	localExtra      []byte
 	centralExtra    []byte
+	method          uint16
+	hasCentralOff   bool
+	centralOff      uint64
 }
 
 func newRaw(name string, data []byte) rawEntry {
@@ -633,39 +636,65 @@ func cat(parts ...[]byte) []byte {
 }
 func extra(id uint16, data []byte) []byte { return cat(le16(id), le16(uint16(len(data))), data) }
 
+type zipOpts struct {
+	zip64, sizeTrigger bool
+	cdPad              []byte // bytes inside the central directory after the last record (counted in its size)
+	trailer            []byte // bytes after the end record
+}
+
+func localBytes(e rawEntry, zip64 bool) []byte {
+	lcs, lus, lex := uint32(e.local.cs), uint32(e.local.us), e.localExtra
+	if zip64 {
+		lcs, lus = 0xffffffff, 0xffffffff
+		lex = cat(lex, extra(extraZip64, cat(le64(e.local.us), le64(e.local.cs))))
+	}
+	return cat(le32(sigLocal), le16(45), le16(e.flags), le16(e.method), le32(0), le32(e.local.crc), le32(lcs), le32(lus),
+		le16(uint16(len(e.localName))), le16(uint16(len(lex))), []byte(e.localName), lex)
+}
+
+func centralBytes(e rawEntry, zip64 bool, off uint64) []byte {
+	ccs, cus, cex, coff := uint32(e.central.cs), uint32(e.central.us), e.centralExtra, uint32(off)
+	if zip64 {
+		ccs, cus, coff = 0xffffffff, 0xffffffff, 0xffffffff
+		cex = cat(cex, extra(extraZip64, cat(le64(e.central.us), le64(e.central.cs), le64(off))))
+	}
+	return cat(le32(sigCentral), le16(45), le16(45), le16(e.flags), le16(e.method), le32(0), le32(e.central.crc), le32(ccs), le32(cus),
+		le16(uint16(len(e.name))), le16(uint16(len(cex))), le16(0), le16(0), le16(0), le32(0), le32(coff), []byte(e.name), cex)
+}
+
 // rawZip lays out the entries; zip64 uses 0xFFFFFFFF markers with zip64
 // extras, zip64 end records and a locator; sizeTrigger puts 0xFFFF into the
 // EOCD directory size (the second zip64 trigger of archive/zip).
 func rawZip(entries []rawEntry, zip64, sizeTrigger bool) []byte {
+	return rawZipOpts(entries, zipOpts{zip64: zip64, sizeTrigger: sizeTrigger})
+}
+
+func rawZipOpts(entries []rawEntry, o zipOpts) []byte {
 	var out, cd []byte
 	for _, e := range entries {
 		off := uint64(len(out))
-		lcrc, lcs, lus, lex := e.local.crc, uint32(e.local.cs), uint32(e.local.us), e.localExtra
-		ccs, cus, cex, coff := uint32(e.central.cs), uint32(e.central.us), e.centralExtra, uint32(off)
-		if zip64 {
-			lcs, lus = 0xffffffff, 0xffffffff
-			lex = cat(lex, extra(extraZip64, cat(le64(e.local.us), le64(e.local.cs))))
-			ccs, cus, coff = 0xffffffff, 0xffffffff, 0xffffffff
-			cex = cat(cex, extra(extraZip64, cat(le64(e.central.us), le64(e.central.cs), le64(off))))
+		if e.hasCentralOff {
+			cdOffOverride := e.centralOff
+			cd = cat(cd, centralBytes(e, o.zip64, cdOffOverride))
+		} else {
+			cd = cat(cd, centralBytes(e, o.zip64, off))
 		}
-		out = cat(out, le32(sigLocal), le16(45), le16(e.flags), le16(0), le32(0), le32(lcrc), le32(lcs), le32(lus),
-			le16(uint16(len(e.localName))), le16(uint16(len(lex))), []byte(e.localName), lex, e.body, e.desc)
-		cd = cat(cd, le32(0x02014b50), le16(45), le16(45), le16(e.flags), le16(0), le32(0), le32(e.central.crc), le32(ccs), le32(cus),
-			le16(uint16(len(e.name))), le16(uint16(len(cex))), le16(0), le16(0), le16(0), le32(0), le32(coff), []byte(e.name), cex)
+		out = cat(out, localBytes(e, o.zip64), e.body, e.desc)
 	}
+	cd = cat(cd, o.cdPad)
 	cdOff := uint64(len(out))
 	out = cat(out, cd)
 	n := uint16(len(entries))
-	if !zip64 {
-		return cat(out, le32(sigEOCD), le16(0), le16(0), le16(n), le16(n), le32(uint32(len(cd))), le32(uint32(cdOff)), le16(0))
+	if !o.zip64 {
+		return cat(out, le32(sigEOCD), le16(0), le16(0), le16(n), le16(n), le32(uint32(len(cd))), le32(uint32(cdOff)), le16(0), o.trailer)
 	}
 	end64 := uint64(len(out))
 	out = cat(out, le32(sigEOCD64), le64(44), le16(45), le16(45), le32(0), le32(0), le64(uint64(n)), le64(uint64(n)), le64(uint64(len(cd))), le64(cdOff),
 		le32(sigLoc64), le32(0), le64(end64), le32(1))
-	if sizeTrigger {
-		return cat(out, le32(sigEOCD), le16(0), le16(0), le16(n), le16(n), le32(0xffff), le32(uint32(cdOff)), le16(0))
+	if o.sizeTrigger {
+		return cat(out, le32(sigEOCD), le16(0), le16(0), le16(n), le16(n), le32(0xffff), le32(uint32(cdOff)), le16(0), o.trailer)
 	}
-	return cat(out, le32(sigEOCD), le16(0), le16(0), le16(0xffff), le16(0xffff), le32(uint32(len(cd))), le32(0xffffffff), le16(0))
+	return cat(out, le32(sigEOCD), le16(0), le16(0), le16(0xffff), le16(0xffff), le32(uint32(len(cd))), le32(0xffffffff), le16(0), o.trailer)
 }
 
 func TestInspectZipStructure(t *testing.T) {
@@ -828,5 +857,131 @@ func TestInspectMiscHardening(t *testing.T) {
 		if len(err.Error()) > 400 {
 			t.Fatalf("error is %d bytes", len(err.Error()))
 		}
+	})
+}
+
+func TestInspectZipHiddenStructures(t *testing.T) {
+	hello := []byte("hello")
+	inspect := func(t *testing.T, b []byte) error {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "a.zip")
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Inspect(p, FormatZip, DefaultLimits)
+		return err
+	}
+
+	t.Run("header hidden in another header's extra field", func(t *testing.T) {
+		evilExtra := extra(extraUnicodePt, cat([]byte{1}, le32(0), []byte("../evil")))
+		b := newRaw("good.txt", hello)
+		b.localExtra = evilExtra
+		hidden := localBytes(b, false) // header B: no body, ends where A's data starts
+		a := newRaw("good.txt", hello)
+		a.localExtra = extra(0xcafe, hidden)
+		a.hasCentralOff = true
+		a.centralOff = uint64(30 + len("good.txt") + 4) // the offset of B inside A's extra
+		err := inspect(t, rawZip([]rawEntry{a}, false, false))
+		wantCode(t, err, "archive.corrupt")
+	})
+
+	t.Run("trailing bytes after a deflate stream", func(t *testing.T) {
+		var comp bytes.Buffer
+		fw, _ := flate.NewWriter(&comp, flate.BestCompression)
+		_, _ = fw.Write(hello)
+		_ = fw.Close()
+		hidden := cat(le32(sigDescriptor), le32(0), le32(0), le32(0),
+			localBytes(newRaw("../evil", hello), false), hello)
+		body := cat(comp.Bytes(), hidden)
+		e := rawEntry{name: "a", localName: "a", flags: flagDataDescr, method: 8, body: body}
+		e.central = zipVals{crc32.ChecksumIEEE(hello), uint64(len(body)), 5}
+		e.desc = cat(le32(sigDescriptor), le32(e.central.crc), le32(uint32(len(body))), le32(5))
+		wantCode(t, inspect(t, rawZip([]rawEntry{e}, false, false)), "archive.corrupt")
+
+		// The same entry without the hidden bytes is fine.
+		ok := rawEntry{name: "a", localName: "a", flags: flagDataDescr, method: 8, body: comp.Bytes()}
+		ok.central = zipVals{crc32.ChecksumIEEE(hello), uint64(comp.Len()), 5}
+		ok.desc = cat(le32(sigDescriptor), le32(ok.central.crc), le32(uint32(comp.Len())), le32(5))
+		if err := inspect(t, rawZip([]rawEntry{ok}, false, false)); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("central directory size lies", func(t *testing.T) {
+		wantCode(t, inspect(t, rawZipOpts([]rawEntry{newRaw("a", hello)}, zipOpts{cdPad: []byte("hidden")})), "archive.corrupt")
+	})
+	t.Run("bytes after the end record", func(t *testing.T) {
+		wantCode(t, inspect(t, rawZipOpts([]rawEntry{newRaw("a", hello)}, zipOpts{trailer: []byte("trailing")})), "archive.corrupt")
+	})
+
+	t.Run("local zip64 extra too short", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.localExtra = nil
+		raw := rawZip([]rawEntry{e}, true, false)
+		// shrink the local zip64 field from 16 to 8 bytes by rewriting its length.
+		i := bytes.Index(raw, []byte{1, 0, 16, 0})
+		raw[i+2] = 8
+		wantCode(t, inspect(t, raw), "archive.corrupt")
+	})
+
+	t.Run("local zip64 sizes differ", func(t *testing.T) {
+		e := newRaw("a", hello)
+		e.local.cs, e.local.us = 6, 6
+		wantCode(t, inspect(t, rawZip([]rawEntry{e}, true, false)), "archive.corrupt")
+	})
+
+	t.Run("stored entry with descriptor containing a descriptor signature", func(t *testing.T) {
+		data := []byte("abcPK\x07\x08def")
+		e := newRaw("a", data)
+		e.flags, e.local = flagDataDescr, zipVals{}
+		e.desc = cat(le32(sigDescriptor), le32(e.central.crc), le32(uint32(len(data))), le32(uint32(len(data))))
+		wantCode(t, inspect(t, rawZip([]rawEntry{e}, false, false)), "archive.corrupt")
+	})
+	t.Run("stored entry without descriptor may contain the signature bytes", func(t *testing.T) {
+		if err := inspect(t, rawZip([]rawEntry{newRaw("a", []byte("abcPK\x07\x08def"))}, false, false)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("signature scanner spans write boundaries", func(t *testing.T) {
+		for _, split := range [][]string{{"PK\x07", "\x08"}, {"P", "K\x07\x08"}, {"xP", "K", "\x07", "\x08y"}} {
+			s := &sigScanner{}
+			for _, part := range split {
+				_, _ = s.Write([]byte(part))
+			}
+			if !s.found {
+				t.Errorf("split %q not detected", split)
+			}
+		}
+		s := &sigScanner{}
+		_, _ = s.Write([]byte("PK\x07"))
+		_, _ = s.Write([]byte("PK\x07"))
+		if s.found {
+			t.Error("false positive")
+		}
+	})
+
+	t.Run("variant A decoy central directory", func(t *testing.T) {
+		// The 32-bit end record (directory size 0xFFFF) points at a decoy
+		// directory naming an entry whose local header says ../evil;
+		// archive/zip follows the zip64 record to the real directory.
+		real := newRaw("a", hello)
+		evil := newRaw("../evil", hello)
+		out := cat(localBytes(real, true), real.body)
+		evilOff := uint64(len(out))
+		out = cat(out, localBytes(evil, true), evil.body)
+		realCD := centralBytes(real, true, 0)
+		decoyOff := uint64(len(out))
+		out = cat(out, centralBytes(evil, true, evilOff))
+		realOff := uint64(len(out))
+		out = cat(out, realCD)
+		end64 := uint64(len(out))
+		out = cat(out, le32(sigEOCD64), le64(44), le16(45), le16(45), le32(0), le32(0), le64(1), le64(1), le64(uint64(len(realCD))), le64(realOff),
+			le32(sigLoc64), le32(0), le64(end64), le32(1),
+			le32(sigEOCD), le16(0), le16(0), le16(1), le16(1), le32(0xffff), le32(uint32(decoyOff)), le16(0))
+		zr, err := zip.NewReader(bytes.NewReader(out), int64(len(out)))
+		if err != nil || len(zr.File) != 1 || zr.File[0].Name != "a" {
+			t.Fatalf("fixture is not what archive/zip reads as the real archive: %v", err)
+		}
+		wantCode(t, inspect(t, out), "archive.corrupt")
 	})
 }
