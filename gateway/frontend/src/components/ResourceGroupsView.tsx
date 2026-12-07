@@ -120,6 +120,148 @@ function vendorAccountOptions(
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
+// One provisioning editor: the pending list as a table, the add-flow (kind +
+// target picker over the caller's candidate landscape) and a Save button. Used
+// for the routing provisions and, over its own list, for storage access. Edits
+// are local until Save (the parent owns the list and the PUT).
+function ProvisionsPanel({
+  t,
+  idPrefix,
+  title,
+  labels,
+  provisions,
+  onProvisionsChange,
+  candidates,
+  busy,
+  onSave,
+}: Readonly<{
+  t: Translation;
+  idPrefix: string;
+  title: string;
+  labels: {
+    empty: string;
+    addKind: string;
+    addTarget: string;
+    add: string;
+    remove: string;
+    save: string;
+  };
+  provisions: ResourceGroupProvision[];
+  onProvisionsChange: (next: ResourceGroupProvision[]) => void;
+  candidates: ResourceGroupProvisionCandidates;
+  busy: boolean;
+  onSave: () => void;
+}>) {
+  const [addKind, setAddKind] = useState<ResourceGroupProvisionKind>('user');
+  const [addTargetId, setAddTargetId] = useState('');
+
+  // The add-flow's target options for the currently chosen kind, minus
+  // whatever is already in the pending list (so re-adding the same target
+  // twice is impossible by construction).
+  const addOptions = candidatesForKind(candidates, addKind).filter(
+    (c) => !provisions.some((p) => p.kind === addKind && p.target_id === c.id),
+  );
+
+  function add() {
+    const option = addOptions.find((c) => c.id === addTargetId);
+    if (!option) return;
+    onProvisionsChange([
+      ...provisions,
+      { kind: addKind, target_id: option.id, target_name: option.name },
+    ]);
+    setAddTargetId('');
+  }
+
+  function remove(kind: ResourceGroupProvisionKind, targetId: string) {
+    onProvisionsChange(provisions.filter((p) => !(p.kind === kind && p.target_id === targetId)));
+  }
+
+  return (
+    <Panel titleId={`${idPrefix}s-heading`} title={title}>
+      {provisions.length === 0 ? (
+        <Typography color="text.secondary" sx={{ mb: 2 }}>
+          {labels.empty}
+        </Typography>
+      ) : (
+        <Table size="small" sx={{ mb: 2 }}>
+          <TableHead>
+            <TableRow>
+              <TableCell>{t.resourceGroupProvisionsColKind}</TableCell>
+              <TableCell>{t.resourceGroupProvisionsColTarget}</TableCell>
+              <TableCell align="right" />
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {[...provisions]
+              .sort((a, b) => {
+                const ai = PROVISION_KINDS.indexOf(a.kind);
+                const bi = PROVISION_KINDS.indexOf(b.kind);
+                return ai !== bi ? ai - bi : a.target_name.localeCompare(b.target_name);
+              })
+              .map((p) => (
+                <TableRow key={`${p.kind}:${p.target_id}`}>
+                  <TableCell>{provisionKindLabel(t, p.kind)}</TableCell>
+                  <TableCell>{p.target_name || p.target_id}</TableCell>
+                  <TableCell align="right">
+                    <IconButton
+                      size="small"
+                      aria-label={labels.remove}
+                      onClick={() => remove(p.kind, p.target_id)}
+                    >
+                      <DeleteIcon fontSize="small" />
+                    </IconButton>
+                  </TableCell>
+                </TableRow>
+              ))}
+          </TableBody>
+        </Table>
+      )}
+      <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+        <Box sx={{ minWidth: 200 }}>
+          <SelectField
+            id={`${idPrefix}-add-kind`}
+            label={labels.addKind}
+            value={addKind}
+            onChange={(event) => {
+              setAddKind(event.target.value as ResourceGroupProvisionKind);
+              setAddTargetId('');
+            }}
+          >
+            {PROVISION_KINDS.map((kind) => (
+              <option value={kind} key={kind}>
+                {provisionKindLabel(t, kind)}
+              </option>
+            ))}
+          </SelectField>
+        </Box>
+        <Box sx={{ minWidth: 260, flex: 1 }}>
+          {addOptions.length === 0 ? (
+            <Typography color="text.secondary" variant="body2">
+              {t.resourceGroupProvisionsNoTargetsHint}
+            </Typography>
+          ) : (
+            <SearchableSelect
+              id={`${idPrefix}-add-target`}
+              label={labels.addTarget}
+              value={addTargetId}
+              onChange={setAddTargetId}
+              options={addOptions.map((c) => ({ value: c.id, label: c.name }))}
+            />
+          )}
+        </Box>
+        <Button type="button" variant="outlined" disabled={!addTargetId} onClick={add}>
+          {labels.add}
+        </Button>
+      </Box>
+      <Box sx={{ mt: 2 }}>
+        <Button type="button" variant="contained" disabled={busy} onClick={onSave}>
+          {labels.save}
+        </Button>
+      </Box>
+    </Panel>
+  );
+}
+
 type Mode = 'list' | 'create' | { kind: 'detail'; group: ResourceGroup };
 
 // Resource-group<->admin-group linkage (Resource Groups Phase 1, spec
@@ -159,11 +301,13 @@ export function ResourceGroupsView({
     | 'resourceGroupAdminGroupCandidates'
     | 'resourceGroupProvisionCandidates'
     | 'resourceGroupProvisions'
+    | 'resourceGroupStorageProvisions'
     | 'resourceGroupServerCandidates'
     | 'resourceGroupVendorAccountCandidates'
     | 'resourceGroups'
     | 'setResourceGroupAdminGroups'
     | 'setResourceGroupProvisions'
+    | 'setResourceGroupStorageProvisions'
     | 'setResourceGroupServers'
     | 'setResourceGroupVendorAccounts'
     | 'updateResourceGroup'
@@ -274,8 +418,10 @@ export function ResourceGroupsView({
     EMPTY_PROVISION_CANDIDATES,
   );
   const [provisionsBusy, setProvisionsBusy] = useState(false);
-  const [addProvisionKind, setAddProvisionKind] = useState<ResourceGroupProvisionKind>('user');
-  const [addProvisionTargetId, setAddProvisionTargetId] = useState('');
+  // Storage-access provisions: their own list, loaded and saved separately from
+  // the routing provisions above (they share the candidate landscape).
+  const [storageProvisions, setStorageProvisions] = useState<ResourceGroupProvision[]>([]);
+  const [storageProvisionsBusy, setStorageProvisionsBusy] = useState(false);
 
   // Tokens for the currently open detail view. Keyed on the group id (not
   // the whole mode object) so a settings/admin-groups save -- which re-sets
@@ -351,6 +497,26 @@ export function ResourceGroupsView({
     };
   }, [api, detailGroupId]);
 
+  useEffect(() => {
+    if (!detailGroupId) {
+      setStorageProvisions([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .resourceGroupStorageProvisions(detailGroupId)
+      .then((list) => {
+        if (!cancelled) setStorageProvisions(list);
+      })
+      .catch(() => {
+        // Same degradation as the routing list: empty, still editable.
+        if (!cancelled) setStorageProvisions([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, detailGroupId]);
+
   function openCreate() {
     setName('');
     setStatus('active');
@@ -365,8 +531,6 @@ export function ResourceGroupsView({
     setEditAdminGroupIds(group.admin_groups.map((g) => g.id));
     setEditServerIds(group.servers.map((s) => s.id));
     setEditVendorAccountIds(group.vendor_accounts.map((a) => a.id));
-    setAddProvisionKind('user');
-    setAddProvisionTargetId('');
     setMode({ kind: 'detail', group });
   }
 
@@ -467,32 +631,6 @@ export function ResourceGroupsView({
     }
   }
 
-  // The add-flow's target options for the currently chosen kind, minus
-  // whatever is already in the pending provisions list (so re-adding the
-  // same target twice is impossible by construction).
-  const addProvisionOptions = candidatesForKind(provisionCandidates, addProvisionKind).filter(
-    (c) => !provisions.some((p) => p.kind === addProvisionKind && p.target_id === c.id),
-  );
-
-  // Adds the chosen target to the LOCAL pending list only -- committed to
-  // the backend on Save (mirrors the admin-groups/servers editors' local
-  // MultiSelectField edits).
-  function addProvision() {
-    const option = addProvisionOptions.find((c) => c.id === addProvisionTargetId);
-    if (!option) return;
-    setProvisions((current) => [
-      ...current,
-      { kind: addProvisionKind, target_id: option.id, target_name: option.name },
-    ]);
-    setAddProvisionTargetId('');
-  }
-
-  function removeProvision(kind: ResourceGroupProvisionKind, targetId: string) {
-    setProvisions((current) =>
-      current.filter((p) => !(p.kind === kind && p.target_id === targetId)),
-    );
-  }
-
   // Provisioning editor save: a full-replace of the group's "provisioned
   // for" set. A rejection (invalid/non-visible target) surfaces as a toast
   // and leaves the pending list untouched so the operator can adjust and
@@ -512,6 +650,25 @@ export function ResourceGroupsView({
       showError(formatPortalError(err, t));
     } finally {
       setProvisionsBusy(false);
+    }
+  }
+
+  // Storage-access save: the same full-replace over the storage list.
+  async function saveStorageProvisions() {
+    if (typeof mode === 'string' || mode.kind !== 'detail') return;
+    setStorageProvisionsBusy(true);
+    try {
+      await api.setResourceGroupStorageProvisions(
+        mode.group.id,
+        storageProvisions.map((p) => ({ kind: p.kind, target_id: p.target_id })),
+      );
+      const refreshed = await api.resourceGroupStorageProvisions(mode.group.id);
+      setStorageProvisions(refreshed);
+      showSuccess(t.resourceGroupStorageProvisionsSaved);
+    } catch (err) {
+      showError(formatPortalError(err, t));
+    } finally {
+      setStorageProvisionsBusy(false);
     }
   }
 
@@ -831,101 +988,49 @@ export function ResourceGroupsView({
             (invalid/non-visible target) surfaces as a toast via
             saveProvisions' catch and leaves the pending list untouched. */}
         <Box sx={{ mt: 3 }}>
-          <Panel
-            titleId="resource-group-provisions-heading"
+          <ProvisionsPanel
+            t={t}
+            idPrefix="resource-group-provision"
             title={t.resourceGroupProvisionsSectionTitle}
-          >
-            {provisions.length === 0 ? (
-              <Typography color="text.secondary" sx={{ mb: 2 }}>
-                {t.resourceGroupProvisionsEmpty}
-              </Typography>
-            ) : (
-              <Table size="small" sx={{ mb: 2 }}>
-                <TableHead>
-                  <TableRow>
-                    <TableCell>{t.resourceGroupProvisionsColKind}</TableCell>
-                    <TableCell>{t.resourceGroupProvisionsColTarget}</TableCell>
-                    <TableCell align="right" />
-                  </TableRow>
-                </TableHead>
-                <TableBody>
-                  {[...provisions]
-                    .sort((a, b) => {
-                      const ai = PROVISION_KINDS.indexOf(a.kind);
-                      const bi = PROVISION_KINDS.indexOf(b.kind);
-                      return ai !== bi ? ai - bi : a.target_name.localeCompare(b.target_name);
-                    })
-                    .map((p) => (
-                      <TableRow key={`${p.kind}:${p.target_id}`}>
-                        <TableCell>{provisionKindLabel(t, p.kind)}</TableCell>
-                        <TableCell>{p.target_name || p.target_id}</TableCell>
-                        <TableCell align="right">
-                          <IconButton
-                            size="small"
-                            aria-label={t.resourceGroupProvisionsRemoveAction}
-                            onClick={() => removeProvision(p.kind, p.target_id)}
-                          >
-                            <DeleteIcon fontSize="small" />
-                          </IconButton>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                </TableBody>
-              </Table>
-            )}
-            <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'flex-end', flexWrap: 'wrap' }}>
-              <Box sx={{ minWidth: 200 }}>
-                <SelectField
-                  id="resource-group-provision-add-kind"
-                  label={t.resourceGroupProvisionsAddKindLabel}
-                  value={addProvisionKind}
-                  onChange={(event) => {
-                    setAddProvisionKind(event.target.value as ResourceGroupProvisionKind);
-                    setAddProvisionTargetId('');
-                  }}
-                >
-                  {PROVISION_KINDS.map((kind) => (
-                    <option value={kind} key={kind}>
-                      {provisionKindLabel(t, kind)}
-                    </option>
-                  ))}
-                </SelectField>
-              </Box>
-              <Box sx={{ minWidth: 260, flex: 1 }}>
-                {addProvisionOptions.length === 0 ? (
-                  <Typography color="text.secondary" variant="body2">
-                    {t.resourceGroupProvisionsNoTargetsHint}
-                  </Typography>
-                ) : (
-                  <SearchableSelect
-                    id="resource-group-provision-add-target"
-                    label={t.resourceGroupProvisionsAddTargetLabel}
-                    value={addProvisionTargetId}
-                    onChange={setAddProvisionTargetId}
-                    options={addProvisionOptions.map((c) => ({ value: c.id, label: c.name }))}
-                  />
-                )}
-              </Box>
-              <Button
-                type="button"
-                variant="outlined"
-                disabled={!addProvisionTargetId}
-                onClick={addProvision}
-              >
-                {t.resourceGroupProvisionsAddAction}
-              </Button>
-            </Box>
-            <Box sx={{ mt: 2 }}>
-              <Button
-                type="button"
-                variant="contained"
-                disabled={provisionsBusy}
-                onClick={saveProvisions}
-              >
-                {t.resourceGroupProvisionsSave}
-              </Button>
-            </Box>
-          </Panel>
+            labels={{
+              empty: t.resourceGroupProvisionsEmpty,
+              addKind: t.resourceGroupProvisionsAddKindLabel,
+              addTarget: t.resourceGroupProvisionsAddTargetLabel,
+              add: t.resourceGroupProvisionsAddAction,
+              remove: t.resourceGroupProvisionsRemoveAction,
+              save: t.resourceGroupProvisionsSave,
+            }}
+            provisions={provisions}
+            onProvisionsChange={setProvisions}
+            candidates={provisionCandidates}
+            busy={provisionsBusy}
+            onSave={() => void saveProvisions()}
+          />
+        </Box>
+
+        {/* Storage-access provisions: the same editor over its own list. A
+            storage-access grant never grants routing and vice versa; saving
+            needs the storage right on a storage server of this group (403
+            resource_group.storage_provision_forbidden, shown as a toast). */}
+        <Box sx={{ mt: 3 }}>
+          <ProvisionsPanel
+            t={t}
+            idPrefix="resource-group-storage-provision"
+            title={t.resourceGroupStorageProvisionsSectionTitle}
+            labels={{
+              empty: t.resourceGroupStorageProvisionsEmpty,
+              addKind: t.resourceGroupStorageProvisionsAddKindLabel,
+              addTarget: t.resourceGroupStorageProvisionsAddTargetLabel,
+              add: t.resourceGroupStorageProvisionsAddAction,
+              remove: t.resourceGroupStorageProvisionsRemoveAction,
+              save: t.resourceGroupStorageProvisionsSave,
+            }}
+            provisions={storageProvisions}
+            onProvisionsChange={setStorageProvisions}
+            candidates={provisionCandidates}
+            busy={storageProvisionsBusy}
+            onSave={() => void saveStorageProvisions()}
+          />
         </Box>
 
         <ConfirmDialog

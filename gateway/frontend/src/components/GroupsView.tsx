@@ -87,7 +87,8 @@ type ManagePermFlag =
   | 'can_manage_servers'
   | 'can_manage_services'
   | 'can_manage_resources'
-  | 'can_manage_vendor_accounts';
+  | 'can_manage_vendor_accounts'
+  | 'can_manage_storage_servers';
 
 type ManagePermPatch = Partial<{
   canManageUsers: boolean;
@@ -96,6 +97,7 @@ type ManagePermPatch = Partial<{
   canManageServices: boolean;
   canManageResources: boolean;
   canManageVendorAccounts: boolean;
+  canManageStorageServers: boolean;
 }>;
 
 function managePermChecked(member: GroupMember, flag: ManagePermFlag): boolean {
@@ -112,6 +114,8 @@ function managePermChecked(member: GroupMember, flag: ManagePermFlag): boolean {
       return member.can_manage_resources;
     case 'can_manage_vendor_accounts':
       return member.can_manage_vendor_accounts;
+    case 'can_manage_storage_servers':
+      return member.can_manage_storage_servers;
   }
 }
 
@@ -129,6 +133,8 @@ function managePermLabel(flag: ManagePermFlag, t: Translation): string {
       return t.groupsPermResources;
     case 'can_manage_vendor_accounts':
       return t.groupsPermVendorAccounts;
+    case 'can_manage_storage_servers':
+      return t.groupsPermStorageServers;
   }
 }
 
@@ -146,6 +152,8 @@ function managePermPatch(flag: ManagePermFlag, checked: boolean): ManagePermPatc
       return { canManageResources: checked };
     case 'can_manage_vendor_accounts':
       return { canManageVendorAccounts: checked };
+    case 'can_manage_storage_servers':
+      return { canManageStorageServers: checked };
   }
 }
 
@@ -476,9 +484,9 @@ export function GroupsView({
   // 2026-08-10 + Phase B can_manage_servers + Phase C can_manage_services +
   // Resource Groups Phase 1 can_manage_resources + shared vendor accounts
   // #183 can_manage_vendor_accounts). `patch` carries only the ONE flag the
-  // checkbox that fired toggled; the other five flags are carried over from
+  // checkbox that fired toggled; the other flags are carried over from
   // the member's current roster value, since the PATCH body always sends ALL
-  // SIX (the backend has no partial-flag update).
+  // seven (the backend has no partial-flag update).
   async function setManagerPermission(
     group: UserGroup,
     member: GroupMember,
@@ -493,6 +501,7 @@ export function GroupsView({
         canManageServices: patch.canManageServices ?? member.can_manage_services,
         canManageResources: patch.canManageResources ?? member.can_manage_resources,
         canManageVendorAccounts: patch.canManageVendorAccounts ?? member.can_manage_vendor_accounts,
+        canManageStorageServers: patch.canManageStorageServers ?? member.can_manage_storage_servers,
       });
       await afterGroupChanged(group.id);
     } catch (err) {
@@ -912,7 +921,7 @@ export function GroupsView({
       return t.groupsRoleMember;
     }
 
-    // Renders one of the six per-co-manager permission checkboxes. Only a
+    // Renders one of the seven per-co-manager permission checkboxes. Only a
     // co-manager row (is_manager, never the owner -- the owner's implicit
     // full permission isn't a stored flag, and a plain member/invited row
     // has no permission relationship at all) shows a real checkbox; every
@@ -971,7 +980,7 @@ export function GroupsView({
         enumLabel: (v) => memberRoleLabelForKey(v),
         render: (m) => memberRoleLabelForKey(memberRoleKey(m)),
       },
-      // The six per-co-manager permission columns don't apply to a
+      // The seven per-co-manager permission columns don't apply to a
       // system-tier group (no owner/manager concept there -- every row's
       // is_manager is always false), so they're omitted entirely rather
       // than rendered as a column of dashes. The sixth (provider accounts) is
@@ -998,6 +1007,13 @@ export function GroupsView({
               value: (m: GroupMember) => (m.is_manager ? String(m.can_manage_servers) : ''),
               searchable: false,
               render: (m: GroupMember) => memberPermCell(m, 'can_manage_servers'),
+            },
+            {
+              id: 'perm-storage-servers',
+              label: t.groupsPermStorageServers,
+              value: (m: GroupMember) => (m.is_manager ? String(m.can_manage_storage_servers) : ''),
+              searchable: false,
+              render: (m: GroupMember) => memberPermCell(m, 'can_manage_storage_servers'),
             },
             {
               id: 'perm-services',

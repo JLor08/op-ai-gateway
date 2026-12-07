@@ -36,6 +36,10 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'server.domain_required': 'errorServerDomainRequired',
   'server.status_invalid': 'errorServerStatusInvalid',
   'server.owner_invalid': 'errorServerOwnerInvalid',
+  'server.role_right_missing': 'errorServerRoleRightMissing',
+  'server.role_in_use': 'errorServerRoleInUse',
+  'server.roles_empty': 'errorServerRolesEmpty',
+  'server.role_unknown': 'errorServerRoleUnknown',
   'agent_token.conflict': 'errorAgentTokenConflict',
   'agent_token.request_failed': 'errorAgentTokenRequestFailed',
   'application.not_found': 'errorApplicationNotFound',
@@ -301,6 +305,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'project.couple_group_invalid': 'errorProjectCoupleGroupInvalid',
   'project.couple_ambiguous': 'errorProjectCoupleAmbiguous',
   'resource_group.provision_target_invalid': 'errorResourceGroupProvisionTargetInvalid',
+  'resource_group.storage_provision_forbidden': 'errorResourceGroupStorageProvisionForbidden',
   // Vendor accounts ("Anbieter"): the codes of writePortalVendorAccountError's
   // errRow table (gateway/portal_vendor_account_endpoints.go), read verbatim
   // from the Go sentinels in portal/service.go. The 500 *_failed fallbacks of

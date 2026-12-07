@@ -20,6 +20,7 @@ export type View =
   | 'usage'
   | 'models'
   | 'servers'
+  | 'storageServers'
   | 'providers'
   | 'resourceGroups'
   | 'services'

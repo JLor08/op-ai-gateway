@@ -226,6 +226,24 @@ export function resourceGroupsApi(fetcher: Fetcher) {
           body: { provisions },
         },
       ),
+    // Storage-access provisions (storage servers): the same shapes as the
+    // routing provisions above, but kept in their own list -- a storage-access
+    // grant never grants routing and vice versa. PUT needs the storage right on
+    // a storage server of the group (403 resource_group.storage_provision_forbidden).
+    resourceGroupStorageProvisions: (id: string) =>
+      request<{ data: ResourceGroupProvision[] }>(
+        fetcher,
+        `/api/portal/resource-groups/${encodeURIComponent(id)}/storage-provisions`,
+      ).then((r) => r.data),
+    setResourceGroupStorageProvisions: (id: string, provisions: ResourceGroupProvisionInput[]) =>
+      request<{ ok: boolean }>(
+        fetcher,
+        `/api/portal/resource-groups/${encodeURIComponent(id)}/storage-provisions`,
+        {
+          method: 'PUT',
+          body: { provisions },
+        },
+      ),
     // The caller's own visible landscape for THIS resource group, split by
     // target kind -- feeds the provisioning editor's per-kind picker; never
     // offers a target setResourceGroupProvisions would reject.

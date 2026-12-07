@@ -34,6 +34,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       can_manage_services: false,
       can_manage_resources: false,
       can_manage_vendor_accounts: false,
+      can_manage_storage_servers: false,
       member_count: 0,
       manager_count: 0,
       ...overrides,
@@ -348,6 +349,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       can_manage_services: false,
       can_manage_resources: false,
       can_manage_vendor_accounts: false,
+      can_manage_storage_servers: false,
       ...overrides,
     };
   }
@@ -592,6 +594,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         can_manage_services: true,
         can_manage_resources: true,
         can_manage_vendor_accounts: false,
+        can_manage_storage_servers: false,
       }),
       makeMember({ user_id: 'usr_plain', display_name: 'Plain Person' }),
     ];
@@ -652,6 +655,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageServices: true,
           canManageResources: true,
           canManageVendorAccounts: false,
+          canManageStorageServers: false,
         }),
       );
 
@@ -660,6 +664,76 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // checkbox -- just a dash.
       expect(within(rowFor('Owner Person')).queryAllByRole('checkbox')).toHaveLength(0);
       expect(within(rowFor('Plain Person')).queryAllByRole('checkbox')).toHaveLength(0);
+    });
+
+    // The storage-server flag (new write right, default off): its own column,
+    // independent of the servers flag, and toggling it carries the other flags.
+    it('owner: shows the storage-server flag unchecked by default and toggling it PATCHes canManageStorageServers=true, carrying over the rest', async () => {
+      const { fakeApi } = renderGroupsView({
+        role: 'user',
+        landscape: makeOwnedGroupLandscape(),
+        overrides: { groupMembers: vi.fn(async () => permRoster()) },
+      });
+
+      await openMembers();
+      await screen.findByText('Manager Person');
+
+      expect(t.groupsPermStorageServers).toBe(
+        locale === 'de' ? 'Storage-Server verwalten' : 'Manage storage servers',
+      );
+      const storageBox = screen.getByRole('checkbox', {
+        name: `${t.groupsPermStorageServers} – Manager Person`,
+      });
+      expect(storageBox).toBeEnabled();
+      expect(storageBox).not.toBeChecked();
+      // The servers flag is a separate control and stays on.
+      expect(
+        screen.getByRole('checkbox', { name: `${t.groupsPermServers} – Manager Person` }),
+      ).toBeChecked();
+
+      fireEvent.click(storageBox);
+      await waitFor(() =>
+        expect(fakeApi.setManagerPermissions).toHaveBeenCalledWith('ugrp_1', 'usr_manager', {
+          canManageUsers: true,
+          canManageGroup: false,
+          canManageServers: true,
+          canManageServices: true,
+          canManageResources: true,
+          canManageVendorAccounts: false,
+          canManageStorageServers: true,
+        }),
+      );
+    });
+
+    it('owner: toggling another flag carries over a TRUE storage-server flag', async () => {
+      const { fakeApi } = renderGroupsView({
+        role: 'user',
+        landscape: makeOwnedGroupLandscape(),
+        overrides: {
+          groupMembers: vi.fn(async () => [
+            makeMember({ user_id: 'usr_owner', display_name: 'Owner Person', is_owner: true }),
+            makeMember({
+              user_id: 'usr_manager',
+              display_name: 'Manager Person',
+              is_manager: true,
+              can_manage_storage_servers: true,
+            }),
+          ]),
+        },
+      });
+
+      await openMembers();
+      await screen.findByText('Manager Person');
+      fireEvent.click(
+        screen.getByRole('checkbox', { name: `${t.groupsPermUsers} – Manager Person` }),
+      );
+      await waitFor(() =>
+        expect(fakeApi.setManagerPermissions).toHaveBeenCalledWith(
+          'ugrp_1',
+          'usr_manager',
+          expect.objectContaining({ canManageStorageServers: true }),
+        ),
+      );
     });
 
     // Toggling the THIRD (servers) checkbox specifically -- proves the Phase
@@ -689,6 +763,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageServices: true,
           canManageResources: true,
           canManageVendorAccounts: false,
+          canManageStorageServers: false,
         }),
       );
     });
@@ -720,6 +795,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageServices: false,
           canManageResources: true,
           canManageVendorAccounts: false,
+          canManageStorageServers: false,
         }),
       );
     });
@@ -751,6 +827,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageServices: true,
           canManageResources: false,
           canManageVendorAccounts: false,
+          canManageStorageServers: false,
         }),
       );
     });
@@ -787,6 +864,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageServices: true,
           canManageResources: true,
           canManageVendorAccounts: true,
+          canManageStorageServers: false,
         }),
       );
     });
@@ -816,6 +894,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
               can_manage_services: true,
               can_manage_resources: false,
               can_manage_vendor_accounts: true,
+              can_manage_storage_servers: false,
             }),
           ]),
         },
@@ -842,6 +921,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageServices: true,
           canManageResources: false,
           canManageVendorAccounts: true,
+          canManageStorageServers: false,
         }),
       );
     });
@@ -868,6 +948,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
               can_manage_services: true,
               can_manage_resources: false,
               can_manage_vendor_accounts: true,
+              can_manage_storage_servers: false,
             }),
           ]),
         },
@@ -905,6 +986,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageServices: true,
           canManageResources: false,
           canManageVendorAccounts: true,
+          canManageStorageServers: false,
         }),
       );
     });
@@ -1016,6 +1098,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageServices: true,
           canManageResources: true,
           canManageVendorAccounts: false,
+          canManageStorageServers: false,
         }),
       );
     });

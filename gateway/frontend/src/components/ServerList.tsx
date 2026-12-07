@@ -2,6 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -41,6 +42,7 @@ import type {
   PortalServer,
   ServerHealthStatus,
   ServerOwner,
+  ServerRole,
   ServerStatus,
   UpdateServerRequest,
 } from '../api';
@@ -297,16 +299,75 @@ type Mode =
   | { kind: 'resourceGroups'; server: PortalServer }
   | { kind: 'benchmark'; server: PortalServer };
 
+const SERVER_ROLES: ServerRole[] = ['ai', 'storage'];
+
+// A server's roles; a row without the field (a pre-roles payload) is an AI server.
+function rolesOf(server: Pick<PortalServer, 'roles'>): ServerRole[] {
+  const roles: ServerRole[] | undefined = server.roles;
+  return roles && roles.length > 0 ? roles : ['ai'];
+}
+
+// The roles in canonical order (ai, storage), as the backend stores them.
+function canonicalRoles(roles: readonly ServerRole[]): ServerRole[] {
+  return SERVER_ROLES.filter((r) => roles.includes(r));
+}
+
+function toggleRole(roles: readonly ServerRole[], role: ServerRole, on: boolean): ServerRole[] {
+  return canonicalRoles(on ? [...roles, role] : roles.filter((r) => r !== role));
+}
+
+// The role checkboxes shared by the create form and the edit-form role editor.
+// At least one role must stay selected (the hint shows while none is).
+function RoleCheckboxes({
+  t,
+  roles,
+  onChange,
+  idPrefix,
+}: Readonly<{
+  t: Translation;
+  roles: readonly ServerRole[];
+  onChange: (next: ServerRole[]) => void;
+  idPrefix: string;
+}>) {
+  const labels: Record<ServerRole, string> = {
+    ai: t.serverRoleAi,
+    storage: t.serverRoleStorage,
+  };
+  return (
+    <Box>
+      {SERVER_ROLES.map((role) => (
+        <FormControlLabel
+          key={role}
+          control={
+            <Checkbox
+              id={`${idPrefix}-${role}`}
+              checked={roles.includes(role)}
+              onChange={(e) => onChange(toggleRole(roles, role, e.target.checked))}
+            />
+          }
+          label={labels[role]}
+        />
+      ))}
+      {roles.length === 0 && (
+        <Typography variant="caption" color="error" sx={{ display: 'block' }}>
+          {t.serverRolesRequiredHint}
+        </Typography>
+      )}
+    </Box>
+  );
+}
+
 export function ServerList({
   t,
   api,
-  servers,
-  setServers,
+  servers: aiServers,
+  setServers: setAiServers,
   role,
   isSystemAdmin = false,
   onModelsChanged,
   loading = false,
   pollIntervalMs,
+  section = 'ai',
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -376,8 +437,10 @@ export function ServerList({
     | 'dismissGpuVendorNote'
     | 'serverPerfHistory'
     | 'serverResourceGroups'
+    | 'listStorageServers'
     | 'servers'
     | 'setServerAdminGroups'
+    | 'setServerRoles'
     | 'setServerCertificateOverride'
     | 'setServerEnergy'
     | 'setServerHTTPSSwitchOverride'
@@ -400,8 +463,23 @@ export function ServerList({
   // Benchmark status-poll cadence (ms); injectable for tests. Defaults to the
   // shared helper's cadence.
   pollIntervalMs?: number;
+  // 'storage' lists the storage-role servers (own list, loaded here from
+  // listStorageServers; the servers/setServers props belong to the AI section)
+  // and presets the create form's role to storage.
+  section?: 'ai' | 'storage';
 }>) {
   const isAdmin = role === 'admin' || role === 'system_admin';
+  const isStorage = section === 'storage';
+  const sectionTitle = isStorage ? t.storageServers : t.servers;
+  // The storage section owns its rows; the AI section keeps the app-held list.
+  const [storageRows, setStorageRows] = useState<PortalServer[]>([]);
+  const [storageLoading, setStorageLoading] = useState(isStorage);
+  const servers = isStorage ? storageRows : aiServers;
+  const setServers = isStorage ? setStorageRows : setAiServers;
+  const fetchServers = useCallback(
+    () => (isStorage ? api.listStorageServers() : api.servers()),
+    [api, isStorage],
+  );
   const { showError, showSuccess } = useToast();
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
   const [mode, setMode] = useState<Mode>('list');
@@ -451,6 +529,12 @@ export function ServerList({
   // gated on isAdmin -- only an admin/system_admin ever reaches the create
   // form or a server's own admin-groups editor).
   const [serverGroupCandidates, setServerGroupCandidates] = useState<AdminGroupCandidate[]>([]);
+  // Roles the new server will carry (create form; preset from the section) and
+  // the edit form's role editor (saved by its own button, error shown inline).
+  const [createRoles, setCreateRoles] = useState<ServerRole[]>([isStorage ? 'storage' : 'ai']);
+  const [editRoles, setEditRoles] = useState<ServerRole[]>(['ai']);
+  const [rolesBusy, setRolesBusy] = useState(false);
+  const [rolesError, setRolesError] = useState('');
   // Create-form picker state: the chosen system (parent) group -- meaningful
   // only when the candidates span more than one -- and the chosen admin-group
   // id(s) (only meaningful when there is more than one candidate under the
@@ -555,12 +639,26 @@ export function ServerList({
       ? [createEffectiveCandidates[0].id]
       : createAdminGroupIds;
 
+  // The admin-group candidates depend on the roles the server carries (the
+  // groups whose managers hold the right of every role): the selected roles on
+  // create, the server's own roles on edit, the section's role otherwise.
+  const candidateRolesKey =
+    mode === 'create'
+      ? createRoles.join(',')
+      : typeof mode !== 'string' && mode.kind === 'edit'
+        ? rolesOf(mode.server).join(',')
+        : isStorage
+          ? 'storage'
+          : 'ai';
+
   useEffect(() => {
     if (!isAdmin) return;
     let cancelled = false;
     (async () => {
       try {
-        const candidates = await api.serverAdminGroupCandidates();
+        const candidates = await api.serverAdminGroupCandidates(
+          candidateRolesKey.split(',') as ServerRole[],
+        );
         if (!cancelled) setServerGroupCandidates(candidates);
       } catch {
         // create form / admin-groups editor degrade to "no candidates" (the
@@ -571,7 +669,7 @@ export function ServerList({
     return () => {
       cancelled = true;
     };
-  }, [api, isAdmin]);
+  }, [api, isAdmin, candidateRolesKey]);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -687,6 +785,27 @@ export function ServerList({
     };
   }, [api, mode]);
 
+  // The storage section loads its own rows once on mount (the AI section's rows
+  // come from the app shell); the poll below keeps them live afterwards.
+  useEffect(() => {
+    if (!isStorage) return;
+    let cancelled = false;
+    api
+      .listStorageServers()
+      .then((res) => {
+        if (!cancelled) setStorageRows(res.data);
+      })
+      .catch(() => {
+        /* non-blocking -- the poll reads the list again */
+      })
+      .finally(() => {
+        if (!cancelled) setStorageLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, isStorage]);
+
   // Poll the server list every ~5s while the list view is shown so status / health /
   // netbird-connection stay live (the list endpoint already returns freshly-read state). Gated on
   // the list view so it never runs — or clobbers — a create/edit/sub-view. Latest-wins so a slow
@@ -697,8 +816,7 @@ export function ServerList({
     let seq = 0;
     const tick = () => {
       const mine = ++seq;
-      api
-        .servers()
+      fetchServers()
         .then((res) => {
           if (!cancelled && mine === seq) setServers(res.data);
         })
@@ -711,7 +829,7 @@ export function ServerList({
       cancelled = true;
       clearInterval(id);
     };
-  }, [api, mode, setServers]);
+  }, [fetchServers, mode, setServers]);
 
   function openCreate() {
     setName('');
@@ -723,6 +841,7 @@ export function ServerList({
     setManagedRuntimeOnlySeed(false);
     setCreateSystemGroupId('');
     setCreateAdminGroupIds([]);
+    setCreateRoles([isStorage ? 'storage' : 'ai']);
     setNetbirdChecked(netbirdOnly);
     // Pre-select the opt-in only under selected scope + deny-by-default (the forced
     // case) AND when policy management is on — else no control renders, so a stale
@@ -756,6 +875,8 @@ export function ServerList({
     setLanBindOnlySeed(Boolean(server.lan_bind_only));
     setEditAdminGroupIds(server.admin_groups.map((g) => g.id));
     setEditSystemGroupId('');
+    setEditRoles(rolesOf(server));
+    setRolesError('');
     setMode({ kind: 'edit', server });
   }
 
@@ -764,8 +885,7 @@ export function ServerList({
   // sub-views read their server from these rows. A failed read keeps the
   // last-known rows, like the list poll.
   function refreshServers() {
-    api
-      .servers()
+    fetchServers()
       .then((res) => setServers(res.data))
       .catch(() => {
         /* non-blocking -- the next list poll reads them again */
@@ -786,7 +906,7 @@ export function ServerList({
     // Defensive guard mirroring the submit button's disabled state (Phase B):
     // the backend rejects an empty admin_group_ids set outright, but never
     // even attempt the call when the picker hasn't resolved one yet.
-    if (createEffectiveAdminGroupIds.length === 0) return;
+    if (createEffectiveAdminGroupIds.length === 0 || createRoles.length === 0) return;
     setBusy(true);
     try {
       const useNetbird = netbirdModuleEnabled && (forceNetbird || netbirdChecked);
@@ -797,6 +917,7 @@ export function ServerList({
       const energy = energyPanelRef.current?.getCreatePayload();
       const body: CreateServerRequest = {
         name,
+        roles: createRoles,
         domain,
         server_path_suffix: serverPathSuffix.trim(),
         status,
@@ -811,7 +932,7 @@ export function ServerList({
         // column's default. Offering it on create at all is the point of
         // putting the control here — a managed-only server can be provisioned
         // in one call instead of created and then PATCHed.
-        managed_runtime_only: managedRuntimeOnly,
+        managed_runtime_only: managedRuntimeOnly && createRoles.includes('ai'),
       };
       if (isAdmin) body.owner_ids = ownerIds;
       if (useNetbird) {
@@ -851,7 +972,7 @@ export function ServerList({
         setRevealCommand(res.netbird_setup_command ?? '');
       }
       try {
-        const refreshed = await api.servers();
+        const refreshed = await fetchServers();
         setServers(refreshed.data);
       } catch {
         // the reveal already succeeded; a stale row corrects on the next load
@@ -886,6 +1007,26 @@ export function ServerList({
       showError(formatPortalError(err, t));
     } finally {
       setAdminGroupsBusy(false);
+    }
+  }
+
+  // Edit-form role editor save: replaces the server's roles via its own
+  // endpoint. A refusal (409 role in use, 403 right missing, 400) is shown
+  // inline next to the control rather than as a toast.
+  async function saveRoles() {
+    if (typeof mode === 'string' || mode.kind !== 'edit') return;
+    setRolesBusy(true);
+    setRolesError('');
+    try {
+      const updated = await api.setServerRoles(mode.server.id, editRoles);
+      setServers((current) => current.map((row) => (row.id === updated.id ? updated : row)));
+      setMode({ kind: 'edit', server: updated });
+      setEditRoles(rolesOf(updated));
+      showSuccess(t.serverRolesSaved);
+    } catch (err) {
+      setRolesError(formatPortalError(err, t));
+    } finally {
+      setRolesBusy(false);
     }
   }
 
@@ -1072,13 +1213,20 @@ export function ServerList({
       : []),
   ];
 
+  // Applications and benchmarks belong to the ai role; a storage-only server has
+  // neither. Everything else (agent token, performance, availability, hardware,
+  // resource groups) applies to every server.
   const rowActions = (server: PortalServer): RowAction[] => [
-    {
-      key: 'applications',
-      label: t.applicationManage,
-      icon: <AppsIcon fontSize="small" />,
-      onClick: () => setMode({ kind: 'applications', server }),
-    },
+    ...(rolesOf(server).includes('ai')
+      ? [
+          {
+            key: 'applications',
+            label: t.applicationManage,
+            icon: <AppsIcon fontSize="small" />,
+            onClick: () => setMode({ kind: 'applications', server }),
+          } as RowAction,
+        ]
+      : []),
     {
       key: 'agent',
       label: t.agentToken,
@@ -1109,12 +1257,16 @@ export function ServerList({
       icon: <LayersIcon fontSize="small" />,
       onClick: () => setMode({ kind: 'resourceGroups', server }),
     },
-    {
-      key: 'benchmark',
-      label: t.runBenchmark,
-      icon: <SpeedIcon fontSize="small" />,
-      onClick: () => setMode({ kind: 'benchmark', server }),
-    },
+    ...(rolesOf(server).includes('ai')
+      ? [
+          {
+            key: 'benchmark',
+            label: t.runBenchmark,
+            icon: <SpeedIcon fontSize="small" />,
+            onClick: () => setMode({ kind: 'benchmark', server }),
+          } as RowAction,
+        ]
+      : []),
     // Enroll-or-regenerate: shown for ANY server when the module is enabled (a
     // normal admin can enroll a non-NetBird server too). The label reflects state.
     // DISABLED (with a tooltip) unless the peer is gateway-managed OR there is no
@@ -1168,7 +1320,7 @@ export function ServerList({
         server={server}
         onModelsChanged={onModelsChanged}
         onServerRefresh={refreshServers}
-        trail={[{ label: t.servers, onClick: () => setMode('list') }]}
+        trail={[{ label: sectionTitle, onClick: () => setMode('list') }]}
       />
     );
   }
@@ -1181,7 +1333,7 @@ export function ServerList({
         <Breadcrumbs
           ariaLabel={t.breadcrumb}
           backLabel={t.back}
-          items={[{ label: t.servers, onClick: () => setMode('list') }, { label: server.name }]}
+          items={[{ label: sectionTitle, onClick: () => setMode('list') }, { label: server.name }]}
         />
         <AgentTokenSection key={`agent-${server.id}`} t={t} api={api} server={server} />
       </>
@@ -1196,7 +1348,7 @@ export function ServerList({
         <Breadcrumbs
           ariaLabel={t.breadcrumb}
           backLabel={t.back}
-          items={[{ label: t.servers, onClick: () => setMode('list') }, { label: server.name }]}
+          items={[{ label: sectionTitle, onClick: () => setMode('list') }, { label: server.name }]}
         />
         <PerformanceSection key={`perf-${server.id}`} t={t} api={api} server={server} />
       </>
@@ -1211,7 +1363,7 @@ export function ServerList({
         <Breadcrumbs
           ariaLabel={t.breadcrumb}
           backLabel={t.back}
-          items={[{ label: t.servers, onClick: () => setMode('list') }, { label: server.name }]}
+          items={[{ label: sectionTitle, onClick: () => setMode('list') }, { label: server.name }]}
         />
         <AvailabilitySection key={`avail-${server.id}`} t={t} api={api} server={server} />
       </>
@@ -1226,7 +1378,7 @@ export function ServerList({
         <Breadcrumbs
           ariaLabel={t.breadcrumb}
           backLabel={t.back}
-          items={[{ label: t.servers, onClick: () => setMode('list') }, { label: server.name }]}
+          items={[{ label: sectionTitle, onClick: () => setMode('list') }, { label: server.name }]}
         />
         <HardwareSection
           key={`hw-${server.id}`}
@@ -1248,7 +1400,7 @@ export function ServerList({
           ariaLabel={t.breadcrumb}
           backLabel={t.back}
           items={[
-            { label: t.servers, onClick: () => setMode('list') },
+            { label: sectionTitle, onClick: () => setMode('list') },
             { label: server.name },
             { label: t.serverResourceGroupsAction },
           ]}
@@ -1267,7 +1419,7 @@ export function ServerList({
           ariaLabel={t.breadcrumb}
           backLabel={t.back}
           items={[
-            { label: t.servers, onClick: () => setMode('list') },
+            { label: sectionTitle, onClick: () => setMode('list') },
             { label: server.name },
             { label: t.benchmarkArea },
           ]}
@@ -1306,7 +1458,7 @@ export function ServerList({
           ariaLabel={t.breadcrumb}
           backLabel={t.back}
           items={[
-            { label: t.servers, onClick: () => setMode('list') },
+            { label: sectionTitle, onClick: () => setMode('list') },
             { label: editing ? t.serverEditTitle : t.serverCreate },
           ]}
         />
@@ -1323,6 +1475,19 @@ export function ServerList({
               onChange={(e) => setName(e.target.value)}
               required
             />
+            {!editing && (
+              <Box role="group" aria-labelledby="server-roles-label">
+                <Typography id="server-roles-label" variant="body2" color="text.secondary">
+                  {t.serverRolesLabel}
+                </Typography>
+                <RoleCheckboxes
+                  t={t}
+                  roles={createRoles}
+                  onChange={setCreateRoles}
+                  idPrefix="server-create-role"
+                />
+              </Box>
+            )}
             {!editing && netbirdModuleEnabled && (
               <Box>
                 <FormControlLabel
@@ -1476,26 +1641,28 @@ export function ServerList({
                 NOT retroactive (the backend reads it inside CreateApplication
                 only), and once the server's one server_agent application exists
                 the applications view stops offering a create button at all. */}
-            <Box>
-              <FormControlLabel
-                control={
-                  <Checkbox
-                    checked={managedRuntimeOnly}
-                    onChange={(e) => setManagedRuntimeOnly(e.target.checked)}
-                    slotProps={{ input: { 'aria-describedby': MANAGED_RUNTIME_ONLY_HELP_ID } }}
-                  />
-                }
-                label={t.serverManagedRuntimeOnlyLabel}
-              />
-              <Typography
-                id={MANAGED_RUNTIME_ONLY_HELP_ID}
-                variant="caption"
-                color="text.secondary"
-                sx={{ display: 'block' }}
-              >
-                {t.serverManagedRuntimeOnlyHelp}
-              </Typography>
-            </Box>
+            {(editServer ? rolesOf(editServer).includes('ai') : createRoles.includes('ai')) && (
+              <Box>
+                <FormControlLabel
+                  control={
+                    <Checkbox
+                      checked={managedRuntimeOnly}
+                      onChange={(e) => setManagedRuntimeOnly(e.target.checked)}
+                      slotProps={{ input: { 'aria-describedby': MANAGED_RUNTIME_ONLY_HELP_ID } }}
+                    />
+                  }
+                  label={t.serverManagedRuntimeOnlyLabel}
+                />
+                <Typography
+                  id={MANAGED_RUNTIME_ONLY_HELP_ID}
+                  variant="caption"
+                  color="text.secondary"
+                  sx={{ display: 'block' }}
+                >
+                  {t.serverManagedRuntimeOnlyHelp}
+                </Typography>
+              </Box>
+            )}
             {editServer && (
               <>
                 {editServer.netbird_ip && (
@@ -1555,7 +1722,11 @@ export function ServerList({
               <Button
                 type="submit"
                 variant="contained"
-                disabled={busy || (!editing && createEffectiveAdminGroupIds.length === 0)}
+                disabled={
+                  busy ||
+                  (!editing &&
+                    (createEffectiveAdminGroupIds.length === 0 || createRoles.length === 0))
+                }
               >
                 {editing ? t.serverActionSave : t.serverCreate}
               </Button>
@@ -1583,6 +1754,38 @@ export function ServerList({
           currencyFactor={currencyFactor}
           onSaved={applyServerUpdate}
         />
+
+        {/* Role editor: which roles (ai / storage) the server carries. Saved by its
+            own button; the backend refusals (role in use, right missing) show
+            inline. Hidden on create (the create form has the role checkboxes). */}
+        {isAdmin && editServer && (
+          <Panel titleId="server-roles-heading" title={t.serverRolesLabel}>
+            <RoleCheckboxes
+              t={t}
+              roles={editRoles}
+              onChange={(next) => {
+                setEditRoles(next);
+                setRolesError('');
+              }}
+              idPrefix="server-edit-role"
+            />
+            {rolesError && (
+              <Alert severity="error" sx={{ mt: 1 }}>
+                {rolesError}
+              </Alert>
+            )}
+            <Box sx={{ mt: 2 }}>
+              <Button
+                type="button"
+                variant="contained"
+                disabled={rolesBusy || editRoles.length === 0}
+                onClick={() => void saveRoles()}
+              >
+                {t.serverRolesSave}
+              </Button>
+            </Box>
+          </Panel>
+        )}
 
         {/* Admin-groups editor (Phase B, spec 2026-08-10): add/remove the
             server's linked admin-tier groups. For a server that ALREADY has a
@@ -1664,8 +1867,8 @@ export function ServerList({
   return (
     <>
       <PageTitle
-        title={t.servers}
-        subtitle={t.serversIntro}
+        title={sectionTitle}
+        subtitle={isStorage ? t.storageServersIntro : t.serversIntro}
         action={
           // NOT gated on serverGroupCandidates here (that fetch is async and
           // resolves after mount) -- the entry action always opens the create
@@ -1681,17 +1884,20 @@ export function ServerList({
           ) : undefined
         }
       />
-      <Panel titleId="server-heading" title={t.serverListTitle}>
+      <Panel
+        titleId="server-heading"
+        title={isStorage ? t.storageServerListTitle : t.serverListTitle}
+      >
         <ListTable
           rows={servers}
           columns={columns}
           rowKey={(s) => s.id}
           actions={rowActions}
           maxInlineActions={9}
-          storageKey="op.servers"
+          storageKey={isStorage ? 'op.storageServers' : 'op.servers'}
           minWidth={860}
           labels={listTableLabels(t)}
-          loading={loading}
+          loading={isStorage ? storageLoading : loading}
         />
       </Panel>
 
