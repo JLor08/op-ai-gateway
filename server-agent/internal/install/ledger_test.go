@@ -921,6 +921,31 @@ func TestVerifyRefusesFoldedDirectoryAlias(t *testing.T) {
 	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
 		t.Fatalf("genuine path: %v %v", inst, err)
 	}
+
+	// R55: a case-variant file planted INSIDE the package folds onto a listed
+	// name but is a second file here; only the listed spelling is hashed, so
+	// the tree check must match on-disk names exactly. Same for a file in a
+	// case-variant directory (BIN/server beside bin/server).
+	for name, planted := range map[string]string{
+		"LIB.so beside lib.so":         filepath.Join(rec.Path, "LIB.so"),
+		"BIN/server beside bin/server": filepath.Join(rec.Path, "BIN", "server"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(planted), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(planted, []byte("planted"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if inst, err := l.VerifyInstalledBinary(exe); !inst || !errors.Is(err, ErrInstalledUnexpectedFile) {
+			t.Errorf("%s: installed=%v err=%v, want true, unexpected file", name, inst, err)
+		}
+		if err := os.Remove(planted); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("genuine path after the plants were removed: %v %v", inst, err)
+	}
 }
 
 // TestVerifyFollowsSymlinkedInstallDirOnly pins R54: the configured install

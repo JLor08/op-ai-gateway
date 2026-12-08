@@ -635,9 +635,13 @@ func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 // of the typed Err values above.
 //
 // installed && err == nil therefore means: exec'ing path itself, verbatim,
-// runs the recorded file from the recorded directory, so whatever the loader
-// resolves beside it ($ORIGIN, the Windows application directory) is the
-// verified package. A caller must exec exactly path, never a re-resolved form.
+// runs the recorded file from the recorded directory, so the binary and its
+// package directory ($ORIGIN, the Windows application directory) are the
+// verified package. It says nothing about what else the process may load:
+// the spec's environment (LD_LIBRARY_PATH, LD_PRELOAD, DYLD_*) and its
+// work_dir (on the Windows DLL search path) stay levers, exactly as for an
+// allowlisted binary. A caller must exec exactly path, never a re-resolved
+// form.
 func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) {
 	rec, f, ok := l.Lookup(path)
 	if !ok {
@@ -680,7 +684,8 @@ func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) 
 // on Windows and macOS; on a case-sensitive volume (macOS case-sensitive
 // APFS, a Windows directory with per-directory case sensitivity) a folded
 // spelling can name a different directory holding a hardlink to the recorded
-// binary, and the loader would then resolve libraries from that directory.
+// binary, and the loader would then resolve package-relative libraries from
+// that directory.
 // The binaries dir itself is compared with os.Stat (it may be a symlink the
 // operator configured, R54), every component below it with os.Lstat (a real
 // directory, never a link).
@@ -767,10 +772,11 @@ func (l *Ledger) verifyTree(r Record, seed map[string]cacheEntry) error {
 
 // checkTree enforces the package shape without following links: the install
 // dir is a directory (followed, R54), every directory below it down to the
-// package is a real directory (not followed), and
-// the package holds no file the record does not list and no symlink or special
-// file (real directories, including empty archive directories, are fine). A planted
-// DLL or .so beside a verified binary would otherwise load first.
+// package is a real directory (not followed), and the package holds no file
+// whose exact on-disk name the record does not list (R55) and no symlink or
+// special file (real directories, including empty archive directories, are
+// fine). A planted DLL or .so beside a verified binary would otherwise load
+// first.
 func (l *Ledger) checkTree(r Record) error {
 	dir := l.binDir
 	if r.Kind == pkgfmt.KindModel {
@@ -798,10 +804,18 @@ func (l *Ledger) checkTree(r Record) error {
 			return ErrInstalledUnexpectedFile
 		}
 	}
+	// The listing is matched byte-exactly against the names the walk reports
+	// (R55): those are the real on-disk names, and the record was written
+	// from them. Folding here would let LIB.so stand in for a listed lib.so on
+	// a case-sensitive volume (macOS case-sensitive APFS, a Windows directory
+	// with per-directory case sensitivity), where they are two files and only
+	// the listed spelling is hashed. ASCII folding stays for the caller's path
+	// lookup only (R50).
 	files := map[string]struct{}{}
 	for _, f := range r.Files {
-		files[l.key(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)))] = struct{}{}
+		files[filepath.FromSlash(f.RelPath)] = struct{}{}
 	}
+	prefix := r.Path + string(filepath.Separator)
 	return filepath.WalkDir(r.Path, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -815,14 +829,17 @@ func (l *Ledger) checkTree(r Record) error {
 			}
 			return nil
 		}
-		k := l.key(p)
+		rel, below := strings.CutPrefix(p, prefix)
+		if !below {
+			return ErrInstalledUnexpectedFile
+		}
 		switch {
 		case d.IsDir():
 			// A real directory (WalkDir reports a symlink as a link, not a
 			// directory) carries no code, listed or not (R51a); any file in
 			// it is checked against the listing like every other entry.
 		case d.Type().IsRegular():
-			if _, ok := files[k]; !ok {
+			if _, ok := files[rel]; !ok {
 				return ErrInstalledUnexpectedFile
 			}
 		default: // symlink, device, socket, ...

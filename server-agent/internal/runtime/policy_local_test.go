@@ -2439,24 +2439,65 @@ func TestPermitInstalledBinaryWorkDirFake(t *testing.T) {
 	mustRefuse(t, p.Permit(Spec{Binary: inst, WorkDir: elsewhere}), "is not within any allowed directory")
 }
 
-// TestExecRunsVerbatim pins the Windows extension rule permitInstalled
-// applies: os/exec re-resolves an absolute extension-less name through
-// PATHEXT on Windows, so such a path is not one exec runs verbatim.
-func TestExecRunsVerbatim(t *testing.T) {
+// TestInstalledExecOK pins the Windows name rule permitInstalled applies:
+// only ".exe" (ASCII case-insensitive). An extension-less name is re-resolved
+// through PATHEXT by os/exec, and a .bat/.cmd runs through cmd.exe.
+func TestInstalledExecOK(t *testing.T) {
 	for _, c := range []struct {
 		goos, path string
 		want       bool
 	}{
 		{"windows", `C:\bins\llama\v1\llama-server.exe`, true},
+		{"windows", `C:\bins\llama\v1\LLAMA-SERVER.EXE`, true},
 		{"windows", `C:\bins\llama\v1\llama-server`, false},
-		{"windows", `C:\bins\llama\v1.2\llama-server`, false}, // the dot is in a directory
-		{"windows", `C:\bins\llama\v1\run.bat`, true},
+		{"windows", `C:\bins\llama\v1.exe\llama-server`, false}, // ".exe" is a directory
+		{"windows", `C:\bins\llama\v1\run.bat`, false},
+		{"windows", `C:\bins\llama\v1\run.CMD`, false},
+		{"windows", `C:\bins\llama\v1\tool.com`, false},
+		{"windows", `C:\bins\llama\v1\.exe`, false},
 		{"windows", `C:/bins/llama/v1/llama-server`, false},
+		{"windows", `C:/bins/llama/v1/llama-server.exe`, true},
 		{"linux", "/srv/bins/llama/v1/llama-server", true},
+		{"linux", "/srv/bins/llama/v1/run.bat", true}, // no cmd.exe outside Windows
 		{"darwin", "/srv/bins/llama/v1/llama-server", true},
 	} {
-		if got := execRunsVerbatim(c.path, c.goos); got != c.want {
-			t.Errorf("execRunsVerbatim(%q, %s) = %v, want %v", c.path, c.goos, got, c.want)
+		if got := installedExecOK(c.path, c.goos); got != c.want {
+			t.Errorf("installedExecOK(%q, %s) = %v, want %v", c.path, c.goos, got, c.want)
 		}
+	}
+}
+
+// TestPermitInstalledBinaryOtherPaths pins the two paths beside the plain
+// native start with a verifier set: a WSL spec is judged by its wsl:// entries
+// alone and never asks the verifier (and no wsl:// entry permits an installed
+// native path), and an installed rpc-server still passes permitMember.
+func TestPermitInstalledBinaryOtherPaths(t *testing.T) {
+	inst := filepath.Join(t.TempDir(), "bins", "llama", "v1", "rpc-server.exe")
+	v := &fakeInstalledVerifier{installed: map[string]error{inst: nil, "/opt/llama/server": nil}}
+	p := LocalPolicy{InstalledBinaries: v}
+
+	mustRefuse(t, p.Permit(wslSpec("/opt/llama/server", "")), "runtime_wsl_exe")
+	p.AllowedBinaries = []string{"wsl://Ubuntu-24.04/opt/llama/other"}
+	p.WSL = WSLPolicy{Exe: `C:\WSL\wsl.exe`, User: "llm"}
+	mustRefuse(t, p.Permit(wslSpec("/opt/llama/server", "")), "runtime_allowed_binaries")
+	if v.calls != 0 {
+		t.Fatalf("a WSL spec asked the verifier (%d calls)", v.calls)
+	}
+	// A wsl:// entry is not a native entry: an installed native binary is
+	// still decided by the verifier alone.
+	if err := p.Permit(Spec{Binary: inst}); err != nil || v.calls != 1 {
+		t.Fatalf("installed native binary beside wsl:// entries: err %v, calls %d", err, v.calls)
+	}
+
+	p = LocalPolicy{InstalledBinaries: v}
+	member := memberSpec("rpcm_a", "rspec_h", "-t", "8")
+	member.Binary = inst
+	if err := p.Permit(member); err != nil {
+		t.Fatalf("installed rpc-server: %v", err)
+	}
+	member = memberSpec("rpcm_a", "rspec_h", "--port", "1")
+	member.Binary = inst
+	if err := p.Permit(member); !errors.Is(err, errMemberFlagReserved) {
+		t.Fatalf("installed rpc-server with a reserved flag: %v, want errMemberFlagReserved", err)
 	}
 }

@@ -438,7 +438,7 @@ type LocalPolicy struct {
 // verification; err may carry the failure class through a
 // ReasonClass() string method ("file missing", "file changed",
 // "unexpected file"). installed=true with err == nil: exec'ing the path
-// verbatim runs the verified package.
+// verbatim runs the verified binary from its verified package directory.
 type InstalledBinaryVerifier interface {
 	VerifyInstalledBinary(path string) (installed bool, err error)
 }
@@ -456,18 +456,27 @@ func installedReason(err error) string {
 	return "verification error"
 }
 
-// execRunsVerbatim reports whether os/exec runs an absolute binary path as
-// given on goos. On Windows exec.Command passes an absolute path through
-// lookExtensions, which for a name without an extension tries name.com,
-// name.exe, name.bat, ... -- a different file than the one verified. A name
-// with an extension is used as is (Go's hasExt rule, replicated here so it is
-// testable on every GOOS). Elsewhere an absolute path is never re-resolved.
-func execRunsVerbatim(binary, goos string) bool {
+// installedExecOK reports whether an installed binary at this absolute path
+// may be exec'd on goos. Elsewhere than Windows an absolute path is never
+// re-resolved, so any name is fine. On Windows only a name ending in ".exe"
+// (ASCII case-insensitive) is accepted:
+//   - exec.Command passes an absolute path through lookExtensions, which for
+//     a name without an extension tries name.com, name.exe, name.bat, ... --
+//     a different file than the one verified;
+//   - a .bat or .cmd runs through cmd.exe, whose parsing Go's argument
+//     quoting does not defend against, so gateway-chosen arguments could
+//     become commands (defence in depth: a gateway that can ship a package
+//     could ship an .exe too, but it should not get cmd.exe for free);
+//   - .com and every other PATHEXT entry add nothing a built server needs.
+//
+// Separators are recognised as Go's hasExt does (`:`, `\`, `/`), so the rule
+// is testable on every GOOS.
+func installedExecOK(binary, goos string) bool {
 	if goos != "windows" {
 		return true
 	}
-	i := strings.LastIndex(binary, ".")
-	return i >= 0 && strings.LastIndexAny(binary, `:\/`) < i
+	base := binary[strings.LastIndexAny(binary, `:\/`)+1:]
+	return len(base) > len(".exe") && strings.EqualFold(base[len(base)-len(".exe"):], ".exe")
 }
 
 // WSLPolicy is the launcher configuration for WSL specs. The zero value refuses
@@ -534,7 +543,10 @@ func effectiveWorkDir(spec Spec) string {
 // no rewrite between Permit and exec (startProcess reads the same st.spec);
 // permitInstalled refuses a path that os/exec would re-resolve (Windows
 // extension lookup), so what runs is the verified file from the verified
-// directory.
+// package directory. That is all the verification covers: spec.Env
+// (LD_LIBRARY_PATH, LD_PRELOAD, DYLD_*) and a spec-set work_dir (on the
+// Windows DLL search path) can still make the process load other code, as for
+// an allowlisted binary.
 func (p LocalPolicy) Permit(spec Spec) error {
 	// A WSL spec is judged ONLY by its wsl:// entries (permitWSL): its binary
 	// is a path inside the distro, so the native entries (Windows or host
@@ -640,12 +652,13 @@ func (p LocalPolicy) Permit(spec Spec) error {
 // non-nil). A binary that is not an installed one gets the ordinary
 // not-in-the-list refusal, so an operator who never installed anything sees
 // what they always saw. A failed verification names the setting and the
-// failure class but never a path. A binary os/exec would not run verbatim
-// (an extension-less name on Windows) is not treated as installed: the file
-// exec would pick is not the one verified.
+// failure class but never a path. On Windows a binary whose name does not end
+// in ".exe" is not treated as installed (installedExecOK): os/exec would
+// re-resolve an extension-less name to a different file, and a .bat/.cmd runs
+// through cmd.exe.
 func (p LocalPolicy) permitInstalled(binary string) error {
 	notListed := fmt.Errorf("runtime: binary %q is not in the allowed-binaries list", binary)
-	if !execRunsVerbatim(binary, goruntime.GOOS) {
+	if !installedExecOK(binary, goruntime.GOOS) {
 		return notListed
 	}
 	installed, err := p.InstalledBinaries.VerifyInstalledBinary(binary)

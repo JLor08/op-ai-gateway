@@ -616,11 +616,6 @@ func collectorNames(gpus []collector.GPUCollector) []string {
 	return names
 }
 
-// runtimeGPUVendors lists every distinct recognised vendor among the detected
-// collectors, in detection order. The runtime uses it as the host's vendor
-// set only until the first host info names a GPU; from then on the vendors of
-// the reported GPUs stand (runtime topology), so an installed but GPU-less
-// tool never makes the host look mixed.
 // installedBinaryVerifier is the local policy's InstalledBinaries: the ledger
 // when the operator turned runtime_allow_installed_binaries on AND an install
 // binaries dir is configured AND the ledger opened; an untyped nil otherwise
@@ -633,6 +628,11 @@ func installedBinaryVerifier(cfg config.Config, ledger *install.Ledger) runtimec
 	return ledger
 }
 
+// runtimeGPUVendors lists every distinct recognised vendor among the detected
+// collectors, in detection order. The runtime uses it as the host's vendor
+// set only until the first host info names a GPU; from then on the vendors of
+// the reported GPUs stand (runtime topology), so an installed but GPU-less
+// tool never makes the host look mixed.
 func runtimeGPUVendors(gpus []collector.GPUCollector) runtimectl.GPUVendors {
 	var out runtimectl.GPUVendors
 	for _, g := range gpus {
