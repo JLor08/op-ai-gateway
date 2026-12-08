@@ -2493,9 +2493,63 @@ func TestValidateRejectsRelativeStorageDir(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), name) {
 			t.Errorf("%s: Validate() = %v, want an error naming the setting", name, err)
 		}
-		c.StorageBinariesDir, c.StorageModelsDir, c.InstallBinariesDir, c.InstallModelsDir = abs, abs, abs, abs
+		st, in := filepath.Join(abs, "storage"), filepath.Join(abs, "install")
+		c.StorageBinariesDir, c.StorageModelsDir, c.InstallBinariesDir, c.InstallModelsDir = st, st, in, in
 		if err := c.Validate(); err != nil {
 			t.Errorf("%s: absolute dirs rejected: %v", name, err)
+		}
+	}
+}
+
+func TestValidateRejectsOverlappingStorageAndInstallDirs(t *testing.T) {
+	base := func() Config {
+		return Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+			StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		}
+	}
+	root := t.TempDir()
+	p := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	refused := map[string]struct {
+		set  func(*Config)
+		keys [2]string
+	}{
+		"models equal": {func(c *Config) { c.StorageModelsDir, c.InstallModelsDir = p("m"), p("m") }, [2]string{"storage_models_dir", "install_models_dir"}},
+		"binaries equal after Clean": {func(c *Config) {
+			c.StorageBinariesDir, c.InstallBinariesDir = p("b"), p("x", "..", "b")+string(filepath.Separator)
+		}, [2]string{"storage_binaries_dir", "install_binaries_dir"}},
+		"cross kinds equal":         {func(c *Config) { c.StorageModelsDir, c.InstallBinariesDir = p("d"), p("d") }, [2]string{"storage_models_dir", "install_binaries_dir"}},
+		"install inside storage":    {func(c *Config) { c.StorageModelsDir, c.InstallModelsDir = p("s"), p("s", "inst") }, [2]string{"storage_models_dir", "install_models_dir"}},
+		"storage inside install":    {func(c *Config) { c.StorageBinariesDir, c.InstallModelsDir = p("i", "s"), p("i") }, [2]string{"storage_binaries_dir", "install_models_dir"}},
+		"install nested in install": {func(c *Config) { c.InstallModelsDir, c.InstallBinariesDir = p("i"), p("i", ".staging", "b") }, [2]string{"install_binaries_dir", "install_models_dir"}},
+		"storage nested in storage": {func(c *Config) { c.StorageModelsDir, c.StorageBinariesDir = p("s"), p("s", "bin") }, [2]string{"storage_binaries_dir", "storage_models_dir"}},
+	}
+	for name, tc := range refused {
+		c := base()
+		tc.set(&c)
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.keys[0]) || !strings.Contains(err.Error(), tc.keys[1]) {
+			t.Errorf("%s: Validate() = %v, want an error naming %v", name, err, tc.keys)
+		}
+	}
+	accepted := map[string]func(*Config){
+		"separate":                   func(c *Config) { c.StorageModelsDir, c.InstallModelsDir = p("s"), p("i") },
+		"sibling with shared prefix": func(c *Config) { c.StorageModelsDir, c.InstallModelsDir = p("models"), p("models-installed") },
+		"install dirs equal":         func(c *Config) { c.InstallModelsDir, c.InstallBinariesDir = p("i"), p("i") },
+		"storage dirs equal":         func(c *Config) { c.StorageModelsDir, c.StorageBinariesDir = p("s"), p("s") },
+	}
+	for name, set := range accepted {
+		c := base()
+		set(&c)
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: Validate() = %v", name, err)
+		}
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		c := base()
+		c.StorageModelsDir, c.InstallModelsDir = p("Models"), p("models")
+		if err := c.Validate(); err == nil {
+			t.Error("case-folded equal dirs accepted on a case-insensitive platform")
 		}
 	}
 }

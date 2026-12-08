@@ -1354,6 +1354,65 @@ func (c Config) DiskDirs() []DiskDir {
 	return dirs
 }
 
+// validateDirOverlap refuses storage and install directories that overlap
+// (ruling R39). Both roles keep per-job staging under <dir>/.staging and each
+// one's first-document sweep removes every entry there that is not one of its
+// own jobs, so a storage dir and an install dir must never be equal or nested
+// in each other. Within one role equal dirs are fine (the role sweeps both
+// dirs with one job-id set), but a strictly nested pair is refused: the inner
+// dir (and its .staging) would lie inside the outer one's managed tree, or
+// even inside the outer's .staging, which the outer's sweep removes.
+func (c Config) validateDirOverlap() error {
+	type dir struct{ key, value, role string }
+	dirs := []dir{
+		{"storage_binaries_dir", c.StorageBinariesDir, "storage"},
+		{"storage_models_dir", c.StorageModelsDir, "storage"},
+		{"install_binaries_dir", c.InstallBinariesDir, "install"},
+		{"install_models_dir", c.InstallModelsDir, "install"},
+	}
+	for i := 0; i < len(dirs); i++ {
+		for k := i + 1; k < len(dirs); k++ {
+			a, b := dirs[i], dirs[k]
+			if a.value == "" || b.value == "" {
+				continue
+			}
+			na, nb := normalizeDir(a.value), normalizeDir(b.value)
+			equal := na == nb
+			nested := dirWithin(na, nb) || dirWithin(nb, na)
+			switch {
+			case a.role != b.role && equal:
+				return fmt.Errorf("%s and %s must not be the same directory (%q): storage and install directories must not overlap", a.key, b.key, a.value)
+			case nested:
+				return fmt.Errorf("%s (%q) and %s (%q) must not be nested in each other: storage and install directories must not overlap", a.key, a.value, b.key, b.value)
+			}
+		}
+	}
+	return nil
+}
+
+// normalizeDir cleans p and folds case on the platforms whose default file
+// systems are case-insensitive (Windows, macOS).
+func normalizeDir(p string) string {
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		p = strings.ToLower(p)
+	}
+	return p
+}
+
+// dirWithin reports whether inner lies strictly below outer (both
+// normalised).
+func dirWithin(inner, outer string) bool {
+	if inner == outer {
+		return false
+	}
+	prefix := outer
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(inner, prefix)
+}
+
 // Validate ensures the required fields are present and well-formed.
 func (c Config) Validate() error {
 	if c.GatewayURL == "" {
@@ -1377,6 +1436,9 @@ func (c Config) Validate() error {
 		if d.value != "" && !filepath.IsAbs(d.value) {
 			return fmt.Errorf("%s must be an absolute path, got %q", d.key, d.value)
 		}
+	}
+	if err := c.validateDirOverlap(); err != nil {
+		return err
 	}
 	// The port and concurrency ranges are enforced when a storage directory is
 	// configured, or whenever a non-zero value is out of range (Load
