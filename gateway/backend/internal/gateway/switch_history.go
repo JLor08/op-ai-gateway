@@ -87,7 +87,7 @@ func sanitizeSwitchHistory(raw []byte, flavor string, class switchTargetClass) (
 		// (custom, namespace, web_search) from tripping the gate.
 		if !hasNonEmptyStringValue(raw, `"encrypted_content"`) &&
 			!hasKeyWithValue(raw, `"type"`, `"additional_tools"`, `"custom_tool_call"`,
-				`"custom_tool_call_output"`, `"web_search_call"`, `"item_reference"`) {
+				`"custom_tool_call_output"`, `"web_search_call"`, `"item_reference"`, `"compaction"`) {
 			return raw, 0, 0, 0
 		}
 		return rewriteHistory(raw, "input", func(items []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
@@ -257,7 +257,7 @@ func reasoningEdit(m map[string]json.RawMessage, class switchTargetClass) (drop 
 // ok is false for any other type.
 func codexOnlyItemEdit(typ string) (drop bool, convertTo string, ok bool) {
 	switch typ {
-	case `"additional_tools"`, `"web_search_call"`, `"item_reference"`:
+	case `"additional_tools"`, `"web_search_call"`, `"item_reference"`, `"compaction"`:
 		return true, "", true
 	case `"custom_tool_call"`:
 		return false, "function_call", true
@@ -296,50 +296,72 @@ func convertCustomToolItem(m map[string]json.RawMessage, convertTo string) (json
 	return nb, err == nil
 }
 
+// itemEditKind is what sanitizeResponsesItems does with one input item.
+type itemEditKind int
+
+const (
+	itemKeep itemEditKind = iota
+	itemDrop
+	itemStrip
+	itemConvert
+)
+
+// editResponsesItem decides and applies the edit for one top-level input item:
+// the replacement bytes (it itself when kept or when re-marshalling fails, which
+// then counts as kept) and what happened to it.
+func editResponsesItem(it json.RawMessage, class switchTargetClass) (json.RawMessage, itemEditKind) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(it, &m) != nil {
+		return it, itemKeep
+	}
+	typ := string(m["type"])
+	if class == switchClassLocal {
+		if drop, convertTo, ok := codexOnlyItemEdit(typ); ok {
+			if drop {
+				return nil, itemDrop
+			}
+			if nb, ok := convertCustomToolItem(m, convertTo); ok {
+				return nb, itemConvert
+			}
+			return it, itemKeep
+		}
+	}
+	if typ != `"reasoning"` {
+		return it, itemKeep
+	}
+	drop, strip := reasoningEdit(m, class)
+	if drop {
+		return nil, itemDrop
+	}
+	if strip == "" {
+		return it, itemKeep
+	}
+	delete(m, strip)
+	if nb, err := marshalNoEscape(m); err == nil {
+		return nb, itemStrip
+	}
+	return it, itemKeep
+}
+
 // sanitizeResponsesItems edits the top-level input items for class. Reasoning
 // items follow reasoningEdit. For the local class the Codex-only item types are
-// also dropped (additional_tools, web_search_call, item_reference) or converted
-// (custom_tool_call, custom_tool_call_output); see codexOnlyItemEdit.
+// also dropped (additional_tools, web_search_call, item_reference, compaction)
+// or converted (custom_tool_call, custom_tool_call_output); see codexOnlyItemEdit.
 func sanitizeResponsesItems(items []json.RawMessage, class switchTargetClass) ([]json.RawMessage, int, int, int, bool) {
 	var dropped, stripped, converted int
 	out := make([]json.RawMessage, 0, len(items))
 	for _, it := range items {
-		var m map[string]json.RawMessage
-		if json.Unmarshal(it, &m) != nil {
-			out = append(out, it)
-			continue
-		}
-		if class == switchClassLocal {
-			if drop, convertTo, ok := codexOnlyItemEdit(string(m["type"])); ok {
-				if drop {
-					dropped++
-					continue
-				}
-				if nb, ok := convertCustomToolItem(m, convertTo); ok {
-					converted++
-					it = nb
-				}
-				out = append(out, it)
-				continue
-			}
-		}
-		if string(m["type"]) != `"reasoning"` {
-			out = append(out, it)
-			continue
-		}
-		drop, strip := reasoningEdit(m, class)
-		if drop {
+		nb, kind := editResponsesItem(it, class)
+		switch kind {
+		case itemDrop:
 			dropped++
 			continue
+		case itemStrip:
+			stripped++
+		case itemConvert:
+			converted++
 		}
-		if strip != "" {
-			delete(m, strip)
-			if nb, err := marshalNoEscape(m); err == nil {
-				stripped++
-				it = nb
-			}
-		}
-		out = append(out, it)
+		out = append(out, nb)
 	}
 	return out, dropped, stripped, converted, dropped+stripped+converted > 0
 }

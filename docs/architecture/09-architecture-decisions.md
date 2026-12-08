@@ -15638,17 +15638,18 @@ touched only reasoning items and left other item types out of scope until a swit
 (2026-12-08): a Codex CLI session ran on a ChatGPT-subscription model and then switched to a local Qwen model; every further request
 failed with vLLM `400 Unsupported input item type: additional_tools (parameter=input)`. Live probes through the gateway (one shape added
 to a minimal request, vLLM and llama.cpp Qwen targets, same result on both, the table in
-[Compatibility and Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough)) showed five
+[Compatibility and Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough)) showed six
 `input` item types that both local servers reject (`additional_tools`, `custom_tool_call`, `custom_tool_call_output`,
-`web_search_call`, `item_reference`; llama.cpp answers `Cannot determine type of 'item'`) and that everything else Codex sends is
-accepted, including `phase`, developer messages and `custom`/`namespace`/`web_search` entries in the top-level `tools`.
+`web_search_call`, `item_reference`, `compaction`; llama.cpp answers `Cannot determine type of 'item'`) and that the other probed
+shapes are accepted, among them `phase`, developer messages and `custom`/`namespace`/`web_search` entries in the top-level `tools`.
 
 **Decision.**
 
 - **For the local class on `/v1/responses` only,** step 1 of the shape rules also edits these items, under the same byte-scan gate
   discipline (an unswitched local session is still not parsed).
 - **Drop what the local target cannot act on.** `additional_tools` (the request's own `tools` define what the model can call),
-  `web_search_call` (a hosted-tool record) and `item_reference` (it points at an item stored at the vendor).
+  `web_search_call` (a hosted-tool record), `item_reference` (it points at an item stored at the vendor) and `compaction` (an opaque
+  blob of the vendor's server-side compaction; the history it summarises is lost either way).
 - **Convert freeform tool calls.** `custom_tool_call` becomes a `function_call` whose `arguments` is the JSON string of
   `{"input": <input>}`; `custom_tool_call_output` becomes a `function_call_output`; every other field is kept. Dropping them would hide
   from the model what it already did in the session, and the converted pair is accepted by both servers (probed). The freeform text is
@@ -15666,7 +15667,10 @@ accepted, including `phase`, developer messages and `custom`/`namespace`/`web_se
 
 **Consequences and limits.**
 
-- A converted call names a tool (`exec`) that the local model's current tool list may not contain; it is history, not a callable tool.
+- A converted call names a tool that the local model's current tool list may not contain (in the triggering session Codex's
+  freeform `exec`); it is history, not a callable tool.
+- The local class is every non-vendor provider (ADR-105), so a LiteLLM or vLLM-SR target that fronts a vendor also gets these edits,
+  and a vLLM model with built-in browsing loses its own replayed `web_search_call` items (which vLLM rejects as input anyway).
 - Item types not probed (for example future hosted-tool records) still reach the local server unchanged and can fail the same way.
 - Vendor targets are unchanged: they accept these items.
 

@@ -505,7 +505,7 @@ func decodeRawItems(t *testing.T, body []byte) []map[string]json.RawMessage {
 
 func TestSanitizeSwitchHistoryLocalDropsCodexOnlyItems(t *testing.T) {
 	const msg = `{"type":"message","role":"user","content":"hi"}`
-	for _, typ := range []string{"additional_tools", "web_search_call", "item_reference"} {
+	for _, typ := range []string{"additional_tools", "web_search_call", "item_reference", "compaction"} {
 		t.Run(typ, func(t *testing.T) {
 			raw := []byte(`{"input":[` + msg + `,{"type":"` + typ + `","id":"x","tools":[]},` + msg + `]}`)
 			out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
@@ -640,5 +640,61 @@ func TestSanitizeSwitchHistoryOtherClassesLeaveCodexItemsAlone(t *testing.T) {
 	out, dropped, stripped, converted := sanitizeSwitchHistory(raw, "openai_chat", switchClassLocal)
 	if dropped+stripped+converted != 0 || &out[0] != &raw[0] {
 		t.Fatalf("other flavor must be untouched")
+	}
+}
+
+// A compaction item from a vendor session carries an opaque blob a local server
+// cannot read; it is dropped like the other Codex-only items (the blob alone
+// already trips the gate).
+func TestSanitizeSwitchHistoryLocalDropsVendorCompaction(t *testing.T) {
+	raw := []byte(`{"input":[{"type":"compaction","encrypted_content":"gAAAAAB0123"},{"type":"message","role":"user","content":"hi"}]}`)
+	out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if dropped != 1 || stripped != 0 || converted != 0 {
+		t.Fatalf("counts = %d/%d/%d, want 1/0/0", dropped, stripped, converted)
+	}
+	if got := itemTypes(decodeList(t, out, "input")); !equalStrings(got, []string{"message"}) {
+		t.Fatalf("types = %v", got)
+	}
+}
+
+// A Codex item type nested below the top level costs one parse, but nothing
+// below the top-level input items is edited, so the same slice comes back.
+func TestSanitizeSwitchHistoryLocalNestedCodexTypeIsNoOp(t *testing.T) {
+	raw := []byte(`{"input":[{"type":"message","role":"user","content":[{"type":"custom_tool_call","text":"x"}]}]}`)
+	before := switchHistoryParses.Load()
+	out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if dropped+stripped+converted != 0 || &out[0] != &raw[0] {
+		t.Fatalf("nested type must not edit: counts %d/%d/%d", dropped, stripped, converted)
+	}
+	if switchHistoryParses.Load() != before+1 {
+		t.Fatal("expected exactly one parse for the nested gate hit")
+	}
+}
+
+// The type value quoted inside a JSON string is escaped, so the gate does not
+// see it and the body is not parsed at all.
+func TestSanitizeSwitchHistoryLocalEscapedTypeInStringNotParsed(t *testing.T) {
+	raw := []byte(`{"input":[{"type":"message","role":"user","content":"{\"type\":\"additional_tools\"}"}]}`)
+	before := switchHistoryParses.Load()
+	out, _, _, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if &out[0] != &raw[0] || switchHistoryParses.Load() != before {
+		t.Fatal("an escaped type value inside a string must not trip the gate")
+	}
+}
+
+// Once a Codex item opens the body, the local rule also drops the server's own
+// reasoning items that carry no readable text (llama.cpp emits them with an
+// empty encrypted_content); items with text stay.
+func TestSanitizeSwitchHistoryLocalCodexItemAlsoAppliesReasoningRule(t *testing.T) {
+	raw := []byte(`{"input":[{"type":"additional_tools","tools":[]},` +
+		`{"type":"reasoning","encrypted_content":"","summary":[]},` +
+		`{"type":"reasoning","encrypted_content":"","content":[{"type":"reasoning_text","text":"keep"}],"summary":[]},` +
+		`{"type":"message","role":"user","content":"hi"}]}`)
+	out, dropped, _, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if dropped != 2 {
+		t.Fatalf("dropped = %d, want 2", dropped)
+	}
+	if got := itemTypes(decodeList(t, out, "input")); !equalStrings(got, []string{"reasoning", "message"}) {
+		t.Fatalf("types = %v", got)
 	}
 }
