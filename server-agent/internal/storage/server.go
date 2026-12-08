@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// Package storage is the storage-server role of the agent: it keeps binaries
+// as <binaries_dir>/<name>/<version>.<zip|tar.gz> and models as
+// <models_dir>/<category>/<name>/<rel_path>, with a local manifest per package
+// under .catalog and per-job staging under .staging. It consumes the
+// gateway's transfer document (transfer.Consumer). Every filesystem operation
+// below a storage directory goes through an os.Root opened once in New, and
+// every path is computed from validated segments, never taken from a document.
+package storage
+
+import (
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"op-ai-server-agent/internal/pkgfmt"
+	"op-ai-server-agent/internal/sample"
+	"op-ai-server-agent/internal/transfer"
+	"os"
+	"path"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const rescanInterval = 5 * time.Minute
+
+// Error codes carried in a job report.
+const errDeleteFailed = "storage.delete_failed"
+
+// Options configures a Server. An empty directory disables that half.
+type Options struct {
+	BinariesDir, ModelsDir string
+	ListenHost             string
+	ListenPort             int
+	HFTokenEnv, HFEndpoint string
+	MaxConcurrent          int
+	MaxTransferMbps        int
+	GetCertificate         func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	LeafLoaded             func() bool
+	Now                    func() time.Time
+}
+
+// Server is the storage role. It implements transfer.Consumer.
+type Server struct {
+	opts Options
+	bin  *os.Root
+	mod  *os.Root
+
+	listening atomic.Bool
+
+	mu       sync.Mutex
+	firstSet bool                          // the first document has been applied
+	jobIDs   map[string]struct{}           // upload/import jobs of the last document
+	jobs     map[string]transfer.JobReport // delete outcomes of jobs still in the document
+
+	invMu    sync.Mutex
+	inv      []sample.StoragePackageInventory
+	invHash  [sha256.Size]byte
+	invReady bool
+	invSent  bool
+	invSentH [sha256.Size]byte
+
+	stop chan struct{}
+	done chan struct{}
+	once sync.Once
+}
+
+var _ transfer.Consumer = (*Server)(nil)
+
+// New opens the configured storage directories (creating them and their
+// .staging and .catalog), scans the manifests and starts the periodic rescan.
+func New(opts Options) (*Server, error) {
+	if opts.BinariesDir == "" && opts.ModelsDir == "" {
+		return nil, errors.New("storage: no storage directory configured")
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	s := &Server{
+		opts:   opts,
+		jobIDs: map[string]struct{}{},
+		jobs:   map[string]transfer.JobReport{},
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+	var err error
+	if opts.BinariesDir != "" {
+		if s.bin, err = openStorageRoot(opts.BinariesDir); err != nil {
+			return nil, err
+		}
+	}
+	if opts.ModelsDir != "" {
+		if s.mod, err = openStorageRoot(opts.ModelsDir); err != nil {
+			if s.bin != nil {
+				_ = s.bin.Close()
+			}
+			return nil, err
+		}
+	}
+	s.rescan()
+	go s.rescanLoop()
+	return s, nil
+}
+
+func openStorageRoot(dir string) (*os.Root, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, sub := range []string{stagingDirName, catalogDirName} {
+		if err := r.MkdirAll(sub, 0o700); err != nil {
+			_ = r.Close()
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+// Close stops the rescan loop and closes the roots. It is idempotent.
+func (s *Server) Close() {
+	s.once.Do(func() {
+		close(s.stop)
+		<-s.done
+		if s.bin != nil {
+			_ = s.bin.Close()
+		}
+		if s.mod != nil {
+			_ = s.mod.Close()
+		}
+	})
+}
+
+func (s *Server) rescanLoop() {
+	defer close(s.done)
+	t := time.NewTicker(rescanInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-t.C:
+			s.rescan()
+		}
+	}
+}
+
+// roots returns the configured roots with their names.
+func (s *Server) roots() map[string]*os.Root {
+	m := map[string]*os.Root{}
+	if s.bin != nil {
+		m[rootBinaries] = s.bin
+	}
+	if s.mod != nil {
+		m[rootModels] = s.mod
+	}
+	return m
+}
+
+// Caps reports the storage capabilities and live state.
+func (s *Server) Caps() *sample.StorageCaps {
+	hf := false
+	if s.opts.HFTokenEnv != "" {
+		hf = os.Getenv(s.opts.HFTokenEnv) != ""
+	}
+	return &sample.StorageCaps{
+		BinariesDir:            s.opts.BinariesDir != "",
+		ModelsDir:              s.opts.ModelsDir != "",
+		ListenPort:             s.opts.ListenPort,
+		Listening:              s.listening.Load(),
+		TLS:                    s.opts.LeafLoaded != nil && s.opts.LeafLoaded(),
+		HFTokenConfigured:      hf,
+		MaxConcurrentTransfers: s.opts.MaxConcurrent,
+		MaxTransferMbps:        s.opts.MaxTransferMbps,
+	}
+}
+
+// Apply adopts a transfer document: it runs the deletes not yet answered,
+// drops outcomes of jobs that left the document and manages staging hygiene.
+// The first Apply is authoritative for staging: the driver never applies
+// before a real document is held.
+func (s *Server) Apply(doc transfer.Document) {
+	var st transfer.StorageSection
+	if doc.Storage != nil {
+		st = *doc.Storage
+	}
+	want := map[string]struct{}{}
+	for _, u := range st.Uploads {
+		want[u.JobID] = struct{}{}
+	}
+	for _, h := range st.HFImports {
+		want[h.JobID] = struct{}{}
+	}
+
+	s.mu.Lock()
+	first := !s.firstSet
+	s.firstSet = true
+	prev := s.jobIDs
+	s.jobIDs = want
+	// Forget delete outcomes whose job left the document.
+	inDoc := map[string]struct{}{}
+	for _, d := range st.Deletes {
+		inDoc[d.JobID] = struct{}{}
+	}
+	for id := range s.jobs {
+		if _, ok := inDoc[id]; !ok {
+			delete(s.jobs, id)
+		}
+	}
+	var todo []transfer.PackageDelete
+	for _, d := range st.Deletes {
+		if _, done := s.jobs[d.JobID]; !done {
+			todo = append(todo, d)
+		}
+	}
+	s.mu.Unlock()
+
+	if first {
+		s.sweepOrphanStaging(want)
+	} else {
+		for id := range prev {
+			if _, ok := want[id]; !ok {
+				s.removeStaging(id)
+			}
+		}
+	}
+
+	changed := false
+	for _, d := range todo {
+		rep := s.runDelete(d)
+		s.mu.Lock()
+		s.jobs[d.JobID] = rep
+		s.mu.Unlock()
+		changed = true
+	}
+	if changed {
+		s.rescan()
+	}
+}
+
+// Report returns the current job outcomes (stable order).
+func (s *Server) Report() transfer.Report {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	jobs := make([]transfer.JobReport, 0, len(s.jobs))
+	for _, j := range s.jobs {
+		jobs = append(jobs, j)
+	}
+	sort.Slice(jobs, func(i, k int) bool { return jobs[i].JobID < jobs[k].JobID })
+	return transfer.Report{Jobs: jobs}
+}
+
+// runDelete removes one package; an unknown package id is done (idempotent).
+func (s *Server) runDelete(d transfer.PackageDelete) transfer.JobReport {
+	fail := func(msg string) transfer.JobReport {
+		return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseFailed, ErrorCode: errDeleteFailed, ErrorMessage: msg}
+	}
+	if _, err := catalogPath(d.PackageID); err != nil {
+		return fail("invalid package id")
+	}
+	for name, root := range s.roots() {
+		e, ok, err := readCatalogEntry(root, d.PackageID)
+		if err != nil {
+			return fail("manifest unreadable")
+		}
+		if !ok {
+			continue
+		}
+		if err := deletePackage(root, name, e); err != nil {
+			slog.Warn("storage: package delete failed", "package", d.PackageID)
+			return fail("delete failed")
+		}
+		return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseDone}
+	}
+	return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseDone}
+}
+
+// deletePackage removes exactly the manifest's files, then empty directories up
+// to and including the package directory, then the manifest. A foreign file
+// keeps its directory (and everything above it) in place.
+func deletePackage(root *os.Root, rootName string, e catalogEntry) error {
+	if name, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version); err != nil || name != rootName {
+		return errUnsafePackage
+	}
+	pkgDir, rels, ok := e.fileRels()
+	if !ok {
+		return errUnsafePackage
+	}
+	for _, rel := range rels {
+		if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	// Deepest directories first; stop climbing at the first non-empty one.
+	dirs := map[string]struct{}{}
+	for _, rel := range rels {
+		for d := path.Dir(rel); len(d) > len(pkgDir) && d != "."; d = path.Dir(d) {
+			dirs[d] = struct{}{}
+		}
+	}
+	ordered := make([]string, 0, len(dirs)+1)
+	for d := range dirs {
+		ordered = append(ordered, d)
+	}
+	ordered = append(ordered, pkgDir)
+	sort.Slice(ordered, func(i, k int) bool { return len(ordered[i]) > len(ordered[k]) })
+	for _, d := range ordered {
+		// A non-empty or already-missing directory is simply left alone.
+		_ = root.Remove(d)
+	}
+	p, err := catalogPath(e.ID)
+	if err != nil {
+		return err
+	}
+	if err := root.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// sweepOrphanStaging removes every direct child of .staging named like a job id
+// whose job is not in want. Symlinks and non-directories are never followed.
+func (s *Server) sweepOrphanStaging(want map[string]struct{}) {
+	for _, root := range s.roots() {
+		d, err := root.Open(stagingDirName)
+		if err != nil {
+			continue
+		}
+		names, _ := d.Readdirnames(-1)
+		_ = d.Close()
+		for _, n := range names {
+			if _, keep := want[n]; keep {
+				continue
+			}
+			removeStagingDir(root, n)
+		}
+	}
+}
+
+// removeStaging removes the staging directory of one job in every root.
+func (s *Server) removeStaging(jobID string) {
+	for _, root := range s.roots() {
+		removeStagingDir(root, jobID)
+	}
+}
+
+func removeStagingDir(root *os.Root, jobID string) {
+	if !pkgfmt.ValidPackageID(jobID) {
+		return
+	}
+	p := stagingDirName + "/" + jobID
+	fi, err := root.Lstat(p)
+	if err != nil || !fi.IsDir() {
+		return
+	}
+	if err := root.RemoveAll(p); err != nil {
+		slog.Debug("storage: staging removal failed", "job", jobID)
+	}
+}
+
+// rescan rebuilds the on-disk inventory from the manifests.
+func (s *Server) rescan() {
+	inv := []sample.StoragePackageInventory{}
+	for name, root := range s.roots() {
+		for _, e := range listCatalog(root) {
+			if pn, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version); err != nil || pn != name {
+				continue
+			}
+			inv = append(inv, inventoryOf(root, e))
+		}
+	}
+	sort.Slice(inv, func(i, k int) bool { return inv[i].PackageID < inv[k].PackageID })
+	raw, _ := json.Marshal(inv)
+	h := sha256.Sum256(raw)
+	s.invMu.Lock()
+	s.inv, s.invHash, s.invReady = inv, h, true
+	s.invMu.Unlock()
+}
+
+func inventoryOf(root *os.Root, e catalogEntry) sample.StoragePackageInventory {
+	out := sample.StoragePackageInventory{PackageID: e.ID, Files: []sample.StorageFileInventory{}}
+	_, rels, ok := e.fileRels()
+	for i, f := range e.Files {
+		size := int64(-1)
+		if ok {
+			if fi, err := root.Lstat(rels[i]); err == nil && fi.Mode().IsRegular() {
+				size = fi.Size()
+			}
+		}
+		out.Files = append(out.Files, sample.StorageFileInventory{RelPath: f.RelPath, Size: size})
+	}
+	return out
+}
+
+// PendingInventory returns the inventory to attach to the next sample, or nil
+// when it equals what was last delivered (the binaryInventory.pending
+// contract). The func records the delivery once the sample was accepted.
+func (s *Server) PendingInventory() (*[]sample.StoragePackageInventory, func()) {
+	s.invMu.Lock()
+	defer s.invMu.Unlock()
+	if !s.invReady || (s.invSent && s.invSentH == s.invHash) {
+		return nil, func() { /* nothing attached */ }
+	}
+	list := append([]sample.StoragePackageInventory{}, s.inv...)
+	h := s.invHash
+	return &list, func() {
+		s.invMu.Lock()
+		s.invSent, s.invSentH = true, h
+		s.invMu.Unlock()
+	}
+}
+
+// ResendInventory makes the next sample carry the inventory again.
+func (s *Server) ResendInventory() {
+	s.invMu.Lock()
+	s.invSent = false
+	s.invMu.Unlock()
+}

@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -25,6 +26,8 @@ import (
 	"op-ai-server-agent/internal/helper"
 	"op-ai-server-agent/internal/hostpower"
 	"op-ai-server-agent/internal/proxy"
+	"op-ai-server-agent/internal/storage"
+	"op-ai-server-agent/internal/transfer"
 	"slices"
 
 	// runtimectl is internal/runtime. main.go itself imports no stdlib
@@ -37,6 +40,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -348,7 +352,49 @@ func main() {
 		proxyManager.SetLocalUpstream(drv.LocalRouter)
 	}
 
+	// Storage-server role: the transfer driver exists only when a consumer does
+	// (today: the storage server). Its gate is Agent.TransferGate, but the Agent
+	// is built after Deps, so the gate reads a late-bound pointer and stays
+	// closed until it is set.
+	var agentRef atomic.Pointer[agent.Agent]
+	if cfg.StorageConfigured() {
+		leaf := proxy.NewLeafHolder(cfg.CertDir)
+		var getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+		var leafLoaded func() bool
+		if cfg.CertDir != "" {
+			if err := leaf.Reload(); err != nil {
+				slog.Debug("storage: no gateway-issued leaf yet")
+			}
+			getCert, leafLoaded = leaf.GetCertificate, leaf.Loaded
+		}
+		storageSrv, err := storage.New(storage.Options{
+			BinariesDir:     cfg.StorageBinariesDir,
+			ModelsDir:       cfg.StorageModelsDir,
+			ListenHost:      cfg.StorageListen,
+			ListenPort:      cfg.StorageListenPort,
+			HFTokenEnv:      cfg.StorageHFTokenEnv,
+			HFEndpoint:      cfg.StorageHFEndpoint,
+			MaxConcurrent:   cfg.StorageMaxConcurrentTransfers,
+			MaxTransferMbps: cfg.StorageMaxTransferMbps,
+			GetCertificate:  getCert,
+			LeafLoaded:      leafLoaded,
+		})
+		if err != nil {
+			slog.Error("storage server disabled", "error", err)
+			os.Exit(1)
+		}
+		defer storageSrv.Close()
+		transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), nil)
+		gate := func(ctx context.Context) bool {
+			ag := agentRef.Load()
+			return ag != nil && ag.TransferGate()(ctx)
+		}
+		deps.Transfers = transfer.NewDriver(transferSrc, gate, storageSrv)
+		deps.Storage = storageSrv
+	}
+
 	a := agent.NewFromDeps(cfg, deps)
+	agentRef.Store(a)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

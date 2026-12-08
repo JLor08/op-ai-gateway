@@ -767,6 +767,15 @@ type transferDriver interface {
 	Report() (json.RawMessage, bool)
 }
 
+// storageHook is the optional storage-server role: its capabilities and live
+// state travel on every sample, its package inventory as a delta (the
+// binaryInventory.pending contract). *storage.Server satisfies it.
+type storageHook interface {
+	Caps() *sample.StorageCaps
+	PendingInventory() (*[]sample.StoragePackageInventory, func())
+	ResendInventory()
+}
+
 // transferWaker is the optional interface a poster may implement to deliver
 // the transfer document's doorbell: a pushed transfer_config document or a nil
 // payload on every (re)connect. Only *client.WSSender implements it.
@@ -1080,6 +1089,7 @@ type Agent struct {
 	// does not support them), and transferSync is the single-flight state of
 	// triggerTransferSync, the same type and rules as runtimeSync.
 	transfers      transferDriver
+	storage        storageHook
 	transferWake   <-chan json.RawMessage
 	transferPoster transferReportPoster
 	transferSync   runtimeSyncState
@@ -1215,6 +1225,9 @@ type Deps struct {
 	// Transfers is the storage-transfer hook (nil = feature absent; assign only
 	// a proven-non-nil value). Its gate is Agent.TransferGate.
 	Transfers transferDriver
+	// Storage is the storage-server role (nil = absent; assign only a
+	// proven-non-nil value).
+	Storage storageHook
 	// HostInfo receives each collect cycle's device totals and available RAM
 	// for runtime admission (see hostInfoSink). Same typed-nil caveat as
 	// TrustSync: assign only a proven-non-nil value (main.go's
@@ -1324,6 +1337,7 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 		a.runtimeWake = w.RuntimeUpdates()
 	}
 	a.transfers = d.Transfers
+	a.storage = d.Storage
 	if w, ok := d.Poster.(transferWaker); ok && d.Transfers != nil {
 		a.transferWake = w.TransferUpdates()
 	}
@@ -1490,6 +1504,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.sendSystemReport(ctx)
 			a.resendRuntimeReport(ctx)
 			a.resendBinaries()
+			a.resendStorageInventory()
 			a.resendInterfaces()
 		case <-certTickerC:
 			a.triggerCertSync(ctx)
@@ -1506,6 +1521,7 @@ func (a *Agent) Run(ctx context.Context) error {
 				// A nil wake is the transport's (re)connect: whatever was
 				// in flight on the old connection may never have arrived.
 				a.resendBinaries()
+				a.resendStorageInventory()
 				a.resendInterfaces()
 			}
 			a.triggerRuntimeSync(ctx, data)
@@ -1548,6 +1564,14 @@ func (a *Agent) Run(ctx context.Context) error {
 func (a *Agent) resendBinaries() {
 	if a.binaries != nil {
 		a.binaries.resend()
+	}
+}
+
+// resendStorageInventory makes the next sample carry the storage package
+// inventory again; a no-op without the storage role.
+func (a *Agent) resendStorageInventory() {
+	if a.storage != nil {
+		a.storage.ResendInventory()
 	}
 }
 
@@ -3265,6 +3289,11 @@ func (a *Agent) collectOnce(ctx context.Context) {
 	if a.binaries != nil {
 		s.Binaries, binDelivered = a.binaries.pending()
 	}
+	storageDelivered := func() { /* no storage inventory is attached, so there is no delivery to record */ }
+	if a.storage != nil {
+		s.Storage = a.storage.Caps()
+		s.StorageInventory, storageDelivered = a.storage.PendingInventory()
+	}
 	ifaceDelivered := func() { /* no interface list is attached, so there is no delivery to record */ }
 	if a.netifCollector != nil && a.ifaces != nil {
 		a.ifaces.refresh(ctx, a.netifCollector)
@@ -3278,6 +3307,7 @@ func (a *Agent) collectOnce(ctx context.Context) {
 		slog.Warn("telemetry push failed", "err", err)
 	} else {
 		binDelivered()
+		storageDelivered()
 		ifaceDelivered()
 		slog.Debug("telemetry pushed")
 	}

@@ -56,6 +56,8 @@ var allowedDeps = map[string][]string{
 		"internal/hostpower",
 		"internal/proxy",
 		"internal/runtime",
+		"internal/storage",
+		"internal/transfer",
 		"internal/trust",
 	},
 	"internal/agent": {
@@ -103,7 +105,12 @@ var allowedDeps = map[string][]string{
 		"internal/gwapi",
 		"internal/wslentry",
 	},
-	"internal/sample":   {},
+	"internal/sample": {},
+	"internal/storage": {
+		"internal/pkgfmt",
+		"internal/sample",
+		"internal/transfer",
+	},
 	"internal/transfer": {"internal/gwapi"},
 	"internal/trust": {
 		"internal/certfiles",
