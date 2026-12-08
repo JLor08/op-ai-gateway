@@ -323,42 +323,8 @@ func TestInspectRefusesHostileArchives(t *testing.T) {
 	})
 
 	t.Run("zip header lies about size", func(t *testing.T) {
-		// The headers claim 1 KiB; the deflate stream inflates to 1 MiB.
-		payload := bytes.Repeat([]byte{0}, 1<<20)
-		var comp bytes.Buffer
-		fw, err := flate.NewWriter(&comp, flate.BestCompression)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := fw.Write(payload); err != nil {
-			t.Fatal(err)
-		}
-		if err := fw.Close(); err != nil {
-			t.Fatal(err)
-		}
-		var buf bytes.Buffer
-		zw := zip.NewWriter(&buf)
-		w, err := zw.CreateRaw(&zip.FileHeader{
-			Name:               "bomb",
-			Method:             zip.Deflate,
-			CRC32:              crc32.ChecksumIEEE(payload),
-			CompressedSize64:   uint64(comp.Len()),
-			UncompressedSize64: 1024,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := w.Write(comp.Bytes()); err != nil {
-			t.Fatal(err)
-		}
-		if err := zw.Close(); err != nil {
-			t.Fatal(err)
-		}
-		p := filepath.Join(t.TempDir(), "bomb.zip")
-		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		_, err = Inspect(p, FormatZip, Limits{MaxEntries: 10, MaxUnpackedBytes: 64 << 10})
+		p := lyingBombZip(t)
+		_, err := Inspect(p, FormatZip, Limits{MaxEntries: 10, MaxUnpackedBytes: 64 << 10})
 		wantCode(t, err, "archive.too_large")
 	})
 
@@ -1271,4 +1237,45 @@ func TestInspectZipRootEntry(t *testing.T) {
 			wantCode(t, err, "archive.unsafe_path")
 		})
 	}
+}
+
+// lyingBombZip is a zip whose headers claim 1 KiB while the deflate stream
+// inflates to 1 MiB.
+func lyingBombZip(t *testing.T) string {
+	t.Helper()
+	payload := bytes.Repeat([]byte{0}, 1<<20)
+	var comp bytes.Buffer
+	fw, err := flate.NewWriter(&comp, flate.BestCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := fw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.CreateRaw(&zip.FileHeader{
+		Name:               "bomb",
+		Method:             zip.Deflate,
+		CRC32:              crc32.ChecksumIEEE(payload),
+		CompressedSize64:   uint64(comp.Len()),
+		UncompressedSize64: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(comp.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "bomb.zip")
+	if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

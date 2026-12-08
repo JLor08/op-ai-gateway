@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -153,6 +154,7 @@ type inspector struct {
 	dirs    map[string]string   // lower-cased -> exact cleaned path of directories
 	listed  map[string]struct{} // exact paths of directories already in the listing
 	ex      *extractor          // non-nil: write accepted entries (see Extract)
+	ctx     context.Context     // non-nil: checked per entry and while copying
 }
 
 func newInspector(format string, lim Limits) *inspector {
@@ -223,6 +225,11 @@ func cleanName(raw string) (string, error) {
 }
 
 func (in *inspector) begin() error {
+	if in.ctx != nil {
+		if err := in.ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if in.seen >= in.lim.MaxEntries {
 		return archiveErr(CodeTooManyEntries, "", fmt.Sprintf("more than %d entries", in.lim.MaxEntries))
 	}
@@ -301,10 +308,20 @@ func (in *inspector) addFileEntry(p string, exec, scanDescriptorSig bool, r io.R
 		if out, err = in.ex.create(p, exec); err != nil {
 			return err
 		}
-		sink = &sinkWriter{w: out}
+		// The probe byte copyCapped reads past the limit must not reach disk.
+		sink = &sinkWriter{w: &capWriter{w: out, left: remaining}}
 		writers = append(writers, sink)
 	}
+	if in.ctx != nil {
+		r = &ctxReader{ctx: in.ctx, r: r}
+	}
 	n, err := copyCapped(io.MultiWriter(writers...), r, remaining)
+	if err != nil && in.ctx != nil && in.ctx.Err() != nil {
+		if out != nil {
+			_ = out.Close()
+		}
+		return in.ctx.Err()
+	}
 	if out != nil {
 		cerr := out.Close()
 		switch {

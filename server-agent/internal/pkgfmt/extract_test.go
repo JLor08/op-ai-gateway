@@ -5,6 +5,7 @@ package pkgfmt
 
 import (
 	"archive/tar"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -64,7 +66,7 @@ func TestExtractWritesTreeWithModes(t *testing.T) {
 	for _, b := range archiveBuilders {
 		t.Run(b.format, func(t *testing.T) {
 			root, dir := openRoot(t)
-			if err := Extract(b.build(t, entries), b.format, root, wantFor(entries), DefaultLimits); err != nil {
+			if err := Extract(context.Background(), b.build(t, entries), b.format, root, wantFor(entries), DefaultLimits); err != nil {
 				t.Fatal(err)
 			}
 			for name, body := range map[string]string{"bin/server": "exe-bytes", "lib/deep/x.dat": "data", "tool": "t"} {
@@ -96,14 +98,51 @@ func TestExtractRefusesHostileArchive(t *testing.T) {
 				continue
 			}
 			t.Run(b.format+"/"+c.name, func(t *testing.T) {
-				root, dir := openRoot(t)
-				want := wantFor(c.entries)
-				err := Extract(b.build(t, c.entries), b.format, root, want, DefaultLimits)
+				parent := t.TempDir()
+				dir := filepath.Join(parent, "dst")
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				root, err := os.OpenRoot(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer root.Close()
+				err = Extract(context.Background(), b.build(t, c.entries), b.format, root, wantFor(c.entries), DefaultLimits)
 				wantCode(t, err, c.code)
-				// Escaping names (../x, absolute) never reach the filesystem: the
-				// os.Root and the name rules refuse them before any write.
-				if _, statErr := os.Lstat(filepath.Join(filepath.Dir(dir), "x")); statErr == nil && c.code == CodeUnsafePath {
-					t.Errorf("file escaped dst")
+
+				// Inside dst only what the archive named before the refusal may
+				// exist (a file, or an ancestor directory of one), and nothing
+				// exists beside dst.
+				allowed := map[string]int{}
+				for _, e := range c.entries {
+					for p := path.Clean(e.name); p != "." && p != "/"; p = path.Dir(p) {
+						allowed[p] = max(allowed[p], len(e.body))
+					}
+				}
+				walkErr := filepath.WalkDir(parent, func(p string, d fs.DirEntry, err error) error {
+					if err != nil {
+						return err
+					}
+					rel, _ := filepath.Rel(parent, p)
+					rel = filepath.ToSlash(rel)
+					switch {
+					case rel == "." || rel == "dst":
+					case !strings.HasPrefix(rel, "dst/"):
+						t.Errorf("%q exists outside dst", rel)
+					default:
+						in := strings.TrimPrefix(rel, "dst/")
+						maxLen, ok := allowed[in]
+						if !ok {
+							t.Errorf("unexpected %q inside dst", in)
+						} else if info, _ := d.Info(); info != nil && !d.IsDir() && info.Size() > int64(maxLen) {
+							t.Errorf("%q grew to %d bytes", in, info.Size())
+						}
+					}
+					return nil
+				})
+				if walkErr != nil {
+					t.Fatal(walkErr)
 				}
 			})
 		}
@@ -122,7 +161,7 @@ func TestExtractDoesNotFollowPlantedSymlink(t *testing.T) {
 			if err := os.Symlink(outside, filepath.Join(dir, "link")); err != nil {
 				t.Fatal(err)
 			}
-			err := Extract(b.build(t, entries), b.format, root, wantFor(entries), DefaultLimits)
+			err := Extract(context.Background(), b.build(t, entries), b.format, root, wantFor(entries), DefaultLimits)
 			if err == nil {
 				t.Fatal("extraction through a planted symlink succeeded")
 			}
@@ -157,7 +196,7 @@ func TestExtractListingMismatch(t *testing.T) {
 		for _, b := range archiveBuilders {
 			t.Run(b.format+"/"+name, func(t *testing.T) {
 				root, _ := openRoot(t)
-				err := Extract(b.build(t, entries), b.format, root, want, DefaultLimits)
+				err := Extract(context.Background(), b.build(t, entries), b.format, root, want, DefaultLimits)
 				wantCode(t, err, CodeListingMismatch)
 			})
 		}
@@ -172,7 +211,7 @@ func TestExtractNeverOverwrites(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "a"), []byte("old"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			err := Extract(b.build(t, entries), b.format, root, wantFor(entries), DefaultLimits)
+			err := Extract(context.Background(), b.build(t, entries), b.format, root, wantFor(entries), DefaultLimits)
 			if !errors.Is(err, fs.ErrExist) {
 				t.Fatalf("err = %v, want fs.ErrExist", err)
 			}
@@ -186,9 +225,98 @@ func TestExtractNeverOverwrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			es := []fixtureEntry{reg("d/x", "x")}
-			err := Extract(b.build(t, es), b.format, root, wantFor(es), DefaultLimits)
+			err := Extract(context.Background(), b.build(t, es), b.format, root, wantFor(es), DefaultLimits)
 			if !errors.Is(err, fs.ErrExist) {
 				t.Fatalf("err = %v, want fs.ErrExist", err)
+			}
+		})
+	}
+}
+
+func TestExtractSizeCapNeverWritesPastLimit(t *testing.T) {
+	entries := []fixtureEntry{reg("big", strings.Repeat("z", 100))}
+	lim := Limits{MaxEntries: 10, MaxUnpackedBytes: 40}
+	for _, b := range archiveBuilders {
+		t.Run(b.format, func(t *testing.T) {
+			root, dir := openRoot(t)
+			err := Extract(context.Background(), b.build(t, entries), b.format, root, wantFor(entries), lim)
+			wantCode(t, err, CodeTooLarge)
+			if st, err := os.Stat(filepath.Join(dir, "big")); err == nil && st.Size() > lim.MaxUnpackedBytes {
+				t.Fatalf("file is %d bytes, limit %d", st.Size(), lim.MaxUnpackedBytes)
+			}
+		})
+	}
+}
+
+func TestExtractRefusesZipHeaderLyingAboutSize(t *testing.T) {
+	root, dir := openRoot(t)
+	lim := Limits{MaxEntries: 10, MaxUnpackedBytes: 64 << 10}
+	err := Extract(context.Background(), lyingBombZip(t), FormatZip, root, []Entry{{Path: "bomb", Size: 1024}}, lim)
+	wantCode(t, err, CodeTooLarge)
+	if st, err := os.Stat(filepath.Join(dir, "bomb")); err == nil && st.Size() > lim.MaxUnpackedBytes {
+		t.Fatalf("file is %d bytes, limit %d", st.Size(), lim.MaxUnpackedBytes)
+	}
+}
+
+func TestExtractAcceptsZipEmptyDotRoot(t *testing.T) {
+	file := bsdtarEntry(t, "./README.txt", 0o100644, []byte("hello\n"))
+	p := filepath.Join(t.TempDir(), "a.zip")
+	if err := os.WriteFile(p, rawZip([]rawEntry{bsdtarEntry(t, "./", 0o040755, nil), file}, false, false), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Inspect(p, FormatZip, DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, dir := openRoot(t)
+	if err := Extract(context.Background(), p, FormatZip, root, l.Entries, DefaultLimits); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "README.txt")); err != nil || string(got) != "hello\n" {
+		t.Fatalf("README.txt = %q, %v", got, err)
+	}
+}
+
+// afterNChecks is a context that reports cancellation from its n-th Err call
+// on, which cancels an extraction deterministically in the middle.
+type afterNChecks struct {
+	context.Context
+	n int
+}
+
+func (c *afterNChecks) Err() error {
+	c.n--
+	if c.n < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestExtractCancellation(t *testing.T) {
+	entries := []fixtureEntry{reg("a", "1"), reg("b", "2"), reg("c", "3"), reg("d", "4")}
+	for _, b := range archiveBuilders {
+		t.Run(b.format+"/before start", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			root, dir := openRoot(t)
+			err := Extract(ctx, b.build(t, entries), b.format, root, wantFor(entries), DefaultLimits)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v", err)
+			}
+			if got, _ := os.ReadDir(dir); len(got) != 0 {
+				t.Errorf("wrote %d entries after cancellation", len(got))
+			}
+		})
+		t.Run(b.format+"/mid extraction", func(t *testing.T) {
+			ctx := &afterNChecks{Context: context.Background(), n: 4}
+			root, dir := openRoot(t)
+			err := Extract(ctx, b.build(t, entries), b.format, root, wantFor(entries), DefaultLimits)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, want context.Canceled", err)
+			}
+			got, _ := os.ReadDir(dir)
+			if len(got) == 0 || len(got) >= len(entries) {
+				t.Errorf("%d of %d entries written, want a partial extraction", len(got), len(entries))
 			}
 		})
 	}

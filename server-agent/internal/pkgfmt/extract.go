@@ -4,12 +4,14 @@
 package pkgfmt
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path"
+	"runtime"
 )
 
 // Extract writes the archive's directories and files below dst. It runs the
@@ -23,8 +25,11 @@ import (
 // included) is an error, files are created with O_EXCL, and links are never
 // created. Unix permission bits are kept for the owner-execute bit only: an
 // executable entry is written 0755, every other file 0644, directories 0755.
-// On any error files written so far stay; the caller owns the cleanup of dst.
-func Extract(archivePath, format string, dst *os.Root, want []Entry, lim Limits) error {
+// ctx is checked before every entry and while file data is copied; a
+// cancelled extraction returns ctx.Err(). On any error files written so far
+// stay; the caller owns the cleanup of dst. No file grows past
+// lim.MaxUnpackedBytes.
+func Extract(ctx context.Context, archivePath, format string, dst *os.Root, want []Entry, lim Limits) error {
 	if format != FormatZip && format != FormatTarGz {
 		return archiveErr(CodeFormat, "", fmt.Sprintf("unsupported archive format %q", format))
 	}
@@ -38,6 +43,7 @@ func Extract(archivePath, format string, dst *os.Root, want []Entry, lim Limits)
 		return fmt.Errorf("pkgfmt: stat archive: %w", stripPath(err))
 	}
 	in := newInspector(format, lim)
+	in.ctx = ctx
 	in.ex = &extractor{
 		dst:  dst,
 		want: make(map[string]Entry, len(want)),
@@ -53,6 +59,9 @@ func Extract(archivePath, format string, dst *os.Root, want []Entry, lim Limits)
 		err = in.tarGz(io.NewSectionReader(f, 0, st.Size()))
 	}
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		return err
 	}
 	return in.ex.finish()
@@ -98,6 +107,12 @@ func (x *extractor) ensureDir(p string) error {
 	}
 	if err := x.dst.Mkdir(p, 0o755); err != nil {
 		return fmt.Errorf("pkgfmt: extract: create directory: %w", stripPath(err))
+	}
+	// The process umask may have narrowed the mode.
+	if runtime.GOOS != "windows" {
+		if err := x.dst.Chmod(p, 0o755); err != nil {
+			return fmt.Errorf("pkgfmt: extract: set directory mode: %w", stripPath(err))
+		}
 	}
 	x.made[p] = struct{}{}
 	return nil
@@ -172,4 +187,40 @@ func (s *sinkWriter) Write(p []byte) (int, error) {
 	n, err := s.w.Write(p)
 	s.err = err
 	return n, err
+}
+
+// capWriter writes at most left bytes and silently drops the rest.
+type capWriter struct {
+	w    io.Writer
+	left int64
+}
+
+func (c *capWriter) Write(p []byte) (int, error) {
+	if c.left < 0 {
+		c.left = 0
+	}
+	n := int64(len(p))
+	if n > c.left {
+		n = c.left
+	}
+	c.left -= n
+	if n > 0 {
+		if _, err := c.w.Write(p[:n]); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+// ctxReader fails reads once the context is done.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
