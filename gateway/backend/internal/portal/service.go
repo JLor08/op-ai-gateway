@@ -4955,42 +4955,55 @@ func (s *Service) ServerAdminGroupCandidates(ctx context.Context, principal auth
 	if err != nil {
 		return nil, err
 	}
-	var groups []store.UserGroup
-	if isSystem(principal) {
-		all, err := s.groups.ListUserGroupsByTier(ctx, store.GroupTierAdmin)
-		if err != nil {
-			return nil, err
-		}
-		groups = all
-	} else {
-		manageGroups, err := s.manageGroupsForRoles(ctx, principal, roles)
-		if err != nil {
-			return nil, err
-		}
-		for gid := range manageGroups {
-			g, err := s.groups.UserGroupByID(ctx, gid)
-			if err != nil {
-				// linked group vanished between the enumeration and this
-				// lookup; skip rather than fail the whole candidate list.
-				continue
-			}
-			groups = append(groups, g)
-		}
+	groups, err := s.candidateAdminGroups(ctx, principal, roles)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]AdminGroupCandidateDTO, 0, len(groups))
 	for _, g := range groups {
-		parentName := ""
-		if g.ParentGroupID != "" {
-			if parent, err := s.groups.UserGroupByID(ctx, g.ParentGroupID); err == nil {
-				parentName = parent.Name
-			}
-		}
 		out = append(out, AdminGroupCandidateDTO{
-			ID: g.ID, Name: g.Name, ParentGroupID: g.ParentGroupID, ParentGroupName: parentName,
+			ID: g.ID, Name: g.Name, ParentGroupID: g.ParentGroupID, ParentGroupName: s.parentGroupName(ctx, g),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// candidateAdminGroups lists the admin-tier groups the principal may link a
+// server into: every one for system scope, else those they manage for every
+// role in roles (a group that vanished since the enumeration is skipped).
+func (s *Service) candidateAdminGroups(ctx context.Context, principal auth.Token, roles []string) ([]store.UserGroup, error) {
+	if isSystem(principal) {
+		return s.groups.ListUserGroupsByTier(ctx, store.GroupTierAdmin)
+	}
+	manageGroups, err := s.manageGroupsForRoles(ctx, principal, roles)
+	if err != nil {
+		return nil, err
+	}
+	var groups []store.UserGroup
+	for gid := range manageGroups {
+		g, err := s.groups.UserGroupByID(ctx, gid)
+		if err != nil {
+			// linked group vanished between the enumeration and this
+			// lookup; skip rather than fail the whole candidate list.
+			continue
+		}
+		groups = append(groups, g)
+	}
+	return groups, nil
+}
+
+// parentGroupName is the name of g's parent group ("" when it has none or the
+// lookup fails).
+func (s *Service) parentGroupName(ctx context.Context, g store.UserGroup) string {
+	if g.ParentGroupID == "" {
+		return ""
+	}
+	parent, err := s.groups.UserGroupByID(ctx, g.ParentGroupID)
+	if err != nil {
+		return ""
+	}
+	return parent.Name
 }
 
 // AdminGroupCandidateDTO is a no-leak reference to an admin-tier group the
