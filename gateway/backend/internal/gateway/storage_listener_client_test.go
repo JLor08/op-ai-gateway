@@ -6,6 +6,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -32,6 +33,8 @@ type fakeListener struct {
 	put   func(w http.ResponseWriter, r *http.Request)
 	hits  atomic.Int32
 	query atomic.Value // last raw query of a PUT
+	// statusDelay holds back the status answer (nanoseconds).
+	statusDelay atomic.Int64
 }
 
 func newFakeListener(t *testing.T) *fakeListener {
@@ -53,6 +56,7 @@ func newFakeListener(t *testing.T) *fakeListener {
 			listenerJSON(w, http.StatusUnauthorized, `{"code":"upload.unauthorized"}`)
 			return
 		}
+		time.Sleep(time.Duration(l.statusDelay.Load()))
 		listenerJSON(w, http.StatusOK, `{"files":[{"rel_path":"a.gguf","received_bytes":4,"complete":false}],"state":"receiving"}`)
 	})
 	l.srv = httptest.NewTLSServer(mux)
@@ -399,4 +403,220 @@ func TestUploadCreateEndpointErrors(t *testing.T) {
 	if rec = doGroupReqRecorder(t, env.srv, env.owner, http.MethodGet, path, nil); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET uploads = %d", rec.Code)
 	}
+}
+
+// notingPortal records the upload chunks the relay notes.
+type notingPortal struct {
+	portal.API
+	mu    sync.Mutex
+	noted []string
+}
+
+func (n *notingPortal) NoteUploadChunk(jobID string, at time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.noted = append(n.noted, jobID)
+	n.API.NoteUploadChunk(jobID, at)
+}
+
+func (n *notingPortal) notes() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.noted...)
+}
+
+func TestUploadChunkNotesIdleTimerOnlyOnSuccess(t *testing.T) {
+	env := newUploadRelayEnv(t, "example.com")
+	np := &notingPortal{API: env.srv.Portal}
+	env.srv.Portal = np
+	env.listener.put = func(w http.ResponseWriter, _ *http.Request) {
+		listenerJSON(w, http.StatusConflict, `{"code":"upload.offset_mismatch","received_bytes":0}`)
+	}
+	if rec := env.putChunk(t, env.owner, "offset=3", strings.NewReader("abc"), 3); rec.Code != http.StatusConflict {
+		t.Fatalf("mismatch = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := np.notes(); len(got) != 0 {
+		t.Fatalf("a refused chunk fed the idle timer: %v", got)
+	}
+	env.listener.put = func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		listenerJSON(w, http.StatusOK, `{"received_bytes":3,"complete":false}`)
+	}
+	if rec := env.putChunk(t, env.owner, "offset=0", strings.NewReader("abc"), 3); rec.Code != http.StatusOK {
+		t.Fatalf("chunk = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := np.notes(); len(got) != 1 || got[0] != "sjb_up" {
+		t.Fatalf("noted chunks = %v", got)
+	}
+}
+
+func TestUploadChunkPlaintextLoopback(t *testing.T) {
+	env := newUploadRelayEnv(t, "example.com")
+	var auth atomic.Value
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth.Store(r.Header.Get("Authorization"))
+		_, _ = io.Copy(io.Discard, r.Body)
+		listenerJSON(w, http.StatusOK, `{"received_bytes":3,"complete":true}`)
+	}))
+	t.Cleanup(plain.Close)
+	_, p, _ := net.SplitHostPort(strings.TrimPrefix(plain.URL, "http://"))
+	port, _ := strconv.Atoi(p)
+	env.setCaps(t, port, false) // plaintext: allowed only because the dial host is loopback
+	rec := env.putChunk(t, env.owner, "offset=0", strings.NewReader("abc"), 3)
+	if rec.Code != http.StatusOK || auth.Load() != "Bearer "+uploadTestSecret {
+		t.Fatalf("plaintext relay = %d %s (auth %v)", rec.Code, rec.Body.String(), auth.Load())
+	}
+}
+
+func TestStorageListenerTransportCacheIsBoundedLRU(t *testing.T) {
+	c := newStorageListenerClient(func(context.Context) (string, error) { return "", nil })
+	ctx := context.Background()
+	target := func(i int) portal.StorageListenerTarget {
+		return portal.StorageListenerTarget{TLS: true, ServerName: "s" + strconv.Itoa(i) + ".example.test"}
+	}
+	first, err := c.transport(ctx, target(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < storageListenerMaxTransports; i++ {
+		if _, err := c.transport(ctx, target(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A hit on the oldest makes it the most recently used ...
+	if again, _ := c.transport(ctx, target(0)); again != first {
+		t.Fatal("a cached transport was rebuilt")
+	}
+	// ... so the next new key evicts target(1) instead.
+	if _, err := c.transport(ctx, target(storageListenerMaxTransports)); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.transports) != storageListenerMaxTransports || len(c.order) != storageListenerMaxTransports {
+		t.Fatalf("cache holds %d transports, %d keys; want %d", len(c.transports), len(c.order), storageListenerMaxTransports)
+	}
+	if again, _ := c.transport(ctx, target(0)); again != first {
+		t.Fatal("the recently used transport was evicted")
+	}
+	if _, ok := c.transports[storageTransportKey{serverName: target(1).ServerName, bundle: sha256.Sum256(nil)}]; ok {
+		t.Fatal("the least recently used transport survived")
+	}
+	// Another CA bundle is another transport for the same name.
+	c.caBundle = func(context.Context) (string, error) { return "other bundle", nil }
+	if other, _ := c.transport(ctx, target(0)); other == first {
+		t.Fatal("a rotated CA bundle reused the old transport")
+	}
+}
+
+// realServerEnv serves the gateway through a real http.Server with short
+// whole-request timeouts, standing in for the main server's 30 s ones.
+func realServerEnv(t *testing.T, env uploadRelayEnv, timeout time.Duration) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewUnstartedServer(env.srv)
+	ts.Config.ReadTimeout, ts.Config.WriteTimeout = timeout, timeout
+	ts.Start()
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func realRequest(t *testing.T, ts *httptest.Server, env uploadRelayEnv, method, path string, body io.Reader, n int64) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequest(method, ts.URL+path, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = n
+	req.AddCookie(env.owner)
+	req.Header.Set(csrfHeaderName, "1")
+	return ts.Client().Do(req)
+}
+
+// trickle writes n bytes in pieces with a pause between them, then closes.
+func trickle(pw *io.PipeWriter, pieces int, piece int, pause time.Duration) {
+	buf := bytes.Repeat([]byte{'x'}, piece)
+	for i := 0; i < pieces; i++ {
+		if _, err := pw.Write(buf); err != nil {
+			return
+		}
+		time.Sleep(pause)
+	}
+	pw.Close()
+}
+
+func TestUploadChunkOutlivesServerTimeouts(t *testing.T) {
+	env := newUploadRelayEnv(t, "example.com")
+	defer func(d time.Duration) { storageRelayBodyIdle = d }(storageRelayBodyIdle)
+	storageRelayBodyIdle = 400 * time.Millisecond
+	ts := realServerEnv(t, env, 300*time.Millisecond)
+	env.listener.put = func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		time.Sleep(400 * time.Millisecond) // the listener answers after the write timeout too
+		listenerJSON(w, http.StatusOK, `{"received_bytes":`+strconv.FormatInt(n, 10)+`,"complete":false}`)
+	}
+
+	t.Run("a slow chunk whose bytes keep flowing succeeds", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		go trickle(pw, 10, 1024, 100*time.Millisecond) // about 1 s in total, never idle for 400 ms
+		resp, err := realRequest(t, ts, env, http.MethodPut, env.base+"/files/0?offset=0", pr, 10*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"received_bytes":10240`) {
+			t.Fatalf("slow chunk = %d %s", resp.StatusCode, raw)
+		}
+	})
+
+	t.Run("a stalled chunk fails cleanly", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		go func() { _, _ = pw.Write(bytes.Repeat([]byte{'x'}, 1024)) }() // then nothing
+		done := make(chan struct{})
+		var code int
+		go func() {
+			defer close(done)
+			resp, err := realRequest(t, ts, env, http.MethodPut, env.base+"/files/0?offset=0", pr, 10*1024)
+			if err == nil {
+				code = resp.StatusCode
+				resp.Body.Close()
+			}
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("a stalled chunk hung the relay")
+		}
+		if code != 0 && code != http.StatusRequestTimeout {
+			t.Fatalf("stalled chunk = %d, want 408 or a closed connection", code)
+		}
+	})
+
+	t.Run("the status GET keeps the server's write timeout", func(t *testing.T) {
+		env.listener.statusDelay.Store(int64(400 * time.Millisecond))
+		defer env.listener.statusDelay.Store(0)
+		resp, err := realRequest(t, ts, env, http.MethodGet, env.base, nil, 0)
+		if err != nil {
+			return // the server cut the response: the timeout held
+		}
+		defer resp.Body.Close()
+		raw, rerr := io.ReadAll(resp.Body)
+		if rerr == nil && resp.StatusCode == http.StatusOK && strings.Contains(string(raw), `"state":"receiving"`) {
+			t.Fatalf("a status answer past the write timeout was delivered: %s", raw)
+		}
+	})
+
+	t.Run("the create POST keeps the server's read timeout", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		go trickle(pw, 10, 10, 100*time.Millisecond)
+		path := "/api/portal/storage-servers/" + env.storageServer + "/uploads"
+		resp, err := realRequest(t, ts, env, http.MethodPost, path, pr, 100)
+		if err != nil {
+			return // the server cut the connection: the timeout held
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("a create body trickling past the read timeout = %d %s", resp.StatusCode, raw)
+		}
+	})
 }

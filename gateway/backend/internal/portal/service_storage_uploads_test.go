@@ -135,6 +135,27 @@ func TestCreateStorageUploadValidates(t *testing.T) {
 			r.Version = ""
 			return r
 		}, ErrStorageUploadInvalid},
+		{"binary version filling the archive name", nil, func() CreateStorageUploadRequest {
+			r := binaryUpload()
+			r.Version = strings.Repeat("v", 124) // v...v.zip is 128 bytes
+			return r
+		}, nil},
+		{"binary version too long for the archive name", nil, func() CreateStorageUploadRequest {
+			r := binaryUpload()
+			r.Version = strings.Repeat("v", 125) // v...v.zip would be 129 bytes
+			return r
+		}, ErrStorageUploadInvalid},
+		{"tar.gz version too long for the archive name", nil, func() CreateStorageUploadRequest {
+			r := binaryUpload()
+			r.Version, r.ArchiveFormat = strings.Repeat("v", 122), routing.StorageArchiveTarGz
+			return r
+		}, ErrStorageUploadInvalid},
+		{"listener not listening", func(f uploadFixture) {
+			f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: false})
+		}, func() CreateStorageUploadRequest { return modelUpload() }, ErrStorageAgentUnreachable},
+		{"listener port unknown", func(f uploadFixture) {
+			f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 0, Listening: true})
+		}, func() CreateStorageUploadRequest { return modelUpload() }, ErrStorageAgentUnreachable},
 		{"binary with an unknown format", nil, func() CreateStorageUploadRequest {
 			r := binaryUpload()
 			r.ArchiveFormat = "rar"
@@ -606,8 +627,8 @@ func TestAccessPolicyIncludesStoragePort(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Not declared (no storage_role): the role is not effective, no port, no policy.
-	svc.agentFeatures = fakeAgentFeatures{}
+	// Declared without storage_role: the role is not effective, no port, no policy.
+	svc.agentFeatures = fakeAgentFeatures{"srvS": {}}
 	svc.reconcileServerPolicy(context.Background(), "srvS")
 	if fake.policyCreateCount() != 0 {
 		t.Fatalf("policy created for a server without an effective storage role")
@@ -643,4 +664,106 @@ type errCapsStore struct {
 
 func (e *errCapsStore) TransferCapabilities(context.Context, string) (routing.TransferCapabilities, bool, error) {
 	return routing.TransferCapabilities{}, false, errors.New("boom")
+}
+
+func TestAccessPolicyKeepsStoragePortWhileDeclarationUnknown(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	svc, routeStore := newNetbirdServerTestService(t, now)
+	srv := routing.AIServer{ID: "srvS", Name: "Storage", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleStorage}, CreatedAt: now, UpdatedAt: now}
+	if err := routeStore.CreateAIServer(context.Background(), srv); err != nil {
+		t.Fatal(err)
+	}
+	caps := `{"binaries_dir":true,"listen_port":7443,"listening":true}`
+	if err := routeStore.UpsertTransferCapabilities(context.Background(), "srvS", &caps, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	// A gateway restart: no declaration known yet. The stored port stays open,
+	// so an app-less storage server keeps its policy.
+	svc.agentFeatures = fakeAgentFeatures{}
+	if ports, ok := svc.activeAppPorts(context.Background(), srv); !ok || !reflect.DeepEqual(ports, []string{"7443"}) {
+		t.Fatalf("ports while the declaration is unknown = %v, %v", ports, ok)
+	}
+	svc.agentFeatures = nil
+	if ports, _ := svc.activeAppPorts(context.Background(), srv); !reflect.DeepEqual(ports, []string{"7443"}) {
+		t.Fatalf("ports without a feature registry = %v", ports)
+	}
+	// Known without storage_role: closed.
+	svc.agentFeatures = fakeAgentFeatures{"srvS": {"runtime_manager"}}
+	if ports, ok := svc.activeAppPorts(context.Background(), srv); !ok || len(ports) != 0 {
+		t.Fatalf("ports of an agent without storage_role = %v, %v", ports, ok)
+	}
+}
+
+func TestCapabilitiesChangeReconcilesAccessPolicy(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	svc, routeStore := newNetbirdServerTestService(t, now)
+	fake := newFakeNetbird(t)
+	fake.seedGroup("gw-portal", "op-gw-portal")
+	enableNetbirdPolicies(t, svc, fake.srv.URL, "all", false, false)
+	if err := routeStore.CreateAIServer(context.Background(), routing.AIServer{
+		ID: "srvS", Name: "Storage", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleStorage},
+		NetbirdEnabled: true, NetbirdGroupID: "track-S", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc.agentFeatures = fakeAgentFeatures{"srvS": {AgentFeatureStorageRole}}
+	record := func(caps string) {
+		t.Helper()
+		if err := svc.RecordTransferCapabilities(context.Background(), "srvS", &caps, nil); err != nil {
+			t.Fatal(err)
+		}
+		svc.waitPolicySideEffects()
+	}
+	record(`{"models_dir":true,"listen_port":7443,"listening":true}`)
+	if fake.policyCreateCount() != 1 {
+		t.Fatalf("policy creates after the first report = %d, want 1", fake.policyCreateCount())
+	}
+	if ports := policyRuleField(t, fake.lastCreatedPolicy(), "ports"); !reflect.DeepEqual(ports, []string{"7443"}) {
+		t.Fatalf("policy ports = %v", ports)
+	}
+	// Another report with the same port (here: listening flips) reconciles nothing.
+	record(`{"models_dir":true,"listen_port":7443,"listening":false}`)
+	if fake.policyCreateCount() != 1 || fake.policyUpdateCount() != 0 {
+		t.Fatalf("an unchanged port reconciled: creates=%d updates=%d", fake.policyCreateCount(), fake.policyUpdateCount())
+	}
+	// A new port does.
+	record(`{"models_dir":true,"listen_port":7444,"listening":true}`)
+	if fake.policyUpdateCount()+fake.policyCreateCount() < 2 {
+		t.Fatalf("a changed port was not reconciled: creates=%d updates=%d", fake.policyCreateCount(), fake.policyUpdateCount())
+	}
+}
+
+// cancelAfterJobStore cancels the request context once the upload job is
+// written and, like a database driver, refuses later writes on a cancelled
+// context.
+type cancelAfterJobStore struct {
+	*routing.MemoryStore
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterJobStore) CreateStorageJob(ctx context.Context, job routing.StorageJob) error {
+	err := c.MemoryStore.CreateStorageJob(ctx, job)
+	c.cancel()
+	return err
+}
+
+func (c *cancelAfterJobStore) CreateStoragePackage(ctx context.Context, pkg routing.StoragePackage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.MemoryStore.CreateStoragePackage(ctx, pkg)
+}
+
+func TestCreateStorageUploadSurvivesCancelledRequest(t *testing.T) {
+	f := newUploadFixture(t)
+	ctx, cancel := context.WithCancel(f.e.ctx)
+	defer cancel()
+	f.e.svc.routes = &cancelAfterJobStore{MemoryStore: f.e.routes, cancel: cancel}
+	dto, err := f.e.svc.CreateStorageUpload(ctx, f.owner, f.st.ID, modelUpload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.state(dto.PackageID); got != routing.StoragePackageIngesting {
+		t.Fatalf("package after a cancelled request = %s", got)
+	}
 }

@@ -6,6 +6,7 @@ package gateway
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
@@ -14,6 +15,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +27,7 @@ const (
 	codeStorageAgentBadResponse = "storage.agent_bad_response"
 	codeStorageUploadPending    = "storage.upload_pending"
 	codeStorageLengthRequired   = "storage.length_required"
+	codeStorageChunkIncomplete  = "storage.chunk_incomplete"
 	msgStorageAgentUnreachable  = "the storage server's listener cannot be reached"
 )
 
@@ -230,16 +233,67 @@ func (s *Server) relayStorageUploadChunk(w http.ResponseWriter, r *http.Request,
 		writePortalStorageError(w, err, codeStorageUploadFailed)
 		return
 	}
-	body := http.MaxBytesReader(w, r.Body, portal.StorageUploadChunkBytes)
-	defer body.Close()
+	// The main server's whole-request read and write timeouts (30 s) would cut
+	// any chunk slower than about 2 Mbit/s end to end, and nginx streams the
+	// body at the browser's pace. They are lifted for this request only: the
+	// body read deadline is re-armed before every read (a stalled browser is
+	// still cut after storageRelayBodyIdle without a byte) and cleared once the
+	// body is complete (the server's background read for a client hang-up
+	// must not time out while the listener works), the write deadline is
+	// cleared while the listener works (the transport bounds its answer) and
+	// re-armed for writing the response. There is no overall deadline.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	mb := http.MaxBytesReader(w, r.Body, portal.StorageUploadChunkBytes)
+	defer mb.Close()
+	body := &relayIdleReader{r: mb, rc: rc, idle: storageRelayBodyIdle}
 	res, err := s.storageListenerClient().PutChunk(r.Context(), t, jobID, index, offset, body, r.ContentLength)
+	_ = rc.SetWriteDeadline(time.Now().Add(storageRelayBodyIdle))
 	if err != nil {
+		if body.failed() {
+			// The browser's body stopped or broke, not the listener. A read
+			// timeout also cancels the request context, so this is checked
+			// before the context; for a client that is gone the write is
+			// simply lost.
+			writeJSON(w, http.StatusRequestTimeout, apierror.Response(codeStorageChunkIncomplete, "the chunk body stopped arriving", ""))
+			return
+		}
 		writeStorageListenerError(w, r, err)
 		return
 	}
 	s.Portal.NoteUploadChunk(jobID, time.Now().UTC())
 	writeJSON(w, http.StatusOK, res)
 }
+
+// storageRelayBodyIdle is the longest a relayed chunk body may go without a
+// byte (the agent listener's own body idle limit is the same idea). A var so
+// a test can shorten it.
+var storageRelayBodyIdle = 60 * time.Second
+
+// relayIdleReader re-arms the connection's read deadline before every read
+// of a relayed chunk body, clears it at the end of the body, and remembers
+// whether a read failed (anything but EOF), so a stalled or broken browser
+// body is told apart from a listener failure.
+type relayIdleReader struct {
+	r    io.Reader
+	rc   *http.ResponseController
+	idle time.Duration
+	bad  atomic.Bool
+}
+
+func (i *relayIdleReader) Read(p []byte) (int, error) {
+	_ = i.rc.SetReadDeadline(time.Now().Add(i.idle))
+	n, err := i.r.Read(p)
+	switch {
+	case errors.Is(err, io.EOF):
+		_ = i.rc.SetReadDeadline(time.Time{})
+	case err != nil:
+		i.bad.Store(true)
+	}
+	return n, err
+}
+
+func (i *relayIdleReader) failed() bool { return i.bad.Load() }
 
 // storageListenerClient returns the server's relay client, built on first
 // use with the portal's CA bundle unless one was set already (tests).

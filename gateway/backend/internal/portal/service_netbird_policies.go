@@ -264,7 +264,13 @@ func activePortStrings(apps []routing.Application, extra ...int) []string {
 //
 // A server with an effective storage role also gets its reported storage listener
 // port (gateway -> storage listener, the upload path); a failed capabilities read
-// is a store error like a failed application read.
+// is a store error like a failed application read. While the agent's feature
+// declaration is not known in this process (a gateway restart, before the agent's
+// next sample), the reported port is kept open when the stored capabilities have a
+// storage directory: the declaration is volatile, and a reconcile in that window
+// must not close the port -- or delete the whole policy of an app-less storage
+// server -- only to reopen it seconds later. An agent that declares its features
+// without storage_role closes it on the next reconcile.
 func (s *Service) activeAppPorts(ctx context.Context, server routing.AIServer) ([]string, bool) {
 	apps, err := s.routes.ApplicationsByServer(ctx, server.ID)
 	if err != nil {
@@ -277,7 +283,8 @@ func (s *Service) activeAppPorts(ctx context.Context, server routing.AIServer) (
 		return nil, false
 	}
 	var extra []int
-	if st.Effective && st.ListenPort > 0 {
+	undeclaredUnknown := s.agentFeatures == nil || !s.agentFeatures.Known(server.ID)
+	if (st.Effective || (undeclaredUnknown && (st.BinariesDir || st.ModelsDir))) && st.ListenPort > 0 {
 		extra = append(extra, st.ListenPort)
 	}
 	return activePortStrings(apps, extra...), true

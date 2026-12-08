@@ -69,6 +69,12 @@ func TestValidStorageRelPathVectors(t *testing.T) {
 		{strings.Repeat(strings.Repeat("a", 100)+"/", 5) + strings.Repeat("a", 8), false}, // 513 bytes, length asserted below
 		{"a/CON/b", false},
 		{"a/b.", false},
+		// A binary's archive file name <version><ext> is one segment of at
+		// most 128 bytes (the version cap leaves room for the suffix).
+		{strings.Repeat("v", 124) + ".zip", true},
+		{strings.Repeat("v", 125) + ".zip", false},
+		{strings.Repeat("v", 121) + ".tar.gz", true},
+		{strings.Repeat("v", 122) + ".tar.gz", false},
 	}
 	// END STORAGE RELPATH VECTORS
 	for _, v := range vectors {

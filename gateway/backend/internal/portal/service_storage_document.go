@@ -217,6 +217,10 @@ type storageRuntime struct {
 	// lastInventory is the newest on-disk inventory each server reported:
 	// package id -> rel path -> size. Guarded by mu.
 	lastInventory map[string]map[string]map[string]int64
+	// policyPort is the storage listener port the op-gw-access policy of
+	// each server was last reconciled for from a capabilities report (0: no
+	// effective storage role). Guarded by mu.
+	policyPort map[string]int
 }
 
 // StorageCaps is the storage-role capability document an agent reports in its
@@ -629,10 +633,63 @@ func (s *Service) pruneUploadChunks(running map[string]struct{}) {
 // RecordTransferCapabilities stores the agent-reported storage/install
 // capability documents of serverID, only when they differ from what this
 // process last wrote for the server (a nil document leaves its column alone).
+//
+// A report that changes what the server's op-gw-access policy opens for its
+// storage listener (the port, or whether the role is effective) reconciles
+// that policy in the background, so an upload does not wait for the periodic
+// fleet reconcile; the first report of a server in this process counts as a
+// change.
 func (s *Service) RecordTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string) error {
 	if storageJSON == nil && installJSON == nil {
 		return nil
 	}
+	if err := s.recordTransferCapabilities(ctx, serverID, storageJSON, installJSON); err != nil {
+		return err
+	}
+	if storageJSON != nil {
+		s.reconcilePolicyOnStoragePortChange(serverID, *storageJSON)
+	}
+	return nil
+}
+
+// storagePolicyPort is the listener port the access policy opens by a
+// capabilities document: its port while the role is effective (declared,
+// with a storage directory), else 0.
+func (s *Service) storagePolicyPort(serverID, storageJSON string) int {
+	var caps StorageCaps
+	if json.Unmarshal([]byte(storageJSON), &caps) != nil {
+		return 0
+	}
+	declared := s.agentFeatures != nil && s.agentFeatures.Has(serverID, AgentFeatureStorageRole)
+	if !declared || (!caps.BinariesDir && !caps.ModelsDir) {
+		return 0
+	}
+	return caps.ListenPort
+}
+
+// reconcilePolicyOnStoragePortChange starts a background reconcile of the
+// server's access policy when the port it opens for the storage listener
+// differs from the last one seen in this process.
+func (s *Service) reconcilePolicyOnStoragePortChange(serverID, storageJSON string) {
+	port := s.storagePolicyPort(serverID, storageJSON)
+	s.storage.mu.Lock()
+	prev, seen := s.storage.policyPort[serverID]
+	if s.storage.policyPort == nil {
+		s.storage.policyPort = map[string]int{}
+	}
+	s.storage.policyPort[serverID] = port
+	s.storage.mu.Unlock()
+	if seen && prev == port {
+		return
+	}
+	s.netbird.policySideEffectWG.Add(1)
+	go func() {
+		defer s.netbird.policySideEffectWG.Done()
+		s.reconcileServerPolicy(context.Background(), serverID)
+	}()
+}
+
+func (s *Service) recordTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string) error {
 	h := sha256.New()
 	for _, p := range []*string{storageJSON, installJSON} {
 		if p == nil {

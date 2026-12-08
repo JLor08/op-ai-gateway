@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"op-ai-gateway/internal/portal"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -126,6 +127,10 @@ func (c *storageListenerClient) transport(ctx context.Context, t portal.StorageL
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if tr, ok := c.transports[key]; ok {
+		// Least recently used order: a hit moves the key to the back.
+		if i := slices.Index(c.order, key); i >= 0 {
+			c.order = append(slices.Delete(c.order, i, i+1), key)
+		}
 		return tr, nil
 	}
 	roots, err := x509.SystemCertPool()
@@ -157,6 +162,12 @@ func (c *storageListenerClient) do(ctx context.Context, t portal.StorageListener
 	if err != nil {
 		return nil, err
 	}
+	// The response-header timeout bounds the wait for the answer; reading
+	// its (small) body gets the same bound so a listener that stalls after
+	// its headers cannot hold the request.
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req = req.WithContext(rctx)
 	req.Header.Set("Authorization", "Bearer "+t.Secret)
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
@@ -166,6 +177,8 @@ func (c *storageListenerClient) do(ctx context.Context, t portal.StorageListener
 		return nil, errStorageAgentUnreachable
 	}
 	defer resp.Body.Close()
+	stop := time.AfterFunc(storageListenerResponseTimeout, cancel)
+	defer stop.Stop()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, storageListenerMaxResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {

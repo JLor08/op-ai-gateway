@@ -177,6 +177,11 @@ func normalizeStorageUpload(req CreateStorageUploadRequest) (CreateStorageUpload
 		}
 		f := req.Files[0]
 		f.RelPath = req.Version + ext
+		if !routing.ValidStorageRelPath(f.RelPath) {
+			// A 128-byte version leaves no room for the suffix in one segment;
+			// the agent checks the archive file name as a rel path too.
+			return out, storageUploadInvalid("the version is too long for the archive file name")
+		}
 		out.Files = []UploadFileRequest{f}
 	case routing.StorageKindModel:
 		if !routing.ValidStorageCategory(req.Category) {
@@ -260,6 +265,11 @@ func (s *Service) CreateStorageUpload(ctx context.Context, principal auth.Token,
 	if !st.Effective || !hasDir {
 		return StorageUploadDTO{}, ErrStorageDirNotConfigured
 	}
+	// A session whose listener is down would only block the package key until
+	// a cancel or the idle expiry: refuse it like a chunk would be refused.
+	if err := storageListenerReachable(st); err != nil {
+		return StorageUploadDTO{}, err
+	}
 	var total int64
 	for _, f := range up.Files {
 		total += f.Size
@@ -342,18 +352,22 @@ func (s *Service) insertStorageUpload(ctx context.Context, pkg routing.StoragePa
 	if err := s.routes.CreateStorageJob(ctx, job); err != nil {
 		return err
 	}
+	// Once the job exists the remaining writes must not be cut short by the
+	// browser going away: a job without its package would linger until the
+	// idle expiry.
+	wctx := context.WithoutCancel(ctx)
 	fail := func(cause error, msg string) error {
-		if ferr := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobFailed, s.clock().UTC(), storageErrJobFailed, msg, ""); ferr != nil {
+		if ferr := s.routes.FinishStorageJob(wctx, job.ID, routing.StorageJobFailed, s.clock().UTC(), storageErrJobFailed, msg, ""); ferr != nil {
 			slog.Error("storage upload: failing the job of an unwritten package failed", "job_id", job.ID, "err", ferr)
 		}
 		return cause
 	}
 	if replaced != "" {
-		if err := s.routes.DeleteStoragePackage(ctx, replaced); err != nil && !errors.Is(err, routing.ErrStoragePackageNotFound) {
+		if err := s.routes.DeleteStoragePackage(wctx, replaced); err != nil && !errors.Is(err, routing.ErrStoragePackageNotFound) {
 			return fail(err, "the failed package could not be replaced")
 		}
 	}
-	if err := s.routes.CreateStoragePackage(ctx, pkg); err != nil {
+	if err := s.routes.CreateStoragePackage(wctx, pkg); err != nil {
 		return fail(err, "the package could not be created")
 	}
 	return nil
@@ -421,6 +435,15 @@ func meshOrLoopbackHost(host string) bool {
 	return addr.IsLoopback() || netbirdCGNAT.Contains(addr)
 }
 
+// storageListenerReachable refuses a listener that does not listen or whose
+// reported port is not a TCP port (ErrStorageAgentUnreachable).
+func storageListenerReachable(st StorageAgentStatusDTO) error {
+	if !st.Listening || st.ListenPort <= 0 || st.ListenPort > 65535 {
+		return ErrStorageAgentUnreachable
+	}
+	return nil
+}
+
 // storageListenerEndpoint resolves the base URL (scheme, dial host, the
 // reported listen port) and certificate name of srv's listener; the secret is
 // added by StorageUploadTarget. A TLS listener needs the server's certificate
@@ -472,8 +495,8 @@ func (s *Service) StorageUploadTarget(ctx context.Context, principal auth.Token,
 		return StorageListenerTarget{}, ErrStorageUploadNotFound
 	}
 	st := s.storageStatus(ctx, srv)
-	if !st.Listening || st.ListenPort <= 0 || st.ListenPort > 65535 {
-		return StorageListenerTarget{}, ErrStorageAgentUnreachable
+	if err := storageListenerReachable(st); err != nil {
+		return StorageListenerTarget{}, err
 	}
 	t, err := s.storageListenerEndpoint(ctx, srv, st)
 	if err != nil {
