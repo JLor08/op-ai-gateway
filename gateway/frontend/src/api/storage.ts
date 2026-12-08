@@ -193,10 +193,11 @@ export function storageApi(fetcher: Fetcher) {
       }),
     createStorageUpload: (serverId: string, body: StorageUploadRequest) =>
       request<StorageUpload>(fetcher, `${base(serverId)}/uploads`, { method: 'POST', body }),
-    getStorageUploadStatus: (serverId: string, jobId: string) =>
+    getStorageUploadStatus: (serverId: string, jobId: string, signal?: AbortSignal) =>
       request<StorageUploadStatus>(
         fetcher,
         `${base(serverId)}/uploads/${encodeURIComponent(jobId)}`,
+        signal ? { signal } : {},
       ),
     putStorageUploadChunk: (
       serverId: string,

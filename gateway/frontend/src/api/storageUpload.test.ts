@@ -100,10 +100,27 @@ describe('uploadStorageFiles', () => {
     expect(progress[progress.length - 1]).toBe(6);
   });
 
-  it('skips a complete file and sends an empty file once', async () => {
-    const f = fake([4, 0], [4, 0]);
-    await run(f, [4, 0]).p;
-    expect(f.puts).toEqual([{ index: 1, offset: 0, size: 0 }]);
+  it('skips a complete file', async () => {
+    const f = fake([4, 4], [4, 0]);
+    await run(f, [4, 4]).p;
+    expect(f.puts).toEqual([{ index: 1, offset: 0, size: 4 }]);
+  });
+
+  it('treats the third non-advancing 200 as a transient failure counting toward the cap', async () => {
+    sleeps.length = 0;
+    const f = fake([8], [0], (_n, put) => json({ received_bytes: put.offset, complete: false }));
+    await expect(run(f, [8]).p).rejects.toThrow('no progress');
+    // two accepted stalls, then 10 attempts inside one retry run
+    expect(f.puts).toHaveLength(2 + 10);
+  });
+
+  it('caps Retry-After at 30 s', async () => {
+    sleeps.length = 0;
+    const f = fake([4], [0], (n) =>
+      n === 0 ? err(409, 'storage.upload_pending', {}, { 'Retry-After': '600' }) : undefined,
+    );
+    await run(f, [4]).p;
+    expect(sleeps).toEqual([30000]);
   });
 
   it('retries after a 409 pending, honouring Retry-After, and a 502', async () => {

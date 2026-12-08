@@ -103,13 +103,15 @@ export async function uploadStorageFiles(
           continue;
         }
         const hint = err instanceof PortalApiError ? err.retryAfterSeconds : undefined;
-        await sleep(hint ? hint * 1000 : delay, signal);
+        await sleep(hint ? Math.min(hint * 1000, UPLOAD_BACKOFF_MAX_MS) : delay, signal);
         delay = Math.min(delay * 2, UPLOAD_BACKOFF_MAX_MS);
       }
     }
   }
 
-  const initial = await withRetry(() => api.getStorageUploadStatus(serverId, upload.job_id));
+  const initial = await withRetry(() =>
+    api.getStorageUploadStatus(serverId, upload.job_id, signal),
+  );
 
   for (let index = 0; index < files.length; index++) {
     const file = files[index];
@@ -121,12 +123,14 @@ export async function uploadStorageFiles(
     }
     let offset = Math.min(st?.received_bytes ?? 0, total);
     opts.onProgress({ fileIndex: index, sent: offset, total });
-    let sentEmpty = false;
-    while (offset < total || (total === 0 && !sentEmpty)) {
+    // A 200 that does not advance received_bytes is a stall; the third in a
+    // row is treated as a transient failure that counts toward the retry cap.
+    let stalls = 0;
+    while (offset < total) {
       const res = await withRetry(
-        () => {
+        async () => {
           const end = Math.min(offset + upload.chunk_bytes, total);
-          return api.putStorageUploadChunk(
+          const r = await api.putStorageUploadChunk(
             serverId,
             upload.job_id,
             index,
@@ -134,24 +138,25 @@ export async function uploadStorageFiles(
             file.slice(offset, end),
             signal,
           );
+          const next =
+            typeof r.received_bytes === 'number' ? Math.min(r.received_bytes, total) : end;
+          if (next <= offset && ++stalls >= 3) throw new Error('upload made no progress');
+          if (next > offset) stalls = 0;
+          return next;
         },
         async (e) => {
           // Continue from what the agent holds: re-read the status, falling
           // back to the figure in the refusal's body.
           try {
-            const fresh = await api.getStorageUploadStatus(serverId, upload.job_id);
+            const fresh = await api.getStorageUploadStatus(serverId, upload.job_id, signal);
             offset = Math.min(fresh.files[index]?.received_bytes ?? 0, total);
           } catch (statusErr) {
-            if (e.receivedBytes === undefined) throw statusErr;
+            if (signal?.aborted || e.receivedBytes === undefined) throw statusErr;
             offset = Math.min(e.receivedBytes, total);
           }
         },
       );
-      sentEmpty = true;
-      offset =
-        typeof res.received_bytes === 'number'
-          ? res.received_bytes
-          : Math.min(offset + upload.chunk_bytes, total);
+      offset = Math.max(offset, res);
       opts.onProgress({ fileIndex: index, sent: offset, total });
     }
   }

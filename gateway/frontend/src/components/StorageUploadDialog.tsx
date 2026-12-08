@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Box,
@@ -46,10 +46,18 @@ const CATEGORY_LABEL: Record<StorageModelCategory, MessageKey> = {
 // segments): 1..128 of [A-Za-z0-9._-], no leading or trailing dot. Reserved
 // Windows device names are left to the server's answer.
 const SAFE_SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
+// Windows reserved device names, with or without an extension, any case
+// (mirrors routing.ValidStorageSegment).
+const RESERVED_DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 function safeSegment(v: string): boolean {
-  return SAFE_SEGMENT.test(v) && !v.endsWith('.');
+  if (!SAFE_SEGMENT.test(v) || v.endsWith('.')) return false;
+  return !RESERVED_DEVICE.test(v.split('.')[0]);
 }
 const SHA256 = /^[0-9a-f]{64}$/;
+function shaInvalid(v: string | undefined): boolean {
+  const x = (v ?? '').trim().toLowerCase();
+  return x !== '' && !SHA256.test(x);
+}
 
 type Phase = 'form' | 'uploading' | 'done';
 type Progress = { sent: number; total: number };
@@ -104,6 +112,28 @@ export function StorageUploadDialog({
   const [error, setError] = useState('');
   const abortRef = useRef<AbortController | null>(null);
   const jobRef = useRef('');
+  // The job id whose cancel was already sent, so it is cancelled once.
+  const cancelledRef = useRef('');
+
+  // Cancels the running upload's job once; best effort, it may already be over.
+  const cancelJob = () => {
+    const id = jobRef.current;
+    if (!id || cancelledRef.current === id) return;
+    cancelledRef.current = id;
+    api.cancelStorageJob(id).catch(() => undefined);
+  };
+  const cancelJobRef = useRef(cancelJob);
+  cancelJobRef.current = cancelJob;
+  // Leaving the page aborts a running upload and cancels its job.
+  useEffect(
+    () => () => {
+      if (abortRef.current) {
+        abortRef.current.abort();
+        cancelJobRef.current();
+      }
+    },
+    [],
+  );
 
   const files: File[] = kind === 'binary' ? (binaryFile ? [binaryFile] : []) : modelFiles;
   const archive = binaryFile ? packageNameFromArchive(binaryFile.name) : null;
@@ -112,6 +142,7 @@ export function StorageUploadDialog({
   if (!safeSegment(name)) problems.push(t.storageUploadErrName);
   if (kind === 'binary') {
     if (binaryFile && !archive) problems.push(t.storageUploadErrArchive);
+    if (binaryFile?.size === 0) problems.push(t.storageUploadErrEmptyFile);
     if (!safeSegment(version)) problems.push(t.storageUploadErrVersion);
   } else {
     if (modelFiles.length < 1 || modelFiles.length > MAX_MODEL_FILES) {
@@ -119,6 +150,7 @@ export function StorageUploadDialog({
     }
     const seen = new Set<string>();
     let dup = false;
+    if (modelFiles.some((f) => f.size === 0)) problems.push(t.storageUploadErrEmptyFile);
     for (const f of modelFiles) {
       if (!safeSegment(f.name)) problems.push(`${t.storageUploadErrFileName}: ${f.name}`);
       const low = f.name.toLowerCase();
@@ -127,10 +159,7 @@ export function StorageUploadDialog({
     }
     if (dup) problems.push(t.storageUploadErrDuplicate);
   }
-  const shaBad = files.some((_, i) => {
-    const v = (sha[i] ?? '').trim().toLowerCase();
-    return v !== '' && !SHA256.test(v);
-  });
+  const shaBad = files.some((_, i) => shaInvalid(sha[i]));
   const ready =
     files.length > 0 && problems.length === 0 && !shaBad && (kind === 'model' || !!archive);
 
@@ -147,6 +176,9 @@ export function StorageUploadDialog({
 
   const start = async () => {
     setError('');
+    jobRef.current = '';
+    cancelledRef.current = '';
+    const startedAt = Date.now();
     const list = files;
     const req: StorageUploadRequest = {
       kind,
@@ -169,7 +201,6 @@ export function StorageUploadDialog({
     try {
       const upload = await api.createStorageUpload(serverId, req);
       jobRef.current = upload.job_id;
-      const startedAt = Date.now();
       let base = -1;
       const sentBy: number[] = list.map(() => 0);
       await uploadStorageFiles(fetcher ?? fetch, serverId, upload, list, {
@@ -190,15 +221,19 @@ export function StorageUploadDialog({
       onDone();
     } catch (err) {
       if (isUploadAbort(err)) {
+        // Cancel before the job existed or after it was created: either way
+        // the job must not stay behind holding the package key.
+        cancelJob();
         setPhase('form');
         return;
       }
       let msg = formatPortalError(err, t);
       if (err instanceof PortalApiError && err.errorCode) msg += ` (${err.errorCode})`;
+      if (jobRef.current) msg += ` ${t.storageUploadCancelledNote}`;
       setError(msg);
       setPhase('form');
       // The job is of no use any more; best effort, it may already be over.
-      if (jobRef.current) api.cancelStorageJob(jobRef.current).catch(() => undefined);
+      cancelJob();
     } finally {
       abortRef.current = null;
     }
@@ -206,7 +241,7 @@ export function StorageUploadDialog({
 
   const cancel = () => {
     abortRef.current?.abort();
-    if (jobRef.current) api.cancelStorageJob(jobRef.current).catch(() => undefined);
+    cancelJob();
   };
 
   const uploading = phase === 'uploading';
@@ -315,6 +350,8 @@ export function StorageUploadDialog({
                   }
                   size="small"
                   fullWidth
+                  error={shaInvalid(sha[i])}
+                  helperText={shaInvalid(sha[i]) ? t.storageUploadErrSha256 : undefined}
                   slotProps={{ htmlInput: { 'aria-label': `${t.storageUploadSha256} ${f.name}` } }}
                 />
               )}

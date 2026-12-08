@@ -102,10 +102,16 @@ export function subscribeSSE(
 export async function request<T>(
   fetcher: Fetcher,
   path: string,
-  options: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
+  options: {
+    method?: string;
+    body?: unknown;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<T> {
   const headers: Record<string, string> = { ...options.headers };
   const init: RequestInit = { headers, credentials: 'include' };
+  if (options.signal) init.signal = options.signal;
   if (options.method) {
     init.method = options.method;
   }

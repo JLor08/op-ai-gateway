@@ -29,7 +29,11 @@ function json(body: unknown, status = 200) {
   });
 }
 
-function setup(status: StorageAgentStatus = STATUS, fetcher?: typeof fetch) {
+function setup(
+  status: StorageAgentStatus = STATUS,
+  fetcher?: typeof fetch,
+  createOverride?: (body: { files: { rel_path: string; size: number }[] }) => Promise<unknown>,
+) {
   const createStorageUpload = vi.fn(
     async (_id: string, body: { files: { rel_path: string; size: number }[] }) => ({
       job_id: 'j1',
@@ -40,7 +44,7 @@ function setup(status: StorageAgentStatus = STATUS, fetcher?: typeof fetch) {
   );
   const cancelStorageJob = vi.fn(async () => undefined);
   const onDone = vi.fn();
-  render(
+  const { unmount } = render(
     <StorageUploadDialog
       serverId="s1"
       status={status}
@@ -48,12 +52,17 @@ function setup(status: StorageAgentStatus = STATUS, fetcher?: typeof fetch) {
       onClose={vi.fn()}
       onDone={onDone}
       t={t}
-      api={{ createStorageUpload, cancelStorageJob }}
+      api={{
+        createStorageUpload: (createOverride
+          ? (_id: string, body: never) => createOverride(body)
+          : createStorageUpload) as never,
+        cancelStorageJob,
+      }}
       {...(fetcher ? { fetcher } : {})}
       sleep={async () => undefined}
     />,
   );
-  return { createStorageUpload, cancelStorageJob, onDone };
+  return { createStorageUpload, cancelStorageJob, onDone, unmount };
 }
 
 const input = () => screen.getByTestId('storage-upload-file-input') as HTMLInputElement;
@@ -171,5 +180,72 @@ describe('StorageUploadDialog', () => {
       t.errorStorageUploadSessionFailed,
     );
     expect(cancelStorageJob).toHaveBeenCalledWith('j1');
+  });
+
+  it('cancels the job that a create finishing after the Cancel click made', async () => {
+    let resolveCreate: (v: unknown) => void = () => undefined;
+    const fetcher = vi.fn(async () =>
+      json({ state: 'receiving', files: [] }),
+    ) as unknown as typeof fetch;
+    const { cancelStorageJob } = setup(
+      STATUS,
+      fetcher,
+      () => new Promise((r) => (resolveCreate = r)),
+    );
+    pick([new File(['abc'], 'tool-1.0.zip')]);
+    fireEvent.click(startBtn());
+    fireEvent.click(await screen.findByRole('button', { name: t.storageUploadCancel }));
+    expect(cancelStorageJob).not.toHaveBeenCalled();
+    resolveCreate({
+      job_id: 'j9',
+      package_id: 'p',
+      chunk_bytes: 8,
+      files: [{ rel_path: 'x', size: 3, expected_sha256: '' }],
+    });
+    await waitFor(() => expect(cancelStorageJob).toHaveBeenCalledWith('j9'));
+    expect(cancelStorageJob).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts and cancels the job when unmounted during an upload', async () => {
+    const fetcher = vi.fn(async (_u: unknown, init?: RequestInit) => {
+      if (!init?.method) {
+        return json({
+          state: 'receiving',
+          files: [{ rel_path: 'x', received_bytes: 0, complete: false }],
+        });
+      }
+      return new Promise<Response>((_res, rej) =>
+        init.signal?.addEventListener('abort', () =>
+          rej(new DOMException('aborted', 'AbortError')),
+        ),
+      );
+    }) as unknown as typeof fetch;
+    const { cancelStorageJob, unmount } = setup(STATUS, fetcher);
+    pick([new File(['abc'], 'tool-1.0.zip')]);
+    fireEvent.click(startBtn());
+    await screen.findByRole('button', { name: t.storageUploadCancel });
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    unmount();
+    await waitFor(() => expect(cancelStorageJob).toHaveBeenCalledWith('j1'));
+    expect(cancelStorageJob).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks reserved device names, empty files and shows the SHA-256 hint', () => {
+    setup({ ...STATUS, binaries_dir: false });
+    fireEvent.change(screen.getByLabelText(t.storageUploadName), { target: { value: 'm' } });
+    pick([new File(['1'], 'con.txt')]);
+    expect(startBtn()).toBeDisabled();
+    pick([new File([], 'a.bin')]);
+    expect(startBtn()).toBeDisabled();
+    expect(
+      screen.getByText(new RegExp(t.storageUploadErrEmptyFile.slice(0, 12))),
+    ).toBeInTheDocument();
+    pick([new File(['1'], 'a.bin')]);
+    expect(startBtn()).toBeEnabled();
+    fireEvent.change(screen.getByLabelText(`${t.storageUploadSha256} a.bin`), {
+      target: { value: 'zz' },
+    });
+    expect(startBtn()).toBeDisabled();
+    expect(screen.getByText(t.storageUploadErrSha256)).toBeInTheDocument();
   });
 });
