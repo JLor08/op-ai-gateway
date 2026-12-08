@@ -12,7 +12,13 @@ import { defineConfig } from "@playwright/test";
 // model through the upload dialog, a Hugging Face import (one LFS and one
 // non-LFS file, paginated tree, redirect, Range) through the import dialog,
 // the jobs view, deleting a package, and a stored file truncated on disk that
-// the next inventory reports as `missing`.
+// the next inventory reports as `missing`. A SECOND real agent process (same
+// binary, `ai` role, install dirs, storage_max_concurrent_transfers 1) is the
+// copy target: a .tar.gz binary and a model are copied to it through the copy
+// dialog, a second copy queues behind a running one, cancelling a running copy
+// leaves no staging entry, and a stored file replaced on the storage disk fails
+// the next copy with copy.source_changed. Both servers use domain/LAN address
+// 127.0.0.1, so the gateway's plaintext loopback LAN path applies.
 //
 // LOCAL ONLY: no CI job runs this suite (it needs a built frontend, a Go
 // toolchain for the agent and two free loopback ports). Ports 8091/4173 like
@@ -37,7 +43,7 @@ export default defineConfig({
   globalTimeout: 20 * 60 * 1000,
   use: {
     baseURL: "http://127.0.0.1:4173",
-    trace: "on-first-retry"
+    trace: "on-first-retry",
   },
   webServer: [
     {
@@ -49,15 +55,16 @@ export default defineConfig({
       env: {
         OP_AI_GATEWAY_ADDR: "127.0.0.1:8091",
         OP_AI_GATEWAY_PUBLIC_URL: "http://127.0.0.1:4173/portal",
-        GOCACHE: process.env.GOCACHE ?? "/private/tmp/op-ai-gateway-go-build-cache"
-      }
+        GOCACHE:
+          process.env.GOCACHE ?? "/private/tmp/op-ai-gateway-go-build-cache",
+      },
     },
     {
       command: "npm run build && npm run preview",
       cwd: "../frontend",
       url: "http://127.0.0.1:4173/portal/",
       reuseExistingServer: false,
-      timeout: 120000
-    }
-  ]
+      timeout: 120000,
+    },
+  ],
 });
