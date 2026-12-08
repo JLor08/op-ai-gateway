@@ -196,8 +196,13 @@ func (s *Server) handleCopy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	size := fi.Size()
+	s.writeCopyResponse(gctx, w, r, f, fi.Size())
+}
 
+// writeCopyResponse answers a copy request that passed every check with the
+// opened file f of size bytes: the whole file or the requested range (416
+// for an unsatisfiable one), headers only for HEAD.
+func (s *Server) writeCopyResponse(gctx context.Context, w http.ResponseWriter, r *http.Request, f *os.File, size int64) {
 	start, end, partial, valid := parseRange(r.Header.Get("Range"), size)
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
@@ -444,24 +449,8 @@ func openRegular(root *os.Root, rel string) (*os.File, os.FileInfo, error) {
 // what the grant says. It returns errSourceChanged when the file is gone, not
 // a regular file, or differs from the grant.
 func (s *Server) openMatching(ctx context.Context, job string, e catalogEntry, spec transfer.FileSpec) (*os.File, os.FileInfo, error) {
-	rootName, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version)
-	if err != nil {
-		return nil, nil, errSourceChanged
-	}
-	root := s.rootByName(rootName)
-	_, rels, ok := e.fileRels()
-	if root == nil || !ok {
-		return nil, nil, errSourceChanged
-	}
-	var cf *catalogFile
-	var rel string
-	for i := range e.Files {
-		if e.Files[i].RelPath == spec.RelPath {
-			cf, rel = &e.Files[i], rels[i]
-			break
-		}
-	}
-	if cf == nil || cf.Size != spec.Size || spec.SHA256 == "" {
+	root, rel, cf := s.grantFileTarget(e, spec)
+	if cf == nil {
 		return nil, nil, errSourceChanged
 	}
 	f, fi, err := openRegular(root, rel)
@@ -490,6 +479,33 @@ func (s *Server) openMatching(ctx context.Context, job string, e catalogEntry, s
 		return nil, nil, errSourceChanged
 	}
 	return f, fi, nil
+}
+
+// grantFileTarget resolves the manifest file the grant's spec names: its
+// storage root, its layout path and its manifest record. cf is nil
+// (errSourceChanged for the caller) when the package's coordinates or layout
+// are invalid, no root serves it, no manifest file has the spec's rel_path,
+// the sizes differ or the spec carries no SHA-256.
+func (s *Server) grantFileTarget(e catalogEntry, spec transfer.FileSpec) (root *os.Root, rel string, cf *catalogFile) {
+	rootName, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version)
+	if err != nil {
+		return nil, "", nil
+	}
+	root = s.rootByName(rootName)
+	_, rels, ok := e.fileRels()
+	if root == nil || !ok {
+		return nil, "", nil
+	}
+	for i := range e.Files {
+		if e.Files[i].RelPath == spec.RelPath {
+			cf, rel = &e.Files[i], rels[i]
+			break
+		}
+	}
+	if cf == nil || cf.Size != spec.Size || spec.SHA256 == "" {
+		return nil, "", nil
+	}
+	return root, rel, cf
 }
 
 // fileMatches reports whether the local file for f still has the grant's size

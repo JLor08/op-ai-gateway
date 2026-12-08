@@ -222,31 +222,26 @@ func parseDocument(raw []byte) (Document, error) {
 		return Document{}, err
 	}
 	if s := doc.Storage; s != nil {
-		if s.Uploads == nil {
-			s.Uploads = []UploadSession{}
-		}
-		if s.HFLists == nil {
-			s.HFLists = []HFListRequest{}
-		}
-		if s.HFImports == nil {
-			s.HFImports = []HFImport{}
-		}
-		if s.Deletes == nil {
-			s.Deletes = []PackageDelete{}
-		}
-		if s.Grants == nil {
-			s.Grants = []CopyGrant{}
-		}
+		s.Uploads = orEmpty(s.Uploads)
+		s.HFLists = orEmpty(s.HFLists)
+		s.HFImports = orEmpty(s.HFImports)
+		s.Deletes = orEmpty(s.Deletes)
+		s.Grants = orEmpty(s.Grants)
 	}
 	if t := doc.Target; t != nil {
-		if t.Copies == nil {
-			t.Copies = []CopyJob{}
-		}
-		if t.Deletes == nil {
-			t.Deletes = []InstalledDelete{}
-		}
+		t.Copies = orEmpty(t.Copies)
+		t.Deletes = orEmpty(t.Deletes)
 	}
 	return doc, nil
+}
+
+// orEmpty returns l, or an empty non-nil slice when l is nil, so it marshals
+// as [] rather than null.
+func orEmpty[T any](l []T) []T {
+	if l == nil {
+		return []T{}
+	}
+	return l
 }
 
 func marshalDocument(doc Document) ([]byte, error) { return json.Marshal(doc) }

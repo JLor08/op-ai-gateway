@@ -175,6 +175,19 @@ func packageInUse(rec Record, inUse []string) bool {
 	if len(inUse) == 0 {
 		return false
 	}
+	keys, infos := inUseIndex(inUse)
+	for _, f := range rec.Files {
+		if fileInUse(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), keys, infos) {
+			return true
+		}
+	}
+	return false
+}
+
+// inUseIndex indexes the absolute in-use binaries by ledger path key and by
+// the file each resolves to (os.Stat; one that cannot be stat'ed is matched
+// by key only).
+func inUseIndex(inUse []string) (map[string]struct{}, []os.FileInfo) {
 	keys := make(map[string]struct{}, len(inUse))
 	var infos []os.FileInfo
 	for _, b := range inUse {
@@ -186,19 +199,22 @@ func packageInUse(rec Record, inUse []string) bool {
 			infos = append(infos, fi)
 		}
 	}
-	for _, f := range rec.Files {
-		abs := filepath.Join(rec.Path, filepath.FromSlash(f.RelPath))
-		if _, hit := keys[pathKey(abs, foldPaths)]; hit {
+	return keys, infos
+}
+
+// fileInUse reports whether the package file abs is one of the in-use
+// binaries: by path key, or by file identity.
+func fileInUse(abs string, keys map[string]struct{}, infos []os.FileInfo) bool {
+	if _, hit := keys[pathKey(abs, foldPaths)]; hit {
+		return true
+	}
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		return false
+	}
+	for _, o := range infos {
+		if os.SameFile(fi, o) {
 			return true
-		}
-		fi, err := os.Lstat(abs)
-		if err != nil {
-			continue
-		}
-		for _, o := range infos {
-			if os.SameFile(fi, o) {
-				return true
-			}
 		}
 	}
 	return false
@@ -300,22 +316,11 @@ func (in *Installer) removePackage(rec Record) error {
 		return &Error{Code: CodeInvalidJob, Err: errors.New("the installed record does not name its install path")}
 	}
 	root := in.roots[rec.Kind]
-	top := &exactNames{root: root, dirs: map[string]map[string]struct{}{}}
-	cur := ""
-	var checked fs.FileInfo
-	for _, part := range strings.Split(rel, "/") {
-		if cur == "" {
-			cur = part
-		} else {
-			cur = path.Join(cur, part)
-		}
-		fi, err := top.entry(cur, true)
-		if errors.Is(err, errNotOurs) {
-			return nil
-		} else if err != nil {
-			return &Error{Code: CodeIOFailed, Err: errors.New("the package path could not be checked")}
-		}
-		checked = fi
+	checked, err := checkPackagePath(&exactNames{root: root, dirs: map[string]map[string]struct{}{}}, rel)
+	if errors.Is(err, errNotOurs) {
+		return nil
+	} else if err != nil {
+		return err
 	}
 	if in.beforePackageOpen != nil {
 		in.beforePackageOpen()
@@ -342,6 +347,31 @@ func (in *Installer) removePackage(rec Record) error {
 		return &Error{Code: CodeIOFailed, Err: errors.New("an installed file could not be removed")}
 	}
 	return nil
+}
+
+// checkPackagePath requires every component of the package path rel to be
+// a real directory under exactly its recorded name, and returns the last
+// component's checked Lstat. errNotOurs: a component is missing, linked or
+// only case-equal (nothing of ours is there); another error is
+// copy.io_failed.
+func checkPackagePath(top *exactNames, rel string) (fs.FileInfo, error) {
+	cur := ""
+	var checked fs.FileInfo
+	for _, part := range strings.Split(rel, "/") {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = path.Join(cur, part)
+		}
+		fi, err := top.entry(cur, true)
+		if errors.Is(err, errNotOurs) {
+			return nil, errNotOurs
+		} else if err != nil {
+			return nil, &Error{Code: CodeIOFailed, Err: errors.New("the package path could not be checked")}
+		}
+		checked = fi
+	}
+	return checked, nil
 }
 
 // removeRecordedFile removes relFile inside the package root when every

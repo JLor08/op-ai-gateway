@@ -123,19 +123,7 @@ func New(opts Options) (*Server, error) {
 	if opts.BinariesDir == "" && opts.ModelsDir == "" {
 		return nil, errors.New("storage: no storage directory configured")
 	}
-	if opts.Now == nil {
-		opts.Now = time.Now
-	}
-	if opts.freeSpace == nil {
-		opts.freeSpace = diskspace.Free
-	}
-	if opts.volumeOf == nil {
-		opts.volumeOf = diskspace.VolumeOf
-	}
-	concurrent := opts.MaxConcurrent
-	if concurrent < 1 {
-		concurrent = 2
-	}
+	opts, concurrent := withServerDefaults(opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		opts:      opts,
@@ -167,25 +155,52 @@ func New(opts Options) (*Server, error) {
 	if d := opts.hooks.hfIdle; d > 0 {
 		s.hf.idle = d
 	}
-	var err error
-	if opts.BinariesDir != "" {
-		if s.bin, err = openStorageRoot(opts.BinariesDir); err != nil {
-			cancel()
-			return nil, err
-		}
-	}
-	if opts.ModelsDir != "" {
-		if s.mod, err = openStorageRoot(opts.ModelsDir); err != nil {
-			if s.bin != nil {
-				_ = s.bin.Close()
-			}
-			cancel()
-			return nil, err
-		}
+	if err := s.openRoots(); err != nil {
+		cancel()
+		return nil, err
 	}
 	s.rescan()
 	go s.rescanLoop()
 	return s, nil
+}
+
+// withServerDefaults fills opts' unset clock and disk probes and returns the
+// import concurrency (MaxConcurrent, at least 1; 2 when unset).
+func withServerDefaults(opts Options) (Options, int) {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.freeSpace == nil {
+		opts.freeSpace = diskspace.Free
+	}
+	if opts.volumeOf == nil {
+		opts.volumeOf = diskspace.VolumeOf
+	}
+	concurrent := opts.MaxConcurrent
+	if concurrent < 1 {
+		concurrent = 2
+	}
+	return opts, concurrent
+}
+
+// openRoots opens the configured storage directories; when the models
+// directory fails, the already opened binaries root is closed again.
+func (s *Server) openRoots() error {
+	var err error
+	if s.opts.BinariesDir != "" {
+		if s.bin, err = openStorageRoot(s.opts.BinariesDir); err != nil {
+			return err
+		}
+	}
+	if s.opts.ModelsDir != "" {
+		if s.mod, err = openStorageRoot(s.opts.ModelsDir); err != nil {
+			if s.bin != nil {
+				_ = s.bin.Close()
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func openStorageRoot(dir string) (*os.Root, error) {
@@ -316,6 +331,35 @@ func (s *Server) Apply(doc transfer.Document) {
 	if doc.Storage != nil {
 		st = *doc.Storage
 	}
+	want := documentJobIDs(st)
+
+	s.mu.Lock()
+	first := !s.firstSet
+	s.firstSet = true
+	prev := s.jobIDs
+	s.jobIDs = want
+	s.forgetDeleteOutcomesLocked(st.Deletes)
+	fresh, leaving, wantUp := s.diffUploadsLocked(st.Uploads)
+	freshHF, leavingHF := s.diffImportsLocked(st.HFImports, wantUp)
+	s.applyHFListsLocked(st.HFLists)
+	s.applyGrantsLocked(st.Grants)
+	s.startDeletesLocked(st.Deletes)
+	s.mu.Unlock()
+
+	s.cleanLeftStaging(first, want, prev, leaving, leavingHF)
+	s.endUploads(leaving)
+	for _, j := range leavingHF {
+		s.leaveHFImport(j)
+		if j.root == nil {
+			s.removeStaging(j.jobID)
+		}
+	}
+	s.startUploads(fresh)
+	s.startImports(freshHF)
+}
+
+// documentJobIDs is the set of upload and import job ids in st.
+func documentJobIDs(st transfer.StorageSection) map[string]struct{} {
 	want := map[string]struct{}{}
 	for _, u := range st.Uploads {
 		want[u.JobID] = struct{}{}
@@ -323,15 +367,15 @@ func (s *Server) Apply(doc transfer.Document) {
 	for _, h := range st.HFImports {
 		want[h.JobID] = struct{}{}
 	}
+	return want
+}
 
-	s.mu.Lock()
-	first := !s.firstSet
-	s.firstSet = true
-	prev := s.jobIDs
-	s.jobIDs = want
-	// Forget delete outcomes whose job left the document.
+// forgetDeleteOutcomesLocked forgets delete outcomes whose job left the
+// document and records the deletes the document holds. Called with s.mu
+// held.
+func (s *Server) forgetDeleteOutcomesLocked(deletes []transfer.PackageDelete) {
 	inDoc := map[string]struct{}{}
-	for _, d := range st.Deletes {
+	for _, d := range deletes {
 		inDoc[d.JobID] = struct{}{}
 	}
 	for id := range s.jobs {
@@ -340,9 +384,15 @@ func (s *Server) Apply(doc transfer.Document) {
 		}
 	}
 	s.deleteDoc = inDoc
-	wantUp := map[string]struct{}{}
-	var fresh []transfer.UploadSession
-	for _, u := range st.Uploads {
+}
+
+// diffUploadsLocked compares the document's upload sessions (first of each
+// job id wins) with the held ones: it returns the new specs, the held
+// sessions that left (already removed from s.uploads) and the document's
+// upload job ids. Called with s.mu held.
+func (s *Server) diffUploadsLocked(uploads []transfer.UploadSession) (fresh []transfer.UploadSession, leaving []*uploadSession, wantUp map[string]struct{}) {
+	wantUp = map[string]struct{}{}
+	for _, u := range uploads {
 		if _, dup := wantUp[u.JobID]; dup {
 			continue
 		}
@@ -351,16 +401,22 @@ func (s *Server) Apply(doc transfer.Document) {
 			fresh = append(fresh, u)
 		}
 	}
-	var leaving []*uploadSession
 	for id, u := range s.uploads {
 		if _, ok := wantUp[id]; !ok {
 			leaving = append(leaving, u)
 			delete(s.uploads, id)
 		}
 	}
+	return fresh, leaving, wantUp
+}
+
+// diffImportsLocked compares the document's Hugging Face imports (first of
+// each job id wins; an id that is an upload's is skipped) with the held ones:
+// it returns the new specs and the held imports that left (already removed
+// from s.imports). Called with s.mu held.
+func (s *Server) diffImportsLocked(imports []transfer.HFImport, wantUp map[string]struct{}) (fresh []transfer.HFImport, leaving []*hfImportJob) {
 	wantHF := map[string]struct{}{}
-	var freshHF []transfer.HFImport
-	for _, h := range st.HFImports {
+	for _, h := range imports {
 		if _, dup := wantHF[h.JobID]; dup {
 			continue
 		}
@@ -369,27 +425,35 @@ func (s *Server) Apply(doc transfer.Document) {
 		}
 		wantHF[h.JobID] = struct{}{}
 		if _, held := s.imports[h.JobID]; !held {
-			freshHF = append(freshHF, h)
+			fresh = append(fresh, h)
 		}
 	}
-	var leavingHF []*hfImportJob
 	for id, j := range s.imports {
 		if _, ok := wantHF[id]; !ok {
-			leavingHF = append(leavingHF, j)
+			leaving = append(leaving, j)
 			delete(s.imports, id)
 		}
 	}
-	s.applyHFListsLocked(st.HFLists)
-	s.applyGrantsLocked(st.Grants)
-	for _, d := range st.Deletes {
+	return fresh, leaving
+}
+
+// startDeletesLocked spawns every document delete that is neither answered
+// nor running. Called with s.mu held.
+func (s *Server) startDeletesLocked(deletes []transfer.PackageDelete) {
+	for _, d := range deletes {
 		_, done := s.jobs[d.JobID]
 		_, running := s.deleting[d.JobID]
 		if !done && !running {
 			s.spawnDeleteLocked(d)
 		}
 	}
-	s.mu.Unlock()
+}
 
+// cleanLeftStaging manages staging hygiene: the first Apply sweeps every
+// staging not in want; a later one removes the staging of each job that left
+// the document, except a leaving session's or import's (that goes once
+// nothing runs on it).
+func (s *Server) cleanLeftStaging(first bool, want, prev map[string]struct{}, leaving []*uploadSession, leavingHF []*hfImportJob) {
 	left := map[string]struct{}{}
 	for _, u := range leaving {
 		left[u.jobID] = struct{}{}
@@ -399,16 +463,21 @@ func (s *Server) Apply(doc transfer.Document) {
 	}
 	if first {
 		s.sweepOrphanStaging(want)
-	} else {
-		for id := range prev {
-			if _, ok := want[id]; !ok {
-				if _, isSession := left[id]; !isSession {
-					s.removeStaging(id)
-				}
-			}
+		return
+	}
+	for id := range prev {
+		if _, ok := want[id]; ok {
+			continue
+		}
+		if _, isSession := left[id]; !isSession {
+			s.removeStaging(id)
 		}
 	}
-	// A leaving session's staging goes once no PUT or finalize runs on it.
+}
+
+// endUploads ends the leaving sessions. A leaving session's staging goes once
+// no PUT or finalize runs on it.
+func (s *Server) endUploads(leaving []*uploadSession) {
 	for _, u := range leaving {
 		u.leave()
 		u.abortInspection()
@@ -419,12 +488,11 @@ func (s *Server) Apply(doc transfer.Document) {
 		}
 		s.space.Release(u.jobID)
 	}
-	for _, j := range leavingHF {
-		s.leaveHFImport(j)
-		if j.root == nil {
-			s.removeStaging(j.jobID)
-		}
-	}
+}
+
+// startUploads sets up and publishes the new upload sessions, starting the
+// finalize of one restored as finalizing.
+func (s *Server) startUploads(fresh []transfer.UploadSession) {
 	for _, spec := range fresh {
 		u := s.newUploadSession(spec)
 		// Decided before publishing: afterwards state is read under u.mu.
@@ -436,7 +504,12 @@ func (s *Server) Apply(doc transfer.Document) {
 			s.spawnFinalize(u)
 		}
 	}
-	for _, spec := range freshHF {
+}
+
+// startImports sets up and publishes the new Hugging Face imports, starting
+// a worker for each that needs one.
+func (s *Server) startImports(fresh []transfer.HFImport) {
+	for _, spec := range fresh {
 		j := s.newHFImportJob(spec)
 		start := j.needsWorker() && s.spawnImport(j)
 		s.mu.Lock()
@@ -544,26 +617,51 @@ func (s *Server) runDelete(d transfer.PackageDelete) transfer.JobReport {
 // to and including the package directory, then the manifest. A foreign file
 // keeps its directory (and everything above it) in place.
 func deletePackage(root *os.Root, rootName string, e catalogEntry) error {
-	if name, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version); err != nil || name != rootName {
-		return errUnsafePackage
-	}
-	pkgDir, rels, ok := e.fileRels()
-	if !ok {
-		return errUnsafePackage
-	}
-	if e.Kind == pkgfmt.KindBinary {
-		// A binary package is exactly one archive file.
-		fn, err := archiveFileName(e.Version, e.ArchiveFormat)
-		if err != nil || len(e.Files) != 1 || e.Files[0].RelPath != fn {
-			return errUnsafePackage
-		}
+	pkgDir, rels, err := deletableFiles(rootName, e)
+	if err != nil {
+		return err
 	}
 	for _, rel := range rels {
 		if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-	// Deepest directories first; stop climbing at the first non-empty one.
+	removePackageDirs(root, pkgDir, rels)
+	p, err := catalogPath(e.ID)
+	if err != nil {
+		return err
+	}
+	if err := root.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// deletableFiles checks that the manifest describes a package of this root
+// with a safe layout (a binary package: exactly its one archive file) and
+// returns its package directory and file paths; errUnsafePackage otherwise.
+func deletableFiles(rootName string, e catalogEntry) (pkgDir string, rels []string, _ error) {
+	if name, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version); err != nil || name != rootName {
+		return "", nil, errUnsafePackage
+	}
+	pkgDir, rels, ok := e.fileRels()
+	if !ok {
+		return "", nil, errUnsafePackage
+	}
+	if e.Kind == pkgfmt.KindBinary {
+		// A binary package is exactly one archive file.
+		fn, err := archiveFileName(e.Version, e.ArchiveFormat)
+		if err != nil || len(e.Files) != 1 || e.Files[0].RelPath != fn {
+			return "", nil, errUnsafePackage
+		}
+	}
+	return pkgDir, rels, nil
+}
+
+// removePackageDirs removes the directories below pkgDir that held rels, and
+// pkgDir itself, deepest first. A non-empty or already-missing directory is
+// simply left alone, which stops the climb at the first non-empty one.
+func removePackageDirs(root *os.Root, pkgDir string, rels []string) {
 	dirs := map[string]struct{}{}
 	for _, rel := range rels {
 		for d := path.Dir(rel); len(d) > len(pkgDir) && d != "."; d = path.Dir(d) {
@@ -577,17 +675,8 @@ func deletePackage(root *os.Root, rootName string, e catalogEntry) error {
 	ordered = append(ordered, pkgDir)
 	sort.Slice(ordered, func(i, k int) bool { return len(ordered[i]) > len(ordered[k]) })
 	for _, d := range ordered {
-		// A non-empty or already-missing directory is simply left alone.
 		_ = root.Remove(d)
 	}
-	p, err := catalogPath(e.ID)
-	if err != nil {
-		return err
-	}
-	if err := root.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
 }
 
 // sweepOrphanStaging removes every direct child of .staging named like a job id

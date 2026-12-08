@@ -355,40 +355,64 @@ func (c *hfClient) List(ctx context.Context, repo, revision string) (commit stri
 		return "", nil, false, hfFail(errHFBadResponse, "revision did not resolve to a commit")
 	}
 	commit = info.SHA
-	next := c.endpoint + "/api/models/" + repo + "/tree/" + commit + "?recursive=true&expand=true"
+	files, truncated, err = c.listTree(ctx, c.endpoint+"/api/models/"+repo+"/tree/"+commit+"?recursive=true&expand=true")
+	if err != nil {
+		return "", nil, false, err
+	}
+	return commit, files, truncated, nil
+}
+
+// listTree walks the tree listing from its first page next, following
+// rel="next" links: at most hfMaxListPages pages and hfMaxListFiles files
+// (truncated past either), never the same page twice.
+func (c *hfClient) listTree(ctx context.Context, next string) (files []transfer.HFFileSpec, truncated bool, err error) {
 	files = []transfer.HFFileSpec{}
 	seen := map[string]struct{}{}
 	for page := 0; next != ""; page++ {
 		if page == hfMaxListPages {
-			return commit, files, true, nil
+			return files, true, nil
 		}
 		if _, dup := seen[next]; dup {
-			return "", nil, false, hfFail(errHFBadResponse, "listing pagination loops")
+			return nil, false, hfFail(errHFBadResponse, "listing pagination loops")
 		}
 		seen[next] = struct{}{}
 		var entries []hfTreeEntry
 		h, err := c.getJSON(ctx, next, &entries)
 		if err != nil {
-			return "", nil, false, err
+			return nil, false, err
 		}
-		for _, e := range entries {
-			if e.Type != "file" {
-				continue
-			}
-			f, ok := hfFileOf(e)
-			if !ok {
-				return "", nil, false, hfFail(errHFBadResponse, "listing holds an invalid file entry")
-			}
-			if len(files) == hfMaxListFiles {
-				return commit, files, true, nil
-			}
-			files = append(files, f)
+		var full bool
+		if files, full, err = appendTreeFiles(files, entries); err != nil {
+			return nil, false, err
+		}
+		if full {
+			return files, true, nil
 		}
 		if next, err = c.nextPage(next, h.Get("Link")); err != nil {
-			return "", nil, false, err
+			return nil, false, err
 		}
 	}
-	return commit, files, false, nil
+	return files, false, nil
+}
+
+// appendTreeFiles appends the file entries of one listing page to files
+// (directories skipped). It reports full when hfMaxListFiles is reached
+// before the page's files are all in, and fails on an invalid file entry.
+func appendTreeFiles(files []transfer.HFFileSpec, entries []hfTreeEntry) (_ []transfer.HFFileSpec, full bool, _ error) {
+	for _, e := range entries {
+		if e.Type != "file" {
+			continue
+		}
+		f, ok := hfFileOf(e)
+		if !ok {
+			return nil, false, hfFail(errHFBadResponse, "listing holds an invalid file entry")
+		}
+		if len(files) == hfMaxListFiles {
+			return files, true, nil
+		}
+		files = append(files, f)
+	}
+	return files, false, nil
 }
 
 func hfFileOf(e hfTreeEntry) (transfer.HFFileSpec, bool) {
@@ -427,35 +451,48 @@ func (c *hfClient) nextPage(current, link string) (string, error) {
 			continue
 		}
 		target, params := part[1:end], part[end+1:]
-		isNext := false
-		for _, p := range strings.Split(params, ";") {
-			k, v, _ := strings.Cut(strings.TrimSpace(p), "=")
-			if strings.EqualFold(strings.TrimSpace(k), "rel") {
-				for _, r := range strings.Fields(strings.Trim(strings.TrimSpace(v), `"`)) {
-					if strings.EqualFold(r, "next") {
-						isNext = true
-					}
-				}
-			}
-		}
-		if !isNext {
+		if !linkRelIsNext(params) {
 			continue
 		}
-		cur, err := url.Parse(current)
-		if err != nil {
-			return "", hfFail(errHFBadResponse, "invalid listing page link")
-		}
-		ref, err := url.Parse(target)
-		if err != nil {
-			return "", hfFail(errHFBadResponse, "invalid listing page link")
-		}
-		u := cur.ResolveReference(ref)
-		if !strings.EqualFold(u.Scheme, c.base.Scheme) || !strings.EqualFold(u.Host, c.base.Host) || u.User != nil {
-			return "", hfFail(errHFBadResponse, "listing page link leaves the endpoint")
-		}
-		return u.String(), nil
+		return c.resolvePageLink(current, target)
 	}
 	return "", nil
+}
+
+// linkRelIsNext reports whether a Link entry's parameters carry rel="next".
+func linkRelIsNext(params string) bool {
+	isNext := false
+	for _, p := range strings.Split(params, ";") {
+		k, v, _ := strings.Cut(strings.TrimSpace(p), "=")
+		if !strings.EqualFold(strings.TrimSpace(k), "rel") {
+			continue
+		}
+		for _, r := range strings.Fields(strings.Trim(strings.TrimSpace(v), `"`)) {
+			if strings.EqualFold(r, "next") {
+				isNext = true
+			}
+		}
+	}
+	return isNext
+}
+
+// resolvePageLink resolves a next-page target against the current page,
+// refusing one on another scheme or host than the endpoint, or with
+// userinfo.
+func (c *hfClient) resolvePageLink(current, target string) (string, error) {
+	cur, err := url.Parse(current)
+	if err != nil {
+		return "", hfFail(errHFBadResponse, "invalid listing page link")
+	}
+	ref, err := url.Parse(target)
+	if err != nil {
+		return "", hfFail(errHFBadResponse, "invalid listing page link")
+	}
+	u := cur.ResolveReference(ref)
+	if !strings.EqualFold(u.Scheme, c.base.Scheme) || !strings.EqualFold(u.Host, c.base.Host) || u.User != nil {
+		return "", hfFail(errHFBadResponse, "listing page link leaves the endpoint")
+	}
+	return u.String(), nil
 }
 
 // fileURL is the resolve URL of a repository file at a commit, every path
@@ -476,25 +513,9 @@ func (c *hfClient) fileURL(repo, commit, p string) string {
 // A stalled body (no bytes for the idle timeout), a dropped connection, a 5xx
 // and a 429 are retryable hfErrors; the caller resumes from dst.Offset().
 func (c *hfClient) download(ctx context.Context, repo, commit string, f transfer.HFFileSpec, dst *resumable.File, progress func(int64)) error {
-	reset := func() error {
-		if err := dst.Reset(); err != nil {
-			return writeFailure(err)
-		}
-		progress(0)
-		return nil
-	}
-	if f.LFSSHA256 == "" && dst.Offset() > 0 {
-		if err := reset(); err != nil {
-			return err
-		}
-	}
-	if dst.Offset() > f.Size {
-		if err := reset(); err != nil {
-			return err
-		}
-	}
-	if dst.Offset() == f.Size {
-		return nil
+	reset := func() error { return resetDownload(dst, progress) }
+	if done, err := prepareDownloadOffset(f, dst, reset); err != nil || done {
+		return err
 	}
 	rctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -511,6 +532,62 @@ func (c *hfClient) download(ctx context.Context, repo, commit string, f transfer
 		return err
 	}
 	defer resp.Body.Close()
+	if err := acceptDownloadResponse(resp, offset, reset); err != nil {
+		return err
+	}
+	remaining := f.Size - dst.Offset()
+	if resp.ContentLength >= 0 && resp.ContentLength != remaining {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, hfErrorBodyDrainSize))
+		return hfFail(errHFSizeMismatch, "file size differs from its listed size")
+	}
+	idle := time.AfterFunc(c.idle, func() { cancel(errDownloadStalled) })
+	defer idle.Stop()
+	if err := c.copyDownloadBody(ctx, rctx, resp.Body, dst, f.Size, progress, idle); err != nil {
+		return err
+	}
+	// Exactly f.Size bytes are on disk; anything more in the body is a lie
+	// about the size, never written.
+	var one [1]byte
+	if n, _ := io.ReadFull(resp.Body, one[:]); n > 0 {
+		return hfFail(errHFSizeMismatch, "file is longer than its listed size")
+	}
+	if err := dst.Checkpoint(); err != nil {
+		return writeFailure(err)
+	}
+	return nil
+}
+
+// resetDownload truncates dst to empty and reports offset 0.
+func resetDownload(dst *resumable.File, progress func(int64)) error {
+	if err := dst.Reset(); err != nil {
+		return writeFailure(err)
+	}
+	progress(0)
+	return nil
+}
+
+// prepareDownloadOffset settles where a download resumes: a non-LFS file
+// always starts over, and so does one already past its listed size. It
+// reports done when dst already holds exactly f.Size bytes.
+func prepareDownloadOffset(f transfer.HFFileSpec, dst *resumable.File, reset func() error) (done bool, err error) {
+	if f.LFSSHA256 == "" && dst.Offset() > 0 {
+		if err := reset(); err != nil {
+			return false, err
+		}
+	}
+	if dst.Offset() > f.Size {
+		if err := reset(); err != nil {
+			return false, err
+		}
+	}
+	return dst.Offset() == f.Size, nil
+}
+
+// acceptDownloadResponse checks the response status against the requested
+// offset: a 206 must start exactly there (else the file restarts and the
+// attempt is retryable), a 200 starts the file over, a 416 means the file is
+// shorter than listed, and anything else is a status error.
+func acceptDownloadResponse(resp *http.Response, offset int64, reset func() error) error {
 	switch {
 	case resp.StatusCode == http.StatusPartialContent && offset > 0:
 		if start, ok := contentRangeStart(resp.Header.Get("Content-Range")); !ok || start != offset {
@@ -532,58 +609,65 @@ func (c *hfClient) download(ctx context.Context, repo, commit string, f transfer
 	default:
 		return statusError(resp)
 	}
-	remaining := f.Size - dst.Offset()
-	if resp.ContentLength >= 0 && resp.ContentLength != remaining {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, hfErrorBodyDrainSize))
-		return hfFail(errHFSizeMismatch, "file size differs from its listed size")
-	}
-	idle := time.AfterFunc(c.idle, func() { cancel(errDownloadStalled) })
-	defer idle.Stop()
+	return nil
+}
+
+// copyDownloadBody copies body into dst until dst holds size bytes, never
+// past it, resetting the idle timer on every read that brings bytes and
+// checkpointing every checkpointEvery bytes.
+func (c *hfClient) copyDownloadBody(ctx, rctx context.Context, body io.Reader, dst *resumable.File, size int64, progress func(int64), idle *time.Timer) error {
 	buf := make([]byte, hfCopyBufSize)
 	var sinceCheckpoint int64
-	for dst.Offset() < f.Size {
-		want := min(int64(len(buf)), f.Size-dst.Offset())
-		n, rerr := resp.Body.Read(buf[:want])
+	for dst.Offset() < size {
+		want := min(int64(len(buf)), size-dst.Offset())
+		n, rerr := body.Read(buf[:want])
 		if n > 0 {
 			idle.Reset(c.idle)
-			if _, err := dst.Write(buf[:n]); err != nil {
-				return writeFailure(err)
-			}
-			progress(dst.Offset())
-			sinceCheckpoint += int64(n)
-			if sinceCheckpoint >= c.checkpointEvery {
-				if err := dst.Checkpoint(); err != nil {
-					return writeFailure(err)
-				}
-				sinceCheckpoint = 0
+			if err := c.writeDownloadChunk(dst, buf[:n], &sinceCheckpoint, progress); err != nil {
+				return err
 			}
 		}
 		if rerr != nil {
-			if errors.Is(rerr, io.EOF) && dst.Offset() < f.Size {
-				return hfFail(errHFSizeMismatch, "file is shorter than its listed size")
-			}
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if errors.Is(context.Cause(rctx), errDownloadStalled) {
-				return hfRetryable(errHFUnavailable, "download stalled")
-			}
-			return hfRetryable(errHFUnavailable, "download interrupted")
+			return downloadReadEnd(ctx, rctx, rerr, dst.Offset() < size)
 		}
 	}
-	// Exactly f.Size bytes are on disk; anything more in the body is a lie
-	// about the size, never written.
-	var one [1]byte
-	if n, _ := io.ReadFull(resp.Body, one[:]); n > 0 {
-		return hfFail(errHFSizeMismatch, "file is longer than its listed size")
-	}
-	if err := dst.Checkpoint(); err != nil {
+	return nil
+}
+
+// writeDownloadChunk appends p to dst, reports the new offset and
+// checkpoints once sinceCheckpoint reaches checkpointEvery.
+func (c *hfClient) writeDownloadChunk(dst *resumable.File, p []byte, sinceCheckpoint *int64, progress func(int64)) error {
+	if _, err := dst.Write(p); err != nil {
 		return writeFailure(err)
 	}
+	progress(dst.Offset())
+	*sinceCheckpoint += int64(len(p))
+	if *sinceCheckpoint >= c.checkpointEvery {
+		if err := dst.Checkpoint(); err != nil {
+			return writeFailure(err)
+		}
+		*sinceCheckpoint = 0
+	}
 	return nil
+}
+
+// downloadReadEnd classifies the read error that ended a body copy: an EOF
+// short of the listed size is hf.size_mismatch, an EOF at it is no error, and
+// anything else is the caller's cancellation or a retryable stall or drop.
+func downloadReadEnd(ctx, rctx context.Context, rerr error, short bool) error {
+	if errors.Is(rerr, io.EOF) && short {
+		return hfFail(errHFSizeMismatch, "file is shorter than its listed size")
+	}
+	if errors.Is(rerr, io.EOF) {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(context.Cause(rctx), errDownloadStalled) {
+		return hfRetryable(errHFUnavailable, "download stalled")
+	}
+	return hfRetryable(errHFUnavailable, "download interrupted")
 }
 
 var errDownloadStalled = errors.New("storage: download stalled")

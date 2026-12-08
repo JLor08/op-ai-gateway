@@ -421,23 +421,42 @@ func scanBinariesCtx(ctx context.Context, now time.Time, allowed []string, stat 
 // probed). A string that looks like a WSL entry but is not a well-formed one
 // is not listed.
 func scanAll(ctx context.Context, now time.Time, allowed []string, native *prober, w *wslProbes, cache map[string]cachedVersion) []BinaryInfo {
-	return scanWithInstalled(ctx, now, allowed, nil, nil, native, w, cache)
+	return scanWithInstalled(ctx, now, allowed, installedEntries{}, native, w, cache)
+}
+
+// installedEntries is the install ledger's side of a scan: its executable
+// files (native absolute paths) and the check each must pass right before it
+// is probed (nil: none passes).
+type installedEntries struct {
+	paths  []string
+	verify func(string) bool
 }
 
 // scanWithInstalled is scanAll plus the install ledger's executable files
-// (installed, native absolute paths). An installed path that is also an
+// (inst.paths, native absolute paths). An installed path that is also an
 // allowed entry is listed once, as the allowed entry. Every other installed
 // path is version/protocol-probed exactly like an allowed one -- through
-// native, executing that very path string -- but only when verify(path)
+// native, executing that very path string -- but only when inst.verify(path)
 // passes right before; one that does not (nil verify included) is listed
 // with allowed:false and never executed, and its cached run is forgotten.
-func scanWithInstalled(ctx context.Context, now time.Time, allowed, installed []string, verify func(string) bool, native *prober, w *wslProbes, cache map[string]cachedVersion) []BinaryInfo {
+func scanWithInstalled(ctx context.Context, now time.Time, allowed []string, inst installedEntries, native *prober, w *wslProbes, cache map[string]cachedVersion) []BinaryInfo {
 	sc := &binaryScan{
 		ctx: ctx, now: now, cache: cache,
 		out:   make([]BinaryInfo, 0, len(allowed)),
 		byDir: map[string]int{},
 	}
 	seen := map[string]bool{}
+	if !sc.addAllowed(allowed, seen, native, w) || !sc.addInstalled(inst, seen, native) {
+		return sc.out
+	}
+	inheritSiblingVersions(sc.out, sc.byDir)
+	return sc.out
+}
+
+// addAllowed lists every allowed entry not yet seen, marking each seen. It
+// reports false when a shutdown overtook a version run (see add): the scan
+// ends there.
+func (sc *binaryScan) addAllowed(allowed []string, seen map[string]bool, native *prober, w *wslProbes) bool {
 	for _, p := range allowed {
 		if p == "" || seen[p] {
 			continue
@@ -453,28 +472,35 @@ func scanWithInstalled(ctx context.Context, now time.Time, allowed, installed []
 			ok = sc.add(p, p, native)
 		}
 		if !ok {
-			return sc.out
+			return false
 		}
 	}
-	for _, p := range installed {
+	return true
+}
+
+// addInstalled lists every installed path not yet seen, marking each seen:
+// probed through native when inst.verify passes, else listed unallowed and
+// never executed. It reports false when the scan is to end (ctx done, or a
+// shutdown overtook a version run).
+func (sc *binaryScan) addInstalled(inst installedEntries, seen map[string]bool, native *prober) bool {
+	for _, p := range inst.paths {
 		if p == "" || seen[p] {
 			continue
 		}
 		seen[p] = true
-		if ctx.Err() != nil {
-			return sc.out
+		if sc.ctx.Err() != nil {
+			return false
 		}
-		if verify == nil || !verify(p) {
+		if inst.verify == nil || !inst.verify(p) {
 			delete(sc.cache, p)
 			sc.out = append(sc.out, BinaryInfo{Path: p, Kind: binaryKind(p)})
 			continue
 		}
 		if !sc.add(p, p, native) {
-			return sc.out
+			return false
 		}
 	}
-	inheritSiblingVersions(sc.out, sc.byDir)
-	return sc.out
+	return true
 }
 
 // binaryScan is one scanAll pass: its inputs, and the inventory built so far.
@@ -906,7 +932,7 @@ func (b *binaryInventory) rescan(ctx context.Context) {
 	if b.installed != nil {
 		installed, verify = b.installed.ExecutablePaths(), b.verifyInstalled
 	}
-	list := scanWithInstalled(ctx, time.Now(), b.allowed, installed, verify,
+	list := scanWithInstalled(ctx, time.Now(), b.allowed, installedEntries{paths: installed, verify: verify},
 		&prober{stat: b.stat, runVersion: b.runVersion, runProtocol: b.runProtocol},
 		&wslProbes{ctx: ctx, cfg: b.wsl, call: b.wslRun}, b.cache)
 	b.pruneCacheLocked(installed)

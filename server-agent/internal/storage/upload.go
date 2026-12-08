@@ -151,11 +151,7 @@ func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
 		// An install was interrupted after its intent was written: finalize
 		// completes it from the intent; no bytes are needed and no space is
 		// reserved (only renames remain).
-		u.intent = in
-		for i, f := range u.files {
-			f.received, f.complete, f.sum = f.size, true, in.Files[i].SHA256
-		}
-		u.state = uploadFinalizing
+		u.adoptIntent(in)
 		return u
 	}
 	if f := s.destinationFree(j); f != nil {
@@ -167,27 +163,57 @@ func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
 		return u
 	}
 	if remaining := u.remainingLocked(); remaining > 0 {
-		if err := s.space.Reserve(u.jobID, u.rootDir, remaining); err != nil {
-			msg := "not enough free space for the upload"
-			if errors.Is(err, diskspace.ErrSpaceUnknown) {
-				msg = "free space could not be determined; refusing the upload (fail closed)"
-			} else if !errors.Is(err, diskspace.ErrInsufficientSpace) {
-				msg = "free space check failed; refusing the upload (fail closed)"
-			}
-			s.failSetup(u, &jobFailure{errUploadNoSpace, msg})
+		if f := reserveFailure(s.space.Reserve(u.jobID, u.rootDir, remaining), errUploadNoSpace, "upload"); f != nil {
+			s.failSetup(u, f)
 			return u
 		}
 	}
-	for _, f := range u.files {
-		if f.complete && f.expected != "" && f.sum != f.expected {
-			s.failSetup(u, &jobFailure{errUploadHashMismatch, "file content does not match its expected SHA-256"})
-			return u
-		}
+	if u.completeFileMismatches() {
+		s.failSetup(u, &jobFailure{errUploadHashMismatch, "file content does not match its expected SHA-256"})
+		return u
 	}
 	if u.allComplete() {
 		u.state = uploadFinalizing
 	}
 	return u
+}
+
+// adoptIntent makes the session finalize from an interrupted install's
+// intent: every file counts as complete with the intent's SHA-256.
+func (u *uploadSession) adoptIntent(in *installIntent) {
+	u.intent = in
+	for i, f := range u.files {
+		f.received, f.complete, f.sum = f.size, true, in.Files[i].SHA256
+	}
+	u.state = uploadFinalizing
+}
+
+// reserveFailure turns a space reservation error into the job failure with
+// code (nil for none). A volume whose free space cannot be determined, or a
+// failed check, refuses the job too (fail closed); what names the job kind
+// in the message.
+func reserveFailure(err error, code, what string) *jobFailure {
+	if err == nil {
+		return nil
+	}
+	msg := "not enough free space for the " + what
+	if errors.Is(err, diskspace.ErrSpaceUnknown) {
+		msg = "free space could not be determined; refusing the " + what + " (fail closed)"
+	} else if !errors.Is(err, diskspace.ErrInsufficientSpace) {
+		msg = "free space check failed; refusing the " + what + " (fail closed)"
+	}
+	return &jobFailure{code, msg}
+}
+
+// completeFileMismatches reports whether a file already complete in staging
+// does not match its expected SHA-256.
+func (u *uploadSession) completeFileMismatches() bool {
+	for _, f := range u.files {
+		if f.complete && f.expected != "" && f.sum != f.expected {
+			return true
+		}
+	}
+	return false
 }
 
 // failSetup fails a session before it is published and removes its staging.
@@ -201,67 +227,12 @@ func (s *Server) failSetup(u *uploadSession, f *jobFailure) {
 }
 
 func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *jobFailure {
-	invalid := func(msg string) *jobFailure { return &jobFailure{errUploadInvalidSession, msg} }
-	if !u.validJob {
-		return invalid("invalid job id")
+	if f := s.validateUploadTarget(u, spec); f != nil {
+		return f
 	}
-	raw, err := hex.DecodeString(spec.SecretSHA256)
-	if err != nil || len(raw) != sha256.Size {
-		return invalid("invalid session secret hash")
-	}
-	copy(u.secret[:], raw)
-	u.secretOK = true
 	p := spec.Package
-	if !validID(p.ID) {
-		return invalid("invalid package id")
-	}
-	rootName, pkgDir, err := packageDir(p.Kind, p.Category, p.Name, p.Version)
-	if err != nil {
-		return invalid("invalid package coordinates")
-	}
-	if p.Kind == pkgfmt.KindModel && p.Version != "" {
-		// A model's layout has no version; its key is (category, name).
-		return invalid("a model package has no version")
-	}
-	root, dir := s.rootFor(rootName)
-	if root == nil {
-		return &jobFailure{errDirNotConfigured, "no storage directory is configured for this package kind"}
-	}
-	u.root, u.rootDir, u.pkgDir = root, dir, pkgDir
-	u.staging = stagingDirName + "/" + u.jobID
-	if len(p.Files) == 0 || len(p.Files) > maxUploadFiles {
-		return invalid("invalid number of files")
-	}
-	if p.Kind == pkgfmt.KindBinary {
-		fn, err := archiveFileName(p.Version, p.ArchiveFormat)
-		if err != nil {
-			return invalid("invalid archive format")
-		}
-		if len(p.Files) != 1 || p.Files[0].RelPath != fn {
-			return invalid("a binary package is exactly its archive file")
-		}
-	} else {
-		// A model is never an archive; whatever the document says is not used.
-		u.spec.ArchiveFormat = ""
-	}
-	known := map[string]struct{}{}
-	for _, f := range p.Files {
-		known[f.RelPath] = struct{}{}
-	}
-	for rel, h := range spec.ExpectedSHA256 {
-		if _, ok := known[rel]; !ok || (h != "" && !validHexSHA256(h)) {
-			return invalid("invalid expected SHA-256")
-		}
-	}
-	rels := make([]string, 0, len(p.Files))
-	for _, f := range p.Files {
-		if f.Size <= 0 || f.Size > maxUploadFileSize {
-			return invalid("invalid file size")
-		}
-		rels = append(rels, f.RelPath)
-	}
-	if msg := checkRelPaths(rels); msg != "" {
-		return invalid(msg)
+	if f := u.validateUploadFiles(spec); f != nil {
+		return f
 	}
 	for i, f := range p.Files {
 		// Staging is flat and index-named, so no rel_path can collide there
@@ -275,6 +246,103 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 		})
 	}
 	return nil
+}
+
+// uploadInvalid is an upload.invalid_session failure.
+func uploadInvalid(msg string) *jobFailure { return &jobFailure{errUploadInvalidSession, msg} }
+
+// validateUploadTarget checks the session's job id, secret hash and package
+// coordinates, records the secret, and resolves the storage root, package
+// directory and staging directory into u.
+func (s *Server) validateUploadTarget(u *uploadSession, spec transfer.UploadSession) *jobFailure {
+	if !u.validJob {
+		return uploadInvalid("invalid job id")
+	}
+	raw, err := hex.DecodeString(spec.SecretSHA256)
+	if err != nil || len(raw) != sha256.Size {
+		return uploadInvalid("invalid session secret hash")
+	}
+	copy(u.secret[:], raw)
+	u.secretOK = true
+	p := spec.Package
+	if !validID(p.ID) {
+		return uploadInvalid("invalid package id")
+	}
+	rootName, pkgDir, err := packageDir(p.Kind, p.Category, p.Name, p.Version)
+	if err != nil {
+		return uploadInvalid("invalid package coordinates")
+	}
+	if p.Kind == pkgfmt.KindModel && p.Version != "" {
+		// A model's layout has no version; its key is (category, name).
+		return uploadInvalid("a model package has no version")
+	}
+	root, dir := s.rootFor(rootName)
+	if root == nil {
+		return &jobFailure{errDirNotConfigured, "no storage directory is configured for this package kind"}
+	}
+	u.root, u.rootDir, u.pkgDir = root, dir, pkgDir
+	u.staging = stagingDirName + "/" + u.jobID
+	return nil
+}
+
+// validateUploadFiles checks the package's file list: its length, a binary's
+// single archive file, the expected SHA-256 map, every size and the
+// rel_paths.
+func (u *uploadSession) validateUploadFiles(spec transfer.UploadSession) *jobFailure {
+	p := spec.Package
+	if len(p.Files) == 0 || len(p.Files) > maxUploadFiles {
+		return uploadInvalid("invalid number of files")
+	}
+	if f := u.checkUploadArchive(p); f != nil {
+		return f
+	}
+	if !validExpectedSHA256(p.Files, spec.ExpectedSHA256) {
+		return uploadInvalid("invalid expected SHA-256")
+	}
+	rels := make([]string, 0, len(p.Files))
+	for _, f := range p.Files {
+		if f.Size <= 0 || f.Size > maxUploadFileSize {
+			return uploadInvalid("invalid file size")
+		}
+		rels = append(rels, f.RelPath)
+	}
+	if msg := checkRelPaths(rels); msg != "" {
+		return uploadInvalid(msg)
+	}
+	return nil
+}
+
+// checkUploadArchive checks that a binary package is exactly its archive
+// file; a model's archive format is cleared (a model is never an archive).
+func (u *uploadSession) checkUploadArchive(p transfer.PackageSpec) *jobFailure {
+	if p.Kind != pkgfmt.KindBinary {
+		// A model is never an archive; whatever the document says is not used.
+		u.spec.ArchiveFormat = ""
+		return nil
+	}
+	fn, err := archiveFileName(p.Version, p.ArchiveFormat)
+	if err != nil {
+		return uploadInvalid("invalid archive format")
+	}
+	if len(p.Files) != 1 || p.Files[0].RelPath != fn {
+		return uploadInvalid("a binary package is exactly its archive file")
+	}
+	return nil
+}
+
+// validExpectedSHA256 reports whether every expected SHA-256 names a package
+// file and is empty or a valid hex digest.
+func validExpectedSHA256(files []transfer.FileSpec, expected map[string]string) bool {
+	known := map[string]struct{}{}
+	for _, f := range files {
+		known[f.RelPath] = struct{}{}
+	}
+	for rel, h := range expected {
+		if _, ok := known[rel]; !ok || (h != "" && !validHexSHA256(h)) {
+			return false
+		}
+	}
+	return true
 }
 
 // checkRelPaths validates a package's file paths: each passes
@@ -569,58 +637,20 @@ type chunkResult struct {
 // this chunk completed the package, so finalize is due.
 func (s *Server) putChunk(u *uploadSession, f *uploadFile, offset int64, body io.Reader, clen int64) (chunkResult, bool) {
 	start := s.opts.Now()
-	ok := func() chunkResult { return chunkResult{status: 200, received: f.received, complete: f.complete} }
-	errRes := func(status int, code string) chunkResult {
-		return chunkResult{status: status, code: code, received: f.received, complete: f.complete}
-	}
-	failed := func() (chunkResult, bool) {
-		u.mu.Lock()
-		jobCode := u.errCode
-		u.mu.Unlock()
-		r := errRes(409, errUploadSessionFailed)
-		r.jobCode = jobCode
-		return r, false
-	}
 	if u.stateOf() == uploadFailed {
-		return failed()
+		return chunkFailed(u, f), false
 	}
-
 	if offset != f.received {
-		// An exact re-send of the last accepted chunk is a no-op.
-		if f.last.n > 0 && offset == f.last.offset && (clen < 0 || clen == f.last.n) {
-			n, sum, err := hashBody(body)
-			if err != nil {
-				return bodyError(err, f), false
-			}
-			if n == f.last.n && sum == f.last.sum {
-				return ok(), false
-			}
-		}
-		return errRes(409, errUploadOffsetMismatch), false
+		return resentChunk(f, offset, body, clen), false
 	}
 	remaining := f.size - f.received
-	if clen > remaining {
-		return errRes(409, errUploadSizeExceeded), false
+	if r, answered := chunkWithoutWrite(f, body, clen, remaining); answered {
+		return r, false
 	}
-	if clen == 0 {
-		return ok(), false
-	}
-	if f.complete {
-		// offset == size with a body of unknown length: anything is too much.
-		n, _, err := hashBody(io.LimitReader(body, 1))
-		if err != nil {
-			return bodyError(err, f), false
-		}
-		if n > 0 {
-			return errRes(409, errUploadSizeExceeded), false
-		}
-		return ok(), false
-	}
-
 	rf, err := resumable.OpenIn(u.root, f.staged)
 	if err != nil {
 		slog.Warn("storage: upload file open failed", "job", u.jobID, "error", err)
-		return errRes(500, errUploadIOFailed), false
+		return chunkErr(f, 500, errUploadIOFailed), false
 	}
 	defer rf.Close()
 	if rf.Offset() != f.received {
@@ -628,69 +658,153 @@ func (s *Server) putChunk(u *uploadSession, f *uploadFile, offset int64, body io
 		u.mu.Lock()
 		f.received, f.last = rf.Offset(), chunkRecord{}
 		u.mu.Unlock()
-		return errRes(409, errUploadOffsetMismatch), false
+		return chunkErr(f, 409, errUploadOffsetMismatch), false
 	}
+	rec, r, answered := writeChunk(u, f, rf, offset, body, remaining)
+	if answered {
+		return r, false
+	}
+	return s.commitChunk(u, f, rf, rec, start)
+}
+
+// chunkOK is a 200 answer with f's progress.
+func chunkOK(f *uploadFile) chunkResult {
+	return chunkResult{status: 200, received: f.received, complete: f.complete}
+}
+
+// chunkErr is an error answer with f's progress.
+func chunkErr(f *uploadFile, status int, code string) chunkResult {
+	return chunkResult{status: status, code: code, received: f.received, complete: f.complete}
+}
+
+// chunkFailed is the answer for a session that failed: 409 with the job's
+// error code.
+func chunkFailed(u *uploadSession, f *uploadFile) chunkResult {
+	u.mu.Lock()
+	jobCode := u.errCode
+	u.mu.Unlock()
+	r := chunkErr(f, 409, errUploadSessionFailed)
+	r.jobCode = jobCode
+	return r
+}
+
+// resentChunk answers a PUT at another offset than the received one: an
+// exact re-send of the last accepted chunk is a no-op, anything else an
+// offset mismatch.
+func resentChunk(f *uploadFile, offset int64, body io.Reader, clen int64) chunkResult {
+	if f.last.n > 0 && offset == f.last.offset && (clen < 0 || clen == f.last.n) {
+		n, sum, err := hashBody(body)
+		if err != nil {
+			return bodyError(err, f)
+		}
+		if n == f.last.n && sum == f.last.sum {
+			return chunkOK(f)
+		}
+	}
+	return chunkErr(f, 409, errUploadOffsetMismatch)
+}
+
+// chunkWithoutWrite answers a PUT at the received offset that writes nothing:
+// a declared length past the file's end, an empty body, or a file already
+// complete. answered is false when the chunk is to be written.
+func chunkWithoutWrite(f *uploadFile, body io.Reader, clen, remaining int64) (_ chunkResult, answered bool) {
+	if clen > remaining {
+		return chunkErr(f, 409, errUploadSizeExceeded), true
+	}
+	if clen == 0 {
+		return chunkOK(f), true
+	}
+	if f.complete {
+		// offset == size with a body of unknown length: anything is too much.
+		n, _, err := hashBody(io.LimitReader(body, 1))
+		if err != nil {
+			return bodyError(err, f), true
+		}
+		if n > 0 {
+			return chunkErr(f, 409, errUploadSizeExceeded), true
+		}
+		return chunkOK(f), true
+	}
+	return chunkResult{}, false
+}
+
+// writeChunk appends the body (at most remaining bytes) to rf, hashing what
+// was written, and checkpoints it. It returns the chunk's record, or the
+// answer when the chunk is refused or writes nothing (answered).
+func writeChunk(u *uploadSession, f *uploadFile, rf *resumable.File, offset int64, body io.Reader, remaining int64) (_ chunkRecord, _ chunkResult, answered bool) {
 	h := sha256.New()
 	n, err := io.Copy(&teeWriter{w: rf, h: h}, io.LimitReader(body, remaining+1))
 	if err != nil {
-		var we *writeError
-		if errors.As(err, &we) {
-			if isNoSpace(we.err) {
-				return errRes(507, errUploadNoSpace), false
-			}
-			slog.Warn("storage: upload write failed", "job", u.jobID, "error", we.err)
-			return errRes(500, errUploadIOFailed), false
-		}
-		// Not checkpointed: the next OpenIn truncates the partial bytes.
-		return bodyError(err, f), false
+		return chunkRecord{}, chunkCopyError(u, f, err), true
 	}
 	if n > remaining {
-		return errRes(409, errUploadSizeExceeded), false
+		return chunkRecord{}, chunkErr(f, 409, errUploadSizeExceeded), true
 	}
 	if n == 0 {
-		return ok(), false
+		return chunkRecord{}, chunkOK(f), true
 	}
 	if err := rf.Checkpoint(); err != nil {
 		if isNoSpace(err) {
-			return errRes(507, errUploadNoSpace), false
+			return chunkRecord{}, chunkErr(f, 507, errUploadNoSpace), true
 		}
 		slog.Warn("storage: upload checkpoint failed", "job", u.jobID, "error", err)
-		return errRes(500, errUploadIOFailed), false
+		return chunkRecord{}, chunkErr(f, 500, errUploadIOFailed), true
 	}
 	var rec chunkRecord
 	rec.offset, rec.n = offset, n
 	copy(rec.sum[:], h.Sum(nil))
+	return rec, chunkResult{}, false
+}
 
+// chunkCopyError answers a failed body copy: a staging write failure (full
+// volume or I/O) or a body read failure.
+func chunkCopyError(u *uploadSession, f *uploadFile, err error) chunkResult {
+	var we *writeError
+	if errors.As(err, &we) {
+		if isNoSpace(we.err) {
+			return chunkErr(f, 507, errUploadNoSpace)
+		}
+		slog.Warn("storage: upload write failed", "job", u.jobID, "error", we.err)
+		return chunkErr(f, 500, errUploadIOFailed)
+	}
+	// Not checkpointed: the next OpenIn truncates the partial bytes.
+	return bodyError(err, f)
+}
+
+// commitChunk records a written chunk under u.mu: progress, rate and space,
+// then, when the file is complete, its SHA-256 against the expected one. The
+// bool reports that this chunk completed the package.
+func (s *Server) commitChunk(u *uploadSession, f *uploadFile, rf *resumable.File, rec chunkRecord, start time.Time) (chunkResult, bool) {
 	u.mu.Lock()
 	if u.state == uploadFailed {
 		// Another file failed the session while this chunk was written; the
 		// bytes went to staging that is about to be removed.
 		u.mu.Unlock()
-		return failed()
+		return chunkFailed(u, f), false
 	}
 	defer u.mu.Unlock()
-	f.received += n
+	f.received += rec.n
 	f.last = rec
 	u.current = f.rel
-	u.meter.add(start, s.opts.Now(), n)
+	u.meter.add(start, s.opts.Now(), rec.n)
 	s.space.Update(u.jobID, u.remainingLocked())
 	if f.received < f.size {
-		return ok(), false
+		return chunkOK(f), false
 	}
 	sum := rf.Sum()
 	if f.expected != "" && sum != f.expected {
 		u.failLocked(errUploadHashMismatch, "file content does not match its expected SHA-256")
 		s.space.Release(u.jobID)
-		r := errRes(409, errUploadHashMismatch)
+		r := chunkErr(f, 409, errUploadHashMismatch)
 		r.jobCode = errUploadHashMismatch
 		return r, false
 	}
 	f.complete, f.sum = true, sum
 	if u.state == uploadReceiving && u.allComplete() {
 		u.state = uploadFinalizing
-		return ok(), true
+		return chunkOK(f), true
 	}
-	return ok(), false
+	return chunkOK(f), false
 }
 
 // teeWriter writes to the file first and hashes exactly what was written;
@@ -763,28 +877,9 @@ func (u *uploadSession) installJob() *installJob {
 func (s *Server) finalize(u *uploadSession) {
 	defer s.wg.Done()
 	defer u.end()
-	var listing *pkgfmt.Listing
-	if u.intent == nil && u.spec.Kind == pkgfmt.KindBinary {
-		l, err := s.inspectStaged(u)
-		if s.isClosing() || u.isGone() {
-			// Shutdown or the job leaving aborted the inspection; after a
-			// shutdown a restart finalizes again from staging.
-			return
-		}
-		if err != nil {
-			u.mu.Lock()
-			var ae *pkgfmt.ArchiveError
-			if errors.As(err, &ae) {
-				u.failLocked(ae.Code, "archive refused: "+ae.Code)
-			} else {
-				slog.Warn("storage: archive inspection failed", "job", u.jobID, "error", err)
-				u.failLocked(errUploadIOFailed, "archive could not be read")
-			}
-			u.mu.Unlock()
-			s.space.Release(u.jobID)
-			return
-		}
-		listing = &l
+	listing, ok := s.finalizeListing(u)
+	if !ok {
+		return
 	}
 	u.mu.Lock()
 	if u.gone || u.state != uploadFinalizing {
@@ -810,6 +905,35 @@ func (s *Server) finalize(u *uploadSession) {
 	if f == nil {
 		s.rescan()
 	}
+}
+
+// finalizeListing inspects a binary archive for finalize (an interrupted
+// install's intent, or a model, needs none: nil). It reports false when
+// finalize is to stop: shutdown or the job leaving aborted the inspection
+// (after a shutdown a restart finalizes again from staging), or the archive
+// was refused or unreadable (the session failed).
+func (s *Server) finalizeListing(u *uploadSession) (*pkgfmt.Listing, bool) {
+	if u.intent != nil || u.spec.Kind != pkgfmt.KindBinary {
+		return nil, true
+	}
+	l, err := s.inspectStaged(u)
+	if s.isClosing() || u.isGone() {
+		return nil, false
+	}
+	if err != nil {
+		u.mu.Lock()
+		var ae *pkgfmt.ArchiveError
+		if errors.As(err, &ae) {
+			u.failLocked(ae.Code, "archive refused: "+ae.Code)
+		} else {
+			slog.Warn("storage: archive inspection failed", "job", u.jobID, "error", err)
+			u.failLocked(errUploadIOFailed, "archive could not be read")
+		}
+		u.mu.Unlock()
+		s.space.Release(u.jobID)
+		return nil, false
+	}
+	return &l, true
 }
 
 func (s *Server) inspectStaged(u *uploadSession) (pkgfmt.Listing, error) {

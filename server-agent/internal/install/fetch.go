@@ -214,19 +214,14 @@ func (j *copyJob) url(src transfer.SourceEndpoint, i int) string {
 func (j *copyJob) pullFile(ctx context.Context, ep **endpoint, i int, before int64) error {
 	spec := j.spec.Package.Files[i]
 	rel := j.stagedRel(i)
-	if err := j.root.MkdirAll(path.Dir(rel), 0o700); err != nil {
-		return &Error{Code: CodeIOFailed, Err: err}
-	}
-	f, err := resumable.OpenIn(j.root, rel)
+	f, err := j.openStaged(rel)
 	if err != nil {
-		return &Error{Code: CodeIOFailed, Err: err}
+		return err
 	}
 	defer func() { _ = f.Close() }()
 	j.setFile(spec.RelPath, before, f.Offset())
 
-	now := j.in.opts.Now
-	lastProgress := now()
-	backoff := backoffStart
+	retry := pullRetry{lastProgress: j.in.opts.Now(), backoff: backoffStart}
 	for {
 		if f.Offset() > spec.Size {
 			return j.discard(rel, &Error{Code: CodeSizeMismatch, Err: errors.New("staged file larger than manifest")})
@@ -244,24 +239,56 @@ func (j *copyJob) pullFile(ctx context.Context, ep **endpoint, i int, before int
 		if err == nil {
 			continue
 		}
-		var re retryable
-		if !errors.As(err, &re) {
+		if err := j.afterFailedAttempt(ctx, err, f, start, &retry); err != nil {
 			return err
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if f.Offset() > start {
-			lastProgress, backoff = now(), backoffStart
-		}
-		if now().Sub(lastProgress) >= j.in.opts.RetryBudget {
-			return &Error{Code: CodeSourceUnreach, Err: re.err}
-		}
-		if err := j.in.sleep(ctx, backoff); err != nil {
-			return err
-		}
-		backoff = min(backoff*2, backoffMax)
 	}
+}
+
+// openStaged opens (creating its directory) the resumable staged file rel.
+func (j *copyJob) openStaged(rel string) (*resumable.File, error) {
+	if err := j.root.MkdirAll(path.Dir(rel), 0o700); err != nil {
+		return nil, &Error{Code: CodeIOFailed, Err: err}
+	}
+	f, err := resumable.OpenIn(j.root, rel)
+	if err != nil {
+		return nil, &Error{Code: CodeIOFailed, Err: err}
+	}
+	return f, nil
+}
+
+// pullRetry is a pull's retry state: when it last made progress and the
+// next backoff.
+type pullRetry struct {
+	lastProgress time.Time
+	backoff      time.Duration
+}
+
+// afterFailedAttempt decides on a failed attempt that started at offset
+// start: a non-retryable error, or the job's cancellation, ends the pull; a
+// retryable one waits out the backoff and returns nil (try again) until no
+// progress was made for the retry budget (copy.source_unreachable). Progress
+// resets the budget and the backoff.
+func (j *copyJob) afterFailedAttempt(ctx context.Context, err error, f *resumable.File, start int64, r *pullRetry) error {
+	now := j.in.opts.Now
+	var re retryable
+	if !errors.As(err, &re) {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if f.Offset() > start {
+		r.lastProgress, r.backoff = now(), backoffStart
+	}
+	if now().Sub(r.lastProgress) >= j.in.opts.RetryBudget {
+		return &Error{Code: CodeSourceUnreach, Err: re.err}
+	}
+	if err := j.in.sleep(ctx, r.backoff); err != nil {
+		return err
+	}
+	r.backoff = min(r.backoff*2, backoffMax)
+	return nil
 }
 
 // verify checks a complete staged file against the manifest hash.
@@ -289,7 +316,7 @@ type errBody struct {
 // attempt performs one request and streams its body into f. It returns nil
 // when the body ended (the caller re-checks the offset), a retryable error for
 // transient failures, and any other error as terminal.
-func (j *copyJob) attempt(ctx context.Context, ep *endpoint, i int, f *resumable.File, rel string, before int64) (err error) {
+func (j *copyJob) attempt(ctx context.Context, ep *endpoint, i int, f *resumable.File, rel string, before int64) error {
 	size := j.spec.Package.Files[i].Size
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -312,19 +339,12 @@ func (j *copyJob) attempt(ctx context.Context, ep *endpoint, i int, f *resumable
 
 	switch {
 	case resp.StatusCode == http.StatusOK:
-		if f.Offset() > 0 {
-			if err := f.Reset(); err != nil {
-				return &Error{Code: CodeIOFailed, Err: err}
-			}
-			j.setFile(j.spec.Package.Files[i].RelPath, before, 0)
+		if err := j.restartFromZero(f, i, before); err != nil {
+			return err
 		}
 	case resp.StatusCode == http.StatusPartialContent:
-		start, end, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
-		if !ok || start != f.Offset() {
-			return &Error{Code: CodeBadResponse, Err: errors.New("content-range does not continue at the staged offset")}
-		}
-		if total != size || end != size-1 {
-			return &Error{Code: CodeSourceChanged, Err: errors.New("content-range does not match the manifest size")}
+		if err := checkContentRange(resp, f.Offset(), size); err != nil {
+			return err
 		}
 	default:
 		serr := statusError(resp)
@@ -333,7 +353,40 @@ func (j *copyJob) attempt(ctx context.Context, ep *endpoint, i int, f *resumable
 		}
 		return serr
 	}
+	return j.streamBody(ctx, resp.Body, wd, f, rel, before, size)
+}
 
+// restartFromZero handles a 200 answer: a staged file that had bytes starts
+// over at 0.
+func (j *copyJob) restartFromZero(f *resumable.File, i int, before int64) error {
+	if f.Offset() > 0 {
+		if err := f.Reset(); err != nil {
+			return &Error{Code: CodeIOFailed, Err: err}
+		}
+		j.setFile(j.spec.Package.Files[i].RelPath, before, 0)
+	}
+	return nil
+}
+
+// checkContentRange handles a 206 answer: it must continue exactly at the
+// staged offset and describe the manifest size.
+func checkContentRange(resp *http.Response, offset, size int64) error {
+	start, end, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
+	if !ok || start != offset {
+		return &Error{Code: CodeBadResponse, Err: errors.New("content-range does not continue at the staged offset")}
+	}
+	if total != size || end != size-1 {
+		return &Error{Code: CodeSourceChanged, Err: errors.New("content-range does not match the manifest size")}
+	}
+	return nil
+}
+
+// streamBody streams the response body into f, never past the manifest
+// size, re-arming the watchdog wd on every read that brings bytes. f is
+// checkpointed periodically and once more when the stream ends. It returns
+// nil when the body ended (the caller re-checks the offset), a retryable
+// error for transient failures, and any other error as terminal.
+func (j *copyJob) streamBody(ctx context.Context, body io.Reader, wd *time.Timer, f *resumable.File, rel string, before, size int64) (err error) {
 	defer func() {
 		if cerr := f.Checkpoint(); cerr != nil && err == nil {
 			err = &Error{Code: CodeIOFailed, Err: cerr}
@@ -342,36 +395,54 @@ func (j *copyJob) attempt(ctx context.Context, ep *endpoint, i int, f *resumable
 	buf := make([]byte, 256<<10)
 	sinceCheckpoint := int64(0)
 	for {
-		n, rerr := resp.Body.Read(buf)
+		n, rerr := body.Read(buf)
 		if n > 0 {
 			wd.Reset(j.in.watchdog)
-			if f.Offset()+int64(n) > size {
-				return j.discard(rel, &Error{Code: CodeSizeMismatch, Err: errors.New("source sent more bytes than the manifest size")})
+			if err := j.writeChunk(f, rel, buf[:n], before, size, &sinceCheckpoint); err != nil {
+				return err
 			}
-			if _, werr := f.Write(buf[:n]); werr != nil {
-				return &Error{Code: CodeIOFailed, Err: werr}
-			}
-			j.advance(before+f.Offset(), int64(n))
-			if sinceCheckpoint += int64(n); sinceCheckpoint >= checkpointEvery {
-				if cerr := f.Checkpoint(); cerr != nil {
-					return &Error{Code: CodeIOFailed, Err: cerr}
-				}
-				sinceCheckpoint = 0
-			}
-		}
-		if rerr == io.EOF {
-			if f.Offset() < size {
-				return retryable{errors.New("response ended before the file was complete")}
-			}
-			return nil
 		}
 		if rerr != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return retryable{rerr}
+			return streamReadEnd(ctx, rerr, f.Offset() < size)
 		}
 	}
+}
+
+// writeChunk appends p to f unless that would pass the manifest size (the
+// staged file is then discarded: copy.size_mismatch), records progress and
+// checkpoints once sinceCheckpoint reaches checkpointEvery.
+func (j *copyJob) writeChunk(f *resumable.File, rel string, p []byte, before, size int64, sinceCheckpoint *int64) error {
+	n := int64(len(p))
+	if f.Offset()+n > size {
+		return j.discard(rel, &Error{Code: CodeSizeMismatch, Err: errors.New("source sent more bytes than the manifest size")})
+	}
+	if _, werr := f.Write(p); werr != nil {
+		return &Error{Code: CodeIOFailed, Err: werr}
+	}
+	j.advance(before+f.Offset(), n)
+	if *sinceCheckpoint += n; *sinceCheckpoint >= checkpointEvery {
+		if cerr := f.Checkpoint(); cerr != nil {
+			return &Error{Code: CodeIOFailed, Err: cerr}
+		}
+		*sinceCheckpoint = 0
+	}
+	return nil
+}
+
+// streamReadEnd classifies the read error that ended a body: EOF is the end
+// (retryable when the file is still short), anything else the job's
+// cancellation or a retryable drop.
+func streamReadEnd(ctx context.Context, rerr error, short bool) error {
+	if rerr == io.EOF {
+		if short {
+			return retryable{errors.New("response ended before the file was complete")}
+		}
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return retryable{rerr}
 }
 
 func classifyTransport(err error) error {

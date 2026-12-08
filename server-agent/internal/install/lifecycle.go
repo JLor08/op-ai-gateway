@@ -82,15 +82,7 @@ func (in *Installer) Apply(doc transfer.Document) {
 	if doc.Target != nil {
 		copies, deletes = doc.Target.Copies, doc.Target.Deletes
 	}
-	want := make(map[string]transfer.CopyJob, len(copies))
-	order := make([]string, 0, len(copies))
-	for _, c := range copies {
-		if _, dup := want[c.JobID]; dup {
-			continue
-		}
-		want[c.JobID] = c
-		order = append(order, c.JobID)
-	}
+	want, order := dedupeCopies(copies)
 
 	in.mu.Lock()
 	if in.closed {
@@ -119,7 +111,32 @@ func (in *Installer) Apply(doc transfer.Document) {
 	if first {
 		in.sweepOrphans(want)
 	}
-	// Admission does I/O (stat, free-space lookup) and runs without mu.
+	admitted := in.admitAll(fresh)
+
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.publishAdmittedLocked(admitted)
+	in.scheduleLocked()
+}
+
+// dedupeCopies indexes the document's copies by job id (the first entry of
+// an id wins) and returns the ids in document order.
+func dedupeCopies(copies []transfer.CopyJob) (map[string]transfer.CopyJob, []string) {
+	want := make(map[string]transfer.CopyJob, len(copies))
+	order := make([]string, 0, len(copies))
+	for _, c := range copies {
+		if _, dup := want[c.JobID]; dup {
+			continue
+		}
+		want[c.JobID] = c
+		order = append(order, c.JobID)
+	}
+	return want, order
+}
+
+// admitAll admits the new jobs in order, each with the next sequence number.
+// Admission does I/O (stat, free-space lookup) and runs without mu.
+func (in *Installer) admitAll(fresh []transfer.CopyJob) []*jobState {
 	admitted := make([]*jobState, 0, len(fresh))
 	for _, spec := range fresh {
 		in.mu.Lock()
@@ -128,9 +145,13 @@ func (in *Installer) Apply(doc transfer.Document) {
 		in.mu.Unlock()
 		admitted = append(admitted, in.admit(spec, seq))
 	}
+	return admitted
+}
 
-	in.mu.Lock()
-	defer in.mu.Unlock()
+// publishAdmittedLocked adds the admitted jobs to in.jobs (blocked while a
+// removal of an earlier job with the same id is pending); after Close they
+// are released instead. Called with in.mu held.
+func (in *Installer) publishAdmittedLocked(admitted []*jobState) {
 	for _, st := range admitted {
 		if in.closed {
 			in.release(st)
@@ -141,7 +162,6 @@ func (in *Installer) Apply(doc transfer.Document) {
 		}
 		in.jobs[st.id] = st
 	}
-	in.scheduleLocked()
 }
 
 // refreshLocked adopts the fields of a job's entry that may change while the
@@ -174,18 +194,7 @@ func refreshLocked(st *jobState, spec transfer.CopyJob) {
 // removed.
 func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	st := &jobState{id: spec.JobID, seq: seq, kind: spec.Package.Kind}
-	finish := func(r transfer.JobReport) *jobState {
-		// A pending removal cleanup of an earlier job with this id owns its
-		// staging (its worker may still be finalising); never race it.
-		in.mu.Lock()
-		_, pending := in.removing[st.id]
-		in.mu.Unlock()
-		if !pending {
-			in.removeStaging(st.id)
-		}
-		st.terminal = &r
-		return st
-	}
+	finish := func(r transfer.JobReport) *jobState { return in.finishAdmit(st, r) }
 	fail := func(err error) *jobState { return finish(failedReport(st.id, err)) }
 	j, err := in.newCopyJob(spec)
 	if err != nil {
@@ -215,28 +224,53 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 		}
 		return fail(&Error{Code: CodeTargetExists})
 	}
-	if in.reservations != nil {
-		key := "copy:" + st.id + ":" + strconv.FormatUint(seq, 10)
-		var total int64
-		for _, f := range spec.Package.Files {
-			total += f.Size
-		}
-		need := max(total-j.stagedBytes(), 0) + st.unpacked
-		// The check adds one SafetyMargin (matching the gateway's pre-check);
-		// the job then holds its padded need, so later checks count it.
-		if err := in.reservations.Reserve(key, dir, need); err != nil {
-			code := CodeSpaceUnknown
-			if errors.Is(err, diskspace.ErrInsufficientSpace) {
-				code = CodeNoSpace
-			}
-			return fail(&Error{Code: code, Err: err})
-		}
-		in.reservations.Update(key, padded(need))
-		st.resKey = key
-		j.afterFile = func(staged int64) { in.reservations.Update(key, padded(total-staged+st.unpacked)) }
+	if err := in.reserveCopy(st, j, spec, dir); err != nil {
+		return fail(err)
 	}
 	st.job, st.dir, st.finalRel = j, dir, rel
 	return st
+}
+
+// finishAdmit makes st terminal with report r and removes its staging --
+// unless a pending removal cleanup of an earlier job with this id owns that
+// staging (its worker may still be finalising); never race it.
+func (in *Installer) finishAdmit(st *jobState, r transfer.JobReport) *jobState {
+	in.mu.Lock()
+	_, pending := in.removing[st.id]
+	in.mu.Unlock()
+	if !pending {
+		in.removeStaging(st.id)
+	}
+	st.terminal = &r
+	return st
+}
+
+// reserveCopy reserves the space job j still needs on dir (the bytes not yet
+// staged plus a binary's unpacked size) and keeps the reservation current as
+// files complete. Without reservations it does nothing.
+func (in *Installer) reserveCopy(st *jobState, j *copyJob, spec transfer.CopyJob, dir string) error {
+	if in.reservations == nil {
+		return nil
+	}
+	key := "copy:" + st.id + ":" + strconv.FormatUint(st.seq, 10)
+	var total int64
+	for _, f := range spec.Package.Files {
+		total += f.Size
+	}
+	need := max(total-j.stagedBytes(), 0) + st.unpacked
+	// The check adds one SafetyMargin (matching the gateway's pre-check);
+	// the job then holds its padded need, so later checks count it.
+	if err := in.reservations.Reserve(key, dir, need); err != nil {
+		code := CodeSpaceUnknown
+		if errors.Is(err, diskspace.ErrInsufficientSpace) {
+			code = CodeNoSpace
+		}
+		return &Error{Code: code, Err: err}
+	}
+	in.reservations.Update(key, padded(need))
+	st.resKey = key
+	j.afterFile = func(staged int64) { in.reservations.Update(key, padded(total-staged+st.unpacked)) }
+	return nil
 }
 
 // committedResult is the done report of a job whose package the ledger

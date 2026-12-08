@@ -114,8 +114,7 @@ func (c *diskCollector) Collect(ctx context.Context, dirs []DiskDir) []sample.Di
 		return nil
 	}
 	parts := c.cachedPartitions(ctx)
-	var counters map[string]disk.IOCountersStat
-	countersLoaded := false
+	counters := &lazyIOCounters{c: c}
 
 	var out []sample.Disk
 	index := map[string]int{}
@@ -123,13 +122,10 @@ func (c *diskCollector) Collect(ctx context.Context, dirs []DiskDir) []sample.Di
 		if ctx.Err() != nil {
 			break
 		}
-		path := d.Path
-		usage, err := callBounded(ctx, c, "usage:"+path, func() (*disk.UsageStat, error) { return c.src.Usage(path) })
-		if err != nil || usage == nil {
-			c.logOnce(d, err)
+		usage, ok := c.readUsage(ctx, d)
+		if !ok {
 			continue
 		}
-		c.clearErr(d.Path)
 		part, ok := volumeFor(parts, d.Path)
 		if !ok {
 			out = append(out, sample.Disk{Volume: "unresolved:" + d.Kind, Dirs: []string{d.Kind}, TotalBytes: usage.Total, FreeBytes: usage.Free})
@@ -141,14 +137,7 @@ func (c *diskCollector) Collect(ctx context.Context, dirs []DiskDir) []sample.Di
 			continue
 		}
 		entry := sample.Disk{Volume: volume, Dirs: []string{d.Kind}, TotalBytes: usage.Total, FreeBytes: usage.Free}
-		if !countersLoaded {
-			counters, err = callBounded(ctx, c, "iocounters", c.src.IOCounters)
-			if err != nil {
-				slog.Debug("disk io counters unavailable", "err", err)
-			}
-			countersLoaded = true
-		}
-		if st, found := counters[deviceKey(part.Device)]; found {
+		if st, found := counters.get(ctx)[deviceKey(part.Device)]; found {
 			r, w := st.ReadBytes, st.WriteBytes
 			entry.ReadBytes, entry.WriteBytes = &r, &w
 		}
@@ -156,6 +145,39 @@ func (c *diskCollector) Collect(ctx context.Context, dirs []DiskDir) []sample.Di
 		out = append(out, entry)
 	}
 	return out
+}
+
+// readUsage reads d's usage in time, logging a failure once per change of
+// error and clearing the logged error on success. It reports false when the
+// directory is to be skipped.
+func (c *diskCollector) readUsage(ctx context.Context, d DiskDir) (*disk.UsageStat, bool) {
+	path := d.Path
+	usage, err := callBounded(ctx, c, "usage:"+path, func() (*disk.UsageStat, error) { return c.src.Usage(path) })
+	if err != nil || usage == nil {
+		c.logOnce(d, err)
+		return nil, false
+	}
+	c.clearErr(d.Path)
+	return usage, true
+}
+
+// lazyIOCounters loads the I/O counters at most once per Collect, on first
+// use: only a resolved volume needs them.
+type lazyIOCounters struct {
+	c        *diskCollector
+	counters map[string]disk.IOCountersStat
+	loaded   bool
+}
+
+func (l *lazyIOCounters) get(ctx context.Context) map[string]disk.IOCountersStat {
+	if !l.loaded {
+		counters, err := callBounded(ctx, l.c, "iocounters", l.c.src.IOCounters)
+		if err != nil {
+			slog.Debug("disk io counters unavailable", "err", err)
+		}
+		l.counters, l.loaded = counters, true
+	}
+	return l.counters
 }
 
 func (c *diskCollector) cachedPartitions(ctx context.Context) []disk.PartitionStat {

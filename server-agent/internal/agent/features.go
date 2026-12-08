@@ -32,6 +32,11 @@ type Feature struct {
 	Since string // SemVer ("x.y.z") at which the feature shipped; must be <= Version
 }
 
+// sinceStorageServers is the release that shipped the storage-server
+// features (disk telemetry, the storage and copy-target roles, installed
+// binaries): the branch's single MINOR bump.
+const sinceStorageServers = "0.28.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -467,21 +472,21 @@ var Features = []Feature{
 	//
 	// Since is 0.28.0: agent.Features gains an entry, so the rule is a MINOR
 	// bump (see agent.go's Version block). This is the branch's single bump.
-	{Name: FeatureDiskTelemetry, Since: "0.28.0"},
+	{Name: FeatureDiskTelemetry, Since: sinceStorageServers},
 	// storage_role: this agent can act as a storage server (serving and
 	// receiving package files from its storage directories). Whether a storage
 	// directory is configured travels in Sample.Storage, not here: the
 	// registry is static.
 	//
 	// Since is 0.28.0 (the branch's single bump).
-	{Name: FeatureStorageRole, Since: "0.28.0"},
+	{Name: FeatureStorageRole, Since: sinceStorageServers},
 	// storage_target: this agent can act as a copy target (pull a package from
 	// a storage server into its install directories). Whether an install
 	// directory is configured travels in Sample.Install, not here: the
 	// registry is static.
 	//
 	// Since is 0.28.0 (the branch's single bump).
-	{Name: FeatureStorageTarget, Since: "0.28.0"},
+	{Name: FeatureStorageTarget, Since: sinceStorageServers},
 	// runtime_installed_binaries: this agent can run a binary it installed
 	// through a verified copy job, under the agent-local opt-in
 	// runtime_allow_installed_binaries, re-verifying every file of the package
@@ -490,7 +495,7 @@ var Features = []Feature{
 	// is static.
 	//
 	// Since is 0.28.0 (the branch's single bump).
-	{Name: FeatureRuntimeInstalledBinaries, Since: "0.28.0"},
+	{Name: FeatureRuntimeInstalledBinaries, Since: sinceStorageServers},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry

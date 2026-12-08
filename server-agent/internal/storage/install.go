@@ -11,6 +11,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"io/fs"
 	"log/slog"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
@@ -212,12 +213,11 @@ const maxOwnedDepth = 16
 // ownership, applied while some of the package's own files may already be
 // in place.
 func ownedOnly(root *os.Root, dir string, files []string) bool {
-	want := make(map[string]struct{}, len(files))
-	dirs := map[string]struct{}{}
+	w := ownedWalk{root: root, want: make(map[string]struct{}, len(files)), dirs: map[string]struct{}{}}
 	for _, f := range files {
-		want[f] = struct{}{}
+		w.want[f] = struct{}{}
 		for d := path.Dir(f); len(d) > len(dir) && d != "."; d = path.Dir(d) {
-			dirs[d] = struct{}{}
+			w.dirs[d] = struct{}{}
 		}
 	}
 	fi, err := root.Lstat(dir)
@@ -227,38 +227,53 @@ func ownedOnly(root *os.Root, dir string, files []string) bool {
 	if err != nil || !fi.IsDir() {
 		return false
 	}
-	var walk func(d string, depth int) bool
-	walk = func(d string, depth int) bool {
-		if depth > maxOwnedDepth {
-			return false
-		}
-		f, err := root.Open(d)
-		if err != nil {
-			return false
-		}
-		entries, err := f.ReadDir(-1)
-		_ = f.Close()
-		if err != nil {
-			return false
-		}
-		for _, e := range entries {
-			p := d + "/" + e.Name()
-			switch {
-			case e.IsDir():
-				if _, ok := dirs[p]; !ok || !walk(p, depth+1) {
-					return false
-				}
-			case e.Type().IsRegular():
-				if _, ok := want[p]; !ok {
-					return false
-				}
-			default:
-				return false
-			}
-		}
-		return true
+	return w.walk(dir, 0)
+}
+
+// ownedWalk is one ownedOnly walk: the wanted files and the directories
+// leading to them.
+type ownedWalk struct {
+	root *os.Root
+	want map[string]struct{}
+	dirs map[string]struct{}
+}
+
+// walk reports whether d (at depth below the walk's start) holds only wanted
+// files and directories leading to them, recursively.
+func (w *ownedWalk) walk(d string, depth int) bool {
+	if depth > maxOwnedDepth {
+		return false
 	}
-	return walk(dir, 0)
+	f, err := w.root.Open(d)
+	if err != nil {
+		return false
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !w.owned(d+"/"+e.Name(), e, depth) {
+			return false
+		}
+	}
+	return true
+}
+
+// owned reports whether the entry e at p is a wanted file, or a directory
+// leading to one that holds only owned entries itself.
+func (w *ownedWalk) owned(p string, e fs.DirEntry, depth int) bool {
+	switch {
+	case e.IsDir():
+		_, ok := w.dirs[p]
+		return ok && w.walk(p, depth+1)
+	case e.Type().IsRegular():
+		_, ok := w.want[p]
+		return ok
+	default:
+		return false
+	}
 }
 
 // newIntent describes the job's install for its staging directory.
@@ -308,22 +323,35 @@ func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobR
 		return nil, ioFail
 	}
 	dests := j.dests()
-	var moved []int
-	rollback := func() {
-		for _, i := range moved {
-			_ = root.Rename(dests[i], j.files[i].staged)
-		}
-		removeEmptyDirs(root, j.pkgDir, dests)
-		_ = root.Remove(j.intentPath())
+	moved, f := s.moveStagedIntoPlace(j, dests, ioFail)
+	if f != nil {
+		return nil, f
 	}
+	res, f := s.writeInstalledManifest(j, dests, in)
+	if f != nil {
+		rollbackInstall(j, dests, moved)
+		return nil, f
+	}
+	// Installed: the intent has nothing left to recover or undo.
+	_ = root.Remove(j.intentPath())
+	return res, nil
+}
+
+// moveStagedIntoPlace moves every staged file to its destination, creating
+// the directories on the way, and returns the indexes it moved. On a failure
+// it rolls back what it moved (see rollbackInstall) and returns ioFail; a
+// simulated crash returns errSimulatedCrash without a rollback.
+func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobFailure) ([]int, *jobFailure) {
+	root := j.root
+	var moved []int
 	for i, f := range j.files {
 		if err := root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
-			rollback()
+			rollbackInstall(j, dests, moved)
 			return nil, ioFail
 		}
 		if err := root.Rename(f.staged, dests[i]); err != nil {
 			slog.Warn("storage: moving a package file into place failed", "job", j.jobID, "error", err)
-			rollback()
+			rollbackInstall(j, dests, moved)
 			return nil, ioFail
 		}
 		moved = append(moved, i)
@@ -331,14 +359,18 @@ func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobR
 			return nil, errSimulatedCrash
 		}
 	}
-	res, f := s.writeInstalledManifest(j, dests, in)
-	if f != nil {
-		rollback()
-		return nil, f
+	return moved, nil
+}
+
+// rollbackInstall moves the moved files back to staging, removes the
+// directories the install left empty and drops the intent.
+func rollbackInstall(j *installJob, dests []string, moved []int) {
+	root := j.root
+	for _, i := range moved {
+		_ = root.Rename(dests[i], j.files[i].staged)
 	}
-	// Installed: the intent has nothing left to recover or undo.
+	removeEmptyDirs(root, j.pkgDir, dests)
 	_ = root.Remove(j.intentPath())
-	return res, nil
 }
 
 // loadIntent reads the job's install intent, if any. One that does not
@@ -388,56 +420,90 @@ func (s *Server) recoverInstall(j *installJob, in *installIntent) (*transfer.Job
 	}
 	move := make([]bool, len(dests))
 	for i, f := range j.files {
-		want := in.Files[i].SHA256
-		fi, err := root.Lstat(dests[i])
-		switch {
-		case err == nil:
-			if !fi.Mode().IsRegular() || fi.Size() != f.size {
-				return nil, mismatch
-			}
-			sum, err := hashFile(j.ctx, root, dests[i], sha256.New())
-			if j.ctx.Err() != nil {
-				return nil, errAborted
-			}
-			if err != nil {
-				return nil, ioFail
-			}
-			if sum != want {
-				return nil, mismatch
-			}
-		case errors.Is(err, os.ErrNotExist):
-			sfi, err := root.Lstat(f.staged)
-			if err != nil || !sfi.Mode().IsRegular() || sfi.Size() != f.size {
-				return nil, j.ioFail("staged data of the interrupted install is missing")
-			}
-			sum, err := hashFile(j.ctx, root, f.staged, sha256.New())
-			if j.ctx.Err() != nil {
-				return nil, errAborted
-			}
-			if err != nil || sum != want {
-				return nil, j.ioFail("staged data of the interrupted install is damaged")
-			}
-			move[i] = true
-		default:
-			return nil, ioFail
+		m, fl := recoverFile(j, f, dests[i], in.Files[i].SHA256, ioFail, mismatch)
+		if fl != nil {
+			return nil, fl
 		}
+		move[i] = m
 	}
-	for i, f := range j.files {
-		if !move[i] {
-			continue
-		}
-		if err := root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
-			return nil, ioFail
-		}
-		if err := root.Rename(f.staged, dests[i]); err != nil {
-			return nil, ioFail
-		}
+	if fl := moveRecovered(j, dests, move, ioFail); fl != nil {
+		return nil, fl
 	}
 	res, f := s.writeInstalledManifest(j, dests, in)
 	if f == nil {
 		_ = root.Remove(j.intentPath())
 	}
 	return res, f
+}
+
+// recoverFile checks one file of an interrupted install: a destination that
+// exists must hold the intended bytes (adopted); an absent one needs an
+// intact staged file, and reports move. Anything else fails the job.
+func recoverFile(j *installJob, f installFile, dest, want string, ioFail, mismatch *jobFailure) (move bool, _ *jobFailure) {
+	fi, err := j.root.Lstat(dest)
+	switch {
+	case err == nil:
+		return false, adoptRecoveredDest(j, fi, f.size, dest, want, ioFail, mismatch)
+	case errors.Is(err, os.ErrNotExist):
+		if fl := checkRecoveredStaging(j, f, want); fl != nil {
+			return false, fl
+		}
+		return true, nil
+	default:
+		return false, ioFail
+	}
+}
+
+// adoptRecoveredDest checks that an existing destination is a regular file
+// of the intended size and SHA-256.
+func adoptRecoveredDest(j *installJob, fi fs.FileInfo, size int64, dest, want string, ioFail, mismatch *jobFailure) *jobFailure {
+	if !fi.Mode().IsRegular() || fi.Size() != size {
+		return mismatch
+	}
+	sum, err := hashFile(j.ctx, j.root, dest, sha256.New())
+	if j.ctx.Err() != nil {
+		return errAborted
+	}
+	if err != nil {
+		return ioFail
+	}
+	if sum != want {
+		return mismatch
+	}
+	return nil
+}
+
+// checkRecoveredStaging checks that a file's staged data is a regular file
+// of the intended size and SHA-256.
+func checkRecoveredStaging(j *installJob, f installFile, want string) *jobFailure {
+	sfi, err := j.root.Lstat(f.staged)
+	if err != nil || !sfi.Mode().IsRegular() || sfi.Size() != f.size {
+		return j.ioFail("staged data of the interrupted install is missing")
+	}
+	sum, err := hashFile(j.ctx, j.root, f.staged, sha256.New())
+	if j.ctx.Err() != nil {
+		return errAborted
+	}
+	if err != nil || sum != want {
+		return j.ioFail("staged data of the interrupted install is damaged")
+	}
+	return nil
+}
+
+// moveRecovered moves the staged files marked in move to their destinations.
+func moveRecovered(j *installJob, dests []string, move []bool, ioFail *jobFailure) *jobFailure {
+	for i, f := range j.files {
+		if !move[i] {
+			continue
+		}
+		if err := j.root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
+			return ioFail
+		}
+		if err := j.root.Rename(f.staged, dests[i]); err != nil {
+			return ioFail
+		}
+	}
+	return nil
 }
 
 // writeInstalledManifest records the installed files (size, SHA-256, mtime)
@@ -634,29 +700,9 @@ func claimedPaths(root *os.Root) (map[string]struct{}, bool) {
 // unknown.
 // Runs under installLocked.
 func (s *Server) undoIntent(root *os.Root, jobID string) bool {
-	raw, err := root.ReadFile(stagingDirName + "/" + jobID + "/" + intentFileName)
-	if err != nil {
+	plan, ok := s.readUndoIntent(root, jobID)
+	if !ok {
 		return true
-	}
-	var in installIntent
-	if json.Unmarshal(raw, &in) != nil || !validID(in.PackageID) {
-		return true
-	}
-	rootName, pkgDir, err := packageDir(in.Kind, in.Category, in.Name, in.Version)
-	if err != nil || s.rootByName(rootName) != root {
-		return true
-	}
-	// A manifest for the package (the install completed) or any manifest
-	// listing one of the files keeps the layout as it is.
-	if _, ok, err := readCatalogEntry(root, in.PackageID); err != nil || ok {
-		return true
-	}
-	dests := make([]string, 0, len(in.Files))
-	for _, f := range in.Files {
-		if !pkgfmt.ValidRelPath(f.RelPath) || !validHexSHA256(f.SHA256) {
-			return true
-		}
-		dests = append(dests, path.Join(pkgDir, f.RelPath))
 	}
 	claimed, ok := claimedPaths(root)
 	if !ok {
@@ -668,26 +714,75 @@ func (s *Server) undoIntent(root *os.Root, jobID string) bool {
 		return false
 	}
 	s.undoWarned.Delete(jobID)
-	for _, d := range dests {
+	for _, d := range plan.dests {
 		if _, ok := claimed[strings.ToLower(d)]; ok {
 			return true
 		}
 	}
-	for i, f := range in.Files {
-		fi, err := root.Lstat(dests[i])
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {
-			continue
-		}
-		sum, err := hashFile(s.ctx, root, dests[i], sha256.New())
-		if s.ctx.Err() != nil {
+	for i, f := range plan.in.Files {
+		if !s.undoIntentFile(root, jobID, plan.dests[i], f) {
 			return false
 		}
-		if err == nil && sum == f.SHA256 {
-			if err := root.Remove(dests[i]); err != nil && !errors.Is(err, os.ErrNotExist) {
-				slog.Warn("storage: removing a partial install failed", "job", jobID, "error", err)
-			}
+	}
+	removeEmptyDirs(root, plan.pkgDir, plan.dests)
+	return true
+}
+
+// undoPlan is a staging intent that undoIntent may act on: the intent, its
+// package directory and its files' layout paths.
+type undoPlan struct {
+	in     installIntent
+	pkgDir string
+	dests  []string
+}
+
+// readUndoIntent reads and checks jobID's staging intent. It reports false
+// when there is nothing to undo: no readable, well-formed intent for this
+// root, a manifest for the package exists (or is unreadable), or a file entry
+// is invalid.
+func (s *Server) readUndoIntent(root *os.Root, jobID string) (undoPlan, bool) {
+	raw, err := root.ReadFile(stagingDirName + "/" + jobID + "/" + intentFileName)
+	if err != nil {
+		return undoPlan{}, false
+	}
+	var in installIntent
+	if json.Unmarshal(raw, &in) != nil || !validID(in.PackageID) {
+		return undoPlan{}, false
+	}
+	rootName, pkgDir, err := packageDir(in.Kind, in.Category, in.Name, in.Version)
+	if err != nil || s.rootByName(rootName) != root {
+		return undoPlan{}, false
+	}
+	// A manifest for the package (the install completed) or any manifest
+	// listing one of the files keeps the layout as it is.
+	if _, ok, err := readCatalogEntry(root, in.PackageID); err != nil || ok {
+		return undoPlan{}, false
+	}
+	dests := make([]string, 0, len(in.Files))
+	for _, f := range in.Files {
+		if !pkgfmt.ValidRelPath(f.RelPath) || !validHexSHA256(f.SHA256) {
+			return undoPlan{}, false
+		}
+		dests = append(dests, path.Join(pkgDir, f.RelPath))
+	}
+	return undoPlan{in: in, pkgDir: pkgDir, dests: dests}, true
+}
+
+// undoIntentFile removes dest when it is a regular file holding exactly the
+// intent's bytes for f. It reports false when Close aborted the hashing.
+func (s *Server) undoIntentFile(root *os.Root, jobID, dest string, f intentFile) bool {
+	fi, err := root.Lstat(dest)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {
+		return true
+	}
+	sum, err := hashFile(s.ctx, root, dest, sha256.New())
+	if s.ctx.Err() != nil {
+		return false
+	}
+	if err == nil && sum == f.SHA256 {
+		if err := root.Remove(dest); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("storage: removing a partial install failed", "job", jobID, "error", err)
 		}
 	}
-	removeEmptyDirs(root, pkgDir, dests)
 	return true
 }

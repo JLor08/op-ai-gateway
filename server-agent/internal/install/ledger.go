@@ -134,7 +134,9 @@ type Ledger struct {
 // is dropped and the disk is left untouched.
 func OpenLedger(path, binariesDir, modelsDir string, logf func(string, ...any)) *Ledger {
 	if logf == nil {
-		logf = func(string, ...any) {}
+		logf = func(string, ...any) {
+			// No logger configured: the ledger's messages are discarded.
+		}
 	}
 	l := &Ledger{
 		path: path, binDir: binariesDir, modDir: modelsDir,
@@ -159,31 +161,12 @@ func OpenLedger(path, binariesDir, modelsDir string, logf func(string, ...any)) 
 	dirty, committed := false, false
 	seed := map[string]cacheEntry{}
 	if len(l.pending) > 0 {
-		pend := l.pending
-		l.pending = nil
-		for _, p := range pend {
-			if l.conflicts(p, l.records) {
-				l.dormantP = append(l.dormantP, p)
-				continue
-			}
-			if l.verifyTree(p, seed) != nil {
-				l.logf("install ledger: dropped a pending install that could not be verified (job %s)", p.JobID)
-				continue
-			}
-			l.records = append(l.records, p)
-			l.reconciled[p.JobID] = struct{}{}
-			committed = true
-			l.logf("install ledger: committed a verified install found pending (job %s)", p.JobID)
-		}
+		committed = l.reconcilePending(seed)
 		dirty = true
 	}
 	sortRecords(l.records)
 	l.rebuildLocked()
-	for k, e := range seed { // hashes the reconcile just computed warm the cache
-		if _, listed := l.index[k]; listed || l.listsLocked(k) {
-			l.cache[k] = e
-		}
-	}
+	l.warmCache(seed)
 	if dirty {
 		if err := l.persistLocked(); err != nil {
 			l.logf("install ledger: could not persist the reconciled ledger: %v", err)
@@ -193,6 +176,40 @@ func OpenLedger(path, binariesDir, modelsDir string, logf func(string, ...any)) 
 		l.notify()
 	}
 	return l
+}
+
+// reconcilePending settles every pending record at open: one that conflicts
+// with a committed record stays dormant; one whose tree verifies is
+// committed (its binary hashes go to seed); any other is dropped. It reports
+// whether a record was committed.
+func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed bool) {
+	pend := l.pending
+	l.pending = nil
+	for _, p := range pend {
+		if l.conflicts(p, l.records) {
+			l.dormantP = append(l.dormantP, p)
+			continue
+		}
+		if l.verifyTree(p, seed) != nil {
+			l.logf("install ledger: dropped a pending install that could not be verified (job %s)", p.JobID)
+			continue
+		}
+		l.records = append(l.records, p)
+		l.reconciled[p.JobID] = struct{}{}
+		committed = true
+		l.logf("install ledger: committed a verified install found pending (job %s)", p.JobID)
+	}
+	return committed
+}
+
+// warmCache adds the hashes the reconcile just computed (seed) to the cache,
+// for the files the ledger lists.
+func (l *Ledger) warmCache(seed map[string]cacheEntry) {
+	for k, e := range seed {
+		if _, listed := l.index[k]; listed || l.listsLocked(k) {
+			l.cache[k] = e
+		}
+	}
 }
 
 // load reads and strictly parses the file. ok=false means "treat as empty".
@@ -819,6 +836,15 @@ func (l *Ledger) sameDirs(path, recorded string) (same bool, err error) {
 	if len(pparts) != len(rparts) {
 		return false, nil
 	}
+	return sameDirComponents(pa, ra, pparts, rparts)
+}
+
+// sameDirComponents walks the directory components below the binaries dir
+// (pa, ra: its spelling in the caller's and the recorded path) pairwise --
+// directories only; the caller compares the leaf -- with os.Lstat: a
+// recorded component must be a real directory (else a typed error), and the
+// caller's must be that very directory (else same=false).
+func sameDirComponents(pa, ra string, pparts, rparts []string) (same bool, err error) {
 	for i := 0; i < len(rparts)-1; i++ { // directories only; the caller compares the leaf
 		pa, ra = filepath.Join(pa, pparts[i]), filepath.Join(ra, rparts[i])
 		rdi, rerr := os.Lstat(ra)
@@ -895,15 +921,8 @@ func (l *Ledger) checkTree(r Record) error {
 	if fi, err := os.Stat(cur); err != nil || !fi.IsDir() {
 		return ErrInstalledUnexpectedFile
 	}
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		cur = filepath.Join(cur, part)
-		fi, err := os.Lstat(cur)
-		if errors.Is(err, fs.ErrNotExist) {
-			return ErrInstalledFileMissing
-		}
-		if err != nil || !fi.IsDir() { // Lstat: a symlinked component is not a directory
-			return ErrInstalledUnexpectedFile
-		}
+	if err := checkRealDirs(cur, rel); err != nil {
+		return err
 	}
 	// The listing is matched byte-exactly against the names the walk reports:
 	// those are the real on-disk names, and the record was written
@@ -916,38 +935,68 @@ func (l *Ledger) checkTree(r Record) error {
 	for _, f := range r.Files {
 		files[filepath.FromSlash(f.RelPath)] = struct{}{}
 	}
-	prefix := r.Path + string(filepath.Separator)
-	return filepath.WalkDir(r.Path, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return ErrInstalledFileMissing
-			}
+	w := &listedTreeWalk{root: r.Path, prefix: r.Path + string(filepath.Separator), files: files}
+	return filepath.WalkDir(r.Path, w.visit)
+}
+
+// checkRealDirs requires every component of rel below cur to be a real
+// directory (os.Lstat: a symlinked component is not a directory).
+func checkRealDirs(cur, rel string) error {
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrInstalledFileMissing
+		}
+		if err != nil || !fi.IsDir() { // Lstat: a symlinked component is not a directory
 			return ErrInstalledUnexpectedFile
 		}
-		if p == r.Path {
-			if !d.IsDir() {
-				return ErrInstalledUnexpectedFile
-			}
-			return nil
+	}
+	return nil
+}
+
+// listedTreeWalk is checkTree's walk of a package: the package directory,
+// its path prefix and the byte-exact listing of its files.
+type listedTreeWalk struct {
+	root   string
+	prefix string
+	files  map[string]struct{}
+}
+
+// visit is the filepath.WalkDirFunc of checkTree: the package directory must
+// be a directory, every regular file below it must be listed, real
+// directories are fine, and anything else (symlink, device, socket, ...) is
+// unexpected.
+func (w *listedTreeWalk) visit(p string, d fs.DirEntry, err error) error {
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrInstalledFileMissing
 		}
-		rel, below := strings.CutPrefix(p, prefix)
-		if !below {
-			return ErrInstalledUnexpectedFile
-		}
-		switch {
-		case d.IsDir():
-			// A real directory (WalkDir reports a symlink as a link, not a
-			// directory) carries no code, listed or not; any file in
-			// it is checked against the listing like every other entry.
-		case d.Type().IsRegular():
-			if _, ok := files[rel]; !ok {
-				return ErrInstalledUnexpectedFile
-			}
-		default: // symlink, device, socket, ...
+		return ErrInstalledUnexpectedFile
+	}
+	if p == w.root {
+		if !d.IsDir() {
 			return ErrInstalledUnexpectedFile
 		}
 		return nil
-	})
+	}
+	rel, below := strings.CutPrefix(p, w.prefix)
+	if !below {
+		return ErrInstalledUnexpectedFile
+	}
+	switch {
+	case d.IsDir():
+		// A real directory (WalkDir reports a symlink as a link, not a
+		// directory) carries no code, listed or not; any file in
+		// it is checked against the listing like every other entry.
+	case d.Type().IsRegular():
+		if _, ok := w.files[rel]; !ok {
+			return ErrInstalledUnexpectedFile
+		}
+	default: // symlink, device, socket, ...
+		return ErrInstalledUnexpectedFile
+	}
+	return nil
 }
 
 // sameCachedFile reports whether the file now observed (fi) is, as far as
@@ -982,14 +1031,8 @@ func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool, seed map[str
 	}
 	k := l.key(abs)
 	if useCache {
-		l.mu.Lock()
-		c, ok := l.cache[k]
-		l.mu.Unlock()
-		if ok && sameCachedFile(c.fi, fi) {
-			if c.sha == f.SHA256 {
-				return nil
-			}
-			return ErrInstalledFileChanged
+		if hit, verdict := l.cachedVerdict(k, fi, f.SHA256); hit {
+			return verdict
 		}
 	}
 	fh, err := os.Open(abs)
@@ -997,28 +1040,59 @@ func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool, seed map[str
 		return ErrInstalledFileChanged
 	}
 	defer fh.Close()
-	if st, err := fh.Stat(); err != nil || !os.SameFile(fi, st) {
-		return ErrInstalledFileChanged
-	}
-	sum, err := l.hashFn(fh)
+	sum, err := l.hashSameFile(fh, fi)
 	if err != nil {
-		return ErrInstalledFileChanged
+		return err
 	}
 	if seed != nil {
 		seed[k] = cacheEntry{fi: fi, sha: sum}
 	}
 	if useCache {
-		l.mu.Lock()
-		// Only files the ledger lists are cached (bounded to the ledger).
-		if l.listsLocked(k) {
-			l.cache[k] = cacheEntry{fi: fi, sha: sum}
-		}
-		l.mu.Unlock()
+		l.storeCached(k, fi, sum)
 	}
 	if sum != f.SHA256 {
 		return ErrInstalledFileChanged
 	}
 	return nil
+}
+
+// cachedVerdict looks k up in the hash cache. On a hit for the file now
+// observed (fi, see sameCachedFile) it returns the verdict against want: nil
+// or ErrInstalledFileChanged.
+func (l *Ledger) cachedVerdict(k string, fi os.FileInfo, want string) (hit bool, verdict error) {
+	l.mu.Lock()
+	c, ok := l.cache[k]
+	l.mu.Unlock()
+	if !ok || !sameCachedFile(c.fi, fi) {
+		return false, nil
+	}
+	if c.sha == want {
+		return true, nil
+	}
+	return true, ErrInstalledFileChanged
+}
+
+// hashSameFile hashes the opened file fh after confirming it is the file
+// Lstat observed (fi); any failure is ErrInstalledFileChanged.
+func (l *Ledger) hashSameFile(fh *os.File, fi os.FileInfo) (string, error) {
+	if st, err := fh.Stat(); err != nil || !os.SameFile(fi, st) {
+		return "", ErrInstalledFileChanged
+	}
+	sum, err := l.hashFn(fh)
+	if err != nil {
+		return "", ErrInstalledFileChanged
+	}
+	return sum, nil
+}
+
+// storeCached caches sum for k as observed in fi. Only files the ledger
+// lists are cached (bounded to the ledger).
+func (l *Ledger) storeCached(k string, fi os.FileInfo, sum string) {
+	l.mu.Lock()
+	if l.listsLocked(k) {
+		l.cache[k] = cacheEntry{fi: fi, sha: sum}
+	}
+	l.mu.Unlock()
 }
 
 // listsLocked reports whether a committed record lists the normalised path.

@@ -362,30 +362,9 @@ func (in *Installer) newCopyJob(spec transfer.CopyJob) (*copyJob, error) {
 	if p := spec.Source.Port; p < 1 || p > 65535 {
 		return nil, &Error{Code: CodeInvalidJob, Err: errors.New("invalid source port")}
 	}
-	var total int64
-	seen := map[string]bool{}
-	for _, f := range files {
-		if f.Size < 0 || !validSHA256(f.SHA256) {
-			return nil, &Error{Code: CodeInvalidJob, Err: errors.New("manifest file without size or a lowercase hex sha256")}
-		}
-		key := strings.ToLower(f.RelPath)
-		if seen[key] {
-			return nil, &Error{Code: CodeInvalidJob, Err: fmt.Errorf("duplicate rel_path %q", f.RelPath)}
-		}
-		seen[key] = true
-		if spec.Package.Kind == pkgfmt.KindModel && !pkgfmt.ValidRelPath(f.RelPath) {
-			return nil, &Error{Code: CodeInvalidJob, Err: fmt.Errorf("invalid rel_path %q", f.RelPath)}
-		}
-		total += f.Size
-	}
-	// A file whose rel_path is an ancestor of another's ("a" and "a/b") can
-	// never be laid out; refuse it before anything is pulled.
-	for key := range seen {
-		for d := path.Dir(key); d != "." && d != "/"; d = path.Dir(d) {
-			if seen[d] {
-				return nil, &Error{Code: CodeInvalidJob, Err: errors.New("a rel_path is the parent directory of another")}
-			}
-		}
+	total, err := validateManifestFiles(spec.Package.Kind, files)
+	if err != nil {
+		return nil, err
 	}
 	if spec.Package.Kind == pkgfmt.KindBinary {
 		if len(files) != 1 || pkgfmt.ArchiveExt(spec.Package.ArchiveFormat) == "" {
@@ -393,6 +372,47 @@ func (in *Installer) newCopyJob(spec transfer.CopyJob) (*copyJob, error) {
 		}
 	}
 	return &copyJob{in: in, spec: spec, root: root, src: spec.Source, progress: Progress{Phase: "queued", BytesTotal: total}}, nil
+}
+
+// validateManifestFiles checks every manifest file (size, lowercase hex
+// SHA-256, a unique rel_path compared case-insensitively, and for a model a
+// valid rel_path), then that no rel_path is an ancestor of another. It
+// returns the manifest's total size.
+func validateManifestFiles(kind string, files []transfer.FileSpec) (int64, error) {
+	var total int64
+	seen := map[string]bool{}
+	for _, f := range files {
+		if f.Size < 0 || !validSHA256(f.SHA256) {
+			return 0, &Error{Code: CodeInvalidJob, Err: errors.New("manifest file without size or a lowercase hex sha256")}
+		}
+		key := strings.ToLower(f.RelPath)
+		if seen[key] {
+			return 0, &Error{Code: CodeInvalidJob, Err: fmt.Errorf("duplicate rel_path %q", f.RelPath)}
+		}
+		seen[key] = true
+		if kind == pkgfmt.KindModel && !pkgfmt.ValidRelPath(f.RelPath) {
+			return 0, &Error{Code: CodeInvalidJob, Err: fmt.Errorf("invalid rel_path %q", f.RelPath)}
+		}
+		total += f.Size
+	}
+	if err := checkNoAncestorPaths(seen); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// checkNoAncestorPaths refuses a manifest where one file's rel_path (keys of
+// seen, lowercased) is an ancestor of another's ("a" and "a/b"): it can
+// never be laid out, so it is refused before anything is pulled.
+func checkNoAncestorPaths(seen map[string]bool) error {
+	for key := range seen {
+		for d := path.Dir(key); d != "." && d != "/"; d = path.Dir(d) {
+			if seen[d] {
+				return &Error{Code: CodeInvalidJob, Err: errors.New("a rel_path is the parent directory of another")}
+			}
+		}
+	}
+	return nil
 }
 
 // source returns the endpoint the next request dials.

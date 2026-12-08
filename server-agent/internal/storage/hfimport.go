@@ -8,7 +8,6 @@ import (
 	"crypto/sha1" //nolint:gosec // git blob ids are SHA-1; this verifies them, it does not rely on SHA-1 for trust
 	"errors"
 	"log/slog"
-	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/resumable"
 	"op-ai-server-agent/internal/transfer"
@@ -106,14 +105,8 @@ func (s *Server) newHFImportJob(spec transfer.HFImport) *hfImportJob {
 		return j
 	}
 	if remaining := j.remainingLocked(); remaining > 0 {
-		if err := s.space.Reserve(j.jobID, j.rootDir, remaining); err != nil {
-			msg := "not enough free space for the import"
-			if errors.Is(err, diskspace.ErrSpaceUnknown) {
-				msg = "free space could not be determined; refusing the import (fail closed)"
-			} else if !errors.Is(err, diskspace.ErrInsufficientSpace) {
-				msg = "free space check failed; refusing the import (fail closed)"
-			}
-			s.failHFSetup(j, &jobFailure{errHFNoSpace, msg})
+		if f := reserveFailure(s.space.Reserve(j.jobID, j.rootDir, remaining), errHFNoSpace, "import"); f != nil {
+			s.failHFSetup(j, f)
 			return j
 		}
 	}
@@ -130,67 +123,20 @@ func (s *Server) failHFSetup(j *hfImportJob, f *jobFailure) {
 }
 
 func (s *Server) validateHFImport(j *hfImportJob) *jobFailure {
-	invalid := func(msg string) *jobFailure { return &jobFailure{errHFInvalidRequest, msg} }
-	if !j.validJob {
-		return invalid("invalid job id")
+	if f := s.validateHFTarget(j); f != nil {
+		return f
 	}
 	h, p := j.spec, j.spec.Package
-	if !validHFRepo(h.Repo) || !validHFCommit(h.Commit) {
-		return &jobFailure{errHFInvalidRepo, "invalid repository or commit"}
-	}
-	if !validID(p.ID) {
-		return invalid("invalid package id")
-	}
-	if p.Kind != pkgfmt.KindModel {
-		return invalid("a hugging face import is a model package")
-	}
-	if p.Version != "" {
-		// A model's layout has no version; its key is (category, name).
-		return invalid("a model package has no version")
-	}
-	rootName, pkgDir, err := packageDir(p.Kind, p.Category, p.Name, p.Version)
-	if err != nil {
-		return invalid("invalid package coordinates")
-	}
-	root, dir := s.rootFor(rootName)
-	if root == nil {
-		return &jobFailure{errDirNotConfigured, "no storage directory is configured for this package kind"}
-	}
-	j.root, j.rootDir, j.pkgDir = root, dir, pkgDir
-	j.staging = stagingDirName + "/" + j.jobID
 	if len(h.Files) == 0 || len(h.Files) > hfMaxImportFiles {
-		return invalid("invalid number of files")
+		return hfInvalid("invalid number of files")
 	}
 	// The package's file list, when the document carries one, must be the
 	// import's: same rel_paths and sizes in the same order.
 	if len(p.Files) != 0 && len(p.Files) != len(h.Files) {
-		return invalid("package files do not match the import files")
+		return hfInvalid("package files do not match the import files")
 	}
-	rels := make([]string, 0, len(h.Files))
-	for i, f := range h.Files {
-		if !validHFPath(f.Path) {
-			return invalid("invalid repository file path")
-		}
-		if !pkgfmt.ValidRelPath(f.RelPath) {
-			return invalid("invalid file path")
-		}
-		if f.Size < 0 || f.Size > maxUploadFileSize {
-			return invalid("invalid file size")
-		}
-		if f.LFSSHA256 != "" {
-			if !validHexSHA256(f.LFSSHA256) {
-				return invalid("invalid LFS SHA-256")
-			}
-		} else if !hfBlobIDRE.MatchString(f.BlobID) {
-			return invalid("a non-LFS file needs its git blob id")
-		}
-		if len(p.Files) != 0 && (p.Files[i].RelPath != f.RelPath || p.Files[i].Size != f.Size) {
-			return invalid("package files do not match the import files")
-		}
-		rels = append(rels, f.RelPath)
-	}
-	if msg := checkRelPaths(rels); msg != "" {
-		return invalid(msg)
+	if msg := checkHFFiles(h.Files, p.Files); msg != "" {
+		return hfInvalid(msg)
 	}
 	j.pkg = transfer.PackageSpec{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name}
 	for i, f := range h.Files {
@@ -198,6 +144,83 @@ func (s *Server) validateHFImport(j *hfImportJob) *jobFailure {
 		j.files = append(j.files, &hfFile{spec: f, staged: j.staging + "/files/" + strconv.Itoa(i)})
 	}
 	return nil
+}
+
+// hfInvalid is an hf.invalid_request failure.
+func hfInvalid(msg string) *jobFailure { return &jobFailure{errHFInvalidRequest, msg} }
+
+// validateHFTarget checks the import's job id, repository, commit and
+// package coordinates and resolves its storage root, package directory and
+// staging directory into j.
+func (s *Server) validateHFTarget(j *hfImportJob) *jobFailure {
+	if !j.validJob {
+		return hfInvalid("invalid job id")
+	}
+	h, p := j.spec, j.spec.Package
+	if !validHFRepo(h.Repo) || !validHFCommit(h.Commit) {
+		return &jobFailure{errHFInvalidRepo, "invalid repository or commit"}
+	}
+	if !validID(p.ID) {
+		return hfInvalid("invalid package id")
+	}
+	if p.Kind != pkgfmt.KindModel {
+		return hfInvalid("a hugging face import is a model package")
+	}
+	if p.Version != "" {
+		// A model's layout has no version; its key is (category, name).
+		return hfInvalid("a model package has no version")
+	}
+	rootName, pkgDir, err := packageDir(p.Kind, p.Category, p.Name, p.Version)
+	if err != nil {
+		return hfInvalid("invalid package coordinates")
+	}
+	root, dir := s.rootFor(rootName)
+	if root == nil {
+		return &jobFailure{errDirNotConfigured, "no storage directory is configured for this package kind"}
+	}
+	j.root, j.rootDir, j.pkgDir = root, dir, pkgDir
+	j.staging = stagingDirName + "/" + j.jobID
+	return nil
+}
+
+// checkHFFiles checks every import file and, when the package carries a file
+// list (pkgFiles, already the same length), that it matches the import's in
+// order; then the rel_paths as a set. It returns the first problem, "" when
+// none.
+func checkHFFiles(files []transfer.HFFileSpec, pkgFiles []transfer.FileSpec) string {
+	rels := make([]string, 0, len(files))
+	for i, f := range files {
+		if msg := checkHFFile(f); msg != "" {
+			return msg
+		}
+		if len(pkgFiles) != 0 && (pkgFiles[i].RelPath != f.RelPath || pkgFiles[i].Size != f.Size) {
+			return "package files do not match the import files"
+		}
+		rels = append(rels, f.RelPath)
+	}
+	return checkRelPaths(rels)
+}
+
+// checkHFFile checks one import file's repository path, rel_path, size and
+// content id (the LFS SHA-256, else the git blob id).
+func checkHFFile(f transfer.HFFileSpec) string {
+	if !validHFPath(f.Path) {
+		return "invalid repository file path"
+	}
+	if !pkgfmt.ValidRelPath(f.RelPath) {
+		return "invalid file path"
+	}
+	if f.Size < 0 || f.Size > maxUploadFileSize {
+		return "invalid file size"
+	}
+	if f.LFSSHA256 != "" {
+		if !validHexSHA256(f.LFSSHA256) {
+			return "invalid LFS SHA-256"
+		}
+	} else if !hfBlobIDRE.MatchString(f.BlobID) {
+		return "a non-LFS file needs its git blob id"
+	}
+	return ""
 }
 
 // restoreHFStaging creates the staging directory and reads every file's
@@ -412,42 +435,8 @@ func (s *Server) downloadHFFile(j *hfImportJob, f *hfFile) *jobFailure {
 		s.space.Update(j.jobID, j.remainingLocked())
 		j.mu.Unlock()
 	}
-	failures := 0
-	for {
-		before := rf.Offset()
-		err := s.hf.download(j.ctx, j.spec.Repo, j.spec.Commit, f.spec, rf, progress)
-		if err == nil {
-			break
-		}
-		if j.ctx.Err() != nil {
-			_ = rf.Checkpoint() // keep what arrived for the next start
-			return errAborted
-		}
-		var he *hfError
-		if !errors.As(err, &he) {
-			return &jobFailure{errHFIOFailed, "download failed"}
-		}
-		if !he.retryable {
-			return &jobFailure{he.code, he.msg}
-		}
-		if cerr := rf.Checkpoint(); cerr != nil {
-			wf := writeFailure(cerr)
-			return &jobFailure{wf.code, wf.msg}
-		}
-		if rf.Offset() > before {
-			failures = 0
-		}
-		failures++
-		if failures >= hfMaxAttempts {
-			return &jobFailure{he.code, he.msg + " (retries exhausted)"}
-		}
-		t := time.NewTimer(s.retryWait(failures, he))
-		select {
-		case <-t.C:
-		case <-j.ctx.Done():
-			t.Stop()
-			return errAborted
-		}
+	if fl := s.downloadWithRetries(j, f, rf, progress); fl != nil {
+		return fl
 	}
 	if rf.Offset() != f.spec.Size {
 		return &jobFailure{errHFSizeMismatch, "file size differs from its listed size"}
@@ -461,6 +450,68 @@ func (s *Server) downloadHFFile(j *hfImportJob, f *hfFile) *jobFailure {
 	f.done, f.complete, f.sum = f.spec.Size, true, sum
 	j.mu.Unlock()
 	return nil
+}
+
+// downloadWithRetries runs download attempts of f into rf until one
+// succeeds, a failure is final, the job is aborted, or hfMaxAttempts
+// consecutive attempts made no progress.
+func (s *Server) downloadWithRetries(j *hfImportJob, f *hfFile, rf *resumable.File, progress func(int64)) *jobFailure {
+	failures := 0
+	for {
+		before := rf.Offset()
+		err := s.hf.download(j.ctx, j.spec.Repo, j.spec.Commit, f.spec, rf, progress)
+		if err == nil {
+			return nil
+		}
+		he, fl := retryableHFFailure(j, rf, err)
+		if fl != nil {
+			return fl
+		}
+		if rf.Offset() > before {
+			failures = 0
+		}
+		failures++
+		if failures >= hfMaxAttempts {
+			return &jobFailure{he.code, he.msg + " (retries exhausted)"}
+		}
+		if !s.waitHFRetry(j, failures, he) {
+			return errAborted
+		}
+	}
+}
+
+// retryableHFFailure classifies a failed download attempt: the retryable
+// hfError (with what arrived checkpointed), or the failure that ends the
+// download (an aborted job keeps what arrived for the next start).
+func retryableHFFailure(j *hfImportJob, rf *resumable.File, err error) (*hfError, *jobFailure) {
+	if j.ctx.Err() != nil {
+		_ = rf.Checkpoint() // keep what arrived for the next start
+		return nil, errAborted
+	}
+	var he *hfError
+	if !errors.As(err, &he) {
+		return nil, &jobFailure{errHFIOFailed, "download failed"}
+	}
+	if !he.retryable {
+		return nil, &jobFailure{he.code, he.msg}
+	}
+	if cerr := rf.Checkpoint(); cerr != nil {
+		wf := writeFailure(cerr)
+		return nil, &jobFailure{wf.code, wf.msg}
+	}
+	return he, nil
+}
+
+// waitHFRetry waits before the n-th retry; false when the job ended first.
+func (s *Server) waitHFRetry(j *hfImportJob, n int, he *hfError) bool {
+	t := time.NewTimer(s.retryWait(n, he))
+	select {
+	case <-t.C:
+		return true
+	case <-j.ctx.Done():
+		t.Stop()
+		return false
+	}
 }
 
 // retryWait is the wait before the n-th retry: the answer's Retry-After
