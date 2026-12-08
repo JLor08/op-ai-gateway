@@ -121,6 +121,23 @@ describe('CopyPackageDialog', () => {
     expect(screen.getByRole('button', { name: t.copyDialogClose })).toBeInTheDocument();
   });
 
+  it('labels the already-present and collision refusals', async () => {
+    setup(targets, [
+      { target_server_id: 'a', error_code: 'copy.already_present' },
+      { target_server_id: 'e', error_code: 'copy.collision' },
+    ]);
+    fireEvent.click(within(await screen.findByTestId('copy-target-a')).getByRole('checkbox'));
+    fireEvent.click(within(screen.getByTestId('copy-target-e')).getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: t.copyDialogStart }));
+    expect(await screen.findByTestId('copy-result-a')).toHaveTextContent(
+      `Alpha: ${t.errorCopyAlreadyPresent}`,
+    );
+    expect(t.errorCopyAlreadyPresent).toContain('bereits vorhanden');
+    expect(screen.getByTestId('copy-result-e')).toHaveTextContent(
+      `Epsilon: ${t.errorCopyCollision}`,
+    );
+  });
+
   it('falls back to the raw code for an unknown error code', async () => {
     setup(targets, [{ target_server_id: 'a', error_code: 'copy.brand_new' }]);
     fireEvent.click(within(await screen.findByTestId('copy-target-a')).getByRole('checkbox'));

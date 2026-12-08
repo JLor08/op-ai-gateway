@@ -201,6 +201,33 @@ export interface CopyJobResult {
   error_code?: string;
 }
 
+// One package the AI server's agent reports as installed (InstalledPackageDTO).
+export interface InstalledPackage {
+  install_job_id: string;
+  package_id: string;
+  // binary | model
+  kind: string;
+  category: string;
+  name: string;
+  version: string;
+  digest: string;
+  // Absolute path on the AI server (what a runtime spec's binary points at).
+  path: string;
+  files: number;
+  bytes: number;
+  installed_at: string;
+  // The running delete, else the newest failed/cancelled one.
+  delete_job?: StorageJob;
+}
+
+export interface InstalledPackages {
+  // False: the agent is too old to report installed packages.
+  supported: boolean;
+  // The agent's runtime_allow_installed_binaries opt-in.
+  allow_installed_binaries: boolean;
+  packages: InstalledPackage[];
+}
+
 const base = (serverId: string) => `/api/portal/storage-servers/${encodeURIComponent(serverId)}`;
 
 export function storageApi(fetcher: Fetcher) {
@@ -277,6 +304,17 @@ export function storageApi(fetcher: Fetcher) {
       );
       return res.data;
     },
+    listInstalledPackages: (serverId: string) =>
+      request<InstalledPackages>(
+        fetcher,
+        `/api/portal/servers/${encodeURIComponent(serverId)}/installed-packages`,
+      ),
+    deleteInstalledPackage: (serverId: string, installJobId: string) =>
+      request<StorageJob>(
+        fetcher,
+        `/api/portal/servers/${encodeURIComponent(serverId)}/installed-packages/${encodeURIComponent(installJobId)}`,
+        { method: 'DELETE' },
+      ),
     cancelStorageJob: (jobId: string) =>
       requestNoContent(fetcher, `/api/portal/storage-jobs/${encodeURIComponent(jobId)}/cancel`, {
         method: 'POST',

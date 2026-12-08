@@ -62,6 +62,7 @@ import { ConfirmDialog } from './shared/ConfirmDialog';
 import { SecretReveal } from './shared/SecretReveal';
 import { Breadcrumbs } from './shared/Breadcrumbs';
 import { StorageCatalogSection } from './StorageCatalogSection';
+import { InstalledPackagesSection } from './InstalledPackagesSection';
 import { StorageJobsSection } from './StorageJobsSection';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
 import type { RowAction } from './shared/RowActionsMenu';
@@ -449,6 +450,8 @@ export function ServerList({
     | 'createHFImport'
     | 'listStorageJobs'
     | 'listServerStorageJobs'
+    | 'listInstalledPackages'
+    | 'deleteInstalledPackage'
     | 'listCopyTargets'
     | 'createCopyJobs'
     | 'serverAvailability'
@@ -1389,13 +1392,23 @@ export function ServerList({
         {mode.kind === 'catalog' ? (
           <StorageCatalogSection key={`catalog-${server.id}`} t={t} api={api} server={server} />
         ) : (
-          <StorageJobsSection
-            key={`jobs-${server.id}`}
-            t={t}
-            api={api}
-            serverId={server.id}
-            scope={mode.kind === 'copyJobs' ? 'server' : 'storage'}
-          />
+          <>
+            {mode.kind === 'copyJobs' && (
+              <InstalledPackagesSection
+                key={`installed-${server.id}`}
+                t={t}
+                api={api}
+                serverId={server.id}
+              />
+            )}
+            <StorageJobsSection
+              key={`jobs-${server.id}`}
+              t={t}
+              api={api}
+              serverId={server.id}
+              scope={mode.kind === 'copyJobs' ? 'server' : 'storage'}
+            />
+          </>
         )}
       </>
     );

@@ -393,6 +393,12 @@ function baseServerListApi(): ServerListApi {
     createHFImport: vi.fn(),
     listStorageJobs: vi.fn(async () => []),
     listServerStorageJobs: vi.fn(async () => []),
+    listInstalledPackages: vi.fn(async () => ({
+      supported: true,
+      allow_installed_binaries: true,
+      packages: [],
+    })),
+    deleteInstalledPackage: vi.fn(),
     listCopyTargets: vi.fn(async () => []),
     createCopyJobs: vi.fn(async () => []),
     serverAvailability: vi.fn(async () => ({ points: [], from: '', to: '' })),
@@ -3844,6 +3850,9 @@ describe('ServerList copy jobs action', () => {
     expect(await screen.findByText(t.storageJobsNoneActive)).toBeInTheDocument();
     expect(fakeApi.listServerStorageJobs).toHaveBeenCalledWith('ai1', { active: true });
     expect(fakeApi.listStorageJobs).not.toHaveBeenCalled();
+    // The same sub-view carries the installed packages (one action, no 11th).
+    expect(fakeApi.listInstalledPackages).toHaveBeenCalledWith('ai1');
+    expect(await screen.findByText(t.installedPackagesNone)).toBeInTheDocument();
   });
 
   it('offers it for an AI-role server only, and not in the storage section', async () => {

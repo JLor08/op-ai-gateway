@@ -33,7 +33,7 @@ const KIND_LABEL: Record<string, MessageKey> = {
   hf_import: 'storageJobKindHFImport',
   storage_delete: 'storageJobKindStorageDelete',
   copy: 'storageJobKindCopy',
-  installed_delete: 'storageJobKindInstalledDelete',
+  delete_installed: 'storageJobKindInstalledDelete',
 };
 const STATE_LABEL: Record<string, MessageKey> = {
   queued: 'storageJobStateQueued',

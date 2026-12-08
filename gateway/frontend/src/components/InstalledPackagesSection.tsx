@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Alert,
+  Box,
+  Button,
+  IconButton,
+  Stack,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableRow,
+  Tooltip,
+  Typography,
+} from '@mui/material';
+import ContentCopyIcon from '@mui/icons-material/ContentCopy';
+import type { InstalledPackage, InstalledPackages, PerfDisk } from '../api';
+import type { PortalApi, Translation } from './shared/types';
+import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
+import { formatBytes } from './shared/formatBytes';
+import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
+import { ConfirmDialog } from './shared/ConfirmDialog';
+import { Panel } from './shared/Panel';
+
+// While a delete is active the list is polled once a second.
+export const INSTALLED_POLL_MS = 1000;
+// After a failed fetch the wait doubles (1 s, 2 s, 4 s ...) up to this.
+export const INSTALLED_POLL_MAX_MS = 5000;
+// A finished delete leaves the row until the agent's next telemetry sample;
+// wait for that this many polls at most.
+export const INSTALLED_GONE_MAX_POLLS = 120;
+
+export type InstalledPackagesSectionProps = Readonly<{
+  t: Translation;
+  api: Pick<PortalApi, 'listInstalledPackages' | 'deleteInstalledPackage'> &
+    Partial<Pick<PortalApi, 'serverPerfHistory'>>;
+  serverId: string;
+  // Replaceable in tests (the poll wait); rejects when the signal aborts.
+  sleep?: AbortableSleep;
+}>;
+
+// The agent may still report a delete as queued; it shows as running.
+function deleteActive(p: InstalledPackage): boolean {
+  const s = p.delete_job?.state;
+  return s === 'queued' || s === 'running';
+}
+
+function deleteSettledBad(p: InstalledPackage): boolean {
+  const s = p.delete_job?.state;
+  return s === 'failed' || s === 'cancelled';
+}
+
+function formatDiskBytes(n: number): string {
+  const gib = n / 1024 ** 3;
+  return gib >= 1024 ? `${(gib / 1024).toFixed(1)} TiB` : `${gib.toFixed(1)} GiB`;
+}
+
+// Volumes of the newest perf point that carries any (a loop: the TS lib
+// predates Array.prototype.findLast).
+function latestInstallDisks(points: { disks?: PerfDisk[] }[]): PerfDisk[] {
+  for (let i = points.length - 1; i >= 0; i--) {
+    const disks = points[i].disks;
+    if (disks && disks.length > 0) {
+      return disks.filter((d) => d.dirs.some((k) => k.startsWith('install_')));
+    }
+  }
+  return [];
+}
+
+export function InstalledPackagesSection({
+  t,
+  api,
+  serverId,
+  sleep,
+}: InstalledPackagesSectionProps) {
+  const [data, setData] = useState<InstalledPackages | null>(null);
+  const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [copied, setCopied] = useState('');
+  const [deleting, setDeleting] = useState<InstalledPackage | null>(null);
+  const [disks, setDisks] = useState<PerfDisk[]>([]);
+  // Bumped to restart the poll loop (refresh, delete).
+  const [kick, setKick] = useState(0);
+  // Install job ids a delete was started for in this view: their row is
+  // expected to vanish with the next telemetry sample.
+  const deletedRef = useRef(new Set<string>());
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  // The poll loop: one fetch, then another second only while a delete is
+  // active (or a finished delete's row has not gone yet). A failed fetch shows
+  // its error and is retried with a growing wait.
+  useEffect(() => {
+    const ctl = new AbortController();
+    const wait = sleep ?? abortableSleep;
+    void (async () => {
+      let failures = 0;
+      let goneWaits = 0;
+      for (;;) {
+        let delay = INSTALLED_POLL_MS;
+        try {
+          const res = await api.listInstalledPackages(serverId);
+          if (ctl.signal.aborted) return;
+          setData(res);
+          setError('');
+          failures = 0;
+          const listed = new Set(res.packages.map((p) => p.install_job_id));
+          for (const id of deletedRef.current) if (!listed.has(id)) deletedRef.current.delete(id);
+          const pending = res.packages.some(
+            (p) =>
+              deleteActive(p) || (deletedRef.current.has(p.install_job_id) && !deleteSettledBad(p)),
+          );
+          if (!pending) return;
+          // An active delete polls without limit; only the wait for a vanished
+          // row is bounded.
+          if (!res.packages.some(deleteActive) && ++goneWaits > INSTALLED_GONE_MAX_POLLS) return;
+        } catch (err) {
+          if (ctl.signal.aborted) return;
+          setError(formatPortalError(err, tRef.current));
+          failures++;
+          delay = Math.min(INSTALLED_POLL_MAX_MS, INSTALLED_POLL_MS * 2 ** (failures - 1));
+        }
+        try {
+          await wait(delay, ctl.signal);
+        } catch {
+          return;
+        }
+        if (ctl.signal.aborted) return;
+      }
+    })();
+    return () => ctl.abort();
+  }, [api, serverId, sleep, kick]);
+
+  // Disk usage from the Phase 1 performance data; best effort.
+  const perf = api.serverPerfHistory;
+  useEffect(() => {
+    if (!perf) return;
+    let live = true;
+    perf(serverId, '5m')
+      .then((h) => live && setDisks(latestInstallDisks(h.points ?? [])))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [perf, serverId]);
+
+  const copyPath = async (p: InstalledPackage) => {
+    setActionError('');
+    try {
+      await navigator.clipboard.writeText(p.path);
+      setCopied(p.install_job_id);
+    } catch {
+      setCopied('');
+      setActionError(t.installedPackagesCopyFailed);
+    }
+  };
+
+  const confirmDelete = useCallback(async () => {
+    const target = deleting;
+    setDeleting(null);
+    if (!target) return;
+    setActionError('');
+    try {
+      await api.deleteInstalledPackage(serverId, target.install_job_id);
+      deletedRef.current.add(target.install_job_id);
+    } catch (err) {
+      setActionError(formatPortalError(err, tRef.current));
+    }
+    setKick((k) => k + 1);
+  }, [api, deleting, serverId]);
+
+  const pkgName = (p: InstalledPackage) =>
+    `${p.category ? `${p.category}/` : ''}${p.name}${p.version ? ` ${p.version}` : ''}`;
+
+  const status = (p: InstalledPackage) => {
+    if (deleteActive(p)) return t.installedPackagesDeleting;
+    if (deleteSettledBad(p) && p.delete_job) {
+      const j = p.delete_job;
+      const msg = j.error_code ? formatChatRunErrorCode(j.error_code, t) : j.error_message;
+      return `${t.installedPackagesDeleteFailed}${msg ? `: ${msg}` : ''}`;
+    }
+    return '';
+  };
+
+  return (
+    <>
+      <Panel
+        titleId="installed-packages-heading"
+        title={t.installedPackagesTitle}
+        actions={
+          <Button size="small" onClick={() => setKick((k) => k + 1)}>
+            {t.installedPackagesRefresh}
+          </Button>
+        }
+      >
+        {error && <Alert severity="error">{error}</Alert>}
+        {actionError && <Alert severity="error">{actionError}</Alert>}
+        {data && !data.supported && <Alert severity="info">{t.installedPackagesUnsupported}</Alert>}
+        {data?.supported && !data.allow_installed_binaries && (
+          <Alert severity="warning">{t.installedPackagesOptInBanner}</Alert>
+        )}
+        {disks.length > 0 && (
+          <Stack spacing={0.5} sx={{ mb: 1 }}>
+            {disks.map((d) => (
+              <Typography key={d.volume} variant="body2" data-testid="installed-disk">
+                {t.installedPackagesDisk(
+                  formatDiskBytes(d.free_bytes),
+                  formatDiskBytes(d.total_bytes),
+                )}
+              </Typography>
+            ))}
+          </Stack>
+        )}
+        {data?.supported &&
+          (data.packages.length === 0 ? (
+            <Typography variant="body2">{t.installedPackagesNone}</Typography>
+          ) : (
+            <Table size="small">
+              <TableHead>
+                <TableRow>
+                  <TableCell>{t.installedPackagesColKind}</TableCell>
+                  <TableCell>{t.installedPackagesColCategory}</TableCell>
+                  <TableCell>{t.installedPackagesColName}</TableCell>
+                  <TableCell>{t.installedPackagesColVersion}</TableCell>
+                  <TableCell>{t.installedPackagesColSize}</TableCell>
+                  <TableCell>{t.installedPackagesColInstalled}</TableCell>
+                  <TableCell>{t.installedPackagesColPath}</TableCell>
+                  <TableCell>{t.installedPackagesColStatus}</TableCell>
+                  <TableCell />
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {data.packages.map((p) => {
+                  const busy = deleteActive(p);
+                  return (
+                    <TableRow key={p.install_job_id} data-testid={`installed-${p.install_job_id}`}>
+                      <TableCell>
+                        {p.kind === 'binary'
+                          ? t.installedPackagesKindBinary
+                          : p.kind === 'model'
+                            ? t.installedPackagesKindModel
+                            : p.kind}
+                      </TableCell>
+                      <TableCell>{p.category}</TableCell>
+                      <TableCell>{p.name}</TableCell>
+                      <TableCell>{p.version}</TableCell>
+                      <TableCell>{formatBytes(p.bytes)}</TableCell>
+                      <TableCell>{formatDate(p.installed_at, '')}</TableCell>
+                      <TableCell>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                          <Typography
+                            variant="body2"
+                            component="code"
+                            sx={{ wordBreak: 'break-all' }}
+                          >
+                            {p.path}
+                          </Typography>
+                          <Tooltip
+                            title={
+                              copied === p.install_job_id
+                                ? t.installedPackagesCopied
+                                : t.installedPackagesCopyPath
+                            }
+                          >
+                            <IconButton
+                              size="small"
+                              aria-label={`${t.installedPackagesCopyPath}: ${pkgName(p)}`}
+                              onClick={() => void copyPath(p)}
+                            >
+                              <ContentCopyIcon fontSize="small" />
+                            </IconButton>
+                          </Tooltip>
+                        </Box>
+                      </TableCell>
+                      <TableCell>{status(p)}</TableCell>
+                      <TableCell>
+                        <Button
+                          size="small"
+                          color="error"
+                          disabled={busy}
+                          aria-label={`${t.installedPackagesDelete}: ${pkgName(p)}`}
+                          onClick={() => setDeleting(p)}
+                        >
+                          {t.installedPackagesDelete}
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          ))}
+      </Panel>
+      <ConfirmDialog
+        open={deleting !== null}
+        title={t.installedPackagesDeleteConfirmTitle}
+        body={deleting ? t.installedPackagesDeleteConfirmBody(pkgName(deleting)) : ''}
+        confirmLabel={t.installedPackagesDelete}
+        cancelLabel={t.installedPackagesDeleteCancel}
+        onConfirm={() => void confirmDelete()}
+        onCancel={() => setDeleting(null)}
+      />
+    </>
+  );
+}
