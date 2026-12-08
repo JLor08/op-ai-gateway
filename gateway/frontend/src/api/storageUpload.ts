@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// The chunked, resumable upload engine of the storage package dialog. The
+// gateway stores no bytes: each file goes up in chunks of the size the created
+// upload names, sequentially, every chunk at the offset the agent already
+// holds. Transient failures are retried with backoff; an offset mismatch
+// re-reads the status and continues from there; every other failure stops the
+// upload and reaches the caller as the PortalApiError it is.
+
+import { storageApi, type StorageUpload } from './storage';
+import { PortalApiError, type Fetcher } from './transport';
+
+export const UPLOAD_MAX_ATTEMPTS = 10;
+export const UPLOAD_BACKOFF_START_MS = 1000;
+export const UPLOAD_BACKOFF_MAX_MS = 30000;
+
+export interface UploadProgress {
+  fileIndex: number;
+  sent: number;
+  total: number;
+}
+
+export interface UploadOptions {
+  onProgress(p: UploadProgress): void;
+  signal?: AbortSignal;
+  // Replaceable in tests; resolves after ms or rejects with an AbortError.
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+function abortError(): Error {
+  const err = new Error('upload aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isUploadAbort(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+type FailureKind = 'transient' | 'mismatch' | 'terminal';
+
+function classify(err: unknown): FailureKind {
+  if (!(err instanceof PortalApiError)) return 'transient'; // network error
+  if (err.code === 'upload.offset_mismatch') return 'mismatch';
+  if (err.status === 502 || err.status === 408) return 'transient';
+  if (err.status === 409 && err.code === 'storage.upload_pending') return 'transient';
+  return 'terminal';
+}
+
+export async function uploadStorageFiles(
+  fetcher: Fetcher,
+  serverId: string,
+  upload: StorageUpload,
+  files: File[],
+  opts: UploadOptions,
+): Promise<void> {
+  const api = storageApi(fetcher);
+  const sleep = opts.sleep ?? defaultSleep;
+  const { signal } = opts;
+  if (files.length !== upload.files.length) {
+    throw new Error('the files do not match the created upload');
+  }
+
+  // Runs op with the retry policy: transient failures back off (1 s doubling
+  // to 30 s, Retry-After wins when present), at most UPLOAD_MAX_ATTEMPTS
+  // attempts in a row; onMismatch handles a resync and counts as an attempt
+  // without waiting.
+  async function withRetry<T>(
+    op: () => Promise<T>,
+    onMismatch?: (e: PortalApiError) => Promise<void>,
+  ): Promise<T> {
+    let delay = UPLOAD_BACKOFF_START_MS;
+    for (let attempt = 1; ; attempt++) {
+      if (signal?.aborted) throw abortError();
+      try {
+        return await op();
+      } catch (err) {
+        if (signal?.aborted) throw abortError();
+        const kind = classify(err);
+        if (kind === 'terminal' || attempt >= UPLOAD_MAX_ATTEMPTS) throw err;
+        if (kind === 'mismatch') {
+          if (!onMismatch) throw err;
+          await onMismatch(err as PortalApiError);
+          continue;
+        }
+        const hint = err instanceof PortalApiError ? err.retryAfterSeconds : undefined;
+        await sleep(hint ? hint * 1000 : delay, signal);
+        delay = Math.min(delay * 2, UPLOAD_BACKOFF_MAX_MS);
+      }
+    }
+  }
+
+  const initial = await withRetry(() => api.getStorageUploadStatus(serverId, upload.job_id));
+
+  for (let index = 0; index < files.length; index++) {
+    const file = files[index];
+    const total = file.size;
+    const st = initial.files[index];
+    if (st?.complete && st.received_bytes >= total) {
+      opts.onProgress({ fileIndex: index, sent: total, total });
+      continue;
+    }
+    let offset = Math.min(st?.received_bytes ?? 0, total);
+    opts.onProgress({ fileIndex: index, sent: offset, total });
+    let sentEmpty = false;
+    while (offset < total || (total === 0 && !sentEmpty)) {
+      const res = await withRetry(
+        () => {
+          const end = Math.min(offset + upload.chunk_bytes, total);
+          return api.putStorageUploadChunk(
+            serverId,
+            upload.job_id,
+            index,
+            offset,
+            file.slice(offset, end),
+            signal,
+          );
+        },
+        async (e) => {
+          // Continue from what the agent holds: re-read the status, falling
+          // back to the figure in the refusal's body.
+          try {
+            const fresh = await api.getStorageUploadStatus(serverId, upload.job_id);
+            offset = Math.min(fresh.files[index]?.received_bytes ?? 0, total);
+          } catch (statusErr) {
+            if (e.receivedBytes === undefined) throw statusErr;
+            offset = Math.min(e.receivedBytes, total);
+          }
+        },
+      );
+      sentEmpty = true;
+      offset =
+        typeof res.received_bytes === 'number'
+          ? res.received_bytes
+          : Math.min(offset + upload.chunk_bytes, total);
+      opts.onProgress({ fileIndex: index, sent: offset, total });
+    }
+  }
+}
