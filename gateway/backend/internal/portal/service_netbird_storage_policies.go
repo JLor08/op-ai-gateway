@@ -57,7 +57,7 @@ func sortStorageRules(rules []storageRule) {
 // storageJobNeedsPolicy reports whether a copy job keeps its rule: queued and
 // running jobs always, a finished one while it is younger than the linger. A
 // copy that finished without ever starting (cancelled while queued) never used
-// the path and does not linger (R42).
+// the path and does not linger.
 func storageJobNeedsPolicy(job routing.StorageJob, now time.Time) bool {
 	if job.Kind != routing.StorageJobCopy {
 		return false
@@ -184,8 +184,8 @@ func applyStoragePolicy(ctx context.Context, ncfg netbird.Config, storage routin
 // (StorageCopyJobsFinishedSince, routing columns only) and the listen port of
 // each storage server whose listener is reachable. Read-only apart from
 // byID, which it patches: for an active copy whose fresh derivation fails, the
-// last good mesh derivation of R41 stands in for the address and port while
-// that failure is within CopyDerivationGrace (R43), so a blip does not delete
+// last good mesh derivation (deriveCopyGraced) stands in for the address and
+// port while that failure is within CopyDerivationGrace, so a blip does not delete
 // the rule under a running copy. Any store error is returned whole: a caller
 // that acts on a partial list would delete policies of copies it failed to
 // read.

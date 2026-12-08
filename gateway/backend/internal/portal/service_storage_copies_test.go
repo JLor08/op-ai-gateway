@@ -196,7 +196,7 @@ func TestCreateCopyJobsSpaceCheck(t *testing.T) {
 		t.Fatalf("stale sample = %+v, %v", res, err)
 	}
 
-	// The snapshot carries the binary's entries and unpacked size (R34).
+	// The snapshot carries the binary's entries and unpacked size.
 	jobs, _ := f.e.routes.StorageJobsByServer(f.e.ctx, f.ai.ID, false, 10)
 	if len(jobs) != 1 {
 		t.Fatalf("jobs = %d", len(jobs))

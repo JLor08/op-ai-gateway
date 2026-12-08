@@ -454,6 +454,9 @@ func (s *SQLStore) UpsertTransferCapabilities(ctx context.Context, serverID stri
 			install_json = case when ? = 1 then excluded.install_json else server_transfer_capabilities.install_json end,
 			updated_at = excluded.updated_at`,
 		serverID, st, in, at, setSt, setIn); err != nil {
+		if s.dl.isForeignKeyViolation(err) {
+			return ErrNotFound
+		}
 		return fmt.Errorf("upsert transfer capabilities: %w", err)
 	}
 	return nil

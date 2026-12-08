@@ -531,7 +531,7 @@ var portalServerErrRows = []errRow{
 	{err: portal.ErrServerAdminGroupParentMismatch, status: http.StatusBadRequest, code: "server.admin_group_parent_mismatch", msg: "admin groups must share one parent system group"},
 	{err: portal.ErrServerForbidden, status: http.StatusForbidden, code: "server.forbidden", msg: "not allowed"},
 	{err: portal.ErrServerRoleRightMissing, status: http.StatusForbidden, code: "server.role_right_missing", msg: "the right for one of the server roles is missing"},
-	{err: portal.ErrServerRoleInUse, status: http.StatusConflict, code: "server.role_in_use", msg: "the ai role cannot be removed while the server has applications"},
+	{err: portal.ErrServerRoleInUse, status: http.StatusConflict, code: "server.role_in_use", msg: "the role is in use: the ai role while the server has applications, the storage role while it has active storage jobs"},
 	{err: routing.ErrServerRolesEmpty, status: http.StatusBadRequest, code: "server.roles_empty", msg: "a server needs at least one role"},
 	{err: routing.ErrServerRoleUnknown, status: http.StatusBadRequest, code: "server.role_unknown", msg: "unknown server role"},
 	{err: portal.ErrNetbirdModuleDisabled, status: http.StatusConflict, code: "netbird.module_disabled", msg: "netbird module is not enabled"},

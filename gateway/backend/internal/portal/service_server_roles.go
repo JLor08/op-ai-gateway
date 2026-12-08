@@ -14,8 +14,11 @@ import (
 // every role the server carries now (authorizeServerInfra) and, for every role
 // the change adds, that role's right on one of the server's linked admin groups
 // (owners and system scope pass), else ErrServerRoleRightMissing. Removing ai
-// while the server still has applications is ErrServerRoleInUse. An empty or
-// unknown role set is rejected by routing.NormalizeServerRoles.
+// while the server still has applications, or storage while the server is the
+// source of a queued or running storage job (an upload, import or delete, or
+// a copy it serves), is ErrServerRoleInUse: the jobs would drop out of the
+// agent's transfer document at once and fail only on their timeouts. An empty
+// or unknown role set is rejected by routing.NormalizeServerRoles.
 func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id string, roles []string) (ServerDTO, error) {
 	server, err := s.authorizeServerInfra(ctx, principal, id)
 	if err != nil {
@@ -43,6 +46,15 @@ func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id s
 			return ServerDTO{}, err
 		}
 		if len(apps) > 0 {
+			return ServerDTO{}, ErrServerRoleInUse
+		}
+	}
+	if server.HasRole(routing.ServerRoleStorage) && !slices.Contains(desired, routing.ServerRoleStorage) {
+		active, err := s.routes.StorageJobsBySource(ctx, id, true, 1)
+		if err != nil {
+			return ServerDTO{}, err
+		}
+		if len(active) > 0 {
 			return ServerDTO{}, ErrServerRoleInUse
 		}
 	}

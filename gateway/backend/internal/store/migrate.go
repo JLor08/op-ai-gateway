@@ -5630,7 +5630,7 @@ func migration128Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // server by the copy job that installed the package, cascading with the
 // server, with the package digest the gateway compares on copy creation.
 // storage_jobs(kind, finished_at) serves StorageCopyJobsFinishedSince, which
-// filters by kind and a finish time (Phase 3 carry, R47).
+// filters by kind and a finish time.
 func migration129Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	ts := dl.timestampType()
 	for _, stmt := range []string{

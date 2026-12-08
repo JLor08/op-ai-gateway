@@ -281,9 +281,10 @@ type StorageJobSnapshot struct {
 	HFCommit      string                `json:"hf_commit,omitempty"`
 	HFFiles       []AgentHFFileSpecDTO  `json:"hf_files,omitempty"`
 	// Entries and UnpackedBytes are a binary package's archive manifest and
-	// unpacked size, copied from the package row when a copy job is created
-	// (R34): the target's copy entry is built from the snapshot, never from
-	// the live row. Additive; absent on every other job.
+	// unpacked size, copied from the package row when a copy job is created:
+	// the target's copy entry is built from the snapshot, never from the live
+	// row. Additive (the snapshot schema only ever grows, so a running job's
+	// stored snapshot keeps parsing); absent on every other job.
 	Entries       json.RawMessage `json:"entries,omitempty"`
 	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
@@ -332,7 +333,8 @@ type storageRuntime struct {
 	// effective storage role). Guarded by mu.
 	policyPort map[string]int
 	// copyGood is the last successful derivation of each running copy and
-	// copyFailSince when its current run of failures began (R41). Guarded
+	// copyFailSince when its current run of failures began (deriveCopyGraced).
+	// Guarded
 	// by mu.
 	copyGood      map[string]copyGoodEntry
 	copyFailSince map[string]time.Time
@@ -668,7 +670,7 @@ func clampText(s string, n int) string {
 // RecordTransferReport ingests an agent's report. An entry is dropped when its
 // job is unknown, not running, or does not name serverID as the reporting
 // server -- except a done report for an upload or import the gateway already
-// cancelled or the sweeper failed (R31, lateIngestDone): the agent installed
+// cancelled or the sweeper failed (lateIngestDone): the agent installed
 // the files anyway, so removeLateIngest sends them to the agent for removal.
 // (A cancel or sweep that lands after this read is caught by
 // recordIngestOutcome under catalogMu.) It returns the entries it accepted
@@ -937,7 +939,7 @@ func (s *Service) RecordTransferCapabilities(ctx context.Context, serverID strin
 		if storageJSON != nil {
 			// A listener or port change moves which copies take the mesh
 			// path: the storage policy follows without waiting for the fleet
-			// pass (R43).
+			// pass.
 			s.reconcileStoragePoliciesAsync()
 		}
 	}

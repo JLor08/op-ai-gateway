@@ -207,7 +207,7 @@ type StorageCatalogStore interface {
 	StorageCopyJobsFinishedSince(ctx context.Context, since time.Time) ([]StorageJob, error)
 
 	// UpsertTransferCapabilities writes the non-nil documents; a nil one leaves
-	// its column untouched.
+	// its column untouched. An unknown server is store.ErrNotFound.
 	UpsertTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string, at time.Time) error
 	TransferCapabilities(ctx context.Context, serverID string) (TransferCapabilities, bool, error)
 }

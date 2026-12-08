@@ -549,7 +549,7 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 	for _, f := range files {
 		pkg.Files = append(pkg.Files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size, HFPath: f.Path})
 		// An LFS file's SHA-256 is known from the listing: the outcome must
-		// report exactly it (R29).
+		// report exactly it (recordIngestOutcome checks).
 		snap.Files = append(snap.Files, StorageSnapshotFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.LFSSHA256})
 	}
 	raw, err := json.Marshal(snap)

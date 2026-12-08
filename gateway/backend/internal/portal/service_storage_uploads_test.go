@@ -446,6 +446,28 @@ func TestStorageUploadTargetMeshThenLAN(t *testing.T) {
 	}
 }
 
+// A LAN address that merely lies in 100.64.0.0/10 (an ISP CGNAT or another
+// overlay's address on a server without NetBird) is no mesh: a plaintext
+// relay carrying the session secret is refused there. Only a NetBird-enabled
+// server's mesh address may be reached without TLS.
+func TestStorageUploadTargetCGNATLANIsNotMesh(t *testing.T) {
+	f := newUploadFixture(t)
+	dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, modelUpload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mesh(false, "")
+	f.lan("100.100.7.8")
+	if _, err := f.e.svc.StorageUploadTarget(f.e.ctx, f.owner, f.st.ID, dto.JobID); !errors.Is(err, ErrStorageNoSecurePath) {
+		t.Fatalf("plaintext CGNAT LAN target without NetBird = %v, want ErrStorageNoSecurePath", err)
+	}
+	f.mesh(true, "100.100.7.8")
+	tgt, err := f.e.svc.StorageUploadTarget(f.e.ctx, f.owner, f.st.ID, dto.JobID)
+	if err != nil || tgt.BaseURL != "http://100.100.7.8:7443" {
+		t.Fatalf("NetBird mesh target = %+v, %v", tgt, err)
+	}
+}
+
 func hexOf(c string) string { return strings.Repeat(c, 64) }
 
 func TestRecordUploadOutcome(t *testing.T) {
@@ -540,7 +562,7 @@ func TestRecordUploadOutcome(t *testing.T) {
 				t.Fatalf("files = %+v, want %+v", pkg.Files, c.wantFiles)
 			}
 			if c.wantPkg == routing.StoragePackageDeleting {
-				// R30: a rejected done result sends the installed files to
+				// A rejected done result sends the installed files to
 				// the agent for removal.
 				del := activeDeleteJob(t, f.e, dto.PackageID)
 				if snap, ok := parseStorageSnapshot(del); !ok || snap.PreviousState != routing.StoragePackageFailed || del.SourceServerID != f.st.ID {
@@ -572,7 +594,7 @@ func TestRecordUploadOutcome(t *testing.T) {
 		}
 	})
 
-	t.Run("a cancel that won the race leaves the package to R31", func(t *testing.T) {
+	t.Run("a cancel that won the race leaves the package to the late-done path", func(t *testing.T) {
 		f := newUploadFixture(t)
 		dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, modelUpload())
 		if err != nil {
@@ -587,7 +609,7 @@ func TestRecordUploadOutcome(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The package is not made ready (the cancel won), but the installed
-		// files go back to the agent (R31; TestLateDoneRacingCancelOrSweep).
+		// files go back to the agent (TestLateDoneRacingCancelOrSweep).
 		pkg, _ := f.e.routes.StoragePackage(f.e.ctx, dto.PackageID)
 		if pkg.State != routing.StoragePackageDeleting || pkg.Error != StorageErrJobCancelledInstalled {
 			t.Fatalf("package after a raced outcome = %+v", pkg)
@@ -804,7 +826,7 @@ func activeDeleteJob(t *testing.T, e *groupTestEnv, packageID string) routing.St
 	return found[0]
 }
 
-// TestRejectedUploadIsRemovedFromDisk covers R30: a done upload whose result
+// TestRejectedUploadIsRemovedFromDisk covers a rejected result: a done upload whose result
 // the gateway rejects has files on disk, so its package is sent to the agent
 // for removal instead of being left failed; only the delete frees the name.
 func TestRejectedUploadIsRemovedFromDisk(t *testing.T) {

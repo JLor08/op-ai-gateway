@@ -295,7 +295,7 @@ func TestStoragePolicyKeepsOldRunningCopyUnderJobFlood(t *testing.T) {
 	}
 }
 
-// R43: a blip of the listener or of a mesh address does not delete the rule
+// A blip of the listener or of a mesh address does not delete the rule
 // of a running copy within the grace; it does once the failure outlasts it.
 func TestStoragePolicyKeepsRunningCopyRuleAcrossBlip(t *testing.T) {
 	e := newStoragePolicyEnv(t, "a")
@@ -332,7 +332,7 @@ func TestStoragePolicyKeepsRunningCopyRuleAcrossBlip(t *testing.T) {
 	}
 }
 
-// R43: a changed storage capability report starts a policy pass of its own.
+// A changed storage capability report starts a policy pass of its own.
 func TestStorageCapabilityChangeReconcilesStoragePolicy(t *testing.T) {
 	e := newStoragePolicyEnv(t, "a")
 	e.job("j1", "a", routing.StorageJobRunning, 0)

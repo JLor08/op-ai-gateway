@@ -410,7 +410,7 @@ func TestCopyEndpointsEligibleTargetAndQueuedJob(t *testing.T) {
 	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"spk_busy/copies", req, http.StatusConflict, nil)
 }
 
-// R44: a manager of the target who cannot see the source's catalog gets the
+// A manager of the target who cannot see the source's catalog gets the
 // server-scope job without the source id and without the package manifest;
 // one who also sees the source gets the full job.
 func TestServerStorageJobsReducedWithoutSourceVisibility(t *testing.T) {

@@ -33,8 +33,9 @@ const (
 )
 
 // storageErrFilesOnDisk reports whether a failed package with this error may
-// still have files on the storage disk: a rejected upload or import (R30) or
-// an ingest the agent finished after its cancel (R31). Such a package is
+// still have files on the storage disk: a rejected upload or import (its
+// result did not match) or an ingest the agent finished after its cancel (a
+// late done). Such a package is
 // never removed or replaced without a delete through the agent.
 func storageErrFilesOnDisk(code string) bool {
 	switch code {
@@ -158,8 +159,8 @@ func storagePackageDTO(p routing.StoragePackage) StoragePackageDTO {
 
 // DeleteStoragePackage removes a package from a storage server. A failed
 // package has nothing on disk and is removed at once, except one whose files
-// may be on disk (storageErrFilesOnDisk: a rejected ingest, R30, or one
-// installed after its cancel, R31); that one, like a ready or missing
+// may be on disk (storageErrFilesOnDisk: a rejected ingest, or one
+// installed after its cancel); that one, like a ready or missing
 // package, becomes deleting and a storage_delete job asks the agent to remove
 // it. The job's snapshot is the package as it was, plus the state to return
 // to.
@@ -360,7 +361,7 @@ func (s *Service) settleDeleteOutcomeLocked(ctx context.Context, job routing.Sto
 // may have removed some files before it failed or was cancelled, and the agent
 // reports an inventory only when it changes, so the state before the delete
 // cannot be trusted. A package that was failed before the delete (a rejected
-// upload, R30) returns to failed with its error: its files were never
+// upload) returns to failed with its error: its files were never
 // catalogued. Call with catalogMu held.
 func (s *Service) settleDeletePackage(ctx context.Context, job routing.StorageJob, deleted bool) error {
 	if deleted {

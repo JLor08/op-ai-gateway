@@ -341,7 +341,7 @@ func (s *Service) insertStorageIngest(ctx context.Context, pkg routing.StoragePa
 		}
 		switch {
 		case p.State == routing.StoragePackageDeleting:
-			// Being removed (R30's delete of a rejected upload, or a user's
+			// Being removed (the delete of a rejected upload, or a user's
 			// delete): the name is free once the delete is done.
 			return ErrStoragePackageBusy
 		case p.State != routing.StoragePackageFailed:
@@ -424,9 +424,11 @@ func (s *Service) newestDiskFree(ctx context.Context, serverID, dirKind string) 
 // storageDialAddress is the host the gateway dials for srv's storage
 // listener and whether the listener serves TLS: the NetBird address of a
 // NetBird-enabled server that has one, else its effective LAN address (or
-// the Domain a LAN cluster would use). Plaintext is only allowed to a mesh
-// (100.64.0.0/10) or loopback address -- the agent accepts it only between
-// such peers, and a LAN transfer without TLS is refused.
+// the Domain a LAN cluster would use). Plaintext is only allowed to a
+// loopback address or, on a NetBird-enabled server, a mesh (100.64.0.0/10)
+// address -- the agent accepts it only between such peers, and a LAN transfer
+// without TLS is refused. A LAN address that merely lies in 100.64.0.0/10 (an
+// ISP CGNAT, another overlay) on a server without NetBird is LAN, not mesh.
 func (s *Service) storageDialAddress(srv routing.AIServer, caps StorageAgentStatusDTO) (host string, tls bool, err error) {
 	switch {
 	case srv.NetbirdEnabled && srv.NetbirdIP != "":
@@ -442,21 +444,23 @@ func (s *Service) storageDialAddress(srv routing.AIServer, caps StorageAgentStat
 	if host == "" {
 		return "", false, ErrStorageNoSecurePath
 	}
-	if !caps.TLS && !meshOrLoopbackHost(host) {
+	if !caps.TLS && !meshOrLoopbackHost(srv, host) {
 		return "", false, ErrStorageNoSecurePath
 	}
 	return host, caps.TLS, nil
 }
 
-// meshOrLoopbackHost reports whether host is a NetBird mesh or a loopback
-// IP literal (a name never is).
-func meshOrLoopbackHost(host string) bool {
+// meshOrLoopbackHost reports whether host is a loopback IP literal or, when
+// srv has NetBird enabled, a NetBird mesh IP literal (a name never is). The
+// CGNAT range alone proves no mesh: copyNetworkPath likewise needs
+// netbirdMeshReady before it treats a path as mesh.
+func meshOrLoopbackHost(srv routing.AIServer, host string) bool {
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
 		return false
 	}
 	addr = addr.Unmap()
-	return addr.IsLoopback() || netbirdCGNAT.Contains(addr)
+	return addr.IsLoopback() || (srv.NetbirdEnabled && netbirdCGNAT.Contains(addr))
 }
 
 // storageListenerReachable refuses a listener that does not listen or whose
@@ -553,7 +557,7 @@ func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.Storage
 
 // recordIngestOutcome settles an upload or import job. A done outcome is
 // checked against the job's snapshot (defence in depth: the agent already
-// verified it, R29): exactly the snapshot's files with their sizes, a
+// verified it): exactly the snapshot's files with their sizes, a
 // lowercase hex SHA-256 each, equal to the expected hash where the snapshot
 // has one (the operator's for an upload, the listing's LFS hash for an
 // import). A match makes the package ready with the reported files (a binary
@@ -562,7 +566,7 @@ func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.Storage
 //
 // A mismatch fails the job with mismatchCode, but the agent has already
 // installed the files and written its manifest, so the package must not stay
-// behind as a failed row over files on disk (R30): it becomes deleting behind
+// behind as a failed row over files on disk: it becomes deleting behind
 // a storage_delete job whose snapshot carries previous_state failed, and the
 // delete outcome removes the row (or restores failed).
 //
@@ -584,8 +588,9 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 	// The caller read the job running, but a cancel or the sweeper may have
 	// finished it before the lock was taken. The agent installed the files
 	// anyway and will not report the job again once it has left the
-	// document, so a done outcome takes R31's path here, under the same lock
-	// as every other R31 delete (the deterministic id stays unique).
+	// document, so a done outcome takes the late-done path here, under the
+	// same lock as every other late-done delete (the deterministic id stays
+	// unique).
 	if agentDone {
 		handled, created, err := s.lateIngestRacedLocked(ctx, job)
 		if handled {
@@ -616,7 +621,7 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 // lateIngestRacedLocked handles a done outcome whose job a cancel or the
 // sweeper finished after the caller read it: handled is true when the current
 // row is terminal (nothing else is to be done with the outcome), created when
-// an R31 delete was created. Call with catalogMu held.
+// a late-done delete was created. Call with catalogMu held.
 func (s *Service) lateIngestRacedLocked(ctx context.Context, job routing.StorageJob) (handled, created bool, err error) {
 	cur, err := s.routes.StorageJob(ctx, job.ID)
 	if errors.Is(err, routing.ErrStorageJobNotFound) {
@@ -699,8 +704,8 @@ func (s *Service) ingestPackageToSettleLocked(ctx context.Context, job routing.S
 }
 
 // removeRejectedIngestLocked sends the package of an upload or import whose
-// done result was rejected to the agent for removal (R30): a storage_delete
-// job first (R28: a crash after it leaves a running delete whose outcome
+// done result was rejected to the agent for removal: a storage_delete
+// job first (a crash after it leaves a running delete whose outcome
 // settles the row), then the package becomes deleting, keeping code (the
 // kind's result_mismatch) as its error so a failed delete can restore failed
 // with it. The ingest job is finished by the caller afterwards, so the agent's

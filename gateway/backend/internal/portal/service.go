@@ -97,7 +97,9 @@ var (
 	// nothing leaks.
 	ErrServerRoleRightMissing = errors.New("server.role_right_missing")
 	// ErrServerRoleInUse refuses removing the ai role from a server that still
-	// has applications (HTTP 409): delete them first.
+	// has applications, or the storage role from a server that is the source
+	// of a queued or running storage job (HTTP 409): delete the applications,
+	// or let the jobs finish or cancel them, first.
 	ErrServerRoleInUse      = errors.New("server.role_in_use")
 	ErrServerNameRequired   = errors.New("server.name_required")
 	ErrServerDomainRequired = errors.New("server.domain_required")
@@ -5203,8 +5205,8 @@ func (s *Service) ServerAvailability(ctx context.Context, principal auth.Token, 
 	return s.routes.ServerAvailabilitySamples(ctx, serverID, from, to, serverAvailabilityHistoryCap)
 }
 
-// ServerHardware returns a server's latest static hardware inventory,
-// owner/admin-gated via authorizeServer (no existence leak). found==false means
+// ServerHardware returns a server's latest static hardware inventory, gated
+// via authorizeServerView (either side of the server; no existence leak). found==false means
 // no ServerAgent has reported hardware yet.
 func (s *Service) ServerHardware(ctx context.Context, principal auth.Token, serverID string) (routing.ServerHardware, bool, error) {
 	if _, err := s.authorizeServerView(ctx, principal, serverID); err != nil {

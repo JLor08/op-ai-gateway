@@ -174,7 +174,7 @@ func (m *MemoryStore) SetStorageJobSecret(_ context.Context, id, sealed string) 
 		return ErrStorageJobNotFound
 	}
 	j.SecretSealed = sealed
-	m.storageJobs[id] = j
+	m.storageJobs[id] = cloneStorageJob(j)
 	return nil
 }
 
@@ -281,9 +281,14 @@ func (m *MemoryStore) StorageCopyJobsFinishedSince(_ context.Context, since time
 	return out, nil
 }
 
+// UpsertTransferCapabilities mirrors the SQL foreign key: an unknown server
+// is ErrNotFound and stores nothing.
 func (m *MemoryStore) UpsertTransferCapabilities(_ context.Context, serverID string, storageJSON, installJSON *string, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.servers[serverID]; !ok {
+		return storeerr.ErrNotFound
+	}
 	c := m.transferCaps[serverID]
 	c.ServerID = serverID
 	if storageJSON != nil {

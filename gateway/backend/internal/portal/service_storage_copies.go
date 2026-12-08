@@ -312,7 +312,8 @@ func normalizeCopyTargets(ids []string) ([]string, error) {
 }
 
 // copySnapshot is the package as a copy job keeps it. A binary also carries
-// its archive manifest and unpacked size (R34).
+// its archive manifest and unpacked size: the target's entry is built from
+// the snapshot, never from the live row.
 func copySnapshot(pkg routing.StoragePackage) (StorageJobSnapshot, error) {
 	snap := storageDeleteSnapshot(pkg)
 	snap.PreviousState = ""
@@ -430,7 +431,8 @@ func copyTargetIDs(jobs []routing.StorageJob) []string {
 
 // insertCopyJob writes the queued copy job under catalogMu, re-reading the
 // package there: a delete takes the same lock, so a package that is still
-// ready cannot start deleting before its job exists (R28: job first). A
+// ready cannot start deleting before its job exists (the job is always
+// written first). A
 // concurrent copy to the same target answers copy.already_running; a package
 // that changed meanwhile answers ErrStoragePackageNotReady.
 func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, dst routing.AIServer, pkg routing.StoragePackage) (routing.StorageJob, string, error) {
@@ -565,7 +567,7 @@ func (d copyDelivery) grant(job routing.StorageJob) AgentCopyGrantDTO {
 }
 
 // copyEntry is the target's entry: the package spec, entries and unpacked
-// size from the snapshot (R34), the source endpoint and the opened secret.
+// size from the snapshot, the source endpoint and the opened secret.
 func (d copyDelivery) copyEntry(job routing.StorageJob) AgentCopyJobDTO {
 	spec := packageSpecOf(job, d.snap)
 	spec.Files = copyFiles(d.snap)
@@ -602,14 +604,15 @@ func transientCopyCode(code string) bool {
 	return code == CopyErrNoNetworkPath || code == CopyErrSecretUnavailable
 }
 
-// deriveCopyGraced is deriveCopy with the grace of R41. A fresh derivation
-// that succeeds is delivered and remembered (in memory, R32). One that fails
+// deriveCopyGraced is deriveCopy with a grace for transient failures. A
+// fresh derivation that succeeds is delivered and remembered (in memory
+// only). One that fails
 // on a transient condition keeps delivering the last good one until the
 // failure has lasted CopyDerivationGrace; without a last good one (a gateway
 // restart) the documents are held for the same time. Only then, and at once
 // for a permanent condition (server deleted, snapshot invalid, no expiry),
 // does it return the code the sweeper fails the job with. The first failure
-// is measured in this process, so a restart restarts the grace (R20). The
+// is measured in this process, so a restart restarts the grace. The
 // secret is kept in memory only and never logged.
 func (s *Service) deriveCopyGraced(ctx context.Context, job routing.StorageJob, now time.Time) (copyDerivation, error) {
 	d, code, msg, err := s.deriveCopy(ctx, job)

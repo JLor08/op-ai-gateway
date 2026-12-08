@@ -117,6 +117,47 @@ func TestSetServerRolesRefusesRemovingAIWithApplications(t *testing.T) {
 	wantErr(t, "unknown role", err, routing.ErrServerRoleUnknown)
 }
 
+// Removing the storage role while the server is the source of a queued or
+// running storage job (upload, import, delete, a copy it serves) is refused:
+// the jobs would vanish from the agent's document at once and only time out
+// minutes or hours later. A finished job, and a copy onto the server, do not
+// block.
+func TestSetServerRolesRefusesRemovingStorageWithActiveJobs(t *testing.T) {
+	f := newAccessFixture(t)
+	mk := func(id, kind, state, src, dst string) {
+		t.Helper()
+		if err := f.e.routes.CreateStorageJob(f.e.ctx, routing.StorageJob{
+			ID: id, Kind: kind, State: state, InitiatedBy: "usr_owner", SourceServerID: src, TargetServerID: dst,
+			PackageID: "spk_x", PackageSnapshot: "{}", CreatedAt: f.e.now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aiOnly := []string{routing.ServerRoleAI}
+	mk("sjb_in", routing.StorageJobCopy, routing.StorageJobQueued, f.st.ID, f.both.ID)
+	mk("sjb_done", routing.StorageJobUpload, routing.StorageJobQueued, f.both.ID, "")
+	if err := f.e.routes.FinishStorageJob(f.e.ctx, "sjb_done", routing.StorageJobDone, f.e.now, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	mk("sjb_up", routing.StorageJobUpload, routing.StorageJobRunning, f.both.ID, "")
+	_, err := f.e.svc.SetServerRoles(f.e.ctx, f.owner, f.both.ID, aiOnly)
+	wantErr(t, "remove storage with a running upload", err, ErrServerRoleInUse)
+	got, err := f.e.routes.AIServerByID(f.e.ctx, f.both.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Roles, []string{routing.ServerRoleAI, routing.ServerRoleStorage}) {
+		t.Fatalf("roles after refused change = %v, want unchanged", got.Roles)
+	}
+	if err := f.e.routes.FinishStorageJob(f.e.ctx, "sjb_up", routing.StorageJobCancelled, f.e.now, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	dto, err := f.e.svc.SetServerRoles(f.e.ctx, f.owner, f.both.ID, aiOnly)
+	if err != nil || !slices.Equal(dto.Roles, aiOnly) {
+		t.Fatalf("remove storage with only finished jobs and an incoming copy = (%v, %v)", dto.Roles, err)
+	}
+}
+
 func TestSetServerRolesAddingStorageNeedsStorageRight(t *testing.T) {
 	f := newAccessFixture(t)
 	both := []string{routing.ServerRoleAI, routing.ServerRoleStorage}

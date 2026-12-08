@@ -157,7 +157,7 @@ func TestCreateCopyJobsAlreadyPresentAndCollision(t *testing.T) {
 	if got := reasonOf(); got != "" {
 		t.Fatalf("undeclared target reason = %q, want none", got)
 	}
-	// An unknown declaration behaves the same (R40).
+	// An unknown feature declaration behaves the same.
 	f.e.svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole}}
 	if got := reasonOf(); got == CopyReasonAlreadyPresent || got == CopyReasonCollision {
 		t.Fatalf("unknown declaration reason = %q", got)
@@ -169,7 +169,7 @@ func TestInstalledPackagesListedFromInventoryNotJobs(t *testing.T) {
 	svc, ctx := f.e.svc, f.e.ctx
 	job := copyJobOf(t, f, "spk_c", f.ai.ID)
 
-	// R49: the copy job ended cancelled (the agent finished it anyway); the
+	// A late done: the copy job ended cancelled (the agent finished it anyway); the
 	// package is in the agent's inventory and is listed regardless.
 	if err := svc.CancelStorageJob(ctx, f.owner, job.ID); err != nil {
 		t.Fatal(err)
@@ -277,7 +277,7 @@ func TestDeleteInstalledPackageGateAndUnsupported(t *testing.T) {
 	if _, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrInstalledPackagesUnsupported) {
 		t.Fatalf("undeclared = %v", err)
 	}
-	// ... and one whose declaration is unknown (R40).
+	// ... and one whose feature declaration is unknown.
 	f.e.svc.agentFeatures = fakeAgentFeatures{}
 	if _, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrInstalledPackagesUnsupported) {
 		t.Fatalf("unknown declaration = %v", err)
@@ -338,7 +338,7 @@ func TestDeleteInstalledOutcomeOnlyFromTarget(t *testing.T) {
 	}
 }
 
-// TestSweeperIgnoresInstalledDeleteWithoutSource pins R46: a delete_installed
+// TestSweeperIgnoresInstalledDeleteWithoutSource pins that a delete_installed
 // job has an empty source id, which must not read as a deleted server, and an
 // unreadable snapshot or a silent agent still fails it.
 func TestSweeperIgnoresInstalledDeleteWithoutSource(t *testing.T) {

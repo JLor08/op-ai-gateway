@@ -119,8 +119,8 @@ type InstalledPackagesDTO struct {
 
 // InstalledPackages lists the packages the agent of serverID reports as
 // installed (authorizeServer). The list is driven by the agent's inventory,
-// never by jobs: a package whose copy job ended cancelled (a late done, R31)
-// is listed and can be deleted like any other.
+// never by jobs: a package whose copy job ended cancelled (the agent finished
+// it anyway, a late done) is listed and can be deleted like any other.
 func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, serverID string) (InstalledPackagesDTO, error) {
 	srv, err := s.authorizeServer(ctx, principal, serverID)
 	if err != nil {

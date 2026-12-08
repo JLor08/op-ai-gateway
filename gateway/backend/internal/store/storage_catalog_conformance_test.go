@@ -297,6 +297,14 @@ func TestConformanceTransferCapabilities(t *testing.T) {
 			t.Fatalf("empty = %v, %v", ok, err)
 		}
 		st, in := `{"s":1}`, `{"i":1}`
+		// An unknown server is ErrNotFound in every driver (the SQL foreign
+		// key, the memory store's server check) and stores nothing.
+		if err := s.UpsertTransferCapabilities(ctx, "srv_nope", &st, &in, now); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("unknown server: err=%v, want ErrNotFound", err)
+		}
+		if _, ok, err := s.TransferCapabilities(ctx, "srv_nope"); err != nil || ok {
+			t.Fatalf("unknown server stored: %v, %v", ok, err)
+		}
 		if err := s.UpsertTransferCapabilities(ctx, "srv_a", &st, nil, now); err != nil {
 			t.Fatal(err)
 		}

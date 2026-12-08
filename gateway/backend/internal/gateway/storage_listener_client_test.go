@@ -303,6 +303,11 @@ func TestUploadListenerAnswersRelayed(t *testing.T) {
 		{"unauthorized", 401, `{"code":"upload.unauthorized"}`, 502, "upload.unauthorized", ""},
 		{"garbage", 418, `teapot`, 502, "storage.agent_bad_response", ""},
 		{"unexpected 200 body", 200, `not json`, 502, "storage.agent_bad_response", ""},
+		// The agent is semi-trusted: a code the gateway does not know is not
+		// relayed to the browser, whatever its status.
+		{"unknown code", 409, `{"code":"upload.<b>surprise</b>"}`, 502, "storage.agent_bad_response", ""},
+		{"unknown code on 500", 500, `{"code":"agent.internal"}`, 502, "storage.agent_bad_response", ""},
+		{"oversized code", 400, `{"code":"upload.invalid_request` + strings.Repeat("x", 4096) + `"}`, 502, "storage.agent_bad_response", ""},
 	}
 	env := newUploadRelayEnv(t, "example.com") // one env: a login costs a password hash
 	for _, tc := range cases {
@@ -319,6 +324,26 @@ func TestUploadListenerAnswersRelayed(t *testing.T) {
 				t.Fatalf("relayed body %s lacks %s", rec.Body.String(), tc.wantExtra)
 			}
 		})
+	}
+}
+
+// A session failure's job error code is relayed only when it looks like a
+// code (short, lowercase, dotted); anything else is dropped from the body.
+func TestUploadListenerErrorCodeSanitized(t *testing.T) {
+	env := newUploadRelayEnv(t, "example.com")
+	for _, bad := range []string{"upload no space", strings.Repeat("a", 200), "Upload.NoSpace", "<script>"} {
+		raw, _ := json.Marshal(map[string]string{"code": "upload.session_failed", "error_code": bad})
+		env.listener.put = func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			listenerJSON(w, http.StatusConflict, string(raw))
+		}
+		rec := env.putChunk(t, env.owner, "offset=0", strings.NewReader("abc"), 3)
+		if rec.Code != http.StatusConflict || errorCode(t, rec) != "upload.session_failed" {
+			t.Fatalf("%q: relay = %d %s", bad, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "error_code") {
+			t.Fatalf("%q: relayed body keeps the error code: %s", bad, rec.Body.String())
+		}
 	}
 }
 

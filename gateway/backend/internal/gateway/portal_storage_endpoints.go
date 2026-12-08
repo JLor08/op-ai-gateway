@@ -491,7 +491,8 @@ func (s *Server) storageListenerClient() *storageListenerClient {
 }
 
 // storageListenerMessages are the messages of the listener codes the browser
-// may see; the code is relayed as the listener sent it.
+// may see: a code listed here is relayed as the listener sent it, any other
+// code (the agent is semi-trusted) becomes storage.agent_bad_response.
 var storageListenerMessages = map[string]string{
 	"upload.invalid_request": "the chunk request is invalid",
 	"upload.offset_mismatch": "the offset is not the number of bytes already received",
@@ -509,17 +510,37 @@ var storageListenerMessages = map[string]string{
 // own fields as it sent them (code, received_bytes, error_code), so an
 // offset mismatch carries the bytes to resume from and a failed session its
 // job error code.
+// The caller has checked that code is in storageListenerMessages; a job
+// error code that does not look like one is dropped (storageJobErrorCodeShape).
 func writeStorageListenerCode(w http.ResponseWriter, status int, code string, receivedBytes *int64, errorCode string) {
-	msg := storageListenerMessages[code]
-	if msg == "" {
-		msg = "the storage server refused the request"
+	if !storageJobErrorCodeShape(errorCode) {
+		errorCode = ""
 	}
 	writeJSON(w, status, storageListenerErrorBody{
-		Error:         apierror.ErrorBody{Code: code, Message: msg},
+		Error:         apierror.ErrorBody{Code: code, Message: storageListenerMessages[code]},
 		Code:          code,
 		ReceivedBytes: receivedBytes,
 		ErrorCode:     errorCode,
 	})
+}
+
+// maxRelayedErrorCodeLen bounds a job error code relayed from the listener.
+const maxRelayedErrorCodeLen = 64
+
+// storageJobErrorCodeShape reports whether s looks like a job error code the
+// browser may be shown: at most maxRelayedErrorCodeLen bytes of lowercase
+// ASCII letters, digits, '.' and '_'.
+func storageJobErrorCodeShape(s string) bool {
+	if s == "" || len(s) > maxRelayedErrorCodeLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '.' && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 type storageListenerErrorBody struct {
@@ -532,7 +553,8 @@ type storageListenerErrorBody struct {
 // writeStorageListenerError maps a relay failure. A session the listener
 // does not know yet (its document is still being applied) is 409
 // storage.upload_pending with Retry-After: 1; the listener's 400, 409, 413
-// and 507 answers are relayed with their status and codes; its 500
+// and 507 answers are relayed with their status and codes when the code is
+// one of storageListenerMessages (else 502 storage.agent_bad_response); its 500
 // upload.io_failed and 401 upload.unauthorized become 502 with the same code
 // (the browser can only retry; a 401 from a portal route would read as a lost
 // session); no HTTP answer at all is 502 storage.agent_unreachable. A
@@ -555,7 +577,8 @@ func writeStorageListenerError(w http.ResponseWriter, r *http.Request, err error
 	case le.Status == http.StatusNotFound && le.Code == "upload.session_unknown":
 		w.Header().Set("Retry-After", "1")
 		writeJSON(w, http.StatusConflict, apierror.Response(codeStorageUploadPending, "the storage server is not ready for this upload yet; retry", ""))
-	case le.Code == "":
+	case storageListenerMessages[le.Code] == "":
+		// No code, or one the gateway does not know: never relayed verbatim.
 		writeJSON(w, http.StatusBadGateway, apierror.Response(codeStorageAgentBadResponse, "the storage server's listener gave an unexpected answer", ""))
 	case le.Status == http.StatusInternalServerError, le.Status == http.StatusUnauthorized:
 		writeStorageListenerCode(w, http.StatusBadGateway, le.Code, le.ReceivedBytes, le.ErrorCode)

@@ -597,7 +597,7 @@ func TestRecordHFImportOutcome(t *testing.T) {
 					t.Fatalf("ready package = %+v", pkg)
 				}
 			case routing.StoragePackageDeleting:
-				// R30: the installed files go back to the agent for removal.
+				// A rejected result: the installed files go back to the agent for removal.
 				del := activeDeleteJob(t, f.e, job.PackageID)
 				if snap, ok := parseStorageSnapshot(del); !ok || snap.PreviousState != routing.StoragePackageFailed {
 					t.Fatalf("delete job = %+v", del)
@@ -656,7 +656,7 @@ func TestRecordHFImportOutcome(t *testing.T) {
 	})
 }
 
-// TestLateDoneAfterCancelRemovesFiles covers R31: the agent finished an upload
+// TestLateDoneAfterCancelRemovesFiles covers a late done: the agent finished an upload
 // or import the gateway had already cancelled, so its files are on disk; one
 // storage_delete per job sends them to the agent for removal.
 func TestLateDoneAfterCancelRemovesFiles(t *testing.T) {
@@ -789,7 +789,7 @@ func TestLateDoneAfterCancelRemovesFiles(t *testing.T) {
 }
 
 // TestOrphanedMismatchDeleteFailureRestoresFailed: a deleting package whose
-// files were never catalogued and whose delete job is gone (an orphan, R28)
+// files were never catalogued and whose delete job is gone (an orphan)
 // returns to failed with its error when the agent's delete fails, not to
 // missing.
 func TestOrphanedMismatchDeleteFailureRestoresFailed(t *testing.T) {
@@ -833,7 +833,7 @@ func TestOrphanedMismatchDeleteFailureRestoresFailed(t *testing.T) {
 	}
 }
 
-// TestLateDoneAfterSweeperFailureRemovesFiles extends R31 to an ingest the
+// TestLateDoneAfterSweeperFailureRemovesFiles extends the late done to an ingest the
 // sweeper failed while the agent was still working: a later done report
 // sends the installed files to the agent for removal, once per job. A job
 // the agent itself failed is not affected.
@@ -959,7 +959,7 @@ func TestHFFileImportable(t *testing.T) {
 // while its job was running, but a cancel or the sweeper finished the job
 // before the outcome took catalogMu. The agent will not report the job again
 // once it has left the document, so the outcome itself must send the files
-// back (R31), once, whether or not R29 accepts the result.
+// back, once, whether or not the result check accepts the result.
 func TestLateDoneRacingCancelOrSweep(t *testing.T) {
 	type ingest struct {
 		jobID, pkgID string
@@ -1075,7 +1075,7 @@ func TestLateDoneRacingCancelOrSweep(t *testing.T) {
 }
 
 // TestLateIngestMarkRetried covers M2: when marking the package deleting
-// fails after the R31 delete was created, a repeated done report retries the
+// fails after the late-done delete was created, a repeated done report retries the
 // mark while the delete still runs.
 func TestLateIngestMarkRetried(t *testing.T) {
 	f := newUploadFixture(t)

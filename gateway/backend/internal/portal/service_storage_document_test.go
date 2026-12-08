@@ -724,7 +724,7 @@ func TestCopyQueueTargetCapReleasesOnOutcome(t *testing.T) {
 	if first.State != routing.StorageJobRunning || second.State != routing.StorageJobQueued {
 		t.Fatalf("states = %s, %s; want running, queued", first.State, second.State)
 	}
-	// A queued report of the target never changes a state (R35).
+	// A queued report of the target never changes a state.
 	if accepted, err := svc.RecordTransferReport(ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: first.ID, Phase: "queued"}}}); err != nil || len(accepted) != 1 {
 		t.Fatalf("a queued report must be accepted (progress, sign of life): %+v, %v", accepted, err)
 	}
@@ -867,7 +867,7 @@ func TestDeletePackageCancelsCopies(t *testing.T) {
 	}
 }
 
-// A held document (R41) becomes servable when the address heals, with no
+// A held document (no last good derivation) becomes servable when the address heals, with no
 // capability report to say so: the derivation that observes the recovery
 // pushes both documents of the copy, once.
 func TestHealedCopyDerivationPushesBothDocuments(t *testing.T) {
@@ -923,7 +923,7 @@ func TestSweepExpiresGrantAndFailsOrphans(t *testing.T) {
 	})
 	// A path or secret that cannot be derived is a transient condition: the
 	// documents are held (no earlier derivation, a restart) and the sweeper
-	// fails the job only after CopyDerivationGrace (R41).
+	// fails the job only after CopyDerivationGrace.
 	t.Run("no network path", func(t *testing.T) {
 		f := newCopyFixture(t)
 		job := copyJobOf(t, f, "spk_c", f.ai.ID)

@@ -663,23 +663,30 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
 
   // Absolute directory for storage-server binaries. File or environment only
   // (OP_AGENT_STORAGE_BINARIES_DIR), no flag. Empty (the default) means not
-  // configured. For now it only drives the disk telemetry the agent reports
-  // (volume capacity and free space); nothing is read from or written to it.
+  // configured. When set, this server keeps its catalog of binary packages
+  // here (uploads and Hugging Face imports, plus their staging), serves them
+  // to copy targets through the storage listener and deletes them on request;
+  // its volume is also reported in the disk telemetry.
   "storage_binaries_dir": "",
 
   // Absolute directory for storage-server models. File or environment only
   // (OP_AGENT_STORAGE_MODELS_DIR), no flag. Empty (the default) means not
-  // configured. For now it only drives disk telemetry.
+  // configured. Like storage_binaries_dir, for model packages.
   "storage_models_dir": "",
 
   // Absolute directory for installed binaries on this server. File or
   // environment only (OP_AGENT_INSTALL_BINARIES_DIR), no flag. Empty (the
-  // default) means not configured. For now it only drives disk telemetry.
+  // default) means not configured. When set, binary packages copied from a
+  // storage server are installed here (recorded in the install ledger next to
+  // the runtime cache) and can be deleted through the portal; they run only
+  // with runtime_allow_installed_binaries. Keep it writable by the agent's
+  // account only. Its volume is also reported in the disk telemetry.
   "install_binaries_dir": "",
 
   // Absolute directory for installed models on this server. File or
   // environment only (OP_AGENT_INSTALL_MODELS_DIR), no flag. Empty (the
-  // default) means not configured. For now it only drives disk telemetry.
+  // default) means not configured. Like install_binaries_dir, for model
+  // packages copied from a storage server.
   "install_models_dir": "",
 
   // Bind host of the storage-server listener. File or environment only

@@ -19,7 +19,7 @@ import (
 
 // StorageErrJobCancelledInstalled marks the package of an upload or import
 // the agent finished after the gateway had cancelled it or the sweeper had
-// failed it (R31): its files are
+// failed it (a late done): its files are
 // on disk but were never verified or catalogued, so it is removed through the
 // agent; a failed removal restores failed with this code.
 const StorageErrJobCancelledInstalled = "job.cancelled_installed"
@@ -203,7 +203,7 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 	case routing.StorageJobCopy:
 		err = s.authorizeCopyCancel(ctx, principal, job)
 	case routing.StorageJobInstalledDelete:
-		// No source (R46): whoever manages the target may cancel.
+		// No source: whoever manages the target may cancel.
 		_, err = s.authorizeServer(ctx, principal, job.TargetServerID)
 	default:
 		_, err = s.authorizeStorageManage(ctx, principal, job.SourceServerID)
@@ -257,7 +257,7 @@ func (s *Service) settleCancelledPackage(ctx context.Context, job routing.Storag
 
 // lateIngestDone reports whether jr is a done report for an upload or import
 // of serverID that the gateway already finished itself while the agent may
-// still have been working (R31): cancelled, or failed by the sweeper
+// still have been working (a late done): cancelled, or failed by the sweeper
 // (job.agent_silent, upload.expired).
 func lateIngestDone(job routing.StorageJob, serverID string, jr AgentTransferJobReport) bool {
 	return jr.Phase == transferPhaseDone && StorageJobReportedBy(job, serverID) && lateIngestState(job)
@@ -279,7 +279,7 @@ func lateIngestState(job routing.StorageJob) bool {
 	return false
 }
 
-// lateIngestDeleteJobID is the id of the storage_delete job R31 creates for a
+// lateIngestDeleteJobID is the id of the storage_delete job removeLateIngest creates for a
 // cancelled or sweeper-failed ingest job: derived from the ingest job's id,
 // so the store's primary key makes the delete happen once per job however
 // often the agent repeats its done report, also across gateway restarts. (It
@@ -291,9 +291,9 @@ func lateIngestDeleteJobID(ingestJobID string) string {
 }
 
 // removeLateIngest handles a done report for an upload or import the gateway
-// already cancelled or the sweeper already failed (R31): the agent installed the files and wrote its
+// already cancelled or the sweeper already failed (a late done): the agent installed the files and wrote its
 // manifest anyway, so they must not stay on disk without a catalog entry. A
-// storage_delete job for the package id is created first (R28), once per
+// storage_delete job for the package id is created first (job first), once per
 // ingest job (lateIngestDeleteJobID); then a package that is still failed or
 // ingesting becomes deleting with job.cancelled_installed, so it cannot be
 // removed or replaced behind the agent's back. A package already gone gets
@@ -361,7 +361,7 @@ func (s *Service) removeLateIngestLocked(ctx context.Context, job routing.Storag
 	return true, nil
 }
 
-// retryLateIngestMarkLocked marks the package of an R31 delete deleting when
+// retryLateIngestMarkLocked marks the package of a late-done delete deleting when
 // an earlier mark failed: the delete still runs and the package is still
 // failed or ingesting with a code that allows removing it without the agent.
 // Without the mark, a failed delete would leave it so (settleDeletePackage
@@ -419,7 +419,7 @@ func (s *Service) storageInstallCap(ctx context.Context, serverID string) (int, 
 }
 
 // jobServerIDs lists the distinct servers a job involves: its source and, for
-// a copy, its target. A delete_installed job has no source (R46), so only its
+// a copy, its target. A delete_installed job has no source, so only its
 // target is listed -- which also keeps the sweeper's job.server_deleted rule
 // from looking up an empty server id.
 func jobServerIDs(job routing.StorageJob) []string {
