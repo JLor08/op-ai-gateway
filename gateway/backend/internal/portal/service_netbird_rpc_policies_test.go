@@ -53,6 +53,13 @@ func newRPCPolicyEnv(t *testing.T, managePolicies bool) *rpcPolicyEnv {
 	return e
 }
 
+// settle waits for the policy side effects a pass started on their own
+// goroutine (storeDefaultPolicyState notifies the clusters asynchronously when
+// Default turns enabled), so a count read afterwards sees them.
+func (e *rpcPolicyEnv) settle() {
+	e.svc.netbird.policySideEffectWG.Wait()
+}
+
 func (e *rpcPolicyEnv) notifications() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -584,6 +591,7 @@ func TestDefaultPolicyStateRecordedAndClustersNotifiedOnChange(t *testing.T) {
 	e.fake.mu.Unlock()
 	before = e.notifications()
 	e.svc.reconcileAllServerPolicies(e.ctx)
+	e.settle()
 	if got, _ := state(); got != NetbirdDefaultPolicyEnabled {
 		t.Fatalf("state = %q, want enabled", got)
 	}
@@ -667,6 +675,7 @@ func TestDenyByDefaultFlipRecordsOnlyFinalState(t *testing.T) {
 
 	n0 := e.notifications()
 	e.svc.reconcileAllServerPolicies(e.ctx) // records enabled: one burst
+	e.settle()
 	burst := e.notifications() - n0
 	if got, _ := e.svc.NetbirdDefaultPolicyStateView(e.ctx); got != NetbirdDefaultPolicyEnabled || burst == 0 {
 		t.Fatalf("setup: state %q burst %d", got, burst)
