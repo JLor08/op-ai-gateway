@@ -61,6 +61,9 @@ const (
 	CodeDuplicate      = "archive.duplicate"
 	CodeTooManyEntries = "archive.too_many_entries"
 	CodeTooLarge       = "archive.too_large"
+	// CodeListingMismatch: Extract found a path, kind, mode or content that the
+	// expected listing does not name, or an expected entry that is missing.
+	CodeListingMismatch = "archive.listing_mismatch"
 )
 
 const (
@@ -149,6 +152,7 @@ type inspector struct {
 	files   map[string]struct{} // lower-cased cleaned paths of files
 	dirs    map[string]string   // lower-cased -> exact cleaned path of directories
 	listed  map[string]struct{} // exact paths of directories already in the listing
+	ex      *extractor          // non-nil: write accepted entries (see Extract)
 }
 
 func newInspector(format string, lim Limits) *inspector {
@@ -264,6 +268,9 @@ func (in *inspector) addDirEntry(p string) error {
 	}
 	in.listed[p] = struct{}{}
 	in.listing.Entries = append(in.listing.Entries, Entry{Path: p, Dir: true})
+	if in.ex != nil {
+		return in.ex.dir(p)
+	}
 	return nil
 }
 
@@ -283,11 +290,30 @@ func (in *inspector) addFileEntry(p string, exec, scanDescriptorSig bool, r io.R
 	remaining := in.lim.MaxUnpackedBytes - in.listing.UnpackedBytes
 	sha, crc := sha256.New(), crc32.NewIEEE()
 	sigScan := &sigScanner{}
-	w := io.MultiWriter(sha, crc)
+	writers := []io.Writer{sha, crc}
 	if scanDescriptorSig {
-		w = io.MultiWriter(sha, crc, sigScan)
+		writers = append(writers, sigScan)
 	}
-	n, err := copyCapped(w, r, remaining)
+	var out *os.File
+	var sink *sinkWriter
+	if in.ex != nil {
+		var err error
+		if out, err = in.ex.create(p, exec); err != nil {
+			return err
+		}
+		sink = &sinkWriter{w: out}
+		writers = append(writers, sink)
+	}
+	n, err := copyCapped(io.MultiWriter(writers...), r, remaining)
+	if out != nil {
+		cerr := out.Close()
+		switch {
+		case sink.err != nil:
+			return fmt.Errorf("pkgfmt: write extracted file: %w", stripPath(sink.err))
+		case err == nil && cerr != nil:
+			return fmt.Errorf("pkgfmt: close extracted file: %w", stripPath(cerr))
+		}
+	}
 	if err != nil {
 		var ae *ArchiveError
 		if errors.As(err, &ae) {
@@ -300,9 +326,11 @@ func (in *inspector) addFileEntry(p string, exec, scanDescriptorSig bool, r io.R
 		return archiveErr(CodeCorrupt, p, "stored entry with a data descriptor contains a descriptor signature")
 	}
 	in.listing.UnpackedBytes += n
-	in.listing.Entries = append(in.listing.Entries, Entry{
-		Path: p, Size: n, CRC32: crc.Sum32(), SHA256: hex.EncodeToString(sha.Sum(nil)), Executable: exec,
-	})
+	e := Entry{Path: p, Size: n, CRC32: crc.Sum32(), SHA256: hex.EncodeToString(sha.Sum(nil)), Executable: exec}
+	in.listing.Entries = append(in.listing.Entries, e)
+	if in.ex != nil {
+		return in.ex.verify(e)
+	}
 	return nil
 }
 

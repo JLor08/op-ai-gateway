@@ -186,20 +186,24 @@ func wantCode(t *testing.T, err error, code string) {
 	}
 }
 
-func TestInspectRefusesHostileArchives(t *testing.T) {
-	big := func(n int) []fixtureEntry {
-		es := make([]fixtureEntry, n)
-		for i := range es {
-			es[i] = reg(fmt.Sprintf("f%d", i), "")
-		}
-		return es
+type hostileCase struct {
+	name    string
+	entries []fixtureEntry
+	code    string
+	zipToo  bool // the case is expressible in zip as well
+}
+
+func big(n int) []fixtureEntry {
+	es := make([]fixtureEntry, n)
+	for i := range es {
+		es[i] = reg(fmt.Sprintf("f%d", i), "")
 	}
-	cases := []struct {
-		name    string
-		entries []fixtureEntry
-		code    string
-		zipToo  bool // the case is expressible in zip as well
-	}{
+	return es
+}
+
+// hostileCases are the refusal fixtures shared by the Inspect and Extract tests.
+func hostileCases() []hostileCase {
+	return []hostileCase{
 		{"symlink", []fixtureEntry{{name: "l", typ: tar.TypeSymlink, linkname: "/etc/passwd", mode: 0o777}}, "archive.symlink", true},
 		{"hardlink", []fixtureEntry{reg("a", "x"), {name: "h", typ: tar.TypeLink, linkname: "a", mode: 0o644}}, "archive.special_file", false},
 		{"chardev", []fixtureEntry{{name: "c", typ: tar.TypeChar, mode: 0o644}}, "archive.special_file", true},
@@ -233,6 +237,10 @@ func TestInspectRefusesHostileArchives(t *testing.T) {
 		{"block device", []fixtureEntry{{name: "b", typ: tar.TypeBlock, mode: 0o644}}, "archive.special_file", false},
 		{"too many entries", big(DefaultLimits.MaxEntries + 1), "archive.too_many_entries", true},
 	}
+}
+
+func TestInspectRefusesHostileArchives(t *testing.T) {
+	cases := hostileCases()
 	for _, c := range cases {
 		if c.name != "nul byte" { // the tar writer refuses to encode a NUL
 			t.Run("tar.gz/"+c.name, func(t *testing.T) {
