@@ -17,7 +17,8 @@ import (
 )
 
 // StorageErrJobCancelledInstalled marks the package of an upload or import
-// the agent finished after the gateway had cancelled it (R31): its files are
+// the agent finished after the gateway had cancelled it or the sweeper had
+// failed it (R31): its files are
 // on disk but were never verified or catalogued, so it is removed through the
 // agent; a failed removal restores failed with this code.
 const StorageErrJobCancelledInstalled = "job.cancelled_installed"
@@ -151,12 +152,23 @@ func (s *Service) settleCancelledPackage(ctx context.Context, job routing.Storag
 }
 
 // lateIngestDone reports whether jr is a done report for an upload or import
-// of serverID that the gateway already finished as cancelled (R31).
+// of serverID that the gateway already finished itself while the agent may
+// still have been working (R31): cancelled, or failed by the sweeper
+// (job.agent_silent, upload.expired).
 func lateIngestDone(job routing.StorageJob, serverID string, jr AgentTransferJobReport) bool {
-	if jr.Phase != transferPhaseDone || job.State != routing.StorageJobCancelled || !StorageJobReportedBy(job, serverID) {
+	if jr.Phase != transferPhaseDone || !StorageJobReportedBy(job, serverID) {
 		return false
 	}
-	return job.Kind == routing.StorageJobUpload || job.Kind == routing.StorageJobHFImport
+	if job.Kind != routing.StorageJobUpload && job.Kind != routing.StorageJobHFImport {
+		return false
+	}
+	switch job.State {
+	case routing.StorageJobCancelled:
+		return true
+	case routing.StorageJobFailed:
+		return job.ErrorCode == StorageErrAgentSilent || job.ErrorCode == StorageErrUploadExpired
+	}
+	return false
 }
 
 // lateIngestDeleteJobID is the id of the storage_delete job R31 creates for a
@@ -169,7 +181,7 @@ func lateIngestDeleteJobID(ingestJobID string) string {
 }
 
 // removeLateIngest handles a done report for an upload or import the gateway
-// already cancelled (R31): the agent installed the files and wrote its
+// already cancelled or the sweeper already failed (R31): the agent installed the files and wrote its
 // manifest anyway, so they must not stay on disk without a catalog entry. A
 // storage_delete job for the package id is created first (R28), once per
 // ingest job (lateIngestDeleteJobID); then a package that is still failed or

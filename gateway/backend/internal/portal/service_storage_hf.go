@@ -144,11 +144,15 @@ type HFListingDTO struct {
 	Truncated bool        `json:"truncated"`
 }
 
-// HFFileDTO is one repository file of a listing.
+// HFFileDTO is one repository file of a listing. Importable is false for a
+// path CreateHFImport refuses as a rel_path (routing.ValidStorageRelPath,
+// e.g. ".gitattributes"); the clash rules between chosen paths are checked
+// on import.
 type HFFileDTO struct {
-	Path string `json:"path"`
-	Size int64  `json:"size"`
-	LFS  bool   `json:"lfs"`
+	Path       string `json:"path"`
+	Size       int64  `json:"size"`
+	LFS        bool   `json:"lfs"`
+	Importable bool   `json:"importable"`
 }
 
 // CreateHFImportRequest imports the chosen files of a ready listing as the
@@ -179,7 +183,7 @@ func (l hfListing) dto() HFListingDTO {
 		Commit: l.commit, ErrorCode: l.errorCode, Files: make([]HFFileDTO, 0, len(l.files)), Truncated: l.truncated,
 	}
 	for _, f := range l.files {
-		dto.Files = append(dto.Files, HFFileDTO{Path: f.Path, Size: f.Size, LFS: f.LFSSHA256 != ""})
+		dto.Files = append(dto.Files, HFFileDTO{Path: f.Path, Size: f.Size, LFS: f.LFSSHA256 != "", Importable: routing.ValidStorageRelPath(f.Path)})
 	}
 	return dto
 }

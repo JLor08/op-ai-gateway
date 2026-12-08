@@ -132,7 +132,7 @@ func TestHFListingRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantFiles := []HFFileDTO{{"model.gguf", 100, true}, {"cfg/config.json", 20, false}, {"empty.txt", 0, false}, {".gitattributes", 5, false}}
+	wantFiles := []HFFileDTO{{"model.gguf", 100, true, true}, {"cfg/config.json", 20, false, true}, {"empty.txt", 0, false, true}, {".gitattributes", 5, false, false}}
 	if got.State != HFListingReady || got.Commit != hfCommit || !got.Truncated || !reflect.DeepEqual(got.Files, wantFiles) {
 		t.Fatalf("ready listing = %+v", got)
 	}
@@ -824,5 +824,127 @@ func TestOrphanedMismatchDeleteFailureRestoresFailed(t *testing.T) {
 	}
 	if got := f.state("spk_p"); got != routing.StoragePackageMissing {
 		t.Fatalf("plain orphan after a failed delete = %s", got)
+	}
+}
+
+// TestLateDoneAfterSweeperFailureRemovesFiles extends R31 to an ingest the
+// sweeper failed while the agent was still working: a later done report
+// sends the installed files to the agent for removal, once per job. A job
+// the agent itself failed is not affected.
+func TestLateDoneAfterSweeperFailureRemovesFiles(t *testing.T) {
+	cases := []struct {
+		kind, code string
+		after      time.Duration
+		create     func(f uploadFixture) (jobID, pkgID string, rep AgentTransferJobReport)
+	}{
+		{routing.StorageJobUpload, StorageErrUploadExpired, StorageUploadIdleTimeout, func(f uploadFixture) (string, string, AgentTransferJobReport) {
+			dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, modelUpload())
+			if err != nil {
+				f.e.t.Fatal(err)
+			}
+			return dto.JobID, dto.PackageID, AgentTransferJobReport{JobID: dto.JobID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
+				Files: []AgentFileSpecDTO{{RelPath: "a.gguf", Size: 10, SHA256: hexOf("a")}},
+			}}
+		}},
+		{routing.StorageJobHFImport, StorageErrAgentSilent, StorageJobSilentTimeout, func(f uploadFixture) (string, string, AgentTransferJobReport) {
+			job := f.importModel(f.e.t, f.readyListing(f.e.t), "qwen3")
+			return job.ID, job.PackageID, AgentTransferJobReport{JobID: job.ID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
+				Files: []AgentFileSpecDTO{{RelPath: "model.gguf", Size: 100, SHA256: hexOf("a")}},
+			}}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.kind, func(t *testing.T) {
+			f := newUploadFixture(t)
+			svc, ctx := f.e.svc, f.e.ctx
+			svc.storage.processStart = f.e.now
+			jobID, pkgID, rep := c.create(f)
+			svc.SweepStorageJobs(ctx, f.e.now.Add(c.after+time.Second), nil)
+			if j := f.jobState(t, jobID); j.State != routing.StorageJobFailed || j.ErrorCode != c.code {
+				t.Fatalf("swept job = %+v", j)
+			}
+			if pkg, _ := f.e.routes.StoragePackage(ctx, pkgID); pkg.State != routing.StoragePackageFailed || pkg.Error != c.code {
+				t.Fatalf("package of the swept job = %+v", pkg)
+			}
+			report := func() {
+				t.Helper()
+				if _, err := svc.RecordTransferReport(ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{rep}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			report()
+			del := activeDeleteJob(t, f.e, pkgID)
+			if del.ID != lateIngestDeleteJobID(jobID) {
+				t.Fatalf("delete job id = %s, want %s", del.ID, lateIngestDeleteJobID(jobID))
+			}
+			if pkg, _ := f.e.routes.StoragePackage(ctx, pkgID); pkg.State != routing.StoragePackageDeleting || pkg.Error != StorageErrJobCancelledInstalled {
+				t.Fatalf("package = %+v", pkg)
+			}
+			if j := f.jobState(t, jobID); j.State != routing.StorageJobFailed || j.ErrorCode != c.code {
+				t.Fatalf("the swept job changed: %+v", j)
+			}
+			report()
+			if got := activeDeleteJob(t, f.e, pkgID); got.ID != del.ID {
+				t.Fatalf("a repeat created delete %s", got.ID)
+			}
+		})
+	}
+
+	t.Run("a job the agent failed", func(t *testing.T) {
+		f := newUploadFixture(t)
+		svc, ctx := f.e.svc, f.e.ctx
+		job := f.importModel(t, f.readyListing(t), "qwen3")
+		if _, err := svc.RecordTransferReport(ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: job.ID, Phase: transferPhaseFailed, ErrorCode: "hf.unavailable"}}}); err != nil {
+			t.Fatal(err)
+		}
+		done := AgentTransferJobReport{JobID: job.ID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
+			Files: []AgentFileSpecDTO{{RelPath: "model.gguf", Size: 100, SHA256: hexOf("a")}},
+		}}
+		if _, err := svc.RecordTransferReport(ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{done}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.e.routes.StorageJob(ctx, lateIngestDeleteJobID(job.ID)); !errors.Is(err, routing.ErrStorageJobNotFound) {
+			t.Fatalf("a done after the agent's own failure created a delete: %v", err)
+		}
+	})
+}
+
+// TestHFFileImportable: a listing marks each file with whether
+// CreateHFImport accepts its path as a rel_path, and the import agrees.
+func TestHFFileImportable(t *testing.T) {
+	f := newUploadFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	paths := map[string]bool{
+		"model.gguf":             true,
+		"sub/dir/weights.bin":    true,
+		".gitattributes":         false,
+		"docs/.hidden":           false,
+		"CON.txt":                false,
+		"has space.txt":          false,
+		"trailing.":              false,
+		"a/b/c/d/e/f/g/h/i.bin":  false,
+		strings.Repeat("x", 129): false,
+	}
+	var files []AgentHFFileSpecDTO
+	for p := range paths {
+		files = append(files, AgentHFFileSpecDTO{Path: p, Size: 1, BlobID: hfBlob})
+	}
+	rid := f.listing(t)
+	f.reportListing(t, AgentHFListResult{RequestID: rid, Commit: hfCommit, Files: files})
+	got, err := svc.HFListing(ctx, f.owner, f.st.ID, rid)
+	if err != nil || len(got.Files) != len(paths) {
+		t.Fatalf("listing = %+v, %v", got, err)
+	}
+	for i, file := range got.Files {
+		if file.Importable != paths[file.Path] {
+			t.Fatalf("%q importable = %v, want %v", file.Path, file.Importable, paths[file.Path])
+		}
+		_, err := svc.CreateHFImport(ctx, f.owner, f.st.ID, CreateHFImportRequest{RequestID: rid, Category: "chat", Name: fmt.Sprintf("m%d", i), Paths: []string{file.Path}})
+		if file.Importable && err != nil {
+			t.Fatalf("import of importable %q = %v", file.Path, err)
+		}
+		if !file.Importable && !errors.Is(err, ErrStorageHFImportInvalid) {
+			t.Fatalf("import of unimportable %q = %v", file.Path, err)
+		}
 	}
 }

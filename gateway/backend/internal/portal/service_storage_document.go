@@ -476,7 +476,7 @@ func clampText(s string, n int) string {
 // RecordTransferReport ingests an agent's report. An entry is dropped when its
 // job is unknown, not running, or does not name serverID as the reporting
 // server -- except a done report for an upload or import the gateway already
-// cancelled (R31): the agent installed the files anyway, so removeLateIngest
+// cancelled or the sweeper failed (R31, lateIngestDone): the agent installed the files anyway, so removeLateIngest
 // sends them to the agent for removal. It returns the entries it accepted (one
 // store read each); a terminal phase finishes the job through the per-kind
 // handler. The Hugging Face list results are recorded last. A store error
