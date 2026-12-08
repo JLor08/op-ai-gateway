@@ -136,12 +136,13 @@ func (s *Server) PushTransferDocument(serverID string) {
 
 // pushTransferDocumentPass derives serverID's document and enqueues it as a
 // transfer_config frame on every open connection of the server. It is gated on
-// the agent having declared storage_role (a binary that never declared it would
+// the agent having declared storage_role or storage_target (a binary that never declared it would
 // not understand the frame); a failed or timed-out derivation pushes nothing --
 // the agent's poll is the backstop and the gateway never pushes a document it
 // did not derive.
 func (s *Server) pushTransferDocumentPass(serverID string) (sent bool) {
-	if !s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageRole) || s.Portal == nil {
+	declared := s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageRole) || s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageTarget)
+	if !declared || s.Portal == nil {
 		return false
 	}
 	timeout := s.pushRuntimeConfigTimeout
@@ -235,6 +236,23 @@ func validStorageCaps(raw json.RawMessage) (agentStorageCaps, bool) {
 	return c, true
 }
 
+// agentInstallCaps is the wire shape of the telemetry "install" block.
+type agentInstallCaps = portal.InstallCaps
+
+// validInstallCaps parses the block and reports whether it is plausible: a
+// transfer concurrency in 1..16. An invalid block is ignored, never rejects
+// the sample.
+func validInstallCaps(raw json.RawMessage) (agentInstallCaps, bool) {
+	var c agentInstallCaps
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return agentInstallCaps{}, false
+	}
+	if c.MaxConcurrentTransfers < 1 || c.MaxConcurrentTransfers > 16 {
+		return agentInstallCaps{}, false
+	}
+	return c, true
+}
+
 // sanitizeStorageInventory bounds and cleans a reported inventory: more than
 // maxStoragePackagesPerInventory packages or maxStorageFilesPerPackage files in
 // one package makes it invalid (nil, false); a package without an id, a
@@ -285,6 +303,17 @@ func (s *Server) ingestStorageTelemetry(ctx context.Context, serverID string, re
 			}
 		} else {
 			slog.Debug("agent telemetry: invalid storage block ignored", "server_id", serverID)
+		}
+	}
+	if req.Install != nil && len(*req.Install) > 0 && string(*req.Install) != "null" {
+		if caps, ok := validInstallCaps(*req.Install); ok {
+			canonical, _ := json.Marshal(caps)
+			doc := string(canonical)
+			if err := s.Portal.RecordTransferCapabilities(ctx, serverID, nil, &doc); err != nil {
+				slog.Warn("agent telemetry: install capabilities write failed", "server_id", serverID, "err", err)
+			}
+		} else {
+			slog.Debug("agent telemetry: invalid install block ignored", "server_id", serverID)
 		}
 	}
 	if req.StorageInventory != nil {

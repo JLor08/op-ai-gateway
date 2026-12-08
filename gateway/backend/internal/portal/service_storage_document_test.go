@@ -477,3 +477,42 @@ func TestSweepPrunesChunkTimesOfFinishedJobs(t *testing.T) {
 		t.Fatal("chunk time of a job that is not running was kept")
 	}
 }
+
+func TestStorageTargetStatus(t *testing.T) {
+	e := newStorageDocEnv(t)
+	ctx := context.Background()
+	srv, _ := e.routes.AIServerByID(ctx, "srv_t")
+	if st := e.svc.storageTargetStatus(ctx, srv); st != (StorageTargetStatusDTO{}) {
+		t.Fatalf("no report = %+v", st)
+	}
+	install := `{"binaries_dir":false,"models_dir":true,"max_concurrent_transfers":4}`
+	if err := e.svc.RecordTransferCapabilities(ctx, "srv_t", nil, &install); err != nil {
+		t.Fatal(err)
+	}
+	// Reported but not declared.
+	if st := e.svc.storageTargetStatus(ctx, srv); st.Declared || !st.ModelsDir || st.BinariesDir || st.MaxConcurrentTransfers != 4 {
+		t.Fatalf("undeclared = %+v", st)
+	}
+	e.svc.agentFeatures = fakeAgentFeatures{"srv_t": {AgentFeatureStorageTarget}}
+	if st := e.svc.storageTargetStatus(ctx, srv); !st.Declared || !st.ModelsDir || st.MaxConcurrentTransfers != 4 {
+		t.Fatalf("declared = %+v", st)
+	}
+	// A storage-only report leaves the install half alone.
+	storage := `{"binaries_dir":true,"models_dir":false,"listen_port":8443}`
+	if err := e.svc.RecordTransferCapabilities(ctx, "srv_t", &storage, nil); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.svc.storageTargetStatus(ctx, srv); st.MaxConcurrentTransfers != 4 {
+		t.Fatalf("storage report wiped install caps: %+v", st)
+	}
+	// An ai-only server (a target without the storage role) gets a document
+	// with an ETag but no storage section; the target section stays absent
+	// until copies are derived.
+	if err := e.routes.CreateAIServer(ctx, routing.AIServer{ID: "srv_a", Name: "a", Domain: "a.test", Roles: []string{routing.ServerRoleAI}, Status: routing.ServerStatusActive, CreatedAt: storageDocNow, UpdatedAt: storageDocNow}); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := e.svc.AgentTransferDocument(ctx, "srv_a")
+	if err != nil || doc.ETag == "" || doc.Storage != nil || doc.Target != nil {
+		t.Fatalf("doc = %+v, %v", doc, err)
+	}
+}

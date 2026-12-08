@@ -140,6 +140,10 @@ type agentTelemetryRequest struct {
 	// StorageInventory is a pointer: absent means "unchanged", [] means "none".
 	Storage          *json.RawMessage                `json:"storage"`
 	StorageInventory *[]agentStoragePackageInventory `json:"storage_inventory"`
+	// Install carries the copy-target role's capabilities (feature
+	// storage_target). Additive and optional; an absent block keeps the stored
+	// capabilities. See validInstallCaps.
+	Install *json.RawMessage `json:"install"`
 }
 
 // agentDiskReport is the wire shape of one reported volume (mirrors the agent's

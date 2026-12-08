@@ -23,6 +23,11 @@ import (
 // Nothing is delivered to or accepted from an agent without it.
 const AgentFeatureStorageRole = "storage_role"
 
+// AgentFeatureStorageTarget is the feature an agent declares when it can act
+// as a copy target (pull packages into its install directories). It unlocks
+// the transfer document push like AgentFeatureStorageRole does.
+const AgentFeatureStorageTarget = "storage_target"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent
@@ -51,13 +56,14 @@ const (
 
 // The DTOs below mirror server-agent/internal/transfer/document.go byte for
 // byte (the modules share no code): JSON names, omitempty and field order are
-// a contract. Phase 2 never emits "target".
+// a contract.
 
 // AgentTransferDocumentDTO is the whole desired state of one agent
 // (GET /api/agent/v1/transfers and the transfer_config frame).
 type AgentTransferDocumentDTO struct {
 	ETag    string                  `json:"etag"`
 	Storage *AgentStorageSectionDTO `json:"storage,omitempty"`
+	Target  *AgentTargetSectionDTO  `json:"target,omitempty"`
 }
 
 // AgentStorageSectionDTO is what a storage server has to serve or do.
@@ -66,6 +72,43 @@ type AgentStorageSectionDTO struct {
 	HFLists   []AgentHFListRequestDTO `json:"hf_lists"`
 	HFImports []AgentHFImportDTO      `json:"hf_imports"`
 	Deletes   []AgentPackageDeleteDTO `json:"deletes"`
+	Grants    []AgentCopyGrantDTO     `json:"grants"`
+}
+
+// AgentCopyGrantDTO lets one copy job read a package's files from a storage
+// server. Only the hash of the copy secret travels.
+type AgentCopyGrantDTO struct {
+	JobID          string             `json:"job_id"`
+	PackageID      string             `json:"package_id"`
+	Files          []AgentFileSpecDTO `json:"files"`
+	RequesterAddrs []string           `json:"requester_addrs"`
+	SecretSHA256   string             `json:"secret_sha256"`
+	ExpiresAt      time.Time          `json:"expires_at"`
+}
+
+// AgentTargetSectionDTO is what a copy target has to pull and install.
+type AgentTargetSectionDTO struct {
+	Copies []AgentCopyJobDTO `json:"copies"`
+}
+
+// AgentCopyJobDTO is one package copy a target agent performs. Package.Files
+// is the gateway manifest every file is verified against.
+type AgentCopyJobDTO struct {
+	JobID         string                 `json:"job_id"`
+	Package       AgentPackageSpecDTO    `json:"package"`
+	Entries       json.RawMessage        `json:"entries,omitempty"`
+	UnpackedBytes int64                  `json:"unpacked_bytes,omitempty"`
+	Source        AgentSourceEndpointDTO `json:"source"`
+	Secret        string                 `json:"secret"`
+	ExpiresAt     time.Time              `json:"expires_at"`
+}
+
+// AgentSourceEndpointDTO is where the storage server's listener is reached.
+type AgentSourceEndpointDTO struct {
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	TLS        bool   `json:"tls"`
+	ServerName string `json:"server_name,omitempty"`
 }
 
 // AgentPackageSpecDTO describes one package.
@@ -247,6 +290,47 @@ type StorageCaps struct {
 	MaxTransferMbps        int  `json:"max_transfer_mbps"`
 }
 
+// InstallCaps is the copy-target capability document an agent reports in its
+// telemetry (mirrors the agent's sample.InstallCaps). The gateway stores the
+// validated, re-marshalled value and storageTargetStatus reads it back.
+type InstallCaps struct {
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+}
+
+// StorageTargetStatusDTO is the live state of a server's copy-target role.
+// Declared means the agent declared storage_target; the rest comes from its
+// reported install capabilities (zero until it reported any).
+type StorageTargetStatusDTO struct {
+	Declared               bool `json:"declared"`
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+}
+
+// storageTargetStatus derives srv's copy-target status from the declared
+// features and the stored install capabilities. A read error or an unreadable
+// document counts as "no capabilities".
+func (s *Service) storageTargetStatus(ctx context.Context, srv routing.AIServer) StorageTargetStatusDTO {
+	var st StorageTargetStatusDTO
+	st.Declared = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureStorageTarget)
+	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
+	if err != nil {
+		slog.Warn("storage target status: capabilities read failed", "server_id", srv.ID, "err", err)
+		return st
+	}
+	if !ok || caps.InstallJSON == "" {
+		return st
+	}
+	var raw InstallCaps
+	if err := json.Unmarshal([]byte(caps.InstallJSON), &raw); err != nil {
+		return st
+	}
+	st.BinariesDir, st.ModelsDir, st.MaxConcurrentTransfers = raw.BinariesDir, raw.ModelsDir, raw.MaxConcurrentTransfers
+	return st
+}
+
 // ValidTransferPhase reports whether p is a job phase an agent may report.
 func ValidTransferPhase(p string) bool {
 	switch p {
@@ -337,6 +421,7 @@ func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentSt
 		HFLists:   []AgentHFListRequestDTO{},
 		HFImports: []AgentHFImportDTO{},
 		Deletes:   []AgentPackageDeleteDTO{},
+		Grants:    []AgentCopyGrantDTO{},
 	}
 	for _, job := range jobs {
 		if job.State != routing.StorageJobRunning || job.SourceServerID != serverID {

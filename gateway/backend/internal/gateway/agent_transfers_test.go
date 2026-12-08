@@ -349,3 +349,91 @@ func TestStorageSweeperFailsSilentJob(t *testing.T) {
 		t.Fatalf("job = %+v", j)
 	}
 }
+
+func TestIngestInstallCapsValidated(t *testing.T) {
+	ctx := context.Background()
+	ingest := func(srv *Server, storage, install string) {
+		t.Helper()
+		raw := `{"host":{"cpu_util_pct":1}`
+		if storage != "" {
+			raw += `,"storage":` + storage
+		}
+		if install != "" {
+			raw += `,"install":` + install
+		}
+		raw += `}`
+		var req agentTelemetryRequest
+		if err := json.Unmarshal([]byte(raw), &req); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.ingestTelemetrySample(ctx, transfersServerID, req, json.RawMessage(raw)); err != nil {
+			t.Fatalf("ingest: %v", err)
+		}
+	}
+	caps := func(srv *Server) (routing.TransferCapabilities, bool) {
+		c, ok, err := srv.Routes.TransferCapabilities(ctx, transfersServerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c, ok
+	}
+
+	srv := NewTestServer()
+	valid := `{"binaries_dir":true,"models_dir":false,"max_concurrent_transfers":3}`
+	ingest(srv, "", `{"models_dir":false,"binaries_dir":true,"max_concurrent_transfers":3,"extra":1}`)
+	if c, ok := caps(srv); !ok || c.InstallJSON != valid || c.StorageJSON != "" {
+		t.Fatalf("stored = %+v ok=%v, want canonical install only", c, ok)
+	}
+
+	// An absent block keeps the caps, and a storage-only report does not wipe
+	// the install half (nor the other way round).
+	storage := `{"binaries_dir":true,"models_dir":false,"listen_port":8443,"listening":true,"tls":true,"hf_token_configured":false,"max_concurrent_transfers":2,"max_transfer_mbps":0}`
+	ingest(srv, storage, "")
+	if c, _ := caps(srv); c.InstallJSON != valid || c.StorageJSON != storage {
+		t.Fatalf("after a storage-only report = %+v", c)
+	}
+	ingest(srv, "", "")
+	if c, _ := caps(srv); c.InstallJSON != valid || c.StorageJSON != storage {
+		t.Fatalf("an absent block must keep the caps: %+v", c)
+	}
+
+	for name, bad := range map[string]string{
+		"concurrency 0":    `{"binaries_dir":true,"max_concurrent_transfers":0}`,
+		"concurrency 17":   `{"binaries_dir":true,"max_concurrent_transfers":17}`,
+		"not an object":    `"x"`,
+		"wrong field type": `{"binaries_dir":"yes","max_concurrent_transfers":2}`,
+	} {
+		fresh := NewTestServer()
+		ingest(fresh, "", bad)
+		if c, ok := caps(fresh); ok && c.InstallJSON != "" {
+			t.Fatalf("%s: invalid block stored as %q", name, c.InstallJSON)
+		}
+	}
+}
+
+func TestPushTransferDocumentToTargetAgent(t *testing.T) {
+	doc := portal.AgentTransferDocumentDTO{ETag: "etag-t", Target: &portal.AgentTargetSectionDTO{Copies: []portal.AgentCopyJobDTO{}}}
+	srv := NewTestServer()
+	srv.Portal = &fakePortalTransfers{doc: doc}
+	conn := &agentStreamConn{out: make(chan []byte, agentStreamQueueCapacity)}
+	srv.AgentStreams.add(transfersServerID, conn)
+
+	srv.PushTransferDocument(transfersServerID)
+	if raw, ok := confirmNoFrameArrives(conn); ok {
+		t.Fatalf("an agent without either feature got a push: %s", raw)
+	}
+	srv.AgentFeatures.Set(transfersServerID, []string{portal.AgentFeatureStorageTarget})
+	srv.PushTransferDocument(transfersServerID)
+	raw, ok := waitForFrame(conn)
+	if !ok {
+		t.Fatal("a storage_target agent never received the push")
+	}
+	var f streamFrame
+	if err := json.Unmarshal(raw, &f); err != nil || f.Type != "transfer_config" {
+		t.Fatalf("frame = %s (%v)", raw, err)
+	}
+	var got portal.AgentTransferDocumentDTO
+	if err := json.Unmarshal(f.Data, &got); err != nil || got.ETag != "etag-t" || got.Storage != nil || got.Target == nil {
+		t.Fatalf("pushed doc = %s (%v)", f.Data, err)
+	}
+}
