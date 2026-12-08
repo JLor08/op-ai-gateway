@@ -154,6 +154,27 @@ describe('vendor access draft helpers', () => {
     });
   });
 
+  it.each([false, true])(
+    'retains only stored temporarily unavailable entries while all=%s',
+    (all) => {
+      const draft = vendorAccessDraftFromDTO({
+        all,
+        accounts: [
+          { account_id: 'va_own' },
+          { account_id: 'hidden', prefix_override: { enabled: true, value: 'hidden/' } },
+          { account_id: 'revoked' },
+        ],
+      });
+      expect(buildVendorAccessDTO(draft, accounts, [], ['hidden', 'unselected'])).toEqual({
+        all,
+        accounts: [
+          ...(!all ? [{ account_id: 'va_own' }] : []),
+          { account_id: 'hidden', prefix_override: { enabled: true, value: 'hidden/' } },
+        ],
+      });
+    },
+  );
+
   it('builds the zero policy as an explicit object, never null', () => {
     expect(buildVendorAccessDTO(emptyVendorAccessDraft(), accounts, [])).toEqual({
       all: false,

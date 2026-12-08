@@ -163,6 +163,14 @@ export type VendorAccount = {
   decision_emulation: boolean;
 };
 
+// The usable-account picker response. Unavailable IDs are still reachable but
+// temporarily filtered (status or subscriptions switch); they preserve saved
+// policy entries and never become new checkbox options.
+export type UsableVendorAccountList = {
+  data: VendorAccount[];
+  unavailable_account_ids?: string[];
+};
+
 // One resource group the OWNER of a shared account may enter it into (spec
 // 2026-10-15 section 9): id + name + whether the account is currently in it.
 // Mirrors portal.VendorAccountResourceGroupDTO. Drives the owner's "Resource
@@ -486,7 +494,7 @@ export function vendorAccountsApi(fetcher: Fetcher) {
     // Active accounts the selected identity may use, in a minimal DTO view.
     // Without serviceId this is the caller; a service selection requires token-management rights.
     usableVendorAccounts: (serviceId?: string) =>
-      request<{ data: VendorAccount[] }>(
+      request<UsableVendorAccountList>(
         fetcher,
         `/api/portal/vendor-accounts/usable${serviceId !== undefined ? `?service_id=${encodeURIComponent(serviceId)}` : ''}`,
       ),

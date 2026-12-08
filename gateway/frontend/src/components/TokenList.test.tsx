@@ -155,6 +155,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     // usable account list api.usableVendorAccounts() resolves with.
     vendorAccountsEnabled?: boolean;
     vendorAccounts?: VendorAccount[];
+    unavailableAccountIds?: string[];
     createdSecret?: string;
   }) {
     const created = opts.created ?? [];
@@ -206,6 +207,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // Only fetched while vendorAccountsEnabled is on.
       usableVendorAccounts: vi.fn(async () => ({
         data: opts.vendorAccounts ?? defaultVendorAccounts,
+        unavailable_account_ids: opts.unavailableAccountIds ?? [],
       })),
       vendorAccounts: vi.fn(async () => ({
         data: [
@@ -692,6 +694,87 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         chat.getByLabelText(`${t.tokenLogCommunicationLabel} ${t.chatSessionName}`),
       ).toBeChecked();
       expect(chat.getByLabelText(`${t.tokenSecretLabel} ${t.chatSessionName}`)).not.toBeChecked();
+    });
+  });
+
+  describe(`TokenList temporarily unavailable provider rights [${locale}]`, () => {
+    it.each(['disabled', 'needs_reconnect', 'subscriptions_disabled'])(
+      'omits unchanged provider rights when renaming a token with a %s account',
+      async (reason) => {
+        const hiddenId = `hidden_${reason}`;
+        const { fakeApi } = renderTokenList({
+          vendorAccountsEnabled: true,
+          unavailableAccountIds: [hiddenId],
+          tokens: [
+            makeToken({ vendor_access: { all: false, accounts: [{ account_id: hiddenId }] } }),
+          ],
+        });
+        fireEvent.click(screen.getByRole('button', { name: t.tokenActionEdit }));
+        await screen.findByRole('checkbox', { name: 'Work OpenAI' });
+        fireEvent.change(screen.getByLabelText(t.tokenNameLabel), { target: { value: 'Renamed' } });
+        fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
+        await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
+        expect(fakeApi.updateToken.mock.calls[0][1]).not.toHaveProperty('vendor_access');
+      },
+    );
+
+    it.each([
+      ['personal', false],
+      ['personal', true],
+      ['chat', false],
+      ['chat', true],
+    ] as const)(
+      'preserves temporarily unavailable stored rights but prunes revoked IDs on a deliberate %s edit with all=%s',
+      async (surface, all) => {
+        const retained = ['disabled', 'needs_reconnect', 'subscriptions_disabled'].map(
+          (reason) => ({
+            account_id: `hidden_${reason}`,
+            prefix_override: { enabled: true, value: `${reason}/` },
+          }),
+        );
+        const policy = { all, accounts: [...retained, { account_id: 'revoked' }] };
+        const { fakeApi } = renderTokenList({
+          vendorAccountsEnabled: true,
+          vendorAccounts: [makeVendorAccount({ is_owner: false, share_level: '', shared_by: '' })],
+          unavailableAccountIds: retained.map((entry) => entry.account_id),
+          tokens: [
+            surface === 'chat'
+              ? makeChatSessionRow({ vendor_access: policy })
+              : makeToken({ vendor_access: policy }),
+          ],
+        });
+        if (surface === 'personal')
+          fireEvent.click(screen.getByRole('button', { name: t.tokenActionEdit }));
+        fireEvent.click(await screen.findByRole('checkbox', { name: 'Work OpenAI' }));
+        expect(screen.queryByRole('checkbox', { name: /hidden_|revoked/ })).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
+        const save = surface === 'chat' ? fakeApi.updateChatSettings : fakeApi.updateToken;
+        await waitFor(() => expect(save).toHaveBeenCalled());
+        const body =
+          surface === 'chat'
+            ? (fakeApi.updateChatSettings.mock.calls as unknown[][])[0][0]
+            : fakeApi.updateToken.mock.calls[0][1];
+        expect(body).toHaveProperty('vendor_access', {
+          all,
+          accounts: [...retained, { account_id: 'acc_a' }],
+        });
+        expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
+      },
+    );
+
+    it('does not turn unavailable account IDs into choices or grants on create', async () => {
+      const { fakeApi, created } = renderTokenList({
+        vendorAccountsEnabled: true,
+        vendorAccounts: [],
+        unavailableAccountIds: ['hidden_disabled'],
+      });
+      fireEvent.click(screen.getByRole('button', { name: t.tokenCreate }));
+      await screen.findByText(t.tokenVendorAccessNone);
+      expect(screen.queryByRole('checkbox', { name: 'hidden_disabled' })).not.toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText(t.tokenNameLabel), { target: { value: 'Empty' } });
+      fireEvent.click(screen.getByRole('button', { name: t.tokenCreate }));
+      await waitFor(() => expect(fakeApi.createToken).toHaveBeenCalled());
+      expect(created[0].vendor_access).toEqual({ all: false, accounts: [] });
     });
   });
 
@@ -1862,7 +1945,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(screen.getByRole('button', { name: t.tokenCreate })).toBeEnabled();
     });
 
-    it("hydrates the edit form from the token's vendor_access and round-trips it", async () => {
+    it('hydrates the edit form without rewriting an unchanged vendor_access', async () => {
       const { fakeApi } = renderTokenList({
         vendorAccountsEnabled: true,
         tokens: [
@@ -1894,16 +1977,10 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
-      expect(lastUpdateBody(fakeApi).vendor_access).toEqual({
-        all: false,
-        accounts: [
-          { account_id: 'acc_a', prefix_override: { enabled: true, value: 'p/' } },
-          { account_id: 'acc_b' },
-        ],
-      });
+      expect(lastUpdateBody(fakeApi)).not.toHaveProperty('vendor_access');
     });
 
-    it('hydrates an all=true token with the switch on and sends { all: true } back', async () => {
+    it('hydrates an all=true token and leaves its unchanged provider policy omitted', async () => {
       const { fakeApi } = renderTokenList({
         vendorAccountsEnabled: true,
         tokens: [makeToken({ vendor_access: { all: true, accounts: [] } })],
@@ -1915,7 +1992,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
-      expect(lastUpdateBody(fakeApi).vendor_access).toEqual({ all: true });
+      expect(lastUpdateBody(fakeApi)).not.toHaveProperty('vendor_access');
     });
 
     it('lets an edit narrow all=true back down to an explicit account list', async () => {
@@ -1950,11 +2027,12 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       openEdit();
       expect(await screen.findByRole('checkbox', { name: 'Work OpenAI' })).toBeChecked();
 
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Team Claude' }));
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
       expect(lastUpdateBody(fakeApi).vendor_access).toEqual({
         all: false,
-        accounts: [{ account_id: 'acc_a' }],
+        accounts: [{ account_id: 'acc_a' }, { account_id: 'acc_b' }],
       });
     });
 
@@ -1971,10 +2049,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // Without a loaded list nothing can be judged stale: do not prune.
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
-      expect(lastUpdateBody(fakeApi).vendor_access).toEqual({
-        all: false,
-        accounts: [{ account_id: 'acc_a' }],
-      });
+      expect(lastUpdateBody(fakeApi)).not.toHaveProperty('vendor_access');
     });
 
     it.each([
@@ -2215,7 +2290,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(created[0].vendor_access).toEqual({ all: true });
     });
 
-    it('hydrates an all=true token that also names a shared account and round-trips both', async () => {
+    it('hydrates all=true and a shared account without rewriting unchanged rights', async () => {
       const { fakeApi } = renderTokenList({
         vendorAccountsEnabled: true,
         vendorAccounts: ownAndMember,
@@ -2240,10 +2315,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
-      expect(lastUpdateBody(fakeApi).vendor_access).toEqual({
-        all: true,
-        accounts: [{ account_id: 'acc_member', prefix_override: { enabled: true, value: 'b/' } }],
-      });
+      expect(lastUpdateBody(fakeApi)).not.toHaveProperty('vendor_access');
     });
 
     it('drops a stored own entry under all=true (the switch wins) but keeps the shared one', async () => {
@@ -2262,10 +2334,12 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       openEdit();
       expect(await screen.findByRole('checkbox', { name: memberLabel })).toBeChecked();
 
+      fireEvent.click(screen.getByRole('checkbox', { name: t.tokenVendorAccessIncludeGroups }));
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
       expect(lastUpdateBody(fakeApi).vendor_access).toEqual({
         all: true,
+        include_groups: true,
         accounts: [{ account_id: 'acc_member' }],
       });
     });
@@ -2286,11 +2360,12 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       openEdit();
       expect(await screen.findByRole('checkbox', { name: 'Work OpenAI' })).toBeChecked();
 
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Work OpenAI' }));
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
       expect(lastUpdateBody(fakeApi).vendor_access).toEqual({
         all: false,
-        accounts: [{ account_id: 'acc_own' }],
+        accounts: [],
       });
     });
 
@@ -2311,10 +2386,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // Nothing can be judged stale or own without a loaded list: do not prune.
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
-      expect(lastUpdateBody(fakeApi).vendor_access).toEqual({
-        all: true,
-        accounts: [{ account_id: 'acc_member' }],
-      });
+      expect(lastUpdateBody(fakeApi)).not.toHaveProperty('vendor_access');
     });
 
     it('blocks the save while a shared account override prefix is malformed, even under all=true', async () => {

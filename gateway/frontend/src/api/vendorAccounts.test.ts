@@ -39,13 +39,18 @@ describe('vendorAccountsApi', () => {
   });
 
   it('lists usable accounts for the current identity separately from management', async () => {
-    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ data: [{ id: 'va_usable' }] }));
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(
+        jsonResponse({ data: [{ id: 'va_usable' }], unavailable_account_ids: ['disabled'] }),
+      );
     const resp = await createPortalApi(fetcher).usableVendorAccounts();
     expect(fetcher).toHaveBeenCalledWith('/api/portal/vendor-accounts/usable', {
       headers: {},
       credentials: 'include',
     });
     expect(resp.data).toEqual([{ id: 'va_usable' }]);
+    expect(resp.unavailable_account_ids).toEqual(['disabled']);
   });
 
   it('URL-encodes the service identity when listing usable accounts', async () => {

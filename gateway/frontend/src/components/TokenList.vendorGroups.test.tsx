@@ -170,9 +170,10 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       const { fakeApi, updated } = renderTokenList({ tokens: [token] });
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionEdit }));
       await screen.findByRole('checkbox', { name: 'Claude pool' });
+      fireEvent.click(screen.getByRole('checkbox', { name: t.tokenVendorAccessAll }));
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
-      expect(updated[0].vendor_access).toEqual({ all: false, accounts: [] });
+      expect(updated[0].vendor_access).toEqual({ all: true });
     });
 
     it('does not fetch or show groups while the flag is off', () => {
