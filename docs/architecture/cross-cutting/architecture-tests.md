@@ -67,7 +67,7 @@ anyway: `internal/agent` declares the feature registry that `internal/runtime`
 intersects against, so `runtime → agent` would be an import cycle, which is why
 the intersection lives on the `runtime` side.
 
-The storage-server role added six packages to the server-agent allowlist:
+The storage-server role added five packages to the server-agent allowlist:
 `internal/storage` imports only `diskspace`, `pkgfmt`, `resumable`, `sample` and
 `transfer`; `internal/transfer` imports only `gwapi`; `pkgfmt`, `resumable` and
 `diskspace` are leaves with empty entries. The new edges toward them are

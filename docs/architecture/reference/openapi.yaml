@@ -5934,6 +5934,7 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '304': { description: Not modified (empty body) }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { description: 'Static error transfers.read_failed: the document could not be derived' }
   /api/agent/v1/transfer-report:
     post:
       tags: [agent]

@@ -311,7 +311,7 @@ carries the `storage` role and holds four arrays:
 
 | Array | Entry |
 |---|---|
-| `uploads` | `{job_id, secret_sha256, package, expected_sha256?}`: one browser upload the agent accepts. Only the SHA-256 of the session secret travels, never the secret. |
+| `uploads` | `{job_id, secret_sha256, package, expected_sha256?}`: one browser upload the agent accepts; `expected_sha256` is an optional map from a file's `rel_path` to its expected SHA-256. Only the SHA-256 of the session secret travels, never the secret. |
 | `hf_lists` | `{request_id, repo, revision}`: a repository to list |
 | `hf_imports` | `{job_id, package, repo, commit, files[]}`: one import; each file `{path, rel_path, size, lfs_sha256?, blob_id?}` |
 | `deletes` | `{job_id, package_id}`: a package to remove |
