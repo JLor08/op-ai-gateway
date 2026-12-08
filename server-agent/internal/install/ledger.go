@@ -658,8 +658,8 @@ func (l *Ledger) verifyTree(r Record, seed map[string]cacheEntry) error {
 
 // checkTree enforces the package shape without following links: every
 // directory from the install dir down to the package is a real directory, and
-// the package holds nothing but the listed files and the directories that lead
-// to them (no symlink, no special file, no extra file or directory). A planted
+// the package holds no file the record does not list and no symlink or special
+// file (real directories, including empty archive directories, are fine). A planted
 // DLL or .so beside a verified binary would otherwise load first.
 func (l *Ledger) checkTree(r Record) error {
 	dir := l.binDir
@@ -685,13 +685,9 @@ func (l *Ledger) checkTree(r Record) error {
 			return ErrInstalledUnexpectedFile
 		}
 	}
-	files, dirs := map[string]struct{}{}, map[string]struct{}{}
+	files := map[string]struct{}{}
 	for _, f := range r.Files {
-		abs := filepath.Join(r.Path, filepath.FromSlash(f.RelPath))
-		files[l.key(abs)] = struct{}{}
-		for d := filepath.Dir(abs); len(d) > len(r.Path); d = filepath.Dir(d) {
-			dirs[l.key(d)] = struct{}{}
-		}
+		files[l.key(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)))] = struct{}{}
 	}
 	return filepath.WalkDir(r.Path, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -709,9 +705,9 @@ func (l *Ledger) checkTree(r Record) error {
 		k := l.key(p)
 		switch {
 		case d.IsDir():
-			if _, ok := dirs[k]; !ok {
-				return ErrInstalledUnexpectedFile
-			}
+			// A real directory (WalkDir reports a symlink as a link, not a
+			// directory) carries no code, listed or not (R51a); any file in
+			// it is checked against the listing like every other entry.
 		case d.Type().IsRegular():
 			if _, ok := files[k]; !ok {
 				return ErrInstalledUnexpectedFile

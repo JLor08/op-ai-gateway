@@ -647,9 +647,21 @@ func TestVerifyRefusesUnlistedEntries(t *testing.T) {
 			t.Fatalf("%v %v", inst, err)
 		}
 	})
-	t.Run("planted directory", func(t *testing.T) {
+	t.Run("empty directory passes", func(t *testing.T) {
+		l, rec, _ := setup(t)
+		if err := os.MkdirAll(filepath.Join(rec.Path, "empty", "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if inst, err := l.VerifyInstalledBinary(exeOf(rec)); !inst || err != nil {
+			t.Fatalf("%v %v", inst, err)
+		}
+	})
+	t.Run("file in an unlisted directory", func(t *testing.T) {
 		l, rec, _ := setup(t)
 		if err := os.Mkdir(filepath.Join(rec.Path, "extra"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rec.Path, "extra", "evil.so"), []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := l.VerifyInstalledBinary(exeOf(rec)); !errors.Is(err, ErrInstalledUnexpectedFile) {
