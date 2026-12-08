@@ -222,6 +222,21 @@ func (in *Installer) install(ctx context.Context, st *jobState, tree string, fil
 		}
 		return "", &Error{Code: CodeIOFailed, Err: errors.New("the package could not be moved to its final path")}
 	}
+	rollback := func() {
+		if rerr := root.Rename(st.finalRel, tree); rerr != nil {
+			_ = root.RemoveAll(st.finalRel)
+		}
+		dropParent()
+	}
+	if in.afterRename != nil {
+		in.afterRename()
+	}
+	// A cancel that arrived during the rename is honoured: the job is then
+	// reported gone, so nothing may stay at the final path.
+	if err := ctx.Err(); err != nil {
+		rollback()
+		return "", err
+	}
 	abs := filepath.Join(st.dir, filepath.FromSlash(st.finalRel))
 	if cb := in.opts.OnInstalled; cb != nil {
 		digests := make([]pkgfmt.FileDigest, len(j.spec.Package.Files))
@@ -235,10 +250,7 @@ func (in *Installer) install(ctx context.Context, st *jobState, tree string, fil
 			Path: abs, Files: files, InstalledAt: in.opts.Now(),
 		}
 		if err := cb(rec); err != nil {
-			if rerr := root.Rename(st.finalRel, tree); rerr != nil {
-				_ = root.RemoveAll(st.finalRel)
-			}
-			dropParent()
+			rollback()
 			return "", &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
 		}
 	}

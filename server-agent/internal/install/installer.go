@@ -102,6 +102,10 @@ type Installer struct {
 	// reservation: neither Options.Reservations nor Free and VolumeOf set).
 	reservations *diskspace.Reservations
 
+	// afterRename is a test hook run right after the rename onto the final
+	// path (nil in production).
+	afterRename func()
+
 	// installMu serialises the final-path re-check and rename of every
 	// worker, so two jobs for one final path can not both pass the check.
 	installMu sync.Mutex
@@ -168,6 +172,17 @@ func openInstallRoot(dir string) (*os.Root, error) {
 	if err := r.MkdirAll(stagingDir, 0o700); err != nil {
 		_ = r.Close()
 		return nil, err
+	}
+	// os.Root follows a symlink inside the root: a .staging planted as a link
+	// to another directory of the install dir would stage (and sweep) there.
+	fi, err := r.Lstat(stagingDir)
+	if err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		_ = r.Close()
+		return nil, fmt.Errorf("%s is not a real directory", stagingDir)
 	}
 	return r, nil
 }
@@ -260,6 +275,15 @@ func (in *Installer) newCopyJob(spec transfer.CopyJob) (*copyJob, error) {
 			return nil, &Error{Code: CodeInvalidJob, Err: fmt.Errorf("invalid rel_path %q", f.RelPath)}
 		}
 		total += f.Size
+	}
+	// A file whose rel_path is an ancestor of another's ("a" and "a/b") can
+	// never be laid out; refuse it before anything is pulled.
+	for key := range seen {
+		for d := path.Dir(key); d != "." && d != "/"; d = path.Dir(d) {
+			if seen[d] {
+				return nil, &Error{Code: CodeInvalidJob, Err: errors.New("a rel_path is the parent directory of another")}
+			}
+		}
 	}
 	if spec.Package.Kind == pkgfmt.KindBinary {
 		if len(files) != 1 || pkgfmt.ArchiveExt(spec.Package.ArchiveFormat) == "" {

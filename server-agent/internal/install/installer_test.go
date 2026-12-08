@@ -729,3 +729,114 @@ func TestBinaryListingMismatchNothingInstalled(t *testing.T) {
 		t.Fatal("a refused extraction left files behind")
 	}
 }
+
+func TestCancelDuringRenameRollsBack(t *testing.T) {
+	src, srv := newFakeSource(t)
+	data := []byte("weights")
+	src.set("job-1", data)
+	var recorded int
+	in, d := newLifecycle(t, Options{OnInstalled: func(Record) error { recorded++; return nil }})
+	final := filepath.Join(d.mod, "chat", "qwen3")
+	sawFinal := make(chan bool, 1)
+	in.afterRename = func() {
+		sawFinal <- exists(filepath.Join(final, "m.gguf"))
+		in.Apply(docOf()) // the job leaves the document while it is being installed
+	}
+	in.Apply(docOf(modelCopy(t, srv, "job-1", "qwen3", tfile{"m.gguf", data})))
+	select {
+	case ok := <-sawFinal:
+		if !ok {
+			t.Fatal("hook ran before the package was at its final path")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("hook did not run")
+	}
+	waitFor(t, "staging removed", func() bool { return !exists(filepath.Join(d.mod, ".staging", "job-1")) })
+	in.Close() // waits for the worker and the removal cleanup
+	if exists(final) || exists(filepath.Join(d.mod, "chat")) {
+		t.Fatal("a cancelled job left its package (or its parent) at the final path")
+	}
+	if recorded != 0 {
+		t.Fatal("a cancelled install was recorded")
+	}
+	if len(in.Report().Jobs) != 0 {
+		t.Fatal("cancelled job reported")
+	}
+}
+
+func TestNewRefusesSymlinkedStaging(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "chat"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("chat", filepath.Join(dir, ".staging")); err != nil {
+		t.Fatal(err)
+	}
+	if in, err := New(Options{ModelsDir: dir}); err == nil {
+		in.Close()
+		t.Fatal("a symlinked .staging was accepted")
+	}
+}
+
+func TestAdmissionRefusesLayoutConflicts(t *testing.T) {
+	_, srv := newFakeSource(t)
+	in, _ := newLifecycle(t, Options{})
+	job := modelCopy(t, srv, "job-p", "qwen3", tfile{"a", []byte("x")}, tfile{"A/b", []byte("y")})
+	in.Apply(docOf(job))
+	if r, _ := jobReport(in, "job-p"); r.ErrorCode != CodeInvalidJob {
+		t.Fatalf("prefix rel paths: %+v", r)
+	}
+	bin := binaryCopy(t, srv, "job-d", tarGz(t))
+	var entries []pkgfmt.Entry
+	_ = json.Unmarshal(bin.Entries, &entries)
+	dup := entries[0]
+	dup.Path = strings.ToUpper(dup.Path)
+	bin.Entries, _ = json.Marshal(append(entries, dup))
+	in.Apply(docOf(job, bin))
+	if r, _ := jobReport(in, "job-d"); r.ErrorCode != CodeInvalidJob {
+		t.Fatalf("duplicate listing paths: %+v", r)
+	}
+}
+
+func TestSpaceLookupFailureIsSpaceUnknown(t *testing.T) {
+	_, srv := newFakeSource(t)
+	free := func(string) (uint64, error) { return 0, errors.New("statfs failed") }
+	in, d := newLifecycle(t, Options{Free: free, VolumeOf: func(string) string { return "vol" }})
+	in.Apply(docOf(modelCopy(t, srv, "job-1", "qwen3", tfile{"m.gguf", []byte("x")})))
+	if r, _ := jobReport(in, "job-1"); r.ErrorCode != CodeSpaceUnknown || r.ErrorMessage == "" {
+		t.Fatalf("report = %+v", r)
+	}
+	if exists(filepath.Join(d.mod, ".staging", "job-1")) {
+		t.Fatal("refused job wrote staging")
+	}
+}
+
+func TestFailedReadmissionLeavesStagingToPendingCleanup(t *testing.T) {
+	_, srv := newFakeSource(t)
+	in, d := newLifecycle(t, Options{})
+	staged := filepath.Join(d.mod, ".staging", "job-1", "files", "0")
+	if err := os.MkdirAll(filepath.Dir(staged), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in.mu.Lock()
+	in.removing["job-1"] = make(chan struct{}) // an earlier job-1 is still being removed
+	in.mu.Unlock()
+	job := modelCopy(t, srv, "job-1", "qwen3", tfile{"m.gguf", []byte("x")})
+	job.Package.Category = "nope"
+	st := in.admit(job, 99)
+	if st.terminal == nil || st.terminal.ErrorCode != CodeInvalidJob {
+		t.Fatalf("admission = %+v", st.terminal)
+	}
+	if !exists(staged) {
+		t.Fatal("failed re-admission removed staging owned by the pending cleanup")
+	}
+	in.mu.Lock()
+	delete(in.removing, "job-1")
+	in.mu.Unlock()
+}

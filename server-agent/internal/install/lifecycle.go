@@ -24,6 +24,9 @@ import (
 const (
 	CodeTargetExists = "install.target_exists"
 	CodeNoSpace      = "install.no_space"
+	// CodeSpaceUnknown: the free space of the install dir could not be
+	// determined (statfs failed or did not answer in time).
+	CodeSpaceUnknown = "install.space_unknown"
 	CodeRecordFailed = "install.record_failed"
 )
 
@@ -154,7 +157,14 @@ func refreshLocked(st *jobState, spec transfer.CopyJob) {
 func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	st := &jobState{id: spec.JobID, seq: seq, kind: spec.Package.Kind}
 	fail := func(err error) *jobState {
-		in.removeStaging(st.id)
+		// A pending removal cleanup of an earlier job with this id owns its
+		// staging (its worker may still be finalising); never race it.
+		in.mu.Lock()
+		_, pending := in.removing[st.id]
+		in.mu.Unlock()
+		if !pending {
+			in.removeStaging(st.id)
+		}
 		r := failedReport(st.id, err)
 		st.terminal = &r
 		return st
@@ -190,10 +200,17 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 		for _, f := range spec.Package.Files {
 			total += f.Size
 		}
-		need := padded(max(total-j.stagedBytes(), 0) + st.unpacked)
+		need := max(total-j.stagedBytes(), 0) + st.unpacked
+		// The check adds one SafetyMargin (matching the gateway's pre-check);
+		// the job then holds its padded need, so later checks count it.
 		if err := in.reservations.Reserve(key, dir, need); err != nil {
-			return fail(&Error{Code: CodeNoSpace, Err: err})
+			code := CodeSpaceUnknown
+			if errors.Is(err, diskspace.ErrInsufficientSpace) {
+				code = CodeNoSpace
+			}
+			return fail(&Error{Code: code, Err: err})
 		}
+		in.reservations.Update(key, padded(need))
 		st.resKey = key
 		j.afterFile = func(staged int64) { in.reservations.Update(key, padded(total-staged+st.unpacked)) }
 	}
@@ -202,9 +219,9 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 }
 
 // padded is n plus diskspace.SafetyMargin(n) (0 stays 0). A job holds its
-// padded bytes, so a second job's Reserve (which adds its own margin) sees
-// the first job's margin as taken (global constraint: reserve
-// SafetyMargin-padded bytes per job).
+// padded bytes after its single-margin admission check, so a later job's
+// Reserve (which adds its own margin) sees the first job's margin as taken
+// (global constraint: reserve SafetyMargin-padded bytes per job).
 func padded(n int64) int64 {
 	if n <= 0 {
 		return 0
@@ -249,10 +266,16 @@ func parseEntries(spec transfer.CopyJob) ([]pkgfmt.Entry, int64, error) {
 		return nil, 0, &Error{Code: CodeInvalidJob, Err: errors.New("negative unpacked size")}
 	}
 	var sum int64
+	seen := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
 		if e.Size < 0 {
 			return nil, 0, &Error{Code: CodeInvalidJob, Err: errors.New("archive listing with a negative size")}
 		}
+		key := strings.ToLower(e.Path)
+		if _, dup := seen[key]; dup {
+			return nil, 0, &Error{Code: CodeInvalidJob, Err: errors.New("archive listing with a duplicate path")}
+		}
+		seen[key] = struct{}{}
 		if !e.Dir {
 			sum += e.Size
 		}
@@ -488,6 +511,7 @@ var codeMessages = map[string]string{
 	CodeKindNotConfigured: "no install directory is configured for this package kind",
 	CodeTargetExists:      "the install path already exists",
 	CodeNoSpace:           "not enough free space in the install directory",
+	CodeSpaceUnknown:      "the free space of the install directory could not be determined",
 	CodeRecordFailed:      "the installation could not be recorded",
 }
 
