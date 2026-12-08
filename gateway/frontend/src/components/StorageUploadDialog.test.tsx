@@ -248,4 +248,48 @@ describe('StorageUploadDialog', () => {
     expect(startBtn()).toBeDisabled();
     expect(screen.getByText(t.storageUploadErrSha256)).toBeInTheDocument();
   });
+
+  it('starts a fresh form when reopened after a finished upload', async () => {
+    const fetcher = vi.fn(async (_u: unknown, init?: RequestInit) =>
+      !init?.method
+        ? json({
+            state: 'receiving',
+            files: [{ rel_path: 'a.gguf', received_bytes: 0, complete: false }],
+          })
+        : json({ received_bytes: 3, complete: true }),
+    ) as unknown as typeof fetch;
+    const api = {
+      createStorageUpload: (async (_id: string, body: { files: { rel_path: string }[] }) => ({
+        job_id: 'j1',
+        package_id: 'p1',
+        chunk_bytes: 8,
+        files: body.files.map((f) => ({ ...f, size: 3, expected_sha256: '' })),
+      })) as never,
+      cancelStorageJob: vi.fn(async () => undefined),
+    };
+    const dialog = (open: boolean) => (
+      <StorageUploadDialog
+        serverId="s1"
+        status={STATUS}
+        open={open}
+        onClose={vi.fn()}
+        onDone={vi.fn()}
+        t={t}
+        api={api}
+        fetcher={fetcher}
+        sleep={async () => undefined}
+      />
+    );
+    const { rerender } = render(dialog(true));
+    fireEvent.click(screen.getByRole('button', { name: t.storageUploadKindModel }));
+    pick([new File(['abc'], 'a.gguf')]);
+    fireEvent.change(screen.getByLabelText(t.storageUploadName), { target: { value: 'm1' } });
+    fireEvent.click(startBtn());
+    await screen.findByText(t.storageUploadDone);
+    rerender(dialog(false));
+    rerender(dialog(true));
+    await waitFor(() => expect(screen.queryByText(t.storageUploadDone)).toBeNull());
+    expect(screen.getByLabelText(t.storageUploadName)).toHaveValue('');
+    expect(screen.getByTestId('storage-upload-file-input')).toBeInTheDocument();
+  });
 });

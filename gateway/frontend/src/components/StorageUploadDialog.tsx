@@ -103,6 +103,22 @@ export function StorageUploadDialog({
     [],
   );
 
+  // Closing the dialog (only possible outside a running upload) forgets the
+  // finished or failed attempt, so reopening it starts a fresh form instead of
+  // the old "done" state without a file chooser.
+  useEffect(() => {
+    if (open) return;
+    setBinaryFile(null);
+    setModelFiles([]);
+    setSha([]);
+    setName('');
+    setVersion('');
+    setProgress([]);
+    setRate(0);
+    setError('');
+    setPhase('form');
+  }, [open]);
+
   const files: File[] = kind === 'binary' ? (binaryFile ? [binaryFile] : []) : modelFiles;
   const archive = binaryFile ? packageNameFromArchive(binaryFile.name) : null;
 
