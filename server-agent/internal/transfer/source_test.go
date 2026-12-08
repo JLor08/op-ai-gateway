@@ -66,6 +66,9 @@ func TestTransferSourceNon200KeepsLastKnownGood(t *testing.T) {
 			http.NotFound(w, r)
 		case "500":
 			http.Error(w, "boom", http.StatusInternalServerError)
+		case "503": // the gateway holds a document it cannot derive yet
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "held", http.StatusServiceUnavailable)
 		case "garbage":
 			_, _ = w.Write([]byte("{not json"))
 		}
@@ -74,7 +77,7 @@ func TestTransferSourceNon200KeepsLastKnownGood(t *testing.T) {
 	if _, _, err := s.Load(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range []string{"404", "404", "500", "garbage"} {
+	for _, m := range []string{"404", "404", "500", "503", "garbage"} {
 		mode.Store(m)
 		doc, changed, err := s.Load(context.Background())
 		if err != nil || changed || doc.ETag != "v1" {

@@ -36,6 +36,12 @@ const (
 	// StorageUploadIdleTimeout expires a running upload that received no chunk
 	// within it.
 	StorageUploadIdleTimeout = 24 * time.Hour
+	// CopyDerivationGrace is how long a running copy survives a derivation
+	// that fails on a reported value that may heal (no network path, an
+	// unopenable secret): the last good derivation keeps being delivered, and
+	// the sweeper fails the job only once the failure outlasted it. It equals
+	// the agent's RetryBudget.
+	CopyDerivationGrace = 5 * time.Minute
 	// CopyGrantTTL is how long a released copy job's grant and copy entry
 	// stay valid (job.expires_at = release time + CopyGrantTTL).
 	CopyGrantTTL = 24 * time.Hour
@@ -55,6 +61,7 @@ const (
 	CopyErrPackageDeleted    = "copy.package_deleted"
 	CopyErrGrantExpired      = "copy.grant_expired"
 	CopyErrSecretUnavailable = "copy.secret_unavailable"
+	CopyErrNoNetworkPath     = CopyReasonNoNetworkPath
 	// CopyErrResultInvalid fails a copy whose done report does not match the
 	// job's snapshot.
 	CopyErrResultInvalid = "copy.result_invalid"
@@ -77,6 +84,19 @@ type AgentTransferDocumentDTO struct {
 	ETag    string                  `json:"etag"`
 	Storage *AgentStorageSectionDTO `json:"storage,omitempty"`
 	Target  *AgentTargetSectionDTO  `json:"target,omitempty"`
+
+	// AwaitsAgentFeatures marks a document derived while the agent's feature
+	// declaration is not known (after a gateway start, until its first
+	// telemetry sample): whether it carries a target section depends on
+	// storage_target, and an agent handed a document without one drops every
+	// copy and deletes its staging. The handler answers 503 and never serves
+	// or pushes it; the agent keeps the document it applied. Not serialized.
+	AwaitsAgentFeatures bool `json:"-"`
+	// AwaitsCopyDerivation marks a document held because a running copy
+	// could not be derived and no earlier derivation exists to fall back on
+	// (a gateway restart), until CopyDerivationGrace has passed. Not
+	// serialized.
+	AwaitsCopyDerivation bool `json:"-"`
 }
 
 // AgentStorageSectionDTO is what a storage server has to serve or do.
@@ -290,6 +310,11 @@ type storageRuntime struct {
 	// each server was last reconciled for from a capabilities report (0: no
 	// effective storage role). Guarded by mu.
 	policyPort map[string]int
+	// copyGood is the last successful derivation of each running copy and
+	// copyFailSince when its current run of failures began (R41). Guarded
+	// by mu.
+	copyGood      map[string]copyGoodEntry
+	copyFailSince map[string]time.Time
 	// hfListings are the Hugging Face list requests and their results by
 	// request id, kept for hfListingTTL (service_storage_hf.go). Guarded by mu.
 	hfListings map[string]*hfListing
@@ -407,23 +432,30 @@ func (s *Service) forgetUploadChunk(jobID string) {
 // a failed read must never be served as an empty one.
 func (s *Service) AgentTransferDocument(ctx context.Context, serverID string) (AgentTransferDocumentDTO, error) {
 	var doc AgentTransferDocumentDTO
+	if s.agentFeatures != nil && !s.agentFeatures.Known(serverID) {
+		doc.AwaitsAgentFeatures = true
+		return doc, nil
+	}
+	now := s.clock().UTC()
 	srv, err := s.routes.AIServerByID(ctx, serverID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return AgentTransferDocumentDTO{}, err
 	}
 	if err == nil && srv.HasRole(routing.ServerRoleStorage) {
-		section, err := s.storageSection(ctx, serverID)
+		section, held, err := s.storageSection(ctx, serverID, now)
 		if err != nil {
 			return AgentTransferDocumentDTO{}, err
 		}
 		doc.Storage = section
+		doc.AwaitsCopyDerivation = held
 	}
 	if s.agentFeatures != nil && s.agentFeatures.Has(serverID, AgentFeatureStorageTarget) {
-		section, err := s.targetSection(ctx, serverID)
+		section, held, err := s.targetSection(ctx, serverID, now)
 		if err != nil {
 			return AgentTransferDocumentDTO{}, err
 		}
 		doc.Target = section
+		doc.AwaitsCopyDerivation = doc.AwaitsCopyDerivation || held
 	}
 	doc.ETag = agentTransferDocumentETag(doc)
 	return doc, nil
@@ -438,12 +470,12 @@ func agentTransferDocumentETag(doc AgentTransferDocumentDTO) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentStorageSectionDTO, error) {
+func (s *Service) storageSection(ctx context.Context, serverID string, now time.Time) (sec *AgentStorageSectionDTO, held bool, err error) {
 	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	sec := &AgentStorageSectionDTO{
+	sec = &AgentStorageSectionDTO{
 		Uploads:   []AgentUploadSessionDTO{},
 		HFLists:   []AgentHFListRequestDTO{},
 		HFImports: []AgentHFImportDTO{},
@@ -463,14 +495,14 @@ func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentSt
 				slog.Error("failing storage job with an unreadable snapshot", "job_id", job.ID, "code", StorageErrSnapshotInvalid)
 				out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
 				if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				continue
 			}
 			if job.Kind == routing.StorageJobUpload {
 				up, err := s.uploadSession(job, snap)
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				sec.Uploads = append(sec.Uploads, up)
 			} else {
@@ -479,20 +511,24 @@ func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentSt
 		case routing.StorageJobStorageDelete:
 			sec.Deletes = append(sec.Deletes, AgentPackageDeleteDTO{JobID: job.ID, PackageID: job.PackageID})
 		case routing.StorageJobCopy:
-			d, code, _, err := s.deriveCopy(ctx, job)
+			res, err := s.deriveCopyGraced(ctx, job, now)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
-			if code != "" {
-				continue // omitted; the sweeper fails it with code
+			switch {
+			case res.held:
+				held = true
+			case res.code != "":
+				// omitted; the sweeper fails it with the code
+			default:
+				sec.Grants = append(sec.Grants, res.d.grant(job))
 			}
-			sec.Grants = append(sec.Grants, d.grant(job))
 		}
 	}
 	if reqs := s.pendingHFListRequests(serverID); len(reqs) > 0 {
 		sec.HFLists = append(sec.HFLists, reqs...)
 	}
-	return sec, nil
+	return sec, held, nil
 }
 
 // parseStorageSnapshot decodes a job's package snapshot. The caller fails a job
@@ -627,7 +663,7 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 			continue
 		}
 		if job.State != routing.StorageJobRunning || !StorageJobReportedBy(job, serverID) {
-			if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID {
+			if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID && !routing.IsTerminalStorageJobState(job.State) {
 				slog.Debug("storage: ignoring a copy report from a server that is not its target", "job_id", job.ID, "server_id", serverID)
 			}
 			if lateIngestDone(job, serverID, jr) {
@@ -725,6 +761,7 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 	}
 	running := make(map[string]struct{}, len(jobs))
 	gone := newServerPresence(s.routes)
+	s.pruneCopyDerivations(jobs)
 	for _, job := range jobs {
 		if job.State == routing.StorageJobRunning {
 			running[job.ID] = struct{}{}
@@ -750,8 +787,9 @@ func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now 
 	fail := func(code, msg string) (storageOutcome, bool) {
 		return storageOutcome{State: routing.StorageJobFailed, ErrorCode: code, ErrorMessage: msg}, true
 	}
+	rows := map[string]routing.AIServer{}
 	for _, id := range jobServerIDs(job) {
-		exists, err := servers.exists(ctx, id)
+		srv, exists, err := servers.get(ctx, id)
 		if err != nil {
 			slog.Error("storage sweep: server lookup failed", "job_id", job.ID, "err", err)
 			return storageOutcome{}, false
@@ -759,6 +797,13 @@ func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now 
 		if !exists {
 			return fail(StorageErrServerDeleted, "the source or target server of this job no longer exists")
 		}
+		rows[id] = srv
+	}
+	if job.Kind == routing.StorageJobCopy &&
+		(!rows[job.SourceServerID].HasRole(routing.ServerRoleStorage) || !rows[job.TargetServerID].HasRole(routing.ServerRoleAI)) {
+		// A role removed after the job was created (defence in depth: the
+		// roles are checked at creation).
+		return fail(copyResultServerNotFound, "the source lost its storage role or the target its ai role")
 	}
 	if job.State != routing.StorageJobRunning {
 		return storageOutcome{}, false
@@ -767,11 +812,13 @@ func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now 
 		if job.ExpiresAt == nil || !now.Before(*job.ExpiresAt) {
 			return fail(CopyErrGrantExpired, "the copy was not finished before its grant expired")
 		}
-		if _, code, msg, err := s.deriveCopy(ctx, job); err != nil {
+		res, err := s.deriveCopyGraced(ctx, job, now)
+		if err != nil {
 			slog.Error("storage sweep: deriving a copy failed", "job_id", job.ID, "err", err)
 			return storageOutcome{}, false
-		} else if code != "" {
-			return fail(code, msg)
+		}
+		if res.code != "" {
+			return fail(res.code, res.msg)
 		}
 	}
 	last := job.CreatedAt
@@ -798,30 +845,33 @@ func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now 
 	return fail(code, msg)
 }
 
-// serverPresence memoizes server existence lookups for one sweep.
+// serverPresence memoizes server lookups for one sweep.
 type serverPresence struct {
 	routes routing.Store
-	seen   map[string]bool
+	seen   map[string]*routing.AIServer // nil: the server does not exist
 }
 
 func newServerPresence(routes routing.Store) *serverPresence {
-	return &serverPresence{routes: routes, seen: map[string]bool{}}
+	return &serverPresence{routes: routes, seen: map[string]*routing.AIServer{}}
 }
 
-func (p *serverPresence) exists(ctx context.Context, id string) (bool, error) {
+func (p *serverPresence) get(ctx context.Context, id string) (routing.AIServer, bool, error) {
 	if v, ok := p.seen[id]; ok {
-		return v, nil
+		if v == nil {
+			return routing.AIServer{}, false, nil
+		}
+		return *v, true, nil
 	}
-	_, err := p.routes.AIServerByID(ctx, id)
+	srv, err := p.routes.AIServerByID(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
-		p.seen[id] = false
-		return false, nil
+		p.seen[id] = nil
+		return routing.AIServer{}, false, nil
 	}
 	if err != nil {
-		return false, err
+		return routing.AIServer{}, false, err
 	}
-	p.seen[id] = true
-	return true, nil
+	p.seen[id] = &srv
+	return srv, true, nil
 }
 
 // pruneUploadChunks drops the chunk times of jobs that are no longer running.
@@ -848,8 +898,12 @@ func (s *Service) RecordTransferCapabilities(ctx context.Context, serverID strin
 	if storageJSON == nil && installJSON == nil {
 		return nil
 	}
-	if err := s.recordTransferCapabilities(ctx, serverID, storageJSON, installJSON); err != nil {
+	changed, err := s.recordTransferCapabilities(ctx, serverID, storageJSON, installJSON)
+	if err != nil {
 		return err
+	}
+	if changed {
+		s.pushCapabilityDependents(ctx, serverID)
 	}
 	if storageJSON != nil {
 		s.reconcilePolicyOnStoragePortChange(serverID, *storageJSON)
@@ -894,7 +948,30 @@ func (s *Service) reconcilePolicyOnStoragePortChange(serverID, storageJSON strin
 	}()
 }
 
-func (s *Service) recordTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string) error {
+// pushCapabilityDependents publishes the documents a capability change can
+// alter: the server's own and the counterpart of each of its active copies
+// (the listener coming up, a port or TLS change moves a copy's source
+// endpoint; a cap change moves the release). Best effort: a failed read is
+// left to the agents' poll.
+func (s *Service) pushCapabilityDependents(ctx context.Context, serverID string) {
+	s.transferDocumentChanged(serverID)
+	jobs, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return
+	}
+	for _, j := range jobs {
+		if j.Kind != routing.StorageJobCopy || (j.SourceServerID != serverID && j.TargetServerID != serverID) {
+			continue
+		}
+		for _, id := range jobServerIDs(j) {
+			if id != serverID {
+				s.transferDocumentChanged(id)
+			}
+		}
+	}
+}
+
+func (s *Service) recordTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string) (bool, error) {
 	blocks := [2]*string{storageJSON, installJSON}
 	var digests [2]*[sha256.Size]byte
 	for i, p := range blocks {
@@ -915,10 +992,10 @@ func (s *Service) recordTransferCapabilities(ctx context.Context, serverID strin
 		}
 	}
 	if !changed {
-		return nil
+		return false, nil
 	}
 	if err := s.routes.UpsertTransferCapabilities(ctx, serverID, storageJSON, installJSON, s.clock().UTC()); err != nil {
-		return err
+		return false, err
 	}
 	s.storage.mu.Lock()
 	if s.storage.capsDigest == nil {
@@ -932,7 +1009,7 @@ func (s *Service) recordTransferCapabilities(ctx context.Context, serverID strin
 	}
 	s.storage.capsDigest[serverID] = cur
 	s.storage.mu.Unlock()
-	return nil
+	return true, nil
 }
 
 // StorageInventoryEntry is one package of an agent-reported on-disk inventory.

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"slices"
 	"time"
 )
 
@@ -215,18 +216,19 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 	default:
 		return StorageJobDTO{}, touched, ErrStoragePackageBusy
 	}
-	// Queued and running copies of the package are cancelled first (spec
-	// §5.10); any other active job on it (another delete, an upload) makes it
-	// busy, whatever its state.
-	if touched, err = s.cancelPackageCopiesLocked(ctx, pkg.ID); err != nil {
-		return StorageJobDTO{}, touched, err
-	}
-	busy, err := s.packageHasActiveJob(ctx, pkg.ID)
+	// Any other active job on the package (another delete, an upload) makes
+	// it busy, whatever its state: checked first, so a refused delete cancels
+	// nothing. Queued and running copies of the package are then cancelled
+	// (spec §5.10).
+	busy, err := s.packageHasActiveJobExcludingCopies(ctx, pkg.ID)
 	if err != nil {
 		return StorageJobDTO{}, touched, err
 	}
 	if busy {
 		return StorageJobDTO{}, touched, ErrStoragePackageBusy
+	}
+	if touched, err = s.cancelPackageCopiesLocked(ctx, pkg.ID); err != nil {
+		return StorageJobDTO{}, touched, err
 	}
 	now := s.clock().UTC()
 	snap := storageDeleteSnapshot(pkg)
@@ -268,18 +270,34 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 		}
 		return StorageJobDTO{}, touched, err
 	}
-	s.transferDocumentChanged(srv.ID)
+	// The source's document changed too: the caller pushes it after unlock.
+	if !slices.Contains(touched, srv.ID) {
+		touched = append(touched, srv.ID)
+	}
 	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], touched, nil
 }
 
 // packageHasActiveJob reports whether a queued or running job references the
 // package.
 func (s *Service) packageHasActiveJob(ctx context.Context, packageID string) (bool, error) {
+	return s.packageHasActiveJobKinds(ctx, packageID, true)
+}
+
+// packageHasActiveJobExcludingCopies is packageHasActiveJob without copy
+// jobs, which a package delete cancels instead of refusing on.
+func (s *Service) packageHasActiveJobExcludingCopies(ctx context.Context, packageID string) (bool, error) {
+	return s.packageHasActiveJobKinds(ctx, packageID, false)
+}
+
+func (s *Service) packageHasActiveJobKinds(ctx context.Context, packageID string, copies bool) (bool, error) {
 	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
 		return false, err
 	}
 	for _, j := range jobs {
+		if j.Kind == routing.StorageJobCopy && !copies {
+			continue
+		}
 		if j.PackageID == packageID {
 			return true, nil
 		}

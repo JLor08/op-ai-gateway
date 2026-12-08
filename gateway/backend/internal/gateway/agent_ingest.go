@@ -2442,6 +2442,8 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	hadRPCCluster := s.AgentFeatures.Has(serverID, rpcClusterFeature)
 	hadExecWSL := s.AgentFeatures.Has(serverID, RuntimeExecWSLFeature)
 	hadGPUVendors := s.AgentFeatures.Has(serverID, portal.AgentFeatureGPUVendorIdentity)
+	hadStorageRole := s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageRole)
+	hadStorageTarget := s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageTarget)
 	if capsReadable {
 		s.AgentFeatures.Set(serverID, caps)
 	} else {
@@ -2467,6 +2469,17 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 		slices.Contains(caps, RuntimeExecWSLFeature) != hadExecWSL ||
 		slices.Contains(caps, portal.AgentFeatureGPUVendorIdentity) != hadGPUVendors) {
 		s.PushRuntimeConfig(serverID)
+	}
+	// The transfer document is held while the declaration is not known
+	// (portal.AgentTransferDocumentDTO.AwaitsAgentFeatures: an agent handed
+	// one without its target section would delete the staging of every
+	// copy), and whether it has a storage or target section depends on
+	// storage_role and storage_target. So a sample that makes the declaration
+	// known pushes it, and so does one that flips either feature. An
+	// unreadable sample pushes nothing: it holds the document.
+	if capsReadable && (!knewFeatures || slices.Contains(caps, portal.AgentFeatureStorageRole) != hadStorageRole ||
+		slices.Contains(caps, portal.AgentFeatureStorageTarget) != hadStorageTarget) {
+		s.PushTransferDocument(serverID)
 	}
 	// A cluster is pushed only while every agent of it declares rpc_cluster
 	// and every declaration is known (an unknown one withholds the cluster

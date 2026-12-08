@@ -512,6 +512,7 @@ func TestStorageTargetStatus(t *testing.T) {
 	if err := e.routes.CreateAIServer(ctx, routing.AIServer{ID: "srv_a", Name: "a", Domain: "a.test", Roles: []string{routing.ServerRoleAI}, Status: routing.ServerStatusActive, CreatedAt: storageDocNow, UpdatedAt: storageDocNow}); err != nil {
 		t.Fatal(err)
 	}
+	e.svc.agentFeatures.(fakeAgentFeatures)["srv_a"] = []string{} // declared, nothing
 	doc, err := e.svc.AgentTransferDocument(ctx, "srv_a")
 	if err != nil || doc.ETag == "" || doc.Storage != nil || doc.Target != nil {
 		t.Fatalf("doc = %+v, %v", doc, err)
@@ -724,8 +725,8 @@ func TestCopyQueueTargetCapReleasesOnOutcome(t *testing.T) {
 		t.Fatalf("states = %s, %s; want running, queued", first.State, second.State)
 	}
 	// A queued report of the target never changes a state (R35).
-	if _, err := svc.RecordTransferReport(ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: first.ID, Phase: "queued"}}}); err != nil {
-		t.Fatal(err)
+	if accepted, err := svc.RecordTransferReport(ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: first.ID, Phase: "queued"}}}); err != nil || len(accepted) != 1 {
+		t.Fatalf("a queued report must be accepted (progress, sign of life): %+v, %v", accepted, err)
 	}
 	if j, _ := f.e.routes.StorageJob(ctx, first.ID); j.State != routing.StorageJobRunning {
 		t.Fatalf("a queued report moved the job to %s", j.State)
@@ -836,6 +837,11 @@ func TestDeletePackageCancelsCopies(t *testing.T) {
 	if running.State != routing.StorageJobRunning || queuedBehind.State != routing.StorageJobQueued {
 		t.Fatalf("setup: %s / %s", running.State, queuedBehind.State)
 	}
+	// A queued copy of the deleted package (behind the target's cap).
+	queuedSame := routing.StorageJob{ID: "sjb_qs", Kind: routing.StorageJobCopy, State: routing.StorageJobQueued, SourceServerID: f.st.ID, TargetServerID: f.both.ID, PackageID: "spk_c", PackageSnapshot: `{}`, CreatedAt: f.e.now.Add(time.Second)}
+	if err := f.e.routes.CreateStorageJob(ctx, queuedSame); err != nil {
+		t.Fatal(err)
+	}
 	f.changed = nil
 	dto, err := svc.DeleteStoragePackage(ctx, f.owner, f.st.ID, "spk_c")
 	if err != nil {
@@ -844,7 +850,7 @@ func TestDeletePackageCancelsCopies(t *testing.T) {
 	if dto.Kind != routing.StorageJobStorageDelete {
 		t.Fatalf("dto = %+v", dto)
 	}
-	for _, id := range []string{running.ID, other.ID} {
+	for _, id := range []string{running.ID, other.ID, queuedSame.ID} {
 		if j, _ := f.e.routes.StorageJob(ctx, id); j.State != routing.StorageJobCancelled || j.ErrorCode != CopyErrPackageDeleted {
 			t.Fatalf("copy %s = %+v", id, j)
 		}
@@ -884,20 +890,29 @@ func TestSweepExpiresGrantAndFailsOrphans(t *testing.T) {
 			t.Fatalf("job = %+v", j)
 		}
 	})
+	// A path or secret that cannot be derived is a transient condition: the
+	// documents are held (no earlier derivation, a restart) and the sweeper
+	// fails the job only after CopyDerivationGrace (R41).
 	t.Run("no network path", func(t *testing.T) {
 		f := newCopyFixture(t)
 		job := copyJobOf(t, f, "spk_c", f.ai.ID)
 		f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: false})
-		doc, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.st.ID)
-		if err != nil || len(doc.Storage.Grants) != 0 {
-			t.Fatalf("omitted from the source document: %+v, %v", doc.Storage, err)
+		for _, id := range []string{f.st.ID, f.ai.ID} {
+			if doc, err := f.e.svc.AgentTransferDocument(f.e.ctx, id); err != nil || !doc.AwaitsCopyDerivation {
+				t.Fatalf("%s doc not held: %+v, %v", id, doc, err)
+			}
 		}
-		if tdoc, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.ai.ID); err != nil || len(tdoc.Target.Copies) != 0 {
-			t.Fatalf("omitted from the target document: %+v, %v", tdoc.Target, err)
+		sweepAt(f, CopyDerivationGrace-time.Second)
+		if jobState(f, job.ID).State != routing.StorageJobRunning {
+			t.Fatal("failed within the grace")
 		}
-		sweepAt(f, time.Minute)
-		if j := jobState(f, job.ID); j.State != routing.StorageJobFailed || j.ErrorCode != "copy.no_network_path" {
+		sweepAt(f, CopyDerivationGrace+time.Second)
+		if j := jobState(f, job.ID); j.State != routing.StorageJobFailed || j.ErrorCode != CopyErrNoNetworkPath {
 			t.Fatalf("job = %+v", j)
+		}
+		doc, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.ai.ID)
+		if err != nil || doc.AwaitsCopyDerivation || doc.Target == nil || len(doc.Target.Copies) != 0 {
+			t.Fatalf("doc after the failure = %+v, %v", doc, err)
 		}
 	})
 	t.Run("secret unavailable", func(t *testing.T) {
@@ -907,13 +922,71 @@ func TestSweepExpiresGrantAndFailsOrphans(t *testing.T) {
 		if err := f.e.routes.SetStorageJobSecret(f.e.ctx, job.ID, "enc:AAAA"); err != nil {
 			t.Fatal(err)
 		}
-		doc, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.ai.ID)
-		if err != nil || len(doc.Target.Copies) != 0 {
-			t.Fatalf("target doc = %+v, %v", doc.Target, err)
+		if doc, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.ai.ID); err != nil || !doc.AwaitsCopyDerivation {
+			t.Fatalf("target doc not held: %+v, %v", doc, err)
 		}
 		sweepAt(f, time.Minute)
+		if jobState(f, job.ID).State != routing.StorageJobRunning {
+			t.Fatal("failed within the grace")
+		}
+		sweepAt(f, CopyDerivationGrace+time.Second)
 		if j := jobState(f, job.ID); j.State != routing.StorageJobFailed || j.ErrorCode != CopyErrSecretUnavailable {
 			t.Fatalf("job = %+v", j)
+		}
+	})
+	t.Run("last good survives a blip", func(t *testing.T) {
+		f := newCopyFixture(t)
+		job := copyJobOf(t, f, "spk_c", f.ai.ID)
+		for _, id := range []string{f.st.ID, f.ai.ID} { // a good derivation first
+			if _, err := f.e.svc.AgentTransferDocument(f.e.ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		secret, _ := f.e.svc.openSecret(job.SecretSealed)
+		f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: false})
+		src, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.st.ID)
+		if err != nil || src.AwaitsCopyDerivation || len(src.Storage.Grants) != 1 {
+			t.Fatalf("source doc = %+v, %v", src, err)
+		}
+		tgt, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.ai.ID)
+		if err != nil || tgt.AwaitsCopyDerivation || len(tgt.Target.Copies) != 1 || tgt.Target.Copies[0].Secret != secret || tgt.Target.Copies[0].Source.Port != 7443 {
+			t.Fatalf("target doc = %+v, %v", tgt, err)
+		}
+		sweepAt(f, CopyDerivationGrace-time.Second)
+		if jobState(f, job.ID).State != routing.StorageJobRunning {
+			t.Fatal("failed within the grace")
+		}
+		// The listener comes back: the failure run ends and starts over.
+		f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: true, MaxConcurrentTransfers: 3})
+		sweepAt(f, CopyDerivationGrace+time.Minute)
+		if jobState(f, job.ID).State != routing.StorageJobRunning {
+			t.Fatal("failed although the derivation healed")
+		}
+		f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: false, MaxConcurrentTransfers: 4})
+		sweepAt(f, CopyDerivationGrace+2*time.Minute) // a new run begins here
+		if jobState(f, job.ID).State != routing.StorageJobRunning {
+			t.Fatal("grace not restarted")
+		}
+		sweepAt(f, 2*CopyDerivationGrace+3*time.Minute)
+		if j := jobState(f, job.ID); j.State != routing.StorageJobFailed || j.ErrorCode != CopyErrNoNetworkPath {
+			t.Fatalf("job = %+v", j)
+		}
+	})
+	t.Run("role removed", func(t *testing.T) {
+		f := newCopyFixture(t)
+		job := copyJobOf(t, f, "spk_c", f.ai.ID)
+		queuedHF := routing.StorageJob{ID: "sjb_q", Kind: routing.StorageJobCopy, State: routing.StorageJobQueued, SourceServerID: f.st.ID, TargetServerID: f.ai.ID, PackageID: "spk_x", PackageSnapshot: `{}`, CreatedAt: f.e.now}
+		if err := f.e.routes.CreateStorageJob(f.e.ctx, queuedHF); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.e.routes.UpdateServerRoles(f.e.ctx, f.ai.ID, []string{routing.ServerRoleStorage}); err != nil {
+			t.Fatal(err)
+		}
+		sweepAt(f, time.Minute)
+		for _, id := range []string{job.ID, "sjb_q"} {
+			if j := jobState(f, id); j.State != routing.StorageJobFailed || j.ErrorCode != "server.not_found" {
+				t.Fatalf("%s = %+v", id, j)
+			}
 		}
 	})
 	t.Run("server deleted", func(t *testing.T) {
@@ -932,4 +1005,171 @@ func TestSweepExpiresGrantAndFailsOrphans(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestAgentTransferDocumentHeldWhileFeaturesUnknown(t *testing.T) {
+	f := newCopyFixture(t)
+	ctx, svc := f.e.ctx, f.e.svc
+	copyJobOf(t, f, "spk_c", f.ai.ID)
+	// The registry has not heard from the target since the gateway started.
+	svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole}}
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || !doc.AwaitsAgentFeatures || doc.Target != nil || doc.Storage != nil {
+		t.Fatalf("doc = %+v, %v", doc, err)
+	}
+	// Known with nothing declared: a document without a target section.
+	svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole}, f.ai.ID: {}}
+	doc, err = svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || doc.AwaitsAgentFeatures || doc.Target != nil {
+		t.Fatalf("known doc = %+v, %v", doc, err)
+	}
+}
+
+// A restart loses the derivation memory: with a failing derivation and no
+// last good one the documents are held, not served without the copy.
+func TestCopyDerivationRestartHoldsThenGivesUp(t *testing.T) {
+	f := newCopyFixture(t)
+	ctx, svc := f.e.ctx, f.e.svc
+	job := copyJobOf(t, f, "spk_c", f.ai.ID)
+	if _, err := svc.AgentTransferDocument(ctx, f.ai.ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.storage.mu.Lock()
+	svc.storage.copyGood, svc.storage.copyFailSince = nil, nil // process restart
+	svc.storage.mu.Unlock()
+	f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: false})
+	if doc, err := svc.AgentTransferDocument(ctx, f.ai.ID); err != nil || !doc.AwaitsCopyDerivation {
+		t.Fatalf("after restart: %+v, %v", doc, err)
+	}
+	svc.SweepStorageJobs(ctx, f.e.now.Add(CopyDerivationGrace+time.Second), func(string) (time.Time, bool) { return f.e.now.Add(CopyDerivationGrace), true })
+	if j, _ := f.e.routes.StorageJob(ctx, job.ID); j.State != routing.StorageJobFailed || j.ErrorCode != CopyErrNoNetworkPath {
+		t.Fatalf("job = %+v", j)
+	}
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || doc.AwaitsCopyDerivation || doc.Target == nil || len(doc.Target.Copies) != 0 {
+		t.Fatalf("doc after giving up = %+v, %v", doc, err)
+	}
+}
+
+func TestCapabilityChangePushesCopyCounterparts(t *testing.T) {
+	f := newCopyFixture(t)
+	copyJobOf(t, f, "spk_c", f.ai.ID)
+	f.changed = nil
+	s := `{"binaries_dir":true,"models_dir":true,"listen_port":7443,"listening":true,"max_concurrent_transfers":9}`
+	if err := f.e.svc.RecordTransferCapabilities(f.e.ctx, f.st.ID, &s, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(f.changed, f.st.ID) || !slices.Contains(f.changed, f.ai.ID) {
+		t.Fatalf("pushed = %v", f.changed)
+	}
+	f.changed = nil
+	if err := f.e.svc.RecordTransferCapabilities(f.e.ctx, f.st.ID, &s, nil); err != nil || len(f.changed) != 0 {
+		t.Fatalf("an unchanged report pushed: %v, %v", f.changed, err)
+	}
+}
+
+func TestSharedSourceCapHoldsBackImportBehindCopies(t *testing.T) {
+	f := newCopyFixture(t)
+	ctx := f.e.ctx
+	f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: true, MaxConcurrentTransfers: 1})
+	copyJobOf(t, f, "spk_c", f.ai.ID) // takes the only source slot
+	hf := routing.StorageJob{ID: "sjb_hfq", Kind: routing.StorageJobHFImport, State: routing.StorageJobQueued, SourceServerID: f.st.ID, PackageID: "spk_h", PackageSnapshot: `{}`, CreatedAt: f.e.now}
+	if err := f.e.routes.CreateStorageJob(ctx, hf); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.svc.releaseQueuedStorageJobs(ctx, f.st.ID); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := f.e.routes.StorageJob(ctx, hf.ID); j.State != routing.StorageJobQueued {
+		t.Fatalf("import = %s, want queued behind the running copy", j.State)
+	}
+}
+
+// binaryCopy creates a ready binary package with an archive manifest (one
+// directory, a file with a hash, a file without) and a running copy of it.
+func binaryCopy(t *testing.T, f copyFixture) (routing.StorageJob, string) {
+	t.Helper()
+	entries := `[{"path":"bin","size":0,"dir":true},{"path":"bin/tool","size":7,"sha256":"` + strings.Repeat("d", 64) + `","executable":true},{"path":"README","size":3}]`
+	pkg := routing.StoragePackage{
+		ID: "spk_bin", ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "tool", Version: "1.0", ArchiveFormat: "tar.gz",
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, EntriesJSON: entries, UnpackedBytes: 10, SizeBytes: 5,
+		Files: []routing.StoragePackageFile{{RelPath: "tool.tar.gz", Size: 5, SHA256: strings.Repeat("e", 64)}}, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+	}
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, pkg); err != nil {
+		t.Fatal(err)
+	}
+	return copyJobOf(t, f, "spk_bin", f.ai.ID), entries
+}
+
+func TestBinaryCopyCarriesSnapshotEntriesAndValidatesExtractedFiles(t *testing.T) {
+	f := newCopyFixture(t)
+	ctx, svc := f.e.ctx, f.e.svc
+	job, entries := binaryCopy(t, f)
+	// The live row changes after the job was created.
+	if err := f.e.routes.SetStoragePackageReady(ctx, "spk_bin", []routing.StoragePackageFile{{RelPath: "x", Size: 1, SHA256: strings.Repeat("f", 64)}}, `[]`, 1, 99); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || len(doc.Target.Copies) != 1 {
+		t.Fatalf("doc = %+v, %v", doc, err)
+	}
+	c := doc.Target.Copies[0]
+	if string(c.Entries) != entries || c.UnpackedBytes != 10 || c.Package.Kind != routing.StorageKindBinary || c.Package.Files[0].SHA256 != strings.Repeat("e", 64) {
+		t.Fatalf("copy = %+v", c)
+	}
+	// What the agent sends: the non-dir entries.
+	good := &AgentTransferJobResult{Path: "/opt/tool/1.0", Files: []AgentFileSpecDTO{
+		{RelPath: "bin/tool", Size: 7, SHA256: strings.Repeat("d", 64)},
+		{RelPath: "README", Size: 3, SHA256: strings.Repeat("0", 64)},
+	}}
+	for name, res := range map[string]*AgentTransferJobResult{
+		"directory entry": {Path: "/p", Files: append(slices.Clone(good.Files), AgentFileSpecDTO{RelPath: "bin", Size: 0})},
+		"archive file":    {Path: "/p", Files: []AgentFileSpecDTO{{RelPath: "tool.tar.gz", Size: 5, SHA256: strings.Repeat("e", 64)}}},
+		"wrong hash":      {Path: "/p", Files: []AgentFileSpecDTO{{RelPath: "bin/tool", Size: 7, SHA256: strings.Repeat("c", 64)}, good.Files[1]}},
+		"invalid hash":    {Path: "/p", Files: []AgentFileSpecDTO{good.Files[0], {RelPath: "README", Size: 3, SHA256: "zz"}}},
+		"unknown file":    {Path: "/p", Files: []AgentFileSpecDTO{good.Files[0], {RelPath: "other", Size: 3}}},
+		"file twice":      {Path: "/p", Files: []AgentFileSpecDTO{good.Files[0], good.Files[0]}},
+	} {
+		if msg := copyResultMismatch(job, res); msg == "" {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if msg := copyResultMismatch(job, good); msg != "" {
+		t.Fatalf("the agent's result was refused: %s", msg)
+	}
+	if accepted, err := svc.RecordTransferReport(ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: job.ID, Phase: "done", Result: good}}}); err != nil || len(accepted) != 1 {
+		t.Fatalf("accepted = %+v, %v", accepted, err)
+	}
+	if j, _ := f.e.routes.StorageJob(ctx, job.ID); j.State != routing.StorageJobDone {
+		t.Fatalf("job = %+v", j)
+	}
+}
+
+func TestRecordCopyOutcomeRejectsUnknownAndRepeatedFiles(t *testing.T) {
+	f := newCopyFixture(t)
+	job := copyJobOf(t, f, "spk_c", f.ai.ID)
+	for name, res := range map[string]*AgentTransferJobResult{
+		"unknown": {Path: "/p", Files: []AgentFileSpecDTO{{RelPath: "zzz", Size: 10, SHA256: strings.Repeat("a", 64)}}},
+		"twice":   {Path: "/p", Files: []AgentFileSpecDTO{copyDoneResult("p").Files[0], copyDoneResult("p").Files[0]}},
+	} {
+		if msg := copyResultMismatch(job, res); msg == "" {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+func TestDeleteRefusedByBusyJobCancelsNoCopies(t *testing.T) {
+	f := newCopyFixture(t)
+	ctx := f.e.ctx
+	job := copyJobOf(t, f, "spk_c", f.ai.ID)
+	hf := routing.StorageJob{ID: "sjb_hfb", Kind: routing.StorageJobHFImport, State: routing.StorageJobQueued, SourceServerID: f.st.ID, PackageID: "spk_c", PackageSnapshot: `{}`, CreatedAt: f.e.now}
+	if err := f.e.routes.CreateStorageJob(ctx, hf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.svc.DeleteStoragePackage(ctx, f.owner, f.st.ID, "spk_c"); !errors.Is(err, ErrStoragePackageBusy) {
+		t.Fatalf("delete = %v", err)
+	}
+	if j, _ := f.e.routes.StorageJob(ctx, job.ID); j.State != routing.StorageJobRunning {
+		t.Fatalf("the refused delete cancelled the copy: %s", j.State)
+	}
 }

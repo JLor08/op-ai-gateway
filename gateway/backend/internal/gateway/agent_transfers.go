@@ -62,6 +62,24 @@ func (s *Server) handleAgentTransfers(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apierror.Response("transfers.read_failed", "could not derive transfer document", ""))
 		return
 	}
+	// A document derived while the agent's declaration is unknown (after a
+	// gateway start, until its first telemetry sample) lacks a target section
+	// whatever the agent is, and one whose running copy cannot be derived
+	// yet (no earlier derivation after a restart) would omit it; an agent
+	// handed either deletes the staging of every copy. Held: 503, no
+	// document, no ETag. The agent keeps the document it applied on every
+	// status but 200 (transfer source Load); the ingest pushes once the
+	// declaration arrives (portal.AgentTransferDocumentDTO.AwaitsAgentFeatures).
+	if dto.AwaitsAgentFeatures {
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, apierror.Response("transfers.agent_features_pending", "transfers are held until the agent declares its features", ""))
+		return
+	}
+	if dto.AwaitsCopyDerivation {
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, apierror.Response("transfers.copy_derivation_pending", "transfers are held until a running copy can be derived", ""))
+		return
+	}
 	w.Header().Set("ETag", `"`+dto.ETag+`"`)
 	if etagMatches(r.Header.Get("If-None-Match"), dto.ETag) {
 		w.WriteHeader(http.StatusNotModified)
@@ -154,6 +172,10 @@ func (s *Server) pushTransferDocumentPass(serverID string) (sent bool) {
 	dto, err := s.Portal.AgentTransferDocument(ctx, serverID)
 	if err != nil {
 		slog.Debug("push transfer document: derive failed", "server_id", serverID, "err", err)
+		return false
+	}
+	if dto.AwaitsAgentFeatures || dto.AwaitsCopyDerivation {
+		slog.Debug("push transfer document: held", "server_id", serverID)
 		return false
 	}
 	b, err := json.Marshal(dto)

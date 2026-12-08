@@ -467,3 +467,74 @@ func TestIngestCapsOneCombinedCallPerSample(t *testing.T) {
 		t.Fatalf("calls = %+v, want one combined call per sample", rec.calls)
 	}
 }
+
+func TestAgentTransfersHeldWhileDeclarationUnknownOrCopyUnderivable(t *testing.T) {
+	srv := NewTestServer()
+	seedTestAgentToken(t, srv, "agt_transfers", transfersServerID, "transfers-secret")
+	fake := &fakePortalTransfers{doc: portal.AgentTransferDocumentDTO{ETag: "abc", AwaitsAgentFeatures: true}}
+	srv.Portal = fake
+	for name, tc := range map[string]struct {
+		doc  portal.AgentTransferDocumentDTO
+		code string
+	}{
+		"features unknown": {portal.AgentTransferDocumentDTO{ETag: "abc", AwaitsAgentFeatures: true}, "transfers.agent_features_pending"},
+		"copy held":        {portal.AgentTransferDocumentDTO{ETag: "abc", AwaitsCopyDerivation: true}, "transfers.copy_derivation_pending"},
+	} {
+		fake.doc = tc.doc
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, transfersRequest(http.MethodGet, "/api/agent/v1/transfers", "transfers-secret", "", nil))
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" || rec.Header().Get("ETag") != "" || !strings.Contains(rec.Body.String(), tc.code) {
+			t.Fatalf("%s: status %d, headers %v, body %s", name, rec.Code, rec.Header(), rec.Body.String())
+		}
+	}
+	// The held document is not pushed either.
+	srv.AgentFeatures.Set(transfersServerID, []string{portal.AgentFeatureStorageTarget})
+	conn := &agentStreamConn{out: make(chan []byte, agentStreamQueueCapacity)}
+	srv.AgentStreams.add(transfersServerID, conn)
+	srv.PushTransferDocument(transfersServerID)
+	if raw, ok := confirmNoFrameArrives(conn); ok {
+		t.Fatalf("a held document was pushed: %s", raw)
+	}
+}
+
+type transferDocOverride struct {
+	portal.API
+	doc portal.AgentTransferDocumentDTO
+}
+
+func (o *transferDocOverride) AgentTransferDocument(context.Context, string) (portal.AgentTransferDocumentDTO, error) {
+	return o.doc, nil
+}
+
+// The first sample after a gateway start makes the declaration known and
+// pushes the transfer document that was held until then; a repeat does not,
+// a flip of storage_target does.
+func TestIngestPushesTransferDocumentWhenDeclarationBecomesKnown(t *testing.T) {
+	ctx := context.Background()
+	srv := NewTestServer()
+	srv.Portal = &transferDocOverride{API: srv.Portal, doc: portal.AgentTransferDocumentDTO{ETag: "etag-k", Target: &portal.AgentTargetSectionDTO{Copies: []portal.AgentCopyJobDTO{}}}}
+	conn := &agentStreamConn{out: make(chan []byte, agentStreamQueueCapacity)}
+	srv.AgentStreams.add(transfersServerID, conn)
+	sample := func(features string) {
+		raw := `{"host":{"cpu_util_pct":1},"capabilities":{"features":` + features + `}}`
+		var req agentTelemetryRequest
+		if err := json.Unmarshal([]byte(raw), &req); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.ingestTelemetrySample(ctx, transfersServerID, req, json.RawMessage(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sample(`["storage_target"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("the sample that made the declaration known did not push the transfer document")
+	}
+	sample(`["storage_target"]`)
+	if raw, ok := confirmNoFrameArrives(conn); ok {
+		t.Fatalf("an unchanged declaration pushed: %s", raw)
+	}
+	sample(`["storage_target","storage_role"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a storage_role flip did not push")
+	}
+}

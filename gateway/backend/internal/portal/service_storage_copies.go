@@ -559,28 +559,126 @@ func (d copyDelivery) copyEntry(job routing.StorageJob) AgentCopyJobDTO {
 	}
 }
 
+// copyGoodEntry is what the last successful derivation of a copy produced
+// and where the current run of failures began (zero when none).
+type copyGoodEntry struct {
+	path   copyPath
+	secret string
+}
+
+// copyDerivation is the verdict of deriveCopyGraced: the delivery to serve
+// (fresh, or the last good one while a failure is within its grace), held
+// when the agents' documents must not be served at all (a failure with no
+// last good derivation to fall back on, within the grace), or code when the
+// job can no longer be delivered (the sweeper fails it with code).
+type copyDerivation struct {
+	d    copyDelivery
+	held bool
+	code string
+	msg  string
+}
+
+// transientCopyCode reports whether code comes from a reported value that
+// may heal: the listener not listening, a missing LAN address or certificate
+// row, an unopenable secret (a wrong sealing key at start).
+func transientCopyCode(code string) bool {
+	return code == CopyErrNoNetworkPath || code == CopyErrSecretUnavailable
+}
+
+// deriveCopyGraced is deriveCopy with the grace of R41. A fresh derivation
+// that succeeds is delivered and remembered (in memory, R32). One that fails
+// on a transient condition keeps delivering the last good one until the
+// failure has lasted CopyDerivationGrace; without a last good one (a gateway
+// restart) the documents are held for the same time. Only then, and at once
+// for a permanent condition (server deleted, snapshot invalid, no expiry),
+// does it return the code the sweeper fails the job with. The first failure
+// is measured in this process, so a restart restarts the grace (R20). The
+// secret is kept in memory only and never logged.
+func (s *Service) deriveCopyGraced(ctx context.Context, job routing.StorageJob, now time.Time) (copyDerivation, error) {
+	d, code, msg, err := s.deriveCopy(ctx, job)
+	if err != nil {
+		return copyDerivation{}, err
+	}
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	if code == "" {
+		if s.storage.copyGood == nil {
+			s.storage.copyGood = map[string]copyGoodEntry{}
+		}
+		s.storage.copyGood[job.ID] = copyGoodEntry{path: d.path, secret: d.secret}
+		delete(s.storage.copyFailSince, job.ID)
+		return copyDerivation{d: d}, nil
+	}
+	if !transientCopyCode(code) {
+		return copyDerivation{code: code, msg: msg}, nil
+	}
+	if s.storage.copyFailSince == nil {
+		s.storage.copyFailSince = map[string]time.Time{}
+	}
+	since, ok := s.storage.copyFailSince[job.ID]
+	if !ok {
+		since = now
+		s.storage.copyFailSince[job.ID] = since
+	}
+	if now.Sub(since) >= CopyDerivationGrace {
+		return copyDerivation{code: code, msg: msg}, nil
+	}
+	good, ok := s.storage.copyGood[job.ID]
+	if !ok {
+		return copyDerivation{held: true}, nil
+	}
+	snap, _ := parseStorageSnapshot(job) // deriveCopy parsed it already
+	return copyDerivation{d: copyDelivery{snap: snap, path: good.path, secret: good.secret, expires: job.ExpiresAt.UTC()}}, nil
+}
+
+// pruneCopyDerivations drops the remembered derivations of jobs that are no
+// longer active.
+func (s *Service) pruneCopyDerivations(active []routing.StorageJob) {
+	live := make(map[string]struct{}, len(active))
+	for _, j := range active {
+		live[j.ID] = struct{}{}
+	}
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	for id := range s.storage.copyGood {
+		if _, ok := live[id]; !ok {
+			delete(s.storage.copyGood, id)
+		}
+	}
+	for id := range s.storage.copyFailSince {
+		if _, ok := live[id]; !ok {
+			delete(s.storage.copyFailSince, id)
+		}
+	}
+}
+
 // targetSection is what a copy target has to pull: its running copies. A copy
-// that cannot be derived is omitted (the sweeper fails it). Read-only.
-func (s *Service) targetSection(ctx context.Context, serverID string) (*AgentTargetSectionDTO, error) {
+// that cannot be derived is omitted (the sweeper fails it), unless its
+// derivation is held (held: the whole document must not be served).
+// Read-only apart from the in-memory derivation memory.
+func (s *Service) targetSection(ctx context.Context, serverID string, now time.Time) (sec *AgentTargetSectionDTO, held bool, err error) {
 	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	sec := &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{}}
+	sec = &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{}}
 	for _, job := range jobs {
 		if job.Kind != routing.StorageJobCopy || job.State != routing.StorageJobRunning || job.TargetServerID != serverID {
 			continue
 		}
-		d, code, _, err := s.deriveCopy(ctx, job)
+		res, err := s.deriveCopyGraced(ctx, job, now)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		if code != "" {
-			continue
+		switch {
+		case res.held:
+			held = true
+		case res.code != "":
+		default:
+			sec.Copies = append(sec.Copies, res.d.copyEntry(job))
 		}
-		sec.Copies = append(sec.Copies, d.copyEntry(job))
 	}
-	return sec, nil
+	return sec, held, nil
 }
 
 // copyResultMismatch checks a target's done report against the job's
