@@ -365,3 +365,55 @@ func TestServeConcurrentMissesHashOnce(t *testing.T) {
 		t.Fatalf("codes %v, hashes %d; want 200,200 and one hash", codes, hashes.Load())
 	}
 }
+
+// TestServeGrantChangesDoNotDeadlockWithHashMisses runs Apply with changing
+// grants against requests that keep missing the hash memo; a lock-order
+// inversion between Server.mu and hashMu hangs it.
+func TestServeGrantChangesDoNotDeadlockWithHashMisses(t *testing.T) {
+	e := newServeEnv(t, []byte(strings.Repeat("z", 4096)))
+	p := filepath.Join(e.mod, "chat", "m", "f0.gguf")
+	exp := (*e.clock.Load()).Add(time.Hour)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { // grant churn
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				e.apply(e.grant("j", "k", exp, "127.0.0.1"))
+			} else {
+				e.apply()
+			}
+		}
+	}()
+	go func() { // cache misses: a new mtime every round
+		defer wg.Done()
+		for i := 1; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			mt := time.Now().Add(time.Duration(i) * time.Second)
+			_ = os.Chtimes(p, mt, mt)
+			func() {
+				defer func() { _ = recover() }() // a removed grant aborts the handler
+				e.get("GET", "j", "0", "k", "127.0.0.1")
+			}()
+		}
+	}()
+	time.Sleep(1500 * time.Millisecond)
+	close(stop)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("deadlock between Apply and hash cache misses")
+	}
+}

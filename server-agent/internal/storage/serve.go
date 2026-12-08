@@ -336,6 +336,15 @@ type hashEntry struct {
 // many requests miss at the same time. ctx only bounds this caller's wait.
 func (s *Server) fileHash(ctx context.Context, job string, root *os.Root, rel string, size, mtime int64) (string, error) {
 	key := hashKey{root: root.Name(), rel: rel}
+	// Lock order is mu, then hashMu: reserve the worker's wg slot under mu
+	// first and give it back if the entry turns out to exist.
+	s.mu.Lock()
+	if s.closing.Load() {
+		s.mu.Unlock()
+		return "", context.Canceled
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
 	s.hashMu.Lock()
 	e := s.hashes[key]
 	if e != nil && (e.size != size || e.mtime != mtime) {
@@ -344,18 +353,12 @@ func (s *Server) fileHash(ctx context.Context, job string, root *os.Root, rel st
 		e = nil
 	}
 	if e == nil {
-		s.mu.Lock()
-		if s.closing.Load() {
-			s.mu.Unlock()
-			s.hashMu.Unlock()
-			return "", context.Canceled
-		}
-		s.wg.Add(1)
-		s.mu.Unlock()
 		hctx, cancel := context.WithCancel(s.ctx)
 		e = &hashEntry{size: size, mtime: mtime, done: make(chan struct{}), cancel: cancel, jobs: map[string]struct{}{}}
 		s.hashes[key] = e
 		go s.runHash(hctx, key, e, root, rel)
+	} else {
+		s.wg.Done()
 	}
 	e.jobs[job] = struct{}{}
 	s.hashMu.Unlock()
