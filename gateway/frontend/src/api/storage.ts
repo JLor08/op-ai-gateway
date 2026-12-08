@@ -118,7 +118,7 @@ export interface StorageUploadRequest {
   // A model's category; '' for a binary.
   category: string;
   name: string;
-  // A binary's version (required); '' for a model (R25).
+  // A binary's version (required); '' for a model (models carry no version).
   version: string;
   // A binary's archive format; '' for a model.
   archive_format: StorageArchiveFormat | '';

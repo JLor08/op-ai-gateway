@@ -168,7 +168,7 @@ export function StorageUploadDialog({
       kind,
       category: kind === 'model' ? category : '',
       name,
-      // R25: a model has no version; R10: a binary's version is required.
+      // A model has no version; a binary's version is required.
       version: kind === 'binary' ? version : '',
       archive_format: kind === 'binary' && archive ? archive.format : '',
       files: list.map((f, i) => ({

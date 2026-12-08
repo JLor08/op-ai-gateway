@@ -13,3 +13,10 @@ export function formatBytes(n: number): string {
   }
   return `${v.toFixed(v < 10 ? 2 : 1)} ${units[i]}`;
 }
+
+// A disk capacity in GiB, or TiB from 1024 GiB on (one decimal), as the disk
+// telemetry views show volume sizes.
+export function formatDiskBytes(n: number): string {
+  const gib = n / 1024 ** 3;
+  return gib >= 1024 ? `${(gib / 1024).toFixed(1)} TiB` : `${gib.toFixed(1)} GiB`;
+}

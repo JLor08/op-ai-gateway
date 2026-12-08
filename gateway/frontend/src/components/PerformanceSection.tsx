@@ -8,6 +8,7 @@ import type { PortalApi, Translation } from './shared/types';
 import { Panel } from './shared/Panel';
 import { SelectField } from './shared/SelectField';
 import { usePolledFetch } from './shared/usePolledFetch';
+import { formatDiskBytes } from './shared/formatBytes';
 import { LineChart, type LineSeries } from './LineChart';
 import { chartColor } from './chartPalette';
 import { formatTsSeconds } from './activityColumns';
@@ -162,12 +163,6 @@ function latestDisks(points: PerfPoint[]): PerfDisk[] {
 }
 
 const UNRESOLVED_VOLUME_PREFIX = 'unresolved:';
-
-// GiB / TiB rendering of a disk capacity (one decimal).
-function formatDiskBytes(n: number): string {
-  const gib = n / 1024 ** 3;
-  return gib >= 1024 ? `${(gib / 1024).toFixed(1)} TiB` : `${gib.toFixed(1)} GiB`;
-}
 
 function diskKindLabel(t: Translation, kind: string): string {
   switch (kind) {

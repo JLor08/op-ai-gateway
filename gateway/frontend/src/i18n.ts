@@ -991,7 +991,7 @@ const de = {
   errorServerRoleRightMissing:
     'Dir fehlt das Recht für eine der Rollen dieses Servers (KI-Server bzw. Storage-Server verwalten).',
   errorServerRoleInUse:
-    'Die Rolle KI-Server kann nicht entfernt werden, solange der Server Anwendungen hat.',
+    'Die Rolle ist in Gebrauch: KI-Server, solange der Server Anwendungen hat; Storage-Server, solange Storage-Jobs dieses Servers laufen oder warten.',
   errorServerRolesEmpty: 'Ein Server braucht mindestens eine Rolle.',
   errorServerRoleUnknown: 'Unbekannte Server-Rolle.',
   errorResourceGroupStorageProvisionForbidden:
@@ -5108,7 +5108,6 @@ const de = {
   hfNoFileChosen: 'Wähle mindestens eine Datei.',
   hfImportDone: 'Der Import läuft. Den Fortschritt zeigt der Bereich „Jobs“.',
   hfClose: 'Schließen',
-  storageJobsTitle: 'Jobs',
   storageJobsActive: 'Aktive Jobs',
   storageJobsHistory: 'Verlauf',
   storageJobsNoneActive: 'Keine aktiven Jobs',
@@ -5225,14 +5224,24 @@ const de = {
     'Das Installationsverzeichnis des KI-Servers ist nicht lesbar; es wurde nichts gelöscht',
   errorStorageInstalledPackagesUnsupported:
     'Der Agent dieses KI-Servers meldet keine installierten Pakete',
+  errorStorageInstalledPackageNotFound: 'Das installierte Paket existiert nicht mehr',
+  errorStoragePackageNotFound: 'Das Paket existiert nicht mehr',
+  errorStorageUploadFailed: 'Der Upload konnte nicht verarbeitet werden',
+  errorStorageCatalogFailed: 'Der Paketkatalog konnte nicht geladen werden',
+  errorStorageHFFailed: 'Die Hugging-Face-Anfrage konnte nicht verarbeitet werden',
+  errorStorageInstalledFailed: 'Die installierten Pakete konnten nicht geladen werden',
+  errorStorageJobFailed: 'Die Jobs konnten nicht geladen werden',
+  errorStorageInvalidLimit: 'Das Limit muss eine nicht-negative ganze Zahl sein',
+  errorStorageDeleteFailed: 'Der Storage-Server konnte das Paket nicht löschen',
+  errorStoragePackagePathExists:
+    'Am Zielpfad des Pakets auf dem Storage-Server liegt bereits etwas',
   serverActionCopyJobs: 'Kopien und Installationen',
   installedPackagesTitle: 'Installierte Pakete',
-  installedPackagesJobsTitle: 'Kopier-Jobs',
   installedPackagesNone: 'Keine installierten Pakete.',
   installedPackagesUnsupported:
     'Der Agent dieses KI-Servers ist zu alt und meldet keine installierten Pakete. Bitte den Agent aktualisieren.',
   installedPackagesOptInBanner:
-    'Installierte Binaries laufen erst, wenn `runtime_allow_installed_binaries` auf dem Agent aktiviert ist.',
+    'Installierte Binaries laufen erst, wenn die Agent-Einstellung „runtime_allow_installed_binaries“ aktiviert ist.',
   installedPackagesColKind: 'Art',
   installedPackagesColCategory: 'Kategorie',
   installedPackagesColName: 'Name',
@@ -5252,6 +5261,7 @@ const de = {
     `${name} wird vom KI-Server entfernt. Es werden nur Dateien gelöscht, die der Agent selbst installiert hat; fremde Dateien bleiben erhalten.`,
   installedPackagesDeleteCancel: 'Abbrechen',
   installedPackagesDeleting: 'Wird gelöscht',
+  installedPackagesDeleted: 'Gelöscht, wird aus der Liste entfernt',
   installedPackagesDeleteFailed: 'Löschen fehlgeschlagen',
   installedPackagesRefresh: 'Aktualisieren',
   installedPackagesDisk: (free: string, total: string) => `Speicher: ${free} frei von ${total}`,
@@ -5904,7 +5914,8 @@ const en: PortalMessages = {
   errorServerOwnerInvalid: 'Invalid owner',
   errorServerRoleRightMissing:
     'You lack the right for one of this server roles (manage AI servers or storage servers).',
-  errorServerRoleInUse: 'The AI server role cannot be removed while the server has applications.',
+  errorServerRoleInUse:
+    'The role is in use: AI server while the server has applications; storage server while storage jobs of this server are running or queued.',
   errorServerRolesEmpty: 'A server needs at least one role.',
   errorServerRoleUnknown: 'Unknown server role.',
   errorResourceGroupStorageProvisionForbidden:
@@ -9829,7 +9840,6 @@ const en: PortalMessages = {
   hfNoFileChosen: 'Choose at least one file.',
   hfImportDone: 'The import is running. The “Jobs” view shows its progress.',
   hfClose: 'Close',
-  storageJobsTitle: 'Jobs',
   storageJobsActive: 'Active jobs',
   storageJobsHistory: 'History',
   storageJobsNoneActive: 'No active jobs',
@@ -9944,14 +9954,24 @@ const en: PortalMessages = {
     "The AI server's install ledger is not readable; nothing was deleted",
   errorStorageInstalledPackagesUnsupported:
     "This AI server's agent does not report installed packages",
+  errorStorageInstalledPackageNotFound: 'The installed package no longer exists',
+  errorStoragePackageNotFound: 'The package no longer exists',
+  errorStorageUploadFailed: 'The upload could not be processed',
+  errorStorageCatalogFailed: 'The package catalog could not be loaded',
+  errorStorageHFFailed: 'The Hugging Face request could not be processed',
+  errorStorageInstalledFailed: 'The installed packages could not be loaded',
+  errorStorageJobFailed: 'The jobs could not be loaded',
+  errorStorageInvalidLimit: 'The limit must be a non-negative integer',
+  errorStorageDeleteFailed: 'The storage server could not delete the package',
+  errorStoragePackagePathExists:
+    "Something already exists at the package's path on the storage server",
   serverActionCopyJobs: 'Copies and installations',
   installedPackagesTitle: 'Installed packages',
-  installedPackagesJobsTitle: 'Copy jobs',
   installedPackagesNone: 'No installed packages.',
   installedPackagesUnsupported:
     "This AI server's agent is too old and does not report installed packages. Please update the agent.",
   installedPackagesOptInBanner:
-    'Installed binaries only run once `runtime_allow_installed_binaries` is enabled on the agent.',
+    'Installed binaries only run once the agent setting "runtime_allow_installed_binaries" is enabled.',
   installedPackagesColKind: 'Kind',
   installedPackagesColCategory: 'Category',
   installedPackagesColName: 'Name',
@@ -9971,6 +9991,7 @@ const en: PortalMessages = {
     `${name} will be removed from the AI server. Only files the agent installed itself are deleted; foreign files are kept.`,
   installedPackagesDeleteCancel: 'Cancel',
   installedPackagesDeleting: 'Deleting',
+  installedPackagesDeleted: 'Deleted, leaving the list',
   installedPackagesDeleteFailed: 'Delete failed',
   installedPackagesRefresh: 'Refresh',
   installedPackagesDisk: (free: string, total: string) => `Storage: ${free} free of ${total}`,

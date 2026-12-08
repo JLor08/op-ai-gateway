@@ -130,6 +130,42 @@ describe('InstalledPackagesSection', () => {
     expect(await screen.findByText(t.installedPackagesNone)).toBeTruthy();
   });
 
+  it('shows a finished delete as done and keeps Delete disabled until the row is gone', async () => {
+    const done = list({ packages: [pkg({ delete_job: undefined })] });
+    // Every poll after the delete reports the finished delete (no delete_job,
+    // row still listed); the wait after it is held so the state can be seen.
+    const fn = vi.fn().mockResolvedValue(done);
+    let calls = 0;
+    let release: () => void = () => undefined;
+    const sleep = () => {
+      calls++;
+      if (calls < 2) return Promise.resolve();
+      return new Promise<void>((r) => {
+        release = r;
+      });
+    };
+    const api = setup({ listInstalledPackages: fn }, sleep);
+    const del = await screen.findByRole('button', { name: /^Löschen: / });
+    expect((del as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(del);
+    fireEvent.click(
+      within(await screen.findByRole('dialog')).getByRole('button', {
+        name: t.installedPackagesDelete,
+      }),
+    );
+    await waitFor(() => expect(api.deleteInstalledPackage).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(t.installedPackagesDeleted)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const after = screen.getByRole('button', { name: /^Löschen: / }) as HTMLButtonElement;
+    expect(after.disabled).toBe(true);
+    fireEvent.click(after);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(api.deleteInstalledPackage).toHaveBeenCalledTimes(1);
+    fn.mockResolvedValue(list({ packages: [] }));
+    release();
+    expect(await screen.findByText(t.installedPackagesNone)).toBeTruthy();
+  });
+
   it('shows the package-in-use refusal inline', async () => {
     setup({
       listInstalledPackages: vi.fn(async () =>

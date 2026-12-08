@@ -20,7 +20,7 @@ import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import type { InstalledPackage, InstalledPackages, PerfDisk } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
-import { formatBytes } from './shared/formatBytes';
+import { formatBytes, formatDiskBytes } from './shared/formatBytes';
 import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { Panel } from './shared/Panel';
@@ -53,9 +53,13 @@ function deleteSettledBad(p: InstalledPackage): boolean {
   return s === 'failed' || s === 'cancelled';
 }
 
-function formatDiskBytes(n: number): string {
-  const gib = n / 1024 ** 3;
-  return gib >= 1024 ? `${(gib / 1024).toFixed(1)} TiB` : `${gib.toFixed(1)} GiB`;
+// A delete finished (done) whose row has not gone yet: the next telemetry
+// sample removes it. The DTO drops a done delete_job, so a row whose delete
+// was started in this view and that shows neither an active nor a failed
+// delete is done too.
+function deleteDone(p: InstalledPackage, startedHere: boolean): boolean {
+  if (p.delete_job?.state === 'done') return true;
+  return startedHere && !deleteActive(p) && !deleteSettledBad(p);
 }
 
 // Volumes of the newest perf point that carries any (a loop: the TS lib
@@ -177,6 +181,7 @@ export function InstalledPackagesSection({
 
   const status = (p: InstalledPackage) => {
     if (deleteActive(p)) return t.installedPackagesDeleting;
+    if (deleteDone(p, deletedRef.current.has(p.install_job_id))) return t.installedPackagesDeleted;
     if (deleteSettledBad(p) && p.delete_job) {
       const j = p.delete_job;
       const msg = j.error_code ? formatChatRunErrorCode(j.error_code, t) : j.error_message;
@@ -234,7 +239,10 @@ export function InstalledPackagesSection({
               </TableHead>
               <TableBody>
                 {data.packages.map((p) => {
-                  const busy = deleteActive(p);
+                  // No second delete while one runs or a finished one's row
+                  // waits to vanish (it would only answer not-found).
+                  const busy =
+                    deleteActive(p) || deleteDone(p, deletedRef.current.has(p.install_job_id));
                   return (
                     <TableRow key={p.install_job_id} data-testid={`installed-${p.install_job_id}`}>
                       <TableCell>
