@@ -211,30 +211,56 @@ func TestPermitNonLedgerBinaryUnderInstallDirRefused(t *testing.T) {
 	}
 }
 
-// TestPermitUsesCacheWithoutRehash pins that a start after the prewarm costs
-// stats, not hashing: with every package file unreadable a rehash would fail,
-// yet Permit allows the start; once a file's mtime moves, the cache misses and
-// the (unreadable) file is reported changed.
-func TestPermitUsesCacheWithoutRehash(t *testing.T) {
+// TestPermitCacheMissesOnInodeChange pins the hash cache as Permit sees it on
+// Unix: warm starts pass, and any change to a package file's inode -- here a
+// chmod, which moves its change time but neither its size nor its mtime --
+// misses the cache, so the file is hashed again (and, unreadable, reported
+// changed). An in-place rewrite with the mtime set back is caught the same
+// way. That a warm start costs stats and no hashing is pinned by the
+// ledger's own TestVerifyUsesCacheWithoutRehash (it counts the hashes).
+func TestPermitCacheMissesOnInodeChange(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("needs POSIX permissions enforced (non-root)")
+		t.Skip("needs POSIX permissions enforced (non-root) and a change time in the cache key")
 	}
 	e := newInstalledEnv(t)
 	e.ledger.Prewarm(context.Background())
-	for _, f := range []string{e.exe, e.lib} {
-		if err := os.Chmod(f, 0); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(f, 0o644) })
-	}
 	p := e.policy(true)
 	for i := 0; i < 3; i++ {
 		if err := p.Permit(runtimectl.Spec{Binary: e.exe}); err != nil {
 			t.Fatalf("start %d with a warm cache: %v", i, err)
 		}
 	}
-	later := time.Now().Add(time.Hour)
-	if err := os.Chtimes(e.lib, later, later); err != nil {
+	before, err := os.Stat(e.lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // a change time distinct from the cached one
+	if err := os.Chmod(e.lib, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(e.lib, 0o644) })
+	if after, err := os.Lstat(e.lib); err != nil || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("setup: chmod must keep size and mtime: %v", err)
+	}
+	mustRefuseInstalled(t, e, p.Permit(runtimectl.Spec{Binary: e.exe}), "file changed")
+	if err := os.Chmod(e.lib, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Permit(runtimectl.Spec{Binary: e.exe}); err != nil {
+		t.Fatalf("readable again: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	f, err := os.OpenFile(e.lib, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("L"), 0); err != nil { // same size
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(e.lib, before.ModTime(), before.ModTime()); err != nil {
 		t.Fatal(err)
 	}
 	mustRefuseInstalled(t, e, p.Permit(runtimectl.Spec{Binary: e.exe}), "file changed")

@@ -123,7 +123,7 @@ func deleteDoc(deletes ...transfer.InstalledDelete) transfer.Document {
 }
 
 // TestInstallReconcilesToDoneAfterCrash: the installer records the install as
-// pending before the rename (R45); a crash between the rename and Commit
+// pending before the rename; a crash between the rename and Commit
 // leaves the pending record and the tree at the final path. The next
 // OpenLedger verifies and commits it, and the job -- still in the document --
 // then reports done with its result instead of install.target_exists.
@@ -505,8 +505,8 @@ func TestInstalledPackagesInventoryDelta(t *testing.T) {
 	}
 }
 
-// TestDeleteInstalledMarksBeforeAskingTheRuntime is the start/delete race
-// (R56): the runtime is asked which binaries are in use only after the record
+// TestDeleteInstalledMarksBeforeAskingTheRuntime is the start/delete race:
+// the runtime is asked which binaries are in use only after the record
 // is marked deleting, so a start whose Permit runs after that answer finds the
 // binary "not installed" and is refused. The runtime answers "nothing" on its
 // first call and would report the binary on any later one; the delete asks
@@ -576,7 +576,7 @@ func TestDeleteInstalledInUseClearsMark(t *testing.T) {
 	}
 }
 
-// TestDeleteInstalledKeepsCaseVariantForeignFiles (R57): on a case-insensitive
+// TestDeleteInstalledKeepsCaseVariantForeignFiles: on a case-insensitive
 // volume a foreign LIB.so that replaced the recorded lib.so, and a foreign
 // BIN/ that replaced the recorded bin/, resolve under the recorded spelling;
 // the delete compares names byte-exactly and leaves both. (On a case-sensitive
@@ -733,5 +733,53 @@ func TestDeleteInstalledUncheckableEntryKeepsRecord(t *testing.T) {
 	waitPhase(t, in, "del-2", transfer.PhaseDone)
 	if exists(rec.Path) {
 		t.Fatal("the retried delete did not remove the package")
+	}
+}
+
+// TestDeleteInstalledRefusesPackageDirSwappedBeforeOpen: a directory swapped
+// onto the package path between the exact-name checks and opening the
+// package root is not the checked directory (os.SameFile against the checked
+// Lstat), so nothing in it is removed and the record stays.
+func TestDeleteInstalledRefusesPackageDirSwappedBeforeOpen(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	rec := writePackage(t, e.bins, "job-1", time.Now())
+	if err := led.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	// A foreign tree with the recorded leaf names, outside the package.
+	foreign := filepath.Join(e.bins, "other", "v9")
+	if err := os.MkdirAll(filepath.Join(foreign, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{filepath.Join(foreign, "bin", "server"), filepath.Join(foreign, "lib.so")} {
+		if err := os.WriteFile(f, []byte("foreign"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in := ledgerInstaller(t, e, led, nil)
+	moved := filepath.Join(e.bins, "llama", "v1-moved")
+	in.beforePackageOpen = func() {
+		if err := os.Rename(rec.Path, moved); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(foreign, rec.Path); err != nil {
+			t.Error(err)
+		}
+	}
+	in.Apply(deleteDoc(transfer.InstalledDelete{JobID: "del-1", InstallJobID: "job-1"}))
+	if r := waitPhase(t, in, "del-1", transfer.PhaseFailed); r.ErrorCode != CodeIOFailed {
+		t.Fatalf("report = %+v", r)
+	}
+	for _, f := range []string{filepath.Join(rec.Path, "bin", "server"), filepath.Join(rec.Path, "lib.so")} {
+		if !exists(f) {
+			t.Errorf("a file of the swapped-in directory was removed: %s", f)
+		}
+	}
+	if _, ok := led.Committed("job-1"); !ok {
+		t.Fatal("record dropped though nothing was removed")
+	}
+	if _, _, ok := led.Lookup(filepath.Join(rec.Path, "bin", "server")); !ok {
+		t.Fatal("the deleting mark was left behind")
 	}
 }

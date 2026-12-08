@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"op-ai-server-agent/internal/resumable"
+	"op-ai-server-agent/internal/transfer"
 	"path"
 	"strconv"
 	"strings"
@@ -104,19 +105,17 @@ func plaintextAllowed(host string) bool {
 // against the gateway manifest. It is resumable: a re-run continues from the
 // checkpoints. Connection errors, 404 copy.grant_unknown and 5xx are retried
 // with backoff 2 s to 30 s until RetryBudget has passed without progress.
+// Every attempt dials the job's current source (endpointFor), so a source a
+// later document changed is used from the next attempt on.
 func (j *copyJob) pull(ctx context.Context) error {
 	if !j.Runnable() {
 		return &Error{Code: CodeSecretMissing, Err: errors.New("copy secret not available")}
 	}
-	src := j.spec.Source
-	if !src.TLS && !plaintextAllowed(src.Host) {
-		return &Error{Code: CodePlaintextRefused, Err: errors.New("plaintext copy source is neither mesh nor loopback")}
-	}
-	client, err := j.client()
+	ep, err := j.endpointFor(nil)
 	if err != nil {
 		return err
 	}
-	defer client.CloseIdleConnections()
+	defer func() { ep.client.CloseIdleConnections() }()
 	if err := j.root.MkdirAll(path.Join(stagingDir, j.spec.JobID), 0o700); err != nil {
 		return &Error{Code: CodeIOFailed, Err: err}
 	}
@@ -125,7 +124,7 @@ func (j *copyJob) pull(ctx context.Context) error {
 	j.mu.Unlock()
 	var before int64
 	for i, f := range j.spec.Package.Files {
-		if err := j.pullFile(ctx, client, i, before); err != nil {
+		if err := j.pullFile(ctx, &ep, i, before); err != nil {
 			return err
 		}
 		before += f.Size
@@ -136,8 +135,41 @@ func (j *copyJob) pull(ctx context.Context) error {
 	return nil
 }
 
-func (j *copyJob) client() (*http.Client, error) {
-	src := j.spec.Source
+// endpoint is a source endpoint and the HTTP client built for it.
+type endpoint struct {
+	src    transfer.SourceEndpoint
+	client *http.Client
+}
+
+// endpointFor returns cur while the job's source is unchanged, and otherwise
+// a client for the current source after the checks every source passes, the
+// admitted one and every later one alike: a valid port, plaintext only to a
+// mesh or loopback IP literal (copy.plaintext_refused, nothing dialed), TLS
+// only with a server name the certificate is verified against. The old
+// client's idle connections are closed, so no request reuses a connection to
+// the previous endpoint.
+func (j *copyJob) endpointFor(cur *endpoint) (*endpoint, error) {
+	src := j.source()
+	if cur != nil && cur.src == src {
+		return cur, nil
+	}
+	if src.Port < 1 || src.Port > 65535 {
+		return nil, &Error{Code: CodeInvalidJob, Err: errors.New("invalid source port")}
+	}
+	if !src.TLS && !plaintextAllowed(src.Host) {
+		return nil, &Error{Code: CodePlaintextRefused, Err: errors.New("plaintext copy source is neither mesh nor loopback")}
+	}
+	client, err := j.client(src)
+	if err != nil {
+		return nil, err
+	}
+	if cur != nil {
+		cur.client.CloseIdleConnections()
+	}
+	return &endpoint{src: src, client: client}, nil
+}
+
+func (j *copyJob) client(src transfer.SourceEndpoint) (*http.Client, error) {
 	tr := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
 		ResponseHeaderTimeout: headerTimeout,
@@ -166,8 +198,7 @@ func (j *copyJob) client() (*http.Client, error) {
 	}}, nil
 }
 
-func (j *copyJob) url(i int) string {
-	src := j.spec.Source
+func (j *copyJob) url(src transfer.SourceEndpoint, i int) string {
 	scheme := "http"
 	if src.TLS {
 		scheme = "https"
@@ -180,7 +211,7 @@ func (j *copyJob) url(i int) string {
 	return u.String()
 }
 
-func (j *copyJob) pullFile(ctx context.Context, client *http.Client, i int, before int64) error {
+func (j *copyJob) pullFile(ctx context.Context, ep **endpoint, i int, before int64) error {
 	spec := j.spec.Package.Files[i]
 	rel := j.stagedRel(i)
 	if err := j.root.MkdirAll(path.Dir(rel), 0o700); err != nil {
@@ -204,7 +235,12 @@ func (j *copyJob) pullFile(ctx context.Context, client *http.Client, i int, befo
 			return j.verify(f, rel, spec.SHA256)
 		}
 		start := f.Offset()
-		err := j.attempt(ctx, client, i, f, rel, before)
+		next, err := j.endpointFor(*ep)
+		if err != nil {
+			return err
+		}
+		*ep = next
+		err = j.attempt(ctx, next, i, f, rel, before)
 		if err == nil {
 			continue
 		}
@@ -253,11 +289,11 @@ type errBody struct {
 // attempt performs one request and streams its body into f. It returns nil
 // when the body ended (the caller re-checks the offset), a retryable error for
 // transient failures, and any other error as terminal.
-func (j *copyJob) attempt(ctx context.Context, client *http.Client, i int, f *resumable.File, rel string, before int64) (err error) {
+func (j *copyJob) attempt(ctx context.Context, ep *endpoint, i int, f *resumable.File, rel string, before int64) (err error) {
 	size := j.spec.Package.Files[i].Size
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	req, err := http.NewRequestWithContext(rctx, http.MethodGet, j.url(i), nil)
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, j.url(ep.src, i), nil)
 	if err != nil {
 		return &Error{Code: CodeInvalidJob, Err: err}
 	}
@@ -265,7 +301,7 @@ func (j *copyJob) attempt(ctx context.Context, client *http.Client, i int, f *re
 	if f.Offset() > 0 {
 		req.Header.Set("Range", "bytes="+strconv.FormatInt(f.Offset(), 10)+"-")
 	}
-	resp, err := client.Do(req)
+	resp, err := ep.client.Do(req)
 	if err != nil {
 		return classifyTransport(err)
 	}

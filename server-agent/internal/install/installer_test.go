@@ -7,6 +7,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -592,6 +593,82 @@ func TestCopyResumesAfterRestartWithRange(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(d.mod, "chat", "qwen3", "m.gguf"))
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("installed file differs: %v", err)
+	}
+}
+
+// TestRunningCopyAdoptsChangedSource: the gateway derives the source path
+// again on every document. A running copy whose source listener flipped from
+// plaintext to TLS (its first leaf arrived) continues from the new endpoint,
+// resuming the staged half with a range request, instead of retrying the old
+// plaintext endpoint until copy.source_unreachable.
+func TestRunningCopyAdoptsChangedSource(t *testing.T) {
+	pool, leaf := testCA(t)
+	data := []byte(strings.Repeat("0123456789", 300))
+	plain, plainSrv := newFakeSource(t)
+	plain.set("job-1", data)
+	plain.hold("job-1") // the plaintext run stalls after half the file
+	secure := &fakeSource{data: map[string][][]byte{}, held: map[string]chan struct{}{}}
+	secure.set("job-1", data)
+	tlsSrv := httptest.NewUnstartedServer(secure)
+	tlsSrv.TLS = &tls.Config{Certificates: []tls.Certificate{leaf}, MinVersion: tls.VersionTLS12}
+	tlsSrv.StartTLS()
+	t.Cleanup(tlsSrv.Close)
+	in, d := newLifecycle(t, Options{TLSConfig: func(name string) *tls.Config {
+		return &tls.Config{RootCAs: pool, ServerName: name, MinVersion: tls.VersionTLS12}
+	}})
+	in.sleep = func(ctx ctxDone, _ time.Duration) error { return ctxSleep(ctx, 5*time.Millisecond) }
+	job := modelCopy(t, plainSrv, "job-1", "qwen3", tfile{"m.gguf", data})
+	in.Apply(docOf(job))
+	half := int64(len(data) / 2)
+	waitFor(t, "half staged", func() bool {
+		r, _ := jobReport(in, "job-1")
+		return r.BytesDone == half
+	})
+
+	h, p := hostPort(t, tlsSrv.URL)
+	moved := job
+	moved.Source = transfer.SourceEndpoint{Host: h, Port: p, TLS: true, ServerName: "storage.test"}
+	in.Apply(docOf(moved))
+	plainSrv.CloseClientConnections() // the plaintext connection drops
+	waitPhase(t, in, "job-1", transfer.PhaseDone)
+
+	if got := secure.seenRanges(); len(got) != 1 || got[0] != "bytes="+strconv.FormatInt(half, 10)+"-" {
+		t.Fatalf("TLS endpoint requests = %q, want one range request from the staged offset", got)
+	}
+	if got := plain.seenRanges(); len(got) != 1 || got[0] != "" {
+		t.Fatalf("plaintext endpoint requests = %q, want only the first range-less one", got)
+	}
+	got, err := os.ReadFile(filepath.Join(d.mod, "chat", "qwen3", "m.gguf"))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("installed file differs: %v", err)
+	}
+}
+
+// TestQueuedCopyAdoptsChangedPort: a job waiting for a concurrency slot takes
+// the port of the latest document when it starts.
+func TestQueuedCopyAdoptsChangedPort(t *testing.T) {
+	src, srv := newFakeSource(t)
+	data := []byte("weights")
+	src.set("job-1", data)
+	src.set("job-2", data)
+	release := src.hold("job-1")
+	defer release()
+	in, d := newLifecycle(t, Options{MaxConcurrent: 1})
+	first := modelCopy(t, srv, "job-1", "a", tfile{"m.gguf", data})
+	queued := modelCopy(t, srv, "job-2", "b", tfile{"m.gguf", data})
+	queued.Source.Port = 1 // nothing listens there
+	in.Apply(docOf(first, queued))
+	waitFor(t, "job-1 transferring", func() bool {
+		r, _ := jobReport(in, "job-1")
+		return r.BytesDone > 0
+	})
+	_, p := hostPort(t, srv.URL)
+	queued.Source.Port = p
+	in.Apply(docOf(first, queued))
+	release()
+	waitPhase(t, in, "job-2", transfer.PhaseDone)
+	if !exists(filepath.Join(d.mod, "chat", "b", "m.gguf")) {
+		t.Fatal("queued job not installed")
 	}
 }
 

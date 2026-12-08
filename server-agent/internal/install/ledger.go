@@ -81,7 +81,8 @@ type lookupEntry struct {
 
 // cacheEntry keeps the FileInfo the hash was computed for, so a hit needs the
 // same file (os.SameFile: inode, or volume + file index), not just a file with
-// a matching size and mtime renamed over it.
+// a matching size and mtime renamed over it, and on Linux and macOS the same
+// change time (sameCachedFile).
 type cacheEntry struct {
 	fi  os.FileInfo
 	sha string
@@ -115,7 +116,7 @@ type Ledger struct {
 	index      map[string]lookupEntry
 	cache      map[string]cacheEntry
 	reconciled map[string]struct{}
-	// deleting marks committed records a delete is removing (R56): Lookup,
+	// deleting marks committed records a delete is removing: Lookup,
 	// and so VerifyInstalledBinary and the local policy's Permit, treat a
 	// marked record as not installed. In memory only; Remove clears it.
 	deleting map[string]struct{}
@@ -469,13 +470,15 @@ func (l *Ledger) notify() {
 	}
 }
 
-// Changed signals (latest wins, buffered 1) that the committed set changed;
+// Changed signals (latest wins, buffered 1) that the committed set changed,
+// or that a deleting mark was set or cleared (what Lookup answers changed);
 // Begin and Abort do not signal. It is one channel: with several consumers
 // only one of them would wake, so each consumer takes its own Subscribe.
 func (l *Ledger) Changed() <-chan struct{} { return l.changed }
 
 // Subscribe returns a new channel signalled (latest wins, buffered 1)
-// whenever the committed set changes, exactly like Changed. Each consumer of
+// whenever the committed set or a deleting mark changes, exactly like
+// Changed. Each consumer of
 // the ledger's changes (the installed-package inventory, the binary
 // inventory, the prewarm goroutine) takes its own, so none steals another's
 // wake-up. A new subscription starts unsignalled: a consumer reads the
@@ -606,8 +609,11 @@ func (l *Ledger) Committed(jobID string) (Record, bool) {
 }
 
 // Remove drops the job's committed (and any pending) record. Absent is not
-// an error.
+// an error. The job's deleting mark is cleared on every path (absent record,
+// failed write, success), so a mark never outlives the call that consumes
+// it; a failed write leaves the record as it was, findable again.
 func (l *Ledger) Remove(jobID string) error {
+	defer l.ClearDeleting(jobID)
 	l.mu.Lock()
 	has := false
 	for _, r := range append(append(append(append([]Record(nil), l.records...), l.pending...), l.dormant...), l.dormantP...) {
@@ -624,29 +630,42 @@ func (l *Ledger) Remove(jobID string) error {
 	}); err != nil {
 		return err
 	}
-	l.ClearDeleting(jobID)
 	return nil
 }
 
-// MarkDeleting marks jobID's committed record as being deleted (R56): until
+// MarkDeleting marks jobID's committed record as being deleted: until
 // ClearDeleting or Remove, Lookup and VerifyInstalledBinary answer "not
 // installed" for its files, so Permit refuses a start from the package and
 // the binary inventory does not probe it. A delete sets it before it asks the
 // runtime which binaries are in use: Permit and the exec of a start run in
 // one turn of the runtime's event loop, and that query is answered on the
 // same loop, so a start either ran before the answer (and is counted in use)
-// or is refused.
+// or is refused. Setting a mark that was not set signals the subscribers
+// (the binary inventory rescans and lists the package's binaries
+// allowed:false while it is being deleted).
 func (l *Ledger) MarkDeleting(jobID string) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, marked := l.deleting[jobID]; marked {
+		return
+	}
 	l.deleting[jobID] = struct{}{}
-	l.mu.Unlock()
+	l.notify()
 }
 
 // ClearDeleting removes jobID's deleting mark (absent is not an error).
+// Removing a mark that was set signals the subscribers, so after a refused
+// delete (install.package_in_use, a removal or record failure) the binary
+// inventory rescans at once and lists the package's binaries verified again
+// instead of allowed:false until its next periodic scan.
 func (l *Ledger) ClearDeleting(jobID string) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, marked := l.deleting[jobID]; !marked {
+		return
+	}
 	delete(l.deleting, jobID)
-	l.mu.Unlock()
+	l.notify()
 }
 
 // Records returns a copy of the committed records sorted by InstalledAt.
@@ -700,7 +719,7 @@ func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 	}
 	r := l.records[e.rec]
 	if _, marked := l.deleting[r.JobID]; marked {
-		return Record{}, RecordFile{}, false // being deleted: not installed (R56)
+		return Record{}, RecordFile{}, false // being deleted: not installed
 	}
 	return cloneRecord(r), r.Files[e.file], true
 }
@@ -762,14 +781,14 @@ func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) 
 
 // sameDirs reports whether every directory on the way from the binaries dir
 // to path's parent is the very directory at the same depth of recorded
-// (os.SameFile), R53. Lookup matched the two paths ASCII-case-insensitively
+// (os.SameFile). Lookup matched the two paths ASCII-case-insensitively
 // on Windows and macOS; on a case-sensitive volume (macOS case-sensitive
 // APFS, a Windows directory with per-directory case sensitivity) a folded
 // spelling can name a different directory holding a hardlink to the recorded
 // binary, and the loader would then resolve package-relative libraries from
 // that directory.
 // The binaries dir itself is compared with os.Stat (it may be a symlink the
-// operator configured, R54), every component below it with os.Lstat (a real
+// operator configured), every component below it with os.Lstat (a real
 // directory, never a link).
 //
 // A recorded component that is missing or not a real directory is the record's
@@ -853,9 +872,9 @@ func (l *Ledger) verifyTree(r Record, seed map[string]cacheEntry) error {
 }
 
 // checkTree enforces the package shape without following links: the install
-// dir is a directory (followed, R54), every directory below it down to the
+// dir is a directory (followed), every directory below it down to the
 // package is a real directory (not followed), and the package holds no file
-// whose exact on-disk name the record does not list (R55) and no symlink or
+// whose exact on-disk name the record does not list and no symlink or
 // special file (real directories, including empty archive directories, are
 // fine). A planted DLL or .so beside a verified binary would otherwise load
 // first.
@@ -871,7 +890,7 @@ func (l *Ledger) checkTree(r Record) error {
 	rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
 	cur := filepath.Clean(dir)
 	// The configured dir itself is followed (os.Stat): like runtime_allowed_dirs
-	// it is operator-trusted and may be a symlink (R54). Only what lies below
+	// it is operator-trusted and may be a symlink. Only what lies below
 	// it must be real directories.
 	if fi, err := os.Stat(cur); err != nil || !fi.IsDir() {
 		return ErrInstalledUnexpectedFile
@@ -886,13 +905,13 @@ func (l *Ledger) checkTree(r Record) error {
 			return ErrInstalledUnexpectedFile
 		}
 	}
-	// The listing is matched byte-exactly against the names the walk reports
-	// (R55): those are the real on-disk names, and the record was written
+	// The listing is matched byte-exactly against the names the walk reports:
+	// those are the real on-disk names, and the record was written
 	// from them. Folding here would let LIB.so stand in for a listed lib.so on
 	// a case-sensitive volume (macOS case-sensitive APFS, a Windows directory
 	// with per-directory case sensitivity), where they are two files and only
 	// the listed spelling is hashed. ASCII folding stays for the caller's path
-	// lookup only (R50).
+	// lookup only.
 	files := map[string]struct{}{}
 	for _, f := range r.Files {
 		files[filepath.FromSlash(f.RelPath)] = struct{}{}
@@ -918,7 +937,7 @@ func (l *Ledger) checkTree(r Record) error {
 		switch {
 		case d.IsDir():
 			// A real directory (WalkDir reports a symlink as a link, not a
-			// directory) carries no code, listed or not (R51a); any file in
+			// directory) carries no code, listed or not; any file in
 			// it is checked against the listing like every other entry.
 		case d.Type().IsRegular():
 			if _, ok := files[rel]; !ok {
@@ -931,9 +950,27 @@ func (l *Ledger) checkTree(r Record) error {
 	})
 }
 
+// sameCachedFile reports whether the file now observed (fi) is, as far as
+// the platform can tell, unchanged since its hash was cached (cached): the
+// same file (os.SameFile), the same size and mtime, and on Linux and macOS
+// the same inode change time. The change time is what makes a hit
+// trustworthy against an in-place rewrite whose mtime was restored: userland
+// can set the mtime, never the ctime. On Windows only size and mtime are
+// compared (its ChangeTime is settable), so there the hash cache -- like the
+// verification itself -- relies on the install dir being writable only by
+// the agent's account and administrators.
+func sameCachedFile(cached, fi os.FileInfo) bool {
+	if !os.SameFile(cached, fi) || cached.Size() != fi.Size() || !cached.ModTime().Equal(fi.ModTime()) {
+		return false
+	}
+	c1, ok1 := changeTime(cached)
+	c2, ok2 := changeTime(fi)
+	return ok1 == ok2 && c1 == c2
+}
+
 // checkFile verifies abs is a regular file (os.Lstat; symlinks are refused)
-// of f's size and SHA-256. With useCache a hit (same file by os.SameFile, same
-// size and mtime) skips the hashing; a miss hashes and stores the result. A
+// of f's size and SHA-256. With useCache a hit (sameCachedFile: same file,
+// size, mtime and, on Linux and macOS, change time) skips the hashing; a miss hashes and stores the result. A
 // non-nil seed receives the observed hash instead (reconcile).
 func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool, seed map[string]cacheEntry) error {
 	fi, err := os.Lstat(abs)
@@ -948,7 +985,7 @@ func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool, seed map[str
 		l.mu.Lock()
 		c, ok := l.cache[k]
 		l.mu.Unlock()
-		if ok && os.SameFile(c.fi, fi) && c.fi.Size() == fi.Size() && c.fi.ModTime().Equal(fi.ModTime()) {
+		if ok && sameCachedFile(c.fi, fi) {
 			if c.sha == f.SHA256 {
 				return nil
 			}

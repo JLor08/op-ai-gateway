@@ -145,7 +145,7 @@ func (s *Server) validateHFImport(j *hfImportJob) *jobFailure {
 		return invalid("a hugging face import is a model package")
 	}
 	if p.Version != "" {
-		// R25: a model's layout has no version; its key is (category, name).
+		// A model's layout has no version; its key is (category, name).
 		return invalid("a model package has no version")
 	}
 	rootName, pkgDir, err := packageDir(p.Kind, p.Category, p.Name, p.Version)

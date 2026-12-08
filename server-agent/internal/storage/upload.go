@@ -38,7 +38,7 @@ const (
 )
 
 // Error codes of the upload API and of upload job reports. The gateway relays
-// the API codes verbatim (R9).
+// the API codes verbatim.
 const (
 	errUploadSessionUnknown = "upload.session_unknown"
 	errUploadUnauthorized   = "upload.unauthorized"
@@ -220,7 +220,7 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 		return invalid("invalid package coordinates")
 	}
 	if p.Kind == pkgfmt.KindModel && p.Version != "" {
-		// R25: a model's layout has no version; its key is (category, name).
+		// A model's layout has no version; its key is (category, name).
 		return invalid("a model package has no version")
 	}
 	root, dir := s.rootFor(rootName)

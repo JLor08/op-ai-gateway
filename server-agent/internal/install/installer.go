@@ -69,6 +69,14 @@ type RecordFile struct {
 
 // Options configures an Installer. Empty BinariesDir or ModelsDir disables
 // that kind: jobs of it fail with copy.kind_not_configured.
+//
+// Both install dirs must be writable only by the agent's account (and
+// administrators). The verification of an installed binary before every
+// start (the ledger, with its hash cache) checks what is on disk at that
+// moment; a local account that can write into the dir could swap a verified
+// file before it is executed or loaded. New warns at startup when a dir is
+// group- or world-writable on Unix; on Windows the agent reads no ACLs and
+// the operator must set them.
 type Options struct {
 	BinariesDir   string
 	ModelsDir     string
@@ -85,7 +93,7 @@ type Options struct {
 	// storage server) so neither overcommits a volume the other writes to;
 	// Free and VolumeOf are then not used.
 	Reservations *diskspace.Reservations
-	// Ledger records every installation two-phase (Ruling R45): Begin before
+	// Ledger records every installation two-phase: Begin before
 	// the rename onto the final path, Commit after it, Abort when the rename
 	// is rolled back. A Begin or Commit error rolls the package back into
 	// staging and fails the job install.record_failed. It is also what a
@@ -123,13 +131,14 @@ type PackageLedger interface {
 	// deleting mark.
 	Remove(jobID string) error
 	// MarkDeleting makes jobID's committed record answer "not installed"
-	// (no start, no probe) until ClearDeleting or Remove (R56).
+	// (no start, no probe) until ClearDeleting or Remove.
 	MarkDeleting(jobID string)
 	// ClearDeleting removes jobID's deleting mark.
 	ClearDeleting(jobID string)
 	// Records returns the committed records, sorted by InstalledAt.
 	Records() []Record
-	// Subscribe returns a channel signalled when the committed set changes.
+	// Subscribe returns a channel signalled when the committed set or a
+	// deleting mark changes.
 	Subscribe() <-chan struct{}
 }
 
@@ -152,6 +161,10 @@ type Installer struct {
 	// afterRename is a test hook run right after the rename onto the final
 	// path (nil in production).
 	afterRename func()
+	// beforePackageOpen is a test hook run by a delete between checking the
+	// package path's components and opening the package root (nil in
+	// production).
+	beforePackageOpen func()
 
 	// installMu serialises the final-path re-check and rename of every
 	// worker, so two jobs for one final path can not both pass the check,
@@ -171,7 +184,7 @@ type Installer struct {
 	// Lock order: applyMu, then mu, then a copyJob's mu. installMu,
 	// Reservations' lock, inv.mu and the ledger's lock are leaves: installMu
 	// is never taken while holding mu, and under installMu only the ledger,
-	// the os.Root and (by a delete, R56) Options.BinariesInUse are called --
+	// the os.Root and (by a delete) Options.BinariesInUse are called --
 	// the runtime's event loop answering it takes only the ledger's lock.
 	//
 	// mu guards everything below.
@@ -220,9 +233,25 @@ func New(opts Options) (*Installer, error) {
 			return nil, fmt.Errorf("install: open %s dir: %w", kind, err)
 		}
 		in.roots[kind] = r
+		if writableByOthers(dir) {
+			// The setting, never the path: log lines may leave the host.
+			warnf("install: the install directory is writable by other accounts; "+
+				"a local writer could replace verified package files, so restrict it to the agent's account",
+				"setting", installDirSetting[kind])
+		}
 	}
 	return in, nil
 }
+
+// installDirSetting names each kind's install dir as the operator configures
+// it.
+var installDirSetting = map[string]string{
+	pkgfmt.KindBinary: "install_binaries_dir",
+	pkgfmt.KindModel:  "install_models_dir",
+}
+
+// warnf logs a startup warning (tests replace it).
+var warnf = slog.Warn
 
 func openInstallRoot(dir string) (*os.Root, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -305,6 +334,13 @@ type copyJob struct {
 	progress Progress
 	lastTick time.Time
 	tickDone int64
+	// src is the source endpoint the next request dials. It starts as the
+	// admitted spec's and is replaced (setSource) when a later document
+	// derives another path for the job: the gateway computes the source
+	// again on every document (TLS once the listener has its leaf, a new
+	// mesh or LAN address, another port). spec.Source is never read after
+	// admission.
+	src transfer.SourceEndpoint
 }
 
 // newCopyJob validates spec and binds it to the install dir of its kind.
@@ -356,7 +392,23 @@ func (in *Installer) newCopyJob(spec transfer.CopyJob) (*copyJob, error) {
 			return nil, &Error{Code: CodeInvalidJob, Err: errors.New("binary package needs one archive file of a known format")}
 		}
 	}
-	return &copyJob{in: in, spec: spec, root: root, progress: Progress{Phase: "queued", BytesTotal: total}}, nil
+	return &copyJob{in: in, spec: spec, root: root, src: spec.Source, progress: Progress{Phase: "queued", BytesTotal: total}}, nil
+}
+
+// source returns the endpoint the next request dials.
+func (j *copyJob) source() transfer.SourceEndpoint {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.src
+}
+
+// setSource replaces the endpoint the next request dials. A running pull
+// picks it up at its next attempt, after the same checks the admitted
+// endpoint passed (endpointFor).
+func (j *copyJob) setSource(src transfer.SourceEndpoint) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.src = src
 }
 
 // Runnable reports whether the job can be pulled. A copy whose secret is empty

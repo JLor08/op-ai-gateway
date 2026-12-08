@@ -593,3 +593,36 @@ func TestPullTLSNeedsServerName(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// TestPullRechecksChangedSource: a source that changes while the job runs is
+// subject to the same gates as the admitted one; a switch to a plaintext LAN
+// address is refused without dialing it.
+func TestPullRechecksChangedSource(t *testing.T) {
+	src, srv := newFakeSource(t)
+	data := []byte(strings.Repeat("abc", 200))
+	src.set("job-1", data)
+	src.hold("job-1")
+	in, _ := newInstaller(t, time.Minute, nil)
+	j, err := in.newCopyJob(jobFor(t, srv.URL, false, "", data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := make(chan error, 1)
+	go func() { res <- j.pull(context.Background()) }()
+	waitFor(t, "half staged", func() bool { return j.Report().BytesDone == int64(len(data)/2) })
+	_, p := hostPort(t, srv.URL)
+	j.setSource(transfer.SourceEndpoint{Host: "192.168.1.5", Port: p})
+	srv.CloseClientConnections()
+	if err := <-res; codeOf(err) != CodePlaintextRefused {
+		t.Fatalf("err = %v, want %s", err, CodePlaintextRefused)
+	}
+	if got := src.seenRanges(); len(got) != 1 {
+		t.Fatalf("requests = %q, want only the first", got)
+	}
+	// A TLS source without a server name is refused the same way.
+	j2, _ := in.newCopyJob(jobFor(t, srv.URL, false, "", []byte("x")))
+	j2.setSource(transfer.SourceEndpoint{Host: "127.0.0.1", Port: p, TLS: true})
+	if err := j2.pull(context.Background()); codeOf(err) != CodeInvalidJob {
+		t.Fatalf("TLS without server name: err = %v", err)
+	}
+}

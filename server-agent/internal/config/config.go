@@ -1376,8 +1376,8 @@ func (c Config) DiskDirs() []DiskDir {
 	return dirs
 }
 
-// validateDirOverlap refuses storage and install directories that overlap
-// (ruling R39). Both roles keep per-job staging under <dir>/.staging and each
+// validateDirOverlap refuses storage and install directories that overlap.
+// Both roles keep per-job staging under <dir>/.staging and each
 // one's first-document sweep removes every entry there that is not one of its
 // own jobs, so a storage dir and an install dir must never be equal or nested
 // in each other. Within one role equal dirs are fine (the role sweeps both

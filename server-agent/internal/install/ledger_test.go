@@ -860,7 +860,7 @@ func hardlinkTree(t *testing.T, rec Record, dst string) {
 	}
 }
 
-// TestVerifyRefusesFoldedDirectoryAlias pins R53: on a case-sensitive volume
+// TestVerifyRefusesFoldedDirectoryAlias: on a case-sensitive volume
 // under ASCII folding (macOS case-sensitive APFS, a Windows directory with
 // per-directory case sensitivity), a path whose directories only fold onto the
 // recorded ones names different directories. A hardlink to the recorded binary
@@ -922,7 +922,7 @@ func TestVerifyRefusesFoldedDirectoryAlias(t *testing.T) {
 		t.Fatalf("genuine path: %v %v", inst, err)
 	}
 
-	// R55: a case-variant file planted INSIDE the package folds onto a listed
+	// A case-variant file planted INSIDE the package folds onto a listed
 	// name but is a second file here; only the listed spelling is hashed, so
 	// the tree check must match on-disk names exactly. Same for a file in a
 	// case-variant directory (BIN/server beside bin/server).
@@ -948,7 +948,7 @@ func TestVerifyRefusesFoldedDirectoryAlias(t *testing.T) {
 	}
 }
 
-// TestVerifyFollowsSymlinkedInstallDirOnly pins R54: the configured install
+// TestVerifyFollowsSymlinkedInstallDirOnly: the configured install
 // dir is operator-trusted and may itself be a symlink; every component below
 // it must still be a real directory.
 func TestVerifyFollowsSymlinkedInstallDirOnly(t *testing.T) {
@@ -1037,7 +1037,7 @@ func TestRemoveStaleTempsMatchesByPrefix(t *testing.T) {
 	}
 }
 
-// TestLedgerDeletingMarkHidesRecord (R56): a marked record is not installed
+// TestLedgerDeletingMarkHidesRecord: a marked record is not installed
 // for Lookup/VerifyInstalledBinary until ClearDeleting or Remove.
 func TestLedgerDeletingMarkHidesRecord(t *testing.T) {
 	e := newLedgerEnv(t)
@@ -1070,5 +1070,60 @@ func TestLedgerDeletingMarkHidesRecord(t *testing.T) {
 	}
 	if _, _, ok := l.Lookup(bin); !ok {
 		t.Fatal("Remove did not clear the mark")
+	}
+}
+
+// TestLedgerRemoveClearsMarkOnEveryPath: Remove drops the deleting mark even
+// when there is no record to drop (the early return), so the mark never
+// outlives the call that consumes it.
+func TestLedgerRemoveClearsMarkOnEveryPath(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	l.MarkDeleting("j1") // no record for j1 yet
+	if err := l.Remove("j1"); err != nil {
+		t.Fatal(err)
+	}
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := l.Lookup(filepath.Join(rec.Path, "bin", "server")); !ok {
+		t.Fatal("a mark survived Remove's early return and hides the record")
+	}
+}
+
+// TestLedgerDeletingMarkNotifiesOnChange: setting or clearing a deleting mark
+// changes what Lookup answers, so subscribers (the binary inventory) are
+// woken, but only when the mark actually changed.
+func TestLedgerDeletingMarkNotifiesOnChange(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	sub := l.Subscribe()
+	signalled := func() bool {
+		select {
+		case <-sub:
+			return true
+		default:
+			return false
+		}
+	}
+	for _, step := range []struct {
+		name string
+		do   func()
+		want bool
+	}{
+		{"mark", func() { l.MarkDeleting("j1") }, true},
+		{"mark again", func() { l.MarkDeleting("j1") }, false},
+		{"clear", func() { l.ClearDeleting("j1") }, true},
+		{"clear again", func() { l.ClearDeleting("j1") }, false},
+	} {
+		step.do()
+		if got := signalled(); got != step.want {
+			t.Errorf("%s: signalled=%v, want %v", step.name, got, step.want)
+		}
 	}
 }

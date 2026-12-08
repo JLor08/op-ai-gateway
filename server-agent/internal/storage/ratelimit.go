@@ -17,8 +17,8 @@ const (
 	limiterChunk = 64 << 10
 )
 
-// rateLimiter is one token bucket shared by every served copy response (R26:
-// uploads and Hugging Face imports are not limited). Rate is mbps*125_000
+// rateLimiter is one token bucket shared by every served copy response
+// (uploads and Hugging Face imports are not limited). Rate is mbps*125_000
 // bytes/s. A nil *rateLimiter is "unlimited".
 type rateLimiter struct {
 	mu     sync.Mutex

@@ -144,13 +144,26 @@ func (in *Installer) Apply(doc transfer.Document) {
 	in.scheduleLocked()
 }
 
-// refreshLocked adopts the one field of a job's entry that may change while
-// it waits: the secret of a job that could not run without one (its sealed
-// cache entry was unreadable after a restart). A running or finished job
-// keeps the spec it was admitted with.
+// refreshLocked adopts the fields of a job's entry that may change while the
+// job is queued or running:
+//
+//   - its source endpoint, which the gateway derives again on every document
+//     (TLS once the storage listener has its first leaf, a new mesh or LAN
+//     address, another listen port). The pull reads it per request attempt,
+//     so a running job continues from the new endpoint at its next attempt,
+//     resuming its staged bytes with a range request; the plaintext,
+//     server-name and port checks run again on the new value (endpointFor);
+//   - the secret of a job that could not run without one (its sealed cache
+//     entry was unreadable after a restart), only while no worker runs.
+//
+// Everything else stays as admitted, and a finished job keeps its outcome.
 func refreshLocked(st *jobState, spec transfer.CopyJob) {
 	j := st.job
-	if j == nil || st.done != nil || st.terminal != nil || j.Runnable() || spec.Secret == "" {
+	if j == nil || st.terminal != nil {
+		return
+	}
+	j.setSource(spec.Source)
+	if st.done != nil || j.Runnable() || spec.Secret == "" {
 		return
 	}
 	j.spec.Secret = spec.Secret
@@ -229,9 +242,9 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 // committedResult is the done report of a job whose package the ledger
 // already holds as this very job's committed install at its final path: an
 // install that OpenLedger found pending after a crash between the rename and
-// Commit and committed after verifying the tree (Ledger.ReconciledAtOpen,
-// Ruling R45), or one that finished before a restart whose done report never
-// reached the gateway. Either way the tree at the final path is this job's
+// Commit and committed after verifying the tree (Ledger.ReconciledAtOpen),
+// or one that finished before a restart whose done report never reached the
+// gateway. Either way the tree at the final path is this job's
 // verified result, so the job reports done with it instead of
 // install.target_exists. The record must name exactly the final path the
 // spec computes to; anything else stays install.target_exists.

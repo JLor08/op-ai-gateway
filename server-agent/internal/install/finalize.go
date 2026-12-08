@@ -183,7 +183,7 @@ func (in *Installer) extract(ctx context.Context, st *jobState, tree string) err
 // install renames tree onto the final path. Under installMu it re-checks the
 // final path is absent (an existing one is never overwritten), records the
 // install as pending in the ledger (Begin), creates the parent inside the
-// root, renames, and commits the record (Commit), Ruling R45. A failed Begin
+// root, renames, and commits the record (Commit). A failed Begin
 // or Commit fails install.record_failed; a failed rename aborts the pending
 // record; a cancel or failed Commit after the rename rolls the tree back into
 // staging (removing a parent it created). It returns the absolute final path.
@@ -259,7 +259,7 @@ func (in *Installer) install(ctx context.Context, st *jobState, tree string, fil
 	// record. If the rename back fails (Windows: a file of the tree is held
 	// open) the tree is removed instead; whatever of it the removal could not
 	// delete keeps its pending record, so the next OpenLedger reconciles it:
-	// a complete, verified tree is committed (visible and deletable, R49),
+	// a complete, verified tree is committed (visible and deletable),
 	// anything else is dropped and left untouched.
 	rollback := func() {
 		if rerr := root.Rename(st.finalRel, tree); rerr != nil {

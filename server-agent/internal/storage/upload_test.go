@@ -463,7 +463,7 @@ func TestUploadNoSpaceFailsAtSessionStart(t *testing.T) {
 	}
 }
 
-// TestSharedReservationsCountOtherWriters pins R33: with an external tracker
+// TestSharedReservationsCountOtherWriters: with an external tracker
 // a claim made by another writer on the host (the copy-target installer) is
 // counted against the storage server's own jobs.
 func TestSharedReservationsCountOtherWriters(t *testing.T) {
