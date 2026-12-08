@@ -838,3 +838,21 @@ func TestFeaturesDeclareStorageTarget(t *testing.T) {
 	}
 	t.Fatal("Features does not declare storage_target")
 }
+
+func TestFeaturesDeclareRuntimeInstalledBinaries(t *testing.T) {
+	if FeatureRuntimeInstalledBinaries != "runtime_installed_binaries" {
+		t.Fatalf("FeatureRuntimeInstalledBinaries = %q, want the wire literal runtime_installed_binaries", FeatureRuntimeInstalledBinaries)
+	}
+	for _, f := range Features {
+		if f.Name == FeatureRuntimeInstalledBinaries {
+			if f.Since != "0.28.0" {
+				t.Fatalf("runtime_installed_binaries Since = %q, want 0.28.0", f.Since)
+			}
+			if !slices.Contains(FeatureNames(), FeatureRuntimeInstalledBinaries) {
+				t.Fatal("FeatureNames() does not carry runtime_installed_binaries")
+			}
+			return
+		}
+	}
+	t.Fatal("Features does not declare runtime_installed_binaries")
+}

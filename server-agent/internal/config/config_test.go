@@ -1166,6 +1166,40 @@ func TestRuntimeAllowBinaryDirsResolution(t *testing.T) {
 	}
 }
 
+// TestLoadRuntimeAllowInstalledBinaries proves the installed-binaries opt-in
+// follows the no-flag env > file > default(false) precedence of resolveBool,
+// and that it has no flag form (ADR-024: only the agent's own file or
+// environment can turn it on).
+func TestLoadRuntimeAllowInstalledBinaries(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noenv := func(string) string { return "" }
+	envOf := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES" {
+				return v
+			}
+			return ""
+		}
+	}
+
+	if cfg, err := Load(base, noenv); err != nil || cfg.RuntimeAllowInstalledBinaries {
+		t.Fatalf("default = %v (err %v), want false", cfg.RuntimeAllowInstalledBinaries, err)
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","runtime_allow_installed_binaries":true}`)
+	if cfg, err := Load([]string{"-config", path}, noenv); err != nil || !cfg.RuntimeAllowInstalledBinaries {
+		t.Fatalf("file = %v (err %v), want true", cfg.RuntimeAllowInstalledBinaries, err)
+	}
+	if cfg, err := Load(base, envOf("true")); err != nil || !cfg.RuntimeAllowInstalledBinaries {
+		t.Fatalf("env = %v (err %v), want true", cfg.RuntimeAllowInstalledBinaries, err)
+	}
+	if cfg, err := Load([]string{"-config", path}, envOf("false")); err != nil || cfg.RuntimeAllowInstalledBinaries {
+		t.Fatalf("env-over-file = %v (err %v), want false (env > file)", cfg.RuntimeAllowInstalledBinaries, err)
+	}
+	if _, err := Load(append(base, "-runtime-allow-installed-binaries"), noenv); err == nil {
+		t.Fatal("a flag form was accepted; the opt-in must be file or environment only")
+	}
+}
+
 // TestRuntimeCachePathPrecedence proves flag > env > file > the
 // next-to-binary default for RuntimeCachePath, mirroring the defaultConfigName
 // precedent (TestExplicitMissingConfigErrors's use of the executable() seam).

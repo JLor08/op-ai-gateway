@@ -261,6 +261,17 @@ type Config struct {
 	// restrictive (binary subtrees only), the same flip adding the first
 	// RuntimeAllowedDirs entry causes.
 	RuntimeAllowBinaryDirs bool
+	// RuntimeAllowInstalledBinaries, when true, lets the local policy permit a
+	// binary this agent installed through a verified copy job (the install
+	// ledger) without listing it in RuntimeAllowedBinaries -- but only while
+	// every file of its package still matches the ledger's hashes, checked
+	// before every start (internal/runtime.LocalPolicy.InstalledBinaries). It
+	// takes effect only together with InstallBinariesDir. Same operator-only
+	// provenance as the allowlists (ADR-024): it comes ONLY from this local
+	// file or environment, never from the gateway, and has no flag form.
+	// false (the default) leaves Permit exactly as it was, including refusing
+	// everything on an empty allowlist.
+	RuntimeAllowInstalledBinaries bool
 	// RuntimeWSLExe is the wsl.exe the agent launches WSL2-hosted model
 	// processes through (a spec whose execution.mode is "wsl"). Defaults to
 	// defaultWSLExe(): the Store-package location on Windows, empty elsewhere.
@@ -536,6 +547,8 @@ type fileConfig struct {
 	// so an absent key is distinguishable from an explicit false -- required by
 	// the reflection parity test and resolveBool's env>file precedence.
 	RuntimeAllowBinaryDirs *bool `json:"runtime_allow_binary_dirs"`
+	// RuntimeAllowInstalledBinaries: a pointer bool for the same reason.
+	RuntimeAllowInstalledBinaries *bool `json:"runtime_allow_installed_binaries"`
 	// The WSL launcher settings; see the matching Config fields. (The three
 	// removed WSL allowlist keys are detected by readConfigFile, not decoded.)
 	RuntimeWSLExe      string `json:"runtime_wsl_exe"`
@@ -686,6 +699,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		RuntimeAllowedDirs:            resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_DIRS"), file.RuntimeAllowedDirs),
 		RuntimeAllowedLogDirs:         resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_LOG_DIRS"), file.RuntimeAllowedLogDirs),
 		RuntimeAllowBinaryDirs:        resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_BINARY_DIRS"), file.RuntimeAllowBinaryDirs),
+		RuntimeAllowInstalledBinaries: resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES"), file.RuntimeAllowInstalledBinaries),
 		RuntimeWSLExe:                 resolveWSLExe(getenv("OP_AGENT_RUNTIME_WSL_EXE"), file.RuntimeWSLExe),
 		AgentKey:                      resolveTrimmed(getenv("OP_AGENT_AGENT_KEY"), file.AgentKey),
 		RuntimeWSLUser:                resolveTrimmed(getenv("OP_AGENT_RUNTIME_WSL_USER"), file.RuntimeWSLUser),

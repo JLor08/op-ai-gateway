@@ -132,6 +132,11 @@ type InstallCaps struct {
 	BinariesDir            bool `json:"binaries_dir"`
 	ModelsDir              bool `json:"models_dir"`
 	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	// AllowInstalledBinaries is the effective runtime_allow_installed_binaries
+	// opt-in: on AND an install binaries dir configured. Reported so the
+	// portal can say whether installed binaries may run here; the gateway can
+	// never change it.
+	AllowInstalledBinaries bool `json:"allow_installed_binaries"`
 }
 
 // StoragePackageInventory lists the files of one package found on disk.

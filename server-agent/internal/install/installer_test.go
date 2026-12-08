@@ -840,3 +840,27 @@ func TestFailedReadmissionLeavesStagingToPendingCleanup(t *testing.T) {
 	delete(in.removing, "job-1")
 	in.mu.Unlock()
 }
+
+// TestCapsReportEffectiveInstalledOptIn pins that the sample reports the
+// installed-binaries opt-in only where it can take effect: on AND a binaries
+// dir configured.
+func TestCapsReportEffectiveInstalledOptIn(t *testing.T) {
+	base := t.TempDir()
+	for name, c := range map[string]struct {
+		opts Options
+		want bool
+	}{
+		"on with binaries dir":    {Options{BinariesDir: filepath.Join(base, "b1"), AllowInstalledBinaries: true}, true},
+		"off with binaries dir":   {Options{BinariesDir: filepath.Join(base, "b2")}, false},
+		"on with models dir only": {Options{ModelsDir: filepath.Join(base, "m1"), AllowInstalledBinaries: true}, false},
+	} {
+		in, err := New(c.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := in.Caps().AllowInstalledBinaries; got != c.want {
+			t.Errorf("%s: AllowInstalledBinaries = %v, want %v", name, got, c.want)
+		}
+		in.Close()
+	}
+}

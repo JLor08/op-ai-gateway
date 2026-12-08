@@ -140,6 +140,7 @@ type wireInstallCaps struct {
 	BinariesDir            bool `json:"binaries_dir"`
 	ModelsDir              bool `json:"models_dir"`
 	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	AllowInstalledBinaries bool `json:"allow_installed_binaries"`
 }
 
 type wireStorageFile struct {
@@ -1137,12 +1138,30 @@ func TestSampleInstallWireShape(t *testing.T) {
 	s = Sample{AgentVersion: "0.1.0", Install: &InstallCaps{BinariesDir: true, MaxConcurrentTransfers: 3}}
 	s.Normalize()
 	raw, _ = json.Marshal(&s)
-	want := `"install":{"binaries_dir":true,"models_dir":false,"max_concurrent_transfers":3}`
+	want := `"install":{"binaries_dir":true,"models_dir":false,"max_concurrent_transfers":3,"allow_installed_binaries":false}`
 	if !bytes.Contains(raw, []byte(want)) {
 		t.Errorf("raw JSON missing %s; got %s", want, raw)
 	}
 	var got wireSample
 	if err := json.Unmarshal(raw, &got); err != nil || got.Install == nil || !got.Install.BinariesDir || got.Install.MaxConcurrentTransfers != 3 {
+		t.Errorf("round trip = %+v, %v", got.Install, err)
+	}
+}
+
+// TestSampleInstallCapsAllowInstalled pins the wire name of the effective
+// installed-binaries opt-in, which the portal banner reads.
+func TestSampleInstallCapsAllowInstalled(t *testing.T) {
+	s := Sample{AgentVersion: "0.1.0", Install: &InstallCaps{BinariesDir: true, AllowInstalledBinaries: true}}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !bytes.Contains(raw, []byte(`"allow_installed_binaries":true`)) {
+		t.Errorf("raw JSON missing allow_installed_binaries: %s", raw)
+	}
+	var got wireSample
+	if err := json.Unmarshal(raw, &got); err != nil || got.Install == nil || !got.Install.AllowInstalledBinaries {
 		t.Errorf("round trip = %+v, %v", got.Install, err)
 	}
 }

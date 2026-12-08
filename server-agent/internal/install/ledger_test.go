@@ -822,3 +822,192 @@ func TestLedgerRefusesUncleanRecord(t *testing.T) {
 		t.Fatalf("executable model: %v", err)
 	}
 }
+
+// caseSensitive reports whether dir's volume keeps "a" and "A" apart.
+func caseSensitive(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, "case-probe")
+	if err := os.WriteFile(probe, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(probe)
+	_, err := os.Lstat(filepath.Join(dir, "CASE-PROBE"))
+	return err != nil
+}
+
+// forceFold makes l compare paths ASCII-case-insensitively, as on Windows and
+// macOS, on whatever platform the test runs.
+func forceFold(l *Ledger) {
+	l.mu.Lock()
+	l.fold = true
+	l.rebuildLocked()
+	l.mu.Unlock()
+}
+
+// hardlinkTree recreates rec's package below dst with every file a hard link
+// to the recorded one, so each leaf is os.SameFile with the record while every
+// directory is a different one.
+func hardlinkTree(t *testing.T, rec Record, dst string) {
+	t.Helper()
+	for _, f := range rec.Files {
+		to := filepath.Join(dst, filepath.FromSlash(f.RelPath))
+		if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), to); err != nil {
+			t.Skipf("hardlinks unsupported here: %v", err)
+		}
+	}
+}
+
+// TestVerifyRefusesFoldedDirectoryAlias pins R53: on a case-sensitive volume
+// under ASCII folding (macOS case-sensitive APFS, a Windows directory with
+// per-directory case sensitivity), a path whose directories only fold onto the
+// recorded ones names different directories. A hardlink to the recorded binary
+// there is the very file, but the loader would resolve its libraries ($ORIGIN,
+// the application directory) from the alias directory, where a planted library
+// sits. Every directory component must be the recorded one.
+func TestVerifyRefusesFoldedDirectoryAlias(t *testing.T) {
+	e := newLedgerEnv(t)
+	if !caseSensitive(t, e.bins) {
+		t.Skip("case-insensitive file system: a folded spelling is the same directory")
+	}
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	forceFold(l)
+	exe := filepath.Join(rec.Path, "bin", "server")
+
+	// A sibling package directory above the package root: outside the tree
+	// checkTree walks, so only the component comparison can see it.
+	sibling := filepath.Join(e.bins, "LLAMA", "v1")
+	hardlinkTree(t, rec, sibling)
+	if err := os.Remove(filepath.Join(sibling, "lib.so")); err != nil { // unlink, never write through the hardlink
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sibling, "lib.so"), []byte("planted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The install dir itself under a folded spelling (a different directory).
+	foldedRoot := filepath.Join(filepath.Dir(e.bins), "BINS")
+	hardlinkTree(t, rec, filepath.Join(foldedRoot, "llama", "v1"))
+	// A folded component that is a symlink onto the recorded directory.
+	linkRoot := filepath.Join(e.bins, "Llama")
+	if err := os.Symlink(filepath.Join(e.bins, "llama"), linkRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, p := range map[string]string{
+		"hardlink in a folded sibling dir": filepath.Join(sibling, "bin", "server"),
+		"folded install dir":               filepath.Join(foldedRoot, "llama", "v1", "bin", "server"),
+		"folded symlinked component":       filepath.Join(linkRoot, "v1", "bin", "server"),
+	} {
+		if _, _, ok := l.Lookup(p); !ok {
+			t.Fatalf("%s: test setup: the path does not fold onto the record", name)
+		}
+		fi, err := os.Stat(p)
+		ri, _ := os.Stat(exe)
+		if err != nil || !os.SameFile(fi, ri) {
+			t.Fatalf("%s: test setup: not the recorded file (%v)", name, err)
+		}
+		if inst, err := l.VerifyInstalledBinary(p); inst || err != nil {
+			t.Errorf("%s: installed=%v err=%v, want false,nil", name, inst, err)
+		}
+	}
+	// The symlink planted inside the install dir is outside the package tree,
+	// so the genuine path still verifies.
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("genuine path: %v %v", inst, err)
+	}
+}
+
+// TestVerifyFollowsSymlinkedInstallDirOnly pins R54: the configured install
+// dir is operator-trusted and may itself be a symlink; every component below
+// it must still be a real directory.
+func TestVerifyFollowsSymlinkedInstallDirOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	root := t.TempDir()
+	data, bins, state := filepath.Join(root, "data"), filepath.Join(root, "bins"), filepath.Join(root, "state")
+	for _, d := range []string{data, state} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(data, bins); err != nil {
+		t.Fatal(err)
+	}
+	l := OpenLedger(filepath.Join(state, "ledger.json"), bins, "", t.Logf)
+	rec := writePackage(t, bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(rec.Path, "bin", "server")
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("genuine package under a symlinked install dir: %v %v", inst, err)
+	}
+	// A symlink below the install dir: the package's parent moved and linked.
+	if err := os.Rename(filepath.Join(data, "llama"), filepath.Join(data, "real")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(data, "real"), filepath.Join(data, "llama")); err != nil {
+		t.Fatal(err)
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || !errors.Is(err, ErrInstalledUnexpectedFile) {
+		t.Fatalf("symlink below the install dir: %v %v, want true, unexpected file", inst, err)
+	}
+}
+
+// TestLedgerMoveAsideNeverReplaces pins that every unusable ledger file is
+// kept under a name of its own, however close together they occur.
+func TestLedgerMoveAsideNeverReplaces(t *testing.T) {
+	e := newLedgerEnv(t)
+	want := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		body := "{corrupt " + string(rune('a'+i))
+		want[body] = true
+		if err := os.WriteFile(e.ledgerPath(), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = e.open(t)
+	}
+	m, _ := filepath.Glob(e.ledgerPath() + ".corrupt-*")
+	if len(m) != 3 {
+		t.Fatalf("asides = %v, want 3", m)
+	}
+	for _, p := range m {
+		raw, err := os.ReadFile(p)
+		if err != nil || !want[string(raw)] {
+			t.Fatalf("aside %s holds %q (%v)", p, raw, err)
+		}
+		delete(want, string(raw))
+	}
+}
+
+// TestRemoveStaleTempsMatchesByPrefix pins that stale temps are found by a
+// plain name prefix: glob metacharacters in the ledger's name neither hide its
+// temps nor make a foreign file match.
+func TestRemoveStaleTempsMatchesByPrefix(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "led[1].json")
+	ours := filepath.Join(dir, ".led[1].json.tmp-123")
+	foreign := filepath.Join(dir, ".led1.json.tmp-456") // what the glob "[1]" would match
+	other := filepath.Join(dir, "led[1].json.tmp-789")  // no leading dot: not a temp of ours
+	for _, p := range []string{ours, foreign, other} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removeStaleTemps(path)
+	if _, err := os.Lstat(ours); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale temp kept: %v", err)
+	}
+	for _, p := range []string{foreign, other} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s removed: %v", filepath.Base(p), err)
+		}
+	}
+}

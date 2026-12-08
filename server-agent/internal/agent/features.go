@@ -482,6 +482,15 @@ var Features = []Feature{
 	//
 	// Since is 0.28.0 (the branch's single bump).
 	{Name: FeatureStorageTarget, Since: "0.28.0"},
+	// runtime_installed_binaries: this agent can run a binary it installed
+	// through a verified copy job, under the agent-local opt-in
+	// runtime_allow_installed_binaries, re-verifying every file of the package
+	// against the install ledger before each start. Whether the opt-in is on
+	// travels in Sample.Install.AllowInstalledBinaries, not here: the registry
+	// is static.
+	//
+	// Since is 0.28.0 (the branch's single bump).
+	{Name: FeatureRuntimeInstalledBinaries, Since: "0.28.0"},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -534,6 +543,10 @@ const FeatureStorageRole = "storage_role"
 
 // FeatureStorageTarget names the storage_target feature (see its registry entry).
 const FeatureStorageTarget = "storage_target"
+
+// FeatureRuntimeInstalledBinaries names the runtime_installed_binaries feature
+// (see its registry entry).
+const FeatureRuntimeInstalledBinaries = "runtime_installed_binaries"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

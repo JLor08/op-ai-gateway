@@ -57,6 +57,7 @@ func (in *Installer) Caps() *sample.InstallCaps {
 		BinariesDir:            in.roots[pkgfmt.KindBinary] != nil,
 		ModelsDir:              in.roots[pkgfmt.KindModel] != nil,
 		MaxConcurrentTransfers: in.opts.MaxConcurrent,
+		AllowInstalledBinaries: in.opts.AllowInstalledBinaries && in.roots[pkgfmt.KindBinary] != nil,
 	}
 }
 

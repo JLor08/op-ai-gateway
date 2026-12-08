@@ -4,11 +4,13 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"path"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -370,7 +372,9 @@ type LocalPolicy struct {
 	// consult the rest. EMPTY (the default, meaning the operator has
 	// configured nothing) means NOTHING may start -- a deliberate hard
 	// refusal, not a permissive default: a freshly provisioned agent must
-	// not execute whatever the gateway happens to ask for.
+	// not execute whatever the gateway happens to ask for. The one exception
+	// is InstalledBinaries below (the operator's own opt-in): with it set, a
+	// verified installed binary may start even on an empty list.
 	AllowedBinaries []string
 	// AllowedDirs lists permitted work_dir prefixes. EMPTY means any
 	// work_dir is permitted (for native specs: no native entry; for a WSL
@@ -397,12 +401,73 @@ type LocalPolicy struct {
 	// adding the first AllowedDirs entry does. Same operator-only provenance as
 	// the two allowlists: it comes ONLY from the agent's own config.
 	AllowBinaryDirs bool
+	// InstalledBinaries, when non-nil, lets Permit allow a native binary that
+	// is not in AllowedBinaries because this agent installed it through a
+	// verified copy job: VerifyInstalledBinary must report it installed AND
+	// every file of its package unchanged (the install ledger's hashes). main
+	// sets it only when the operator turned runtime_allow_installed_binaries on
+	// AND install_binaries_dir is set AND the ledger opened; nil (the default)
+	// leaves Permit exactly as it was before the opt-in existed -- including
+	// the empty-allowlist refusal. It is never a typed-nil interface. Same
+	// operator-only provenance as the allowlists (ADR-024): nothing the gateway
+	// sends can set it or change what the verifier answers.
+	//
+	// Cost bound: Permit runs on the manager's event loop, and so does this
+	// verification. The ledger caches every file's hash by (file identity,
+	// size, mtime) and its prewarm goroutine keeps that cache hot, so a start
+	// normally costs a few stats per package file. A cold cache (a file just
+	// replaced, or a start racing the first prewarm) hashes the package once,
+	// on the loop: correctness first, bounded by one package's bytes.
+	InstalledBinaries InstalledBinaryVerifier
 	// WSL is the launcher configuration for specs that run inside a WSL2
 	// distribution (Spec.IsWSL): the wsl.exe and the user. WHICH binaries,
 	// distros and directories are permitted is not here but in the two lists
 	// above, as wsl://<distro>/<path> entries. Same operator-only provenance
 	// as everything else here.
 	WSL WSLPolicy
+}
+
+// InstalledBinaryVerifier answers whether a path is a binary this agent
+// installed through a verified copy job, and whether its package is still
+// exactly what was installed. It is implemented by *install.Ledger (wired in
+// main; this package does not import install).
+//
+// installed=false: the path is not an installed binary at all (nothing is
+// recorded at exactly that path, through exactly the recorded directories).
+// installed=true with a non-nil err: it is, but the package failed
+// verification; err may carry the failure class through a
+// ReasonClass() string method ("file missing", "file changed",
+// "unexpected file"). installed=true with err == nil: exec'ing the path
+// verbatim runs the verified package.
+type InstalledBinaryVerifier interface {
+	VerifyInstalledBinary(path string) (installed bool, err error)
+}
+
+// installedReasonClasses are the failure classes a refusal may name. A class
+// outside this set (or none) is reported as "verification error": the refusal
+// text never carries a verifier's own wording, which could hold a path.
+var installedReasonClasses = map[string]bool{"file missing": true, "file changed": true, "unexpected file": true}
+
+func installedReason(err error) string {
+	var rc interface{ ReasonClass() string }
+	if errors.As(err, &rc) && installedReasonClasses[rc.ReasonClass()] {
+		return rc.ReasonClass()
+	}
+	return "verification error"
+}
+
+// execRunsVerbatim reports whether os/exec runs an absolute binary path as
+// given on goos. On Windows exec.Command passes an absolute path through
+// lookExtensions, which for a name without an extension tries name.com,
+// name.exe, name.bat, ... -- a different file than the one verified. A name
+// with an extension is used as is (Go's hasExt rule, replicated here so it is
+// testable on every GOOS). Elsewhere an absolute path is never re-resolved.
+func execRunsVerbatim(binary, goos string) bool {
+	if goos != "windows" {
+		return true
+	}
+	i := strings.LastIndex(binary, ".")
+	return i >= 0 && strings.LastIndexAny(binary, `:\/`) < i
 }
 
 // WSLPolicy is the launcher configuration for WSL specs. The zero value refuses
@@ -454,6 +519,22 @@ func effectiveWorkDir(spec Spec) string {
 // the binary path or work_dir and the rule violated -- never a value from
 // spec.Env or spec.Args -- so it is always safe to log verbatim or surface
 // as a Status.LastError.Message alongside StateNotPermitted.
+//
+// Order for a native spec: (1) an empty native allowlist with no
+// InstalledBinaries refuses everything (unchanged); (2) the binary must be an
+// absolute path; (3) an exact AllowedBinaries match permits the binary; (4)
+// otherwise, with InstalledBinaries set, the binary must verify as an
+// installed one (permitInstalled) -- not installed is the ordinary
+// not-in-the-list refusal, a failed verification names
+// runtime_allow_installed_binaries and the failure class, never a path; (5)
+// then the RPC member and work_dir rules, where a verified installed binary's
+// directory counts like an allowlisted binary's (R2, R3).
+//
+// The manager execs exactly spec.Binary -- the string verified here -- with
+// no rewrite between Permit and exec (startProcess reads the same st.spec);
+// permitInstalled refuses a path that os/exec would re-resolve (Windows
+// extension lookup), so what runs is the verified file from the verified
+// directory.
 func (p LocalPolicy) Permit(spec Spec) error {
 	// A WSL spec is judged ONLY by its wsl:// entries (permitWSL): its binary
 	// is a path inside the distro, so the native entries (Windows or host
@@ -465,7 +546,7 @@ func (p LocalPolicy) Permit(spec Spec) error {
 	// a path inside a distro and can never permit a native binary or dir.
 	nativeBinaries, _ := splitAllowlist(p.AllowedBinaries)
 	nativeDirs, _ := splitAllowlist(p.AllowedDirs)
-	if len(nativeBinaries) == 0 {
+	if len(nativeBinaries) == 0 && p.InstalledBinaries == nil {
 		return fmt.Errorf("runtime: binary allowlist is empty, refusing to start %q (configure the agent's runtime_allowed_binaries / OP_AGENT_RUNTIME_ALLOWED_BINARIES)", spec.Binary)
 	}
 	// Absolute paths only -- this also closes the concrete bypass where a
@@ -486,8 +567,15 @@ func (p LocalPolicy) Permit(spec Spec) error {
 			break
 		}
 	}
+	installed := false
 	if !binaryAllowed {
-		return fmt.Errorf("runtime: binary %q is not in the allowed-binaries list", spec.Binary)
+		if p.InstalledBinaries == nil {
+			return fmt.Errorf("runtime: binary %q is not in the allowed-binaries list", spec.Binary)
+		}
+		if err := p.permitInstalled(spec.Binary); err != nil {
+			return err
+		}
+		installed = true
 	}
 
 	if spec.IsRPCServer() {
@@ -528,19 +616,46 @@ func (p LocalPolicy) Permit(spec Spec) error {
 	}
 	// The auto-added binary dirs are plain paths handed to the SAME withinDir
 	// subtree check R4's non-wildcard path uses, so R3 and R4 agree on
-	// semantics by construction. The native binary entries are guaranteed
-	// non-empty here (the empty-allowlist gate returned early above), so the
-	// toggle always has at least one dir to add. A non-absolute entry can never
-	// permit anything (it was skipped by the binary match above), so it
-	// contributes no dir.
+	// semantics by construction. The toggle always has at least one dir to
+	// add: the native binary entries are non-empty, or (with InstalledBinaries
+	// set and an empty allowlist) this spec's binary verified as installed. A
+	// non-absolute entry can never permit anything (it was skipped by the
+	// binary match above), so it contributes no dir. A verified installed
+	// binary's own directory is added like an allowlisted binary's: its trust
+	// comes from the ledger verification above instead of the list.
 	if p.AllowBinaryDirs {
 		for _, b := range nativeBinaries {
 			if filepath.IsAbs(b) && withinDir(spec.WorkDir, filepath.Dir(b)) {
 				return nil
 			}
 		}
+		if installed && withinDir(spec.WorkDir, filepath.Dir(spec.Binary)) {
+			return nil
+		}
 	}
 	return fmt.Errorf("runtime: work_dir %q is not within any allowed directory", spec.WorkDir)
+}
+
+// permitInstalled is Permit's installed-binary step (p.InstalledBinaries is
+// non-nil). A binary that is not an installed one gets the ordinary
+// not-in-the-list refusal, so an operator who never installed anything sees
+// what they always saw. A failed verification names the setting and the
+// failure class but never a path. A binary os/exec would not run verbatim
+// (an extension-less name on Windows) is not treated as installed: the file
+// exec would pick is not the one verified.
+func (p LocalPolicy) permitInstalled(binary string) error {
+	notListed := fmt.Errorf("runtime: binary %q is not in the allowed-binaries list", binary)
+	if !execRunsVerbatim(binary, goruntime.GOOS) {
+		return notListed
+	}
+	installed, err := p.InstalledBinaries.VerifyInstalledBinary(binary)
+	if !installed {
+		return notListed
+	}
+	if err != nil {
+		return fmt.Errorf("runtime: installed binary failed verification (runtime_allow_installed_binaries): %s", installedReason(err))
+	}
+	return nil
 }
 
 // permitWSL is Permit for a WSL spec. Check order: the operator configured WSL

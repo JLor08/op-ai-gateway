@@ -24,18 +24,30 @@ import (
 	"time"
 )
 
-// Typed, path-free verification failures of VerifyInstalledBinary.
+// Typed, path-free verification failures of VerifyInstalledBinary. Each
+// carries a short failure class (ReasonClass) the runtime's local policy puts
+// into its refusal message; neither the message nor the class holds a path.
 var (
 	// ErrInstalledFileMissing: a file the ledger lists for the package is gone.
-	ErrInstalledFileMissing = errors.New("an installed package file is missing")
+	ErrInstalledFileMissing error = &verifyError{"an installed package file is missing", "file missing"}
 	// ErrInstalledFileChanged: a listed file is not a regular file of the
 	// recorded size and SHA-256 any more.
-	ErrInstalledFileChanged = errors.New("an installed package file changed")
+	ErrInstalledFileChanged error = &verifyError{"an installed package file changed", "file changed"}
 	// ErrInstalledUnexpectedFile: the package tree holds an entry the record
-	// does not list (an extra file or directory, a symlink, a special file),
-	// or a directory component down to the package is not a real directory.
-	ErrInstalledUnexpectedFile = errors.New("an installed package holds an unexpected file")
+	// does not list (an extra file, a symlink, a special file), or a directory
+	// component down to the package is not a real directory.
+	ErrInstalledUnexpectedFile error = &verifyError{"an installed package holds an unexpected file", "unexpected file"}
 )
+
+// verifyError is a verification failure: a fixed message and its class.
+type verifyError struct{ msg, class string }
+
+func (e *verifyError) Error() string { return e.msg }
+
+// ReasonClass names the failure class ("file missing", "file changed",
+// "unexpected file") for a path-free refusal message. The runtime reads it
+// through an interface; it cannot import this package.
+func (e *verifyError) ReasonClass() string { return e.class }
 
 // Typed ledger write failures (path-free).
 var (
@@ -198,20 +210,49 @@ func (l *Ledger) load() (ledgerDoc, bool) {
 	return doc, true
 }
 
-// moveAside renames an unusable ledger file to <path>.corrupt-<unix> so the
-// next write cannot destroy it (forensics; a transient failure's records).
+// moveAside renames an unusable ledger file to a unique
+// <path>.corrupt-<unixnano>-<random> name so the next write cannot destroy it
+// (forensics; a transient failure's records). The name is reserved first
+// (os.CreateTemp creates it exclusively), so an earlier aside is never
+// replaced, however close together two of them happen.
 func (l *Ledger) moveAside() {
-	dst := fmt.Sprintf("%s.corrupt-%d", l.path, time.Now().Unix())
+	dir, base := filepath.Split(l.path)
+	if dir == "" {
+		dir = "."
+	}
+	slot, err := os.CreateTemp(dir, fmt.Sprintf("%s.corrupt-%d-*", base, time.Now().UnixNano()))
+	if err != nil {
+		l.logf("install ledger: the unusable file could not be moved aside")
+		return
+	}
+	dst := slot.Name()
+	_ = slot.Close()
+	// The rename replaces only the empty placeholder this call just created.
 	if err := os.Rename(l.path, dst); err != nil {
+		_ = os.Remove(dst)
 		l.logf("install ledger: the unusable file could not be moved aside")
 	}
 }
 
-// removeStaleTemps deletes temp files a crashed write left beside the ledger.
+// removeStaleTemps deletes temp files a crashed write left beside the ledger:
+// regular files whose name starts with ".<base>.tmp-" (writeLedgerAtomic's
+// pattern). The directory is read and the names compared as plain prefixes,
+// not as a glob: a ledger file name holding '[', '*' or '?' must neither miss
+// its temps nor match anything else.
 func removeStaleTemps(path string) {
-	m, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*"))
-	for _, f := range m {
-		_ = os.Remove(f)
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	prefix := "." + base + ".tmp-"
+	for _, e := range entries {
+		if e.Type().IsRegular() && strings.HasPrefix(e.Name(), prefix) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
 	}
 }
 
@@ -584,12 +625,19 @@ func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 
 // VerifyInstalledBinary reports whether path is an executable file of a
 // committed package under the binaries dir (installed=false otherwise: a
-// non-canonical path, a path outside the dir, an unlisted path, or a file that
-// is not the recorded one). If it is, the package must be exactly what the
-// record lists: the path is a regular file (no symlink) and the very file
-// recorded (os.SameFile), every directory down to the package is real, the
-// tree holds no unlisted entry, and every listed file is a regular file of the
-// recorded size and SHA-256. err is one of the typed Err values above.
+// non-canonical path, a path outside the dir, an unlisted path, or a path that
+// does not name the recorded file through the recorded directories). If it is,
+// the package must be exactly what the record lists: the path is a regular
+// file (no symlink) and the very file recorded (os.SameFile), every directory
+// on the way to it is the very directory recorded (sameDirs), every directory
+// down to the package is real, the tree holds no unlisted entry, and every
+// listed file is a regular file of the recorded size and SHA-256. err is one
+// of the typed Err values above.
+//
+// installed && err == nil therefore means: exec'ing path itself, verbatim,
+// runs the recorded file from the recorded directory, so whatever the loader
+// resolves beside it ($ORIGIN, the Windows application directory) is the
+// verified package. A caller must exec exactly path, never a re-resolved form.
 func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) {
 	rec, f, ok := l.Lookup(path)
 	if !ok {
@@ -607,6 +655,11 @@ func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) 
 	if err != nil {
 		return true, ErrInstalledFileMissing
 	}
+	if same, err := l.sameDirs(path, recorded); err != nil {
+		return true, err
+	} else if !same {
+		return false, nil // directories that only fold onto the recorded ones
+	}
 	if !os.SameFile(pfi, rfi) {
 		return false, nil // a different file under a name that only folds onto the record
 	}
@@ -616,6 +669,62 @@ func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) 
 	for _, f := range rec.Files {
 		if err := l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, true, nil); err != nil {
 			return true, err
+		}
+	}
+	return true, nil
+}
+
+// sameDirs reports whether every directory on the way from the binaries dir
+// to path's parent is the very directory at the same depth of recorded
+// (os.SameFile), R53. Lookup matched the two paths ASCII-case-insensitively
+// on Windows and macOS; on a case-sensitive volume (macOS case-sensitive
+// APFS, a Windows directory with per-directory case sensitivity) a folded
+// spelling can name a different directory holding a hardlink to the recorded
+// binary, and the loader would then resolve libraries from that directory.
+// The binaries dir itself is compared with os.Stat (it may be a symlink the
+// operator configured, R54), every component below it with os.Lstat (a real
+// directory, never a link).
+//
+// A recorded component that is missing or not a real directory is the record's
+// tree being damaged (installed, typed error); a caller-side component that
+// is not the recorded directory is a different path (same=false).
+func (l *Ledger) sameDirs(path, recorded string) (same bool, err error) {
+	base := filepath.Clean(l.binDir)
+	// Both paths are clean and fold onto each other below base, and ASCII
+	// folding keeps byte lengths, so both split at the same offsets.
+	if len(path) != len(recorded) || len(path) <= len(base) {
+		return false, nil
+	}
+	pa, ra := path[:len(base)], recorded[:len(base)]
+	pdi, perr := os.Stat(pa)
+	rdi, rerr := os.Stat(ra)
+	if rerr != nil {
+		return false, ErrInstalledFileMissing
+	}
+	if !rdi.IsDir() {
+		return false, ErrInstalledUnexpectedFile
+	}
+	if perr != nil || !os.SameFile(pdi, rdi) {
+		return false, nil
+	}
+	sep := string(filepath.Separator)
+	pparts := strings.Split(strings.TrimLeft(path[len(base):], sep), sep)
+	rparts := strings.Split(strings.TrimLeft(recorded[len(base):], sep), sep)
+	if len(pparts) != len(rparts) {
+		return false, nil
+	}
+	for i := 0; i < len(rparts)-1; i++ { // directories only; the caller compares the leaf
+		pa, ra = filepath.Join(pa, pparts[i]), filepath.Join(ra, rparts[i])
+		rdi, rerr := os.Lstat(ra)
+		if errors.Is(rerr, fs.ErrNotExist) {
+			return false, ErrInstalledFileMissing
+		}
+		if rerr != nil || !rdi.IsDir() { // Lstat: a symlinked component is not a directory
+			return false, ErrInstalledUnexpectedFile
+		}
+		pdi, perr := os.Lstat(pa)
+		if perr != nil || !pdi.IsDir() || !os.SameFile(pdi, rdi) {
+			return false, nil
 		}
 	}
 	return true, nil
@@ -656,8 +765,9 @@ func (l *Ledger) verifyTree(r Record, seed map[string]cacheEntry) error {
 	return nil
 }
 
-// checkTree enforces the package shape without following links: every
-// directory from the install dir down to the package is a real directory, and
+// checkTree enforces the package shape without following links: the install
+// dir is a directory (followed, R54), every directory below it down to the
+// package is a real directory (not followed), and
 // the package holds no file the record does not list and no symlink or special
 // file (real directories, including empty archive directories, are fine). A planted
 // DLL or .so beside a verified binary would otherwise load first.
@@ -672,7 +782,10 @@ func (l *Ledger) checkTree(r Record) error {
 	// ASCII folding keeps byte lengths, so the remainder is a plain slice.
 	rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
 	cur := filepath.Clean(dir)
-	if fi, err := os.Lstat(cur); err != nil || !fi.IsDir() {
+	// The configured dir itself is followed (os.Stat): like runtime_allowed_dirs
+	// it is operator-trusted and may be a symlink (R54). Only what lies below
+	// it must be real directories.
+	if fi, err := os.Stat(cur); err != nil || !fi.IsDir() {
 		return ErrInstalledUnexpectedFile
 	}
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {

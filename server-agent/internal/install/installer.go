@@ -84,8 +84,12 @@ type Options struct {
 	// moves the package back into staging and fails the job
 	// install.record_failed. nil = no-op.
 	OnInstalled func(Record) error
-	RetryBudget time.Duration
-	Now         func() time.Time
+	// AllowInstalledBinaries is the operator's runtime_allow_installed_binaries
+	// opt-in. The installer does not act on it; Caps reports it (effective
+	// only with a binaries dir) for the telemetry sample.
+	AllowInstalledBinaries bool
+	RetryBudget            time.Duration
+	Now                    func() time.Time
 }
 
 // Installer owns one os.Root per configured install dir.

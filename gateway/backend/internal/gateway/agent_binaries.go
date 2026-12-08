@@ -590,6 +590,16 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // (a spec that sets no work_dir still runs beside its binary either way).
   "runtime_allow_binary_dirs": false,
 
+  // When true, a binary this agent installed itself through a verified copy
+  // job may start without being listed in runtime_allowed_binaries -- but only
+  // while every file of its package (the binary and its libraries) still
+  // matches the hashes recorded at install time, checked before every start.
+  // Takes effect only together with install_binaries_dir. false (the default)
+  // permits nothing beyond runtime_allowed_binaries. Comes ONLY from this local
+  // file (or OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES); the gateway can never
+  // turn it on.
+  "runtime_allow_installed_binaries": false,
+
   // Path of the wsl.exe the agent launches WSL2-hosted model processes through
   // (a launch spec whose execution mode is "wsl"). Empty (the default) means
   // C:\Program Files\WSL\wsl.exe on Windows and "WSL not configured"

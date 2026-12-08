@@ -180,11 +180,22 @@ func main() {
 	// cfg.Validate and this process would have exited at startup
 	// otherwise.
 	featuresClient := runtimectl.NewFeaturesClient(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second))
+	// The install ledger records every package this agent installed; it
+	// lives in the agent's state directory (Validate keeps it out of the
+	// install/storage dirs). A corrupt file is an empty ledger. It is opened
+	// before the local policy because, under runtime_allow_installed_binaries,
+	// the policy verifies installed binaries against it.
+	var ledger *install.Ledger
+	if cfg.InstallConfigured() {
+		ledger = install.OpenLedger(cfg.InstallLedgerPath(), cfg.InstallBinariesDir, cfg.InstallModelsDir,
+			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
+	}
 	localPolicy := runtimectl.LocalPolicy{
-		AllowedBinaries: cfg.RuntimeAllowedBinaries,
-		AllowedDirs:     cfg.RuntimeAllowedDirs,
-		AllowedLogDirs:  cfg.RuntimeAllowedLogDirs,
-		AllowBinaryDirs: cfg.RuntimeAllowBinaryDirs,
+		AllowedBinaries:   cfg.RuntimeAllowedBinaries,
+		AllowedDirs:       cfg.RuntimeAllowedDirs,
+		AllowedLogDirs:    cfg.RuntimeAllowedLogDirs,
+		AllowBinaryDirs:   cfg.RuntimeAllowBinaryDirs,
+		InstalledBinaries: installedBinaryVerifier(cfg, ledger),
 		WSL: runtimectl.WSLPolicy{
 			Exe:  cfg.RuntimeWSLExe,
 			User: cfg.RuntimeWSLUser,
@@ -410,12 +421,7 @@ func main() {
 			deps.CertReloaders = append(deps.CertReloaders, storageSrv.ReloadCert)
 		}
 	}
-	if cfg.InstallConfigured() {
-		// The install ledger records every package this agent installed; it
-		// lives in the agent's state directory (Validate keeps it out of the
-		// install/storage dirs). A corrupt file is an empty ledger.
-		ledger := install.OpenLedger(cfg.InstallLedgerPath(), cfg.InstallBinariesDir, cfg.InstallModelsDir,
-			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
+	if ledger != nil {
 		prewarmCtx, stopPrewarm := context.WithCancel(context.Background())
 		defer stopPrewarm()
 		// One goroutine prewarms the binary hash cache, woken by a
@@ -428,13 +434,14 @@ func main() {
 			}
 		}
 		inst, err := install.New(install.Options{
-			BinariesDir:   cfg.InstallBinariesDir,
-			ModelsDir:     cfg.InstallModelsDir,
-			MaxConcurrent: cfg.StorageMaxConcurrentTransfers,
-			TLSConfig:     trustStore.ClientTLSConfig,
-			Free:          diskspace.Free,
-			VolumeOf:      diskspace.VolumeOf,
-			Reservations:  sharedSpace,
+			BinariesDir:            cfg.InstallBinariesDir,
+			ModelsDir:              cfg.InstallModelsDir,
+			MaxConcurrent:          cfg.StorageMaxConcurrentTransfers,
+			TLSConfig:              trustStore.ClientTLSConfig,
+			Free:                   diskspace.Free,
+			VolumeOf:               diskspace.VolumeOf,
+			Reservations:           sharedSpace,
+			AllowInstalledBinaries: cfg.RuntimeAllowInstalledBinaries,
 			OnInstalled: func(r install.Record) error {
 				if err := ledger.Add(r); err != nil {
 					return err
@@ -614,6 +621,18 @@ func collectorNames(gpus []collector.GPUCollector) []string {
 // set only until the first host info names a GPU; from then on the vendors of
 // the reported GPUs stand (runtime topology), so an installed but GPU-less
 // tool never makes the host look mixed.
+// installedBinaryVerifier is the local policy's InstalledBinaries: the ledger
+// when the operator turned runtime_allow_installed_binaries on AND an install
+// binaries dir is configured AND the ledger opened; an untyped nil otherwise
+// (never a typed-nil interface, which Permit would take for a verifier and
+// call). Nothing the gateway sends reaches this decision (ADR-024).
+func installedBinaryVerifier(cfg config.Config, ledger *install.Ledger) runtimectl.InstalledBinaryVerifier {
+	if !cfg.RuntimeAllowInstalledBinaries || cfg.InstallBinariesDir == "" || ledger == nil {
+		return nil
+	}
+	return ledger
+}
+
 func runtimeGPUVendors(gpus []collector.GPUCollector) runtimectl.GPUVendors {
 	var out runtimectl.GPUVendors
 	for _, g := range gpus {
@@ -730,6 +749,7 @@ func resolvedConfigAttrs(cfg config.Config) []any {
 		"runtime_allowed_dirs", len(cfg.RuntimeAllowedDirs),
 		"runtime_allowed_log_dirs", len(cfg.RuntimeAllowedLogDirs),
 		"runtime_allow_binary_dirs", cfg.RuntimeAllowBinaryDirs,
+		"runtime_allow_installed_binaries", cfg.RuntimeAllowInstalledBinaries,
 		"storage_binaries_dir", cfg.StorageBinariesDir,
 		"storage_models_dir", cfg.StorageModelsDir,
 		"install_binaries_dir", cfg.InstallBinariesDir,
