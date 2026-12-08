@@ -123,7 +123,7 @@ func readStaged(t *testing.T, dir, rel string) []byte {
 	return b
 }
 
-const stagedA = ".staging/job-1/files/sub/a.gguf"
+const stagedA = ".staging/job-1/files/0"
 
 func codeOf(err error) string {
 	var e *Error
@@ -145,7 +145,7 @@ func TestPullResumesWithRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	half := len(data) / 2
-	if err := j.root.MkdirAll(".staging/job-1/files/sub", 0o700); err != nil {
+	if err := j.root.MkdirAll(".staging/job-1/files", 0o700); err != nil {
 		t.Fatal(err)
 	}
 	f, err := resumable.OpenIn(j.root, stagedA)
@@ -216,7 +216,7 @@ func TestPullRestartsOn200ToRange(t *testing.T) {
 	defer srv.Close()
 	in, dir := newInstaller(t, time.Minute, nil)
 	j, _ := in.newCopyJob(jobFor(t, srv.URL, false, "", data))
-	_ = j.root.MkdirAll(".staging/job-1/files/sub", 0o700)
+	_ = j.root.MkdirAll(".staging/job-1/files", 0o700)
 	f, _ := resumable.OpenIn(j.root, stagedA)
 	_, _ = f.Write(data[:100])
 	_ = f.Checkpoint()
@@ -424,5 +424,172 @@ func TestPullBinaryStagesArchive(t *testing.T) {
 	}
 	if string(readStaged(t, dir, ".staging/job-1/archive.tar.gz")) != string(data) {
 		t.Fatal("archive content differs")
+	}
+}
+
+// stall flushes headers (and optionally some body) and then blocks until the
+// client gives up.
+func stall(w http.ResponseWriter, r *http.Request, status int, body []byte) {
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+	w.(http.Flusher).Flush()
+	select {
+	case <-r.Context().Done():
+	case <-time.After(10 * time.Second):
+	}
+}
+
+func TestPullCollidingCheckpointNamesStayIsolated(t *testing.T) {
+	a := []byte(strings.Repeat("A", 1000))
+	b := []byte("0123456789")
+	datas := [][]byte{a, b}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		i, _ := strconv.Atoi(r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
+		serve(datas[i], true, nil, nil)(w, r)
+	}))
+	defer srv.Close()
+	in, dir := newInstaller(t, time.Minute, nil)
+	spec := jobFor(t, srv.URL, false, "", a)
+	spec.Package.Files = []transfer.FileSpec{
+		{RelPath: "a", Size: int64(len(a)), SHA256: sha(a)},
+		{RelPath: "a.state", Size: int64(len(b)), SHA256: sha(b)},
+	}
+	j, err := in.newCopyJob(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Interrupted: half of file 0 staged and checkpointed.
+	_ = j.root.MkdirAll(".staging/job-1/files", 0o700)
+	f, _ := resumable.OpenIn(j.root, j.stagedRel(0))
+	_, _ = f.Write(a[:400])
+	_ = f.Checkpoint()
+	_ = f.Close()
+	for round := 0; round < 2; round++ { // second round is a resume
+		if err := j.pull(context.Background()); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		for i, sf := range j.stagedFiles() {
+			if got := sha(readStaged(t, dir, sf.Staged)); got != spec.Package.Files[i].SHA256 {
+				t.Fatalf("round %d file %d (%s) hash %s", round, i, sf.RelPath, got)
+			}
+		}
+	}
+}
+
+func TestNewCopyJobRefusesBadManifest(t *testing.T) {
+	in, _ := newInstaller(t, time.Minute, nil)
+	base := jobFor(t, "http://127.0.0.1:9", false, "", []byte("x"))
+	mut := map[string]func(*transfer.CopyJob){
+		"duplicate case-folded": func(c *transfer.CopyJob) {
+			c.Package.Files = append(c.Package.Files, transfer.FileSpec{RelPath: "SUB/A.gguf", Size: 1, SHA256: sha([]byte("x"))})
+		},
+		"uppercase sha": func(c *transfer.CopyJob) { c.Package.Files[0].SHA256 = strings.ToUpper(c.Package.Files[0].SHA256) },
+		"short sha":     func(c *transfer.CopyJob) { c.Package.Files[0].SHA256 = "abc" },
+		"port 0":        func(c *transfer.CopyJob) { c.Source.Port = 0 },
+		"port 70000":    func(c *transfer.CopyJob) { c.Source.Port = 70000 },
+	}
+	for name, m := range mut {
+		spec := base
+		spec.Package.Files = append([]transfer.FileSpec(nil), base.Package.Files...)
+		m(&spec)
+		if _, err := in.newCopyJob(spec); codeOf(err) != CodeInvalidJob {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestPullRefusesRedirect(t *testing.T) {
+	var second atomic.Int32
+	var leaked atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		second.Add(1)
+		if r.Header.Get("Authorization") != "" {
+			leaked.Store(true)
+		}
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/x", http.StatusFound)
+	}))
+	defer srv.Close()
+	in, _ := newInstaller(t, time.Minute, nil)
+	j, _ := in.newCopyJob(jobFor(t, srv.URL, false, "", []byte("x")))
+	if err := j.pull(context.Background()); codeOf(err) != CodeRefused {
+		t.Fatalf("err = %v", err)
+	}
+	if second.Load() != 0 || leaked.Load() {
+		t.Fatalf("redirect followed: hits=%d leaked=%v", second.Load(), leaked.Load())
+	}
+}
+
+func TestPullErrorBodyStallIsBoundedAndRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stall(w, r, http.StatusNotFound, []byte(`{"code":"copy.grant_`))
+	}))
+	defer srv.Close()
+	in, _ := newInstaller(t, 50*time.Millisecond, nil)
+	in.watchdog = 100 * time.Millisecond
+	j, _ := in.newCopyJob(jobFor(t, srv.URL, false, "", []byte("x")))
+	start := time.Now()
+	err := j.pull(context.Background())
+	if codeOf(err) != CodeSourceUnreach || time.Since(start) > 5*time.Second {
+		t.Fatalf("err = %v after %v", err, time.Since(start))
+	}
+}
+
+func TestPullBodyWatchdogResumes(t *testing.T) {
+	data := []byte(strings.Repeat("xyz", 100))
+	var calls atomic.Int32
+	ok := serve(data, true, nil, nil)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			stall(w, r, http.StatusOK, data[:120])
+			return
+		}
+		ok(w, r)
+	}))
+	defer srv.Close()
+	in, _ := newInstaller(t, time.Minute, nil)
+	in.watchdog = 100 * time.Millisecond
+	j, _ := in.newCopyJob(jobFor(t, srv.URL, false, "", data))
+	if err := j.pull(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d", calls.Load())
+	}
+}
+
+func TestPullRejectsBadContentRange(t *testing.T) {
+	data := []byte(strings.Repeat("q", 100))
+	for name, tc := range map[string]struct{ header, want string }{
+		"wrong start": {"bytes 0-99/100", CodeBadResponse},
+		"wrong total": {"bytes 50-99/200", CodeSourceChanged},
+		"wrong end":   {"bytes 50-60/100", CodeSourceChanged},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Range", tc.header)
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(data[50:])
+		}))
+		in, _ := newInstaller(t, time.Minute, nil)
+		j, _ := in.newCopyJob(jobFor(t, srv.URL, false, "", data))
+		_ = j.root.MkdirAll(".staging/job-1/files", 0o700)
+		f, _ := resumable.OpenIn(j.root, stagedA)
+		_, _ = f.Write(data[:50])
+		_ = f.Checkpoint()
+		_ = f.Close()
+		if err := j.pull(context.Background()); codeOf(err) != tc.want {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		srv.Close()
+	}
+}
+
+func TestPullTLSNeedsServerName(t *testing.T) {
+	in, _ := newInstaller(t, time.Minute, func(string) *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS12} })
+	j, _ := in.newCopyJob(jobFor(t, "https://127.0.0.1:9", true, "", []byte("x")))
+	if err := j.pull(context.Background()); codeOf(err) != CodeInvalidJob {
+		t.Fatalf("err = %v", err)
 	}
 }

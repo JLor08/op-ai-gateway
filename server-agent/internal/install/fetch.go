@@ -139,8 +139,12 @@ func (j *copyJob) client() (*http.Client, error) {
 		ResponseHeaderTimeout: headerTimeout,
 		DisableCompression:    true,
 		Proxy:                 nil,
+		TLSHandshakeTimeout:   dialTimeout,
 	}
 	if src.TLS {
+		if src.ServerName == "" {
+			return nil, &Error{Code: CodeInvalidJob, Err: errors.New("TLS source without a server name")}
+		}
 		if j.in.opts.TLSConfig == nil {
 			return nil, &Error{Code: CodeTLSFailed, Err: errors.New("no TLS configuration available")}
 		}
@@ -149,12 +153,13 @@ func (j *copyJob) client() (*http.Client, error) {
 			return nil, &Error{Code: CodeTLSFailed, Err: errors.New("no TLS configuration available")}
 		}
 		cfg = cfg.Clone()
-		if cfg.ServerName == "" {
-			cfg.ServerName = src.ServerName
-		}
+		cfg.ServerName = src.ServerName
 		tr.TLSClientConfig = cfg
 	}
-	return &http.Client{Transport: tr}, nil
+	// A redirect would bypass the plaintext gate and forward the secret.
+	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}, nil
 }
 
 func (j *copyJob) url(i int) string {
@@ -206,7 +211,7 @@ func (j *copyJob) pullFile(ctx context.Context, client *http.Client, i int, befo
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if f.Offset() != start {
+		if f.Offset() > start {
 			lastProgress, backoff = now(), backoffStart
 		}
 		if now().Sub(lastProgress) >= j.in.opts.RetryBudget {
@@ -261,6 +266,9 @@ func (j *copyJob) attempt(ctx context.Context, client *http.Client, i int, f *re
 		return classifyTransport(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// The watchdog covers the error-body read as well as the data body.
+	wd := time.AfterFunc(j.in.watchdog, cancel)
+	defer wd.Stop()
 
 	switch {
 	case resp.StatusCode == http.StatusOK:
@@ -271,11 +279,19 @@ func (j *copyJob) attempt(ctx context.Context, client *http.Client, i int, f *re
 			j.setFile(j.spec.Package.Files[i].RelPath, before, 0)
 		}
 	case resp.StatusCode == http.StatusPartialContent:
-		if start, ok := rangeStart(resp.Header.Get("Content-Range")); !ok || start != f.Offset() {
+		start, end, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok || start != f.Offset() {
 			return &Error{Code: CodeBadResponse, Err: errors.New("content-range does not continue at the staged offset")}
 		}
+		if total != size || end != size-1 {
+			return &Error{Code: CodeSourceChanged, Err: errors.New("content-range does not match the manifest size")}
+		}
 	default:
-		return statusError(resp)
+		serr := statusError(resp)
+		if rctx.Err() != nil && ctx.Err() == nil {
+			return retryable{errors.New("source stalled while answering")}
+		}
+		return serr
 	}
 
 	defer func() {
@@ -283,8 +299,6 @@ func (j *copyJob) attempt(ctx context.Context, client *http.Client, i int, f *re
 			err = &Error{Code: CodeIOFailed, Err: cerr}
 		}
 	}()
-	wd := time.AfterFunc(j.in.watchdog, cancel)
-	defer wd.Stop()
 	buf := make([]byte, 256<<10)
 	sinceCheckpoint := int64(0)
 	for {
@@ -350,18 +364,28 @@ func statusError(resp *http.Response) error {
 	return &Error{Code: CodeRefused, Err: fmt.Errorf("source answered %d %s", st, b.Code)}
 }
 
-// rangeStart parses the first byte of "bytes N-M/T".
-func rangeStart(h string) (int64, bool) {
-	rest, ok := strings.CutPrefix(h, "bytes ")
-	if !ok {
-		return 0, false
+// parseContentRange parses "bytes N-M/T".
+func parseContentRange(h string) (start, end, total int64, ok bool) {
+	rest, found := strings.CutPrefix(h, "bytes ")
+	if !found {
+		return 0, 0, 0, false
 	}
-	first, _, ok := strings.Cut(rest, "-")
-	if !ok {
-		return 0, false
+	rng, tot, found := strings.Cut(rest, "/")
+	if !found {
+		return 0, 0, 0, false
 	}
-	n, err := strconv.ParseInt(first, 10, 64)
-	return n, err == nil && n >= 0
+	a, b, found := strings.Cut(rng, "-")
+	if !found {
+		return 0, 0, 0, false
+	}
+	var err1, err2, err3 error
+	start, err1 = strconv.ParseInt(a, 10, 64)
+	end, err2 = strconv.ParseInt(b, 10, 64)
+	total, err3 = strconv.ParseInt(tot, 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || start < 0 || end < start {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
 }
 
 func (j *copyJob) setFile(rel string, before, offset int64) {

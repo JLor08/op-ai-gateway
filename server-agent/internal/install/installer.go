@@ -18,6 +18,8 @@ import (
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -162,11 +164,20 @@ func (in *Installer) newCopyJob(spec transfer.CopyJob) (*copyJob, error) {
 	if len(files) == 0 {
 		return nil, &Error{Code: CodeInvalidJob, Err: errors.New("empty manifest")}
 	}
+	if p := spec.Source.Port; p < 1 || p > 65535 {
+		return nil, &Error{Code: CodeInvalidJob, Err: errors.New("invalid source port")}
+	}
 	var total int64
+	seen := map[string]bool{}
 	for _, f := range files {
-		if f.Size < 0 || f.SHA256 == "" {
-			return nil, &Error{Code: CodeInvalidJob, Err: errors.New("manifest file without size or sha256")}
+		if f.Size < 0 || !validSHA256(f.SHA256) {
+			return nil, &Error{Code: CodeInvalidJob, Err: errors.New("manifest file without size or a lowercase hex sha256")}
 		}
+		key := strings.ToLower(f.RelPath)
+		if seen[key] {
+			return nil, &Error{Code: CodeInvalidJob, Err: fmt.Errorf("duplicate rel_path %q", f.RelPath)}
+		}
+		seen[key] = true
 		if spec.Package.Kind == pkgfmt.KindModel && !pkgfmt.ValidRelPath(f.RelPath) {
 			return nil, &Error{Code: CodeInvalidJob, Err: fmt.Errorf("invalid rel_path %q", f.RelPath)}
 		}
@@ -198,5 +209,36 @@ func (j *copyJob) stagedRel(i int) string {
 	if j.spec.Package.Kind == pkgfmt.KindBinary {
 		return path.Join(stagingDir, j.spec.JobID, "archive"+pkgfmt.ArchiveExt(j.spec.Package.ArchiveFormat))
 	}
-	return path.Join(stagingDir, j.spec.JobID, "files", j.spec.Package.Files[i].RelPath)
+	// Models are staged by manifest index, never by rel_path, so a rel_path
+	// can not collide with another file's checkpoint (<name>.state).
+	return path.Join(stagingDir, j.spec.JobID, "files", strconv.Itoa(i))
+}
+
+// StagedFile maps a staged data file to the manifest rel_path it becomes.
+type StagedFile struct {
+	// Staged is the path inside the install dir root.
+	Staged  string
+	RelPath string
+}
+
+// stagedFiles lists every manifest file's staged path (index order) for the
+// finalize step, which builds the rel_path tree from it.
+func (j *copyJob) stagedFiles() []StagedFile {
+	out := make([]StagedFile, len(j.spec.Package.Files))
+	for i, f := range j.spec.Package.Files {
+		out[i] = StagedFile{Staged: j.stagedRel(i), RelPath: f.RelPath}
+	}
+	return out
+}
+
+func validSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
