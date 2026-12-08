@@ -437,6 +437,13 @@ func TestServerStorageJobsReducedWithoutSourceVisibility(t *testing.T) {
 	}
 	mk("sjb_hidden", "srv_hidden_st")
 	mk("sjb_visible", env.storageServer)
+	// The free-text message may name a source address or path; only the code
+	// survives the reduction.
+	for _, id := range []string{"sjb_hidden", "sjb_visible"} {
+		if err := env.srv.Routes.FinishStorageJob(ctx, id, routing.StorageJobFailed, now, "copy.source_unreachable", "dial 10.9.8.7:18381 failed", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	var list struct {
 		Data []portal.StorageJobDTO `json:"data"`
@@ -450,7 +457,7 @@ func TestServerStorageJobsReducedWithoutSourceVisibility(t *testing.T) {
 	if hidden.ID == "" || visible.ID == "" {
 		t.Fatalf("jobs = %+v", list.Data)
 	}
-	if hidden.SourceServerID != "" || hidden.BytesTotal != 4 || hidden.State != routing.StorageJobQueued || hidden.InitiatedBy != "usr_other" || hidden.TargetServerID != env.aiServer {
+	if hidden.SourceServerID != "" || hidden.BytesTotal != 4 || hidden.State != routing.StorageJobFailed || hidden.ErrorCode != "copy.source_unreachable" || hidden.ErrorMessage != "" || hidden.InitiatedBy != "usr_other" || hidden.TargetServerID != env.aiServer {
 		t.Fatalf("hidden-source job = %+v", hidden)
 	}
 	var pkg map[string]any
@@ -460,13 +467,13 @@ func TestServerStorageJobsReducedWithoutSourceVisibility(t *testing.T) {
 	if len(pkg) != 3 || pkg["kind"] != "model" || pkg["category"] != "chat" || pkg["name"] != "qwen" {
 		t.Fatalf("reduced package = %v", pkg)
 	}
-	for _, leak := range []string{"secret/a.gguf", "private/repo", "c0ffee", strings.Repeat("ab", 32), "srv_hidden_st"} {
+	for _, leak := range []string{"secret/a.gguf", "private/repo", "c0ffee", strings.Repeat("ab", 32), "srv_hidden_st", "10.9.8.7"} {
 		raw, _ := json.Marshal(hidden)
 		if strings.Contains(string(raw), leak) {
 			t.Fatalf("reduced job leaks %q: %s", leak, raw)
 		}
 	}
-	if visible.SourceServerID != env.storageServer || !strings.Contains(string(visible.Package), "secret/a.gguf") {
+	if visible.SourceServerID != env.storageServer || !strings.Contains(string(visible.Package), "secret/a.gguf") || visible.ErrorMessage == "" {
 		t.Fatalf("visible-source job = %+v", visible)
 	}
 }

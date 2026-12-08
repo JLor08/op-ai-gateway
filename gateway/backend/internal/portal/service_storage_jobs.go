@@ -117,10 +117,12 @@ func (s *Service) ServerStorageJobs(ctx context.Context, principal auth.Token, s
 	return dtos, nil
 }
 
-// reduceServerScopeJob blanks the source server and cuts the package snapshot
-// down to its identity (R44).
+// reduceServerScopeJob blanks the source server and the free-text error
+// message (it may name a source address or path; error_code stays) and cuts
+// the package snapshot down to its identity (R44).
 func reduceServerScopeJob(dto StorageJobDTO) StorageJobDTO {
 	dto.SourceServerID = ""
+	dto.ErrorMessage = ""
 	var snap StorageJobSnapshot
 	if err := json.Unmarshal(dto.Package, &snap); err != nil {
 		dto.Package = json.RawMessage("null")
