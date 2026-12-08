@@ -475,6 +475,13 @@ var Features = []Feature{
 	//
 	// Since is 0.28.0 (the branch's single bump).
 	{Name: FeatureStorageRole, Since: "0.28.0"},
+	// storage_target: this agent can act as a copy target (pull a package from
+	// a storage server into its install directories). Whether an install
+	// directory is configured travels in Sample.Install, not here: the
+	// registry is static.
+	//
+	// Since is 0.28.0 (the branch's single bump).
+	{Name: FeatureStorageTarget, Since: "0.28.0"},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -524,6 +531,9 @@ const FeatureDiskTelemetry = "disk_telemetry"
 
 // FeatureStorageRole names the storage_role feature (see its registry entry).
 const FeatureStorageRole = "storage_role"
+
+// FeatureStorageTarget names the storage_target feature (see its registry entry).
+const FeatureStorageTarget = "storage_target"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

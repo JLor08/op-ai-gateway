@@ -396,7 +396,7 @@ func main() {
 		} else {
 			storageSrv = srv
 			defer storageSrv.Close()
-			transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), nil)
+			transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), agentKey.Subkey(agentkey.PurposeTransferCache))
 			gate := func(ctx context.Context) bool {
 				ag := agentRef.Load()
 				return ag != nil && ag.TransferGate()(ctx)

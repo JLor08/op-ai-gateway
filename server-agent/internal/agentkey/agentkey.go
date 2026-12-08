@@ -16,6 +16,9 @@ const (
 	PurposeInterfaceID = "op-ai-gateway/interface-id/v1"
 	// PurposeRuntimeCache derives the key that seals the runtime cache token.
 	PurposeRuntimeCache = "op-ai-gateway/runtime-cache/v1"
+	// PurposeTransferCache derives the key that seals copy secrets in the
+	// transfer-document cache.
+	PurposeTransferCache = "op-ai-gateway/transfer-cache/v1"
 
 	keyBytes = 32
 )

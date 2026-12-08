@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -139,3 +140,120 @@ func TestTransferSourceUnknownFieldsTolerated(t *testing.T) {
 }
 
 func isWindows() bool { return os.PathSeparator == '\\' }
+
+const copyDoc = `{"etag":"c1","target":{"copies":[{"job_id":"j1","package":{"id":"p1","kind":"binary","category":"","name":"llama","version":"1","archive_format":"tar.gz","files":[{"rel_path":"a.tgz","size":3,"sha256":"ab"}]},"source":{"host":"10.0.0.2","port":8700,"tls":true,"server_name":"s.example"},"secret":"TOPSECRET-VALUE","expires_at":"2026-12-08T10:00:00Z"}]}}`
+
+func TestDocumentCopyJSONShape(t *testing.T) {
+	doc, err := parseDocument([]byte(copyDoc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := doc.Target.Copies[0]
+	if c.JobID != "j1" || c.Source.Host != "10.0.0.2" || c.Source.Port != 8700 || !c.Source.TLS || c.Source.ServerName != "s.example" ||
+		c.Secret != "TOPSECRET-VALUE" || c.Package.Files[0].SHA256 != "ab" || c.ExpiresAt.IsZero() {
+		t.Fatalf("copy = %+v", c)
+	}
+	raw, err := marshalDocument(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != copyDoc {
+		t.Errorf("round trip differs:\n got %s\nwant %s", raw, copyDoc)
+	}
+	grant := `{"etag":"g1","storage":{"uploads":[],"hf_lists":[],"hf_imports":[],"deletes":[],"grants":[{"job_id":"j1","package_id":"p1","files":[{"rel_path":"a","size":1}],"requester_addrs":["10.0.0.3"],"secret_sha256":"ff","expires_at":"2026-12-08T10:00:00Z"}]}}`
+	gdoc, err := parseDocument([]byte(grant))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = marshalDocument(gdoc)
+	if string(raw) != grant {
+		t.Errorf("grant round trip differs:\n got %s\nwant %s", raw, grant)
+	}
+}
+
+func testKey(b byte) []byte {
+	k := make([]byte, 32)
+	for i := range k {
+		k[i] = b
+	}
+	return k
+}
+
+func serveDoc(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == "c1" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestTransferCacheSealsCopySecret(t *testing.T) {
+	srv := serveDoc(t, copyDoc)
+	cache := filepath.Join(t.TempDir(), "transfers.json")
+	s := NewGatewaySource(srv.URL, "tok", nil, cache, testKey(1))
+	doc, _, err := s.Load(context.Background())
+	if err != nil || doc.Target.Copies[0].Secret != "TOPSECRET-VALUE" {
+		t.Fatalf("Load = %+v, %v", doc, err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "TOPSECRET-VALUE") || !strings.Contains(string(raw), `"secret":"sealed:v1:`) {
+		t.Fatalf("cache must hold only the sealed secret: %s", raw)
+	}
+	again := NewGatewaySource(srv.URL, "tok", nil, cache, testKey(1))
+	if !again.Held() {
+		t.Fatal("cache not loaded")
+	}
+	got, _, _ := again.Load(context.Background())
+	if got.Target.Copies[0].Secret != "TOPSECRET-VALUE" || got.ETag != "c1" {
+		t.Fatalf("reloaded = %+v", got)
+	}
+}
+
+func TestTransferCacheWrongKeyDropsSecretAndClearsETag(t *testing.T) {
+	srv := serveDoc(t, copyDoc)
+	cache := filepath.Join(t.TempDir(), "transfers.json")
+	for name, key := range map[string][]byte{"other key": testKey(2), "no key": nil} {
+		NewGatewaySource(srv.URL, "tok", nil, cache, testKey(1)).persistForTest(t)
+		s := NewGatewaySource(srv.URL, "tok", nil, cache, key)
+		if !s.Held() || s.etag != "" {
+			t.Fatalf("%s: held=%v etag=%q, want held with a cleared etag", name, s.Held(), s.etag)
+		}
+		if got := s.cached.Target.Copies[0]; got.Secret != "" || got.JobID != "j1" {
+			t.Fatalf("%s: copy = %+v, want the job kept with an empty secret", name, got)
+		}
+		// The first fetch is unconditional and counts as changed.
+		doc, changed, _ := s.Load(context.Background())
+		if !changed || doc.Target.Copies[0].Secret != "TOPSECRET-VALUE" {
+			t.Fatalf("%s: Load changed=%v doc=%+v", name, changed, doc)
+		}
+	}
+}
+
+func (s *GatewaySource) persistForTest(t *testing.T) {
+	t.Helper()
+	doc, err := parseDocument([]byte(copyDoc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.persist(doc)
+}
+
+func TestTransferCachePlaintextWithoutKey(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "transfers.json")
+	newTestSource(t, "http://127.0.0.1:1", cache).persistForTest(t)
+	raw, _ := os.ReadFile(cache)
+	if !strings.Contains(string(raw), "TOPSECRET-VALUE") {
+		t.Fatalf("no key: cache stays plaintext (0600): %s", raw)
+	}
+	if st, err := os.Stat(cache); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v, %v", st, err)
+	}
+}

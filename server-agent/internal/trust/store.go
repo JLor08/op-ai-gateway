@@ -7,6 +7,7 @@ package trust
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -241,6 +242,15 @@ func (s *Store) rebuildPoolLocked() {
 	}
 	s.pool = pool
 	s.generation++
+}
+
+// ClientTLSConfig returns a TLS client configuration that verifies a server
+// against the store's current roots (system plus every managed source) for
+// serverName. The pool is a snapshot taken now; build a new config per
+// connection attempt to follow later root changes.
+func (s *Store) ClientTLSConfig(serverName string) *tls.Config {
+	pool, _ := s.poolSnapshot()
+	return &tls.Config{RootCAs: pool, ServerName: serverName, MinVersion: tls.VersionTLS12}
 }
 
 func (s *Store) poolSnapshot() (*x509.CertPool, uint64) {

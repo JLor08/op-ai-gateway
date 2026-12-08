@@ -823,3 +823,18 @@ func TestFeaturesDeclareStorageRole(t *testing.T) {
 	}
 	t.Fatal("Features does not declare storage_role")
 }
+
+func TestFeaturesDeclareStorageTarget(t *testing.T) {
+	if FeatureStorageTarget != "storage_target" {
+		t.Fatalf("FeatureStorageTarget = %q, want the wire literal storage_target", FeatureStorageTarget)
+	}
+	for _, f := range Features {
+		if f.Name == FeatureStorageTarget {
+			if f.Since != "0.28.0" {
+				t.Fatalf("storage_target Since = %q, want 0.28.0", f.Since)
+			}
+			return
+		}
+	}
+	t.Fatal("Features does not declare storage_target")
+}

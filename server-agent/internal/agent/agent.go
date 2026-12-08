@@ -3309,6 +3309,13 @@ func (a *Agent) collectOnce(ctx context.Context) {
 		s.Storage = a.storage.Caps()
 		s.StorageInventory, storageDelivered = a.storage.PendingInventory()
 	}
+	if a.cfg.InstallConfigured() {
+		s.Install = &sample.InstallCaps{
+			BinariesDir:            a.cfg.InstallBinariesDir != "",
+			ModelsDir:              a.cfg.InstallModelsDir != "",
+			MaxConcurrentTransfers: a.cfg.StorageMaxConcurrentTransfers,
+		}
+	}
 	ifaceDelivered := func() { /* no interface list is attached, so there is no delivery to record */ }
 	if a.netifCollector != nil && a.ifaces != nil {
 		a.ifaces.refresh(ctx, a.netifCollector)

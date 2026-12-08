@@ -29,6 +29,7 @@ type wireSample struct {
 	Disks []wireDisk `json:"disks,omitempty"`
 	// Storage and StorageInventory mirror the gateway's tags.
 	Storage          *wireStorageCaps        `json:"storage,omitempty"`
+	Install          *wireInstallCaps        `json:"install,omitempty"`
 	StorageInventory *[]wireStorageInventory `json:"storage_inventory,omitempty"`
 	// Phase 2 certificate-distribution fields (mirrors the gateway's
 	// agentTelemetryRequest CertFingerprint/CertNotAfter/CertMode/
@@ -133,6 +134,12 @@ type wireStorageCaps struct {
 	HFTokenConfigured      bool `json:"hf_token_configured"`
 	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
 	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+}
+
+type wireInstallCaps struct {
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
 }
 
 type wireStorageFile struct {
@@ -1114,5 +1121,28 @@ func TestSampleStorageWireShape(t *testing.T) {
 	if got.Storage == nil || got.Storage.ListenPort != 8700 || !got.Storage.TLS || got.StorageInventory == nil ||
 		len(*got.StorageInventory) != 2 || (*got.StorageInventory)[0].Files[1].Size != -1 {
 		t.Errorf("round trip = %+v / %+v", got.Storage, got.StorageInventory)
+	}
+}
+
+func TestSampleInstallWireShape(t *testing.T) {
+	s := Sample{AgentVersion: "0.1.0"}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(raw, []byte(`"install"`)) {
+		t.Errorf("a sample without install must not carry the key: %s", raw)
+	}
+	s = Sample{AgentVersion: "0.1.0", Install: &InstallCaps{BinariesDir: true, MaxConcurrentTransfers: 3}}
+	s.Normalize()
+	raw, _ = json.Marshal(&s)
+	want := `"install":{"binaries_dir":true,"models_dir":false,"max_concurrent_transfers":3}`
+	if !bytes.Contains(raw, []byte(want)) {
+		t.Errorf("raw JSON missing %s; got %s", want, raw)
+	}
+	var got wireSample
+	if err := json.Unmarshal(raw, &got); err != nil || got.Install == nil || !got.Install.BinariesDir || got.Install.MaxConcurrentTransfers != 3 {
+		t.Errorf("round trip = %+v, %v", got.Install, err)
 	}
 }

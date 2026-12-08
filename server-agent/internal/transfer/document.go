@@ -14,7 +14,10 @@
 // diagnostics and never contain a path, URL or token.
 package transfer
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 // GatewayFeature is the gateway-declared feature that says the gateway derives
 // and serves the transfer document and ingests transfer reports. Nothing is
@@ -47,10 +50,50 @@ type StorageSection struct {
 	HFLists   []HFListRequest `json:"hf_lists"`
 	HFImports []HFImport      `json:"hf_imports"`
 	Deletes   []PackageDelete `json:"deletes"`
+	// Grants authorise target agents to pull package files from this server.
+	Grants []CopyGrant `json:"grants"`
 }
 
-// TargetSection is filled by the copy-target role.
-type TargetSection struct{}
+// CopyGrant lets one copy job read a package's files from a storage server.
+// Only the hash of the copy secret travels; the file list (with the gateway
+// manifest's size and SHA-256) is what the storage listener re-checks.
+type CopyGrant struct {
+	JobID          string     `json:"job_id"`
+	PackageID      string     `json:"package_id"`
+	Files          []FileSpec `json:"files"`
+	RequesterAddrs []string   `json:"requester_addrs"`
+	SecretSHA256   string     `json:"secret_sha256"`
+	ExpiresAt      time.Time  `json:"expires_at"`
+}
+
+// TargetSection is what a copy target has to pull and install.
+type TargetSection struct {
+	Copies []CopyJob `json:"copies"`
+}
+
+// CopyJob is one package copy a target agent performs. Package.Files is the
+// gateway manifest every file is verified against. Entries is the marshalled
+// []pkgfmt.Entry of an archive (binary packages only). Secret is the bearer
+// the storage listener checks against the grant's secret_sha256; it is sealed
+// in the on-disk cache and never logged.
+type CopyJob struct {
+	JobID         string          `json:"job_id"`
+	Package       PackageSpec     `json:"package"`
+	Entries       json.RawMessage `json:"entries,omitempty"`
+	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
+	Source        SourceEndpoint  `json:"source"`
+	Secret        string          `json:"secret"`
+	ExpiresAt     time.Time       `json:"expires_at"`
+}
+
+// SourceEndpoint is where the storage server's listener is reached.
+// ServerName is the certificate name TLS is verified against.
+type SourceEndpoint struct {
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	TLS        bool   `json:"tls"`
+	ServerName string `json:"server_name,omitempty"`
+}
 
 // PackageSpec describes one package: a binary archive or a model directory.
 type PackageSpec struct {
@@ -179,6 +222,12 @@ func parseDocument(raw []byte) (Document, error) {
 		if s.Deletes == nil {
 			s.Deletes = []PackageDelete{}
 		}
+		if s.Grants == nil {
+			s.Grants = []CopyGrant{}
+		}
+	}
+	if t := doc.Target; t != nil && t.Copies == nil {
+		t.Copies = []CopyJob{}
 	}
 	return doc, nil
 }

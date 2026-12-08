@@ -1322,6 +1322,12 @@ func (c Config) StorageConfigured() bool {
 	return c.StorageBinariesDir != "" || c.StorageModelsDir != ""
 }
 
+// InstallConfigured reports whether either install directory is set: the agent
+// can then act as a copy target.
+func (c Config) InstallConfigured() bool {
+	return c.InstallBinariesDir != "" || c.InstallModelsDir != ""
+}
+
 // TransferCachePath is where the last known-good transfer document is cached,
 // beside the runtime cache.
 func (c Config) TransferCachePath() string {

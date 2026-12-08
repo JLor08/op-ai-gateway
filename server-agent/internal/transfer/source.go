@@ -71,7 +71,7 @@ type GatewaySource struct {
 	http  *http.Client
 
 	cachePath string
-	cacheKey  []byte // reserved: seals copy secrets in the cache from Phase 3
+	cacheKey  []byte // seals copy secrets in the cache; empty = plaintext 0600
 
 	mu            sync.Mutex
 	cached        Document
@@ -94,7 +94,7 @@ func NewGatewaySource(gatewayURL, token string, client *http.Client, cachePath s
 		cachePath: cachePath,
 		cacheKey:  cacheKey,
 	}
-	if doc, ok := loadCachedDocument(cachePath); ok {
+	if doc, ok := loadCachedDocument(cachePath, cacheKey); ok {
 		s.cached = doc
 		s.etag = doc.ETag
 		s.held = true
@@ -104,7 +104,7 @@ func NewGatewaySource(gatewayURL, token string, client *http.Client, cachePath s
 
 // loadCachedDocument reads path as the initial last-known-good document. A
 // missing, unreadable or corrupt cache just means none yet.
-func loadCachedDocument(path string) (Document, bool) {
+func loadCachedDocument(path string, key []byte) (Document, bool) {
 	if path == "" {
 		return Document{}, false
 	}
@@ -117,7 +117,7 @@ func loadCachedDocument(path string) (Document, bool) {
 		slog.Debug("transfer: disk cache parse failed; ignoring stale cache")
 		return Document{}, false
 	}
-	return doc, true
+	return openCacheSecrets(doc, key), true
 }
 
 // Load fetches the document. Every non-200 outcome returns (current, false, nil).
@@ -206,7 +206,12 @@ func (s *GatewaySource) persist(doc Document) {
 	if s.cachePath == "" {
 		return
 	}
-	raw, err := marshalDocument(doc)
+	sealed, err := sealCacheSecrets(doc, s.cacheKey)
+	if err != nil {
+		slog.Debug("transfer: seal document for disk cache failed", "error", err)
+		return
+	}
+	raw, err := marshalDocument(sealed)
 	if err != nil {
 		slog.Debug("transfer: marshal document for disk cache failed", "error", err)
 		return

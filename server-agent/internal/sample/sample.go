@@ -106,6 +106,9 @@ type Sample struct {
 	// Storage reports the storage-server capabilities and live state (feature
 	// "storage_role"). Absent when no storage directory is configured.
 	Storage *StorageCaps `json:"storage,omitempty"`
+	// Install reports the copy-target capabilities (feature "storage_target").
+	// Absent when no install directory is configured.
+	Install *InstallCaps `json:"install,omitempty"`
 	// StorageInventory is the on-disk inventory per storage package. A pointer
 	// so that "none" still travels as [] while nil means "unchanged since the
 	// last delivery" and omits the field (the Binaries convention).
@@ -122,6 +125,13 @@ type StorageCaps struct {
 	HFTokenConfigured      bool `json:"hf_token_configured"`
 	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
 	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+}
+
+// InstallCaps describes this agent's copy-target role.
+type InstallCaps struct {
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
 }
 
 // StoragePackageInventory lists the files of one package found on disk.
