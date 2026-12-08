@@ -23,8 +23,10 @@ import (
 	"op-ai-server-agent/internal/client"
 	"op-ai-server-agent/internal/collector"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/helper"
 	"op-ai-server-agent/internal/hostpower"
+	"op-ai-server-agent/internal/install"
 	"op-ai-server-agent/internal/proxy"
 	"op-ai-server-agent/internal/storage"
 	"op-ai-server-agent/internal/transfer"
@@ -352,11 +354,18 @@ func main() {
 		proxyManager.SetLocalUpstream(drv.LocalRouter)
 	}
 
-	// Storage-server role: the transfer driver exists only when a consumer does
-	// (today: the storage server). Its gate is Agent.TransferGate, but the Agent
-	// is built after Deps, so the gate reads a late-bound pointer and stays
-	// closed until it is set.
+	// Storage-server and copy-target roles: the transfer driver exists only
+	// when a consumer does (the storage server, the installer, or both). Its
+	// gate is Agent.TransferGate, but the Agent is built after Deps, so the
+	// gate reads a late-bound pointer and stays closed until it is set.
 	var agentRef atomic.Pointer[agent.Agent]
+	var consumers []transfer.Consumer
+	// When both roles run on one host they share one space tracker, so
+	// neither overcommits a volume the other writes to.
+	var sharedSpace *diskspace.Reservations
+	if cfg.StorageConfigured() && cfg.InstallConfigured() {
+		sharedSpace = diskspace.NewReservations(diskspace.Free, diskspace.VolumeOf)
+	}
 	var storageSrv *storage.Server
 	if cfg.StorageConfigured() {
 		leaf := proxy.NewLeafHolder(cfg.CertDir)
@@ -388,23 +397,46 @@ func main() {
 			GetCertificate:  getCert,
 			LeafLoaded:      leafLoaded,
 			ReloadLeaf:      reloadLeaf,
+			Reservations:    sharedSpace,
 		})
 		if err != nil {
-			// Degrade: the agent keeps its other roles; no transfer driver
-			// exists without a consumer.
+			// Degrade: the agent keeps its other roles.
 			slog.Error("storage server failed to start; continuing without the storage role", "error", err)
 		} else {
 			storageSrv = srv
 			defer storageSrv.Close()
-			transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), agentKey.Subkey(agentkey.PurposeTransferCache))
-			gate := func(ctx context.Context) bool {
-				ag := agentRef.Load()
-				return ag != nil && ag.TransferGate()(ctx)
-			}
-			deps.Transfers = transfer.NewDriver(transferSrc, gate, storageSrv)
+			consumers = append(consumers, storageSrv)
 			deps.Storage = storageSrv
 			deps.CertReloaders = append(deps.CertReloaders, storageSrv.ReloadCert)
 		}
+	}
+	if cfg.InstallConfigured() {
+		inst, err := install.New(install.Options{
+			BinariesDir:   cfg.InstallBinariesDir,
+			ModelsDir:     cfg.InstallModelsDir,
+			MaxConcurrent: cfg.StorageMaxConcurrentTransfers,
+			TLSConfig:     trustStore.ClientTLSConfig,
+			Free:          diskspace.Free,
+			VolumeOf:      diskspace.VolumeOf,
+			Reservations:  sharedSpace,
+		})
+		if err != nil {
+			// Degrade: the agent keeps its other roles and offers no copies
+			// (no install block in the sample).
+			slog.Warn("installer failed to start; continuing without the copy-target role", "error", err)
+		} else {
+			defer inst.Close()
+			consumers = append(consumers, inst)
+			deps.Install = inst
+		}
+	}
+	if len(consumers) > 0 {
+		transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), agentKey.Subkey(agentkey.PurposeTransferCache))
+		gate := func(ctx context.Context) bool {
+			ag := agentRef.Load()
+			return ag != nil && ag.TransferGate()(ctx)
+		}
+		deps.Transfers = transfer.NewDriver(transferSrc, gate, consumers...)
 	}
 
 	a := agent.NewFromDeps(cfg, deps)

@@ -397,7 +397,7 @@ func TestNewCopyJobValidation(t *testing.T) {
 	}
 	spec = jobFor(t, "http://127.0.0.1:1", false, "", []byte("x"))
 	spec.Package.Kind = pkgfmt.KindBinary
-	if _, err := in.newCopyJob(spec); codeOf(err) != CodeUnsupported {
+	if _, err := in.newCopyJob(spec); codeOf(err) != CodeKindNotConfigured {
 		t.Fatalf("err = %v", err)
 	}
 }

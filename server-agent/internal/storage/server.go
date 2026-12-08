@@ -54,6 +54,10 @@ type Options struct {
 	// calls it first (nil = nothing to reload).
 	ReloadLeaf func() error
 	Now        func() time.Time
+	// Reservations, when set, is the space tracker shared with the other
+	// writers on this host (the copy-target installer), so concurrent jobs of
+	// both roles do not overcommit one volume. nil = the server keeps its own.
+	Reservations *diskspace.Reservations
 
 	// Test hooks for the space reservations (nil = diskspace.Free and
 	// diskspace.VolumeOf).
@@ -145,7 +149,7 @@ func New(opts Options) (*Server, error) {
 		grants:    map[string]*copyGrant{},
 		hashes:    map[hashKey]*hashEntry{},
 		limiter:   newRateLimiter(opts.MaxTransferMbps, time.Now, time.Sleep),
-		space:     diskspace.NewReservations(opts.freeSpace, opts.volumeOf),
+		space:     opts.Reservations,
 		ctx:       ctx,
 		cancel:    cancel,
 		hf:        newHFClient(opts.HFEndpoint, opts.HFTokenEnv),
@@ -153,6 +157,9 @@ func New(opts Options) (*Server, error) {
 		listSem:   make(chan struct{}, hfMaxListsInFlight),
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
+	}
+	if s.space == nil {
+		s.space = diskspace.NewReservations(opts.freeSpace, opts.volumeOf)
 	}
 	if n := opts.hooks.hfCheckpointEvery; n > 0 {
 		s.hf.checkpointEvery = n

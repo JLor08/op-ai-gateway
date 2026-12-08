@@ -136,3 +136,26 @@ func TestStorageInventoryResentOnReconnectAndPeriodically(t *testing.T) {
 		})
 	}
 }
+
+type fakeInstall struct{}
+
+func (fakeInstall) Caps() *sample.InstallCaps {
+	return &sample.InstallCaps{ModelsDir: true, MaxConcurrentTransfers: 3}
+}
+
+func TestSampleCarriesInstallCapsFromTheInstaller(t *testing.T) {
+	cfg := config.Config{Interval: time.Hour, InstallModelsDir: "/srv/models"}
+	poster := &flakyPoster{}
+	a := NewFromDeps(cfg, Deps{Poster: poster, Install: fakeInstall{}})
+	a.collectOnce(context.Background())
+	if s := poster.samples[0]; s.Install == nil || !s.Install.ModelsDir || s.Install.MaxConcurrentTransfers != 3 {
+		t.Fatalf("install caps = %+v", s.Install)
+	}
+	// Configured but the installer did not start: no copies are offered.
+	poster = &flakyPoster{}
+	a = NewFromDeps(cfg, Deps{Poster: poster})
+	a.collectOnce(context.Background())
+	if poster.samples[0].Install != nil {
+		t.Fatal("install caps without a running installer")
+	}
+}

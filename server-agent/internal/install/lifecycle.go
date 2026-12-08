@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package install
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"op-ai-server-agent/internal/diskspace"
+	"op-ai-server-agent/internal/pkgfmt"
+	"op-ai-server-agent/internal/sample"
+	"op-ai-server-agent/internal/transfer"
+	"os"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Lifecycle error codes (the pull's codes live in fetch.go).
+const (
+	CodeTargetExists = "install.target_exists"
+	CodeNoSpace      = "install.no_space"
+	CodeRecordFailed = "install.record_failed"
+)
+
+// jobState is one copy job of the current document on this installer. Its
+// fields are guarded by Installer.mu unless noted.
+type jobState struct {
+	// Immutable after admission (read without the lock by the worker and
+	// the removal cleanup).
+	id       string
+	seq      uint64
+	job      *copyJob // nil when admission failed (terminal is set)
+	kind     string
+	entries  []pkgfmt.Entry // binary: the document's archive listing
+	unpacked int64          // binary: bytes the extraction writes
+	dir      string         // absolute install dir of the kind
+	finalRel string         // final directory inside dir
+	resKey   string         // space reservation key; "" = none held
+
+	cancel   context.CancelFunc // set when the worker starts
+	done     chan struct{}      // closed when the worker ended; nil = never started
+	blocked  bool               // waits for the removal cleanup of an earlier job with this id
+	terminal *transfer.JobReport
+}
+
+// Caps describes the copy-target role for the telemetry sample.
+func (in *Installer) Caps() *sample.InstallCaps {
+	return &sample.InstallCaps{
+		BinariesDir:            in.roots[pkgfmt.KindBinary] != nil,
+		ModelsDir:              in.roots[pkgfmt.KindModel] != nil,
+		MaxConcurrentTransfers: in.opts.MaxConcurrent,
+	}
+}
+
+var _ transfer.Consumer = (*Installer)(nil)
+
+// Apply adopts a transfer document's target section. A job that left the
+// document is cancelled, its worker awaited, its staging removed and its
+// reservation released (in the background). A new job is admitted:
+// validated, its final path checked absent and its space reserved; at most
+// MaxConcurrent admitted jobs run at once, the others report queued. The
+// first Apply after New removes every .staging entry of both install dirs
+// whose job is not in the document; jobs still in it resume from their staged
+// bytes.
+func (in *Installer) Apply(doc transfer.Document) {
+	in.applyMu.Lock()
+	defer in.applyMu.Unlock()
+
+	var copies []transfer.CopyJob
+	if doc.Target != nil {
+		copies = doc.Target.Copies
+	}
+	want := make(map[string]transfer.CopyJob, len(copies))
+	order := make([]string, 0, len(copies))
+	for _, c := range copies {
+		if _, dup := want[c.JobID]; dup {
+			continue
+		}
+		want[c.JobID] = c
+		order = append(order, c.JobID)
+	}
+
+	in.mu.Lock()
+	if in.closed {
+		in.mu.Unlock()
+		return
+	}
+	first := !in.applied
+	in.applied = true
+	for id, st := range in.jobs {
+		if _, ok := want[id]; !ok {
+			delete(in.jobs, id)
+			in.removeLocked(st)
+		}
+	}
+	var fresh []transfer.CopyJob
+	for _, id := range order {
+		if st, ok := in.jobs[id]; ok {
+			refreshLocked(st, want[id])
+			continue
+		}
+		fresh = append(fresh, want[id])
+	}
+	in.mu.Unlock()
+
+	if first {
+		in.sweepOrphans(want)
+	}
+	// Admission does I/O (stat, free-space lookup) and runs without mu.
+	admitted := make([]*jobState, 0, len(fresh))
+	for _, spec := range fresh {
+		in.mu.Lock()
+		in.seq++
+		seq := in.seq
+		in.mu.Unlock()
+		admitted = append(admitted, in.admit(spec, seq))
+	}
+
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	for _, st := range admitted {
+		if in.closed {
+			in.release(st)
+			continue
+		}
+		if _, busy := in.removing[st.id]; busy {
+			st.blocked = true
+		}
+		in.jobs[st.id] = st
+	}
+	in.scheduleLocked()
+}
+
+// refreshLocked adopts the one field of a job's entry that may change while
+// it waits: the secret of a job that could not run without one (its sealed
+// cache entry was unreadable after a restart). A running or finished job
+// keeps the spec it was admitted with.
+func refreshLocked(st *jobState, spec transfer.CopyJob) {
+	j := st.job
+	if j == nil || st.done != nil || st.terminal != nil || j.Runnable() || spec.Secret == "" {
+		return
+	}
+	j.spec.Secret = spec.Secret
+}
+
+// admit validates spec, checks that its final path is absent and reserves its
+// space. A refused job is returned terminal (failed), with its staging
+// removed.
+func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
+	st := &jobState{id: spec.JobID, seq: seq, kind: spec.Package.Kind}
+	fail := func(err error) *jobState {
+		in.removeStaging(st.id)
+		r := failedReport(st.id, err)
+		st.terminal = &r
+		return st
+	}
+	j, err := in.newCopyJob(spec)
+	if err != nil {
+		return fail(err)
+	}
+	if !validID(spec.Package.ID) {
+		return fail(&Error{Code: CodeInvalidJob, Err: errors.New("invalid package id")})
+	}
+	dir, rel, err := in.finalPath(spec.Package.Kind, spec.Package.Category, spec.Package.Name, spec.Package.Version)
+	if err != nil {
+		return fail(err)
+	}
+	if spec.Package.Kind == pkgfmt.KindBinary {
+		entries, unpacked, err := parseEntries(spec)
+		if err != nil {
+			return fail(err)
+		}
+		st.entries, st.unpacked = entries, unpacked
+	}
+	exists, err := pathExists(j.root, rel)
+	if err != nil {
+		return fail(&Error{Code: CodeIOFailed, Err: errors.New("final path could not be checked")})
+	}
+	if exists {
+		return fail(&Error{Code: CodeTargetExists})
+	}
+	if in.reservations != nil {
+		key := "copy:" + st.id + ":" + strconv.FormatUint(seq, 10)
+		var total int64
+		for _, f := range spec.Package.Files {
+			total += f.Size
+		}
+		need := padded(max(total-j.stagedBytes(), 0) + st.unpacked)
+		if err := in.reservations.Reserve(key, dir, need); err != nil {
+			return fail(&Error{Code: CodeNoSpace, Err: err})
+		}
+		st.resKey = key
+		j.afterFile = func(staged int64) { in.reservations.Update(key, padded(total-staged+st.unpacked)) }
+	}
+	st.job, st.dir, st.finalRel = j, dir, rel
+	return st
+}
+
+// padded is n plus diskspace.SafetyMargin(n) (0 stays 0). A job holds its
+// padded bytes, so a second job's Reserve (which adds its own margin) sees
+// the first job's margin as taken (global constraint: reserve
+// SafetyMargin-padded bytes per job).
+func padded(n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	return n + diskspace.SafetyMargin(n)
+}
+
+// finalPath computes a package's final directory from validated segments and
+// the local config: a binary goes to <binaries dir>/<name>/<version>, a model
+// to <models dir>/<category>/<name>. dirRoot is the absolute install dir and
+// rel the slash-separated directory inside it.
+func (in *Installer) finalPath(kind, category, name, version string) (dirRoot, rel string, err error) {
+	switch kind {
+	case pkgfmt.KindBinary:
+		if !pkgfmt.ValidSegment(name) || !pkgfmt.ValidSegment(version) {
+			return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("invalid binary name or version")}
+		}
+		dirRoot, rel = in.opts.BinariesDir, path.Join(name, version)
+	case pkgfmt.KindModel:
+		if !pkgfmt.ValidCategory(category) || !pkgfmt.ValidSegment(name) {
+			return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("invalid model category or name")}
+		}
+		dirRoot, rel = in.opts.ModelsDir, path.Join(category, name)
+	default:
+		return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("unknown package kind")}
+	}
+	if dirRoot == "" || in.roots[kind] == nil {
+		return "", "", &Error{Code: CodeKindNotConfigured, Err: fmt.Errorf("no install dir for kind %q", kind)}
+	}
+	return dirRoot, rel, nil
+}
+
+// parseEntries decodes a binary job's archive listing and returns the bytes
+// its extraction writes (the larger of the document's unpacked_bytes and the
+// listing's file sizes).
+func parseEntries(spec transfer.CopyJob) ([]pkgfmt.Entry, int64, error) {
+	var entries []pkgfmt.Entry
+	if len(spec.Entries) == 0 || json.Unmarshal(spec.Entries, &entries) != nil || len(entries) == 0 {
+		return nil, 0, &Error{Code: CodeInvalidJob, Err: errors.New("binary job without a readable archive listing")}
+	}
+	if spec.UnpackedBytes < 0 {
+		return nil, 0, &Error{Code: CodeInvalidJob, Err: errors.New("negative unpacked size")}
+	}
+	var sum int64
+	for _, e := range entries {
+		if e.Size < 0 {
+			return nil, 0, &Error{Code: CodeInvalidJob, Err: errors.New("archive listing with a negative size")}
+		}
+		if !e.Dir {
+			sum += e.Size
+		}
+	}
+	return entries, max(sum, spec.UnpackedBytes), nil
+}
+
+// validID is the gateway's package id alphabet (the storage catalog's rule):
+// 1 to 64 of [a-z0-9_-], not starting with '_' or '-'.
+func validID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		switch c := id[i]; {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case i > 0 && (c == '_' || c == '-'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// pathExists reports whether rel exists in root (without following a final
+// symlink).
+func pathExists(root *os.Root, rel string) (bool, error) {
+	_, err := root.Lstat(rel)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+// stagedBytes estimates the manifest bytes already staged (resumed after a
+// restart) from the staged data files' sizes, each capped at its manifest
+// size.
+func (j *copyJob) stagedBytes() int64 {
+	var n int64
+	for i, f := range j.spec.Package.Files {
+		if fi, err := j.root.Lstat(j.stagedRel(i)); err == nil && fi.Mode().IsRegular() {
+			n += min(fi.Size(), f.Size)
+		}
+	}
+	return n
+}
+
+// scheduleLocked starts workers for admitted, runnable jobs in admission
+// order while fewer than MaxConcurrent run.
+func (in *Installer) scheduleLocked() {
+	if in.closed {
+		return
+	}
+	for in.running < in.opts.MaxConcurrent {
+		var next *jobState
+		for _, st := range in.jobs {
+			if st.job == nil || st.done != nil || st.terminal != nil || st.blocked || !st.job.Runnable() {
+				continue
+			}
+			if next == nil || st.seq < next.seq {
+				next = st
+			}
+		}
+		if next == nil {
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		next.cancel, next.done = cancel, make(chan struct{})
+		in.running++
+		in.wg.Add(1)
+		go in.work(ctx, next)
+	}
+}
+
+// work runs one job to its outcome. A finished job (done or failed) has its
+// staging removed and its reservation released here; a cancelled one leaves
+// both to the removal cleanup (job left the document) or keeps them for the
+// next start (Close).
+func (in *Installer) work(ctx context.Context, st *jobState) {
+	defer in.wg.Done()
+	rep, err := in.runJob(ctx, st)
+	cancelled := err != nil && ctx.Err() != nil
+	if !cancelled {
+		if err != nil {
+			rep = failedReport(st.id, err)
+		}
+		in.removeStaging(st.id)
+		in.release(st)
+	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.running--
+	if !cancelled && in.jobs[st.id] == st {
+		st.terminal = &rep
+	}
+	st.cancel()
+	close(st.done)
+	in.scheduleLocked()
+}
+
+// removeLocked ends a job that left the document: its worker is cancelled
+// and, in the background, awaited before its staging is removed and its
+// reservation released. A job admitted again under the same id stays blocked
+// until then.
+func (in *Installer) removeLocked(st *jobState) {
+	if st.cancel != nil {
+		st.cancel()
+	}
+	prev := in.removing[st.id]
+	mine := make(chan struct{})
+	in.removing[st.id] = mine
+	workerDone := st.done
+	in.wg.Add(1)
+	go func() {
+		defer in.wg.Done()
+		if prev != nil {
+			<-prev
+		}
+		if workerDone != nil {
+			<-workerDone
+		}
+		in.removeStaging(st.id)
+		in.release(st)
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		if in.removing[st.id] == mine {
+			delete(in.removing, st.id)
+			if cur := in.jobs[st.id]; cur != nil {
+				cur.blocked = false
+			}
+		}
+		close(mine)
+		in.scheduleLocked()
+	}()
+}
+
+// release drops a job's space reservation (idempotent).
+func (in *Installer) release(st *jobState) {
+	if in.reservations != nil && st.resKey != "" {
+		in.reservations.Release(st.resKey)
+	}
+}
+
+// removeStaging deletes .staging/<id> in every install dir. An id that is not
+// a valid segment never named a staging directory and is left alone.
+func (in *Installer) removeStaging(id string) {
+	if !pkgfmt.ValidSegment(id) {
+		return
+	}
+	for _, r := range in.roots {
+		_ = r.RemoveAll(path.Join(stagingDir, id))
+	}
+}
+
+// sweepOrphans removes every .staging entry of both install dirs whose job is
+// not in want, and nothing else.
+func (in *Installer) sweepOrphans(want map[string]transfer.CopyJob) {
+	for _, r := range in.roots {
+		d, err := r.Open(stagingDir)
+		if err != nil {
+			continue
+		}
+		names, _ := d.Readdirnames(-1)
+		_ = d.Close()
+		for _, n := range names {
+			if _, keep := want[n]; keep {
+				continue
+			}
+			_ = r.RemoveAll(path.Join(stagingDir, n))
+		}
+	}
+}
+
+// Report returns one entry per job of the current document: live progress
+// while it is queued or running, its outcome once finished (repeated until
+// the job leaves the document).
+func (in *Installer) Report() transfer.Report {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	jobs := make([]transfer.JobReport, 0, len(in.jobs))
+	for _, st := range in.jobs {
+		if st.terminal != nil {
+			r := *st.terminal
+			jobs = append(jobs, r)
+			continue
+		}
+		p := st.job.Report()
+		jobs = append(jobs, transfer.JobReport{
+			JobID:       st.id,
+			Phase:       p.Phase,
+			BytesDone:   p.BytesDone,
+			BytesTotal:  p.BytesTotal,
+			RateBPS:     int64(p.RateBps),
+			CurrentFile: p.File,
+		})
+	}
+	sort.Slice(jobs, func(i, k int) bool { return jobs[i].JobID < jobs[k].JobID })
+	return transfer.Report{Jobs: jobs}
+}
+
+// failedReport is a job's failed outcome. The message is a fixed English
+// diagnostic per code: an underlying error may carry a URL or a path, which
+// never travels in a report.
+func failedReport(id string, err error) transfer.JobReport {
+	code := CodeIOFailed
+	var e *Error
+	var ae *pkgfmt.ArchiveError
+	switch {
+	case errors.As(err, &e):
+		code = e.Code
+	case errors.As(err, &ae):
+		code = ae.Code
+	}
+	return transfer.JobReport{JobID: id, Phase: transfer.PhaseFailed, ErrorCode: code, ErrorMessage: messageFor(code)}
+}
+
+var codeMessages = map[string]string{
+	CodeRefused:           "the storage server refused the copy",
+	CodeGrantExpired:      "the copy grant expired",
+	CodeSourceChanged:     "the package changed on the storage server",
+	CodeSourceUnreach:     "the storage server was not reachable",
+	CodePlaintextRefused:  "plaintext copy source is neither mesh nor loopback",
+	CodeTLSFailed:         "the storage server certificate could not be verified",
+	CodeSizeMismatch:      "a file size did not match the manifest",
+	CodeHashMismatch:      "a file did not match the manifest checksum",
+	CodeSecretMissing:     "the copy secret is not available",
+	CodeBadResponse:       "the storage server sent an unexpected response",
+	CodeIOFailed:          "a local file operation failed",
+	CodeInvalidJob:        "the copy job is invalid",
+	CodeKindNotConfigured: "no install directory is configured for this package kind",
+	CodeTargetExists:      "the install path already exists",
+	CodeNoSpace:           "not enough free space in the install directory",
+	CodeRecordFailed:      "the installation could not be recorded",
+}
+
+func messageFor(code string) string {
+	if m, ok := codeMessages[code]; ok {
+		return m
+	}
+	if strings.HasPrefix(code, "archive.") {
+		return "the archive was refused"
+	}
+	return "the copy failed"
+}

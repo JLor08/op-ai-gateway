@@ -776,6 +776,12 @@ type storageHook interface {
 	ResendInventory()
 }
 
+// installHook is the optional copy-target role: its capabilities travel on
+// every sample. *install.Installer satisfies it.
+type installHook interface {
+	Caps() *sample.InstallCaps
+}
+
 // transferWaker is the optional interface a poster may implement to deliver
 // the transfer document's doorbell: a pushed transfer_config document or a nil
 // payload on every (re)connect. Only *client.WSSender implements it.
@@ -1094,6 +1100,7 @@ type Agent struct {
 	// triggerTransferSync, the same type and rules as runtimeSync.
 	transfers      transferDriver
 	storage        storageHook
+	install        installHook
 	transferWake   <-chan json.RawMessage
 	transferPoster transferReportPoster
 	transferSync   runtimeSyncState
@@ -1232,6 +1239,9 @@ type Deps struct {
 	// Storage is the storage-server role (nil = absent; assign only a
 	// proven-non-nil value).
 	Storage storageHook
+	// Install is the copy-target role (nil = absent, e.g. the installer
+	// failed to open its dirs; assign only a proven-non-nil value).
+	Install installHook
 	// CertReloaders run after every certificate sync that installed a new
 	// leaf (syncCert, changed), so listeners holding the leaf -- the storage
 	// listener today -- pick it up. Each must be safe to call from the sync
@@ -1347,6 +1357,7 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 	}
 	a.transfers = d.Transfers
 	a.storage = d.Storage
+	a.install = d.Install
 	a.certReloaders = d.CertReloaders
 	if w, ok := d.Poster.(transferWaker); ok && d.Transfers != nil {
 		a.transferWake = w.TransferUpdates()
@@ -3309,12 +3320,10 @@ func (a *Agent) collectOnce(ctx context.Context) {
 		s.Storage = a.storage.Caps()
 		s.StorageInventory, storageDelivered = a.storage.PendingInventory()
 	}
-	if a.cfg.InstallConfigured() {
-		s.Install = &sample.InstallCaps{
-			BinariesDir:            a.cfg.InstallBinariesDir != "",
-			ModelsDir:              a.cfg.InstallModelsDir != "",
-			MaxConcurrentTransfers: a.cfg.StorageMaxConcurrentTransfers,
-		}
+	// The block comes from the running installer, so a target whose install
+	// dirs could not be opened is not offered copies.
+	if a.install != nil && a.cfg.InstallConfigured() {
+		s.Install = a.install.Caps()
 	}
 	ifaceDelivered := func() { /* no interface list is attached, so there is no delivery to record */ }
 	if a.netifCollector != nil && a.ifaces != nil {

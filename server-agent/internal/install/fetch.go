@@ -37,7 +37,8 @@ const (
 	CodeBadResponse      = "copy.bad_response"
 	CodeIOFailed         = "copy.io_failed"
 	CodeInvalidJob       = "copy.invalid_job"
-	CodeUnsupported      = "copy.unsupported"
+	// CodeKindNotConfigured: this agent has no install dir for the kind.
+	CodeKindNotConfigured = "copy.kind_not_configured"
 )
 
 const (
@@ -128,6 +129,9 @@ func (j *copyJob) pull(ctx context.Context) error {
 			return err
 		}
 		before += f.Size
+		if j.afterFile != nil {
+			j.afterFile(before)
+		}
 	}
 	return nil
 }

@@ -3,10 +3,12 @@
 
 // Package install is the target side of a storage copy: the AI server's agent
 // pulls a copy job's files from the storage agent into a staging directory
-// inside its own install dir, resumably and verified against the gateway
-// manifest's SHA-256. Nothing becomes visible outside <install dir>/.staging
-// in this file's scope; reserve, extract, rename, cancel and restart build on
-// the pull.
+// inside its own install dir (<install dir>/.staging/<job>), resumably and
+// verified against the gateway manifest's SHA-256, extracts a binary's
+// archive there, and only then renames the assembled tree onto the final
+// path computed from its own config and validated segments. An existing final
+// path is never overwritten; a failed or cancelled job leaves nothing outside
+// .staging. The Installer is a transfer.Consumer.
 package install
 
 import (
@@ -32,19 +34,36 @@ const (
 	defaultMaxConcurrent = 2
 )
 
-// Record describes one finished installation.
+// Record describes one finished installation: what OnInstalled receives
+// after the package was renamed onto its final path.
 type Record struct {
+	JobID     string
 	PackageID string
 	Kind      string
 	Category  string
 	Name      string
 	Version   string
-	// Path is the final directory, relative to the install dir.
+	// Digest is pkgfmt.PackageDigest over the gateway manifest's files (the
+	// archive file for a binary).
+	Digest string
+	// Path is the absolute final directory.
 	Path string
+	// Files are the installed files: the archive's file entries for a
+	// binary, the manifest files for a model.
+	Files       []RecordFile
+	InstalledAt time.Time
+}
+
+// RecordFile is one installed file of a Record.
+type RecordFile struct {
+	RelPath    string
+	Size       int64
+	SHA256     string
+	Executable bool
 }
 
 // Options configures an Installer. Empty BinariesDir or ModelsDir disables
-// that kind: jobs of it fail with copy.unsupported.
+// that kind: jobs of it fail with copy.kind_not_configured.
 type Options struct {
 	BinariesDir   string
 	ModelsDir     string
@@ -53,9 +72,17 @@ type Options struct {
 	// for the given certificate name. It is injected (a func) so this package
 	// does not import the trust store.
 	TLSConfig func(serverName string) *tls.Config
-	// Free and VolumeOf feed the space reservation of the lifecycle.
-	Free        func(string) (uint64, error)
-	VolumeOf    func(string) string
+	// Free and VolumeOf feed the space reservation of the lifecycle. Without
+	// both (and without Reservations) no space is reserved.
+	Free     func(string) (uint64, error)
+	VolumeOf func(string) string
+	// Reservations, when set, is shared with other writers on this host (the
+	// storage server) so neither overcommits a volume the other writes to;
+	// Free and VolumeOf are then not used.
+	Reservations *diskspace.Reservations
+	// OnInstalled is called after the rename onto the final path; an error
+	// moves the package back into staging and fails the job
+	// install.record_failed. nil = no-op.
 	OnInstalled func(Record) error
 	RetryBudget time.Duration
 	Now         func() time.Time
@@ -71,9 +98,29 @@ type Installer struct {
 	// watchdog is the read no-progress limit of a response body.
 	watchdog time.Duration
 
-	// reservations pads and holds the bytes of running jobs (set when both
-	// Free and VolumeOf are configured; used by the lifecycle).
+	// reservations pads and holds the bytes of admitted jobs (nil = no
+	// reservation: neither Options.Reservations nor Free and VolumeOf set).
 	reservations *diskspace.Reservations
+
+	// installMu serialises the final-path re-check and rename of every
+	// worker, so two jobs for one final path can not both pass the check.
+	installMu sync.Mutex
+
+	// applyMu serialises Apply and Close.
+	applyMu sync.Mutex
+
+	// wg counts workers and removal cleanups; Close waits for it.
+	wg sync.WaitGroup
+
+	// mu guards everything below. Lock order: mu, then a copyJob's mu; never
+	// installMu while holding mu.
+	mu       sync.Mutex
+	jobs     map[string]*jobState     // copy jobs of the last document
+	removing map[string]chan struct{} // job id -> closed when its removal cleanup ended
+	running  int                      // workers started and not yet ended
+	applied  bool                     // the first document has been applied
+	closed   bool                     // Close was called
+	seq      uint64                   // makes reservation keys unique per admission
 }
 
 // New opens the configured install dirs and creates their .staging dirs.
@@ -87,8 +134,13 @@ func New(opts Options) (*Installer, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	in := &Installer{opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog}
-	if opts.Free != nil && opts.VolumeOf != nil {
+	in := &Installer{
+		opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog,
+		jobs: map[string]*jobState{}, removing: map[string]chan struct{}{},
+	}
+	if opts.Reservations != nil {
+		in.reservations = opts.Reservations
+	} else if opts.Free != nil && opts.VolumeOf != nil {
 		in.reservations = diskspace.NewReservations(opts.Free, opts.VolumeOf)
 	}
 	for kind, dir := range map[string]string{pkgfmt.KindBinary: opts.BinariesDir, pkgfmt.KindModel: opts.ModelsDir} {
@@ -120,8 +172,25 @@ func openInstallRoot(dir string) (*os.Root, error) {
 	return r, nil
 }
 
-// Close releases the install dir roots.
+// Close stops every worker (their staging stays, so a new Installer on the
+// same dirs resumes), waits for workers and removal cleanups, and releases
+// the install dir roots. Apply after Close does nothing.
 func (in *Installer) Close() {
+	in.applyMu.Lock()
+	defer in.applyMu.Unlock()
+	in.mu.Lock()
+	if in.closed {
+		in.mu.Unlock()
+		return
+	}
+	in.closed = true
+	for _, st := range in.jobs {
+		if st.cancel != nil {
+			st.cancel()
+		}
+	}
+	in.mu.Unlock()
+	in.wg.Wait()
 	for _, r := range in.roots {
 		_ = r.Close()
 	}
@@ -129,7 +198,8 @@ func (in *Installer) Close() {
 
 // Progress is a snapshot of a job's pull.
 type Progress struct {
-	// Phase is "transferring" once pulling, "queued" before.
+	// Phase is a transfer.Phase* value: "queued" before the pull,
+	// "transferring" while pulling, then the lifecycle's later phases.
 	Phase      string
 	BytesDone  int64
 	BytesTotal int64
@@ -145,6 +215,11 @@ type copyJob struct {
 	spec transfer.CopyJob
 	root *os.Root
 
+	// afterFile, when set, is called by pull after each verified file with
+	// the manifest bytes staged so far (the lifecycle lowers the job's space
+	// reservation with it).
+	afterFile func(staged int64)
+
 	mu       sync.Mutex
 	progress Progress
 	lastTick time.Time
@@ -156,9 +231,12 @@ func (in *Installer) newCopyJob(spec transfer.CopyJob) (*copyJob, error) {
 	if !pkgfmt.ValidSegment(spec.JobID) {
 		return nil, &Error{Code: CodeInvalidJob, Err: errors.New("invalid job id")}
 	}
+	if k := spec.Package.Kind; k != pkgfmt.KindBinary && k != pkgfmt.KindModel {
+		return nil, &Error{Code: CodeInvalidJob, Err: errors.New("unknown package kind")}
+	}
 	root := in.roots[spec.Package.Kind]
 	if root == nil {
-		return nil, &Error{Code: CodeUnsupported, Err: fmt.Errorf("no install dir for kind %q", spec.Package.Kind)}
+		return nil, &Error{Code: CodeKindNotConfigured, Err: fmt.Errorf("no install dir for kind %q", spec.Package.Kind)}
 	}
 	files := spec.Package.Files
 	if len(files) == 0 {

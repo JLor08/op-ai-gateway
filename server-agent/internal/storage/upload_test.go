@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/resumable"
 	"op-ai-server-agent/internal/transfer"
 	"os"
@@ -459,6 +460,32 @@ func TestUploadNoSpaceFailsAtSessionStart(t *testing.T) {
 				t.Fatalf("put: %+v", r)
 			}
 		})
+	}
+}
+
+// TestSharedReservationsCountOtherWriters pins R33: with an external tracker
+// a claim made by another writer on the host (the copy-target installer) is
+// counted against the storage server's own jobs.
+func TestSharedReservationsCountOtherWriters(t *testing.T) {
+	free := func(string) (uint64, error) { return 3 << 30, nil }
+	shared := diskspace.NewReservations(free, func(string) string { return "vol" })
+	if err := shared.Reserve("copy:other", "/elsewhere", 2<<30); err != nil {
+		t.Fatal(err)
+	}
+	mod := t.TempDir()
+	s, err := New(Options{ModelsDir: mod, ListenPort: 8700, Reservations: shared})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	applyUploads(s, "e1", modelSession("job-s", map[string][]byte{"a": []byte("abc")}, []string{"a"}, false))
+	if j, _ := jobReport(s, "job-s"); j.Phase != transfer.PhaseFailed || j.ErrorCode != "upload.no_space" {
+		t.Fatalf("report with the shared claim: %+v", j)
+	}
+	shared.Release("copy:other")
+	applyUploads(s, "e2", modelSession("job-t", map[string][]byte{"a": []byte("abc")}, []string{"a"}, false))
+	if j, _ := jobReport(s, "job-t"); j.Phase == transfer.PhaseFailed {
+		t.Fatalf("report after the shared claim was released: %+v", j)
 	}
 }
 
