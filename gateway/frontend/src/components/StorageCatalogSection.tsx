@@ -68,9 +68,9 @@ export type StorageCatalogSectionProps = Readonly<{
   >;
   server: PortalServer;
   // Passed through to the dialogs so tests can inject fakes.
-  uploadFetcher?: StorageUploadDialogProps['fetcher'];
-  uploadSleep?: StorageUploadDialogProps['sleep'];
-  hfSleep?: HFImportDialogProps['sleep'];
+  uploadFetcher?: NonNullable<StorageUploadDialogProps['fetcher']>;
+  uploadSleep?: NonNullable<StorageUploadDialogProps['sleep']>;
+  hfSleep?: NonNullable<HFImportDialogProps['sleep']>;
   // The wait between catalog reloads while a package is in flux.
   pollSleep?: AbortableSleep;
 }>;

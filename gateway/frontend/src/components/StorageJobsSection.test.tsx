@@ -109,7 +109,7 @@ describe('StorageJobsSection', () => {
     unmount();
     release();
     await Promise.resolve();
-    expect(listStorageJobs.mock.calls.length).toBe(calls);
+    expect(listStorageJobs.mock.calls).toHaveLength(calls);
   });
 
   it('cancels an active job', async () => {
@@ -157,9 +157,11 @@ describe('StorageJobsSection', () => {
         scope="storage"
       />,
     );
-    expect((await screen.findAllByText(t.errorJobCancelledInstalled)).length).toBe(50);
+    expect(await screen.findAllByText(t.errorJobCancelledInstalled)).toHaveLength(50);
     fireEvent.click(screen.getByRole('button', { name: t.storageJobsLoadMore }));
-    await waitFor(() => expect(screen.getAllByText(t.errorJobCancelledInstalled).length).toBe(100));
+    await waitFor(() =>
+      expect(screen.getAllByText(t.errorJobCancelledInstalled)).toHaveLength(100),
+    );
   });
 
   it('hides cancel when the caller cannot manage the server', async () => {

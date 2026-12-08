@@ -94,6 +94,69 @@ function formatEta(seconds: number): string {
   return `${m}:${String(r).padStart(2, '0')}`;
 }
 
+type PollDeps = {
+  listJobs: (id: string, opts: { active?: boolean; limit?: number }) => Promise<StorageJob[]>;
+  loadHistory: (n: number) => Promise<void>;
+  serverId: string;
+  signal: AbortSignal;
+  wait: AbortableSleep;
+  limitRef: { current: number };
+  setActive: (rows: StorageJob[]) => void;
+  setError: (msg: string) => void;
+  getT: () => Translation;
+};
+type PollState = { hadActive: boolean; historyLoaded: boolean; failures: number };
+type PollStep = { stop: boolean; delay: number };
+
+// One fetch of the poll loop: stop (nothing active any more, or aborted), or
+// the wait before the next fetch (a failed fetch shows its error and backs off).
+async function pollStep(d: PollDeps, st: PollState): Promise<PollStep> {
+  try {
+    if (!st.historyLoaded) {
+      await d.loadHistory(d.limitRef.current);
+      st.historyLoaded = true;
+    }
+    const rows = await d.listJobs(d.serverId, { active: true });
+    if (d.signal.aborted) return { stop: true, delay: 0 };
+    d.setActive(rows);
+    d.setError('');
+    st.failures = 0;
+    if (rows.length === 0) {
+      // A job that just finished moves into the history.
+      if (st.hadActive) await d.loadHistory(d.limitRef.current);
+      return { stop: true, delay: 0 };
+    }
+    st.hadActive = true;
+    return { stop: false, delay: JOBS_POLL_MS };
+  } catch (err) {
+    if (d.signal.aborted) return { stop: true, delay: 0 };
+    d.setError(formatPortalError(err, d.getT()));
+    st.failures++;
+    return {
+      stop: false,
+      delay: Math.min(JOBS_POLL_MAX_MS, JOBS_POLL_MS * 2 ** (st.failures - 1)),
+    };
+  }
+}
+
+// Waits out the delay; false when the wait was aborted.
+async function waitUnlessAborted(d: PollDeps, delay: number): Promise<boolean> {
+  try {
+    await d.wait(delay, d.signal);
+  } catch {
+    return false;
+  }
+  return !d.signal.aborted;
+}
+
+async function pollStorageJobs(d: PollDeps): Promise<void> {
+  const st: PollState = { hadActive: false, historyLoaded: false, failures: 0 };
+  for (;;) {
+    const step = await pollStep(d, st);
+    if (step.stop || !(await waitUnlessAborted(d, step.delay))) return;
+  }
+}
+
 export function StorageJobsSection({
   t,
   api,
@@ -159,42 +222,17 @@ export function StorageJobsSection({
   useEffect(() => {
     const ctl = new AbortController();
     const wait = sleep ?? abortableSleep;
-    void (async () => {
-      let hadActive = false;
-      let historyLoaded = false;
-      let failures = 0;
-      for (;;) {
-        let delay = JOBS_POLL_MS;
-        try {
-          if (!historyLoaded) {
-            await loadHistory(limitRef.current);
-            historyLoaded = true;
-          }
-          const rows = await listJobs(serverId, { active: true });
-          if (ctl.signal.aborted) return;
-          setActive(rows);
-          setError('');
-          failures = 0;
-          if (rows.length === 0) {
-            // A job that just finished moves into the history.
-            if (hadActive) await loadHistory(limitRef.current);
-            return;
-          }
-          hadActive = true;
-        } catch (err) {
-          if (ctl.signal.aborted) return;
-          setError(formatPortalError(err, tRef.current));
-          failures++;
-          delay = Math.min(JOBS_POLL_MAX_MS, JOBS_POLL_MS * 2 ** (failures - 1));
-        }
-        try {
-          await wait(delay, ctl.signal);
-        } catch {
-          return;
-        }
-        if (ctl.signal.aborted) return;
-      }
-    })();
+    void pollStorageJobs({
+      listJobs,
+      loadHistory,
+      serverId,
+      signal: ctl.signal,
+      wait,
+      limitRef,
+      setActive,
+      setError,
+      getT: () => tRef.current,
+    });
     return () => ctl.abort();
   }, [listJobs, serverId, sleep, kick, loadHistory]);
 

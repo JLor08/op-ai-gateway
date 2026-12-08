@@ -66,6 +66,94 @@ function classify(err: unknown): FailureKind {
   return 'terminal';
 }
 
+type RetryContext = { signal?: AbortSignal; sleep: NonNullable<UploadOptions['sleep']> };
+
+// Runs op with the retry policy: transient failures back off (1 s doubling
+// to 30 s, Retry-After wins when present), at most UPLOAD_MAX_ATTEMPTS
+// attempts in a row; onMismatch handles a resync and counts as an attempt
+// without waiting.
+async function withRetry<T>(
+  ctx: RetryContext,
+  op: () => Promise<T>,
+  onMismatch?: (e: PortalApiError) => Promise<void>,
+): Promise<T> {
+  const { signal, sleep } = ctx;
+  let delay = UPLOAD_BACKOFF_START_MS;
+  for (let attempt = 1; ; attempt++) {
+    if (signal?.aborted) throw abortError();
+    try {
+      return await op();
+    } catch (err) {
+      if (signal?.aborted) throw abortError();
+      const kind = classify(err);
+      if (kind === 'terminal' || attempt >= UPLOAD_MAX_ATTEMPTS) throw err;
+      if (kind === 'mismatch') {
+        if (!onMismatch) throw err;
+        await onMismatch(err as PortalApiError);
+        continue;
+      }
+      const hint = err instanceof PortalApiError ? err.retryAfterSeconds : undefined;
+      await sleep(hint ? Math.min(hint * 1000, UPLOAD_BACKOFF_MAX_MS) : delay, signal);
+      delay = Math.min(delay * 2, UPLOAD_BACKOFF_MAX_MS);
+    }
+  }
+}
+
+type FileUploadJob = {
+  api: ReturnType<typeof storageApi>;
+  ctx: RetryContext;
+  serverId: string;
+  upload: StorageUpload;
+  index: number;
+  file: File;
+  startOffset: number;
+  onProgress: UploadOptions['onProgress'];
+};
+
+// Sends the rest of one file chunk by chunk, resyncing after an offset mismatch.
+async function uploadFileChunks(job: FileUploadJob): Promise<void> {
+  const { api, ctx, serverId, upload, index, file, onProgress } = job;
+  const { signal } = ctx;
+  const total = file.size;
+  let offset = job.startOffset;
+  // A 200 that does not advance received_bytes is a stall; the third in a
+  // row is treated as a transient failure that counts toward the retry cap.
+  let stalls = 0;
+  while (offset < total) {
+    const res = await withRetry(
+      ctx,
+      async () => {
+        const end = Math.min(offset + upload.chunk_bytes, total);
+        const r = await api.putStorageUploadChunk(
+          serverId,
+          upload.job_id,
+          index,
+          offset,
+          file.slice(offset, end),
+          signal,
+        );
+        const next = typeof r.received_bytes === 'number' ? Math.min(r.received_bytes, total) : end;
+        if (next <= offset && ++stalls >= 3) throw new Error('upload made no progress');
+        if (next > offset) stalls = 0;
+        return next;
+      },
+      async (e) => {
+        // Continue from what the agent holds: re-read the status, falling
+        // back to the figure in the refusal's body.
+        try {
+          const fresh = await api.getStorageUploadStatus(serverId, upload.job_id, signal);
+          offset = Math.min(fresh.files[index]?.received_bytes ?? 0, total);
+        } catch (statusErr) {
+          if (signal?.aborted || e.receivedBytes === undefined) throw statusErr;
+          offset = Math.min(e.receivedBytes, total);
+        }
+      },
+    );
+    offset = Math.max(offset, res);
+    onProgress({ fileIndex: index, sent: offset, total });
+  }
+}
+
 export async function uploadStorageFiles(
   fetcher: Fetcher,
   serverId: string,
@@ -74,42 +162,13 @@ export async function uploadStorageFiles(
   opts: UploadOptions,
 ): Promise<void> {
   const api = storageApi(fetcher);
-  const sleep = opts.sleep ?? defaultSleep;
-  const { signal } = opts;
+  const ctx: RetryContext = { signal: opts.signal, sleep: opts.sleep ?? defaultSleep };
+  const { signal } = ctx;
   if (files.length !== upload.files.length) {
     throw new Error('the files do not match the created upload');
   }
 
-  // Runs op with the retry policy: transient failures back off (1 s doubling
-  // to 30 s, Retry-After wins when present), at most UPLOAD_MAX_ATTEMPTS
-  // attempts in a row; onMismatch handles a resync and counts as an attempt
-  // without waiting.
-  async function withRetry<T>(
-    op: () => Promise<T>,
-    onMismatch?: (e: PortalApiError) => Promise<void>,
-  ): Promise<T> {
-    let delay = UPLOAD_BACKOFF_START_MS;
-    for (let attempt = 1; ; attempt++) {
-      if (signal?.aborted) throw abortError();
-      try {
-        return await op();
-      } catch (err) {
-        if (signal?.aborted) throw abortError();
-        const kind = classify(err);
-        if (kind === 'terminal' || attempt >= UPLOAD_MAX_ATTEMPTS) throw err;
-        if (kind === 'mismatch') {
-          if (!onMismatch) throw err;
-          await onMismatch(err as PortalApiError);
-          continue;
-        }
-        const hint = err instanceof PortalApiError ? err.retryAfterSeconds : undefined;
-        await sleep(hint ? Math.min(hint * 1000, UPLOAD_BACKOFF_MAX_MS) : delay, signal);
-        delay = Math.min(delay * 2, UPLOAD_BACKOFF_MAX_MS);
-      }
-    }
-  }
-
-  const initial = await withRetry(() =>
+  const initial = await withRetry(ctx, () =>
     api.getStorageUploadStatus(serverId, upload.job_id, signal),
   );
 
@@ -121,43 +180,17 @@ export async function uploadStorageFiles(
       opts.onProgress({ fileIndex: index, sent: total, total });
       continue;
     }
-    let offset = Math.min(st?.received_bytes ?? 0, total);
-    opts.onProgress({ fileIndex: index, sent: offset, total });
-    // A 200 that does not advance received_bytes is a stall; the third in a
-    // row is treated as a transient failure that counts toward the retry cap.
-    let stalls = 0;
-    while (offset < total) {
-      const res = await withRetry(
-        async () => {
-          const end = Math.min(offset + upload.chunk_bytes, total);
-          const r = await api.putStorageUploadChunk(
-            serverId,
-            upload.job_id,
-            index,
-            offset,
-            file.slice(offset, end),
-            signal,
-          );
-          const next =
-            typeof r.received_bytes === 'number' ? Math.min(r.received_bytes, total) : end;
-          if (next <= offset && ++stalls >= 3) throw new Error('upload made no progress');
-          if (next > offset) stalls = 0;
-          return next;
-        },
-        async (e) => {
-          // Continue from what the agent holds: re-read the status, falling
-          // back to the figure in the refusal's body.
-          try {
-            const fresh = await api.getStorageUploadStatus(serverId, upload.job_id, signal);
-            offset = Math.min(fresh.files[index]?.received_bytes ?? 0, total);
-          } catch (statusErr) {
-            if (signal?.aborted || e.receivedBytes === undefined) throw statusErr;
-            offset = Math.min(e.receivedBytes, total);
-          }
-        },
-      );
-      offset = Math.max(offset, res);
-      opts.onProgress({ fileIndex: index, sent: offset, total });
-    }
+    const startOffset = Math.min(st?.received_bytes ?? 0, total);
+    opts.onProgress({ fileIndex: index, sent: startOffset, total });
+    await uploadFileChunks({
+      api,
+      ctx,
+      serverId,
+      upload,
+      index,
+      file,
+      startOffset,
+      onProgress: opts.onProgress,
+    });
   }
 }

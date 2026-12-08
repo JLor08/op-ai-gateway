@@ -321,6 +321,17 @@ function canonicalRoles(roles: readonly ServerRole[]): ServerRole[] {
   return SERVER_ROLES.filter((r) => roles.includes(r));
 }
 
+// The roles key the admin-group candidates are fetched for (see the call site).
+function candidateRolesKeyFor(
+  mode: Mode,
+  createRoles: readonly ServerRole[],
+  isStorage: boolean,
+): string {
+  if (mode === 'create') return createRoles.join(',');
+  if (typeof mode !== 'string' && mode.kind === 'edit') return rolesOf(mode.server).join(',');
+  return isStorage ? 'storage' : 'ai';
+}
+
 function toggleRole(roles: readonly ServerRole[], role: ServerRole, on: boolean): ServerRole[] {
   return canonicalRoles(on ? [...roles, role] : roles.filter((r) => r !== role));
 }
@@ -665,14 +676,7 @@ export function ServerList({
   // The admin-group candidates depend on the roles the server carries (the
   // groups whose managers hold the right of every role): the selected roles on
   // create, the server's own roles on edit, the section's role otherwise.
-  const candidateRolesKey =
-    mode === 'create'
-      ? createRoles.join(',')
-      : typeof mode !== 'string' && mode.kind === 'edit'
-        ? rolesOf(mode.server).join(',')
-        : isStorage
-          ? 'storage'
-          : 'ai';
+  const candidateRolesKey = candidateRolesKeyFor(mode, createRoles, isStorage);
 
   useEffect(() => {
     if (!isAdmin) return;

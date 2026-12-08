@@ -53,7 +53,7 @@ export type HFImportDialogProps = Readonly<{
 // The repo's last path segment is the suggested package name.
 function nameFromRepo(repo: string): string {
   const parts = repo.trim().split('/');
-  return parts[parts.length - 1] ?? '';
+  return parts.at(-1) ?? '';
 }
 
 export function HFImportDialog({
@@ -106,7 +106,8 @@ export function HFImportDialog({
         repo: repo.trim(),
         revision: revision.trim() || 'main',
       });
-      for (let polls = 0; current.state === 'pending'; polls++) {
+      let polls = 0;
+      while (current.state === 'pending') {
         if (polls >= HF_POLL_MAX) {
           setPhase('timeout');
           return;
@@ -114,6 +115,7 @@ export function HFImportDialog({
         await wait(HF_POLL_MS, ctl.signal);
         if (ctl.signal.aborted) return;
         current = await api.getHFListing(serverId, current.request_id);
+        polls++;
       }
       if (ctl.signal.aborted) return;
       setListing(current);

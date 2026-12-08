@@ -192,7 +192,7 @@ describe('StorageCatalogSection', () => {
     await screen.findByText(t.storagePackageStateReady);
     const calls = getStorageCatalog.mock.calls.length;
     await new Promise((r) => setTimeout(r, 20));
-    expect(getStorageCatalog.mock.calls.length).toBe(calls);
+    expect(getStorageCatalog.mock.calls).toHaveLength(calls);
     expect(waits.every((w) => w === 2000)).toBe(true);
   });
 

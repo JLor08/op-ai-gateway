@@ -74,6 +74,84 @@ function latestInstallDisks(points: { disks?: PerfDisk[] }[]): PerfDisk[] {
   return [];
 }
 
+type PollDeps = {
+  api: InstalledPackagesSectionProps['api'];
+  serverId: string;
+  signal: AbortSignal;
+  wait: AbortableSleep;
+  setData: (res: InstalledPackages) => void;
+  setError: (msg: string) => void;
+  getT: () => Translation;
+  deleted: Set<string>;
+};
+type PollState = { failures: number; goneWaits: number };
+type PollStep = { stop: boolean; delay: number };
+
+// Whether another poll is due after a successful fetch: while a delete is
+// active (or a finished delete's row has not gone yet). Forgets the deleted
+// ids whose row is gone.
+function pollAgain(res: InstalledPackages, deleted: Set<string>, st: PollState): boolean {
+  const listed = new Set(res.packages.map((p) => p.install_job_id));
+  for (const id of deleted) if (!listed.has(id)) deleted.delete(id);
+  const pending = res.packages.some(
+    (p) => deleteActive(p) || (deleted.has(p.install_job_id) && !deleteSettledBad(p)),
+  );
+  if (!pending) return false;
+  // An active delete polls without limit; only the wait for a vanished
+  // row is bounded.
+  return res.packages.some(deleteActive) || ++st.goneWaits <= INSTALLED_GONE_MAX_POLLS;
+}
+
+// One fetch of the poll loop: stop, or the wait before the next fetch (a
+// failed fetch shows its error and backs off).
+async function pollStep(d: PollDeps, st: PollState): Promise<PollStep> {
+  try {
+    const res = await d.api.listInstalledPackages(d.serverId);
+    if (d.signal.aborted) return { stop: true, delay: 0 };
+    d.setData(res);
+    d.setError('');
+    st.failures = 0;
+    return { stop: !pollAgain(res, d.deleted, st), delay: INSTALLED_POLL_MS };
+  } catch (err) {
+    if (d.signal.aborted) return { stop: true, delay: 0 };
+    d.setError(formatPortalError(err, d.getT()));
+    st.failures++;
+    const delay = Math.min(INSTALLED_POLL_MAX_MS, INSTALLED_POLL_MS * 2 ** (st.failures - 1));
+    return { stop: false, delay };
+  }
+}
+
+// Waits out the delay; false when the wait was aborted.
+async function waitUnlessAborted(d: PollDeps, delay: number): Promise<boolean> {
+  try {
+    await d.wait(delay, d.signal);
+  } catch {
+    return false;
+  }
+  return !d.signal.aborted;
+}
+
+async function pollInstalledPackages(d: PollDeps): Promise<void> {
+  const st: PollState = { failures: 0, goneWaits: 0 };
+  for (;;) {
+    const step = await pollStep(d, st);
+    if (step.stop || !(await waitUnlessAborted(d, step.delay))) return;
+  }
+}
+
+// The kind column: the localized kind, an unknown kind as sent.
+function kindLabel(t: Translation, kind: string): string {
+  if (kind === 'binary') return t.installedPackagesKindBinary;
+  if (kind === 'model') return t.installedPackagesKindModel;
+  return kind;
+}
+
+function packageName(p: InstalledPackage): string {
+  const category = p.category ? `${p.category}/` : '';
+  const version = p.version ? ` ${p.version}` : '';
+  return `${category}${p.name}${version}`;
+}
+
 export function InstalledPackagesSection({
   t,
   api,
@@ -100,41 +178,16 @@ export function InstalledPackagesSection({
   useEffect(() => {
     const ctl = new AbortController();
     const wait = sleep ?? abortableSleep;
-    void (async () => {
-      let failures = 0;
-      let goneWaits = 0;
-      for (;;) {
-        let delay = INSTALLED_POLL_MS;
-        try {
-          const res = await api.listInstalledPackages(serverId);
-          if (ctl.signal.aborted) return;
-          setData(res);
-          setError('');
-          failures = 0;
-          const listed = new Set(res.packages.map((p) => p.install_job_id));
-          for (const id of deletedRef.current) if (!listed.has(id)) deletedRef.current.delete(id);
-          const pending = res.packages.some(
-            (p) =>
-              deleteActive(p) || (deletedRef.current.has(p.install_job_id) && !deleteSettledBad(p)),
-          );
-          if (!pending) return;
-          // An active delete polls without limit; only the wait for a vanished
-          // row is bounded.
-          if (!res.packages.some(deleteActive) && ++goneWaits > INSTALLED_GONE_MAX_POLLS) return;
-        } catch (err) {
-          if (ctl.signal.aborted) return;
-          setError(formatPortalError(err, tRef.current));
-          failures++;
-          delay = Math.min(INSTALLED_POLL_MAX_MS, INSTALLED_POLL_MS * 2 ** (failures - 1));
-        }
-        try {
-          await wait(delay, ctl.signal);
-        } catch {
-          return;
-        }
-        if (ctl.signal.aborted) return;
-      }
-    })();
+    void pollInstalledPackages({
+      api,
+      serverId,
+      signal: ctl.signal,
+      wait,
+      setData,
+      setError,
+      getT: () => tRef.current,
+      deleted: deletedRef.current,
+    });
     return () => ctl.abort();
   }, [api, serverId, sleep, kick]);
 
@@ -176,8 +229,7 @@ export function InstalledPackagesSection({
     setKick((k) => k + 1);
   }, [api, deleting, serverId]);
 
-  const pkgName = (p: InstalledPackage) =>
-    `${p.category ? `${p.category}/` : ''}${p.name}${p.version ? ` ${p.version}` : ''}`;
+  const pkgName = packageName;
 
   const status = (p: InstalledPackage) => {
     if (deleteActive(p)) return t.installedPackagesDeleting;
@@ -185,7 +237,8 @@ export function InstalledPackagesSection({
     if (deleteSettledBad(p) && p.delete_job) {
       const j = p.delete_job;
       const msg = j.error_code ? formatChatRunErrorCode(j.error_code, t) : j.error_message;
-      return `${t.installedPackagesDeleteFailed}${msg ? `: ${msg}` : ''}`;
+      const detail = msg ? `: ${msg}` : '';
+      return `${t.installedPackagesDeleteFailed}${detail}`;
     }
     return '';
   };
@@ -245,13 +298,7 @@ export function InstalledPackagesSection({
                     deleteActive(p) || deleteDone(p, deletedRef.current.has(p.install_job_id));
                   return (
                     <TableRow key={p.install_job_id} data-testid={`installed-${p.install_job_id}`}>
-                      <TableCell>
-                        {p.kind === 'binary'
-                          ? t.installedPackagesKindBinary
-                          : p.kind === 'model'
-                            ? t.installedPackagesKindModel
-                            : p.kind}
-                      </TableCell>
+                      <TableCell>{kindLabel(t, p.kind)}</TableCell>
                       <TableCell>{p.category}</TableCell>
                       <TableCell>{p.name}</TableCell>
                       <TableCell>{p.version}</TableCell>

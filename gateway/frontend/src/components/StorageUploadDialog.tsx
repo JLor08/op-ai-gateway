@@ -56,28 +56,115 @@ export type StorageUploadDialogProps = Readonly<{
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }>;
 
-export function StorageUploadDialog({
-  serverId,
-  status,
-  open,
-  onClose,
-  onDone,
-  t,
-  api,
-  fetcher,
-  sleep,
-}: StorageUploadDialogProps) {
-  const [kind, setKind] = useState<'binary' | 'model'>(status.binaries_dir ? 'binary' : 'model');
-  const [binaryFile, setBinaryFile] = useState<File | null>(null);
-  const [name, setName] = useState('');
-  const [version, setVersion] = useState('');
-  const [category, setCategory] = useState<StorageModelCategory>('chat');
-  const [modelFiles, setModelFiles] = useState<File[]>([]);
-  const [sha, setSha] = useState<string[]>([]);
-  const [phase, setPhase] = useState<Phase>('form');
-  const [progress, setProgress] = useState<Progress[]>([]);
-  const [rate, setRate] = useState(0);
-  const [error, setError] = useState('');
+type UploadKind = 'binary' | 'model';
+
+// The files the upload sends: the one archive of a binary, the model's files.
+function selectedFiles(kind: UploadKind, binaryFile: File | null, modelFiles: File[]): File[] {
+  if (kind !== 'binary') return modelFiles;
+  return binaryFile ? [binaryFile] : [];
+}
+
+// The problems the form shows (name, archive, version, file names and count).
+function modelFileProblems(t: Translation, modelFiles: File[]): string[] {
+  const problems: string[] = [];
+  if (modelFiles.length < 1 || modelFiles.length > MAX_MODEL_FILES) {
+    problems.push(t.storageUploadErrFileCount);
+  }
+  const seen = new Set<string>();
+  let dup = false;
+  if (modelFiles.some((f) => f.size === 0)) problems.push(t.storageUploadErrEmptyFile);
+  for (const f of modelFiles) {
+    if (!safeSegment(f.name)) problems.push(`${t.storageUploadErrFileName}: ${f.name}`);
+    const low = f.name.toLowerCase();
+    if (seen.has(low)) dup = true;
+    seen.add(low);
+  }
+  if (dup) problems.push(t.storageUploadErrDuplicate);
+  return problems;
+}
+
+function binaryFileProblems(
+  t: Translation,
+  binaryFile: File | null,
+  archive: ReturnType<typeof packageNameFromArchive>,
+  version: string,
+): string[] {
+  const problems: string[] = [];
+  if (binaryFile && !archive) problems.push(t.storageUploadErrArchive);
+  if (binaryFile?.size === 0) problems.push(t.storageUploadErrEmptyFile);
+  if (!safeSegment(version)) problems.push(t.storageUploadErrVersion);
+  return problems;
+}
+
+type FormState = {
+  kind: UploadKind;
+  name: string;
+  version: string;
+  category: StorageModelCategory;
+  binaryFile: File | null;
+  modelFiles: File[];
+  sha: string[];
+};
+
+function uploadProblems(
+  t: Translation,
+  form: FormState,
+  archive: ReturnType<typeof packageNameFromArchive>,
+): string[] {
+  const problems: string[] = [];
+  if (!safeSegment(form.name)) problems.push(t.storageUploadErrName);
+  if (form.kind === 'binary') {
+    problems.push(...binaryFileProblems(t, form.binaryFile, archive, form.version));
+  } else {
+    problems.push(...modelFileProblems(t, form.modelFiles));
+  }
+  return problems;
+}
+
+function isReady(
+  kind: UploadKind,
+  files: File[],
+  problems: string[],
+  shaBad: boolean,
+  archive: ReturnType<typeof packageNameFromArchive>,
+): boolean {
+  return files.length > 0 && problems.length === 0 && !shaBad && (kind === 'model' || !!archive);
+}
+
+function buildUploadRequest(
+  form: FormState,
+  list: File[],
+  archive: ReturnType<typeof packageNameFromArchive>,
+): StorageUploadRequest {
+  const { kind } = form;
+  return {
+    kind,
+    category: kind === 'model' ? form.category : '',
+    name: form.name,
+    // A model has no version; a binary's version is required.
+    version: kind === 'binary' ? form.version : '',
+    archive_format: kind === 'binary' && archive ? archive.format : '',
+    files: list.map((f, i) => ({
+      rel_path: f.name,
+      size: f.size,
+      expected_sha256: (form.sha[i] ?? '').trim().toLowerCase(),
+    })),
+  };
+}
+
+// The error line of a failed upload: the formatted error, its listener code
+// and the note that the job was cancelled once it existed.
+function uploadFailureMessage(err: unknown, t: Translation, jobStarted: boolean): string {
+  let msg = formatPortalError(err, t);
+  if (err instanceof PortalApiError && err.errorCode) msg += ` (${err.errorCode})`;
+  if (jobStarted) msg += ` ${t.storageUploadCancelledNote}`;
+  return msg;
+}
+
+// The upload's cancel plumbing: the abort controller of the running upload,
+// the job it created and the once-only job cancel. Leaving the page aborts a
+// running upload and cancels its job.
+function useUploadCancel(api: Pick<PortalApi, 'cancelStorageJob'>) {
   const abortRef = useRef<AbortController | null>(null);
   const jobRef = useRef('');
   // The job id whose cancel was already sent, so it is cancelled once.
@@ -92,7 +179,6 @@ export function StorageUploadDialog({
   };
   const cancelJobRef = useRef(cancelJob);
   cancelJobRef.current = cancelJob;
-  // Leaving the page aborts a running upload and cancels its job.
   useEffect(
     () => () => {
       if (abortRef.current) {
@@ -102,6 +188,220 @@ export function StorageUploadDialog({
     },
     [],
   );
+  return { abortRef, jobRef, cancelledRef, cancelJob };
+}
+
+type UploadRun = {
+  serverId: string;
+  api: Pick<PortalApi, 'createStorageUpload'>;
+  fetcher: typeof fetch;
+  sleep: StorageUploadDialogProps['sleep'];
+  t: Translation;
+  req: StorageUploadRequest;
+  list: File[];
+  ctl: AbortController;
+  jobRef: { current: string };
+  cancelJob: () => void;
+  onDone: () => void;
+  setPhase: (p: Phase) => void;
+  setError: (e: string) => void;
+  setRate: (r: number) => void;
+  setProgress: (fn: (prev: Progress[]) => Progress[]) => void;
+};
+
+// The progress callback of one upload: per-file sent bytes, the byte rate
+// since the first report and the per-file progress bars.
+function makeProgressHandler(run: UploadRun, startedAt: number) {
+  let base = -1;
+  const sentBy: number[] = run.list.map(() => 0);
+  return (p: { fileIndex: number; sent: number; total: number }) => {
+    sentBy[p.fileIndex] = p.sent;
+    const sum = sentBy.reduce((a, b) => a + b, 0);
+    if (base < 0) base = sum;
+    const secs = (Date.now() - startedAt) / 1000;
+    if (secs > 0.5) run.setRate(Math.max(0, (sum - base) / secs));
+    run.setProgress((prev) =>
+      prev.map((x, i) => (i === p.fileIndex ? { sent: p.sent, total: p.total } : x)),
+    );
+  };
+}
+
+// Creates the upload job and sends the files; every failure ends back in the
+// form, with the job cancelled so it does not hold the package key.
+async function performUpload(run: UploadRun, startedAt: number): Promise<void> {
+  const { serverId, list, ctl, jobRef } = run;
+  try {
+    const upload = await run.api.createStorageUpload(serverId, run.req);
+    jobRef.current = upload.job_id;
+    await uploadStorageFiles(run.fetcher, serverId, upload, list, {
+      signal: ctl.signal,
+      ...(run.sleep ? { sleep: run.sleep } : {}),
+      onProgress: makeProgressHandler(run, startedAt),
+    });
+    run.setPhase('done');
+    run.onDone();
+  } catch (err) {
+    if (isUploadAbort(err)) {
+      // Cancel before the job existed or after it was created: either way
+      // the job must not stay behind holding the package key.
+      run.cancelJob();
+      run.setPhase('form');
+      return;
+    }
+    run.setError(uploadFailureMessage(err, run.t, !!jobRef.current));
+    run.setPhase('form');
+    // The job is of no use any more; best effort, it may already be over.
+    run.cancelJob();
+  }
+}
+
+const UploadKindButton = ({
+  kind,
+  k,
+  enabled,
+  label,
+  why,
+  uploading,
+  onSelect,
+}: Readonly<{
+  kind: UploadKind;
+  k: UploadKind;
+  enabled: boolean;
+  label: string;
+  why: string;
+  uploading: boolean;
+  onSelect: (k: UploadKind) => void;
+}>) => (
+  <Tooltip title={enabled ? '' : why}>
+    <span>
+      <Button
+        variant={kind === k ? 'contained' : 'outlined'}
+        aria-pressed={kind === k}
+        disabled={!enabled || uploading}
+        onClick={() => onSelect(k)}
+      >
+        {label}
+      </Button>
+    </span>
+  </Tooltip>
+);
+
+const UploadFileRow = ({
+  t,
+  file,
+  phase,
+  sha,
+  progress,
+  onSha,
+}: Readonly<{
+  t: Translation;
+  file: File;
+  phase: Phase;
+  sha: string | undefined;
+  progress: Progress | undefined;
+  onSha: (value: string) => void;
+}>) => (
+  <Box>
+    <Typography variant="body2">
+      {file.name} ({formatBytes(file.size)})
+    </Typography>
+    {phase === 'form' && (
+      <TextField
+        label={t.storageUploadSha256}
+        value={sha ?? ''}
+        onChange={(e) => onSha(e.target.value)}
+        size="small"
+        fullWidth
+        error={shaInvalid(sha)}
+        helperText={shaInvalid(sha) ? t.storageUploadErrSha256 : undefined}
+        slotProps={{ htmlInput: { 'aria-label': `${t.storageUploadSha256} ${file.name}` } }}
+      />
+    )}
+    {phase !== 'form' && progress && (
+      <LinearProgress
+        variant="determinate"
+        value={progress.total > 0 ? (100 * progress.sent) / progress.total : 100}
+        aria-label={file.name}
+      />
+    )}
+  </Box>
+);
+
+const UploadFileChooser = ({
+  t,
+  kind,
+  disabled,
+  onBinary,
+  onModels,
+}: Readonly<{
+  t: Translation;
+  kind: UploadKind;
+  disabled: boolean;
+  onBinary: (file: File | null) => void;
+  onModels: (files: File[]) => void;
+}>) => (
+  <Button component="label" variant="outlined" disabled={disabled}>
+    {kind === 'binary' ? t.storageUploadChooseArchive : t.storageUploadChooseFiles}
+    <input
+      hidden
+      type="file"
+      data-testid="storage-upload-file-input"
+      multiple={kind === 'model'}
+      onChange={(e) => {
+        const picked = Array.from(e.target.files ?? []);
+        if (kind === 'binary') onBinary(picked[0] ?? null);
+        else onModels(picked);
+        e.target.value = '';
+      }}
+    />
+  </Button>
+);
+
+const UploadAlerts = ({
+  t,
+  phase,
+  problems,
+  hasFiles,
+  error,
+}: Readonly<{
+  t: Translation;
+  phase: Phase;
+  problems: string[];
+  hasFiles: boolean;
+  error: string;
+}>) => (
+  <>
+    {phase === 'form' && problems.length > 0 && hasFiles && (
+      <Alert severity="warning">{problems.join(' ')}</Alert>
+    )}
+    {error && <Alert severity="error">{error}</Alert>}
+    {phase === 'done' && <Alert severity="success">{t.storageUploadDone}</Alert>}
+  </>
+);
+
+export function StorageUploadDialog({
+  serverId,
+  status,
+  open,
+  onClose,
+  onDone,
+  t,
+  api,
+  fetcher,
+  sleep,
+}: StorageUploadDialogProps) {
+  const [kind, setKind] = useState<UploadKind>(status.binaries_dir ? 'binary' : 'model');
+  const [binaryFile, setBinaryFile] = useState<File | null>(null);
+  const [name, setName] = useState('');
+  const [version, setVersion] = useState('');
+  const [category, setCategory] = useState<StorageModelCategory>('chat');
+  const [modelFiles, setModelFiles] = useState<File[]>([]);
+  const [sha, setSha] = useState<string[]>([]);
+  const [phase, setPhase] = useState<Phase>('form');
+  const [progress, setProgress] = useState<Progress[]>([]);
+  const [rate, setRate] = useState(0);
+  const [error, setError] = useState('');
+  const { abortRef, jobRef, cancelledRef, cancelJob } = useUploadCancel(api);
 
   // Closing the dialog (only possible outside a running upload) forgets the
   // finished or failed attempt, so reopening it starts a fresh form instead of
@@ -119,33 +419,13 @@ export function StorageUploadDialog({
     setPhase('form');
   }, [open]);
 
-  const files: File[] = kind === 'binary' ? (binaryFile ? [binaryFile] : []) : modelFiles;
+  const files = selectedFiles(kind, binaryFile, modelFiles);
   const archive = binaryFile ? packageNameFromArchive(binaryFile.name) : null;
+  const form: FormState = { kind, name, version, category, binaryFile, modelFiles, sha };
 
-  const problems: string[] = [];
-  if (!safeSegment(name)) problems.push(t.storageUploadErrName);
-  if (kind === 'binary') {
-    if (binaryFile && !archive) problems.push(t.storageUploadErrArchive);
-    if (binaryFile?.size === 0) problems.push(t.storageUploadErrEmptyFile);
-    if (!safeSegment(version)) problems.push(t.storageUploadErrVersion);
-  } else {
-    if (modelFiles.length < 1 || modelFiles.length > MAX_MODEL_FILES) {
-      problems.push(t.storageUploadErrFileCount);
-    }
-    const seen = new Set<string>();
-    let dup = false;
-    if (modelFiles.some((f) => f.size === 0)) problems.push(t.storageUploadErrEmptyFile);
-    for (const f of modelFiles) {
-      if (!safeSegment(f.name)) problems.push(`${t.storageUploadErrFileName}: ${f.name}`);
-      const low = f.name.toLowerCase();
-      if (seen.has(low)) dup = true;
-      seen.add(low);
-    }
-    if (dup) problems.push(t.storageUploadErrDuplicate);
-  }
+  const problems = uploadProblems(t, form, archive);
   const shaBad = files.some((_, i) => shaInvalid(sha[i]));
-  const ready =
-    files.length > 0 && problems.length === 0 && !shaBad && (kind === 'model' || !!archive);
+  const ready = isReady(kind, files, problems, shaBad, archive);
 
   const pickBinary = (file: File | null) => {
     setBinaryFile(file);
@@ -163,61 +443,32 @@ export function StorageUploadDialog({
     jobRef.current = '';
     cancelledRef.current = '';
     const startedAt = Date.now();
-    const list = files;
-    const req: StorageUploadRequest = {
-      kind,
-      category: kind === 'model' ? category : '',
-      name,
-      // A model has no version; a binary's version is required.
-      version: kind === 'binary' ? version : '',
-      archive_format: kind === 'binary' && archive ? archive.format : '',
-      files: list.map((f, i) => ({
-        rel_path: f.name,
-        size: f.size,
-        expected_sha256: (sha[i] ?? '').trim().toLowerCase(),
-      })),
-    };
-    setProgress(list.map((f) => ({ sent: 0, total: f.size })));
+    setProgress(files.map((f) => ({ sent: 0, total: f.size })));
     setRate(0);
     setPhase('uploading');
     const ctl = new AbortController();
     abortRef.current = ctl;
     try {
-      const upload = await api.createStorageUpload(serverId, req);
-      jobRef.current = upload.job_id;
-      let base = -1;
-      const sentBy: number[] = list.map(() => 0);
-      await uploadStorageFiles(fetcher ?? fetch, serverId, upload, list, {
-        signal: ctl.signal,
-        ...(sleep ? { sleep } : {}),
-        onProgress: (p) => {
-          sentBy[p.fileIndex] = p.sent;
-          const sum = sentBy.reduce((a, b) => a + b, 0);
-          if (base < 0) base = sum;
-          const secs = (Date.now() - startedAt) / 1000;
-          if (secs > 0.5) setRate(Math.max(0, (sum - base) / secs));
-          setProgress((prev) =>
-            prev.map((x, i) => (i === p.fileIndex ? { sent: p.sent, total: p.total } : x)),
-          );
+      await performUpload(
+        {
+          serverId,
+          api,
+          fetcher: fetcher ?? fetch,
+          sleep,
+          t,
+          req: buildUploadRequest(form, files, archive),
+          list: files,
+          ctl,
+          jobRef,
+          cancelJob,
+          onDone,
+          setPhase,
+          setError,
+          setRate,
+          setProgress,
         },
-      });
-      setPhase('done');
-      onDone();
-    } catch (err) {
-      if (isUploadAbort(err)) {
-        // Cancel before the job existed or after it was created: either way
-        // the job must not stay behind holding the package key.
-        cancelJob();
-        setPhase('form');
-        return;
-      }
-      let msg = formatPortalError(err, t);
-      if (err instanceof PortalApiError && err.errorCode) msg += ` (${err.errorCode})`;
-      if (jobRef.current) msg += ` ${t.storageUploadCancelledNote}`;
-      setError(msg);
-      setPhase('form');
-      // The job is of no use any more; best effort, it may already be over.
-      cancelJob();
+        startedAt,
+      );
     } finally {
       abortRef.current = null;
     }
@@ -229,20 +480,6 @@ export function StorageUploadDialog({
   };
 
   const uploading = phase === 'uploading';
-  const kindButton = (k: 'binary' | 'model', enabled: boolean, label: string, why: string) => (
-    <Tooltip title={enabled ? '' : why}>
-      <span>
-        <Button
-          variant={kind === k ? 'contained' : 'outlined'}
-          aria-pressed={kind === k}
-          disabled={!enabled || uploading}
-          onClick={() => setKind(k)}
-        >
-          {label}
-        </Button>
-      </span>
-    </Tooltip>
-  );
 
   return (
     <Dialog open={open} onClose={uploading ? undefined : onClose} fullWidth maxWidth="sm">
@@ -250,38 +487,36 @@ export function StorageUploadDialog({
       <DialogContent>
         <Stack spacing={2} sx={{ mt: 1 }}>
           <Stack direction="row" spacing={1} role="group" aria-label={t.storageUploadKind}>
-            {kindButton(
-              'binary',
-              status.binaries_dir,
-              t.storageUploadKindBinary,
-              t.storageUploadKindBinaryDisabled,
-            )}
-            {kindButton(
-              'model',
-              status.models_dir,
-              t.storageUploadKindModel,
-              t.storageUploadKindModelDisabled,
-            )}
+            <UploadKindButton
+              kind={kind}
+              k="binary"
+              enabled={status.binaries_dir}
+              label={t.storageUploadKindBinary}
+              why={t.storageUploadKindBinaryDisabled}
+              uploading={uploading}
+              onSelect={setKind}
+            />
+            <UploadKindButton
+              kind={kind}
+              k="model"
+              enabled={status.models_dir}
+              label={t.storageUploadKindModel}
+              why={t.storageUploadKindModelDisabled}
+              uploading={uploading}
+              onSelect={setKind}
+            />
           </Stack>
           {phase !== 'done' && (
-            <Button component="label" variant="outlined" disabled={uploading}>
-              {kind === 'binary' ? t.storageUploadChooseArchive : t.storageUploadChooseFiles}
-              <input
-                hidden
-                type="file"
-                data-testid="storage-upload-file-input"
-                multiple={kind === 'model'}
-                onChange={(e) => {
-                  const picked = Array.from(e.target.files ?? []);
-                  if (kind === 'binary') pickBinary(picked[0] ?? null);
-                  else {
-                    setModelFiles(picked);
-                    setSha([]);
-                  }
-                  e.target.value = '';
-                }}
-              />
-            </Button>
+            <UploadFileChooser
+              t={t}
+              kind={kind}
+              disabled={uploading}
+              onBinary={pickBinary}
+              onModels={(picked) => {
+                setModelFiles(picked);
+                setSha([]);
+              }}
+            />
           )}
           <TextField
             label={t.storageUploadName}
@@ -317,45 +552,32 @@ export function StorageUploadDialog({
             </TextField>
           )}
           {files.map((f, i) => (
-            <Box key={`${f.name}-${i}`}>
-              <Typography variant="body2">
-                {f.name} ({formatBytes(f.size)})
-              </Typography>
-              {phase === 'form' && (
-                <TextField
-                  label={t.storageUploadSha256}
-                  value={sha[i] ?? ''}
-                  onChange={(e) =>
-                    setSha((prev) => {
-                      const next = [...prev];
-                      next[i] = e.target.value;
-                      return next;
-                    })
-                  }
-                  size="small"
-                  fullWidth
-                  error={shaInvalid(sha[i])}
-                  helperText={shaInvalid(sha[i]) ? t.storageUploadErrSha256 : undefined}
-                  slotProps={{ htmlInput: { 'aria-label': `${t.storageUploadSha256} ${f.name}` } }}
-                />
-              )}
-              {phase !== 'form' && progress[i] && (
-                <LinearProgress
-                  variant="determinate"
-                  value={progress[i].total > 0 ? (100 * progress[i].sent) / progress[i].total : 100}
-                  aria-label={f.name}
-                />
-              )}
-            </Box>
+            <UploadFileRow
+              key={`${f.name}-${i}`}
+              t={t}
+              file={f}
+              phase={phase}
+              sha={sha[i]}
+              progress={progress[i]}
+              onSha={(value) =>
+                setSha((prev) => {
+                  const next = [...prev];
+                  next[i] = value;
+                  return next;
+                })
+              }
+            />
           ))}
           {uploading && rate > 0 && (
             <Typography variant="caption">{formatBytes(rate)}/s</Typography>
           )}
-          {phase === 'form' && problems.length > 0 && files.length > 0 && (
-            <Alert severity="warning">{problems.join(' ')}</Alert>
-          )}
-          {error && <Alert severity="error">{error}</Alert>}
-          {phase === 'done' && <Alert severity="success">{t.storageUploadDone}</Alert>}
+          <UploadAlerts
+            t={t}
+            phase={phase}
+            problems={problems}
+            hasFiles={files.length > 0}
+            error={error}
+          />
         </Stack>
       </DialogContent>
       <DialogActions>
