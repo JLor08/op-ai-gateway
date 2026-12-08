@@ -4,10 +4,12 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/routing"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -359,5 +361,87 @@ func TestCreateCopyJobsDedupesRunning(t *testing.T) {
 	}
 	if _, err := svc.CreateCopyJobs(ctx, f.owner, f.st.ID, "spk_c", CreateCopyJobsRequest{TargetServerIDs: tooMany}); !errors.Is(err, ErrStorageCopyInvalid) {
 		t.Fatalf("33 targets = %v", err)
+	}
+}
+
+// failNthJobStore fails the n-th CreateStorageJob.
+type failNthJobStore struct {
+	routing.Store
+	n, seen int
+}
+
+func (s *failNthJobStore) CreateStorageJob(ctx context.Context, j routing.StorageJob) error {
+	s.seen++
+	if s.seen == s.n {
+		return errors.New("boom")
+	}
+	return s.Store.CreateStorageJob(ctx, j)
+}
+
+func TestCreateCopyJobsKeepsPartialResultsOnStoreError(t *testing.T) {
+	f := newCopyFixture(t)
+	ctx, svc := f.e.ctx, f.e.svc
+	f.installCaps(f.both.ID, InstallCaps{BinariesDir: true, ModelsDir: true})
+	f.setLAN(f.both.ID, "127.0.0.1")
+	f.installDisk(f.both.ID, f.e.now.Add(-time.Minute), uint64(100*gib), storageDirInstallModels)
+	svc.routes = &failNthJobStore{Store: svc.routes, n: 2}
+	res, err := svc.CreateCopyJobs(ctx, f.owner, f.st.ID, "spk_c", CreateCopyJobsRequest{TargetServerIDs: []string{f.ai.ID, f.both.ID}})
+	if err != nil || len(res) != 2 {
+		t.Fatalf("res = %+v, %v", res, err)
+	}
+	if res[0].Job == nil || res[0].ErrorCode != "" || res[1].Job != nil || res[1].ErrorCode != CopyResultFailed {
+		t.Fatalf("results = %+v", res)
+	}
+	jobs, _ := f.e.routes.StorageJobsByServer(ctx, f.ai.ID, false, 10)
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %d", len(jobs))
+	}
+}
+
+func TestCreateCopyJobsRefusesBinaryWithoutManifest(t *testing.T) {
+	f := newCopyFixture(t)
+	bin := routing.StoragePackage{
+		ID: "spk_bad", ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "x", Version: "1", ArchiveFormat: routing.StorageArchiveZip,
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now, SizeBytes: 1,
+		EntriesJSON: `{not json`, Files: []routing.StoragePackageFile{fileOf("1.zip", 1)},
+	}
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, bin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.svc.CreateCopyJobs(f.e.ctx, f.owner, f.st.ID, "spk_bad", CreateCopyJobsRequest{TargetServerIDs: []string{f.ai.ID}}); !errors.Is(err, ErrStoragePackageNotReady) {
+		t.Fatalf("create = %v", err)
+	}
+	if _, err := f.e.svc.CopyTargets(f.e.ctx, f.owner, f.st.ID, "spk_bad"); !errors.Is(err, ErrStoragePackageNotReady) {
+		t.Fatalf("targets = %v", err)
+	}
+	if _, err := copySnapshot(bin); !errors.Is(err, ErrStoragePackageNotReady) {
+		t.Fatalf("snapshot = %v", err)
+	}
+	if jobs, _ := f.e.routes.StorageJobsByServer(f.e.ctx, f.ai.ID, false, 10); len(jobs) != 0 {
+		t.Fatalf("jobs = %d", len(jobs))
+	}
+}
+
+func TestNormalizeCopyTargetsValidatesIDs(t *testing.T) {
+	for _, bad := range []string{"", "  ", strings.Repeat("a", 129), "../x", "a b", "a/b"} {
+		if _, err := normalizeCopyTargets([]string{bad}); !errors.Is(err, ErrStorageCopyInvalid) {
+			t.Fatalf("%q = %v", bad, err)
+		}
+	}
+	if got, err := normalizeCopyTargets([]string{" srv_a ", "srv_a", "srv_b"}); err != nil || !reflect.DeepEqual(got, []string{"srv_a", "srv_b"}) {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}
+
+func TestCreateCopyJobsTargetViewableButNotManageable(t *testing.T) {
+	f := newCopyFixture(t)
+	// stCM manages storage servers only: it sees the source, and the AI
+	// server is not one it manages.
+	res, err := f.e.svc.CreateCopyJobs(f.e.ctx, f.stCM, f.st.ID, "spk_c", CreateCopyJobsRequest{TargetServerIDs: []string{f.ai.ID}})
+	if err != nil || len(res) != 1 || res[0].ErrorCode != "server.not_found" || res[0].Job != nil {
+		t.Fatalf("res = %+v, %v", res, err)
+	}
+	if jobs, _ := f.e.routes.StorageJobsByServer(f.e.ctx, f.ai.ID, false, 10); len(jobs) != 0 {
+		t.Fatalf("jobs = %d", len(jobs))
 	}
 }

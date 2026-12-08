@@ -37,6 +37,9 @@ const (
 	// copyResultServerNotFound is the result code of a target the caller may
 	// not copy onto (or that does not exist or has no ai role).
 	copyResultServerNotFound = "server.not_found"
+	// CopyResultFailed is the result code of a target whose job could not be
+	// written (a store error); targets queued before it are kept.
+	CopyResultFailed = "storage.copy_failed"
 )
 
 var (
@@ -163,10 +166,18 @@ func (s *Service) copySource(ctx context.Context, principal auth.Token, storageI
 	if pkg.ServerID != src.ID {
 		return routing.AIServer{}, routing.StoragePackage{}, routing.ErrStoragePackageNotFound
 	}
-	if pkg.State != routing.StoragePackageReady {
+	if pkg.State != routing.StoragePackageReady || !copyManifestUsable(pkg) {
 		return routing.AIServer{}, routing.StoragePackage{}, ErrStoragePackageNotReady
 	}
 	return src, pkg, nil
+}
+
+// copyManifestUsable reports whether pkg can be copied: a binary needs a
+// parseable entries manifest (the target's copy entry is built from the
+// snapshot, which must never lack it). An unusable one is treated as not
+// ready, for the whole call.
+func copyManifestUsable(pkg routing.StoragePackage) bool {
+	return pkg.Kind != routing.StorageKindBinary || json.Valid([]byte(pkg.EntriesJSON))
 }
 
 // copyRequiredBytes is what a target's volume must hold for pkg: the archive
@@ -238,7 +249,7 @@ func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, pk
 		return CopyTargetDTO{}, err
 	}
 	required := copyRequiredBytes(pkg)
-	free, known, err := s.installFreeBytes(ctx, dst.ID, dirKind)
+	free, known, err := s.newestDiskFree(ctx, dst.ID, dirKind)
 	if err != nil {
 		return CopyTargetDTO{}, err
 	}
@@ -263,33 +274,14 @@ func hasActiveCopy(active []routing.StorageJob, packageID, targetID string) bool
 	})
 }
 
-// installFreeBytes is the free space of the newest telemetry sample of the
-// last storageSpaceSampleMaxAge whose disk entry lists dirKind; known is
-// false when there is none.
-func (s *Service) installFreeBytes(ctx context.Context, serverID, dirKind string) (free uint64, known bool, err error) {
-	now := s.clock().UTC()
-	samples, err := s.routes.TelemetrySamples(ctx, serverID, now.Add(-storageSpaceSampleMaxAge), now, 0)
-	if err != nil {
-		return 0, false, err
-	}
-	for i := len(samples) - 1; i >= 0; i-- {
-		for _, d := range samples[i].Disks {
-			if slices.Contains(d.Dirs, dirKind) {
-				return d.FreeBytes, true, nil
-			}
-		}
-	}
-	return 0, false, nil
-}
-
 // normalizeCopyTargets validates and deduplicates the requested targets,
 // keeping the request order.
 func normalizeCopyTargets(ids []string) ([]string, error) {
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
-		if id == "" {
-			return nil, storageCopyInvalid("a target server id must not be empty")
+		if !routing.ValidStorageSegment(id) {
+			return nil, storageCopyInvalid("a target server id must be a safe segment of at most 128 characters")
 		}
 		if !slices.Contains(out, id) {
 			out = append(out, id)
@@ -303,16 +295,17 @@ func normalizeCopyTargets(ids []string) ([]string, error) {
 
 // copySnapshot is the package as a copy job keeps it. A binary also carries
 // its archive manifest and unpacked size (R34).
-func copySnapshot(pkg routing.StoragePackage) StorageJobSnapshot {
+func copySnapshot(pkg routing.StoragePackage) (StorageJobSnapshot, error) {
 	snap := storageDeleteSnapshot(pkg)
 	snap.PreviousState = ""
 	if pkg.Kind == routing.StorageKindBinary {
-		if json.Valid([]byte(pkg.EntriesJSON)) {
-			snap.Entries = json.RawMessage(pkg.EntriesJSON)
+		if !copyManifestUsable(pkg) {
+			return snap, ErrStoragePackageNotReady
 		}
+		snap.Entries = json.RawMessage(pkg.EntriesJSON)
 		snap.UnpackedBytes = pkg.UnpackedBytes
 	}
-	return snap
+	return snap, nil
 }
 
 // CreateCopyJobs queues a copy of a ready package of a storage server onto
@@ -341,36 +334,41 @@ func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, stor
 	var created []routing.StorageJob
 	for _, id := range ids {
 		res := CopyJobResultDTO{TargetServerID: id}
+		// A store error fails only this target: the ones already queued keep
+		// their jobs and are released below.
+		fail := func(err error) {
+			slog.Warn("storage copy: target failed", "server_id", id, "err", err)
+			res.ErrorCode = CopyResultFailed
+		}
 		dst, err := s.authorizeServer(ctx, principal, id)
-		if errors.Is(err, ErrServerNotFound) || (err == nil && dst.ID == src.ID) {
+		switch {
+		case errors.Is(err, ErrServerNotFound) || (err == nil && dst.ID == src.ID):
 			res.ErrorCode = copyResultServerNotFound
-			results = append(results, res)
-			continue
+		case err != nil:
+			fail(err)
+		default:
+			verdict, err := s.copyVerdict(ctx, src, dst, pkg, active)
+			switch {
+			case err != nil:
+				fail(err)
+			case !verdict.Eligible:
+				res.ErrorCode = verdict.Reason
+			default:
+				job, code, err := s.insertCopyJob(ctx, principal, src, dst, pkg)
+				switch {
+				case errors.Is(err, ErrStoragePackageNotReady):
+					res.ErrorCode = ErrStoragePackageNotReady.Error()
+				case err != nil:
+					fail(err)
+				case code != "":
+					res.ErrorCode = code
+				default:
+					created = append(created, job)
+					active = append(active, job)
+				}
+			}
 		}
-		if err != nil {
-			return nil, err
-		}
-		verdict, err := s.copyVerdict(ctx, src, dst, pkg, active)
-		if err != nil {
-			return nil, err
-		}
-		if !verdict.Eligible {
-			res.ErrorCode = verdict.Reason
-			results = append(results, res)
-			continue
-		}
-		job, code, err := s.insertCopyJob(ctx, principal, src, dst, pkg)
-		if err != nil {
-			return nil, err
-		}
-		if code != "" {
-			res.ErrorCode = code
-			results = append(results, res)
-			continue
-		}
-		created = append(created, job)
 		results = append(results, res)
-		active = append(active, job)
 	}
 	if len(created) == 0 {
 		return results, nil
@@ -442,7 +440,11 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 	if hasActiveCopy(active, cur.ID, dst.ID) {
 		return routing.StorageJob{}, CopyReasonAlreadyRunning, nil
 	}
-	raw, err := json.Marshal(copySnapshot(cur))
+	snap, err := copySnapshot(cur)
+	if err != nil {
+		return routing.StorageJob{}, "", err
+	}
+	raw, err := json.Marshal(snap)
 	if err != nil {
 		return routing.StorageJob{}, "", err
 	}

@@ -323,7 +323,8 @@ func (s *Service) storageTargetStatus(ctx context.Context, srv routing.AIServer)
 	st.Declared = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureStorageTarget)
 	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
 	if err != nil {
-		slog.Warn("storage target status: capabilities read failed", "server_id", srv.ID, "err", err)
+		// The error is not logged: it may carry store details beyond the id.
+		slog.Warn("storage target status: capabilities read failed", "server_id", srv.ID)
 		return st
 	}
 	if !ok || caps.InstallJSON == "" {

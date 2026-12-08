@@ -389,24 +389,36 @@ func (s *Service) insertStorageIngest(ctx context.Context, pkg routing.StoragePa
 // storageSpaceSampleMaxAge whose disk entry lists dirKind: its free bytes
 // must hold need plus the safety margin.
 func (s *Service) checkStorageSpace(ctx context.Context, serverID, dirKind string, need int64) error {
-	now := s.clock().UTC()
-	samples, err := s.routes.TelemetrySamples(ctx, serverID, now.Add(-storageSpaceSampleMaxAge), now, 0)
+	free, known, err := s.newestDiskFree(ctx, serverID, dirKind)
 	if err != nil {
 		return err
 	}
+	if !known {
+		return ErrStorageSpaceUnknown
+	}
+	if free < uint64(need+storageSafetyMargin(need)) {
+		return ErrStorageSpaceInsufficient
+	}
+	return nil
+}
+
+// newestDiskFree is the free space of the newest telemetry sample of the last
+// storageSpaceSampleMaxAge whose disk entry lists dirKind; known is false
+// when there is none. Samples come back oldest first.
+func (s *Service) newestDiskFree(ctx context.Context, serverID, dirKind string) (free uint64, known bool, err error) {
+	now := s.clock().UTC()
+	samples, err := s.routes.TelemetrySamples(ctx, serverID, now.Add(-storageSpaceSampleMaxAge), now, 0)
+	if err != nil {
+		return 0, false, err
+	}
 	for i := len(samples) - 1; i >= 0; i-- {
 		for _, d := range samples[i].Disks {
-			if !slices.Contains(d.Dirs, dirKind) {
-				continue
+			if slices.Contains(d.Dirs, dirKind) {
+				return d.FreeBytes, true, nil
 			}
-			want := need + storageSafetyMargin(need)
-			if d.FreeBytes < uint64(want) {
-				return ErrStorageSpaceInsufficient
-			}
-			return nil
 		}
 	}
-	return ErrStorageSpaceUnknown
+	return 0, false, nil
 }
 
 // storageDialAddress is the host the gateway dials for srv's storage
