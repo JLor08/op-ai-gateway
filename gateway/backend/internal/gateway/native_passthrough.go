@@ -851,10 +851,10 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	useSwitchMemo := switchApplies && s.switchMemo != nil && si.ClientSession != ""
 	var switchKey rejectedBlobKey
 	if switchApplies {
-		var dropped, stripped int
-		upstreamBody, dropped, stripped = sanitizeSwitchHistory(upstreamBody, switchFlavor, switchClass)
-		if dropped+stripped > 0 {
-			slog.Debug("native passthrough: removed unreadable reasoning from replayed history", "api_flavor", switchFlavor, "target_class", switchClass, "dropped", dropped, "stripped", stripped)
+		var dropped, stripped, converted int
+		upstreamBody, dropped, stripped, converted = sanitizeSwitchHistory(upstreamBody, switchFlavor, switchClass)
+		if dropped+stripped+converted > 0 {
+			slog.Debug("native passthrough: edited replayed history for the target", "api_flavor", switchFlavor, "target_class", switchClass, "dropped", dropped, "stripped", stripped, "converted", converted)
 		}
 	}
 	if useSwitchMemo {

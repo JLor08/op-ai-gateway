@@ -151,7 +151,7 @@ func TestSanitizeSwitchHistoryRules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(tc.body)
-			out, dropped, stripped := sanitizeSwitchHistory(raw, tc.flavor, tc.class)
+			out, dropped, stripped, _ := sanitizeSwitchHistory(raw, tc.flavor, tc.class)
 			if dropped != tc.wantDropped || stripped != tc.wantStripped {
 				t.Fatalf("dropped/stripped = %d/%d, want %d/%d", dropped, stripped, tc.wantDropped, tc.wantStripped)
 			}
@@ -189,7 +189,7 @@ func TestSanitizeSwitchHistoryNoOpReturnsSameSlice(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(tc.body)
-			out, dropped, stripped := sanitizeSwitchHistory(raw, tc.flavor, tc.class)
+			out, dropped, stripped, _ := sanitizeSwitchHistory(raw, tc.flavor, tc.class)
 			if dropped+stripped != 0 {
 				t.Fatalf("counts = %d/%d, want 0", dropped, stripped)
 			}
@@ -202,7 +202,7 @@ func TestSanitizeSwitchHistoryNoOpReturnsSameSlice(t *testing.T) {
 
 func TestSanitizeSwitchHistoryEditPreservesLargeNumbers(t *testing.T) {
 	raw := []byte(`{"seed":12345678901234567890,"input":[{"type":"reasoning","encrypted_content":""},{"type":"message","n":1.50}]}`)
-	out, dropped, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassOpenAIVendor)
+	out, dropped, _, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassOpenAIVendor)
 	if dropped != 1 {
 		t.Fatalf("dropped = %d", dropped)
 	}
@@ -225,7 +225,7 @@ func TestSanitizeSwitchHistoryOwnChatGPTSessionUntouched(t *testing.T) {
 		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},` +
 		`{"type":"reasoning","id":"rs_1","summary":[],"content":[],"encrypted_content":"gAAAAAB"},` +
 		`{"type":"function_call","call_id":"c1","name":"sh","arguments":"{}"}]}`)
-	out, dropped, stripped := sanitizeSwitchHistory(raw, flavorResp, switchClassOpenAIVendor)
+	out, dropped, stripped, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassOpenAIVendor)
 	if dropped+stripped != 0 || &out[0] != &raw[0] || len(out) != len(raw) {
 		t.Fatalf("own session must be returned unchanged: %d/%d", dropped, stripped)
 	}
@@ -238,7 +238,7 @@ func TestSanitizeSwitchHistoryMergesUsersAfterEmptiedTurn(t *testing.T) {
 		`{"role":"user","content":"first"},` +
 		`{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":""}]},` +
 		`{"role":"user","content":[{"type":"text","text":"second"},{"type":"image","source":{}}]}]}`)
-	out, dropped, _ := sanitizeSwitchHistory(raw, flavorMsgs, switchClassAnthropicVendor)
+	out, dropped, _, _ := sanitizeSwitchHistory(raw, flavorMsgs, switchClassAnthropicVendor)
 	if dropped != 1 {
 		t.Fatalf("dropped = %d", dropped)
 	}
@@ -282,7 +282,7 @@ func TestSanitizeSwitchHistoryGateSkipsParseForOwnSession(t *testing.T) {
 		`{"type":"reasoning","id":"rs_2","summary":[],"content":[],"encrypted_content":"gAAAAABpZ3yTT0Q"},` +
 		`{"type":"reasoning","id":"rs_3","summary":[],"content":[],"encrypted_content":"gAAAAABpZ3zZZ9w"}]}`)
 	before := switchHistoryParses.Load()
-	out, dropped, stripped := sanitizeSwitchHistory(raw, flavorResp, switchClassOpenAIVendor)
+	out, dropped, stripped, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassOpenAIVendor)
 	if dropped+stripped != 0 || &out[0] != &raw[0] {
 		t.Fatalf("want same slice, got %d/%d", dropped, stripped)
 	}
@@ -291,7 +291,7 @@ func TestSanitizeSwitchHistoryGateSkipsParseForOwnSession(t *testing.T) {
 	}
 	// Local messages: no rules, no scan.
 	msgs := []byte(`{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":""}]}]}`)
-	if out, _, _ := sanitizeSwitchHistory(msgs, flavorMsgs, switchClassLocal); &out[0] != &msgs[0] {
+	if out, _, _, _ := sanitizeSwitchHistory(msgs, flavorMsgs, switchClassLocal); &out[0] != &msgs[0] {
 		t.Fatal("local messages must return raw")
 	}
 	if n := switchHistoryParses.Load() - before; n != 0 {
@@ -300,13 +300,13 @@ func TestSanitizeSwitchHistoryGateSkipsParseForOwnSession(t *testing.T) {
 }
 
 func TestSanitizeSwitchHistoryGateToleratesWhitespace(t *testing.T) {
-	out, dropped, _ := sanitizeSwitchHistory(
+	out, dropped, _, _ := sanitizeSwitchHistory(
 		[]byte("{\"input\": [{\"type\": \"reasoning\", \"encrypted_content\" \n: \t\"\"}, {\"type\":\"message\"}]}"),
 		flavorResp, switchClassOpenAIVendor)
 	if dropped != 1 || len(decodeList(t, out, "input")) != 1 {
 		t.Fatalf("whitespace-formatted minted item must be dropped: %d %s", dropped, out)
 	}
-	out, dropped, _ = sanitizeSwitchHistory(
+	out, dropped, _, _ = sanitizeSwitchHistory(
 		[]byte(`{"messages": [{"role":"assistant","content":[{"type":"thinking","signature" : null}]}]}`),
 		flavorMsgs, switchClassAnthropicVendor)
 	if dropped != 1 || len(decodeList(t, out, "messages")) != 0 {
@@ -332,7 +332,7 @@ func TestSanitizeSwitchHistoryGateHitButUnrewritableIsNoOp(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(tc.body)
-			out, dropped, stripped := sanitizeSwitchHistory(raw, tc.flavor, tc.class)
+			out, dropped, stripped, _ := sanitizeSwitchHistory(raw, tc.flavor, tc.class)
 			if dropped+stripped != 0 || len(out) != len(raw) || &out[0] != &raw[0] {
 				t.Fatalf("expected same slice and zero counts, got %d/%d", dropped, stripped)
 			}
@@ -344,7 +344,7 @@ func TestSanitizeSwitchHistoryLocalCodexBodyWithReasoningConfigNotParsed(t *test
 	raw := []byte(`{"model":"qwen","reasoning":{"effort":"low"},"input":[` +
 		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
 	before := switchHistoryParses.Load()
-	out, dropped, stripped := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	out, dropped, stripped, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
 	if dropped+stripped != 0 || &out[0] != &raw[0] {
 		t.Fatalf("want same slice, got %d/%d", dropped, stripped)
 	}
@@ -460,7 +460,7 @@ func TestSanitizeSwitchHistoryLocalOwnReasoningShapesNotParsed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			raw := []byte(body)
 			before := switchHistoryParses.Load()
-			out, dropped, stripped := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+			out, dropped, stripped, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
 			if dropped+stripped != 0 || &out[0] != &raw[0] || len(out) != len(raw) {
 				t.Fatalf("want same slice, got %d/%d", dropped, stripped)
 			}
@@ -476,7 +476,7 @@ func TestSanitizeSwitchHistoryLocalVendorBlobStillHandled(t *testing.T) {
 	raw := []byte(`{"input":[{"type":"reasoning","encrypted_content":"gAAA","summary":[]},` +
 		`{"type":"reasoning","encrypted_content":"gAAB","summary":[{"type":"summary_text","text":"t"}]},` +
 		`{"type":"reasoning","encrypted_content":"","content":[{"type":"reasoning_text","text":"own"}]}]}`)
-	out, dropped, stripped := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	out, dropped, stripped, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
 	if dropped != 1 || stripped != 1 {
 		t.Fatalf("dropped/stripped = %d/%d, want 1/1", dropped, stripped)
 	}
@@ -486,5 +486,215 @@ func TestSanitizeSwitchHistoryLocalVendorBlobStillHandled(t *testing.T) {
 	}
 	if _, ok := items[0]["encrypted_content"]; ok {
 		t.Fatalf("blob must be stripped: %v", items[0])
+	}
+}
+
+// decodeRawItems decodes body["input"] with every item kept as raw JSON.
+func decodeRawItems(t *testing.T, body []byte) []map[string]json.RawMessage {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		t.Fatalf("body is not JSON: %v: %s", err, body)
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(top["input"], &items); err != nil {
+		t.Fatalf("input is not a list: %v", err)
+	}
+	return items
+}
+
+func TestSanitizeSwitchHistoryLocalDropsCodexOnlyItems(t *testing.T) {
+	const msg = `{"type":"message","role":"user","content":"hi"}`
+	for _, typ := range []string{"additional_tools", "web_search_call", "item_reference", "compaction"} {
+		t.Run(typ, func(t *testing.T) {
+			raw := []byte(`{"input":[` + msg + `,{"type":"` + typ + `","id":"x","tools":[]},` + msg + `]}`)
+			out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+			if dropped != 1 || stripped != 0 || converted != 0 {
+				t.Fatalf("counts = %d/%d/%d, want 1/0/0", dropped, stripped, converted)
+			}
+			if got := itemTypes(decodeList(t, out, "input")); !equalStrings(got, []string{"message", "message"}) {
+				t.Fatalf("types = %v", got)
+			}
+		})
+	}
+}
+
+func TestSanitizeSwitchHistoryLocalConvertsCustomToolCall(t *testing.T) {
+	cases := []struct {
+		name     string
+		item     string
+		wantArgs string
+	}{
+		{
+			"string input", `{"type":"custom_tool_call","id":"ctc_1","call_id":"c1","name":"apply_patch","status":"completed","input":"*** Begin \"x\"\n","extra":{"n":12345678901234567890}}`,
+			`{"input":"*** Begin \"x\"\n"}`,
+		},
+		{"object input", `{"type":"custom_tool_call","call_id":"c1","name":"n","input":{"a":1}}`, `{"input":{"a":1}}`},
+		{"missing input", `{"type":"custom_tool_call","call_id":"c1","name":"n"}`, `{"input":""}`},
+		{"null input", `{"type":"custom_tool_call","call_id":"c1","name":"n","input":null}`, `{"input":""}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"input":[` + tc.item + `]}`)
+			out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+			if dropped != 0 || stripped != 0 || converted != 1 {
+				t.Fatalf("counts = %d/%d/%d, want 0/0/1", dropped, stripped, converted)
+			}
+			it := decodeRawItems(t, out)[0]
+			if string(it["type"]) != `"function_call"` {
+				t.Fatalf("type = %s", it["type"])
+			}
+			if _, ok := it["input"]; ok {
+				t.Fatal("input key must be removed")
+			}
+			var args string
+			if err := json.Unmarshal(it["arguments"], &args); err != nil || args != tc.wantArgs {
+				t.Fatalf("arguments = %s (%v), want JSON string of %s", it["arguments"], err, tc.wantArgs)
+			}
+			var orig map[string]json.RawMessage
+			_ = json.Unmarshal([]byte(tc.item), &orig)
+			for k, v := range orig {
+				if k == "type" || k == "input" {
+					continue
+				}
+				if string(it[k]) != string(v) {
+					t.Fatalf("field %s = %s, want %s", k, it[k], v)
+				}
+			}
+		})
+	}
+}
+
+func TestSanitizeSwitchHistoryLocalConvertsCustomToolCallOutput(t *testing.T) {
+	for _, output := range []string{`"done"`, `[{"type":"input_text","text":"done"}]`} {
+		raw := []byte(`{"input":[{"type":"custom_tool_call_output","call_id":"c1","id":"o1","output":` + output + `}]}`)
+		out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+		if dropped != 0 || stripped != 0 || converted != 1 {
+			t.Fatalf("counts = %d/%d/%d, want 0/0/1", dropped, stripped, converted)
+		}
+		it := decodeRawItems(t, out)[0]
+		if string(it["type"]) != `"function_call_output"` || string(it["output"]) != output ||
+			string(it["call_id"]) != `"c1"` || string(it["id"]) != `"o1"` {
+			t.Fatalf("unexpected item: %v", it)
+		}
+	}
+}
+
+func TestSanitizeSwitchHistoryLocalMixedBody(t *testing.T) {
+	raw := []byte(`{"seed":12345678901234567890,"input":[` +
+		`{"type":"message","role":"user","content":"a"},` +
+		`{"type":"additional_tools","role":"developer","tools":[{"type":"custom"}]},` +
+		`{"type":"reasoning","encrypted_content":"gAAA","summary":[]},` +
+		`{"type":"custom_tool_call","call_id":"c1","name":"n","input":"x"},` +
+		`{"type":"custom_tool_call_output","call_id":"c1","output":"y"},` +
+		`{"type":"web_search_call","id":"w"},{"type":"item_reference","id":"r"},` +
+		`{"type":"function_call","call_id":"c2","name":"f","arguments":"{}","big":12345678901234567890}]}`)
+	out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if dropped != 4 || stripped != 0 || converted != 2 {
+		t.Fatalf("counts = %d/%d/%d, want 4/0/2", dropped, stripped, converted)
+	}
+	want := []string{"message", "function_call", "function_call_output", "function_call"}
+	if got := itemTypes(decodeList(t, out, "input")); !equalStrings(got, want) {
+		t.Fatalf("types = %v, want %v", got, want)
+	}
+	if !bytes.Contains(out, []byte(`12345678901234567890`)) || !bytes.Contains(out, []byte(`"seed":12345678901234567890`)) {
+		t.Fatalf("large numbers not preserved: %s", out)
+	}
+}
+
+func TestSanitizeSwitchHistoryLocalCodexBodyNotParsed(t *testing.T) {
+	raw := []byte(`{"model":"qwen","tools":[{"type":"custom","name":"apply_patch"},{"type":"namespace","name":"ns","tools":[]},{"type":"web_search"}],"input":[` +
+		`{"type":"message","role":"user","content":"hi"},` +
+		`{"type":"reasoning","id":"rs","encrypted_content":"","summary":[]},` +
+		`{"type":"function_call","call_id":"c","name":"f","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"c","output":"ok"}]}`)
+	before := switchHistoryParses.Load()
+	out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if dropped+stripped+converted != 0 || &out[0] != &raw[0] || len(out) != len(raw) {
+		t.Fatalf("want same slice, got %d/%d/%d", dropped, stripped, converted)
+	}
+	if n := switchHistoryParses.Load() - before; n != 0 {
+		t.Fatalf("parses = %d, want 0", n)
+	}
+}
+
+func TestSanitizeSwitchHistoryLocalGateToleratesWhitespaceForItemTypes(t *testing.T) {
+	raw := []byte("{\"input\": [{\"type\" \n:\t\"additional_tools\"}, {\"type\": \"message\"}]}")
+	out, dropped, _, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if dropped != 1 || len(decodeList(t, out, "input")) != 1 {
+		t.Fatalf("whitespace-formatted item must be dropped: %d %s", dropped, out)
+	}
+}
+
+func TestSanitizeSwitchHistoryOtherClassesLeaveCodexItemsAlone(t *testing.T) {
+	body := `{"input":[{"type":"additional_tools","tools":[]},{"type":"custom_tool_call","call_id":"c","name":"n","input":"x"},` +
+		`{"type":"custom_tool_call_output","call_id":"c","output":"y"},{"type":"web_search_call"},{"type":"item_reference","id":"r"}]}`
+	for _, class := range []switchTargetClass{switchClassOpenAIVendor, switchClassAnthropicVendor, switchClassNone} {
+		raw := []byte(body)
+		out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, class)
+		if dropped+stripped+converted != 0 || &out[0] != &raw[0] || len(out) != len(raw) {
+			t.Fatalf("class %v: want same slice, got %d/%d/%d", class, dropped, stripped, converted)
+		}
+	}
+	raw := []byte(body)
+	out, dropped, stripped, converted := sanitizeSwitchHistory(raw, "openai_chat", switchClassLocal)
+	if dropped+stripped+converted != 0 || &out[0] != &raw[0] {
+		t.Fatalf("other flavor must be untouched")
+	}
+}
+
+// A compaction item from a vendor session carries an opaque blob a local server
+// cannot read; it is dropped like the other Codex-only items (the blob alone
+// already trips the gate).
+func TestSanitizeSwitchHistoryLocalDropsVendorCompaction(t *testing.T) {
+	raw := []byte(`{"input":[{"type":"compaction","encrypted_content":"gAAAAAB0123"},{"type":"message","role":"user","content":"hi"}]}`)
+	out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if dropped != 1 || stripped != 0 || converted != 0 {
+		t.Fatalf("counts = %d/%d/%d, want 1/0/0", dropped, stripped, converted)
+	}
+	if got := itemTypes(decodeList(t, out, "input")); !equalStrings(got, []string{"message"}) {
+		t.Fatalf("types = %v", got)
+	}
+}
+
+// A Codex item type nested below the top level costs one parse, but nothing
+// below the top-level input items is edited, so the same slice comes back.
+func TestSanitizeSwitchHistoryLocalNestedCodexTypeIsNoOp(t *testing.T) {
+	raw := []byte(`{"input":[{"type":"message","role":"user","content":[{"type":"custom_tool_call","text":"x"}]}]}`)
+	before := switchHistoryParses.Load()
+	out, dropped, stripped, converted := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if dropped+stripped+converted != 0 || &out[0] != &raw[0] {
+		t.Fatalf("nested type must not edit: counts %d/%d/%d", dropped, stripped, converted)
+	}
+	if switchHistoryParses.Load() != before+1 {
+		t.Fatal("expected exactly one parse for the nested gate hit")
+	}
+}
+
+// The type value quoted inside a JSON string is escaped, so the gate does not
+// see it and the body is not parsed at all.
+func TestSanitizeSwitchHistoryLocalEscapedTypeInStringNotParsed(t *testing.T) {
+	raw := []byte(`{"input":[{"type":"message","role":"user","content":"{\"type\":\"additional_tools\"}"}]}`)
+	before := switchHistoryParses.Load()
+	out, _, _, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if &out[0] != &raw[0] || switchHistoryParses.Load() != before {
+		t.Fatal("an escaped type value inside a string must not trip the gate")
+	}
+}
+
+// Once a Codex item opens the body, the local rule also drops the server's own
+// reasoning items that carry no readable text (llama.cpp emits them with an
+// empty encrypted_content); items with text stay.
+func TestSanitizeSwitchHistoryLocalCodexItemAlsoAppliesReasoningRule(t *testing.T) {
+	raw := []byte(`{"input":[{"type":"additional_tools","tools":[]},` +
+		`{"type":"reasoning","encrypted_content":"","summary":[]},` +
+		`{"type":"reasoning","encrypted_content":"","content":[{"type":"reasoning_text","text":"keep"}],"summary":[]},` +
+		`{"type":"message","role":"user","content":"hi"}]}`)
+	out, dropped, _, _ := sanitizeSwitchHistory(raw, flavorResp, switchClassLocal)
+	if dropped != 2 {
+		t.Fatalf("dropped = %d, want 2", dropped)
+	}
+	if got := itemTypes(decodeList(t, out, "input")); !equalStrings(got, []string{"reasoning", "message"}) {
+		t.Fatalf("types = %v", got)
 	}
 }

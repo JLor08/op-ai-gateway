@@ -60,19 +60,20 @@ func switchTargetClassOf(t routing.Target) switchTargetClass {
 // sanitizeSwitchHistory removes the reasoning/thinking items the target
 // provably cannot read from the replayed history of a native passthrough body
 // (step 1 of the provider-switch design): dropped counts removed items/blocks,
-// stripped counts items that only lost a field. A body that needs no change is
+// stripped counts items that only lost a field, converted counts items rewritten
+// into another item type (local class only). A body that needs no change is
 // returned as the SAME slice; raw is never written to. Edited bodies keep every
 // untouched value as json.RawMessage, so numbers and unknown fields survive.
-func sanitizeSwitchHistory(raw []byte, flavor string, class switchTargetClass) (out []byte, dropped, stripped int) {
+func sanitizeSwitchHistory(raw []byte, flavor string, class switchTargetClass) (out []byte, dropped, stripped, converted int) {
 	switch {
 	case flavor == inference.APIFlavorOpenAIResponses && class == switchClassOpenAIVendor:
 		// Ungated gap, accepted: a reasoning item that lacks encrypted_content
 		// entirely and has no reasoning_text is not found by this gate.
 		if !bytes.Contains(raw, []byte(`"reasoning_text"`)) &&
 			!hasKeyWithValue(raw, `"encrypted_content"`, `""`, `null`) {
-			return raw, 0, 0
+			return raw, 0, 0, 0
 		}
-		return rewriteHistory(raw, "input", func(items []json.RawMessage) ([]json.RawMessage, int, int, bool) {
+		return rewriteHistory(raw, "input", func(items []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
 			return sanitizeResponsesItems(items, class)
 		})
 	case flavor == inference.APIFlavorOpenAIResponses && class == switchClassLocal:
@@ -80,20 +81,26 @@ func sanitizeSwitchHistory(raw []byte, flavor string, class switchTargetClass) (
 		// "encrypted_content":"" (vLLM likely null) on its own reasoning items,
 		// so an unswitched local session must not be parsed. The bare word
 		// "reasoning" is no trigger either (every Codex body carries it).
-		if !hasNonEmptyStringValue(raw, `"encrypted_content"`) {
-			return raw, 0, 0
+		// The other trigger is an item type only OpenAI understands (a Codex
+		// session that ran on an OpenAI model before switching here); matching
+		// the quoted value after a "type" key keeps top-level tool types
+		// (custom, namespace, web_search) from tripping the gate.
+		if !hasNonEmptyStringValue(raw, `"encrypted_content"`) &&
+			!hasKeyWithValue(raw, `"type"`, `"additional_tools"`, `"custom_tool_call"`,
+				`"custom_tool_call_output"`, `"web_search_call"`, `"item_reference"`, `"compaction"`) {
+			return raw, 0, 0, 0
 		}
-		return rewriteHistory(raw, "input", func(items []json.RawMessage) ([]json.RawMessage, int, int, bool) {
+		return rewriteHistory(raw, "input", func(items []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
 			return sanitizeResponsesItems(items, class)
 		})
 	case flavor == inference.APIFlavorAnthropicMessages && class == switchClassAnthropicVendor:
 		// Ungated gap, accepted: a thinking block with no signature key at all.
 		if !hasKeyWithValue(raw, `"signature"`, `""`, `null`) {
-			return raw, 0, 0
+			return raw, 0, 0, 0
 		}
-		return rewriteHistory(raw, "messages", sanitizeAnthropicThinking)
+		return rewriteHistory(raw, "messages", noConversions(sanitizeAnthropicThinking))
 	}
-	return raw, 0, 0
+	return raw, 0, 0, 0
 }
 
 // switchHistoryParses counts body parses, so a test can prove the byte gate
@@ -146,33 +153,42 @@ func hasNonEmptyStringValue(raw []byte, key string) bool {
 	})
 }
 
+// noConversions adapts an edit that only drops and strips to the edit shape
+// rewriteHistory takes, which also reports conversions.
+func noConversions(edit func([]json.RawMessage) ([]json.RawMessage, int, int, bool)) func([]json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
+	return func(items []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
+		out, dropped, stripped, changed := edit(items)
+		return out, dropped, stripped, 0, changed
+	}
+}
+
 // rewriteHistory decodes the top level of raw, applies edit to the array under
 // key and re-marshals only when edit reports a change. Anything that does not
 // parse as expected leaves the body alone.
-func rewriteHistory(raw []byte, key string, edit func([]json.RawMessage) ([]json.RawMessage, int, int, bool)) ([]byte, int, int) {
+func rewriteHistory(raw []byte, key string, edit func([]json.RawMessage) ([]json.RawMessage, int, int, int, bool)) ([]byte, int, int, int) {
 	switchHistoryParses.Add(1)
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &top); err != nil {
-		return raw, 0, 0
+		return raw, 0, 0, 0
 	}
 	var items []json.RawMessage
 	if err := json.Unmarshal(top[key], &items); err != nil {
-		return raw, 0, 0
+		return raw, 0, 0, 0
 	}
-	newItems, dropped, stripped, changed := edit(items)
+	newItems, dropped, stripped, converted, changed := edit(items)
 	if !changed {
-		return raw, 0, 0
+		return raw, 0, 0, 0
 	}
 	arr, err := marshalNoEscape(newItems)
 	if err != nil {
-		return raw, 0, 0
+		return raw, 0, 0, 0
 	}
 	top[key] = arr
 	out, err := marshalNoEscape(top)
 	if err != nil {
-		return raw, 0, 0
+		return raw, 0, 0, 0
 	}
-	return out, dropped, stripped
+	return out, dropped, stripped, converted
 }
 
 // marshalNoEscape marshals v without HTML escaping and without the trailing
@@ -236,30 +252,118 @@ func reasoningEdit(m map[string]json.RawMessage, class switchTargetClass) (drop 
 	return false, ""
 }
 
-func sanitizeResponsesItems(items []json.RawMessage, class switchTargetClass) ([]json.RawMessage, int, int, bool) {
-	var dropped, stripped int
+// codexOnlyItemEdit says what a local target does with a top-level item type
+// only OpenAI understands (local servers reject the whole request on them).
+// ok is false for any other type.
+func codexOnlyItemEdit(typ string) (drop bool, convertTo string, ok bool) {
+	switch typ {
+	case `"additional_tools"`, `"web_search_call"`, `"item_reference"`, `"compaction"`:
+		return true, "", true
+	case `"custom_tool_call"`:
+		return false, "function_call", true
+	case `"custom_tool_call_output"`:
+		return false, "function_call_output", true
+	}
+	return false, "", false
+}
+
+// convertCustomToolItem rewrites a custom_tool_call into a function_call (the
+// freeform input string moves into arguments as {"input": <input>}, because
+// chat templates parse arguments as an object) or a custom_tool_call_output
+// into a function_call_output (only the type changes). Every other field stays
+// as json.RawMessage. ok is false when the item cannot be re-marshalled.
+func convertCustomToolItem(m map[string]json.RawMessage, convertTo string) (json.RawMessage, bool) {
+	m["type"] = json.RawMessage(`"` + convertTo + `"`)
+	if convertTo == "function_call" {
+		// A missing or null input becomes "", as on the translate path
+		// (compat.customToolCallArguments).
+		input, present := m["input"]
+		if !present || len(input) == 0 || string(input) == "null" {
+			input = json.RawMessage(`""`)
+		}
+		args, err := marshalNoEscape(map[string]json.RawMessage{"input": input})
+		if err != nil {
+			return nil, false
+		}
+		argStr, err := marshalNoEscape(string(args))
+		if err != nil {
+			return nil, false
+		}
+		delete(m, "input")
+		m["arguments"] = argStr
+	}
+	nb, err := marshalNoEscape(m)
+	return nb, err == nil
+}
+
+// itemEditKind is what sanitizeResponsesItems does with one input item.
+type itemEditKind int
+
+const (
+	itemKeep itemEditKind = iota
+	itemDrop
+	itemStrip
+	itemConvert
+)
+
+// editResponsesItem decides and applies the edit for one top-level input item:
+// the replacement bytes (it itself when kept or when re-marshalling fails, which
+// then counts as kept) and what happened to it.
+func editResponsesItem(it json.RawMessage, class switchTargetClass) (json.RawMessage, itemEditKind) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(it, &m) != nil {
+		return it, itemKeep
+	}
+	typ := string(m["type"])
+	if class == switchClassLocal {
+		if drop, convertTo, ok := codexOnlyItemEdit(typ); ok {
+			if drop {
+				return nil, itemDrop
+			}
+			if nb, ok := convertCustomToolItem(m, convertTo); ok {
+				return nb, itemConvert
+			}
+			return it, itemKeep
+		}
+	}
+	if typ != `"reasoning"` {
+		return it, itemKeep
+	}
+	drop, strip := reasoningEdit(m, class)
+	if drop {
+		return nil, itemDrop
+	}
+	if strip == "" {
+		return it, itemKeep
+	}
+	delete(m, strip)
+	if nb, err := marshalNoEscape(m); err == nil {
+		return nb, itemStrip
+	}
+	return it, itemKeep
+}
+
+// sanitizeResponsesItems edits the top-level input items for class. Reasoning
+// items follow reasoningEdit. For the local class the Codex-only item types are
+// also dropped (additional_tools, web_search_call, item_reference, compaction)
+// or converted (custom_tool_call, custom_tool_call_output); see codexOnlyItemEdit.
+func sanitizeResponsesItems(items []json.RawMessage, class switchTargetClass) ([]json.RawMessage, int, int, int, bool) {
+	var dropped, stripped, converted int
 	out := make([]json.RawMessage, 0, len(items))
 	for _, it := range items {
-		var m map[string]json.RawMessage
-		if json.Unmarshal(it, &m) != nil || string(m["type"]) != `"reasoning"` {
-			out = append(out, it)
-			continue
-		}
-		drop, strip := reasoningEdit(m, class)
-		if drop {
+		nb, kind := editResponsesItem(it, class)
+		switch kind {
+		case itemDrop:
 			dropped++
 			continue
+		case itemStrip:
+			stripped++
+		case itemConvert:
+			converted++
 		}
-		if strip != "" {
-			delete(m, strip)
-			if nb, err := marshalNoEscape(m); err == nil {
-				stripped++
-				it = nb
-			}
-		}
-		out = append(out, it)
+		out = append(out, nb)
 	}
-	return out, dropped, stripped, dropped+stripped > 0
+	return out, dropped, stripped, converted, dropped+stripped+converted > 0
 }
 
 // sanitizeAnthropicThinking removes unsigned thinking blocks from assistant
@@ -506,15 +610,15 @@ func removeBlobs(raw []byte, flavor string, drop map[blobHash]struct{}) (out []b
 	}
 	switch flavor {
 	case inference.APIFlavorOpenAIResponses:
-		out, removed, _ = rewriteHistory(raw, "input", func(items []json.RawMessage) ([]json.RawMessage, int, int, bool) {
+		out, removed, _, _ = rewriteHistory(raw, "input", noConversions(func(items []json.RawMessage) ([]json.RawMessage, int, int, bool) {
 			return removeResponsesBlobs(items, drop)
-		})
+		}))
 	case inference.APIFlavorAnthropicMessages:
-		out, removed, _ = rewriteHistory(raw, "messages", func(msgs []json.RawMessage) ([]json.RawMessage, int, int, bool) {
+		out, removed, _, _ = rewriteHistory(raw, "messages", noConversions(func(msgs []json.RawMessage) ([]json.RawMessage, int, int, bool) {
 			return filterAssistantBlocks(msgs, func(b map[string]json.RawMessage) bool {
 				return blobInSet(inference.APIFlavorAnthropicMessages, b, drop)
 			})
-		})
+		}))
 	default:
 		return raw, 0
 	}

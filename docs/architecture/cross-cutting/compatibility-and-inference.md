@@ -82,7 +82,7 @@ flowchart TD
     CapGateD -->|refused| Reject7["404 routing.model_not_capable /<br/>routing.no_model_route"]
     CapGateD -->|target| Native7["relaySystemOne -> proxyNative:<br/>JSON body, model rewritten,<br/>to upstream /v1/systemone,<br/>answer relayed verbatim, metered in tokens"]
 
-    NativeGate -->|passthrough| Native["proxyNative:<br/>forward raw body (model rewritten,<br/>unreadable reasoning removed, §6)<br/>to upstream /v1/responses"]
+    NativeGate -->|passthrough| Native["proxyNative:<br/>forward raw body (model rewritten,<br/>unreadable reasoning and<br/>Codex-only items edited, §6)<br/>to upstream /v1/responses"]
     NativeGate -->|translate| ParseResp["compat.ParseOpenAIResponses"]
     NativeGate -->|disabled| Reject1["404 responses.endpoint_disabled"]
     NativeGate2 -->|passthrough| Native2["proxyNative:<br/>forward raw body (model rewritten,<br/>unreadable thinking removed, §6)<br/>to upstream /v1/messages"]
@@ -2954,9 +2954,9 @@ to a ChatGPT-subscription model, and every further request failed with
 flavor is `openai_responses` (the `input` array) or `anthropic_messages` (the
 assistant turns' `content` arrays), after `rewriteModelField`
 ([ADR-105](../09-architecture-decisions.md#adr-105--a-provider-switch-drops-foreign-reasoning-from-the-replayed-history-shape-rules-then-one-optimistic-retry-and-a-per-session-memo)).
-It **drops, never converts**: another target's reasoning (encrypted, signed or
-model-specific) is not usable, and a text conversion would change the
-conversation. The target class comes from `Target.Provider`: OpenAI vendor
+It **drops reasoning, never converts it**: another target's reasoning (encrypted,
+signed or model-specific) is not usable, and a text conversion would change the
+conversation (the Codex freeform tool calls below are the one converted shape). The target class comes from `Target.Provider`: OpenAI vendor
 (`vendor_openai_subscription`, `vendor_openai`), Anthropic vendor
 (`vendor_anthropic`, api-key or subscription), local (every other provider);
 Gemini has no passthrough. A body that needs nothing is forwarded as before,
@@ -2984,6 +2984,25 @@ unparsed and unchanged, because every parse is gated by a byte scan.
    local chat template that needs strict alternation still gets it. Edited
    bodies keep every untouched value as raw JSON (numbers and unknown fields
    survive).
+
+   **Codex-only items on a local `/v1/responses` target**
+   ([ADR-138](../09-architecture-decisions.md#adr-138--a-codex-session-that-switches-to-a-local-target-loses-its-openai-only-history-items-hosted-tool-records-dropped-freeform-tool-calls-converted-to-function-calls)).
+   A Codex session that ran on an OpenAI model carries `input` items that vLLM
+   and llama.cpp reject (probes L5-L8, L11). For the local class the same step
+   also drops `additional_tools`, `web_search_call`, `item_reference` and
+   `compaction` items (a vendor compaction carries an opaque blob a local server
+   cannot read; the summarised history before it is lost either way) and
+   **converts** `custom_tool_call` to `function_call` (`type` changed, `input`
+   removed, `arguments` set to the JSON string of `{"input": <input>}`, every
+   other field kept) and `custom_tool_call_output` to `function_call_output`
+   (only `type` changes); both servers accept the converted pair (L9). The
+   gate gains a scan for `"type"` with one of these six values; top-level `tools` entries (`custom`, `namespace`, `web_search`)
+   are accepted by both servers (L10) and do not trip it. This is the one
+   conversion in the sanitizer: the call/result pairs are the session's own
+   record of its tool use, whereas foreign reasoning is unusable. The local class
+   is every non-vendor provider, so a LiteLLM or vLLM-SR target that fronts a
+   vendor gets the same edits. The translate path maps the two freeform items
+   the same way (it skipped them before).
 2. **One optimistic retry on a recognised refusal.** What step 1 cannot see (a
    well-formed `encrypted_content` or `signature` that belongs to another
    account) is sent unchanged. If the upstream answers **before any byte reached
@@ -3022,13 +3041,14 @@ unparsed and unchanged, because every parse is gated by a byte scan.
    and the new target's earlier reasoning blocks are filtered for the grace
    period: the next refusal records them too.
 
-Removals and retries are logged at debug level with counts (`removed unreadable
-reasoning from replayed history`, `removed reasoning the target rejected earlier
-in this session`, `target refused replayed reasoning; retrying once without it`),
-never blob contents. The payload capture keeps recording the client's bytes. The
-translate path needs none of this: its renderers already drop assistant
-reasoning. Item types other than reasoning/thinking (`additional_tools`,
-`web_search_call`, `item_reference`) are not touched.
+Edits, removals and retries are logged at debug level with counts (`edited
+replayed history for the target` with `dropped`/`stripped`/`converted`,
+`removed reasoning the target rejected earlier in this session`, `target refused
+replayed reasoning; retrying once without it`), never blob contents. The payload
+capture keeps recording the client's bytes. For reasoning the translate path
+needs none of this: its renderers already drop assistant reasoning. Besides
+reasoning/thinking, only the six Codex-only item types of the local rule above
+are edited; every other item type is not touched.
 
 *Live probes (2026-11-15, verbatim passthrough, through a running gateway).*
 They are the evidence for the rules above.
@@ -3052,6 +3072,13 @@ They are the evidence for the rules above.
 | L3 | local Qwen, `/v1/responses` | ChatGPT reasoning (encrypted only) | 400 `Encrypted content is not supported. (parameter=input)` |
 | L3g | local Gemma (llama.cpp-served), `/v1/responses` | ChatGPT reasoning (encrypted only) | 400 `item['content'] is empty` |
 | L4 | local Qwen, `/v1/responses` | reasoning with `reasoning_text`, no encryption | 200 |
+| L5 | local Qwen (vLLM and llama.cpp, 2026-12-08), `/v1/responses` | an `additional_tools` item | 400 vLLM `Unsupported input item type: additional_tools (parameter=input)`, llama.cpp `Cannot determine type of 'item'` |
+| L6 | local Qwen (both), `/v1/responses` | `custom_tool_call` + `custom_tool_call_output` (string or content-part `output`) | 400, same messages for the item type |
+| L7 | local Qwen (both), `/v1/responses` | a `web_search_call` item | 400, same |
+| L8 | local Qwen (both), `/v1/responses` | an `item_reference` item | 400, same |
+| L9 | local Qwen (both), `/v1/responses` | the L6 pair as `function_call` (`arguments` `{"input":…}`, extra `id`/`status`/`namespace`) + `function_call_output` (string or list `output`) | 200 |
+| L10 | local Qwen (both), `/v1/responses` | `phase` on assistant messages, developer messages, `include`, `client_metadata`, `prompt_cache_key`, top-level `tools` of type `custom`/`namespace`/`web_search` | 200 (whether those tools are usable was not probed) |
+| L11 | local Qwen (both), `/v1/responses` | a `compaction` item (`encrypted_content`) | 400, same messages for the item type |
 | V1 | OpenAI **api-key** target | any of the above | VERIFY-LIVE: not probed (expected to behave like O2-O4) |
 | V2 | Anthropic **api-key** target | any of the above | VERIFY-LIVE: not probed (expected to behave like A2-A4) |
 | V3 | switch between **two accounts of one vendor** | the other account's blob | VERIFY-LIVE: not probed (expected like O4/A3: a foreign account's blob cannot be decrypted or verified, so step 2 recovers) |

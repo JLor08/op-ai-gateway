@@ -253,7 +253,8 @@ func parseOpenAIResponsesInput(value any) ([]inference.Message, error) {
 
 // parseOpenAIResponsesInputArray converts a Responses `input` array into internal
 // messages. It handles the full multi-turn shape a coding agent (Codex) sends —
-// message / function_call / function_call_output items — and is deliberately
+// message / function_call / function_call_output items and their freeform
+// custom_tool_call / custom_tool_call_output counterparts — and is deliberately
 // TOLERANT of item types it does not model (reasoning, built-in tool items, …):
 // those are skipped rather than rejected, so an evolving client is never blocked.
 func parseOpenAIResponsesInputArray(items []any) ([]inference.Message, error) {
@@ -301,14 +302,23 @@ func parseOpenAIResponsesInputArray(items []any) ([]inference.Message, error) {
 		}
 		itemType, _ := part["type"].(string)
 		switch itemType {
-		case "function_call":
+		case "function_call", "custom_tool_call":
 			// The assistant's prior tool call replayed in history. call_id is the
-			// correlation key with the matching function_call_output.
+			// correlation key with the matching function_call_output. A custom
+			// (freeform) tool call carries a raw `input` instead of JSON `arguments`;
+			// it is wrapped as {"input": …} to match the function schema it was
+			// exposed under.
 			appendFlatParts()
+			args := ""
+			if itemType == "custom_tool_call" {
+				args = customToolCallArguments(part["input"])
+			} else {
+				args = stringifyResponsesArguments(part["arguments"])
+			}
 			tc := inference.ToolCall{
 				ID:        responsesCallID(part),
 				Name:      stringField(part, "name"),
-				Arguments: stringifyResponsesArguments(part["arguments"]),
+				Arguments: args,
 			}
 			// Merge consecutive function_call items into ONE assistant message with a
 			// tool_calls array (parallel tool calls), so the upstream chat history is
@@ -320,7 +330,7 @@ func parseOpenAIResponsesInputArray(items []any) ([]inference.Message, error) {
 			} else {
 				messages = append(messages, inference.Message{Role: inference.RoleAssistant, ToolCalls: []inference.ToolCall{tc}, Reasoning: takeReasoning()})
 			}
-		case "function_call_output":
+		case "function_call_output", "custom_tool_call_output":
 			// The tool result the client feeds back -> a tool-role message.
 			appendFlatParts()
 			pendingReasoning = "" // the reasoning (if any) was the assistant's, already attached to its call
@@ -500,6 +510,20 @@ func stringifyResponsesArguments(value any) string {
 		}
 		return "{}"
 	}
+}
+
+// customToolCallArguments wraps a custom_tool_call `input` as the JSON arguments
+// {"input": …}: a string stays a string, any other JSON value is kept as is, and
+// a missing input becomes "".
+func customToolCallArguments(input any) string {
+	if input == nil {
+		input = ""
+	}
+	b, err := json.Marshal(map[string]any{"input": input})
+	if err != nil {
+		return `{"input":""}`
+	}
+	return string(b)
 }
 
 // stringifyResponsesOutput flattens a function_call_output `output` (a string, or

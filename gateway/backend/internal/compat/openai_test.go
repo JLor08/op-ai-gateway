@@ -838,3 +838,83 @@ func TestParseChatCompletionsReadsReasoningEffort(t *testing.T) {
 		})
 	}
 }
+
+func TestParseOpenAIResponsesCustomToolCallWrapsInput(t *testing.T) {
+	cases := []struct {
+		name, input, want string
+	}{
+		{"string input", `"*** Begin Patch\n*** End Patch"`, `{"input":"*** Begin Patch\n*** End Patch"}`},
+		{"object input kept as JSON", `{"a":1}`, `{"input":{"a":1}}`},
+		{"missing input", ``, `{"input":""}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			field := ""
+			if tc.input != "" {
+				field = `,"input":` + tc.input
+			}
+			raw := []byte(`{"model":"m","input":[
+				{"type":"custom_tool_call","call_id":"c1","name":"apply_patch"` + field + `}
+			]}`)
+			req, err := ParseOpenAIResponses(raw)
+			if err != nil {
+				t.Fatalf("ParseOpenAIResponses returned %v", err)
+			}
+			if len(req.Messages) != 1 || req.Messages[0].Role != inference.RoleAssistant || len(req.Messages[0].ToolCalls) != 1 {
+				t.Fatalf("messages = %+v, want one assistant tool call", req.Messages)
+			}
+			tc0 := req.Messages[0].ToolCalls[0]
+			if tc0.ID != "c1" || tc0.Name != "apply_patch" || tc0.Arguments != tc.want {
+				t.Fatalf("tool call = %+v, want id c1 name apply_patch arguments %s", tc0, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseOpenAIResponsesCustomToolCallOutput(t *testing.T) {
+	cases := map[string]string{
+		"string": `"patched"`,
+		"list":   `[{"type":"input_text","text":"patched"}]`,
+	}
+	for name, output := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := []byte(`{"model":"m","input":[
+				{"type":"custom_tool_call","call_id":"c1","name":"apply_patch","input":"p"},
+				{"type":"custom_tool_call_output","call_id":"c1","output":` + output + `}
+			]}`)
+			req, err := ParseOpenAIResponses(raw)
+			if err != nil {
+				t.Fatalf("ParseOpenAIResponses returned %v", err)
+			}
+			if len(req.Messages) != 2 {
+				t.Fatalf("messages = %+v, want 2", req.Messages)
+			}
+			m := req.Messages[1]
+			if m.Role != inference.RoleTool || m.ToolCallID != "c1" || m.Text() != "patched" {
+				t.Fatalf("tool message = %+v", m)
+			}
+		})
+	}
+}
+
+func TestParseOpenAIResponsesCustomAndFunctionCallsMerge(t *testing.T) {
+	raw := []byte(`{"model":"m","input":[
+		{"type":"reasoning","content":[{"type":"reasoning_text","text":"plan"}]},
+		{"type":"custom_tool_call","call_id":"c1","name":"apply_patch","input":"p"},
+		{"type":"function_call","call_id":"c2","name":"shell","arguments":"{}"}
+	]}`)
+	req, err := ParseOpenAIResponses(raw)
+	if err != nil {
+		t.Fatalf("ParseOpenAIResponses returned %v", err)
+	}
+	if len(req.Messages) != 1 {
+		t.Fatalf("messages = %+v, want one merged assistant message", req.Messages)
+	}
+	m := req.Messages[0]
+	if len(m.ToolCalls) != 2 || m.ToolCalls[0].ID != "c1" || m.ToolCalls[1].ID != "c2" {
+		t.Fatalf("tool calls = %+v", m.ToolCalls)
+	}
+	if m.Reasoning != "plan" {
+		t.Fatalf("reasoning = %q, want plan", m.Reasoning)
+	}
+}

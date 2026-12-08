@@ -12987,7 +12987,7 @@ flavor and spread rules over the provider clients, one of which (`OpenAICompatib
 
 - **Drop, never convert.** A target cannot use another target's reasoning, and converting it to text would change the conversation and is
   not representable everywhere. Only reasoning/thinking items are touched; other item types are out of scope until a switch is shown to
-  break on them. The translate path needs nothing: its renderers already drop assistant reasoning.
+  break on them (one was: [ADR-138](#adr-138--a-codex-session-that-switches-to-a-local-target-loses-its-openai-only-history-items-hosted-tool-records-dropped-freeform-tool-calls-converted-to-function-calls)). The translate path needs nothing: its renderers already drop assistant reasoning.
 - **One central place.** `proxyNative`, after `rewriteModelField`, for JSON relays of the `openai_responses` and `anthropic_messages`
   flavors (`internal/gateway/switch_history.go`, `switch_history_memo.go`); the first fix was removed from the provider client.
 - **Step 1, shape rules, stateless.** What a target provably cannot read is removed before the first send, per target class (OpenAI
@@ -15630,3 +15630,48 @@ specs reference model files only in free-form arguments, which the agent does no
 → [Storage Servers §17-§20](cross-cutting/storage-servers.md#17-the-install-ledger),
 [Agent-Managed Model Runtime §3.1.4](cross-cutting/agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in),
 [Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).
+
+## ADR-138 — A Codex session that switches to a local target loses its OpenAI-only history items: hosted-tool records dropped, freeform tool calls converted to function calls
+
+**Context.** [ADR-105](#adr-105--a-provider-switch-drops-foreign-reasoning-from-the-replayed-history-shape-rules-then-one-optimistic-retry-and-a-per-session-memo)
+touched only reasoning items and left other item types out of scope until a switch was shown to break on them. The trigger
+(2026-12-08): a Codex CLI session ran on a ChatGPT-subscription model and then switched to a local Qwen model; every further request
+failed with vLLM `400 Unsupported input item type: additional_tools (parameter=input)`. Live probes through the gateway (one shape added
+to a minimal request, vLLM and llama.cpp Qwen targets, same result on both, the table in
+[Compatibility and Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough)) showed six
+`input` item types that both local servers reject (`additional_tools`, `custom_tool_call`, `custom_tool_call_output`,
+`web_search_call`, `item_reference`, `compaction`; llama.cpp answers `Cannot determine type of 'item'`) and that the other probed
+shapes are accepted, among them `phase`, developer messages and `custom`/`namespace`/`web_search` entries in the top-level `tools`.
+
+**Decision.**
+
+- **For the local class on `/v1/responses` only,** step 1 of the shape rules also edits these items, under the same byte-scan gate
+  discipline (an unswitched local session is still not parsed).
+- **Drop what the local target cannot act on.** `additional_tools` (the request's own `tools` define what the model can call),
+  `web_search_call` (a hosted-tool record), `item_reference` (it points at an item stored at the vendor) and `compaction` (an opaque
+  blob of the vendor's server-side compaction; the history it summarises is lost either way).
+- **Convert freeform tool calls.** `custom_tool_call` becomes a `function_call` whose `arguments` is the JSON string of
+  `{"input": <input>}`; `custom_tool_call_output` becomes a `function_call_output`; every other field is kept. Dropping them would hide
+  from the model what it already did in the session, and the converted pair is accepted by both servers (probed). The freeform text is
+  wrapped because chat templates parse `arguments` as an object.
+- **The translate path does the same conversion** for `custom_tool_call` and `custom_tool_call_output`, which it skipped before, so a
+  translated local target keeps that history too.
+
+**Rejected:**
+
+- **Drop the custom tool calls too.** Simpler, but the model loses the record of its own tool use and results.
+- **Drop every item type a local server does not know (allowlist).** Would silently remove future item types the servers learn to
+  read; only probed types are edited.
+- **Move the `additional_tools` definitions into the top-level `tools`.** The client already sends the tools that are valid for the new
+  model; the old definitions describe tools of the previous model's mode.
+
+**Consequences and limits.**
+
+- A converted call names a tool that the local model's current tool list may not contain (in the triggering session Codex's
+  freeform `exec`); it is history, not a callable tool.
+- The local class is every non-vendor provider (ADR-105), so a LiteLLM or vLLM-SR target that fronts a vendor also gets these edits,
+  and a vLLM model with built-in browsing loses its own replayed `web_search_call` items (which vLLM rejects as input anyway).
+- Item types not probed (for example future hosted-tool records) still reach the local server unchanged and can fail the same way.
+- Vendor targets are unchanged: they accept these items.
+
+→ [Compatibility and Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough).
