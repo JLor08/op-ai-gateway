@@ -103,9 +103,10 @@ async function stopAgent(): Promise<void> {
   await new Promise<void>((resolve) => {
     a.once("exit", () => resolve());
     a.kill("SIGTERM");
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (a.exitCode === null && a.signalCode === null) a.kill("SIGKILL");
     }, 10000);
+    a.once("exit", () => clearTimeout(timer));
   });
 }
 
@@ -250,7 +251,7 @@ test("3 — a two-file model is uploaded through the dialog and lands in its cat
   expect(fs.readFileSync(path.join(modelsDir, "chat", MODEL_NAME, "model.gguf")).equals(weights)).toBe(true);
 });
 
-test("4 — a Hugging Face repository (paginated tree, LFS redirect, one non-LFS file) is imported", async () => {
+test("4 — a Hugging Face repository (paginated tree, cross-host LFS redirect with a cut-short download resumed by Range, one non-LFS file) is imported", async () => {
   await page.getByRole("button", { name: t.storageImportHFAction }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel(t.hfRepo).fill(HF_REPO);
@@ -272,10 +273,15 @@ test("4 — a Hugging Face repository (paginated tree, LFS redirect, one non-LFS
   for (const f of stub.files) {
     expect(fs.readFileSync(path.join(modelsDir, "chat", HF_NAME, f.path)).equals(f.content), f.path).toBe(true);
   }
-  // The token reached the stub, and the LFS file went through the redirect.
+  // The LFS file went through the cross-host redirect, the cut-short first
+  // download was resumed with a Range request, and the token followed the API
+  // and resolve hops but not the host change.
+  const lfs = stub.hits.filter((h) => h.path === "cdn:weights/model.gguf");
   expect(stub.hits.some((h) => h.path === "weights/model.gguf")).toBe(true);
-  expect(stub.hits.some((h) => h.path === "cdn:weights/model.gguf")).toBe(true);
-  expect(stub.hits.every((h) => h.auth === `Bearer ${HF_TOKEN}`)).toBe(true);
+  expect(lfs.length).toBeGreaterThanOrEqual(2);
+  expect(lfs.some((h) => /^bytes=\d+-$/.test(h.range))).toBe(true);
+  expect(lfs.every((h) => h.auth === "")).toBe(true);
+  expect(stub.hits.filter((h) => !h.path.startsWith("cdn:")).every((h) => h.auth === `Bearer ${HF_TOKEN}`)).toBe(true);
 });
 
 test("5 — the jobs view lists the finished uploads and the import", async () => {

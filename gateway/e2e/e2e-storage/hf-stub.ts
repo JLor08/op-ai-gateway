@@ -7,7 +7,7 @@ import * as http from "node:http";
 // A minimal Hugging Face Hub for the agent's client (server-agent/internal/
 // storage/hf.go): revision -> commit, a paginated tree listing (Link header),
 // and `resolve` downloads with Range support; the LFS file is served through
-// a redirect on the same host.
+// a redirect to another host name, whose first full download is cut short.
 
 export const HF_REPO = "e2e/tiny-model";
 export const HF_COMMIT = "0123456789abcdef0123456789abcdef01234567";
@@ -33,6 +33,7 @@ export type HFStub = {
 export function startHFStub(port: number, files: HFFile[]): Promise<HFStub> {
   const base = `http://127.0.0.1:${port}`;
   const hits: HFStub["hits"] = [];
+  const truncated = new Set<string>();
   const entry = (f: HFFile) =>
     f.lfs
       ? { type: "file", path: f.path, size: f.content.length + 134, oid: "f".repeat(40), lfs: { oid: sha256(f.content), size: f.content.length } }
@@ -68,9 +69,9 @@ export function startHFStub(port: number, files: HFFile[]): Promise<HFStub> {
       }
       hits.push({ path: rel, range: String(req.headers.range ?? ""), auth: String(req.headers.authorization ?? "") });
       if (f.lfs) {
-        // The CDN hop: same host, so the token is kept (the agent only drops
-        // it when the host changes).
-        res.writeHead(302, { Location: `${base}/cdn/${encodeURIComponent(rel)}` });
+        // The CDN hop is a different host name (localhost, not 127.0.0.1) of
+        // the same stub, as on the real Hub: the agent must drop the token.
+        res.writeHead(302, { Location: `http://localhost:${port}/cdn/${encodeURIComponent(rel)}` });
         res.end();
         return;
       }
@@ -84,6 +85,15 @@ export function startHFStub(port: number, files: HFFile[]): Promise<HFStub> {
         return;
       }
       hits.push({ path: `cdn:${rel}`, range: String(req.headers.range ?? ""), auth: String(req.headers.authorization ?? "") });
+      // The first full request for each LFS file is cut in half (headers
+      // announce the whole body, then the socket dies) so the agent has to
+      // resume with a Range request.
+      if (!req.headers.range && !truncated.has(rel)) {
+        truncated.add(rel);
+        res.writeHead(200, { "Content-Length": f.content.length, "Content-Type": "application/octet-stream" });
+        res.write(f.content.subarray(0, Math.floor(f.content.length / 2)), () => req.socket.destroy());
+        return;
+      }
       return serve(req, res, f.content);
     }
     res.writeHead(404).end();
