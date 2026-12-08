@@ -294,13 +294,12 @@ func (s *Server) ingestStorageTelemetry(ctx context.Context, serverID string, re
 	if s.Portal == nil {
 		return
 	}
+	var storageDoc, installDoc *string
 	if req.Storage != nil && len(*req.Storage) > 0 && string(*req.Storage) != "null" {
 		if caps, ok := validStorageCaps(*req.Storage); ok {
 			canonical, _ := json.Marshal(caps)
 			doc := string(canonical)
-			if err := s.Portal.RecordTransferCapabilities(ctx, serverID, &doc, nil); err != nil {
-				slog.Warn("agent telemetry: storage capabilities write failed", "server_id", serverID, "err", err)
-			}
+			storageDoc = &doc
 		} else {
 			slog.Debug("agent telemetry: invalid storage block ignored", "server_id", serverID)
 		}
@@ -309,11 +308,14 @@ func (s *Server) ingestStorageTelemetry(ctx context.Context, serverID string, re
 		if caps, ok := validInstallCaps(*req.Install); ok {
 			canonical, _ := json.Marshal(caps)
 			doc := string(canonical)
-			if err := s.Portal.RecordTransferCapabilities(ctx, serverID, nil, &doc); err != nil {
-				slog.Warn("agent telemetry: install capabilities write failed", "server_id", serverID, "err", err)
-			}
+			installDoc = &doc
 		} else {
 			slog.Debug("agent telemetry: invalid install block ignored", "server_id", serverID)
+		}
+	}
+	if storageDoc != nil || installDoc != nil {
+		if err := s.Portal.RecordTransferCapabilities(ctx, serverID, storageDoc, installDoc); err != nil {
+			slog.Warn("agent telemetry: capabilities write failed", "server_id", serverID, "err", err)
 		}
 	}
 	if req.StorageInventory != nil {

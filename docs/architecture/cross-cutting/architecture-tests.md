@@ -19,7 +19,7 @@ Two test families per module:
 1. **Frozen import graph** (`TestAllowlistFrozen`): every internal package's
    set of module-internal imports (production code only, tests excluded) is
    compared against a checked-in allowlist — 68 edges across 29 packages in
-   `op-ai-gateway`, 46 edges across 22 packages in `op-ai-server-agent` (counting the
+   `op-ai-gateway`, 48 edges across 23 packages in `op-ai-server-agent` (counting the
    module root). Any
    NEW edge fails with a message naming it; adding it to the list is the
    deliberate act. The allowlist is frozen **in both directions**: a listed
@@ -76,6 +76,11 @@ poll and report but never imports `storage`: it reaches it through an interface)
 `collector → diskspace` and `config → sample`. `storage` never imports `agent`,
 `client`, `config`, `proxy`, `runtime` or `trust`, so the role stays a consumer of the
 document and a file store, not a second orchestrator.
+
+`internal/cacheseal` is a further leaf with an empty entry: the AES-256-GCM
+seal of one cache value, shared by the runtime-config cache (`runtime → cacheseal`)
+and the transfer-document cache (`transfer → cacheseal`); each caller keeps its own
+document walk, and `transfer` still never imports `runtime`.
 
 `internal/rpcrelay` (the byte relay in front of a llama.cpp RPC cluster member,
 [Agent-Managed Model Runtime §3.6](agent-runtime-manager.md#the-relay)) is a

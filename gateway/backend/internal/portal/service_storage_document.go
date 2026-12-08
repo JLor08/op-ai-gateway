@@ -253,8 +253,8 @@ type StorageSnapshotFile struct {
 // replicas would need these moved into the store.
 type storageRuntime struct {
 	mu         sync.Mutex
-	capsDigest map[string][sha256.Size]byte // last transfer capabilities written, per server
-	chunkAt    map[string]time.Time         // last relayed upload chunk, per job
+	capsDigest map[string][2]*[sha256.Size]byte // last storage and install blocks written, per server
+	chunkAt    map[string]time.Time             // last relayed upload chunk, per job
 
 	// processStart is when this process began watching jobs. Silence is never
 	// measured from before it: a gateway restart is not agent silence.
@@ -784,22 +784,26 @@ func (s *Service) reconcilePolicyOnStoragePortChange(serverID, storageJSON strin
 }
 
 func (s *Service) recordTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string) error {
-	h := sha256.New()
-	for _, p := range []*string{storageJSON, installJSON} {
-		if p == nil {
-			h.Write([]byte{0})
-			continue
+	blocks := [2]*string{storageJSON, installJSON}
+	var digests [2]*[sha256.Size]byte
+	for i, p := range blocks {
+		if p != nil {
+			d := sha256.Sum256([]byte(*p))
+			digests[i] = &d
 		}
-		h.Write([]byte{1})
-		fmt.Fprintf(h, "%d:", len(*p))
-		h.Write([]byte(*p))
 	}
-	var digest [sha256.Size]byte
-	copy(digest[:], h.Sum(nil))
+	// A nil block keeps its previous contribution: the digests are kept per
+	// block, so only a block that is present and different forces a write.
 	s.storage.mu.Lock()
-	prev, ok := s.storage.capsDigest[serverID]
+	prev := s.storage.capsDigest[serverID]
 	s.storage.mu.Unlock()
-	if ok && prev == digest {
+	changed := false
+	for i, d := range digests {
+		if d != nil && (prev[i] == nil || *prev[i] != *d) {
+			changed = true
+		}
+	}
+	if !changed {
 		return nil
 	}
 	if err := s.routes.UpsertTransferCapabilities(ctx, serverID, storageJSON, installJSON, s.clock().UTC()); err != nil {
@@ -807,9 +811,15 @@ func (s *Service) recordTransferCapabilities(ctx context.Context, serverID strin
 	}
 	s.storage.mu.Lock()
 	if s.storage.capsDigest == nil {
-		s.storage.capsDigest = map[string][sha256.Size]byte{}
+		s.storage.capsDigest = map[string][2]*[sha256.Size]byte{}
 	}
-	s.storage.capsDigest[serverID] = digest
+	cur := s.storage.capsDigest[serverID]
+	for i, d := range digests {
+		if d != nil {
+			cur[i] = d
+		}
+	}
+	s.storage.capsDigest[serverID] = cur
 	s.storage.mu.Unlock()
 	return nil
 }

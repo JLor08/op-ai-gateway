@@ -516,3 +516,75 @@ func TestStorageTargetStatus(t *testing.T) {
 		t.Fatalf("doc = %+v, %v", doc, err)
 	}
 }
+
+func TestRecordTransferCapabilitiesDedupsPerBlock(t *testing.T) {
+	e := newStorageDocEnv(t)
+	ctx := context.Background()
+	st := `{"binaries_dir":true,"models_dir":false,"listen_port":8443}`
+	in := `{"binaries_dir":false,"models_dir":true,"max_concurrent_transfers":4}`
+	rec := func(a, b *string) {
+		t.Helper()
+		if err := e.svc.RecordTransferCapabilities(ctx, "srv_s", a, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// writes counts upserts by tampering with the row and seeing whether it is restored.
+	tamper := func() {
+		t.Helper()
+		x, y := `{"t":1}`, `{"t":2}`
+		_ = e.routes.UpsertTransferCapabilities(ctx, "srv_s", &x, &y, storageDocNow)
+	}
+	wrote := func() bool {
+		c, _, _ := e.routes.TransferCapabilities(ctx, "srv_s")
+		return c.StorageJSON != `{"t":1}` || c.InstallJSON != `{"t":2}`
+	}
+	rec(&st, &in)
+	tamper()
+	rec(&st, &in)
+	if wrote() {
+		t.Fatal("both then both wrote again")
+	}
+	rec(&st, nil)
+	if wrote() {
+		t.Fatal("storage-only after both, unchanged, wrote")
+	}
+	rec(nil, &in)
+	if wrote() {
+		t.Fatal("install-only after both, unchanged, wrote")
+	}
+	in2 := `{"binaries_dir":true,"models_dir":true,"max_concurrent_transfers":4}`
+	rec(&st, &in2)
+	c, _, _ := e.routes.TransferCapabilities(ctx, "srv_s")
+	if c.StorageJSON != st || c.InstallJSON != in2 {
+		t.Fatalf("a change in one block must write: %+v", c)
+	}
+	// Storage-only after a dual write must not wipe the install block.
+	st2 := `{"binaries_dir":false,"models_dir":true,"listen_port":8443}`
+	rec(&st2, nil)
+	c, _, _ = e.routes.TransferCapabilities(ctx, "srv_s")
+	if c.StorageJSON != st2 || c.InstallJSON != in2 {
+		t.Fatalf("storage-only wiped install: %+v", c)
+	}
+}
+
+func TestCopyDTOJSONShape(t *testing.T) {
+	exp := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	pkg := AgentPackageSpecDTO{ID: "p1", Kind: "binary", Name: "llama", Version: "1", ArchiveFormat: "tar.gz", Files: []AgentFileSpecDTO{{RelPath: "a.tgz", Size: 3, SHA256: "ab"}}}
+	doc := AgentTransferDocumentDTO{ETag: "e", Target: &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{{
+		JobID: "j1", Package: pkg, Source: AgentSourceEndpointDTO{Host: "10.0.0.2", Port: 8700, TLS: true, ServerName: "s.example"}, Secret: "x", ExpiresAt: exp,
+	}}}}
+	raw, _ := json.Marshal(doc)
+	want := `{"etag":"e","target":{"copies":[{"job_id":"j1","package":{"id":"p1","kind":"binary","category":"","name":"llama","version":"1","archive_format":"tar.gz","files":[{"rel_path":"a.tgz","size":3,"sha256":"ab"}]},"source":{"host":"10.0.0.2","port":8700,"tls":true,"server_name":"s.example"},"secret":"x","expires_at":"2026-12-08T10:00:00Z"}]}}`
+	if string(raw) != want {
+		t.Errorf("copy shape:\n got %s\nwant %s", raw, want)
+	}
+	g := AgentTransferDocumentDTO{ETag: "g", Storage: &AgentStorageSectionDTO{
+		Uploads: []AgentUploadSessionDTO{}, HFLists: []AgentHFListRequestDTO{}, HFImports: []AgentHFImportDTO{}, Deletes: []AgentPackageDeleteDTO{},
+		Grants: []AgentCopyGrantDTO{{JobID: "j1", PackageID: "p1", Files: []AgentFileSpecDTO{{RelPath: "a", Size: 1}}, RequesterAddrs: []string{"10.0.0.3"}, SecretSHA256: "ff", ExpiresAt: exp}},
+	}}
+	raw, _ = json.Marshal(g)
+	want = `{"etag":"g","storage":{"uploads":[],"hf_lists":[],"hf_imports":[],"deletes":[],"grants":[{"job_id":"j1","package_id":"p1","files":[{"rel_path":"a","size":1}],"requester_addrs":["10.0.0.3"],"secret_sha256":"ff","expires_at":"2026-12-08T10:00:00Z"}]}}`
+	if string(raw) != want {
+		t.Errorf("grant shape:\n got %s\nwant %s", raw, want)
+	}
+}

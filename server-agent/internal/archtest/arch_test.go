@@ -72,6 +72,7 @@ var allowedDeps = map[string][]string{
 		"internal/wslentry",
 	},
 	"internal/agentkey":  {},
+	"internal/cacheseal": {},
 	"internal/certfiles": {},
 	"internal/certinstall": {
 		"internal/certfiles",
@@ -102,6 +103,7 @@ var allowedDeps = map[string][]string{
 	"internal/resumable": {},
 	"internal/rpcrelay":  {},
 	"internal/runtime": {
+		"internal/cacheseal",
 		"internal/gwapi",
 		"internal/wslentry",
 	},
@@ -113,7 +115,7 @@ var allowedDeps = map[string][]string{
 		"internal/sample",
 		"internal/transfer",
 	},
-	"internal/transfer": {"internal/gwapi"},
+	"internal/transfer": {"internal/cacheseal", "internal/gwapi"},
 	"internal/trust": {
 		"internal/certfiles",
 		"internal/gwapi",

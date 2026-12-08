@@ -247,7 +247,10 @@ func (s *Store) rebuildPoolLocked() {
 // ClientTLSConfig returns a TLS client configuration that verifies a server
 // against the store's current roots (system plus every managed source) for
 // serverName. The pool is a snapshot taken now; build a new config per
-// connection attempt to follow later root changes.
+// connection attempt to follow later root changes. Options.TLSInsecure is
+// deliberately NOT honored here: a storage copy always verifies the storage
+// server's certificate, even on an agent that skips verification toward the
+// gateway.
 func (s *Store) ClientTLSConfig(serverName string) *tls.Config {
 	pool, _ := s.poolSnapshot()
 	return &tls.Config{RootCAs: pool, ServerName: serverName, MinVersion: tls.VersionTLS12}

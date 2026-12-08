@@ -437,3 +437,33 @@ func TestPushTransferDocumentToTargetAgent(t *testing.T) {
 		t.Fatalf("pushed doc = %s (%v)", f.Data, err)
 	}
 }
+
+type capsRecorder struct {
+	portal.API
+	calls [][2]*string
+}
+
+func (r *capsRecorder) RecordTransferCapabilities(ctx context.Context, id string, st, in *string) error {
+	r.calls = append(r.calls, [2]*string{st, in})
+	return r.API.RecordTransferCapabilities(ctx, id, st, in)
+}
+
+func TestIngestCapsOneCombinedCallPerSample(t *testing.T) {
+	ctx := context.Background()
+	srv := NewTestServer()
+	rec := &capsRecorder{API: srv.Portal}
+	srv.Portal = rec
+	raw := `{"host":{"cpu_util_pct":1},"storage":{"binaries_dir":true,"listen_port":8443,"max_concurrent_transfers":2},"install":{"models_dir":true,"max_concurrent_transfers":3}}`
+	var req agentTelemetryRequest
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := srv.ingestTelemetrySample(ctx, transfersServerID, req, json.RawMessage(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(rec.calls) != 2 || rec.calls[0][0] == nil || rec.calls[0][1] == nil {
+		t.Fatalf("calls = %+v, want one combined call per sample", rec.calls)
+	}
+}

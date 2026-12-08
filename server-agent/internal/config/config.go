@@ -1387,7 +1387,7 @@ func (c Config) Validate() error {
 			return fmt.Errorf("storage_listen_port must be 1..65535, got %d", c.StorageListenPort)
 		}
 	}
-	if c.StorageConfigured() || c.StorageMaxConcurrentTransfers != 0 {
+	if c.StorageConfigured() || c.InstallConfigured() || c.StorageMaxConcurrentTransfers != 0 {
 		if c.StorageMaxConcurrentTransfers < 1 || c.StorageMaxConcurrentTransfers > 16 {
 			return fmt.Errorf("storage_max_concurrent_transfers must be 1..16, got %d", c.StorageMaxConcurrentTransfers)
 		}

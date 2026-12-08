@@ -62,8 +62,9 @@ func TestSubkeyGoldenValues(t *testing.T) {
 		t.Fatalf("Parse(fixture): %v", err)
 	}
 	for purpose, want := range map[string]string{
-		PurposeInterfaceID:  "2b669919beafc390986fe564950da64f5a818f46ae9a2b0f6cc2e2876c338f4c",
-		PurposeRuntimeCache: "3a4f2e0ef218053444b89bc6958bd2cb41e7f5c8b98796e7ff8116e3001e0901",
+		PurposeInterfaceID:   "2b669919beafc390986fe564950da64f5a818f46ae9a2b0f6cc2e2876c338f4c",
+		PurposeRuntimeCache:  "3a4f2e0ef218053444b89bc6958bd2cb41e7f5c8b98796e7ff8116e3001e0901",
+		PurposeTransferCache: "c2f4269048b7299c2061ac3533809cc8fc7b37cfeb3a556216038ec03db24dc9",
 	} {
 		if got := hex.EncodeToString(k.Subkey(purpose)); got != want {
 			t.Errorf("Subkey(%q) = %s, want %s", purpose, got, want)

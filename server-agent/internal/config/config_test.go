@@ -2644,3 +2644,10 @@ func TestValidateStorageEndpointNeverEchoesCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateChecksConcurrencyForInstallOnly(t *testing.T) {
+	c := Config{GatewayURL: "https://gw.example", Token: "t", Interval: time.Second, InstallBinariesDir: "/x", StorageMaxConcurrentTransfers: 99}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "storage_max_concurrent_transfers") {
+		t.Fatalf("Validate = %v, want the concurrency error for an install-only config", err)
+	}
+}
