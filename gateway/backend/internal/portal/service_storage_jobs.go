@@ -70,6 +70,10 @@ func (s *Service) StorageJobs(ctx context.Context, principal auth.Token, serverI
 	if err != nil {
 		return nil, err
 	}
+	// A delete_installed job is an AI-side operation of a target (no source):
+	// it is shown through InstalledPackages, not in the storage-scope list of a
+	// both-role server.
+	jobs = slices.DeleteFunc(jobs, func(j routing.StorageJob) bool { return j.Kind == routing.StorageJobInstalledDelete })
 	return s.storageJobDTOs(ctx, jobs), nil
 }
 

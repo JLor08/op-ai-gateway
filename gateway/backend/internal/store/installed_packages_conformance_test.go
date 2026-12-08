@@ -95,3 +95,52 @@ func TestConformanceInstalledPackagesReplaceAndCascade(t *testing.T) {
 		}
 	})
 }
+
+// TestConformanceStorageJobsByTargetKind pins the kind-filtered target listing
+// the installed-package delete history reads: only that kind, only that
+// target, newest first, active filter and limit honoured.
+func TestConformanceStorageJobsByTargetKind(t *testing.T) {
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		mk := func(id, kind, target string, at time.Time) {
+			t.Helper()
+			if err := s.CreateStorageJob(ctx, routing.StorageJob{
+				ID: id, Kind: kind, State: routing.StorageJobRunning, TargetServerID: target,
+				PackageSnapshot: "{}", CreatedAt: at,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mk("d1", routing.StorageJobInstalledDelete, "srv_x", now)
+		mk("d2", routing.StorageJobInstalledDelete, "srv_x", now.Add(time.Minute))
+		mk("d3", routing.StorageJobInstalledDelete, "srv_y", now.Add(2*time.Minute))
+		mk("c1", routing.StorageJobCopy, "srv_x", now.Add(3*time.Minute))
+		if err := s.FinishStorageJob(ctx, "d1", routing.StorageJobFailed, now.Add(4*time.Minute), "x", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		ids := func(jobs []routing.StorageJob, err error) []string {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := []string{}
+			for _, j := range jobs {
+				out = append(out, j.ID)
+			}
+			return out
+		}
+		if got := ids(s.StorageJobsByTargetKind(ctx, "srv_x", routing.StorageJobInstalledDelete, false, 0)); !reflect.DeepEqual(got, []string{"d2", "d1"}) {
+			t.Fatalf("all = %v", got)
+		}
+		if got := ids(s.StorageJobsByTargetKind(ctx, "srv_x", routing.StorageJobInstalledDelete, true, 0)); !reflect.DeepEqual(got, []string{"d2"}) {
+			t.Fatalf("active = %v", got)
+		}
+		if got := ids(s.StorageJobsByTargetKind(ctx, "srv_x", routing.StorageJobInstalledDelete, false, 1)); !reflect.DeepEqual(got, []string{"d2"}) {
+			t.Fatalf("limit = %v", got)
+		}
+		if got := ids(s.StorageJobsByTargetKind(ctx, "srv_x", routing.StorageJobCopy, false, 0)); !reflect.DeepEqual(got, []string{"c1"}) {
+			t.Fatalf("copy kind = %v", got)
+		}
+	})
+}

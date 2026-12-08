@@ -190,6 +190,9 @@ type StorageCatalogStore interface {
 	// newest first; active restricts to queued and running. A non-positive
 	// limit means no limit.
 	StorageCopyJobsByTarget(ctx context.Context, serverID string, active bool, limit int) ([]StorageJob, error)
+	// StorageJobsByTargetKind is StorageCopyJobsByTarget for any job kind
+	// (the installed-package delete history reads delete_installed jobs).
+	StorageJobsByTargetKind(ctx context.Context, serverID, kind string, active bool, limit int) ([]StorageJob, error)
 	// ActiveStorageJobs lists every queued or running job, oldest first.
 	ActiveStorageJobs(ctx context.Context) ([]StorageJob, error)
 	// StorageCopyJobsFinishedSince lists the copy jobs that ran (started_at

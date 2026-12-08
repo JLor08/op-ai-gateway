@@ -6,8 +6,8 @@ package gateway
 import (
 	"context"
 	"log/slog"
+	"math"
 	"op-ai-gateway/internal/routing"
-	"slices"
 	"strings"
 	"time"
 )
@@ -43,8 +43,10 @@ type agentInstalledPackage struct {
 // category is not a safe segment (as in the storage catalog), its kind is
 // neither binary nor model, its digest is not 64 lowercase hex characters, its
 // path is not absolute (POSIX, drive letter or UNC) or too long, or its job id
-// repeats an earlier one. A negative count or size becomes 0, a missing
-// install time the sample's.
+// repeats an earlier one (the stores themselves keep the last row of a
+// repeated id; ingest never relies on that). A negative count or size becomes
+// 0, a file count above int32 (the column is integer on Postgres) is clamped,
+// a missing install time becomes the sample's.
 func sanitizeInstalledPackages(in []agentInstalledPackage, serverID string, now time.Time) ([]routing.InstalledPackage, bool) {
 	if len(in) > maxInstalledPackagesPerSample {
 		return nil, false
@@ -66,7 +68,7 @@ func sanitizeInstalledPackages(in []agentInstalledPackage, serverID string, now 
 		out = append(out, routing.InstalledPackage{
 			ServerID: serverID, InstallJobID: p.JobID, PackageID: p.PackageID, Kind: p.Kind, Category: p.Category,
 			Name: p.Name, Version: p.Version, Digest: p.Digest, Path: p.Path,
-			Files: max(p.Files, 0), Bytes: max(p.Bytes, 0), InstalledAt: at,
+			Files: min(max(p.Files, 0), math.MaxInt32), Bytes: max(p.Bytes, 0), InstalledAt: at,
 		})
 	}
 	return out, true
@@ -126,7 +128,6 @@ func (s *Server) writeBackInstalledPackages(ctx context.Context, serverID string
 		slog.Debug("agent telemetry: oversized installed packages list ignored", "server_id", serverID)
 		return
 	}
-	slices.SortFunc(rows, func(a, b routing.InstalledPackage) int { return strings.Compare(a.InstallJobID, b.InstallJobID) })
 	if err := s.Routes.ReplaceInstalledPackages(ctx, serverID, rows); err != nil {
 		slog.Warn("agent installed packages write failed", "server_id", serverID, "err", err)
 	}

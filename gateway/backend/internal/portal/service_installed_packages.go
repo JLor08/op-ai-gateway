@@ -52,9 +52,12 @@ func catalogPackageDigest(files []routing.StoragePackageFile) string {
 }
 
 // installedDeclared reports whether the agent of serverID declares
-// runtime_installed_binaries; an unknown declaration counts as not declared.
+// runtime_installed_binaries AND storage_target: a delete is accepted only for
+// an agent that will also be handed it (the target section is gated on
+// storage_target). An unknown declaration counts as not declared.
 func (s *Service) installedDeclared(serverID string) bool {
-	return s.agentFeatures != nil && s.agentFeatures.Has(serverID, AgentFeatureInstalledBinaries)
+	return s.agentFeatures != nil && s.agentFeatures.Has(serverID, AgentFeatureInstalledBinaries) &&
+		s.agentFeatures.Has(serverID, AgentFeatureStorageTarget)
 }
 
 // installedCopyVerdict compares the installed inventory of dst with pkg for a
@@ -172,19 +175,16 @@ func installedDeleteIDOf(job routing.StorageJob) string {
 }
 
 // installedDeleteJobs maps an install job id to the delete job to show for it:
-// the active one, else the newest one that did not succeed. Jobs are read
-// newest first.
+// the active one, else the newest one that did not succeed. The jobs are read
+// by target and kind (not from the mixed per-server list), newest first.
 func (s *Service) installedDeleteJobs(ctx context.Context, serverID string) (map[string]routing.StorageJob, error) {
-	jobs, err := s.routes.StorageJobsByServer(ctx, serverID, false, maxStorageJobLimit)
+	jobs, err := s.routes.StorageJobsByTargetKind(ctx, serverID, routing.StorageJobInstalledDelete, false, 0)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]routing.StorageJob{}
 	seen := map[string]bool{}
 	for _, j := range jobs {
-		if j.Kind != routing.StorageJobInstalledDelete || j.TargetServerID != serverID {
-			continue
-		}
 		id := installedDeleteIDOf(j)
 		if id == "" {
 			continue

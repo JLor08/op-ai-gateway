@@ -198,12 +198,16 @@ func (m *MemoryStore) StorageJobsByServer(_ context.Context, serverID string, ac
 	return out, nil
 }
 
-func (m *MemoryStore) StorageCopyJobsByTarget(_ context.Context, serverID string, active bool, limit int) ([]StorageJob, error) {
+func (m *MemoryStore) StorageCopyJobsByTarget(ctx context.Context, serverID string, active bool, limit int) ([]StorageJob, error) {
+	return m.StorageJobsByTargetKind(ctx, serverID, StorageJobCopy, active, limit)
+}
+
+func (m *MemoryStore) StorageJobsByTargetKind(_ context.Context, serverID, kind string, active bool, limit int) ([]StorageJob, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]StorageJob, 0)
 	for _, j := range m.storageJobs {
-		if j.Kind != StorageJobCopy || j.TargetServerID != serverID {
+		if j.Kind != kind || j.TargetServerID != serverID {
 			continue
 		}
 		if active && j.State != StorageJobQueued && j.State != StorageJobRunning {

@@ -382,3 +382,42 @@ func TestSweeperIgnoresInstalledDeleteWithoutSource(t *testing.T) {
 		t.Fatalf("gone target = %+v", j)
 	}
 }
+
+// TestDeleteInstalledRequiresStorageTarget pins M3: a delete is delivered in the
+// target section (gated on storage_target), so an agent declaring only
+// runtime_installed_binaries is not supported.
+func TestDeleteInstalledRequiresStorageTarget(t *testing.T) {
+	f := newInstalledFixture(t)
+	f.setInstalled(f.installed("sjb_i1", "n-spk_c", strings.Repeat("a", 64)))
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.ai.ID: {AgentFeatureInstalledBinaries}}
+	if _, err := f.e.svc.DeleteInstalledPackage(f.e.ctx, f.aiCM, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrInstalledPackagesUnsupported) {
+		t.Fatalf("delete without storage_target = %v", err)
+	}
+	if dto, _ := f.e.svc.InstalledPackages(f.e.ctx, f.aiCM, f.ai.ID); dto.Supported {
+		t.Fatalf("supported without storage_target: %+v", dto)
+	}
+}
+
+// TestStorageJobsListExcludesInstalledDelete pins M2: the storage-scope list of
+// a both-role server does not show the AI-side delete_installed jobs.
+func TestStorageJobsListExcludesInstalledDelete(t *testing.T) {
+	f := newInstalledFixture(t)
+	ctx := f.e.ctx
+	started := f.e.now
+	if err := f.e.routes.CreateStorageJob(ctx, routing.StorageJob{
+		ID: "sjb_del", Kind: routing.StorageJobInstalledDelete, State: routing.StorageJobRunning, TargetServerID: f.both.ID,
+		PackageSnapshot: `{"install_job_id":"x"}`, CreatedAt: f.e.now, StartedAt: &started,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.routes.CreateStorageJob(ctx, routing.StorageJob{
+		ID: "sjb_up", Kind: routing.StorageJobUpload, State: routing.StorageJobRunning, SourceServerID: f.both.ID,
+		PackageSnapshot: `{}`, CreatedAt: f.e.now, StartedAt: &started,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := f.e.svc.StorageJobs(ctx, f.owner, f.both.ID, false, 0)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != "sjb_up" {
+		t.Fatalf("storage-scope list = %+v, %v", jobs, err)
+	}
+}

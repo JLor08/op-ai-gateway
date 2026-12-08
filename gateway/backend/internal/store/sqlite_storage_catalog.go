@@ -343,8 +343,14 @@ func (s *SQLStore) StorageJobsByServer(ctx context.Context, serverID string, act
 // first (idx_storage_jobs_target serves the lookup). A non-positive limit
 // means no limit.
 func (s *SQLStore) StorageCopyJobsByTarget(ctx context.Context, serverID string, active bool, limit int) ([]routing.StorageJob, error) {
+	return s.StorageJobsByTargetKind(ctx, serverID, routing.StorageJobCopy, active, limit)
+}
+
+// StorageJobsByTargetKind lists the jobs of the given kind targeting serverID,
+// newest first. A non-positive limit means no limit.
+func (s *SQLStore) StorageJobsByTargetKind(ctx context.Context, serverID, kind string, active bool, limit int) ([]routing.StorageJob, error) {
 	q := `select ` + storageJobColumns + ` from storage_jobs where target_server_id = ? and kind = ?`
-	args := []any{serverID, routing.StorageJobCopy}
+	args := []any{serverID, kind}
 	if active {
 		q += ` and state in (?, ?)`
 		args = append(args, routing.StorageJobQueued, routing.StorageJobRunning)

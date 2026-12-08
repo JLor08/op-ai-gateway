@@ -108,8 +108,9 @@ func TestIngestInstalledPackagesDropsInvalidEntries(t *testing.T) {
 		m["bytes"] = -9
 		delete(m, "installed_at")
 	})
+	add(func(m map[string]any) { m["job_id"] = "sjb_big"; m["files"] = int64(1) << 40 })
 	ingestInstalledSample(t, srv, `,"installed_packages":[`+strings.Join(list, ",")+`]`)
-	if got := strings.Join(installedJobIDs(t, srv), ","); got != "sjb_neg,sjb_ok,sjb_unc,sjb_win" {
+	if got := strings.Join(installedJobIDs(t, srv), ","); got != "sjb_big,sjb_neg,sjb_ok,sjb_unc,sjb_win" {
 		t.Fatalf("kept = %s, want only the valid entries", got)
 	}
 	rows, _ := srv.Routes.InstalledPackages(context.Background(), transfersServerID)
@@ -118,6 +119,10 @@ func TestIngestInstalledPackagesDropsInvalidEntries(t *testing.T) {
 		case "sjb_ok":
 			if r.Name != "qwen" {
 				t.Fatalf("a repeated job id must keep the first entry: %+v", r)
+			}
+		case "sjb_big":
+			if r.Files != 1<<31-1 {
+				t.Fatalf("files not clamped to int32: %+v", r)
 			}
 		case "sjb_neg":
 			if r.Files != 0 || r.Bytes != 0 || r.InstalledAt.IsZero() {
