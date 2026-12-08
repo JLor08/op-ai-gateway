@@ -11,7 +11,9 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { messages } from "../../frontend/src/i18n";
 import { login } from "../e2e/helpers";
 import {
+  AI_ROUTER_PORT,
   HF_STUB_PORT,
+  INSTALLED_TOOL_BIN,
   STORAGE_AGENT_BIN,
   STORAGE_LISTEN_PORT,
 } from "../playwright.storage.config";
@@ -44,6 +46,14 @@ const HF_NAME = "tiny-model";
 const BIG_NAME = "e2e-big-model";
 const BIG_BYTES = 16 * 1024 * 1024;
 const AI_SERVER_NAME = "E2E-KI-Server";
+// The runnable test binary package (see INSTALLED_TOOL_BIN) and the runtime
+// model that runs it. The tar entry is bin/<TOOL_NAME>.
+const TOOL_NAME = "e2e-serve";
+const TOOL_VERSION = "0.1.0";
+const TOOL_MODEL = "e2e-installed-model";
+// The gateway origin for the one raw SSE read (the portal proxy on 4173 is not
+// part of what the runtime status stream proves).
+const GW = "http://127.0.0.1:8091";
 
 test.describe.configure({ mode: "serial" });
 
@@ -61,6 +71,9 @@ let aiServerId = "";
 let aiToken = "";
 let aiAgent: ChildProcess | undefined;
 let stub: HFStub;
+// The installed test binary package on the AI server and its runtime mapping.
+let toolBinary = "";
+let toolMapping = "";
 
 // --- Test data ------------------------------------------------------------------
 
@@ -85,6 +98,15 @@ function tarEntry(name: string, content: Buffer, mode: number): Buffer {
   header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
   const pad = Buffer.alloc((512 - (content.length % 512)) % 512);
   return Buffer.concat([header, content, pad]);
+}
+
+/** The runnable test binary as a .tar.gz binary package: bin/<name> with the exec bit. */
+function makeToolTarGz(binary: Buffer): Buffer {
+  const tar = Buffer.concat([
+    tarEntry(`bin/${TOOL_NAME}`, binary, 0o755),
+    Buffer.alloc(1024),
+  ]);
+  return zlib.gzipSync(tar);
 }
 
 function makeTarGz(): Buffer {
@@ -296,6 +318,11 @@ test.beforeAll(async ({ browser }) => {
     stdio: "inherit",
     env: { ...process.env, GOCACHE },
   });
+  execSync(`go build -o ${INSTALLED_TOOL_BIN} .`, {
+    cwd: "e2e-storage/fixtures/installedtool",
+    stdio: "inherit",
+    env: { ...process.env, GOCACHE },
+  });
   workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "op-e2e-storage-"));
   binariesDir = path.join(workRoot, "binaries");
   modelsDir = path.join(workRoot, "models");
@@ -312,6 +339,11 @@ test.beforeAll(async ({ browser }) => {
       install_binaries_dir: installBinariesDir,
       install_models_dir: installModelsDir,
       storage_max_concurrent_transfers: 1,
+      // The agent-local opt-in (ADR-024): installed binaries may run. The
+      // runtime allowlist stays empty on purpose; the only way the test
+      // binary can start is through the install ledger.
+      runtime_allow_installed_binaries: true,
+      runtime_router_bind: "127.0.0.1",
     }) + "\n",
   );
 
@@ -857,4 +889,391 @@ test("7 — a stored file truncated on disk is reported missing by the next inve
   await expect(
     pkgRow(BIN_NAME).getByText(t.storagePackageStateReady),
   ).toBeVisible();
+});
+
+// --- The install ledger, the opt-in and deletion ----------------------------------
+
+type InstalledPkg = {
+  install_job_id: string;
+  kind: string;
+  name: string;
+  version: string;
+  path: string;
+  delete_job?: { state: string; error_code?: string };
+};
+
+async function installedPackages(): Promise<{
+  allow_installed_binaries: boolean;
+  packages: InstalledPkg[];
+}> {
+  const r = await page.request.get(
+    `/api/portal/servers/${aiServerId}/installed-packages`,
+  );
+  if (!r.ok()) return { allow_installed_binaries: false, packages: [] };
+  return await r.json();
+}
+
+async function installedTool(): Promise<InstalledPkg | undefined> {
+  return (await installedPackages()).packages.find((p) => p.name === TOOL_NAME);
+}
+
+type ToolStatus = {
+  model: string;
+  state: string;
+  last_error?: { message: string; code?: string };
+};
+
+/**
+ * The AI server's runtime status for the test model: the first frame of the
+ * portal's runtime SSE stream is the full snapshot, which is all this needs.
+ */
+async function toolStatus(): Promise<ToolStatus | undefined> {
+  const cookies = await page.context().cookies(GW);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const resp = await fetch(
+      `${GW}/api/portal/servers/${aiServerId}/runtime/events`,
+      {
+        headers: {
+          Cookie: cookies.map((c) => `${c.name}=${c.value}`).join("; "),
+          ...CSRF,
+          Accept: "text/event-stream",
+        },
+        signal: controller.signal,
+      },
+    );
+    if (!resp.ok || !resp.body) return undefined;
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffered = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return undefined;
+      buffered += decoder.decode(value, { stream: true });
+      for (const line of buffered.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        try {
+          const frame = JSON.parse(line.slice(5).trim()) as {
+            runtimes: ToolStatus[];
+          };
+          return frame.runtimes.find((r) => r.model === TOOL_MODEL);
+        } catch {
+          // a frame still being received: read on
+        }
+      }
+    }
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+async function startTool(): Promise<{ status: number; body: string }> {
+  const r = await page.request.post(
+    `/api/portal/mappings/${toolMapping}/runtime/start`,
+    { headers: CSRF, timeout: 120000, failOnStatusCode: false },
+  );
+  return { status: r.status(), body: await r.text() };
+}
+
+async function stopTool(): Promise<void> {
+  const r = await page.request.post(
+    `/api/portal/mappings/${toolMapping}/runtime/stop`,
+    { headers: CSRF, data: { instance: 0 }, failOnStatusCode: false },
+  );
+  expect(r.ok(), `stopping: ${r.status()} ${await r.text()}`).toBe(true);
+  await expect
+    .poll(async () => (await toolStatus())?.state, {
+      timeout: 60000,
+      intervals: [500],
+    })
+    .toBe("stopped");
+}
+
+/** The AI server's "Kopien und Installationen" sub-view (installed packages above the jobs). */
+async function openInstalledPackages(): Promise<void> {
+  await page.goto("/portal/");
+  await page.getByRole("link", { name: t.servers, exact: true }).click();
+  const row = page.getByRole("row", { name: new RegExp(AI_SERVER_NAME) });
+  await expect(row).toBeVisible();
+  await row.getByRole("button", { name: t.serverActionCopyJobs }).click();
+  await expect(
+    page.getByRole("heading", { name: t.installedPackagesTitle }),
+  ).toBeVisible();
+}
+
+test("8 — a runnable binary package is uploaded, copied to the AI agent and listed as installed with its absolute path", async () => {
+  await openCatalog();
+  await page
+    .getByRole("button", { name: t.storageUploadAction, exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: t.storageUploadKindBinary }).click();
+  await dialog.getByTestId("storage-upload-file-input").setInputFiles({
+    name: `${TOOL_NAME}-${TOOL_VERSION}.tar.gz`,
+    mimeType: "application/gzip",
+    buffer: makeToolTarGz(fs.readFileSync(INSTALLED_TOOL_BIN)),
+  });
+  await expect(dialog.getByLabel(t.storageUploadName)).toHaveValue(TOOL_NAME);
+  await dialog
+    .getByRole("button", { name: t.storageUploadStart, exact: true })
+    .click();
+  await expect(dialog.getByText(t.storageUploadDone)).toBeVisible({
+    timeout: 60000,
+  });
+  await dialog
+    .getByRole("button", { name: t.storageUploadClose, exact: true })
+    .click();
+  await expect
+    .poll(
+      async () => (await packages()).find((p) => p.name === TOOL_NAME)?.state,
+      { timeout: 60000, intervals: [1000] },
+    )
+    .toBe("ready");
+
+  await copyThroughDialog(TOOL_NAME);
+  await expect
+    .poll(async () => (await newestJob(TOOL_NAME))?.state, {
+      timeout: 120000,
+      intervals: [1000],
+    })
+    .toBe("done");
+
+  // The ledger entry reaches the gateway with the agent's next telemetry
+  // sample and is listed with the absolute path of the installed package.
+  await expect
+    .poll(async () => (await installedTool())?.path ?? "", {
+      timeout: 120000,
+      intervals: [1000],
+    })
+    .not.toBe("");
+  const pkg = (await installedTool())!;
+  const dir = path.join(installBinariesDir, TOOL_NAME, TOOL_VERSION);
+  expect(path.isAbsolute(pkg.path)).toBe(true);
+  expect([dir, path.join(dir, "bin", TOOL_NAME)]).toContain(pkg.path);
+  expect(pkg.kind).toBe("binary");
+  expect(pkg.version).toBe(TOOL_VERSION);
+  toolBinary = path.join(dir, "bin", TOOL_NAME);
+  expect(fs.statSync(toolBinary).mode & 0o111, "exec bit kept").not.toBe(0);
+  expect((await installedPackages()).allow_installed_binaries).toBe(true);
+
+  await openInstalledPackages();
+  const row = page.getByTestId(`installed-${pkg.install_job_id}`);
+  await expect(row).toBeVisible();
+  await expect(row).toContainText(TOOL_NAME);
+  await expect(row).toContainText(pkg.path);
+  // Opt-in is on, so the "enable it first" banner is absent.
+  await expect(page.getByText(t.installedPackagesOptInBanner)).toHaveCount(0);
+});
+
+test("9 — a runtime spec on the installed path runs under the opt-in with an empty allowlist and reaches running", async () => {
+  // The model hangs off a server_agent application whose port is the agent's
+  // router port; the spec's binary is the ledger's path.
+  const app = await page.request.post(
+    `/api/portal/servers/${aiServerId}/applications`,
+    {
+      headers: CSRF,
+      data: {
+        type: "server_agent",
+        port: AI_ROUTER_PORT,
+        scheme: "http",
+        health_check_path: "/v1/health",
+      },
+    },
+  );
+  expect(
+    app.ok(),
+    `creating the application: ${app.status()} ${await app.text()}`,
+  ).toBe(true);
+  const appId = ((await app.json()) as { id: string }).id;
+  const mapping = await page.request.post(
+    `/api/portal/applications/${appId}/mappings`,
+    {
+      headers: CSRF,
+      data: { gateway_model_name: TOOL_MODEL, app_model_name: TOOL_MODEL },
+    },
+  );
+  expect(
+    mapping.ok(),
+    `creating the mapping: ${mapping.status()} ${await mapping.text()}`,
+  ).toBe(true);
+  toolMapping = ((await mapping.json()) as { id: string }).id;
+  const spec = await page.request.put(
+    `/api/portal/mappings/${toolMapping}/runtime-spec`,
+    {
+      headers: CSRF,
+      data: {
+        enabled: true,
+        binary: toolBinary,
+        args: ["-port", "${PORT}"],
+        work_dir: path.dirname(toolBinary),
+        listen_port: 0,
+        idle_timeout_seconds: 0,
+        admission_wait_timeout_seconds: 30,
+      },
+    },
+  );
+  expect(
+    spec.ok(),
+    `saving the runtime spec: ${spec.status()} ${await spec.text()}`,
+  ).toBe(true);
+
+  // The spec reaches the agent with its next poll; a start before that is
+  // answered model_not_managed, so retry the start until it is accepted.
+  await expect
+    .poll(
+      async () => {
+        const r = await startTool();
+        return r.status === 200 || r.status === 202;
+      },
+      { timeout: 120000, intervals: [2000] },
+    )
+    .toBe(true);
+  await expect
+    .poll(async () => (await toolStatus())?.state, {
+      timeout: 60000,
+      intervals: [500],
+    })
+    .toBe("running");
+});
+
+test("10 — copying the same package again is refused as already present and creates no job", async () => {
+  const pkg = await pkgByName(TOOL_NAME);
+  const jobsBefore = (await aiJobs()).filter(
+    (j) => j.package?.name === TOOL_NAME,
+  ).length;
+  expect(jobsBefore).toBeGreaterThan(0);
+
+  const targets = await copyTargets(pkg.id);
+  const target = targets.find((x) => x.server_id === aiServerId);
+  expect(target?.eligible).toBe(false);
+  expect(target?.reason).toBe("copy.already_present");
+
+  // The dialog shows the AI server unselectable with the German reason.
+  await openCatalog();
+  await page
+    .getByRole("button", { name: `${t.storageCopyAction} ${TOOL_NAME}` })
+    .click();
+  const dialog = page.getByRole("dialog");
+  const box = dialog.getByTestId(`copy-target-${aiServerId}`);
+  await expect(box).toContainText(t.errorCopyAlreadyPresent);
+  await expect(box).toContainText("bereits vorhanden");
+  await expect(
+    dialog.getByRole("checkbox", { name: AI_SERVER_NAME }),
+  ).toBeDisabled();
+  await dialog
+    .getByRole("button", { name: t.copyDialogCancel, exact: true })
+    .click();
+
+  // A direct request is refused the same way, with no job created.
+  const r = await page.request.post(
+    `/api/portal/storage-servers/${serverId}/packages/${pkg.id}/copies`,
+    { headers: CSRF, data: { target_server_ids: [aiServerId] } },
+  );
+  expect(r.ok(), `copies: ${r.status()}`).toBe(true);
+  const results = (
+    (await r.json()) as {
+      data: { target_server_id: string; error_code?: string; job?: unknown }[];
+    }
+  ).data;
+  expect(results).toHaveLength(1);
+  expect(results[0].error_code).toBe("copy.already_present");
+  expect(results[0].job).toBeUndefined();
+  expect(
+    (await aiJobs()).filter((j) => j.package?.name === TOOL_NAME).length,
+  ).toBe(jobsBefore);
+});
+
+test("11 — deleting the installed package while its binary runs shows the in-use message and keeps the files", async () => {
+  expect((await toolStatus())?.state).toBe("running");
+  await openInstalledPackages();
+  const pkg = (await installedTool())!;
+  const row = page.getByTestId(`installed-${pkg.install_job_id}`);
+  await row
+    .getByRole("button", {
+      name: new RegExp(`${t.installedPackagesDelete}: .*${TOOL_NAME}`),
+    })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: t.installedPackagesDelete, exact: true })
+    .click();
+  await expect(row).toContainText(t.errorInstallPackageInUse, {
+    timeout: 60000,
+  });
+  await expect(row).toContainText(t.installedPackagesDeleteFailed);
+  expect(fs.existsSync(toolBinary)).toBe(true);
+  expect((await toolStatus())?.state).toBe("running");
+});
+
+test("12 — a file of the installed package changed on disk refuses the next start as not permitted, naming the setting", async () => {
+  await stopTool();
+  const original = fs.readFileSync(toolBinary);
+  const mode = fs.statSync(toolBinary).mode;
+  // Still a regular, executable file: only its content differs from the ledger.
+  fs.writeFileSync(toolBinary, Buffer.concat([original, Buffer.from("x")]));
+  fs.chmodSync(toolBinary, mode);
+  try {
+    const r = await startTool();
+    expect(r.status, r.body).toBe(502);
+    expect(r.body).toContain("runtime.not_permitted");
+    await expect
+      .poll(async () => (await toolStatus())?.state, {
+        timeout: 60000,
+        intervals: [500],
+      })
+      .toBe("not_permitted");
+    const message = (await toolStatus())?.last_error?.message ?? "";
+    expect(message).toContain("runtime_allow_installed_binaries");
+    // The refusal names the setting and the reason class, never a path.
+    expect(message).not.toContain(installBinariesDir);
+    expect(message).not.toContain(workRoot);
+    expect(message).not.toContain(TOOL_NAME);
+  } finally {
+    fs.writeFileSync(toolBinary, original);
+    fs.chmodSync(toolBinary, mode);
+  }
+});
+
+test("13 — after the stop the installed package is deleted through the ledger and its package directory is gone", async () => {
+  const dir = path.join(installBinariesDir, TOOL_NAME);
+  expect(fs.existsSync(dir)).toBe(true);
+  await openInstalledPackages();
+  const pkg = (await installedTool())!;
+  const row = page.getByTestId(`installed-${pkg.install_job_id}`);
+  await row
+    .getByRole("button", {
+      name: new RegExp(`${t.installedPackagesDelete}: .*${TOOL_NAME}`),
+    })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: t.installedPackagesDelete, exact: true })
+    .click();
+  // The files go first; the row vanishes with the agent's next telemetry
+  // sample, so the wait is generous.
+  await expect
+    .poll(() => fs.existsSync(path.join(dir, TOOL_VERSION)), {
+      timeout: 120000,
+      intervals: [500],
+    })
+    .toBe(false);
+  await expect
+    .poll(async () => await installedTool(), {
+      timeout: 180000,
+      intervals: [1000],
+    })
+    .toBeUndefined();
+  await expect(row).toHaveCount(0, { timeout: 60000 });
+  // The package directory (name/version) goes; the name directory above it
+  // is not part of the package and may stay, but only empty.
+  expect(fs.existsSync(path.join(dir, TOOL_VERSION))).toBe(false);
+  expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([]);
+  // The other installed package (the shell-script one) is untouched.
+  expect(
+    fs.existsSync(path.join(installBinariesDir, BIN_NAME, BIN_VERSION)),
+  ).toBe(true);
 });

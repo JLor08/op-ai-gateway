@@ -20,6 +20,13 @@ import { defineConfig } from "@playwright/test";
 // the next copy with copy.source_changed. Both servers use domain/LAN address
 // 127.0.0.1, so the gateway's plaintext loopback LAN path applies.
 //
+// The install ledger and the agent-local opt-in: a Go test binary is uploaded,
+// copied to the AI server and installed; the AI agent (runtime_allow_installed_
+// binaries on, empty allowlist) runs it from a runtime spec, a repeat copy is
+// refused as already present, deleting it while it runs keeps it, a file of the
+// installed package changed on disk refuses the next start as not permitted,
+// and after a stop the package is deleted through the ledger.
+//
 // LOCAL ONLY: no CI job runs this suite (it needs a built frontend, a Go
 // toolchain for the agent and two free loopback ports). Ports 8091/4173 like
 // every other suite; suites never run concurrently.
@@ -29,8 +36,16 @@ import { defineConfig } from "@playwright/test";
 // suite's 18281/18282.
 export const STORAGE_LISTEN_PORT = 18381;
 export const HF_STUB_PORT = 18382;
+// The AI agent's runtime router (the server_agent application's port). The
+// installed test binary itself listens on a port the agent picks (${PORT}).
+export const AI_ROUTER_PORT = 18383;
 
 export const STORAGE_AGENT_BIN = "/tmp/op-e2e-storage-agent";
+// A tiny Go program (e2e-storage/fixtures/installedtool: answers --version,
+// serves /health on -port) the spec builds here, packs into a .tar.gz binary
+// package and sends through upload, catalog, copy and install. The agent runs
+// it from its install directory under runtime_allow_installed_binaries.
+export const INSTALLED_TOOL_BIN = "/tmp/op-e2e-storage-installedtool";
 
 const GATEWAY_BIN = "/tmp/op-ai-gateway-storage-e2e";
 
