@@ -4,6 +4,7 @@
 package storage
 
 import (
+	"context"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
@@ -147,10 +148,17 @@ func TestDeleteUnknownPackageIsDone(t *testing.T) {
 	}
 	// An invalid id fails rather than touching a path.
 	applyDelete(s, "job-2", "../x")
+	found := false
 	for _, j := range s.Report().Jobs {
-		if j.JobID == "job-2" && (j.Phase != transfer.PhaseFailed || j.ErrorCode != "storage.delete_failed") {
-			t.Fatalf("invalid id: %+v", j)
+		if j.JobID == "job-2" {
+			found = true
+			if j.Phase != transfer.PhaseFailed || j.ErrorCode != "storage.delete_failed" {
+				t.Fatalf("invalid id: %+v", j)
+			}
 		}
+	}
+	if !found {
+		t.Fatal("job-2 missing from the report")
 	}
 	// A job leaving the document leaves the report.
 	s.Apply(transfer.Document{ETag: "e2", Storage: &transfer.StorageSection{}})
@@ -168,7 +176,7 @@ func TestDeleteRefusesTamperedManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	applyDelete(s, "job-1", "evil")
-	if r := s.Report(); r.Jobs[0].Phase != transfer.PhaseFailed {
+	if r := s.Report(); len(r.Jobs) != 1 || r.Jobs[0].Phase != transfer.PhaseFailed {
 		t.Fatalf("tampered manifest not refused: %+v", r)
 	}
 	if _, err := os.Stat(victim); err != nil {
@@ -204,6 +212,90 @@ func TestStorageStartupRemovesOnlyOrphanStaging(t *testing.T) {
 	s.Apply(transfer.Document{ETag: "e2", Storage: &transfer.StorageSection{}})
 	if st("job-keep") {
 		t.Fatal("staging of a job that left the document survived")
+	}
+}
+
+func TestDeleteRefusesBinaryManifestNotPinnedToItsArchive(t *testing.T) {
+	s, bin, _ := newTestServer(t)
+	write(t, filepath.Join(bin, "llama", "b1.zip"), 1)
+	write(t, filepath.Join(bin, "llama", "b2.zip"), 1)
+	for id, files := range map[string][]catalogFile{
+		"spk_extra": {{RelPath: "b1.zip"}, {RelPath: "b2.zip"}},
+		"spk_other": {{RelPath: "b2.zip"}},
+		"spk_sub":   {{RelPath: "sub/b1.zip"}},
+	} {
+		e := catalogEntry{ID: id, Kind: "binary", Name: "llama", Version: "b1", ArchiveFormat: "zip", Files: files}
+		if err := writeCatalogEntry(s.bin, e); err != nil {
+			t.Fatal(err)
+		}
+		applyDelete(s, "sjb_"+id, id)
+	}
+	for _, j := range s.Report().Jobs {
+		if j.Phase != transfer.PhaseFailed {
+			t.Errorf("job %s: %+v", j.JobID, j)
+		}
+	}
+	for _, f := range []string{"b1.zip", "b2.zip"} {
+		if _, err := os.Stat(filepath.Join(bin, "llama", f)); err != nil {
+			t.Errorf("%s removed", f)
+		}
+	}
+}
+
+func TestGatewayIDsAreValid(t *testing.T) {
+	for _, id := range []string{"spk_0123456789abcdef0123456789abcdef", "sjb_0123456789abcdef0123456789abcdef", "job-1", "a"} {
+		if !ValidID(id) {
+			t.Errorf("%q refused", id)
+		}
+	}
+	long := make([]byte, 65)
+	for i := range long {
+		long[i] = 'a'
+	}
+	for _, id := range []string{"../x", "A", ".x", "", "_x", "-x", "a/b", "a b", string(long)} {
+		if ValidID(id) {
+			t.Errorf("%q accepted", id)
+		}
+	}
+}
+
+func TestSjbStagingSweptAndSpkManifestWritten(t *testing.T) {
+	s, _, mod := newTestServer(t)
+	orphan := "sjb_0123456789abcdef0123456789abcdef"
+	write(t, filepath.Join(mod, stagingDirName, orphan, "f"), 1)
+	s.Apply(transfer.Document{ETag: "e", Storage: &transfer.StorageSection{}})
+	if _, err := os.Lstat(filepath.Join(mod, stagingDirName, orphan)); err == nil {
+		t.Fatal("sjb_ staging not swept")
+	}
+	id := "spk_0123456789abcdef0123456789abcdef"
+	if err := writeCatalogEntry(s.mod, catalogEntry{ID: id, Kind: "model", Category: "chat", Name: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := readCatalogEntry(s.mod, id); err != nil || !ok {
+		t.Fatalf("spk_ manifest: %v %v", ok, err)
+	}
+}
+
+func TestStorageServerThroughDriverSweepsFromCache(t *testing.T) {
+	s, _, mod := newTestServer(t)
+	keep, orphan := "sjb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "sjb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	write(t, filepath.Join(mod, stagingDirName, keep, "f"), 1)
+	write(t, filepath.Join(mod, stagingDirName, orphan, "f"), 1)
+	cache := filepath.Join(t.TempDir(), "transfers.json")
+	doc := `{"etag":"e1","storage":{"uploads":[{"job_id":"` + keep + `","secret_sha256":"x","package":{}}],"hf_lists":[],"hf_imports":[],"deletes":[]}}`
+	if err := os.WriteFile(cache, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The gateway is unreachable: only the cached document exists.
+	src := transfer.NewGatewaySource("http://127.0.0.1:1", "tok", nil, cache, nil)
+	d := transfer.NewDriver(src, func(context.Context) bool { return true }, s)
+	d.Sync(context.Background(), nil)
+	if !d.Applied() {
+		t.Fatal("cached document not applied")
+	}
+	st := func(n string) bool { _, err := os.Lstat(filepath.Join(mod, stagingDirName, n)); return err == nil }
+	if !st(keep) || st(orphan) {
+		t.Fatalf("keep=%v orphan=%v", st(keep), st(orphan))
 	}
 }
 

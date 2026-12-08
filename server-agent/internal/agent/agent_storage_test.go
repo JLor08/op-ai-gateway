@@ -5,8 +5,10 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"op-ai-server-agent/internal/config"
 	"op-ai-server-agent/internal/sample"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -64,4 +66,73 @@ func TestSampleWithoutStorageRoleOmitsFields(t *testing.T) {
 		t.Fatal("storage fields set without the role")
 	}
 	a.resendStorageInventory() // no-op, must not panic
+}
+
+// resendStorage is a storage role whose inventory is delivered once and then
+// only again after ResendInventory.
+type resendStorage struct {
+	sent    atomic.Bool
+	resends atomic.Int32
+}
+
+func (r *resendStorage) Caps() *sample.StorageCaps { return &sample.StorageCaps{} }
+func (r *resendStorage) PendingInventory() (*[]sample.StoragePackageInventory, func()) {
+	if r.sent.Load() {
+		return nil, func() {}
+	}
+	l := []sample.StoragePackageInventory{{PackageID: "p"}}
+	return &l, func() { r.sent.Store(true) }
+}
+func (r *resendStorage) ResendInventory() { r.resends.Add(1); r.sent.Store(false) }
+
+// TestStorageInventoryResentOnReconnectAndPeriodically: Run resends the
+// unchanged storage inventory on a transport reconnect (nil runtime wake) and
+// on the system-report cadence.
+func TestStorageInventoryResentOnReconnectAndPeriodically(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		report time.Duration
+		wake   bool
+	}{
+		{"reconnect", time.Hour, true},
+		{"periodic", 30 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			poster := &runtimeWakePoster{wake: make(chan json.RawMessage, 1)}
+			rs := &resendStorage{}
+			cfg := config.Config{Interval: 5 * time.Millisecond, SystemReportInterval: tc.report}
+			a := NewFromDeps(cfg, Deps{Poster: poster, Storage: rs})
+			withInventory := func() int {
+				poster.mu.Lock()
+				defer poster.mu.Unlock()
+				n := 0
+				for _, s := range poster.samples {
+					if s.StorageInventory != nil {
+						n++
+					}
+				}
+				return n
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = a.Run(ctx)
+			}()
+			defer func() { cancel(); <-done }()
+
+			waitUntil(t, 2*time.Second, func() bool { return withInventory() == 1 })
+			if tc.wake {
+				time.Sleep(50 * time.Millisecond)
+				if n := withInventory(); n != 1 {
+					t.Fatalf("inventory attached %d times without a reconnect, want 1", n)
+				}
+				poster.wake <- nil
+			}
+			waitUntil(t, 2*time.Second, func() bool { return withInventory() >= 2 })
+			if rs.resends.Load() == 0 {
+				t.Fatal("ResendInventory never called")
+			}
+		})
+	}
 }

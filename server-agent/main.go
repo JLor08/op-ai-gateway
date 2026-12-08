@@ -380,17 +380,19 @@ func main() {
 			LeafLoaded:      leafLoaded,
 		})
 		if err != nil {
-			slog.Error("storage server disabled", "error", err)
-			os.Exit(1)
+			// Degrade: the agent keeps its other roles; no transfer driver
+			// exists without a consumer.
+			slog.Error("storage server failed to start; continuing without the storage role", "error", err)
+		} else {
+			defer storageSrv.Close()
+			transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), nil)
+			gate := func(ctx context.Context) bool {
+				ag := agentRef.Load()
+				return ag != nil && ag.TransferGate()(ctx)
+			}
+			deps.Transfers = transfer.NewDriver(transferSrc, gate, storageSrv)
+			deps.Storage = storageSrv
 		}
-		defer storageSrv.Close()
-		transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), nil)
-		gate := func(ctx context.Context) bool {
-			ag := agentRef.Load()
-			return ag != nil && ag.TransferGate()(ctx)
-		}
-		deps.Transfers = transfer.NewDriver(transferSrc, gate, storageSrv)
-		deps.Storage = storageSrv
 	}
 
 	a := agent.NewFromDeps(cfg, deps)

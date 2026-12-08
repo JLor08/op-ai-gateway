@@ -8,6 +8,12 @@
 // gateway's transfer document (transfer.Consumer). Every filesystem operation
 // below a storage directory goes through an os.Root opened once in New, and
 // every path is computed from validated segments, never taken from a document.
+//
+// os.Root confines symlinks to the storage root but still follows a symlink
+// inside it. The agent never creates symlinks, so a symlink planted inside the
+// root by someone with write access to the directory is accepted residual risk
+// (it could redirect a delete or an inventory stat to another path in the
+// same root, never outside it).
 package storage
 
 import (
@@ -58,6 +64,7 @@ type Server struct {
 	jobIDs   map[string]struct{}           // upload/import jobs of the last document
 	jobs     map[string]transfer.JobReport // delete outcomes of jobs still in the document
 
+	scanMu   sync.Mutex // one rescan at a time: an older scan never overwrites a newer one
 	invMu    sync.Mutex
 	inv      []sample.StoragePackageInventory
 	invHash  [sha256.Size]byte
@@ -274,7 +281,7 @@ func (s *Server) runDelete(d transfer.PackageDelete) transfer.JobReport {
 			continue
 		}
 		if err := deletePackage(root, name, e); err != nil {
-			slog.Warn("storage: package delete failed", "package", d.PackageID)
+			slog.Warn("storage: package delete failed", "package", d.PackageID, "error", err)
 			return fail("delete failed")
 		}
 		return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseDone}
@@ -292,6 +299,13 @@ func deletePackage(root *os.Root, rootName string, e catalogEntry) error {
 	pkgDir, rels, ok := e.fileRels()
 	if !ok {
 		return errUnsafePackage
+	}
+	if e.Kind == pkgfmt.KindBinary {
+		// A binary package is exactly one archive file.
+		fn, err := archiveFileName(e.Version, e.ArchiveFormat)
+		if err != nil || len(e.Files) != 1 || e.Files[0].RelPath != fn {
+			return errUnsafePackage
+		}
 	}
 	for _, rel := range rels {
 		if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -352,7 +366,7 @@ func (s *Server) removeStaging(jobID string) {
 }
 
 func removeStagingDir(root *os.Root, jobID string) {
-	if !pkgfmt.ValidPackageID(jobID) {
+	if !validID(jobID) {
 		return
 	}
 	p := stagingDirName + "/" + jobID
@@ -361,12 +375,14 @@ func removeStagingDir(root *os.Root, jobID string) {
 		return
 	}
 	if err := root.RemoveAll(p); err != nil {
-		slog.Debug("storage: staging removal failed", "job", jobID)
+		slog.Warn("storage: staging removal failed", "job", jobID, "error", err)
 	}
 }
 
 // rescan rebuilds the on-disk inventory from the manifests.
 func (s *Server) rescan() {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
 	inv := []sample.StoragePackageInventory{}
 	for name, root := range s.roots() {
 		for _, e := range listCatalog(root) {

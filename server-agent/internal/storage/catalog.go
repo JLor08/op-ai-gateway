@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
 	"path"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // catalogEntry is the local manifest of one installed package, stored at
@@ -42,7 +44,7 @@ type catalogFile struct {
 // catalogPath is the manifest path for a package id inside its root. The id is
 // validated as a safe file name first.
 func catalogPath(id string) (string, error) {
-	if !pkgfmt.ValidPackageID(id) {
+	if !validID(id) {
 		return "", errors.New("storage: invalid package id")
 	}
 	return catalogDirName + "/" + id + ".json", nil
@@ -64,12 +66,33 @@ func writeCatalogEntry(root *os.Root, e catalogEntry) error {
 		return err
 	}
 	tmp := fmt.Sprintf("%s/.%s.tmp-%s", catalogDirName, e.ID, hex.EncodeToString(rnd[:]))
-	if err := root.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Remove(tmp)
 		return err
 	}
 	if err := root.Rename(tmp, p); err != nil {
 		_ = root.Remove(tmp)
 		return err
+	}
+	// Make the rename durable. Directories cannot be fsynced on Windows;
+	// there this is best effort.
+	if d, err := root.Open(catalogDirName); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }
@@ -113,12 +136,33 @@ func listCatalog(root *os.Root) []catalogEntry {
 			continue
 		}
 		e, ok, err := readCatalogEntry(root, id)
-		if err != nil || !ok {
+		if err != nil {
+			warnBadManifest(id, err)
+			continue
+		}
+		if !ok {
 			continue
 		}
 		out = append(out, e)
 	}
 	return out
+}
+
+var (
+	badManifestMu   sync.Mutex
+	badManifestSeen = map[string]struct{}{}
+)
+
+// warnBadManifest logs an unreadable manifest once per id and process, so the
+// periodic rescan does not repeat it.
+func warnBadManifest(id string, err error) {
+	badManifestMu.Lock()
+	_, seen := badManifestSeen[id]
+	badManifestSeen[id] = struct{}{}
+	badManifestMu.Unlock()
+	if !seen {
+		slog.Warn("storage: skipping unreadable package manifest", "package", id, "error", err)
+	}
 }
 
 // fileRels returns the root-relative path of every manifest file, or false

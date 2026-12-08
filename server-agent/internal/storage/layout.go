@@ -20,6 +20,29 @@ const (
 	catalogDirName = ".catalog"
 )
 
+// ValidID reports whether id is a gateway-minted package or job id:
+// ^[a-z0-9][a-z0-9_-]{0,63}$ (e.g. spk_<32 hex>, sjb_<32 hex>). It is the one
+// validator for manifest file names, staging directory names and job ids;
+// anything that creates staging must refuse every other id, or that directory
+// could never be swept.
+func ValidID(id string) bool { return validID(id) }
+
+func validID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case i > 0 && (c == '_' || c == '-'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 var errUnsafePackage = errors.New("storage: unsafe package coordinates")
 
 // packageDir computes where a package lives from validated segments only; it
