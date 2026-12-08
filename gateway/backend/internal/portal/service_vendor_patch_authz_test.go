@@ -675,6 +675,9 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		// sends nothing upstream (the sealed key is only carried to the dispatch edge,
 		// inside the resolved Target), so it is neither of the write gates.
 		"VendorAccountsForRouting": "routing-grant",
+		// Usage options apply that grant to a user or an authorized service, then
+		// expose minimal DTOs only. No account is changed or credential opened.
+		"ListUsableVendorAccounts": "routing-grant",
 		// The usage-figure predicate (#407): a read-only yes/no on the management arm of
 		// authorizeVendorAccountRead (system scope, or a CM of a shared/full account). It
 		// writes nothing and opens no credential. VendorAccountOperator is the yes/no

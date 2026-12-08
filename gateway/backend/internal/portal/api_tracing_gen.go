@@ -1523,6 +1523,18 @@ func (_d *APIWithTracing) ListTokens(ctx context.Context, t1 auth.Token) (t2 Tok
 	return _d.API.ListTokens(ctx, t1)
 }
 
+func (_d *APIWithTracing) ListUsableVendorAccounts(ctx context.Context, t1 auth.Token, s1 string) (v1 VendorAccountListResponse, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListUsableVendorAccounts")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListUsableVendorAccounts(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) ListVendorAccountGroups(ctx context.Context, t1 auth.Token) (v1 VendorAccountGroupListResponse, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListVendorAccountGroups")
 	defer span.End()
@@ -3396,6 +3408,18 @@ func (_d *APIWithTracing) VendorAccountLimits(ctx context.Context, t1 auth.Token
 	return _d.API.VendorAccountLimits(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) VendorAccountOperator(ctx context.Context, t1 auth.Token, s1 string) (b1 bool, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VendorAccountOperator")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.VendorAccountOperator(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) VendorAccountPrice(ctx context.Context, t1 auth.Token, s1 string) (v1 VendorAccountPriceDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VendorAccountPrice")
 	defer span.End()
@@ -3430,18 +3454,6 @@ func (_d *APIWithTracing) VendorAccountSharingEnabled(ctx context.Context) (b1 b
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VendorAccountSharingEnabled")
 	defer span.End()
 	return _d.API.VendorAccountSharingEnabled(ctx)
-}
-
-func (_d *APIWithTracing) VendorAccountOperator(ctx context.Context, t1 auth.Token, s1 string) (b1 bool, err error) {
-	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VendorAccountOperator")
-	defer span.End()
-	defer func() {
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-		}
-	}()
-	return _d.API.VendorAccountOperator(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) VendorAccountUsageManager(ctx context.Context, t1 auth.Token, s1 string) (b1 bool, err error) {
