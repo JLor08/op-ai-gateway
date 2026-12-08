@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package install
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"op-ai-server-agent/internal/resumable"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Error codes of a failed pull. 401/403, 404 copy.file_unknown and unexpected
+// 4xx map to CodeRefused; 416 maps to CodeSourceChanged (the source file is
+// shorter than what is staged).
+const (
+	CodeRefused          = "copy.refused"
+	CodeGrantExpired     = "copy.grant_expired"
+	CodeSourceChanged    = "copy.source_changed"
+	CodeSourceUnreach    = "copy.source_unreachable"
+	CodePlaintextRefused = "copy.plaintext_refused"
+	CodeTLSFailed        = "copy.tls_verify_failed"
+	CodeSizeMismatch     = "copy.size_mismatch"
+	CodeHashMismatch     = "copy.hash_mismatch"
+	CodeSecretMissing    = "copy.secret_missing"
+	CodeBadResponse      = "copy.bad_response"
+	CodeIOFailed         = "copy.io_failed"
+	CodeInvalidJob       = "copy.invalid_job"
+	CodeUnsupported      = "copy.unsupported"
+)
+
+const (
+	checkpointEvery = 64 << 20
+	readWatchdog    = 60 * time.Second
+	dialTimeout     = 10 * time.Second
+	headerTimeout   = 30 * time.Second
+	backoffStart    = 2 * time.Second
+	backoffMax      = 30 * time.Second
+	rateEvery       = 500 * time.Millisecond
+	rateAlpha       = 0.3
+)
+
+// Error is a pull failure with its stable code.
+type Error struct {
+	Code string
+	Err  error
+}
+
+func (e *Error) Error() string {
+	if e.Err == nil {
+		return e.Code
+	}
+	return e.Code + ": " + e.Err.Error()
+}
+
+func (e *Error) Unwrap() error { return e.Err }
+
+// ctxDone is the context subset sleep needs.
+type ctxDone = context.Context
+
+func ctxSleep(ctx ctxDone, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// retryable marks an attempt failure that backoff may recover from.
+type retryable struct{ err error }
+
+func (r retryable) Error() string { return r.err.Error() }
+func (r retryable) Unwrap() error { return r.err }
+
+var meshPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// plaintextAllowed reports whether an unencrypted connection to host is
+// acceptable: only mesh (100.64.0.0/10) and loopback addresses.
+func plaintextAllowed(host string) bool {
+	a, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return false
+	}
+	a = a.Unmap()
+	return a.IsLoopback() || meshPrefix.Contains(a)
+}
+
+// pull downloads every manifest file, in order, into staging and verifies it
+// against the gateway manifest. It is resumable: a re-run continues from the
+// checkpoints. Connection errors, 404 copy.grant_unknown and 5xx are retried
+// with backoff 2 s to 30 s until RetryBudget has passed without progress.
+func (j *copyJob) pull(ctx context.Context) error {
+	if !j.Runnable() {
+		return &Error{Code: CodeSecretMissing, Err: errors.New("copy secret not available")}
+	}
+	src := j.spec.Source
+	if !src.TLS && !plaintextAllowed(src.Host) {
+		return &Error{Code: CodePlaintextRefused, Err: errors.New("plaintext copy source is neither mesh nor loopback")}
+	}
+	client, err := j.client()
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	if err := j.root.MkdirAll(path.Join(stagingDir, j.spec.JobID), 0o700); err != nil {
+		return &Error{Code: CodeIOFailed, Err: err}
+	}
+	j.mu.Lock()
+	j.progress.Phase = "transferring"
+	j.mu.Unlock()
+	var before int64
+	for i, f := range j.spec.Package.Files {
+		if err := j.pullFile(ctx, client, i, before); err != nil {
+			return err
+		}
+		before += f.Size
+	}
+	return nil
+}
+
+func (j *copyJob) client() (*http.Client, error) {
+	src := j.spec.Source
+	tr := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
+		ResponseHeaderTimeout: headerTimeout,
+		DisableCompression:    true,
+		Proxy:                 nil,
+	}
+	if src.TLS {
+		if j.in.opts.TLSConfig == nil {
+			return nil, &Error{Code: CodeTLSFailed, Err: errors.New("no TLS configuration available")}
+		}
+		cfg := j.in.opts.TLSConfig(src.ServerName)
+		if cfg == nil {
+			return nil, &Error{Code: CodeTLSFailed, Err: errors.New("no TLS configuration available")}
+		}
+		cfg = cfg.Clone()
+		if cfg.ServerName == "" {
+			cfg.ServerName = src.ServerName
+		}
+		tr.TLSClientConfig = cfg
+	}
+	return &http.Client{Transport: tr}, nil
+}
+
+func (j *copyJob) url(i int) string {
+	src := j.spec.Source
+	scheme := "http"
+	if src.TLS {
+		scheme = "https"
+	}
+	u := url.URL{
+		Scheme: scheme,
+		Host:   net.JoinHostPort(strings.Trim(src.Host, "[]"), strconv.Itoa(src.Port)),
+		Path:   "/v1/copies/" + j.spec.JobID + "/files/" + strconv.Itoa(i),
+	}
+	return u.String()
+}
+
+func (j *copyJob) pullFile(ctx context.Context, client *http.Client, i int, before int64) error {
+	spec := j.spec.Package.Files[i]
+	rel := j.stagedRel(i)
+	if err := j.root.MkdirAll(path.Dir(rel), 0o700); err != nil {
+		return &Error{Code: CodeIOFailed, Err: err}
+	}
+	f, err := resumable.OpenIn(j.root, rel)
+	if err != nil {
+		return &Error{Code: CodeIOFailed, Err: err}
+	}
+	defer func() { _ = f.Close() }()
+	j.setFile(spec.RelPath, before, f.Offset())
+
+	now := j.in.opts.Now
+	lastProgress := now()
+	backoff := backoffStart
+	for {
+		if f.Offset() > spec.Size {
+			return j.discard(rel, &Error{Code: CodeSizeMismatch, Err: errors.New("staged file larger than manifest")})
+		}
+		if f.Offset() == spec.Size {
+			return j.verify(f, rel, spec.SHA256)
+		}
+		start := f.Offset()
+		err := j.attempt(ctx, client, i, f, rel, before)
+		if err == nil {
+			continue
+		}
+		var re retryable
+		if !errors.As(err, &re) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if f.Offset() != start {
+			lastProgress, backoff = now(), backoffStart
+		}
+		if now().Sub(lastProgress) >= j.in.opts.RetryBudget {
+			return &Error{Code: CodeSourceUnreach, Err: re.err}
+		}
+		if err := j.in.sleep(ctx, backoff); err != nil {
+			return err
+		}
+		backoff = min(backoff*2, backoffMax)
+	}
+}
+
+// verify checks a complete staged file against the manifest hash.
+func (j *copyJob) verify(f *resumable.File, rel, want string) error {
+	if !strings.EqualFold(f.Sum(), want) {
+		return j.discard(rel, &Error{Code: CodeHashMismatch})
+	}
+	if err := f.Checkpoint(); err != nil {
+		return &Error{Code: CodeIOFailed, Err: err}
+	}
+	return nil
+}
+
+// discard removes the staged file and its checkpoint and returns err.
+func (j *copyJob) discard(rel string, err error) error {
+	_ = resumable.RemoveIn(j.root, rel)
+	return err
+}
+
+// errBody is the storage listener's JSON error.
+type errBody struct {
+	Code string `json:"code"`
+}
+
+// attempt performs one request and streams its body into f. It returns nil
+// when the body ended (the caller re-checks the offset), a retryable error for
+// transient failures, and any other error as terminal.
+func (j *copyJob) attempt(ctx context.Context, client *http.Client, i int, f *resumable.File, rel string, before int64) (err error) {
+	size := j.spec.Package.Files[i].Size
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, j.url(i), nil)
+	if err != nil {
+		return &Error{Code: CodeInvalidJob, Err: err}
+	}
+	req.Header.Set("Authorization", "Bearer "+j.spec.Secret)
+	if f.Offset() > 0 {
+		req.Header.Set("Range", "bytes="+strconv.FormatInt(f.Offset(), 10)+"-")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return classifyTransport(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		if f.Offset() > 0 {
+			if err := f.Reset(); err != nil {
+				return &Error{Code: CodeIOFailed, Err: err}
+			}
+			j.setFile(j.spec.Package.Files[i].RelPath, before, 0)
+		}
+	case resp.StatusCode == http.StatusPartialContent:
+		if start, ok := rangeStart(resp.Header.Get("Content-Range")); !ok || start != f.Offset() {
+			return &Error{Code: CodeBadResponse, Err: errors.New("content-range does not continue at the staged offset")}
+		}
+	default:
+		return statusError(resp)
+	}
+
+	defer func() {
+		if cerr := f.Checkpoint(); cerr != nil && err == nil {
+			err = &Error{Code: CodeIOFailed, Err: cerr}
+		}
+	}()
+	wd := time.AfterFunc(j.in.watchdog, cancel)
+	defer wd.Stop()
+	buf := make([]byte, 256<<10)
+	sinceCheckpoint := int64(0)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			wd.Reset(j.in.watchdog)
+			if f.Offset()+int64(n) > size {
+				return j.discard(rel, &Error{Code: CodeSizeMismatch, Err: errors.New("source sent more bytes than the manifest size")})
+			}
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return &Error{Code: CodeIOFailed, Err: werr}
+			}
+			j.advance(before+f.Offset(), int64(n))
+			if sinceCheckpoint += int64(n); sinceCheckpoint >= checkpointEvery {
+				if cerr := f.Checkpoint(); cerr != nil {
+					return &Error{Code: CodeIOFailed, Err: cerr}
+				}
+				sinceCheckpoint = 0
+			}
+		}
+		if rerr == io.EOF {
+			if f.Offset() < size {
+				return retryable{errors.New("response ended before the file was complete")}
+			}
+			return nil
+		}
+		if rerr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return retryable{rerr}
+		}
+	}
+}
+
+func classifyTransport(err error) error {
+	var cv *tls.CertificateVerificationError
+	if errors.As(err, &cv) {
+		return &Error{Code: CodeTLSFailed, Err: err}
+	}
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
+	return retryable{err}
+}
+
+func statusError(resp *http.Response) error {
+	var b errBody
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&b)
+	st := resp.StatusCode
+	switch {
+	case st == http.StatusUnauthorized || st == http.StatusForbidden:
+		return &Error{Code: CodeRefused, Err: fmt.Errorf("source answered %d %s", st, b.Code)}
+	case st == http.StatusGone:
+		return &Error{Code: CodeGrantExpired}
+	case st == http.StatusConflict, st == http.StatusRequestedRangeNotSatisfiable:
+		return &Error{Code: CodeSourceChanged, Err: fmt.Errorf("source answered %d %s", st, b.Code)}
+	case st == http.StatusNotFound && b.Code == "copy.grant_unknown":
+		return retryable{errors.New("grant not yet known to the source")}
+	case st >= 500:
+		return retryable{fmt.Errorf("source answered %d %s", st, b.Code)}
+	}
+	return &Error{Code: CodeRefused, Err: fmt.Errorf("source answered %d %s", st, b.Code)}
+}
+
+// rangeStart parses the first byte of "bytes N-M/T".
+func rangeStart(h string) (int64, bool) {
+	rest, ok := strings.CutPrefix(h, "bytes ")
+	if !ok {
+		return 0, false
+	}
+	first, _, ok := strings.Cut(rest, "-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(first, 10, 64)
+	return n, err == nil && n >= 0
+}
+
+func (j *copyJob) setFile(rel string, before, offset int64) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.progress.File = rel
+	j.progress.BytesDone = before + offset
+}
+
+// advance records progress and folds a rate sample into the EWMA.
+func (j *copyJob) advance(done, n int64) {
+	now := j.in.opts.Now()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.progress.BytesDone = done
+	if j.lastTick.IsZero() {
+		j.lastTick = now
+	}
+	j.tickDone += n
+	if dt := now.Sub(j.lastTick); dt >= rateEvery {
+		inst := float64(j.tickDone) / dt.Seconds()
+		if j.progress.RateBps == 0 {
+			j.progress.RateBps = inst
+		} else {
+			j.progress.RateBps = rateAlpha*inst + (1-rateAlpha)*j.progress.RateBps
+		}
+		j.lastTick, j.tickDone = now, 0
+	}
+}
