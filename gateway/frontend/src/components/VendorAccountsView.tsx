@@ -155,6 +155,7 @@ export function VendorAccountsView({
   api: Pick<
     PortalApi,
     | 'vendorAccounts'
+    | 'usableVendorAccounts'
     | 'createVendorAccount'
     | 'updateVendorAccount'
     | 'deleteVendorAccount'

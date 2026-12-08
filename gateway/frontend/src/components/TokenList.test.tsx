@@ -80,7 +80,7 @@ function makeVendorAccount(overrides: Partial<VendorAccount> = {}): VendorAccoun
     models: [],
     created_at: '2026-08-12T12:00:00Z',
     updated_at: '2026-08-12T12:00:00Z',
-    share_level: 'none',
+    share_level: '',
     admin_groups: [],
     system_group_id: '',
     system_group_name: '',
@@ -152,7 +152,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     models?: ModelOption[];
     // The vendor-accounts master flag (system setting vendor_accounts_enabled):
     // off by default, like the TokenList prop. vendorAccounts is the caller's
-    // OWN account list api.vendorAccounts() resolves with.
+    // usable account list api.usableVendorAccounts() resolves with.
     vendorAccountsEnabled?: boolean;
     vendorAccounts?: VendorAccount[];
     createdSecret?: string;
@@ -202,9 +202,21 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       myProjects: vi.fn(async () => opts.myProjects ?? defaultProjects),
       // The server-override picker's filtered-model fetch (Task 6, step 2).
       serverModels: vi.fn(async (serverId: string) => opts.serverModelsByServer?.[serverId] ?? []),
-      // The vendor-access section's account list (the caller's own accounts).
+      // The vendor-access section's usable account list for the caller.
       // Only fetched while vendorAccountsEnabled is on.
-      vendorAccounts: vi.fn(async () => ({ data: opts.vendorAccounts ?? defaultVendorAccounts })),
+      usableVendorAccounts: vi.fn(async () => ({
+        data: opts.vendorAccounts ?? defaultVendorAccounts,
+      })),
+      vendorAccounts: vi.fn(async () => ({
+        data: [
+          makeVendorAccount({
+            id: 'management',
+            name: 'Management only',
+            is_owner: false,
+            share_level: 'shared',
+          }),
+        ],
+      })),
       vendorAccountGroups: vi.fn(async () => ({ groups: [] })),
     };
 
@@ -593,7 +605,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         serverModels: vi.fn(async () => []),
         updateChatSettings: vi.fn(),
         updateToken: vi.fn(),
-        vendorAccounts: vi.fn(async () => ({ data: [] })),
+        usableVendorAccounts: vi.fn(async () => ({ data: [] })),
         vendorAccountGroups: vi.fn(async () => ({ groups: [] })),
       };
 
@@ -696,7 +708,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         vendorAccountsEnabled: true,
         tokens: [makeChatSessionRow({ vendor_access: { all: true, include_groups: true } })],
       });
-      await waitFor(() => expect(fakeApi.vendorAccounts).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(fakeApi.usableVendorAccounts).toHaveBeenCalledTimes(1));
+      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
+      expect(screen.queryByRole('checkbox', { name: 'Management only' })).not.toBeInTheDocument();
       const chat = chatPanel();
       expect(chat.getByLabelText(t.tokenVendorAccessAll)).toBeChecked();
       expect(chat.getByLabelText(t.tokenVendorAccessIncludeGroups)).toBeChecked();
@@ -736,7 +750,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         tokens: [makeChatSessionRow({ vendor_access: { all: true, include_groups: true } })],
       });
       const chat = chatPanel();
-      await waitFor(() => expect(fakeApi.vendorAccounts).toHaveBeenCalled());
+      await waitFor(() => expect(fakeApi.usableVendorAccounts).toHaveBeenCalled());
+      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
       fireEvent.click(chat.getByLabelText(t.tokenVendorAccessAll));
 
       save();
@@ -798,7 +813,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         log_communication: false,
         secret: false,
       });
-      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
+      expect(fakeApi.usableVendorAccounts).not.toHaveBeenCalled();
     });
 
     it('omits the editor and the field while the vendor-accounts flag is off', async () => {
@@ -812,7 +827,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         log_communication: false,
         secret: false,
       });
-      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
+      expect(fakeApi.usableVendorAccounts).not.toHaveBeenCalled();
     });
 
     it('renders a policy conflict translated', async () => {
@@ -823,7 +838,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fakeApi.updateChatSettings.mockRejectedValueOnce(
         new PortalApiError(400, 'portal.token_vendor_access_conflict', 'raw'),
       );
-      await waitFor(() => expect(fakeApi.vendorAccounts).toHaveBeenCalled());
+      await waitFor(() => expect(fakeApi.usableVendorAccounts).toHaveBeenCalled());
       save();
       expect(
         await screen.findByText(
@@ -959,7 +974,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         updateChatSettings: vi.fn(),
         myProjects: vi.fn(async () => defaultProjects),
         serverModels: vi.fn(async () => []),
-        vendorAccounts: vi.fn(async () => ({ data: [] })),
+        usableVendorAccounts: vi.fn(async () => ({ data: [] })),
         vendorAccountGroups: vi.fn(async () => ({ groups: [] })),
       };
       const setTokens = vi.fn();
@@ -1698,7 +1713,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       expect(screen.queryByText(t.tokenVendorAccessLabel)).not.toBeInTheDocument();
       expect(screen.queryByLabelText(t.tokenVendorAccessAll)).not.toBeInTheDocument();
-      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
+      expect(fakeApi.usableVendorAccounts).not.toHaveBeenCalled();
 
       // The flag-off create body carries no vendor_access value (JSON drops the
       // undefined key): the strict default.
@@ -1711,8 +1726,10 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     it("with the flag on, shows the all switch and the caller's own accounts", async () => {
       const { fakeApi } = renderTokenList({ vendorAccountsEnabled: true });
       openCreate();
-      await waitFor(() => expect(fakeApi.vendorAccounts).toHaveBeenCalled());
+      await waitFor(() => expect(fakeApi.usableVendorAccounts).toHaveBeenCalled());
 
+      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
+      expect(screen.queryByRole('checkbox', { name: 'Management only' })).not.toBeInTheDocument();
       expect(screen.getByText(t.tokenVendorAccessLabel)).toBeInTheDocument();
       expect(screen.getByRole('checkbox', { name: t.tokenVendorAccessAll })).not.toBeChecked();
       expect(await screen.findByRole('checkbox', { name: 'Work OpenAI' })).not.toBeChecked();
@@ -1946,10 +1963,11 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         vendorAccountsEnabled: true,
         tokens: [makeToken({ vendor_access: { all: false, accounts: [{ account_id: 'acc_a' }] } })],
       });
-      fakeApi.vendorAccounts.mockRejectedValue(new Error('network down'));
+      fakeApi.usableVendorAccounts.mockRejectedValue(new Error('network down'));
       openEdit();
-      await waitFor(() => expect(fakeApi.vendorAccounts).toHaveBeenCalled());
+      await waitFor(() => expect(fakeApi.usableVendorAccounts).toHaveBeenCalled());
 
+      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
       // Without a loaded list nothing can be judged stale: do not prune.
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
@@ -1987,9 +2005,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
   });
 
   // #183 sharing, phase 5.3: the per-token provider opt-in also offers the accounts
-  // SHARED with the caller. The account list api.vendorAccounts() is own ∪ managed ∪
-  // member, rendered FOR the caller (a member row is the minimal view, a
-  // co-manager's the management view), and an all=true token covers only the
+  // SHARED with the caller. The usable list contains accounts reachable by the
+  // caller, including a co-managed account only if provisioned. An all=true token covers only the
   // caller's OWN accounts: a shared one needs its explicit per-account entry.
   describe(`TokenList opt-in to shared vendor accounts (#183) [${locale}]`, () => {
     const ownAccount = makeVendorAccount({
@@ -2104,11 +2121,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       });
     });
 
-    it('offers a co-managed account: the account row cannot say whether the caller also reaches it', async () => {
-      // A co-manager who is ALSO provisioned into the account's resource group reads
-      // the management view (the widest tier), so the row looks the same as a
-      // co-manager who is not. The row is offered; the backend save check (an
-      // unreachable id is a 400) and routing are the gate.
+    it('offers a co-managed account already confirmed usable by the endpoint', async () => {
+      // Management alone grants nothing; the endpoint includes a co-managed account
+      // only when the caller can also reach it through a resource group.
       renderTokenList({
         vendorAccountsEnabled: true,
         vendorAccounts: [ownAccount, managedAccount],
@@ -2288,10 +2303,11 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           }),
         ],
       });
-      fakeApi.vendorAccounts.mockRejectedValue(new Error('network down'));
+      fakeApi.usableVendorAccounts.mockRejectedValue(new Error('network down'));
       openEdit();
-      await waitFor(() => expect(fakeApi.vendorAccounts).toHaveBeenCalled());
+      await waitFor(() => expect(fakeApi.usableVendorAccounts).toHaveBeenCalled());
 
+      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
       // Nothing can be judged stale or own without a loaded list: do not prune.
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());

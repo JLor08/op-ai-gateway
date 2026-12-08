@@ -3841,7 +3841,7 @@ const de = {
   tokenVendorAccessIncludeGroups: 'inkl. Gruppen',
   tokenVendorAccessSharedLabel: 'Mit mir geteilte Anbieter',
   tokenVendorAccessSharedHint:
-    'Ein geteilter Anbieter wird nie automatisch freigeschaltet, auch nicht mit „Alle eigenen Anbieter“. Nutzbar ist er nur, wenn du ihn über eine Ressourcengruppe erreichst; sonst wird das Speichern abgelehnt.',
+    'Angezeigt werden nur nutzbare Anbieter, die du über eine Ressourcengruppe erreichst. Wähle sie einzeln aus; „Alle eigenen Anbieter“ schaltet sie nicht automatisch frei.',
   tokenVendorAccessPrefixToggle: 'Prefix überschreiben',
   tokenVendorAccessPrefixLabel: 'Prefix',
   tokenVendorAccessPrefixEmptyHint: 'Leer = Modelle unter Originalnamen ohne Prefix.',
@@ -8599,7 +8599,7 @@ const en: PortalMessages = {
   tokenVendorAccessIncludeGroups: 'incl. groups',
   tokenVendorAccessSharedLabel: 'Providers shared with me',
   tokenVendorAccessSharedHint:
-    'A shared provider is never enabled automatically, not even by "All own providers". It is usable only when you reach it through a resource group; otherwise saving is refused.',
+    'Only usable providers you reach through a resource group are shown. Select them individually; "All own providers" does not enable them automatically.',
   tokenVendorAccessPrefixToggle: 'Override prefix',
   tokenVendorAccessPrefixLabel: 'Prefix',
   tokenVendorAccessPrefixEmptyHint: 'Empty = models under their original names, no prefix.',

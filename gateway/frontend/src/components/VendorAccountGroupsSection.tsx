@@ -46,7 +46,7 @@ const DEFAULT_THRESHOLD = '99';
 type GroupApi = Pick<
   PortalApi,
   | 'vendorAccountGroups'
-  | 'vendorAccounts'
+  | 'usableVendorAccounts'
   | 'createVendorAccountGroup'
   | 'updateVendorAccountGroup'
   | 'deleteVendorAccountGroup'
@@ -409,7 +409,7 @@ export function VendorAccountGroupsSection({
   api,
 }: Readonly<{ t: Translation; api: GroupApi }>) {
   const groupsLoad = useLatestFetch(() => api.vendorAccountGroups().then((r) => r.groups), [api]);
-  const accountsLoad = useLatestFetch(() => api.vendorAccounts().then((r) => r.data), [api]);
+  const accountsLoad = useLatestFetch(() => api.usableVendorAccounts().then((r) => r.data), [api]);
   const groups = groupsLoad.data ?? [];
   const accounts = accountsLoad.data ?? [];
   // undefined = closed, null = create, a group = edit.

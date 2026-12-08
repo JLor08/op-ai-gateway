@@ -106,7 +106,7 @@ export function TokenList({
     | 'serverModels'
     | 'updateChatSettings'
     | 'updateToken'
-    | 'vendorAccounts'
+    | 'usableVendorAccounts'
     | 'vendorAccountGroups'
   >;
   tokens: PortalToken[];
@@ -190,8 +190,8 @@ export function TokenList({
   // vaDraft.all = every account the caller OWNS, also future ones, under its own prefix
   // (it never covers a shared account); vaDraft.accounts is the explicit per-account
   // opt-in list, which is also how a SHARED account is named, with or without
-  // all. vendorAccounts is the account list api.vendorAccounts() returns (own,
-  // co-managed and shared-with-the-caller rows, rendered for the caller), loaded
+  // all. vendorAccounts is the active, usable account list api.usableVendorAccounts()
+  // returns for the caller, with is_owner distinguishing own from shared rows, loaded
   // lazily each time the form opens with the same latest-wins guard as the project
   // picker; null = not loaded for this open (in flight or failed), so nothing can
   // be judged stale yet.
@@ -237,7 +237,7 @@ export function TokenList({
     if (!needsVendorLists) return;
     const reqId = ++vendorAccountsReqIdRef.current;
     api
-      .vendorAccounts()
+      .usableVendorAccounts()
       .then((resp) => {
         if (vendorAccountsReqIdRef.current === reqId) setVendorAccounts(resp.data);
       })

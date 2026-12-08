@@ -139,7 +139,8 @@ export type VendorAccount = {
   // no usage, each model's upstream_model "" and both timestamps the zero time
   // ("0001-01-01T00:00:00Z"). is_owner is false and shared_by names the owner.
   // vendorAccountAccess (components/shared) is the one place that tells the views
-  // apart; nothing renders a withheld field.
+  // apart; nothing renders a withheld field. The usable-account list always returns
+  // this minimal view, including for own accounts (is_owner still identifies ownership).
   share_level: VendorAccountShareLevel | '';
   // The management groups (id + name; always an array, [] when the account is not
   // shared) and their parent system group, the containment root ("" / "" when
@@ -482,6 +483,13 @@ export function vendorAccountsApi(fetcher: Fetcher) {
     // scope does not widen the list (the page is a personal one).
     vendorAccounts: () =>
       request<{ data: VendorAccount[] }>(fetcher, '/api/portal/vendor-accounts'),
+    // Active accounts the selected identity may use, in a minimal DTO view.
+    // Without serviceId this is the caller; a service selection requires token-management rights.
+    usableVendorAccounts: (serviceId?: string) =>
+      request<{ data: VendorAccount[] }>(
+        fetcher,
+        `/api/portal/vendor-accounts/usable${serviceId !== undefined ? `?service_id=${encodeURIComponent(serviceId)}` : ''}`,
+      ),
     // One account the caller may read, in the view their tier earns -- the owner's,
     // a co-manager's (key-free, is_owner false) or a member's minimal one (404 for a
     // stranger's id).

@@ -80,7 +80,7 @@ export function ServicesView({
     | 'setServiceAdminGroups'
     | 'updateService'
     | 'updateServiceToken'
-    | 'vendorAccounts'
+    | 'usableVendorAccounts'
   >;
   models: ModelOption[];
   role: string;
