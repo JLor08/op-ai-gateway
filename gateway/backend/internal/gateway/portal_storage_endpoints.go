@@ -23,6 +23,7 @@ const (
 	codeStorageCatalogFailed    = "storage.catalog_failed"
 	codeStorageJobFailed        = "storage.job_failed"
 	codeStorageCopyFailed       = "storage.copy_failed"
+	codeStorageInstalledFailed  = "storage.installed_failed"
 	codeStorageUploadFailed     = "storage.upload_failed"
 	codeStorageAgentUnreachable = "storage.agent_unreachable"
 	codeStorageAgentBadResponse = "storage.agent_bad_response"
@@ -57,6 +58,8 @@ var portalStorageErrRows = []errRow{
 	{err: portal.ErrStorageHFImportInvalid, status: http.StatusBadRequest, code: "storage.hf_import_invalid", msgFn: storageHFImportInvalidMsg},
 	{err: portal.ErrStoragePackageNotReady, status: http.StatusConflict, code: "storage.package_not_ready", msg: "the package is not ready to be copied"},
 	{err: portal.ErrStorageCopyInvalid, status: http.StatusBadRequest, code: "storage.copy_invalid", msgFn: storageCopyInvalidMsg},
+	{err: portal.ErrInstalledPackagesUnsupported, status: http.StatusConflict, code: "storage.installed_packages_unsupported", msg: "the agent of this server does not report installed packages"},
+	{err: portal.ErrInstalledPackageNotFound, status: http.StatusNotFound, code: "storage.installed_package_not_found", msg: "installed package not found"},
 	{err: portal.ErrSMTPKeyRequired, status: http.StatusConflict, code: "storage.secret_key_required", msg: "an encryption key is required to keep upload secrets on a disk-backed store"},
 }
 
@@ -217,6 +220,38 @@ func (s *Server) handlePortalServerStorageJobs(w http.ResponseWriter, r *http.Re
 	}
 	s.overlayStorageProgress(jobs)
 	writeJSON(w, http.StatusOK, map[string]any{"data": jobs})
+}
+
+// handlePortalServerInstalledPackages backs GET
+// /api/portal/servers/{id}/installed-packages (the agent's installed inventory)
+// and DELETE .../installed-packages/{installJobId} (202 with the running
+// delete_installed job). Both are behind authorizeServer.
+func (s *Server) handlePortalServerInstalledPackages(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string, rest []string) {
+	switch {
+	case len(rest) == 0:
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		dto, err := s.Portal.InstalledPackages(r.Context(), token, serverID)
+		if err != nil {
+			writePortalStorageError(w, err, codeStorageInstalledFailed)
+			return
+		}
+		writeJSON(w, http.StatusOK, dto)
+	case len(rest) == 1 && rest[0] != "":
+		if !requireMethod(w, r, http.MethodDelete) {
+			return
+		}
+		job, err := s.Portal.DeleteInstalledPackage(r.Context(), token, serverID, rest[0])
+		if err != nil {
+			writePortalStorageError(w, err, codeStorageInstalledFailed)
+			return
+		}
+		s.overlayStorageProgress([]portal.StorageJobDTO{job})
+		writeJSON(w, http.StatusAccepted, job)
+	default:
+		http.NotFound(w, r)
+	}
 }
 
 // handlePortalStorageJobItem backs POST /api/portal/storage-jobs/{job}/cancel.

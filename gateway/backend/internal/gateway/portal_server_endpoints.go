@@ -119,6 +119,10 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 		s.handlePortalServerStorageJobs(w, r, token, parts[0])
 		return
 	}
+	if len(parts) >= 2 && parts[1] == "installed-packages" && parts[0] != "" {
+		s.handlePortalServerInstalledPackages(w, r, token, parts[0], parts[2:])
+		return
+	}
 	if len(parts) == 2 && parts[1] == "agent-token" && parts[0] != "" {
 		s.handlePortalServerAgentToken(w, r, token, parts[0])
 		return

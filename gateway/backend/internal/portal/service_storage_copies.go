@@ -38,6 +38,12 @@ const (
 	CopyReasonSpaceUnknown        = "copy.space_unknown"
 	CopyReasonSpaceInsufficient   = "copy.space_insufficient"
 	CopyReasonAlreadyRunning      = "copy.already_running"
+	// CopyReasonAlreadyPresent: the target already has this exact package
+	// installed (same coordinates and digest). CopyReasonCollision: it has a
+	// different package at the same kind, category, name and version. Both
+	// only for a target that declares runtime_installed_binaries.
+	CopyReasonAlreadyPresent = "copy.already_present"
+	CopyReasonCollision      = "copy.collision"
 	// copyResultServerNotFound is the result code of a target the caller may
 	// not copy onto (or that does not exist or has no ai role).
 	copyResultServerNotFound = "server.not_found"
@@ -243,6 +249,14 @@ func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, pk
 	}
 	if !hasDir {
 		return refuse(CopyReasonKindNotConfigured)
+	}
+	// Authorization came first (the caller), then the configuration above; the
+	// installed inventory is judged before a running copy, the network path and
+	// the space, since none of those can make a present package copyable.
+	if reason, err := s.installedCopyVerdict(ctx, dst, pkg); err != nil {
+		return CopyTargetDTO{}, err
+	} else if reason != "" {
+		return refuse(reason)
 	}
 	if hasActiveCopy(active, pkg.ID, dst.ID) {
 		return refuse(CopyReasonAlreadyRunning)
@@ -675,7 +689,7 @@ func (s *Service) targetSection(ctx context.Context, serverID string, now time.T
 	if err != nil {
 		return nil, false, err
 	}
-	sec = &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{}}
+	sec = &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{}, Deletes: installedDeletes(jobs, serverID)}
 	for _, job := range jobs {
 		if job.Kind != routing.StorageJobCopy || job.State != routing.StorageJobRunning || job.TargetServerID != serverID {
 			continue

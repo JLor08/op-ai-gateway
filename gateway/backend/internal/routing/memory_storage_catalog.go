@@ -288,3 +288,33 @@ func (m *MemoryStore) deleteStorageForServerLocked(serverID string) {
 	}
 	delete(m.transferCaps, serverID)
 }
+
+// ReplaceInstalledPackages mirrors the SQL transaction: the server's rows
+// become exactly pkgs (a repeated install job id keeps the last row).
+func (m *MemoryStore) ReplaceInstalledPackages(_ context.Context, serverID string, pkgs []InstalledPackage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.servers[serverID]; !ok {
+		return storeerr.ErrNotFound
+	}
+	next := make(map[string]InstalledPackage, len(pkgs))
+	for _, p := range pkgs {
+		p.ServerID = serverID
+		p.InstalledAt = p.InstalledAt.UTC()
+		next[p.InstallJobID] = p
+	}
+	m.installedPackages[serverID] = next
+	return nil
+}
+
+// InstalledPackages lists serverID's inventory in SortInstalledPackages order.
+func (m *MemoryStore) InstalledPackages(_ context.Context, serverID string) ([]InstalledPackage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]InstalledPackage, 0, len(m.installedPackages[serverID]))
+	for _, p := range m.installedPackages[serverID] {
+		out = append(out, p)
+	}
+	SortInstalledPackages(out)
+	return out, nil
+}

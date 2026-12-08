@@ -823,6 +823,18 @@ func (_d *APIWithTracing) DeleteGroup(ctx context.Context, t1 auth.Token, s1 str
 	return _d.API.DeleteGroup(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) DeleteInstalledPackage(ctx context.Context, t1 auth.Token, s1 string, s2 string) (s3 StorageJobDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteInstalledPackage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteInstalledPackage(ctx, t1, s1, s2)
+}
+
 func (_d *APIWithTracing) DeleteManualServerBinary(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteManualServerBinary")
 	defer span.End()
@@ -1329,6 +1341,18 @@ func (_d *APIWithTracing) HealthCheckIntervalSeconds(ctx context.Context) (i1 in
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.HealthCheckIntervalSeconds")
 	defer span.End()
 	return _d.API.HealthCheckIntervalSeconds(ctx)
+}
+
+func (_d *APIWithTracing) InstalledPackages(ctx context.Context, t1 auth.Token, s1 string) (i1 InstalledPackagesDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.InstalledPackages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.InstalledPackages(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) KeptUpClusterHeads(ctx context.Context) (sa1 []string, err error) {

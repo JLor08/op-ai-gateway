@@ -784,6 +784,18 @@ func (_d *RoutingStoreWithTracing) InsertTelemetrySample(ctx context.Context, sa
 	return _d.Store.InsertTelemetrySample(ctx, sample)
 }
 
+func (_d *RoutingStoreWithTracing) InstalledPackages(ctx context.Context, serverID string) (ia1 []_sourceRouting.InstalledPackage, err error) {
+	ctx, span := Start(ctx, "routing.Store.InstalledPackages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.InstalledPackages(ctx, serverID)
+}
+
 func (_d *RoutingStoreWithTracing) LookupAgentToken(ctx context.Context, secretHash string) (serverID string, ok bool, err error) {
 	ctx, span := Start(ctx, "routing.Store.LookupAgentToken")
 	defer span.End()
@@ -1214,6 +1226,18 @@ func (_d *RoutingStoreWithTracing) ReplaceAgentServerBinaries(ctx context.Contex
 		}
 	}()
 	return _d.Store.ReplaceAgentServerBinaries(ctx, serverID, rows)
+}
+
+func (_d *RoutingStoreWithTracing) ReplaceInstalledPackages(ctx context.Context, serverID string, pkgs []_sourceRouting.InstalledPackage) (err error) {
+	ctx, span := Start(ctx, "routing.Store.ReplaceInstalledPackages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ReplaceInstalledPackages(ctx, serverID, pkgs)
 }
 
 func (_d *RoutingStoreWithTracing) ReplaceRPCMemberSpec(ctx context.Context, s _sourceRouting.RPCMemberSpec, gpus []_sourceRouting.RPCMemberSpecGPU) (err error) {

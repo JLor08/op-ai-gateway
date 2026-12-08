@@ -82,6 +82,12 @@ func (s *Service) StorageJobs(ctx context.Context, principal auth.Token, serverI
 // to what the target side may know. Its source_server_id is blank and its
 // package snapshot keeps only kind, category, name and version; the files,
 // hashes, Hugging Face origin and archive manifest stay storage-side data.
+//
+// delete_installed jobs are deliberately NOT listed here: this list is the
+// copy history of the target (and the R44 reduction is about a copy's source,
+// which a delete has none of). A delete is shown beside its package by
+// InstalledPackages (the running one, or the newest that failed, with its
+// error code).
 func (s *Service) ServerStorageJobs(ctx context.Context, principal auth.Token, serverID string, active bool, limit int) ([]StorageJobDTO, error) {
 	if _, err := s.authorizeServer(ctx, principal, serverID); err != nil {
 		return nil, err
@@ -180,9 +186,13 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 	if err != nil {
 		return err
 	}
-	if job.Kind == routing.StorageJobCopy {
+	switch job.Kind {
+	case routing.StorageJobCopy:
 		err = s.authorizeCopyCancel(ctx, principal, job)
-	} else {
+	case routing.StorageJobInstalledDelete:
+		// No source (R46): whoever manages the target may cancel.
+		_, err = s.authorizeServer(ctx, principal, job.TargetServerID)
+	default:
 		_, err = s.authorizeStorageManage(ctx, principal, job.SourceServerID)
 	}
 	if err != nil {
@@ -396,9 +406,14 @@ func (s *Service) storageInstallCap(ctx context.Context, serverID string) (int, 
 }
 
 // jobServerIDs lists the distinct servers a job involves: its source and, for
-// a copy, its target.
+// a copy, its target. A delete_installed job has no source (R46), so only its
+// target is listed -- which also keeps the sweeper's job.server_deleted rule
+// from looking up an empty server id.
 func jobServerIDs(job routing.StorageJob) []string {
-	ids := []string{job.SourceServerID}
+	var ids []string
+	if job.SourceServerID != "" {
+		ids = append(ids, job.SourceServerID)
+	}
 	if job.TargetServerID != "" && job.TargetServerID != job.SourceServerID {
 		ids = append(ids, job.TargetServerID)
 	}

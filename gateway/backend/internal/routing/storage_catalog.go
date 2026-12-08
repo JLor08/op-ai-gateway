@@ -30,13 +30,13 @@ const (
 )
 
 // Job kinds and states of a persisted storage job. StorageJobCopy and
-// StorageJobInstalledDelete are used from the later copy/install phases.
+// StorageJobInstalledDelete (value "delete_installed") are used from the later copy/install phases.
 const (
 	StorageJobUpload          = "upload"
 	StorageJobHFImport        = "hf_import"
 	StorageJobStorageDelete   = "storage_delete"
 	StorageJobCopy            = "copy"
-	StorageJobInstalledDelete = "installed_delete"
+	StorageJobInstalledDelete = "delete_installed"
 
 	StorageJobQueued    = "queued"
 	StorageJobRunning   = "running"

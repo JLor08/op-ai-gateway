@@ -144,6 +144,11 @@ type agentTelemetryRequest struct {
 	// storage_target). Additive and optional; an absent block keeps the stored
 	// capabilities. See validInstallCaps.
 	Install *json.RawMessage `json:"install"`
+	// InstalledPackages is the agent's installed-package inventory (feature
+	// runtime_installed_binaries). Same three states as Binaries: absent
+	// leaves the stored inventory alone, an empty array records "none". See
+	// sanitizeInstalledPackages.
+	InstalledPackages *[]agentInstalledPackage `json:"installed_packages,omitempty"`
 }
 
 // agentDiskReport is the wire shape of one reported volume (mirrors the agent's
@@ -2574,6 +2579,9 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	s.writeBackBinaries(ctx, serverID, req.Binaries, now)
 	// Best-effort: the storage role's capabilities and on-disk inventory.
 	s.ingestStorageTelemetry(ctx, serverID, req)
+	// Best-effort replacement of the installed-package inventory; a no-op
+	// unless this sample carries the field.
+	s.writeBackInstalledPackages(ctx, serverID, req.InstalledPackages, now)
 	// Best-effort write of the agent-reported LAN interfaces; notifies the
 	// server's clusters only when its effective LAN address changed.
 	s.writeBackLANInterfaces(ctx, serverID, req.Interfaces)

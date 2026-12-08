@@ -413,3 +413,19 @@ func TestMigration128StorageCatalogTables(t *testing.T) {
 		}
 	}
 }
+
+// TestMigration129InstalledPackagesAndJobIndex proves migration 129 creates the
+// installed-package inventory and the storage_jobs(kind, finished_at) index.
+func TestMigration129InstalledPackagesAndJobIndex(t *testing.T) {
+	s := openMigratedTestSQLite(t)
+	defer s.Close()
+	if !sqliteTableExists(t, s.db, "server_installed_packages") {
+		t.Fatal("table server_installed_packages missing after migrate")
+	}
+	for _, idx := range []string{"idx_server_installed_packages_coords", "idx_storage_jobs_kind_finished"} {
+		var n int
+		if err := s.db.QueryRow(`select count(*) from sqlite_master where type = 'index' and name = ?`, idx).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("index %s missing (n=%d, err=%v)", idx, n, err)
+		}
+	}
+}

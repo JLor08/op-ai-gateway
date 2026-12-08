@@ -574,9 +574,9 @@ func TestCopyDTOJSONShape(t *testing.T) {
 	pkg := AgentPackageSpecDTO{ID: "p1", Kind: "binary", Name: "llama", Version: "1", ArchiveFormat: "tar.gz", Files: []AgentFileSpecDTO{{RelPath: "a.tgz", Size: 3, SHA256: "ab"}}}
 	doc := AgentTransferDocumentDTO{ETag: "e", Target: &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{{
 		JobID: "j1", Package: pkg, Source: AgentSourceEndpointDTO{Host: "10.0.0.2", Port: 8700, TLS: true, ServerName: "s.example"}, Secret: "x", ExpiresAt: exp,
-	}}}}
+	}}, Deletes: []AgentInstalledDeleteDTO{{JobID: "d1", InstallJobID: "j0"}}}}
 	raw, _ := json.Marshal(doc)
-	want := `{"etag":"e","target":{"copies":[{"job_id":"j1","package":{"id":"p1","kind":"binary","category":"","name":"llama","version":"1","archive_format":"tar.gz","files":[{"rel_path":"a.tgz","size":3,"sha256":"ab"}]},"source":{"host":"10.0.0.2","port":8700,"tls":true,"server_name":"s.example"},"secret":"x","expires_at":"2026-12-08T10:00:00Z"}]}}`
+	want := `{"etag":"e","target":{"copies":[{"job_id":"j1","package":{"id":"p1","kind":"binary","category":"","name":"llama","version":"1","archive_format":"tar.gz","files":[{"rel_path":"a.tgz","size":3,"sha256":"ab"}]},"source":{"host":"10.0.0.2","port":8700,"tls":true,"server_name":"s.example"},"secret":"x","expires_at":"2026-12-08T10:00:00Z"}],"deletes":[{"job_id":"d1","install_job_id":"j0"}]}}`
 	if string(raw) != want {
 		t.Errorf("copy shape:\n got %s\nwant %s", raw, want)
 	}

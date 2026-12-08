@@ -101,6 +101,9 @@ type MemoryStore struct {
 	storagePackages map[string]StoragePackage
 	storageJobs     map[string]StorageJob
 	transferCaps    map[string]TransferCapabilities
+	// installedPackages mirrors server_installed_packages (migration 129):
+	// serverID -> install job id -> row.
+	installedPackages map[string]map[string]InstalledPackage
 	// principalLimits mirrors principal_limits: principalType -> principalID ->
 	// LimitConfig (Phase 2 of the service-accounts work).
 	principalLimits map[string]map[string]LimitConfig
@@ -258,6 +261,7 @@ func NewMemoryStore() *MemoryStore {
 		storagePackages:                map[string]StoragePackage{},
 		storageJobs:                    map[string]StorageJob{},
 		transferCaps:                   map[string]TransferCapabilities{},
+		installedPackages:              map[string]map[string]InstalledPackage{},
 		principalLimits:                map[string]map[string]LimitConfig{},
 		certificates:                   map[string]Certificate{},
 		runtimeSpecs:                   map[string]RuntimeSpec{},
@@ -588,6 +592,7 @@ func (m *MemoryStore) DeleteAIServer(_ context.Context, id string) error {
 	delete(m.gpuBudgets, id)              // ai_server_gpu_budgets
 	delete(m.serverBinaries, id)          // server_binaries
 	m.deleteStorageForServerLocked(id)    // storage_packages, server_transfer_capabilities
+	delete(m.installedPackages, id)       // server_installed_packages
 	m.deleteRPCServerStateLocked(id)      // rpc_member_specs, rpc_cluster_members
 	delete(m.runtimeReports, id)          // server_runtime_reports
 	m.deleteAffinitiesForServerLocked(id) // route_affinity.server_id

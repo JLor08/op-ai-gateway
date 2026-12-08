@@ -161,6 +161,7 @@ var migrations = []migration{
 	{version: 126, name: "storage_servers_foundation", up: migration126Up},
 	{version: 127, name: "server_telemetry_samples_disks", up: migration127Up},
 	{version: 128, name: "storage_catalog", up: migration128Up},
+	{version: 129, name: "server_installed_packages", up: migration129Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5615,6 +5616,41 @@ func migration128Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			install_json text not null default '',
 			updated_at ` + ts + ` not null
 		)`,
+	} {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration129Up adds the installed-package inventory of AI servers and the
+// finished-copy index. server_installed_packages holds what each agent reports
+// from its install ledger (feature runtime_installed_binaries): keyed per
+// server by the copy job that installed the package, cascading with the
+// server, with the package digest the gateway compares on copy creation.
+// storage_jobs(kind, finished_at) serves StorageCopyJobsFinishedSince, which
+// filters by kind and a finish time (Phase 3 carry, R47).
+func migration129Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	for _, stmt := range []string{
+		`create table if not exists server_installed_packages (
+			server_id text not null references ai_servers(id) on delete cascade,
+			install_job_id text not null,
+			package_id text not null default '',
+			kind text not null,
+			category text not null default '',
+			name text not null,
+			version text not null default '',
+			digest text not null,
+			path text not null,
+			files integer not null,
+			bytes bigint not null,
+			installed_at ` + ts + ` not null,
+			primary key (server_id, install_job_id)
+		)`,
+		`create index if not exists idx_server_installed_packages_coords on server_installed_packages(server_id, kind, category, name, version)`,
+		`create index if not exists idx_storage_jobs_kind_finished on storage_jobs(kind, finished_at)`,
 	} {
 		if err := execTx(ctx, tx, dl, stmt); err != nil {
 			return err

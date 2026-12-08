@@ -28,6 +28,14 @@ const AgentFeatureStorageRole = "storage_role"
 // the transfer document push like AgentFeatureStorageRole does.
 const AgentFeatureStorageTarget = "storage_target"
 
+// AgentFeatureInstalledBinaries is the feature an agent declares when it
+// reports its installed packages (the sample's installed_packages) and deletes
+// one on request (the target section's deletes). The gateway shows the
+// inventory, answers copy.already_present / copy.collision and offers the
+// delete only for an agent that declares it; an agent whose declaration is not
+// known yet counts as not declaring it.
+const AgentFeatureInstalledBinaries = "runtime_installed_binaries"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent
@@ -121,7 +129,16 @@ type AgentCopyGrantDTO struct {
 
 // AgentTargetSectionDTO is what a copy target has to pull and install.
 type AgentTargetSectionDTO struct {
-	Copies []AgentCopyJobDTO `json:"copies"`
+	Copies  []AgentCopyJobDTO         `json:"copies"`
+	Deletes []AgentInstalledDeleteDTO `json:"deletes"`
+}
+
+// AgentInstalledDeleteDTO asks a target agent to remove one package it
+// installed: InstallJobID names the copy job that installed it (the ledger
+// key), JobID is the delete_installed job whose outcome the agent reports.
+type AgentInstalledDeleteDTO struct {
+	JobID        string `json:"job_id"`
+	InstallJobID string `json:"install_job_id"`
 }
 
 // AgentCopyJobDTO is one package copy a target agent performs. Package.Files
@@ -272,6 +289,10 @@ type StorageJobSnapshot struct {
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`
+	// InstallJobID is the copy job a delete_installed job removes the
+	// installed package of (the agent's ledger key). Additive; absent on every
+	// other job.
+	InstallJobID string `json:"install_job_id,omitempty"`
 }
 
 // StorageSnapshotFile is one file of a StorageJobSnapshot.
@@ -341,6 +362,10 @@ type InstallCaps struct {
 	BinariesDir            bool `json:"binaries_dir"`
 	ModelsDir              bool `json:"models_dir"`
 	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	// AllowInstalledBinaries mirrors the agent-local opt-in
+	// runtime_allow_installed_binaries (ADR-024): informational only, the
+	// gateway cannot change it.
+	AllowInstalledBinaries bool `json:"allow_installed_binaries,omitempty"`
 }
 
 // StorageTargetStatusDTO is the live state of a server's copy-target role.
@@ -599,7 +624,7 @@ func hfImportEntry(job routing.StorageJob, snap StorageJobSnapshot) AgentHFImpor
 // a copy.
 func StorageJobReportedBy(job routing.StorageJob, serverID string) bool {
 	switch job.Kind {
-	case routing.StorageJobCopy:
+	case routing.StorageJobCopy, routing.StorageJobInstalledDelete:
 		return job.TargetServerID == serverID
 	case routing.StorageJobUpload, routing.StorageJobHFImport, routing.StorageJobStorageDelete:
 		return job.SourceServerID == serverID
@@ -719,6 +744,8 @@ func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.Storag
 		err = s.recordStorageDeleteOutcome(ctx, job, out)
 	case routing.StorageJobCopy:
 		err = s.recordCopyOutcome(ctx, job, out)
+	case routing.StorageJobInstalledDelete:
+		err = s.recordInstalledDeleteOutcome(ctx, job, out)
 	default:
 		return nil
 	}
@@ -807,6 +834,9 @@ func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now 
 	}
 	if job.State != routing.StorageJobRunning {
 		return storageOutcome{}, false
+	}
+	if job.Kind == routing.StorageJobInstalledDelete && installedDeleteIDOf(job) == "" {
+		return fail(StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
 	}
 	if job.Kind == routing.StorageJobCopy {
 		if job.ExpiresAt == nil || !now.Before(*job.ExpiresAt) {

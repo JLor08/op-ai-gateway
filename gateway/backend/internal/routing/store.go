@@ -3921,6 +3921,7 @@ type Store interface {
 	LANInterfacesStore
 	ServerRolesStore
 	StorageCatalogStore
+	InstalledPackageStore
 	NetbirdStateStore
 	AgentTokenStore
 	TelemetryStore
