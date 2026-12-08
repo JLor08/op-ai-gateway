@@ -160,48 +160,17 @@ func normalizeStorageUpload(req CreateStorageUploadRequest) (CreateStorageUpload
 	if !routing.ValidStorageSegment(req.Name) {
 		return out, storageUploadInvalid("name must be a safe segment")
 	}
+	var err error
 	switch req.Kind {
 	case routing.StorageKindBinary:
-		if req.Category != "" {
-			return out, storageUploadInvalid("a binary has no category")
-		}
-		if !routing.ValidStorageSegment(req.Version) {
-			return out, storageUploadInvalid("a binary needs a version that is a safe segment")
-		}
-		ext := storageArchiveExt(req.ArchiveFormat)
-		if ext == "" {
-			return out, storageUploadInvalid("archive_format must be zip or tar.gz")
-		}
-		if len(req.Files) != 1 {
-			return out, storageUploadInvalid("a binary is exactly one archive file")
-		}
-		f := req.Files[0]
-		f.RelPath = req.Version + ext
-		if !routing.ValidStorageRelPath(f.RelPath) {
-			// A 128-byte version leaves no room for the suffix in one segment;
-			// the agent checks the archive file name as a rel path too.
-			return out, storageUploadInvalid("the version is too long for the archive file name")
-		}
-		out.Files = []UploadFileRequest{f}
+		err = normalizeBinaryUpload(req, &out)
 	case routing.StorageKindModel:
-		if !routing.ValidStorageCategory(req.Category) {
-			return out, storageUploadInvalid("category must be one of %s", strings.Join(routing.StorageModelCategories, ", "))
-		}
-		if req.Version != "" {
-			return out, ErrStorageVersionNotAllowed
-		}
-		if req.ArchiveFormat != "" {
-			return out, storageUploadInvalid("a model has no archive format")
-		}
-		if len(req.Files) == 0 || len(req.Files) > maxStorageUploadFiles {
-			return out, storageUploadInvalid("a model has 1 to %d files", maxStorageUploadFiles)
-		}
-		if msg := checkStorageRelPaths(req.Files); msg != "" {
-			return out, storageUploadInvalid("%s", msg)
-		}
-		out.Files = slices.Clone(req.Files)
+		err = normalizeModelUpload(req, &out)
 	default:
-		return out, storageUploadInvalid("kind must be binary or model")
+		err = storageUploadInvalid("kind must be binary or model")
+	}
+	if err != nil {
+		return out, err
 	}
 	for _, f := range out.Files {
 		if f.Size <= 0 || f.Size > maxStorageUploadFileSize {
@@ -212,6 +181,54 @@ func normalizeStorageUpload(req CreateStorageUploadRequest) (CreateStorageUpload
 		}
 	}
 	return out, nil
+}
+
+// normalizeBinaryUpload validates a binary upload and sets out's single
+// archive file, named <version><ext> by the server.
+func normalizeBinaryUpload(req CreateStorageUploadRequest, out *CreateStorageUploadRequest) error {
+	if req.Category != "" {
+		return storageUploadInvalid("a binary has no category")
+	}
+	if !routing.ValidStorageSegment(req.Version) {
+		return storageUploadInvalid("a binary needs a version that is a safe segment")
+	}
+	ext := storageArchiveExt(req.ArchiveFormat)
+	if ext == "" {
+		return storageUploadInvalid("archive_format must be zip or tar.gz")
+	}
+	if len(req.Files) != 1 {
+		return storageUploadInvalid("a binary is exactly one archive file")
+	}
+	f := req.Files[0]
+	f.RelPath = req.Version + ext
+	if !routing.ValidStorageRelPath(f.RelPath) {
+		// A 128-byte version leaves no room for the suffix in one segment;
+		// the agent checks the archive file name as a rel path too.
+		return storageUploadInvalid("the version is too long for the archive file name")
+	}
+	out.Files = []UploadFileRequest{f}
+	return nil
+}
+
+// normalizeModelUpload validates a model upload and sets out's files.
+func normalizeModelUpload(req CreateStorageUploadRequest, out *CreateStorageUploadRequest) error {
+	if !routing.ValidStorageCategory(req.Category) {
+		return storageUploadInvalid("category must be one of %s", strings.Join(routing.StorageModelCategories, ", "))
+	}
+	if req.Version != "" {
+		return ErrStorageVersionNotAllowed
+	}
+	if req.ArchiveFormat != "" {
+		return storageUploadInvalid("a model has no archive format")
+	}
+	if len(req.Files) == 0 || len(req.Files) > maxStorageUploadFiles {
+		return storageUploadInvalid("a model has 1 to %d files", maxStorageUploadFiles)
+	}
+	if msg := checkStorageRelPaths(req.Files); msg != "" {
+		return storageUploadInvalid("%s", msg)
+	}
+	out.Files = slices.Clone(req.Files)
+	return nil
 }
 
 // checkStorageRelPaths validates a model's file paths like the agent's
@@ -334,32 +351,9 @@ func (s *Service) insertStorageIngest(ctx context.Context, pkg routing.StoragePa
 	if err != nil {
 		return err
 	}
-	var replaced string
-	for _, p := range pkgs {
-		if p.Kind != pkg.Kind || p.Category != pkg.Category || p.Name != pkg.Name || p.Version != pkg.Version {
-			continue
-		}
-		switch {
-		case p.State == routing.StoragePackageDeleting:
-			// Being removed (the delete of a rejected upload, or a user's
-			// delete): the name is free once the delete is done.
-			return ErrStoragePackageBusy
-		case p.State != routing.StoragePackageFailed:
-			return routing.ErrStoragePackageExists
-		case storageErrFilesOnDisk(p.Error):
-			// A rejected or late-installed ingest whose removal failed: its
-			// files may still be on disk, so only a delete (through the
-			// agent) frees the name.
-			return routing.ErrStoragePackageExists
-		}
-		busy, err := s.packageHasActiveJob(ctx, p.ID)
-		if err != nil {
-			return err
-		}
-		if busy {
-			return ErrStoragePackageBusy
-		}
-		replaced = p.ID
+	replaced, err := s.replaceableFailedPackage(ctx, pkgs, pkg)
+	if err != nil {
+		return err
 	}
 	if err := s.routes.CreateStorageJob(ctx, job); err != nil {
 		return err
@@ -383,6 +377,40 @@ func (s *Service) insertStorageIngest(ctx context.Context, pkg routing.StoragePa
 		return fail(err, "the package could not be created")
 	}
 	return nil
+}
+
+// replaceableFailedPackage checks pkgs for a package of pkg's key: none gives
+// "", a failed one whose files are not on disk and that has no active job gives
+// its id (it is replaced), anything else refuses the new one.
+func (s *Service) replaceableFailedPackage(ctx context.Context, pkgs []routing.StoragePackage, pkg routing.StoragePackage) (string, error) {
+	var replaced string
+	for _, p := range pkgs {
+		if p.Kind != pkg.Kind || p.Category != pkg.Category || p.Name != pkg.Name || p.Version != pkg.Version {
+			continue
+		}
+		switch {
+		case p.State == routing.StoragePackageDeleting:
+			// Being removed (the delete of a rejected upload, or a user's
+			// delete): the name is free once the delete is done.
+			return "", ErrStoragePackageBusy
+		case p.State != routing.StoragePackageFailed:
+			return "", routing.ErrStoragePackageExists
+		case storageErrFilesOnDisk(p.Error):
+			// A rejected or late-installed ingest whose removal failed: its
+			// files may still be on disk, so only a delete (through the
+			// agent) frees the name.
+			return "", routing.ErrStoragePackageExists
+		}
+		busy, err := s.packageHasActiveJob(ctx, p.ID)
+		if err != nil {
+			return "", err
+		}
+		if busy {
+			return "", ErrStoragePackageBusy
+		}
+		replaced = p.ID
+	}
+	return replaced, nil
 }
 
 // checkStorageSpace checks the newest telemetry sample of the last
@@ -757,8 +785,14 @@ func ingestResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) s
 	for _, f := range snap.Files {
 		want[f.RelPath] = f
 	}
-	seen := make(map[string]struct{}, len(res.Files))
-	for _, f := range res.Files {
+	return ingestFilesMismatch(res.Files, want)
+}
+
+// ingestFilesMismatch compares the reported files with the wanted ones and
+// returns the first mismatch ("" when they agree).
+func ingestFilesMismatch(files []AgentFileSpecDTO, want map[string]StorageSnapshotFile) string {
+	seen := make(map[string]struct{}, len(files))
+	for _, f := range files {
 		w, ok := want[f.RelPath]
 		if !ok {
 			return "the agent reported a file the job does not have"
@@ -767,15 +801,24 @@ func ingestResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) s
 			return "the agent reported a file twice"
 		}
 		seen[f.RelPath] = struct{}{}
-		if f.Size != w.Size {
-			return "the agent reported a different file size"
+		if msg := ingestFileMismatch(f, w); msg != "" {
+			return msg
 		}
-		if !validStorageSHA256(f.SHA256) {
-			return "the agent reported an invalid SHA-256"
-		}
-		if w.SHA256 != "" && f.SHA256 != w.SHA256 {
-			return "the agent reported a SHA-256 other than the expected one"
-		}
+	}
+	return ""
+}
+
+// ingestFileMismatch compares one reported file's size and SHA-256 with the
+// snapshot's ("" when they agree).
+func ingestFileMismatch(f AgentFileSpecDTO, w StorageSnapshotFile) string {
+	if f.Size != w.Size {
+		return "the agent reported a different file size"
+	}
+	if !validStorageSHA256(f.SHA256) {
+		return "the agent reported an invalid SHA-256"
+	}
+	if w.SHA256 != "" && f.SHA256 != w.SHA256 {
+		return "the agent reported a SHA-256 other than the expected one"
 	}
 	return ""
 }

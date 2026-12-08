@@ -28,35 +28,11 @@ func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id s
 	if err != nil {
 		return ServerDTO{}, err
 	}
-	for _, role := range desired {
-		if server.HasRole(role) {
-			continue
-		}
-		ok, err := s.holdsRoleRight(ctx, principal, id, role)
-		if err != nil {
-			return ServerDTO{}, err
-		}
-		if !ok {
-			return ServerDTO{}, ErrServerRoleRightMissing
-		}
+	if err := s.checkAddedRoleRights(ctx, principal, server, desired); err != nil {
+		return ServerDTO{}, err
 	}
-	if server.HasRole(routing.ServerRoleAI) && !slices.Contains(desired, routing.ServerRoleAI) {
-		apps, err := s.routes.ApplicationsByServer(ctx, id)
-		if err != nil {
-			return ServerDTO{}, err
-		}
-		if len(apps) > 0 {
-			return ServerDTO{}, ErrServerRoleInUse
-		}
-	}
-	if server.HasRole(routing.ServerRoleStorage) && !slices.Contains(desired, routing.ServerRoleStorage) {
-		active, err := s.routes.StorageJobsBySource(ctx, id, true, 1)
-		if err != nil {
-			return ServerDTO{}, err
-		}
-		if len(active) > 0 {
-			return ServerDTO{}, ErrServerRoleInUse
-		}
+	if err := s.checkRemovedRolesUnused(ctx, server, desired); err != nil {
+		return ServerDTO{}, err
 	}
 	if err := s.routes.UpdateServerRoles(ctx, id, desired); err != nil {
 		return ServerDTO{}, err
@@ -67,6 +43,49 @@ func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id s
 	}
 	server.Roles = desired
 	return s.serverDTO(ctx, principal, server)
+}
+
+// checkAddedRoleRights requires the caller's right for every role the change
+// adds, else ErrServerRoleRightMissing.
+func (s *Service) checkAddedRoleRights(ctx context.Context, principal auth.Token, server routing.AIServer, desired []string) error {
+	for _, role := range desired {
+		if server.HasRole(role) {
+			continue
+		}
+		ok, err := s.holdsRoleRight(ctx, principal, server.ID, role)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrServerRoleRightMissing
+		}
+	}
+	return nil
+}
+
+// checkRemovedRolesUnused refuses to drop ai while the server has
+// applications, or storage while it is the source of a queued or running
+// storage job (ErrServerRoleInUse).
+func (s *Service) checkRemovedRolesUnused(ctx context.Context, server routing.AIServer, desired []string) error {
+	if server.HasRole(routing.ServerRoleAI) && !slices.Contains(desired, routing.ServerRoleAI) {
+		apps, err := s.routes.ApplicationsByServer(ctx, server.ID)
+		if err != nil {
+			return err
+		}
+		if len(apps) > 0 {
+			return ErrServerRoleInUse
+		}
+	}
+	if server.HasRole(routing.ServerRoleStorage) && !slices.Contains(desired, routing.ServerRoleStorage) {
+		active, err := s.routes.StorageJobsBySource(ctx, server.ID, true, 1)
+		if err != nil {
+			return err
+		}
+		if len(active) > 0 {
+			return ErrServerRoleInUse
+		}
+	}
+	return nil
 }
 
 // holdsRoleRight reports whether principal holds the manage right of role on

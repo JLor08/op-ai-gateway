@@ -56,6 +56,21 @@ func (s *Service) manageGroupsForRoles(ctx context.Context, principal auth.Token
 // right. A side is only meaningful when the server carries that role.
 type serverAccess struct{ AI, Storage bool }
 
+// linkedGroupManaged resolves the caller's manage set with load and reports
+// whether one of the server's linked admin groups is in it.
+func linkedGroupManaged(groupIDs []string, load func() (map[string]bool, error)) (bool, error) {
+	manageGroups, err := load()
+	if err != nil {
+		return false, err
+	}
+	for _, gid := range groupIDs {
+		if manageGroups[gid] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // loadServerAccess loads the server and resolves the caller's access. An
 // unknown id is ErrServerNotFound. System scope and owners hold both sides;
 // everyone else holds a side when one of the server's linked admin groups is in
@@ -87,28 +102,22 @@ func (s *Service) loadServerAccess(ctx context.Context, principal auth.Token, id
 		return server, access, nil
 	}
 	if server.HasRole(routing.ServerRoleAI) {
-		manageGroups, err := s.serverManageGroupIDs(ctx, principal)
+		held, err := linkedGroupManaged(groupIDs, func() (map[string]bool, error) {
+			return s.serverManageGroupIDs(ctx, principal)
+		})
 		if err != nil {
 			return routing.AIServer{}, serverAccess{}, err
 		}
-		for _, gid := range groupIDs {
-			if manageGroups[gid] {
-				access.AI = true
-				break
-			}
-		}
+		access.AI = held
 	}
 	if server.HasRole(routing.ServerRoleStorage) {
-		manageGroups, err := s.storageManageGroupIDs(ctx, principal)
+		held, err := linkedGroupManaged(groupIDs, func() (map[string]bool, error) {
+			return s.storageManageGroupIDs(ctx, principal)
+		})
 		if err != nil {
 			return routing.AIServer{}, serverAccess{}, err
 		}
-		for _, gid := range groupIDs {
-			if manageGroups[gid] {
-				access.Storage = true
-				break
-			}
-		}
+		access.Storage = held
 	}
 	return server, access, nil
 }

@@ -310,31 +310,31 @@ func sanitizeStorageInventory(in []agentStoragePackageInventory) ([]portal.Stora
 	return out, true
 }
 
+// capabilityDoc returns the canonical JSON of one telemetry capability block
+// (nil when the block is absent, null or invalid; an invalid one is logged at
+// debug). kind is "storage" or "install" and only labels the log line.
+func capabilityDoc[T any](serverID, kind string, raw *json.RawMessage, valid func(json.RawMessage) (T, bool)) *string {
+	if raw == nil || len(*raw) == 0 || string(*raw) == "null" {
+		return nil
+	}
+	caps, ok := valid(*raw)
+	if !ok {
+		slog.Debug("agent telemetry: invalid "+kind+" block ignored", "server_id", serverID)
+		return nil
+	}
+	canonical, _ := json.Marshal(caps)
+	doc := string(canonical)
+	return &doc
+}
+
 // ingestStorageTelemetry hands the telemetry's validated storage block and
 // inventory to the portal, best-effort: a failure here never rejects the sample.
 func (s *Server) ingestStorageTelemetry(ctx context.Context, serverID string, req agentTelemetryRequest) {
 	if s.Portal == nil {
 		return
 	}
-	var storageDoc, installDoc *string
-	if req.Storage != nil && len(*req.Storage) > 0 && string(*req.Storage) != "null" {
-		if caps, ok := validStorageCaps(*req.Storage); ok {
-			canonical, _ := json.Marshal(caps)
-			doc := string(canonical)
-			storageDoc = &doc
-		} else {
-			slog.Debug("agent telemetry: invalid storage block ignored", "server_id", serverID)
-		}
-	}
-	if req.Install != nil && len(*req.Install) > 0 && string(*req.Install) != "null" {
-		if caps, ok := validInstallCaps(*req.Install); ok {
-			canonical, _ := json.Marshal(caps)
-			doc := string(canonical)
-			installDoc = &doc
-		} else {
-			slog.Debug("agent telemetry: invalid install block ignored", "server_id", serverID)
-		}
-	}
+	storageDoc := capabilityDoc(serverID, "storage", req.Storage, validStorageCaps)
+	installDoc := capabilityDoc(serverID, "install", req.Install, validInstallCaps)
 	if storageDoc != nil || installDoc != nil {
 		if err := s.Portal.RecordTransferCapabilities(ctx, serverID, storageDoc, installDoc); err != nil {
 			slog.Warn("agent telemetry: capabilities write failed", "server_id", serverID, "err", err)

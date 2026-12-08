@@ -98,6 +98,53 @@ func baseStorageTransport() *http.Transport {
 	}
 }
 
+// internalCABundle reads the gateway CA bundle ("" when there is no internal
+// CA, so the listener's leaf must chain to a system root).
+func (c *storageListenerClient) internalCABundle(ctx context.Context) (string, error) {
+	if c.caBundle == nil {
+		return "", nil
+	}
+	b, err := c.caBundle(ctx)
+	switch {
+	case err == nil:
+		return b, nil
+	case errors.Is(err, portal.ErrCertificateNotFound):
+		// No internal CA: the listener's leaf must chain to a system root.
+		return "", nil
+	default:
+		return "", fmt.Errorf("read the gateway CA bundle: %w", err)
+	}
+}
+
+// newStorageTLSTransport builds a transport that verifies the listener's leaf
+// for serverName against the system roots plus the internal CA bundle.
+func newStorageTLSTransport(serverName, bundle string) *http.Transport {
+	roots, err := x509.SystemCertPool()
+	if err != nil || roots == nil {
+		roots = x509.NewCertPool()
+	}
+	if bundle != "" {
+		roots.AppendCertsFromPEM([]byte(bundle))
+	}
+	tr := baseStorageTransport()
+	tr.TLSClientConfig = &tls.Config{ServerName: serverName, RootCAs: roots, MinVersion: tls.VersionTLS12}
+	return tr
+}
+
+// evictOldestTransportLocked drops the least recently used transport once the
+// cache is full. The caller holds c.mu.
+func (c *storageListenerClient) evictOldestTransportLocked() {
+	if len(c.order) < storageListenerMaxTransports {
+		return
+	}
+	oldest := c.order[0]
+	c.order = c.order[1:]
+	if old, ok := c.transports[oldest]; ok {
+		old.CloseIdleConnections()
+		delete(c.transports, oldest)
+	}
+}
+
 // transport returns the transport for t.
 func (c *storageListenerClient) transport(ctx context.Context, t portal.StorageListenerTarget) (*http.Transport, error) {
 	if !t.TLS {
@@ -111,17 +158,9 @@ func (c *storageListenerClient) transport(ctx context.Context, t portal.StorageL
 	if t.ServerName == "" {
 		return nil, errStorageAgentUnreachable
 	}
-	bundle := ""
-	if c.caBundle != nil {
-		b, err := c.caBundle(ctx)
-		switch {
-		case err == nil:
-			bundle = b
-		case errors.Is(err, portal.ErrCertificateNotFound):
-			// No internal CA: the listener's leaf must chain to a system root.
-		default:
-			return nil, fmt.Errorf("read the gateway CA bundle: %w", err)
-		}
+	bundle, err := c.internalCABundle(ctx)
+	if err != nil {
+		return nil, err
 	}
 	key := storageTransportKey{serverName: t.ServerName, bundle: sha256.Sum256([]byte(bundle))}
 	c.mu.Lock()
@@ -133,23 +172,8 @@ func (c *storageListenerClient) transport(ctx context.Context, t portal.StorageL
 		}
 		return tr, nil
 	}
-	roots, err := x509.SystemCertPool()
-	if err != nil || roots == nil {
-		roots = x509.NewCertPool()
-	}
-	if bundle != "" {
-		roots.AppendCertsFromPEM([]byte(bundle))
-	}
-	tr := baseStorageTransport()
-	tr.TLSClientConfig = &tls.Config{ServerName: t.ServerName, RootCAs: roots, MinVersion: tls.VersionTLS12}
-	if len(c.order) >= storageListenerMaxTransports {
-		oldest := c.order[0]
-		c.order = c.order[1:]
-		if old, ok := c.transports[oldest]; ok {
-			old.CloseIdleConnections()
-			delete(c.transports, oldest)
-		}
-	}
+	tr := newStorageTLSTransport(t.ServerName, bundle)
+	c.evictOldestTransportLocked()
 	c.transports[key] = tr
 	c.order = append(c.order, key)
 	return tr, nil

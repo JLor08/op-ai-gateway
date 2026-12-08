@@ -309,6 +309,19 @@ func (s *Service) removeLateIngest(ctx context.Context, job routing.StorageJob) 
 	return err
 }
 
+// lateIngestDeleteSnapshot is the snapshot and byte total of the delete job
+// that removes a late ingest: from the package row when it exists, else from
+// the ingest job's own snapshot, else an empty one.
+func lateIngestDeleteSnapshot(job routing.StorageJob, pkg routing.StoragePackage, found bool) (StorageJobSnapshot, int64) {
+	if found {
+		return storageDeleteSnapshot(pkg), pkg.SizeBytes
+	}
+	if parsed, ok := parseStorageSnapshot(job); ok {
+		return parsed, job.BytesTotal
+	}
+	return StorageJobSnapshot{ID: job.PackageID, Files: []StorageSnapshotFile{}}, job.BytesTotal
+}
+
 func (s *Service) removeLateIngestLocked(ctx context.Context, job routing.StorageJob) (bool, error) {
 	delID := lateIngestDeleteJobID(job.ID)
 	if del, err := s.routes.StorageJob(ctx, delID); err == nil {
@@ -323,15 +336,7 @@ func (s *Service) removeLateIngestLocked(ctx context.Context, job routing.Storag
 	if err != nil && !errors.Is(err, routing.ErrStoragePackageNotFound) {
 		return false, err
 	}
-	var snap StorageJobSnapshot
-	bytesTotal := job.BytesTotal
-	if found {
-		snap, bytesTotal = storageDeleteSnapshot(pkg), pkg.SizeBytes
-	} else if parsed, ok := parseStorageSnapshot(job); ok {
-		snap = parsed
-	} else {
-		snap = StorageJobSnapshot{ID: job.PackageID, Files: []StorageSnapshotFile{}}
-	}
+	snap, bytesTotal := lateIngestDeleteSnapshot(job, pkg, found)
 	snap.PreviousState = routing.StoragePackageFailed
 	raw, err := json.Marshal(snap)
 	if err != nil {
@@ -459,70 +464,17 @@ func (s *Service) startQueuedStorageJobsLocked(ctx context.Context, serverID str
 	if err != nil {
 		return nil, err
 	}
-	srcRunning := map[string]int{} // running imports + copies by source
-	tgtRunning := map[string]int{} // running copies by target
+	st := &storageStartState{srcCaps: map[string]int{}, tgtCaps: map[string]int{}}
 	var queued []routing.StorageJob
-	for _, j := range jobs {
-		switch {
-		case j.Kind == routing.StorageJobHFImport:
-			if j.State == routing.StorageJobRunning {
-				srcRunning[j.SourceServerID]++
-			} else if j.State == routing.StorageJobQueued && j.SourceServerID == serverID {
-				queued = append(queued, j)
-			}
-		case j.Kind == routing.StorageJobCopy:
-			if j.State == routing.StorageJobRunning {
-				srcRunning[j.SourceServerID]++
-				tgtRunning[j.TargetServerID]++
-			} else if j.State == routing.StorageJobQueued && (j.SourceServerID == serverID || j.TargetServerID == serverID) {
-				queued = append(queued, j)
-			}
-		}
-	}
-	srcCaps, tgtCaps := map[string]int{}, map[string]int{}
-	capOf := func(cache map[string]int, id string, read func(context.Context, string) (int, error)) (int, error) {
-		if v, ok := cache[id]; ok {
-			return v, nil
-		}
-		v, err := read(ctx, id)
-		if err != nil {
-			return 0, err
-		}
-		cache[id] = v
-		return v, nil
-	}
+	st.srcRunning, st.tgtRunning, queued = tallyActiveStorageJobs(jobs, serverID)
 	var touched []string
 	for _, j := range queued { // ActiveStorageJobs is oldest first
-		srcLimit, err := capOf(srcCaps, j.SourceServerID, s.storageImportCap)
+		started, err := s.startQueuedStorageJob(ctx, j, st)
 		if err != nil {
 			return touched, err
 		}
-		if srcRunning[j.SourceServerID] >= srcLimit {
+		if !started {
 			continue
-		}
-		var expiresAt *time.Time
-		now := s.clock().UTC()
-		if j.Kind == routing.StorageJobCopy {
-			tgtLimit, err := capOf(tgtCaps, j.TargetServerID, s.storageInstallCap)
-			if err != nil {
-				return touched, err
-			}
-			if tgtRunning[j.TargetServerID] >= tgtLimit {
-				continue
-			}
-			exp := now.Add(CopyGrantTTL)
-			expiresAt = &exp
-		}
-		err = s.routes.StartStorageJob(ctx, j.ID, now, expiresAt)
-		if errors.Is(err, routing.ErrStorageJobNotQueued) || errors.Is(err, routing.ErrStorageJobNotFound) {
-			continue // cancelled or started meanwhile
-		}
-		if err != nil {
-			return touched, err
-		}
-		srcRunning[j.SourceServerID]++
-		if j.Kind == routing.StorageJobCopy {
-			tgtRunning[j.TargetServerID]++
 		}
 		for _, id := range jobServerIDs(j) {
 			if !slices.Contains(touched, id) {
@@ -531,6 +483,96 @@ func (s *Service) startQueuedStorageJobsLocked(ctx context.Context, serverID str
 		}
 	}
 	return touched, nil
+}
+
+// storageStartState is the running tally and the cached caps one release pass
+// starts jobs against.
+type storageStartState struct {
+	srcRunning map[string]int // running imports + copies by source
+	tgtRunning map[string]int // running copies by target
+	srcCaps    map[string]int
+	tgtCaps    map[string]int
+}
+
+// tallyActiveStorageJobs counts the running imports and copies by source and
+// the running copies by target, and lists the queued imports and copies that
+// involve serverID (as its source, or for a copy its target).
+func tallyActiveStorageJobs(jobs []routing.StorageJob, serverID string) (srcRunning, tgtRunning map[string]int, queued []routing.StorageJob) {
+	srcRunning, tgtRunning = map[string]int{}, map[string]int{}
+	for _, j := range jobs {
+		if j.Kind != routing.StorageJobHFImport && j.Kind != routing.StorageJobCopy {
+			continue
+		}
+		switch j.State {
+		case routing.StorageJobRunning:
+			srcRunning[j.SourceServerID]++
+			if j.Kind == routing.StorageJobCopy {
+				tgtRunning[j.TargetServerID]++
+			}
+		case routing.StorageJobQueued:
+			if queuedJobInvolves(j, serverID) {
+				queued = append(queued, j)
+			}
+		}
+	}
+	return srcRunning, tgtRunning, queued
+}
+
+// queuedJobInvolves reports whether serverID is the job's source or, for a
+// copy, its target.
+func queuedJobInvolves(j routing.StorageJob, serverID string) bool {
+	return j.SourceServerID == serverID || (j.Kind == routing.StorageJobCopy && j.TargetServerID == serverID)
+}
+
+// cachedStorageCap reads a server's cap once per pass.
+func cachedStorageCap(ctx context.Context, cache map[string]int, id string, read func(context.Context, string) (int, error)) (int, error) {
+	if v, ok := cache[id]; ok {
+		return v, nil
+	}
+	v, err := read(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	cache[id] = v
+	return v, nil
+}
+
+// startQueuedStorageJob starts one queued job when its source (and, for a
+// copy, its target) is below its cap, and counts it as running. A job
+// cancelled or started meanwhile is skipped (not started, no error).
+func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJob, st *storageStartState) (bool, error) {
+	srcLimit, err := cachedStorageCap(ctx, st.srcCaps, j.SourceServerID, s.storageImportCap)
+	if err != nil {
+		return false, err
+	}
+	if st.srcRunning[j.SourceServerID] >= srcLimit {
+		return false, nil
+	}
+	var expiresAt *time.Time
+	now := s.clock().UTC()
+	if j.Kind == routing.StorageJobCopy {
+		tgtLimit, err := cachedStorageCap(ctx, st.tgtCaps, j.TargetServerID, s.storageInstallCap)
+		if err != nil {
+			return false, err
+		}
+		if st.tgtRunning[j.TargetServerID] >= tgtLimit {
+			return false, nil
+		}
+		exp := now.Add(CopyGrantTTL)
+		expiresAt = &exp
+	}
+	err = s.routes.StartStorageJob(ctx, j.ID, now, expiresAt)
+	if errors.Is(err, routing.ErrStorageJobNotQueued) || errors.Is(err, routing.ErrStorageJobNotFound) {
+		return false, nil // cancelled or started meanwhile
+	}
+	if err != nil {
+		return false, err
+	}
+	st.srcRunning[j.SourceServerID]++
+	if j.Kind == routing.StorageJobCopy {
+		st.tgtRunning[j.TargetServerID]++
+	}
+	return true, nil
 }
 
 // releaseAllQueuedStorageJobs runs releaseQueuedStorageJobs for every server

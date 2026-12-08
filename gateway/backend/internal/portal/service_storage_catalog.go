@@ -194,27 +194,8 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 	if pkg.ServerID != srv.ID {
 		return StorageJobDTO{}, touched, routing.ErrStoragePackageNotFound
 	}
-	prev := pkg.State
-	switch pkg.State {
-	case routing.StoragePackageReady, routing.StoragePackageMissing, routing.StoragePackageFailed:
-	case routing.StoragePackageDeleting, routing.StoragePackageIngesting:
-		// With no queued or running job behind it the package is an orphan (a
-		// crash, or a cancel whose second write failed): nothing else can move
-		// it, so it may be deleted like a missing one. The agent's delete is
-		// idempotent, so an id it never had still ends as done.
-		//
-		// This rule needs package creation (Tasks 11 and 12) to be job-first,
-		// or to insert package and job together under catalogMu: a package
-		// row with no job yet would otherwise look like an orphan.
-		//
-		// An orphan whose files were never catalogued (storageErrFilesOnDisk)
-		// returns to failed with its error when the delete fails, like the
-		// delete that orphaned it would have restored it.
-		prev = routing.StoragePackageMissing
-		if storageErrFilesOnDisk(pkg.Error) {
-			prev = routing.StoragePackageFailed
-		}
-	default:
+	prev, ok := storageDeletePreviousState(pkg)
+	if !ok {
 		return StorageJobDTO{}, touched, ErrStoragePackageBusy
 	}
 	// Any other active job on the package (another delete, an upload) makes
@@ -244,16 +225,8 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 		PackageSnapshot: string(raw), BytesTotal: pkg.SizeBytes, CreatedAt: now, StartedAt: &now,
 	}
 	if pkg.State == routing.StoragePackageFailed && !storageErrFilesOnDisk(pkg.Error) {
-		// Nothing on disk: keep a finished job as the audit trail first, then
-		// remove the row (a failure in between leaves a failed row to delete again).
-		job.State, job.FinishedAt = routing.StorageJobDone, &now
-		if err := s.routes.CreateStorageJob(ctx, job); err != nil {
-			return StorageJobDTO{}, touched, err
-		}
-		if err := s.routes.DeleteStoragePackage(ctx, pkg.ID); err != nil {
-			return StorageJobDTO{}, touched, err
-		}
-		return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], touched, nil
+		dto, err := s.deleteFilelessPackage(ctx, job, pkg, now)
+		return dto, touched, err
 	}
 	// The job comes first: a crash after it leaves a running delete whose
 	// outcome removes the row, a crash after the state change alone would leave
@@ -261,14 +234,7 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 	if err := s.routes.CreateStorageJob(ctx, job); err != nil {
 		return StorageJobDTO{}, touched, err
 	}
-	keepErr := "" // a failed package keeps its error for the restore
-	if prev == routing.StoragePackageFailed {
-		keepErr = pkg.Error
-	}
-	if err := s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, keepErr); err != nil {
-		if ferr := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobFailed, now, storageErrJobFailed, "the package could not be marked deleting", ""); ferr != nil {
-			slog.Error("storage delete: finishing the job of an unmarked package failed", "job_id", job.ID, "err", ferr)
-		}
+	if err := s.markPackageDeleting(ctx, job, pkg, prev, now); err != nil {
 		return StorageJobDTO{}, touched, err
 	}
 	// The source's document changed too: the caller pushes it after unlock.
@@ -276,6 +242,68 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 		touched = append(touched, srv.ID)
 	}
 	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], touched, nil
+}
+
+// deleteFilelessPackage removes a failed package with nothing on disk: a
+// finished job is kept as the audit trail first, then the row is removed (a
+// failure in between leaves a failed row to delete again).
+func (s *Service) deleteFilelessPackage(ctx context.Context, job routing.StorageJob, pkg routing.StoragePackage, now time.Time) (StorageJobDTO, error) {
+	job.State, job.FinishedAt = routing.StorageJobDone, &now
+	if err := s.routes.CreateStorageJob(ctx, job); err != nil {
+		return StorageJobDTO{}, err
+	}
+	if err := s.routes.DeleteStoragePackage(ctx, pkg.ID); err != nil {
+		return StorageJobDTO{}, err
+	}
+	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], nil
+}
+
+// storageDeletePreviousState is the state a package returns to when its delete
+// fails, and whether the package can be deleted at all (false: busy). A ready,
+// missing or failed package keeps its state; a deleting or ingesting one is
+// deletable only as an orphan.
+func storageDeletePreviousState(pkg routing.StoragePackage) (string, bool) {
+	switch pkg.State {
+	case routing.StoragePackageReady, routing.StoragePackageMissing, routing.StoragePackageFailed:
+		return pkg.State, true
+	case routing.StoragePackageDeleting, routing.StoragePackageIngesting:
+		// With no queued or running job behind it the package is an orphan (a
+		// crash, or a cancel whose second write failed): nothing else can move
+		// it, so it may be deleted like a missing one. The agent's delete is
+		// idempotent, so an id it never had still ends as done.
+		//
+		// This rule needs package creation (Tasks 11 and 12) to be job-first,
+		// or to insert package and job together under catalogMu: a package
+		// row with no job yet would otherwise look like an orphan.
+		//
+		// An orphan whose files were never catalogued (storageErrFilesOnDisk)
+		// returns to failed with its error when the delete fails, like the
+		// delete that orphaned it would have restored it.
+		if storageErrFilesOnDisk(pkg.Error) {
+			return routing.StoragePackageFailed, true
+		}
+		return routing.StoragePackageMissing, true
+	default:
+		return "", false
+	}
+}
+
+// markPackageDeleting moves the package to deleting after its delete job was
+// created; when that write fails the job is finished failed (best effort) and
+// the write's error is returned.
+func (s *Service) markPackageDeleting(ctx context.Context, job routing.StorageJob, pkg routing.StoragePackage, prev string, now time.Time) error {
+	keepErr := "" // a failed package keeps its error for the restore
+	if prev == routing.StoragePackageFailed {
+		keepErr = pkg.Error
+	}
+	err := s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, keepErr)
+	if err == nil {
+		return nil
+	}
+	if ferr := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobFailed, now, storageErrJobFailed, "the package could not be marked deleting", ""); ferr != nil {
+		slog.Error("storage delete: finishing the job of an unmarked package failed", "job_id", job.ID, "err", ferr)
+	}
+	return err
 }
 
 // packageHasActiveJob reports whether a queued or running job references the

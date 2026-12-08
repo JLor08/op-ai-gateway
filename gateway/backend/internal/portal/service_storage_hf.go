@@ -304,48 +304,57 @@ func hfListingBytes(files []AgentHFFileSpecDTO) int {
 // answered listings of any server leave). keep itself is never evicted.
 // Call with storageRuntime.mu held.
 func (s *Service) trimHFListingsLocked(serverID, keep string) {
-	oldestAnswered := func(match func(*hfListing) bool) *hfListing {
-		var oldest *hfListing
-		for _, e := range s.storage.hfListings {
-			if e.state == HFListingPending || e.requestID == keep || !match(e) {
-				continue
-			}
-			if oldest == nil || e.createdAt.Before(oldest.createdAt) {
-				oldest = e
-			}
-		}
-		return oldest
-	}
-	for {
-		answered := 0
-		for _, e := range s.storage.hfListings {
-			if e.serverID == serverID && e.state != HFListingPending {
-				answered++
-			}
-		}
-		if answered <= hfMaxAnsweredListingsPerServer {
-			break
-		}
-		victim := oldestAnswered(func(e *hfListing) bool { return e.serverID == serverID })
+	for s.answeredListingsOfLocked(serverID) > hfMaxAnsweredListingsPerServer {
+		victim := s.oldestAnsweredListingLocked(keep, func(e *hfListing) bool { return e.serverID == serverID })
 		if victim == nil {
 			break
 		}
 		delete(s.storage.hfListings, victim.requestID)
 	}
-	for {
-		total := 0
-		for _, e := range s.storage.hfListings {
-			total += e.bytes
-		}
-		if total <= hfMaxCachedListingBytes {
-			return
-		}
-		victim := oldestAnswered(func(*hfListing) bool { return true })
+	for s.cachedListingBytesLocked() > hfMaxCachedListingBytes {
+		victim := s.oldestAnsweredListingLocked(keep, func(*hfListing) bool { return true })
 		if victim == nil {
 			return
 		}
 		delete(s.storage.hfListings, victim.requestID)
 	}
+}
+
+// oldestAnsweredListingLocked is the oldest answered listing other than keep
+// that match accepts (nil when there is none). Call with storageRuntime.mu held.
+func (s *Service) oldestAnsweredListingLocked(keep string, match func(*hfListing) bool) *hfListing {
+	var oldest *hfListing
+	for _, e := range s.storage.hfListings {
+		if e.state == HFListingPending || e.requestID == keep || !match(e) {
+			continue
+		}
+		if oldest == nil || e.createdAt.Before(oldest.createdAt) {
+			oldest = e
+		}
+	}
+	return oldest
+}
+
+// answeredListingsOfLocked counts serverID's answered listings. Call with
+// storageRuntime.mu held.
+func (s *Service) answeredListingsOfLocked(serverID string) int {
+	answered := 0
+	for _, e := range s.storage.hfListings {
+		if e.serverID == serverID && e.state != HFListingPending {
+			answered++
+		}
+	}
+	return answered
+}
+
+// cachedListingBytesLocked sums the bytes of every cached listing. Call with
+// storageRuntime.mu held.
+func (s *Service) cachedListingBytesLocked() int {
+	total := 0
+	for _, e := range s.storage.hfListings {
+		total += e.bytes
+	}
+	return total
 }
 
 // judgeHFListResult turns an agent's list result into a listing state. A
@@ -370,26 +379,47 @@ func judgeHFListResult(res AgentHFListResult) (state, commit string, files []Age
 	if len(res.Files) > hfMaxListingFiles {
 		return bad("too many files")
 	}
-	seen := make(map[string]struct{}, len(res.Files))
-	files = make([]AgentHFFileSpecDTO, 0, len(res.Files))
-	for _, f := range res.Files {
-		if !validHFPath(f.Path) || f.Size < 0 || f.Size > maxStorageUploadFileSize {
-			return bad("invalid file")
-		}
-		if f.LFSSHA256 != "" {
-			if !validStorageSHA256(f.LFSSHA256) {
-				return bad("invalid LFS SHA-256")
-			}
-		} else if !hfBlobIDRE.MatchString(f.BlobID) {
-			return bad("invalid blob id")
+	files, reason := judgeHFListFiles(res.Files)
+	if reason != "" {
+		return bad(reason)
+	}
+	return HFListingReady, res.Commit, files, res.Truncated, ""
+}
+
+// judgeHFListFiles checks every listed file (valid path and size, an LFS
+// SHA-256 or else a blob id, no duplicate path) and returns them stripped to
+// their listed fields, or the reason the first bad one is unusable.
+func judgeHFListFiles(in []AgentHFFileSpecDTO) ([]AgentHFFileSpecDTO, string) {
+	seen := make(map[string]struct{}, len(in))
+	files := make([]AgentHFFileSpecDTO, 0, len(in))
+	for _, f := range in {
+		if reason := hfListFileProblem(f); reason != "" {
+			return nil, reason
 		}
 		if _, dup := seen[f.Path]; dup {
-			return bad("duplicate file")
+			return nil, "duplicate file"
 		}
 		seen[f.Path] = struct{}{}
 		files = append(files, AgentHFFileSpecDTO{Path: f.Path, Size: f.Size, LFSSHA256: f.LFSSHA256, BlobID: f.BlobID})
 	}
-	return HFListingReady, res.Commit, files, res.Truncated, ""
+	return files, ""
+}
+
+// hfListFileProblem is why one listed file is unusable ("" when it is fine).
+func hfListFileProblem(f AgentHFFileSpecDTO) string {
+	if !validHFPath(f.Path) || f.Size < 0 || f.Size > maxStorageUploadFileSize {
+		return "invalid file"
+	}
+	if f.LFSSHA256 != "" {
+		if !validStorageSHA256(f.LFSSHA256) {
+			return "invalid LFS SHA-256"
+		}
+		return ""
+	}
+	if !hfBlobIDRE.MatchString(f.BlobID) {
+		return "invalid blob id"
+	}
+	return ""
 }
 
 // RequestHFListing asks the storage server to list a repository (manage gate;
@@ -435,22 +465,11 @@ func (s *Service) addHFListing(l *hfListing, now time.Time) error {
 	}
 	// Expired pending requests leave the document with the push that follows.
 	s.pruneHFListingsLocked(now)
-	pending := 0
-	for _, e := range s.storage.hfListings {
-		if e.serverID == l.serverID && e.state == HFListingPending {
-			pending++
-		}
-	}
-	if pending >= hfMaxPendingListingsPerServer {
+	if s.pendingListingsOfLocked(l.serverID) >= hfMaxPendingListingsPerServer {
 		return ErrStorageHFListingLimit
 	}
 	for len(s.storage.hfListings) >= hfMaxCachedListings {
-		var oldest *hfListing
-		for _, e := range s.storage.hfListings {
-			if e.state != HFListingPending && (oldest == nil || e.createdAt.Before(oldest.createdAt)) {
-				oldest = e
-			}
-		}
+		oldest := s.oldestAnsweredListingLocked("", func(*hfListing) bool { return true })
 		if oldest == nil {
 			return ErrStorageHFListingLimit
 		}
@@ -458,6 +477,18 @@ func (s *Service) addHFListing(l *hfListing, now time.Time) error {
 	}
 	s.storage.hfListings[l.requestID] = l
 	return nil
+}
+
+// pendingListingsOfLocked counts serverID's pending listings. Call with
+// storageRuntime.mu held.
+func (s *Service) pendingListingsOfLocked(serverID string) int {
+	pending := 0
+	for _, e := range s.storage.hfListings {
+		if e.serverID == serverID && e.state == HFListingPending {
+			pending++
+		}
+	}
+	return pending
 }
 
 // hfListingOf returns a copy of serverID's unexpired listing requestID.
@@ -499,11 +530,8 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 	if err != nil {
 		return StorageJobDTO{}, err
 	}
-	if !routing.ValidStorageCategory(req.Category) {
-		return StorageJobDTO{}, storageHFImportInvalid("category must be one of %s", strings.Join(routing.StorageModelCategories, ", "))
-	}
-	if !routing.ValidStorageSegment(req.Name) {
-		return StorageJobDTO{}, storageHFImportInvalid("name must be a safe segment")
+	if err := validateHFImportNaming(req); err != nil {
+		return StorageJobDTO{}, err
 	}
 	if st := s.storageStatus(ctx, srv); !st.Effective || !st.ModelsDir {
 		return StorageJobDTO{}, ErrStorageDirNotConfigured
@@ -536,9 +564,41 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 		return StorageJobDTO{}, err
 	}
 
+	pkg, job, err := s.hfImportRecords(principal, req, srv.ID, listing, files, total)
+	if err != nil {
+		return StorageJobDTO{}, err
+	}
+	if err := s.insertStorageIngest(ctx, pkg, job); err != nil {
+		return StorageJobDTO{}, err
+	}
+	if err := s.releaseQueuedStorageJobs(context.WithoutCancel(ctx), srv.ID); err != nil {
+		// The sweeper releases it on its next pass.
+		slog.Warn("storage hf import: releasing queued jobs failed", "server_id", srv.ID, "err", err)
+	}
+	if cur, err := s.routes.StorageJob(ctx, job.ID); err == nil {
+		job = cur
+	}
+	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], nil
+}
+
+// validateHFImportNaming checks the category and name of an import request.
+func validateHFImportNaming(req CreateHFImportRequest) error {
+	if !routing.ValidStorageCategory(req.Category) {
+		return storageHFImportInvalid("category must be one of %s", strings.Join(routing.StorageModelCategories, ", "))
+	}
+	if !routing.ValidStorageSegment(req.Name) {
+		return storageHFImportInvalid("name must be a safe segment")
+	}
+	return nil
+}
+
+// hfImportRecords builds the ingesting package and the queued hf_import job of
+// an import: the LFS SHA-256 of a file is known from the listing, so the
+// outcome must report exactly it (recordIngestOutcome checks).
+func (s *Service) hfImportRecords(principal auth.Token, req CreateHFImportRequest, serverID string, listing hfListing, files []AgentHFFileSpecDTO, total int64) (routing.StoragePackage, routing.StorageJob, error) {
 	now := s.clock().UTC()
 	pkg := routing.StoragePackage{
-		ID: "spk_" + compactRandomHex(16), ServerID: srv.ID, Kind: routing.StorageKindModel, Category: req.Category,
+		ID: "spk_" + compactRandomHex(16), ServerID: serverID, Kind: routing.StorageKindModel, Category: req.Category,
 		Name: req.Name, Source: routing.StorageSourceHuggingFace, HFRepo: listing.repo, HFRevision: listing.commit,
 		State: routing.StoragePackageIngesting, CreatedBy: principal.UserID, SizeBytes: total, CreatedAt: now, UpdatedAt: now,
 	}
@@ -554,24 +614,14 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 	}
 	raw, err := json.Marshal(snap)
 	if err != nil {
-		return StorageJobDTO{}, err
+		return routing.StoragePackage{}, routing.StorageJob{}, err
 	}
 	job := routing.StorageJob{
 		ID: "sjb_" + compactRandomHex(16), Kind: routing.StorageJobHFImport, State: routing.StorageJobQueued,
-		InitiatedBy: principal.UserID, SourceServerID: srv.ID, PackageID: pkg.ID,
+		InitiatedBy: principal.UserID, SourceServerID: serverID, PackageID: pkg.ID,
 		PackageSnapshot: string(raw), BytesTotal: total, CreatedAt: now,
 	}
-	if err := s.insertStorageIngest(ctx, pkg, job); err != nil {
-		return StorageJobDTO{}, err
-	}
-	if err := s.releaseQueuedStorageJobs(context.WithoutCancel(ctx), srv.ID); err != nil {
-		// The sweeper releases it on its next pass.
-		slog.Warn("storage hf import: releasing queued jobs failed", "server_id", srv.ID, "err", err)
-	}
-	if cur, err := s.routes.StorageJob(ctx, job.ID); err == nil {
-		job = cur
-	}
-	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], nil
+	return pkg, job, nil
 }
 
 // hfImportFiles resolves the chosen paths against the listing, ordered by

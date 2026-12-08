@@ -513,49 +513,65 @@ func (s *Service) storageSection(ctx context.Context, serverID string, now time.
 		if job.State != routing.StorageJobRunning || job.SourceServerID != serverID {
 			continue
 		}
-		switch job.Kind {
-		case routing.StorageJobUpload, routing.StorageJobHFImport:
-			snap, ok := parseStorageSnapshot(job)
-			if !ok {
-				// Snapshots are immutable, so this job was never deliverable:
-				// fail it rather than leave it running, and keep deriving.
-				slog.Error("failing storage job with an unreadable snapshot", "job_id", job.ID, "code", StorageErrSnapshotInvalid)
-				out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
-				if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
-					return nil, false, err
-				}
-				continue
-			}
-			if job.Kind == routing.StorageJobUpload {
-				up, err := s.uploadSession(job, snap)
-				if err != nil {
-					return nil, false, err
-				}
-				sec.Uploads = append(sec.Uploads, up)
-			} else {
-				sec.HFImports = append(sec.HFImports, hfImportEntry(job, snap))
-			}
-		case routing.StorageJobStorageDelete:
-			sec.Deletes = append(sec.Deletes, AgentPackageDeleteDTO{JobID: job.ID, PackageID: job.PackageID})
-		case routing.StorageJobCopy:
-			res, err := s.deriveCopyGraced(ctx, job, now)
-			if err != nil {
-				return nil, false, err
-			}
-			switch {
-			case res.held:
-				held = true
-			case res.code != "":
-				// omitted; the sweeper fails it with the code
-			default:
-				sec.Grants = append(sec.Grants, res.d.grant(job))
-			}
+		jobHeld, err := s.addStorageSectionJob(ctx, sec, job, now)
+		if err != nil {
+			return nil, false, err
 		}
+		held = held || jobHeld
 	}
 	if reqs := s.pendingHFListRequests(serverID); len(reqs) > 0 {
 		sec.HFLists = append(sec.HFLists, reqs...)
 	}
 	return sec, held, nil
+}
+
+// addStorageSectionJob adds one running job of the source to its section and
+// reports whether a copy grant is held back (deriveCopyGraced).
+func (s *Service) addStorageSectionJob(ctx context.Context, sec *AgentStorageSectionDTO, job routing.StorageJob, now time.Time) (held bool, err error) {
+	switch job.Kind {
+	case routing.StorageJobUpload, routing.StorageJobHFImport:
+		return false, s.addIngestSectionJob(ctx, sec, job)
+	case routing.StorageJobStorageDelete:
+		sec.Deletes = append(sec.Deletes, AgentPackageDeleteDTO{JobID: job.ID, PackageID: job.PackageID})
+	case routing.StorageJobCopy:
+		res, err := s.deriveCopyGraced(ctx, job, now)
+		if err != nil {
+			return false, err
+		}
+		switch {
+		case res.held:
+			return true, nil
+		case res.code != "":
+			// omitted; the sweeper fails it with the code
+		default:
+			sec.Grants = append(sec.Grants, res.d.grant(job))
+		}
+	}
+	return false, nil
+}
+
+// addIngestSectionJob adds a running upload or import to the section. A job
+// whose snapshot is unreadable is failed instead (it was never deliverable)
+// and deriving continues.
+func (s *Service) addIngestSectionJob(ctx context.Context, sec *AgentStorageSectionDTO, job routing.StorageJob) error {
+	snap, ok := parseStorageSnapshot(job)
+	if !ok {
+		// Snapshots are immutable, so this job was never deliverable:
+		// fail it rather than leave it running, and keep deriving.
+		slog.Error("failing storage job with an unreadable snapshot", "job_id", job.ID, "code", StorageErrSnapshotInvalid)
+		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
+		return s.dispatchStorageOutcome(ctx, job, out)
+	}
+	if job.Kind != routing.StorageJobUpload {
+		sec.HFImports = append(sec.HFImports, hfImportEntry(job, snap))
+		return nil
+	}
+	up, err := s.uploadSession(job, snap)
+	if err != nil {
+		return err
+	}
+	sec.Uploads = append(sec.Uploads, up)
+	return nil
 }
 
 // parseStorageSnapshot decodes a job's package snapshot. The caller fails a job
@@ -682,51 +698,66 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 	var firstErr error
 	var accepted []AgentTransferJobReport
 	for _, jr := range rep.Jobs {
-		job, err := s.routes.StorageJob(ctx, jr.JobID)
-		if err != nil {
-			if !errors.Is(err, routing.ErrStorageJobNotFound) && firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		if job.State != routing.StorageJobRunning || !StorageJobReportedBy(job, serverID) {
-			if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID && !routing.IsTerminalStorageJobState(job.State) {
-				slog.Debug("storage: ignoring a copy report from a server that is not its target", "job_id", job.ID, "server_id", serverID)
-			}
-			if lateIngestDone(job, serverID, jr) {
-				if err := s.removeLateIngest(ctx, job); err != nil && firstErr == nil {
-					firstErr = err
-				}
-			}
-			continue
-		}
-		accepted = append(accepted, jr)
-		var state string
-		switch jr.Phase {
-		case transferPhaseDone:
-			state = routing.StorageJobDone
-		case transferPhaseFailed:
-			state = routing.StorageJobFailed
-		case transferPhaseCancelled:
-			state = routing.StorageJobCancelled
-		default:
-			continue
-		}
-		out := storageOutcome{
-			State:        state,
-			ErrorCode:    clampText(jr.ErrorCode, maxStorageErrorCodeLen),
-			ErrorMessage: clampText(jr.ErrorMessage, maxStorageErrorMessageLen),
-			Result:       jr.Result,
-		}
-		if state == routing.StorageJobFailed && out.ErrorCode == "" {
-			out.ErrorCode = storageErrJobFailed
-		}
-		if err := s.dispatchStorageOutcome(ctx, job, out); err != nil && firstErr == nil {
+		ok, err := s.ingestReportedJob(ctx, serverID, jr)
+		if err != nil && firstErr == nil {
 			firstErr = err
+		}
+		if ok {
+			accepted = append(accepted, jr)
 		}
 	}
 	s.recordHFListResults(ctx, serverID, rep.HFLists)
 	return accepted, firstErr
+}
+
+// ingestReportedJob handles one entry of an agent's transfer report: it
+// reports whether the entry was accepted and the store error to return to the
+// agent, if any (a job that is not found is no error).
+func (s *Service) ingestReportedJob(ctx context.Context, serverID string, jr AgentTransferJobReport) (bool, error) {
+	job, err := s.routes.StorageJob(ctx, jr.JobID)
+	if err != nil {
+		if errors.Is(err, routing.ErrStorageJobNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if job.State != routing.StorageJobRunning || !StorageJobReportedBy(job, serverID) {
+		if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID && !routing.IsTerminalStorageJobState(job.State) {
+			slog.Debug("storage: ignoring a copy report from a server that is not its target", "job_id", job.ID, "server_id", serverID)
+		}
+		if lateIngestDone(job, serverID, jr) {
+			return false, s.removeLateIngest(ctx, job)
+		}
+		return false, nil
+	}
+	state, terminal := reportedJobState(jr.Phase)
+	if !terminal {
+		return true, nil
+	}
+	out := storageOutcome{
+		State:        state,
+		ErrorCode:    clampText(jr.ErrorCode, maxStorageErrorCodeLen),
+		ErrorMessage: clampText(jr.ErrorMessage, maxStorageErrorMessageLen),
+		Result:       jr.Result,
+	}
+	if state == routing.StorageJobFailed && out.ErrorCode == "" {
+		out.ErrorCode = storageErrJobFailed
+	}
+	return true, s.dispatchStorageOutcome(ctx, job, out)
+}
+
+// reportedJobState maps a terminal report phase to its job state; any other
+// phase is progress only.
+func reportedJobState(phase string) (string, bool) {
+	switch phase {
+	case transferPhaseDone:
+		return routing.StorageJobDone, true
+	case transferPhaseFailed:
+		return routing.StorageJobFailed, true
+	case transferPhaseCancelled:
+		return routing.StorageJobCancelled, true
+	}
+	return "", false
 }
 
 // dispatchStorageOutcome hands a terminal outcome to the handler of the job's
@@ -813,18 +844,42 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 // agent-driven job fails when it went silent. A store error skips the job
 // until the next pass.
 func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now time.Time, lastReport func(string) (time.Time, bool), servers *serverPresence) (storageOutcome, bool) {
-	fail := func(code, msg string) (storageOutcome, bool) {
-		return storageOutcome{State: routing.StorageJobFailed, ErrorCode: code, ErrorMessage: msg}, true
+	if out, ok, done := sweepServersVerdict(ctx, job, servers); done {
+		return out, ok
 	}
+	if job.State != routing.StorageJobRunning {
+		return storageOutcome{}, false
+	}
+	if out, ok, done := s.sweepRunningVerdict(ctx, job, now); done {
+		return out, ok
+	}
+	timeout, code, msg, last := s.sweepSilenceBasis(job, lastReport)
+	if now.Sub(last) < timeout {
+		return storageOutcome{}, false
+	}
+	return sweepFail(code, msg)
+}
+
+// sweepFail is the verdict that fails the job with code and message.
+func sweepFail(code, msg string) (storageOutcome, bool) {
+	return storageOutcome{State: routing.StorageJobFailed, ErrorCode: code, ErrorMessage: msg}, true
+}
+
+// sweepServersVerdict fails a job whose source or target server is gone, or a
+// copy whose source lost the storage role or whose target lost the ai role.
+// done is false when the job passes; a store error skips the job (done, not
+// ok).
+func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *serverPresence) (out storageOutcome, ok, done bool) {
 	rows := map[string]routing.AIServer{}
 	for _, id := range jobServerIDs(job) {
 		srv, exists, err := servers.get(ctx, id)
 		if err != nil {
 			slog.Error("storage sweep: server lookup failed", "job_id", job.ID, "err", err)
-			return storageOutcome{}, false
+			return storageOutcome{}, false, true
 		}
 		if !exists {
-			return fail(StorageErrServerDeleted, "the source or target server of this job no longer exists")
+			out, ok = sweepFail(StorageErrServerDeleted, "the source or target server of this job no longer exists")
+			return out, ok, true
 		}
 		rows[id] = srv
 	}
@@ -832,35 +887,53 @@ func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now 
 		(!rows[job.SourceServerID].HasRole(routing.ServerRoleStorage) || !rows[job.TargetServerID].HasRole(routing.ServerRoleAI)) {
 		// A role removed after the job was created (defence in depth: the
 		// roles are checked at creation).
-		return fail(copyResultServerNotFound, "the source lost its storage role or the target its ai role")
+		out, ok = sweepFail(copyResultServerNotFound, "the source lost its storage role or the target its ai role")
+		return out, ok, true
 	}
-	if job.State != routing.StorageJobRunning {
-		return storageOutcome{}, false
-	}
+	return storageOutcome{}, false, false
+}
+
+// sweepRunningVerdict applies the checks of a running job that do not depend
+// on silence: an installed delete without its id, and a copy whose grant
+// expired or whose path or secret can no longer be derived. done is false when
+// the job passes.
+func (s *Service) sweepRunningVerdict(ctx context.Context, job routing.StorageJob, now time.Time) (out storageOutcome, ok, done bool) {
 	if job.Kind == routing.StorageJobInstalledDelete && installedDeleteIDOf(job) == "" {
-		return fail(StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
+		out, ok = sweepFail(StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
+		return out, ok, true
 	}
-	if job.Kind == routing.StorageJobCopy {
-		if job.ExpiresAt == nil || !now.Before(*job.ExpiresAt) {
-			return fail(CopyErrGrantExpired, "the copy was not finished before its grant expired")
-		}
-		res, err := s.deriveCopyGraced(ctx, job, now)
-		if err != nil {
-			slog.Error("storage sweep: deriving a copy failed", "job_id", job.ID, "err", err)
-			return storageOutcome{}, false
-		}
-		if res.code != "" {
-			return fail(res.code, res.msg)
-		}
+	if job.Kind != routing.StorageJobCopy {
+		return storageOutcome{}, false, false
 	}
-	last := job.CreatedAt
+	if job.ExpiresAt == nil || !now.Before(*job.ExpiresAt) {
+		out, ok = sweepFail(CopyErrGrantExpired, "the copy was not finished before its grant expired")
+		return out, ok, true
+	}
+	res, err := s.deriveCopyGraced(ctx, job, now)
+	if err != nil {
+		slog.Error("storage sweep: deriving a copy failed", "job_id", job.ID, "err", err)
+		return storageOutcome{}, false, true
+	}
+	if res.code != "" {
+		out, ok = sweepFail(res.code, res.msg)
+		return out, ok, true
+	}
+	return storageOutcome{}, false, false
+}
+
+// sweepSilenceBasis is the silence timeout of a running job with its failure
+// code and message, and the time of its newest sign of life: its start (or
+// creation), the process start, an upload's last relayed chunk, or the agent's
+// last report.
+func (s *Service) sweepSilenceBasis(job routing.StorageJob, lastReport func(string) (time.Time, bool)) (timeout time.Duration, code, msg string, last time.Time) {
+	last = job.CreatedAt
 	if job.StartedAt != nil {
 		last = *job.StartedAt
 	}
 	if s.storage.processStart.After(last) {
 		last = s.storage.processStart
 	}
-	timeout, code, msg := StorageJobSilentTimeout, StorageErrAgentSilent, "the agent stopped reporting on this job"
+	timeout, code, msg = StorageJobSilentTimeout, StorageErrAgentSilent, "the agent stopped reporting on this job"
 	if job.Kind == routing.StorageJobUpload {
 		timeout, code, msg = StorageUploadIdleTimeout, StorageErrUploadExpired, "the upload received no data for too long"
 		if at, ok := s.lastUploadChunk(job.ID); ok && at.After(last) {
@@ -871,10 +944,7 @@ func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now 
 			last = at
 		}
 	}
-	if now.Sub(last) < timeout {
-		return storageOutcome{}, false
-	}
-	return fail(code, msg)
+	return timeout, code, msg, last
 }
 
 // serverPresence memoizes server lookups for one sweep.

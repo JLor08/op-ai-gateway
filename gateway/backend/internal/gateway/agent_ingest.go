@@ -172,6 +172,19 @@ var diskDirKinds = map[string]struct{}{
 	"install_binaries": {}, "install_models": {},
 }
 
+// knownDiskDirs keeps the known dir kinds of one disk report, in order, with
+// duplicates collapsed; unknown kinds are dropped.
+func knownDiskDirs(in []string) []string {
+	dirs := make([]string, 0, len(in))
+	for _, k := range in {
+		if _, ok := diskDirKinds[k]; !ok || slices.Contains(dirs, k) {
+			continue
+		}
+		dirs = append(dirs, k)
+	}
+	return dirs
+}
+
 // sanitizeDiskReports keeps the plausible entries: a non-empty volume (an
 // "unresolved:<kind>" label is a valid volume), total > 0, free <= total and at
 // least one known dir kind (unknown kinds are removed from Dirs, duplicates
@@ -192,13 +205,7 @@ func sanitizeDiskReports(in []agentDiskReport) []routing.DiskSample {
 		if _, dup := seen[volume]; dup {
 			continue
 		}
-		dirs := make([]string, 0, len(d.Dirs))
-		for _, k := range d.Dirs {
-			if _, ok := diskDirKinds[k]; !ok || slices.Contains(dirs, k) {
-				continue
-			}
-			dirs = append(dirs, k)
-		}
+		dirs := knownDiskDirs(d.Dirs)
 		if len(dirs) == 0 {
 			continue
 		}

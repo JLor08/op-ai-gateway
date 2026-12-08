@@ -31,6 +31,9 @@ const (
 	codeStorageLengthRequired   = "storage.length_required"
 	codeStorageChunkIncomplete  = "storage.chunk_incomplete"
 	codeStorageHFFailed         = "storage.hf_failed"
+	// codeUploadInvalidRequest is the listener-style code of a malformed chunk
+	// request (bad index, offset or query).
+	codeUploadInvalidRequest = "upload.invalid_request"
 	// maxStorageHFBodyBytes bounds an import request: up to 2 000 paths of
 	// up to 512 bytes each.
 	maxStorageHFBodyBytes      = 4 << 20
@@ -107,64 +110,15 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 	serverID := parts[0]
 	switch {
 	case len(parts) == 2 && parts[1] == "packages":
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		dto, err := s.Portal.StorageCatalog(r.Context(), token, serverID)
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageCatalogFailed)
-			return
-		}
-		writeJSON(w, http.StatusOK, dto)
+		s.handleStorageCatalog(w, r, token, serverID)
 	case len(parts) == 3 && parts[1] == "packages" && parts[2] != "":
-		if !requireMethod(w, r, http.MethodDelete) {
-			return
-		}
-		job, err := s.Portal.DeleteStoragePackage(r.Context(), token, serverID, parts[2])
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageJobFailed)
-			return
-		}
-		writeJSON(w, http.StatusOK, job)
+		s.handleStoragePackageDelete(w, r, token, serverID, parts[2])
 	case len(parts) == 2 && parts[1] == "jobs":
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		active, limit, ok := parseStorageJobQuery(w, r)
-		if !ok {
-			return
-		}
-		jobs, err := s.Portal.StorageJobs(r.Context(), token, serverID, active, limit)
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageJobFailed)
-			return
-		}
-		s.overlayStorageProgress(jobs)
-		writeJSON(w, http.StatusOK, map[string]any{"data": jobs})
+		s.handleStorageJobList(w, r, token, serverID)
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copy-targets":
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		targets, err := s.Portal.CopyTargets(r.Context(), token, serverID, parts[2])
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageCopyFailed)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"data": targets})
+		s.handleStorageCopyTargets(w, r, token, serverID, parts[2])
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copies":
-		if !requireMethod(w, r, http.MethodPost) {
-			return
-		}
-		var req portal.CreateCopyJobsRequest
-		if !decodeStorageHFJSON(w, r, &req) {
-			return
-		}
-		results, err := s.Portal.CreateCopyJobs(r.Context(), token, serverID, parts[2], req)
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageCopyFailed)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"data": results})
+		s.handleStorageCopies(w, r, token, serverID, parts[2])
 	case len(parts) >= 2 && parts[1] == "uploads":
 		s.handlePortalStorageUploads(w, r, token, serverID, parts[2:])
 	case len(parts) >= 3 && parts[1] == "hf":
@@ -172,6 +126,80 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// handleStorageCatalog serves GET .../packages.
+func (s *Server) handleStorageCatalog(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	dto, err := s.Portal.StorageCatalog(r.Context(), token, serverID)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageCatalogFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleStoragePackageDelete serves DELETE .../packages/{pkg}.
+func (s *Server) handleStoragePackageDelete(w http.ResponseWriter, r *http.Request, token auth.Token, serverID, pkg string) {
+	if !requireMethod(w, r, http.MethodDelete) {
+		return
+	}
+	job, err := s.Portal.DeleteStoragePackage(r.Context(), token, serverID, pkg)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageJobFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+// handleStorageJobList serves GET .../jobs?active=1&limit=N.
+func (s *Server) handleStorageJobList(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	active, limit, ok := parseStorageJobQuery(w, r)
+	if !ok {
+		return
+	}
+	jobs, err := s.Portal.StorageJobs(r.Context(), token, serverID, active, limit)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageJobFailed)
+		return
+	}
+	s.overlayStorageProgress(jobs)
+	writeJSON(w, http.StatusOK, map[string]any{"data": jobs})
+}
+
+// handleStorageCopyTargets serves GET .../packages/{pkg}/copy-targets.
+func (s *Server) handleStorageCopyTargets(w http.ResponseWriter, r *http.Request, token auth.Token, serverID, pkg string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	targets, err := s.Portal.CopyTargets(r.Context(), token, serverID, pkg)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageCopyFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": targets})
+}
+
+// handleStorageCopies serves POST .../packages/{pkg}/copies.
+func (s *Server) handleStorageCopies(w http.ResponseWriter, r *http.Request, token auth.Token, serverID, pkg string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req portal.CreateCopyJobsRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	results, err := s.Portal.CreateCopyJobs(r.Context(), token, serverID, pkg, req)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageCopyFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": results})
 }
 
 // parseStorageJobQuery reads ?active=1&limit=N of a job list; a bad limit is
@@ -282,40 +310,9 @@ func (s *Server) handlePortalStorageJobItem(w http.ResponseWriter, r *http.Reque
 func (s *Server) handlePortalStorageUploads(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string, rest []string) {
 	switch {
 	case len(rest) == 0:
-		if !requireMethod(w, r, http.MethodPost) {
-			return
-		}
-		raw, ok := readRawJSON(w, r)
-		if !ok {
-			return
-		}
-		var req portal.CreateStorageUploadRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
-			return
-		}
-		dto, err := s.Portal.CreateStorageUpload(r.Context(), token, serverID, req)
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageUploadFailed)
-			return
-		}
-		writeJSON(w, http.StatusCreated, dto)
+		s.handleStorageUploadCreate(w, r, token, serverID)
 	case len(rest) == 1 && rest[0] != "":
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		t, err := s.Portal.StorageUploadTarget(r.Context(), token, serverID, rest[0])
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageUploadFailed)
-			return
-		}
-		status, err := s.storageListenerClient().Status(r.Context(), t, rest[0])
-		if err != nil {
-			writeStorageListenerError(w, r, err)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, status)
+		s.handleStorageUploadStatus(w, r, token, serverID, rest[0])
 	case len(rest) == 3 && rest[0] != "" && rest[1] == "files":
 		if !requireMethod(w, r, http.MethodPut) {
 			return
@@ -326,52 +323,108 @@ func (s *Server) handlePortalStorageUploads(w http.ResponseWriter, r *http.Reque
 	}
 }
 
+// handleStorageUploadCreate serves POST .../uploads.
+func (s *Server) handleStorageUploadCreate(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var req portal.CreateStorageUploadRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+		return
+	}
+	dto, err := s.Portal.CreateStorageUpload(r.Context(), token, serverID, req)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageUploadFailed)
+		return
+	}
+	writeJSON(w, http.StatusCreated, dto)
+}
+
+// handleStorageUploadStatus serves GET .../uploads/{job}.
+func (s *Server) handleStorageUploadStatus(w http.ResponseWriter, r *http.Request, token auth.Token, serverID, jobID string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	t, err := s.Portal.StorageUploadTarget(r.Context(), token, serverID, jobID)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageUploadFailed)
+		return
+	}
+	status, err := s.storageListenerClient().Status(r.Context(), t, jobID)
+	if err != nil {
+		writeStorageListenerError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, status)
+}
+
 // handlePortalStorageHF backs the Hugging Face routes of one storage server;
 // rest is the path after .../hf. Every route is behind the manage gate.
 func (s *Server) handlePortalStorageHF(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string, rest []string) {
 	switch {
 	case len(rest) == 1 && rest[0] == "listings":
-		if !requireMethod(w, r, http.MethodPost) {
-			return
-		}
-		var req portal.HFListingRequest
-		if !decodeStorageHFJSON(w, r, &req) {
-			return
-		}
-		dto, err := s.Portal.RequestHFListing(r.Context(), token, serverID, req)
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageHFFailed)
-			return
-		}
-		writeJSON(w, http.StatusCreated, dto)
+		s.handleStorageHFListingCreate(w, r, token, serverID)
 	case len(rest) == 2 && rest[0] == "listings" && rest[1] != "":
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		dto, err := s.Portal.HFListing(r.Context(), token, serverID, rest[1])
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageHFFailed)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, dto)
+		s.handleStorageHFListingGet(w, r, token, serverID, rest[1])
 	case len(rest) == 1 && rest[0] == "imports":
-		if !requireMethod(w, r, http.MethodPost) {
-			return
-		}
-		var req portal.CreateHFImportRequest
-		if !decodeStorageHFJSON(w, r, &req) {
-			return
-		}
-		job, err := s.Portal.CreateHFImport(r.Context(), token, serverID, req)
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageHFFailed)
-			return
-		}
-		writeJSON(w, http.StatusCreated, job)
+		s.handleStorageHFImportCreate(w, r, token, serverID)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// handleStorageHFListingCreate serves POST .../hf/listings.
+func (s *Server) handleStorageHFListingCreate(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req portal.HFListingRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	dto, err := s.Portal.RequestHFListing(r.Context(), token, serverID, req)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageHFFailed)
+		return
+	}
+	writeJSON(w, http.StatusCreated, dto)
+}
+
+// handleStorageHFListingGet serves GET .../hf/listings/{rid}.
+func (s *Server) handleStorageHFListingGet(w http.ResponseWriter, r *http.Request, token auth.Token, serverID, rid string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	dto, err := s.Portal.HFListing(r.Context(), token, serverID, rid)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageHFFailed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleStorageHFImportCreate serves POST .../hf/imports.
+func (s *Server) handleStorageHFImportCreate(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req portal.CreateHFImportRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	job, err := s.Portal.CreateHFImport(r.Context(), token, serverID, req)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageHFFailed)
+		return
+	}
+	writeJSON(w, http.StatusCreated, job)
 }
 
 // decodeStorageHFJSON reads a JSON body of at most maxStorageHFBodyBytes
@@ -396,12 +449,12 @@ func (s *Server) relayStorageUploadChunk(w http.ResponseWriter, r *http.Request,
 	index, err := strconv.Atoi(rawIndex)
 	offsets := r.URL.Query()["offset"]
 	if err != nil || index < 0 || len(offsets) != 1 {
-		writeStorageListenerCode(w, http.StatusBadRequest, "upload.invalid_request", nil, "")
+		writeStorageListenerCode(w, http.StatusBadRequest, codeUploadInvalidRequest, nil, "")
 		return
 	}
 	offset, err := strconv.ParseInt(offsets[0], 10, 64)
 	if err != nil || offset < 0 {
-		writeStorageListenerCode(w, http.StatusBadRequest, "upload.invalid_request", nil, "")
+		writeStorageListenerCode(w, http.StatusBadRequest, codeUploadInvalidRequest, nil, "")
 		return
 	}
 	if r.ContentLength < 0 {
@@ -494,7 +547,7 @@ func (s *Server) storageListenerClient() *storageListenerClient {
 // may see: a code listed here is relayed as the listener sent it, any other
 // code (the agent is semi-trusted) becomes storage.agent_bad_response.
 var storageListenerMessages = map[string]string{
-	"upload.invalid_request": "the chunk request is invalid",
+	codeUploadInvalidRequest: "the chunk request is invalid",
 	"upload.offset_mismatch": "the offset is not the number of bytes already received",
 	"upload.chunk_too_large": "the chunk is larger than the chunk size",
 	"upload.size_exceeded":   "the chunk would exceed the file's size",

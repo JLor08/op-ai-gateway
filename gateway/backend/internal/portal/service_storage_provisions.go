@@ -73,6 +73,52 @@ func (s *Service) holdsStorageRightInGroup(ctx context.Context, principal auth.T
 	return false, nil
 }
 
+// storageProvisionedGroupIDs is the set of resource groups where the principal
+// holds a storage-access provision (by user id, group memberships or service
+// id).
+func (s *Service) storageProvisionedGroupIDs(ctx context.Context, principal auth.Token) (map[string]bool, error) {
+	targets, err := s.principalProvisionTargets(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	rgIDs := map[string]bool{}
+	for _, t := range targets {
+		rgs, err := s.routes.ResourceGroupIDsByStorageProvisionTargets(ctx, t.kind, t.ids)
+		if err != nil {
+			return nil, err
+		}
+		for _, rg := range rgs {
+			rgIDs[rg] = true
+		}
+	}
+	return rgIDs, nil
+}
+
+// addStorageServersOfGroup adds the storage-role servers of resource group
+// rgID to out (a dangling membership row is skipped).
+func (s *Service) addStorageServersOfGroup(ctx context.Context, rgID string, out map[string]bool) error {
+	serverIDs, err := s.routes.ResourceGroupServers(ctx, rgID)
+	if err != nil {
+		return err
+	}
+	for _, sid := range serverIDs {
+		if out[sid] {
+			continue
+		}
+		srv, err := s.routes.AIServerByID(ctx, sid)
+		if errors.Is(err, store.ErrNotFound) {
+			continue // dangling membership row: nothing to expose
+		}
+		if err != nil {
+			return err
+		}
+		if srv.HasRole(routing.ServerRoleStorage) {
+			out[sid] = true
+		}
+	}
+	return nil
+}
+
 // StorageVisibleServerIDs returns the storage-role servers the principal may
 // see as storage: those it manages on the storage side, plus the storage-role
 // servers of every resource group where it holds a storage-access provision
@@ -90,39 +136,13 @@ func (s *Service) StorageVisibleServerIDs(ctx context.Context, principal auth.To
 			out[srv.ID] = true
 		}
 	}
-	targets, err := s.principalProvisionTargets(ctx, principal)
+	rgIDs, err := s.storageProvisionedGroupIDs(ctx, principal)
 	if err != nil {
 		return map[string]bool{}, err
 	}
-	rgIDs := map[string]bool{}
-	for _, t := range targets {
-		rgs, err := s.routes.ResourceGroupIDsByStorageProvisionTargets(ctx, t.kind, t.ids)
-		if err != nil {
-			return map[string]bool{}, err
-		}
-		for _, rg := range rgs {
-			rgIDs[rg] = true
-		}
-	}
 	for rgID := range rgIDs {
-		serverIDs, err := s.routes.ResourceGroupServers(ctx, rgID)
-		if err != nil {
+		if err := s.addStorageServersOfGroup(ctx, rgID, out); err != nil {
 			return map[string]bool{}, err
-		}
-		for _, sid := range serverIDs {
-			if out[sid] {
-				continue
-			}
-			srv, err := s.routes.AIServerByID(ctx, sid)
-			if errors.Is(err, store.ErrNotFound) {
-				continue // dangling membership row: nothing to expose
-			}
-			if err != nil {
-				return map[string]bool{}, err
-			}
-			if srv.HasRole(routing.ServerRoleStorage) {
-				out[sid] = true
-			}
 		}
 	}
 	return out, nil

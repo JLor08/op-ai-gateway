@@ -99,21 +99,8 @@ func (s *Service) copyNetworkPath(ctx context.Context, src, dst routing.AIServer
 	p := copyPath{Port: st.ListenPort, TLS: st.TLS}
 	if netbirdMeshReady(src) && netbirdMeshReady(dst) {
 		p.Host, p.RequesterAddrs, p.Mesh = src.NetbirdIP, []string{dst.NetbirdIP}, true
-	} else {
-		res := LANResolutionOf(src)
-		switch {
-		case res.Address != "":
-			p.Host = res.Address
-		case res.Source == LANSourceDomain:
-			p.Host = strings.TrimSpace(src.Domain)
-		}
-		p.RequesterAddrs = slices.Clone(LANResolutionOf(dst).IdentityIPs)
-		if p.Host == "" || len(p.RequesterAddrs) == 0 {
-			return copyPath{}, errCopyNoNetworkPath
-		}
-		if !p.TLS && !(loopbackHost(p.Host) && !slices.ContainsFunc(p.RequesterAddrs, func(a string) bool { return !loopbackHost(a) })) {
-			return copyPath{}, errCopyNoNetworkPath
-		}
+	} else if !fillLANCopyPath(&p, src, dst) {
+		return copyPath{}, errCopyNoNetworkPath
 	}
 	if p.TLS {
 		cert, err := s.agentCertRow(ctx, src.ID)
@@ -126,6 +113,24 @@ func (s *Service) copyNetworkPath(ctx context.Context, src, dst routing.AIServer
 		p.ServerName = cert.Domain
 	}
 	return p, nil
+}
+
+// fillLANCopyPath sets the host and requester addresses of p from the LAN and
+// reports whether the path is usable: it needs a host and requester addresses,
+// and without TLS both sides must be loopback.
+func fillLANCopyPath(p *copyPath, src, dst routing.AIServer) bool {
+	res := LANResolutionOf(src)
+	switch {
+	case res.Address != "":
+		p.Host = res.Address
+	case res.Source == LANSourceDomain:
+		p.Host = strings.TrimSpace(src.Domain)
+	}
+	p.RequesterAddrs = slices.Clone(LANResolutionOf(dst).IdentityIPs)
+	if p.Host == "" || len(p.RequesterAddrs) == 0 {
+		return false
+	}
+	return p.TLS || (loopbackHost(p.Host) && !slices.ContainsFunc(p.RequesterAddrs, func(a string) bool { return !loopbackHost(a) }))
 }
 
 // loopbackHost reports whether host is a loopback IP literal.
@@ -352,40 +357,10 @@ func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, stor
 	results := make([]CopyJobResultDTO, 0, len(ids))
 	var created []routing.StorageJob
 	for _, id := range ids {
-		res := CopyJobResultDTO{TargetServerID: id}
-		// A store error fails only this target: the ones already queued keep
-		// their jobs and are released below.
-		fail := func(err error) {
-			slog.Warn("storage copy: target failed", "server_id", id, "err", err)
-			res.ErrorCode = CopyResultFailed
-		}
-		dst, err := s.authorizeServer(ctx, principal, id)
-		switch {
-		case errors.Is(err, ErrServerNotFound) || (err == nil && dst.ID == src.ID):
-			res.ErrorCode = copyResultServerNotFound
-		case err != nil:
-			fail(err)
-		default:
-			verdict, err := s.copyVerdict(ctx, src, dst, pkg, active)
-			switch {
-			case err != nil:
-				fail(err)
-			case !verdict.Eligible:
-				res.ErrorCode = verdict.Reason
-			default:
-				job, code, err := s.insertCopyJob(ctx, principal, src, dst, pkg)
-				switch {
-				case errors.Is(err, ErrStoragePackageNotReady):
-					res.ErrorCode = ErrStoragePackageNotReady.Error()
-				case err != nil:
-					fail(err)
-				case code != "":
-					res.ErrorCode = code
-				default:
-					created = append(created, job)
-					active = append(active, job)
-				}
-			}
+		res, job := s.copyTargetResult(ctx, principal, src, pkg, id, active)
+		if job != nil {
+			created = append(created, *job)
+			active = append(active, *job)
 		}
 		results = append(results, res)
 	}
@@ -393,18 +368,70 @@ func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, stor
 		return results, nil
 	}
 	s.reconcileStoragePoliciesForCopy(ctx)
-	wctx := context.WithoutCancel(ctx)
+	s.releaseCopyJobs(context.WithoutCancel(ctx), src.ID, created)
+	s.attachCopyJobs(ctx, results, created)
+	return results, nil
+}
+
+// copyTargetResult is the outcome for one target of CreateCopyJobs: the result
+// row and, when a job was queued, that job. A store error fails only this
+// target: the ones already queued keep their jobs and are released.
+func (s *Service) copyTargetResult(ctx context.Context, principal auth.Token, src routing.AIServer, pkg routing.StoragePackage, id string, active []routing.StorageJob) (CopyJobResultDTO, *routing.StorageJob) {
+	res := CopyJobResultDTO{TargetServerID: id}
+	fail := func(err error) {
+		slog.Warn("storage copy: target failed", "server_id", id, "err", err)
+		res.ErrorCode = CopyResultFailed
+	}
+	dst, err := s.authorizeServer(ctx, principal, id)
+	switch {
+	case errors.Is(err, ErrServerNotFound) || (err == nil && dst.ID == src.ID):
+		res.ErrorCode = copyResultServerNotFound
+		return res, nil
+	case err != nil:
+		fail(err)
+		return res, nil
+	}
+	verdict, err := s.copyVerdict(ctx, src, dst, pkg, active)
+	switch {
+	case err != nil:
+		fail(err)
+		return res, nil
+	case !verdict.Eligible:
+		res.ErrorCode = verdict.Reason
+		return res, nil
+	}
+	job, code, err := s.insertCopyJob(ctx, principal, src, dst, pkg)
+	switch {
+	case errors.Is(err, ErrStoragePackageNotReady):
+		res.ErrorCode = ErrStoragePackageNotReady.Error()
+	case err != nil:
+		fail(err)
+	case code != "":
+		res.ErrorCode = code
+	default:
+		return res, &job
+	}
+	return res, nil
+}
+
+// releaseCopyJobs releases the queued jobs of the source and of every target
+// of created, each server once. A failure is left to the sweeper's next pass.
+func (s *Service) releaseCopyJobs(ctx context.Context, sourceID string, created []routing.StorageJob) {
 	released := map[string]struct{}{}
-	for _, srvID := range append([]string{src.ID}, copyTargetIDs(created)...) {
+	for _, srvID := range append([]string{sourceID}, copyTargetIDs(created)...) {
 		if _, done := released[srvID]; done {
 			continue
 		}
 		released[srvID] = struct{}{}
-		if err := s.releaseQueuedStorageJobs(wctx, srvID); err != nil {
+		if err := s.releaseQueuedStorageJobs(ctx, srvID); err != nil {
 			// The sweeper releases them on its next pass.
 			slog.Warn("storage copy: releasing queued jobs failed", "server_id", srvID, "err", err)
 		}
 	}
+}
+
+// attachCopyJobs sets the (re-read) job DTO on the result of its target.
+func (s *Service) attachCopyJobs(ctx context.Context, results []CopyJobResultDTO, created []routing.StorageJob) {
 	byTarget := make(map[string]routing.StorageJob, len(created))
 	for _, j := range created {
 		if cur, err := s.routes.StorageJob(ctx, j.ID); err == nil {
@@ -418,7 +445,6 @@ func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, stor
 			results[i].Job = &dto
 		}
 	}
-	return results, nil
 }
 
 func copyTargetIDs(jobs []routing.StorageJob) []string {
@@ -729,36 +755,55 @@ func copyResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) str
 	if res.Path == "" || len(res.Path) > maxCopyResultPath || strings.ContainsRune(res.Path, 0) {
 		return "the target reported no usable installed path"
 	}
-	type want struct {
-		size   int64
-		sha256 string
+	wanted, msg := copyWantedFiles(snap)
+	if msg != "" {
+		return msg
 	}
-	wanted := map[string]want{}
-	if snap.Kind == routing.StorageKindBinary {
-		var entries []struct {
-			Path   string `json:"path"`
-			Size   int64  `json:"size"`
-			SHA256 string `json:"sha256"`
-			Dir    bool   `json:"dir"`
-		}
-		if json.Unmarshal(snap.Entries, &entries) != nil {
-			return "the job's archive manifest is unreadable"
-		}
-		for _, e := range entries {
-			if !e.Dir {
-				wanted[e.Path] = want{e.Size, e.SHA256}
-			}
-		}
-	} else {
+	return copyFilesMismatch(res.Files, wanted)
+}
+
+// copyWantedFile is the size and SHA-256 a copied file must have.
+type copyWantedFile struct {
+	size   int64
+	sha256 string
+}
+
+// copyWantedFiles lists the files a done copy must report, keyed by relative
+// path: the snapshot's files for a model, the archive manifest's non-directory
+// entries for a binary. A non-empty message means the manifest is unreadable.
+func copyWantedFiles(snap StorageJobSnapshot) (map[string]copyWantedFile, string) {
+	wanted := map[string]copyWantedFile{}
+	if snap.Kind != routing.StorageKindBinary {
 		for _, f := range snap.Files {
-			wanted[f.RelPath] = want{f.Size, f.SHA256}
+			wanted[f.RelPath] = copyWantedFile{f.Size, f.SHA256}
+		}
+		return wanted, ""
+	}
+	var entries []struct {
+		Path   string `json:"path"`
+		Size   int64  `json:"size"`
+		SHA256 string `json:"sha256"`
+		Dir    bool   `json:"dir"`
+	}
+	if json.Unmarshal(snap.Entries, &entries) != nil {
+		return nil, "the job's archive manifest is unreadable"
+	}
+	for _, e := range entries {
+		if !e.Dir {
+			wanted[e.Path] = copyWantedFile{e.Size, e.SHA256}
 		}
 	}
-	if len(res.Files) != len(wanted) {
+	return wanted, ""
+}
+
+// copyFilesMismatch compares the reported files with the wanted ones and
+// returns the first mismatch ("" when they agree).
+func copyFilesMismatch(files []AgentFileSpecDTO, wanted map[string]copyWantedFile) string {
+	if len(files) != len(wanted) {
 		return "the target reported a different number of files"
 	}
-	seen := make(map[string]struct{}, len(res.Files))
-	for _, f := range res.Files {
+	seen := make(map[string]struct{}, len(files))
+	for _, f := range files {
 		w, ok := wanted[f.RelPath]
 		if !ok {
 			return "the target reported a file the job does not have"
@@ -767,15 +812,24 @@ func copyResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) str
 			return "the target reported a file twice"
 		}
 		seen[f.RelPath] = struct{}{}
-		if f.Size != w.size {
-			return "the target reported a different file size"
+		if msg := copyFileMismatch(f, w); msg != "" {
+			return msg
 		}
-		if w.sha256 != "" && f.SHA256 != w.sha256 {
-			return "the target reported a SHA-256 other than the manifest's"
-		}
-		if w.sha256 == "" && f.SHA256 != "" && !validStorageSHA256(f.SHA256) {
-			return "the target reported an invalid SHA-256"
-		}
+	}
+	return ""
+}
+
+// copyFileMismatch compares one reported file's size and SHA-256 with the
+// wanted ones ("" when they agree).
+func copyFileMismatch(f AgentFileSpecDTO, w copyWantedFile) string {
+	if f.Size != w.size {
+		return "the target reported a different file size"
+	}
+	if w.sha256 != "" && f.SHA256 != w.sha256 {
+		return "the target reported a SHA-256 other than the manifest's"
+	}
+	if w.sha256 == "" && f.SHA256 != "" && !validStorageSHA256(f.SHA256) {
+		return "the target reported an invalid SHA-256"
 	}
 	return ""
 }
