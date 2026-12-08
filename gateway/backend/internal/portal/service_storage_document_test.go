@@ -167,7 +167,11 @@ func TestRecordTransferReportIgnoresForeignAndFinishedJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep := AgentTransferReport{Jobs: []AgentTransferJobReport{
-		{JobID: "job_mine", Phase: "done", Result: &AgentTransferJobResult{Path: "p"}},
+		// An upload's done result must name exactly its snapshot's files
+		// (recordUploadOutcome); Path rides along into the stored result.
+		{JobID: "job_mine", Phase: "done", Result: &AgentTransferJobResult{Path: "p", Files: []AgentFileSpecDTO{
+			{RelPath: "a.gguf", Size: 10, SHA256: strings.Repeat("a", 64)}, {RelPath: "b.gguf", Size: 20, SHA256: strings.Repeat("b", 64)},
+		}}},
 		{JobID: "job_foreign", Phase: "done"},
 		{JobID: "job_done", Phase: "done"},
 		{JobID: "job_unknown", Phase: "done"},

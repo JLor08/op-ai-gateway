@@ -49,6 +49,9 @@ type API interface {
 	DeleteStoragePackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
 	StorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
 	CancelStorageJob(context.Context, auth.Token, string) error
+	CreateStorageUpload(context.Context, auth.Token, string, CreateStorageUploadRequest) (StorageUploadDTO, error)
+	StorageUploadTarget(context.Context, auth.Token, string, string) (StorageListenerTarget, error)
+	NoteUploadChunk(string, time.Time)
 	ResourceGroupStorageProvisionsView(context.Context, auth.Token, string) ([]ResourceGroupProvisionDTO, error)
 	SetResourceGroupStorageProvisions(context.Context, auth.Token, string, []routing.ResourceGroupProvision) error
 	AnthropicPromptCachingEnabled(context.Context) bool

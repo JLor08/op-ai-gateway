@@ -539,15 +539,10 @@ func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.Storag
 	return nil
 }
 
-// The two handlers below finish the job with the reported state and error and
-// republish the document; the package-state handling of each kind is added by
-// the upload and import tasks (the delete handler lives in
-// service_storage_catalog.go).
-
-func (s *Service) recordUploadOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
-	return s.finishStorageJob(ctx, job, out)
-}
-
+// recordHFImportOutcome finishes the job with the reported state and error and
+// republishes the document; the package-state handling is added by the import
+// task (the upload handler lives in service_storage_uploads.go, the delete
+// handler in service_storage_catalog.go).
 func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
 	return s.finishStorageJob(ctx, job, out)
 }
@@ -699,28 +694,38 @@ type StorageAgentStatusDTO struct {
 // storageStatus derives srv's storage status from the declared features and
 // the stored capabilities. A read error counts as "no capabilities".
 func (s *Service) storageStatus(ctx context.Context, srv routing.AIServer) StorageAgentStatusDTO {
+	st, err := s.storageStatusErr(ctx, srv)
+	if err != nil {
+		slog.Warn("storage status: capabilities read failed", "server_id", srv.ID, "err", err)
+	}
+	return st
+}
+
+// storageStatusErr is storageStatus with the capabilities read error
+// returned (with the status known without the capabilities), for a caller
+// that must not treat a transient failure as "no capabilities".
+func (s *Service) storageStatusErr(ctx context.Context, srv routing.AIServer) (StorageAgentStatusDTO, error) {
 	var st StorageAgentStatusDTO
 	if !srv.HasRole(routing.ServerRoleStorage) {
-		return st
+		return st, nil
 	}
 	st.Declared = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureStorageRole)
 	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
 	if err != nil {
-		slog.Warn("storage status: capabilities read failed", "server_id", srv.ID, "err", err)
-		return st
+		return st, err
 	}
 	if !ok || caps.StorageJSON == "" {
-		return st
+		return st, nil
 	}
 	var raw StorageCaps
 	if err := json.Unmarshal([]byte(caps.StorageJSON), &raw); err != nil {
-		return st
+		return st, nil
 	}
 	st.BinariesDir, st.ModelsDir = raw.BinariesDir, raw.ModelsDir
 	st.Listening, st.TLS, st.HFTokenConfigured = raw.Listening, raw.TLS, raw.HFTokenConfigured
 	st.ListenPort, st.MaxConcurrentTransfers, st.MaxTransferMbps = raw.ListenPort, raw.MaxConcurrentTransfers, raw.MaxTransferMbps
 	st.Effective = st.Declared && (st.BinariesDir || st.ModelsDir)
-	return st
+	return st, nil
 }
 
 // StorageJobProgressDTO is the live progress of a running storage job, kept by

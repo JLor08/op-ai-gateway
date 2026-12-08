@@ -215,7 +215,12 @@ func netbirdPingServerGroupIDs(servers []routing.AIServer, allowAll bool) []stri
 // and the health probe, which drops the app entirely). Both ports are kept open
 // so a later revert back to Port has no policy-lag reachability window; opening
 // the local plaintext Port is harmless (the app binds it locally either way).
-func activePortStrings(apps []routing.Application) []string {
+//
+// extra are further ports the gateway must reach on the server (the storage
+// listener of a server with an effective storage role, needed for uploads
+// under deny-by-default); they are merged into the same sorted, deduplicated
+// set.
+func activePortStrings(apps []routing.Application, extra ...int) []string {
 	seen := map[int]struct{}{}
 	nums := make([]int, 0, len(apps))
 	add := func(port int) {
@@ -237,6 +242,11 @@ func activePortStrings(apps []routing.Application) []string {
 			add(a.ProxyListenPort)
 		}
 	}
+	for _, p := range extra {
+		if p <= 65535 {
+			add(p)
+		}
+	}
 	sort.Ints(nums)
 	out := make([]string, 0, len(nums))
 	for _, n := range nums {
@@ -251,13 +261,26 @@ func activePortStrings(apps []routing.Application) []string {
 // MUST skip the server and keep its current policy, NOT treat it as "no active ports"
 // (which would delete a healthy policy). ok=true with an empty slice is a genuine
 // "no active apps" and DOES trigger the delete branch.
-func (s *Service) activeAppPorts(ctx context.Context, serverID string) ([]string, bool) {
-	apps, err := s.routes.ApplicationsByServer(ctx, serverID)
+//
+// A server with an effective storage role also gets its reported storage listener
+// port (gateway -> storage listener, the upload path); a failed capabilities read
+// is a store error like a failed application read.
+func (s *Service) activeAppPorts(ctx context.Context, server routing.AIServer) ([]string, bool) {
+	apps, err := s.routes.ApplicationsByServer(ctx, server.ID)
 	if err != nil {
-		slog.Debug("policy reconcile: list apps", "server_id", serverID, "error", err)
+		slog.Debug("policy reconcile: list apps", "server_id", server.ID, "error", err)
 		return nil, false
 	}
-	return activePortStrings(apps), true
+	st, err := s.storageStatusErr(ctx, server)
+	if err != nil {
+		slog.Debug("policy reconcile: storage capabilities", "server_id", server.ID, "error", err)
+		return nil, false
+	}
+	var extra []int
+	if st.Effective && st.ListenPort > 0 {
+		extra = append(extra, st.ListenPort)
+	}
+	return activePortStrings(apps, extra...), true
 }
 
 // netbirdGroupRefIDs extracts the group-ID strings from a list of read-shape group
@@ -387,7 +410,7 @@ func (s *Service) reconcileServerPolicyWith(ctx context.Context, ncfg netbird.Co
 			break
 		}
 	}
-	ports, ok := s.activeAppPorts(ctx, server.ID)
+	ports, ok := s.activeAppPorts(ctx, server)
 	if !ok {
 		// A transient ApplicationsByServer error must NOT tear down a healthy policy
 		// (reconcile-loop invariant: keep the resource on a transient dependency

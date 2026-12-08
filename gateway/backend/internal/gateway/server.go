@@ -926,6 +926,11 @@ type Server struct {
 	transferPush    runtimeConfigPusher
 	storageProgress storageProgressRegistry
 
+	// storageListener relays upload chunks to storage listeners; built on
+	// first use (storageListenerClient), or set beforehand by a test.
+	storageListenerOnce sync.Once
+	storageListener     *storageListenerClient
+
 	// settingsVolatile mirrors ServerDeps.SettingsVolatile — the volatile flag the
 	// subscription dispatch path passes to vendorauth.SealTokenSet when it reseals
 	// a refreshed OAuth token (enc: with a cipher, plain: on the keyless memory

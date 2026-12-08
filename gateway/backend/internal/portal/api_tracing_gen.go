@@ -675,6 +675,18 @@ func (_d *APIWithTracing) CreateServiceToken(ctx context.Context, t1 auth.Token,
 	return _d.API.CreateServiceToken(ctx, t1, s1, c2)
 }
 
+func (_d *APIWithTracing) CreateStorageUpload(ctx context.Context, t1 auth.Token, s1 string, c2 CreateStorageUploadRequest) (s2 StorageUploadDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateStorageUpload")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateStorageUpload(ctx, t1, s1, c2)
+}
+
 func (_d *APIWithTracing) CreateToken(ctx context.Context, t1 auth.Token, c2 CreateTokenRequest) (c3 CreateTokenResponse, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateToken")
 	defer span.End()
@@ -1705,6 +1717,11 @@ func (_d *APIWithTracing) NetbirdTokenStatus(ctx context.Context) (n1 NetbirdTok
 		}
 	}()
 	return _d.API.NetbirdTokenStatus(ctx)
+}
+
+func (_d *APIWithTracing) NoteUploadChunk(s1 string, t1 time.Time) {
+	_d.API.NoteUploadChunk(s1, t1)
+	return
 }
 
 func (_d *APIWithTracing) NotifyClustersOfServer(ctx context.Context, s1 string) {
@@ -2904,6 +2921,18 @@ func (_d *APIWithTracing) StorageJobs(ctx context.Context, t1 auth.Token, s1 str
 		}
 	}()
 	return _d.API.StorageJobs(ctx, t1, s1, b1, i1)
+}
+
+func (_d *APIWithTracing) StorageUploadTarget(ctx context.Context, t1 auth.Token, s1 string, s2 string) (s3 StorageListenerTarget, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.StorageUploadTarget")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.StorageUploadTarget(ctx, t1, s1, s2)
 }
 
 func (_d *APIWithTracing) StorageVisibleServerIDs(ctx context.Context, t1 auth.Token) (m1 map[string]bool, err error) {
