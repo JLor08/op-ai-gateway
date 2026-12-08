@@ -26,33 +26,13 @@ import {
   type StorageModelCategory,
   type StorageUploadRequest,
 } from '../api';
-import type { MessageKey, PortalApi, Translation } from './shared/types';
+import type { PortalApi, Translation } from './shared/types';
 import { formatPortalError } from './shared/format';
-import { packageNameFromArchive } from './storagePackageName';
+import { formatBytes } from './shared/formatBytes';
+import { STORAGE_CATEGORY_LABEL, packageNameFromArchive, safeSegment } from './storagePackageName';
 
 const MAX_MODEL_FILES = 64;
 
-const CATEGORY_LABEL: Record<StorageModelCategory, MessageKey> = {
-  chat: 'storageCategoryChat',
-  embedding: 'storageCategoryEmbedding',
-  reranker: 'storageCategoryReranker',
-  image: 'storageCategoryImage',
-  asr: 'storageCategoryAsr',
-  tts: 'storageCategoryTts',
-  other: 'storageCategoryOther',
-};
-
-// The safe-segment rule the gateway and agent enforce (name, version, rel_path
-// segments): 1..128 of [A-Za-z0-9._-], no leading or trailing dot. Reserved
-// Windows device names are left to the server's answer.
-const SAFE_SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
-// Windows reserved device names, with or without an extension, any case
-// (mirrors routing.ValidStorageSegment).
-const RESERVED_DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
-function safeSegment(v: string): boolean {
-  if (!SAFE_SEGMENT.test(v) || v.endsWith('.')) return false;
-  return !RESERVED_DEVICE.test(v.split('.')[0]);
-}
 const SHA256 = /^[0-9a-f]{64}$/;
 function shaInvalid(v: string | undefined): boolean {
   const x = (v ?? '').trim().toLowerCase();
@@ -75,18 +55,6 @@ export type StorageUploadDialogProps = Readonly<{
   // Replaceable in tests (backoff waits).
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }>;
-
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
-  let v = n / 1024;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v.toFixed(v < 10 ? 2 : 1)} ${units[i]}`;
-}
 
 export function StorageUploadDialog({
   serverId,
@@ -327,7 +295,7 @@ export function StorageUploadDialog({
             >
               {STORAGE_MODEL_CATEGORIES.map((c) => (
                 <MenuItem key={c} value={c}>
-                  {t[CATEGORY_LABEL[c]]}
+                  {t[STORAGE_CATEGORY_LABEL[c]]}
                 </MenuItem>
               ))}
             </TextField>

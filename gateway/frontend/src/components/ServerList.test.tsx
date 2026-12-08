@@ -369,6 +369,29 @@ function baseServerListApi(): ServerListApi {
     runtimeSpec: vi.fn(async () => defaultRuntimeSpec()),
     runtimeWarnings: vi.fn(async () => ({ warnings: [] })),
     serverAdminGroupCandidates: vi.fn(async () => []),
+    getStorageCatalog: vi.fn(async () => ({
+      packages: [],
+      can_manage: false,
+      status: {
+        effective: true,
+        declared: true,
+        binaries_dir: true,
+        models_dir: true,
+        listening: true,
+        tls: false,
+        hf_token_configured: false,
+        listen_port: 0,
+        max_concurrent_transfers: 0,
+        max_transfer_mbps: 0,
+      },
+    })),
+    deleteStoragePackage: vi.fn(),
+    createStorageUpload: vi.fn(),
+    cancelStorageJob: vi.fn(async () => undefined),
+    requestHFListing: vi.fn(),
+    getHFListing: vi.fn(),
+    createHFImport: vi.fn(),
+    listStorageJobs: vi.fn(async () => []),
     serverAvailability: vi.fn(async () => ({ points: [], from: '', to: '' })),
     serverHardware: vi.fn(async () => ({ available: false })),
     serverPerfHistory: vi.fn(async () => ({ points: [], from: '', to: '' })),
@@ -3642,6 +3665,16 @@ describe('ServerList storage section and roles', () => {
     expect(screen.getByRole('button', { name: t.serverAvailability })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: t.serverHardware })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: t.serverResourceGroupsAction })).toBeInTheDocument();
+  });
+
+  it('offers the catalog and jobs views for a storage-role server only', async () => {
+    renderStorage({}, [storageServer]);
+    await screen.findByText('Server stor');
+    fireEvent.click(screen.getByRole('button', { name: t.storageActionJobs }));
+    expect(await screen.findByText(t.storageJobsNoneActive)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: t.back }));
+    fireEvent.click(await screen.findByRole('button', { name: t.storageActionCatalog }));
+    expect(await screen.findByText(t.storageCatalogEmpty)).toBeInTheDocument();
   });
 
   it('keeps the Applications and Benchmark actions for a server that also has the ai role', async () => {

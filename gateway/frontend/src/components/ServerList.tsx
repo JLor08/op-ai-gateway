@@ -33,6 +33,8 @@ import EditIcon from '@mui/icons-material/Edit';
 import DeleteIcon from '@mui/icons-material/Delete';
 import MemoryIcon from '@mui/icons-material/Memory';
 import LayersIcon from '@mui/icons-material/Layers';
+import InventoryIcon from '@mui/icons-material/Inventory2';
+import WorkHistoryIcon from '@mui/icons-material/WorkHistory';
 import type {
   AdminGroupCandidate,
   AdminUser,
@@ -58,6 +60,8 @@ import { MultiSelectField } from './shared/MultiSelectField';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { SecretReveal } from './shared/SecretReveal';
 import { Breadcrumbs } from './shared/Breadcrumbs';
+import { StorageCatalogSection } from './StorageCatalogSection';
+import { StorageJobsSection } from './StorageJobsSection';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
 import type { RowAction } from './shared/RowActionsMenu';
 import { useToast } from './shared/ToastProvider';
@@ -297,7 +301,9 @@ type Mode =
   | { kind: 'availability'; server: PortalServer }
   | { kind: 'hardware'; server: PortalServer }
   | { kind: 'resourceGroups'; server: PortalServer }
-  | { kind: 'benchmark'; server: PortalServer };
+  | { kind: 'benchmark'; server: PortalServer }
+  | { kind: 'catalog'; server: PortalServer }
+  | { kind: 'storageJobs'; server: PortalServer };
 
 const SERVER_ROLES: ServerRole[] = ['ai', 'storage'];
 
@@ -431,6 +437,15 @@ export function ServerList({
     | 'startRuntime'
     | 'stopRuntime'
     | 'serverAdminGroupCandidates'
+    // Storage catalog, Hugging Face import and storage jobs (Task 14).
+    | 'getStorageCatalog'
+    | 'deleteStoragePackage'
+    | 'createStorageUpload'
+    | 'cancelStorageJob'
+    | 'requestHFListing'
+    | 'getHFListing'
+    | 'createHFImport'
+    | 'listStorageJobs'
     | 'serverAvailability'
     | 'serverHardware'
     // #434: the runtime screen's legacy GPU vendor note.
@@ -1227,6 +1242,22 @@ export function ServerList({
           } as RowAction,
         ]
       : []),
+    ...(rolesOf(server).includes('storage')
+      ? [
+          {
+            key: 'catalog',
+            label: t.storageActionCatalog,
+            icon: <InventoryIcon fontSize="small" />,
+            onClick: () => setMode({ kind: 'catalog', server }),
+          } as RowAction,
+          {
+            key: 'storage-jobs',
+            label: t.storageActionJobs,
+            icon: <WorkHistoryIcon fontSize="small" />,
+            onClick: () => setMode({ kind: 'storageJobs', server }),
+          } as RowAction,
+        ]
+      : []),
     {
       key: 'agent',
       label: t.agentToken,
@@ -1322,6 +1353,31 @@ export function ServerList({
         onServerRefresh={refreshServers}
         trail={[{ label: sectionTitle, onClick: () => setMode('list') }]}
       />
+    );
+  }
+
+  // Storage catalog and storage jobs sub-views for one storage-role server.
+  if (typeof mode !== 'string' && (mode.kind === 'catalog' || mode.kind === 'storageJobs')) {
+    const server = servers.find((s) => s.id === mode.server.id) ?? mode.server;
+    return (
+      <>
+        <Breadcrumbs
+          ariaLabel={t.breadcrumb}
+          backLabel={t.back}
+          items={[{ label: sectionTitle, onClick: () => setMode('list') }, { label: server.name }]}
+        />
+        {mode.kind === 'catalog' ? (
+          <StorageCatalogSection key={`catalog-${server.id}`} t={t} api={api} server={server} />
+        ) : (
+          <StorageJobsSection
+            key={`jobs-${server.id}`}
+            t={t}
+            api={api}
+            serverId={server.id}
+            scope="storage"
+          />
+        )}
+      </>
     );
   }
 
@@ -1893,7 +1949,7 @@ export function ServerList({
           columns={columns}
           rowKey={(s) => s.id}
           actions={rowActions}
-          maxInlineActions={9}
+          maxInlineActions={isStorage ? 11 : 9}
           storageKey={isStorage ? 'op.storageServers' : 'op.servers'}
           minWidth={860}
           labels={listTableLabels(t)}

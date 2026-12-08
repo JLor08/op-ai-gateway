@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { StorageJobsSection } from './StorageJobsSection';
+import { messages } from '../i18n';
+import type { StorageJob } from '../api';
+
+const t = messages.de;
+afterEach(cleanup);
+
+function job(over: Partial<StorageJob>): StorageJob {
+  return {
+    id: 'j1',
+    kind: 'upload',
+    state: 'running',
+    initiated_by: 'u1',
+    initiated_by_name: 'Ada',
+    source_server_id: '',
+    target_server_id: 'srv_1',
+    package_id: 'p1',
+    error_code: '',
+    error_message: '',
+    package: { name: 'qwen', category: 'chat' },
+    bytes_total: 100,
+    created_at: '2026-01-01T00:00:00Z',
+    started_at: null,
+    finished_at: null,
+    ...over,
+  };
+}
+
+const progress = {
+  phase: 'transferring',
+  bytes_done: 1024,
+  bytes_total: 4096,
+  rate_bps: 2048,
+  eta_seconds: 90,
+  current_file: 'm.gguf',
+  updated_at: '2026-01-01T00:00:00Z',
+};
+
+describe('StorageJobsSection', () => {
+  it('renders progress, and stops polling once nothing is active', async () => {
+    const active = [job({ progress })];
+    const listStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? active.splice(0, active.length) : [],
+    );
+    // First poll wait: let the test decide when it ends.
+    let tick: () => void = () => undefined;
+    const sleep = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          tick = resolve;
+        }),
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="srv_1"
+        scope="storage"
+        sleep={sleep}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-j1');
+    expect(row).toHaveTextContent('qwen');
+    expect(row).toHaveTextContent(t.storageJobPhaseTransferring);
+    expect(row).toHaveTextContent('1.00 KiB / 4.00 KiB');
+    expect(row).toHaveTextContent('2.00 KiB/s');
+    expect(row).toHaveTextContent('1:30');
+    expect(row).toHaveTextContent('m.gguf');
+    expect(sleep).toHaveBeenCalledWith(1000, expect.anything());
+    const before = listStorageJobs.mock.calls.length;
+    await act(async () => {
+      tick();
+    });
+    // The second poll sees no active job and ends the loop.
+    await screen.findByText(t.storageJobsNoneActive);
+    const after = listStorageJobs.mock.calls.length;
+    expect(after).toBeGreaterThan(before);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops polling on unmount', async () => {
+    const listStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? [job({ progress })] : [],
+    );
+    let release: () => void = () => undefined;
+    const sleep = vi.fn(
+      (_ms: number, signal: AbortSignal) =>
+        new Promise<void>((resolve, reject) => {
+          release = resolve;
+          signal.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    );
+    const { unmount } = render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="s"
+        scope="storage"
+        sleep={sleep}
+      />,
+    );
+    await waitFor(() => expect(sleep).toHaveBeenCalledTimes(1));
+    const calls = listStorageJobs.mock.calls.length;
+    unmount();
+    release();
+    await Promise.resolve();
+    expect(listStorageJobs.mock.calls.length).toBe(calls);
+  });
+
+  it('cancels an active job', async () => {
+    const cancelStorageJob = vi.fn(async () => undefined);
+    const listStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? [job({ progress })] : [],
+    );
+    const sleep = vi.fn(() => new Promise<void>(() => undefined));
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob } as never}
+        serverId="s"
+        scope="storage"
+        sleep={sleep}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: t.storageJobsCancel }));
+    await waitFor(() => expect(cancelStorageJob).toHaveBeenCalledWith('j1'));
+  });
+
+  it('shows the history with localized errors and loads more', async () => {
+    const hist = (n: number) =>
+      Array.from({ length: n }, (_, i) =>
+        job({
+          id: `h${i}`,
+          state: 'failed',
+          error_code: 'job.cancelled_installed',
+          package: { name: `pkg${i}` },
+        }),
+      );
+    const listStorageJobs = vi.fn(
+      async (_id: string, opts: { active?: boolean; limit?: number } = {}) =>
+        opts.active ? [] : hist(opts.limit ?? 0),
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="s"
+        scope="storage"
+      />,
+    );
+    expect((await screen.findAllByText(t.errorJobCancelledInstalled)).length).toBe(50);
+    fireEvent.click(screen.getByRole('button', { name: t.storageJobsLoadMore }));
+    await waitFor(() => expect(screen.getAllByText(t.errorJobCancelledInstalled).length).toBe(100));
+  });
+});
