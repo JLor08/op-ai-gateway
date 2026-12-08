@@ -255,9 +255,6 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 	}
 	rels := make([]string, 0, len(p.Files))
 	for _, f := range p.Files {
-		if !pkgfmt.ValidRelPath(f.RelPath) {
-			return invalid("invalid file path")
-		}
 		if f.Size <= 0 || f.Size > maxUploadFileSize {
 			return invalid("invalid file size")
 		}

@@ -277,13 +277,41 @@ func TestHFTokenNeverInReport(t *testing.T) {
 		t.Fatalf("errors: %v / %v", listErr, dlErr)
 	}
 
-	for name, text := range map[string]string{"report": string(raw), "logs": logs.String(), "list error": listErr.Error(), "download error": dlErr.Error()} {
+	// Transport failures: a closed server, and a redirect whose Location
+	// cannot be parsed (net/http embeds it in its error text).
+	closed := newHFStub(t)
+	closedURL := closed.srv.URL
+	closedHost := strings.TrimPrefix(closedURL, "http://")
+	closed.srv.Close()
+	_, _, _, closedErr := newHFClient(closedURL, "TEST_HF_TOKEN").List(context.Background(), stubRepo, "main")
+	badLoc := newHFStub(t)
+	badLoc.api = func(w http.ResponseWriter, _ *http.Request) bool {
+		w.Header().Set("Location", "http://evil.example/%zz/"+token)
+		w.WriteHeader(http.StatusFound)
+		return true
+	}
+	_, _, _, locErr := newHFClient(badLoc.srv.URL, "TEST_HF_TOKEN").List(context.Background(), stubRepo, "main")
+	var he *hfError
+	if !errors.As(closedErr, &he) || he.code != errHFUnavailable || !errors.As(locErr, &he) || he.code != errHFUnavailable {
+		t.Fatalf("transport errors: %v / %v", closedErr, locErr)
+	}
+
+	texts := map[string]string{
+		"report": string(raw), "logs": logs.String(), "list error": listErr.Error(), "download error": dlErr.Error(),
+		"closed-server error": closedErr.Error(), "bad-location error": locErr.Error(),
+	}
+	for name, text := range texts {
 		if strings.Contains(text, token) {
 			t.Errorf("%s contains the token: %s", name, text)
 		}
-		if strings.Contains(text, st.srv.URL) || strings.Contains(text, "/resolve/") {
-			t.Errorf("%s contains a URL: %s", name, text)
+		for _, u := range []string{st.srv.URL, "/resolve/", closedHost, "evil.example", strings.TrimPrefix(badLoc.srv.URL, "http://")} {
+			if strings.Contains(text, u) {
+				t.Errorf("%s contains URL or host text %q: %s", name, u, text)
+			}
 		}
+	}
+	if !strings.Contains(logs.String(), "kind=refused") {
+		t.Errorf("the closed server's failure was not classified: %s", logs.String())
 	}
 	// The token was really sent, so its absence above means something.
 	var sent bool
@@ -434,6 +462,35 @@ func TestHFDownloadRestartsOn200AndForNonLFS(t *testing.T) {
 	if len(ranges) != 2 || ranges[0] != "bytes=5-" || ranges[1] != "" {
 		t.Fatalf("ranges %q", ranges)
 	}
+
+	// A 206 that does not start at the requested offset is not appended:
+	// the file starts over (retryable), and the retry asks without a range.
+	st.resolve = func(w http.ResponseWriter, r *http.Request, f stubFile, _ int) bool {
+		if r.Header.Get("Range") == "" {
+			return false
+		}
+		w.Header().Set("Content-Range", "bytes 0-"+strconv.Itoa(len(f.content)-1)+"/"+strconv.Itoa(len(f.content)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(f.content)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(f.content)
+		return true
+	}
+	rf := openResumable(t, root, "wrong-start")
+	defer rf.Close()
+	_, _ = rf.Write(lfs.content[:100])
+	_ = rf.Checkpoint()
+	err := c.download(context.Background(), stubRepo, stubCommit, lfs.spec(), rf, func(int64) {})
+	var he *hfError
+	if !errors.As(err, &he) || !he.retryable || rf.Offset() != 0 {
+		t.Fatalf("wrong Content-Range start: err %v, offset %d", err, rf.Offset())
+	}
+	if err := c.download(context.Background(), stubRepo, stubCommit, lfs.spec(), rf, func(int64) {}); err != nil || rf.Sum() != sha(lfs.content) {
+		t.Fatalf("retry: %v", err)
+	}
+	reqs := st.reqs()
+	if r := reqs[len(reqs)-1]; r.rng != "" {
+		t.Fatalf("retry after a wrong start sent Range %q", r.rng)
+	}
 }
 
 // A stalled body (no bytes for the idle timeout) is a retryable failure, not
@@ -490,9 +547,23 @@ func TestHFImportConcurrencyIsBounded(t *testing.T) {
 	st := newHFStub(t, a)
 	release := make(chan struct{})
 	var once sync.Once
-	st.resolve = func(_ http.ResponseWriter, _ *http.Request, _ stubFile, n int) bool {
+	var mu sync.Mutex
+	first := ""
+	others := 0 // resolve requests while the first one is held
+	st.resolve = func(_ http.ResponseWriter, r *http.Request, _ stubFile, n int) bool {
 		if n == 1 {
+			mu.Lock()
+			first = r.URL.Path
+			mu.Unlock()
 			<-release
+			return false
+		}
+		select {
+		case <-release:
+		default:
+			mu.Lock()
+			others++
+			mu.Unlock()
 		}
 		return false
 	}
@@ -507,11 +578,16 @@ func TestHFImportConcurrencyIsBounded(t *testing.T) {
 		return (j1.Phase == transfer.PhaseTransferring && j2.Phase == transfer.PhaseQueued) ||
 			(j2.Phase == transfer.PhaseTransferring && j1.Phase == transfer.PhaseQueued)
 	})
-	time.Sleep(50 * time.Millisecond)
-	j1, _ := jobReport(e.s, "job-1")
-	j2, _ := jobReport(e.s, "job-2")
-	if j1.Phase == transfer.PhaseTransferring && j2.Phase == transfer.PhaseTransferring {
-		t.Fatal("two imports transfer with MaxConcurrent 1")
+	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return first != "" })
+	// Give a (wrongly) unbounded second worker every chance to reach the stub.
+	for range 20 {
+		time.Sleep(5 * time.Millisecond)
+		mu.Lock()
+		n := others
+		mu.Unlock()
+		if n != 0 {
+			t.Fatalf("%d other download(s) started while MaxConcurrent 1 was taken", n)
+		}
 	}
 	once.Do(func() { close(release) })
 	waitPhase(t, e.s, "job-1", transfer.PhaseDone)
@@ -767,6 +843,75 @@ func TestUploadMismatchingIntentFailsSession(t *testing.T) {
 			applyUploads(e.s, "e1", sess)
 			if j := waitPhase(t, e.s, "job-5", transfer.PhaseFailed, transfer.PhaseDone); j.Phase != transfer.PhaseFailed || j.ErrorCode != errUploadIOFailed {
 				t.Fatalf("report: %+v", j)
+			}
+		})
+	}
+}
+
+// M3: a delete waits for the install lock in the background; Apply returns
+// at once and the job reports queued until the delete ran.
+func TestDeleteDoesNotBlockApply(t *testing.T) {
+	s, _, mod := newTestServer(t)
+	addModel(t, s, mod, "m1", "one", map[string]int{"a": 1})
+	s.installMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		s.Apply(transfer.Document{ETag: "e", Storage: &transfer.StorageSection{Deletes: []transfer.PackageDelete{{JobID: "job-d", PackageID: "m1"}}}})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		s.installMu.Unlock()
+		t.Fatal("Apply blocked behind the install lock")
+	}
+	if j, ok := jobReport(s, "job-d"); !ok || j.Phase != transfer.PhaseQueued {
+		t.Fatalf("report while waiting: %+v", j)
+	}
+	s.installMu.Unlock()
+	waitPhase(t, s, "job-d", transfer.PhaseDone)
+	if exists(filepath.Join(mod, "chat", "one", "a")) {
+		t.Fatal("package not deleted")
+	}
+}
+
+// M4: an unreadable manifest, or one listing the file with other case,
+// keeps a matching orphan file in place.
+func TestUndoKeepsFilesOfUnreadableOrCaseVariantManifests(t *testing.T) {
+	data := []byte("abc")
+	in := installIntent{PackageID: "spk_job-u", Kind: "model", Category: "chat", Name: "qwen", Files: []intentFile{{RelPath: "a.gguf", Size: 3, SHA256: sha(data)}}}
+	raw, _ := json.Marshal(in)
+	for name, setup := range map[string]func(e *uploadEnv){
+		"unreadable manifest": func(e *uploadEnv) {
+			if err := os.WriteFile(filepath.Join(e.mod, catalogDirName, "spk_other.json"), []byte("{broken"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"case-variant claim": func(e *uploadEnv) {
+			if err := writeCatalogEntry(e.s.mod, catalogEntry{ID: "spk_other", Kind: "model", Category: "chat", Name: "qwen", Files: []catalogFile{{RelPath: "A.GGUF", Size: 3}}}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newUploadEnv(t)
+			if err := os.MkdirAll(filepath.Join(e.mod, "chat", "qwen"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(e.mod, "chat", "qwen", "a.gguf"), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(e.mod, stagingDirName, "job-u"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(e.mod, stagingDirName, "job-u", intentFileName), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			setup(e)
+			e.s.discardStaging(e.s.mod, "job-u")
+			waitFor(t, func() bool { return !exists(filepath.Join(e.mod, stagingDirName, "job-u")) })
+			if !exists(filepath.Join(e.mod, "chat", "qwen", "a.gguf")) {
+				t.Fatal("a possibly claimed file was removed")
 			}
 		})
 	}

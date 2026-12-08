@@ -434,7 +434,7 @@ func TestUploadBinaryArchiveInstalls(t *testing.T) {
 		t.Fatalf("manifest: %+v", m)
 	}
 	// The installed manifest is deletable by Task 7's rules.
-	applyDelete(e.s, "job-del", "spk_job-b")
+	applyDelete(t, e.s, "job-del", "spk_job-b")
 	if exists(filepath.Join(e.bin, "llama", "b1.zip")) {
 		t.Fatal("installed binary not deletable")
 	}

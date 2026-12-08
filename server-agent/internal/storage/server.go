@@ -74,20 +74,22 @@ type Server struct {
 	installMu sync.Mutex // see installLocked
 	space     *diskspace.Reservations
 	closing   atomic.Bool
-	wg        sync.WaitGroup // finalize, import, list and discard goroutines
+	wg        sync.WaitGroup // finalize, import, list, delete and discard goroutines
 	ctx       context.Context
 	cancel    context.CancelFunc // cancelled by Close: aborts downloads, lists, hashing
 	hf        *hfClient
 	importSem chan struct{} // MaxConcurrent transferring imports
 	listSem   chan struct{} // hfMaxListsInFlight running list requests
 
-	mu       sync.Mutex
-	firstSet bool                          // the first document has been applied
-	jobIDs   map[string]struct{}           // upload/import jobs of the last document
-	jobs     map[string]transfer.JobReport // delete outcomes of jobs still in the document
-	uploads  map[string]*uploadSession     // upload sessions of the document
-	imports  map[string]*hfImportJob       // Hugging Face imports of the document
-	lists    map[string]*hfList            // Hugging Face list requests of the document
+	mu        sync.Mutex
+	firstSet  bool                          // the first document has been applied
+	jobIDs    map[string]struct{}           // upload/import jobs of the last document
+	jobs      map[string]transfer.JobReport // delete outcomes of jobs still in the document
+	uploads   map[string]*uploadSession     // upload sessions of the document
+	imports   map[string]*hfImportJob       // Hugging Face imports of the document
+	deleting  map[string]struct{}           // deletes running in the background
+	deleteDoc map[string]struct{}           // delete job ids of the last document
+	lists     map[string]*hfList            // Hugging Face list requests of the document
 
 	scanMu   sync.Mutex // one rescan at a time: an older scan never overwrites a newer one
 	invMu    sync.Mutex
@@ -130,6 +132,8 @@ func New(opts Options) (*Server, error) {
 		jobs:      map[string]transfer.JobReport{},
 		uploads:   map[string]*uploadSession{},
 		imports:   map[string]*hfImportJob{},
+		deleting:  map[string]struct{}{},
+		deleteDoc: map[string]struct{}{},
 		lists:     map[string]*hfList{},
 		space:     diskspace.NewReservations(opts.freeSpace, opts.volumeOf),
 		ctx:       ctx,
@@ -286,8 +290,8 @@ func (s *Server) Caps() *sample.StorageCaps {
 
 // Apply adopts a transfer document: it sets up new upload sessions and
 // Hugging Face imports, ends the ones that left, starts new list requests and
-// forgets the ones that left, runs the deletes not yet answered (each under
-// the install lock), drops outcomes of jobs that left the document and
+// forgets the ones that left, starts the deletes not yet answered (in the
+// background, each under the install lock), drops outcomes of jobs that left the document and
 // manages staging hygiene. The first Apply is authoritative for staging: the
 // driver never applies before a real document is held.
 func (s *Server) Apply(doc transfer.Document) {
@@ -318,6 +322,7 @@ func (s *Server) Apply(doc transfer.Document) {
 			delete(s.jobs, id)
 		}
 	}
+	s.deleteDoc = inDoc
 	wantUp := map[string]struct{}{}
 	var fresh []transfer.UploadSession
 	for _, u := range st.Uploads {
@@ -358,10 +363,11 @@ func (s *Server) Apply(doc transfer.Document) {
 		}
 	}
 	s.applyHFListsLocked(st.HFLists)
-	var todo []transfer.PackageDelete
 	for _, d := range st.Deletes {
-		if _, done := s.jobs[d.JobID]; !done {
-			todo = append(todo, d)
+		_, done := s.jobs[d.JobID]
+		_, running := s.deleting[d.JobID]
+		if !done && !running {
+			s.spawnDeleteLocked(d)
 		}
 	}
 	s.mu.Unlock()
@@ -422,19 +428,31 @@ func (s *Server) Apply(doc transfer.Document) {
 			go s.runImport(j)
 		}
 	}
+}
 
-	changed := false
-	for _, d := range todo {
+// spawnDeleteLocked runs one delete in the background under the install
+// lock, so Apply never waits behind an install, a recovery or an undo. The
+// outcome is recorded when the job is still in the document; until then the
+// job reports queued. Called with s.mu held; after Close started nothing is
+// spawned (the next start runs the delete).
+func (s *Server) spawnDeleteLocked(d transfer.PackageDelete) {
+	if s.closing.Load() {
+		return
+	}
+	s.deleting[d.JobID] = struct{}{}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
 		var rep transfer.JobReport
 		s.installLocked(func() { rep = s.runDelete(d) })
 		s.mu.Lock()
-		s.jobs[d.JobID] = rep
+		delete(s.deleting, d.JobID)
+		if _, ok := s.deleteDoc[d.JobID]; ok {
+			s.jobs[d.JobID] = rep
+		}
 		s.mu.Unlock()
-		changed = true
-	}
-	if changed {
 		s.rescan()
-	}
+	}()
 }
 
 // Report returns the current job outcomes and the finished list results
@@ -445,6 +463,11 @@ func (s *Server) Report() transfer.Report {
 	jobs := make([]transfer.JobReport, 0, len(s.jobs)+len(s.uploads)+len(s.imports))
 	for _, j := range s.jobs {
 		jobs = append(jobs, j)
+	}
+	for id := range s.deleting {
+		if _, ok := s.deleteDoc[id]; ok {
+			jobs = append(jobs, transfer.JobReport{JobID: id, Phase: transfer.PhaseQueued})
+		}
 	}
 	sessions := make([]*uploadSession, 0, len(s.uploads))
 	for _, u := range s.uploads {

@@ -591,6 +591,41 @@ func (s *Server) discardStaging(root *os.Root, jobID string) {
 	}()
 }
 
+// claimedPaths returns every file path (root-relative, lower-cased, as the
+// volume may be case-insensitive) that a manifest in root lists. ok is false
+// when any manifest cannot be read or validated: its files are unknown, so
+// nothing may be treated as unclaimed.
+func claimedPaths(root *os.Root) (map[string]struct{}, bool) {
+	d, err := root.Open(catalogDirName)
+	if err != nil {
+		return nil, false
+	}
+	names, err := d.Readdirnames(-1)
+	_ = d.Close()
+	if err != nil {
+		return nil, false
+	}
+	claimed := map[string]struct{}{}
+	for _, n := range names {
+		id, isManifest := strings.CutSuffix(n, ".json")
+		if !isManifest {
+			continue // temp files of an atomic write
+		}
+		e, ok, err := readCatalogEntry(root, id)
+		if err != nil || !ok {
+			return nil, false
+		}
+		_, rels, valid := e.fileRels()
+		if !valid {
+			return nil, false
+		}
+		for _, r := range rels {
+			claimed[strings.ToLower(r)] = struct{}{}
+		}
+	}
+	return claimed, true
+}
+
 // undoIntent removes the layout files a staging directory's intent moved
 // into place. It reports false when Close aborted it (staging is kept).
 // Runs under installLocked.
@@ -619,18 +654,12 @@ func (s *Server) undoIntent(root *os.Root, jobID string) bool {
 		}
 		dests = append(dests, path.Join(pkgDir, f.RelPath))
 	}
-	claimed := map[string]struct{}{}
-	for _, e := range listCatalog(root) {
-		_, rels, ok := e.fileRels()
-		if !ok {
-			continue
-		}
-		for _, r := range rels {
-			claimed[r] = struct{}{}
-		}
+	claimed, ok := claimedPaths(root)
+	if !ok {
+		return true
 	}
 	for _, d := range dests {
-		if _, ok := claimed[d]; ok {
+		if _, ok := claimed[strings.ToLower(d)]; ok {
 			return true
 		}
 	}

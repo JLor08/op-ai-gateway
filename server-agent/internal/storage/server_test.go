@@ -80,8 +80,12 @@ func TestInventoryReportsMissingAndTruncated(t *testing.T) {
 	}
 }
 
-func applyDelete(s *Server, job, pkg string) {
+// applyDelete applies a document holding one delete and waits for its
+// outcome (deletes run in the background).
+func applyDelete(t *testing.T, s *Server, job, pkg string) {
+	t.Helper()
 	s.Apply(transfer.Document{ETag: "e", Storage: &transfer.StorageSection{Deletes: []transfer.PackageDelete{{JobID: job, PackageID: pkg}}}})
+	waitPhase(t, s, job, transfer.PhaseDone, transfer.PhaseFailed)
 }
 
 func TestDeleteRemovesOnlyManifestFiles(t *testing.T) {
@@ -89,7 +93,7 @@ func TestDeleteRemovesOnlyManifestFiles(t *testing.T) {
 	addModel(t, s, mod, "m1", "one", map[string]int{"a.gguf": 5, "sub/b.bin": 5})
 	foreign := filepath.Join(mod, "chat", "one", "keep.txt")
 	write(t, foreign, 1)
-	applyDelete(s, "job-1", "m1")
+	applyDelete(t, s, "job-1", "m1")
 	if _, err := os.Stat(foreign); err != nil {
 		t.Fatalf("foreign file removed: %v", err)
 	}
@@ -111,7 +115,7 @@ func TestDeleteRemovesEmptyDirsUpToBoundary(t *testing.T) {
 	s, _, mod := newTestServer(t)
 	addModel(t, s, mod, "m1", "one", map[string]int{"a/b/c.bin": 5})
 	write(t, filepath.Join(mod, "chat", "other", "x"), 1)
-	applyDelete(s, "job-1", "m1")
+	applyDelete(t, s, "job-1", "m1")
 	if _, err := os.Lstat(filepath.Join(mod, "chat", "one")); err == nil {
 		t.Fatal("package dir survived")
 	}
@@ -130,7 +134,7 @@ func TestDeleteBinaryPackage(t *testing.T) {
 	if err := writeCatalogEntry(s.bin, catalogEntry{ID: "b1", Kind: "binary", Name: "llama.cpp", Version: "b1", ArchiveFormat: "zip", Files: []catalogFile{{RelPath: "b1.zip"}}}); err != nil {
 		t.Fatal(err)
 	}
-	applyDelete(s, "job-1", "b1")
+	applyDelete(t, s, "job-1", "b1")
 	if _, err := os.Stat(filepath.Join(bin, "llama.cpp", "b1.zip")); err == nil {
 		t.Fatal("b1 survived")
 	}
@@ -141,13 +145,13 @@ func TestDeleteBinaryPackage(t *testing.T) {
 
 func TestDeleteUnknownPackageIsDone(t *testing.T) {
 	s, _, _ := newTestServer(t)
-	applyDelete(s, "job-1", "ghost")
+	applyDelete(t, s, "job-1", "ghost")
 	r := s.Report()
 	if len(r.Jobs) != 1 || r.Jobs[0].Phase != transfer.PhaseDone {
 		t.Fatalf("report: %+v", r)
 	}
 	// An invalid id fails rather than touching a path.
-	applyDelete(s, "job-2", "../x")
+	applyDelete(t, s, "job-2", "../x")
 	found := false
 	for _, j := range s.Report().Jobs {
 		if j.JobID == "job-2" {
@@ -175,7 +179,7 @@ func TestDeleteRefusesTamperedManifest(t *testing.T) {
 	if err := writeCatalogEntry(s.mod, e); err != nil {
 		t.Fatal(err)
 	}
-	applyDelete(s, "job-1", "evil")
+	applyDelete(t, s, "job-1", "evil")
 	if r := s.Report(); len(r.Jobs) != 1 || r.Jobs[0].Phase != transfer.PhaseFailed {
 		t.Fatalf("tampered manifest not refused: %+v", r)
 	}
@@ -233,7 +237,7 @@ func TestDeleteRefusesBinaryManifestNotPinnedToItsArchive(t *testing.T) {
 		if err := writeCatalogEntry(s.bin, e); err != nil {
 			t.Fatal(err)
 		}
-		applyDelete(s, "sjb_"+c.id, c.id)
+		applyDelete(t, s, "sjb_"+c.id, c.id)
 		r := s.Report()
 		if len(r.Jobs) != 1 || r.Jobs[0].JobID != "sjb_"+c.id || r.Jobs[0].Phase != transfer.PhaseFailed {
 			t.Errorf("%s: %+v", c.id, r.Jobs)

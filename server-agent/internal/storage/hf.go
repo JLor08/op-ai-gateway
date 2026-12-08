@@ -5,6 +5,8 @@ package storage
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -155,6 +158,13 @@ func newHFClient(endpoint, tokenEnv string) *hfClient {
 // checkHFRedirect caps redirects, refuses leaving https and drops the
 // Authorization header whenever the target host differs from the original
 // request's host (net/http keeps it for a subdomain such as a CDN host).
+//
+// A redirect may otherwise target any host the configured endpoint names,
+// including loopback or link-local ones; such a request carries no token.
+// This is residual risk accepted because the endpoint is trusted
+// configuration: a download is bounded by the listed size and verified by
+// its hash before anything enters the layout, and a listing only reports
+// file names, sizes and ids.
 func checkHFRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= hfMaxRedirects {
 		return hfFail(errHFBadResponse, "too many redirects")
@@ -199,14 +209,40 @@ func (c *hfClient) do(req *http.Request) (*http.Response, error) {
 	if ctxErr := req.Context().Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
-	// The url.Error carries the URL; only its cause is logged.
-	cause := err
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		cause = ue.Err
-	}
-	slog.Warn("storage: hugging face request failed", "error", cause)
+	// Only a classification is logged: the url.Error carries the URL, and
+	// some causes embed URL text (a malformed Location header) or the
+	// address.
+	slog.Warn("storage: hugging face request failed", "kind", transportKind(err))
 	return nil, hfRetryable(errHFUnavailable, "hugging face could not be reached")
+}
+
+// transportKind classifies a transport failure without any of its text:
+// timeout, dns, tls, refused, reset, the net.OpError operation, or other.
+func transportKind(err error) string {
+	var dnsErr *net.DNSError
+	var certErr *tls.CertificateVerificationError
+	var hostErr x509.HostnameError
+	var authErr x509.UnknownAuthorityError
+	var invalidErr x509.CertificateInvalidError
+	var recErr tls.RecordHeaderError
+	var opErr *net.OpError
+	var ne net.Error
+	switch {
+	case errors.As(err, &dnsErr):
+		return "dns"
+	case errors.As(err, &certErr), errors.As(err, &hostErr), errors.As(err, &authErr),
+		errors.As(err, &invalidErr), errors.As(err, &recErr):
+		return "tls"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "refused"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "reset"
+	case errors.As(err, &ne) && ne.Timeout():
+		return "timeout"
+	case errors.As(err, &opErr):
+		return opErr.Op
+	}
+	return "other"
 }
 
 // statusError maps a non-success HTTP status to an hfError. The body is
@@ -375,8 +411,11 @@ func hfFileOf(e hfTreeEntry) (transfer.HFFileSpec, bool) {
 }
 
 // nextPage returns the rel="next" target of a Link header, resolved against
-// the current page; "" when there is none. A next page on another scheme or
-// host than the endpoint is refused: the token would follow it.
+// the current page as requested (not a redirect target); "" when there is
+// none. A next page on another scheme or host than the endpoint is refused:
+// the token would follow it. A mirror endpoint that passes upstream Link
+// headers through (pointing at huggingface.co) is therefore unsupported for
+// repositories longer than one page.
 func (c *hfClient) nextPage(current, link string) (string, error) {
 	for _, part := range strings.Split(link, ",") {
 		part = strings.TrimSpace(part)
