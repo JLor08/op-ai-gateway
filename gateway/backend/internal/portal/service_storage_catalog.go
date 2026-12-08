@@ -18,7 +18,8 @@ var (
 	// storage server they may see.
 	ErrStorageManageForbidden = errors.New("storage.manage_forbidden")
 	// ErrStoragePackageBusy is a delete of a package that is being ingested or
-	// is already being deleted.
+	// is already being deleted, or an upload that would replace a package
+	// that is being deleted.
 	ErrStoragePackageBusy = errors.New("storage.package_busy")
 )
 
@@ -143,9 +144,11 @@ func storagePackageDTO(p routing.StoragePackage) StoragePackageDTO {
 }
 
 // DeleteStoragePackage removes a package from a storage server. A failed
-// package has nothing on disk and is removed at once; a ready or missing one
-// becomes deleting and a storage_delete job asks the agent to remove it. The
-// job's snapshot is the package as it was, plus the state to return to.
+// package has nothing on disk and is removed at once, except a rejected
+// upload (upload.result_mismatch: the agent installed its files, R30); that
+// one, like a ready or missing package, becomes deleting and a storage_delete
+// job asks the agent to remove it. The job's snapshot is the package as it
+// was, plus the state to return to.
 func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token, serverID, packageID string) (StorageJobDTO, error) {
 	srv, err := s.authorizeStorageManage(ctx, principal, serverID)
 	if err != nil {
@@ -197,7 +200,7 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 		InitiatedBy: principal.UserID, SourceServerID: srv.ID, PackageID: pkg.ID,
 		PackageSnapshot: string(raw), BytesTotal: pkg.SizeBytes, CreatedAt: now, StartedAt: &now,
 	}
-	if pkg.State == routing.StoragePackageFailed {
+	if pkg.State == routing.StoragePackageFailed && pkg.Error != StorageErrUploadResultMismatch {
 		// Nothing on disk: keep a finished job as the audit trail first, then
 		// remove the row (a failure in between leaves a failed row to delete again).
 		job.State, job.FinishedAt = routing.StorageJobDone, &now
@@ -215,7 +218,11 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 	if err := s.routes.CreateStorageJob(ctx, job); err != nil {
 		return StorageJobDTO{}, err
 	}
-	if err := s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, ""); err != nil {
+	keepErr := "" // a failed package keeps its error for the restore
+	if prev == routing.StoragePackageFailed {
+		keepErr = pkg.Error
+	}
+	if err := s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, keepErr); err != nil {
 		if ferr := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobFailed, now, storageErrJobFailed, "the package could not be marked deleting", ""); ferr != nil {
 			slog.Error("storage delete: finishing the job of an unmarked package failed", "job_id", job.ID, "err", ferr)
 		}
@@ -294,7 +301,9 @@ func (s *Service) settleDeleteOutcomeLocked(ctx context.Context, job routing.Sto
 // inventory yet: missing, until the next one confirms the files). The delete
 // may have removed some files before it failed or was cancelled, and the agent
 // reports an inventory only when it changes, so the state before the delete
-// cannot be trusted. Call with catalogMu held.
+// cannot be trusted. A package that was failed before the delete (a rejected
+// upload, R30) returns to failed with its error: its files were never
+// catalogued. Call with catalogMu held.
 func (s *Service) settleDeletePackage(ctx context.Context, job routing.StorageJob, deleted bool) error {
 	if deleted {
 		if err := s.routes.DeleteStoragePackage(ctx, job.PackageID); err != nil && !errors.Is(err, routing.ErrStoragePackageNotFound) {
@@ -311,6 +320,13 @@ func (s *Service) settleDeletePackage(ctx context.Context, job routing.StorageJo
 	}
 	if pkg.State != routing.StoragePackageDeleting {
 		return nil
+	}
+	if snap, ok := parseStorageSnapshot(job); ok && snap.PreviousState == routing.StoragePackageFailed {
+		code := pkg.Error
+		if code == "" {
+			code = storageErrJobFailed
+		}
+		return s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageFailed, code)
 	}
 	state, errMsg := s.judgeAgainstLastInventory(pkg)
 	return s.routes.SetStoragePackageState(ctx, pkg.ID, state, errMsg)

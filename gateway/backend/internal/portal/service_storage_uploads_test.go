@@ -483,37 +483,37 @@ func TestRecordUploadOutcome(t *testing.T) {
 			report: func(job string) AgentTransferJobReport {
 				return AgentTransferJobReport{JobID: job, Phase: transferPhaseDone}
 			},
-			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageFailed,
+			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageDeleting,
 		},
 		{
 			name: "a file missing", req: two,
 			report:  done(AgentFileSpecDTO{RelPath: "a.gguf", Size: 10, SHA256: hexOf("a")}),
-			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageFailed,
+			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageDeleting,
 		},
 		{
 			name: "a file renamed", req: two,
 			report:  done(AgentFileSpecDTO{RelPath: "a.gguf", Size: 10, SHA256: hexOf("a")}, AgentFileSpecDTO{RelPath: "sub/B.gguf", Size: 20, SHA256: hexOf("b")}),
-			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageFailed,
+			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageDeleting,
 		},
 		{
 			name: "a file twice", req: two,
 			report:  done(AgentFileSpecDTO{RelPath: "a.gguf", Size: 10, SHA256: hexOf("a")}, AgentFileSpecDTO{RelPath: "a.gguf", Size: 10, SHA256: hexOf("a")}),
-			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageFailed,
+			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageDeleting,
 		},
 		{
 			name: "a size changed", req: two,
 			report:  done(AgentFileSpecDTO{RelPath: "a.gguf", Size: 10, SHA256: hexOf("a")}, AgentFileSpecDTO{RelPath: "sub/b.gguf", Size: 21, SHA256: hexOf("b")}),
-			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageFailed,
+			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageDeleting,
 		},
 		{
 			name: "an invalid hash", req: two,
 			report:  done(AgentFileSpecDTO{RelPath: "a.gguf", Size: 10, SHA256: hexOf("a")}, AgentFileSpecDTO{RelPath: "sub/b.gguf", Size: 20, SHA256: hexOf("B")}),
-			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageFailed,
+			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageDeleting,
 		},
 		{
 			name: "not the expected hash", req: two,
 			report:  done(AgentFileSpecDTO{RelPath: "a.gguf", Size: 10, SHA256: hexOf("c")}, AgentFileSpecDTO{RelPath: "sub/b.gguf", Size: 20, SHA256: hexOf("b")}),
-			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageFailed,
+			wantJob: routing.StorageJobFailed, wantCode: StorageErrUploadResultMismatch, wantPkg: routing.StoragePackageDeleting,
 		},
 	}
 	for _, c := range cases {
@@ -538,6 +538,14 @@ func TestRecordUploadOutcome(t *testing.T) {
 			}
 			if c.wantFiles != nil && !reflect.DeepEqual(pkg.Files, c.wantFiles) {
 				t.Fatalf("files = %+v, want %+v", pkg.Files, c.wantFiles)
+			}
+			if c.wantPkg == routing.StoragePackageDeleting {
+				// R30: a rejected done result sends the installed files to
+				// the agent for removal.
+				del := activeDeleteJob(t, f.e, dto.PackageID)
+				if snap, ok := parseStorageSnapshot(del); !ok || snap.PreviousState != routing.StoragePackageFailed || del.SourceServerID != f.st.ID {
+					t.Fatalf("delete job = %+v", del)
+				}
 			}
 			if !reflect.DeepEqual(f.changed, []string{f.st.ID}) {
 				t.Fatalf("document pushes = %v", f.changed)
@@ -765,5 +773,131 @@ func TestCreateStorageUploadSurvivesCancelledRequest(t *testing.T) {
 	}
 	if got := f.state(dto.PackageID); got != routing.StoragePackageIngesting {
 		t.Fatalf("package after a cancelled request = %s", got)
+	}
+}
+
+// activeDeleteJob is the one queued or running storage_delete job of the
+// package.
+func activeDeleteJob(t *testing.T, e *groupTestEnv, packageID string) routing.StorageJob {
+	t.Helper()
+	jobs, err := e.routes.ActiveStorageJobs(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []routing.StorageJob
+	for _, j := range jobs {
+		if j.PackageID == packageID && j.Kind == routing.StorageJobStorageDelete {
+			found = append(found, j)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("active delete jobs of %s = %+v", packageID, found)
+	}
+	return found[0]
+}
+
+// TestRejectedUploadIsRemovedFromDisk covers R30: a done upload whose result
+// the gateway rejects has files on disk, so its package is sent to the agent
+// for removal instead of being left failed; only the delete frees the name.
+func TestRejectedUploadIsRemovedFromDisk(t *testing.T) {
+	f := newUploadFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	req := modelUpload(UploadFileRequest{RelPath: "a.gguf", Size: 10})
+	dto, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := AgentTransferJobReport{JobID: dto.JobID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
+		Files: []AgentFileSpecDTO{{RelPath: "a.gguf", Size: 11, SHA256: hexOf("a")}},
+	}}
+	if _, err := svc.RecordTransferReport(ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{wrong}}); err != nil {
+		t.Fatal(err)
+	}
+	if job, _ := f.e.routes.StorageJob(ctx, dto.JobID); job.State != routing.StorageJobFailed || job.ErrorCode != StorageErrUploadResultMismatch {
+		t.Fatalf("upload job = %+v", job)
+	}
+	pkg, _ := f.e.routes.StoragePackage(ctx, dto.PackageID)
+	if pkg.State != routing.StoragePackageDeleting || pkg.Error != StorageErrUploadResultMismatch {
+		t.Fatalf("package = %+v", pkg)
+	}
+	del := activeDeleteJob(t, f.e, dto.PackageID)
+	doc, err := svc.AgentTransferDocument(ctx, f.st.ID)
+	if err != nil || len(doc.Storage.Deletes) != 1 || doc.Storage.Deletes[0] != (AgentPackageDeleteDTO{JobID: del.ID, PackageID: dto.PackageID}) {
+		t.Fatalf("document = %+v, %v", doc.Storage, err)
+	}
+	if len(doc.Storage.Uploads) != 0 {
+		t.Fatalf("the rejected upload is still served: %+v", doc.Storage.Uploads)
+	}
+
+	// The agent repeats its report: nothing changes, no second delete.
+	if _, err := svc.RecordTransferReport(ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{wrong}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := activeDeleteJob(t, f.e, dto.PackageID); got.ID != del.ID {
+		t.Fatalf("a repeated report created delete %s", got.ID)
+	}
+
+	// While the delete runs, neither the name nor the package can be reused
+	// or removed behind the agent's back.
+	if _, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, req); !errors.Is(err, ErrStoragePackageBusy) {
+		t.Fatalf("replacing a package being deleted = %v", err)
+	}
+	if _, err := svc.DeleteStoragePackage(ctx, f.owner, f.st.ID, dto.PackageID); !errors.Is(err, ErrStoragePackageBusy) {
+		t.Fatalf("deleting a package being deleted = %v", err)
+	}
+
+	// The delete is done: the row goes and the name is free again.
+	if _, err := svc.RecordTransferReport(ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: del.ID, Phase: transferPhaseDone}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.routes.StoragePackage(ctx, dto.PackageID); !errors.Is(err, routing.ErrStoragePackageNotFound) {
+		t.Fatalf("row after the delete: %v", err)
+	}
+	again, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, req)
+	if err != nil || again.PackageID == dto.PackageID {
+		t.Fatalf("upload after the delete = %+v, %v", again, err)
+	}
+}
+
+// TestRejectedUploadDeleteFailureRestoresFailed: when the agent cannot remove
+// a rejected upload, the package returns to failed with its error, and its
+// files may still be on disk, so neither the immediate failed-package delete
+// nor a replacing upload applies; a delete goes through the agent again.
+func TestRejectedUploadDeleteFailureRestoresFailed(t *testing.T) {
+	f := newUploadFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	req := modelUpload(UploadFileRequest{RelPath: "a.gguf", Size: 10})
+	dto, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, _ := f.e.routes.StorageJob(ctx, dto.JobID)
+	if err := svc.recordUploadOutcome(ctx, job, storageOutcome{State: routing.StorageJobDone}); err != nil {
+		t.Fatal(err)
+	}
+	del := activeDeleteJob(t, f.e, dto.PackageID)
+	if err := svc.recordStorageDeleteOutcome(ctx, del, storageOutcome{State: routing.StorageJobFailed, ErrorCode: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	pkg, _ := f.e.routes.StoragePackage(ctx, dto.PackageID)
+	if pkg.State != routing.StoragePackageFailed || pkg.Error != StorageErrUploadResultMismatch {
+		t.Fatalf("package after a failed delete = %+v", pkg)
+	}
+	if _, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, req); !errors.Is(err, routing.ErrStoragePackageExists) {
+		t.Fatalf("replacing a rejected upload with files on disk = %v", err)
+	}
+	again, err := svc.DeleteStoragePackage(ctx, f.owner, f.st.ID, dto.PackageID)
+	if err != nil || again.State != routing.StorageJobRunning || f.state(dto.PackageID) != routing.StoragePackageDeleting {
+		t.Fatalf("delete of a rejected upload = %+v, %v (state %s)", again, err, f.state(dto.PackageID))
+	}
+	j2, _ := f.e.routes.StorageJob(ctx, again.ID)
+	if snap, ok := parseStorageSnapshot(j2); !ok || snap.PreviousState != routing.StoragePackageFailed {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	if err := svc.recordStorageDeleteOutcome(ctx, j2, storageOutcome{State: routing.StorageJobDone}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, req); err != nil {
+		t.Fatalf("upload after the delete = %v", err)
 	}
 }

@@ -33,7 +33,7 @@ const (
 
 var portalStorageErrRows = []errRow{
 	{err: portal.ErrStorageManageForbidden, status: http.StatusForbidden, code: "storage.manage_forbidden", msg: "managing this storage server is not allowed"},
-	{err: portal.ErrStoragePackageBusy, status: http.StatusConflict, code: "storage.package_busy", msg: "the package is being changed and cannot be deleted now"},
+	{err: portal.ErrStoragePackageBusy, status: http.StatusConflict, code: "storage.package_busy", msg: "the package is being changed; try again once that is finished"},
 	{err: routing.ErrStoragePackageNotFound, status: http.StatusNotFound, code: "storage.package_not_found", msg: "package not found"},
 	{err: routing.ErrStorageJobFinished, status: http.StatusConflict, code: "storage.job_finished", msg: "the job has already finished"},
 	{err: portal.ErrStorageUploadInvalid, status: http.StatusBadRequest, code: "storage.upload_invalid", msgFn: storageUploadInvalidMsg},
