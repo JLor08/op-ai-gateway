@@ -155,4 +155,38 @@ describe('CopyPackageDialog', () => {
     expect(await screen.findByText('nope')).toBeInTheDocument();
     expect(screen.queryByText(t.copyDialogNoTargets)).not.toBeInTheDocument();
   });
+
+  it('ignores a submit that resolves after the dialog was closed', async () => {
+    let resolve: (r: CopyJobResult[]) => void = () => undefined;
+    const createCopyJobs = vi.fn(
+      () =>
+        new Promise<CopyJobResult[]>((r) => {
+          resolve = r;
+        }),
+    );
+    const api = { listCopyTargets: vi.fn(async () => targets), createCopyJobs };
+    const onDone = vi.fn();
+    const ui = (open: boolean) => (
+      <CopyPackageDialog
+        serverId="st1"
+        pkg={pkg}
+        open={open}
+        onClose={vi.fn()}
+        onDone={onDone}
+        t={t}
+        api={api as never}
+      />
+    );
+    const { rerender } = render(ui(true));
+    fireEvent.click(within(await screen.findByTestId('copy-target-a')).getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: t.copyDialogStart }));
+    rerender(ui(false));
+    rerender(ui(true));
+    await screen.findByTestId('copy-target-a');
+    resolve([{ target_server_id: 'a', job: { id: 'j' } as StorageJob }]);
+    await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+    // The reopened dialog still offers the choice; no stale result shows.
+    expect(screen.queryByTestId('copy-result-a')).toBeNull();
+    expect(screen.getByRole('button', { name: t.copyDialogStart })).toBeInTheDocument();
+  });
 });

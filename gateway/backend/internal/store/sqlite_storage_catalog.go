@@ -339,6 +339,29 @@ func (s *SQLStore) StorageJobsByServer(ctx context.Context, serverID string, act
 	return jobs, nil
 }
 
+// StorageCopyJobsByTarget lists the copy jobs targeting serverID, newest
+// first (idx_storage_jobs_target serves the lookup). A non-positive limit
+// means no limit.
+func (s *SQLStore) StorageCopyJobsByTarget(ctx context.Context, serverID string, active bool, limit int) ([]routing.StorageJob, error) {
+	q := `select ` + storageJobColumns + ` from storage_jobs where target_server_id = ? and kind = ?`
+	args := []any{serverID, routing.StorageJobCopy}
+	if active {
+		q += ` and state in (?, ?)`
+		args = append(args, routing.StorageJobQueued, routing.StorageJobRunning)
+	}
+	q += ` order by created_at desc, id desc`
+	if limit > 0 {
+		q += ` limit ?`
+		args = append(args, limit)
+	}
+	jobs, err := s.listStorageJobs(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	routing.SortStorageJobsNewestFirst(jobs)
+	return jobs, nil
+}
+
 // ActiveStorageJobs lists every queued or running job, oldest first.
 func (s *SQLStore) ActiveStorageJobs(ctx context.Context) ([]routing.StorageJob, error) {
 	jobs, err := s.listStorageJobs(ctx, `select `+storageJobColumns+` from storage_jobs where state in (?, ?)

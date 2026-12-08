@@ -34,6 +34,7 @@ import DeleteIcon from '@mui/icons-material/Delete';
 import MemoryIcon from '@mui/icons-material/Memory';
 import LayersIcon from '@mui/icons-material/Layers';
 import InventoryIcon from '@mui/icons-material/Inventory2';
+import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import WorkHistoryIcon from '@mui/icons-material/WorkHistory';
 import type {
   AdminGroupCandidate,
@@ -1268,7 +1269,7 @@ export function ServerList({
           {
             key: 'copy-jobs',
             label: t.serverActionCopyJobs,
-            icon: <WorkHistoryIcon fontSize="small" />,
+            icon: <ContentCopyIcon fontSize="small" />,
             onClick: () => setMode({ kind: 'copyJobs', server }),
           } as RowAction,
         ]

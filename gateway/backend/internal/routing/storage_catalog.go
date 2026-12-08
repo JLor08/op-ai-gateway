@@ -186,6 +186,10 @@ type StorageCatalogStore interface {
 	// StorageJobsByServer lists jobs whose source or target is serverID, newest
 	// first; active restricts to queued and running.
 	StorageJobsByServer(ctx context.Context, serverID string, active bool, limit int) ([]StorageJob, error)
+	// StorageCopyJobsByTarget lists the copy jobs whose target is serverID,
+	// newest first; active restricts to queued and running. A non-positive
+	// limit means no limit.
+	StorageCopyJobsByTarget(ctx context.Context, serverID string, active bool, limit int) ([]StorageJob, error)
 	// ActiveStorageJobs lists every queued or running job, oldest first.
 	ActiveStorageJobs(ctx context.Context) ([]StorageJob, error)
 	// StorageCopyJobsFinishedSince lists the copy jobs that ran (started_at

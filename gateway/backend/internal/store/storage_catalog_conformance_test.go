@@ -234,8 +234,38 @@ func TestConformanceStorageJobTransitions(t *testing.T) {
 		if !reflect.DeepEqual(ids(lim), []string{"job_3"}) {
 			t.Fatalf("limit = %v", ids(lim))
 		}
+		// Copy jobs by target: only kind copy, only that target.
+		cp := mk("job_cp", "srv_c", "srv_a", now.Add(4*time.Minute))
+		cp.Kind = routing.StorageJobCopy
+		cp2 := mk("job_cp2", "srv_c", "srv_a", now.Add(5*time.Minute))
+		cp2.Kind = routing.StorageJobCopy
+		cpOther := mk("job_cp3", "srv_c", "srv_b", now.Add(6*time.Minute))
+		cpOther.Kind = routing.StorageJobCopy
+		for _, j := range []routing.StorageJob{cp, cp2, cpOther} {
+			if err := s.CreateStorageJob(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.FinishStorageJob(ctx, "job_cp", routing.StorageJobFailed, now.Add(7*time.Minute), "x", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		byTarget, err := s.StorageCopyJobsByTarget(ctx, "srv_a", false, 10)
+		if err != nil || !reflect.DeepEqual(ids(byTarget), []string{"job_cp2", "job_cp"}) {
+			t.Fatalf("copies by target = %v, %v", ids(byTarget), err)
+		}
+		byTargetActive, _ := s.StorageCopyJobsByTarget(ctx, "srv_a", true, 10)
+		if !reflect.DeepEqual(ids(byTargetActive), []string{"job_cp2"}) {
+			t.Fatalf("active copies by target = %v", ids(byTargetActive))
+		}
+		byTargetLim, _ := s.StorageCopyJobsByTarget(ctx, "srv_a", false, 1)
+		if !reflect.DeepEqual(ids(byTargetLim), []string{"job_cp2"}) {
+			t.Fatalf("limited copies by target = %v", ids(byTargetLim))
+		}
+		if none, err := s.StorageCopyJobsByTarget(ctx, "srv_c", false, 10); err != nil || len(none) != 0 {
+			t.Fatalf("copies targeting the source = %v, %v", ids(none), err)
+		}
 		running, err := s.ActiveStorageJobs(ctx)
-		if err != nil || len(running) != 3 {
+		if err != nil || len(running) != 3+2 {
 			t.Fatalf("active jobs = %v, %v", ids(running), err)
 		}
 	})

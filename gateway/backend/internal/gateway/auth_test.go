@@ -31,6 +31,13 @@ func newAuthTestServer(t *testing.T) (*Server, *portal.MemoryDirectory) {
 // newAuthTestServer).
 func newAuthTestServerWithFeatures(t *testing.T, features *agentFeaturesRegistry) (*Server, *portal.MemoryDirectory) {
 	t.Helper()
+	return newAuthTestServerWithDeps(t, features, nil)
+}
+
+// newAuthTestServerWithDeps is newAuthTestServerWithFeatures with a hook that
+// adjusts the portal's deps before the service is built.
+func newAuthTestServerWithDeps(t *testing.T, features *agentFeaturesRegistry, adjust func(*portal.ServiceDeps)) (*Server, *portal.MemoryDirectory) {
+	t.Helper()
 	ts := auth.NewTokenStore()
 	dir := portal.NewMemoryDirectory(ts)
 	acct := account.NewService(account.Deps{Users: dir, Sessions: dir, SetPasswordTokens: dir, SettingsVolatile: true}, account.Config{
@@ -42,6 +49,9 @@ func newAuthTestServerWithFeatures(t *testing.T, features *agentFeaturesRegistry
 	deps := portal.ServiceDeps{Users: dir, Tokens: dir, Usage: recorder, Routes: routeStore, Groups: dir, Projects: dir, SystemSettings: portal.NewMemorySystemSettings(), UIPrefs: portal.NewMemoryUIPreferences()}
 	if features != nil {
 		deps.AgentFeatures = features
+	}
+	if adjust != nil {
+		adjust(&deps)
 	}
 	svc := portal.NewService(deps)
 	srv := New(ServerDeps{

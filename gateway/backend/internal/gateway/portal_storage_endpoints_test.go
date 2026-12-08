@@ -321,3 +321,152 @@ func TestServerStorageJobsEndpointGate(t *testing.T) {
 	doGroupReq(t, env.srv, env.stranger, http.MethodGet, url, nil, http.StatusNotFound, nil)
 	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/servers/"+env.storageServer+"/storage-jobs", nil, http.StatusNotFound, nil)
 }
+
+// copyReadyEnv is a storage environment whose storage server listens
+// (plaintext on loopback) and whose AI server declared the copy-target role
+// with install directories, a loopback LAN address and plenty of free space,
+// so the AI server is an eligible copy target.
+func copyReadyEnv(t *testing.T) storageEndpointEnv {
+	t.Helper()
+	reg := NewAgentFeaturesRegistry()
+	// The in-memory settings store seals job secrets as volatile plaintext.
+	srv, dir := newAuthTestServerWithDeps(t, reg, func(d *portal.ServiceDeps) { d.SettingsVolatile = true })
+	env := newStorageEndpointEnvOn(t, newRolesEndpointEnvOn(t, srv, dir))
+	ctx := context.Background()
+	now := time.Now().UTC()
+	reg.Set(env.storageServer, []string{portal.AgentFeatureStorageRole})
+	reg.Set(env.aiServer, []string{portal.AgentFeatureStorageTarget})
+	storageCaps := `{"listening":true,"listen_port":7443,"binaries_dir":true,"models_dir":true}`
+	installCaps := `{"binaries_dir":true,"models_dir":true,"max_concurrent_transfers":2}`
+	if err := srv.Routes.UpsertTransferCapabilities(ctx, env.storageServer, &storageCaps, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Routes.UpsertTransferCapabilities(ctx, env.aiServer, nil, &installCaps, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{env.storageServer, env.aiServer} {
+		s, err := srv.Routes.AIServerByID(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.LANAddress, s.LANSource = "127.0.0.1", routing.LANSourceManual
+		if err := srv.Routes.UpdateAIServer(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const free = 100 << 30
+	if err := srv.Routes.InsertTelemetrySample(ctx, routing.TelemetrySample{
+		ServerID: env.aiServer, ReportedAt: now.Add(-time.Minute),
+		Disks: []routing.DiskSample{{Volume: "/data", Dirs: []string{"install_models", "install_binaries"}, TotalBytes: 2 * free, FreeBytes: free}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+func TestCopyEndpointsEligibleTargetAndQueuedJob(t *testing.T) {
+	env := copyReadyEnv(t)
+	env.pkg(t, "spk_1", routing.StoragePackageReady)
+	env.pkg(t, "spk_busy", routing.StoragePackageIngesting)
+	base := "/api/portal/storage-servers/" + env.storageServer + "/packages/"
+
+	var targets struct {
+		Data []portal.CopyTargetDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base+"spk_1/copy-targets", nil, http.StatusOK, &targets)
+	var ai portal.CopyTargetDTO
+	for _, d := range targets.Data {
+		if d.ServerID == env.aiServer {
+			ai = d
+		}
+	}
+	if !ai.Eligible || ai.Reason != "" || ai.Fits == nil || !*ai.Fits || ai.FreeBytes != 100<<30 || ai.RequiredBytes <= 0 {
+		t.Fatalf("ai target = %+v (all %+v)", ai, targets.Data)
+	}
+
+	var res struct {
+		Data []portal.CopyJobResultDTO `json:"data"`
+	}
+	req := portal.CreateCopyJobsRequest{TargetServerIDs: []string{env.aiServer}}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"spk_1/copies", req, http.StatusOK, &res)
+	if len(res.Data) != 1 || res.Data[0].ErrorCode != "" || res.Data[0].Job == nil {
+		t.Fatalf("results = %+v", res.Data)
+	}
+	job := res.Data[0].Job
+	if job.Kind != routing.StorageJobCopy || job.TargetServerID != env.aiServer || job.SourceServerID != env.storageServer ||
+		job.PackageID != "spk_1" || job.InitiatedBy != "usr_owner" ||
+		(job.State != routing.StorageJobQueued && job.State != routing.StorageJobRunning) {
+		t.Fatalf("job = %+v", job)
+	}
+	// The same copy again is refused for that target, not the call.
+	var repeat struct {
+		Data []portal.CopyJobResultDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"spk_1/copies", req, http.StatusOK, &repeat)
+	if len(repeat.Data) != 1 || repeat.Data[0].Job != nil || repeat.Data[0].ErrorCode != portal.CopyReasonAlreadyRunning {
+		t.Fatalf("repeat results = %+v", repeat.Data)
+	}
+	// A package that is not ready is 409 for the whole call.
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"spk_busy/copies", req, http.StatusConflict, nil)
+}
+
+// R44: a manager of the target who cannot see the source's catalog gets the
+// server-scope job without the source id and without the package manifest;
+// one who also sees the source gets the full job.
+func TestServerStorageJobsReducedWithoutSourceVisibility(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	// A storage server the owner (who manages the AI server) cannot see.
+	if err := env.srv.Routes.CreateAIServer(ctx, routing.AIServer{
+		ID: "srv_hidden_st", Name: "hidden", Domain: "hidden.example.test", Status: routing.ServerStatusActive,
+		Roles: []string{routing.ServerRoleStorage}, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := `{"id":"x","kind":"model","category":"chat","name":"qwen","version":"","files":[{"rel_path":"secret/a.gguf","size":4,"sha256":"` + strings.Repeat("ab", 32) + `"}],"hf_repo":"private/repo","hf_commit":"c0ffee"}`
+	mk := func(id, src string) {
+		t.Helper()
+		if err := env.srv.Routes.CreateStorageJob(ctx, routing.StorageJob{
+			ID: id, Kind: routing.StorageJobCopy, State: routing.StorageJobQueued, InitiatedBy: "usr_other",
+			SourceServerID: src, TargetServerID: env.aiServer, PackageID: "spk_x", PackageSnapshot: snapshot,
+			BytesTotal: 4, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("sjb_hidden", "srv_hidden_st")
+	mk("sjb_visible", env.storageServer)
+
+	var list struct {
+		Data []portal.StorageJobDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/servers/"+env.aiServer+"/storage-jobs", nil, http.StatusOK, &list)
+	got := map[string]portal.StorageJobDTO{}
+	for _, j := range list.Data {
+		got[j.ID] = j
+	}
+	hidden, visible := got["sjb_hidden"], got["sjb_visible"]
+	if hidden.ID == "" || visible.ID == "" {
+		t.Fatalf("jobs = %+v", list.Data)
+	}
+	if hidden.SourceServerID != "" || hidden.BytesTotal != 4 || hidden.State != routing.StorageJobQueued || hidden.InitiatedBy != "usr_other" || hidden.TargetServerID != env.aiServer {
+		t.Fatalf("hidden-source job = %+v", hidden)
+	}
+	var pkg map[string]any
+	if err := json.Unmarshal(hidden.Package, &pkg); err != nil {
+		t.Fatal(err)
+	}
+	if len(pkg) != 3 || pkg["kind"] != "model" || pkg["category"] != "chat" || pkg["name"] != "qwen" {
+		t.Fatalf("reduced package = %v", pkg)
+	}
+	for _, leak := range []string{"secret/a.gguf", "private/repo", "c0ffee", strings.Repeat("ab", 32), "srv_hidden_st"} {
+		raw, _ := json.Marshal(hidden)
+		if strings.Contains(string(raw), leak) {
+			t.Fatalf("reduced job leaks %q: %s", leak, raw)
+		}
+	}
+	if visible.SourceServerID != env.storageServer || !strings.Contains(string(visible.Package), "secret/a.gguf") {
+		t.Fatalf("visible-source job = %+v", visible)
+	}
+}

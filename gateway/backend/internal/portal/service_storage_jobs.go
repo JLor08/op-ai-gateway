@@ -75,8 +75,13 @@ func (s *Service) StorageJobs(ctx context.Context, principal auth.Token, serverI
 
 // ServerStorageJobs lists the copy jobs that target serverID, newest first
 // (authorizeServer: the AI server's own view, so anyone who can see the server
-// sees the copies onto it). limit defaults to 50 and is capped at 500. Jobs
-// the server only serves as a source are not part of this view.
+// sees the copies onto it). limit defaults to 50 and is capped at 500.
+//
+// The caller manages the target, not necessarily the source: a job whose
+// source storage server the caller cannot see in the catalog (R44) is reduced
+// to what the target side may know. Its source_server_id is blank and its
+// package snapshot keeps only kind, category, name and version; the files,
+// hashes, Hugging Face origin and archive manifest stay storage-side data.
 func (s *Service) ServerStorageJobs(ctx context.Context, principal auth.Token, serverID string, active bool, limit int) ([]StorageJobDTO, error) {
 	if _, err := s.authorizeServer(ctx, principal, serverID); err != nil {
 		return nil, err
@@ -85,19 +90,54 @@ func (s *Service) ServerStorageJobs(ctx context.Context, principal auth.Token, s
 		limit = defaultStorageJobLimit
 	}
 	limit = min(limit, maxStorageJobLimit)
-	// The store lists source and target jobs together; filter before the
-	// limit so imports served by a dual-role server cannot crowd copies out.
-	jobs, err := s.routes.StorageJobsByServer(ctx, serverID, active, maxStorageJobLimit)
+	jobs, err := s.routes.StorageCopyJobsByTarget(ctx, serverID, active, limit)
 	if err != nil {
 		return nil, err
 	}
-	jobs = slices.DeleteFunc(jobs, func(j routing.StorageJob) bool {
-		return j.Kind != routing.StorageJobCopy || j.TargetServerID != serverID
-	})
-	if len(jobs) > limit {
-		jobs = jobs[:limit]
+	dtos := s.storageJobDTOs(ctx, jobs)
+	sees := map[string]bool{}
+	for i := range dtos {
+		src := dtos[i].SourceServerID
+		visible, known := sees[src]
+		if !known {
+			_, _, err := s.authorizeStorageCatalog(ctx, principal, src)
+			switch {
+			case err == nil:
+				visible = true
+			case errors.Is(err, ErrServerNotFound):
+			default:
+				return nil, err
+			}
+			sees[src] = visible
+		}
+		if !visible {
+			dtos[i] = reduceServerScopeJob(dtos[i])
+		}
 	}
-	return s.storageJobDTOs(ctx, jobs), nil
+	return dtos, nil
+}
+
+// reduceServerScopeJob blanks the source server and cuts the package snapshot
+// down to its identity (R44).
+func reduceServerScopeJob(dto StorageJobDTO) StorageJobDTO {
+	dto.SourceServerID = ""
+	var snap StorageJobSnapshot
+	if err := json.Unmarshal(dto.Package, &snap); err != nil {
+		dto.Package = json.RawMessage("null")
+		return dto
+	}
+	reduced, err := json.Marshal(struct {
+		Kind     string `json:"kind"`
+		Category string `json:"category,omitempty"`
+		Name     string `json:"name"`
+		Version  string `json:"version,omitempty"`
+	}{snap.Kind, snap.Category, snap.Name, snap.Version})
+	if err != nil {
+		dto.Package = json.RawMessage("null")
+		return dto
+	}
+	dto.Package = reduced
+	return dto
 }
 
 func (s *Service) storageJobDTOs(ctx context.Context, jobs []routing.StorageJob) []StorageJobDTO {

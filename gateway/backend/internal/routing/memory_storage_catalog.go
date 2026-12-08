@@ -198,6 +198,26 @@ func (m *MemoryStore) StorageJobsByServer(_ context.Context, serverID string, ac
 	return out, nil
 }
 
+func (m *MemoryStore) StorageCopyJobsByTarget(_ context.Context, serverID string, active bool, limit int) ([]StorageJob, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]StorageJob, 0)
+	for _, j := range m.storageJobs {
+		if j.Kind != StorageJobCopy || j.TargetServerID != serverID {
+			continue
+		}
+		if active && j.State != StorageJobQueued && j.State != StorageJobRunning {
+			continue
+		}
+		out = append(out, cloneStorageJob(j))
+	}
+	SortStorageJobsNewestFirst(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func (m *MemoryStore) ActiveStorageJobs(_ context.Context) ([]StorageJob, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

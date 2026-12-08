@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Box,
@@ -71,6 +71,13 @@ export function CopyPackageDialog({
   const [chosen, setChosen] = useState<string[]>([]);
   const [results, setResults] = useState<CopyJobResult[]>([]);
   const [error, setError] = useState('');
+  // Counts openings and closings: a submit that resolves after the dialog was
+  // closed (or reopened) must not write into the newer state.
+  const generation = useRef(0);
+
+  useEffect(() => {
+    generation.current += 1;
+  }, [open]);
 
   // Every opening reads the targets afresh (free space and running copies
   // change); closing forgets the choice and the results.
@@ -109,11 +116,16 @@ export function CopyPackageDialog({
   const start = async () => {
     setError('');
     setPhase('sending');
+    const mine = generation.current;
     try {
-      setResults(await api.createCopyJobs(serverId, pkg.id, chosen));
-      setPhase('done');
+      const done = await api.createCopyJobs(serverId, pkg.id, chosen);
+      // The copies were queued whether or not the dialog is still open.
       onDone();
+      if (mine !== generation.current) return;
+      setResults(done);
+      setPhase('done');
     } catch (err) {
+      if (mine !== generation.current) return;
       setError(formatPortalError(err, t));
       setPhase('choose');
     }
