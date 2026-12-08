@@ -2705,3 +2705,46 @@ func TestValidateChecksConcurrencyForInstallOnly(t *testing.T) {
 		t.Fatalf("Validate = %v, want the concurrency error for an install-only config", err)
 	}
 }
+
+func TestLedgerPathInsideInstallDirRejected(t *testing.T) {
+	root := t.TempDir()
+	p := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	base := func() Config {
+		return Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+			StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+			RuntimeCachePath: p("state", "server-agent-runtime.cache.json"),
+		}
+	}
+	if got, want := base().InstallLedgerPath(), p("state", "server-agent-install-ledger.json"); got != want {
+		t.Fatalf("InstallLedgerPath = %q, want %q", got, want)
+	}
+	refused := map[string]func(*Config){
+		"install_binaries_dir": func(c *Config) { c.InstallBinariesDir = p("state") },
+		"install_models_dir":   func(c *Config) { c.InstallModelsDir = p("state") },
+		"storage_binaries_dir": func(c *Config) { c.StorageBinariesDir = p() },
+		"storage_models_dir":   func(c *Config) { c.StorageModelsDir = p("state", "..", "state") },
+	}
+	for name, set := range refused {
+		c := base()
+		set(&c)
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "install ledger path") || !strings.Contains(err.Error(), "lies inside "+name) {
+			t.Errorf("%s: Validate() = %v", name, err)
+		}
+		if err != nil && strings.Contains(err.Error(), root) {
+			t.Errorf("%s: error names a path: %v", name, err)
+		}
+	}
+	for name, set := range map[string]func(*Config){
+		"sibling dirs":  func(c *Config) { c.InstallBinariesDir, c.StorageModelsDir = p("bins"), p("store") },
+		"shared prefix": func(c *Config) { c.InstallBinariesDir = p("state-bins") },
+		"none":          func(c *Config) {},
+	} {
+		c := base()
+		set(&c)
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

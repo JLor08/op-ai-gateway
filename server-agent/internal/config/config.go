@@ -1334,6 +1334,14 @@ func (c Config) TransferCachePath() string {
 	return filepath.Join(filepath.Dir(c.RuntimeCachePath), "server-agent-transfers.cache.json")
 }
 
+// InstallLedgerPath is where the install ledger (every package installed
+// through a verified copy job) lives, beside the runtime cache in the agent's
+// own state directory. Validate refuses a layout that puts it inside an
+// install or storage directory.
+func (c Config) InstallLedgerPath() string {
+	return filepath.Join(filepath.Dir(c.RuntimeCachePath), "server-agent-install-ledger.json")
+}
+
 // DiskDir is a configured storage/install directory (see sample.DiskDir).
 type DiskDir = sample.DiskDir
 
@@ -1390,6 +1398,25 @@ func (c Config) validateDirOverlap() error {
 	return nil
 }
 
+// validateLedgerPath refuses an install ledger path inside an install or
+// storage directory: a file dropped there (by a package, or through the
+// storage server) could forge the ledger that decides what may run. The error
+// names the setting, never a path.
+func (c Config) validateLedgerPath() error {
+	ledger := normalizeDir(c.InstallLedgerPath())
+	for _, d := range []struct{ key, value string }{
+		{"install_binaries_dir", c.InstallBinariesDir},
+		{"install_models_dir", c.InstallModelsDir},
+		{"storage_binaries_dir", c.StorageBinariesDir},
+		{"storage_models_dir", c.StorageModelsDir},
+	} {
+		if d.value != "" && dirWithin(ledger, normalizeDir(d.value)) {
+			return fmt.Errorf("install ledger path (derived from runtime_cache) lies inside %s: keep runtime_cache outside the install and storage directories", d.key)
+		}
+	}
+	return nil
+}
+
 // normalizeDir cleans p and folds case on the platforms whose default file
 // systems are case-insensitive (Windows, macOS).
 func normalizeDir(p string) string {
@@ -1438,6 +1465,9 @@ func (c Config) Validate() error {
 		}
 	}
 	if err := c.validateDirOverlap(); err != nil {
+		return err
+	}
+	if err := c.validateLedgerPath(); err != nil {
 		return err
 	}
 	// The port and concurrency ranges are enforced when a storage directory is

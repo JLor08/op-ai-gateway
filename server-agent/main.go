@@ -411,6 +411,26 @@ func main() {
 		}
 	}
 	if cfg.InstallConfigured() {
+		// The install ledger records every package this agent installed; it
+		// lives in the agent's state directory (Validate keeps it out of the
+		// install/storage dirs). A corrupt file is an empty ledger.
+		ledger := install.OpenLedger(cfg.InstallLedgerPath(), cfg.InstallBinariesDir, cfg.InstallModelsDir,
+			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
+		prewarmCtx, stopPrewarm := context.WithCancel(context.Background())
+		defer stopPrewarm()
+		go func() {
+			ledger.Prewarm(prewarmCtx)
+			t := time.NewTicker(10 * time.Minute)
+			defer t.Stop()
+			for {
+				select {
+				case <-prewarmCtx.Done():
+					return
+				case <-t.C:
+					ledger.Prewarm(prewarmCtx)
+				}
+			}
+		}()
 		inst, err := install.New(install.Options{
 			BinariesDir:   cfg.InstallBinariesDir,
 			ModelsDir:     cfg.InstallModelsDir,
@@ -419,6 +439,13 @@ func main() {
 			Free:          diskspace.Free,
 			VolumeOf:      diskspace.VolumeOf,
 			Reservations:  sharedSpace,
+			OnInstalled: func(r install.Record) error {
+				if err := ledger.Add(r); err != nil {
+					return err
+				}
+				go ledger.Prewarm(prewarmCtx)
+				return nil
+			},
 		})
 		if err != nil {
 			// Degrade: the agent keeps its other roles and offers no copies
