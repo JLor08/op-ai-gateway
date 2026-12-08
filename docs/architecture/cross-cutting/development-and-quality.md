@@ -328,6 +328,12 @@ reports success on a broken corpus is worse than no checker.
   binary starts REAL child processes from a stub model server module in
   `gateway/e2e/e2e-runtime/fixtures/stubserver`, which the suite builds but
   never starts), `e2e:services`, `e2e:servers`,
+  `e2e:storage` (storage-server feature, local-only and not in CI: one memory
+  gateway, one real server-agent with the storage role, the portal UI and a
+  Hugging Face stub; chunked upload of a generated `.tar.gz` binary and a
+  two-file model, a Hugging Face import with a paginated tree, an LFS redirect
+  and a non-LFS file, the jobs view, package deletion, and a file truncated on
+  disk reported `missing` after an agent restart),
   `e2e:speech` (covers `POST /v1/audio/speech` end to end: the real gateway
   against an in-process stub audio.cpp, through the portal's audio_cpp form,
   the capability probe, the relay and the Activity view),
@@ -377,7 +383,7 @@ reports success on a broken corpus is worse than no checker.
   expected to require matching spec updates; plan the e2e rewrite as part of
   such a change.
 
-> **Only `e2e:runtime` and `e2e:rpc-cluster` run in CI; the other 23 Playwright
+> **Only `e2e:runtime` and `e2e:rpc-cluster` run in CI; the other 24 Playwright
 > suites do not.** `.github/workflows/ci.yml` has seven jobs — `go`, `docs`,
 > `sonar-scripts`, `opencode-config-script`, `frontend`, `e2e-runtime` and
 > `e2e-rpc-cluster`. `e2e-runtime` runs `npm run e2e:runtime` alone (the
