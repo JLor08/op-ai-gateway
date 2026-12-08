@@ -303,7 +303,8 @@ type Mode =
   | { kind: 'resourceGroups'; server: PortalServer }
   | { kind: 'benchmark'; server: PortalServer }
   | { kind: 'catalog'; server: PortalServer }
-  | { kind: 'storageJobs'; server: PortalServer };
+  | { kind: 'storageJobs'; server: PortalServer }
+  | { kind: 'copyJobs'; server: PortalServer };
 
 const SERVER_ROLES: ServerRole[] = ['ai', 'storage'];
 
@@ -446,6 +447,9 @@ export function ServerList({
     | 'getHFListing'
     | 'createHFImport'
     | 'listStorageJobs'
+    | 'listServerStorageJobs'
+    | 'listCopyTargets'
+    | 'createCopyJobs'
     | 'serverAvailability'
     | 'serverHardware'
     // #434: the runtime screen's legacy GPU vendor note.
@@ -1258,6 +1262,17 @@ export function ServerList({
           } as RowAction,
         ]
       : []),
+    // The AI section's view of the copies onto this server.
+    ...(!isStorage && rolesOf(server).includes('ai')
+      ? [
+          {
+            key: 'copy-jobs',
+            label: t.serverActionCopyJobs,
+            icon: <WorkHistoryIcon fontSize="small" />,
+            onClick: () => setMode({ kind: 'copyJobs', server }),
+          } as RowAction,
+        ]
+      : []),
     {
       key: 'agent',
       label: t.agentToken,
@@ -1356,8 +1371,12 @@ export function ServerList({
     );
   }
 
-  // Storage catalog and storage jobs sub-views for one storage-role server.
-  if (typeof mode !== 'string' && (mode.kind === 'catalog' || mode.kind === 'storageJobs')) {
+  // Storage catalog and storage jobs sub-views for one storage-role server,
+  // and the copy jobs onto one AI server.
+  if (
+    typeof mode !== 'string' &&
+    (mode.kind === 'catalog' || mode.kind === 'storageJobs' || mode.kind === 'copyJobs')
+  ) {
     const server = servers.find((s) => s.id === mode.server.id) ?? mode.server;
     return (
       <>
@@ -1374,7 +1393,7 @@ export function ServerList({
             t={t}
             api={api}
             serverId={server.id}
-            scope="storage"
+            scope={mode.kind === 'copyJobs' ? 'server' : 'storage'}
           />
         )}
       </>
@@ -1949,7 +1968,7 @@ export function ServerList({
           columns={columns}
           rowKey={(s) => s.id}
           actions={rowActions}
-          maxInlineActions={isStorage ? 11 : 9}
+          maxInlineActions={isStorage ? 11 : 10}
           storageKey={isStorage ? 'op.storageServers' : 'op.servers'}
           minWidth={860}
           labels={listTableLabels(t)}

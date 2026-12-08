@@ -22,6 +22,7 @@ import (
 const (
 	codeStorageCatalogFailed    = "storage.catalog_failed"
 	codeStorageJobFailed        = "storage.job_failed"
+	codeStorageCopyFailed       = "storage.copy_failed"
 	codeStorageUploadFailed     = "storage.upload_failed"
 	codeStorageAgentUnreachable = "storage.agent_unreachable"
 	codeStorageAgentBadResponse = "storage.agent_bad_response"
@@ -86,7 +87,9 @@ func writePortalStorageError(w http.ResponseWriter, err error, defaultCode strin
 // .../packages/{pkg}, GET .../jobs?active=1&limit=N, and the upload routes
 // POST .../uploads, GET .../uploads/{job} and PUT
 // .../uploads/{job}/files/{index}?offset=N, and the Hugging Face routes POST
-// .../hf/listings, GET .../hf/listings/{rid} and POST .../hf/imports.
+// .../hf/listings, GET .../hf/listings/{rid} and POST .../hf/imports, and the
+// copy routes GET .../packages/{pkg}/copy-targets and POST
+// .../packages/{pkg}/copies.
 func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -124,31 +127,41 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 		if !requireMethod(w, r, http.MethodGet) {
 			return
 		}
-		q := r.URL.Query()
-		active := q.Get("active") == "1" || q.Get("active") == "true"
-		limit := 0
-		if v := q.Get("limit"); v != "" {
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 0 {
-				writeJSON(w, http.StatusBadRequest, apierror.Response("storage.invalid_limit", "limit must be a non-negative integer", ""))
-				return
-			}
-			limit = n
+		active, limit, ok := parseStorageJobQuery(w, r)
+		if !ok {
+			return
 		}
 		jobs, err := s.Portal.StorageJobs(r.Context(), token, serverID, active, limit)
 		if err != nil {
 			writePortalStorageError(w, err, codeStorageJobFailed)
 			return
 		}
-		for i := range jobs {
-			if jobs[i].State != routing.StorageJobRunning {
-				continue
-			}
-			if p, ok := s.storageProgress.Get(jobs[i].ID); ok {
-				jobs[i].Progress = &p
-			}
-		}
+		s.overlayStorageProgress(jobs)
 		writeJSON(w, http.StatusOK, map[string]any{"data": jobs})
+	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copy-targets":
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		targets, err := s.Portal.CopyTargets(r.Context(), token, serverID, parts[2])
+		if err != nil {
+			writePortalStorageError(w, err, codeStorageCopyFailed)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": targets})
+	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copies":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		var req portal.CreateCopyJobsRequest
+		if !decodeStorageHFJSON(w, r, &req) {
+			return
+		}
+		results, err := s.Portal.CreateCopyJobs(r.Context(), token, serverID, parts[2], req)
+		if err != nil {
+			writePortalStorageError(w, err, codeStorageCopyFailed)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": results})
 	case len(parts) >= 2 && parts[1] == "uploads":
 		s.handlePortalStorageUploads(w, r, token, serverID, parts[2:])
 	case len(parts) >= 3 && parts[1] == "hf":
@@ -156,6 +169,54 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// parseStorageJobQuery reads ?active=1&limit=N of a job list; a bad limit is
+// answered 400 here.
+func parseStorageJobQuery(w http.ResponseWriter, r *http.Request) (active bool, limit int, ok bool) {
+	q := r.URL.Query()
+	active = q.Get("active") == "1" || q.Get("active") == "true"
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			writeJSON(w, http.StatusBadRequest, apierror.Response("storage.invalid_limit", "limit must be a non-negative integer", ""))
+			return false, 0, false
+		}
+		limit = n
+	}
+	return active, limit, true
+}
+
+// overlayStorageProgress sets the live progress of every running job.
+func (s *Server) overlayStorageProgress(jobs []portal.StorageJobDTO) {
+	for i := range jobs {
+		if jobs[i].State != routing.StorageJobRunning {
+			continue
+		}
+		if p, ok := s.storageProgress.Get(jobs[i].ID); ok {
+			jobs[i].Progress = &p
+		}
+	}
+}
+
+// handlePortalServerStorageJobs backs GET
+// /api/portal/servers/{id}/storage-jobs?active=1&limit=N: the copy jobs onto
+// an AI server the caller can see, with live progress.
+func (s *Server) handlePortalServerStorageJobs(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	active, limit, ok := parseStorageJobQuery(w, r)
+	if !ok {
+		return
+	}
+	jobs, err := s.Portal.ServerStorageJobs(r.Context(), token, serverID, active, limit)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageJobFailed)
+		return
+	}
+	s.overlayStorageProgress(jobs)
+	writeJSON(w, http.StatusOK, map[string]any{"data": jobs})
 }
 
 // handlePortalStorageJobItem backs POST /api/portal/storage-jobs/{job}/cancel.

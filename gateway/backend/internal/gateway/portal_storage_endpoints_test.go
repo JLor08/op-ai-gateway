@@ -220,3 +220,104 @@ func TestHFEndpoints(t *testing.T) {
 	doGroupReq(t, env.srv, env.viewer, http.MethodPost, base+"/imports", importReq, http.StatusForbidden, nil)
 	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/nope", nil, http.StatusNotFound, nil)
 }
+
+func TestCopyTargetsEndpoint(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	env.pkg(t, "spk_1", routing.StoragePackageReady)
+	env.pkg(t, "spk_busy", routing.StoragePackageIngesting)
+	base := "/api/portal/storage-servers/" + env.storageServer + "/packages/"
+
+	var list struct {
+		Data []portal.CopyTargetDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base+"spk_1/copy-targets", nil, http.StatusOK, &list)
+	got := map[string]portal.CopyTargetDTO{}
+	for _, d := range list.Data {
+		got[d.ServerID] = d
+	}
+	// Every AI-role server the caller manages is listed, the storage-only
+	// server is not; none has install directories configured.
+	if len(got) != 3 || got[env.dualWithApplications].Reason != portal.CopyReasonTargetNotConfigured || got[env.aiServer].Eligible || got[env.aiServer].Reason != portal.CopyReasonTargetNotConfigured || got[env.dualServer].Reason != portal.CopyReasonTargetNotConfigured {
+		t.Fatalf("targets = %+v", list.Data)
+	}
+	// A viewer of the catalog sees the dialog but manages no target.
+	doGroupReq(t, env.srv, env.viewer, http.MethodGet, base+"spk_1/copy-targets", nil, http.StatusOK, &list)
+	if len(list.Data) != 0 {
+		t.Fatalf("viewer targets = %+v", list.Data)
+	}
+	doGroupReq(t, env.srv, env.other, http.MethodGet, base+"spk_1/copy-targets", nil, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base+"spk_nope/copy-targets", nil, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base+"spk_busy/copy-targets", nil, http.StatusConflict, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"spk_1/copy-targets", nil, http.StatusMethodNotAllowed, nil)
+}
+
+func TestCreateCopiesEndpointPerTargetResults(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	env.pkg(t, "spk_1", routing.StoragePackageReady)
+	url := "/api/portal/storage-servers/" + env.storageServer + "/packages/spk_1/copies"
+
+	var res struct {
+		Data []portal.CopyJobResultDTO `json:"data"`
+	}
+	body := portal.CreateCopyJobsRequest{TargetServerIDs: []string{env.aiServer, "srv_missing", env.storageServer}}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, body, http.StatusOK, &res)
+	want := []portal.CopyJobResultDTO{
+		{TargetServerID: env.aiServer, ErrorCode: portal.CopyReasonTargetNotConfigured},
+		{TargetServerID: "srv_missing", ErrorCode: "server.not_found"},
+		{TargetServerID: env.storageServer, ErrorCode: "server.not_found"},
+	}
+	if len(res.Data) != len(want) {
+		t.Fatalf("results = %+v", res.Data)
+	}
+	for i, w := range want {
+		if res.Data[i].TargetServerID != w.TargetServerID || res.Data[i].ErrorCode != w.ErrorCode || res.Data[i].Job != nil {
+			t.Fatalf("result %d = %+v, want %+v", i, res.Data[i], w)
+		}
+	}
+	// A target the caller cannot manage is refused per target, not the call.
+	doGroupReq(t, env.srv, env.viewer, http.MethodPost, url, portal.CreateCopyJobsRequest{TargetServerIDs: []string{env.aiServer}}, http.StatusOK, &res)
+	if len(res.Data) != 1 || res.Data[0].ErrorCode != "server.not_found" {
+		t.Fatalf("viewer results = %+v", res.Data)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, portal.CreateCopyJobsRequest{}, http.StatusBadRequest, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, map[string]any{"target_server_ids": []string{"../x"}}, http.StatusBadRequest, nil)
+	doGroupReq(t, env.srv, env.other, http.MethodPost, url, body, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, url, nil, http.StatusMethodNotAllowed, nil)
+}
+
+func TestServerStorageJobsEndpointGate(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	now := time.Now().UTC()
+	mk := func(id, kind, state, src, dst string) {
+		t.Helper()
+		if err := env.srv.Routes.CreateStorageJob(context.Background(), routing.StorageJob{
+			ID: id, Kind: kind, State: state, InitiatedBy: "usr_owner", SourceServerID: src, TargetServerID: dst,
+			PackageID: "spk_x", PackageSnapshot: "{}", CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("sjb_copy", routing.StorageJobCopy, routing.StorageJobRunning, env.storageServer, env.aiServer)
+	mk("sjb_done", routing.StorageJobCopy, routing.StorageJobDone, env.storageServer, env.aiServer)
+	mk("sjb_elsewhere", routing.StorageJobCopy, routing.StorageJobRunning, env.storageServer, env.dualServer)
+	env.srv.storageProgress.Set(env.aiServer, portal.AgentTransferJobReport{JobID: "sjb_copy", Phase: "transferring", BytesDone: 2, BytesTotal: 4}, now)
+	url := "/api/portal/servers/" + env.aiServer + "/storage-jobs"
+
+	var list struct {
+		Data []portal.StorageJobDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, url+"?active=1&limit=5", nil, http.StatusOK, &list)
+	if len(list.Data) != 1 || list.Data[0].ID != "sjb_copy" || list.Data[0].Progress == nil || list.Data[0].Progress.Phase != "transferring" {
+		t.Fatalf("active jobs = %+v", list.Data)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, url, nil, http.StatusOK, &list)
+	if len(list.Data) != 2 {
+		t.Fatalf("all jobs = %+v", list.Data)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, url+"?limit=abc", nil, http.StatusBadRequest, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, nil, http.StatusMethodNotAllowed, nil)
+	// No access to the server: indistinguishable from a missing one; a
+	// storage-only server has no AI view.
+	doGroupReq(t, env.srv, env.stranger, http.MethodGet, url, nil, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/servers/"+env.storageServer+"/storage-jobs", nil, http.StatusNotFound, nil)
+}

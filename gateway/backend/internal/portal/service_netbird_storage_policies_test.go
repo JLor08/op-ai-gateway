@@ -6,6 +6,7 @@ package portal
 import (
 	"context"
 	"op-ai-gateway/internal/routing"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -75,6 +76,20 @@ func TestStoragePolicyRequestShape(t *testing.T) {
 	if strings.HasPrefix(StoragePolicyPrefix, NetbirdManagedPolicyPrefix) || strings.HasPrefix(StoragePolicyPrefix, NetbirdRPCPolicyPrefix) {
 		t.Fatalf("%q collides with another family", StoragePolicyPrefix)
 	}
+}
+
+// storedPolicyRules is a copy of the rules the fake currently holds for
+// policy id.
+func (f *fakeNetbird) storedPolicyRules(id string) []any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.policies {
+		if p["id"] == id {
+			rules, _ := p["rules"].([]any)
+			return slices.Clone(rules)
+		}
+	}
+	return nil
 }
 
 func seedStoragePolicy(f *fakeNetbird, id, serverID string, rules ...storageRule) {
@@ -297,9 +312,18 @@ func TestStoragePolicyKeepsRunningCopyRuleAcrossBlip(t *testing.T) {
 	}
 	seedStoragePolicy(e.fake, "pol-st", "st", storageRule{"g-a", "g-st", "7443"})
 	e.svc.storage.copyFailSince = map[string]time.Time{"j1": rpcPolicyNow.Add(-CopyDerivationGrace + time.Minute)}
+	rulesBefore := e.fake.storedPolicyRules("pol-st")
+	updates, creates := e.fake.policyUpdateCount(), e.fake.policyCreateCount()
 	e.reconcileStorage()
 	if e.fake.wasPolicyDeleted("pol-st") {
 		t.Fatal("the rule was deleted within the grace")
+	}
+	// Held means untouched: no update or create call, the same rules.
+	if e.fake.policyUpdateCount() != updates || e.fake.policyCreateCount() != creates {
+		t.Fatalf("the held policy was rewritten: updates %d -> %d, creates %d -> %d", updates, e.fake.policyUpdateCount(), creates, e.fake.policyCreateCount())
+	}
+	if after := e.fake.storedPolicyRules("pol-st"); !reflect.DeepEqual(after, rulesBefore) || len(after) != 1 {
+		t.Fatalf("held rules = %v, want %v", after, rulesBefore)
 	}
 	e.svc.storage.copyFailSince["j1"] = rpcPolicyNow.Add(-CopyDerivationGrace)
 	e.reconcileStorage()

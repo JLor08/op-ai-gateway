@@ -48,6 +48,7 @@ type API interface {
 	StorageCatalog(context.Context, auth.Token, string) (StorageCatalogDTO, error)
 	DeleteStoragePackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
 	StorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
+	ServerStorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
 	CancelStorageJob(context.Context, auth.Token, string) error
 	CreateStorageUpload(context.Context, auth.Token, string, CreateStorageUploadRequest) (StorageUploadDTO, error)
 	StorageUploadTarget(context.Context, auth.Token, string, string) (StorageListenerTarget, error)

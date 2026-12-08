@@ -392,6 +392,9 @@ function baseServerListApi(): ServerListApi {
     getHFListing: vi.fn(),
     createHFImport: vi.fn(),
     listStorageJobs: vi.fn(async () => []),
+    listServerStorageJobs: vi.fn(async () => []),
+    listCopyTargets: vi.fn(async () => []),
+    createCopyJobs: vi.fn(async () => []),
     serverAvailability: vi.fn(async () => ({ points: [], from: '', to: '' })),
     serverHardware: vi.fn(async () => ({ available: false })),
     serverPerfHistory: vi.fn(async () => ({ points: [], from: '', to: '' })),
@@ -3804,6 +3807,53 @@ describe('ServerList storage section and roles', () => {
     expect(
       await screen.findByText(`server.role_right_missing: ${t.errorServerRoleRightMissing}`),
     ).toBeInTheDocument();
+  });
+});
+
+describe('ServerList copy jobs action', () => {
+  const aiServer = makeServer('ai1', 'healthy');
+  const storageOnly = { ...makeServer('stor', 'healthy'), roles: ['storage' as const] };
+  const dual = { ...makeServer('dual', 'healthy'), roles: ['ai' as const, 'storage' as const] };
+
+  function renderIn(section: 'ai' | 'storage', servers: PortalServer[], over = {}) {
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      listStorageServers: vi.fn(async () => ({ data: servers })),
+      ...over,
+    };
+    render(
+      <ToastProvider>
+        <ServerList
+          t={t}
+          api={fakeApi}
+          servers={section === 'ai' ? servers : []}
+          setServers={vi.fn()}
+          role="admin"
+          section={section}
+        />
+      </ToastProvider>,
+    );
+    return fakeApi;
+  }
+
+  it('opens the server-scope copy jobs of an AI server from the AI section', async () => {
+    const fakeApi = renderIn('ai', [aiServer]);
+    fireEvent.click(await screen.findByRole('button', { name: t.serverActionCopyJobs }));
+    expect(await screen.findByText(t.storageJobsNoneActive)).toBeInTheDocument();
+    expect(fakeApi.listServerStorageJobs).toHaveBeenCalledWith('ai1', { active: true });
+    expect(fakeApi.listStorageJobs).not.toHaveBeenCalled();
+  });
+
+  it('offers it for an AI-role server only, and not in the storage section', async () => {
+    renderIn('storage', [dual]);
+    await screen.findByText('Server dual');
+    expect(screen.queryByRole('button', { name: t.serverActionCopyJobs })).toBeNull();
+    cleanup();
+    renderIn('ai', [storageOnly]);
+    await screen.findByText('Server stor');
+    expect(screen.queryByRole('button', { name: t.serverActionCopyJobs })).toBeNull();
   });
 });
 

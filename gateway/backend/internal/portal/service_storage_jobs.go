@@ -73,6 +73,33 @@ func (s *Service) StorageJobs(ctx context.Context, principal auth.Token, serverI
 	return s.storageJobDTOs(ctx, jobs), nil
 }
 
+// ServerStorageJobs lists the copy jobs that target serverID, newest first
+// (authorizeServer: the AI server's own view, so anyone who can see the server
+// sees the copies onto it). limit defaults to 50 and is capped at 500. Jobs
+// the server only serves as a source are not part of this view.
+func (s *Service) ServerStorageJobs(ctx context.Context, principal auth.Token, serverID string, active bool, limit int) ([]StorageJobDTO, error) {
+	if _, err := s.authorizeServer(ctx, principal, serverID); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = defaultStorageJobLimit
+	}
+	limit = min(limit, maxStorageJobLimit)
+	// The store lists source and target jobs together; filter before the
+	// limit so imports served by a dual-role server cannot crowd copies out.
+	jobs, err := s.routes.StorageJobsByServer(ctx, serverID, active, maxStorageJobLimit)
+	if err != nil {
+		return nil, err
+	}
+	jobs = slices.DeleteFunc(jobs, func(j routing.StorageJob) bool {
+		return j.Kind != routing.StorageJobCopy || j.TargetServerID != serverID
+	})
+	if len(jobs) > limit {
+		jobs = jobs[:limit]
+	}
+	return s.storageJobDTOs(ctx, jobs), nil
+}
+
 func (s *Service) storageJobDTOs(ctx context.Context, jobs []routing.StorageJob) []StorageJobDTO {
 	ids := make([]string, 0, len(jobs))
 	for _, j := range jobs {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StorageJobsSection } from './StorageJobsSection';
 import { messages } from '../i18n';
@@ -230,5 +230,67 @@ describe('StorageJobsSection', () => {
     );
     expect(await screen.findByText('down')).toBeInTheDocument();
     await waitFor(() => expect(waits).toEqual([1000, 2000, 4000, 5000, 5000]));
+  });
+
+  it('lists the copy jobs onto an AI server in the server scope and lets the viewer cancel', async () => {
+    const copy = job({
+      id: 'c1',
+      kind: 'copy',
+      source_server_id: 'st1',
+      target_server_id: 'ai1',
+      progress: { ...progress, phase: 'verifying' },
+    });
+    const listServerStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? [copy] : [],
+    );
+    const listStorageJobs = vi.fn(async () => []);
+    const cancelStorageJob = vi.fn(async () => undefined);
+    let tick: () => void = () => undefined;
+    const sleep = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          tick = resolve;
+        }),
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listServerStorageJobs, listStorageJobs, cancelStorageJob } as never}
+        serverId="ai1"
+        scope="server"
+        sleep={sleep}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-c1');
+    expect(row).toHaveTextContent(t.storageJobKindCopy);
+    expect(row).toHaveTextContent(t.storageJobPhaseVerifying);
+    expect(listServerStorageJobs).toHaveBeenCalledWith('ai1', { active: true });
+    expect(listStorageJobs).not.toHaveBeenCalled();
+    // No catalog read decides cancel here: it is offered right away.
+    fireEvent.click(within(row).getByRole('button', { name: t.storageJobsCancel }));
+    await waitFor(() => expect(cancelStorageJob).toHaveBeenCalledWith('c1'));
+    tick();
+  });
+
+  it('labels a failed copy job by its code in the history', async () => {
+    const failed = job({
+      id: 'c2',
+      kind: 'copy',
+      state: 'failed',
+      error_code: 'copy.hash_mismatch',
+    });
+    const listServerStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? [] : [failed],
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listServerStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="ai1"
+        scope="server"
+        sleep={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(t.errorCopyHashMismatch)).toBeInTheDocument();
   });
 });

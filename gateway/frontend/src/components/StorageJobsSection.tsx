@@ -52,11 +52,13 @@ const PHASE_LABEL: Record<string, MessageKey> = {
 
 export type StorageJobsSectionProps = Readonly<{
   t: Translation;
-  api: Pick<PortalApi, 'listStorageJobs' | 'cancelStorageJob'> &
-    Partial<Pick<PortalApi, 'getStorageCatalog'>>;
+  // 'storage' needs listStorageJobs, 'server' needs listServerStorageJobs.
+  api: Pick<PortalApi, 'cancelStorageJob'> &
+    Partial<Pick<PortalApi, 'listStorageJobs' | 'listServerStorageJobs' | 'getStorageCatalog'>>;
   serverId: string;
-  // Phase 3 adds 'server' (the jobs of an AI server's installs).
-  scope: 'storage';
+  // 'storage': the jobs of a storage server (manage gate). 'server': the
+  // copy jobs onto an AI server, cancellable by everyone who can see them.
+  scope: 'storage' | 'server';
   // Replaceable in tests (the poll wait); rejects when the signal aborts.
   sleep?: AbortableSleep;
   // Whether the caller may cancel jobs. Undefined: read can_manage from the
@@ -96,6 +98,7 @@ export function StorageJobsSection({
   t,
   api,
   serverId,
+  scope,
   sleep,
   canManage: canManageProp,
 }: StorageJobsSectionProps) {
@@ -117,11 +120,22 @@ export function StorageJobsSection({
   // The loop reads the current messages without restarting on a language change.
   const tRef = useRef(t);
   tRef.current = t;
-  const canManage = canManageProp ?? fetchedCanManage;
+  // In the server scope whoever sees the list may cancel (the backend gate
+  // is the same); in the storage scope the catalog's can_manage decides.
+  const canManage = canManageProp ?? (scope === 'server' ? true : fetchedCanManage);
+
+  const listJobs = useCallback(
+    (id: string, opts: { active?: boolean; limit?: number }) => {
+      const list = scope === 'server' ? api.listServerStorageJobs : api.listStorageJobs;
+      if (!list) return Promise.reject(new Error(`no job list for scope ${scope}`));
+      return list(id, opts);
+    },
+    [api, scope],
+  );
 
   const getCatalog = api.getStorageCatalog;
   useEffect(() => {
-    if (canManageProp !== undefined || !getCatalog) return;
+    if (canManageProp !== undefined || scope === 'server' || !getCatalog) return;
     let live = true;
     getCatalog(serverId)
       .then((c) => live && setFetchedCanManage(c.can_manage))
@@ -129,15 +143,15 @@ export function StorageJobsSection({
     return () => {
       live = false;
     };
-  }, [canManageProp, getCatalog, serverId]);
+  }, [canManageProp, scope, getCatalog, serverId]);
 
   const loadHistory = useCallback(
     async (n: number) => {
-      const rows = await api.listStorageJobs(serverId, { limit: n });
+      const rows = await listJobs(serverId, { limit: n });
       setHistory(rows.filter((j) => j.state !== 'queued' && j.state !== 'running'));
       setMore(rows.length >= n);
     },
-    [api, serverId],
+    [listJobs, serverId],
   );
 
   // The poll loop: one fetch, then another second only while a job is active.
@@ -156,7 +170,7 @@ export function StorageJobsSection({
             await loadHistory(limitRef.current);
             historyLoaded = true;
           }
-          const rows = await api.listStorageJobs(serverId, { active: true });
+          const rows = await listJobs(serverId, { active: true });
           if (ctl.signal.aborted) return;
           setActive(rows);
           setError('');
@@ -182,7 +196,7 @@ export function StorageJobsSection({
       }
     })();
     return () => ctl.abort();
-  }, [api, serverId, sleep, kick, loadHistory]);
+  }, [listJobs, serverId, sleep, kick, loadHistory]);
 
   const loadMore = async () => {
     const next = limit + PAGE;

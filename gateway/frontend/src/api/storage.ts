@@ -181,6 +181,26 @@ export interface HFImportRequest {
   paths: string[];
 }
 
+// One AI server as a copy target of a package (CopyTargetDTO).
+export interface CopyTarget {
+  server_id: string;
+  name: string;
+  eligible: boolean;
+  // copy.target_not_configured, copy.space_insufficient ... typed wide.
+  reason?: string;
+  fits?: boolean;
+  free_bytes?: number;
+  required_bytes?: number;
+}
+
+// The outcome for one requested target (CopyJobResultDTO): the queued job or
+// the code it was refused with.
+export interface CopyJobResult {
+  target_server_id: string;
+  job?: StorageJob;
+  error_code?: string;
+}
+
 const base = (serverId: string) => `/api/portal/storage-servers/${encodeURIComponent(serverId)}`;
 
 export function storageApi(fetcher: Fetcher) {
@@ -225,6 +245,35 @@ export function storageApi(fetcher: Fetcher) {
       const res = await request<{ data: StorageJob[] }>(
         fetcher,
         `${base(serverId)}/jobs${buildQueryString({ active: opts.active ? '1' : undefined, limit: opts.limit })}`,
+      );
+      return res.data;
+    },
+    listServerStorageJobs: async (
+      serverId: string,
+      opts: { active?: boolean; limit?: number } = {},
+    ): Promise<StorageJob[]> => {
+      const res = await request<{ data: StorageJob[] }>(
+        fetcher,
+        `/api/portal/servers/${encodeURIComponent(serverId)}/storage-jobs${buildQueryString({ active: opts.active ? '1' : undefined, limit: opts.limit })}`,
+      );
+      return res.data;
+    },
+    listCopyTargets: async (serverId: string, packageId: string): Promise<CopyTarget[]> => {
+      const res = await request<{ data: CopyTarget[] }>(
+        fetcher,
+        `${base(serverId)}/packages/${encodeURIComponent(packageId)}/copy-targets`,
+      );
+      return res.data;
+    },
+    createCopyJobs: async (
+      serverId: string,
+      packageId: string,
+      targetServerIds: string[],
+    ): Promise<CopyJobResult[]> => {
+      const res = await request<{ data: CopyJobResult[] }>(
+        fetcher,
+        `${base(serverId)}/packages/${encodeURIComponent(packageId)}/copies`,
+        { method: 'POST', body: { target_server_ids: targetServerIds } },
       );
       return res.data;
     },

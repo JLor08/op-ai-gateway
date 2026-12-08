@@ -2559,6 +2559,18 @@ func (_d *APIWithTracing) ServerRuntimeReportView(ctx context.Context, t1 auth.T
 	return _d.API.ServerRuntimeReportView(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) ServerStorageJobs(ctx context.Context, t1 auth.Token, s1 string, b1 bool, i1 int) (sa1 []StorageJobDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ServerStorageJobs")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ServerStorageJobs(ctx, t1, s1, b1, i1)
+}
+
 func (_d *APIWithTracing) ServiceAdminGroupCandidates(ctx context.Context, t1 auth.Token) (aa1 []AdminGroupCandidateDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ServiceAdminGroupCandidates")
 	defer span.End()

@@ -29,6 +29,7 @@ import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { Panel } from './shared/Panel';
 import { StatusChip } from './shared/StatusChip';
 import { ConfirmDialog } from './shared/ConfirmDialog';
+import { CopyPackageDialog } from './CopyPackageDialog';
 import { HFImportDialog, type HFImportDialogProps } from './HFImportDialog';
 import { StorageUploadDialog, type StorageUploadDialogProps } from './StorageUploadDialog';
 import { STORAGE_CATEGORY_LABEL } from './storagePackageName';
@@ -62,6 +63,8 @@ export type StorageCatalogSectionProps = Readonly<{
     | 'requestHFListing'
     | 'getHFListing'
     | 'createHFImport'
+    | 'listCopyTargets'
+    | 'createCopyJobs'
   >;
   server: PortalServer;
   // Passed through to the dialogs so tests can inject fakes.
@@ -119,6 +122,7 @@ export function StorageCatalogSection({
   const [uploadOpen, setUploadOpen] = useState(false);
   const [hfOpen, setHfOpen] = useState(false);
   const [deleting, setDeleting] = useState<StoragePackage | null>(null);
+  const [copying, setCopying] = useState<StoragePackage | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -213,6 +217,15 @@ export function StorageCatalogSection({
                 onClick={() => toggle(p.id)}
               >
                 {open ? t.storageHideHashes : t.storageShowHashes}
+              </Button>
+            )}
+            {p.state === 'ready' && (
+              <Button
+                size="small"
+                aria-label={`${t.storageCopyAction} ${p.name}`}
+                onClick={() => setCopying(p)}
+              >
+                {t.storageCopyAction}
               </Button>
             )}
             {canManage && (
@@ -352,6 +365,17 @@ export function StorageCatalogSection({
             sleep={hfSleep}
           />
         </>
+      )}
+      {copying && (
+        <CopyPackageDialog
+          serverId={server.id}
+          pkg={copying}
+          open
+          onClose={() => setCopying(null)}
+          onDone={() => void load()}
+          t={t}
+          api={api}
+        />
       )}
       <ConfirmDialog
         open={deleting !== null}

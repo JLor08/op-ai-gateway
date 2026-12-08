@@ -67,6 +67,8 @@ function renderIt(
     requestHFListing: vi.fn(),
     getHFListing: vi.fn(),
     createHFImport: vi.fn(),
+    listCopyTargets: vi.fn(async () => []),
+    createCopyJobs: vi.fn(async () => []),
     ...extra,
   };
   render(<StorageCatalogSection t={t} api={api as never} server={server} pollSleep={pollSleep} />);
@@ -199,5 +201,46 @@ describe('StorageCatalogSection', () => {
     renderIt(catalog({ packages: [pkg({})] }), {}, sleep);
     await screen.findByText('qwen');
     expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('offers the copy action on ready packages only, to a viewer as well', async () => {
+    renderIt(
+      catalog({
+        can_manage: false,
+        packages: [
+          pkg({}),
+          pkg({ id: 'p2', name: 'busy', state: 'ingesting' }),
+          pkg({ id: 'p3', name: 'gone', state: 'missing' }),
+        ],
+      }),
+    );
+    await screen.findByText('qwen');
+    expect(screen.getByRole('button', { name: `${t.storageCopyAction} qwen` })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: `${t.storageCopyAction} busy` })).toBeNull();
+    expect(screen.queryByRole('button', { name: `${t.storageCopyAction} gone` })).toBeNull();
+  });
+
+  it('opens the copy dialog for the package and reloads once copies were queued', async () => {
+    const api = renderIt(catalog({ packages: [pkg({})] }), {
+      listCopyTargets: vi.fn(async () => [
+        {
+          server_id: 'a',
+          name: 'Alpha',
+          eligible: true,
+          fits: true,
+          free_bytes: 9,
+          required_bytes: 1,
+        },
+      ]),
+      createCopyJobs: vi.fn(async () => [{ target_server_id: 'a', job: { id: 'j' } }]),
+    });
+    fireEvent.click(await screen.findByRole('button', { name: `${t.storageCopyAction} qwen` }));
+    expect(api.listCopyTargets).toHaveBeenCalledWith('srv_1', 'p1');
+    fireEvent.click(within(await screen.findByTestId('copy-target-a')).getByRole('checkbox'));
+    const loads = api.getStorageCatalog.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: t.copyDialogStart }));
+    await screen.findByTestId('copy-result-a');
+    expect(api.createCopyJobs).toHaveBeenCalledWith('srv_1', 'p1', ['a']);
+    await waitFor(() => expect(api.getStorageCatalog.mock.calls.length).toBeGreaterThan(loads));
   });
 });

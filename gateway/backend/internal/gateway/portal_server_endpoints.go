@@ -115,6 +115,10 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 		s.handlePortalServerRoles(w, r, token, parts[0])
 		return
 	}
+	if len(parts) == 2 && parts[1] == "storage-jobs" && parts[0] != "" {
+		s.handlePortalServerStorageJobs(w, r, token, parts[0])
+		return
+	}
 	if len(parts) == 2 && parts[1] == "agent-token" && parts[0] != "" {
 		s.handlePortalServerAgentToken(w, r, token, parts[0])
 		return
