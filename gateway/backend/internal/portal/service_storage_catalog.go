@@ -160,13 +160,28 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 	if pkg.ServerID != srv.ID {
 		return StorageJobDTO{}, routing.ErrStoragePackageNotFound
 	}
+	prev := pkg.State
 	switch pkg.State {
 	case routing.StoragePackageReady, routing.StoragePackageMissing, routing.StoragePackageFailed:
+	case routing.StoragePackageDeleting, routing.StoragePackageIngesting:
+		// With no queued or running job behind it the package is an orphan (a
+		// crash, or a cancel whose second write failed): nothing else can move
+		// it, so it may be deleted like a missing one. The agent's delete is
+		// idempotent, so an id it never had still ends as done.
+		busy, err := s.packageHasActiveJob(ctx, pkg.ID)
+		if err != nil {
+			return StorageJobDTO{}, err
+		}
+		if busy {
+			return StorageJobDTO{}, ErrStoragePackageBusy
+		}
+		prev = routing.StoragePackageMissing
 	default:
 		return StorageJobDTO{}, ErrStoragePackageBusy
 	}
 	now := s.clock().UTC()
 	snap := storageDeleteSnapshot(pkg)
+	snap.PreviousState = prev
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return StorageJobDTO{}, err
@@ -177,28 +192,46 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 		PackageSnapshot: string(raw), BytesTotal: pkg.SizeBytes, CreatedAt: now, StartedAt: &now,
 	}
 	if pkg.State == routing.StoragePackageFailed {
-		// Nothing on disk: remove the row now and keep a finished job as the
-		// audit trail.
+		// Nothing on disk: keep a finished job as the audit trail first, then
+		// remove the row (a failure in between leaves a failed row to delete again).
 		job.State, job.FinishedAt = routing.StorageJobDone, &now
-		if err := s.routes.DeleteStoragePackage(ctx, pkg.ID); err != nil {
+		if err := s.routes.CreateStorageJob(ctx, job); err != nil {
 			return StorageJobDTO{}, err
 		}
-		if err := s.routes.CreateStorageJob(ctx, job); err != nil {
+		if err := s.routes.DeleteStoragePackage(ctx, pkg.ID); err != nil {
 			return StorageJobDTO{}, err
 		}
 		return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], nil
 	}
-	if err := s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, ""); err != nil {
+	// The job comes first: a crash after it leaves a running delete whose
+	// outcome removes the row, a crash after the state change alone would leave
+	// a package nothing could move.
+	if err := s.routes.CreateStorageJob(ctx, job); err != nil {
 		return StorageJobDTO{}, err
 	}
-	if err := s.routes.CreateStorageJob(ctx, job); err != nil {
-		if rerr := s.routes.SetStoragePackageState(ctx, pkg.ID, pkg.State, pkg.Error); rerr != nil {
-			slog.Error("storage delete: restoring package state failed", "package_id", pkg.ID, "err", rerr)
+	if err := s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, ""); err != nil {
+		if ferr := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobFailed, now, storageErrJobFailed, "the package could not be marked deleting", ""); ferr != nil {
+			slog.Error("storage delete: finishing the job of an unmarked package failed", "job_id", job.ID, "err", ferr)
 		}
 		return StorageJobDTO{}, err
 	}
 	s.transferDocumentChanged(srv.ID)
 	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], nil
+}
+
+// packageHasActiveJob reports whether a queued or running job references the
+// package.
+func (s *Service) packageHasActiveJob(ctx context.Context, packageID string) (bool, error) {
+	jobs, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, j := range jobs {
+		if j.PackageID == packageID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func storageDeleteSnapshot(pkg routing.StoragePackage) StorageJobSnapshot {
@@ -216,10 +249,12 @@ func storageDeleteSnapshot(pkg routing.StoragePackage) StorageJobSnapshot {
 // recordStorageDeleteOutcome settles a delete job. The package is changed
 // first (both changes are idempotent, so a retry after a failure is safe),
 // then the job is finished: done removes the row (an unknown package is
-// already gone), anything else returns the package to the state it had.
+// already gone), anything else re-judges the package against the last
+// inventory. A job that is already terminal (a cancel won the race) leaves the
+// package alone.
 func (s *Service) recordStorageDeleteOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
 	s.storage.catalogMu.Lock()
-	err := s.settleDeletePackage(ctx, job, out.State == routing.StorageJobDone)
+	err := s.settleDeleteOutcomeLocked(ctx, job, out)
 	s.storage.catalogMu.Unlock()
 	if err != nil {
 		return err
@@ -227,6 +262,26 @@ func (s *Service) recordStorageDeleteOutcome(ctx context.Context, job routing.St
 	return s.finishStorageJob(ctx, job, out)
 }
 
+func (s *Service) settleDeleteOutcomeLocked(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	cur, err := s.routes.StorageJob(ctx, job.ID)
+	if errors.Is(err, routing.ErrStorageJobNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if routing.IsTerminalStorageJobState(cur.State) {
+		return nil
+	}
+	return s.settleDeletePackage(ctx, job, out.State == routing.StorageJobDone)
+}
+
+// settleDeletePackage removes the row of a deleted package, or takes a package
+// out of deleting by judging it against the server's last inventory (no
+// inventory yet: missing, until the next one confirms the files). The delete
+// may have removed some files before it failed or was cancelled, and the agent
+// reports an inventory only when it changes, so the state before the delete
+// cannot be trusted. Call with catalogMu held.
 func (s *Service) settleDeletePackage(ctx context.Context, job routing.StorageJob, deleted bool) error {
 	if deleted {
 		if err := s.routes.DeleteStoragePackage(ctx, job.PackageID); err != nil && !errors.Is(err, routing.ErrStoragePackageNotFound) {
@@ -244,20 +299,29 @@ func (s *Service) settleDeletePackage(ctx context.Context, job routing.StorageJo
 	if pkg.State != routing.StoragePackageDeleting {
 		return nil
 	}
-	prev := routing.StoragePackageReady
-	if snap, ok := parseStorageSnapshot(job); ok && snap.PreviousState != "" && snap.PreviousState != routing.StoragePackageDeleting {
-		prev = snap.PreviousState
+	state, errMsg := s.judgeAgainstLastInventory(pkg)
+	return s.routes.SetStoragePackageState(ctx, pkg.ID, state, errMsg)
+}
+
+// judgeAgainstLastInventory is the state a package has by the last inventory
+// its server reported: ready when it holds every catalogued file, else missing.
+func (s *Service) judgeAgainstLastInventory(p routing.StoragePackage) (state, errMsg string) {
+	s.storage.mu.Lock()
+	inv, known := s.storage.lastInventory[p.ServerID]
+	s.storage.mu.Unlock()
+	if known && inventoryHolds(inv, p) {
+		return routing.StoragePackageReady, ""
 	}
-	return s.routes.SetStoragePackageState(ctx, pkg.ID, prev, "")
+	return routing.StoragePackageMissing, storageErrFilesMissing
 }
 
 // RecordStorageInventory judges the ready and missing packages of serverID
 // against the agent's on-disk inventory: every catalogued file present with
 // the catalogued size is ready, anything else missing. Packages in another
 // state are left alone (they are changing), and inventory ids the catalog does
-// not know are ignored (a job cancelled mid-install can leave one). The first
-// call per server per process marks the inventory as known; until then
-// nothing is ever flipped.
+// not know are ignored (a job cancelled mid-install can leave one). The last
+// inventory of each server is kept so a package leaving deleting can be judged
+// against it at once.
 func (s *Service) RecordStorageInventory(ctx context.Context, serverID string, inv []StorageInventoryEntry) error {
 	reported := make(map[string]map[string]int64, len(inv))
 	for _, e := range inv {
@@ -269,6 +333,13 @@ func (s *Service) RecordStorageInventory(ctx context.Context, serverID string, i
 	}
 	s.storage.catalogMu.Lock()
 	defer s.storage.catalogMu.Unlock()
+	// Kept first: a package that leaves deleting while this runs must see it.
+	s.storage.mu.Lock()
+	if s.storage.lastInventory == nil {
+		s.storage.lastInventory = map[string]map[string]map[string]int64{}
+	}
+	s.storage.lastInventory[serverID] = reported
+	s.storage.mu.Unlock()
 	pkgs, err := s.routes.StoragePackagesByServer(ctx, serverID)
 	if err != nil {
 		return err
@@ -288,12 +359,6 @@ func (s *Service) RecordStorageInventory(ctx context.Context, serverID string, i
 			return err
 		}
 	}
-	s.storage.mu.Lock()
-	if s.storage.inventoryKnown == nil {
-		s.storage.inventoryKnown = map[string]bool{}
-	}
-	s.storage.inventoryKnown[serverID] = true
-	s.storage.mu.Unlock()
 	return nil
 }
 

@@ -212,10 +212,11 @@ type storageRuntime struct {
 
 	// catalogMu serializes the read-modify-write of package states (delete,
 	// cancel, drift) so a drift verdict cannot overwrite a deleting package.
-	// Never held across a call that takes mu.
+	// Lock order: catalogMu, then mu (never the other way round).
 	catalogMu sync.Mutex
-	// inventoryKnown holds the servers whose inventory this process has seen.
-	inventoryKnown map[string]bool
+	// lastInventory is the newest on-disk inventory each server reported:
+	// package id -> rel path -> size. Guarded by mu.
+	lastInventory map[string]map[string]map[string]int64
 }
 
 // StorageCaps is the storage-role capability document an agent reports in its
@@ -343,6 +344,7 @@ func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentSt
 			if !ok {
 				// Snapshots are immutable, so this job was never deliverable:
 				// fail it rather than leave it running, and keep deriving.
+				slog.Error("failing storage job with an unreadable snapshot", "job_id", job.ID, "code", StorageErrSnapshotInvalid)
 				out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
 				if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
 					return nil, err
@@ -374,7 +376,7 @@ func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentSt
 func parseStorageSnapshot(job routing.StorageJob) (StorageJobSnapshot, bool) {
 	var snap StorageJobSnapshot
 	if err := json.Unmarshal([]byte(job.PackageSnapshot), &snap); err != nil {
-		slog.Error("storage job has an unreadable package snapshot; the job is failed with job.snapshot_invalid", "job_id", job.ID, "err", err)
+		slog.Error("storage job has an unreadable package snapshot", "job_id", job.ID, "err", err)
 		return StorageJobSnapshot{}, false
 	}
 	return snap, true
@@ -477,8 +479,9 @@ func clampText(s string, n int) string {
 // RecordTransferReport ingests an agent's report. An entry is dropped when its
 // job is unknown, not running, or does not name serverID as the reporting
 // server. It returns the entries it accepted (one store read each); a terminal
-// phase finishes the job through the per-kind handler. A store error other than "job not found" is returned so the agent, which keeps
-// reporting a terminal outcome, retries.
+// phase finishes the job through the per-kind handler. A store error other
+// than "job not found" is returned so the agent, which keeps reporting a
+// terminal outcome, retries.
 func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep AgentTransferReport) ([]AgentTransferJobReport, error) {
 	var firstErr error
 	var accepted []AgentTransferJobReport
