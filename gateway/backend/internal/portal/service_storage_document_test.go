@@ -867,6 +867,37 @@ func TestDeletePackageCancelsCopies(t *testing.T) {
 	}
 }
 
+// A held document (R41) becomes servable when the address heals, with no
+// capability report to say so: the derivation that observes the recovery
+// pushes both documents of the copy, once.
+func TestHealedCopyDerivationPushesBothDocuments(t *testing.T) {
+	f := newCopyFixture(t)
+	job := copyJobOf(t, f, "spk_c", f.ai.ID)
+	f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: false})
+	// No earlier derivation in this process: the failure holds the document.
+	if doc, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.ai.ID); err != nil || !doc.AwaitsCopyDerivation {
+		t.Fatalf("not held: %+v, %v", doc, err)
+	}
+	f.changed = nil
+	// Still failing: nothing is pushed.
+	f.e.svc.SweepStorageJobs(f.e.ctx, f.e.now.Add(time.Second), func(string) (time.Time, bool) { return f.e.now, true })
+	if len(f.changed) != 0 {
+		t.Fatalf("pushed while still failing: %v", f.changed)
+	}
+	// The listener heals; the next sweep observes it.
+	f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: true})
+	f.e.svc.SweepStorageJobs(f.e.ctx, f.e.now.Add(2*time.Second), func(string) (time.Time, bool) { return f.e.now, true })
+	if !slices.Contains(f.changed, f.st.ID) || !slices.Contains(f.changed, f.ai.ID) {
+		t.Fatalf("both documents are pushed after the heal, got %v (job %s)", f.changed, job.ID)
+	}
+	// A steady derivation pushes nothing more.
+	f.changed = nil
+	f.e.svc.SweepStorageJobs(f.e.ctx, f.e.now.Add(3*time.Second), func(string) (time.Time, bool) { return f.e.now, true })
+	if len(f.changed) != 0 {
+		t.Fatalf("pushed without a change: %v", f.changed)
+	}
+}
+
 func TestSweepExpiresGrantAndFailsOrphans(t *testing.T) {
 	sweepAt := func(f copyFixture, d time.Duration) {
 		f.e.svc.SweepStorageJobs(f.e.ctx, f.e.now.Add(d), func(string) (time.Time, bool) { return f.e.now.Add(d), true })
@@ -1117,10 +1148,11 @@ func TestBinaryCopyCarriesSnapshotEntriesAndValidatesExtractedFiles(t *testing.T
 	if string(c.Entries) != entries || c.UnpackedBytes != 10 || c.Package.Kind != routing.StorageKindBinary || c.Package.Files[0].SHA256 != strings.Repeat("e", 64) {
 		t.Fatalf("copy = %+v", c)
 	}
-	// What the agent sends: the non-dir entries.
+	// What the agent sends: the non-dir entries, an entry the manifest has no
+	// hash for with an empty sha256 (server-agent/internal/install/finalize.go).
 	good := &AgentTransferJobResult{Path: "/opt/tool/1.0", Files: []AgentFileSpecDTO{
 		{RelPath: "bin/tool", Size: 7, SHA256: strings.Repeat("d", 64)},
-		{RelPath: "README", Size: 3, SHA256: strings.Repeat("0", 64)},
+		{RelPath: "README", Size: 3},
 	}}
 	for name, res := range map[string]*AgentTransferJobResult{
 		"directory entry": {Path: "/p", Files: append(slices.Clone(good.Files), AgentFileSpecDTO{RelPath: "bin", Size: 0})},

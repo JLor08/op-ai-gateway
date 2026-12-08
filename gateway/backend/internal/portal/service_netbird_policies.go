@@ -1005,6 +1005,8 @@ func (s *Service) reconcileAllServerPolicies(ctx context.Context) {
 	s.reconcilePingServersPolicyWith(ctx, ncfg, set, servers, policies)
 	// Per-member RPC cluster policies (same snapshot, same lock).
 	s.reconcileRPCPoliciesWith(ctx, ncfg, servers, policies)
+	// Per-storage-server copy policies (same snapshot, same lock).
+	s.reconcileStoragePoliciesWith(ctx, ncfg, servers, policies)
 }
 
 // netbirdPolicyToRequest converts a read-shape Policy back into a write-shape

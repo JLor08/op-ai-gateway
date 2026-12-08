@@ -466,8 +466,11 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 // reconcileStoragePoliciesForCopy is the hook of the NetBird storage-policy
 // pass: it runs once per CreateCopyJobs call that queued jobs, before they
 // are released, so the mesh rule for a new copy exists when the target first
-// connects. Task 8 fills it; until then it does nothing.
-func (s *Service) reconcileStoragePoliciesForCopy(_ context.Context) {}
+// connects. It runs the synchronous storage policy pass, which is gated on
+// manage_policies and never fails the request.
+func (s *Service) reconcileStoragePoliciesForCopy(ctx context.Context) {
+	s.reconcileStoragePolicies(ctx)
+}
 
 // maxCopyResultPath bounds the installed path a done report may carry.
 const maxCopyResultPath = 4096
@@ -599,16 +602,27 @@ func (s *Service) deriveCopyGraced(ctx context.Context, job routing.StorageJob, 
 	if err != nil {
 		return copyDerivation{}, err
 	}
-	s.storage.mu.Lock()
-	defer s.storage.mu.Unlock()
 	if code == "" {
+		s.storage.mu.Lock()
 		if s.storage.copyGood == nil {
 			s.storage.copyGood = map[string]copyGoodEntry{}
 		}
 		s.storage.copyGood[job.ID] = copyGoodEntry{path: d.path, secret: d.secret}
+		_, healed := s.storage.copyFailSince[job.ID]
 		delete(s.storage.copyFailSince, job.ID)
+		s.storage.mu.Unlock()
+		if healed {
+			// A derivation that failed before works again: the document a
+			// held agent was refused (or served from the last good one) may
+			// differ now, and nothing else would tell either agent. The hook
+			// is non-blocking and runs outside the lock.
+			s.transferDocumentChanged(job.SourceServerID)
+			s.transferDocumentChanged(job.TargetServerID)
+		}
 		return copyDerivation{d: d}, nil
 	}
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
 	if !transientCopyCode(code) {
 		return copyDerivation{code: code, msg: msg}, nil
 	}
