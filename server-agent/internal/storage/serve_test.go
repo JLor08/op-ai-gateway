@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/transfer"
@@ -80,7 +81,7 @@ type resp struct {
 
 func (e *serveEnv) get(method, job, index, secret, remote string, hdr ...string) resp {
 	r := httptest.NewRequest(method, "/v1/copies/"+job+"/files/"+index, nil)
-	r.RemoteAddr = remote + ":4000"
+	r.RemoteAddr = net.JoinHostPort(remote, "4000")
 	if secret != "" {
 		r.Header.Set("Authorization", "Bearer "+secret)
 	}
@@ -110,7 +111,8 @@ func TestServeRefusesForeignSourceAndExpiredGrant(t *testing.T) {
 	e.apply(e.grant("job-a", "s3cret", now.Add(time.Hour), "127.0.0.1"),
 		e.grant("job-b", "other", now.Add(time.Hour), "127.0.0.1"),
 		e.grant("job-old", "s3cret", now.Add(-time.Second), "127.0.0.1"),
-		e.grant("job-lan", "s3cret", now.Add(time.Hour), "10.0.0.9"))
+		e.grant("job-lan", "s3cret", now.Add(time.Hour), "10.0.0.9"),
+		e.grant("job-v6", "s3cret", now.Add(time.Hour), "fe80::1", "127.0.0.1"))
 	cases := []struct {
 		name                       string
 		job, index, secret, remote string
@@ -137,6 +139,15 @@ func TestServeRefusesForeignSourceAndExpiredGrant(t *testing.T) {
 		if len(r.body) > 128 || strings.Contains(string(r.body), "secret-model") {
 			t.Errorf("%s: body %q too large or leaks file bytes", c.name, r.body)
 		}
+	}
+	// An IPv4-mapped remote matches its IPv4 requester; a zone is ignored.
+	for _, remote := range []string{"::ffff:127.0.0.1", "fe80::1%eth0", "fe80::1"} {
+		if r := e.get("GET", "job-v6", "0", "s3cret", remote); r.code != 200 {
+			t.Errorf("remote %s: got %d %q", remote, r.code, r.body)
+		}
+	}
+	if r := e.get("GET", "job-lan", "0", "s3cret", "::ffff:127.0.0.1"); r.code != 403 {
+		t.Errorf("mapped foreign remote: %d", r.code)
 	}
 	// Control: the valid request serves the whole file, HEAD the same headers.
 	r := e.get("GET", "job-a", "0", "s3cret", "127.0.0.1")
@@ -300,5 +311,57 @@ func TestServeAbortsWhenGrantRemoved(t *testing.T) {
 	}
 	if r := e.get("GET", "j", "0", "k", "127.0.0.1"); r.code != 404 {
 		t.Fatalf("removed grant: %d", r.code)
+	}
+}
+
+func TestServeManifestReadErrorIsNotSourceChanged(t *testing.T) {
+	e := newServeEnv(t, []byte("abc"))
+	e.apply(e.grant("j", "k", (*e.clock.Load()).Add(time.Hour), "127.0.0.1"))
+	mp := filepath.Join(e.mod, catalogDirName, "pk1.json")
+	if err := os.WriteFile(mp, []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.get("GET", "j", "0", "k", "127.0.0.1"); r.code != 500 || code(t, r) != "copy.io_failed" {
+		t.Fatalf("unreadable manifest: %d %q", r.code, r.body)
+	}
+	if err := os.Remove(mp); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.get("GET", "j", "0", "k", "127.0.0.1"); r.code != 409 || code(t, r) != "copy.source_changed" {
+		t.Fatalf("missing manifest: %d %q", r.code, r.body)
+	}
+}
+
+func TestServeConcurrentMissesHashOnce(t *testing.T) {
+	file := []byte(strings.Repeat("y", 4096))
+	e := newServeEnv(t, file)
+	var hashes atomic.Int32
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	e.s.opts.hooks.onRehash = func(string) {
+		hashes.Add(1)
+		started <- struct{}{}
+		<-release
+	}
+	e.apply(e.grant("j", "k", (*e.clock.Load()).Add(time.Hour), "127.0.0.1"))
+	p := filepath.Join(e.mod, "chat", "m", "f0.gguf")
+	if err := os.Chtimes(p, time.Now(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	for i := range codes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes[i] = e.get("GET", "j", "0", "k", "127.0.0.1").code
+		}()
+	}
+	<-started
+	time.Sleep(150 * time.Millisecond) // let the second request join the running hash
+	close(release)
+	wg.Wait()
+	if codes[0] != 200 || codes[1] != 200 || hashes.Load() != 1 {
+		t.Fatalf("codes %v, hashes %d; want 200,200 and one hash", codes, hashes.Load())
 	}
 }

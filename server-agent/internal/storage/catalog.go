@@ -101,6 +101,8 @@ func writeFileAtomic(root *os.Root, dir, name string, raw []byte) error {
 	return nil
 }
 
+var errManifestIDMismatch = errors.New("storage: manifest id mismatch")
+
 // readCatalogEntry reads one manifest; ok is false when it is absent.
 func readCatalogEntry(root *os.Root, id string) (e catalogEntry, ok bool, err error) {
 	p, err := catalogPath(id)
@@ -118,7 +120,7 @@ func readCatalogEntry(root *os.Root, id string) (e catalogEntry, ok bool, err er
 		return catalogEntry{}, false, err
 	}
 	if e.ID != id {
-		return catalogEntry{}, false, errors.New("storage: manifest id mismatch")
+		return catalogEntry{}, false, errManifestIDMismatch
 	}
 	return e, true, nil
 }

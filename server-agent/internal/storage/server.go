@@ -77,7 +77,8 @@ type Server struct {
 	undoWarned sync.Map
 	space      *diskspace.Reservations
 	limiter    *rateLimiter // shared by every served copy response; nil = unlimited
-	hashMemo   sync.Map     // hashKey -> hex SHA-256 of a rehashed file
+	hashMu     sync.Mutex   // hashes; lock order: mu, then hashMu
+	hashes     map[hashKey]*hashEntry
 	closing    atomic.Bool
 	wg         sync.WaitGroup // finalize, import, list, delete and discard goroutines
 	ctx        context.Context
@@ -142,6 +143,7 @@ func New(opts Options) (*Server, error) {
 		deleteDoc: map[string]struct{}{},
 		lists:     map[string]*hfList{},
 		grants:    map[string]*copyGrant{},
+		hashes:    map[hashKey]*hashEntry{},
 		limiter:   newRateLimiter(opts.MaxTransferMbps, time.Now, time.Sleep),
 		space:     diskspace.NewReservations(opts.freeSpace, opts.volumeOf),
 		ctx:       ctx,

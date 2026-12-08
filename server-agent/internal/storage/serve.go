@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"op-ai-server-agent/internal/transfer"
@@ -92,8 +93,10 @@ func (v *grantView) allows(ip netip.Addr) bool {
 }
 
 // applyGrantsLocked adopts the document's grants: new ones are served, changed
-// ones are replaced in place (their responses continue), and the ones that
-// left have their in-flight responses cancelled. Called with s.mu held.
+// ones are replaced in place, and the ones that left have their in-flight
+// responses cancelled. In-flight responses keep the view they started with
+// (file list, hashes) and expiry is not re-checked mid-stream; only removal
+// aborts them. Both are intended. Called with s.mu held.
 func (s *Server) applyGrantsLocked(grants []transfer.CopyGrant) {
 	want := map[string]struct{}{}
 	for _, g := range grants {
@@ -117,6 +120,7 @@ func (s *Server) applyGrantsLocked(grants []transfer.CopyGrant) {
 			delete(s.grants, id)
 		}
 	}
+	s.pruneHashes()
 }
 
 // grantFor returns the grant's current view and context.
@@ -163,20 +167,32 @@ func (s *Server) handleCopy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, apiError{Code: errCopyFileUnknown})
 		return
 	}
-	entry, ok := s.lookupPackage(v.spec.PackageID)
-	if !ok {
+	// The request is also cancelled with its grant (removal, Close).
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(gctx, cancel)
+	defer stop()
+	entry, ok, err := s.lookupPackage(v.spec.PackageID)
+	switch {
+	case err != nil:
+		slog.Warn("storage: copy source manifest unreadable", "package", v.spec.PackageID, "error", err)
+		writeJSON(w, http.StatusInternalServerError, apiError{Code: errCopyIOFailed})
+		return
+	case !ok:
 		writeJSON(w, http.StatusConflict, apiError{Code: errCopySourceChange})
 		return
 	}
-	f, fi, err := s.openMatching(gctx, entry, v.spec.Files[idx])
+	f, fi, err := s.openMatching(ctx, r.PathValue("job"), entry, v.spec.Files[idx])
 	switch {
 	case errors.Is(err, errSourceChanged):
 		writeJSON(w, http.StatusConflict, apiError{Code: errCopySourceChange})
 		return
 	case err != nil:
-		if gctx.Err() == nil {
-			writeJSON(w, http.StatusInternalServerError, apiError{Code: errCopyIOFailed})
+		if ctx.Err() != nil {
+			// Never answer 200 with an empty body for a non-empty file.
+			panic(http.ErrAbortHandler)
 		}
+		writeJSON(w, http.StatusInternalServerError, apiError{Code: errCopyIOFailed})
 		return
 	}
 	defer f.Close()
@@ -214,7 +230,12 @@ func (s *Server) handleCopy(w http.ResponseWriter, r *http.Request) {
 // a short body); a client that stops reading is cut after bodyIdleTimeout.
 func (s *Server) streamBody(gctx context.Context, w http.ResponseWriter, src io.Reader) {
 	rc := http.NewResponseController(w)
-	out := s.limiter.wrap(w)
+	// The deadline is armed inside the limiter, after its wait, so a long
+	// pacing sleep never counts against the idle budget.
+	out := s.limiter.wrap(writerFunc(func(p []byte) (int, error) {
+		_ = rc.SetWriteDeadline(time.Now().Add(bodyIdleTimeout))
+		return w.Write(p)
+	}))
 	buf := make([]byte, limiterChunk)
 	for {
 		if gctx.Err() != nil || s.ctx.Err() != nil {
@@ -222,7 +243,6 @@ func (s *Server) streamBody(gctx context.Context, w http.ResponseWriter, src io.
 		}
 		n, rerr := src.Read(buf)
 		if n > 0 {
-			_ = rc.SetWriteDeadline(time.Now().Add(bodyIdleTimeout))
 			if _, werr := out.Write(buf[:n]); werr != nil {
 				panic(http.ErrAbortHandler)
 			}
@@ -235,6 +255,10 @@ func (s *Server) streamBody(gctx context.Context, w http.ResponseWriter, src io.
 		}
 	}
 }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 // parseRange understands exactly one "bytes=N-" or "bytes=N-M" range. Anything
 // else (suffix, several ranges, garbage) is ignored and the whole file is
@@ -268,24 +292,123 @@ func parseRange(h string, size int64) (start, end int64, partial, valid bool) {
 }
 
 // lookupPackage finds the package's local manifest in either storage root.
-func (s *Server) lookupPackage(id string) (catalogEntry, bool) {
+// ok is false when no root has it (or its id does not match); err is a read
+// or parse failure, which is not the same as the package being gone.
+func (s *Server) lookupPackage(id string) (e catalogEntry, ok bool, err error) {
 	for _, name := range []string{rootBinaries, rootModels} {
 		root := s.rootByName(name)
 		if root == nil {
 			continue
 		}
-		if e, ok, err := readCatalogEntry(root, id); err == nil && ok {
-			return e, true
+		e, found, rerr := readCatalogEntry(root, id)
+		switch {
+		case errors.Is(rerr, errManifestIDMismatch):
+			continue
+		case rerr != nil:
+			return catalogEntry{}, false, rerr
+		case found:
+			return e, true, nil
 		}
 	}
-	return catalogEntry{}, false
+	return catalogEntry{}, false, nil
 }
 
 var errSourceChanged = errors.New("storage: source file changed")
 
-type hashKey struct {
-	root, rel   string
+// hashKey names a served file; the memo holds one entry per key, so it is
+// bounded by the number of package files.
+type hashKey struct{ root, rel string }
+
+// hashEntry is the (possibly running) SHA-256 of one file at one (size,
+// mtime). Concurrent misses join the same entry. The hash runs under its own
+// context: it survives its first requester and is cancelled only when no
+// grant references it any more (pruneHashes) or the server closes.
+type hashEntry struct {
 	size, mtime int64
+	sum         string
+	err         error
+	done        chan struct{}
+	cancel      context.CancelFunc
+	jobs        map[string]struct{} // grants that asked for it
+}
+
+// fileHash returns the SHA-256 of rel at (size, mtime), hashing once however
+// many requests miss at the same time. ctx only bounds this caller's wait.
+func (s *Server) fileHash(ctx context.Context, job string, root *os.Root, rel string, size, mtime int64) (string, error) {
+	key := hashKey{root: root.Name(), rel: rel}
+	s.hashMu.Lock()
+	e := s.hashes[key]
+	if e != nil && (e.size != size || e.mtime != mtime) {
+		e.cancel() // the file changed again; its old hash is of no use
+		delete(s.hashes, key)
+		e = nil
+	}
+	if e == nil {
+		s.mu.Lock()
+		if s.closing.Load() {
+			s.mu.Unlock()
+			s.hashMu.Unlock()
+			return "", context.Canceled
+		}
+		s.wg.Add(1)
+		s.mu.Unlock()
+		hctx, cancel := context.WithCancel(s.ctx)
+		e = &hashEntry{size: size, mtime: mtime, done: make(chan struct{}), cancel: cancel, jobs: map[string]struct{}{}}
+		s.hashes[key] = e
+		go s.runHash(hctx, key, e, root, rel)
+	}
+	e.jobs[job] = struct{}{}
+	s.hashMu.Unlock()
+	select {
+	case <-e.done:
+		return e.sum, e.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (s *Server) runHash(ctx context.Context, key hashKey, e *hashEntry, root *os.Root, rel string) {
+	defer s.wg.Done()
+	defer close(e.done)
+	if s.opts.hooks.onRehash != nil {
+		s.opts.hooks.onRehash(rel)
+	}
+	f, fi, err := openRegular(root, rel)
+	if err == nil {
+		if fi.Size() != e.size || fi.ModTime().UnixNano() != e.mtime {
+			err = errSourceChanged
+		} else {
+			e.sum, err = hashReader(ctx, io.NewSectionReader(f, 0, fi.Size()))
+		}
+		_ = f.Close()
+	}
+	e.err = err
+	if err != nil {
+		s.hashMu.Lock()
+		if s.hashes[key] == e {
+			delete(s.hashes, key) // a retry hashes again
+		}
+		s.hashMu.Unlock()
+	}
+}
+
+// pruneHashes forgets the grants that left from every hash entry and drops
+// (cancelling a running one) the entries no grant references any more. Called
+// from applyGrantsLocked with s.mu held.
+func (s *Server) pruneHashes() {
+	s.hashMu.Lock()
+	defer s.hashMu.Unlock()
+	for key, e := range s.hashes {
+		for j := range e.jobs {
+			if _, ok := s.grants[j]; !ok {
+				delete(e.jobs, j)
+			}
+		}
+		if len(e.jobs) == 0 {
+			e.cancel()
+			delete(s.hashes, key)
+		}
+	}
 }
 
 // openRegular opens rel below root read-only, refusing symlinks and anything
@@ -317,7 +440,7 @@ func openRegular(root *os.Root, rel string) (*os.File, os.FileInfo, error) {
 // openMatching opens the package file the grant names and verifies it still is
 // what the grant says. It returns errSourceChanged when the file is gone, not
 // a regular file, or differs from the grant.
-func (s *Server) openMatching(ctx context.Context, e catalogEntry, spec transfer.FileSpec) (*os.File, os.FileInfo, error) {
+func (s *Server) openMatching(ctx context.Context, job string, e catalogEntry, spec transfer.FileSpec) (*os.File, os.FileInfo, error) {
 	rootName, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version)
 	if err != nil {
 		return nil, nil, errSourceChanged
@@ -354,18 +477,9 @@ func (s *Server) openMatching(ctx context.Context, e catalogEntry, spec transfer
 	if cf.MTimeNS == mtime && cf.SHA256 != "" {
 		sum = cf.SHA256 // unchanged since the manifest was written: trusted
 	} else {
-		key := hashKey{root: root.Name(), rel: rel, size: fi.Size(), mtime: mtime}
-		if v, hit := s.hashMemo.Load(key); hit {
-			sum = v.(string)
-		} else {
-			if s.opts.hooks.onRehash != nil {
-				s.opts.hooks.onRehash(rel)
-			}
-			if sum, err = hashReader(ctx, io.NewSectionReader(f, 0, fi.Size())); err != nil {
-				_ = f.Close()
-				return nil, nil, err
-			}
-			s.hashMemo.Store(key, sum)
+		if sum, err = s.fileHash(ctx, job, root, rel, fi.Size(), mtime); err != nil {
+			_ = f.Close()
+			return nil, nil, err
 		}
 	}
 	if !strings.EqualFold(sum, spec.SHA256) {
@@ -380,7 +494,7 @@ func (s *Server) openMatching(ctx context.Context, e catalogEntry, spec transfer
 // manifest hash is compared; otherwise a fresh SHA-256, memoized by
 // (path, size, mtime), is.
 func (s *Server) fileMatches(entry catalogEntry, f transfer.FileSpec) (ok bool, err error) {
-	file, _, err := s.openMatching(s.ctx, entry, f)
+	file, _, err := s.openMatching(s.ctx, "", entry, f)
 	if errors.Is(err, errSourceChanged) {
 		return false, nil
 	}
