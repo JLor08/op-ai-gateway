@@ -29,10 +29,6 @@ const (
 	// netbirdStoragePolicyPurpose is the managedPolicyDescription purpose of
 	// the per-storage-server "op-gw-storage-<id>" policy.
 	netbirdStoragePolicyPurpose = "copy target → storage listener (listen port)"
-	// storagePolicyJobLimit bounds the jobs read per storage server (newest
-	// first); a server with more jobs than this inside the linger is far
-	// outside any real use.
-	storagePolicyJobLimit = 2000
 )
 
 // storageRule is one grant of a storage policy: a target server's tracking
@@ -59,7 +55,9 @@ func sortStorageRules(rules []storageRule) {
 }
 
 // storageJobNeedsPolicy reports whether a copy job keeps its rule: queued and
-// running jobs always, a finished one while it is younger than the linger.
+// running jobs always, a finished one while it is younger than the linger. A
+// copy that finished without ever starting (cancelled while queued) never used
+// the path and does not linger (R42).
 func storageJobNeedsPolicy(job routing.StorageJob, now time.Time) bool {
 	if job.Kind != routing.StorageJobCopy {
 		return false
@@ -67,7 +65,7 @@ func storageJobNeedsPolicy(job routing.StorageJob, now time.Time) bool {
 	if !routing.IsTerminalStorageJobState(job.State) {
 		return true
 	}
-	return job.FinishedAt != nil && now.Sub(*job.FinishedAt) < StorageCopyPolicyLinger
+	return job.StartedAt != nil && job.FinishedAt != nil && now.Sub(*job.FinishedAt) < StorageCopyPolicyLinger
 }
 
 // desiredStorageRules groups the grants every mesh-path copy job needs by
@@ -180,23 +178,32 @@ func applyStoragePolicy(ctx context.Context, ncfg netbird.Config, storage routin
 	}
 }
 
-// storagePolicyInputs reads what the desired rules derive from: the copy jobs
-// of every storage server (active and finished, newest first) and the listen
-// port of each storage server whose listener is reachable. Read-only. Any
-// store error is returned whole: a caller that acts on a partial list would
-// delete policies of copies it failed to read.
-func (s *Service) storagePolicyInputs(ctx context.Context, servers []routing.AIServer) ([]routing.StorageJob, map[string]int, error) {
-	var jobs []routing.StorageJob
+// storagePolicyInputs reads what the desired rules derive from: every queued
+// or running copy (ActiveStorageJobs, unbounded, so nothing active is ever
+// dropped), the copies that ran and finished inside the linger
+// (StorageCopyJobsFinishedSince, routing columns only) and the listen port of
+// each storage server whose listener is reachable. Read-only apart from
+// byID, which it patches: for an active copy whose fresh derivation fails, the
+// last good mesh derivation of R41 stands in for the address and port while
+// that failure is within CopyDerivationGrace (R43), so a blip does not delete
+// the rule under a running copy. Any store error is returned whole: a caller
+// that acts on a partial list would delete policies of copies it failed to
+// read.
+func (s *Service) storagePolicyInputs(ctx context.Context, servers []routing.AIServer, byID map[string]routing.AIServer, now time.Time) ([]routing.StorageJob, map[string]int, error) {
+	active, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	finished, err := s.routes.StorageCopyJobsFinishedSince(ctx, now.Add(-StorageCopyPolicyLinger))
+	if err != nil {
+		return nil, nil, err
+	}
+	jobs := slices.Concat(active, finished)
 	ports := map[string]int{}
 	for _, srv := range servers {
 		if !srv.HasRole(routing.ServerRoleStorage) {
 			continue
 		}
-		list, err := s.routes.StorageJobsByServer(ctx, srv.ID, false, storagePolicyJobLimit)
-		if err != nil {
-			return nil, nil, err
-		}
-		jobs = append(jobs, slices.DeleteFunc(list, func(j routing.StorageJob) bool { return j.SourceServerID != srv.ID })...)
 		st, err := s.storageStatusErr(ctx, srv)
 		if err != nil {
 			return nil, nil, err
@@ -205,7 +212,47 @@ func (s *Service) storagePolicyInputs(ctx context.Context, servers []routing.AIS
 			ports[srv.ID] = st.ListenPort
 		}
 	}
+	for _, job := range active {
+		if job.Kind == routing.StorageJobCopy {
+			s.applyLastGoodMesh(job, byID, ports, now)
+		}
+	}
 	return jobs, ports, nil
+}
+
+// applyLastGoodMesh lets an active copy keep its rule across a transient
+// failure of the fresh derivation: when the source's listener port is missing,
+// or either server lost its mesh address, and the copy's last good derivation
+// was a mesh path, the remembered address and port are used (both servers must
+// still carry a tracking group). Only within CopyDerivationGrace of the first
+// failure the sweeper recorded; later the rule goes, as the copy fails.
+func (s *Service) applyLastGoodMesh(job routing.StorageJob, byID map[string]routing.AIServer, ports map[string]int, now time.Time) {
+	src, okSrc := byID[job.SourceServerID]
+	dst, okDst := byID[job.TargetServerID]
+	if !okSrc || !okDst || !serverHasGroup(src) || !serverHasGroup(dst) {
+		return
+	}
+	if ports[src.ID] > 0 && netbirdMeshReady(src) && netbirdMeshReady(dst) {
+		return
+	}
+	s.storage.mu.Lock()
+	good, ok := s.storage.copyGood[job.ID]
+	since, failing := s.storage.copyFailSince[job.ID]
+	s.storage.mu.Unlock()
+	if !ok || !good.path.Mesh || len(good.path.RequesterAddrs) == 0 || (failing && now.Sub(since) >= CopyDerivationGrace) {
+		return
+	}
+	if ports[src.ID] <= 0 {
+		ports[src.ID] = good.path.Port
+	}
+	if src.NetbirdIP == "" {
+		src.NetbirdIP = good.path.Host
+		byID[src.ID] = src
+	}
+	if dst.NetbirdIP == "" {
+		dst.NetbirdIP = good.path.RequesterAddrs[0]
+		byID[dst.ID] = dst
+	}
 }
 
 // reconcileStoragePoliciesWith creates, updates and deletes the per-storage
@@ -215,16 +262,17 @@ func (s *Service) storagePolicyInputs(ctx context.Context, servers []routing.AIS
 // deleted from a job list that could not be read. Best-effort, errors are
 // Debug-logged.
 func (s *Service) reconcileStoragePoliciesWith(ctx context.Context, ncfg netbird.Config, servers []routing.AIServer, policies []netbird.Policy) {
-	jobs, ports, err := s.storagePolicyInputs(ctx, servers)
-	if err != nil {
-		slog.Debug("storage policy reconcile: read jobs", "error", err)
-		return
-	}
 	byID := make(map[string]routing.AIServer, len(servers))
 	for _, srv := range servers {
 		byID[srv.ID] = srv
 	}
-	desired := desiredStorageRules(jobs, byID, ports, s.clock().UTC())
+	now := s.clock().UTC()
+	jobs, ports, err := s.storagePolicyInputs(ctx, servers, byID, now)
+	if err != nil {
+		slog.Debug("storage policy reconcile: read jobs", "error", err)
+		return
+	}
+	desired := desiredStorageRules(jobs, byID, ports, now)
 	existing, extras := existingStoragePolicies(policies)
 	for _, p := range extras {
 		if err := netbird.DeletePolicy(ctx, ncfg, netbirdCallTimeout, p.ID); err != nil {
@@ -248,6 +296,28 @@ func (s *Service) reconcileStoragePoliciesWith(ctx context.Context, ncfg netbird
 			slog.Debug("storage policy reconcile: delete", "server_id", id, "error", err)
 		}
 	}
+}
+
+// storagePolicyPassTimeout bounds a pass run for a request or a capability
+// change, which must not depend on (or be cut by) the caller's context.
+const storagePolicyPassTimeout = 30 * time.Second
+
+// reconcileStoragePoliciesDetached runs one pass on a context detached from
+// the caller's, bounded by storagePolicyPassTimeout.
+func (s *Service) reconcileStoragePoliciesDetached(ctx context.Context) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storagePolicyPassTimeout)
+	defer cancel()
+	s.reconcileStoragePolicies(dctx)
+}
+
+// reconcileStoragePoliciesAsync starts a background pass, tracked like the
+// other policy side effects.
+func (s *Service) reconcileStoragePoliciesAsync() {
+	s.netbird.policySideEffectWG.Add(1)
+	go func() {
+		defer s.netbird.policySideEffectWG.Done()
+		s.reconcileStoragePoliciesDetached(context.Background())
+	}()
 }
 
 // reconcileStoragePolicies is the synchronous hook of copy job creation: it

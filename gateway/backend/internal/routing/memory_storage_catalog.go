@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"op-ai-gateway/internal/storeerr"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -207,6 +208,29 @@ func (m *MemoryStore) ActiveStorageJobs(_ context.Context) ([]StorageJob, error)
 		}
 	}
 	SortStorageJobsOldestFirst(out)
+	return out, nil
+}
+
+func (m *MemoryStore) StorageCopyJobsFinishedSince(_ context.Context, since time.Time) ([]StorageJob, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]StorageJob, 0)
+	for _, j := range m.storageJobs {
+		if j.Kind != StorageJobCopy || j.StartedAt == nil || j.FinishedAt == nil || j.FinishedAt.Before(since) {
+			continue
+		}
+		started, finished := *j.StartedAt, *j.FinishedAt
+		out = append(out, StorageJob{
+			ID: j.ID, Kind: j.Kind, State: j.State, SourceServerID: j.SourceServerID, TargetServerID: j.TargetServerID,
+			CreatedAt: j.CreatedAt, StartedAt: &started, FinishedAt: &finished,
+		})
+	}
+	slices.SortFunc(out, func(a, b StorageJob) int {
+		if c := a.FinishedAt.Compare(*b.FinishedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
 	return out, nil
 }
 

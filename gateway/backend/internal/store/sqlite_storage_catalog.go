@@ -350,6 +350,37 @@ func (s *SQLStore) ActiveStorageJobs(ctx context.Context) ([]routing.StorageJob,
 	return jobs, nil
 }
 
+// StorageCopyJobsFinishedSince lists the copy jobs that started and finished
+// at or after since, oldest finish first, selecting only the routing columns
+// (the heavy snapshot and result are not read).
+func (s *SQLStore) StorageCopyJobsFinishedSince(ctx context.Context, since time.Time) ([]routing.StorageJob, error) {
+	rows, err := s.query(ctx, `select id, kind, state, source_server_id, target_server_id, created_at, started_at, finished_at
+		from storage_jobs where kind = ? and started_at is not null and finished_at is not null and finished_at >= ?
+		order by finished_at, id`, routing.StorageJobCopy, since)
+	if err != nil {
+		return nil, fmt.Errorf("list finished copy jobs: %w", err)
+	}
+	defer rows.Close()
+	out := make([]routing.StorageJob, 0)
+	for rows.Next() {
+		var (
+			j                 routing.StorageJob
+			started, finished sql.NullTime
+		)
+		if err := rows.Scan(&j.ID, &j.Kind, &j.State, &j.SourceServerID, &j.TargetServerID, &j.CreatedAt, &started, &finished); err != nil {
+			return nil, fmt.Errorf("scan finished copy job: %w", err)
+		}
+		j.CreatedAt = j.CreatedAt.UTC()
+		st, fi := started.Time.UTC(), finished.Time.UTC()
+		j.StartedAt, j.FinishedAt = &st, &fi
+		out = append(out, j)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // UpsertTransferCapabilities writes the non-nil documents of serverID; a nil
 // document leaves its column as it is.
 func (s *SQLStore) UpsertTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string, at time.Time) error {

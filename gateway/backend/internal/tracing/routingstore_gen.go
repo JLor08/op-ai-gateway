@@ -2008,6 +2008,18 @@ func (_d *RoutingStoreWithTracing) StartStorageJob(ctx context.Context, id strin
 	return _d.Store.StartStorageJob(ctx, id, at, expiresAt)
 }
 
+func (_d *RoutingStoreWithTracing) StorageCopyJobsFinishedSince(ctx context.Context, since time.Time) (sa1 []_sourceRouting.StorageJob, err error) {
+	ctx, span := Start(ctx, "routing.Store.StorageCopyJobsFinishedSince")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StorageCopyJobsFinishedSince(ctx, since)
+}
+
 func (_d *RoutingStoreWithTracing) StorageJob(ctx context.Context, id string) (s1 _sourceRouting.StorageJob, err error) {
 	ctx, span := Start(ctx, "routing.Store.StorageJob")
 	defer span.End()

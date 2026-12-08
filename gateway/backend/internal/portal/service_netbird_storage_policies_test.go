@@ -18,7 +18,12 @@ func meshServer(id, ip string, roles ...string) routing.AIServer {
 }
 
 func copyJobRow(id, src, dst, state string, finished *time.Time) routing.StorageJob {
-	return routing.StorageJob{ID: id, Kind: routing.StorageJobCopy, State: state, SourceServerID: src, TargetServerID: dst, FinishedAt: finished}
+	j := routing.StorageJob{ID: id, Kind: routing.StorageJobCopy, State: state, SourceServerID: src, TargetServerID: dst, FinishedAt: finished}
+	if finished != nil {
+		started := finished.Add(-time.Minute)
+		j.StartedAt = &started
+	}
+	return j
 }
 
 func TestDesiredStorageRulesLinger(t *testing.T) {
@@ -29,6 +34,8 @@ func TestDesiredStorageRulesLinger(t *testing.T) {
 		"c": meshServer("c", "100.64.0.4"), "lan": {ID: "lan", Status: routing.ServerStatusActive},
 	}
 	ports := map[string]int{"st": 7443}
+	cancelledQueued := copyJobRow("never-ran", "st", "b", routing.StorageJobCancelled, ago(time.Hour))
+	cancelledQueued.StartedAt = nil
 	jobs := []routing.StorageJob{
 		copyJobRow("fresh", "st", "a", routing.StorageJobDone, ago(23*time.Hour)),
 		copyJobRow("stale", "st", "b", routing.StorageJobDone, ago(25*time.Hour)),
@@ -38,6 +45,7 @@ func TestDesiredStorageRulesLinger(t *testing.T) {
 		copyJobRow("failed-fresh", "st", "a", routing.StorageJobFailed, ago(time.Hour)),
 		{ID: "upload", Kind: routing.StorageJobUpload, State: routing.StorageJobRunning, SourceServerID: "st", TargetServerID: "b"},
 		copyJobRow("nofinish", "st", "b", routing.StorageJobDone, nil),
+		cancelledQueued,
 	}
 	got := desiredStorageRules(jobs, servers, ports, now)
 	want := []storageRule{{SourceGroupID: "g-a", DestGroupID: "g-st", Port: "7443"}, {SourceGroupID: "g-c", DestGroupID: "g-st", Port: "7443"}}
@@ -118,6 +126,12 @@ func (e storagePolicyEnv) job(id, target, state string, finishedAgo time.Duratio
 	j := routing.StorageJob{ID: id, Kind: routing.StorageJobCopy, State: routing.StorageJobQueued, SourceServerID: "st", TargetServerID: target, PackageSnapshot: `{}`, CreatedAt: rpcPolicyNow.Add(-48 * time.Hour)}
 	if err := e.routes.CreateStorageJob(e.ctx, j); err != nil {
 		e.t.Fatal(err)
+	}
+	if state != routing.StorageJobQueued {
+		started := rpcPolicyNow.Add(-47 * time.Hour)
+		if err := e.routes.StartStorageJob(e.ctx, id, started, nil); err != nil {
+			e.t.Fatal(err)
+		}
 	}
 	if routing.IsTerminalStorageJobState(state) {
 		if err := e.routes.FinishStorageJob(e.ctx, id, state, rpcPolicyNow.Add(-finishedAgo), "", "", ""); err != nil {
@@ -202,20 +216,142 @@ func TestStoragePoliciesUntouchedWithoutManagePolicies(t *testing.T) {
 }
 
 func TestStoragePolicyPassSkippedOnStoreError(t *testing.T) {
-	e := newStoragePolicyEnv(t, "a")
-	seedStoragePolicy(e.fake, "pol-storage", "st", storageRule{"g-a", "g-st", "7443"})
-	failing := &failingJobsStore{Store: e.routes}
-	e.svc.routes = failing
-	e.reconcileStorage()
-	if e.fake.deletedPolicyCount() != 0 || e.fake.policyCreateCount() != 0 {
-		t.Fatal("a failed read deleted or created policies")
+	for name, fail := range map[string]func(*failingStore){
+		"active jobs":           func(f *failingStore) { f.active = true },
+		"finished copies":       func(f *failingStore) { f.finished = true },
+		"transfer capabilities": func(f *failingStore) { f.caps = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newStoragePolicyEnv(t, "a")
+			e.job("j1", "a", routing.StorageJobRunning, 0)
+			seedStoragePolicy(e.fake, "pol-storage", "st", storageRule{"g-a", "g-st", "7443"})
+			seedStoragePolicy(e.fake, "pol-other", "gone", storageRule{"g-a", "g-gone", "1"})
+			failing := &failingStore{Store: e.routes}
+			fail(failing)
+			e.svc.routes = failing
+			e.reconcileStorage()
+			if e.fake.deletedPolicyCount() != 0 || e.fake.policyCreateCount() != 0 || e.fake.policyUpdateCount() != 0 {
+				t.Fatal("a failed read deleted, created or updated policies")
+			}
+		})
 	}
 }
 
-type failingJobsStore struct{ routing.Store }
+type failingStore struct {
+	routing.Store
+	active, finished, caps bool
+}
 
-func (f *failingJobsStore) StorageJobsByServer(context.Context, string, bool, int) ([]routing.StorageJob, error) {
-	return nil, context.DeadlineExceeded
+func (f *failingStore) ActiveStorageJobs(ctx context.Context) ([]routing.StorageJob, error) {
+	if f.active {
+		return nil, context.DeadlineExceeded
+	}
+	return f.Store.ActiveStorageJobs(ctx)
+}
+
+func (f *failingStore) StorageCopyJobsFinishedSince(ctx context.Context, since time.Time) ([]routing.StorageJob, error) {
+	if f.finished {
+		return nil, context.DeadlineExceeded
+	}
+	return f.Store.StorageCopyJobsFinishedSince(ctx, since)
+}
+
+func (f *failingStore) TransferCapabilities(ctx context.Context, id string) (routing.TransferCapabilities, bool, error) {
+	if f.caps {
+		return routing.TransferCapabilities{}, false, context.DeadlineExceeded
+	}
+	return f.Store.TransferCapabilities(ctx, id)
+}
+
+// A running copy older than any newest-first cap survives a flood of newer
+// finished jobs of other kinds (I1).
+func TestStoragePolicyKeepsOldRunningCopyUnderJobFlood(t *testing.T) {
+	e := newStoragePolicyEnv(t, "a", "b")
+	e.job("old", "a", routing.StorageJobRunning, 0)
+	for i := range 2100 {
+		j := routing.StorageJob{ID: "up" + strconv.Itoa(i), Kind: routing.StorageJobUpload, State: routing.StorageJobDone, SourceServerID: "st", TargetServerID: "b", PackageSnapshot: `{}`, CreatedAt: rpcPolicyNow.Add(-time.Duration(i) * time.Second)}
+		if err := e.routes.CreateStorageJob(e.ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.reconcileStorage()
+	if got := policyGrants(t, e.fake.createdPolicyByName("op-gw-storage-st")); !slices.Equal(got, []string{"g-a>g-st:7443"}) {
+		t.Fatalf("grants = %v", got)
+	}
+}
+
+// R43: a blip of the listener or of a mesh address does not delete the rule
+// of a running copy within the grace; it does once the failure outlasts it.
+func TestStoragePolicyKeepsRunningCopyRuleAcrossBlip(t *testing.T) {
+	e := newStoragePolicyEnv(t, "a")
+	e.job("j1", "a", routing.StorageJobRunning, 0)
+	e.svc.storage.copyGood = map[string]copyGoodEntry{
+		"j1": {path: copyPath{Host: "100.64.1.1", Port: 7443, Mesh: true, RequesterAddrs: []string{"100.64.1.2"}}},
+	}
+	down := `{"listening":false,"listen_port":7443,"binaries_dir":true}`
+	if err := e.routes.UpsertTransferCapabilities(e.ctx, "st", &down, nil, rpcPolicyNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.routes.UpdateServerNetbirdState(e.ctx, "a", "", "peer-a", "", true); err != nil {
+		t.Fatal(err)
+	}
+	seedStoragePolicy(e.fake, "pol-st", "st", storageRule{"g-a", "g-st", "7443"})
+	e.svc.storage.copyFailSince = map[string]time.Time{"j1": rpcPolicyNow.Add(-CopyDerivationGrace + time.Minute)}
+	e.reconcileStorage()
+	if e.fake.wasPolicyDeleted("pol-st") {
+		t.Fatal("the rule was deleted within the grace")
+	}
+	e.svc.storage.copyFailSince["j1"] = rpcPolicyNow.Add(-CopyDerivationGrace)
+	e.reconcileStorage()
+	if !e.fake.wasPolicyDeleted("pol-st") {
+		t.Fatal("the rule outlived the grace")
+	}
+}
+
+// R43: a changed storage capability report starts a policy pass of its own.
+func TestStorageCapabilityChangeReconcilesStoragePolicy(t *testing.T) {
+	e := newStoragePolicyEnv(t, "a")
+	e.job("j1", "a", routing.StorageJobRunning, 0)
+	doc := `{"listening":true,"listen_port":7555,"binaries_dir":true}`
+	if err := e.svc.RecordTransferCapabilities(e.ctx, "st", &doc, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.waitPolicySideEffects()
+	if got := policyGrants(t, e.fake.createdPolicyByName("op-gw-storage-st")); !slices.Equal(got, []string{"g-a>g-st:7555"}) {
+		t.Fatalf("grants = %v", got)
+	}
+}
+
+// Only the storage family's own prefix is ever touched, by the storage pass
+// and both fleet passes, also when there are no storage rules at all (M4).
+func TestStoragePassTouchesOnlyItsOwnFamily(t *testing.T) {
+	passes := map[string]func(*Service, context.Context){
+		"storage":                    (*Service).reconcileStoragePolicies,
+		"reconcileAllServerPolicies": (*Service).reconcileAllServerPolicies,
+		"ReconcileAllServerNetbird":  (*Service).ReconcileAllServerNetbird,
+	}
+	for name, run := range passes {
+		t.Run(name, func(t *testing.T) {
+			e := newStoragePolicyEnv(t, "a") // no jobs: no storage rules
+			e.fake.seedDefaultPolicy("pol-default", true)
+			e.fake.seedPolicy("pol-manual", "my own policy", true, []string{"22"}, "g-x", "g-y")
+			e.fake.seedPolicy("pol-nodash", "op-gw-storage", true, []string{"22"}, "g-x", "g-y")
+			e.fake.seedPolicy("pol-access", NetbirdManagedPolicyPrefix+"a", true, []string{"22"}, "g-st", "g-a")
+			seedStoragePolicy(e.fake, "pol-stale", "st", storageRule{"g-a", "g-st", "7443"})
+			run(e.svc, e.ctx)
+			if !e.fake.wasPolicyDeleted("pol-stale") {
+				t.Fatal("the rule-less storage policy was not deleted")
+			}
+			for _, id := range []string{"pol-manual", "pol-nodash"} {
+				if e.fake.wasPolicyDeleted(id) {
+					t.Fatalf("%s was deleted", id)
+				}
+			}
+			if name == "storage" && (e.fake.wasPolicyDeleted("pol-default") || e.fake.wasPolicyDeleted("pol-access")) {
+				t.Fatal("the storage pass touched another family")
+			}
+		})
+	}
 }
 
 func TestStoragePolicyRunsInBothFleetPasses(t *testing.T) {

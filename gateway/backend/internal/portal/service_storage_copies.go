@@ -469,7 +469,7 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 // connects. It runs the synchronous storage policy pass, which is gated on
 // manage_policies and never fails the request.
 func (s *Service) reconcileStoragePoliciesForCopy(ctx context.Context) {
-	s.reconcileStoragePolicies(ctx)
+	s.reconcileStoragePoliciesDetached(ctx)
 }
 
 // maxCopyResultPath bounds the installed path a done report may carry.

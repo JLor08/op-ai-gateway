@@ -904,6 +904,12 @@ func (s *Service) RecordTransferCapabilities(ctx context.Context, serverID strin
 	}
 	if changed {
 		s.pushCapabilityDependents(ctx, serverID)
+		if storageJSON != nil {
+			// A listener or port change moves which copies take the mesh
+			// path: the storage policy follows without waiting for the fleet
+			// pass (R43).
+			s.reconcileStoragePoliciesAsync()
+		}
 	}
 	if storageJSON != nil {
 		s.reconcilePolicyOnStoragePortChange(serverID, *storageJSON)

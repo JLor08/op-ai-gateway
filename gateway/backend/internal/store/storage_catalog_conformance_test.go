@@ -302,3 +302,59 @@ func TestConformanceStorageCascadeOnServerDelete(t *testing.T) {
 		}
 	})
 }
+
+func TestConformanceStorageCopyJobsFinishedSince(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		since := now.Add(-24 * time.Hour)
+		// mk creates a job of kind, optionally started, and finishes it at fin
+		// when fin is non-zero.
+		mk := func(id, kind string, started bool, fin time.Time) {
+			t.Helper()
+			j := routing.StorageJob{
+				ID: id, Kind: kind, State: routing.StorageJobQueued, SourceServerID: "srv_a", TargetServerID: "srv_b",
+				PackageSnapshot: `{"big":"x"}`, SecretSealed: "sealed", CreatedAt: now.Add(-48 * time.Hour),
+			}
+			if err := s.CreateStorageJob(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+			if started {
+				if err := s.StartStorageJob(ctx, id, now.Add(-47*time.Hour), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !fin.IsZero() {
+				if err := s.FinishStorageJob(ctx, id, routing.StorageJobDone, fin, "", "", `{"r":1}`); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		mk("at_boundary", routing.StorageJobCopy, true, since)
+		mk("inside", routing.StorageJobCopy, true, since.Add(time.Hour))
+		mk("before", routing.StorageJobCopy, true, since.Add(-time.Second))
+		mk("never_started", routing.StorageJobCopy, false, since.Add(time.Hour))
+		mk("upload", routing.StorageJobUpload, true, since.Add(time.Hour))
+		mk("running", routing.StorageJobCopy, true, time.Time{})
+		mk("queued", routing.StorageJobCopy, false, time.Time{})
+
+		got, err := s.StorageCopyJobsFinishedSince(ctx, since)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, j := range got {
+			ids = append(ids, j.ID)
+			if j.Kind != routing.StorageJobCopy || j.State != routing.StorageJobDone || j.SourceServerID != "srv_a" || j.TargetServerID != "srv_b" ||
+				j.StartedAt == nil || j.FinishedAt == nil || j.PackageSnapshot != "" || j.ResultJSON != "" || j.SecretSealed != "" {
+				t.Fatalf("job = %+v", j)
+			}
+		}
+		if !reflect.DeepEqual(ids, []string{"at_boundary", "inside"}) {
+			t.Fatalf("ids = %v, want [at_boundary inside] (oldest finish first)", ids)
+		}
+		if got[0].FinishedAt == nil || !got[0].FinishedAt.Equal(since) {
+			t.Fatalf("finished_at = %v", got[0].FinishedAt)
+		}
+	})
+}

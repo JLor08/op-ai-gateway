@@ -188,6 +188,12 @@ type StorageCatalogStore interface {
 	StorageJobsByServer(ctx context.Context, serverID string, active bool, limit int) ([]StorageJob, error)
 	// ActiveStorageJobs lists every queued or running job, oldest first.
 	ActiveStorageJobs(ctx context.Context) ([]StorageJob, error)
+	// StorageCopyJobsFinishedSince lists the copy jobs that ran (started_at
+	// set) and finished at or after since, oldest finish first. Only the
+	// routing fields are filled (ID, Kind, State, SourceServerID,
+	// TargetServerID, CreatedAt, StartedAt, FinishedAt); a copy cancelled
+	// while queued never started and is not listed.
+	StorageCopyJobsFinishedSince(ctx context.Context, since time.Time) ([]StorageJob, error)
 
 	// UpsertTransferCapabilities writes the non-nil documents; a nil one leaves
 	// its column untouched.
