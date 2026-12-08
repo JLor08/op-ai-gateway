@@ -875,44 +875,75 @@ func TestDeleteDoesNotBlockApply(t *testing.T) {
 	}
 }
 
-// M4: an unreadable manifest, or one listing the file with other case,
-// keeps a matching orphan file in place.
-func TestUndoKeepsFilesOfUnreadableOrCaseVariantManifests(t *testing.T) {
+// M4: a manifest listing the file with other case keeps a matching orphan
+// file in place (the undo completes, the staging goes).
+func TestUndoKeepsFilesOfCaseVariantManifests(t *testing.T) {
+	e := newUploadEnv(t)
 	data := []byte("abc")
-	in := installIntent{PackageID: "spk_job-u", Kind: "model", Category: "chat", Name: "qwen", Files: []intentFile{{RelPath: "a.gguf", Size: 3, SHA256: sha(data)}}}
+	writeOrphanIntent(t, e, data)
+	if err := writeCatalogEntry(e.s.mod, catalogEntry{ID: "spk_other", Kind: "model", Category: "chat", Name: "qwen", Files: []catalogFile{{RelPath: "A.GGUF", Size: 3}}}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.discardStaging(e.s.mod, "job-u")
+	waitFor(t, func() bool { return !exists(filepath.Join(e.mod, stagingDirName, "job-u")) })
+	if !exists(filepath.Join(e.mod, "chat", "qwen", "a.gguf")) {
+		t.Fatal("a claimed file was removed")
+	}
+}
+
+// An unreadable manifest defers the undo: the layout file, the staging and
+// its intent stay (one warning), and once the manifest reads again the next
+// start's sweep completes the undo.
+func TestUndoWithUnreadableManifestIsRetriedLater(t *testing.T) {
+	logs := captureLogs(t)
+	bin, mod := t.TempDir(), t.TempDir()
+	e := newUploadEnvAt(t, bin, mod, nil)
+	data := []byte("abc")
+	writeOrphanIntent(t, e, data)
+	bad := filepath.Join(mod, catalogDirName, "spk_other.json")
+	if err := os.WriteFile(bad, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		e.s.discardStaging(e.s.mod, "job-u")
+	}
+	e.s.Close() // waits for the background undos
+	for _, p := range []string{filepath.Join(mod, "chat", "qwen", "a.gguf"), filepath.Join(mod, stagingDirName, "job-u", intentFileName)} {
+		if !exists(p) {
+			t.Fatalf("%s removed although the claimed files are unknown", p)
+		}
+	}
+	if n := strings.Count(logs.String(), "keeping a partial install"); n != 1 {
+		t.Fatalf("%d warnings, want 1: %s", n, logs.String())
+	}
+
+	if err := os.Remove(bad); err != nil {
+		t.Fatal(err)
+	}
+	e2 := newUploadEnvAt(t, bin, mod, nil)
+	applyUploads(e2.s, "e1") // first Apply: the sweep retries
+	waitFor(t, func() bool { return !exists(filepath.Join(mod, stagingDirName, "job-u")) })
+	if exists(filepath.Join(mod, "chat", "qwen", "a.gguf")) {
+		t.Fatal("the retried undo did not remove the partial install")
+	}
+}
+
+// writeOrphanIntent places a.gguf (data) in chat/qwen and an orphan staging
+// job-u whose intent describes it.
+func writeOrphanIntent(t *testing.T, e *uploadEnv, data []byte) {
+	t.Helper()
+	in := installIntent{PackageID: "spk_job-u", Kind: "model", Category: "chat", Name: "qwen", Files: []intentFile{{RelPath: "a.gguf", Size: int64(len(data)), SHA256: sha(data)}}}
 	raw, _ := json.Marshal(in)
-	for name, setup := range map[string]func(e *uploadEnv){
-		"unreadable manifest": func(e *uploadEnv) {
-			if err := os.WriteFile(filepath.Join(e.mod, catalogDirName, "spk_other.json"), []byte("{broken"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		},
-		"case-variant claim": func(e *uploadEnv) {
-			if err := writeCatalogEntry(e.s.mod, catalogEntry{ID: "spk_other", Kind: "model", Category: "chat", Name: "qwen", Files: []catalogFile{{RelPath: "A.GGUF", Size: 3}}}); err != nil {
-				t.Fatal(err)
-			}
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			e := newUploadEnv(t)
-			if err := os.MkdirAll(filepath.Join(e.mod, "chat", "qwen"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(e.mod, "chat", "qwen", "a.gguf"), data, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Join(e.mod, stagingDirName, "job-u"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(e.mod, stagingDirName, "job-u", intentFileName), raw, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			setup(e)
-			e.s.discardStaging(e.s.mod, "job-u")
-			waitFor(t, func() bool { return !exists(filepath.Join(e.mod, stagingDirName, "job-u")) })
-			if !exists(filepath.Join(e.mod, "chat", "qwen", "a.gguf")) {
-				t.Fatal("a possibly claimed file was removed")
-			}
-		})
+	if err := os.MkdirAll(filepath.Join(e.mod, "chat", "qwen"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.mod, "chat", "qwen", "a.gguf"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(e.mod, stagingDirName, "job-u"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.mod, stagingDirName, "job-u", intentFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

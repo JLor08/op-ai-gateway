@@ -627,7 +627,9 @@ func claimedPaths(root *os.Root) (map[string]struct{}, bool) {
 }
 
 // undoIntent removes the layout files a staging directory's intent moved
-// into place. It reports false when Close aborted it (staging is kept).
+// into place. It reports false when the staging must stay for a later retry:
+// Close aborted it, or a manifest was unreadable so the claimed files are
+// unknown.
 // Runs under installLocked.
 func (s *Server) undoIntent(root *os.Root, jobID string) bool {
 	raw, err := root.ReadFile(stagingDirName + "/" + jobID + "/" + intentFileName)
@@ -656,8 +658,14 @@ func (s *Server) undoIntent(root *os.Root, jobID string) bool {
 	}
 	claimed, ok := claimedPaths(root)
 	if !ok {
-		return true
+		// Which files other packages claim is unknown: keep the layout and
+		// the staging with its intent, so a later sweep retries the undo.
+		if _, warned := s.undoWarned.LoadOrStore(jobID, struct{}{}); !warned {
+			slog.Warn("storage: a package manifest is unreadable; keeping a partial install and its staging until it reads again", "job", jobID)
+		}
+		return false
 	}
+	s.undoWarned.Delete(jobID)
 	for _, d := range dests {
 		if _, ok := claimed[strings.ToLower(d)]; ok {
 			return true

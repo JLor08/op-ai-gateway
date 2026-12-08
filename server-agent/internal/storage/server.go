@@ -72,14 +72,17 @@ type Server struct {
 	tlsMode   atomic.Bool // new connections are served TLS (a leaf is loaded)
 	lis       listenerState
 	installMu sync.Mutex // see installLocked
-	space     *diskspace.Reservations
-	closing   atomic.Bool
-	wg        sync.WaitGroup // finalize, import, list, delete and discard goroutines
-	ctx       context.Context
-	cancel    context.CancelFunc // cancelled by Close: aborts downloads, lists, hashing
-	hf        *hfClient
-	importSem chan struct{} // MaxConcurrent transferring imports
-	listSem   chan struct{} // hfMaxListsInFlight running list requests
+	// undoWarned holds the job ids whose undo was deferred because a
+	// manifest was unreadable (logged once per job).
+	undoWarned sync.Map
+	space      *diskspace.Reservations
+	closing    atomic.Bool
+	wg         sync.WaitGroup // finalize, import, list, delete and discard goroutines
+	ctx        context.Context
+	cancel     context.CancelFunc // cancelled by Close: aborts downloads, lists, hashing
+	hf         *hfClient
+	importSem  chan struct{} // MaxConcurrent transferring imports
+	listSem    chan struct{} // hfMaxListsInFlight running list requests
 
 	mu        sync.Mutex
 	firstSet  bool                          // the first document has been applied
