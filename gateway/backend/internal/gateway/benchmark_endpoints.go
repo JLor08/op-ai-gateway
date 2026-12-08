@@ -28,7 +28,7 @@ const (
 
 // handlePortalBenchmarksActive lists the running benchmarks the caller may see (one per
 // server), so the AI-Server list can show a live "running" indicator without polling each
-// server. Results are visibility-filtered via the same no-leak server-ownership gate the
+// server. Results are filtered through the same no-leak AI-side gate (AuthorizeServerManage) the
 // status endpoint uses (server.go handlePortalServerItem benchmark/status branch).
 func (s *Server) handlePortalBenchmarksActive(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
@@ -41,7 +41,7 @@ func (s *Server) handlePortalBenchmarksActive(w http.ResponseWriter, r *http.Req
 	all := s.Benchmarks.ActiveRuns()
 	visible := make([]BenchmarkStatus, 0, len(all))
 	for _, run := range all {
-		if _, err := s.Portal.GetServer(r.Context(), token, run.ServerID); err != nil {
+		if err := s.Portal.AuthorizeServerManage(r.Context(), token, run.ServerID); err != nil {
 			continue // not visible to this caller — drop silently (no existence leak)
 		}
 		visible = append(visible, run)

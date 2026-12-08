@@ -193,9 +193,10 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 			if !requireMethod(w, r, http.MethodGet) {
 				return
 			}
-			// Gate the status read on server ownership (no existence leak): a
-			// non-owner/non-admin gets the same not-found as an unknown id.
-			if _, err := s.Portal.GetServer(r.Context(), token, parts[0]); err != nil {
+			// Gate the status read on the AI side of the server (no existence
+			// leak): a non-manager, and a storage-only manager of a dual-role
+			// server, get the same not-found as an unknown id.
+			if err := s.Portal.AuthorizeServerManage(r.Context(), token, parts[0]); err != nil {
 				writePortalServerError(w, err, portal.CodeServerNotFound)
 				return
 			}
@@ -663,6 +664,10 @@ func (s *Server) decorateAgentTokenStatus(ctx context.Context, fallbackOrigin st
 var portalAgentTokenErrRows = []errRow{
 	{err: store.ErrNotFound, status: http.StatusNotFound, code: portal.CodeServerNotFound, msg: msgServerNotFound},
 	{err: store.ErrConflict, status: http.StatusConflict, code: "agent_token.conflict", msg: "agent token secret collides with an existing token"},
+	// Generate and revoke are server infrastructure (authorizeServerInfra): a
+	// caller holding the right of only some of a dual-role server's roles gets
+	// the same 403 as on every other infrastructure endpoint.
+	{err: portal.ErrServerRoleRightMissing, status: http.StatusForbidden, code: "server.role_right_missing", msg: "the right for one of the server roles is missing"},
 }
 
 func writePortalAgentTokenError(w http.ResponseWriter, err error) {

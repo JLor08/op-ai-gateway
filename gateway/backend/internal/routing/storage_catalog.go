@@ -186,6 +186,10 @@ type StorageCatalogStore interface {
 	// StorageJobsByServer lists jobs whose source or target is serverID, newest
 	// first; active restricts to queued and running.
 	StorageJobsByServer(ctx context.Context, serverID string, active bool, limit int) ([]StorageJob, error)
+	// StorageJobsBySource lists the jobs whose source is serverID, newest
+	// first; active restricts to queued and running. A non-positive limit
+	// means no limit; an empty serverID lists nothing.
+	StorageJobsBySource(ctx context.Context, serverID string, active bool, limit int) ([]StorageJob, error)
 	// StorageCopyJobsByTarget lists the copy jobs whose target is serverID,
 	// newest first; active restricts to queued and running. A non-positive
 	// limit means no limit.

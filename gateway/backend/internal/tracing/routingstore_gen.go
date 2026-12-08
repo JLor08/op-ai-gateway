@@ -2080,6 +2080,18 @@ func (_d *RoutingStoreWithTracing) StorageJobsByServer(ctx context.Context, serv
 	return _d.Store.StorageJobsByServer(ctx, serverID, active, limit)
 }
 
+func (_d *RoutingStoreWithTracing) StorageJobsBySource(ctx context.Context, serverID string, active bool, limit int) (sa1 []_sourceRouting.StorageJob, err error) {
+	ctx, span := Start(ctx, "routing.Store.StorageJobsBySource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StorageJobsBySource(ctx, serverID, active, limit)
+}
+
 func (_d *RoutingStoreWithTracing) StorageJobsByTargetKind(ctx context.Context, serverID string, kind string, active bool, limit int) (sa1 []_sourceRouting.StorageJob, err error) {
 	ctx, span := Start(ctx, "routing.Store.StorageJobsByTargetKind")
 	defer span.End()

@@ -457,7 +457,7 @@ func TestServerStorageJobsReducedWithoutSourceVisibility(t *testing.T) {
 	if hidden.ID == "" || visible.ID == "" {
 		t.Fatalf("jobs = %+v", list.Data)
 	}
-	if hidden.SourceServerID != "" || hidden.BytesTotal != 4 || hidden.State != routing.StorageJobFailed || hidden.ErrorCode != "copy.source_unreachable" || hidden.ErrorMessage != "" || hidden.InitiatedBy != "usr_other" || hidden.TargetServerID != env.aiServer {
+	if hidden.SourceServerID != "" || hidden.PackageID != "" || hidden.BytesTotal != 4 || hidden.State != routing.StorageJobFailed || hidden.ErrorCode != "copy.source_unreachable" || hidden.ErrorMessage != "" || hidden.InitiatedBy != "usr_other" || hidden.TargetServerID != env.aiServer {
 		t.Fatalf("hidden-source job = %+v", hidden)
 	}
 	var pkg map[string]any
@@ -473,7 +473,45 @@ func TestServerStorageJobsReducedWithoutSourceVisibility(t *testing.T) {
 			t.Fatalf("reduced job leaks %q: %s", leak, raw)
 		}
 	}
-	if visible.SourceServerID != env.storageServer || !strings.Contains(string(visible.Package), "secret/a.gguf") || visible.ErrorMessage == "" {
+	if visible.SourceServerID != env.storageServer || visible.PackageID != "spk_x" || !strings.Contains(string(visible.Package), "secret/a.gguf") || visible.ErrorMessage == "" {
 		t.Fatalf("visible-source job = %+v", visible)
+	}
+
+	// Dual-role target: the storage-scope list of the dual server lists the
+	// jobs whose source is the dual server itself, never the copies onto it
+	// from another storage server (those are AI-side and belong to the
+	// server-scope list above, reduced there). Otherwise a storage-side
+	// manager of the dual server would read the hidden source's catalog data.
+	if err := env.srv.Routes.CreateStorageJob(ctx, routing.StorageJob{
+		ID: "sjb_dual_in", Kind: routing.StorageJobCopy, State: routing.StorageJobQueued, InitiatedBy: "usr_other",
+		SourceServerID: "srv_hidden_st", TargetServerID: env.dualServer, PackageID: "spk_x", PackageSnapshot: snapshot,
+		BytesTotal: 4, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.srv.Routes.CreateStorageJob(ctx, routing.StorageJob{
+		ID: "sjb_dual_out", Kind: routing.StorageJobCopy, State: routing.StorageJobQueued, InitiatedBy: "usr_owner",
+		SourceServerID: env.dualServer, TargetServerID: env.aiServer, PackageID: "spk_y", PackageSnapshot: snapshot,
+		BytesTotal: 4, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var storageScope struct {
+		Data []portal.StorageJobDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/storage-servers/"+env.dualServer+"/jobs", nil, http.StatusOK, &storageScope)
+	if len(storageScope.Data) != 1 || storageScope.Data[0].ID != "sjb_dual_out" {
+		t.Fatalf("dual storage-scope jobs = %+v, want only the copy served by the dual server", storageScope.Data)
+	}
+	raw, _ := json.Marshal(storageScope.Data)
+	if strings.Contains(string(raw), "srv_hidden_st") {
+		t.Fatalf("dual storage-scope list leaks the hidden source: %s", raw)
+	}
+	var aiScope struct {
+		Data []portal.StorageJobDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/servers/"+env.dualServer+"/storage-jobs", nil, http.StatusOK, &aiScope)
+	if len(aiScope.Data) != 1 || aiScope.Data[0].ID != "sjb_dual_in" || aiScope.Data[0].SourceServerID != "" {
+		t.Fatalf("dual server-scope jobs = %+v, want the incoming copy, reduced", aiScope.Data)
 	}
 }

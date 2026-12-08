@@ -234,6 +234,23 @@ func TestConformanceStorageJobTransitions(t *testing.T) {
 		if !reflect.DeepEqual(ids(lim), []string{"job_3"}) {
 			t.Fatalf("limit = %v", ids(lim))
 		}
+		// By source: only the jobs srv_a is the source of (job_2 targets it),
+		// the limit applies after that filter.
+		bySrc, err := s.StorageJobsBySource(ctx, "srv_a", false, 10)
+		if err != nil || !reflect.DeepEqual(ids(bySrc), []string{"job_3", "job_1"}) {
+			t.Fatalf("by source = %v, %v", ids(bySrc), err)
+		}
+		bySrcActive, _ := s.StorageJobsBySource(ctx, "srv_a", true, 10)
+		if !reflect.DeepEqual(ids(bySrcActive), []string{"job_3"}) {
+			t.Fatalf("active by source = %v", ids(bySrcActive))
+		}
+		bySrcLim, _ := s.StorageJobsBySource(ctx, "srv_b", false, 1)
+		if !reflect.DeepEqual(ids(bySrcLim), []string{"job_2"}) {
+			t.Fatalf("limited by source = %v", ids(bySrcLim))
+		}
+		if none, err := s.StorageJobsBySource(ctx, "", false, 10); err != nil || len(none) != 0 {
+			t.Fatalf("by empty source = %v, %v", ids(none), err)
+		}
 		// Copy jobs by target: only kind copy, only that target.
 		cp := mk("job_cp", "srv_c", "srv_a", now.Add(4*time.Minute))
 		cp.Kind = routing.StorageJobCopy

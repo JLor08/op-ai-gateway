@@ -191,3 +191,31 @@ func decodeRolesBody(t *testing.T, rec *httptest.ResponseRecorder, out any) {
 		t.Fatalf("unmarshal %s: %v", rec.Body.String(), err)
 	}
 }
+
+// Generating or revoking the agent token of a dual-role server is server
+// infrastructure: a co-manager holding only the AI right gets the documented
+// 403 server.role_right_missing (not a 500), a stranger the 404, and the
+// owner (both rights) succeeds. The status read stays on the view gate.
+func TestAgentTokenEndpointRoleRightMissing(t *testing.T) {
+	env := newRolesEndpointEnv(t)
+	path := "/api/portal/servers/" + env.dualServer + "/agent-token"
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		rec := doJSON(t, env.srv, env.aiMgr, method, path, "")
+		if rec.Code != http.StatusForbidden || errorCode(t, rec) != "server.role_right_missing" {
+			t.Fatalf("ai co-manager %s agent-token on dual server = %d %s, want 403 server.role_right_missing", method, rec.Code, rec.Body.String())
+		}
+		rec = doJSON(t, env.srv, env.stranger, method, path, "")
+		if rec.Code != http.StatusNotFound || errorCode(t, rec) != "server.not_found" {
+			t.Fatalf("stranger %s agent-token = %d %s, want 404 server.not_found", method, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := doJSON(t, env.srv, env.aiMgr, http.MethodGet, path, ""); rec.Code != http.StatusOK {
+		t.Fatalf("ai co-manager GET agent-token = %d %s, want 200 (view gate)", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, env.srv, env.owner, http.MethodPost, path, ""); rec.Code != http.StatusOK {
+		t.Fatalf("owner POST agent-token = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, env.srv, env.owner, http.MethodDelete, path, ""); rec.Code != http.StatusOK {
+		t.Fatalf("owner DELETE agent-token = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+}

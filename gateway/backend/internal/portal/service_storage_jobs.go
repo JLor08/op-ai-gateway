@@ -56,8 +56,16 @@ type StorageJobDTO struct {
 	Progress        *StorageJobProgressDTO `json:"progress,omitempty"`
 }
 
-// StorageJobs lists the jobs whose source or target is serverID, newest
-// first (manage gate). limit defaults to 50 and is capped at 500.
+// StorageJobs lists the storage-side jobs of serverID, newest first (manage
+// gate): its uploads, imports and package deletes, and the copies it serves as
+// the source. limit defaults to 50 and is capped at 500.
+//
+// Jobs that only TARGET serverID are AI-side operations of a dual-role server
+// and are left out: a copy onto it from another storage server (whose catalog
+// the caller may not see) is listed, reduced where needed, by
+// ServerStorageJobs behind the AI gate; a delete_installed job is shown through
+// InstalledPackages. Listing them here would hand a storage-side manager the
+// hidden source's id, files, hashes and Hugging Face origin.
 func (s *Service) StorageJobs(ctx context.Context, principal auth.Token, serverID string, active bool, limit int) ([]StorageJobDTO, error) {
 	if _, err := s.authorizeStorageManage(ctx, principal, serverID); err != nil {
 		return nil, err
@@ -66,14 +74,13 @@ func (s *Service) StorageJobs(ctx context.Context, principal auth.Token, serverI
 		limit = defaultStorageJobLimit
 	}
 	limit = min(limit, maxStorageJobLimit)
-	jobs, err := s.routes.StorageJobsByServer(ctx, serverID, active, limit)
+	// By source in the store, so the limit counts only listed jobs: an upload
+	// or import has the storage server as its source, delete_installed has
+	// none (see above).
+	jobs, err := s.routes.StorageJobsBySource(ctx, serverID, active, limit)
 	if err != nil {
 		return nil, err
 	}
-	// A delete_installed job is an AI-side operation of a target (no source):
-	// it is shown through InstalledPackages, not in the storage-scope list of a
-	// both-role server.
-	jobs = slices.DeleteFunc(jobs, func(j routing.StorageJob) bool { return j.Kind == routing.StorageJobInstalledDelete })
 	return s.storageJobDTOs(ctx, jobs), nil
 }
 
@@ -82,13 +89,14 @@ func (s *Service) StorageJobs(ctx context.Context, principal auth.Token, serverI
 // sees the copies onto it). limit defaults to 50 and is capped at 500.
 //
 // The caller manages the target, not necessarily the source: a job whose
-// source storage server the caller cannot see in the catalog (R44) is reduced
-// to what the target side may know. Its source_server_id is blank and its
-// package snapshot keeps only kind, category, name and version; the files,
+// source storage server the caller cannot see in the catalog is reduced
+// to what the target side may know. Its source_server_id, package_id and
+// error_message are blank and its package snapshot keeps only kind, category,
+// name and version; the files,
 // hashes, Hugging Face origin and archive manifest stay storage-side data.
 //
 // delete_installed jobs are deliberately NOT listed here: this list is the
-// copy history of the target (and the R44 reduction is about a copy's source,
+// copy history of the target (and the reduction is about a copy's source,
 // which a delete has none of). A delete is shown beside its package by
 // InstalledPackages (the running one, or the newest that failed, with its
 // error code).
@@ -127,11 +135,12 @@ func (s *Service) ServerStorageJobs(ctx context.Context, principal auth.Token, s
 	return dtos, nil
 }
 
-// reduceServerScopeJob blanks the source server and the free-text error
-// message (it may name a source address or path; error_code stays) and cuts
-// the package snapshot down to its identity (R44).
+// reduceServerScopeJob blanks the source server, the source's catalog package
+// id and the free-text error message (it may name a source address or path;
+// error_code stays) and cuts the package snapshot down to its identity.
 func reduceServerScopeJob(dto StorageJobDTO) StorageJobDTO {
 	dto.SourceServerID = ""
+	dto.PackageID = ""
 	dto.ErrorMessage = ""
 	var snap StorageJobSnapshot
 	if err := json.Unmarshal(dto.Package, &snap); err != nil {

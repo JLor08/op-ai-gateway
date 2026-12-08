@@ -339,6 +339,32 @@ func (s *SQLStore) StorageJobsByServer(ctx context.Context, serverID string, act
 	return jobs, nil
 }
 
+// StorageJobsBySource lists the jobs whose source is serverID, newest first
+// (idx_storage_jobs_source serves the lookup). A non-positive limit means no
+// limit; an empty serverID lists nothing (delete_installed has no source).
+func (s *SQLStore) StorageJobsBySource(ctx context.Context, serverID string, active bool, limit int) ([]routing.StorageJob, error) {
+	if serverID == "" {
+		return []routing.StorageJob{}, nil
+	}
+	q := `select ` + storageJobColumns + ` from storage_jobs where source_server_id = ?`
+	args := []any{serverID}
+	if active {
+		q += ` and state in (?, ?)`
+		args = append(args, routing.StorageJobQueued, routing.StorageJobRunning)
+	}
+	q += ` order by created_at desc, id desc`
+	if limit > 0 {
+		q += ` limit ?`
+		args = append(args, limit)
+	}
+	jobs, err := s.listStorageJobs(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	routing.SortStorageJobsNewestFirst(jobs)
+	return jobs, nil
+}
+
 // StorageCopyJobsByTarget lists the copy jobs targeting serverID, newest
 // first (idx_storage_jobs_target serves the lookup). A non-positive limit
 // means no limit.

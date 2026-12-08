@@ -212,8 +212,9 @@ func (s *Server) handleServerPerfHistory(w http.ResponseWriter, r *http.Request,
 
 // handleServerPerfEvents streams GET /api/portal/servers/{id}/perf/events over
 // SSE: a `snapshot` frame with the current ring, then a `sample` frame per live
-// telemetry publish, with a 25s heartbeat. Gated through Portal.GetServer (same
-// authorizeServer 404-no-leak as history) before any stream bytes are written.
+// telemetry publish, with a 25s heartbeat. Gated through Portal.GetServer (the
+// authorizeServerView 404-no-leak, same as history: telemetry is visible from
+// either side of a dual-role server) before any stream bytes are written.
 func (s *Server) handleServerPerfEvents(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
@@ -267,14 +268,15 @@ func (s *Server) handleServerPerfEvents(w http.ResponseWriter, r *http.Request, 
 // handleBenchmarkEvents streams GET /api/portal/servers/{id}/benchmark/events over
 // SSE: a `snapshot` frame with the server's current benchmark status, then a
 // `progress` frame per runner publish (after each measured mapping and the terminal
-// finish), with a 25s heartbeat. Gated through Portal.GetServer (same authorizeServer
-// 404-no-leak as the status endpoint) before any stream bytes are written. Mirrors
-// handleServerPerfEvents exactly.
+// finish), with a 25s heartbeat. Gated through Portal.AuthorizeServerManage (the
+// AI-side authorizeServer 404-no-leak, same as the status endpoint) before any stream
+// bytes are written: benchmark state is AI-side, so a storage-only manager of a
+// dual-role server gets the stranger's 404. Otherwise mirrors handleServerPerfEvents.
 func (s *Server) handleBenchmarkEvents(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	if _, err := s.Portal.GetServer(r.Context(), token, serverID); err != nil {
+	if err := s.Portal.AuthorizeServerManage(r.Context(), token, serverID); err != nil {
 		writePortalServerError(w, err, "server.not_found")
 		return
 	}
