@@ -119,7 +119,8 @@ func TestAgentTransferReportPostAndFrame(t *testing.T) {
 	// foreign job whose progress must not be recorded.
 	body := []byte(`{"jobs":[
 		{"job_id":"job_a","phase":"transferring","bytes_done":50,"bytes_total":100,"rate_bps":10,"current_file":"a.gguf"},
-		{"job_id":"job_b","phase":"done","bytes_done":1,"bytes_total":1},
+		{"job_id":"job_b","phase":"done","bytes_done":1,"bytes_total":1,
+		 "result":{"files":[{"rel_path":"a.gguf","size":1,"sha256":"` + strings.Repeat("a", 64) + `"}]}},
 		{"job_id":"job_foreign","phase":"transferring","bytes_done":9,"bytes_total":10}]}`)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, transfersRequest(http.MethodPost, "/api/agent/v1/transfer-report", "tr-secret", "", body))

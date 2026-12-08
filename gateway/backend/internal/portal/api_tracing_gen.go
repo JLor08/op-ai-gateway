@@ -579,6 +579,18 @@ func (_d *APIWithTracing) CreateGroup(ctx context.Context, t1 auth.Token, c2 Cre
 	return _d.API.CreateGroup(ctx, t1, c2)
 }
 
+func (_d *APIWithTracing) CreateHFImport(ctx context.Context, t1 auth.Token, s1 string, c2 CreateHFImportRequest) (s2 StorageJobDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateHFImport")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateHFImport(ctx, t1, s1, c2)
+}
+
 func (_d *APIWithTracing) CreateManualServerBinary(ctx context.Context, t1 auth.Token, s1 string, p1 PutServerBinaryRequest) (s2 ServerBinaryDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateManualServerBinary")
 	defer span.End()
@@ -1269,6 +1281,18 @@ func (_d *APIWithTracing) GroupMembers(ctx context.Context, t1 auth.Token, s1 st
 		}
 	}()
 	return _d.API.GroupMembers(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) HFListing(ctx context.Context, t1 auth.Token, s1 string, s2 string) (h1 HFListingDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.HFListing")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.HFListing(ctx, t1, s1, s2)
 }
 
 func (_d *APIWithTracing) HTTPSSwitchUnreachableApps(ctx context.Context) (ha1 []HTTPSSwitchUnreachableDTO) {
@@ -2168,6 +2192,18 @@ func (_d *APIWithTracing) RenewCertificateNow(ctx context.Context, t1 auth.Token
 		}
 	}()
 	return _d.API.RenewCertificateNow(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) RequestHFListing(ctx context.Context, t1 auth.Token, s1 string, h1 HFListingRequest) (h2 HFListingDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequestHFListing")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RequestHFListing(ctx, t1, s1, h1)
 }
 
 func (_d *APIWithTracing) RequestVendorUsagePull(s1 string) {

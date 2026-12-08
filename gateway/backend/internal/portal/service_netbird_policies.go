@@ -283,7 +283,8 @@ func (s *Service) activeAppPorts(ctx context.Context, server routing.AIServer) (
 		return nil, false
 	}
 	var extra []int
-	undeclaredUnknown := s.agentFeatures == nil || !s.agentFeatures.Known(server.ID)
+	// A nil reader counts every agent as known (AgentFeatureReader).
+	undeclaredUnknown := s.agentFeatures != nil && !s.agentFeatures.Known(server.ID)
 	if (st.Effective || (undeclaredUnknown && (st.BinariesDir || st.ModelsDir))) && st.ListenPort > 0 {
 		extra = append(extra, st.ListenPort)
 	}

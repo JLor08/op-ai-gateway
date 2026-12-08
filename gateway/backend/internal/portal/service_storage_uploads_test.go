@@ -691,9 +691,11 @@ func TestAccessPolicyKeepsStoragePortWhileDeclarationUnknown(t *testing.T) {
 	if ports, ok := svc.activeAppPorts(context.Background(), srv); !ok || !reflect.DeepEqual(ports, []string{"7443"}) {
 		t.Fatalf("ports while the declaration is unknown = %v, %v", ports, ok)
 	}
+	// A nil reader counts every agent as known without any feature
+	// (AgentFeatureReader): storage_role is not declared, the port closes.
 	svc.agentFeatures = nil
-	if ports, _ := svc.activeAppPorts(context.Background(), srv); !reflect.DeepEqual(ports, []string{"7443"}) {
-		t.Fatalf("ports without a feature registry = %v", ports)
+	if ports, ok := svc.activeAppPorts(context.Background(), srv); !ok || len(ports) != 0 {
+		t.Fatalf("ports without a feature registry = %v, %v", ports, ok)
 	}
 	// Known without storage_role: closed.
 	svc.agentFeatures = fakeAgentFeatures{"srvS": {"runtime_manager"}}

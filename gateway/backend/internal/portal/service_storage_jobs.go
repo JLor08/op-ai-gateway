@@ -5,12 +5,22 @@ package portal
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"time"
 )
+
+// StorageErrJobCancelledInstalled marks the package of an upload or import
+// the agent finished after the gateway had cancelled it (R31): its files are
+// on disk but were never verified or catalogued, so it is removed through the
+// agent; a failed removal restores failed with this code.
+const StorageErrJobCancelledInstalled = "job.cancelled_installed"
 
 // Bounds of the job list.
 const (
@@ -84,8 +94,9 @@ func (s *Service) storageJobDTOs(ctx context.Context, jobs []routing.StorageJob)
 // CancelStorageJob cancels a queued or running job of a server the caller
 // manages. An unknown job is indistinguishable from one on a server the caller
 // cannot see (ErrServerNotFound). The job is finished as cancelled, the package
-// gets its post-cancel state and the source server's document is republished
-// (the agent then drops the job). A finished job is ErrStorageJobFinished.
+// gets its post-cancel state, the server's queued jobs are released and the
+// source server's document is republished (the agent then drops the job). A
+// finished job is ErrStorageJobFinished.
 func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jobID string) error {
 	job, err := s.routes.StorageJob(ctx, jobID)
 	if errors.Is(err, routing.ErrStorageJobNotFound) {
@@ -101,12 +112,17 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 		return routing.ErrStorageJobFinished
 	}
 	s.storage.catalogMu.Lock()
-	defer s.storage.catalogMu.Unlock()
 	if err := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobCancelled, s.clock().UTC(), "", "", ""); err != nil {
+		s.storage.catalogMu.Unlock()
 		return err
 	}
 	s.forgetUploadChunk(job.ID)
 	pkgErr := s.settleCancelledPackage(ctx, job)
+	s.storage.catalogMu.Unlock()
+	// A cancelled import frees a slot for a queued one.
+	if err := s.releaseQueuedStorageJobs(context.WithoutCancel(ctx), job.SourceServerID); err != nil {
+		slog.Warn("storage cancel: releasing queued jobs failed", "server_id", job.SourceServerID, "err", err)
+	}
 	s.transferDocumentChanged(job.SourceServerID)
 	return pkgErr
 }
@@ -132,4 +148,91 @@ func (s *Service) settleCancelledPackage(ctx context.Context, job routing.Storag
 		return s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageFailed, StorageErrJobCancelled)
 	}
 	return nil
+}
+
+// lateIngestDone reports whether jr is a done report for an upload or import
+// of serverID that the gateway already finished as cancelled (R31).
+func lateIngestDone(job routing.StorageJob, serverID string, jr AgentTransferJobReport) bool {
+	if jr.Phase != transferPhaseDone || job.State != routing.StorageJobCancelled || !StorageJobReportedBy(job, serverID) {
+		return false
+	}
+	return job.Kind == routing.StorageJobUpload || job.Kind == routing.StorageJobHFImport
+}
+
+// lateIngestDeleteJobID is the id of the storage_delete job R31 creates for a
+// cancelled ingest job: derived from the ingest job's id, so the store's
+// primary key makes the delete happen once per job however often the agent
+// repeats its done report, across gateway restarts and replicas.
+func lateIngestDeleteJobID(ingestJobID string) string {
+	sum := sha256.Sum256([]byte("storage_delete/late_ingest/" + ingestJobID))
+	return "sjb_" + hex.EncodeToString(sum[:16])
+}
+
+// removeLateIngest handles a done report for an upload or import the gateway
+// already cancelled (R31): the agent installed the files and wrote its
+// manifest anyway, so they must not stay on disk without a catalog entry. A
+// storage_delete job for the package id is created first (R28), once per
+// ingest job (lateIngestDeleteJobID); then a package that is still failed or
+// ingesting becomes deleting with job.cancelled_installed, so it cannot be
+// removed or replaced behind the agent's back. A package already gone gets
+// the delete too (the agent's delete is idempotent; the outcome finds no
+// row). The document is pushed after catalogMu is released.
+func (s *Service) removeLateIngest(ctx context.Context, job routing.StorageJob) error {
+	s.storage.catalogMu.Lock()
+	created, err := s.removeLateIngestLocked(ctx, job)
+	s.storage.catalogMu.Unlock()
+	if created {
+		s.transferDocumentChanged(job.SourceServerID)
+	}
+	return err
+}
+
+func (s *Service) removeLateIngestLocked(ctx context.Context, job routing.StorageJob) (bool, error) {
+	delID := lateIngestDeleteJobID(job.ID)
+	if _, err := s.routes.StorageJob(ctx, delID); err == nil {
+		return false, nil // a repeat: handled already
+	} else if !errors.Is(err, routing.ErrStorageJobNotFound) {
+		return false, err
+	}
+	pkg, err := s.routes.StoragePackage(ctx, job.PackageID)
+	found := err == nil
+	if err != nil && !errors.Is(err, routing.ErrStoragePackageNotFound) {
+		return false, err
+	}
+	var snap StorageJobSnapshot
+	bytesTotal := job.BytesTotal
+	if found {
+		snap, bytesTotal = storageDeleteSnapshot(pkg), pkg.SizeBytes
+	} else if parsed, ok := parseStorageSnapshot(job); ok {
+		snap = parsed
+	} else {
+		snap = StorageJobSnapshot{ID: job.PackageID, Files: []StorageSnapshotFile{}}
+	}
+	snap.PreviousState = routing.StoragePackageFailed
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return false, err
+	}
+	now := s.clock().UTC()
+	del := routing.StorageJob{
+		ID: delID, Kind: routing.StorageJobStorageDelete, State: routing.StorageJobRunning,
+		InitiatedBy: job.InitiatedBy, SourceServerID: job.SourceServerID, PackageID: job.PackageID,
+		PackageSnapshot: string(raw), BytesTotal: bytesTotal, CreatedAt: now, StartedAt: &now,
+	}
+	if err := s.routes.CreateStorageJob(ctx, del); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return false, nil // another gateway created it
+		}
+		return false, err
+	}
+	slog.Info("storage: removing an ingest the agent finished after its cancel", "job_id", job.ID, "delete_job_id", delID, "package_id", job.PackageID)
+	if found && (pkg.State == routing.StoragePackageFailed || pkg.State == routing.StoragePackageIngesting) {
+		if err := s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, StorageErrJobCancelledInstalled); err != nil {
+			// The delete stays running: its done outcome removes the row, and
+			// its active job keeps the package from being removed or replaced
+			// meanwhile.
+			return true, err
+		}
+	}
+	return true, nil
 }

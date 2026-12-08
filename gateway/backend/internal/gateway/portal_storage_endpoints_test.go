@@ -5,9 +5,11 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
+	"strings"
 	"testing"
 	"time"
 )
@@ -22,7 +24,13 @@ type storageEndpointEnv struct {
 
 func newStorageEndpointEnv(t *testing.T) storageEndpointEnv {
 	t.Helper()
-	env := storageEndpointEnv{rolesEndpointEnv: newRolesEndpointEnv(t)}
+	return newStorageEndpointEnvOn(t, newRolesEndpointEnv(t))
+}
+
+// newStorageEndpointEnvOn adds the storage provisioning to a roles environment.
+func newStorageEndpointEnvOn(t *testing.T, roles rolesEndpointEnv) storageEndpointEnv {
+	t.Helper()
+	env := storageEndpointEnv{rolesEndpointEnv: roles}
 	env.viewer, env.other = env.stranger, env.aiMgr
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -124,4 +132,91 @@ func TestStorageCancelEndpointErrors(t *testing.T) {
 	doGroupReq(t, env.srv, env.owner, http.MethodGet, cancel, nil, http.StatusMethodNotAllowed, nil)
 	doGroupReq(t, env.srv, env.owner, http.MethodPost, cancel, nil, http.StatusNoContent, nil)
 	doGroupReq(t, env.srv, env.owner, http.MethodPost, cancel, nil, http.StatusConflict, nil)
+}
+
+// hfEndpointEnv is a storage server whose role is effective with a models
+// directory and whose disk has room, so listings and imports are accepted.
+func newHFEndpointEnv(t *testing.T) storageEndpointEnv {
+	t.Helper()
+	srv, dir := newAuthTestServerWithFeatures(t, newAgentFeaturesRegistry())
+	env := newStorageEndpointEnvOn(t, newRolesEndpointEnvOn(t, srv, dir))
+	ctx := context.Background()
+	now := time.Now().UTC()
+	env.srv.AgentFeatures.Set(env.storageServer, []string{portal.AgentFeatureStorageRole})
+	caps, _ := json.Marshal(portal.StorageCaps{ModelsDir: true, ListenPort: 7443, Listening: true, MaxConcurrentTransfers: 1})
+	s := string(caps)
+	if err := env.srv.Routes.UpsertTransferCapabilities(ctx, env.storageServer, &s, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.srv.Routes.InsertTelemetrySample(ctx, routing.TelemetrySample{
+		ServerID: env.storageServer, ReportedAt: now,
+		Disks: []routing.DiskSample{{Volume: "/data", Dirs: []string{"storage_models"}, TotalBytes: 1 << 40, FreeBytes: 1 << 39}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+func TestHFEndpoints(t *testing.T) {
+	env := newHFEndpointEnv(t)
+	base := "/api/portal/storage-servers/" + env.storageServer + "/hf"
+
+	var listing portal.HFListingDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/listings", portal.HFListingRequest{Repo: "org/repo"}, http.StatusCreated, &listing)
+	if listing.State != portal.HFListingPending || listing.Revision != "main" || listing.RequestID == "" {
+		t.Fatalf("listing = %+v", listing)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/listings", portal.HFListingRequest{Repo: "a/b/c"}, http.StatusBadRequest, nil)
+	doGroupReq(t, env.srv, env.viewer, http.MethodPost, base+"/listings", portal.HFListingRequest{Repo: "org/repo"}, http.StatusForbidden, nil)
+	doGroupReq(t, env.srv, env.other, http.MethodPost, base+"/listings", portal.HFListingRequest{Repo: "org/repo"}, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base+"/listings", nil, http.StatusMethodNotAllowed, nil)
+
+	// The agent's document carries the request; its result lands through the
+	// transfer report.
+	doc, err := env.srv.Portal.AgentTransferDocument(context.Background(), env.storageServer)
+	if err != nil || doc.Storage == nil || len(doc.Storage.HFLists) != 1 || doc.Storage.HFLists[0].RequestID != listing.RequestID {
+		t.Fatalf("document = %+v, %v", doc, err)
+	}
+	importReq := portal.CreateHFImportRequest{RequestID: listing.RequestID, Category: "chat", Name: "qwen3", Paths: []string{"model.gguf"}}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/imports", importReq, http.StatusConflict, nil) // still pending
+	rep, _ := json.Marshal(portal.AgentTransferReport{HFLists: []portal.AgentHFListResult{{
+		RequestID: listing.RequestID, Commit: strings.Repeat("c", 40),
+		Files: []portal.AgentHFFileSpecDTO{{Path: "model.gguf", Size: 10, LFSSHA256: strings.Repeat("a", 64)}},
+	}}})
+	if err := env.srv.ingestTransferReport(context.Background(), env.storageServer, rep); err != nil {
+		t.Fatal(err)
+	}
+	var ready portal.HFListingDTO
+	rec := doGroupReqRecorder(t, env.srv, env.owner, http.MethodGet, base+"/listings/"+listing.RequestID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET listing = %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ready); err != nil {
+		t.Fatal(err)
+	}
+	if ready.State != portal.HFListingReady || len(ready.Files) != 1 || !ready.Files[0].LFS || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("ready listing = %+v (%v)", ready, rec.Header())
+	}
+	doGroupReq(t, env.srv, env.viewer, http.MethodGet, base+"/listings/"+listing.RequestID, nil, http.StatusForbidden, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base+"/listings/hfl_nope", nil, http.StatusGone, nil)
+
+	var job portal.StorageJobDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/imports", importReq, http.StatusCreated, &job)
+	if job.Kind != routing.StorageJobHFImport || job.State != routing.StorageJobRunning {
+		t.Fatalf("import job = %+v", job)
+	}
+	// Cap 1: the next import is queued.
+	importReq.Name = "other"
+	var queued portal.StorageJobDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/imports", importReq, http.StatusCreated, &queued)
+	if queued.State != routing.StorageJobQueued {
+		t.Fatalf("second import = %+v", queued)
+	}
+	importReq.Name = "third"
+	importReq.Paths = []string{"nope.gguf"}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/imports", importReq, http.StatusBadRequest, nil)
+	importReq.RequestID = "hfl_nope"
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/imports", importReq, http.StatusGone, nil)
+	doGroupReq(t, env.srv, env.viewer, http.MethodPost, base+"/imports", importReq, http.StatusForbidden, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/nope", nil, http.StatusNotFound, nil)
 }

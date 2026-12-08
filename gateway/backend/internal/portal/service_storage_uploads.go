@@ -313,19 +313,21 @@ func (s *Service) CreateStorageUpload(ctx context.Context, principal auth.Token,
 		InitiatedBy: principal.UserID, SourceServerID: srv.ID, PackageID: pkg.ID,
 		PackageSnapshot: string(raw), SecretSealed: sealed, BytesTotal: total, CreatedAt: now, StartedAt: &now,
 	}
-	if err := s.insertStorageUpload(ctx, pkg, job); err != nil {
+	if err := s.insertStorageIngest(ctx, pkg, job); err != nil {
 		return StorageUploadDTO{}, err
 	}
 	s.transferDocumentChanged(srv.ID)
 	return StorageUploadDTO{JobID: job.ID, PackageID: pkg.ID, ChunkBytes: StorageUploadChunkBytes, Files: up.Files}, nil
 }
 
-// insertStorageUpload writes the job, then the package, under catalogMu (the
-// orphan rule of DeleteStoragePackage: an ingesting package with no active
-// job is deletable, so a package must never exist without its job). A failed
-// package of the same key is replaced: its row is removed once the new job
-// exists. A write that fails after the job leaves the job failed.
-func (s *Service) insertStorageUpload(ctx context.Context, pkg routing.StoragePackage, job routing.StorageJob) error {
+// insertStorageIngest writes the job of an upload or import, then its
+// package, under catalogMu (the orphan rule of DeleteStoragePackage: an
+// ingesting package with no active job is deletable, so a package must never
+// exist without its job). A failed package of the same key is replaced: its
+// row is removed once the new job exists -- unless its files may be on disk
+// (storageErrFilesOnDisk). A write that fails after the job leaves the job
+// failed.
+func (s *Service) insertStorageIngest(ctx context.Context, pkg routing.StoragePackage, job routing.StorageJob) error {
 	s.storage.catalogMu.Lock()
 	defer s.storage.catalogMu.Unlock()
 	pkgs, err := s.routes.StoragePackagesByServer(ctx, pkg.ServerID)
@@ -344,9 +346,10 @@ func (s *Service) insertStorageUpload(ctx context.Context, pkg routing.StoragePa
 			return ErrStoragePackageBusy
 		case p.State != routing.StoragePackageFailed:
 			return routing.ErrStoragePackageExists
-		case p.Error == StorageErrUploadResultMismatch:
-			// A rejected upload whose removal failed: its files may still be
-			// on disk, so only a delete (through the agent) frees the name.
+		case storageErrFilesOnDisk(p.Error):
+			// A rejected or late-installed ingest whose removal failed: its
+			// files may still be on disk, so only a delete (through the
+			// agent) frees the name.
 			return routing.ErrStoragePackageExists
 		}
 		busy, err := s.packageHasActiveJob(ctx, p.ID)
@@ -367,7 +370,7 @@ func (s *Service) insertStorageUpload(ctx context.Context, pkg routing.StoragePa
 	wctx := context.WithoutCancel(ctx)
 	fail := func(cause error, msg string) error {
 		if ferr := s.routes.FinishStorageJob(wctx, job.ID, routing.StorageJobFailed, s.clock().UTC(), storageErrJobFailed, msg, ""); ferr != nil {
-			slog.Error("storage upload: failing the job of an unwritten package failed", "job_id", job.ID, "err", ferr)
+			slog.Error("storage ingest: failing the job of an unwritten package failed", "job_id", job.ID, "err", ferr)
 		}
 		return cause
 	}
@@ -522,39 +525,54 @@ func (s *Service) StorageUploadTarget(ctx context.Context, principal auth.Token,
 	return t, nil
 }
 
-// recordUploadOutcome settles an upload job. A done outcome is checked
-// against the job's snapshot (defence in depth: the agent already verified
-// it): exactly the snapshot's files with their sizes, a lowercase hex SHA-256
-// each, equal to the operator's expected hash where one was given. A match
-// makes the package ready with the reported files (a binary also keeps the
-// reported entries and unpacked size); a failure or a cancellation fails it
-// with the job's error code.
+// recordUploadOutcome settles an upload job (recordIngestOutcome; a mismatch
+// is upload.result_mismatch).
+func (s *Service) recordUploadOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	return s.recordIngestOutcome(ctx, job, out, StorageErrUploadResultMismatch)
+}
+
+// recordHFImportOutcome settles a Hugging Face import job (recordIngestOutcome;
+// a mismatch is hf.result_mismatch). The snapshot's expected SHA-256s are the
+// listing's LFS hashes, and the ready package keeps each file's repository
+// path.
+func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	return s.recordIngestOutcome(ctx, job, out, StorageErrHFResultMismatch)
+}
+
+// recordIngestOutcome settles an upload or import job. A done outcome is
+// checked against the job's snapshot (defence in depth: the agent already
+// verified it, R29): exactly the snapshot's files with their sizes, a
+// lowercase hex SHA-256 each, equal to the expected hash where the snapshot
+// has one (the operator's for an upload, the listing's LFS hash for an
+// import). A match makes the package ready with the reported files (a binary
+// also keeps the reported entries and unpacked size); a failure or a
+// cancellation fails it with the job's error code.
 //
-// A mismatch fails the job with upload.result_mismatch, but the agent has
-// already installed the files and written its manifest, so the package must
-// not stay behind as a failed row over files on disk (R30): it becomes
-// deleting behind a storage_delete job whose snapshot carries previous_state
-// failed, and the delete outcome removes the row (or restores failed).
+// A mismatch fails the job with mismatchCode, but the agent has already
+// installed the files and written its manifest, so the package must not stay
+// behind as a failed row over files on disk (R30): it becomes deleting behind
+// a storage_delete job whose snapshot carries previous_state failed, and the
+// delete outcome removes the row (or restores failed).
 //
 // The package is changed first and only while it is ingesting (the writes are
 // idempotent, so the agent's repeated report retries safely), then the job is
 // finished, both under catalogMu; the document is pushed after the lock is
 // released.
-func (s *Service) recordUploadOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome, mismatchCode string) error {
 	rejected := false
 	if out.State == routing.StorageJobDone {
-		if msg := uploadResultMismatch(job, out.Result); msg != "" {
-			slog.Warn("storage upload: reported files do not match the job", "job_id", job.ID, "reason", msg)
-			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrUploadResultMismatch, ErrorMessage: msg}
+		if msg := ingestResultMismatch(job, out.Result); msg != "" {
+			slog.Warn("storage ingest: reported files do not match the job", "job_id", job.ID, "kind", job.Kind, "reason", msg)
+			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: mismatchCode, ErrorMessage: msg}
 			rejected = true
 		}
 	}
 	s.storage.catalogMu.Lock()
 	var err error
 	if rejected {
-		err = s.removeRejectedUploadLocked(ctx, job)
+		err = s.removeRejectedIngestLocked(ctx, job, mismatchCode)
 	} else {
-		err = s.settleUploadPackageLocked(ctx, job, out)
+		err = s.settleIngestPackageLocked(ctx, job, out)
 	}
 	if err == nil {
 		err = s.finishStorageJobStore(ctx, job, out)
@@ -567,11 +585,12 @@ func (s *Service) recordUploadOutcome(ctx context.Context, job routing.StorageJo
 	return nil
 }
 
-// settleUploadPackageLocked gives the package of a settling upload its state.
-// A job that is already terminal (a cancel won the race) and a package that
-// is gone or no longer ingesting are left alone. Call with catalogMu held.
-func (s *Service) settleUploadPackageLocked(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
-	pkg, ok, err := s.uploadPackageToSettleLocked(ctx, job)
+// settleIngestPackageLocked gives the package of a settling upload or import
+// its state. A job that is already terminal (a cancel won the race) and a
+// package that is gone or no longer ingesting are left alone. Call with
+// catalogMu held.
+func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	pkg, ok, err := s.ingestPackageToSettleLocked(ctx, job)
 	if err != nil || !ok {
 		return err
 	}
@@ -585,10 +604,16 @@ func (s *Service) settleUploadPackageLocked(ctx context.Context, job routing.Sto
 		}
 		return s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageFailed, code)
 	}
+	hfPaths := map[string]string{}
+	if snap, ok := parseStorageSnapshot(job); ok {
+		for _, f := range snap.HFFiles {
+			hfPaths[f.RelPath] = f.Path
+		}
+	}
 	files := make([]routing.StoragePackageFile, 0, len(out.Result.Files))
 	var size int64
 	for _, f := range out.Result.Files {
-		files = append(files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256})
+		files = append(files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256, HFPath: hfPaths[f.RelPath]})
 		size += f.Size
 	}
 	entries, unpacked := "", int64(0)
@@ -598,11 +623,11 @@ func (s *Service) settleUploadPackageLocked(ctx context.Context, job routing.Sto
 	return s.routes.SetStoragePackageReady(ctx, pkg.ID, files, entries, size, unpacked)
 }
 
-// uploadPackageToSettleLocked is the package a settling upload may still
-// change: ok is false when the job is gone or already terminal (a cancel won
-// the race) or the package is gone or no longer ingesting. Call with
+// ingestPackageToSettleLocked is the package a settling upload or import may
+// still change: ok is false when the job is gone or already terminal (a cancel
+// won the race) or the package is gone or no longer ingesting. Call with
 // catalogMu held.
-func (s *Service) uploadPackageToSettleLocked(ctx context.Context, job routing.StorageJob) (routing.StoragePackage, bool, error) {
+func (s *Service) ingestPackageToSettleLocked(ctx context.Context, job routing.StorageJob) (routing.StoragePackage, bool, error) {
 	cur, err := s.routes.StorageJob(ctx, job.ID)
 	if errors.Is(err, routing.ErrStorageJobNotFound) {
 		return routing.StoragePackage{}, false, nil
@@ -623,15 +648,16 @@ func (s *Service) uploadPackageToSettleLocked(ctx context.Context, job routing.S
 	return pkg, pkg.State == routing.StoragePackageIngesting, nil
 }
 
-// removeRejectedUploadLocked sends the package of an upload whose done result
-// was rejected to the agent for removal (R30): a storage_delete job first
-// (R28: a crash after it leaves a running delete whose outcome settles the
-// row), then the package becomes deleting, keeping upload.result_mismatch as
-// its error so a failed delete can restore failed with it. The upload job is
-// finished by the caller afterwards, so the agent's repeated report finds the
-// package deleting and changes nothing. Call with catalogMu held.
-func (s *Service) removeRejectedUploadLocked(ctx context.Context, job routing.StorageJob) error {
-	pkg, ok, err := s.uploadPackageToSettleLocked(ctx, job)
+// removeRejectedIngestLocked sends the package of an upload or import whose
+// done result was rejected to the agent for removal (R30): a storage_delete
+// job first (R28: a crash after it leaves a running delete whose outcome
+// settles the row), then the package becomes deleting, keeping code (the
+// kind's result_mismatch) as its error so a failed delete can restore failed
+// with it. The ingest job is finished by the caller afterwards, so the agent's
+// repeated report finds the package deleting and changes nothing. Call with
+// catalogMu held.
+func (s *Service) removeRejectedIngestLocked(ctx context.Context, job routing.StorageJob, code string) error {
+	pkg, ok, err := s.ingestPackageToSettleLocked(ctx, job)
 	if err != nil || !ok {
 		return err
 	}
@@ -650,18 +676,18 @@ func (s *Service) removeRejectedUploadLocked(ctx context.Context, job routing.St
 	if err := s.routes.CreateStorageJob(ctx, del); err != nil {
 		return err
 	}
-	if err := s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, StorageErrUploadResultMismatch); err != nil {
+	if err := s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, code); err != nil {
 		if ferr := s.routes.FinishStorageJob(context.WithoutCancel(ctx), del.ID, routing.StorageJobFailed, now, storageErrJobFailed, "the package could not be marked deleting", ""); ferr != nil {
-			slog.Error("storage upload: finishing the delete job of an unmarked package failed", "job_id", del.ID, "err", ferr)
+			slog.Error("storage ingest: finishing the delete job of an unmarked package failed", "job_id", del.ID, "err", ferr)
 		}
 		return err
 	}
 	return nil
 }
 
-// uploadResultMismatch compares a done upload's reported files with the
-// job's snapshot; it returns "" when they match, else the reason.
-func uploadResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) string {
+// ingestResultMismatch compares a done upload's or import's reported files
+// with the job's snapshot; it returns "" when they match, else the reason.
+func ingestResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) string {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
 		return "the job's package snapshot is unreadable"

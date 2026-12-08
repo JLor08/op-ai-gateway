@@ -31,6 +31,18 @@ const (
 	storageErrFilesMissing = "package.files_missing"
 )
 
+// storageErrFilesOnDisk reports whether a failed package with this error may
+// still have files on the storage disk: a rejected upload or import (R30) or
+// an ingest the agent finished after its cancel (R31). Such a package is
+// never removed or replaced without a delete through the agent.
+func storageErrFilesOnDisk(code string) bool {
+	switch code {
+	case StorageErrUploadResultMismatch, StorageErrHFResultMismatch, StorageErrJobCancelledInstalled:
+		return true
+	}
+	return false
+}
+
 // StoragePackageFileDTO is one file of a catalog package.
 type StoragePackageFileDTO struct {
 	RelPath   string `json:"rel_path"`
@@ -144,11 +156,12 @@ func storagePackageDTO(p routing.StoragePackage) StoragePackageDTO {
 }
 
 // DeleteStoragePackage removes a package from a storage server. A failed
-// package has nothing on disk and is removed at once, except a rejected
-// upload (upload.result_mismatch: the agent installed its files, R30); that
-// one, like a ready or missing package, becomes deleting and a storage_delete
-// job asks the agent to remove it. The job's snapshot is the package as it
-// was, plus the state to return to.
+// package has nothing on disk and is removed at once, except one whose files
+// may be on disk (storageErrFilesOnDisk: a rejected ingest, R30, or one
+// installed after its cancel, R31); that one, like a ready or missing
+// package, becomes deleting and a storage_delete job asks the agent to remove
+// it. The job's snapshot is the package as it was, plus the state to return
+// to.
 func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token, serverID, packageID string) (StorageJobDTO, error) {
 	srv, err := s.authorizeStorageManage(ctx, principal, serverID)
 	if err != nil {
@@ -175,7 +188,14 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 		// This rule needs package creation (Tasks 11 and 12) to be job-first,
 		// or to insert package and job together under catalogMu: a package
 		// row with no job yet would otherwise look like an orphan.
+		//
+		// An orphan whose files were never catalogued (storageErrFilesOnDisk)
+		// returns to failed with its error when the delete fails, like the
+		// delete that orphaned it would have restored it.
 		prev = routing.StoragePackageMissing
+		if storageErrFilesOnDisk(pkg.Error) {
+			prev = routing.StoragePackageFailed
+		}
 	default:
 		return StorageJobDTO{}, ErrStoragePackageBusy
 	}
@@ -200,7 +220,7 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 		InitiatedBy: principal.UserID, SourceServerID: srv.ID, PackageID: pkg.ID,
 		PackageSnapshot: string(raw), BytesTotal: pkg.SizeBytes, CreatedAt: now, StartedAt: &now,
 	}
-	if pkg.State == routing.StoragePackageFailed && pkg.Error != StorageErrUploadResultMismatch {
+	if pkg.State == routing.StoragePackageFailed && !storageErrFilesOnDisk(pkg.Error) {
 		// Nothing on disk: keep a finished job as the audit trail first, then
 		// remove the row (a failure in between leaves a failed row to delete again).
 		job.State, job.FinishedAt = routing.StorageJobDone, &now

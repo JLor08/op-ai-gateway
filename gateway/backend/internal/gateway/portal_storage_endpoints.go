@@ -28,7 +28,11 @@ const (
 	codeStorageUploadPending    = "storage.upload_pending"
 	codeStorageLengthRequired   = "storage.length_required"
 	codeStorageChunkIncomplete  = "storage.chunk_incomplete"
-	msgStorageAgentUnreachable  = "the storage server's listener cannot be reached"
+	codeStorageHFFailed         = "storage.hf_failed"
+	// maxStorageHFBodyBytes bounds an import request: up to 2 000 paths of
+	// up to 512 bytes each.
+	maxStorageHFBodyBytes      = 4 << 20
+	msgStorageAgentUnreachable = "the storage server's listener cannot be reached"
 )
 
 var portalStorageErrRows = []errRow{
@@ -45,6 +49,11 @@ var portalStorageErrRows = []errRow{
 	{err: routing.ErrStoragePackageExists, status: http.StatusConflict, code: "storage.package_exists", msg: "a package with this name already exists"},
 	{err: portal.ErrStorageUploadNotFound, status: http.StatusNotFound, code: "storage.upload_not_found", msg: "upload not found"},
 	{err: portal.ErrStorageAgentUnreachable, status: http.StatusBadGateway, code: codeStorageAgentUnreachable, msg: msgStorageAgentUnreachable},
+	{err: portal.ErrStorageHFInvalidRepo, status: http.StatusBadRequest, code: "storage.hf_invalid_repo", msg: "the repository or revision is not a valid Hugging Face name"},
+	{err: portal.ErrStorageHFListingExpired, status: http.StatusGone, code: "storage.hf_listing_expired", msg: "the listing is unknown or has expired; list the repository again"},
+	{err: portal.ErrStorageHFListingNotReady, status: http.StatusConflict, code: "storage.hf_listing_not_ready", msg: "the listing is still pending or has failed"},
+	{err: portal.ErrStorageHFListingLimit, status: http.StatusTooManyRequests, code: "storage.hf_listing_limit", msg: "too many listings are pending; try again shortly"},
+	{err: portal.ErrStorageHFImportInvalid, status: http.StatusBadRequest, code: "storage.hf_import_invalid", msgFn: storageHFImportInvalidMsg},
 	{err: portal.ErrSMTPKeyRequired, status: http.StatusConflict, code: "storage.secret_key_required", msg: "an encryption key is required to keep upload secrets on a disk-backed store"},
 }
 
@@ -52,6 +61,12 @@ var portalStorageErrRows = []errRow{
 // ErrStorageUploadInvalid.
 func storageUploadInvalidMsg(err error) string {
 	return strings.TrimPrefix(err.Error(), portal.ErrStorageUploadInvalid.Error()+": ")
+}
+
+// storageHFImportInvalidMsg is the validation detail wrapped in an
+// ErrStorageHFImportInvalid.
+func storageHFImportInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageHFImportInvalid.Error()+": ")
 }
 
 func writePortalStorageError(w http.ResponseWriter, err error, defaultCode string) {
@@ -62,7 +77,8 @@ func writePortalStorageError(w http.ResponseWriter, err error, defaultCode strin
 // /api/portal/storage-servers/{id}: GET .../packages, DELETE
 // .../packages/{pkg}, GET .../jobs?active=1&limit=N, and the upload routes
 // POST .../uploads, GET .../uploads/{job} and PUT
-// .../uploads/{job}/files/{index}?offset=N.
+// .../uploads/{job}/files/{index}?offset=N, and the Hugging Face routes POST
+// .../hf/listings, GET .../hf/listings/{rid} and POST .../hf/imports.
 func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -127,6 +143,8 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusOK, map[string]any{"data": jobs})
 	case len(parts) >= 2 && parts[1] == "uploads":
 		s.handlePortalStorageUploads(w, r, token, serverID, parts[2:])
+	case len(parts) >= 3 && parts[1] == "hf":
+		s.handlePortalStorageHF(w, r, token, serverID, parts[2:])
 	default:
 		http.NotFound(w, r)
 	}
@@ -202,6 +220,68 @@ func (s *Server) handlePortalStorageUploads(w http.ResponseWriter, r *http.Reque
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// handlePortalStorageHF backs the Hugging Face routes of one storage server;
+// rest is the path after .../hf. Every route is behind the manage gate.
+func (s *Server) handlePortalStorageHF(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string, rest []string) {
+	switch {
+	case len(rest) == 1 && rest[0] == "listings":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		var req portal.HFListingRequest
+		if !decodeStorageHFJSON(w, r, &req) {
+			return
+		}
+		dto, err := s.Portal.RequestHFListing(r.Context(), token, serverID, req)
+		if err != nil {
+			writePortalStorageError(w, err, codeStorageHFFailed)
+			return
+		}
+		writeJSON(w, http.StatusCreated, dto)
+	case len(rest) == 2 && rest[0] == "listings" && rest[1] != "":
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		dto, err := s.Portal.HFListing(r.Context(), token, serverID, rest[1])
+		if err != nil {
+			writePortalStorageError(w, err, codeStorageHFFailed)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, dto)
+	case len(rest) == 1 && rest[0] == "imports":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		var req portal.CreateHFImportRequest
+		if !decodeStorageHFJSON(w, r, &req) {
+			return
+		}
+		job, err := s.Portal.CreateHFImport(r.Context(), token, serverID, req)
+		if err != nil {
+			writePortalStorageError(w, err, codeStorageHFFailed)
+			return
+		}
+		writeJSON(w, http.StatusCreated, job)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// decodeStorageHFJSON reads a JSON body of at most maxStorageHFBodyBytes
+// into v; a body that is not JSON is answered 400 here.
+func decodeStorageHFJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	raw, ok := readRawJSONLimit(w, r, maxStorageHFBodyBytes)
+	if !ok {
+		return false
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+		return false
+	}
+	return true
 }
 
 // relayStorageUploadChunk streams one chunk (PUT .../files/{index}?offset=N)

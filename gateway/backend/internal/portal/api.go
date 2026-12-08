@@ -52,6 +52,9 @@ type API interface {
 	CreateStorageUpload(context.Context, auth.Token, string, CreateStorageUploadRequest) (StorageUploadDTO, error)
 	StorageUploadTarget(context.Context, auth.Token, string, string) (StorageListenerTarget, error)
 	NoteUploadChunk(string, time.Time)
+	RequestHFListing(context.Context, auth.Token, string, HFListingRequest) (HFListingDTO, error)
+	HFListing(context.Context, auth.Token, string, string) (HFListingDTO, error)
+	CreateHFImport(context.Context, auth.Token, string, CreateHFImportRequest) (StorageJobDTO, error)
 	ResourceGroupStorageProvisionsView(context.Context, auth.Token, string) ([]ResourceGroupProvisionDTO, error)
 	SetResourceGroupStorageProvisions(context.Context, auth.Token, string, []routing.ResourceGroupProvision) error
 	AnthropicPromptCachingEnabled(context.Context) bool

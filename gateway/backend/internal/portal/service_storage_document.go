@@ -221,6 +221,9 @@ type storageRuntime struct {
 	// each server was last reconciled for from a capabilities report (0: no
 	// effective storage role). Guarded by mu.
 	policyPort map[string]int
+	// hfListings are the Hugging Face list requests and their results by
+	// request id, kept for hfListingTTL (service_storage_hf.go). Guarded by mu.
+	hfListings map[string]*hfListing
 }
 
 // StorageCaps is the storage-role capability document an agent reports in its
@@ -284,16 +287,6 @@ func (s *Service) forgetUploadChunk(jobID string) {
 	defer s.storage.mu.Unlock()
 	delete(s.storage.chunkAt, jobID)
 }
-
-// pendingHFListRequests is the seam for the volatile Hugging Face list requests
-// of serverID (Task 12 keeps them in a short-lived cache and replaces this).
-func (s *Service) pendingHFListRequests(string) []AgentHFListRequestDTO {
-	return nil
-}
-
-// recordHFListResults is the seam for the list results an agent reports (Task
-// 12 stores them and drops the answered requests from the document).
-func (s *Service) recordHFListResults(context.Context, string, []AgentHFListResult) {}
 
 // AgentTransferDocument derives serverID's transfer document: the running
 // uploads, imports and deletes whose source is the server, plus its pending
@@ -482,10 +475,13 @@ func clampText(s string, n int) string {
 
 // RecordTransferReport ingests an agent's report. An entry is dropped when its
 // job is unknown, not running, or does not name serverID as the reporting
-// server. It returns the entries it accepted (one store read each); a terminal
-// phase finishes the job through the per-kind handler. A store error other
-// than "job not found" is returned so the agent, which keeps reporting a
-// terminal outcome, retries.
+// server -- except a done report for an upload or import the gateway already
+// cancelled (R31): the agent installed the files anyway, so removeLateIngest
+// sends them to the agent for removal. It returns the entries it accepted (one
+// store read each); a terminal phase finishes the job through the per-kind
+// handler. The Hugging Face list results are recorded last. A store error
+// other than "job not found" is returned so the agent, which keeps reporting
+// a terminal outcome, retries.
 func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep AgentTransferReport) ([]AgentTransferJobReport, error) {
 	var firstErr error
 	var accepted []AgentTransferJobReport
@@ -498,6 +494,11 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 			continue
 		}
 		if job.State != routing.StorageJobRunning || !StorageJobReportedBy(job, serverID) {
+			if lateIngestDone(job, serverID, jr) {
+				if err := s.removeLateIngest(ctx, job); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
 			continue
 		}
 		accepted = append(accepted, jr)
@@ -530,40 +531,35 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 }
 
 // dispatchStorageOutcome hands a terminal outcome to the handler of the job's
-// kind.
+// kind (the upload and import handlers live in service_storage_uploads.go, the
+// delete handler in service_storage_catalog.go), then releases the source
+// server's queued jobs: a finished job may have freed an import slot. A failed
+// release is logged; the sweeper retries it.
 func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	var err error
 	switch job.Kind {
 	case routing.StorageJobUpload:
-		return s.recordUploadOutcome(ctx, job, out)
+		err = s.recordUploadOutcome(ctx, job, out)
 	case routing.StorageJobHFImport:
-		return s.recordHFImportOutcome(ctx, job, out)
+		err = s.recordHFImportOutcome(ctx, job, out)
 	case routing.StorageJobStorageDelete:
-		return s.recordStorageDeleteOutcome(ctx, job, out)
+		err = s.recordStorageDeleteOutcome(ctx, job, out)
+	default:
+		return nil
 	}
-	return nil
-}
-
-// recordHFImportOutcome finishes the job with the reported state and error and
-// republishes the document; the package-state handling is added by the import
-// task (the upload handler lives in service_storage_uploads.go, the delete
-// handler in service_storage_catalog.go).
-func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
-	return s.finishStorageJob(ctx, job, out)
-}
-
-// finishStorageJob moves the job to its terminal state (a job already finished
-// is not an error: the agent repeats an outcome until the job leaves its
-// document) and republishes the source server's document.
-func (s *Service) finishStorageJob(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
-	if err := s.finishStorageJobStore(ctx, job, out); err != nil {
+	if err != nil {
 		return err
 	}
-	s.transferDocumentChanged(job.SourceServerID)
+	if rerr := s.releaseQueuedStorageJobs(ctx, job.SourceServerID); rerr != nil {
+		slog.Warn("storage: releasing queued jobs after an outcome failed", "server_id", job.SourceServerID, "err", rerr)
+	}
 	return nil
 }
 
-// finishStorageJobStore is finishStorageJob without the document push, for a
-// caller that finishes under catalogMu and pushes after releasing it.
+// finishStorageJobStore moves the job to its terminal state (a job already
+// finished is not an error: the agent repeats an outcome until the job leaves
+// its document). It does not push the document: every caller finishes under
+// catalogMu and pushes after releasing it.
 func (s *Service) finishStorageJobStore(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
 	err := s.routes.FinishStorageJob(ctx, job.ID, out.State, s.clock().UTC(), out.ErrorCode, out.ErrorMessage, out.resultJSON())
 	if err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
@@ -578,6 +574,8 @@ func (s *Service) finishStorageJobStore(ctx context.Context, job routing.Storage
 // StorageJobSilentTimeout old (job.agent_silent), and an upload with no relayed
 // chunk for StorageUploadIdleTimeout (upload.expired). lastReport answers the
 // gateway's newest report time of a job. A failing job does not stop the sweep.
+// It then releases the queued jobs of every server that has one and drops the
+// expired Hugging Face listings.
 func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastReport func(jobID string) (time.Time, bool)) {
 	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
@@ -617,6 +615,8 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 		}
 	}
 	s.pruneUploadChunks(running)
+	s.releaseAllQueuedStorageJobs(ctx, jobs)
+	s.pruneHFListings()
 }
 
 // pruneUploadChunks drops the chunk times of jobs that are no longer running.

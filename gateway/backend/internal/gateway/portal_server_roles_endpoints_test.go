@@ -29,6 +29,12 @@ type rolesEndpointEnv struct {
 func newRolesEndpointEnv(t *testing.T) rolesEndpointEnv {
 	t.Helper()
 	srv, dir := newAuthTestServer(t)
+	return newRolesEndpointEnvOn(t, srv, dir)
+}
+
+// newRolesEndpointEnvOn seeds newRolesEndpointEnv's users and servers on srv.
+func newRolesEndpointEnvOn(t *testing.T, srv *Server, dir *portal.MemoryDirectory) rolesEndpointEnv {
+	t.Helper()
 	seedLoginUser(t, dir, "usr_sysadmin", "sysadmin@example.test", "password-1", "system_admin")
 	seedLoginUser(t, dir, "usr_owner", "owner@example.test", "password-1", "admin")
 	seedLoginUser(t, dir, "usr_aimgr", "aimgr@example.test", "password-1", "admin")
