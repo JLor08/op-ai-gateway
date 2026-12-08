@@ -121,7 +121,7 @@ function makeTarGz(): Buffer {
 // --- Agent process ----------------------------------------------------------------
 
 // Copies are slowed to 4 Mbit/s (0.5 MB/s) at the storage listener. Uploads and
-// Hugging Face imports are not served copies and stay unlimited (R26). The
+// Hugging Face imports are not served copies and stay unlimited. The
 // limiter's 1 MiB burst lets the small packages through at once, while the
 // 16 MiB model of the cancel scenario needs about 30 s -- long enough to
 // observe it running, queue a second copy behind it and cancel it.
@@ -1006,6 +1006,12 @@ async function openInstalledPackages(): Promise<void> {
 }
 
 test("8 — a runnable binary package is uploaded, copied to the AI agent and listed as installed with its absolute path", async () => {
+  // The explicit waits below add up to 390 s in the worst case (upload 60,
+  // catalog 60, copy dialog 30, copy job 120, telemetry 120), past the
+  // suite's 300 s per-test budget; a typical run takes about ten seconds.
+  // Room for the default expect waits too, so a slow run fails on the poll
+  // that is slow, not on the test timeout.
+  test.setTimeout(480000);
   await openCatalog();
   await page
     .getByRole("button", { name: t.storageUploadAction, exact: true })
@@ -1220,6 +1226,10 @@ test("12 — a file of the installed package changed on disk refuses the next st
     const r = await startTool();
     expect(r.status, r.body).toBe(502);
     expect(r.body).toContain("runtime.not_permitted");
+    // The start answer itself names no path either.
+    expect(r.body).not.toContain(installBinariesDir);
+    expect(r.body).not.toContain(workRoot);
+    expect(r.body).not.toContain(toolBinary);
     await expect
       .poll(async () => (await toolStatus())?.state, {
         timeout: 60000,
