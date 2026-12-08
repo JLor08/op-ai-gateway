@@ -32,6 +32,11 @@ type Feature struct {
 	Since string // SemVer ("x.y.z") at which the feature shipped; must be <= Version
 }
 
+// sinceStorageServers is the release that shipped the storage-server
+// features (disk telemetry, the storage and copy-target roles, installed
+// binaries): the branch's single MINOR bump.
+const sinceStorageServers = "0.28.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -456,6 +461,41 @@ var Features = []Feature{
 	// Since is 0.27.0: agent.Features gains an entry, so the rule is a MINOR
 	// bump (see agent.go's Version block). This is the branch's single bump.
 	{Name: FeatureRPCClusterSameHost, Since: "0.27.0"},
+	// disk_telemetry: with storage_binaries_dir, storage_models_dir,
+	// install_binaries_dir or install_models_dir configured, this agent reports
+	// `disks` on its telemetry sample: per volume the mount point or drive, the
+	// directory kinds on it, total and free bytes and cumulative read/write byte
+	// counters. The directory paths themselves never travel.
+	//
+	// The GATEWAY decodes `disks` regardless; the flag tells it (and the portal)
+	// whether an agent can ever send them.
+	//
+	// Since is 0.28.0: agent.Features gains an entry, so the rule is a MINOR
+	// bump (see agent.go's Version block). This is the branch's single bump.
+	{Name: FeatureDiskTelemetry, Since: sinceStorageServers},
+	// storage_role: this agent can act as a storage server (serving and
+	// receiving package files from its storage directories). Whether a storage
+	// directory is configured travels in Sample.Storage, not here: the
+	// registry is static.
+	//
+	// Since is 0.28.0 (the branch's single bump).
+	{Name: FeatureStorageRole, Since: sinceStorageServers},
+	// storage_target: this agent can act as a copy target (pull a package from
+	// a storage server into its install directories). Whether an install
+	// directory is configured travels in Sample.Install, not here: the
+	// registry is static.
+	//
+	// Since is 0.28.0 (the branch's single bump).
+	{Name: FeatureStorageTarget, Since: sinceStorageServers},
+	// runtime_installed_binaries: this agent can run a binary it installed
+	// through a verified copy job, under the agent-local opt-in
+	// runtime_allow_installed_binaries, re-verifying every file of the package
+	// against the install ledger before each start. Whether the opt-in is on
+	// travels in Sample.Install.AllowInstalledBinaries, not here: the registry
+	// is static.
+	//
+	// Since is 0.28.0 (the branch's single bump).
+	{Name: FeatureRuntimeInstalledBinaries, Since: sinceStorageServers},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -497,6 +537,21 @@ const FeatureGPUVendorIdentity = "gpu_vendor_identity"
 // FeatureRPCClusterSameHost names the rpc_cluster_same_host feature (see its
 // registry entry above): a loopback RPC member told apart from a same-host head.
 const FeatureRPCClusterSameHost = "rpc_cluster_same_host"
+
+// FeatureDiskTelemetry names the disk_telemetry feature (see its registry
+// entry above): volume capacity, free space and I/O counters of the
+// configured storage/install directories.
+const FeatureDiskTelemetry = "disk_telemetry"
+
+// FeatureStorageRole names the storage_role feature (see its registry entry).
+const FeatureStorageRole = "storage_role"
+
+// FeatureStorageTarget names the storage_target feature (see its registry entry).
+const FeatureStorageTarget = "storage_target"
+
+// FeatureRuntimeInstalledBinaries names the runtime_installed_binaries feature
+// (see its registry entry).
+const FeatureRuntimeInstalledBinaries = "runtime_installed_binaries"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

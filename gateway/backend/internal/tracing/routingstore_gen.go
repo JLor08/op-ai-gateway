@@ -64,6 +64,18 @@ func (_d *RoutingStoreWithTracing) ActiveMappingsForModel(ctx context.Context, g
 	return _d.Store.ActiveMappingsForModel(ctx, gatewayModel, apiFlavor)
 }
 
+func (_d *RoutingStoreWithTracing) ActiveStorageJobs(ctx context.Context) (sa1 []_sourceRouting.StorageJob, err error) {
+	ctx, span := Start(ctx, "routing.Store.ActiveStorageJobs")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ActiveStorageJobs(ctx)
+}
+
 func (_d *RoutingStoreWithTracing) AddVendorAccountPrice(ctx context.Context, p _sourceRouting.VendorAccountPrice) (err error) {
 	ctx, span := Start(ctx, "routing.Store.AddVendorAccountPrice")
 	defer span.End()
@@ -388,6 +400,30 @@ func (_d *RoutingStoreWithTracing) CreateService(ctx context.Context, svc _sourc
 	return _d.Store.CreateService(ctx, svc)
 }
 
+func (_d *RoutingStoreWithTracing) CreateStorageJob(ctx context.Context, job _sourceRouting.StorageJob) (err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateStorageJob")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateStorageJob(ctx, job)
+}
+
+func (_d *RoutingStoreWithTracing) CreateStoragePackage(ctx context.Context, pkg _sourceRouting.StoragePackage) (err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateStoragePackage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateStoragePackage(ctx, pkg)
+}
+
 func (_d *RoutingStoreWithTracing) CreateVendorAccount(ctx context.Context, acc _sourceRouting.VendorAccount) (err error) {
 	ctx, span := Start(ctx, "routing.Store.CreateVendorAccount")
 	defer span.End()
@@ -616,6 +652,18 @@ func (_d *RoutingStoreWithTracing) DeleteService(ctx context.Context, id string)
 	return _d.Store.DeleteService(ctx, id)
 }
 
+func (_d *RoutingStoreWithTracing) DeleteStoragePackage(ctx context.Context, id string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteStoragePackage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteStoragePackage(ctx, id)
+}
+
 func (_d *RoutingStoreWithTracing) DeleteVendorAccount(ctx context.Context, id string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.DeleteVendorAccount")
 	defer span.End()
@@ -662,6 +710,18 @@ func (_d *RoutingStoreWithTracing) EndClusterMemberRun(ctx context.Context, head
 		}
 	}()
 	return _d.Store.EndClusterMemberRun(ctx, headSpecID, position, startedAt)
+}
+
+func (_d *RoutingStoreWithTracing) FinishStorageJob(ctx context.Context, id string, state string, at time.Time, errCode string, errMsg string, resultJSON string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.FinishStorageJob")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.FinishStorageJob(ctx, id, state, at, errCode, errMsg, resultJSON)
 }
 
 func (_d *RoutingStoreWithTracing) GetCoResidencyMode(ctx context.Context, appID string) (c2 _sourceRouting.CoResidencyMode, err error) {
@@ -722,6 +782,18 @@ func (_d *RoutingStoreWithTracing) InsertTelemetrySample(ctx context.Context, sa
 		}
 	}()
 	return _d.Store.InsertTelemetrySample(ctx, sample)
+}
+
+func (_d *RoutingStoreWithTracing) InstalledPackages(ctx context.Context, serverID string) (ia1 []_sourceRouting.InstalledPackage, err error) {
+	ctx, span := Start(ctx, "routing.Store.InstalledPackages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.InstalledPackages(ctx, serverID)
 }
 
 func (_d *RoutingStoreWithTracing) LookupAgentToken(ctx context.Context, secretHash string) (serverID string, ok bool, err error) {
@@ -1156,6 +1228,18 @@ func (_d *RoutingStoreWithTracing) ReplaceAgentServerBinaries(ctx context.Contex
 	return _d.Store.ReplaceAgentServerBinaries(ctx, serverID, rows)
 }
 
+func (_d *RoutingStoreWithTracing) ReplaceInstalledPackages(ctx context.Context, serverID string, pkgs []_sourceRouting.InstalledPackage) (err error) {
+	ctx, span := Start(ctx, "routing.Store.ReplaceInstalledPackages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ReplaceInstalledPackages(ctx, serverID, pkgs)
+}
+
 func (_d *RoutingStoreWithTracing) ReplaceRPCMemberSpec(ctx context.Context, s _sourceRouting.RPCMemberSpec, gpus []_sourceRouting.RPCMemberSpecGPU) (err error) {
 	ctx, span := Start(ctx, "routing.Store.ReplaceRPCMemberSpec")
 	defer span.End()
@@ -1204,6 +1288,18 @@ func (_d *RoutingStoreWithTracing) ResourceGroupIDsByProvisionTargets(ctx contex
 	return _d.Store.ResourceGroupIDsByProvisionTargets(ctx, kind, targetIDs)
 }
 
+func (_d *RoutingStoreWithTracing) ResourceGroupIDsByStorageProvisionTargets(ctx context.Context, kind string, targetIDs []string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.ResourceGroupIDsByStorageProvisionTargets")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ResourceGroupIDsByStorageProvisionTargets(ctx, kind, targetIDs)
+}
+
 func (_d *RoutingStoreWithTracing) ResourceGroupProvisions(ctx context.Context, rgID string) (ra1 []_sourceRouting.ResourceGroupProvision, err error) {
 	ctx, span := Start(ctx, "routing.Store.ResourceGroupProvisions")
 	defer span.End()
@@ -1226,6 +1322,18 @@ func (_d *RoutingStoreWithTracing) ResourceGroupServers(ctx context.Context, rgI
 		}
 	}()
 	return _d.Store.ResourceGroupServers(ctx, rgID)
+}
+
+func (_d *RoutingStoreWithTracing) ResourceGroupStorageProvisions(ctx context.Context, rgID string) (ra1 []_sourceRouting.ResourceGroupProvision, err error) {
+	ctx, span := Start(ctx, "routing.Store.ResourceGroupStorageProvisions")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ResourceGroupStorageProvisions(ctx, rgID)
 }
 
 func (_d *RoutingStoreWithTracing) ResourceGroupVendorAccounts(ctx context.Context, rgID string) (sa1 []string, err error) {
@@ -1660,6 +1768,18 @@ func (_d *RoutingStoreWithTracing) SetResourceGroupServer(ctx context.Context, r
 	return _d.Store.SetResourceGroupServer(ctx, rgID, serverID)
 }
 
+func (_d *RoutingStoreWithTracing) SetResourceGroupStorageProvisions(ctx context.Context, rgID string, provisions []_sourceRouting.ResourceGroupProvision) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetResourceGroupStorageProvisions")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetResourceGroupStorageProvisions(ctx, rgID, provisions)
+}
+
 func (_d *RoutingStoreWithTracing) SetResourceGroupVendorAccount(ctx context.Context, rgID string, accountID string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.SetResourceGroupVendorAccount")
 	defer span.End()
@@ -1780,6 +1900,42 @@ func (_d *RoutingStoreWithTracing) SetServiceDelegates(ctx context.Context, serv
 	return _d.Store.SetServiceDelegates(ctx, serviceID, delegates)
 }
 
+func (_d *RoutingStoreWithTracing) SetStorageJobSecret(ctx context.Context, id string, sealed string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetStorageJobSecret")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetStorageJobSecret(ctx, id, sealed)
+}
+
+func (_d *RoutingStoreWithTracing) SetStoragePackageReady(ctx context.Context, id string, files []_sourceRouting.StoragePackageFile, entriesJSON string, sizeBytes int64, unpackedBytes int64) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetStoragePackageReady")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetStoragePackageReady(ctx, id, files, entriesJSON, sizeBytes, unpackedBytes)
+}
+
+func (_d *RoutingStoreWithTracing) SetStoragePackageState(ctx context.Context, id string, state string, errMsg string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetStoragePackageState")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetStoragePackageState(ctx, id, state, errMsg)
+}
+
 func (_d *RoutingStoreWithTracing) SetVendorAccountAdminGroup(ctx context.Context, accountID string, groupID string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.SetVendorAccountAdminGroup")
 	defer span.End()
@@ -1864,6 +2020,114 @@ func (_d *RoutingStoreWithTracing) SetVendorAccountStatus(ctx context.Context, a
 	return _d.Store.SetVendorAccountStatus(ctx, accountID, status)
 }
 
+func (_d *RoutingStoreWithTracing) StartStorageJob(ctx context.Context, id string, at time.Time, expiresAt *time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.StartStorageJob")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StartStorageJob(ctx, id, at, expiresAt)
+}
+
+func (_d *RoutingStoreWithTracing) StorageCopyJobsByTarget(ctx context.Context, serverID string, active bool, limit int) (sa1 []_sourceRouting.StorageJob, err error) {
+	ctx, span := Start(ctx, "routing.Store.StorageCopyJobsByTarget")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StorageCopyJobsByTarget(ctx, serverID, active, limit)
+}
+
+func (_d *RoutingStoreWithTracing) StorageCopyJobsFinishedSince(ctx context.Context, since time.Time) (sa1 []_sourceRouting.StorageJob, err error) {
+	ctx, span := Start(ctx, "routing.Store.StorageCopyJobsFinishedSince")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StorageCopyJobsFinishedSince(ctx, since)
+}
+
+func (_d *RoutingStoreWithTracing) StorageJob(ctx context.Context, id string) (s1 _sourceRouting.StorageJob, err error) {
+	ctx, span := Start(ctx, "routing.Store.StorageJob")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StorageJob(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) StorageJobsByServer(ctx context.Context, serverID string, active bool, limit int) (sa1 []_sourceRouting.StorageJob, err error) {
+	ctx, span := Start(ctx, "routing.Store.StorageJobsByServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StorageJobsByServer(ctx, serverID, active, limit)
+}
+
+func (_d *RoutingStoreWithTracing) StorageJobsBySource(ctx context.Context, serverID string, active bool, limit int) (sa1 []_sourceRouting.StorageJob, err error) {
+	ctx, span := Start(ctx, "routing.Store.StorageJobsBySource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StorageJobsBySource(ctx, serverID, active, limit)
+}
+
+func (_d *RoutingStoreWithTracing) StorageJobsByTargetKind(ctx context.Context, serverID string, kind string, active bool, limit int) (sa1 []_sourceRouting.StorageJob, err error) {
+	ctx, span := Start(ctx, "routing.Store.StorageJobsByTargetKind")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StorageJobsByTargetKind(ctx, serverID, kind, active, limit)
+}
+
+func (_d *RoutingStoreWithTracing) StoragePackage(ctx context.Context, id string) (s1 _sourceRouting.StoragePackage, err error) {
+	ctx, span := Start(ctx, "routing.Store.StoragePackage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StoragePackage(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) StoragePackagesByServer(ctx context.Context, serverID string) (sa1 []_sourceRouting.StoragePackage, err error) {
+	ctx, span := Start(ctx, "routing.Store.StoragePackagesByServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StoragePackagesByServer(ctx, serverID)
+}
+
 func (_d *RoutingStoreWithTracing) TelemetryByServer(ctx context.Context, serverID string) (s1 _sourceRouting.ServerTelemetry, b1 bool, err error) {
 	ctx, span := Start(ctx, "routing.Store.TelemetryByServer")
 	defer span.End()
@@ -1886,6 +2150,18 @@ func (_d *RoutingStoreWithTracing) TelemetrySamples(ctx context.Context, serverI
 		}
 	}()
 	return _d.Store.TelemetrySamples(ctx, serverID, from, to, limit)
+}
+
+func (_d *RoutingStoreWithTracing) TransferCapabilities(ctx context.Context, serverID string) (t1 _sourceRouting.TransferCapabilities, b1 bool, err error) {
+	ctx, span := Start(ctx, "routing.Store.TransferCapabilities")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.TransferCapabilities(ctx, serverID)
 }
 
 func (_d *RoutingStoreWithTracing) UpdateAIServer(ctx context.Context, host _sourceRouting.AIServer) (err error) {
@@ -2248,6 +2524,18 @@ func (_d *RoutingStoreWithTracing) UpdateServerNetbirdState(ctx context.Context,
 	return _d.Store.UpdateServerNetbirdState(ctx, id, domain, peerID, ip, connected)
 }
 
+func (_d *RoutingStoreWithTracing) UpdateServerRoles(ctx context.Context, id string, roles []string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateServerRoles")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateServerRoles(ctx, id, roles)
+}
+
 func (_d *RoutingStoreWithTracing) UpdateServerSystemGroup(ctx context.Context, serverID string, systemGroupID string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.UpdateServerSystemGroup")
 	defer span.End()
@@ -2522,6 +2810,18 @@ func (_d *RoutingStoreWithTracing) UpsertTelemetry(ctx context.Context, telemetr
 		}
 	}()
 	return _d.Store.UpsertTelemetry(ctx, telemetry)
+}
+
+func (_d *RoutingStoreWithTracing) UpsertTransferCapabilities(ctx context.Context, serverID string, storageJSON *string, installJSON *string, at time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpsertTransferCapabilities")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpsertTransferCapabilities(ctx, serverID, storageJSON, installJSON, at)
 }
 
 func (_d *RoutingStoreWithTracing) UpsertVendorAccountUsage(ctx context.Context, u _sourceRouting.VendorAccountUsage) (err error) {

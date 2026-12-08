@@ -88,8 +88,19 @@ var (
 	ErrVendorGroupMemberDuplicate      = errors.New("vendor_account_group.member_duplicate")
 	ErrVendorGroupPrefixConflict       = errors.New("vendor_account_group.prefix_conflict")
 
-	ErrServerNotFound       = errors.New(CodeServerNotFound)
-	ErrServerForbidden      = errors.New("server.forbidden")
+	ErrServerNotFound  = errors.New(CodeServerNotFound)
+	ErrServerForbidden = errors.New("server.forbidden")
+	// ErrServerRoleRightMissing is returned when the caller can see a server
+	// (they manage at least one of its roles) but lacks the right of another
+	// role the server carries for an infrastructure action (HTTP 403). A caller
+	// who manages none of the server's roles gets ErrServerNotFound instead, so
+	// nothing leaks.
+	ErrServerRoleRightMissing = errors.New("server.role_right_missing")
+	// ErrServerRoleInUse refuses removing the ai role from a server that still
+	// has applications, or the storage role from a server that is the source
+	// of a queued or running storage job (HTTP 409): delete the applications,
+	// or let the jobs finish or cancel them, first.
+	ErrServerRoleInUse      = errors.New("server.role_in_use")
 	ErrServerNameRequired   = errors.New("server.name_required")
 	ErrServerDomainRequired = errors.New("server.domain_required")
 	ErrServerStatusInvalid  = errors.New("server.status_invalid")
@@ -964,6 +975,11 @@ type Service struct {
 	// ServiceDeps.OnRuntimeConfigChanged / SetRuntimeConfigChangedHook).
 	// nil-safe: called only through notifyRuntimeChanged (service_runtime.go).
 	runtimeChanged func(serverID string)
+	// transferChanged is the transfer-document-changed hook (see
+	// SetTransferDocumentChangedHook); nil-safe via transferDocumentChanged.
+	transferChanged func(serverID string)
+	// storage is the volatile storage-role state (service_storage_document.go).
+	storage storageRuntime
 	// benchmarkReserved answers "is a benchmark run holding this server right
 	// now" (see SetBenchmarkReservationHook). nil-safe: read only through
 	// serverIsBenchmarking (service_runtime.go), where nil means no.
@@ -1149,6 +1165,7 @@ func NewService(deps ServiceDeps) *Service {
 	}
 	// Bound after construction so the method value carries the finished Service.
 	svc.cert.issuer = svc.issueCertificate
+	svc.storage.processStart = svc.clock().UTC()
 	return svc
 }
 
@@ -1738,12 +1755,14 @@ type ServerDTO struct {
 	Domain string `json:"domain"`
 	// ServerPathSuffix is an optional URL path segment appended to the origin
 	// (scheme://domain:port) when composing the reachable base URL. Empty = none.
-	ServerPathSuffix string           `json:"server_path_suffix"`
-	Status           string           `json:"status"`
-	HealthStatus     string           `json:"health_status"`
-	Owners           []ServerOwnerDTO `json:"owners"`
-	LastSeenAt       *time.Time       `json:"last_seen_at"`
-	CreatedAt        time.Time        `json:"created_at"`
+	ServerPathSuffix string `json:"server_path_suffix"`
+	// Roles are the roles the server carries (ai, storage), canonical order.
+	Roles        []string         `json:"roles"`
+	Status       string           `json:"status"`
+	HealthStatus string           `json:"health_status"`
+	Owners       []ServerOwnerDTO `json:"owners"`
+	LastSeenAt   *time.Time       `json:"last_seen_at"`
+	CreatedAt    time.Time        `json:"created_at"`
 	// NetBird integration. NetbirdEnabled marks the server as a NetBird peer;
 	// NetbirdSetupKeyID / NetbirdGroupID / NetbirdPeerID / NetbirdConnected surface
 	// the enrolled + synced state (a non-secret reference — the tracking-group id is
@@ -1888,6 +1907,9 @@ type ServerListResponse struct {
 }
 
 type CreateServerRequest struct {
+	// Roles is what the server is for (ai, storage); empty means [ai]. A
+	// non-system caller needs the manage right of every requested role.
+	Roles            []string `json:"roles"`
 	Name             string   `json:"name"`
 	Domain           string   `json:"domain"`
 	ServerPathSuffix string   `json:"server_path_suffix"`
@@ -2737,6 +2759,7 @@ func (s *Service) serverFilterHosts(ctx context.Context, q usage.Query) []string
 		log.Printf("portal: server list for a usage server filter failed: %v", err)
 		return nil
 	}
+	servers = aiRoleServers(servers)
 	needle := strings.ToLower(q.Server)
 	var hosts []string
 	for _, srv := range servers {
@@ -4274,6 +4297,7 @@ func (s *Service) dashboardRouteData(ctx context.Context, token auth.Token) (str
 	if err != nil {
 		return "0/0", []RouteDTO{}
 	}
+	servers = aiRoleServers(servers)
 	healthy := 0
 	for _, server := range servers {
 		if server.Status == routing.ServerStatusActive && server.HealthStatus == routing.HealthHealthy {
@@ -4391,6 +4415,9 @@ func (s *Service) ListServers(ctx context.Context, principal auth.Token) (Server
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
 	out := make([]ServerDTO, 0, len(servers))
 	for _, srv := range servers {
+		if !srv.HasRole(routing.ServerRoleAI) {
+			continue
+		}
 		dto, err := s.serverDTOWith(ctx, principal, srv, values, settingsOK)
 		if err != nil {
 			return ServerListResponse{}, err
@@ -4409,13 +4436,24 @@ func (s *Service) ListServers(ctx context.Context, principal auth.Token) (Server
 // there happens BEFORE the server row is created, so a rejected create never
 // leaves an orphan.
 func (s *Service) CreateServer(ctx context.Context, principal auth.Token, req CreateServerRequest) (ServerDTO, error) {
-	if !isSystem(principal) {
-		manageGroups, err := s.serverManageGroupIDs(ctx, principal)
-		if err != nil {
+	roles := []string{routing.ServerRoleAI}
+	if len(req.Roles) > 0 {
+		var err error
+		if roles, err = routing.NormalizeServerRoles(req.Roles); err != nil {
 			return ServerDTO{}, err
 		}
-		if len(manageGroups) == 0 {
-			return ServerDTO{}, ErrServerForbidden
+	}
+	if !isSystem(principal) {
+		// Each requested role needs its own right somewhere; the groups the
+		// server may be linked into are narrowed to the intersection later.
+		for _, role := range roles {
+			manageGroups, err := s.manageGroupsForRoles(ctx, principal, []string{role})
+			if err != nil {
+				return ServerDTO{}, err
+			}
+			if len(manageGroups) == 0 {
+				return ServerDTO{}, ErrServerForbidden
+			}
 		}
 	}
 	name := strings.TrimSpace(req.Name)
@@ -4468,7 +4506,7 @@ func (s *Service) CreateServer(ctx context.Context, principal auth.Token, req Cr
 	// Admin-group linkage (Phase B, spec 2026-08-10): validated LAST among the
 	// request-shape checks, still strictly BEFORE the server row is created --
 	// see the function doc.
-	adminGroupIDs, systemGroupID, err := s.validateAdminGroupIDs(ctx, principal, req.AdminGroupIDs, req.SystemGroupID)
+	adminGroupIDs, systemGroupID, err := s.validateAdminGroupIDs(ctx, principal, req.AdminGroupIDs, req.SystemGroupID, roles)
 	if err != nil {
 		return ServerDTO{}, err
 	}
@@ -4536,6 +4574,7 @@ func (s *Service) CreateServer(ctx context.Context, principal auth.Token, req Cr
 	now := s.clock().UTC()
 	server := routing.AIServer{
 		ID: "srv_" + compactRandomHex(16), Name: name, Domain: domain, ServerPathSuffix: serverPath,
+		Roles:  roles,
 		Status: status, HealthStatus: routing.HealthUnknown, NetbirdEnabled: netbirdEnabled,
 		NetbirdPolicyOverride:       policyOverride,
 		AgentPresenceTimeoutSeconds: agentPresenceTimeout,
@@ -4598,7 +4637,7 @@ func (s *Service) CreateServer(ctx context.Context, principal auth.Token, req Cr
 }
 
 func (s *Service) GetServer(ctx context.Context, principal auth.Token, id string) (ServerDTO, error) {
-	server, err := s.authorizeServer(ctx, principal, id)
+	server, err := s.authorizeServerView(ctx, principal, id)
 	if err != nil {
 		return ServerDTO{}, err
 	}
@@ -4606,7 +4645,7 @@ func (s *Service) GetServer(ctx context.Context, principal auth.Token, id string
 }
 
 func (s *Service) UpdateServer(ctx context.Context, principal auth.Token, id string, req UpdateServerRequest) (ServerDTO, error) {
-	server, err := s.authorizeServer(ctx, principal, id)
+	server, err := s.authorizeServerInfra(ctx, principal, id)
 	if err != nil {
 		return ServerDTO{}, err
 	}
@@ -4820,8 +4859,8 @@ func (s *Service) UpdateServer(ctx context.Context, principal auth.Token, id str
 }
 
 // SetServerAdminGroups replaces a server's linked admin-group set (Phase B,
-// spec 2026-08-10 -- the linkage editor's write path). authorizeServer gates
-// FIRST (404-no-leak: only a current owner/manager/system principal may see
+// spec 2026-08-10 -- the linkage editor's write path). authorizeServerInfra
+// (the right of every role the server carries) gates FIRST (404-no-leak: only a current owner/manager/system principal may see
 // or edit the linkage at all), THEN the new set is validated by the SAME
 // rules CreateServer uses (validateAdminGroupIDs: each id existing
 // ADMIN-tier +, for a non-system caller, in serverManageGroupIDs; every
@@ -4845,11 +4884,11 @@ func (s *Service) UpdateServer(ctx context.Context, principal auth.Token, id str
 // UNGROUPED legacy server (SystemGroupID=="") gets its first link -- once
 // set, the guard above holds it fixed on every later call.
 func (s *Service) SetServerAdminGroups(ctx context.Context, principal auth.Token, id string, groupIDs []string) (ServerDTO, error) {
-	server, err := s.authorizeServer(ctx, principal, id)
+	server, err := s.authorizeServerInfra(ctx, principal, id)
 	if err != nil {
 		return ServerDTO{}, err
 	}
-	ids, systemGroupID, err := s.validateAdminGroupIDs(ctx, principal, groupIDs, "")
+	ids, systemGroupID, err := s.validateAdminGroupIDs(ctx, principal, groupIDs, "", serverRolesOf(server))
 	if err != nil {
 		return ServerDTO{}, err
 	}
@@ -4902,46 +4941,69 @@ func (s *Service) SetServerAdminGroups(ctx context.Context, principal auth.Token
 // ServerAdminGroupCandidates lists the admin-tier groups the caller may
 // create/link a server into (drives the create-server / linkage-editor
 // picker's auto-select-one / mandatory-choose-many / no-groups-hint logic).
-// A system-scope principal gets EVERY admin-tier group (may link into any of
+// roles are the roles the server will carry (nil or empty: [ai], the
+// pre-storage behaviour; an unknown role is routing.ErrServerRoleUnknown). A
+// system-scope principal gets EVERY admin-tier group (may link into any of
 // them, per validateAdminGroupIDs); anyone else gets exactly the groups
-// serverManageGroupIDs returns (owner or can_manage_servers co-manager).
-func (s *Service) ServerAdminGroupCandidates(ctx context.Context, principal auth.Token) ([]AdminGroupCandidateDTO, error) {
-	var groups []store.UserGroup
-	if isSystem(principal) {
-		all, err := s.groups.ListUserGroupsByTier(ctx, store.GroupTierAdmin)
-		if err != nil {
-			return nil, err
-		}
-		groups = all
-	} else {
-		manageGroups, err := s.serverManageGroupIDs(ctx, principal)
-		if err != nil {
-			return nil, err
-		}
-		for gid := range manageGroups {
-			g, err := s.groups.UserGroupByID(ctx, gid)
-			if err != nil {
-				// linked group vanished between the enumeration and this
-				// lookup; skip rather than fail the whole candidate list.
-				continue
-			}
-			groups = append(groups, g)
-		}
+// manageGroupsForRoles(roles) returns, i.e. those where they hold the right of
+// every role (owner or the matching co-manager flag).
+func (s *Service) ServerAdminGroupCandidates(ctx context.Context, principal auth.Token, roles []string) ([]AdminGroupCandidateDTO, error) {
+	if len(roles) == 0 {
+		roles = []string{routing.ServerRoleAI}
+	}
+	roles, err := routing.NormalizeServerRoles(roles)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := s.candidateAdminGroups(ctx, principal, roles)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]AdminGroupCandidateDTO, 0, len(groups))
 	for _, g := range groups {
-		parentName := ""
-		if g.ParentGroupID != "" {
-			if parent, err := s.groups.UserGroupByID(ctx, g.ParentGroupID); err == nil {
-				parentName = parent.Name
-			}
-		}
 		out = append(out, AdminGroupCandidateDTO{
-			ID: g.ID, Name: g.Name, ParentGroupID: g.ParentGroupID, ParentGroupName: parentName,
+			ID: g.ID, Name: g.Name, ParentGroupID: g.ParentGroupID, ParentGroupName: s.parentGroupName(ctx, g),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// candidateAdminGroups lists the admin-tier groups the principal may link a
+// server into: every one for system scope, else those they manage for every
+// role in roles (a group that vanished since the enumeration is skipped).
+func (s *Service) candidateAdminGroups(ctx context.Context, principal auth.Token, roles []string) ([]store.UserGroup, error) {
+	if isSystem(principal) {
+		return s.groups.ListUserGroupsByTier(ctx, store.GroupTierAdmin)
+	}
+	manageGroups, err := s.manageGroupsForRoles(ctx, principal, roles)
+	if err != nil {
+		return nil, err
+	}
+	var groups []store.UserGroup
+	for gid := range manageGroups {
+		g, err := s.groups.UserGroupByID(ctx, gid)
+		if err != nil {
+			// linked group vanished between the enumeration and this
+			// lookup; skip rather than fail the whole candidate list.
+			continue
+		}
+		groups = append(groups, g)
+	}
+	return groups, nil
+}
+
+// parentGroupName is the name of g's parent group ("" when it has none or the
+// lookup fails).
+func (s *Service) parentGroupName(ctx context.Context, g store.UserGroup) string {
+	if g.ParentGroupID == "" {
+		return ""
+	}
+	parent, err := s.groups.UserGroupByID(ctx, g.ParentGroupID)
+	if err != nil {
+		return ""
+	}
+	return parent.Name
 }
 
 // AdminGroupCandidateDTO is a no-leak reference to an admin-tier group the
@@ -4998,7 +5060,7 @@ func (s *Service) reconcileServerPeerName(ctx context.Context, id, peerID, serve
 // NetBird call is best-effort + timeout-bounded: a failure is reported via the
 // returned netbirdCleanupFailed flag but NEVER fails the row delete.
 func (s *Service) DeleteServer(ctx context.Context, principal auth.Token, id string, deletePeer bool) (bool, error) {
-	server, err := s.authorizeServer(ctx, principal, id)
+	server, err := s.authorizeServerInfra(ctx, principal, id)
 	if err != nil {
 		return false, err
 	}
@@ -5070,14 +5132,14 @@ const netbirdCallTimeout = 15 * time.Second
 // SetServerEnergyConfig writes ONLY the five per-server energy-config columns
 // (estimated_watts, idle_watts, price_per_kwh, pue, price_unit) — the backing
 // call for the dedicated Save button on the server edit form's "Energy & cost"
-// section. Owner/admin-scoped via authorizeServer (an unknown/unauthorized id
+// section. Gated via authorizeServerInfra (an unknown/unauthorized id
 // returns ErrServerNotFound → 404 no-leak). Each numeric value must be >= 0
 // (else ErrServerEnergyConfigInvalid → 400); priceUnit is normalized via
 // NormalizePriceUnit (unknown/empty → the default). A full-replace of the five
 // columns (the section always edits them together), so it never clobbers a
 // sibling column.
 func (s *Service) SetServerEnergyConfig(ctx context.Context, principal auth.Token, id string, estimatedWatts, idleWatts, pricePerKwh, pue float64, priceUnit string) (ServerDTO, error) {
-	if _, err := s.authorizeServer(ctx, principal, id); err != nil {
+	if _, err := s.authorizeServerInfra(ctx, principal, id); err != nil {
 		return ServerDTO{}, err
 	}
 	if estimatedWatts < 0 || idleWatts < 0 || pricePerKwh < 0 || pue < 0 {
@@ -5093,51 +5155,29 @@ func (s *Service) SetServerEnergyConfig(ctx context.Context, principal auth.Toke
 	return s.serverDTO(ctx, principal, server)
 }
 
-// authorizeServer loads the server and returns ErrServerNotFound unless the
-// principal is system-scoped, an owner (ServerOwners; unchanged, orthogonal
-// to group membership), or a can_manage_servers owner/co-manager of one of
-// the server's linked admin groups (serverManageGroupIDs) -- Phase B, spec
-// 2026-08-10. This REPLACES the prior "any admin manages every server"
-// global bypass: a plain admin (no "system" scope) who is neither an owner
-// nor a can_manage_servers manager of a linked group now gets the SAME
-// ErrServerNotFound (404-no-leak) as a non-member. This is THE single
-// server choke-point -- every server sub-feature that calls authorizeServer
-// (perf/availability/netbird/ping/energy/agent-tokens, plus applications and
-// mappings via authorizeApplication/authorizeMapping) is re-scoped uniformly
-// by this rewrite.
+// authorizeServer is the AI-side gate. It loads the server and returns
+// ErrServerNotFound unless the server carries the ai role AND the principal
+// holds the AI side of it: system scope, an owner (ServerOwners; unchanged,
+// orthogonal to group membership), or a can_manage_servers owner/co-manager of
+// one of the server's linked admin groups (serverManageGroupIDs) -- Phase B,
+// spec 2026-08-10. A storage-only server is therefore invisible here, whoever
+// asks, and can_manage_storage_servers never opens this gate. A plain admin
+// (no "system" scope) who is neither an owner nor a can_manage_servers
+// manager of a linked group gets the same ErrServerNotFound (404-no-leak) as
+// a non-member. This is the choke-point of every AI-side server sub-feature
+// (ping/energy-adjacent reads, applications and mappings via
+// authorizeApplication/authorizeMapping); the storage side uses
+// authorizeStorageServer, read-only server surfaces authorizeServerView and
+// server infrastructure authorizeServerInfra (see service_server_access.go).
 func (s *Service) authorizeServer(ctx context.Context, principal auth.Token, id string) (routing.AIServer, error) {
-	server, err := s.routes.AIServerByID(ctx, id)
+	server, access, err := s.loadServerAccess(ctx, principal, id)
 	if err != nil {
+		return routing.AIServer{}, err
+	}
+	if !server.HasRole(routing.ServerRoleAI) || !access.AI {
 		return routing.AIServer{}, ErrServerNotFound
 	}
-	if isSystem(principal) {
-		return server, nil
-	}
-	owners, err := s.routes.ServerOwners(ctx, id)
-	if err != nil {
-		return routing.AIServer{}, err
-	}
-	for _, ownerID := range owners {
-		if ownerID == principal.UserID {
-			return server, nil
-		}
-	}
-	groupIDs, err := s.routes.ServerAdminGroups(ctx, id)
-	if err != nil {
-		return routing.AIServer{}, err
-	}
-	if len(groupIDs) > 0 {
-		manageGroups, err := s.serverManageGroupIDs(ctx, principal)
-		if err != nil {
-			return routing.AIServer{}, err
-		}
-		for _, gid := range groupIDs {
-			if manageGroups[gid] {
-				return server, nil
-			}
-		}
-	}
-	return routing.AIServer{}, ErrServerNotFound
+	return server, nil
 }
 
 // serverPerfHistoryCap bounds how many telemetry samples a single history read
@@ -5145,10 +5185,10 @@ func (s *Service) authorizeServer(ctx context.Context, principal auth.Token, id 
 const serverPerfHistoryCap = 2000
 
 // ServerPerfHistory returns the persisted telemetry samples for a server over
-// the window, owner/admin-gated via authorizeServer (no existence leak). The
+// the window, gated via authorizeServerView (no existence leak). The
 // store decimates to serverPerfHistoryCap; the handler decimates no further.
 func (s *Service) ServerPerfHistory(ctx context.Context, principal auth.Token, serverID string, window time.Duration) ([]routing.TelemetrySample, error) {
-	if _, err := s.authorizeServer(ctx, principal, serverID); err != nil {
+	if _, err := s.authorizeServerView(ctx, principal, serverID); err != nil {
 		return nil, err
 	}
 	if window <= 0 {
@@ -5164,10 +5204,10 @@ func (s *Service) ServerPerfHistory(ctx context.Context, principal auth.Token, s
 const serverAvailabilityHistoryCap = 20000
 
 // ServerAvailability returns a server's availability history over the window,
-// owner/admin-gated via authorizeServer (no existence leak). The store applies a
+// gated via authorizeServerView (no existence leak). The store applies a
 // transition-preserving reduction, so the result is small.
 func (s *Service) ServerAvailability(ctx context.Context, principal auth.Token, serverID string, window time.Duration) ([]routing.ServerAvailabilitySample, error) {
-	if _, err := s.authorizeServer(ctx, principal, serverID); err != nil {
+	if _, err := s.authorizeServerView(ctx, principal, serverID); err != nil {
 		return nil, err
 	}
 	if window <= 0 {
@@ -5178,11 +5218,11 @@ func (s *Service) ServerAvailability(ctx context.Context, principal auth.Token, 
 	return s.routes.ServerAvailabilitySamples(ctx, serverID, from, to, serverAvailabilityHistoryCap)
 }
 
-// ServerHardware returns a server's latest static hardware inventory,
-// owner/admin-gated via authorizeServer (no existence leak). found==false means
+// ServerHardware returns a server's latest static hardware inventory, gated
+// via authorizeServerView (either side of the server; no existence leak). found==false means
 // no ServerAgent has reported hardware yet.
 func (s *Service) ServerHardware(ctx context.Context, principal auth.Token, serverID string) (routing.ServerHardware, bool, error) {
-	if _, err := s.authorizeServer(ctx, principal, serverID); err != nil {
+	if _, err := s.authorizeServerView(ctx, principal, serverID); err != nil {
 		return routing.ServerHardware{}, false, err
 	}
 	return s.routes.ServerHardwareByServer(ctx, serverID)
@@ -5215,16 +5255,21 @@ func (s *Service) validateOwnerIDs(ctx context.Context, ids []string) ([]string,
 // regardless of the caller's scope). Each remaining id must resolve to an
 // EXISTING ADMIN-tier group (else ErrServerAdminGroupInvalid); for a
 // non-system principal, each must ALSO be one they may manage servers
-// through (serverManageGroupIDs -- a system-scope principal skips this
-// check and may link into ANY admin-tier group). Every chosen group must
+// through for EVERY role in roles (manageGroupsForRoles: the intersection of
+// the roles' manage sets, so a group where the caller holds only one of the
+// rights of a dual-role server is refused -- a system-scope principal skips
+// this check and may link into ANY admin-tier group). Every chosen group must
 // share exactly ONE ParentGroupID -- the server's containment root -- or the
 // call is rejected as ErrServerAdminGroupParentMismatch; when the caller is
 // system-scope and supplied a non-empty systemGroupHint (a convenience
 // cross-check, CreateServerRequest.SystemGroupID), that resolved root must
 // equal it too. Returns the deduped ids (order preserved) and the resolved
 // systemGroupID.
-func (s *Service) validateAdminGroupIDs(ctx context.Context, principal auth.Token, rawIDs []string, systemGroupHint string) ([]string, string, error) {
-	return s.validateAdminGroupScope(ctx, principal, rawIDs, systemGroupHint, s.serverManageGroupIDs, adminGroupSentinels{
+func (s *Service) validateAdminGroupIDs(ctx context.Context, principal auth.Token, rawIDs []string, systemGroupHint string, roles []string) ([]string, string, error) {
+	manageGroups := func(ctx context.Context, p auth.Token) (map[string]bool, error) {
+		return s.manageGroupsForRoles(ctx, p, roles)
+	}
+	return s.validateAdminGroupScope(ctx, principal, rawIDs, systemGroupHint, manageGroups, adminGroupSentinels{
 		Required:       ErrServerAdminGroupRequired,
 		Invalid:        ErrServerAdminGroupInvalid,
 		ParentMismatch: ErrServerAdminGroupParentMismatch,
@@ -5405,6 +5450,7 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 		AdminGroups:                 adminGroups,
 		SystemGroupID:               server.SystemGroupID,
 		SystemGroupName:             systemGroupName,
+		Roles:                       serverRolesOf(server),
 		NetbirdIP:                   server.NetbirdIP,
 		LANAddress:                  server.LANAddress,
 		LANBindOnly:                 server.LANBindOnly,
@@ -5563,6 +5609,7 @@ func (s *Service) activeMappingViews(ctx context.Context) ([]mappingView, error)
 	if err != nil {
 		return nil, err
 	}
+	servers = aiRoleServers(servers)
 	views := make([]mappingView, 0)
 	for _, server := range servers {
 		if server.Status != routing.ServerStatusActive || server.HealthStatus == routing.HealthUnhealthy {

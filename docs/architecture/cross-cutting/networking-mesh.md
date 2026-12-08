@@ -128,6 +128,24 @@ interval):
 | **A — peer sync** | `netbird_sync_interval_seconds` (60s, floor 30s) | Per server: resolve its enrolled peer (by stored id, else the first peer of its tracking group), apply the **one-peer backstop** (below), rename it to match the server, and write domain/peer-id/connected on a real change only. Fires `onOnline(serverID)` on a `false→true` connection transition. |
 | **B — group + policy reconcile** | same setting, ≥ Loop A | Mirrors every enabled server's NetBird groups, then (if `manage_policies` is on) diffs/creates/updates one managed access policy `op-gw-access-<id>` per server plus four fleet-wide policies (§6/§7), all under one lock (`netbirdPolicyMu`) so two concurrent passes never double-create a policy. Also runs `MaybeRotateNetbirdToken` (§3) and, if configured, enforces deny-by-default (disables NetBird's built-in `Default` catch-all policy). |
 
+**The access policy opens the storage port.** The managed policy `op-gw-access-<id>` of a
+server lists the ports the gateway may reach: the proxied and plaintext ports of its
+applications and, while the server's storage role is **effective** (the agent declared
+`storage_role`, reported capabilities and has a storage directory), the `listen_port`
+of its storage listener from the capabilities report. A capabilities report that changes
+that port reconciles the policy in the background (the first report of a server in a
+gateway process counts as a change);
+while the agent's features are not known yet (right after a gateway restart) a configured
+directory keeps the port open instead of closing it for a moment, and an agent that declares
+its features without `storage_role` closes it on the next reconcile. A server with no
+applications but an effective storage role still gets a policy. The listener itself
+accepts plaintext only from mesh (`100.64.0.0/10`) or loopback peers and serves TLS to any peer
+when it holds a leaf ([Storage Servers §9](storage-servers.md#9-the-storage-listener)).
+
+A copy over the mesh needs a rule of its own, the `op-gw-storage-<id>` family
+([§13](#13-storage-copy-policies-op-gw-storage)); the access policy opens the listener
+for the gateway only.
+
 A send on the loop's `trigger` channel (used after a NetBird `dns_domain`
 change) forces an extra Loop-A pass immediately, independent of the ticker.
 
@@ -538,6 +556,53 @@ mode the policy is the only gate, so a manually widened policy or an extra peer
 in the head's tracking group reaches the member; the drift check, the refusal
 above and the member's breach reports (by member position in the head's
 `cluster_status`) limit, but cannot prevent, that.
+
+## 13. Storage copy policies (`op-gw-storage`)
+
+A storage copy ([Storage Servers §16](storage-servers.md#16-copy-jobs)) on the `mesh`
+path has the **target** AI server dial the storage server's listener, which under
+deny-by-default needs an allow rule the gateway manages itself. While `manage_policies` is
+on, the pass in `service_netbird_storage_policies.go` reconciles one policy per storage
+server, `op-gw-storage-<storage server id>`, against the same `ListPolicies` snapshot and
+under the same lock (`policyMu`) as the other families. It runs at the end of Loop B and of
+the synchronous server reconcile, alongside the `op-gw-rpc` pass.
+
+- **Rules.** One accept / TCP / unidirectional rule per target, from the target's tracking
+  group to the storage server's tracking group, on the storage server's reported
+  `listen_port` only. Grants are deduplicated (several copies of one target share one) and
+  sorted, so the desired policy is stable; the drift check accepts exactly those rules
+  and the managed description, nothing else.
+- **Which copies need a rule.** Copies **on the mesh path**: both servers
+  NetBird-enabled with a tracking group and a known mesh address (the cluster rule), and a
+  storage server whose listener is reachable. A copy on the LAN path, or whose servers are
+  gone, gets none. A copy needs its rule while it is `queued` or `running`, and for
+  `StorageCopyPolicyLinger` = **24 h** after it finished, **only if it started** (a copy
+  cancelled while queued never used the path and does not linger). The linger is measured from
+  the job's finish. The pass reads active copies without a row cap and the finished ones with a
+  store query of their own (`StorageCopyJobsFinishedSince`: kind `copy`, started, finished
+  since the cut-off), so a long-running copy is never dropped by a newest-first limit.
+- **Fallback and triggers.** For an active copy whose fresh derivation fails (the
+  listener's port is missing, or a server lost its mesh address), the pass falls back to the
+  copy's last good mesh derivation for up to the 5-minute `CopyDerivationGrace`, so a
+  one-sample blip does not delete the rule under a running copy; after the grace the rule
+  goes and the copy fails. A change of a storage server's capability digest (the listener
+  coming up, a port or TLS change) starts a background pass; creating copies runs the pass
+  synchronously **before** the jobs are released, so the rule exists when the target first
+  connects, with the usual NetBird distribution delay as the first connect's retry window
+  (the target retries `404 copy.grant_unknown` and connection errors for 5 minutes).
+- **Naming and isolation.** The prefix is deliberately **not** `op-gw-access-`, so the
+  status endpoint's managed-policy count does not count these, and it differs from
+  `op-gw-rpc-`, so the three families never delete each other's policies: each pass only
+  reads, rewrites and deletes the policies whose name carries its own prefix (a
+  `op-gw-storage` name without the dash, manual policies and `Default` are left alone). A
+  policy whose storage server has no rule any more is deleted, and so is a duplicate of one
+  name.
+- **Errors.** Best-effort, Debug-logged. A store error skips the whole pass rather than
+  deleting policies of copies it failed to read. A pass triggered by a request or a capability
+  change runs on a context detached from the caller's, bounded by 30 s.
+
+Without policy management the operator adds the target-to-storage-listener rule by hand,
+as for RPC members.
 
 ## Related chapters
 

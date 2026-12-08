@@ -25,6 +25,14 @@ type wireSample struct {
 	Capabilities   json.RawMessage `json:"capabilities"`
 	Host           *wireHost       `json:"host,omitempty"`
 	GPUs           []wireGPU       `json:"gpus"`
+	// Disks mirrors the gateway's agentTelemetryRequest Disks tag.
+	Disks []wireDisk `json:"disks,omitempty"`
+	// Storage and StorageInventory mirror the gateway's tags.
+	Storage          *wireStorageCaps        `json:"storage,omitempty"`
+	Install          *wireInstallCaps        `json:"install,omitempty"`
+	StorageInventory *[]wireStorageInventory `json:"storage_inventory,omitempty"`
+	// InstalledPackages mirrors the gateway's installed_packages tag.
+	InstalledPackages *[]wireInstalledPackage `json:"installed_packages,omitempty"`
 	// Phase 2 certificate-distribution fields (mirrors the gateway's
 	// agentTelemetryRequest CertFingerprint/CertNotAfter/CertMode/
 	// CertCAFingerprints tags exactly).
@@ -117,6 +125,103 @@ type wireGPU struct {
 	VRAMTempC     int     `json:"vram_temp_c"`
 	PowerW        float64 `json:"power_w"`
 	FanPct        float64 `json:"fan_pct"`
+}
+
+type wireStorageCaps struct {
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	ListenPort             int  `json:"listen_port"`
+	Listening              bool `json:"listening"`
+	TLS                    bool `json:"tls"`
+	HFTokenConfigured      bool `json:"hf_token_configured"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+}
+
+type wireInstallCaps struct {
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	AllowInstalledBinaries bool `json:"allow_installed_binaries"`
+}
+
+type wireStorageFile struct {
+	RelPath string `json:"rel_path"`
+	Size    int64  `json:"size"`
+}
+
+type wireStorageInventory struct {
+	PackageID string            `json:"package_id"`
+	Files     []wireStorageFile `json:"files"`
+}
+
+type wireInstalledPackage struct {
+	JobID       string    `json:"job_id"`
+	PackageID   string    `json:"package_id"`
+	Kind        string    `json:"kind"`
+	Category    string    `json:"category"`
+	Name        string    `json:"name"`
+	Version     string    `json:"version"`
+	Digest      string    `json:"digest"`
+	Path        string    `json:"path"`
+	Files       int       `json:"files"`
+	Bytes       int64     `json:"bytes"`
+	InstalledAt time.Time `json:"installed_at"`
+}
+
+type wireDisk struct {
+	Volume     string   `json:"volume"`
+	Dirs       []string `json:"dirs"`
+	TotalBytes uint64   `json:"total_bytes"`
+	FreeBytes  uint64   `json:"free_bytes"`
+	ReadBytes  *uint64  `json:"read_bytes,omitempty"`
+	WriteBytes *uint64  `json:"write_bytes,omitempty"`
+}
+
+func TestSampleDisksOmittedWhenNone(t *testing.T) {
+	s := Sample{AgentVersion: "0.1.0"}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(raw, []byte(`"disks"`)) {
+		t.Errorf("a sample without disks must not carry the key: %s", raw)
+	}
+}
+
+func TestSampleDisksWireShape(t *testing.T) {
+	read, write := uint64(5), uint64(0)
+	s := Sample{
+		AgentVersion: "0.1.0",
+		Disks: []Disk{
+			{Volume: "/srv", Dirs: []string{"storage_models"}, TotalBytes: 100, FreeBytes: 40, ReadBytes: &read, WriteBytes: &write},
+			{Volume: "C:", TotalBytes: 9, FreeBytes: 1},
+		},
+	}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, want := range []string{
+		`"disks":[{"volume":"/srv","dirs":["storage_models"],"total_bytes":100,"free_bytes":40,"read_bytes":5,"write_bytes":0}`,
+		`{"volume":"C:","dirs":[],"total_bytes":9,"free_bytes":1}`,
+	} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Errorf("raw JSON missing %s; got %s", want, raw)
+		}
+	}
+	if bytes.Contains(raw, []byte(`null`)) {
+		t.Errorf("raw JSON contains null: %s", raw)
+	}
+	var got wireSample
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got.Disks) != 2 || got.Disks[0].ReadBytes == nil || *got.Disks[0].ReadBytes != 5 || got.Disks[1].ReadBytes != nil {
+		t.Errorf("round trip = %+v", got.Disks)
+	}
 }
 
 func TestSampleMarshalMatchesWireContract(t *testing.T) {
@@ -979,5 +1084,149 @@ func TestCapabilitySourceLiteralsMatchTheGateway(t *testing.T) {
 		if tc.got != tc.want {
 			t.Errorf("%s = %q, want %q", tc.name, tc.got, tc.want)
 		}
+	}
+}
+
+func TestSampleStorageWireShape(t *testing.T) {
+	s := Sample{AgentVersion: "0.1.0"}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(raw, []byte(`"storage"`)) || bytes.Contains(raw, []byte(`"storage_inventory"`)) {
+		t.Errorf("a sample without storage must carry neither key: %s", raw)
+	}
+
+	empty := []StoragePackageInventory{}
+	s = Sample{AgentVersion: "0.1.0", StorageInventory: &empty}
+	s.Normalize()
+	raw, _ = json.Marshal(&s)
+	if !bytes.Contains(raw, []byte(`"storage_inventory":[]`)) {
+		t.Errorf("empty inventory must travel as []: %s", raw)
+	}
+
+	inv := []StoragePackageInventory{
+		{PackageID: "p1", Files: []StorageFileInventory{{RelPath: "a/b.gguf", Size: 12}, {RelPath: "c", Size: -1}}},
+		{PackageID: "p2"},
+	}
+	s = Sample{
+		AgentVersion: "0.1.0",
+		Storage: &StorageCaps{
+			BinariesDir: true, ModelsDir: true, ListenPort: 8700, Listening: true, TLS: true,
+			HFTokenConfigured: true, MaxConcurrentTransfers: 2, MaxTransferMbps: 100,
+		},
+		StorageInventory: &inv,
+	}
+	s.Normalize()
+	raw, err = json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, want := range []string{
+		`"storage":{"binaries_dir":true,"models_dir":true,"listen_port":8700,"listening":true,"tls":true,"hf_token_configured":true,"max_concurrent_transfers":2,"max_transfer_mbps":100}`,
+		`"storage_inventory":[{"package_id":"p1","files":[{"rel_path":"a/b.gguf","size":12},{"rel_path":"c","size":-1}]},{"package_id":"p2","files":[]}]`,
+	} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Errorf("raw JSON missing %s; got %s", want, raw)
+		}
+	}
+	var got wireSample
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Storage == nil || got.Storage.ListenPort != 8700 || !got.Storage.TLS || got.StorageInventory == nil ||
+		len(*got.StorageInventory) != 2 || (*got.StorageInventory)[0].Files[1].Size != -1 {
+		t.Errorf("round trip = %+v / %+v", got.Storage, got.StorageInventory)
+	}
+}
+
+func TestSampleInstallWireShape(t *testing.T) {
+	s := Sample{AgentVersion: "0.1.0"}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(raw, []byte(`"install"`)) {
+		t.Errorf("a sample without install must not carry the key: %s", raw)
+	}
+	s = Sample{AgentVersion: "0.1.0", Install: &InstallCaps{BinariesDir: true, MaxConcurrentTransfers: 3}}
+	s.Normalize()
+	raw, _ = json.Marshal(&s)
+	want := `"install":{"binaries_dir":true,"models_dir":false,"max_concurrent_transfers":3,"allow_installed_binaries":false}`
+	if !bytes.Contains(raw, []byte(want)) {
+		t.Errorf("raw JSON missing %s; got %s", want, raw)
+	}
+	var got wireSample
+	if err := json.Unmarshal(raw, &got); err != nil || got.Install == nil || !got.Install.BinariesDir || got.Install.MaxConcurrentTransfers != 3 {
+		t.Errorf("round trip = %+v, %v", got.Install, err)
+	}
+}
+
+// TestSampleInstallCapsAllowInstalled pins the wire name of the effective
+// installed-binaries opt-in, which the portal banner reads.
+func TestSampleInstallCapsAllowInstalled(t *testing.T) {
+	s := Sample{AgentVersion: "0.1.0", Install: &InstallCaps{BinariesDir: true, AllowInstalledBinaries: true}}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !bytes.Contains(raw, []byte(`"allow_installed_binaries":true`)) {
+		t.Errorf("raw JSON missing allow_installed_binaries: %s", raw)
+	}
+	var got wireSample
+	if err := json.Unmarshal(raw, &got); err != nil || got.Install == nil || !got.Install.AllowInstalledBinaries {
+		t.Errorf("round trip = %+v, %v", got.Install, err)
+	}
+}
+
+// TestSampleInstalledPackagesDelta pins the installed-package inventory's wire
+// contract, the binaries convention: nil = unchanged (key omitted), an empty
+// list travels as [], and every field under its JSON name (category and
+// version omitted when empty).
+func TestSampleInstalledPackagesDelta(t *testing.T) {
+	s := Sample{AgentVersion: "0.1.0"}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(raw, []byte(`"installed_packages"`)) {
+		t.Errorf("an unchanged inventory must omit the key: %s", raw)
+	}
+
+	empty := []InstalledPackage{}
+	s = Sample{AgentVersion: "0.1.0", InstalledPackages: &empty}
+	s.Normalize()
+	raw, _ = json.Marshal(&s)
+	if !bytes.Contains(raw, []byte(`"installed_packages":[]`)) {
+		t.Errorf("no packages must travel as []: %s", raw)
+	}
+
+	at := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	pkgs := []InstalledPackage{
+		{JobID: "j1", PackageID: "p1", Kind: "binary", Name: "llama.cpp", Version: "b6100", Digest: "abc", Path: "/srv/bin/llama.cpp/b6100", Files: 2, Bytes: 3021, InstalledAt: at},
+		{JobID: "j2", PackageID: "p2", Kind: "model", Category: "chat", Name: "qwen3", Digest: "def", Path: "/srv/models/chat/qwen3", Files: 1, Bytes: 7, InstalledAt: at},
+	}
+	s = Sample{AgentVersion: "0.1.0", InstalledPackages: &pkgs}
+	s.Normalize()
+	raw, err = json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `"installed_packages":[{"job_id":"j1","package_id":"p1","kind":"binary","name":"llama.cpp","version":"b6100","digest":"abc","path":"/srv/bin/llama.cpp/b6100","files":2,"bytes":3021,"installed_at":"2026-12-08T10:00:00Z"},` +
+		`{"job_id":"j2","package_id":"p2","kind":"model","category":"chat","name":"qwen3","digest":"def","path":"/srv/models/chat/qwen3","files":1,"bytes":7,"installed_at":"2026-12-08T10:00:00Z"}]`
+	if !bytes.Contains(raw, []byte(want)) {
+		t.Errorf("raw JSON missing %s; got %s", want, raw)
+	}
+	var got wireSample
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.InstalledPackages == nil || len(*got.InstalledPackages) != 2 || (*got.InstalledPackages)[1].Category != "chat" ||
+		(*got.InstalledPackages)[0].Bytes != 3021 || !(*got.InstalledPackages)[0].InstalledAt.Equal(at) {
+		t.Errorf("round trip = %+v", got.InstalledPackages)
 	}
 }

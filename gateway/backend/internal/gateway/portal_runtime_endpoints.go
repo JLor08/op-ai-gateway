@@ -390,8 +390,10 @@ func nonNilRuntimeStatuses(statuses []RuntimeStatusDTO) []RuntimeStatusDTO {
 // handleRuntimeEvents streams GET /api/portal/servers/{id}/runtime/events
 // over SSE: a `snapshot` frame with the server's current runtime-status list,
 // then an `update` frame per live RuntimeStatus.publish, with a 25s
-// heartbeat. EXACTLY mirrors handleBenchmarkEvents: ownership check via
-// s.Portal.GetServer BEFORE any stream byte (404-no-leak), flusher check,
+// heartbeat. EXACTLY mirrors handleBenchmarkEvents: AI-side check via
+// s.Portal.AuthorizeServerManage BEFORE any stream byte (404-no-leak; a
+// storage-only manager of a dual-role server is refused like a stranger, as
+// on every AI-side runtime endpoint), flusher check,
 // headers, SetWriteDeadline(time.Time{}) to clear the server WriteTimeout for
 // this long-lived response, then an atomic snapshot+subscribe so no update
 // between the two is lost.
@@ -399,7 +401,7 @@ func (s *Server) handleRuntimeEvents(w http.ResponseWriter, r *http.Request, tok
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	if _, err := s.Portal.GetServer(r.Context(), token, serverID); err != nil {
+	if err := s.Portal.AuthorizeServerManage(r.Context(), token, serverID); err != nil {
 		writePortalServerError(w, err, "server.not_found")
 		return
 	}
@@ -545,7 +547,7 @@ func (s *Server) handleRuntimeLogEvents(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusBadRequest, apierror.Response("runtime_logs.spec_invalid", "spec_id is too long", ""))
 		return
 	}
-	if _, err := s.Portal.GetServer(r.Context(), token, serverID); err != nil {
+	if err := s.Portal.AuthorizeServerManage(r.Context(), token, serverID); err != nil {
 		writePortalServerError(w, err, "server.not_found")
 		return
 	}

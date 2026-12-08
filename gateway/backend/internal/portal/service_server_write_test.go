@@ -5,6 +5,7 @@ package portal
 
 import (
 	"errors"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"testing"
@@ -533,7 +534,7 @@ func TestServerAdminGroupCandidatesScoped(t *testing.T) {
 	otherAG := e.mustCreateGroup(otherOwner, CreateGroupInput{Tier: store.GroupTierAdmin, Name: "OtherAG", ParentGroupID: sg.ID})
 
 	// system -> ALL admin-tier groups (ownAG + otherAG), each with parent info.
-	sysList, err := e.svc.ServerAdminGroupCandidates(e.ctx, sysAdmin)
+	sysList, err := e.svc.ServerAdminGroupCandidates(e.ctx, sysAdmin, nil)
 	if err != nil {
 		t.Fatalf("ServerAdminGroupCandidates(system): %v", err)
 	}
@@ -552,7 +553,7 @@ func TestServerAdminGroupCandidatesScoped(t *testing.T) {
 	}
 
 	// owner -> exactly {ownAG} (the group they own; otherAG absent).
-	ownerList, err := e.svc.ServerAdminGroupCandidates(e.ctx, owner)
+	ownerList, err := e.svc.ServerAdminGroupCandidates(e.ctx, owner, nil)
 	if err != nil {
 		t.Fatalf("ServerAdminGroupCandidates(owner): %v", err)
 	}
@@ -561,7 +562,7 @@ func TestServerAdminGroupCandidatesScoped(t *testing.T) {
 	}
 
 	// co-manager (can_manage_servers) -> exactly {ownAG} too.
-	cmsList, err := e.svc.ServerAdminGroupCandidates(e.ctx, cms)
+	cmsList, err := e.svc.ServerAdminGroupCandidates(e.ctx, cms, nil)
 	if err != nil {
 		t.Fatalf("ServerAdminGroupCandidates(cms): %v", err)
 	}
@@ -570,11 +571,51 @@ func TestServerAdminGroupCandidatesScoped(t *testing.T) {
 	}
 
 	// plain member (usr_pm, no manager row at all) -> empty.
-	pmList, err := e.svc.ServerAdminGroupCandidates(e.ctx, token("usr_pm", "admin"))
+	pmList, err := e.svc.ServerAdminGroupCandidates(e.ctx, token("usr_pm", "admin"), nil)
 	if err != nil {
 		t.Fatalf("ServerAdminGroupCandidates(pm): %v", err)
 	}
 	if len(pmList) != 0 {
 		t.Fatalf("plain-member candidates = %#v, want empty", pmList)
+	}
+}
+
+// TestServerAdminGroupCandidatesRoleAware: the candidates follow the roles the
+// server carries; an absent roles list is exactly the ai list.
+func TestServerAdminGroupCandidatesRoleAware(t *testing.T) {
+	f := newAccessFixture(t)
+	s, ctx := f.e.svc, f.e.ctx
+	ids := func(p auth.Token, roles []string) map[string]bool {
+		t.Helper()
+		out, err := s.ServerAdminGroupCandidates(ctx, p, roles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]bool{}
+		for _, c := range out {
+			m[c.ID] = true
+		}
+		return m
+	}
+	if got := ids(f.stCM, []string{routing.ServerRoleStorage}); !got[f.ag.ID] || len(got) != 1 {
+		t.Fatalf("storage CM roles=storage = %v, want [ag]", got)
+	}
+	if got := ids(f.stCM, []string{routing.ServerRoleAI}); len(got) != 0 {
+		t.Fatalf("storage CM roles=ai = %v, want none", got)
+	}
+	if got := ids(f.stCM, nil); len(got) != 0 {
+		t.Fatalf("storage CM absent roles = %v, want none (ai default)", got)
+	}
+	if got := ids(f.aiCM, nil); !got[f.ag.ID] {
+		t.Fatalf("ai CM absent roles = %v, want [ag]", got)
+	}
+	if got := ids(f.aiCM, []string{"ai", "storage"}); len(got) != 0 {
+		t.Fatalf("ai CM roles=ai,storage = %v, want none (needs both rights)", got)
+	}
+	if got := ids(f.bothCM, []string{"ai", "storage"}); !got[f.ag.ID] {
+		t.Fatalf("both CM roles=ai,storage = %v, want [ag]", got)
+	}
+	if _, err := s.ServerAdminGroupCandidates(ctx, f.system, []string{"bogus"}); err != routing.ErrServerRoleUnknown {
+		t.Fatalf("unknown role err = %v, want ErrServerRoleUnknown", err)
 	}
 }

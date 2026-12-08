@@ -2,12 +2,13 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Box, Button } from '@mui/material';
-import type { PerfGPU, PerfPoint, PortalServer, TimeSeriesPoint } from '../api';
+import { Alert, Box, Button, Typography } from '@mui/material';
+import type { PerfDisk, PerfGPU, PerfPoint, PortalServer, TimeSeriesPoint } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { Panel } from './shared/Panel';
 import { SelectField } from './shared/SelectField';
 import { usePolledFetch } from './shared/usePolledFetch';
+import { formatDiskBytes } from './shared/formatBytes';
 import { LineChart, type LineSeries } from './LineChart';
 import { chartColor } from './chartPalette';
 import { formatTsSeconds } from './activityColumns';
@@ -128,6 +129,62 @@ export function netRateSeries(points: PerfPoint[], key: 'rx_bytes' | 'tx_bytes')
   });
 }
 
+/**
+ * Per-point byte rate (B/s) of one volume's cumulative read or write counter,
+ * like netRateSeries: first point 0, non-positive time delta, a missing counter
+ * on either side or a counter decrease (reset) yields 0. Pure; exported for
+ * testing.
+ */
+export function diskRateSeries(
+  points: PerfPoint[],
+  volume: string,
+  key: 'read_bytes' | 'write_bytes',
+): number[] {
+  const counter = (p: PerfPoint) => p.disks?.find((d) => d.volume === volume)?.[key];
+  return points.map((p, i) => {
+    if (i === 0) return 0;
+    const prev = points[i - 1];
+    const dt = (new Date(p.t).getTime() - new Date(prev.t).getTime()) / 1000;
+    const cur = counter(p);
+    const before = counter(prev);
+    if (dt <= 0 || cur == null || before == null) return 0;
+    return cur > before ? (cur - before) / dt : 0;
+  });
+}
+
+// Volumes of the newest point that carries any (a loop: the TS lib predates
+// Array.prototype.findLast).
+function latestDisks(points: PerfPoint[]): PerfDisk[] {
+  for (let i = points.length - 1; i >= 0; i--) {
+    const disks = points[i].disks;
+    if (disks && disks.length > 0) return disks;
+  }
+  return [];
+}
+
+const UNRESOLVED_VOLUME_PREFIX = 'unresolved:';
+
+function diskKindLabel(t: Translation, kind: string): string {
+  switch (kind) {
+    case 'storage_binaries':
+      return t.serverPerfDiskKindStorageBinaries;
+    case 'storage_models':
+      return t.serverPerfDiskKindStorageModels;
+    case 'install_binaries':
+      return t.serverPerfDiskKindInstallBinaries;
+    case 'install_models':
+      return t.serverPerfDiskKindInstallModels;
+    default:
+      return kind;
+  }
+}
+
+// The volume as shown: an agent-side "unresolved:<kind>" marker never reaches
+// the user as a raw string.
+function diskVolumeLabel(t: Translation, volume: string): string {
+  return volume.startsWith(UNRESOLVED_VOLUME_PREFIX) ? t.serverPerfDiskUnresolved : volume;
+}
+
 // Short wall-clock label (HH:MM:SS) for a perf sample timestamp.
 export function perfTimeLabel(iso: string): string {
   return new Date(iso).toLocaleTimeString();
@@ -230,6 +287,9 @@ export function PerformanceSection({
   const times = useMemo(() => points.map((p) => perfTimeLabel(p.t)), [points]);
   const latest = points.at(-1);
   const hasGpu = !!latest && latest.gpus.length > 0;
+  // The storage panel appears as soon as any point carries disk data; the
+  // volume rows follow the latest point that has some.
+  const diskVolumes: PerfDisk[] = useMemo(() => latestDisks(points), [points]);
   const coreSeries = useMemo(() => cpuCoreSeries(points), [points]);
   const hasCores = coreSeries.length > 0;
   // Power charts appear only where the latest point actually carries a value
@@ -498,6 +558,61 @@ export function PerformanceSection({
           ]}
         />
       </Box>
+      {diskVolumes.length > 0 && (
+        <Box component="section" aria-labelledby="perf-disks-heading" sx={{ mt: 3 }}>
+          <Typography id="perf-disks-heading" variant="h3" sx={{ fontSize: '1rem', mb: 1 }}>
+            {t.serverPerfDisks}
+          </Typography>
+          <Box
+            sx={{
+              display: 'grid',
+              gridTemplateColumns: { xs: '1fr', md: 'repeat(2, minmax(0, 1fr))' },
+              gap: 2,
+            }}
+          >
+            {diskVolumes.map((d) => {
+              const label = diskVolumeLabel(t, d.volume);
+              const hasCounters = d.read_bytes != null || d.write_bytes != null;
+              return (
+                <Box key={d.volume} data-testid="perf-disk">
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                    {label}
+                  </Typography>
+                  <Typography variant="body2">
+                    {t.serverPerfDiskFree(
+                      formatDiskBytes(d.free_bytes),
+                      formatDiskBytes(d.total_bytes),
+                    )}
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {d.dirs.map((k) => diskKindLabel(t, k)).join(', ')}
+                  </Typography>
+                  {hasCounters && (
+                    <LineChart
+                      t={t}
+                      title={t.serverPerfDiskIo(label)}
+                      unit={t.serverPerfUnitBytesPerSec}
+                      times={times}
+                      series={[
+                        {
+                          label: t.serverPerfDiskRead,
+                          color: 'var(--brand-primary)',
+                          values: diskRateSeries(points, d.volume, 'read_bytes'),
+                        },
+                        {
+                          label: t.serverPerfDiskWrite,
+                          color: 'var(--chart-series-2)',
+                          values: diskRateSeries(points, d.volume, 'write_bytes'),
+                        },
+                      ]}
+                    />
+                  )}
+                </Box>
+              );
+            })}
+          </Box>
+        </Box>
+      )}
     </Panel>
   );
 }

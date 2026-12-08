@@ -236,3 +236,30 @@ func TestMemoryDirectoryGroupsCascadeMultiLevel(t *testing.T) {
 		t.Fatalf("grandchild members not cascaded: %+v err=%v", m, err)
 	}
 }
+
+// TestMemoryDirectoryManagerStorageFlagDefaultsOff mirrors the SQL conformance:
+// a new co-manager row has can_manage_storage_servers off (unlike the older
+// flags) and SetUserGroupManagerPermissions round-trips it.
+func TestMemoryDirectoryManagerStorageFlagDefaultsOff(t *testing.T) {
+	ctx := context.Background()
+	d := NewMemoryDirectory(nil)
+	if err := d.SetUserGroupManager(ctx, "ugrp_a", "usr_a"); err != nil {
+		t.Fatal(err)
+	}
+	perms, err := d.UserGroupManagerPerms(ctx, "ugrp_a")
+	if err != nil || len(perms) != 1 {
+		t.Fatalf("perms = %+v err=%v", perms, err)
+	}
+	if perms[0].CanManageStorageServers || !perms[0].CanManageServers {
+		t.Fatalf("defaults storage=%v servers=%v, want false/true", perms[0].CanManageStorageServers, perms[0].CanManageServers)
+	}
+	p := perms[0]
+	p.CanManageStorageServers = true
+	if err := d.SetUserGroupManagerPermissions(ctx, "ugrp_a", p); err != nil {
+		t.Fatal(err)
+	}
+	perms, _ = d.UserGroupManagerPerms(ctx, "ugrp_a")
+	if !perms[0].CanManageStorageServers {
+		t.Fatalf("flag did not round-trip: %+v", perms[0])
+	}
+}

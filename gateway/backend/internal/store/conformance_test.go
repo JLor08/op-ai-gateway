@@ -9649,3 +9649,39 @@ func TestConformanceDecisionEmulationRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestConformanceTelemetrySamplesDisks(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		now := time.Now().UTC().Truncate(time.Second)
+		srv := routing.AIServer{
+			ID: "srvd", Name: "D", Domain: "d.local", Provider: routing.ProviderOllama,
+			Endpoint: "http://d.local:11434", Status: routing.ServerStatusActive,
+			HealthStatus: routing.HealthHealthy, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := s.CreateAIServer(ctx, srv); err != nil {
+			t.Fatalf("create server: %v", err)
+		}
+		rd, wr := uint64(1<<40), uint64(5)
+		withDisks := routing.TelemetrySample{ServerID: "srvd", ReportedAt: now, Disks: []routing.DiskSample{
+			{Volume: "/data", Dirs: []string{"storage_models", "install_models"}, TotalBytes: 1 << 41, FreeBytes: 1 << 40, ReadBytes: &rd, WriteBytes: &wr},
+			{Volume: "unresolved:install_binaries", Dirs: []string{"install_binaries"}, TotalBytes: 3, FreeBytes: 2},
+		}}
+		without := routing.TelemetrySample{ServerID: "srvd", ReportedAt: now.Add(time.Minute)}
+		for i, sm := range []routing.TelemetrySample{withDisks, without} {
+			if err := s.InsertTelemetrySample(ctx, sm); err != nil {
+				t.Fatalf("insert %d: %v", i, err)
+			}
+		}
+		got, err := s.TelemetrySamples(ctx, "srvd", now, now.Add(10*time.Minute), 100)
+		if err != nil || len(got) != 2 {
+			t.Fatalf("query: %v len=%d", err, len(got))
+		}
+		if !reflect.DeepEqual(got[0].Disks, withDisks.Disks) {
+			t.Fatalf("disks round trip:\n got %+v\nwant %+v", got[0].Disks, withDisks.Disks)
+		}
+		if got[1].Disks == nil || len(got[1].Disks) != 0 {
+			t.Fatalf("sample without disks must read back empty non-nil, got %#v", got[1].Disks)
+		}
+	})
+}

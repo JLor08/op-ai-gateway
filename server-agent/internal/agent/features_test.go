@@ -615,8 +615,8 @@ func TestFeaturesDeclareRuntimeStop(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_stop") {
 		t.Fatal("FeatureNames() does not carry runtime_stop, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.27.1" {
-		t.Fatalf("Version = %q, want 0.27.1; runtime_stop keeps Since 0.17.0", Version)
+	if Version != "0.28.0" {
+		t.Fatalf("Version = %q, want 0.28.0; runtime_stop keeps Since 0.17.0", Version)
 	}
 }
 
@@ -639,8 +639,8 @@ func TestFeaturesDeclareRPCCluster(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "rpc_cluster") {
 		t.Fatal("FeatureNames() does not carry rpc_cluster")
 	}
-	if Version != "0.27.1" {
-		t.Fatalf("Version = %q, want 0.27.1; rpc_cluster keeps Since 0.18.0", Version)
+	if Version != "0.28.0" {
+		t.Fatalf("Version = %q, want 0.28.0; rpc_cluster keeps Since 0.18.0", Version)
 	}
 }
 
@@ -696,8 +696,8 @@ func TestFeaturesDeclareRealtimeProxy(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "realtime_proxy") {
 		t.Fatal("FeatureNames() does not carry realtime_proxy, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.27.1" {
-		t.Fatalf("Version = %q, want 0.27.1; realtime_proxy keeps Since 0.20.0", Version)
+	if Version != "0.28.0" {
+		t.Fatalf("Version = %q, want 0.28.0; realtime_proxy keeps Since 0.20.0", Version)
 	}
 }
 
@@ -725,8 +725,8 @@ func TestFeaturesDeclareStrataFlags(t *testing.T) {
 			t.Fatalf("FeatureNames() does not carry %s", name)
 		}
 	}
-	if Version != "0.27.1" {
-		t.Fatalf("Version = %q, want 0.27.1", Version)
+	if Version != "0.28.0" {
+		t.Fatalf("Version = %q, want 0.28.0", Version)
 	}
 }
 
@@ -758,8 +758,8 @@ func TestAgentFeaturesDeclaresRuntimeLogFiles(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_log_files") {
 		t.Fatal("FeatureNames() does not carry runtime_log_files, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.27.1" {
-		t.Fatalf("Version = %q, want 0.27.1", Version)
+	if Version != "0.28.0" {
+		t.Fatalf("Version = %q, want 0.28.0", Version)
 	}
 }
 
@@ -792,4 +792,67 @@ func TestMixedVendorFeaturesAreDeclared(t *testing.T) {
 	if FeatureRPCClusterSameHost != "rpc_cluster_same_host" {
 		t.Fatalf("FeatureRPCClusterSameHost = %q, want rpc_cluster_same_host", FeatureRPCClusterSameHost)
 	}
+}
+
+func TestFeaturesDeclareDiskTelemetry(t *testing.T) {
+	if FeatureDiskTelemetry != "disk_telemetry" {
+		t.Fatalf("FeatureDiskTelemetry = %q, want the wire literal disk_telemetry", FeatureDiskTelemetry)
+	}
+	for _, f := range Features {
+		if f.Name == FeatureDiskTelemetry {
+			if f.Since != "0.28.0" {
+				t.Fatalf("disk_telemetry Since = %q, want 0.28.0", f.Since)
+			}
+			return
+		}
+	}
+	t.Fatal("Features does not declare disk_telemetry")
+}
+
+func TestFeaturesDeclareStorageRole(t *testing.T) {
+	if FeatureStorageRole != "storage_role" {
+		t.Fatalf("FeatureStorageRole = %q, want the wire literal storage_role", FeatureStorageRole)
+	}
+	for _, f := range Features {
+		if f.Name == FeatureStorageRole {
+			if f.Since != "0.28.0" {
+				t.Fatalf("storage_role Since = %q, want 0.28.0", f.Since)
+			}
+			return
+		}
+	}
+	t.Fatal("Features does not declare storage_role")
+}
+
+func TestFeaturesDeclareStorageTarget(t *testing.T) {
+	if FeatureStorageTarget != "storage_target" {
+		t.Fatalf("FeatureStorageTarget = %q, want the wire literal storage_target", FeatureStorageTarget)
+	}
+	for _, f := range Features {
+		if f.Name == FeatureStorageTarget {
+			if f.Since != "0.28.0" {
+				t.Fatalf("storage_target Since = %q, want 0.28.0", f.Since)
+			}
+			return
+		}
+	}
+	t.Fatal("Features does not declare storage_target")
+}
+
+func TestFeaturesDeclareRuntimeInstalledBinaries(t *testing.T) {
+	if FeatureRuntimeInstalledBinaries != "runtime_installed_binaries" {
+		t.Fatalf("FeatureRuntimeInstalledBinaries = %q, want the wire literal runtime_installed_binaries", FeatureRuntimeInstalledBinaries)
+	}
+	for _, f := range Features {
+		if f.Name == FeatureRuntimeInstalledBinaries {
+			if f.Since != "0.28.0" {
+				t.Fatalf("runtime_installed_binaries Since = %q, want 0.28.0", f.Since)
+			}
+			if !slices.Contains(FeatureNames(), FeatureRuntimeInstalledBinaries) {
+				t.Fatal("FeatureNames() does not carry runtime_installed_binaries")
+			}
+			return
+		}
+	}
+	t.Fatal("Features does not declare runtime_installed_binaries")
 }

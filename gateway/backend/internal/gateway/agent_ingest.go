@@ -129,6 +129,93 @@ type agentTelemetryRequest struct {
 	// Binaries: absent leaves the stored list alone, an empty array records
 	// "reported, none".
 	Interfaces *[]agentNetInterface `json:"interfaces,omitempty"`
+	// Disks mirrors the agent's sample.Disk list (feature disk_telemetry):
+	// capacity, free space and cumulative I/O counters per volume holding a
+	// configured storage/install directory. Additive + optional; see
+	// sanitizeDiskReports for the ingest validation.
+	Disks []agentDiskReport `json:"disks"`
+	// Storage and StorageInventory carry the storage-server role's
+	// capabilities and on-disk inventory (feature storage_role). Both are
+	// additive and optional; see validStorageCaps and sanitizeStorageInventory.
+	// StorageInventory is a pointer: absent means "unchanged", [] means "none".
+	Storage          *json.RawMessage                `json:"storage"`
+	StorageInventory *[]agentStoragePackageInventory `json:"storage_inventory"`
+	// Install carries the copy-target role's capabilities (feature
+	// storage_target). Additive and optional; an absent block keeps the stored
+	// capabilities. See validInstallCaps.
+	Install *json.RawMessage `json:"install"`
+	// InstalledPackages is the agent's installed-package inventory (feature
+	// runtime_installed_binaries). Same three states as Binaries: absent
+	// leaves the stored inventory alone, an empty array records "none". See
+	// sanitizeInstalledPackages.
+	InstalledPackages *[]agentInstalledPackage `json:"installed_packages,omitempty"`
+}
+
+// agentDiskReport is the wire shape of one reported volume (mirrors the agent's
+// sample.Disk; the gateway does not import the agent module).
+type agentDiskReport struct {
+	Volume     string   `json:"volume"`
+	Dirs       []string `json:"dirs"`
+	TotalBytes uint64   `json:"total_bytes"`
+	FreeBytes  uint64   `json:"free_bytes"`
+	ReadBytes  *uint64  `json:"read_bytes"`
+	WriteBytes *uint64  `json:"write_bytes"`
+}
+
+// maxDiskReports bounds the volumes kept per sample (at most one per directory
+// kind plus unresolved entries, so 16 is generous).
+const maxDiskReports = 16
+
+// diskDirKinds is the closed vocabulary of a disk entry's dirs.
+var diskDirKinds = map[string]struct{}{
+	"storage_binaries": {}, "storage_models": {},
+	"install_binaries": {}, "install_models": {},
+}
+
+// knownDiskDirs keeps the known dir kinds of one disk report, in order, with
+// duplicates collapsed; unknown kinds are dropped.
+func knownDiskDirs(in []string) []string {
+	dirs := make([]string, 0, len(in))
+	for _, k := range in {
+		if _, ok := diskDirKinds[k]; !ok || slices.Contains(dirs, k) {
+			continue
+		}
+		dirs = append(dirs, k)
+	}
+	return dirs
+}
+
+// sanitizeDiskReports keeps the plausible entries: a non-empty volume (an
+// "unresolved:<kind>" label is a valid volume), total > 0, free <= total and at
+// least one known dir kind (unknown kinds are removed from Dirs, duplicates
+// collapsed). At most maxDiskReports entries survive; the result is never nil.
+func sanitizeDiskReports(in []agentDiskReport) []routing.DiskSample {
+	out := make([]routing.DiskSample, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, d := range in {
+		if len(out) >= maxDiskReports {
+			break
+		}
+		volume := clampHardwareString(strings.TrimSpace(d.Volume))
+		if volume == "" || d.TotalBytes == 0 || d.FreeBytes > d.TotalBytes {
+			continue
+		}
+		// The portal keys and matches rate series on the volume: keep the first
+		// entry of a volume, drop later duplicates (no merging).
+		if _, dup := seen[volume]; dup {
+			continue
+		}
+		dirs := knownDiskDirs(d.Dirs)
+		if len(dirs) == 0 {
+			continue
+		}
+		seen[volume] = struct{}{}
+		out = append(out, routing.DiskSample{
+			Volume: volume, Dirs: dirs, TotalBytes: d.TotalBytes, FreeBytes: d.FreeBytes,
+			ReadBytes: d.ReadBytes, WriteBytes: d.WriteBytes,
+		})
+	}
+	return out
 }
 
 // agentRuntimeGPUSample is one GPU's measured VRAM inside an
@@ -2367,6 +2454,8 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	hadRPCCluster := s.AgentFeatures.Has(serverID, rpcClusterFeature)
 	hadExecWSL := s.AgentFeatures.Has(serverID, RuntimeExecWSLFeature)
 	hadGPUVendors := s.AgentFeatures.Has(serverID, portal.AgentFeatureGPUVendorIdentity)
+	hadStorageRole := s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageRole)
+	hadStorageTarget := s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageTarget)
 	if capsReadable {
 		s.AgentFeatures.Set(serverID, caps)
 	} else {
@@ -2392,6 +2481,17 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 		slices.Contains(caps, RuntimeExecWSLFeature) != hadExecWSL ||
 		slices.Contains(caps, portal.AgentFeatureGPUVendorIdentity) != hadGPUVendors) {
 		s.PushRuntimeConfig(serverID)
+	}
+	// The transfer document is held while the declaration is not known
+	// (portal.AgentTransferDocumentDTO.AwaitsAgentFeatures: an agent handed
+	// one without its target section would delete the staging of every
+	// copy), and whether it has a storage or target section depends on
+	// storage_role and storage_target. So a sample that makes the declaration
+	// known pushes it, and so does one that flips either feature. An
+	// unreadable sample pushes nothing: it holds the document.
+	if capsReadable && (!knewFeatures || slices.Contains(caps, portal.AgentFeatureStorageRole) != hadStorageRole ||
+		slices.Contains(caps, portal.AgentFeatureStorageTarget) != hadStorageTarget) {
+		s.PushTransferDocument(serverID)
 	}
 	// A cluster is pushed only while every agent of it declares rpc_cluster
 	// and every declaration is known (an unknown one withholds the cluster
@@ -2484,6 +2584,11 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	// Best-effort replacement of the agent-reported binary inventory. A
 	// no-op unless this sample carries the field. Never rejects the sample.
 	s.writeBackBinaries(ctx, serverID, req.Binaries, now)
+	// Best-effort: the storage role's capabilities and on-disk inventory.
+	s.ingestStorageTelemetry(ctx, serverID, req)
+	// Best-effort replacement of the installed-package inventory; a no-op
+	// unless this sample carries the field.
+	s.writeBackInstalledPackages(ctx, serverID, req.InstalledPackages, now)
 	// Best-effort write of the agent-reported LAN interfaces; notifies the
 	// server's clusters only when its effective LAN address changed.
 	s.writeBackLANInterfaces(ctx, serverID, req.Interfaces)
@@ -2902,6 +3007,7 @@ func telemetrySampleFromRequest(req agentTelemetryRequest, now time.Time) (routi
 		CPUCores:       []float64{},
 		GPUs:           []routing.GPUSample{},
 		Net:            []routing.NetSample{},
+		Disks:          sanitizeDiskReports(req.Disks),
 	}
 	if h := req.Host; h != nil {
 		if err := nonNegFloat(h.CPUUtilPct, "cpu_util_pct"); err != nil {

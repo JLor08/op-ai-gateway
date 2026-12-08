@@ -762,3 +762,68 @@ func TestGroupManagerVendorAccountsEndToEnd(t *testing.T) {
 		json.RawMessage(`{"can_manage_users":true,"can_manage_group":true}`), http.StatusOK, nil)
 	assertOnly("after PATCH omitting the vendor field", "can_manage_users", "can_manage_group")
 }
+
+// TestGroupManagerRequestCarriesStorageFlag pins the wire name
+// can_manage_storage_servers on the promote (POST) and narrow/widen (PATCH)
+// bodies and on the roster and group DTOs: the flag follows the body, is
+// independent of can_manage_servers, and defaults to off when omitted.
+func TestGroupManagerRequestCarriesStorageFlag(t *testing.T) {
+	srv, dir := newAuthTestServer(t)
+	seedLoginUser(t, dir, "usr_sysadmin", "sysadmin@example.test", "password-1", "system_admin")
+	seedLoginUser(t, dir, "usr_owner", "owner@example.test", "password-1", "admin")
+	seedLoginUser(t, dir, "usr_mgr", "mgr@example.test", "password-1", "admin")
+	sysadmin := loginSession(t, srv, "sysadmin@example.test", "password-1")
+	elevateSystemAdmin(t, srv, sysadmin, "password-1")
+	ownerSession := loginSession(t, srv, "owner@example.test", "password-1")
+	mgrSession := loginSession(t, srv, "mgr@example.test", "password-1")
+
+	var sysGroup, adminGroup portal.UserGroupDTO
+	doGroupReq(t, srv, sysadmin, http.MethodPost, "/api/portal/groups",
+		createGroupRequest{Tier: store.GroupTierSystem, Name: "StSys"}, http.StatusCreated, &sysGroup)
+	doGroupReq(t, srv, sysadmin, http.MethodPost, "/api/portal/groups/"+sysGroup.ID+"/members",
+		groupMembersRequest{UserIDs: []string{"usr_owner", "usr_mgr"}}, http.StatusOK, nil)
+	doGroupReq(t, srv, ownerSession, http.MethodPost, "/api/portal/groups",
+		createGroupRequest{Tier: store.GroupTierAdmin, Name: "StAdmin"}, http.StatusCreated, &adminGroup)
+	doGroupReq(t, srv, ownerSession, http.MethodPost, "/api/portal/groups/"+adminGroup.ID+"/members",
+		groupMembersRequest{UserIDs: []string{"usr_mgr"}}, http.StatusOK, nil)
+
+	check := func(label string, wantStorage, wantServers bool) {
+		t.Helper()
+		var roster struct {
+			Data []map[string]any `json:"data"`
+		}
+		doGroupReq(t, srv, ownerSession, http.MethodGet, "/api/portal/groups/"+adminGroup.ID+"/members", nil, http.StatusOK, &roster)
+		for _, r := range roster.Data {
+			if r["user_id"] != "usr_mgr" {
+				continue
+			}
+			if got, ok := r["can_manage_storage_servers"].(bool); !ok || got != wantStorage {
+				t.Fatalf("%s: roster can_manage_storage_servers = %v (present=%v), want %v", label, r["can_manage_storage_servers"], ok, wantStorage)
+			}
+			if got := r["can_manage_servers"] == true; got != wantServers {
+				t.Fatalf("%s: roster can_manage_servers = %v, want %v", label, got, wantServers)
+			}
+		}
+		var landscape struct {
+			Admin []map[string]any `json:"admin"`
+		}
+		doGroupReq(t, srv, mgrSession, http.MethodGet, "/api/portal/groups", nil, http.StatusOK, &landscape)
+		for _, g := range landscape.Admin {
+			if g["id"] != adminGroup.ID {
+				continue
+			}
+			if got, ok := g["can_manage_storage_servers"].(bool); !ok || got != wantStorage {
+				t.Fatalf("%s: group dto can_manage_storage_servers = %v (present=%v), want %v", label, g["can_manage_storage_servers"], ok, wantStorage)
+			}
+		}
+	}
+	doGroupReq(t, srv, ownerSession, http.MethodPost, "/api/portal/groups/"+adminGroup.ID+"/managers",
+		json.RawMessage(`{"user_id":"usr_mgr","can_manage_storage_servers":true}`), http.StatusOK, nil)
+	check("after POST (storage only)", true, false)
+	doGroupReq(t, srv, ownerSession, http.MethodPatch, "/api/portal/groups/"+adminGroup.ID+"/managers/usr_mgr",
+		json.RawMessage(`{"can_manage_servers":true,"can_manage_storage_servers":true}`), http.StatusOK, nil)
+	check("after PATCH (both)", true, true)
+	doGroupReq(t, srv, ownerSession, http.MethodPatch, "/api/portal/groups/"+adminGroup.ID+"/managers/usr_mgr",
+		json.RawMessage(`{"can_manage_servers":true}`), http.StatusOK, nil)
+	check("after PATCH omitting the flag", false, true)
+}

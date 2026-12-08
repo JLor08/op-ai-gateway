@@ -280,6 +280,11 @@ type AIServer struct {
 	// sanitized JSON array, "" = never reported, "[]" = reported empty. Written
 	// only by UpdateServerLANInterfaces, never by UpdateAIServer.
 	LANInterfaces string
+	// Roles is what the server is for (migration 126): ServerRoleAI and/or
+	// ServerRoleStorage in canonical order. nil/empty reads as [ai]. Set by
+	// CreateAIServer and written afterwards only by UpdateServerRoles, never by
+	// UpdateAIServer.
+	Roles []string
 	// RPCMemberEnabled offers the server as an automatic llama.cpp RPC
 	// cluster member (migration 103).
 	RPCMemberEnabled bool
@@ -677,6 +682,24 @@ type TelemetrySample struct {
 	SystemPowerW *float64
 	// CPUTempC is the best-effort, NULLABLE CPU package temperature (°C); nil = not measured.
 	CPUTempC *float64
+	// Disks is the per-volume capacity and I/O counters of the volumes holding
+	// the agent's configured storage/install directories (disk_telemetry).
+	// Persisted (migration 127); empty when the agent reports none.
+	Disks []DiskSample
+}
+
+// DiskSample is one volume of a telemetry sample. Dirs holds only the wire kind
+// names (storage_binaries, storage_models, install_binaries, install_models),
+// never paths. Volume is the mount point / drive, or "unresolved:<kind>" when
+// the agent could not resolve it. ReadBytes/WriteBytes are cumulative device
+// counters (nil = unknown); consumers derive rates.
+type DiskSample struct {
+	Volume     string   `json:"volume"`
+	Dirs       []string `json:"dirs"`
+	TotalBytes uint64   `json:"total_bytes"`
+	FreeBytes  uint64   `json:"free_bytes"`
+	ReadBytes  *uint64  `json:"read_bytes,omitempty"`
+	WriteBytes *uint64  `json:"write_bytes,omitempty"`
 }
 
 // ServerAvailabilitySample is one point in a server's availability history: the
@@ -1495,13 +1518,13 @@ const (
 type ServerStore interface {
 	CreateAIServer(ctx context.Context, host AIServer) error
 	// UpdateAIServer writes the server row from host, except netbird_ip,
-	// lan_interfaces, gpu_legacy_vendor and gpu_vendor_note: the mesh address
-	// is written only by the NetBird state writes below
+	// lan_interfaces, roles, gpu_legacy_vendor and gpu_vendor_note: the mesh
+	// address is written only by the NetBird state writes below
 	// (UpdateServerNetbirdState, UpdateServerNetbirdLink,
 	// ClearServerNetbirdIP), the reported interface list only by
-	// UpdateServerLANInterfaces and the two GPU-vendor fields only by the
-	// GPU-vendor backfill writers, so a full-row write from a stale read
-	// cannot bring an old value back.
+	// UpdateServerLANInterfaces, the roles only by UpdateServerRoles and the
+	// two GPU-vendor fields only by the GPU-vendor backfill writers, so a
+	// full-row write from a stale read cannot bring an old value back.
 	UpdateAIServer(ctx context.Context, host AIServer) error
 	// UpdateServerLastSeen writes only last_seen_at and updated_at, the agent
 	// telemetry heartbeat, so a sample cannot write back a row it read before
@@ -3106,6 +3129,18 @@ type ResourceGroupStore interface {
 	// group provisioned for ANY of targetIDs under kind (deduped). An empty
 	// targetIDs returns an empty result without issuing a query.
 	ResourceGroupIDsByProvisionTargets(ctx context.Context, kind string, targetIDs []string) ([]string, error)
+	// SetResourceGroupStorageProvisions atomically REPLACES the whole
+	// storage-access set of rgID (resource_group_storage_provisions, migration
+	// 126): the principals that may use the group's storage-role servers. It is
+	// a separate set from the routing provisions above and never grants
+	// routing. An unknown rgID is ErrNotFound; a duplicate pair collapses.
+	SetResourceGroupStorageProvisions(ctx context.Context, rgID string, provisions []ResourceGroupProvision) error
+	// ResourceGroupStorageProvisions lists rgID's storage-access pairs ordered
+	// by (kind, target_id). Always non-nil, empty when none.
+	ResourceGroupStorageProvisions(ctx context.Context, rgID string) ([]ResourceGroupProvision, error)
+	// ResourceGroupIDsByStorageProvisionTargets is
+	// ResourceGroupIDsByProvisionTargets over the storage-access set.
+	ResourceGroupIDsByStorageProvisionTargets(ctx context.Context, kind string, targetIDs []string) ([]string, error)
 	// ProvisionedResourceGroupIDs returns the set of every resource group id
 	// that carries at least one provision (of any kind).
 	ProvisionedResourceGroupIDs(ctx context.Context) (map[string]bool, error)
@@ -3884,6 +3919,9 @@ type VendorAccountStore interface {
 type Store interface {
 	ServerStore
 	LANInterfacesStore
+	ServerRolesStore
+	StorageCatalogStore
+	InstalledPackageStore
 	NetbirdStateStore
 	AgentTokenStore
 	TelemetryStore

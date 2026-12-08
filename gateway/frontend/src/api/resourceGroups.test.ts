@@ -57,3 +57,26 @@ describe('resourceGroupsApi vendor accounts', () => {
     expect(JSON.parse(init.body)).toEqual({ vendor_account_ids: [] });
   });
 });
+
+describe('resourceGroupsApi storage provisions', () => {
+  it('GETs the storage provisions from the {data:[...]} envelope on their own route', async () => {
+    const list = [{ kind: 'user', target_id: 'u1', target_name: 'Ann' }];
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ data: list }));
+    const resp = await createPortalApi(fetcher).resourceGroupStorageProvisions('rg/1');
+    expect(fetcher.mock.calls[0][0]).toBe('/api/portal/resource-groups/rg%2F1/storage-provisions');
+    expect(resp).toEqual(list);
+  });
+
+  it('PUTs a full-replace {provisions} body to the storage route', async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
+    await createPortalApi(fetcher).setResourceGroupStorageProvisions('rg/1', [
+      { kind: 'user_group', target_id: 'ug1' },
+    ]);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe('/api/portal/resource-groups/rg%2F1/storage-provisions');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body)).toEqual({
+      provisions: [{ kind: 'user_group', target_id: 'ug1' }],
+    });
+  });
+});

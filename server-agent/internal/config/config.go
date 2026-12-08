@@ -16,9 +16,11 @@ import (
 	"log/slog"
 	"net/url"
 	"op-ai-server-agent/internal/agentkey"
+	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wslentry"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -259,6 +261,17 @@ type Config struct {
 	// restrictive (binary subtrees only), the same flip adding the first
 	// RuntimeAllowedDirs entry causes.
 	RuntimeAllowBinaryDirs bool
+	// RuntimeAllowInstalledBinaries, when true, lets the local policy permit a
+	// binary this agent installed through a verified copy job (the install
+	// ledger) without listing it in RuntimeAllowedBinaries -- but only while
+	// every file of its package still matches the ledger's hashes, checked
+	// before every start (internal/runtime.LocalPolicy.InstalledBinaries). It
+	// takes effect only together with InstallBinariesDir. Same operator-only
+	// provenance as the allowlists (ADR-024): it comes ONLY from this local
+	// file or environment, never from the gateway, and has no flag form.
+	// false (the default) leaves Permit exactly as it was, including refusing
+	// everything on an empty allowlist.
+	RuntimeAllowInstalledBinaries bool
 	// RuntimeWSLExe is the wsl.exe the agent launches WSL2-hosted model
 	// processes through (a spec whose execution.mode is "wsl"). Defaults to
 	// defaultWSLExe(): the Store-package location on Windows, empty elsewhere.
@@ -273,6 +286,29 @@ type Config struct {
 	// There is no default and "root" is refused by the local policy: the agent
 	// never hands a gateway-supplied argv or env to a root process.
 	RuntimeWSLUser string
+	// StorageBinariesDir, StorageModelsDir, InstallBinariesDir and
+	// InstallModelsDir are optional absolute directories. For now they only
+	// drive disk telemetry (DiskDirs); nothing is read or written there.
+	// File or environment only, no flag form.
+	StorageBinariesDir string
+	StorageModelsDir   string
+	InstallBinariesDir string
+	InstallModelsDir   string
+	// StorageListen is the bind host of the storage-server listener (empty =
+	// derive it like the runtime router: the leaf's SAN, else all
+	// interfaces with a warning).
+	// StorageListenPort is its TCP port (default 8700). StorageHFTokenEnv
+	// names the environment variable holding the Hugging Face token (the
+	// token itself is never configured here). StorageHFEndpoint is the
+	// Hugging Face base URL. StorageMaxConcurrentTransfers bounds parallel
+	// transfers; StorageMaxTransferMbps caps their aggregate rate in Mbit/s
+	// (0 = unlimited). File or environment only, no flag form.
+	StorageListen                 string
+	StorageListenPort             int
+	StorageHFTokenEnv             string
+	StorageHFEndpoint             string
+	StorageMaxConcurrentTransfers int
+	StorageMaxTransferMbps        int
 	// RuntimeCachePath is where the runtime process-state cache is
 	// persisted. Defaults to defaultRuntimeCacheName next to the binary. A
 	// relative value from the config file is anchored beside that config
@@ -511,13 +547,26 @@ type fileConfig struct {
 	// so an absent key is distinguishable from an explicit false -- required by
 	// the reflection parity test and resolveBool's env>file precedence.
 	RuntimeAllowBinaryDirs *bool `json:"runtime_allow_binary_dirs"`
+	// RuntimeAllowInstalledBinaries: a pointer bool for the same reason.
+	RuntimeAllowInstalledBinaries *bool `json:"runtime_allow_installed_binaries"`
 	// The WSL launcher settings; see the matching Config fields. (The three
 	// removed WSL allowlist keys are detected by readConfigFile, not decoded.)
-	RuntimeWSLExe         string `json:"runtime_wsl_exe"`
-	RuntimeWSLUser        string `json:"runtime_wsl_user"`
-	RuntimeCachePath      string `json:"runtime_cache"`
-	ConfigFilesDir        string `json:"config_files_dir"`
-	RuntimeRouterBindHost string `json:"runtime_router_bind"`
+	RuntimeWSLExe      string `json:"runtime_wsl_exe"`
+	RuntimeWSLUser     string `json:"runtime_wsl_user"`
+	StorageBinariesDir string `json:"storage_binaries_dir"`
+	StorageModelsDir   string `json:"storage_models_dir"`
+	InstallBinariesDir string `json:"install_binaries_dir"`
+	InstallModelsDir   string `json:"install_models_dir"`
+	StorageListen      string `json:"storage_listen"`
+	StorageListenPort  *int   `json:"storage_listen_port"`
+	StorageHFTokenEnv  string `json:"storage_hf_token_env"`
+	StorageHFEndpoint  string `json:"storage_hf_endpoint"`
+
+	StorageMaxConcurrentTransfers *int   `json:"storage_max_concurrent_transfers"`
+	StorageMaxTransferMbps        int    `json:"storage_max_transfer_mbps"`
+	RuntimeCachePath              string `json:"runtime_cache"`
+	ConfigFilesDir                string `json:"config_files_dir"`
+	RuntimeRouterBindHost         string `json:"runtime_router_bind"`
 
 	RuntimeLogBufferBytes      int `json:"runtime_log_buffer_bytes"`
 	RuntimeLogBufferTotalBytes int `json:"runtime_log_buffer_total_bytes"`
@@ -644,18 +693,29 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		TLSInsecure:             resolveBool(set["tls-insecure"], *tlsInsecure, getenv("OP_AGENT_TLS_INSECURE"), file.TLSInsecure),
 		Verbose:                 resolveBool(set["v"] || set["verbose"], *vShort || *vLong, getenv("OP_AGENT_VERBOSE"), file.Verbose),
 
-		RuntimeSource:          strings.ToLower(strings.TrimSpace(resolveStr("runtime-source", *runtimeSource, "OP_AGENT_RUNTIME_SOURCE", file.RuntimeSource))),
-		RuntimeConfigPath:      strings.TrimSpace(resolveStr("runtime-config", *runtimeConfigPath, "OP_AGENT_RUNTIME_CONFIG", file.RuntimeConfigPath)),
-		RuntimeAllowedBinaries: resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_BINARIES"), file.RuntimeAllowedBinaries),
-		RuntimeAllowedDirs:     resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_DIRS"), file.RuntimeAllowedDirs),
-		RuntimeAllowedLogDirs:  resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_LOG_DIRS"), file.RuntimeAllowedLogDirs),
-		RuntimeAllowBinaryDirs: resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_BINARY_DIRS"), file.RuntimeAllowBinaryDirs),
-		RuntimeWSLExe:          resolveWSLExe(getenv("OP_AGENT_RUNTIME_WSL_EXE"), file.RuntimeWSLExe),
-		AgentKey:               resolveTrimmed(getenv("OP_AGENT_AGENT_KEY"), file.AgentKey),
-		RuntimeWSLUser:         resolveTrimmed(getenv("OP_AGENT_RUNTIME_WSL_USER"), file.RuntimeWSLUser),
-		RuntimeCachePath:       strings.TrimSpace(resolveStr("runtime-cache", *runtimeCachePath, "OP_AGENT_RUNTIME_CACHE", file.RuntimeCachePath)),
-		ConfigFilesDir:         strings.TrimSpace(resolveStr("config-files-dir", *configFilesDir, "OP_AGENT_CONFIG_FILES_DIR", file.ConfigFilesDir)),
-		RuntimeRouterBindHost:  strings.TrimSpace(resolveStr("runtime-router-bind", *runtimeRouterBindHost, "OP_AGENT_RUNTIME_ROUTER_BIND", file.RuntimeRouterBindHost)),
+		RuntimeSource:                 strings.ToLower(strings.TrimSpace(resolveStr("runtime-source", *runtimeSource, "OP_AGENT_RUNTIME_SOURCE", file.RuntimeSource))),
+		RuntimeConfigPath:             strings.TrimSpace(resolveStr("runtime-config", *runtimeConfigPath, "OP_AGENT_RUNTIME_CONFIG", file.RuntimeConfigPath)),
+		RuntimeAllowedBinaries:        resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_BINARIES"), file.RuntimeAllowedBinaries),
+		RuntimeAllowedDirs:            resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_DIRS"), file.RuntimeAllowedDirs),
+		RuntimeAllowedLogDirs:         resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_LOG_DIRS"), file.RuntimeAllowedLogDirs),
+		RuntimeAllowBinaryDirs:        resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_BINARY_DIRS"), file.RuntimeAllowBinaryDirs),
+		RuntimeAllowInstalledBinaries: resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES"), file.RuntimeAllowInstalledBinaries),
+		RuntimeWSLExe:                 resolveWSLExe(getenv("OP_AGENT_RUNTIME_WSL_EXE"), file.RuntimeWSLExe),
+		AgentKey:                      resolveTrimmed(getenv("OP_AGENT_AGENT_KEY"), file.AgentKey),
+		RuntimeWSLUser:                resolveTrimmed(getenv("OP_AGENT_RUNTIME_WSL_USER"), file.RuntimeWSLUser),
+		StorageBinariesDir:            resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
+		StorageModelsDir:              resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
+		InstallBinariesDir:            resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
+		InstallModelsDir:              resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
+		StorageListen:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_LISTEN"), file.StorageListen),
+		StorageListenPort:             resolveOptInt(getenv("OP_AGENT_STORAGE_LISTEN_PORT"), file.StorageListenPort, DefaultStorageListenPort),
+		StorageHFTokenEnv:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_TOKEN_ENV"), file.StorageHFTokenEnv),
+		StorageHFEndpoint:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_ENDPOINT"), file.StorageHFEndpoint),
+		StorageMaxConcurrentTransfers: resolveOptInt(getenv("OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS"), file.StorageMaxConcurrentTransfers, DefaultStorageMaxConcurrentTransfers),
+		StorageMaxTransferMbps:        resolveInt(getenv("OP_AGENT_STORAGE_MAX_TRANSFER_MBPS"), file.StorageMaxTransferMbps),
+		RuntimeCachePath:              strings.TrimSpace(resolveStr("runtime-cache", *runtimeCachePath, "OP_AGENT_RUNTIME_CACHE", file.RuntimeCachePath)),
+		ConfigFilesDir:                strings.TrimSpace(resolveStr("config-files-dir", *configFilesDir, "OP_AGENT_CONFIG_FILES_DIR", file.ConfigFilesDir)),
+		RuntimeRouterBindHost:         strings.TrimSpace(resolveStr("runtime-router-bind", *runtimeRouterBindHost, "OP_AGENT_RUNTIME_ROUTER_BIND", file.RuntimeRouterBindHost)),
 
 		RuntimeLogBufferBytes:      resolveInt(getenv("OP_AGENT_RUNTIME_LOG_BUFFER_BYTES"), file.RuntimeLogBufferBytes),
 		RuntimeLogBufferTotalBytes: resolveInt(getenv("OP_AGENT_RUNTIME_LOG_BUFFER_TOTAL_BYTES"), file.RuntimeLogBufferTotalBytes),
@@ -679,6 +739,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	if cfg.RuntimeSource == "" {
 		cfg.RuntimeSource = RuntimeSourceGateway
 	}
+	if cfg.StorageHFEndpoint == "" {
+		cfg.StorageHFEndpoint = DefaultStorageHFEndpoint
+	}
 	if cfg.RuntimeCachePath == "" {
 		cfg.RuntimeCachePath = defaultRuntimeCachePath()
 	}
@@ -690,6 +753,14 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	cfg.RuntimeConfigPath = resolvePathAgainstConfig(cfg.RuntimeConfigPath, path)
 	cfg.RuntimeCachePath = resolvePathAgainstConfig(cfg.RuntimeCachePath, path)
 	cfg.ConfigFilesDir = resolvePathAgainstConfig(cfg.ConfigFilesDir, path)
+	// Absent values were defaulted above, so a zero here was set explicitly
+	// (file or env) and is refused whatever the role state.
+	if cfg.StorageListenPort == 0 {
+		return Config{}, fmt.Errorf("storage_listen_port must be 1..65535, got 0")
+	}
+	if cfg.StorageMaxConcurrentTransfers == 0 {
+		return Config{}, fmt.Errorf("storage_max_concurrent_transfers must be 1..16, got 0")
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -894,6 +965,21 @@ func resolveInt(envVal string, fileVal int) int {
 		}
 	}
 	return fileVal
+}
+
+// resolveOptInt is resolveInt with a default for an ABSENT value: env (when a
+// base-10 integer; a blank or malformed env value falls through, exactly like
+// resolveInt) > file (a pointer, so an explicit 0 is kept) > def.
+func resolveOptInt(envVal string, fileVal *int, def int) int {
+	if v := strings.TrimSpace(envVal); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	if fileVal != nil {
+		return *fileVal
+	}
+	return def
 }
 
 // resolveVRAMHeadroomMB parses the env-only OP_AGENT_VRAM_HEADROOM_MB: a
@@ -1236,6 +1322,142 @@ func stripJSONLineComments(data []byte) []byte {
 	return bytes.Join(kept, []byte("\n"))
 }
 
+// Defaults of the storage-server settings.
+const (
+	DefaultStorageListenPort             = 8700
+	DefaultStorageHFEndpoint             = "https://huggingface.co"
+	DefaultStorageMaxConcurrentTransfers = 2
+)
+
+var storageHFTokenEnvRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// StorageConfigured reports whether either storage directory is set.
+func (c Config) StorageConfigured() bool {
+	return c.StorageBinariesDir != "" || c.StorageModelsDir != ""
+}
+
+// InstallConfigured reports whether either install directory is set: the agent
+// can then act as a copy target.
+func (c Config) InstallConfigured() bool {
+	return c.InstallBinariesDir != "" || c.InstallModelsDir != ""
+}
+
+// TransferCachePath is where the last known-good transfer document is cached,
+// beside the runtime cache.
+func (c Config) TransferCachePath() string {
+	return filepath.Join(filepath.Dir(c.RuntimeCachePath), "server-agent-transfers.cache.json")
+}
+
+// InstallLedgerPath is where the install ledger (every package installed
+// through a verified copy job) lives, beside the runtime cache in the agent's
+// own state directory. Validate refuses a layout that puts it inside an
+// install or storage directory.
+func (c Config) InstallLedgerPath() string {
+	return filepath.Join(filepath.Dir(c.RuntimeCachePath), "server-agent-install-ledger.json")
+}
+
+// DiskDir is a configured storage/install directory (see sample.DiskDir).
+type DiskDir = sample.DiskDir
+
+// DiskDirs lists the configured storage/install directories, in a fixed kind
+// order; unset ones are left out.
+func (c Config) DiskDirs() []DiskDir {
+	var dirs []DiskDir
+	for _, d := range []DiskDir{
+		{Kind: sample.DiskKindStorageBinaries, Path: c.StorageBinariesDir},
+		{Kind: sample.DiskKindStorageModels, Path: c.StorageModelsDir},
+		{Kind: sample.DiskKindInstallBinaries, Path: c.InstallBinariesDir},
+		{Kind: sample.DiskKindInstallModels, Path: c.InstallModelsDir},
+	} {
+		if d.Path != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
+}
+
+// validateDirOverlap refuses storage and install directories that overlap.
+// Both roles keep per-job staging under <dir>/.staging and each
+// one's first-document sweep removes every entry there that is not one of its
+// own jobs, so a storage dir and an install dir must never be equal or nested
+// in each other. Within one role equal dirs are fine (the role sweeps both
+// dirs with one job-id set), but a strictly nested pair is refused: the inner
+// dir (and its .staging) would lie inside the outer one's managed tree, or
+// even inside the outer's .staging, which the outer's sweep removes.
+func (c Config) validateDirOverlap() error {
+	type dir struct{ key, value, role string }
+	dirs := []dir{
+		{"storage_binaries_dir", c.StorageBinariesDir, "storage"},
+		{"storage_models_dir", c.StorageModelsDir, "storage"},
+		{"install_binaries_dir", c.InstallBinariesDir, "install"},
+		{"install_models_dir", c.InstallModelsDir, "install"},
+	}
+	for i := 0; i < len(dirs); i++ {
+		for k := i + 1; k < len(dirs); k++ {
+			a, b := dirs[i], dirs[k]
+			if a.value == "" || b.value == "" {
+				continue
+			}
+			na, nb := normalizeDir(a.value), normalizeDir(b.value)
+			equal := na == nb
+			nested := dirWithin(na, nb) || dirWithin(nb, na)
+			switch {
+			case a.role != b.role && equal:
+				return fmt.Errorf("%s and %s must not be the same directory (%q): storage and install directories must not overlap", a.key, b.key, a.value)
+			case nested:
+				return fmt.Errorf("%s (%q) and %s (%q) must not be nested in each other: storage and install directories must not overlap", a.key, a.value, b.key, b.value)
+			}
+		}
+	}
+	return nil
+}
+
+// validateLedgerPath refuses an install ledger path inside an install or
+// storage directory: a file dropped there (by a package, or through the
+// storage server) could forge the ledger that decides what may run. The error
+// names the setting, never a path.
+func (c Config) validateLedgerPath() error {
+	if c.InstallConfigured() && c.RuntimeCachePath != "" && !filepath.IsAbs(c.InstallLedgerPath()) {
+		// A relative path cannot be compared with the (absolute) directories.
+		return fmt.Errorf("install ledger path (derived from runtime_cache) must be absolute when an install directory is configured: set runtime_cache to an absolute path")
+	}
+	ledger := normalizeDir(c.InstallLedgerPath())
+	for _, d := range []struct{ key, value string }{
+		{"install_binaries_dir", c.InstallBinariesDir},
+		{"install_models_dir", c.InstallModelsDir},
+		{"storage_binaries_dir", c.StorageBinariesDir},
+		{"storage_models_dir", c.StorageModelsDir},
+	} {
+		if d.value != "" && dirWithin(ledger, normalizeDir(d.value)) {
+			return fmt.Errorf("install ledger path (derived from runtime_cache) lies inside %s: keep runtime_cache outside the install and storage directories", d.key)
+		}
+	}
+	return nil
+}
+
+// normalizeDir cleans p and folds case on the platforms whose default file
+// systems are case-insensitive (Windows, macOS).
+func normalizeDir(p string) string {
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		p = strings.ToLower(p)
+	}
+	return p
+}
+
+// dirWithin reports whether inner lies strictly below outer (both
+// normalised).
+func dirWithin(inner, outer string) bool {
+	if inner == outer {
+		return false
+	}
+	prefix := outer
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(inner, prefix)
+}
+
 // Validate ensures the required fields are present and well-formed.
 func (c Config) Validate() error {
 	if c.GatewayURL == "" {
@@ -1249,6 +1471,51 @@ func (c Config) Validate() error {
 	}
 	if c.Interval <= 0 {
 		return fmt.Errorf("interval must be greater than zero")
+	}
+	for _, d := range []struct{ key, value string }{
+		{"storage_binaries_dir", c.StorageBinariesDir},
+		{"storage_models_dir", c.StorageModelsDir},
+		{"install_binaries_dir", c.InstallBinariesDir},
+		{"install_models_dir", c.InstallModelsDir},
+	} {
+		if d.value != "" && !filepath.IsAbs(d.value) {
+			return fmt.Errorf("%s must be an absolute path, got %q", d.key, d.value)
+		}
+	}
+	if err := c.validateDirOverlap(); err != nil {
+		return err
+	}
+	if err := c.validateLedgerPath(); err != nil {
+		return err
+	}
+	// The port and concurrency ranges are enforced when a storage directory is
+	// configured, or whenever a non-zero value is out of range (Load
+	// substitutes the defaults for absent values, so a zero here comes only
+	// from a hand-built Config that does not use the role).
+	if c.StorageConfigured() || c.StorageListenPort != 0 {
+		if c.StorageListenPort < 1 || c.StorageListenPort > 65535 {
+			return fmt.Errorf("storage_listen_port must be 1..65535, got %d", c.StorageListenPort)
+		}
+	}
+	if c.StorageConfigured() || c.InstallConfigured() || c.StorageMaxConcurrentTransfers != 0 {
+		if c.StorageMaxConcurrentTransfers < 1 || c.StorageMaxConcurrentTransfers > 16 {
+			return fmt.Errorf("storage_max_concurrent_transfers must be 1..16, got %d", c.StorageMaxConcurrentTransfers)
+		}
+	}
+	if c.StorageMaxTransferMbps < 0 {
+		return fmt.Errorf("storage_max_transfer_mbps must be >= 0, got %d", c.StorageMaxTransferMbps)
+	}
+	if c.StorageHFTokenEnv != "" && !storageHFTokenEnvRE.MatchString(c.StorageHFTokenEnv) {
+		return fmt.Errorf("storage_hf_token_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*), got %q", c.StorageHFTokenEnv)
+	}
+	// An empty endpoint means the default (Load fills it in).
+	if c.StorageHFEndpoint != "" {
+		hf, err := url.Parse(c.StorageHFEndpoint)
+		// The value is never echoed: it may carry credentials.
+		if err != nil || (hf.Scheme != "http" && hf.Scheme != "https") || hf.Host == "" ||
+			hf.User != nil || hf.RawQuery != "" || hf.ForceQuery || hf.Fragment != "" {
+			return fmt.Errorf("storage_hf_endpoint must be an absolute http(s) URL without credentials, query or fragment")
+		}
 	}
 	u, err := url.Parse(c.GatewayURL)
 	if err != nil {

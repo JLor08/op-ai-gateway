@@ -191,6 +191,7 @@ func (s *Service) KeptUpClusterHeads(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	servers = aiRoleServers(servers)
 	var heads []string
 	err = s.forEachAgentSpec(ctx, servers, func(_ routing.AIServer, spec routing.RuntimeSpec) error {
 		if spec.ClusterEnabled && spec.Enabled && (spec.Pinned || spec.AdminState == adminStateForceRunning) {

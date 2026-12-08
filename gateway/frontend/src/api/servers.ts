@@ -30,8 +30,16 @@ export type AgentStatus = 'active' | 'inactive' | 'unconfigured';
 // this data layer stays import-free, matching the rest of the file.
 export type CurrencyUnit = 'eur' | 'eur_cent' | 'usd' | 'usd_cent';
 
+// Server roles (canonical order ai, storage; at least one). Mirrors the
+// backend's routing.ServerRole values.
+export type ServerRole = 'ai' | 'storage';
+
 export type PortalServer = {
   id: string;
+  // The roles the server carries (ai and/or storage); existing servers are ai.
+  // Optional on the type so the suite's server fixtures compile; the real wire
+  // DTO always carries it and an absent value is read as ['ai'].
+  roles?: ServerRole[];
   name: string;
   domain: string;
   // Optional path suffix appended to the server URL (empty = none).
@@ -256,6 +264,8 @@ export type ConnectBinaries = {
 
 export type CreateServerRequest = {
   name: string;
+  // The roles the new server carries; omitted = ai only.
+  roles?: ServerRole[];
   domain: string;
   server_path_suffix?: string;
   status?: string;
@@ -362,6 +372,18 @@ export type PerfGPU = {
   fan_pct: number;
 };
 export type PerfNet = { name: string; rx_bytes: number; tx_bytes: number };
+// One volume holding a configured storage/install directory. `dirs` are wire
+// kinds (storage_binaries, storage_models, install_binaries, install_models);
+// `volume` may be "unresolved:<kind>" when the agent could not resolve it. The
+// counters are cumulative device bytes and absent when unattributed.
+export type PerfDisk = {
+  volume: string;
+  dirs: string[];
+  total_bytes: number;
+  free_bytes: number;
+  read_bytes?: number;
+  write_bytes?: number;
+};
 export type PerfPoint = {
   t: string;
   cpu_util_pct: number;
@@ -382,6 +404,8 @@ export type PerfPoint = {
   system_power_w: number | null;
   // Nullable CPU package temperature in degrees Celsius. null = not measured.
   cpu_temp_c: number | null;
+  // Per-volume disk telemetry of the storage/install directories; [] when none.
+  disks: PerfDisk[];
 };
 export type PerfHistory = { points: PerfPoint[]; from: string; to: string };
 
@@ -792,6 +816,18 @@ export function serversApi(fetcher: Fetcher) {
         { onOpen: () => onStatus?.('open'), onError: () => onStatus?.('error') },
       ),
     servers: () => request<{ data: PortalServer[] }>(fetcher, '/api/portal/servers'),
+    // The servers carrying the storage role the caller may see (same response
+    // shape as servers()).
+    listStorageServers: () =>
+      request<{ data: PortalServer[] }>(fetcher, '/api/portal/storage-servers'),
+    // Replaces a server's roles. 409 server.role_in_use (ai role with
+    // applications), 403 server.role_right_missing, 400 server.roles_empty /
+    // server.role_unknown.
+    setServerRoles: (id: string, roles: ServerRole[]) =>
+      request<PortalServer>(fetcher, `/api/portal/servers/${encodeURIComponent(id)}/roles`, {
+        method: 'PUT',
+        body: { roles },
+      }),
     createServer: (body: CreateServerRequest) =>
       request<CreateServerResponse>(fetcher, '/api/portal/servers', { method: 'POST', body }),
     updateServer: (id: string, body: UpdateServerRequest) =>
@@ -809,10 +845,17 @@ export function serversApi(fetcher: Fetcher) {
     // spec 2026-08-10): system scope -> every admin-tier group; anyone else ->
     // the groups they own or co-manage with can_manage_servers. Drives the
     // create-server / linkage-editor picker.
-    serverAdminGroupCandidates: () =>
+    // roles names the roles the server will carry (omitted = ai): the candidates
+    // are the groups whose managers hold the right of every role.
+    serverAdminGroupCandidates: (roles?: ServerRole[]) =>
       request<{ data: AdminGroupCandidate[] }>(
         fetcher,
-        '/api/portal/server-admin-group-candidates',
+        // ai only (or nothing) is the backend's default: leave the URL untouched.
+        `/api/portal/server-admin-group-candidates${
+          roles && roles.length > 0 && roles.join(',') !== 'ai'
+            ? buildQueryString({ roles: roles.join(',') })
+            : ''
+        }`,
       ).then((r) => r.data),
     // Replaces a server's linked admin-group set (Phase B, spec 2026-08-10).
     // >=1 group required; every chosen group must share one parent

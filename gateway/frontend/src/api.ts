@@ -31,6 +31,7 @@ import { vendorAccountGroupsApi } from './api/vendorAccountGroups';
 import { voiceChatApi } from './api/voiceChat';
 import { rpcMembersApi } from './api/rpcMembers';
 import { binariesApi } from './api/binaries';
+import { storageApi } from './api/storage';
 
 export { PortalApiError, buildQueryString } from './api/transport';
 
@@ -54,6 +55,8 @@ export * from './api/voiceChat';
 export * from './api/rpcMembers';
 export * from './api/binaries';
 export * from './api/gpus';
+export * from './api/storage';
+export * from './api/storageUpload';
 
 export function createPortalApi(fetcher: Fetcher = fetch) {
   return {
@@ -76,6 +79,7 @@ export function createPortalApi(fetcher: Fetcher = fetch) {
     ...voiceChatApi(fetcher),
     ...rpcMembersApi(fetcher),
     ...binariesApi(fetcher),
+    ...storageApi(fetcher),
   };
 }
 

@@ -158,6 +158,10 @@ var migrations = []migration{
 	{version: 123, name: "vendor_cost_limits", up: migration123Up},
 	{version: 124, name: "usage_events_session_index", up: migration124Up},
 	{version: 125, name: "model_mapping_reasoning", up: migration125Up},
+	{version: 126, name: "storage_servers_foundation", up: migration126Up},
+	{version: 127, name: "server_telemetry_samples_disks", up: migration127Up},
+	{version: 128, name: "storage_catalog", up: migration128Up},
+	{version: 129, name: "server_installed_packages", up: migration129Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5500,4 +5504,157 @@ func migration125Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		source text not null,
 		checked_at `+dl.timestampType()+` not null
 	)`)
+}
+
+// migration126Up lays the storage-servers foundation. ai_servers.roles is the
+// comma-joined role list in canonical order (ai, storage), defaulting to 'ai'
+// so every existing row reads back as an AI server only.
+// user_group_managers.can_manage_storage_servers is the co-manager right over
+// storage-role servers; unlike the older can_manage_* flags it defaults to 0
+// (a new write right is granted explicitly). resource_group_storage_provisions
+// is the storage-access set of a resource group, shaped exactly like
+// resource_group_provisions (migration 55) but a separate table: storage
+// access never grants routing and routing provisions never grant storage.
+func migration126Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := addColumnIfMissing(ctx, tx, dl, "ai_servers", "roles text not null default 'ai'"); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(ctx, tx, dl, "user_group_managers", "can_manage_storage_servers integer not null default 0"); err != nil {
+		return err
+	}
+	for _, stmt := range []string{
+		`create table if not exists resource_group_storage_provisions (
+			resource_group_id text not null,
+			target_kind text not null,
+			target_id text not null,
+			created_at ` + dl.timestampType() + ` not null,
+			unique(resource_group_id, target_kind, target_id),
+			foreign key(resource_group_id) references resource_groups(id) on delete cascade
+		)`,
+		`create index if not exists idx_rg_storage_provisions_kind_target
+			on resource_group_storage_provisions(target_kind, target_id)`,
+	} {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration127Up adds the disk telemetry of a sample (per-volume capacity, free
+// space and I/O counters of the agent's storage/install volumes) as a JSON
+// column next to gpus_json/net_json. Existing rows read back as no disks.
+func migration127Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "server_telemetry_samples", "disks_json text not null default '[]'")
+}
+
+// migration128Up lays the storage catalog. storage_packages is the gateway-held
+// catalog of packages on storage servers (unique per server, kind, category,
+// name and version; sizes are bigint for multi-hundred-GiB models, ADR-005);
+// storage_package_files lists a ready package's files and cascades with it.
+// storage_jobs persists transfer jobs and deliberately has no foreign keys:
+// the history (with its package snapshot) outlives both packages and servers.
+// server_transfer_capabilities keeps each agent's reported storage/install
+// capability documents verbatim.
+func migration128Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	for _, stmt := range []string{
+		`create table if not exists storage_packages (
+			id text primary key,
+			server_id text not null references ai_servers(id) on delete cascade,
+			kind text not null,
+			category text not null default '',
+			name text not null,
+			version text not null,
+			archive_format text not null default '',
+			source text not null default 'upload',
+			hf_repo text not null default '',
+			hf_revision text not null default '',
+			state text not null,
+			error text not null default '',
+			entries_json text not null default '',
+			created_by text not null default '',
+			size_bytes bigint not null default 0,
+			unpacked_bytes bigint not null default 0,
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null,
+			unique(server_id, kind, category, name, version)
+		)`,
+		`create table if not exists storage_package_files (
+			package_id text not null references storage_packages(id) on delete cascade,
+			rel_path text not null,
+			size bigint not null default 0,
+			sha256 text not null default '',
+			hf_path text not null default '',
+			unique(package_id, rel_path)
+		)`,
+		`create table if not exists storage_jobs (
+			id text primary key,
+			kind text not null,
+			state text not null,
+			initiated_by text not null default '',
+			source_server_id text not null default '',
+			target_server_id text not null default '',
+			package_id text not null default '',
+			package_snapshot text not null default '',
+			secret_sealed text not null default '',
+			error_code text not null default '',
+			error_message text not null default '',
+			result_json text not null default '',
+			bytes_total bigint not null default 0,
+			created_at ` + ts + ` not null,
+			started_at ` + ts + `,
+			finished_at ` + ts + `,
+			expires_at ` + ts + `
+		)`,
+		`create index if not exists idx_storage_jobs_source on storage_jobs(source_server_id, created_at)`,
+		`create index if not exists idx_storage_jobs_target on storage_jobs(target_server_id, created_at)`,
+		`create index if not exists idx_storage_jobs_state on storage_jobs(state)`,
+		`create table if not exists server_transfer_capabilities (
+			server_id text primary key references ai_servers(id) on delete cascade,
+			storage_json text not null default '',
+			install_json text not null default '',
+			updated_at ` + ts + ` not null
+		)`,
+	} {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration129Up adds the installed-package inventory of AI servers and the
+// finished-copy index. server_installed_packages holds what each agent reports
+// from its install ledger (feature runtime_installed_binaries): keyed per
+// server by the copy job that installed the package, cascading with the
+// server, with the package digest the gateway compares on copy creation.
+// storage_jobs(kind, finished_at) serves StorageCopyJobsFinishedSince, which
+// filters by kind and a finish time.
+func migration129Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	for _, stmt := range []string{
+		`create table if not exists server_installed_packages (
+			server_id text not null references ai_servers(id) on delete cascade,
+			install_job_id text not null,
+			package_id text not null default '',
+			kind text not null,
+			category text not null default '',
+			name text not null,
+			version text not null default '',
+			digest text not null,
+			path text not null,
+			files integer not null,
+			bytes bigint not null,
+			installed_at ` + ts + ` not null,
+			primary key (server_id, install_job_id)
+		)`,
+		`create index if not exists idx_server_installed_packages_coords on server_installed_packages(server_id, kind, category, name, version)`,
+		`create index if not exists idx_storage_jobs_kind_finished on storage_jobs(kind, finished_at)`,
+	} {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }

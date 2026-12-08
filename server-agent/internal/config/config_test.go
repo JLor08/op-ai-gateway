@@ -1166,6 +1166,40 @@ func TestRuntimeAllowBinaryDirsResolution(t *testing.T) {
 	}
 }
 
+// TestLoadRuntimeAllowInstalledBinaries proves the installed-binaries opt-in
+// follows the no-flag env > file > default(false) precedence of resolveBool,
+// and that it has no flag form (ADR-024: only the agent's own file or
+// environment can turn it on).
+func TestLoadRuntimeAllowInstalledBinaries(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noenv := func(string) string { return "" }
+	envOf := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES" {
+				return v
+			}
+			return ""
+		}
+	}
+
+	if cfg, err := Load(base, noenv); err != nil || cfg.RuntimeAllowInstalledBinaries {
+		t.Fatalf("default = %v (err %v), want false", cfg.RuntimeAllowInstalledBinaries, err)
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","runtime_allow_installed_binaries":true}`)
+	if cfg, err := Load([]string{"-config", path}, noenv); err != nil || !cfg.RuntimeAllowInstalledBinaries {
+		t.Fatalf("file = %v (err %v), want true", cfg.RuntimeAllowInstalledBinaries, err)
+	}
+	if cfg, err := Load(base, envOf("true")); err != nil || !cfg.RuntimeAllowInstalledBinaries {
+		t.Fatalf("env = %v (err %v), want true", cfg.RuntimeAllowInstalledBinaries, err)
+	}
+	if cfg, err := Load([]string{"-config", path}, envOf("false")); err != nil || cfg.RuntimeAllowInstalledBinaries {
+		t.Fatalf("env-over-file = %v (err %v), want false (env > file)", cfg.RuntimeAllowInstalledBinaries, err)
+	}
+	if _, err := Load(append(base, "-runtime-allow-installed-binaries"), noenv); err == nil {
+		t.Fatal("a flag form was accepted; the opt-in must be file or environment only")
+	}
+}
+
 // TestRuntimeCachePathPrecedence proves flag > env > file > the
 // next-to-binary default for RuntimeCachePath, mirroring the defaultConfigName
 // precedent (TestExplicitMissingConfigErrors's use of the executable() seam).
@@ -2416,5 +2450,356 @@ func TestRuntimeAllowedLogDirsWarnings(t *testing.T) {
 	// runtime_allowed_dirs behaviour is unchanged: a relative entry is silent.
 	if got := runtimeAllowlistWarnings(Config{RuntimeAllowedDirs: []string{"rel/dir"}}, nil, func(string) string { return "" }); len(got) != 0 {
 		t.Errorf("runtime_allowed_dirs relative entry warned: %v", got)
+	}
+}
+
+func TestLoadStorageAndInstallDirs(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noEnv := func(string) string { return "" }
+
+	cfg, err := Load(base, noEnv)
+	if err != nil {
+		t.Fatalf("Load(absent): %v", err)
+	}
+	if dirs := cfg.DiskDirs(); len(dirs) != 0 {
+		t.Errorf("DiskDirs() with nothing configured = %v, want none", dirs)
+	}
+
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x",
+		"storage_binaries_dir":"/srv/sb","storage_models_dir":"/srv/sm",
+		"install_binaries_dir":"/opt/ib","install_models_dir":"/opt/im"}`)
+	cfg, err = Load([]string{"-config", path}, noEnv)
+	if err != nil {
+		t.Fatalf("Load(file): %v", err)
+	}
+	want := []DiskDir{
+		{Kind: "storage_binaries", Path: "/srv/sb"},
+		{Kind: "storage_models", Path: "/srv/sm"},
+		{Kind: "install_binaries", Path: "/opt/ib"},
+		{Kind: "install_models", Path: "/opt/im"},
+	}
+	if got := cfg.DiskDirs(); !reflect.DeepEqual(got, want) {
+		t.Errorf("DiskDirs() = %v, want %v", got, want)
+	}
+
+	// Env beats the file and is trimmed; only configured kinds are listed.
+	env := map[string]string{
+		"OP_AGENT_STORAGE_MODELS_DIR":   " /env/sm ",
+		"OP_AGENT_INSTALL_BINARIES_DIR": "/env/ib",
+	}
+	cfg, err = Load(base, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load(env): %v", err)
+	}
+	want = []DiskDir{
+		{Kind: "storage_models", Path: "/env/sm"},
+		{Kind: "install_binaries", Path: "/env/ib"},
+	}
+	if got := cfg.DiskDirs(); !reflect.DeepEqual(got, want) {
+		t.Errorf("DiskDirs(env) = %v, want %v", got, want)
+	}
+	cfg, err = Load([]string{"-config", path}, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load(both): %v", err)
+	}
+	if cfg.StorageModelsDir != "/env/sm" || cfg.StorageBinariesDir != "/srv/sb" {
+		t.Errorf("env must win per key: %+v", cfg)
+	}
+}
+
+func TestValidateRejectsRelativeStorageDir(t *testing.T) {
+	abs := t.TempDir()
+	for name, set := range map[string]func(*Config){
+		"storage_binaries_dir": func(c *Config) { c.StorageBinariesDir = "rel/dir" },
+		"storage_models_dir":   func(c *Config) { c.StorageModelsDir = "rel/dir" },
+		"install_binaries_dir": func(c *Config) { c.InstallBinariesDir = "rel/dir" },
+		"install_models_dir":   func(c *Config) { c.InstallModelsDir = "rel/dir" },
+	} {
+		c := Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+			StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("%s: baseline Validate: %v", name, err)
+		}
+		set(&c)
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: Validate() = %v, want an error naming the setting", name, err)
+		}
+		st, in := filepath.Join(abs, "storage"), filepath.Join(abs, "install")
+		c.StorageBinariesDir, c.StorageModelsDir, c.InstallBinariesDir, c.InstallModelsDir = st, st, in, in
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: absolute dirs rejected: %v", name, err)
+		}
+	}
+}
+
+func TestValidateRejectsOverlappingStorageAndInstallDirs(t *testing.T) {
+	base := func() Config {
+		return Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+			StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		}
+	}
+	root := t.TempDir()
+	p := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	refused := map[string]struct {
+		set  func(*Config)
+		keys [2]string
+	}{
+		"models equal": {func(c *Config) { c.StorageModelsDir, c.InstallModelsDir = p("m"), p("m") }, [2]string{"storage_models_dir", "install_models_dir"}},
+		"binaries equal after Clean": {func(c *Config) {
+			c.StorageBinariesDir, c.InstallBinariesDir = p("b"), p("x", "..", "b")+string(filepath.Separator)
+		}, [2]string{"storage_binaries_dir", "install_binaries_dir"}},
+		"cross kinds equal":         {func(c *Config) { c.StorageModelsDir, c.InstallBinariesDir = p("d"), p("d") }, [2]string{"storage_models_dir", "install_binaries_dir"}},
+		"install inside storage":    {func(c *Config) { c.StorageModelsDir, c.InstallModelsDir = p("s"), p("s", "inst") }, [2]string{"storage_models_dir", "install_models_dir"}},
+		"storage inside install":    {func(c *Config) { c.StorageBinariesDir, c.InstallModelsDir = p("i", "s"), p("i") }, [2]string{"storage_binaries_dir", "install_models_dir"}},
+		"install nested in install": {func(c *Config) { c.InstallModelsDir, c.InstallBinariesDir = p("i"), p("i", ".staging", "b") }, [2]string{"install_binaries_dir", "install_models_dir"}},
+		"storage nested in storage": {func(c *Config) { c.StorageModelsDir, c.StorageBinariesDir = p("s"), p("s", "bin") }, [2]string{"storage_binaries_dir", "storage_models_dir"}},
+	}
+	for name, tc := range refused {
+		c := base()
+		tc.set(&c)
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.keys[0]) || !strings.Contains(err.Error(), tc.keys[1]) {
+			t.Errorf("%s: Validate() = %v, want an error naming %v", name, err, tc.keys)
+		}
+	}
+	accepted := map[string]func(*Config){
+		"separate":                   func(c *Config) { c.StorageModelsDir, c.InstallModelsDir = p("s"), p("i") },
+		"sibling with shared prefix": func(c *Config) { c.StorageModelsDir, c.InstallModelsDir = p("models"), p("models-installed") },
+		"install dirs equal":         func(c *Config) { c.InstallModelsDir, c.InstallBinariesDir = p("i"), p("i") },
+		"storage dirs equal":         func(c *Config) { c.StorageModelsDir, c.StorageBinariesDir = p("s"), p("s") },
+	}
+	for name, set := range accepted {
+		c := base()
+		set(&c)
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: Validate() = %v", name, err)
+		}
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		c := base()
+		c.StorageModelsDir, c.InstallModelsDir = p("Models"), p("models")
+		if err := c.Validate(); err == nil {
+			t.Error("case-folded equal dirs accepted on a case-insensitive platform")
+		}
+	}
+}
+
+func TestLoadStorageServerSettings(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noEnv := func(string) string { return "" }
+
+	cfg, err := Load(base, noEnv)
+	if err != nil {
+		t.Fatalf("Load(defaults): %v", err)
+	}
+	if cfg.StorageListen != "" || cfg.StorageListenPort != 8700 ||
+		cfg.StorageHFTokenEnv != "" || cfg.StorageHFEndpoint != "https://huggingface.co" ||
+		cfg.StorageMaxConcurrentTransfers != 2 || cfg.StorageMaxTransferMbps != 0 {
+		t.Errorf("defaults = %+v", cfg)
+	}
+	if cfg.StorageConfigured() {
+		t.Errorf("StorageConfigured() with no dir = true")
+	}
+
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x",
+		"storage_models_dir":"/srv/sm",
+		"storage_listen":"10.0.0.5","storage_listen_port":9100,
+		"storage_hf_token_env":"HF_TOKEN","storage_hf_endpoint":"https://hf.example",
+		"storage_max_concurrent_transfers":4,"storage_max_transfer_mbps":250}`)
+	cfg, err = Load([]string{"-config", path}, noEnv)
+	if err != nil {
+		t.Fatalf("Load(file): %v", err)
+	}
+	if cfg.StorageListen != "10.0.0.5" || cfg.StorageListenPort != 9100 ||
+		cfg.StorageHFTokenEnv != "HF_TOKEN" || cfg.StorageHFEndpoint != "https://hf.example" ||
+		cfg.StorageMaxConcurrentTransfers != 4 || cfg.StorageMaxTransferMbps != 250 {
+		t.Errorf("file = %+v", cfg)
+	}
+	if !cfg.StorageConfigured() {
+		t.Errorf("StorageConfigured() with a models dir = false")
+	}
+	if got, want := cfg.TransferCachePath(), filepath.Join(filepath.Dir(cfg.RuntimeCachePath), "server-agent-transfers.cache.json"); got != want {
+		t.Errorf("TransferCachePath() = %q, want %q", got, want)
+	}
+
+	env := map[string]string{
+		"OP_AGENT_STORAGE_LISTEN":                   " 127.0.0.1 ",
+		"OP_AGENT_STORAGE_LISTEN_PORT":              "9200",
+		"OP_AGENT_STORAGE_HF_TOKEN_ENV":             "MY_HF",
+		"OP_AGENT_STORAGE_HF_ENDPOINT":              "http://mirror.local",
+		"OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS": "8",
+		"OP_AGENT_STORAGE_MAX_TRANSFER_MBPS":        "10",
+	}
+	cfg, err = Load([]string{"-config", path}, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load(env): %v", err)
+	}
+	if cfg.StorageListen != "127.0.0.1" || cfg.StorageListenPort != 9200 ||
+		cfg.StorageHFTokenEnv != "MY_HF" || cfg.StorageHFEndpoint != "http://mirror.local" ||
+		cfg.StorageMaxConcurrentTransfers != 8 || cfg.StorageMaxTransferMbps != 10 {
+		t.Errorf("env = %+v", cfg)
+	}
+}
+
+func TestValidateRejectsBadStorageSettings(t *testing.T) {
+	good := func() Config {
+		return Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second,
+			Transport: TransportWebSocket, CertMode: CertModeOff, StorageModelsDir: "/srv/sm",
+			StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		}
+	}
+	if err := good().Validate(); err != nil {
+		t.Fatalf("baseline Validate: %v", err)
+	}
+	for name, set := range map[string]func(*Config){
+		"storage_listen_port":              func(c *Config) { c.StorageListenPort = 0 },
+		"storage_max_concurrent_transfers": func(c *Config) { c.StorageMaxConcurrentTransfers = 17 },
+		"storage_max_transfer_mbps":        func(c *Config) { c.StorageMaxTransferMbps = -1 },
+		"storage_hf_token_env":             func(c *Config) { c.StorageHFTokenEnv = "1BAD" },
+		"storage_hf_endpoint":              func(c *Config) { c.StorageHFEndpoint = "ftp://x" },
+	} {
+		c := good()
+		set(&c)
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: Validate() = %v, want an error naming the setting", name, err)
+		}
+	}
+	for name, set := range map[string]func(*Config){
+		"port 65535": func(c *Config) { c.StorageListenPort = 65535 },
+		"conc 16":    func(c *Config) { c.StorageMaxConcurrentTransfers = 16 },
+		"mbps 100":   func(c *Config) { c.StorageMaxTransferMbps = 100 },
+		"token env":  func(c *Config) { c.StorageHFTokenEnv = "_HF_token9" },
+		"http endpt": func(c *Config) { c.StorageHFEndpoint = "http://10.0.0.1:8080" },
+	} {
+		c := good()
+		set(&c)
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: rejected: %v", name, err)
+		}
+	}
+}
+
+func TestLoadRejectsExplicitZeroStorageSettings(t *testing.T) {
+	noEnv := func(string) string { return "" }
+	for key, env := range map[string]string{
+		"storage_listen_port":              "OP_AGENT_STORAGE_LISTEN_PORT",
+		"storage_max_concurrent_transfers": "OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS",
+	} {
+		path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","`+key+`":0}`)
+		if _, err := Load([]string{"-config", path}, noEnv); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("file %s=0: err = %v, want an error naming the setting", key, err)
+		}
+		base := []string{"-gateway-url=https://gw.example", "-token=x"}
+		if _, err := Load(base, func(k string) string {
+			if k == env {
+				return "0"
+			}
+			return ""
+		}); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("env %s=0: err = %v, want an error naming the setting", key, err)
+		}
+		// A malformed env value falls through (resolveInt behaviour) to the default.
+		cfg, err := Load(base, func(k string) string {
+			if k == env {
+				return "abc"
+			}
+			return ""
+		})
+		if err != nil || (cfg.StorageListenPort != 8700 || cfg.StorageMaxConcurrentTransfers != 2) {
+			t.Errorf("env %s=abc: cfg ports %d/%d err %v, want defaults", key, cfg.StorageListenPort, cfg.StorageMaxConcurrentTransfers, err)
+		}
+	}
+}
+
+func TestValidateStorageEndpointNeverEchoesCredentials(t *testing.T) {
+	for name, ep := range map[string]string{
+		"userinfo": "https://user:s3cr3t@hf.example",
+		"query":    "https://hf.example/?token=s3cr3t",
+		"fragment": "https://hf.example/#s3cr3t",
+	} {
+		c := Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second,
+			Transport: TransportWebSocket, CertMode: CertModeOff, StorageHFEndpoint: ep,
+		}
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "storage_hf_endpoint") || strings.Contains(err.Error(), "s3cr3t") {
+			t.Errorf("%s: Validate() = %v, want a setting-named error without the secret", name, err)
+		}
+	}
+}
+
+func TestValidateChecksConcurrencyForInstallOnly(t *testing.T) {
+	c := Config{GatewayURL: "https://gw.example", Token: "t", Interval: time.Second, InstallBinariesDir: "/x", StorageMaxConcurrentTransfers: 99}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "storage_max_concurrent_transfers") {
+		t.Fatalf("Validate = %v, want the concurrency error for an install-only config", err)
+	}
+}
+
+func TestLedgerPathInsideInstallDirRejected(t *testing.T) {
+	root := t.TempDir()
+	p := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	base := func() Config {
+		return Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+			StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+			RuntimeCachePath: p("state", "server-agent-runtime.cache.json"),
+		}
+	}
+	if got, want := base().InstallLedgerPath(), p("state", "server-agent-install-ledger.json"); got != want {
+		t.Fatalf("InstallLedgerPath = %q, want %q", got, want)
+	}
+	refused := map[string]func(*Config){
+		"install_binaries_dir": func(c *Config) { c.InstallBinariesDir = p("state") },
+		"install_models_dir":   func(c *Config) { c.InstallModelsDir = p("state") },
+		"storage_binaries_dir": func(c *Config) { c.StorageBinariesDir = p() },
+		"storage_models_dir":   func(c *Config) { c.StorageModelsDir = p("state", "..", "state") },
+	}
+	for name, set := range refused {
+		c := base()
+		set(&c)
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "install ledger path") || !strings.Contains(err.Error(), "lies inside "+name) {
+			t.Errorf("%s: Validate() = %v", name, err)
+		}
+		if err != nil && strings.Contains(err.Error(), root) {
+			t.Errorf("%s: error names a path: %v", name, err)
+		}
+	}
+	for name, set := range map[string]func(*Config){
+		"sibling dirs":  func(c *Config) { c.InstallBinariesDir, c.StorageModelsDir = p("bins"), p("store") },
+		"shared prefix": func(c *Config) { c.InstallBinariesDir = p("state-bins") },
+		"none":          func(c *Config) {},
+	} {
+		c := base()
+		set(&c)
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestLedgerPathMustBeAbsoluteWithInstallDir(t *testing.T) {
+	root := t.TempDir()
+	c := Config{
+		GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+		StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		InstallBinariesDir: filepath.Join(root, "bins"), RuntimeCachePath: "relative.cache.json",
+	}
+	err := c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "install ledger path") || strings.Contains(err.Error(), "relative.cache") {
+		t.Fatalf("Validate = %v", err)
+	}
+	// Case-folded containment on case-insensitive platforms.
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		c.RuntimeCachePath = filepath.Join(root, "State", "rt.json")
+		c.InstallBinariesDir = filepath.Join(root, "state")
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "lies inside install_binaries_dir") {
+			t.Fatalf("case-folded: %v", err)
+		}
 	}
 }

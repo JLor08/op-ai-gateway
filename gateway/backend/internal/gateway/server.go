@@ -301,6 +301,10 @@ type ServerDeps struct {
 	// correct default for any Server built without cmd/gateway (e.g. a bare
 	// test Server) -- there is nothing to wire in that case.
 	SetRuntimeConfigChangedHook func(func(serverID string))
+	// SetTransferDocumentChangedHook is the same wiring conduit for the transfer
+	// document: portal.Service.SetTransferDocumentChangedHook, called once by
+	// cmd/gateway with the Server's PushTransferDocument.
+	SetTransferDocumentChangedHook func(func(serverID string))
 	// SetBenchmarkReservationHook is the same wiring conduit for the other
 	// direction of the same construction-order gap: it is
 	// portal.Service.SetBenchmarkReservationHook itself, called ONCE by
@@ -915,6 +919,17 @@ type Server struct {
 	// speculationSeenMu above, so a Server built directly (bypassing New)
 	// pushes through it too.
 	runtimePush runtimeConfigPusher
+
+	// transferPush runs PushTransferDocument, one worker per server, like
+	// runtimePush; storageProgress keeps the live progress of storage jobs.
+	// Both are usable at their zero value.
+	transferPush    runtimeConfigPusher
+	storageProgress storageProgressRegistry
+
+	// storageListener relays upload chunks to storage listeners; built on
+	// first use (storageListenerClient), or set beforehand by a test.
+	storageListenerOnce sync.Once
+	storageListener     *storageListenerClient
 
 	// settingsVolatile mirrors ServerDeps.SettingsVolatile — the volatile flag the
 	// subscription dispatch path passes to vendorauth.SealTokenSet when it reseals
@@ -1844,6 +1859,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/voice-chat", s.handleVoiceChat)
 	s.mux.HandleFunc("/api/portal/model-group-servers", s.handlePortalModelGroupServers)
 	s.mux.HandleFunc("/api/portal/servers", s.handlePortalServers)
+	s.mux.HandleFunc("/api/portal/storage-servers", s.handlePortalStorageServers)
+	s.mux.HandleFunc("/api/portal/storage-servers/", s.handlePortalStorageServerItem)
+	s.mux.HandleFunc("/api/portal/storage-jobs/", s.handlePortalStorageJobItem)
 	s.mux.HandleFunc("/api/portal/servers/", s.handlePortalServerItem)
 	s.mux.HandleFunc("/api/portal/vendor-accounts", s.handlePortalVendorAccounts)
 	s.mux.HandleFunc("/api/portal/me/vendor-limits", s.handlePortalMyVendorLimits)
@@ -1962,6 +1980,8 @@ func (s *Server) routes() {
 		{"/api/agent/v1/features", s.handleAgentFeatures, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 		{"/api/agent/v1/runtime-config", s.handleAgentRuntimeConfig, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 		{"/api/agent/v1/runtime-report", s.handleAgentRuntimeReport, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
+		{"/api/agent/v1/transfers", s.handleAgentTransfers, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
+		{"/api/agent/v1/transfer-report", s.handleAgentTransferReport, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 	}
 	for _, rt := range agentRoutes {
 		s.mux.HandleFunc(rt.path, s.gatedAgentRoute(rt.handler, rt.gate, rt.message))

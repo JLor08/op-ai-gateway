@@ -103,3 +103,49 @@ func TestCollectOnceOmitsTheETagKeyWhenNothingIsAcknowledged(t *testing.T) {
 		})
 	}
 }
+
+// fakeDisks is a DiskCollector that records the directories it was asked about.
+type fakeDisks struct{ got []sample.DiskDir }
+
+func (f *fakeDisks) Collect(_ context.Context, dirs []sample.DiskDir) []sample.Disk {
+	f.got = dirs
+	return []sample.Disk{{Volume: "/srv", Dirs: []string{dirs[0].Kind}, TotalBytes: 10, FreeBytes: 4}}
+}
+
+// TestCollectOnceAttachesDisksOnlyWhenDirsAreConfigured pins that disk
+// telemetry is absent (no key, no collector call) without configured
+// directories and carries the volume entries with them.
+func TestCollectOnceAttachesDisksOnlyWhenDirsAreConfigured(t *testing.T) {
+	// No directories: the collector is never asked and the key is absent.
+	d := &fakeDisks{}
+	poster := &capturePoster{}
+	a := NewFromDeps(config.Config{Interval: time.Hour}, Deps{Poster: poster, Disks: d})
+	a.collectOnce(context.Background())
+	got := poster.first()
+	if got == nil {
+		t.Fatal("no sample posted")
+	}
+	if d.got != nil || got.Disks != nil {
+		t.Errorf("disks collected without configured dirs: asked=%v sample=%v", d.got, got.Disks)
+	}
+
+	// Configured directory: the entries ride on the sample.
+	d = &fakeDisks{}
+	poster = &capturePoster{}
+	cfg := config.Config{Interval: time.Hour, StorageModelsDir: "/srv/models"}
+	a = NewFromDeps(cfg, Deps{Poster: poster, Disks: d})
+	a.collectOnce(context.Background())
+	got = poster.first()
+	if got == nil || len(got.Disks) != 1 || got.Disks[0].Volume != "/srv" {
+		t.Fatalf("sample disks = %+v", got)
+	}
+	if len(d.got) != 1 || d.got[0].Kind != "storage_models" || d.got[0].Path != "/srv/models" {
+		t.Errorf("collector asked about %v", d.got)
+	}
+
+	// Dirs configured but no collector wired: nothing is reported.
+	got, _ = collectOneSample(t, Deps{})
+	if got.Disks != nil {
+		t.Errorf("nil collector reported disks: %v", got.Disks)
+	}
+}

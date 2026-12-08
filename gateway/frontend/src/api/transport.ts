@@ -14,6 +14,13 @@ export class PortalApiError extends Error {
   // The agent feature a runtime.agent_feature_missing refusal names beside its
   // code (error.feature on the wire); undefined for every other error.
   feature?: string;
+  // Fields a relayed storage-listener answer keeps at its top level beside the
+  // error envelope: the bytes the listener holds (upload.offset_mismatch), its
+  // own error code (upload.session_failed) and the Retry-After header in
+  // seconds. Undefined for every other error.
+  receivedBytes?: number;
+  errorCode?: string;
+  retryAfterSeconds?: number;
 
   constructor(status: number, code: string, message: string, feature?: string) {
     super(message);
@@ -95,10 +102,16 @@ export function subscribeSSE(
 export async function request<T>(
   fetcher: Fetcher,
   path: string,
-  options: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
+  options: {
+    method?: string;
+    body?: unknown;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<T> {
   const headers: Record<string, string> = { ...options.headers };
   const init: RequestInit = { headers, credentials: 'include' };
+  if (options.signal) init.signal = options.signal;
   if (options.method) {
     init.method = options.method;
   }
@@ -127,6 +140,54 @@ export async function request<T>(
       typeof error?.feature === 'string' ? error.feature : undefined,
     );
   }
+  if (payload === null) {
+    throw new PortalApiError(response.status, 'request.invalid_response', 'invalid JSON response');
+  }
+  return payload as T;
+}
+
+// The PortalApiError of a failed raw-body request: the error envelope plus the
+// relayed top-level fields and the Retry-After hint.
+function rawBodyError(response: Response, payload: unknown): PortalApiError {
+  const error = isErrorPayload(payload) ? payload.error : undefined;
+  const fallbackCode = response.status === 413 ? 'request.body_too_large' : 'request.failed';
+  const err = new PortalApiError(
+    response.status,
+    error?.code ?? fallbackCode,
+    error?.message ?? (response.statusText || 'request failed'),
+  );
+  const top = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+  if (typeof top.received_bytes === 'number') err.receivedBytes = top.received_bytes;
+  if (typeof top.error_code === 'string' && top.error_code !== '') err.errorCode = top.error_code;
+  const retryAfter = Number(response.headers.get('Retry-After'));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) err.retryAfterSeconds = retryAfter;
+  return err;
+}
+
+// PUT/POST of a raw Blob body (an upload chunk). Sets the same session cookie
+// and X-OP-CSRF header as request<T>; the browser derives Content-Length from
+// the Blob. A failure throws a PortalApiError that also carries the relayed
+// top-level fields (received_bytes, error_code) and the Retry-After header, so
+// the upload engine can resync after an offset mismatch or honour the hint.
+export async function requestRawBody<T>(
+  fetcher: Fetcher,
+  path: string,
+  options: { method: string; body: Blob; signal?: AbortSignal; contentType?: string },
+): Promise<T> {
+  const headers: Record<string, string> = {
+    'X-OP-CSRF': '1',
+    'Content-Type': options.contentType ?? 'application/octet-stream',
+  };
+  const init: RequestInit = {
+    method: options.method,
+    headers,
+    credentials: 'include',
+    body: options.body,
+  };
+  if (options.signal) init.signal = options.signal;
+  const response = await fetcher(path, init);
+  const payload = await readJSON(response);
+  if (!response.ok) throw rawBodyError(response, payload);
   if (payload === null) {
     throw new PortalApiError(response.status, 'request.invalid_response', 'invalid JSON response');
   }

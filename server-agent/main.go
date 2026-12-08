@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -22,9 +23,13 @@ import (
 	"op-ai-server-agent/internal/client"
 	"op-ai-server-agent/internal/collector"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/helper"
 	"op-ai-server-agent/internal/hostpower"
+	"op-ai-server-agent/internal/install"
 	"op-ai-server-agent/internal/proxy"
+	"op-ai-server-agent/internal/storage"
+	"op-ai-server-agent/internal/transfer"
 	"slices"
 
 	// runtimectl is internal/runtime. main.go itself imports no stdlib
@@ -37,6 +42,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -119,7 +125,7 @@ func main() {
 	// interface wrapping a nil *trust.Refresher) when gateway-trust refresh is
 	// not configured -- see NewFromDeps's and New's docs on the
 	// typed-nil-interface trap this avoids.
-	deps := agent.Deps{Host: host, GPUs: gpus, Scraper: scraper, Loaded: loaded, Power: power, Temp: temp, CertSync: certInstaller}
+	deps := agent.Deps{Host: host, GPUs: gpus, Scraper: scraper, Loaded: loaded, Power: power, Temp: temp, Disks: collector.NewDiskCollector(), CertSync: certInstaller}
 	if trustRefresher != nil {
 		deps.TrustSync = trustRefresher
 	}
@@ -174,11 +180,28 @@ func main() {
 	// cfg.Validate and this process would have exited at startup
 	// otherwise.
 	featuresClient := runtimectl.NewFeaturesClient(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second))
+	// The install ledger records every package this agent installed; it
+	// lives in the agent's state directory (Validate keeps it out of the
+	// install/storage dirs). A corrupt file is an empty ledger. It is opened
+	// before the local policy because, under runtime_allow_installed_binaries,
+	// the policy verifies installed binaries against it.
+	var ledger *install.Ledger
+	if cfg.InstallConfigured() {
+		ledger = install.OpenLedger(cfg.InstallLedgerPath(), cfg.InstallBinariesDir, cfg.InstallModelsDir,
+			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
+	}
+	// The binary inventory lists (and, verified, probes) the ledger's
+	// executable files under exactly the condition the local policy may
+	// permit them: the same installedBinaryVerifier decision.
+	if installedBinaryVerifier(cfg, ledger) != nil {
+		deps.InstalledBinaries = ledger
+	}
 	localPolicy := runtimectl.LocalPolicy{
-		AllowedBinaries: cfg.RuntimeAllowedBinaries,
-		AllowedDirs:     cfg.RuntimeAllowedDirs,
-		AllowedLogDirs:  cfg.RuntimeAllowedLogDirs,
-		AllowBinaryDirs: cfg.RuntimeAllowBinaryDirs,
+		AllowedBinaries:   cfg.RuntimeAllowedBinaries,
+		AllowedDirs:       cfg.RuntimeAllowedDirs,
+		AllowedLogDirs:    cfg.RuntimeAllowedLogDirs,
+		AllowBinaryDirs:   cfg.RuntimeAllowBinaryDirs,
+		InstalledBinaries: installedBinaryVerifier(cfg, ledger),
 		WSL: runtimectl.WSLPolicy{
 			Exe:  cfg.RuntimeWSLExe,
 			User: cfg.RuntimeWSLUser,
@@ -348,10 +371,141 @@ func main() {
 		proxyManager.SetLocalUpstream(drv.LocalRouter)
 	}
 
+	// Storage-server and copy-target roles: the transfer driver exists only
+	// when a consumer does (the storage server, the installer, or both). Its
+	// gate is Agent.TransferGate, but the Agent is built after Deps, so the
+	// gate reads a late-bound pointer and stays closed until it is set.
+	var agentRef atomic.Pointer[agent.Agent]
+	var consumers []transfer.Consumer
+	// When both roles run on one host they share one space tracker, so
+	// neither overcommits a volume the other writes to.
+	var sharedSpace *diskspace.Reservations
+	if cfg.StorageConfigured() && cfg.InstallConfigured() {
+		sharedSpace = diskspace.NewReservations(diskspace.Free, diskspace.VolumeOf)
+	}
+	var storageSrv *storage.Server
+	if cfg.StorageConfigured() {
+		leaf := proxy.NewLeafHolder(cfg.CertDir)
+		var getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+		var leafLoaded func() bool
+		var reloadLeaf func() error
+		if cfg.CertDir != "" {
+			if err := leaf.Reload(); err != nil {
+				slog.Debug("storage: no gateway-issued leaf yet")
+			}
+			getCert, leafLoaded, reloadLeaf = leaf.GetCertificate, leaf.Loaded, leaf.Reload
+		}
+		// The listener's bind host follows the runtime router's rule
+		// (agent-runtime-manager §4.6): an explicit storage_listen wins, else
+		// the leaf's own mesh identity, else all interfaces (Start warns).
+		storageHost := cfg.StorageListen
+		if storageHost == "" && cfg.CertDir != "" {
+			storageHost = proxy.DeriveBindHost(cfg.CertDir)
+		}
+		srv, err := storage.New(storage.Options{
+			BinariesDir:     cfg.StorageBinariesDir,
+			ModelsDir:       cfg.StorageModelsDir,
+			ListenHost:      storageHost,
+			ListenPort:      cfg.StorageListenPort,
+			HFTokenEnv:      cfg.StorageHFTokenEnv,
+			HFEndpoint:      cfg.StorageHFEndpoint,
+			MaxConcurrent:   cfg.StorageMaxConcurrentTransfers,
+			MaxTransferMbps: cfg.StorageMaxTransferMbps,
+			GetCertificate:  getCert,
+			LeafLoaded:      leafLoaded,
+			ReloadLeaf:      reloadLeaf,
+			Reservations:    sharedSpace,
+		})
+		if err != nil {
+			// Degrade: the agent keeps its other roles.
+			slog.Error("storage server failed to start; continuing without the storage role", "error", err)
+		} else {
+			storageSrv = srv
+			defer storageSrv.Close()
+			consumers = append(consumers, storageSrv)
+			deps.Storage = storageSrv
+			deps.CertReloaders = append(deps.CertReloaders, storageSrv.ReloadCert)
+		}
+	}
+	if ledger != nil {
+		prewarmCtx, stopPrewarm := context.WithCancel(context.Background())
+		defer stopPrewarm()
+		// One goroutine prewarms the binary hash cache, woken by a
+		// latest-wins trigger (start, every 10 minutes) and by the ledger's
+		// committed set changing (an install committed, a package deleted).
+		prewarm := make(chan struct{}, 1)
+		ledgerChanged := ledger.Subscribe()
+		trigger := func() {
+			select {
+			case prewarm <- struct{}{}:
+			default:
+			}
+		}
+		inst, err := install.New(install.Options{
+			BinariesDir:            cfg.InstallBinariesDir,
+			ModelsDir:              cfg.InstallModelsDir,
+			MaxConcurrent:          cfg.StorageMaxConcurrentTransfers,
+			TLSConfig:              trustStore.ClientTLSConfig,
+			Free:                   diskspace.Free,
+			VolumeOf:               diskspace.VolumeOf,
+			Reservations:           sharedSpace,
+			AllowInstalledBinaries: cfg.RuntimeAllowInstalledBinaries,
+			// The installer records every install two-phase (Begin before
+			// the rename, Commit after it), deletes through the ledger and
+			// reports its committed records as the installed inventory.
+			Ledger: ledger,
+			// A delete refuses while an instance runs a package binary.
+			BinariesInUse: mgr.BinariesInUse,
+		})
+		if err != nil {
+			// Degrade: the agent keeps its other roles and offers no copies
+			// (no install block in the sample).
+			slog.Warn("installer failed to start; continuing without the copy-target role", "error", err)
+		} else {
+			defer inst.Close()
+			consumers = append(consumers, inst)
+			deps.Install = inst
+			go func() {
+				t := time.NewTicker(10 * time.Minute)
+				defer t.Stop()
+				for {
+					select {
+					case <-prewarmCtx.Done():
+						return
+					case <-prewarm:
+						ledger.Prewarm(prewarmCtx)
+					case <-ledgerChanged:
+						ledger.Prewarm(prewarmCtx)
+					case <-t.C:
+						trigger()
+					}
+				}
+			}()
+			trigger()
+		}
+	}
+	if len(consumers) > 0 {
+		transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), agentKey.Subkey(agentkey.PurposeTransferCache))
+		gate := func(ctx context.Context) bool {
+			ag := agentRef.Load()
+			return ag != nil && ag.TransferGate()(ctx)
+		}
+		deps.Transfers = transfer.NewDriver(transferSrc, gate, consumers...)
+	}
+
 	a := agent.NewFromDeps(cfg, deps)
+	agentRef.Store(a)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if storageSrv != nil {
+		// A bind failure degrades to "not listening" (reported in the storage
+		// capabilities); the agent keeps its other roles.
+		if err := storageSrv.Start(ctx); err != nil {
+			slog.Error("storage listener failed to start", "error", err)
+		}
+	}
 
 	slog.Info("server-agent starting",
 		"version", agent.Version,
@@ -469,6 +623,18 @@ func collectorNames(gpus []collector.GPUCollector) []string {
 		names = append(names, g.Name())
 	}
 	return names
+}
+
+// installedBinaryVerifier is the local policy's InstalledBinaries: the ledger
+// when the operator turned runtime_allow_installed_binaries on AND an install
+// binaries dir is configured AND the ledger opened; an untyped nil otherwise
+// (never a typed-nil interface, which Permit would take for a verifier and
+// call). Nothing the gateway sends reaches this decision (ADR-024).
+func installedBinaryVerifier(cfg config.Config, ledger *install.Ledger) runtimectl.InstalledBinaryVerifier {
+	if !cfg.RuntimeAllowInstalledBinaries || cfg.InstallBinariesDir == "" || ledger == nil {
+		return nil
+	}
+	return ledger
 }
 
 // runtimeGPUVendors lists every distinct recognised vendor among the detected
@@ -592,6 +758,11 @@ func resolvedConfigAttrs(cfg config.Config) []any {
 		"runtime_allowed_dirs", len(cfg.RuntimeAllowedDirs),
 		"runtime_allowed_log_dirs", len(cfg.RuntimeAllowedLogDirs),
 		"runtime_allow_binary_dirs", cfg.RuntimeAllowBinaryDirs,
+		"runtime_allow_installed_binaries", cfg.RuntimeAllowInstalledBinaries,
+		"storage_binaries_dir", cfg.StorageBinariesDir,
+		"storage_models_dir", cfg.StorageModelsDir,
+		"install_binaries_dir", cfg.InstallBinariesDir,
+		"install_models_dir", cfg.InstallModelsDir,
 		"vram_headroom_mb", cfg.VRAMHeadroomMB,
 		"host_ram_reserve_mb", cfg.HostRAMReserveMB,
 		"wsl_ram_reserve_mb", cfg.WSLRAMReserveMB,

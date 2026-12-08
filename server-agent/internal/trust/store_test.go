@@ -1711,3 +1711,31 @@ func TestStoreTLSInsecureOnlyWhenExplicit(t *testing.T) {
 	}
 	requireGET(t, insecure.HTTPClient(2*time.Second), srv.URL)
 }
+
+func TestClientTLSConfigUsesCurrentPool(t *testing.T) {
+	useSystemRoots(t)
+	root := newTestCA(t, "client-tls-root")
+	store, err := New(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.ClientTLSConfig("storage.example")
+	if cfg.ServerName != "storage.example" || cfg.MinVersion != tls.VersionTLS12 || cfg.RootCAs == nil {
+		t.Fatalf("config = %+v", cfg)
+	}
+	before := store.ClientTLSConfig("x")
+	if err := store.InstallManagedBundle(root.pem); err != nil {
+		t.Fatal(err)
+	}
+	after := store.ClientTLSConfig("x")
+	if before.RootCAs.Equal(after.RootCAs) {
+		t.Fatal("a config built after a root install must carry the new root")
+	}
+	// A handshake against a server signed by the installed root verifies.
+	srv := tlsServer(t, leafFor(t, root, []string{"storage.example"}, nil))
+	conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), store.ClientTLSConfig("storage.example"))
+	if err != nil {
+		t.Fatalf("dial with the current pool: %v", err)
+	}
+	conn.Close()
+}

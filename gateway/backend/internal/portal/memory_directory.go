@@ -842,6 +842,7 @@ type userGroupManagerEntry struct {
 	canManageServices       bool
 	canManageResources      bool
 	canManageVendorAccounts bool
+	canManageStorageServers bool // defaults to false (migration 126)
 	createdAt               time.Time
 }
 
@@ -854,7 +855,8 @@ func (m *MemoryDirectory) SetUserGroupManager(ctx context.Context, groupID, user
 	// Mirrors the SQL "on conflict (group_id, user_id) do nothing": an
 	// EXISTING row's permission flags are left untouched by a re-set; only a
 	// brand-new row picks up the "full co-manager rights" default (mirrors
-	// migration v48/v49/v51/v53/v90's `default 1` on all six columns).
+	// migration v48/v49/v51/v53/v90's `default 1` on the six older columns;
+	// canManageStorageServers is a newer write right and starts false).
 	if _, ok := m.managers[groupID][userID]; !ok {
 		m.managers[groupID][userID] = userGroupManagerEntry{
 			canManageUsers:          true,
@@ -911,6 +913,7 @@ func (m *MemoryDirectory) UserGroupManagerPerms(ctx context.Context, groupID str
 				CanManageServices:       e.canManageServices,
 				CanManageResources:      e.canManageResources,
 				CanManageVendorAccounts: e.canManageVendorAccounts,
+				CanManageStorageServers: e.canManageStorageServers,
 			},
 			createdAt: e.createdAt,
 		})
@@ -932,7 +935,7 @@ func (m *MemoryDirectory) UserGroupManagerPerms(ctx context.Context, groupID str
 // it updates an EXISTING co-manager row's permission flags and returns
 // ErrNotFound (never creates a row) when the group/user pair has none —
 // the memory-driver analog of a zero-rows-affected SQL UPDATE. perm.UserID
-// identifies the row; perm's six Can* flags are the new values.
+// identifies the row; perm's seven Can* flags are the new values.
 func (m *MemoryDirectory) SetUserGroupManagerPermissions(ctx context.Context, groupID string, perm store.UserGroupManagerPerm) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -950,6 +953,7 @@ func (m *MemoryDirectory) SetUserGroupManagerPermissions(ctx context.Context, gr
 	e.canManageServices = perm.CanManageServices
 	e.canManageResources = perm.CanManageResources
 	e.canManageVendorAccounts = perm.CanManageVendorAccounts
+	e.canManageStorageServers = perm.CanManageStorageServers
 	group[perm.UserID] = e
 	return nil
 }

@@ -922,12 +922,14 @@ flowchart TB
 
     OWN -->|"all 6 flags implicitly"| MGR
     MGR -->|"can_manage_servers"| SRV["server_admin_groups<br/>-> AI server(s)"]
+    MGR -->|"can_manage_storage_servers"| STO["server_admin_groups<br/>-> storage server(s)"]
     MGR -->|"can_manage_services"| SVC["service_admin_groups<br/>-> service account(s)"]
     MGR -->|"can_manage_resources"| RG["resource_group_admin_groups<br/>-> resource group(s)"]
     MGR -->|"can_manage_vendor_accounts"| VA["vendor_account_admin_groups<br/>-> vendor account(s)"]
     MGR -->|"can_manage_users"| USRS["users assignable<br/>into the group"]
 
     SRV -.->|"owner-equivalent,<br/>scoped to that resource"| ADS
+    STO -.->|"owner-equivalent,<br/>scoped to that resource"| ADS
     SVC -.->|"owner-equivalent,<br/>scoped to that resource"| ADS
     RG -.->|"owner-equivalent,<br/>scoped to that resource"| ADS
     VA -.->|"by share level,<br/>scoped to that account"| ADS
@@ -961,12 +963,108 @@ when the Load starter would authorize it. The same no-existence-leak collapsing 
 (a missing/forbidden target both surface as "not found") is reused for user
 management (`ManageableUserIDs`) and every resource type below.
 
+**Server roles and the infrastructure rule.** A server carries the role `ai`,
+`storage` or both, and each role has its own right (`can_manage_servers`,
+`can_manage_storage_servers`). The AI-side choke point above stays
+`authorizeServer`, which now also requires the `ai` role; `authorizeStorageServer`
+is its storage twin and `authorizeServerView` admits a holder of any carried
+role. The view gate serves only read-only server surfaces (the server DTO, ping,
+telemetry and hardware, the agent-token status); everything AI-side behind a server
+stays on `authorizeServer`, including the runtime status and runtime log streams,
+benchmark status and events and the running-benchmark list, so a storage-only manager
+of a dual-role server gets the stranger's 404 there (and subscribing to a log stream,
+which switches the agent's log output on, is never open to them). Server **infrastructure** (update, admin-group links, delete, energy
+config, agent-token generate/revoke, NetBird key, certificate and HTTPS-switch
+overrides, resource-group membership, role changes) goes through
+`authorizeServerInfra`: the caller needs the right of **every** role the server
+carries, otherwise 404 when none is held (no existence leak) or
+`403 server.role_right_missing` when only some are (agent-token generate and
+revoke answer it like every other infrastructure endpoint). A role change also
+refuses removing a role that is in use with `409 server.role_in_use`: `ai` while the
+server has applications, `storage` while the server is the source of a queued or
+running storage job (an upload, import or package delete, or a copy it serves).
+Owners and `system` always pass, and an `ai`-only server behaves exactly as before
+([Storage Servers §2](storage-servers.md#2-rights),
+[ADR-131](../09-architecture-decisions.md#adr-131--server-roles-and-the-per-role-infrastructure-rule)).
+Storage-access provisions on a resource group are a separate set that needs the
+storage right on a storage server in the group
+([ADR-132](../09-architecture-decisions.md#adr-132--storage-access-provisions-are-a-separate-set-and-never-grant-routing)).
+
+The package catalog of a storage server has a **view** tier below the manage right
+(`authorizeStorageCatalog`): a caller who reaches the server through a storage-access
+provision reads the catalog (`can_manage` false, the Hugging Face token indicator hidden)
+and nothing else, while every write and every job, upload and import route needs the storage
+right (`authorizeStorageManage`: 403 `storage.manage_forbidden` for a viewer, 404 for a
+stranger) ([Storage Servers §2](storage-servers.md#2-rights)). The storage listener of an
+agent is authorized by a **per-upload session secret** the browser never sees: the gateway
+holds it sealed, the agent only its SHA-256, and a bearer that does not hash to it is refused
+before any session state is revealed ([ADR-134](../09-architecture-decisions.md#adr-134--upload-bytes-stream-chunk-by-chunk-through-the-gateway-to-a-per-session-secret-storage-listener-and-are-never-stored-there)).
+
+**Copying a package onto an AI server** is authorized by a **triple** at job creation: the
+source storage server must be catalog-visible to the caller (`authorizeStorageCatalog`, else
+404), the package must be `ready`, and every target must pass `authorizeServer` (an `ai`-role
+server the caller manages; a target that fails it is that target's `server.not_found` result,
+never a request error). The job records the initiating user. **Cancel** is open to the source's
+storage manager (`authorizeStorageManage`) **or** any caller who passes `authorizeServer` on the
+target; others get the source's `404`, or `403 storage.manage_forbidden` for a viewer. The
+server-scope job list is behind `authorizeServer` of the target, and a caller who cannot see
+the source's catalog gets a **reduced** job (no source id, no source package id, no
+snapshot files or hashes, no free-text error). The storage-scope job list of a server
+lists only the jobs whose source it is; a copy **onto** a dual-role server from another
+storage server is an AI-side job and appears only in that server-scope list, so a
+storage-side manager never reads a hidden source's catalog data through it. On the wire a copy is authorized per job: the storage listener checks, in
+order, that the grant exists and has not expired, that the bearer hashes to the job's
+`secret_sha256` (constant time), that the remote IP is one of the grant's `requester_addrs`,
+and that the file is still what the grant says; the secret is sealed at rest on the gateway
+and in the target's transfer cache, and the target verifies every file against the gateway's
+manifest, never against the storage server
+([Storage Servers §16](storage-servers.md#16-copy-jobs),
+[ADR-135](../09-architecture-decisions.md#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)).
+
+**Installed packages on an AI server** are read and deleted behind `authorizeServer(target)`:
+whoever manages the AI server sees what its agent reports as installed and may delete it.
+A delete additionally needs the agent to declare **both** `runtime_installed_binaries` and
+`storage_target` (otherwise `409 storage.installed_packages_unsupported`): the first makes
+the installed inventory exist, the second is the gate of the document section the delete
+is delivered in, so a delete is never accepted for an agent that would not be handed it.
+The `delete_installed` job has no source, its outcome is accepted only from the target, and
+it is absent from every storage-scope job list. The agent removes only what its ledger lists,
+by byte-exact name, and refuses while a running instance uses a binary of the package
+([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)). Whether
+an installed binary may **run** is not a gateway right at all: only the agent-local
+`runtime_allow_installed_binaries` decides it
+([ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)).
+
+#### Storage servers: threats and defences
+
+The security summary of the storage-server feature
+([Storage Servers](storage-servers.md)):
+
+| Threat | Defence |
+|---|---|
+| Someone copies onto a server they do not manage | `authorizeServer(target)` at job creation; the job is bound to its target server; an invisible server is a `404` (as that target's result) |
+| Someone reads a storage server they may not see | A separate storage-access provision in resource groups, never coupled to routing ([ADR-132](../09-architecture-decisions.md#adr-132--storage-access-provisions-are-a-separate-set-and-never-grant-routing)); fail closed outside any resource group |
+| A third party pulls from a storage listener | A per-job secret bound to package, requesting server addresses and expiry, only its hash on the storage side; TLS, or plaintext only on the mesh or loopback |
+| A manipulated file at the storage server or in transit | The target verifies every file against the gateway catalog's SHA-256 before it becomes visible; the storage agent re-checks before serving; a binary's extraction must reproduce the catalogued listing exactly |
+| Path traversal through names or archive entries | Names are single validated segments; final paths are computed by the agent from its own config; archives are validated at ingest and again at extraction through an `os.Root` |
+| The gateway alone makes a new binary run | Impossible without the agent-local `runtime_allow_installed_binaries` opt-in, which no document can carry ([ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)) |
+| An installed binary, or a shared library or DLL beside it, is swapped or a file is planted later | The ledger hashes of **every** file of the package are checked before every start, and an unlisted file or link in the package refuses it. Precondition: the install directories are writable only by the agent's account; on Unix the agent warns at startup when one is group- or world-writable, on Windows the operator must set the ACL |
+| A forged install ledger | The ledger lives beside the runtime cache, never inside an install or storage directory (`Validate` refuses such a layout), mode `0600`; a corrupt ledger permits nothing |
+| A delete removes a file the agent did not install | The agent removes only the ledger's byte-exact names, through an `os.Root`, never through a link |
+| Hugging Face token leak | The token exists only on the storage server, as the value of an environment variable the agent configuration names |
+| A disk filled by a transfer | The gateway's fits check from telemetry plus a per-job reservation in the agent |
+
+Accepted residuals are listed in [Risks §11.4](../11-risks-and-technical-debt.md#114-deliberate-design-acceptances)
+(the storage-computed upload hash, a compromised gateway with the opt-in on, cold-cache hashing
+on the runtime loop, the NetBird reconcile delay on a first copy, the loader levers).
+
 Authorization reach differs meaningfully by resource type — the following
 table is the load-bearing reference for "who can actually touch this":
 
 | Resource | `system` scope | Direct owner list | Admin-group delegation | Plain `admin` scope alone |
 |---|---|---|---|---|
 | AI server / application / model mapping | always authorized | `server_owners` | `server_admin_groups` + `can_manage_servers` | **not sufficient** |
+| Storage server (a server carrying the `storage` role) | always authorized | `server_owners` | `server_admin_groups` + `can_manage_storage_servers` (never granted by `can_manage_servers`, and it never grants AI management) | **not sufficient** |
 | Service account | always authorized | — (no owner list; see delegates) | `service_admin_groups` + `can_manage_services` (grant is Full, equivalent to a Full-Delegate) | **not sufficient** (Full-Delegate or the above required) |
 | Resource group | always authorized | — (no owner list at all) | `resource_group_admin_groups` + `can_manage_resources` | **not sufficient** |
 | Vendor account | **read only**, never a write | `owner_user_id` (exactly one owner) | `vendor_account_admin_groups` + `can_manage_vendor_accounts`, **by share level** (operate at `shared`; credential, assignment, delete and lowering at `full` only) | **not sufficient**, needed only to *raise* the level (and then as the owner) |

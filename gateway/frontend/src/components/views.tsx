@@ -18,6 +18,7 @@ import {
   Cloud,
   Cpu,
   FolderKanban,
+  HardDrive,
   KeyRound,
   LayoutDashboard,
   MessageSquare,
@@ -232,6 +233,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
     gate: alwaysVisible,
     render: (ctx) => (
       <ServerList
+        key="ai"
         t={ctx.t}
         api={ctx.api}
         servers={ctx.servers}
@@ -240,6 +242,29 @@ export const viewRegistry: Record<View, ViewEntry> = {
         isSystemAdmin={ctx.systemAdminMode}
         onModelsChanged={ctx.onModelsChanged}
         loading={ctx.loading}
+      />
+    ),
+  },
+  // Storage servers: the same ServerList component in its storage section, which
+  // loads its own list (GET /api/portal/storage-servers). Same gate as `servers`.
+  storageServers: {
+    id: 'storageServers',
+    labelKey: 'storageServers',
+    href: '/storage-servers',
+    icon: HardDrive,
+    gate: alwaysVisible,
+    render: (ctx) => (
+      <ServerList
+        key="storage"
+        t={ctx.t}
+        api={ctx.api}
+        servers={ctx.servers}
+        setServers={ctx.setServers}
+        role={ctx.role}
+        isSystemAdmin={ctx.systemAdminMode}
+        onModelsChanged={ctx.onModelsChanged}
+        loading={ctx.loading}
+        section="storage"
       />
     ),
   },

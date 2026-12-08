@@ -131,45 +131,59 @@ func (s *Service) AllowedServerIDs(ctx context.Context, principal auth.Token, se
 // never grants provisioning.
 func (s *Service) provisionedRGsForPrincipal(ctx context.Context, principal auth.Token) (map[string]bool, error) {
 	out := map[string]bool{}
-	add := func(kind string, ids []string) error {
-		if len(ids) == 0 {
-			return nil
-		}
-		rgs, err := s.routes.ResourceGroupIDsByProvisionTargets(ctx, kind, ids)
+	targets, err := s.principalProvisionTargets(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range targets {
+		rgs, err := s.routes.ResourceGroupIDsByProvisionTargets(ctx, t.kind, t.ids)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, rg := range rgs {
 			out[rg] = true
 		}
-		return nil
 	}
+	return out, nil
+}
+
+// provisionTargets is one provision kind plus the principal's target ids of
+// that kind.
+type provisionTargets struct {
+	kind string
+	ids  []string
+}
+
+// principalProvisionTargets resolves which provision targets a principal
+// matches, per kind (the shared basis of routing provisions and storage-access
+// provisions): a SERVICE principal only its own service id; a USER principal
+// its user id plus every user-tier and admin-tier group it is a MEMBER of
+// (invited-but-not-accepted never counts). Kinds with no ids are omitted.
+func (s *Service) principalProvisionTargets(ctx context.Context, principal auth.Token) ([]provisionTargets, error) {
 	if principal.IsService() {
 		if principal.ServiceID == "" {
-			return out, nil
+			return nil, nil
 		}
-		return out, add(routing.ProvisionKindService, []string{principal.ServiceID})
+		return []provisionTargets{{routing.ProvisionKindService, []string{principal.ServiceID}}}, nil
 	}
 	if principal.UserID == "" {
-		return out, nil
+		return nil, nil
 	}
-	if err := add(routing.ProvisionKindUser, []string{principal.UserID}); err != nil {
-		return nil, err
-	}
+	out := []provisionTargets{{routing.ProvisionKindUser, []string{principal.UserID}}}
 	if s.groups != nil {
 		userGroups, err := s.groups.UserGroupsForUser(ctx, principal.UserID, store.GroupTierUser, store.GroupStateMember)
 		if err != nil {
 			return nil, err
 		}
-		if err := add(routing.ProvisionKindUserGroup, groupIDs(userGroups)); err != nil {
-			return nil, err
+		if ids := groupIDs(userGroups); len(ids) > 0 {
+			out = append(out, provisionTargets{routing.ProvisionKindUserGroup, ids})
 		}
 		adminGroups, err := s.groups.UserGroupsForUser(ctx, principal.UserID, store.GroupTierAdmin, store.GroupStateMember)
 		if err != nil {
 			return nil, err
 		}
-		if err := add(routing.ProvisionKindAdminGroup, groupIDs(adminGroups)); err != nil {
-			return nil, err
+		if ids := groupIDs(adminGroups); len(ids) > 0 {
+			out = append(out, provisionTargets{routing.ProvisionKindAdminGroup, ids})
 		}
 	}
 	return out, nil
@@ -233,6 +247,11 @@ func (s *Service) ResourceGroupProvisionsView(ctx context.Context, principal aut
 	if err != nil {
 		return nil, err
 	}
+	return s.provisionDTOs(ctx, provisions), nil
+}
+
+// provisionDTOs resolves display names for a provision list; never nil.
+func (s *Service) provisionDTOs(ctx context.Context, provisions []routing.ResourceGroupProvision) []ResourceGroupProvisionDTO {
 	out := make([]ResourceGroupProvisionDTO, 0, len(provisions))
 	for _, p := range provisions {
 		out = append(out, ResourceGroupProvisionDTO{
@@ -241,7 +260,7 @@ func (s *Service) ResourceGroupProvisionsView(ctx context.Context, principal aut
 			TargetName: s.resourceGroupProvisionTargetName(ctx, p),
 		})
 	}
-	return out, nil
+	return out
 }
 
 // resourceGroupProvisionTargetName BEST-EFFORT resolves a provision
@@ -340,16 +359,27 @@ func (s *Service) SetResourceGroupProvisions(ctx context.Context, principal auth
 	if _, err := s.authorizeResourceGroup(ctx, principal, id); err != nil {
 		return err
 	}
-	visibleUsers, visibleUserGroups, visibleAdminGroups, visibleServices, err := s.resourceGroupProvisionVisibleTargets(ctx, principal)
+	normalized, err := s.validateResourceGroupProvisions(ctx, principal, provisions)
 	if err != nil {
 		return err
+	}
+	return s.routes.SetResourceGroupProvisions(ctx, id, normalized)
+}
+
+// validateResourceGroupProvisions trims and checks every (kind, target_id)
+// pair against the caller's own visible landscape, all-or-nothing; shared by
+// the routing and the storage-access provision writers.
+func (s *Service) validateResourceGroupProvisions(ctx context.Context, principal auth.Token, provisions []routing.ResourceGroupProvision) ([]routing.ResourceGroupProvision, error) {
+	visibleUsers, visibleUserGroups, visibleAdminGroups, visibleServices, err := s.resourceGroupProvisionVisibleTargets(ctx, principal)
+	if err != nil {
+		return nil, err
 	}
 	normalized := make([]routing.ResourceGroupProvision, 0, len(provisions))
 	for _, p := range provisions {
 		kind := strings.TrimSpace(p.Kind)
 		targetID := strings.TrimSpace(p.TargetID)
 		if targetID == "" {
-			return ErrResourceGroupProvisionTargetInvalid
+			return nil, ErrResourceGroupProvisionTargetInvalid
 		}
 		var ok bool
 		switch kind {
@@ -363,11 +393,11 @@ func (s *Service) SetResourceGroupProvisions(ctx context.Context, principal auth
 			ok = visibleServices[targetID]
 		}
 		if !ok {
-			return ErrResourceGroupProvisionTargetInvalid
+			return nil, ErrResourceGroupProvisionTargetInvalid
 		}
 		normalized = append(normalized, routing.ResourceGroupProvision{Kind: kind, TargetID: targetID})
 	}
-	return s.routes.SetResourceGroupProvisions(ctx, id, normalized)
+	return normalized, nil
 }
 
 // ResourceGroupProvisionCandidatesDTO carries the caller-visible candidate

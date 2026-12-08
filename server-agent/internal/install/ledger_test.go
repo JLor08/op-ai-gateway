@@ -1,0 +1,1129 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package install
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+type ledgerEnv struct {
+	state, bins, models string
+}
+
+func newLedgerEnv(t *testing.T) ledgerEnv {
+	t.Helper()
+	root := t.TempDir()
+	e := ledgerEnv{filepath.Join(root, "state"), filepath.Join(root, "bins"), filepath.Join(root, "models")}
+	for _, d := range []string{e.state, e.bins, e.models} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return e
+}
+
+func (e ledgerEnv) ledgerPath() string { return filepath.Join(e.state, "ledger.json") }
+
+func (e ledgerEnv) open(t *testing.T) *Ledger {
+	t.Helper()
+	return OpenLedger(e.ledgerPath(), e.bins, e.models, t.Logf)
+}
+
+func shaHex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+// writePackage writes a binary package (exe + lib) below dir/name and returns
+// its record.
+func writePackage(t *testing.T, dir, job string, at time.Time) Record {
+	t.Helper()
+	pkg := filepath.Join(dir, "llama", "v1")
+	if err := os.MkdirAll(filepath.Join(pkg, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe, lib := []byte("exe-bytes-"+job), []byte("lib-bytes-"+job)
+	if err := os.WriteFile(filepath.Join(pkg, "bin", "server"), exe, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkg, "lib.so"), lib, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return Record{
+		JobID: job, PackageID: "p-" + job, Kind: "binary", Category: "llama", Name: "llama", Version: "v1",
+		Digest: "d", Path: pkg, InstalledAt: at,
+		Files: []RecordFile{
+			{RelPath: "bin/server", Size: int64(len(exe)), SHA256: shaHex(exe), Executable: true},
+			{RelPath: "lib.so", Size: int64(len(lib)), SHA256: shaHex(lib)},
+		},
+	}
+}
+
+func TestLedgerAddPersistsAndReloads(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Unix(1000, 0).UTC())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(e.ledgerPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("mode = %v, want 0600", fi.Mode().Perm())
+		}
+	}
+	got := e.open(t).Records()
+	if len(got) != 1 || got[0].JobID != "j1" || got[0].Path != rec.Path || len(got[0].Files) != 2 || !got[0].Files[0].Executable {
+		t.Fatalf("reloaded = %+v", got)
+	}
+	if err := l.Remove("j1"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.open(t).Records()); n != 0 {
+		t.Fatalf("after Remove %d records", n)
+	}
+}
+
+func TestLedgerCorruptAllowsNothing(t *testing.T) {
+	e := newLedgerEnv(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := os.WriteFile(e.ledgerPath(), []byte("{not json \x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs int
+	l := OpenLedger(e.ledgerPath(), e.bins, e.models, func(string, ...any) { logs++ })
+	if len(l.Records()) != 0 {
+		t.Fatal("corrupt ledger must be empty")
+	}
+	inst, err := l.VerifyInstalledBinary(filepath.Join(rec.Path, "bin", "server"))
+	if inst || err != nil {
+		t.Fatalf("installed=%v err=%v, want false,nil", inst, err)
+	}
+	if logs != 1 {
+		t.Fatalf("logged %d times, want once", logs)
+	}
+	// The unusable file was moved aside, not left to be overwritten.
+	if m, _ := filepath.Glob(e.ledgerPath() + ".corrupt-*"); len(m) != 1 {
+		t.Fatalf("corrupt file not kept aside: %v", m)
+	}
+	// A valid ledger holding the record, then corrupted three ways (garbage,
+	// a wrong version, an unknown field): the record must never be honoured.
+	good := e.ledgerPath() + ".good"
+	if err := os.Remove(e.ledgerPath()); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	l = e.open(t)
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(e.ledgerPath())
+	if err := os.WriteFile(good, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, mod := range map[string]func(string) string{
+		"version":  func(s string) string { return strings.Replace(s, `"version": 1`, `"version": 2`, 1) },
+		"unknown":  func(s string) string { return strings.Replace(s, `"version": 1,`, `"version": 1, "extra": 1,`, 1) },
+		"trailing": func(s string) string { return s + "{}" },
+	} {
+		mod := mod(string(raw))
+		if mod == string(raw) {
+			t.Fatalf("%s: modification did not apply", name)
+		}
+		if err := os.WriteFile(e.ledgerPath(), []byte(mod), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l := e.open(t)
+		if inst, _ := l.VerifyInstalledBinary(filepath.Join(rec.Path, "bin", "server")); inst || len(l.Records()) != 0 {
+			t.Fatalf("%s: corrupt ledger honoured", name)
+		}
+	}
+}
+
+func TestLedgerForgedRecordOutsideInstallDirDroppedOnLoad(t *testing.T) {
+	e := newLedgerEnv(t)
+	other := t.TempDir()
+	rec := writePackage(t, other, "forged", time.Now())
+	forged := ledgerDoc{Version: 1, Records: []Record{rec}}
+	l := e.open(t)
+	l.records = forged.Records
+	if err := l.persistLocked(); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.open(t).Records()); n != 0 {
+		t.Fatalf("forged record loaded: %d", n)
+	}
+}
+
+func TestLedgerRefusesRecordOutsideInstallDir(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	outside := writePackage(t, t.TempDir(), "j1", time.Now())
+	if err := l.Add(outside); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("outside: %v", err)
+	}
+	// A binary under the models dir is the wrong kind of dir.
+	wrong := writePackage(t, e.models, "j2", time.Now())
+	if err := l.Add(wrong); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("wrong dir: %v", err)
+	}
+	// The install dir itself and a traversal in a file path.
+	r := writePackage(t, e.bins, "j3", time.Now())
+	r.Path = e.bins
+	if err := l.Add(r); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("dir itself: %v", err)
+	}
+	r = writePackage(t, e.bins, "j4", time.Now())
+	r.Files[1].RelPath = "../escape"
+	if err := l.Add(r); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("traversal: %v", err)
+	}
+	if len(l.Records()) != 0 {
+		t.Fatal("nothing may be recorded")
+	}
+}
+
+func TestVerifyInstalledBinaryDetectsMissingAndChanged(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(rec.Path, "bin", "server")
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("intact: %v %v", inst, err)
+	}
+	// A non-executable listed file and an unlisted file are not installed binaries.
+	for _, p := range []string{filepath.Join(rec.Path, "lib.so"), filepath.Join(rec.Path, "other"), "relative"} {
+		if inst, err := l.VerifyInstalledBinary(p); inst || err != nil {
+			t.Fatalf("%s: %v %v", p, inst, err)
+		}
+	}
+	lib := filepath.Join(rec.Path, "lib.so")
+	if err := os.WriteFile(lib, []byte("lib-bytes-j1"[:5]), 0o644); err != nil { // size change
+		t.Fatal(err)
+	}
+	if _, err := l.VerifyInstalledBinary(exe); !errors.Is(err, ErrInstalledFileChanged) {
+		t.Fatalf("shrunk: %v", err)
+	}
+	if err := os.WriteFile(lib, []byte("LIB-bytes-j1"), 0o644); err != nil { // same size, other bytes
+		t.Fatal(err)
+	}
+	if _, err := l.VerifyInstalledBinary(exe); !errors.Is(err, ErrInstalledFileChanged) {
+		t.Fatalf("swapped: %v", err)
+	}
+	if err := os.Remove(lib); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.VerifyInstalledBinary(exe); !errors.Is(err, ErrInstalledFileMissing) {
+		t.Fatalf("missing: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(exe, lib); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.VerifyInstalledBinary(exe); !errors.Is(err, ErrInstalledUnexpectedFile) {
+			t.Fatalf("symlink: %v", err)
+		}
+	}
+	if err := os.Remove(exe); err == nil {
+		if _, err := l.VerifyInstalledBinary(exe); !errors.Is(err, ErrInstalledFileMissing) && !errors.Is(err, ErrInstalledFileChanged) {
+			t.Fatalf("exe gone: %v", err)
+		}
+	}
+}
+
+func TestVerifyUsesCacheWithoutRehash(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	l.hashFn = func(f *os.File) (string, error) { n++; return hashOpenFile(f) }
+	exe := filepath.Join(rec.Path, "bin", "server")
+	for i := 0; i < 3; i++ {
+		if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+			t.Fatalf("%v %v", inst, err)
+		}
+	}
+	if n != 2 {
+		t.Fatalf("hashed %d times, want 2 (one per file, then cached)", n)
+	}
+	// A touched file (new mtime) is hashed again; Prewarm warms the rest.
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(rec.Path, "lib.so"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	l.Prewarm(context.Background())
+	if n != 3 {
+		t.Fatalf("hashed %d times after touch, want 3", n)
+	}
+	if _, err := l.VerifyInstalledBinary(exe); err != nil || n != 3 {
+		t.Fatalf("prewarmed verify rehashed: n=%d err=%v", n, err)
+	}
+	// The cache is bounded to the ledger's files.
+	if err := l.Remove("j1"); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.cache) != 0 {
+		t.Fatalf("cache kept %d entries after Remove", len(l.cache))
+	}
+}
+
+func TestLedgerLookupCaseInsensitiveOnWindows(t *testing.T) {
+	cases := []struct {
+		name   string
+		fold   bool
+		lookup string
+		want   bool
+	}{
+		{"exact", true, "C:/Bins/Llama/v1/bin/Server.exe", true},
+		{"folded on windows", true, "c:/bins/llama/V1/bin/server.EXE", true},
+		{"folded on linux", false, "c:/bins/llama/V1/bin/server.EXE", false},
+		{"cleaned", true, "C:/Bins/Llama/v1/./bin/../bin/Server.exe", true},
+		{"other file", true, "C:/Bins/Llama/v1/lib.dll", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			l := &Ledger{fold: c.fold, records: []Record{{
+				JobID: "j", Kind: "binary", Path: filepath.FromSlash("C:/Bins/Llama/v1"),
+				Files: []RecordFile{{RelPath: "bin/Server.exe", Executable: true}, {RelPath: "lib.dll"}},
+			}}}
+			l.rebuildLocked()
+			// The lookup needs an absolute path; on a POSIX host a drive
+			// path is not absolute, so go through the index directly.
+			_, ok := l.index[l.key(filepath.FromSlash(c.lookup))]
+			if ok != c.want {
+				t.Fatalf("ok=%v, want %v", ok, c.want)
+			}
+		})
+	}
+	for _, c := range []struct {
+		p, dir string
+		fold   bool
+		want   bool
+	}{
+		{"C:/Bins/x", "c:/bins", true, true},
+		{"C:/Bins/x", "c:/bins", false, false},
+		{"C:/Bins", "c:/bins", true, false},
+		{"C:/Binsx/y", "c:/bins", true, false},
+	} {
+		if got := pathStrictlyWithin(filepath.FromSlash(c.p), filepath.FromSlash(c.dir), c.fold); got != c.want {
+			t.Errorf("within(%s,%s,%v)=%v", c.p, c.dir, c.fold, got)
+		}
+	}
+}
+
+func TestLedgerBeginIsNotPermitting(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Begin(rec); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(rec.Path, "bin", "server")
+	if !l.Pending("j1") || len(l.Records()) != 0 {
+		t.Fatal("pending record must exist and not be listed")
+	}
+	if _, _, ok := l.Lookup(exe); ok {
+		t.Fatal("pending record must not be found by Lookup")
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); inst || err != nil {
+		t.Fatalf("pending permitted: %v %v", inst, err)
+	}
+	if err := l.Commit("nope"); !errors.Is(err, ErrLedgerNotPending) {
+		t.Fatalf("commit unknown: %v", err)
+	}
+	if err := l.Commit("j1"); err != nil {
+		t.Fatal(err)
+	}
+	if l.Pending("j1") || len(l.Records()) != 1 {
+		t.Fatal("commit must move it to the committed set")
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("committed: %v %v", inst, err)
+	}
+	// Abort drops a pending record; a second Begin of a committed job conflicts.
+	if err := l.Begin(rec); !errors.Is(err, ErrLedgerConflict) {
+		t.Fatalf("re-begin: %v", err)
+	}
+	other := rec
+	other.JobID, other.Path = "j2", filepath.Join(e.bins, "other")
+	if err := l.Begin(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Abort("j2"); err != nil || l.Pending("j2") {
+		t.Fatalf("abort: %v", err)
+	}
+}
+
+func TestLedgerReconcileCommitsVerifiedTree(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Begin(rec); err != nil {
+		t.Fatal(err)
+	}
+	// Simulated crash between rename and Commit: reopen.
+	l2 := e.open(t)
+	if l2.Pending("j1") || len(l2.Records()) != 1 || !l2.ReconciledAtOpen("j1") {
+		t.Fatalf("pending=%v records=%d reconciled=%v", l2.Pending("j1"), len(l2.Records()), l2.ReconciledAtOpen("j1"))
+	}
+	if r, ok := l2.Committed("j1"); !ok || r.Path != rec.Path {
+		t.Fatal("Committed lookup failed")
+	}
+	select {
+	case <-l2.Changed():
+	default:
+		t.Fatal("reconcile must signal Changed")
+	}
+	if inst, err := l2.VerifyInstalledBinary(filepath.Join(rec.Path, "bin", "server")); !inst || err != nil {
+		t.Fatalf("%v %v", inst, err)
+	}
+	// And it is persisted: a third open sees a committed, not pending, record.
+	l3 := e.open(t)
+	if len(l3.Records()) != 1 || l3.ReconciledAtOpen("j1") {
+		t.Fatal("reconcile result not persisted")
+	}
+}
+
+func TestLedgerReconcileDropsUnverified(t *testing.T) {
+	cases := map[string]func(t *testing.T, rec Record){
+		"missing path": func(t *testing.T, rec Record) {
+			if err := os.RemoveAll(rec.Path); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"changed file": func(t *testing.T, rec Record) {
+			if err := os.WriteFile(filepath.Join(rec.Path, "lib.so"), []byte("lib-bytes-jY"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"missing file": func(t *testing.T, rec Record) {
+			if err := os.Remove(filepath.Join(rec.Path, "lib.so")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"path is a file": func(t *testing.T, rec Record) {
+			if err := os.RemoveAll(rec.Path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(rec.Path, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newLedgerEnv(t)
+			rec := writePackage(t, e.bins, "jX", time.Now())
+			if err := e.open(t).Begin(rec); err != nil {
+				t.Fatal(err)
+			}
+			mutate(t, rec)
+			before := snapshotTree(t, e.bins)
+			l := e.open(t)
+			if l.Pending("jX") || len(l.Records()) != 0 || l.ReconciledAtOpen("jX") {
+				t.Fatal("unverified pending must be dropped, not committed")
+			}
+			if after := snapshotTree(t, e.bins); after != before {
+				t.Fatalf("disk touched:\n%s\n--\n%s", before, after)
+			}
+			if l2 := e.open(t); l2.Pending("jX") {
+				t.Fatal("drop not persisted")
+			}
+		})
+	}
+}
+
+func TestLedgerReconcileRefusesSymlinkedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	e := newLedgerEnv(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := e.open(t).Begin(rec); err != nil {
+		t.Fatal(err)
+	}
+	lib := filepath.Join(rec.Path, "lib.so")
+	data, _ := os.ReadFile(lib)
+	elsewhere := filepath.Join(t.TempDir(), "lib")
+	if err := os.WriteFile(elsewhere, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(lib); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, lib); err != nil {
+		t.Fatal(err)
+	}
+	if l := e.open(t); len(l.Records()) != 0 {
+		t.Fatal("a symlinked file must not reconcile")
+	}
+}
+
+func snapshotTree(t *testing.T, dir string) string {
+	t.Helper()
+	var out string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, _ := d.Info()
+		out += p + " " + fi.Mode().String() + " " + fi.ModTime().String() + "\n"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestVerifyRefusesAliasPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(rec.Path, "bin", "server")
+	// The reviewer's scenario: a user-made symlink, then enough ".." to land
+	// back at the root; Clean folds the string onto the recorded exe while the
+	// kernel would open whatever the link leads to.
+	root := t.TempDir()
+	deep := filepath.Join(root, "u", "a", "b")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "u", "link")
+	if err := os.Symlink(deep, link); err != nil {
+		t.Fatal(err)
+	}
+	n := len(strings.Split(strings.Trim(link, string(filepath.Separator)), string(filepath.Separator)))
+	alias := link + strings.Repeat(string(filepath.Separator)+"..", n) + exe
+	if filepath.Clean(alias) != exe {
+		t.Fatalf("test setup: Clean(alias) = %q", filepath.Clean(alias))
+	}
+	for name, p := range map[string]string{
+		"link/..":        alias,
+		"dot segment":    filepath.Join(rec.Path, "bin") + "/./server",
+		"double slash":   rec.Path + "//bin/server",
+		"trailing slash": exe + "/",
+		"dotdot":         filepath.Join(rec.Path, "bin", "..", "bin") + "/../bin/server",
+	} {
+		if inst, err := l.VerifyInstalledBinary(p); inst || err != nil {
+			t.Errorf("%s: installed=%v err=%v, want false,nil", name, inst, err)
+		}
+		if _, _, ok := l.Lookup(p); ok {
+			t.Errorf("%s: Lookup hit", name)
+		}
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("canonical: %v %v", inst, err)
+	}
+}
+
+func TestLedgerFoldIsASCIIOnly(t *testing.T) {
+	// U+0130 and the Kelvin sign lower-case onto ASCII under strings.ToLower
+	// but are distinct names on NTFS/APFS.
+	for _, c := range []struct{ a, b string }{
+		{"/srv/b\u0130ns", "/srv/bins"},
+		{"/srv/\u212Aeep", "/srv/keep"},
+	} {
+		if pathKey(c.a, true) == pathKey(c.b, true) {
+			t.Errorf("%q folded onto %q", c.a, c.b)
+		}
+	}
+	if pathKey("/Srv/BINS", true) != pathKey("/srv/bins", true) || pathKey("/Srv/BINS", false) == pathKey("/srv/bins", false) {
+		t.Error("ASCII folding wrong")
+	}
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	l.fold = true // as on Windows/macOS
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	alias := strings.Replace(filepath.Join(rec.Path, "bin", "server"), string(filepath.Separator)+"bins"+string(filepath.Separator), string(filepath.Separator)+"b\u0130ns"+string(filepath.Separator), 1)
+	if !strings.Contains(alias, "\u0130") {
+		t.Fatal("test setup: alias not built")
+	}
+	if inst, err := l.VerifyInstalledBinary(alias); inst || err != nil {
+		t.Fatalf("unicode alias: %v %v", inst, err)
+	}
+}
+
+func TestVerifyRefusesSymlinkedBinaryAndForeignFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(rec.Path, "bin", "server")
+	data, _ := os.ReadFile(exe)
+	copyOf := filepath.Join(t.TempDir(), "server")
+	if err := os.WriteFile(copyOf, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(exe); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(copyOf, exe); err != nil {
+		t.Fatal(err)
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err == nil {
+		t.Fatalf("symlinked binary with identical bytes: %v %v", inst, err)
+	}
+	// A different file under a name that only case-folds onto the record
+	// (distinct on a case-sensitive file system): not the recorded file.
+	if err := os.Remove(exe); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exe, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upper := filepath.Join(rec.Path, "bin", "SERVER")
+	if err := os.WriteFile(upper, []byte("foreign"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := os.Stat(exe); a != nil {
+		if b, _ := os.Stat(upper); b != nil && os.SameFile(a, b) {
+			t.Skip("case-insensitive file system")
+		}
+	}
+	l.mu.Lock()
+	l.fold = true
+	l.rebuildLocked()
+	l.mu.Unlock()
+	if inst, err := l.VerifyInstalledBinary(upper); inst || err != nil {
+		t.Fatalf("foreign file at a folded name: %v %v", inst, err)
+	}
+}
+
+func TestVerifyRefusesUnlistedEntries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	setup := func(t *testing.T) (*Ledger, Record, ledgerEnv) {
+		e := newLedgerEnv(t)
+		l := e.open(t)
+		rec := writePackage(t, e.bins, "j1", time.Now())
+		if err := l.Add(rec); err != nil {
+			t.Fatal(err)
+		}
+		return l, rec, e
+	}
+	exeOf := func(r Record) string { return filepath.Join(r.Path, "bin", "server") }
+	t.Run("planted file beside binary", func(t *testing.T) {
+		l, rec, _ := setup(t)
+		if err := os.WriteFile(filepath.Join(rec.Path, "bin", "version.dll"), []byte("evil"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if inst, err := l.VerifyInstalledBinary(exeOf(rec)); !inst || !errors.Is(err, ErrInstalledUnexpectedFile) {
+			t.Fatalf("%v %v", inst, err)
+		}
+	})
+	t.Run("empty directory passes", func(t *testing.T) {
+		l, rec, _ := setup(t)
+		if err := os.MkdirAll(filepath.Join(rec.Path, "empty", "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if inst, err := l.VerifyInstalledBinary(exeOf(rec)); !inst || err != nil {
+			t.Fatalf("%v %v", inst, err)
+		}
+	})
+	t.Run("file in an unlisted directory", func(t *testing.T) {
+		l, rec, _ := setup(t)
+		if err := os.Mkdir(filepath.Join(rec.Path, "extra"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rec.Path, "extra", "evil.so"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.VerifyInstalledBinary(exeOf(rec)); !errors.Is(err, ErrInstalledUnexpectedFile) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("planted symlink", func(t *testing.T) {
+		l, rec, _ := setup(t)
+		if err := os.Symlink("/etc", filepath.Join(rec.Path, "link")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.VerifyInstalledBinary(exeOf(rec)); !errors.Is(err, ErrInstalledUnexpectedFile) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("symlinked directory component", func(t *testing.T) {
+		l, rec, e := setup(t)
+		real := filepath.Join(t.TempDir(), "real")
+		if err := os.Rename(filepath.Join(e.bins, "llama"), real); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(real, filepath.Join(e.bins, "llama")); err != nil {
+			t.Fatal(err)
+		}
+		if inst, err := l.VerifyInstalledBinary(exeOf(rec)); !inst || !errors.Is(err, ErrInstalledUnexpectedFile) {
+			t.Fatalf("%v %v", inst, err)
+		}
+	})
+	t.Run("symlinked package directory", func(t *testing.T) {
+		l, rec, _ := setup(t)
+		real := filepath.Join(t.TempDir(), "real")
+		if err := os.Rename(rec.Path, real); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(real, rec.Path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.VerifyInstalledBinary(exeOf(rec)); !errors.Is(err, ErrInstalledUnexpectedFile) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("reconcile drops a tree with a planted file", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		rec := writePackage(t, e.bins, "j1", time.Now())
+		if err := e.open(t).Begin(rec); err != nil {
+			t.Fatal(err)
+		}
+		planted := filepath.Join(rec.Path, "bin", "version.dll")
+		if err := os.WriteFile(planted, []byte("evil"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		l := e.open(t)
+		if len(l.Records()) != 0 || l.Pending("j1") {
+			t.Fatal("tree with a planted file must be dropped")
+		}
+		if _, err := os.Stat(planted); err != nil {
+			t.Fatal("reconcile must not touch the disk")
+		}
+	})
+}
+
+func TestPrewarmHashesBinariesOnly(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	bin := writePackage(t, e.bins, "jb", time.Now())
+	if err := l.Add(bin); err != nil {
+		t.Fatal(err)
+	}
+	mdl := filepath.Join(e.models, "org", "m")
+	if err := os.MkdirAll(mdl, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("model-bytes")
+	if err := os.WriteFile(filepath.Join(mdl, "w.gguf"), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Add(Record{
+		JobID: "jm", Kind: "model", Path: mdl, InstalledAt: time.Now(),
+		Files: []RecordFile{{RelPath: "w.gguf", Size: int64(len(body)), SHA256: shaHex(body)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	l.hashFn = func(f *os.File) (string, error) { n++; return hashOpenFile(f) }
+	l.Prewarm(context.Background())
+	if n != 2 {
+		t.Fatalf("Prewarm hashed %d files, want 2 (the binary package only)", n)
+	}
+}
+
+func TestLedgerKeepsUnusableRecordsDormant(t *testing.T) {
+	e := newLedgerEnv(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := e.open(t).Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	// Open with a different binaries dir (operator typo): nothing is usable,
+	// nothing may be lost.
+	typo := OpenLedger(e.ledgerPath(), filepath.Join(e.state, "elsewhere"), e.models, t.Logf)
+	if len(typo.Records()) != 0 {
+		t.Fatal("record outside the configured dir must not be usable")
+	}
+	if inst, _ := typo.VerifyInstalledBinary(filepath.Join(rec.Path, "bin", "server")); inst {
+		t.Fatal("dormant record permitted")
+	}
+	other := writePackage(t, filepath.Join(e.state, "elsewhere"), "j2", time.Now())
+	if err := typo.Add(other); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.open(t).Records(); len(got) != 1 || got[0].JobID != "j1" {
+		t.Fatalf("after fixing the setting: %+v", got)
+	}
+}
+
+func TestLedgerChangedOnlyForCommittedSet(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Begin(rec); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-l.Changed():
+		t.Fatal("Begin must not signal")
+	default:
+	}
+	if err := l.Commit("j1"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-l.Changed():
+	default:
+		t.Fatal("Commit must signal")
+	}
+}
+
+func TestLedgerRefusesUncleanRecord(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	r := writePackage(t, e.bins, "j1", time.Now())
+	r.Path = e.bins + "/../bins/llama/v1"
+	if err := l.Add(r); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("unclean path: %v", err)
+	}
+	r = writePackage(t, e.bins, "j2", time.Now())
+	r.Files[0].RelPath = "."
+	if err := l.Add(r); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("dot rel path: %v", err)
+	}
+	r = writePackage(t, e.bins, "j3", time.Now())
+	r.Files[1].SHA256 = strings.ToUpper(r.Files[1].SHA256)
+	if err := l.Add(r); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("uppercase sha: %v", err)
+	}
+	r = writePackage(t, e.models, "j4", time.Now())
+	r.Kind = "model"
+	if err := l.Add(r); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("executable model: %v", err)
+	}
+}
+
+// caseSensitive reports whether dir's volume keeps "a" and "A" apart.
+func caseSensitive(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, "case-probe")
+	if err := os.WriteFile(probe, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(probe)
+	_, err := os.Lstat(filepath.Join(dir, "CASE-PROBE"))
+	return err != nil
+}
+
+// forceFold makes l compare paths ASCII-case-insensitively, as on Windows and
+// macOS, on whatever platform the test runs.
+func forceFold(l *Ledger) {
+	l.mu.Lock()
+	l.fold = true
+	l.rebuildLocked()
+	l.mu.Unlock()
+}
+
+// hardlinkTree recreates rec's package below dst with every file a hard link
+// to the recorded one, so each leaf is os.SameFile with the record while every
+// directory is a different one.
+func hardlinkTree(t *testing.T, rec Record, dst string) {
+	t.Helper()
+	for _, f := range rec.Files {
+		to := filepath.Join(dst, filepath.FromSlash(f.RelPath))
+		if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), to); err != nil {
+			t.Skipf("hardlinks unsupported here: %v", err)
+		}
+	}
+}
+
+// TestVerifyRefusesFoldedDirectoryAlias: on a case-sensitive volume
+// under ASCII folding (macOS case-sensitive APFS, a Windows directory with
+// per-directory case sensitivity), a path whose directories only fold onto the
+// recorded ones names different directories. A hardlink to the recorded binary
+// there is the very file, but the loader would resolve its libraries ($ORIGIN,
+// the application directory) from the alias directory, where a planted library
+// sits. Every directory component must be the recorded one.
+func TestVerifyRefusesFoldedDirectoryAlias(t *testing.T) {
+	e := newLedgerEnv(t)
+	if !caseSensitive(t, e.bins) {
+		t.Skip("case-insensitive file system: a folded spelling is the same directory")
+	}
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	forceFold(l)
+	exe := filepath.Join(rec.Path, "bin", "server")
+
+	// A sibling package directory above the package root: outside the tree
+	// checkTree walks, so only the component comparison can see it.
+	sibling := filepath.Join(e.bins, "LLAMA", "v1")
+	hardlinkTree(t, rec, sibling)
+	if err := os.Remove(filepath.Join(sibling, "lib.so")); err != nil { // unlink, never write through the hardlink
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sibling, "lib.so"), []byte("planted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The install dir itself under a folded spelling (a different directory).
+	foldedRoot := filepath.Join(filepath.Dir(e.bins), "BINS")
+	hardlinkTree(t, rec, filepath.Join(foldedRoot, "llama", "v1"))
+	// A folded component that is a symlink onto the recorded directory.
+	linkRoot := filepath.Join(e.bins, "Llama")
+	if err := os.Symlink(filepath.Join(e.bins, "llama"), linkRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, p := range map[string]string{
+		"hardlink in a folded sibling dir": filepath.Join(sibling, "bin", "server"),
+		"folded install dir":               filepath.Join(foldedRoot, "llama", "v1", "bin", "server"),
+		"folded symlinked component":       filepath.Join(linkRoot, "v1", "bin", "server"),
+	} {
+		if _, _, ok := l.Lookup(p); !ok {
+			t.Fatalf("%s: test setup: the path does not fold onto the record", name)
+		}
+		fi, err := os.Stat(p)
+		ri, _ := os.Stat(exe)
+		if err != nil || !os.SameFile(fi, ri) {
+			t.Fatalf("%s: test setup: not the recorded file (%v)", name, err)
+		}
+		if inst, err := l.VerifyInstalledBinary(p); inst || err != nil {
+			t.Errorf("%s: installed=%v err=%v, want false,nil", name, inst, err)
+		}
+	}
+	// The symlink planted inside the install dir is outside the package tree,
+	// so the genuine path still verifies.
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("genuine path: %v %v", inst, err)
+	}
+
+	// A case-variant file planted INSIDE the package folds onto a listed
+	// name but is a second file here; only the listed spelling is hashed, so
+	// the tree check must match on-disk names exactly. Same for a file in a
+	// case-variant directory (BIN/server beside bin/server).
+	for name, planted := range map[string]string{
+		"LIB.so beside lib.so":         filepath.Join(rec.Path, "LIB.so"),
+		"BIN/server beside bin/server": filepath.Join(rec.Path, "BIN", "server"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(planted), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(planted, []byte("planted"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if inst, err := l.VerifyInstalledBinary(exe); !inst || !errors.Is(err, ErrInstalledUnexpectedFile) {
+			t.Errorf("%s: installed=%v err=%v, want true, unexpected file", name, inst, err)
+		}
+		if err := os.Remove(planted); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("genuine path after the plants were removed: %v %v", inst, err)
+	}
+}
+
+// TestVerifyFollowsSymlinkedInstallDirOnly: the configured install
+// dir is operator-trusted and may itself be a symlink; every component below
+// it must still be a real directory.
+func TestVerifyFollowsSymlinkedInstallDirOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	root := t.TempDir()
+	data, bins, state := filepath.Join(root, "data"), filepath.Join(root, "bins"), filepath.Join(root, "state")
+	for _, d := range []string{data, state} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(data, bins); err != nil {
+		t.Fatal(err)
+	}
+	l := OpenLedger(filepath.Join(state, "ledger.json"), bins, "", t.Logf)
+	rec := writePackage(t, bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(rec.Path, "bin", "server")
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("genuine package under a symlinked install dir: %v %v", inst, err)
+	}
+	// A symlink below the install dir: the package's parent moved and linked.
+	if err := os.Rename(filepath.Join(data, "llama"), filepath.Join(data, "real")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(data, "real"), filepath.Join(data, "llama")); err != nil {
+		t.Fatal(err)
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || !errors.Is(err, ErrInstalledUnexpectedFile) {
+		t.Fatalf("symlink below the install dir: %v %v, want true, unexpected file", inst, err)
+	}
+}
+
+// TestLedgerMoveAsideNeverReplaces pins that every unusable ledger file is
+// kept under a name of its own, however close together they occur.
+func TestLedgerMoveAsideNeverReplaces(t *testing.T) {
+	e := newLedgerEnv(t)
+	want := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		body := "{corrupt " + string(rune('a'+i))
+		want[body] = true
+		if err := os.WriteFile(e.ledgerPath(), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = e.open(t)
+	}
+	m, _ := filepath.Glob(e.ledgerPath() + ".corrupt-*")
+	if len(m) != 3 {
+		t.Fatalf("asides = %v, want 3", m)
+	}
+	for _, p := range m {
+		raw, err := os.ReadFile(p)
+		if err != nil || !want[string(raw)] {
+			t.Fatalf("aside %s holds %q (%v)", p, raw, err)
+		}
+		delete(want, string(raw))
+	}
+}
+
+// TestRemoveStaleTempsMatchesByPrefix pins that stale temps are found by a
+// plain name prefix: glob metacharacters in the ledger's name neither hide its
+// temps nor make a foreign file match.
+func TestRemoveStaleTempsMatchesByPrefix(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "led[1].json")
+	ours := filepath.Join(dir, ".led[1].json.tmp-123")
+	foreign := filepath.Join(dir, ".led1.json.tmp-456") // what the glob "[1]" would match
+	other := filepath.Join(dir, "led[1].json.tmp-789")  // no leading dot: not a temp of ours
+	for _, p := range []string{ours, foreign, other} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removeStaleTemps(path)
+	if _, err := os.Lstat(ours); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale temp kept: %v", err)
+	}
+	for _, p := range []string{foreign, other} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s removed: %v", filepath.Base(p), err)
+		}
+	}
+}
+
+// TestLedgerDeletingMarkHidesRecord: a marked record is not installed
+// for Lookup/VerifyInstalledBinary until ClearDeleting or Remove.
+func TestLedgerDeletingMarkHidesRecord(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(rec.Path, "bin", "server")
+	l.MarkDeleting("j1")
+	if _, _, ok := l.Lookup(bin); ok {
+		t.Fatal("a marked record was found")
+	}
+	if inst, err := l.VerifyInstalledBinary(bin); inst || err != nil {
+		t.Fatalf("marked: installed=%v err=%v", inst, err)
+	}
+	if len(l.ExecutablePaths()) != 1 {
+		t.Fatal("a marked record must stay listed (the inventory shows it allowed:false)")
+	}
+	l.ClearDeleting("j1")
+	if inst, err := l.VerifyInstalledBinary(bin); !inst || err != nil {
+		t.Fatalf("cleared: installed=%v err=%v", inst, err)
+	}
+	l.MarkDeleting("j1")
+	if err := l.Remove("j1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := l.Lookup(bin); !ok {
+		t.Fatal("Remove did not clear the mark")
+	}
+}
+
+// TestLedgerRemoveClearsMarkOnEveryPath: Remove drops the deleting mark even
+// when there is no record to drop (the early return), so the mark never
+// outlives the call that consumes it.
+func TestLedgerRemoveClearsMarkOnEveryPath(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	l.MarkDeleting("j1") // no record for j1 yet
+	if err := l.Remove("j1"); err != nil {
+		t.Fatal(err)
+	}
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := l.Lookup(filepath.Join(rec.Path, "bin", "server")); !ok {
+		t.Fatal("a mark survived Remove's early return and hides the record")
+	}
+}
+
+// TestLedgerDeletingMarkNotifiesOnChange: setting or clearing a deleting mark
+// changes what Lookup answers, so subscribers (the binary inventory) are
+// woken, but only when the mark actually changed.
+func TestLedgerDeletingMarkNotifiesOnChange(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	sub := l.Subscribe()
+	signalled := func() bool {
+		select {
+		case <-sub:
+			return true
+		default:
+			return false
+		}
+	}
+	for _, step := range []struct {
+		name string
+		do   func()
+		want bool
+	}{
+		{"mark", func() { l.MarkDeleting("j1") }, true},
+		{"mark again", func() { l.MarkDeleting("j1") }, false},
+		{"clear", func() { l.ClearDeleting("j1") }, true},
+		{"clear again", func() { l.ClearDeleting("j1") }, false},
+	} {
+		step.do()
+		if got := signalled(); got != step.want {
+			t.Errorf("%s: signalled=%v, want %v", step.name, got, step.want)
+		}
+	}
+}

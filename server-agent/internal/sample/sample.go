@@ -99,6 +99,108 @@ type Sample struct {
 	// Interfaces lists the host's LAN address candidates. A pointer so an
 	// empty list still travels as [] while nil means "unchanged" (omitted).
 	Interfaces *[]NetInterface `json:"interfaces,omitempty"`
+	// Disks reports capacity, free space and I/O counters of the volumes that
+	// hold the configured storage/install directories (feature
+	// "disk_telemetry"). Absent when no directory is configured.
+	Disks []Disk `json:"disks,omitempty"`
+	// Storage reports the storage-server capabilities and live state (feature
+	// "storage_role"). Absent when no storage directory is configured.
+	Storage *StorageCaps `json:"storage,omitempty"`
+	// Install reports the copy-target capabilities (feature "storage_target").
+	// Absent when no install directory is configured.
+	Install *InstallCaps `json:"install,omitempty"`
+	// StorageInventory is the on-disk inventory per storage package. A pointer
+	// so that "none" still travels as [] while nil means "unchanged since the
+	// last delivery" and omits the field (the Binaries convention).
+	StorageInventory *[]StoragePackageInventory `json:"storage_inventory,omitempty"`
+	// InstalledPackages lists the packages this agent installed through
+	// verified copy jobs (its install ledger's committed records). A pointer
+	// with the Binaries convention: nil means "unchanged since the last
+	// delivery" and omits the field, an empty list travels as []. It is sent
+	// when the ledger changes and again after a reconnect.
+	InstalledPackages *[]InstalledPackage `json:"installed_packages,omitempty"`
+}
+
+// InstalledPackage is one committed install-ledger record: the package's
+// coordinates, its digest (pkgfmt.PackageDigest over the gateway manifest),
+// the absolute final directory, and the number and summed size of its
+// installed files.
+type InstalledPackage struct {
+	JobID       string    `json:"job_id"`
+	PackageID   string    `json:"package_id"`
+	Kind        string    `json:"kind"`
+	Category    string    `json:"category,omitempty"`
+	Name        string    `json:"name"`
+	Version     string    `json:"version,omitempty"`
+	Digest      string    `json:"digest"`
+	Path        string    `json:"path"`
+	Files       int       `json:"files"`
+	Bytes       int64     `json:"bytes"`
+	InstalledAt time.Time `json:"installed_at"`
+}
+
+// StorageCaps describes this agent's storage-server role.
+type StorageCaps struct {
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	ListenPort             int  `json:"listen_port"`
+	Listening              bool `json:"listening"`
+	TLS                    bool `json:"tls"`
+	HFTokenConfigured      bool `json:"hf_token_configured"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+}
+
+// InstallCaps describes this agent's copy-target role.
+type InstallCaps struct {
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	// AllowInstalledBinaries is the effective runtime_allow_installed_binaries
+	// opt-in: on AND an install binaries dir configured. Reported so the
+	// portal can say whether installed binaries may run here; the gateway can
+	// never change it.
+	AllowInstalledBinaries bool `json:"allow_installed_binaries"`
+}
+
+// StoragePackageInventory lists the files of one package found on disk.
+type StoragePackageInventory struct {
+	PackageID string                 `json:"package_id"`
+	Files     []StorageFileInventory `json:"files"`
+}
+
+// StorageFileInventory is one file's relative path and size (-1 = missing).
+type StorageFileInventory struct {
+	RelPath string `json:"rel_path"`
+	Size    int64  `json:"size"`
+}
+
+// DiskDir is one configured storage/install directory: its wire Kind and the
+// absolute Path. The path stays on the host; only Kind travels in a Disk.
+type DiskDir struct {
+	Kind string
+	Path string
+}
+
+// Disk kinds, the vocabulary of Disk.Dirs.
+const (
+	DiskKindStorageBinaries = "storage_binaries"
+	DiskKindStorageModels   = "storage_models"
+	DiskKindInstallBinaries = "install_binaries"
+	DiskKindInstallModels   = "install_models"
+)
+
+// Disk is one volume holding at least one configured directory. Dirs lists
+// the kinds on it, never their paths. ReadBytes/WriteBytes are cumulative
+// byte counters of the volume's device (the consumer derives rates); nil when
+// the device is unknown.
+type Disk struct {
+	Volume     string   `json:"volume"`
+	Dirs       []string `json:"dirs"`
+	TotalBytes uint64   `json:"total_bytes"`
+	FreeBytes  uint64   `json:"free_bytes"`
+	ReadBytes  *uint64  `json:"read_bytes,omitempty"`
+	WriteBytes *uint64  `json:"write_bytes,omitempty"`
 }
 
 // NetInterface is one LAN address candidate on the host. The raw MAC never
@@ -584,6 +686,18 @@ func (s *Sample) Normalize() {
 	}
 	if len(s.Capabilities) == 0 {
 		s.Capabilities = EmptyCapabilities()
+	}
+	for i := range s.Disks {
+		if s.Disks[i].Dirs == nil {
+			s.Disks[i].Dirs = []string{}
+		}
+	}
+	if s.StorageInventory != nil {
+		for i := range *s.StorageInventory {
+			if (*s.StorageInventory)[i].Files == nil {
+				(*s.StorageInventory)[i].Files = []StorageFileInventory{}
+			}
+		}
 	}
 	for i := range s.Runtimes {
 		if s.Runtimes[i].Capabilities != nil && s.Runtimes[i].Capabilities.Verdicts == nil {

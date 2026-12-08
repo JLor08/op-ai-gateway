@@ -60,6 +60,17 @@ type perfNetDTO struct {
 	TxBytes int64  `json:"tx_bytes"`
 }
 
+// perfDiskDTO is one volume of a telemetry point. The counters are cumulative
+// and omitted when the agent could not attribute a device.
+type perfDiskDTO struct {
+	Volume     string   `json:"volume"`
+	Dirs       []string `json:"dirs"`
+	TotalBytes uint64   `json:"total_bytes"`
+	FreeBytes  uint64   `json:"free_bytes"`
+	ReadBytes  *uint64  `json:"read_bytes,omitempty"`
+	WriteBytes *uint64  `json:"write_bytes,omitempty"`
+}
+
 // perfPointDTO renders one telemetry sample for the chart: host scalars plus the
 // per-GPU and per-nic slices. `t` is the sample timestamp at millisecond
 // resolution (see perfPointTimeLayout).
@@ -82,7 +93,8 @@ type perfPointDTO struct {
 	CPUPowerW    *float64 `json:"cpu_power_w"`
 	SystemPowerW *float64 `json:"system_power_w"`
 	// Nullable CPU package temperature (°C); nil marshals to JSON null ("not measured").
-	CPUTempC *float64 `json:"cpu_temp_c"`
+	CPUTempC *float64      `json:"cpu_temp_c"`
+	Disks    []perfDiskDTO `json:"disks"`
 }
 
 // perfHistoryDTO is the GET /perf body: the decimated window of points plus its
@@ -129,6 +141,17 @@ func perfPointFromSample(sample routing.TelemetrySample) perfPointDTO {
 	for _, n := range sample.Net {
 		net = append(net, perfNetDTO{Name: n.Name, RxBytes: n.RxBytes, TxBytes: n.TxBytes})
 	}
+	disks := make([]perfDiskDTO, 0, len(sample.Disks))
+	for _, d := range sample.Disks {
+		dirs := d.Dirs
+		if dirs == nil {
+			dirs = []string{}
+		}
+		disks = append(disks, perfDiskDTO{
+			Volume: d.Volume, Dirs: dirs, TotalBytes: d.TotalBytes, FreeBytes: d.FreeBytes,
+			ReadBytes: d.ReadBytes, WriteBytes: d.WriteBytes,
+		})
+	}
 	cores := sample.CPUCores
 	if cores == nil {
 		cores = []float64{} // never serialize null (DB-history rows carry no per-core)
@@ -151,6 +174,7 @@ func perfPointFromSample(sample routing.TelemetrySample) perfPointDTO {
 		CPUPowerW:      sample.CPUPowerW,
 		SystemPowerW:   sample.SystemPowerW,
 		CPUTempC:       sample.CPUTempC,
+		Disks:          disks,
 	}
 }
 
@@ -188,8 +212,9 @@ func (s *Server) handleServerPerfHistory(w http.ResponseWriter, r *http.Request,
 
 // handleServerPerfEvents streams GET /api/portal/servers/{id}/perf/events over
 // SSE: a `snapshot` frame with the current ring, then a `sample` frame per live
-// telemetry publish, with a 25s heartbeat. Gated through Portal.GetServer (same
-// authorizeServer 404-no-leak as history) before any stream bytes are written.
+// telemetry publish, with a 25s heartbeat. Gated through Portal.GetServer (the
+// authorizeServerView 404-no-leak, same as history: telemetry is visible from
+// either side of a dual-role server) before any stream bytes are written.
 func (s *Server) handleServerPerfEvents(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
@@ -243,14 +268,15 @@ func (s *Server) handleServerPerfEvents(w http.ResponseWriter, r *http.Request, 
 // handleBenchmarkEvents streams GET /api/portal/servers/{id}/benchmark/events over
 // SSE: a `snapshot` frame with the server's current benchmark status, then a
 // `progress` frame per runner publish (after each measured mapping and the terminal
-// finish), with a 25s heartbeat. Gated through Portal.GetServer (same authorizeServer
-// 404-no-leak as the status endpoint) before any stream bytes are written. Mirrors
-// handleServerPerfEvents exactly.
+// finish), with a 25s heartbeat. Gated through Portal.AuthorizeServerManage (the
+// AI-side authorizeServer 404-no-leak, same as the status endpoint) before any stream
+// bytes are written: benchmark state is AI-side, so a storage-only manager of a
+// dual-role server gets the stranger's 404. Otherwise mirrors handleServerPerfEvents.
 func (s *Server) handleBenchmarkEvents(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	if _, err := s.Portal.GetServer(r.Context(), token, serverID); err != nil {
+	if err := s.Portal.AuthorizeServerManage(r.Context(), token, serverID); err != nil {
 		writePortalServerError(w, err, "server.not_found")
 		return
 	}

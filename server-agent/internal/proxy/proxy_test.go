@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-server-agent/internal/certfiles"
 	"os"
 	"path/filepath"
 	"sort"
@@ -759,4 +760,42 @@ func TestManagerStopDrainsOffLock(t *testing.T) {
 	// drains cleanly without waiting out the grace.
 	releaseUpstream()
 	clientDone.Wait()
+}
+
+func TestLeafHolderReloadAndGetCertificate(t *testing.T) {
+	dir := t.TempDir()
+	h := NewLeafHolder(dir)
+	if h.Loaded() {
+		t.Fatal("Loaded() with no leaf = true")
+	}
+	if _, err := h.GetCertificate(nil); err == nil {
+		t.Fatal("GetCertificate with no leaf must error")
+	}
+	if err := h.Reload(); err == nil {
+		t.Fatal("Reload with an empty dir must error")
+	}
+	writeTestLeaf(t, dir)
+	if err := h.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if !h.Loaded() {
+		t.Fatal("Loaded() after Reload = false")
+	}
+	cert, err := h.GetCertificate(nil)
+	if err != nil || cert == nil {
+		t.Fatalf("GetCertificate = %v, %v", cert, err)
+	}
+	// A failed Reload keeps the previous leaf.
+	if err := os.WriteFile(filepath.Join(dir, certfiles.Fullchain), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Reload(); err == nil {
+		t.Fatal("Reload of a corrupt chain must error")
+	}
+	if !h.Loaded() {
+		t.Fatal("a failed Reload dropped the old leaf")
+	}
+	if kept, err := h.GetCertificate(nil); err != nil || kept != cert {
+		t.Fatalf("GetCertificate after failed Reload = %v, %v; want the old leaf", kept, err)
+	}
 }

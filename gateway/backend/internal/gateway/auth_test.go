@@ -23,6 +23,21 @@ import (
 
 func newAuthTestServer(t *testing.T) (*Server, *portal.MemoryDirectory) {
 	t.Helper()
+	return newAuthTestServerWithFeatures(t, nil)
+}
+
+// newAuthTestServerWithFeatures is newAuthTestServer with an agent-features
+// registry shared by the portal and the server (nil: none, as in
+// newAuthTestServer).
+func newAuthTestServerWithFeatures(t *testing.T, features *agentFeaturesRegistry) (*Server, *portal.MemoryDirectory) {
+	t.Helper()
+	return newAuthTestServerWithDeps(t, features, nil)
+}
+
+// newAuthTestServerWithDeps is newAuthTestServerWithFeatures with a hook that
+// adjusts the portal's deps before the service is built.
+func newAuthTestServerWithDeps(t *testing.T, features *agentFeaturesRegistry, adjust func(*portal.ServiceDeps)) (*Server, *portal.MemoryDirectory) {
+	t.Helper()
 	ts := auth.NewTokenStore()
 	dir := portal.NewMemoryDirectory(ts)
 	acct := account.NewService(account.Deps{Users: dir, Sessions: dir, SetPasswordTokens: dir, SettingsVolatile: true}, account.Config{
@@ -31,10 +46,18 @@ func newAuthTestServer(t *testing.T) (*Server, *portal.MemoryDirectory) {
 	recorder := usage.NewRecorder()
 	routeStore := routing.NewMemoryStore()
 	seedGatewayTestRoutes(routeStore, time.Now().UTC())
-	svc := portal.NewService(portal.ServiceDeps{Users: dir, Tokens: dir, Usage: recorder, Routes: routeStore, Groups: dir, Projects: dir, SystemSettings: portal.NewMemorySystemSettings(), UIPrefs: portal.NewMemoryUIPreferences()})
+	deps := portal.ServiceDeps{Users: dir, Tokens: dir, Usage: recorder, Routes: routeStore, Groups: dir, Projects: dir, SystemSettings: portal.NewMemorySystemSettings(), UIPrefs: portal.NewMemoryUIPreferences()}
+	if features != nil {
+		deps.AgentFeatures = features
+	}
+	if adjust != nil {
+		adjust(&deps)
+	}
+	svc := portal.NewService(deps)
 	srv := New(ServerDeps{
 		Tokens: ts, Usage: recorder, Portal: svc, Account: acct, Routes: routeStore,
 		CookieSecure: false, SessionMaxAge: 24 * time.Hour, PublicURL: "http://localhost:8080",
+		AgentFeatures: features,
 	})
 	return srv, dir
 }

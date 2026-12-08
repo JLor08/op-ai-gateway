@@ -2331,3 +2331,173 @@ func TestExpandSingleVendorHostKeepsLazyPlanRefusal(t *testing.T) {
 		t.Errorf("args = %q, want %q", args, want)
 	}
 }
+
+// fakeInstalledVerifier answers VerifyInstalledBinary from a fixed table and
+// counts the calls.
+type fakeInstalledVerifier struct {
+	installed map[string]error // path -> verification error (nil = verified)
+	calls     int
+}
+
+func (f *fakeInstalledVerifier) VerifyInstalledBinary(path string) (bool, error) {
+	f.calls++
+	err, ok := f.installed[path]
+	return ok, err
+}
+
+// classErr mimics the install package's typed failures: a message (which may
+// hold anything) and a ReasonClass.
+type classErr struct{ msg, class string }
+
+func (e classErr) Error() string       { return e.msg }
+func (e classErr) ReasonClass() string { return e.class }
+
+// TestPermitInstalledBinaryOrder pins Permit's installed-binary step against
+// a fake verifier: the order (absolute path, exact allowlist match, then the
+// verifier), the three refusal shapes, and that a refusal names the setting
+// and the failure class but never a path or the verifier's own wording.
+func TestPermitInstalledBinaryOrder(t *testing.T) {
+	inst := filepath.Join(t.TempDir(), "bins", "llama", "v1", "llama-server.exe")
+	allowed := filepath.Join(t.TempDir(), "allowed-server.exe")
+	v := &fakeInstalledVerifier{installed: map[string]error{inst: nil}}
+	p := LocalPolicy{InstalledBinaries: v}
+
+	if err := p.Permit(Spec{Binary: inst}); err != nil {
+		t.Fatalf("verified installed binary with an empty allowlist: %v", err)
+	}
+	// Not absolute: refused before the verifier is asked.
+	v.calls = 0
+	mustRefuse(t, p.Permit(Spec{Binary: "llama-server.exe"}), "must be an absolute path")
+	if v.calls != 0 {
+		t.Fatalf("verifier asked for a relative path (%d calls)", v.calls)
+	}
+	// An exact allowlist match never consults the verifier.
+	p.AllowedBinaries = []string{allowed}
+	if err := p.Permit(Spec{Binary: allowed}); err != nil || v.calls != 0 {
+		t.Fatalf("allowlisted binary: err %v, verifier calls %d", err, v.calls)
+	}
+	// Not installed: exactly the message a policy without a verifier gives.
+	other := filepath.Join(t.TempDir(), "other.exe")
+	want := LocalPolicy{AllowedBinaries: []string{allowed}}.Permit(Spec{Binary: other})
+	got := p.Permit(Spec{Binary: other})
+	if want == nil || got == nil || got.Error() != want.Error() {
+		t.Fatalf("not installed: got %v, want %v", got, want)
+	}
+	// Not installed with an empty allowlist: the not-in-the-list refusal (the
+	// empty-allowlist message is for a policy without a verifier only).
+	p.AllowedBinaries = nil
+	mustRefuse(t, p.Permit(Spec{Binary: other}), "is not in the allowed-binaries list")
+
+	for class, err := range map[string]error{
+		"file missing":       classErr{"gone: " + inst, "file missing"},
+		"file changed":       classErr{"changed: " + inst, "file changed"},
+		"unexpected file":    classErr{"extra: " + inst, "unexpected file"},
+		"verification error": fmt.Errorf("io error at %s", inst),
+	} {
+		v.installed[inst] = err
+		got := p.Permit(Spec{Binary: inst})
+		want := "runtime: installed binary failed verification (runtime_allow_installed_binaries): " + class
+		if got == nil || got.Error() != want {
+			t.Errorf("%s: got %v, want %q", class, got, want)
+		}
+		if got != nil && strings.Contains(got.Error(), filepath.Dir(inst)) {
+			t.Errorf("%s: refusal names a path: %v", class, got)
+		}
+	}
+	// A class outside the known set is not passed through.
+	v.installed[inst] = classErr{"x", "at " + inst}
+	if got := p.Permit(Spec{Binary: inst}); got == nil || !strings.HasSuffix(got.Error(), ": verification error") {
+		t.Errorf("unknown class: %v", got)
+	}
+}
+
+// TestPermitInstalledBinaryWorkDirFake pins the work_dir rules for a verified
+// installed binary: R2's empty work_dir runs beside it; R3 adds its parent to
+// the allowed set; without R3 a configured AllowedDirs still bounds work_dir.
+func TestPermitInstalledBinaryWorkDirFake(t *testing.T) {
+	root := t.TempDir()
+	inst := filepath.Join(root, "bins", "llama", "v1", "llama-server.exe")
+	elsewhere := filepath.Join(root, "elsewhere")
+	v := &fakeInstalledVerifier{installed: map[string]error{inst: nil}}
+
+	p := LocalPolicy{InstalledBinaries: v, AllowedDirs: []string{elsewhere}}
+	if err := p.Permit(Spec{Binary: inst}); err != nil {
+		t.Fatalf("R2 empty work_dir: %v", err)
+	}
+	mustRefuse(t, p.Permit(Spec{Binary: inst, WorkDir: filepath.Dir(inst)}), "is not within any allowed directory")
+	p.AllowBinaryDirs = true
+	if err := p.Permit(Spec{Binary: inst, WorkDir: filepath.Join(filepath.Dir(inst), "sub")}); err != nil {
+		t.Fatalf("R3 parent of the installed binary: %v", err)
+	}
+	mustRefuse(t, p.Permit(Spec{Binary: inst, WorkDir: filepath.Join(root, "bins")}), "is not within any allowed directory")
+	// R3 with no AllowedDirs and an empty allowlist: the installed binary's
+	// directory is the whole allowed set.
+	p.AllowedDirs = nil
+	if err := p.Permit(Spec{Binary: inst, WorkDir: filepath.Dir(inst)}); err != nil {
+		t.Fatalf("R3 alone: %v", err)
+	}
+	mustRefuse(t, p.Permit(Spec{Binary: inst, WorkDir: elsewhere}), "is not within any allowed directory")
+}
+
+// TestInstalledExecOK pins the Windows name rule permitInstalled applies:
+// only ".exe" (ASCII case-insensitive). An extension-less name is re-resolved
+// through PATHEXT by os/exec, and a .bat/.cmd runs through cmd.exe.
+func TestInstalledExecOK(t *testing.T) {
+	for _, c := range []struct {
+		goos, path string
+		want       bool
+	}{
+		{"windows", `C:\bins\llama\v1\llama-server.exe`, true},
+		{"windows", `C:\bins\llama\v1\LLAMA-SERVER.EXE`, true},
+		{"windows", `C:\bins\llama\v1\llama-server`, false},
+		{"windows", `C:\bins\llama\v1.exe\llama-server`, false}, // ".exe" is a directory
+		{"windows", `C:\bins\llama\v1\run.bat`, false},
+		{"windows", `C:\bins\llama\v1\run.CMD`, false},
+		{"windows", `C:\bins\llama\v1\tool.com`, false},
+		{"windows", `C:\bins\llama\v1\.exe`, false},
+		{"windows", `C:/bins/llama/v1/llama-server`, false},
+		{"windows", `C:/bins/llama/v1/llama-server.exe`, true},
+		{"linux", "/srv/bins/llama/v1/llama-server", true},
+		{"linux", "/srv/bins/llama/v1/run.bat", true}, // no cmd.exe outside Windows
+		{"darwin", "/srv/bins/llama/v1/llama-server", true},
+	} {
+		if got := installedExecOK(c.path, c.goos); got != c.want {
+			t.Errorf("installedExecOK(%q, %s) = %v, want %v", c.path, c.goos, got, c.want)
+		}
+	}
+}
+
+// TestPermitInstalledBinaryOtherPaths pins the two paths beside the plain
+// native start with a verifier set: a WSL spec is judged by its wsl:// entries
+// alone and never asks the verifier (and no wsl:// entry permits an installed
+// native path), and an installed rpc-server still passes permitMember.
+func TestPermitInstalledBinaryOtherPaths(t *testing.T) {
+	inst := filepath.Join(t.TempDir(), "bins", "llama", "v1", "rpc-server.exe")
+	v := &fakeInstalledVerifier{installed: map[string]error{inst: nil, "/opt/llama/server": nil}}
+	p := LocalPolicy{InstalledBinaries: v}
+
+	mustRefuse(t, p.Permit(wslSpec("/opt/llama/server", "")), "runtime_wsl_exe")
+	p.AllowedBinaries = []string{"wsl://Ubuntu-24.04/opt/llama/other"}
+	p.WSL = WSLPolicy{Exe: `C:\WSL\wsl.exe`, User: "llm"}
+	mustRefuse(t, p.Permit(wslSpec("/opt/llama/server", "")), "runtime_allowed_binaries")
+	if v.calls != 0 {
+		t.Fatalf("a WSL spec asked the verifier (%d calls)", v.calls)
+	}
+	// A wsl:// entry is not a native entry: an installed native binary is
+	// still decided by the verifier alone.
+	if err := p.Permit(Spec{Binary: inst}); err != nil || v.calls != 1 {
+		t.Fatalf("installed native binary beside wsl:// entries: err %v, calls %d", err, v.calls)
+	}
+
+	p = LocalPolicy{InstalledBinaries: v}
+	member := memberSpec("rpcm_a", "rspec_h", "-t", "8")
+	member.Binary = inst
+	if err := p.Permit(member); err != nil {
+		t.Fatalf("installed rpc-server: %v", err)
+	}
+	member = memberSpec("rpcm_a", "rspec_h", "--port", "1")
+	member.Binary = inst
+	if err := p.Permit(member); !errors.Is(err, errMemberFlagReserved) {
+		t.Fatalf("installed rpc-server with a reserved flag: %v, want errMemberFlagReserved", err)
+	}
+}

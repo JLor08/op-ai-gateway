@@ -92,6 +92,13 @@ type WSSender struct {
 	// mu below.
 	runtimeWakeMu sync.Mutex
 
+	// transferUpdates is the transfer document's doorbell, shaped exactly like
+	// runtimeUpdates: latest-wins buffered(1) carrying the pushed document, a
+	// nil payload on every (re)connect meaning "resync over HTTP". It has its
+	// own drain-then-send lock so the two doorbells never contend.
+	transferUpdates chan json.RawMessage
+	transferWakeMu  sync.Mutex
+
 	// logWatchUpdates carries the gateway's runtime_log_config command (T3
 	// log streaming): the FULL set of spec IDs whose managed-process output
 	// it currently wants streamed. Latest-wins buffered(1), exactly like
@@ -158,6 +165,7 @@ func NewWSSender(gatewayURL, token string, httpClient *http.Client) (*WSSender, 
 		certUpdates:     make(chan struct{}, 1),
 		trustUpdates:    make(chan struct{}, 1),
 		runtimeUpdates:  make(chan json.RawMessage, 1),
+		transferUpdates: make(chan json.RawMessage, 1),
 		logWatchUpdates: make(chan json.RawMessage, 1),
 	}, nil
 }
@@ -196,6 +204,32 @@ func (s *WSSender) TrustUpdates() <-chan struct{} { return s.trustUpdates }
 // treat every nil, whatever its origin, as "resync over HTTP" -- which is
 // exactly the safe, idempotent fallback both cases want.
 func (s *WSSender) RuntimeUpdates() <-chan json.RawMessage { return s.runtimeUpdates }
+
+// TransferUpdates returns the channel carrying the latest gateway-pushed
+// transfer_config document, or a nil payload every time this connection is
+// (re)established ("resync over HTTP"). Same contract as RuntimeUpdates: a
+// latest-wins buffered(1) channel whose producer never blocks, so reading it
+// is never required to keep the connection alive, and a nil is always safe to
+// treat as "resync over HTTP" whatever its origin.
+func (s *WSSender) TransferUpdates() <-chan json.RawMessage { return s.transferUpdates }
+
+// wakeTransferConfig is wakeRuntimeConfig for the transfer document: drain any
+// stale pending document, then send the new one, as one critical section under
+// transferWakeMu (readLoop and maybeDial's connect hook call it from different
+// goroutines). Both selects are non-blocking, so readLoop never waits on a
+// consumer.
+func (s *WSSender) wakeTransferConfig(data json.RawMessage) {
+	s.transferWakeMu.Lock()
+	defer s.transferWakeMu.Unlock()
+	select {
+	case <-s.transferUpdates:
+	default:
+	}
+	select {
+	case s.transferUpdates <- data:
+	default:
+	}
+}
 
 // wakeCertUpdates is the shared non-blocking send both wake sources (readLoop's
 // cert_update frame, maybeDial's connect success) use. A full channel (an
@@ -479,6 +513,30 @@ func (s *WSSender) PostRuntimeLog(ctx context.Context, raw json.RawMessage) erro
 	return nil
 }
 
+// PostTransferReport writes ONE transfer_report frame: the merged upward state
+// of the transfer consumers (progress, outcomes, Hugging Face listings),
+// already marshalled by transfer.Driver.Report. Like PostRuntimeLog it never
+// dials and is not cached for resend: the report is re-built from live state
+// every second and re-sent as long as it is non-empty, so a reconnect is
+// repaired by the next tick. The error names the frame type only, never the
+// payload.
+func (s *WSSender) PostTransferReport(ctx context.Context, raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	conn := s.currentConn()
+	if conn == nil {
+		return errBackingOff
+	}
+	wctx, cancel := context.WithTimeout(ctx, s.writeTimeout)
+	defer cancel()
+	if err := wsjson.Write(wctx, conn, streamFrame{Type: "transfer_report", Data: raw}); err != nil {
+		s.dropConn(conn, isCleanClose(err))
+		return fmt.Errorf("write transfer report frame: %w", err)
+	}
+	return nil
+}
+
 // resendRuntimeReport writes the cached runtime report on a freshly-dialed
 // connection (best-effort; a write error is left for the ping/read loop to
 // reap), mirroring resendSystemReport exactly.
@@ -582,6 +640,8 @@ func (s *WSSender) maybeDial(ctx context.Context) error {
 	// a push while disconnected, so it wakes RuntimeUpdates() with a nil
 	// payload ("resync over HTTP") exactly like the cert/trust wakes above.
 	s.wakeRuntimeConfig(nil)
+	// And for the transfer document, which is delivered the same way.
+	s.wakeTransferConfig(nil)
 	return nil
 }
 
@@ -623,6 +683,8 @@ func (s *WSSender) readLoop(conn *websocket.Conn) {
 			s.wakeTrustUpdates()
 		case "runtime_config":
 			s.wakeRuntimeConfig(f.Data)
+		case "transfer_config":
+			s.wakeTransferConfig(f.Data)
 		case "runtime_log_config":
 			s.wakeLogWatch(f.Data)
 		}

@@ -298,6 +298,17 @@ for f in nginx/locations.conf "$work/k8s-locations.conf"; do
        inb && /^[ \t]*}/ { inb = 0 }
        END { exit ok ? 0 : 1 }' "$f" \
     || bad "$f: the bearer live-transcription location is gone or no longer sets 'proxy_request_buffering off' -- full-duplex streaming depends on it"
+  # Storage uploads: one chunk (8 MiB, portal.StorageUploadChunkBytes) per request,
+  # streamed to the gateway as it arrives -- the cap must hold a chunk but never a
+  # whole file, and a buffered request body would spool every chunk to nginx's disk.
+  awk '{ line = $0; sub(/#.*/, "", line); gsub(/^[ \t]+|[ \t]+$/, "", line) }
+       index(line, "location ~ ^/api/portal/storage-servers/[^/]+/uploads/ {") == 1 { inb = 1 }
+       inb && line ~ /client_max_body_size[ \t]+9m;/ { cap = 1 }
+       inb && line ~ /proxy_request_buffering[ \t]+off;/ { unbuf = 1 }
+       inb && line ~ /proxy_pass[ \t]+[^;]+;/ { pass = 1 }
+       inb && line ~ /}$/ { inb = 0 }
+       END { exit (cap && unbuf && pass) ? 0 : 1 }' "$f" \
+    || bad "$f: the storage-upload location is gone or no longer sets 'client_max_body_size 9m', 'proxy_request_buffering off' and a proxy_pass -- chunked uploads depend on it"
 done
 
 # Voice Chat's two requirements that are not location-level (see the voice-chat location in

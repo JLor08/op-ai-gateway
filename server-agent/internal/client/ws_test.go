@@ -1187,3 +1187,164 @@ func TestWakeRuntimeConfigConcurrentCallersNeverDeadlockOrLoseAllValues(t *testi
 	default:
 	}
 }
+
+// drainInitialTransferWake discards the nil payload every (re)connect pushes
+// onto TransferUpdates().
+func drainInitialTransferWake(t *testing.T, s *WSSender) {
+	t.Helper()
+	select {
+	case v := <-s.TransferUpdates():
+		if v != nil {
+			t.Fatalf("expected the initial connect wake to carry a nil payload, got %s", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected the initial connect wake on TransferUpdates()")
+	}
+}
+
+// TestWSTransferNilWakeOnConnect: a successful connect wakes TransferUpdates
+// with a nil payload ("resync over HTTP"), independently of RuntimeUpdates.
+func TestWSTransferNilWakeOnConnect(t *testing.T) {
+	g, up := newServerPusher()
+	ts := httptest.NewServer(g.handler(up))
+	defer ts.Close()
+	s := newTestWSSender(t, wsHTTPToWS(ts.URL))
+	defer s.Close()
+
+	if err := s.Post(context.Background(), wsTestSample()); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	<-up
+	drainInitialTransferWake(t, s)
+	drainInitialRuntimeConfigWake(t, s) // its own channel, untouched by the transfer wake
+
+	g.push(t, []byte(`{"type":"transfer_config","data":{"etag":"t1"}}`))
+	select {
+	case got := <-s.TransferUpdates():
+		if string(got) != `{"etag":"t1"}` {
+			t.Fatalf("TransferUpdates() = %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("transfer_config frame did not deliver its payload")
+	}
+	select {
+	case v := <-s.RuntimeUpdates():
+		t.Fatalf("a transfer_config frame must not wake RuntimeUpdates, got %s", v)
+	default:
+	}
+}
+
+// TestWSTransferConfigLatestWins: two back-to-back frames leave only the newest.
+func TestWSTransferConfigLatestWins(t *testing.T) {
+	g, up := newServerPusher()
+	ts := httptest.NewServer(g.handler(up))
+	defer ts.Close()
+	s := newTestWSSender(t, wsHTTPToWS(ts.URL))
+	defer s.Close()
+
+	if err := s.Post(context.Background(), wsTestSample()); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	<-up
+	drainInitialTransferWake(t, s)
+
+	g.push(t, []byte(`{"type":"transfer_config","data":{"v":1}}`))
+	g.push(t, []byte(`{"type":"transfer_config","data":{"v":2}}`))
+	time.Sleep(300 * time.Millisecond)
+
+	select {
+	case got := <-s.TransferUpdates():
+		if string(got) != `{"v":2}` {
+			t.Fatalf("latest-wins violated: %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected a pending document")
+	}
+	select {
+	case extra := <-s.TransferUpdates():
+		t.Fatalf("burst must coalesce into one pending document, got %s", extra)
+	default:
+	}
+}
+
+// TestWSUnknownFrameStillIgnored: adding transfer_config must not turn other
+// unknown frame types into anything but a no-op.
+func TestWSUnknownFrameStillIgnored(t *testing.T) {
+	g, up := newServerPusher()
+	ts := httptest.NewServer(g.handler(up))
+	defer ts.Close()
+	s := newTestWSSender(t, wsHTTPToWS(ts.URL))
+	defer s.Close()
+
+	if err := s.Post(context.Background(), wsTestSample()); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	<-up
+	drainInitialTransferWake(t, s)
+	conn := s.currentConn()
+
+	g.push(t, []byte(`{"type":"transfer_config_v2","data":{"x":1}}`))
+	g.push(t, []byte(`{"type":"transfer_report","data":{}}`))
+	time.Sleep(50 * time.Millisecond)
+	if s.currentConn() != conn {
+		t.Fatal("connection dropped after unknown frames")
+	}
+	select {
+	case v := <-s.TransferUpdates():
+		t.Fatalf("unknown frame woke TransferUpdates: %s", v)
+	default:
+	}
+}
+
+// TestWSPostTransferReportWritesFrame: the report goes up as a transfer_report
+// frame with the payload byte for byte; it never dials, and it is not cached
+// for resend on reconnect.
+func TestWSPostTransferReportWritesFrame(t *testing.T) {
+	frames := make(chan streamFrame, 8)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			var f streamFrame
+			if err := wsjson.Read(r.Context(), c, &f); err != nil {
+				return
+			}
+			frames <- f
+		}
+	}))
+	defer ts.Close()
+	s := newTestWSSender(t, wsHTTPToWS(ts.URL))
+	defer s.Close()
+
+	raw := json.RawMessage(`{"jobs":[{"job_id":"j1","phase":"done"}]}`)
+	if err := s.PostTransferReport(context.Background(), raw); err == nil {
+		t.Fatal("PostTransferReport must not dial: want an error while disconnected")
+	}
+	if s.currentConn() != nil {
+		t.Fatal("PostTransferReport dialed")
+	}
+	if err := s.Post(context.Background(), wsTestSample()); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	if err := s.PostTransferReport(context.Background(), raw); err != nil {
+		t.Fatalf("PostTransferReport: %v", err)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case f := <-frames:
+			if f.Type != "transfer_report" {
+				continue
+			}
+			if string(f.Data) != string(raw) {
+				t.Fatalf("data = %s", f.Data)
+			}
+			return
+		case <-deadline:
+			t.Fatal("no transfer_report frame arrived")
+		}
+	}
+}

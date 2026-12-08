@@ -1038,3 +1038,115 @@ listed in the head's `cluster_status` by member position.
 drain the head, wait (bounded, 60 s) for its stopped state on the status stream,
 then release every member, and only for a manual stop with `stop_members` stop
 them. A released member idles out on its 60 s timeout.
+
+## 6.10 Copy a package onto an AI server
+
+An operator copies a `ready` package of a storage server onto one or more AI servers
+([Storage Servers §16](cross-cutting/storage-servers.md#16-copy-jobs),
+[ADR-135](09-architecture-decisions.md#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)).
+The bytes go from the storage agent to the target; the gateway only decides and records.
+
+```mermaid
+sequenceDiagram
+    actor Op as Operator (portal)
+    participant GW as Gateway
+    participant NB as NetBird
+    participant ST as Storage agent (listener)
+    participant TG as Target agent
+
+    Op->>GW: GET .../packages/{pkg}/copy-targets
+    GW-->>Op: targets with verdicts (fits, path, space)
+    Op->>GW: POST .../packages/{pkg}/copies {target_server_ids}
+    GW->>GW: authorize source + target, package ready, snapshot, sealed secret, queued job
+    GW->>NB: storage policy pass (op-gw-storage-id, mesh path only)
+    GW->>GW: release queued job when source and target caps allow (running, expires +24 h)
+    GW-->>ST: transfer_config: grants[] (manifest, requester addrs, SHA-256 of secret)
+    GW-->>TG: transfer_config: target.copies[] (manifest, source endpoint, secret)
+    TG->>ST: GET /v1/copies/{job}/files/{i} (bearer secret, Range)
+    ST->>ST: grant, expiry, secret hash, requester IP, file size and SHA-256
+    ST-->>TG: bytes (paced by storage_max_transfer_mbps)
+    TG->>TG: verify SHA-256 against the gateway manifest, extract exactly the listing
+    TG->>TG: ledger Begin (pending), rename onto the final path (never overwrite), Commit
+    TG->>GW: transfer_report (progress every second, then done {path, files})
+    GW->>GW: check the result against the snapshot, finish the job, drop both entries
+```
+
+1. **Pick targets.** `copy-targets` lists the AI servers the caller manages and why one is not
+   eligible: the agent declares no `storage_target` or install directory for the kind, an active
+   copy exists, no allowed network path, or no known or too little free space.
+2. **Queue.** `copies` writes one queued `copy` job per eligible target (a refused target carries its
+   code and does not stop the others), runs the NetBird storage policy pass so the rule exists
+   before the target connects, and releases jobs while the source's imports plus copies and the
+   target's copies are below their caps (default 2 each).
+3. **Deliver.** On release the job enters both documents; both agents pick it up from the push or the
+   next poll. A gateway restart or an agent whose features are not yet known gets `503` instead of a
+   document that would make the agent delete its staging; a running copy whose path derivation
+   fails keeps its last good derivation for 5 minutes.
+4. **Pull and verify.** The target presents the job secret; the listener checks the grant in a fixed
+   order and re-hashes a changed file once. The target retries connection errors, `5xx` and an
+   unknown grant (the policy or document is not in force yet) with a backoff of 2 s to 30 s for 5
+   minutes, resumes from the checkpointed hash state, and refuses a file that does not match the
+   gateway's manifest. A source endpoint a later document changes (the listener switched to TLS,
+   a new address or port) is adopted by a queued or running job at its next attempt, after the
+   target's plaintext and certificate checks.
+5. **Install.** A binary's archive is extracted into staging and must equal the document's listing;
+   the tree is then renamed onto `<install_binaries_dir>/<name>/<version>/` or
+   `<install_models_dir>/<category>/<name>/`, recorded in the install ledger as pending before
+   the rename and committed after it ([Storage Servers §17](cross-cutting/storage-servers.md#17-the-install-ledger)).
+   A crash in between is reconciled at the next start and the job reports `done`.
+6. **Finish.** The gateway validates the done report against the snapshot, finishes the job, and
+   both entries leave the documents (the target deletes its staging, the storage agent drops the
+   grant); the NetBird rule lingers 24 h for a copy that ran.
+
+**Cancel and failure.** A cancel by the source's storage manager or a manager of the target, the
+deletion of the package (`copy.package_deleted`) or a gateway-side failure (grant expiry,
+a lost path, a deleted server) removes the entries from both documents: the target stops its
+worker and deletes its staging, the storage agent cuts the transfers in flight. A copy that
+fails at the target, or is cancelled before its rename, leaves nothing outside `.staging`. A
+done report the gateway rejects (`copy.result_invalid`) leaves the installed, ledger-recorded
+package, which the AI server's managers delete like any installed package.
+
+## 6.11 Start an installed binary under the local opt-in
+
+An agent-managed runtime spec names the absolute path of a binary a copy job installed (the
+path the portal's installed-package view shows), on an AI server whose operator turned on
+`runtime_allow_installed_binaries` ([Storage Servers §18](cross-cutting/storage-servers.md#18-installed-binaries-the-local-opt-in),
+[ADR-137](09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)).
+
+```mermaid
+sequenceDiagram
+    participant GW as Gateway
+    participant MGR as Runtime manager (event loop)
+    participant POL as LocalPolicy.Permit
+    participant LED as Install ledger
+    participant PW as Prewarm goroutine
+
+    PW->>LED: hash binary packages (start, ledger change, every 10 min)
+    GW-->>MGR: runtime config (spec.binary = installed path)
+    MGR->>POL: Permit(spec) on start
+    POL->>POL: absolute path; not an allowlist entry
+    POL->>LED: VerifyInstalledBinary(path)
+    LED->>LED: canonical path, same file and directories as recorded, not being deleted
+    LED->>LED: package tree: no unlisted file or link, names byte-exact
+    LED->>LED: every file: regular, recorded size, SHA-256 (cache by identity, size, mtime, ctime on Unix; miss hashes)
+    LED-->>POL: installed, verified (or failed with a class)
+    POL->>POL: RPC member and work_dir rules (package directory trusted like an allowlisted binary's)
+    POL-->>MGR: nil, or not_permitted naming runtime_allow_installed_binaries
+    MGR->>MGR: exec exactly the verified path (same loop turn)
+```
+
+1. **Prewarm.** The ledger's hash cache is filled for binary packages off the event loop, so a
+   start normally costs a few `stat` calls per package file.
+2. **Permit.** A binary that is not an exact allowlist entry is asked of the ledger. The path must
+   be the recorded one, spelled canonically (on Windows ending in `.exe`), and the package must
+   not be marked for deletion.
+3. **Verify the whole package.** The tree holds only the recorded files (an unlisted real
+   directory is allowed), and every file, the binary and each library beside it, has its recorded
+   size and SHA-256. A cache miss hashes the package on the loop, and other loop commands
+   (request routing included) wait meanwhile.
+4. **Start or refuse.** A verified binary goes on through the unchanged member and work-directory
+   rules and is executed verbatim in the same loop turn. A failed verification puts the spec in
+   `not_permitted` with `runtime: installed binary failed verification
+   (runtime_allow_installed_binaries): file missing | file changed | unexpected file`, never a
+   path; a binary that is not recorded gets the ordinary not-in-the-allowlist refusal. With the
+   opt-in off, nothing in this flow runs and `Permit` behaves as without the feature.

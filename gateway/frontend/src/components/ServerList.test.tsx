@@ -369,11 +369,45 @@ function baseServerListApi(): ServerListApi {
     runtimeSpec: vi.fn(async () => defaultRuntimeSpec()),
     runtimeWarnings: vi.fn(async () => ({ warnings: [] })),
     serverAdminGroupCandidates: vi.fn(async () => []),
+    getStorageCatalog: vi.fn(async () => ({
+      packages: [],
+      can_manage: false,
+      status: {
+        effective: true,
+        declared: true,
+        binaries_dir: true,
+        models_dir: true,
+        listening: true,
+        tls: false,
+        hf_token_configured: false,
+        listen_port: 0,
+        max_concurrent_transfers: 0,
+        max_transfer_mbps: 0,
+      },
+    })),
+    deleteStoragePackage: vi.fn(),
+    createStorageUpload: vi.fn(),
+    cancelStorageJob: vi.fn(async () => undefined),
+    requestHFListing: vi.fn(),
+    getHFListing: vi.fn(),
+    createHFImport: vi.fn(),
+    listStorageJobs: vi.fn(async () => []),
+    listServerStorageJobs: vi.fn(async () => []),
+    listInstalledPackages: vi.fn(async () => ({
+      supported: true,
+      allow_installed_binaries: true,
+      packages: [],
+    })),
+    deleteInstalledPackage: vi.fn(),
+    listCopyTargets: vi.fn(async () => []),
+    createCopyJobs: vi.fn(async () => []),
     serverAvailability: vi.fn(async () => ({ points: [], from: '', to: '' })),
     serverHardware: vi.fn(async () => ({ available: false })),
     serverPerfHistory: vi.fn(async () => ({ points: [], from: '', to: '' })),
     serverResourceGroups: vi.fn(async () => []),
     servers: vi.fn(async () => ({ data: [] })),
+    listStorageServers: vi.fn(async () => ({ data: [] })),
+    setServerRoles: vi.fn(),
     setServerAdminGroups: vi.fn(async () => makeServer('srv_1', 'healthy')),
     setServerCertificateOverride: vi.fn(async () => makeServer('srv_1', 'healthy')),
     setServerEnergy: vi.fn(async () => makeServer('srv_1', 'healthy')),
@@ -3585,5 +3619,297 @@ describe('ServerList managed_runtime_only control', () => {
     expect(
       screen.getByRole('checkbox', { name: t.serverManagedRuntimeOnlyLabel }),
     ).toBeInTheDocument();
+  });
+});
+
+// Storage servers: server roles (ai / storage), the storage section of the
+// list, the role editor and the role-aware admin-group candidates.
+describe('ServerList storage section and roles', () => {
+  const storageServer = { ...makeServer('stor', 'healthy'), roles: ['storage' as const] };
+  const dualServer = {
+    ...makeServer('dual', 'healthy'),
+    roles: ['ai' as const, 'storage' as const],
+  };
+
+  function renderStorage(overrides: Partial<ServerListApi> = {}, servers: PortalServer[] = []) {
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      serverAdminGroupCandidates: vi.fn(async () => defaultAdminGroupCandidates),
+      listStorageServers: vi.fn(async () => ({ data: servers })),
+      ...overrides,
+    };
+    render(
+      <ToastProvider>
+        <ServerList
+          t={t}
+          api={fakeApi}
+          servers={[]}
+          setServers={vi.fn()}
+          role="admin"
+          section="storage"
+        />
+      </ToastProvider>,
+    );
+    return fakeApi;
+  }
+
+  it('lists the storage servers from listStorageServers, not servers', async () => {
+    const fakeApi = renderStorage({}, [storageServer]);
+    expect(await screen.findByText('Server stor')).toBeInTheDocument();
+    expect(fakeApi.listStorageServers).toHaveBeenCalled();
+    expect(fakeApi.servers).not.toHaveBeenCalled();
+    expect(screen.getByRole('heading', { name: t.storageServers })).toBeInTheDocument();
+  });
+
+  it('offers no Applications or Benchmark action for a storage-only server', async () => {
+    renderStorage({}, [storageServer]);
+    await screen.findByText('Server stor');
+    expect(screen.queryByRole('button', { name: t.applicationManage })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: t.runBenchmark })).not.toBeInTheDocument();
+    // The role-independent actions stay.
+    expect(screen.getByRole('button', { name: t.agentToken })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.serverPerformance })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.serverAvailability })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.serverHardware })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.serverResourceGroupsAction })).toBeInTheDocument();
+  });
+
+  it('offers the catalog and jobs views for a storage-role server only', async () => {
+    renderStorage({}, [storageServer]);
+    await screen.findByText('Server stor');
+    fireEvent.click(screen.getByRole('button', { name: t.storageActionJobs }));
+    expect(await screen.findByText(t.storageJobsNoneActive)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: t.back }));
+    fireEvent.click(await screen.findByRole('button', { name: t.storageActionCatalog }));
+    expect(await screen.findByText(t.storageCatalogEmpty)).toBeInTheDocument();
+  });
+
+  it('keeps the Applications and Benchmark actions for a server that also has the ai role', async () => {
+    renderStorage({}, [dualServer]);
+    await screen.findByText('Server dual');
+    expect(screen.getByRole('button', { name: t.applicationManage })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.runBenchmark })).toBeInTheDocument();
+  });
+
+  it('sends roles: [storage] when creating from the storage section', async () => {
+    const createServer = vi.fn(
+      async (body: CreateServerRequest) =>
+        ({ ...makeServer('new', 'healthy'), ...body, roles: body.roles }) as CreateServerResponse,
+    );
+    renderStorage({ createServer });
+    fireEvent.click(await screen.findByRole('button', { name: t.serverCreate }));
+    expect(screen.getByRole('checkbox', { name: t.serverRoleStorage })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: t.serverRoleAi })).not.toBeChecked();
+    fireEvent.change(screen.getByLabelText(t.serverNameLabel), { target: { value: 'srv' } });
+    fireEvent.change(screen.getByLabelText(t.serverDomainLabel), {
+      target: { value: 'd.example.test' },
+    });
+    await screen.findByText(t.serverAdminGroupAuto('Default Admin Group'));
+    fireEvent.click(screen.getByRole('button', { name: t.serverCreate }));
+    await waitFor(() => expect(createServer).toHaveBeenCalledTimes(1));
+    expect(createServer.mock.calls[0][0].roles).toEqual(['storage']);
+  });
+
+  it('presets the ai role in the AI section and sends roles in canonical order', async () => {
+    const createServer = vi.fn(
+      async (body: CreateServerRequest) =>
+        ({ ...makeServer('new', 'healthy'), ...body, roles: body.roles }) as CreateServerResponse,
+    );
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      serverAdminGroupCandidates: vi.fn(async () => defaultAdminGroupCandidates),
+      createServer,
+    };
+    render(
+      <ToastProvider>
+        <ServerList t={t} api={fakeApi} servers={[]} setServers={vi.fn()} role="admin" />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.serverCreate }));
+    expect(screen.getByRole('checkbox', { name: t.serverRoleAi })).toBeChecked();
+    // Adding storage keeps the canonical ai, storage order.
+    fireEvent.click(screen.getByRole('checkbox', { name: t.serverRoleStorage }));
+    fireEvent.change(screen.getByLabelText(t.serverNameLabel), { target: { value: 'srv' } });
+    fireEvent.change(screen.getByLabelText(t.serverDomainLabel), {
+      target: { value: 'd.example.test' },
+    });
+    await screen.findByText(t.serverAdminGroupAuto('Default Admin Group'));
+    fireEvent.click(screen.getByRole('button', { name: t.serverCreate }));
+    await waitFor(() => expect(createServer).toHaveBeenCalledTimes(1));
+    expect(createServer.mock.calls[0][0].roles).toEqual(['ai', 'storage']);
+  });
+
+  it('requires at least one role on create', async () => {
+    renderStorage();
+    fireEvent.click(await screen.findByRole('button', { name: t.serverCreate }));
+    await screen.findByText(t.serverAdminGroupAuto('Default Admin Group'));
+    fireEvent.click(screen.getByRole('checkbox', { name: t.serverRoleStorage }));
+    expect(screen.getByText(t.serverRolesRequiredHint)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.serverCreate })).toBeDisabled();
+  });
+
+  it('asks for admin-group candidates by the selected roles and re-fetches when they change', async () => {
+    const serverAdminGroupCandidates = vi.fn(async () => defaultAdminGroupCandidates);
+    renderStorage({ serverAdminGroupCandidates });
+    await waitFor(() => expect(serverAdminGroupCandidates).toHaveBeenCalledWith(['storage']));
+    fireEvent.click(await screen.findByRole('button', { name: t.serverCreate }));
+    fireEvent.click(screen.getByRole('checkbox', { name: t.serverRoleAi }));
+    await waitFor(() =>
+      expect(serverAdminGroupCandidates).toHaveBeenLastCalledWith(['ai', 'storage']),
+    );
+  });
+
+  it('asks for the candidates by the server roles in the edit dialog', async () => {
+    const serverAdminGroupCandidates = vi.fn(async () => defaultAdminGroupCandidates);
+    renderStorage({ serverAdminGroupCandidates }, [dualServer]);
+    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    await waitFor(() =>
+      expect(serverAdminGroupCandidates).toHaveBeenLastCalledWith(['ai', 'storage']),
+    );
+  });
+
+  it('saves edited roles through setServerRoles', async () => {
+    const setServerRoles = vi.fn(async () => ({
+      ...storageServer,
+      roles: ['ai' as const, 'storage' as const],
+    }));
+    renderStorage({ setServerRoles }, [storageServer]);
+    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    const aiBox = await screen.findByRole('checkbox', { name: t.serverRoleAi });
+    expect(aiBox).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: t.serverRoleStorage })).toBeChecked();
+    fireEvent.click(aiBox);
+    fireEvent.click(screen.getByRole('button', { name: t.serverRolesSave }));
+    await waitFor(() => expect(setServerRoles).toHaveBeenCalledWith('stor', ['ai', 'storage']));
+    expect(await screen.findByText(t.serverRolesSaved)).toBeInTheDocument();
+  });
+
+  it('shows the role-in-use conflict inline when removing the ai role is refused', async () => {
+    const setServerRoles = vi.fn(async () => {
+      throw new PortalApiError(409, 'server.role_in_use', 'role in use');
+    });
+    renderStorage({ setServerRoles }, [dualServer]);
+    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: t.serverRoleAi }));
+    fireEvent.click(screen.getByRole('button', { name: t.serverRolesSave }));
+    const panel = screen.getByRole('button', { name: t.serverRolesSave }).closest('section')!;
+    expect(
+      await within(panel).findByText(`server.role_in_use: ${t.errorServerRoleInUse}`),
+    ).toBeInTheDocument();
+  });
+
+  it('shows the missing-right refusal inline', async () => {
+    const setServerRoles = vi.fn(async () => {
+      throw new PortalApiError(403, 'server.role_right_missing', 'missing');
+    });
+    renderStorage({ setServerRoles }, [dualServer]);
+    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: t.serverRoleStorage }));
+    fireEvent.click(screen.getByRole('button', { name: t.serverRolesSave }));
+    expect(
+      await screen.findByText(`server.role_right_missing: ${t.errorServerRoleRightMissing}`),
+    ).toBeInTheDocument();
+  });
+});
+
+describe('ServerList copy jobs action', () => {
+  const aiServer = makeServer('ai1', 'healthy');
+  const storageOnly = { ...makeServer('stor', 'healthy'), roles: ['storage' as const] };
+  const dual = { ...makeServer('dual', 'healthy'), roles: ['ai' as const, 'storage' as const] };
+
+  function renderIn(section: 'ai' | 'storage', servers: PortalServer[], over = {}) {
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      listStorageServers: vi.fn(async () => ({ data: servers })),
+      ...over,
+    };
+    render(
+      <ToastProvider>
+        <ServerList
+          t={t}
+          api={fakeApi}
+          servers={section === 'ai' ? servers : []}
+          setServers={vi.fn()}
+          role="admin"
+          section={section}
+        />
+      </ToastProvider>,
+    );
+    return fakeApi;
+  }
+
+  it('opens the server-scope copy jobs of an AI server from the AI section', async () => {
+    const fakeApi = renderIn('ai', [aiServer]);
+    fireEvent.click(await screen.findByRole('button', { name: t.serverActionCopyJobs }));
+    expect(await screen.findByText(t.storageJobsNoneActive)).toBeInTheDocument();
+    expect(fakeApi.listServerStorageJobs).toHaveBeenCalledWith('ai1', { active: true });
+    expect(fakeApi.listStorageJobs).not.toHaveBeenCalled();
+    // The same sub-view carries the installed packages (one action, no 11th).
+    expect(fakeApi.listInstalledPackages).toHaveBeenCalledWith('ai1');
+    expect(await screen.findByText(t.installedPackagesNone)).toBeInTheDocument();
+  });
+
+  it('offers it for an AI-role server only, and not in the storage section', async () => {
+    renderIn('storage', [dual]);
+    await screen.findByText('Server dual');
+    expect(screen.queryByRole('button', { name: t.serverActionCopyJobs })).toBeNull();
+    cleanup();
+    renderIn('ai', [storageOnly]);
+    await screen.findByText('Server stor');
+    expect(screen.queryByRole('button', { name: t.serverActionCopyJobs })).toBeNull();
+  });
+});
+
+describe('storage-servers view registration', () => {
+  it('is a nav entry at /storage-servers labelled Storage-Server, right after the AI servers', async () => {
+    const { navItems, viewRegistry } = await import('./views');
+    const idx = navItems.findIndex((i) => i.id === 'storageServers');
+    expect(idx).toBeGreaterThan(-1);
+    expect(navItems[idx].href).toBe('/storage-servers');
+    expect(messages.de[navItems[idx].labelKey]).toBe('Storage-Server');
+    expect(messages.en[navItems[idx].labelKey]).toBe('Storage servers');
+    expect(navItems[idx - 1].id).toBe('servers');
+    const gateCtx = {} as Parameters<typeof viewRegistry.servers.gate>[0];
+    expect(viewRegistry.storageServers.gate(gateCtx)).toBe(viewRegistry.servers.gate(gateCtx));
+  });
+});
+
+describe('switching between the AI and storage nav entries', () => {
+  it('does not carry the open edit form over to the other section', async () => {
+    const { viewRegistry } = await import('./views');
+    const aiServer = makeServer('ai1', 'healthy');
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      serverAdminGroupCandidates: vi.fn(async () => defaultAdminGroupCandidates),
+      listStorageServers: vi.fn(async () => ({ data: [] })),
+    };
+    const ctx = {
+      t,
+      api: fakeApi,
+      servers: [aiServer],
+      setServers: vi.fn(),
+      role: 'admin',
+      systemAdminMode: false,
+      onModelsChanged: vi.fn(),
+      loading: false,
+    } as unknown as Parameters<typeof viewRegistry.servers.render>[0];
+
+    const { rerender } = render(<ToastProvider>{viewRegistry.servers.render(ctx)}</ToastProvider>);
+    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    expect(await screen.findByText(t.serverEditTitle, { selector: 'h2' })).toBeInTheDocument();
+
+    rerender(<ToastProvider>{viewRegistry.storageServers.render(ctx)}</ToastProvider>);
+    // Back at the storage list, not still inside the AI server's edit form.
+    expect(await screen.findByRole('heading', { name: t.storageServers })).toBeInTheDocument();
+    expect(screen.queryByText(t.serverEditTitle)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(t.serverNameLabel)).not.toBeInTheDocument();
   });
 });

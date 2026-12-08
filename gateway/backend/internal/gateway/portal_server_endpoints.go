@@ -11,6 +11,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"strings"
 )
@@ -56,6 +57,49 @@ func (s *Server) handlePortalServers(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handlePortalStorageServers backs GET /api/portal/storage-servers: the
+// storage-role servers the caller manages on the storage side.
+func (s *Server) handlePortalStorageServers(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok {
+		return
+	}
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	resp, err := s.Portal.ListStorageServers(r.Context(), token)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, apierror.Response("server.list_failed", "storage server list failed", ""))
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handlePortalServerRoles backs PUT /api/portal/servers/{id}/roles with
+// {"roles":[...]}: it replaces the server's roles (Portal.SetServerRoles).
+func (s *Server) handlePortalServerRoles(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Roles []string `json:"roles"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+		return
+	}
+	dto, err := s.Portal.SetServerRoles(r.Context(), token, serverID, req.Roles)
+	if err != nil {
+		writePortalServerError(w, err, codeServerUpdateFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
 func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -65,6 +109,18 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 	parts := strings.Split(rest, "/")
 	if len(parts) == 2 && parts[1] == "applications" && parts[0] != "" {
 		s.handlePortalServerApplications(w, r, token, parts[0])
+		return
+	}
+	if len(parts) == 2 && parts[1] == "roles" && parts[0] != "" {
+		s.handlePortalServerRoles(w, r, token, parts[0])
+		return
+	}
+	if len(parts) == 2 && parts[1] == "storage-jobs" && parts[0] != "" {
+		s.handlePortalServerStorageJobs(w, r, token, parts[0])
+		return
+	}
+	if len(parts) >= 2 && parts[1] == "installed-packages" && parts[0] != "" {
+		s.handlePortalServerInstalledPackages(w, r, token, parts[0], parts[2:])
 		return
 	}
 	if len(parts) == 2 && parts[1] == "agent-token" && parts[0] != "" {
@@ -137,9 +193,10 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 			if !requireMethod(w, r, http.MethodGet) {
 				return
 			}
-			// Gate the status read on server ownership (no existence leak): a
-			// non-owner/non-admin gets the same not-found as an unknown id.
-			if _, err := s.Portal.GetServer(r.Context(), token, parts[0]); err != nil {
+			// Gate the status read on the AI side of the server (no existence
+			// leak): a non-manager, and a storage-only manager of a dual-role
+			// server, get the same not-found as an unknown id.
+			if err := s.Portal.AuthorizeServerManage(r.Context(), token, parts[0]); err != nil {
 				writePortalServerError(w, err, portal.CodeServerNotFound)
 				return
 			}
@@ -398,7 +455,9 @@ func (s *Server) handlePortalServerGPUBudgets(w http.ResponseWriter, r *http.Req
 // handleServerAdminGroupCandidates backs GET /api/portal/server-admin-group-candidates:
 // the admin-tier groups the caller may create/link a server into (system
 // scope -> every admin-tier group; anyone else -> the groups they may manage
-// servers through). Drives the create-server / linkage-editor picker.
+// servers through). Drives the create-server / linkage-editor picker. The
+// optional query roles=ai,storage names the roles the server will carry (absent:
+// ai); an unknown role is 400 server.role_unknown.
 func (s *Server) handleServerAdminGroupCandidates(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -407,7 +466,11 @@ func (s *Server) handleServerAdminGroupCandidates(w http.ResponseWriter, r *http
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	data, err := s.Portal.ServerAdminGroupCandidates(r.Context(), token)
+	var roles []string
+	if raw := r.URL.Query().Get("roles"); raw != "" {
+		roles = strings.Split(raw, ",")
+	}
+	data, err := s.Portal.ServerAdminGroupCandidates(r.Context(), token, roles)
 	if err != nil {
 		writePortalServerError(w, err, "server.admin_group_candidates_failed")
 		return
@@ -467,6 +530,10 @@ var portalServerErrRows = []errRow{
 	{err: portal.ErrServerAdminGroupInvalid, status: http.StatusBadRequest, code: "server.admin_group_invalid", msg: "admin group is invalid"},
 	{err: portal.ErrServerAdminGroupParentMismatch, status: http.StatusBadRequest, code: "server.admin_group_parent_mismatch", msg: "admin groups must share one parent system group"},
 	{err: portal.ErrServerForbidden, status: http.StatusForbidden, code: "server.forbidden", msg: "not allowed"},
+	{err: portal.ErrServerRoleRightMissing, status: http.StatusForbidden, code: "server.role_right_missing", msg: "the right for one of the server roles is missing"},
+	{err: portal.ErrServerRoleInUse, status: http.StatusConflict, code: "server.role_in_use", msg: "the role is in use: the ai role while the server has applications, the storage role while it has active storage jobs"},
+	{err: routing.ErrServerRolesEmpty, status: http.StatusBadRequest, code: "server.roles_empty", msg: "a server needs at least one role"},
+	{err: routing.ErrServerRoleUnknown, status: http.StatusBadRequest, code: "server.role_unknown", msg: "unknown server role"},
 	{err: portal.ErrNetbirdModuleDisabled, status: http.StatusConflict, code: "netbird.module_disabled", msg: "netbird module is not enabled"},
 	{err: portal.ErrNetbirdPeerInUse, status: http.StatusConflict, code: "netbird.peer_in_use", msg: "netbird peer is already linked to another server"},
 	{err: portal.ErrNetbirdPeerNotManaged, status: http.StatusConflict, code: "netbird.peer_not_managed", msg: "netbird peer is not managed by the gateway"},
@@ -597,6 +664,10 @@ func (s *Server) decorateAgentTokenStatus(ctx context.Context, fallbackOrigin st
 var portalAgentTokenErrRows = []errRow{
 	{err: store.ErrNotFound, status: http.StatusNotFound, code: portal.CodeServerNotFound, msg: msgServerNotFound},
 	{err: store.ErrConflict, status: http.StatusConflict, code: "agent_token.conflict", msg: "agent token secret collides with an existing token"},
+	// Generate and revoke are server infrastructure (authorizeServerInfra): a
+	// caller holding the right of only some of a dual-role server's roles gets
+	// the same 403 as on every other infrastructure endpoint.
+	{err: portal.ErrServerRoleRightMissing, status: http.StatusForbidden, code: "server.role_right_missing", msg: "the right for one of the server roles is missing"},
 }
 
 func writePortalAgentTokenError(w http.ResponseWriter, err error) {

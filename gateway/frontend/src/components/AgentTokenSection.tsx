@@ -264,6 +264,16 @@ export function buildServerAgentConfig(
   // (a spec that sets no work_dir still runs beside its binary either way).
   "runtime_allow_binary_dirs": false,
 
+  // When true, a binary this agent installed itself through a verified copy
+  // job may start without being listed in runtime_allowed_binaries -- but only
+  // while every file of its package (the binary and its libraries) still
+  // matches the hashes recorded at install time, checked before every start.
+  // Takes effect only together with install_binaries_dir. false (the default)
+  // permits nothing beyond runtime_allowed_binaries. Comes ONLY from this local
+  // file (or OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES); the gateway can never
+  // turn it on.
+  "runtime_allow_installed_binaries": false,
+
   // Path of the wsl.exe the agent launches WSL2-hosted model processes through
   // (a launch spec whose execution mode is "wsl"). Empty (the default) means
   // ${DEFAULT_WINDOWS_WSL_EXE} on Windows and "WSL not configured"
@@ -324,6 +334,69 @@ export function buildServerAgentConfig(
   // kept by dropping whole specs nobody is watching, least-recently-written
   // first. Raised to at least the number above plus 4 x 64 KiB.
   "runtime_log_buffer_total_bytes": 0,
+
+  // Absolute directory for storage-server binaries. File or environment only
+  // (OP_AGENT_STORAGE_BINARIES_DIR), no flag. Empty (the default) means not
+  // configured. When set, this server keeps its catalog of binary packages
+  // here (uploads and Hugging Face imports, plus their staging), serves them
+  // to copy targets through the storage listener and deletes them on request;
+  // its volume is also reported in the disk telemetry.
+  "storage_binaries_dir": "",
+
+  // Absolute directory for storage-server models. File or environment only
+  // (OP_AGENT_STORAGE_MODELS_DIR), no flag. Empty (the default) means not
+  // configured. Like storage_binaries_dir, for model packages.
+  "storage_models_dir": "",
+
+  // Absolute directory for installed binaries on this server. File or
+  // environment only (OP_AGENT_INSTALL_BINARIES_DIR), no flag. Empty (the
+  // default) means not configured. When set, binary packages copied from a
+  // storage server are installed here (recorded in the install ledger next to
+  // the runtime cache) and can be deleted through the portal; they run only
+  // with runtime_allow_installed_binaries. Keep it writable by the agent's
+  // account only. Its volume is also reported in the disk telemetry.
+  "install_binaries_dir": "",
+
+  // Absolute directory for installed models on this server. File or
+  // environment only (OP_AGENT_INSTALL_MODELS_DIR), no flag. Empty (the
+  // default) means not configured. Like install_binaries_dir, for model
+  // packages copied from a storage server.
+  "install_models_dir": "",
+
+  // Bind host of the storage-server listener. File or environment only
+  // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent
+  // derives it from its gateway-issued certificate, else all interfaces with
+  // a warning (without a certificate only mesh or loopback peers are
+  // accepted). Only used when storage_binaries_dir or storage_models_dir is
+  // set.
+  "storage_listen": "",
+
+  // TCP port of the storage-server listener. File or environment only
+  // (OP_AGENT_STORAGE_LISTEN_PORT), no flag. Default 8700 when absent; valid 1..65535 (an explicit 0 is
+  // refused).
+  "storage_listen_port": 8700,
+
+  // NAME of the environment variable holding the Hugging Face access token
+  // (never the token itself). File or environment only
+  // (OP_AGENT_STORAGE_HF_TOKEN_ENV), no flag. Empty (the default) means no
+  // token: only public repositories can be fetched.
+  "storage_hf_token_env": "",
+
+  // Hugging Face base URL used for storage downloads. File or environment only
+  // (OP_AGENT_STORAGE_HF_ENDPOINT), no flag. Must be an absolute http(s) URL;
+  // empty means the default https://huggingface.co.
+  // Credentials, a query or a fragment in the URL are refused.
+  "storage_hf_endpoint": "https://huggingface.co",
+
+  // Maximum parallel storage transfers. File or environment only
+  // (OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS), no flag. Default 2 when
+  // absent; valid 1..16 (an explicit 0 is refused).
+  "storage_max_concurrent_transfers": 2,
+
+  // Aggregate rate cap for storage transfers in Mbit/s. File or environment
+  // only (OP_AGENT_STORAGE_MAX_TRANSFER_MBPS), no flag. 0 (the default) means
+  // unlimited.
+  "storage_max_transfer_mbps": 0,
 
   // Skip TLS certificate verification. Self-signed dev gateways only. Default false.
   "tls_insecure": false,

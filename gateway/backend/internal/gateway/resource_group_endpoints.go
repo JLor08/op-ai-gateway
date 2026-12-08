@@ -83,7 +83,8 @@ func (s *Server) handlePortalResourceGroups(w http.ResponseWriter, r *http.Reque
 // (admin-group linkage editor, PUT-only), "/{id}/servers" (server
 // membership editor, PUT-only -- Task 5) plus the sibling
 // "/{id}/server-candidates" (GET-only, the membership-editor picker), and
-// "/{id}/provisions" (provisioned-for target editor, GET+PUT -- Resource
+// "/{id}/storage-provisions" (storage-access target editor, GET+PUT, same
+// shape as provisions but never granting routing), "/{id}/provisions" (provisioned-for target editor, GET+PUT -- Resource
 // Groups Phase 2, Task 5, spec 2026-08-12-resource-groups-phase-2-provisioning)
 // plus its sibling "/{id}/provision-candidates" (GET-only, the
 // provisioning-editor's combined users/user_groups/admin_groups/services
@@ -113,6 +114,8 @@ func (s *Server) handlePortalResourceGroupItem(w http.ResponseWriter, r *http.Re
 		s.handlePortalResourceGroupServerCandidates(w, r, token, id)
 	case len(parts) == 2 && parts[1] == "provisions":
 		s.handlePortalResourceGroupProvisions(w, r, token, id)
+	case len(parts) == 2 && parts[1] == "storage-provisions":
+		s.handlePortalResourceGroupStorageProvisions(w, r, token, id)
 	case len(parts) == 2 && parts[1] == "provision-candidates":
 		s.handlePortalResourceGroupProvisionCandidates(w, r, token, id)
 	case len(parts) == 2 && parts[1] == "vendor-accounts":
@@ -345,6 +348,49 @@ func (s *Server) handlePortalResourceGroupProvisions(w http.ResponseWriter, r *h
 	}
 }
 
+// handlePortalResourceGroupStorageProvisions backs GET/PUT
+// /api/portal/resource-groups/{id}/storage-provisions: the storage-access
+// target set, same body and gates as /provisions plus the storage right
+// (403 resource_group.storage_provision_forbidden).
+func (s *Server) handlePortalResourceGroupStorageProvisions(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	switch r.Method {
+	case http.MethodGet:
+		data, err := s.Portal.ResourceGroupStorageProvisionsView(r.Context(), token, id)
+		if err != nil {
+			writePortalResourceGroupError(w, err, "resource_group.storage_provisions_failed")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": data})
+	case http.MethodPut:
+		raw, ok := readRawJSON(w, r)
+		if !ok {
+			return
+		}
+		var body struct {
+			Provisions []struct {
+				Kind     string `json:"kind"`
+				TargetID string `json:"target_id"`
+			} `json:"provisions"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+			return
+		}
+		provisions := make([]routing.ResourceGroupProvision, 0, len(body.Provisions))
+		for _, p := range body.Provisions {
+			provisions = append(provisions, routing.ResourceGroupProvision{Kind: p.Kind, TargetID: p.TargetID})
+		}
+		if err := s.Portal.SetResourceGroupStorageProvisions(r.Context(), token, id, provisions); err != nil {
+			writePortalResourceGroupError(w, err, codeResourceGroupUpdateFailed)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	default:
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPut)
+		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
+	}
+}
+
 // handlePortalResourceGroupProvisionCandidates backs GET
 // /api/portal/resource-groups/{id}/provision-candidates: the combined
 // users/user_groups/admin_groups/services candidate set for resource group
@@ -404,6 +450,7 @@ var portalResourceGroupErrRows = []errRow{
 	{err: portal.ErrResourceGroupAdminGroupParentMismatch, status: http.StatusBadRequest, code: "resource_group.admin_group_parent_mismatch", msg: "admin groups must share one parent system group"},
 	{err: portal.ErrResourceGroupServerForbidden, status: http.StatusNotFound, code: "resource_group.server_forbidden", msg: "server not found"},
 	{err: portal.ErrResourceGroupServerSystemGroupMismatch, status: http.StatusBadRequest, code: "resource_group.server_system_group_mismatch", msg: "server must belong to the resource group's system group"},
+	{err: portal.ErrStorageProvisionForbidden, status: http.StatusForbidden, code: "resource_group.storage_provision_forbidden", msg: "the storage right on a server of this resource group is required"},
 	{err: portal.ErrResourceGroupProvisionTargetInvalid, status: http.StatusBadRequest, code: "resource_group.provision_target_invalid", msg: "provisioning target is invalid or not visible to you"},
 	// The shared vendor-account link (PUT .../vendor-accounts and GET
 	// .../vendor-account-candidates). The two switches are a 409, answered before the group

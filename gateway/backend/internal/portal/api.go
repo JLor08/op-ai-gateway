@@ -31,6 +31,11 @@ type API interface {
 	AgentCertificate(context.Context, string) (AgentCertificateDTO, error)
 	AgentProxyRoutes(context.Context, string) (AgentProxyRoutesDTO, error)
 	AgentRuntimeConfig(context.Context, string) (AgentRuntimeConfigDTO, error)
+	AgentTransferDocument(context.Context, string) (AgentTransferDocumentDTO, error)
+	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
+	RecordTransferCapabilities(context.Context, string, *string, *string) error
+	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
+	SweepStorageJobs(context.Context, time.Time, func(jobID string) (time.Time, bool))
 	CreateVendorAccountGroup(context.Context, auth.Token, CreateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)
 	DeleteVendorAccountGroup(context.Context, auth.Token, string) error
 	GetVendorAccountGroup(context.Context, auth.Token, string) (VendorAccountGroupDTO, error)
@@ -39,6 +44,24 @@ type API interface {
 	KeptUpClusterHeads(context.Context) ([]string, error)
 	ReconcileRPCPolicies(context.Context) []RPCPolicyWrite
 	AllowedServerIDs(context.Context, auth.Token, []string) (map[string]bool, error)
+	StorageVisibleServerIDs(context.Context, auth.Token) (map[string]bool, error)
+	StorageCatalog(context.Context, auth.Token, string) (StorageCatalogDTO, error)
+	DeleteStoragePackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
+	StorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
+	ServerStorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
+	CancelStorageJob(context.Context, auth.Token, string) error
+	InstalledPackages(context.Context, auth.Token, string) (InstalledPackagesDTO, error)
+	DeleteInstalledPackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
+	CreateStorageUpload(context.Context, auth.Token, string, CreateStorageUploadRequest) (StorageUploadDTO, error)
+	StorageUploadTarget(context.Context, auth.Token, string, string) (StorageListenerTarget, error)
+	NoteUploadChunk(string, time.Time)
+	RequestHFListing(context.Context, auth.Token, string, HFListingRequest) (HFListingDTO, error)
+	HFListing(context.Context, auth.Token, string, string) (HFListingDTO, error)
+	CreateHFImport(context.Context, auth.Token, string, CreateHFImportRequest) (StorageJobDTO, error)
+	CopyTargets(context.Context, auth.Token, string, string) ([]CopyTargetDTO, error)
+	CreateCopyJobs(context.Context, auth.Token, string, string, CreateCopyJobsRequest) ([]CopyJobResultDTO, error)
+	ResourceGroupStorageProvisionsView(context.Context, auth.Token, string) ([]ResourceGroupProvisionDTO, error)
+	SetResourceGroupStorageProvisions(context.Context, auth.Token, string, []routing.ResourceGroupProvision) error
 	AnthropicPromptCachingEnabled(context.Context) bool
 	ApplicationClusterCandidates(context.Context, auth.Token, string, string, string) (ClusterCandidateList, error)
 	AuthorizeBenchmarkScope(context.Context, auth.Token, string, string) (routing.AIServer, []BenchmarkTargetView, error)
@@ -150,6 +173,7 @@ type API interface {
 	ListServers(context.Context, auth.Token) (ServerListResponse, error)
 	ListServiceTokens(context.Context, auth.Token, string) ([]ServiceTokenDTO, error)
 	ListServices(context.Context, auth.Token) ([]ServiceDTO, error)
+	ListStorageServers(context.Context, auth.Token) (ServerListResponse, error)
 	ListTokens(context.Context, auth.Token) (TokenListResponse, error)
 	ListVendorAccounts(context.Context, auth.Token) (VendorAccountListResponse, error)
 	ManageableUserIDs(context.Context, auth.Token) (map[string]bool, error)
@@ -225,7 +249,7 @@ type API interface {
 	RuntimeWarnings(context.Context, auth.Token, string) ([]string, error)
 	SMTPRuntimeConfig(context.Context) (SMTPRuntimeConfig, error)
 	SaveChat(context.Context, auth.Token, string, UpdateChatRequest) (ChatDTO, error)
-	ServerAdminGroupCandidates(context.Context, auth.Token) ([]AdminGroupCandidateDTO, error)
+	ServerAdminGroupCandidates(context.Context, auth.Token, []string) ([]AdminGroupCandidateDTO, error)
 	ServerAvailability(context.Context, auth.Token, string, time.Duration) ([]routing.ServerAvailabilitySample, error)
 	ServerHardware(context.Context, auth.Token, string) (routing.ServerHardware, bool, error)
 	ServerModels(context.Context, auth.Token, string) ([]ServerModelDTO, error)
@@ -254,6 +278,7 @@ type API interface {
 	SetServerGPUBudgets(context.Context, auth.Token, string, SetGPUBudgetsRequest) ([]GPUBudgetDTO, error)
 	SetServerHTTPSSwitchOverride(context.Context, auth.Token, string, string) (ServerDTO, error)
 	SetServerNetbird(context.Context, auth.Token, string, bool, string, []string, bool, string, bool, bool) (ServerDTO, error)
+	SetServerRoles(context.Context, auth.Token, string, []string) (ServerDTO, error)
 	SetServiceAdminGroups(context.Context, auth.Token, string, []string) (ServiceDTO, error)
 	SetUserLimits(context.Context, auth.Token, string, LimitConfigDTO) (UserLimitsDTO, error)
 	SetUserPreference(context.Context, string, string, json.RawMessage) error

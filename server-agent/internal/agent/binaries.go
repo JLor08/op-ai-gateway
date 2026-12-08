@@ -421,12 +421,42 @@ func scanBinariesCtx(ctx context.Context, now time.Time, allowed []string, stat 
 // probed). A string that looks like a WSL entry but is not a well-formed one
 // is not listed.
 func scanAll(ctx context.Context, now time.Time, allowed []string, native *prober, w *wslProbes, cache map[string]cachedVersion) []BinaryInfo {
+	return scanWithInstalled(ctx, now, allowed, installedEntries{}, native, w, cache)
+}
+
+// installedEntries is the install ledger's side of a scan: its executable
+// files (native absolute paths) and the check each must pass right before it
+// is probed (nil: none passes).
+type installedEntries struct {
+	paths  []string
+	verify func(string) bool
+}
+
+// scanWithInstalled is scanAll plus the install ledger's executable files
+// (inst.paths, native absolute paths). An installed path that is also an
+// allowed entry is listed once, as the allowed entry. Every other installed
+// path is version/protocol-probed exactly like an allowed one -- through
+// native, executing that very path string -- but only when inst.verify(path)
+// passes right before; one that does not (nil verify included) is listed
+// with allowed:false and never executed, and its cached run is forgotten.
+func scanWithInstalled(ctx context.Context, now time.Time, allowed []string, inst installedEntries, native *prober, w *wslProbes, cache map[string]cachedVersion) []BinaryInfo {
 	sc := &binaryScan{
 		ctx: ctx, now: now, cache: cache,
 		out:   make([]BinaryInfo, 0, len(allowed)),
 		byDir: map[string]int{},
 	}
 	seen := map[string]bool{}
+	if !sc.addAllowed(allowed, seen, native, w) || !sc.addInstalled(inst, seen, native) {
+		return sc.out
+	}
+	inheritSiblingVersions(sc.out, sc.byDir)
+	return sc.out
+}
+
+// addAllowed lists every allowed entry not yet seen, marking each seen. It
+// reports false when a shutdown overtook a version run (see add): the scan
+// ends there.
+func (sc *binaryScan) addAllowed(allowed []string, seen map[string]bool, native *prober, w *wslProbes) bool {
 	for _, p := range allowed {
 		if p == "" || seen[p] {
 			continue
@@ -442,11 +472,35 @@ func scanAll(ctx context.Context, now time.Time, allowed []string, native *probe
 			ok = sc.add(p, p, native)
 		}
 		if !ok {
-			return sc.out
+			return false
 		}
 	}
-	inheritSiblingVersions(sc.out, sc.byDir)
-	return sc.out
+	return true
+}
+
+// addInstalled lists every installed path not yet seen, marking each seen:
+// probed through native when inst.verify passes, else listed unallowed and
+// never executed. It reports false when the scan is to end (ctx done, or a
+// shutdown overtook a version run).
+func (sc *binaryScan) addInstalled(inst installedEntries, seen map[string]bool, native *prober) bool {
+	for _, p := range inst.paths {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if sc.ctx.Err() != nil {
+			return false
+		}
+		if inst.verify == nil || !inst.verify(p) {
+			delete(sc.cache, p)
+			sc.out = append(sc.out, BinaryInfo{Path: p, Kind: binaryKind(p)})
+			continue
+		}
+		if !sc.add(p, p, native) {
+			return false
+		}
+	}
+	return true
 }
 
 // binaryScan is one scanAll pass: its inputs, and the inventory built so far.
@@ -646,7 +700,7 @@ func inheritSiblingVersions(out []BinaryInfo, byDir map[string]int) {
 	protoByDir := map[string]string{}
 	disagree := map[string]bool{}
 	for _, b := range out {
-		if b.Kind != binaryKindRPCServer || b.RPCProtocol == "" {
+		if b.Kind != binaryKindRPCServer || b.RPCProtocol == "" || !b.Allowed {
 			continue
 		}
 		dir := siblingDirKey(b.Path)
@@ -656,6 +710,9 @@ func inheritSiblingVersions(out []BinaryInfo, byDir map[string]int) {
 		protoByDir[dir] = b.RPCProtocol
 	}
 	for i := range out {
+		if !out[i].Allowed {
+			continue // an installed binary that failed verification: nothing to pair
+		}
 		if out[i].Kind == binaryKindLlamaServer {
 			if dir := siblingDirKey(out[i].Path); !disagree[dir] {
 				out[i].RPCProtocol = protoByDir[dir]
@@ -791,19 +848,39 @@ func execRPCProtocol(ctx context.Context, path string) (string, error) {
 	return res.text, werr
 }
 
+// InstalledBinarySource is the install ledger as the binary inventory sees
+// it (*install.Ledger implements it; this package does not import install).
+type InstalledBinarySource interface {
+	// ExecutablePaths lists the absolute paths of the committed binary
+	// records' executable files.
+	ExecutablePaths() []string
+	// VerifyInstalledBinary is the local policy's verification: installed
+	// and a nil error mean exec'ing exactly path runs the verified binary.
+	VerifyInstalledBinary(path string) (installed bool, err error)
+	// Subscribe returns a channel signalled when the committed set changes.
+	Subscribe() <-chan struct{}
+}
+
 // binaryInventory keeps the last computed inventory and decides whether a
 // sample has to carry it.
 type binaryInventory struct {
-	allowed    []string
-	stat       func(string) (fs.FileInfo, error)
-	runVersion func(ctx context.Context, path string) (string, error)
+	allowed []string
+	// installed, when set (the operator's installed-binaries opt-in is on),
+	// adds the ledger's executable files to the inventory; installedChanged
+	// is its change subscription, which triggers a rescan.
+	installed        InstalledBinarySource
+	installedChanged <-chan struct{}
+	stat             func(string) (fs.FileInfo, error)
+	runVersion       func(ctx context.Context, path string) (string, error)
 	// runProtocol is the rpc_server probe, injectable like runVersion.
 	runProtocol func(ctx context.Context, path string) (string, error)
 	wsl         wslProbeConfig
 	wslRun      wslCall
 
-	scanMu sync.Mutex // one scan at a time; guards cache
+	scanMu sync.Mutex // one scan at a time; guards cache and installedPaths
 	cache  map[string]cachedVersion
+	// installedPaths are the ledger's executable files of the last scan.
+	installedPaths []string
 
 	mu       sync.Mutex
 	ready    bool
@@ -825,11 +902,41 @@ func newBinaryInventory(allowed []string, wsl wslProbeConfig) *binaryInventory {
 	}
 }
 
+// withInstalled adds the install ledger's executable files to the inventory
+// (nil: none, the opt-in is off). It subscribes to the ledger's changes, so
+// an install or a delete rescans at once.
+func (b *binaryInventory) withInstalled(src InstalledBinarySource) *binaryInventory {
+	if src != nil {
+		b.installed, b.installedChanged = src, src.Subscribe()
+	}
+	return b
+}
+
+// verifyInstalled reports whether an installed path may be probed: exactly
+// what Permit would allow by name (runtimectl.InstalledExecOK: on Windows only
+// an .exe) and by the ledger (installed, every package file verified). The
+// probe then executes this very path string, never a re-resolved form.
+func (b *binaryInventory) verifyInstalled(p string) bool {
+	if !runtimectl.InstalledExecOK(p) {
+		return false
+	}
+	installed, err := b.installed.VerifyInstalledBinary(p)
+	return installed && err == nil
+}
+
 // rescan recomputes the inventory and stores it.
 func (b *binaryInventory) rescan(ctx context.Context) {
 	b.scanMu.Lock()
-	list := scanAll(ctx, time.Now(), b.allowed, &prober{stat: b.stat, runVersion: b.runVersion, runProtocol: b.runProtocol},
+	var installed []string
+	var verify func(string) bool
+	if b.installed != nil {
+		installed, verify = b.installed.ExecutablePaths(), b.verifyInstalled
+	}
+	list := scanWithInstalled(ctx, time.Now(), b.allowed, installedEntries{paths: installed, verify: verify},
+		&prober{stat: b.stat, runVersion: b.runVersion, runProtocol: b.runProtocol},
 		&wslProbes{ctx: ctx, cfg: b.wsl, call: b.wslRun}, b.cache)
+	b.pruneCacheLocked(installed)
+	b.installedPaths = installed
 	b.scanMu.Unlock()
 	if ctx.Err() != nil {
 		return
@@ -840,13 +947,32 @@ func (b *binaryInventory) rescan(ctx context.Context) {
 	b.mu.Unlock()
 }
 
-// nextRetry is the earliest time a failed version run of an allowed path is
-// due again, and whether any is pending.
+// pruneCacheLocked forgets the cached runs of every path that is neither an
+// allowed entry nor one of installed (a deleted package's binaries), so no
+// retry of a path that is gone keeps the rescan loop busy. Caller holds
+// scanMu.
+func (b *binaryInventory) pruneCacheLocked(installed []string) {
+	keep := make(map[string]struct{}, len(b.allowed)+len(installed))
+	for _, p := range b.allowed {
+		keep[p] = struct{}{}
+	}
+	for _, p := range installed {
+		keep[p] = struct{}{}
+	}
+	for p := range b.cache {
+		if _, ok := keep[p]; !ok {
+			delete(b.cache, p)
+		}
+	}
+}
+
+// nextRetry is the earliest time a failed version run of an inventoried path
+// (allowed or installed) is due again, and whether any is pending.
 func (b *binaryInventory) nextRetry() (time.Time, bool) {
 	b.scanMu.Lock()
 	defer b.scanMu.Unlock()
 	var next time.Time
-	for _, p := range b.allowed {
+	for _, p := range append(append([]string(nil), b.allowed...), b.installedPaths...) {
 		cv, ok := b.cache[p]
 		if ok && !cv.ok && (next.IsZero() || cv.retryAt.Before(next)) {
 			next = cv.retryAt
@@ -856,7 +982,9 @@ func (b *binaryInventory) nextRetry() (time.Time, bool) {
 }
 
 // run rescans immediately and then every binaryRescanInterval until ctx ends,
-// earlier when a failed version run is due again before that.
+// earlier when a failed version run is due again before that, and at once
+// when the install ledger's committed set changed (installedChanged; nil
+// without the installed-binaries opt-in, which never fires).
 func (b *binaryInventory) run(ctx context.Context) {
 	b.rescan(ctx)
 	t := time.NewTimer(b.untilNextScan())
@@ -867,6 +995,15 @@ func (b *binaryInventory) run(ctx context.Context) {
 			return
 		case <-t.C:
 			b.rescan(ctx)
+			t.Reset(b.untilNextScan())
+		case <-b.installedChanged:
+			b.rescan(ctx)
+			if !t.Stop() {
+				select {
+				case <-t.C:
+				default:
+				}
+			}
 			t.Reset(b.untilNextScan())
 		}
 	}

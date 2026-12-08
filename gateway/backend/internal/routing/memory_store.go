@@ -91,6 +91,19 @@ type MemoryStore struct {
 	// keyed by the (comparable, two-string-field) ResourceGroupProvision
 	// value itself — suffices; no per-link timestamp is needed.
 	resourceGroupProvisions map[string]map[ResourceGroupProvision]struct{}
+	// resourceGroupStorageProvisions mirrors resource_group_storage_provisions
+	// (migration 126): the same shape as resourceGroupProvisions, a separate
+	// set that never grants routing.
+	resourceGroupStorageProvisions map[string]map[ResourceGroupProvision]struct{}
+	// storagePackages, storageJobs and transferCaps mirror storage_packages
+	// (+ storage_package_files), storage_jobs and server_transfer_capabilities
+	// (migration 128).
+	storagePackages map[string]StoragePackage
+	storageJobs     map[string]StorageJob
+	transferCaps    map[string]TransferCapabilities
+	// installedPackages mirrors server_installed_packages (migration 129):
+	// serverID -> install job id -> row.
+	installedPackages map[string]map[string]InstalledPackage
 	// principalLimits mirrors principal_limits: principalType -> principalID ->
 	// LimitConfig (Phase 2 of the service-accounts work).
 	principalLimits map[string]map[string]LimitConfig
@@ -221,51 +234,56 @@ type MemoryStore struct {
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		servers:                     map[string]AIServer{},
-		telemetry:                   map[string]ServerTelemetry{},
-		hardware:                    map[string]ServerHardware{},
-		samples:                     map[string][]TelemetrySample{},
-		availSamples:                map[string][]ServerAvailabilitySample{},
-		benchmarks:                  map[string][]BenchmarkRun{},
-		affinities:                  map[AffinityKey]RouteAffinity{},
-		owners:                      map[string]map[string]struct{}{},
-		serverAdminGroups:           map[string]map[string]time.Time{},
-		applications:                map[string]Application{},
-		mappings:                    map[string]ModelMapping{},
-		agentTokens:                 map[string]agentTokenRecord{},
-		groups:                      map[string]ModelGroup{},
-		groupMembers:                map[string][]GroupMember{},
-		modelSettings:               map[string]ModelSetting{},
-		services:                    map[string]Service{},
-		serviceDelegates:            map[string]map[string]bool{},
-		serviceAllowed:              map[string]map[string]struct{}{},
-		serviceAdminGroups:          map[string]map[string]time.Time{},
-		resourceGroups:              map[string]ResourceGroup{},
-		resourceGroupAdminGroups:    map[string]map[string]time.Time{},
-		resourceGroupServers:        map[string]map[string]time.Time{},
-		resourceGroupProvisions:     map[string]map[ResourceGroupProvision]struct{}{},
-		principalLimits:             map[string]map[string]LimitConfig{},
-		certificates:                map[string]Certificate{},
-		runtimeSpecs:                map[string]RuntimeSpec{},
-		runtimeSpecGPUs:             map[string][]RuntimeSpecGPU{},
-		coresidency:                 map[string][]CoResidencyRule{},
-		coresidencyMode:             map[string]CoResidencyMode{},
-		gpuBudgets:                  map[string][]ServerGPUBudget{},
-		serverBinaries:              map[string]map[string]ServerBinary{},
-		rpcMemberSpecs:              map[string]RPCMemberSpec{},
-		rpcMemberSpecGPUs:           map[string][]RPCMemberSpecGPU{},
-		clusterMembers:              map[string][]ClusterMember{},
-		clusterMemberGPUs:           map[string][]ClusterMemberGPU{},
-		runtimeReports:              map[string]ServerRuntimeReport{},
-		mappingCapabilities:         map[string]map[string]CapabilityRow{},
-		mappingReasoning:            map[string]ReasoningSetting{},
-		mappingCache:                map[string]map[modelMappingCacheKey]ModelMappingCacheRow{},
-		vendorAccounts:              map[string]VendorAccount{},
-		vendorAccountModels:         map[string][]VendorAccountModel{},
-		vendorAccountUsage:          map[string]VendorAccountUsage{},
-		vendorAccountPrices:         map[string][]VendorAccountPrice{},
-		vendorAccountCreditReadings: map[string][]VendorCreditReading{},
-		vendorAccountCostLimits:     map[string]map[VendorCostLimitScope]VendorAccountCostLimit{},
+		servers:                        map[string]AIServer{},
+		telemetry:                      map[string]ServerTelemetry{},
+		hardware:                       map[string]ServerHardware{},
+		samples:                        map[string][]TelemetrySample{},
+		availSamples:                   map[string][]ServerAvailabilitySample{},
+		benchmarks:                     map[string][]BenchmarkRun{},
+		affinities:                     map[AffinityKey]RouteAffinity{},
+		owners:                         map[string]map[string]struct{}{},
+		serverAdminGroups:              map[string]map[string]time.Time{},
+		applications:                   map[string]Application{},
+		mappings:                       map[string]ModelMapping{},
+		agentTokens:                    map[string]agentTokenRecord{},
+		groups:                         map[string]ModelGroup{},
+		groupMembers:                   map[string][]GroupMember{},
+		modelSettings:                  map[string]ModelSetting{},
+		services:                       map[string]Service{},
+		serviceDelegates:               map[string]map[string]bool{},
+		serviceAllowed:                 map[string]map[string]struct{}{},
+		serviceAdminGroups:             map[string]map[string]time.Time{},
+		resourceGroups:                 map[string]ResourceGroup{},
+		resourceGroupAdminGroups:       map[string]map[string]time.Time{},
+		resourceGroupServers:           map[string]map[string]time.Time{},
+		resourceGroupProvisions:        map[string]map[ResourceGroupProvision]struct{}{},
+		resourceGroupStorageProvisions: map[string]map[ResourceGroupProvision]struct{}{},
+		storagePackages:                map[string]StoragePackage{},
+		storageJobs:                    map[string]StorageJob{},
+		transferCaps:                   map[string]TransferCapabilities{},
+		installedPackages:              map[string]map[string]InstalledPackage{},
+		principalLimits:                map[string]map[string]LimitConfig{},
+		certificates:                   map[string]Certificate{},
+		runtimeSpecs:                   map[string]RuntimeSpec{},
+		runtimeSpecGPUs:                map[string][]RuntimeSpecGPU{},
+		coresidency:                    map[string][]CoResidencyRule{},
+		coresidencyMode:                map[string]CoResidencyMode{},
+		gpuBudgets:                     map[string][]ServerGPUBudget{},
+		serverBinaries:                 map[string]map[string]ServerBinary{},
+		rpcMemberSpecs:                 map[string]RPCMemberSpec{},
+		rpcMemberSpecGPUs:              map[string][]RPCMemberSpecGPU{},
+		clusterMembers:                 map[string][]ClusterMember{},
+		clusterMemberGPUs:              map[string][]ClusterMemberGPU{},
+		runtimeReports:                 map[string]ServerRuntimeReport{},
+		mappingCapabilities:            map[string]map[string]CapabilityRow{},
+		mappingReasoning:               map[string]ReasoningSetting{},
+		mappingCache:                   map[string]map[modelMappingCacheKey]ModelMappingCacheRow{},
+		vendorAccounts:                 map[string]VendorAccount{},
+		vendorAccountModels:            map[string][]VendorAccountModel{},
+		vendorAccountUsage:             map[string]VendorAccountUsage{},
+		vendorAccountPrices:            map[string][]VendorAccountPrice{},
+		vendorAccountCreditReadings:    map[string][]VendorCreditReading{},
+		vendorAccountCostLimits:        map[string]map[VendorCostLimitScope]VendorAccountCostLimit{},
 
 		resourceGroupVendorAccounts: map[string]map[string]time.Time{},
 		vendorAccountAdminGroups:    map[string]map[string]time.Time{},
@@ -277,6 +295,11 @@ func NewMemoryStore() *MemoryStore {
 func (m *MemoryStore) CreateAIServer(_ context.Context, host AIServer) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if len(host.Roles) > 0 {
+		if _, err := NormalizeServerRoles(host.Roles); err != nil {
+			return err
+		}
+	}
 	if _, ok := m.servers[host.ID]; ok {
 		return storeerr.ErrConflict
 	}
@@ -296,6 +319,7 @@ func (m *MemoryStore) UpdateAIServer(_ context.Context, host AIServer) error {
 	updated := copyAIServer(host)
 	updated.NetbirdIP = stored.NetbirdIP
 	updated.LANInterfaces = stored.LANInterfaces
+	updated.Roles = append([]string(nil), stored.Roles...)
 	updated.GPULegacyVendor, updated.GPUVendorNote = stored.GPULegacyVendor, stored.GPUVendorNote
 	m.servers[host.ID] = updated
 	return nil
@@ -437,6 +461,24 @@ func (m *MemoryStore) UpdateServerLANInterfaces(_ context.Context, id, interface
 	return nil
 }
 
+// UpdateServerRoles mirrors the SQL targeted UPDATE: it sets only the roles
+// (normalised, an invalid set is rejected). An unknown id is ErrNotFound.
+func (m *MemoryStore) UpdateServerRoles(_ context.Context, id string, roles []string) error {
+	normalized, err := NormalizeServerRoles(roles)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	server, ok := m.servers[id]
+	if !ok {
+		return storeerr.ErrNotFound
+	}
+	server.Roles = normalized
+	m.servers[id] = server
+	return nil
+}
+
 // UpdateServerNetbirdGroups mirrors the SQL targeted UPDATE: it sets only the
 // opaque netbird_group_ids JSON mirror. An unknown id is ErrNotFound.
 func (m *MemoryStore) UpdateServerNetbirdGroups(_ context.Context, id, groupsJSON string) error {
@@ -549,6 +591,8 @@ func (m *MemoryStore) DeleteAIServer(_ context.Context, id string) error {
 	delete(m.availSamples, id)            // server_availability_samples
 	delete(m.gpuBudgets, id)              // ai_server_gpu_budgets
 	delete(m.serverBinaries, id)          // server_binaries
+	m.deleteStorageForServerLocked(id)    // storage_packages, server_transfer_capabilities
+	delete(m.installedPackages, id)       // server_installed_packages
 	m.deleteRPCServerStateLocked(id)      // rpc_member_specs, rpc_cluster_members
 	delete(m.runtimeReports, id)          // server_runtime_reports
 	m.deleteAffinitiesForServerLocked(id) // route_affinity.server_id
@@ -2197,9 +2241,10 @@ func (m *MemoryStore) DeleteResourceGroup(_ context.Context, id string) error {
 		return storeerr.ErrNotFound
 	}
 	delete(m.resourceGroups, id)
-	delete(m.resourceGroupAdminGroups, id) // cascade (FK on delete cascade)
-	delete(m.resourceGroupServers, id)     // cascade (FK on delete cascade)
-	delete(m.resourceGroupProvisions, id)  // cascade (FK on delete cascade)
+	delete(m.resourceGroupAdminGroups, id)       // cascade (FK on delete cascade)
+	delete(m.resourceGroupServers, id)           // cascade (FK on delete cascade)
+	delete(m.resourceGroupProvisions, id)        // cascade (FK on delete cascade)
+	delete(m.resourceGroupStorageProvisions, id) // cascade (FK on delete cascade)
 	// resource_group_vendor_accounts is keyed rgID -> accountID, so dropping the
 	// group's own entry is the whole cascade (the account side is the reverse
 	// loop in DeleteVendorAccount).
@@ -2554,6 +2599,72 @@ func (m *MemoryStore) ResourceGroupIDsByProvisionTargets(_ context.Context, kind
 	return ids, nil
 }
 
+// SetResourceGroupStorageProvisions mirrors the SQL replace transaction over
+// resource_group_storage_provisions.
+func (m *MemoryStore) SetResourceGroupStorageProvisions(_ context.Context, rgID string, provisions []ResourceGroupProvision) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.resourceGroups[rgID]; !ok {
+		return storeerr.ErrNotFound
+	}
+	set := make(map[ResourceGroupProvision]struct{}, len(provisions))
+	for _, p := range provisions {
+		set[ResourceGroupProvision{Kind: p.Kind, TargetID: p.TargetID}] = struct{}{}
+	}
+	m.resourceGroupStorageProvisions[rgID] = set
+	return nil
+}
+
+// ResourceGroupStorageProvisions mirrors the SQL `order by target_kind,
+// target_id` listing. Always non-nil, empty when none.
+func (m *MemoryStore) ResourceGroupStorageProvisions(_ context.Context, rgID string) ([]ResourceGroupProvision, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	provs := m.resourceGroupStorageProvisions[rgID]
+	out := make([]ResourceGroupProvision, 0, len(provs))
+	for p := range provs {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].TargetID < out[j].TargetID
+	})
+	return out, nil
+}
+
+// ResourceGroupIDsByStorageProvisionTargets mirrors the SQL reverse lookup over
+// the storage-access set; an empty targetIDs returns (nil, nil).
+func (m *MemoryStore) ResourceGroupIDsByStorageProvisionTargets(_ context.Context, kind string, targetIDs []string) ([]string, error) {
+	if len(targetIDs) == 0 {
+		return nil, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	wanted := make(map[string]struct{}, len(targetIDs))
+	for _, id := range targetIDs {
+		wanted[id] = struct{}{}
+	}
+	ids := make([]string, 0)
+	for rgID, provs := range m.resourceGroupStorageProvisions {
+		if _, exists := m.resourceGroups[rgID]; !exists {
+			continue
+		}
+		for p := range provs {
+			if p.Kind != kind {
+				continue
+			}
+			if _, ok := wanted[p.TargetID]; ok {
+				ids = append(ids, rgID)
+				break
+			}
+		}
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
 // ProvisionedResourceGroupIDs returns the set of every resource group id that
 // carries at least one provision (of any kind).
 func (m *MemoryStore) ProvisionedResourceGroupIDs(_ context.Context) (map[string]bool, error) {
@@ -2727,6 +2838,11 @@ func copyVendorAccountUsage(u VendorAccountUsage) VendorAccountUsage {
 
 func copyAIServer(host AIServer) AIServer {
 	host.LastSeenAt = copyTimePtr(host.LastSeenAt)
+	if normalized, err := NormalizeServerRoles(host.Roles); err == nil {
+		host.Roles = normalized
+	} else {
+		host.Roles = []string{ServerRoleAI}
+	}
 	return host
 }
 
@@ -2739,7 +2855,36 @@ func copyTelemetrySample(sample TelemetrySample) TelemetrySample {
 	sample.CPUCores = append([]float64(nil), sample.CPUCores...)
 	sample.GPUs = append([]GPUSample(nil), sample.GPUs...)
 	sample.Net = append([]NetSample(nil), sample.Net...)
+	sample.CPUPowerW = copyFloatPtr(sample.CPUPowerW)
+	sample.SystemPowerW = copyFloatPtr(sample.SystemPowerW)
+	sample.CPUTempC = copyFloatPtr(sample.CPUTempC)
+	if sample.Disks != nil {
+		disks := make([]DiskSample, len(sample.Disks))
+		for i, d := range sample.Disks {
+			d.Dirs = append([]string(nil), d.Dirs...)
+			d.ReadBytes = copyUint64Ptr(d.ReadBytes)
+			d.WriteBytes = copyUint64Ptr(d.WriteBytes)
+			disks[i] = d
+		}
+		sample.Disks = disks
+	}
 	return sample
+}
+
+func copyFloatPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func copyUint64Ptr(p *uint64) *uint64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func copyApplication(app Application) Application {

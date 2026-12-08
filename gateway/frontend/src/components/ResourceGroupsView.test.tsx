@@ -98,6 +98,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           }) as ResourceGroupProvisionCandidates,
       ),
       setResourceGroupProvisions: vi.fn(async () => ({ ok: true })),
+      resourceGroupStorageProvisions: vi.fn(async () => [] as ResourceGroupProvision[]),
+      setResourceGroupStorageProvisions: vi.fn(async () => ({ ok: true })),
     };
     Object.assign(fakeApi, opts.overrides ?? {});
 
@@ -184,6 +186,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
             }) as ResourceGroupProvisionCandidates,
         ),
         setResourceGroupProvisions: vi.fn(async () => ({ ok: true })),
+        resourceGroupStorageProvisions: vi.fn(async () => [] as ResourceGroupProvision[]),
+        setResourceGroupStorageProvisions: vi.fn(async () => ({ ok: true })),
       };
       render(
         <ToastProvider>
@@ -756,6 +760,123 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       const alert = await screen.findByRole('alert');
       expect(alert.textContent ?? '').toContain('resource_group.provision_target_invalid');
+    });
+  });
+
+  describe(`ResourceGroupsView storage-access provisions [${locale}]`, () => {
+    const candidates: ResourceGroupProvisionCandidates = {
+      users: [{ id: 'usr_2', email: 'bob@example.com', display_name: 'Bob' }],
+      user_groups: [{ id: 'ug_1', name: 'UG One' }],
+      admin_groups: [],
+      services: [],
+    };
+
+    it('loads the storage list separately from the routing list', async () => {
+      renderResourceGroupsView({
+        groups: [makeResourceGroup({ id: 'rgrp_sto' })],
+        overrides: {
+          resourceGroupProvisionCandidates: vi.fn(async () => candidates),
+          resourceGroupProvisions: vi.fn(async () => [
+            { kind: 'user' as const, target_id: 'usr_r', target_name: 'Routing Rita' },
+          ]),
+          resourceGroupStorageProvisions: vi.fn(async () => [
+            { kind: 'user_group' as const, target_id: 'ug_s', target_name: 'Storage Team' },
+          ]),
+        },
+      });
+
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      const routing = (await screen.findByText(t.resourceGroupProvisionsSectionTitle)).closest(
+        'section',
+      )!;
+      const storage = screen
+        .getByText(t.resourceGroupStorageProvisionsSectionTitle)
+        .closest('section')!;
+      expect(await within(routing).findByText('Routing Rita')).toBeInTheDocument();
+      expect(within(routing).queryByText('Storage Team')).not.toBeInTheDocument();
+      expect(await within(storage).findByText('Storage Team')).toBeInTheDocument();
+      expect(within(storage).queryByText('Routing Rita')).not.toBeInTheDocument();
+    });
+
+    it('adds and saves storage access without touching the routing provisions', async () => {
+      const setResourceGroupProvisions = vi.fn(async () => ({ ok: true }));
+      const setResourceGroupStorageProvisions = vi.fn(async () => ({ ok: true }));
+      let storageCall = 0;
+      const resourceGroupStorageProvisions = vi.fn(async () => {
+        storageCall += 1;
+        return storageCall === 1
+          ? []
+          : [{ kind: 'user' as const, target_id: 'usr_2', target_name: 'Bob' }];
+      });
+      renderResourceGroupsView({
+        groups: [makeResourceGroup({ id: 'rgrp_sto2' })],
+        overrides: {
+          resourceGroupProvisionCandidates: vi.fn(async () => candidates),
+          setResourceGroupProvisions,
+          resourceGroupStorageProvisions,
+          setResourceGroupStorageProvisions,
+        },
+      });
+
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      await screen.findByText(t.resourceGroupStorageProvisionsSectionTitle);
+      expect(screen.getByText(t.resourceGroupStorageProvisionsEmpty)).toBeInTheDocument();
+
+      fireEvent.mouseDown(screen.getByLabelText(t.resourceGroupStorageProvisionsAddTargetLabel));
+      fireEvent.click(await screen.findByRole('option', { name: 'Bob' }));
+      fireEvent.click(
+        screen.getByRole('button', { name: t.resourceGroupStorageProvisionsAddAction }),
+      );
+      fireEvent.click(screen.getByRole('button', { name: t.resourceGroupStorageProvisionsSave }));
+
+      await waitFor(() =>
+        expect(setResourceGroupStorageProvisions).toHaveBeenCalledWith('rgrp_sto2', [
+          { kind: 'user', target_id: 'usr_2' },
+        ]),
+      );
+      expect(setResourceGroupProvisions).not.toHaveBeenCalled();
+      expect(await screen.findByText(t.resourceGroupStorageProvisionsSaved)).toBeInTheDocument();
+    });
+
+    it('saving routing provisions does not write the storage list', async () => {
+      const setResourceGroupProvisions = vi.fn(async () => ({ ok: true }));
+      const setResourceGroupStorageProvisions = vi.fn(async () => ({ ok: true }));
+      renderResourceGroupsView({
+        groups: [makeResourceGroup({ id: 'rgrp_sto3' })],
+        overrides: {
+          resourceGroupProvisionCandidates: vi.fn(async () => candidates),
+          setResourceGroupProvisions,
+          setResourceGroupStorageProvisions,
+        },
+      });
+
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      await screen.findByText(t.resourceGroupProvisionsSectionTitle);
+      fireEvent.click(screen.getByRole('button', { name: t.resourceGroupProvisionsSave }));
+      await waitFor(() => expect(setResourceGroupProvisions).toHaveBeenCalledTimes(1));
+      expect(setResourceGroupStorageProvisions).not.toHaveBeenCalled();
+    });
+
+    it('shows the forbidden message when the storage right is missing', async () => {
+      renderResourceGroupsView({
+        groups: [makeResourceGroup({ id: 'rgrp_sto4' })],
+        overrides: {
+          resourceGroupProvisionCandidates: vi.fn(async () => candidates),
+          setResourceGroupStorageProvisions: vi.fn(async () => {
+            throw new PortalApiError(
+              403,
+              'resource_group.storage_provision_forbidden',
+              'storage right required',
+            );
+          }),
+        },
+      });
+
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      await screen.findByText(t.resourceGroupStorageProvisionsSectionTitle);
+      fireEvent.click(screen.getByRole('button', { name: t.resourceGroupStorageProvisionsSave }));
+      const alert = await screen.findByRole('alert');
+      expect(alert.textContent ?? '').toContain(t.errorResourceGroupStorageProvisionForbidden);
     });
   });
 

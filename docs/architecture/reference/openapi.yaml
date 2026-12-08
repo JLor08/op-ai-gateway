@@ -2149,6 +2149,10 @@ paths:
     get:
       tags: [portal]
       summary: Currently running benchmark jobs (visibility-filtered)
+      description: >
+        Filtered by the AI-side server gate (authorizeServer): a run is listed
+        only when the caller manages the AI side of its server, so a
+        storage-only manager of a dual-role server does not see its runs.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -2953,20 +2957,420 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
     post:
       tags: [portal]
-      summary: Register an AI server
+      summary: Register a server (optional roles, default ["ai"])
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/storage-servers:
+    get:
+      tags: [portal]
+      summary: Storage-role servers the caller manages on the storage side
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/storage-servers/{id}/packages:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Package catalog and role status of a storage server
+      description: >
+        Answers {packages, can_manage, status}. Each package carries id, kind
+        (binary or model), category, name, version, archive_format, source
+        (upload or huggingface), hf_repo, hf_revision, state (ingesting, ready,
+        failed, deleting, missing), error, size_bytes, unpacked_bytes, files
+        (rel_path, size_bytes, sha256), entry_count and created_at. status is
+        {effective, declared, binaries_dir, models_dir, listening, tls,
+        hf_token_configured, listen_port, max_concurrent_transfers,
+        max_transfer_mbps}. A caller who reaches the server only through a
+        storage-access provision (a viewer) reads it too, with can_manage false
+        and hf_token_configured hidden; anyone else gets 404 server.not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/storage-servers/{id}/packages/{pkg}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: pkg, in: path, required: true, schema: { type: string } }
+    delete:
+      tags: [portal]
+      summary: Remove a package from a storage server
+      description: >
+        Answers the delete job (200). A failed package with nothing on disk is
+        removed at once; any other removable package becomes deleting behind a
+        storage_delete job the agent carries out. 403 storage.manage_forbidden
+        for a viewer, 404 storage.package_not_found, 409 storage.package_busy
+        while a job runs on the package.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/jobs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Storage jobs of a server, newest first
+      description: >
+        Answers {"data": [job]}. Query active=1 (or true) lists queued and
+        running jobs only; limit defaults to 50 and is capped at 500 (a value
+        that is not a non-negative integer is 400 storage.invalid_limit). A job
+        is {id, kind (upload, hf_import, storage_delete, copy; a delete_installed
+        job of an AI server never appears here), state (queued,
+        running, done, failed, cancelled), initiated_by, initiated_by_name,
+        source_server_id, target_server_id, package_id, error_code,
+        error_message, package (the package snapshot), bytes_total, created_at,
+        started_at, finished_at}; a running job also carries progress {phase,
+        bytes_done, bytes_total, rate_bps, eta_seconds, current_file,
+        updated_at}. Only the server's storage-side jobs are listed: those
+        whose source it is (uploads, imports, package deletes and the copies it
+        serves); a copy onto a dual-role server from another storage server is
+        listed only by /api/portal/servers/{id}/storage-jobs. Needs the storage
+        right (403 storage.manage_forbidden for a viewer).
+      parameters:
+        - { name: active, in: query, required: false, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 0 } }
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/storage-jobs/{job}/cancel:
+    parameters:
+      - { name: job, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Cancel a queued or running storage job
+      description: >
+        204 with an empty body. The package of an upload or import fails with
+        job.cancelled, a package being deleted returns to its prior state, and
+        the agent drops the job and its staging. A copy may be cancelled by the
+        source's storage manager or by anyone who passes authorizeServer on the
+        target. 409 storage.job_finished for a finished job; 404 server.not_found for an unknown job or one on a server
+        the caller cannot see.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Cancelled (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/packages/{pkg}/copy-targets:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: pkg, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: AI servers a storage package can be copied onto
+      description: >
+        Answers {"data": [{server_id, name, eligible, reason, fits,
+        free_bytes, required_bytes}]}: every AI server the caller manages
+        except the source. reason (when not eligible) is one of
+        copy.target_not_configured, copy.kind_not_configured,
+        copy.already_present (the target's installed inventory holds the same
+        kind, category, name and version with the same digest),
+        copy.collision (same coordinates, different digest), copy.already_running,
+        copy.no_network_path, copy.space_unknown or copy.space_insufficient;
+        the two inventory verdicts apply only to a target whose agent declares
+        runtime_installed_binaries and storage_target; fits, free_bytes and required_bytes (the
+        archive, its unpacked size and the safety margin) are set once the
+        space was judged. The source must be catalog-visible to the caller
+        (404 server.not_found otherwise); 404 storage.package_not_found for
+        another server's package, 409 storage.package_not_ready unless the
+        package is ready.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/packages/{pkg}/copies:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: pkg, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Queue a copy of a storage package onto AI servers
+      description: >
+        Body {target_server_ids: [...]} (1 to 32 safe segments after a repeated
+        id is collapsed into its first occurrence, else 400
+        storage.copy_invalid). Answers 200 {"data": [{target_server_id, job,
+        error_code}]}, one entry per target in request order: the queued copy
+        job, or the code the target was refused with (the verdict codes of
+        copy-targets, server.not_found for a target the caller may not copy
+        onto or that has no ai role, storage.package_not_ready, or
+        storage.copy_failed for a store error). A refused target does not stop
+        the others. The job records the initiating user and is released to
+        running while the source's imports plus copies and the target's copies
+        are below their caps.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/servers/{id}/storage-jobs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Copy jobs onto an AI server, newest first
+      description: >
+        Answers {"data": [job]} with the job shape of the storage list. Query
+        active=1 lists queued and running jobs only; limit defaults to 50 and
+        is capped at 500 (400 storage.invalid_limit). Needs authorizeServer on
+        the target (404 otherwise). A job whose source storage server's catalog
+        the caller cannot see is reduced: source_server_id, package_id and
+        error_message are blank and package keeps only kind, category, name and
+        version.
+      parameters:
+        - { name: active, in: query, required: false, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 0 } }
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/servers/{id}/installed-packages:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Packages the AI server's agent reports as installed
+      description: >
+        Answers {supported, allow_installed_binaries, packages: [{install_job_id,
+        package_id, kind, category, name, version, digest, path, files, bytes,
+        installed_at, delete_job}]}. supported is whether the agent declares
+        runtime_installed_binaries and storage_target; allow_installed_binaries
+        is the agent-local opt-in as the agent reports it (display only). path
+        is the absolute installed path to paste into a runtime spec. delete_job
+        (the storage job shape) is the running delete of the package, or else
+        its newest delete that failed or was cancelled. The list follows the
+        agent's install ledger, never the jobs. Needs authorizeServer (404
+        server.not_found otherwise).
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/StorageError' }
+  /api/portal/servers/{id}/installed-packages/{installJobId}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: installJobId, in: path, required: true, schema: { type: string } }
+    delete:
+      tags: [portal]
+      summary: Delete an installed package through the agent's install ledger
+      description: >
+        Answers 202 with the running delete_installed job (no source server,
+        the AI server as target). Needs authorizeServer (404 server.not_found
+        otherwise); 409 storage.installed_packages_unsupported unless the agent
+        declares runtime_installed_binaries and storage_target; 404
+        storage.installed_package_not_found for an install job id its inventory
+        does not list. A delete already running for the package answers that
+        job. The agent removes only the files and then empty directories its
+        ledger lists for the package, by exact name, and fails the job with
+        install.package_in_use while a running instance uses a binary of it.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '202': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/uploads:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Start a chunked upload into a storage server
+      description: >
+        Body {kind (binary or model), category, name, version, archive_format
+        (zip or tar.gz, binaries only), files: [{rel_path, size,
+        expected_sha256}]}. A binary is exactly one archive file named by the
+        server; a model has 1 to 64 files; a file is 1 byte to 1 TiB and
+        expected_sha256 is optional, 64 lowercase hex digits. Answers 201
+        {job_id, package_id, chunk_bytes, files}. 400 storage.upload_invalid
+        or storage.version_not_allowed; 409 storage.dir_not_configured,
+        storage.space_unknown, storage.space_insufficient,
+        storage.no_secure_path, storage.package_exists, storage.package_busy or
+        storage.secret_key_required; 502 storage.agent_unreachable.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+        '502': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/uploads/{job}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: job, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Upload status as the storage listener reports it
+      description: >
+        Relayed from the listener, Cache-Control no-store: {files: [{rel_path,
+        received_bytes, complete}], state (receiving, finalizing, done,
+        failed), error_code}. The browser resumes each file from received_bytes.
+        404 storage.upload_not_found for a job that is not a running upload of
+        the server, 409 storage.job_finished for a finished one, 409
+        storage.upload_pending while the agent has not applied the session yet,
+        502 storage.agent_unreachable.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+        '502': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/uploads/{job}/files/{index}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: job, in: path, required: true, schema: { type: string } }
+      - { name: index, in: path, required: true, schema: { type: integer, minimum: 0 } }
+    put:
+      tags: [portal]
+      summary: Relay one upload chunk to the storage listener
+      description: >
+        The raw chunk is the body (at most 8 MiB, a Content-Length is required)
+        and offset must equal the bytes the agent already holds. The gateway
+        streams the body to the listener as it arrives and stores nothing.
+        Answers 200 {received_bytes, complete}. Errors carry the gateway's
+        envelope plus the listener's own fields code, received_bytes and
+        error_code: 400 upload.invalid_request, 409 upload.offset_mismatch (with
+        received_bytes), upload.size_exceeded, upload.hash_mismatch or
+        upload.session_failed, 413 upload.chunk_too_large, 507 upload.no_space;
+        the listener's upload.io_failed and upload.unauthorized come back as
+        502. A listener code outside this list is 502 storage.agent_bad_response,
+        and error_code is relayed only when it has the shape of a code (at most
+        64 bytes of lowercase letters, digits, '.' and '_').
+        408 storage.chunk_incomplete when the body stops arriving (60 s
+        per read), 411 storage.length_required, 409 storage.upload_pending
+        (Retry-After 1), 502 storage.agent_unreachable or
+        storage.agent_bad_response.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: offset, in: query, required: true, schema: { type: integer, minimum: 0 } }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/StorageError' }
+        '409': { $ref: '#/components/responses/StorageError' }
+        '411': { $ref: '#/components/responses/StorageError' }
+        '413': { $ref: '#/components/responses/StorageError' }
+        '502': { $ref: '#/components/responses/StorageError' }
+        '507': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/hf/listings:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Ask a storage server to list a Hugging Face repository
+      description: >
+        Body {repo, revision} (revision defaults to main). Answers 201 with the
+        pending listing {request_id, state, repo, revision, commit, error_code,
+        files, truncated}. The request is cached in gateway memory for 5
+        minutes. 400 storage.hf_invalid_repo, 409 storage.dir_not_configured,
+        429 storage.hf_listing_limit.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+        '429': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/hf/listings/{rid}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: rid, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Poll a Hugging Face listing
+      description: >
+        Cache-Control no-store. state is pending, ready or failed; a ready
+        listing carries the commit and files [{path, size, lfs, importable}]
+        (truncated at 2000), a failed one an error_code (hf.invalid_repo,
+        hf.invalid_request, hf.not_found, hf.unauthorized, hf.rate_limited,
+        hf.unavailable or hf.bad_response). 410 storage.hf_listing_expired once
+        the listing is unknown or past its cache time.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/hf/imports:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Import chosen files of a ready Hugging Face listing as a model
+      description: >
+        Body {request_id, category, name, paths} (at most 4 MiB; 1 to 2000
+        paths of the listing, each keeping its repository path as rel_path).
+        Answers 201 with the hf_import job, queued until the server is below
+        its import cap. 400 storage.hf_import_invalid, 409
+        storage.hf_listing_not_ready, storage.dir_not_configured,
+        storage.space_unknown, storage.space_insufficient,
+        storage.package_exists or storage.package_busy, 410
+        storage.hf_listing_expired.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+        '410': { $ref: '#/components/responses/StorageError' }
+  /api/portal/servers/{id}/roles:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the roles of a server
+      description: >
+        Body {"roles": ["ai", "storage"]} (at least one; canonical order is
+        applied). Needs the right of every role the server carries: 404 when
+        none is held, 403 server.role_right_missing when only some are.
+        409 server.role_in_use when ai is removed while the server has
+        applications, or storage while the server is the source of a queued or
+        running storage job; 400 server.roles_empty or server.role_unknown.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/servers/{id}:
     description: >
       Per-server management surface. Sub-paths (see api-surface.md):
       energy, admin-groups, applications, agent-token, resource-groups,
       models, certificate, https-switch-override, ping, gpu-budgets,
-      gpu-vendor-note/dismiss. The server DTO carries gpu_legacy_vendor (the
+      gpu-vendor-note/dismiss, roles. The server DTO carries roles (ai,
+      storage; an older row reads ai), gpu_legacy_vendor (the
       vendor an empty GPU vendor stands for on this server, omitted when none
       is stored) and gpu_vendor_note (true while the legacy-vendor review note
-      is raised, omitted otherwise).
+      is raised, omitted otherwise). Infrastructure sub-paths (energy,
+      admin-groups, agent-token POST/DELETE, certificate,
+      https-switch-override, resource-groups, roles) need the right of every
+      role the server carries: 404 when none is held, 403
+      server.role_right_missing when only some are.
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
     get:
@@ -3559,6 +3963,9 @@ paths:
         text/event-stream. Events "snapshot" and "update" both carry the
         COMPLETE row set wrapped as {"runtimes":[...]} — not {"data":[...]}
         like the other portal streams — so a consumer replaces, never appends.
+        Behind the AI-side authorizeServer, checked before the first stream
+        byte: a storage-only manager of a dual-role server gets 404 like a
+        stranger.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/SSE' }
@@ -3613,7 +4020,9 @@ paths:
         400 runtime_logs.spec_invalid (spec_id too long -- the id is also
         shipped to the agent inside the watch command, so it is rejected rather
         than clamped), 503 runtime_logs.too_many_specs (this server already has
-        the maximum number of distinct specs under view).
+        the maximum number of distinct specs under view). Behind the AI-side
+        authorizeServer, checked before the first stream byte (404 for a
+        storage-only manager of a dual-role server).
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       parameters:
         - { name: spec_id, in: query, required: true, schema: { type: string } }
@@ -3965,6 +4374,30 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OkTrue' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/resource-groups/{id}/storage-provisions:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Storage-access targets of a resource group
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [portal]
+      summary: Replace the storage-access targets of a resource group
+      description: >
+        Body {"provisions": [{"kind", "target_id"}]}, the shape of /provisions.
+        A separate set that never grants routing. Needs the storage right on a
+        storage-role server in the group (system bypasses), else 403
+        resource_group.storage_provision_forbidden.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/portal/resource-groups/{id}/vendor-accounts:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -4039,9 +4472,16 @@ paths:
     get:
       tags: [portal]
       summary: Addable admin-group candidates for servers
+      description: >
+        Optional query roles (comma-separated, ai and storage): the groups
+        where the caller holds the right of every named role. Absent means ai.
+        A role outside the vocabulary is 400 server.role_unknown.
+      parameters:
+        - { name: roles, in: query, required: false, schema: { type: string } }
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
   /api/portal/service-admin-group-candidates:
     get:
       tags: [portal]
@@ -5615,6 +6055,61 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/agent/v1/transfers:
+    get:
+      tags: [agent]
+      summary: Transfer document (desired storage work) for the caller's own server
+      description: >
+        The server id comes only from the agent token. {etag, storage}: storage
+        is absent for a server without the storage role and otherwise holds
+        uploads [{job_id, secret_sha256, package, expected_sha256}], hf_lists
+        [{request_id, repo, revision}], hf_imports [{job_id, package, repo,
+        commit, files}], deletes [{job_id, package_id}] and grants [{job_id,
+        package_id, files, requester_addrs, secret_sha256, expires_at}]. A
+        server that declared storage_target also gets target {copies:
+        [{job_id, package, entries, unpacked_bytes, source {host, port, tls,
+        server_name}, secret, expires_at}], deletes: [{job_id,
+        install_job_id}]}, deletes being the running delete_installed jobs of
+        the server (both arrays always present). ETag-conditional;
+        the validator appears BOTH in the ETag header (quoted) and as an in-body
+        etag field, because the same document is pushed as a transfer_config
+        WebSocket frame. A failed derivation is a static 500
+        transfers.read_failed, never an empty document. A document that must not
+        be served is a 503 with Retry-After 1: transfers.agent_features_pending
+        while the agent's feature declaration is unknown, and
+        transfers.copy_derivation_pending while a running copy cannot be
+        derived and has no earlier derivation (at most 5 minutes). Cache-Control:
+        no-store.
+      security: [{ agentToken: [] }]
+      parameters:
+        - { name: If-None-Match, in: header, required: false, schema: { type: string } }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '304': { description: Not modified (empty body) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { description: 'Static error transfers.agent_features_pending or transfers.copy_derivation_pending, with Retry-After: 1' }
+        '500': { description: 'Static error transfers.read_failed: the document could not be derived' }
+  /api/agent/v1/transfer-report:
+    post:
+      tags: [agent]
+      summary: Ingest an agent's transfer report (job progress, outcomes, Hugging Face list results)
+      description: >
+        Body {jobs: [{job_id, phase, bytes_done, bytes_total, rate_bps,
+        current_file, error_code, error_message, result}], hf_lists:
+        [{request_id, commit, files, truncated, error_code, error_message}]}.
+        The twin of the transfer_report WebSocket frame. An entry is accepted
+        only for a running job that names the calling server; more than 1024
+        jobs or 64 list results is 400 agent.transfer_report_invalid; a store
+        error is 500 agent.transfer_report_failed (the agent repeats a terminal
+        outcome until the job leaves its document). Answers
+        {"accepted":true,"server_id":"..."}. Cache-Control: no-store.
+      security: [{ agentToken: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/StorageError' }
   /api/agent/v1/download/{path}:
     get:
       tags: [agent]
@@ -6197,6 +6692,15 @@ components:
       description: >
         Not found — also returned for objects outside the caller's manageable
         set (no-existence-leak policy).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    StorageError:
+      description: >
+        The Error envelope with the stable code named in the operation's
+        description (storage.*, upload.*, agent.transfer_report_failed). A chunk
+        relay adds the storage listener's own fields code, received_bytes and
+        error_code to the body.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -6986,6 +7490,29 @@ components:
             backward-compatible addition. Do NOT put agent_version here — the
             version rides on the top-level agent_version field, which is the
             only one the gateway persists and the portal renders.
+        installed_packages:
+          type: array
+          description: >
+            The packages the agent installed through verified copy jobs, from
+            its install ledger (agent feature runtime_installed_binaries). A
+            delta like binaries: absent means unchanged, [] means none; sent on
+            the first sample after start, after every ledger change and again on
+            every reconnect. The gateway ignores more than 4096 entries and drops
+            malformed ones.
+          items:
+            type: object
+            properties:
+              job_id: { type: string, description: The copy job that installed the package }
+              package_id: { type: string }
+              kind: { type: string, enum: [binary, model] }
+              category: { type: string }
+              name: { type: string }
+              version: { type: string }
+              digest: { type: string, description: 'Hex SHA-256 over rel_path NUL sha256 LF of every file, sorted by rel_path' }
+              path: { type: string, description: The absolute installed path }
+              files: { type: integer }
+              bytes: { type: integer, format: int64 }
+              installed_at: { type: string, format: date-time }
         loaded_models:
           type: array
           items: { type: string }
