@@ -496,7 +496,8 @@ export function vendorAccountsApi(fetcher: Fetcher) {
     usableVendorAccounts: (serviceId?: string) =>
       request<UsableVendorAccountList>(
         fetcher,
-        `/api/portal/vendor-accounts/usable${serviceId !== undefined ? `?service_id=${encodeURIComponent(serviceId)}` : ''}`,
+        '/api/portal/vendor-accounts/usable' +
+          (serviceId !== undefined ? `?service_id=${encodeURIComponent(serviceId)}` : ''),
       ),
     // One account the caller may read, in the view their tier earns -- the owner's,
     // a co-manager's (key-free, is_owner false) or a member's minimal one (404 for a
