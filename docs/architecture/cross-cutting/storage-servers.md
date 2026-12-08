@@ -269,7 +269,14 @@ mount point or drive.
 
 Agent side:
 
-- Directories on one volume are merged into one entry.
+- Directories on one volume are merged into one entry. A directory belongs to
+  the partition with the longest mount point that contains it
+  (`diskspace.LongestMountPoint`, also the volume key of the space
+  reservations). On Windows the comparison ignores case, accepts either
+  separator and takes a bare drive as gopsutil reports it (`C:`) as the drive
+  root. Go's `filepath.Clean("C:")` is the drive-relative `C:.`, which
+  contains no absolute path, so the match uses plain string rules
+  (`LongestMountPointFor`) that are tested with Windows inputs on every host.
 - A directory whose volume cannot be resolved is reported as
   `volume = "unresolved:<kind>"`, one entry per kind, without I/O counters (read/write). The
   portal shows it as unknown rather than guessing.
