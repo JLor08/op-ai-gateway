@@ -68,6 +68,29 @@ function classify(err: unknown): FailureKind {
 
 type RetryContext = { signal?: AbortSignal; sleep: NonNullable<UploadOptions['sleep']> };
 
+// Decides what a failed attempt does: throws when the failure is final (abort,
+// terminal, attempts used up, a mismatch nobody handles), resyncs on a
+// mismatch without waiting, or waits out the backoff. Returns the next delay.
+async function handleAttemptFailure(
+  err: unknown,
+  attempt: number,
+  delay: number,
+  ctx: RetryContext,
+  onMismatch?: (e: PortalApiError) => Promise<void>,
+): Promise<number> {
+  if (ctx.signal?.aborted) throw abortError();
+  const kind = classify(err);
+  if (kind === 'terminal' || attempt >= UPLOAD_MAX_ATTEMPTS) throw err;
+  if (kind === 'mismatch') {
+    if (!onMismatch) throw err;
+    await onMismatch(err as PortalApiError);
+    return delay;
+  }
+  const hint = err instanceof PortalApiError ? err.retryAfterSeconds : undefined;
+  await ctx.sleep(hint ? Math.min(hint * 1000, UPLOAD_BACKOFF_MAX_MS) : delay, ctx.signal);
+  return Math.min(delay * 2, UPLOAD_BACKOFF_MAX_MS);
+}
+
 // Runs op with the retry policy: transient failures back off (1 s doubling
 // to 30 s, Retry-After wins when present), at most UPLOAD_MAX_ATTEMPTS
 // attempts in a row; onMismatch handles a resync and counts as an attempt
@@ -77,24 +100,13 @@ async function withRetry<T>(
   op: () => Promise<T>,
   onMismatch?: (e: PortalApiError) => Promise<void>,
 ): Promise<T> {
-  const { signal, sleep } = ctx;
   let delay = UPLOAD_BACKOFF_START_MS;
   for (let attempt = 1; ; attempt++) {
-    if (signal?.aborted) throw abortError();
+    if (ctx.signal?.aborted) throw abortError();
     try {
       return await op();
     } catch (err) {
-      if (signal?.aborted) throw abortError();
-      const kind = classify(err);
-      if (kind === 'terminal' || attempt >= UPLOAD_MAX_ATTEMPTS) throw err;
-      if (kind === 'mismatch') {
-        if (!onMismatch) throw err;
-        await onMismatch(err as PortalApiError);
-        continue;
-      }
-      const hint = err instanceof PortalApiError ? err.retryAfterSeconds : undefined;
-      await sleep(hint ? Math.min(hint * 1000, UPLOAD_BACKOFF_MAX_MS) : delay, signal);
-      delay = Math.min(delay * 2, UPLOAD_BACKOFF_MAX_MS);
+      delay = await handleAttemptFailure(err, attempt, delay, ctx, onMismatch);
     }
   }
 }
@@ -190,7 +202,7 @@ export async function uploadStorageFiles(
       index,
       file,
       startOffset,
-      onProgress: opts.onProgress,
+      onProgress: (p) => opts.onProgress(p),
     });
   }
 }
