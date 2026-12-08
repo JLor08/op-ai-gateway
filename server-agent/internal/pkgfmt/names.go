@@ -82,20 +82,6 @@ func ValidRelPath(p string) bool {
 // ValidCategory reports whether c is one of Categories.
 func ValidCategory(c string) bool { return slices.Contains(Categories, c) }
 
-// ValidPackageID reports whether id matches ^[a-z0-9-]{1,64}$.
-func ValidPackageID(id string) bool {
-	if id == "" || len(id) > 64 {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
-			return false
-		}
-	}
-	return true
-}
-
 // ArchiveExt returns the file suffix of an archive format, "" for an unknown
 // format.
 func ArchiveExt(format string) string {

@@ -107,7 +107,9 @@ var allowedDeps = map[string][]string{
 	},
 	"internal/sample": {},
 	"internal/storage": {
+		"internal/diskspace",
 		"internal/pkgfmt",
+		"internal/resumable",
 		"internal/sample",
 		"internal/transfer",
 	},

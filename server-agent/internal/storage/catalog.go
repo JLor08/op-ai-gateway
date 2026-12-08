@@ -140,6 +140,7 @@ func listCatalog(root *os.Root) []catalogEntry {
 			warnBadManifest(id, err)
 			continue
 		}
+		clearBadManifest(id)
 		if !ok {
 			continue
 		}
@@ -163,6 +164,14 @@ func warnBadManifest(id string, err error) {
 	if !seen {
 		slog.Warn("storage: skipping unreadable package manifest", "package", id, "error", err)
 	}
+}
+
+// clearBadManifest forgets an id once its manifest reads again (or is gone),
+// so a later breakage is logged again and the memory stays bounded.
+func clearBadManifest(id string) {
+	badManifestMu.Lock()
+	delete(badManifestSeen, id)
+	badManifestMu.Unlock()
 }
 
 // fileRels returns the root-relative path of every manifest file, or false

@@ -284,7 +284,8 @@ type Config struct {
 	InstallBinariesDir string
 	InstallModelsDir   string
 	// StorageListen is the bind host of the storage-server listener (empty =
-	// derive it like the runtime router: the leaf's SAN, else loopback).
+	// derive it like the runtime router: the leaf's SAN, else all
+	// interfaces with a warning).
 	// StorageListenPort is its TCP port (default 8700). StorageHFTokenEnv
 	// names the environment variable holding the Hugging Face token (the
 	// token itself is never configured here). StorageHFEndpoint is the

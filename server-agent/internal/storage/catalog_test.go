@@ -44,3 +44,33 @@ func TestCatalogRoundTripAndIDValidation(t *testing.T) {
 		t.Fatalf("catalog dir: %v", names)
 	}
 }
+
+func TestUnreadableManifestWarnMemoryClearsOnRecovery(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.Mkdir(catalogDirName, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seen := func(id string) bool {
+		badManifestMu.Lock()
+		defer badManifestMu.Unlock()
+		_, ok := badManifestSeen[id]
+		return ok
+	}
+	if err := root.WriteFile(catalogDirName+"/bad-1.json", []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listCatalog(root)
+	if !seen("bad-1") {
+		t.Fatal("unreadable manifest not remembered")
+	}
+	if err := writeCatalogEntry(root, catalogEntry{ID: "bad-1", Kind: "model", Category: "chat", Name: "q"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := listCatalog(root); len(got) != 1 || seen("bad-1") {
+		t.Fatalf("recovered manifest still remembered (list %d)", len(got))
+	}
+}

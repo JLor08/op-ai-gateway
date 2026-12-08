@@ -93,30 +93,6 @@ func TestValidCategory(t *testing.T) {
 	}
 }
 
-func TestValidPackageID(t *testing.T) {
-	vectors := []struct {
-		in   string
-		want bool
-	}{
-		{"abc-123", true},
-		{"a", true},
-		{strings.Repeat("a", 64), true},
-		{strings.Repeat("a", 65), false},
-		{"", false},
-		{"ABC", false},
-		{"a_b", false},
-		{"a.b", false},
-		{"a/b", false},
-		{"a b", false},
-		{"ä", false},
-	}
-	for _, v := range vectors {
-		if got := ValidPackageID(v.in); got != v.want {
-			t.Errorf("ValidPackageID(%q) = %v, want %v", v.in, got, v.want)
-		}
-	}
-}
-
 func TestArchiveExt(t *testing.T) {
 	for in, want := range map[string]string{
 		FormatZip: ".zip", FormatTarGz: ".tar.gz", "": "", "tar": "", "rar": "", "ZIP": "",

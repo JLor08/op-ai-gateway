@@ -51,11 +51,16 @@ func (d *Driver) Sync(ctx context.Context, pushed json.RawMessage) {
 	)
 	if len(pushed) > 0 {
 		doc, changed, err = d.src.ApplyPushed(pushed)
+		if err != nil {
+			slog.Warn("transfer: pushed transfer document could not be parsed; keeping current document")
+		}
 	} else {
 		doc, changed, err = d.src.Load(ctx)
-	}
-	if err != nil {
-		slog.Warn("transfer: pushed transfer document invalid; keeping current document")
+		if err != nil {
+			// Load reports every fetch problem as a nil error today; this
+			// keeps a future error from being mislabelled as a bad push.
+			slog.Warn("transfer: transfer document could not be loaded from the gateway; keeping current document")
+		}
 	}
 	if !d.src.Held() {
 		// No document has ever been held (no cache, no 200, no valid push):

@@ -968,6 +968,30 @@ func TestSyncCertDrivesProxyDriver(t *testing.T) {
 	}
 }
 
+// TestSyncCertRunsCertReloadersOnChange pins the storage listener's wire:
+// registered cert reloaders run after a sync that installed a new leaf, and
+// only then.
+func TestSyncCertRunsCertReloadersOnChange(t *testing.T) {
+	cfg := config.Config{Interval: time.Hour, CertMode: config.CertModeFiles}
+	for _, changed := range []bool{true, false} {
+		fc := newFakeCertSyncer()
+		fc.setReport(certinstall.Report{Fingerprint: "fp", Mode: config.CertModeFiles})
+		fc.mu.Lock()
+		fc.changed = changed
+		fc.mu.Unlock()
+		calls := 0
+		a := NewFromDeps(cfg, Deps{Poster: &capturePoster{}, CertSync: fc, CertReloaders: []func(){func() { calls++ }, func() { calls++ }}})
+		a.syncCert(context.Background())
+		want := 0
+		if changed {
+			want = 2
+		}
+		if calls != want {
+			t.Fatalf("changed=%v: reloader calls = %d, want %d", changed, calls, want)
+		}
+	}
+}
+
 // TestCollectOnceCarriesProxyRoutes pins Certificates P4 Task 4: collectOnce
 // populates Sample.ProxyRoutes from the proxy driver's Status() when one is
 // installed (cert_mode=proxy), and leaves it empty/omitted when there is no

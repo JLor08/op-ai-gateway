@@ -357,20 +357,29 @@ func main() {
 	// is built after Deps, so the gate reads a late-bound pointer and stays
 	// closed until it is set.
 	var agentRef atomic.Pointer[agent.Agent]
+	var storageSrv *storage.Server
 	if cfg.StorageConfigured() {
 		leaf := proxy.NewLeafHolder(cfg.CertDir)
 		var getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 		var leafLoaded func() bool
+		var reloadLeaf func() error
 		if cfg.CertDir != "" {
 			if err := leaf.Reload(); err != nil {
 				slog.Debug("storage: no gateway-issued leaf yet")
 			}
-			getCert, leafLoaded = leaf.GetCertificate, leaf.Loaded
+			getCert, leafLoaded, reloadLeaf = leaf.GetCertificate, leaf.Loaded, leaf.Reload
 		}
-		storageSrv, err := storage.New(storage.Options{
+		// The listener's bind host follows the runtime router's rule
+		// (agent-runtime-manager §4.6): an explicit storage_listen wins, else
+		// the leaf's own mesh identity, else all interfaces (Start warns).
+		storageHost := cfg.StorageListen
+		if storageHost == "" && cfg.CertDir != "" {
+			storageHost = proxy.DeriveBindHost(cfg.CertDir)
+		}
+		srv, err := storage.New(storage.Options{
 			BinariesDir:     cfg.StorageBinariesDir,
 			ModelsDir:       cfg.StorageModelsDir,
-			ListenHost:      cfg.StorageListen,
+			ListenHost:      storageHost,
 			ListenPort:      cfg.StorageListenPort,
 			HFTokenEnv:      cfg.StorageHFTokenEnv,
 			HFEndpoint:      cfg.StorageHFEndpoint,
@@ -378,12 +387,14 @@ func main() {
 			MaxTransferMbps: cfg.StorageMaxTransferMbps,
 			GetCertificate:  getCert,
 			LeafLoaded:      leafLoaded,
+			ReloadLeaf:      reloadLeaf,
 		})
 		if err != nil {
 			// Degrade: the agent keeps its other roles; no transfer driver
 			// exists without a consumer.
 			slog.Error("storage server failed to start; continuing without the storage role", "error", err)
 		} else {
+			storageSrv = srv
 			defer storageSrv.Close()
 			transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), nil)
 			gate := func(ctx context.Context) bool {
@@ -392,6 +403,7 @@ func main() {
 			}
 			deps.Transfers = transfer.NewDriver(transferSrc, gate, storageSrv)
 			deps.Storage = storageSrv
+			deps.CertReloaders = append(deps.CertReloaders, storageSrv.ReloadCert)
 		}
 	}
 
@@ -400,6 +412,14 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if storageSrv != nil {
+		// A bind failure degrades to "not listening" (reported in the storage
+		// capabilities); the agent keeps its other roles.
+		if err := storageSrv.Start(ctx); err != nil {
+			slog.Error("storage listener failed to start", "error", err)
+		}
+	}
 
 	slog.Info("server-agent starting",
 		"version", agent.Version,

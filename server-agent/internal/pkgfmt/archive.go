@@ -113,16 +113,25 @@ func Inspect(archivePath, format string, lim Limits) (Listing, error) {
 		return Listing{}, fmt.Errorf("pkgfmt: open archive: %w", stripPath(err))
 	}
 	defer f.Close()
+	return InspectFile(f, format, lim)
+}
 
+// InspectFile is Inspect over an already open archive (for callers that open
+// files through an os.Root). It reads from the file's start with ReadAt and
+// does not move or close f.
+func InspectFile(f *os.File, format string, lim Limits) (Listing, error) {
+	if format != FormatZip && format != FormatTarGz {
+		return Listing{}, archiveErr(CodeFormat, "", fmt.Sprintf("unsupported archive format %q", format))
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return Listing{}, fmt.Errorf("pkgfmt: stat archive: %w", stripPath(err))
+	}
 	in := newInspector(format, lim)
 	if format == FormatZip {
-		st, err := f.Stat()
-		if err != nil {
-			return Listing{}, fmt.Errorf("pkgfmt: stat archive: %w", stripPath(err))
-		}
 		return in.result(in.zip(f, st.Size()))
 	}
-	return in.result(in.tarGz(f))
+	return in.result(in.tarGz(io.NewSectionReader(f, 0, st.Size())))
 }
 
 func stripPath(err error) error {

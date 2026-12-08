@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/transfer"
@@ -48,7 +49,15 @@ type Options struct {
 	MaxTransferMbps        int
 	GetCertificate         func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	LeafLoaded             func() bool
-	Now                    func() time.Time
+	// ReloadLeaf re-reads the gateway-issued leaf from cert_dir; ReloadCert
+	// calls it first (nil = nothing to reload).
+	ReloadLeaf func() error
+	Now        func() time.Time
+
+	// Test hooks for the space reservations (nil = diskspace.Free and
+	// diskspace.VolumeOf).
+	freeSpace func(string) (uint64, error)
+	volumeOf  func(string) string
 }
 
 // Server is the storage role. It implements transfer.Consumer.
@@ -58,11 +67,17 @@ type Server struct {
 	mod  *os.Root
 
 	listening atomic.Bool
+	tlsActive atomic.Bool
+	lis       listenerState
+	space     *diskspace.Reservations
+	closing   atomic.Bool
+	wg        sync.WaitGroup // finalize goroutines
 
 	mu       sync.Mutex
 	firstSet bool                          // the first document has been applied
 	jobIDs   map[string]struct{}           // upload/import jobs of the last document
 	jobs     map[string]transfer.JobReport // delete outcomes of jobs still in the document
+	uploads  map[string]*uploadSession     // upload sessions of the document
 
 	scanMu   sync.Mutex // one rescan at a time: an older scan never overwrites a newer one
 	invMu    sync.Mutex
@@ -88,12 +103,20 @@ func New(opts Options) (*Server, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.freeSpace == nil {
+		opts.freeSpace = diskspace.Free
+	}
+	if opts.volumeOf == nil {
+		opts.volumeOf = diskspace.VolumeOf
+	}
 	s := &Server{
-		opts:   opts,
-		jobIDs: map[string]struct{}{},
-		jobs:   map[string]transfer.JobReport{},
-		stop:   make(chan struct{}),
-		done:   make(chan struct{}),
+		opts:    opts,
+		jobIDs:  map[string]struct{}{},
+		jobs:    map[string]transfer.JobReport{},
+		uploads: map[string]*uploadSession{},
+		space:   diskspace.NewReservations(opts.freeSpace, opts.volumeOf),
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
 	}
 	var err error
 	if opts.BinariesDir != "" {
@@ -131,9 +154,25 @@ func openStorageRoot(dir string) (*os.Root, error) {
 	return r, nil
 }
 
-// Close stops the rescan loop and closes the roots. It is idempotent.
+// Close stops the listener, aborts running archive inspections (a restart
+// finalizes them again; staging is kept), waits for finalizers, stops the
+// rescan loop and closes the roots. It is idempotent.
 func (s *Server) Close() {
 	s.once.Do(func() {
+		s.mu.Lock()
+		s.closing.Store(true) // under mu: no finalizer is added after this
+		s.mu.Unlock()
+		s.stopListener()
+		s.mu.Lock()
+		sessions := make([]*uploadSession, 0, len(s.uploads))
+		for _, u := range s.uploads {
+			sessions = append(sessions, u)
+		}
+		s.mu.Unlock()
+		for _, u := range sessions {
+			u.abortInspection()
+		}
+		s.wg.Wait()
 		close(s.stop)
 		<-s.done
 		if s.bin != nil {
@@ -143,6 +182,22 @@ func (s *Server) Close() {
 			_ = s.mod.Close()
 		}
 	})
+}
+
+func (s *Server) isClosing() bool { return s.closing.Load() }
+
+// spawnFinalize runs finalize for a session on which begin succeeded. After
+// Close started nothing is spawned (a restart finalizes from staging).
+func (s *Server) spawnFinalize(u *uploadSession) {
+	s.mu.Lock()
+	if s.closing.Load() {
+		s.mu.Unlock()
+		u.end()
+		return
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go s.finalize(u)
 }
 
 func (s *Server) rescanLoop() {
@@ -182,17 +237,18 @@ func (s *Server) Caps() *sample.StorageCaps {
 		ModelsDir:              s.opts.ModelsDir != "",
 		ListenPort:             s.opts.ListenPort,
 		Listening:              s.listening.Load(),
-		TLS:                    s.opts.LeafLoaded != nil && s.opts.LeafLoaded(),
+		TLS:                    s.tlsActive.Load(),
 		HFTokenConfigured:      hf,
 		MaxConcurrentTransfers: s.opts.MaxConcurrent,
 		MaxTransferMbps:        s.opts.MaxTransferMbps,
 	}
 }
 
-// Apply adopts a transfer document: it runs the deletes not yet answered,
-// drops outcomes of jobs that left the document and manages staging hygiene.
-// The first Apply is authoritative for staging: the driver never applies
-// before a real document is held.
+// Apply adopts a transfer document: it sets up new upload sessions, ends the
+// ones that left, runs the deletes not yet answered, drops outcomes of jobs
+// that left the document and manages staging hygiene. The first Apply is
+// authoritative for staging: the driver never applies before a real document
+// is held.
 func (s *Server) Apply(doc transfer.Document) {
 	var st transfer.StorageSection
 	if doc.Storage != nil {
@@ -221,6 +277,24 @@ func (s *Server) Apply(doc transfer.Document) {
 			delete(s.jobs, id)
 		}
 	}
+	wantUp := map[string]struct{}{}
+	var fresh []transfer.UploadSession
+	for _, u := range st.Uploads {
+		if _, dup := wantUp[u.JobID]; dup {
+			continue
+		}
+		wantUp[u.JobID] = struct{}{}
+		if _, held := s.uploads[u.JobID]; !held {
+			fresh = append(fresh, u)
+		}
+	}
+	var leaving []*uploadSession
+	for id, u := range s.uploads {
+		if _, ok := wantUp[id]; !ok {
+			leaving = append(leaving, u)
+			delete(s.uploads, id)
+		}
+	}
 	var todo []transfer.PackageDelete
 	for _, d := range st.Deletes {
 		if _, done := s.jobs[d.JobID]; !done {
@@ -229,13 +303,39 @@ func (s *Server) Apply(doc transfer.Document) {
 	}
 	s.mu.Unlock()
 
+	left := map[string]struct{}{}
+	for _, u := range leaving {
+		left[u.jobID] = struct{}{}
+	}
 	if first {
 		s.sweepOrphanStaging(want)
 	} else {
 		for id := range prev {
 			if _, ok := want[id]; !ok {
-				s.removeStaging(id)
+				if _, isUpload := left[id]; !isUpload {
+					s.removeStaging(id)
+				}
 			}
+		}
+	}
+	// A leaving session's staging goes once no PUT or finalize runs on it.
+	for _, u := range leaving {
+		u.leave()
+		u.abortInspection()
+		if u.root == nil {
+			// Refused before a root was chosen: no operation ever touches
+			// its staging, so any leftover goes from every root now.
+			s.removeStaging(u.jobID)
+		}
+		s.space.Release(u.jobID)
+	}
+	for _, spec := range fresh {
+		u := s.newUploadSession(spec)
+		s.mu.Lock()
+		s.uploads[u.jobID] = u
+		s.mu.Unlock()
+		if u.state == uploadFinalizing && u.begin() {
+			s.spawnFinalize(u)
 		}
 	}
 
@@ -256,9 +356,12 @@ func (s *Server) Apply(doc transfer.Document) {
 func (s *Server) Report() transfer.Report {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	jobs := make([]transfer.JobReport, 0, len(s.jobs))
+	jobs := make([]transfer.JobReport, 0, len(s.jobs)+len(s.uploads))
 	for _, j := range s.jobs {
 		jobs = append(jobs, j)
+	}
+	for _, u := range s.uploads {
+		jobs = append(jobs, u.report())
 	}
 	sort.Slice(jobs, func(i, k int) bool { return jobs[i].JobID < jobs[k].JobID })
 	return transfer.Report{Jobs: jobs}

@@ -348,8 +348,10 @@ export function buildServerAgentConfig(
 
   // Bind host of the storage-server listener. File or environment only
   // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent
-  // derives it from its gateway-issued certificate, else loopback. Only used
-  // when storage_binaries_dir or storage_models_dir is set.
+  // derives it from its gateway-issued certificate, else all interfaces with
+  // a warning (without a certificate only mesh or loopback peers are
+  // accepted). Only used when storage_binaries_dir or storage_models_dir is
+  // set.
   "storage_listen": "",
 
   // TCP port of the storage-server listener. File or environment only

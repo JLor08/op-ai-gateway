@@ -1051,6 +1051,10 @@ type Agent struct {
 	// proxy.Manager it wraps is itself concurrency-safe regardless).
 	proxy certProxyDriver
 
+	// certReloaders are Deps.CertReloaders, run from syncCert on a changed
+	// install.
+	certReloaders []func()
+
 	// runtimeDriver is the optional agent-managed model runtime hook set;
 	// nil (main.go's default, and every pre-Task-18 test construction)
 	// disables the feature entirely -- no ticker, no wake handling, no
@@ -1228,6 +1232,11 @@ type Deps struct {
 	// Storage is the storage-server role (nil = absent; assign only a
 	// proven-non-nil value).
 	Storage storageHook
+	// CertReloaders run after every certificate sync that installed a new
+	// leaf (syncCert, changed), so listeners holding the leaf -- the storage
+	// listener today -- pick it up. Each must be safe to call from the sync
+	// goroutine and must not block for long.
+	CertReloaders []func()
 	// HostInfo receives each collect cycle's device totals and available RAM
 	// for runtime admission (see hostInfoSink). Same typed-nil caveat as
 	// TrustSync: assign only a proven-non-nil value (main.go's
@@ -1338,6 +1347,7 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 	}
 	a.transfers = d.Transfers
 	a.storage = d.Storage
+	a.certReloaders = d.CertReloaders
 	if w, ok := d.Poster.(transferWaker); ok && d.Transfers != nil {
 		a.transferWake = w.TransferUpdates()
 	}
@@ -1945,6 +1955,11 @@ func (a *Agent) syncCert(ctx context.Context) {
 			a.proxy.ReloadCert()
 		}
 		a.proxy.SyncRoutes(ctx)
+	}
+	if changed {
+		for _, reload := range a.certReloaders {
+			reload()
+		}
 	}
 	a.certReportMu.Lock()
 	a.certReport = rep

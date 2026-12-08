@@ -219,25 +219,29 @@ func TestDeleteRefusesBinaryManifestNotPinnedToItsArchive(t *testing.T) {
 	s, bin, _ := newTestServer(t)
 	write(t, filepath.Join(bin, "llama", "b1.zip"), 1)
 	write(t, filepath.Join(bin, "llama", "b2.zip"), 1)
-	for id, files := range map[string][]catalogFile{
-		"spk_extra": {{RelPath: "b1.zip"}, {RelPath: "b2.zip"}},
-		"spk_other": {{RelPath: "b2.zip"}},
-		"spk_sub":   {{RelPath: "sub/b1.zip"}},
+	// Each manifest is deleted on its own and asserted right away, so the
+	// outcome never depends on map iteration order.
+	for _, c := range []struct {
+		id    string
+		files []catalogFile
+	}{
+		{"spk_extra", []catalogFile{{RelPath: "b1.zip"}, {RelPath: "b2.zip"}}},
+		{"spk_other", []catalogFile{{RelPath: "b2.zip"}}},
+		{"spk_sub", []catalogFile{{RelPath: "sub/b1.zip"}}},
 	} {
-		e := catalogEntry{ID: id, Kind: "binary", Name: "llama", Version: "b1", ArchiveFormat: "zip", Files: files}
+		e := catalogEntry{ID: c.id, Kind: "binary", Name: "llama", Version: "b1", ArchiveFormat: "zip", Files: c.files}
 		if err := writeCatalogEntry(s.bin, e); err != nil {
 			t.Fatal(err)
 		}
-		applyDelete(s, "sjb_"+id, id)
-	}
-	for _, j := range s.Report().Jobs {
-		if j.Phase != transfer.PhaseFailed {
-			t.Errorf("job %s: %+v", j.JobID, j)
+		applyDelete(s, "sjb_"+c.id, c.id)
+		r := s.Report()
+		if len(r.Jobs) != 1 || r.Jobs[0].JobID != "sjb_"+c.id || r.Jobs[0].Phase != transfer.PhaseFailed {
+			t.Errorf("%s: %+v", c.id, r.Jobs)
 		}
-	}
-	for _, f := range []string{"b1.zip", "b2.zip"} {
-		if _, err := os.Stat(filepath.Join(bin, "llama", f)); err != nil {
-			t.Errorf("%s removed", f)
+		for _, f := range []string{"b1.zip", "b2.zip"} {
+			if _, err := os.Stat(filepath.Join(bin, "llama", f)); err != nil {
+				t.Fatalf("%s: %s removed", c.id, f)
+			}
 		}
 	}
 }
@@ -311,9 +315,11 @@ func TestCapsReflectConfig(t *testing.T) {
 	if c.BinariesDir || !c.ModelsDir || c.ListenPort != 9000 || c.Listening || c.TLS || !c.HFTokenConfigured || c.MaxConcurrentTransfers != 3 || c.MaxTransferMbps != 50 {
 		t.Fatalf("caps: %+v", c)
 	}
+	// TLS reports what the listener serves, not merely that a leaf exists:
+	// no listener runs here.
 	loaded = true
-	if !s.Caps().TLS {
-		t.Fatal("tls not live")
+	if s.Caps().TLS {
+		t.Fatal("tls reported without a TLS listener")
 	}
 	if _, err := New(Options{}); err == nil {
 		t.Fatal("empty options accepted")
