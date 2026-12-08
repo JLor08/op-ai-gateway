@@ -579,11 +579,11 @@ func TestReportFirstThenCancelKeepsDone(t *testing.T) {
 func TestDeleteBusyWhileAnyJobActive(t *testing.T) {
 	f := newCatalogFixture(t)
 	f.pkg("spk_1", routing.StoragePackageReady, fileOf("a", 1))
-	cp := routing.StorageJob{ID: "sjb_cp", Kind: routing.StorageJobCopy, State: routing.StorageJobQueued, SourceServerID: f.st.ID, PackageID: "spk_1", PackageSnapshot: `{}`, CreatedAt: f.e.now}
+	cp := routing.StorageJob{ID: "sjb_cp", Kind: routing.StorageJobHFImport, State: routing.StorageJobQueued, SourceServerID: f.st.ID, PackageID: "spk_1", PackageSnapshot: `{}`, CreatedAt: f.e.now}
 	if err := f.e.routes.CreateStorageJob(f.e.ctx, cp); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.e.svc.DeleteStoragePackage(f.e.ctx, f.owner, f.st.ID, "spk_1"); !errors.Is(err, ErrStoragePackageBusy) {
-		t.Fatalf("delete with a queued copy = %v", err)
+		t.Fatalf("delete with a queued import = %v", err)
 	}
 }

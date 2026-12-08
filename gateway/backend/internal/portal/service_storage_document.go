@@ -36,6 +36,9 @@ const (
 	// StorageUploadIdleTimeout expires a running upload that received no chunk
 	// within it.
 	StorageUploadIdleTimeout = 24 * time.Hour
+	// CopyGrantTTL is how long a released copy job's grant and copy entry
+	// stay valid (job.expires_at = release time + CopyGrantTTL).
+	CopyGrantTTL = 24 * time.Hour
 )
 
 // Error codes the gateway records on a job it fails itself.
@@ -45,6 +48,16 @@ const (
 	storageErrJobFailed     = "job.failed"
 	// StorageErrSnapshotInvalid fails a job whose package snapshot cannot be read.
 	StorageErrSnapshotInvalid = "job.snapshot_invalid"
+	// StorageErrServerDeleted fails an active job whose source or target
+	// server no longer exists.
+	StorageErrServerDeleted = "job.server_deleted"
+	// Codes of copy jobs the gateway fails or cancels itself.
+	CopyErrPackageDeleted    = "copy.package_deleted"
+	CopyErrGrantExpired      = "copy.grant_expired"
+	CopyErrSecretUnavailable = "copy.secret_unavailable"
+	// CopyErrResultInvalid fails a copy whose done report does not match the
+	// job's snapshot.
+	CopyErrResultInvalid = "copy.result_invalid"
 )
 
 // Bounds of what an agent-reported outcome may store on a job.
@@ -405,6 +418,13 @@ func (s *Service) AgentTransferDocument(ctx context.Context, serverID string) (A
 		}
 		doc.Storage = section
 	}
+	if s.agentFeatures != nil && s.agentFeatures.Has(serverID, AgentFeatureStorageTarget) {
+		section, err := s.targetSection(ctx, serverID)
+		if err != nil {
+			return AgentTransferDocumentDTO{}, err
+		}
+		doc.Target = section
+	}
 	doc.ETag = agentTransferDocumentETag(doc)
 	return doc, nil
 }
@@ -458,6 +478,15 @@ func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentSt
 			}
 		case routing.StorageJobStorageDelete:
 			sec.Deletes = append(sec.Deletes, AgentPackageDeleteDTO{JobID: job.ID, PackageID: job.PackageID})
+		case routing.StorageJobCopy:
+			d, code, _, err := s.deriveCopy(ctx, job)
+			if err != nil {
+				return nil, err
+			}
+			if code != "" {
+				continue // omitted; the sweeper fails it with code
+			}
+			sec.Grants = append(sec.Grants, d.grant(job))
 		}
 	}
 	if reqs := s.pendingHFListRequests(serverID); len(reqs) > 0 {
@@ -530,9 +559,12 @@ func hfImportEntry(job routing.StorageJob, snap StorageJobSnapshot) AgentHFImpor
 }
 
 // StorageJobReportedBy reports whether serverID is the server that reports
-// the job's progress: its source for every Phase 2 job kind.
+// the job's progress: its source for every Phase 2 job kind, the target for
+// a copy.
 func StorageJobReportedBy(job routing.StorageJob, serverID string) bool {
 	switch job.Kind {
+	case routing.StorageJobCopy:
+		return job.TargetServerID == serverID
 	case routing.StorageJobUpload, routing.StorageJobHFImport, routing.StorageJobStorageDelete:
 		return job.SourceServerID == serverID
 	}
@@ -595,6 +627,9 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 			continue
 		}
 		if job.State != routing.StorageJobRunning || !StorageJobReportedBy(job, serverID) {
+			if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID {
+				slog.Debug("storage: ignoring a copy report from a server that is not its target", "job_id", job.ID, "server_id", serverID)
+			}
 			if lateIngestDone(job, serverID, jr) {
 				if err := s.removeLateIngest(ctx, job); err != nil && firstErr == nil {
 					firstErr = err
@@ -633,8 +668,9 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 
 // dispatchStorageOutcome hands a terminal outcome to the handler of the job's
 // kind (the upload and import handlers live in service_storage_uploads.go, the
-// delete handler in service_storage_catalog.go), then releases the source
-// server's queued jobs: a finished job may have freed an import slot. A failed
+// delete handler in service_storage_catalog.go, the copy handler in
+// service_storage_copies.go), then releases the queued jobs of the job's
+// source (and a copy's target): a finished job may have freed a slot. A failed
 // release is logged; the sweeper retries it.
 func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
 	var err error
@@ -645,14 +681,18 @@ func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.Storag
 		err = s.recordHFImportOutcome(ctx, job, out)
 	case routing.StorageJobStorageDelete:
 		err = s.recordStorageDeleteOutcome(ctx, job, out)
+	case routing.StorageJobCopy:
+		err = s.recordCopyOutcome(ctx, job, out)
 	default:
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if rerr := s.releaseQueuedStorageJobs(ctx, job.SourceServerID); rerr != nil {
-		slog.Warn("storage: releasing queued jobs after an outcome failed", "server_id", job.SourceServerID, "err", rerr)
+	for _, id := range jobServerIDs(job) {
+		if rerr := s.releaseQueuedStorageJobs(ctx, id); rerr != nil {
+			slog.Warn("storage: releasing queued jobs after an outcome failed", "server_id", id, "err", rerr)
+		}
 	}
 	return nil
 }
@@ -684,40 +724,104 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 		return
 	}
 	running := make(map[string]struct{}, len(jobs))
+	gone := newServerPresence(s.routes)
 	for _, job := range jobs {
-		if job.State != routing.StorageJobRunning {
-			continue
+		if job.State == routing.StorageJobRunning {
+			running[job.ID] = struct{}{}
 		}
-		running[job.ID] = struct{}{}
-		last := job.CreatedAt
-		if job.StartedAt != nil {
-			last = *job.StartedAt
-		}
-		if s.storage.processStart.After(last) {
-			last = s.storage.processStart
-		}
-		timeout, code, msg := StorageJobSilentTimeout, StorageErrAgentSilent, "the agent stopped reporting on this job"
-		if job.Kind == routing.StorageJobUpload {
-			timeout, code, msg = StorageUploadIdleTimeout, StorageErrUploadExpired, "the upload received no data for too long"
-			if at, ok := s.lastUploadChunk(job.ID); ok && at.After(last) {
-				last = at
+		if out, ok := s.sweepVerdict(ctx, job, now, lastReport, gone); ok {
+			if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
+				slog.Error("storage sweep: failing job failed", "job_id", job.ID, "err", err)
 			}
-		} else if lastReport != nil {
-			if at, ok := lastReport(job.ID); ok && at.After(last) {
-				last = at
-			}
-		}
-		if now.Sub(last) < timeout {
-			continue
-		}
-		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: code, ErrorMessage: msg}
-		if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
-			slog.Error("storage sweep: failing job failed", "job_id", job.ID, "err", err)
 		}
 	}
 	s.pruneUploadChunks(running)
 	s.releaseAllQueuedStorageJobs(ctx, jobs)
 	s.pruneHFListings()
+}
+
+// sweepVerdict decides whether the sweeper fails an active job, and how. An
+// active job whose source or target server no longer exists fails with
+// job.server_deleted; a running copy also fails when its grant expired, its
+// path or secret can no longer be derived (the document omits it); a running
+// agent-driven job fails when it went silent. A store error skips the job
+// until the next pass.
+func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now time.Time, lastReport func(string) (time.Time, bool), servers *serverPresence) (storageOutcome, bool) {
+	fail := func(code, msg string) (storageOutcome, bool) {
+		return storageOutcome{State: routing.StorageJobFailed, ErrorCode: code, ErrorMessage: msg}, true
+	}
+	for _, id := range jobServerIDs(job) {
+		exists, err := servers.exists(ctx, id)
+		if err != nil {
+			slog.Error("storage sweep: server lookup failed", "job_id", job.ID, "err", err)
+			return storageOutcome{}, false
+		}
+		if !exists {
+			return fail(StorageErrServerDeleted, "the source or target server of this job no longer exists")
+		}
+	}
+	if job.State != routing.StorageJobRunning {
+		return storageOutcome{}, false
+	}
+	if job.Kind == routing.StorageJobCopy {
+		if job.ExpiresAt == nil || !now.Before(*job.ExpiresAt) {
+			return fail(CopyErrGrantExpired, "the copy was not finished before its grant expired")
+		}
+		if _, code, msg, err := s.deriveCopy(ctx, job); err != nil {
+			slog.Error("storage sweep: deriving a copy failed", "job_id", job.ID, "err", err)
+			return storageOutcome{}, false
+		} else if code != "" {
+			return fail(code, msg)
+		}
+	}
+	last := job.CreatedAt
+	if job.StartedAt != nil {
+		last = *job.StartedAt
+	}
+	if s.storage.processStart.After(last) {
+		last = s.storage.processStart
+	}
+	timeout, code, msg := StorageJobSilentTimeout, StorageErrAgentSilent, "the agent stopped reporting on this job"
+	if job.Kind == routing.StorageJobUpload {
+		timeout, code, msg = StorageUploadIdleTimeout, StorageErrUploadExpired, "the upload received no data for too long"
+		if at, ok := s.lastUploadChunk(job.ID); ok && at.After(last) {
+			last = at
+		}
+	} else if lastReport != nil {
+		if at, ok := lastReport(job.ID); ok && at.After(last) {
+			last = at
+		}
+	}
+	if now.Sub(last) < timeout {
+		return storageOutcome{}, false
+	}
+	return fail(code, msg)
+}
+
+// serverPresence memoizes server existence lookups for one sweep.
+type serverPresence struct {
+	routes routing.Store
+	seen   map[string]bool
+}
+
+func newServerPresence(routes routing.Store) *serverPresence {
+	return &serverPresence{routes: routes, seen: map[string]bool{}}
+}
+
+func (p *serverPresence) exists(ctx context.Context, id string) (bool, error) {
+	if v, ok := p.seen[id]; ok {
+		return v, nil
+	}
+	_, err := p.routes.AIServerByID(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		p.seen[id] = false
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	p.seen[id] = true
+	return true, nil
 }
 
 // pruneUploadChunks drops the chunk times of jobs that are no longer running.

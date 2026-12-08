@@ -5,6 +5,8 @@ package portal
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,8 +14,10 @@ import (
 	"net/netip"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Disk-telemetry directory kinds of a copy target's install directories.
@@ -464,3 +468,255 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 // are released, so the mesh rule for a new copy exists when the target first
 // connects. Task 8 fills it; until then it does nothing.
 func (s *Service) reconcileStoragePoliciesForCopy(_ context.Context) {}
+
+// maxCopyResultPath bounds the installed path a done report may carry.
+const maxCopyResultPath = 4096
+
+// copyDelivery is everything a running copy contributes to the two documents,
+// derived read-only from the job, the two servers and the sealed secret.
+type copyDelivery struct {
+	snap    StorageJobSnapshot
+	path    copyPath
+	secret  string
+	expires time.Time
+}
+
+// deriveCopy builds job's delivery. code is non-empty (with a message) when
+// the job can never be delivered as it stands: a server is gone, the snapshot
+// or the secret is unreadable, there is no network path any more, or it has
+// no expiry. Such a job is omitted from both documents and failed by the
+// sweeper with code. err is a store failure, never a verdict. It writes
+// nothing.
+func (s *Service) deriveCopy(ctx context.Context, job routing.StorageJob) (d copyDelivery, code, msg string, err error) {
+	snap, ok := parseStorageSnapshot(job)
+	if !ok {
+		return d, StorageErrSnapshotInvalid, "the job's package snapshot is unreadable", nil
+	}
+	if job.ExpiresAt == nil {
+		return d, CopyErrGrantExpired, "the copy has no expiry", nil
+	}
+	src, err := s.routes.AIServerByID(ctx, job.SourceServerID)
+	if errors.Is(err, store.ErrNotFound) {
+		return d, StorageErrServerDeleted, "the source server no longer exists", nil
+	}
+	if err != nil {
+		return d, "", "", err
+	}
+	dst, err := s.routes.AIServerByID(ctx, job.TargetServerID)
+	if errors.Is(err, store.ErrNotFound) {
+		return d, StorageErrServerDeleted, "the target server no longer exists", nil
+	}
+	if err != nil {
+		return d, "", "", err
+	}
+	path, err := s.copyNetworkPath(ctx, src, dst)
+	if errors.Is(err, errCopyNoNetworkPath) {
+		return d, CopyReasonNoNetworkPath, "no allowed network path from the target to the storage server", nil
+	}
+	if err != nil {
+		return d, "", "", err
+	}
+	secret, err := s.openSecret(job.SecretSealed)
+	if err != nil || secret == "" {
+		return d, CopyErrSecretUnavailable, "the copy secret cannot be opened", nil
+	}
+	return copyDelivery{snap: snap, path: path, secret: secret, expires: job.ExpiresAt.UTC()}, "", "", nil
+}
+
+// copyFiles is the snapshot's file list with the SHA-256 of each file: the
+// gateway manifest, never the current package row.
+func copyFiles(snap StorageJobSnapshot) []AgentFileSpecDTO {
+	files := make([]AgentFileSpecDTO, 0, len(snap.Files))
+	for _, f := range snap.Files {
+		files = append(files, AgentFileSpecDTO(f))
+	}
+	return files
+}
+
+// grant is the source's entry: only the secret's hash travels there.
+func (d copyDelivery) grant(job routing.StorageJob) AgentCopyGrantDTO {
+	sum := sha256.Sum256([]byte(d.secret))
+	id := d.snap.ID
+	if id == "" {
+		id = job.PackageID
+	}
+	return AgentCopyGrantDTO{
+		JobID: job.ID, PackageID: id, Files: copyFiles(d.snap),
+		RequesterAddrs: slices.Clone(d.path.RequesterAddrs),
+		SecretSHA256:   hex.EncodeToString(sum[:]), ExpiresAt: d.expires,
+	}
+}
+
+// copyEntry is the target's entry: the package spec, entries and unpacked
+// size from the snapshot (R34), the source endpoint and the opened secret.
+func (d copyDelivery) copyEntry(job routing.StorageJob) AgentCopyJobDTO {
+	spec := packageSpecOf(job, d.snap)
+	spec.Files = copyFiles(d.snap)
+	return AgentCopyJobDTO{
+		JobID: job.ID, Package: spec, Entries: d.snap.Entries, UnpackedBytes: d.snap.UnpackedBytes,
+		Source: AgentSourceEndpointDTO{Host: d.path.Host, Port: d.path.Port, TLS: d.path.TLS, ServerName: d.path.ServerName},
+		Secret: d.secret, ExpiresAt: d.expires,
+	}
+}
+
+// targetSection is what a copy target has to pull: its running copies. A copy
+// that cannot be derived is omitted (the sweeper fails it). Read-only.
+func (s *Service) targetSection(ctx context.Context, serverID string) (*AgentTargetSectionDTO, error) {
+	jobs, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sec := &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{}}
+	for _, job := range jobs {
+		if job.Kind != routing.StorageJobCopy || job.State != routing.StorageJobRunning || job.TargetServerID != serverID {
+			continue
+		}
+		d, code, _, err := s.deriveCopy(ctx, job)
+		if err != nil {
+			return nil, err
+		}
+		if code != "" {
+			continue
+		}
+		sec.Copies = append(sec.Copies, d.copyEntry(job))
+	}
+	return sec, nil
+}
+
+// copyResultMismatch checks a target's done report against the job's
+// snapshot (defence in depth, nothing else in the report is trusted): a
+// non-empty bounded installed path, and the installed files. A model installs
+// exactly the snapshot's files (size, SHA-256 equal to the snapshot's); a
+// binary installs the files its archive manifest lists (the extracted tree),
+// compared by path and size, and by SHA-256 where the manifest has one.
+func copyResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) string {
+	snap, ok := parseStorageSnapshot(job)
+	if !ok {
+		return "the job's package snapshot is unreadable"
+	}
+	if res == nil {
+		return "the target reported no result"
+	}
+	if res.Path == "" || len(res.Path) > maxCopyResultPath || strings.ContainsRune(res.Path, 0) {
+		return "the target reported no usable installed path"
+	}
+	type want struct {
+		size   int64
+		sha256 string
+	}
+	wanted := map[string]want{}
+	if snap.Kind == routing.StorageKindBinary {
+		var entries []struct {
+			Path   string `json:"path"`
+			Size   int64  `json:"size"`
+			SHA256 string `json:"sha256"`
+			Dir    bool   `json:"dir"`
+		}
+		if json.Unmarshal(snap.Entries, &entries) != nil {
+			return "the job's archive manifest is unreadable"
+		}
+		for _, e := range entries {
+			if !e.Dir {
+				wanted[e.Path] = want{e.Size, e.SHA256}
+			}
+		}
+	} else {
+		for _, f := range snap.Files {
+			wanted[f.RelPath] = want{f.Size, f.SHA256}
+		}
+	}
+	if len(res.Files) != len(wanted) {
+		return "the target reported a different number of files"
+	}
+	seen := make(map[string]struct{}, len(res.Files))
+	for _, f := range res.Files {
+		w, ok := wanted[f.RelPath]
+		if !ok {
+			return "the target reported a file the job does not have"
+		}
+		if _, dup := seen[f.RelPath]; dup {
+			return "the target reported a file twice"
+		}
+		seen[f.RelPath] = struct{}{}
+		if f.Size != w.size {
+			return "the target reported a different file size"
+		}
+		if w.sha256 != "" && f.SHA256 != w.sha256 {
+			return "the target reported a SHA-256 other than the manifest's"
+		}
+		if w.sha256 == "" && f.SHA256 != "" && !validStorageSHA256(f.SHA256) {
+			return "the target reported an invalid SHA-256"
+		}
+	}
+	return ""
+}
+
+// recordCopyOutcome settles a copy job from an outcome the target reported
+// (RecordTransferReport only passes a job's target through, StorageJobReportedBy)
+// or the sweeper produced. A done outcome is validated first (copyResultMismatch)
+// and stored as {path, files} only; a mismatch fails the job with
+// copy.result_invalid. The job is finished under catalogMu (a cancel or sweep
+// that already finished it is not an error), and the grant and copy entries
+// leave both servers' documents, pushed after the lock is released.
+func (s *Service) recordCopyOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	if out.State == routing.StorageJobDone {
+		if msg := copyResultMismatch(job, out.Result); msg != "" {
+			slog.Warn("storage copy: reported result does not match the job", "job_id", job.ID, "reason", msg)
+			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: CopyErrResultInvalid, ErrorMessage: msg}
+		} else {
+			out.Result = &AgentTransferJobResult{Path: out.Result.Path, Files: out.Result.Files}
+		}
+	}
+	s.storage.catalogMu.Lock()
+	err := s.finishStorageJobStore(ctx, job, out)
+	s.storage.catalogMu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, id := range jobServerIDs(job) {
+		s.transferDocumentChanged(id)
+	}
+	return nil
+}
+
+// authorizeCopyCancel admits the cancel of a copy for the source's storage
+// manager or a caller who passes authorizeServer on the target. Anyone else
+// gets the source's error (ErrServerNotFound, or ErrStorageManageForbidden
+// for a viewer).
+func (s *Service) authorizeCopyCancel(ctx context.Context, principal auth.Token, job routing.StorageJob) error {
+	_, err := s.authorizeStorageManage(ctx, principal, job.SourceServerID)
+	if err == nil {
+		return nil
+	}
+	if _, terr := s.authorizeServer(ctx, principal, job.TargetServerID); terr == nil {
+		return nil
+	}
+	return err
+}
+
+// cancelPackageCopiesLocked cancels the queued and running copies of
+// packageID with copy.package_deleted (DeletePackage, spec §5.10) and returns
+// the servers whose documents change. Call with catalogMu held; the caller
+// pushes the documents and releases the freed slots after unlocking.
+func (s *Service) cancelPackageCopiesLocked(ctx context.Context, packageID string) ([]string, error) {
+	jobs, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var touched []string
+	for _, j := range jobs {
+		if j.Kind != routing.StorageJobCopy || j.PackageID != packageID {
+			continue
+		}
+		err := s.routes.FinishStorageJob(ctx, j.ID, routing.StorageJobCancelled, s.clock().UTC(), CopyErrPackageDeleted, "the package was deleted", "")
+		if err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
+			return touched, err
+		}
+		for _, id := range jobServerIDs(j) {
+			if !slices.Contains(touched, id) {
+				touched = append(touched, id)
+			}
+		}
+	}
+	return touched, nil
+}

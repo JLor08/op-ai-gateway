@@ -168,13 +168,29 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 		return StorageJobDTO{}, err
 	}
 	s.storage.catalogMu.Lock()
-	defer s.storage.catalogMu.Unlock()
+	dto, touched, err := s.deleteStoragePackageLocked(ctx, principal, srv, packageID)
+	s.storage.catalogMu.Unlock()
+	// Cancelled copies free slots and leave the documents of both servers.
+	wctx := context.WithoutCancel(ctx)
+	for _, id := range touched {
+		if rerr := s.releaseQueuedStorageJobs(wctx, id); rerr != nil {
+			slog.Warn("storage delete: releasing queued jobs failed", "server_id", id, "err", rerr)
+		}
+		s.transferDocumentChanged(id)
+	}
+	return dto, err
+}
+
+// deleteStoragePackageLocked is DeleteStoragePackage under catalogMu. touched
+// lists the servers of the copies it cancelled.
+func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth.Token, srv routing.AIServer, packageID string) (StorageJobDTO, []string, error) {
+	var touched []string
 	pkg, err := s.routes.StoragePackage(ctx, packageID)
 	if err != nil {
-		return StorageJobDTO{}, err
+		return StorageJobDTO{}, touched, err
 	}
 	if pkg.ServerID != srv.ID {
-		return StorageJobDTO{}, routing.ErrStoragePackageNotFound
+		return StorageJobDTO{}, touched, routing.ErrStoragePackageNotFound
 	}
 	prev := pkg.State
 	switch pkg.State {
@@ -197,23 +213,27 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 			prev = routing.StoragePackageFailed
 		}
 	default:
-		return StorageJobDTO{}, ErrStoragePackageBusy
+		return StorageJobDTO{}, touched, ErrStoragePackageBusy
 	}
-	// Any queued or running job on the package (another delete, a copy) makes
-	// it busy, whatever its state.
+	// Queued and running copies of the package are cancelled first (spec
+	// §5.10); any other active job on it (another delete, an upload) makes it
+	// busy, whatever its state.
+	if touched, err = s.cancelPackageCopiesLocked(ctx, pkg.ID); err != nil {
+		return StorageJobDTO{}, touched, err
+	}
 	busy, err := s.packageHasActiveJob(ctx, pkg.ID)
 	if err != nil {
-		return StorageJobDTO{}, err
+		return StorageJobDTO{}, touched, err
 	}
 	if busy {
-		return StorageJobDTO{}, ErrStoragePackageBusy
+		return StorageJobDTO{}, touched, ErrStoragePackageBusy
 	}
 	now := s.clock().UTC()
 	snap := storageDeleteSnapshot(pkg)
 	snap.PreviousState = prev
 	raw, err := json.Marshal(snap)
 	if err != nil {
-		return StorageJobDTO{}, err
+		return StorageJobDTO{}, touched, err
 	}
 	job := routing.StorageJob{
 		ID: "sjb_" + compactRandomHex(16), Kind: routing.StorageJobStorageDelete, State: routing.StorageJobRunning,
@@ -225,18 +245,18 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 		// remove the row (a failure in between leaves a failed row to delete again).
 		job.State, job.FinishedAt = routing.StorageJobDone, &now
 		if err := s.routes.CreateStorageJob(ctx, job); err != nil {
-			return StorageJobDTO{}, err
+			return StorageJobDTO{}, touched, err
 		}
 		if err := s.routes.DeleteStoragePackage(ctx, pkg.ID); err != nil {
-			return StorageJobDTO{}, err
+			return StorageJobDTO{}, touched, err
 		}
-		return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], nil
+		return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], touched, nil
 	}
 	// The job comes first: a crash after it leaves a running delete whose
 	// outcome removes the row, a crash after the state change alone would leave
 	// a package nothing could move.
 	if err := s.routes.CreateStorageJob(ctx, job); err != nil {
-		return StorageJobDTO{}, err
+		return StorageJobDTO{}, touched, err
 	}
 	keepErr := "" // a failed package keeps its error for the restore
 	if prev == routing.StoragePackageFailed {
@@ -246,10 +266,10 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 		if ferr := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobFailed, now, storageErrJobFailed, "the package could not be marked deleting", ""); ferr != nil {
 			slog.Error("storage delete: finishing the job of an unmarked package failed", "job_id", job.ID, "err", ferr)
 		}
-		return StorageJobDTO{}, err
+		return StorageJobDTO{}, touched, err
 	}
 	s.transferDocumentChanged(srv.ID)
-	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], nil
+	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], touched, nil
 }
 
 // packageHasActiveJob reports whether a queued or running job references the

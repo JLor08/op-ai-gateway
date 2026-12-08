@@ -13,6 +13,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"time"
 )
 
@@ -110,7 +111,12 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 	if err != nil {
 		return err
 	}
-	if _, err := s.authorizeStorageManage(ctx, principal, job.SourceServerID); err != nil {
+	if job.Kind == routing.StorageJobCopy {
+		err = s.authorizeCopyCancel(ctx, principal, job)
+	} else {
+		_, err = s.authorizeStorageManage(ctx, principal, job.SourceServerID)
+	}
+	if err != nil {
 		return err
 	}
 	if routing.IsTerminalStorageJobState(job.State) {
@@ -124,11 +130,13 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 	s.forgetUploadChunk(job.ID)
 	pkgErr := s.settleCancelledPackage(ctx, job)
 	s.storage.catalogMu.Unlock()
-	// A cancelled import frees a slot for a queued one.
-	if err := s.releaseQueuedStorageJobs(context.WithoutCancel(ctx), job.SourceServerID); err != nil {
-		slog.Warn("storage cancel: releasing queued jobs failed", "server_id", job.SourceServerID, "err", err)
+	// A cancelled import or copy frees a slot for a queued one.
+	for _, id := range jobServerIDs(job) {
+		if err := s.releaseQueuedStorageJobs(context.WithoutCancel(ctx), id); err != nil {
+			slog.Warn("storage cancel: releasing queued jobs failed", "server_id", id, "err", err)
+		}
+		s.transferDocumentChanged(id)
 	}
-	s.transferDocumentChanged(job.SourceServerID)
 	return pkgErr
 }
 
@@ -300,82 +308,151 @@ func (s *Service) storageImportCap(ctx context.Context, serverID string) (int, e
 	return raw.MaxConcurrentTransfers, nil
 }
 
-// releaseQueuedStorageJobs starts serverID's queued agent-driven jobs, oldest
-// first, while its running Hugging Face imports are below the server's cap
-// (storageImportCap). Uploads never count and never queue; deletes are
-// created running. It runs on every outcome, on job creation, after a cancel
-// and in the sweeper. Starting happens under catalogMu with the store's
-// conditional queued -> running transition, so two concurrent releases never
-// start a job twice nor exceed the cap (within one gateway process, see
-// storageRuntime); the document is pushed after the lock is released when
-// anything started.
+// storageInstallCap is the server's concurrent copy-target cap: the
+// max_concurrent_transfers of its install capabilities,
+// defaultMaxConcurrentTransfers when unknown.
+func (s *Service) storageInstallCap(ctx context.Context, serverID string) (int, error) {
+	caps, ok, err := s.routes.TransferCapabilities(ctx, serverID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || caps.InstallJSON == "" {
+		return defaultMaxConcurrentTransfers, nil
+	}
+	var raw InstallCaps
+	if json.Unmarshal([]byte(caps.InstallJSON), &raw) != nil || raw.MaxConcurrentTransfers <= 0 {
+		return defaultMaxConcurrentTransfers, nil
+	}
+	return raw.MaxConcurrentTransfers, nil
+}
+
+// jobServerIDs lists the distinct servers a job involves: its source and, for
+// a copy, its target.
+func jobServerIDs(job routing.StorageJob) []string {
+	ids := []string{job.SourceServerID}
+	if job.TargetServerID != "" && job.TargetServerID != job.SourceServerID {
+		ids = append(ids, job.TargetServerID)
+	}
+	return ids
+}
+
+// releaseQueuedStorageJobs starts the queued agent-driven jobs that involve
+// serverID, oldest first. A Hugging Face import counts against its source's
+// cap (storageImportCap) together with the running copies it serves; a copy
+// starts only while its source is below that cap AND its target's running
+// copies are below the target's install cap (storageInstallCap). Uploads
+// never count and never queue; deletes are created running. It runs on every
+// outcome, on job creation, after a cancel and in the sweeper. Starting
+// happens under catalogMu with the store's conditional queued -> running
+// transition, so two concurrent releases never start a job twice nor exceed a
+// cap (within one gateway process, see storageRuntime); the documents of
+// every server a started job involves are pushed after the lock is released.
 func (s *Service) releaseQueuedStorageJobs(ctx context.Context, serverID string) error {
 	s.storage.catalogMu.Lock()
-	started, err := s.startQueuedStorageJobsLocked(ctx, serverID)
+	touched, err := s.startQueuedStorageJobsLocked(ctx, serverID)
 	s.storage.catalogMu.Unlock()
-	if started {
-		s.transferDocumentChanged(serverID)
+	for _, id := range touched {
+		s.transferDocumentChanged(id)
 	}
 	return err
 }
 
-func (s *Service) startQueuedStorageJobsLocked(ctx context.Context, serverID string) (bool, error) {
+func (s *Service) startQueuedStorageJobsLocked(ctx context.Context, serverID string) ([]string, error) {
 	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	running := 0
+	srcRunning := map[string]int{} // running imports + copies by source
+	tgtRunning := map[string]int{} // running copies by target
 	var queued []routing.StorageJob
 	for _, j := range jobs {
-		if j.SourceServerID != serverID || j.Kind != routing.StorageJobHFImport {
+		switch {
+		case j.Kind == routing.StorageJobHFImport:
+			if j.State == routing.StorageJobRunning {
+				srcRunning[j.SourceServerID]++
+			} else if j.State == routing.StorageJobQueued && j.SourceServerID == serverID {
+				queued = append(queued, j)
+			}
+		case j.Kind == routing.StorageJobCopy:
+			if j.State == routing.StorageJobRunning {
+				srcRunning[j.SourceServerID]++
+				tgtRunning[j.TargetServerID]++
+			} else if j.State == routing.StorageJobQueued && (j.SourceServerID == serverID || j.TargetServerID == serverID) {
+				queued = append(queued, j)
+			}
+		}
+	}
+	srcCaps, tgtCaps := map[string]int{}, map[string]int{}
+	capOf := func(cache map[string]int, id string, read func(context.Context, string) (int, error)) (int, error) {
+		if v, ok := cache[id]; ok {
+			return v, nil
+		}
+		v, err := read(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		cache[id] = v
+		return v, nil
+	}
+	var touched []string
+	for _, j := range queued { // ActiveStorageJobs is oldest first
+		srcLimit, err := capOf(srcCaps, j.SourceServerID, s.storageImportCap)
+		if err != nil {
+			return touched, err
+		}
+		if srcRunning[j.SourceServerID] >= srcLimit {
 			continue
 		}
-		switch j.State {
-		case routing.StorageJobRunning:
-			running++
-		case routing.StorageJobQueued:
-			queued = append(queued, j)
+		var expiresAt *time.Time
+		now := s.clock().UTC()
+		if j.Kind == routing.StorageJobCopy {
+			tgtLimit, err := capOf(tgtCaps, j.TargetServerID, s.storageInstallCap)
+			if err != nil {
+				return touched, err
+			}
+			if tgtRunning[j.TargetServerID] >= tgtLimit {
+				continue
+			}
+			exp := now.Add(CopyGrantTTL)
+			expiresAt = &exp
 		}
-	}
-	if len(queued) == 0 {
-		return false, nil
-	}
-	limit, err := s.storageImportCap(ctx, serverID)
-	if err != nil {
-		return false, err
-	}
-	started := false
-	for _, j := range queued { // ActiveStorageJobs is oldest first
-		if running >= limit {
-			break
-		}
-		err := s.routes.StartStorageJob(ctx, j.ID, s.clock().UTC(), nil)
+		err = s.routes.StartStorageJob(ctx, j.ID, now, expiresAt)
 		if errors.Is(err, routing.ErrStorageJobNotQueued) || errors.Is(err, routing.ErrStorageJobNotFound) {
 			continue // cancelled or started meanwhile
 		}
 		if err != nil {
-			return started, err
+			return touched, err
 		}
-		running++
-		started = true
+		srcRunning[j.SourceServerID]++
+		if j.Kind == routing.StorageJobCopy {
+			tgtRunning[j.TargetServerID]++
+		}
+		for _, id := range jobServerIDs(j) {
+			if !slices.Contains(touched, id) {
+				touched = append(touched, id)
+			}
+		}
 	}
-	return started, nil
+	return touched, nil
 }
 
 // releaseAllQueuedStorageJobs runs releaseQueuedStorageJobs for every server
-// with a queued job (the sweeper's pass).
+// with a queued job, as its source or (a copy) its target (the sweeper's
+// pass).
 func (s *Service) releaseAllQueuedStorageJobs(ctx context.Context, jobs []routing.StorageJob) {
 	seen := map[string]struct{}{}
 	for _, j := range jobs {
 		if j.State != routing.StorageJobQueued {
 			continue
 		}
-		if _, ok := seen[j.SourceServerID]; ok {
-			continue
-		}
-		seen[j.SourceServerID] = struct{}{}
-		if err := s.releaseQueuedStorageJobs(ctx, j.SourceServerID); err != nil {
-			slog.Error("storage sweep: releasing queued jobs failed", "server_id", j.SourceServerID, "err", err)
+		for _, id := range jobServerIDs(j) {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			if err := s.releaseQueuedStorageJobs(ctx, id); err != nil {
+				slog.Error("storage sweep: releasing queued jobs failed", "server_id", id, "err", err)
+			}
 		}
 	}
 }

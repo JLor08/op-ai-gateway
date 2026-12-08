@@ -106,8 +106,8 @@ func TestCreateCopyJobsAuthorizationTriple(t *testing.T) {
 	if j.InitiatedBy != "usr_ai" || j.Kind != routing.StorageJobCopy || j.SourceServerID != f.st.ID || j.TargetServerID != f.ai.ID || j.BytesTotal != 10 {
 		t.Fatalf("job = %+v", j)
 	}
-	if j.State != routing.StorageJobQueued {
-		t.Fatalf("copy jobs stay queued until Task 7 releases them, got %s", j.State)
+	if j.State != routing.StorageJobRunning {
+		t.Fatalf("a copy below both caps is released at creation, got %s", j.State)
 	}
 	stored, _ := f.e.routes.StorageJob(ctx, j.ID)
 	if stored.SecretSealed == "" {
