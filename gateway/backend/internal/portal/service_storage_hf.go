@@ -13,7 +13,6 @@ import (
 	"op-ai-gateway/internal/routing"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -38,9 +37,14 @@ const (
 	hfMaxPathLen = 1024
 	// hfDefaultRevision is the revision listed when none is given.
 	hfDefaultRevision = "main"
-	// defaultMaxConcurrentTransfers is the import cap of a storage server
-	// whose capabilities do not say (the agent's default).
-	defaultMaxConcurrentTransfers = 2
+	// hfMaxAnsweredListingsPerServer bounds the answered (ready or failed)
+	// listings one server keeps: its own oldest makes room first, so one
+	// server's churn does not evict another server's listings.
+	hfMaxAnsweredListingsPerServer = 4
+	// hfMaxCachedListingBytes is the budget for the agent-supplied data of
+	// all cached listings (hfListing.bytes); the oldest answered listings
+	// leave first when a result would exceed it.
+	hfMaxCachedListingBytes = 32 << 20
 )
 
 // States of a Hugging Face listing.
@@ -175,6 +179,8 @@ type hfListing struct {
 	truncated                           bool
 	errorCode                           string
 	createdAt, expiresAt                time.Time
+	// bytes approximates the memory the listing's files hold.
+	bytes int
 }
 
 func (l hfListing) dto() HFListingDTO {
@@ -231,7 +237,7 @@ func (s *Service) pendingHFListRequests(serverID string) []AgentHFListRequestDTO
 		}
 	}
 	s.storage.mu.Unlock()
-	sort.Slice(out, func(i, k int) bool { return out[i].RequestID < out[k].RequestID })
+	slices.SortFunc(out, func(a, b AgentHFListRequestDTO) int { return strings.Compare(a.RequestID, b.RequestID) })
 	return out
 }
 
@@ -239,30 +245,106 @@ func (s *Service) pendingHFListRequests(serverID string) []AgentHFListRequestDTO
 // from the server whose document carried the request and only while the
 // request is pending: the agent re-sends a result in every report until the
 // request leaves its document, so it is recorded once and the repeats are
-// ignored. Recording takes the request out of the document, which is
-// republished.
+// ignored (a map lookup). A result is judged outside storageRuntime.mu, which
+// also serves every relayed upload chunk, and swapped in only if the request
+// is still the same pending entry. Recording takes the request out of the
+// document, which is republished.
 func (s *Service) recordHFListResults(_ context.Context, serverID string, results []AgentHFListResult) {
-	if len(results) == 0 {
-		return
-	}
-	now := s.clock().UTC()
 	changed := false
-	s.storage.mu.Lock()
 	for _, res := range results {
-		l, ok := s.storage.hfListings[res.RequestID]
-		if !ok || l.serverID != serverID || l.state != HFListingPending || !now.Before(l.expiresAt) {
-			continue
+		if s.recordHFListResult(serverID, res) {
+			changed = true
 		}
-		next := *l
-		next.state, next.commit, next.files, next.truncated, next.errorCode = judgeHFListResult(res)
-		// The listing stays importable for a full TTL after it arrived.
-		next.expiresAt = now.Add(hfListingTTL)
-		s.storage.hfListings[res.RequestID] = &next
-		changed = true
 	}
-	s.storage.mu.Unlock()
 	if changed {
 		s.transferDocumentChanged(serverID)
+	}
+}
+
+func (s *Service) recordHFListResult(serverID string, res AgentHFListResult) bool {
+	pendingNow := func(now time.Time) (*hfListing, bool) {
+		l, ok := s.storage.hfListings[res.RequestID]
+		return l, ok && l.serverID == serverID && l.state == HFListingPending && now.Before(l.expiresAt)
+	}
+	s.storage.mu.Lock()
+	l, ok := pendingNow(s.clock().UTC())
+	s.storage.mu.Unlock()
+	if !ok {
+		return false
+	}
+	next := *l
+	next.state, next.commit, next.files, next.truncated, next.errorCode = judgeHFListResult(res)
+	next.bytes = hfListingBytes(next.files)
+	now := s.clock().UTC()
+	// The listing stays importable for a full TTL after it arrived.
+	next.expiresAt = now.Add(hfListingTTL)
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	if cur, ok := pendingNow(now); !ok || cur != l {
+		return false
+	}
+	s.storage.hfListings[res.RequestID] = &next
+	s.trimHFListingsLocked(next.serverID, next.requestID)
+	return true
+}
+
+// hfListingBytes approximates the memory a listing's files hold.
+func hfListingBytes(files []AgentHFFileSpecDTO) int {
+	n := 0
+	for _, f := range files {
+		n += len(f.Path) + len(f.LFSSHA256) + len(f.BlobID) + 64
+	}
+	return n
+}
+
+// trimHFListingsLocked enforces the answered-listing bounds after keep (an
+// answered listing of serverID) was stored: serverID keeps at most
+// hfMaxAnsweredListingsPerServer answered listings (its oldest leave), and
+// all listings together stay within hfMaxCachedListingBytes (the oldest
+// answered listings of any server leave). keep itself is never evicted.
+// Call with storageRuntime.mu held.
+func (s *Service) trimHFListingsLocked(serverID, keep string) {
+	oldestAnswered := func(match func(*hfListing) bool) *hfListing {
+		var oldest *hfListing
+		for _, e := range s.storage.hfListings {
+			if e.state == HFListingPending || e.requestID == keep || !match(e) {
+				continue
+			}
+			if oldest == nil || e.createdAt.Before(oldest.createdAt) {
+				oldest = e
+			}
+		}
+		return oldest
+	}
+	for {
+		answered := 0
+		for _, e := range s.storage.hfListings {
+			if e.serverID == serverID && e.state != HFListingPending {
+				answered++
+			}
+		}
+		if answered <= hfMaxAnsweredListingsPerServer {
+			break
+		}
+		victim := oldestAnswered(func(e *hfListing) bool { return e.serverID == serverID })
+		if victim == nil {
+			break
+		}
+		delete(s.storage.hfListings, victim.requestID)
+	}
+	for {
+		total := 0
+		for _, e := range s.storage.hfListings {
+			total += e.bytes
+		}
+		if total <= hfMaxCachedListingBytes {
+			return
+		}
+		victim := oldestAnswered(func(*hfListing) bool { return true })
+		if victim == nil {
+			return
+		}
+		delete(s.storage.hfListings, victim.requestID)
 	}
 }
 
@@ -441,7 +523,16 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 	for _, f := range files {
 		total += f.Size
 	}
-	if err := s.checkStorageSpace(ctx, srv.ID, storageDirModels, total); err != nil {
+	// Queued and running imports will need their bytes too: each import is
+	// checked against the free space minus theirs, so a queue of imports does
+	// not all pass against the same free bytes and fail late on the agent
+	// (hf.no_space). A running import's downloaded part is counted twice,
+	// which errs on the safe side.
+	pending, err := s.activeImportBytes(ctx, srv.ID)
+	if err != nil {
+		return StorageJobDTO{}, err
+	}
+	if err := s.checkStorageSpace(ctx, srv.ID, storageDirModels, total+pending); err != nil {
 		return StorageJobDTO{}, err
 	}
 
@@ -514,98 +605,18 @@ func hfImportFiles(listing hfListing, paths []string) ([]AgentHFFileSpecDTO, err
 	return files, nil
 }
 
-// storageImportCap is the server's concurrent import cap: its reported
-// max_concurrent_transfers, defaultMaxConcurrentTransfers when unknown.
-func (s *Service) storageImportCap(ctx context.Context, serverID string) (int, error) {
-	caps, ok, err := s.routes.TransferCapabilities(ctx, serverID)
+// activeImportBytes sums the BytesTotal of serverID's queued and running
+// Hugging Face imports.
+func (s *Service) activeImportBytes(ctx context.Context, serverID string) (int64, error) {
+	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
 		return 0, err
 	}
-	if !ok || caps.StorageJSON == "" {
-		return defaultMaxConcurrentTransfers, nil
-	}
-	var raw StorageCaps
-	if json.Unmarshal([]byte(caps.StorageJSON), &raw) != nil || raw.MaxConcurrentTransfers <= 0 {
-		return defaultMaxConcurrentTransfers, nil
-	}
-	return raw.MaxConcurrentTransfers, nil
-}
-
-// releaseQueuedStorageJobs starts serverID's queued agent-driven jobs, oldest
-// first, while its running Hugging Face imports are below the server's cap
-// (storageImportCap). Uploads never count and never queue; deletes are
-// created running. It runs on every outcome, on job creation, after a cancel
-// and in the sweeper. Starting happens under catalogMu with the store's
-// conditional queued -> running transition, so two concurrent releases never
-// start a job twice nor exceed the cap; the document is pushed after the
-// lock is released when anything started.
-func (s *Service) releaseQueuedStorageJobs(ctx context.Context, serverID string) error {
-	s.storage.catalogMu.Lock()
-	started, err := s.startQueuedStorageJobsLocked(ctx, serverID)
-	s.storage.catalogMu.Unlock()
-	if started {
-		s.transferDocumentChanged(serverID)
-	}
-	return err
-}
-
-func (s *Service) startQueuedStorageJobsLocked(ctx context.Context, serverID string) (bool, error) {
-	jobs, err := s.routes.ActiveStorageJobs(ctx)
-	if err != nil {
-		return false, err
-	}
-	running := 0
-	var queued []routing.StorageJob
+	var n int64
 	for _, j := range jobs {
-		if j.SourceServerID != serverID || j.Kind != routing.StorageJobHFImport {
-			continue
-		}
-		switch j.State {
-		case routing.StorageJobRunning:
-			running++
-		case routing.StorageJobQueued:
-			queued = append(queued, j)
+		if j.SourceServerID == serverID && j.Kind == routing.StorageJobHFImport {
+			n += j.BytesTotal
 		}
 	}
-	if len(queued) == 0 {
-		return false, nil
-	}
-	limit, err := s.storageImportCap(ctx, serverID)
-	if err != nil {
-		return false, err
-	}
-	started := false
-	for _, j := range queued { // ActiveStorageJobs is oldest first
-		if running >= limit {
-			break
-		}
-		err := s.routes.StartStorageJob(ctx, j.ID, s.clock().UTC(), nil)
-		if errors.Is(err, routing.ErrStorageJobNotQueued) || errors.Is(err, routing.ErrStorageJobNotFound) {
-			continue // cancelled or started meanwhile
-		}
-		if err != nil {
-			return started, err
-		}
-		running++
-		started = true
-	}
-	return started, nil
-}
-
-// releaseAllQueuedStorageJobs runs releaseQueuedStorageJobs for every server
-// with a queued job (the sweeper's pass).
-func (s *Service) releaseAllQueuedStorageJobs(ctx context.Context, jobs []routing.StorageJob) {
-	seen := map[string]struct{}{}
-	for _, j := range jobs {
-		if j.State != routing.StorageJobQueued {
-			continue
-		}
-		if _, ok := seen[j.SourceServerID]; ok {
-			continue
-		}
-		seen[j.SourceServerID] = struct{}{}
-		if err := s.releaseQueuedStorageJobs(ctx, j.SourceServerID); err != nil {
-			slog.Error("storage sweep: releasing queued jobs failed", "server_id", j.SourceServerID, "err", err)
-		}
-	}
+	return n, nil
 }

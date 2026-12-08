@@ -499,11 +499,17 @@ func TestHFImportDefaultCapAndConcurrentRelease(t *testing.T) {
 		t.Fatalf("default cap 2: %s %s %s", jobs[0].State, jobs[1].State, jobs[2].State)
 	}
 
-	// Many releases at once, with room for exactly one more: one starts.
-	f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: true, MaxConcurrentTransfers: 3})
+	// Queue three more at the default cap, then raise the cap by one: many
+	// releases at once find room for exactly one start.
 	for i := 3; i < 6; i++ {
 		jobs = append(jobs, f.importModel(t, rid, fmt.Sprintf("m%d", i)))
 	}
+	for _, j := range jobs[2:] {
+		if got := f.jobState(t, j.ID).State; got != routing.StorageJobQueued {
+			t.Fatalf("%s before the cap change = %s, want queued", j.ID, got)
+		}
+	}
+	f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: true, MaxConcurrentTransfers: 3})
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Add(1)
@@ -947,4 +953,249 @@ func TestHFFileImportable(t *testing.T) {
 			t.Fatalf("import of unimportable %q = %v", file.Path, err)
 		}
 	}
+}
+
+// TestLateDoneRacingCancelOrSweep covers I1: the agent's done report was read
+// while its job was running, but a cancel or the sweeper finished the job
+// before the outcome took catalogMu. The agent will not report the job again
+// once it has left the document, so the outcome itself must send the files
+// back (R31), once, whether or not R29 accepts the result.
+func TestLateDoneRacingCancelOrSweep(t *testing.T) {
+	type ingest struct {
+		jobID, pkgID string
+		good, bad    *AgentTransferJobResult
+		timeout      time.Duration
+		sweptCode    string
+	}
+	kinds := map[string]func(f uploadFixture) ingest{
+		routing.StorageJobUpload: func(f uploadFixture) ingest {
+			dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, modelUpload())
+			if err != nil {
+				f.e.t.Fatal(err)
+			}
+			return ingest{
+				jobID: dto.JobID, pkgID: dto.PackageID,
+				good:    &AgentTransferJobResult{Files: []AgentFileSpecDTO{{RelPath: "a.gguf", Size: 10, SHA256: hexOf("a")}}},
+				bad:     &AgentTransferJobResult{Files: []AgentFileSpecDTO{{RelPath: "a.gguf", Size: 11, SHA256: hexOf("a")}}},
+				timeout: StorageUploadIdleTimeout, sweptCode: StorageErrUploadExpired,
+			}
+		},
+		routing.StorageJobHFImport: func(f uploadFixture) ingest {
+			job := f.importModel(f.e.t, f.readyListing(f.e.t), "qwen3")
+			return ingest{
+				jobID: job.ID, pkgID: job.PackageID,
+				good:    &AgentTransferJobResult{Files: []AgentFileSpecDTO{{RelPath: "model.gguf", Size: 100, SHA256: hexOf("a")}}},
+				bad:     &AgentTransferJobResult{Files: []AgentFileSpecDTO{{RelPath: "model.gguf", Size: 100, SHA256: hexOf("b")}}},
+				timeout: StorageJobSilentTimeout, sweptCode: StorageErrAgentSilent,
+			}
+		},
+	}
+	finishers := map[string]func(f uploadFixture, in ingest){
+		"cancel": func(f uploadFixture, in ingest) {
+			if err := f.e.svc.CancelStorageJob(f.e.ctx, f.owner, in.jobID); err != nil {
+				f.e.t.Fatal(err)
+			}
+		},
+		"sweep": func(f uploadFixture, in ingest) {
+			f.e.svc.SweepStorageJobs(f.e.ctx, f.e.now.Add(in.timeout+time.Second), nil)
+			if j, _ := f.e.routes.StorageJob(f.e.ctx, in.jobID); j.ErrorCode != in.sweptCode {
+				f.e.t.Fatalf("swept job = %+v", j)
+			}
+		},
+	}
+	for kind, create := range kinds {
+		for how, finish := range finishers {
+			for _, verdict := range []string{"accepted", "rejected"} {
+				t.Run(kind+"/"+how+"/"+verdict, func(t *testing.T) {
+					f := newUploadFixture(t)
+					svc, ctx := f.e.svc, f.e.ctx
+					svc.storage.processStart = f.e.now
+					in := create(f)
+					stale := f.jobState(t, in.jobID) // RecordTransferReport's read
+					if stale.State != routing.StorageJobRunning {
+						t.Fatalf("job = %+v", stale)
+					}
+					finish(f, in)
+					res := in.good
+					if verdict == "rejected" {
+						res = in.bad
+					}
+					f.changed = nil
+					out := storageOutcome{State: routing.StorageJobDone, Result: res}
+					if err := svc.dispatchStorageOutcome(ctx, stale, out); err != nil {
+						t.Fatal(err)
+					}
+					del := activeDeleteJob(t, f.e, in.pkgID)
+					if del.ID != lateIngestDeleteJobID(in.jobID) {
+						t.Fatalf("delete id = %s, want the deterministic %s", del.ID, lateIngestDeleteJobID(in.jobID))
+					}
+					pkg, _ := f.e.routes.StoragePackage(ctx, in.pkgID)
+					if pkg.State != routing.StoragePackageDeleting || pkg.Error != StorageErrJobCancelledInstalled {
+						t.Fatalf("package = %+v", pkg)
+					}
+					if j := f.jobState(t, in.jobID); j.State == routing.StorageJobDone {
+						t.Fatalf("the finished job was overwritten: %+v", j)
+					}
+					if !slices.Contains(f.changed, f.st.ID) {
+						t.Fatalf("no push: %v", f.changed)
+					}
+					// The same outcome again, raced or through the late-report
+					// path, creates nothing more.
+					if err := svc.dispatchStorageOutcome(ctx, stale, out); err != nil {
+						t.Fatal(err)
+					}
+					rep := AgentTransferJobReport{JobID: in.jobID, Phase: transferPhaseDone, Result: res}
+					if _, err := svc.RecordTransferReport(ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{rep}}); err != nil {
+						t.Fatal(err)
+					}
+					if got := activeDeleteJob(t, f.e, in.pkgID); got.ID != del.ID {
+						t.Fatalf("a repeat created delete %s", got.ID)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("a raced failure changes nothing", func(t *testing.T) {
+		f := newUploadFixture(t)
+		svc, ctx := f.e.svc, f.e.ctx
+		in := kinds[routing.StorageJobHFImport](f)
+		stale := f.jobState(t, in.jobID)
+		finishers["cancel"](f, in)
+		if err := svc.dispatchStorageOutcome(ctx, stale, storageOutcome{State: routing.StorageJobFailed, ErrorCode: "hf.unavailable"}); err != nil {
+			t.Fatal(err)
+		}
+		if jobs, _ := f.e.routes.ActiveStorageJobs(ctx); len(jobs) != 0 {
+			t.Fatalf("a raced failure created %+v", jobs)
+		}
+		if pkg, _ := f.e.routes.StoragePackage(ctx, in.pkgID); pkg.State != routing.StoragePackageFailed || pkg.Error != StorageErrJobCancelled {
+			t.Fatalf("package = %+v", pkg)
+		}
+	})
+}
+
+// TestLateIngestMarkRetried covers M2: when marking the package deleting
+// fails after the R31 delete was created, a repeated done report retries the
+// mark while the delete still runs.
+func TestLateIngestMarkRetried(t *testing.T) {
+	f := newUploadFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	dto, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, modelUpload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.CancelStorageJob(ctx, f.owner, dto.JobID); err != nil {
+		t.Fatal(err)
+	}
+	flaky := &flakyStore{Store: svc.routes}
+	svc.routes = flaky
+	rep := AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: dto.JobID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
+		Files: []AgentFileSpecDTO{{RelPath: "a.gguf", Size: 10, SHA256: hexOf("a")}},
+	}}}}
+	flaky.failSetState = true
+	if _, err := svc.RecordTransferReport(ctx, f.st.ID, rep); err == nil {
+		t.Fatal("the failed mark was not reported")
+	}
+	flaky.failSetState = false
+	del := activeDeleteJob(t, f.e, dto.PackageID)
+	if pkg, _ := f.e.routes.StoragePackage(ctx, dto.PackageID); pkg.State != routing.StoragePackageFailed || pkg.Error != StorageErrJobCancelled {
+		t.Fatalf("package after the failed mark = %+v", pkg)
+	}
+	if _, err := svc.RecordTransferReport(ctx, f.st.ID, rep); err != nil {
+		t.Fatal(err)
+	}
+	if pkg, _ := f.e.routes.StoragePackage(ctx, dto.PackageID); pkg.State != routing.StoragePackageDeleting || pkg.Error != StorageErrJobCancelledInstalled {
+		t.Fatalf("package after the retried mark = %+v", pkg)
+	}
+	if got := activeDeleteJob(t, f.e, dto.PackageID); got.ID != del.ID {
+		t.Fatalf("the retry created delete %s", got.ID)
+	}
+	// Once the delete has failed and restored failed/job.cancelled_installed,
+	// a repeat changes nothing.
+	if _, err := svc.RecordTransferReport(ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: del.ID, Phase: transferPhaseFailed, ErrorCode: "x"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RecordTransferReport(ctx, f.st.ID, rep); err != nil {
+		t.Fatal(err)
+	}
+	if pkg, _ := f.e.routes.StoragePackage(ctx, dto.PackageID); pkg.State != routing.StoragePackageFailed || pkg.Error != StorageErrJobCancelledInstalled {
+		t.Fatalf("package after a failed delete and a repeat = %+v", pkg)
+	}
+}
+
+// TestHFListingAnsweredBounds covers M4: one server keeps at most
+// hfMaxAnsweredListingsPerServer answered listings (its own oldest leave, not
+// another server's), and the answered listings of all servers stay within
+// hfMaxCachedListingBytes.
+func TestHFListingAnsweredBounds(t *testing.T) {
+	f := newUploadFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	f.tick()
+	svc.storage.mu.Lock()
+	svc.storage.hfListings = map[string]*hfListing{"hfl_foreign": {
+		requestID: "hfl_foreign", serverID: "srv_other", state: HFListingReady,
+		createdAt: f.e.now.Add(-time.Hour), expiresAt: f.e.now.Add(time.Hour), bytes: 10,
+	}}
+	svc.storage.mu.Unlock()
+	var rids []string
+	for range hfMaxAnsweredListingsPerServer + 1 {
+		rids = append(rids, f.readyListing(t))
+	}
+	if _, err := svc.HFListing(ctx, f.owner, f.st.ID, rids[0]); !errors.Is(err, ErrStorageHFListingExpired) {
+		t.Fatalf("the server's oldest answered listing was kept: %v", err)
+	}
+	for _, rid := range rids[1:] {
+		if _, err := svc.HFListing(ctx, f.owner, f.st.ID, rid); err != nil {
+			t.Fatalf("listing %s = %v", rid, err)
+		}
+	}
+	svc.storage.mu.Lock()
+	_, foreign := svc.storage.hfListings["hfl_foreign"]
+	svc.storage.mu.Unlock()
+	if !foreign {
+		t.Fatal("another server's listing was evicted by this server's churn")
+	}
+
+	// The byte budget: a big foreign listing leaves when a new result would
+	// exceed it; the new result stays.
+	svc.storage.mu.Lock()
+	svc.storage.hfListings["hfl_foreign"].bytes = hfMaxCachedListingBytes
+	svc.storage.mu.Unlock()
+	rid := f.readyListing(t)
+	if _, err := svc.HFListing(ctx, f.owner, f.st.ID, rid); err != nil {
+		t.Fatalf("new listing = %v", err)
+	}
+	svc.storage.mu.Lock()
+	_, foreign = svc.storage.hfListings["hfl_foreign"]
+	total := 0
+	for _, l := range svc.storage.hfListings {
+		total += l.bytes
+	}
+	svc.storage.mu.Unlock()
+	if foreign || total > hfMaxCachedListingBytes {
+		t.Fatalf("foreign kept = %v, cached bytes = %d", foreign, total)
+	}
+	if got := hfListingBytes(hfFiles()); got <= 0 {
+		t.Fatalf("listing bytes = %d", got)
+	}
+}
+
+// TestHFImportSpaceCountsActiveImports covers M6: each import is checked
+// against the free space minus what the server's queued and running imports
+// will need.
+func TestHFImportSpaceCountsActiveImports(t *testing.T) {
+	f := newUploadFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	f.disk(f.e.now, uint64(12*gib), storageDirModels)
+	rid := f.listing(t)
+	f.reportListing(t, AgentHFListResult{RequestID: rid, Commit: hfCommit, Files: []AgentHFFileSpecDTO{{Path: "big.gguf", Size: 10 * gib, LFSSHA256: hexOf("a")}}})
+	first := f.importModel(t, rid, "one", "big.gguf")
+	_, err := svc.CreateHFImport(ctx, f.owner, f.st.ID, CreateHFImportRequest{RequestID: rid, Category: "chat", Name: "two", Paths: []string{"big.gguf"}})
+	if !errors.Is(err, ErrStorageSpaceInsufficient) {
+		t.Fatalf("second import against the same free bytes = %v", err)
+	}
+	if err := svc.CancelStorageJob(ctx, f.owner, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.importModel(t, rid, "two", "big.gguf")
 }

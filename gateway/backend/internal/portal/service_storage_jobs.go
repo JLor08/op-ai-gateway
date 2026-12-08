@@ -29,6 +29,10 @@ const (
 	maxStorageJobLimit     = 500
 )
 
+// defaultMaxConcurrentTransfers is the import cap of a storage server whose
+// capabilities do not say (the agent's default).
+const defaultMaxConcurrentTransfers = 2
+
 // StorageJobDTO is one storage job as the portal shows it. Package is the
 // job's package snapshot; Progress is overlaid by the gateway endpoint from
 // the live progress registry.
@@ -156,9 +160,13 @@ func (s *Service) settleCancelledPackage(ctx context.Context, job routing.Storag
 // still have been working (R31): cancelled, or failed by the sweeper
 // (job.agent_silent, upload.expired).
 func lateIngestDone(job routing.StorageJob, serverID string, jr AgentTransferJobReport) bool {
-	if jr.Phase != transferPhaseDone || !StorageJobReportedBy(job, serverID) {
-		return false
-	}
+	return jr.Phase == transferPhaseDone && StorageJobReportedBy(job, serverID) && lateIngestState(job)
+}
+
+// lateIngestState reports whether job is an upload or import the gateway
+// finished itself while its agent may still have been working: cancelled, or
+// failed by the sweeper (job.agent_silent, upload.expired).
+func lateIngestState(job routing.StorageJob) bool {
 	if job.Kind != routing.StorageJobUpload && job.Kind != routing.StorageJobHFImport {
 		return false
 	}
@@ -172,9 +180,11 @@ func lateIngestDone(job routing.StorageJob, serverID string, jr AgentTransferJob
 }
 
 // lateIngestDeleteJobID is the id of the storage_delete job R31 creates for a
-// cancelled ingest job: derived from the ingest job's id, so the store's
-// primary key makes the delete happen once per job however often the agent
-// repeats its done report, across gateway restarts and replicas.
+// cancelled or sweeper-failed ingest job: derived from the ingest job's id,
+// so the store's primary key makes the delete happen once per job however
+// often the agent repeats its done report, also across gateway restarts. (It
+// would hold across replicas too, but the storage state as a whole assumes a
+// single gateway process, see storageRuntime.)
 func lateIngestDeleteJobID(ingestJobID string) string {
 	sum := sha256.Sum256([]byte("storage_delete/late_ingest/" + ingestJobID))
 	return "sjb_" + hex.EncodeToString(sum[:16])
@@ -201,8 +211,10 @@ func (s *Service) removeLateIngest(ctx context.Context, job routing.StorageJob) 
 
 func (s *Service) removeLateIngestLocked(ctx context.Context, job routing.StorageJob) (bool, error) {
 	delID := lateIngestDeleteJobID(job.ID)
-	if _, err := s.routes.StorageJob(ctx, delID); err == nil {
-		return false, nil // a repeat: handled already
+	if del, err := s.routes.StorageJob(ctx, delID); err == nil {
+		// A repeat: the delete exists. Retry only a mark that failed after
+		// the delete was created, while that delete still runs.
+		return false, s.retryLateIngestMarkLocked(ctx, del)
 	} else if !errors.Is(err, routing.ErrStorageJobNotFound) {
 		return false, err
 	}
@@ -247,4 +259,123 @@ func (s *Service) removeLateIngestLocked(ctx context.Context, job routing.Storag
 		}
 	}
 	return true, nil
+}
+
+// retryLateIngestMarkLocked marks the package of an R31 delete deleting when
+// an earlier mark failed: the delete still runs and the package is still
+// failed or ingesting with a code that allows removing it without the agent.
+// Without the mark, a failed delete would leave it so (settleDeletePackage
+// only restores a deleting package). Call with catalogMu held.
+func (s *Service) retryLateIngestMarkLocked(ctx context.Context, del routing.StorageJob) error {
+	if routing.IsTerminalStorageJobState(del.State) {
+		return nil
+	}
+	pkg, err := s.routes.StoragePackage(ctx, del.PackageID)
+	if errors.Is(err, routing.ErrStoragePackageNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if (pkg.State != routing.StoragePackageFailed && pkg.State != routing.StoragePackageIngesting) || storageErrFilesOnDisk(pkg.Error) {
+		return nil
+	}
+	return s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, StorageErrJobCancelledInstalled)
+}
+
+// storageImportCap is the server's concurrent import cap: its reported
+// max_concurrent_transfers, defaultMaxConcurrentTransfers when unknown.
+func (s *Service) storageImportCap(ctx context.Context, serverID string) (int, error) {
+	caps, ok, err := s.routes.TransferCapabilities(ctx, serverID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || caps.StorageJSON == "" {
+		return defaultMaxConcurrentTransfers, nil
+	}
+	var raw StorageCaps
+	if json.Unmarshal([]byte(caps.StorageJSON), &raw) != nil || raw.MaxConcurrentTransfers <= 0 {
+		return defaultMaxConcurrentTransfers, nil
+	}
+	return raw.MaxConcurrentTransfers, nil
+}
+
+// releaseQueuedStorageJobs starts serverID's queued agent-driven jobs, oldest
+// first, while its running Hugging Face imports are below the server's cap
+// (storageImportCap). Uploads never count and never queue; deletes are
+// created running. It runs on every outcome, on job creation, after a cancel
+// and in the sweeper. Starting happens under catalogMu with the store's
+// conditional queued -> running transition, so two concurrent releases never
+// start a job twice nor exceed the cap (within one gateway process, see
+// storageRuntime); the document is pushed after the lock is released when
+// anything started.
+func (s *Service) releaseQueuedStorageJobs(ctx context.Context, serverID string) error {
+	s.storage.catalogMu.Lock()
+	started, err := s.startQueuedStorageJobsLocked(ctx, serverID)
+	s.storage.catalogMu.Unlock()
+	if started {
+		s.transferDocumentChanged(serverID)
+	}
+	return err
+}
+
+func (s *Service) startQueuedStorageJobsLocked(ctx context.Context, serverID string) (bool, error) {
+	jobs, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return false, err
+	}
+	running := 0
+	var queued []routing.StorageJob
+	for _, j := range jobs {
+		if j.SourceServerID != serverID || j.Kind != routing.StorageJobHFImport {
+			continue
+		}
+		switch j.State {
+		case routing.StorageJobRunning:
+			running++
+		case routing.StorageJobQueued:
+			queued = append(queued, j)
+		}
+	}
+	if len(queued) == 0 {
+		return false, nil
+	}
+	limit, err := s.storageImportCap(ctx, serverID)
+	if err != nil {
+		return false, err
+	}
+	started := false
+	for _, j := range queued { // ActiveStorageJobs is oldest first
+		if running >= limit {
+			break
+		}
+		err := s.routes.StartStorageJob(ctx, j.ID, s.clock().UTC(), nil)
+		if errors.Is(err, routing.ErrStorageJobNotQueued) || errors.Is(err, routing.ErrStorageJobNotFound) {
+			continue // cancelled or started meanwhile
+		}
+		if err != nil {
+			return started, err
+		}
+		running++
+		started = true
+	}
+	return started, nil
+}
+
+// releaseAllQueuedStorageJobs runs releaseQueuedStorageJobs for every server
+// with a queued job (the sweeper's pass).
+func (s *Service) releaseAllQueuedStorageJobs(ctx context.Context, jobs []routing.StorageJob) {
+	seen := map[string]struct{}{}
+	for _, j := range jobs {
+		if j.State != routing.StorageJobQueued {
+			continue
+		}
+		if _, ok := seen[j.SourceServerID]; ok {
+			continue
+		}
+		seen[j.SourceServerID] = struct{}{}
+		if err := s.releaseQueuedStorageJobs(ctx, j.SourceServerID); err != nil {
+			slog.Error("storage sweep: releasing queued jobs failed", "server_id", j.SourceServerID, "err", err)
+		}
+	}
 }

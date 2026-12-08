@@ -559,8 +559,9 @@ func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.Storage
 // finished, both under catalogMu; the document is pushed after the lock is
 // released.
 func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome, mismatchCode string) error {
+	agentDone := out.State == routing.StorageJobDone
 	rejected := false
-	if out.State == routing.StorageJobDone {
+	if agentDone {
 		if msg := ingestResultMismatch(job, out.Result); msg != "" {
 			slog.Warn("storage ingest: reported files do not match the job", "job_id", job.ID, "kind", job.Kind, "reason", msg)
 			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: mismatchCode, ErrorMessage: msg}
@@ -568,6 +569,21 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 		}
 	}
 	s.storage.catalogMu.Lock()
+	// The caller read the job running, but a cancel or the sweeper may have
+	// finished it before the lock was taken. The agent installed the files
+	// anyway and will not report the job again once it has left the
+	// document, so a done outcome takes R31's path here, under the same lock
+	// as every other R31 delete (the deterministic id stays unique).
+	if agentDone {
+		handled, created, err := s.lateIngestRacedLocked(ctx, job)
+		if handled {
+			s.storage.catalogMu.Unlock()
+			if created {
+				s.transferDocumentChanged(job.SourceServerID)
+			}
+			return err
+		}
+	}
 	var err error
 	if rejected {
 		err = s.removeRejectedIngestLocked(ctx, job, mismatchCode)
@@ -583,6 +599,28 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 	}
 	s.transferDocumentChanged(job.SourceServerID)
 	return nil
+}
+
+// lateIngestRacedLocked handles a done outcome whose job a cancel or the
+// sweeper finished after the caller read it: handled is true when the current
+// row is terminal (nothing else is to be done with the outcome), created when
+// an R31 delete was created. Call with catalogMu held.
+func (s *Service) lateIngestRacedLocked(ctx context.Context, job routing.StorageJob) (handled, created bool, err error) {
+	cur, err := s.routes.StorageJob(ctx, job.ID)
+	if errors.Is(err, routing.ErrStorageJobNotFound) {
+		return true, false, nil
+	}
+	if err != nil {
+		return true, false, err
+	}
+	if !routing.IsTerminalStorageJobState(cur.State) {
+		return false, false, nil
+	}
+	if !lateIngestState(cur) {
+		return true, false, nil
+	}
+	created, err = s.removeLateIngestLocked(ctx, cur)
+	return true, created, err
 }
 
 // settleIngestPackageLocked gives the package of a settling upload or import

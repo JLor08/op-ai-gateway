@@ -572,7 +572,7 @@ func TestRecordUploadOutcome(t *testing.T) {
 		}
 	})
 
-	t.Run("a cancel that won the race leaves the package", func(t *testing.T) {
+	t.Run("a cancel that won the race leaves the package to R31", func(t *testing.T) {
 		f := newUploadFixture(t)
 		dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, modelUpload())
 		if err != nil {
@@ -586,8 +586,14 @@ func TestRecordUploadOutcome(t *testing.T) {
 		if err := f.e.svc.recordUploadOutcome(f.e.ctx, job, out); err != nil {
 			t.Fatal(err)
 		}
-		if got := f.state(dto.PackageID); got != routing.StoragePackageFailed {
-			t.Fatalf("package after a raced outcome = %s", got)
+		// The package is not made ready (the cancel won), but the installed
+		// files go back to the agent (R31; TestLateDoneRacingCancelOrSweep).
+		pkg, _ := f.e.routes.StoragePackage(f.e.ctx, dto.PackageID)
+		if pkg.State != routing.StoragePackageDeleting || pkg.Error != StorageErrJobCancelledInstalled {
+			t.Fatalf("package after a raced outcome = %+v", pkg)
+		}
+		if j, _ := f.e.routes.StorageJob(f.e.ctx, dto.JobID); j.State != routing.StorageJobCancelled {
+			t.Fatalf("raced job = %+v", j)
 		}
 	})
 }

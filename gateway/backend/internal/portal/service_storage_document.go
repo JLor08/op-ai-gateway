@@ -201,6 +201,13 @@ type StorageSnapshotFile struct {
 
 // storageRuntime is the volatile storage state of a Service: usable at its
 // zero value, guarded by mu (a leaf lock).
+//
+// Deployment assumption: one gateway process serves the storage servers.
+// catalogMu serializes catalog changes and the import queue (so the import
+// cap holds) only within the process, and the Hugging Face listing cache,
+// upload chunk times and last inventories live in its memory (a listing's
+// result landing on another process would be dropped there). Several
+// replicas would need these moved into the store.
 type storageRuntime struct {
 	mu         sync.Mutex
 	capsDigest map[string][sha256.Size]byte // last transfer capabilities written, per server
@@ -476,12 +483,14 @@ func clampText(s string, n int) string {
 // RecordTransferReport ingests an agent's report. An entry is dropped when its
 // job is unknown, not running, or does not name serverID as the reporting
 // server -- except a done report for an upload or import the gateway already
-// cancelled or the sweeper failed (R31, lateIngestDone): the agent installed the files anyway, so removeLateIngest
-// sends them to the agent for removal. It returns the entries it accepted (one
-// store read each); a terminal phase finishes the job through the per-kind
-// handler. The Hugging Face list results are recorded last. A store error
-// other than "job not found" is returned so the agent, which keeps reporting
-// a terminal outcome, retries.
+// cancelled or the sweeper failed (R31, lateIngestDone): the agent installed
+// the files anyway, so removeLateIngest sends them to the agent for removal.
+// (A cancel or sweep that lands after this read is caught by
+// recordIngestOutcome under catalogMu.) It returns the entries it accepted
+// (one store read each); a terminal phase finishes the job through the
+// per-kind handler. The Hugging Face list results are recorded last. A store
+// error other than "job not found" is returned so the agent, which keeps
+// reporting a terminal outcome, retries.
 func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep AgentTransferReport) ([]AgentTransferJobReport, error) {
 	var firstErr error
 	var accepted []AgentTransferJobReport
