@@ -3015,7 +3015,8 @@ paths:
         Answers {"data": [job]}. Query active=1 (or true) lists queued and
         running jobs only; limit defaults to 50 and is capped at 500 (a value
         that is not a non-negative integer is 400 storage.invalid_limit). A job
-        is {id, kind (upload, hf_import, storage_delete, copy), state (queued,
+        is {id, kind (upload, hf_import, storage_delete, copy; a delete_installed
+        job of an AI server never appears here), state (queued,
         running, done, failed, cancelled), initiated_by, initiated_by_name,
         source_server_id, target_server_id, package_id, error_code,
         error_message, package (the package snapshot), bytes_total, created_at,
@@ -3063,8 +3064,12 @@ paths:
         free_bytes, required_bytes}]}: every AI server the caller manages
         except the source. reason (when not eligible) is one of
         copy.target_not_configured, copy.kind_not_configured,
-        copy.already_running, copy.no_network_path, copy.space_unknown or
-        copy.space_insufficient; fits, free_bytes and required_bytes (the
+        copy.already_present (the target's installed inventory holds the same
+        kind, category, name and version with the same digest),
+        copy.collision (same coordinates, different digest), copy.already_running,
+        copy.no_network_path, copy.space_unknown or copy.space_insufficient;
+        the two inventory verdicts apply only to a target whose agent declares
+        runtime_installed_binaries and storage_target; fits, free_bytes and required_bytes (the
         archive, its unpacked size and the safety margin) are set once the
         space was judged. The source must be catalog-visible to the caller
         (404 server.not_found otherwise); 404 storage.package_not_found for
@@ -3083,8 +3088,9 @@ paths:
       tags: [portal]
       summary: Queue a copy of a storage package onto AI servers
       description: >
-        Body {target_server_ids: [...]} (1 to 32 distinct safe segments, else
-        400 storage.copy_invalid). Answers 200 {"data": [{target_server_id, job,
+        Body {target_server_ids: [...]} (1 to 32 safe segments after a repeated
+        id is collapsed into its first occurrence, else 400
+        storage.copy_invalid). Answers 200 {"data": [{target_server_id, job,
         error_code}]}, one entry per target in request order: the queued copy
         job, or the code the target was refused with (the verdict codes of
         copy-targets, server.not_found for a target the caller may not copy
@@ -3121,6 +3127,50 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/servers/{id}/installed-packages:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Packages the AI server's agent reports as installed
+      description: >
+        Answers {supported, allow_installed_binaries, packages: [{install_job_id,
+        package_id, kind, category, name, version, digest, path, files, bytes,
+        installed_at, delete_job}]}. supported is whether the agent declares
+        runtime_installed_binaries and storage_target; allow_installed_binaries
+        is the agent-local opt-in as the agent reports it (display only). path
+        is the absolute installed path to paste into a runtime spec. delete_job
+        (the storage job shape) is the running delete of the package, or else
+        its newest delete that failed or was cancelled. The list follows the
+        agent's install ledger, never the jobs. Needs authorizeServer (404
+        server.not_found otherwise).
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/StorageError' }
+  /api/portal/servers/{id}/installed-packages/{installJobId}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: installJobId, in: path, required: true, schema: { type: string } }
+    delete:
+      tags: [portal]
+      summary: Delete an installed package through the agent's install ledger
+      description: >
+        Answers 202 with the running delete_installed job (no source server,
+        the AI server as target). Needs authorizeServer (404 server.not_found
+        otherwise); 409 storage.installed_packages_unsupported unless the agent
+        declares runtime_installed_binaries and storage_target; 404
+        storage.installed_package_not_found for an install job id its inventory
+        does not list. A delete already running for the package answers that
+        job. The agent removes only the files and then empty directories its
+        ledger lists for the package, by exact name, and fails the job with
+        install.package_in_use while a running instance uses a binary of it.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '202': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-servers/{id}/uploads:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -5997,7 +6047,9 @@ paths:
         package_id, files, requester_addrs, secret_sha256, expires_at}]. A
         server that declared storage_target also gets target {copies:
         [{job_id, package, entries, unpacked_bytes, source {host, port, tls,
-        server_name}, secret, expires_at}]}. ETag-conditional;
+        server_name}, secret, expires_at}], deletes: [{job_id,
+        install_job_id}]}, deletes being the running delete_installed jobs of
+        the server (both arrays always present). ETag-conditional;
         the validator appears BOTH in the ETag header (quoted) and as an in-body
         etag field, because the same document is pushed as a transfer_config
         WebSocket frame. A failed derivation is a static 500
@@ -7417,6 +7469,29 @@ components:
             backward-compatible addition. Do NOT put agent_version here — the
             version rides on the top-level agent_version field, which is the
             only one the gateway persists and the portal renders.
+        installed_packages:
+          type: array
+          description: >
+            The packages the agent installed through verified copy jobs, from
+            its install ledger (agent feature runtime_installed_binaries). A
+            delta like binaries: absent means unchanged, [] means none; sent on
+            the first sample after start, after every ledger change and again on
+            every reconnect. The gateway ignores more than 4096 entries and drops
+            malformed ones.
+          items:
+            type: object
+            properties:
+              job_id: { type: string, description: The copy job that installed the package }
+              package_id: { type: string }
+              kind: { type: string, enum: [binary, model] }
+              category: { type: string }
+              name: { type: string }
+              version: { type: string }
+              digest: { type: string, description: 'Hex SHA-256 over rel_path NUL sha256 LF of every file, sorted by rel_path' }
+              path: { type: string, description: The absolute installed path }
+              files: { type: integer }
+              bytes: { type: integer, format: int64 }
+              installed_at: { type: string, format: date-time }
         loaded_models:
           type: array
           items: { type: string }

@@ -329,11 +329,18 @@ reports success on a broken corpus is worse than no checker.
   `gateway/e2e/e2e-runtime/fixtures/stubserver`, which the suite builds but
   never starts), `e2e:services`, `e2e:servers`,
   `e2e:storage` (storage-server feature, local-only and not in CI: one memory
-  gateway, one real server-agent with the storage role, the portal UI and a
-  Hugging Face stub; chunked upload of a generated `.tar.gz` binary and a
+  gateway, two real server-agents (one with the storage role, one AI server with
+  install directories and `runtime_allow_installed_binaries` on), the portal UI
+  and a Hugging Face stub; chunked upload of a generated `.tar.gz` binary and a
   two-file model, a Hugging Face import with a paginated tree, an LFS redirect
-  and a non-LFS file, the jobs view, package deletion, and a file truncated on
-  disk reported `missing` after an agent restart),
+  and a non-LFS file, the jobs view, copies of a binary and a model onto the AI
+  agent (queueing behind the target cap, cancel, a source file changed on disk),
+  package deletion, a file truncated on disk reported `missing` after an agent
+  restart, and the installed-package flow with a tiny Go test binary built in the
+  suite's setup: listed with its absolute path, started under the opt-in with an
+  empty allowlist, a second copy refused as already present, a delete refused
+  while it runs, a changed package file refused at start naming the setting, and
+  the deletion through the ledger),
   `e2e:speech` (covers `POST /v1/audio/speech` end to end: the real gateway
   against an in-process stub audio.cpp, through the portal's audio_cpp form,
   the capability probe, the relay and the Activity view),

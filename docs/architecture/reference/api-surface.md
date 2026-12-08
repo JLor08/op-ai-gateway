@@ -393,6 +393,8 @@ routing resolves it deterministically instead (first account in id order wins).
 | `/api/portal/storage-servers/{id}/packages/{pkg}/copy-targets` | GET | `gateway:use` + storage read gate | The AI servers the caller manages with whether the package can be copied onto each: `{"data":[{server_id, name, eligible, reason?, fits?, free_bytes?, required_bytes?}]}`. `404`, `409 storage.package_not_ready` |
 | `/api/portal/storage-servers/{id}/packages/{pkg}/copies` | POST | `gateway:use` + storage read gate, and `authorizeServer` per target | Queue a copy per target: body `{"target_server_ids":[…]}` (1 to 32), answers `200 {"data":[{target_server_id, job?, error_code?}]}`. `400 storage.copy_invalid`, `404`, `409 storage.package_not_ready` |
 | `/api/portal/servers/{id}/storage-jobs` | GET | `gateway:use` + `authorizeServer` | The copy jobs onto an AI server, newest first, `{"data":[…]}`; `active=1` and `limit` as for the storage list; a job whose source catalog the caller cannot see is reduced |
+| `/api/portal/servers/{id}/installed-packages` | GET | `gateway:use` + `authorizeServer` | The packages the AI server's agent reports as installed: `{supported, allow_installed_binaries, packages}` ([Storage Servers §19](../cross-cutting/storage-servers.md#19-installed-packages-and-their-deletion)) |
+| `/api/portal/servers/{id}/installed-packages/{installJobId}` | DELETE | `gateway:use` + `authorizeServer`; the agent must declare `runtime_installed_binaries` and `storage_target` | Delete an installed package through the agent's ledger; `202` with the running `delete_installed` job. `404 storage.installed_package_not_found`, `409 storage.installed_packages_unsupported` |
 | `/api/portal/storage-servers/{id}/uploads` | POST | `gateway:use` + storage right | Start a chunked upload; `201 {job_id, package_id, chunk_bytes, files}` |
 | `/api/portal/storage-servers/{id}/uploads/{job}` | GET | `gateway:use` + storage right | The agent's upload status (`no-store`), relayed from the listener |
 | `/api/portal/storage-servers/{id}/uploads/{job}/files/{index}` | PUT | `gateway:use` + storage right | Relay one chunk (`?offset=N`, a `Content-Length` of at most 8 MiB) to the storage listener; `{received_bytes, complete}` |
@@ -2169,13 +2171,26 @@ Bodies:
   updated_at}` and `package` the snapshot of the package at job creation.
 - **Copy** `POST .../copies`: request `{target_server_ids}`; each result is
   `{target_server_id, job?, error_code?}`, the `job` being a queued job (above) or `error_code`
-  one of `copy.target_not_configured`, `copy.kind_not_configured`, `copy.already_running`,
-  `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient`, `server.not_found`,
+  one of `copy.target_not_configured`, `copy.kind_not_configured`, `copy.already_present`,
+  `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient`, `server.not_found`,
   `storage.package_not_ready` or `storage.copy_failed`. `GET .../copy-targets` carries the same
-  codes as `reason`. A copy job's `package` snapshot of a binary also holds its archive `entries` and
+  codes as `reason`. A repeated target id is collapsed into its first occurrence, not refused.
+  `copy.already_present` (same kind, category, name, version and digest installed) and
+  `copy.collision` (same coordinates, another digest) are judged only for a target whose agent
+  declares `runtime_installed_binaries` and `storage_target`; neither creates a job. A copy job's `package` snapshot of a binary also holds its archive `entries` and
   `unpacked_bytes`; the reduced job of a caller who cannot see the source keeps only
   `package.{kind, category, name, version}` and a blank `source_server_id` and `error_message`
   ([Storage Servers §16.5](../cross-cutting/storage-servers.md#165-outcomes-cancel-and-progress)).
+- **Installed packages** `GET /api/portal/servers/{id}/installed-packages`: `{supported,
+  allow_installed_binaries, packages:[{install_job_id, package_id, kind, category, name,
+  version, digest, path, files, bytes, installed_at, delete_job?}]}`; `supported` is whether the
+  agent declares `runtime_installed_binaries` and `storage_target`, `allow_installed_binaries`
+  the agent-local opt-in as the agent reports it (display only), `path` the absolute installed
+  path, `delete_job` (the job shape above) the running delete or else the newest failed or
+  cancelled one. The `DELETE` answers a `delete_installed` job: no `source_server_id` or
+  `package_id`, the server as `target_server_id`, `package` holding kind, category, name, version
+  and `install_job_id`; its failure codes include `install.package_in_use` and
+  `install.ledger_unavailable`.
 - **Upload** `POST .../uploads`: request `{kind, category, name, version, archive_format,
   files:[{rel_path, size, expected_sha256}]}`.
 - **Listing** `POST`/`GET .../hf/listings`: request `{repo, revision}`; answer
@@ -2258,7 +2273,7 @@ Session-or-bearer, scope **`system`** (role `system_admin` + step-up elevation) 
 
 | Path | Method | Purpose |
 |---|---|---|
-| `/api/agent/v1/telemetry` | POST | Ingest one telemetry sample (POST transport) |
+| `/api/agent/v1/telemetry` | POST | Ingest one telemetry sample (POST transport). Among its optional blocks, `installed_packages` (agent feature `runtime_installed_binaries`) is a delta of the agent's install ledger like `binaries`: absent is unchanged, `[]` is none, each entry `{job_id, package_id, kind, category?, name, version?, digest, path, files, bytes, installed_at}`; the `install` block carries `allow_installed_binaries` ([Storage Servers §19](../cross-cutting/storage-servers.md#19-installed-packages-and-their-deletion)) |
 | `/api/agent/v1/stream` | GET (WebSocket upgrade) | Persistent telemetry stream (WebSocket transport) + server-pushed doorbells (e.g. certificate updates) |
 | `/api/agent/v1/system-report` | POST | Ingest the static hardware inventory report (per GPU `vendor`, `vram_measurable`, `vulkan_ordinal`, and `vulkan_device_count` and `gpu_legacy_vendor`, from an agent with `gpu_vendor_identity`; a report that carries vendors also drives the legacy-vendor backfill (every report rewrites the empty-vendor rows present at that moment), which uses the agent's `gpu_legacy_vendor` as is and, without it, never moves the stored vendor down the NVIDIA, AMD, Apple order, [GPU vendors](#gpu-vendors-on-gpu-rows)) |
 | `/api/agent/v1/certificate` | GET | Fetch the agent's current mesh leaf certificate (cert modes `files`/`proxy`) |
@@ -2267,7 +2282,7 @@ Session-or-bearer, scope **`system`** (role `system_admin` + step-up elevation) 
 | `/api/agent/v1/features` | GET | The **gateway's** declared feature list, ETag-conditional — the gateway→agent half of capability negotiation |
 | `/api/agent/v1/runtime-config` | GET | The desired agent-managed runtime state for the caller's own server, ETag-conditional |
 | `/api/agent/v1/runtime-report` | POST | Ingest a file-mode agent's *effective* runtime configuration (env values and config-file content already masked agent-side) |
-| `/api/agent/v1/transfers` | GET | The transfer document (desired uploads, Hugging Face requests and imports, deletes) for the caller's own server, ETag-conditional ([§5.4](#54-the-transfer-document-and-report)) |
+| `/api/agent/v1/transfers` | GET | The transfer document (desired uploads, Hugging Face requests and imports, deletes, copy grants, and a target's copies and installed-package deletes) for the caller's own server, ETag-conditional ([§5.4](#54-the-transfer-document-and-report)) |
 | `/api/agent/v1/transfer-report` | POST | Ingest the agent's upward transfer state: job progress and outcomes, Hugging Face list results ([§5.4](#54-the-transfer-document-and-report)) |
 | `/api/agent/v1/download/{...}` | GET | Agent distribution: download a ServerAgent release binary/manifest/config (fetched by operators or scripts; the agent does not update itself). The config response is `Cache-Control: no-store`, since it carries the agent token and a fresh `agent_key` |
 | `/api/connect/v1/download/{...}` | GET | gateway-connect distribution for scripts: an os-arch binary, `manifest` or `config` (`gateway-connect.json`). Bearer token with `gateway:use` (service tokens with only `llm:invoke` get 403); main listener only, **not** subject to the NetBird agent-download restriction. Errors: `connect.binary_not_found`, `connect.binaries_unavailable`, `connect.gateway_url_unavailable` (409) |
@@ -2552,7 +2567,8 @@ repo, revision}`), `hf_imports` (`{job_id, package, repo, commit, files}`), `del
 (`{job_id, package_id}`) and `grants` (`{job_id, package_id, files, requester_addrs,
 secret_sha256, expires_at}`). A server that declared `storage_target` also gets
 `"target":{"copies":[{job_id, package, entries?, unpacked_bytes?, source:{host, port, tls,
-server_name?}, secret, expires_at}]}`; a `package` is `{id, kind, category, name, version,
+server_name?}, secret, expires_at}], "deletes":[{job_id, install_job_id}]}` (the running
+`delete_installed` jobs of the server; both arrays always present); a `package` is `{id, kind, category, name, version,
 archive_format, files:[{rel_path, size, sha256?}]}`. A failed derivation is a static
 `500 transfers.read_failed` and never an empty document, because the agent treats the first
 document it applies as authoritative for its staging. For the same reason the route answers

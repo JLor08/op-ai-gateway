@@ -1,4 +1,4 @@
-# Storage Servers: Roles, Rights, Catalog, Transfers and Disk Telemetry
+# Storage Servers: Roles, Rights, Catalog, Transfers, Installed Packages and Disk Telemetry
 
 A server can carry the role `storage` beside (or instead of) `ai`, the management
 right for it is separate from the right to manage AI servers, a resource group can
@@ -10,9 +10,13 @@ upload** or a **Hugging Face import**, both driven by a per-agent **transfer
 document** that the agent reports against. A package can then be **copied from a
 storage server onto AI servers** ([§16](#16-copy-jobs)): the target pulls it under a
 per-job secret, verifies it against the gateway's catalog and installs it into its
-install directory. This document describes what exists today. The install ledger and
-the installed-binary allowlist do not exist yet; see [§18](#18-planned-and-not-built)
-for the boundary.
+install directory. The target records every install in its **install ledger**
+([§17](#17-the-install-ledger)); with the agent-local opt-in
+`runtime_allow_installed_binaries` an installed binary may run without an allowlist
+entry, bound to the ledger's hashes of its whole package and re-verified before every
+start ([§18](#18-installed-binaries-the-local-opt-in)), and the AI server's managers see
+the installed packages and can delete them through the ledger
+([§19](#19-installed-packages-and-their-deletion)).
 
 Decision records: [ADR-131](../09-architecture-decisions.md#adr-131--server-roles-and-the-per-role-infrastructure-rule)
 (roles and the infrastructure rule),
@@ -25,11 +29,56 @@ Decision records: [ADR-131](../09-architecture-decisions.md#adr-131--server-role
 [ADR-135](../09-architecture-decisions.md#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)
 (the copy target pulls, verifies against the catalog and renames atomically) and
 [ADR-136](../09-architecture-decisions.md#adr-136--storage-copy-reachability-is-a-gateway-managed-netbird-family-with-a-24-h-linger)
-(storage copy reachability is a gateway-managed NetBird family with a 24 h linger).
+(storage copy reachability is a gateway-managed NetBird family with a 24 h linger) and
+[ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)
+(installed binaries run only under the agent-local opt-in, bound to the ledger hashes of
+the whole package and re-verified before every start).
+
+## Intent, guarantees and the approaches taken
+
+Before the feature every model file and every model-server binary was put onto each AI
+server by hand; a runtime spec only referenced a path. Storage servers hold binaries and
+models in one managed place, an operator fills them from the portal (upload, or a Hugging
+Face download) and copies packages onto the AI servers they manage, the copy running
+directly between the two agents with live progress in the portal.
+
+The overriding requirement is that **nobody can put anything onto an AI server** except an
+authorized operator, only a catalogued package, only into directories the AI server itself
+allows, and protected against manipulation by checksums. The design therefore treats these
+as failures even if everything else works:
+
+- any path by which the gateway alone, without an agent-local opt-in on the AI server, can
+  make a new binary executable there ([§18](#18-installed-binaries-the-local-opt-in));
+- any write by the target agent outside its locally configured install directories, or at a
+  path chosen by the gateway or the storage server ([§16.4](#164-the-target-pulls-verifies-and-installs));
+- a file becoming visible at its final path before its hash was verified;
+- model bytes flowing through the gateway on the copy path;
+- a Hugging Face token stored in the gateway ([§11](#11-hugging-face-import)).
+
+**Not in scope:** discovering files an operator placed into a storage directory by hand
+(only uploaded or imported packages are catalogued), copying between AI servers or back to a
+storage server, replicating between storage servers, Python-environment runtimes (a binary
+package is a self-contained archive such as a llama.cpp release), sources other than Hugging
+Face, and wiring installed packages into runtime specs automatically: there is no
+`${MODELS_DIR}` placeholder (the placeholder rules pass such a token through literally), the
+portal shows the absolute installed path to paste instead ([§19](#19-installed-packages-and-their-deletion)).
+
+| Question | Chosen | Rejected, and why |
+|---|---|---|
+| How a storage server exists | A **role** on the existing `ai_servers` row ([§1](#1-server-roles), [ADR-131](../09-architecture-decisions.md#adr-131--server-roles-and-the-per-role-infrastructure-rule)): enrollment, NetBird peers and policies, certificates, resource groups and telemetry are reused, and one host can do both jobs | A separate `storage_servers` entity: every one of those would have been duplicated or generalized, and a host doing both jobs would need two enrollments |
+| Transport of a copy | The **target pulls** from a listener on the storage agent ([ADR-135](../09-architecture-decisions.md#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)): an AI server opens no new port and takes only what a gateway job asked for | Storage pushes (a listener on every AI server); a relay through the gateway (bandwidth, and the gateway is not on the data path); external object storage (upload, import and telemetry must live in the agent) |
+| Multi-file packages | **Models as individual files, binaries as one archive** (`zip` or `tar.gz`) unpacked on the AI server ([§7](#7-the-storage-catalog)) | Packing 100+ GB of model files: too slow, and double disk space |
+| Making a copied binary runnable | **A local opt-in on the AI server** bound to the ledger hashes ([§18](#18-installed-binaries-the-local-opt-in), [ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)) | Only a hand-edited allowlist (safe, but a copy is never enough on its own; it stays the behaviour with the opt-in off); the gateway marking binaries allowed (breaks [ADR-024](../09-architecture-decisions.md#adr-024--managed-runtime-the-gateway-specifies-the-launch-the-ai-server-permits-it)) |
+| How the gateway asks agents for work | **Desired-state entries** of a per-agent document, results reported upward ([§8](#8-the-transfer-document-and-reports), [ADR-133](../09-architecture-decisions.md#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)) | One-shot commands over the WebSocket: a lost frame loses the command |
+
+The whole feature ships behind named feature flags ([Agent runtime §7](agent-runtime-manager.md#7-feature-negotiation)):
+an older agent declares none of them and is delivered nothing, so it is byte-identical on the
+wire and the portal hides what it cannot do. The security model as a whole is summarized in
+[Security: storage servers, threats and defences](security-auth-rbac.md#storage-servers-threats-and-defences).
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-128-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-129-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -120,9 +169,9 @@ and the one thing that consumes it is the read gate of the catalog
 
 ## 4. Agent directories
 
-The ServerAgent (0.28.0, features `disk_telemetry` and `storage_role`,
-[Agent runtime §7](agent-runtime-manager.md#7-feature-negotiation)) takes four
-optional absolute directories:
+The ServerAgent (0.28.0, features `disk_telemetry`, `storage_role`, `storage_target` and
+`runtime_installed_binaries`, [Agent runtime §7](agent-runtime-manager.md#7-feature-negotiation))
+takes four optional absolute directories:
 
 | Config key | Env | Kind on the wire |
 |---|---|---|
@@ -139,11 +188,16 @@ opens it, keeps the packages in it and starts the listener
 ([§9](#9-the-storage-listener)). The two `install_*` directories switch on the
 **copy-target role** (`install.New` in `server-agent/internal/install`): with either
 one set the agent opens it (`<dir>/.staging` is created inside) and installs the
-packages that copy jobs pull onto it ([§16](#16-copy-jobs)); the agent declares
-`storage_target` and reports an `install` block in its telemetry sample,
-`{binaries_dir, models_dir, max_concurrent_transfers}`, which the gateway validates
-(concurrency 1 to 16) and keeps in `server_transfer_capabilities.install_json`. If
-either role fails to start the agent logs it and carries on with its other roles.
+packages that copy jobs pull onto it ([§16](#16-copy-jobs)), recording each in its install
+ledger ([§17](#17-the-install-ledger)). Every 0.28.0 agent declares `storage_target` and
+`runtime_installed_binaries` (features are static); whether the role is configured travels in
+the `install` block of its telemetry sample,
+`{binaries_dir, models_dir, max_concurrent_transfers, allow_installed_binaries}`, which the
+gateway validates (concurrency 1 to 16) and keeps in
+`server_transfer_capabilities.install_json`. `allow_installed_binaries` is the **effective**
+opt-in of [§18](#18-installed-binaries-the-local-opt-in) (`runtime_allow_installed_binaries`
+on **and** an install binaries directory configured); the portal only shows it. If either
+role fails to start the agent logs it and carries on with its other roles.
 
 **Storage and install directories must not overlap (R39).** Both roles keep per-job
 staging under `<dir>/.staging`, and each role's first-document sweep removes every
@@ -175,6 +229,13 @@ the storage server **serves**, the copies of [§16](#16-copy-jobs): one token bu
 shared by every served copy response (burst 1 MiB, writes paced in 64 KiB steps) holds
 their sum to `mbps * 125 000` bytes per second. It limits neither uploads nor Hugging
 Face imports (R26).
+
+**The copy-target role has one more key**, on its runtime side:
+`runtime_allow_installed_binaries` / `OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES` (bool, file
+or environment only, no flag form, default `false`) lets an installed binary start without a
+`runtime_allowed_binaries` entry, under the conditions of [§18](#18-installed-binaries-the-local-opt-in).
+It takes effect only together with `install_binaries_dir`. The **install ledger path** is not
+a setting: it is derived from `runtime_cache` ([§17](#17-the-install-ledger)).
 
 The **bind host is resolved once, when the agent starts.** An explicit
 `storage_listen` wins; when it is empty and a `cert_dir` is configured the agent
@@ -214,7 +275,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-128-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-129-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -239,6 +300,22 @@ entries are kept. The performance history and live view expose them as `disks`
   chunk by chunk ([§10](#10-chunked-uploads)); `HFImportDialog` requests a
   listing, polls it once a second for at most a minute and imports the chosen
   files ([§11](#11-hugging-face-import)).
+- An AI server's row action **Kopien und Installationen** ("Copies and installations") opens
+  one sub-view with `InstalledPackagesSection` above the server-scope `StorageJobsSection` (the
+  copy jobs onto the server, [§16.5](#165-outcomes-cancel-and-progress)). The installed
+  packages ([§19](#19-installed-packages-and-their-deletion)) are listed with kind, category,
+  name, version, size, install time and the **absolute installed path** with a copy button (to
+  paste into a runtime spec), a delete action behind a confirmation that names the package and
+  states that only files the agent installed are removed, and the state of a running or failed
+  delete inline (`install.package_in_use` stays visible until the next delete). A warning banner
+  says that installed binaries run only once `runtime_allow_installed_binaries` is enabled on
+  the agent, shown while the agent supports installed packages but reports the opt-in off; an
+  agent that does not declare `runtime_installed_binaries` and `storage_target` gets a note
+  that it is too old instead. The view also shows the free space of the volumes holding the
+  install directories (from the performance history). It polls once a second while a delete is
+  active and until the deleted row leaves the next inventory (at most 120 polls).
+- The **Kopieren** dialog labels `copy.already_present` ("bereits vorhanden") and
+  `copy.collision` per target ([§16.1](#161-creating-copies)).
 - The co-manager editor offers **Storage-Server verwalten**
   (`can_manage_storage_servers`).
 - The resource-group provision editor has a **Storage-Zugriff** entry that reads
@@ -248,7 +325,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-128-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-129-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -369,7 +446,10 @@ expires_at}` per running copy onto this server: `package` is `{id, kind, categor
 name, version, archive_format, files[]}` with the gateway manifest, `entries` and
 `unpacked_bytes` (binary only) come from the job's snapshot, `source` is `{host, port,
 tls, server_name?}` and `secret` is the plaintext copy secret (the target needs it to
-authenticate; see the cache seal below).
+authenticate; see the cache seal below). It also holds `deletes[]`, one `{job_id,
+install_job_id}` per running `delete_installed` job of this server
+([§19](#19-installed-packages-and-their-deletion)); both arrays are always present, possibly
+empty.
 
 Entries come from the **running** jobs whose source is this server (a queued
 import is not delivered until it starts) plus the pending list requests; a running copy
@@ -593,8 +673,8 @@ removal). Install is the same intent-and-rename path as an upload.
 
 ## 12. Ingest jobs, progress and history
 
-A job is a row of `storage_jobs`: `kind` is `upload`, `hf_import`, `storage_delete` or
-`copy` today, `state` is `queued`, `running`, `done`, `failed` or
+A job is a row of `storage_jobs`: `kind` is `upload`, `hf_import`, `storage_delete`,
+`copy` or `delete_installed` ([§19](#19-installed-packages-and-their-deletion)), `state` is `queued`, `running`, `done`, `failed` or
 `cancelled`. The row carries the **package snapshot** (the package as it was when
 the job was created), so the document is derived from the job alone and the history
 survives the package. `GET /api/portal/storage-servers/{id}/jobs?active=1&limit=N`
@@ -604,7 +684,8 @@ storage.invalid_limit`) lists the jobs of the server newest first, each with
 `target_server_id`, `package_id`, `error_code`, `error_message`, `package` (the
 snapshot), `bytes_total`, `created_at`, `started_at`, `finished_at` and, while
 running, `progress`. A server's list holds the jobs whose source or target it is; a copy
-job is listed on both.
+job is listed on both. A `delete_installed` job is never in this storage-scope list: it has no
+source and belongs to the AI server, whose installed-package view shows it.
 
 **Progress** is volatile: the gateway keeps the newest report of each running job
 in a registry in memory (`phase`, `bytes_done`, `bytes_total`, `rate_bps`,
@@ -636,7 +717,7 @@ name stays blocked until a delete through the agent succeeds. A cancel or sweep 
 lands while a done outcome is being recorded takes the same path.
 
 **The sweeper** runs every 30 s and fails a **running** job whose newest sign of
-life is old: an agent-driven job (`hf_import`, `storage_delete`, `copy`) 10 minutes after
+life is old: an agent-driven job (`hf_import`, `storage_delete`, `copy`, `delete_installed`) 10 minutes after
 its start or last report (`job.agent_silent`), an `upload` 24 hours after its start
 or its last relayed chunk (`upload.expired`; uploads are not judged by reports). The
 silence is measured from **at least the gateway process start**, so a gateway
@@ -711,8 +792,8 @@ from the storage listener to the target and never through the gateway.
   every AI server the caller manages (`authorizeServer`) except the source, with the
   verdict below.
 - `POST /api/portal/storage-servers/{id}/packages/{pkg}/copies` takes
-  `{"target_server_ids":[...]}` (1 to 32 distinct safe segments, else `400
-  storage.copy_invalid`) and answers `200 {"data":[{target_server_id, job?, error_code?}]}`,
+  `{"target_server_ids":[...]}` (1 to 32 safe segments after a repeated id is collapsed into
+  its first occurrence, else `400 storage.copy_invalid`; a duplicate is not an error) and answers `200 {"data":[{target_server_id, job?, error_code?}]}`,
   one result per target in request order: the queued job, or the code the target was
   refused with. Targets are independent: one refusal or store failure
   (`storage.copy_failed`) leaves the others queued.
@@ -736,13 +817,22 @@ result `error_code` of `copies`:
 |---|---|
 | `copy.target_not_configured` | The target's agent did not declare `storage_target`, or reported no install directory |
 | `copy.kind_not_configured` | It has no install directory for the package's kind (`install_binaries` for a binary, `install_models` for a model) |
+| `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds a package with the same kind, category, name and version **and** the same digest |
+| `copy.collision` | It holds a package at the same coordinates with a **different** digest; a copy never overwrites |
 | `copy.already_running` | A queued or running copy of this package onto this target exists (also re-checked under the catalog lock at insert time) |
 | `copy.no_network_path` | No allowed path ([§16.3](#163-network-path-and-transport)) |
 | `copy.space_unknown` | No disk sample of the last 10 minutes names the install directory's kind |
 | `copy.space_insufficient` | The newest such sample's free bytes are below `size + unpacked bytes + margin` (margin `max(1 GiB, bytes/50)` of that sum) |
 
-Nothing here refuses an identical package that is already installed: that is found by
-the target at admission (`install.target_exists`, [§16.4](#164-the-target-pulls-verifies-and-installs)).
+The two inventory verdicts apply only to a target whose agent declares
+`runtime_installed_binaries` and `storage_target` (it reports the inventory); for any other
+target the agent's own admission check is the guard (`install.target_exists`,
+[§16.4](#164-the-target-pulls-verifies-and-installs)). The **digest** is the agent's
+`pkgfmt.PackageDigest` and the gateway's `catalogPackageDigest`, the same function: hex
+SHA-256 over `rel_path NUL sha256 LF` for every file of the package, sorted by `rel_path`
+(ties by hash); for a binary the files are its one archive, for a model its files. Neither
+refusal creates a job. An equal digest anywhere among the rows at those coordinates wins over a
+collision.
 
 **The job** is a queued `storage_jobs` row of kind `copy` with `source_server_id`,
 `target_server_id`, the initiating user, `bytes_total` = the package's archive or file
@@ -789,10 +879,14 @@ all of them pass:
 | 6 | The package's local manifest exists and the file still has the grant's size and SHA-256 | `409 copy.source_changed` (an unreadable manifest is `500 copy.io_failed`) |
 
 Step 6 trusts the file's recorded SHA-256 only while its size and mtime equal the local
-manifest's; otherwise the file is **re-hashed before serving**. That hash is memoized by
-`(path, size, mtime)` and single-flight (R37), so several requests, or the retries of one
-target, share one pass over the file; a running rehash outlives its first requester, so a
-retry finds it. It is the only check that can take long, which is why the target treats its
+manifest's; otherwise the file is **re-hashed before serving**. That hash is memoized and
+single-flight (R37): the memo holds **one entry per served file**, keyed by `(storage root,
+rel path)`, and the entry records the size and mtime it was computed for. A request at the same
+size and mtime joins or reuses it, so several requests, or the retries of one target, share one
+pass over the file; a request that sees another size or mtime cancels the stale entry and
+starts a new one. The memo is therefore bounded by the number of package files. A running
+rehash outlives its first requester, so a retry finds it; it is cancelled only when no grant
+references it any more or the server closes. It is the only check that can take long, which is why the target treats its
 30 s header timeout as retryable. The response is a single range
 (`bytes=N-` or `bytes=N-M`; anything else serves the whole file, a start beyond the end is
 `416 copy.range_invalid`) with `Accept-Ranges: bytes` and `Cache-Control: no-store`. A grant
@@ -856,9 +950,14 @@ for a binary, `<install_models_dir>/<category>/<name>/` for a model.
    SHA-256s, no duplicate or nested `rel_path` compared case-insensitively, a binary with
    exactly one archive of a known format and a readable entry listing, the source port).
    The final path must not exist (`install.target_exists`, an existing path is never
-   overwritten, whatever it holds) and the volume must hold the missing bytes plus the
-   unpacked size: the agent reserves the **padded** need (`diskspace.SafetyMargin`) per
-   job before writing and fails closed (`install.no_space`, or `install.space_unknown` when
+   overwritten, whatever it holds), with one exception: when the ledger holds a **committed
+   record of this very job** at exactly that final path and kind, the job is already installed
+   (a done report was lost, or the install was reconciled at start, [§17](#17-the-install-ledger))
+   and it reports `done` with the record's files instead. The volume must hold the missing
+   bytes plus the unpacked size, for a binary the **larger** of the document's
+   `unpacked_bytes` and the sum of the entry listing's file sizes (a document understating
+   the unpacked size cannot undercut the reservation): the agent reserves the **padded**
+   need (`diskspace.SafetyMargin`) per job before writing and fails closed (`install.no_space`, or `install.space_unknown` when
    the free space cannot be read). A refused job is reported `failed` and its staging
    removed. At most `storage_max_concurrent_transfers` admitted jobs run; the rest report
    `queued`. A copy without a secret (the sealed cache could not be opened,
@@ -885,10 +984,16 @@ for a binary, `<install_models_dir>/<category>/<name>/` for a model.
    `archive.too_large`). Files are created with `O_EXCL`, links never, an executable entry
    `0755`, every other file and a model's files `0644`. Extraction is cancellable. A model's
    verified files are renamed into the `rel_path` tree.
-5. **Rename.** Under one lock the agent re-checks that the final path is absent, creates its
-   parent and renames the tree onto it, so a package becomes visible at its final path only
-   after **every** file matched the manifest, and in one step. The report is then `done` with
-   `result {path, files}`. A cancel that arrives during the rename moves the tree back.
+5. **Rename and record.** Under one install lock the agent re-checks that the final path is
+   absent, writes the ledger record as **pending** (`Begin`, persisted before anything moves; a
+   failure is `install.record_failed` with nothing touched), creates the parent and renames the
+   tree onto it, then **commits** the record (`Commit`). A package therefore becomes visible at
+   its final path only after **every** file matched the manifest, in one step, and is
+   recorded before it is visible. The report is then `done` with `result {path, files}`. A
+   cancel that arrives during the rename, or a failed commit, moves the tree back into staging
+   and drops the pending record (a failed commit reports `install.record_failed`); if the move
+   back fails (a Windows open handle) and something remains at the final path, the pending
+   record is **kept** for the reconcile at the next start ([§17](#17-the-install-ledger)).
 
 Phases reported upward: `queued`, `transferring`, `verifying`, `extracting` (binary),
 `installing`, then `done`, `failed` or `cancelled`. Retries: a connection error, a `5xx`, a
@@ -906,11 +1011,14 @@ before the rename. A finished job (done or failed) removes its staging at once; 
 **leaves the document** (cancelled, a failure recorded, the package deleted) has its worker
 stopped, then its staging removed and its reservation released. On start, the **first**
 document removes only staging directories of jobs no longer in it, and jobs still in it
-resume from their staged bytes. A failed or cancelled copy leaves nothing outside
-`.staging`. One window is documented as accepted: an agent that crashes after the rename but
-before it reported leaves the package installed, and the retry of the same job sees its own
-result as `install.target_exists`; recognizing it needs the install ledger, which is not built
-([§18](#18-planned-and-not-built)).
+resume from their staged bytes. A copy that fails **at the target** or is cancelled before its
+rename leaves nothing outside `.staging`. The one outcome that leaves installed files is a copy
+the target finished (`done`) whose report the **gateway** then rejects (`copy.result_invalid`,
+[§16.5](#165-outcomes-cancel-and-progress)): the target has renamed and recorded the package, so
+it is listed among the installed packages and is removed with an installed-package delete
+([§19](#19-installed-packages-and-their-deletion)). An agent that crashes after the rename but
+before it reported is recognized by its ledger: the pending record is reconciled at start, and
+the job, still in the document, reports `done` instead of `install.target_exists`.
 
 ### 16.5 Outcomes, cancel and progress
 
@@ -920,8 +1028,9 @@ recorded (defence in depth, nothing else in a report is trusted): a non-empty in
 path of at most 4096 bytes, and the installed files. A model installs exactly the
 snapshot's files (path, size, SHA-256); a binary installs the files its archive manifest
 lists, compared by path and size and by SHA-256 where the manifest has one. A mismatch fails
-the job with `copy.result_invalid`; since there is no install ledger the files stay on the
-target and an operator removes them. The stored result is `{path, files}` only, whatever the
+the job with `copy.result_invalid`. The files stay on the target, but the target recorded them
+in its ledger, so they appear in its installed packages and an AI-server manager deletes them
+there ([§19](#19-installed-packages-and-their-deletion)). The stored result is `{path, files}` only, whatever the
 agent sent. A failure outcome keeps the agent's code (clamped, [§8](#8-the-transfer-document-and-reports)).
 
 **Cancel.** `POST /api/portal/storage-jobs/{job}/cancel` for a copy is admitted for the
@@ -967,9 +1076,246 @@ family never touches `op-gw-access-` or `op-gw-rpc-` policies, nor they its poli
 [ADR-136](../09-architecture-decisions.md#adr-136--storage-copy-reachability-is-a-gateway-managed-netbird-family-with-a-24-h-linger).
 On a LAN path the operator's firewall must allow the port.
 
-## 17. Error codes
+## 17. The install ledger
 
-Codes that appear on copy jobs, in `copy-targets` and `copies` results, or as HTTP
+The copy target records every package it installs in an **install ledger**
+(`server-agent/internal/install/ledger.go`), the agent's own record of what it put onto the
+host with the SHA-256 of every file. Everything later builds on it: the installed-binary
+opt-in ([§18](#18-installed-binaries-the-local-opt-in)), the installed inventory and deletion
+([§19](#19-installed-packages-and-their-deletion)), and the recognition of a crashed install.
+
+**Where it lives.** `Config.InstallLedgerPath()` is
+`<directory of runtime_cache>/server-agent-install-ledger.json`, beside the runtime cache in
+the agent's own state directory; it is not a setting. The agent opens it only when an install
+directory is configured. Because a file dropped into an install or storage directory could
+otherwise forge it, `config.Validate` refuses a layout in which the ledger path lies **inside**
+`install_binaries_dir`, `install_models_dir`, `storage_binaries_dir` or `storage_models_dir`
+(compared after cleaning, case-insensitively on Windows and macOS), and a relative ledger
+path while an install directory is configured; the startup error names the setting, never a
+path.
+
+**The file.** `{"version":1,"records":[…],"pending":[…]}`. A record carries the copy job id,
+the catalog package id, kind, category, name, version, the package **digest**
+(`pkgfmt.PackageDigest` over the gateway manifest, [§16.1](#161-creating-copies)), the absolute
+final path, the installed files (relative path, size, SHA-256, executable flag; a binary's files
+are its archive's file entries, a model's its manifest files) and the install time. It is
+written with mode `0600` through an atomic replace: a dot-prefixed temporary file in the same
+directory, `fsync`, `chmod 0600`, rename, and a directory `fsync` outside Windows; stale
+temporary files are removed at open. A write that fails rolls the in-memory change back, so
+memory never runs ahead of the file. Every record (written or loaded) is validated: a job id,
+an absolute and clean path strictly below the install directory of its kind, at least one file,
+each relative path local, clean and unique, a lowercase hex SHA-256, a size of at least 0, the
+executable flag on binaries only; a second record with the same job id or path is a conflict.
+
+**A corrupt ledger permits nothing and is never repaired from the disk.** A missing file is an
+empty ledger. An unreadable or unparsable file, unknown fields, another version or trailing
+data make the ledger **empty**, logged once, and the file is renamed aside to
+`<path>.corrupt-<unix time>` (never replacing an earlier aside); the agent never rebuilds
+records from what lies in the install directories, because that would turn any file there into
+a record. Nothing is then permitted or deletable through the ledger until new installs write a
+fresh one. A single loaded record that fails validation (for example a forged path outside the
+install directory) is kept dormant: it is written back unchanged and permits nothing.
+
+**Two phases (Begin, Commit) and the reconcile at start.** The installer writes the record as
+**pending** before the rename (`Begin`) and commits it after (`Commit`); a rollback drops it
+(`Abort`). A pending record never permits a start, is never listed in the inventory and never
+deletable. At open the ledger **reconciles** each pending record: when the final path is a real
+directory, its tree passes the tree check of [§18](#18-installed-binaries-the-local-opt-in) (no
+unlisted file, no link) and every listed file is a regular file with the recorded size and
+SHA-256 (hashed afresh, no cache), and no committed record conflicts, the record is committed;
+otherwise it is dropped and **the disk is not touched**. A rename is atomic, so a verified tree
+at the recorded path is the install's own. The installer then answers the job, which is still
+in the document, with `done` and the record's files instead of `install.target_exists`; the same
+holds for any committed record of the job at its final path, so a done report lost before a
+restart is not turned into a failure either.
+
+**Consumers.** The committed set signals changes per subscriber (one latest-wins channel each):
+the installed inventory ([§19](#19-installed-packages-and-their-deletion)), the binary
+inventory and the hash prewarm ([§18](#18-installed-binaries-the-local-opt-in)). The ledger lock
+is a leaf: hashing and file system calls run outside it, and it calls nothing out.
+
+## 18. Installed binaries: the local opt-in
+
+An installed binary may run without a `runtime_allowed_binaries` entry only under the
+agent-local opt-in `runtime_allow_installed_binaries`
+([ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start),
+[Agent runtime §3.1.4](agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in)).
+[ADR-024](../09-architecture-decisions.md#adr-024--managed-runtime-the-gateway-specifies-the-launch-the-ai-server-permits-it)
+stays intact: the setting comes from the agent's file or environment only, nothing the gateway
+sends can turn it on or change the ledger, and with it off `LocalPolicy.Permit` behaves exactly
+as before, including refusing everything on an empty allowlist.
+
+**What permits a start.** The local policy gets the ledger as its verifier only when the opt-in
+is on, `install_binaries_dir` is set and the ledger opened. A native spec's binary that is not
+an exact allowlist entry is then permitted when **all** of this holds:
+
+1. **The path is the recorded one, spelled canonically.** `spec.binary` is absolute and already
+   clean (no `..` element, no trailing separator), lies under the install binaries directory and
+   names a file the ledger marks executable, compared exactly on Unix and with **ASCII-only**
+   case folding on Windows and macOS (never Unicode folding). The path `Lstat`s to a regular file
+   (no symlink) that is the same file (`os.SameFile`) as the recorded one, and every directory
+   component below the install directory is a real directory and the same directory as the
+   recorded one; the configured install directory itself may be a symlink (it is
+   operator-trusted, like `runtime_allowed_dirs`). A hard-link or case alias of a package
+   therefore does not verify. The runtime executes exactly this verified path (no `PATH` lookup,
+   no symlink resolution); on Windows the binary must end in `.exe` (case-insensitive), so Go's
+   extension search cannot substitute another file and `.bat`, `.cmd` and `.com` are refused.
+2. **The package is not being deleted** ([§19](#19-installed-packages-and-their-deletion)).
+3. **The whole package is unchanged.** Every directory from the install directory down to the
+   package is a real directory; the package tree is walked without following links, and a
+   symlink, a special file or a **file not listed** by the record refuses (an unlisted real
+   directory is allowed, since a directory carries no code; a file inside it is still
+   unlisted). On-disk names are compared **byte-exactly** with the recorded ones. Every listed
+   file, the binary and each shared library or DLL beside it, must be a regular file of the
+   recorded size whose SHA-256 equals the record's.
+
+A failure is `not_permitted` with `runtime: installed binary failed verification
+(runtime_allow_installed_binaries): <class>`, the class being `file missing`, `file changed`,
+`unexpected file`, or `verification error` for anything else; the message never carries a path.
+A binary that is not recorded at all gets the ordinary `is not in the allowed-binaries list`
+refusal.
+
+**Hashing and its bound.** A file's hash is cached by its identity, size and mtime, for the
+ledger's files only (the cache is pruned on every ledger change). A **prewarm** goroutine keeps it
+hot for binary packages (models are never hashed by the ledger), woken at start, after every
+ledger change and every 10 minutes. `Permit` runs on the runtime manager's event loop; a warm start
+costs a few `stat` calls per package file, and a cold cache (a file just replaced, or a start
+racing the first prewarm) hashes the package **once, on the loop**: correctness before latency,
+bounded by one package's bytes.
+
+**Work directory.** An installed binary is treated like an allowlisted one: an empty `work_dir`
+runs it in its own (verified) package directory, `runtime_allowed_dirs` bounds a set one, and
+`runtime_allow_binary_dirs` adds the verified binary's parent directory to the allowed set
+([Agent runtime §3.1](agent-runtime-manager.md#31-the-agent-local-policy)).
+
+**Binary inventory.** With the opt-in on, the telemetry's `binaries` list is the allowlist plus
+the ledger's executable files under the install binaries directory. An installed entry is
+verified right before it is probed (`--version`, the RPC protocol banner) and probed at the very
+path; one that fails verification is listed with `allowed: false`, no version, and is never
+executed. The inventory rescans when the ledger changes. Version and RPC-protocol pairing then
+work for installed binaries as for allowlisted ones; a runtime spec references the installed path
+the portal shows ([§19](#19-installed-packages-and-their-deletion)).
+
+## 19. Installed packages and their deletion
+
+**The inventory.** The agent reports its committed ledger records as the telemetry sample's
+`installed_packages`, a delta like `binaries`: absent means unchanged, `[]` means none, and the
+list is sent on the first sample after start, after every ledger change (compared by hash), and
+again on every reconnect and on the system-report cadence. An entry is `{job_id, package_id,
+kind, category?, name, version?, digest, path, files, bytes, installed_at}`, `files` being the
+count and `bytes` the sum of the sizes. Pending records are never listed; a record that is being
+deleted still is. The gateway (`agent_ingest_installed.go`) ignores a delta of more than 4096
+entries whole and drops a malformed entry (a job id or name that is not a safe segment, an
+invalid category or kind, a digest that is not 64 lowercase hex digits, a path that is not
+absolute or longer than 4096 bytes, a repeated job id); it clamps negative counts to 0 and
+replaces the server's rows in `server_installed_packages`
+([migration 129](../reference/data-model.md#4-migration-history-129-migrations)) wholesale. The
+list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
+or was swept while the target still finished it is listed and deletable like any other. A
+finished delete does not edit the rows; the next sample drops the package.
+
+**Routes** (both behind `authorizeServer`, [Security](security-auth-rbac.md#12-delegated--resource-scoped-authorization)):
+
+- `GET /api/portal/servers/{id}/installed-packages` answers `{supported,
+  allow_installed_binaries, packages}`. `supported` is whether the agent declares
+  `runtime_installed_binaries` **and** `storage_target` (an agent whose declaration is not known
+  yet counts as not supporting), `allow_installed_binaries` the effective opt-in from the
+  `install` block ([§4](#4-agent-directories)). Each package is `{install_job_id, package_id,
+  kind, category, name, version, digest, path, files, bytes, installed_at, delete_job?}`;
+  `delete_job` is the running delete of the package, or else the newest delete of it that failed
+  or was cancelled, until a delete succeeds.
+- `DELETE /api/portal/servers/{id}/installed-packages/{installJobId}` answers `202` with the
+  delete job. An agent that is not `supported` is `409 storage.installed_packages_unsupported`;
+  an install job id the inventory does not list is `404 storage.installed_package_not_found`; a
+  delete already running for the package answers that job.
+
+**The job** is a `storage_jobs` row of kind `delete_installed`, created **running** (it counts
+against no transfer cap, needs no network path and is never queued) with no source server, the
+AI server as target, no catalog package id and a snapshot of the package's kind, category, name,
+version and install job id. It reaches the agent as a `{job_id, install_job_id}` entry of the
+document's `target.deletes` ([§8](#8-the-transfer-document-and-reports)), so only an agent that
+declared `storage_target` is handed it; its outcome is accepted from the target alone. The
+sweeper fails it like any agent job (`job.agent_silent`, `job.server_deleted` for a deleted
+target; the empty source is ignored), and a cancel is admitted for whoever passes
+`authorizeServer` on the target.
+
+**What the agent removes.** The delete runs outside the copy concurrency cap and reports `queued`
+until its outcome:
+
+1. No ledger at all: `install.ledger_unavailable`. No committed record for the install job id:
+   `done` (idempotent, also after a restart with the entry still in the document).
+2. Under the install lock the record is **marked deleting** (in memory): from then on the ledger
+   answers "not installed" for its files, so a start of the package is refused (and a
+   binary-inventory scan in that window lists the binary as not allowed). Only then is the runtime asked which binaries its live
+   instances run (`BinariesInUse`, every native instance with a process or in a starting,
+   running, draining, backoff or VRAM-pending state). `Permit` and the exec of a start run in one
+   turn of the runtime's event loop and the question is answered on that loop, so a start either
+   happened before the answer (it is in the list) or comes after the mark (it is refused). A
+   match, by the ledger's own path key or by `os.SameFile`, clears the mark and fails the job with
+   `install.package_in_use`; nothing is touched.
+3. Otherwise the agent recomputes the package path from the record's validated segments and
+   requires it to equal the recorded path exactly (a mismatch is `copy.invalid_job`). Through the
+   install directory's `os.Root`, every component of the package path, every intermediate
+   directory and every file must be present under its **byte-exact** recorded name, as a real
+   directory or a regular file, and never a link; anything else is "not ours" and skipped. Each
+   such file is removed, then **empty** directories are removed bottom-up inside the package and
+   finally the package directory if it is empty; nothing above it is touched (a binary's
+   `<name>/` stays). A foreign file, a differently cased file that replaced a recorded one, and
+   every directory holding them survive. A read, `Lstat` or remove error fails the job
+   `copy.io_failed`, clears the mark and **keeps the record**, so the delete can run again.
+4. The ledger record is removed **last** (which clears the mark); a failure there is
+   `install.record_failed` with the files gone, and a re-run is idempotent. Then `done`.
+
+A copy into the same final path and a delete are serialized by the install lock: the copy
+either sees the path and fails `install.target_exists`, or runs after the delete finished.
+
+## 20. Operator notes
+
+- **A binary without `work_dir` runs in its package directory.** Files it writes there are
+  unlisted, so the next start of the package fails with `unexpected file` (unlisted files and
+  links in a package are refused; unlisted real directories are allowed). Give such a server a
+  `work_dir` outside the package.
+- **Renamed package files fail closed.** A package file renamed to another case, or a non-ASCII
+  name an HFS+ volume stored NFD-normalized, no longer matches the recorded name byte for byte and
+  is refused as unexpected. APFS, ext4 and NTFS keep the name as written.
+- **Model directories that differ only in case.** A model whose file paths spell one directory
+  two ways (`Foo/a` and `foo/b`) is accepted, but on a case-insensitive volume both land in one
+  directory. If the agent crashes between that model's rename and its commit, the reconcile sees
+  the real name, drops the pending record (fail closed) and the job reports
+  `install.target_exists`; the package is then not in the ledger and is removed on the host.
+- **A case-only change of the configured install directory** on macOS or Windows (for example
+  `D:\Models` to `D:\models`) makes the existing records undeletable: the recomputed package path
+  no longer equals the recorded one byte for byte and the delete fails `copy.invalid_job` (fail
+  closed). Keep the configured spelling, or restore it to delete.
+- **Windows:** an installed binary must end in `.exe` (any case); `.bat` and `.cmd` scripts are
+  refused, even with a perfect ledger entry.
+- **Deletion removes only byte-exact ledger names.** A foreign file with a differently cased name
+  (for example `LIB.so` that replaced `lib.so` on a case-insensitive volume) survives the delete,
+  and so does the directory holding it.
+- **A committed record whose tree was removed by hand** stays listed, so a new copy of the same
+  package is refused as already present (and one that reached the agent would fail
+  `install.record_failed`, the record still holding the path). Delete the installed package in
+  the portal: the path is gone, so the delete only drops the record.
+- **Replacing a package** means deleting the installed one first: a copy never overwrites
+  (`copy.collision`, or `install.target_exists` on an agent without the inventory).
+
+## 21. Failure and restart behaviour
+
+| Event | What happens |
+|---|---|
+| Agent restart during an upload, import or copy | The job stays in the document; the agent resumes from the checkpointed hash state of its staged bytes ([§10](#10-chunked-uploads), [§16.4](#164-the-target-pulls-verifies-and-installs)) |
+| Agent crash between a copy's rename and its done report | The pending ledger record is reconciled at start; the job reports `done` ([§17](#17-the-install-ledger)) |
+| Agent crash during an upload's or import's install | The intent file in staging is recovered at start ([§10](#10-chunked-uploads)) |
+| A job leaves the document (cancel, failure, package deleted) | The worker stops, staging is removed, a partial install is undone; a served grant cuts its responses |
+| Gateway restart | Live progress resumes with the next report; the sweeper measures silence from the process start; documents of servers with an underivable running copy are held instead of omitting it ([§8](#8-the-transfer-document-and-reports), [§16.3](#163-network-path-and-transport)) |
+| Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages |
+| Corrupt or unreadable install ledger | Empty: nothing permitted or deletable through it, logged once, moved aside, never rebuilt from the disk ([§17](#17-the-install-ledger)) |
+| A file of an installed package changes | The next start refuses (`file changed`); the inventory lists the binary as not allowed |
+| A start while the package is being deleted | Refused as not installed ([§19](#19-installed-packages-and-their-deletion)) |
+
+## 22. Error codes
+
+Codes that appear on copy and delete jobs, in `copy-targets` and `copies` results, or as HTTP
 errors of the routes above. The listener's HTTP status is given where it answers one.
 
 | Code | Where | Meaning |
@@ -978,27 +1324,16 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `storage.package_not_ready` (409) | `copy-targets`, `copies`; also a per-target result | The package is not `ready` or its manifest is unreadable |
 | `storage.copy_failed` | `copies` per target, and the route's default code | A store error for this target |
 | `server.not_found` | per-target result, sweeper, cancel | The target is not one the caller may copy onto, or a server lost its role |
-| `copy.target_not_configured`, `copy.kind_not_configured`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
+| `copy.target_not_configured`, `copy.kind_not_configured`, `copy.already_present`, `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
 | `copy.grant_unknown` (404), `copy.grant_expired` (410), `copy.unauthorized` (401), `copy.source_refused` (403), `copy.file_unknown` (404), `copy.source_changed` (409), `copy.range_invalid` (416), `copy.io_failed` (500) | storage listener | [§16.2](#162-queueing-grants-and-expiry) |
 | `copy.grant_expired` | job error | The copy ran past its 24 h grant (gateway) or the listener answered 410 (target) |
-| `copy.refused`, `copy.source_changed`, `copy.source_unreachable`, `copy.plaintext_refused`, `copy.tls_verify_failed`, `copy.size_mismatch`, `copy.hash_mismatch`, `copy.bad_response`, `copy.secret_missing`, `copy.invalid_job`, `copy.io_failed`, `copy.kind_not_configured` | job error (target) | [§16.4](#164-the-target-pulls-verifies-and-installs) |
-| `install.target_exists`, `install.no_space`, `install.space_unknown`, `install.record_failed` | job error (target) | The final path exists; the volume is too full or cannot be read; the install could not be recorded (the package is moved back into staging) |
+| `copy.refused`, `copy.source_changed`, `copy.source_unreachable`, `copy.plaintext_refused`, `copy.tls_verify_failed`, `copy.size_mismatch`, `copy.hash_mismatch`, `copy.bad_response`, `copy.secret_missing`, `copy.invalid_job`, `copy.io_failed`, `copy.kind_not_configured` | job error (target) | [§16.4](#164-the-target-pulls-verifies-and-installs); on a delete, `copy.invalid_job` is a recorded path that no longer matches the configuration and `copy.io_failed` a file system error ([§19](#19-installed-packages-and-their-deletion)) |
+| `install.target_exists`, `install.no_space`, `install.space_unknown`, `install.record_failed` | job error (target) | The final path exists; the volume is too full or cannot be read; the install, or a delete, could not be recorded in the ledger |
+| `install.package_in_use`, `install.ledger_unavailable` | job error (target, `delete_installed`) | A running instance uses a binary of the package; the agent has no ledger |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |
 | `copy.secret_unavailable`, `copy.no_network_path` | job error (gateway) | A derivation failure outlasted the 5-minute grace |
 | `copy.result_invalid` | job error (gateway) | The done report does not match the snapshot |
 | `job.agent_silent`, `job.server_deleted`, `job.snapshot_invalid` | job error (gateway) | No report for 10 minutes; a server is gone; the snapshot is unreadable |
+| `storage.installed_packages_unsupported` (409), `storage.installed_package_not_found` (404), `storage.installed_failed` (500) | installed-package routes | The agent does not declare `runtime_installed_binaries` and `storage_target`; the inventory does not list the package; a store error |
 | `transfers.agent_features_pending`, `transfers.copy_derivation_pending` (503, `Retry-After: 1`) | `GET /api/agent/v1/transfers` | The document is held ([§8](#8-the-transfer-document-and-reports)) |
-
-## 18. Planned and not built
-
-The feature is intended to continue with an **install ledger** on the install side of a
-server (a record of what was installed with the hashes of its files, an installed-package
-deletion job `installed_delete`, and the installed-binary allowlist that lets a runtime start
-a copied binary only after an opt-in and a hash check). None of this exists: nothing writes
-the ledger (the installer's record hook is empty), nothing creates `installed_delete` jobs,
-and a copied binary is not known to the runtime. Until then a copy is not recognised as
-"already present" (an installed package answers `install.target_exists`), an installed
-package is removed by the operator on the target, and a crash between the rename and the
-done report leaves a false `install.target_exists` for that job. This document makes no
-statement about the behaviour of the unbuilt parts.

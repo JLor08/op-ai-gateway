@@ -1009,6 +1009,43 @@ manifest, never against the storage server
 ([Storage Servers §16](storage-servers.md#16-copy-jobs),
 [ADR-135](../09-architecture-decisions.md#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)).
 
+**Installed packages on an AI server** are read and deleted behind `authorizeServer(target)`:
+whoever manages the AI server sees what its agent reports as installed and may delete it.
+A delete additionally needs the agent to declare **both** `runtime_installed_binaries` and
+`storage_target` (otherwise `409 storage.installed_packages_unsupported`): the first makes
+the installed inventory exist, the second is the gate of the document section the delete
+is delivered in, so a delete is never accepted for an agent that would not be handed it.
+The `delete_installed` job has no source, its outcome is accepted only from the target, and
+it is absent from every storage-scope job list. The agent removes only what its ledger lists,
+by byte-exact name, and refuses while a running instance uses a binary of the package
+([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)). Whether
+an installed binary may **run** is not a gateway right at all: only the agent-local
+`runtime_allow_installed_binaries` decides it
+([ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)).
+
+#### Storage servers: threats and defences
+
+The security summary of the storage-server feature
+([Storage Servers](storage-servers.md)):
+
+| Threat | Defence |
+|---|---|
+| Someone copies onto a server they do not manage | `authorizeServer(target)` at job creation; the job is bound to its target server; an invisible server is a `404` (as that target's result) |
+| Someone reads a storage server they may not see | A separate storage-access provision in resource groups, never coupled to routing ([ADR-132](../09-architecture-decisions.md#adr-132--storage-access-provisions-are-a-separate-set-and-never-grant-routing)); fail closed outside any resource group |
+| A third party pulls from a storage listener | A per-job secret bound to package, requesting server addresses and expiry, only its hash on the storage side; TLS, or plaintext only on the mesh or loopback |
+| A manipulated file at the storage server or in transit | The target verifies every file against the gateway catalog's SHA-256 before it becomes visible; the storage agent re-checks before serving; a binary's extraction must reproduce the catalogued listing exactly |
+| Path traversal through names or archive entries | Names are single validated segments; final paths are computed by the agent from its own config; archives are validated at ingest and again at extraction through an `os.Root` |
+| The gateway alone makes a new binary run | Impossible without the agent-local `runtime_allow_installed_binaries` opt-in, which no document can carry ([ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)) |
+| An installed binary, or a shared library or DLL beside it, is swapped or a file is planted later | The ledger hashes of **every** file of the package are checked before every start, and an unlisted file or link in the package refuses it |
+| A forged install ledger | The ledger lives beside the runtime cache, never inside an install or storage directory (`Validate` refuses such a layout), mode `0600`; a corrupt ledger permits nothing |
+| A delete removes a file the agent did not install | The agent removes only the ledger's byte-exact names, through an `os.Root`, never through a link |
+| Hugging Face token leak | The token exists only on the storage server, as the value of an environment variable the agent configuration names |
+| A disk filled by a transfer | The gateway's fits check from telemetry plus a per-job reservation in the agent |
+
+Accepted residuals are listed in [Risks §11.4](../11-risks-and-technical-debt.md#114-deliberate-design-acceptances)
+(the storage-computed upload hash, a compromised gateway with the opt-in on, cold-cache hashing
+on the runtime loop, the NetBird reconcile delay on a first copy, the loader levers).
+
 Authorization reach differs meaningfully by resource type — the following
 table is the load-bearing reference for "who can actually touch this":
 

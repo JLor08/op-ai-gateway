@@ -161,6 +161,11 @@ allowed directories" leaks it.
 There is no shell interpreter anywhere on this path: the agent `exec`s directly
 with an argv array, as an unprivileged user, in its own process group on unix.
 
+A second, equally local way to permit a binary exists for binaries the agent installed
+itself through a verified copy job: the opt-in `runtime_allow_installed_binaries`, bound to the
+install ledger's hashes of the whole package and checked before every start (§3.1.4). With it
+off, everything above holds unchanged.
+
 #### 3.1.1 Wildcards in `runtime_allowed_dirs` are subtree synonyms, not a glob
 
 `withinDir` already makes a **bare** entry mean "the directory itself and
@@ -331,6 +336,64 @@ a Windows host yet: the share mode, the junction and reparse-point refusals,
 library's `os.Root` implementation and the Win32 documentation. The lexical
 Windows rules (`windowsNameRefused`, `windowsDirKey`, `relWithinWindowsDir`) are
 pure string logic and are tested on Linux.
+
+#### 3.1.4 `runtime_allow_installed_binaries`: installed binaries under the local opt-in
+
+A binary that the agent installed itself through a verified copy job
+([Storage Servers §16-§19](storage-servers.md#17-the-install-ledger)) may start without a
+`runtime_allowed_binaries` entry when the operator turns on
+`runtime_allow_installed_binaries` / `OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES` (bool, file or
+environment only, **no flag form**, default off), the same operator-only provenance as the two
+allowlists
+([ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)).
+`main` sets `LocalPolicy.InstalledBinaries` (an `InstalledBinaryVerifier`, implemented by
+`*install.Ledger`; `runtime` does not import `install`) only when the opt-in is on **and**
+`install_binaries_dir` is set **and** the install ledger opened; otherwise it is nil and
+`Permit` is exactly what it was, byte for byte in its messages.
+
+**`Permit` for a native spec**, in order:
+
+1. An empty native allowlist **with no verifier** refuses everything (unchanged message).
+2. `spec.binary` must be absolute (checked before the verifier is ever asked).
+3. An exact allowlist match permits the binary; the verifier is not consulted.
+4. Otherwise, with no verifier, the ordinary `is not in the allowed-binaries list` refusal.
+   With one, `permitInstalled`: on Windows a binary that does not end in `.exe` (ASCII case
+   insensitive) is "not installed", because `os/exec` would re-resolve an extension-less name to
+   another file and a `.bat` or `.cmd` runs through `cmd.exe`; then `VerifyInstalledBinary`:
+   not installed is the same not-in-the-list refusal (an operator who never installed anything
+   sees what they always saw), installed but failed is `runtime: installed binary failed
+   verification (runtime_allow_installed_binaries): <class>` with the class `file missing`, `file
+   changed`, `unexpected file`, or `verification error` for any error without a known class (the
+   verifier's own wording never passes through, so no path can leak), installed and verified
+   permits.
+5. The RPC member rule ([§3.6](#36-rpc-cluster-members-and-heads)) and the work-directory rules,
+   unchanged, except that a verified installed binary's directory counts like an allowlisted
+   binary's: R2 runs an empty `work_dir` in the package directory, and with
+   `runtime_allow_binary_dirs` (§3.1.2) the verified binary's parent joins the allowed set (only
+   that spec's binary; `Permit` enumerates no other ledger entry).
+
+What "verified" means (the path's canonical spelling, the same file and directories as
+recorded, a package tree with no unlisted file or link, every file's size and SHA-256) is
+described in [Storage Servers §18](storage-servers.md#18-installed-binaries-the-local-opt-in).
+The manager executes exactly the verified string: `startProcess` reads the same `st.spec` that
+`Permit` checked, in the same event-loop turn, with no `LookPath` or symlink resolution in
+between; a file swapped in that window is the same time-of-check residual an allowlisted binary
+has, and every later start verifies again. The verification covers the binary and its package
+directory, nothing more: `spec.Env` (`LD_LIBRARY_PATH`, `LD_PRELOAD`, `DYLD_*`) and a spec-set
+`work_dir` (on the Windows DLL search path) can still make the process load other code, exactly
+as for an allowlisted binary.
+
+**The event-loop bound.** `Permit` runs on the manager's event loop, and so does the
+verification. The ledger caches each file's hash by (file identity, size, mtime) and its prewarm
+goroutine (woken at start, on every ledger change and every 10 minutes, binary packages only)
+keeps the cache hot, so a start normally costs a few `stat` calls per package file. A cold cache,
+a file just replaced or a start racing the first prewarm, hashes the package **once, on the
+loop**: correctness first, bounded by one package's bytes. A WSL spec never consults the
+verifier.
+
+**Binary inventory.** With the opt-in on, the inventory's entries are the allowlist plus the
+ledger's executable files under the install binaries directory (see
+[Binary inventory](#binary-inventory)).
 
 ### 3.2 Placeholders, and why no secret enters the gateway
 
@@ -2462,6 +2525,19 @@ gateway store write that failed, would otherwise leave the gateway without it
 until a binary changes. An empty list means the agent allows no binaries, and an
 unchanged inventory omits the field.
 
+**Installed binaries.** With `runtime_allow_installed_binaries` on (§3.1.4), the inventory's
+entry list is the allowlist plus the install ledger's executable files under the install
+binaries directory (on Windows only `.exe` files). An installed entry that is not also an
+allowlist entry is verified against the ledger **right before** it is probed, and the probe runs
+the very path that verified; one that fails verification is listed with `allowed: false` and no
+version, its cached probe is dropped, and it is never executed. Sibling inheritance skips
+`allowed: false` entries in both directions. The inventory rescans when the ledger changes, and
+its retry and cache bookkeeping cover the installed paths of the last scan, so a deleted package
+cannot keep the loop busy. With the opt-in off nothing installed is listed. A version probe that
+verified just before a delete marked the package can still run during that delete: it is short,
+it is not a runtime instance, and on Windows its open handle makes the removal fail, which keeps
+the record for a retry ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)).
+
 **`wsl://` rows.** A well-formed `wsl://` entry is listed with its `path` the
 entry string verbatim and its kind taken from the Linux path's base name; the
 gateway derives the execution mode, distro and Linux path from that string (no
@@ -3505,7 +3581,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) are not counted. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-128-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-129-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -6237,7 +6313,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-three
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-four
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6245,7 +6321,8 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_model_params`, `runtime_ram_measurement`, `runtime_ram_accounting`,
 `runtime_role_eviction`, `runtime_stop`, `runtime_exec_wsl`, `realtime_proxy`,
 `runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
-`rpc_cluster_same_host`, `disk_telemetry`, `storage_role` and `storage_target`); three,
+`rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target` and
+`runtime_installed_binaries`); three,
 `capability_source_sdcpp`, `capability_source_audiocpp` and `storage_transfers`, are on
 the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
@@ -6296,7 +6373,9 @@ ignored on both sides. One flag per **shipped** capability, not per plan: today
 `runtime_log_files` ([§14.9](#149-log-files)), `Since: "0.26.0"`, and
 `disk_telemetry` ([Storage Servers §5](storage-servers.md#5-disk-telemetry)) and
 `storage_role` ([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)) and
-`storage_target` ([Storage Servers §16](storage-servers.md#16-copy-jobs)),
+`storage_target` ([Storage Servers §16](storage-servers.md#16-copy-jobs)) and
+`runtime_installed_binaries` ([§3.1.4](#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in),
+[Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)),
 all `Since: "0.28.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
@@ -6322,6 +6401,15 @@ transfer reports; the agent reads it on every `Driver.Sync` and fetches and appl
 nothing while it is absent, so an older gateway never has a document applied (or a
 cached one acted on) by a new agent. See
 [ADR-133](../09-architecture-decisions.md#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands).
+
+The **agent's** `runtime_installed_binaries` says it keeps an install ledger, reports the
+`installed_packages` delta and carries out installed-package deletes; it does **not** say that
+installed binaries may run, which is the agent-local opt-in reported as the `install` block's
+`allow_installed_binaries` (§3.1.4). The gateway reads it, together with `storage_target`, as
+the precondition for the "already present" and "collision" verdicts of a copy and for accepting
+an installed-package delete, and treats an agent whose declaration is not known yet as not
+supporting either
+([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)).
 
 `realtime_proxy` ([ADR-104](../09-architecture-decisions.md#adr-104--v1realtime-a-websocket-relayed-through-a-new-agent-realtimemodel-route-that-holds-the-spec-admitted-for-the-session-meters-one-usage-row-and-is-served-only-by-an-agent-that-declared-realtime_proxy)) is, like `fullduplex_proxy`, on the **agent's list
 only**: the agent gates nothing on it (the route is there or not), and the gateway reads it as positive
@@ -7254,10 +7342,13 @@ consequences at the upgrade (refused Vulkan specs, `auto` switching to the
 native backend, see [§3.10](#310-mixed-vendor-gpu-hosts)).
 
 **`0.27.1` → `0.28.0` (storage servers) is MINOR, and one bump for the whole branch.**
-`agent.Features` gained `disk_telemetry`, `storage_role` and `storage_target` (§7); the
-sample gained `disks[]`, `storage` and `install` blocks and the configuration the four
-`storage_*` / `install_*` directory settings and the storage-role keys
-([Storage Servers §4](storage-servers.md#4-agent-directories)). The features are on the
+`agent.Features` gained `disk_telemetry`, `storage_role`, `storage_target` and
+`runtime_installed_binaries` (§7); the sample gained `disks[]`, `storage` and `install` blocks
+and the `installed_packages` delta, the binary inventory may list installed binaries, and the
+configuration gained the four `storage_*` / `install_*` directory settings, the storage-role
+keys and `runtime_allow_installed_binaries`
+([Storage Servers §4](storage-servers.md#4-agent-directories)). With the opt-in off (the
+default) nothing an upgraded agent permits changes. The features are on the
 agent's list only; the gateway reads them as positive evidence, and an older agent simply
 declares none and is delivered nothing, so no upgrade order is needed.
 
