@@ -32,6 +32,7 @@ func (s *Service) ListUsableVendorAccounts(ctx context.Context, caller auth.Toke
 	subscriptionsOn := s.VendorSubscriptionsEnabled(ctx)
 	for _, acc := range accounts {
 		if vendorGroupNotUsableReason(acc, subscriptionsOn) != "" {
+			out.UnavailableAccountIDs = append(out.UnavailableAccountIDs, acc.ID)
 			continue
 		}
 		dto, err := s.memberVendorAccountDTO(ctx, acc)

@@ -27,3 +27,10 @@
 - Neue Quelle des Backend-Zugriffs liefert minimale DTOs; reine Verwaltung
   bleibt von der Nutzungs-Auswahl getrennt. Service-IDs werden nicht auf die
   Identität des Verwalters zurückgeführt, auch nicht bei explizit leerem Wert.
+
+- Abschließendes Qualitätsreview fand P2: neue aktive Auswahl darf gespeicherte
+  Opt-ins zu vorübergehend deaktivierten Konten nicht löschen. Korrektur läuft:
+  unveränderte Token-Policy beim PATCH auslassen; Auswahlantwort nennt zusätzlich
+  die noch gewährten, vorübergehend inaktiven IDs zum Erhalt gespeicherter Einträge.
+- Sonar-Standardlauf meldet bisher einen Fehler im unveränderten ResourceGroupsView-
+  Test (Bereitstellungen), Diagnose nach vollständigem Testergebnis.

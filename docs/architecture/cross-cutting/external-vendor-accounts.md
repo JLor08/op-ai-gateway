@@ -1553,8 +1553,14 @@ Each option uses the existing minimal, credential-free member DTO; `is_owner`
 reflects the selected identity (always false for a service), and `shared_by` is
 empty for its owner. Management-only metadata is withheld even when the caller
 could read a wider view. Ordering follows the grant (own IDs, then shared IDs).
-An empty set is `{data: []}`. Read errors never cause a fallback to the management
-union; the grant's existing shared-arm fail-closed behavior also applies here.
+An empty set is `{data: []}`. The optional `unavailable_account_ids` lists only
+still-granted accounts excluded by inactive status or the subscriptions switch.
+These IDs are not new choices: editors retain their previously saved policy
+entries so a temporary pause cannot erase access when another choice is edited.
+Deleted accounts and revoked grants are absent from both sets. Personal-token
+updates omit an unchanged provider policy, as service tokens and chat settings
+already do; deliberate policy edits may prune deleted or revoked entries.
+Read errors never cause a fallback to the management union; the grant's existing shared-arm fail-closed behavior also applies here.
 The save-time and routing checks remain necessary when permissions change after
 the editor fetched its options. The general Anbieter management list remains
 unchanged and can still show accounts the viewer may manage but cannot use.

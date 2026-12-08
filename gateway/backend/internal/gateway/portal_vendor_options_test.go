@@ -47,6 +47,24 @@ func TestPortalUsableVendorAccounts(t *testing.T) {
 			}
 		}
 	}
+	// Inactive grants remain identifiable for saved policy preservation, but
+	// cannot appear as new checkbox choices.
+	acc, err := routes.VendorAccountByID(t.Context(), own.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc.Status = routing.VendorAccountStatusDisabled
+	if err := routes.UpdateVendorAccount(t.Context(), acc); err != nil {
+		t.Fatal(err)
+	}
+	inactive := vaDo(t, srv, http.MethodGet, "/api/portal/vendor-accounts/usable", vaOwnerSecret, "")
+	var options portal.VendorAccountListResponse
+	if err := json.Unmarshal(inactive.Body.Bytes(), &options); err != nil {
+		t.Fatal(err)
+	}
+	if inactive.Code != http.StatusOK || len(options.Data) != 0 || len(options.UnavailableAccountIDs) != 1 || options.UnavailableAccountIDs[0] != own.ID {
+		t.Fatalf("inactive option response = %d %s", inactive.Code, inactive.Body.String())
+	}
 	// A service manager may fetch a provisioned service's options even when the
 	// manager cannot personally read the account. No account management DTO leaks.
 	ctx := t.Context()

@@ -4635,6 +4635,10 @@ paths:
                   data:
                     type: array
                     items: { $ref: '#/components/schemas/VendorAccount' }
+                  unavailable_account_ids:
+                    type: array
+                    items: { type: string }
+                    description: Still-granted IDs temporarily excluded by account status or the subscriptions switch; preserve saved entries without offering these as new choices. Deleted or revoked accounts are absent.
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404':
           description: service.not_found for an empty, unknown or unauthorized service ID.

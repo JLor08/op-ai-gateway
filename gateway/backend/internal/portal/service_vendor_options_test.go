@@ -166,3 +166,56 @@ func TestUsableVendorAccountsReadFailures(t *testing.T) {
 		}
 	})
 }
+
+func TestUsableVendorAccountsIdentifyTemporarilyUnavailableGrants(t *testing.T) {
+	e := newVendorListUnion(t)
+	acc, err := e.routes.VendorAccountByID(e.ctx, e.ownAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{routing.VendorAccountStatusDisabled, routing.VendorAccountStatusNeedsReconnect} {
+		acc.Status = status
+		if err := e.routes.UpdateVendorAccount(e.ctx, acc); err != nil {
+			t.Fatal(err)
+		}
+		list, err := e.svc.ListUsableVendorAccounts(e.ctx, e.cm, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(listedIDs(list), e.ownAccount) {
+			t.Fatalf("unavailable account offered: %v", listedIDs(list))
+		}
+		if !slices.Equal(list.UnavailableAccountIDs, []string{e.ownAccount}) {
+			t.Fatalf("unavailable IDs = %v, want only own unavailable grant", list.UnavailableAccountIDs)
+		}
+	}
+	e.flags(true, true)
+	setVendorSetting(t, e.svc, "vendor_subscriptions_enabled", false)
+	list, err := e.svc.ListUsableVendorAccounts(e.ctx, e.cm, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(list.UnavailableAccountIDs, []string{e.ownAccount, grantSub}) {
+		t.Fatalf("unavailable IDs = %v", list.UnavailableAccountIDs)
+	}
+	// Revoked sharing is not a temporary account state: never retain these IDs.
+	e.flags(false, false)
+	list, err = e.svc.ListUsableVendorAccounts(e.ctx, e.cm, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(list.UnavailableAccountIDs, []string{e.ownAccount}) {
+		t.Fatalf("revoked accounts leaked into unavailable IDs: %v", list.UnavailableAccountIDs)
+	}
+	management, err := e.svc.ListVendorAccounts(e.ctx, e.cm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(management)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(wire), "unavailable_account_ids") {
+		t.Fatalf("management contract changed: %s", wire)
+	}
+}
