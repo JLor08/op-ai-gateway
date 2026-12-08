@@ -389,7 +389,10 @@ routing resolves it deterministically instead (first account in id order wins).
 | `/api/portal/storage-servers/{id}/packages` | GET | `gateway:use` + storage read gate | The catalog `{packages, can_manage, status}` of a storage server; a viewer (storage-access provision) reads it too. [Storage catalog, uploads and Hugging Face import](#storage-catalog-uploads-and-hugging-face-import) |
 | `/api/portal/storage-servers/{id}/packages/{pkg}` | DELETE | `gateway:use` + storage right | Remove a package; answers the delete job (`200`). `404 storage.package_not_found`, `409 storage.package_busy` |
 | `/api/portal/storage-servers/{id}/jobs` | GET | `gateway:use` + storage right | The server's jobs newest first, `{"data":[…]}`; query `active=1` (queued and running only) and `limit` (default 50, at most 500, else `400 storage.invalid_limit`); a running job carries `progress` |
-| `/api/portal/storage-jobs/{job}/cancel` | POST | `gateway:use` + storage right on the job's server | Cancel a queued or running job; `204`, `409 storage.job_finished` |
+| `/api/portal/storage-jobs/{job}/cancel` | POST | `gateway:use` + storage right on the job's server (a copy: the source's storage manager, or `authorizeServer` on the target) | Cancel a queued or running job; `204`, `409 storage.job_finished` |
+| `/api/portal/storage-servers/{id}/packages/{pkg}/copy-targets` | GET | `gateway:use` + storage read gate | The AI servers the caller manages with whether the package can be copied onto each: `{"data":[{server_id, name, eligible, reason?, fits?, free_bytes?, required_bytes?}]}`. `404`, `409 storage.package_not_ready` |
+| `/api/portal/storage-servers/{id}/packages/{pkg}/copies` | POST | `gateway:use` + storage read gate, and `authorizeServer` per target | Queue a copy per target: body `{"target_server_ids":[…]}` (1 to 32), answers `200 {"data":[{target_server_id, job?, error_code?}]}`. `400 storage.copy_invalid`, `404`, `409 storage.package_not_ready` |
+| `/api/portal/servers/{id}/storage-jobs` | GET | `gateway:use` + `authorizeServer` | The copy jobs onto an AI server, newest first, `{"data":[…]}`; `active=1` and `limit` as for the storage list; a job whose source catalog the caller cannot see is reduced |
 | `/api/portal/storage-servers/{id}/uploads` | POST | `gateway:use` + storage right | Start a chunked upload; `201 {job_id, package_id, chunk_bytes, files}` |
 | `/api/portal/storage-servers/{id}/uploads/{job}` | GET | `gateway:use` + storage right | The agent's upload status (`no-store`), relayed from the listener |
 | `/api/portal/storage-servers/{id}/uploads/{job}/files/{index}` | PUT | `gateway:use` + storage right | Relay one chunk (`?offset=N`, a `Content-Length` of at most 8 MiB) to the storage listener; `{received_bytes, complete}` |
@@ -2115,7 +2118,7 @@ one, is `404 server.not_found`; a viewer of a server (read gate only) who calls 
 gets `403 storage.manage_forbidden`
 ([Storage Servers §2](../cross-cutting/storage-servers.md#2-rights)). An error not named below is
 `500` with the route's default code (`storage.catalog_failed`, `storage.job_failed`,
-`storage.upload_failed` or `storage.hf_failed`).
+`storage.upload_failed`, `storage.hf_failed` or, for the copy routes, `storage.copy_failed`).
 
 | Status | Code | When |
 |---|---|---|
@@ -2135,6 +2138,8 @@ gets `403 storage.manage_forbidden`
 | 409 | `storage.no_secure_path` | The gateway can reach the listener neither over TLS nor over the mesh or loopback |
 | 409 | `storage.upload_pending` | The agent has not applied the upload's document yet (`Retry-After: 1`) |
 | 409 | `storage.hf_listing_not_ready` | The listing is still pending or has failed |
+| 409 | `storage.package_not_ready` | A copy of a package that is not `ready` (or whose archive manifest is unreadable) |
+| 400 | `storage.copy_invalid` | The copy request fails validation (1 to 32 distinct target ids) |
 | 409 | `storage.secret_key_required` | A disk-backed store without the encryption key cannot keep the upload secret |
 | 410 | `storage.hf_listing_expired` | The listing is unknown, another server's or past its 5-minute cache |
 | 411 | `storage.length_required` | A chunk without `Content-Length` |
@@ -2162,6 +2167,15 @@ Bodies:
   error_message, package, bytes_total, created_at, started_at, finished_at, progress?}`,
   `progress` being `{phase, bytes_done, bytes_total, rate_bps, eta_seconds, current_file?,
   updated_at}` and `package` the snapshot of the package at job creation.
+- **Copy** `POST .../copies`: request `{target_server_ids}`; each result is
+  `{target_server_id, job?, error_code?}`, the `job` being a queued job (above) or `error_code`
+  one of `copy.target_not_configured`, `copy.kind_not_configured`, `copy.already_running`,
+  `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient`, `server.not_found`,
+  `storage.package_not_ready` or `storage.copy_failed`. `GET .../copy-targets` carries the same
+  codes as `reason`. A copy job's `package` snapshot of a binary also holds its archive `entries` and
+  `unpacked_bytes`; the reduced job of a caller who cannot see the source keeps only
+  `package.{kind, category, name, version}` and a blank `source_server_id` and `error_message`
+  ([Storage Servers §16.5](../cross-cutting/storage-servers.md#165-outcomes-cancel-and-progress)).
 - **Upload** `POST .../uploads`: request `{kind, category, name, version, archive_format,
   files:[{rel_path, size, expected_sha256}]}`.
 - **Listing** `POST`/`GET .../hf/listings`: request `{repo, revision}`; answer
@@ -2169,7 +2183,7 @@ Bodies:
   importable}], truncated}`. **Import** request `{request_id, category, name, paths}`
   (body at most 4 MiB).
 
-[Storage Servers §7-12](../cross-cutting/storage-servers.md#7-the-storage-catalog) describes what
+[Storage Servers §7-12 and §16](../cross-cutting/storage-servers.md#7-the-storage-catalog) describe what
 each route does.
 
 ### Authorization refusals across the portal surface
@@ -2534,11 +2548,19 @@ header (quoted) **and** in the body's `etag`, because the same document is pushe
 body. The server comes only from the agent token. The body is `{"etag":"…","storage":{…}}`;
 `storage` is absent for a server without the `storage` role and otherwise holds the arrays
 `uploads` (`{job_id, secret_sha256, package, expected_sha256?}`), `hf_lists` (`{request_id,
-repo, revision}`), `hf_imports` (`{job_id, package, repo, commit, files}`) and `deletes`
-(`{job_id, package_id}`); a `package` is `{id, kind, category, name, version,
+repo, revision}`), `hf_imports` (`{job_id, package, repo, commit, files}`), `deletes`
+(`{job_id, package_id}`) and `grants` (`{job_id, package_id, files, requester_addrs,
+secret_sha256, expires_at}`). A server that declared `storage_target` also gets
+`"target":{"copies":[{job_id, package, entries?, unpacked_bytes?, source:{host, port, tls,
+server_name?}, secret, expires_at}]}`; a `package` is `{id, kind, category, name, version,
 archive_format, files:[{rel_path, size, sha256?}]}`. A failed derivation is a static
 `500 transfers.read_failed` and never an empty document, because the agent treats the first
-document it applies as authoritative for its staging.
+document it applies as authoritative for its staging. For the same reason the route answers
+`503` with `Retry-After: 1` and no document or ETag while the agent's feature declaration is
+unknown (`transfers.agent_features_pending`, after a gateway start until its first telemetry
+sample) and while a running copy of the agent cannot be derived and has no earlier derivation
+(`transfers.copy_derivation_pending`, held for at most the 5-minute grace); the agent keeps the
+document it applied on every status but `200`, and a held document is never pushed.
 
 **`POST /api/agent/v1/transfer-report`** takes `{"jobs":[{job_id, phase, bytes_done,
 bytes_total, rate_bps, current_file?, error_code?, error_message?, result?}],
@@ -2553,7 +2575,7 @@ a store error is logged, neither closes the connection.
 
 | Frame | Direction | Payload |
 |---|---|---|
-| `transfer_config` | gateway → agent | The **complete** transfer document plus its `etag`; never a delta, never a command. Sent only to an agent that declared `storage_role`; a full per-connection queue drops it (the 60 s poll is the backstop). |
+| `transfer_config` | gateway → agent | The **complete** transfer document plus its `etag`; never a delta, never a command. Sent only to an agent that declared `storage_role` or `storage_target`; a full per-connection queue drops it (the 60 s poll is the backstop). |
 | `transfer_report` | agent → gateway | The same payload as the POST. |
 
 ## 6. Health & SPA

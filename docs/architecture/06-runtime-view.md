@@ -1038,3 +1038,64 @@ listed in the head's `cluster_status` by member position.
 drain the head, wait (bounded, 60 s) for its stopped state on the status stream,
 then release every member, and only for a manual stop with `stop_members` stop
 them. A released member idles out on its 60 s timeout.
+
+## 6.10 Copy a package onto an AI server
+
+An operator copies a `ready` package of a storage server onto one or more AI servers
+([Storage Servers §16](cross-cutting/storage-servers.md#16-copy-jobs),
+[ADR-135](09-architecture-decisions.md#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)).
+The bytes go from the storage agent to the target; the gateway only decides and records.
+
+```mermaid
+sequenceDiagram
+    actor Op as Operator (portal)
+    participant GW as Gateway
+    participant NB as NetBird
+    participant ST as Storage agent (listener)
+    participant TG as Target agent
+
+    Op->>GW: GET .../packages/{pkg}/copy-targets
+    GW-->>Op: targets with verdicts (fits, path, space)
+    Op->>GW: POST .../packages/{pkg}/copies {target_server_ids}
+    GW->>GW: authorize source + target, package ready, snapshot, sealed secret, queued job
+    GW->>NB: storage policy pass (op-gw-storage-id, mesh path only)
+    GW->>GW: release queued job when source and target caps allow (running, expires +24 h)
+    GW-->>ST: transfer_config: grants[] (manifest, requester addrs, SHA-256 of secret)
+    GW-->>TG: transfer_config: target.copies[] (manifest, source endpoint, secret)
+    TG->>ST: GET /v1/copies/{job}/files/{i} (bearer secret, Range)
+    ST->>ST: grant, expiry, secret hash, requester IP, file size and SHA-256
+    ST-->>TG: bytes (paced by storage_max_transfer_mbps)
+    TG->>TG: verify SHA-256 against the gateway manifest, extract exactly the listing
+    TG->>TG: rename the tree onto the final path (never overwrite)
+    TG->>GW: transfer_report (progress every second, then done {path, files})
+    GW->>GW: check the result against the snapshot, finish the job, drop both entries
+```
+
+1. **Pick targets.** `copy-targets` lists the AI servers the caller manages and why one is not
+   eligible: the agent declares no `storage_target` or install directory for the kind, an active
+   copy exists, no allowed network path, or no known or too little free space.
+2. **Queue.** `copies` writes one queued `copy` job per eligible target (a refused target carries its
+   code and does not stop the others), runs the NetBird storage policy pass so the rule exists
+   before the target connects, and releases jobs while the source's imports plus copies and the
+   target's copies are below their caps (default 2 each).
+3. **Deliver.** On release the job enters both documents; both agents pick it up from the push or the
+   next poll. A gateway restart or an agent whose features are not yet known gets `503` instead of a
+   document that would make the agent delete its staging; a running copy whose path derivation
+   fails keeps its last good derivation for 5 minutes.
+4. **Pull and verify.** The target presents the job secret; the listener checks the grant in a fixed
+   order and re-hashes a changed file once. The target retries connection errors, `5xx` and an
+   unknown grant (the policy or document is not in force yet) with a backoff of 2 s to 30 s for 5
+   minutes, resumes from the checkpointed hash state, and refuses a file that does not match the
+   gateway's manifest.
+5. **Install.** A binary's archive is extracted into staging and must equal the document's listing;
+   the tree is then renamed onto `<install_binaries_dir>/<name>/<version>/` or
+   `<install_models_dir>/<category>/<name>/`.
+6. **Finish.** The gateway validates the done report against the snapshot, finishes the job, and
+   both entries leave the documents (the target deletes its staging, the storage agent drops the
+   grant); the NetBird rule lingers 24 h for a copy that ran.
+
+**Cancel and failure.** A cancel by the source's storage manager or a manager of the target, the
+deletion of the package (`copy.package_deleted`) or a gateway-side failure (grant expiry,
+a lost path, a deleted server) removes the entries from both documents: the target stops its
+worker and deletes its staging, the storage agent cuts the transfers in flight. A failed or
+cancelled copy leaves nothing outside `.staging`.

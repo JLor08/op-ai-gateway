@@ -991,6 +991,24 @@ agent is authorized by a **per-upload session secret** the browser never sees: t
 holds it sealed, the agent only its SHA-256, and a bearer that does not hash to it is refused
 before any session state is revealed ([ADR-134](../09-architecture-decisions.md#adr-134--upload-bytes-stream-chunk-by-chunk-through-the-gateway-to-a-per-session-secret-storage-listener-and-are-never-stored-there)).
 
+**Copying a package onto an AI server** is authorized by a **triple** at job creation: the
+source storage server must be catalog-visible to the caller (`authorizeStorageCatalog`, else
+404), the package must be `ready`, and every target must pass `authorizeServer` (an `ai`-role
+server the caller manages; a target that fails it is that target's `server.not_found` result,
+never a request error). The job records the initiating user. **Cancel** is open to the source's
+storage manager (`authorizeStorageManage`) **or** any caller who passes `authorizeServer` on the
+target; others get the source's `404`, or `403 storage.manage_forbidden` for a viewer. The
+server-scope job list is behind `authorizeServer` of the target, and a caller who cannot see
+the source's catalog gets a **reduced** job (no source id, no snapshot files or hashes, no
+free-text error). On the wire a copy is authorized per job: the storage listener checks, in
+order, that the grant exists and has not expired, that the bearer hashes to the job's
+`secret_sha256` (constant time), that the remote IP is one of the grant's `requester_addrs`,
+and that the file is still what the grant says; the secret is sealed at rest on the gateway
+and in the target's transfer cache, and the target verifies every file against the gateway's
+manifest, never against the storage server
+([Storage Servers §16](storage-servers.md#16-copy-jobs),
+[ADR-135](../09-architecture-decisions.md#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)).
+
 Authorization reach differs meaningfully by resource type — the following
 table is the load-bearing reference for "who can actually touch this":
 

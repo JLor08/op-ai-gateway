@@ -3015,7 +3015,7 @@ paths:
         Answers {"data": [job]}. Query active=1 (or true) lists queued and
         running jobs only; limit defaults to 50 and is capped at 500 (a value
         that is not a non-negative integer is 400 storage.invalid_limit). A job
-        is {id, kind (upload, hf_import, storage_delete), state (queued,
+        is {id, kind (upload, hf_import, storage_delete, copy), state (queued,
         running, done, failed, cancelled), initiated_by, initiated_by_name,
         source_server_id, target_server_id, package_id, error_code,
         error_message, package (the package snapshot), bytes_total, created_at,
@@ -3041,8 +3041,9 @@ paths:
       description: >
         204 with an empty body. The package of an upload or import fails with
         job.cancelled, a package being deleted returns to its prior state, and
-        the agent drops the job and its staging. 409 storage.job_finished for a
-        finished job; 404 server.not_found for an unknown job or one on a server
+        the agent drops the job and its staging. A copy may be cancelled by the
+        source's storage manager or by anyone who passes authorizeServer on the
+        target. 409 storage.job_finished for a finished job; 404 server.not_found for an unknown job or one on a server
         the caller cannot see.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
@@ -3050,6 +3051,76 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/packages/{pkg}/copy-targets:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: pkg, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: AI servers a storage package can be copied onto
+      description: >
+        Answers {"data": [{server_id, name, eligible, reason, fits,
+        free_bytes, required_bytes}]}: every AI server the caller manages
+        except the source. reason (when not eligible) is one of
+        copy.target_not_configured, copy.kind_not_configured,
+        copy.already_running, copy.no_network_path, copy.space_unknown or
+        copy.space_insufficient; fits, free_bytes and required_bytes (the
+        archive, its unpacked size and the safety margin) are set once the
+        space was judged. The source must be catalog-visible to the caller
+        (404 server.not_found otherwise); 404 storage.package_not_found for
+        another server's package, 409 storage.package_not_ready unless the
+        package is ready.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/packages/{pkg}/copies:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: pkg, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Queue a copy of a storage package onto AI servers
+      description: >
+        Body {target_server_ids: [...]} (1 to 32 distinct safe segments, else
+        400 storage.copy_invalid). Answers 200 {"data": [{target_server_id, job,
+        error_code}]}, one entry per target in request order: the queued copy
+        job, or the code the target was refused with (the verdict codes of
+        copy-targets, server.not_found for a target the caller may not copy
+        onto or that has no ai role, storage.package_not_ready, or
+        storage.copy_failed for a store error). A refused target does not stop
+        the others. The job records the initiating user and is released to
+        running while the source's imports plus copies and the target's copies
+        are below their caps.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/servers/{id}/storage-jobs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Copy jobs onto an AI server, newest first
+      description: >
+        Answers {"data": [job]} with the job shape of the storage list. Query
+        active=1 lists queued and running jobs only; limit defaults to 50 and
+        is capped at 500 (400 storage.invalid_limit). Needs authorizeServer on
+        the target (404 otherwise). A job whose source storage server's catalog
+        the caller cannot see is reduced: source_server_id and error_message
+        are blank and package keeps only kind, category, name and version.
+      parameters:
+        - { name: active, in: query, required: false, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 0 } }
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/portal/storage-servers/{id}/uploads:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -5922,11 +5993,20 @@ paths:
         is absent for a server without the storage role and otherwise holds
         uploads [{job_id, secret_sha256, package, expected_sha256}], hf_lists
         [{request_id, repo, revision}], hf_imports [{job_id, package, repo,
-        commit, files}] and deletes [{job_id, package_id}]. ETag-conditional;
+        commit, files}], deletes [{job_id, package_id}] and grants [{job_id,
+        package_id, files, requester_addrs, secret_sha256, expires_at}]. A
+        server that declared storage_target also gets target {copies:
+        [{job_id, package, entries, unpacked_bytes, source {host, port, tls,
+        server_name}, secret, expires_at}]}. ETag-conditional;
         the validator appears BOTH in the ETag header (quoted) and as an in-body
         etag field, because the same document is pushed as a transfer_config
         WebSocket frame. A failed derivation is a static 500
-        transfers.read_failed, never an empty document. Cache-Control: no-store.
+        transfers.read_failed, never an empty document. A document that must not
+        be served is a 503 with Retry-After 1: transfers.agent_features_pending
+        while the agent's feature declaration is unknown, and
+        transfers.copy_derivation_pending while a running copy cannot be
+        derived and has no earlier derivation (at most 5 minutes). Cache-Control:
+        no-store.
       security: [{ agentToken: [] }]
       parameters:
         - { name: If-None-Match, in: header, required: false, schema: { type: string } }
@@ -5934,6 +6014,7 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '304': { description: Not modified (empty body) }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { description: 'Static error transfers.agent_features_pending or transfers.copy_derivation_pending, with Retry-After: 1' }
         '500': { description: 'Static error transfers.read_failed: the document could not be derived' }
   /api/agent/v1/transfer-report:
     post:

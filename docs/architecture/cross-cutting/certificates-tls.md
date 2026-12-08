@@ -552,6 +552,19 @@ every configured trust source (an operator-supplied CA file, `cert_dir`'s own
 behind a generation counter — so a CA rotation (§4) takes effect for every
 in-flight client without a restart.
 
+The same store verifies one more outbound call, not to the gateway: a **copy target's pull from
+a storage server** ([Storage Servers §16](storage-servers.md#16-copy-jobs)).
+`trust.Store.ClientTLSConfig(serverName)` builds the client config from the live pool with
+`ServerName` set to the storage server's certificate domain (the gateway's `server_name` in
+the copy entry) and, unlike the gateway calls, **never honours `OP_AGENT_TLS_INSECURE`**: a
+storage copy always verifies the storage server's certificate. The server side of that
+connection is the storage listener, a second consumer of the agent's own gateway-issued `server`
+leaf beside the optional `cert_mode=proxy` listener: with a leaf in `cert_dir` every new
+connection is served TLS (minimum 1.2), without one it accepts only mesh or loopback plaintext
+peers ([Storage Servers §9](storage-servers.md#9-the-storage-listener)). The gateway chooses the
+LAN path for a copy only when that listener serves TLS (or both ends are loopback); the target
+independently refuses plaintext to any address that is neither mesh nor loopback.
+
 For calls to the gateway, `InsecureSkipVerify` is wired to exactly one place:
 the explicit `OP_AGENT_TLS_INSECURE` escape hatch, off by default. Nothing in
 the normal CA-trust or certificate-fetch path ever sets it — the trust store is

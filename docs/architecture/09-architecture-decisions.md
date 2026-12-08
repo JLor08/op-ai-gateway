@@ -15396,3 +15396,132 @@ acceptable ([Storage Servers §11](cross-cutting/storage-servers.md#11-hugging-f
 [Deployment View](07-deployment-view.md),
 [Networking & Mesh §4](cross-cutting/networking-mesh.md#4-peers-groups-and-policies),
 [HTTP API Surface](reference/api-surface.md).
+
+## ADR-135 — The copy target pulls under a per-job secret bound to package, requester and expiry, verifies against the gateway catalog, stages inside the install dir and renames atomically
+
+**Context:** Copying a package from a storage server onto AI servers moves tens to hundreds
+of GiB between two hosts the gateway does not own, and a compromised or confused storage
+server must not be able to put a manipulated file onto a server that will run it. The
+gateway cannot be on the data path (the bytes would cross it twice), cannot hold a staging
+disk, and cannot issue a command to an agent
+([ADR-133](#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)).
+Server certificates are server-auth only, so mutual TLS between the two agents is not
+available.
+
+**Decision:**
+
+- **The target pulls.** A copy is a job of the transfer document: the storage agent gets a
+  `grants[]` entry (what it may serve, to whom, until when) and the target a `target.copies[]`
+  entry (where to pull and with which secret). The target fetches each file with `GET` and
+  `Range` from the storage listener, resumably.
+- **A per-job secret bound to package, requester and expiry.** The gateway mints a 32-byte
+  secret per job and keeps it sealed; the storage agent receives only its SHA-256. A request
+  is served only if the job's grant exists, has not expired (24 h from release), carries the
+  matching bearer (constant-time compare), comes from one of the grant's `requester_addrs`,
+  names a file of the grant, and the file still has the grant's size and SHA-256 (re-hashed
+  once, single-flight, when its size or mtime differ from the local manifest). The secret
+  dies with the job.
+- **Verify against the gateway's catalog, never the storage server.** The target compares
+  every file's SHA-256 with the **manifest in its own document**, taken from the job's
+  snapshot, and a binary's extraction must reproduce exactly the entry listing in the
+  document. The storage agent's answers decide nothing about integrity; the gateway also
+  re-checks the done report against the snapshot.
+- **Stage inside the install dir, rename atomically.** The target writes only below its
+  locally configured install directories: staging `<install_dir>/.staging/<job>/`, final
+  `<install_binaries_dir>/<name>/<version>/` or `<install_models_dir>/<category>/<name>/`,
+  computed from its own config and validated segments, never received. The assembled tree is
+  renamed onto the final path in one step under a lock, only after every file matched, and
+  an existing final path is never overwritten (`install.target_exists`). A failed or
+  cancelled job leaves nothing outside `.staging`.
+- **Free space is reserved per job** by the target before it writes, padded by the safety
+  margin and shared with the storage role on one host, in addition to the gateway's
+  pre-check from telemetry.
+- **The target decides its transport independently.** Plaintext only to a mesh or loopback
+  address, TLS verified against the agent's trust store for the storage server's certificate
+  domain even when the agent skips verification toward the gateway, no redirects, no proxy.
+- **Authorization at creation.** The source must be catalog-visible to the caller, each target
+  must pass `authorizeServer` (an `ai`-role server the caller manages), the package must be
+  `ready`; the job records the initiating user. Cancel is for the source's storage manager or
+  whoever passes `authorizeServer` on the target. A caller who manages only the target sees a
+  reduced job (no source, no files or hashes).
+- **Failure and restart are resumption.** A job that leaves the document stops its worker and
+  deletes its staging; on start an agent removes only staging of jobs no longer in its
+  document; the copy secret in the on-disk transfer cache is sealed with a subkey of the
+  agent key, and one that cannot be opened leaves the job waiting for the next document.
+
+**Rejected:**
+
+- **The gateway relays copies like uploads.** It doubles the bytes through the gateway for a
+  transfer no browser takes part in.
+- **The storage agent pushes to the target.** The target would need an inbound listener that
+  accepts files, and the storage server would need credentials for every AI server.
+- **Trusting the hash the storage agent reports.** A compromised storage server would then
+  vouch for its own manipulation; the catalog manifest is the gateway's.
+- **Extracting in place, or at the final path.** A half-extracted tree would be visible, and
+  a failure would have to clean a path the operator may already use.
+- **A long-lived credential per storage server.** A job secret dies with the job and its hash
+  in the document reveals nothing.
+
+**Consequence:** Copying costs the gateway no bandwidth and no disk, a lost link or a restart
+resumes from the staged bytes, and a manipulated file is refused at the target before it is
+visible. The costs: the catalog hash of a package is whatever the storage agent computed at
+upload (accepted residual, [Risks](11-risks-and-technical-debt.md)); a crash between the rename
+and the done report leaves a false `install.target_exists` for that job until the install ledger
+exists; and there is no overwrite, so replacing an installed package means removing it on the
+target first.
+
+→ [Storage Servers §16](cross-cutting/storage-servers.md#16-copy-jobs),
+[Security](cross-cutting/security-auth-rbac.md),
+[Certificates & TLS §8](cross-cutting/certificates-tls.md#8-ca-trusting-outbound-transport-server-agent),
+[Agent-Managed Model Runtime §8.1](cross-cutting/agent-runtime-manager.md#81-gateway-mode-push-poll-and-a-disk-cache).
+
+## ADR-136 — Storage copy reachability is a gateway-managed NetBird family with a 24 h linger
+
+**Context:** Under NetBird deny-by-default a target AI server may not reach a storage server's
+listener unless a policy says so, and the access policy `op-gw-access-<id>` opens that port
+for the gateway only. The runtime already manages a per-member family for RPC clusters
+(`op-gw-rpc-<id>`, [ADR-096](#adr-096--llamacpp-rpc-cluster-mode-the-gateway-starts-members-first-and-stays-off-the-data-path-transport-and-network-are-chosen-per-cluster)).
+A rule written when a copy is created is not in force at once, and an operator who copies
+several packages in a row would otherwise wait for it every time.
+
+**Decision:**
+
+- **A third family, `op-gw-storage-<storage server id>`**, reconciled in the same pass and
+  under the same lock as the others against one policy snapshot: one accept / TCP /
+  unidirectional rule per target tracking group to the storage server's tracking group, on the
+  listener's reported port only, for copies on the **mesh** path.
+- **Queued, running, or finished less than 24 h ago.** A copy keeps its rule while it is
+  queued or running and for `StorageCopyPolicyLinger` = 24 h after it finished, so consecutive
+  copies find the path open. Only a copy that **started** lingers; one cancelled while queued
+  never used it. The pass reads the finished copies with a store query of its own so a
+  long-running copy is not lost to a row cap.
+- **Created before the jobs are released**, synchronously, so the first connection of the
+  target is not ahead of its rule; the target's retry of connection errors and of an unknown
+  grant for 5 minutes covers NetBird's asynchronous distribution. A change of the storage
+  server's capabilities triggers a pass in the background.
+- **Not a blip's victim.** An active copy whose fresh derivation fails keeps its rule from its
+  last good mesh derivation for the same 5-minute grace the copy itself has.
+- **Own prefix, never touching the others.** The name does not start with `op-gw-access-`
+  (the status endpoint's managed-policy count must not count it) and differs from
+  `op-gw-rpc-`; each family reads, rewrites and deletes only the policies of its own prefix.
+- **LAN needs nothing from NetBird**; the listener must then serve TLS (or both ends are
+  loopback), and the operator's firewall opens the port.
+
+**Rejected:**
+
+- **Opening the listener to the whole fleet in the access policy.** Any AI server could then
+  reach every storage server whether or not it has a copy; a rule per target and per use is the
+  least that works.
+- **Deleting the rule when the copy finishes.** The next copy would wait for NetBird's
+  distribution again; a day of linger is cheap, a rule is one entry.
+- **Widening `op-gw-access-` or `op-gw-rpc-`.** A different lifecycle in the same family would
+  make each pass's drift check and deletion rules depend on the other's.
+
+**Consequence:** The first copy to a new target may see a few seconds of connection retries
+while NetBird distributes the rule, and a rule can outlive a real path loss by at most the 5
+minute grace (the listener's grant check still refuses an unlisted peer). A target is allowed
+to reach the storage port for a day after its last copy. Without policy management the
+operator must create the rule by hand.
+
+→ [Networking & Mesh §13](cross-cutting/networking-mesh.md#13-storage-copy-policies-op-gw-storage),
+[Storage Servers §16.6](cross-cutting/storage-servers.md#166-the-netbird-path).

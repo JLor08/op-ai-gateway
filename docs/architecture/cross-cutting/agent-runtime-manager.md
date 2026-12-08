@@ -6237,7 +6237,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-two
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-three
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6245,7 +6245,7 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_model_params`, `runtime_ram_measurement`, `runtime_ram_accounting`,
 `runtime_role_eviction`, `runtime_stop`, `runtime_exec_wsl`, `realtime_proxy`,
 `runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
-`rpc_cluster_same_host`, `disk_telemetry` and `storage_role`); three,
+`rpc_cluster_same_host`, `disk_telemetry`, `storage_role` and `storage_target`); three,
 `capability_source_sdcpp`, `capability_source_audiocpp` and `storage_transfers`, are on
 the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
@@ -6295,8 +6295,9 @@ ignored on both sides. One flag per **shipped** capability, not per plan: today
 `runtime_process_tree_job` ([§3.9](#39-the-windows-process-tree-process_tree)), both `Since: "0.21.0"`, and
 `runtime_log_files` ([§14.9](#149-log-files)), `Since: "0.26.0"`, and
 `disk_telemetry` ([Storage Servers §5](storage-servers.md#5-disk-telemetry)) and
-`storage_role` ([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)),
-both `Since: "0.28.0"`
+`storage_role` ([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)) and
+`storage_target` ([Storage Servers §16](storage-servers.md#16-copy-jobs)),
+all `Since: "0.28.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)) and `storage_transfers`,
@@ -6305,12 +6306,17 @@ list is `runtime_manager`, `runtime_logs`, `runtime_config_ack`, `capability_sou
 `capability_source_audiocpp`, `runtime_instances`, `rpc_cluster`, `runtime_log_files` and
 `storage_transfers` (`gatewayAgentFeatures`, `internal/gateway/agent_features.go`).
 
-`storage_role` and `storage_transfers` are the storage-server pair, and each states a
-fact about one side alone. The **agent's** `storage_role` says it can act as a storage
+`storage_role`, `storage_target` and `storage_transfers` are the storage-server trio, and each
+states a fact about one side alone. The **agent's** `storage_role` says it can act as a storage
 server (serve and receive package files from its storage directories); whether a
 directory is configured travels in the telemetry's `storage` block, not in the static
 registry. The gateway reads it as positive evidence before it delivers a transfer
-document or accepts a transfer report, and declares nothing back. The **gateway's**
+document or accepts a transfer report, and declares nothing back. The **agent's**
+`storage_target` says it can act as a copy target (pull a package into its install
+directories); the install directories configured travel in the sample's `install` block
+(`{binaries_dir, models_dir, max_concurrent_transfers}`), the gateway derives the document's
+`target` section only for an agent that declared it, and it holds the document (`503
+transfers.agent_features_pending`) while an agent's declaration is not yet known. The **gateway's**
 `storage_transfers` says it derives and serves the transfer document and ingests
 transfer reports; the agent reads it on every `Driver.Sync` and fetches and applies
 nothing while it is absent, so an older gateway never has a document applied (or a
@@ -7247,12 +7253,13 @@ must be adapted. A host that already reports both vendors has further
 consequences at the upgrade (refused Vulkan specs, `auto` switching to the
 native backend, see [§3.10](#310-mixed-vendor-gpu-hosts)).
 
-**`0.27.1` → `0.28.0` (storage-server disk telemetry) is MINOR, and one bump for the
-whole branch.** `agent.Features` gained `disk_telemetry` (§7); the sample gained
-`disks[]` and the configuration the four `storage_*` / `install_*` directory settings
-([Storage Servers §4](storage-servers.md#4-agent-directories)). The feature is on the
-agent's list only: the gateway gates nothing on it, and an older agent simply sends
-no `disks`, so no upgrade order is needed.
+**`0.27.1` → `0.28.0` (storage servers) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `disk_telemetry`, `storage_role` and `storage_target` (§7); the
+sample gained `disks[]`, `storage` and `install` blocks and the configuration the four
+`storage_*` / `install_*` directory settings and the storage-role keys
+([Storage Servers §4](storage-servers.md#4-agent-directories)). The features are on the
+agent's list only; the gateway reads them as positive evidence, and an older agent simply
+declares none and is delivered nothing, so no upgrade order is needed.
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/
@@ -7461,9 +7468,22 @@ The storage-server **transfer document** reuses this delivery unchanged: a compl
 document with its ETag as a WebSocket `transfer_config` frame, the authoritative
 `GET /api/agent/v1/transfers` at start, on reconnect and as a 60 s poll, and an
 on-disk last-known-good cache read before any gateway contact. It differs in what it
-carries (uploads, Hugging Face requests and imports, deletes), in having no file mode,
+carries (uploads, Hugging Face requests and imports, deletes, copy grants and a copy target's
+pulls), in having no file mode,
 and in an upward `transfer_report` the agent posts every second while it has state to
 report ([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)).
+
+**On-disk cache of the transfer document.** The same sealing pattern covers the one secret
+the transfer-document cache holds, a copy target's `target.copies[].secret`: with an
+`agent_key` it is **AES-256-GCM sealed** in `server-agent-transfers.cache.json` (`sealed:v1:`
+prefix, key = the `op-ai-gateway/transfer-cache/v1` subkey, AAD = job ID) by the shared leaf
+package `internal/cacheseal`, which the runtime cache uses too; a sealed secret that cannot be
+opened (other key, no key, a corrupt payload, a secret moved to another job) is dropped to
+empty with a Warn that never carries the value, the copy stays in the document but is not
+runnable (it waits, it neither dials nor fails), and the cached document's ETag is cleared so
+the first gateway fetch is unconditional, counts as changed and refills the secret. Without an
+`agent_key` the secret is stored **plaintext** in the 0600 cache file; an old plaintext cache is
+read as-is and resealed on the next write.
 
 ### 8.2 File mode
 

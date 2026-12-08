@@ -77,6 +77,13 @@ poll and report but never imports `storage`: it reaches it through an interface)
 `client`, `config`, `proxy`, `runtime` or `trust`, so the role stays a consumer of the
 document and a file store, not a second orchestrator.
 
+The copy-target role added `internal/install`, which imports only `diskspace`, `pkgfmt`,
+`resumable`, `sample` and `transfer`; `main → install` is its only importer. It never imports
+`trust`: `main` hands it the trust store's `ClientTLSConfig` as a function, so the installer
+cannot depend on the CA machinery, and, like `storage`, it never imports `agent`, `client`,
+`config`, `proxy` or `runtime`. `storage` and `install` do not import each other; when both
+run on one host `main` gives them one shared `diskspace.Reservations`.
+
 `internal/cacheseal` is a further leaf with an empty entry: the AES-256-GCM
 seal of one cache value, shared by the runtime-config cache (`runtime → cacheseal`)
 and the transfer-document cache (`transfer → cacheseal`); each caller keeps its own
