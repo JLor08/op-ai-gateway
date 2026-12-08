@@ -72,7 +72,10 @@ const ACCOUNTS = [
 function makeApi(groups: VendorAccountGroup[], overrides: Record<string, unknown> = {}) {
   return {
     vendorAccountGroups: vi.fn(async () => ({ groups })),
-    vendorAccounts: vi.fn(async () => ({ data: ACCOUNTS })),
+    usableVendorAccounts: vi.fn(async () => ({ data: ACCOUNTS })),
+    vendorAccounts: vi.fn(async () => ({
+      data: [account('management', 'Management only', 'anthropic')],
+    })),
     createVendorAccountGroup: vi.fn(async () => makeGroup()),
     updateVendorAccountGroup: vi.fn(async () => makeGroup()),
     deleteVendorAccountGroup: vi.fn(async () => ({ ok: true })),
@@ -211,6 +214,51 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.mouseDown(within(dialog).getByLabelText(t.vendorGroupMemberAddLabel));
       const options = (await screen.findAllByRole('option')).map((o) => o.textContent);
       expect(options).toEqual(['Spare C', `Shared S (${t.vendorAccountSharedBy} Alice)`]);
+      expect(api.vendorAccounts).not.toHaveBeenCalled();
+    });
+
+    it('keeps saved unavailable members removable without changing the saved membership on open or save', async () => {
+      const api = makeApi([makeGroup()], {
+        usableVendorAccounts: vi.fn(async () => ({ data: [] })),
+      });
+      renderSection(api);
+      fireEvent.click(
+        await screen.findByRole('button', { name: `${t.vendorGroupActionEdit} Team Claude` }),
+      );
+      const dialog = within(await screen.findByRole('dialog'));
+      expect(dialog.getByText('Max B')).toBeInTheDocument();
+      expect(api.setVendorAccountGroupMembers).not.toHaveBeenCalled();
+      fireEvent.click(dialog.getByRole('button', { name: t.save }));
+      await waitFor(() => expect(api.updateVendorAccountGroup).toHaveBeenCalled());
+      expect(api.setVendorAccountGroupMembers).not.toHaveBeenCalled();
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      fireEvent.click(
+        screen.getByRole('button', { name: `${t.vendorGroupActionEdit} Team Claude` }),
+      );
+      const reopened = within(await screen.findByRole('dialog'));
+      fireEvent.click(reopened.getByRole('button', { name: t.vendorGroupMemberRemove('Max B') }));
+      fireEvent.click(reopened.getByRole('button', { name: t.save }));
+      await waitFor(() =>
+        expect(api.setVendorAccountGroupMembers).toHaveBeenCalledWith('vag_1', ['va_a']),
+      );
+    });
+
+    it('offers no additions after a usable-account failure and does not fall back to management', async () => {
+      const api = makeApi([makeGroup()], {
+        usableVendorAccounts: vi.fn(async () => {
+          throw new Error('offline');
+        }),
+      });
+      renderSection(api);
+      fireEvent.click(
+        await screen.findByRole('button', { name: `${t.vendorGroupActionEdit} Team Claude` }),
+      );
+      await waitFor(() => expect(api.usableVendorAccounts).toHaveBeenCalled());
+      expect(api.vendorAccounts).not.toHaveBeenCalled();
+      const dialog = within(await screen.findByRole('dialog'));
+      expect(dialog.getByText('Max B')).toBeInTheDocument();
+      expect(dialog.queryByLabelText(t.vendorGroupMemberAddLabel)).not.toBeInTheDocument();
+      expect(dialog.getByText(t.vendorGroupMemberAddNone)).toBeInTheDocument();
     });
 
     it('shows the translated message for a prefix conflict', async () => {

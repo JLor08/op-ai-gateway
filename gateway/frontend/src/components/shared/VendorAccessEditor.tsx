@@ -50,22 +50,25 @@ export function vendorAccessDraftFromDTO(dto: VendorAccessDTO | undefined): Vend
   };
 }
 
-// The opt-in entries the request carries. Once this open's account list has
-// loaded, an opt-in for an account the list no longer offers (deleted, or no longer
-// shared with the caller) is dropped: the backend rejects an account the owner
-// cannot reach (400 portal.token_vendor_access_invalid) and the editor has no way
-// to show, let alone remove, it. Under all the caller's OWN accounts are covered by
-// the switch, so an entry naming one is dropped too (the backend ignores it anyway:
-// all wins); what stays are the shared accounts, which all never covers. Without a
-// loaded list nothing can be judged, so every entry stays.
+// A deliberate policy edit drops entries for deleted or revoked accounts once the
+// usable list has loaded. Temporarily unavailable IDs retain only existing draft
+// entries, so a pause never erases saved rights and never adds new ones. Under all,
+// known own entries are redundant and dropped; hidden entries retain their overrides
+// because IDs alone do not distinguish own from shared accounts. An unloaded list
+// cannot establish revocation, so every stored entry stays.
 function sentEntries(
   draft: VendorAccessDraft,
   accounts: readonly VendorAccount[] | null,
+  unavailableAccountIds: readonly string[],
 ): VendorAccessEntryState[] {
   if (accounts === null) return draft.accounts;
   const offerable = offerableVendorAccounts(accounts, 'user');
   const ownIds = new Set(offerable.own.map((acc) => acc.id));
-  const offeredIds = new Set([...ownIds, ...offerable.shared.map((acc) => acc.id)]);
+  const offeredIds = new Set([
+    ...ownIds,
+    ...offerable.shared.map((acc) => acc.id),
+    ...unavailableAccountIds,
+  ]);
   return draft.accounts.filter(
     (entry) => offeredIds.has(entry.accountId) && !(draft.all && ownIds.has(entry.accountId)),
   );
@@ -92,8 +95,9 @@ export function buildVendorAccessDTO(
   draft: VendorAccessDraft,
   accounts: readonly VendorAccount[] | null,
   groups: readonly VendorAccountGroup[] | null,
+  unavailableAccountIds: readonly string[] = [],
 ): VendorAccessDTO {
-  const accountDTOs = sentEntries(draft, accounts).map(vendorAccessEntryDTO);
+  const accountDTOs = sentEntries(draft, accounts, unavailableAccountIds).map(vendorAccessEntryDTO);
   const groupDTOs = sentGroups(draft, groups).map(vendorAccessGroupEntryDTO);
   const groupFields = groupDTOs.length > 0 ? { groups: groupDTOs } : {};
   if (!draft.all) return { all: false, accounts: accountDTOs, ...groupFields };
@@ -114,10 +118,12 @@ export function vendorAccessDraftInvalid(
   draft: VendorAccessDraft,
   accounts: readonly VendorAccount[] | null,
   groups: readonly VendorAccountGroup[] | null,
+  unavailableAccountIds: readonly string[] = [],
 ): boolean {
-  return [...sentEntries(draft, accounts), ...sentGroups(draft, groups)].some(
-    vendorAccessEntryInvalid,
-  );
+  return [
+    ...sentEntries(draft, accounts, unavailableAccountIds),
+    ...sentGroups(draft, groups),
+  ].some(vendorAccessEntryInvalid);
 }
 
 /**

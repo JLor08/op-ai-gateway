@@ -175,6 +175,7 @@ type API interface {
 	ListServices(context.Context, auth.Token) ([]ServiceDTO, error)
 	ListStorageServers(context.Context, auth.Token) (ServerListResponse, error)
 	ListTokens(context.Context, auth.Token) (TokenListResponse, error)
+	ListUsableVendorAccounts(context.Context, auth.Token, string) (VendorAccountListResponse, error)
 	ListVendorAccounts(context.Context, auth.Token) (VendorAccountListResponse, error)
 	ManageableUserIDs(context.Context, auth.Token) (map[string]bool, error)
 	ManageModels(context.Context, auth.Token) ModelsResponse

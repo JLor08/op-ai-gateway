@@ -106,7 +106,7 @@ export function TokenList({
     | 'serverModels'
     | 'updateChatSettings'
     | 'updateToken'
-    | 'vendorAccounts'
+    | 'usableVendorAccounts'
     | 'vendorAccountGroups'
   >;
   tokens: PortalToken[];
@@ -190,14 +190,15 @@ export function TokenList({
   // vaDraft.all = every account the caller OWNS, also future ones, under its own prefix
   // (it never covers a shared account); vaDraft.accounts is the explicit per-account
   // opt-in list, which is also how a SHARED account is named, with or without
-  // all. vendorAccounts is the account list api.vendorAccounts() returns (own,
-  // co-managed and shared-with-the-caller rows, rendered for the caller), loaded
+  // all. vendorAccounts is the active, usable account list api.usableVendorAccounts()
+  // returns for the caller, with is_owner distinguishing own from shared rows, loaded
   // lazily each time the form opens with the same latest-wins guard as the project
   // picker; null = not loaded for this open (in flight or failed), so nothing can
   // be judged stale yet.
   const [vaDraft, setVaDraft] = useState<VendorAccessDraft>(emptyVendorAccessDraft);
   const [vendorAccounts, setVendorAccounts] = useState<VendorAccount[] | null>(null);
   const vendorAccountsReqIdRef = useRef(0);
+  const [unavailableAccountIds, setUnavailableAccountIds] = useState<string[]>([]);
   // Vendor account groups: includeGroups = every group the caller owns, also
   // future ones (only meaningful together with all); vaDraft.groups is the explicit
   // per-group opt-in list (entry.accountId carries the GROUP id). vendorGroups is
@@ -237,9 +238,12 @@ export function TokenList({
     if (!needsVendorLists) return;
     const reqId = ++vendorAccountsReqIdRef.current;
     api
-      .vendorAccounts()
+      .usableVendorAccounts()
       .then((resp) => {
-        if (vendorAccountsReqIdRef.current === reqId) setVendorAccounts(resp.data);
+        if (vendorAccountsReqIdRef.current === reqId) {
+          setVendorAccounts(resp.data);
+          setUnavailableAccountIds(resp.unavailable_account_ids ?? []);
+        }
       })
       .catch(() => {
         /* best-effort: the list stays unloaded and the section renders without options */
@@ -289,7 +293,8 @@ export function TokenList({
   // An enabled per-account prefix override with a malformed value blocks the save
   // (see vendorAccessDraftInvalid). Moot while the section is hidden.
   const vendorAccessInvalid =
-    vendorAccountsEnabled && vendorAccessDraftInvalid(vaDraft, vendorAccounts, vendorGroups);
+    vendorAccountsEnabled &&
+    vendorAccessDraftInvalid(vaDraft, vendorAccounts, vendorGroups, unavailableAccountIds);
 
   function openCreate() {
     setName('');
@@ -313,6 +318,7 @@ export function TokenList({
     setProjectId('');
     setVaDraft(emptyVendorAccessDraft());
     setVendorAccounts(null);
+    setUnavailableAccountIds([]);
     setVendorGroups(null);
     setMode('create');
   }
@@ -353,6 +359,7 @@ export function TokenList({
     // A token without vendor_access (the strict default) reads as no access.
     setVaDraft(vendorAccessDraftFromDTO(row.vendor_access));
     setVendorAccounts(null);
+    setUnavailableAccountIds([]);
     setVendorGroups(null);
     setMode({ edit: row });
   }
@@ -361,7 +368,7 @@ export function TokenList({
   // is hidden and the field stays out of the body), else the draft's policy.
   function buildVendorAccess(): VendorAccessDTO | undefined {
     if (!vendorAccountsEnabled) return undefined;
-    return buildVendorAccessDTO(vaDraft, vendorAccounts, vendorGroups);
+    return buildVendorAccessDTO(vaDraft, vendorAccounts, vendorGroups, unavailableAccountIds);
   }
 
   async function submitCreate(event: SubmitEvent<HTMLFormElement>) {
@@ -426,9 +433,12 @@ export function TokenList({
       body.log_communication = logCommunication;
       body.secret = secret;
       body.project_id = projectId;
-      // Omitted while the flag is off: the section is hidden, and an absent
-      // vendor_access keeps the stored policy.
-      const vendorAccess = buildVendorAccess();
+      // Compare the unfiltered drafts: a rename or unrelated setting must preserve
+      // stored provider rights even when some accounts are temporarily unavailable.
+      const vendorAccessUnchanged =
+        JSON.stringify(vaDraft) ===
+        JSON.stringify(vendorAccessDraftFromDTO(mode.edit.vendor_access));
+      const vendorAccess = vendorAccessUnchanged ? undefined : buildVendorAccess();
       if (vendorAccess) body.vendor_access = vendorAccess;
       // claude_code_usage_display is never part of the PATCH: the backend
       // accepts it only as a no-op, and a change goes through the rotation.
@@ -490,7 +500,12 @@ export function TokenList({
     // validation or turns "unset" into an explicit policy.
     const vendorAccess =
       chatVendorEditable && next.vendor_access
-        ? buildVendorAccessDTO(next.vendor_access, vendorAccounts, vendorGroups)
+        ? buildVendorAccessDTO(
+            next.vendor_access,
+            vendorAccounts,
+            vendorGroups,
+            unavailableAccountIds,
+          )
         : undefined;
     try {
       await api.updateChatSettings({
@@ -954,7 +969,7 @@ export function TokenList({
   const chatVendorInvalid =
     chatVendorEditable &&
     chatDraftValue?.vendor_access !== undefined &&
-    vendorAccessDraftInvalid(chatVendorDraft, vendorAccounts, vendorGroups);
+    vendorAccessDraftInvalid(chatVendorDraft, vendorAccounts, vendorGroups, unavailableAccountIds);
 
   return (
     <>

@@ -162,6 +162,10 @@ type VendorAccountDTO struct {
 // VendorAccountListResponse is the {data:[...]} envelope of the list endpoint.
 type VendorAccountListResponse struct {
 	Data []VendorAccountDTO `json:"data"`
+	// Usage selections only: still-granted IDs omitted from selectable Data due
+	// to temporary account state. Editors retain saved entries for these IDs;
+	// management lists leave this field unset.
+	UnavailableAccountIDs []string `json:"unavailable_account_ids,omitempty"`
 }
 
 // CreateVendorAccountRequest creates an account owned by the calling principal.

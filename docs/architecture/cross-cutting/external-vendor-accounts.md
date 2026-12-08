@@ -1528,6 +1528,43 @@ structural reads (provisioned groups, links, one account read per candidate), un
 purpose so the grant stays live; see [Risks
 §11.1](../11-risks-and-technical-debt.md#111-operational-risks).
 
+### 4.7 Usage-selection lists
+
+Usage editors load `GET /api/portal/vendor-accounts/usable`, implemented by
+`ListUsableVendorAccounts` (`internal/portal/service_vendor_options.go`), rather
+than the management union. This applies to personal API-token and chat-session
+policies, provider-group members and service-token policies. Managing an account
+alone does not make it an option.
+
+Without a `service_id` query the selected identity is the caller's owning user,
+independently of its current token policy or elevated scopes. With `service_id`,
+the method first applies the service's **token-management** object gate
+(`authorizeServiceTokens`, including token delegates), then uses that service's
+identity. A manager's personal reach never supplies the service's options. An
+unknown, empty or unauthorized service ID has the same `404 service.not_found` response.
+
+The account set is `VendorAccountsForRouting` filtered to active accounts and,
+for subscriptions, the enabled subscriptions switch. The grant still controls
+resource-group provisioning and both sharing switches. Usage thresholds,
+cooldowns, model coverage and the policy being edited do not narrow the options:
+they are runtime conditions or the very policy the editor is choosing.
+
+Each option uses the existing minimal, credential-free member DTO; `is_owner`
+reflects the selected identity (always false for a service), and `shared_by` is
+empty for its owner. Management-only metadata is withheld even when the caller
+could read a wider view. Ordering follows the grant (own IDs, then shared IDs).
+An empty set is `{data: []}`. The optional `unavailable_account_ids` lists only
+still-granted accounts excluded by inactive status or the subscriptions switch.
+These IDs are not new choices: editors retain their previously saved policy
+entries so a temporary pause cannot erase access when another choice is edited.
+Deleted accounts and revoked grants are absent from both sets. Personal-token
+updates omit an unchanged provider policy, as service tokens and chat settings
+already do; deliberate policy edits may prune deleted or revoked entries.
+Read errors never cause a fallback to the management union; the grant's existing shared-arm fail-closed behavior also applies here.
+The save-time and routing checks remain necessary when permissions change after
+the editor fetched its options. The general Anbieter management list remains
+unchanged and can still show accounts the viewer may manage but cannot use.
+
 ## 5. Usage & limits
 
 Neither OpenAI nor Anthropic exposes an absolute cap on its **rate-limit windows**,
@@ -3364,11 +3401,10 @@ The token editor (portal, **Provider access** / "Anbieter-Zugriff") exposes it a
 an "All providers (incl. future)" switch with a nested **"incl. groups"** checkbox (enabled only
 while the switch is ticked), a checkbox per connected account and per vendor account group
 and, for each ticked entry, an "Override prefix" toggle with a prefix field whose
-hint states that empty means no prefix. Accounts shared with the creator are offered
-too, each labelled with its owner's name; the list is the creator's own, managed and
-member accounts, so it can offer an account the token's principal cannot actually reach,
-which is why the save-time check and the grant, not the form, are the gates. The
-service-token form offers the same list, on create and on edit (§11.6). The whole section is hidden while the
+hint states that empty means no prefix. Shared accounts are labelled with their
+owner's name. Every usage editor loads the selected identity's usable accounts
+([§4.7](#47-usage-selection-lists)); the service-token form passes its service ID,
+on create and on edit (§11.6). The whole section is hidden while the
 master flag is off, and the field is then left out of the request so an edit
 cannot disturb a stored policy ([API surface: token vendor
 access](../reference/api-surface.md#token-vendor-access)).
@@ -3765,8 +3801,10 @@ The throttle is per process and forgotten at restart, which at worst repeats one
 - **Portal.** Groups are managed on the **"Anbieter" / "Providers"** page next to the accounts
   (`VendorAccountGroupsSection.tsx`): create, rename, enable or disable, delete; set the prefix (the vendor is fixed after
   create); three threshold fields with a hint that each applies only where the account reports that category; a member
-  list with reorder, add from the accounts of the same vendor the user can reach (shared ones labelled with their owner)
-  and remove. The token editor lists groups with the account checkbox pattern and the nested "incl. groups" checkbox
+  list with reorder, add from the usable accounts of the same vendor
+  ([§4.7](#47-usage-selection-lists), shared ones labelled with their owner) and remove.
+  Existing members remain visible with their status and can be removed after they lose reach;
+  they are not offered as new candidates. The token editor lists groups with the account checkbox pattern and the nested "incl. groups" checkbox
   (`TokenList.tsx`, §11.1).
 - **Member states.** `GET /api/portal/vendor-account-groups[/{id}]`
   ([API surface](../reference/api-surface.md#vendor-account-groups)) renders each member as `active` (the one routing

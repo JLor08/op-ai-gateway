@@ -179,6 +179,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     const byId = (id: string) => accounts.find((a) => a.id === id) ?? accounts[0];
     const fakeApi = {
       vendorAccounts: vi.fn(async () => ({ data: accounts })),
+      usableVendorAccounts: vi.fn(async () => ({ data: [] })),
       createVendorAccount: vi.fn<PortalApi['createVendorAccount']>(async () => accounts[0]),
       updateVendorAccount: vi.fn<PortalApi['updateVendorAccount']>(
         opts.updateVendorAccount ??

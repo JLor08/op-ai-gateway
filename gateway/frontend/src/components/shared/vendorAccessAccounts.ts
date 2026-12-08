@@ -16,14 +16,9 @@ import { isValidModelPrefix, normalizeModelPrefix } from './vendorInputs';
 // covered by `all`, a SHARED one only by its explicit per-account entry (spec
 // 2026-10-15 sections 2.3 and 8).
 //
-// The account list api.vendorAccounts() is own ∪ managed ∪ member, rendered FOR the
-// viewer, and a row cannot say whether the TOKEN's principal can route to the
-// account: a co-manager who is also provisioned into the account's resource group
-// reads the management view (the widest tier), the same row a co-manager who is
-// not reads. So the rule below declines only what is CERTAINLY not reachable (an
-// account that is shared with nobody) and offers the rest; the save-time check
-// (an unreachable id is a 400 portal.token_vendor_access_invalid) and the routing
-// grant, re-evaluated on every request, remain the gate.
+// The usable-account endpoint applies routing reach for the selected user or service
+// before returning minimal rows (share_level withheld). is_owner still distinguishes
+// a user's own accounts. Save-time checks and routing re-evaluate the live grant.
 
 export type VendorTokenPrincipal = 'user' | 'service';
 
@@ -32,15 +27,14 @@ type Offerable = Pick<VendorAccount, 'share_level' | 'is_owner'>;
 /**
  * Splits the viewer's account list into what a token of `principal` may opt into:
  * `own` (the accounts the token's own user owns, which `all` covers) and `shared`
- * (everything else that could be reached through a resource group). List order is
+ * (the accounts reached through a resource group). List order is
  * kept.
  *
  *   - user token: the principal is the owning user, so an own account is `own`
  *     whatever its level, and anybody else's account is `shared` unless its level
  *     is `none` (a member's minimal row withholds the level, which is not `none`).
- *   - service token: a service owns nothing, so there is no `own`; every account is
- *     `shared` for it, even the creator's own, but an account at level `none` is
- *     shared with nobody and grants a service nothing.
+ *   - service token: a service owns nothing, so every minimal row returned for its
+ *     identity is `shared`. A non-minimal row at level `none` remains excluded.
  */
 export function offerableVendorAccounts<T extends Offerable>(
   accounts: readonly T[],

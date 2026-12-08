@@ -4602,6 +4602,51 @@ paths:
               schema: { $ref: '#/components/schemas/VendorAccount' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '409': { $ref: '#/components/responses/VendorAccountsUnavailable' }
+  /api/portal/vendor-accounts/usable:
+    get:
+      tags: [portal]
+      summary: List usable vendor accounts for the user or a managed service
+      description: >
+        Selection options for token/chat-session policies and provider-group
+        members, separate from the management list. Uses the selected identity's
+        routing grant, active status and enabled subscriptions. The current token
+        policy, temporary usage limits, cooldowns and model coverage do not filter
+        options. A service_id requires that service's token-management permission
+        before enumerating its accounts; the caller's personal reach never widens
+        the service's options. Rows use the minimal member view of VendorAccount,
+        with is_owner relative to the selected identity (always false for a service)
+        and shared_by empty for the owner. No management metadata or credentials.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - in: query
+          name: service_id
+          required: false
+          schema: { type: string, minLength: 1 }
+          description: Service whose token-management permission the caller holds; absent selects the caller's user identity.
+      responses:
+        '200':
+          description: The usable accounts, own first then shared in ID order; data is empty when none are available.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/VendorAccount' }
+                  unavailable_account_ids:
+                    type: array
+                    items: { type: string }
+                    description: Still-granted IDs temporarily excluded by account status or the subscriptions switch; preserve saved entries without offering these as new choices. Deleted or revoked accounts are absent.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404':
+          description: service.not_found for an empty, unknown or unauthorized service ID.
+        '405':
+          description: Method not allowed (Allow GET).
+        '409': { $ref: '#/components/responses/VendorAccountsUnavailable' }
+        '500':
+          description: vendor_account.list_failed when the account list cannot be read.
   /api/portal/vendor-accounts/enabled:
     get:
       tags: [portal]

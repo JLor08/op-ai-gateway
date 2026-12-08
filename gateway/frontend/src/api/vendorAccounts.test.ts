@@ -38,6 +38,45 @@ describe('vendorAccountsApi', () => {
     expect(resp.data).toEqual([{ id: 'va_1' }]);
   });
 
+  it('lists usable accounts for the current identity separately from management', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(
+        jsonResponse({ data: [{ id: 'va_usable' }], unavailable_account_ids: ['disabled'] }),
+      );
+    const resp = await createPortalApi(fetcher).usableVendorAccounts();
+    expect(fetcher).toHaveBeenCalledWith('/api/portal/vendor-accounts/usable', {
+      headers: {},
+      credentials: 'include',
+    });
+    expect(resp.data).toEqual([{ id: 'va_usable' }]);
+    expect(resp.unavailable_account_ids).toEqual(['disabled']);
+  });
+
+  it('URL-encodes the service identity when listing usable accounts', async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ data: [] }));
+    await createPortalApi(fetcher).usableVendorAccounts('svc/a &b');
+    expect(fetcher.mock.calls[0][0]).toBe(
+      '/api/portal/vendor-accounts/usable?service_id=svc%2Fa%20%26b',
+    );
+  });
+
+  it('keeps an explicit empty service identity distinct from the caller identity', async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ data: [] }));
+    await createPortalApi(fetcher).usableVendorAccounts('');
+    expect(fetcher.mock.calls[0][0]).toBe('/api/portal/vendor-accounts/usable?service_id=');
+  });
+
+  it('propagates usable-account failures without fetching management accounts', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(
+        jsonResponse({ error: { code: 'portal.forbidden', message: 'forbidden' } }, 403),
+      );
+    await expect(createPortalApi(fetcher).usableVendorAccounts('svc_denied')).rejects.toThrow();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('POSTs the create body, including the write-only api_key, as JSON', async () => {
     const fetcher = vi.fn().mockResolvedValue(jsonResponse({ id: 'va_1' }, 201));
     const api = createPortalApi(fetcher);

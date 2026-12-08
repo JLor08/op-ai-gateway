@@ -44,13 +44,8 @@ const unsharedForeign = (id: string): Row => ({
 
 const ids = (rows: Row[]) => rows.map((row) => row.id);
 
-// Spec 2026-10-15 section 8: the per-token opt-in names an account the token's
-// PRINCIPAL can route to. The list rows are rendered for the VIEWER, so the DTO
-// can never prove reach for a co-manager (a co-manager who is also provisioned
-// into the account's resource group reads the management view, the widest tier,
-// exactly like a co-manager who is not): the picker therefore declines only
-// what is certainly not reachable, and the backend save check plus routing stay
-// the gate.
+// The usable endpoint has already checked principal reach; this helper splits
+// own/shared rows and also tolerates management-shaped rows for legacy callers.
 describe('offerableVendorAccounts', () => {
   describe('for a user token (the owning user is the principal)', () => {
     it('splits the caller own accounts from the accounts shared with them, keeping the list order', () => {
@@ -67,15 +62,15 @@ describe('offerableVendorAccounts', () => {
     });
 
     it('offers an own account at every share level, including the unshared one', () => {
-      const rows = [own('n', 'none'), own('s', 'shared'), own('f', 'full')];
-      expect(ids(offerableVendorAccounts(rows, 'user').own)).toEqual(['n', 's', 'f']);
+      const rows = [own('n', 'none'), own('s', 'shared'), own('f', 'full'), own('minimal', '')];
+      expect(ids(offerableVendorAccounts(rows, 'user').own)).toEqual(['n', 's', 'f', 'minimal']);
     });
 
     it('offers a member (routing-reachable) account', () => {
       expect(ids(offerableVendorAccounts([member('m')], 'user').shared)).toEqual(['m']);
     });
 
-    it('offers a co-managed account too: the DTO cannot tell a co-manager who is also a member from one who is not', () => {
+    it('accepts a co-managed account already confirmed usable by the endpoint', () => {
       expect(
         ids(
           offerableVendorAccounts([comanaged('c', 'shared'), comanaged('d', 'full')], 'user')

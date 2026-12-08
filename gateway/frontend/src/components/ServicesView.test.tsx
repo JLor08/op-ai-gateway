@@ -105,8 +105,7 @@ function makeServiceToken(overrides: Partial<ServiceTokenDTO> = {}): ServiceToke
   };
 }
 
-// A vendor account as api.vendorAccounts() renders it FOR the caller (an own
-// account by default; the shared-account tests override is_owner/share_level).
+// A vendor account returned for the selected service identity.
 function makeVendorAccount(overrides: Partial<VendorAccount> = {}): VendorAccount {
   return {
     id: 'acc_a',
@@ -149,7 +148,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // alongside a plain model in the SAME list (Task 8).
       models?: ModelOption[];
       // The vendor-accounts master flag (off by default, like the prop) and the
-      // account list api.vendorAccounts() resolves with (the CREATOR's view).
+      // usable account list api.usableVendorAccounts(serviceId) resolves with.
       vendorAccountsEnabled?: boolean;
       vendorAccounts?: VendorAccount[];
     } = {},
@@ -194,7 +193,17 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       leaveServiceResourceGroup: vi.fn(async () => ({ ok: true })),
       // The token create dialog's vendor-access picker (#183 sharing): only
       // fetched while the master flag is on.
-      vendorAccounts: vi.fn(async () => ({ data: opts.vendorAccounts ?? [] })),
+      usableVendorAccounts: vi.fn(async () => ({ data: opts.vendorAccounts ?? [] })),
+      vendorAccounts: vi.fn(async () => ({
+        data: [
+          makeVendorAccount({
+            id: 'management',
+            name: 'Management only',
+            is_owner: false,
+            share_level: 'shared',
+          }),
+        ],
+      })),
     };
     Object.assign(fakeApi, opts.overrides ?? {});
 
@@ -348,7 +357,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         serviceResourceGroups: vi.fn(async () => [] as ServiceResourceGroup[]),
         joinServiceResourceGroup: vi.fn(async () => ({ ok: true })),
         leaveServiceResourceGroup: vi.fn(async () => ({ ok: true })),
-        vendorAccounts: vi.fn(async () => ({ data: [] as VendorAccount[] })),
+        usableVendorAccounts: vi.fn(async () => ({ data: [] as VendorAccount[] })),
       };
       render(
         <ToastProvider>
@@ -1363,7 +1372,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       });
 
       expect(createDialog.queryByText(t.tokenVendorAccessLabel)).not.toBeInTheDocument();
-      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
+      expect(fakeApi.usableVendorAccounts).not.toHaveBeenCalled();
       fireEvent.click(createDialog.getByRole('button', { name: t.serviceTokenCreate }));
       await waitFor(() => expect(fakeApi.createServiceToken).toHaveBeenCalled());
       expect(createBody(fakeApi).vendor_access).toBeUndefined();
@@ -1377,10 +1386,12 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       });
       fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
       await screen.findByRole('button', { name: t.serviceTokenCreate });
-      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
+      expect(fakeApi.usableVendorAccounts).not.toHaveBeenCalled();
 
       fireEvent.click(screen.getByRole('button', { name: t.serviceTokenCreate }));
-      await waitFor(() => expect(fakeApi.vendorAccounts).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(fakeApi.usableVendorAccounts).toHaveBeenCalledWith('svc_lazy'));
+      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
+      expect(screen.queryByRole('checkbox', { name: 'Management only' })).not.toBeInTheDocument();
     });
 
     it('offers the shared accounts, not an unshared own one, and has no all switch', async () => {
@@ -1513,7 +1524,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     it('creates without vendor access, and still opens the dialog, when the account list could not be loaded', async () => {
       const { fakeApi, createDialog } = await openCreateDialog({
         overrides: {
-          vendorAccounts: vi.fn(async () => {
+          usableVendorAccounts: vi.fn(async () => {
             throw new Error('network down');
           }),
         },
@@ -1522,6 +1533,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       await waitFor(() => expect(fakeApi.createServiceToken).toHaveBeenCalled());
       expect(createBody(fakeApi).vendor_access).toBeUndefined();
+      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
     });
 
     it('shows the specific toast when the backend refuses an unreachable account', async () => {
@@ -1568,7 +1580,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         confirmDialog.getByText(t.serviceTokenRotateKeepsVendorAccess, { exact: false }),
       ).toBeInTheDocument();
       expect(confirmDialog.queryByRole('group')).not.toBeInTheDocument();
-      expect(fakeApi.vendorAccounts).not.toHaveBeenCalled();
+      expect(fakeApi.usableVendorAccounts).not.toHaveBeenCalled();
       fireEvent.click(confirmDialog.getByRole('button', { name: t.tokenRotateConfirm }));
 
       await waitFor(() =>

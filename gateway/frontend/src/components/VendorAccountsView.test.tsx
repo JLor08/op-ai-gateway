@@ -183,6 +183,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     const accounts = opts.accounts ?? [makeVendorAccount()];
     const fakeApi = {
       vendorAccounts: vi.fn(async () => ({ data: accounts })),
+      usableVendorAccounts: vi.fn(async () => ({ data: [] })),
       createVendorAccount: vi.fn<PortalApi['createVendorAccount']>(
         opts.createVendorAccount ??
           (async (body: CreateVendorAccountRequest) =>

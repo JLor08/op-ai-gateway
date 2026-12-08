@@ -75,7 +75,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       myProjects: vi.fn(async () => []),
       serverModels: vi.fn(async () => []),
       updateChatSettings: vi.fn(),
-      vendorAccounts: vi.fn(async () => ({ data: [] })),
+      usableVendorAccounts: vi.fn(async () => ({ data: [] })),
       vendorAccountGroups: vi.fn(async () => ({ groups: opts.groups ?? [makeGroup()] })),
     };
     render(
@@ -170,9 +170,10 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       const { fakeApi, updated } = renderTokenList({ tokens: [token] });
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionEdit }));
       await screen.findByRole('checkbox', { name: 'Claude pool' });
+      fireEvent.click(screen.getByRole('checkbox', { name: t.tokenVendorAccessAll }));
       fireEvent.click(screen.getByRole('button', { name: t.tokenActionSave }));
       await waitFor(() => expect(fakeApi.updateToken).toHaveBeenCalled());
-      expect(updated[0].vendor_access).toEqual({ all: false, accounts: [] });
+      expect(updated[0].vendor_access).toEqual({ all: true });
     });
 
     it('does not fetch or show groups while the flag is off', () => {

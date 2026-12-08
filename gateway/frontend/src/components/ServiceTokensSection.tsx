@@ -124,7 +124,7 @@ export function ServiceTokensSection({
     | 'rotateServiceToken'
     | 'serviceTokens'
     | 'updateServiceToken'
-    | 'vendorAccounts'
+    | 'usableVendorAccounts'
   >;
   service: PortalService;
   models: ModelOption[];
@@ -185,12 +185,9 @@ export function ServiceTokensSection({
   const tokenOverrideRowsInvalid = overrideRowsInvalid(tokenOverrideRows);
   // Vendor access (flag-gated, see vendorAccountsEnabled): the explicit per-account
   // opt-in. There is no `all` for a service (it owns no account, so `all` would
-  // cover nothing). vendorAccounts is the CREATOR's account list
-  // api.vendorAccounts() returns, loaded each time the dialog opens with a
-  // latest-wins guard; null = not loaded for this open (in flight or failed). It
-  // is the best the portal can offer: whether the SERVICE reaches an account is
-  // decided by its resource-group provisioning, which the list does not carry, so
-  // the backend save check (an unreachable id is a 400) and routing are the gate.
+  // cover nothing). vendorAccounts contains only active accounts the SERVICE can
+  // reach through its resource-group provisioning, loaded when the dialog opens
+  // or its service changes; null = in flight or failed, so stored entries stay intact.
   const [tokenVaEntries, setTokenVaEntries] = useState<VendorAccessEntryState[]>([]);
   const [vendorAccounts, setVendorAccounts] = useState<VendorAccount[] | null>(null);
   const vendorAccountsReqIdRef = useRef(0);
@@ -205,15 +202,20 @@ export function ServiceTokensSection({
   useEffect(() => {
     if (!tokenFormOpen || !vendorAccountsEnabled) return;
     const reqId = ++vendorAccountsReqIdRef.current;
+    let cancelled = false;
+    setVendorAccounts(null);
     api
-      .vendorAccounts()
+      .usableVendorAccounts(service.id)
       .then((resp) => {
-        if (vendorAccountsReqIdRef.current === reqId) setVendorAccounts(resp.data);
+        if (!cancelled && vendorAccountsReqIdRef.current === reqId) setVendorAccounts(resp.data);
       })
       .catch(() => {
         /* best-effort: the picker stays without options and the token is created without vendor access */
       });
-  }, [tokenFormOpen, api, vendorAccountsEnabled]);
+    return () => {
+      cancelled = true;
+    };
+  }, [tokenFormOpen, api, vendorAccountsEnabled, service.id]);
 
   // The one-time reveal (create or rotate) — empty = closed.
   const [revealedSecret, setRevealedSecret] = useState('');
