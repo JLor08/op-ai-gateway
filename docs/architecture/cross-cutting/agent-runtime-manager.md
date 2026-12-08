@@ -378,18 +378,23 @@ described in [Storage Servers §18](storage-servers.md#18-installed-binaries-the
 The manager executes exactly the verified string: `startProcess` reads the same `st.spec` that
 `Permit` checked, in the same event-loop turn, with no `LookPath` or symlink resolution in
 between; a file swapped in that window is the same time-of-check residual an allowlisted binary
-has, and every later start verifies again. The verification covers the binary and its package
+has, and every later start verifies again. The check therefore holds only while the install
+directories are writable by the agent's account and administrators alone; on Unix the agent warns
+at start about a group- or world-writable one, on Windows the operator must set the ACL
+([Storage Servers §18](storage-servers.md#18-installed-binaries-the-local-opt-in)). The verification covers the binary and its package
 directory, nothing more: `spec.Env` (`LD_LIBRARY_PATH`, `LD_PRELOAD`, `DYLD_*`) and a spec-set
 `work_dir` (on the Windows DLL search path) can still make the process load other code, exactly
 as for an allowlisted binary.
 
 **The event-loop bound.** `Permit` runs on the manager's event loop, and so does the
-verification. The ledger caches each file's hash by (file identity, size, mtime) and its prewarm
+verification. The ledger caches each file's hash by (file identity, size, mtime, and on Linux and
+macOS the inode change time) and its prewarm
 goroutine (woken at start, on every ledger change and every 10 minutes, binary packages only)
 keeps the cache hot, so a start normally costs a few `stat` calls per package file. A cold cache,
 a file just replaced or a start racing the first prewarm, hashes the package **once, on the
-loop**: correctness first, bounded by one package's bytes. A WSL spec never consults the
-verifier.
+loop**: correctness first, bounded by one package's bytes. Meanwhile every other loop command
+waits (`ResolveAddress`, `Status`, `BinariesInUse`), so request routing on the agent stalls for
+that long. A WSL spec never consults the verifier.
 
 **Binary inventory.** With the opt-in on, the inventory's entries are the allowlist plus the
 ledger's executable files under the install binaries directory (see

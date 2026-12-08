@@ -572,7 +572,7 @@ the synchronous server reconcile, alongside the `op-gw-rpc` pass.
   `listen_port` only. Grants are deduplicated (several copies of one target share one) and
   sorted, so the desired policy is stable; the drift check accepts exactly those rules
   and the managed description, nothing else.
-- **Which copies need a rule (R42).** Copies **on the mesh path**: both servers
+- **Which copies need a rule.** Copies **on the mesh path**: both servers
   NetBird-enabled with a tracking group and a known mesh address (the cluster rule), and a
   storage server whose listener is reachable. A copy on the LAN path, or whose servers are
   gone, gets none. A copy needs its rule while it is `queued` or `running`, and for
@@ -581,7 +581,7 @@ the synchronous server reconcile, alongside the `op-gw-rpc` pass.
   the job's finish. The pass reads active copies without a row cap and the finished ones with a
   store query of their own (`StorageCopyJobsFinishedSince`: kind `copy`, started, finished
   since the cut-off), so a long-running copy is never dropped by a newest-first limit.
-- **Fallback and triggers (R43).** For an active copy whose fresh derivation fails (the
+- **Fallback and triggers.** For an active copy whose fresh derivation fails (the
   listener's port is missing, or a server lost its mesh address), the pass falls back to the
   copy's last good mesh derivation for up to the 5-minute `CopyDerivationGrace`, so a
   one-sample blip does not delete the rule under a running copy; after the grace the rule

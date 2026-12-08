@@ -1086,7 +1086,9 @@ sequenceDiagram
    order and re-hashes a changed file once. The target retries connection errors, `5xx` and an
    unknown grant (the policy or document is not in force yet) with a backoff of 2 s to 30 s for 5
    minutes, resumes from the checkpointed hash state, and refuses a file that does not match the
-   gateway's manifest.
+   gateway's manifest. A source endpoint a later document changes (the listener switched to TLS,
+   a new address or port) is adopted by a queued or running job at its next attempt, after the
+   target's plaintext and certificate checks.
 5. **Install.** A binary's archive is extracted into staging and must equal the document's listing;
    the tree is then renamed onto `<install_binaries_dir>/<name>/<version>/` or
    `<install_models_dir>/<category>/<name>/`, recorded in the install ledger as pending before
@@ -1126,7 +1128,7 @@ sequenceDiagram
     POL->>LED: VerifyInstalledBinary(path)
     LED->>LED: canonical path, same file and directories as recorded, not being deleted
     LED->>LED: package tree: no unlisted file or link, names byte-exact
-    LED->>LED: every file: regular, recorded size, SHA-256 (cache by identity, size, mtime; miss hashes)
+    LED->>LED: every file: regular, recorded size, SHA-256 (cache by identity, size, mtime, ctime on Unix; miss hashes)
     LED-->>POL: installed, verified (or failed with a class)
     POL->>POL: RPC member and work_dir rules (package directory trusted like an allowlisted binary's)
     POL-->>MGR: nil, or not_permitted naming runtime_allow_installed_binaries
@@ -1140,7 +1142,8 @@ sequenceDiagram
    not be marked for deletion.
 3. **Verify the whole package.** The tree holds only the recorded files (an unlisted real
    directory is allowed), and every file, the binary and each library beside it, has its recorded
-   size and SHA-256. A cache miss hashes the package on the loop.
+   size and SHA-256. A cache miss hashes the package on the loop, and other loop commands
+   (request routing included) wait meanwhile.
 4. **Start or refuse.** A verified binary goes on through the unchanged member and work-directory
    rules and is executed verbatim in the same loop turn. A failed verification puts the spec in
    `not_permitted` with `runtime: installed binary failed verification

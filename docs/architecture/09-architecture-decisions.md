@@ -15568,9 +15568,9 @@ search order, `$ORIGIN` in an ELF `RPATH`).
   directories as recorded, `.exe` on Windows), its package is not being deleted, the package tree
   holds no unlisted file, link or special file (names compared byte for byte), and **every**
   recorded file, the binary and each library beside it, has the recorded size and SHA-256. The
-  check runs on every start. Hashes are cached by file identity, size and mtime and kept warm
-  by a prewarm goroutine, but a cache miss inside `Permit` hashes the package: correctness
-  first.
+  check runs on every start. Hashes are cached by file identity, size and mtime (and on Linux
+  and macOS the inode change time, which userland cannot set back) and kept warm by a prewarm
+  goroutine, but a cache miss inside `Permit` hashes the package: correctness first.
 - **Refusals name the setting, never a path.** A failed verification is `not_permitted` with
   `runtime_allow_installed_binaries` and a reason class (`file missing`, `file changed`,
   `unexpected file`).
@@ -15580,7 +15580,8 @@ search order, `$ORIGIN` in an ELF `RPATH`).
 - **Deletion goes through the same ledger.** Whoever manages the AI server may delete an
   installed package; the agent marks the record before it asks the runtime what is in use (so a
   racing start is refused), refuses while an instance runs a binary of the package, removes only
-  the ledger's byte-exact names and leaves foreign files alone.
+  the ledger's byte-exact names inside the very package directory it checked, and leaves foreign
+  files alone.
 
 **Rejected:**
 
@@ -15602,9 +15603,17 @@ changed, missing or planted file in its package refuses the next start. The oper
 enabling it that a compromised gateway, which already chooses argv for allowlisted binaries,
 can then also choose which catalogued package runs. `spec.Env` (`LD_*`, `DYLD_*`) and a
 gateway-set `work_dir` remain levers for an installed binary exactly as for an allowlisted one. A
-cold-cache start hashes one package on the runtime's event loop. Files a binary writes into its
-own package directory make its next start fail, and a renamed or case-changed file is refused
-(fail closed). Accepted residuals are listed in
+cold-cache start hashes one package on the runtime's event loop, and request routing on that
+agent waits meanwhile. Files a binary writes into its own package directory make its next start
+fail, and a renamed or case-changed file is refused (fail closed). The verification checks the
+disk at the moment of the start, so it holds only while **the install directories are writable
+by the agent's account and administrators alone**: a local writer could swap a verified file
+between the check and the exec (or the load of a library), and this verify-to-exec window is an
+accepted residual. That is an operator duty: the agent warns at start about a group- or
+world-writable install directory on Unix and reads no ACLs on Windows, where the operator must
+set them. Staged copy bytes are not re-read before a model is renamed into place, which rests on
+the same boundary. A model package's deletion is not refused while an instance uses it: runtime
+specs reference model files only in free-form arguments, which the agent does not parse. Accepted residuals are listed in
 [Risks §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances). Builds on
 [ADR-131](#adr-131--server-roles-and-the-per-role-infrastructure-rule) (the delete is an
 `authorizeServer` right on the AI side),
