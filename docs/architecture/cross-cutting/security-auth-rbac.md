@@ -968,13 +968,22 @@ management (`ManageableUserIDs`) and every resource type below.
 `can_manage_storage_servers`). The AI-side choke point above stays
 `authorizeServer`, which now also requires the `ai` role; `authorizeStorageServer`
 is its storage twin and `authorizeServerView` admits a holder of any carried
-role. Server **infrastructure** (update, admin-group links, delete, energy
+role. The view gate serves only read-only server surfaces (the server DTO, ping,
+telemetry and hardware, the agent-token status); everything AI-side behind a server
+stays on `authorizeServer`, including the runtime status and runtime log streams,
+benchmark status and events and the running-benchmark list, so a storage-only manager
+of a dual-role server gets the stranger's 404 there (and subscribing to a log stream,
+which switches the agent's log output on, is never open to them). Server **infrastructure** (update, admin-group links, delete, energy
 config, agent-token generate/revoke, NetBird key, certificate and HTTPS-switch
 overrides, resource-group membership, role changes) goes through
 `authorizeServerInfra`: the caller needs the right of **every** role the server
 carries, otherwise 404 when none is held (no existence leak) or
-`403 server.role_right_missing` when only some are. Owners and `system` always
-pass, and an `ai`-only server behaves exactly as before
+`403 server.role_right_missing` when only some are (agent-token generate and
+revoke answer it like every other infrastructure endpoint). A role change also
+refuses removing a role that is in use with `409 server.role_in_use`: `ai` while the
+server has applications, `storage` while the server is the source of a queued or
+running storage job (an upload, import or package delete, or a copy it serves).
+Owners and `system` always pass, and an `ai`-only server behaves exactly as before
 ([Storage Servers §2](storage-servers.md#2-rights),
 [ADR-131](../09-architecture-decisions.md#adr-131--server-roles-and-the-per-role-infrastructure-rule)).
 Storage-access provisions on a resource group are a separate set that needs the
@@ -999,8 +1008,11 @@ never a request error). The job records the initiating user. **Cancel** is open 
 storage manager (`authorizeStorageManage`) **or** any caller who passes `authorizeServer` on the
 target; others get the source's `404`, or `403 storage.manage_forbidden` for a viewer. The
 server-scope job list is behind `authorizeServer` of the target, and a caller who cannot see
-the source's catalog gets a **reduced** job (no source id, no snapshot files or hashes, no
-free-text error). On the wire a copy is authorized per job: the storage listener checks, in
+the source's catalog gets a **reduced** job (no source id, no source package id, no
+snapshot files or hashes, no free-text error). The storage-scope job list of a server
+lists only the jobs whose source it is; a copy **onto** a dual-role server from another
+storage server is an AI-side job and appears only in that server-scope list, so a
+storage-side manager never reads a hidden source's catalog data through it. On the wire a copy is authorized per job: the storage listener checks, in
 order, that the grant exists and has not expired, that the bearer hashes to the job's
 `secret_sha256` (constant time), that the remote IP is one of the grant's `requester_addrs`,
 and that the file is still what the grant says; the secret is sealed at rest on the gateway
@@ -1036,7 +1048,7 @@ The security summary of the storage-server feature
 | A manipulated file at the storage server or in transit | The target verifies every file against the gateway catalog's SHA-256 before it becomes visible; the storage agent re-checks before serving; a binary's extraction must reproduce the catalogued listing exactly |
 | Path traversal through names or archive entries | Names are single validated segments; final paths are computed by the agent from its own config; archives are validated at ingest and again at extraction through an `os.Root` |
 | The gateway alone makes a new binary run | Impossible without the agent-local `runtime_allow_installed_binaries` opt-in, which no document can carry ([ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)) |
-| An installed binary, or a shared library or DLL beside it, is swapped or a file is planted later | The ledger hashes of **every** file of the package are checked before every start, and an unlisted file or link in the package refuses it |
+| An installed binary, or a shared library or DLL beside it, is swapped or a file is planted later | The ledger hashes of **every** file of the package are checked before every start, and an unlisted file or link in the package refuses it. Precondition: the install directories are writable only by the agent's account; on Unix the agent warns at startup when one is group- or world-writable, on Windows the operator must set the ACL |
 | A forged install ledger | The ledger lives beside the runtime cache, never inside an install or storage directory (`Validate` refuses such a layout), mode `0600`; a corrupt ledger permits nothing |
 | A delete removes a file the agent did not install | The agent removes only the ledger's byte-exact names, through an `os.Root`, never through a link |
 | Hugging Face token leak | The token exists only on the storage server, as the value of an environment variable the agent configuration names |
