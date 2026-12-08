@@ -15207,9 +15207,11 @@ flag for everything would let an AI-server co-manager reach storage hosts.
   HTTPS-switch overrides, resource-group membership and role changes use
   `authorizeServerInfra`. A caller holding none of the carried rights gets 404;
   one holding some gets `403 server.role_right_missing`.
-- **Removing `ai` is guarded.** `PUT /api/portal/servers/{id}/roles` refuses with
-  `409 server.role_in_use` while the server has applications; an empty or unknown
-  role list is `400 server.roles_empty` / `server.role_unknown`.
+- **Removing a role in use is guarded.** `PUT /api/portal/servers/{id}/roles` refuses
+  with `409 server.role_in_use` when it removes `ai` while the server has applications,
+  or `storage` while the server is the source of a queued or running storage job (its
+  jobs would drop out of the agent's document and fail only on their timeouts); an
+  empty or unknown role list is `400 server.roles_empty` / `server.role_unknown`.
 
 **Rejected:**
 

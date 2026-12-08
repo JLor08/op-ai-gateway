@@ -90,8 +90,11 @@ installation behaves exactly as before.
 | `UpdateServerRoles` (`PUT /api/portal/servers/{id}/roles`) | The only later writer. The full-row `UpdateAIServer` never writes `roles`, so an unrelated edit cannot change them. |
 
 `PUT .../roles` takes `{"roles":[...]}` and answers the server DTO.
-Removing `ai` from a server that still has applications is refused with
-`409 server.role_in_use`; an empty list is `400 server.roles_empty`, a name
+Removing a role that is still in use is refused with `409 server.role_in_use`:
+`ai` while the server still has applications, `storage` while the server is the
+source of a queued or running storage job (an upload, import or package delete, or
+a copy it serves), because those jobs would drop out of its agent's transfer
+document at once and fail only on their timeouts. An empty list is `400 server.roles_empty`, a name
 outside the vocabulary `400 server.role_unknown`. A server whose roles are
 `storage` only is not an AI server: the AI listing, routing and application
 surfaces do not offer it, and `GET /api/portal/storage-servers` lists the
@@ -683,9 +686,14 @@ storage.invalid_limit`) lists the jobs of the server newest first, each with
 `id`, `kind`, `state`, `initiated_by(_name)`, `source_server_id`,
 `target_server_id`, `package_id`, `error_code`, `error_message`, `package` (the
 snapshot), `bytes_total`, `created_at`, `started_at`, `finished_at` and, while
-running, `progress`. A server's list holds the jobs whose source or target it is; a copy
-job is listed on both. A `delete_installed` job is never in this storage-scope list: it has no
-source and belongs to the AI server, whose installed-package view shows it.
+running, `progress`. A server's list holds only the jobs whose **source** it is (filtered in
+the store, `StorageJobsBySource`, so `limit` counts listed jobs only): its uploads, imports and
+package deletes, and the copies it serves. Jobs that only **target** the server are AI-side
+operations of a dual-role server and are not in this storage-scope list: a copy onto it is
+listed in the server-scope list behind the AI gate, reduced when the caller cannot see the
+source ([§16.5](#165-outcomes-cancel-and-progress)), and a `delete_installed` job (it has no
+source) is shown by the installed-package view. Listing them here would hand a storage-side
+manager a hidden source's id, files, hashes and Hugging Face origin.
 
 **Progress** is volatile: the gateway keeps the newest report of each running job
 in a registry in memory (`phase`, `bytes_done`, `bytes_total`, `rate_bps`,
@@ -1060,8 +1068,11 @@ both servers. Deleting the package cancels its queued and running copies with
 
 **Progress and lists.** `GET /api/portal/servers/{id}/storage-jobs` (`active=1`, `limit` as in
 [§12](#12-ingest-jobs-progress-and-history), gate `authorizeServer`, so whoever sees the AI
-server sees the copies onto it) lists the copy jobs **onto** a server; a storage server's
-own list also holds the copies it is the source of. The portal's **Kopieren** dialog
+server sees the copies onto it) lists the copy jobs **onto** a server; the source storage
+server's own storage-scope list ([§12](#12-ingest-jobs-progress-and-history)) holds the copies
+it serves. A copy therefore appears once on each side: in the source's storage job list and in
+the target's **Kopien und Installationen** view, never in the target's storage-scope list, even
+when the target also carries the `storage` role. The portal's **Kopieren** dialog
 (`CopyPackageDialog`, opened from the catalog of a ready package) lists the targets with their
 verdicts and queues the copies; the target server's job section shows them with live progress,
 and a copy job is a "Kopier-Job" in both lists.
@@ -1070,7 +1081,8 @@ and a copy job is a "Kopier-Job" in both lists.
 source's catalog gets a reduced job in the server-scope list: `id`, `kind`, `state`,
 `progress`, `error_code` (not the free-text message, which may name an address or path),
 timestamps, `initiated_by`, the target id, `bytes_total` and the package's
-`kind`, `category`, `name` and `version` are kept; `source_server_id` is blank and the
+`kind`, `category`, `name` and `version` are kept; `source_server_id` and `package_id` are
+blank and the
 snapshot's files, hashes, Hugging Face origin and archive manifest are dropped, because they
 are storage-side data. A caller who can see the source gets the full job. The current file
 name in the live progress is kept (it lands in the target's own install directory).
