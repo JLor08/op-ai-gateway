@@ -17,6 +17,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
@@ -73,13 +74,20 @@ type Server struct {
 	installMu sync.Mutex // see installLocked
 	space     *diskspace.Reservations
 	closing   atomic.Bool
-	wg        sync.WaitGroup // finalize goroutines
+	wg        sync.WaitGroup // finalize, import, list and discard goroutines
+	ctx       context.Context
+	cancel    context.CancelFunc // cancelled by Close: aborts downloads, lists, hashing
+	hf        *hfClient
+	importSem chan struct{} // MaxConcurrent transferring imports
+	listSem   chan struct{} // hfMaxListsInFlight running list requests
 
 	mu       sync.Mutex
 	firstSet bool                          // the first document has been applied
 	jobIDs   map[string]struct{}           // upload/import jobs of the last document
 	jobs     map[string]transfer.JobReport // delete outcomes of jobs still in the document
 	uploads  map[string]*uploadSession     // upload sessions of the document
+	imports  map[string]*hfImportJob       // Hugging Face imports of the document
+	lists    map[string]*hfList            // Hugging Face list requests of the document
 
 	scanMu   sync.Mutex // one rescan at a time: an older scan never overwrites a newer one
 	invMu    sync.Mutex
@@ -111,18 +119,37 @@ func New(opts Options) (*Server, error) {
 	if opts.volumeOf == nil {
 		opts.volumeOf = diskspace.VolumeOf
 	}
+	concurrent := opts.MaxConcurrent
+	if concurrent < 1 {
+		concurrent = 2
+	}
+	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		opts:    opts,
-		jobIDs:  map[string]struct{}{},
-		jobs:    map[string]transfer.JobReport{},
-		uploads: map[string]*uploadSession{},
-		space:   diskspace.NewReservations(opts.freeSpace, opts.volumeOf),
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
+		opts:      opts,
+		jobIDs:    map[string]struct{}{},
+		jobs:      map[string]transfer.JobReport{},
+		uploads:   map[string]*uploadSession{},
+		imports:   map[string]*hfImportJob{},
+		lists:     map[string]*hfList{},
+		space:     diskspace.NewReservations(opts.freeSpace, opts.volumeOf),
+		ctx:       ctx,
+		cancel:    cancel,
+		hf:        newHFClient(opts.HFEndpoint, opts.HFTokenEnv),
+		importSem: make(chan struct{}, concurrent),
+		listSem:   make(chan struct{}, hfMaxListsInFlight),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+	if n := opts.hooks.hfCheckpointEvery; n > 0 {
+		s.hf.checkpointEvery = n
+	}
+	if d := opts.hooks.hfIdle; d > 0 {
+		s.hf.idle = d
 	}
 	var err error
 	if opts.BinariesDir != "" {
 		if s.bin, err = openStorageRoot(opts.BinariesDir); err != nil {
+			cancel()
 			return nil, err
 		}
 	}
@@ -131,6 +158,7 @@ func New(opts Options) (*Server, error) {
 			if s.bin != nil {
 				_ = s.bin.Close()
 			}
+			cancel()
 			return nil, err
 		}
 	}
@@ -156,14 +184,16 @@ func openStorageRoot(dir string) (*os.Root, error) {
 	return r, nil
 }
 
-// Close stops the listener, aborts running archive inspections (a restart
-// finalizes them again; staging is kept), waits for finalizers, stops the
-// rescan loop and closes the roots. It is idempotent.
+// Close stops the listener, aborts running archive inspections, downloads,
+// list requests and recovery hashing (a restart resumes them; staging is
+// kept), waits for those goroutines, stops the rescan loop and closes the
+// roots. It is idempotent.
 func (s *Server) Close() {
 	s.once.Do(func() {
 		s.mu.Lock()
-		s.closing.Store(true) // under mu: no finalizer is added after this
+		s.closing.Store(true) // under mu: no goroutine is added after this
 		s.mu.Unlock()
+		s.cancel()
 		s.stopListener()
 		s.mu.Lock()
 		sessions := make([]*uploadSession, 0, len(s.uploads))
@@ -217,6 +247,13 @@ func (s *Server) rescanLoop() {
 	}
 }
 
+// rootByName returns the root of a package root name (nil when that storage
+// directory is not configured).
+func (s *Server) rootByName(name string) *os.Root {
+	r, _ := s.rootFor(name)
+	return r
+}
+
 // roots returns the configured roots with their names.
 func (s *Server) roots() map[string]*os.Root {
 	m := map[string]*os.Root{}
@@ -247,11 +284,12 @@ func (s *Server) Caps() *sample.StorageCaps {
 	}
 }
 
-// Apply adopts a transfer document: it sets up new upload sessions, ends the
-// ones that left, runs the deletes not yet answered, drops outcomes of jobs
-// that left the document and manages staging hygiene. The first Apply is
-// authoritative for staging: the driver never applies before a real document
-// is held.
+// Apply adopts a transfer document: it sets up new upload sessions and
+// Hugging Face imports, ends the ones that left, starts new list requests and
+// forgets the ones that left, runs the deletes not yet answered (each under
+// the install lock), drops outcomes of jobs that left the document and
+// manages staging hygiene. The first Apply is authoritative for staging: the
+// driver never applies before a real document is held.
 func (s *Server) Apply(doc transfer.Document) {
 	var st transfer.StorageSection
 	if doc.Storage != nil {
@@ -298,6 +336,28 @@ func (s *Server) Apply(doc transfer.Document) {
 			delete(s.uploads, id)
 		}
 	}
+	wantHF := map[string]struct{}{}
+	var freshHF []transfer.HFImport
+	for _, h := range st.HFImports {
+		if _, dup := wantHF[h.JobID]; dup {
+			continue
+		}
+		if _, isUpload := wantUp[h.JobID]; isUpload {
+			continue // one job id is one job
+		}
+		wantHF[h.JobID] = struct{}{}
+		if _, held := s.imports[h.JobID]; !held {
+			freshHF = append(freshHF, h)
+		}
+	}
+	var leavingHF []*hfImportJob
+	for id, j := range s.imports {
+		if _, ok := wantHF[id]; !ok {
+			leavingHF = append(leavingHF, j)
+			delete(s.imports, id)
+		}
+	}
+	s.applyHFListsLocked(st.HFLists)
 	var todo []transfer.PackageDelete
 	for _, d := range st.Deletes {
 		if _, done := s.jobs[d.JobID]; !done {
@@ -310,12 +370,15 @@ func (s *Server) Apply(doc transfer.Document) {
 	for _, u := range leaving {
 		left[u.jobID] = struct{}{}
 	}
+	for _, j := range leavingHF {
+		left[j.jobID] = struct{}{}
+	}
 	if first {
 		s.sweepOrphanStaging(want)
 	} else {
 		for id := range prev {
 			if _, ok := want[id]; !ok {
-				if _, isUpload := left[id]; !isUpload {
+				if _, isSession := left[id]; !isSession {
 					s.removeStaging(id)
 				}
 			}
@@ -332,6 +395,12 @@ func (s *Server) Apply(doc transfer.Document) {
 		}
 		s.space.Release(u.jobID)
 	}
+	for _, j := range leavingHF {
+		s.leaveHFImport(j)
+		if j.root == nil {
+			s.removeStaging(j.jobID)
+		}
+	}
 	for _, spec := range fresh {
 		u := s.newUploadSession(spec)
 		// Decided before publishing: afterwards state is read under u.mu.
@@ -343,10 +412,21 @@ func (s *Server) Apply(doc transfer.Document) {
 			s.spawnFinalize(u)
 		}
 	}
+	for _, spec := range freshHF {
+		j := s.newHFImportJob(spec)
+		start := j.needsWorker() && s.spawnImport(j)
+		s.mu.Lock()
+		s.imports[j.jobID] = j
+		s.mu.Unlock()
+		if start {
+			go s.runImport(j)
+		}
+	}
 
 	changed := false
 	for _, d := range todo {
-		rep := s.runDelete(d)
+		var rep transfer.JobReport
+		s.installLocked(func() { rep = s.runDelete(d) })
 		s.mu.Lock()
 		s.jobs[d.JobID] = rep
 		s.mu.Unlock()
@@ -357,12 +437,12 @@ func (s *Server) Apply(doc transfer.Document) {
 	}
 }
 
-// Report returns the current job outcomes (stable order). Sessions report
-// after s.mu is released, so a busy session never stalls the lookups the
-// upload API makes under s.mu.
+// Report returns the current job outcomes and the finished list results
+// (stable order). Sessions and imports report after s.mu is released, so a
+// busy one never stalls the lookups the upload API makes under s.mu.
 func (s *Server) Report() transfer.Report {
 	s.mu.Lock()
-	jobs := make([]transfer.JobReport, 0, len(s.jobs)+len(s.uploads))
+	jobs := make([]transfer.JobReport, 0, len(s.jobs)+len(s.uploads)+len(s.imports))
 	for _, j := range s.jobs {
 		jobs = append(jobs, j)
 	}
@@ -370,16 +450,31 @@ func (s *Server) Report() transfer.Report {
 	for _, u := range s.uploads {
 		sessions = append(sessions, u)
 	}
+	imports := make([]*hfImportJob, 0, len(s.imports))
+	for _, j := range s.imports {
+		imports = append(imports, j)
+	}
+	var lists []transfer.HFListResult
+	for _, l := range s.lists {
+		if l.done {
+			lists = append(lists, l.result)
+		}
+	}
 	s.mu.Unlock()
 	now := s.opts.Now()
 	for _, u := range sessions {
 		jobs = append(jobs, u.report(now))
 	}
+	for _, j := range imports {
+		jobs = append(jobs, j.report(now))
+	}
 	sort.Slice(jobs, func(i, k int) bool { return jobs[i].JobID < jobs[k].JobID })
-	return transfer.Report{Jobs: jobs}
+	sort.Slice(lists, func(i, k int) bool { return lists[i].RequestID < lists[k].RequestID })
+	return transfer.Report{Jobs: jobs, HFLists: lists}
 }
 
 // runDelete removes one package; an unknown package id is done (idempotent).
+// Runs under installLocked, so a delete never races an install.
 func (s *Server) runDelete(d transfer.PackageDelete) transfer.JobReport {
 	fail := func(msg string) transfer.JobReport {
 		return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseFailed, ErrorCode: errDeleteFailed, ErrorMessage: msg}
@@ -455,7 +550,9 @@ func deletePackage(root *os.Root, rootName string, e catalogEntry) error {
 }
 
 // sweepOrphanStaging removes every direct child of .staging named like a job id
-// whose job is not in want. Symlinks and non-directories are never followed.
+// whose job is not in want; one holding an install intent first has its
+// partial install undone (discardStaging). Symlinks and non-directories are
+// never followed.
 func (s *Server) sweepOrphanStaging(want map[string]struct{}) {
 	for _, root := range s.roots() {
 		d, err := root.Open(stagingDirName)
@@ -468,15 +565,16 @@ func (s *Server) sweepOrphanStaging(want map[string]struct{}) {
 			if _, keep := want[n]; keep {
 				continue
 			}
-			removeStagingDir(root, n)
+			s.discardStaging(root, n)
 		}
 	}
 }
 
-// removeStaging removes the staging directory of one job in every root.
+// removeStaging removes the staging directory of one job in every root
+// (through discardStaging, so a partial install is undone first).
 func (s *Server) removeStaging(jobID string) {
 	for _, root := range s.roots() {
-		removeStagingDir(root, jobID)
+		s.discardStaging(root, jobID)
 	}
 }
 

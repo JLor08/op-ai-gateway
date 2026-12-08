@@ -192,6 +192,20 @@ func writeAtomic(root *os.Root, rel string, b []byte) (err error) {
 	return nil
 }
 
+// Reset starts the file over: it truncates the data to 0, resets the digest
+// and checkpoints offset 0, so a crash afterwards never pairs an older
+// checkpoint with the new bytes.
+func (f *File) Reset() error {
+	if err := f.f.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := f.f.Seek(0, 0); err != nil {
+		return err
+	}
+	f.h, f.offset = sha256.New(), 0
+	return f.Checkpoint()
+}
+
 // Close closes the data file. It does not checkpoint.
 func (f *File) Close() error { return f.f.Close() }
 

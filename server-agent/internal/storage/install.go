@@ -4,10 +4,12 @@
 package storage
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
 	"log/slog"
 	"op-ai-server-agent/internal/pkgfmt"
@@ -15,6 +17,8 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strings"
+	"time"
 )
 
 // intentFileName is the install intent inside a job's staging directory.
@@ -24,9 +28,16 @@ const intentFileName = "intent.json"
 // starts moving files into the layout. If the agent stops between the first
 // rename and the manifest, a restart finds it and completes the install
 // (adopting destinations whose size and SHA-256 match) instead of asking for
-// the bytes again and then refusing its own files as an occupied path.
+// the bytes again and then refusing its own files as an occupied path. When
+// the job instead leaves the document, the intent tells discardStaging which
+// layout files are this job's partial install. The package coordinates are
+// recorded so that a staging directory alone locates its package directory.
 type installIntent struct {
 	PackageID     string          `json:"package_id"`
+	Kind          string          `json:"kind"`
+	Category      string          `json:"category,omitempty"`
+	Name          string          `json:"name"`
+	Version       string          `json:"version"`
 	Files         []intentFile    `json:"files"`
 	Entries       json.RawMessage `json:"entries,omitempty"`
 	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
@@ -46,147 +57,134 @@ type testHooks struct {
 	// crashAfterRename, when it returns true after the i-th rename, makes the
 	// install stop right there as if the process had died.
 	crashAfterRename func(jobID string, i int) bool
+	// hfBackoff replaces the wait before the n-th retry of a download.
+	hfBackoff func(n int) time.Duration
+	// hfCheckpointEvery replaces the checkpoint interval of downloads.
+	hfCheckpointEvery int64
+	// hfIdle replaces the idle read timeout of downloads.
+	hfIdle time.Duration
 }
 
+// jobFailure is a job-level failure: an error code and a short English
+// message without paths, URLs or secrets.
+type jobFailure struct{ code, msg string }
+
 // errSimulatedCrash is returned by install when testHooks.crashAfterRename
-// fired; finalize then leaves everything as a crash would.
-var errSimulatedCrash = &uploadFailure{code: "test.simulated_crash"}
+// fired; the caller then leaves everything as a crash would.
+var errSimulatedCrash = &jobFailure{code: "test.simulated_crash"}
+
+// errAborted is returned when Close or the job leaving the document aborted
+// hashing during a recovery; the caller leaves everything as it is (a
+// restart recovers again, a discard undoes the partial install).
+var errAborted = &jobFailure{code: "storage.aborted"}
+
+// installJob is what the shared install path needs from a job, whether an
+// upload session or a Hugging Face import. It is a snapshot taken when the
+// job's files no longer change.
+type installJob struct {
+	ctx     context.Context // aborts hashing (Close, the job leaving)
+	jobID   string
+	spec    transfer.PackageSpec
+	root    *os.Root
+	pkgDir  string // package directory inside root
+	staging string // .staging/<job>
+	files   []installFile
+	ioCode  string      // error code of an I/O failure (upload.io_failed, hf.io_failed)
+	gone    func() bool // the job left the document
+}
+
+type installFile struct {
+	rel      string
+	staged   string // root-relative staging path
+	size     int64
+	sum      string // computed SHA-256 (once complete)
+	expected string // SHA-256 the file must have ("" = none known in advance)
+}
 
 // installLocked runs fn while holding the server-wide install lock. Every
-// move of files into the storage layout (uploads here, Hugging Face imports
-// later) runs under it, from its destination checks through its manifest
-// write, so two installs can never claim the same path.
+// move of files into the storage layout (uploads, Hugging Face imports), every
+// package delete and every undo of a partial install runs under it, from its
+// checks through its manifest write, so two of them can never claim or remove
+// the same path concurrently.
 func (s *Server) installLocked(fn func()) {
 	s.installMu.Lock()
 	defer s.installMu.Unlock()
 	fn()
 }
 
-// finalize inspects a binary archive, then installs the package (or completes
-// an interrupted install from its intent). It runs as a session operation
-// (begin was called) and never holds u.mu across file operations.
-func (s *Server) finalize(u *uploadSession) {
-	defer s.wg.Done()
-	defer u.end()
-	var listing *pkgfmt.Listing
-	if u.intent == nil && u.spec.Kind == pkgfmt.KindBinary {
-		l, err := s.inspectStaged(u)
-		if s.isClosing() || u.isGone() {
-			// Shutdown or the job leaving aborted the inspection; after a
-			// shutdown a restart finalizes again from staging.
-			return
-		}
-		if err != nil {
-			u.mu.Lock()
-			var ae *pkgfmt.ArchiveError
-			if errors.As(err, &ae) {
-				u.failLocked(ae.Code, "archive refused: "+ae.Code)
-			} else {
-				slog.Warn("storage: archive inspection failed", "job", u.jobID, "error", err)
-				u.failLocked(errUploadIOFailed, "archive could not be read")
-			}
-			u.mu.Unlock()
-			s.space.Release(u.jobID)
-			return
-		}
-		listing = &l
-	}
-	u.mu.Lock()
-	if u.gone || u.state != uploadFinalizing {
-		u.mu.Unlock()
-		return
-	}
-	u.state = uploadInstalling
-	u.mu.Unlock()
-
-	var (
-		res *transfer.JobResult
-		f   *uploadFailure
-	)
+// finalizePackage moves a job's verified staged files into the layout and
+// writes its manifest, or completes an install interrupted after its intent
+// was written. It takes the install lock; uploads and imports share it, so
+// both go through the same destination checks, intent, renames and manifest.
+func (s *Server) finalizePackage(j *installJob, listing *pkgfmt.Listing, intent *installIntent) (res *transfer.JobResult, f *jobFailure) {
 	s.installLocked(func() {
-		if u.intent != nil {
-			res, f = s.recoverInstall(u)
+		if intent != nil {
+			res, f = s.recoverInstall(j, intent)
 		} else {
-			res, f = s.install(u, listing)
+			res, f = s.install(j, listing)
 		}
 	})
-	if f == errSimulatedCrash {
-		return
-	}
-	u.mu.Lock()
-	if f != nil {
-		u.failLocked(f.code, f.msg)
-	} else {
-		u.state, u.result, u.current = uploadDone, res, ""
-		u.drop = true // only checkpoint files and the intent are left in staging
-	}
-	u.mu.Unlock()
-	s.space.Release(u.jobID)
-	if f == nil {
-		s.rescan()
-	}
+	return res, f
 }
 
-func (s *Server) inspectStaged(u *uploadSession) (pkgfmt.Listing, error) {
-	f, err := u.root.Open(u.files[0].staged)
-	if err != nil {
-		return pkgfmt.Listing{}, err
-	}
-	u.mu.Lock()
-	u.inspecting = f
-	u.mu.Unlock()
-	if s.isClosing() {
-		_ = f.Close()
-		return pkgfmt.Listing{}, errors.New("storage: closing")
-	}
-	l, err := pkgfmt.InspectFile(f, u.spec.ArchiveFormat, pkgfmt.DefaultLimits)
-	u.mu.Lock()
-	u.inspecting = nil
-	u.mu.Unlock()
-	_ = f.Close()
-	return l, err
-}
-
-// abortInspection closes a running inspection's file (Close, or the job
-// leaving the document), which makes the inspection fail at once.
-func (u *uploadSession) abortInspection() {
-	u.mu.Lock()
-	f := u.inspecting
-	u.mu.Unlock()
-	if f != nil {
-		_ = f.Close()
-	}
-}
-
-func (u *uploadSession) dests() []string {
-	d := make([]string, len(u.files))
-	for i, f := range u.files {
-		d[i] = path.Join(u.pkgDir, f.rel)
+func (j *installJob) dests() []string {
+	d := make([]string, len(j.files))
+	for i, f := range j.files {
+		d[i] = path.Join(j.pkgDir, f.rel)
 	}
 	return d
 }
 
-func (u *uploadSession) intentPath() string { return u.staging + "/" + intentFileName }
+func (j *installJob) intentPath() string { return j.staging + "/" + intentFileName }
+
+func (j *installJob) ioFail(msg string) *jobFailure { return &jobFailure{j.ioCode, msg} }
+
+// matchingManifest handles a manifest already present for the package id: one
+// that describes exactly this job means an install completed before a
+// restart (done); any other is a conflict.
+func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailure) {
+	e, ok, err := readCatalogEntry(j.root, j.spec.ID)
+	if err != nil {
+		return nil, &jobFailure{errPackagePathExists, "an unreadable manifest exists for this package"}
+	}
+	if !ok {
+		return nil, nil
+	}
+	conflict := &jobFailure{errPackagePathExists, "a different package with this id is installed"}
+	p := j.spec
+	if e.Kind != p.Kind || e.Category != p.Category || e.Name != p.Name || e.Version != p.Version || e.ArchiveFormat != p.ArchiveFormat || len(e.Files) != len(j.files) {
+		return nil, conflict
+	}
+	res := &transfer.JobResult{Entries: e.Entries, UnpackedBytes: e.UnpackedBytes}
+	for i, f := range j.files {
+		mf := e.Files[i]
+		if mf.RelPath != f.rel || mf.Size != f.size || (f.expected != "" && mf.SHA256 != f.expected) {
+			return nil, conflict
+		}
+		res.Files = append(res.Files, transfer.FileSpec{RelPath: mf.RelPath, Size: mf.Size, SHA256: mf.SHA256})
+	}
+	return res, nil
+}
 
 // destinationFree checks that the package's place in the layout is free: a
 // model owns its whole <category>/<name> directory (an existing empty one is
 // accepted); every destination file must be absent. Anything else, including
 // an unexpected lookup error, is refused as an occupied path.
-func (s *Server) destinationFree(u *uploadSession) *uploadFailure {
-	exists := &uploadFailure{errPackagePathExists, "the package's place in the storage layout is taken"}
-	if u.spec.Kind == pkgfmt.KindModel {
-		fi, err := u.root.Lstat(u.pkgDir)
+func (s *Server) destinationFree(j *installJob) *jobFailure {
+	exists := &jobFailure{errPackagePathExists, "the package's place in the storage layout is taken"}
+	if j.spec.Kind == pkgfmt.KindModel {
+		fi, err := j.root.Lstat(j.pkgDir)
 		switch {
 		case err == nil:
-			if !fi.IsDir() || !dirEmpty(u.root, u.pkgDir) {
+			if !fi.IsDir() || !dirEmpty(j.root, j.pkgDir) {
 				return exists
 			}
 		case !errors.Is(err, os.ErrNotExist):
 			return exists
 		}
 	}
-	for _, d := range u.dests() {
-		if _, err := u.root.Lstat(d); !errors.Is(err, os.ErrNotExist) {
+	for _, d := range j.dests() {
+		if _, err := j.root.Lstat(d); !errors.Is(err, os.ErrNotExist) {
 			return exists
 		}
 	}
@@ -203,91 +201,162 @@ func dirEmpty(root *os.Root, dir string) bool {
 	return errors.Is(err, io.EOF)
 }
 
-// install writes the intent, moves every staged file to its place and writes
-// the manifest; on a failure it moves back what it moved and drops the
-// intent. Runs under installLocked.
-func (s *Server) install(u *uploadSession, listing *pkgfmt.Listing) (*transfer.JobResult, *uploadFailure) {
-	ioFail := &uploadFailure{errUploadIOFailed, "the package could not be moved into place"}
-	if u.isGone() {
-		return nil, &uploadFailure{errUploadIOFailed, "the job left the document"}
+// maxOwnedDepth bounds ownedOnly's walk (a rel_path has at most 8 segments).
+const maxOwnedDepth = 16
+
+// ownedOnly reports whether dir holds nothing but the given files and the
+// directories leading to them (an absent dir holds nothing). Symlinks and
+// other non-regular entries are foreign. It is a model's whole-directory
+// ownership, applied while some of the package's own files may already be
+// in place.
+func ownedOnly(root *os.Root, dir string, files []string) bool {
+	want := make(map[string]struct{}, len(files))
+	dirs := map[string]struct{}{}
+	for _, f := range files {
+		want[f] = struct{}{}
+		for d := path.Dir(f); len(d) > len(dir) && d != "."; d = path.Dir(d) {
+			dirs[d] = struct{}{}
+		}
 	}
-	root := u.root
-	if _, ok, err := readCatalogEntry(root, u.spec.ID); err != nil || ok {
-		return nil, &uploadFailure{errPackagePathExists, "a package with this id is installed"}
+	fi, err := root.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
 	}
-	if f := s.destinationFree(u); f != nil {
-		return nil, f
+	if err != nil || !fi.IsDir() {
+		return false
 	}
-	if h := s.opts.hooks.afterDestCheck; h != nil {
-		h(u.jobID)
+	var walk func(d string, depth int) bool
+	walk = func(d string, depth int) bool {
+		if depth > maxOwnedDepth {
+			return false
+		}
+		f, err := root.Open(d)
+		if err != nil {
+			return false
+		}
+		entries, err := f.ReadDir(-1)
+		_ = f.Close()
+		if err != nil {
+			return false
+		}
+		for _, e := range entries {
+			p := d + "/" + e.Name()
+			switch {
+			case e.IsDir():
+				if _, ok := dirs[p]; !ok || !walk(p, depth+1) {
+					return false
+				}
+			case e.Type().IsRegular():
+				if _, ok := want[p]; !ok {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
 	}
-	in := &installIntent{PackageID: u.spec.ID}
-	for _, f := range u.files {
+	return walk(dir, 0)
+}
+
+// newIntent describes the job's install for its staging directory.
+func newIntent(j *installJob, listing *pkgfmt.Listing) (*installIntent, error) {
+	in := &installIntent{PackageID: j.spec.ID, Kind: j.spec.Kind, Category: j.spec.Category, Name: j.spec.Name, Version: j.spec.Version}
+	for _, f := range j.files {
 		in.Files = append(in.Files, intentFile{RelPath: f.rel, Size: f.size, SHA256: f.sum})
 	}
 	if listing != nil {
 		raw, err := json.Marshal(listing.Entries)
 		if err != nil {
-			return nil, ioFail
+			return nil, err
 		}
 		in.Entries, in.UnpackedBytes = raw, listing.UnpackedBytes
+	}
+	return in, nil
+}
+
+// install writes the intent, moves every staged file to its place and writes
+// the manifest; on a failure it moves back what it moved and drops the
+// intent. Runs under installLocked.
+func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobResult, *jobFailure) {
+	ioFail := j.ioFail("the package could not be moved into place")
+	if j.gone() {
+		return nil, j.ioFail("the job left the document")
+	}
+	root := j.root
+	if _, ok, err := readCatalogEntry(root, j.spec.ID); err != nil || ok {
+		return nil, &jobFailure{errPackagePathExists, "a package with this id is installed"}
+	}
+	if f := s.destinationFree(j); f != nil {
+		return nil, f
+	}
+	if h := s.opts.hooks.afterDestCheck; h != nil {
+		h(j.jobID)
+	}
+	in, err := newIntent(j, listing)
+	if err != nil {
+		return nil, ioFail
 	}
 	raw, err := json.Marshal(in)
 	if err != nil {
 		return nil, ioFail
 	}
-	if err := writeFileAtomic(root, u.staging, intentFileName, raw); err != nil {
-		slog.Warn("storage: writing an install intent failed", "job", u.jobID, "error", err)
+	if err := writeFileAtomic(root, j.staging, intentFileName, raw); err != nil {
+		slog.Warn("storage: writing an install intent failed", "job", j.jobID, "error", err)
 		return nil, ioFail
 	}
-	dests := u.dests()
+	dests := j.dests()
 	var moved []int
 	rollback := func() {
 		for _, i := range moved {
-			_ = root.Rename(dests[i], u.files[i].staged)
+			_ = root.Rename(dests[i], j.files[i].staged)
 		}
-		removeEmptyDirs(root, u.pkgDir, dests)
-		_ = root.Remove(u.intentPath())
+		removeEmptyDirs(root, j.pkgDir, dests)
+		_ = root.Remove(j.intentPath())
 	}
-	for i, f := range u.files {
+	for i, f := range j.files {
 		if err := root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
 			rollback()
 			return nil, ioFail
 		}
 		if err := root.Rename(f.staged, dests[i]); err != nil {
-			slog.Warn("storage: moving an upload into place failed", "job", u.jobID, "error", err)
+			slog.Warn("storage: moving a package file into place failed", "job", j.jobID, "error", err)
 			rollback()
 			return nil, ioFail
 		}
 		moved = append(moved, i)
-		if h := s.opts.hooks.crashAfterRename; h != nil && h(u.jobID, i) {
+		if h := s.opts.hooks.crashAfterRename; h != nil && h(j.jobID, i) {
 			return nil, errSimulatedCrash
 		}
 	}
-	res, f := s.writeInstalledManifest(u, dests, in)
+	res, f := s.writeInstalledManifest(j, dests, in)
 	if f != nil {
 		rollback()
 		return nil, f
 	}
+	// Installed: the intent has nothing left to recover or undo.
+	_ = root.Remove(j.intentPath())
 	return res, nil
 }
 
-// loadIntent reads the session's install intent, if any. One that does not
-// describe exactly this session fails it.
-func (s *Server) loadIntent(u *uploadSession) (*installIntent, *uploadFailure) {
-	bad := &uploadFailure{errUploadIOFailed, "the install intent in staging does not match the session"}
-	raw, err := u.root.ReadFile(u.intentPath())
+// loadIntent reads the job's install intent, if any. One that does not
+// describe exactly this job fails it.
+func (s *Server) loadIntent(j *installJob) (*installIntent, *jobFailure) {
+	bad := j.ioFail("the install intent in staging does not match the job")
+	raw, err := j.root.ReadFile(j.intentPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, &uploadFailure{errUploadIOFailed, "the install intent in staging is unreadable"}
+		return nil, j.ioFail("the install intent in staging is unreadable")
 	}
 	var in installIntent
-	if json.Unmarshal(raw, &in) != nil || in.PackageID != u.spec.ID || len(in.Files) != len(u.files) {
+	p := j.spec
+	if json.Unmarshal(raw, &in) != nil || in.PackageID != p.ID || in.Kind != p.Kind || in.Category != p.Category ||
+		in.Name != p.Name || in.Version != p.Version || len(in.Files) != len(j.files) {
 		return nil, bad
 	}
-	for i, f := range u.files {
+	for i, f := range j.files {
 		fi := in.Files[i]
 		if fi.RelPath != f.rel || fi.Size != f.size || !validHexSHA256(fi.SHA256) || (f.expected != "" && fi.SHA256 != f.expected) {
 			return nil, bad
@@ -299,17 +368,24 @@ func (s *Server) loadIntent(u *uploadSession) (*installIntent, *uploadFailure) {
 // recoverInstall completes an install interrupted after its intent was
 // written: every destination either already holds the intended bytes (size
 // and SHA-256) and is adopted, or is absent while its staged file is intact
-// and is moved now. Anything else fails the job. Nothing moves until every
-// file was checked. Runs under installLocked.
-func (s *Server) recoverInstall(u *uploadSession) (*transfer.JobResult, *uploadFailure) {
-	ioFail := &uploadFailure{errUploadIOFailed, "the interrupted install could not be completed"}
-	mismatch := &uploadFailure{errPackagePathExists, "the package's place holds files that do not match the interrupted install"}
-	if res, f := s.matchingManifest(u); f != nil || res != nil {
+// and is moved now. A model's directory may hold nothing but the intent's
+// files. Anything else fails the job. Nothing moves until every file was
+// checked. Runs under installLocked.
+func (s *Server) recoverInstall(j *installJob, in *installIntent) (*transfer.JobResult, *jobFailure) {
+	if j.gone() {
+		return nil, j.ioFail("the job left the document")
+	}
+	ioFail := j.ioFail("the interrupted install could not be completed")
+	mismatch := &jobFailure{errPackagePathExists, "the package's place holds files that do not match the interrupted install"}
+	if res, f := s.matchingManifest(j); f != nil || res != nil {
 		return res, f // the manifest was written before the stop
 	}
-	root, in, dests := u.root, u.intent, u.dests()
+	root, dests := j.root, j.dests()
+	if j.spec.Kind == pkgfmt.KindModel && !ownedOnly(root, j.pkgDir, dests) {
+		return nil, mismatch
+	}
 	move := make([]bool, len(dests))
-	for i, f := range u.files {
+	for i, f := range j.files {
 		want := in.Files[i].SHA256
 		fi, err := root.Lstat(dests[i])
 		switch {
@@ -317,25 +393,34 @@ func (s *Server) recoverInstall(u *uploadSession) (*transfer.JobResult, *uploadF
 			if !fi.Mode().IsRegular() || fi.Size() != f.size {
 				return nil, mismatch
 			}
-			if sum, err := hashFile(root, dests[i]); err != nil {
+			sum, err := hashFile(j.ctx, root, dests[i], sha256.New())
+			if j.ctx.Err() != nil {
+				return nil, errAborted
+			}
+			if err != nil {
 				return nil, ioFail
-			} else if sum != want {
+			}
+			if sum != want {
 				return nil, mismatch
 			}
 		case errors.Is(err, os.ErrNotExist):
 			sfi, err := root.Lstat(f.staged)
 			if err != nil || !sfi.Mode().IsRegular() || sfi.Size() != f.size {
-				return nil, &uploadFailure{errUploadIOFailed, "staged data of the interrupted install is missing"}
+				return nil, j.ioFail("staged data of the interrupted install is missing")
 			}
-			if sum, err := hashFile(root, f.staged); err != nil || sum != want {
-				return nil, &uploadFailure{errUploadIOFailed, "staged data of the interrupted install is damaged"}
+			sum, err := hashFile(j.ctx, root, f.staged, sha256.New())
+			if j.ctx.Err() != nil {
+				return nil, errAborted
+			}
+			if err != nil || sum != want {
+				return nil, j.ioFail("staged data of the interrupted install is damaged")
 			}
 			move[i] = true
 		default:
 			return nil, ioFail
 		}
 	}
-	for i, f := range u.files {
+	for i, f := range j.files {
 		if !move[i] {
 			continue
 		}
@@ -346,40 +431,68 @@ func (s *Server) recoverInstall(u *uploadSession) (*transfer.JobResult, *uploadF
 			return nil, ioFail
 		}
 	}
-	return s.writeInstalledManifest(u, dests, in)
+	res, f := s.writeInstalledManifest(j, dests, in)
+	if f == nil {
+		_ = root.Remove(j.intentPath())
+	}
+	return res, f
 }
 
 // writeInstalledManifest records the installed files (size, SHA-256, mtime)
-// in the package's manifest and builds the job result.
-func (s *Server) writeInstalledManifest(u *uploadSession, dests []string, in *installIntent) (*transfer.JobResult, *uploadFailure) {
-	ioFail := &uploadFailure{errUploadIOFailed, "the package manifest could not be written"}
-	e := catalogEntry{ID: u.spec.ID, Kind: u.spec.Kind, Category: u.spec.Category, Name: u.spec.Name, Version: u.spec.Version, ArchiveFormat: u.spec.ArchiveFormat, Entries: in.Entries, UnpackedBytes: in.UnpackedBytes}
+// in the package's manifest and builds the job result. Every directory that
+// gained an entry is fsynced first, deepest first, so the manifest never
+// becomes durable before the files it lists.
+func (s *Server) writeInstalledManifest(j *installJob, dests []string, in *installIntent) (*transfer.JobResult, *jobFailure) {
+	ioFail := j.ioFail("the package manifest could not be written")
+	p := j.spec
+	e := catalogEntry{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, ArchiveFormat: p.ArchiveFormat, Entries: in.Entries, UnpackedBytes: in.UnpackedBytes}
 	res := &transfer.JobResult{Entries: in.Entries, UnpackedBytes: in.UnpackedBytes}
 	for i, f := range in.Files {
-		fi, err := u.root.Lstat(dests[i])
+		fi, err := j.root.Lstat(dests[i])
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {
 			return nil, ioFail
 		}
 		e.Files = append(e.Files, catalogFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256, MTimeNS: fi.ModTime().UnixNano()})
 		res.Files = append(res.Files, transfer.FileSpec{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256})
 	}
-	syncDir(u.root, u.pkgDir)
-	if err := writeCatalogEntry(u.root, e); err != nil {
-		slog.Warn("storage: writing an upload's manifest failed", "job", u.jobID, "error", err)
+	syncParents(j.root, dests)
+	if err := writeCatalogEntry(j.root, e); err != nil {
+		slog.Warn("storage: writing a package manifest failed", "job", j.jobID, "error", err)
 		return nil, ioFail
 	}
 	return res, nil
 }
 
-func hashFile(root *os.Root, rel string) (string, error) {
+// hashBufSize is the read size of hashFile; ctx is checked between reads.
+const hashBufSize = 1 << 20
+
+// hashFile returns the hex digest h computes over rel's content. It stops
+// with ctx's error as soon as ctx is done, so Close or a leaving job never
+// waits for a large file to be hashed to the end.
+func hashFile(ctx context.Context, root *os.Root, rel string, h hash.Hash) (string, error) {
+	return hashFilePrefixed(ctx, root, rel, h, nil)
+}
+
+func hashFilePrefixed(ctx context.Context, root *os.Root, rel string, h hash.Hash, prefix []byte) (string, error) {
 	f, err := root.Open(rel)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	h.Write(prefix)
+	buf := make([]byte, hashBufSize)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, err := f.Read(buf)
+		h.Write(buf[:n])
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -403,6 +516,37 @@ func removeEmptyDirs(root *os.Root, pkgDir string, files []string) {
 	}
 }
 
+// syncParents fsyncs every directory from the files' parents up to the root,
+// deepest first (best effort; not on Windows).
+func syncParents(root *os.Root, files []string) {
+	dirs := map[string]struct{}{".": {}}
+	for _, f := range files {
+		for d := path.Dir(f); d != "." && d != "/"; d = path.Dir(d) {
+			dirs[d] = struct{}{}
+		}
+	}
+	ordered := make([]string, 0, len(dirs))
+	for d := range dirs {
+		ordered = append(ordered, d)
+	}
+	sort.Slice(ordered, func(i, k int) bool {
+		di, dk := strings.Count(ordered[i], "/"), strings.Count(ordered[k], "/")
+		if ordered[i] == "." {
+			di = -1
+		}
+		if ordered[k] == "." {
+			dk = -1
+		}
+		if di != dk {
+			return di > dk
+		}
+		return ordered[i] < ordered[k]
+	})
+	for _, d := range ordered {
+		syncDir(root, d)
+	}
+}
+
 // syncDir makes renames into dir durable where directories can be fsynced
 // (best effort; not on Windows).
 func syncDir(root *os.Root, dir string) {
@@ -410,4 +554,101 @@ func syncDir(root *os.Root, dir string) {
 		_ = d.Sync()
 		_ = d.Close()
 	}
+}
+
+// discardStaging removes a job's staging directory in root. When it holds an
+// install intent, the job stopped somewhere between its first rename and its
+// manifest: the layout files the intent describes (same size and SHA-256)
+// are this job's partial install and are removed first, in the background
+// and under the install lock, unless a manifest claims them. Nothing that
+// does not match is ever removed. After Close started nothing is spawned; the
+// next start's sweep finds the staging again.
+func (s *Server) discardStaging(root *os.Root, jobID string) {
+	if !validID(jobID) || root == nil {
+		return
+	}
+	if fi, err := root.Lstat(stagingDirName + "/" + jobID); err != nil || !fi.IsDir() {
+		return // absent, or not ours to follow (a symlink)
+	}
+	if _, err := root.Lstat(stagingDirName + "/" + jobID + "/" + intentFileName); err != nil {
+		removeStagingDir(root, jobID)
+		return
+	}
+	s.mu.Lock()
+	if s.closing.Load() {
+		s.mu.Unlock()
+		return
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.wg.Done()
+		var done bool
+		s.installLocked(func() { done = s.undoIntent(root, jobID) })
+		if done {
+			removeStagingDir(root, jobID)
+		}
+	}()
+}
+
+// undoIntent removes the layout files a staging directory's intent moved
+// into place. It reports false when Close aborted it (staging is kept).
+// Runs under installLocked.
+func (s *Server) undoIntent(root *os.Root, jobID string) bool {
+	raw, err := root.ReadFile(stagingDirName + "/" + jobID + "/" + intentFileName)
+	if err != nil {
+		return true
+	}
+	var in installIntent
+	if json.Unmarshal(raw, &in) != nil || !validID(in.PackageID) {
+		return true
+	}
+	rootName, pkgDir, err := packageDir(in.Kind, in.Category, in.Name, in.Version)
+	if err != nil || s.rootByName(rootName) != root {
+		return true
+	}
+	// A manifest for the package (the install completed) or any manifest
+	// listing one of the files keeps the layout as it is.
+	if _, ok, err := readCatalogEntry(root, in.PackageID); err != nil || ok {
+		return true
+	}
+	dests := make([]string, 0, len(in.Files))
+	for _, f := range in.Files {
+		if !pkgfmt.ValidRelPath(f.RelPath) || !validHexSHA256(f.SHA256) {
+			return true
+		}
+		dests = append(dests, path.Join(pkgDir, f.RelPath))
+	}
+	claimed := map[string]struct{}{}
+	for _, e := range listCatalog(root) {
+		_, rels, ok := e.fileRels()
+		if !ok {
+			continue
+		}
+		for _, r := range rels {
+			claimed[r] = struct{}{}
+		}
+	}
+	for _, d := range dests {
+		if _, ok := claimed[d]; ok {
+			return true
+		}
+	}
+	for i, f := range in.Files {
+		fi, err := root.Lstat(dests[i])
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {
+			continue
+		}
+		sum, err := hashFile(s.ctx, root, dests[i], sha256.New())
+		if s.ctx.Err() != nil {
+			return false
+		}
+		if err == nil && sum == f.SHA256 {
+			if err := root.Remove(dests[i]); err != nil && !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("storage: removing a partial install failed", "job", jobID, "error", err)
+			}
+		}
+	}
+	removeEmptyDirs(root, pkgDir, dests)
+	return true
 }

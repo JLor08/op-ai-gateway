@@ -249,3 +249,39 @@ func TestResumableRemoveSweepsTemps(t *testing.T) {
 		t.Fatalf("temp survived: %v", err)
 	}
 }
+
+func TestResumableResetStartsOver(t *testing.T) {
+	root, dir := newRoot(t)
+	f, err := OpenIn(root, "f.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.Write([]byte("old bytes"))
+	if err := f.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if f.Offset() != 0 {
+		t.Fatalf("Offset = %d", f.Offset())
+	}
+	_, _ = f.Write([]byte("new bytes, longer"))
+	_ = f.Close() // no checkpoint after the reset: the reopen starts at 0
+	f, err = OpenIn(root, "f.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.Offset() != 0 {
+		t.Fatalf("reopen Offset = %d, want 0", f.Offset())
+	}
+	if st, _ := os.Stat(filepath.Join(dir, "f.bin")); st.Size() != 0 {
+		t.Fatalf("size %d", st.Size())
+	}
+	want := sha256.Sum256([]byte("x"))
+	_, _ = f.Write([]byte("x"))
+	if f.Sum() != hex.EncodeToString(want[:]) {
+		t.Fatal("digest not reset")
+	}
+}

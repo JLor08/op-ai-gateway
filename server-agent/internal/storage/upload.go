@@ -70,6 +70,7 @@ const (
 // below are guarded by mu. A file's progress fields are written only while
 // holding both the file's slot and mu, so either is enough to read them.
 type uploadSession struct {
+	srv      *Server
 	jobID    string
 	spec     transfer.PackageSpec
 	secret   [sha256.Size]byte
@@ -117,9 +118,6 @@ type chunkRecord struct {
 	sum    [sha256.Size]byte
 }
 
-// uploadFailure is a job-level failure.
-type uploadFailure struct{ code, msg string }
-
 func (s *Server) rootFor(name string) (*os.Root, string) {
 	if name == rootBinaries {
 		return s.bin, s.opts.BinariesDir
@@ -133,19 +131,20 @@ func (s *Server) rootFor(name string) (*os.Root, string) {
 // matching manifest exists: a finalize that completed before a restart); or
 // failed.
 func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
-	u := &uploadSession{jobID: spec.JobID, spec: spec.Package, state: uploadReceiving, validJob: validID(spec.JobID)}
+	u := &uploadSession{srv: s, jobID: spec.JobID, spec: spec.Package, state: uploadReceiving, validJob: validID(spec.JobID)}
 	if f := s.validateUpload(u, spec); f != nil {
 		u.state, u.errCode, u.errMsg = uploadFailed, f.code, f.msg
 		return u
 	}
-	if done, f := s.matchingManifest(u); f != nil {
+	j := u.installJob()
+	if done, f := s.matchingManifest(j); f != nil {
 		s.failSetup(u, f)
 		return u
 	} else if done != nil {
 		u.state, u.result = uploadDone, done
 		return u
 	}
-	if in, f := s.loadIntent(u); f != nil {
+	if in, f := s.loadIntent(j); f != nil {
 		s.failSetup(u, f)
 		return u
 	} else if in != nil {
@@ -159,7 +158,7 @@ func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
 		u.state = uploadFinalizing
 		return u
 	}
-	if f := s.destinationFree(u); f != nil {
+	if f := s.destinationFree(j); f != nil {
 		s.failSetup(u, f)
 		return u
 	}
@@ -175,13 +174,13 @@ func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
 			} else if !errors.Is(err, diskspace.ErrInsufficientSpace) {
 				msg = "free space check failed; refusing the upload (fail closed)"
 			}
-			s.failSetup(u, &uploadFailure{errUploadNoSpace, msg})
+			s.failSetup(u, &jobFailure{errUploadNoSpace, msg})
 			return u
 		}
 	}
 	for _, f := range u.files {
 		if f.complete && f.expected != "" && f.sum != f.expected {
-			s.failSetup(u, &uploadFailure{errUploadHashMismatch, "file content does not match its expected SHA-256"})
+			s.failSetup(u, &jobFailure{errUploadHashMismatch, "file content does not match its expected SHA-256"})
 			return u
 		}
 	}
@@ -192,17 +191,17 @@ func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
 }
 
 // failSetup fails a session before it is published and removes its staging.
-func (s *Server) failSetup(u *uploadSession, f *uploadFailure) {
+func (s *Server) failSetup(u *uploadSession, f *jobFailure) {
 	u.state, u.errCode, u.errMsg = uploadFailed, f.code, f.msg
 	s.space.Release(u.jobID)
 	if u.validJob && u.root != nil {
-		removeStagingDir(u.root, u.jobID)
+		s.discardStaging(u.root, u.jobID)
 	}
 	u.removed = true
 }
 
-func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *uploadFailure {
-	invalid := func(msg string) *uploadFailure { return &uploadFailure{errUploadInvalidSession, msg} }
+func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *jobFailure {
+	invalid := func(msg string) *jobFailure { return &jobFailure{errUploadInvalidSession, msg} }
 	if !u.validJob {
 		return invalid("invalid job id")
 	}
@@ -226,7 +225,7 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 	}
 	root, dir := s.rootFor(rootName)
 	if root == nil {
-		return &uploadFailure{errDirNotConfigured, "no storage directory is configured for this package kind"}
+		return &jobFailure{errDirNotConfigured, "no storage directory is configured for this package kind"}
 	}
 	u.root, u.rootDir, u.pkgDir = root, dir, pkgDir
 	u.staging = stagingDirName + "/" + u.jobID
@@ -254,7 +253,7 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 			return invalid("invalid expected SHA-256")
 		}
 	}
-	files := map[string]struct{}{}
+	rels := make([]string, 0, len(p.Files))
 	for _, f := range p.Files {
 		if !pkgfmt.ValidRelPath(f.RelPath) {
 			return invalid("invalid file path")
@@ -262,20 +261,10 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 		if f.Size <= 0 || f.Size > maxUploadFileSize {
 			return invalid("invalid file size")
 		}
-		low := strings.ToLower(f.RelPath)
-		if _, dup := files[low]; dup {
-			return invalid("duplicate file path")
-		}
-		files[low] = struct{}{}
+		rels = append(rels, f.RelPath)
 	}
-	// A file may not also be a directory of another file (case-insensitive,
-	// as the layout may live on a case-insensitive filesystem).
-	for low := range files {
-		for d := path.Dir(low); d != "."; d = path.Dir(d) {
-			if _, clash := files[d]; clash {
-				return invalid("a file path is also a directory")
-			}
-		}
+	if msg := checkRelPaths(rels); msg != "" {
+		return invalid(msg)
 	}
 	for i, f := range p.Files {
 		// Staging is flat and index-named, so no rel_path can collide there
@@ -291,6 +280,32 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 	return nil
 }
 
+// checkRelPaths validates a package's file paths: each passes
+// pkgfmt.ValidRelPath, none repeats and none is also a directory of another
+// (both compared case-insensitively, as the layout may live on a
+// case-insensitive filesystem). It returns "" or the refusal message.
+func checkRelPaths(rels []string) string {
+	files := make(map[string]struct{}, len(rels))
+	for _, rel := range rels {
+		if !pkgfmt.ValidRelPath(rel) {
+			return "invalid file path"
+		}
+		low := strings.ToLower(rel)
+		if _, dup := files[low]; dup {
+			return "duplicate file path"
+		}
+		files[low] = struct{}{}
+	}
+	for low := range files {
+		for d := path.Dir(low); d != "."; d = path.Dir(d) {
+			if _, clash := files[d]; clash {
+				return "a file path is also a directory"
+			}
+		}
+	}
+	return ""
+}
+
 // validHexSHA256 reports whether h is 64 lowercase hex digits.
 func validHexSHA256(h string) bool {
 	if len(h) != 2*sha256.Size {
@@ -304,37 +319,10 @@ func validHexSHA256(h string) bool {
 	return true
 }
 
-// matchingManifest handles a manifest already present for the package id: one
-// that describes exactly this upload means a finalize completed before a
-// restart (done); any other is a conflict.
-func (s *Server) matchingManifest(u *uploadSession) (*transfer.JobResult, *uploadFailure) {
-	e, ok, err := readCatalogEntry(u.root, u.spec.ID)
-	if err != nil {
-		return nil, &uploadFailure{errPackagePathExists, "an unreadable manifest exists for this package"}
-	}
-	if !ok {
-		return nil, nil
-	}
-	conflict := &uploadFailure{errPackagePathExists, "a different package with this id is installed"}
-	p := u.spec
-	if e.Kind != p.Kind || e.Category != p.Category || e.Name != p.Name || e.Version != p.Version || e.ArchiveFormat != p.ArchiveFormat || len(e.Files) != len(u.files) {
-		return nil, conflict
-	}
-	res := &transfer.JobResult{Entries: e.Entries, UnpackedBytes: e.UnpackedBytes}
-	for i, f := range u.files {
-		mf := e.Files[i]
-		if mf.RelPath != f.rel || mf.Size != f.size || (f.expected != "" && mf.SHA256 != f.expected) {
-			return nil, conflict
-		}
-		res.Files = append(res.Files, transfer.FileSpec{RelPath: mf.RelPath, Size: mf.Size, SHA256: mf.SHA256})
-	}
-	return res, nil
-}
-
 // restoreStaging creates the staging directory and reads every file's
 // checkpoint (resumable.OpenIn truncates to it). A complete file gets its sum.
-func (s *Server) restoreStaging(u *uploadSession) *uploadFailure {
-	ioFail := &uploadFailure{errUploadIOFailed, "staging could not be prepared"}
+func (s *Server) restoreStaging(u *uploadSession) *jobFailure {
+	ioFail := &jobFailure{errUploadIOFailed, "staging could not be prepared"}
 	if err := u.root.MkdirAll(u.staging+"/files", 0o700); err != nil {
 		slog.Warn("storage: upload staging failed", "job", u.jobID, "error", err)
 		return ioFail
@@ -402,7 +390,7 @@ func (u *uploadSession) end() {
 	rm := u.dropDueLocked()
 	u.mu.Unlock()
 	if rm {
-		removeStagingDir(u.root, u.jobID)
+		u.srv.discardStaging(u.root, u.jobID)
 	}
 }
 
@@ -422,7 +410,7 @@ func (u *uploadSession) leave() {
 	rm := u.dropDueLocked()
 	u.mu.Unlock()
 	if rm {
-		removeStagingDir(u.root, u.jobID)
+		u.srv.discardStaging(u.root, u.jobID)
 	}
 }
 
@@ -755,4 +743,105 @@ func isNoSpace(err error) bool {
 		return true
 	}
 	return runtime.GOOS == "windows" && (errno == 112 || errno == 39)
+}
+
+// installJob snapshots the session for the shared install path.
+func (u *uploadSession) installJob() *installJob {
+	j := &installJob{
+		ctx: u.srv.ctx, jobID: u.jobID, spec: u.spec, root: u.root, pkgDir: u.pkgDir,
+		staging: u.staging, ioCode: errUploadIOFailed, gone: u.isGone,
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, f := range u.files {
+		j.files = append(j.files, installFile{rel: f.rel, staged: f.staged, size: f.size, sum: f.sum, expected: f.expected})
+	}
+	return j
+}
+
+// finalize inspects a binary archive, then installs the package (or completes
+// an interrupted install from its intent) through finalizePackage. It runs as
+// a session operation (begin was called) and never holds u.mu across file
+// operations.
+func (s *Server) finalize(u *uploadSession) {
+	defer s.wg.Done()
+	defer u.end()
+	var listing *pkgfmt.Listing
+	if u.intent == nil && u.spec.Kind == pkgfmt.KindBinary {
+		l, err := s.inspectStaged(u)
+		if s.isClosing() || u.isGone() {
+			// Shutdown or the job leaving aborted the inspection; after a
+			// shutdown a restart finalizes again from staging.
+			return
+		}
+		if err != nil {
+			u.mu.Lock()
+			var ae *pkgfmt.ArchiveError
+			if errors.As(err, &ae) {
+				u.failLocked(ae.Code, "archive refused: "+ae.Code)
+			} else {
+				slog.Warn("storage: archive inspection failed", "job", u.jobID, "error", err)
+				u.failLocked(errUploadIOFailed, "archive could not be read")
+			}
+			u.mu.Unlock()
+			s.space.Release(u.jobID)
+			return
+		}
+		listing = &l
+	}
+	u.mu.Lock()
+	if u.gone || u.state != uploadFinalizing {
+		u.mu.Unlock()
+		return
+	}
+	u.state = uploadInstalling
+	u.mu.Unlock()
+
+	res, f := s.finalizePackage(u.installJob(), listing, u.intent)
+	if f == errSimulatedCrash || f == errAborted {
+		return
+	}
+	u.mu.Lock()
+	if f != nil {
+		u.failLocked(f.code, f.msg)
+	} else {
+		u.state, u.result, u.current = uploadDone, res, ""
+		u.drop = true // only checkpoint files are left in staging
+	}
+	u.mu.Unlock()
+	s.space.Release(u.jobID)
+	if f == nil {
+		s.rescan()
+	}
+}
+
+func (s *Server) inspectStaged(u *uploadSession) (pkgfmt.Listing, error) {
+	f, err := u.root.Open(u.files[0].staged)
+	if err != nil {
+		return pkgfmt.Listing{}, err
+	}
+	u.mu.Lock()
+	u.inspecting = f
+	u.mu.Unlock()
+	if s.isClosing() {
+		_ = f.Close()
+		return pkgfmt.Listing{}, errors.New("storage: closing")
+	}
+	l, err := pkgfmt.InspectFile(f, u.spec.ArchiveFormat, pkgfmt.DefaultLimits)
+	u.mu.Lock()
+	u.inspecting = nil
+	u.mu.Unlock()
+	_ = f.Close()
+	return l, err
+}
+
+// abortInspection closes a running inspection's file (Close, or the job
+// leaving the document), which makes the inspection fail at once.
+func (u *uploadSession) abortInspection() {
+	u.mu.Lock()
+	f := u.inspecting
+	u.mu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
 }
