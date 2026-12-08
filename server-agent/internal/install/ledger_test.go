@@ -1036,3 +1036,39 @@ func TestRemoveStaleTempsMatchesByPrefix(t *testing.T) {
 		}
 	}
 }
+
+// TestLedgerDeletingMarkHidesRecord (R56): a marked record is not installed
+// for Lookup/VerifyInstalledBinary until ClearDeleting or Remove.
+func TestLedgerDeletingMarkHidesRecord(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(rec.Path, "bin", "server")
+	l.MarkDeleting("j1")
+	if _, _, ok := l.Lookup(bin); ok {
+		t.Fatal("a marked record was found")
+	}
+	if inst, err := l.VerifyInstalledBinary(bin); inst || err != nil {
+		t.Fatalf("marked: installed=%v err=%v", inst, err)
+	}
+	if len(l.ExecutablePaths()) != 1 {
+		t.Fatal("a marked record must stay listed (the inventory shows it allowed:false)")
+	}
+	l.ClearDeleting("j1")
+	if inst, err := l.VerifyInstalledBinary(bin); !inst || err != nil {
+		t.Fatalf("cleared: installed=%v err=%v", inst, err)
+	}
+	l.MarkDeleting("j1")
+	if err := l.Remove("j1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := l.Lookup(bin); !ok {
+		t.Fatal("Remove did not clear the mark")
+	}
+}

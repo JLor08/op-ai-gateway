@@ -119,8 +119,14 @@ type PackageLedger interface {
 	Abort(jobID string) error
 	// Committed returns jobID's committed record.
 	Committed(jobID string) (Record, bool)
-	// Remove drops jobID's records (absent is not an error).
+	// Remove drops jobID's records (absent is not an error) and its
+	// deleting mark.
 	Remove(jobID string) error
+	// MarkDeleting makes jobID's committed record answer "not installed"
+	// (no start, no probe) until ClearDeleting or Remove (R56).
+	MarkDeleting(jobID string)
+	// ClearDeleting removes jobID's deleting mark.
+	ClearDeleting(jobID string)
 	// Records returns the committed records, sorted by InstalledAt.
 	Records() []Record
 	// Subscribe returns a channel signalled when the committed set changes.
@@ -148,7 +154,8 @@ type Installer struct {
 	afterRename func()
 
 	// installMu serialises the final-path re-check and rename of every
-	// worker, so two jobs for one final path can not both pass the check.
+	// worker, so two jobs for one final path can not both pass the check,
+	// and every delete's mark, in-use query and removal against them.
 	installMu sync.Mutex
 
 	// applyMu serialises Apply and Close.
@@ -163,8 +170,9 @@ type Installer struct {
 
 	// Lock order: applyMu, then mu, then a copyJob's mu. installMu,
 	// Reservations' lock, inv.mu and the ledger's lock are leaves: installMu
-	// is never taken while holding mu, and under installMu only the ledger
-	// (and the os.Root) is called.
+	// is never taken while holding mu, and under installMu only the ledger,
+	// the os.Root and (by a delete, R56) Options.BinariesInUse are called --
+	// the runtime's event loop answering it takes only the ledger's lock.
 	//
 	// mu guards everything below.
 	mu       sync.Mutex

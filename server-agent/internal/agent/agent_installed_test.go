@@ -127,8 +127,13 @@ func TestBinaryInventoryListsVerifiedInstalledBinaries(t *testing.T) {
 	src.verdict[good] = errors.New("an installed package file changed")
 	src.mu.Unlock()
 	ran = sync.Map{}
-	b.cache = map[string]cachedVersion{}
+	if _, cached := b.cache[good]; !cached {
+		t.Fatal("the verified probe was not cached")
+	}
 	b.rescan(context.Background())
+	if _, cached := b.cache[good]; cached {
+		t.Fatal("a failed verification left the cached probe of the binary")
+	}
 	for _, bi := range b.current {
 		if bi.Path == good && (bi.Allowed || bi.Version != "") {
 			t.Fatalf("tampered after verification = %+v", bi)

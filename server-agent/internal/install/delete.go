@@ -90,26 +90,39 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 }
 
 // runDelete removes the installed package the ledger records under the
-// entry's install job id:
+// entry's install job id. Everything after the first lookup runs under
+// installMu, so no copy can check or rename onto the same final path
+// meanwhile:
 //
 //  1. no committed record for that job: done (idempotent: a delete that
 //     already ran, also before a restart, or a package this agent never
 //     installed);
-//  2. any file of the record is the binary of a runtime instance that is not
-//     stopped or failed (BinariesInUse): failed install.package_in_use;
-//  3. otherwise, under installMu (so no copy can check or rename onto the
-//     same final path meanwhile): remove each file the record lists, only a
-//     regular file at exactly its recorded path, reached through real
-//     directories (removePackage); then remove the package's directories
-//     bottom-up, each only when empty, never above the package path; then
-//     drop the ledger record (last, so a failure leaves it deletable again);
-//     done.
+//  2. the record is marked deleting (R56): from here on the ledger answers
+//     "not installed" for its binaries, so the runtime's Permit refuses a
+//     start from the package and the inventory does not probe it;
+//  3. the runtime is asked which binaries are in use (BinariesInUse). Permit
+//     and the exec of a start run in one turn of its event loop, and the
+//     query is answered on that loop, so every start either ran before the
+//     answer (and is in it) or comes after the mark (and is refused). Any
+//     file of the record in use: the mark is cleared, failed
+//     install.package_in_use;
+//  4. otherwise remove each file the record lists, only a regular file whose
+//     every path component and leaf name is byte-exactly the recorded one
+//     (R57), reached through real directories inside the package's own
+//     os.Root (removePackage); then the package's directories bottom-up, each
+//     only when empty, never above the package path; then drop the ledger
+//     record (last, so a failure leaves it deletable again; Remove clears the
+//     mark, a failure clears it here); done.
 //
 // A foreign file in the package survives, and with it every directory up to
-// the package path. A cancel before step 3 reports nothing and changes
-// nothing; once removal began it completes, because a half-removed package
-// whose record is still listed is worse than either end state. ok=false
-// means cancelled.
+// the package path. A cancel before step 2 reports nothing and changes
+// nothing; once the mark is set the delete completes, because a half-removed
+// package whose record is still listed is worse than either end state.
+// ok=false means cancelled.
+//
+// Calling the runtime under installMu cannot deadlock: its event loop takes
+// only the ledger's leaf lock, never an installer lock. A copy waiting for
+// installMu meanwhile waits at most one event-loop turn longer.
 func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.JobReport, bool) {
 	done := transfer.JobReport{JobID: st.id, Phase: transfer.PhaseDone}
 	led := in.opts.Ledger
@@ -119,19 +132,8 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	if st.id == "" || st.installJobID == "" {
 		return failedReport(st.id, &Error{Code: CodeInvalidJob, Err: errors.New("delete without a job id")}), true
 	}
-	rec, ok := led.Committed(st.installJobID)
-	if !ok {
+	if _, ok := led.Committed(st.installJobID); !ok {
 		return done, true
-	}
-	// The runtime is asked outside every installer lock: its event loop may
-	// be busy for a moment, and nothing here may wait on it while holding a
-	// lock a copy needs.
-	var inUse []string
-	if f := in.opts.BinariesInUse; f != nil {
-		inUse = f()
-	}
-	if packageInUse(rec, inUse) {
-		return failedReport(st.id, &Error{Code: CodePackageInUse}), true
 	}
 	in.installMu.Lock()
 	defer in.installMu.Unlock()
@@ -140,16 +142,25 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	}
 	// Re-read under installMu: a concurrent delete of the same package may
 	// have finished meanwhile.
-	if rec, ok = led.Committed(st.installJobID); !ok {
+	rec, ok := led.Committed(st.installJobID)
+	if !ok {
 		return done, true
 	}
+	led.MarkDeleting(st.installJobID)
+	var inUse []string
+	if f := in.opts.BinariesInUse; f != nil {
+		inUse = f()
+	}
 	if packageInUse(rec, inUse) {
+		led.ClearDeleting(st.installJobID)
 		return failedReport(st.id, &Error{Code: CodePackageInUse}), true
 	}
 	if err := in.removePackage(rec); err != nil {
+		led.ClearDeleting(st.installJobID)
 		return failedReport(st.id, err), true
 	}
 	if err := led.Remove(st.installJobID); err != nil {
+		led.ClearDeleting(st.installJobID)
 		return failedReport(st.id, &Error{Code: CodeRecordFailed, Err: errors.New("the deletion could not be recorded")}), true
 	}
 	return done, true
@@ -193,99 +204,174 @@ func packageInUse(rec Record, inUse []string) bool {
 	return false
 }
 
-// removePackage removes rec's files and then its empty directories through
-// the install dir's os.Root of rec's kind. The package path is recomputed from
-// the record's validated segments (finalPath) and must name rec.Path: the
-// record never chooses a directory by itself. A package path that is missing,
-// or whose components are not all real directories (a link planted in its
-// place), holds nothing of ours: nothing is removed and the record may go.
-// A file that could not be removed is an error after every other file was
-// tried; the record then stays, so the delete can run again.
-func (in *Installer) removePackage(rec Record) error {
-	dir, rel, err := in.finalPath(rec.Kind, rec.Category, rec.Name, rec.Version)
-	if err != nil {
-		return err
-	}
-	if pathKey(filepath.Join(dir, filepath.FromSlash(rel)), foldPaths) != pathKey(rec.Path, foldPaths) {
-		return &Error{Code: CodeInvalidJob, Err: errors.New("the installed record does not name its install path")}
-	}
-	root := in.roots[rec.Kind]
-	if isReal, err := realDirs(root, rel); err != nil {
-		return &Error{Code: CodeIOFailed, Err: errors.New("the package path could not be checked")}
-	} else if !isReal {
-		return nil
-	}
-	var failed bool
-	for _, f := range rec.Files {
-		if !removeRecordedFile(root, rel, f.RelPath) {
-			failed = true
-		}
-	}
-	pruneEmptyDirs(root, rel, 0)
-	if failed {
-		return &Error{Code: CodeIOFailed, Err: errors.New("an installed file could not be removed")}
-	}
-	return nil
+// errNotOurs marks a path component or leaf that is missing or not what the
+// record names (a link, a non-directory, a name that only folds onto the
+// recorded one): nothing below it is ours, so it is skipped, not an error.
+var errNotOurs = errors.New("not the recorded entry")
+
+// exactNames reads directory names through a root, once per directory within
+// one delete, so a component can be required to exist under exactly its
+// recorded name (R57).
+type exactNames struct {
+	root *os.Root
+	dirs map[string]map[string]struct{}
 }
 
-// realDirs reports whether every component of rel (slash-separated, inside
-// root) exists as a real directory, never a link. A missing component is
-// false with no error.
-func realDirs(root *os.Root, rel string) (bool, error) {
-	cur := ""
-	for _, part := range strings.Split(rel, "/") {
-		cur = path.Join(cur, part)
-		fi, err := root.Lstat(cur)
+// has reports whether dir (inside root, "." for the root itself) holds an
+// entry named exactly name. A missing dir is false; another read error is an
+// error.
+func (x *exactNames) has(dir, name string) (bool, error) {
+	names, ok := x.dirs[dir]
+	if !ok {
+		d, err := x.root.Open(dir)
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
 		}
 		if err != nil {
 			return false, err
 		}
-		if !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
-			return false, nil
+		list, err := d.Readdirnames(-1)
+		_ = d.Close()
+		if err != nil {
+			return false, err
 		}
+		names = make(map[string]struct{}, len(list))
+		for _, n := range list {
+			names[n] = struct{}{}
+		}
+		x.dirs[dir] = names
 	}
-	return true, nil
+	_, hit := names[name]
+	return hit, nil
 }
 
-// removeRecordedFile removes pkg/relFile when it is a regular file reached
-// through real directories below pkg (Lstat on every component, no link
-// followed). A missing file, a link or anything else in its place is left
-// alone and counts as success (it is not, or no longer, ours). It reports
-// false only when a regular file at the recorded path could not be removed.
-func removeRecordedFile(root *os.Root, pkg, relFile string) bool {
+// entry checks the component rel (slash-separated inside x.root): its parent
+// lists exactly its last element by name, and it Lstats as a real directory
+// (wantDir) or a regular file. It returns errNotOurs for a missing, renamed
+// (only case-equal), linked or wrong-kind entry, and another error when it
+// could not be checked (the delete then fails and keeps the record).
+func (x *exactNames) entry(rel string, wantDir bool) error {
+	hit, err := x.has(path.Dir(rel), path.Base(rel))
+	if err != nil {
+		return err
+	}
+	if !hit {
+		return errNotOurs
+	}
+	fi, err := x.root.Lstat(rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return errNotOurs
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		return errNotOurs
+	}
+	if wantDir && !fi.IsDir() || !wantDir && !fi.Mode().IsRegular() {
+		return errNotOurs
+	}
+	return nil
+}
+
+// removePackage removes rec's files and then its empty directories. The
+// package path is recomputed from the record's validated segments
+// (finalPath) and must be exactly rec.Path: the record never chooses a
+// directory by itself. Every component of it must be a real directory under
+// exactly its recorded name; one that is missing, linked or only case-equal
+// holds nothing of ours, so nothing is removed and the record may go. Then
+// all work happens inside an os.Root opened on the package directory itself,
+// so nothing outside the package is reachable even through a directory
+// swapped meanwhile. A file that could not be removed, or checked, is an
+// error after every other file was tried; the record then stays, so the
+// delete can run again.
+func (in *Installer) removePackage(rec Record) error {
+	dir, rel, err := in.finalPath(rec.Kind, rec.Category, rec.Name, rec.Version)
+	if err != nil {
+		return err
+	}
+	if filepath.Join(dir, filepath.FromSlash(rel)) != rec.Path {
+		return &Error{Code: CodeInvalidJob, Err: errors.New("the installed record does not name its install path")}
+	}
+	root := in.roots[rec.Kind]
+	top := &exactNames{root: root, dirs: map[string]map[string]struct{}{}}
+	cur := ""
+	for _, part := range strings.Split(rel, "/") {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = path.Join(cur, part)
+		}
+		if err := top.entry(cur, true); errors.Is(err, errNotOurs) {
+			return nil
+		} else if err != nil {
+			return &Error{Code: CodeIOFailed, Err: errors.New("the package path could not be checked")}
+		}
+	}
+	pkg, err := root.OpenRoot(rel)
+	if err != nil {
+		return &Error{Code: CodeIOFailed, Err: errors.New("the package directory could not be opened")}
+	}
+	x := &exactNames{root: pkg, dirs: map[string]map[string]struct{}{}}
+	var failed bool
+	for _, f := range rec.Files {
+		if err := removeRecordedFile(x, f.RelPath); err != nil {
+			failed = true
+		}
+	}
+	pruneEmptyDirs(pkg, ".", 0)
+	_ = pkg.Close()
+	_ = root.Remove(rel) // the package directory itself, only when empty
+	if failed {
+		return &Error{Code: CodeIOFailed, Err: errors.New("an installed file could not be removed")}
+	}
+	return nil
+}
+
+// removeRecordedFile removes relFile inside the package root when every
+// directory component and the leaf exist under byte-exactly the recorded
+// names (R57: on a case-insensitive volume a foreign LIB.so replacing lib.so
+// resolves under either spelling, and must survive), every component is a
+// real directory (Lstat, no link followed) and the leaf a regular file. A
+// missing or foreign entry is skipped (nil: not, or no longer, ours). An
+// entry that could not be checked, or a recorded file that could not be
+// removed, is an error, so the record is kept.
+func removeRecordedFile(x *exactNames, relFile string) error {
 	if !filepath.IsLocal(filepath.FromSlash(relFile)) {
-		return true // never a record the ledger accepts; touch nothing
+		return nil // never a record the ledger accepts; touch nothing
 	}
 	parts := strings.Split(relFile, "/")
-	cur := pkg
-	for _, part := range parts[:len(parts)-1] {
-		cur = path.Join(cur, part)
-		fi, err := root.Lstat(cur)
-		if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
-			return true
+	cur := ""
+	for i, part := range parts {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = path.Join(cur, part)
+		}
+		err := x.entry(cur, i < len(parts)-1)
+		if errors.Is(err, errNotOurs) {
+			return nil
+		}
+		if err != nil {
+			return err
 		}
 	}
-	target := path.Join(pkg, relFile)
-	fi, err := root.Lstat(target)
-	if err != nil || !fi.Mode().IsRegular() {
-		return true
+	if err := x.root.Remove(cur); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	if err := root.Remove(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false
-	}
-	return true
+	return nil
 }
 
-// pruneEmptyDirs removes rel and every real directory below it that is empty
-// once its own empty subdirectories are gone, bottom-up (post-order); a
-// directory holding anything else (a foreign file, a link) stays, and with it
-// every directory above it up to rel. Links are never followed: only entries
-// that Lstat as real directories are descended into. Directories the record
-// does not list are pruned too when empty (an archive's empty directories,
-// R51a): they carry no data, and leaving them would keep the package path in
-// place so that installing the package again failed install.target_exists.
+// pruneEmptyDirs removes every real directory below rel that is empty once
+// its own empty subdirectories are gone, bottom-up (post-order), and rel
+// itself unless it is "." (the root's own directory, which the caller removes
+// after closing the root); a directory holding anything else (a foreign file,
+// a link) stays, and with it every directory above it. Links are never
+// followed: only entries that Lstat as real directories are descended into.
+// Directories the record does not list are pruned too when empty (an
+// archive's empty directories, R51a): they carry no data, and leaving them
+// would keep the package path in place so that installing the package again
+// failed install.target_exists.
 func pruneEmptyDirs(root *os.Root, rel string, depth int) {
 	if depth > maxPruneDepth {
 		return
@@ -303,5 +389,7 @@ func pruneEmptyDirs(root *os.Root, rel string, depth int) {
 			}
 		}
 	}
-	_ = root.Remove(rel) // fails, harmlessly, while the directory is not empty
+	if rel != "." {
+		_ = root.Remove(rel) // fails, harmlessly, while the directory is not empty
+	}
 }

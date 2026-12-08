@@ -115,8 +115,12 @@ type Ledger struct {
 	index      map[string]lookupEntry
 	cache      map[string]cacheEntry
 	reconciled map[string]struct{}
-	changed    chan struct{}
-	subs       []chan struct{} // Subscribe's channels, signalled with changed
+	// deleting marks committed records a delete is removing (R56): Lookup,
+	// and so VerifyInstalledBinary and the local policy's Permit, treat a
+	// marked record as not installed. In memory only; Remove clears it.
+	deleting map[string]struct{}
+	changed  chan struct{}
+	subs     []chan struct{} // Subscribe's channels, signalled with changed
 }
 
 // OpenLedger loads the ledger at path. Install paths are validated against
@@ -139,6 +143,7 @@ func OpenLedger(path, binariesDir, modelsDir string, logf func(string, ...any)) 
 		index:      map[string]lookupEntry{},
 		cache:      map[string]cacheEntry{},
 		reconciled: map[string]struct{}{},
+		deleting:   map[string]struct{}{},
 		changed:    make(chan struct{}, 1),
 	}
 	removeStaleTemps(path)
@@ -578,8 +583,9 @@ func (l *Ledger) Pending(jobID string) bool {
 }
 
 // ReconciledAtOpen reports whether OpenLedger found jobID pending and
-// committed it after verifying the tree. The installer asks this at the
-// first Apply so such a job reports done instead of install.target_exists.
+// committed it after verifying the tree. It is diagnostic: the installer
+// reports such a job done through its committed record (Committed), which
+// also covers an install whose done report was lost across a restart.
 func (l *Ledger) ReconciledAtOpen(jobID string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -613,9 +619,34 @@ func (l *Ledger) Remove(jobID string) error {
 	if !has {
 		return nil
 	}
-	return l.mutate(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
+	if err := l.mutate(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
 		return without(rs, jobID), without(ps, jobID), nil
-	})
+	}); err != nil {
+		return err
+	}
+	l.ClearDeleting(jobID)
+	return nil
+}
+
+// MarkDeleting marks jobID's committed record as being deleted (R56): until
+// ClearDeleting or Remove, Lookup and VerifyInstalledBinary answer "not
+// installed" for its files, so Permit refuses a start from the package and
+// the binary inventory does not probe it. A delete sets it before it asks the
+// runtime which binaries are in use: Permit and the exec of a start run in
+// one turn of the runtime's event loop, and that query is answered on the
+// same loop, so a start either ran before the answer (and is counted in use)
+// or is refused.
+func (l *Ledger) MarkDeleting(jobID string) {
+	l.mu.Lock()
+	l.deleting[jobID] = struct{}{}
+	l.mu.Unlock()
+}
+
+// ClearDeleting removes jobID's deleting mark (absent is not an error).
+func (l *Ledger) ClearDeleting(jobID string) {
+	l.mu.Lock()
+	delete(l.deleting, jobID)
+	l.mu.Unlock()
 }
 
 // Records returns a copy of the committed records sorted by InstalledAt.
@@ -656,7 +687,7 @@ func (l *Ledger) ExecutablePaths() []string {
 // binaryPath. The path must be absolute, already clean (a lexical alias such
 // as link/../x is not the recorded path), strictly below the binaries dir,
 // and equal to the recorded path (ASCII case-insensitive on Windows and macOS
-// only).
+// only). A record a delete has marked (MarkDeleting) is not found.
 func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 	if !canonicalAbs(binaryPath) || !pathStrictlyWithin(binaryPath, l.binDir, l.fold) {
 		return Record{}, RecordFile{}, false
@@ -668,6 +699,9 @@ func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 		return Record{}, RecordFile{}, false
 	}
 	r := l.records[e.rec]
+	if _, marked := l.deleting[r.JobID]; marked {
+		return Record{}, RecordFile{}, false // being deleted: not installed (R56)
+	}
 	return cloneRecord(r), r.Files[e.file], true
 }
 

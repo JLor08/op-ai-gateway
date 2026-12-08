@@ -90,6 +90,10 @@ func (l *fakeLedger) Records() []Record {
 
 func (l *fakeLedger) Subscribe() <-chan struct{} { return l.sub }
 
+func (l *fakeLedger) MarkDeleting(string) {}
+
+func (l *fakeLedger) ClearDeleting(string) {}
+
 func (l *fakeLedger) Pending(id string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -408,7 +412,8 @@ func TestDeleteInstalledIdempotent(t *testing.T) {
 	if len(in2.Report().Jobs) != 0 {
 		t.Fatalf("report after the document emptied = %+v", in2.Report().Jobs)
 	}
-	// An incomplete entry fails, an id shared with a copy job is ignored.
+	// An incomplete entry fails (an id shared with a copy job: see
+	// TestDeleteInstalledIDSharedWithCopyIgnored).
 	in2.Apply(deleteDoc(transfer.InstalledDelete{JobID: "del-3"}))
 	if r := waitPhase(t, in2, "del-3", transfer.PhaseFailed); r.ErrorCode != CodeInvalidJob {
 		t.Fatalf("incomplete delete = %+v", r)
@@ -497,5 +502,236 @@ func TestInstalledPackagesInventoryDelta(t *testing.T) {
 	}
 	if p, _ := in.PendingInstalledPackages(); p == nil || len(*p) != 0 {
 		t.Fatalf("after remove = %v", p)
+	}
+}
+
+// TestDeleteInstalledMarksBeforeAskingTheRuntime is the start/delete race
+// (R56): the runtime is asked which binaries are in use only after the record
+// is marked deleting, so a start whose Permit runs after that answer finds the
+// binary "not installed" and is refused. The runtime answers "nothing" on its
+// first call and would report the binary on any later one; the delete asks
+// exactly once, and during that call verification already refuses.
+func TestDeleteInstalledMarksBeforeAskingTheRuntime(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	rec := writePackage(t, e.bins, "job-1", time.Now())
+	if err := led.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(rec.Path, "bin", "server")
+	if inst, err := led.VerifyInstalledBinary(bin); !inst || err != nil {
+		t.Fatalf("before the delete: installed=%v err=%v", inst, err)
+	}
+	var calls int
+	var installedDuring bool
+	in := ledgerInstaller(t, e, led, func() []string {
+		calls++
+		// What the runtime's Permit answers for a start in the turn after
+		// this query.
+		inst, err := led.VerifyInstalledBinary(bin)
+		if calls == 1 {
+			installedDuring = inst || err != nil
+			return nil
+		}
+		return []string{bin}
+	})
+	in.Apply(deleteDoc(transfer.InstalledDelete{JobID: "del-1", InstallJobID: "job-1"}))
+	waitPhase(t, in, "del-1", transfer.PhaseDone)
+	if calls != 1 {
+		t.Fatalf("BinariesInUse called %d times, want once", calls)
+	}
+	if installedDuring {
+		t.Fatal("while the runtime was asked, the package still verified as installed: a start could race the delete")
+	}
+	if exists(rec.Path) {
+		t.Fatal("package not removed")
+	}
+}
+
+// TestDeleteInstalledInUseClearsMark: a refused delete leaves the package
+// startable again.
+func TestDeleteInstalledInUseClearsMark(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	rec := writePackage(t, e.bins, "job-1", time.Now())
+	if err := led.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(rec.Path, "bin", "server")
+	var markedDuring bool
+	in := ledgerInstaller(t, e, led, func() []string {
+		inst, _ := led.VerifyInstalledBinary(bin)
+		markedDuring = !inst
+		return []string{bin}
+	})
+	in.Apply(deleteDoc(transfer.InstalledDelete{JobID: "del-1", InstallJobID: "job-1"}))
+	if r := waitPhase(t, in, "del-1", transfer.PhaseFailed); r.ErrorCode != CodePackageInUse {
+		t.Fatalf("report = %+v", r)
+	}
+	if !markedDuring {
+		t.Fatal("the record was not marked while the runtime was asked")
+	}
+	if inst, err := led.VerifyInstalledBinary(bin); !inst || err != nil {
+		t.Fatalf("after a refused delete: installed=%v err=%v, want the mark cleared", inst, err)
+	}
+}
+
+// TestDeleteInstalledKeepsCaseVariantForeignFiles (R57): on a case-insensitive
+// volume a foreign LIB.so that replaced the recorded lib.so, and a foreign
+// BIN/ that replaced the recorded bin/, resolve under the recorded spelling;
+// the delete compares names byte-exactly and leaves both. (On a case-sensitive
+// volume they are plainly different names and survive as well.)
+func TestDeleteInstalledKeepsCaseVariantForeignFiles(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	rec := writePackage(t, e.bins, "job-1", time.Now())
+	if err := led.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(rec.Path, "lib.so")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rec.Path, "LIB.so"), []byte("foreign lib"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(rec.Path, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(rec.Path, "BIN"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rec.Path, "BIN", "server"), []byte("foreign server"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	caseInsensitive := exists(filepath.Join(rec.Path, "lib.so"))
+	t.Logf("case-insensitive volume: %v", caseInsensitive)
+	in := ledgerInstaller(t, e, led, nil)
+	in.Apply(deleteDoc(transfer.InstalledDelete{JobID: "del-1", InstallJobID: "job-1"}))
+	waitPhase(t, in, "del-1", transfer.PhaseDone)
+	names := func(dir string) []string {
+		ents, _ := os.ReadDir(dir)
+		var out []string
+		for _, en := range ents {
+			out = append(out, en.Name())
+		}
+		return out
+	}
+	if got := names(rec.Path); len(got) != 2 || got[0] != "BIN" || got[1] != "LIB.so" {
+		t.Fatalf("package dir after the delete = %v, want the foreign [BIN LIB.so]", got)
+	}
+	if got := names(filepath.Join(rec.Path, "BIN")); len(got) != 1 || got[0] != "server" {
+		t.Fatalf("BIN after the delete = %v, want the foreign server", got)
+	}
+	if _, ok := led.Committed("job-1"); ok {
+		t.Fatal("record kept")
+	}
+}
+
+// TestDeleteInstalledModel: a model record is removed under the models dir
+// (the root chosen by the record's kind); the category directory stays.
+func TestDeleteInstalledModel(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	pkg := filepath.Join(e.models, "chat", "qwen3")
+	if err := os.MkdirAll(filepath.Join(pkg, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a, b := []byte("weights"), []byte(`{"k":1}`)
+	if err := os.WriteFile(filepath.Join(pkg, "m.gguf"), a, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkg, "sub", "c.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec := Record{
+		JobID: "job-m", PackageID: "p-m", Kind: pkgfmt.KindModel, Category: "chat", Name: "qwen3",
+		Digest: "d", Path: pkg, InstalledAt: time.Now(),
+		Files: []RecordFile{{RelPath: "m.gguf", Size: int64(len(a)), SHA256: shaHex(a)}, {RelPath: "sub/c.json", Size: int64(len(b)), SHA256: shaHex(b)}},
+	}
+	if err := led.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	// A binary package with the same relative layout must not be touched.
+	bin := writePackage(t, e.bins, "job-b", time.Now())
+	in := ledgerInstaller(t, e, led, nil)
+	in.Apply(deleteDoc(transfer.InstalledDelete{JobID: "del-m", InstallJobID: "job-m"}))
+	waitPhase(t, in, "del-m", transfer.PhaseDone)
+	if exists(pkg) || !exists(filepath.Join(e.models, "chat")) {
+		t.Fatal("model package not removed, or its category directory removed")
+	}
+	if !exists(filepath.Join(bin.Path, "bin", "server")) {
+		t.Fatal("a model delete touched the binaries dir")
+	}
+}
+
+// TestDeleteInstalledIDSharedWithCopyIgnored: one id, one job -- a delete
+// whose id is also a copy job of the document does nothing.
+func TestDeleteInstalledIDSharedWithCopyIgnored(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	rec := writePackage(t, e.bins, "job-1", time.Now())
+	if err := led.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	in := ledgerInstaller(t, e, led, nil)
+	in.Apply(transfer.Document{Target: &transfer.TargetSection{
+		Copies:  []transfer.CopyJob{{JobID: "dup"}},
+		Deletes: []transfer.InstalledDelete{{JobID: "dup", InstallJobID: "job-1"}},
+	}})
+	r := waitPhase(t, in, "dup", transfer.PhaseFailed)
+	if r.ErrorCode != CodeInvalidJob {
+		t.Fatalf("report = %+v, want the copy's own refusal", r)
+	}
+	if n := len(in.Report().Jobs); n != 1 {
+		t.Fatalf("report has %d entries, want the copy only", n)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if !exists(filepath.Join(rec.Path, "bin", "server")) {
+		t.Fatal("the ignored delete removed the package")
+	}
+	if _, ok := led.Committed("job-1"); !ok {
+		t.Fatal("the ignored delete dropped the record")
+	}
+}
+
+// TestDeleteInstalledUncheckableEntryKeepsRecord (M1): an entry that cannot
+// be checked (here: an unreadable directory) is a failure that keeps the
+// record, not "not ours".
+func TestDeleteInstalledUncheckableEntryKeepsRecord(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory permissions differ on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	rec := writePackage(t, e.bins, "job-1", time.Now())
+	if err := led.Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(rec.Path, "bin")
+	if err := os.Chmod(binDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(binDir, 0o755) })
+	in := ledgerInstaller(t, e, led, nil)
+	in.Apply(deleteDoc(transfer.InstalledDelete{JobID: "del-1", InstallJobID: "job-1"}))
+	if r := waitPhase(t, in, "del-1", transfer.PhaseFailed); r.ErrorCode != CodeIOFailed {
+		t.Fatalf("report = %+v", r)
+	}
+	if _, ok := led.Committed("job-1"); !ok {
+		t.Fatal("record dropped though a recorded file could not be checked")
+	}
+	if err := os.Chmod(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(filepath.Join(binDir, "server")) {
+		t.Fatal("the unchecked file was removed")
+	}
+	in.Apply(deleteDoc(transfer.InstalledDelete{JobID: "del-2", InstallJobID: "job-1"}))
+	waitPhase(t, in, "del-2", transfer.PhaseDone)
+	if exists(rec.Path) {
+		t.Fatal("the retried delete did not remove the package")
 	}
 }

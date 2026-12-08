@@ -471,11 +471,6 @@ func installedReason(err error) string {
 //
 // Separators are recognised as Go's hasExt does (`:`, `\`, `/`), so the rule
 // is testable on every GOOS.
-// InstalledExecOK is installedExecOK for this host's GOOS: whether binary
-// could ever be permitted as an installed binary by name alone. The binary
-// inventory uses it so it never probes what Permit would refuse.
-func InstalledExecOK(binary string) bool { return installedExecOK(binary, goruntime.GOOS) }
-
 func installedExecOK(binary, goos string) bool {
 	if goos != "windows" {
 		return true
@@ -483,6 +478,11 @@ func installedExecOK(binary, goos string) bool {
 	base := binary[strings.LastIndexAny(binary, `:\/`)+1:]
 	return len(base) > len(".exe") && strings.EqualFold(base[len(base)-len(".exe"):], ".exe")
 }
+
+// InstalledExecOK is installedExecOK for this host's GOOS: whether binary
+// could ever be permitted as an installed binary by name alone. The binary
+// inventory uses it so it never probes what Permit would refuse.
+func InstalledExecOK(binary string) bool { return installedExecOK(binary, goruntime.GOOS) }
 
 // WSLPolicy is the launcher configuration for WSL specs. The zero value refuses
 // every WSL spec: nothing is permitted until the operator names the wsl.exe, a
