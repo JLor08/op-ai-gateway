@@ -8,13 +8,18 @@
 // archive there, and only then renames the assembled tree onto the final
 // path computed from its own config and validated segments. An existing final
 // path is never overwritten; a failed or cancelled job leaves nothing outside
-// .staging. The Installer is a transfer.Consumer.
+// .staging. Every install is recorded two-phase in the agent's install ledger
+// (Begin before the rename, Commit after it); the ledger's committed records
+// are the installed-package inventory, and a delete entry of the document
+// removes exactly the files (and then empty directories) a record lists. The
+// Installer is a transfer.Consumer.
 package install
 
 import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
@@ -34,8 +39,8 @@ const (
 	defaultMaxConcurrent = 2
 )
 
-// Record describes one finished installation: what OnInstalled receives
-// after the package was renamed onto its final path.
+// Record describes one installation: what the ledger receives (Begin) before
+// the package is renamed onto its final path.
 type Record struct {
 	JobID     string
 	PackageID string
@@ -80,10 +85,20 @@ type Options struct {
 	// storage server) so neither overcommits a volume the other writes to;
 	// Free and VolumeOf are then not used.
 	Reservations *diskspace.Reservations
-	// OnInstalled is called after the rename onto the final path; an error
-	// moves the package back into staging and fails the job
-	// install.record_failed. nil = no-op.
-	OnInstalled func(Record) error
+	// Ledger records every installation two-phase (Ruling R45): Begin before
+	// the rename onto the final path, Commit after it, Abort when the rename
+	// is rolled back. A Begin or Commit error rolls the package back into
+	// staging and fails the job install.record_failed. It is also what a
+	// delete entry removes through (only the files a committed record lists)
+	// and the source of the installed-package inventory. nil = installs still
+	// work, unrecorded (logged once by New), nothing is deletable and no
+	// inventory is reported. Assign only a proven-non-nil value (never a
+	// typed-nil interface). *Ledger implements it.
+	Ledger PackageLedger
+	// BinariesInUse lists the binaries of every runtime instance that is not
+	// stopped or failed (runtime.Manager.BinariesInUse). A delete refuses
+	// while any file of the package is one of them. nil = nothing runs here.
+	BinariesInUse func() []string
 	// AllowInstalledBinaries is the operator's runtime_allow_installed_binaries
 	// opt-in. The installer does not act on it; Caps reports it (effective
 	// only with a binaries dir) for the telemetry sample.
@@ -91,6 +106,28 @@ type Options struct {
 	RetryBudget            time.Duration
 	Now                    func() time.Time
 }
+
+// PackageLedger is the install ledger as the installer uses it. Its lock is a
+// leaf: the installer calls it under installMu (never under mu, so a ledger
+// that writes its file does not hold up Report), and it calls nothing back.
+type PackageLedger interface {
+	// Begin persists r as pending before the rename onto the final path.
+	Begin(r Record) error
+	// Commit turns jobID's pending record into a committed one.
+	Commit(jobID string) error
+	// Abort drops jobID's pending record (absent is not an error).
+	Abort(jobID string) error
+	// Committed returns jobID's committed record.
+	Committed(jobID string) (Record, bool)
+	// Remove drops jobID's records (absent is not an error).
+	Remove(jobID string) error
+	// Records returns the committed records, sorted by InstalledAt.
+	Records() []Record
+	// Subscribe returns a channel signalled when the committed set changes.
+	Subscribe() <-chan struct{}
+}
+
+var _ PackageLedger = (*Ledger)(nil)
 
 // Installer owns one os.Root per configured install dir.
 type Installer struct {
@@ -120,10 +157,19 @@ type Installer struct {
 	// wg counts workers and removal cleanups; Close waits for it.
 	wg sync.WaitGroup
 
-	// mu guards everything below. Lock order: mu, then a copyJob's mu; never
-	// installMu while holding mu.
+	// inv is the installed-package inventory delta (inventory.go); its own
+	// lock is a leaf.
+	inv installedInventory
+
+	// Lock order: applyMu, then mu, then a copyJob's mu. installMu,
+	// Reservations' lock, inv.mu and the ledger's lock are leaves: installMu
+	// is never taken while holding mu, and under installMu only the ledger
+	// (and the os.Root) is called.
+	//
+	// mu guards everything below.
 	mu       sync.Mutex
 	jobs     map[string]*jobState     // copy jobs of the last document
+	deletes  map[string]*deleteState  // delete jobs of the last document
 	removing map[string]chan struct{} // job id -> closed when its removal cleanup ended
 	running  int                      // workers started and not yet ended
 	applied  bool                     // the first document has been applied
@@ -144,7 +190,12 @@ func New(opts Options) (*Installer, error) {
 	}
 	in := &Installer{
 		opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog,
-		jobs: map[string]*jobState{}, removing: map[string]chan struct{}{},
+		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, removing: map[string]chan struct{}{},
+	}
+	if opts.Ledger == nil {
+		slog.Warn("install: no install ledger; installed packages are not recorded, listed or deletable")
+	} else {
+		in.inv.init(opts.Ledger)
 	}
 	if opts.Reservations != nil {
 		in.reservations = opts.Reservations
@@ -207,6 +258,9 @@ func (in *Installer) Close() {
 		if st.cancel != nil {
 			st.cancel()
 		}
+	}
+	for _, d := range in.deletes {
+		d.cancel()
 	}
 	in.mu.Unlock()
 	in.wg.Wait()

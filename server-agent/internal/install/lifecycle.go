@@ -15,6 +15,7 @@ import (
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,7 +64,8 @@ func (in *Installer) Caps() *sample.InstallCaps {
 
 var _ transfer.Consumer = (*Installer)(nil)
 
-// Apply adopts a transfer document's target section. A job that left the
+// Apply adopts a transfer document's target section: its copies (below) and
+// its installed-package deletes (applyDeletesLocked). A job that left the
 // document is cancelled, its worker awaited, its staging removed and its
 // reservation released (in the background). A new job is admitted:
 // validated, its final path checked absent and its space reserved; at most
@@ -76,8 +78,9 @@ func (in *Installer) Apply(doc transfer.Document) {
 	defer in.applyMu.Unlock()
 
 	var copies []transfer.CopyJob
+	var deletes []transfer.InstalledDelete
 	if doc.Target != nil {
-		copies = doc.Target.Copies
+		copies, deletes = doc.Target.Copies, doc.Target.Deletes
 	}
 	want := make(map[string]transfer.CopyJob, len(copies))
 	order := make([]string, 0, len(copies))
@@ -102,6 +105,7 @@ func (in *Installer) Apply(doc transfer.Document) {
 			in.removeLocked(st)
 		}
 	}
+	in.applyDeletesLocked(deletes, want)
 	var fresh []transfer.CopyJob
 	for _, id := range order {
 		if st, ok := in.jobs[id]; ok {
@@ -157,7 +161,7 @@ func refreshLocked(st *jobState, spec transfer.CopyJob) {
 // removed.
 func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	st := &jobState{id: spec.JobID, seq: seq, kind: spec.Package.Kind}
-	fail := func(err error) *jobState {
+	finish := func(r transfer.JobReport) *jobState {
 		// A pending removal cleanup of an earlier job with this id owns its
 		// staging (its worker may still be finalising); never race it.
 		in.mu.Lock()
@@ -166,10 +170,10 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 		if !pending {
 			in.removeStaging(st.id)
 		}
-		r := failedReport(st.id, err)
 		st.terminal = &r
 		return st
 	}
+	fail := func(err error) *jobState { return finish(failedReport(st.id, err)) }
 	j, err := in.newCopyJob(spec)
 	if err != nil {
 		return fail(err)
@@ -193,6 +197,9 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 		return fail(&Error{Code: CodeIOFailed, Err: errors.New("final path could not be checked")})
 	}
 	if exists {
+		if r, ok := in.committedResult(spec, dir, rel); ok {
+			return finish(r)
+		}
 		return fail(&Error{Code: CodeTargetExists})
 	}
 	if in.reservations != nil {
@@ -217,6 +224,37 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	}
 	st.job, st.dir, st.finalRel = j, dir, rel
 	return st
+}
+
+// committedResult is the done report of a job whose package the ledger
+// already holds as this very job's committed install at its final path: an
+// install that OpenLedger found pending after a crash between the rename and
+// Commit and committed after verifying the tree (Ledger.ReconciledAtOpen,
+// Ruling R45), or one that finished before a restart whose done report never
+// reached the gateway. Either way the tree at the final path is this job's
+// verified result, so the job reports done with it instead of
+// install.target_exists. The record must name exactly the final path the
+// spec computes to; anything else stays install.target_exists.
+func (in *Installer) committedResult(spec transfer.CopyJob, dir, rel string) (transfer.JobReport, bool) {
+	if in.opts.Ledger == nil {
+		return transfer.JobReport{}, false
+	}
+	rec, ok := in.opts.Ledger.Committed(spec.JobID)
+	if !ok || rec.Path != filepath.Join(dir, filepath.FromSlash(rel)) || rec.Kind != spec.Package.Kind {
+		return transfer.JobReport{}, false
+	}
+	var total int64
+	for _, f := range spec.Package.Files {
+		total += f.Size
+	}
+	files := make([]transfer.FileSpec, len(rec.Files))
+	for i, f := range rec.Files {
+		files[i] = transfer.FileSpec{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256}
+	}
+	return transfer.JobReport{
+		JobID: spec.JobID, Phase: transfer.PhaseDone, BytesDone: total, BytesTotal: total,
+		Result: &transfer.JobResult{Path: rec.Path, Files: files},
+	}, true
 }
 
 // padded is n plus diskspace.SafetyMargin(n) (0 stays 0). A job holds its
@@ -455,7 +493,7 @@ func (in *Installer) sweepOrphans(want map[string]transfer.CopyJob) {
 
 // Report returns one entry per job of the current document: live progress
 // while it is queued or running, its outcome once finished (repeated until
-// the job leaves the document).
+// the job leaves the document). A delete reports queued until it finished.
 func (in *Installer) Report() transfer.Report {
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -475,6 +513,13 @@ func (in *Installer) Report() transfer.Report {
 			RateBPS:     int64(p.RateBps),
 			CurrentFile: p.File,
 		})
+	}
+	for _, d := range in.deletes {
+		if d.terminal != nil {
+			jobs = append(jobs, *d.terminal)
+			continue
+		}
+		jobs = append(jobs, transfer.JobReport{JobID: d.id, Phase: transfer.PhaseQueued})
 	}
 	sort.Slice(jobs, func(i, k int) bool { return jobs[i].JobID < jobs[k].JobID })
 	return transfer.Report{Jobs: jobs}
@@ -514,6 +559,8 @@ var codeMessages = map[string]string{
 	CodeNoSpace:           "not enough free space in the install directory",
 	CodeSpaceUnknown:      "the free space of the install directory could not be determined",
 	CodeRecordFailed:      "the installation could not be recorded",
+	CodePackageInUse:      "a runtime instance runs a binary of the installed package",
+	CodeLedgerUnavailable: "the install ledger is not available",
 }
 
 func messageFor(code string) string {

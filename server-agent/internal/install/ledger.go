@@ -116,6 +116,7 @@ type Ledger struct {
 	cache      map[string]cacheEntry
 	reconciled map[string]struct{}
 	changed    chan struct{}
+	subs       []chan struct{} // Subscribe's channels, signalled with changed
 }
 
 // OpenLedger loads the ledger at path. Install paths are validated against
@@ -132,7 +133,7 @@ func OpenLedger(path, binariesDir, modelsDir string, logf func(string, ...any)) 
 	}
 	l := &Ledger{
 		path: path, binDir: binariesDir, modDir: modelsDir,
-		fold:       runtime.GOOS == "windows" || runtime.GOOS == "darwin",
+		fold:       foldPaths,
 		logf:       logf,
 		hashFn:     hashOpenFile,
 		index:      map[string]lookupEntry{},
@@ -279,6 +280,11 @@ func (l *Ledger) conflicts(r Record, set []Record) bool {
 	}
 	return false
 }
+
+// foldPaths: ledger paths compare ASCII-case-insensitively on Windows and
+// macOS (case-insensitive by default), exactly elsewhere. The delete's in-use
+// check compares with the same rule.
+var foldPaths = runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 
 // key normalises a path for comparison.
 func (l *Ledger) key(p string) string { return pathKey(p, l.fold) }
@@ -447,16 +453,35 @@ func (l *Ledger) mutate(jobID string, fn func(records, pending []Record) ([]Reco
 	return nil
 }
 
+// notify signals Changed and every subscriber (latest wins). Callers hold mu
+// or are the constructor.
 func (l *Ledger) notify() {
-	select {
-	case l.changed <- struct{}{}:
-	default:
+	for _, c := range append([]chan struct{}{l.changed}, l.subs...) {
+		select {
+		case c <- struct{}{}:
+		default:
+		}
 	}
 }
 
 // Changed signals (latest wins, buffered 1) that the committed set changed;
-// Begin and Abort do not signal.
+// Begin and Abort do not signal. It is one channel: with several consumers
+// only one of them would wake, so each consumer takes its own Subscribe.
 func (l *Ledger) Changed() <-chan struct{} { return l.changed }
+
+// Subscribe returns a new channel signalled (latest wins, buffered 1)
+// whenever the committed set changes, exactly like Changed. Each consumer of
+// the ledger's changes (the installed-package inventory, the binary
+// inventory, the prewarm goroutine) takes its own, so none steals another's
+// wake-up. A new subscription starts unsignalled: a consumer reads the
+// current state once when it starts.
+func (l *Ledger) Subscribe() <-chan struct{} {
+	c := make(chan struct{}, 1)
+	l.mu.Lock()
+	l.subs = append(l.subs, c)
+	l.mu.Unlock()
+	return c
+}
 
 func without(set []Record, jobID string) []Record {
 	var out []Record
@@ -601,6 +626,29 @@ func (l *Ledger) Records() []Record {
 	for i, r := range l.records {
 		out[i] = cloneRecord(r)
 	}
+	return out
+}
+
+// ExecutablePaths lists the absolute path of every executable file of a
+// committed binary record (the paths Lookup and VerifyInstalledBinary
+// answer for), sorted. Pending and dormant records contribute nothing. The
+// binary inventory lists these; listing says nothing about whether one may
+// run, which VerifyInstalledBinary decides per path.
+func (l *Ledger) ExecutablePaths() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, r := range l.records {
+		if r.Kind != pkgfmt.KindBinary {
+			continue
+		}
+		for _, f := range r.Files {
+			if f.Executable {
+				out = append(out, filepath.Join(r.Path, filepath.FromSlash(f.RelPath)))
+			}
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 

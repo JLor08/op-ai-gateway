@@ -703,6 +703,26 @@ func (m *Manager) Status() []Status {
 	}
 }
 
+// BinariesInUse returns the binary of every native instance that is not
+// stopped or failed -- starting, running, draining, waiting in backoff or for
+// VRAM, or still holding a live process whatever its state -- deduplicated
+// and sorted, read on the event loop like Status. A deleted installed package
+// must not be one of them (install.package_in_use). WSL instances are left
+// out: their binary is a path inside the distro, never a host file. Stopped,
+// start_failed, crashed and not_permitted instances without a process run
+// nothing. The paths are the specs' binaries verbatim (what the manager
+// execs); the caller compares them as the install ledger keys its files.
+func (m *Manager) BinariesInUse() []string {
+	reply := make(chan []string, 1)
+	m.postCmd(cmdBinariesInUse{reply: reply})
+	select {
+	case s := <-reply:
+		return s
+	case <-m.done:
+		return nil
+	}
+}
+
 // LoadedModels returns the instance address (InstanceAddress: the upstream
 // model name for instance 0, "m#k" for instance k) of every instance
 // CURRENTLY in StateRunning -- Starting does not count (a cold/loading model
@@ -1214,6 +1234,10 @@ func (cmdStatus) isCommand() {}
 type cmdLoadedModels struct{ reply chan []string }
 
 func (cmdLoadedModels) isCommand() {}
+
+type cmdBinariesInUse struct{ reply chan []string }
+
+func (cmdBinariesInUse) isCommand() {}
 
 // cmdResolve asks the owner to resolve a model name (Manager.ResolveAddress).
 // A command because byUpstream and the spec table are owner state.
@@ -1961,6 +1985,8 @@ func (o *owner) handle(cmd command) {
 		c.reply <- o.snapshotStatus()
 	case cmdLoadedModels:
 		c.reply <- o.loadedModels()
+	case cmdBinariesInUse:
+		c.reply <- o.binariesInUse()
 	case cmdStop:
 		c.reply <- o.handleStop(c)
 	case cmdStopMember:
@@ -6591,6 +6617,28 @@ func (o *owner) loadedModels() []string {
 			out = append(out, InstanceAddress(st.spec.UpstreamModel, st.instance))
 		}
 	}
+	return out
+}
+
+// binariesInUse is BinariesInUse on the event loop.
+func (o *owner) binariesInUse() []string {
+	seen := map[string]struct{}{}
+	for _, st := range o.specs {
+		if st.spec.IsWSL() || st.spec.Binary == "" {
+			continue
+		}
+		switch {
+		case st.proc != nil:
+		case st.state == StateStopped, st.state == StateStartFailed, st.state == StateCrashed, st.state == StateNotPermitted:
+			continue
+		}
+		seen[st.spec.Binary] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for b := range seen {
+		out = append(out, b)
+	}
+	sort.Strings(out)
 	return out
 }
 

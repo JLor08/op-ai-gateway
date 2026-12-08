@@ -181,11 +181,19 @@ func (in *Installer) extract(ctx context.Context, st *jobState, tree string) err
 }
 
 // install renames tree onto the final path. Under installMu it re-checks the
-// final path is absent (an existing one is never overwritten), creates the
-// parent inside the root, renames, and hands the Record to OnInstalled; an
-// OnInstalled error renames the tree back into staging (removing a parent it
-// created) and fails install.record_failed. It returns the absolute final
-// path.
+// final path is absent (an existing one is never overwritten), records the
+// install as pending in the ledger (Begin), creates the parent inside the
+// root, renames, and commits the record (Commit), Ruling R45. A failed Begin
+// or Commit fails install.record_failed; a failed rename aborts the pending
+// record; a cancel or failed Commit after the rename rolls the tree back into
+// staging (removing a parent it created). It returns the absolute final path.
+//
+// Crash safety: a crash between the rename and Commit leaves a pending record
+// whose tree is at the final path; the next OpenLedger verifies and commits
+// it, and admit then reports the job done (committedResult) instead of
+// install.target_exists. The ledger is called under installMu only (never
+// under mu); Begin and Commit validate and write the ledger file but hash
+// nothing.
 func (in *Installer) install(ctx context.Context, st *jobState, tree string, files []RecordFile) (string, error) {
 	j := st.job
 	root := j.root
@@ -199,9 +207,32 @@ func (in *Installer) install(ctx context.Context, st *jobState, tree string, fil
 	} else if exists {
 		return "", &Error{Code: CodeTargetExists}
 	}
+	abs := filepath.Join(st.dir, filepath.FromSlash(st.finalRel))
+	led := in.opts.Ledger
+	if led != nil {
+		digests := make([]pkgfmt.FileDigest, len(j.spec.Package.Files))
+		for i, f := range j.spec.Package.Files {
+			digests[i] = pkgfmt.FileDigest{RelPath: f.RelPath, SHA256: f.SHA256}
+		}
+		pkg := j.spec.Package
+		rec := Record{
+			JobID: st.id, PackageID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category,
+			Name: pkg.Name, Version: pkg.Version, Digest: pkgfmt.PackageDigest(digests),
+			Path: abs, Files: files, InstalledAt: in.opts.Now(),
+		}
+		if err := led.Begin(rec); err != nil {
+			return "", &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
+		}
+	}
+	abort := func() {
+		if led != nil {
+			_ = led.Abort(st.id)
+		}
+	}
 	parent := path.Dir(st.finalRel)
 	parentExisted, err := pathExists(root, parent)
 	if err != nil {
+		abort()
 		return "", &Error{Code: CodeIOFailed, Err: errors.New("final parent could not be checked")}
 	}
 	dropParent := func() {
@@ -210,22 +241,34 @@ func (in *Installer) install(ctx context.Context, st *jobState, tree string, fil
 		}
 	}
 	if err := root.MkdirAll(parent, 0o755); err != nil {
+		abort()
 		return "", &Error{Code: CodeIOFailed, Err: errors.New("final parent could not be created")}
 	}
 	// On Unix rename(2) would replace an empty directory created since the
 	// check above; on Windows renaming onto an existing directory fails.
-	// Under installMu no other worker can create it.
+	// Under installMu no other worker (and no delete) can create it.
 	if err := root.Rename(tree, st.finalRel); err != nil {
+		abort()
 		dropParent()
 		if exists, _ := pathExists(root, st.finalRel); exists {
 			return "", &Error{Code: CodeTargetExists}
 		}
 		return "", &Error{Code: CodeIOFailed, Err: errors.New("the package could not be moved to its final path")}
 	}
+	// rollback moves the tree back into staging and aborts the pending
+	// record. If the rename back fails (Windows: a file of the tree is held
+	// open) the tree is removed instead; whatever of it the removal could not
+	// delete keeps its pending record, so the next OpenLedger reconciles it:
+	// a complete, verified tree is committed (visible and deletable, R49),
+	// anything else is dropped and left untouched.
 	rollback := func() {
 		if rerr := root.Rename(st.finalRel, tree); rerr != nil {
 			_ = root.RemoveAll(st.finalRel)
+			if left, cerr := pathExists(root, st.finalRel); left || cerr != nil {
+				return // keep the pending record and the parent
+			}
 		}
+		abort()
 		dropParent()
 	}
 	if in.afterRename != nil {
@@ -237,19 +280,8 @@ func (in *Installer) install(ctx context.Context, st *jobState, tree string, fil
 		rollback()
 		return "", err
 	}
-	abs := filepath.Join(st.dir, filepath.FromSlash(st.finalRel))
-	if cb := in.opts.OnInstalled; cb != nil {
-		digests := make([]pkgfmt.FileDigest, len(j.spec.Package.Files))
-		for i, f := range j.spec.Package.Files {
-			digests[i] = pkgfmt.FileDigest{RelPath: f.RelPath, SHA256: f.SHA256}
-		}
-		pkg := j.spec.Package
-		rec := Record{
-			JobID: st.id, PackageID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category,
-			Name: pkg.Name, Version: pkg.Version, Digest: pkgfmt.PackageDigest(digests),
-			Path: abs, Files: files, InstalledAt: in.opts.Now(),
-		}
-		if err := cb(rec); err != nil {
+	if led != nil {
+		if err := led.Commit(st.id); err != nil {
 			rollback()
 			return "", &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
 		}

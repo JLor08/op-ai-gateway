@@ -3,7 +3,8 @@
 
 // Package transfer carries the gateway's per-agent transfer document: the
 // desired state of upload sessions, Hugging Face list requests, Hugging Face
-// imports and package deletes (and, later, copy grants). It is delivered like
+// imports and package deletes, copy grants, and a copy target's copies and
+// installed-package deletes. It is delivered like
 // the runtime-config document -- a WebSocket push, an HTTP poll backstop and an
 // on-disk cache -- and the agent reports progress and results upward in a
 // Report. This package only moves the document and the report; the consumers
@@ -66,9 +67,20 @@ type CopyGrant struct {
 	ExpiresAt      time.Time  `json:"expires_at"`
 }
 
-// TargetSection is what a copy target has to pull and install.
+// TargetSection is what a copy target has to pull and install, and which of
+// its installed packages it has to delete.
 type TargetSection struct {
-	Copies []CopyJob `json:"copies"`
+	Copies  []CopyJob         `json:"copies"`
+	Deletes []InstalledDelete `json:"deletes"`
+}
+
+// InstalledDelete asks a copy target to delete the package it installed
+// through the copy job InstallJobID: exactly the files and (then empty)
+// directories its install ledger lists for that job, never while a runtime
+// instance runs one of its binaries.
+type InstalledDelete struct {
+	JobID        string `json:"job_id"`
+	InstallJobID string `json:"install_job_id"`
 }
 
 // CopyJob is one package copy a target agent performs. Package.Files is the
@@ -226,8 +238,13 @@ func parseDocument(raw []byte) (Document, error) {
 			s.Grants = []CopyGrant{}
 		}
 	}
-	if t := doc.Target; t != nil && t.Copies == nil {
-		t.Copies = []CopyJob{}
+	if t := doc.Target; t != nil {
+		if t.Copies == nil {
+			t.Copies = []CopyJob{}
+		}
+		if t.Deletes == nil {
+			t.Deletes = []InstalledDelete{}
+		}
 	}
 	return doc, nil
 }

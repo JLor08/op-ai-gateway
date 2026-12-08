@@ -471,6 +471,11 @@ func installedReason(err error) string {
 //
 // Separators are recognised as Go's hasExt does (`:`, `\`, `/`), so the rule
 // is testable on every GOOS.
+// InstalledExecOK is installedExecOK for this host's GOOS: whether binary
+// could ever be permitted as an installed binary by name alone. The binary
+// inventory uses it so it never probes what Permit would refuse.
+func InstalledExecOK(binary string) bool { return installedExecOK(binary, goruntime.GOOS) }
+
 func installedExecOK(binary, goos string) bool {
 	if goos != "windows" {
 		return true

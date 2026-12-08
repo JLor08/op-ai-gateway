@@ -777,9 +777,12 @@ type storageHook interface {
 }
 
 // installHook is the optional copy-target role: its capabilities travel on
-// every sample. *install.Installer satisfies it.
+// every sample, its installed-package inventory as a delta (the binaries
+// convention: nil = unchanged, [] = none). *install.Installer satisfies it.
 type installHook interface {
 	Caps() *sample.InstallCaps
+	PendingInstalledPackages() (*[]sample.InstalledPackage, func())
+	ResendInstalledPackages()
 }
 
 // transferWaker is the optional interface a poster may implement to deliver
@@ -1242,6 +1245,13 @@ type Deps struct {
 	// Install is the copy-target role (nil = absent, e.g. the installer
 	// failed to open its dirs; assign only a proven-non-nil value).
 	Install installHook
+	// InstalledBinaries adds the install ledger's executable files to the
+	// binary inventory (verified before any probe). main sets it exactly when
+	// it sets the local policy's InstalledBinaries: the operator's
+	// runtime_allow_installed_binaries is on, an install binaries dir is
+	// configured and the ledger opened. nil (the default) lists only the
+	// allowlist. Assign only a proven-non-nil value.
+	InstalledBinaries InstalledBinarySource
 	// CertReloaders run after every certificate sync that installed a new
 	// leaf (syncCert, changed), so listeners holding the leaf -- the storage
 	// listener today -- pick it up. Each must be safe to call from the sync
@@ -1334,7 +1344,7 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 		now:             time.Now,
 		netifCollector:  d.Interfaces,
 		ifaces:          newInterfaceInventory(),
-		binaries:        newBinaryInventory(cfg.RuntimeAllowedBinaries, wslProbeConfig{Exe: cfg.RuntimeWSLExe, User: cfg.RuntimeWSLUser}),
+		binaries:        newBinaryInventory(cfg.RuntimeAllowedBinaries, wslProbeConfig{Exe: cfg.RuntimeWSLExe, User: cfg.RuntimeWSLUser}).withInstalled(d.InstalledBinaries),
 		hwOpts:          collector.HardwareOptions{HelperSocket: cfg.HelperSocket, VRAMMeasurable: d.VRAMMeasurable, Vulkan: hardwareVulkanProbe, GPULegacyVendor: d.GPULegacyVendor},
 	}
 	if cfg.HelperSocket != "" {
@@ -1526,6 +1536,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.resendRuntimeReport(ctx)
 			a.resendBinaries()
 			a.resendStorageInventory()
+			a.resendInstalledPackages()
 			a.resendInterfaces()
 		case <-certTickerC:
 			a.triggerCertSync(ctx)
@@ -1543,6 +1554,7 @@ func (a *Agent) Run(ctx context.Context) error {
 				// in flight on the old connection may never have arrived.
 				a.resendBinaries()
 				a.resendStorageInventory()
+				a.resendInstalledPackages()
 				a.resendInterfaces()
 			}
 			a.triggerRuntimeSync(ctx, data)
@@ -1585,6 +1597,14 @@ func (a *Agent) Run(ctx context.Context) error {
 func (a *Agent) resendBinaries() {
 	if a.binaries != nil {
 		a.binaries.resend()
+	}
+}
+
+// resendInstalledPackages makes the next sample carry the installed-package
+// inventory again; a no-op without the copy-target role.
+func (a *Agent) resendInstalledPackages() {
+	if a.install != nil {
+		a.install.ResendInstalledPackages()
 	}
 }
 
@@ -3322,8 +3342,10 @@ func (a *Agent) collectOnce(ctx context.Context) {
 	}
 	// The block comes from the running installer, so a target whose install
 	// dirs could not be opened is not offered copies.
+	installedDelivered := func() { /* no installed inventory is attached, so there is no delivery to record */ }
 	if a.install != nil && a.cfg.InstallConfigured() {
 		s.Install = a.install.Caps()
+		s.InstalledPackages, installedDelivered = a.install.PendingInstalledPackages()
 	}
 	ifaceDelivered := func() { /* no interface list is attached, so there is no delivery to record */ }
 	if a.netifCollector != nil && a.ifaces != nil {
@@ -3339,6 +3361,7 @@ func (a *Agent) collectOnce(ctx context.Context) {
 	} else {
 		binDelivered()
 		storageDelivered()
+		installedDelivered()
 		ifaceDelivered()
 		slog.Debug("telemetry pushed")
 	}

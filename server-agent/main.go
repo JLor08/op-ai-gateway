@@ -190,6 +190,12 @@ func main() {
 		ledger = install.OpenLedger(cfg.InstallLedgerPath(), cfg.InstallBinariesDir, cfg.InstallModelsDir,
 			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
 	}
+	// The binary inventory lists (and, verified, probes) the ledger's
+	// executable files under exactly the condition the local policy may
+	// permit them: the same installedBinaryVerifier decision.
+	if installedBinaryVerifier(cfg, ledger) != nil {
+		deps.InstalledBinaries = ledger
+	}
 	localPolicy := runtimectl.LocalPolicy{
 		AllowedBinaries:   cfg.RuntimeAllowedBinaries,
 		AllowedDirs:       cfg.RuntimeAllowedDirs,
@@ -425,8 +431,10 @@ func main() {
 		prewarmCtx, stopPrewarm := context.WithCancel(context.Background())
 		defer stopPrewarm()
 		// One goroutine prewarms the binary hash cache, woken by a
-		// latest-wins trigger (start, after each install, every 10 minutes).
+		// latest-wins trigger (start, every 10 minutes) and by the ledger's
+		// committed set changing (an install committed, a package deleted).
 		prewarm := make(chan struct{}, 1)
+		ledgerChanged := ledger.Subscribe()
 		trigger := func() {
 			select {
 			case prewarm <- struct{}{}:
@@ -442,13 +450,12 @@ func main() {
 			VolumeOf:               diskspace.VolumeOf,
 			Reservations:           sharedSpace,
 			AllowInstalledBinaries: cfg.RuntimeAllowInstalledBinaries,
-			OnInstalled: func(r install.Record) error {
-				if err := ledger.Add(r); err != nil {
-					return err
-				}
-				trigger()
-				return nil
-			},
+			// The installer records every install two-phase (Begin before
+			// the rename, Commit after it), deletes through the ledger and
+			// reports its committed records as the installed inventory.
+			Ledger: ledger,
+			// A delete refuses while an instance runs a package binary.
+			BinariesInUse: mgr.BinariesInUse,
 		})
 		if err != nil {
 			// Degrade: the agent keeps its other roles and offers no copies
@@ -466,6 +473,8 @@ func main() {
 					case <-prewarmCtx.Done():
 						return
 					case <-prewarm:
+						ledger.Prewarm(prewarmCtx)
+					case <-ledgerChanged:
 						ledger.Prewarm(prewarmCtx)
 					case <-t.C:
 						trigger()

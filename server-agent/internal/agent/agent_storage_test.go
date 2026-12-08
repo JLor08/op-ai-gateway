@@ -143,6 +143,11 @@ func (fakeInstall) Caps() *sample.InstallCaps {
 	return &sample.InstallCaps{ModelsDir: true, MaxConcurrentTransfers: 3}
 }
 
+func (fakeInstall) PendingInstalledPackages() (*[]sample.InstalledPackage, func()) {
+	return nil, func() {}
+}
+func (fakeInstall) ResendInstalledPackages() {}
+
 func TestSampleCarriesInstallCapsFromTheInstaller(t *testing.T) {
 	cfg := config.Config{Interval: time.Hour, InstallModelsDir: "/srv/models"}
 	poster := &flakyPoster{}

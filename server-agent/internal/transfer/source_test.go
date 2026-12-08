@@ -144,7 +144,29 @@ func TestTransferSourceUnknownFieldsTolerated(t *testing.T) {
 
 func isWindows() bool { return os.PathSeparator == '\\' }
 
-const copyDoc = `{"etag":"c1","target":{"copies":[{"job_id":"j1","package":{"id":"p1","kind":"binary","category":"","name":"llama","version":"1","archive_format":"tar.gz","files":[{"rel_path":"a.tgz","size":3,"sha256":"ab"}]},"source":{"host":"10.0.0.2","port":8700,"tls":true,"server_name":"s.example"},"secret":"TOPSECRET-VALUE","expires_at":"2026-12-08T10:00:00Z"}]}}`
+const copyDoc = `{"etag":"c1","target":{"copies":[{"job_id":"j1","package":{"id":"p1","kind":"binary","category":"","name":"llama","version":"1","archive_format":"tar.gz","files":[{"rel_path":"a.tgz","size":3,"sha256":"ab"}]},"source":{"host":"10.0.0.2","port":8700,"tls":true,"server_name":"s.example"},"secret":"TOPSECRET-VALUE","expires_at":"2026-12-08T10:00:00Z"}],"deletes":[]}}`
+
+// TestDocumentInstalledDeleteJSONShape pins the target section's delete
+// entries (gateway contract) and that a target section without them
+// normalises to an empty list.
+func TestDocumentInstalledDeleteJSONShape(t *testing.T) {
+	raw := `{"etag":"d1","target":{"copies":[],"deletes":[{"job_id":"del-1","install_job_id":"job-1"}]}}`
+	doc, err := parseDocument([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := doc.Target.Deletes; len(d) != 1 || d[0].JobID != "del-1" || d[0].InstallJobID != "job-1" {
+		t.Fatalf("deletes = %+v", d)
+	}
+	out, err := marshalDocument(doc)
+	if err != nil || string(out) != raw {
+		t.Fatalf("round trip = %s (%v)", out, err)
+	}
+	doc, err = parseDocument([]byte(`{"etag":"d2","target":{"copies":[]}}`))
+	if err != nil || doc.Target.Deletes == nil {
+		t.Fatalf("missing deletes must normalise to [] (%v)", err)
+	}
+}
 
 func TestDocumentCopyJSONShape(t *testing.T) {
 	doc, err := parseDocument([]byte(copyDoc))

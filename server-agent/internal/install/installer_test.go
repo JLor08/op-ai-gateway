@@ -296,8 +296,8 @@ func TestBinaryCopyExtractsAndRenames(t *testing.T) {
 	src, srv := newFakeSource(t)
 	archive := tarGz(t)
 	src.set("job-b", archive)
-	var recs []Record
-	in, d := newLifecycle(t, Options{OnInstalled: func(r Record) error { recs = append(recs, r); return nil }})
+	led := newFakeLedger()
+	in, d := newLifecycle(t, Options{Ledger: led})
 	in.Apply(docOf(binaryCopy(t, srv, "job-b", archive)))
 	r := waitPhase(t, in, "job-b", transfer.PhaseDone)
 
@@ -327,8 +327,9 @@ func TestBinaryCopyExtractsAndRenames(t *testing.T) {
 	if exists(filepath.Join(d.bin, ".staging", "job-b")) {
 		t.Fatal("staging (with the archive) left behind")
 	}
-	if len(recs) != 1 {
-		t.Fatalf("records = %d", len(recs))
+	recs := led.Records()
+	if len(recs) != 1 || led.Pending("job-b") {
+		t.Fatalf("records = %d (pending %v)", len(recs), led.Pending("job-b"))
 	}
 	rec := recs[0]
 	wantDigest := pkgfmt.PackageDigest([]pkgfmt.FileDigest{{RelPath: "llama.cpp-b6100.tar.gz", SHA256: sha(archive)}})
@@ -524,17 +525,32 @@ func TestRecordFailureRollsBack(t *testing.T) {
 	src, srv := newFakeSource(t)
 	data := []byte("weights")
 	src.set("job-1", data)
-	in, d := newLifecycle(t, Options{OnInstalled: func(Record) error { return errors.New("ledger down") }})
-	in.Apply(docOf(modelCopy(t, srv, "job-1", "qwen3", tfile{"m.gguf", data})))
-	r := waitPhase(t, in, "job-1", transfer.PhaseFailed)
-	if r.ErrorCode != CodeRecordFailed {
-		t.Fatalf("report = %+v", r)
-	}
-	if exists(filepath.Join(d.mod, "chat", "qwen3")) || exists(filepath.Join(d.mod, "chat")) {
-		t.Fatal("record failure left a final path (or its parent)")
-	}
-	if exists(filepath.Join(d.mod, ".staging", "job-1")) {
-		t.Fatal("staging left behind")
+	for _, tc := range []struct {
+		name string
+		set  func(*fakeLedger)
+	}{
+		{"begin", func(l *fakeLedger) { l.beginErr = errors.New("ledger down") }},
+		{"commit", func(l *fakeLedger) { l.commitErr = errors.New("ledger down") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			led := newFakeLedger()
+			tc.set(led)
+			in, d := newLifecycle(t, Options{Ledger: led})
+			in.Apply(docOf(modelCopy(t, srv, "job-1", "qwen3", tfile{"m.gguf", data})))
+			r := waitPhase(t, in, "job-1", transfer.PhaseFailed)
+			if r.ErrorCode != CodeRecordFailed {
+				t.Fatalf("report = %+v", r)
+			}
+			if exists(filepath.Join(d.mod, "chat", "qwen3")) || exists(filepath.Join(d.mod, "chat")) {
+				t.Fatal("record failure left a final path (or its parent)")
+			}
+			if exists(filepath.Join(d.mod, ".staging", "job-1")) {
+				t.Fatal("staging left behind")
+			}
+			if len(led.Records()) != 0 || led.Pending("job-1") {
+				t.Fatal("a failed install left a ledger record")
+			}
+		})
 	}
 }
 
@@ -734,8 +750,8 @@ func TestCancelDuringRenameRollsBack(t *testing.T) {
 	src, srv := newFakeSource(t)
 	data := []byte("weights")
 	src.set("job-1", data)
-	var recorded int
-	in, d := newLifecycle(t, Options{OnInstalled: func(Record) error { recorded++; return nil }})
+	led := newFakeLedger()
+	in, d := newLifecycle(t, Options{Ledger: led})
 	final := filepath.Join(d.mod, "chat", "qwen3")
 	sawFinal := make(chan bool, 1)
 	in.afterRename = func() {
@@ -756,8 +772,8 @@ func TestCancelDuringRenameRollsBack(t *testing.T) {
 	if exists(final) || exists(filepath.Join(d.mod, "chat")) {
 		t.Fatal("a cancelled job left its package (or its parent) at the final path")
 	}
-	if recorded != 0 {
-		t.Fatal("a cancelled install was recorded")
+	if len(led.Records()) != 0 || led.Pending("job-1") || led.begun() != 1 {
+		t.Fatalf("a cancelled install was recorded (records %d, pending %v, begun %d)", len(led.Records()), led.Pending("job-1"), led.begun())
 	}
 	if len(in.Report().Jobs) != 0 {
 		t.Fatal("cancelled job reported")

@@ -113,6 +113,30 @@ type Sample struct {
 	// so that "none" still travels as [] while nil means "unchanged since the
 	// last delivery" and omits the field (the Binaries convention).
 	StorageInventory *[]StoragePackageInventory `json:"storage_inventory,omitempty"`
+	// InstalledPackages lists the packages this agent installed through
+	// verified copy jobs (its install ledger's committed records). A pointer
+	// with the Binaries convention: nil means "unchanged since the last
+	// delivery" and omits the field, an empty list travels as []. It is sent
+	// when the ledger changes and again after a reconnect.
+	InstalledPackages *[]InstalledPackage `json:"installed_packages,omitempty"`
+}
+
+// InstalledPackage is one committed install-ledger record: the package's
+// coordinates, its digest (pkgfmt.PackageDigest over the gateway manifest),
+// the absolute final directory, and the number and summed size of its
+// installed files.
+type InstalledPackage struct {
+	JobID       string    `json:"job_id"`
+	PackageID   string    `json:"package_id"`
+	Kind        string    `json:"kind"`
+	Category    string    `json:"category,omitempty"`
+	Name        string    `json:"name"`
+	Version     string    `json:"version,omitempty"`
+	Digest      string    `json:"digest"`
+	Path        string    `json:"path"`
+	Files       int       `json:"files"`
+	Bytes       int64     `json:"bytes"`
+	InstalledAt time.Time `json:"installed_at"`
 }
 
 // StorageCaps describes this agent's storage-server role.

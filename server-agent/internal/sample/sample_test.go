@@ -31,6 +31,8 @@ type wireSample struct {
 	Storage          *wireStorageCaps        `json:"storage,omitempty"`
 	Install          *wireInstallCaps        `json:"install,omitempty"`
 	StorageInventory *[]wireStorageInventory `json:"storage_inventory,omitempty"`
+	// InstalledPackages mirrors the gateway's installed_packages tag.
+	InstalledPackages *[]wireInstalledPackage `json:"installed_packages,omitempty"`
 	// Phase 2 certificate-distribution fields (mirrors the gateway's
 	// agentTelemetryRequest CertFingerprint/CertNotAfter/CertMode/
 	// CertCAFingerprints tags exactly).
@@ -151,6 +153,20 @@ type wireStorageFile struct {
 type wireStorageInventory struct {
 	PackageID string            `json:"package_id"`
 	Files     []wireStorageFile `json:"files"`
+}
+
+type wireInstalledPackage struct {
+	JobID       string    `json:"job_id"`
+	PackageID   string    `json:"package_id"`
+	Kind        string    `json:"kind"`
+	Category    string    `json:"category"`
+	Name        string    `json:"name"`
+	Version     string    `json:"version"`
+	Digest      string    `json:"digest"`
+	Path        string    `json:"path"`
+	Files       int       `json:"files"`
+	Bytes       int64     `json:"bytes"`
+	InstalledAt time.Time `json:"installed_at"`
 }
 
 type wireDisk struct {
@@ -1163,5 +1179,54 @@ func TestSampleInstallCapsAllowInstalled(t *testing.T) {
 	var got wireSample
 	if err := json.Unmarshal(raw, &got); err != nil || got.Install == nil || !got.Install.AllowInstalledBinaries {
 		t.Errorf("round trip = %+v, %v", got.Install, err)
+	}
+}
+
+// TestSampleInstalledPackagesDelta pins the installed-package inventory's wire
+// contract, the binaries convention: nil = unchanged (key omitted), an empty
+// list travels as [], and every field under its JSON name (category and
+// version omitted when empty).
+func TestSampleInstalledPackagesDelta(t *testing.T) {
+	s := Sample{AgentVersion: "0.1.0"}
+	s.Normalize()
+	raw, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(raw, []byte(`"installed_packages"`)) {
+		t.Errorf("an unchanged inventory must omit the key: %s", raw)
+	}
+
+	empty := []InstalledPackage{}
+	s = Sample{AgentVersion: "0.1.0", InstalledPackages: &empty}
+	s.Normalize()
+	raw, _ = json.Marshal(&s)
+	if !bytes.Contains(raw, []byte(`"installed_packages":[]`)) {
+		t.Errorf("no packages must travel as []: %s", raw)
+	}
+
+	at := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	pkgs := []InstalledPackage{
+		{JobID: "j1", PackageID: "p1", Kind: "binary", Name: "llama.cpp", Version: "b6100", Digest: "abc", Path: "/srv/bin/llama.cpp/b6100", Files: 2, Bytes: 3021, InstalledAt: at},
+		{JobID: "j2", PackageID: "p2", Kind: "model", Category: "chat", Name: "qwen3", Digest: "def", Path: "/srv/models/chat/qwen3", Files: 1, Bytes: 7, InstalledAt: at},
+	}
+	s = Sample{AgentVersion: "0.1.0", InstalledPackages: &pkgs}
+	s.Normalize()
+	raw, err = json.Marshal(&s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `"installed_packages":[{"job_id":"j1","package_id":"p1","kind":"binary","name":"llama.cpp","version":"b6100","digest":"abc","path":"/srv/bin/llama.cpp/b6100","files":2,"bytes":3021,"installed_at":"2026-12-08T10:00:00Z"},` +
+		`{"job_id":"j2","package_id":"p2","kind":"model","category":"chat","name":"qwen3","digest":"def","path":"/srv/models/chat/qwen3","files":1,"bytes":7,"installed_at":"2026-12-08T10:00:00Z"}]`
+	if !bytes.Contains(raw, []byte(want)) {
+		t.Errorf("raw JSON missing %s; got %s", want, raw)
+	}
+	var got wireSample
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.InstalledPackages == nil || len(*got.InstalledPackages) != 2 || (*got.InstalledPackages)[1].Category != "chat" ||
+		(*got.InstalledPackages)[0].Bytes != 3021 || !(*got.InstalledPackages)[0].InstalledAt.Equal(at) {
+		t.Errorf("round trip = %+v", got.InstalledPackages)
 	}
 }
