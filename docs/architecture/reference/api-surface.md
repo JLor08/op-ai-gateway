@@ -386,6 +386,16 @@ routing resolves it deterministically instead (first account in id order wins).
 | `/api/portal/model-settings/{name}` | PUT | **`admin`** | Set a model's visibility |
 | `/api/portal/servers`, `/servers/{id}[/...]` | GET/POST, GET/PATCH/DELETE + sub-paths (energy, admin-groups, applications, agent-token, resource-groups, models, certificate, https-switch-override, ping, rpc-members, binaries) | `gateway:use` + object-level ownership inside `portal.Service` | AI server CRUD and per-server management surface. The server document also carries the llama.cpp RPC cluster settings ([RPC clusters](#rpc-clusters) below): `lan_address` (`''` or an IPv4 literal, else `400 server.lan_address_invalid`; a manual address equal to the server's `netbird_ip` is refused with the same code, other 100.64.0.0/10 addresses stay allowed), `lan_source` (`auto`, `interface` or `manual`, else `400 server.lan_source_invalid`) and `lan_interface_id` (`interface` needs a non-empty id in the request or already stored, else `400 server.lan_interface_required`; the interface need not be reported right now). A save that sets a non-empty `lan_address` without `lan_source` selects `manual`; one that clears it without `lan_source` while the source is `manual` selects `auto`. Every server response carries `lan_source`, `lan_interface_id` and the derived `lan` object (`source`, `address`, `interface_id`, `interface_name`, `fallback`, `identity_ips`, `reported`, `keyed_ids`, `interfaces[]` of `id`, `id_kind`, `name`, `ipv4`, `virtual`, `preferred`; slices are `[]`, never `null`), `lan_address_changes` (always a list, newest first: the same in-memory record as a head's `cluster_status.address_changes`, from every cluster the server takes part in, each with `head_spec_id` and `head_name` — the head's gateway model name; both `''` when the caller may not see the head's runtime spec, so that head stays anonymous ("a cluster") —, `as_head` — the server is that cluster's head, so its identity changed, not a dial address —, `from`, `to`, `at` and `relaunched`; empty after a gateway restart), `lan_bind_only`, `rpc_member_enabled` and `rpc_allowed_head_groups` (admin-tier group ids, else `400 server.admin_group_invalid`; `[]` = the server's own admin groups), and read-only `netbird_ip` and `clock_offset_ms` (the agent's clock minus the gateway's at the latest sample, signed, `null` until reported). A DELETE of a server that is a member of a cluster head is `409 runtime.cluster_member_in_use`: remove the member from the head first, because the membership would otherwise vanish silently and shift the head's `RPC<n>` names |
 | `/api/portal/storage-servers` | GET | `gateway:use` | The storage-role servers the caller manages on the storage side (system: every server carrying the role), as the server list DTO. A server's DTO carries `roles` (`["ai"]`, `["storage"]` or `["ai","storage"]`; an older row reads `["ai"]`). [Storage Servers](../cross-cutting/storage-servers.md) |
+| `/api/portal/storage-servers/{id}/packages` | GET | `gateway:use` + storage read gate | The catalog `{packages, can_manage, status}` of a storage server; a viewer (storage-access provision) reads it too. [Storage catalog, uploads and Hugging Face import](#storage-catalog-uploads-and-hugging-face-import) |
+| `/api/portal/storage-servers/{id}/packages/{pkg}` | DELETE | `gateway:use` + storage right | Remove a package; answers the delete job (`200`). `404 storage.package_not_found`, `409 storage.package_busy` |
+| `/api/portal/storage-servers/{id}/jobs` | GET | `gateway:use` + storage right | The server's jobs newest first, `{"data":[…]}`; query `active=1` (queued and running only) and `limit` (default 50, at most 500, else `400 storage.invalid_limit`); a running job carries `progress` |
+| `/api/portal/storage-jobs/{job}/cancel` | POST | `gateway:use` + storage right on the job's server | Cancel a queued or running job; `204`, `409 storage.job_finished` |
+| `/api/portal/storage-servers/{id}/uploads` | POST | `gateway:use` + storage right | Start a chunked upload; `201 {job_id, package_id, chunk_bytes, files}` |
+| `/api/portal/storage-servers/{id}/uploads/{job}` | GET | `gateway:use` + storage right | The agent's upload status (`no-store`), relayed from the listener |
+| `/api/portal/storage-servers/{id}/uploads/{job}/files/{index}` | PUT | `gateway:use` + storage right | Relay one chunk (`?offset=N`, a `Content-Length` of at most 8 MiB) to the storage listener; `{received_bytes, complete}` |
+| `/api/portal/storage-servers/{id}/hf/listings` | POST | `gateway:use` + storage right | Ask the storage server to list a Hugging Face repository; `201`, the listing |
+| `/api/portal/storage-servers/{id}/hf/listings/{rid}` | GET | `gateway:use` + storage right | Poll a listing (`no-store`); `410 storage.hf_listing_expired` once gone |
+| `/api/portal/storage-servers/{id}/hf/imports` | POST | `gateway:use` + storage right | Import chosen files of a ready listing as a model; `201`, the job |
 | `/api/portal/servers/{id}/perf` | GET | `gateway:use` + server view right | The decimated telemetry history of a server. Each point carries `disks`, always an array: `{volume, dirs, total_bytes, free_bytes, read_bytes?, write_bytes?}` per volume (counters cumulative, omitted when the agent could not attribute a device); an older sample or an agent without directories reads `[]` ([Telemetry §8.2.9](../cross-cutting/telemetry-usage-observability.md#829-disk-telemetry)) |
 | `/api/portal/servers/{id}/roles` | PUT | `gateway:use` + server infrastructure right | `{"roles":[…]}` replaces the server's roles and answers the server DTO. The caller needs the right of every role the server carries (404 when none, `403 server.role_right_missing` when only some). `409 server.role_in_use` when `ai` is removed while the server still has applications; `400 server.roles_empty` / `server.role_unknown`. `POST /api/portal/servers` accepts the same optional `roles` (default `["ai"]`) ([ADR-131](../09-architecture-decisions.md#adr-131--server-roles-and-the-per-role-infrastructure-rule)) |
 | `/api/portal/applications/{id}` | GET/PATCH/DELETE | `gateway:use` + ownership | Application (inference backend) CRUD |
@@ -2077,7 +2087,7 @@ reveal figures the borrower is not entitled to.
 | `/api/portal/services`, `/services/{id}[/...]` | GET/POST, GET/PUT/DELETE + tokens/admin-groups/resource-groups | Service (service-account) CRUD, delegate-scoped token issuance and editing (`PATCH /services/{id}/tokens/{tid}` edits a token's per-token options in place, issue #421; a service token takes the vendor-account opt-in `vendor_access` on create and update, [Token vendor access](#token-vendor-access)), and the service-side resource-group self-service, the provisioning that lets its tokens reach a shared vendor account: `GET /services/{id}/resource-groups` lists the groups the caller can reach (linked to an admin group they are a member of) with a `member` flag, `PUT`/`DELETE /services/{id}/resource-groups/{rgId}` add/remove the single `service` provision row (the same `resource_group_provisions` row the resource-group provisions editor writes, never its whole-set replace). Caller must manage the service (`can_manage_services` owner/co-manager of a linked admin group, or system scope; a delegate does not qualify) **and** be a member of an admin group the resource group is linked to; anything else is a no-leak 404 |
 | `/api/portal/resource-groups`, `/resource-groups/{id}[/...]` | GET/POST, GET/PATCH/DELETE + servers/admin-groups/provisions/candidates/vendor-accounts/vendor-account-candidates | Resource-group CRUD, server membership, provisioning to users/groups/services, and the **vendor-account side**. `ResourceGroupDTO` carries `vendor_accounts` (`[{id, name}]`, credential-free, always an array, every stored link listed, one the manager may not operate and one whose account is no longer shared included; empty while the vendor-accounts module flag is off). `PUT /resource-groups/{id}/vendor-accounts` (`{vendor_account_ids: [...]}`) **replaces** the group's vendor-account set (the delta model of the server membership, all-or-nothing validation, answering the group). The caller must manage the group (`404 resource_group.not_found` otherwise, a stranger and an unknown id alike) and, for **each account they add**, must **operate** it (`404 vendor_account.not_found`, system scope included: it never bypasses an account write), the account must be `full` (`403 vendor_account.forbidden` at `shared`, where only the owner's self-service links it; `400 vendor_account.not_shared` below that) and rooted where the group is (`400 resource_group.vendor_account_system_group_mismatch`); any failure aborts the whole call before a write. **Removal needs only the group**: whoever manages it can drop any link, including one they could not add. `GET /resource-groups/{id}/vendor-account-candidates` lists what that PUT would accept (`{data:[{id, name}]}`: the `full` accounts the caller operates, their own and the ones they co-manage, under the group's root; accounts already in the group included so the picker shows the selection). Both are `409` while the module or sharing switch is off |
 | `/api/portal/resource-groups/{id}/storage-provisions` | GET/PUT | `gateway:use` + resource-group manager | The group's storage-access targets, `{"data":[…]}` on GET and `{"provisions":[{kind,target_id}]}` on PUT (same shape as `/provisions`), a separate set that never grants routing. PUT additionally needs the storage right on a storage-role server in the group, else `403 resource_group.storage_provision_forbidden` ([ADR-132](../09-architecture-decisions.md#adr-132--storage-access-provisions-are-a-separate-set-and-never-grant-routing)) |
-| `/api/portal/server-admin-group-candidates` (optional `roles=ai,storage` query: the groups where the caller holds the right of every named role), `/service-admin-group-candidates`, `/resource-group-admin-group-candidates`, `/vendor-account-admin-group-candidates`, `/admin-owner-candidates` | GET | Addable-candidate lists for the respective admin-group/owner pickers |
+| `/api/portal/server-admin-group-candidates` (optional `roles=ai,storage` query: the groups where the caller holds the right of every named role; a role outside the vocabulary is `400 server.role_unknown`), `/service-admin-group-candidates`, `/resource-group-admin-group-candidates`, `/vendor-account-admin-group-candidates`, `/admin-owner-candidates` | GET | Addable-candidate lists for the respective admin-group/owner pickers |
 | `/api/portal/admin/users/{id}/limits` | GET/PUT | Per-user rate/quota/budget limit management — **`admin`** scope (plus a manageable-user-set check for a non-`system` caller), deliberately no self-service path. The PUT additionally re-checks `isAdmin` inside the service; see [Security §12](../cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization). The PUT body is the bare `LimitConfigDTO` (what the GET answer carries as `limits`; both verbs answer `{limits, usage}`), and it also carries the **admin vendor cost budget** ([ADR-127](../09-architecture-decisions.md#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback)): `vendor_cost_budget` (above 0, or 0 = off), `vendor_cost_budget_currency` (`EUR`\|`USD`), `vendor_cost_budget_period` (`day`, `week` or `month`, default `month`) and `vendor_cost_tolerance_pct` (0 to 100, `null` = the default 10). All four unset is off; any of them set needs a valid amount and currency, else `400 vendor_limit.invalid`. The configuration is written whole, so a PUT without the four fields clears the budget. The answer's `usage` gains `vendor_cost`, the budget's reading (a `VendorLimitReading`, as `/api/portal/me/vendor-limits` describes it), omitted without a budget. A service carries the same fields in the `limits` object of its create and update body and in `limits` and `limits_usage` of its DTO (`/api/portal/services`) |
 
 ### Feature flags / small read-only status
@@ -2096,6 +2106,71 @@ reveal figures the borrower is not entitled to.
 |---|---|---|
 | `/api/usage` | Bearer, `gateway:use` | Legacy simple own-usage-by-user endpoint (bearer-only, superseded by `/api/portal/usage*`) |
 | `/api/admin/users`, `/api/admin/users/{id}` | Session-or-bearer, **`admin`** | Legacy top-level admin user list/detail (distinct from the portal-namespaced `/api/portal/admin/users/{id}/limits`) |
+
+### Storage catalog, uploads and Hugging Face import
+
+The routes above are behind `requireWebScope(gateway:use)` like every portal route (session
+cookie with the CSRF header, or a bearer token). A server the caller cannot see, or an unknown
+one, is `404 server.not_found`; a viewer of a server (read gate only) who calls a manage route
+gets `403 storage.manage_forbidden`
+([Storage Servers §2](../cross-cutting/storage-servers.md#2-rights)). An error not named below is
+`500` with the route's default code (`storage.catalog_failed`, `storage.job_failed`,
+`storage.upload_failed` or `storage.hf_failed`).
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `storage.upload_invalid` | The upload request fails validation (the message names the field) |
+| 400 | `storage.version_not_allowed` | A model package carries a version |
+| 400 | `storage.hf_invalid_repo` | Repository or revision outside Hugging Face's alphabet |
+| 400 | `storage.hf_import_invalid` | The import request fails validation (category, name, paths) |
+| 400 | `storage.invalid_limit` | `limit` is not a non-negative integer |
+| 403 | `storage.manage_forbidden` | A viewer attempts a manage action |
+| 404 | `storage.package_not_found`, `storage.upload_not_found` | No such package, or an upload job that does not exist, is not an upload or belongs to another server |
+| 408 | `storage.chunk_incomplete` | The chunk body stopped arriving (per-read deadline of 60 s) |
+| 409 | `storage.package_exists` | A package of that key exists and is not `failed` |
+| 409 | `storage.package_busy` | The package is being changed (a queued or running job, or `deleting`) |
+| 409 | `storage.job_finished` | The job is already finished |
+| 409 | `storage.dir_not_configured` | The storage role is not effective, or has no directory for the kind |
+| 409 | `storage.space_unknown`, `storage.space_insufficient` | No recent disk sample names the directory, or the files plus the margin do not fit |
+| 409 | `storage.no_secure_path` | The gateway can reach the listener neither over TLS nor over the mesh or loopback |
+| 409 | `storage.upload_pending` | The agent has not applied the upload's document yet (`Retry-After: 1`) |
+| 409 | `storage.hf_listing_not_ready` | The listing is still pending or has failed |
+| 409 | `storage.secret_key_required` | A disk-backed store without the encryption key cannot keep the upload secret |
+| 410 | `storage.hf_listing_expired` | The listing is unknown, another server's or past its 5-minute cache |
+| 411 | `storage.length_required` | A chunk without `Content-Length` |
+| 429 | `storage.hf_listing_limit` | Too many pending or cached listings |
+| 502 | `storage.agent_unreachable` | The listener is not listening, its port is unknown, or no HTTP answer came |
+| 502 | `storage.agent_bad_response` | The listener answered without a code or with an unexpected status |
+
+A chunk relay also answers the **listener's own codes**, with the gateway's error envelope
+(`error.code`, `error.message`) plus the listener's top-level fields `code`, `received_bytes`
+(on an offset mismatch, the bytes to resume from) and `error_code` (a failed session's job
+code): `400 upload.invalid_request`, `409 upload.offset_mismatch`, `409 upload.size_exceeded`,
+`409 upload.hash_mismatch`, `409 upload.session_failed`, `413 upload.chunk_too_large`,
+`507 upload.no_space`, and, as `502`, `upload.io_failed` and `upload.unauthorized`.
+
+Bodies:
+
+- **Catalog** `GET .../packages`: `{packages:[{id, kind, category, name, version,
+  archive_format, source, hf_repo, hf_revision, state, error, size_bytes, unpacked_bytes,
+  files:[{rel_path, size_bytes, sha256}], entry_count, created_at}], can_manage, status:
+  {effective, declared, binaries_dir, models_dir, listening, tls, hf_token_configured,
+  listen_port, max_concurrent_transfers, max_transfer_mbps}}`. `hf_token_configured` is
+  `false` for a viewer.
+- **Job** (`DELETE` answer, `jobs`, `hf/imports`): `{id, kind, state, initiated_by,
+  initiated_by_name, source_server_id, target_server_id, package_id, error_code,
+  error_message, package, bytes_total, created_at, started_at, finished_at, progress?}`,
+  `progress` being `{phase, bytes_done, bytes_total, rate_bps, eta_seconds, current_file?,
+  updated_at}` and `package` the snapshot of the package at job creation.
+- **Upload** `POST .../uploads`: request `{kind, category, name, version, archive_format,
+  files:[{rel_path, size, expected_sha256}]}`.
+- **Listing** `POST`/`GET .../hf/listings`: request `{repo, revision}`; answer
+  `{request_id, state, repo, revision, commit, error_code, files:[{path, size, lfs,
+  importable}], truncated}`. **Import** request `{request_id, category, name, paths}`
+  (body at most 4 MiB).
+
+[Storage Servers §7-12](../cross-cutting/storage-servers.md#7-the-storage-catalog) describes what
+each route does.
 
 ### Authorization refusals across the portal surface
 
@@ -2178,6 +2253,8 @@ Session-or-bearer, scope **`system`** (role `system_admin` + step-up elevation) 
 | `/api/agent/v1/features` | GET | The **gateway's** declared feature list, ETag-conditional — the gateway→agent half of capability negotiation |
 | `/api/agent/v1/runtime-config` | GET | The desired agent-managed runtime state for the caller's own server, ETag-conditional |
 | `/api/agent/v1/runtime-report` | POST | Ingest a file-mode agent's *effective* runtime configuration (env values and config-file content already masked agent-side) |
+| `/api/agent/v1/transfers` | GET | The transfer document (desired uploads, Hugging Face requests and imports, deletes) for the caller's own server, ETag-conditional ([§5.4](#54-the-transfer-document-and-report)) |
+| `/api/agent/v1/transfer-report` | POST | Ingest the agent's upward transfer state: job progress and outcomes, Hugging Face list results ([§5.4](#54-the-transfer-document-and-report)) |
 | `/api/agent/v1/download/{...}` | GET | Agent distribution: download a ServerAgent release binary/manifest/config (fetched by operators or scripts; the agent does not update itself). The config response is `Cache-Control: no-store`, since it carries the agent token and a fresh `agent_key` |
 | `/api/connect/v1/download/{...}` | GET | gateway-connect distribution for scripts: an os-arch binary, `manifest` or `config` (`gateway-connect.json`). Bearer token with `gateway:use` (service tokens with only `llm:invoke` get 403); main listener only, **not** subject to the NetBird agent-download restriction. Errors: `connect.binary_not_found`, `connect.binaries_unavailable`, `connect.gateway_url_unavailable` (409) |
 
@@ -2360,7 +2437,7 @@ non-200. The empty document is reserved for the cases that genuinely mean
 
 ### 5.2 WebSocket frames and the runtime report
 
-Four frame types join the existing doorbells on `/api/agent/v1/stream`:
+Four frame types join the existing doorbells on `/api/agent/v1/stream` (the storage-server pair `transfer_config` and `transfer_report` is described in [§5.4](#54-the-transfer-document-and-report)):
 
 | Frame | Direction | Payload |
 |---|---|---|
@@ -2442,6 +2519,42 @@ codes of its own: `404 runtime.model_not_running` for a managed-but-cold match
 for any suffix other than `/props`, `/v1/audio/voices` or `/v1/models`. An instance address `m#k` its spec does not allow is `404 runtime.model_not_managed`, like an unknown model; for an allowed one the router hands the child the base name `m` (spliced into the JSON body, the multipart `model` part, the live `model=`, an `/upstream` query's `model` value), and a request whose address a config push moved while it was admitted answers `409 runtime.instance_no_capacity`. Responses are never buffered. Full
 error-code table and the reasoning: [Agent-Managed Model
 Runtime](../cross-cutting/agent-runtime-manager.md).
+
+### 5.4 The transfer document and report
+
+Both routes are agent-token routes on both muxes and, like the other agent routes, refused
+on the main listener when the gateway is NetBird-only. They belong to the storage-server
+feature ([Storage Servers §8](../cross-cutting/storage-servers.md#8-the-transfer-document-and-reports),
+[ADR-133](../09-architecture-decisions.md#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)).
+
+**`GET /api/agent/v1/transfers`** is `Cache-Control: no-store` (set before the method and
+auth checks) and ETag-conditional like `/runtime-config`: the validator is in the `ETag`
+header (quoted) **and** in the body's `etag`, because the same document is pushed as a
+`transfer_config` frame; `If-None-Match` matches in the loose forms, `304` has an empty
+body. The server comes only from the agent token. The body is `{"etag":"…","storage":{…}}`;
+`storage` is absent for a server without the `storage` role and otherwise holds the arrays
+`uploads` (`{job_id, secret_sha256, package, expected_sha256?}`), `hf_lists` (`{request_id,
+repo, revision}`), `hf_imports` (`{job_id, package, repo, commit, files}`) and `deletes`
+(`{job_id, package_id}`); a `package` is `{id, kind, category, name, version,
+archive_format, files:[{rel_path, size, sha256?}]}`. A failed derivation is a static
+`500 transfers.read_failed` and never an empty document, because the agent treats the first
+document it applies as authoritative for its staging.
+
+**`POST /api/agent/v1/transfer-report`** takes `{"jobs":[{job_id, phase, bytes_done,
+bytes_total, rate_bps, current_file?, error_code?, error_message?, result?}],
+"hf_lists":[{request_id, commit?, files?, truncated?, error_code?, error_message?}]}` (`phase`
+is `queued`, `transferring`, `verifying`, `extracting`, `installing` or the terminal `done`,
+`failed`, `cancelled`; a `result` is `{files, entries?, unpacked_bytes?, path?}`). It answers
+`200 {"accepted":true,"server_id":"<id>"}`, `400 agent.transfer_report_invalid` (undecodable,
+or more than 1024 jobs or 64 list results) and `500 agent.transfer_report_failed` (a store
+error; the agent repeats a terminal outcome until the job leaves its document). On the
+WebSocket the same payload is the `transfer_report` frame: a malformed frame is skipped and
+a store error is logged, neither closes the connection.
+
+| Frame | Direction | Payload |
+|---|---|---|
+| `transfer_config` | gateway → agent | The **complete** transfer document plus its `etag`; never a delta, never a command. Sent only to an agent that declared `storage_role`; a full per-connection queue drops it (the 60 s poll is the backstop). |
+| `transfer_report` | agent → gateway | The same payload as the POST. |
 
 ## 6. Health & SPA
 

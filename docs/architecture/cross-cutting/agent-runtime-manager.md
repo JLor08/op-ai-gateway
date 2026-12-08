@@ -3505,7 +3505,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) are not counted. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-127-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-128-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -6237,18 +6237,19 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Eighteen
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-two
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
 `runtime_config_files`, `runtime_voices`, `fullduplex_proxy`,
 `runtime_model_params`, `runtime_ram_measurement`, `runtime_ram_accounting`,
 `runtime_role_eviction`, `runtime_stop`, `runtime_exec_wsl`, `realtime_proxy`,
-`runtime_gpu_main_last`, `runtime_process_tree_job`); two,
-`capability_source_sdcpp` and `capability_source_audiocpp`, are on the gateway's list
-only and read by the agent (below); and three, `runtime_instances`, `rpc_cluster` and
-`runtime_log_files`, are on **both** lists with a different fact behind each
-declaration, each side reading the other's (below).
+`runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
+`rpc_cluster_same_host`, `disk_telemetry` and `storage_role`); three,
+`capability_source_sdcpp`, `capability_source_audiocpp` and `storage_transfers`, are on
+the gateway's list only and read by the agent (below); and three, `runtime_instances`,
+`rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
+behind each declaration, each side reading the other's (below).
 See [ADR-025](../09-architecture-decisions.md#adr-025--agent-capabilities-negotiate-by-named-feature-flags-not-versions).
 
 | Direction | Channel |
@@ -6293,14 +6294,28 @@ ignored on both sides. One flag per **shipped** capability, not per plan: today
 `runtime_gpu_main_last` ([§3.2](#32-placeholders-and-why-no-secret-enters-the-gateway)) and
 `runtime_process_tree_job` ([§3.9](#39-the-windows-process-tree-process_tree)), both `Since: "0.21.0"`, and
 `runtime_log_files` ([§14.9](#149-log-files)), `Since: "0.26.0"`, and
-`disk_telemetry` ([Storage Servers §5](storage-servers.md#5-disk-telemetry)), `Since: "0.28.0"`
+`disk_telemetry` ([Storage Servers §5](storage-servers.md#5-disk-telemetry)) and
+`storage_role` ([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)),
+both `Since: "0.28.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
-([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), which have no
-`Since` because the agent's registry does not carry them. The gateway's own list is
-`runtime_manager`, `runtime_logs`, `runtime_config_ack`, `capability_source_sdcpp`,
-`capability_source_audiocpp`, `runtime_instances`, `rpc_cluster` and `runtime_log_files`
-(`gatewayAgentFeatures`, `internal/gateway/agent_features.go`).
+([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)) and `storage_transfers`,
+which have no `Since` because the agent's registry does not carry them. The gateway's own
+list is `runtime_manager`, `runtime_logs`, `runtime_config_ack`, `capability_source_sdcpp`,
+`capability_source_audiocpp`, `runtime_instances`, `rpc_cluster`, `runtime_log_files` and
+`storage_transfers` (`gatewayAgentFeatures`, `internal/gateway/agent_features.go`).
+
+`storage_role` and `storage_transfers` are the storage-server pair, and each states a
+fact about one side alone. The **agent's** `storage_role` says it can act as a storage
+server (serve and receive package files from its storage directories); whether a
+directory is configured travels in the telemetry's `storage` block, not in the static
+registry. The gateway reads it as positive evidence before it delivers a transfer
+document or accepts a transfer report, and declares nothing back. The **gateway's**
+`storage_transfers` says it derives and serves the transfer document and ingests
+transfer reports; the agent reads it on every `Driver.Sync` and fetches and applies
+nothing while it is absent, so an older gateway never has a document applied (or a
+cached one acted on) by a new agent. See
+[ADR-133](../09-architecture-decisions.md#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands).
 
 `realtime_proxy` ([ADR-104](../09-architecture-decisions.md#adr-104--v1realtime-a-websocket-relayed-through-a-new-agent-realtimemodel-route-that-holds-the-spec-admitted-for-the-session-meters-one-usage-row-and-is-served-only-by-an-agent-that-declared-realtime_proxy)) is, like `fullduplex_proxy`, on the **agent's list
 only**: the agent gates nothing on it (the route is there or not), and the gateway reads it as positive
@@ -7441,6 +7456,14 @@ id is dropped silently** with the rest of the document left usable, because that
 is reachable from an ordinary stale or racy read on the gateway side rather than
 a defect worth failing the whole configuration over. Every collection-shaped
 field is normalised to non-nil so callers never nil-check.
+
+The storage-server **transfer document** reuses this delivery unchanged: a complete
+document with its ETag as a WebSocket `transfer_config` frame, the authoritative
+`GET /api/agent/v1/transfers` at start, on reconnect and as a 60 s poll, and an
+on-disk last-known-good cache read before any gateway contact. It differs in what it
+carries (uploads, Hugging Face requests and imports, deletes), in having no file mode,
+and in an upward `transfer_report` the agent posts every second while it has state to
+report ([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)).
 
 ### 8.2 File mode
 

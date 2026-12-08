@@ -981,6 +981,16 @@ Storage-access provisions on a resource group are a separate set that needs the
 storage right on a storage server in the group
 ([ADR-132](../09-architecture-decisions.md#adr-132--storage-access-provisions-are-a-separate-set-and-never-grant-routing)).
 
+The package catalog of a storage server has a **view** tier below the manage right
+(`authorizeStorageCatalog`): a caller who reaches the server through a storage-access
+provision reads the catalog (`can_manage` false, the Hugging Face token indicator hidden)
+and nothing else, while every write and every job, upload and import route needs the storage
+right (`authorizeStorageManage`: 403 `storage.manage_forbidden` for a viewer, 404 for a
+stranger) ([Storage Servers §2](storage-servers.md#2-rights)). The storage listener of an
+agent is authorized by a **per-upload session secret** the browser never sees: the gateway
+holds it sealed, the agent only its SHA-256, and a bearer that does not hash to it is refused
+before any session state is revealed ([ADR-134](../09-architecture-decisions.md#adr-134--upload-bytes-stream-chunk-by-chunk-through-the-gateway-to-a-per-session-secret-storage-listener-and-are-never-stored-there)).
+
 Authorization reach differs meaningfully by resource type — the following
 table is the load-bearing reference for "who can actually touch this":
 

@@ -85,6 +85,20 @@ flowchart TB
   discards the inherited ones. `/v1/realtime/` with a trailing slash is not upgraded. `ingress.yaml` carries the 3600 s
   timeouts for the Kubernetes path, and a custom proxy must upgrade WebSockets on both paths
   ([ADR-104](09-architecture-decisions.md#adr-104--v1realtime-a-websocket-relayed-through-a-new-agent-realtimemodel-route-that-holds-the-spec-admitted-for-the-session-meters-one-usage-row-and-is-served-only-by-an-agent-that-declared-realtime_proxy), `gateway/deploy/nginx-config.test.sh` pins the locations).
+- **Storage uploads need one nginx location and a single gateway process.** The browser sends a
+  package in chunks of at most 8 MiB to `PUT /api/portal/storage-servers/{id}/uploads/{job}/files/{index}`,
+  and the gateway streams each chunk to the storage agent's listener without storing it
+  ([ADR-134](09-architecture-decisions.md#adr-134--upload-bytes-stream-chunk-by-chunk-through-the-gateway-to-a-per-session-secret-storage-listener-and-are-never-stored-there)).
+  The bundled nginx (`nginx/locations.conf`, mirrored in the k8s `nginx-configmap.yaml`) carries a regex
+  location for it, `client_max_body_size 9m` (one chunk plus slack, never a whole file) and
+  `proxy_request_buffering off` (a chunk reaches the gateway as it arrives instead of being spooled to
+  nginx's disk); the server-level `proxy_set_header` set is inherited. `gateway/deploy/nginx-config.test.sh`
+  pins all three. The shipped `ingress.yaml` sets `proxy-body-size: "0"`, so a chunk passes, but it leaves
+  `proxy-request-buffering` at ingress-nginx's default (per Ingress, not per path), so each chunk is buffered
+  there before the gateway sees it: uploads work, with the chunk's bytes arriving at the gateway only once
+  it is complete. The storage state in the gateway's memory (listing cache, chunk times, last inventories,
+  progress) is why the gateway stays `replicas: 1`
+  ([Storage Servers §15](cross-cutting/storage-servers.md#15-runtime-state-and-the-single-gateway-process)).
 
 ## 7.4 Listeners
 
@@ -108,6 +122,13 @@ is configured with `OP_AGENT_GATEWAY_URL` and a per-server `OP_AGENT_TOKEN`
 (minted/rotated in the portal), plus optional certificate and metrics settings. It
 runs unprivileged where possible, collecting the richest telemetry each platform
 allows. See [Telemetry](cross-cutting/telemetry-usage-observability.md).
+
+**Storage role.** With `storage_binaries_dir` or `storage_models_dir` configured the agent also runs an
+HTTP listener (`storage_listen_port`, default 8700) that receives chunked uploads from the gateway and keeps
+the packages, their manifests and per-job staging inside those directories. It serves TLS from the
+gateway-issued leaf (`cert_dir`) once one is loaded and otherwise plaintext only between NetBird mesh or
+loopback peers; the gateway's access policy opens the port while the role is effective
+([Storage Servers §4 and §9](cross-cutting/storage-servers.md#9-the-storage-listener)).
 
 **Optional host service for Proxmox VE.** On a hypervisor host the same binary
 can run as a systemd service in `server-agent hostpower` mode. It reads the

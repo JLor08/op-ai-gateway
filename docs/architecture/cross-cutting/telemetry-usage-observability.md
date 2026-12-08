@@ -302,7 +302,7 @@ With `storage_*_dir` or `install_*_dir` configured, the sample carries `disks[]`
 one entry per volume: `volume` (mount point or drive), `dirs` (the kinds that live
 there, never the paths), `total_bytes`, `free_bytes` and optional `read_bytes` /
 `write_bytes` counters. Directories on one volume merge; a directory whose volume
-cannot be resolved is one entry `unresolved:<kind>` without counters; a failing or
+cannot be resolved is one entry `unresolved:<kind>` without I/O counters (read/write); a failing or
 hung directory is skipped because every call is bounded by the collect timeout.
 The gateway drops entries with `free > total`, `total == 0`, an empty volume or no
 known kind, strips unknown kinds, keeps the first entry of a duplicate volume and at
@@ -1930,7 +1930,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-127-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-128-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2434,7 +2434,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-127-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-128-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open

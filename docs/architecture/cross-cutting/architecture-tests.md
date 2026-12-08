@@ -19,7 +19,8 @@ Two test families per module:
 1. **Frozen import graph** (`TestAllowlistFrozen`): every internal package's
    set of module-internal imports (production code only, tests excluded) is
    compared against a checked-in allowlist — 68 edges across 29 packages in
-   `op-ai-gateway`, 30 edges across 15 packages in `op-ai-server-agent`. Any
+   `op-ai-gateway`, 46 edges across 22 packages in `op-ai-server-agent` (counting the
+   module root). Any
    NEW edge fails with a message naming it; adding it to the list is the
    deliberate act. The allowlist is frozen **in both directions**: a listed
    edge that no longer exists fails too, so an over-generous entry cannot sit
@@ -65,6 +66,16 @@ a signal it belongs in the manager instead. The reverse edge is impossible
 anyway: `internal/agent` declares the feature registry that `internal/runtime`
 intersects against, so `runtime → agent` would be an import cycle, which is why
 the intersection lives on the `runtime` side.
+
+The storage-server role added six packages to the server-agent allowlist:
+`internal/storage` imports only `diskspace`, `pkgfmt`, `resumable`, `sample` and
+`transfer`; `internal/transfer` imports only `gwapi`; `pkgfmt`, `resumable` and
+`diskspace` are leaves with empty entries. The new edges toward them are
+`main → storage`, `main → transfer`, `agent → transfer` (the agent drives the document's
+poll and report but never imports `storage`: it reaches it through an interface),
+`collector → diskspace` and `config → sample`. `storage` never imports `agent`,
+`client`, `config`, `proxy`, `runtime` or `trust`, so the role stays a consumer of the
+document and a file store, not a second orchestrator.
 
 `internal/rpcrelay` (the byte relay in front of a llama.cpp RPC cluster member,
 [Agent-Managed Model Runtime §3.6](agent-runtime-manager.md#the-relay)) is a

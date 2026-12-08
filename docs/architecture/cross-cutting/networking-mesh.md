@@ -128,6 +128,20 @@ interval):
 | **A — peer sync** | `netbird_sync_interval_seconds` (60s, floor 30s) | Per server: resolve its enrolled peer (by stored id, else the first peer of its tracking group), apply the **one-peer backstop** (below), rename it to match the server, and write domain/peer-id/connected on a real change only. Fires `onOnline(serverID)` on a `false→true` connection transition. |
 | **B — group + policy reconcile** | same setting, ≥ Loop A | Mirrors every enabled server's NetBird groups, then (if `manage_policies` is on) diffs/creates/updates one managed access policy `op-gw-access-<id>` per server plus four fleet-wide policies (§6/§7), all under one lock (`netbirdPolicyMu`) so two concurrent passes never double-create a policy. Also runs `MaybeRotateNetbirdToken` (§3) and, if configured, enforces deny-by-default (disables NetBird's built-in `Default` catch-all policy). |
 
+**The access policy opens the storage port.** The managed policy `op-gw-access-<id>` of a
+server lists the ports the gateway may reach: the proxied and plaintext ports of its
+applications and, while the server's storage role is **effective** (the agent declared
+`storage_role`, reported capabilities and has a storage directory), the `listen_port`
+of its storage listener from the capabilities report. A capabilities report that changes
+that port reconciles the policy in the background (the first report of a server in a
+gateway process counts as a change);
+while the agent's features are not known yet (right after a gateway restart) a configured
+directory keeps the port open instead of closing it for a moment, and an agent that declares
+its features without `storage_role` closes it on the next reconcile. A server with no
+applications but an effective storage role still gets a policy. The listener itself
+accepts plaintext only from mesh (`100.64.0.0/10`) or loopback peers and serves TLS to any peer
+when it holds a leaf ([Storage Servers §9](storage-servers.md#9-the-storage-listener)).
+
 A send on the loop's `trigger` channel (used after a NetBird `dns_domain`
 change) forces an extra Loop-A pass immediately, independent of the ticker.
 
