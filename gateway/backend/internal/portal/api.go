@@ -45,6 +45,10 @@ type API interface {
 	ReconcileRPCPolicies(context.Context) []RPCPolicyWrite
 	AllowedServerIDs(context.Context, auth.Token, []string) (map[string]bool, error)
 	StorageVisibleServerIDs(context.Context, auth.Token) (map[string]bool, error)
+	StorageCatalog(context.Context, auth.Token, string) (StorageCatalogDTO, error)
+	DeleteStoragePackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
+	StorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
+	CancelStorageJob(context.Context, auth.Token, string) error
 	ResourceGroupStorageProvisionsView(context.Context, auth.Token, string) ([]ResourceGroupProvisionDTO, error)
 	SetResourceGroupStorageProvisions(context.Context, auth.Token, string, []routing.ResourceGroupProvision) error
 	AnthropicPromptCachingEnabled(context.Context) bool

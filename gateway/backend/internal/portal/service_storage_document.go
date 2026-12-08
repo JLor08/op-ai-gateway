@@ -187,6 +187,9 @@ type StorageJobSnapshot struct {
 	HFRepo        string                `json:"hf_repo,omitempty"`
 	HFCommit      string                `json:"hf_commit,omitempty"`
 	HFFiles       []AgentHFFileSpecDTO  `json:"hf_files,omitempty"`
+	// PreviousState is the package state a delete job replaced (deleting is
+	// restored to it when the job fails or is cancelled).
+	PreviousState string `json:"previous_state,omitempty"`
 }
 
 // StorageSnapshotFile is one file of a StorageJobSnapshot.
@@ -206,6 +209,13 @@ type storageRuntime struct {
 	// processStart is when this process began watching jobs. Silence is never
 	// measured from before it: a gateway restart is not agent silence.
 	processStart time.Time
+
+	// catalogMu serializes the read-modify-write of package states (delete,
+	// cancel, drift) so a drift verdict cannot overwrite a deleting package.
+	// Never held across a call that takes mu.
+	catalogMu sync.Mutex
+	// inventoryKnown holds the servers whose inventory this process has seen.
+	inventoryKnown map[string]bool
 }
 
 // StorageCaps is the storage-role capability document an agent reports in its
@@ -364,7 +374,7 @@ func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentSt
 func parseStorageSnapshot(job routing.StorageJob) (StorageJobSnapshot, bool) {
 	var snap StorageJobSnapshot
 	if err := json.Unmarshal([]byte(job.PackageSnapshot), &snap); err != nil {
-		slog.Error("storage job has an unreadable package snapshot; left out of the transfer document", "job_id", job.ID, "err", err)
+		slog.Error("storage job has an unreadable package snapshot; the job is failed with job.snapshot_invalid", "job_id", job.ID, "err", err)
 		return StorageJobSnapshot{}, false
 	}
 	return snap, true
@@ -466,8 +476,8 @@ func clampText(s string, n int) string {
 
 // RecordTransferReport ingests an agent's report. An entry is dropped when its
 // job is unknown, not running, or does not name serverID as the reporting
-// server, and returns the entries it accepted (one store read each); a terminal phase finishes the job through the per-kind handler. A
-// store error other than "job not found" is returned so the agent, which keeps
+// server. It returns the entries it accepted (one store read each); a terminal
+// phase finishes the job through the per-kind handler. A store error other than "job not found" is returned so the agent, which keeps
 // reporting a terminal outcome, retries.
 func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep AgentTransferReport) ([]AgentTransferJobReport, error) {
 	var firstErr error
@@ -526,19 +536,16 @@ func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.Storag
 	return nil
 }
 
-// The three handlers below finish the job with the reported state and error
-// and republish the document; the package-state handling of each kind is added
-// by the catalog, upload and import tasks.
+// The two handlers below finish the job with the reported state and error and
+// republish the document; the package-state handling of each kind is added by
+// the upload and import tasks (the delete handler lives in
+// service_storage_catalog.go).
 
 func (s *Service) recordUploadOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
 	return s.finishStorageJob(ctx, job, out)
 }
 
 func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
-	return s.finishStorageJob(ctx, job, out)
-}
-
-func (s *Service) recordStorageDeleteOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
 	return s.finishStorageJob(ctx, job, out)
 }
 
@@ -659,12 +666,6 @@ type StorageInventoryEntry struct {
 type StorageInventoryFile struct {
 	RelPath string
 	Size    int64
-}
-
-// RecordStorageInventory is the seam for the drift detection of the catalog
-// task: until then an inventory is accepted and ignored.
-func (s *Service) RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error {
-	return nil
 }
 
 // StorageAgentStatusDTO is the live state of a server's storage role.

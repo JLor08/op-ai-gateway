@@ -335,6 +335,18 @@ func (_d *APIWithTracing) BenchmarkOverrideLeases(ctx context.Context) (m1 map[s
 	return _d.API.BenchmarkOverrideLeases(ctx)
 }
 
+func (_d *APIWithTracing) CancelStorageJob(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CancelStorageJob")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CancelStorageJob(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) CaptureDetail(t1 auth.Token, s1 string) (c1 CaptureDetail, err error) {
 	return _d.API.CaptureDetail(t1, s1)
 }
@@ -893,6 +905,18 @@ func (_d *APIWithTracing) DeleteServiceToken(ctx context.Context, t1 auth.Token,
 		}
 	}()
 	return _d.API.DeleteServiceToken(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) DeleteStoragePackage(ctx context.Context, t1 auth.Token, s1 string, s2 string) (s3 StorageJobDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteStoragePackage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteStoragePackage(ctx, t1, s1, s2)
 }
 
 func (_d *APIWithTracing) DeleteToken(ctx context.Context, t1 auth.Token, s1 string) (err error) {
@@ -2856,6 +2880,30 @@ func (_d *APIWithTracing) SetVendorAccountShareUsage(ctx context.Context, t1 aut
 		}
 	}()
 	return _d.API.SetVendorAccountShareUsage(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) StorageCatalog(ctx context.Context, t1 auth.Token, s1 string) (s2 StorageCatalogDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.StorageCatalog")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.StorageCatalog(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) StorageJobs(ctx context.Context, t1 auth.Token, s1 string, b1 bool, i1 int) (sa1 []StorageJobDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.StorageJobs")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.StorageJobs(ctx, t1, s1, b1, i1)
 }
 
 func (_d *APIWithTracing) StorageVisibleServerIDs(ctx context.Context, t1 auth.Token) (m1 map[string]bool, err error) {
