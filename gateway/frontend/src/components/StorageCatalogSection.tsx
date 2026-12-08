@@ -25,6 +25,7 @@ import {
 import type { BadgeStatus, MessageKey, PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatPortalError } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
+import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { Panel } from './shared/Panel';
 import { StatusChip } from './shared/StatusChip';
 import { ConfirmDialog } from './shared/ConfirmDialog';
@@ -47,6 +48,9 @@ const STATE_STATUS: Record<string, BadgeStatus> = {
   deleting: 'standby',
 };
 
+// While a package is ingesting or deleting the catalog reloads this often.
+export const CATALOG_POLL_MS = 2000;
+
 export type StorageCatalogSectionProps = Readonly<{
   t: Translation;
   api: Pick<
@@ -64,6 +68,8 @@ export type StorageCatalogSectionProps = Readonly<{
   uploadFetcher?: StorageUploadDialogProps['fetcher'];
   uploadSleep?: StorageUploadDialogProps['sleep'];
   hfSleep?: HFImportDialogProps['sleep'];
+  // The wait between catalog reloads while a package is in flux.
+  pollSleep?: AbortableSleep;
 }>;
 
 function sourceLabel(p: StoragePackage, t: Translation): string {
@@ -105,6 +111,7 @@ export function StorageCatalogSection({
   uploadFetcher,
   uploadSleep,
   hfSleep,
+  pollSleep,
 }: StorageCatalogSectionProps) {
   const [catalog, setCatalog] = useState<StorageCatalog | null>(null);
   const [error, setError] = useState('');
@@ -125,6 +132,29 @@ export function StorageCatalogSection({
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Reload every 2 s while a package is ingesting or deleting; the effect (and
+  // with it the loop) ends when none is, and on unmount.
+  const inFlux = (catalog?.packages ?? []).some(
+    (p) => p.state === 'ingesting' || p.state === 'deleting',
+  );
+  useEffect(() => {
+    if (!inFlux) return;
+    const ctl = new AbortController();
+    const wait = pollSleep ?? abortableSleep;
+    void (async () => {
+      for (;;) {
+        try {
+          await wait(CATALOG_POLL_MS, ctl.signal);
+        } catch {
+          return;
+        }
+        if (ctl.signal.aborted) return;
+        await load();
+      }
+    })();
+    return () => ctl.abort();
+  }, [inFlux, pollSleep, load]);
 
   const confirmDelete = async () => {
     const pkg = deleting;

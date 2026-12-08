@@ -29,6 +29,7 @@ import {
 import type { PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatPortalError } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
+import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { STORAGE_CATEGORY_LABEL, safeSegment } from './storagePackageName';
 
 // The listing is polled once a second for at most a minute.
@@ -46,26 +47,8 @@ export type HFImportDialogProps = Readonly<{
   t: Translation;
   api: Pick<PortalApi, 'requestHFListing' | 'getHFListing' | 'createHFImport'>;
   // Replaceable in tests (the 1 s poll wait); rejects when the signal aborts.
-  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  sleep?: AbortableSleep;
 }>;
-
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new Error('aborted'));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error('aborted'));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
 
 // The repo's last path segment is the suggested package name.
 function nameFromRepo(repo: string): string {
@@ -117,7 +100,7 @@ export function HFImportDialog({
     setListing(null);
     setChosen([]);
     setPhase('listing');
-    const wait = sleep ?? defaultSleep;
+    const wait = sleep ?? abortableSleep;
     try {
       let current = await api.requestHFListing(serverId, {
         repo: repo.trim(),

@@ -19,10 +19,13 @@ import type { StorageJob } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
+import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { Panel } from './shared/Panel';
 
 // Active jobs are polled once a second, only while any is active.
 export const JOBS_POLL_MS = 1000;
+// After a failed fetch the wait doubles (1 s, 2 s, 4 s ...) up to this.
+export const JOBS_POLL_MAX_MS = 5000;
 const PAGE = 50;
 
 const KIND_LABEL: Record<string, MessageKey> = {
@@ -49,31 +52,17 @@ const PHASE_LABEL: Record<string, MessageKey> = {
 
 export type StorageJobsSectionProps = Readonly<{
   t: Translation;
-  api: Pick<PortalApi, 'listStorageJobs' | 'cancelStorageJob'>;
+  api: Pick<PortalApi, 'listStorageJobs' | 'cancelStorageJob'> &
+    Partial<Pick<PortalApi, 'getStorageCatalog'>>;
   serverId: string;
   // Phase 3 adds 'server' (the jobs of an AI server's installs).
   scope: 'storage';
   // Replaceable in tests (the poll wait); rejects when the signal aborts.
-  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  sleep?: AbortableSleep;
+  // Whether the caller may cancel jobs. Undefined: read can_manage from the
+  // server's catalog (cancel stays hidden until known).
+  canManage?: boolean;
 }>;
-
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new Error('aborted'));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error('aborted'));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
 
 // The package a job works on, from its snapshot (opaque JSON on the wire).
 function packageLabel(job: StorageJob): string {
@@ -103,7 +92,13 @@ function formatEta(seconds: number): string {
   return `${m}:${String(r).padStart(2, '0')}`;
 }
 
-export function StorageJobsSection({ t, api, serverId, sleep }: StorageJobsSectionProps) {
+export function StorageJobsSection({
+  t,
+  api,
+  serverId,
+  sleep,
+  canManage: canManageProp,
+}: StorageJobsSectionProps) {
   const [active, setActive] = useState<StorageJob[]>([]);
   const [history, setHistory] = useState<StorageJob[]>([]);
   const [limit, setLimit] = useState(PAGE);
@@ -111,10 +106,30 @@ export function StorageJobsSection({ t, api, serverId, sleep }: StorageJobsSecti
   const [more, setMore] = useState(false);
   const [error, setError] = useState('');
   const [cancelError, setCancelError] = useState('');
+  const [cancelling, setCancelling] = useState<string[]>([]);
+  // The ref guards a double click within one render; the state disables the button.
+  const cancellingRef = useRef(new Set<string>());
+  const [fetchedCanManage, setFetchedCanManage] = useState(false);
   // Bumped to restart the poll loop (refresh, cancel).
   const [kick, setKick] = useState(0);
   const limitRef = useRef(limit);
   limitRef.current = limit;
+  // The loop reads the current messages without restarting on a language change.
+  const tRef = useRef(t);
+  tRef.current = t;
+  const canManage = canManageProp ?? fetchedCanManage;
+
+  const getCatalog = api.getStorageCatalog;
+  useEffect(() => {
+    if (canManageProp !== undefined || !getCatalog) return;
+    let live = true;
+    getCatalog(serverId)
+      .then((c) => live && setFetchedCanManage(c.can_manage))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [canManageProp, getCatalog, serverId]);
 
   const loadHistory = useCallback(
     async (n: number) => {
@@ -126,34 +141,48 @@ export function StorageJobsSection({ t, api, serverId, sleep }: StorageJobsSecti
   );
 
   // The poll loop: one fetch, then another second only while a job is active.
+  // A failed fetch shows its error inline and is retried with a growing wait.
   useEffect(() => {
     const ctl = new AbortController();
-    const wait = sleep ?? defaultSleep;
+    const wait = sleep ?? abortableSleep;
     void (async () => {
       let hadActive = false;
-      try {
-        await loadHistory(limitRef.current);
-        for (;;) {
+      let historyLoaded = false;
+      let failures = 0;
+      for (;;) {
+        let delay = JOBS_POLL_MS;
+        try {
+          if (!historyLoaded) {
+            await loadHistory(limitRef.current);
+            historyLoaded = true;
+          }
           const rows = await api.listStorageJobs(serverId, { active: true });
           if (ctl.signal.aborted) return;
           setActive(rows);
           setError('');
+          failures = 0;
           if (rows.length === 0) {
             // A job that just finished moves into the history.
             if (hadActive) await loadHistory(limitRef.current);
             return;
           }
           hadActive = true;
-          await wait(JOBS_POLL_MS, ctl.signal);
+        } catch (err) {
           if (ctl.signal.aborted) return;
+          setError(formatPortalError(err, tRef.current));
+          failures++;
+          delay = Math.min(JOBS_POLL_MAX_MS, JOBS_POLL_MS * 2 ** (failures - 1));
         }
-      } catch (err) {
-        if (!ctl.signal.aborted) setError(formatPortalError(err, t));
+        try {
+          await wait(delay, ctl.signal);
+        } catch {
+          return;
+        }
+        if (ctl.signal.aborted) return;
       }
     })();
     return () => ctl.abort();
-    // t is stable per language; a language switch re-renders the labels anyway.
-  }, [api, serverId, sleep, kick, loadHistory]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [api, serverId, sleep, kick, loadHistory]);
 
   const loadMore = async () => {
     const next = limit + PAGE;
@@ -166,11 +195,18 @@ export function StorageJobsSection({ t, api, serverId, sleep }: StorageJobsSecti
   };
 
   const cancel = async (id: string) => {
+    // One cancel per job at a time: a double click sends one request.
+    if (cancellingRef.current.has(id)) return;
+    cancellingRef.current.add(id);
+    setCancelling((prev) => [...prev, id]);
     setCancelError('');
     try {
       await api.cancelStorageJob(id);
     } catch (err) {
       setCancelError(formatPortalError(err, t));
+    } finally {
+      cancellingRef.current.delete(id);
+      setCancelling((prev) => prev.filter((x) => x !== id));
     }
     setKick((k) => k + 1);
   };
@@ -208,9 +244,16 @@ export function StorageJobsSection({ t, api, serverId, sleep }: StorageJobsSecti
                       {label(KIND_LABEL, j.kind, t)}: {packageLabel(j)}
                     </Typography>
                     <Typography variant="caption">{label(STATE_LABEL, j.state, t)}</Typography>
-                    <Button size="small" color="warning" onClick={() => void cancel(j.id)}>
-                      {t.storageJobsCancel}
-                    </Button>
+                    {canManage && (
+                      <Button
+                        size="small"
+                        color="warning"
+                        disabled={cancelling.includes(j.id)}
+                        onClick={() => void cancel(j.id)}
+                      >
+                        {t.storageJobsCancel}
+                      </Button>
+                    )}
                   </Stack>
                   <LinearProgress
                     variant={pr && pr.bytes_total > 0 ? 'determinate' : 'indeterminate'}

@@ -5167,6 +5167,7 @@ const de = {
   errorUploadExpired: 'Der Upload ist abgelaufen',
   errorUploadResultMismatch: 'Der Storage-Server meldete andere Dateien als hochgeladen',
   errorUploadInvalidSession: 'Die Upload-Sitzung ist ungültig',
+  errorUploadSessionUnknown: 'Der Storage-Server kennt diese Upload-Sitzung nicht (mehr)',
   errorPackageFilesMissing: 'Dateien des Pakets fehlen auf dem Storage-Server',
 } satisfies Record<string, PortalMessageValue>;
 
@@ -9787,6 +9788,7 @@ const en: PortalMessages = {
   errorUploadExpired: 'The upload expired',
   errorUploadResultMismatch: 'The storage server reported different files than uploaded',
   errorUploadInvalidSession: 'The upload session is invalid',
+  errorUploadSessionUnknown: 'The storage server does not know this upload session (any more)',
   errorPackageFilesMissing: 'Files of the package are missing on the storage server',
 };
 

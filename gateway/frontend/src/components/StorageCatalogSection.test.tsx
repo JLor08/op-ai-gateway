@@ -54,7 +54,11 @@ function catalog(over: Partial<StorageCatalog> = {}): StorageCatalog {
   };
 }
 
-function renderIt(cat: StorageCatalog, extra: Record<string, unknown> = {}) {
+function renderIt(
+  cat: StorageCatalog,
+  extra: Record<string, unknown> = {},
+  pollSleep?: (ms: number, signal: AbortSignal) => Promise<void>,
+) {
   const api = {
     getStorageCatalog: vi.fn(async () => cat),
     deleteStoragePackage: vi.fn(async () => ({})),
@@ -65,7 +69,7 @@ function renderIt(cat: StorageCatalog, extra: Record<string, unknown> = {}) {
     createHFImport: vi.fn(),
     ...extra,
   };
-  render(<StorageCatalogSection t={t} api={api as never} server={server} />);
+  render(<StorageCatalogSection t={t} api={api as never} server={server} pollSleep={pollSleep} />);
   return api;
 }
 
@@ -167,5 +171,33 @@ describe('StorageCatalogSection', () => {
     const dlg = await screen.findByRole('dialog');
     fireEvent.click(within(dlg).getByRole('button', { name: t.storageDeletePackage }));
     await waitFor(() => expect(api.deleteStoragePackage).toHaveBeenCalledWith('srv_1', 'p1'));
+  });
+
+  it('reloads every 2 s while a package is ingesting, then stops', async () => {
+    const states = ['ingesting', 'ingesting', 'ready'];
+    let n = 0;
+    const getStorageCatalog = vi.fn(async () =>
+      catalog({ packages: [pkg({ state: states[Math.min(n++, states.length - 1)] })] }),
+    );
+    const waits: number[] = [];
+    // Yields to the event loop like a timer, so React can re-render between polls.
+    const sleep = vi.fn(async (ms: number) => {
+      waits.push(ms);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    renderIt(catalog(), { getStorageCatalog }, sleep);
+    await waitFor(() => expect(getStorageCatalog).toHaveBeenCalledTimes(3));
+    await screen.findByText(t.storagePackageStateReady);
+    const calls = getStorageCatalog.mock.calls.length;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getStorageCatalog.mock.calls.length).toBe(calls);
+    expect(waits.every((w) => w === 2000)).toBe(true);
+  });
+
+  it('does not poll when nothing is in flux, and stops on unmount', async () => {
+    const sleep = vi.fn(() => new Promise<void>(() => undefined));
+    renderIt(catalog({ packages: [pkg({})] }), {}, sleep);
+    await screen.findByText('qwen');
+    expect(sleep).not.toHaveBeenCalled();
   });
 });

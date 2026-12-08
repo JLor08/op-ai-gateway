@@ -125,10 +125,14 @@ describe('StorageJobsSection', () => {
         serverId="s"
         scope="storage"
         sleep={sleep}
+        canManage
       />,
     );
-    fireEvent.click(await screen.findByRole('button', { name: t.storageJobsCancel }));
+    const btn = await screen.findByRole('button', { name: t.storageJobsCancel });
+    fireEvent.click(btn);
+    fireEvent.click(btn);
     await waitFor(() => expect(cancelStorageJob).toHaveBeenCalledWith('j1'));
+    expect(cancelStorageJob).toHaveBeenCalledTimes(1);
   });
 
   it('shows the history with localized errors and loads more', async () => {
@@ -156,5 +160,75 @@ describe('StorageJobsSection', () => {
     expect((await screen.findAllByText(t.errorJobCancelledInstalled)).length).toBe(50);
     fireEvent.click(screen.getByRole('button', { name: t.storageJobsLoadMore }));
     await waitFor(() => expect(screen.getAllByText(t.errorJobCancelledInstalled).length).toBe(100));
+  });
+
+  it('hides cancel when the caller cannot manage the server', async () => {
+    const listStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? [job({ progress })] : [],
+    );
+    const getStorageCatalog = vi.fn(async () => ({ can_manage: false }));
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn(), getStorageCatalog } as never}
+        serverId="s"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    await screen.findByTestId('storage-active-job-j1');
+    await waitFor(() => expect(getStorageCatalog).toHaveBeenCalled());
+    expect(screen.queryByRole('button', { name: t.storageJobsCancel })).not.toBeInTheDocument();
+  });
+
+  it('keeps polling after a transient fetch error', async () => {
+    let calls = 0;
+    const listStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) => {
+      if (!opts.active) return [];
+      calls++;
+      if (calls === 1) throw new Error('boom');
+      return [job({ progress })];
+    });
+    const waits: number[] = [];
+    const sleep = vi.fn(async (ms: number) => {
+      waits.push(ms);
+      await new Promise((r) => setTimeout(r, 0));
+      if (waits.length > 1) await new Promise<void>(() => undefined);
+    });
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="s"
+        scope="storage"
+        sleep={sleep}
+      />,
+    );
+    expect(await screen.findByTestId('storage-active-job-j1')).toBeInTheDocument();
+    expect(waits[0]).toBe(1000);
+    expect(calls).toBe(2);
+  });
+
+  it('shows the error inline and caps the retry wait at 5 s', async () => {
+    const listStorageJobs = vi.fn(async () => {
+      throw new Error('down');
+    });
+    const waits: number[] = [];
+    const sleep = vi.fn(async (ms: number) => {
+      waits.push(ms);
+      await new Promise((r) => setTimeout(r, 0));
+      if (waits.length >= 5) await new Promise<void>(() => undefined);
+    });
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="s"
+        scope="storage"
+        sleep={sleep}
+      />,
+    );
+    expect(await screen.findByText('down')).toBeInTheDocument();
+    await waitFor(() => expect(waits).toEqual([1000, 2000, 4000, 5000, 5000]));
   });
 });

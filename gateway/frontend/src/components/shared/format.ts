@@ -82,6 +82,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'upload.expired': 'errorUploadExpired',
   'upload.result_mismatch': 'errorUploadResultMismatch',
   'upload.invalid_session': 'errorUploadInvalidSession',
+  'upload.session_unknown': 'errorUploadSessionUnknown',
   'package.files_missing': 'errorPackageFilesMissing',
   'server.not_found': 'errorServerNotFound',
   'server.forbidden': 'errorServerForbidden',
