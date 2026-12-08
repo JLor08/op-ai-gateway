@@ -55,6 +55,8 @@ type API interface {
 	RequestHFListing(context.Context, auth.Token, string, HFListingRequest) (HFListingDTO, error)
 	HFListing(context.Context, auth.Token, string, string) (HFListingDTO, error)
 	CreateHFImport(context.Context, auth.Token, string, CreateHFImportRequest) (StorageJobDTO, error)
+	CopyTargets(context.Context, auth.Token, string, string) ([]CopyTargetDTO, error)
+	CreateCopyJobs(context.Context, auth.Token, string, string, CreateCopyJobsRequest) ([]CopyJobResultDTO, error)
 	ResourceGroupStorageProvisionsView(context.Context, auth.Token, string) ([]ResourceGroupProvisionDTO, error)
 	SetResourceGroupStorageProvisions(context.Context, auth.Token, string, []routing.ResourceGroupProvision) error
 	AnthropicPromptCachingEnabled(context.Context) bool

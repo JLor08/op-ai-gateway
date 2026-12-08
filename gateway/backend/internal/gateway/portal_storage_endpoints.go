@@ -54,6 +54,8 @@ var portalStorageErrRows = []errRow{
 	{err: portal.ErrStorageHFListingNotReady, status: http.StatusConflict, code: "storage.hf_listing_not_ready", msg: "the listing is still pending or has failed"},
 	{err: portal.ErrStorageHFListingLimit, status: http.StatusTooManyRequests, code: "storage.hf_listing_limit", msg: "too many listings are pending; try again shortly"},
 	{err: portal.ErrStorageHFImportInvalid, status: http.StatusBadRequest, code: "storage.hf_import_invalid", msgFn: storageHFImportInvalidMsg},
+	{err: portal.ErrStoragePackageNotReady, status: http.StatusConflict, code: "storage.package_not_ready", msg: "the package is not ready to be copied"},
+	{err: portal.ErrStorageCopyInvalid, status: http.StatusBadRequest, code: "storage.copy_invalid", msgFn: storageCopyInvalidMsg},
 	{err: portal.ErrSMTPKeyRequired, status: http.StatusConflict, code: "storage.secret_key_required", msg: "an encryption key is required to keep upload secrets on a disk-backed store"},
 }
 
@@ -67,6 +69,12 @@ func storageUploadInvalidMsg(err error) string {
 // ErrStorageHFImportInvalid.
 func storageHFImportInvalidMsg(err error) string {
 	return strings.TrimPrefix(err.Error(), portal.ErrStorageHFImportInvalid.Error()+": ")
+}
+
+// storageCopyInvalidMsg is the validation detail wrapped in an
+// ErrStorageCopyInvalid.
+func storageCopyInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageCopyInvalid.Error()+": ")
 }
 
 func writePortalStorageError(w http.ResponseWriter, err error, defaultCode string) {

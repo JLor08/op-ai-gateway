@@ -531,6 +531,18 @@ func (_d *APIWithTracing) ConnectVendorAccountImport(ctx context.Context, t1 aut
 	return _d.API.ConnectVendorAccountImport(ctx, t1, s1, c2)
 }
 
+func (_d *APIWithTracing) CopyTargets(ctx context.Context, t1 auth.Token, s1 string, s2 string) (ca1 []CopyTargetDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CopyTargets")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CopyTargets(ctx, t1, s1, s2)
+}
+
 func (_d *APIWithTracing) CreateApplication(ctx context.Context, t1 auth.Token, s1 string, c2 CreateApplicationRequest) (a1 ApplicationDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateApplication")
 	defer span.End()
@@ -553,6 +565,18 @@ func (_d *APIWithTracing) CreateChat(ctx context.Context, t1 auth.Token, c2 Crea
 		}
 	}()
 	return _d.API.CreateChat(ctx, t1, c2)
+}
+
+func (_d *APIWithTracing) CreateCopyJobs(ctx context.Context, t1 auth.Token, s1 string, s2 string, c2 CreateCopyJobsRequest) (ca1 []CopyJobResultDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateCopyJobs")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateCopyJobs(ctx, t1, s1, s2, c2)
 }
 
 func (_d *APIWithTracing) CreateGatewaySetupKey(ctx context.Context, t1 auth.Token) (s1 string, s2 string, err error) {

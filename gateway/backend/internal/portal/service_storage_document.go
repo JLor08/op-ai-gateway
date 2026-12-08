@@ -230,6 +230,12 @@ type StorageJobSnapshot struct {
 	HFRepo        string                `json:"hf_repo,omitempty"`
 	HFCommit      string                `json:"hf_commit,omitempty"`
 	HFFiles       []AgentHFFileSpecDTO  `json:"hf_files,omitempty"`
+	// Entries and UnpackedBytes are a binary package's archive manifest and
+	// unpacked size, copied from the package row when a copy job is created
+	// (R34): the target's copy entry is built from the snapshot, never from
+	// the live row. Additive; absent on every other job.
+	Entries       json.RawMessage `json:"entries,omitempty"`
+	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`
