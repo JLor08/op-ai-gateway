@@ -554,3 +554,36 @@ func TestCancelStorageJob(t *testing.T) {
 		t.Fatalf("active = %+v, %v", active, err)
 	}
 }
+
+func TestReportFirstThenCancelKeepsDone(t *testing.T) {
+	f := newCatalogFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	f.pkg("spk_1", routing.StoragePackageReady, fileOf("a", 1))
+	dto, err := svc.DeleteStoragePackage(ctx, f.owner, f.st.ID, "spk_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, _ := f.e.routes.StorageJob(ctx, dto.ID)
+	if err := svc.recordStorageDeleteOutcome(ctx, job, storageOutcome{State: routing.StorageJobDone}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.CancelStorageJob(ctx, f.owner, dto.ID); !errors.Is(err, routing.ErrStorageJobFinished) {
+		t.Fatalf("cancel after the outcome = %v", err)
+	}
+	j, _ := f.e.routes.StorageJob(ctx, dto.ID)
+	if j.State != routing.StorageJobDone {
+		t.Fatalf("history says %s, want done", j.State)
+	}
+}
+
+func TestDeleteBusyWhileAnyJobActive(t *testing.T) {
+	f := newCatalogFixture(t)
+	f.pkg("spk_1", routing.StoragePackageReady, fileOf("a", 1))
+	cp := routing.StorageJob{ID: "sjb_cp", Kind: routing.StorageJobCopy, State: routing.StorageJobQueued, SourceServerID: f.st.ID, PackageID: "spk_1", PackageSnapshot: `{}`, CreatedAt: f.e.now}
+	if err := f.e.routes.CreateStorageJob(f.e.ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.svc.DeleteStoragePackage(f.e.ctx, f.owner, f.st.ID, "spk_1"); !errors.Is(err, ErrStoragePackageBusy) {
+		t.Fatalf("delete with a queued copy = %v", err)
+	}
+}

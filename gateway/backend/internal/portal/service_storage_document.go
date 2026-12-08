@@ -556,12 +556,21 @@ func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.Storage
 // is not an error: the agent repeats an outcome until the job leaves its
 // document) and republishes the source server's document.
 func (s *Service) finishStorageJob(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	if err := s.finishStorageJobStore(ctx, job, out); err != nil {
+		return err
+	}
+	s.transferDocumentChanged(job.SourceServerID)
+	return nil
+}
+
+// finishStorageJobStore is finishStorageJob without the document push, for a
+// caller that finishes under catalogMu and pushes after releasing it.
+func (s *Service) finishStorageJobStore(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
 	err := s.routes.FinishStorageJob(ctx, job.ID, out.State, s.clock().UTC(), out.ErrorCode, out.ErrorMessage, out.resultJSON())
 	if err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
 		return err
 	}
 	s.forgetUploadChunk(job.ID)
-	s.transferDocumentChanged(job.SourceServerID)
 	return nil
 }
 

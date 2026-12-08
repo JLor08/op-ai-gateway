@@ -168,15 +168,21 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 		// crash, or a cancel whose second write failed): nothing else can move
 		// it, so it may be deleted like a missing one. The agent's delete is
 		// idempotent, so an id it never had still ends as done.
-		busy, err := s.packageHasActiveJob(ctx, pkg.ID)
-		if err != nil {
-			return StorageJobDTO{}, err
-		}
-		if busy {
-			return StorageJobDTO{}, ErrStoragePackageBusy
-		}
+		//
+		// This rule needs package creation (Tasks 11 and 12) to be job-first,
+		// or to insert package and job together under catalogMu: a package
+		// row with no job yet would otherwise look like an orphan.
 		prev = routing.StoragePackageMissing
 	default:
+		return StorageJobDTO{}, ErrStoragePackageBusy
+	}
+	// Any queued or running job on the package (another delete, a copy) makes
+	// it busy, whatever its state.
+	busy, err := s.packageHasActiveJob(ctx, pkg.ID)
+	if err != nil {
+		return StorageJobDTO{}, err
+	}
+	if busy {
 		return StorageJobDTO{}, ErrStoragePackageBusy
 	}
 	now := s.clock().UTC()
@@ -253,13 +259,20 @@ func storageDeleteSnapshot(pkg routing.StoragePackage) StorageJobSnapshot {
 // inventory. A job that is already terminal (a cancel won the race) leaves the
 // package alone.
 func (s *Service) recordStorageDeleteOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	// The job is finished under the same lock as the package change, so a
+	// cancel cannot slip in between and see a running job whose package is
+	// already gone. The push runs after the lock is released.
 	s.storage.catalogMu.Lock()
 	err := s.settleDeleteOutcomeLocked(ctx, job, out)
+	if err == nil {
+		err = s.finishStorageJobStore(ctx, job, out)
+	}
 	s.storage.catalogMu.Unlock()
 	if err != nil {
 		return err
 	}
-	return s.finishStorageJob(ctx, job, out)
+	s.transferDocumentChanged(job.SourceServerID)
+	return nil
 }
 
 func (s *Service) settleDeleteOutcomeLocked(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
