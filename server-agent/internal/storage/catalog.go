@@ -50,8 +50,7 @@ func catalogPath(id string) (string, error) {
 	return catalogDirName + "/" + id + ".json", nil
 }
 
-// writeCatalogEntry atomically writes the manifest of e into root (a temp file
-// in .catalog renamed into place).
+// writeCatalogEntry atomically writes the manifest of e into root.
 func writeCatalogEntry(root *os.Root, e catalogEntry) error {
 	p, err := catalogPath(e.ID)
 	if err != nil {
@@ -61,11 +60,18 @@ func writeCatalogEntry(root *os.Root, e catalogEntry) error {
 	if err != nil {
 		return err
 	}
+	return writeFileAtomic(root, catalogDirName, path.Base(p), raw)
+}
+
+// writeFileAtomic writes raw to dir/name inside root through a dot-temp file
+// in dir that is fsynced and renamed into place, then fsyncs dir (best effort:
+// directories cannot be fsynced on Windows).
+func writeFileAtomic(root *os.Root, dir, name string, raw []byte) error {
 	var rnd [6]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s/.%s.tmp-%s", catalogDirName, e.ID, hex.EncodeToString(rnd[:]))
+	tmp := fmt.Sprintf("%s/.%s.tmp-%s", dir, name, hex.EncodeToString(rnd[:]))
 	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
@@ -84,13 +90,11 @@ func writeCatalogEntry(root *os.Root, e catalogEntry) error {
 		_ = root.Remove(tmp)
 		return err
 	}
-	if err := root.Rename(tmp, p); err != nil {
+	if err := root.Rename(tmp, dir+"/"+name); err != nil {
 		_ = root.Remove(tmp)
 		return err
 	}
-	// Make the rename durable. Directories cannot be fsynced on Windows;
-	// there this is best effort.
-	if d, err := root.Open(catalogDirName); err == nil {
+	if d, err := root.Open(dir); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
 	}
@@ -120,7 +124,8 @@ func readCatalogEntry(root *os.Root, id string) (e catalogEntry, ok bool, err er
 }
 
 // listCatalog returns every readable manifest of root, ordered by id.
-// Unreadable or mismatching manifests are skipped.
+// Unreadable or mismatching manifests are skipped (and logged once while they
+// stay unreadable).
 func listCatalog(root *os.Root) []catalogEntry {
 	d, err := root.Open(catalogDirName)
 	if err != nil {
@@ -130,6 +135,7 @@ func listCatalog(root *os.Root) []catalogEntry {
 	_ = d.Close()
 	sort.Strings(names)
 	var out []catalogEntry
+	bad := map[string]error{}
 	for _, n := range names {
 		id, found := strings.CutSuffix(n, ".json")
 		if !found {
@@ -137,41 +143,51 @@ func listCatalog(root *os.Root) []catalogEntry {
 		}
 		e, ok, err := readCatalogEntry(root, id)
 		if err != nil {
-			warnBadManifest(id, err)
+			bad[id] = err
 			continue
 		}
-		clearBadManifest(id)
 		if !ok {
 			continue
 		}
 		out = append(out, e)
 	}
+	noteBadManifests(root.Name(), bad)
 	return out
 }
 
 var (
-	badManifestMu   sync.Mutex
-	badManifestSeen = map[string]struct{}{}
+	badManifestMu sync.Mutex
+	// badManifestSeen holds, per storage root, the ids whose manifest was
+	// unreadable at the last listing. Each listing replaces its root's set,
+	// so an id that reads again or whose manifest is gone is forgotten.
+	badManifestSeen = map[string]map[string]struct{}{}
 )
 
-// warnBadManifest logs an unreadable manifest once per id and process, so the
-// periodic rescan does not repeat it.
-func warnBadManifest(id string, err error) {
-	badManifestMu.Lock()
-	_, seen := badManifestSeen[id]
-	badManifestSeen[id] = struct{}{}
-	badManifestMu.Unlock()
-	if !seen {
-		slog.Warn("storage: skipping unreadable package manifest", "package", id, "error", err)
+// noteBadManifests logs each newly unreadable manifest once, so the periodic
+// rescan does not repeat it, and forgets every id not unreadable now.
+func noteBadManifests(rootKey string, bad map[string]error) {
+	now := make(map[string]struct{}, len(bad))
+	for id := range bad {
+		now[id] = struct{}{}
 	}
-}
-
-// clearBadManifest forgets an id once its manifest reads again (or is gone),
-// so a later breakage is logged again and the memory stays bounded.
-func clearBadManifest(id string) {
 	badManifestMu.Lock()
-	delete(badManifestSeen, id)
+	before := badManifestSeen[rootKey]
+	if len(now) == 0 {
+		delete(badManifestSeen, rootKey)
+	} else {
+		badManifestSeen[rootKey] = now
+	}
 	badManifestMu.Unlock()
+	ids := make([]string, 0, len(bad))
+	for id := range bad {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if _, seen := before[id]; !seen {
+			slog.Warn("storage: skipping unreadable package manifest", "package", id, "error", bad[id])
+		}
+	}
 }
 
 // fileRels returns the root-relative path of every manifest file, or false

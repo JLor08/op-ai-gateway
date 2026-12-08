@@ -11,8 +11,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-server-agent/internal/resumable"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
@@ -223,7 +225,7 @@ func TestUploadResumesAfterAgentRestart(t *testing.T) {
 	}
 	e1.s.Close()
 	// Garbage past the checkpoint (a torn write) must not survive the restart.
-	staged := filepath.Join(mod, stagingDirName, "job-r", "files", "m.gguf"+stagedSuffix)
+	staged := filepath.Join(mod, stagingDirName, "job-r", "files", "0")
 	f, err := os.OpenFile(staged, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -508,12 +510,13 @@ func TestUploadInvalidSessionSpecs(t *testing.T) {
 			u.Package.Files = []transfer.FileSpec{{RelPath: "lib", Size: 1}, {RelPath: "LIB/x", Size: 1}}
 			u.ExpectedSHA256 = nil
 		},
-		"bad secret hash":   func(u *transfer.UploadSession) { u.SecretSHA256 = "zz" },
-		"bad expected hash": func(u *transfer.UploadSession) { u.ExpectedSHA256["a"] = "ABC" },
-		"stray expected":    func(u *transfer.UploadSession) { u.ExpectedSHA256["b"] = sha(nil) },
-		"zero size":         func(u *transfer.UploadSession) { u.Package.Files[0].Size = 0 },
-		"bad package id":    func(u *transfer.UploadSession) { u.Package.ID = "../p" },
-		"unknown category":  func(u *transfer.UploadSession) { u.Package.Category = "music" },
+		"bad secret hash":    func(u *transfer.UploadSession) { u.SecretSHA256 = "zz" },
+		"bad expected hash":  func(u *transfer.UploadSession) { u.ExpectedSHA256["a"] = "ABC" },
+		"stray expected":     func(u *transfer.UploadSession) { u.ExpectedSHA256["b"] = sha(nil) },
+		"zero size":          func(u *transfer.UploadSession) { u.Package.Files[0].Size = 0 },
+		"bad package id":     func(u *transfer.UploadSession) { u.Package.ID = "../p" },
+		"unknown category":   func(u *transfer.UploadSession) { u.Package.Category = "music" },
+		"model with version": func(u *transfer.UploadSession) { u.Package.Version = "v1" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -546,26 +549,274 @@ func TestUploadRefusesExistingDestination(t *testing.T) {
 	e := newUploadEnv(t)
 	write(t, filepath.Join(e.mod, "chat", "qwen", "foreign.txt"), 1)
 	applyUploads(e.s, "e1", modelSession("job-x", map[string][]byte{"a": []byte("x")}, []string{"a"}, false))
-	if r := put(t, e.s, "job-x", 0, 0, []byte("x"), testSecret); r.status != 200 {
-		t.Fatalf("put: %+v", r)
-	}
-	if j := waitPhase(t, e.s, "job-x", transfer.PhaseFailed); j.ErrorCode != "storage.package_path_exists" {
+	// Refused at session setup, before a byte is received.
+	if j, _ := jobReport(e.s, "job-x"); j.Phase != transfer.PhaseFailed || j.ErrorCode != "storage.package_path_exists" {
 		t.Fatalf("report: %+v", j)
+	}
+	if r := put(t, e.s, "job-x", 0, 0, []byte("x"), testSecret); r.status != 409 || r.str("error_code") != "storage.package_path_exists" {
+		t.Fatalf("put: %+v", r)
 	}
 	if exists(filepath.Join(e.mod, "chat", "qwen", "a")) || !exists(filepath.Join(e.mod, "chat", "qwen", "foreign.txt")) {
 		t.Fatal("existing package directory was modified")
+	}
+	if exists(filepath.Join(e.mod, stagingDirName, "job-x")) {
+		t.Fatal("staging created for a refused session")
 	}
 
 	// A binary: the version's archive exists; a sibling version is fine.
 	write(t, filepath.Join(e.bin, "llama", "b1.zip"), 1)
 	archive := zipOf(t, map[string]string{"f": "x"})
 	applyUploads(e.s, "e2", binarySession("job-y", archive))
-	put(t, e.s, "job-y", 0, 0, archive, testSecret)
-	if j := waitPhase(t, e.s, "job-y", transfer.PhaseFailed); j.ErrorCode != "storage.package_path_exists" {
+	if j, _ := jobReport(e.s, "job-y"); j.ErrorCode != "storage.package_path_exists" {
 		t.Fatalf("binary report: %+v", j)
 	}
 	if fi, _ := os.Stat(filepath.Join(e.bin, "llama", "b1.zip")); fi == nil || fi.Size() != 1 {
 		t.Fatal("existing archive overwritten")
+	}
+	sib := binarySession("job-z", archive)
+	sib.Package.Version, sib.Package.Files[0].RelPath = "b2", "b2.zip"
+	sib.ExpectedSHA256 = map[string]string{"b2.zip": sha(archive)}
+	applyUploads(e.s, "e3", sib)
+	put(t, e.s, "job-z", 0, 0, archive, testSecret)
+	waitPhase(t, e.s, "job-z", transfer.PhaseDone)
+}
+
+// Two sessions for the same <category>/<name> both pass setup (nothing is
+// installed yet); their installs are serialized and the second one finds the
+// place taken. The winner's bytes and manifest stay intact.
+func TestUploadConcurrentInstallsIntoOnePathOneWins(t *testing.T) {
+	bin, mod := t.TempDir(), t.TempDir()
+	e := newUploadEnvAt(t, bin, mod, nil)
+	// Widen the check-to-rename window: without the install lock both
+	// installs would pass their checks before either moved a file.
+	e.s.opts.hooks.afterDestCheck = func(string) { time.Sleep(50 * time.Millisecond) }
+	a, b := []byte("AAAAAAAA"), []byte("BBBBBBBB")
+	s1 := modelSession("job-1", map[string][]byte{"model.gguf": a}, []string{"model.gguf"}, true)
+	s2 := modelSession("job-2", map[string][]byte{"model.gguf": b}, []string{"model.gguf"}, true)
+	applyUploads(e.s, "e1", s1, s2)
+	var wg sync.WaitGroup
+	for _, c := range []struct {
+		job  string
+		data []byte
+	}{{"job-1", a}, {"job-2", b}} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			put(t, e.s, c.job, 0, 0, c.data, testSecret)
+		}()
+	}
+	wg.Wait()
+	j1 := waitPhase(t, e.s, "job-1", transfer.PhaseDone, transfer.PhaseFailed)
+	j2 := waitPhase(t, e.s, "job-2", transfer.PhaseDone, transfer.PhaseFailed)
+	winner, loser, data := j1, j2, a
+	if j2.Phase == transfer.PhaseDone {
+		winner, loser, data = j2, j1, b
+	}
+	if winner.Phase != transfer.PhaseDone || loser.Phase != transfer.PhaseFailed || loser.ErrorCode != "storage.package_path_exists" {
+		t.Fatalf("outcomes: %+v / %+v", j1, j2)
+	}
+	got, _ := os.ReadFile(filepath.Join(mod, "chat", "qwen", "model.gguf"))
+	if !bytes.Equal(got, data) {
+		t.Fatalf("installed bytes %q are not the winner's %q", got, data)
+	}
+	m, ok, _ := readCatalogEntry(e.s.mod, "spk_"+winner.JobID)
+	if !ok || m.Files[0].SHA256 != sha(data) {
+		t.Fatalf("winner manifest: %+v", m)
+	}
+	if _, ok, _ := readCatalogEntry(e.s.mod, "spk_"+loser.JobID); ok {
+		t.Fatal("loser wrote a manifest")
+	}
+}
+
+// The agent stops between the renames and the manifest. A restart finds the
+// install intent and completes the install without new bytes.
+func TestUploadInterruptedInstallIsCompletedFromIntent(t *testing.T) {
+	files := map[string][]byte{"a.gguf": []byte("first"), "sub/b.bin": []byte("second")}
+	order := []string{"a.gguf", "sub/b.bin"}
+	for name, crashAt := range map[string]int{"after all renames": 1, "after the first rename": 0} {
+		t.Run(name, func(t *testing.T) {
+			bin, mod := t.TempDir(), t.TempDir()
+			sess := modelSession("job-i", files, order, true)
+			e1 := newUploadEnvAt(t, bin, mod, nil)
+			e1.s.opts.hooks.crashAfterRename = func(_ string, i int) bool { return i == crashAt }
+			applyUploads(e1.s, "e1", sess)
+			for i, rel := range order {
+				put(t, e1.s, "job-i", i, 0, files[rel], testSecret)
+			}
+			waitPhase(t, e1.s, "job-i", transfer.PhaseInstalling)
+			e1.s.Close()
+			if exists(filepath.Join(mod, catalogDirName, "spk_job-i.json")) {
+				t.Fatal("manifest written despite the simulated crash")
+			}
+
+			e2 := newUploadEnvAt(t, bin, mod, func(string) (uint64, error) { return 0, nil })
+			applyUploads(e2.s, "e1", sess)
+			j := waitPhase(t, e2.s, "job-i", transfer.PhaseDone, transfer.PhaseFailed)
+			if j.Phase != transfer.PhaseDone || len(j.Result.Files) != 2 {
+				t.Fatalf("recovery: %+v", j)
+			}
+			for rel, want := range files {
+				if got, _ := os.ReadFile(filepath.Join(mod, "chat", "qwen", filepath.FromSlash(rel))); !bytes.Equal(got, want) {
+					t.Fatalf("%s: %q", rel, got)
+				}
+			}
+			if m, ok, _ := readCatalogEntry(e2.s.mod, "spk_job-i"); !ok || len(m.Files) != 2 {
+				t.Fatalf("manifest: %+v", m)
+			}
+			waitFor(t, func() bool { return !exists(filepath.Join(mod, stagingDirName, "job-i")) })
+		})
+	}
+}
+
+func TestUploadInterruptedInstallWithForeignDestinationFails(t *testing.T) {
+	bin, mod := t.TempDir(), t.TempDir()
+	data := []byte("original")
+	sess := modelSession("job-f", map[string][]byte{"a": data}, []string{"a"}, true)
+	e1 := newUploadEnvAt(t, bin, mod, nil)
+	e1.s.opts.hooks.crashAfterRename = func(string, int) bool { return true }
+	applyUploads(e1.s, "e1", sess)
+	put(t, e1.s, "job-f", 0, 0, data, testSecret)
+	waitPhase(t, e1.s, "job-f", transfer.PhaseInstalling)
+	e1.s.Close()
+	// Same size, other bytes: not ours.
+	if err := os.WriteFile(filepath.Join(mod, "chat", "qwen", "a"), []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e2 := newUploadEnvAt(t, bin, mod, nil)
+	applyUploads(e2.s, "e1", sess)
+	if j := waitPhase(t, e2.s, "job-f", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseFailed || j.ErrorCode != "storage.package_path_exists" {
+		t.Fatalf("report: %+v", j)
+	}
+	if exists(filepath.Join(mod, catalogDirName, "spk_job-f.json")) {
+		t.Fatal("manifest written over foreign bytes")
+	}
+}
+
+// A fully staged upload needs no space for its renames: a start on a full
+// volume finalizes it instead of failing with upload.no_space.
+func TestUploadFullyStagedNeedsNoReservation(t *testing.T) {
+	bin, mod := t.TempDir(), t.TempDir()
+	files := map[string][]byte{"a": []byte("abc"), "b": []byte("defg")}
+	sess := modelSession("job-n", files, []string{"a", "b"}, true)
+	// Stage both files as an earlier run would have (checkpointed).
+	root, err := os.OpenRoot(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.MkdirAll(stagingDirName+"/job-n/files", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i, rel := range []string{"a", "b"} {
+		rf, err := resumable.OpenIn(root, fmt.Sprintf("%s/job-n/files/%d", stagingDirName, i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rf.Write(files[rel]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rf.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		_ = rf.Close()
+	}
+	_ = root.Close()
+	e := newUploadEnvAt(t, bin, mod, func(string) (uint64, error) { return 0, nil })
+	applyUploads(e.s, "e1", sess)
+	if j := waitPhase(t, e.s, "job-n", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseDone {
+		t.Fatalf("report: %+v", j)
+	}
+}
+
+// A chunk being written while another file fails the session is answered
+// with upload.session_failed, not 200.
+func TestUploadChunkAfterConcurrentFailureReportsSessionFailed(t *testing.T) {
+	e := newUploadEnv(t)
+	applyUploads(e.s, "e1", modelSession("job-p", map[string][]byte{"a": []byte("abcdef"), "b": []byte("x")}, []string{"a", "b"}, false))
+	e.s.mu.Lock()
+	u := e.s.uploads["job-p"]
+	e.s.mu.Unlock()
+	if !u.begin() {
+		t.Fatal("begin")
+	}
+	body := &failingDuringRead{r: bytes.NewReader([]byte("abc")), fail: func() {
+		u.mu.Lock()
+		u.failLocked(errUploadHashMismatch, "other file")
+		u.mu.Unlock()
+	}}
+	res, _ := e.s.putChunk(u, u.files[0], 0, body, 3)
+	u.end()
+	if res.status != 409 || res.code != "upload.session_failed" || res.jobCode != "upload.hash_mismatch" {
+		t.Fatalf("got %+v", res)
+	}
+}
+
+type failingDuringRead struct {
+	r    io.Reader
+	fail func()
+	once sync.Once
+}
+
+func (f *failingDuringRead) Read(p []byte) (int, error) {
+	f.once.Do(f.fail)
+	return f.r.Read(p)
+}
+
+func TestUploadSessionWithoutSecretRefusesEveryBearer(t *testing.T) {
+	e := newUploadEnv(t)
+	sess := modelSession("job-w", map[string][]byte{"a": []byte("x")}, []string{"a"}, false)
+	sess.SecretSHA256 = ""
+	applyUploads(e.s, "e1", sess)
+	for _, tok := range []string{testSecret, "", "x"} {
+		if code, _ := status(t, e.s, "job-w", tok); code != 401 {
+			t.Fatalf("token %q: %d", tok, code)
+		}
+	}
+}
+
+func TestRateMeter(t *testing.T) {
+	var m rateMeter
+	t0 := time.Unix(1000, 0)
+	if m.value(t0) != 0 {
+		t.Fatal("rate before any chunk")
+	}
+	// First chunk: 1 MB over its own 1 s transfer.
+	m.add(t0, t0.Add(time.Second), 1_000_000)
+	if v := m.value(t0.Add(time.Second)); v != 1_000_000 {
+		t.Fatalf("seed: %d", v)
+	}
+	now := t0.Add(time.Second)
+	// Then 2 MB/s for 15 s: the EWMA approaches 2 MB/s.
+	for i := 0; i < 15; i++ {
+		start := now
+		now = now.Add(time.Second)
+		m.add(start, now, 2_000_000)
+	}
+	v := m.value(now)
+	if v < 1_900_000 || v > 2_000_000 {
+		t.Fatalf("converged: %d", v)
+	}
+	// Within the idle grace nothing decays; well past it the rate fades.
+	if m.value(now.Add(rateIdleGrace)) != v {
+		t.Fatal("decayed within the grace")
+	}
+	if late := m.value(now.Add(30 * time.Second)); late*20 > v {
+		t.Fatalf("no decay while idle: %d", late)
+	}
+}
+
+func TestUploadReportCarriesRate(t *testing.T) {
+	e := newUploadEnv(t)
+	applyUploads(e.s, "e1", modelSession("job-t", map[string][]byte{"a": make([]byte, 1000)}, []string{"a"}, false))
+	if j, _ := jobReport(e.s, "job-t"); j.RateBPS != 0 {
+		t.Fatalf("rate before data: %+v", j)
+	}
+	put(t, e.s, "job-t", 0, 0, make([]byte, 500), testSecret)
+	if j, _ := jobReport(e.s, "job-t"); j.Phase != transfer.PhaseTransferring || j.RateBPS <= 0 {
+		t.Fatalf("rate while receiving: %+v", j)
+	}
+	put(t, e.s, "job-t", 0, 500, make([]byte, 500), testSecret)
+	if j := waitPhase(t, e.s, "job-t", transfer.PhaseDone); j.RateBPS != 0 {
+		t.Fatalf("rate after done: %+v", j)
 	}
 }
 
@@ -647,10 +898,10 @@ func TestUploadConcurrentPutsToOneFileDoNotInterleave(t *testing.T) {
 	}
 }
 
-func TestUploadStateSuffixNamesDoNotCollide(t *testing.T) {
+func TestUploadStagingNamesDoNotCollide(t *testing.T) {
 	e := newUploadEnv(t)
-	files := map[string][]byte{"x": []byte("data of x"), "x.state": []byte("data of x.state"), "x.part": []byte("p")}
-	order := []string{"x", "x.state", "x.part"}
+	files := map[string][]byte{"x": []byte("data of x"), "x.state": []byte("data of x.state"), "x.part": []byte("p"), "a": []byte("a"), "a.part/b": []byte("b"), "a.part.state/x": []byte("c")}
+	order := []string{"x", "x.state", "x.part", "a", "a.part/b", "a.part.state/x"}
 	applyUploads(e.s, "e1", modelSession("job-n", files, order, true))
 	for i, rel := range order {
 		if r := put(t, e.s, "job-n", i, 0, files[rel], testSecret); r.status != 200 {

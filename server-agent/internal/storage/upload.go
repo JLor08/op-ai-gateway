@@ -7,11 +7,11 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"hash"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/pkgfmt"
@@ -20,10 +20,11 @@ import (
 	"os"
 	"path"
 	"runtime"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // UploadChunkBytes is the largest body one PUT may carry (the gateway's
@@ -54,33 +55,32 @@ const (
 	errDirNotConfigured     = "storage.dir_not_configured"
 )
 
-// Upload session states as the status endpoint reports them.
+// Upload session states. The status endpoint reports installing as
+// finalizing (its contract has receiving|finalizing|done|failed).
 const (
 	uploadReceiving  = "receiving"
 	uploadFinalizing = "finalizing"
+	uploadInstalling = "installing"
 	uploadDone       = "done"
 	uploadFailed     = "failed"
 )
 
-// stagedSuffix is appended to every staged data file. resumable keeps its
-// checkpoint at <data>.state, so without a suffix a package holding both "x"
-// and "x.state" would collide in staging; with it, data names end in ".part"
-// and state names in ".part.state", which can never be equal.
-const stagedSuffix = ".part"
-
-// uploadSession is one upload job of the document. Fields below mu are guarded
-// by it; a file's progress fields are written only while holding both the
-// file's slot and mu, so either is enough to read them.
+// uploadSession is one upload job of the document. The fields above mu are
+// set before the session is published and never change afterwards; the ones
+// below are guarded by mu. A file's progress fields are written only while
+// holding both the file's slot and mu, so either is enough to read them.
 type uploadSession struct {
 	jobID    string
 	spec     transfer.PackageSpec
 	secret   [sha256.Size]byte
+	secretOK bool // secret holds a decoded hash; false refuses every bearer
 	root     *os.Root
 	rootDir  string // the storage directory, for space reservations
 	pkgDir   string // package directory inside root
 	staging  string // .staging/<job>
 	files    []*uploadFile
 	validJob bool // jobID passed ValidID, so its staging may be touched
+	intent   *installIntent
 
 	mu         sync.Mutex
 	state      string
@@ -93,12 +93,13 @@ type uploadSession struct {
 	removed    bool   // staging was removed
 	active     int    // operations in flight (PUTs, finalize)
 	inspecting *os.File
+	meter      rateMeter
 }
 
 type uploadFile struct {
 	slot     chan struct{} // capacity 1: serializes PUTs to this file
 	rel      string
-	staged   string // root-relative staging path
+	staged   string // root-relative staging path: .staging/<job>/files/<index>
 	size     int64
 	expected string
 
@@ -116,7 +117,7 @@ type chunkRecord struct {
 	sum    [sha256.Size]byte
 }
 
-// uploadFailure is a job-level failure decided while setting a session up.
+// uploadFailure is a job-level failure.
 type uploadFailure struct{ code, msg string }
 
 func (s *Server) rootFor(name string) (*os.Root, string) {
@@ -127,9 +128,10 @@ func (s *Server) rootFor(name string) (*os.Root, string) {
 }
 
 // newUploadSession validates spec and restores or creates its staging. It
-// returns a session in state receiving, finalizing (every file already
-// complete), done (a matching manifest exists: a finalize that completed
-// before a restart) or failed.
+// returns a session in state receiving; finalizing (every file already
+// complete, or an install intent left by an interrupted install); done (a
+// matching manifest exists: a finalize that completed before a restart); or
+// failed.
 func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
 	u := &uploadSession{jobID: spec.JobID, spec: spec.Package, state: uploadReceiving, validJob: validID(spec.JobID)}
 	if f := s.validateUpload(u, spec); f != nil {
@@ -137,29 +139,45 @@ func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
 		return u
 	}
 	if done, f := s.matchingManifest(u); f != nil {
-		u.state, u.errCode, u.errMsg = uploadFailed, f.code, f.msg
+		s.failSetup(u, f)
 		return u
 	} else if done != nil {
 		u.state, u.result = uploadDone, done
+		return u
+	}
+	if in, f := s.loadIntent(u); f != nil {
+		s.failSetup(u, f)
+		return u
+	} else if in != nil {
+		// An install was interrupted after its intent was written: finalize
+		// completes it from the intent; no bytes are needed and no space is
+		// reserved (only renames remain).
+		u.intent = in
+		for i, f := range u.files {
+			f.received, f.complete, f.sum = f.size, true, in.Files[i].SHA256
+		}
+		u.state = uploadFinalizing
+		return u
+	}
+	if f := s.destinationFree(u); f != nil {
+		s.failSetup(u, f)
 		return u
 	}
 	if f := s.restoreStaging(u); f != nil {
 		s.failSetup(u, f)
 		return u
 	}
-	var remaining int64
-	for _, f := range u.files {
-		remaining += f.size - f.received
-	}
-	if err := s.space.Reserve(u.jobID, u.rootDir, remaining); err != nil {
-		msg := "not enough free space for the upload"
-		if errors.Is(err, diskspace.ErrSpaceUnknown) {
-			msg = "free space could not be determined; refusing the upload (fail closed)"
-		} else if !errors.Is(err, diskspace.ErrInsufficientSpace) {
-			msg = "free space check failed; refusing the upload (fail closed)"
+	if remaining := u.remainingLocked(); remaining > 0 {
+		if err := s.space.Reserve(u.jobID, u.rootDir, remaining); err != nil {
+			msg := "not enough free space for the upload"
+			if errors.Is(err, diskspace.ErrSpaceUnknown) {
+				msg = "free space could not be determined; refusing the upload (fail closed)"
+			} else if !errors.Is(err, diskspace.ErrInsufficientSpace) {
+				msg = "free space check failed; refusing the upload (fail closed)"
+			}
+			s.failSetup(u, &uploadFailure{errUploadNoSpace, msg})
+			return u
 		}
-		s.failSetup(u, &uploadFailure{errUploadNoSpace, msg})
-		return u
 	}
 	for _, f := range u.files {
 		if f.complete && f.expected != "" && f.sum != f.expected {
@@ -173,11 +191,11 @@ func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
 	return u
 }
 
-// failSetup fails a session whose staging may already exist and removes it.
+// failSetup fails a session before it is published and removes its staging.
 func (s *Server) failSetup(u *uploadSession, f *uploadFailure) {
 	u.state, u.errCode, u.errMsg = uploadFailed, f.code, f.msg
 	s.space.Release(u.jobID)
-	if u.validJob {
+	if u.validJob && u.root != nil {
 		removeStagingDir(u.root, u.jobID)
 	}
 	u.removed = true
@@ -193,6 +211,7 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 		return invalid("invalid session secret hash")
 	}
 	copy(u.secret[:], raw)
+	u.secretOK = true
 	p := spec.Package
 	if !validID(p.ID) {
 		return invalid("invalid package id")
@@ -200,6 +219,10 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 	rootName, pkgDir, err := packageDir(p.Kind, p.Category, p.Name, p.Version)
 	if err != nil {
 		return invalid("invalid package coordinates")
+	}
+	if p.Kind == pkgfmt.KindModel && p.Version != "" {
+		// R25: a model's layout has no version; its key is (category, name).
+		return invalid("a model package has no version")
 	}
 	root, dir := s.rootFor(rootName)
 	if root == nil {
@@ -227,7 +250,7 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 		known[f.RelPath] = struct{}{}
 	}
 	for rel, h := range spec.ExpectedSHA256 {
-		if _, ok := known[rel]; !ok || !validHexSHA256(h) {
+		if _, ok := known[rel]; !ok || (h != "" && !validHexSHA256(h)) {
 			return invalid("invalid expected SHA-256")
 		}
 	}
@@ -254,11 +277,13 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 			}
 		}
 	}
-	for _, f := range p.Files {
+	for i, f := range p.Files {
+		// Staging is flat and index-named, so no rel_path can collide there
+		// (with another file, a directory or a checkpoint file).
 		u.files = append(u.files, &uploadFile{
 			slot:     make(chan struct{}, 1),
 			rel:      f.RelPath,
-			staged:   u.staging + "/files/" + f.RelPath + stagedSuffix,
+			staged:   u.staging + "/files/" + strconv.Itoa(i),
 			size:     f.Size,
 			expected: spec.ExpectedSHA256[f.RelPath],
 		})
@@ -266,10 +291,8 @@ func (s *Server) validateUpload(u *uploadSession, spec transfer.UploadSession) *
 	return nil
 }
 
+// validHexSHA256 reports whether h is 64 lowercase hex digits.
 func validHexSHA256(h string) bool {
-	if h == "" {
-		return true
-	}
 	if len(h) != 2*sha256.Size {
 		return false
 	}
@@ -308,15 +331,15 @@ func (s *Server) matchingManifest(u *uploadSession) (*transfer.JobResult, *uploa
 	return res, nil
 }
 
-// restoreStaging creates the staging directories and reads every file's
+// restoreStaging creates the staging directory and reads every file's
 // checkpoint (resumable.OpenIn truncates to it). A complete file gets its sum.
 func (s *Server) restoreStaging(u *uploadSession) *uploadFailure {
 	ioFail := &uploadFailure{errUploadIOFailed, "staging could not be prepared"}
+	if err := u.root.MkdirAll(u.staging+"/files", 0o700); err != nil {
+		slog.Warn("storage: upload staging failed", "job", u.jobID, "error", err)
+		return ioFail
+	}
 	for _, f := range u.files {
-		if err := u.root.MkdirAll(path.Dir(f.staged), 0o700); err != nil {
-			slog.Warn("storage: upload staging failed", "job", u.jobID, "error", err)
-			return ioFail
-		}
 		rf, err := resumable.OpenIn(u.root, f.staged)
 		if err != nil {
 			slog.Warn("storage: upload staging failed", "job", u.jobID, "error", err)
@@ -348,6 +371,16 @@ func (u *uploadSession) allComplete() bool {
 		}
 	}
 	return true
+}
+
+// remainingLocked is the bytes still to be received (mu held, or the session
+// not yet published).
+func (u *uploadSession) remainingLocked() int64 {
+	var r int64
+	for _, f := range u.files {
+		r += f.size - f.received
+	}
+	return r
 }
 
 // begin registers an operation; false once the session left the document.
@@ -393,6 +426,18 @@ func (u *uploadSession) leave() {
 	}
 }
 
+func (u *uploadSession) isGone() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.gone
+}
+
+func (u *uploadSession) stateOf() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.state
+}
+
 // failLocked fails the session; the staging goes once no operation runs.
 func (u *uploadSession) failLocked(code, msg string) {
 	if u.state == uploadFailed || u.state == uploadDone {
@@ -403,8 +448,11 @@ func (u *uploadSession) failLocked(code, msg string) {
 }
 
 // authorized compares the bearer token's SHA-256 with the session's secret
-// hash in constant time.
+// hash in constant time. A session without a parsed secret refuses everyone.
 func (u *uploadSession) authorized(header string) bool {
+	if !u.secretOK {
+		return false
+	}
 	scheme, token, ok := strings.Cut(header, " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return false
@@ -433,14 +481,18 @@ type uploadFileStatus struct {
 func (u *uploadSession) status() uploadStatus {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	st := uploadStatus{Files: make([]uploadFileStatus, 0, len(u.files)), State: u.state, ErrorCode: u.errCode}
+	state := u.state
+	if state == uploadInstalling {
+		state = uploadFinalizing
+	}
+	st := uploadStatus{Files: make([]uploadFileStatus, 0, len(u.files)), State: state, ErrorCode: u.errCode}
 	for _, f := range u.files {
 		st.Files = append(st.Files, uploadFileStatus{RelPath: f.rel, ReceivedBytes: f.received, Complete: f.complete})
 	}
 	return st
 }
 
-func (u *uploadSession) report() transfer.JobReport {
+func (u *uploadSession) report(now time.Time) transfer.JobReport {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	r := transfer.JobReport{JobID: u.jobID, CurrentFile: u.current}
@@ -450,9 +502,11 @@ func (u *uploadSession) report() transfer.JobReport {
 	}
 	switch u.state {
 	case uploadReceiving:
-		r.Phase = transfer.PhaseTransferring
+		r.Phase, r.RateBPS = transfer.PhaseTransferring, u.meter.value(now)
 	case uploadFinalizing:
 		r.Phase = transfer.PhaseVerifying
+	case uploadInstalling:
+		r.Phase = transfer.PhaseInstalling
 	case uploadDone:
 		// A session restored as done from its manifest has no progress of its
 		// own; the result carries the sizes.
@@ -468,6 +522,53 @@ func (u *uploadSession) report() transfer.JobReport {
 	return r
 }
 
+// rateMeter is an exponentially weighted receive rate. Each accepted chunk
+// contributes its bytes over the time since the previous chunk ended (the
+// first one over its own transfer time), weighted by 1-exp(-dt/rateTau), so
+// irregular chunk spacing is handled. While idle for longer than twice the
+// last chunk interval (at least rateIdleGrace) the reported value decays
+// with the same time constant, so a stalled upload's ETA grows.
+type rateMeter struct {
+	rate   float64
+	at     time.Time
+	gap    time.Duration
+	seeded bool
+}
+
+const (
+	rateTau       = 5 * time.Second
+	rateIdleGrace = 2 * time.Second
+	rateMinDT     = time.Millisecond
+)
+
+func (m *rateMeter) add(start, now time.Time, n int64) {
+	ref := start
+	if m.seeded {
+		ref = m.at
+	}
+	dt := max(now.Sub(ref), rateMinDT)
+	inst := float64(n) / dt.Seconds()
+	if !m.seeded {
+		m.rate, m.seeded = inst, true
+	} else {
+		alpha := 1 - math.Exp(-dt.Seconds()/rateTau.Seconds())
+		m.rate += alpha * (inst - m.rate)
+	}
+	m.at, m.gap = now, dt
+}
+
+func (m *rateMeter) value(now time.Time) int64 {
+	if !m.seeded {
+		return 0
+	}
+	r := m.rate
+	grace := max(rateIdleGrace, 2*m.gap)
+	if idle := now.Sub(m.at); idle > grace {
+		r *= math.Exp(-(idle - grace).Seconds() / rateTau.Seconds())
+	}
+	return int64(r)
+}
+
 // chunkResult is a PUT's answer.
 type chunkResult struct {
 	status   int
@@ -477,21 +578,26 @@ type chunkResult struct {
 	jobCode  string
 }
 
-// putChunk applies one PUT to file index i. The caller holds the file's slot
-// and an operation on the session; body is already capped at
-// UploadChunkBytes. clen is the request's Content-Length (-1 when unknown).
+// putChunk applies one PUT to file f. The caller holds the file's slot and an
+// operation on the session; body is already capped at UploadChunkBytes. clen
+// is the request's Content-Length (-1 when unknown). The bool reports that
+// this chunk completed the package, so finalize is due.
 func (s *Server) putChunk(u *uploadSession, f *uploadFile, offset int64, body io.Reader, clen int64) (chunkResult, bool) {
+	start := s.opts.Now()
 	ok := func() chunkResult { return chunkResult{status: 200, received: f.received, complete: f.complete} }
 	errRes := func(status int, code string) chunkResult {
 		return chunkResult{status: status, code: code, received: f.received, complete: f.complete}
 	}
-	u.mu.Lock()
-	state, jobCode := u.state, u.errCode
-	u.mu.Unlock()
-	if state == uploadFailed {
+	failed := func() (chunkResult, bool) {
+		u.mu.Lock()
+		jobCode := u.errCode
+		u.mu.Unlock()
 		r := errRes(409, errUploadSessionFailed)
 		r.jobCode = jobCode
 		return r, false
+	}
+	if u.stateOf() == uploadFailed {
+		return failed()
 	}
 
 	if offset != f.received {
@@ -571,10 +677,17 @@ func (s *Server) putChunk(u *uploadSession, f *uploadFile, offset int64, body io
 	copy(rec.sum[:], h.Sum(nil))
 
 	u.mu.Lock()
+	if u.state == uploadFailed {
+		// Another file failed the session while this chunk was written; the
+		// bytes went to staging that is about to be removed.
+		u.mu.Unlock()
+		return failed()
+	}
 	defer u.mu.Unlock()
 	f.received += n
 	f.last = rec
 	u.current = f.rel
+	u.meter.add(start, s.opts.Now(), n)
 	s.space.Update(u.jobID, u.remainingLocked())
 	if f.received < f.size {
 		return ok(), false
@@ -593,14 +706,6 @@ func (s *Server) putChunk(u *uploadSession, f *uploadFile, offset int64, body io
 		return ok(), true
 	}
 	return ok(), false
-}
-
-func (u *uploadSession) remainingLocked() int64 {
-	var r int64
-	for _, f := range u.files {
-		r += f.size - f.received
-	}
-	return r
 }
 
 // teeWriter writes to the file first and hashes exactly what was written;
@@ -650,192 +755,4 @@ func isNoSpace(err error) bool {
 		return true
 	}
 	return runtime.GOOS == "windows" && (errno == 112 || errno == 39)
-}
-
-// finalize inspects a binary archive, moves the files into the layout and
-// writes the manifest. It runs as a session operation (begin was called).
-func (s *Server) finalize(u *uploadSession) {
-	defer s.wg.Done()
-	defer u.end()
-	var listing *pkgfmt.Listing
-	if u.spec.Kind == pkgfmt.KindBinary {
-		l, err := s.inspectStaged(u)
-		if s.isClosing() || u.isGone() {
-			// Shutdown or the job leaving aborted the inspection; after a
-			// shutdown a restart finalizes again from staging.
-			return
-		}
-		if err != nil {
-			u.mu.Lock()
-			var ae *pkgfmt.ArchiveError
-			if errors.As(err, &ae) {
-				u.failLocked(ae.Code, "archive refused: "+ae.Code)
-			} else {
-				slog.Warn("storage: archive inspection failed", "job", u.jobID, "error", err)
-				u.failLocked(errUploadIOFailed, "archive could not be read")
-			}
-			u.mu.Unlock()
-			s.space.Release(u.jobID)
-			return
-		}
-		listing = &l
-	}
-	u.mu.Lock()
-	if u.gone || u.state != uploadFinalizing {
-		u.mu.Unlock()
-		return
-	}
-	res, f := s.install(u, listing)
-	if f != nil {
-		u.failLocked(f.code, f.msg)
-	} else {
-		u.state, u.result, u.current = uploadDone, res, ""
-		u.drop = true // only checkpoint files are left in staging
-	}
-	u.mu.Unlock()
-	s.space.Release(u.jobID)
-	if f == nil {
-		s.rescan()
-	}
-}
-
-func (s *Server) inspectStaged(u *uploadSession) (pkgfmt.Listing, error) {
-	f, err := u.root.Open(u.files[0].staged)
-	if err != nil {
-		return pkgfmt.Listing{}, err
-	}
-	u.mu.Lock()
-	u.inspecting = f
-	u.mu.Unlock()
-	if s.isClosing() {
-		_ = f.Close()
-		return pkgfmt.Listing{}, errors.New("storage: closing")
-	}
-	l, err := pkgfmt.InspectFile(f, u.spec.ArchiveFormat, pkgfmt.DefaultLimits)
-	u.mu.Lock()
-	u.inspecting = nil
-	u.mu.Unlock()
-	_ = f.Close()
-	return l, err
-}
-
-func (u *uploadSession) isGone() bool {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.gone
-}
-
-// abortInspection closes a running inspection's file (Close, or the job
-// leaving the document), which makes the inspection fail at once.
-func (u *uploadSession) abortInspection() {
-	u.mu.Lock()
-	f := u.inspecting
-	u.mu.Unlock()
-	if f != nil {
-		_ = f.Close()
-	}
-}
-
-// install moves every staged file to its place in the layout and writes the
-// manifest; on any failure it moves back what it moved. Called with u.mu held.
-func (s *Server) install(u *uploadSession, listing *pkgfmt.Listing) (*transfer.JobResult, *uploadFailure) {
-	exists := &uploadFailure{errPackagePathExists, "the package's place in the storage layout is taken"}
-	ioFail := &uploadFailure{errUploadIOFailed, "the package could not be moved into place"}
-	root := u.root
-	if _, ok, err := readCatalogEntry(root, u.spec.ID); err != nil || ok {
-		return nil, exists
-	}
-	if u.spec.Kind == pkgfmt.KindModel {
-		// A model owns its whole <category>/<name> directory.
-		if fi, err := root.Lstat(u.pkgDir); err == nil {
-			if !fi.IsDir() || root.Remove(u.pkgDir) != nil {
-				return nil, exists
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, ioFail
-		}
-	}
-	dests := make([]string, len(u.files))
-	for i, f := range u.files {
-		dests[i] = path.Join(u.pkgDir, f.rel)
-		if _, err := root.Lstat(dests[i]); err == nil {
-			return nil, exists
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, ioFail
-		}
-	}
-	var moved []int
-	rollback := func() {
-		for _, i := range moved {
-			_ = root.Rename(dests[i], u.files[i].staged)
-		}
-		removeEmptyDirs(root, u.pkgDir, dests)
-	}
-	for i, f := range u.files {
-		if err := root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
-			rollback()
-			return nil, ioFail
-		}
-		if err := root.Rename(f.staged, dests[i]); err != nil {
-			slog.Warn("storage: moving an upload into place failed", "job", u.jobID, "error", err)
-			rollback()
-			return nil, ioFail
-		}
-		moved = append(moved, i)
-	}
-	e := catalogEntry{ID: u.spec.ID, Kind: u.spec.Kind, Category: u.spec.Category, Name: u.spec.Name, Version: u.spec.Version, ArchiveFormat: u.spec.ArchiveFormat}
-	res := &transfer.JobResult{}
-	for i, f := range u.files {
-		fi, err := root.Lstat(dests[i])
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.size {
-			rollback()
-			return nil, ioFail
-		}
-		e.Files = append(e.Files, catalogFile{RelPath: f.rel, Size: f.size, SHA256: f.sum, MTimeNS: fi.ModTime().UnixNano()})
-		res.Files = append(res.Files, transfer.FileSpec{RelPath: f.rel, Size: f.size, SHA256: f.sum})
-	}
-	if listing != nil {
-		raw, err := json.Marshal(listing.Entries)
-		if err != nil {
-			rollback()
-			return nil, ioFail
-		}
-		e.Entries, e.UnpackedBytes = raw, listing.UnpackedBytes
-		res.Entries, res.UnpackedBytes = raw, listing.UnpackedBytes
-	}
-	if err := writeCatalogEntry(root, e); err != nil {
-		slog.Warn("storage: writing an upload's manifest failed", "job", u.jobID, "error", err)
-		rollback()
-		return nil, ioFail
-	}
-	syncDir(root, u.pkgDir)
-	return res, nil
-}
-
-// removeEmptyDirs removes the now-empty directories between the given files
-// and the package directory (inclusive), deepest first. A non-empty one stays.
-func removeEmptyDirs(root *os.Root, pkgDir string, files []string) {
-	dirs := map[string]struct{}{pkgDir: {}}
-	for _, f := range files {
-		for d := path.Dir(f); len(d) > len(pkgDir) && d != "."; d = path.Dir(d) {
-			dirs[d] = struct{}{}
-		}
-	}
-	ordered := make([]string, 0, len(dirs))
-	for d := range dirs {
-		ordered = append(ordered, d)
-	}
-	sort.Slice(ordered, func(i, k int) bool { return len(ordered[i]) > len(ordered[k]) })
-	for _, d := range ordered {
-		_ = root.Remove(d)
-	}
-}
-
-// syncDir makes renames into dir durable where directories can be fsynced
-// (best effort; not on Windows).
-func syncDir(root *os.Root, dir string) {
-	if d, err := root.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
 }

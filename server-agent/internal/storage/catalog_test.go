@@ -57,20 +57,26 @@ func TestUnreadableManifestWarnMemoryClearsOnRecovery(t *testing.T) {
 	seen := func(id string) bool {
 		badManifestMu.Lock()
 		defer badManifestMu.Unlock()
-		_, ok := badManifestSeen[id]
+		_, ok := badManifestSeen[root.Name()][id]
 		return ok
 	}
-	if err := root.WriteFile(catalogDirName+"/bad-1.json", []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
+	for _, id := range []string{"bad-1", "bad-2"} {
+		if err := root.WriteFile(catalogDirName+"/"+id+".json", []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	listCatalog(root)
-	if !seen("bad-1") {
-		t.Fatal("unreadable manifest not remembered")
+	if !seen("bad-1") || !seen("bad-2") {
+		t.Fatal("unreadable manifests not remembered")
 	}
+	// bad-1 reads again; bad-2's manifest is gone.
 	if err := writeCatalogEntry(root, catalogEntry{ID: "bad-1", Kind: "model", Category: "chat", Name: "q"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := listCatalog(root); len(got) != 1 || seen("bad-1") {
-		t.Fatalf("recovered manifest still remembered (list %d)", len(got))
+	if err := root.Remove(catalogDirName + "/bad-2.json"); err != nil {
+		t.Fatal(err)
+	}
+	if got := listCatalog(root); len(got) != 1 || seen("bad-1") || seen("bad-2") {
+		t.Fatalf("recovered or removed manifests still remembered (list %d)", len(got))
 	}
 }

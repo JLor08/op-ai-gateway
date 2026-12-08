@@ -64,7 +64,7 @@ func TestPlaintextListenerRefusesLANPeer(t *testing.T) {
 	}
 	for _, c := range cases {
 		inner := &chanListener{ch: make(chan net.Conn, 2)}
-		l := meshOrLoopbackOnly(inner)
+		l := meshOrLoopbackOnly(inner, func() *tls.Config { return nil })
 		mine, theirs := net.Pipe()
 		inner.ch <- &pipeConn{Conn: mine, local: tcp(c.local), remote: tcp(c.remote)}
 		// A sentinel allowed connection proves a refused one was skipped.
@@ -86,6 +86,60 @@ func TestPlaintextListenerRefusesLANPeer(t *testing.T) {
 		}
 		_ = theirs.Close()
 		close(inner.ch)
+	}
+}
+
+// In TLS mode every connection, a LAN peer's included, is handed out as a
+// TLS server connection: plaintext is impossible from anywhere.
+func TestTLSModeWrapsEveryConnection(t *testing.T) {
+	inner := &chanListener{ch: make(chan net.Conn, 2)}
+	var tlsOn atomic.Bool
+	l := meshOrLoopbackOnly(inner, func() *tls.Config {
+		if !tlsOn.Load() {
+			return nil
+		}
+		return &tls.Config{MinVersion: tls.VersionTLS12}
+	})
+	lan, _ := net.Pipe()
+	inner.ch <- &pipeConn{Conn: lan, local: tcp("192.168.1.10"), remote: tcp("192.168.1.5")}
+	tlsOn.Store(true)
+	c, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.(*tls.Conn); !ok {
+		t.Fatalf("LAN connection in TLS mode served as %T", c)
+	}
+	loop, _ := net.Pipe()
+	inner.ch <- &pipeConn{Conn: loop, local: tcp("127.0.0.1"), remote: tcp("127.0.0.1")}
+	if c, _ := l.Accept(); func() bool { _, ok := c.(*tls.Conn); return !ok }() {
+		t.Fatalf("loopback connection in TLS mode served as %T", c)
+	}
+	close(inner.ch)
+}
+
+func TestListenerBindIsRetried(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := busy.Addr().(*net.TCPAddr).Port
+	e := newUploadEnv(t)
+	e.s.opts.ListenHost, e.s.opts.ListenPort = "127.0.0.1", port
+	if err := e.s.Start(context.Background()); err == nil {
+		t.Fatal("bind on a busy port succeeded")
+	}
+	if e.s.Caps().Listening {
+		t.Fatal("listening after a failed bind")
+	}
+	e.s.retryListen() // still busy: stays down
+	if e.s.Caps().Listening {
+		t.Fatal("listening while the port is still busy")
+	}
+	_ = busy.Close()
+	e.s.retryListen()
+	if !e.s.Caps().Listening {
+		t.Fatal("bind not retried")
 	}
 }
 
@@ -185,7 +239,7 @@ func TestTLSListenerServesWithLeaf(t *testing.T) {
 		t.Fatalf("before the leaf: %+v", c)
 	}
 
-	// A leaf arrives: the plaintext listener restarts as TLS on the same port.
+	// A leaf arrives: new connections are served TLS on the same listener.
 	s.ReloadCert()
 	if reloads != 1 {
 		t.Fatalf("leaf reloads = %d", reloads)

@@ -32,22 +32,21 @@ const (
 // meshPrefix is the NetBird mesh range (RFC 6598 shared address space).
 var meshPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
-// listenerState is the storage listener's generation; guarded by mu.
+// listenerState is the storage listener; guarded by mu.
 type listenerState struct {
 	mu      sync.Mutex
 	ctx     context.Context
 	started bool // Start was called and Close/ctx did not end it
-	port    int  // the bound port, kept across a plaintext -> TLS restart
 	srv     *http.Server
 	ln      net.Listener
-	tls     bool
 }
 
-// Start binds ListenHost:ListenPort and serves the upload API: TLS (min 1.2)
-// with the gateway-issued leaf when one is loaded, else plaintext that only
-// accepts mesh or loopback peers (meshOrLoopbackOnly). An empty ListenHost
-// binds all interfaces, announced at Warn. The listener stops when ctx ends
-// or Close is called.
+// Start binds ListenHost:ListenPort and serves the upload API through
+// meshOrLoopbackOnly: TLS (min 1.2) with the gateway-issued leaf once one is
+// loaded, else plaintext to mesh or loopback peers only. An empty ListenHost
+// binds all interfaces, announced at Warn; the host is fixed for the
+// process's life. A failed bind is returned and retried by the rescan loop.
+// The listener stops when ctx ends or Close is called.
 func (s *Server) Start(ctx context.Context) error {
 	l := &s.lis
 	l.mu.Lock()
@@ -58,7 +57,8 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.isClosing() {
 		return errors.New("storage: server closed")
 	}
-	l.started, l.ctx, l.port = true, ctx, s.opts.ListenPort
+	l.started, l.ctx = true, ctx
+	s.tlsMode.Store(s.leafLoaded())
 	if s.opts.ListenHost == "" {
 		slog.Warn("storage listener binds all interfaces; set storage_listen to narrow it",
 			"port", s.opts.ListenPort)
@@ -70,34 +70,21 @@ func (s *Server) Start(ctx context.Context) error {
 		case <-s.stop:
 		}
 	}()
-	return s.serveLocked()
+	return s.bindLocked()
 }
 
-// ReloadCert re-reads the leaf (Options.ReloadLeaf) and, when a leaf is now
-// loaded but the listener serves plaintext, restarts it as TLS on the same
-// port. A TLS listener needs nothing: GetCertificate reads the live leaf. A
-// listener whose earlier bind failed is retried.
+// ReloadCert re-reads the leaf (Options.ReloadLeaf) and, once one is loaded,
+// serves every new connection TLS. It never rebinds or waits; connections
+// accepted before stay as they are (plaintext ones are mesh or loopback
+// peers). GetCertificate reads the live leaf, so a renewal needs nothing.
 func (s *Server) ReloadCert() {
 	if s.opts.ReloadLeaf != nil {
 		if err := s.opts.ReloadLeaf(); err != nil {
 			slog.Debug("storage: leaf reload failed; keeping the current one", "error", err)
 		}
 	}
-	l := &s.lis
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if !l.started || l.ctx.Err() != nil || s.isClosing() {
-		return
-	}
-	if l.srv != nil && (l.tls || !s.leafLoaded()) {
-		return
-	}
-	if l.srv != nil {
-		s.shutdownLocked()
-		slog.Info("storage listener switching to TLS")
-	}
-	if err := s.serveLocked(); err != nil {
-		slog.Error("storage listener restart failed", "error", err)
+	if s.leafLoaded() && !s.tlsMode.Swap(true) {
+		slog.Info("storage listener now serves TLS")
 	}
 }
 
@@ -105,28 +92,40 @@ func (s *Server) leafLoaded() bool {
 	return s.opts.LeafLoaded != nil && s.opts.GetCertificate != nil && s.opts.LeafLoaded()
 }
 
-// serveLocked binds and serves one listener generation.
-func (s *Server) serveLocked() error {
+// connTLS is the per-connection TLS decision of meshOrLoopbackOnly: a config
+// while a leaf is loaded, nil for plaintext.
+func (s *Server) connTLS() *tls.Config {
+	if !s.tlsMode.Load() {
+		return nil
+	}
+	return &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: s.opts.GetCertificate,
+		NextProtos:     []string{"http/1.1"},
+	}
+}
+
+// retryListen binds again after a failed bind or a listener that died
+// (called from the rescan loop).
+func (s *Server) retryListen() {
 	l := &s.lis
-	ln, err := net.Listen("tcp", net.JoinHostPort(s.opts.ListenHost, strconv.Itoa(l.port)))
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.started || l.srv != nil || l.ctx.Err() != nil || s.isClosing() {
+		return
+	}
+	if err := s.bindLocked(); err != nil {
+		slog.Warn("storage listener bind retry failed", "error", err)
+	}
+}
+
+// bindLocked binds and serves the listener.
+func (s *Server) bindLocked() error {
+	l := &s.lis
+	ln, err := net.Listen("tcp", net.JoinHostPort(s.opts.ListenHost, strconv.Itoa(s.opts.ListenPort)))
 	if err != nil {
 		s.listening.Store(false)
-		s.tlsActive.Store(false)
 		return err
-	}
-	if a, ok := ln.Addr().(*net.TCPAddr); ok {
-		l.port = a.Port
-	}
-	useTLS := s.leafLoaded()
-	var served net.Listener
-	if useTLS {
-		served = tls.NewListener(ln, &tls.Config{
-			MinVersion:     tls.VersionTLS12,
-			GetCertificate: s.opts.GetCertificate,
-			NextProtos:     []string{"http/1.1"},
-		})
-	} else {
-		served = meshOrLoopbackOnly(ln)
 	}
 	srv := &http.Server{
 		Handler:           s.handler(),
@@ -135,56 +134,45 @@ func (s *Server) serveLocked() error {
 		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
 	}
-	l.srv, l.ln, l.tls = srv, ln, useTLS
+	l.srv, l.ln = srv, ln
 	s.listening.Store(true)
-	s.tlsActive.Store(useTLS)
 	go func() {
-		err := srv.Serve(served)
+		err := srv.Serve(meshOrLoopbackOnly(ln, s.connTLS))
 		if errors.Is(err, http.ErrServerClosed) {
 			return
 		}
-		slog.Error("storage listener stopped", "error", err)
+		slog.Error("storage listener stopped; retrying later", "error", err)
 		l.mu.Lock()
 		if l.srv == srv {
 			l.srv, l.ln = nil, nil
 			s.listening.Store(false)
-			s.tlsActive.Store(false)
 		}
 		l.mu.Unlock()
 	}()
-	slog.Info("storage listener started", "addr", ln.Addr().String(), "tls", useTLS)
+	slog.Info("storage listener started", "addr", ln.Addr().String(), "tls", s.tlsMode.Load())
 	return nil
 }
 
-// shutdownLocked stops the current generation: graceful for shutdownTimeout,
-// then closed hard (an interrupted PUT is resumable).
-func (s *Server) shutdownLocked() {
+// stopListener ends the listener for good (ctx done or Close): graceful for
+// shutdownTimeout, then closed hard (an interrupted PUT is resumable).
+func (s *Server) stopListener() {
 	l := &s.lis
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.started = false
 	if l.srv == nil {
 		return
 	}
 	srv, ln := l.srv, l.ln
 	l.srv, l.ln = nil, nil
 	s.listening.Store(false)
-	s.tlsActive.Store(false)
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		_ = srv.Close()
 	}
-	// Close the socket ourselves too: Shutdown only closes listeners Serve
-	// has already registered (Serve, once it runs, returns ErrServerClosed),
-	// and a rebind of the same port follows at once.
+	// Shutdown only closes listeners Serve has registered already.
 	_ = ln.Close()
-}
-
-// stopListener ends the listener for good (ctx done or Close).
-func (s *Server) stopListener() {
-	l := &s.lis
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.started = false
-	s.shutdownLocked()
 }
 
 // listenAddr is the bound address ("" when not listening); for tests.
@@ -198,18 +186,28 @@ func (s *Server) listenAddr() string {
 	return l.ln.Addr().String()
 }
 
-// meshOrLoopbackOnly wraps a plaintext listener so it only hands out
-// connections whose local and remote IPs are both in the NetBird mesh
-// (100.64.0.0/10) or both loopback; every other connection is closed at once.
-func meshOrLoopbackOnly(l net.Listener) net.Listener { return &meshFilter{Listener: l} }
+// meshOrLoopbackOnly wraps the raw listener and decides per accepted
+// connection: when tlsConfig returns a config the connection is served TLS
+// (any peer; the bearer secret and TLS protect it); otherwise it is served
+// plaintext only when its local and remote IPs are both in the NetBird mesh
+// (100.64.0.0/10) or both loopback, and closed at once in every other case.
+func meshOrLoopbackOnly(l net.Listener, tlsConfig func() *tls.Config) net.Listener {
+	return &meshFilter{Listener: l, tlsConfig: tlsConfig}
+}
 
-type meshFilter struct{ net.Listener }
+type meshFilter struct {
+	net.Listener
+	tlsConfig func() *tls.Config
+}
 
 func (m *meshFilter) Accept() (net.Conn, error) {
 	for {
 		c, err := m.Listener.Accept()
 		if err != nil {
 			return nil, err
+		}
+		if cfg := m.tlsConfig(); cfg != nil {
+			return tls.Server(c, cfg), nil
 		}
 		if peerAllowed(c.LocalAddr(), c.RemoteAddr()) {
 			return c, nil

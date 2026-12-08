@@ -58,6 +58,7 @@ type Options struct {
 	// diskspace.VolumeOf).
 	freeSpace func(string) (uint64, error)
 	volumeOf  func(string) string
+	hooks     testHooks
 }
 
 // Server is the storage role. It implements transfer.Consumer.
@@ -67,8 +68,9 @@ type Server struct {
 	mod  *os.Root
 
 	listening atomic.Bool
-	tlsActive atomic.Bool
+	tlsMode   atomic.Bool // new connections are served TLS (a leaf is loaded)
 	lis       listenerState
+	installMu sync.Mutex // see installLocked
 	space     *diskspace.Reservations
 	closing   atomic.Bool
 	wg        sync.WaitGroup // finalize goroutines
@@ -210,6 +212,7 @@ func (s *Server) rescanLoop() {
 			return
 		case <-t.C:
 			s.rescan()
+			s.retryListen()
 		}
 	}
 }
@@ -237,7 +240,7 @@ func (s *Server) Caps() *sample.StorageCaps {
 		ModelsDir:              s.opts.ModelsDir != "",
 		ListenPort:             s.opts.ListenPort,
 		Listening:              s.listening.Load(),
-		TLS:                    s.tlsActive.Load(),
+		TLS:                    s.listening.Load() && s.tlsMode.Load(),
 		HFTokenConfigured:      hf,
 		MaxConcurrentTransfers: s.opts.MaxConcurrent,
 		MaxTransferMbps:        s.opts.MaxTransferMbps,
@@ -331,10 +334,12 @@ func (s *Server) Apply(doc transfer.Document) {
 	}
 	for _, spec := range fresh {
 		u := s.newUploadSession(spec)
+		// Decided before publishing: afterwards state is read under u.mu.
+		finalizeNow := u.state == uploadFinalizing
 		s.mu.Lock()
 		s.uploads[u.jobID] = u
 		s.mu.Unlock()
-		if u.state == uploadFinalizing && u.begin() {
+		if finalizeNow && u.begin() {
 			s.spawnFinalize(u)
 		}
 	}
@@ -352,16 +357,23 @@ func (s *Server) Apply(doc transfer.Document) {
 	}
 }
 
-// Report returns the current job outcomes (stable order).
+// Report returns the current job outcomes (stable order). Sessions report
+// after s.mu is released, so a busy session never stalls the lookups the
+// upload API makes under s.mu.
 func (s *Server) Report() transfer.Report {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	jobs := make([]transfer.JobReport, 0, len(s.jobs)+len(s.uploads))
 	for _, j := range s.jobs {
 		jobs = append(jobs, j)
 	}
+	sessions := make([]*uploadSession, 0, len(s.uploads))
 	for _, u := range s.uploads {
-		jobs = append(jobs, u.report())
+		sessions = append(sessions, u)
+	}
+	s.mu.Unlock()
+	now := s.opts.Now()
+	for _, u := range sessions {
+		jobs = append(jobs, u.report(now))
 	}
 	sort.Slice(jobs, func(i, k int) bool { return jobs[i].JobID < jobs[k].JobID })
 	return transfer.Report{Jobs: jobs}
