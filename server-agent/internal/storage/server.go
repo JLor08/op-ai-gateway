@@ -76,6 +76,8 @@ type Server struct {
 	// manifest was unreadable (logged once per job).
 	undoWarned sync.Map
 	space      *diskspace.Reservations
+	limiter    *rateLimiter // shared by every served copy response; nil = unlimited
+	hashMemo   sync.Map     // hashKey -> hex SHA-256 of a rehashed file
 	closing    atomic.Bool
 	wg         sync.WaitGroup // finalize, import, list, delete and discard goroutines
 	ctx        context.Context
@@ -93,6 +95,7 @@ type Server struct {
 	deleting  map[string]struct{}           // deletes running in the background
 	deleteDoc map[string]struct{}           // delete job ids of the last document
 	lists     map[string]*hfList            // Hugging Face list requests of the document
+	grants    map[string]*copyGrant         // copy grants of the document
 
 	scanMu   sync.Mutex // one rescan at a time: an older scan never overwrites a newer one
 	invMu    sync.Mutex
@@ -138,6 +141,8 @@ func New(opts Options) (*Server, error) {
 		deleting:  map[string]struct{}{},
 		deleteDoc: map[string]struct{}{},
 		lists:     map[string]*hfList{},
+		grants:    map[string]*copyGrant{},
+		limiter:   newRateLimiter(opts.MaxTransferMbps, time.Now, time.Sleep),
 		space:     diskspace.NewReservations(opts.freeSpace, opts.volumeOf),
 		ctx:       ctx,
 		cancel:    cancel,
@@ -366,6 +371,7 @@ func (s *Server) Apply(doc transfer.Document) {
 		}
 	}
 	s.applyHFListsLocked(st.HFLists)
+	s.applyGrantsLocked(st.Grants)
 	for _, d := range st.Deletes {
 		_, done := s.jobs[d.JobID]
 		_, running := s.deleting[d.JobID]

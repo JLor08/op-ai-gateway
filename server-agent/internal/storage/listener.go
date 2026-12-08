@@ -247,11 +247,12 @@ func addrIP(a net.Addr) (netip.Addr, bool) {
 	return ap.Addr().Unmap(), true
 }
 
-// handler is the upload API.
+// handler is the upload and copy API.
 func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/uploads/{job}", s.handleStatus)
 	mux.HandleFunc("PUT /v1/uploads/{job}/files/{index}", s.handlePut)
+	mux.HandleFunc("GET /v1/copies/{job}/files/{index}", s.handleCopy)
 	return mux
 }
 

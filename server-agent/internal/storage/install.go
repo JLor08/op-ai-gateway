@@ -63,6 +63,8 @@ type testHooks struct {
 	hfCheckpointEvery int64
 	// hfIdle replaces the idle read timeout of downloads.
 	hfIdle time.Duration
+	// onRehash runs before a served file is hashed afresh.
+	onRehash func(rel string)
 }
 
 // jobFailure is a job-level failure: an error code and a short English
