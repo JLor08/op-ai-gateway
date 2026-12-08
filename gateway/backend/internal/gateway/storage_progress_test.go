@@ -20,23 +20,23 @@ func TestProgressRegistryClampsAndETA(t *testing.T) {
 		t.Fatalf("progress = %+v ok=%v", got, ok)
 	}
 	// ETA rounds up.
-	r.Set("srv", portal.AgentTransferJobReport{JobID: "j1", BytesDone: 0, BytesTotal: 10, RateBPS: 3}, now)
+	r.Set("srv", portal.AgentTransferJobReport{JobID: "j1", Phase: "transferring", BytesDone: 0, BytesTotal: 10, RateBPS: 3}, now)
 	if got, _ = r.Get("j1"); got.ETASeconds == nil || *got.ETASeconds != 4 {
 		t.Fatalf("eta = %v", got.ETASeconds)
 	}
 	// No rate: no ETA. Negative figures clamp to zero.
-	r.Set("srv", portal.AgentTransferJobReport{JobID: "j2", BytesDone: -5, BytesTotal: -9, RateBPS: -1}, now)
+	r.Set("srv", portal.AgentTransferJobReport{JobID: "j2", Phase: "transferring", BytesDone: -5, BytesTotal: -9, RateBPS: -1}, now)
 	got, _ = r.Get("j2")
 	if got.BytesDone != 0 || got.BytesTotal != 0 || got.RateBPS != 0 || got.ETASeconds != nil {
 		t.Fatalf("clamped = %+v", got)
 	}
 	// Done beyond total: ETA zero, not negative.
-	r.Set("srv", portal.AgentTransferJobReport{JobID: "j3", BytesDone: 20, BytesTotal: 10, RateBPS: 5}, now)
+	r.Set("srv", portal.AgentTransferJobReport{JobID: "j3", Phase: "transferring", BytesDone: 20, BytesTotal: 10, RateBPS: 5}, now)
 	if got, _ = r.Get("j3"); got.ETASeconds == nil || *got.ETASeconds != 0 {
 		t.Fatalf("eta = %v", got.ETASeconds)
 	}
 	// The current file is bounded without splitting a rune.
-	r.Set("srv", portal.AgentTransferJobReport{JobID: "j4", CurrentFile: strings.Repeat("ä", 400)}, now)
+	r.Set("srv", portal.AgentTransferJobReport{JobID: "j4", Phase: "transferring", CurrentFile: strings.Repeat("ä", 400)}, now)
 	got, _ = r.Get("j4")
 	if len(got.CurrentFile) > maxProgressCurrentFileBytes || !strings.HasPrefix(got.CurrentFile, "ä") || strings.ContainsRune(got.CurrentFile, '�') {
 		t.Fatalf("current file = %d bytes", len(got.CurrentFile))
@@ -63,5 +63,17 @@ func TestProgressRegistryClampsAndETA(t *testing.T) {
 	nilReg.Set("s", portal.AgentTransferJobReport{JobID: "x"}, now)
 	if _, ok := nilReg.Get("x"); ok {
 		t.Fatal("nil registry returned an entry")
+	}
+}
+
+func TestProgressRegistryDropsUnknownPhase(t *testing.T) {
+	var r storageProgressRegistry
+	r.Set("srv", portal.AgentTransferJobReport{JobID: "j", Phase: "pwned"}, time.Now())
+	if _, ok := r.Get("j"); ok {
+		t.Fatal("an unknown phase was stored")
+	}
+	r.Set("srv", portal.AgentTransferJobReport{JobID: "j", Phase: "verifying"}, time.Now())
+	if _, ok := r.Get("j"); !ok {
+		t.Fatal("a known phase was dropped")
 	}
 }

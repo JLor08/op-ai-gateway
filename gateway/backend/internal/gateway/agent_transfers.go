@@ -112,13 +112,11 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 	if s.Portal == nil {
 		return errors.New("transfer report: no portal")
 	}
+	// Progress is trusted only for the entries the portal accepted: a running
+	// job this server reports (the portal reads each job once).
+	accepted, err := s.Portal.RecordTransferReport(ctx, serverID, rep)
 	now := time.Now().UTC()
-	for _, jr := range rep.Jobs {
-		// Progress is trusted only for a running job this server reports.
-		job, err := s.Routes.StorageJob(ctx, jr.JobID)
-		if err != nil || job.State != routing.StorageJobRunning || !portal.StorageJobReportedBy(job, serverID) {
-			continue
-		}
+	for _, jr := range accepted {
 		switch jr.Phase {
 		case "done", "failed", "cancelled":
 			s.storageProgress.Forget(jr.JobID)
@@ -126,7 +124,7 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 			s.storageProgress.Set(serverID, jr, now)
 		}
 	}
-	return s.Portal.RecordTransferReport(ctx, serverID, rep)
+	return err
 }
 
 // PushTransferDocument is the WS push of serverID's current transfer document,
@@ -209,16 +207,7 @@ const (
 // agentStorageCaps is the wire shape of the telemetry "storage" block (mirrors
 // the agent's sample.StorageCaps; the gateway does not import the agent
 // module). The validated, re-marshalled value is what the store keeps.
-type agentStorageCaps struct {
-	BinariesDir            bool `json:"binaries_dir"`
-	ModelsDir              bool `json:"models_dir"`
-	ListenPort             int  `json:"listen_port"`
-	Listening              bool `json:"listening"`
-	TLS                    bool `json:"tls"`
-	HFTokenConfigured      bool `json:"hf_token_configured"`
-	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
-	MaxTransferMbps        int  `json:"max_transfer_mbps"`
-}
+type agentStorageCaps = portal.StorageCaps
 
 // agentStoragePackageInventory and agentStorageFileInventory mirror the agent's
 // storage_inventory wire shape.

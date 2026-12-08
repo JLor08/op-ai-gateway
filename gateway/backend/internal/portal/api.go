@@ -32,7 +32,7 @@ type API interface {
 	AgentProxyRoutes(context.Context, string) (AgentProxyRoutesDTO, error)
 	AgentRuntimeConfig(context.Context, string) (AgentRuntimeConfigDTO, error)
 	AgentTransferDocument(context.Context, string) (AgentTransferDocumentDTO, error)
-	RecordTransferReport(context.Context, string, AgentTransferReport) error
+	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
 	RecordTransferCapabilities(context.Context, string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
 	SweepStorageJobs(context.Context, time.Time, func(jobID string) (time.Time, bool))

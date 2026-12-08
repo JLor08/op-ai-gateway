@@ -49,6 +49,10 @@ func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id s
 	if err := s.routes.UpdateServerRoles(ctx, id, desired); err != nil {
 		return ServerDTO{}, err
 	}
+	if server.HasRole(routing.ServerRoleStorage) != slices.Contains(desired, routing.ServerRoleStorage) {
+		// The document's storage section appears or disappears with the role.
+		s.transferDocumentChanged(id)
+	}
 	server.Roles = desired
 	return s.serverDTO(ctx, principal, server)
 }

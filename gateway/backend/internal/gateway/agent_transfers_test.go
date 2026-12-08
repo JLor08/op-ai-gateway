@@ -34,9 +34,9 @@ func (f *fakePortalTransfers) AgentTransferDocument(context.Context, string) (po
 	return f.doc, f.err
 }
 
-func (f *fakePortalTransfers) RecordTransferReport(_ context.Context, _ string, rep portal.AgentTransferReport) error {
+func (f *fakePortalTransfers) RecordTransferReport(_ context.Context, _ string, rep portal.AgentTransferReport) ([]portal.AgentTransferJobReport, error) {
 	f.reports = append(f.reports, rep)
-	return nil
+	return rep.Jobs, nil
 }
 func (f *fakePortalTransfers) NetbirdOnly(context.Context) bool { return false }
 func (f *fakePortalTransfers) CertMeshRequireTLSChecked(context.Context) bool {

@@ -9,10 +9,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var storageDocNow = time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
@@ -170,8 +172,12 @@ func TestRecordTransferReportIgnoresForeignAndFinishedJobs(t *testing.T) {
 		{JobID: "job_done", Phase: "done"},
 		{JobID: "job_unknown", Phase: "done"},
 	}}
-	if err := e.svc.RecordTransferReport(ctx, "srv_s", rep); err != nil {
+	accepted, err := e.svc.RecordTransferReport(ctx, "srv_s", rep)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(accepted) != 1 || accepted[0].JobID != "job_mine" {
+		t.Fatalf("accepted = %+v", accepted)
 	}
 	get := func(id string) routing.StorageJob {
 		j, err := e.routes.StorageJob(ctx, id)
@@ -195,10 +201,10 @@ func TestRecordTransferReportIgnoresForeignAndFinishedJobs(t *testing.T) {
 	// A failed phase without a code gets the generic code; progress phases do nothing.
 	e.job(t, "job_f", routing.StorageJobHFImport, routing.StorageJobRunning, "srv_s", modelSnap("pkg_6"), "")
 	e.job(t, "job_p", routing.StorageJobHFImport, routing.StorageJobRunning, "srv_s", modelSnap("pkg_7"), "")
-	err := e.svc.RecordTransferReport(ctx, "srv_s", AgentTransferReport{Jobs: []AgentTransferJobReport{
+	accepted, err = e.svc.RecordTransferReport(ctx, "srv_s", AgentTransferReport{Jobs: []AgentTransferJobReport{
 		{JobID: "job_f", Phase: "failed"}, {JobID: "job_p", Phase: "transferring"},
 	}})
-	if err != nil {
+	if err != nil || len(accepted) != 2 {
 		t.Fatal(err)
 	}
 	if j := get("job_f"); j.State != routing.StorageJobFailed || j.ErrorCode != "job.failed" {
@@ -322,5 +328,148 @@ func TestStorageStatusEffective(t *testing.T) {
 	srv.Roles = []string{routing.ServerRoleAI}
 	if st := e.svc.storageStatus(ctx, srv); st != (StorageAgentStatusDTO{}) {
 		t.Fatalf("ai-only = %+v", st)
+	}
+}
+
+func TestSweepNeverMeasuresFromBeforeProcessStart(t *testing.T) {
+	e := newStorageDocEnv(t)
+	ctx := context.Background()
+	processStart := storageDocNow.Add(2 * time.Hour)
+	e.svc.storage.processStart = processStart
+	// started_at is storageDocNow: 2 h before the process started.
+	e.job(t, "job_hf", routing.StorageJobHFImport, routing.StorageJobRunning, "srv_s", modelSnap("pkg_1"), "")
+	e.job(t, "job_up", routing.StorageJobUpload, routing.StorageJobRunning, "srv_s", modelSnap("pkg_2"), "s")
+	none := func(string) (time.Time, bool) { return time.Time{}, false }
+	state := func(id string) string {
+		j, _ := e.routes.StorageJob(ctx, id)
+		return j.State
+	}
+	e.svc.SweepStorageJobs(ctx, processStart.Add(9*time.Minute), none)
+	if state("job_hf") != routing.StorageJobRunning {
+		t.Fatal("job failed 9 min after process start")
+	}
+	e.svc.SweepStorageJobs(ctx, processStart.Add(StorageJobSilentTimeout+time.Second), none)
+	if state("job_hf") != routing.StorageJobFailed {
+		t.Fatal("job survived a full timeout of watched silence")
+	}
+	// An upload started 2 h before process start is not expired by the restart.
+	e.svc.SweepStorageJobs(ctx, processStart.Add(StorageUploadIdleTimeout-time.Second), none)
+	if state("job_up") != routing.StorageJobRunning {
+		t.Fatal("upload expired before a full idle timeout of watched silence")
+	}
+	e.svc.SweepStorageJobs(ctx, processStart.Add(StorageUploadIdleTimeout+time.Second), none)
+	if state("job_up") != routing.StorageJobFailed {
+		t.Fatal("upload never expired")
+	}
+}
+
+func TestClampTextIsRuneSafe(t *testing.T) {
+	in := strings.Repeat("a", 511) + "ä" // the 2-byte rune straddles byte 512
+	got := clampText(in, 512)
+	if len(got) != 511 || !utf8.ValidString(got) {
+		t.Fatalf("clamped = %d bytes, valid=%v", len(got), utf8.ValidString(got))
+	}
+	if clampText("héllo", 512) != "héllo" {
+		t.Fatal("short text changed")
+	}
+	e := newStorageDocEnv(t)
+	e.job(t, "job_f", routing.StorageJobHFImport, routing.StorageJobRunning, "srv_s", modelSnap("pkg_1"), "")
+	_, err := e.svc.RecordTransferReport(context.Background(), "srv_s", AgentTransferReport{Jobs: []AgentTransferJobReport{
+		{JobID: "job_f", Phase: "failed", ErrorCode: "x", ErrorMessage: in + in},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, _ := e.routes.StorageJob(context.Background(), "job_f")
+	if !utf8.ValidString(j.ErrorMessage) || len(j.ErrorMessage) > 512 {
+		t.Fatalf("stored message invalid or too long: %d", len(j.ErrorMessage))
+	}
+}
+
+func TestSetServerRolesPushesDocumentOnStorageChange(t *testing.T) {
+	e := newStorageDocEnv(t)
+	ctx := context.Background()
+	if err := e.routes.CreateAIServer(ctx, routing.AIServer{ID: "srv_r", Name: "r", Domain: "r.test", Status: routing.ServerStatusActive, CreatedAt: storageDocNow, UpdatedAt: storageDocNow}); err != nil {
+		t.Fatal(err)
+	}
+	admin := auth.Token{Scopes: []string{"admin", "system"}}
+	if _, err := e.svc.SetServerRoles(ctx, admin, "srv_r", []string{"ai", "storage"}); err != nil {
+		t.Fatalf("add storage: %v", err)
+	}
+	if len(e.changed) != 1 || e.changed[0] != "srv_r" {
+		t.Fatalf("hook calls after add = %v", e.changed)
+	}
+	if _, err := e.svc.SetServerRoles(ctx, admin, "srv_r", []string{"ai", "storage"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.changed) != 1 {
+		t.Fatalf("unchanged roles pushed: %v", e.changed)
+	}
+	if _, err := e.svc.SetServerRoles(ctx, admin, "srv_r", []string{"ai"}); err != nil {
+		t.Fatalf("remove storage: %v", err)
+	}
+	if len(e.changed) != 2 {
+		t.Fatalf("hook calls after remove = %v", e.changed)
+	}
+}
+
+func TestAgentTransferDocumentFailsJobWithBadSnapshot(t *testing.T) {
+	e := newStorageDocEnv(t)
+	ctx := context.Background()
+	e.job(t, "job_ok", routing.StorageJobStorageDelete, routing.StorageJobRunning, "srv_s", modelSnap("pkg_ok"), "")
+	bad := routing.StorageJob{ID: "job_bad", Kind: routing.StorageJobHFImport, State: routing.StorageJobRunning, SourceServerID: "srv_s", PackageSnapshot: "{not json", CreatedAt: storageDocNow, StartedAt: &storageDocNow}
+	if err := e.routes.CreateStorageJob(ctx, bad); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := e.svc.AgentTransferDocument(ctx, "srv_s")
+	if err != nil || doc.Storage == nil || len(doc.Storage.Deletes) != 1 || len(doc.Storage.HFImports) != 0 {
+		t.Fatalf("doc = %+v err = %v", doc, err)
+	}
+	j, _ := e.routes.StorageJob(ctx, "job_bad")
+	if j.State != routing.StorageJobFailed || j.ErrorCode != StorageErrSnapshotInvalid {
+		t.Fatalf("job = %+v", j)
+	}
+	if len(e.changed) != 1 || e.changed[0] != "srv_s" {
+		t.Fatalf("hook calls = %v", e.changed)
+	}
+}
+
+func TestAgentTransferDocumentUnopenableSecretIsError(t *testing.T) {
+	e := newStorageDocEnv(t)
+	snap, _ := json.Marshal(modelSnap("pkg_1"))
+	err := e.routes.CreateStorageJob(context.Background(), routing.StorageJob{
+		ID: "job_up", Kind: routing.StorageJobUpload, State: routing.StorageJobRunning, SourceServerID: "srv_s",
+		PackageSnapshot: string(snap), SecretSealed: "garbage-not-sealed", CreatedAt: storageDocNow, StartedAt: &storageDocNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := e.svc.AgentTransferDocument(context.Background(), "srv_s")
+	if err == nil || doc.ETag != "" || doc.Storage != nil {
+		t.Fatalf("doc = %+v err = %v", doc, err)
+	}
+}
+
+type failingServerStore struct{ *routing.MemoryStore }
+
+func (failingServerStore) AIServerByID(context.Context, string) (routing.AIServer, error) {
+	return routing.AIServer{}, errors.New("boom")
+}
+
+func TestAgentTransferDocumentServerLookupErrorIsError(t *testing.T) {
+	e := newStorageDocEnv(t)
+	svc := NewService(ServiceDeps{Routes: failingServerStore{e.routes}, SettingsVolatile: true})
+	doc, err := svc.AgentTransferDocument(context.Background(), "srv_s")
+	if err == nil || doc.ETag != "" {
+		t.Fatalf("doc = %+v err = %v", doc, err)
+	}
+}
+
+func TestSweepPrunesChunkTimesOfFinishedJobs(t *testing.T) {
+	e := newStorageDocEnv(t)
+	e.svc.NoteUploadChunk("job_gone", storageDocNow)
+	e.svc.SweepStorageJobs(context.Background(), storageDocNow, nil)
+	if _, ok := e.svc.lastUploadChunk("job_gone"); ok {
+		t.Fatal("chunk time of a job that is not running was kept")
 	}
 }

@@ -1163,6 +1163,7 @@ func NewService(deps ServiceDeps) *Service {
 	}
 	// Bound after construction so the method value carries the finished Service.
 	svc.cert.issuer = svc.issueCertificate
+	svc.storage.processStart = svc.clock().UTC()
 	return svc
 }
 

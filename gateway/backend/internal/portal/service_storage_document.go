@@ -15,6 +15,7 @@ import (
 	"op-ai-gateway/internal/store"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // AgentFeatureStorageRole is the feature an agent declares when it can run the
@@ -37,6 +38,8 @@ const (
 	StorageErrAgentSilent   = "job.agent_silent"
 	StorageErrUploadExpired = "upload.expired"
 	storageErrJobFailed     = "job.failed"
+	// StorageErrSnapshotInvalid fails a job whose package snapshot cannot be read.
+	StorageErrSnapshotInvalid = "job.snapshot_invalid"
 )
 
 // Bounds of what an agent-reported outcome may store on a job.
@@ -199,6 +202,33 @@ type storageRuntime struct {
 	mu         sync.Mutex
 	capsDigest map[string][sha256.Size]byte // last transfer capabilities written, per server
 	chunkAt    map[string]time.Time         // last relayed upload chunk, per job
+
+	// processStart is when this process began watching jobs. Silence is never
+	// measured from before it: a gateway restart is not agent silence.
+	processStart time.Time
+}
+
+// StorageCaps is the storage-role capability document an agent reports in its
+// telemetry (mirrors the agent's sample.StorageCaps). The gateway stores the
+// validated, re-marshalled value and storageStatus reads it back.
+type StorageCaps struct {
+	BinariesDir            bool `json:"binaries_dir"`
+	ModelsDir              bool `json:"models_dir"`
+	ListenPort             int  `json:"listen_port"`
+	Listening              bool `json:"listening"`
+	TLS                    bool `json:"tls"`
+	HFTokenConfigured      bool `json:"hf_token_configured"`
+	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
+	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+}
+
+// ValidTransferPhase reports whether p is a job phase an agent may report.
+func ValidTransferPhase(p string) bool {
+	switch p {
+	case "queued", "transferring", "verifying", "extracting", "installing", transferPhaseDone, transferPhaseFailed, transferPhaseCancelled:
+		return true
+	}
+	return false
 }
 
 // SetTransferDocumentChangedHook sets (or replaces) the best-effort callback
@@ -301,6 +331,12 @@ func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentSt
 		case routing.StorageJobUpload, routing.StorageJobHFImport:
 			snap, ok := parseStorageSnapshot(job)
 			if !ok {
+				// Snapshots are immutable, so this job was never deliverable:
+				// fail it rather than leave it running, and keep deriving.
+				out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
+				if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			if job.Kind == routing.StorageJobUpload {
@@ -322,9 +358,9 @@ func (s *Service) storageSection(ctx context.Context, serverID string) (*AgentSt
 	return sec, nil
 }
 
-// parseStorageSnapshot decodes a job's package snapshot. A job whose snapshot
-// cannot be read can never run; it is skipped (and logged) so it cannot block
-// every other job of the server.
+// parseStorageSnapshot decodes a job's package snapshot. The caller fails a job
+// whose snapshot cannot be read (it can never run) so it cannot block every
+// other job of the server.
 func parseStorageSnapshot(job routing.StorageJob) (StorageJobSnapshot, bool) {
 	var snap StorageJobSnapshot
 	if err := json.Unmarshal([]byte(job.PackageSnapshot), &snap); err != nil {
@@ -415,20 +451,27 @@ func (o storageOutcome) resultJSON() string {
 	return string(raw)
 }
 
+// clampText cuts s to at most n bytes on a rune boundary (a split rune would be
+// invalid UTF-8, which Postgres rejects in a text column).
 func clampText(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n]
+	s = s[:n]
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
 }
 
 // RecordTransferReport ingests an agent's report. An entry is dropped when its
 // job is unknown, not running, or does not name serverID as the reporting
-// server; a terminal phase finishes the job through the per-kind handler. A
+// server, and returns the entries it accepted (one store read each); a terminal phase finishes the job through the per-kind handler. A
 // store error other than "job not found" is returned so the agent, which keeps
 // reporting a terminal outcome, retries.
-func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep AgentTransferReport) error {
+func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep AgentTransferReport) ([]AgentTransferJobReport, error) {
 	var firstErr error
+	var accepted []AgentTransferJobReport
 	for _, jr := range rep.Jobs {
 		job, err := s.routes.StorageJob(ctx, jr.JobID)
 		if err != nil {
@@ -440,6 +483,7 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 		if job.State != routing.StorageJobRunning || !StorageJobReportedBy(job, serverID) {
 			continue
 		}
+		accepted = append(accepted, jr)
 		var state string
 		switch jr.Phase {
 		case transferPhaseDone:
@@ -465,7 +509,7 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 		}
 	}
 	s.recordHFListResults(ctx, serverID, rep.HFLists)
-	return firstErr
+	return accepted, firstErr
 }
 
 // dispatchStorageOutcome hands a terminal outcome to the handler of the job's
@@ -522,13 +566,18 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 		slog.Error("storage sweep: listing active jobs failed", "err", err)
 		return
 	}
+	running := make(map[string]struct{}, len(jobs))
 	for _, job := range jobs {
 		if job.State != routing.StorageJobRunning {
 			continue
 		}
+		running[job.ID] = struct{}{}
 		last := job.CreatedAt
 		if job.StartedAt != nil {
 			last = *job.StartedAt
+		}
+		if s.storage.processStart.After(last) {
+			last = s.storage.processStart
 		}
 		timeout, code, msg := StorageJobSilentTimeout, StorageErrAgentSilent, "the agent stopped reporting on this job"
 		if job.Kind == routing.StorageJobUpload {
@@ -547,6 +596,18 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: code, ErrorMessage: msg}
 		if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
 			slog.Error("storage sweep: failing job failed", "job_id", job.ID, "err", err)
+		}
+	}
+	s.pruneUploadChunks(running)
+}
+
+// pruneUploadChunks drops the chunk times of jobs that are no longer running.
+func (s *Service) pruneUploadChunks(running map[string]struct{}) {
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	for id := range s.storage.chunkAt {
+		if _, ok := running[id]; !ok {
+			delete(s.storage.chunkAt, id)
 		}
 	}
 }
@@ -638,16 +699,7 @@ func (s *Service) storageStatus(ctx context.Context, srv routing.AIServer) Stora
 	if !ok || caps.StorageJSON == "" {
 		return st
 	}
-	var raw struct {
-		BinariesDir            bool `json:"binaries_dir"`
-		ModelsDir              bool `json:"models_dir"`
-		ListenPort             int  `json:"listen_port"`
-		Listening              bool `json:"listening"`
-		TLS                    bool `json:"tls"`
-		HFTokenConfigured      bool `json:"hf_token_configured"`
-		MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
-		MaxTransferMbps        int  `json:"max_transfer_mbps"`
-	}
+	var raw StorageCaps
 	if err := json.Unmarshal([]byte(caps.StorageJSON), &raw); err != nil {
 		return st
 	}

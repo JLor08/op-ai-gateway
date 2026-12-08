@@ -26,7 +26,6 @@ type storageProgressRegistry struct {
 }
 
 type storageProgressEntry struct {
-	serverID string
 	progress portal.StorageJobProgressDTO
 	at       time.Time
 }
@@ -34,8 +33,8 @@ type storageProgressEntry struct {
 // Set records rep as the job's newest progress: sizes and rates are clamped to
 // >= 0, the phase and current file are length-bounded, and the ETA is derived
 // from the rate (nil while the rate is zero).
-func (r *storageProgressRegistry) Set(serverID string, rep portal.AgentTransferJobReport, now time.Time) {
-	if r == nil || rep.JobID == "" {
+func (r *storageProgressRegistry) Set(_ string, rep portal.AgentTransferJobReport, now time.Time) {
+	if r == nil || rep.JobID == "" || !portal.ValidTransferPhase(rep.Phase) {
 		return
 	}
 	done, total, rate := max(rep.BytesDone, 0), max(rep.BytesTotal, 0), max(rep.RateBPS, 0)
@@ -59,7 +58,7 @@ func (r *storageProgressRegistry) Set(serverID string, rep portal.AgentTransferJ
 	if r.entries == nil {
 		r.entries = map[string]storageProgressEntry{}
 	}
-	r.entries[rep.JobID] = storageProgressEntry{serverID: serverID, progress: dto, at: now}
+	r.entries[rep.JobID] = storageProgressEntry{progress: dto, at: now}
 }
 
 // Get returns the job's newest progress.

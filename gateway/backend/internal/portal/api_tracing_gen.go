@@ -180,61 +180,6 @@ func (_d *APIWithTracing) AgentRuntimeConfig(ctx context.Context, s1 string) (a1
 	return _d.API.AgentRuntimeConfig(ctx, s1)
 }
 
-func (_d *APIWithTracing) AgentTransferDocument(ctx context.Context, s1 string) (a1 AgentTransferDocumentDTO, err error) {
-	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentTransferDocument")
-	defer span.End()
-	defer func() {
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-		}
-	}()
-	return _d.API.AgentTransferDocument(ctx, s1)
-}
-
-func (_d *APIWithTracing) RecordTransferReport(ctx context.Context, s1 string, a1 AgentTransferReport) (err error) {
-	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RecordTransferReport")
-	defer span.End()
-	defer func() {
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-		}
-	}()
-	return _d.API.RecordTransferReport(ctx, s1, a1)
-}
-
-func (_d *APIWithTracing) RecordTransferCapabilities(ctx context.Context, s1 string, sp1 *string, sp2 *string) (err error) {
-	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RecordTransferCapabilities")
-	defer span.End()
-	defer func() {
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-		}
-	}()
-	return _d.API.RecordTransferCapabilities(ctx, s1, sp1, sp2)
-}
-
-func (_d *APIWithTracing) RecordStorageInventory(ctx context.Context, s1 string, sa1 []StorageInventoryEntry) (err error) {
-	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RecordStorageInventory")
-	defer span.End()
-	defer func() {
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-		}
-	}()
-	return _d.API.RecordStorageInventory(ctx, s1, sa1)
-}
-
-func (_d *APIWithTracing) SweepStorageJobs(ctx context.Context, t1 time.Time, f1 func(jobID string) (time.Time, bool)) {
-	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SweepStorageJobs")
-	defer span.End()
-	_d.API.SweepStorageJobs(ctx, t1, f1)
-	return
-}
-
 func (_d *APIWithTracing) AgentTokenStatus(ctx context.Context, t1 auth.Token, s1 string) (a1 AgentTokenDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentTokenStatus")
 	defer span.End()
@@ -245,6 +190,18 @@ func (_d *APIWithTracing) AgentTokenStatus(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.AgentTokenStatus(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) AgentTransferDocument(ctx context.Context, s1 string) (a1 AgentTransferDocumentDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentTransferDocument")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AgentTransferDocument(ctx, s1)
 }
 
 func (_d *APIWithTracing) AllowedServerIDs(ctx context.Context, t1 auth.Token, sa1 []string) (m1 map[string]bool, err error) {
@@ -1980,6 +1937,42 @@ func (_d *APIWithTracing) ReconcileRPCPolicies(ctx context.Context) (ra1 []RPCPo
 	return _d.API.ReconcileRPCPolicies(ctx)
 }
 
+func (_d *APIWithTracing) RecordStorageInventory(ctx context.Context, s1 string, sa1 []StorageInventoryEntry) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RecordStorageInventory")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RecordStorageInventory(ctx, s1, sa1)
+}
+
+func (_d *APIWithTracing) RecordTransferCapabilities(ctx context.Context, s1 string, sp1 *string, sp2 *string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RecordTransferCapabilities")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RecordTransferCapabilities(ctx, s1, sp1, sp2)
+}
+
+func (_d *APIWithTracing) RecordTransferReport(ctx context.Context, s1 string, a1 AgentTransferReport) (aa1 []AgentTransferJobReport, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RecordTransferReport")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RecordTransferReport(ctx, s1, a1)
+}
+
 func (_d *APIWithTracing) RefreshVendorAccountModels(ctx context.Context, t1 auth.Token, s1 string) (v1 VendorAccountDTO, r1 RefreshResult, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RefreshVendorAccountModels")
 	defer span.End()
@@ -2875,6 +2868,13 @@ func (_d *APIWithTracing) StorageVisibleServerIDs(ctx context.Context, t1 auth.T
 		}
 	}()
 	return _d.API.StorageVisibleServerIDs(ctx, t1)
+}
+
+func (_d *APIWithTracing) SweepStorageJobs(ctx context.Context, t1 time.Time, f1 func(jobID string) (time.Time, bool)) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SweepStorageJobs")
+	defer span.End()
+	_d.API.SweepStorageJobs(ctx, t1, f1)
+	return
 }
 
 func (_d *APIWithTracing) SyncApplicationModels(ctx context.Context, t1 auth.Token, s1 string) (s2 SyncResultDTO, err error) {
