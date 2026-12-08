@@ -418,19 +418,15 @@ func main() {
 			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
 		prewarmCtx, stopPrewarm := context.WithCancel(context.Background())
 		defer stopPrewarm()
-		go func() {
-			ledger.Prewarm(prewarmCtx)
-			t := time.NewTicker(10 * time.Minute)
-			defer t.Stop()
-			for {
-				select {
-				case <-prewarmCtx.Done():
-					return
-				case <-t.C:
-					ledger.Prewarm(prewarmCtx)
-				}
+		// One goroutine prewarms the binary hash cache, woken by a
+		// latest-wins trigger (start, after each install, every 10 minutes).
+		prewarm := make(chan struct{}, 1)
+		trigger := func() {
+			select {
+			case prewarm <- struct{}{}:
+			default:
 			}
-		}()
+		}
 		inst, err := install.New(install.Options{
 			BinariesDir:   cfg.InstallBinariesDir,
 			ModelsDir:     cfg.InstallModelsDir,
@@ -443,7 +439,7 @@ func main() {
 				if err := ledger.Add(r); err != nil {
 					return err
 				}
-				go ledger.Prewarm(prewarmCtx)
+				trigger()
 				return nil
 			},
 		})
@@ -455,6 +451,21 @@ func main() {
 			defer inst.Close()
 			consumers = append(consumers, inst)
 			deps.Install = inst
+			go func() {
+				t := time.NewTicker(10 * time.Minute)
+				defer t.Stop()
+				for {
+					select {
+					case <-prewarmCtx.Done():
+						return
+					case <-prewarm:
+						ledger.Prewarm(prewarmCtx)
+					case <-t.C:
+						trigger()
+					}
+				}
+			}()
+			trigger()
 		}
 	}
 	if len(consumers) > 0 {

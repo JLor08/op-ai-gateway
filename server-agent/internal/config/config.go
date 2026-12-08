@@ -1403,6 +1403,10 @@ func (c Config) validateDirOverlap() error {
 // storage server) could forge the ledger that decides what may run. The error
 // names the setting, never a path.
 func (c Config) validateLedgerPath() error {
+	if c.InstallConfigured() && c.RuntimeCachePath != "" && !filepath.IsAbs(c.InstallLedgerPath()) {
+		// A relative path cannot be compared with the (absolute) directories.
+		return fmt.Errorf("install ledger path (derived from runtime_cache) must be absolute when an install directory is configured: set runtime_cache to an absolute path")
+	}
 	ledger := normalizeDir(c.InstallLedgerPath())
 	for _, d := range []struct{ key, value string }{
 		{"install_binaries_dir", c.InstallBinariesDir},

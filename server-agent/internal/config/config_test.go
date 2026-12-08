@@ -2748,3 +2748,24 @@ func TestLedgerPathInsideInstallDirRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestLedgerPathMustBeAbsoluteWithInstallDir(t *testing.T) {
+	root := t.TempDir()
+	c := Config{
+		GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+		StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		InstallBinariesDir: filepath.Join(root, "bins"), RuntimeCachePath: "relative.cache.json",
+	}
+	err := c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "install ledger path") || strings.Contains(err.Error(), "relative.cache") {
+		t.Fatalf("Validate = %v", err)
+	}
+	// Case-folded containment on case-insensitive platforms.
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		c.RuntimeCachePath = filepath.Join(root, "State", "rt.json")
+		c.InstallBinariesDir = filepath.Join(root, "state")
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "lies inside install_binaries_dir") {
+			t.Fatalf("case-folded: %v", err)
+		}
+	}
+}

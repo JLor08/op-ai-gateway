@@ -16,6 +16,7 @@ import (
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -30,6 +31,10 @@ var (
 	// ErrInstalledFileChanged: a listed file is not a regular file of the
 	// recorded size and SHA-256 any more.
 	ErrInstalledFileChanged = errors.New("an installed package file changed")
+	// ErrInstalledUnexpectedFile: the package tree holds an entry the record
+	// does not list (an extra file or directory, a symlink, a special file),
+	// or a directory component down to the package is not a real directory.
+	ErrInstalledUnexpectedFile = errors.New("an installed package holds an unexpected file")
 )
 
 // Typed ledger write failures (path-free).
@@ -62,10 +67,12 @@ type lookupEntry struct {
 	file int // index into records[rec].Files
 }
 
+// cacheEntry keeps the FileInfo the hash was computed for, so a hit needs the
+// same file (os.SameFile: inode, or volume + file index), not just a file with
+// a matching size and mtime renamed over it.
 type cacheEntry struct {
-	size  int64
-	mtime time.Time
-	sha   string
+	fi  os.FileInfo
+	sha string
 }
 
 // Ledger is the agent's record of every package installed through a verified
@@ -90,6 +97,9 @@ type Ledger struct {
 	mu         sync.Mutex
 	records    []Record
 	pending    []Record
+	dormant    []Record // loaded committed records that failed validation: kept, never used
+	dormantP   []Record // same, pending
+	asideOnWr  bool     // an unreadable ledger file is moved aside before the first write
 	index      map[string]lookupEntry
 	cache      map[string]cacheEntry
 	reconciled map[string]struct{}
@@ -118,32 +128,49 @@ func OpenLedger(path, binariesDir, modelsDir string, logf func(string, ...any)) 
 		reconciled: map[string]struct{}{},
 		changed:    make(chan struct{}, 1),
 	}
+	removeStaleTemps(path)
 	doc, ok := l.load()
 	if ok {
-		l.records = l.sanitize(doc.Records, "committed")
-		l.pending = l.sanitize(doc.Pending, "pending")
+		// Records that fail validation are kept dormant (neither used nor
+		// listed) and written back unchanged: an operator who briefly
+		// misconfigures an install dir must not lose the ledger.
+		l.records, l.dormant = l.sanitize(doc.Records, "committed")
+		l.pending, l.dormantP = l.sanitize(doc.Pending, "pending")
 	}
-	dirty := ok && (len(l.records) != len(doc.Records) || len(l.pending) != len(doc.Pending))
+	dirty, committed := false, false
+	seed := map[string]cacheEntry{}
 	if len(l.pending) > 0 {
 		pend := l.pending
 		l.pending = nil
 		for _, p := range pend {
-			if l.conflicts(p, l.records) || l.verifyTree(p) != nil {
+			if l.conflicts(p, l.records) {
+				l.dormantP = append(l.dormantP, p)
+				continue
+			}
+			if l.verifyTree(p, seed) != nil {
 				l.logf("install ledger: dropped a pending install that could not be verified (job %s)", p.JobID)
 				continue
 			}
 			l.records = append(l.records, p)
 			l.reconciled[p.JobID] = struct{}{}
+			committed = true
 			l.logf("install ledger: committed a verified install found pending (job %s)", p.JobID)
 		}
 		dirty = true
 	}
 	sortRecords(l.records)
 	l.rebuildLocked()
+	for k, e := range seed { // hashes the reconcile just computed warm the cache
+		if _, listed := l.index[k]; listed || l.listsLocked(k) {
+			l.cache[k] = e
+		}
+	}
 	if dirty {
 		if err := l.persistLocked(); err != nil {
 			l.logf("install ledger: could not persist the reconciled ledger: %v", err)
 		}
+	}
+	if committed {
 		l.notify()
 	}
 	return l
@@ -157,6 +184,7 @@ func (l *Ledger) load() (ledgerDoc, bool) {
 	}
 	if err != nil {
 		l.logf("install ledger unreadable; treating it as empty")
+		l.asideOnWr = true
 		return ledgerDoc{}, false
 	}
 	var doc ledgerDoc
@@ -164,22 +192,41 @@ func (l *Ledger) load() (ledgerDoc, bool) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&doc); err != nil || doc.Version != ledgerVersion || dec.More() {
 		l.logf("install ledger corrupt; treating it as empty")
+		l.moveAside()
 		return ledgerDoc{}, false
 	}
 	return doc, true
 }
 
-// sanitize drops loaded records that fail validation or collide.
-func (l *Ledger) sanitize(in []Record, what string) []Record {
-	var out []Record
+// moveAside renames an unusable ledger file to <path>.corrupt-<unix> so the
+// next write cannot destroy it (forensics; a transient failure's records).
+func (l *Ledger) moveAside() {
+	dst := fmt.Sprintf("%s.corrupt-%d", l.path, time.Now().Unix())
+	if err := os.Rename(l.path, dst); err != nil {
+		l.logf("install ledger: the unusable file could not be moved aside")
+	}
+}
+
+// removeStaleTemps deletes temp files a crashed write left beside the ledger.
+func removeStaleTemps(path string) {
+	m, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*"))
+	for _, f := range m {
+		_ = os.Remove(f)
+	}
+}
+
+// sanitize splits loaded records into usable ones and dormant ones (invalid
+// or colliding). Dormant records are never indexed, listed or permitting.
+func (l *Ledger) sanitize(in []Record, what string) (ok, dormant []Record) {
 	for _, r := range in {
-		if l.validate(r) != nil || l.conflicts(r, out) {
-			l.logf("install ledger: dropped an invalid %s record", what)
+		if l.validate(r) != nil || l.conflicts(r, ok) {
+			l.logf("install ledger: kept an unusable %s record dormant", what)
+			dormant = append(dormant, r)
 			continue
 		}
-		out = append(out, r)
+		ok = append(ok, r)
 	}
-	return out
+	return ok, dormant
 }
 
 // conflicts reports whether r shares its job id or path with one of set.
@@ -195,13 +242,28 @@ func (l *Ledger) conflicts(r Record, set []Record) bool {
 // key normalises a path for comparison.
 func (l *Ledger) key(p string) string { return pathKey(p, l.fold) }
 
-// pathKey cleans p and folds case when fold is set.
+// pathKey cleans p and, when fold is set, folds ASCII letters only. Unicode
+// folding (strings.ToLower maps U+0130 and the Kelvin sign onto ASCII) would
+// let names the file system keeps distinct collide with a recorded path.
 func pathKey(p string, fold bool) string {
 	p = filepath.Clean(p)
 	if fold {
-		p = strings.ToLower(p)
+		b := []byte(p)
+		for i, c := range b {
+			if c >= 'A' && c <= 'Z' {
+				b[i] = c + ('a' - 'A')
+			}
+		}
+		p = string(b)
 	}
 	return p
+}
+
+// canonicalAbs reports whether p is absolute and already clean: no "..",
+// ".", doubled or trailing separators. A spec path that is only equal to a
+// recorded path after cleaning could resolve elsewhere (link/..).
+func canonicalAbs(p string) bool {
+	return p != "" && filepath.IsAbs(p) && filepath.Clean(p) == p
 }
 
 // pathStrictlyWithin reports whether p lies strictly below dir.
@@ -235,7 +297,7 @@ func validSHA(s string) bool {
 // validate checks a record against the install dir of its kind and the shape
 // of its files. The error is deliberately path-free.
 func (l *Ledger) validate(r Record) error {
-	if r.JobID == "" || r.Path == "" || !filepath.IsAbs(r.Path) || len(r.Files) == 0 {
+	if r.JobID == "" || !canonicalAbs(r.Path) || len(r.Files) == 0 {
 		return ErrLedgerRecordInvalid
 	}
 	var dir string
@@ -251,7 +313,7 @@ func (l *Ledger) validate(r Record) error {
 	seen := map[string]struct{}{}
 	for _, f := range r.Files {
 		rel := filepath.FromSlash(f.RelPath)
-		if f.RelPath == "" || !filepath.IsLocal(rel) || f.Size < 0 || !validSHA(f.SHA256) {
+		if f.RelPath == "" || f.RelPath == "." || filepath.ToSlash(filepath.Clean(rel)) != f.RelPath || !filepath.IsLocal(rel) || f.Size < 0 || !validSHA(f.SHA256) {
 			return ErrLedgerRecordInvalid
 		}
 		k := pathKey(rel, l.fold)
@@ -303,12 +365,14 @@ func (l *Ledger) rebuildLocked() {
 
 // persistLocked writes the current state atomically. Caller holds mu.
 func (l *Ledger) persistLocked() error {
-	doc := ledgerDoc{Version: ledgerVersion, Records: l.records, Pending: l.pending}
-	if doc.Records == nil {
-		doc.Records = []Record{}
+	if l.asideOnWr {
+		l.asideOnWr = false
+		l.moveAside()
 	}
-	if doc.Pending == nil {
-		doc.Pending = []Record{}
+	doc := ledgerDoc{
+		Version: ledgerVersion,
+		Records: append(append([]Record{}, l.records...), l.dormant...),
+		Pending: append(append([]Record{}, l.pending...), l.dormantP...),
 	}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -319,22 +383,26 @@ func (l *Ledger) persistLocked() error {
 
 // mutate applies fn to copies of the state, persists, and only then makes the
 // change visible: a failed write leaves the ledger as it was.
-func (l *Ledger) mutate(fn func(records, pending []Record) ([]Record, []Record, error)) error {
+func (l *Ledger) mutate(jobID string, fn func(records, pending []Record) ([]Record, []Record, error)) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	oldR, oldP := l.records, l.pending
+	oldR, oldP, oldD, oldDP := l.records, l.pending, l.dormant, l.dormantP
 	nr, np, err := fn(append([]Record(nil), l.records...), append([]Record(nil), l.pending...))
 	if err != nil {
 		return err
 	}
 	sortRecords(nr)
 	l.records, l.pending = nr, np
+	// A new record for the job supersedes a dormant one of the same id.
+	l.dormant, l.dormantP = without(l.dormant, jobID), without(l.dormantP, jobID)
 	if err := l.persistLocked(); err != nil {
-		l.records, l.pending = oldR, oldP
+		l.records, l.pending, l.dormant, l.dormantP = oldR, oldP, oldD, oldDP
 		return fmt.Errorf("install ledger could not be written: %w", err)
 	}
 	l.rebuildLocked()
-	l.notify()
+	if !reflect.DeepEqual(oldR, nr) { // pending-only changes are not inventory changes
+		l.notify()
+	}
 	return nil
 }
 
@@ -345,7 +413,8 @@ func (l *Ledger) notify() {
 	}
 }
 
-// Changed signals (latest wins, buffered 1) that the committed set changed.
+// Changed signals (latest wins, buffered 1) that the committed set changed;
+// Begin and Abort do not signal.
 func (l *Ledger) Changed() <-chan struct{} { return l.changed }
 
 func without(set []Record, jobID string) []Record {
@@ -367,7 +436,7 @@ func (l *Ledger) Add(r Record) error {
 		return err
 	}
 	r = cloneRecord(r)
-	return l.mutate(func(rs, ps []Record) ([]Record, []Record, error) {
+	return l.mutate(r.JobID, func(rs, ps []Record) ([]Record, []Record, error) {
 		rs, ps = without(rs, r.JobID), without(ps, r.JobID)
 		if l.conflicts(r, rs) || l.conflicts(r, ps) {
 			return nil, nil, ErrLedgerConflict
@@ -384,7 +453,7 @@ func (l *Ledger) Begin(r Record) error {
 		return err
 	}
 	r = cloneRecord(r)
-	return l.mutate(func(rs, ps []Record) ([]Record, []Record, error) {
+	return l.mutate(r.JobID, func(rs, ps []Record) ([]Record, []Record, error) {
 		ps = without(ps, r.JobID)
 		for _, o := range rs {
 			if o.JobID == r.JobID || l.key(o.Path) == l.key(r.Path) {
@@ -400,7 +469,7 @@ func (l *Ledger) Begin(r Record) error {
 
 // Commit turns the job's pending record into a committed one.
 func (l *Ledger) Commit(jobID string) error {
-	return l.mutate(func(rs, ps []Record) ([]Record, []Record, error) {
+	return l.mutate(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
 		var found *Record
 		for i := range ps {
 			if ps[i].JobID == jobID {
@@ -425,7 +494,7 @@ func (l *Ledger) Abort(jobID string) error {
 	if !l.Pending(jobID) {
 		return nil
 	}
-	return l.mutate(func(rs, ps []Record) ([]Record, []Record, error) {
+	return l.mutate(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
 		return rs, without(ps, jobID), nil
 	})
 }
@@ -469,7 +538,7 @@ func (l *Ledger) Committed(jobID string) (Record, bool) {
 func (l *Ledger) Remove(jobID string) error {
 	l.mu.Lock()
 	has := false
-	for _, r := range append(append([]Record(nil), l.records...), l.pending...) {
+	for _, r := range append(append(append(append([]Record(nil), l.records...), l.pending...), l.dormant...), l.dormantP...) {
 		if r.JobID == jobID {
 			has = true
 		}
@@ -478,7 +547,7 @@ func (l *Ledger) Remove(jobID string) error {
 	if !has {
 		return nil
 	}
-	return l.mutate(func(rs, ps []Record) ([]Record, []Record, error) {
+	return l.mutate(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
 		return without(rs, jobID), without(ps, jobID), nil
 	})
 }
@@ -495,9 +564,12 @@ func (l *Ledger) Records() []Record {
 }
 
 // Lookup finds the committed record whose executable file lives at exactly
-// binaryPath (case-insensitive where the file system is).
+// binaryPath. The path must be absolute, already clean (a lexical alias such
+// as link/../x is not the recorded path), strictly below the binaries dir,
+// and equal to the recorded path (ASCII case-insensitive on Windows and macOS
+// only).
 func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
-	if binaryPath == "" || !filepath.IsAbs(binaryPath) {
+	if !canonicalAbs(binaryPath) || !pathStrictlyWithin(binaryPath, l.binDir, l.fold) {
 		return Record{}, RecordFile{}, false
 	}
 	l.mu.Lock()
@@ -511,54 +583,151 @@ func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 }
 
 // VerifyInstalledBinary reports whether path is an executable file of a
-// committed package under the binaries dir (installed=false otherwise). If it
-// is, every file of the package must still be a regular file of the recorded
-// size and SHA-256; err is ErrInstalledFileMissing or ErrInstalledFileChanged.
+// committed package under the binaries dir (installed=false otherwise: a
+// non-canonical path, a path outside the dir, an unlisted path, or a file that
+// is not the recorded one). If it is, the package must be exactly what the
+// record lists: the path is a regular file (no symlink) and the very file
+// recorded (os.SameFile), every directory down to the package is real, the
+// tree holds no unlisted entry, and every listed file is a regular file of the
+// recorded size and SHA-256. err is one of the typed Err values above.
 func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) {
-	rec, _, ok := l.Lookup(path)
-	if !ok || !pathStrictlyWithin(rec.Path, l.binDir, l.fold) {
+	rec, f, ok := l.Lookup(path)
+	if !ok {
 		return false, nil
 	}
+	recorded := filepath.Join(rec.Path, filepath.FromSlash(f.RelPath))
+	pfi, err := os.Lstat(path)
+	if err != nil {
+		return true, ErrInstalledFileMissing
+	}
+	if !pfi.Mode().IsRegular() {
+		return true, ErrInstalledFileChanged
+	}
+	rfi, err := os.Lstat(recorded)
+	if err != nil {
+		return true, ErrInstalledFileMissing
+	}
+	if !os.SameFile(pfi, rfi) {
+		return false, nil // a different file under a name that only folds onto the record
+	}
+	if err := l.checkTree(rec); err != nil {
+		return true, err
+	}
 	for _, f := range rec.Files {
-		if err := l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, true); err != nil {
+		if err := l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, true, nil); err != nil {
 			return true, err
 		}
 	}
 	return true, nil
 }
 
-// Prewarm hashes every committed file into the cache so a later Permit hits
-// it. Failures are ignored here; verification reports them.
+// Prewarm hashes every committed BINARY file into the cache so a later Permit
+// hits it. Model records are never hashed here: nothing consults them. Failures
+// are ignored; verification reports them.
 func (l *Ledger) Prewarm(ctx context.Context) {
 	for _, rec := range l.Records() {
+		if rec.Kind != pkgfmt.KindBinary {
+			continue
+		}
 		for _, f := range rec.Files {
 			if ctx.Err() != nil {
 				return
 			}
-			_ = l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, true)
+			_ = l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, true, nil)
 		}
 	}
 }
 
-// verifyTree checks a record's directory and every listed file without the
-// cache (reconcile).
-func (l *Ledger) verifyTree(r Record) error {
-	fi, err := os.Lstat(r.Path)
-	if err != nil || !fi.IsDir() {
-		return ErrInstalledFileMissing
+// verifyTree checks a record without the cache (reconcile): the tree shape,
+// then every listed file. Binary files' observed hashes are added to seed.
+func (l *Ledger) verifyTree(r Record, seed map[string]cacheEntry) error {
+	if err := l.checkTree(r); err != nil {
+		return err
+	}
+	var into map[string]cacheEntry
+	if r.Kind == pkgfmt.KindBinary {
+		into = seed
 	}
 	for _, f := range r.Files {
-		if err := l.checkFile(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)), f, false); err != nil {
+		if err := l.checkFile(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)), f, false, into); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// checkTree enforces the package shape without following links: every
+// directory from the install dir down to the package is a real directory, and
+// the package holds nothing but the listed files and the directories that lead
+// to them (no symlink, no special file, no extra file or directory). A planted
+// DLL or .so beside a verified binary would otherwise load first.
+func (l *Ledger) checkTree(r Record) error {
+	dir := l.binDir
+	if r.Kind == pkgfmt.KindModel {
+		dir = l.modDir
+	}
+	if !pathStrictlyWithin(r.Path, dir, l.fold) {
+		return ErrInstalledUnexpectedFile
+	}
+	// ASCII folding keeps byte lengths, so the remainder is a plain slice.
+	rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
+	cur := filepath.Clean(dir)
+	if fi, err := os.Lstat(cur); err != nil || !fi.IsDir() {
+		return ErrInstalledUnexpectedFile
+	}
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrInstalledFileMissing
+		}
+		if err != nil || !fi.IsDir() { // Lstat: a symlinked component is not a directory
+			return ErrInstalledUnexpectedFile
+		}
+	}
+	files, dirs := map[string]struct{}{}, map[string]struct{}{}
+	for _, f := range r.Files {
+		abs := filepath.Join(r.Path, filepath.FromSlash(f.RelPath))
+		files[l.key(abs)] = struct{}{}
+		for d := filepath.Dir(abs); len(d) > len(r.Path); d = filepath.Dir(d) {
+			dirs[l.key(d)] = struct{}{}
+		}
+	}
+	return filepath.WalkDir(r.Path, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return ErrInstalledFileMissing
+			}
+			return ErrInstalledUnexpectedFile
+		}
+		if p == r.Path {
+			if !d.IsDir() {
+				return ErrInstalledUnexpectedFile
+			}
+			return nil
+		}
+		k := l.key(p)
+		switch {
+		case d.IsDir():
+			if _, ok := dirs[k]; !ok {
+				return ErrInstalledUnexpectedFile
+			}
+		case d.Type().IsRegular():
+			if _, ok := files[k]; !ok {
+				return ErrInstalledUnexpectedFile
+			}
+		default: // symlink, device, socket, ...
+			return ErrInstalledUnexpectedFile
+		}
+		return nil
+	})
+}
+
 // checkFile verifies abs is a regular file (os.Lstat; symlinks are refused)
-// of f's size and SHA-256. With useCache a (path,size,mtime) hit skips the
-// hashing; a miss hashes and stores the result.
-func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool) error {
+// of f's size and SHA-256. With useCache a hit (same file by os.SameFile, same
+// size and mtime) skips the hashing; a miss hashes and stores the result. A
+// non-nil seed receives the observed hash instead (reconcile).
+func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool, seed map[string]cacheEntry) error {
 	fi, err := os.Lstat(abs)
 	if errors.Is(err, fs.ErrNotExist) {
 		return ErrInstalledFileMissing
@@ -571,7 +740,7 @@ func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool) error {
 		l.mu.Lock()
 		c, ok := l.cache[k]
 		l.mu.Unlock()
-		if ok && c.size == fi.Size() && c.mtime.Equal(fi.ModTime()) {
+		if ok && os.SameFile(c.fi, fi) && c.fi.Size() == fi.Size() && c.fi.ModTime().Equal(fi.ModTime()) {
 			if c.sha == f.SHA256 {
 				return nil
 			}
@@ -590,11 +759,14 @@ func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool) error {
 	if err != nil {
 		return ErrInstalledFileChanged
 	}
+	if seed != nil {
+		seed[k] = cacheEntry{fi: fi, sha: sum}
+	}
 	if useCache {
 		l.mu.Lock()
 		// Only files the ledger lists are cached (bounded to the ledger).
 		if l.listsLocked(k) {
-			l.cache[k] = cacheEntry{size: fi.Size(), mtime: fi.ModTime(), sha: sum}
+			l.cache[k] = cacheEntry{fi: fi, sha: sum}
 		}
 		l.mu.Unlock()
 	}
@@ -660,6 +832,15 @@ func writeLedgerAtomic(path string, data []byte) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
+	}
+	// Make the rename itself durable: a lost rename after Begin would leave an
+	// installed tree without its pending record. Windows cannot sync a
+	// directory handle; elsewhere it is best effort.
+	if runtime.GOOS != "windows" {
+		if d, err := os.Open(dir); err == nil {
+			_ = d.Sync()
+			_ = d.Close()
+		}
 	}
 	return nil
 }
