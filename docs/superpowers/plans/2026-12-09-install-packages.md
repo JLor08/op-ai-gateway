@@ -40,7 +40,7 @@ any task. Existing behaviour is described in `docs/architecture/cross-cutting/st
 - Gateway migrations: 130 (descriptor), 131 (copy target, script log, snapshot digest on jobs),
   132 (installed-package witness). One Go file, `store/migrate.go`, serves both dialects. The
   memory store must match. Run the postgres leg with
-  `OP_TEST_POSTGRES_DSN=postgres://postgres:postgres@localhost:55432/op_test?sslmode=disable`
+  `OP_AI_GATEWAY_TEST_POSTGRES_DSN=postgres://postgres:postgres@localhost:55432/op_test?sslmode=disable`
   (container `op-test-pg`).
 - The new ADR is **ADR-139**. Check the highest ADR number again before writing it.
 - Descriptor file name `op-package.json` at the archive root, at most 64 KiB, JSON with unknown
