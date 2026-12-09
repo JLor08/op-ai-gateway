@@ -270,11 +270,17 @@ func tarGz(t *testing.T) []byte {
 
 func binaryCopy(t *testing.T, srv *httptest.Server, id string, archive []byte) transfer.CopyJob {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), "a.tar.gz")
+	return binaryCopyOf(t, srv, id, archive, pkgfmt.FormatTarGz)
+}
+
+// binaryCopyOf is binaryCopy for an archive of the given format.
+func binaryCopyOf(t *testing.T, srv *httptest.Server, id string, archive []byte, format string) transfer.CopyJob {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "a."+format)
 	if err := os.WriteFile(p, archive, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	l, err := pkgfmt.Inspect(p, pkgfmt.FormatTarGz, pkgfmt.DefaultLimits)
+	l, err := pkgfmt.Inspect(p, format, pkgfmt.DefaultLimits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,8 +289,8 @@ func binaryCopy(t *testing.T, srv *httptest.Server, id string, archive []byte) t
 	return transfer.CopyJob{
 		JobID: id,
 		Package: transfer.PackageSpec{
-			ID: "pkg-" + id, Kind: pkgfmt.KindBinary, Name: "llama.cpp", Version: "b6100", ArchiveFormat: pkgfmt.FormatTarGz,
-			Files: []transfer.FileSpec{{RelPath: "llama.cpp-b6100.tar.gz", Size: int64(len(archive)), SHA256: sha(archive)}},
+			ID: "pkg-" + id, Kind: pkgfmt.KindBinary, Name: "llama.cpp", Version: "b6100", ArchiveFormat: format,
+			Files: []transfer.FileSpec{{RelPath: "llama.cpp-b6100." + format, Size: int64(len(archive)), SHA256: sha(archive)}},
 		},
 		Entries:       raw,
 		UnpackedBytes: l.UnpackedBytes,

@@ -778,6 +778,16 @@ matter in practice:
 - A `tar.gz` may carry up to 1 MiB of zero padding after the end marker, nothing
   else.
 
+**Executable bits.** An entry is executable in the listing when its Unix mode has the owner
+execute bit: a `tar.gz` header's mode, a ZIP entry's mode only when the ZIP's "version made by"
+names a Unix or macOS creator (Go's `archive/zip`). A ZIP made on Windows (7-Zip,
+`Compress-Archive`, `tar.exe -a`: creator FAT, NTFS or VFAT) carries no Unix mode, so **none** of
+its entries is executable in the listing, not even an `.exe`. The listing stays this
+host-independent verdict, because the gateway stores it with the package and the extraction on
+the target requires it bit for bit ([§16.4](#164-the-target-pulls-verifies-and-installs)). A
+Windows host derives executability from the name when it records the install
+([§17](#17-the-install-ledger)).
+
 ## 15. Runtime state and the single gateway process
 
 The storage state that is **not** in the store lives in the memory of the one
@@ -1133,7 +1143,15 @@ path.
 the catalog package id, kind, category, name, version, the package **digest**
 (`pkgfmt.PackageDigest` over the gateway manifest, [§16.1](#161-creating-copies)), the absolute
 final path, the installed files (relative path, size, SHA-256, executable flag; a binary's files
-are its archive's file entries, a model's its manifest files) and the install time. It is
+are its archive's file entries, a model's its manifest files) and the install time. A binary's
+file is executable when its listing entry is ([§14](#14-archive-compatibility)) and, **on a
+Windows host**, also when its name ends in `.exe` (ASCII case-insensitive,
+`pkgfmt.HasExeSuffix`, the same rule `Permit` applies there, [§18](#18-installed-binaries-the-local-opt-in)):
+Windows runs a file by its name, not by a mode bit, and a ZIP made on Windows carries no mode at
+all. Libraries and DLLs need no flag; they are verified as listed files of the package. Elsewhere
+the listing alone decides, so a Linux or macOS host never marks a file it extracted `0644`.
+The rule applies when the record is written: a Windows install recorded before it marks no
+`.exe` of a Windows-made ZIP executable and needs a delete and a new copy. It is
 written with mode `0600` through an atomic replace: a dot-prefixed temporary file in the same
 directory, `fsync`, `chmod 0600`, rename, and a directory `fsync` outside Windows; stale
 temporary files are removed at open. A write that fails rolls the in-memory change back, so
@@ -1200,6 +1218,9 @@ an exact allowlist entry is then permitted when **all** of this holds:
    therefore does not verify. The runtime executes exactly this verified path (no `PATH` lookup,
    no symlink resolution); on Windows the binary must end in `.exe` (case-insensitive), so Go's
    extension search cannot substitute another file and `.bat`, `.cmd` and `.com` are refused.
+   On Windows the ledger marks every `.exe` of a binary package executable, whatever mode bits
+   the archive carried ([§17](#17-the-install-ledger)), so the `llama-server.exe` of a
+   Windows-made release ZIP qualifies.
 2. **The package is not being deleted** ([§19](#19-installed-packages-and-their-deletion)).
 3. **The whole package is unchanged.** Every directory from the install directory down to the
    package is a real directory; the package tree is walked without following links, and a
@@ -1376,7 +1397,9 @@ either sees the path and fails `install.target_exists`, or runs after the delete
   no longer equals the recorded one byte for byte and the delete fails `copy.invalid_job` (fail
   closed). Keep the configured spelling, or restore it to delete.
 - **Windows:** an installed binary must end in `.exe` (any case); `.bat` and `.cmd` scripts are
-  refused, even with a perfect ledger entry.
+  refused, even with a perfect ledger entry. Every `.exe` of a binary package counts as
+  executable there, also from a ZIP made on Windows (no Unix mode bits); a package installed
+  before that rule needs a delete and a new copy for its `.exe` files to be listed.
 - **Deletion removes only byte-exact ledger names.** A foreign file with a differently cased name
   (for example `LIB.so` that replaced `lib.so` on a case-insensitive volume) survives the delete,
   and so does the directory holding it.
