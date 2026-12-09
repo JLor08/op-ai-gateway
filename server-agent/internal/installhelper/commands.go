@@ -477,9 +477,10 @@ func classOf(err error) string {
 // package at <root>/<rel> exactly as the native delete does for its mode:
 // install.RemoveSnapshotPackage (unseal, entries in reverse path order,
 // links as links, foreign entries kept: install.package_changed) or
-// install.RemoveArchivePackage (listed files, then empty directories). A
-// package that is not there is removed already ({}). The in-use refusal is
-// the Windows agent's.
+// install.RemoveArchivePackage (listed files, then empty directories), or
+// header {"mode":"tree"} (no entries), which removes the whole tree of a
+// scripted install that never committed (removeTree). A package that is not
+// there is removed already ({}). The in-use refusal is the Windows agent's.
 func cmdRemove(o *opts, stdin io.Reader) (answer, error) {
 	root, err := checkRoot(o.root)
 	if err != nil {
@@ -515,6 +516,9 @@ func cmdRemove(o *opts, stdin io.Reader) (answer, error) {
 	if len(h.Cache) != 0 {
 		return nil, fail(CodeBadArgs)
 	}
+	if h.Mode == modeTree {
+		return removeTree(root, o.rel, h)
+	}
 	snap, files, err := decodePackage(h, kind)
 	if err != nil {
 		return nil, err
@@ -525,6 +529,24 @@ func cmdRemove(o *opts, stdin io.Reader) (answer, error) {
 		err = install.RemoveArchivePackage(root, o.rel, files)
 	}
 	if err != nil {
+		return nil, err
+	}
+	return answer{}, nil
+}
+
+// removeTree is remove mode "tree": a scripted install that never committed
+// (a failed or interrupted script, so no snapshot) is removed whole with
+// install.RemoveInterruptedPackage, the native reconcile's own removal. The
+// header carries nothing but the mode. A linked or non-directory parent
+// component is helper.bad_path; a package that is not there is {}.
+func removeTree(root *os.Root, rel string, h packageHeader) (answer, error) {
+	if len(h.Entries) != 0 {
+		return nil, fail(CodeBadArgs)
+	}
+	switch _, err := install.RemoveInterruptedPackage(root, rel); {
+	case errors.Is(err, install.ErrInstalledUnexpectedFile):
+		return nil, fail(CodeBadPath)
+	case err != nil:
 		return nil, err
 	}
 	return answer{}, nil

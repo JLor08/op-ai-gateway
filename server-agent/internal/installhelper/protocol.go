@@ -21,43 +21,31 @@ const Protocol = install.HelperProtocol
 // the Windows agent keeps the cache and hands it back with each verify.
 type StatKey = install.StatKey
 
-// Helper-only error codes. Every other code a command answers is the native
-// agent's for the same condition (archive.*, copy.*, install.*).
+// Helper-only error codes (install.CodeHelper*: the Windows agent reports
+// them with the same fixed messages, install.MessageFor). Every other code a
+// command answers is the native agent's for the same condition (archive.*,
+// copy.*, install.*).
 const (
 	// CodeBadPath: --root is not a clean absolute Linux path other than /,
 	// --job or --rel is not a shape the installer computes, or a path the
 	// command needs below the root runs through a link or a non-directory.
-	CodeBadPath = "helper.bad_path"
+	CodeBadPath = install.CodeHelperBadPath
 	// CodeBadArgs: an unknown command or flag, a missing or malformed
 	// argument, a header field out of shape, or a refused --env name.
-	CodeBadArgs = "helper.bad_args"
+	CodeBadArgs = install.CodeHelperBadArgs
 	// CodeRootRefused: the helper runs as uid 0 (every command but version).
-	CodeRootRefused = "helper.root_refused"
+	CodeRootRefused = install.CodeHelperRootRefused
 	// CodeProtocol: the stdin framing or the header JSON is malformed.
-	CodeProtocol = "helper.protocol"
+	CodeProtocol = install.CodeHelperProtocol
 	// CodeRootMissing: --root is not an existing directory.
-	CodeRootMissing = "helper.root_missing"
+	CodeRootMissing = install.CodeHelperRootMissing
 	// CodeCancelled: run-script was cancelled by EOF on stdin.
-	CodeCancelled = "helper.cancelled"
+	CodeCancelled = install.CodeHelperCancelled
 )
 
-var helperMessages = map[string]string{
-	CodeBadPath:     "a path argument of the install helper is not valid",
-	CodeBadArgs:     "the install helper arguments are not valid",
-	CodeRootRefused: "the install helper never runs as root",
-	CodeProtocol:    "the install helper input is malformed",
-	CodeRootMissing: "the install root is not a directory",
-	CodeCancelled:   "the install helper command was cancelled",
-}
-
-// messageFor is the fixed English message of code (never a path): the
-// helper's own, else the native agent's.
-func messageFor(code string) string {
-	if m, ok := helperMessages[code]; ok {
-		return m
-	}
-	return install.MessageFor(code)
-}
+// messageFor is the fixed English message of code (never a path), the
+// native agent's table (install.MessageFor), which holds the helper's codes.
+func messageFor(code string) string { return install.MessageFor(code) }
 
 // maxHeaderBytes bounds a header. The largest one is a verify of a
 // MaxSnapshotEntries (200,000) snapshot plus its cache: a snapshot entry is
@@ -163,11 +151,14 @@ type assembleFile struct {
 const (
 	modeSnapshot = "snapshot"
 	modeArchive  = "archive"
+	// modeTree (remove only): the whole tree of a scripted install that
+	// never committed, no entries.
+	modeTree = "tree"
 )
 
 // packageHeader is the header of verify and remove: mode, and entries as
-// []install.SnapshotEntry (snapshot) or []archiveFile (archive). verify also
-// takes the hash cache.
+// []install.SnapshotEntry (snapshot) or []archiveFile (archive), none for
+// remove's "tree". verify also takes the hash cache.
 type packageHeader struct {
 	Mode    string          `json:"mode"`
 	Entries json.RawMessage `json:"entries"`

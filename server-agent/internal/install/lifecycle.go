@@ -42,9 +42,23 @@ type jobState struct {
 	kind     string
 	entries  []pkgfmt.Entry // binary: the document's archive listing
 	unpacked int64          // binary: bytes the extraction writes
-	dir      string         // absolute install dir of the kind
-	finalRel string         // final directory inside dir
+	dir      string         // absolute install dir of the kind (staging; natively also the final place)
+	finalRel string         // final directory inside dir, or inside the WSL root (binaries/... or models/...)
 	resKey   string         // space reservation key; "" = none held
+
+	// A job into a WSL target (finalize_wsl.go): wsl is the target (nil
+	// natively), wslKey its Options.WSLTargets key, wslAbs the final Linux
+	// path, wslBoot whether the distro was stopped at admission (the job's
+	// first helper call is then version), wslPlatform the target's platform
+	// at admission.
+	wsl         *WSLTarget
+	wslKey      string
+	wslAbs      string
+	wslBoot     bool
+	wslPlatform string
+	// wslResKey is the WSL space reservation key, set by the worker
+	// (prepareWSL) and read after it ended (release); "" = none held.
+	wslResKey string
 
 	cancel   context.CancelFunc // set when the worker starts
 	done     chan struct{}      // closed when the worker ended; nil = never started
@@ -247,7 +261,14 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	if !validID(spec.Package.ID) {
 		return fail(&Error{Code: CodeInvalidJob, Err: errors.New("invalid package id")})
 	}
-	dir, rel, err := in.finalPath(spec.Package.Kind, spec.Package.Category, spec.Package.Name, spec.Package.Version)
+	key, wt, err := in.copyTarget(spec.Target)
+	if err != nil {
+		return fail(err)
+	}
+	if wt != nil {
+		return in.admitWSL(st, j, spec, key, wt)
+	}
+	dir, rel, err := in.finalPath(nil, spec.Package.Kind, spec.Package.Category, spec.Package.Name, spec.Package.Version)
 	if err != nil {
 		return fail(err)
 	}
@@ -269,12 +290,12 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 		return fail(&Error{Code: CodeIOFailed, Err: errors.New("final path could not be checked")})
 	}
 	if exists {
-		if r, ok := in.committedResult(spec, dir, rel); ok {
+		if r, ok := in.committedResult(spec, filepath.Join(dir, filepath.FromSlash(rel)), ""); ok {
 			return finish(r)
 		}
 		return fail(&Error{Code: CodeTargetExists})
 	}
-	if err := in.reserveCopy(st, j, spec, dir); err != nil {
+	if err := in.reserveCopy(st, j, spec, dir, st.unpacked); err != nil {
 		return fail(err)
 	}
 	st.job, st.dir, st.finalRel = j, dir, rel
@@ -296,9 +317,10 @@ func (in *Installer) finishAdmit(st *jobState, r transfer.JobReport) *jobState {
 }
 
 // reserveCopy reserves the space job j still needs on dir (the bytes not yet
-// staged plus a binary's unpacked size) and keeps the reservation current as
-// files complete. Without reservations it does nothing.
-func (in *Installer) reserveCopy(st *jobState, j *copyJob, spec transfer.CopyJob, dir string) error {
+// staged plus unpacked: a native binary's unpacked size, 0 for a WSL job,
+// which extracts in the distro) and keeps the reservation current as files
+// complete. Without reservations it does nothing.
+func (in *Installer) reserveCopy(st *jobState, j *copyJob, spec transfer.CopyJob, dir string, unpacked int64) error {
 	if in.reservations == nil {
 		return nil
 	}
@@ -307,19 +329,15 @@ func (in *Installer) reserveCopy(st *jobState, j *copyJob, spec transfer.CopyJob
 	for _, f := range spec.Package.Files {
 		total += f.Size
 	}
-	need := max(total-j.stagedBytes(), 0) + st.unpacked
+	need := max(total-j.stagedBytes(), 0) + unpacked
 	// The check adds one SafetyMargin (matching the gateway's pre-check);
 	// the job then holds its padded need, so later checks count it.
 	if err := in.reservations.Reserve(key, dir, need); err != nil {
-		code := CodeSpaceUnknown
-		if errors.Is(err, diskspace.ErrInsufficientSpace) {
-			code = CodeNoSpace
-		}
-		return &Error{Code: code, Err: err}
+		return spaceError(err)
 	}
 	in.reservations.Update(key, padded(need))
 	st.resKey = key
-	j.afterFile = func(staged int64) { in.reservations.Update(key, padded(total-staged+st.unpacked)) }
+	j.afterFile = func(staged int64) { in.reservations.Update(key, padded(total-staged+unpacked)) }
 	return nil
 }
 
@@ -331,15 +349,16 @@ func (in *Installer) reserveCopy(st *jobState, j *copyJob, spec transfer.CopyJob
 // gateway. Either way the tree at the final path is this job's
 // verified result, so the job reports done with it instead of
 // install.target_exists. The record must name exactly the final path the
-// spec computes to; anything else stays install.target_exists. A scripted
+// spec computes to (final, on target: "" natively, "wsl:<distro>"); anything
+// else stays install.target_exists. A scripted
 // install's result carries its snapshot digest, as its first done report did
 // (the descriptor travels in no target result, so none is added here).
-func (in *Installer) committedResult(spec transfer.CopyJob, dir, rel string) (transfer.JobReport, bool) {
+func (in *Installer) committedResult(spec transfer.CopyJob, final, target string) (transfer.JobReport, bool) {
 	if in.opts.Ledger == nil {
 		return transfer.JobReport{}, false
 	}
 	rec, ok := in.opts.Ledger.Committed(spec.JobID)
-	if !ok || rec.Path != filepath.Join(dir, filepath.FromSlash(rel)) || rec.Kind != spec.Package.Kind {
+	if !ok || rec.Path != final || rec.Target != target || rec.Kind != spec.Package.Kind {
 		return transfer.JobReport{}, false
 	}
 	var total int64
@@ -368,10 +387,13 @@ func padded(n int64) int64 {
 }
 
 // finalPath computes a package's final directory from validated segments and
-// the local config: a binary goes to <binaries dir>/<name>/<version>, a model
-// to <models dir>/<category>/<name>. dirRoot is the absolute install dir and
-// rel the slash-separated directory inside it.
-func (in *Installer) finalPath(kind, category, name, version string) (dirRoot, rel string, err error) {
+// the local config. Natively (t nil) a binary goes to
+// <binaries dir>/<name>/<version>, a model to <models dir>/<category>/<name>;
+// in the WSL target t to <root>/binaries/<name>/<version> or
+// <root>/models/<category>/<name>. dirRoot is the absolute install dir (the
+// WSL root) and rel the slash-separated directory inside it. Either way the
+// kind needs its native install dir (it stages every job of the kind).
+func (in *Installer) finalPath(t *WSLTarget, kind, category, name, version string) (dirRoot, rel string, err error) {
 	switch kind {
 	case pkgfmt.KindBinary:
 		if !pkgfmt.ValidSegment(name) || !pkgfmt.ValidSegment(version) {
@@ -388,6 +410,13 @@ func (in *Installer) finalPath(kind, category, name, version string) (dirRoot, r
 	}
 	if dirRoot == "" || in.roots[kind] == nil {
 		return "", "", &Error{Code: CodeKindNotConfigured, Err: fmt.Errorf("no install dir for kind %q", kind)}
+	}
+	if t != nil {
+		sub := "binaries"
+		if kind == pkgfmt.KindModel {
+			sub = "models"
+		}
+		return t.Root, path.Join(sub, rel), nil
 	}
 	return dirRoot, rel, nil
 }
@@ -554,10 +583,13 @@ func (in *Installer) removeLocked(st *jobState) {
 	}()
 }
 
-// release drops a job's space reservation (idempotent).
+// release drops a job's space reservations, native and WSL (idempotent).
 func (in *Installer) release(st *jobState) {
 	if in.reservations != nil && st.resKey != "" {
 		in.reservations.Release(st.resKey)
+	}
+	if in.wslRes != nil && st.wslResKey != "" {
+		in.wslRes.Release(st.wslResKey)
 	}
 }
 
@@ -672,6 +704,13 @@ var codeMessages = map[string]string{
 	CodeSnapshotTooLarge:     "the installed package has too many entries",
 	CodeScriptRootRefused:    "install scripts never run while the agent runs as root",
 	CodeWSLHelperUnavailable: "the WSL install helper is not available",
+	CodeWSLTargetUnknown:     "the WSL install target is not configured on this server",
+	CodeHelperBadPath:        "a path argument of the install helper is not valid",
+	CodeHelperBadArgs:        "the install helper arguments are not valid",
+	CodeHelperRootRefused:    "the install helper never runs as root",
+	CodeHelperProtocol:       "the install helper input is malformed",
+	CodeHelperRootMissing:    "the install root is not a directory",
+	CodeHelperCancelled:      "the install helper command was cancelled",
 }
 
 // MessageFor is the fixed English message of a copy, install or archive

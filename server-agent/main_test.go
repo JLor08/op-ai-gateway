@@ -275,3 +275,23 @@ func TestWSLInstallTargetsWiring(t *testing.T) {
 		t.Fatalf("env = %q, want WSL_UTF8=1", tg.Env)
 	}
 }
+
+// TestLedgerDirsCarryWSLRoots: the ledger validates WSL records against the
+// configured install_wsl_roots, by the distro the targets are keyed by.
+func TestLedgerDirsCarryWSLRoots(t *testing.T) {
+	if d := ledgerDirs(config.Config{InstallBinariesDir: "/b"}); d.Binaries != "/b" || d.WSLRoots != nil {
+		t.Fatalf("no roots: %+v", d)
+	}
+	cfg := config.Config{
+		InstallBinariesDir: "/b", InstallModelsDir: "/m",
+		InstallWSLRoots:   []string{"wsl://Ubuntu-24.04/home/ai/op"},
+		InstallWSLHelpers: []string{"wsl://ubuntu-24.04/home/ai/bin/agent"},
+	}
+	d := ledgerDirs(cfg)
+	if d.Binaries != "/b" || d.Models != "/m" || len(d.WSLRoots) != 1 || d.WSLRoots["Ubuntu-24.04"] != "/home/ai/op" {
+		t.Fatalf("dirs = %+v", d)
+	}
+	if _, ok := wslInstallTargets(cfg)["Ubuntu-24.04"]; !ok {
+		t.Fatal("the ledger and the targets key the distro differently")
+	}
+}

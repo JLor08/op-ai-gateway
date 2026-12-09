@@ -195,7 +195,7 @@ func main() {
 	// the policy verifies installed binaries against it.
 	var ledger *install.Ledger
 	if cfg.InstallConfigured() {
-		ledger = install.OpenLedger(cfg.InstallLedgerPath(), install.LedgerDirs{Binaries: cfg.InstallBinariesDir, Models: cfg.InstallModelsDir},
+		ledger = install.OpenLedger(cfg.InstallLedgerPath(), ledgerDirs(cfg),
 			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
 	}
 	// The binary inventory lists (and, verified, probes) the ledger's
@@ -482,6 +482,10 @@ func main() {
 			// reached through the install helper there (Windows only in
 			// practice: runtime_wsl_exe has no default elsewhere).
 			WSLTargets: wslInstallTargets(cfg),
+			// Scripts in a distro run as runtime_wsl_user there (never as
+			// root: install_wsl_roots requires a non-root user), so the
+			// opt-in alone decides for the WSL targets.
+			WSLAllowScripts: cfg.InstallAllowScripts,
 		})
 		if err != nil {
 			// Degrade: the agent keeps its other roles and offers no copies
@@ -670,6 +674,20 @@ func collectorNames(gpus []collector.GPUCollector) []string {
 		names = append(names, g.Name())
 	}
 	return names
+}
+
+// ledgerDirs are the install directories the ledger validates its records
+// against: the native install dirs and every install_wsl_roots entry by
+// distro (a WSL record must lie in its distro's root).
+func ledgerDirs(cfg config.Config) install.LedgerDirs {
+	dirs := install.LedgerDirs{Binaries: cfg.InstallBinariesDir, Models: cfg.InstallModelsDir}
+	for _, r := range cfg.InstallWSLTargets() {
+		if dirs.WSLRoots == nil {
+			dirs.WSLRoots = map[string]string{}
+		}
+		dirs.WSLRoots[r.Distro] = r.Root
+	}
+	return dirs
 }
 
 // wslInstallTargets builds the helper client of every configured WSL install

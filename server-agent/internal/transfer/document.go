@@ -100,6 +100,9 @@ type CopyJob struct {
 	Source        SourceEndpoint  `json:"source"`
 	Secret        string          `json:"secret"`
 	ExpiresAt     time.Time       `json:"expires_at"`
+	// Target is where the package is installed: "" or "native" on this
+	// host, "wsl:<distro>" in one of its WSL install roots.
+	Target string `json:"target,omitempty"`
 }
 
 // SourceEndpoint is where the storage server's listener is reached.

@@ -396,7 +396,7 @@ func removeArchiveIn(root *os.Root, rel string, files []RecordFile, hook func())
 // (finalPath): it must name exactly rec.Path. rel is the path inside the
 // install dir's root.
 func (in *Installer) packageRel(rec Record) (string, error) {
-	dir, rel, err := in.finalPath(rec.Kind, rec.Category, rec.Name, rec.Version)
+	dir, rel, err := in.finalPath(nil, rec.Kind, rec.Category, rec.Name, rec.Version)
 	if err != nil {
 		return "", err
 	}

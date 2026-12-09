@@ -747,3 +747,81 @@ func TestHelperStagingLinks(t *testing.T) {
 		}
 	}
 }
+
+// TestHelperRemoveTree: remove mode "tree" removes an unsnapshotted
+// (interrupted or failed scripted) package tree whole, whatever the script
+// left in it, never following a link; it refuses entries and a cache, a
+// linked parent component, and is idempotent.
+func TestHelperRemoveTree(t *testing.T) {
+	skipAsRoot(t)
+	root := t.TempDir()
+	installedTree(t, root)
+	final := filepath.Join(root, "binaries", "tool", "1.0")
+	outside := filepath.Join(t.TempDir(), "keep")
+	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// What a script leaves: new files, a link out of the package, a
+	// directory without any permission, and a sealed tree.
+	if err := os.MkdirAll(filepath.Join(final, "venv", "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(final, "venv", "deep", "x"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(final, "venv", "python")); err != nil {
+		t.Fatal(err)
+	}
+	if err := install.Seal(final); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(final, "venv", "deep"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(final, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	rm := func(header any, rel string) result {
+		return call(t, frame(t, header, nil), "remove", "--root", root, "--rel", rel)
+	}
+	tree := map[string]any{"mode": "tree"}
+	wantCode(t, rm(map[string]any{"mode": "tree", "entries": []any{}}, "binaries/tool/1.0"), CodeBadArgs)
+	wantCode(t, rm(map[string]any{"mode": "tree", "cache": []StatKey{{Path: "a"}}}, "binaries/tool/1.0"), CodeBadArgs)
+	if _, err := os.Lstat(final); err != nil {
+		t.Fatal("a refused remove touched the package")
+	}
+	wantOK(t, rm(tree, "binaries/tool/1.0"))
+	if _, err := os.Lstat(final); !os.IsNotExist(err) {
+		t.Fatalf("the package stayed: %v", err)
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != "keep" {
+		t.Fatal("the link target outside the package was touched")
+	}
+	wantOK(t, rm(tree, "binaries/tool/1.0")) // idempotent
+	wantOK(t, rm(tree, "models/chat/none"))  // a missing parent: nothing there
+
+	// A link at the package path is removed as a link.
+	if err := os.Symlink(filepath.Dir(outside), final); err != nil {
+		t.Fatal(err)
+	}
+	wantOK(t, rm(tree, "binaries/tool/1.0"))
+	if _, err := os.Lstat(final); !os.IsNotExist(err) {
+		t.Fatal("the link at the package path stayed")
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != "keep" {
+		t.Fatal("the link at the package path was followed")
+	}
+
+	// A linked parent component: refused, the target untouched.
+	other := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "2.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(root, "binaries", "linked")); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, rm(tree, "binaries/linked/2.0"), CodeBadPath)
+	if _, err := os.Lstat(filepath.Join(other, "2.0")); err != nil {
+		t.Fatal("a remove through a linked component touched its target")
+	}
+}

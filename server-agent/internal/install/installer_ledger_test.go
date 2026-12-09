@@ -69,6 +69,10 @@ func (l *fakeLedger) SetSnapshot(id string, entries []SnapshotEntry) error {
 
 func (l *fakeLedger) ReconciledAtOpen() map[string]ReconcileOutcome { return nil }
 
+func (l *fakeLedger) PendingWSL(string) []WSLPending { return nil }
+
+func (l *fakeLedger) SettleWSL(string, ReconcileOutcome, bool) error { return ErrLedgerNotPending }
+
 func (l *fakeLedger) Abort(id string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()

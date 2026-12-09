@@ -149,10 +149,17 @@ type Options struct {
 	IsRoot func() bool
 	// WSLTargets are the configured WSL install roots by distro
 	// (install_wsl_roots; Windows only). Caps reports each as a copy target
-	// with its last helper check (RefreshWSLTargets). nil = none.
-	WSLTargets  map[string]*WSLTarget
-	RetryBudget time.Duration
-	Now         func() time.Time
+	// with its last helper check (RefreshWSLTargets); a copy job whose
+	// Target is "wsl:<distro>" installs there through the helper
+	// (finalize_wsl.go), staging in the native install dir of its kind.
+	// nil = none.
+	WSLTargets map[string]*WSLTarget
+	// WSLAllowScripts is install_allow_scripts for the WSL targets: their
+	// scripts run as runtime_wsl_user inside the distro, never natively, so
+	// AllowScripts (off on Windows) does not apply to them.
+	WSLAllowScripts bool
+	RetryBudget     time.Duration
+	Now             func() time.Time
 }
 
 // PackageLedger is the install ledger as the installer uses it. Its lock is a
@@ -165,8 +172,14 @@ type PackageLedger interface {
 	// before its Commit.
 	SetSnapshot(jobID string, entries []SnapshotEntry) error
 	// ReconciledAtOpen returns what opening the ledger did with each pending
-	// record it found, by job id.
+	// record it found, by job id, and what SettleWSL recorded since.
 	ReconciledAtOpen() map[string]ReconcileOutcome
+	// PendingWSL returns the pending records of a WSL target
+	// ("wsl:<distro>") with whether each overlaps another record there.
+	PendingWSL(target string) []WSLPending
+	// SettleWSL records the reconcile outcome of jobID's pending WSL record:
+	// committed, or dropped unless keep.
+	SettleWSL(jobID string, outcome ReconcileOutcome, keep bool) error
 	// Commit turns jobID's pending record into a committed one.
 	Commit(jobID string) error
 	// Abort drops jobID's pending record (absent is not an error).
@@ -242,6 +255,20 @@ type Installer struct {
 	// lock is a leaf.
 	inv installedInventory
 
+	// wslRes reserves the space of WSL jobs per distro ("wsl:<key>"), with
+	// the helper's statfs as the free-space lookup (nil without WSL
+	// targets).
+	wslRes *diskspace.Reservations
+	// wslLocks holds one lock per Options.WSLTargets key (fixed after New):
+	// it serialises the reconcile of that distro's pending records and every
+	// job's Begin..rename..Commit there. Taken without mu or installMu held;
+	// under it only the ledger, wslMu and the helper are called.
+	wslLocks map[string]*sync.Mutex
+	// wslMu (a leaf) guards wslLive: the jobs whose pending WSL record this
+	// installer holds (ReconcileWSLPending skips them).
+	wslMu   sync.Mutex
+	wslLive map[string]struct{}
+
 	// Lock order: applyMu, then mu, then a copyJob's mu. installMu,
 	// Reservations' lock, inv.mu and the ledger's lock are leaves: installMu
 	// is never taken while holding mu, and under installMu only the ledger,
@@ -279,6 +306,15 @@ func New(opts Options) (*Installer, error) {
 	in := &Installer{
 		opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
 		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, removing: map[string]chan struct{}{},
+	}
+	in.wslLocks, in.wslLive = map[string]*sync.Mutex{}, map[string]struct{}{}
+	for d, t := range opts.WSLTargets {
+		if t != nil {
+			in.wslLocks[d] = &sync.Mutex{}
+		}
+	}
+	if len(in.wslLocks) > 0 {
+		in.wslRes = diskspace.NewReservations(in.wslFree, func(dir string) string { return dir })
 	}
 	if opts.Ledger == nil {
 		slog.Warn("install: no install ledger; installed packages are not recorded, listed or deletable")

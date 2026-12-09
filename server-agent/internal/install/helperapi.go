@@ -6,7 +6,9 @@ package install
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"op-ai-server-agent/internal/pkgfmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -127,4 +129,69 @@ func VerifySnapshotPackage(ctx context.Context, installDir, rel string, entries 
 	}
 	pkg := filepath.Join(filepath.Clean(installDir), filepath.FromSlash(rel))
 	return verifySnapshot(ctx, pkg, entries, cache.at(pkg), true)
+}
+
+// RemoveInterruptedPackage removes the tree of a scripted install that never
+// committed (no snapshot exists to follow) at rel (slash-separated) inside
+// root, whatever the script left in it: the native reconcile of a pending
+// scripting record (Ledger.removeInterrupted) and the WSL helper's
+// `remove` mode "tree". The steps:
+//
+//  1. every component of rel's parent must be a real directory (Lstat
+//     through root, never followed): a link or a non-directory is
+//     ErrInstalledUnexpectedFile and nothing is touched; a missing one means
+//     nothing can be at rel (found false);
+//  2. rel itself is Lstat'ed: absent is found false; a link or any other
+//     non-directory is removed as such, never followed;
+//  3. a directory is unsealed (owner rwx back on itself, then on every
+//     directory below it, links never followed) and removed with everything
+//     below it through root (RemoveAll does not follow links).
+//
+// It is idempotent. A rel that is not a clean local path, a component that
+// cannot be checked and a removal that fails are copy.io_failed.
+func RemoveInterruptedPackage(root *os.Root, rel string) (found bool, err error) {
+	if !localSlashRel(rel) {
+		return false, errBadPackagePath
+	}
+	if parent := path.Dir(rel); parent != "." {
+		cur := ""
+		for _, part := range strings.Split(parent, "/") {
+			cur = path.Join(cur, part)
+			fi, err := root.Lstat(cur)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				return false, nil
+			case err != nil:
+				return false, &Error{Code: CodeIOFailed, Err: errors.New("the package path could not be checked")}
+			case !fi.IsDir():
+				return false, ErrInstalledUnexpectedFile
+			}
+		}
+	}
+	fi, err := root.Lstat(rel)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, &Error{Code: CodeIOFailed, Err: errors.New("the package path could not be checked")}
+	case !fi.IsDir():
+		if err := root.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return true, &Error{Code: CodeIOFailed, Err: errors.New("the package could not be removed")}
+		}
+		return true, nil
+	}
+	// The package directory first (a script may have left it without any
+	// permission), then everything below it; best effort, RemoveAll reports
+	// what stayed.
+	_ = root.Chmod(rel, fi.Mode().Perm()|0o700)
+	if pkg, err := root.OpenRoot(rel); err == nil {
+		if opened, serr := pkg.Stat("."); serr == nil && os.SameFile(opened, fi) {
+			unsealRoot(pkg)
+		}
+		_ = pkg.Close()
+	}
+	if err := root.RemoveAll(rel); err != nil {
+		return true, &Error{Code: CodeIOFailed, Err: errors.New("the package could not be removed")}
+	}
+	return true, nil
 }

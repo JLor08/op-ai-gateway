@@ -26,6 +26,9 @@ const treeName = "tree"
 // this agent's script settings before anything moves, then runs its script
 // at the final path (installScripted).
 func (in *Installer) runJob(ctx context.Context, st *jobState) (transfer.JobReport, error) {
+	if st.wsl != nil {
+		return in.runWSLJob(ctx, st)
+	}
 	j := st.job
 	tree := path.Join(stagingDir, st.id, treeName)
 	if err := j.recoverTree(tree); err != nil {
@@ -573,6 +576,9 @@ func (in *Installer) beginRecord(st *jobState, abs string, files []RecordFile, d
 		Name: pkg.Name, Version: pkg.Version, Digest: pkgfmt.PackageDigest(digests),
 		Path: abs, Files: files, InstalledAt: in.opts.Now(),
 		Descriptor: desc, Phase: phase,
+	}
+	if st.wsl != nil {
+		rec.Target = wslTargetName(st.wsl)
 	}
 	if err := led.Begin(rec); err != nil {
 		return &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}

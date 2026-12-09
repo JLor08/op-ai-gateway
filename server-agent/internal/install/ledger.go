@@ -402,45 +402,42 @@ func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, change
 // (keep) so a later open retries, except a missing component below an
 // existing install dir: then nothing can be at the final path and the
 // record is dropped (ReconcileDropped), as when the final path itself is
-// absent (the rename never happened). The final path is Lstat'ed: a symlink
-// (or any non-directory) there is removed as such, never followed; a
-// directory is unsealed and removed with everything below it (RemoveAll does
-// not follow links). A removal that fails keeps the record pending.
+// absent (the rename never happened). The removal itself is
+// RemoveInterruptedPackage through an os.Root of the install dir (the WSL
+// helper's remove mode "tree" runs the same function): a symlink (or any
+// non-directory) at the final path is removed as such, never followed; a
+// directory is unsealed and removed with everything below it. A removal
+// that fails keeps the record pending.
 func (l *Ledger) removeInterrupted(p Record, others []Record) (outcome ReconcileOutcome, keep bool) {
 	if l.validatePlace(p) != nil || l.nestsWithAny(p, others) {
 		l.logf("install ledger: an interrupted scripted install was not removed: its path is not one this agent computes, or it overlaps another record; kept pending (job %s)", p.JobID)
 		return ReconcileInterrupted, true
 	}
-	switch err := l.checkParentDirs(p.Path, l.nativeDir(p.Kind)); {
-	case errors.Is(err, errInstallDirUnavailable):
+	dir := filepath.Clean(l.nativeDir(p.Kind))
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 		l.logf("install ledger: an interrupted scripted install was not removed: its install dir is not available; kept pending (job %s)", p.JobID)
 		return ReconcileInterrupted, true
-	case errors.Is(err, ErrInstalledFileMissing):
-		l.logf("install ledger: dropped a pending scripted install that never reached its final path (job %s)", p.JobID)
-		return ReconcileDropped, false
-	case err != nil:
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		l.logf("install ledger: an interrupted scripted install was not removed: its install dir is not available; kept pending (job %s)", p.JobID)
+		return ReconcileInterrupted, true
+	}
+	defer func() { _ = root.Close() }()
+	// validatePlace made p.Path <dir>/<two segments>; ASCII folding keeps
+	// byte lengths, so the remainder is a plain slice.
+	rel := filepath.ToSlash(strings.TrimLeft(p.Path[len(dir):], string(filepath.Separator)))
+	found, err := RemoveInterruptedPackage(root, rel)
+	switch {
+	case errors.Is(err, ErrInstalledUnexpectedFile):
 		l.logf("install ledger: an interrupted scripted install was not removed: a directory on its path is not a real directory; kept pending (job %s)", p.JobID)
 		return ReconcileInterrupted, true
-	}
-	fi, err := os.Lstat(p.Path)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		l.logf("install ledger: dropped a pending scripted install that never reached its final path (job %s)", p.JobID)
-		return ReconcileDropped, false
 	case err != nil:
-		l.logf("install ledger: an interrupted scripted install could not be inspected; kept pending (job %s)", p.JobID)
-		return ReconcileInterrupted, true
-	case !fi.IsDir():
-		err = os.Remove(p.Path)
-	default:
-		if uerr := Unseal(p.Path); uerr != nil {
-			l.logf("install ledger: an interrupted scripted install could not be fully unsealed (job %s): %v", p.JobID, uerr)
-		}
-		err = os.RemoveAll(p.Path)
-	}
-	if err != nil {
 		l.logf("install ledger: an interrupted scripted install could not be removed; kept pending (job %s): %v", p.JobID, err)
 		return ReconcileInterrupted, true
+	case !found:
+		l.logf("install ledger: dropped a pending scripted install that never reached its final path (job %s)", p.JobID)
+		return ReconcileDropped, false
 	}
 	l.logf("install ledger: removed the tree of an interrupted scripted install (job %s)", p.JobID)
 	return ReconcileInterrupted, false
@@ -469,27 +466,6 @@ func (l *Ledger) nativeDir(kind string) string {
 		return l.modDir
 	}
 	return ""
-}
-
-// errInstallDirUnavailable: the install dir itself is missing or not a
-// directory (checkParentDirs).
-var errInstallDirUnavailable = errors.New("the install dir is not available")
-
-// checkParentDirs requires dir to be a directory (followed: operator-trusted;
-// errInstallDirUnavailable otherwise) and every component from it down to
-// p's parent to be a real directory (ErrInstalledFileMissing for a missing
-// one, ErrInstalledUnexpectedFile for one that is not a real directory). p
-// is strictly within dir (caller-checked).
-func (l *Ledger) checkParentDirs(p, dir string) error {
-	base := filepath.Clean(dir)
-	if fi, err := os.Stat(base); err != nil || !fi.IsDir() {
-		return errInstallDirUnavailable
-	}
-	parent := filepath.Dir(p)
-	if len(parent) <= len(base) {
-		return nil // p lies directly in dir
-	}
-	return checkRealDirs(base, strings.TrimLeft(parent[len(base):], string(filepath.Separator)))
 }
 
 // warmCache adds the hashes the reconcile just computed (seed) to the cache,
@@ -1258,7 +1234,9 @@ func (l *Ledger) Pending(jobID string) bool {
 
 // ReconciledAtOpen returns what OpenLedger did with each pending record it
 // found (a copy, keyed by job id): committed after verifying the tree,
-// dropped, or interrupted (a scripted install whose tree was removed). The
+// dropped, or interrupted (a scripted install whose tree was removed). A WSL
+// pending record is settled later, at the first call into its distro
+// (SettleWSL), and reported here from then on. The
 // installer reports a committed job done through its committed record
 // (Committed), which also covers an install whose done report was lost
 // across a restart.
@@ -1270,6 +1248,80 @@ func (l *Ledger) ReconciledAtOpen() map[string]ReconcileOutcome {
 		out[k] = v
 	}
 	return out
+}
+
+// WSLPending is a pending WSL record as the installer settles it with its
+// distro's helper (Installer.ReconcileWSLPending): OpenLedger leaves WSL
+// pending records as they are, since settling them needs the distro.
+type WSLPending struct {
+	Record Record
+	// Overlaps: the record's path equals, lies below or lies above the path
+	// of another record (committed, pending or dormant) of the same target.
+	// Such a record is never settled through the disk.
+	Overlaps bool
+}
+
+// PendingWSL returns the pending records of target ("wsl:<distro>"), by job
+// id, each with whether its path overlaps another record of that target.
+func (l *Ledger) PendingWSL(target string) []WSLPending {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	all := append(append(append(append([]Record(nil), l.records...), l.pending...), l.dormant...), l.dormantP...)
+	var out []WSLPending
+	for _, p := range l.pending {
+		if p.Target == "" || p.Target != target {
+			continue
+		}
+		w := WSLPending{Record: cloneRecord(p)}
+		for _, o := range all {
+			if o.JobID != p.JobID && o.Target == target && linuxPathsNest(o.Path, p.Path) {
+				w.Overlaps = true
+			}
+		}
+		out = append(out, w)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Record.JobID < out[j].Record.JobID })
+	return out
+}
+
+// linuxPathsNest reports whether the clean absolute Linux paths a and b are
+// equal or one lies below the other (compared exactly).
+func linuxPathsNest(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+// SettleWSL records what the installer's reconcile did with jobID's pending
+// WSL record (ReconciledAtOpen then reports it, so a listed job of that id
+// reports its outcome): ReconcileCommitted commits it (its tree verified);
+// any other outcome drops it unless keep (a removal that failed keeps it, so
+// the next reconcile retries). Only a pending WSL record is settled
+// (ErrLedgerNotPending otherwise).
+func (l *Ledger) SettleWSL(jobID string, outcome ReconcileOutcome, keep bool) error {
+	l.mu.Lock()
+	found := false
+	for _, p := range l.pending {
+		if p.JobID == jobID && p.Target != "" {
+			found = true
+		}
+	}
+	l.mu.Unlock()
+	if !found {
+		return ErrLedgerNotPending
+	}
+	var err error
+	switch {
+	case outcome == ReconcileCommitted:
+		err = l.Commit(jobID)
+	case !keep:
+		err = l.Abort(jobID)
+	}
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.reconciled[jobID] = outcome
+	return nil
 }
 
 // Committed returns the committed record of jobID.
