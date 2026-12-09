@@ -35,6 +35,10 @@ import (
 // stagingDir is the per-install-dir directory every job stages below.
 const stagingDir = ".staging"
 
+// StagingDir is stagingDir for the install helper, whose WSL root has the
+// same layout.
+const StagingDir = stagingDir
+
 const (
 	defaultRetryBudget   = 5 * time.Minute
 	defaultMaxConcurrent = 2

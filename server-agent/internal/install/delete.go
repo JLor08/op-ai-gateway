@@ -552,29 +552,12 @@ func removeSnapshotEntry(x *exactNames, e SnapshotEntry, realDirs map[string]boo
 	if !filepath.IsLocal(filepath.FromSlash(e.Path)) {
 		return nil // never a snapshot the ledger accepts; touch nothing
 	}
-	parts := strings.Split(e.Path, "/")
-	cur := ""
-	for _, part := range parts[:len(parts)-1] {
-		if cur == "" {
-			cur = part
-		} else {
-			cur = path.Join(cur, part)
-		}
-		if ok, seen := realDirs[cur]; seen {
-			if !ok {
-				return nil
-			}
-			continue
-		}
-		_, err := x.entry(cur, true)
-		if errors.Is(err, errNotOurs) {
-			realDirs[cur] = false
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		realDirs[cur] = true
+	ours, err := snapshotParentsReal(x, e.Path, realDirs)
+	if err != nil {
+		return err
+	}
+	if !ours {
+		return nil
 	}
 	hit, err := x.has(path.Dir(e.Path), path.Base(e.Path))
 	if err != nil {
@@ -590,7 +573,47 @@ func removeSnapshotEntry(x *exactNames, e SnapshotEntry, realDirs map[string]boo
 	if err != nil {
 		return err
 	}
-	m := fi.Mode()
+	return removeSnapshotLeaf(x, e, fi.Mode())
+}
+
+// snapshotParentsReal reports whether every directory component above the
+// snapshot path p is a real directory under its recorded name inside
+// x.root, consulting and filling realDirs (see removeSnapshotEntry). false
+// with a nil error: a component is not ours (nothing is removed); an error:
+// a component could not be checked.
+func snapshotParentsReal(x *exactNames, p string, realDirs map[string]bool) (bool, error) {
+	parts := strings.Split(p, "/")
+	cur := ""
+	for _, part := range parts[:len(parts)-1] {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = path.Join(cur, part)
+		}
+		if ok, seen := realDirs[cur]; seen {
+			if !ok {
+				return false, nil
+			}
+			continue
+		}
+		_, err := x.entry(cur, true)
+		if errors.Is(err, errNotOurs) {
+			realDirs[cur] = false
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		realDirs[cur] = true
+	}
+	return true, nil
+}
+
+// removeSnapshotLeaf removes the leaf of the snapshot entry e, whose Lstat
+// mode is m, when it is still of the recorded type: a file or symlink is
+// removed (already gone is not an error); a directory is removed only when
+// empty (a failure is harmless); anything else is left as it is.
+func removeSnapshotLeaf(x *exactNames, e SnapshotEntry, m fs.FileMode) error {
 	switch e.Type {
 	case EntryFile:
 		if !m.IsRegular() {

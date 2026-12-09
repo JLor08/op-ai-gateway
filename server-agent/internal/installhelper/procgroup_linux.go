@@ -129,6 +129,13 @@ func groupAlive(rec scriptRecord) (bool, error) {
 			return true, nil
 		}
 	}
+	return groupMemberAlive(rec)
+}
+
+// groupMemberAlive is groupAlive with the leader reaped (or a zombie): it
+// scans /proc for a live member of the recorded group in the recorded
+// session that started no earlier than the leader.
+func groupMemberAlive(rec scriptRecord) (bool, error) {
 	d, err := os.Open(procRoot)
 	if err != nil {
 		return false, err

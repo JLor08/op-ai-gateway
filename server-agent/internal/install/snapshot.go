@@ -198,36 +198,9 @@ func takeSnapshot(ctx context.Context, root string, cache fileHashCache) ([]Snap
 		if len(out) >= maxSnapshotEntries {
 			return ErrSnapshotTooLarge
 		}
-		fi, err := os.Lstat(p)
+		e, err := snapshotEntryAt(root, p, cache)
 		if err != nil {
 			return err
-		}
-		e := SnapshotEntry{Path: relSlash(root, p), Mode: uint32(fi.Mode().Perm())}
-		switch m := fi.Mode(); {
-		case m.IsDir():
-			e.Type = EntryDir
-		case m&fs.ModeSymlink != 0:
-			e.Type = EntrySymlink
-			if e.Link, err = os.Readlink(p); err != nil {
-				return err
-			}
-		case m.IsRegular():
-			e.Type = EntryFile
-			if sum, ok := cache.lookup(p, fi); ok {
-				e.Size, e.SHA256 = fi.Size(), sum
-				break
-			}
-			sum, n, err := hashFile(p)
-			if err != nil {
-				return err
-			}
-			if n != fi.Size() {
-				return fmt.Errorf("install: %s changed while it was hashed", e.Path)
-			}
-			cache.store(p, fi, sum)
-			e.Size, e.SHA256 = n, sum
-		default:
-			return ErrInstalledUnexpectedFile
 		}
 		out = append(out, e)
 		return nil
@@ -237,6 +210,52 @@ func takeSnapshot(ctx context.Context, root string, cache fileHashCache) ([]Snap
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
+}
+
+// snapshotEntryAt records the node p below root for takeSnapshot, without
+// following a link. A special file refuses with ErrInstalledUnexpectedFile.
+func snapshotEntryAt(root, p string, cache fileHashCache) (SnapshotEntry, error) {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return SnapshotEntry{}, err
+	}
+	e := SnapshotEntry{Path: relSlash(root, p), Mode: uint32(fi.Mode().Perm())}
+	switch m := fi.Mode(); {
+	case m.IsDir():
+		e.Type = EntryDir
+	case m&fs.ModeSymlink != 0:
+		e.Type = EntrySymlink
+		if e.Link, err = os.Readlink(p); err != nil {
+			return SnapshotEntry{}, err
+		}
+	case m.IsRegular():
+		e.Type = EntryFile
+		if e.Size, e.SHA256, err = snapshotFileHash(p, e.Path, fi, cache); err != nil {
+			return SnapshotEntry{}, err
+		}
+	default:
+		return SnapshotEntry{}, ErrInstalledUnexpectedFile
+	}
+	return e, nil
+}
+
+// snapshotFileHash returns the size and SHA-256 of the regular file p (rel
+// is its snapshot path, for the error): from cache when it holds for the
+// file now on disk, otherwise hashed and stored. A file whose size changed
+// while it was hashed is an error.
+func snapshotFileHash(p, rel string, fi os.FileInfo, cache fileHashCache) (int64, string, error) {
+	if sum, ok := cache.lookup(p, fi); ok {
+		return fi.Size(), sum, nil
+	}
+	sum, n, err := hashFile(p)
+	if err != nil {
+		return 0, "", err
+	}
+	if n != fi.Size() {
+		return 0, "", fmt.Errorf("install: %s changed while it was hashed", rel)
+	}
+	cache.store(p, fi, sum)
+	return n, sum, nil
 }
 
 // SnapshotDigest is the lowercase hex SHA-256 over the entries sorted by
@@ -322,44 +341,70 @@ func prepareSnapshot(entries []SnapshotEntry) *preparedSnapshot {
 
 // verifyPrepared is verifySnapshot over a prepared snapshot.
 func verifyPrepared(ctx context.Context, root string, snap *preparedSnapshot, cache fileHashCache, hash bool) error {
-	cache = cacheOrNone(cache)
-	seen := make(map[string]struct{}, len(snap.sorted))
+	v := &snapshotVerifier{
+		root:  root,
+		snap:  snap,
+		cache: cacheOrNone(cache),
+		hash:  hash,
+		seen:  make(map[string]struct{}, len(snap.sorted)),
+	}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
-		if err != nil {
-			if p == root && errors.Is(err, fs.ErrNotExist) {
-				return ErrInstalledFileMissing
-			}
-			return ErrInstalledFileChanged
-		}
-		if p == root {
-			if !d.IsDir() {
-				return ErrInstalledUnexpectedFile
-			}
-			return nil
-		}
-		rel := relSlash(root, p)
-		e, ok := snap.byPath[rel]
-		if !ok {
-			return ErrInstalledUnexpectedFile
-		}
-		seen[rel] = struct{}{}
-		fi, err := os.Lstat(p)
-		if err != nil {
-			return ErrInstalledFileChanged
-		}
-		return verifyEntry(p, e, fi, cache, hash)
+		return v.visit(p, d, err)
 	})
 	if err != nil {
 		return err
 	}
-	// Anything recorded and not seen is gone. Entries are checked in Path
-	// order so the reported class is deterministic: a missing symlink is
-	// "link changed", any other missing entry "file missing".
-	for _, e := range snap.sorted {
-		if _, ok := seen[e.Path]; !ok {
+	return v.firstMissing()
+}
+
+// snapshotVerifier holds the state of one verifyPrepared walk: the paths
+// seen so far, and how files are checked.
+type snapshotVerifier struct {
+	root  string
+	snap  *preparedSnapshot
+	cache fileHashCache
+	hash  bool
+	seen  map[string]struct{}
+}
+
+// visit checks one node of the walk (the WalkDir callback after the
+// context check).
+func (v *snapshotVerifier) visit(p string, d fs.DirEntry, err error) error {
+	if err != nil {
+		if p == v.root && errors.Is(err, fs.ErrNotExist) {
+			return ErrInstalledFileMissing
+		}
+		return ErrInstalledFileChanged
+	}
+	if p == v.root {
+		if !d.IsDir() {
+			return ErrInstalledUnexpectedFile
+		}
+		return nil
+	}
+	rel := relSlash(v.root, p)
+	e, ok := v.snap.byPath[rel]
+	if !ok {
+		return ErrInstalledUnexpectedFile
+	}
+	v.seen[rel] = struct{}{}
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return ErrInstalledFileChanged
+	}
+	return verifyEntry(p, e, fi, v.cache, v.hash)
+}
+
+// firstMissing reports the first recorded entry the walk did not see:
+// anything recorded and not seen is gone. Entries are checked in Path
+// order so the reported class is deterministic: a missing symlink is
+// "link changed", any other missing entry "file missing".
+func (v *snapshotVerifier) firstMissing() error {
+	for _, e := range v.snap.sorted {
+		if _, ok := v.seen[e.Path]; !ok {
 			if e.Type == EntrySymlink {
 				return ErrInstalledLinkChanged
 			}
@@ -389,27 +434,36 @@ func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache,
 		}
 		return nil
 	case EntryFile:
-		if !m.IsRegular() || uint32(m.Perm()) != e.Mode || fi.Size() != e.Size {
-			return ErrInstalledFileChanged
-		}
-		if sum, ok := cache.lookup(p, fi); ok {
-			if sum != e.SHA256 {
-				return ErrInstalledFileChanged
-			}
-			return nil
-		}
-		if !hash {
-			return ErrVerificationCold
-		}
-		sum, n, err := hashFile(p)
-		if err != nil || n != e.Size {
-			return ErrInstalledFileChanged
-		}
-		cache.store(p, fi, sum)
+		return verifyFileEntry(p, e, fi, cache, hash)
+	}
+	return ErrInstalledFileChanged
+}
+
+// verifyFileEntry is verifyEntry for a recorded regular file: the node must
+// still be a regular file with the recorded permission bits, size and
+// SHA-256. The hash comes from cache while it holds; otherwise, without
+// hash, the result is ErrVerificationCold.
+func verifyFileEntry(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache, hash bool) error {
+	m := fi.Mode()
+	if !m.IsRegular() || uint32(m.Perm()) != e.Mode || fi.Size() != e.Size {
+		return ErrInstalledFileChanged
+	}
+	if sum, ok := cache.lookup(p, fi); ok {
 		if sum != e.SHA256 {
 			return ErrInstalledFileChanged
 		}
 		return nil
 	}
-	return ErrInstalledFileChanged
+	if !hash {
+		return ErrVerificationCold
+	}
+	sum, n, err := hashFile(p)
+	if err != nil || n != e.Size {
+		return ErrInstalledFileChanged
+	}
+	cache.store(p, fi, sum)
+	if sum != e.SHA256 {
+		return ErrInstalledFileChanged
+	}
+	return nil
 }

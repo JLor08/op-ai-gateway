@@ -308,7 +308,7 @@ func cmdStagingList(o *opts, _ io.Reader) (answer, error) {
 	}
 	defer root.Close()
 	jobs := []string{}
-	fi, err := root.Lstat(".staging")
+	fi, err := root.Lstat(install.StagingDir)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return answer{"jobs": jobs}, nil
@@ -317,7 +317,7 @@ func cmdStagingList(o *opts, _ io.Reader) (answer, error) {
 	case !fi.IsDir():
 		return nil, fail(CodeBadPath)
 	}
-	d, err := root.Open(".staging")
+	d, err := root.Open(install.StagingDir)
 	if err != nil {
 		return nil, fail(install.CodeIOFailed)
 	}
@@ -367,21 +367,8 @@ func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
 		return nil, err
 	}
 	defer root.Close()
-	if err := checkJob(o.job); err != nil {
+	if err := checkRunScriptArgs(o); err != nil {
 		return nil, err
-	}
-	kind, err := checkRel(o.rel)
-	if err != nil {
-		return nil, err
-	}
-	if kind != pkgfmt.KindBinary {
-		return nil, fail(CodeBadPath)
-	}
-	if !pkgfmt.ValidDescriptorPath(o.script) {
-		return nil, fail(CodeBadPath)
-	}
-	if o.timeout <= 0 || o.timeout > maxScriptTimeout {
-		return nil, fail(CodeBadArgs)
 	}
 	dir := filepath.Join(o.root, filepath.FromSlash(o.rel))
 	segs := strings.Split(o.rel, "/") // binaries/<name>/<version> (checkRel)
@@ -420,6 +407,35 @@ func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
 	if err == nil {
 		return answer{"exit": 0, "log": log.String()}, nil
 	}
+	return nil, runScriptFailure(root, staging, err, log)
+}
+
+// checkRunScriptArgs checks run-script's --job, --rel (a binary package),
+// --script and --timeout, in this order.
+func checkRunScriptArgs(o *opts) error {
+	if err := checkJob(o.job); err != nil {
+		return err
+	}
+	kind, err := checkRel(o.rel)
+	if err != nil {
+		return err
+	}
+	if kind != pkgfmt.KindBinary {
+		return fail(CodeBadPath)
+	}
+	if !pkgfmt.ValidDescriptorPath(o.script) {
+		return fail(CodeBadPath)
+	}
+	if o.timeout <= 0 || o.timeout > maxScriptTimeout {
+		return fail(CodeBadArgs)
+	}
+	return nil
+}
+
+// runScriptFailure is run-script's failure answer for the RunScript error
+// err: the shell's exit status (-1 when it did not exit by itself), the log,
+// and helper.cancelled for any cancel.
+func runScriptFailure(root *os.Root, staging string, err error, log *install.TailBuffer) *failure {
 	exit := -1
 	if ee, ok := errors.AsType[*install.ScriptExitError](err); ok {
 		exit = ee.Code
@@ -430,24 +446,15 @@ func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, errCancelMarked) || cancelRequested(root, staging) {
 		code = CodeCancelled
 	}
-	return nil, &failure{code: code, extra: answer{"exit": exit, "log": log.String()}}
+	return &failure{code: code, extra: answer{"exit": exit, "log": log.String()}}
 }
 
 // scriptEnv builds the script environment of the package name/version at
 // dir from the --env values (see cmdRunScript).
 func scriptEnv(dir, name, version string, given []string) ([]string, error) {
-	vals := map[string]string{}
-	for _, kv := range given {
-		k, v, ok := strings.Cut(kv, "=")
-		if _, dup := vals[k]; !ok || dup {
-			return nil, fail(CodeBadArgs)
-		}
-		vals[k] = v
-	}
-	for _, k := range requiredScriptEnv {
-		if _, ok := vals[k]; !ok {
-			return nil, fail(CodeBadArgs)
-		}
+	vals, err := scriptEnvValues(given)
+	if err != nil {
+		return nil, err
 	}
 	if vals["OP_PACKAGE_NAME"] != name || vals["OP_PACKAGE_VERSION"] != version {
 		return nil, fail(CodeBadArgs)
@@ -468,6 +475,25 @@ func scriptEnv(dir, name, version string, given []string) ([]string, error) {
 		}
 	}
 	return env, nil
+}
+
+// scriptEnvValues parses the --env K=V values: each must hold a "=" and name
+// a variable once, and every requiredScriptEnv name must be set.
+func scriptEnvValues(given []string) (map[string]string, error) {
+	vals := map[string]string{}
+	for _, kv := range given {
+		k, v, ok := strings.Cut(kv, "=")
+		if _, dup := vals[k]; !ok || dup {
+			return nil, fail(CodeBadArgs)
+		}
+		vals[k] = v
+	}
+	for _, k := range requiredScriptEnv {
+		if _, ok := vals[k]; !ok {
+			return nil, fail(CodeBadArgs)
+		}
+	}
+	return vals, nil
 }
 
 // cmdSealSnapshot: --root --rel and --entrypoint <path> (repeatable).
@@ -598,20 +624,32 @@ func cmdRemove(o *opts, stdin io.Reader) (answer, error) {
 	}
 	defer root.Close()
 	if o.staging {
-		if o.rel != "" {
-			return nil, fail(CodeBadArgs)
-		}
-		if err := checkJob(o.job); err != nil {
-			return nil, err
-		}
-		if err := realDirsOrAbsent(root, ".staging"); err != nil {
-			return nil, err
-		}
-		if err := root.RemoveAll(stagingRel(o.job)); err != nil {
-			return nil, fail(install.CodeIOFailed)
-		}
-		return answer{}, nil
+		return removeStaging(root, o)
 	}
+	return removePackage(root, o, stdin)
+}
+
+// removeStaging is remove --staging --job: it removes <root>/.staging/<job>
+// (idempotent) once .staging is a real directory or absent.
+func removeStaging(root *os.Root, o *opts) (answer, error) {
+	if o.rel != "" {
+		return nil, fail(CodeBadArgs)
+	}
+	if err := checkJob(o.job); err != nil {
+		return nil, err
+	}
+	if err := realDirsOrAbsent(root, install.StagingDir); err != nil {
+		return nil, err
+	}
+	if err := root.RemoveAll(stagingRel(o.job)); err != nil {
+		return nil, fail(install.CodeIOFailed)
+	}
+	return answer{}, nil
+}
+
+// removePackage is remove --rel: it removes the package at <root>/<rel> as
+// its header's mode says (see cmdRemove).
+func removePackage(root *os.Root, o *opts, stdin io.Reader) (answer, error) {
 	if o.job != "" {
 		return nil, fail(CodeBadArgs)
 	}

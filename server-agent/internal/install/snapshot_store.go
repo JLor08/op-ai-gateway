@@ -174,32 +174,40 @@ func ValidSnapshotEntries(entries []SnapshotEntry) bool {
 	}
 	seen := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
-		if e.Path == "" || e.Path == "." || strings.ContainsRune(e.Path, '\\') || path.Clean(e.Path) != e.Path ||
-			!filepath.IsLocal(filepath.FromSlash(e.Path)) || e.Mode&^0o777 != 0 {
+		if !validSnapshotPath(e) {
 			return false
 		}
 		if _, dup := seen[e.Path]; dup {
 			return false
 		}
 		seen[e.Path] = struct{}{}
-		switch e.Type {
-		case EntryDir:
-			if e.Size != 0 || e.SHA256 != "" || e.Link != "" {
-				return false
-			}
-		case EntryFile:
-			if e.Size < 0 || !pkgfmt.ValidSHA256(e.SHA256) || e.Link != "" {
-				return false
-			}
-		case EntrySymlink:
-			if e.Link == "" || e.Size != 0 || e.SHA256 != "" {
-				return false
-			}
-		default:
+		if !validSnapshotTypeFields(e) {
 			return false
 		}
 	}
 	return true
+}
+
+// validSnapshotPath checks that e's path is a clean, local, slash-separated
+// path and that its mode holds permission bits only.
+func validSnapshotPath(e SnapshotEntry) bool {
+	return e.Path != "" && e.Path != "." && !strings.ContainsRune(e.Path, '\\') && path.Clean(e.Path) == e.Path &&
+		filepath.IsLocal(filepath.FromSlash(e.Path)) && e.Mode&^0o777 == 0
+}
+
+// validSnapshotTypeFields checks that e is of a known type with exactly the
+// fields that type needs.
+func validSnapshotTypeFields(e SnapshotEntry) bool {
+	switch e.Type {
+	case EntryDir:
+		return e.Size == 0 && e.SHA256 == "" && e.Link == ""
+	case EntryFile:
+		return e.Size >= 0 && pkgfmt.ValidSHA256(e.SHA256) && e.Link == ""
+	case EntrySymlink:
+		return e.Link != "" && e.Size == 0 && e.SHA256 == ""
+	default:
+		return false
+	}
 }
 
 // snapshotEntryPoint returns the RecordFile form of the snapshot entry at rel

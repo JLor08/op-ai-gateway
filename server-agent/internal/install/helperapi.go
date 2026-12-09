@@ -156,20 +156,8 @@ func RemoveInterruptedPackage(root *os.Root, rel string, logf func(string, ...an
 	if !localSlashRel(rel) {
 		return false, errBadPackagePath
 	}
-	if parent := path.Dir(rel); parent != "." {
-		cur := ""
-		for _, part := range strings.Split(parent, "/") {
-			cur = path.Join(cur, part)
-			fi, err := root.Lstat(cur)
-			switch {
-			case errors.Is(err, fs.ErrNotExist):
-				return false, nil
-			case err != nil:
-				return false, &Error{Code: CodeIOFailed, Err: errors.New("the package path could not be checked")}
-			case !fi.IsDir():
-				return false, ErrInstalledUnexpectedFile
-			}
-		}
+	if present, err := interruptedParentsReal(root, rel); err != nil || !present {
+		return false, err
 	}
 	fi, err := root.Lstat(rel)
 	switch {
@@ -186,15 +174,7 @@ func RemoveInterruptedPackage(root *os.Root, rel string, logf func(string, ...an
 	// The package directory first (a script may have left it without any
 	// permission), then everything below it; best effort, RemoveAll reports
 	// what stayed.
-	uerr := root.Chmod(rel, fi.Mode().Perm()|0o700)
-	if pkg, err := root.OpenRoot(rel); err != nil {
-		uerr = errors.Join(uerr, err)
-	} else {
-		if opened, serr := pkg.Stat("."); serr == nil && os.SameFile(opened, fi) {
-			uerr = errors.Join(uerr, unsealRootErr(pkg))
-		}
-		_ = pkg.Close()
-	}
+	uerr := unsealInterruptedPackage(root, rel, fi)
 	if uerr != nil && logf != nil {
 		logf("the package could not be fully unsealed: %v", stripPathErr(uerr))
 	}
@@ -202,6 +182,50 @@ func RemoveInterruptedPackage(root *os.Root, rel string, logf func(string, ...an
 		return true, &Error{Code: CodeIOFailed, Err: errors.New("the package could not be removed")}
 	}
 	return true, nil
+}
+
+// interruptedParentsReal is step 1 of RemoveInterruptedPackage: it reports
+// whether every component of rel's parent is a real directory (Lstat through
+// root, never followed). A missing component is false with a nil error
+// (nothing can be at rel); a link or a non-directory is
+// ErrInstalledUnexpectedFile; a component that cannot be checked is
+// copy.io_failed.
+func interruptedParentsReal(root *os.Root, rel string) (bool, error) {
+	parent := path.Dir(rel)
+	if parent == "." {
+		return true, nil
+	}
+	cur := ""
+	for _, part := range strings.Split(parent, "/") {
+		cur = path.Join(cur, part)
+		fi, err := root.Lstat(cur)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return false, nil
+		case err != nil:
+			return false, &Error{Code: CodeIOFailed, Err: errors.New("the package path could not be checked")}
+		case !fi.IsDir():
+			return false, ErrInstalledUnexpectedFile
+		}
+	}
+	return true, nil
+}
+
+// unsealInterruptedPackage is step 3's unseal of RemoveInterruptedPackage:
+// owner rwx back on the package directory rel (whose checked Lstat is fi),
+// then on every directory below it when the opened directory is still fi.
+// Best effort: it returns every error it met, joined.
+func unsealInterruptedPackage(root *os.Root, rel string, fi fs.FileInfo) error {
+	uerr := root.Chmod(rel, fi.Mode().Perm()|0o700)
+	pkg, err := root.OpenRoot(rel)
+	if err != nil {
+		return errors.Join(uerr, err)
+	}
+	if opened, serr := pkg.Stat("."); serr == nil && os.SameFile(opened, fi) {
+		uerr = errors.Join(uerr, unsealRootErr(pkg))
+	}
+	_ = pkg.Close()
+	return uerr
 }
 
 // stripPathErr is err without the paths os errors carry (a log line may

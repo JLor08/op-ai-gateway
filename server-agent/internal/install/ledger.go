@@ -937,31 +937,54 @@ func (l *Ledger) snapshotJobsLocked() map[string]struct{} {
 //
 // Caller holds mu (or is the constructor).
 func (l *Ledger) entrypointFilesLocked(r Record) []RecordFile {
-	var out []RecordFile
 	switch {
 	case r.SnapshotDigest != "":
-		snap := l.snapshots[r.JobID]
-		if r.Descriptor == nil || snap == nil {
-			return nil
-		}
-		for _, ep := range r.Descriptor.Entrypoints {
-			if f, ok := snapshotEntryPoint(snap, ep); ok {
-				out = append(out, f)
-			}
-		}
+		return l.snapshotEntrypointFilesLocked(r)
 	case r.Descriptor != nil:
-		for _, ep := range r.Descriptor.Entrypoints {
-			for _, f := range r.Files {
-				if f.RelPath == ep && f.Executable {
-					out = append(out, f)
-				}
-			}
-		}
+		return declaredEntrypointFiles(r)
 	default:
+		return executableRecordFiles(r)
+	}
+}
+
+// snapshotEntrypointFilesLocked is entrypointFilesLocked for a snapshot
+// record: each descriptor entry point that its snapshot holds as a regular
+// file with an execute bit. Caller holds mu (or is the constructor).
+func (l *Ledger) snapshotEntrypointFilesLocked(r Record) []RecordFile {
+	snap := l.snapshots[r.JobID]
+	if r.Descriptor == nil || snap == nil {
+		return nil
+	}
+	var out []RecordFile
+	for _, ep := range r.Descriptor.Entrypoints {
+		if f, ok := snapshotEntryPoint(snap, ep); ok {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// declaredEntrypointFiles is entrypointFilesLocked for a record with a
+// descriptor: each declared entry point that is an executable file of r.
+func declaredEntrypointFiles(r Record) []RecordFile {
+	var out []RecordFile
+	for _, ep := range r.Descriptor.Entrypoints {
 		for _, f := range r.Files {
-			if f.Executable {
+			if f.RelPath == ep && f.Executable {
 				out = append(out, f)
 			}
+		}
+	}
+	return out
+}
+
+// executableRecordFiles is entrypointFilesLocked for a record without a
+// descriptor: every executable file (the legacy rule).
+func executableRecordFiles(r Record) []RecordFile {
+	var out []RecordFile
+	for _, f := range r.Files {
+		if f.Executable {
+			out = append(out, f)
 		}
 	}
 	return out
@@ -1167,28 +1190,7 @@ func (l *Ledger) SetSnapshot(jobID string, entries []SnapshotEntry) error {
 		return snapshotWriteErr(err)
 	}
 	err := l.mutateThen(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
-		for i := range ps {
-			if ps[i].JobID != jobID {
-				continue
-			}
-			r := ps[i]
-			r.SnapshotDigest = digest
-			if err := l.validate(r, true); err != nil {
-				return nil, nil, err
-			}
-			// Snapshot files are named by job id; on a case-insensitive
-			// volume two ids that fold together would share one.
-			for _, set := range [][]Record{rs, ps, l.dormant, l.dormantP} {
-				for _, o := range set {
-					if o.JobID != jobID && o.SnapshotDigest != "" && strings.EqualFold(o.JobID, jobID) {
-						return nil, nil, ErrLedgerConflict
-					}
-				}
-			}
-			ps[i] = r
-			return rs, ps, nil
-		}
-		return nil, nil, ErrLedgerNotPending
+		return l.withSnapshotDigestLocked(jobID, digest, rs, ps)
 	}, func() {
 		l.snapshots[jobID] = entries
 		delete(l.snapPrep, jobID) // never a prepared form of another snapshot
@@ -1199,6 +1201,45 @@ func (l *Ledger) SetSnapshot(jobID string, entries []SnapshotEntry) error {
 		}
 	}
 	return err
+}
+
+// withSnapshotDigestLocked is SetSnapshot's mutate fn: it sets digest on
+// jobID's pending record in ps after validating it and refusing an id that
+// folds together with another snapshot holder. Runs inside mutateThen, so
+// the caller holds mu.
+func (l *Ledger) withSnapshotDigestLocked(jobID, digest string, rs, ps []Record) ([]Record, []Record, error) {
+	for i := range ps {
+		if ps[i].JobID != jobID {
+			continue
+		}
+		r := ps[i]
+		r.SnapshotDigest = digest
+		if err := l.validate(r, true); err != nil {
+			return nil, nil, err
+		}
+		if l.snapshotIDFoldsLocked(jobID, rs, ps) {
+			return nil, nil, ErrLedgerConflict
+		}
+		ps[i] = r
+		return rs, ps, nil
+	}
+	return nil, nil, ErrLedgerNotPending
+}
+
+// snapshotIDFoldsLocked reports whether another record of rs, ps or the
+// dormant sets holds a snapshot under an id that folds together with jobID.
+// Snapshot files are named by job id; on a case-insensitive volume two ids
+// that fold together would share one. Runs inside a mutate fn, so the caller
+// holds mu (it reads l.dormant and l.dormantP).
+func (l *Ledger) snapshotIDFoldsLocked(jobID string, rs, ps []Record) bool {
+	for _, set := range [][]Record{rs, ps, l.dormant, l.dormantP} {
+		for _, o := range set {
+			if o.JobID != jobID && o.SnapshotDigest != "" && strings.EqualFold(o.JobID, jobID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // holdsSnapshot reports whether any record of jobID still holds a
@@ -1980,30 +2021,40 @@ func (l *Ledger) Reverify(ctx context.Context) {
 		if l.isDeleting(rec.JobID) {
 			continue
 		}
-		gen := l.freshGenOf(rec.JobID)
-		seen := l.entrypointStats(rec)
-		at := time.Now()
-		err := l.verifySnapshotRecord(ctx, rec, true)
-		if ctx.Err() != nil {
+		if !l.reverifyNativeRecord(ctx, rec) {
 			return
 		}
-		// A verified tree seeds the fresh results of its entry points (a
-		// start within the runtime's freshness window needs no check of its
-		// own); a failed one drops them.
-		if err == nil {
-			l.storeFresh(rec.JobID, gen, seen, at, time.Now())
-		} else {
-			l.dropFresh(rec.JobID)
-		}
-		digest := rec.SnapshotDigest
-		if err != nil {
-			digest = l.diskDigest(ctx, rec)
-			if ctx.Err() != nil {
-				return
-			}
-		}
-		l.storeVerification(rec, at, err, digest, true)
 	}
+}
+
+// reverifyNativeRecord re-checks one committed native snapshot record for
+// Reverify and stores the result. It reports false when ctx was cancelled
+// mid-check (nothing is stored then and Reverify stops).
+func (l *Ledger) reverifyNativeRecord(ctx context.Context, rec Record) bool {
+	gen := l.freshGenOf(rec.JobID)
+	seen := l.entrypointStats(rec)
+	at := time.Now()
+	err := l.verifySnapshotRecord(ctx, rec, true)
+	if ctx.Err() != nil {
+		return false
+	}
+	// A verified tree seeds the fresh results of its entry points (a
+	// start within the runtime's freshness window needs no check of its
+	// own); a failed one drops them.
+	if err == nil {
+		l.storeFresh(rec.JobID, gen, seen, at, time.Now())
+	} else {
+		l.dropFresh(rec.JobID)
+	}
+	digest := rec.SnapshotDigest
+	if err != nil {
+		digest = l.diskDigest(ctx, rec)
+		if ctx.Err() != nil {
+			return false
+		}
+	}
+	l.storeVerification(rec, at, err, digest, true)
+	return true
 }
 
 // diskDigest is the snapshot digest of rec's tree as it is on disk, or ""

@@ -535,25 +535,33 @@ func (sc *binaryScan) addInstalledWSL(inst installedEntries, seen map[string]boo
 		if !ok {
 			continue
 		}
-		if !w.usable() {
-			sc.addRefused(p, lp)
-			continue
-		}
-		pr := w.prober(distro)
-		switch {
-		case pr == nil && inst.installedWSL != nil && inst.installedWSL(distro, lp):
-			if !sc.add(p, lp, nil) {
-				return false
-			}
-		case pr != nil && inst.verifyWSL != nil && inst.verifyWSL(sc.ctx, distro, lp):
-			if !sc.add(p, lp, pr) {
-				return false
-			}
-		default:
-			sc.addRefused(p, lp)
+		if !sc.addInstalledWSLEntry(inst, w, p, distro, lp) {
+			return false
 		}
 	}
 	return true
+}
+
+// addInstalledWSLEntry lists one installed WSL entry point p (lp in distro)
+// for addInstalledWSL: refused without a usable WSL configuration; for a
+// running distro checked and then probed; for a stopped one listed with its
+// last good version while installedWSL holds; unallowed otherwise. It
+// reports false when the scan is to end.
+func (sc *binaryScan) addInstalledWSLEntry(inst installedEntries, w *wslProbes, p, distro, lp string) bool {
+	if !w.usable() {
+		sc.addRefused(p, lp)
+		return true
+	}
+	pr := w.prober(distro)
+	switch {
+	case pr == nil && inst.installedWSL != nil && inst.installedWSL(distro, lp):
+		return sc.add(p, lp, nil)
+	case pr != nil && inst.verifyWSL != nil && inst.verifyWSL(sc.ctx, distro, lp):
+		return sc.add(p, lp, pr)
+	default:
+		sc.addRefused(p, lp)
+		return true
+	}
 }
 
 // addRefused lists entry unallowed and never run (target is its path in

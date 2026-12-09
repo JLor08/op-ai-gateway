@@ -196,7 +196,7 @@ func checkRel(rel string) (kind string, err error) {
 }
 
 // stagingRel is a job's staging directory inside the root, as natively.
-func stagingRel(job string) string { return path.Join(".staging", job) }
+func stagingRel(job string) string { return path.Join(install.StagingDir, job) }
 
 // checkPackageDir requires every component of rel below root to be a real
 // directory (install.CheckPackageDirs, the ledger's own check): a link or a

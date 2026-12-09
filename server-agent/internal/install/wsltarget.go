@@ -302,39 +302,15 @@ func helperMissing(err error) bool {
 //     CodeWSLHelperUnavailable. When ctx ends the runner closes stdin, then
 //     kills wsl.exe after its grace, and Call's error wraps ctx.Err().
 func (t *WSLTarget) Call(ctx context.Context, cmd string, args []string, header any, payload io.Reader, out any) error {
-	for _, a := range args {
-		if a == "--root" || a == "-root" || strings.HasPrefix(a, "--root=") || strings.HasPrefix(a, "-root=") {
-			return fmt.Errorf("install: WSL helper %s: the root is the configured one, never an argument", cmd)
-		}
+	if err := t.checkCallArgs(cmd, args); err != nil {
+		return err
 	}
-	if !LinuxCanonicalAbs(t.Root) || t.Root == "/" {
-		return fmt.Errorf("install: WSL helper %s: the configured root is not a clean absolute Linux path other than /", cmd)
-	}
-	var stdin io.Reader
 	src := &payloadReader{r: payload}
-	switch {
-	case header != nil:
-		raw, err := json.Marshal(header)
-		if err != nil {
-			return fmt.Errorf("install: WSL helper %s header: %w", cmd, err)
-		}
-		if len(raw) > wslHeaderMax {
-			code := CodeInvalidJob
-			if cmd == "verify" || cmd == "remove" {
-				code = CodeSnapshotTooLarge
-			}
-			return &Error{Code: code, Err: fmt.Errorf("WSL helper %s header is %d bytes", cmd, len(raw))}
-		}
-		frame := binary.BigEndian.AppendUint32(nil, uint32(len(raw))) //nolint:gosec // bounded by HelperHeaderMax above
-		readers := []io.Reader{bytes.NewReader(frame), bytes.NewReader(raw)}
-		if payload != nil {
-			readers = append(readers, src)
-		}
-		stdin = io.MultiReader(readers...)
-	case payload != nil:
-		return fmt.Errorf("install: WSL helper %s: a payload needs a header", cmd)
+	stdin, err := wslCallStdin(cmd, header, payload, src)
+	if err != nil {
+		return err
 	}
-	err := t.call(ctx, cmd, true, args, stdin, out)
+	err = t.call(ctx, cmd, true, args, stdin, out)
 	reading, readErr := src.detach()
 	var stuck interface{ StdinStuck() bool }
 	switch {
@@ -348,6 +324,52 @@ func (t *WSLTarget) Call(ctx context.Context, cmd string, args []string, header 
 		return &Error{Code: CodeIOFailed, Err: fmt.Errorf("reading the WSL helper %s payload: %w", cmd, readErr)}
 	}
 	return err
+}
+
+// checkCallArgs refuses a --root in args (the root is always the configured
+// one) and a configured root that is not a clean absolute Linux path other
+// than /.
+func (t *WSLTarget) checkCallArgs(cmd string, args []string) error {
+	for _, a := range args {
+		if a == "--root" || a == "-root" || strings.HasPrefix(a, "--root=") || strings.HasPrefix(a, "-root=") {
+			return fmt.Errorf("install: WSL helper %s: the root is the configured one, never an argument", cmd)
+		}
+	}
+	if !LinuxCanonicalAbs(t.Root) || t.Root == "/" {
+		return fmt.Errorf("install: WSL helper %s: the configured root is not a clean absolute Linux path other than /", cmd)
+	}
+	return nil
+}
+
+// wslCallStdin builds Call's stdin: header non-nil is framed (4-byte
+// big-endian length, then the JSON) and followed by src when payload is
+// non-nil; without a header stdin is nil, and a payload without a header is
+// refused. A header over wslHeaderMax is install.snapshot_too_large for
+// verify and remove, copy.invalid_job for every other command.
+func wslCallStdin(cmd string, header any, payload io.Reader, src *payloadReader) (io.Reader, error) {
+	if header == nil {
+		if payload != nil {
+			return nil, fmt.Errorf("install: WSL helper %s: a payload needs a header", cmd)
+		}
+		return nil, nil
+	}
+	raw, err := json.Marshal(header)
+	if err != nil {
+		return nil, fmt.Errorf("install: WSL helper %s header: %w", cmd, err)
+	}
+	if len(raw) > wslHeaderMax {
+		code := CodeInvalidJob
+		if cmd == "verify" || cmd == "remove" {
+			code = CodeSnapshotTooLarge
+		}
+		return nil, &Error{Code: code, Err: fmt.Errorf("WSL helper %s header is %d bytes", cmd, len(raw))}
+	}
+	frame := binary.BigEndian.AppendUint32(nil, uint32(len(raw))) //nolint:gosec // bounded by HelperHeaderMax above
+	readers := []io.Reader{bytes.NewReader(frame), bytes.NewReader(raw)}
+	if payload != nil {
+		readers = append(readers, src)
+	}
+	return io.MultiReader(readers...), nil
 }
 
 // wslHeaderMax is HelperHeaderMax, a variable so a test can lower it.

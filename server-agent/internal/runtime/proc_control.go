@@ -507,33 +507,42 @@ func (o *owner) requestInstalledVerify(spec Spec) {
 	o.installedVerifyInFlight[key] = true
 	m := o.m
 	if spec.IsWSL() {
-		distro, binary := spec.WSLDistro(), spec.Binary
-		go func() {
-			var installed bool
-			var err error
-			if !m.closing.Load() {
-				installed, err = v.VerifyInstalledWSL(distro, binary)
-			}
-			if !installed {
-				err = nil // not installed (or closing): the next check refuses it as unlisted
-			}
-			m.postCmd(cmdInstalledVerified{key: key, err: err})
-		}()
+		go checkInstalledWSLOffOwner(m, v, key, spec.WSLDistro(), spec.Binary)
 		return
 	}
-	go func() {
-		installed, err := v.CheckInstalledBinaryWarm(key)
-		if installed && isVerificationCold(err) {
-			if m.closing.Load() {
-				return // nothing will start any more: skip the full hash
-			}
-			installed, err = v.VerifyInstalledBinary(key)
+	go checkInstalledNativeOffOwner(m, v, key)
+}
+
+// checkInstalledWSLOffOwner is requestInstalledVerify's check of a WSL entry point;
+// it runs on its own goroutine, off the owner, and posts the answer.
+func checkInstalledWSLOffOwner(m *Manager, v InstalledBinaryVerifier, key, distro, binary string) {
+	var installed bool
+	var err error
+	if !m.closing.Load() {
+		installed, err = v.VerifyInstalledWSL(distro, binary)
+	}
+	if !installed {
+		err = nil // not installed (or closing): the next check refuses it as unlisted
+	}
+	m.postCmd(cmdInstalledVerified{key: key, err: err})
+}
+
+// checkInstalledNativeOffOwner is requestInstalledVerify's check of a native
+// installed binary (warm check, then the full verification when the cache
+// is cold); it runs on its own goroutine, off the owner, and posts the
+// answer.
+func checkInstalledNativeOffOwner(m *Manager, v InstalledBinaryVerifier, key string) {
+	installed, err := v.CheckInstalledBinaryWarm(key)
+	if installed && isVerificationCold(err) {
+		if m.closing.Load() {
+			return // nothing will start any more: skip the full hash
 		}
-		if !installed {
-			err = nil // not installed: the next entry-point check refuses it as unlisted
-		}
-		m.postCmd(cmdInstalledVerified{key: key, err: err})
-	}()
+		installed, err = v.VerifyInstalledBinary(key)
+	}
+	if !installed {
+		err = nil // not installed: the next entry-point check refuses it as unlisted
+	}
+	m.postCmd(cmdInstalledVerified{key: key, err: err})
 }
 
 // handleInstalledVerified takes a verification's answer on the owner. A
@@ -555,19 +564,32 @@ func (o *owner) handleInstalledVerified(c cmdInstalledVerified) {
 		return st.waitingOnVerify && st.proc == nil && installedVerifyKey(st.spec) == c.key
 	}
 	if c.err != nil {
-		msg := installedVerifyFailure(c.err).Error()
-		for _, st := range o.specs {
-			if !waits(st) {
-				continue
-			}
-			st.waitingOnVerify, st.verifyRetried = false, false
-			if !o.wantsUp(st) {
-				continue
-			}
-			o.setNotPermitted(st, msg)
-		}
+		o.refuseVerifyWaiters(waits, installedVerifyFailure(c.err).Error())
 		return
 	}
+	o.admitVerifyWaiters(waits)
+}
+
+// refuseVerifyWaiters is handleInstalledVerified's failure path (on the
+// owner): every instance waits selects stops waiting, and each one still
+// wanted up is refused not_permitted with msg.
+func (o *owner) refuseVerifyWaiters(waits func(*specState) bool, msg string) {
+	for _, st := range o.specs {
+		if !waits(st) {
+			continue
+		}
+		st.waitingOnVerify, st.verifyRetried = false, false
+		if !o.wantsUp(st) {
+			continue
+		}
+		o.setNotPermitted(st, msg)
+	}
+}
+
+// admitVerifyWaiters is handleInstalledVerified's success path (on the
+// owner): every instance waits selects is marked verified and re-asked
+// through the admission wake; one not re-asked has its wait cleared.
+func (o *owner) admitVerifyWaiters(waits func(*specState) bool) {
 	for _, st := range o.specs {
 		if waits(st) {
 			st.verifiedOK = true

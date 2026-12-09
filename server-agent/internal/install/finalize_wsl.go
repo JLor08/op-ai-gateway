@@ -784,6 +784,27 @@ type wslSnapshotAnswer struct {
 // remove racing it that fails keeps the record pending, and the reconcile
 // removes the tree later.
 func (in *Installer) wslScriptAndSnapshot(ctx context.Context, st *jobState, desc pkgfmt.Descriptor) (string, error) {
+	if err := in.wslRunScript(ctx, st, desc); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	snap, digest, err := wslSealSnapshot(ctx, st, desc)
+	if err != nil {
+		return "", err
+	}
+	if err := in.wslRecordSnapshot(ctx, st, snap); err != nil {
+		return "", err
+	}
+	return digest, nil
+}
+
+// wslRunScript is step 2 of installWSLScripted: it runs the install script
+// through the helper and keeps its log. A failure without a helper answer
+// (timeout, cancel, a lost wsl.exe) first stops the script through the
+// cancel command; when that fails too, the error is wslScriptMayRun.
+func (in *Installer) wslRunScript(ctx context.Context, st *jobState, desc pkgfmt.Descriptor) error {
 	pkg := st.job.spec.Package
 	args := []string{
 		"--rel", st.finalRel, "--job", st.id, "--script", desc.InstallScript, "--timeout", in.opts.ScriptTimeout.String(),
@@ -808,48 +829,57 @@ func (in *Installer) wslScriptAndSnapshot(ctx context.Context, st *jobState, des
 			cause = &Error{Code: CodeScriptTimeout, Err: errors.New("the helper did not end the script within install_script_timeout")}
 		}
 		if stopWSLScript(st.wsl, st.id) != nil {
-			return "", &wslScriptMayRun{err: cause}
+			return &wslScriptMayRun{err: cause}
 		}
-		return "", cause
+		return cause
 	}
-	if err != nil {
-		return "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
+	return err
+}
+
+// wslSealSnapshot is step 3 of installWSLScripted: the helper seals the tree
+// and snapshots it. The answer's digest must match its entries, and every
+// declared entry point must be an executable regular file of it. It returns
+// the answer and its digest.
+func wslSealSnapshot(ctx context.Context, st *jobState, desc pkgfmt.Descriptor) (wslSnapshotAnswer, string, error) {
 	snapArgs := []string{"--rel", st.finalRel}
 	for _, ep := range desc.Entrypoints {
 		snapArgs = append(snapArgs, "--entrypoint", ep)
 	}
 	var snap wslSnapshotAnswer
 	if err := st.wsl.Call(ctx, "seal-snapshot", snapArgs, nil, nil, &snap); err != nil {
-		return "", err
+		return wslSnapshotAnswer{}, "", err
 	}
 	digest := SnapshotDigest(snap.Entries)
 	if len(snap.Entries) == 0 || digest != snap.Digest {
-		return "", &Error{Code: CodeWSLHelperUnavailable, Err: errors.New("the helper's snapshot digest does not match its entries")}
+		return wslSnapshotAnswer{}, "", &Error{Code: CodeWSLHelperUnavailable, Err: errors.New("the helper's snapshot digest does not match its entries")}
 	}
 	for _, ep := range desc.Entrypoints {
 		if _, ok := snapshotEntryPoint(snap.Entries, ep); !ok {
-			return "", &Error{Code: CodeEntrypointMissing}
+			return wslSnapshotAnswer{}, "", &Error{Code: CodeEntrypointMissing}
 		}
 	}
+	return snap, digest, nil
+}
+
+// wslRecordSnapshot is step 4 of installWSLScripted: it records the snapshot
+// on the pending record, then commits it and stores the helper's stats under
+// the target's lock (taken here, held until it returns, as before).
+func (in *Installer) wslRecordSnapshot(ctx context.Context, st *jobState, snap wslSnapshotAnswer) error {
 	led := in.opts.Ledger
 	if err := led.SetSnapshot(st.id, snap.Entries); err != nil {
-		return "", &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
+		return &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
 	}
 	lk := in.wslLock(st.wslKey)
 	lk.Lock()
 	defer lk.Unlock()
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return err
 	}
 	if err := led.Commit(st.id); err != nil {
-		return "", &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
+		return &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
 	}
 	led.SetWSLStats(st.id, snap.Stats)
-	return digest, nil
+	return nil
 }
 
 // discardWSL undoes a scripted WSL install after its rename (undoWSLLocked
