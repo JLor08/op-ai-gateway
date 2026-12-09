@@ -1,6 +1,9 @@
 package store
 
-import "sort"
+import (
+	"fmt"
+	"sort"
+)
 
 const (
 	modeKeep = "keep"
@@ -31,8 +34,11 @@ func (s *Store) reserve(n int64) error {
 		return errClosed
 	}
 	if lim, mode := s.limit(); lim > 0 && s.blobBytes+s.reserved+n > lim {
-		if mode != modeLRU || !s.evictTo(lim-n) {
+		if mode != modeLRU {
 			return ErrSpaceExhausted
+		}
+		if err := s.evictTo(lim - n); err != nil {
+			return err
 		}
 	}
 	s.reserved += n
@@ -40,14 +46,15 @@ func (s *Store) reserve(n int64) error {
 }
 
 // evictTo evicts least-recently-used entries until blobBytes+reserved <=
-// target and reports whether it got there. It evicts nothing when even
-// evicting every candidate would not reach the target. Candidates are
+// target. It evicts nothing when even evicting every candidate would not
+// reach the target. A shortfall is ErrSpaceExhausted, wrapping the journal
+// error that kept entries from being evicted, if any. Candidates are
 // KindArtifact entries whose blob no open Blob pins: on-demand and sync entries
 // first, prefill entries last, each by LastAccess. Called with s.mu held.
-func (s *Store) evictTo(target int64) bool {
+func (s *Store) evictTo(target int64) error {
 	used := s.blobBytes + s.reserved
 	if target < 0 {
-		return false
+		return ErrSpaceExhausted
 	}
 	cands := s.evictionCandidates()
 	// Simulate first: a blob is freed only with its last reference.
@@ -69,18 +76,27 @@ func (s *Store) evictTo(target int64) bool {
 		}
 	}
 	if cut < 0 {
-		return false
+		return ErrSpaceExhausted
 	}
 	bySource := map[string][]*Entry{}
 	for _, e := range cands[:cut] {
 		bySource[e.Source] = append(bySource[e.Source], e)
 	}
+	var ioErr error
 	for name, victims := range bySource {
 		// A source whose journal cannot be written keeps its entries; the
 		// final check below then reports the shortfall.
-		_ = s.removeEntries(s.sources[name], victims)
+		if err := s.removeEntries(s.sources[name], victims); err != nil && ioErr == nil {
+			ioErr = err
+		}
 	}
-	return s.blobBytes+s.reserved <= target
+	if s.blobBytes+s.reserved <= target {
+		return nil
+	}
+	if ioErr != nil {
+		return fmt.Errorf("%w: %w", ErrSpaceExhausted, ioErr)
+	}
+	return ErrSpaceExhausted
 }
 
 func (s *Store) evictionCandidates() []*Entry {

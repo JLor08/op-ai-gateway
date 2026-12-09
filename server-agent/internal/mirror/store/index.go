@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
+	"io/fs"
 	"os"
 	"sort"
 	"strings"
@@ -15,11 +15,21 @@ import (
 
 // The per-source index is an append-only journal at index/<source>.jsonl:
 // one JSON record per line, "put" (the full entry) or "del". Every append is
-// fsynced. Replay skips (and logs) every line that is not a valid record: a
-// crash tears at most the last append, and a corrupt record costs only its
-// own entry. The journal is compacted to one put per
-// entry at Open, at Close and when it grows well past the entry count;
-// compaction writes a temp file, fsyncs it and renames it over the journal.
+// fsynced, and the caller changes memory only after it succeeded.
+//
+// Guarantees:
+//   - A failed append costs only its own records. Before the next append the
+//     journal is rewritten from memory; failing that, truncated to the end of
+//     the last good record; failing that, the next append starts on a new
+//     line. A partial record never shares a line with a later one.
+//   - Replay skips every line that is not a valid record and continues. A
+//     torn final line (no trailing newline, what a crash leaves) is expected
+//     and logged at debug level; a bad line anywhere else is logged as a
+//     warning and costs only its own entry.
+//
+// The journal is compacted to one put per entry at Open, at Close and when
+// it grows well past the entry count; compaction writes a temp file, fsyncs
+// it and renames it over the journal.
 
 const (
 	opPut = "put"
@@ -43,6 +53,8 @@ type sourceIndex struct {
 	entries map[string]*Entry
 	journal *os.File // append handle; nil until the first append
 	records int      // records in the journal file
+	size    int64    // journal bytes up to the end of the last good record
+	torn    bool     // the journal may end in a partial record
 	dirty   bool     // LastAccess changed since the journal was last written
 }
 
@@ -144,9 +156,12 @@ func (s *Store) replay(src *sourceIndex) error {
 	for {
 		line, err := rd.ReadBytes('\n')
 		if len(bytes.TrimSpace(line)) > 0 {
-			if applyRecord(src, line) {
+			switch {
+			case applyRecord(src, line):
 				src.records++
-			} else {
+			case errors.Is(err, io.EOF): // no newline: the last append was torn
+				s.opts.Logger.Debug("mirror store: ignored a torn final index record", "source", src.name)
+			default:
 				skipped++
 			}
 		}
@@ -159,7 +174,7 @@ func (s *Store) replay(src *sourceIndex) error {
 	}
 	if skipped > 0 {
 		s.skipped += skipped
-		slog.Warn("mirror store: skipped corrupt index records", "source", src.name, "records", skipped)
+		s.opts.Logger.Warn("mirror store: skipped corrupt index records", "source", src.name, "records", skipped)
 	}
 	return nil
 }
@@ -194,9 +209,8 @@ func applyRecord(src *sourceIndex, line []byte) bool {
 }
 
 // appendRecords appends recs to src's journal and fsyncs it. If the append
-// fails, the journal is rewritten from memory (which the caller has not
-// changed yet), so the half-written record is not left behind. Called with s.mu
-// held.
+// fails, recoverJournal undoes it before the caller (which has not changed
+// memory yet) moves on. Called with s.mu held.
 func (s *Store) appendRecords(src *sourceIndex, recs ...record) error {
 	var buf bytes.Buffer
 	for i := range recs {
@@ -206,7 +220,7 @@ func (s *Store) appendRecords(src *sourceIndex, recs ...record) error {
 	}
 	err := s.writeJournal(src, buf.Bytes())
 	if err != nil {
-		_ = s.compact(src)
+		s.recoverJournal(src)
 		return err
 	}
 	src.records += len(recs)
@@ -234,16 +248,66 @@ func appendLine(buf *bytes.Buffer, r *record) error {
 
 func (s *Store) writeJournal(src *sourceIndex, b []byte) error {
 	if src.journal == nil {
-		f, err := s.root.OpenFile(journalPath(src.name), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		name := journalPath(src.name)
+		_, statErr := s.root.Lstat(name)
+		f, err := s.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 		if err != nil {
 			return err
 		}
 		src.journal = f
+		if errors.Is(statErr, fs.ErrNotExist) {
+			syncDir(s.root, indexDir) // make the new journal's name durable
+		}
+	}
+	if src.torn {
+		b = append([]byte{'\n'}, b...) // end the partial record's line first
 	}
 	if _, err := src.journal.Write(b); err != nil {
 		return err
 	}
-	return src.journal.Sync()
+	if err := src.journal.Sync(); err != nil {
+		return err
+	}
+	if src.torn {
+		// The partial record's length is unknown: take the file's.
+		fi, err := src.journal.Stat()
+		if err != nil {
+			return err
+		}
+		src.size = fi.Size()
+		src.torn = false
+		return nil
+	}
+	src.size += int64(len(b))
+	return nil
+}
+
+// recoverJournal undoes a failed append, so no partial record shares a line
+// with the next append: it rewrites the journal from memory, else truncates
+// it to the end of the last good record, else marks it torn so the next
+// append starts on a new line. Called with s.mu held.
+func (s *Store) recoverJournal(src *sourceIndex) {
+	if s.compact(src) == nil {
+		return
+	}
+	if src.journal != nil {
+		_ = src.journal.Close()
+		src.journal = nil
+	}
+	// src.size still marks the end of the last good record, even after an
+	// earlier failure left the journal torn.
+	if f, err := s.root.OpenFile(journalPath(src.name), os.O_WRONLY, 0); err == nil {
+		err = f.Truncate(src.size)
+		if err == nil {
+			err = f.Sync()
+		}
+		_ = f.Close()
+		if err == nil {
+			src.torn = false
+			return
+		}
+	}
+	src.torn = true
 }
 
 // compact rewrites src's journal as one put per entry, in key order. Called
@@ -276,6 +340,8 @@ func (s *Store) compact(src *sourceIndex) error {
 	}
 	syncDir(s.root, indexDir)
 	src.records = len(keys)
+	src.size = int64(buf.Len())
+	src.torn = false
 	src.dirty = false
 	return nil
 }

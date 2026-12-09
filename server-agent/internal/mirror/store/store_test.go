@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -37,6 +38,7 @@ func openStore(t *testing.T, dir string, ret Retention, localMax int64, clock *f
 		Retention: func() Retention { return ret },
 		LocalMax:  localMax,
 		Now:       clock.Now,
+		Logger:    slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -119,9 +121,15 @@ func TestStoreCommitAndLookup(t *testing.T) {
 	if _, err := w.Write(data[:5]); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	// A tail-following reader sees the bytes written so far at Path().
-	if got, err := os.ReadFile(w.Path()); err != nil || string(got) != "wheel" {
-		t.Fatalf("temp file at Path() = %q, %v; want %q", got, err, "wheel")
+	// A tail-following reader sees the bytes written so far.
+	r, err := w.OpenReader()
+	if err != nil {
+		t.Fatalf("OpenReader: %v", err)
+	}
+	got5, err := io.ReadAll(r)
+	r.Close()
+	if err != nil || string(got5) != "wheel" {
+		t.Fatalf("OpenReader read %q, %v; want %q", got5, err, "wheel")
 	}
 	if _, err := w.Write(data[5:]); err != nil {
 		t.Fatalf("Write: %v", err)
@@ -401,7 +409,7 @@ func TestStoreRecoversAfterCrash(t *testing.T) {
 	if _, err := w.Write([]byte("half a download")); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	tmpPath := w.Path()
+	tmpPath := filepath.Join(dir, filepath.FromSlash(w.name))
 	if err := s.Close(); err != nil { // the writer is never finished
 		t.Fatalf("Close: %v", err)
 	}
@@ -435,6 +443,9 @@ func TestStoreRecoversAfterCrash(t *testing.T) {
 
 	s2 := openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
 	defer s2.Close()
+	if s2.skipped != 0 {
+		t.Fatalf("a torn final record counted as corrupt: skipped = %d", s2.skipped)
+	}
 	assertTmpEmpty(t, dir)
 	if _, ok := s2.Lookup("pypi", "files/lost.whl"); ok {
 		t.Fatal("the entry whose blob is missing survived")
@@ -542,17 +553,230 @@ func TestStoreSkipsCorruptJournalRecord(t *testing.T) {
 	if s2.skipped != 1 {
 		t.Fatalf("skipped records = %d, want 1", s2.skipped)
 	}
-	for _, e := range []Entry{e1, e3} {
-		got, ok := s2.Lookup("pypi", e.Key)
+	for _, c := range []struct {
+		e    Entry
+		data string
+	}{{e1, "one"}, {e3, "three"}} {
+		got, ok := s2.Lookup("pypi", c.e.Key)
 		if !ok {
-			t.Fatalf("%s after the corrupt record was dropped", e.Key)
+			t.Fatalf("%s after the corrupt record was dropped", c.e.Key)
 		}
-		if b := readBlob(t, s2, got); b == nil || got.SHA256 != e.SHA256 {
-			t.Fatalf("%s blob not kept", e.Key)
+		if b := readBlob(t, s2, got); string(b) != c.data || got.SHA256 != c.e.SHA256 {
+			t.Fatalf("%s blob = %q, want %q", c.e.Key, b, c.data)
 		}
 	}
 	if _, ok := s2.Lookup("pypi", "files/2.whl"); ok {
 		t.Fatal("the entry of the corrupt record survived")
 	}
 	assertGone(t, blobFile(dir, e2.SHA256))
+}
+
+// crash drops a store the way a dead process does: handles closed, nothing
+// flushed or compacted.
+func crash(s *Store) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	s.closeJournals()
+	_ = s.root.Close()
+}
+
+// blockCompaction makes every compaction of source fail until the returned
+// func runs: a non-empty directory sits where the compaction temp file goes.
+func blockCompaction(t *testing.T, dir, source string) func() {
+	t.Helper()
+	blocker := filepath.Join(dir, "index", source+".jsonl.tmp")
+	if err := os.MkdirAll(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocker, "x"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.RemoveAll(blocker); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestStoreFailedAppendDoesNotHideNext(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// readOnly makes the truncate fallback fail too, so the next append
+		// must start on a new line (as root the chmod has no effect and the
+		// truncate path runs instead; the outcome is the same).
+		readOnly bool
+	}{{"truncated", false}, {"new line", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			clock := newClock()
+			s := openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+			e1 := put(t, s, "pypi", "files/1.whl", KindArtifact, []byte("one"), OriginOnDemand)
+
+			// A write tears: part of a record lands, then the handle fails.
+			journal := filepath.Join(dir, "index", "pypi.jsonl")
+			jf, err := os.OpenFile(journal, os.O_WRONLY|os.O_APPEND, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := jf.WriteString(`{"op":"put","key":"files/torn`); err != nil {
+				t.Fatal(err)
+			}
+			jf.Close()
+			s.sources["pypi"].journal.Close()
+			unblock := blockCompaction(t, dir, "pypi")
+			if tc.readOnly {
+				if err := os.Chmod(journal, 0o400); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			w, err := s.Begin("pypi", "files/2.whl", KindArtifact)
+			if err != nil {
+				t.Fatalf("Begin: %v", err)
+			}
+			if _, err := w.Write([]byte("two")); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			if _, err := w.Commit(nil, OriginOnDemand, ""); err == nil {
+				t.Fatal("Commit succeeded on a failing journal")
+			}
+			if _, ok := s.Lookup("pypi", "files/2.whl"); ok {
+				t.Fatal("the failed commit left an entry")
+			}
+			assertGone(t, blobFile(dir, sum([]byte("two"))))
+
+			if err := os.Chmod(journal, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			unblock()
+			e3 := put(t, s, "pypi", "files/3.whl", KindArtifact, []byte("three"), OriginOnDemand)
+			crash(s)
+
+			s2 := openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+			defer s2.Close()
+			if !tc.readOnly && s2.skipped != 0 {
+				t.Fatalf("the truncate left the partial record behind: skipped = %d", s2.skipped)
+			}
+			for _, c := range []struct {
+				e    Entry
+				data string
+			}{{e1, "one"}, {e3, "three"}} {
+				got, ok := s2.Lookup("pypi", c.e.Key)
+				if !ok {
+					t.Fatalf("%s is lost after the failed append", c.e.Key)
+				}
+				if b := readBlob(t, s2, got); string(b) != c.data {
+					t.Fatalf("%s blob = %q, want %q", c.e.Key, b, c.data)
+				}
+			}
+			if _, ok := s2.Lookup("pypi", "files/2.whl"); ok {
+				t.Fatal("the failed commit's entry came back")
+			}
+		})
+	}
+}
+
+func TestStoreReaderSurvivesCommit(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir, Retention{Mode: "keep"}, 0, newClock())
+	defer s.Close()
+	put(t, s, "pypi", "files/dup.whl", KindArtifact, []byte("same content"), OriginOnDemand)
+
+	for _, tc := range []struct{ name, key, first, rest string }{
+		{"renamed into the store", "files/new.whl", "first half, ", "second half"},
+		{"deduplicated and removed", "files/dup-copy.whl", "same ", "content"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, err := s.Begin("pypi", tc.key, KindArtifact)
+			if err != nil {
+				t.Fatalf("Begin: %v", err)
+			}
+			if _, err := w.Write([]byte(tc.first)); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			r, err := w.OpenReader()
+			if err != nil {
+				t.Fatalf("OpenReader: %v", err)
+			}
+			defer r.Close()
+			if _, err := w.Write([]byte(tc.rest)); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			// Commit renames (or removes) the temp file while r is open.
+			if _, err := w.Commit(nil, OriginOnDemand, sum([]byte(tc.first+tc.rest))); err != nil {
+				t.Fatalf("Commit with an open reader: %v", err)
+			}
+			b, err := io.ReadAll(r)
+			if err != nil || string(b) != tc.first+tc.rest {
+				t.Fatalf("reader read %q, %v; want %q", b, err, tc.first+tc.rest)
+			}
+			if _, err := w.OpenReader(); err == nil {
+				t.Fatal("OpenReader succeeded after Commit")
+			}
+		})
+	}
+	assertTmpEmpty(t, dir)
+}
+
+func TestStoreExpect(t *testing.T) {
+	s := openStore(t, t.TempDir(), Retention{Mode: "lru", MaxBytes: 300}, 0, newClock())
+	defer s.Close()
+	put(t, s, "pypi", "files/a.whl", KindArtifact, payload(100, 'a'), OriginOnDemand) // oldest
+	put(t, s, "pypi", "files/b.whl", KindArtifact, payload(100, 'b'), OriginOnDemand)
+	put(t, s, "pypi", "files/c.whl", KindArtifact, payload(100, 'c'), OriginOnDemand)
+
+	w, err := s.Begin("pypi", "files/x.whl", KindArtifact)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer w.Abort()
+	// More than even full eviction could free: fail fast, evict nothing.
+	if err := w.Expect(400); !errors.Is(err, ErrSpaceExhausted) {
+		t.Fatalf("Expect(400) = %v, want ErrSpaceExhausted", err)
+	}
+	if u := s.Usage()["pypi"]; u.Entries != 3 {
+		t.Fatalf("a failed Expect evicted entries: %+v", u)
+	}
+
+	// A size that fits after eviction evicts up front, once.
+	if err := w.Expect(100); err != nil {
+		t.Fatalf("Expect(100): %v", err)
+	}
+	if _, ok := s.Lookup("pypi", "files/a.whl"); ok {
+		t.Fatal("Expect did not evict the least recently used entry")
+	}
+	if _, err := w.Write(payload(100, 'x')); err != nil {
+		t.Fatalf("Write within the expected size: %v", err)
+	}
+	if u := s.Usage()["pypi"]; u.Entries != 2 {
+		t.Fatalf("a write within the expected size evicted again: %+v", u)
+	}
+	if _, err := w.Commit(nil, OriginOnDemand, sum(payload(100, 'x'))); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+}
+
+func TestStoreLRUEvictionJournalError(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir, Retention{Mode: "lru", MaxBytes: 200}, 0, newClock())
+	defer s.Close()
+	put(t, s, "pypi", "files/a.whl", KindArtifact, payload(100, 'a'), OriginOnDemand)
+	put(t, s, "pypi", "files/b.whl", KindArtifact, payload(100, 'b'), OriginOnDemand)
+
+	s.sources["pypi"].journal.Close() // the eviction's del records cannot be written
+	defer blockCompaction(t, dir, "pypi")()
+
+	w, err := s.Begin("pypi", "files/x.whl", KindArtifact)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer w.Abort()
+	_, err = w.Write(payload(100, 'x'))
+	if !errors.Is(err, ErrSpaceExhausted) || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Write = %v, want ErrSpaceExhausted wrapping the journal error", err)
+	}
+	if u := s.Usage()["pypi"]; u.Entries != 2 {
+		t.Fatalf("entries were dropped although their removal was not journaled: %+v", u)
+	}
 }

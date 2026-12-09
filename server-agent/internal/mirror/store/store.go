@@ -2,7 +2,8 @@
 //
 // Blobs live at blobs/sha256/<2 hex>/<hash> below the store directory; a
 // per-source journal (index.go) maps keys to blobs. A download streams into a
-// temp file under tmp/, which is fsynced and renamed to its content address
+// temp file under tmp/ (concurrent readers follow it through
+// Writer.OpenReader), which is fsynced and renamed to its content address
 // before the index record naming it is written, so no entry ever exists
 // without a complete blob. Retention (retention.go) bounds the bytes held.
 //
@@ -16,6 +17,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"hash"
+	"io/fs"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -91,6 +94,8 @@ type Options struct {
 	LocalMax int64
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// Logger receives the store's warnings; nil means slog.Default().
+	Logger *slog.Logger
 }
 
 const (
@@ -101,7 +106,6 @@ const (
 
 // Store is the content-addressed mirror store. It is safe for concurrent use.
 type Store struct {
-	dir  string
 	root *os.Root
 	opts Options
 
@@ -139,8 +143,10 @@ func Open(dir string, o Options) (*Store, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
 	s := &Store{
-		dir:     abs,
 		root:    root,
 		opts:    o,
 		sources: map[string]*sourceIndex{},
@@ -327,8 +333,8 @@ func (s *Store) Begin(source, key string, kind Kind) (*Writer, error) {
 	}
 	return &Writer{
 		s: s, source: source, key: key, kind: kind,
-		name: name, path: filepath.Join(s.dir, filepath.FromSlash(name)),
-		f: f, h: sha256.New(),
+		name: name,
+		f:    f, h: sha256.New(),
 	}, nil
 }
 
@@ -338,7 +344,7 @@ type Writer struct {
 	s           *Store
 	source, key string
 	kind        Kind
-	name, path  string // root-relative and absolute temp file path
+	name        string // root-relative temp file path
 	mu          sync.Mutex
 	f           *os.File
 	h           hash.Hash
@@ -355,11 +361,11 @@ func (w *Writer) Write(p []byte) (int, error) {
 	if w.done {
 		return 0, errWriterDone
 	}
-	if need := w.n + int64(len(p)) - w.reserved; need > 0 {
-		if err := w.s.reserve(need); err != nil {
-			return 0, err
-		}
-		w.reserved += need
+	// Content that turns out to be stored already (deduplicated at Commit)
+	// still reserves its full size while it streams: the hash is known only
+	// at the end.
+	if err := w.reserveLocked(w.n + int64(len(p))); err != nil {
+		return 0, err
 	}
 	n, err := w.f.Write(p)
 	w.h.Write(p[:n])
@@ -367,9 +373,47 @@ func (w *Writer) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// Path is the absolute path of the temp file. It stays readable there until
-// Commit or Abort, so concurrent readers can follow it while it grows.
-func (w *Writer) Path() string { return w.path }
+// Expect reserves room for a download of size bytes up front, so a write
+// that cannot fit fails before any byte is fetched. Under lru it evicts what
+// is needed, and nothing when even full eviction would not make room; the
+// error is then ErrSpaceExhausted. Writes up to size need no further
+// reservation.
+func (w *Writer) Expect(size int64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.done {
+		return errWriterDone
+	}
+	return w.reserveLocked(size)
+}
+
+// reserveLocked grows the writer's reservation to total bytes. Called with
+// w.mu held.
+func (w *Writer) reserveLocked(total int64) error {
+	need := total - w.reserved
+	if need <= 0 {
+		return nil
+	}
+	if err := w.s.reserve(need); err != nil {
+		return err
+	}
+	w.reserved += need
+	return nil
+}
+
+// OpenReader opens the temp file for reading, so a concurrent reader can
+// follow the download while it grows. Readers must use it rather than open
+// the file by path: it opens through the store's os.Root, which on Windows
+// shares delete access, so Commit can still rename the file and Abort remove
+// it. The reader keeps its bytes after Commit or Abort.
+func (w *Writer) OpenReader() (*os.File, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.done {
+		return nil, errWriterDone
+	}
+	return w.s.root.Open(w.name)
+}
 
 // Commit verifies the content against expectSHA256 (skipped when empty),
 // moves it to its content address and indexes it. A mismatch gives
@@ -441,15 +485,20 @@ func (s *Store) commit(w *Writer, sum string, meta map[string]string, origin Ori
 		b.refs++
 	} else {
 		dst := blobPath(sum)
-		if err := s.root.MkdirAll(blobDir+"/"+sum[:2], 0o700); err != nil {
+		shard := blobDir + "/" + sum[:2]
+		_, statErr := s.root.Lstat(shard)
+		if err := s.root.MkdirAll(shard, 0o700); err != nil {
 			_ = s.root.Remove(w.name)
 			return Entry{}, err
+		}
+		if errors.Is(statErr, fs.ErrNotExist) {
+			syncDir(s.root, blobDir) // make the new shard directory durable
 		}
 		if err := s.root.Rename(w.name, dst); err != nil {
 			_ = s.root.Remove(w.name)
 			return Entry{}, err
 		}
-		syncDir(s.root, blobDir+"/"+sum[:2])
+		syncDir(s.root, shard)
 		s.blobs[sum] = &blobRef{size: w.n, refs: 1}
 		s.blobBytes += w.n
 	}
