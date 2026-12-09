@@ -391,8 +391,9 @@ directory, nothing more: `spec.Env` (`LD_LIBRARY_PATH`, `LD_PRELOAD`, `DYLD_*`) 
 `work_dir` (on the Windows DLL search path) can still make the process load other code, exactly
 as for an allowlisted binary.
 
-**Only declared entry points.** For a package whose `op-package.json` declares entry points
-(an install package, [Storage Servers §20](storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)) only those may start; a legacy package keeps
+**Only declared entry points.** For a package with `op-package.json` (an install package,
+[Storage Servers §20](storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)) only its declared entry points may start, and one that declares
+none has nothing startable; a legacy package (no descriptor) keeps
 "every executable file of the archive", and a snapshot package (built by an install script) is
 verified against its snapshot instead of the archive file list.
 

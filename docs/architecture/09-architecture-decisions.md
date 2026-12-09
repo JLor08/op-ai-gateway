@@ -15729,8 +15729,9 @@ loop, so a cold cache stalled request routing for the length of a package hash, 
   the reconcile at start removes that tree and the job fails `install.script_interrupted`: the one
   case where the reconcile touches the disk, bounded to the path the agent computed and recorded.
 - **Only declared entry points start.** A snapshot package, and a script-less package with a
-  descriptor, may start only its declared entry points; a legacy package keeps "every executable
-  file of the archive". Symlinks are allowed in a snapshot and recorded with their target; a
+  descriptor, may start only its declared entry points, natively and in WSL; a descriptor that
+  declares none makes nothing of the package startable. A legacy package (no descriptor) keeps
+  "every executable file of the archive", natively only. Symlinks are allowed in a snapshot and recorded with their target; a
   target outside the tree (the system interpreter of a venv) is accepted as operator-trusted.
 - **Verification leaves the event loop.** `Permit` runs only the deleting mark and one `Lstat` of
   the entry point against the last off-loop result, which must have ended at most 30 s earlier.
@@ -15745,9 +15746,15 @@ loop, so a cold cache stalled request routing for the length of a package hash, 
   --cd / --exec`, with an exact protocol match. Staging and the pull stay native (a WSL target of a
   kind needs the native install directory of that kind), the ledger stays on the Windows side, and
   every archive, tree, snapshot and verification check in the distro is the same Go code as
-  natively. Telemetry, rescans, the inventory and the re-verification never start the WSL VM;
-  only a copy admitted for that target, a delete of a package there and a start of a spec in that
-  distro may.
+  natively. Telemetry, rescans, the inventory and the re-verification never start the WSL VM
+  on purpose: they call into a distro only while the running list shows it, so the one residual is
+  a distro that stops between that list and the call, which the call starts again. Only a copy
+  admitted for that target, a delete of a package there and a start of a spec in that distro may
+  start it deliberately. Killing `wsl.exe` does not signal the Linux process, so a WSL script is
+  cancelled through the helper: `run-script` records the script's process group in the job's
+  staging, and a `cancel` call stops that group (identified by start time, session and boot id,
+  so a reused PID is never signalled) before the tree is removed; a tree whose script could not
+  be stopped stays recorded as pending.
 - **The gateway keeps a second witness, display only.** It stores the snapshot digest of the
   install's `done` result with the job and the agent's recomputed digest and verification state
   with the installed package, and shows a difference or a failure as "state changed". It never

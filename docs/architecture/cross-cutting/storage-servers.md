@@ -435,8 +435,11 @@ On a disk-backed store without the gateway's encryption key an upload is refused
   and `created_at`. The descriptor comes from the storage agent's ingest result; the gateway
   validates it again with its own copy of the rules and stores the re-marshalled document in
   `descriptor_json` with its `platform` (migration 130). A reported descriptor that fails that
-  check is dropped with a warning and the package is stored as a legacy one; it never fails the
-  ingest.
+  check fails the ingest closed with `archive.descriptor_invalid` (the package goes the way of a
+  rejected ingest: `deleting`, then removed from the storage server); it is never stored as a
+  legacy package, which would offer a script package as a plain archive past the script and
+  platform gates (a newer storage agent's descriptor this gateway does not understand, for
+  example).
 - `DELETE /api/portal/storage-servers/{id}/packages/{pkg}` answers the delete job.
   A `ready`, `missing` or orphaned (`ingesting` or `deleting` with no queued or
   running job behind it, [§12](#12-ingest-jobs-progress-and-history)) package becomes `deleting` behind a
@@ -865,8 +868,8 @@ script every entry point must be an executable file of the archive (for `windows
 which are checked after it ran. A violation refuses the archive with `archive.descriptor_invalid`,
 at ingest and again at extraction on the target. An archive without the file is a **legacy**
 package. The gateway keeps its own copy of these rules (`internal/portal/storage_descriptor.go`;
-it cannot import the agent's module) and checks a reported descriptor again before it stores it
-([§7](#7-the-storage-catalog)). What the target does with
+it cannot import the agent's module) and checks a reported descriptor again before it stores it,
+refusing the ingest with the same code when it does not validate ([§7](#7-the-storage-catalog)). What the target does with
 it is [§20](#20-install-packages-descriptor-scripts-and-snapshots).
 
 ## 15. Runtime state and the single gateway process
@@ -934,8 +937,8 @@ result `error_code` of `copies` (`copyVerdict` and `copyPackageVerdict` in
 | `copy.target_not_configured` | The target's agent did not declare `storage_target`, or reported no install directory; also a WSL target the agent does not report, or one of an agent that does not declare `install_wsl_targets` |
 | `copy.kind_not_configured` | It has no **native** install directory for the package's kind (`install_binaries` for a binary, `install_models` for a model); a WSL target needs it too, because a WSL copy stages natively |
 | `copy.helper_unavailable` | A WSL target whose helper is not `ok`, unless the distro is `stopped` and its last check of the running distro was `ok` |
+| `copy.scripts_unsupported` | A script package onto an agent that does not declare `install_scripts` (it would install the archive and never run the script) |
 | `copy.platform_mismatch` | A binary whose descriptor platform is not the target's; a legacy binary (no descriptor) into a WSL target |
-| `copy.scripts_unsupported` | A script package onto an agent that does not declare `install_scripts` (it would install the archive and never run the script); judged before the platform |
 | `copy.scripts_not_allowed` | A script package onto a target whose effective script opt-in is off (the `install` block's `allow_scripts` natively, the row's `allow_scripts` in WSL) |
 | `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds, **on that target**, a package with the same kind, category, name and version **and** the same digest |
 | `copy.collision` | It holds a package at the same coordinates on that target with a **different** digest; a copy never overwrites |
@@ -1159,7 +1162,8 @@ and the script runs at the final path (phase `scripting`); the tree is sealed an
 the record committed only after it succeeded, and the `done` result carries the
 `snapshot_digest`. Any failure removes the tree from the final path and drops the record. A
 script-less package with a descriptor follows the steps above unchanged; its record keeps the
-descriptor, which limits what may start. A copy into a **WSL** target pulls and verifies exactly
+descriptor, which limits what may start to its declared entry points (none, when it declares
+none). A copy into a **WSL** target pulls and verifies exactly
 as above, natively, then streams into the distro through the helper ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
 
 Phases reported upward: `queued`, `transferring`, `verifying`, `extracting` (binary),
@@ -1621,7 +1625,7 @@ scope.
 | Package | Install | What may start (under `runtime_allow_installed_binaries`) |
 |---|---|---|
 | Legacy binary (no descriptor) | As in [§16.4](#164-the-target-pulls-verifies-and-installs), natively only | Every file its record marks executable, verified against the archive file list ([§18](#18-installed-binaries-the-local-opt-in)) |
-| Descriptor, no script | As in §16.4, natively or into a WSL root; the record keeps the descriptor | Only its declared entry points, verified against the archive file list (in WSL through the helper). One that declares none keeps the legacy rule natively and has nothing startable in WSL |
+| Descriptor, no script | As in §16.4, natively or into a WSL root; the record keeps the descriptor | Only its declared entry points, verified against the archive file list (in WSL through the helper). One that declares none has nothing startable, natively and in WSL: a descriptor written only to tag the platform must list the entry points too |
 | Descriptor with a script | §16.4 up to the extraction, then the scripted steps below | Only its declared entry points, verified against the snapshot |
 | Model | As in §16.4, natively or into a WSL root | Nothing (models are never started) |
 
@@ -1676,8 +1680,12 @@ the extraction of [§16.4](#164-the-target-pulls-verifies-and-installs):
    (FIFO, socket, device), or a package directory that is no longer the renamed one, is
    `install.script_failed`. Every declared entry point must be an executable regular file of the
    snapshot, else `install.entrypoint_missing`. The **snapshot digest** is the lowercase hex
-   SHA-256 over the entries sorted by path, one line each: `type NUL path NUL octal-mode NUL size
-   NUL (sha256 or link) LF`. Equal packages may yield different digests (a script that downloads
+   SHA-256 over the entries sorted by path, each framed by length (`install.SnapshotDigest`, the
+   one implementation the native agent and the WSL helper share): the type, the path, then the
+   permission bits as a big-endian uint32 and the size as a big-endian uint64, then the last field
+   (a file's SHA-256, a link's target, empty for a directory); each of the three string fields is
+   its byte length as a big-endian uint64 followed by its bytes. No byte of a name (Linux allows
+   LF and other control characters) can pass for a separator. Equal packages may yield different digests (a script that downloads
    is not reproducible), so the digest is compared only with the same install.
 6. **Record and commit.** The snapshot is stored beside the ledger and its digest set on the
    pending record (`SetSnapshot`, [§17](#17-the-install-ledger)), then the record is committed and
@@ -1721,7 +1729,9 @@ while it waits (natively the same wait costs a warm stat check).
 `wsl://<distro>/<absolute clean path>`, holding `binaries/<name>/<version>/`,
 `models/<category>/<name>/` and its own `.staging/`; `install_wsl_helpers` names the helper of
 each root's distro. A root requires `runtime_wsl_exe`, a non-root `runtime_wsl_user` and the
-native install directory of at least one kind, because **staging stays native**: a WSL copy of a
+native install directory of at least one kind, and at most 8 roots are accepted (native plus 8
+WSL targets is the gateway's limit of copy targets per agent; it drops a longer list whole), because
+**staging stays native**: a WSL copy of a
 kind needs the native install directory of that kind (`copy.kind_not_configured` otherwise), the
 pull, its reservation and its resume run there unchanged, and only the verified bytes are
 streamed into the distro.
@@ -1743,7 +1753,8 @@ outside it (`helper.bad_path`), and computes every path inside the root from val
 | `statfs` | Total and free bytes of the root |
 | `extract`, `model-put`, `assemble` | Extract the streamed archive against the entry listing into `<root>/.staging/<job>/tree`, write a model file while hashing it, assemble the model tree |
 | `probe`, `rename` | Tell whether the final path or the staged tree exists; rename the tree onto the final path |
-| `run-script` | Run the script exactly as natively, with the environment the helper computes; the caller must pass `OP_PACKAGE_NAME`, `OP_PACKAGE_VERSION` (matching the path) and `OP_PLATFORM` (the helper's own platform, else `install.platform_mismatch`). EOF on stdin is cancel (`helper.cancelled`), the helper enforces `--timeout` itself and kills the script's process group |
+| `run-script` | Run the script exactly as natively, with the environment the helper computes; the caller must pass `OP_PACKAGE_NAME`, `OP_PACKAGE_VERSION` (matching the path) and `OP_PLATFORM` (the helper's own platform, else `install.platform_mismatch`), and `--job`, whose staging `<root>/.staging/<job>` must exist: while the script runs its process group is recorded there (`script.pid`: group id, start time, session, boot id; removed when `run-script` returns). EOF on stdin is cancel (`helper.cancelled`), the helper enforces `--timeout` itself and kills the script's process group; a run whose cancel mark exists never starts the shell |
+| `cancel` | Stop the job's script without relying on `run-script`'s stdin: create the cancel mark (`script.cancel`), then send the recorded group SIGTERM and SIGKILL 5 s later, answering once no live process is left in it (a group still alive 5 s after SIGKILL is `copy.io_failed`). A record of another boot, or whose group leader is now another process (its start time differs) or whose group has no live member in the recorded session, is stale and signals nothing, so a reused PID is never signalled; no staging or no record answers `{}` (idempotent), a malformed record is `helper.protocol` |
 | `seal-snapshot` | Seal, snapshot, check the entry points; answers the entries, the digest and per-file stat keys |
 | `verify` | Verify a package in `snapshot` mode or `archive` mode (a script-less package against its archive file list, no links) with the agent's stat keys as the hash cache; answers verified, the class, what it re-hashed and fresh stat keys |
 | `remove` | Remove a job's staging, or a package in `snapshot`, `archive` or `tree` mode (`tree` only for an interrupted script) |
@@ -1752,7 +1763,10 @@ outside it (`helper.bad_path`), and computes every path inside the root from val
 **Status.** Every minute (`WSLStatusInterval`, on its own goroutine, never on the telemetry loop)
 the agent checks each target: `wsl.exe --list --running --quiet`; when the distro is not
 running, `--list --quiet` tells a stopped distro from one that does not exist; only for a running
-distro it calls `version` and then `statfs`, each call bounded at 10 s. The status reported in the
+distro it calls `version` and then `statfs`, each call bounded at 10 s. A failing running list
+(`wsl.exe` may exit non-zero when nothing runs) counts as "not running": `--list --quiet` then
+decides, so a listed distro reports `stopped` and is never addressed (a distro that does run
+meanwhile shows `stopped` until the next check; a copy to it still runs). The status reported in the
 target's row is `ok`, `missing` (the helper cannot be executed: exit 127 or "No such file or
 directory", also a dynamically linked build whose loader is missing), `version_mismatch` (another
 protocol), `unavailable` (any other failure, a distro that does not exist, a refused
@@ -1788,15 +1802,21 @@ status check, the inventory or the re-verification) is started again by that cal
    (a rename without an answer is decided by `probe`), then for a scripted package `run-script`
    (bounded by `install_script_timeout` plus a 1-minute grace on this side; cancel closes the
    helper's stdin first, then ends `wsl.exe` after a grace, because ending `wsl.exe` alone sends the
-   Linux process no signal) and `seal-snapshot`, whose stat keys seed the agent's hash cache for
+   Linux process no signal; a `run-script` that ended without an answer, by a cancel, this side's
+   bound or a lost `wsl.exe`, is followed by the helper's `cancel` for the job, bounded at 30 s,
+   so the script is stopped whether or not the stdin EOF reached it) and `seal-snapshot`, whose stat keys seed the agent's hash cache for
    the package, then `SetSnapshot` and `Commit`.
 5. Any failure after the rename removes the tree through the helper and drops the record; a
-   removal that fails keeps the record pending for the reconcile.
+   removal that fails keeps the record pending for the reconcile. When the helper's `cancel`
+   failed, the script may still run, so nothing is removed and the record stays pending (with its
+   staging) for the reconcile.
 
 **The reconcile of a distro** runs at the first call into it that may start it (a copy, a delete,
 a start), never at agent start. For each pending record of that distro `probe` decides: the rename
 never happened, so the record is dropped; the tree is at the final path, so a `scripting` record
-has its tree removed (`remove` in `tree` mode, reported `install.script_interrupted`) and any
+has its script stopped first (`cancel`: it may still run in the distro after an agent restart,
+since ending `wsl.exe` does not stop it; a failed `cancel` keeps the record pending) and then its
+tree removed (`remove` in `tree` mode, reported `install.script_interrupted`), and any
 other record is verified in `archive` mode and committed or dropped with the disk untouched; no
 answer keeps it pending. Then staging that belongs to no job is swept (`staging-list`).
 
@@ -1859,6 +1879,25 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 - **The VM-boot residual:** a distro that stops between the running list and a helper call is
   started by that call.
 - **A slow first verification can time a request out** (its admission timeout keeps running).
+- **The past-pull exemption is memory only** ([§16.3](#163-network-path-and-transport)): after a
+  gateway restart a running copy's phase is unknown until its target reports again, so a source
+  server deleted in that window fails the copy (`job.server_deleted` is permanent) and the target
+  stops its running script.
+- **A WSL copy reads its archive once more.** The descriptor is read from the staged archive by
+  inspecting the whole archive natively before it is streamed into the distro, a full extra read
+  for a multi-GB package.
+- **A WSL tree can be left unrecorded** without anything being deleted: a cancelled `rename`
+  whose helper still runs can complete after the settling `probe` saw "not done" and the record
+  was dropped, and a root on a mount point that is not mounted makes the reconcile's `probe` see
+  neither path, so the record is dropped and the tree reappears with the mount. Such a tree
+  cannot be deleted from the portal, and a copy of the same package there fails
+  `install.target_exists` until an operator removes it.
+- **Snapshots are held in memory.** Every committed snapshot is decoded at open and kept with an
+  index for verification: of the order of 80 MB for a 200,000-entry package, plus about 40 MB
+  of helper stat keys for a WSL package.
+- **A downgrade below 0.29.0 moves a v2 ledger aside** (it reads `"version":2` as unknown), and
+  its records are then gone for that agent. After an upgrade again the moved-aside ledger stays
+  aside, and the snapshot files beside it, which no current record names, are removed at open.
 - **An agent before 0.29.0** receives a script-less descriptor package natively (with a platform
   warning in the portal) and installs it as a plain archive: every executable file of it may start
   there, not only its declared entry points. A script package is never offered to it.
