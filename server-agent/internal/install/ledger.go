@@ -50,6 +50,22 @@ func (e *verifyError) Error() string { return e.msg }
 // through an interface; it cannot import this package.
 func (e *verifyError) ReasonClass() string { return e.class }
 
+// ErrVerificationCold is CheckInstalledBinaryWarm's answer when the stat-only
+// check cannot decide: a file's hash is not cached for the file now on disk
+// (a cold cache, or a file changed since it was hashed). It is not a failure
+// and carries no class: the caller verifies off its event loop
+// (VerifyInstalledBinary), which hashes, and asks again.
+var ErrVerificationCold error = coldError{}
+
+type coldError struct{}
+
+func (coldError) Error() string { return "install: installed binary needs verification" }
+
+// VerificationCold marks the error for the runtime's local policy, which
+// reads it through an interface (it cannot import this package) and answers
+// with its own runtime.ErrVerificationCold.
+func (coldError) VerificationCold() bool { return true }
+
 // Typed ledger write failures (path-free).
 var (
 	// ErrLedgerRecordInvalid: the record is malformed or not below the
@@ -131,9 +147,9 @@ type Ledger struct {
 	// snapshots holds the snapshot of every live (committed or pending)
 	// record with a SnapshotDigest. Entries are never mutated once stored.
 	snapshots map[string][]SnapshotEntry
-	// deleting marks committed records a delete is removing: Lookup,
-	// and so VerifyInstalledBinary and the local policy's Permit, treat a
-	// marked record as not installed. In memory only; Remove clears it.
+	// deleting marks committed records a delete is removing: Lookup, and so
+	// VerifyInstalledBinary, CheckInstalledBinaryWarm and the local policy's
+	// Permit, treat a marked record as not installed. In memory only; Remove clears it.
 	deleting map[string]struct{}
 	changed  chan struct{}
 	subs     []chan struct{} // Subscribe's channels, signalled with changed
@@ -1222,13 +1238,16 @@ func (l *Ledger) Remove(jobID string) error {
 }
 
 // MarkDeleting marks jobID's committed record as being deleted: until
-// ClearDeleting or Remove, Lookup and VerifyInstalledBinary answer "not
-// installed" for its files, so Permit refuses a start from the package and
-// the binary inventory does not probe it. A delete sets it before it asks the
-// runtime which binaries are in use: Permit and the exec of a start run in
-// one turn of the runtime's event loop, and that query is answered on the
-// same loop, so a start either ran before the answer (and is counted in use)
-// or is refused. Setting a mark that was not set signals the subscribers
+// ClearDeleting or Remove, Lookup, VerifyInstalledBinary and
+// CheckInstalledBinaryWarm answer "not installed" for its files, so Permit
+// refuses a start from the package and the binary inventory does not probe
+// it. A delete sets it before it asks the runtime which binaries are in use:
+// Permit (its warm check) and the exec of a start run in one turn of the
+// runtime's event loop, and that query is answered on the same loop, so a
+// start either ran before the answer (and is counted in use) or is refused.
+// A start that waited for an off-loop verification makes the warm check again
+// in the turn that execs, so a mark set during that verification refuses it
+// too. Setting a mark that was not set signals the subscribers
 // (the binary inventory rescans and lists the package's binaries
 // allowed:false while it is being deleted).
 func (l *Ledger) MarkDeleting(jobID string) {
@@ -1336,8 +1355,13 @@ func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 // file (no symlink) and the very file recorded (os.SameFile), every directory
 // on the way to it is the very directory recorded (sameDirs), every directory
 // down to the package is real, the tree holds no unlisted entry, and every
-// listed file is a regular file of the recorded size and SHA-256. err is one
-// of the typed Err values above.
+// listed file is a regular file of the recorded size and SHA-256. A snapshot
+// record's tree must instead be exactly its snapshot (VerifySnapshot). err is
+// one of the typed Err values above.
+//
+// It hashes every file whose hash is not cached for the file now on disk, so
+// it may take as long as reading the package: the runtime calls it off its
+// event loop, and checks with CheckInstalledBinaryWarm on the loop.
 //
 // installed && err == nil therefore means: exec'ing path itself, verbatim,
 // runs the recorded file from the recorded directory, so the binary and its
@@ -1348,6 +1372,24 @@ func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 // allowlisted binary. A caller must exec exactly path, never a re-resolved
 // form.
 func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) {
+	return l.verifyInstalled(path, true)
+}
+
+// CheckInstalledBinaryWarm is VerifyInstalledBinary without hashing: the same
+// lookup (a record marked deleting is not installed), the same path, directory
+// and tree checks, and every file's size, type and mode as now, but a file's
+// hash only from the cache, valid for exactly the key the hashing path stores
+// (sameCachedFile: identity, size, mtime and, on Linux and macOS, ctime). A
+// file the cache does not cover as it is now is ErrVerificationCold. It costs
+// stat calls and directory reads only, so the runtime makes it on its event
+// loop, in the same turn as the start it permits.
+func (l *Ledger) CheckInstalledBinaryWarm(path string) (installed bool, err error) {
+	return l.verifyInstalled(path, false)
+}
+
+// verifyInstalled is VerifyInstalledBinary (hash true) and
+// CheckInstalledBinaryWarm (hash false).
+func (l *Ledger) verifyInstalled(path string, hash bool) (installed bool, err error) {
 	rec, f, ok := l.Lookup(path)
 	if !ok {
 		return false, nil
@@ -1373,13 +1415,19 @@ func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) 
 		return false, nil // a different file under a name that only folds onto the record
 	}
 	if rec.SnapshotDigest != "" {
-		return true, l.verifySnapshotRecord(rec)
+		return true, l.verifySnapshotRecord(rec, hash)
 	}
 	if err := l.checkTree(rec); err != nil {
 		return true, err
 	}
 	for _, f := range rec.Files {
-		if err := l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, true, nil); err != nil {
+		abs := filepath.Join(rec.Path, filepath.FromSlash(f.RelPath))
+		if hash {
+			err = l.checkFile(abs, f, true, nil)
+		} else {
+			err = l.checkFileWarm(abs, f)
+		}
+		if err != nil {
 			return true, err
 		}
 	}
@@ -1389,8 +1437,9 @@ func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) 
 // verifySnapshotRecord checks a committed snapshot record's tree: every
 // directory from the binaries dir down to the package is real, and the tree
 // is exactly its snapshot (VerifySnapshot, with the ledger's snapshot hash
-// cache). Hashing happens outside the ledger lock.
-func (l *Ledger) verifySnapshotRecord(rec Record) error {
+// cache; without hash, a file the cache does not cover is
+// ErrVerificationCold). Hashing happens outside the ledger lock.
+func (l *Ledger) verifySnapshotRecord(rec Record, hash bool) error {
 	l.mu.Lock()
 	snap, ok := l.snapshots[rec.JobID]
 	l.mu.Unlock()
@@ -1400,7 +1449,7 @@ func (l *Ledger) verifySnapshotRecord(rec Record) error {
 	if err := l.checkPackageDirs(rec); err != nil {
 		return err
 	}
-	return VerifySnapshot(rec.Path, snap, l.snapCache)
+	return verifySnapshot(rec.Path, snap, l.snapCache, hash)
 }
 
 // sameDirs reports whether every directory on the way from the binaries dir
@@ -1469,13 +1518,23 @@ func sameDirComponents(pa, ra string, pparts, rparts []string) (same bool, err e
 	return true, nil
 }
 
-// Prewarm hashes every committed BINARY file into the cache so a later Permit
-// hits it. Model records are never hashed here: nothing consults them, and
-// neither are snapshot records, which are verified against their snapshot,
-// not their archive files. Failures are ignored; verification reports them.
+// Prewarm hashes every committed native BINARY record into its cache so a
+// later start's warm check (CheckInstalledBinaryWarm) hits: a record's archive
+// files into the file cache, a snapshot record's tree, verified against its
+// snapshot, into the snapshot cache. Model records are never hashed here:
+// nothing consults them. Failures are ignored; verification reports them. A
+// cancelled ctx stops it between files (between trees for a snapshot
+// record).
 func (l *Ledger) Prewarm(ctx context.Context) {
 	for _, rec := range l.Records() {
-		if rec.Kind != pkgfmt.KindBinary || rec.SnapshotDigest != "" {
+		if rec.Kind != pkgfmt.KindBinary {
+			continue
+		}
+		if rec.SnapshotDigest != "" {
+			if ctx.Err() != nil {
+				return
+			}
+			_ = l.verifySnapshotRecord(rec, true)
 			continue
 		}
 		for _, f := range rec.Files {
@@ -1666,6 +1725,23 @@ func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool, seed map[str
 		return ErrInstalledFileChanged
 	}
 	return nil
+}
+
+// checkFileWarm is checkFile without hashing: the same type and size checks,
+// and the hash only from the cache (cachedVerdict); a miss is
+// ErrVerificationCold.
+func (l *Ledger) checkFileWarm(abs string, f RecordFile) error {
+	fi, err := os.Lstat(abs)
+	if errors.Is(err, fs.ErrNotExist) {
+		return ErrInstalledFileMissing
+	}
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {
+		return ErrInstalledFileChanged
+	}
+	if hit, verdict := l.cachedVerdict(l.key(abs), fi, f.SHA256); hit {
+		return verdict
+	}
+	return ErrVerificationCold
 }
 
 // cachedVerdict looks k up in the hash cache. On a hit for the file now

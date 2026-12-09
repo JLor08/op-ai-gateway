@@ -404,8 +404,8 @@ type LocalPolicy struct {
 	AllowBinaryDirs bool
 	// InstalledBinaries, when non-nil, lets Permit allow a native binary that
 	// is not in AllowedBinaries because this agent installed it through a
-	// verified copy job: VerifyInstalledBinary must report it installed AND
-	// every file of its package unchanged (the install ledger's hashes). main
+	// verified copy job: the verifier must report it installed AND every file
+	// of its package unchanged (the install ledger's hashes). main
 	// sets it only when the operator turned runtime_allow_installed_binaries on
 	// AND install_binaries_dir is set AND the ledger opened; nil (the default)
 	// leaves Permit exactly as it was before the opt-in existed -- including
@@ -413,12 +413,14 @@ type LocalPolicy struct {
 	// operator-only provenance as the allowlists (ADR-024): nothing the gateway
 	// sends can set it or change what the verifier answers.
 	//
-	// Cost bound: Permit runs on the manager's event loop, and so does this
-	// verification. The ledger caches every file's hash by (file identity,
-	// size, mtime) and its prewarm goroutine keeps that cache hot, so a start
-	// normally costs a few stats per package file. A cold cache (a file just
-	// replaced, or a start racing the first prewarm) hashes the package once,
-	// on the loop: correctness first, bounded by one package's bytes.
+	// Cost bound: Permit runs on the manager's event loop and never hashes
+	// there: it asks only CheckInstalledBinaryWarm, which stats the package
+	// and reads hashes from the ledger's cache (file identity, size, mtime
+	// and, on Linux and macOS, ctime), kept hot by its prewarm goroutine. A
+	// cold cache (a file just replaced, or a start racing the first prewarm)
+	// is ErrVerificationCold: the manager holds the start back, runs
+	// VerifyInstalledBinary off the loop, and asks Permit again
+	// (requestInstalledVerify).
 	InstalledBinaries InstalledBinaryVerifier
 	// WSL is the launcher configuration for specs that run inside a WSL2
 	// distribution (Spec.IsWSL): the wsl.exe and the user. WHICH binaries,
@@ -428,20 +430,58 @@ type LocalPolicy struct {
 	WSL WSLPolicy
 }
 
+// ErrVerificationCold is the answer of Permit, and may be the answer of
+// InstalledBinaryVerifier.CheckInstalledBinaryWarm, when an installed
+// binary's package cannot be decided from the verifier's cache: the start
+// needs an off-loop VerifyInstalledBinary first. It is not a refusal.
+var ErrVerificationCold = errors.New("runtime: installed binary needs verification")
+
 // InstalledBinaryVerifier answers whether a path is a binary this agent
 // installed through a verified copy job, and whether its package is still
 // exactly what was installed. It is implemented by *install.Ledger (wired in
 // main; this package does not import install).
 //
-// installed=false: the path is not an installed binary at all (nothing is
-// recorded at exactly that path, through exactly the recorded directories).
-// installed=true with a non-nil err: it is, but the package failed
-// verification; err may carry the failure class through a
-// ReasonClass() string method ("file missing", "file changed",
-// "unexpected file"). installed=true with err == nil: exec'ing the path
-// verbatim runs the verified binary from its verified package directory.
+// Both methods answer alike. installed=false: the path is not an installed
+// binary at all (nothing is recorded at exactly that path, through exactly
+// the recorded directories, or the record is being deleted). installed=true
+// with a non-nil err: it is, but the package failed verification; err may
+// carry the failure class through a ReasonClass() string method ("file
+// missing", "file changed", "unexpected file", "link changed").
+// installed=true with err == nil: exec'ing the path verbatim runs the
+// verified binary from its verified package directory.
+//
+// VerifyInstalledBinary may hash the whole package and is never called on the
+// manager's event loop. CheckInstalledBinaryWarm makes stat calls only (and
+// directory reads), takes hashes from the cache VerifyInstalledBinary fills,
+// and answers ErrVerificationCold (errors.Is, or an error with a
+// VerificationCold() bool method reporting true) for any file the cache does
+// not cover as it is now. Permit calls only CheckInstalledBinaryWarm.
 type InstalledBinaryVerifier interface {
 	VerifyInstalledBinary(path string) (installed bool, err error)
+	CheckInstalledBinaryWarm(path string) (installed bool, err error)
+}
+
+// isVerificationCold reports whether err is the verifier's cold answer.
+func isVerificationCold(err error) bool {
+	if errors.Is(err, ErrVerificationCold) {
+		return true
+	}
+	var c interface{ VerificationCold() bool }
+	return errors.As(err, &c) && c.VerificationCold()
+}
+
+// installedClass is a bare failure class (ReasonClass), for a refusal the
+// manager makes itself (heldForInstalledVerify).
+type installedClass string
+
+func (c installedClass) Error() string       { return string(c) }
+func (c installedClass) ReasonClass() string { return string(c) }
+
+// installedVerifyFailure is the refusal of an installed binary that failed
+// verification (Permit's warm check, or the off-loop verification): the
+// setting and the class, never a path.
+func installedVerifyFailure(err error) error {
+	return fmt.Errorf("runtime: installed binary failed verification (runtime_allow_installed_binaries): %s", installedReason(err))
 }
 
 // installedReasonClasses are the failure classes a refusal may name. A class
@@ -538,7 +578,9 @@ func effectiveWorkDir(spec Spec) string {
 // otherwise, with InstalledBinaries set, the binary must verify as an
 // installed one (permitInstalled) -- not installed is the ordinary
 // not-in-the-list refusal, a failed verification names
-// runtime_allow_installed_binaries and the failure class, never a path; (5)
+// runtime_allow_installed_binaries and the failure class, never a path, and
+// a package the verifier's cache cannot decide is ErrVerificationCold, which
+// is not a refusal: the manager verifies off its loop and asks again; (5)
 // then the RPC member and work_dir rules, where a verified installed binary's
 // directory counts like an allowlisted binary's (R2, R3).
 //
@@ -655,7 +697,9 @@ func (p LocalPolicy) Permit(spec Spec) error {
 // non-nil). A binary that is not an installed one gets the ordinary
 // not-in-the-list refusal, so an operator who never installed anything sees
 // what they always saw. A failed verification names the setting and the
-// failure class but never a path. On Windows a binary whose name does not end
+// failure class but never a path. It asks only the stat-only warm check; a
+// cold cache is ErrVerificationCold, which the manager answers with an
+// off-loop verification and a second ask. On Windows a binary whose name does not end
 // in ".exe" is not treated as installed (installedExecOK): os/exec would
 // re-resolve an extension-less name to a different file, and a .bat/.cmd runs
 // through cmd.exe.
@@ -664,12 +708,15 @@ func (p LocalPolicy) permitInstalled(binary string) error {
 	if !installedExecOK(binary, goruntime.GOOS) {
 		return notListed
 	}
-	installed, err := p.InstalledBinaries.VerifyInstalledBinary(binary)
+	installed, err := p.InstalledBinaries.CheckInstalledBinaryWarm(binary)
+	if isVerificationCold(err) {
+		return ErrVerificationCold
+	}
 	if !installed {
 		return notListed
 	}
 	if err != nil {
-		return fmt.Errorf("runtime: installed binary failed verification (runtime_allow_installed_binaries): %s", installedReason(err))
+		return installedVerifyFailure(err)
 	}
 	return nil
 }

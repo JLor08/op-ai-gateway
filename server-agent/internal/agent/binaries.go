@@ -855,8 +855,10 @@ type InstalledBinarySource interface {
 	// entry points (every executable file of a record without declared entry
 	// points).
 	Entrypoints() []string
-	// VerifyInstalledBinary is the local policy's verification: installed
-	// and a nil error mean exec'ing exactly path runs the verified binary.
+	// VerifyInstalledBinary is the full verification the runtime runs off
+	// its event loop before a cold start (it may hash the package; the
+	// inventory scan calls it from its own goroutine): installed and a nil
+	// error mean exec'ing exactly path runs the verified binary.
 	VerifyInstalledBinary(path string) (installed bool, err error)
 	// Subscribe returns a channel signalled when the committed set changes.
 	Subscribe() <-chan struct{}

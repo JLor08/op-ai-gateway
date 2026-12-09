@@ -263,6 +263,88 @@ func (o *owner) handleWSLUIDResolved(c cmdWSLUIDResolved) {
 	})
 }
 
+// installedVerifyKey is what an installed binary's off-owner verification is
+// keyed by (requestInstalledVerify, cmdInstalledVerified): a native spec's
+// binary path, verbatim -- the very string Permit checks and the manager
+// execs.
+func installedVerifyKey(spec Spec) string {
+	return spec.Binary
+}
+
+// requestInstalledVerify starts the full verification of the installed
+// binary key off the owner, unless one is already running for it: however
+// many instances wait for one binary, it is verified once. The answer comes
+// back as cmdInstalledVerified.
+//
+// Unlike requestWSLUID's lookup, the goroutine is NOT tracked in the
+// manager's WaitGroup: a verification is not bounded by a timeout (it reads
+// the whole package when the cache is cold) and cannot be cancelled, and
+// Close must not wait for it. It touches nothing but the verifier, which is
+// safe for concurrent use, and postCmd, which drops the answer once the owner
+// has stopped.
+func (o *owner) requestInstalledVerify(key string) {
+	v := o.policy.InstalledBinaries
+	if o.closing || v == nil || o.installedVerifyInFlight[key] {
+		return
+	}
+	if o.installedVerifyInFlight == nil {
+		o.installedVerifyInFlight = make(map[string]bool)
+	}
+	o.installedVerifyInFlight[key] = true
+	m := o.m
+	go func() {
+		installed, err := v.VerifyInstalledBinary(key)
+		if !installed {
+			err = nil // not installed: the next warm check refuses it as unlisted
+		}
+		m.postCmd(cmdInstalledVerified{key: key, err: err})
+	}()
+}
+
+// handleInstalledVerified takes a verification's answer on the owner. A
+// failure refuses every instance waiting for that binary, not_permitted with
+// the failure class (never a path), like a failed warm check. Success
+// re-asks them through the ordinary admission wake: that ask runs Permit's
+// warm check again, the deleting mark included, in the turn that starts the
+// process, so a delete that began during the verification still refuses the
+// start. An answer nobody waits for is dropped; the cache it warmed stays.
+func (o *owner) handleInstalledVerified(c cmdInstalledVerified) {
+	delete(o.installedVerifyInFlight, c.key)
+	if o.closing {
+		return
+	}
+	waits := func(st *specState) bool {
+		return st.waitingOnVerify && st.proc == nil && installedVerifyKey(st.spec) == c.key
+	}
+	if c.err != nil {
+		msg := installedVerifyFailure(c.err).Error()
+		for _, st := range o.specs {
+			if !waits(st) {
+				continue
+			}
+			st.waitingOnVerify, st.verifyRetried = false, false
+			if !o.wantsUp(st) {
+				continue
+			}
+			o.setNotPermitted(st, msg)
+		}
+		return
+	}
+	for _, st := range o.specs {
+		if waits(st) {
+			st.verifiedOK = true
+		}
+	}
+	o.wakeAdmission(func(st *specState) bool { return waits(st) && wantsWake(st) })
+	for _, st := range o.specs {
+		if st.verifiedOK {
+			// Not re-asked (no longer wanted): its wait is over, and so is
+			// the retry it may have spent.
+			st.verifiedOK, st.verifyRetried = false, false
+		}
+	}
+}
+
 // wslControl signals a WSL generation from inside its distro, through the
 // systemd scope it was launched in (wsl.exe ... --exec systemd-run --user
 // --scope --unit=<unit>). Signalling the process the agent exec'd would not do:

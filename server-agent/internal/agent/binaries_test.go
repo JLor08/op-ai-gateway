@@ -5,10 +5,14 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/install"
+	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/sample"
 	"os"
 	"os/exec"
@@ -16,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1221,5 +1226,84 @@ func TestExecRPCProtocolReturnsWhenSessionLeaderHoldsOutput(t *testing.T) {
 	}
 	if d, limit := time.Since(start), timeout+binaryWaitDelay+2*time.Second; d > limit {
 		t.Fatalf("probe returned after %v, want within %v", d, limit)
+	}
+}
+
+// TestInventoryListsEntrypointsOnly runs the inventory against a real install
+// ledger: a package whose descriptor declares entry points contributes only
+// those (another executable of the package is neither listed nor probed),
+// while a legacy package keeps contributing every executable file.
+func TestInventoryListsEntrypointsOnly(t *testing.T) {
+	root := t.TempDir()
+	bins := filepath.Join(root, "bins")
+	sum := func(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
+	// Every executable is named llama-server, so the inventory probes each
+	// one it lists.
+	write := func(pkg, rel string, body []byte) install.RecordFile {
+		t.Helper()
+		abs := filepath.Join(pkg, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, body, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return install.RecordFile{RelPath: rel, Size: int64(len(body)), SHA256: sum(body), Executable: true}
+	}
+	led := install.OpenLedger(filepath.Join(root, "state", "ledger.json"), install.LedgerDirs{Binaries: bins, Models: filepath.Join(root, "models")}, t.Logf)
+	limited := filepath.Join(bins, "tool", "v1")
+	entry := write(limited, "bin/"+exeName("llama-server"), []byte("entry"))
+	helper := write(limited, "tools/"+exeName("llama-server"), []byte("helper"))
+	if err := led.Add(install.Record{
+		JobID: "j1", Kind: pkgfmt.KindBinary, Name: "tool", Version: "v1", Path: limited, InstalledAt: time.Unix(1000, 0).UTC(),
+		Files:      []install.RecordFile{helper, entry},
+		Descriptor: &pkgfmt.Descriptor{Platform: pkgfmt.PlatformLinuxX8664, Entrypoints: []string{entry.RelPath}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(bins, "legacy", "v1")
+	a := write(legacy, "a/"+exeName("llama-server"), []byte("a"))
+	b := write(legacy, "b/"+exeName("llama-server"), []byte("b"))
+	if err := led.Add(install.Record{
+		JobID: "j2", Kind: pkgfmt.KindBinary, Name: "legacy", Version: "v1", Path: legacy, InstalledAt: time.Unix(2000, 0).UTC(),
+		Files: []install.RecordFile{a, b},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	probed := map[string]bool{}
+	inv := newBinaryInventory(nil, wslProbeConfig{}).withInstalled(led)
+	inv.runVersion = func(_ context.Context, p string) (string, error) {
+		mu.Lock()
+		probed[p] = true
+		mu.Unlock()
+		return llamaVersionOutput, nil
+	}
+	inv.runProtocol = func(context.Context, string) (string, error) { return "", errors.New("no") }
+	inv.rescan(context.Background())
+
+	want := map[string]bool{
+		filepath.Join(limited, filepath.FromSlash(entry.RelPath)): true,
+		filepath.Join(legacy, filepath.FromSlash(a.RelPath)):      true,
+		filepath.Join(legacy, filepath.FromSlash(b.RelPath)):      true,
+	}
+	got := map[string]bool{}
+	for _, bi := range inv.current {
+		got[bi.Path] = true
+		if !bi.Allowed {
+			t.Errorf("%s listed allowed:false", bi.Path)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("inventory = %v, want %v", got, want)
+	}
+	for p := range want {
+		if !got[p] || !probed[p] {
+			t.Errorf("%s: listed %v, probed %v; want both", p, got[p], probed[p])
+		}
+	}
+	if h := filepath.Join(limited, filepath.FromSlash(helper.RelPath)); got[h] || probed[h] {
+		t.Errorf("non-entry-point executable listed %v, probed %v", got[h], probed[h])
 	}
 }

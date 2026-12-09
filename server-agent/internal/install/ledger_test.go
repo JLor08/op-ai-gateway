@@ -1822,3 +1822,122 @@ func TestReconcileNeverRemovesAnotherRecordsTree(t *testing.T) {
 		})
 	}
 }
+
+// countSnapshotHashes counts the snapshot verifier's file hashes for the rest
+// of the test.
+func countSnapshotHashes(t *testing.T) *int {
+	t.Helper()
+	n := new(int)
+	orig := hashFile
+	hashFile = func(p string) (string, int64, error) { *n++; return orig(p) }
+	t.Cleanup(func() { hashFile = orig })
+	return n
+}
+
+// TestCheckInstalledBinaryWarm pins the stat-only check the runtime makes on
+// its event loop: a warm cache answers (true, nil) without hashing, a file
+// the cache does not cover as it is now is ErrVerificationCold, a path that is
+// not an entry point (or one being deleted) is not installed. Legacy and
+// snapshot records alike.
+func TestCheckInstalledBinaryWarm(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		l := e.open(t)
+		rec := writePackage(t, e.bins, "j1", time.Now())
+		must(t, l.Add(rec))
+		var n int
+		l.hashFn = func(f *os.File) (string, error) { n++; return hashOpenFile(f) }
+		exe := filepath.Join(rec.Path, "bin", "server")
+		if inst, err := l.CheckInstalledBinaryWarm(exe); !inst || !errors.Is(err, ErrVerificationCold) || n != 0 {
+			t.Fatalf("cold: installed=%v err=%v hashes=%d", inst, err, n)
+		}
+		if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil || n != 2 {
+			t.Fatalf("verify: installed=%v err=%v hashes=%d", inst, err, n)
+		}
+		n = 0
+		if inst, err := l.CheckInstalledBinaryWarm(exe); !inst || err != nil || n != 0 {
+			t.Fatalf("warm hit: installed=%v err=%v hashes=%d", inst, err, n)
+		}
+		later := time.Now().Add(time.Hour)
+		must(t, os.Chtimes(filepath.Join(rec.Path, "lib.so"), later, later))
+		if inst, err := l.CheckInstalledBinaryWarm(exe); !inst || !errors.Is(err, ErrVerificationCold) || n != 0 {
+			t.Fatalf("touched: installed=%v err=%v hashes=%d", inst, err, n)
+		}
+		if inst, err := l.CheckInstalledBinaryWarm(filepath.Join(rec.Path, "lib.so")); inst || err != nil {
+			t.Fatalf("non-entry point: installed=%v err=%v", inst, err)
+		}
+		// A definitive stat-level failure is reported as such, not as cold.
+		must(t, os.WriteFile(filepath.Join(rec.Path, "planted.so"), []byte("x"), 0o644))
+		if _, err := l.CheckInstalledBinaryWarm(exe); !errors.Is(err, ErrInstalledUnexpectedFile) {
+			t.Fatalf("planted file: %v", err)
+		}
+		must(t, os.Remove(filepath.Join(rec.Path, "planted.so")))
+		l.Prewarm(context.Background())
+		l.MarkDeleting("j1")
+		if inst, err := l.CheckInstalledBinaryWarm(exe); inst || err != nil {
+			t.Fatalf("marked deleting: installed=%v err=%v", inst, err)
+		}
+		if n != 1 {
+			t.Fatalf("hashed %d files, want 1 (the touched file, by Prewarm)", n)
+		}
+	})
+	t.Run("snapshot", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		l := e.open(t)
+		rec := writeScriptedPackage(t, e.bins, "j1")
+		installScripted(t, l, rec)
+		n := countSnapshotHashes(t)
+		entry := filepath.Join(rec.Path, "venv", "bin", "vllm")
+		if inst, err := l.CheckInstalledBinaryWarm(entry); !inst || !errors.Is(err, ErrVerificationCold) || *n != 0 {
+			t.Fatalf("cold: installed=%v err=%v hashes=%d", inst, err, *n)
+		}
+		if inst, err := l.VerifyInstalledBinary(entry); !inst || err != nil || *n == 0 {
+			t.Fatalf("verify: installed=%v err=%v hashes=%d", inst, err, *n)
+		}
+		*n = 0
+		if inst, err := l.CheckInstalledBinaryWarm(entry); !inst || err != nil || *n != 0 {
+			t.Fatalf("warm hit: installed=%v err=%v hashes=%d", inst, err, *n)
+		}
+		lib := filepath.Join(rec.Path, "venv", "lib.py")
+		later := time.Now().Add(time.Hour)
+		must(t, os.Chtimes(lib, later, later))
+		if inst, err := l.CheckInstalledBinaryWarm(entry); !inst || !errors.Is(err, ErrVerificationCold) || *n != 0 {
+			t.Fatalf("touched: installed=%v err=%v hashes=%d", inst, err, *n)
+		}
+		if inst, err := l.CheckInstalledBinaryWarm(filepath.Join(rec.Path, "venv", "bin", "pip")); inst || err != nil {
+			t.Fatalf("non-entry point: installed=%v err=%v", inst, err)
+		}
+		l.MarkDeleting("j1")
+		if inst, err := l.CheckInstalledBinaryWarm(entry); inst || err != nil {
+			t.Fatalf("marked deleting: installed=%v err=%v", inst, err)
+		}
+	})
+}
+
+// TestPrewarmCoversSnapshotRecords: Prewarm hashes a snapshot record's tree
+// into the snapshot cache, so the first start's warm check hits.
+func TestPrewarmCoversSnapshotRecords(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	installScripted(t, l, rec)
+	n := countSnapshotHashes(t)
+	l.Prewarm(context.Background())
+	if *n == 0 {
+		t.Fatal("Prewarm hashed nothing of the snapshot record")
+	}
+	*n = 0
+	entry := filepath.Join(rec.Path, "venv", "bin", "vllm")
+	if inst, err := l.CheckInstalledBinaryWarm(entry); !inst || err != nil || *n != 0 {
+		t.Fatalf("after Prewarm: installed=%v err=%v hashes=%d", inst, err, *n)
+	}
+	// A cancelled context hashes nothing.
+	later := time.Now().Add(time.Hour)
+	must(t, os.Chtimes(filepath.Join(rec.Path, "venv", "lib.py"), later, later))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	l.Prewarm(ctx)
+	if *n != 0 {
+		t.Fatalf("cancelled Prewarm hashed %d files", *n)
+	}
+}

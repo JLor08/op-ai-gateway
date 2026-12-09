@@ -2332,18 +2332,63 @@ func TestExpandSingleVendorHostKeepsLazyPlanRefusal(t *testing.T) {
 	}
 }
 
-// fakeInstalledVerifier answers VerifyInstalledBinary from a fixed table and
-// counts the calls.
+// fakeInstalledVerifier answers both verifier methods from a fixed table and
+// counts the calls: calls the warm checks (all Permit may make), verifies
+// the full verifications.
 type fakeInstalledVerifier struct {
 	installed map[string]error // path -> verification error (nil = verified)
 	calls     int
+	verifies  int
 }
 
 func (f *fakeInstalledVerifier) VerifyInstalledBinary(path string) (bool, error) {
+	f.verifies++
+	err, ok := f.installed[path]
+	return ok, err
+}
+
+func (f *fakeInstalledVerifier) CheckInstalledBinaryWarm(path string) (bool, error) {
 	f.calls++
 	err, ok := f.installed[path]
 	return ok, err
 }
+
+// coldErr mimics the install package's cold answer: not ErrVerificationCold
+// itself, only its VerificationCold marker.
+type coldErr struct{}
+
+func (coldErr) Error() string          { return "install: needs verification at /some/path" }
+func (coldErr) VerificationCold() bool { return true }
+
+// TestPermitNeverVerifiesOnlyWarmChecks pins that Permit asks only the
+// stat-only warm check: a cold answer (the runtime's sentinel, or any error
+// carrying the VerificationCold marker) is ErrVerificationCold, not a
+// refusal, and the full verification is never called.
+func TestPermitNeverVerifiesOnlyWarmChecks(t *testing.T) {
+	inst := filepath.Join(t.TempDir(), "bins", "llama", "v1", "llama-server.exe")
+	for name, cold := range map[string]error{"sentinel": ErrVerificationCold, "marker": coldErr{}, "wrapped": fmt.Errorf("x: %w", coldErr{})} {
+		v := &fakeInstalledVerifier{installed: map[string]error{inst: cold}}
+		p := LocalPolicy{InstalledBinaries: v}
+		err := p.Permit(Spec{Binary: inst})
+		if !errors.Is(err, ErrVerificationCold) || err.Error() != ErrVerificationCold.Error() {
+			t.Errorf("%s: Permit = %v, want ErrVerificationCold verbatim", name, err)
+		}
+		if v.calls != 1 || v.verifies != 0 {
+			t.Errorf("%s: warm checks %d, verifications %d; want 1, 0", name, v.calls, v.verifies)
+		}
+	}
+	// A marker reporting false is an ordinary failure.
+	v := &fakeInstalledVerifier{installed: map[string]error{inst: notCold{}}}
+	if err := (LocalPolicy{InstalledBinaries: v}).Permit(Spec{Binary: inst}); err == nil || errors.Is(err, ErrVerificationCold) ||
+		!strings.HasSuffix(err.Error(), ": verification error") {
+		t.Errorf("marker false: %v", err)
+	}
+}
+
+type notCold struct{}
+
+func (notCold) Error() string          { return "x" }
+func (notCold) VerificationCold() bool { return false }
 
 // classErr mimics the install package's typed failures: a message (which may
 // hold anything) and a ReasonClass.

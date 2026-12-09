@@ -1333,6 +1333,18 @@ type cmdWSLUIDResolved struct {
 
 func (cmdWSLUIDResolved) isCommand() {}
 
+// cmdInstalledVerified carries the answer of one off-owner installed-binary
+// verification (requestInstalledVerify) back to the owner: key is what was
+// verified (installedVerifyKey: a native spec's binary path), err nil when
+// the package verified or the path is not an installed binary at all (the
+// owner's next warm check tells the two apart), else the failure.
+type cmdInstalledVerified struct {
+	key string
+	err error
+}
+
+func (cmdInstalledVerified) isCommand() {}
+
 // ensureOutcome is what an EnsureRunning caller eventually receives.
 type ensureOutcome struct {
 	endpoint string
@@ -1498,6 +1510,25 @@ type specState struct {
 	// instances (handleWSLUIDResolved) or, if it failed, fails their start.
 	// admitAndStart rewrites it on every verdict, like waitingOnSibling.
 	waitingOnWSLUID bool
+
+	// waitingOnVerify is true while this instance is held back because its
+	// installed binary's package could not be decided from the verifier's
+	// cache (Permit answered ErrVerificationCold): the verification, which
+	// may hash the whole package, runs off the owner (requestInstalledVerify),
+	// and its answer re-asks exactly these instances or, if it failed, refuses
+	// them (handleInstalledVerified). admitAndStart rewrites it on every
+	// verdict, like waitingOnWSLUID.
+	waitingOnVerify bool
+	// verifiedOK is true only while the wake of a successful off-owner
+	// verification of this instance's binary runs (handleInstalledVerified),
+	// so the admission it asks can tell a warm-check miss right after a
+	// verification from an ordinary cold start. verifyRetried is set when
+	// such a miss asked for one more verification, and cleared by any other
+	// outcome of the warm check: a second miss right after a verification
+	// refuses the start ("file changed") instead of verifying forever while
+	// the package keeps changing (heldForInstalledVerify).
+	verifiedOK    bool
+	verifyRetried bool
 
 	// decidedTurn is the owner turn (owner.turn) of this instance's latest FULL
 	// admission decision -- one that went on to build a snapshot, whatever its
@@ -1834,6 +1865,10 @@ type owner struct {
 	// wslUIDInFlight names the distros whose lookup is running, so a burst of
 	// starts asks each distro once (requestWSLUID).
 	wslUIDInFlight map[string]bool
+	// installedVerifyInFlight names the installed binaries (installedVerifyKey)
+	// whose off-owner verification is running, so a burst of starts verifies
+	// each once (requestInstalledVerify).
+	installedVerifyInFlight map[string]bool
 	// wslSweepDue names the distros the orphan sweep has yet to visit: set by
 	// the applyConfig whose document first names the distro in a wsl spec,
 	// cleared as the distro's first UID answer starts its sweep, so a distro
@@ -1981,6 +2016,8 @@ func (o *owner) handle(cmd command) {
 		o.applyMeasurement(c)
 	case cmdWSLUIDResolved:
 		o.handleWSLUIDResolved(c)
+	case cmdInstalledVerified:
+		o.handleInstalledVerified(c)
 	case cmdStatus:
 		c.reply <- o.snapshotStatus()
 	case cmdLoadedModels:
@@ -3528,6 +3565,7 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	st.waitingOnDemand = false
 	st.waitingOnSibling = false
 	st.waitingOnWSLUID = false
+	st.waitingOnVerify = false
 	// The claimed member blocking this admission is decided afresh on every ask
 	// and recorded once, on the way out, so a wait that stays blocked by the
 	// same member does not ring the transitions doorbell on every re-ask.
@@ -3548,7 +3586,23 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 		return
 	}
 
-	if err := o.policy.Permit(st.spec); err != nil {
+	// Permit never hashes on the owner: an installed binary whose package its
+	// cache cannot decide is ErrVerificationCold, and the start waits for an
+	// off-owner verification (heldForInstalledVerify). A start Permit lets
+	// through goes on to exec in this very turn (or is decided again, warm
+	// check included, by a later ask), so a delete that marks the package
+	// meanwhile is still caught here.
+	err := o.policy.Permit(st.spec)
+	afterVerify := st.verifiedOK
+	st.verifiedOK = false // consumed by this ask
+	if errors.Is(err, ErrVerificationCold) {
+		if o.heldForInstalledVerify(st, specID, afterVerify) {
+			return
+		}
+		err = installedVerifyFailure(installedClass("file changed"))
+	}
+	st.verifyRetried = false
+	if err != nil {
 		o.setNotPermitted(st, err.Error())
 		return
 	}
@@ -3748,6 +3802,50 @@ func (o *owner) heldForWSLUID(st *specState, specID string) bool {
 	st.waitingOnWSLUID = true
 	st.decidedTurn = 0
 	slog.Debug("runtime: wsl instance waits for the WSL user's uid", "spec", specID)
+	return true
+}
+
+// heldForInstalledVerify is admitAndStart's step for an instance whose
+// installed binary Permit could not decide from the verifier's cache
+// (ErrVerificationCold), and reports whether it held st back; false means
+// the start is to be refused as "file changed".
+//
+// The verification may hash a whole package -- seconds for a multi-GB tree --
+// and the owner's every other client (ResolveAddress, Status, every ensure,
+// health results, kill graces) would queue behind it. So it runs off the
+// owner (requestInstalledVerify), and the instance waits for its answer here,
+// before admission: queued, its state untouched, no error recorded, nothing
+// evicted. The answer re-asks it (handleInstalledVerified), and that ask runs
+// the warm check again in the turn that starts the process. Like the WSL UID
+// wait it is held back rather than decided (decidedTurn 0).
+//
+// A miss right after a successful verification (afterVerify: the ask comes
+// from that verification's wake, specState.verifiedOK) means the
+// package changed again in between: one more verification is asked, and a
+// second such miss in a row refuses the start, so a package that keeps
+// changing cannot keep the instance verifying forever.
+//
+// A BURST instance does not wait (as in heldForWSLUID): it is refused at once
+// with ErrInstanceNoCapacity, and the verification is started all the same,
+// so the gateway's next attempt finds the cache warm.
+func (o *owner) heldForInstalledVerify(st *specState, specID string, afterVerify bool) bool {
+	if afterVerify {
+		if st.verifyRetried {
+			st.verifyRetried = false
+			slog.Warn("runtime: installed binary changed again right after its verification; refusing the start", "spec", specID)
+			return false
+		}
+		st.verifyRetried = true
+	}
+	o.requestInstalledVerify(installedVerifyKey(st.spec))
+	if st.burst() {
+		slog.Debug("runtime: burst instance refused: its installed binary needs verification", "spec", specID)
+		o.failPending(st, ErrInstanceNoCapacity)
+		return true
+	}
+	st.waitingOnVerify = true
+	st.decidedTurn = 0
+	slog.Debug("runtime: instance waits for the verification of its installed binary", "spec", specID)
 	return true
 }
 

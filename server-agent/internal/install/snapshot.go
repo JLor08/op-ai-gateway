@@ -234,6 +234,14 @@ func SnapshotDigest(entries []SnapshotEntry) string {
 // Hashes come from cache while the file is unchanged (sameCachedFile); a nil
 // cache hashes every file.
 func VerifySnapshot(root string, entries []SnapshotEntry, cache *hashCache) error {
+	return verifySnapshot(root, entries, cache, true)
+}
+
+// verifySnapshot is VerifySnapshot; without hash a file whose hash the cache
+// does not hold for the file now on disk is ErrVerificationCold instead of
+// being hashed (the ledger's CheckInstalledBinaryWarm). Every other check is
+// the same.
+func verifySnapshot(root string, entries []SnapshotEntry, cache *hashCache, hash bool) error {
 	want := make(map[string]SnapshotEntry, len(entries))
 	for _, e := range entries {
 		want[e.Path] = e
@@ -262,7 +270,7 @@ func VerifySnapshot(root string, entries []SnapshotEntry, cache *hashCache) erro
 		if err != nil {
 			return ErrInstalledFileChanged
 		}
-		return verifyEntry(p, e, fi, cache)
+		return verifyEntry(p, e, fi, cache, hash)
 	})
 	if err != nil {
 		return err
@@ -283,7 +291,7 @@ func VerifySnapshot(root string, entries []SnapshotEntry, cache *hashCache) erro
 	return nil
 }
 
-func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache *hashCache) error {
+func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache *hashCache, hash bool) error {
 	m := fi.Mode()
 	if !m.IsDir() && m&fs.ModeSymlink == 0 && !m.IsRegular() {
 		return ErrInstalledUnexpectedFile
@@ -313,6 +321,9 @@ func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache *hashCache) er
 				}
 				return nil
 			}
+		}
+		if !hash {
+			return ErrVerificationCold
 		}
 		sum, n, err := hashFile(p)
 		if err != nil || n != e.Size {
