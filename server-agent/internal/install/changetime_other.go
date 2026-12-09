@@ -12,3 +12,7 @@ import "io/fs"
 // would add nothing a local writer could not forge; the install dir's ACL is
 // what has to keep other accounts out (see Options.BinariesDir).
 func changeTime(fs.FileInfo) (ns int64, ok bool) { return 0, false }
+
+// fileIdentity is not available here: a StatKey never matches, so a
+// StatCache hashes every file.
+func fileIdentity(fs.FileInfo) (dev, ino uint64, ok bool) { return 0, 0, false }

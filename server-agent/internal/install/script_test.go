@@ -300,7 +300,7 @@ func TestScriptedInstallRefusals(t *testing.T) {
 			in, d := newLifecycle(t, opts)
 			in.Apply(docOf(scriptedCopy(t, src, srv, "job-r", c.platform, "echo never\n")))
 			r := waitPhase(t, in, "job-r", transfer.PhaseFailed)
-			if r.ErrorCode != c.code || r.ErrorMessage != messageFor(c.code) || r.ScriptLog != "" {
+			if r.ErrorCode != c.code || r.ErrorMessage != MessageFor(c.code) || r.ScriptLog != "" {
 				t.Fatalf("report = %+v, want %s", r, c.code)
 			}
 			if led.begun() != 0 {
@@ -361,7 +361,7 @@ func TestScriptFailures(t *testing.T) {
 			unsealOnCleanup(t, final)
 			in.Apply(docOf(scriptedCopy(t, src, srv, "job-f", opts.Platform, c.script)))
 			r := waitPhase(t, in, "job-f", transfer.PhaseFailed)
-			if r.ErrorCode != c.code || r.ErrorMessage != messageFor(c.code) {
+			if r.ErrorCode != c.code || r.ErrorMessage != MessageFor(c.code) {
 				t.Fatalf("report = %+v, want %s", r, c.code)
 			}
 			if !strings.Contains(r.ScriptLog, c.logged) {
@@ -483,7 +483,7 @@ func TestScriptInterruptedReport(t *testing.T) {
 	t.Cleanup(in2.Close)
 	in2.Apply(docOf(job))
 	r := waitPhase(t, in2, "job-i", transfer.PhaseFailed)
-	if r.ErrorCode != CodeScriptInterrupted || r.ErrorMessage != messageFor(CodeScriptInterrupted) {
+	if r.ErrorCode != CodeScriptInterrupted || r.ErrorMessage != MessageFor(CodeScriptInterrupted) {
 		t.Fatalf("report = %+v", r)
 	}
 	if exists(final) || led2.Pending("job-i") {
@@ -531,7 +531,7 @@ func TestRunningJobIgnoresSourcePastPull(t *testing.T) {
 }
 
 func TestTailBuffer(t *testing.T) {
-	var tb tailBuffer
+	var tb TailBuffer
 	in := make([]byte, 40<<10)
 	for i := range in {
 		in[i] = 'a' + byte(i%26)
@@ -545,7 +545,7 @@ func TestTailBuffer(t *testing.T) {
 		t.Fatalf("tail = %d bytes, want the last 16 KiB", len(got))
 	}
 
-	var bad tailBuffer
+	var bad TailBuffer
 	_, _ = bad.Write([]byte("ok \xff\xfe end"))
 	if got := bad.String(); got != "ok � end" {
 		t.Fatalf("sanitized = %q", got)
@@ -553,14 +553,14 @@ func TestTailBuffer(t *testing.T) {
 
 	// Invalid bytes everywhere: the sanitized tail is still valid UTF-8 and
 	// at most 16 KiB.
-	var worst tailBuffer
+	var worst TailBuffer
 	_, _ = worst.Write(bytes.Repeat([]byte("\xffa"), 20<<10))
 	if got := worst.String(); !utf8.ValidString(got) || len(got) > 16<<10 || !strings.HasSuffix(got, "�a") {
 		t.Fatalf("worst case = %d bytes, valid %v", len(got), utf8.ValidString(got))
 	}
 
 	// A multi-byte rune cut by the 16 KiB window is dropped, not replaced.
-	var cut tailBuffer
+	var cut TailBuffer
 	_, _ = cut.Write([]byte("ü"))
 	_, _ = cut.Write(bytes.Repeat([]byte("x"), 16<<10-1))
 	if got := cut.String(); got != strings.Repeat("x", 16<<10-1) {
@@ -603,14 +603,14 @@ func TestScriptedCommittedResultCarriesDigest(t *testing.T) {
 
 // TestScriptStopRacingShellExit: when the stop that cancels the job also
 // kills the shell (systemd KillMode=control-group signals the script's group
-// with the agent), runScript reports the cancel, not a failed script, and
+// with the agent), RunScript reports the cancel, not a failed script, and
 // the worker takes the clean-stop path: no terminal outcome, staging kept,
 // tree removed, no record.
 func TestScriptStopRacingShellExit(t *testing.T) {
 	requireNonRoot(t)
 	t.Cleanup(func() { scriptExitedHook = nil })
 
-	t.Run("runScript", func(t *testing.T) {
+	t.Run("RunScript", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "s.sh"), []byte("kill -TERM $$\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -618,7 +618,7 @@ func TestScriptStopRacingShellExit(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		scriptExitedHook = cancel
-		err := runScript(ctx, scriptRun{Dir: dir, Script: "./s.sh", Env: scriptEnv(dir, "n", "v", "p"), Timeout: time.Minute, Log: &tailBuffer{}})
+		err := RunScript(ctx, ScriptRun{Dir: dir, Script: "./s.sh", Env: ScriptEnv(dir, "n", "v", "p"), Timeout: time.Minute, Log: &TailBuffer{}})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
@@ -750,7 +750,7 @@ func TestScriptStragglerHelper(t *testing.T) {
 }
 
 // TestScriptStragglerDoesNotHang: a process that left the script's process
-// group (setsid) and holds the log pipe does not keep runScript waiting
+// group (setsid) and holds the log pipe does not keep RunScript waiting
 // beyond the drain bound.
 func TestScriptStragglerDoesNotHang(t *testing.T) {
 	requireNonRoot(t)
@@ -767,10 +767,10 @@ func TestScriptStragglerDoesNotHang(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "s.sh"), []byte(script), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	env := append(scriptEnv(dir, "n", "v", "p"), "OP_TEST_STRAGGLER_PID="+pidFile)
-	log := &tailBuffer{}
+	env := append(ScriptEnv(dir, "n", "v", "p"), "OP_TEST_STRAGGLER_PID="+pidFile)
+	log := &TailBuffer{}
 	start := time.Now()
-	err = runScript(context.Background(), scriptRun{Dir: dir, Script: "./s.sh", Env: env, Timeout: time.Minute, Log: log})
+	err = RunScript(context.Background(), ScriptRun{Dir: dir, Script: "./s.sh", Env: env, Timeout: time.Minute, Log: log})
 	took := time.Since(start)
 	pid := readPid(t, pidFile)
 	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
@@ -778,7 +778,7 @@ func TestScriptStragglerDoesNotHang(t *testing.T) {
 		t.Fatalf("err = %v, log %q", err, log.String())
 	}
 	if took > scriptDrain+3*time.Second {
-		t.Fatalf("runScript took %v with a straggler holding the log pipe", took)
+		t.Fatalf("RunScript took %v with a straggler holding the log pipe", took)
 	}
 	if processGone(pid) {
 		t.Fatal("the straggler did not survive the group kill; the test proves nothing")

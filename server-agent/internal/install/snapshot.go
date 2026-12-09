@@ -98,6 +98,15 @@ func (c *hashCache) store(k string, fi os.FileInfo, sum string) {
 	c.mu.Unlock()
 }
 
+// cacheOrNone turns a nil fileHashCache into a nil *hashCache, whose
+// methods are no-ops, so callers never test for nil.
+func cacheOrNone(c fileHashCache) fileHashCache {
+	if c == nil {
+		return (*hashCache)(nil)
+	}
+	return c
+}
+
 // Seal clears every write bit of the tree, files first and then directories
 // (post-order), so a directory is still traversable while its children are
 // changed. Symlinks are untouched.
@@ -167,7 +176,8 @@ func TakeSnapshot(root string) ([]SnapshotEntry, error) {
 // holds for the file now on disk is not read; a hashed one is stored; nil
 // hashes every file) and a context checked at every node of the walk (its
 // error is returned as is).
-func takeSnapshot(ctx context.Context, root string, cache *hashCache) ([]SnapshotEntry, error) {
+func takeSnapshot(ctx context.Context, root string, cache fileHashCache) ([]SnapshotEntry, error) {
+	cache = cacheOrNone(cache)
 	if fi, err := os.Lstat(root); err != nil {
 		return nil, err
 	} else if !fi.IsDir() {
@@ -265,7 +275,7 @@ func VerifySnapshot(root string, entries []SnapshotEntry, cache *hashCache) erro
 // being hashed (the ledger's CheckInstalledBinaryWarm). Every other check is
 // the same. ctx is checked at every node of the walk; a cancelled walk
 // returns ctx's error.
-func verifySnapshot(ctx context.Context, root string, entries []SnapshotEntry, cache *hashCache, hash bool) error {
+func verifySnapshot(ctx context.Context, root string, entries []SnapshotEntry, cache fileHashCache, hash bool) error {
 	return verifyPrepared(ctx, root, prepareSnapshot(entries), cache, hash)
 }
 
@@ -287,7 +297,8 @@ func prepareSnapshot(entries []SnapshotEntry) *preparedSnapshot {
 }
 
 // verifyPrepared is verifySnapshot over a prepared snapshot.
-func verifyPrepared(ctx context.Context, root string, snap *preparedSnapshot, cache *hashCache, hash bool) error {
+func verifyPrepared(ctx context.Context, root string, snap *preparedSnapshot, cache fileHashCache, hash bool) error {
+	cache = cacheOrNone(cache)
 	seen := make(map[string]struct{}, len(snap.sorted))
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
@@ -334,7 +345,7 @@ func verifyPrepared(ctx context.Context, root string, snap *preparedSnapshot, ca
 	return nil
 }
 
-func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache *hashCache, hash bool) error {
+func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache, hash bool) error {
 	m := fi.Mode()
 	if !m.IsDir() && m&fs.ModeSymlink == 0 && !m.IsRegular() {
 		return ErrInstalledUnexpectedFile
@@ -357,13 +368,11 @@ func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache *hashCache, ha
 		if !m.IsRegular() || uint32(m.Perm()) != e.Mode || fi.Size() != e.Size {
 			return ErrInstalledFileChanged
 		}
-		if cache != nil {
-			if sum, ok := cache.lookup(p, fi); ok {
-				if sum != e.SHA256 {
-					return ErrInstalledFileChanged
-				}
-				return nil
+		if sum, ok := cache.lookup(p, fi); ok {
+			if sum != e.SHA256 {
+				return ErrInstalledFileChanged
 			}
+			return nil
 		}
 		if !hash {
 			return ErrVerificationCold
@@ -372,9 +381,7 @@ func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache *hashCache, ha
 		if err != nil || n != e.Size {
 			return ErrInstalledFileChanged
 		}
-		if cache != nil {
-			cache.store(p, fi, sum)
-		}
+		cache.store(p, fi, sum)
 		if sum != e.SHA256 {
 			return ErrInstalledFileChanged
 		}

@@ -27,6 +27,7 @@ import (
 	"op-ai-server-agent/internal/helper"
 	"op-ai-server-agent/internal/hostpower"
 	"op-ai-server-agent/internal/install"
+	"op-ai-server-agent/internal/installhelper"
 	"op-ai-server-agent/internal/proxy"
 	"op-ai-server-agent/internal/storage"
 	"op-ai-server-agent/internal/transfer"
@@ -62,6 +63,13 @@ func main() {
 	// over a Unix socket; like hostpower it needs no config file.
 	if len(os.Args) > 1 && os.Args[1] == "helper" {
 		os.Exit(helper.Main(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
+	// install-helper is this binary's Linux build run inside a WSL distro by
+	// the Windows agent (wsl.exe -d <distro> -u <runtime_wsl_user> --): it
+	// holds no state and reads no config file.
+	if len(os.Args) > 1 && os.Args[1] == "install-helper" {
+		os.Exit(installhelper.Main(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
 
 	cfg, err := config.Load(os.Args[1:], os.Getenv)

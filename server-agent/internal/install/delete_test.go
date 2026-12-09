@@ -125,7 +125,7 @@ func TestDeleteSnapshotRefusesForeignFile(t *testing.T) {
 	must(t, os.Chmod(bin, 0o555))
 
 	r := s.deleteSnapshot(t, "del-1", transfer.PhaseFailed)
-	if r.ErrorCode != CodePackageChanged || r.ErrorMessage != messageFor(CodePackageChanged) ||
+	if r.ErrorCode != CodePackageChanged || r.ErrorMessage != MessageFor(CodePackageChanged) ||
 		strings.Contains(r.ErrorMessage, s.final) {
 		t.Fatalf("delete with a foreign file = %+v", r)
 	}

@@ -38,13 +38,14 @@ func defaultIsRoot() bool { return os.Geteuid() == 0 }
 // natively: never as uid 0.
 func NativeScriptsSupported() bool { return !defaultIsRoot() }
 
-// runScript runs r.Script with sh in its own process group. It returns nil
+// RunScript runs r.Script with sh in its own process group. It returns nil
 // for a zero exit, ctx's error when ctx ended, CodeScriptTimeout after
-// r.Timeout and CodeScriptFailed for anything else. On a cancel or timeout
+// r.Timeout and CodeScriptFailed for anything else (wrapping a
+// *ScriptExitError when the shell ran and exited unsuccessfully). On a cancel or timeout
 // the group gets SIGTERM and, scriptKillGrace later, SIGKILL; after the
 // script ended, whatever of its group is left is killed too, so nothing
 // keeps writing to the tree.
-func runScript(ctx context.Context, r scriptRun) error {
+func RunScript(ctx context.Context, r ScriptRun) error {
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return &Error{Code: CodeScriptFailed, Err: errors.New("the script log could not be opened")}
@@ -102,7 +103,11 @@ func runScript(ctx context.Context, r scriptRun) error {
 	case stopErr != nil:
 		return stopErr
 	case waitErr != nil:
-		return &Error{Code: CodeScriptFailed, Err: errors.New("the script exited unsuccessfully")}
+		code := -1
+		if ee, ok := errors.AsType[*exec.ExitError](waitErr); ok {
+			code = ee.ExitCode()
+		}
+		return &Error{Code: CodeScriptFailed, Err: &ScriptExitError{Code: code}}
 	}
 	return nil
 }

@@ -48,21 +48,27 @@ const DefaultScriptTimeout = 2 * time.Hour
 // scriptPATH is the PATH every install script gets.
 const scriptPATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-// scriptRun is one install script run: `sh <Script>` with cwd Dir and
+// ScriptRun is one install script run: `sh <Script>` with cwd Dir and
 // exactly the environment Env, its stdout and stderr into Log, killed (with
 // its whole process group) after Timeout or when the context ends.
-type scriptRun struct {
+type ScriptRun struct {
 	Dir, Script string
 	Env         []string
 	Timeout     time.Duration
-	Log         *tailBuffer
+	Log         *TailBuffer
 }
 
-// scriptEnv is the complete environment of an install script: a fixed PATH,
+// ScriptExitError is the cause of a CodeScriptFailed whose shell ran and
+// exited unsuccessfully: Code is its exit status, -1 when a signal ended it.
+type ScriptExitError struct{ Code int }
+
+func (e *ScriptExitError) Error() string { return "the script exited unsuccessfully" }
+
+// ScriptEnv is the complete environment of an install script: a fixed PATH,
 // the running user's HOME, LANG=C.UTF-8, TMPDIR (inherited or /tmp), the
 // package facts, and the reserved mirror hooks, always empty here. Nothing
 // else of the agent's environment reaches the script.
-func scriptEnv(dir, name, version, platform string) []string {
+func ScriptEnv(dir, name, version, platform string) []string {
 	home := os.Getenv("HOME")
 	if home == "" {
 		if u, err := user.Current(); err == nil && u.HomeDir != "" {
@@ -96,15 +102,15 @@ func NativePlatform() string { return pkgfmt.HostPlatform(runtime.GOOS, runtime.
 // scriptLogMax is the script log tail kept and reported, in bytes.
 const scriptLogMax = 16 << 10
 
-// tailBuffer keeps the last scriptLogMax bytes written to it. It is safe for
+// TailBuffer keeps the last scriptLogMax bytes written to it. It is safe for
 // concurrent use (the script's output is written while reports read it).
-type tailBuffer struct {
+type TailBuffer struct {
 	mu sync.Mutex
 	b  []byte
 }
 
 // Write appends p, dropping the oldest bytes beyond scriptLogMax.
-func (t *tailBuffer) Write(p []byte) (int, error) {
+func (t *TailBuffer) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(p) >= scriptLogMax {
@@ -122,7 +128,7 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 // rune cut by the window is dropped, every other invalid byte sequence is
 // replaced with U+FFFD, and the result is shortened from the front (at a rune
 // boundary) if replacements made it longer than the window.
-func (t *tailBuffer) String() string {
+func (t *TailBuffer) String() string {
 	t.mu.Lock()
 	b := append([]byte(nil), t.b...)
 	t.mu.Unlock()

@@ -602,7 +602,7 @@ func failedReport(id string, err error) transfer.JobReport {
 	case errors.As(err, &ae):
 		code = ae.Code
 	}
-	return transfer.JobReport{JobID: id, Phase: transfer.PhaseFailed, ErrorCode: code, ErrorMessage: messageFor(code)}
+	return transfer.JobReport{JobID: id, Phase: transfer.PhaseFailed, ErrorCode: code, ErrorMessage: MessageFor(code)}
 }
 
 var codeMessages = map[string]string{
@@ -636,7 +636,9 @@ var codeMessages = map[string]string{
 	CodeScriptRootRefused: "install scripts never run while the agent runs as root",
 }
 
-func messageFor(code string) string {
+// MessageFor is the fixed English message of a copy, install or archive
+// error code (never a path).
+func MessageFor(code string) string {
 	if m, ok := codeMessages[code]; ok {
 		return m
 	}

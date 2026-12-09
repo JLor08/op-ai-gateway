@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package installhelper
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"op-ai-server-agent/internal/diskspace"
+	"op-ai-server-agent/internal/install"
+	"op-ai-server-agent/internal/pkgfmt"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// maxScriptTimeout is the upper bound of install_script_timeout.
+const maxScriptTimeout = 24 * time.Hour
+
+// cmdVersion answers {"protocol":1,"platform":"<pkgfmt.HostPlatform>"}.
+func cmdVersion(*opts, io.Reader) (answer, error) {
+	return answer{"protocol": Protocol, "platform": install.NativePlatform()}, nil
+}
+
+// cmdStatfs: --root. Answers {"total":<bytes>,"free":<bytes>} of the volume
+// holding the root.
+func cmdStatfs(o *opts, _ io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	_ = root.Close()
+	total, free, err := diskspace.Usage(o.root)
+	if err != nil {
+		return nil, fail(install.CodeSpaceUnknown)
+	}
+	return answer{"total": total, "free": free}, nil
+}
+
+// cmdExtract: --root --job; header {"format","entries","limits"?}, payload
+// the archive. Writes the archive to <root>/.staging/<job>/archive<ext>,
+// then extracts it into <root>/.staging/<job>/tree (reset first) with
+// install.ExtractInto (pkgfmt.Extract and its listing checks), and removes
+// the archive file. Answers {}.
+func cmdExtract(o *opts, stdin io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := checkJob(o.job); err != nil {
+		return nil, err
+	}
+	var h extractHeader
+	if err := readHeader(stdin, &h); err != nil {
+		return nil, err
+	}
+	ext := pkgfmt.ArchiveExt(h.Format)
+	if ext == "" {
+		return nil, fail(pkgfmt.CodeFormat)
+	}
+	if len(h.Entries) == 0 {
+		return nil, fail(CodeBadArgs)
+	}
+	lim := pkgfmt.DefaultLimits
+	if h.Limits != nil {
+		if h.Limits.MaxEntries <= 0 || h.Limits.MaxUnpackedBytes <= 0 {
+			return nil, fail(CodeBadArgs)
+		}
+		lim = pkgfmt.Limits{MaxEntries: h.Limits.MaxEntries, MaxUnpackedBytes: h.Limits.MaxUnpackedBytes}
+	}
+	staging := stagingRel(o.job)
+	if err := makeDirs(root, staging, 0o700); err != nil {
+		return nil, err
+	}
+	archive := path.Join(staging, "archive"+ext)
+	if err := writeNew(root, archive, stdin); err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Remove(archive) }()
+	abs := filepath.Join(o.root, filepath.FromSlash(archive))
+	if err := install.ExtractInto(context.Background(), root, path.Join(staging, "tree"), abs, h.Format, h.Entries, lim); err != nil {
+		return nil, err
+	}
+	return answer{}, nil
+}
+
+// writeNew writes r to a new 0600 file rel inside root (a file already
+// there is removed first; it is never written through), synced.
+func writeNew(root *os.Root, rel string, r io.Reader) error {
+	if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fail(install.CodeIOFailed)
+	}
+	f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fail(install.CodeIOFailed)
+	}
+	_, cerr := io.Copy(f, r)
+	serr := f.Sync()
+	if err := f.Close(); cerr != nil || serr != nil || err != nil {
+		_ = root.Remove(rel)
+		return fail(install.CodeIOFailed)
+	}
+	return nil
+}
+
+// cmdModelPut: --root --job --index --size --sha256; header {} (no
+// fields), payload the file's bytes. Writes
+// <root>/.staging/<job>/files/<index> (0600), hashing while writing; at most
+// size+1 bytes are read. A size other than --size is copy.size_mismatch, a
+// SHA-256 other than --sha256 copy.hash_mismatch; either removes the file.
+// Answers {}.
+func cmdModelPut(o *opts, stdin io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := checkJob(o.job); err != nil {
+		return nil, err
+	}
+	if o.index < 0 || o.size < 0 || !validSHA256(o.sha) {
+		return nil, fail(CodeBadArgs)
+	}
+	var h struct{}
+	if err := readHeader(stdin, &h); err != nil {
+		return nil, err
+	}
+	files := path.Join(stagingRel(o.job), "files")
+	if err := makeDirs(root, files, 0o700); err != nil {
+		return nil, err
+	}
+	rel := path.Join(files, strconv.Itoa(o.index))
+	hash := sha256.New()
+	if err := writeNew(root, rel, io.TeeReader(io.LimitReader(stdin, o.size+1), hash)); err != nil {
+		return nil, err
+	}
+	fi, err := root.Lstat(rel)
+	switch {
+	case err != nil || !fi.Mode().IsRegular():
+		_ = root.Remove(rel)
+		return nil, fail(install.CodeIOFailed)
+	case fi.Size() != o.size:
+		_ = root.Remove(rel)
+		return nil, fail(install.CodeSizeMismatch)
+	case hex.EncodeToString(hash.Sum(nil)) != o.sha:
+		_ = root.Remove(rel)
+		return nil, fail(install.CodeHashMismatch)
+	}
+	return answer{}, nil
+}
+
+func validSHA256(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// cmdAssemble: --root --job; header {"files":[{"index","rel_path"}]}.
+// Builds a model's tree at <root>/.staging/<job>/tree (reset first) by
+// moving each files/<index> to tree/<rel_path>, 0644
+// (install.AssembleStaged). Answers {}.
+func cmdAssemble(o *opts, stdin io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := checkJob(o.job); err != nil {
+		return nil, err
+	}
+	var h assembleHeader
+	if err := readHeader(stdin, &h); err != nil {
+		return nil, err
+	}
+	if len(h.Files) == 0 {
+		return nil, fail(CodeBadArgs)
+	}
+	staging := stagingRel(o.job)
+	seenIdx, seenRel := map[int]struct{}{}, map[string]struct{}{}
+	staged := make([]install.StagedFile, 0, len(h.Files))
+	for _, f := range h.Files {
+		_, dupI := seenIdx[f.Index]
+		_, dupR := seenRel[f.RelPath]
+		if f.Index < 0 || !pkgfmt.ValidRelPath(f.RelPath) || dupI || dupR {
+			return nil, fail(CodeBadArgs)
+		}
+		seenIdx[f.Index], seenRel[f.RelPath] = struct{}{}, struct{}{}
+		staged = append(staged, install.StagedFile{Staged: path.Join(staging, "files", strconv.Itoa(f.Index)), RelPath: f.RelPath})
+	}
+	if err := checkPackageDir(o.root, path.Join(staging, "files")); err != nil {
+		return nil, err
+	}
+	for _, sf := range staged {
+		if fi, err := root.Lstat(sf.Staged); err != nil || !fi.Mode().IsRegular() {
+			return nil, fail(install.CodeIOFailed)
+		}
+	}
+	tree := path.Join(staging, "tree")
+	if err := root.RemoveAll(tree); err != nil {
+		return nil, fail(install.CodeIOFailed)
+	}
+	if err := install.AssembleStaged(root, tree, staged); err != nil {
+		return nil, err
+	}
+	return answer{}, nil
+}
+
+// cmdRename: --root --job --rel. Renames <root>/.staging/<job>/tree onto
+// <root>/<rel>, which must not exist (install.target_exists); the parents are
+// created 0755, every component a real directory. Answers {}.
+func cmdRename(o *opts, _ io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := checkJob(o.job); err != nil {
+		return nil, err
+	}
+	if _, err := checkRel(o.rel); err != nil {
+		return nil, err
+	}
+	tree := path.Join(stagingRel(o.job), "tree")
+	if err := checkPackageDir(o.root, tree); err != nil {
+		return nil, err
+	}
+	parent := path.Dir(o.rel)
+	if err := realDirsOrAbsent(root, parent); err != nil {
+		return nil, err
+	}
+	if _, err := root.Lstat(o.rel); err == nil {
+		return nil, fail(install.CodeTargetExists)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fail(install.CodeIOFailed)
+	}
+	if err := makeDirs(root, parent, 0o755); err != nil {
+		return nil, err
+	}
+	if err := root.Rename(tree, o.rel); err != nil {
+		if _, lerr := root.Lstat(o.rel); lerr == nil {
+			return nil, fail(install.CodeTargetExists)
+		}
+		return nil, fail(install.CodeIOFailed)
+	}
+	return answer{}, nil
+}
+
+// Script env names (install.ScriptEnv's): HOME and TMPDIR a caller may set,
+// the package facts it must set; every other name it may only repeat with
+// the value the helper computes.
+var (
+	callerScriptEnv   = []string{"HOME", "TMPDIR"}
+	requiredScriptEnv = []string{"OP_PACKAGE_NAME", "OP_PACKAGE_VERSION", "OP_PLATFORM"}
+)
+
+// cmdRunScript: --root --rel --script --timeout (0 < t <= 24h) and --env
+// K=V (repeatable). Runs `sh ./<script>` with cwd <root>/<rel> through
+// install.RunScript (own process group, SIGTERM then SIGKILL after 5 s,
+// bounded log drain) under --timeout. The environment is install.ScriptEnv:
+// only its names are accepted; OP_PACKAGE_NAME, OP_PACKAGE_VERSION and
+// OP_PLATFORM are required (OP_PLATFORM must be this helper's platform,
+// install.platform_mismatch otherwise), HOME and TMPDIR may be set, every
+// other name only repeated with the value the helper computes. EOF on stdin
+// cancels (helper.cancelled). Answers {"exit":0,"log":"..."}; a failure
+// carries "exit" (the shell's status, -1 when it did not exit by itself)
+// and "log" as well.
+func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	_ = root.Close()
+	if _, err := checkRel(o.rel); err != nil {
+		return nil, err
+	}
+	if !pkgfmt.ValidDescriptorPath(o.script) {
+		return nil, fail(CodeBadPath)
+	}
+	if o.timeout <= 0 || o.timeout > maxScriptTimeout {
+		return nil, fail(CodeBadArgs)
+	}
+	dir := filepath.Join(o.root, filepath.FromSlash(o.rel))
+	env, err := scriptEnv(dir, o.env)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPackageDir(o.root, o.rel); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if stdin != nil {
+		go func() {
+			_, _ = io.Copy(io.Discard, stdin)
+			cancel()
+		}()
+	}
+	log := &install.TailBuffer{}
+	err = install.RunScript(ctx, install.ScriptRun{
+		Dir:     dir,
+		Script:  "./" + o.script, // never read as an option of sh
+		Env:     env,
+		Timeout: o.timeout,
+		Log:     log,
+	})
+	if err == nil {
+		return answer{"exit": 0, "log": log.String()}, nil
+	}
+	exit := -1
+	if ee, ok := errors.AsType[*install.ScriptExitError](err); ok {
+		exit = ee.Code
+	}
+	code := codeOf(err)
+	if errors.Is(err, context.Canceled) {
+		code = CodeCancelled
+	}
+	return nil, &failure{code: code, extra: answer{"exit": exit, "log": log.String()}}
+}
+
+// scriptEnv builds the script environment from the --env values (see
+// cmdRunScript).
+func scriptEnv(dir string, given []string) ([]string, error) {
+	vals := map[string]string{}
+	for _, kv := range given {
+		k, v, ok := strings.Cut(kv, "=")
+		if _, dup := vals[k]; !ok || dup {
+			return nil, fail(CodeBadArgs)
+		}
+		vals[k] = v
+	}
+	for _, k := range requiredScriptEnv {
+		if _, ok := vals[k]; !ok {
+			return nil, fail(CodeBadArgs)
+		}
+	}
+	if vals["OP_PLATFORM"] != install.NativePlatform() {
+		return nil, fail(install.CodePlatformMismatch)
+	}
+	env := install.ScriptEnv(dir, vals["OP_PACKAGE_NAME"], vals["OP_PACKAGE_VERSION"], vals["OP_PLATFORM"])
+	index := make(map[string]int, len(env))
+	for i, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		index[k] = i
+	}
+	for k, v := range vals {
+		i, known := index[k]
+		switch {
+		case !known:
+			return nil, fail(CodeBadArgs)
+		case slices.Contains(callerScriptEnv, k):
+			env[i] = k + "=" + v
+		case env[i] != k+"="+v:
+			return nil, fail(CodeBadArgs)
+		}
+	}
+	return env, nil
+}
+
+// cmdSealSnapshot: --root --rel and --entrypoint <path> (repeatable).
+// install.SealAndSnapshot on <root>/<rel>: seal, snapshot, every entry point
+// an executable regular file of it. Answers {"entries":[SnapshotEntry],
+// "digest":"<install.SnapshotDigest>","stats":[StatKey]} -- stats are the
+// hashes the snapshot just computed, a warm cache for the first verify.
+func cmdSealSnapshot(o *opts, _ io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	_ = root.Close()
+	if _, err := checkRel(o.rel); err != nil {
+		return nil, err
+	}
+	for _, ep := range o.entrypoints {
+		if !pkgfmt.ValidDescriptorPath(ep) {
+			return nil, fail(CodeBadArgs)
+		}
+	}
+	if err := checkPackageDir(o.root, o.rel); err != nil {
+		return nil, err
+	}
+	cache := install.NewStatCache(nil)
+	entries, err := install.SealAndSnapshot(filepath.Join(o.root, filepath.FromSlash(o.rel)), o.entrypoints, cache)
+	if err != nil {
+		return nil, err
+	}
+	return answer{"entries": entries, "digest": install.SnapshotDigest(entries), "stats": cache.Stats()}, nil
+}
+
+// decodePackage decodes a verify/remove header's entries for its mode:
+// snapshot entries (install.ValidSnapshotEntries) or the archive file list
+// of a package of kind (install.ValidRecordFiles, at least one file).
+func decodePackage(h packageHeader, kind string) (snap []install.SnapshotEntry, files []install.RecordFile, err error) {
+	switch h.Mode {
+	case modeSnapshot:
+		if err := strictDecode(h.Entries, &snap); err != nil {
+			return nil, nil, err
+		}
+		if !install.ValidSnapshotEntries(snap) {
+			return nil, nil, fail(CodeBadArgs)
+		}
+		if snap == nil {
+			snap = []install.SnapshotEntry{}
+		}
+		return snap, nil, nil
+	case modeArchive:
+		var wire []archiveFile
+		if err := strictDecode(h.Entries, &wire); err != nil {
+			return nil, nil, err
+		}
+		files = make([]install.RecordFile, len(wire))
+		for i, f := range wire {
+			files[i] = install.RecordFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256, Executable: f.Executable}
+		}
+		if len(files) == 0 || !install.ValidRecordFiles(kind, files) {
+			return nil, nil, fail(CodeBadArgs)
+		}
+		return nil, files, nil
+	}
+	return nil, nil, fail(CodeBadArgs)
+}
+
+// cmdVerify: --root --rel; header {"mode":"snapshot"|"archive","entries":
+// [...],"cache":[StatKey]}. Checks <root>/<rel> with the native code:
+// install.VerifySnapshotPackage (snapshot) or install.VerifyArchivePackage
+// (archive: today's tree rules, no symlinks), hashes from the cache while a
+// file is unchanged. A completed check answers ok:true with
+// {"verified":bool,"class":"" or the failure class,"rehashed":<files
+// hashed>,"stats":[StatKey]} -- stats is the cache to hand back next time.
+func cmdVerify(o *opts, stdin io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	_ = root.Close()
+	kind, err := checkRel(o.rel)
+	if err != nil {
+		return nil, err
+	}
+	var h packageHeader
+	if err := readHeader(stdin, &h); err != nil {
+		return nil, err
+	}
+	snap, files, err := decodePackage(h, kind)
+	if err != nil {
+		return nil, err
+	}
+	cache := install.NewStatCache(h.Cache)
+	if snap != nil {
+		err = install.VerifySnapshotPackage(context.Background(), o.root, o.rel, snap, cache)
+	} else {
+		err = install.VerifyArchivePackage(o.root, o.rel, files, cache)
+	}
+	return answer{"verified": err == nil, "class": classOf(err), "rehashed": cache.Rehashed(), "stats": cache.Stats()}, nil
+}
+
+// classOf is a verification failure's class ("" for nil), "verification
+// error" for a failure that carries none.
+func classOf(err error) string {
+	if err == nil {
+		return ""
+	}
+	if rc, ok := errors.AsType[interface {
+		error
+		ReasonClass() string
+	}](err); ok {
+		return rc.ReasonClass()
+	}
+	return "verification error"
+}
+
+// cmdRemove: either --root --staging --job, which removes
+// <root>/.staging/<job> (idempotent; answers {}), or --root --rel with
+// header {"mode","entries"} (as verify, without cache), which removes the
+// package at <root>/<rel> exactly as the native delete does for its mode:
+// install.RemoveSnapshotPackage (unseal, entries in reverse path order,
+// links as links, foreign entries kept: install.package_changed) or
+// install.RemoveArchivePackage (listed files, then empty directories). A
+// package that is not there is removed already ({}). The in-use refusal is
+// the Windows agent's.
+func cmdRemove(o *opts, stdin io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if o.staging {
+		if o.rel != "" {
+			return nil, fail(CodeBadArgs)
+		}
+		if err := checkJob(o.job); err != nil {
+			return nil, err
+		}
+		if err := realDirsOrAbsent(root, ".staging"); err != nil {
+			return nil, err
+		}
+		if err := root.RemoveAll(stagingRel(o.job)); err != nil {
+			return nil, fail(install.CodeIOFailed)
+		}
+		return answer{}, nil
+	}
+	if o.job != "" {
+		return nil, fail(CodeBadArgs)
+	}
+	kind, err := checkRel(o.rel)
+	if err != nil {
+		return nil, err
+	}
+	var h packageHeader
+	if err := readHeader(stdin, &h); err != nil {
+		return nil, err
+	}
+	if len(h.Cache) != 0 {
+		return nil, fail(CodeBadArgs)
+	}
+	snap, files, err := decodePackage(h, kind)
+	if err != nil {
+		return nil, err
+	}
+	if snap != nil {
+		err = install.RemoveSnapshotPackage(root, o.rel, snap)
+	} else {
+		err = install.RemoveArchivePackage(root, o.rel, files)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return answer{}, nil
+}

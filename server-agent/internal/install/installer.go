@@ -399,7 +399,7 @@ type copyJob struct {
 	tickDone int64
 	// log is the script log of a scripted install, set when its script
 	// starts (nil before and for every other job).
-	log *tailBuffer
+	log *TailBuffer
 	// src is the source endpoint the next request dials. It starts as the
 	// admitted spec's and is replaced (setSource) when a later document
 	// derives another path for the job: the gateway computes the source

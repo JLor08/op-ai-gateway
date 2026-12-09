@@ -204,10 +204,10 @@ func (j *copyJob) pastPull() bool {
 }
 
 // startScriptLog gives the job its script log (reported from now on).
-func (j *copyJob) startScriptLog() *tailBuffer {
+func (j *copyJob) startScriptLog() *TailBuffer {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.log = &tailBuffer{}
+	j.log = &TailBuffer{}
 	return j.log
 }
 
@@ -288,20 +288,28 @@ func (j *copyJob) checkStaged() error {
 // staged file into tree (inside the root). Checkpoint files stay behind in
 // files/ and are removed with the staging directory.
 func (j *copyJob) assembleTree(tree string) error {
-	if err := j.root.MkdirAll(tree, 0o755); err != nil {
+	return AssembleStaged(j.root, tree, j.stagedFiles())
+}
+
+// AssembleStaged builds a model's rel_path tree at tree inside root by
+// renaming each staged file (StagedFile.Staged, inside root) to
+// tree/RelPath, mode 0644 (the native installer's and the WSL helper's
+// assemble). The caller validated every path.
+func AssembleStaged(root *os.Root, tree string, files []StagedFile) error {
+	if err := root.MkdirAll(tree, 0o755); err != nil {
 		return &Error{Code: CodeIOFailed, Err: errors.New("staging tree could not be created")}
 	}
-	for _, sf := range j.stagedFiles() {
+	for _, sf := range files {
 		dst := path.Join(tree, sf.RelPath)
-		if err := j.root.MkdirAll(path.Dir(dst), 0o755); err != nil {
+		if err := root.MkdirAll(path.Dir(dst), 0o755); err != nil {
 			return &Error{Code: CodeIOFailed, Err: errors.New("staging tree could not be created")}
 		}
-		if err := j.root.Rename(sf.Staged, dst); err != nil {
+		if err := root.Rename(sf.Staged, dst); err != nil {
 			return &Error{Code: CodeIOFailed, Err: errors.New("a staged file could not be moved into the tree")}
 		}
 		// Staged data is written 0600; installed files follow the extracted
 		// binaries' 0644 so a runtime under another account can read them.
-		if err := j.root.Chmod(dst, 0o644); err != nil {
+		if err := root.Chmod(dst, 0o644); err != nil {
 			return &Error{Code: CodeIOFailed, Err: errors.New("an installed file mode could not be set")}
 		}
 	}
@@ -312,19 +320,59 @@ func (j *copyJob) assembleTree(tree string) error {
 // anchored there, requiring exactly the document's listing.
 func (in *Installer) extract(ctx context.Context, st *jobState, tree string) error {
 	j := st.job
-	if err := j.root.RemoveAll(tree); err != nil {
+	archive := filepath.Join(st.dir, filepath.FromSlash(j.stagedRel(0)))
+	return ExtractInto(ctx, j.root, tree, archive, j.spec.Package.ArchiveFormat, st.entries, pkgfmt.DefaultLimits)
+}
+
+// ExtractInto resets tree inside root (removed, then created 0755) and
+// extracts the archive at archivePath into it through an os.Root anchored
+// there, requiring exactly want (pkgfmt.Extract): the native installer's and
+// the WSL helper's extract. pkgfmt's refusals come back as
+// *pkgfmt.ArchiveError, a failed reset as copy.io_failed.
+func ExtractInto(ctx context.Context, root *os.Root, tree, archivePath, format string, want []pkgfmt.Entry, lim pkgfmt.Limits) error {
+	if err := root.RemoveAll(tree); err != nil {
 		return &Error{Code: CodeIOFailed, Err: errors.New("staging tree could not be reset")}
 	}
-	if err := j.root.MkdirAll(tree, 0o755); err != nil {
+	if err := root.MkdirAll(tree, 0o755); err != nil {
 		return &Error{Code: CodeIOFailed, Err: errors.New("staging tree could not be created")}
 	}
-	dst, err := j.root.OpenRoot(tree)
+	dst, err := root.OpenRoot(tree)
 	if err != nil {
 		return &Error{Code: CodeIOFailed, Err: errors.New("staging tree could not be opened")}
 	}
 	defer func() { _ = dst.Close() }()
-	archive := filepath.Join(st.dir, filepath.FromSlash(j.stagedRel(0)))
-	return pkgfmt.Extract(ctx, archive, j.spec.Package.ArchiveFormat, dst, st.entries, pkgfmt.DefaultLimits)
+	return pkgfmt.Extract(ctx, archivePath, format, dst, want, lim)
+}
+
+// SealAndSnapshot is step 3 of installScripted for the tree at abs (the
+// native installer's and the WSL helper's seal-snapshot): Seal, then
+// TakeSnapshot (sealing changes ctime, so a snapshot taken before it would
+// leave every cached hash stale), then every entry point must be an
+// executable regular file of the snapshot. Each file hashed is stored in
+// cache (nil: none). Failures carry their code: install.snapshot_too_large,
+// install.script_failed for a special file or a replaced package directory,
+// install.entrypoint_missing, copy.io_failed otherwise.
+func SealAndSnapshot(abs string, entrypoints []string, cache *StatCache) ([]SnapshotEntry, error) {
+	if err := Seal(abs); err != nil {
+		return nil, &Error{Code: CodeIOFailed, Err: errors.New("the installed package could not be sealed")}
+	}
+	entries, err := takeSnapshot(context.Background(), abs, cache.at(abs))
+	switch {
+	case errors.Is(err, ErrSnapshotTooLarge):
+		return nil, &Error{Code: CodeSnapshotTooLarge}
+	case errors.Is(err, ErrInstalledUnexpectedFile):
+		// A special file, or the package directory replaced by something
+		// else: the script left a tree that cannot be installed.
+		return nil, &Error{Code: CodeScriptFailed, Err: errors.New("the script left an unsupported file in the package")}
+	case err != nil:
+		return nil, &Error{Code: CodeIOFailed, Err: errors.New("the installed package could not be snapshotted")}
+	}
+	for _, ep := range entrypoints {
+		if _, ok := snapshotEntryPoint(entries, ep); !ok {
+			return nil, &Error{Code: CodeEntrypointMissing}
+		}
+	}
+	return entries, nil
 }
 
 // install renames the tree of a package without an install script onto the
@@ -417,7 +465,7 @@ func (in *Installer) moveLocked(ctx context.Context, st *jobState, tree string, 
 //
 //  1. Begin with Phase PhaseScripting and the descriptor, then rename the
 //     tree onto the final path (moveLocked, under installMu);
-//  2. report phase scripting and run the script there (runScript), without
+//  2. report phase scripting and run the script there (RunScript), without
 //     installMu: it may run for hours;
 //  3. Seal the tree, then take its snapshot (sealing changes ctime, so a
 //     snapshot taken before it would leave every cached hash stale) and
@@ -448,15 +496,15 @@ func (in *Installer) installScripted(ctx context.Context, st *jobState, tree str
 
 // scriptAndSnapshot runs steps 2 to 4 of installScripted and returns the
 // snapshot digest.
-func (in *Installer) scriptAndSnapshot(ctx context.Context, st *jobState, abs string, desc pkgfmt.Descriptor, log *tailBuffer) (string, error) {
+func (in *Installer) scriptAndSnapshot(ctx context.Context, st *jobState, abs string, desc pkgfmt.Descriptor, log *TailBuffer) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	pkg := st.job.spec.Package
-	err := runScript(ctx, scriptRun{
+	err := RunScript(ctx, ScriptRun{
 		Dir:     abs,
 		Script:  "./" + desc.InstallScript, // never read as an option of sh
-		Env:     scriptEnv(abs, pkg.Name, pkg.Version, desc.Platform),
+		Env:     ScriptEnv(abs, pkg.Name, pkg.Version, desc.Platform),
 		Timeout: in.opts.ScriptTimeout,
 		Log:     log,
 	})
@@ -466,24 +514,9 @@ func (in *Installer) scriptAndSnapshot(ctx context.Context, st *jobState, abs st
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := Seal(abs); err != nil {
-		return "", &Error{Code: CodeIOFailed, Err: errors.New("the installed package could not be sealed")}
-	}
-	entries, err := TakeSnapshot(abs)
-	switch {
-	case errors.Is(err, ErrSnapshotTooLarge):
-		return "", &Error{Code: CodeSnapshotTooLarge}
-	case errors.Is(err, ErrInstalledUnexpectedFile):
-		// A special file, or the package directory replaced by something
-		// else: the script left a tree that cannot be installed.
-		return "", &Error{Code: CodeScriptFailed, Err: errors.New("the script left an unsupported file in the package")}
-	case err != nil:
-		return "", &Error{Code: CodeIOFailed, Err: errors.New("the installed package could not be snapshotted")}
-	}
-	for _, ep := range desc.Entrypoints {
-		if _, ok := snapshotEntryPoint(entries, ep); !ok {
-			return "", &Error{Code: CodeEntrypointMissing}
-		}
+	entries, err := SealAndSnapshot(abs, desc.Entrypoints, nil)
+	if err != nil {
+		return "", err
 	}
 	led := in.opts.Ledger
 	if err := led.SetSnapshot(st.id, entries); err != nil {

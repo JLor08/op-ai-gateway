@@ -119,7 +119,7 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 //     only when empty, never above the package path; then drop the ledger
 //     record (last, so a failure leaves it deletable again; Remove clears the
 //     mark, a failure clears it here); done. A snapshot record follows its
-//     snapshot instead (removeSnapshotPackage).
+//     snapshot instead (removeSnapshotIn).
 //
 // A foreign file in the package survives, and with it every directory up to
 // the package path. For a snapshot record that fails the delete with
@@ -337,17 +337,45 @@ func (x *exactNames) entry(rel string, wantDir bool) (fs.FileInfo, error) {
 // error after every other file was tried; the record then stays, so the
 // delete can run again.
 func (in *Installer) removePackage(rec Record) error {
+	var snap []SnapshotEntry
 	if rec.SnapshotDigest != "" {
-		return in.removeSnapshotPackage(rec)
+		var ok bool
+		if snap, ok = in.opts.Ledger.Snapshot(rec.JobID); !ok {
+			return &Error{Code: CodeIOFailed, Err: errors.New("the snapshot of the installed package is not available")}
+		}
 	}
-	pkg, rel, err := in.openPackage(rec)
+	rel, err := in.packageRel(rec)
+	if err != nil {
+		return err
+	}
+	if rec.SnapshotDigest != "" {
+		return removeSnapshotIn(in.roots[rec.Kind], rel, snap, in.beforePackageOpen)
+	}
+	return removeArchiveIn(in.roots[rec.Kind], rel, rec.Files, in.beforePackageOpen)
+}
+
+// RemoveArchivePackage removes the package at rel (slash-separated) inside
+// root by its archive file list, exactly as the agent deletes a native
+// record without a snapshot (removePackage): only the listed regular files
+// under their exact names, then the empty directories, never anything
+// outside root/rel. A package that is not there is nil (idempotent). The
+// WSL helper's remove in archive mode.
+func RemoveArchivePackage(root *os.Root, rel string, files []RecordFile) error {
+	return removeArchiveIn(root, rel, files, nil)
+}
+
+// removeArchiveIn is removePackage for a record without a snapshot: the
+// package directory rel inside root (openPackageIn), its listed files, then
+// its empty directories. hook runs right before the package is opened (a
+// test seam).
+func removeArchiveIn(root *os.Root, rel string, files []RecordFile, hook func()) error {
+	pkg, err := openPackageIn(root, rel, hook)
 	if err != nil || pkg == nil {
 		return err
 	}
-	root := in.roots[rec.Kind]
 	x := &exactNames{root: pkg, dirs: map[string]map[string]struct{}{}}
 	var failed bool
-	for _, f := range rec.Files {
+	for _, f := range files {
 		if err := removeRecordedFile(x, f.RelPath); err != nil {
 			failed = true
 		}
@@ -361,44 +389,48 @@ func (in *Installer) removePackage(rec Record) error {
 	return nil
 }
 
-// openPackage opens rec's package directory as an os.Root (removePackage's
-// checks): the path recomputed from the record's segments must be rec.Path,
-// every component a real directory under exactly its recorded name, and the
-// opened root the very directory checked. A nil root with a nil error: no
-// component is ours, nothing is there to remove. rel is the package path
-// inside the install dir's root.
-func (in *Installer) openPackage(rec Record) (pkg *os.Root, rel string, err error) {
+// packageRel recomputes rec's package path from its validated segments
+// (finalPath): it must name exactly rec.Path. rel is the path inside the
+// install dir's root.
+func (in *Installer) packageRel(rec Record) (string, error) {
 	dir, rel, err := in.finalPath(rec.Kind, rec.Category, rec.Name, rec.Version)
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
 	if filepath.Join(dir, filepath.FromSlash(rel)) != rec.Path {
-		return nil, "", &Error{Code: CodeInvalidJob, Err: errors.New("the installed record does not name its install path")}
+		return "", &Error{Code: CodeInvalidJob, Err: errors.New("the installed record does not name its install path")}
 	}
-	root := in.roots[rec.Kind]
+	return rel, nil
+}
+
+// openPackageIn opens the package directory rel inside root as an os.Root
+// (removePackage's checks): every component a real directory under exactly
+// its recorded name, and the opened root the very directory checked. A nil
+// root with a nil error: no component is ours, nothing is there to remove.
+func openPackageIn(root *os.Root, rel string, hook func()) (*os.Root, error) {
 	checked, err := checkPackagePath(&exactNames{root: root, dirs: map[string]map[string]struct{}{}}, rel)
 	if errors.Is(err, errNotOurs) {
-		return nil, rel, nil
+		return nil, nil
 	} else if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	if in.beforePackageOpen != nil {
-		in.beforePackageOpen()
+	if hook != nil {
+		hook()
 	}
-	pkg, err = root.OpenRoot(rel)
+	pkg, err := root.OpenRoot(rel)
 	if err != nil {
-		return nil, "", &Error{Code: CodeIOFailed, Err: errors.New("the package directory could not be opened")}
+		return nil, &Error{Code: CodeIOFailed, Err: errors.New("the package directory could not be opened")}
 	}
 	if opened, err := pkg.Stat("."); err != nil || !os.SameFile(opened, checked) {
 		_ = pkg.Close()
-		return nil, "", &Error{Code: CodeIOFailed, Err: errors.New("the package directory changed while it was being opened")}
+		return nil, &Error{Code: CodeIOFailed, Err: errors.New("the package directory changed while it was being opened")}
 	}
-	return pkg, rel, nil
+	return pkg, nil
 }
 
-// removeSnapshotPackage removes a snapshot record's sealed tree by following
-// its snapshot, inside the package's own os.Root (openPackage: nothing outside
-// the record's final path is reachable):
+// removeSnapshotIn removes a snapshot record's sealed tree at rel inside root
+// by following its snapshot, inside the package's own os.Root (openPackageIn:
+// nothing outside the record's final path is reachable):
 //
 //  1. unseal: every real directory gets owner rwx back, parents first, links
 //     never followed (unsealRoot);
@@ -417,16 +449,11 @@ func (in *Installer) openPackage(rec Record) (pkg *os.Root, rel string, err erro
 // Anything left at the package path is foreign: install.package_changed
 // (copy.io_failed when a recorded entry could not be removed), and the
 // record stays, so the same delete runs again once the operator removed it.
-func (in *Installer) removeSnapshotPackage(rec Record) error {
-	snap, ok := in.opts.Ledger.Snapshot(rec.JobID)
-	if !ok {
-		return &Error{Code: CodeIOFailed, Err: errors.New("the snapshot of the installed package is not available")}
-	}
-	pkg, rel, err := in.openPackage(rec)
+func removeSnapshotIn(root *os.Root, rel string, snap []SnapshotEntry, hook func()) error {
+	pkg, err := openPackageIn(root, rel, hook)
 	if err != nil || pkg == nil {
 		return err
 	}
-	root := in.roots[rec.Kind]
 	unsealRoot(pkg)
 	entries := append([]SnapshotEntry(nil), snap...)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path > entries[j].Path })
@@ -451,6 +478,15 @@ func (in *Installer) removeSnapshotPackage(rec Record) error {
 	}
 }
 
+// RemoveSnapshotPackage removes the package at rel (slash-separated) inside
+// root by its snapshot, exactly as the agent deletes a native snapshot
+// record (removeSnapshotIn): unseal, entries in reverse path order, links as
+// links, foreign entries kept (install.package_changed), idempotent. The WSL
+// helper's remove in snapshot mode.
+func RemoveSnapshotPackage(root *os.Root, rel string, entries []SnapshotEntry) error {
+	return removeSnapshotIn(root, rel, entries, nil)
+}
+
 // unsealRoot gives every real directory of the tree inside pkg owner rwx
 // back, each before it is read (fs.WalkDir calls fn on a directory before
 // listing it), so a directory sealed or left without read or write bits by
@@ -470,7 +506,7 @@ func unsealRoot(pkg *os.Root) {
 }
 
 // removeSnapshotEntry removes the snapshot entry e inside x.root when it is
-// still the package's own (see removeSnapshotPackage step 2); anything else
+// still the package's own (see removeSnapshotIn step 2); anything else
 // is left as it is (nil). realDirs caches, within one delete, whether a
 // directory component was found a real directory under its recorded name: the
 // entries are removed children first, so a component is never removed before

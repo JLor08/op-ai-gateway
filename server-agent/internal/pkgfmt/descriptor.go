@@ -78,6 +78,12 @@ func ParseDescriptor(b []byte) (Descriptor, error) {
 	return d, nil
 }
 
+// ValidDescriptorPath reports whether p is acceptable as a descriptor's
+// install_script or entry point: a clean archive entry name without a
+// backslash (the WSL helper re-checks its --script and --entrypoint values
+// with it).
+func ValidDescriptorPath(p string) bool { return validDescriptorPath(p) }
+
 // validDescriptorPath applies the archive name rules plus: relative, already
 // clean (no empty or dot segment, no trailing slash), no backslash.
 func validDescriptorPath(p string) bool {

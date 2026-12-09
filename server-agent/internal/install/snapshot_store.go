@@ -116,7 +116,7 @@ func (s snapshotStore) read(jobID, digest string) ([]SnapshotEntry, error) {
 	if err := dec.Decode(&doc); err != nil || dec.More() {
 		return nil, errSnapshotFile
 	}
-	if doc.Version != snapshotDocVersion || doc.JobID != jobID || !validSnapshotEntries(doc.Entries) ||
+	if doc.Version != snapshotDocVersion || doc.JobID != jobID || !ValidSnapshotEntries(doc.Entries) ||
 		SnapshotDigest(doc.Entries) != digest {
 		return nil, errSnapshotFile
 	}
@@ -164,11 +164,11 @@ func (s snapshotStore) cleanup(keep map[string]struct{}, logf func(string, ...an
 	}
 }
 
-// validSnapshotEntries checks the shape of snapshot entries read from disk or
+// ValidSnapshotEntries checks the shape of snapshot entries read from disk or
 // handed to SetSnapshot: at most MaxSnapshotEntries, each a clean, local,
 // slash-separated path (no duplicates) of a known type with the fields that
 // type needs.
-func validSnapshotEntries(entries []SnapshotEntry) bool {
+func ValidSnapshotEntries(entries []SnapshotEntry) bool {
 	if len(entries) > maxSnapshotEntries {
 		return false
 	}

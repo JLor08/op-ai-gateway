@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package install
+
+import (
+	"context"
+	"op-ai-server-agent/internal/pkgfmt"
+	"path/filepath"
+	"strings"
+)
+
+// This file is the surface internal/installhelper (the WSL install helper,
+// the Linux build of this agent run inside a distro) uses: the very checks
+// and removals the native agent applies, over paths the helper computed and
+// validated. No check is implemented twice.
+
+// LinuxCanonicalAbs reports whether p is an absolute, already clean Linux
+// path without a backslash or NUL (the shape of a configured WSL root).
+func LinuxCanonicalAbs(p string) bool { return linuxCanonicalAbs(p) }
+
+// ParseWSLPackageRel reports the kind of the package path rel inside a WSL
+// root, the only two shapes the installer computes there (the ledger's
+// validatePlace): binaries/<name>/<version> or models/<category>/<name>.
+func ParseWSLPackageRel(rel string) (kind string, ok bool) {
+	sub, rest, found := strings.Cut(rel, "/")
+	if !found {
+		return "", false
+	}
+	switch sub {
+	case "binaries":
+		kind = pkgfmt.KindBinary
+	case "models":
+		kind = pkgfmt.KindModel
+	default:
+		return "", false
+	}
+	if !validInstallShape(kind, strings.Split(rest, "/")) {
+		return "", false
+	}
+	return kind, true
+}
+
+// ValidRecordFiles reports whether files are the well-formed file list of a
+// record of kind (the ledger's own check, with this platform's folding).
+func ValidRecordFiles(kind string, files []RecordFile) bool {
+	return validRecordFiles(kind, files, foldPaths)
+}
+
+// CheckPackageDirs requires installDir to be a directory (followed: it is
+// operator-trusted) and every component of rel (slash-separated) a real
+// directory (never followed): ErrInstalledFileMissing for a missing
+// component, ErrInstalledUnexpectedFile for a link or a non-directory. It is
+// the ledger's package path check (checkPackageDirs).
+func CheckPackageDirs(installDir, rel string) error {
+	return checkPackageDirsIn(installDir, filepath.FromSlash(rel))
+}
+
+// VerifyArchivePackage checks the package at rel (slash-separated) inside
+// installDir exactly as the ledger checks a committed record without a
+// snapshot (checkTree, then checkFile for every file): installDir a
+// directory (followed), every component of rel a real directory, no file
+// that files does not list, no symlink or special file, and every listed
+// file a regular file of its size and SHA-256. Hashes come from cache while
+// a file is unchanged (nil: every file is hashed); a hashed file is stored
+// in it. The failure classes are the ledger's.
+func VerifyArchivePackage(installDir, rel string, files []RecordFile, cache *StatCache) error {
+	if err := checkPackageDirsIn(installDir, filepath.FromSlash(rel)); err != nil {
+		return err
+	}
+	pkg := filepath.Join(filepath.Clean(installDir), filepath.FromSlash(rel))
+	if err := checkListedTree(pkg, files); err != nil {
+		return err
+	}
+	fc := cacheOrNone(cache.at(pkg))
+	for _, f := range files {
+		if _, _, _, err := checkListedFile(filepath.Join(pkg, filepath.FromSlash(f.RelPath)), f, checkCached, fc, hashOpenFile); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VerifySnapshotPackage checks the package at rel (slash-separated) inside
+// installDir exactly as the ledger checks a committed snapshot record
+// (verifySnapshotRecord): installDir a directory (followed), every component
+// of rel a real directory, and the tree exactly entries (VerifySnapshot),
+// hashes from cache while a file is unchanged. A cancelled ctx stops the
+// walk and returns its error.
+func VerifySnapshotPackage(ctx context.Context, installDir, rel string, entries []SnapshotEntry, cache *StatCache) error {
+	if err := checkPackageDirsIn(installDir, filepath.FromSlash(rel)); err != nil {
+		return err
+	}
+	pkg := filepath.Join(filepath.Clean(installDir), filepath.FromSlash(rel))
+	return verifySnapshot(ctx, pkg, entries, cache.at(pkg), true)
+}

@@ -60,6 +60,16 @@ func Free(path string) (uint64, error) {
 	return u.Free, nil
 }
 
+// Usage reports the total and free bytes of the volume holding path (free
+// as Free reports it).
+func Usage(path string) (total, free uint64, err error) {
+	u, err := disk.Usage(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	return u.Total, u.Free, nil
+}
+
 // SafetyMargin is the headroom kept on top of a job's size: max(1 GiB, 2 %).
 func SafetyMargin(size int64) int64 { return max(1<<30, size/50) }
 

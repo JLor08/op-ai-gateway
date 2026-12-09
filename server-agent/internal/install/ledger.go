@@ -783,22 +783,33 @@ func validateV2Fields(r Record, pending bool) error {
 
 // validateFiles checks the shape of the record's files.
 func (l *Ledger) validateFiles(r Record) error {
-	seen := map[string]struct{}{}
-	for _, f := range r.Files {
-		rel := filepath.FromSlash(f.RelPath)
-		if f.RelPath == "" || f.RelPath == "." || filepath.ToSlash(filepath.Clean(rel)) != f.RelPath || !filepath.IsLocal(rel) || f.Size < 0 || !validSHA(f.SHA256) {
-			return ErrLedgerRecordInvalid
-		}
-		k := pathKey(rel, l.fold)
-		if _, dup := seen[k]; dup {
-			return ErrLedgerRecordInvalid
-		}
-		seen[k] = struct{}{}
-		if f.Executable && r.Kind != pkgfmt.KindBinary {
-			return ErrLedgerRecordInvalid
-		}
+	if !validRecordFiles(r.Kind, r.Files, l.fold) {
+		return ErrLedgerRecordInvalid
 	}
 	return nil
+}
+
+// validRecordFiles reports whether files are well-formed for a record of
+// kind: each a clean, local, slash-separated path, no two the same (folded
+// when fold), a non-negative size, a lowercase hex SHA-256, executable only
+// for a binary.
+func validRecordFiles(kind string, files []RecordFile, fold bool) bool {
+	seen := map[string]struct{}{}
+	for _, f := range files {
+		rel := filepath.FromSlash(f.RelPath)
+		if f.RelPath == "" || f.RelPath == "." || filepath.ToSlash(filepath.Clean(rel)) != f.RelPath || !filepath.IsLocal(rel) || f.Size < 0 || !validSHA(f.SHA256) {
+			return false
+		}
+		k := pathKey(rel, fold)
+		if _, dup := seen[k]; dup {
+			return false
+		}
+		seen[k] = struct{}{}
+		if f.Executable && kind != pkgfmt.KindBinary {
+			return false
+		}
+	}
+	return true
 }
 
 func cloneRecord(r Record) Record {
@@ -1139,7 +1150,7 @@ func (l *Ledger) SetSnapshot(jobID string, entries []SnapshotEntry) error {
 	if !l.Pending(jobID) {
 		return ErrLedgerNotPending
 	}
-	if !validSnapshotJobID(jobID) || !validSnapshotEntries(entries) {
+	if !validSnapshotJobID(jobID) || !ValidSnapshotEntries(entries) {
 		return ErrLedgerRecordInvalid
 	}
 	entries = append([]SnapshotEntry(nil), entries...)
@@ -2025,6 +2036,14 @@ func (l *Ledger) checkTree(r Record) error {
 	if err := l.checkPackageDirs(r); err != nil {
 		return err
 	}
+	return checkListedTree(r.Path, r.Files)
+}
+
+// checkListedTree is checkTree's walk of the package directory pkg: no file
+// whose exact on-disk name files does not list, and no symlink or special
+// file. It is the tree check of every archive record, the ledger's and the
+// WSL helper's (VerifyArchivePackage).
+func checkListedTree(pkg string, files []RecordFile) error {
 	// The listing is matched byte-exactly against the names the walk reports:
 	// those are the real on-disk names, and the record was written
 	// from them. Folding here would let LIB.so stand in for a listed lib.so on
@@ -2032,12 +2051,12 @@ func (l *Ledger) checkTree(r Record) error {
 	// with per-directory case sensitivity), where they are two files and only
 	// the listed spelling is hashed. ASCII folding stays for the caller's path
 	// lookup only.
-	files := map[string]struct{}{}
-	for _, f := range r.Files {
-		files[filepath.FromSlash(f.RelPath)] = struct{}{}
+	names := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		names[filepath.FromSlash(f.RelPath)] = struct{}{}
 	}
-	w := &listedTreeWalk{root: r.Path, prefix: r.Path + string(filepath.Separator), files: files}
-	return filepath.WalkDir(r.Path, w.visit)
+	w := &listedTreeWalk{root: pkg, prefix: pkg + string(filepath.Separator), files: names}
+	return filepath.WalkDir(pkg, w.visit)
 }
 
 // checkPackageDirs requires the install dir of r's kind to be a directory
@@ -2049,7 +2068,13 @@ func (l *Ledger) checkPackageDirs(r Record) error {
 		return ErrInstalledUnexpectedFile
 	}
 	// ASCII folding keeps byte lengths, so the remainder is a plain slice.
-	rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
+	return checkPackageDirsIn(dir, strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator)))
+}
+
+// checkPackageDirsIn requires the install dir dir to be a directory and every
+// component of rel (OS-separated, the package path inside dir) to be a real
+// directory.
+func checkPackageDirsIn(dir, rel string) error {
 	cur := filepath.Clean(dir)
 	// The configured dir itself is followed (os.Stat): like runtime_allowed_dirs
 	// it is operator-trusted and may be a symlink. Only what lies below
@@ -2153,73 +2178,88 @@ const (
 	checkUncached
 )
 
-// checkFile verifies abs is a regular file (os.Lstat; symlinks are refused)
-// of f's size and SHA-256, its hash as mode says: checkCached and checkWarm
-// accept a cache hit (sameCachedFile: same file, size, mtime and, on Linux
-// and macOS, change time); on a miss checkCached hashes and stores the
-// result, checkWarm answers ErrVerificationCold. A non-nil seed receives the
-// observed hash (reconcile).
+// checkFile verifies abs against f with the ledger's hash cache
+// (checkListedFile). A non-nil seed receives the observed hash (reconcile).
 func (l *Ledger) checkFile(abs string, f RecordFile, mode fileCheck, seed map[string]cacheEntry) error {
-	fi, err := os.Lstat(abs)
+	fi, sum, hashed, err := checkListedFile(abs, f, mode, ledgerFileCache{l}, l.hashFn)
+	if hashed && seed != nil {
+		seed[l.key(abs)] = cacheEntry{fi: fi, sha: sum}
+	}
+	return err
+}
+
+// checkListedFile verifies abs is a regular file (os.Lstat; symlinks are
+// refused) of f's size and SHA-256, its hash as mode says: checkCached and
+// checkWarm accept a cache hit (cache.lookup; every implementation applies
+// sameCachedFile's rule: same file, size, mtime and, on Linux and macOS,
+// change time); on a miss checkCached hashes (hashFn) and stores the result,
+// checkWarm answers ErrVerificationCold, and checkUncached always hashes and
+// never touches the cache. It returns what it observed and, when it hashed
+// (hashed), the hash -- also for a file whose hash did not match. It is the
+// file check of every archive record, the ledger's and the WSL helper's
+// (VerifyArchivePackage).
+func checkListedFile(abs string, f RecordFile, mode fileCheck, cache fileHashCache, hashFn func(*os.File) (string, error)) (fi os.FileInfo, sum string, hashed bool, err error) {
+	fi, err = os.Lstat(abs)
 	if errors.Is(err, fs.ErrNotExist) {
-		return ErrInstalledFileMissing
+		return nil, "", false, ErrInstalledFileMissing
 	}
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {
-		return ErrInstalledFileChanged
+		return nil, "", false, ErrInstalledFileChanged
 	}
-	k := l.key(abs)
 	if mode != checkUncached {
-		if hit, verdict := l.cachedVerdict(k, fi, f.SHA256); hit {
-			return verdict
+		if sum, hit := cache.lookup(abs, fi); hit {
+			if sum != f.SHA256 {
+				return fi, "", false, ErrInstalledFileChanged
+			}
+			return fi, "", false, nil
 		}
 	}
 	if mode == checkWarm {
-		return ErrVerificationCold
+		return fi, "", false, ErrVerificationCold
 	}
 	fh, err := os.Open(abs)
 	if err != nil {
-		return ErrInstalledFileChanged
+		return fi, "", false, ErrInstalledFileChanged
 	}
 	defer fh.Close()
-	sum, err := l.hashSameFile(fh, fi)
+	sum, err = hashSameFile(fh, fi, hashFn)
 	if err != nil {
-		return err
-	}
-	if seed != nil {
-		seed[k] = cacheEntry{fi: fi, sha: sum}
+		return fi, "", false, err
 	}
 	if mode == checkCached {
-		l.storeCached(k, fi, sum)
+		cache.store(abs, fi, sum)
 	}
 	if sum != f.SHA256 {
-		return ErrInstalledFileChanged
+		return fi, sum, true, ErrInstalledFileChanged
 	}
-	return nil
+	return fi, sum, true, nil
 }
 
-// cachedVerdict looks k up in the hash cache. On a hit for the file now
-// observed (fi, see sameCachedFile) it returns the verdict against want: nil
-// or ErrInstalledFileChanged.
-func (l *Ledger) cachedVerdict(k string, fi os.FileInfo, want string) (hit bool, verdict error) {
-	l.mu.Lock()
-	c, ok := l.cache[k]
-	l.mu.Unlock()
-	if !ok || !sameCachedFile(c.fi, fi) {
-		return false, nil
+// ledgerFileCache is the ledger's archive-record hash cache (Ledger.cache,
+// keyed like the index) as a fileHashCache.
+type ledgerFileCache struct{ l *Ledger }
+
+func (c ledgerFileCache) lookup(abs string, fi os.FileInfo) (string, bool) {
+	c.l.mu.Lock()
+	e, ok := c.l.cache[c.l.key(abs)]
+	c.l.mu.Unlock()
+	if !ok || !sameCachedFile(e.fi, fi) {
+		return "", false
 	}
-	if c.sha == want {
-		return true, nil
-	}
-	return true, ErrInstalledFileChanged
+	return e.sha, true
 }
 
-// hashSameFile hashes the opened file fh after confirming it is the file
-// Lstat observed (fi); any failure is ErrInstalledFileChanged.
-func (l *Ledger) hashSameFile(fh *os.File, fi os.FileInfo) (string, error) {
+func (c ledgerFileCache) store(abs string, fi os.FileInfo, sum string) {
+	c.l.storeCached(c.l.key(abs), fi, sum)
+}
+
+// hashSameFile hashes the opened file fh with hashFn after confirming it is
+// the file Lstat observed (fi); any failure is ErrInstalledFileChanged.
+func hashSameFile(fh *os.File, fi os.FileInfo, hashFn func(*os.File) (string, error)) (string, error) {
 	if st, err := fh.Stat(); err != nil || !os.SameFile(fi, st) {
 		return "", ErrInstalledFileChanged
 	}
-	sum, err := l.hashFn(fh)
+	sum, err := hashFn(fh)
 	if err != nil {
 		return "", ErrInstalledFileChanged
 	}
