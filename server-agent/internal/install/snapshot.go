@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package install
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+)
+
+// MaxSnapshotEntries bounds the number of entries a snapshot may hold.
+const MaxSnapshotEntries = 200000
+
+// maxSnapshotEntries is the limit in force; a package var so a test can lower it.
+var maxSnapshotEntries = MaxSnapshotEntries
+
+// Snapshot entry types.
+const (
+	EntryFile    = "file"
+	EntryDir     = "dir"
+	EntrySymlink = "symlink"
+)
+
+// SnapshotEntry is one node of an installed tree. The package root itself is
+// not an entry.
+type SnapshotEntry struct {
+	Path   string `json:"path"` // slash-separated, relative to the package root
+	Type   string `json:"type"`
+	Mode   uint32 `json:"mode"` // permission bits (fi.Mode().Perm()) after sealing
+	Size   int64  `json:"size,omitempty"`
+	SHA256 string `json:"sha256,omitempty"`
+	Link   string `json:"link,omitempty"` // os.Readlink result, verbatim
+}
+
+// ErrSnapshotTooLarge: the tree holds more than MaxSnapshotEntries entries.
+var ErrSnapshotTooLarge = errors.New("install: snapshot exceeds MaxSnapshotEntries")
+
+// ErrInstalledLinkChanged: a recorded symlink is missing, is not a symlink any
+// more, or points elsewhere. It joins the classes of ledger.go.
+var ErrInstalledLinkChanged error = &verifyError{"an installed package link changed", "link changed"}
+
+// hashFile hashes the regular file at path and returns the lowercase hex
+// SHA-256 and the number of bytes read. A package var so a test can count calls.
+var hashFile = func(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// hashCache remembers file hashes keyed by absolute path, valid while
+// sameCachedFile (the same check the ledger's cache uses) holds. It has its
+// own mutex, a leaf like the ledger's: no call is made while holding it.
+type hashCache struct {
+	mu sync.Mutex
+	m  map[string]cacheEntry
+}
+
+func newHashCache() *hashCache { return &hashCache{m: map[string]cacheEntry{}} }
+
+// lookup returns the cached hash for k when fi is still the file it was
+// computed for.
+func (c *hashCache) lookup(k string, fi os.FileInfo) (string, bool) {
+	c.mu.Lock()
+	e, ok := c.m[k]
+	c.mu.Unlock()
+	if !ok || !sameCachedFile(e.fi, fi) {
+		return "", false
+	}
+	return e.sha, true
+}
+
+func (c *hashCache) store(k string, fi os.FileInfo, sum string) {
+	c.mu.Lock()
+	c.m[k] = cacheEntry{fi: fi, sha: sum}
+	c.mu.Unlock()
+}
+
+// Seal clears every write bit of the tree, files first and then directories
+// (post-order), so a directory is still traversable while its children are
+// changed. Symlinks are untouched.
+func Seal(root string) error {
+	var paths []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&fs.ModeSymlink == 0 {
+			paths = append(paths, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for i := len(paths) - 1; i >= 0; i-- {
+		fi, err := os.Lstat(paths[i])
+		if err != nil {
+			return err
+		}
+		if err := os.Chmod(paths[i], fi.Mode().Perm()&^0o222); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Unseal gives every directory its owner write bit back, parents before
+// children (pre-order), so the tree can be removed or rewritten. Files keep
+// their sealed mode.
+func Unseal(root string) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			fi, err := os.Lstat(p)
+			if err != nil {
+				return err
+			}
+			return os.Chmod(p, fi.Mode().Perm()|0o200)
+		}
+		return nil
+	})
+}
+
+func relSlash(root, p string) string {
+	rel, err := filepath.Rel(root, p)
+	if err != nil {
+		return filepath.ToSlash(p)
+	}
+	return filepath.ToSlash(rel)
+}
+
+// TakeSnapshot records the tree below root, sorted by Path. It never follows
+// links. A special file (FIFO, socket, device) refuses with
+// ErrInstalledUnexpectedFile; more than MaxSnapshotEntries entries with
+// ErrSnapshotTooLarge.
+func TakeSnapshot(root string) ([]SnapshotEntry, error) {
+	var out []SnapshotEntry
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == root {
+			return nil
+		}
+		if len(out) >= maxSnapshotEntries {
+			return ErrSnapshotTooLarge
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		e := SnapshotEntry{Path: relSlash(root, p), Mode: uint32(fi.Mode().Perm())}
+		switch m := fi.Mode(); {
+		case m.IsDir():
+			e.Type = EntryDir
+		case m&fs.ModeSymlink != 0:
+			e.Type = EntrySymlink
+			if e.Link, err = os.Readlink(p); err != nil {
+				return err
+			}
+		case m.IsRegular():
+			e.Type = EntryFile
+			sum, n, err := hashFile(p)
+			if err != nil {
+				return err
+			}
+			if n != fi.Size() {
+				return fmt.Errorf("install: %s changed while it was hashed", e.Path)
+			}
+			e.Size, e.SHA256 = n, sum
+		default:
+			return ErrInstalledUnexpectedFile
+		}
+		out = append(out, e)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+// SnapshotDigest is the lowercase hex SHA-256 over the entries sorted by Path,
+// one line each: type NUL path NUL octal-mode NUL size NUL (sha256|link) LF.
+func SnapshotDigest(entries []SnapshotEntry) string {
+	s := append([]SnapshotEntry(nil), entries...)
+	sort.Slice(s, func(i, j int) bool { return s[i].Path < s[j].Path })
+	h := sha256.New()
+	for _, e := range s {
+		last := e.SHA256
+		if e.Type == EntrySymlink {
+			last = e.Link
+		}
+		fmt.Fprintf(h, "%s\x00%s\x00%o\x00%d\x00%s\n", e.Type, e.Path, e.Mode, e.Size, last)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// VerifySnapshot checks the tree below root against entries. Failure classes:
+//
+//   - a path not in entries, or a special file: ErrInstalledUnexpectedFile;
+//   - a recorded file or directory that is gone: ErrInstalledFileMissing;
+//   - a recorded symlink that is gone, is no longer a symlink, or points
+//     elsewhere: ErrInstalledLinkChanged;
+//   - a recorded file or directory that is now another type (including a file
+//     that became a symlink), has other permission bits, or whose size or
+//     SHA-256 differs: ErrInstalledFileChanged.
+//
+// Hashes come from cache while the file is unchanged (sameCachedFile); a nil
+// cache hashes every file.
+func VerifySnapshot(root string, entries []SnapshotEntry, cache *hashCache) error {
+	want := make(map[string]SnapshotEntry, len(entries))
+	for _, e := range entries {
+		want[e.Path] = e
+	}
+	seen := make(map[string]struct{}, len(entries))
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == root && errors.Is(err, fs.ErrNotExist) {
+				return ErrInstalledFileMissing
+			}
+			return ErrInstalledFileChanged
+		}
+		if p == root {
+			if !d.IsDir() {
+				return ErrInstalledUnexpectedFile
+			}
+			return nil
+		}
+		rel := relSlash(root, p)
+		e, ok := want[rel]
+		if !ok {
+			return ErrInstalledUnexpectedFile
+		}
+		seen[rel] = struct{}{}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return ErrInstalledFileChanged
+		}
+		return verifyEntry(p, e, fi, cache)
+	})
+	if err != nil {
+		return err
+	}
+	// Anything recorded and not seen is gone; report links in preference to
+	// files only by first-found order of the sorted entries.
+	for _, e := range entries {
+		if _, ok := seen[e.Path]; !ok {
+			if e.Type == EntrySymlink {
+				return ErrInstalledLinkChanged
+			}
+			return ErrInstalledFileMissing
+		}
+	}
+	return nil
+}
+
+func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache *hashCache) error {
+	m := fi.Mode()
+	if !m.IsDir() && m&fs.ModeSymlink == 0 && !m.IsRegular() {
+		return ErrInstalledUnexpectedFile
+	}
+	switch e.Type {
+	case EntrySymlink:
+		if m&fs.ModeSymlink == 0 {
+			return ErrInstalledLinkChanged
+		}
+		if l, err := os.Readlink(p); err != nil || l != e.Link {
+			return ErrInstalledLinkChanged
+		}
+		return nil
+	case EntryDir:
+		if !m.IsDir() || uint32(m.Perm()) != e.Mode {
+			return ErrInstalledFileChanged
+		}
+		return nil
+	case EntryFile:
+		if !m.IsRegular() || uint32(m.Perm()) != e.Mode || fi.Size() != e.Size {
+			return ErrInstalledFileChanged
+		}
+		if cache != nil {
+			if sum, ok := cache.lookup(p, fi); ok {
+				if sum != e.SHA256 {
+					return ErrInstalledFileChanged
+				}
+				return nil
+			}
+		}
+		sum, n, err := hashFile(p)
+		if err != nil || n != e.Size {
+			return ErrInstalledFileChanged
+		}
+		if cache != nil {
+			cache.store(p, fi, sum)
+		}
+		if sum != e.SHA256 {
+			return ErrInstalledFileChanged
+		}
+		return nil
+	}
+	return ErrInstalledFileChanged
+}

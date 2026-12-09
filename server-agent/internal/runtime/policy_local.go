@@ -447,7 +447,7 @@ type InstalledBinaryVerifier interface {
 // installedReasonClasses are the failure classes a refusal may name. A class
 // outside this set (or none) is reported as "verification error": the refusal
 // text never carries a verifier's own wording, which could hold a path.
-var installedReasonClasses = map[string]bool{"file missing": true, "file changed": true, "unexpected file": true}
+var installedReasonClasses = map[string]bool{"file missing": true, "file changed": true, "unexpected file": true, "link changed": true}
 
 func installedReason(err error) string {
 	var rc interface{ ReasonClass() string }
