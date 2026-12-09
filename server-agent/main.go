@@ -672,11 +672,6 @@ func collectorNames(gpus []collector.GPUCollector) []string {
 	return names
 }
 
-// installedBinaryVerifier is the local policy's InstalledBinaries: the ledger
-// when the operator turned runtime_allow_installed_binaries on AND an install
-// binaries dir is configured AND the ledger opened; an untyped nil otherwise
-// (never a typed-nil interface, which Permit would take for a verifier and
-// call). Nothing the gateway sends reaches this decision (ADR-024).
 // wslInstallTargets builds the helper client of every configured WSL install
 // root (config.InstallWSLTargets; Validate paired each root with its distro's
 // helper and requires runtime_wsl_exe and a non-root runtime_wsl_user). The
@@ -700,6 +695,11 @@ func wslInstallTargets(cfg config.Config) map[string]*install.WSLTarget {
 	return targets
 }
 
+// installedBinaryVerifier is the local policy's InstalledBinaries: the ledger
+// when the operator turned runtime_allow_installed_binaries on AND an install
+// binaries dir is configured AND the ledger opened; an untyped nil otherwise
+// (never a typed-nil interface, which Permit would take for a verifier and
+// call). Nothing the gateway sends reaches this decision (ADR-024).
 func installedBinaryVerifier(cfg config.Config, ledger *install.Ledger) runtimectl.InstalledBinaryVerifier {
 	if !cfg.RuntimeAllowInstalledBinaries || cfg.InstallBinariesDir == "" || ledger == nil {
 		return nil

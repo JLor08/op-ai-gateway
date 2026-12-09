@@ -13,6 +13,7 @@ import (
 	"io"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wslentry"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +26,8 @@ import (
 // side; the helper only acts on paths below the root it is given.
 
 // HelperStatus is a WSL target's helper status as the install block reports
-// it. Only an ok target is offered copies.
+// it. A target is offered copies when it is ok, or stopped with last_status
+// ok (the copy then starts the distro, spec 5.4).
 type HelperStatus string
 
 // The helper statuses.
@@ -37,9 +39,12 @@ const (
 	// HelperVersionMismatch: the helper speaks another protocol.
 	HelperVersionMismatch HelperStatus = "version_mismatch"
 	// HelperUnavailable: the check could not tell (wsl.exe failed, the helper
-	// gave no answer, no non-root runtime_wsl_user), or was never made.
+	// gave no answer, no non-root runtime_wsl_user), the distro does not
+	// exist, or no check was made yet.
 	HelperUnavailable HelperStatus = "unavailable"
-	// HelperStopped: the distro is not running; nothing addressed it.
+	// HelperStopped: the distro exists but is not running; nothing addressed
+	// it. The row's last_status says what the last check of the running
+	// distro found.
 	HelperStopped HelperStatus = "stopped"
 )
 
@@ -53,12 +58,19 @@ const CodeWSLHelperUnavailable = "install.wsl_helper_unavailable"
 const WSLAnswerMax = 1 << 20
 
 // WSLStatusInterval is how often the agent re-checks its WSL targets
-// (RefreshWSLTargets). A check of a stopped distro is one wsl.exe --list
-// --running call, which never starts the VM.
+// (RefreshWSLTargets). A check of a stopped distro is two wsl.exe --list
+// calls, which never start the VM; of a running one, the running list,
+// version and statfs. Each call is bounded by wslStatusCallTimeout (10 s);
+// a call cancelled at that deadline or at shutdown may take the runner's
+// cancel grace (10 s, runtime.ExecWSLStreamRunner) on top, so one Status
+// takes at most about 3 x 20 s = 60 s, and an agent shutdown waits at most
+// about 20 s per target for a check in flight (the remaining calls are
+// skipped once the context ended).
 const WSLStatusInterval = time.Minute
 
 // wslStatusCallTimeout bounds each wsl.exe call of a Status check (the
-// running list, version, statfs), like the runtime's helper calls.
+// running and installed lists, version, statfs), like the runtime's helper
+// calls.
 const wslStatusCallTimeout = 10 * time.Second
 
 // WSLRunner runs one wsl.exe call: args and env, stdin fed from the reader
@@ -86,12 +98,16 @@ type WSLTarget struct {
 	// Run runs the wsl.exe calls (runtime.ExecWSLStreamRunner).
 	Run WSLRunner
 
-	mu       sync.Mutex
-	checked  bool
-	status   HelperStatus
-	platform string
-	total    *uint64
-	free     *uint64
+	mu      sync.Mutex
+	checked bool
+	status  HelperStatus
+	// lastRunning is the status of the last check that reached the running
+	// distro ("" before the first, and once the distro is gone); platform,
+	// total and free are what that check (or an earlier ok one) learnt.
+	lastRunning HelperStatus
+	platform    string
+	total       *uint64
+	free        *uint64
 }
 
 // HelperError is a helper's failure answer, {"ok":false,"code","message"}.
@@ -111,14 +127,18 @@ func (e *HelperError) Error() string {
 // an *Error with CodeWSLHelperUnavailable).
 var errHelperNoAnswer = errors.New("the WSL install helper gave no answer")
 
-// Target is the install block row of the target: wsl:<distro>, the platform
-// of the last version answer, the helper status of the last check
-// (unavailable before the first) and the last statfs values (absent before
-// the first; kept while the distro is stopped or statfs fails).
+// Target is the install block row of the target: wsl:<distro>, the helper
+// status of the last check (unavailable before the first), last_status (the
+// status of the last check that reached the running distro), and the
+// platform and statfs values of the last ok check. Platform and space are
+// kept while the distro is stopped, while statfs fails and while a check of
+// the running distro is unavailable; a running check that finds the helper
+// missing or of another version, or a distro that no longer exists, clears
+// them.
 func (t *WSLTarget) Target() sample.InstallTarget {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	row := sample.InstallTarget{Target: "wsl:" + t.Distro, Platform: t.platform, Helper: string(HelperUnavailable)}
+	row := sample.InstallTarget{Target: "wsl:" + t.Distro, Platform: t.platform, Helper: string(HelperUnavailable), LastStatus: string(t.lastRunning)}
 	if t.checked {
 		row.Helper = string(t.status)
 	}
@@ -133,18 +153,38 @@ func (t *WSLTarget) Target() sample.InstallTarget {
 // a stopped distro: it asks wsl.exe --list --running first and addresses the
 // distro (version, then statfs of the root) only when it is listed.
 func (t *WSLTarget) Status(ctx context.Context) HelperStatus {
-	st, ver, space := t.check(ctx)
+	r := t.check(ctx)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.checked, t.status = true, st
-	if ver != nil {
-		t.platform = ver.Platform
+	t.checked, t.status = true, r.status
+	switch {
+	case r.gone:
+		t.lastRunning, t.platform, t.total, t.free = "", "", nil, nil
+	case r.reached:
+		t.lastRunning = r.status
+		if r.status == HelperMissing || r.status == HelperVersionMismatch {
+			t.platform, t.total, t.free = "", nil, nil
+		}
 	}
-	if space != nil {
-		total, free := space.Total, space.Free
+	if r.ver != nil {
+		t.platform = r.ver.Platform
+	}
+	if r.space != nil {
+		total, free := r.space.Total, r.space.Free
 		t.total, t.free = &total, &free
 	}
-	return st
+	return r.status
+}
+
+// checkResult is one Status check: the status, whether it addressed the
+// running distro (reached) or found it does not exist (gone), and what it
+// learnt (nil: nothing new).
+type checkResult struct {
+	status  HelperStatus
+	reached bool
+	gone    bool
+	ver     *helperVersion
+	space   *helperStatfs
 }
 
 // helperVersion is the version answer.
@@ -159,18 +199,26 @@ type helperStatfs struct {
 	Free  uint64 `json:"free"`
 }
 
-// check is one Status check; ver and space are nil where nothing new was
-// learnt.
-func (t *WSLTarget) check(ctx context.Context) (HelperStatus, *helperVersion, *helperStatfs) {
+// check is one Status check. A distro that is not running is looked up in
+// the installed list (wsl.exe --list --quiet, which starts nothing either):
+// one that does not exist (a mistyped name) is unavailable, not stopped.
+func (t *WSLTarget) check(ctx context.Context) checkResult {
 	if t.usable() != nil {
-		return HelperUnavailable, nil, nil
+		return checkResult{status: HelperUnavailable}
 	}
-	running, err := t.running(ctx)
+	running, err := t.listed(ctx, wslentry.RunningArgs())
 	if err != nil {
-		return HelperUnavailable, nil, nil
+		return checkResult{status: HelperUnavailable}
 	}
 	if !running {
-		return HelperStopped, nil, nil
+		exists, err := t.listed(ctx, wslentry.ListArgs())
+		switch {
+		case err != nil:
+			return checkResult{status: HelperUnavailable}
+		case !exists:
+			return checkResult{status: HelperUnavailable, gone: true}
+		}
+		return checkResult{status: HelperStopped}
 	}
 	var ver helperVersion
 	cctx, cancel := context.WithTimeout(ctx, wslStatusCallTimeout)
@@ -178,28 +226,29 @@ func (t *WSLTarget) check(ctx context.Context) (HelperStatus, *helperVersion, *h
 	cancel()
 	switch {
 	case err != nil && helperMissing(err):
-		return HelperMissing, nil, nil
+		return checkResult{status: HelperMissing, reached: true}
 	case err != nil:
-		return HelperUnavailable, nil, nil
+		return checkResult{status: HelperUnavailable, reached: true}
 	case ver.Protocol != HelperProtocol:
-		return HelperVersionMismatch, nil, nil
+		return checkResult{status: HelperVersionMismatch, reached: true}
 	}
+	r := checkResult{status: HelperOK, reached: true, ver: &ver}
 	var space helperStatfs
 	cctx, cancel = context.WithTimeout(ctx, wslStatusCallTimeout)
 	err = t.call(cctx, "statfs", true, nil, nil, &space)
 	cancel()
-	if err != nil {
-		return HelperOK, &ver, nil
+	if err == nil {
+		r.space = &space
 	}
-	return HelperOK, &ver, &space
+	return r
 }
 
-// running reports whether the distro is in wsl.exe's running list, a call
-// that addresses no distro.
-func (t *WSLTarget) running(ctx context.Context) (bool, error) {
+// listed reports whether the distro is in the wsl.exe list args asks for
+// (the running or the installed distros), a call that addresses no distro.
+func (t *WSLTarget) listed(ctx context.Context, args []string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, wslStatusCallTimeout)
 	defer cancel()
-	out, err := t.Run(ctx, t.Exe, wslentry.RunningArgs(), t.Env, nil, WSLAnswerMax)
+	out, err := t.Run(ctx, t.Exe, args, t.Env, nil, WSLAnswerMax)
 	if err != nil {
 		return false, err
 	}
@@ -228,7 +277,14 @@ func helperMissing(err error) bool {
 //     then the JSON, at most HelperHeaderMax) as the start of stdin, followed
 //     by payload (non-nil) until its EOF; stdin is then closed. Without a
 //     header stdin stays open until the helper exits or ctx ends -- run-script
-//     reads any EOF as a cancel. A payload without a header is refused.
+//     reads any EOF as a cancel. A payload without a header is refused. A
+//     header over HelperHeaderMax is install.snapshot_too_large for verify
+//     and remove (their entries are a package's tree) and copy.invalid_job
+//     for every other command, refused before any call.
+//   - A payload read error is copy.io_failed, whatever the helper answered
+//     (it saw stdin end early). Call returns only once the runner stopped
+//     reading payload (runtime.ExecWSLStreamRunner joins its copy), so the
+//     caller may then close or reuse it.
 //   - The stdout bound is WSLAnswerMax, HelperHeaderMax for verify and
 //     seal-snapshot.
 //   - A helper failure answer is decoded into out too (run-script's exit and
@@ -246,24 +302,52 @@ func (t *WSLTarget) Call(ctx context.Context, cmd string, args []string, header 
 		return fmt.Errorf("install: WSL helper %s: the configured root is not a clean absolute Linux path other than /", cmd)
 	}
 	var stdin io.Reader
+	src := &payloadReader{r: payload}
 	switch {
 	case header != nil:
 		raw, err := json.Marshal(header)
 		if err != nil {
 			return fmt.Errorf("install: WSL helper %s header: %w", cmd, err)
 		}
-		if len(raw) > HelperHeaderMax {
-			return &Error{Code: CodeSnapshotTooLarge, Err: fmt.Errorf("WSL helper %s header is %d bytes", cmd, len(raw))}
+		if len(raw) > wslHeaderMax {
+			code := CodeInvalidJob
+			if cmd == "verify" || cmd == "remove" {
+				code = CodeSnapshotTooLarge
+			}
+			return &Error{Code: code, Err: fmt.Errorf("WSL helper %s header is %d bytes", cmd, len(raw))}
 		}
-		frame := binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(raw)), uint32(len(raw))) //nolint:gosec // bounded by HelperHeaderMax above
-		stdin = bytes.NewReader(append(frame, raw...))
+		frame := binary.BigEndian.AppendUint32(nil, uint32(len(raw))) //nolint:gosec // bounded by HelperHeaderMax above
+		readers := []io.Reader{bytes.NewReader(frame), bytes.NewReader(raw)}
 		if payload != nil {
-			stdin = io.MultiReader(stdin, payload)
+			readers = append(readers, src)
 		}
+		stdin = io.MultiReader(readers...)
 	case payload != nil:
 		return fmt.Errorf("install: WSL helper %s: a payload needs a header", cmd)
 	}
-	return t.call(ctx, cmd, true, args, stdin, out)
+	err := t.call(ctx, cmd, true, args, stdin, out)
+	if src.err != nil && ctx.Err() == nil {
+		return &Error{Code: CodeIOFailed, Err: fmt.Errorf("reading the WSL helper %s payload: %w", cmd, src.err)}
+	}
+	return err
+}
+
+// wslHeaderMax is HelperHeaderMax, a variable so a test can lower it.
+var wslHeaderMax = HelperHeaderMax
+
+// payloadReader passes a payload through and keeps its first read error
+// other than io.EOF. Read only after the runner returned (it joins its copy).
+type payloadReader struct {
+	r   io.Reader
+	err error
+}
+
+func (p *payloadReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if err != nil && !errors.Is(err, io.EOF) && p.err == nil {
+		p.err = err
+	}
+	return n, err
 }
 
 // usable refuses a target that may not call into its distro at all.
@@ -309,10 +393,22 @@ func (t *WSLTarget) call(ctx context.Context, cmd string, withRoot bool, args []
 			detail = runErr
 		}
 		return &Error{Code: CodeWSLHelperUnavailable, Err: fmt.Errorf("%w (%s): %w", errHelperNoAnswer, cmd, detail)}
+	case !env.OK && !validHelperCode(env.Code):
+		return &Error{Code: CodeWSLHelperUnavailable, Err: fmt.Errorf("%w (%s): a failure answer with a malformed code", errHelperNoAnswer, cmd)}
 	case !env.OK:
 		return &Error{Code: env.Code, Err: &HelperError{Command: cmd, Code: env.Code, Message: env.Message}}
 	}
 	return nil
+}
+
+// helperCodeRE is the shape of every agent error code: dotted lowercase
+// segments (copy.io_failed, archive.listing_mismatch, helper.bad_path).
+var helperCodeRE = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
+
+// validHelperCode reports whether a helper's failure code has the shape of an
+// agent code and at most 64 bytes; anything else never becomes a job's code.
+func validHelperCode(code string) bool {
+	return len(code) <= 64 && helperCodeRE.MatchString(code)
 }
 
 // helperEnvelope is the part of every answer Call reads itself.

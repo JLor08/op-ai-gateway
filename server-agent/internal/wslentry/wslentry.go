@@ -56,8 +56,13 @@ func HelperArgs(user, distro string, command ...string) []string {
 // WSL VM: every agent check that must not boot it asks this first.
 func RunningArgs() []string { return []string{"--list", "--running", "--quiet"} }
 
-// ParseRunning reads the output of wsl.exe --list --running --quiet: one
-// name per line, returned lowercased (WSL distro names are case-insensitive).
+// ListArgs is the wsl.exe argv that lists the installed distros, one name
+// per line (ParseRunning reads it too). Like RunningArgs it addresses no
+// distro and never starts the WSL VM.
+func ListArgs() []string { return []string{"--list", "--quiet"} }
+
+// ParseRunning reads the output of wsl.exe --list --running --quiet (or
+// --list --quiet, the same format): one name per line, returned lowercased (WSL distro names are case-insensitive).
 // A wsl.exe that ignores WSL_UTF8 answers in UTF-16LE, which reads as
 // NUL-interleaved bytes, so every NUL and the BOM (UTF-8 EF BB BF, or FF FE as
 // UTF-16LE bytes) are dropped before splitting; CRs and blanks are trimmed per

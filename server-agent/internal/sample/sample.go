@@ -193,17 +193,22 @@ type InstallCaps struct {
 	// {target:"native"} with Platform, then one row per configured WSL install
 	// root, {target:"wsl:<distro>"} with the platform its helper reported
 	// (linux-<arch>), the helper status (ok, missing, version_mismatch,
-	// unavailable or stopped; only ok targets are offered) and the root's
-	// total and free bytes from the last statfs of a running distro (kept
-	// while it is stopped, absent before the first).
+	// unavailable or stopped), the status of the last check of the running
+	// distro (last_status) and the root's total and free bytes from the last
+	// ok statfs (kept while it is stopped, absent before the first).
 	Targets []InstallTarget `json:"targets,omitempty"`
 }
 
 // InstallTarget is one copy target of an agent (InstallCaps.Targets).
 type InstallTarget struct {
-	Target     string  `json:"target"`
-	Platform   string  `json:"platform"`
-	Helper     string  `json:"helper,omitempty"`
+	Target   string `json:"target"`
+	Platform string `json:"platform"`
+	Helper   string `json:"helper,omitempty"`
+	// LastStatus is a WSL target's helper status at the last check that
+	// reached its running distro (absent before one, and for native). A
+	// stopped target whose last_status is ok had a working helper when it
+	// last ran, so a copy into it may start the distro.
+	LastStatus string  `json:"last_status,omitempty"`
 	TotalBytes *uint64 `json:"total_bytes,omitempty"`
 	FreeBytes  *uint64 `json:"free_bytes,omitempty"`
 }

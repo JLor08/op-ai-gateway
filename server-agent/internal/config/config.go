@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1449,13 +1450,13 @@ func (c Config) validateWSLInstall() error {
 	if err != nil {
 		return err
 	}
-	for d, i := range roots {
-		if _, ok := helpers[d]; !ok {
+	for i, d := range roots {
+		if !slices.Contains(helpers, d) {
 			return fmt.Errorf("install_wsl_roots[%d] names a distro that has no install_wsl_helpers entry: every WSL install root needs its distro's install helper", i)
 		}
 	}
-	for d, i := range helpers {
-		if _, ok := roots[d]; !ok {
+	for i, d := range helpers {
+		if !slices.Contains(roots, d) {
 			return fmt.Errorf("install_wsl_helpers[%d] names a distro that has no install_wsl_roots entry", i)
 		}
 	}
@@ -1474,19 +1475,20 @@ func (c Config) validateWSLInstall() error {
 }
 
 // parseWSLInstallList checks one of the two WSL install lists and returns
-// its lowercased distros with the index of their entry.
-func parseWSLInstallList(key string, entries []string) (map[string]int, error) {
-	distros := make(map[string]int, len(entries))
+// its lowercased distros in entry order (index i is entry i), so every error
+// names the first offending entry.
+func parseWSLInstallList(key string, entries []string) ([]string, error) {
+	distros := make([]string, 0, len(entries))
 	for i, e := range entries {
 		d, p, ok := wslentry.Parse(e)
 		if !ok || p == "/" || path.Clean(p) != p {
 			return nil, fmt.Errorf("%s[%d] must be wsl://<distro>/<absolute Linux path> with a clean path other than / (lowercase scheme, forward slashes), got %q", key, i, e)
 		}
 		ld := strings.ToLower(d)
-		if j, dup := distros[ld]; dup {
+		if j := slices.Index(distros, ld); j >= 0 {
 			return nil, fmt.Errorf("%s[%d] names the same distro as %s[%d]: at most one entry per distro", key, i, key, j)
 		}
-		distros[ld] = i
+		distros = append(distros, ld)
 	}
 	return distros, nil
 }

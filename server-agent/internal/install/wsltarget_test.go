@@ -53,25 +53,25 @@ func (e exitErr) ExitCode() int { return int(e) }
 // stubWSL plays wsl.exe for a WSLTarget: running says whether the distro is
 // in the running list; answer answers each helper command.
 type stubWSL struct {
-	mu      sync.Mutex
-	calls   []stubCall
-	running bool
-	listErr error
-	answer  func(cmd string, flags []string, stdin []byte) ([]byte, error)
+	mu         sync.Mutex
+	calls      []stubCall
+	running    bool
+	listErr    error
+	notInstall bool  // the distro is not in the installed list
+	installErr error // the installed list fails
+	answer     func(cmd string, flags []string, stdin []byte) ([]byte, error)
 }
 
 func (s *stubWSL) run(ctx context.Context, exe string, args, env []string, stdin io.Reader, stdoutMax int64) ([]byte, error) {
 	c := stubCall{args: slices.Clone(args), env: slices.Clone(env), stdinNil: stdin == nil, stdoutMax: stdoutMax}
 	if stdin != nil {
-		b, err := io.ReadAll(stdin)
-		if err != nil {
-			return nil, err
-		}
-		c.stdin = b
+		// Like the production runner: a payload read error ends stdin, and
+		// the helper answers what it got.
+		c.stdin, _ = io.ReadAll(stdin)
 	}
 	s.mu.Lock()
 	s.calls = append(s.calls, c)
-	running, listErr, answer := s.running, s.listErr, s.answer
+	running, listErr, notInstall, installErr, answer := s.running, s.listErr, s.notInstall, s.installErr, s.answer
 	s.mu.Unlock()
 	if exe != `C:\wsl.exe` {
 		return nil, fmt.Errorf("unexpected exe %q", exe)
@@ -84,6 +84,15 @@ func (s *stubWSL) run(ctx context.Context, exe string, args, env []string, stdin
 			return []byte("\xff\xfeD\x00e\x00b\x00i\x00a\x00n\x00\r\x00\n\x00u\x00b\x00u\x00n\x00t\x00u\x00-\x002\x004\x00.\x000\x004\x00\r\x00\n\x00"), nil
 		}
 		return []byte("Debian\r\n"), nil
+	}
+	if slices.Equal(args, []string{"--list", "--quiet"}) {
+		switch {
+		case installErr != nil:
+			return nil, installErr
+		case notInstall:
+			return []byte("Debian\r\n"), nil
+		}
+		return []byte("Debian\r\nUbuntu-24.04\r\n"), nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -142,8 +151,8 @@ func TestWSLTargetStatusNeverBootsStoppedDistro(t *testing.T) {
 		t.Fatalf("Status = %q, want stopped", got)
 	}
 	calls := s.recorded()
-	if len(calls) != 1 {
-		t.Fatalf("calls = %+v, want only the running list", calls)
+	if len(calls) != 2 {
+		t.Fatalf("calls = %+v, want only the running and the installed list", calls)
 	}
 	for _, c := range calls {
 		if c.addressesDistro() {
@@ -481,7 +490,7 @@ func TestInstallCapsTargets(t *testing.T) {
 		t.Fatalf("stopped wsl row = %+v, want stale values kept", w)
 	}
 	raw, _ := json.Marshal(in.Caps().Targets)
-	want := `[{"target":"native","platform":"windows-x86_64"},{"target":"wsl:Ubuntu-24.04","platform":"linux-x86_64","helper":"stopped","total_bytes":1000,"free_bytes":400}]`
+	want := `[{"target":"native","platform":"windows-x86_64"},{"target":"wsl:Ubuntu-24.04","platform":"linux-x86_64","helper":"stopped","last_status":"ok","total_bytes":1000,"free_bytes":400}]`
 	if string(raw) != want {
 		t.Fatalf("targets JSON = %s, want %s", raw, want)
 	}
@@ -493,5 +502,177 @@ func TestInstallCapsTargets(t *testing.T) {
 	defer plain.Close()
 	if got := plain.Caps().Targets; len(got) != 1 || got[0].Target != "native" || got[0].Platform != pkgfmt.PlatformLinuxAarch64 {
 		t.Fatalf("native-only targets = %+v", got)
+	}
+}
+
+// failAfter yields n bytes of payload, then fails.
+type failAfter struct {
+	n   int
+	err error
+}
+
+func (f *failAfter) Read(p []byte) (int, error) {
+	if f.n == 0 {
+		return 0, f.err
+	}
+	k := min(len(p), f.n)
+	f.n -= k
+	return k, nil
+}
+
+// TestWSLTargetStoppedRowLastStatus: a stopped row tells what the last check
+// of the running distro found. ok -> stopped keeps last_status ok with the
+// platform and space; ok -> missing -> stopped and ok -> version_mismatch ->
+// stopped carry that status and clear platform and space.
+func TestWSLTargetStoppedRowLastStatus(t *testing.T) {
+	s := &stubWSL{running: true, answer: okAnswers(1000, 400)}
+	tg := newStubTarget(s)
+	tg.Status(context.Background())
+	if row := tg.Target(); row.Helper != "ok" || row.LastStatus != "ok" {
+		t.Fatalf("running ok row = %+v", row)
+	}
+	s.set(func() { s.running = false })
+	tg.Status(context.Background())
+	if row := tg.Target(); row.Helper != "stopped" || row.LastStatus != "ok" || row.Platform != pkgfmt.PlatformLinuxX8664 || row.TotalBytes == nil {
+		t.Fatalf("ok -> stopped row = %+v, want last_status ok with platform and space", row)
+	}
+	raw, _ := json.Marshal(tg.Target())
+	if want := `{"target":"wsl:Ubuntu-24.04","platform":"linux-x86_64","helper":"stopped","last_status":"ok","total_bytes":1000,"free_bytes":400}`; string(raw) != want {
+		t.Fatalf("JSON = %s, want %s", raw, want)
+	}
+
+	for name, answer := range map[string]func(string, []string, []byte) ([]byte, error){
+		"missing": func(string, []string, []byte) ([]byte, error) { return nil, exitErr(127) },
+		"version_mismatch": func(string, []string, []byte) ([]byte, error) {
+			return []byte(`{"ok":true,"platform":"linux-x86_64","protocol":2}`), nil
+		},
+	} {
+		s := &stubWSL{running: true, answer: okAnswers(1000, 400)}
+		tg := newStubTarget(s)
+		tg.Status(context.Background())
+		s.set(func() { s.answer = answer })
+		if got := tg.Status(context.Background()); string(got) != name {
+			t.Fatalf("%s: Status = %q", name, got)
+		}
+		s.set(func() { s.running = false })
+		tg.Status(context.Background())
+		row := tg.Target()
+		if row.Helper != "stopped" || row.LastStatus != name || row.Platform != "" || row.TotalBytes != nil || row.FreeBytes != nil {
+			t.Fatalf("ok -> %s -> stopped row = %+v, want last_status %s, platform and space cleared", name, row, name)
+		}
+	}
+}
+
+// TestWSLTargetUnknownDistro: a distro that is neither running nor installed
+// (a mistyped name) is unavailable, never stopped, and a distro that went
+// away forgets its last check; a failing installed list is unavailable and
+// keeps what it knew.
+func TestWSLTargetUnknownDistro(t *testing.T) {
+	s := &stubWSL{notInstall: true}
+	tg := newStubTarget(s)
+	if got := tg.Status(context.Background()); got != HelperUnavailable {
+		t.Fatalf("unknown distro: Status = %q, want unavailable", got)
+	}
+	for _, c := range s.recorded() {
+		if c.addressesDistro() {
+			t.Fatalf("a call named an unknown distro: %q", c.args)
+		}
+	}
+
+	s = &stubWSL{running: true, answer: okAnswers(1000, 400)}
+	tg = newStubTarget(s)
+	tg.Status(context.Background())
+	s.set(func() { s.running, s.installErr = false, errors.New("wsl.exe failed") })
+	if got := tg.Status(context.Background()); got != HelperUnavailable {
+		t.Fatalf("installed list failure: Status = %q", got)
+	}
+	if row := tg.Target(); row.LastStatus != "ok" || row.TotalBytes == nil {
+		t.Fatalf("installed list failure row = %+v, want the last check kept", row)
+	}
+	s.set(func() { s.installErr, s.notInstall = nil, true })
+	tg.Status(context.Background())
+	if row := tg.Target(); row.Helper != "unavailable" || row.LastStatus != "" || row.Platform != "" || row.TotalBytes != nil {
+		t.Fatalf("distro gone row = %+v, want everything forgotten", row)
+	}
+}
+
+// TestWSLTargetListFailureAfterOK: a failing running list after an ok check
+// is unavailable, keeping last_status ok and the last values.
+func TestWSLTargetListFailureAfterOK(t *testing.T) {
+	s := &stubWSL{running: true, answer: okAnswers(1000, 400)}
+	tg := newStubTarget(s)
+	tg.Status(context.Background())
+	s.set(func() { s.listErr = errors.New("wsl.exe failed") })
+	if got := tg.Status(context.Background()); got != HelperUnavailable {
+		t.Fatalf("Status = %q, want unavailable", got)
+	}
+	if row := tg.Target(); row.LastStatus != "ok" || row.Platform != pkgfmt.PlatformLinuxX8664 || *row.FreeBytes != 400 {
+		t.Fatalf("row = %+v, want the last ok check kept", row)
+	}
+}
+
+// TestWSLTargetCallPayloadReadError: a payload that fails mid-stream is
+// copy.io_failed, not the code of whatever the helper made of the truncated
+// stream.
+func TestWSLTargetCallPayloadReadError(t *testing.T) {
+	s := &stubWSL{answer: func(string, []string, []byte) ([]byte, error) {
+		return []byte(`{"code":"archive.listing_mismatch","message":"x","ok":false}`), exitErr(1)
+	}}
+	err := newStubTarget(s).Call(context.Background(), "extract", []string{"--job", "j"}, map[string]string{"format": "zip"}, &failAfter{n: 5000, err: errors.New("disk read failed")}, nil)
+	var e *Error
+	if !errors.As(err, &e) || e.Code != CodeIOFailed || !strings.Contains(err.Error(), "disk read failed") {
+		t.Fatalf("err = %v, want copy.io_failed carrying the read error", err)
+	}
+}
+
+// TestWSLTargetCallHelperCodeShape: a failure code that is not a dotted
+// lowercase agent code of at most 64 bytes never becomes a job's code.
+func TestWSLTargetCallHelperCodeShape(t *testing.T) {
+	for _, code := range []string{"Copy.IO", "copy", "copy.", ".x", "copy io", "copy.io/../x", "a." + strings.Repeat("b", 63), "x.y\n"} {
+		raw, _ := json.Marshal(map[string]any{"ok": false, "code": code, "message": "m"})
+		s := &stubWSL{answer: func(string, []string, []byte) ([]byte, error) { return raw, exitErr(1) }}
+		err := newStubTarget(s).Call(context.Background(), "rename", nil, nil, nil, nil)
+		var e *Error
+		if !errors.As(err, &e) || e.Code != CodeWSLHelperUnavailable {
+			t.Errorf("code %q: err = %v, want install.wsl_helper_unavailable", code, err)
+		}
+	}
+	for _, code := range []string{"copy.io_failed", "archive.listing_mismatch", "helper.bad_path", "a." + strings.Repeat("b", 62)} {
+		raw, _ := json.Marshal(map[string]any{"ok": false, "code": code, "message": "m"})
+		s := &stubWSL{answer: func(string, []string, []byte) ([]byte, error) { return raw, exitErr(1) }}
+		var e *Error
+		if err := newStubTarget(s).Call(context.Background(), "rename", nil, nil, nil, nil); !errors.As(err, &e) || e.Code != code {
+			t.Errorf("code %q: err = %v", code, err)
+		}
+	}
+}
+
+// TestWSLTargetCallOversizedHeader: a header over the bound is refused before
+// any call, install.snapshot_too_large for verify and remove (their entries
+// are a package tree) and copy.invalid_job otherwise.
+func TestWSLTargetCallOversizedHeader(t *testing.T) {
+	old := wslHeaderMax
+	wslHeaderMax = 64
+	t.Cleanup(func() { wslHeaderMax = old })
+	s := &stubWSL{answer: okAnswers(1, 1)}
+	tg := newStubTarget(s)
+	big := map[string]string{"entries": strings.Repeat("x", 100)}
+	for cmd, want := range map[string]string{"verify": CodeSnapshotTooLarge, "remove": CodeSnapshotTooLarge, "extract": CodeInvalidJob, "assemble": CodeInvalidJob, "model-put": CodeInvalidJob} {
+		var e *Error
+		if err := tg.Call(context.Background(), cmd, nil, big, nil, nil); !errors.As(err, &e) || e.Code != want {
+			t.Errorf("%s: err = %v, want %s", cmd, err, want)
+		}
+	}
+	if n := len(s.recorded()); n != 0 {
+		t.Fatalf("%d oversized calls reached the runner", n)
+	}
+	small := map[string]string{"m": "s"}
+	if err := tg.Call(context.Background(), "verify", nil, small, strings.NewReader("tail"), nil); err != nil {
+		t.Fatal(err)
+	}
+	hdr, _ := json.Marshal(small)
+	want := append(binary.BigEndian.AppendUint32(nil, uint32(len(hdr))), hdr...)
+	if got := s.recorded()[0].stdin; !bytes.Equal(got, append(want, "tail"...)) {
+		t.Fatalf("stdin = %q", got)
 	}
 }

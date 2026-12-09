@@ -9,10 +9,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -120,5 +123,109 @@ func TestStreamRunnerExitError(t *testing.T) {
 	}
 	if !bytes.Contains(out, []byte(`"code":"x"`)) {
 		t.Fatalf("stdout = %q", out)
+	}
+}
+
+// failingReader yields n bytes, then fails.
+type failingReader struct {
+	n   int
+	err error
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if f.n == 0 {
+		return 0, f.err
+	}
+	k := min(len(p), f.n)
+	for i := range p[:k] {
+		p[i] = 'x'
+	}
+	f.n -= k
+	return k, nil
+}
+
+// TestStreamRunnerStdinReadError: a payload reader that fails mid-stream is
+// the call's error (ErrWSLStdinRead wrapping it), even though the process saw
+// a clean EOF and answered.
+func TestStreamRunnerStdinReadError(t *testing.T) {
+	boom := errors.New("disk read failed")
+	out, err := ExecWSLStreamRunner(context.Background(), "/bin/sh", shArgs(`wc -c >/dev/null; echo '{"ok":true}'`), nil, &failingReader{n: 200 << 10, err: boom}, 0)
+	if !errors.Is(err, ErrWSLStdinRead) || !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want ErrWSLStdinRead wrapping the reader's error", err)
+	}
+	if !bytes.Contains(out, []byte(`"ok":true`)) {
+		t.Fatalf("stdout = %q", out)
+	}
+}
+
+// TestStreamRunnerProcessStopsReading: a process that exits without reading
+// its stdin is no stdin error: the write error is not the reader's.
+func TestStreamRunnerProcessStopsReading(t *testing.T) {
+	out, err := ExecWSLStreamRunner(context.Background(), "/bin/sh", shArgs(`echo '{"ok":false,"code":"helper.protocol"}'; exit 1`), nil, &failingReader{n: 64 << 20, err: io.EOF}, 0)
+	if errors.Is(err, ErrWSLStdinRead) || !bytes.Contains(out, []byte("helper.protocol")) {
+		t.Fatalf("out %q, err %v; want the process's answer and its exit error", out, err)
+	}
+}
+
+// blockingReader blocks in Read until release is closed, then reports EOF.
+type blockingReader struct {
+	release chan struct{}
+	reads   atomic.Int32
+}
+
+func (b *blockingReader) Read([]byte) (int, error) {
+	b.reads.Add(1)
+	<-b.release
+	return 0, io.EOF
+}
+
+// TestStreamRunnerJoinsStdinCopy: the call returns only once its stdin copy
+// finished; a reader still blocked past the join bound is ErrWSLStdinStuck.
+func TestStreamRunnerJoinsStdinCopy(t *testing.T) {
+	old := wslStreamStdinJoin
+	wslStreamStdinJoin = 200 * time.Millisecond
+	t.Cleanup(func() { wslStreamStdinJoin = old })
+	r := &blockingReader{release: make(chan struct{})}
+	defer close(r.release)
+	_, err := ExecWSLStreamRunner(context.Background(), "/bin/sh", shArgs("true"), nil, r, 0)
+	if !errors.Is(err, ErrWSLStdinStuck) {
+		t.Fatalf("err = %v, want ErrWSLStdinStuck", err)
+	}
+
+	released := &blockingReader{release: make(chan struct{})}
+	time.AfterFunc(100*time.Millisecond, func() { close(released.release) })
+	if _, err := ExecWSLStreamRunner(context.Background(), "/bin/sh", shArgs("true"), nil, released, 0); err != nil {
+		t.Fatalf("err = %v, want the call to wait for the reader", err)
+	}
+	if n := released.reads.Load(); n != 1 {
+		t.Fatalf("reads after return = %d, want exactly the one the call waited for", n)
+	}
+}
+
+// TestStreamRunnerLargeDuplex: a payload far beyond the pipe buffer streams
+// while the process writes an answer of the same size, without a deadlock.
+func TestStreamRunnerLargeDuplex(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 4<<20/16)
+	out, err := ExecWSLStreamRunner(context.Background(), "/bin/sh", shArgs("cat"), nil, bytes.NewReader(payload), 8<<20)
+	if err != nil || !bytes.Equal(out, payload) {
+		t.Fatalf("err %v, %d of %d bytes back", err, len(out), len(payload))
+	}
+}
+
+// TestStreamRunnerStderrBounded: a flood on stderr neither grows memory past
+// the stderr bound nor makes the error text longer than its clip.
+func TestStreamRunnerStderrBounded(t *testing.T) {
+	_, err := ExecWSLStreamRunner(context.Background(), "/bin/sh", shArgs("head -c 1048576 /dev/zero | tr '\\0' e >&2; exit 2"), nil, nil, 0)
+	if err == nil || len(err.Error()) > wslHelperDetailMax+64 {
+		t.Fatalf("err (%d bytes) = %.80q..., want an exit error with a clipped detail", len(fmt.Sprint(err)), fmt.Sprint(err))
+	}
+	b := &boundedBuffer{max: wslStreamStderrMax, drop: true}
+	for range 100 {
+		if n, err := b.Write(make([]byte, 1000)); n != 1000 || err != nil {
+			t.Fatalf("a dropping write = %d, %v", n, err)
+		}
+	}
+	if len(b.Bytes()) != wslStreamStderrMax {
+		t.Fatalf("stderr kept %d bytes, want %d", len(b.Bytes()), wslStreamStderrMax)
 	}
 }

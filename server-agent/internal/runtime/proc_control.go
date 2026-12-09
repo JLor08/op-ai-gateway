@@ -114,6 +114,36 @@ const wslStreamStderrMax = 4 << 10
 // answer is never parsed.
 var ErrWSLStdoutTooLarge = errors.New("runtime: the wsl.exe call printed more than its stdout bound")
 
+// ErrWSLStdinRead is a streaming call whose stdin reader failed: the process
+// saw its stdin close early, so whatever it answered is not the call's
+// result. The error wraps the reader's.
+var ErrWSLStdinRead = errors.New("runtime: reading the wsl.exe call's stdin failed")
+
+// ErrWSLStdinStuck is a streaming call whose stdin reader had not returned
+// wslStreamStdinJoin after the process ended: the copy goroutine may still
+// be reading it, so the caller must not reuse or close it yet.
+var ErrWSLStdinStuck = errors.New("runtime: the wsl.exe call's stdin reader did not return")
+
+// wslStreamStdinJoin bounds how long a streaming call waits for its stdin
+// copy after the process ended. The pipe is closed by then, so only a
+// reader that blocks in Read keeps it; a file or a pipe returns at once.
+var wslStreamStdinJoin = 5 * time.Second
+
+// readErrRecorder passes Read through and keeps its first error other than
+// io.EOF; read by the caller only after the copy goroutine finished.
+type readErrRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (rr *readErrRecorder) Read(p []byte) (int, error) {
+	n, err := rr.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && rr.err == nil {
+		rr.err = err
+	}
+	return n, err
+}
+
 // wslStreamCancelGrace is how long a cancelled streaming call waits, after it
 // closed the process's stdin, before it kills wsl.exe. Killing wsl.exe sends
 // the Linux process no signal (ARM 3.8), so the install helper treats EOF on
@@ -136,8 +166,13 @@ var _ wslStreamRunner = ExecWSLStreamRunner
 //   - stdin: a non-nil reader is copied into the process's stdin, which is
 //     closed at the reader's EOF. A nil reader leaves stdin open until the
 //     process exits or the call is cancelled: the install helper's run-script
-//     reads any EOF as a cancel. The copy runs on its own goroutine, which a
-//     reader that blocks outlives until it returns.
+//     reads any EOF as a cancel. The copy runs on its own goroutine, which
+//     the call joins before it returns, waiting at most wslStreamStdinJoin
+//     after the process ended (the reader may then still be in use:
+//     ErrWSLStdinStuck). A read error of the reader closes stdin and is the
+//     call's error (ErrWSLStdinRead, wrapping it), whatever the process
+//     answered; a write error (the process exited or stopped reading) is not
+//     an error of its own.
 //   - stdout: more than stdoutMax bytes is ErrWSLStdoutTooLarge, the process
 //     is killed and no bytes are returned. stderr is kept up to 4 KiB for the
 //     error text.
@@ -169,18 +204,31 @@ func ExecWSLStreamRunner(ctx context.Context, exe string, args, env []string, st
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	var copied chan struct{}
+	src := &readErrRecorder{r: stdin}
 	if stdin != nil {
+		copied = make(chan struct{})
 		go func() {
-			_, _ = io.Copy(in, stdin)
+			defer close(copied)
+			_, _ = io.Copy(in, src) // a write error: the process is gone or stopped reading
 			_ = in.Close()
 		}()
 	}
 	err = cmd.Wait()
+	if copied != nil {
+		select {
+		case <-copied:
+		case <-time.After(wslStreamStdinJoin):
+			return stdout.Bytes(), ErrWSLStdinStuck
+		}
+	}
 	switch {
 	case stdout.overflowed:
 		return nil, ErrWSLStdoutTooLarge
 	case ctx.Err() != nil:
 		return stdout.Bytes(), fmt.Errorf("runtime: wsl.exe call cancelled: %w", ctx.Err())
+	case src.err != nil:
+		return stdout.Bytes(), fmt.Errorf("%w: %w", ErrWSLStdinRead, src.err)
 	case err == nil, errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success():
 		return stdout.Bytes(), nil
 	}
