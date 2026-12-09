@@ -152,6 +152,11 @@ func relSlash(root, p string) string {
 // ErrInstalledUnexpectedFile; more than MaxSnapshotEntries entries with
 // ErrSnapshotTooLarge.
 func TakeSnapshot(root string) ([]SnapshotEntry, error) {
+	if fi, err := os.Lstat(root); err != nil {
+		return nil, err
+	} else if !fi.IsDir() {
+		return nil, ErrInstalledUnexpectedFile
+	}
 	var out []SnapshotEntry
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -261,9 +266,12 @@ func VerifySnapshot(root string, entries []SnapshotEntry, cache *hashCache) erro
 	if err != nil {
 		return err
 	}
-	// Anything recorded and not seen is gone; report links in preference to
-	// files only by first-found order of the sorted entries.
-	for _, e := range entries {
+	// Anything recorded and not seen is gone. Entries are checked in Path
+	// order so the reported class is deterministic: a missing symlink is
+	// "link changed", any other missing entry "file missing".
+	sorted := append([]SnapshotEntry(nil), entries...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	for _, e := range sorted {
 		if _, ok := seen[e.Path]; !ok {
 			if e.Type == EntrySymlink {
 				return ErrInstalledLinkChanged

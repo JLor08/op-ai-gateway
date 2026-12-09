@@ -8,8 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func writeTree(t *testing.T) string {
@@ -199,5 +201,72 @@ func resealDirs(root string) {
 		if fi, err := os.Lstat(dirs[i]); err == nil {
 			_ = os.Chmod(dirs[i], fi.Mode().Perm()&^0o222)
 		}
+	}
+}
+
+func TestVerifySnapshotWarmedCacheDetectsChange(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no change time on windows: the cache relies on size and mtime there")
+	}
+	root := writeTree(t)
+	t.Cleanup(func() { _ = Unseal(root) })
+	must(t, Seal(root))
+	snap, err := TakeSnapshot(root)
+	must(t, err)
+	cache := newHashCache()
+	must(t, VerifySnapshot(root, snap, cache))
+
+	p := filepath.Join(root, "lib/a.txt")
+	old, err := os.Stat(p)
+	must(t, err)
+	must(t, Unseal(root))
+	must(t, os.Chmod(p, 0o644))
+	must(t, os.WriteFile(p, []byte("alphb"), 0o644)) // same length
+	must(t, os.Chmod(p, old.Mode().Perm()))
+	must(t, os.Chtimes(p, old.ModTime(), old.ModTime()))
+	resealDirs(root)
+	if got := reasonOf(VerifySnapshot(root, snap, cache)); got != "file changed" {
+		t.Fatalf("warmed cache missed an in-place rewrite: class = %q", got)
+	}
+}
+
+func TestVerifySnapshotMtimeChangeRehashes(t *testing.T) {
+	root := writeTree(t)
+	t.Cleanup(func() { _ = Unseal(root) })
+	must(t, Seal(root))
+	snap, err := TakeSnapshot(root)
+	must(t, err)
+	cache := newHashCache()
+	must(t, VerifySnapshot(root, snap, cache))
+
+	var n atomic.Int64
+	orig := hashFile
+	hashFile = func(p string) (string, int64, error) { n.Add(1); return orig(p) }
+	t.Cleanup(func() { hashFile = orig })
+	p := filepath.Join(root, "lib/a.txt")
+	later := time.Now().Add(time.Hour)
+	must(t, os.Chtimes(p, later, later))
+	must(t, VerifySnapshot(root, snap, cache))
+	if n.Load() != 1 {
+		t.Fatalf("hashed %d files after an mtime-only change, want 1", n.Load())
+	}
+}
+
+func TestTakeSnapshotRefusesNonDirectoryRoot(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	must(t, os.Mkdir(real, 0o755))
+	must(t, os.WriteFile(filepath.Join(real, "f"), []byte("x"), 0o644))
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	if _, err := TakeSnapshot(link); !errors.Is(err, ErrInstalledUnexpectedFile) {
+		t.Fatalf("symlink root: %v", err)
+	}
+	file := filepath.Join(base, "file")
+	must(t, os.WriteFile(file, []byte("x"), 0o644))
+	if _, err := TakeSnapshot(file); !errors.Is(err, ErrInstalledUnexpectedFile) {
+		t.Fatalf("file root: %v", err)
 	}
 }
