@@ -229,3 +229,32 @@ func TestStreamRunnerStderrBounded(t *testing.T) {
 		t.Fatalf("stderr kept %d bytes, want %d", len(b.Bytes()), wslStreamStderrMax)
 	}
 }
+
+// TestStreamRunnerStuckReaderFailsLater: a reader that blocks past the join
+// and then fails is ErrWSLStdinStuck (recognisable through StdinStuck), and
+// its late failure races nothing the call returned (-race).
+func TestStreamRunnerStuckReaderFailsLater(t *testing.T) {
+	old := wslStreamStdinJoin
+	wslStreamStdinJoin = 100 * time.Millisecond
+	t.Cleanup(func() { wslStreamStdinJoin = old })
+	release := make(chan struct{})
+	r := &failAfterRelease{release: release}
+	out, err := ExecWSLStreamRunner(context.Background(), "/bin/sh", shArgs(`echo '{"ok":true}'`), nil, r, 0)
+	var stuck interface{ StdinStuck() bool }
+	if !errors.Is(err, ErrWSLStdinStuck) || !errors.As(err, &stuck) || !stuck.StdinStuck() {
+		t.Fatalf("err = %v, want ErrWSLStdinStuck", err)
+	}
+	close(release)
+	if !bytes.Contains(out, []byte(`"ok":true`)) {
+		t.Fatalf("stdout = %q", out)
+	}
+	time.Sleep(50 * time.Millisecond) // let the late failure land while the test still runs
+}
+
+// failAfterRelease blocks until release, then fails.
+type failAfterRelease struct{ release chan struct{} }
+
+func (f *failAfterRelease) Read([]byte) (int, error) {
+	<-f.release
+	return 0, errors.New("late failure")
+}

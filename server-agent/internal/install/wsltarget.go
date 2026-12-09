@@ -176,9 +176,10 @@ func (t *WSLTarget) Status(ctx context.Context) HelperStatus {
 	return r.status
 }
 
-// checkResult is one Status check: the status, whether it addressed the
-// running distro (reached) or found it does not exist (gone), and what it
-// learnt (nil: nothing new).
+// checkResult is one Status check: the status, whether it reached a definite
+// answer from the running distro's helper (reached: ok, missing or
+// version_mismatch; a transient failure there is not) or found the distro
+// does not exist (gone), and what it learnt (nil: nothing new).
 type checkResult struct {
 	status  HelperStatus
 	reached bool
@@ -228,7 +229,9 @@ func (t *WSLTarget) check(ctx context.Context) checkResult {
 	case err != nil && helperMissing(err):
 		return checkResult{status: HelperMissing, reached: true}
 	case err != nil:
-		return checkResult{status: HelperUnavailable, reached: true}
+		// Not a definite outcome (a timeout, a cancel at shutdown, a
+		// garbled answer): the previous last_status stays.
+		return checkResult{status: HelperUnavailable}
 	case ver.Protocol != HelperProtocol:
 		return checkResult{status: HelperVersionMismatch, reached: true}
 	}
@@ -326,8 +329,17 @@ func (t *WSLTarget) Call(ctx context.Context, cmd string, args []string, header 
 		return fmt.Errorf("install: WSL helper %s: a payload needs a header", cmd)
 	}
 	err := t.call(ctx, cmd, true, args, stdin, out)
-	if src.err != nil && ctx.Err() == nil {
-		return &Error{Code: CodeIOFailed, Err: fmt.Errorf("reading the WSL helper %s payload: %w", cmd, src.err)}
+	reading, readErr := src.detach()
+	var stuck interface{ StdinStuck() bool }
+	switch {
+	case ctx.Err() != nil:
+		return err
+	case errors.As(err, &stuck) && stuck.StdinStuck(), reading:
+		// The runner gave up waiting for the payload reader: the local
+		// payload is the problem, not the helper.
+		return &Error{Code: CodeIOFailed, Err: fmt.Errorf("the WSL helper %s payload reader did not return", cmd)}
+	case readErr != nil:
+		return &Error{Code: CodeIOFailed, Err: fmt.Errorf("reading the WSL helper %s payload: %w", cmd, readErr)}
 	}
 	return err
 }
@@ -335,19 +347,47 @@ func (t *WSLTarget) Call(ctx context.Context, cmd string, args []string, header 
 // wslHeaderMax is HelperHeaderMax, a variable so a test can lower it.
 var wslHeaderMax = HelperHeaderMax
 
+// errPayloadDetached is what a payload read returns once Call has returned.
+var errPayloadDetached = errors.New("install: the WSL helper call has ended")
+
 // payloadReader passes a payload through and keeps its first read error
-// other than io.EOF. Read only after the runner returned (it joins its copy).
+// other than io.EOF. Its state is guarded by mu, because a runner that gave
+// up waiting for a blocked read (runtime.ErrWSLStdinStuck) leaves that read
+// running past the call: detach ends the reader for later reads and reports
+// whether one is still inside the payload.
 type payloadReader struct {
-	r   io.Reader
-	err error
+	r        io.Reader
+	mu       sync.Mutex
+	err      error
+	reading  bool
+	detached bool
 }
 
 func (p *payloadReader) Read(b []byte) (int, error) {
+	p.mu.Lock()
+	if p.detached {
+		p.mu.Unlock()
+		return 0, errPayloadDetached
+	}
+	p.reading = true
+	p.mu.Unlock()
 	n, err := p.r.Read(b)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reading = false
 	if err != nil && !errors.Is(err, io.EOF) && p.err == nil {
 		p.err = err
 	}
 	return n, err
+}
+
+// detach ends the payload for every later read and returns whether a read is
+// still in progress and the first read error so far.
+func (p *payloadReader) detach() (reading bool, readErr error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.detached = true
+	return p.reading, p.err
 }
 
 // usable refuses a target that may not call into its distro at all.

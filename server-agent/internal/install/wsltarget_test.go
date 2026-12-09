@@ -676,3 +676,91 @@ func TestWSLTargetCallOversizedHeader(t *testing.T) {
 		t.Fatalf("stdin = %q", got)
 	}
 }
+
+// TestWSLTargetTransientVersionFailureKeepsLastStatus: a version call that
+// fails without a definite answer (a timeout, a garbled answer) while the
+// distro runs is unavailable but keeps last_status ok, so the stopped row
+// afterwards still reads last_status ok.
+func TestWSLTargetTransientVersionFailureKeepsLastStatus(t *testing.T) {
+	for name, fail := range map[string]func(string, []string, []byte) ([]byte, error){
+		"timeout": func(string, []string, []byte) ([]byte, error) { return nil, context.DeadlineExceeded },
+		"garbled": func(string, []string, []byte) ([]byte, error) { return []byte("wsl: something"), exitErr(1) },
+	} {
+		s := &stubWSL{running: true, answer: okAnswers(1000, 400)}
+		tg := newStubTarget(s)
+		tg.Status(context.Background())
+		s.set(func() { s.answer = fail })
+		if got := tg.Status(context.Background()); got != HelperUnavailable {
+			t.Fatalf("%s: Status = %q, want unavailable", name, got)
+		}
+		if row := tg.Target(); row.LastStatus != "ok" {
+			t.Fatalf("%s: running row = %+v, want last_status ok kept", name, row)
+		}
+		s.set(func() { s.running = false })
+		tg.Status(context.Background())
+		if row := tg.Target(); row.Helper != "stopped" || row.LastStatus != "ok" || row.Platform != pkgfmt.PlatformLinuxX8664 || row.FreeBytes == nil {
+			t.Fatalf("%s: stopped row = %+v, want last_status ok with platform and space", name, row)
+		}
+	}
+}
+
+// stuckErr is the runner's ErrWSLStdinStuck as Call sees it.
+type stuckErr struct{}
+
+func (stuckErr) Error() string    { return "stdin reader did not return" }
+func (stuckErr) StdinStuck() bool { return true }
+
+// gateReader blocks its first Read until release, then fails.
+type gateReader struct {
+	release chan struct{}
+	entered chan struct{}
+	err     error
+}
+
+func (g *gateReader) Read([]byte) (int, error) {
+	close(g.entered)
+	<-g.release
+	return 0, g.err
+}
+
+// TestWSLTargetCallStuckPayload: a runner that gave up on a blocked payload
+// read (ErrWSLStdinStuck) is copy.io_failed, and the read that returns (and
+// fails) after Call returned races nothing (-race) and changes nothing.
+func TestWSLTargetCallStuckPayload(t *testing.T) {
+	r := &gateReader{release: make(chan struct{}), entered: make(chan struct{}), err: errors.New("late failure")}
+	readerDone := make(chan struct{})
+	tg := newStubTarget(&stubWSL{})
+	tg.Run = func(_ context.Context, _ string, _, _ []string, stdin io.Reader, _ int64) ([]byte, error) {
+		go func() {
+			defer close(readerDone)
+			_, _ = io.Copy(io.Discard, stdin)
+		}()
+		<-r.entered
+		return []byte(`{"ok":true}`), stuckErr{}
+	}
+	err := tg.Call(context.Background(), "model-put", nil, map[string]string{}, r, nil)
+	var e *Error
+	if !errors.As(err, &e) || e.Code != CodeIOFailed {
+		t.Fatalf("err = %v, want copy.io_failed", err)
+	}
+	close(r.release)
+	<-readerDone
+
+	// A read still inside the payload when the runner returns is caught
+	// even without the runner's error.
+	r = &gateReader{release: make(chan struct{}), entered: make(chan struct{}), err: io.EOF}
+	readerDone = make(chan struct{})
+	tg.Run = func(_ context.Context, _ string, _, _ []string, stdin io.Reader, _ int64) ([]byte, error) {
+		go func() {
+			defer close(readerDone)
+			_, _ = io.Copy(io.Discard, stdin)
+		}()
+		<-r.entered
+		return []byte(`{"ok":true}`), nil
+	}
+	if err := tg.Call(context.Background(), "model-put", nil, map[string]string{}, r, nil); !errors.As(err, &e) || e.Code != CodeIOFailed {
+		t.Fatalf("read in progress: err = %v, want copy.io_failed", err)
+	}
+	close(r.release)
+	<-readerDone
+}

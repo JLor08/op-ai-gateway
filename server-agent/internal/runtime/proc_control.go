@@ -121,8 +121,18 @@ var ErrWSLStdinRead = errors.New("runtime: reading the wsl.exe call's stdin fail
 
 // ErrWSLStdinStuck is a streaming call whose stdin reader had not returned
 // wslStreamStdinJoin after the process ended: the copy goroutine may still
-// be reading it, so the caller must not reuse or close it yet.
-var ErrWSLStdinStuck = errors.New("runtime: the wsl.exe call's stdin reader did not return")
+// be reading it, so the caller must not reuse or close it yet. It reports
+// StdinStuck() true, so a caller that cannot import this package (the WSL
+// install targets) recognises it with errors.As.
+var ErrWSLStdinStuck error = stdinStuckError{}
+
+// stdinStuckError is ErrWSLStdinStuck's type.
+type stdinStuckError struct{}
+
+func (stdinStuckError) Error() string {
+	return "runtime: the wsl.exe call's stdin reader did not return"
+}
+func (stdinStuckError) StdinStuck() bool { return true }
 
 // wslStreamStdinJoin bounds how long a streaming call waits for its stdin
 // copy after the process ended. The pipe is closed by then, so only a
@@ -130,7 +140,9 @@ var ErrWSLStdinStuck = errors.New("runtime: the wsl.exe call's stdin reader did 
 var wslStreamStdinJoin = 5 * time.Second
 
 // readErrRecorder passes Read through and keeps its first error other than
-// io.EOF; read by the caller only after the copy goroutine finished.
+// io.EOF. Its err is read only once the copy goroutine finished (the join);
+// the ErrWSLStdinStuck return leaves before it, so a read still running
+// then never races that read.
 type readErrRecorder struct {
 	r   io.Reader
 	err error
