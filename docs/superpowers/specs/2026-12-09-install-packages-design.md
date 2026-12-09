@@ -258,11 +258,16 @@ helper status are the hook for it.
 - **Off the event loop.** `Permit` runs on the manager's event loop (ARM §5.5, SS §18). A
   `wsl.exe` call, and a cold hash of a multi-GB tree, must not block it. A spec whose package
   needs verification therefore enters a **verifying** pre-admission state, like the WSL UID
-  lookup: the check runs off the loop. On success the loop re-checks only what the cache keys
-  cover (stat identity, size, mtime, ctime; in WSL, from the helper's result) together with the
-  deleting mark, then starts in the same loop step. A delete that begins during verification is
-  therefore still caught at start, which keeps SS §19's delete-while-in-use guarantee. The window
-  between that re-check and exec is the one that exists today between verification and exec.
+  lookup: every check that walks the tree runs off the loop, the stat-only warm check included
+  (decided by the user while building: a 200,000-entry tree must not stall the loop on every
+  start). An off-loop result counts as **fresh for 30 s** (natively and in WSL). On the loop, right
+  before the start, only two things are checked: the deleting mark and the identity of the
+  entry-point file (stat identity, size, mtime, ctime against the verified result). Fresh and
+  unchanged starts in that loop step; otherwise the spec goes back to verifying (a warm off-loop
+  check, then a full one on a cache miss). A delete that begins during verification is therefore
+  still caught at start, which keeps SS §19's delete-while-in-use guarantee. A change elsewhere in
+  the tree within the 30 s window is caught by the next start's check and by the background
+  re-verification (§5.6), not by this start.
 
 The binary inventory lists entry points of snapshot packages: native paths as today, and WSL ones
 as `wsl://<distro>/<path>`. The runtime picker therefore offers them. Probing goes through the
@@ -340,8 +345,9 @@ plainly, as ARM §3.8 does for WSL. Separate users for scripts and runtimes are 
     distro may (§5.4).
 12. Descriptor entry points limit script-less packages too. Legacy packages keep today's rule.
     Script-less packages are startable in WSL under the opt-in (§5.5).
-13. Verification before start runs off the event loop in a "verifying" state, with a stat-only
-    re-check and the deleting mark on the loop right before the start (§5.5).
+13. Verification before start runs off the event loop in a "verifying" state. On the loop right
+    before the start only the deleting mark and the entry-point file are checked against a result
+    at most 30 s old (§5.5; changed by the user while building).
 14. The witness digest is recomputed from disk on the prewarm cadence, in WSL only while the
     distro runs (§5.6).
 
