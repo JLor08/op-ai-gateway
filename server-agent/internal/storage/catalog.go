@@ -32,6 +32,8 @@ type catalogEntry struct {
 	Files         []catalogFile   `json:"files"`
 	Entries       json.RawMessage `json:"entries,omitempty"`
 	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
+	// Descriptor is the archive's op-package.json, when it has one.
+	Descriptor *pkgfmt.Descriptor `json:"descriptor,omitempty"`
 }
 
 type catalogFile struct {

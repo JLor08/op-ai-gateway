@@ -17,6 +17,7 @@ package transfer
 
 import (
 	"encoding/json"
+	"op-ai-server-agent/internal/pkgfmt"
 	"time"
 )
 
@@ -193,6 +194,8 @@ type JobResult struct {
 	Entries       json.RawMessage `json:"entries,omitempty"`
 	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
 	Path          string          `json:"path,omitempty"`
+	// Descriptor is the op-package.json of a binary archive that has one.
+	Descriptor *pkgfmt.Descriptor `json:"descriptor,omitempty"`
 }
 
 // HFListResult is the outcome of one HFListRequest.

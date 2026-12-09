@@ -125,7 +125,7 @@ var allowedDeps = map[string][]string{
 		"internal/sample",
 		"internal/transfer",
 	},
-	"internal/transfer": {"internal/cacheseal", "internal/gwapi"},
+	"internal/transfer": {"internal/cacheseal", "internal/gwapi", "internal/pkgfmt"},
 	"internal/trust": {
 		"internal/certfiles",
 		"internal/gwapi",
