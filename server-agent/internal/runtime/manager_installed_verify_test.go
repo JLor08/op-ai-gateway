@@ -54,8 +54,8 @@ func (c *fakeClock) Advance(d time.Duration) {
 
 // stubResult is the stub's record of its last successful off-loop check.
 type stubResult struct {
-	at    time.Time
-	entry int // the entry point's identity the check saw
+	at    time.Time // when the check ended (the ledger's verifiedAt)
+	entry int       // the entry point's identity the check saw, before checking
 }
 
 // loopVerifier is an installed-binary verifier for one path, modelled on the
@@ -63,8 +63,8 @@ type stubResult struct {
 // goroutine it runs on -- the manager's event loop -- and both off-loop
 // checks panic when called from it. The warm check succeeds once the hash
 // cache is warm (after a full verification); each successful off-loop
-// check records a result: its start time and the entry point's identity as
-// it saw it before checking.
+// check records a result: its end time and the entry point's identity as it
+// saw it before checking.
 type loopVerifier struct {
 	path  string
 	clock *fakeClock
@@ -80,9 +80,11 @@ type loopVerifier struct {
 	verifies    int
 	verifyErr   error
 	delay       time.Duration
+	took        time.Duration       // a full verification advances the fake clock by this much
 	block       chan struct{}       // when set, a full verification waits for it to close
 	onVerify    func(*loopVerifier) // runs inside a full verification, before it decides
 	onCheck     func(*loopVerifier) // runs after any successful off-loop check
+	onWarm      func()              // runs as a warm check begins
 	started     chan struct{}       // closed when the first full verification begins
 	startOnce   sync.Once
 	returned    chan struct{} // closed when the first full verification returns
@@ -123,6 +125,11 @@ func (v *loopVerifier) CheckInstalledBinaryWarm(p string) (bool, error) {
 	v.mu.Lock()
 	v.offLoopLocked("CheckInstalledBinaryWarm")
 	v.warms++
+	if onWarm := v.onWarm; onWarm != nil {
+		v.mu.Unlock()
+		onWarm()
+		v.mu.Lock()
+	}
 	if p != v.path || v.deleted {
 		v.mu.Unlock()
 		return false, nil
@@ -144,9 +151,10 @@ func (v *loopVerifier) VerifyInstalledBinary(p string) (bool, error) {
 	v.mu.Lock()
 	v.offLoopLocked("VerifyInstalledBinary")
 	v.verifies++
-	at, entry := v.clock.Now(), v.entry
-	delay, block, onVerify, verr := v.delay, v.block, v.onVerify, v.verifyErr
+	entry := v.entry
+	delay, took, block, onVerify, verr := v.delay, v.took, v.block, v.onVerify, v.verifyErr
 	v.mu.Unlock()
+	v.clock.Advance(took)
 	defer v.returnOnce.Do(func() { close(v.returned) })
 	v.startOnce.Do(func() { close(v.started) })
 	time.Sleep(delay)
@@ -167,7 +175,7 @@ func (v *loopVerifier) VerifyInstalledBinary(p string) (bool, error) {
 		return true, verr
 	}
 	v.cacheWarm = true
-	v.result = &stubResult{at: at, entry: entry}
+	v.result = &stubResult{at: v.clock.Now(), entry: entry}
 	hook := v.onCheck
 	v.mu.Unlock()
 	if hook != nil {
@@ -584,6 +592,30 @@ func TestCloseDuringInstalledVerify(t *testing.T) {
 	}
 }
 
+// TestCloseSkipsFullVerify: a manager closed while the warm check runs does
+// not go on to the full hash -- nothing would start any more.
+func TestCloseSkipsFullVerify(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	clock := newFakeClock()
+	v := newLoopVerifier(stubchildPath, clock)
+	m := NewManager(ManagerOptions{Policy: installedPolicy(v, clock), Getenv: func(string) string { return "" }})
+	closed := make(chan struct{})
+	v.set(func(v *loopVerifier) { v.onWarm = func() { m.Close(); close(closed) } })
+	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+	if err := ensure(t, m, "model-a"); err == nil {
+		t.Fatal("EnsureRunning succeeded on a closed manager")
+	}
+	<-closed
+	// The full verification would follow the cold warm check at once; an
+	// absence needs a bound.
+	select {
+	case <-v.started:
+		t.Fatal("the full verification ran after Close")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 // TestSpecChangedOrRemovedMidVerify: a verification whose spec was removed,
 // or changed to another binary, while it ran is ignored, and its in-flight
 // mark is cleared, so a later start checks again.
@@ -629,6 +661,9 @@ func TestSpecChangedOrRemovedMidVerify(t *testing.T) {
 		if err := os.WriteFile(other, data, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		handled := make(chan string, 4)
+		installedVerifiedHook = func(key string) { handled <- key }
+		t.Cleanup(func() { installedVerifiedHook = nil }) // after Close: registered first
 		clock := newFakeClock()
 		v := newLoopVerifier(stubchildPath, clock)
 		block := make(chan struct{})
@@ -647,11 +682,64 @@ func TestSpecChangedOrRemovedMidVerify(t *testing.T) {
 			t.Fatalf("the changed spec: %v", err)
 		}
 		close(block)
-		<-v.returned
-		// The late answer for the old binary leaves the running spec alone.
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case key := <-handled:
+			if key != stubchildPath {
+				t.Fatalf("handled answer for %q", key)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the late answer was never handled")
+		}
+		// The late answer for the old binary left the running spec alone.
 		if st := statusFor(m, "spec-a"); st == nil || st.State != StateRunning {
 			t.Fatalf("status = %+v, want running", st)
 		}
 	})
+}
+
+// TestLongCheckStillStarts: a check that takes longer than
+// installedVerifyFreshness still lets the start it was made for go ahead on
+// its wake (freshness runs from the check's end), with no further check.
+func TestLongCheckStillStarts(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	m, v, _ := newInstalledManager(t)
+	v.set(func(v *loopVerifier) { v.took = installedVerifyFreshness + 10*time.Second })
+	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	if w, f := v.offLoopChecks(); w != 1 || f != 1 {
+		t.Fatalf("off-loop checks: warm %d, full %d; want 1, 1 (no check after the long one)", w, f)
+	}
+}
+
+// TestChangesSeparatedByAgingAreNotConsecutive: change, then a result that
+// merely aged, then a change again is not two changes in a row -- the start
+// goes ahead once the entry point holds still.
+func TestChangesSeparatedByAgingAreNotConsecutive(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	m, v, clock := newInstalledManager(t)
+	n := 0
+	v.set(func(v *loopVerifier) {
+		v.onCheck = func(v *loopVerifier) {
+			n++
+			switch n {
+			case 1, 3:
+				v.set(func(v *loopVerifier) { v.entry++ })
+			case 2:
+				clock.Advance(installedVerifyFreshness + time.Second)
+			}
+		}
+	})
+	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("EnsureRunning = %v, want a start", err)
+	}
+	if w, f := v.offLoopChecks(); w+f != 5 || f != 1 {
+		// warm (cold cache), full, then three warm checks: after the
+		// change, after the aging, after the second change.
+		t.Fatalf("off-loop checks: warm %d, full %d; want 4, 1", w, f)
+	}
 }

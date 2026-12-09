@@ -263,6 +263,11 @@ func (o *owner) handleWSLUIDResolved(c cmdWSLUIDResolved) {
 	})
 }
 
+// installedVerifiedHook, when set (tests only, before the manager is created
+// and restored after its Close), is called on the owner as each
+// cmdInstalledVerified has been handled.
+var installedVerifiedHook func(key string)
+
 // installedVerifyKey is what an installed binary's off-owner verification is
 // keyed by (requestInstalledVerify, cmdInstalledVerified): a native spec's
 // binary path, verbatim -- the very string Permit checks and the manager
@@ -297,6 +302,9 @@ func (o *owner) requestInstalledVerify(key string) {
 	go func() {
 		installed, err := v.CheckInstalledBinaryWarm(key)
 		if installed && isVerificationCold(err) {
+			if m.closing.Load() {
+				return // nothing will start any more: skip the full hash
+			}
 			installed, err = v.VerifyInstalledBinary(key)
 		}
 		if !installed {
@@ -315,6 +323,9 @@ func (o *owner) requestInstalledVerify(key string) {
 // start. An answer nobody waits for is dropped; the cache it warmed stays.
 func (o *owner) handleInstalledVerified(c cmdInstalledVerified) {
 	delete(o.installedVerifyInFlight, c.key)
+	if hook := installedVerifiedHook; hook != nil {
+		defer hook(c.key)
+	}
 	if o.closing {
 		return
 	}

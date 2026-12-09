@@ -384,6 +384,10 @@ type Manager struct {
 	done chan struct{}
 
 	closeOnce sync.Once
+	// closing is set once Close has been called. Off-owner work that is
+	// about to begin something long and cancel-free (requestInstalledVerify's
+	// full hash) reads it to skip that work.
+	closing atomic.Bool
 
 	// transitions is buffered(1): a state-change notification a consumer has
 	// not yet drained is never queued twice, it just stays pending -- "some
@@ -1078,6 +1082,7 @@ func (o *owner) hostInfo() HostInfo {
 // up to one such call past drainGrace+killGrace to exit.
 func (m *Manager) Close() {
 	m.closeOnce.Do(func() {
+		m.closing.Store(true)
 		m.postCmd(cmdClose{})
 	})
 	<-m.done    // the owner has stopped reading cmds
@@ -1524,7 +1529,8 @@ type specState struct {
 	// so the admission it asks can tell an entry point that changed right
 	// after its verification from an ordinary cold start. verifyRetried is
 	// set when such a change asked for one more verification, and cleared by
-	// any other outcome of Permit: a second change right after a
+	// any other outcome of Permit (a cold answer that is not a change
+	// included): a second change in a row right after a
 	// verification refuses the start ("file changed") instead of verifying
 	// forever while the entry point keeps changing (heldForInstalledVerify).
 	verifiedOK    bool
@@ -3596,7 +3602,13 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	afterVerify := st.verifiedOK
 	st.verifiedOK = false // consumed by this ask
 	if errors.Is(err, ErrVerificationCold) {
-		if o.heldForInstalledVerify(st, specID, afterVerify && errors.Is(err, ErrEntrypointChanged)) {
+		changed := errors.Is(err, ErrEntrypointChanged)
+		if !changed {
+			// No result, or one that aged: not a change, so whatever change
+			// came before it is no longer the previous miss.
+			st.verifyRetried = false
+		}
+		if o.heldForInstalledVerify(st, specID, afterVerify && changed) {
 			return
 		}
 		err = installedVerifyFailure(installedClass("file changed"))

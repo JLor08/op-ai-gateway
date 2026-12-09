@@ -180,9 +180,13 @@ type Ledger struct {
 	// alone. A failed check of the package, a delete mark (MarkDeleting) and
 	// the record leaving the index (rebuildLocked) drop it; freshGen counts
 	// those drops per job, so a check that began before one never stores a
-	// result after it (storeFresh).
-	fresh    map[string]freshResult
-	freshGen map[string]uint64
+	// result after it (storeFresh). A job leaving the committed set counts as
+	// a drop (freshJobs, the set at the last rebuild), and its count is kept,
+	// so a Remove and a re-Add under the same job id cannot let an older
+	// check store.
+	fresh     map[string]freshResult
+	freshGen  map[string]uint64
+	freshJobs map[string]struct{}
 	// snapPrep holds each committed snapshot's lookup map and sorted entry
 	// order, built once per record (preparedSnapshotFor); pruned with
 	// snapshots.
@@ -263,6 +267,7 @@ func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger
 		verif:      map[string]PackageVerification{},
 		fresh:      map[string]freshResult{},
 		freshGen:   map[string]uint64{},
+		freshJobs:  map[string]struct{}{},
 		snapPrep:   map[string]*preparedSnapshot{},
 		changed:    make(chan struct{}, 1),
 	}
@@ -335,6 +340,7 @@ func (l *Ledger) loadSnapshots() {
 			continue
 		}
 		l.snapshots[r.JobID] = entries
+		delete(l.snapPrep, r.JobID)
 		keep = append(keep, r)
 	}
 	l.records = keep
@@ -867,11 +873,12 @@ func (l *Ledger) rebuildLocked() {
 			delete(l.fresh, k)
 		}
 	}
-	for id := range l.freshGen {
+	for id := range l.freshJobs {
 		if _, ok := committed[id]; !ok {
-			delete(l.freshGen, id)
+			l.freshGen[id]++ // left the committed set: a drop
 		}
 	}
+	l.freshJobs = committed
 	for id, v := range l.verif {
 		if !l.committedSnapshotLocked(id, v.recordDigest) {
 			delete(l.verif, id)
@@ -1164,7 +1171,10 @@ func (l *Ledger) SetSnapshot(jobID string, entries []SnapshotEntry) error {
 			return rs, ps, nil
 		}
 		return nil, nil, ErrLedgerNotPending
-	}, func() { l.snapshots[jobID] = entries })
+	}, func() {
+		l.snapshots[jobID] = entries
+		delete(l.snapPrep, jobID) // never a prepared form of another snapshot
+	})
 	if err != nil && !l.holdsSnapshot(jobID) {
 		if rerr := l.snaps.remove(jobID); rerr != nil {
 			l.logf("install ledger: an unused snapshot file could not be removed (job %s): %v", jobID, rerr)
@@ -1428,7 +1438,9 @@ func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 //
 // It hashes every file whose hash is not cached for the file now on disk, so
 // it may take as long as reading the package: the runtime calls it off its
-// event loop, and checks with CheckInstalledBinaryWarm on the loop.
+// event loop (after CheckInstalledBinaryWarm found the cache cold), and on
+// the loop checks only CheckInstalledEntrypoint against the result it
+// leaves.
 //
 // installed && err == nil therefore means: exec'ing path itself, verbatim,
 // runs the recorded file from the recorded directory, so the binary and its
@@ -1459,8 +1471,10 @@ func (l *Ledger) CheckInstalledBinaryWarm(path string) (installed bool, err erro
 // loop, right before a start: no tree walk, no directory read, no hashing.
 // installed=false when Lookup refuses path (not an entry point, removed, or
 // marked deleting). Otherwise verifiedAt is when the last successful
-// off-loop check of the package that saw this entry point began
-// (VerifyInstalledBinary, CheckInstalledBinaryWarm, Reverify), and err is:
+// off-loop check of the package that saw this entry point ended
+// (VerifyInstalledBinary, CheckInstalledBinaryWarm, Reverify) -- the end, so
+// a check that took longer than the caller's freshness window still lets
+// the start it was made for go ahead -- and err is:
 //   - ErrVerificationCold when there is no such result (never checked, or
 //     dropped by a failed check, a delete mark or a ledger change);
 //   - ErrEntrypointChanged when the entry point (os.Lstat) is no longer the
@@ -1480,16 +1494,17 @@ func (l *Ledger) CheckInstalledEntrypoint(path string) (installed bool, verified
 	}
 	fi, err := os.Lstat(path)
 	if err != nil || !fi.Mode().IsRegular() || !sameCachedFile(fr.fi, fi) {
-		return true, fr.at, ErrEntrypointChanged
+		return true, fr.end, ErrEntrypointChanged
 	}
-	return true, fr.at, nil
+	return true, fr.end, nil
 }
 
 // freshResult is one entry of Ledger.fresh.
 type freshResult struct {
 	jobID string
 	fi    os.FileInfo // the entry point as the check saw it, before checking
-	at    time.Time   // when the check began
+	at    time.Time   // when the check began: orders results (storeFresh)
+	end   time.Time   // when it ended: what freshness is measured from
 }
 
 // freshGenOf returns jobID's drop count (freshGen).
@@ -1500,12 +1515,12 @@ func (l *Ledger) freshGenOf(jobID string) uint64 {
 }
 
 // storeFresh records a successful check of jobID's package that began at at
-// with drop count gen, for each entry-point key in seen (the entry point as
-// the check saw it before it began). Nothing is stored when jobID is no
-// longer a committed record, is marked deleting, or had a result dropped
-// since gen was read; a key is stored only while it still indexes jobID,
-// and never over a result of a check that began later.
-func (l *Ledger) storeFresh(jobID string, gen uint64, seen map[string]os.FileInfo, at time.Time) {
+// and ended at end, with drop count gen, for each entry-point key in seen
+// (the entry point as the check saw it before it began). Nothing is stored
+// when jobID is marked deleting or had a result dropped since gen was read
+// (which includes leaving the committed set); a key is stored only while it
+// still indexes jobID, and never over a result of a check that began later.
+func (l *Ledger) storeFresh(jobID string, gen uint64, seen map[string]os.FileInfo, at, end time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if _, marked := l.deleting[jobID]; marked || l.freshGen[jobID] != gen {
@@ -1519,7 +1534,7 @@ func (l *Ledger) storeFresh(jobID string, gen uint64, seen map[string]os.FileInf
 		if old, had := l.fresh[k]; had && old.jobID == jobID && at.Before(old.at) {
 			continue
 		}
-		l.fresh[k] = freshResult{jobID: jobID, fi: fi, at: at}
+		l.fresh[k] = freshResult{jobID: jobID, fi: fi, at: at, end: end}
 	}
 }
 
@@ -1577,7 +1592,7 @@ func (l *Ledger) verifyInstalled(path string, hash bool) (installed bool, err er
 	pfi, err := l.checkInstalled(path, hash)
 	switch {
 	case err == nil:
-		l.storeFresh(rec.JobID, gen, map[string]os.FileInfo{l.key(path): pfi}, at)
+		l.storeFresh(rec.JobID, gen, map[string]os.FileInfo{l.key(path): pfi}, at, time.Now())
 		return true, nil
 	case errors.Is(err, errNotInstalled):
 		return false, nil
@@ -1683,7 +1698,7 @@ func (l *Ledger) preparedSnapshotFor(jobID string) (*preparedSnapshot, bool) {
 	}
 	prep = prepareSnapshot(snap)
 	l.mu.Lock()
-	if _, still := l.snapshots[jobID]; still {
+	if cur, still := l.snapshots[jobID]; still && sameEntries(cur, snap) {
 		if cur := l.snapPrep[jobID]; cur != nil {
 			prep = cur
 		} else {
@@ -1692,6 +1707,16 @@ func (l *Ledger) preparedSnapshotFor(jobID string) (*preparedSnapshot, bool) {
 	}
 	l.mu.Unlock()
 	return prep, true
+}
+
+// sameEntries reports whether a and b are the very same stored snapshot
+// slice (not merely equal): a snapshot replaced while its prepared form was
+// built must not get that form.
+func sameEntries(a, b []SnapshotEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return len(a) == 0 || &a[0] == &b[0]
 }
 
 // sameDirs reports whether every directory on the way from the binaries dir
@@ -1864,7 +1889,7 @@ func (l *Ledger) Reverify(ctx context.Context) {
 		// start within the runtime's freshness window needs no check of its
 		// own); a failed one drops them.
 		if err == nil {
-			l.storeFresh(rec.JobID, gen, seen, at)
+			l.storeFresh(rec.JobID, gen, seen, at, time.Now())
 		} else {
 			l.dropFresh(rec.JobID)
 		}

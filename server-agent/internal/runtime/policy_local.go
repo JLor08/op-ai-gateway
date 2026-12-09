@@ -473,11 +473,12 @@ const installedVerifyFreshness = 30 * time.Second
 // walks it with stat calls and directory reads only, takes hashes from the
 // cache VerifyInstalledBinary fills, and answers cold (below) for any file
 // the cache does not cover as it is now. Each success records a result: when
-// it began and the entry point as it saw it.
+// it ended and the entry point as it saw it.
 //
 // CheckInstalledEntrypoint is the only method called on the loop (by
 // Permit): the deleting mark and one Lstat of the entry point against the
-// last result, nothing else. verifiedAt is when that result's check began;
+// last result, nothing else. verifiedAt is when that result's check ended
+// (so a check longer than installedVerifyFreshness still lets its start go);
 // with no result the answer is cold, with an entry point that is not the
 // file the result saw it is cold and "changed".
 //

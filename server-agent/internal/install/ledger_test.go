@@ -2442,3 +2442,56 @@ func TestReverifyFeedsFreshResults(t *testing.T) {
 		t.Fatalf("after Remove: snapPrep %d, fresh %d", len(l.snapPrep), len(l.fresh))
 	}
 }
+
+// TestFreshResultTimedAtCheckEnd: verifiedAt is when the check ended, not
+// when it began, so a check that outlasts the freshness window is not stale
+// on arrival.
+func TestFreshResultTimedAtCheckEnd(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	must(t, l.Add(rec))
+	exe := filepath.Join(rec.Path, "bin", "server")
+	var inHash time.Time
+	l.hashFn = func(f *os.File) (string, error) {
+		time.Sleep(20 * time.Millisecond)
+		inHash = time.Now()
+		return hashOpenFile(f)
+	}
+	must(t, firstErr(l.VerifyInstalledBinary(exe)))
+	_, at, err := l.CheckInstalledEntrypoint(exe)
+	if err != nil {
+		t.Fatalf("after verify: %v", err)
+	}
+	if inHash.IsZero() || at.Before(inHash) {
+		t.Fatalf("verifiedAt %v is before the hash ran (%v): timed at the check's start", at, inHash)
+	}
+}
+
+// TestRemoveAndReAddDuringCheck: a check that began before the job was
+// removed and added again (same job ID) stores no result.
+func TestRemoveAndReAddDuringCheck(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	must(t, l.Add(rec))
+	exe := filepath.Join(rec.Path, "bin", "server")
+	once := false
+	l.hashFn = func(f *os.File) (string, error) {
+		if !once {
+			once = true
+			must(t, l.Remove("j1"))
+			must(t, l.Add(rec))
+		}
+		return hashOpenFile(f)
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("verify: %v %v", inst, err)
+	}
+	if !once {
+		t.Fatal("the check never hashed")
+	}
+	if _, _, err := l.CheckInstalledEntrypoint(exe); !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("a check that began before Remove + Add stored a result: %v", err)
+	}
+}

@@ -92,24 +92,13 @@ func replaceFile(t *testing.T, path string, data []byte) {
 
 // permitAsManager is Permit as the runtime manager drives it: Permit makes
 // only the ledger's entry-point check, and a cold answer is followed by the
-// off-loop check (here inline): the stat-only warm check, the full
-// verification when that finds the cache cold -- whose failure the manager
-// reports through the same mapping (runtimectl.InstalledVerifyRefusal) --
-// and a second Permit.
+// off-loop check and a second Permit (permitAfterWindow).
 func permitAsManager(p runtimectl.LocalPolicy, spec runtimectl.Spec) error {
 	err := p.Permit(spec)
 	if !errors.Is(err, runtimectl.ErrVerificationCold) {
 		return err
 	}
-	v := p.InstalledBinaries
-	inst, verr := v.CheckInstalledBinaryWarm(spec.Binary)
-	if inst && errors.Is(verr, install.ErrVerificationCold) {
-		inst, verr = v.VerifyInstalledBinary(spec.Binary)
-	}
-	if inst && verr != nil {
-		return runtimectl.InstalledVerifyRefusal(verr)
-	}
-	return p.Permit(spec)
+	return permitAfterWindow(p, spec)
 }
 
 // permitAfterWindow is the start once the last result has aged past the
