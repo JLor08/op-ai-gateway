@@ -246,6 +246,17 @@ func (r *Reservations) Reserve(jobID, dir string, bytes int64) error {
 	if err != nil {
 		return err
 	}
+	return r.ReserveFree(jobID, vol, free, bytes)
+}
+
+// ReserveFree is Reserve with the volume and its free space already known
+// (looked up by the caller, e.g. through a call it bounds and observes
+// itself): the same check against the other jobs' reservations on vol, and
+// the same claim.
+func (r *Reservations) ReserveFree(jobID, vol string, free uint64, bytes int64) error {
+	if bytes < 0 {
+		return fmt.Errorf("diskspace: negative reservation %d", bytes)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var others int64

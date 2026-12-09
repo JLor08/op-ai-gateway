@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -244,6 +245,94 @@ func cmdRename(o *opts, _ io.Reader) (answer, error) {
 		return nil, fail(install.CodeIOFailed)
 	}
 	return answer{}, nil
+}
+
+// cmdProbe: --root --rel --job. Reports, without changing anything, whether
+// <root>/<rel> exists (final_exists: anything there, a link not followed)
+// and whether <root>/.staging/<job>/tree is a real directory
+// (staging_tree_exists). The Windows agent uses it to tell whether a rename
+// it got no answer for happened. Path rules as rename: a linked or
+// non-directory component on either path is helper.bad_path; a missing one
+// means absent. Answers {"final_exists":bool,"staging_tree_exists":bool}.
+func cmdProbe(o *opts, _ io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := checkJob(o.job); err != nil {
+		return nil, err
+	}
+	if _, err := checkRel(o.rel); err != nil {
+		return nil, err
+	}
+	final, err := probeLeaf(root, o.rel, false)
+	if err != nil {
+		return nil, err
+	}
+	tree, err := probeLeaf(root, path.Join(stagingRel(o.job), "tree"), true)
+	if err != nil {
+		return nil, err
+	}
+	return answer{"final_exists": final, "staging_tree_exists": tree}, nil
+}
+
+// probeLeaf reports whether rel exists inside root (dirOnly: as a real
+// directory). Every component of its parent that exists must be a real
+// directory (helper.bad_path); a missing one means rel is absent.
+func probeLeaf(root *os.Root, rel string, dirOnly bool) (bool, error) {
+	parent := path.Dir(rel)
+	if err := realDirsOrAbsent(root, parent); err != nil {
+		return false, err
+	}
+	fi, err := root.Lstat(rel)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fail(install.CodeIOFailed)
+	case dirOnly:
+		return fi.IsDir(), nil
+	}
+	return true, nil
+}
+
+// cmdStagingList: --root. Lists the job directories below <root>/.staging
+// (names that are valid job ids, sorted), so the Windows agent can remove
+// those of jobs it no longer has. A missing .staging lists none; a linked
+// or non-directory one is helper.bad_path. Answers {"jobs":[...]}.
+func cmdStagingList(o *opts, _ io.Reader) (answer, error) {
+	root, err := checkRoot(o.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	jobs := []string{}
+	fi, err := root.Lstat(".staging")
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return answer{"jobs": jobs}, nil
+	case err != nil:
+		return nil, fail(install.CodeIOFailed)
+	case !fi.IsDir():
+		return nil, fail(CodeBadPath)
+	}
+	d, err := root.Open(".staging")
+	if err != nil {
+		return nil, fail(install.CodeIOFailed)
+	}
+	names, err := d.Readdirnames(-1)
+	_ = d.Close()
+	if err != nil {
+		return nil, fail(install.CodeIOFailed)
+	}
+	for _, n := range names {
+		if pkgfmt.ValidSegment(n) {
+			jobs = append(jobs, n)
+		}
+	}
+	sort.Strings(jobs)
+	return answer{"jobs": jobs}, nil
 }
 
 // requiredScriptEnv are the script env names a caller must set (the package
@@ -543,7 +632,7 @@ func removeTree(root *os.Root, rel string, h packageHeader) (answer, error) {
 	if len(h.Entries) != 0 {
 		return nil, fail(CodeBadArgs)
 	}
-	switch _, err := install.RemoveInterruptedPackage(root, rel); {
+	switch _, err := install.RemoveInterruptedPackage(root, rel, nil); {
 	case errors.Is(err, install.ErrInstalledUnexpectedFile):
 		return nil, fail(CodeBadPath)
 	case err != nil:

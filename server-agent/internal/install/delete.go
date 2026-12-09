@@ -499,16 +499,38 @@ func RemoveSnapshotPackage(root *os.Root, rel string, entries []SnapshotEntry) e
 // an install script can be emptied. Links are never followed (a DirEntry of a
 // link is not a directory) and files keep their mode. Best effort: what it
 // cannot change fails the removal later.
-func unsealRoot(pkg *os.Root) {
+func unsealRoot(pkg *os.Root) { _ = unsealRootErr(pkg) }
+
+// unsealRootErr is unsealRoot that also returns the first error it met (a
+// directory it could not read or change); it carries on past each one.
+func unsealRootErr(pkg *os.Root) error {
+	var first error
+	keep := func(err error) {
+		if first == nil {
+			first = err
+		}
+	}
 	_ = fs.WalkDir(pkg.FS(), ".", func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d == nil || !d.IsDir() {
+		if err != nil {
+			keep(err)
 			return nil
 		}
-		if fi, err := pkg.Lstat(p); err == nil && fi.IsDir() {
-			_ = pkg.Chmod(p, fi.Mode().Perm()|0o700)
+		if d == nil || !d.IsDir() {
+			return nil
+		}
+		fi, err := pkg.Lstat(p)
+		if err != nil {
+			keep(err)
+			return nil
+		}
+		if fi.IsDir() {
+			if err := pkg.Chmod(p, fi.Mode().Perm()|0o700); err != nil {
+				keep(err)
+			}
 		}
 		return nil
 	})
+	return first
 }
 
 // removeSnapshotEntry removes the snapshot entry e inside x.root when it is

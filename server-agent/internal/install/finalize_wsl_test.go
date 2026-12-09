@@ -47,10 +47,29 @@ type helperStub struct {
 	headers   map[string][]string // cmd -> the framed headers it got (verify, remove)
 	stdinShut map[string]bool     // cmd -> its held-open stdin was closed by a cancel
 	override  map[string]func() ([]byte, error)
+	// wrap runs around the real helper for cmd: it gets the call's context
+	// and arguments and decides whether (and how) the real call runs.
+	wrap map[string]func(ctx context.Context, args []string, real func() ([]byte, error)) ([]byte, error)
 }
 
 func newHelperStub() *helperStub {
-	return &helperStub{running: true, headers: map[string][]string{}, stdinShut: map[string]bool{}, override: map[string]func() ([]byte, error){}}
+	return &helperStub{
+		running: true, headers: map[string][]string{}, stdinShut: map[string]bool{},
+		override: map[string]func() ([]byte, error){},
+		wrap:     map[string]func(context.Context, []string, func() ([]byte, error)) ([]byte, error){},
+	}
+}
+
+// wrapCmd sets the wrap of cmd (nil clears it and any answer override).
+func (s *helperStub) wrapCmd(cmd string, fn func(ctx context.Context, args []string, real func() ([]byte, error)) ([]byte, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.override, cmd)
+	if fn == nil {
+		delete(s.wrap, cmd)
+		return
+	}
+	s.wrap[cmd] = fn
 }
 
 func (s *helperStub) setRunning(r bool) {
@@ -105,11 +124,19 @@ func (s *helperStub) run(ctx context.Context, _ string, args, _ []string, stdin 
 	cmd := args[i+1]
 	s.mu.Lock()
 	s.cmds = append(s.cmds, cmd)
-	ov := s.override[cmd]
+	ov, wrap := s.override[cmd], s.wrap[cmd]
 	s.mu.Unlock()
 	if ov != nil {
 		return ov()
 	}
+	if wrap != nil {
+		return wrap(ctx, args[i+1:], func() ([]byte, error) { return s.exec(ctx, cmd, args[i+1:], stdin) })
+	}
+	return s.exec(ctx, cmd, args[i+1:], stdin)
+}
+
+// exec runs the real helper for one call (args from the command on).
+func (s *helperStub) exec(ctx context.Context, cmd string, args []string, stdin io.Reader) ([]byte, error) {
 	in := stdin
 	if in == nil {
 		pr, pw := io.Pipe()
@@ -141,7 +168,7 @@ func (s *helperStub) run(ctx context.Context, _ string, args, _ []string, stdin 
 		in = io.MultiReader(bytes.NewReader(binary.BigEndian.AppendUint32(nil, n)), bytes.NewReader(h), stdin)
 	}
 	var out bytes.Buffer
-	code := testHelperMain(args[i+1:], in, &out, io.Discard)
+	code := testHelperMain(args, in, &out, io.Discard)
 	if err := ctx.Err(); err != nil {
 		return out.Bytes(), err
 	}
@@ -190,6 +217,13 @@ func (e ledgerEnv) openWSL(t *testing.T, root string) *Ledger {
 // distro (ok) is made.
 func newWSLEnv(t *testing.T, check func(*WSLTarget, *helperStub)) wslEnv {
 	t.Helper()
+	return newWSLEnvWith(t, check, nil)
+}
+
+// newWSLEnvWith is newWSLEnv whose installer's ledger is wrapped by
+// ledger (nil: the ledger itself).
+func newWSLEnvWith(t *testing.T, check func(*WSLTarget, *helperStub), ledger func(*Ledger) PackageLedger) wslEnv {
+	t.Helper()
 	requireNonRoot(t)
 	if testHelperMain == nil {
 		t.Skip("the install helper is not linked into this test binary")
@@ -203,8 +237,12 @@ func newWSLEnv(t *testing.T, check func(*WSLTarget, *helperStub)) wslEnv {
 		t.Fatalf("target status = %s, want ok", st)
 	}
 	w.led = w.e.openWSL(t, w.root)
+	var led PackageLedger = w.led
+	if ledger != nil {
+		led = ledger(w.led)
+	}
 	opts := Options{
-		BinariesDir: w.e.bins, ModelsDir: w.e.models, Ledger: w.led,
+		BinariesDir: w.e.bins, ModelsDir: w.e.models, Ledger: led,
 		WSLTargets: map[string]*WSLTarget{testDistro: w.target}, WSLAllowScripts: true,
 	}
 	w.in, _ = newLifecycle(t, opts)
@@ -257,7 +295,10 @@ func TestWSLBinaryCopyPlain(t *testing.T) {
 		t.Fatal("the distro's staging stayed")
 	}
 	cmds := w.stub.commands()
-	want := []string{"version", "statfs", "statfs", "extract", "rename", "remove"}
+	// The target's check (version, statfs), then the job: the reconcile's
+	// staging sweep, statfs, extract, the probe before Begin, rename and the
+	// staging removal.
+	want := []string{"version", "statfs", "staging-list", "statfs", "extract", "probe", "rename", "remove"}
 	if !slices.Equal(cmds, want) {
 		t.Fatalf("helper commands = %v, want %v", cmds, want)
 	}
@@ -499,7 +540,7 @@ func TestWSLHelperUnavailable(t *testing.T) {
 		w.src.set("job-4", archive)
 		w.in.Apply(docOf(toWSL(binaryCopy(t, w.srv, "job-4", archive))))
 		waitPhase(t, w.in, "job-4", transfer.PhaseDone)
-		if cmds := w.stub.commands(); cmds[2] != "version" || cmds[3] != "statfs" {
+		if cmds := w.stub.commands(); cmds[2] != "version" || cmds[3] != "staging-list" {
 			t.Fatalf("helper commands = %v, want version first", cmds)
 		}
 	})

@@ -230,8 +230,12 @@ type Installer struct {
 	goos string
 
 	// afterRename is a test hook run right after the rename onto the final
-	// path (nil in production).
+	// path (natively and through the WSL helper; nil in production).
 	afterRename func()
+	// wslScriptGrace is how long after install_script_timeout a WSL job
+	// gives up on a run-script the helper did not end
+	// (defaultWSLScriptGrace; tests shorten it).
+	wslScriptGrace time.Duration
 	// onPhase is a test hook run with every phase a job's lifecycle sets
 	// (nil in production).
 	onPhase func(jobID, phase string)
@@ -256,13 +260,14 @@ type Installer struct {
 	inv installedInventory
 
 	// wslRes reserves the space of WSL jobs per distro ("wsl:<key>"), with
-	// the helper's statfs as the free-space lookup (nil without WSL
-	// targets).
+	// the free space each job looked up itself through the helper's statfs
+	// (ReserveFree; nil without WSL targets).
 	wslRes *diskspace.Reservations
 	// wslLocks holds one lock per Options.WSLTargets key (fixed after New):
-	// it serialises the reconcile of that distro's pending records and every
-	// job's Begin..rename..Commit there. Taken without mu or installMu held;
-	// under it only the ledger, wslMu and the helper are called.
+	// it serialises the reconcile of that distro's pending records (and its
+	// staging sweep) and every job's probe..Begin..rename..Commit there.
+	// Taken without mu or installMu held; under it the ledger, wslMu and the
+	// helper are called, and the staging sweep takes mu briefly.
 	wslLocks map[string]*sync.Mutex
 	// wslMu (a leaf) guards wslLive: the jobs whose pending WSL record this
 	// installer holds (ReconcileWSLPending skips them).
@@ -274,6 +279,8 @@ type Installer struct {
 	// is never taken while holding mu, and under installMu only the ledger,
 	// the os.Root and (by a delete) Options.BinariesInUse are called --
 	// the runtime's event loop answering it takes only the ledger's lock.
+	// A WSL target's lock (wslLocks) comes before mu: it is never taken
+	// while holding mu.
 	//
 	// mu guards everything below.
 	mu       sync.Mutex
@@ -314,7 +321,8 @@ func New(opts Options) (*Installer, error) {
 		}
 	}
 	if len(in.wslLocks) > 0 {
-		in.wslRes = diskspace.NewReservations(in.wslFree, func(dir string) string { return dir })
+		in.wslRes = diskspace.NewReservations(noWSLFreeLookup, func(dir string) string { return dir })
+		in.wslScriptGrace = defaultWSLScriptGrace
 	}
 	if opts.Ledger == nil {
 		slog.Warn("install: no install ledger; installed packages are not recorded, listed or deletable")

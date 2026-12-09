@@ -427,7 +427,9 @@ func (l *Ledger) removeInterrupted(p Record, others []Record) (outcome Reconcile
 	// validatePlace made p.Path <dir>/<two segments>; ASCII folding keeps
 	// byte lengths, so the remainder is a plain slice.
 	rel := filepath.ToSlash(strings.TrimLeft(p.Path[len(dir):], string(filepath.Separator)))
-	found, err := RemoveInterruptedPackage(root, rel)
+	found, err := RemoveInterruptedPackage(root, rel, func(format string, args ...any) {
+		l.logf("install ledger: an interrupted scripted install (job %s): "+format, append([]any{p.JobID}, args...)...)
+	})
 	switch {
 	case errors.Is(err, ErrInstalledUnexpectedFile):
 		l.logf("install ledger: an interrupted scripted install was not removed: a directory on its path is not a real directory; kept pending (job %s)", p.JobID)

@@ -37,10 +37,19 @@ import (
 //     run-script, seal-snapshot, SetSnapshot and Commit, a plain one
 //     commits at once.
 //
-// Every failure from the rename on removes what reached the final path
-// through the helper (remove mode "tree" for a scripted install, the archive
-// file list for a plain one) and aborts the pending record; a removal that
-// fails keeps the record pending for the next reconcile.
+// A probe before Begin refuses a final path that exists already
+// (install.target_exists, no record). Every failure after the rename removes
+// what reached the final path through the helper (remove mode "tree" for a
+// scripted install, the archive file list for a plain one) and aborts the
+// pending record; a rename without an answer is settled by a probe (the
+// job's distro staging is the evidence), and a removal that fails or a
+// probe that can not tell keeps the record pending, with that staging, for
+// the next reconcile.
+//
+// A helper call cancelled by the job (an extract, a seal-snapshot, a
+// verify) ends wsl.exe, but the helper in the distro may run on for a
+// moment; a removal racing it either succeeds after it or fails, and a
+// failed one keeps the pending record, which the reconcile settles later.
 
 // CodeWSLTargetUnknown: a copy job names a WSL target this agent has no
 // install_wsl_roots entry for.
@@ -62,12 +71,22 @@ const (
 	// wslBootTimeout bounds the version call of a job whose distro was
 	// stopped at admission: it starts the WSL VM.
 	wslBootTimeout = time.Minute
-	// wslStepTimeout bounds the short helper steps of a job (rename,
-	// assemble).
+	// wslStepTimeout bounds the short helper steps of a job (probe, rename,
+	// assemble, the staging listing).
 	wslStepTimeout = 2 * time.Minute
 	// wslCleanupTimeout bounds each removal after a failure or a cancel
-	// (the job's own context may be over by then).
+	// (on its own context: the job's may be over by then) and each removal
+	// of the reconcile. At shutdown Close waits for every job's worker, so
+	// for at most this long per cleanup call in flight.
 	wslCleanupTimeout = 2 * time.Minute
+	// wslVerifyTimeout bounds a reconcile's verify, which hashes the whole
+	// package again in the distro; a verify cut off keeps the record
+	// pending for the next reconcile.
+	wslVerifyTimeout = 30 * time.Minute
+	// defaultWSLScriptGrace is how long after install_script_timeout this
+	// side gives up on a run-script the helper did not end
+	// (Installer.wslScriptGrace).
+	defaultWSLScriptGrace = time.Minute
 )
 
 // copyTarget resolves a copy job's target: "" or "native" is this host
@@ -193,31 +212,25 @@ func (in *Installer) wslIsLive(jobID string) bool {
 	return ok
 }
 
-// wslFree is the free-space lookup of the WSL reservations: dir is
-// "wsl:<key>"; the helper's statfs of the target's root. It is called only
-// by a job's own goroutine (prepareWSL), never under applyMu.
-func (in *Installer) wslFree(dir string) (uint64, error) {
-	t := in.opts.WSLTargets[strings.TrimPrefix(dir, wslTargetPrefix)]
-	if t == nil {
-		return 0, errors.New("unknown WSL target")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), wslStatusCallTimeout)
-	defer cancel()
-	var space helperStatfs
-	if err := t.Call(ctx, "statfs", nil, nil, nil, &space); err != nil {
-		return 0, err
-	}
-	return space.Free, nil
+// noWSLFreeLookup is the free-space lookup of the WSL reservations, which
+// is never used: every WSL job looks the free space up itself (statfs with
+// its own context, prepareWSL) and claims it with ReserveFree, so no
+// wsl.exe runs that no job observes.
+func noWSLFreeLookup(string) (uint64, error) {
+	return 0, errors.New("WSL space is reserved with the job's own statfs")
 }
 
 // prepareWSL is what a WSL job does before its pull: version when the
 // distro was stopped at admission (it boots the distro; the exact protocol
 // is required, install.wsl_helper_unavailable otherwise), the reconcile of
 // the distro's pending records, then the space reservation in the distro
-// (statfs, padded like the native one: install.space_unknown,
-// install.no_space). A job whose own record the reconcile settled ends
-// here: install.script_interrupted, or done with the committed record. It
-// returns the target platform the script checks use.
+// (statfs with the job's context, padded like the native one:
+// install.space_unknown, install.no_space). A job whose own record the
+// reconcile settled ends here: install.script_interrupted, or done with the
+// committed record; one whose own record is still pending after it (the
+// reconcile could not decide it) fails with install.record_failed, so its
+// staging in the distro, the evidence the next reconcile decides it by, is
+// not rebuilt. It returns the target platform the script checks use.
 func (in *Installer) prepareWSL(ctx context.Context, st *jobState) (platform string, done *transfer.JobReport, err error) {
 	t := st.wsl
 	platform = st.wslPlatform
@@ -244,6 +257,9 @@ func (in *Installer) prepareWSL(ctx context.Context, st *jobState) (platform str
 	if r, ok := in.committedResult(spec, st.wslAbs, wslTargetName(t)); ok {
 		return "", &r, nil
 	}
+	if in.wslRecordPending(st) {
+		return "", nil, &Error{Code: CodeRecordFailed, Err: errors.New("an earlier install of this job in the distro is not settled yet")}
+	}
 	var total int64
 	for _, f := range spec.Package.Files {
 		total += f.Size
@@ -251,13 +267,34 @@ func (in *Installer) prepareWSL(ctx context.Context, st *jobState) (platform str
 	// A binary's archive is written into the distro's staging, then
 	// extracted there; a model's files are put and assembled.
 	need := total + st.unpacked
+	var space helperStatfs
+	sctx, cancel := context.WithTimeout(ctx, wslStatusCallTimeout)
+	err = t.Call(sctx, "statfs", nil, nil, nil, &space)
+	cancel()
+	if cerr := ctx.Err(); cerr != nil {
+		return "", nil, cerr
+	}
+	if err != nil {
+		return "", nil, &Error{Code: CodeSpaceUnknown, Err: fmt.Errorf("the distro's free space: %w", err)}
+	}
 	key := "wsl:" + st.id + ":" + strconv.FormatUint(st.seq, 10)
-	if err := in.wslRes.Reserve(key, wslTargetPrefix+st.wslKey, need); err != nil {
+	if err := in.wslRes.ReserveFree(key, wslTargetPrefix+st.wslKey, space.Free, need); err != nil {
 		return "", nil, spaceError(err)
 	}
 	in.wslRes.Update(key, padded(need))
 	st.wslResKey = key
 	return platform, nil, nil
+}
+
+// wslRecordPending reports whether st's job has a pending record in its
+// WSL target.
+func (in *Installer) wslRecordPending(st *jobState) bool {
+	for _, p := range in.opts.Ledger.PendingWSL(wslTargetName(st.wsl)) {
+		if p.Record.JobID == st.id {
+			return true
+		}
+	}
+	return false
 }
 
 // runWSLJob is runJob for a job into a WSL target (st.wsl).
@@ -478,68 +515,146 @@ func wslArchiveFiles(files []RecordFile) []wslArchiveFile {
 // that never committed.
 var wslTreeHeader = wslPackageHeader{Mode: "tree"}
 
-// wslRename renames the job's staged tree onto its final path through the
-// helper. definite reports that the helper answered (an answer means the
-// command ran to its end: a failure answer never renamed); without one
-// (wsl.exe failed, a cancel) the tree may or may not be at the final path.
-func (in *Installer) wslRename(ctx context.Context, st *jobState) (definite bool, err error) {
-	rctx, cancel := context.WithTimeout(ctx, wslStepTimeout)
+// wslProbeAnswer is probe's answer.
+type wslProbeAnswer struct {
+	FinalExists       bool `json:"final_exists"`
+	StagingTreeExists bool `json:"staging_tree_exists"`
+}
+
+// wslProbe asks the helper, without changing anything, whether rel (the
+// final path inside t's root) exists and whether job's staged tree
+// (<root>/.staging/<job>/tree) does.
+func wslProbe(ctx context.Context, t *WSLTarget, jobID, rel string) (wslProbeAnswer, error) {
+	pctx, cancel := context.WithTimeout(ctx, wslStepTimeout)
 	defer cancel()
+	var a wslProbeAnswer
+	err := t.Call(pctx, "probe", []string{"--rel", rel, "--job", jobID}, nil, nil, &a)
+	return a, err
+}
+
+// renameOutcome is what a probe tells about a rename of a job's staged tree
+// onto its final path.
+type renameOutcome int
+
+const (
+	// renameUnknown: both paths exist, neither does, or the probe has no
+	// answer. The record stays pending and the next reconcile asks again.
+	renameUnknown renameOutcome = iota
+	// renameNotDone: the staged tree is there and nothing is at the final
+	// path; the rename never happened.
+	renameNotDone
+	// renameDone: the tree is at the final path and no staged tree is left.
+	renameDone
+)
+
+// wslRenameOutcome probes where the tree of the record jobID (final path
+// rel) is. The job's distro staging is the evidence: it is kept while the
+// job's record is pending (removeWSLStaging, sweepWSLStaging).
+func wslRenameOutcome(ctx context.Context, t *WSLTarget, jobID, rel string) renameOutcome {
+	a, err := wslProbe(ctx, t, jobID, rel)
+	switch {
+	case err != nil:
+		slog.Warn("install: the place of a WSL install's tree could not be probed", "job", jobID, "error_code", reportCode(err))
+		return renameUnknown
+	case a.StagingTreeExists && !a.FinalExists:
+		return renameNotDone
+	case a.FinalExists && !a.StagingTreeExists:
+		return renameDone
+	}
+	return renameUnknown
+}
+
+// beginRenameWSL is the locked step of a WSL install: the caller holds the
+// target's lock and has marked the job live. A probe first: a final path
+// that exists already is install.target_exists, and no record is begun.
+// Then Begin (phase: PhaseScripting for a scripted install, "" otherwise)
+// and the rename onto the final path. A failed rename is settled here: one
+// the helper answered never renamed (the record is aborted); without an
+// answer (wsl.exe failed, a cancel) a probe decides -- the rename never
+// happened (aborted, the final path untouched), it happened (undoWSLLocked),
+// or it can not be told (the record stays pending for the reconcile).
+func (in *Installer) beginRenameWSL(ctx context.Context, st *jobState, files []RecordFile, desc *pkgfmt.Descriptor, phase string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a, err := wslProbe(ctx, st.wsl, st.id, st.finalRel)
+	if err != nil {
+		return err
+	}
+	if a.FinalExists {
+		return &Error{Code: CodeTargetExists}
+	}
+	if err := in.beginRecord(st, st.wslAbs, files, desc, phase); err != nil {
+		return err
+	}
+	rctx, cancel := context.WithTimeout(ctx, wslStepTimeout)
 	err = st.wsl.Call(rctx, "rename", []string{"--job", st.id, "--rel", st.finalRel}, nil, nil, nil)
+	cancel()
+	if err == nil {
+		if in.afterRename != nil {
+			in.afterRename()
+		}
+		return nil
+	}
 	var he *HelperError
-	return err == nil || errors.As(err, &he), err
+	if errors.As(err, &he) {
+		_ = in.opts.Ledger.Abort(st.id)
+		return err
+	}
+	switch wslRenameOutcome(context.Background(), st.wsl, st.id, st.finalRel) {
+	case renameNotDone:
+		_ = in.opts.Ledger.Abort(st.id)
+	case renameDone:
+		in.undoWSLLocked(st, files, phase == PhaseScripting)
+	default:
+		slog.Warn("install: a WSL rename without an answer could not be settled; its pending record is kept", "job", st.id)
+	}
+	return err
 }
 
 // installWSL installs a package without an install script into the distro:
-// under the target's lock it records the install as pending (Begin, with
-// the WSL target), renames the tree onto the final path and commits. A
-// failed rename that the helper answered aborts the record; one without an
-// answer, a cancel after the rename and a failed Commit roll the tree back
-// (rollbackWSL).
+// under the target's lock it probes the final path, records the install as
+// pending (Begin, with the WSL target), renames the tree onto the final path
+// and commits (beginRenameWSL settles a failed rename). A cancel after the
+// rename and a failed Commit undo the install (undoWSLLocked).
 func (in *Installer) installWSL(ctx context.Context, st *jobState, files []RecordFile, desc *pkgfmt.Descriptor) error {
 	lk := in.wslLock(st.wslKey)
 	lk.Lock()
 	defer lk.Unlock()
 	in.setWSLLive(st.id, true)
 	defer in.setWSLLive(st.id, false)
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := in.beginRecord(st, st.wslAbs, files, desc, ""); err != nil {
-		return err
-	}
-	led := in.opts.Ledger
-	if definite, err := in.wslRename(ctx, st); err != nil {
-		if definite {
-			_ = led.Abort(st.id)
-		} else {
-			in.rollbackWSL(st, files)
-		}
+	if err := in.beginRenameWSL(ctx, st, files, desc, ""); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		in.rollbackWSL(st, files)
+		in.undoWSLLocked(st, files, false)
 		return err
 	}
-	if err := led.Commit(st.id); err != nil {
-		in.rollbackWSL(st, files)
+	if err := in.opts.Ledger.Commit(st.id); err != nil {
+		in.undoWSLLocked(st, files, false)
 		return &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
 	}
 	return nil
 }
 
-// rollbackWSL undoes a plain WSL install that did not commit: the files it
-// lists are removed from the final path (archive mode, which keeps anything
-// else and is a no-op when nothing is there), then the pending record is
-// aborted. A removal that fails keeps the record pending: the next reconcile
-// commits a tree that verifies and drops any other. Called under the
-// target's lock.
-func (in *Installer) rollbackWSL(st *jobState, files []RecordFile) {
+// undoWSLLocked undoes a WSL install whose rename happened but that did not
+// commit, under the target's lock: the helper removes the whole tree of a
+// scripted install (remove mode "tree") or the listed files of a plain one
+// (archive mode, which keeps anything else), then the pending record is
+// aborted. A removal that fails keeps the record pending; the next
+// reconcile settles it (ReconcileWSLPending), and the job's distro staging
+// stays until then (removeWSLStaging). The call runs on its own context,
+// bounded by wslCleanupTimeout: the job's may be over, and at shutdown Close
+// waits for the job's worker, so for at most that long per call.
+func (in *Installer) undoWSLLocked(st *jobState, files []RecordFile, scripted bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), wslCleanupTimeout)
 	defer cancel()
-	hdr := wslPackageHeader{Mode: "archive", Entries: wslArchiveFiles(files)}
+	hdr := wslTreeHeader
+	if !scripted {
+		hdr = wslPackageHeader{Mode: "archive", Entries: wslArchiveFiles(files)}
+	}
 	if err := st.wsl.Call(ctx, "remove", []string{"--rel", st.finalRel}, hdr, nil, nil); err != nil {
-		slog.Warn("install: a WSL install could not be rolled back; its pending record is kept", "job", st.id, "error_code", reportCode(err))
+		slog.Warn("install: a WSL install that did not commit could not be removed; its pending record is kept", "job", st.id, "error_code", reportCode(err))
 		return
 	}
 	_ = in.opts.Ledger.Abort(st.id)
@@ -547,19 +662,21 @@ func (in *Installer) rollbackWSL(st *jobState, files []RecordFile) {
 
 // installWSLScripted is installScripted in the distro:
 //
-//  1. under the target's lock: Begin with PhaseScripting, then rename;
+//  1. under the target's lock: the probe, Begin with PhaseScripting, then
+//     rename (beginRenameWSL);
 //  2. phase scripting, run-script at the final path (stdin held open for
 //     the whole run: a cancel closes it, which the helper reads as cancel
 //     and kills the script's process group; the helper enforces
-//     install_script_timeout itself). The log is reported once the helper
-//     answers;
+//     install_script_timeout itself, and this side gives up
+//     wslScriptGrace later: install.script_timeout). The log is reported
+//     once the helper answers;
 //  3. seal-snapshot with the entry points; the snapshot digest is computed
 //     again here from the entries the helper returned and must equal the
 //     helper's (install.wsl_helper_unavailable otherwise), and every entry
 //     point must be an executable file of it;
 //  4. SetSnapshot, then Commit under the target's lock.
 //
-// Any failure from the rename on removes the tree (remove mode "tree") and
+// Any failure after the rename removes the tree (remove mode "tree") and
 // aborts the record (discardWSL). It returns the snapshot digest.
 func (in *Installer) installWSLScripted(ctx context.Context, st *jobState, files []RecordFile, desc pkgfmt.Descriptor) (string, error) {
 	if err := in.beginRenameScripted(ctx, st, files, desc); err != nil {
@@ -568,39 +685,23 @@ func (in *Installer) installWSLScripted(ctx context.Context, st *jobState, files
 	st.job.setPhase(transfer.PhaseScripting)
 	digest, err := in.wslScriptAndSnapshot(ctx, st, desc)
 	if err != nil {
-		in.discardWSL(st)
+		in.discardWSL(st, files)
 		return "", err
 	}
 	in.setWSLLive(st.id, false)
 	return digest, nil
 }
 
-// beginRenameScripted is step 1 of installWSLScripted. On a failure it
-// settles what it did: a rename the helper answered with a failure never
-// happened (the record is aborted); one without an answer may have, so the
-// tree is removed (discardWSLLocked).
+// beginRenameScripted is step 1 of installWSLScripted. The job stays live
+// (its record held) after a successful rename, through the script.
 func (in *Installer) beginRenameScripted(ctx context.Context, st *jobState, files []RecordFile, desc pkgfmt.Descriptor) error {
 	lk := in.wslLock(st.wslKey)
 	lk.Lock()
 	defer lk.Unlock()
 	in.setWSLLive(st.id, true)
-	if err := ctx.Err(); err != nil {
+	err := in.beginRenameWSL(ctx, st, files, &desc, PhaseScripting)
+	if err != nil {
 		in.setWSLLive(st.id, false)
-		return err
-	}
-	if err := in.beginRecord(st, st.wslAbs, files, &desc, PhaseScripting); err != nil {
-		in.setWSLLive(st.id, false)
-		return err
-	}
-	definite, err := in.wslRename(ctx, st)
-	switch {
-	case err == nil:
-		return nil
-	case definite:
-		_ = in.opts.Ledger.Abort(st.id)
-		in.setWSLLive(st.id, false)
-	default:
-		in.discardWSLLocked(st)
 	}
 	return err
 }
@@ -617,7 +718,11 @@ type wslSnapshotAnswer struct {
 	Digest  string          `json:"digest"`
 }
 
-// wslScriptAndSnapshot runs steps 2 to 4 of installWSLScripted.
+// wslScriptAndSnapshot runs steps 2 to 4 of installWSLScripted. A cancelled
+// seal-snapshot (like a cancelled extract or verify elsewhere) may leave
+// the helper running in the distro for a moment after wsl.exe ended; a
+// remove racing it that fails keeps the record pending, and the reconcile
+// removes the tree later.
 func (in *Installer) wslScriptAndSnapshot(ctx context.Context, st *jobState, desc pkgfmt.Descriptor) (string, error) {
 	pkg := st.job.spec.Package
 	args := []string{
@@ -625,9 +730,15 @@ func (in *Installer) wslScriptAndSnapshot(ctx context.Context, st *jobState, des
 		"--env", "OP_PACKAGE_NAME=" + pkg.Name, "--env", "OP_PACKAGE_VERSION=" + pkg.Version, "--env", "OP_PLATFORM=" + desc.Platform,
 	}
 	var run wslRunScriptAnswer
-	err := st.wsl.Call(ctx, "run-script", args, nil, nil, &run)
+	sctx, cancel := context.WithTimeout(ctx, in.opts.ScriptTimeout+in.wslScriptGrace)
+	err := st.wsl.Call(sctx, "run-script", args, nil, nil, &run)
+	timedOut := sctx.Err() != nil && ctx.Err() == nil
+	cancel()
 	if run.Log != nil {
 		_, _ = st.job.startScriptLog().Write([]byte(*run.Log))
+	}
+	if timedOut {
+		return "", &Error{Code: CodeScriptTimeout, Err: errors.New("the helper did not end the script within install_script_timeout")}
 	}
 	if err != nil {
 		return "", err
@@ -668,34 +779,29 @@ func (in *Installer) wslScriptAndSnapshot(ctx context.Context, st *jobState, des
 	return digest, nil
 }
 
-// discardWSL undoes a scripted WSL install that did not commit: under the
-// target's lock the helper removes the tree at the final path (mode "tree")
-// and the pending record is aborted. When the removal fails the record stays
-// pending and is given up to the reconcile, which retries it at the next
-// call into the distro.
-func (in *Installer) discardWSL(st *jobState) {
+// discardWSL undoes a scripted WSL install after its rename (undoWSLLocked
+// under the target's lock), then gives the record up: kept pending when the
+// removal failed, the reconcile retries it at the next call into the
+// distro.
+func (in *Installer) discardWSL(st *jobState, files []RecordFile) {
 	lk := in.wslLock(st.wslKey)
 	lk.Lock()
 	defer lk.Unlock()
-	in.discardWSLLocked(st)
-}
-
-// discardWSLLocked is discardWSL under the target's lock.
-func (in *Installer) discardWSLLocked(st *jobState) {
 	defer in.setWSLLive(st.id, false)
-	ctx, cancel := context.WithTimeout(context.Background(), wslCleanupTimeout)
-	defer cancel()
-	if err := st.wsl.Call(ctx, "remove", []string{"--rel", st.finalRel}, wslTreeHeader, nil, nil); err != nil {
-		slog.Warn("install: a failed scripted WSL install could not be removed; its pending record is kept", "job", st.id, "error_code", reportCode(err))
-		return
-	}
-	_ = in.opts.Ledger.Abort(st.id)
+	in.undoWSLLocked(st, files, true)
 }
 
 // removeWSLStaging removes the job's staging in the distro
-// (<root>/.staging/<job>), best effort: it holds only what the job built
-// there and is rebuilt by any later run.
+// (<root>/.staging/<job>), best effort, once the job's outcome is decided:
+// while the job still has a pending record there (an undo that failed, a
+// rename nobody could settle), the staging is the evidence the reconcile
+// decides it by and is kept (sweepWSLStaging removes it later). Its own
+// context is bounded by wslCleanupTimeout (see undoWSLLocked).
 func (in *Installer) removeWSLStaging(st *jobState) {
+	if in.wslRecordPending(st) {
+		slog.Info("install: the staging of a WSL job is kept while its pending record is unsettled", "job", st.id)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), wslCleanupTimeout)
 	defer cancel()
 	if err := st.wsl.Call(ctx, "remove", []string{"--staging", "--job", st.id}, nil, nil, nil); err != nil {
@@ -708,26 +814,40 @@ func reportCode(err error) string { return failedReport("", err).ErrorCode }
 
 // ReconcileWSLPending settles the pending WSL records of distro that no job
 // of this installer holds (records left by an earlier run of the agent, or
-// a failed removal): the WSL counterpart of OpenLedger's reconcile, run at
-// the first call into the distro that may boot it -- a copy job admitted
+// an undo that failed): the WSL counterpart of OpenLedger's reconcile, run
+// at the first call into the distro that may boot it -- a copy job admitted
 // for it (prepareWSL), and for Task 11 a delete there or a start there.
 // One reconcile runs at a time per distro (the target's lock), and none
 // while a job there is between Begin and its outcome.
 //
-//   - a scripting record (the script was interrupted): its tree is removed
-//     through the helper (remove mode "tree") and the record dropped
+// For each record a probe first tells where its tree is (wslRenameOutcome,
+// with the job's distro staging as the evidence):
+//
+//   - the rename never happened (the staged tree is there, nothing at the
+//     final path): the record is dropped without touching the final path
+//     (ReconcileDropped);
+//   - the rename happened (the tree at the final path, no staged tree): a
+//     scripting record (the script was interrupted) has its tree removed
+//     through the helper (remove mode "tree") and is dropped
 //     (ReconcileInterrupted; a listed job of that id reports
-//     install.script_interrupted). A removal that fails keeps the record
-//     pending (still ReconcileInterrupted), so the next call retries;
-//   - any other record: the helper verifies its tree against its archive
-//     file list; a verified tree commits it (ReconcileCommitted: a listed
-//     job reports done), any other is dropped with the disk untouched
-//     (ReconcileDropped). A verify without an answer leaves it pending;
-//   - a record whose path is not <root>/binaries/<name>/<version> or
-//     <root>/models/<category>/<name> of the configured root, or overlaps
-//     another record of the distro (WSLPending.Overlaps), is never settled
-//     through the disk: a scripting one stays pending as interrupted, any
-//     other stays pending.
+//     install.script_interrupted); a removal that fails keeps it pending
+//     (still ReconcileInterrupted), so the next call retries. Any other
+//     record's tree is verified against its archive file list: a verified
+//     tree commits it (ReconcileCommitted: a listed job reports done), any
+//     other is dropped with the disk untouched (ReconcileDropped); a verify
+//     without an answer leaves it pending;
+//   - anything else (both paths, neither, or no answer): kept pending.
+//
+// A record whose path is not <root>/binaries/<name>/<version> or
+// <root>/models/<category>/<name> of the configured root, or overlaps
+// another record of the distro (WSLPending.Overlaps), never reaches the
+// helper: a scripting one stays pending as interrupted, any other stays
+// pending.
+//
+// Then the distro staging of jobs this installer no longer has is swept
+// (sweepWSLStaging). Every helper call is bounded (probe and the listing by
+// wslStepTimeout, a removal by wslCleanupTimeout, a verify, which hashes
+// the package again, by wslVerifyTimeout) and ends with ctx.
 //
 // It returns ctx's error when ctx ended, nil otherwise (an unknown distro
 // or no ledger: nothing to do).
@@ -749,6 +869,10 @@ func (in *Installer) ReconcileWSLPending(ctx context.Context, distro string) err
 		}
 		in.reconcileWSLRecord(ctx, t, p)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	in.sweepWSLStaging(ctx, t)
 	return ctx.Err()
 }
 
@@ -765,8 +889,20 @@ func (in *Installer) reconcileWSLRecord(ctx context.Context, t *WSLTarget, p WSL
 		}
 		return
 	}
+	switch wslRenameOutcome(ctx, t, rec.JobID, rel) {
+	case renameNotDone:
+		if err := led.SettleWSL(rec.JobID, ReconcileDropped, false); err != nil {
+			slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", err)
+		}
+		return
+	case renameUnknown:
+		slog.Warn("install: a pending WSL install could not be told apart (rename done or not); kept pending", "job", rec.JobID)
+		return
+	}
 	if scripting {
-		err := t.Call(ctx, "remove", []string{"--rel", rel}, wslTreeHeader, nil, nil)
+		rctx, cancel := context.WithTimeout(ctx, wslCleanupTimeout)
+		err := t.Call(rctx, "remove", []string{"--rel", rel}, wslTreeHeader, nil, nil)
+		cancel()
 		if err != nil {
 			slog.Warn("install: the tree of an interrupted scripted WSL install could not be removed; kept pending", "job", rec.JobID, "error_code", reportCode(err))
 		}
@@ -777,7 +913,10 @@ func (in *Installer) reconcileWSLRecord(ctx context.Context, t *WSLTarget, p WSL
 		Verified bool `json:"verified"`
 	}
 	hdr := wslPackageHeader{Mode: "archive", Entries: wslArchiveFiles(rec.Files)}
-	if err := t.Call(ctx, "verify", []string{"--rel", rel}, hdr, nil, &ans); err != nil {
+	vctx, cancel := context.WithTimeout(ctx, wslVerifyTimeout)
+	err := t.Call(vctx, "verify", []string{"--rel", rel}, hdr, nil, &ans)
+	cancel()
+	if err != nil {
 		slog.Warn("install: a pending WSL install could not be verified; kept pending", "job", rec.JobID, "error_code", reportCode(err))
 		return
 	}
@@ -787,6 +926,56 @@ func (in *Installer) reconcileWSLRecord(ctx context.Context, t *WSLTarget, p WSL
 	}
 	if err := led.SettleWSL(rec.JobID, outcome, false); err != nil {
 		slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", err)
+	}
+}
+
+// sweepWSLStaging removes the distro staging (<root>/.staging/<job>) of
+// jobs this installer no longer has: not in the last document, not being
+// removed, not live, and without a pending record in the distro (its
+// staging is the evidence the reconcile decides it by). The helper lists
+// the staging dirs with staging-list, a command of its own rather than a
+// probe extension: it reads one directory and names no job, so probe keeps
+// its single-job answer. Called under the target's lock, after the
+// records: a job of the distro builds its staging only after its own
+// prepare's reconcile (under the same lock), so every job that may be
+// building one is in the snapshot of in.jobs and in.removing taken here.
+// Failures are logged; the next reconcile sweeps again.
+func (in *Installer) sweepWSLStaging(ctx context.Context, t *WSLTarget) {
+	var list struct {
+		Jobs []string `json:"jobs"`
+	}
+	lctx, cancel := context.WithTimeout(ctx, wslStepTimeout)
+	err := t.Call(lctx, "staging-list", nil, nil, nil, &list)
+	cancel()
+	if err != nil {
+		slog.Warn("install: the WSL staging could not be listed", "error_code", reportCode(err))
+		return
+	}
+	keep := map[string]bool{}
+	for _, p := range in.opts.Ledger.PendingWSL(wslTargetName(t)) {
+		keep[p.Record.JobID] = true
+	}
+	in.mu.Lock()
+	for id := range in.jobs {
+		keep[id] = true
+	}
+	for id := range in.removing {
+		keep[id] = true
+	}
+	in.mu.Unlock()
+	for _, id := range list.Jobs {
+		if keep[id] || in.wslIsLive(id) {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		rctx, cancel := context.WithTimeout(ctx, wslCleanupTimeout)
+		err := t.Call(rctx, "remove", []string{"--staging", "--job", id}, nil, nil, nil)
+		cancel()
+		if err != nil {
+			slog.Warn("install: a stale WSL staging could not be removed", "job", id, "error_code", reportCode(err))
+		}
 	}
 }
 

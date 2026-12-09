@@ -6,6 +6,7 @@ package install
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
@@ -148,8 +149,10 @@ func VerifySnapshotPackage(ctx context.Context, installDir, rel string, entries 
 //     below it through root (RemoveAll does not follow links).
 //
 // It is idempotent. A rel that is not a clean local path, a component that
-// cannot be checked and a removal that fails are copy.io_failed.
-func RemoveInterruptedPackage(root *os.Root, rel string) (found bool, err error) {
+// cannot be checked and a removal that fails are copy.io_failed. An unseal
+// that met an error is passed to logf (nil: not logged) and the removal goes
+// on; RemoveAll then reports whatever it could not remove.
+func RemoveInterruptedPackage(root *os.Root, rel string, logf func(string, ...any)) (found bool, err error) {
 	if !localSlashRel(rel) {
 		return false, errBadPackagePath
 	}
@@ -183,15 +186,30 @@ func RemoveInterruptedPackage(root *os.Root, rel string) (found bool, err error)
 	// The package directory first (a script may have left it without any
 	// permission), then everything below it; best effort, RemoveAll reports
 	// what stayed.
-	_ = root.Chmod(rel, fi.Mode().Perm()|0o700)
-	if pkg, err := root.OpenRoot(rel); err == nil {
+	uerr := root.Chmod(rel, fi.Mode().Perm()|0o700)
+	if pkg, err := root.OpenRoot(rel); err != nil {
+		uerr = errors.Join(uerr, err)
+	} else {
 		if opened, serr := pkg.Stat("."); serr == nil && os.SameFile(opened, fi) {
-			unsealRoot(pkg)
+			uerr = errors.Join(uerr, unsealRootErr(pkg))
 		}
 		_ = pkg.Close()
+	}
+	if uerr != nil && logf != nil {
+		logf("the package could not be fully unsealed: %v", stripPathErr(uerr))
 	}
 	if err := root.RemoveAll(rel); err != nil {
 		return true, &Error{Code: CodeIOFailed, Err: errors.New("the package could not be removed")}
 	}
 	return true, nil
+}
+
+// stripPathErr is err without the paths os errors carry (a log line may
+// leave the host): each *fs.PathError becomes its operation and cause.
+func stripPathErr(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return fmt.Errorf("%s: %w", pe.Op, pe.Err)
+	}
+	return err
 }

@@ -92,7 +92,9 @@ var commands = map[string]command{
 	"seal-snapshot": {flags: flagsOf(rootFlag, relFlag, func(fs *flag.FlagSet, o *opts) {
 		fs.Var(&o.entrypoints, "entrypoint", "")
 	}), run: cmdSealSnapshot},
-	"verify": {flags: flagsOf(rootFlag, relFlag), run: cmdVerify},
+	"verify":       {flags: flagsOf(rootFlag, relFlag), run: cmdVerify},
+	"probe":        {flags: flagsOf(rootFlag, relFlag, jobFlag), run: cmdProbe},
+	"staging-list": {flags: flagsOf(rootFlag), run: cmdStagingList},
 	"remove": {flags: flagsOf(rootFlag, relFlag, jobFlag, func(fs *flag.FlagSet, o *opts) {
 		fs.BoolVar(&o.staging, "staging", false, "")
 	}), run: cmdRemove},

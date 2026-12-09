@@ -43,6 +43,9 @@ type result struct {
 	Class    string                  `json:"class"`
 	Rehashed *int                    `json:"rehashed"`
 	Stats    []StatKey               `json:"stats"`
+	Final    *bool                   `json:"final_exists"`
+	Staged   *bool                   `json:"staging_tree_exists"`
+	Jobs     []string                `json:"jobs"`
 }
 
 // call runs Main and decodes its single JSON answer. It fails the test when
@@ -824,4 +827,78 @@ func TestHelperRemoveTree(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(other, "2.0")); err != nil {
 		t.Fatal("a remove through a linked component touched its target")
 	}
+}
+
+// TestHelperProbe: probe tells whether the final path and the job's staged
+// tree exist, never following a link and changing nothing.
+func TestHelperProbe(t *testing.T) {
+	skipAsRoot(t)
+	root := t.TempDir()
+	probe := func(rel, job string) result {
+		return call(t, nil, "probe", "--root", root, "--rel", rel, "--job", job)
+	}
+	want := func(r result, final, staged bool) {
+		t.Helper()
+		wantOK(t, r)
+		if r.Final == nil || r.Staged == nil || *r.Final != final || *r.Staged != staged {
+			t.Fatalf("probe = final %v staged %v, want %v %v", r.Final, r.Staged, final, staged)
+		}
+	}
+	want(probe("binaries/tool/1.0", "j1"), false, false)
+	arch := tarGz(t, tarFile{"bin/tool", 0o755, "#!/bin/sh\n"})
+	wantOK(t, call(t, frame(t, extractHdr(listing(t, arch)), arch), "extract", "--root", root, "--job", "j1"))
+	want(probe("binaries/tool/1.0", "j1"), false, true)
+	wantOK(t, call(t, nil, "rename", "--root", root, "--job", "j1", "--rel", "binaries/tool/1.0"))
+	want(probe("binaries/tool/1.0", "j1"), true, false)
+
+	// A link at the final path exists (not followed); a link as the staged
+	// tree is not a staged tree.
+	if err := os.Symlink(t.TempDir(), filepath.Join(root, "binaries", "tool", "2.0")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".staging", "j2"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(root, ".staging", "j2", "tree")); err != nil {
+		t.Fatal(err)
+	}
+	want(probe("binaries/tool/2.0", "j2"), true, false)
+
+	// Linked components are refused, bad shapes too.
+	if err := os.Symlink(t.TempDir(), filepath.Join(root, "binaries", "linked")); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, probe("binaries/linked/1.0", "j1"), CodeBadPath)
+	wantCode(t, probe("../x", "j1"), CodeBadPath)
+	wantCode(t, probe("binaries/tool/1.0", "../j"), CodeBadPath)
+	if err := os.Symlink(t.TempDir(), filepath.Join(root, ".staging", "j3")); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, probe("binaries/tool/1.0", "j3"), CodeBadPath)
+}
+
+// TestHelperStagingList lists the job directories below .staging.
+func TestHelperStagingList(t *testing.T) {
+	skipAsRoot(t)
+	root := t.TempDir()
+	list := func() result { return call(t, nil, "staging-list", "--root", root) }
+	if r := list(); !r.OK || r.Jobs == nil || len(r.Jobs) != 0 {
+		t.Fatalf("no staging: %+v", r)
+	}
+	for _, d := range []string{"job-b", "job-a", ".hidden"} {
+		if err := os.MkdirAll(filepath.Join(root, ".staging", d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := list(); !r.OK || strings.Join(r.Jobs, ",") != "job-a,job-b" {
+		t.Fatalf("jobs = %v", r.Jobs)
+	}
+	other := t.TempDir()
+	if err := os.RemoveAll(filepath.Join(root, ".staging")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(root, ".staging")); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, list(), CodeBadPath)
 }
