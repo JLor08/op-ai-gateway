@@ -31,23 +31,22 @@ func TestParseDescriptorRefuses(t *testing.T) {
 		return "[" + strings.Join(parts, ",") + "]"
 	}
 	cases := map[string]string{
-		"unknown field":      `{"platform":"linux-x86_64","bogus":1}`,
-		"missing platform":   `{"entrypoints":["bin/x"]}`,
-		"unknown platform":   `{"platform":"linux-riscv"}`,
-		"script on windows":  `{"platform":"windows-x86_64","install_script":"install.sh","entrypoints":["a.exe"]}`,
-		"zero entrypoints":   `{"platform":"linux-x86_64","install_script":"install.sh"}`,
-		"17 entrypoints":     `{"platform":"linux-x86_64","install_script":"install.sh","entrypoints":` + eps(17) + `}`,
-		"dotdot":             `{"platform":"linux-x86_64","entrypoints":["../x"]}`,
-		"absolute":           `{"platform":"linux-x86_64","entrypoints":["/abs"]}`,
-		"backslash":          `{"platform":"linux-x86_64","entrypoints":["a\\b"]}`,
-		"empty segment":      `{"platform":"linux-x86_64","entrypoints":["a//b"]}`,
-		"trailing data":      `{"platform":"linux-x86_64"} {}`,
-		"too large":          `{"platform":"linux-x86_64"}` + strings.Repeat(" ", maxDescriptorBytes+1-len(`{"platform":"linux-x86_64"}`)),
-		"script bad path":    `{"platform":"linux-x86_64","install_script":"../i.sh","entrypoints":["a"]}`,
-		"not json":           `nope`,
-		"non-ascii path":     `{"platform":"linux-x86_64","entrypoints":["bin/é"]}`,
-		"empty entrypoint":   `{"platform":"linux-x86_64","entrypoints":[""]}`,
-		"entrypoints no scr": `{"platform":"linux-x86_64","entrypoints":` + eps(17) + `}`,
+		"unknown field":     `{"platform":"linux-x86_64","bogus":1}`,
+		"missing platform":  `{"entrypoints":["bin/x"]}`,
+		"unknown platform":  `{"platform":"linux-riscv"}`,
+		"script on windows": `{"platform":"windows-x86_64","install_script":"install.sh","entrypoints":["a.exe"]}`,
+		"zero entrypoints":  `{"platform":"linux-x86_64","install_script":"install.sh"}`,
+		"17 entrypoints":    `{"platform":"linux-x86_64","install_script":"install.sh","entrypoints":` + eps(17) + `}`,
+		"dotdot":            `{"platform":"linux-x86_64","entrypoints":["../x"]}`,
+		"absolute":          `{"platform":"linux-x86_64","entrypoints":["/abs"]}`,
+		"backslash":         `{"platform":"linux-x86_64","entrypoints":["a\\b"]}`,
+		"empty segment":     `{"platform":"linux-x86_64","entrypoints":["a//b"]}`,
+		"trailing data":     `{"platform":"linux-x86_64"} {}`,
+		"too large":         `{"platform":"linux-x86_64"}` + strings.Repeat(" ", maxDescriptorBytes+1-len(`{"platform":"linux-x86_64"}`)),
+		"script bad path":   `{"platform":"linux-x86_64","install_script":"../i.sh","entrypoints":["a"]}`,
+		"not json":          `nope`,
+		"non-ascii path":    `{"platform":"linux-x86_64","entrypoints":["bin/é"]}`,
+		"empty entrypoint":  `{"platform":"linux-x86_64","entrypoints":[""]}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -85,6 +84,13 @@ func TestDescriptorCheckAgainst(t *testing.T) {
 	bad(Descriptor{Platform: PlatformLinuxX8664, Entrypoints: []string{"bin"}})
 	bad(Descriptor{Platform: PlatformLinuxX8664, Entrypoints: []string{"nope"}})
 	ok(Descriptor{Platform: PlatformLinuxX8664})
+
+	win := []Entry{{Path: "bin", Dir: true}, {Path: "bin/llama-server.exe"}, {Path: "bin/llama-server"}}
+	if err := (Descriptor{Platform: PlatformWindowsX8664, Entrypoints: []string{"bin/llama-server.exe"}}).CheckAgainst(win); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, Descriptor{Platform: PlatformWindowsX8664, Entrypoints: []string{"bin/llama-server"}}.CheckAgainst(win), CodeDescriptorInvalid)
+	wantCode(t, Descriptor{Platform: PlatformLinuxX8664, Entrypoints: []string{"bin/llama-server.exe"}}.CheckAgainst(win), CodeDescriptorInvalid)
 }
 
 func TestHostPlatform(t *testing.T) {

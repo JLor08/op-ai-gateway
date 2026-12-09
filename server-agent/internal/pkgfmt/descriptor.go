@@ -90,7 +90,7 @@ func validDescriptorPath(p string) bool {
 
 // CheckAgainst checks the descriptor against the archive's entries: the
 // install script must be a regular file; without a script every entry point
-// must be an executable file.
+// must be an executable file (for windows, a .exe file counts as executable).
 func (d Descriptor) CheckAgainst(entries []Entry) error {
 	byPath := make(map[string]Entry, len(entries))
 	for _, e := range entries {
@@ -103,7 +103,7 @@ func (d Descriptor) CheckAgainst(entries []Entry) error {
 		return nil
 	}
 	for _, p := range d.Entrypoints {
-		if e, ok := byPath[p]; !ok || e.Dir || !e.Executable {
+		if e, ok := byPath[p]; !ok || e.Dir || !(e.Executable || (d.Platform == PlatformWindowsX8664 && HasExeSuffix(e.Path))) {
 			return descriptorErr("entrypoint is not an executable file of the archive")
 		}
 	}
