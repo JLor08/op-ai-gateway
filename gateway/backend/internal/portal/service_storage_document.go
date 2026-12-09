@@ -886,7 +886,15 @@ func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.Storag
 // its document). It does not push the document: every caller finishes under
 // catalogMu and pushes after releasing it.
 func (s *Service) finishStorageJobStore(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
-	err := s.routes.FinishStorageCopyJob(ctx, job.ID, out.State, s.clock().UTC(), out.ErrorCode, out.ErrorMessage, out.resultJSON(), out.ScriptLog, out.SnapshotDigest)
+	err := s.routes.FinishStorageCopyJob(ctx, job.ID, routing.StorageJobOutcome{
+		State:          out.State,
+		At:             s.clock().UTC(),
+		ErrorCode:      out.ErrorCode,
+		ErrorMessage:   out.ErrorMessage,
+		ResultJSON:     out.resultJSON(),
+		ScriptLog:      out.ScriptLog,
+		SnapshotDigest: out.SnapshotDigest,
+	})
 	if err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
 		return err
 	}

@@ -71,7 +71,7 @@ func (m *MemoryStore) StoragePackagesByServer(_ context.Context, serverID string
 	return out, nil
 }
 
-func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, files []StoragePackageFile, entriesJSON, descriptorJSON, platform string, sizeBytes, unpackedBytes int64) error {
+func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, c StoragePackageContent) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.storagePackages[id]
@@ -79,9 +79,9 @@ func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, files
 		return ErrStoragePackageNotFound
 	}
 	p.State, p.Error = StoragePackageReady, ""
-	p.Files = sortStorageFiles(files)
-	p.EntriesJSON, p.SizeBytes, p.UnpackedBytes = entriesJSON, sizeBytes, unpackedBytes
-	p.DescriptorJSON, p.Platform = descriptorJSON, platform
+	p.Files = sortStorageFiles(c.Files)
+	p.EntriesJSON, p.SizeBytes, p.UnpackedBytes = c.EntriesJSON, c.SizeBytes, c.UnpackedBytes
+	p.DescriptorJSON, p.Platform = c.DescriptorJSON, c.Platform
 	p.UpdatedAt = time.Now().UTC()
 	m.storagePackages[id] = p
 	return nil
@@ -149,12 +149,12 @@ func (m *MemoryStore) StartStorageJob(_ context.Context, id string, at time.Time
 }
 
 func (m *MemoryStore) FinishStorageJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error {
-	return m.FinishStorageCopyJob(ctx, id, state, at, errCode, errMsg, resultJSON, "", "")
+	return m.FinishStorageCopyJob(ctx, id, StorageJobOutcome{State: state, At: at, ErrorCode: errCode, ErrorMessage: errMsg, ResultJSON: resultJSON})
 }
 
-func (m *MemoryStore) FinishStorageCopyJob(_ context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON, scriptLog, snapshotDigest string) error {
-	if !IsTerminalStorageJobState(state) {
-		return fmt.Errorf("finish storage job: %q is not a terminal state", state)
+func (m *MemoryStore) FinishStorageCopyJob(_ context.Context, id string, out StorageJobOutcome) error {
+	if !IsTerminalStorageJobState(out.State) {
+		return fmt.Errorf("finish storage job: %q is not a terminal state", out.State)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -165,9 +165,10 @@ func (m *MemoryStore) FinishStorageCopyJob(_ context.Context, id, state string, 
 	if IsTerminalStorageJobState(j.State) {
 		return ErrStorageJobFinished
 	}
-	j.State, j.FinishedAt = state, &at
-	j.ErrorCode, j.ErrorMessage, j.ResultJSON = errCode, errMsg, resultJSON
-	j.ScriptLog, j.SnapshotDigest = scriptLog, snapshotDigest
+	at := out.At
+	j.State, j.FinishedAt = out.State, &at
+	j.ErrorCode, j.ErrorMessage, j.ResultJSON = out.ErrorCode, out.ErrorMessage, out.ResultJSON
+	j.ScriptLog, j.SnapshotDigest = out.ScriptLog, out.SnapshotDigest
 	j.SecretSealed = ""
 	m.storageJobs[id] = cloneStorageJob(j)
 	return nil

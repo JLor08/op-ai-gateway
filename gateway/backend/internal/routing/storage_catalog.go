@@ -165,6 +165,28 @@ type StorageJob struct {
 	StartedAt, FinishedAt, ExpiresAt                             *time.Time
 }
 
+// StoragePackageContent is what SetStoragePackageReady stores on a package
+// that became ready: its files (replacing the old set), the entries and
+// descriptor documents, its platform and its sizes.
+type StoragePackageContent struct {
+	Files                    []StoragePackageFile
+	EntriesJSON              string
+	DescriptorJSON, Platform string
+	SizeBytes, UnpackedBytes int64
+}
+
+// StorageJobOutcome is the terminal result FinishStorageCopyJob writes to a
+// job: its terminal State, when it finished, the error code and message, the
+// result document, and a copy's script log and snapshot digest.
+type StorageJobOutcome struct {
+	State                   string
+	At                      time.Time
+	ErrorCode, ErrorMessage string
+	ResultJSON              string
+	ScriptLog               string
+	SnapshotDigest          string
+}
+
 // StorageJobInstallTarget is the install target a job is stored with: its
 // InstallTarget, native when empty.
 func StorageJobInstallTarget(target string) string {
@@ -192,7 +214,7 @@ type StorageCatalogStore interface {
 	// StoragePackagesByServer lists a server's packages with their files.
 	StoragePackagesByServer(ctx context.Context, serverID string) ([]StoragePackage, error)
 	// SetStoragePackageReady marks the package ready, REPLACING its files.
-	SetStoragePackageReady(ctx context.Context, id string, files []StoragePackageFile, entriesJSON, descriptorJSON, platform string, sizeBytes, unpackedBytes int64) error
+	SetStoragePackageReady(ctx context.Context, id string, content StoragePackageContent) error
 	// SetStoragePackageState writes state and error only.
 	SetStoragePackageState(ctx context.Context, id, state, errMsg string) error
 	// DeleteStoragePackage removes the package and its files.
@@ -208,7 +230,7 @@ type StorageCatalogStore interface {
 	FinishStorageJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error
 	// FinishStorageCopyJob is FinishStorageJob that also stores a copy's
 	// script log and snapshot digest in the same write.
-	FinishStorageCopyJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON, scriptLog, snapshotDigest string) error
+	FinishStorageCopyJob(ctx context.Context, id string, out StorageJobOutcome) error
 	SetStorageJobSecret(ctx context.Context, id, sealed string) error
 	// StorageJobsByServer lists jobs whose source or target is serverID, newest
 	// first; active restricts to queued and running.

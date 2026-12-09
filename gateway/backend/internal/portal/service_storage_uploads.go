@@ -716,7 +716,14 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 		entries, unpacked = string(out.Result.Entries), out.Result.UnpackedBytes
 		descriptorJSON, platform = checkedDescriptor(job.ID, out.Result.Descriptor)
 	}
-	return s.routes.SetStoragePackageReady(ctx, pkg.ID, files, entries, descriptorJSON, platform, size, unpacked)
+	return s.routes.SetStoragePackageReady(ctx, pkg.ID, routing.StoragePackageContent{
+		Files:          files,
+		EntriesJSON:    entries,
+		DescriptorJSON: descriptorJSON,
+		Platform:       platform,
+		SizeBytes:      size,
+		UnpackedBytes:  unpacked,
+	})
 }
 
 // ingestDescriptorInvalid reports whether a done binary upload or import

@@ -51,7 +51,7 @@ func TestConformanceStoragePackageLifecycle(t *testing.T) {
 			{RelPath: "z/last.gguf", Size: 3, SHA256: "bb"},
 			{RelPath: "a/first.gguf", Size: 200 << 30, SHA256: "aa", HFPath: "a/first.gguf"},
 		}
-		if err := s.SetStoragePackageReady(ctx, "pkg_1", files, `[{"p":"a"}]`, `{"platform":"linux-x86_64"}`, "linux-x86_64", 200<<30+3, 200<<30+3); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_1", routing.StoragePackageContent{Files: files, EntriesJSON: `[{"p":"a"}]`, DescriptorJSON: `{"platform":"linux-x86_64"}`, Platform: "linux-x86_64", SizeBytes: 200<<30 + 3, UnpackedBytes: 200<<30 + 3}); err != nil {
 			t.Fatalf("ready: %v", err)
 		}
 		got, err := s.StoragePackage(ctx, "pkg_1")
@@ -69,7 +69,7 @@ func TestConformanceStoragePackageLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		collFiles := []routing.StoragePackageFile{{RelPath: "a/b"}, {RelPath: "a.b"}, {RelPath: "a-b"}}
-		if err := s.SetStoragePackageReady(ctx, "pkg_coll", collFiles, "", "", "", 0, 0); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_coll", routing.StoragePackageContent{Files: collFiles}); err != nil {
 			t.Fatal(err)
 		}
 		gc, _ := s.StoragePackage(ctx, "pkg_coll")
@@ -83,7 +83,7 @@ func TestConformanceStoragePackageLifecycle(t *testing.T) {
 			t.Fatalf("files = %+v, want %+v", got.Files, wantFiles)
 		}
 		// Ready replaces the file set.
-		if err := s.SetStoragePackageReady(ctx, "pkg_1", files[:1], "", "", "", 1, 1); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_1", routing.StoragePackageContent{Files: files[:1], SizeBytes: 1, UnpackedBytes: 1}); err != nil {
 			t.Fatal(err)
 		}
 		got, _ = s.StoragePackage(ctx, "pkg_1")
@@ -330,7 +330,7 @@ func TestConformanceStorageCascadeOnServerDelete(t *testing.T) {
 		if err := s.CreateStoragePackage(ctx, storageTestPackage("pkg_1", "srv_a", now)); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.SetStoragePackageReady(ctx, "pkg_1", []routing.StoragePackageFile{{RelPath: "a", Size: 1, SHA256: "x"}}, "", "", "", 1, 1); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_1", routing.StoragePackageContent{Files: []routing.StoragePackageFile{{RelPath: "a", Size: 1, SHA256: "x"}}, SizeBytes: 1, UnpackedBytes: 1}); err != nil {
 			t.Fatal(err)
 		}
 		st := "{}"
@@ -448,16 +448,16 @@ func TestConformanceStorageCatalogJobInstallTarget(t *testing.T) {
 			}
 		}
 		log := "step 1\nstep 2 ✓\n"
-		if err := s.FinishStorageCopyJob(ctx, "job_w", routing.StorageJobFailed, now, "install.script_failed", "the script failed", "", log, ""); err != nil {
+		if err := s.FinishStorageCopyJob(ctx, "job_w", routing.StorageJobOutcome{State: routing.StorageJobFailed, At: now, ErrorCode: "install.script_failed", ErrorMessage: "the script failed", ScriptLog: log}); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.FinishStorageCopyJob(ctx, "job_n", routing.StorageJobDone, now, "", "", `{"path":"/x"}`, "", "ab12"); err != nil {
+		if err := s.FinishStorageCopyJob(ctx, "job_n", routing.StorageJobOutcome{State: routing.StorageJobDone, At: now, ResultJSON: `{"path":"/x"}`, SnapshotDigest: "ab12"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.FinishStorageCopyJob(ctx, "job_n", routing.StorageJobDone, now, "", "", "", "again", ""); !errors.Is(err, routing.ErrStorageJobFinished) {
+		if err := s.FinishStorageCopyJob(ctx, "job_n", routing.StorageJobOutcome{State: routing.StorageJobDone, At: now, ScriptLog: "again"}); !errors.Is(err, routing.ErrStorageJobFinished) {
 			t.Fatalf("second finish = %v", err)
 		}
-		if err := s.FinishStorageCopyJob(ctx, "job_nope", routing.StorageJobDone, now, "", "", "", "", ""); !errors.Is(err, routing.ErrStorageJobNotFound) {
+		if err := s.FinishStorageCopyJob(ctx, "job_nope", routing.StorageJobOutcome{State: routing.StorageJobDone, At: now}); !errors.Is(err, routing.ErrStorageJobNotFound) {
 			t.Fatalf("unknown = %v", err)
 		}
 		if err := s.FinishStorageJob(ctx, "job_p", routing.StorageJobCancelled, now, "", "", ""); err != nil {

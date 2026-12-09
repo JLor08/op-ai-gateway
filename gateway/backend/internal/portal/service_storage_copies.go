@@ -451,6 +451,14 @@ func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, vi
 		return CopyTargetDTO{}, err
 	}
 	dto.RequiredBytes = copyRequiredBytes(pkg.StoragePackage)
+	return s.copyTargetSpaceVerdict(ctx, dto, dst.ID, target, row, dirKind)
+}
+
+// copyTargetSpaceVerdict is copyVerdict's last step: the space check of the
+// target (dto carries RequiredBytes). A WSL target is judged by its row's
+// free bytes, a native one by the newest disk-free sample of the install
+// directory dirKind. An error is a store failure, never a verdict.
+func (s *Service) copyTargetSpaceVerdict(ctx context.Context, dto CopyTargetDTO, dstID, target string, row InstallTarget, dirKind string) (CopyTargetDTO, error) {
 	if target != routing.StorageInstallTargetNative {
 		// A WSL root's space comes from its last ok statfs; without one the
 		// check is skipped (the agent reserves at admission and fails closed).
@@ -460,12 +468,13 @@ func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, vi
 		}
 		return copySpaceVerdict(dto, *row.FreeBytes), nil
 	}
-	free, known, err := s.newestDiskFree(ctx, dst.ID, dirKind)
+	free, known, err := s.newestDiskFree(ctx, dstID, dirKind)
 	if err != nil {
 		return CopyTargetDTO{}, err
 	}
 	if !known {
-		return refuse(CopyReasonSpaceUnknown)
+		dto.Reason = CopyReasonSpaceUnknown
+		return dto, nil
 	}
 	return copySpaceVerdict(dto, free), nil
 }

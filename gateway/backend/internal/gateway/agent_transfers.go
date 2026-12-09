@@ -313,21 +313,27 @@ func validInstallTargets(ts []portal.InstallTarget) bool {
 			return false
 		}
 		seen[t.Target] = struct{}{}
-		if t.Platform != "" && !portal.ValidPackagePlatform(t.Platform) {
+		if !validInstallTargetRow(t) {
 			return false
 		}
 		if t.Target == routing.StorageInstallTargetNative {
 			natives++
-			if t.Helper != "" || t.LastStatus != "" {
-				return false
-			}
-			continue
-		}
-		if !slices.Contains(installHelperStatuses, t.Helper) || (t.LastStatus != "" && !slices.Contains(installHelperStatuses, t.LastStatus)) {
-			return false
 		}
 	}
 	return natives == 1
+}
+
+// validInstallTargetRow checks one row of a targets list on its own: a
+// package platform or empty; the native row without helper fields, a WSL
+// row with a helper status (and a last status, when present) from the list.
+func validInstallTargetRow(t portal.InstallTarget) bool {
+	if t.Platform != "" && !portal.ValidPackagePlatform(t.Platform) {
+		return false
+	}
+	if t.Target == routing.StorageInstallTargetNative {
+		return t.Helper == "" && t.LastStatus == ""
+	}
+	return slices.Contains(installHelperStatuses, t.Helper) && (t.LastStatus == "" || slices.Contains(installHelperStatuses, t.LastStatus))
 }
 
 // sanitizeStorageInventory bounds and cleans a reported inventory: more than

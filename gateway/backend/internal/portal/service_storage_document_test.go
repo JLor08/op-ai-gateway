@@ -623,7 +623,7 @@ func TestTransferDocumentCarriesGrantAndCopy(t *testing.T) {
 	}
 	// The package row changes after the job was created: the documents keep
 	// the snapshot's files and hashes.
-	if err := f.e.routes.SetStoragePackageReady(ctx, "spk_c", []routing.StoragePackageFile{{RelPath: "other.gguf", Size: 99, SHA256: strings.Repeat("b", 64)}}, "", "", "", 99, 0); err != nil {
+	if err := f.e.routes.SetStoragePackageReady(ctx, "spk_c", routing.StoragePackageContent{Files: []routing.StoragePackageFile{{RelPath: "other.gguf", Size: 99, SHA256: strings.Repeat("b", 64)}}, SizeBytes: 99}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1137,7 +1137,7 @@ func TestBinaryCopyCarriesSnapshotEntriesAndValidatesExtractedFiles(t *testing.T
 	ctx, svc := f.e.ctx, f.e.svc
 	job, entries := binaryCopy(t, f)
 	// The live row changes after the job was created.
-	if err := f.e.routes.SetStoragePackageReady(ctx, "spk_bin", []routing.StoragePackageFile{{RelPath: "x", Size: 1, SHA256: strings.Repeat("f", 64)}}, `[]`, "", "", 1, 99); err != nil {
+	if err := f.e.routes.SetStoragePackageReady(ctx, "spk_bin", routing.StoragePackageContent{Files: []routing.StoragePackageFile{{RelPath: "x", Size: 1, SHA256: strings.Repeat("f", 64)}}, EntriesJSON: `[]`, SizeBytes: 1, UnpackedBytes: 99}); err != nil {
 		t.Fatal(err)
 	}
 	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)

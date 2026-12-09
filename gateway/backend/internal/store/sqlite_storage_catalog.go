@@ -131,7 +131,7 @@ func (s *SQLStore) StoragePackagesByServer(ctx context.Context, serverID string)
 }
 
 // SetStoragePackageReady marks the package ready and replaces its file set.
-func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, files []routing.StoragePackageFile, entriesJSON, descriptorJSON, platform string, sizeBytes, unpackedBytes int64) error {
+func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, c routing.StoragePackageContent) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("set storage package ready tx: %w", err)
@@ -139,7 +139,7 @@ func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, files 
 	defer func() { _ = tx.Rollback() }()
 	res, err := s.execOn(ctx, tx, `update storage_packages set state = ?, error = '', entries_json = ?, size_bytes = ?,
 		unpacked_bytes = ?, descriptor_json = ?, platform = ?, updated_at = ? where id = ?`,
-		routing.StoragePackageReady, entriesJSON, sizeBytes, unpackedBytes, descriptorJSON, platform, time.Now().UTC(), id)
+		routing.StoragePackageReady, c.EntriesJSON, c.SizeBytes, c.UnpackedBytes, c.DescriptorJSON, c.Platform, time.Now().UTC(), id)
 	if err != nil {
 		return fmt.Errorf("update storage package: %w", err)
 	}
@@ -149,7 +149,7 @@ func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, files 
 	if _, err := s.execOn(ctx, tx, `delete from storage_package_files where package_id = ?`, id); err != nil {
 		return fmt.Errorf("clear storage package files: %w", err)
 	}
-	if err := s.insertStoragePackageFiles(ctx, tx, id, files); err != nil {
+	if err := s.insertStoragePackageFiles(ctx, tx, id, c.Files); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -272,18 +272,18 @@ func (s *SQLStore) StartStorageJob(ctx context.Context, id string, at time.Time,
 // FinishStorageJob moves a non-terminal job to a terminal state exactly once
 // and clears its sealed secret.
 func (s *SQLStore) FinishStorageJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error {
-	return s.FinishStorageCopyJob(ctx, id, state, at, errCode, errMsg, resultJSON, "", "")
+	return s.FinishStorageCopyJob(ctx, id, routing.StorageJobOutcome{State: state, At: at, ErrorCode: errCode, ErrorMessage: errMsg, ResultJSON: resultJSON})
 }
 
 // FinishStorageCopyJob is FinishStorageJob that also writes a copy's script
 // log and snapshot digest, in the same conditional UPDATE.
-func (s *SQLStore) FinishStorageCopyJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON, scriptLog, snapshotDigest string) error {
-	if !routing.IsTerminalStorageJobState(state) {
-		return fmt.Errorf("finish storage job: %q is not a terminal state", state)
+func (s *SQLStore) FinishStorageCopyJob(ctx context.Context, id string, out routing.StorageJobOutcome) error {
+	if !routing.IsTerminalStorageJobState(out.State) {
+		return fmt.Errorf("finish storage job: %q is not a terminal state", out.State)
 	}
 	res, err := s.exec(ctx, `update storage_jobs set state = ?, finished_at = ?, error_code = ?, error_message = ?,
 		result_json = ?, script_log = ?, snapshot_digest = ?, secret_sealed = '' where id = ? and state in (?, ?)`,
-		state, at, errCode, errMsg, resultJSON, scriptLog, snapshotDigest, id, routing.StorageJobQueued, routing.StorageJobRunning)
+		out.State, out.At, out.ErrorCode, out.ErrorMessage, out.ResultJSON, out.ScriptLog, out.SnapshotDigest, id, routing.StorageJobQueued, routing.StorageJobRunning)
 	if err != nil {
 		return fmt.Errorf("finish storage job: %w", err)
 	}

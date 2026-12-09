@@ -461,7 +461,7 @@ func TestInstalledPackagesWitness(t *testing.T) {
 	if err := f.e.routes.CreateStorageJob(ctx, install); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.e.routes.FinishStorageCopyJob(ctx, install.ID, routing.StorageJobDone, f.e.now, "", "", "", "", installDigest); err != nil {
+	if err := f.e.routes.FinishStorageCopyJob(ctx, install.ID, routing.StorageJobOutcome{State: routing.StorageJobDone, At: f.e.now, SnapshotDigest: installDigest}); err != nil {
 		t.Fatal(err)
 	}
 	pkg, _ := f.e.routes.StoragePackage(ctx, "spk_c")
