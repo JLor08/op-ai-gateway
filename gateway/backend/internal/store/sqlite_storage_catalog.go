@@ -13,13 +13,13 @@ import (
 )
 
 const storagePackageColumns = `id, server_id, kind, category, name, version, archive_format, source, hf_repo, hf_revision,
-	state, error, entries_json, created_by, size_bytes, unpacked_bytes, created_at, updated_at`
+	state, error, entries_json, created_by, size_bytes, unpacked_bytes, descriptor_json, platform, created_at, updated_at`
 
 func scanStoragePackage(row interface{ Scan(...any) error }) (routing.StoragePackage, error) {
 	var p routing.StoragePackage
 	if err := row.Scan(&p.ID, &p.ServerID, &p.Kind, &p.Category, &p.Name, &p.Version, &p.ArchiveFormat, &p.Source,
 		&p.HFRepo, &p.HFRevision, &p.State, &p.Error, &p.EntriesJSON, &p.CreatedBy, &p.SizeBytes, &p.UnpackedBytes,
-		&p.CreatedAt, &p.UpdatedAt); err != nil {
+		&p.DescriptorJSON, &p.Platform, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return routing.StoragePackage{}, err
 	}
 	p.CreatedAt, p.UpdatedAt = p.CreatedAt.UTC(), p.UpdatedAt.UTC()
@@ -45,9 +45,9 @@ func (s *SQLStore) CreateStoragePackage(ctx context.Context, p routing.StoragePa
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := s.execOn(ctx, tx, `insert into storage_packages (`+storagePackageColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.ServerID, p.Kind, p.Category, p.Name, p.Version, p.ArchiveFormat, p.Source, p.HFRepo, p.HFRevision,
-		p.State, p.Error, p.EntriesJSON, p.CreatedBy, p.SizeBytes, p.UnpackedBytes, p.CreatedAt, p.UpdatedAt); err != nil {
+		p.State, p.Error, p.EntriesJSON, p.CreatedBy, p.SizeBytes, p.UnpackedBytes, p.DescriptorJSON, p.Platform, p.CreatedAt, p.UpdatedAt); err != nil {
 		if s.dl.isUniqueViolation(err) {
 			return routing.ErrStoragePackageExists
 		}
@@ -131,15 +131,15 @@ func (s *SQLStore) StoragePackagesByServer(ctx context.Context, serverID string)
 }
 
 // SetStoragePackageReady marks the package ready and replaces its file set.
-func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, files []routing.StoragePackageFile, entriesJSON string, sizeBytes, unpackedBytes int64) error {
+func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, files []routing.StoragePackageFile, entriesJSON, descriptorJSON, platform string, sizeBytes, unpackedBytes int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("set storage package ready tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := s.execOn(ctx, tx, `update storage_packages set state = ?, error = '', entries_json = ?, size_bytes = ?,
-		unpacked_bytes = ?, updated_at = ? where id = ?`,
-		routing.StoragePackageReady, entriesJSON, sizeBytes, unpackedBytes, time.Now().UTC(), id)
+		unpacked_bytes = ?, descriptor_json = ?, platform = ?, updated_at = ? where id = ?`,
+		routing.StoragePackageReady, entriesJSON, sizeBytes, unpackedBytes, descriptorJSON, platform, time.Now().UTC(), id)
 	if err != nil {
 		return fmt.Errorf("update storage package: %w", err)
 	}

@@ -125,10 +125,13 @@ var (
 type StoragePackage struct {
 	ID, ServerID, Kind, Category, Name, Version, ArchiveFormat string
 	Source, HFRepo, HFRevision, State, Error, EntriesJSON      string
-	CreatedBy                                                  string
-	SizeBytes, UnpackedBytes                                   int64
-	Files                                                      []StoragePackageFile
-	CreatedAt, UpdatedAt                                       time.Time
+	// DescriptorJSON is the validated op-package.json of a binary; Platform is
+	// its platform key. Both are empty for a legacy package.
+	DescriptorJSON, Platform string
+	CreatedBy                string
+	SizeBytes, UnpackedBytes int64
+	Files                    []StoragePackageFile
+	CreatedAt, UpdatedAt     time.Time
 }
 
 // StoragePackageFile is one file of a ready package, ordered by RelPath.
@@ -168,7 +171,7 @@ type StorageCatalogStore interface {
 	// StoragePackagesByServer lists a server's packages with their files.
 	StoragePackagesByServer(ctx context.Context, serverID string) ([]StoragePackage, error)
 	// SetStoragePackageReady marks the package ready, REPLACING its files.
-	SetStoragePackageReady(ctx context.Context, id string, files []StoragePackageFile, entriesJSON string, sizeBytes, unpackedBytes int64) error
+	SetStoragePackageReady(ctx context.Context, id string, files []StoragePackageFile, entriesJSON, descriptorJSON, platform string, sizeBytes, unpackedBytes int64) error
 	// SetStoragePackageState writes state and error only.
 	SetStoragePackageState(ctx context.Context, id, state, errMsg string) error
 	// DeleteStoragePackage removes the package and its files.

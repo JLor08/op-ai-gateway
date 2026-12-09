@@ -244,6 +244,9 @@ type AgentTransferJobResult struct {
 	Entries       json.RawMessage    `json:"entries,omitempty"`
 	UnpackedBytes int64              `json:"unpacked_bytes,omitempty"`
 	Path          string             `json:"path,omitempty"`
+	// Descriptor is the archive's op-package.json as the agent reports it. It
+	// is re-validated before it is stored; see settleIngestPackageLocked.
+	Descriptor json.RawMessage `json:"descriptor,omitempty"`
 }
 
 // AgentHFListResult is the outcome of one Hugging Face list request.

@@ -700,10 +700,32 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 		size += f.Size
 	}
 	entries, unpacked := "", int64(0)
+	descriptorJSON, platform := "", ""
 	if pkg.Kind == routing.StorageKindBinary {
 		entries, unpacked = string(out.Result.Entries), out.Result.UnpackedBytes
+		descriptorJSON, platform = checkedDescriptor(job.ID, out.Result.Descriptor)
 	}
-	return s.routes.SetStoragePackageReady(ctx, pkg.ID, files, entries, size, unpacked)
+	return s.routes.SetStoragePackageReady(ctx, pkg.ID, files, entries, descriptorJSON, platform, size, unpacked)
+}
+
+// checkedDescriptor re-validates a reported descriptor and returns its
+// re-marshalled JSON and platform. A malformed one is dropped to legacy (both
+// empty) with a warning; it never fails the ingest.
+func checkedDescriptor(jobID string, raw json.RawMessage) (descriptorJSON, platform string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	d, err := parseStorageDescriptor(raw)
+	if err != nil {
+		slog.Warn("storage ingest: reported descriptor dropped", "job_id", jobID, "err", err)
+		return "", ""
+	}
+	b, err := json.Marshal(d)
+	if err != nil {
+		slog.Warn("storage ingest: descriptor could not be stored", "job_id", jobID, "err", err)
+		return "", ""
+	}
+	return string(b), d.Platform
 }
 
 // ingestPackageToSettleLocked is the package a settling upload or import may

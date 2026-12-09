@@ -202,6 +202,14 @@ export function StorageCatalogSection({
         <TableCell>{p.name}</TableCell>
         {withVersion && <TableCell>{p.version}</TableCell>}
         {withVersion && <TableCell>{p.archive_format}</TableCell>}
+        {withVersion && (
+          <TableCell>
+            <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+              <span>{p.platform || t.storagePlatformUnknown}</span>
+              {p.install_script && <Chip size="small" label={t.storageScriptBadge} />}
+            </Stack>
+          </TableCell>
+        )}
         <TableCell>{formatBytes(p.size_bytes)}</TableCell>
         <TableCell>{sourceLabel(p, t)}</TableCell>
         <TableCell>
@@ -243,7 +251,7 @@ export function StorageCatalogSection({
       </TableRow>,
       open && (
         <TableRow key={`${p.id}-files`}>
-          <TableCell colSpan={withVersion ? 7 : 5}>
+          <TableCell colSpan={withVersion ? 8 : 5}>
             {p.files.map((f) => (
               <Typography key={f.rel_path} variant="caption" component="div">
                 {f.rel_path} ({formatBytes(f.size_bytes)}) <code>{f.sha256 ?? ''}</code>
@@ -261,6 +269,7 @@ export function StorageCatalogSection({
         <TableCell>{t.storageColName}</TableCell>
         {withVersion && <TableCell>{t.storageColVersion}</TableCell>}
         {withVersion && <TableCell>{t.storageColFormat}</TableCell>}
+        {withVersion && <TableCell>{t.storageColPlatform}</TableCell>}
         <TableCell>{t.storageColSize}</TableCell>
         <TableCell>{t.storageColSource}</TableCell>
         <TableCell>{t.storageColState}</TableCell>

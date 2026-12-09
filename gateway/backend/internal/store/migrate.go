@@ -162,6 +162,7 @@ var migrations = []migration{
 	{version: 127, name: "server_telemetry_samples_disks", up: migration127Up},
 	{version: 128, name: "storage_catalog", up: migration128Up},
 	{version: 129, name: "server_installed_packages", up: migration129Up},
+	{version: 130, name: "storage_package_descriptor", up: migration130Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5653,6 +5654,22 @@ func migration129Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		`create index if not exists idx_storage_jobs_kind_finished on storage_jobs(kind, finished_at)`,
 	} {
 		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration130Up stores a binary package's op-package.json descriptor next to
+// its catalog row: descriptor_json is the validated, re-marshalled document
+// and platform its platform key. Existing rows read back as legacy packages
+// (no descriptor, empty platform).
+func migration130Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"descriptor_json text not null default ''",
+		"platform text not null default ''",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "storage_packages", col); err != nil {
 			return err
 		}
 	}

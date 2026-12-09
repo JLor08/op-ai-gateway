@@ -69,7 +69,12 @@ type StoragePackageDTO struct {
 	UnpackedBytes int64                   `json:"unpacked_bytes"`
 	Files         []StoragePackageFileDTO `json:"files"`
 	EntryCount    int                     `json:"entry_count"`
-	CreatedAt     time.Time               `json:"created_at"`
+	// Platform is the descriptor platform; empty for a legacy package.
+	Platform      string    `json:"platform"`
+	InstallScript bool      `json:"install_script"`
+	Entrypoints   []string  `json:"entrypoints"`
+	Network       bool      `json:"network"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 // StorageCatalogDTO is a storage server's catalog and its live status.
@@ -152,6 +157,15 @@ func storagePackageDTO(p routing.StoragePackage) StoragePackageDTO {
 		var entries []json.RawMessage
 		if json.Unmarshal([]byte(p.EntriesJSON), &entries) == nil {
 			dto.EntryCount = len(entries)
+		}
+	}
+	dto.Entrypoints = []string{}
+	if p.DescriptorJSON != "" {
+		// The stored document was validated at ingest; a row that no longer
+		// parses shows as legacy.
+		if d, err := parseStorageDescriptor([]byte(p.DescriptorJSON)); err == nil {
+			dto.Platform, dto.InstallScript, dto.Network = d.Platform, d.InstallScript != "", d.Network
+			dto.Entrypoints = append(dto.Entrypoints, d.Entrypoints...)
 		}
 	}
 	return dto

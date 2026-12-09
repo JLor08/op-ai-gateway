@@ -1912,7 +1912,7 @@ func (_d *RoutingStoreWithTracing) SetStorageJobSecret(ctx context.Context, id s
 	return _d.Store.SetStorageJobSecret(ctx, id, sealed)
 }
 
-func (_d *RoutingStoreWithTracing) SetStoragePackageReady(ctx context.Context, id string, files []_sourceRouting.StoragePackageFile, entriesJSON string, sizeBytes int64, unpackedBytes int64) (err error) {
+func (_d *RoutingStoreWithTracing) SetStoragePackageReady(ctx context.Context, id string, files []_sourceRouting.StoragePackageFile, entriesJSON string, descriptorJSON string, platform string, sizeBytes int64, unpackedBytes int64) (err error) {
 	ctx, span := Start(ctx, "routing.Store.SetStoragePackageReady")
 	defer span.End()
 	defer func() {
@@ -1921,7 +1921,7 @@ func (_d *RoutingStoreWithTracing) SetStoragePackageReady(ctx context.Context, i
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.Store.SetStoragePackageReady(ctx, id, files, entriesJSON, sizeBytes, unpackedBytes)
+	return _d.Store.SetStoragePackageReady(ctx, id, files, entriesJSON, descriptorJSON, platform, sizeBytes, unpackedBytes)
 }
 
 func (_d *RoutingStoreWithTracing) SetStoragePackageState(ctx context.Context, id string, state string, errMsg string) (err error) {

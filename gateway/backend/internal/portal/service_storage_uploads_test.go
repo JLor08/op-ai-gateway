@@ -594,6 +594,57 @@ func TestRecordUploadOutcome(t *testing.T) {
 		}
 	})
 
+	t.Run("binary stores the reported descriptor", func(t *testing.T) {
+		f := newUploadFixture(t)
+		dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, binaryUpload())
+		if err != nil {
+			t.Fatal(err)
+		}
+		desc := json.RawMessage(`{"platform":"linux-x86_64","install_script":"install.sh","entrypoints":["bin/run"],"network":true}`)
+		rep := AgentTransferJobReport{JobID: dto.JobID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
+			Files: []AgentFileSpecDTO{{RelPath: "b6100.zip", Size: 1000, SHA256: hexOf("b")}}, Entries: json.RawMessage(`[]`), Descriptor: desc,
+		}}
+		if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{rep}}); err != nil {
+			t.Fatal(err)
+		}
+		pkg, _ := f.e.routes.StoragePackage(f.e.ctx, dto.PackageID)
+		if pkg.State != routing.StoragePackageReady || pkg.Platform != "linux-x86_64" || pkg.DescriptorJSON != string(desc) {
+			t.Fatalf("package = %+v", pkg)
+		}
+		got := storagePackageDTO(pkg)
+		if got.Platform != "linux-x86_64" || !got.InstallScript || !got.Network || !reflect.DeepEqual(got.Entrypoints, []string{"bin/run"}) {
+			t.Fatalf("dto = %+v", got)
+		}
+	})
+
+	t.Run("a malformed descriptor is dropped to legacy and never fails the ingest", func(t *testing.T) {
+		for name, desc := range map[string]string{
+			"unknown field":    `{"platform":"linux-x86_64","bogus":1}`,
+			"invalid platform": `{"platform":"beos"}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				f := newUploadFixture(t)
+				dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, binaryUpload())
+				if err != nil {
+					t.Fatal(err)
+				}
+				rep := AgentTransferJobReport{JobID: dto.JobID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
+					Files: []AgentFileSpecDTO{{RelPath: "b6100.zip", Size: 1000, SHA256: hexOf("b")}}, Entries: json.RawMessage(`[]`), Descriptor: json.RawMessage(desc),
+				}}
+				if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{rep}}); err != nil {
+					t.Fatal(err)
+				}
+				pkg, _ := f.e.routes.StoragePackage(f.e.ctx, dto.PackageID)
+				if pkg.State != routing.StoragePackageReady || pkg.Platform != "" || pkg.DescriptorJSON != "" {
+					t.Fatalf("package = %+v", pkg)
+				}
+				if dto := storagePackageDTO(pkg); dto.Platform != "" || dto.InstallScript || dto.Entrypoints == nil {
+					t.Fatalf("legacy dto = %+v", dto)
+				}
+			})
+		}
+	})
+
 	t.Run("a cancel that won the race leaves the package to the late-done path", func(t *testing.T) {
 		f := newUploadFixture(t)
 		dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, modelUpload())

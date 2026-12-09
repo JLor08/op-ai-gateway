@@ -51,14 +51,14 @@ func TestConformanceStoragePackageLifecycle(t *testing.T) {
 			{RelPath: "z/last.gguf", Size: 3, SHA256: "bb"},
 			{RelPath: "a/first.gguf", Size: 200 << 30, SHA256: "aa", HFPath: "a/first.gguf"},
 		}
-		if err := s.SetStoragePackageReady(ctx, "pkg_1", files, `[{"p":"a"}]`, 200<<30+3, 200<<30+3); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_1", files, `[{"p":"a"}]`, `{"platform":"linux-x86_64"}`, "linux-x86_64", 200<<30+3, 200<<30+3); err != nil {
 			t.Fatalf("ready: %v", err)
 		}
 		got, err := s.StoragePackage(ctx, "pkg_1")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.State != routing.StoragePackageReady || got.SizeBytes != 200<<30+3 || got.UnpackedBytes != 200<<30+3 || got.EntriesJSON != `[{"p":"a"}]` {
+		if got.State != routing.StoragePackageReady || got.SizeBytes != 200<<30+3 || got.UnpackedBytes != 200<<30+3 || got.EntriesJSON != `[{"p":"a"}]` || got.DescriptorJSON != `{"platform":"linux-x86_64"}` || got.Platform != "linux-x86_64" {
 			t.Fatalf("ready package = %+v", got)
 		}
 		wantFiles := []routing.StoragePackageFile{files[1], files[0]}
@@ -69,7 +69,7 @@ func TestConformanceStoragePackageLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		collFiles := []routing.StoragePackageFile{{RelPath: "a/b"}, {RelPath: "a.b"}, {RelPath: "a-b"}}
-		if err := s.SetStoragePackageReady(ctx, "pkg_coll", collFiles, "", 0, 0); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_coll", collFiles, "", "", "", 0, 0); err != nil {
 			t.Fatal(err)
 		}
 		gc, _ := s.StoragePackage(ctx, "pkg_coll")
@@ -83,7 +83,7 @@ func TestConformanceStoragePackageLifecycle(t *testing.T) {
 			t.Fatalf("files = %+v, want %+v", got.Files, wantFiles)
 		}
 		// Ready replaces the file set.
-		if err := s.SetStoragePackageReady(ctx, "pkg_1", files[:1], "", 1, 1); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_1", files[:1], "", "", "", 1, 1); err != nil {
 			t.Fatal(err)
 		}
 		got, _ = s.StoragePackage(ctx, "pkg_1")
@@ -330,7 +330,7 @@ func TestConformanceStorageCascadeOnServerDelete(t *testing.T) {
 		if err := s.CreateStoragePackage(ctx, storageTestPackage("pkg_1", "srv_a", now)); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.SetStoragePackageReady(ctx, "pkg_1", []routing.StoragePackageFile{{RelPath: "a", Size: 1, SHA256: "x"}}, "", 1, 1); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_1", []routing.StoragePackageFile{{RelPath: "a", Size: 1, SHA256: "x"}}, "", "", "", 1, 1); err != nil {
 			t.Fatal(err)
 		}
 		st := "{}"

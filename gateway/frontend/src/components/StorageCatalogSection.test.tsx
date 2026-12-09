@@ -29,6 +29,10 @@ function pkg(over: Partial<StoragePackage>): StoragePackage {
     unpacked_bytes: 2048,
     files: [{ rel_path: 'm.gguf', size_bytes: 2048, sha256: 'ab'.repeat(32) }],
     entry_count: 1,
+    platform: '',
+    install_script: false,
+    entrypoints: [],
+    network: false,
     created_at: '2026-01-01T00:00:00Z',
     ...over,
   };
@@ -114,6 +118,37 @@ describe('StorageCatalogSection', () => {
     expect(screen.getByText(`Hugging Face o/bge@${'a'.repeat(12)}`)).toBeInTheDocument();
     expect(screen.getAllByText(t.storageSourceUpload).length).toBeGreaterThan(0);
     expect(screen.getAllByText('2.00 KiB').length).toBeGreaterThan(0);
+  });
+
+  it('shows the platform and a Script badge for a descriptor package, and Platform unknown for a legacy one', async () => {
+    renderIt(
+      catalog({
+        packages: [
+          pkg({
+            id: 'b1',
+            kind: 'binary',
+            category: '',
+            name: 'vllm',
+            version: '1',
+            archive_format: 'tar.gz',
+            platform: 'linux-x86_64',
+            install_script: true,
+            entrypoints: ['venv/bin/vllm'],
+          }),
+          pkg({
+            id: 'b2',
+            kind: 'binary',
+            category: '',
+            name: 'llama',
+            version: 'b1',
+            archive_format: 'zip',
+          }),
+        ],
+      }),
+    );
+    expect(await screen.findByText('linux-x86_64')).toBeInTheDocument();
+    expect(screen.getAllByText(t.storageScriptBadge)).toHaveLength(1);
+    expect(screen.getAllByText(t.storagePlatformUnknown)).toHaveLength(1);
   });
 
   it('shows the missing chip in the warning colour with its tooltip, and the failed code', async () => {

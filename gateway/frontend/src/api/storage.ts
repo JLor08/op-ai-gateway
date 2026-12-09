@@ -52,6 +52,11 @@ export interface StoragePackage {
   unpacked_bytes: number;
   files: StoragePackageFile[];
   entry_count: number;
+  // Descriptor platform; empty for a legacy package without op-package.json.
+  platform: string;
+  install_script: boolean;
+  entrypoints: string[];
+  network: boolean;
   created_at: string;
 }
 

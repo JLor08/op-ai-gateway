@@ -71,7 +71,7 @@ func (m *MemoryStore) StoragePackagesByServer(_ context.Context, serverID string
 	return out, nil
 }
 
-func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, files []StoragePackageFile, entriesJSON string, sizeBytes, unpackedBytes int64) error {
+func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, files []StoragePackageFile, entriesJSON, descriptorJSON, platform string, sizeBytes, unpackedBytes int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.storagePackages[id]
@@ -81,6 +81,7 @@ func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, files
 	p.State, p.Error = StoragePackageReady, ""
 	p.Files = sortStorageFiles(files)
 	p.EntriesJSON, p.SizeBytes, p.UnpackedBytes = entriesJSON, sizeBytes, unpackedBytes
+	p.DescriptorJSON, p.Platform = descriptorJSON, platform
 	p.UpdatedAt = time.Now().UTC()
 	m.storagePackages[id] = p
 	return nil
