@@ -281,6 +281,11 @@ func TestCreateCopiesEndpointPerTargetResults(t *testing.T) {
 	}
 	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, portal.CreateCopyJobsRequest{}, http.StatusBadRequest, nil)
 	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, map[string]any{"target_server_ids": []string{"../x"}}, http.StatusBadRequest, nil)
+	// Both request forms at once are refused for the whole call.
+	both := map[string]any{"targets": []map[string]string{{"server_id": env.aiServer, "target": "native"}}, "target_server_ids": []string{env.aiServer}}
+	if rec := doGroupReqRecorder(t, env.srv, env.owner, http.MethodPost, url, both); rec.Code != http.StatusBadRequest || errorCode(t, rec) != "storage.copy_invalid" {
+		t.Fatalf("both forms = %d %s", rec.Code, rec.Body.String())
+	}
 	doGroupReq(t, env.srv, env.other, http.MethodPost, url, body, http.StatusNotFound, nil)
 	doGroupReq(t, env.srv, env.owner, http.MethodGet, url, nil, http.StatusMethodNotAllowed, nil)
 }

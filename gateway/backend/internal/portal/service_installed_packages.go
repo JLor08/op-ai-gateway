@@ -134,9 +134,7 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 		return InstalledPackagesDTO{}, err
 	}
 	out := InstalledPackagesDTO{Supported: s.installedDeclared(srv.ID), Packages: make([]InstalledPackageDTO, 0, len(rows))}
-	if caps, ok := s.installCapsOf(ctx, srv.ID); ok {
-		out.AllowInstalledBinaries = caps.AllowInstalledBinaries
-	}
+	out.AllowInstalledBinaries = s.copyTargetView(ctx, srv).caps.AllowInstalledBinaries
 	deletes, err := s.installedDeleteJobs(ctx, srv.ID)
 	if err != nil {
 		return InstalledPackagesDTO{}, err
@@ -153,19 +151,6 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 		out.Packages = append(out.Packages, dto)
 	}
 	return out, nil
-}
-
-// installCapsOf reads the stored install capabilities of serverID.
-func (s *Service) installCapsOf(ctx context.Context, serverID string) (InstallCaps, bool) {
-	caps, ok, err := s.routes.TransferCapabilities(ctx, serverID)
-	if err != nil || !ok || caps.InstallJSON == "" {
-		return InstallCaps{}, false
-	}
-	var c InstallCaps
-	if json.Unmarshal([]byte(caps.InstallJSON), &c) != nil {
-		return InstallCaps{}, false
-	}
-	return c, true
 }
 
 // installedDeleteIDOf is the install job id a delete_installed job targets.

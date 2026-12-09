@@ -319,6 +319,10 @@ type StorageJobSnapshot struct {
 	// stored snapshot keeps parsing); absent on every other job.
 	Entries       json.RawMessage `json:"entries,omitempty"`
 	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
+	// InstallScript marks a copy of a binary whose descriptor names an
+	// install script: delivery checks that the target agent still declares
+	// install_scripts. Additive; absent on every other job.
+	InstallScript bool `json:"install_script,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`
@@ -441,26 +445,14 @@ type StorageTargetStatusDTO struct {
 }
 
 // storageTargetStatus derives srv's copy-target status from the declared
-// features and the stored install capabilities. A read error or an unreadable
-// document counts as "no capabilities".
+// features and the stored install capabilities (copyTargetView). A read error
+// or an unreadable document counts as "no capabilities".
 func (s *Service) storageTargetStatus(ctx context.Context, srv routing.AIServer) StorageTargetStatusDTO {
-	var st StorageTargetStatusDTO
-	st.Declared = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureStorageTarget)
-	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
-	if err != nil {
-		// The error is not logged: it may carry store details beyond the id.
-		slog.Warn("storage target status: capabilities read failed", "server_id", srv.ID)
-		return st
+	v := s.copyTargetView(ctx, srv)
+	return StorageTargetStatusDTO{
+		Declared: v.declared, BinariesDir: v.caps.BinariesDir, ModelsDir: v.caps.ModelsDir,
+		MaxConcurrentTransfers: v.caps.MaxConcurrentTransfers,
 	}
-	if !ok || caps.InstallJSON == "" {
-		return st
-	}
-	var raw InstallCaps
-	if err := json.Unmarshal([]byte(caps.InstallJSON), &raw); err != nil {
-		return st
-	}
-	st.BinariesDir, st.ModelsDir, st.MaxConcurrentTransfers = raw.BinariesDir, raw.ModelsDir, raw.MaxConcurrentTransfers
-	return st
 }
 
 // ValidTransferPhase reports whether p is a job phase an agent may report.
@@ -737,11 +729,11 @@ func (o storageOutcome) resultJSON() string {
 	return string(raw)
 }
 
-// clampScriptLog bounds a reported script log: invalid UTF-8 is replaced with
-// U+FFFD, then at most maxStorageScriptLogBytes are kept from the end, starting
-// at a rune boundary.
+// clampScriptLog bounds a reported script log: NUL bytes are dropped
+// (cleanText), then at most maxStorageScriptLogBytes are kept from the end,
+// starting at a rune boundary.
 func clampScriptLog(s string) string {
-	s = strings.ToValidUTF8(s, "\uFFFD")
+	s = cleanText(s)
 	if len(s) <= maxStorageScriptLogBytes {
 		return s
 	}
@@ -752,9 +744,17 @@ func clampScriptLog(s string) string {
 	return s
 }
 
-// clampText cuts s to at most n bytes on a rune boundary (a split rune would be
-// invalid UTF-8, which Postgres rejects in a text column).
+// cleanText makes agent-reported text storable in a text column: Postgres
+// rejects a NUL byte (valid UTF-8, and what a JSON \u0000 decodes to) and
+// invalid UTF-8, so NUL is dropped and invalid sequences become U+FFFD.
+func cleanText(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "\uFFFD")
+}
+
+// clampText cleans s (cleanText) and cuts it to at most n bytes on a rune
+// boundary (a split rune would be invalid UTF-8).
 func clampText(s string, n int) string {
+	s = cleanText(s)
 	if len(s) <= n {
 		return s
 	}
@@ -932,7 +932,8 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 // agent-driven job fails when it went silent. A store error skips the job
 // until the next pass.
 func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now time.Time, lastReport func(string) (time.Time, bool), servers *serverPresence) (storageOutcome, bool) {
-	if out, ok, done := sweepServersVerdict(ctx, job, servers); done {
+	pastPull := job.Kind == routing.StorageJobCopy && job.State == routing.StorageJobRunning && s.copyIsPastPull(job.ID)
+	if out, ok, done := sweepServersVerdict(ctx, job, servers, pastPull); done {
 		return out, ok
 	}
 	if job.State != routing.StorageJobRunning {
@@ -955,11 +956,16 @@ func sweepFail(code, msg string) (storageOutcome, bool) {
 
 // sweepServersVerdict fails a job whose source or target server is gone, or a
 // copy whose source lost the storage role or whose target lost the ai role.
-// done is false when the job passes; a store error skips the job (done, not
-// ok).
-func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *serverPresence) (out storageOutcome, ok, done bool) {
+// A copy past its pull (pastPull) no longer needs its source: its source is
+// not checked, like a lost network path (deriveCopyGraced keeps delivering
+// it), so a running install script is not killed. done is false when the job
+// passes; a store error skips the job (done, not ok).
+func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *serverPresence, pastPull bool) (out storageOutcome, ok, done bool) {
 	rows := map[string]routing.AIServer{}
 	for _, id := range jobServerIDs(job) {
+		if pastPull && id == job.SourceServerID {
+			continue
+		}
 		srv, exists, err := servers.get(ctx, id)
 		if err != nil {
 			slog.Error("storage sweep: server lookup failed", "job_id", job.ID, "err", err)
@@ -972,7 +978,7 @@ func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *s
 		rows[id] = srv
 	}
 	if job.Kind == routing.StorageJobCopy &&
-		(!rows[job.SourceServerID].HasRole(routing.ServerRoleStorage) || !rows[job.TargetServerID].HasRole(routing.ServerRoleAI)) {
+		((!pastPull && !rows[job.SourceServerID].HasRole(routing.ServerRoleStorage)) || !rows[job.TargetServerID].HasRole(routing.ServerRoleAI)) {
 		// A role removed after the job was created (defence in depth: the
 		// roles are checked at creation).
 		out, ok = sweepFail(copyResultServerNotFound, "the source lost its storage role or the target its ai role")

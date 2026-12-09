@@ -613,8 +613,8 @@ func TestLegacyPackageWarning(t *testing.T) {
 func TestCreateCopyJobsTargets(t *testing.T) {
 	f := newWSLFixture(t)
 	ctx, svc := f.e.ctx, f.e.svc
-	// The script-less linux binary is a platform mismatch natively, so copy
-	// the model natively and the binary into WSL.
+	// The linux script package is a platform mismatch on the windows host, so
+	// it goes into WSL; the model goes natively further down.
 	res, err := svc.CreateCopyJobs(ctx, f.owner, f.st.ID, "spk_s", CreateCopyJobsRequest{Targets: []CopyTargetRef{{ServerID: f.ai.ID, Target: wslTestTarget}}})
 	if err != nil || len(res) != 1 || res[0].Job == nil || res[0].Target != wslTestTarget || res[0].TargetServerID != f.ai.ID {
 		t.Fatalf("create = %+v, %v", res, err)
@@ -662,10 +662,8 @@ func TestCreateCopyJobsTargets(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, j := range []string{res[0].Job.ID} {
-		if err := f.e.routes.FinishStorageJob(ctx, j, routing.StorageJobDone, f.e.now, "", "", ""); err != nil {
-			t.Fatal(err)
-		}
+	if err := f.e.routes.FinishStorageJob(ctx, res[0].Job.ID, routing.StorageJobDone, f.e.now, "", "", ""); err != nil {
+		t.Fatal(err)
 	}
 	rows := f.rows("spk_c")
 	if rows["native"].Reason != CopyReasonAlreadyPresent || !rows[wslTestTarget].Eligible {
@@ -712,41 +710,207 @@ func TestCreateCopyJobsTargets(t *testing.T) {
 	}
 }
 
+// wslScriptCopy queues the script package spk_s into f.ai's WSL distro and
+// returns the job.
+func wslScriptCopy(t *testing.T, f wslFixture) routing.StorageJob {
+	t.Helper()
+	res, err := f.e.svc.CreateCopyJobs(f.e.ctx, f.owner, f.st.ID, "spk_s", CreateCopyJobsRequest{Targets: []CopyTargetRef{{ServerID: f.ai.ID, Target: wslTestTarget}}})
+	if err != nil || len(res) != 1 || res[0].Job == nil {
+		t.Fatalf("create = %+v, %v", res, err)
+	}
+	job, err := f.e.routes.StorageJob(f.e.ctx, res[0].Job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return job
+}
+
 func TestScriptingCopySurvivesLostPath(t *testing.T) {
+	sweep := func(f wslFixture, d time.Duration) {
+		f.e.svc.SweepStorageJobs(f.e.ctx, f.e.now.Add(d), func(string) (time.Time, bool) { return f.e.now.Add(d), true })
+	}
+	scripting := func(t *testing.T, f wslFixture, job routing.StorageJob) {
+		t.Helper()
+		if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: job.ID, Phase: "scripting", ScriptLog: "running\n"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loseListener := func(f wslFixture) {
+		f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: false})
+	}
+	entryOf := func(t *testing.T, f wslFixture, job routing.StorageJob) AgentCopyJobDTO {
+		t.Helper()
+		doc, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.ai.ID)
+		if err != nil || doc.AwaitsCopyDerivation || doc.Target == nil || len(doc.Target.Copies) != 1 || doc.Target.Copies[0].JobID != job.ID {
+			t.Fatalf("target document = %+v, %v", doc, err)
+		}
+		return doc.Target.Copies[0]
+	}
+	grants := func(t *testing.T, f wslFixture) int {
+		t.Helper()
+		src, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.st.ID)
+		if err != nil || src.AwaitsCopyDerivation || src.Storage == nil {
+			t.Fatalf("source document = %+v, %v", src, err)
+		}
+		return len(src.Storage.Grants)
+	}
+
+	t.Run("no earlier derivation", func(t *testing.T) {
+		f := newWSLFixture(t)
+		job := wslScriptCopy(t, f)
+		scripting(t, f, job)
+		// No path can be derived any more, and no earlier derivation exists in
+		// this process.
+		loseListener(f)
+		sweep(f, time.Second)
+		sweep(f, CopyDerivationGrace+time.Minute)
+		if j, _ := f.e.routes.StorageJob(f.e.ctx, job.ID); j.State != routing.StorageJobRunning {
+			t.Fatalf("scripting copy failed: %+v", j)
+		}
+		if e := entryOf(t, f, job); e.Source.Host != "" || e.Target != wslTestTarget {
+			t.Fatalf("entry = %+v", e)
+		}
+		// The source needs no grant for a copy past its pull.
+		if n := grants(t, f); n != 0 {
+			t.Fatalf("source grants = %d", n)
+		}
+		// A copy still pulling is failed after the grace as before.
+		if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: job.ID, Phase: "transferring"}}}); err != nil {
+			t.Fatal(err)
+		}
+		sweep(f, CopyDerivationGrace+2*time.Minute)
+		sweep(f, 2*CopyDerivationGrace+3*time.Minute)
+		if j, _ := f.e.routes.StorageJob(f.e.ctx, job.ID); j.State != routing.StorageJobFailed || j.ErrorCode != CopyErrNoNetworkPath {
+			t.Fatalf("pulling copy = %+v", j)
+		}
+	})
+
+	t.Run("earlier good derivation", func(t *testing.T) {
+		f := newWSLFixture(t)
+		job := wslScriptCopy(t, f)
+		before := entryOf(t, f, job)
+		if before.Source.Host == "" || grants(t, f) != 1 {
+			t.Fatalf("healthy entry = %+v", before)
+		}
+		scripting(t, f, job)
+		loseListener(f)
+		sweep(f, time.Second)
+		sweep(f, CopyDerivationGrace+time.Minute)
+		if j, _ := f.e.routes.StorageJob(f.e.ctx, job.ID); j.State != routing.StorageJobRunning {
+			t.Fatalf("scripting copy failed: %+v", j)
+		}
+		// Past the grace the last good derivation is still delivered, and the
+		// source still serves its grant.
+		if e := entryOf(t, f, job); e.Source != before.Source || e.Secret != before.Secret {
+			t.Fatalf("entry = %+v, want the source of %+v", e, before)
+		}
+		if n := grants(t, f); n != 1 {
+			t.Fatalf("source grants = %d", n)
+		}
+	})
+
+	t.Run("source deleted", func(t *testing.T) {
+		f := newWSLFixture(t)
+		job := wslScriptCopy(t, f)
+		pulling := copyJobOf(t, f.copyFixture, "spk_c", f.ai.ID)
+		scripting(t, f, job)
+		if err := f.e.routes.DeleteAIServer(f.e.ctx, f.st.ID); err != nil {
+			t.Fatal(err)
+		}
+		sweep(f, time.Second)
+		sweep(f, CopyDerivationGrace+time.Minute)
+		if j, _ := f.e.routes.StorageJob(f.e.ctx, job.ID); j.State != routing.StorageJobRunning {
+			t.Fatalf("scripting copy failed: %+v", j)
+		}
+		if j, _ := f.e.routes.StorageJob(f.e.ctx, pulling.ID); j.State != routing.StorageJobFailed || j.ErrorCode != StorageErrServerDeleted {
+			t.Fatalf("pulling copy = %+v", j)
+		}
+		if e := entryOf(t, f, job); e.Source.Host != "" {
+			t.Fatalf("entry = %+v", e)
+		}
+		// Its outcome is still recorded.
+		if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: job.ID, Phase: "failed", ErrorCode: "install.script_failed", ScriptLog: "boom\n"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if j, _ := f.e.routes.StorageJob(f.e.ctx, job.ID); j.State != routing.StorageJobFailed || j.ScriptLog != "boom\n" {
+			t.Fatalf("outcome = %+v", j)
+		}
+	})
+}
+
+func TestScriptsWithdrawnAtDelivery(t *testing.T) {
 	f := newWSLFixture(t)
 	ctx, svc := f.e.ctx, f.e.svc
-	job := copyJobOf(t, f.copyFixture, "spk_c", f.ai.ID)
-	if _, err := svc.RecordTransferReport(ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: job.ID, Phase: "scripting", ScriptLog: "running\n"}}}); err != nil {
-		t.Fatal(err)
+	scripted := wslScriptCopy(t, f)
+	plain, err := svc.CreateCopyJobs(ctx, f.owner, f.st.ID, "spk_p", CreateCopyJobsRequest{Targets: []CopyTargetRef{{ServerID: f.ai.ID, Target: wslTestTarget}}})
+	if err != nil || plain[0].Job == nil {
+		t.Fatalf("create = %+v, %v", plain, err)
 	}
-	// The listener goes away: no path can be derived any more, and no
-	// earlier derivation exists in this process.
-	f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: false})
-	sweep := func(d time.Duration) {
-		svc.SweepStorageJobs(ctx, f.e.now.Add(d), func(string) (time.Time, bool) { return f.e.now.Add(d), true })
+	snap, ok := parseStorageSnapshot(scripted)
+	if !ok || !snap.InstallScript {
+		t.Fatalf("script snapshot = %+v", snap)
 	}
-	sweep(time.Second)
-	sweep(CopyDerivationGrace + time.Minute)
-	if j, _ := f.e.routes.StorageJob(ctx, job.ID); j.State != routing.StorageJobRunning {
-		t.Fatalf("scripting copy failed: %+v", j)
-	}
+	// The agent stops declaring install_scripts (a downgrade) after the job
+	// was created: the script package is never handed to it.
+	svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole}, f.ai.ID: {AgentFeatureStorageTarget, AgentFeatureInstalledBinaries, AgentFeatureInstallWSLTargets}}
 	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
-	if err != nil || doc.AwaitsCopyDerivation || doc.Target == nil || len(doc.Target.Copies) != 1 || doc.Target.Copies[0].JobID != job.ID {
-		t.Fatalf("target document = %+v, %v", doc, err)
+	if err != nil || doc.Target == nil || len(doc.Target.Copies) != 1 || doc.Target.Copies[0].JobID != plain[0].Job.ID {
+		t.Fatalf("document = %+v, %v", doc, err)
 	}
-	// The source needs no grant for a copy past its pull.
-	src, err := svc.AgentTransferDocument(ctx, f.st.ID)
-	if err != nil || src.AwaitsCopyDerivation || len(src.Storage.Grants) != 0 {
-		t.Fatalf("source document = %+v, %v", src, err)
+	svc.SweepStorageJobs(ctx, f.e.now.Add(time.Second), func(string) (time.Time, bool) { return f.e.now.Add(time.Second), true })
+	if j, _ := f.e.routes.StorageJob(ctx, scripted.ID); j.State != routing.StorageJobFailed || j.ErrorCode != CopyReasonScriptsUnsupported {
+		t.Fatalf("script copy = %+v", j)
 	}
-	// A copy still pulling is failed after the grace as before.
-	if _, err := svc.RecordTransferReport(ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: job.ID, Phase: "transferring"}}}); err != nil {
+	if j, _ := f.e.routes.StorageJob(ctx, plain[0].Job.ID); j.State != routing.StorageJobRunning {
+		t.Fatalf("script-less copy = %+v", j)
+	}
+}
+
+func TestCopyTargetsWithoutPlatform(t *testing.T) {
+	f := newWSLFixture(t)
+	// An agent before 0.29 reports no platform and no targets.
+	f.installCaps(f.ai.ID, InstallCaps{BinariesDir: true, ModelsDir: true, MaxConcurrentTransfers: 2})
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole}, f.ai.ID: {AgentFeatureStorageTarget, AgentFeatureInstalledBinaries}}
+	rows := f.rows("spk_p")
+	if d := rows["native"]; len(rows) != 1 || !d.Eligible || !d.PlatformWarning || d.Platform != "" {
+		t.Fatalf("script-less = %+v", rows)
+	}
+	if d := f.rows("spk_l")["native"]; !d.Eligible || !d.PlatformWarning {
+		t.Fatalf("legacy = %+v", d)
+	}
+	if d := f.rows("spk_s")["native"]; d.Eligible || d.Reason != CopyReasonScriptsUnsupported {
+		t.Fatalf("script package = %+v", d)
+	}
+	// An agent that runs scripts but reports no platform still gets no
+	// script package.
+	f.installCaps(f.ai.ID, InstallCaps{BinariesDir: true, ModelsDir: true, MaxConcurrentTransfers: 2, AllowScripts: true})
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole}, f.ai.ID: {AgentFeatureStorageTarget, AgentFeatureInstalledBinaries, AgentFeatureInstallScripts}}
+	if d := f.rows("spk_s")["native"]; d.Eligible || d.Reason != CopyReasonPlatformMismatch {
+		t.Fatalf("script package, no platform = %+v", d)
+	}
+	// A target that reports another platform refuses the script-less package.
+	f.installCaps(f.ai.ID, InstallCaps{BinariesDir: true, ModelsDir: true, MaxConcurrentTransfers: 2, Platform: "windows-x86_64"})
+	if d := f.rows("spk_p")["native"]; d.Eligible || d.Reason != CopyReasonPlatformMismatch || d.PlatformWarning {
+		t.Fatalf("other platform = %+v", d)
+	}
+}
+
+func TestUnparsableDescriptorIsNotCopied(t *testing.T) {
+	f := newWSLFixture(t)
+	f.binary("spk_x", "x", `{"platform":`, "linux-x86_64")
+	if _, err := f.e.svc.CopyTargets(f.e.ctx, f.owner, f.st.ID, "spk_x"); !errors.Is(err, ErrStoragePackageNotReady) {
+		t.Fatalf("copy targets = %v", err)
+	}
+	req := CreateCopyJobsRequest{Targets: []CopyTargetRef{{ServerID: f.ai.ID, Target: wslTestTarget}}}
+	if _, err := f.e.svc.CreateCopyJobs(f.e.ctx, f.owner, f.st.ID, "spk_x", req); !errors.Is(err, ErrStoragePackageNotReady) {
+		t.Fatalf("create = %v", err)
+	}
+	pkg, err := f.e.routes.StoragePackage(f.e.ctx, "spk_x")
+	if err != nil {
 		t.Fatal(err)
 	}
-	sweep(CopyDerivationGrace + 2*time.Minute)
-	sweep(2*CopyDerivationGrace + 3*time.Minute)
-	if j, _ := f.e.routes.StorageJob(ctx, job.ID); j.State != routing.StorageJobFailed || j.ErrorCode != CopyErrNoNetworkPath {
-		t.Fatalf("pulling copy = %+v", j)
+	if _, err := copySnapshot(pkg); !errors.Is(err, ErrStoragePackageNotReady) {
+		t.Fatalf("snapshot = %v", err)
 	}
 }
 
@@ -754,13 +918,13 @@ func TestScriptLogStoredAndGated(t *testing.T) {
 	f := newWSLFixture(t)
 	ctx, svc := f.e.ctx, f.e.svc
 	job := copyJobOf(t, f.copyFixture, "spk_c", f.ai.ID)
-	long := strings.Repeat("x", maxStorageScriptLogBytes) + "tail\xff"
+	long := strings.Repeat("x", maxStorageScriptLogBytes) + "ta\x00il\xff"
 	rep := AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: job.ID, Phase: "failed", ErrorCode: "install.script_failed", ScriptLog: long}}}
 	if _, err := svc.RecordTransferReport(ctx, f.ai.ID, rep); err != nil {
 		t.Fatal(err)
 	}
 	stored, _ := f.e.routes.StorageJob(ctx, job.ID)
-	if stored.State != routing.StorageJobFailed || len(stored.ScriptLog) > maxStorageScriptLogBytes || !strings.HasSuffix(stored.ScriptLog, "tail\uFFFD") || !utf8.ValidString(stored.ScriptLog) {
+	if stored.State != routing.StorageJobFailed || len(stored.ScriptLog) > maxStorageScriptLogBytes || !strings.HasSuffix(stored.ScriptLog, "tail\uFFFD") || !utf8.ValidString(stored.ScriptLog) || strings.ContainsRune(stored.ScriptLog, 0) {
 		t.Fatalf("stored = %d bytes, suffix %q, state %s", len(stored.ScriptLog), stored.ScriptLog[max(0, len(stored.ScriptLog)-8):], stored.State)
 	}
 	// A manager of the target sees it.

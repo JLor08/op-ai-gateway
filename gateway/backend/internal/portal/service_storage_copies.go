@@ -296,26 +296,52 @@ func (v copyTargetView) row(target string) (InstallTarget, bool) {
 	return InstallTarget{}, false
 }
 
+// copyPackage is the package of a copy request with its descriptor, parsed
+// once per request (nil for a legacy package and a model).
+type copyPackage struct {
+	routing.StoragePackage
+	desc *storageDescriptor
+}
+
 // copySource authorizes the catalog read of the source and loads the ready
 // package: ErrServerNotFound for an invisible source,
 // routing.ErrStoragePackageNotFound for another server's package,
-// ErrStoragePackageNotReady for any state but ready.
-func (s *Service) copySource(ctx context.Context, principal auth.Token, storageID, packageID string) (routing.AIServer, routing.StoragePackage, error) {
+// ErrStoragePackageNotReady for any state but ready and for a package whose
+// manifest or descriptor is unusable (copyDescriptorOf).
+func (s *Service) copySource(ctx context.Context, principal auth.Token, storageID, packageID string) (routing.AIServer, copyPackage, error) {
 	src, _, err := s.authorizeStorageCatalog(ctx, principal, storageID)
 	if err != nil {
-		return routing.AIServer{}, routing.StoragePackage{}, err
+		return routing.AIServer{}, copyPackage{}, err
 	}
 	pkg, err := s.routes.StoragePackage(ctx, packageID)
 	if err != nil {
-		return routing.AIServer{}, routing.StoragePackage{}, err
+		return routing.AIServer{}, copyPackage{}, err
 	}
 	if pkg.ServerID != src.ID {
-		return routing.AIServer{}, routing.StoragePackage{}, routing.ErrStoragePackageNotFound
+		return routing.AIServer{}, copyPackage{}, routing.ErrStoragePackageNotFound
 	}
-	if pkg.State != routing.StoragePackageReady || !copyManifestUsable(pkg) {
-		return routing.AIServer{}, routing.StoragePackage{}, ErrStoragePackageNotReady
+	desc, descOK := copyDescriptorOf(pkg)
+	if pkg.State != routing.StoragePackageReady || !copyManifestUsable(pkg) || !descOK {
+		return routing.AIServer{}, copyPackage{}, ErrStoragePackageNotReady
 	}
-	return src, pkg, nil
+	return src, copyPackage{StoragePackage: pkg, desc: desc}, nil
+}
+
+// copyDescriptorOf parses pkg's stored op-package.json: nil for none. A
+// stored descriptor that no longer parses (it was validated at ingest, so
+// only a changed parser or a damaged row gets here) is not usable: the
+// package is refused for copying like one with an unusable manifest
+// (ErrStoragePackageNotReady), failing closed, so it can never be copied as a
+// legacy package past the script gates.
+func copyDescriptorOf(pkg routing.StoragePackage) (*storageDescriptor, bool) {
+	if pkg.DescriptorJSON == "" {
+		return nil, true
+	}
+	d, err := parseStorageDescriptor([]byte(pkg.DescriptorJSON))
+	if err != nil {
+		return nil, false
+	}
+	return &d, true
 }
 
 // copyManifestUsable reports whether pkg can be copied: a binary needs a
@@ -377,7 +403,7 @@ func (s *Service) CopyTargets(ctx context.Context, principal auth.Token, storage
 
 // copyVerdict judges one copy target of dst (view is dst's); the returned DTO
 // lacks ServerID and Name. An error is a store failure, never a verdict.
-func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, view copyTargetView, target string, pkg routing.StoragePackage, active []routing.StorageJob) (CopyTargetDTO, error) {
+func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, view copyTargetView, target string, pkg copyPackage, active []routing.StorageJob) (CopyTargetDTO, error) {
 	dto := CopyTargetDTO{Target: target, TargetLabel: copyTargetLabel(target)}
 	refuse := func(reason string) (CopyTargetDTO, error) {
 		dto.Reason = reason
@@ -407,7 +433,7 @@ func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, vi
 	// Authorization came first (the caller), then the configuration above; the
 	// installed inventory is judged before a running copy, the network path and
 	// the space, since none of those can make a present package copyable.
-	if reason, err := s.installedCopyVerdict(ctx, dst, target, pkg); err != nil {
+	if reason, err := s.installedCopyVerdict(ctx, dst, target, pkg.StoragePackage); err != nil {
 		return CopyTargetDTO{}, err
 	} else if reason != "" {
 		return refuse(reason)
@@ -420,7 +446,7 @@ func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, vi
 	} else if err != nil {
 		return CopyTargetDTO{}, err
 	}
-	dto.RequiredBytes = copyRequiredBytes(pkg)
+	dto.RequiredBytes = copyRequiredBytes(pkg.StoragePackage)
 	if target != routing.StorageInstallTargetNative {
 		// A WSL root's space comes from its last ok statfs; without one the
 		// check is skipped (the agent reserves at admission and fails closed).
@@ -453,10 +479,20 @@ func copySpaceVerdict(dto CopyTargetDTO, free uint64) CopyTargetDTO {
 }
 
 // copyPackageVerdict judges pkg against one target row: a WSL helper that is
-// not usable, the platform (a model has none; a legacy binary goes natively
-// only, with dto.PlatformWarning), and a script package's agent feature and
-// opt-in. It returns the reason code, "" when the package may go there.
-func copyPackageVerdict(view copyTargetView, row InstallTarget, pkg routing.StoragePackage, dto *CopyTargetDTO) string {
+// not usable, then for a binary its descriptor. It returns the reason code, ""
+// when the package may go there.
+//
+//   - A legacy binary (no descriptor) goes natively only, with
+//     dto.PlatformWarning.
+//   - A script package needs an agent that declares install_scripts (checked
+//     first: an agent without it installs the archive and never runs the
+//     script), the target's platform, and its script opt-in.
+//   - A script-less descriptor package needs the target's platform, except
+//     natively on a target that reports none (an agent before 0.29, or a host
+//     that is none of the platforms): it is offered with dto.PlatformWarning,
+//     like a legacy package. Such an agent installs it as a plain archive and
+//     does not enforce the descriptor's entry-point limit.
+func copyPackageVerdict(view copyTargetView, row InstallTarget, pkg copyPackage, dto *CopyTargetDTO) string {
 	native := row.Target == routing.StorageInstallTargetNative
 	if !native && !wslHelperUsable(row) {
 		return CopyReasonHelperUnavailable
@@ -464,37 +500,28 @@ func copyPackageVerdict(view copyTargetView, row InstallTarget, pkg routing.Stor
 	if pkg.Kind != routing.StorageKindBinary {
 		return ""
 	}
-	d, ok := packageDescriptor(pkg)
-	if !ok {
+	d := pkg.desc
+	if d == nil {
 		if !native {
 			return CopyReasonPlatformMismatch
 		}
 		dto.PlatformWarning = true
 		return ""
 	}
-	if d.Platform != row.Platform {
-		return CopyReasonPlatformMismatch
+	scripted := d.InstallScript != ""
+	if scripted && !view.scripts {
+		return CopyReasonScriptsUnsupported
 	}
-	if d.InstallScript != "" {
-		if !view.scripts {
-			return CopyReasonScriptsUnsupported
+	if d.Platform != row.Platform {
+		if !native || row.Platform != "" || scripted {
+			return CopyReasonPlatformMismatch
 		}
-		if !row.AllowScripts {
-			return CopyReasonScriptsNotAllowed
-		}
+		dto.PlatformWarning = true
+	}
+	if scripted && !row.AllowScripts {
+		return CopyReasonScriptsNotAllowed
 	}
 	return ""
-}
-
-// packageDescriptor is pkg's parsed op-package.json; false for a legacy
-// package (none, or a stored one that no longer parses, as the catalog shows
-// it).
-func packageDescriptor(pkg routing.StoragePackage) (storageDescriptor, bool) {
-	if pkg.DescriptorJSON == "" {
-		return storageDescriptor{}, false
-	}
-	d, err := parseStorageDescriptor([]byte(pkg.DescriptorJSON))
-	return d, err == nil
 }
 
 // hasActiveCopy reports whether a queued or running copy of packageID onto
@@ -545,11 +572,13 @@ func copySnapshot(pkg routing.StoragePackage) (StorageJobSnapshot, error) {
 	snap := storageDeleteSnapshot(pkg)
 	snap.PreviousState = ""
 	if pkg.Kind == routing.StorageKindBinary {
-		if !copyManifestUsable(pkg) {
+		desc, descOK := copyDescriptorOf(pkg)
+		if !copyManifestUsable(pkg) || !descOK {
 			return snap, ErrStoragePackageNotReady
 		}
 		snap.Entries = json.RawMessage(pkg.EntriesJSON)
 		snap.UnpackedBytes = pkg.UnpackedBytes
+		snap.InstallScript = desc != nil && desc.InstallScript != ""
 	}
 	return snap, nil
 }
@@ -600,7 +629,7 @@ func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, stor
 // copyTargetResult is the outcome for one target of CreateCopyJobs: the result
 // row and, when a job was queued, that job. A store error fails only this
 // target: the ones already queued keep their jobs and are released.
-func (s *Service) copyTargetResult(ctx context.Context, principal auth.Token, src routing.AIServer, pkg routing.StoragePackage, ref CopyTargetRef, active []routing.StorageJob) (CopyJobResultDTO, *routing.StorageJob) {
+func (s *Service) copyTargetResult(ctx context.Context, principal auth.Token, src routing.AIServer, pkg copyPackage, ref CopyTargetRef, active []routing.StorageJob) (CopyJobResultDTO, *routing.StorageJob) {
 	res := CopyJobResultDTO{TargetServerID: ref.ServerID, Target: ref.Target}
 	fail := func(err error) {
 		slog.Warn("storage copy: target failed", "server_id", ref.ServerID, "err", err)
@@ -624,7 +653,7 @@ func (s *Service) copyTargetResult(ctx context.Context, principal auth.Token, sr
 		res.ErrorCode = verdict.Reason
 		return res, nil
 	}
-	job, code, err := s.insertCopyJob(ctx, principal, src, dst, ref.Target, pkg)
+	job, code, err := s.insertCopyJob(ctx, principal, src, dst, ref.Target, pkg.StoragePackage)
 	switch {
 	case errors.Is(err, ErrStoragePackageNotReady):
 		res.ErrorCode = ErrStoragePackageNotReady.Error()
@@ -753,58 +782,67 @@ type copyDelivery struct {
 
 // deriveCopy builds job's delivery. code is non-empty (with a message) when
 // the job can never be delivered as it stands: a server is gone, the snapshot
-// or the secret is unreadable, there is no network path any more, or it has
-// no expiry. Such a job is omitted from both documents and failed by the
-// sweeper with code. err is a store failure, never a verdict. It writes
-// nothing.
-func (s *Service) deriveCopy(ctx context.Context, job routing.StorageJob) (d copyDelivery, code, msg string, err error) {
+// or the secret is unreadable, there is no network path any more, it has no
+// expiry, or the target agent no longer declares a feature the copy needs
+// (install_wsl_targets for a WSL target, install_scripts for a script
+// package). Such a job is omitted from both documents and failed by the
+// sweeper with code. sourceSide marks a failure that only concerns the pull
+// (the source is gone, no network path, no secret): a copy past its pull
+// survives it (deriveCopyGraced). err is a store failure, never a verdict. It
+// writes nothing.
+func (s *Service) deriveCopy(ctx context.Context, job routing.StorageJob) (d copyDelivery, code, msg string, sourceSide bool, err error) {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
-		return d, StorageErrSnapshotInvalid, "the job's package snapshot is unreadable", nil
+		return d, StorageErrSnapshotInvalid, "the job's package snapshot is unreadable", false, nil
 	}
 	if job.ExpiresAt == nil {
-		return d, CopyErrGrantExpired, "the copy has no expiry", nil
-	}
-	src, err := s.routes.AIServerByID(ctx, job.SourceServerID)
-	if errors.Is(err, store.ErrNotFound) {
-		return d, StorageErrServerDeleted, "the source server no longer exists", nil
-	}
-	if err != nil {
-		return d, "", "", err
+		return d, CopyErrGrantExpired, "the copy has no expiry", false, nil
 	}
 	dst, err := s.routes.AIServerByID(ctx, job.TargetServerID)
 	if errors.Is(err, store.ErrNotFound) {
-		return d, StorageErrServerDeleted, "the target server no longer exists", nil
+		return d, StorageErrServerDeleted, "the target server no longer exists", false, nil
 	}
 	if err != nil {
-		return d, "", "", err
+		return d, "", "", false, err
 	}
-	if routing.StorageJobInstallTarget(job.InstallTarget) != routing.StorageInstallTargetNative && s.wslTargetsWithdrawn(dst.ID) {
+	if routing.StorageJobInstallTarget(job.InstallTarget) != routing.StorageInstallTargetNative && s.featureWithdrawn(dst.ID, AgentFeatureInstallWSLTargets) {
 		// Never name a WSL target to an agent that does not declare it.
-		return d, CopyReasonTargetNotConfigured, "the target agent no longer installs into WSL distros", nil
+		return d, CopyReasonTargetNotConfigured, "the target agent no longer installs into WSL distros", false, nil
+	}
+	if snap.InstallScript && s.featureWithdrawn(dst.ID, AgentFeatureInstallScripts) {
+		// An agent without install_scripts would install the archive and
+		// never run its script.
+		return d, CopyReasonScriptsUnsupported, "the target agent no longer runs install scripts", false, nil
+	}
+	src, err := s.routes.AIServerByID(ctx, job.SourceServerID)
+	if errors.Is(err, store.ErrNotFound) {
+		return d, StorageErrServerDeleted, "the source server no longer exists", true, nil
+	}
+	if err != nil {
+		return d, "", "", false, err
 	}
 	path, err := s.copyNetworkPath(ctx, src, dst)
 	if errors.Is(err, errCopyNoNetworkPath) {
-		return d, CopyReasonNoNetworkPath, "no allowed network path from the target to the storage server", nil
+		return d, CopyReasonNoNetworkPath, "no allowed network path from the target to the storage server", true, nil
 	}
 	if err != nil {
-		return d, "", "", err
+		return d, "", "", false, err
 	}
 	secret, err := s.openSecret(job.SecretSealed)
 	if err != nil || secret == "" {
-		return d, CopyErrSecretUnavailable, "the copy secret cannot be opened", nil
+		return d, CopyErrSecretUnavailable, "the copy secret cannot be opened", true, nil
 	}
-	return copyDelivery{snap: snap, path: path, secret: secret, expires: job.ExpiresAt.UTC()}, "", "", nil
+	return copyDelivery{snap: snap, path: path, secret: secret, expires: job.ExpiresAt.UTC()}, "", "", false, nil
 }
 
-// wslTargetsWithdrawn reports whether the agent of serverID is known not to
-// declare install_wsl_targets. An unknown declaration (after a gateway start)
-// is not a withdrawal: the target's document is held until it is known.
-func (s *Service) wslTargetsWithdrawn(serverID string) bool {
+// featureWithdrawn reports whether the agent of serverID is known not to
+// declare feature. An unknown declaration (after a gateway start) is not a
+// withdrawal: the target's document is held until it is known.
+func (s *Service) featureWithdrawn(serverID, feature string) bool {
 	if s.agentFeatures == nil {
 		return true
 	}
-	return s.agentFeatures.Known(serverID) && !s.agentFeatures.Has(serverID, AgentFeatureInstallWSLTargets)
+	return s.agentFeatures.Known(serverID) && !s.agentFeatures.Has(serverID, feature)
 }
 
 // copyFiles is the snapshot's file list with the SHA-256 of each file: the
@@ -887,6 +925,14 @@ func (s *Service) noteCopyPhase(jobID, phase string) {
 	s.storage.copyPhase[jobID] = phase
 }
 
+// copyIsPastPull reports whether the target last reported jobID in a phase
+// past its pull.
+func (s *Service) copyIsPastPull(jobID string) bool {
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	return copyPastPull(s.storage.copyPhase[jobID])
+}
+
 // transientCopyCode reports whether code comes from a reported value that
 // may heal: the listener not listening, a missing LAN address or certificate
 // row, an unopenable secret (a wrong sealing key at start).
@@ -906,16 +952,17 @@ func transientCopyCode(code string) bool {
 // secret is kept in memory only and never logged.
 //
 // A copy past its pull (copyPastPull, by the phase its target last reported)
-// is exempt from the grace: on a transient failure it keeps being delivered,
-// with the last good derivation or else without a source (the target ignores
-// the source of such a job, even an invalid one), and it is never failed for
-// it. Cancelling its entry would kill a running install script.
+// is exempt from the grace: on a failure that only concerns the pull (the
+// source is gone, no network path, no secret) it keeps being delivered, with
+// the last good derivation or else without a source (the target ignores the
+// source of such a job, even an invalid one), and it is never failed for it.
+// Cancelling its entry would kill a running install script.
 func (s *Service) deriveCopyGraced(ctx context.Context, job routing.StorageJob, now time.Time) (copyDerivation, error) {
-	d, code, msg, err := s.deriveCopy(ctx, job)
+	d, code, msg, sourceSide, err := s.deriveCopy(ctx, job)
 	if err != nil {
 		return copyDerivation{}, err
 	}
-	if code != "" && transientCopyCode(code) {
+	if code != "" && sourceSide {
 		if res, ok := s.pastPullDelivery(job); ok {
 			return res, nil
 		}
@@ -964,12 +1011,12 @@ func (s *Service) deriveCopyGraced(ctx context.Context, job routing.StorageJob, 
 }
 
 // pastPullDelivery is the delivery of a copy past its pull whose derivation
-// fails on a transient condition: the last good derivation, else one without
+// fails on the source side: the last good derivation, else one without
 // a source endpoint and with the secret if it opens (the target needs
 // neither once its pull is over). false when the copy is not past its pull.
 func (s *Service) pastPullDelivery(job routing.StorageJob) (copyDerivation, bool) {
+	past := s.copyIsPastPull(job.ID)
 	s.storage.mu.Lock()
-	past := copyPastPull(s.storage.copyPhase[job.ID])
 	good, haveGood := s.storage.copyGood[job.ID]
 	s.storage.mu.Unlock()
 	if !past {
