@@ -70,7 +70,7 @@ lists have no flag form (env, comma-separated, or the file), and
 | `OP_AGENT_RUNTIME_ALLOWED_DIRS` | — (file/env only) | `runtime_allowed_dirs` | — (empty) | Permitted `work_dir` prefixes for launch specs. Unlike the binary allowlist, **empty means any `work_dir`** — an operator who does not care is not forced to enumerate one. Containment is a lexical, path-boundary check; symlinks are not resolved (see `withinDir` in `internal/runtime/policy_local.go` for the reasoning). A bare entry already permits the directory **and everything beneath it**; a trailing whole-segment wildcard — `/srv/models/*` or `C:\models\*` — is an accepted, exactly-equivalent spelling of that subtree, honoured so a config written that way does what its author expects. It is **not** a glob: a glued `/srv/models*` stays literal (it permits no `/srv/models-evil` sibling), and a bare `*` permits nothing. Env value is comma-separated. `wsl://<distro>/<path>` entries bound the `work_dir` of WSL specs in that distro only (no entry for a distro: any absolute `work_dir`, unless `runtime_allow_binary_dirs` restricts it to the binary directories; a malformed `wsl:` dir entry keeps WSL `work_dir` containment on, so only well-formed entries permit one). |
 | `OP_AGENT_RUNTIME_ALLOWED_LOG_DIRS` | — (file/env only) | `runtime_allowed_log_dirs` | — (empty) | Directories, besides a spec's own `${CONFIG_DIR}`, from which the agent may tail the `log_files` a runtime spec declares. **Empty means only the spec's own `${CONFIG_DIR}`** (fail closed) — deliberately the inverse of `runtime_allowed_dirs`, where empty means any `work_dir`, which is why that list is not reused. Local file/env only; the gateway can never widen it. Same entry syntax as `runtime_allowed_dirs` (a bare entry or a trailing `/*` / `\*` permits the directory and its subtree; env value is comma-separated; `wsl://<distro>/<path>` entries name a WSL distro). |
 | `OP_AGENT_RUNTIME_ALLOW_BINARY_DIRS` | — (file/env only) | `runtime_allow_binary_dirs` | `false` | When on, each `runtime_allowed_binaries` entry's **parent directory** is treated as an allowed `work_dir` prefix without listing it in `runtime_allowed_dirs` — convenient when a model's `work_dir` sits beside its binary. Same operator-only provenance as the allowlists. The auto-added dirs use the same subtree containment as explicit entries. **Footgun:** turning it on while `runtime_allowed_dirs` is empty flips `work_dir` from "any is accepted" to "only the binary directories and their subtrees" (a spec with no `work_dir` still runs beside its binary either way). |
-| `OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES` | — (file/env only) | `runtime_allow_installed_binaries` | `false` | When on, a binary this agent installed itself through a verified copy job (recorded in the install ledger) may start without being listed in `runtime_allowed_binaries` — but only while **every** file of its package (the binary and its shared libraries/DLLs) is a regular file whose SHA-256 still equals the ledger's, checked before every start, and the package holds no unlisted file or link. A changed, missing or extra file refuses the start (`not_permitted`, naming this setting and the reason, never a path); the spec's `binary` must name the installed file exactly as recorded (on Windows it must end in `.exe`; `.bat`/`.cmd` are refused). Takes effect only together with `install_binaries_dir`; the binary's directory is then trusted for `work_dir` like an allowlisted one (and added by `runtime_allow_binary_dirs`). Off (the default) permits nothing beyond `runtime_allowed_binaries`, an empty allowlist still refuses everything. Same operator-only provenance as the allowlists: the gateway can never turn it on. No flag form. |
+| `OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES` | — (file/env only) | `runtime_allow_installed_binaries` | `false` | When on, a binary this agent installed itself through a verified copy job (recorded in the install ledger) may start without being listed in `runtime_allowed_binaries` — but only while **every** file of its package (the binary and its shared libraries/DLLs) is a regular file whose SHA-256 still equals the ledger's and the package holds no unlisted file or link (a package built by an install script: while its sealed tree still matches its snapshot). The check runs beside the runtime, not in its request loop; a start needs a result at most 30 s old and waits for one otherwise. A package with `op-package.json` may start only its declared entry points; a WSL spec may start one of a package installed in its distro (see [Install packages and WSL install targets](#install-packages-and-wsl-install-targets)). A changed, missing or extra file refuses the start (`not_permitted`, naming this setting and the reason, never a path); the spec's `binary` must name the installed file exactly as recorded (on Windows it must end in `.exe`; `.bat`/`.cmd` are refused). Takes effect only together with `install_binaries_dir`; the binary's directory is then trusted for `work_dir` like an allowlisted one (and added by `runtime_allow_binary_dirs`). Off (the default) permits nothing beyond `runtime_allowed_binaries`, an empty allowlist still refuses everything. Same operator-only provenance as the allowlists: the gateway can never turn it on. No flag form. |
 | `OP_AGENT_RUNTIME_WSL_EXE` | — (file/env only) | `runtime_wsl_exe` | `C:\Program Files\WSL\wsl.exe` on Windows, empty elsewhere | The `wsl.exe` the agent launches WSL2-hosted model processes through (specs whose execution mode is `wsl`). Empty means WSL is not configured and every WSL spec is refused. Operator-only. |
 | `OP_AGENT_RUNTIME_WSL_USER` | — (file/env only) | `runtime_wsl_user` | empty | The distro user every WSL process runs as (`wsl.exe -u`). Required for WSL specs; `root` is refused, since no gateway-supplied command line or environment may run with UID 0. |
 | `OP_AGENT_STORAGE_BINARIES_DIR` | — (file/env only) | `storage_binaries_dir` | — (empty) | Absolute directory for storage-server binaries. Must be an absolute path when set; a relative value fails startup. A storage directory and an install directory must not be the same directory or nested in each other (compared after cleaning, case-insensitively on Windows and macOS), and two directories of one role may be equal but not nested; startup fails otherwise. It switches on the **storage role** (packages, `.catalog` manifests and `.staging/<job>` below it, the listener, uploads, Hugging Face imports and the copies it serves; feature `storage_role`) and drives the **disk telemetry** (`disks` on every sample, feature `disk_telemetry`): the agent reports the capacity, free space and I/O byte counters of the volume holding the directory, never the directory path itself. |
@@ -671,6 +671,36 @@ as the agent's account. Use a **dedicated distro** for the models and set
 `[interop]` `enabled=false` in its `/etc/wsl.conf`. If no WSL spec uses config
 files (`${CONFIG_DIR}` resolves to the agent's directory under `/mnt/<drive>`),
 you can also turn the drive mounts off with `[automount]` `enabled=false`.
+
+#### Install packages and WSL install targets
+
+From agent 0.29.0 a binary package can carry `op-package.json` with its platform
+(`linux-x86_64`, `linux-aarch64`, `darwin-arm64` or `windows-x86_64`), an
+optional `sh` install script and the entry points a runtime may start. With
+`install_allow_scripts` on, the agent renames the verified tree onto its final
+path, runs the script there, seals the tree read-only and records a snapshot of
+it; under `runtime_allow_installed_binaries` only the declared entry points may
+start, and only while the tree still matches its snapshot.
+
+- **Trust.** A script, and what it builds, is trusted exactly as far as the
+  account it runs as (the agent's account, or `runtime_wsl_user` in a distro).
+  It can write anything that account can, including the install ledger and the
+  helper, and a process it detaches with `setsid` survives the job. The start
+  check catches a tree changed after its install; it does not contain a
+  malicious package. Turn scripts on only for packages you trust.
+- **Not as root, not natively on Windows.** Scripts are refused while the agent
+  runs as uid 0, and never run natively on Windows.
+- **WSL targets.** On Windows, `install_wsl_roots` and `install_wsl_helpers`
+  add one copy target per distro. Copy the current static Linux build of this
+  agent into the distro as the helper, executable by `runtime_wsl_user` and
+  not writable by other users. A copy, a delete or the start of a spec in that distro may
+  start the WSL VM; telemetry and the binary inventory never do.
+- **Spell the distro exactly.** A WSL spec that starts an installed entry
+  point must name the distro exactly as the `install_wsl_roots` entry does
+  (same case); otherwise it needs a `wsl://` allowlist entry like any binary.
+- **Setuid bits do not survive.** Sealing clears setuid, setgid and sticky bits.
+
+Details: `docs/architecture/cross-cutting/storage-servers.md` §20.
 
 #### Strata on Windows
 

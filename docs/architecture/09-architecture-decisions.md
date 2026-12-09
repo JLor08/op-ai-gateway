@@ -654,7 +654,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -714,7 +714,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -883,7 +883,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1095,7 +1095,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1310,7 +1310,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-129-migrations),
+[§4](reference/data-model.md#4-migration-history-132-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1536,7 +1536,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-129-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-132-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1683,7 +1683,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-129-migrations),
+[§4](reference/data-model.md#4-migration-history-132-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3654,7 +3654,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-129-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-132-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3894,7 +3894,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-129-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-132-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4926,7 +4926,7 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
@@ -5054,7 +5054,7 @@ decisions with different authority.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
@@ -5201,7 +5201,7 @@ opt-in and owner-credentialed).
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-129-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-132-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7715,7 +7715,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-129-migrations),
+[Data Model](reference/data-model.md#4-migration-history-132-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7938,7 +7938,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-129-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-132-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8079,7 +8079,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-129-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-132-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8343,7 +8343,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-129-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-132-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12215,7 +12215,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13696,7 +13696,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-129-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-132-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13745,7 +13745,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-129-migrations).
+  [Data model](reference/data-model.md#4-migration-history-132-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14472,7 +14472,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-129-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-132-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14559,7 +14559,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-129-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-132-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14658,7 +14658,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-129-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-132-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14791,7 +14791,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14855,7 +14855,7 @@ counter) but no per-request cost, and the gateway sees only its own share of the
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations).
 
 ## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
 
@@ -14973,7 +14973,7 @@ value would refuse on a figure that may itself be off.
 [Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
 and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
 [HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations).
 
 ## ADR-128 — Comparison cost is priced at read time on the server, with the API cache split simulated per conversation chain
 
@@ -15082,7 +15082,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-129-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-132-migrations).
 
 ## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
 
@@ -15114,7 +15114,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels),
-[Data Model](reference/data-model.md#4-migration-history-129-migrations),
+[Data Model](reference/data-model.md#4-migration-history-132-migrations),
 [Building Block View](05-building-block-view.md),
 [Risks & Technical Debt](11-risks-and-technical-debt.md).
 
@@ -15192,7 +15192,7 @@ flag for everything would let an AI-server co-manager reach storage hosts.
 **Decision:**
 
 - **A role list on the server.** `ai_servers.roles` (`text not null default 'ai'`,
-  [migration 126](reference/data-model.md#4-migration-history-129-migrations)) holds
+  [migration 126](reference/data-model.md#4-migration-history-132-migrations)) holds
   a comma-joined subset of `ai`, `storage` in canonical order, at least one. Existing
   rows read as `ai`. Only `CreateAIServer` and the narrow `UpdateServerRoles` write
   it; the full-row `UpdateAIServer` never does, so no other edit can change it.
@@ -15229,7 +15229,7 @@ the server but cannot reconfigure it. Code that needs the role set must read
 
 → [Storage Servers §1-2](cross-cutting/storage-servers.md#1-server-roles),
 [Security, Authentication & Authorization §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-129-migrations),
+[Data Model](reference/data-model.md#4-migration-history-132-migrations),
 [HTTP API Surface](reference/api-surface.md).
 
 ## ADR-132 — Storage-access provisions are a separate set and never grant routing
@@ -15627,6 +15627,16 @@ specs reference model files only in free-form arguments, which the agent does no
 (the ledger records what the verified copy installed) and
 [ADR-136](#adr-136--storage-copy-reachability-is-a-gateway-managed-netbird-family-with-a-24-h-linger).
 
+**Amended by [ADR-139](#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper)
+(install packages).** The verification before a start no longer runs on the event loop: `Permit`
+checks only the deleting mark and the entry point's identity against an off-loop result at most
+30 s old, and the package walk and any hashing run on a goroutine while the start waits, so the
+cold-cache stall described above is gone. A package with a descriptor starts only its declared
+entry points, a snapshot package is verified against its snapshot (symlinks allowed and recorded)
+instead of the archive file list, and its deletion follows the snapshot. "Before every start"
+now means "on an off-loop result no older than 30 s plus the entry-point check in the start's
+own turn"; the rest of the decision stands.
+
 → [Storage Servers §17-§20](cross-cutting/storage-servers.md#17-the-install-ledger),
 [Agent-Managed Model Runtime §3.1.4](cross-cutting/agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in),
 [Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).
@@ -15675,3 +15685,118 @@ shapes are accepted, among them `phase`, developer messages and `custom`/`namesp
 - Vendor targets are unchanged: they accept these items.
 
 → [Compatibility and Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough).
+
+## ADR-139 — Install packages run an `sh` script at the final path under a local opt-in, are sealed and snapshotted, and are verified off the event loop; WSL targets use the Linux agent binary as a stateless helper
+
+**Context:** The engines worth running on a Windows AI server (vLLM, SGLang) run there only inside
+WSL2 ([ADR-101](#adr-101--wsl2-execution-mode-a-rootless-systemd-user-scope-cgroup-ram-and-vram-attributed-from-the-vm-worker-by-start-delta-with-the-remainder-charged)),
+and they are Python environments, not single executables: thousands of files with absolute paths
+baked into their launch scripts, so they cannot be packed once and unpacked elsewhere. A storage
+package was "one archive, extract, done"
+([ADR-135](#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)),
+it landed in the Windows install directories, and the installed-binary opt-in
+([ADR-137](#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start))
+covered native specs only. The verification before a start also ran on the runtime manager's event
+loop, so a cold cache stalled request routing for the length of a package hash, which a
+200,000-entry tree would make routine.
+
+**Decision:**
+
+- **A descriptor inside the archive.** A binary package may carry `op-package.json` at its root
+  (`platform`, an optional `install_script`, `entrypoints`, an informational `network`). It is part
+  of the archive, so it is covered by the archive hashes and the package digest, and the gateway
+  cannot change it after ingest; the target reads its own copy from the archive it extracts, and
+  the gateway's stored copy serves display and platform matching only. A script for
+  `windows-x86_64` is refused at ingest. A package without the file is a legacy package and keeps
+  the earlier rules.
+- **A second agent-local opt-in, `install_allow_scripts`** (file or environment only, no flag form,
+  default off), on top of `runtime_allow_installed_binaries`. A scripted package is installed only
+  while it is on, only when its platform equals the target's, never by an agent running as uid 0
+  and never natively on Windows. Nothing the gateway sends can turn it on.
+- **The script runs at the final path.** A virtual environment bakes its own path into its files,
+  so a scripted install writes a pending ledger record in phase `scripting`, renames the verified
+  tree onto its final path and then runs `/bin/sh <install_script>` there, in its own process
+  group, with a fixed minimal environment (including the reserved, empty
+  `OP_MIRROR_PIP_INDEX_URL` and `OP_MIRROR_CA_FILE` for the later storage mirror), bounded by
+  `install_script_timeout` (default 2 h) and the job's cancel. Its output tail (16 KiB) is reported
+  with the job.
+- **Seal, then snapshot, then commit.** After a successful script the tree loses every write bit
+  (sealing changes the change time, so it must come before the snapshot or every cached hash would
+  be stale at the first start), is walked without following links into a snapshot (path, type,
+  mode, size and SHA-256, or the link target) stored beside the ledger with its digest in the
+  record, every declared entry point must be an executable regular file of it, and only then is
+  the record committed. Any failure removes the tree. A crash mid-script cannot be completed, so
+  the reconcile at start removes that tree and the job fails `install.script_interrupted`: the one
+  case where the reconcile touches the disk, bounded to the path the agent computed and recorded.
+- **Only declared entry points start.** A snapshot package, and a script-less package with a
+  descriptor, may start only its declared entry points; a legacy package keeps "every executable
+  file of the archive". Symlinks are allowed in a snapshot and recorded with their target; a
+  target outside the tree (the system interpreter of a venv) is accepted as operator-trusted.
+- **Verification leaves the event loop.** `Permit` runs only the deleting mark and one `Lstat` of
+  the entry point against the last off-loop result, which must have ended at most 30 s earlier.
+  Anything else holds the start in a verifying state while a goroutine runs the stat-only warm
+  check and, on a cache miss, the full verification; its success wakes admission, which asks
+  `Permit` again in the turn that starts the process, so a delete that began meanwhile is still
+  refused. A background re-verification recomputes each snapshot package's digest on the prewarm
+  cadence.
+- **WSL targets through a stateless helper.** `install_wsl_roots` and `install_wsl_helpers` name a
+  root and the Linux build of the agent per distro; the Windows agent runs it as
+  `op-ai-server-agent install-helper <cmd>` through `wsl.exe -d <distro> -u <runtime_wsl_user>
+  --cd / --exec`, with an exact protocol match. Staging and the pull stay native (a WSL target of a
+  kind needs the native install directory of that kind), the ledger stays on the Windows side, and
+  every archive, tree, snapshot and verification check in the distro is the same Go code as
+  natively. Telemetry, rescans, the inventory and the re-verification never start the WSL VM;
+  only a copy admitted for that target, a delete of a package there and a start of a spec in that
+  distro may.
+- **The gateway keeps a second witness, display only.** It stores the snapshot digest of the
+  install's `done` result with the job and the agent's recomputed digest and verification state
+  with the installed package, and shows a difference or a failure as "state changed". It never
+  permits or blocks a start, a copy or a delete.
+- **Agents negotiate it.** The agent declares `install_scripts` and `install_wsl_targets`
+  (0.29.0, agent list only). A script package is offered to and copied onto only an agent that
+  declares the first, and WSL rows count only for an agent that declares the second.
+
+**Rejected:**
+
+- **Shell commands through `wsl.exe`** (`tar`, `find`, `sha256sum` in the distro, output parsed on
+  Windows): no helper to install, but a second implementation of the archive and tree checks in
+  shell that depends on each distro's tools and drifts from the Go code.
+- **A separate Linux agent inside the distro:** the host would appear as two servers sharing the
+  same GPUs without knowing of each other, which the WSL mode's RAM and VRAM attribution exists to
+  prevent.
+- **Running the script in staging and moving the result:** a venv's baked-in paths would point at
+  the staging directory.
+- **Descriptor fields in the portal:** the gateway could then change a package's script or entry
+  points after ingest.
+- **Keeping the warm stat walk on the loop:** a 200,000-entry tree would stall the loop on every
+  start, not only on a cold cache.
+- **Offering only running distros:** a copy may boot its distro, and refusing a stopped one would
+  force a manual start; a stopped distro whose last check was ok is offered and marked.
+
+**Consequence:** **The trust model is the account's.** A script and the package it builds are
+trusted exactly as far as the account they run as: the agent's account natively,
+`runtime_wsl_user` in WSL, the trust level every runtime workload already has (ADR-101). A script,
+or a started entry point, can write anything that account can write, natively including the
+ledger and its snapshots, other installed packages and the WSL helper, and can undo the seal; a
+process it starts with `setsid` outlives the process-group kill. The start check therefore does
+**not** defend against a malicious package: whether a package is trustworthy is the operator's
+decision, made by turning `install_allow_scripts` on and by controlling what reaches the storage
+servers. What the seal, the snapshot and the start check do guarantee is that an installed tree
+changed after its install, by another account, an accident or bit rot, does not start, and the
+change is visible in the gateway. Separate users for scripts and runtimes are out of scope. Equal
+packages may yield different snapshot digests (a script that downloads is not reproducible), so
+the witness compares a package with its own install, never across servers. A start in a verifying
+state waits for the check while its admission timeout runs, so a slow first verification of a
+large cold package can time the request out (the next one finds the cache warm). A WSL start costs
+one helper call whenever its last result is older than 30 s, also while it waits for RAM or VRAM.
+Sealing clears the setuid, setgid and sticky bits with the write bits. The WSL helper is a second
+binary the operator places and keeps current; its self-maintenance is a later project, for which
+the protocol check and the reported helper status are the hook. Amends ADR-137 (the cold-cache
+hash on the event loop is gone); builds on ADR-024, ADR-101 and
+[ADR-133](#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)
+to ADR-137.
+
+→ [Storage Servers §20](cross-cutting/storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots),
+[Agent-Managed Model Runtime §3.1.4](cross-cutting/agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in)
+and [§3.8](cross-cutting/agent-runtime-manager.md#38-execution-modes-wsl2),
+[Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).
