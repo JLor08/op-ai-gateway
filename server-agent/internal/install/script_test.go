@@ -9,6 +9,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -564,5 +565,222 @@ func TestTailBuffer(t *testing.T) {
 	_, _ = cut.Write(bytes.Repeat([]byte("x"), 16<<10-1))
 	if got := cut.String(); got != strings.Repeat("x", 16<<10-1) {
 		t.Fatalf("cut rune: %q...", got[:min(8, len(got))])
+	}
+}
+
+// TestScriptedCommittedResultCarriesDigest: a scripted job that committed
+// before a stop whose done report never reached the gateway reports done
+// again after the restart, with the same snapshot digest.
+func TestScriptedCommittedResultCarriesDigest(t *testing.T) {
+	requireNonRoot(t)
+	src, srv := newFakeSource(t)
+	e := newLedgerEnv(t)
+	opts := scriptOpts(t, nil)
+	opts.Ledger, opts.BinariesDir, opts.ModelsDir = e.open(t), e.bins, e.models
+	in, _ := newLifecycle(t, opts)
+	unsealOnCleanup(t, filepath.Join(e.bins, "llama.cpp", "b6100"))
+	job := scriptedCopy(t, src, srv, "job-d", opts.Platform, createsVenv)
+	in.Apply(docOf(job))
+	first := waitPhase(t, in, "job-d", transfer.PhaseDone)
+	in.Close()
+	if first.Result == nil || first.Result.SnapshotDigest == "" {
+		t.Fatalf("first report = %+v", first)
+	}
+
+	opts.Ledger = e.open(t)
+	in2, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(in2.Close)
+	in2.Apply(docOf(job))
+	r := waitPhase(t, in2, "job-d", transfer.PhaseDone)
+	if r.Result == nil || r.Result.SnapshotDigest != first.Result.SnapshotDigest || r.Result.Path != first.Result.Path ||
+		!slices.Equal(r.Result.Files, first.Result.Files) {
+		t.Fatalf("report after restart = %+v, want the first result %+v", r.Result, first.Result)
+	}
+}
+
+// TestScriptStopRacingShellExit: when the stop that cancels the job also
+// kills the shell (systemd KillMode=control-group signals the script's group
+// with the agent), runScript reports the cancel, not a failed script, and
+// the worker takes the clean-stop path: no terminal outcome, staging kept,
+// tree removed, no record.
+func TestScriptStopRacingShellExit(t *testing.T) {
+	requireNonRoot(t)
+	t.Cleanup(func() { scriptExitedHook = nil })
+
+	t.Run("runScript", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "s.sh"), []byte("kill -TERM $$\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		scriptExitedHook = cancel
+		err := runScript(ctx, scriptRun{Dir: dir, Script: "./s.sh", Env: scriptEnv(dir, "n", "v", "p"), Timeout: time.Minute, Log: &tailBuffer{}})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("installer", func(t *testing.T) {
+		src, srv := newFakeSource(t)
+		led := newFakeLedger()
+		opts := scriptOpts(t, led)
+		in, d := newLifecycle(t, opts)
+		final := filepath.Join(d.bin, "llama.cpp", "b6100")
+		unsealOnCleanup(t, final)
+		scriptExitedHook = func() {
+			in.mu.Lock()
+			defer in.mu.Unlock()
+			in.jobs["job-k"].cancel()
+		}
+		in.Apply(docOf(scriptedCopy(t, src, srv, "job-k", opts.Platform, "kill -TERM $$\n")))
+		waitFor(t, "worker ended", func() bool {
+			in.mu.Lock()
+			defer in.mu.Unlock()
+			st := in.jobs["job-k"]
+			if st == nil || st.done == nil {
+				return false
+			}
+			select {
+			case <-st.done:
+				return true
+			default:
+				return false
+			}
+		})
+		in.mu.Lock()
+		terminal := in.jobs["job-k"].terminal
+		in.mu.Unlock()
+		if terminal != nil {
+			t.Fatalf("a stopped job got an outcome: %+v", *terminal)
+		}
+		if !exists(filepath.Join(d.bin, ".staging", "job-k")) {
+			t.Fatal("a stopped job lost its staging")
+		}
+		if exists(final) || led.Pending("job-k") || len(led.Records()) != 0 {
+			t.Fatal("a stopped job left its tree or a record")
+		}
+	})
+}
+
+// TestScriptTreeCleanup: whatever the script leaves, a failed install
+// removes exactly its own tree and records nothing.
+func TestScriptTreeCleanup(t *testing.T) {
+	requireNonRoot(t)
+	t.Run("locked directory", func(t *testing.T) {
+		src, srv := newFakeSource(t)
+		led := newFakeLedger()
+		opts := scriptOpts(t, led)
+		in, d := newLifecycle(t, opts)
+		final := filepath.Join(d.bin, "llama.cpp", "b6100")
+		unsealOnCleanup(t, final)
+		script := "mkdir -p locked/inner wonly\necho x > locked/inner/f\nchmod 000 locked\nchmod 300 wonly\n" // no entry point
+		in.Apply(docOf(scriptedCopy(t, src, srv, "job-l", opts.Platform, script)))
+		waitPhase(t, in, "job-l", transfer.PhaseFailed)
+		if exists(final) || exists(filepath.Dir(final)) || led.Pending("job-l") || len(led.Records()) != 0 {
+			t.Fatal("the tree with a locked directory was not removed, or a record is left")
+		}
+	})
+
+	t.Run("final dir replaced by a symlink", func(t *testing.T) {
+		src, srv := newFakeSource(t)
+		out := t.TempDir()
+		target := filepath.Join(out, "target")
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(target, "keep.txt"), []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		led := newFakeLedger()
+		opts := scriptOpts(t, led)
+		in, d := newLifecycle(t, opts)
+		final := filepath.Join(d.bin, "llama.cpp", "b6100")
+		script := "cd .. && mv b6100 " + filepath.Join(out, "moved") + " && ln -s " + target + " b6100\n"
+		in.Apply(docOf(scriptedCopy(t, src, srv, "job-y", opts.Platform, script)))
+		r := waitPhase(t, in, "job-y", transfer.PhaseFailed)
+		if r.ErrorCode != CodeScriptFailed {
+			t.Fatalf("report = %+v, want %s", r, CodeScriptFailed)
+		}
+		if exists(final) || led.Pending("job-y") || len(led.Records()) != 0 {
+			t.Fatal("the link or a record is left")
+		}
+		got, err := os.ReadFile(filepath.Join(target, "keep.txt"))
+		fi, serr := os.Stat(target)
+		if err != nil || string(got) != "keep" || serr != nil || fi.Mode().Perm() != 0o755 {
+			t.Fatalf("the link target was touched: %q %v %v", got, err, fi.Mode())
+		}
+	})
+
+	t.Run("fifo", func(t *testing.T) {
+		src, srv := newFakeSource(t)
+		led := newFakeLedger()
+		opts := scriptOpts(t, led)
+		in, d := newLifecycle(t, opts)
+		final := filepath.Join(d.bin, "llama.cpp", "b6100")
+		unsealOnCleanup(t, final)
+		in.Apply(docOf(scriptedCopy(t, src, srv, "job-q", opts.Platform, createsVenv+"mkfifo venv/pipe\n")))
+		r := waitPhase(t, in, "job-q", transfer.PhaseFailed)
+		if r.ErrorCode != CodeScriptFailed {
+			t.Fatalf("report = %+v, want %s", r, CodeScriptFailed)
+		}
+		if exists(final) || led.Pending("job-q") || len(led.Records()) != 0 {
+			t.Fatal("the tree with a FIFO or a record is left")
+		}
+	})
+}
+
+// TestScriptStragglerHelper is the straggler of TestScriptStragglerDoesNotHang
+// (a no-op otherwise): it leaves the script's session, writes its pid and
+// keeps the inherited log pipe open.
+func TestScriptStragglerHelper(t *testing.T) {
+	pidFile := os.Getenv("OP_TEST_STRAGGLER_PID")
+	if pidFile == "" {
+		t.Skip("helper process only")
+	}
+	if _, err := syscall.Setsid(); err != nil {
+		os.Exit(2)
+	}
+	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
+}
+
+// TestScriptStragglerDoesNotHang: a process that left the script's process
+// group (setsid) and holds the log pipe does not keep runScript waiting
+// beyond the drain bound.
+func TestScriptStragglerDoesNotHang(t *testing.T) {
+	requireNonRoot(t)
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(t.TempDir(), "straggler.pid")
+	// The shell waits for the helper to have left its session: the group
+	// kill after the shell's exit must not reach it.
+	script := "'" + bin + "' -test.run='^TestScriptStragglerHelper$' &\n" +
+		"while [ ! -s '" + pidFile + "' ]; do sleep 0.02; done\necho started\n"
+	if err := os.WriteFile(filepath.Join(dir, "s.sh"), []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := append(scriptEnv(dir, "n", "v", "p"), "OP_TEST_STRAGGLER_PID="+pidFile)
+	log := &tailBuffer{}
+	start := time.Now()
+	err = runScript(context.Background(), scriptRun{Dir: dir, Script: "./s.sh", Env: env, Timeout: time.Minute, Log: log})
+	took := time.Since(start)
+	pid := readPid(t, pidFile)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if err != nil || !strings.Contains(log.String(), "started") {
+		t.Fatalf("err = %v, log %q", err, log.String())
+	}
+	if took > scriptDrain+3*time.Second {
+		t.Fatalf("runScript took %v with a straggler holding the log pipe", took)
+	}
+	if processGone(pid) {
+		t.Fatal("the straggler did not survive the group kill; the test proves nothing")
 	}
 }

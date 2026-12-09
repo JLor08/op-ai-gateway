@@ -294,7 +294,9 @@ func (in *Installer) reserveCopy(st *jobState, j *copyJob, spec transfer.CopyJob
 // gateway. Either way the tree at the final path is this job's
 // verified result, so the job reports done with it instead of
 // install.target_exists. The record must name exactly the final path the
-// spec computes to; anything else stays install.target_exists.
+// spec computes to; anything else stays install.target_exists. A scripted
+// install's result carries its snapshot digest, as its first done report did
+// (the descriptor travels in no target result, so none is added here).
 func (in *Installer) committedResult(spec transfer.CopyJob, dir, rel string) (transfer.JobReport, bool) {
 	if in.opts.Ledger == nil {
 		return transfer.JobReport{}, false
@@ -313,7 +315,7 @@ func (in *Installer) committedResult(spec transfer.CopyJob, dir, rel string) (tr
 	}
 	return transfer.JobReport{
 		JobID: spec.JobID, Phase: transfer.PhaseDone, BytesDone: total, BytesTotal: total,
-		Result: &transfer.JobResult{Path: rec.Path, Files: files},
+		Result: &transfer.JobResult{Path: rec.Path, Files: files, SnapshotDigest: rec.SnapshotDigest},
 	}, true
 }
 

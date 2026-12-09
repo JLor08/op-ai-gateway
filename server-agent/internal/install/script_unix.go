@@ -27,6 +27,10 @@ const scriptKillGrace = 5 * time.Second
 // the pipe open.
 const scriptDrain = 2 * time.Second
 
+// scriptExitedHook is a test hook run when the shell exited on its own,
+// before ctx is checked (nil in production).
+var scriptExitedHook func()
+
 // defaultIsRoot reports whether the agent runs as uid 0.
 func defaultIsRoot() bool { return os.Geteuid() == 0 }
 
@@ -71,6 +75,15 @@ func runScript(ctx context.Context, r scriptRun) error {
 	var waitErr, stopErr error
 	select {
 	case waitErr = <-exited:
+		if scriptExitedHook != nil {
+			scriptExitedHook()
+		}
+		// The shell may die from the very stop that cancels ctx (systemd's
+		// KillMode=control-group signals the script's group together with
+		// the agent): that is a stop, not a failed script.
+		if err := ctx.Err(); err != nil {
+			stopErr = err
+		}
 	case <-ctx.Done():
 		stopErr = ctx.Err()
 		waitErr = stopGroup(pgid, exited)

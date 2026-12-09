@@ -30,13 +30,13 @@ import (
 	"op-ai-server-agent/internal/proxy"
 	"op-ai-server-agent/internal/storage"
 	"op-ai-server-agent/internal/transfer"
+	goruntime "runtime"
 	"slices"
 
-	// runtimectl is internal/runtime. main.go itself imports no stdlib
-	// "runtime" package, so there is no LOCAL collision here -- the alias
-	// is used anyway for consistency with every other import site in this
-	// module (internal/agent/agent.go DOES need it, since that file uses
-	// the stdlib runtime.GOOS/runtime.GOARCH).
+	// runtimectl is internal/runtime. main.go also imports the stdlib
+	// "runtime" package (as goruntime, for runtime.GOOS), so the alias
+	// avoids a local collision, as at every other import site in this
+	// module (internal/agent/agent.go uses runtime.GOOS/runtime.GOARCH too).
 	runtimectl "op-ai-server-agent/internal/runtime"
 	"op-ai-server-agent/internal/trust"
 	"os"
@@ -453,10 +453,12 @@ func main() {
 			VolumeOf:               diskspace.VolumeOf,
 			Reservations:           sharedSpace,
 			AllowInstalledBinaries: cfg.RuntimeAllowInstalledBinaries,
-			// Install scripts run only under the operator's opt-in, never
-			// as uid 0 and never natively on Windows; Caps reports the
-			// effective value and this host's package platform.
-			AllowScripts:  cfg.InstallAllowScripts && install.NativeScriptsSupported(),
+			// Install scripts run only under the operator's opt-in and never
+			// natively on Windows. As uid 0 the installer refuses each
+			// scripted package with install.script_root_refused (Options.IsRoot);
+			// Caps reports the effective value and this host's package
+			// platform.
+			AllowScripts:  cfg.InstallAllowScripts && goruntime.GOOS != "windows",
 			ScriptTimeout: cfg.InstallScriptTimeout,
 			Platform:      install.NativePlatform(),
 			// The installer records every install two-phase (Begin before

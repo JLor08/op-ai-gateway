@@ -120,9 +120,10 @@ func Seal(root string) error {
 	return nil
 }
 
-// Unseal gives every directory its owner write bit back, parents before
-// children (pre-order), so the tree can be removed or rewritten. Files keep
-// their sealed mode.
+// Unseal gives every directory full owner access (u+rwx) back, parents
+// before children (pre-order: a directory is changed before it is read), so
+// the tree can be removed or rewritten even when an install script left a
+// directory at 0o000 or 0o300. Files keep their sealed mode.
 func Unseal(root string) error {
 	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -133,7 +134,7 @@ func Unseal(root string) error {
 			if err != nil {
 				return err
 			}
-			return os.Chmod(p, fi.Mode().Perm()|0o200)
+			return os.Chmod(p, fi.Mode().Perm()|0o700)
 		}
 		return nil
 	})
