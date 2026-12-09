@@ -42,9 +42,10 @@ import (
 // what reached the final path through the helper (remove mode "tree" for a
 // scripted install, the archive file list for a plain one) and aborts the
 // pending record; a rename without an answer is settled by a probe (the
-// job's distro staging is the evidence), and a removal that fails or a
-// probe that can not tell keeps the record pending, with that staging, for
-// the next reconcile.
+// job's distro staging is the evidence; neither path there drops the
+// record), and a removal that fails or a probe that can not tell (both
+// paths, no answer) keeps the record pending, with that staging, for the
+// next reconcile.
 //
 // A helper call cancelled by the job (an extract, a seal-snapshot, a
 // verify) ends wsl.exe, but the helper in the distro may run on for a
@@ -537,14 +538,18 @@ func wslProbe(ctx context.Context, t *WSLTarget, jobID, rel string) (wslProbeAns
 type renameOutcome int
 
 const (
-	// renameUnknown: both paths exist, neither does, or the probe has no
-	// answer. The record stays pending and the next reconcile asks again.
+	// renameUnknown: both paths exist, or the probe has no answer. The
+	// record stays pending and the next reconcile asks again.
 	renameUnknown renameOutcome = iota
 	// renameNotDone: the staged tree is there and nothing is at the final
 	// path; the rename never happened.
 	renameNotDone
 	// renameDone: the tree is at the final path and no staged tree is left.
 	renameDone
+	// renameNothing: neither path exists. Nothing is on disk to remove, so
+	// the record is dropped without any disk action (kept pending, it would
+	// block the job id and the install path for good).
+	renameNothing
 )
 
 // wslRenameOutcome probes where the tree of the record jobID (final path
@@ -560,6 +565,8 @@ func wslRenameOutcome(ctx context.Context, t *WSLTarget, jobID, rel string) rena
 		return renameNotDone
 	case a.FinalExists && !a.StagingTreeExists:
 		return renameDone
+	case !a.FinalExists && !a.StagingTreeExists:
+		return renameNothing
 	}
 	return renameUnknown
 }
@@ -571,8 +578,9 @@ func wslRenameOutcome(ctx context.Context, t *WSLTarget, jobID, rel string) rena
 // and the rename onto the final path. A failed rename is settled here: one
 // the helper answered never renamed (the record is aborted); without an
 // answer (wsl.exe failed, a cancel) a probe decides -- the rename never
-// happened (aborted, the final path untouched), it happened (undoWSLLocked),
-// or it can not be told (the record stays pending for the reconcile).
+// happened or neither path exists (aborted, nothing on disk touched), it
+// happened (undoWSLLocked), or it can not be told (the record stays pending
+// for the reconcile).
 func (in *Installer) beginRenameWSL(ctx context.Context, st *jobState, files []RecordFile, desc *pkgfmt.Descriptor, phase string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -602,7 +610,7 @@ func (in *Installer) beginRenameWSL(ctx context.Context, st *jobState, files []R
 		return err
 	}
 	switch wslRenameOutcome(context.Background(), st.wsl, st.id, st.finalRel) {
-	case renameNotDone:
+	case renameNotDone, renameNothing:
 		_ = in.opts.Ledger.Abort(st.id)
 	case renameDone:
 		in.undoWSLLocked(st, files, phase == PhaseScripting)
@@ -824,8 +832,8 @@ func reportCode(err error) string { return failedReport("", err).ErrorCode }
 // with the job's distro staging as the evidence):
 //
 //   - the rename never happened (the staged tree is there, nothing at the
-//     final path): the record is dropped without touching the final path
-//     (ReconcileDropped);
+//     final path), or neither path exists (nothing on disk to remove): the
+//     record is dropped without any disk action (ReconcileDropped);
 //   - the rename happened (the tree at the final path, no staged tree): a
 //     scripting record (the script was interrupted) has its tree removed
 //     through the helper (remove mode "tree") and is dropped
@@ -836,7 +844,7 @@ func reportCode(err error) string { return failedReport("", err).ErrorCode }
 //     tree commits it (ReconcileCommitted: a listed job reports done), any
 //     other is dropped with the disk untouched (ReconcileDropped); a verify
 //     without an answer leaves it pending;
-//   - anything else (both paths, neither, or no answer): kept pending.
+//   - both paths, or no answer: kept pending.
 //
 // A record whose path is not <root>/binaries/<name>/<version> or
 // <root>/models/<category>/<name> of the configured root, or overlaps
@@ -890,7 +898,7 @@ func (in *Installer) reconcileWSLRecord(ctx context.Context, t *WSLTarget, p WSL
 		return
 	}
 	switch wslRenameOutcome(ctx, t, rec.JobID, rel) {
-	case renameNotDone:
+	case renameNotDone, renameNothing:
 		if err := led.SettleWSL(rec.JobID, ReconcileDropped, false); err != nil {
 			slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", err)
 		}

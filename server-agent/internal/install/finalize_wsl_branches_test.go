@@ -161,6 +161,20 @@ func TestWSLRenameWithoutAnswer(t *testing.T) {
 		})
 	}
 
+	t.Run("neither path after the rename aborts without any disk action", func(t *testing.T) {
+		w := newWSLEnv(t, nil)
+		// The staged tree is gone and nothing reached the final path.
+		w.stub.wrapCmd("rename", func(context.Context, []string, func() ([]byte, error)) ([]byte, error) {
+			_ = os.RemoveAll(w.stagingTree("job-r"))
+			return nil, errWSLConnLost
+		})
+		w.in.Apply(docOf(w.plainJob(t, "job-r", "b6100")))
+		waitPhase(t, w.in, "job-r", transfer.PhaseFailed)
+		if w.led.Pending("job-r") || exists(w.final()) || len(w.removeModes()) != 0 {
+			t.Fatal("neither path did not just abort the record")
+		}
+	})
+
 	t.Run("probe without an answer keeps the record and its staging", func(t *testing.T) {
 		w := newWSLEnv(t, nil)
 		var mu sync.Mutex
@@ -417,15 +431,31 @@ func TestWSLReconcileRecords(t *testing.T) {
 			t.Fatalf("helper commands = %v", cmds)
 		}
 	})
-	t.Run("both paths or neither keep the record and its staging", func(t *testing.T) {
+	t.Run("both paths keep the record and its staging", func(t *testing.T) {
 		w := newWSLEnv(t, nil)
 		begin(t, w, wslRecord(w, "job-b", "binaries/tool/1.0", files, false))
-		begin(t, w, wslRecord(w, "job-n", "binaries/tool/2.0", files, true))
 		writePkgTree(t, filepath.Join(w.root, "binaries", "tool", "1.0"), file)
 		writePkgTree(t, w.stagingTree("job-b"), file)
 		reconcile(t, w)
-		if !w.led.Pending("job-b") || !w.led.Pending("job-n") || !exists(w.stagingTree("job-b")) {
+		if !w.led.Pending("job-b") || !exists(w.stagingTree("job-b")) {
 			t.Fatal("an undecided record was settled or lost its staging")
+		}
+		if _, ok := w.led.ReconciledAtOpen()["job-b"]; ok {
+			t.Fatal("an undecided record has an outcome")
+		}
+		if slices.Contains(w.stub.commands(), "verify") || len(w.removeModes()) != 0 {
+			t.Fatalf("helper commands = %v", w.stub.commands())
+		}
+	})
+	t.Run("neither path drops the record without any disk action", func(t *testing.T) {
+		w := newWSLEnv(t, nil)
+		begin(t, w, wslRecord(w, "job-p", "binaries/tool/1.0", files, false))
+		begin(t, w, wslRecord(w, "job-s", "binaries/tool/2.0", files, true))
+		reconcile(t, w)
+		for _, id := range []string{"job-p", "job-s"} {
+			if w.led.Pending(id) || w.led.ReconciledAtOpen()[id] != ReconcileDropped {
+				t.Fatalf("%s outcome = %v", id, w.led.ReconciledAtOpen()[id])
+			}
 		}
 		if slices.Contains(w.stub.commands(), "verify") || len(w.removeModes()) != 0 {
 			t.Fatalf("helper commands = %v", w.stub.commands())
