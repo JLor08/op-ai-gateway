@@ -194,8 +194,13 @@ type PackageLedger interface {
 	MarkDeleting(jobID string)
 	// ClearDeleting removes jobID's deleting mark.
 	ClearDeleting(jobID string)
-	// Records returns the committed records, sorted by InstalledAt.
+	// Records returns the committed records, native and WSL, sorted by
+	// InstalledAt.
 	Records() []Record
+	// SetWSLStats stores the install helper's hash cache of jobID's
+	// committed WSL record (a seal-snapshot's stats), so the first verify of
+	// a start there is warm.
+	SetWSLStats(jobID string, stats []StatKey)
 	// Snapshot returns the snapshot of jobID's committed or pending record
 	// (a delete of a snapshot record follows it).
 	Snapshot(jobID string) ([]SnapshotEntry, bool)
@@ -350,6 +355,11 @@ func New(opts Options) (*Installer, error) {
 				"a local writer could replace verified package files, so restrict it to the agent's account",
 				"setting", installDirSetting[kind])
 		}
+	}
+	// The ledger checks its WSL records through the targets this installer
+	// owns (a start's verify, the re-verification while a distro runs).
+	if c, ok := opts.Ledger.(interface{ setWSLChecker(wslChecker) }); ok && len(in.wslLocks) > 0 {
+		c.setWSLChecker(in)
 	}
 	return in, nil
 }

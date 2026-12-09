@@ -468,8 +468,12 @@ var installedVerifiedHook func(key string)
 // installedVerifyKey is what an installed binary's off-owner verification is
 // keyed by (requestInstalledVerify, cmdInstalledVerified): a native spec's
 // binary path, verbatim -- the very string Permit checks and the manager
-// execs.
+// execs -- and for a WSL spec wsl://<distro><binary> (the install ledger's
+// WSL entry-point key), so one distro's entry point is never another's.
 func installedVerifyKey(spec Spec) string {
+	if spec.IsWSL() {
+		return wslentry.Scheme + spec.WSLDistro() + spec.Binary
+	}
 	return spec.Binary
 }
 
@@ -486,7 +490,13 @@ func installedVerifyKey(spec Spec) string {
 // must not wait for it. It touches nothing but the verifier, which is
 // safe for concurrent use, and postCmd, which drops the answer once the owner
 // has stopped.
-func (o *owner) requestInstalledVerify(key string) {
+//
+// A WSL spec's entry point is checked by one VerifyInstalledWSL: it
+// reconciles the distro's pending installs and has the install helper verify
+// the package in the distro with the cache it keeps (it may start the
+// distro, which a start is allowed to do).
+func (o *owner) requestInstalledVerify(spec Spec) {
+	key := installedVerifyKey(spec)
 	v := o.policy.InstalledBinaries
 	if o.closing || v == nil || o.installedVerifyInFlight[key] {
 		return
@@ -496,6 +506,21 @@ func (o *owner) requestInstalledVerify(key string) {
 	}
 	o.installedVerifyInFlight[key] = true
 	m := o.m
+	if spec.IsWSL() {
+		distro, binary := spec.WSLDistro(), spec.Binary
+		go func() {
+			var installed bool
+			var err error
+			if !m.closing.Load() {
+				installed, err = v.VerifyInstalledWSL(distro, binary)
+			}
+			if !installed {
+				err = nil // not installed (or closing): the next check refuses it as unlisted
+			}
+			m.postCmd(cmdInstalledVerified{key: key, err: err})
+		}()
+		return
+	}
 	go func() {
 		installed, err := v.CheckInstalledBinaryWarm(key)
 		if installed && isVerificationCold(err) {

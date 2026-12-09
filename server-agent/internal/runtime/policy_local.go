@@ -486,10 +486,23 @@ const installedVerifyFreshness = 30 * time.Second
 // that has a VerificationCold() bool method reporting true; changed is
 // errors.Is(err, ErrEntrypointChanged) or an EntrypointChanged() bool method
 // reporting true.
+//
+// The two WSL methods answer for a declared entry point of a package this
+// agent installed into a WSL distro (distro as the spec names it, path the
+// Linux path inside it), alike. CheckInstalledWSLWarm is the only one called
+// on the loop: the deleting mark and the last off-loop result, nothing else
+// -- no call into the distro and no stat (the entry point is a file inside
+// the distro); verifiedAt is when that result's check ended, and without one
+// the answer is cold. VerifyInstalledWSL runs off the loop: it reconciles the
+// distro's pending installs and has the install helper verify the package
+// in the distro (it may start the distro, spec install packages 5.4), and a
+// success records the result CheckInstalledWSLWarm reads.
 type InstalledBinaryVerifier interface {
 	VerifyInstalledBinary(path string) (installed bool, err error)
 	CheckInstalledBinaryWarm(path string) (installed bool, err error)
 	CheckInstalledEntrypoint(path string) (installed bool, verifiedAt time.Time, err error)
+	VerifyInstalledWSL(distro, path string) (installed bool, err error)
+	CheckInstalledWSLWarm(distro, path string) (installed bool, verifiedAt time.Time, err error)
 }
 
 // isVerificationCold reports whether err is the verifier's cold answer.
@@ -771,18 +784,62 @@ func (p LocalPolicy) permitInstalled(binary string) error {
 	case err != nil:
 		return installedVerifyFailure(err)
 	}
+	if !p.fresh(verifiedAt, installedVerifyFreshness) {
+		return ErrVerificationCold
+	}
+	return nil
+}
+
+// fresh reports whether an off-loop result that ended at verifiedAt is at
+// most window old (a result more than window in the future is not either:
+// a clock that jumped back proves nothing).
+func (p LocalPolicy) fresh(verifiedAt time.Time, window time.Duration) bool {
 	now := time.Now
 	if p.now != nil {
 		now = p.now
 	}
-	if age := now().Sub(verifiedAt); age > installedVerifyFreshness || age < -installedVerifyFreshness {
+	age := now().Sub(verifiedAt)
+	return age <= window && age >= -window
+}
+
+// wslVerifyFreshness is installedVerifyFreshness for a WSL entry point:
+// the same 30 s (spec install packages 5.5, natively and in WSL), named so
+// the WSL rule reads as one.
+const wslVerifyFreshness = installedVerifyFreshness
+
+// errNotInstalledWSL is permitInstalledWSL's "not an installed WSL entry
+// point": permitWSL then refuses the spec exactly as it refuses any
+// binary that is not allowlisted.
+var errNotInstalledWSL = errors.New("runtime: not an installed WSL entry point")
+
+// permitInstalledWSL is permitWSL's installed-binary step (p.InstalledBinaries
+// is non-nil): a declared entry point of a committed WSL package of the
+// spec's distro (the ledger's CheckInstalledWSLWarm: the deleting mark and
+// the last off-loop result, nothing else -- the event loop never calls into
+// a distro) is permitted while that result is at most wslVerifyFreshness
+// old. No result, or an older one, is ErrVerificationCold: the manager has
+// the package verified off its loop (VerifyInstalledWSL) and asks again.
+// Not an installed entry point (or marked deleting) is errNotInstalledWSL.
+func (p LocalPolicy) permitInstalledWSL(distro, binary string) error {
+	installed, verifiedAt, err := p.InstalledBinaries.CheckInstalledWSLWarm(distro, binary)
+	switch {
+	case !installed:
+		return errNotInstalledWSL
+	case isVerificationCold(err):
+		return ErrVerificationCold
+	case err != nil:
+		return installedVerifyFailure(err)
+	}
+	if !p.fresh(verifiedAt, wslVerifyFreshness) {
 		return ErrVerificationCold
 	}
 	return nil
 }
 
 // permitWSL is Permit for a WSL spec. Check order: the operator configured WSL
-// at all (exe, then user), the distro, the binary, the work_dir. Every refusal
+// at all (exe, then user), an installed entry point (permitInstalledWSL,
+// under runtime_allow_installed_binaries, for a binary no wsl:// entry
+// names), the distro, the binary, the work_dir. Every refusal
 // names the setting and, for a list, how many well-formed wsl:// entries it
 // holds (all distros for the distro check, the spec's distro for the binary and
 // work_dir checks) -- never a path, distro or user name, so the text is safe to
@@ -801,9 +858,25 @@ func (p LocalPolicy) permitWSL(spec Spec) error {
 	distro := spec.WSLDistro()
 	_, wslBinaries := splitAllowlist(p.AllowedBinaries)
 	_, wslDirs := splitAllowlist(p.AllowedDirs)
+	// Under runtime_allow_installed_binaries a declared entry point of a
+	// package this agent installed into the distro is permitted without a
+	// wsl:// entry, while its last off-loop verification is fresh
+	// (permitInstalledWSL). Absolute POSIX only, as for an entry. One that
+	// is not installed falls through to the ordinary refusals below.
+	installed := false
+	listed := distro != "" && strings.HasPrefix(spec.Binary, "/") && slices.Contains(wslBinaries[distro], spec.Binary)
+	if !listed && p.InstalledBinaries != nil && distro != "" && strings.HasPrefix(spec.Binary, "/") {
+		switch err := p.permitInstalledWSL(distro, spec.Binary); {
+		case err == nil:
+			installed = true
+		case !errors.Is(err, errNotInstalledWSL):
+			return err
+		}
+	}
 	// A distro is permitted only by being named by a well-formed wsl:// binary
-	// entry. The refusal names the setting, never the distro.
-	if distro == "" || len(wslBinaries[distro]) == 0 {
+	// entry (or by an installed entry point there). The refusal names the
+	// setting, never the distro.
+	if !installed && (distro == "" || len(wslBinaries[distro]) == 0) {
 		total := 0
 		for _, paths := range wslBinaries {
 			total += len(paths)
@@ -814,7 +887,7 @@ func (p LocalPolicy) permitWSL(spec Spec) error {
 	// and a Windows path can never be an executable inside it. Compared
 	// verbatim against THIS distro's entries; another distro's entry for the
 	// same path permits nothing here.
-	if !strings.HasPrefix(spec.Binary, "/") || !slices.Contains(wslBinaries[distro], spec.Binary) {
+	if !installed && !listed {
 		return fmt.Errorf("runtime: the spec's WSL binary is not an allowed absolute path (add a wsl://<distro>/<absolute Linux path> entry to runtime_allowed_binaries; %d wsl:// binary entries name this distro)", len(wslBinaries[distro]))
 	}
 	// As for native specs, an empty work_dir runs beside the (allowlisted)
@@ -838,6 +911,11 @@ func (p LocalPolicy) permitWSL(spec Spec) error {
 	if p.AllowBinaryDirs {
 		for _, b := range wslBinaries[distro] {
 			dirs = append(dirs, path.Dir(b))
+		}
+		// A verified installed entry point's own directory counts like an
+		// allowlisted binary's, as natively.
+		if installed {
+			dirs = append(dirs, path.Dir(spec.Binary))
 		}
 	}
 	if len(dirs) == 0 && !hasMalformedWSLEntry(p.AllowedDirs) {

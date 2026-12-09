@@ -1281,3 +1281,88 @@ func TestInventoryListsEntrypointsOnly(t *testing.T) {
 		t.Errorf("non-entry-point executable listed %v, probed %v", got[h], probed[h])
 	}
 }
+
+// TestInventoryListsWSLEntrypoints: an installed WSL package's entry point
+// is listed as wsl://<distro><path>. While the distro runs it is verified
+// (the start's verification) and then probed through the distro, exactly as
+// an allowlisted wsl:// entry; a failed verification lists it unallowed and
+// runs nothing. A stopped distro is never addressed: neither verified nor
+// probed, the entry keeps its last good version, and a package a delete has
+// marked is listed unallowed.
+func TestInventoryListsWSLEntrypoints(t *testing.T) {
+	const lp = "/srv/wsl/binaries/vllm/0.33/venv/bin/vllm"
+	entry := "wsl://Ubuntu-24.04" + lp
+	bad := "wsl://Ubuntu-24.04/srv/wsl/binaries/vllm/0.34/venv/bin/vllm"
+	f := &fakeWSL{running: "Ubuntu-24.04\n", stat: "100:200:regular file\n", version: map[string]string{lp: "0.33.0\n"}}
+	src := newFakeInstalledSource()
+	src.setWSL(entry, nil)
+	src.setWSL(bad, errors.New("unexpected file"))
+	b := wslInventory(f, wslProbeConfig{Exe: "wsl.exe", User: "ai"}).withInstalled(src)
+	b.rescan(context.Background())
+	want := []string{
+		"--list --running --quiet",
+		"-d Ubuntu-24.04 -u ai --cd / --exec stat -L -c %s:%Y:%F -- " + lp,
+		"-d Ubuntu-24.04 -u ai --cd / --exec " + lp + " --version",
+	}
+	if got := f.joined(); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s", strings.Join(got, "\n"))
+	}
+	if src.verifiesOf(entry) != 1 || src.verifiesOf(bad) != 1 {
+		t.Fatalf("verifications: %d, %d; want 1 each", src.verifiesOf(entry), src.verifiesOf(bad))
+	}
+	list, _ := b.pending()
+	if list == nil || len(*list) != 2 {
+		t.Fatalf("inventory: %+v", list)
+	}
+	rows := map[string]BinaryInfo{}
+	for _, r := range *list {
+		rows[r.Path] = r
+	}
+	if r := rows[entry]; !r.Allowed || r.Kind != "vllm" || r.Version != "0.33.0" || r.VersionSource != "agent" {
+		t.Fatalf("verified row: %+v", r)
+	}
+	if r := rows[bad]; r.Allowed || r.Version != "" {
+		t.Fatalf("failed row: %+v", r)
+	}
+
+	// The distro stops: one listing call, nothing verified or probed.
+	f.running, f.calls = "", nil
+	b.rescan(context.Background())
+	if got := f.joined(); len(got) != 1 || got[0] != "--list --running --quiet" {
+		t.Fatalf("calls while stopped: %v", got)
+	}
+	if src.verifiesOf(entry) != 1 {
+		t.Fatalf("a stopped distro's entry point was verified (%d)", src.verifiesOf(entry))
+	}
+	list, _ = b.pending()
+	rows = map[string]BinaryInfo{}
+	for _, r := range *list {
+		rows[r.Path] = r
+	}
+	if r := rows[entry]; !r.Allowed || r.Version != "0.33.0" {
+		t.Fatalf("stopped row: %+v, want its last good version", r)
+	}
+
+	// A delete marks the package: unallowed, still not addressed.
+	src.mu.Lock()
+	src.marked[entry] = true
+	src.mu.Unlock()
+	f.calls = nil
+	b.rescan(context.Background())
+	list, _ = b.pending()
+	for _, r := range *list {
+		if r.Path == entry && r.Allowed {
+			t.Fatalf("a marked package's entry point is listed allowed: %+v", r)
+		}
+	}
+
+	// Without a WSL probe configuration the entry point is never verified.
+	src2 := newFakeInstalledSource()
+	src2.setWSL(entry, nil)
+	f2 := &fakeWSL{running: "Ubuntu-24.04\n"}
+	b2 := wslInventory(f2, wslProbeConfig{Exe: "wsl.exe", User: "root"}).withInstalled(src2)
+	b2.rescan(context.Background())
+	if len(f2.calls) != 0 || src2.verifiesOf(entry) != 0 {
+		t.Fatalf("a refused WSL user: calls %v, verifications %d", f2.joined(), src2.verifiesOf(entry))
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io/fs"
 	"op-ai-server-agent/internal/transfer"
+	"op-ai-server-agent/internal/wslentry"
 	"os"
 	"path"
 	"path/filepath"
@@ -128,6 +129,9 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 // completes, because a half-removed package whose record is still listed is
 // worse than either end state. ok=false means cancelled.
 //
+// A record in a WSL distro is deleted through its install helper instead
+// (runWSLDelete), under its target's lock rather than installMu.
+//
 // Calling the runtime under installMu cannot deadlock: its event loop takes
 // only the ledger's leaf lock, never an installer lock. A copy waiting for
 // installMu meanwhile waits at most one event-loop turn longer.
@@ -140,8 +144,12 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	if st.id == "" || st.installJobID == "" {
 		return failedReport(st.id, &Error{Code: CodeInvalidJob, Err: errors.New("delete without a job id")}), true
 	}
-	if _, ok := led.Committed(st.installJobID); !ok {
+	first, ok := led.Committed(st.installJobID)
+	if !ok {
 		return done, true
+	}
+	if first.Target != "" {
+		return in.runWSLDelete(ctx, st, first)
 	}
 	in.installMu.Lock()
 	defer in.installMu.Unlock()
@@ -695,4 +703,102 @@ func pruneEmptyDirs(root *os.Root, rel string, depth int) {
 	if rel != "." {
 		_ = root.Remove(rel) // fails, harmlessly, while the directory is not empty
 	}
+}
+
+// runWSLDelete is runDelete for a record in a WSL distro (rec0 as first
+// read). It may start the distro (spec 5.4). Under the target's lock (which
+// every job's Begin..rename..Commit there takes too), in order:
+//
+//  1. the distro's pending records are reconciled (a pending record waits
+//     for the first call into the distro that may boot it);
+//  2. the record is re-read (gone: done) and marked deleting, so the
+//     runtime's Permit refuses a start from the package from here on;
+//  3. the runtime is asked which binaries are in use: any running wsl://
+//     path of the record's distro below rec.Path refuses the delete,
+//     install.package_in_use, and the mark is cleared;
+//  4. the helper removes the package in the record's mode (snapshot: the
+//     recorded entries; script-less: the archive files; never tree mode,
+//     which is only for installs that never committed), restoring the
+//     owner write bit first; a foreign entry is kept and fails the delete
+//     with install.package_changed, the record kept (a second delete
+//     completes once it is gone);
+//  5. the record is removed.
+//
+// A cancel before step 2 reports nothing and changes nothing; from the mark
+// on the delete completes, its helper call on its own context bounded by
+// wslCleanupTimeout.
+func (in *Installer) runWSLDelete(ctx context.Context, st *deleteState, rec0 Record) (transfer.JobReport, bool) {
+	done := transfer.JobReport{JobID: st.id, Phase: transfer.PhaseDone}
+	led := in.opts.Ledger
+	distro := wslDistroOf(rec0)
+	key, t := in.wslTarget(distro)
+	if t == nil {
+		return failedReport(st.id, &Error{Code: CodeWSLTargetUnknown, Err: errors.New("no install_wsl_roots entry for the record's distro")}), true
+	}
+	lk := in.wslLock(key)
+	lk.Lock()
+	defer lk.Unlock()
+	if ctx.Err() != nil {
+		return transfer.JobReport{}, false
+	}
+	if err := in.reconcileWSLPendingLocked(ctx, t); err != nil || ctx.Err() != nil {
+		return transfer.JobReport{}, false
+	}
+	rec, ok := led.Committed(st.installJobID)
+	if !ok {
+		return done, true
+	}
+	led.MarkDeleting(st.installJobID)
+	var inUse []string
+	if f := in.opts.BinariesInUse; f != nil {
+		inUse = f()
+	}
+	if wslPackageInUse(rec, inUse) {
+		led.ClearDeleting(st.installJobID)
+		return failedReport(st.id, &Error{Code: CodePackageInUse}), true
+	}
+	rel, ok := wslPackageRel(t, rec)
+	if !ok {
+		led.ClearDeleting(st.installJobID)
+		return failedReport(st.id, &Error{Code: CodeInvalidJob, Err: errors.New("the record is not at a path this agent computes")}), true
+	}
+	var snap []SnapshotEntry
+	if rec.SnapshotDigest != "" {
+		if snap, ok = led.Snapshot(st.installJobID); !ok {
+			led.ClearDeleting(st.installJobID)
+			return failedReport(st.id, &Error{Code: CodeRecordFailed, Err: errors.New("the package snapshot is not available")}), true
+		}
+	}
+	rctx, cancel := context.WithTimeout(context.Background(), wslCleanupTimeout)
+	err := t.Call(rctx, "remove", []string{"--rel", rel}, wslRecordHeader(rec, snap), nil, nil)
+	cancel()
+	if err != nil {
+		led.ClearDeleting(st.installJobID)
+		return failedReport(st.id, err), true
+	}
+	if err := led.Remove(st.installJobID); err != nil {
+		led.ClearDeleting(st.installJobID)
+		return failedReport(st.id, &Error{Code: CodeRecordFailed, Err: errors.New("the deletion could not be recorded")}), true
+	}
+	return done, true
+}
+
+// wslPackageInUse reports whether a running binary of inUse belongs to the
+// WSL record rec: a wsl://<distro><path> entry (runtime.BinariesInUse's
+// form for a WSL spec) of rec's distro (named case-insensitively, as wsl.exe
+// does: the check errs toward refusing) whose path, cleaned, lies strictly
+// below rec.Path (Linux paths, compared exactly: no case folding). Any such
+// path counts, listed by the record or not.
+func wslPackageInUse(rec Record, inUse []string) bool {
+	distro := wslDistroOf(rec)
+	for _, b := range inUse {
+		d, p, ok := wslentry.Parse(b)
+		if !ok || !strings.EqualFold(d, distro) {
+			continue
+		}
+		if strings.HasPrefix(path.Clean(p), rec.Path+"/") {
+			return true
+		}
+	}
+	return false
 }

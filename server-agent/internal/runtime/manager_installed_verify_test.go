@@ -6,9 +6,11 @@ package runtime
 import (
 	"context"
 	"errors"
+	"op-ai-server-agent/internal/wslentry"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,6 +91,61 @@ type loopVerifier struct {
 	startOnce   sync.Once
 	returned    chan struct{} // closed when the first full verification returns
 	returnOnce  sync.Once
+
+	// The WSL entry point the stub answers for (empty: none), and its
+	// state: the end of the last successful off-loop verification, the
+	// calls, the next verification's failure and a gate it waits on.
+	wslDistro   string
+	wslPath     string
+	wslResult   *time.Time
+	wslChecks   int
+	wslVerifies int
+	wslErr      error
+	wslBlock    chan struct{}
+}
+
+func (v *loopVerifier) CheckInstalledWSLWarm(distro, p string) (bool, time.Time, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.loop[goroutineID()] = true
+	v.wslChecks++
+	if v.wslPath == "" || distro != v.wslDistro || p != v.wslPath || v.deleted {
+		return false, time.Time{}, nil
+	}
+	if v.wslResult == nil {
+		return true, time.Time{}, ErrVerificationCold
+	}
+	return true, *v.wslResult, nil
+}
+
+func (v *loopVerifier) VerifyInstalledWSL(distro, p string) (bool, error) {
+	v.mu.Lock()
+	v.offLoopLocked("VerifyInstalledWSL")
+	v.wslVerifies++
+	block, verr := v.wslBlock, v.wslErr
+	v.mu.Unlock()
+	if block != nil {
+		<-block
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.wslPath == "" || distro != v.wslDistro || p != v.wslPath || v.deleted {
+		return false, nil
+	}
+	if verr != nil {
+		v.wslResult = nil
+		return true, verr
+	}
+	now := v.clock.Now()
+	v.wslResult = &now
+	return true, nil
+}
+
+// wslCalls returns the WSL entry-point checks and verifications.
+func (v *loopVerifier) wslCalls() (checks, verifies int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.wslChecks, v.wslVerifies
 }
 
 func newLoopVerifier(path string, clock *fakeClock) *loopVerifier {
@@ -741,5 +798,187 @@ func TestChangesSeparatedByAgingAreNotConsecutive(t *testing.T) {
 		// warm (cold cache), full, then three warm checks: after the
 		// change, after the aging, after the second change.
 		t.Fatalf("off-loop checks: warm %d, full %d; want 4, 1", w, f)
+	}
+}
+
+// newInstalledWSLManager is a manager whose only way to start a WSL spec is
+// an installed entry point: no wsl:// allowlist entry, the verifier stub
+// answering for stubchild in the test distro, and the fake wsl.exe.
+func newInstalledWSLManager(t *testing.T) (*Manager, *loopVerifier, *fakeClock, *fakeWSL) {
+	t.Helper()
+	clock := newFakeClock()
+	v := newLoopVerifier("", clock)
+	v.wslDistro, v.wslPath = wslTestDistro, stubchildPath
+	pol := installedPolicy(v, clock)
+	pol.WSL = wslTestPolicy()
+	f := newFakeWSL(t)
+	return newWSLTestManagerWith(t, pol, f.runner()), v, clock, f
+}
+
+const notNamedWSLRefusal = "runtime: the spec's WSL distro is not named by any wsl:// entry in runtime_allowed_binaries"
+
+// TestPermitWSLInstalledEntrypoint: under runtime_allow_installed_binaries a
+// WSL spec whose distro and binary are a committed WSL package's declared
+// entry point starts without any wsl:// allowlist entry, after one off-loop
+// verification (never on the loop); a binary that is no such entry point is
+// refused as before, with no verification.
+func TestPermitWSLInstalledEntrypoint(t *testing.T) {
+	skipOnWindows(t)
+	t.Run("entry point", func(t *testing.T) {
+		shrinkTimings(t)
+		m, v, _, f := newInstalledWSLManager(t)
+		m.Apply(Config{Specs: []Spec{wslTestSpec(f, "S", "m")}})
+		ensureWSL(t, m, "m")
+		waitForState(t, m, "S", StateRunning)
+		if _, verifies := v.wslCalls(); verifies != 1 {
+			t.Fatalf("WSL verifications = %d, want 1", verifies)
+		}
+		if w, full := v.offLoopChecks(); w != 0 || full != 0 {
+			t.Fatalf("native checks: warm %d, full %d; want none for a WSL spec", w, full)
+		}
+		if got := m.BinariesInUse(); !slices.Equal(got, []string{wslentry.Scheme + wslTestDistro + stubchildPath}) {
+			t.Fatalf("BinariesInUse() = %v, want the wsl:// form of the running WSL spec", got)
+		}
+	})
+	t.Run("not an entry point", func(t *testing.T) {
+		shrinkTimings(t)
+		m, v, _, f := newInstalledWSLManager(t)
+		spec := wslTestSpec(f, "S", "m")
+		spec.Binary = stubchildPath + "-other"
+		m.Apply(Config{Specs: []Spec{spec}})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, _, err := m.EnsureRunning(ctx, "m"); !errors.Is(err, ErrNotPermitted) {
+			t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
+		}
+		st := statusFor(m, "S")
+		if st == nil || st.LastError == nil || !strings.HasPrefix(st.LastError.Message, notNamedWSLRefusal) {
+			t.Fatalf("status = %+v, want the not-named refusal", st)
+		}
+		if _, verifies := v.wslCalls(); verifies != 0 {
+			t.Fatalf("WSL verifications = %d, want 0", verifies)
+		}
+	})
+	t.Run("another distro", func(t *testing.T) {
+		shrinkTimings(t)
+		m, v, _, f := newInstalledWSLManager(t)
+		v.set(func(v *loopVerifier) { v.wslDistro = "Debian" })
+		m.Apply(Config{Specs: []Spec{wslTestSpec(f, "S", "m")}})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, _, err := m.EnsureRunning(ctx, "m"); !errors.Is(err, ErrNotPermitted) {
+			t.Fatalf("EnsureRunning = %v, want ErrNotPermitted (another distro's package permits nothing here)", err)
+		}
+		if _, verifies := v.wslCalls(); verifies != 0 {
+			t.Fatalf("WSL verifications = %d, want 0", verifies)
+		}
+	})
+	t.Run("verification fails", func(t *testing.T) {
+		shrinkTimings(t)
+		m, v, _, f := newInstalledWSLManager(t)
+		v.set(func(v *loopVerifier) { v.wslErr = installedClass("unexpected file") })
+		m.Apply(Config{Specs: []Spec{wslTestSpec(f, "S", "m")}})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, _, err := m.EnsureRunning(ctx, "m"); !errors.Is(err, ErrNotPermitted) {
+			t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
+		}
+		want := "runtime: installed binary failed verification (runtime_allow_installed_binaries): unexpected file"
+		if st := statusFor(m, "S"); st == nil || st.LastError == nil || st.LastError.Message != want {
+			t.Fatalf("status = %+v, want %q", st, want)
+		}
+		if launches := f.find(t, "systemd-run"); len(launches) != 0 {
+			t.Fatalf("a refused spec was launched: %+v", launches)
+		}
+	})
+}
+
+// TestPermitWSLStaleVerifyGoesCold: a WSL start within wslVerifyFreshness of
+// a successful verification needs none; 31 s after it, the result is cold
+// and the next start verifies again, off the loop.
+func TestPermitWSLStaleVerifyGoesCold(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	m, v, clock, f := newInstalledWSLManager(t)
+	spec := wslTestSpec(f, "S", "m")
+	m.Apply(Config{Specs: []Spec{spec}})
+	ensureWSL(t, m, "m")
+	clock.Advance(wslVerifyFreshness - time.Second)
+	restart(t, m, spec)
+	ensureWSL(t, m, "m")
+	if _, verifies := v.wslCalls(); verifies != 1 {
+		t.Fatalf("WSL verifications after a fresh restart = %d, want 1", verifies)
+	}
+	clock.Advance(31 * time.Second)
+	restart(t, m, spec)
+	ensureWSL(t, m, "m")
+	waitForState(t, m, "S", StateRunning)
+	if _, verifies := v.wslCalls(); verifies != 2 {
+		t.Fatalf("WSL verifications after a stale restart = %d, want 2", verifies)
+	}
+}
+
+// TestWSLDeleteMarkBeatsFreshResult: a fresh WSL result does not start a
+// package a delete has marked: the start gets the not-named refusal, with no
+// verification.
+func TestWSLDeleteMarkBeatsFreshResult(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	m, v, _, f := newInstalledWSLManager(t)
+	spec := wslTestSpec(f, "S", "m")
+	m.Apply(Config{Specs: []Spec{spec}})
+	ensureWSL(t, m, "m")
+	v.set(func(v *loopVerifier) { v.deleted = true })
+	restart(t, m, spec)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := m.EnsureRunning(ctx, "m"); !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
+	}
+	if st := statusFor(m, "S"); st == nil || st.LastError == nil || !strings.HasPrefix(st.LastError.Message, notNamedWSLRefusal) {
+		t.Fatalf("status = %+v, want the not-named refusal", st)
+	}
+	if _, verifies := v.wslCalls(); verifies != 1 {
+		t.Fatalf("WSL verifications = %d, want 1 (the first start's only)", verifies)
+	}
+}
+
+// TestWSLVerifyOncePerEntrypoint: a burst of WSL instances of one entry point
+// waits for one verification, and two distros' same path are two.
+func TestWSLVerifyOncePerEntrypoint(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	m, v, _, f := newInstalledWSLManager(t)
+	block := make(chan struct{})
+	v.set(func(v *loopVerifier) { v.wslBlock = block })
+	a, b := wslTestSpec(f, "A", "ma"), wslTestSpec(f, "B", "mb")
+	m.Apply(Config{Specs: []Spec{a, b}})
+	errs := make(chan error, 2)
+	for _, model := range []string{"ma", "mb"} {
+		go func() { errs <- ensureWithin(t, m, model, 10*time.Second) }()
+	}
+	waitUntil(t, 5*time.Second, "the verification to start", func() bool {
+		_, n := v.wslCalls()
+		return n >= 1
+	})
+	for i := range 10 {
+		m.Apply(Config{ETag: strconv.Itoa(i), Specs: []Spec{a, b}})
+	}
+	close(block)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("start: %v", err)
+		}
+	}
+	if _, n := v.wslCalls(); n != 1 {
+		t.Fatalf("WSL verifications = %d, want 1 (shared by both specs)", n)
+	}
+	if got, want := installedVerifyKey(a), wslentry.Scheme+wslTestDistro+stubchildPath; got != want {
+		t.Fatalf("installedVerifyKey = %q, want %q", got, want)
+	}
+	other := a
+	other.Execution = &Execution{Mode: ExecutionModeWSL, WSL: &WSLExecution{Distro: "Debian"}}
+	if installedVerifyKey(other) == installedVerifyKey(a) {
+		t.Fatal("two distros' entry points share a verification key")
 	}
 }

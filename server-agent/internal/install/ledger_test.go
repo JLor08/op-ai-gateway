@@ -1673,8 +1673,9 @@ func TestLedgerWSLRecords(t *testing.T) {
 			t.Errorf("accepted %s %s %s", r.Target, r.Kind, r.Path)
 		}
 	}
-	// A WSL pending record is left as it is at open, and a WSL record is
-	// neither listed nor indexed.
+	// A WSL pending record is left as it is at open. A committed WSL record
+	// is listed (Records, with its target) but never indexed natively, and
+	// one without descriptor entry points has no WSL entry point either.
 	must(t, l.Begin(wsl("binary", "/home/op/ai/binaries/vllm/v1")))
 	c := wsl("binary", "/home/op/ai/binaries/llama/v2")
 	c.JobID = "w2"
@@ -1683,8 +1684,11 @@ func TestLedgerWSLRecords(t *testing.T) {
 	if !l2.Pending("w") || len(l2.ReconciledAtOpen()) != 0 {
 		t.Fatalf("WSL pending reconciled: pending=%v %v", l2.Pending("w"), l2.ReconciledAtOpen())
 	}
-	if len(l2.Records()) != 0 || len(l2.Entrypoints()) != 0 {
-		t.Fatal("WSL records are not listed yet")
+	if rs := l2.Records(); len(rs) != 1 || rs[0].JobID != "w2" || rs[0].Target != "wsl:Ubuntu" {
+		t.Fatalf("Records = %+v, want the committed WSL record", rs)
+	}
+	if len(l2.Entrypoints()) != 0 || len(l2.WSLEntrypoints()) != 0 {
+		t.Fatalf("entry points: native %v, WSL %v; want none", l2.Entrypoints(), l2.WSLEntrypoints())
 	}
 	if v := ledgerVersionOf(t, e.ledgerPath()); v != 2 {
 		t.Fatalf("version %d, want 2", v)

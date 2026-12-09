@@ -764,3 +764,45 @@ func TestWSLTargetCallStuckPayload(t *testing.T) {
 	close(r.release)
 	<-readerDone
 }
+
+// TestInstallCapsWSLAllowScripts: each WSL row reports whether a scripted
+// package may be copied there (Task 12's copy.scripts_not_allowed): the
+// opt-in install_allow_scripts and a runtime_wsl_user that is not root. The
+// native AllowScripts (off on Windows) plays no part.
+func TestInstallCapsWSLAllowScripts(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		allow bool
+		user  string
+		want  bool
+	}{
+		{"allowed", true, "ai", true},
+		{"opt-in off", false, "ai", false},
+		{"root user", true, "root", false},
+		{"uid 0", true, "0", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tg := newStubTarget(&stubWSL{running: true, answer: okAnswers(1000, 400)})
+			tg.User = c.user
+			in, err := New(Options{
+				BinariesDir: filepath.Join(t.TempDir(), "b"), Platform: pkgfmt.PlatformWindowsX8664,
+				WSLTargets: map[string]*WSLTarget{testDistro: tg}, WSLAllowScripts: c.allow,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer in.Close()
+			caps := in.Caps()
+			if caps.AllowScripts || caps.Targets[0].AllowScripts {
+				t.Fatalf("native scripts reported allowed: %+v", caps)
+			}
+			if got := caps.Targets[1].AllowScripts; got != c.want {
+				t.Fatalf("wsl row allow_scripts = %v, want %v", got, c.want)
+			}
+			raw, _ := json.Marshal(caps.Targets[1])
+			if strings.Contains(string(raw), `"allow_scripts"`) != c.want {
+				t.Fatalf("wsl row JSON = %s", raw)
+			}
+		})
+	}
+}

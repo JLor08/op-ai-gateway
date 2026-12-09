@@ -8,7 +8,9 @@ package install
 import (
 	"op-ai-server-agent/internal/transfer"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -324,5 +326,130 @@ func TestDeleteSnapshotLinkReplacedByDir(t *testing.T) {
 	}
 	if _, ok := s.led.Committed("job-s"); !ok {
 		t.Fatal("the record was dropped")
+	}
+}
+
+// TestDeleteWSLPackage: a WSL delete reconciles the distro first, then has
+// the helper remove the package in its record's mode, then removes the
+// record. Snapshot mode removes the recorded entries of the sealed tree; a
+// foreign entry there is kept and fails the delete with
+// install.package_changed, the record kept and the mark cleared, and once it
+// is gone the same delete completes. Archive mode (a script-less package)
+// removes the listed files and leaves a foreign file, as a native archive
+// delete does.
+func TestDeleteWSLPackage(t *testing.T) {
+	t.Run("snapshot", func(t *testing.T) {
+		w := newWSLEnv(t, nil)
+		p := installWSLScripted(t, w, "job-s")
+		foreign := addForeign(t, filepath.Join(p.final, "venv", "bin"), "notes.txt")
+		n := len(w.stub.commands())
+		r := w.deleteWSL(t, p, "del-1", transfer.PhaseFailed)
+		if r.ErrorCode != CodePackageChanged || strings.Contains(r.ErrorMessage, p.final) {
+			t.Fatalf("delete with a foreign file = %+v", r)
+		}
+		if got := w.commandsSince(n); !slices.Equal(got, []string{"staging-list", "remove"}) {
+			t.Fatalf("helper commands = %v, want the reconcile's listing, then remove", got)
+		}
+		hdrs := w.stub.headersOf("remove")
+		if modeOf(t, hdrs[len(hdrs)-1]) != "snapshot" {
+			t.Fatalf("remove header = %s", hdrs[len(hdrs)-1])
+		}
+		if b, err := os.ReadFile(foreign); err != nil || string(b) != "mine" {
+			t.Fatalf("the foreign file was not kept: %v", err)
+		}
+		if _, ok := w.led.Committed("job-s"); !ok {
+			t.Fatal("the record was dropped although the package could not be removed")
+		}
+		w.led.mu.Lock()
+		_, marked := w.led.deleting["job-s"]
+		w.led.mu.Unlock()
+		if marked {
+			t.Fatal("the deleting mark outlived a failed delete")
+		}
+		must(t, os.Remove(foreign))
+		if r := w.deleteWSL(t, p, "del-2", transfer.PhaseDone); r.ErrorCode != "" {
+			t.Fatalf("second delete = %+v", r)
+		}
+		if exists(p.final) {
+			t.Fatal("the package survived its delete")
+		}
+		if _, ok := w.led.Committed("job-s"); ok {
+			t.Fatal("the record survived its delete")
+		}
+		if inst, _, _ := w.led.CheckInstalledWSLWarm(testDistro, p.ep); inst {
+			t.Fatal("a deleted package reads as installed")
+		}
+	})
+	t.Run("script-less", func(t *testing.T) {
+		w := newWSLEnv(t, nil)
+		p := installWSLScriptless(t, w, "job-a")
+		if r := w.deleteWSL(t, p, "del-1", transfer.PhaseDone); r.ErrorCode != "" {
+			t.Fatalf("delete = %+v", r)
+		}
+		hdrs := w.stub.headersOf("remove")
+		if modeOf(t, hdrs[len(hdrs)-1]) != "archive" {
+			t.Fatalf("remove header = %s", hdrs[len(hdrs)-1])
+		}
+		if exists(p.final) {
+			t.Fatal("the package survived its delete")
+		}
+		if _, ok := w.led.Committed("job-a"); ok {
+			t.Fatal("the record survived its delete")
+		}
+	})
+}
+
+// TestDeleteWSLPackageInUse: a running wsl:// path of the record's distro
+// below the package path refuses the delete (install.package_in_use) with
+// nothing removed, whether the record lists it or not; another distro's
+// path, or a path beside the package, does not.
+func TestDeleteWSLPackageInUse(t *testing.T) {
+	w := newWSLEnv(t, nil)
+	p := installWSLScripted(t, w, "job-s")
+	var mu sync.Mutex
+	inUse := []string{}
+	w.in.opts.BinariesInUse = func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		// The query is made while the package is marked.
+		if inst, _, _ := w.led.CheckInstalledWSLWarm(testDistro, p.ep); inst {
+			t.Error("BinariesInUse asked before the deleting mark")
+		}
+		return append([]string(nil), inUse...)
+	}
+	set := func(paths ...string) {
+		mu.Lock()
+		inUse = paths
+		mu.Unlock()
+	}
+	for i, paths := range [][]string{
+		{WSLEntrypointKey(testDistro, p.ep)},
+		{WSLEntrypointKey(testDistro, p.final+"/venv/bin/late-tool")},
+		{WSLEntrypointKey(strings.ToLower(testDistro), p.ep)},
+		{WSLEntrypointKey(testDistro, p.final+"/venv/../venv/bin/vllm")},
+	} {
+		set(paths...)
+		id := "del-" + string(rune('a'+i))
+		n := len(w.stub.commands())
+		r := w.deleteWSL(t, p, id, transfer.PhaseFailed)
+		if r.ErrorCode != CodePackageInUse {
+			t.Fatalf("%v: delete = %+v, want %s", paths, r, CodePackageInUse)
+		}
+		if slices.Contains(w.commandsSince(n), "remove") {
+			t.Fatalf("%v: the helper removed something", paths)
+		}
+		if !exists(p.ep) {
+			t.Fatalf("%v: the entry point is gone", paths)
+		}
+		if _, ok := w.led.Committed("job-s"); !ok {
+			t.Fatalf("%v: the record is gone", paths)
+		}
+	}
+	set(WSLEntrypointKey("Debian", p.ep), WSLEntrypointKey(testDistro, path.Dir(p.final)+"/b6100-other/x"), p.ep)
+	if r := w.deleteWSL(t, p, "del-z", transfer.PhaseDone); r.ErrorCode != "" {
+		t.Fatalf("delete with only foreign in-use paths = %+v", r)
+	}
+	if exists(p.final) {
+		t.Fatal("the package survived its delete")
 	}
 }

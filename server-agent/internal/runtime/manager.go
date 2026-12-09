@@ -707,15 +707,16 @@ func (m *Manager) Status() []Status {
 	}
 }
 
-// BinariesInUse returns the binary of every native instance that is not
-// stopped or failed -- starting, running, draining, waiting in backoff or for
-// VRAM, or still holding a live process whatever its state -- deduplicated
-// and sorted, read on the event loop like Status. A deleted installed package
-// must not be one of them (install.package_in_use). WSL instances are left
-// out: their binary is a path inside the distro, never a host file. Stopped,
-// start_failed, crashed and not_permitted instances without a process run
-// nothing. The paths are the specs' binaries verbatim (what the manager
-// execs); the caller compares them as the install ledger keys its files.
+// BinariesInUse returns the binary of every instance that is not stopped or
+// failed -- starting, running, draining, waiting in backoff or for VRAM, or
+// still holding a live process whatever its state -- deduplicated and
+// sorted, read on the event loop like Status. A deleted installed package
+// must not be one of them (install.package_in_use). A native instance's
+// entry is its spec's binary verbatim (what the manager execs); a WSL
+// instance's is wsl://<distro><binary> (its binary is a path inside the
+// distro, never a host file), the form the install ledger keys WSL entry
+// points by. Stopped, start_failed, crashed and not_permitted instances
+// without a process run nothing.
 func (m *Manager) BinariesInUse() []string {
 	reply := make(chan []string, 1)
 	m.postCmd(cmdBinariesInUse{reply: reply})
@@ -3851,7 +3852,7 @@ func (o *owner) heldForInstalledVerify(st *specState, specID string, changedAfte
 		}
 		st.verifyRetried = true
 	}
-	o.requestInstalledVerify(installedVerifyKey(st.spec))
+	o.requestInstalledVerify(st.spec)
 	if st.burst() {
 		slog.Debug("runtime: burst instance refused: its installed binary needs verification", "spec", specID)
 		o.failPending(st, ErrInstanceNoCapacity)
@@ -6736,7 +6737,7 @@ func (o *owner) loadedModels() []string {
 func (o *owner) binariesInUse() []string {
 	seen := map[string]struct{}{}
 	for _, st := range o.specs {
-		if st.spec.IsWSL() || st.spec.Binary == "" {
+		if st.spec.Binary == "" {
 			continue
 		}
 		switch {
@@ -6744,7 +6745,7 @@ func (o *owner) binariesInUse() []string {
 		case st.state == StateStopped, st.state == StateStartFailed, st.state == StateCrashed, st.state == StateNotPermitted:
 			continue
 		}
-		seen[st.spec.Binary] = struct{}{}
+		seen[installedVerifyKey(st.spec)] = struct{}{}
 	}
 	out := make([]string, 0, len(seen))
 	for b := range seen {

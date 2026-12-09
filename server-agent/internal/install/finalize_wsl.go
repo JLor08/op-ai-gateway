@@ -494,6 +494,9 @@ func (in *Installer) checkWSLScriptAllowed(t *WSLTarget, d pkgfmt.Descriptor, pl
 type wslPackageHeader struct {
 	Mode    string `json:"mode"`
 	Entries any    `json:"entries,omitempty"`
+	// Cache is the helper's hash cache handed into a verify (never sent
+	// with a remove, which refuses it).
+	Cache []StatKey `json:"cache,omitempty"`
 }
 
 // wslArchiveFile is one file of a script-less package on the wire.
@@ -724,6 +727,9 @@ type wslRunScriptAnswer struct {
 type wslSnapshotAnswer struct {
 	Entries []SnapshotEntry `json:"entries"`
 	Digest  string          `json:"digest"`
+	// Stats are the hashes the snapshot just computed: stored as the
+	// record's helper cache, so the first start's verify is warm.
+	Stats []StatKey `json:"stats"`
 }
 
 // wslScriptAndSnapshot runs steps 2 to 4 of installWSLScripted. A cancelled
@@ -784,6 +790,7 @@ func (in *Installer) wslScriptAndSnapshot(ctx context.Context, st *jobState, des
 	if err := led.Commit(st.id); err != nil {
 		return "", &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
 	}
+	led.SetWSLStats(st.id, snap.Stats)
 	return digest, nil
 }
 
@@ -868,6 +875,16 @@ func (in *Installer) ReconcileWSLPending(ctx context.Context, distro string) err
 	lk := in.wslLock(key)
 	lk.Lock()
 	defer lk.Unlock()
+	return in.reconcileWSLPendingLocked(ctx, t)
+}
+
+// reconcileWSLPendingLocked is ReconcileWSLPending for a caller holding the
+// target's lock (a WSL delete).
+func (in *Installer) reconcileWSLPendingLocked(ctx context.Context, t *WSLTarget) error {
+	led := in.opts.Ledger
+	if led == nil {
+		return nil
+	}
 	for _, p := range led.PendingWSL(wslTargetName(t)) {
 		if err := ctx.Err(); err != nil {
 			return err

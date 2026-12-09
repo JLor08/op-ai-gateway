@@ -187,6 +187,19 @@ type Ledger struct {
 	fresh     map[string]freshResult
 	freshGen  map[string]uint64
 	freshJobs map[string]struct{}
+	// wslIndex is the lookup index of the committed WSL binary records: the
+	// declared entry points that may start (entrypointFilesLocked; a WSL
+	// record without descriptor entry points has none), keyed
+	// WSLEntrypointKey(distro, Linux path), compared exactly (Linux paths
+	// do not fold). Their fresh results live in fresh under the same key.
+	wslIndex map[string]lookupEntry
+	// wslStats holds, per committed WSL record, the install helper's hash
+	// cache as its last check returned it (StatKeys), handed back with the
+	// next check; rebuildLocked prunes it to the committed WSL records.
+	wslStats map[string][]StatKey
+	// wslCheck checks a WSL record's tree in its distro (the installer,
+	// setWSLChecker); nil until one is attached.
+	wslCheck wslChecker
 	// snapPrep holds each committed snapshot's lookup map and sorted entry
 	// order, built once per record (preparedSnapshotFor); pruned with
 	// snapshots.
@@ -268,6 +281,8 @@ func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger
 		fresh:      map[string]freshResult{},
 		freshGen:   map[string]uint64{},
 		freshJobs:  map[string]struct{}{},
+		wslIndex:   map[string]lookupEntry{},
+		wslStats:   map[string][]StatKey{},
 		snapPrep:   map[string]*preparedSnapshot{},
 		changed:    make(chan struct{}, 1),
 	}
@@ -802,21 +817,28 @@ func sortRecords(rs []Record) {
 	})
 }
 
-// rebuildLocked recomputes the lookup index (the entry points of native
-// binary records, entrypointFiles), prunes the hash cache to the committed
-// files, the snapshots to the live records holding one, and the snapshot
-// hash cache to the trees of committed snapshot records. Caller holds mu (or
-// is the constructor).
+// rebuildLocked recomputes the lookup indexes (the entry points of native
+// binary records, entrypointFiles, and the declared entry points of WSL
+// binary records, indexWSLLocked), prunes the hash cache to the committed
+// native files, the snapshots to the live records holding one, the
+// snapshot hash cache to the trees of committed native snapshot records,
+// the fresh results to the indexed entry points and the helper caches to
+// the committed WSL records. Caller holds mu (or is the constructor).
 func (l *Ledger) rebuildLocked() {
 	l.index = make(map[string]lookupEntry)
+	l.wslIndex = make(map[string]lookupEntry)
 	live := make(map[string]struct{})
 	var snapRoots []string
 	for i, r := range l.records {
+		if r.Target != "" {
+			l.indexWSLLocked(i, r)
+			continue // a WSL record's files are inside its distro: no native cache
+		}
 		for _, f := range r.Files {
 			live[l.key(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)))] = struct{}{}
 		}
-		if r.Target != "" || r.Kind != pkgfmt.KindBinary {
-			continue // WSL records are not indexed yet; models never run
+		if r.Kind != pkgfmt.KindBinary {
+			continue // models never run
 		}
 		if r.SnapshotDigest != "" {
 			snapRoots = append(snapRoots, r.Path+string(filepath.Separator))
@@ -846,8 +868,13 @@ func (l *Ledger) rebuildLocked() {
 		committed[r.JobID] = struct{}{}
 	}
 	for k, fr := range l.fresh {
-		if e, ok := l.index[k]; !ok || l.records[e.rec].JobID != fr.jobID {
+		if id, ok := l.indexedJobLocked(k); !ok || id != fr.jobID {
 			delete(l.fresh, k)
+		}
+	}
+	for id := range l.wslStats {
+		if !l.committedWSLLocked(id) {
+			delete(l.wslStats, id)
 		}
 	}
 	for id := range l.freshJobs {
@@ -1366,7 +1393,8 @@ func (l *Ledger) Remove(jobID string) error {
 
 // MarkDeleting marks jobID's committed record as being deleted: until
 // ClearDeleting or Remove, Lookup, VerifyInstalledBinary,
-// CheckInstalledBinaryWarm and CheckInstalledEntrypoint answer "not
+// CheckInstalledBinaryWarm and CheckInstalledEntrypoint (for a WSL record
+// LookupWSL, VerifyInstalledWSL and CheckInstalledWSLWarm) answer "not
 // installed" for its files, so Permit refuses a start from the package
 // however fresh its last result (the mark drops it), and the binary inventory
 // does not probe it. A delete sets it before it asks the runtime which
@@ -1405,16 +1433,14 @@ func (l *Ledger) ClearDeleting(jobID string) {
 	l.notify()
 }
 
-// Records returns a copy of the native committed records sorted by
-// InstalledAt. WSL records are not listed yet.
+// Records returns a copy of the committed records, native and WSL (Target
+// "wsl:<distro>", Path a Linux path in that distro), sorted by InstalledAt.
 func (l *Ledger) Records() []Record {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	out := make([]Record, 0, len(l.records))
 	for _, r := range l.records {
-		if r.Target == "" {
-			out = append(out, cloneRecord(r))
-		}
+		out = append(out, cloneRecord(r))
 	}
 	return out
 }
@@ -1580,8 +1606,7 @@ func (l *Ledger) storeFresh(jobID string, gen uint64, seen map[string]os.FileInf
 		return
 	}
 	for k, fi := range seen {
-		e, ok := l.index[k]
-		if !ok || l.records[e.rec].JobID != jobID {
+		if id, ok := l.indexedJobLocked(k); !ok || id != jobID {
 			continue
 		}
 		if old, had := l.fresh[k]; had && old.jobID == jobID && at.Before(old.at) {
@@ -1847,7 +1872,7 @@ func sameDirComponents(pa, ra string, pparts, rparts []string) (same bool, err e
 // cancelled ctx stops it between files.
 func (l *Ledger) Prewarm(ctx context.Context) {
 	for _, rec := range l.Records() {
-		if rec.Kind != pkgfmt.KindBinary || rec.SnapshotDigest != "" {
+		if rec.Target != "" || rec.Kind != pkgfmt.KindBinary || rec.SnapshotDigest != "" {
 			continue
 		}
 		for _, f := range rec.Files {
@@ -1920,9 +1945,14 @@ type PackageVerification struct {
 // on the runtime's event
 // loop. A cancelled ctx stops it inside a tree's walk, storing nothing for
 // that record.
+//
+// Then the committed WSL snapshot records are re-checked through their
+// distro's install helper (reverifyWSL), but only while the distro runs:
+// a re-verification never starts a stopped distro (spec 5.4).
 func (l *Ledger) Reverify(ctx context.Context) {
+	defer l.reverifyWSL(ctx)
 	for _, rec := range l.Records() {
-		if rec.SnapshotDigest == "" {
+		if rec.Target != "" || rec.SnapshotDigest == "" {
 			continue
 		}
 		if ctx.Err() != nil {

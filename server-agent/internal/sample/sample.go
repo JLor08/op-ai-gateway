@@ -208,9 +208,14 @@ type InstallTarget struct {
 	// reached its running distro (absent before one, and for native). A
 	// stopped target whose last_status is ok had a working helper when it
 	// last ran, so a copy into it may start the distro.
-	LastStatus string  `json:"last_status,omitempty"`
-	TotalBytes *uint64 `json:"total_bytes,omitempty"`
-	FreeBytes  *uint64 `json:"free_bytes,omitempty"`
+	LastStatus string `json:"last_status,omitempty"`
+	// AllowScripts is, for a WSL target, whether a scripted package may be
+	// copied there: install_allow_scripts is on and runtime_wsl_user is not
+	// refused (never root). Absent (false) for native, whose value is
+	// InstallCaps.AllowScripts.
+	AllowScripts bool    `json:"allow_scripts,omitempty"`
+	TotalBytes   *uint64 `json:"total_bytes,omitempty"`
+	FreeBytes    *uint64 `json:"free_bytes,omitempty"`
 }
 
 // StoragePackageInventory lists the files of one package found on disk.

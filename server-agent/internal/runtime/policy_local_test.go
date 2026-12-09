@@ -6,7 +6,9 @@ package runtime
 import (
 	"errors"
 	"fmt"
+	"op-ai-server-agent/internal/wslentry"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -2339,10 +2341,28 @@ func TestExpandSingleVendorHostKeepsLazyPlanRefusal(t *testing.T) {
 // unless at is set.
 type fakeInstalledVerifier struct {
 	installed map[string]error // path -> verification error (nil = verified)
+	wsl       map[string]error // wsl://<distro><path> -> its error (nil = fresh)
 	at        time.Time        // verifiedAt of every result; zero = now
 	calls     int
 	warms     int
 	verifies  int
+	wslCalls  int
+}
+
+func (f *fakeInstalledVerifier) VerifyInstalledWSL(distro, path string) (bool, error) {
+	f.verifies++
+	err, ok := f.wsl[wslentry.Scheme+distro+path]
+	return ok, err
+}
+
+func (f *fakeInstalledVerifier) CheckInstalledWSLWarm(distro, path string) (bool, time.Time, error) {
+	f.wslCalls++
+	err, ok := f.wsl[wslentry.Scheme+distro+path]
+	at := f.at
+	if at.IsZero() {
+		at = time.Now()
+	}
+	return ok, at, err
 }
 
 func (f *fakeInstalledVerifier) VerifyInstalledBinary(path string) (bool, error) {
@@ -2586,5 +2606,92 @@ func TestPermitInstalledBinaryOtherPaths(t *testing.T) {
 	member.Binary = inst
 	if err := p.Permit(member); !errors.Is(err, errMemberFlagReserved) {
 		t.Fatalf("installed rpc-server with a reserved flag: %v, want errMemberFlagReserved", err)
+	}
+}
+
+// TestPermitWSLInstalledRulesStillApply: an installed WSL entry point is
+// permitted without a wsl:// entry, but every other WSL rule stays: the
+// configured exe and user (checked before the ledger is asked), the
+// execution mode (a native spec of the same path is not permitted by it),
+// the distro (another distro's package permits nothing) and the work_dir
+// containment, where a verified entry point's own directory counts under
+// runtime_allow_binary_dirs like an allowlisted binary's. Its freshness is
+// the 30 s rule; the loop check is all Permit asks.
+func TestPermitWSLInstalledRulesStillApply(t *testing.T) {
+	const ep = "/srv/wsl/binaries/vllm/0.33/venv/bin/vllm"
+	clock := newFakeClock()
+	v := &fakeInstalledVerifier{wsl: map[string]error{wslentry.Scheme + "Ubuntu-24.04" + ep: nil}, at: clock.Now()}
+	pol := LocalPolicy{InstalledBinaries: v, WSL: WSLPolicy{Exe: "wsl.exe", User: "ai"}, now: clock.Now}
+
+	if err := pol.Permit(wslSpec(ep, "")); err != nil {
+		t.Fatalf("installed entry point: %v", err)
+	}
+	for _, user := range []string{"", "root", "0"} {
+		p := pol
+		p.WSL.User = user
+		before := v.wslCalls
+		mustRefuse(t, p.Permit(wslSpec(ep, "")), "runtime_wsl_user")
+		if v.wslCalls != before {
+			t.Fatalf("user %q: the ledger was asked before the user rule", user)
+		}
+	}
+	noExe := pol
+	noExe.WSL.Exe = ""
+	mustRefuse(t, noExe.Permit(wslSpec(ep, "")), "runtime_wsl_exe")
+
+	other := wslSpec(ep, "")
+	other.Execution.WSL.Distro = "Debian"
+	mustRefuse(t, pol.Permit(other), "not named by any wsl:// entry")
+	mustRefuse(t, pol.Permit(wslSpec(ep+"-other", "")), "not named by any wsl:// entry")
+	mustRefuse(t, pol.Permit(wslSpec("venv/bin/vllm", "")), "not named by any wsl:// entry")
+	native := Spec{Binary: ep}
+	mustRefuse(t, pol.Permit(native), "not in the allowed-binaries list")
+
+	// work_dir: no containment configured permits any absolute one; a
+	// relative one is refused; with dir entries, only those (and, with
+	// runtime_allow_binary_dirs, the entry point's own directory).
+	if err := pol.Permit(wslSpec(ep, "/tmp")); err != nil {
+		t.Fatalf("unconstrained work_dir: %v", err)
+	}
+	mustRefuse(t, pol.Permit(wslSpec(ep, "tmp")), "absolute POSIX path")
+	dirs := pol
+	dirs.AllowedDirs = []string{"wsl://Ubuntu-24.04/srv/models"}
+	if err := dirs.Permit(wslSpec(ep, "/srv/models/x")); err != nil {
+		t.Fatalf("work_dir within a dir entry: %v", err)
+	}
+	mustRefuse(t, dirs.Permit(wslSpec(ep, path.Dir(ep))), "work_dir is not within")
+	dirs.AllowBinaryDirs = true
+	if err := dirs.Permit(wslSpec(ep, path.Dir(ep))); err != nil {
+		t.Fatalf("the entry point's own dir under runtime_allow_binary_dirs: %v", err)
+	}
+
+	// Freshness: 30 s after the result it still starts, 31 s after it is
+	// cold; a failure is refused with its class.
+	clock.Advance(wslVerifyFreshness)
+	if err := pol.Permit(wslSpec(ep, "")); err != nil {
+		t.Fatalf("at the freshness bound: %v", err)
+	}
+	clock.Advance(time.Second)
+	if err := pol.Permit(wslSpec(ep, "")); !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("31 s after the result: %v, want ErrVerificationCold", err)
+	}
+	v.wsl[wslentry.Scheme+"Ubuntu-24.04"+ep] = coldErr{}
+	if err := pol.Permit(wslSpec(ep, "")); !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("no result: %v, want ErrVerificationCold", err)
+	}
+	v.wsl[wslentry.Scheme+"Ubuntu-24.04"+ep] = installedClass("link changed")
+	mustRefuse(t, pol.Permit(wslSpec(ep, "")), "runtime_allow_installed_binaries", "link changed")
+	if v.verifies != 0 {
+		t.Fatalf("Permit made %d off-loop verifications, want 0", v.verifies)
+	}
+	// An allowlisted WSL binary never asks the ledger.
+	listed := pol
+	listed.AllowedBinaries = []string{"wsl://Ubuntu-24.04" + ep}
+	before := v.wslCalls
+	if err := listed.Permit(wslSpec(ep, "")); err != nil {
+		t.Fatalf("allowlisted: %v", err)
+	}
+	if v.wslCalls != before {
+		t.Fatal("an allowlisted WSL binary asked the ledger")
 	}
 }

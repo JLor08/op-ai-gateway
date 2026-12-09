@@ -13,6 +13,7 @@ import (
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/transfer"
+	"op-ai-server-agent/internal/wslentry"
 	"os"
 	"path"
 	"path/filepath"
@@ -84,7 +85,12 @@ func (in *Installer) Caps() *sample.InstallCaps {
 func (in *Installer) targets() []sample.InstallTarget {
 	rows := []sample.InstallTarget{{Target: "native", Platform: in.opts.Platform}}
 	for _, d := range in.wslDistros() {
-		rows = append(rows, in.opts.WSLTargets[d].Target())
+		t := in.opts.WSLTargets[d]
+		row := t.Target()
+		// The script checks of a WSL job (checkWSLScriptAllowed): the
+		// opt-in, and a user that is not root. Geteuid plays no part.
+		row.AllowScripts = in.opts.WSLAllowScripts && !wslentry.UserRefused(t.User)
+		rows = append(rows, row)
 	}
 	return rows
 }

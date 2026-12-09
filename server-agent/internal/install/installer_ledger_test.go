@@ -114,6 +114,8 @@ func (l *fakeLedger) Verifications() map[string]PackageVerification { return nil
 
 func (l *fakeLedger) VerificationGen() uint64 { return 0 }
 
+func (l *fakeLedger) SetWSLStats(string, []StatKey) {}
+
 func (l *fakeLedger) MarkDeleting(string) {}
 
 func (l *fakeLedger) ClearDeleting(string) {}

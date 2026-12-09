@@ -411,10 +411,17 @@ func scanAll(ctx context.Context, now time.Time, allowed []string, native *probe
 
 // installedEntries is the install ledger's side of a scan: its executable
 // files (native absolute paths) and the check each must pass right before it
-// is probed (nil: none passes).
+// is probed (nil: none passes); and the entry points of its WSL packages
+// (wslPaths, wsl://<distro><path>) with their check (verifyWSL, made only for
+// a running distro: it calls into it) and, for a distro that is not running,
+// whether the package is still installed at all (installedWSL: no call into
+// the distro).
 type installedEntries struct {
-	paths  []string
-	verify func(string) bool
+	paths        []string
+	verify       func(string) bool
+	wslPaths     []string
+	verifyWSL    func(distro, path string) bool
+	installedWSL func(distro, path string) bool
 }
 
 // scanWithInstalled is scanAll plus the install ledger's entry points
@@ -431,7 +438,7 @@ func scanWithInstalled(ctx context.Context, now time.Time, allowed []string, ins
 		byDir: map[string]int{},
 	}
 	seen := map[string]bool{}
-	if !sc.addAllowed(allowed, seen, native, w) || !sc.addInstalled(inst, seen, native) {
+	if !sc.addAllowed(allowed, seen, native, w) || !sc.addInstalled(inst, seen, native) || !sc.addInstalledWSL(inst, seen, w) {
 		return sc.out
 	}
 	inheritSiblingVersions(sc.out, sc.byDir)
@@ -483,6 +490,47 @@ func (sc *binaryScan) addInstalled(inst installedEntries, seen map[string]bool, 
 		}
 		if !sc.add(p, p, native) {
 			return false
+		}
+	}
+	return true
+}
+
+// addInstalledWSL lists every installed WSL entry point not yet seen,
+// marking each seen. A distro that is running (w's prober) has the entry
+// point checked first (inst.verifyWSL: the same verification a start makes)
+// and then probed through the distro exactly like an allowlisted wsl://
+// entry; one that fails is listed unallowed and never executed, and its
+// cached run is forgotten. A distro that is not running is never addressed
+// (nothing here starts the WSL VM): its entry point is listed with its last
+// good version, like an allowlisted wsl:// entry of a stopped distro, while
+// the package is still installed and not being deleted (inst.installedWSL),
+// else unallowed. It reports false when the scan is to end.
+func (sc *binaryScan) addInstalledWSL(inst installedEntries, seen map[string]bool, w *wslProbes) bool {
+	for _, p := range inst.wslPaths {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if sc.ctx.Err() != nil {
+			return false
+		}
+		distro, lp, ok := wslentry.Parse(p)
+		if !ok {
+			continue
+		}
+		pr := w.prober(distro)
+		switch {
+		case pr == nil && inst.installedWSL != nil && inst.installedWSL(distro, lp):
+			if !sc.add(p, lp, nil) {
+				return false
+			}
+		case pr != nil && inst.verifyWSL != nil && inst.verifyWSL(distro, lp):
+			if !sc.add(p, lp, pr) {
+				return false
+			}
+		default:
+			delete(sc.cache, p)
+			sc.out = append(sc.out, BinaryInfo{Path: p, Kind: binaryKind(lp)})
 		}
 	}
 	return true
@@ -845,6 +893,17 @@ type InstalledBinarySource interface {
 	// inventory scan calls it from its own goroutine): installed and a nil
 	// error mean exec'ing exactly path runs the verified binary.
 	VerifyInstalledBinary(path string) (installed bool, err error)
+	// WSLEntrypoints lists the declared entry points of the committed WSL
+	// binary records as wsl://<distro><Linux path>.
+	WSLEntrypoints() []string
+	// VerifyInstalledWSL is the verification the runtime runs off its
+	// event loop before a WSL start: through the distro's install helper,
+	// so the inventory asks it only while the distro runs.
+	VerifyInstalledWSL(distro, path string) (installed bool, err error)
+	// CheckInstalledWSLWarm answers from the ledger alone (no call into the
+	// distro) whether the entry point is still installed and not being
+	// deleted; its freshness answer is the runtime's business.
+	CheckInstalledWSLWarm(distro, path string) (installed bool, verifiedAt time.Time, err error)
 	// Subscribe returns a channel signalled when the committed set changes.
 	Subscribe() <-chan struct{}
 }
@@ -912,15 +971,34 @@ func (b *binaryInventory) verifyInstalled(p string) bool {
 	return installed && err == nil
 }
 
+// verifyInstalledWSL reports whether an installed WSL entry point of a
+// running distro may be probed: the ledger verified its package through the
+// distro's install helper.
+func (b *binaryInventory) verifyInstalledWSL(distro, p string) bool {
+	installed, err := b.installed.VerifyInstalledWSL(distro, p)
+	return installed && err == nil
+}
+
+// installedWSL reports whether an installed WSL entry point is still a
+// committed package's and not being deleted (no call into the distro).
+func (b *binaryInventory) installedWSL(distro, p string) bool {
+	installed, _, _ := b.installed.CheckInstalledWSLWarm(distro, p)
+	return installed
+}
+
 // rescan recomputes the inventory and stores it.
 func (b *binaryInventory) rescan(ctx context.Context) {
 	b.scanMu.Lock()
+	var inst installedEntries
 	var installed []string
-	var verify func(string) bool
 	if b.installed != nil {
-		installed, verify = b.installed.Entrypoints(), b.verifyInstalled
+		inst = installedEntries{
+			paths: b.installed.Entrypoints(), verify: b.verifyInstalled,
+			wslPaths: b.installed.WSLEntrypoints(), verifyWSL: b.verifyInstalledWSL, installedWSL: b.installedWSL,
+		}
+		installed = append(append(installed, inst.paths...), inst.wslPaths...)
 	}
-	list := scanWithInstalled(ctx, time.Now(), b.allowed, installedEntries{paths: installed, verify: verify},
+	list := scanWithInstalled(ctx, time.Now(), b.allowed, inst,
 		&prober{stat: b.stat, runVersion: b.runVersion, runProtocol: b.runProtocol},
 		&wslProbes{ctx: ctx, cfg: b.wsl, call: b.wslRun}, b.cache)
 	b.pruneCacheLocked(installed)

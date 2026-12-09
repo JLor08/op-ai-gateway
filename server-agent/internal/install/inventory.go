@@ -40,8 +40,9 @@ func (v *installedInventory) init(l PackageLedger) {
 
 // installedPackages maps committed records to their wire form: Files is the
 // number of installed files, Bytes their summed size, Path the absolute final
-// directory, Digest the record's package digest, Target "native" for a
-// record of the agent's own host. A snapshot record carries its last
+// directory (a Linux path for a WSL record), Digest the record's package
+// digest, Target "native" for a record of the agent's own host and the
+// record's "wsl:<distro>" for one in a WSL distro. A snapshot record carries its last
 // verification result from verifs, once it has one: the snapshot digest
 // recomputed from the disk (never the ledger's) and the state, class and
 // time; any other record carries neither.
