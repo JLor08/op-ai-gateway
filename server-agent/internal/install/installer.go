@@ -131,8 +131,24 @@ type Options struct {
 	// opt-in. The installer does not act on it; Caps reports it (effective
 	// only with a binaries dir) for the telemetry sample.
 	AllowInstalledBinaries bool
-	RetryBudget            time.Duration
-	Now                    func() time.Time
+	// AllowScripts is the effective install_allow_scripts opt-in: a binary
+	// package whose descriptor names an install script is installed only
+	// while it is on (install.scripts_not_allowed otherwise, before anything
+	// moves). The caller turns it off where scripts never run
+	// (NativeScriptsSupported).
+	AllowScripts bool
+	// ScriptTimeout bounds one script's run (install_script_timeout);
+	// <= 0 means DefaultScriptTimeout.
+	ScriptTimeout time.Duration
+	// Platform is this host's package platform (pkgfmt.HostPlatform; see
+	// NativePlatform), "" when unknown. A scripted package must name exactly
+	// it (install.platform_mismatch otherwise).
+	Platform string
+	// IsRoot reports whether the agent runs as uid 0; a script is then
+	// refused (install.script_root_refused). nil = the real check.
+	IsRoot      func() bool
+	RetryBudget time.Duration
+	Now         func() time.Time
 }
 
 // PackageLedger is the install ledger as the installer uses it. Its lock is a
@@ -141,6 +157,12 @@ type Options struct {
 type PackageLedger interface {
 	// Begin persists r as pending before the rename onto the final path.
 	Begin(r Record) error
+	// SetSnapshot records the snapshot of jobID's pending (scripting) record
+	// before its Commit.
+	SetSnapshot(jobID string, entries []SnapshotEntry) error
+	// ReconciledAtOpen returns what opening the ledger did with each pending
+	// record it found, by job id.
+	ReconciledAtOpen() map[string]ReconcileOutcome
 	// Commit turns jobID's pending record into a committed one.
 	Commit(jobID string) error
 	// Abort drops jobID's pending record (absent is not an error).
@@ -185,6 +207,9 @@ type Installer struct {
 	// afterRename is a test hook run right after the rename onto the final
 	// path (nil in production).
 	afterRename func()
+	// onPhase is a test hook run with every phase a job's lifecycle sets
+	// (nil in production).
+	onPhase func(jobID, phase string)
 	// beforePackageOpen is a test hook run by a delete between checking the
 	// package path's components and opening the package root (nil in
 	// production).
@@ -232,6 +257,12 @@ func New(opts Options) (*Installer, error) {
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if opts.ScriptTimeout <= 0 {
+		opts.ScriptTimeout = DefaultScriptTimeout
+	}
+	if opts.IsRoot == nil {
+		opts.IsRoot = defaultIsRoot
 	}
 	in := &Installer{
 		opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
@@ -358,6 +389,9 @@ type copyJob struct {
 	progress Progress
 	lastTick time.Time
 	tickDone int64
+	// log is the script log of a scripted install, set when its script
+	// starts (nil before and for every other job).
+	log *tailBuffer
 	// src is the source endpoint the next request dials. It starts as the
 	// admitted spec's and is replaced (setSource) when a later document
 	// derives another path for the job: the gateway computes the source

@@ -59,6 +59,8 @@ func (in *Installer) Caps() *sample.InstallCaps {
 		ModelsDir:              in.roots[pkgfmt.KindModel] != nil,
 		MaxConcurrentTransfers: in.opts.MaxConcurrent,
 		AllowInstalledBinaries: in.opts.AllowInstalledBinaries && in.roots[pkgfmt.KindBinary] != nil,
+		Platform:               in.opts.Platform,
+		AllowScripts:           in.opts.AllowScripts && in.roots[pkgfmt.KindBinary] != nil && !in.opts.IsRoot(),
 	}
 }
 
@@ -176,13 +178,18 @@ func (in *Installer) publishAdmittedLocked(admitted []*jobState) {
 //   - the secret of a job that could not run without one (its sealed cache
 //     entry was unreadable after a restart), only while no worker runs.
 //
-// Everything else stays as admitted, and a finished job keeps its outcome.
+// A job past its pull (verifying and later) dials nothing any more, so it
+// ignores the source, even an invalid one: the gateway keeps such a job in the
+// document when it cannot derive a path to the source any more. Everything
+// else stays as admitted, and a finished job keeps its outcome.
 func refreshLocked(st *jobState, spec transfer.CopyJob) {
 	j := st.job
 	if j == nil || st.terminal != nil {
 		return
 	}
-	j.setSource(spec.Source)
+	if !j.pastPull() {
+		j.setSource(spec.Source)
+	}
 	if st.done != nil || j.Runnable() || spec.Secret == "" {
 		return
 	}
@@ -213,6 +220,12 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 			return fail(err)
 		}
 		st.entries, st.unpacked = entries, unpacked
+	}
+	if in.opts.Ledger != nil && in.opts.Ledger.ReconciledAtOpen()[spec.JobID] == ReconcileInterrupted {
+		// The agent stopped while this job's install script ran; its tree
+		// was removed at start. A crash mid-script is a failure, never a
+		// retry.
+		return fail(&Error{Code: CodeScriptInterrupted})
 	}
 	exists, err := pathExists(j.root, rel)
 	if err != nil {
@@ -451,6 +464,7 @@ func (in *Installer) work(ctx context.Context, st *jobState) {
 		if err != nil {
 			rep = failedReport(st.id, err)
 		}
+		rep.ScriptLog = st.job.scriptLog() // a scripted job's outcome carries its log
 		in.removeStaging(st.id)
 		in.release(st)
 	}
@@ -559,6 +573,7 @@ func (in *Installer) Report() transfer.Report {
 			BytesTotal:  p.BytesTotal,
 			RateBPS:     int64(p.RateBps),
 			CurrentFile: p.File,
+			ScriptLog:   st.job.scriptLog(),
 		})
 	}
 	for _, d := range in.deletes {
@@ -608,6 +623,14 @@ var codeMessages = map[string]string{
 	CodeRecordFailed:      "the installation could not be recorded",
 	CodePackageInUse:      "a runtime instance runs a binary of the installed package",
 	CodeLedgerUnavailable: "the install ledger is not available",
+	CodeScriptsNotAllowed: "install scripts are not allowed on this server",
+	CodePlatformMismatch:  "the package is built for another platform",
+	CodeScriptFailed:      "the install script failed",
+	CodeScriptTimeout:     "the install script timed out",
+	CodeScriptInterrupted: "the install script was interrupted by an agent restart",
+	CodeEntrypointMissing: "an entry point is not an executable file of the installed package",
+	CodeSnapshotTooLarge:  "the installed package has too many entries",
+	CodeScriptRootRefused: "install scripts never run while the agent runs as root",
 }
 
 func messageFor(code string) string {

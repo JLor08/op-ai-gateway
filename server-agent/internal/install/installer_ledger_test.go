@@ -55,6 +55,20 @@ func (l *fakeLedger) Commit(id string) error {
 	return nil
 }
 
+func (l *fakeLedger) SetSnapshot(id string, entries []SnapshotEntry) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, ok := l.pend[id]
+	if !ok {
+		return ErrLedgerNotPending
+	}
+	r.SnapshotDigest = SnapshotDigest(entries)
+	l.pend[id] = r
+	return nil
+}
+
+func (l *fakeLedger) ReconciledAtOpen() map[string]ReconcileOutcome { return nil }
+
 func (l *fakeLedger) Abort(id string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()

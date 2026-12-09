@@ -441,6 +441,9 @@ func main() {
 			default:
 			}
 		}
+		if cfg.InstallAllowScripts && !install.NativeScriptsSupported() {
+			slog.Warn("install_allow_scripts is on, but install scripts never run as root or natively on Windows; scripted packages are refused")
+		}
 		inst, err := install.New(install.Options{
 			BinariesDir:            cfg.InstallBinariesDir,
 			ModelsDir:              cfg.InstallModelsDir,
@@ -450,6 +453,12 @@ func main() {
 			VolumeOf:               diskspace.VolumeOf,
 			Reservations:           sharedSpace,
 			AllowInstalledBinaries: cfg.RuntimeAllowInstalledBinaries,
+			// Install scripts run only under the operator's opt-in, never
+			// as uid 0 and never natively on Windows; Caps reports the
+			// effective value and this host's package platform.
+			AllowScripts:  cfg.InstallAllowScripts && install.NativeScriptsSupported(),
+			ScriptTimeout: cfg.InstallScriptTimeout,
+			Platform:      install.NativePlatform(),
 			// The installer records every install two-phase (Begin before
 			// the rename, Commit after it), deletes through the ledger and
 			// reports its committed records as the installed inventory.

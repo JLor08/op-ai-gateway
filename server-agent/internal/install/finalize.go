@@ -6,6 +6,7 @@ package install
 import (
 	"context"
 	"errors"
+	"io"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
 	"os"
@@ -21,6 +22,9 @@ const treeName = "tree"
 // package: pull (resumable), verify, extract (binary) or assemble (model)
 // .staging/<job>/tree, then rename the tree onto the final path. Nothing
 // appears outside .staging before every file matched the gateway manifest.
+// A binary whose op-package.json names an install script is checked against
+// this agent's script settings before anything moves, then runs its script
+// at the final path (installScripted).
 func (in *Installer) runJob(ctx context.Context, st *jobState) (transfer.JobReport, error) {
 	j := st.job
 	tree := path.Join(stagingDir, st.id, treeName)
@@ -41,11 +45,25 @@ func (in *Installer) runJob(ctx context.Context, st *jobState) (transfer.JobRepo
 	if err != nil {
 		return transfer.JobReport{}, err
 	}
+	desc, err := in.stagedDescriptor(st, tree)
+	if err != nil {
+		return transfer.JobReport{}, err
+	}
+	if desc != nil && desc.InstallScript != "" {
+		if err := in.checkScriptAllowed(*desc); err != nil {
+			return transfer.JobReport{}, err
+		}
+	}
 	if in.reservations != nil && st.resKey != "" {
 		in.reservations.Update(st.resKey, 0) // everything is written; the rename needs no space
 	}
 	j.setPhase(transfer.PhaseInstalling)
-	abs, err := in.install(ctx, st, tree, files)
+	var abs, digest string
+	if desc != nil && desc.InstallScript != "" {
+		abs, digest, err = in.installScripted(ctx, st, tree, files, *desc)
+	} else {
+		abs, err = in.install(ctx, st, tree, files, desc)
+	}
 	if err != nil {
 		return transfer.JobReport{}, err
 	}
@@ -59,8 +77,66 @@ func (in *Installer) runJob(ctx context.Context, st *jobState) (transfer.JobRepo
 		Phase:      transfer.PhaseDone,
 		BytesDone:  p.BytesTotal,
 		BytesTotal: p.BytesTotal,
-		Result:     &transfer.JobResult{Path: abs, Files: specs},
+		Result:     &transfer.JobResult{Path: abs, Files: specs, SnapshotDigest: digest},
 	}, nil
+}
+
+// stagedDescriptor reads a binary's op-package.json from the extracted tree
+// (the target trusts its own copy: Extract verified it against the listing's
+// SHA-256) and checks it against the archive listing. nil without one.
+func (in *Installer) stagedDescriptor(st *jobState, tree string) (*pkgfmt.Descriptor, error) {
+	if st.kind != pkgfmt.KindBinary || !listsDescriptor(st.entries) {
+		return nil, nil
+	}
+	f, err := st.job.root.Open(path.Join(tree, pkgfmt.DescriptorName))
+	if err != nil {
+		return nil, &Error{Code: CodeIOFailed, Err: errors.New("the package descriptor could not be opened")}
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxDescriptorRead))
+	if err != nil {
+		return nil, &Error{Code: CodeIOFailed, Err: errors.New("the package descriptor could not be read")}
+	}
+	d, err := pkgfmt.ParseDescriptor(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.CheckAgainst(st.entries); err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+// maxDescriptorRead reads one byte past the descriptor limit, so
+// ParseDescriptor sees an oversized file as such.
+const maxDescriptorRead = 64<<10 + 1
+
+// listsDescriptor reports whether the archive listing has op-package.json at
+// its root (a file).
+func listsDescriptor(entries []pkgfmt.Entry) bool {
+	for _, e := range entries {
+		if e.Path == pkgfmt.DescriptorName && !e.Dir {
+			return true
+		}
+	}
+	return false
+}
+
+// checkScriptAllowed refuses a scripted package this agent must not run:
+// scripts off, another platform, or the agent running as uid 0. It runs after
+// extraction and before Begin, so a refusal leaves nothing but staging.
+func (in *Installer) checkScriptAllowed(d pkgfmt.Descriptor) error {
+	switch {
+	case !in.opts.AllowScripts:
+		return &Error{Code: CodeScriptsNotAllowed}
+	case in.opts.Platform == "" || d.Platform != in.opts.Platform:
+		return &Error{Code: CodePlatformMismatch}
+	case in.opts.IsRoot():
+		return &Error{Code: CodeScriptRootRefused}
+	case in.opts.Ledger == nil:
+		return &Error{Code: CodeLedgerUnavailable, Err: errors.New("a scripted install needs the install ledger")}
+	}
+	return nil
 }
 
 // buildTree fills tree with the verified staged package -- a binary's
@@ -109,9 +185,41 @@ func recordFiles(entries []pkgfmt.Entry, goos string) []RecordFile {
 // setPhase records the job's lifecycle phase.
 func (j *copyJob) setPhase(phase string) {
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	j.progress.Phase = phase
 	j.progress.RateBps = 0
+	j.mu.Unlock()
+	if j.in != nil && j.in.onPhase != nil {
+		j.in.onPhase(j.spec.JobID, phase)
+	}
+}
+
+// pastPull reports whether the job's pull is over (verifying or a later
+// phase): it dials the source no more.
+func (j *copyJob) pastPull() bool {
+	switch j.Report().Phase {
+	case transfer.PhaseVerifying, transfer.PhaseExtracting, transfer.PhaseInstalling, transfer.PhaseScripting:
+		return true
+	}
+	return false
+}
+
+// startScriptLog gives the job its script log (reported from now on).
+func (j *copyJob) startScriptLog() *tailBuffer {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.log = &tailBuffer{}
+	return j.log
+}
+
+// scriptLog is the job's script log tail, "" for a job without a script.
+func (j *copyJob) scriptLog() string {
+	j.mu.Lock()
+	log := j.log
+	j.mu.Unlock()
+	if log == nil {
+		return ""
+	}
+	return log.String()
 }
 
 // recoverTree undoes a tree left by an interrupted earlier run: a model's
@@ -219,10 +327,12 @@ func (in *Installer) extract(ctx context.Context, st *jobState, tree string) err
 	return pkgfmt.Extract(ctx, archive, j.spec.Package.ArchiveFormat, dst, st.entries, pkgfmt.DefaultLimits)
 }
 
-// install renames tree onto the final path. Under installMu it re-checks the
-// final path is absent (an existing one is never overwritten), records the
-// install as pending in the ledger (Begin), creates the parent inside the
-// root, renames, and commits the record (Commit). A failed Begin
+// install renames the tree of a package without an install script onto the
+// final path. Under installMu it re-checks the final path is absent (an
+// existing one is never overwritten), records the install as pending in the
+// ledger (Begin, with the descriptor when the package has one), creates the
+// parent inside the root, renames (moveLocked), and commits the record
+// (Commit). A failed Begin
 // or Commit fails install.record_failed; a failed rename aborts the pending
 // record; a cancel or failed Commit after the rename rolls the tree back into
 // staging (removing a parent it created). It returns the absolute final path.
@@ -232,48 +342,13 @@ func (in *Installer) extract(ctx context.Context, st *jobState, tree string) err
 // it, and admit then reports the job done (committedResult) instead of
 // install.target_exists. The ledger is called under installMu only (never
 // under mu); Begin and Commit validate and write the ledger file but hash
-// nothing.
-func (in *Installer) install(ctx context.Context, st *jobState, tree string, files []RecordFile) (string, error) {
-	j := st.job
-	root := j.root
+// nothing. A scripted package goes through installScripted instead.
+func (in *Installer) install(ctx context.Context, st *jobState, tree string, files []RecordFile, desc *pkgfmt.Descriptor) (string, error) {
 	in.installMu.Lock()
 	defer in.installMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if exists, err := pathExists(root, st.finalRel); err != nil {
-		return "", &Error{Code: CodeIOFailed, Err: errors.New("final path could not be checked")}
-	} else if exists {
-		return "", &Error{Code: CodeTargetExists}
-	}
-	abs := filepath.Join(st.dir, filepath.FromSlash(st.finalRel))
-	m := &finalMove{root: root, led: in.opts.Ledger, jobID: st.id, tree: tree, finalRel: st.finalRel, parent: path.Dir(st.finalRel)}
-	if err := in.beginRecord(st, abs, files); err != nil {
-		return "", err
-	}
-	var err error
-	m.parentExisted, err = pathExists(root, m.parent)
+	m, abs, err := in.moveLocked(ctx, st, tree, files, desc, "")
 	if err != nil {
-		m.abort()
-		return "", &Error{Code: CodeIOFailed, Err: errors.New("final parent could not be checked")}
-	}
-	if err := root.MkdirAll(m.parent, 0o755); err != nil {
-		m.abort()
-		return "", &Error{Code: CodeIOFailed, Err: errors.New("final parent could not be created")}
-	}
-	// On Unix rename(2) would replace an empty directory created since the
-	// check above; on Windows renaming onto an existing directory fails.
-	// Under installMu no other worker (and no delete) can create it.
-	if err := root.Rename(tree, st.finalRel); err != nil {
-		m.abort()
-		m.dropParent()
-		if exists, _ := pathExists(root, st.finalRel); exists {
-			return "", &Error{Code: CodeTargetExists}
-		}
-		return "", &Error{Code: CodeIOFailed, Err: errors.New("the package could not be moved to its final path")}
-	}
-	if in.afterRename != nil {
-		in.afterRename()
+		return "", err
 	}
 	// A cancel that arrived during the rename is honoured: the job is then
 	// reported gone, so nothing may stay at the final path.
@@ -288,9 +363,164 @@ func (in *Installer) install(ctx context.Context, st *jobState, tree string, fil
 	return abs, nil
 }
 
-// beginRecord records the install at abs as pending in the ledger (Begin);
-// without a ledger it does nothing.
-func (in *Installer) beginRecord(st *jobState, abs string, files []RecordFile) error {
+// moveLocked is the rename both install paths share, called under installMu:
+// it re-checks the final path is absent (an existing one is never
+// overwritten), records the install as pending (Begin, with the descriptor
+// and pending phase), creates the parent inside the root and renames tree
+// onto the final path. A failed rename aborts the pending record. It returns
+// the move (for rollback or commit) and the absolute final path.
+func (in *Installer) moveLocked(ctx context.Context, st *jobState, tree string, files []RecordFile, desc *pkgfmt.Descriptor, phase string) (*finalMove, string, error) {
+	root := st.job.root
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if exists, err := pathExists(root, st.finalRel); err != nil {
+		return nil, "", &Error{Code: CodeIOFailed, Err: errors.New("final path could not be checked")}
+	} else if exists {
+		return nil, "", &Error{Code: CodeTargetExists}
+	}
+	abs := filepath.Join(st.dir, filepath.FromSlash(st.finalRel))
+	m := &finalMove{root: root, led: in.opts.Ledger, jobID: st.id, tree: tree, finalRel: st.finalRel, parent: path.Dir(st.finalRel)}
+	if err := in.beginRecord(st, abs, files, desc, phase); err != nil {
+		return nil, "", err
+	}
+	var err error
+	m.parentExisted, err = pathExists(root, m.parent)
+	if err != nil {
+		m.abort()
+		return nil, "", &Error{Code: CodeIOFailed, Err: errors.New("final parent could not be checked")}
+	}
+	if err := root.MkdirAll(m.parent, 0o755); err != nil {
+		m.abort()
+		return nil, "", &Error{Code: CodeIOFailed, Err: errors.New("final parent could not be created")}
+	}
+	// On Unix rename(2) would replace an empty directory created since the
+	// check above; on Windows renaming onto an existing directory fails.
+	// Under installMu no other worker (and no delete) can create it.
+	if err := root.Rename(tree, st.finalRel); err != nil {
+		m.abort()
+		m.dropParent()
+		if exists, _ := pathExists(root, st.finalRel); exists {
+			return nil, "", &Error{Code: CodeTargetExists}
+		}
+		return nil, "", &Error{Code: CodeIOFailed, Err: errors.New("the package could not be moved to its final path")}
+	}
+	if in.afterRename != nil {
+		in.afterRename()
+	}
+	return m, abs, nil
+}
+
+// installScripted installs a binary whose descriptor names an install script
+// (checkScriptAllowed passed). The script must run at the final path (a venv
+// bakes absolute paths into what it creates), so the order is:
+//
+//  1. Begin with Phase PhaseScripting and the descriptor, then rename the
+//     tree onto the final path (moveLocked, under installMu);
+//  2. report phase scripting and run the script there (runScript), without
+//     installMu: it may run for hours;
+//  3. Seal the tree, then take its snapshot (sealing changes ctime, so a
+//     snapshot taken before it would leave every cached hash stale) and
+//     require every entry point to be an executable regular file of it;
+//  4. SetSnapshot, then Commit (under installMu).
+//
+// Any failure, a timeout or a cancel from step 2 on removes the tree at the
+// final path and aborts the pending record (discardScripted). A crash in
+// steps 2 to 4 leaves the pending scripting record: the next OpenLedger
+// removes the tree and the job reports install.script_interrupted. It
+// returns the absolute final path and the snapshot digest.
+func (in *Installer) installScripted(ctx context.Context, st *jobState, tree string, files []RecordFile, desc pkgfmt.Descriptor) (abs, digest string, err error) {
+	in.installMu.Lock()
+	m, abs, err := in.moveLocked(ctx, st, tree, files, &desc, PhaseScripting)
+	in.installMu.Unlock()
+	if err != nil {
+		return "", "", err
+	}
+	log := st.job.startScriptLog()
+	st.job.setPhase(transfer.PhaseScripting)
+	digest, err = in.scriptAndSnapshot(ctx, st, abs, desc, log)
+	if err != nil {
+		in.discardScripted(m, abs)
+		return "", "", err
+	}
+	return abs, digest, nil
+}
+
+// scriptAndSnapshot runs steps 2 to 4 of installScripted and returns the
+// snapshot digest.
+func (in *Installer) scriptAndSnapshot(ctx context.Context, st *jobState, abs string, desc pkgfmt.Descriptor, log *tailBuffer) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	pkg := st.job.spec.Package
+	err := runScript(ctx, scriptRun{
+		Dir:     abs,
+		Script:  "./" + desc.InstallScript, // never read as an option of sh
+		Env:     scriptEnv(abs, pkg.Name, pkg.Version, desc.Platform),
+		Timeout: in.opts.ScriptTimeout,
+		Log:     log,
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := Seal(abs); err != nil {
+		return "", &Error{Code: CodeIOFailed, Err: errors.New("the installed package could not be sealed")}
+	}
+	entries, err := TakeSnapshot(abs)
+	switch {
+	case errors.Is(err, ErrSnapshotTooLarge):
+		return "", &Error{Code: CodeSnapshotTooLarge}
+	case errors.Is(err, ErrInstalledUnexpectedFile):
+		// A special file, or the package directory replaced by something
+		// else: the script left a tree that cannot be installed.
+		return "", &Error{Code: CodeScriptFailed, Err: errors.New("the script left an unsupported file in the package")}
+	case err != nil:
+		return "", &Error{Code: CodeIOFailed, Err: errors.New("the installed package could not be snapshotted")}
+	}
+	for _, ep := range desc.Entrypoints {
+		if _, ok := snapshotEntryPoint(entries, ep); !ok {
+			return "", &Error{Code: CodeEntrypointMissing}
+		}
+	}
+	led := in.opts.Ledger
+	if err := led.SetSnapshot(st.id, entries); err != nil {
+		return "", &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
+	}
+	in.installMu.Lock()
+	defer in.installMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := led.Commit(st.id); err != nil {
+		return "", &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
+	}
+	return SnapshotDigest(entries), nil
+}
+
+// discardScripted undoes a scripted install that did not commit: the tree at
+// the final path is unsealed and removed, then the pending record aborted
+// and a parent the install created removed. When the tree cannot be removed
+// entirely, the pending scripting record stays, so the next OpenLedger
+// removes what is left.
+func (in *Installer) discardScripted(m *finalMove, abs string) {
+	in.installMu.Lock()
+	defer in.installMu.Unlock()
+	_ = Unseal(abs) // best effort; a never-sealed tree needs nothing
+	_ = m.root.RemoveAll(m.finalRel)
+	if left, err := pathExists(m.root, m.finalRel); left || err != nil {
+		return
+	}
+	m.abort()
+	m.dropParent()
+}
+
+// beginRecord records the install at abs as pending in the ledger (Begin),
+// with the package's descriptor (nil: none) and pending phase ("" or
+// PhaseScripting); without a ledger it does nothing.
+func (in *Installer) beginRecord(st *jobState, abs string, files []RecordFile, desc *pkgfmt.Descriptor, phase string) error {
 	led := in.opts.Ledger
 	if led == nil {
 		return nil
@@ -305,6 +535,7 @@ func (in *Installer) beginRecord(st *jobState, abs string, files []RecordFile) e
 		JobID: st.id, PackageID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category,
 		Name: pkg.Name, Version: pkg.Version, Digest: pkgfmt.PackageDigest(digests),
 		Path: abs, Files: files, InstalledAt: in.opts.Now(),
+		Descriptor: desc, Phase: phase,
 	}
 	if err := led.Begin(rec); err != nil {
 		return &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}

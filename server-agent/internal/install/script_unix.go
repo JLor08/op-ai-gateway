@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+//go:build unix
+
+package install
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"syscall"
+	"time"
+)
+
+// scriptShell runs every install script.
+const scriptShell = "/bin/sh"
+
+// scriptKillGrace is how long a script's process group has between SIGTERM
+// and SIGKILL.
+const scriptKillGrace = 5 * time.Second
+
+// scriptDrain bounds how long the log is still read after the script's
+// process group was killed: a process that left the group (setsid) may hold
+// the pipe open.
+const scriptDrain = 2 * time.Second
+
+// defaultIsRoot reports whether the agent runs as uid 0.
+func defaultIsRoot() bool { return os.Geteuid() == 0 }
+
+// NativeScriptsSupported reports whether this agent may run install scripts
+// natively: never as uid 0.
+func NativeScriptsSupported() bool { return !defaultIsRoot() }
+
+// runScript runs r.Script with sh in its own process group. It returns nil
+// for a zero exit, ctx's error when ctx ended, CodeScriptTimeout after
+// r.Timeout and CodeScriptFailed for anything else. On a cancel or timeout
+// the group gets SIGTERM and, scriptKillGrace later, SIGKILL; after the
+// script ended, whatever of its group is left is killed too, so nothing
+// keeps writing to the tree.
+func runScript(ctx context.Context, r scriptRun) error {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return &Error{Code: CodeScriptFailed, Err: errors.New("the script log could not be opened")}
+	}
+	// An *os.File as stdout and stderr: Wait returns when the shell exits,
+	// not when every process that inherited the pipe closed it.
+	cmd := exec.Command(scriptShell, r.Script)
+	cmd.Dir, cmd.Env = r.Dir, r.Env
+	cmd.Stdout, cmd.Stderr = pw, pw
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return &Error{Code: CodeScriptFailed, Err: errors.New("the script could not be started")}
+	}
+	_ = pw.Close()
+	pgid := cmd.Process.Pid
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		_, _ = io.Copy(r.Log, pr)
+	}()
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	timer := time.NewTimer(r.Timeout)
+	defer timer.Stop()
+	var waitErr, stopErr error
+	select {
+	case waitErr = <-exited:
+	case <-ctx.Done():
+		stopErr = ctx.Err()
+		waitErr = stopGroup(pgid, exited)
+	case <-timer.C:
+		stopErr = &Error{Code: CodeScriptTimeout}
+		waitErr = stopGroup(pgid, exited)
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL) // whatever of the group is left
+	select {
+	case <-drained:
+	case <-time.After(scriptDrain):
+	}
+	_ = pr.Close()
+	<-drained
+	switch {
+	case stopErr != nil:
+		return stopErr
+	case waitErr != nil:
+		return &Error{Code: CodeScriptFailed, Err: errors.New("the script exited unsuccessfully")}
+	}
+	return nil
+}
+
+// stopGroup sends the process group SIGTERM, then SIGKILL after
+// scriptKillGrace, and returns the shell's exit.
+func stopGroup(pgid int, exited <-chan error) error {
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	grace := time.NewTimer(scriptKillGrace)
+	defer grace.Stop()
+	select {
+	case err := <-exited:
+		return err
+	case <-grace.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		return <-exited
+	}
+}

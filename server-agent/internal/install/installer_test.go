@@ -963,3 +963,31 @@ func TestCapsReportEffectiveInstalledOptIn(t *testing.T) {
 		in.Close()
 	}
 }
+
+// TestCapsReportScriptSettings: Caps carries the platform as configured and
+// allow_scripts only while scripts can run (opt-in on, a binaries dir, and
+// not running as uid 0).
+func TestCapsReportScriptSettings(t *testing.T) {
+	base := t.TempDir()
+	notRoot := func() bool { return false }
+	for name, c := range map[string]struct {
+		opts Options
+		want bool
+	}{
+		"on with binaries dir":    {Options{BinariesDir: filepath.Join(base, "b1"), AllowScripts: true, IsRoot: notRoot}, true},
+		"off":                     {Options{BinariesDir: filepath.Join(base, "b2"), IsRoot: notRoot}, false},
+		"on with models dir only": {Options{ModelsDir: filepath.Join(base, "m1"), AllowScripts: true, IsRoot: notRoot}, false},
+		"on as root":              {Options{BinariesDir: filepath.Join(base, "b3"), AllowScripts: true, IsRoot: func() bool { return true }}, false},
+	} {
+		c.opts.Platform = pkgfmt.PlatformLinuxX8664
+		in, err := New(c.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caps := in.Caps()
+		if caps.AllowScripts != c.want || caps.Platform != pkgfmt.PlatformLinuxX8664 {
+			t.Errorf("%s: caps = %+v, want allow_scripts %v", name, caps, c.want)
+		}
+		in.Close()
+	}
+}

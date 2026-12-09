@@ -294,6 +294,16 @@ type Config struct {
 	StorageModelsDir   string
 	InstallBinariesDir string
 	InstallModelsDir   string
+	// InstallAllowScripts is the operator's opt-in for install scripts: a
+	// binary package whose op-package.json names one is installed only while
+	// it is on, and the script then runs at the package's final path (never
+	// as uid 0: the agent refuses scripts while it runs as root). Off (the
+	// default) refuses every scripted package. Same operator-only provenance
+	// as the runtime allowlists: file or environment only, no flag form.
+	InstallAllowScripts bool
+	// InstallScriptTimeout bounds one install script's run (default 2h,
+	// 1m..24h). File or environment only, no flag form.
+	InstallScriptTimeout time.Duration
 	// StorageListen is the bind host of the storage-server listener (empty =
 	// derive it like the runtime router: the leaf's SAN, else all
 	// interfaces with a warning).
@@ -557,10 +567,13 @@ type fileConfig struct {
 	StorageModelsDir   string `json:"storage_models_dir"`
 	InstallBinariesDir string `json:"install_binaries_dir"`
 	InstallModelsDir   string `json:"install_models_dir"`
-	StorageListen      string `json:"storage_listen"`
-	StorageListenPort  *int   `json:"storage_listen_port"`
-	StorageHFTokenEnv  string `json:"storage_hf_token_env"`
-	StorageHFEndpoint  string `json:"storage_hf_endpoint"`
+	// InstallAllowScripts: a pointer bool so env > file > default works.
+	InstallAllowScripts  *bool  `json:"install_allow_scripts"`
+	InstallScriptTimeout string `json:"install_script_timeout"`
+	StorageListen        string `json:"storage_listen"`
+	StorageListenPort    *int   `json:"storage_listen_port"`
+	StorageHFTokenEnv    string `json:"storage_hf_token_env"`
+	StorageHFEndpoint    string `json:"storage_hf_endpoint"`
 
 	StorageMaxConcurrentTransfers *int   `json:"storage_max_concurrent_transfers"`
 	StorageMaxTransferMbps        int    `json:"storage_max_transfer_mbps"`
@@ -664,6 +677,11 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 
+	installScriptTimeout, err := resolveInstallScriptTimeout(getenv("OP_AGENT_INSTALL_SCRIPT_TIMEOUT"), file.InstallScriptTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+
 	helperSocketPath, helperSocketWarnings := resolveHelperSocket(strings.TrimSpace(resolveStr("helper-socket", *helperSocket, "OP_AGENT_HELPER_SOCKET", file.HelperSocket)))
 
 	cfg := Config{
@@ -707,6 +725,8 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		StorageModelsDir:              resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
 		InstallBinariesDir:            resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
 		InstallModelsDir:              resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
+		InstallAllowScripts:           resolveBool(false, false, getenv("OP_AGENT_INSTALL_ALLOW_SCRIPTS"), file.InstallAllowScripts),
+		InstallScriptTimeout:          installScriptTimeout,
 		StorageListen:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_LISTEN"), file.StorageListen),
 		StorageListenPort:             resolveOptInt(getenv("OP_AGENT_STORAGE_LISTEN_PORT"), file.StorageListenPort, DefaultStorageListenPort),
 		StorageHFTokenEnv:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_TOKEN_ENV"), file.StorageHFTokenEnv),
@@ -1328,6 +1348,34 @@ const (
 	DefaultStorageHFEndpoint             = "https://huggingface.co"
 	DefaultStorageMaxConcurrentTransfers = 2
 )
+
+// The install_script_timeout default and range.
+const (
+	DefaultInstallScriptTimeout = 2 * time.Hour
+	minInstallScriptTimeout     = time.Minute
+	maxInstallScriptTimeout     = 24 * time.Hour
+)
+
+// resolveInstallScriptTimeout applies env > file > DefaultInstallScriptTimeout
+// to install_script_timeout. A value that does not parse as a Go duration, or
+// lies outside 1m..24h, is a startup error.
+func resolveInstallScriptTimeout(envVal, fileVal string) (time.Duration, error) {
+	raw := strings.TrimSpace(envVal)
+	if raw == "" {
+		raw = strings.TrimSpace(fileVal)
+	}
+	if raw == "" {
+		return DefaultInstallScriptTimeout, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid install_script_timeout %q: %w", raw, err)
+	}
+	if d < minInstallScriptTimeout || d > maxInstallScriptTimeout {
+		return 0, fmt.Errorf("install_script_timeout must be 1m..24h, got %q", raw)
+	}
+	return d, nil
+}
 
 var storageHFTokenEnvRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 

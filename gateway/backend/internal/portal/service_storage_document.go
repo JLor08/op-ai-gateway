@@ -409,7 +409,7 @@ func (s *Service) storageTargetStatus(ctx context.Context, srv routing.AIServer)
 // ValidTransferPhase reports whether p is a job phase an agent may report.
 func ValidTransferPhase(p string) bool {
 	switch p {
-	case "queued", "transferring", "verifying", "extracting", "installing", transferPhaseDone, transferPhaseFailed, transferPhaseCancelled:
+	case "queued", "transferring", "verifying", "extracting", "installing", "scripting", transferPhaseDone, transferPhaseFailed, transferPhaseCancelled:
 		return true
 	}
 	return false

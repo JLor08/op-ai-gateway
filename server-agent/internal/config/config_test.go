@@ -1524,6 +1524,9 @@ func TestGeneratedAgentConfigLoadsToDocumentedDefaults(t *testing.T) {
 	if cfg.Verbose {
 		t.Error("Verbose = true, want false")
 	}
+	if cfg.InstallAllowScripts || cfg.InstallScriptTimeout != 2*time.Hour {
+		t.Errorf("InstallAllowScripts/InstallScriptTimeout = %v/%v, want false/2h", cfg.InstallAllowScripts, cfg.InstallScriptTimeout)
+	}
 }
 
 // TestGeneratedAgentConfigFixtureHonoursAnExplicitRouterBind is the other half
@@ -2800,6 +2803,50 @@ func TestLedgerPathMustBeAbsoluteWithInstallDir(t *testing.T) {
 		c.InstallBinariesDir = filepath.Join(root, "state")
 		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "lies inside install_binaries_dir") {
 			t.Fatalf("case-folded: %v", err)
+		}
+	}
+}
+
+// TestInstallScriptSettings pins install_allow_scripts (env > file >
+// default false, no flag form) and install_script_timeout (env > file >
+// default 2h, range 1m..24h, an unparsable or out-of-range value fails
+// startup).
+func TestInstallScriptSettings(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noenv := func(string) string { return "" }
+	envOf := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+
+	cfg, err := Load(base, noenv)
+	if err != nil || cfg.InstallAllowScripts || cfg.InstallScriptTimeout != 2*time.Hour {
+		t.Fatalf("defaults = %v / %v (err %v), want false / 2h", cfg.InstallAllowScripts, cfg.InstallScriptTimeout, err)
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","install_allow_scripts":true,"install_script_timeout":"90m"}`)
+	cfg, err = Load([]string{"-config", path}, noenv)
+	if err != nil || !cfg.InstallAllowScripts || cfg.InstallScriptTimeout != 90*time.Minute {
+		t.Fatalf("file = %v / %v (err %v), want true / 90m", cfg.InstallAllowScripts, cfg.InstallScriptTimeout, err)
+	}
+	cfg, err = Load([]string{"-config", path}, envOf(map[string]string{
+		"OP_AGENT_INSTALL_ALLOW_SCRIPTS":  "false",
+		"OP_AGENT_INSTALL_SCRIPT_TIMEOUT": "3h",
+	}))
+	if err != nil || cfg.InstallAllowScripts || cfg.InstallScriptTimeout != 3*time.Hour {
+		t.Fatalf("env over file = %v / %v (err %v), want false / 3h", cfg.InstallAllowScripts, cfg.InstallScriptTimeout, err)
+	}
+	for _, bad := range []string{"30s", "59s", "24h1s", "48h", "soon", "-1h", "0"} {
+		if _, err := Load(base, envOf(map[string]string{"OP_AGENT_INSTALL_SCRIPT_TIMEOUT": bad})); err == nil {
+			t.Errorf("install_script_timeout %q was accepted, want a startup error", bad)
+		}
+	}
+	for _, ok := range []string{"1m", "24h"} {
+		if _, err := Load(base, envOf(map[string]string{"OP_AGENT_INSTALL_SCRIPT_TIMEOUT": ok})); err != nil {
+			t.Errorf("install_script_timeout %q refused: %v", ok, err)
+		}
+	}
+	for _, flagForm := range []string{"-install-allow-scripts", "-install-script-timeout=1h"} {
+		if _, err := Load(append(base, flagForm), noenv); err == nil {
+			t.Errorf("flag %s was accepted; the settings are file or environment only", flagForm)
 		}
 	}
 }

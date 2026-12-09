@@ -33,9 +33,12 @@ const (
 	PhaseVerifying    = "verifying"
 	PhaseExtracting   = "extracting"
 	PhaseInstalling   = "installing"
-	PhaseDone         = "done"
-	PhaseFailed       = "failed"
-	PhaseCancelled    = "cancelled"
+	// PhaseScripting: a binary package's install script runs at its final
+	// path (after installing, before done).
+	PhaseScripting = "scripting"
+	PhaseDone      = "done"
+	PhaseFailed    = "failed"
+	PhaseCancelled = "cancelled"
 )
 
 // Document is the whole desired state for one agent. Storage is present for a
@@ -185,6 +188,10 @@ type JobReport struct {
 	ErrorCode    string     `json:"error_code,omitempty"`
 	ErrorMessage string     `json:"error_message,omitempty"`
 	Result       *JobResult `json:"result,omitempty"`
+	// ScriptLog is the tail (at most 16 KiB of UTF-8) of a scripted install's
+	// stdout and stderr, sent with every report while the script runs and
+	// with the job's outcome. It is the one free-text field of a report.
+	ScriptLog string `json:"script_log,omitempty"`
 }
 
 // JobResult is what a finished job produced. Entries is the marshalled
@@ -196,6 +203,9 @@ type JobResult struct {
 	Path          string          `json:"path,omitempty"`
 	// Descriptor is the op-package.json of a binary archive that has one.
 	Descriptor *pkgfmt.Descriptor `json:"descriptor,omitempty"`
+	// SnapshotDigest is the digest over the sealed tree of a scripted
+	// install (the install ledger's snapshot of it).
+	SnapshotDigest string `json:"snapshot_digest,omitempty"`
 }
 
 // HFListResult is the outcome of one HFListRequest.

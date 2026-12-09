@@ -1205,3 +1205,15 @@ func TestDeleteRefusedByBusyJobCancelsNoCopies(t *testing.T) {
 		t.Fatalf("the refused delete cancelled the copy: %s", j.State)
 	}
 }
+
+// TestValidTransferPhaseScripting: an agent running a package's install
+// script reports phase scripting; the gateway must accept it, or a long
+// script's progress would be dropped and the job look silent.
+func TestValidTransferPhaseScripting(t *testing.T) {
+	if !ValidTransferPhase("scripting") {
+		t.Fatal("scripting is refused")
+	}
+	if ValidTransferPhase("bogus") {
+		t.Fatal("an unknown phase is accepted")
+	}
+}

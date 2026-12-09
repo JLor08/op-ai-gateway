@@ -615,8 +615,8 @@ func TestFeaturesDeclareRuntimeStop(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_stop") {
 		t.Fatal("FeatureNames() does not carry runtime_stop, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.28.0" {
-		t.Fatalf("Version = %q, want 0.28.0; runtime_stop keeps Since 0.17.0", Version)
+	if Version != "0.29.0" {
+		t.Fatalf("Version = %q, want 0.29.0; runtime_stop keeps Since 0.17.0", Version)
 	}
 }
 
@@ -639,8 +639,8 @@ func TestFeaturesDeclareRPCCluster(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "rpc_cluster") {
 		t.Fatal("FeatureNames() does not carry rpc_cluster")
 	}
-	if Version != "0.28.0" {
-		t.Fatalf("Version = %q, want 0.28.0; rpc_cluster keeps Since 0.18.0", Version)
+	if Version != "0.29.0" {
+		t.Fatalf("Version = %q, want 0.29.0; rpc_cluster keeps Since 0.18.0", Version)
 	}
 }
 
@@ -696,8 +696,8 @@ func TestFeaturesDeclareRealtimeProxy(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "realtime_proxy") {
 		t.Fatal("FeatureNames() does not carry realtime_proxy, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.28.0" {
-		t.Fatalf("Version = %q, want 0.28.0; realtime_proxy keeps Since 0.20.0", Version)
+	if Version != "0.29.0" {
+		t.Fatalf("Version = %q, want 0.29.0; realtime_proxy keeps Since 0.20.0", Version)
 	}
 }
 
@@ -725,8 +725,8 @@ func TestFeaturesDeclareStrataFlags(t *testing.T) {
 			t.Fatalf("FeatureNames() does not carry %s", name)
 		}
 	}
-	if Version != "0.28.0" {
-		t.Fatalf("Version = %q, want 0.28.0", Version)
+	if Version != "0.29.0" {
+		t.Fatalf("Version = %q, want 0.29.0", Version)
 	}
 }
 
@@ -758,8 +758,8 @@ func TestAgentFeaturesDeclaresRuntimeLogFiles(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_log_files") {
 		t.Fatal("FeatureNames() does not carry runtime_log_files, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.28.0" {
-		t.Fatalf("Version = %q, want 0.28.0", Version)
+	if Version != "0.29.0" {
+		t.Fatalf("Version = %q, want 0.29.0", Version)
 	}
 }
 
@@ -855,4 +855,28 @@ func TestFeaturesDeclareRuntimeInstalledBinaries(t *testing.T) {
 		}
 	}
 	t.Fatal("Features does not declare runtime_installed_binaries")
+}
+
+// TestFeaturesDeclareInstallScripts pins install_scripts: the agent runs a
+// binary package's install script at the final path, seals and snapshots the
+// tree. Its Since is the install-packages bump, 0.29.0.
+func TestFeaturesDeclareInstallScripts(t *testing.T) {
+	if FeatureInstallScripts != "install_scripts" {
+		t.Fatalf("FeatureInstallScripts = %q, want the wire literal install_scripts", FeatureInstallScripts)
+	}
+	for _, f := range Features {
+		if f.Name == FeatureInstallScripts {
+			if f.Since != "0.29.0" || sinceInstallPackages != "0.29.0" {
+				t.Fatalf("install_scripts Since = %q, want 0.29.0", f.Since)
+			}
+			if !slices.Contains(FeatureNames(), FeatureInstallScripts) {
+				t.Fatal("FeatureNames() does not carry install_scripts")
+			}
+			if Version != "0.29.0" {
+				t.Fatalf("Version = %q, want 0.29.0", Version)
+			}
+			return
+		}
+	}
+	t.Fatal("Features does not declare install_scripts")
 }

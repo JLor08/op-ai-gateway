@@ -161,6 +161,13 @@ type InstallCaps struct {
 	// portal can say whether installed binaries may run here; the gateway can
 	// never change it.
 	AllowInstalledBinaries bool `json:"allow_installed_binaries"`
+	// Platform is this host's package platform (linux-x86_64, linux-aarch64,
+	// darwin-arm64 or windows-x86_64), empty when the host is none of them.
+	Platform string `json:"platform,omitempty"`
+	// AllowScripts is the effective install_allow_scripts opt-in: on, a
+	// binaries dir configured, and the agent not running as uid 0 (natively
+	// it never runs a script as root; never on Windows).
+	AllowScripts bool `json:"allow_scripts,omitempty"`
 }
 
 // StoragePackageInventory lists the files of one package found on disk.
