@@ -167,7 +167,8 @@ before the script runs:
    - network is allowed;
    - limits: `install_script_timeout` and the job's cancel. A non-zero exit, a timeout or a
      cancel fails the job (`install.script_failed`, `install.script_timeout`, `cancelled`).
-6. **Snapshot:** walk the final path without following links and record every entry: relative
+6. **Seal** first (ruling while planning: sealing changes ctime, so sealing after the snapshot
+   would leave every cached hash stale), then **snapshot:** walk the final path without following links and record every entry: relative
    path, kind (file, directory, symlink), size, SHA-256 for files, link target for symlinks, and
    mode. The tree check of SS §18 is relaxed for snapshot packages only:
    - **symlinks are allowed and recorded with their target.** A venv needs them, for example
@@ -176,7 +177,7 @@ before the script runs:
    - special files still refuse;
    - every entry point must exist as a regular, executable file in the snapshot, or the job fails
      with `install.entrypoint_missing`.
-7. **Seal:** remove write permission from every file and directory in the tree (owner too).
+7. Sealing removes write permission from every file and directory in the tree (owner too).
 8. **Commit** the record. It now holds the archive files, the descriptor, the snapshot and the
    **snapshot digest** (a `pkgfmt`-style digest over the snapshot entries). Report `done` with the
    snapshot digest.
@@ -191,6 +192,11 @@ record without the `scripting` phase reconciles as today.
 Packages without a script follow today's flow unchanged, natively and in WSL.
 
 ### 5.4 The WSL helper
+
+**Staging stays native** (ruling while planning): a WSL copy of a kind requires the agent's native
+install directory of that kind; the pull, its reservation and its resume run there as today, and
+the verified bytes are then streamed into the distro. Snapshots are stored beside the ledger,
+one file per record, with their digest in the record.
 
 The helper is the Linux build of `op-ai-server-agent`, run as `op-ai-server-agent install-helper
 <cmd>`. It holds no state; the ledger stays on the Windows side. That is bookkeeping, not a
