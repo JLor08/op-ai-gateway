@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
@@ -13,8 +15,9 @@ import (
 
 // The per-source index is an append-only journal at index/<source>.jsonl:
 // one JSON record per line, "put" (the full entry) or "del". Every append is
-// fsynced. Replay stops at the first record that does not parse, which is
-// where a crash tore the last append. The journal is compacted to one put per
+// fsynced. Replay skips (and logs) every line that is not a valid record: a
+// crash tears at most the last append, and a corrupt record costs only its
+// own entry. The journal is compacted to one put per
 // entry at Open, at Close and when it grows well past the entry count;
 // compaction writes a temp file, fsyncs it and renames it over the journal.
 
@@ -128,44 +131,71 @@ func (s *Store) loadIndexes() error {
 	return nil
 }
 
-// replay applies src's journal to src.entries, stopping at the first record
-// that does not parse.
+// replay applies src's journal to src.entries, skipping lines that are not
+// valid records.
 func (s *Store) replay(src *sourceIndex) error {
 	f, err := openRegular(s.root, journalPath(src.name))
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), maxRecord)
-	for sc.Scan() {
-		var r record
-		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
-			return nil // torn tail
-		}
-		switch r.Op {
-		case opPut:
-			e, ok := r.entry(src.name)
-			if !ok {
-				return nil
+	rd := bufio.NewReader(f)
+	skipped := 0
+	for {
+		line, err := rd.ReadBytes('\n')
+		if len(bytes.TrimSpace(line)) > 0 {
+			if applyRecord(src, line) {
+				src.records++
+			} else {
+				skipped++
 			}
-			src.entries[e.Key] = e
-		case opDel:
-			delete(src.entries, r.Key)
-		default:
-			return nil
 		}
-		src.records++
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
 	}
-	if err := sc.Err(); err != nil && !errors.Is(err, bufio.ErrTooLong) {
-		return err
+	if skipped > 0 {
+		s.skipped += skipped
+		slog.Warn("mirror store: skipped corrupt index records", "source", src.name, "records", skipped)
 	}
 	return nil
 }
 
+// applyRecord applies one journal line to src and reports whether it was a
+// valid record. A line that is not (a torn tail, a corrupt record) is skipped;
+// a blob only it named becomes an orphan and is deleted, never adopted.
+func applyRecord(src *sourceIndex, line []byte) bool {
+	if len(line) > maxRecord {
+		return false
+	}
+	var r record
+	if err := json.Unmarshal(line, &r); err != nil {
+		return false
+	}
+	switch r.Op {
+	case opPut:
+		e, ok := r.entry(src.name)
+		if !ok {
+			return false
+		}
+		src.entries[e.Key] = e
+	case opDel:
+		if r.Key == "" {
+			return false
+		}
+		delete(src.entries, r.Key)
+	default:
+		return false
+	}
+	return true
+}
+
 // appendRecords appends recs to src's journal and fsyncs it. If the append
 // fails, the journal is rewritten from memory (which the caller has not
-// changed yet), so a torn record never hides later appends. Called with s.mu
+// changed yet), so the half-written record is not left behind. Called with s.mu
 // held.
 func (s *Store) appendRecords(src *sourceIndex, recs ...record) error {
 	var buf bytes.Buffer

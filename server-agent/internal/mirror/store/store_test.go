@@ -346,7 +346,7 @@ func TestStoreLRUSkipsOpenReaders(t *testing.T) {
 	put(t, s, "pypi", "files/c.whl", KindArtifact, payload(100, 'c'), OriginOnDemand)
 
 	// Opening a touches it, so make it the oldest again afterwards by reading
-	// b and c too; the open reader alone must keep a.
+	// b and c too; the open Blob's pin alone must keep a.
 	f, err := s.OpenBlob(a)
 	if err != nil {
 		t.Fatalf("OpenBlob: %v", err)
@@ -367,8 +367,18 @@ func TestStoreLRUSkipsOpenReaders(t *testing.T) {
 		t.Fatalf("open reader read %d bytes, %v", len(b), err)
 	}
 
-	// Once the reader is closed, a is the least recently used entry again.
-	f.Close()
+	// Close releases the pin, exactly once: a second Close is a no-op and
+	// must not release a pin it does not hold.
+	if err := f.Close(); err != nil {
+		t.Fatalf("Blob.Close: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("second Blob.Close: %v", err)
+	}
+	if n := s.pins[a.SHA256]; n != 0 {
+		t.Fatalf("pins after Close = %d, want 0", n)
+	}
+	// Now a is the least recently used evictable entry again.
 	put(t, s, "pypi", "files/e.whl", KindArtifact, payload(100, 'e'), OriginOnDemand)
 	if _, ok := s.Lookup("pypi", "files/a.whl"); ok {
 		t.Fatal("a was not evicted after its reader closed")
@@ -500,4 +510,49 @@ func TestStoreDeletePrefix(t *testing.T) {
 	if u := s2.Usage()["pytorch"]; u.Entries != 1 {
 		t.Fatalf("pytorch Usage = %+v", u)
 	}
+}
+
+func TestStoreSkipsCorruptJournalRecord(t *testing.T) {
+	dir := t.TempDir()
+	clock := newClock()
+	s := openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	e1 := put(t, s, "pypi", "files/1.whl", KindArtifact, []byte("one"), OriginOnDemand)
+	e2 := put(t, s, "pypi", "files/2.whl", KindArtifact, []byte("two"), OriginOnDemand)
+	e3 := put(t, s, "pypi", "files/3.whl", KindArtifact, []byte("three"), OriginOnDemand)
+	if err := s.Close(); err != nil { // compacts: one line per entry, in key order
+		t.Fatalf("Close: %v", err)
+	}
+
+	journal := filepath.Join(dir, "index", "pypi.jsonl")
+	raw, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+	if len(lines) != 3 || !bytes.Contains(lines[1], []byte(`"files/2.whl"`)) {
+		t.Fatalf("test setup: journal lines = %q", lines)
+	}
+	lines[1] = []byte(`{"op":"put","key":"files/2.whl","sha256":"#corrupt#`)
+	if err := os.WriteFile(journal, append(bytes.Join(lines, []byte("\n")), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s2 := openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	defer s2.Close()
+	if s2.skipped != 1 {
+		t.Fatalf("skipped records = %d, want 1", s2.skipped)
+	}
+	for _, e := range []Entry{e1, e3} {
+		got, ok := s2.Lookup("pypi", e.Key)
+		if !ok {
+			t.Fatalf("%s after the corrupt record was dropped", e.Key)
+		}
+		if b := readBlob(t, s2, got); b == nil || got.SHA256 != e.SHA256 {
+			t.Fatalf("%s blob not kept", e.Key)
+		}
+	}
+	if _, ok := s2.Lookup("pypi", "files/2.whl"); ok {
+		t.Fatal("the entry of the corrupt record survived")
+	}
+	assertGone(t, blobFile(dir, e2.SHA256))
 }

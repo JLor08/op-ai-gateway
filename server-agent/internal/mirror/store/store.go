@@ -111,7 +111,8 @@ type Store struct {
 	blobs     map[string]*blobRef // by hash
 	blobBytes int64               // sum of the sizes of all blobs on disk
 	reserved  int64               // bytes reserved by unfinished writers
-	readers   map[string][]*os.File
+	pins      map[string]int      // open Blobs per hash; a pinned blob's entries are never evicted
+	skipped   int                 // corrupt journal records skipped by Open
 }
 
 // blobRef counts the entries (across all sources) naming one blob.
@@ -144,7 +145,7 @@ func Open(dir string, o Options) (*Store, error) {
 		opts:    o,
 		sources: map[string]*sourceIndex{},
 		blobs:   map[string]*blobRef{},
-		readers: map[string][]*os.File{},
+		pins:    map[string]int{},
 	}
 	if err := s.recover(); err != nil {
 		s.closeJournals()
@@ -255,10 +256,30 @@ func (s *Store) Lookup(source, key string) (Entry, bool) {
 	return e.clone(), true
 }
 
+// Blob is an open blob. While it is open, retention never evicts the entries
+// naming it; Close releases that pin.
+type Blob struct {
+	*os.File
+	s    *Store
+	sum  string
+	once sync.Once
+}
+
+// Close closes the file and releases the eviction pin. Only the first call
+// does anything; later calls return nil.
+func (b *Blob) Close() error {
+	var err error
+	b.once.Do(func() {
+		err = b.File.Close()
+		b.s.unpin(b.sum)
+	})
+	return err
+}
+
 // OpenBlob opens the blob of e for reading and touches the entry's
-// LastAccess. The entry must still name that blob. While the returned file is
-// open, retention never evicts the entry.
-func (s *Store) OpenBlob(e Entry) (*os.File, error) {
+// LastAccess. The entry must still name that blob. The caller must Close the
+// returned Blob; until then retention never evicts the entry.
+func (s *Store) OpenBlob(e Entry) (*Blob, error) {
 	if !validSource(e.Source) || !validHash(e.SHA256) {
 		return nil, errInvalidName
 	}
@@ -279,10 +300,10 @@ func (s *Store) OpenBlob(e Entry) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.addReader(cur.SHA256, f)
+	s.pins[cur.SHA256]++
 	cur.LastAccess = s.opts.Now()
 	src.dirty = true
-	return f, nil
+	return &Blob{File: f, s: s, sum: cur.SHA256}, nil
 }
 
 // Begin starts writing the content for key in source into a temp file.
@@ -546,6 +567,15 @@ func (s *Store) Close() error {
 	return errors.Join(errs...)
 }
 
+// unpin releases one Blob's pin on blob sum.
+func (s *Store) unpin(sum string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pins[sum]--; s.pins[sum] <= 0 {
+		delete(s.pins, sum)
+	}
+}
+
 // unref drops one reference to a blob and deletes the blob with its last
 // reference. Called with s.mu held.
 func (s *Store) unref(sum string) {
@@ -557,7 +587,6 @@ func (s *Store) unref(sum string) {
 		return
 	}
 	delete(s.blobs, sum)
-	delete(s.readers, sum)
 	s.blobBytes -= b.size
 	_ = s.root.Remove(blobPath(sum))
 }

@@ -1,17 +1,10 @@
 package store
 
-import (
-	"os"
-	"sort"
-)
+import "sort"
 
 const (
 	modeKeep = "keep"
 	modeLRU  = "lru"
-
-	// readerPruneAt is the number of tracked hashes past which OpenBlob drops
-	// every closed reader, bounding the tracking map.
-	readerPruneAt = 1024
 )
 
 // limit returns the effective byte limit, min(Retention().MaxBytes,
@@ -49,7 +42,7 @@ func (s *Store) reserve(n int64) error {
 // evictTo evicts least-recently-used entries until blobBytes+reserved <=
 // target and reports whether it got there. It evicts nothing when even
 // evicting every candidate would not reach the target. Candidates are
-// KindArtifact entries without an open reader: on-demand and sync entries
+// KindArtifact entries whose blob no open Blob pins: on-demand and sync entries
 // first, prefill entries last, each by LastAccess. Called with s.mu held.
 func (s *Store) evictTo(target int64) bool {
 	used := s.blobBytes + s.reserved
@@ -94,7 +87,7 @@ func (s *Store) evictionCandidates() []*Entry {
 	var cands []*Entry
 	for _, src := range s.sources {
 		for _, e := range src.entries {
-			if e.Kind == KindArtifact && !s.hasOpenReader(e.SHA256) {
+			if e.Kind == KindArtifact && s.pins[e.SHA256] == 0 {
 				cands = append(cands, e)
 			}
 		}
@@ -113,44 +106,4 @@ func (s *Store) evictionCandidates() []*Entry {
 		return a.Key < b.Key
 	})
 	return cands
-}
-
-// addReader tracks f as an open reader of blob sum. Called with s.mu held.
-func (s *Store) addReader(sum string, f *os.File) {
-	if len(s.readers) > readerPruneAt {
-		for h := range s.readers {
-			s.hasOpenReader(h)
-		}
-	}
-	s.hasOpenReader(sum) // prune this hash's closed readers
-	s.readers[sum] = append(s.readers[sum], f)
-}
-
-// hasOpenReader drops the closed readers of blob sum and reports whether one
-// is still open. Called with s.mu held.
-func (s *Store) hasOpenReader(sum string) bool {
-	open := s.readers[sum][:0]
-	for _, f := range s.readers[sum] {
-		if fileOpen(f) {
-			open = append(open, f)
-		}
-	}
-	if len(open) == 0 {
-		delete(s.readers, sum)
-		return false
-	}
-	s.readers[sum] = open
-	return true
-}
-
-// fileOpen reports whether f has not been closed yet. OpenBlob hands out a
-// plain *os.File, which has no close hook, so the store asks the file:
-// RawConn.Control takes the descriptor's reference count and fails once
-// Close ran, without racing a concurrent Close.
-func fileOpen(f *os.File) bool {
-	rc, err := f.SyscallConn()
-	if err != nil {
-		return false
-	}
-	return rc.Control(func(uintptr) {}) == nil
 }
