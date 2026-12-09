@@ -15,7 +15,7 @@ import (
 
 // Protocol is the helper protocol version. The Windows agent requires an
 // exact match (`install-helper version`) before it uses a helper.
-const Protocol = 1
+const Protocol = install.HelperProtocol
 
 // StatKey is one hash cache entry as it crosses wsl.exe (install.StatKey):
 // the Windows agent keeps the cache and hands it back with each verify.
@@ -66,7 +66,7 @@ func messageFor(code string) string {
 // nanosecond times, hash), so about 95 MB together; 128 MiB leaves room for
 // longer paths. The buffer grows with the bytes actually received, never
 // to the announced length up front.
-const maxHeaderBytes = 128 << 20
+const maxHeaderBytes = install.HelperHeaderMax
 
 // failure is a command's error answer. extra fields (run-script's exit and
 // log) are added to the answer object.

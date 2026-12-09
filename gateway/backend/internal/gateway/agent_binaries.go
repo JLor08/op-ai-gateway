@@ -704,6 +704,23 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // still running then is killed and the install fails.
   "install_script_timeout": "2h",
 
+  // Install roots inside WSL distros (Windows only), as
+  // wsl://<distro>/<absolute Linux path> entries, at most one per distro.
+  // File or environment only (OP_AGENT_INSTALL_WSL_ROOTS, comma-separated), no
+  // flag. Empty (the default) means no WSL install target. Each root holds
+  // binaries/, models/ and its own .staging/; a copy into it is pulled and
+  // staged in the native install directory of its kind first, which must be
+  // set. Needs runtime_wsl_exe, a runtime_wsl_user other than root and an
+  // install_wsl_helpers entry for the distro.
+  "install_wsl_roots": [],
+
+  // The install helper per WSL install root's distro: the Linux build of this
+  // agent inside the distro, as wsl://<distro>/<absolute Linux path>. File or
+  // environment only (OP_AGENT_INSTALL_WSL_HELPERS, comma-separated), no flag.
+  // Empty (the default) means none; every install_wsl_roots distro needs
+  // exactly one, and every entry needs a root.
+  "install_wsl_helpers": [],
+
   // Bind host of the storage-server listener. File or environment only
   // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent
   // derives it from its gateway-issued certificate, else all interfaces with

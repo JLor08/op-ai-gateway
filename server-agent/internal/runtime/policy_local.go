@@ -851,20 +851,6 @@ func (p LocalPolicy) permitWSL(spec Spec) error {
 	return fmt.Errorf("runtime: the spec's WSL work_dir is not within any allowed directory (wsl:// entries of runtime_allowed_dirs, or runtime_allow_binary_dirs; %d wsl:// dir entries name this distro)", len(wslDirs[distro]))
 }
 
-// isZeroUID reports whether s is all ASCII digits and parses to 0 ("0", "00"):
-// wsl.exe -u takes a numeric UID, so every spelling of 0 is root.
-func isZeroUID(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return strings.Trim(s, "0") == ""
-}
-
 // withinPosixDir is withinDir for POSIX paths inside a distro: path.Clean (not
 // filepath.Clean, whose separator is the agent's host's) on both sides, then
 // equality or a prefix ending at a "/" boundary, so "/home/aix" is not inside

@@ -189,6 +189,23 @@ type InstallCaps struct {
 	// binaries dir configured, and the agent not running as uid 0 (natively
 	// it never runs a script as root; never on Windows).
 	AllowScripts bool `json:"allow_scripts,omitempty"`
+	// Targets lists where this agent installs copies: first always
+	// {target:"native"} with Platform, then one row per configured WSL install
+	// root, {target:"wsl:<distro>"} with the platform its helper reported
+	// (linux-<arch>), the helper status (ok, missing, version_mismatch,
+	// unavailable or stopped; only ok targets are offered) and the root's
+	// total and free bytes from the last statfs of a running distro (kept
+	// while it is stopped, absent before the first).
+	Targets []InstallTarget `json:"targets,omitempty"`
+}
+
+// InstallTarget is one copy target of an agent (InstallCaps.Targets).
+type InstallTarget struct {
+	Target     string  `json:"target"`
+	Platform   string  `json:"platform"`
+	Helper     string  `json:"helper,omitempty"`
+	TotalBytes *uint64 `json:"total_bytes,omitempty"`
+	FreeBytes  *uint64 `json:"free_bytes,omitempty"`
 }
 
 // StoragePackageInventory lists the files of one package found on disk.

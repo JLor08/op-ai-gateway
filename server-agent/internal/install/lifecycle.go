@@ -61,6 +61,43 @@ func (in *Installer) Caps() *sample.InstallCaps {
 		AllowInstalledBinaries: in.opts.AllowInstalledBinaries && in.roots[pkgfmt.KindBinary] != nil,
 		Platform:               in.opts.Platform,
 		AllowScripts:           in.opts.AllowScripts && in.roots[pkgfmt.KindBinary] != nil && !in.opts.IsRoot(),
+		Targets:                in.targets(),
+	}
+}
+
+// targets lists the copy targets: native first, then every WSL target in
+// distro order, each as its last Status check left it (no call is made).
+func (in *Installer) targets() []sample.InstallTarget {
+	rows := []sample.InstallTarget{{Target: "native", Platform: in.opts.Platform}}
+	for _, d := range in.wslDistros() {
+		rows = append(rows, in.opts.WSLTargets[d].Target())
+	}
+	return rows
+}
+
+// wslDistros returns the keys of Options.WSLTargets, sorted.
+func (in *Installer) wslDistros() []string {
+	distros := make([]string, 0, len(in.opts.WSLTargets))
+	for d, t := range in.opts.WSLTargets {
+		if t != nil {
+			distros = append(distros, d)
+		}
+	}
+	sort.Strings(distros)
+	return distros
+}
+
+// RefreshWSLTargets checks every WSL target's helper (WSLTarget.Status), one
+// after the other; the install block then reports the results. It never
+// starts a stopped distro. The agent calls it at start and every
+// WSLStatusInterval, off the telemetry loop: a check is up to three wsl.exe
+// calls per target.
+func (in *Installer) RefreshWSLTargets(ctx context.Context) {
+	for _, d := range in.wslDistros() {
+		if ctx.Err() != nil {
+			return
+		}
+		in.opts.WSLTargets[d].Status(ctx)
 	}
 }
 
@@ -606,34 +643,35 @@ func failedReport(id string, err error) transfer.JobReport {
 }
 
 var codeMessages = map[string]string{
-	CodeRefused:           "the storage server refused the copy",
-	CodeGrantExpired:      "the copy grant expired",
-	CodeSourceChanged:     "the package changed on the storage server",
-	CodeSourceUnreach:     "the storage server was not reachable",
-	CodePlaintextRefused:  "plaintext copy source is neither mesh nor loopback",
-	CodeTLSFailed:         "the storage server certificate could not be verified",
-	CodeSizeMismatch:      "a file size did not match the manifest",
-	CodeHashMismatch:      "a file did not match the manifest checksum",
-	CodeSecretMissing:     "the copy secret is not available",
-	CodeBadResponse:       "the storage server sent an unexpected response",
-	CodeIOFailed:          "a local file operation failed",
-	CodeInvalidJob:        "the copy job is invalid",
-	CodeKindNotConfigured: "no install directory is configured for this package kind",
-	CodeTargetExists:      "the install path already exists",
-	CodeNoSpace:           "not enough free space in the install directory",
-	CodeSpaceUnknown:      "the free space of the install directory could not be determined",
-	CodeRecordFailed:      "the installation could not be recorded",
-	CodePackageInUse:      "a runtime instance runs a binary of the installed package",
-	CodeLedgerUnavailable: "the install ledger is not available",
-	CodePackageChanged:    "the installed package holds entries it did not install; they were kept",
-	CodeScriptsNotAllowed: "install scripts are not allowed on this server",
-	CodePlatformMismatch:  "the package is built for another platform",
-	CodeScriptFailed:      "the install script failed",
-	CodeScriptTimeout:     "the install script timed out",
-	CodeScriptInterrupted: "the install script was interrupted by an agent restart",
-	CodeEntrypointMissing: "an entry point is not an executable file of the installed package",
-	CodeSnapshotTooLarge:  "the installed package has too many entries",
-	CodeScriptRootRefused: "install scripts never run while the agent runs as root",
+	CodeRefused:              "the storage server refused the copy",
+	CodeGrantExpired:         "the copy grant expired",
+	CodeSourceChanged:        "the package changed on the storage server",
+	CodeSourceUnreach:        "the storage server was not reachable",
+	CodePlaintextRefused:     "plaintext copy source is neither mesh nor loopback",
+	CodeTLSFailed:            "the storage server certificate could not be verified",
+	CodeSizeMismatch:         "a file size did not match the manifest",
+	CodeHashMismatch:         "a file did not match the manifest checksum",
+	CodeSecretMissing:        "the copy secret is not available",
+	CodeBadResponse:          "the storage server sent an unexpected response",
+	CodeIOFailed:             "a local file operation failed",
+	CodeInvalidJob:           "the copy job is invalid",
+	CodeKindNotConfigured:    "no install directory is configured for this package kind",
+	CodeTargetExists:         "the install path already exists",
+	CodeNoSpace:              "not enough free space in the install directory",
+	CodeSpaceUnknown:         "the free space of the install directory could not be determined",
+	CodeRecordFailed:         "the installation could not be recorded",
+	CodePackageInUse:         "a runtime instance runs a binary of the installed package",
+	CodeLedgerUnavailable:    "the install ledger is not available",
+	CodePackageChanged:       "the installed package holds entries it did not install; they were kept",
+	CodeScriptsNotAllowed:    "install scripts are not allowed on this server",
+	CodePlatformMismatch:     "the package is built for another platform",
+	CodeScriptFailed:         "the install script failed",
+	CodeScriptTimeout:        "the install script timed out",
+	CodeScriptInterrupted:    "the install script was interrupted by an agent restart",
+	CodeEntrypointMissing:    "an entry point is not an executable file of the installed package",
+	CodeSnapshotTooLarge:     "the installed package has too many entries",
+	CodeScriptRootRefused:    "install scripts never run while the agent runs as root",
+	CodeWSLHelperUnavailable: "the WSL install helper is not available",
 }
 
 // MessageFor is the fixed English message of a copy, install or archive

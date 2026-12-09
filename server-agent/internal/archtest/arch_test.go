@@ -108,6 +108,7 @@ var allowedDeps = map[string][]string{
 		"internal/resumable",
 		"internal/sample",
 		"internal/transfer",
+		"internal/wslentry",
 	},
 	"internal/installhelper": {
 		"internal/diskspace",

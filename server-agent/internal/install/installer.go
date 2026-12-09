@@ -146,7 +146,11 @@ type Options struct {
 	Platform string
 	// IsRoot reports whether the agent runs as uid 0; a script is then
 	// refused (install.script_root_refused). nil = the real check.
-	IsRoot      func() bool
+	IsRoot func() bool
+	// WSLTargets are the configured WSL install roots by distro
+	// (install_wsl_roots; Windows only). Caps reports each as a copy target
+	// with its last helper check (RefreshWSLTargets). nil = none.
+	WSLTargets  map[string]*WSLTarget
 	RetryBudget time.Duration
 	Now         func() time.Time
 }

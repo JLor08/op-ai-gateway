@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"op-ai-server-agent/internal/wslentry"
@@ -97,6 +98,142 @@ func execWSLRunner(ctx context.Context, exe string, args, env []string) ([]byte,
 	return stdout.Bytes(), nil
 }
 
+// WSLStreamStdoutMax is a streaming helper call's default stdout bound: an
+// answer of the install helper is one JSON object, and every one but verify's
+// and seal-snapshot's is small. Those two carry a StatKey per file (up to
+// 200,000) and take a larger bound per call (the stdoutMax argument).
+const WSLStreamStdoutMax = 1 << 20
+
+// wslStreamStderrMax is how much of a streaming call's stderr is kept for its
+// error text; the rest is dropped (the install helper never writes stderr;
+// wsl.exe's own errors go to stdout).
+const wslStreamStderrMax = 4 << 10
+
+// ErrWSLStdoutTooLarge is a streaming call whose stdout outgrew its bound: the
+// process is killed and nothing it printed is returned, so a truncated
+// answer is never parsed.
+var ErrWSLStdoutTooLarge = errors.New("runtime: the wsl.exe call printed more than its stdout bound")
+
+// wslStreamCancelGrace is how long a cancelled streaming call waits, after it
+// closed the process's stdin, before it kills wsl.exe. Killing wsl.exe sends
+// the Linux process no signal (ARM 3.8), so the install helper treats EOF on
+// its stdin as the cancel: run-script then sends SIGTERM to the script's
+// process group, SIGKILL 5 s later, and drains the log for at most 2 s, so
+// 10 s covers its whole cancel path. A variable so a test can shorten it.
+var wslStreamCancelGrace = 10 * time.Second
+
+// wslStreamRunner runs one streaming call into a distro: wsl.exe with args and
+// env, stdin fed from the given reader, stdout returned. It has no fixed
+// timeout -- ctx bounds it -- and its stdout is bounded per call (stdoutMax,
+// <= 0 meaning WSLStreamStdoutMax). ExecWSLStreamRunner is the production one;
+// the WSL install targets take it as their runner.
+type wslStreamRunner func(ctx context.Context, exe string, args, env []string, stdin io.Reader, stdoutMax int64) ([]byte, error)
+
+var _ wslStreamRunner = ExecWSLStreamRunner
+
+// ExecWSLStreamRunner is the production wslStreamRunner.
+//
+//   - stdin: a non-nil reader is copied into the process's stdin, which is
+//     closed at the reader's EOF. A nil reader leaves stdin open until the
+//     process exits or the call is cancelled: the install helper's run-script
+//     reads any EOF as a cancel. The copy runs on its own goroutine, which a
+//     reader that blocks outlives until it returns.
+//   - stdout: more than stdoutMax bytes is ErrWSLStdoutTooLarge, the process
+//     is killed and no bytes are returned. stderr is kept up to 4 KiB for the
+//     error text.
+//   - exit: a non-zero exit returns stdout (the helper's failure answer is
+//     there) with an error wrapping the *exec.ExitError and the error text
+//     (stderr, else stdout, as execWSLRunner).
+//   - cancel: when ctx ends, stdin is closed first, and wsl.exe is killed
+//     wslStreamCancelGrace later if it is still running; the error then wraps
+//     ctx.Err(), with whatever stdout the process printed.
+func ExecWSLStreamRunner(ctx context.Context, exe string, args, env []string, stdin io.Reader, stdoutMax int64) ([]byte, error) {
+	if stdoutMax <= 0 {
+		stdoutMax = WSLStreamStdoutMax
+	}
+	cmd := exec.CommandContext(ctx, exe, args...) //nolint:gosec // exe is the operator's runtime_wsl_exe; args are built by the agent
+	cmd.Env = env
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout := &boundedBuffer{max: stdoutMax}
+	stdout.overflow = func() { _ = cmd.Process.Kill() }
+	stderr := &boundedBuffer{max: wslStreamStderrMax, drop: true}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	// The cancel closes stdin, never kills: WaitDelay kills wsl.exe if it is
+	// still running a grace period later (and closes the pipes a relay may
+	// still hold once it exited).
+	cmd.Cancel = func() error { return in.Close() }
+	cmd.WaitDelay = wslStreamCancelGrace
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	if stdin != nil {
+		go func() {
+			_, _ = io.Copy(in, stdin)
+			_ = in.Close()
+		}()
+	}
+	err = cmd.Wait()
+	switch {
+	case stdout.overflowed:
+		return nil, ErrWSLStdoutTooLarge
+	case ctx.Err() != nil:
+		return stdout.Bytes(), fmt.Errorf("runtime: wsl.exe call cancelled: %w", ctx.Err())
+	case err == nil, errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success():
+		return stdout.Bytes(), nil
+	}
+	detail := strings.TrimSpace(stderr.String())
+	if detail == "" {
+		detail = strings.TrimSpace(stdout.String())
+	}
+	if detail == "" {
+		return stdout.Bytes(), err
+	}
+	return stdout.Bytes(), fmt.Errorf("%w: %s", err, clipText(detail, wslHelperDetailMax))
+}
+
+// boundedBuffer holds at most max bytes. Past that a dropping one keeps its
+// first max bytes and discards the rest; any other marks itself overflowed,
+// calls overflow once and fails the write. It is written by one goroutine
+// (exec's copy) and read after Wait. It wraps the buffer rather than
+// embedding it: an embedded bytes.Buffer's ReadFrom would let io.Copy bypass
+// Write and the bound with it.
+type boundedBuffer struct {
+	buf        bytes.Buffer
+	max        int64
+	drop       bool
+	overflow   func()
+	overflowed bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	room := b.max - int64(b.buf.Len())
+	if int64(len(p)) <= room {
+		return b.buf.Write(p)
+	}
+	if b.drop {
+		if room > 0 {
+			b.buf.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	if !b.overflowed {
+		b.overflowed = true
+		if b.overflow != nil {
+			b.overflow()
+		}
+	}
+	return 0, ErrWSLStdoutTooLarge
+}
+
+// Bytes returns what the buffer holds.
+func (b *boundedBuffer) Bytes() []byte { return b.buf.Bytes() }
+
+// String returns what the buffer holds as a string.
+func (b *boundedBuffer) String() string { return b.buf.String() }
+
 // clipText cuts s to at most n bytes without splitting a rune.
 func clipText(s string, n int) string {
 	if len(s) <= n {
@@ -109,24 +246,24 @@ func clipText(s string, n int) string {
 	return s + "..."
 }
 
-// WSLUserRefused reports whether user may not run anything in a distro: empty,
-// root by name, or root by UID ("0", "00", ...), which wsl.exe -u accepts as
-// well. The one rule permitWSL and every helper call share, so no
+// WSLUserRefused reports whether user may not run anything in a distro
+// (wslentry.UserRefused): empty, root by name, or root by UID ("0", "00",
+// ...). The one rule permitWSL and every helper call share, so no
 // gateway-chosen argv or env and no agent call ever reaches a root process.
-func WSLUserRefused(user string) bool {
-	return user == "" || user == "root" || isZeroUID(user)
+func WSLUserRefused(user string) bool { return wslentry.UserRefused(user) }
+
+// WSLHelperArgs is the wsl.exe argv of a helper call (wslentry.HelperArgs):
+// the distro, always the configured user, "/" as the working directory, and
+// the command through --exec, never a shell.
+func WSLHelperArgs(user, distro string, command ...string) []string {
+	return wslentry.HelperArgs(user, distro, command...)
 }
 
-// WSLHelperArgs is the wsl.exe argv of a helper call: the distro, always the
-// configured user, "/" as the working directory, and the command through
-// --exec, never a shell. Without --cd, wsl.exe starts the command in the
-// translation of the caller's Windows working directory -- the agent's, which
-// may have no mount in the distro at all (an operator may turn the drive
-// mounts off) -- and fails or warns on stdout when it cannot; "/" needs no
-// translation and exists in every distro.
-func WSLHelperArgs(user, distro string, command ...string) []string {
-	return append([]string{"-d", distro, "-u", user, "--cd", "/", "--exec"}, command...)
-}
+// WSLHelperEnv is the environment of a helper call that talks to no systemd
+// manager (wslHelperEnv without a UID): the agent's base variables and
+// WSL_UTF8, nothing carried across into the distro. The WSL install targets
+// call the install helper with it.
+func WSLHelperEnv(getenv func(string) string) []string { return wslHelperEnv(getenv, -1) }
 
 // wslHelperEnv is the environment of a helper call: the agent's base variables
 // (wsl.exe needs SYSTEMROOT and its siblings to run at all), WSL_UTF8 so the

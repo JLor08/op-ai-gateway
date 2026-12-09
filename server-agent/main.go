@@ -478,6 +478,10 @@ func main() {
 			Ledger: ledger,
 			// A delete refuses while an instance runs a package binary.
 			BinariesInUse: mgr.BinariesInUse,
+			// Each install_wsl_roots entry is a copy target in its distro,
+			// reached through the install helper there (Windows only in
+			// practice: runtime_wsl_exe has no default elsewhere).
+			WSLTargets: wslInstallTargets(cfg),
 		})
 		if err != nil {
 			// Degrade: the agent keeps its other roles and offers no copies
@@ -487,6 +491,25 @@ func main() {
 			defer inst.Close()
 			consumers = append(consumers, inst)
 			deps.Install = inst
+			if len(cfg.InstallWSLRoots) > 0 {
+				// The WSL targets' helper checks run here, never on the
+				// telemetry loop (a check is up to three wsl.exe calls),
+				// at start and every WSLStatusInterval. A check never starts
+				// a stopped distro; the install block reports what the last
+				// one found.
+				go func() {
+					t := time.NewTicker(install.WSLStatusInterval)
+					defer t.Stop()
+					for {
+						inst.RefreshWSLTargets(prewarmCtx)
+						select {
+						case <-prewarmCtx.Done():
+							return
+						case <-t.C:
+						}
+					}
+				}()
+			}
 			go func() {
 				t := time.NewTicker(10 * time.Minute)
 				defer t.Stop()
@@ -654,6 +677,29 @@ func collectorNames(gpus []collector.GPUCollector) []string {
 // binaries dir is configured AND the ledger opened; an untyped nil otherwise
 // (never a typed-nil interface, which Permit would take for a verifier and
 // call). Nothing the gateway sends reaches this decision (ADR-024).
+// wslInstallTargets builds the helper client of every configured WSL install
+// root (config.InstallWSLTargets; Validate paired each root with its distro's
+// helper and requires runtime_wsl_exe and a non-root runtime_wsl_user). The
+// calls carry the agent's base environment and nothing into the distro
+// (runtimectl.WSLHelperEnv) and stream through runtimectl.ExecWSLStreamRunner.
+// nil when none is configured.
+func wslInstallTargets(cfg config.Config) map[string]*install.WSLTarget {
+	roots := cfg.InstallWSLTargets()
+	if len(roots) == 0 {
+		return nil
+	}
+	targets := make(map[string]*install.WSLTarget, len(roots))
+	env := runtimectl.WSLHelperEnv(os.Getenv)
+	for _, r := range roots {
+		targets[r.Distro] = &install.WSLTarget{
+			Distro: r.Distro, Root: r.Root, Helper: r.Helper,
+			Exe: cfg.RuntimeWSLExe, User: cfg.RuntimeWSLUser,
+			Env: env, Run: runtimectl.ExecWSLStreamRunner,
+		}
+	}
+	return targets
+}
+
 func installedBinaryVerifier(cfg config.Config, ledger *install.Ledger) runtimectl.InstalledBinaryVerifier {
 	if !cfg.RuntimeAllowInstalledBinaries || cfg.InstallBinariesDir == "" || ledger == nil {
 		return nil

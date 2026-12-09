@@ -12,6 +12,7 @@ import (
 	"op-ai-server-agent/internal/config"
 	runtimectl "op-ai-server-agent/internal/runtime"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -241,5 +242,36 @@ func TestRuntimeMeasurerKeepsEachGPUsVendor(t *testing.T) {
 	}
 	if got := runtimeMeasurer(collector.VRAMMeasurer{Measure: func([]int) map[int]map[collector.GPUKey]int { return nil }})([]int{1}); got != nil {
 		t.Errorf("a nil answer must stay nil (no measurement), got %v", got)
+	}
+}
+
+// TestWSLInstallTargetsWiring: every configured WSL install root becomes a
+// helper client with its distro's helper, the WSL launcher settings and the
+// streaming runner; none configured is nil (no targets, no checks).
+func TestWSLInstallTargetsWiring(t *testing.T) {
+	if got := wslInstallTargets(config.Config{}); got != nil {
+		t.Fatalf("no roots: %v, want nil", got)
+	}
+	cfg := config.Config{
+		RuntimeWSLExe:     `C:\wsl.exe`,
+		RuntimeWSLUser:    "ai",
+		InstallWSLRoots:   []string{"wsl://Ubuntu-24.04/home/ai/op"},
+		InstallWSLHelpers: []string{"wsl://ubuntu-24.04/home/ai/bin/agent"},
+	}
+	got := wslInstallTargets(cfg)
+	tg := got["Ubuntu-24.04"]
+	if len(got) != 1 || tg == nil {
+		t.Fatalf("targets = %v", got)
+	}
+	if tg.Distro != "Ubuntu-24.04" || tg.Root != "/home/ai/op" || tg.Helper != "/home/ai/bin/agent" || tg.Exe != `C:\wsl.exe` || tg.User != "ai" || tg.Run == nil {
+		t.Fatalf("target = %+v", tg)
+	}
+	for _, kv := range tg.Env {
+		if strings.HasPrefix(kv, "WSLENV=") {
+			t.Fatalf("env carries %q: an install helper call carries nothing into the distro", kv)
+		}
+	}
+	if !slices.Contains(tg.Env, "WSL_UTF8=1") {
+		t.Fatalf("env = %q, want WSL_UTF8=1", tg.Env)
 	}
 }

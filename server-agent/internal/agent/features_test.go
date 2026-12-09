@@ -880,3 +880,24 @@ func TestFeaturesDeclareInstallScripts(t *testing.T) {
 	}
 	t.Fatal("Features does not declare install_scripts")
 }
+
+// TestFeaturesDeclareInstallWSLTargets pins install_wsl_targets: copy targets
+// inside WSL distros, listed in the install block. Its Since is the
+// install-packages bump, 0.29.0.
+func TestFeaturesDeclareInstallWSLTargets(t *testing.T) {
+	if FeatureInstallWSLTargets != "install_wsl_targets" {
+		t.Fatalf("FeatureInstallWSLTargets = %q, want the wire literal install_wsl_targets", FeatureInstallWSLTargets)
+	}
+	for _, f := range Features {
+		if f.Name == FeatureInstallWSLTargets {
+			if f.Since != "0.29.0" {
+				t.Fatalf("install_wsl_targets Since = %q, want 0.29.0", f.Since)
+			}
+			if !slices.Contains(FeatureNames(), FeatureInstallWSLTargets) {
+				t.Fatal("FeatureNames() does not carry install_wsl_targets")
+			}
+			return
+		}
+	}
+	t.Fatal("Features does not declare install_wsl_targets")
+}

@@ -17,6 +17,16 @@ import (
 // and removals the native agent applies, over paths the helper computed and
 // validated. No check is implemented twice.
 
+// HelperProtocol is the install helper's protocol version (`install-helper
+// version` answers it). The Windows agent requires an exact match before it
+// uses a helper (WSLTarget.Status).
+const HelperProtocol = 1
+
+// HelperHeaderMax bounds a framed helper header and the large answers (verify,
+// seal-snapshot) alike: the largest of either is a snapshot of up to
+// MaxSnapshotEntries entries with one StatKey per file.
+const HelperHeaderMax = 128 << 20
+
 // errBadPackagePath refuses a package path that is not a clean local (or,
 // for SealAndSnapshot, absolute) path. Every caller computes its paths from
 // validated segments; this is defence in depth.

@@ -340,21 +340,6 @@ type wslProbes struct {
 	up     map[string]bool // lowercased running distro names
 }
 
-// parseRunningDistros reads `wsl.exe --list --running --quiet` output: one
-// name per line. A wsl.exe that ignores WSL_UTF8 answers in UTF-16LE, which
-// reads as NUL-interleaved bytes, so every NUL and the BOM (UTF-8 EF BB BF, or
-// FF FE as UTF-16LE bytes) are dropped before splitting; CRs and blanks are trimmed per line.
-func parseRunningDistros(out []byte) map[string]bool {
-	up := map[string]bool{}
-	clean := strings.NewReplacer("\x00", "", "\ufeff", "", "\xff\xfe", "").Replace(string(out))
-	for _, line := range strings.Split(clean, "\n") {
-		if name := strings.TrimSpace(line); name != "" {
-			up[strings.ToLower(name)] = true
-		}
-	}
-	return up
-}
-
 // prober is the prober of distro, nil when it is not running or WSL cannot be
 // probed at all.
 func (w *wslProbes) prober(distro string) *prober {
@@ -364,10 +349,10 @@ func (w *wslProbes) prober(distro string) *prober {
 	if !w.loaded {
 		w.loaded = true
 		ctx, cancel := context.WithTimeout(w.ctx, binaryWSLCallTimeout)
-		out, err := w.call(ctx, w.cfg.Exe, []string{"--list", "--running", "--quiet"}, wslEnv(), false)
+		out, err := w.call(ctx, w.cfg.Exe, wslentry.RunningArgs(), wslEnv(), false)
 		cancel()
 		if err == nil {
-			w.up = parseRunningDistros(out)
+			w.up = wslentry.ParseRunning(out)
 		}
 	}
 	if !w.up[strings.ToLower(distro)] {

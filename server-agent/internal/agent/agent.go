@@ -559,8 +559,12 @@ import (
 // (install_script_timeout bounds it), seals and snapshots the tree into the
 // install ledger and reports `scripting`, a script log and the snapshot
 // digest. It declares install_scripts (Since 0.29.0) and reports the host's
-// platform and the effective opt-in in Sample.Install. This is the ONE bump
-// for the whole branch; later commits on it do not bump again.
+// platform and the effective opt-in in Sample.Install. A Windows agent gains
+// WSL install targets (install_wsl_roots, install_wsl_helpers, through the
+// install helper in each distro), declared as install_wsl_targets (Since
+// 0.29.0) and listed in Sample.Install.Targets beside the native target.
+// This is the ONE bump for the whole branch; later commits on it do not bump
+// again.
 const Version = "0.29.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
