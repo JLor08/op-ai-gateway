@@ -528,7 +528,7 @@ func TestCopyTargetsPerTarget(t *testing.T) {
 		t.Fatalf("native = %+v", d)
 	}
 	d := rows[wslTestTarget]
-	if !d.Eligible || d.Reason != "" || d.TargetLabel != "Ubuntu-24.04" || d.Platform != "linux-x86_64" || d.Fits == nil || !*d.Fits || d.FreeBytes != 100*gib {
+	if !d.Eligible || d.Reason != "" || d.TargetLabel != "Ubuntu-24.04" || d.Platform != "linux-x86_64" || d.Fits == nil || !*d.Fits || d.FreeBytes != 100*gib || d.DistroStopped {
 		t.Fatalf("wsl = %+v", d)
 	}
 
@@ -544,11 +544,17 @@ func TestCopyTargetsPerTarget(t *testing.T) {
 	// Stopped with a working helper at its last run: the copy may start the
 	// distro; space unknown is accepted (the agent reserves at admission).
 	f.wslCaps(func(w *InstallTarget) { w.Helper, w.TotalBytes, w.FreeBytes = "stopped", nil, nil })
-	if d := f.rows("spk_s")[wslTestTarget]; !d.Eligible || d.Reason != "" || d.Fits != nil || d.RequiredBytes == 0 {
+	if d := f.rows("spk_s")[wslTestTarget]; !d.Eligible || d.Reason != "" || d.Fits != nil || d.RequiredBytes == 0 || !d.DistroStopped {
 		t.Fatalf("stopped = %+v", d)
 	}
+	// The stopped marker also holds when another gate refuses the row (the
+	// portal shows the reason then).
+	f.wslCaps(func(w *InstallTarget) { w.Helper, w.AllowScripts = "stopped", false })
+	if d := f.rows("spk_s")[wslTestTarget]; d.Eligible || d.Reason != CopyReasonScriptsNotAllowed || !d.DistroStopped {
+		t.Fatalf("stopped, scripts off = %+v", d)
+	}
 	f.wslCaps(func(w *InstallTarget) { w.Helper, w.LastStatus = "stopped", "" })
-	if d := f.rows("spk_s")[wslTestTarget]; d.Eligible || d.Reason != CopyReasonHelperUnavailable {
+	if d := f.rows("spk_s")[wslTestTarget]; d.Eligible || d.Reason != CopyReasonHelperUnavailable || d.DistroStopped {
 		t.Fatalf("stopped without an ok last run = %+v", d)
 	}
 	for _, h := range []string{"missing", "version_mismatch", "unavailable"} {

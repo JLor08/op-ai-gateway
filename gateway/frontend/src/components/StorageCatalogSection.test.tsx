@@ -148,7 +148,36 @@ describe('StorageCatalogSection', () => {
     );
     expect(await screen.findByText('linux-x86_64')).toBeInTheDocument();
     expect(screen.getAllByText(t.storageScriptBadge)).toHaveLength(1);
+    expect(screen.getByText(`${t.storageEntrypoints}: venv/bin/vllm`)).toBeInTheDocument();
+    expect(screen.queryByText(t.storageNetworkBadge)).toBeNull();
     expect(screen.getAllByText(t.storagePlatformUnknown)).toHaveLength(1);
+  });
+
+  it('shows a Network badge with its tooltip for a script that needs the network', async () => {
+    renderIt(
+      catalog({
+        packages: [
+          pkg({
+            id: 'b1',
+            kind: 'binary',
+            category: '',
+            name: 'vllm',
+            version: '1',
+            archive_format: 'tar.gz',
+            platform: 'linux-x86_64',
+            install_script: true,
+            entrypoints: ['venv/bin/vllm', 'venv/bin/python'],
+            network: true,
+          }),
+        ],
+      }),
+    );
+    const chip = await screen.findByText(t.storageNetworkBadge);
+    expect(
+      screen.getByText(`${t.storageEntrypoints}: venv/bin/vllm, venv/bin/python`),
+    ).toBeInTheDocument();
+    fireEvent.mouseOver(chip);
+    expect(await screen.findByText(t.storageNetworkHint)).toBeInTheDocument();
   });
 
   it('shows the missing chip in the warning colour with its tooltip, and the failed code', async () => {
@@ -261,13 +290,19 @@ describe('StorageCatalogSection', () => {
         {
           server_id: 'a',
           name: 'Alpha',
+          target: 'native',
+          target_label: 'native',
+          platform: '',
+          platform_warning: false,
           eligible: true,
           fits: true,
           free_bytes: 9,
           required_bytes: 1,
         },
       ]),
-      createCopyJobs: vi.fn(async () => [{ target_server_id: 'a', job: { id: 'j' } }]),
+      createCopyJobs: vi.fn(async () => [
+        { target_server_id: 'a', target: 'native', job: { id: 'j' } },
+      ]),
     });
     fireEvent.click(await screen.findByRole('button', { name: `${t.storageCopyAction} qwen` }));
     expect(api.listCopyTargets).toHaveBeenCalledWith('srv_1', 'p1');
@@ -275,7 +310,9 @@ describe('StorageCatalogSection', () => {
     const loads = api.getStorageCatalog.mock.calls.length;
     fireEvent.click(screen.getByRole('button', { name: t.copyDialogStart }));
     await screen.findByTestId('copy-result-a');
-    expect(api.createCopyJobs).toHaveBeenCalledWith('srv_1', 'p1', ['a']);
+    expect(api.createCopyJobs).toHaveBeenCalledWith('srv_1', 'p1', [
+      { server_id: 'a', target: 'native' },
+    ]);
     await waitFor(() => expect(api.getStorageCatalog.mock.calls.length).toBeGreaterThan(loads));
   });
 });

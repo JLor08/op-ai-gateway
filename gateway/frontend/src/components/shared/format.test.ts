@@ -545,6 +545,45 @@ describe('errorLabelByCode (whole-map invariants)', () => {
     ).toEqual(liveTimingsWireCodes.slice().sort());
   });
 
+  /**
+   * The install-packages codes (copy-target reasons, agent install and WSL
+   * helper failures, the descriptor refusal), pinned as literals: each must
+   * reach a German and an English label, never the raw code.
+   */
+  it('maps every install-packages code, by its exact wire string, in de and en', () => {
+    for (const code of [
+      'copy.helper_unavailable',
+      'copy.platform_mismatch',
+      'copy.scripts_not_allowed',
+      'copy.scripts_unsupported',
+      'install.entrypoint_missing',
+      'install.package_changed',
+      'install.platform_mismatch',
+      'install.script_failed',
+      'install.script_interrupted',
+      'install.script_root_refused',
+      'install.script_timeout',
+      'install.scripts_not_allowed',
+      'install.snapshot_too_large',
+      'install.wsl_helper_unavailable',
+      'install.wsl_target_unknown',
+      'helper.bad_args',
+      'helper.bad_path',
+      'helper.cancelled',
+      'helper.protocol',
+      'helper.root_missing',
+      'helper.root_refused',
+      'archive.descriptor_invalid',
+    ]) {
+      const key = errorLabelByCode[code];
+      expect(key, `${code} is not mapped`).toBeDefined();
+      if (!key) continue;
+      expect(formatChatRunErrorCode(code, messages.de)).not.toBe(code);
+      expect(formatChatRunErrorCode(code, messages.en)).not.toBe(code);
+      expect(messages.de[key]).not.toBe(messages.en[key]);
+    }
+  });
+
   it('maps the decisions passthrough refusal codes', () => {
     for (const code of [
       'application.decisions_passthrough_unsupported',

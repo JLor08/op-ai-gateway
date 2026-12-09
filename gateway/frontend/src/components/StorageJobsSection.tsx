@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Box,
   Button,
+  Collapse,
   LinearProgress,
   Stack,
   Table,
@@ -48,6 +49,7 @@ const PHASE_LABEL: Record<string, MessageKey> = {
   verifying: 'storageJobPhaseVerifying',
   extracting: 'storageJobPhaseExtracting',
   installing: 'storageJobPhaseInstalling',
+  scripting: 'storageJobPhaseScripting',
 };
 
 export type StorageJobsSectionProps = Readonly<{
@@ -78,6 +80,60 @@ function packageLabel(job: StorageJob): string {
     }
   }
   return job.package_id;
+}
+
+// A copy into a WSL distro names it after the package; native adds nothing.
+function targetSuffix(job: StorageJob): string {
+  const distro = job.install_target?.startsWith('wsl:') ? job.install_target.slice(4) : '';
+  return distro ? ` · WSL ${distro}` : '';
+}
+
+// Terminal escape sequences (CSI, OSC, and the two-byte ESC sequences) in a
+// script's output; built from a string so no control character sits in a
+// regex literal.
+const ESC = '\u001b';
+const ANSI_ESCAPES = new RegExp(
+  `${ESC}(?:\\[[0-?]*[ -/]*[@-~]|\\][^\u0007${ESC}]*(?:\u0007|${ESC}\\\\)|[0-~])`,
+  'g',
+);
+
+// The script log as display text: escape sequences removed. It stays plain
+// text (rendered as a React text node, never as HTML).
+function scriptLogText(log: string): string {
+  return log.replace(ANSI_ESCAPES, '');
+}
+
+// A job's install-script log, collapsed until opened, in a monospace block.
+function ScriptLog({ job, t }: Readonly<{ job: StorageJob; t: Translation }>) {
+  const [open, setOpen] = useState(false);
+  if (!job.script_log) return null;
+  return (
+    <Box>
+      <Button size="small" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        {open ? t.storageJobHideScriptLog : t.storageJobShowScriptLog}
+      </Button>
+      <Collapse in={open} unmountOnExit>
+        <Box
+          component="pre"
+          data-testid={`script-log-${job.id}`}
+          sx={{
+            fontFamily: 'monospace',
+            fontSize: '0.75rem',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-all',
+            maxHeight: 320,
+            overflow: 'auto',
+            m: 0,
+            p: 1,
+            bgcolor: 'action.hover',
+            borderRadius: 1,
+          }}
+        >
+          {scriptLogText(job.script_log)}
+        </Box>
+      </Collapse>
+    </Box>
+  );
 }
 
 function label(map: Record<string, MessageKey>, key: string, t: Translation): string {
@@ -294,6 +350,7 @@ export function StorageJobsSection({
                   <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
                     <Typography variant="subtitle2" sx={{ flex: 1 }}>
                       {label(KIND_LABEL, j.kind, t)}: {packageLabel(j)}
+                      {targetSuffix(j)}
                     </Typography>
                     <Typography variant="caption">{label(STATE_LABEL, j.state, t)}</Typography>
                     {canManage && (
@@ -323,6 +380,7 @@ export function StorageJobsSection({
                       {pr.current_file ? ` · ${pr.current_file}` : ''}
                     </Typography>
                   )}
+                  {canManage && <ScriptLog job={j} t={t} />}
                 </Box>
               );
             })}
@@ -347,15 +405,27 @@ export function StorageJobsSection({
             </TableHead>
             <TableBody>
               {history.map((j) => (
-                <TableRow key={j.id}>
-                  <TableCell>{label(KIND_LABEL, j.kind, t)}</TableCell>
-                  <TableCell>{packageLabel(j)}</TableCell>
-                  <TableCell>{j.initiated_by_name || j.initiated_by}</TableCell>
-                  <TableCell>{label(STATE_LABEL, j.state, t)}</TableCell>
-                  <TableCell>{jobError(j)}</TableCell>
-                  <TableCell>{formatDate(j.started_at ?? j.created_at, '')}</TableCell>
-                  <TableCell>{formatDate(j.finished_at, '')}</TableCell>
-                </TableRow>
+                <Fragment key={j.id}>
+                  <TableRow>
+                    <TableCell>{label(KIND_LABEL, j.kind, t)}</TableCell>
+                    <TableCell>
+                      {packageLabel(j)}
+                      {targetSuffix(j)}
+                    </TableCell>
+                    <TableCell>{j.initiated_by_name || j.initiated_by}</TableCell>
+                    <TableCell>{label(STATE_LABEL, j.state, t)}</TableCell>
+                    <TableCell>{jobError(j)}</TableCell>
+                    <TableCell>{formatDate(j.started_at ?? j.created_at, '')}</TableCell>
+                    <TableCell>{formatDate(j.finished_at, '')}</TableCell>
+                  </TableRow>
+                  {canManage && j.script_log && (
+                    <TableRow>
+                      <TableCell colSpan={7}>
+                        <ScriptLog job={j} t={t} />
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </Fragment>
               ))}
             </TableBody>
           </Table>

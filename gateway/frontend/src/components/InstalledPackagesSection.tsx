@@ -6,6 +6,7 @@ import {
   Alert,
   Box,
   Button,
+  Chip,
   IconButton,
   Stack,
   Table,
@@ -18,7 +19,7 @@ import {
 } from '@mui/material';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import type { InstalledPackage, InstalledPackages, PerfDisk } from '../api';
-import type { PortalApi, Translation } from './shared/types';
+import type { MessageKey, PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import { formatBytes, formatDiskBytes } from './shared/formatBytes';
 import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
@@ -144,6 +145,49 @@ function kindLabel(t: Translation, kind: string): string {
   if (kind === 'binary') return t.installedPackagesKindBinary;
   if (kind === 'model') return t.installedPackagesKindModel;
   return kind;
+}
+
+// Where the package is installed: native, or the distro of a WSL target.
+function targetLabel(t: Translation, target: string): string {
+  if (target.startsWith('wsl:')) return `WSL ${target.slice(4)}`;
+  return t.installedPackagesTargetNative;
+}
+
+// The agent's fixed verification failure classes; another one shows as sent.
+const VERIFY_CLASS_LABEL: Record<string, MessageKey> = {
+  'file missing': 'installedPackagesVerifyClassFileMissing',
+  'file changed': 'installedPackagesVerifyClassFileChanged',
+  'unexpected file': 'installedPackagesVerifyClassUnexpectedFile',
+  'link changed': 'installedPackagesVerifyClassLinkChanged',
+  'verification error': 'installedPackagesVerifyClassVerificationError',
+};
+
+// The "state changed" tooltip: that the digests differ (when they do), the
+// verification result with since when it holds, and that the witness is
+// display only.
+function StateChangedHint({ p, t }: Readonly<{ p: InstalledPackage; t: Translation }>) {
+  const v = p.verification;
+  const digestsDiffer =
+    p.snapshot_digest !== '' &&
+    p.install_snapshot_digest !== '' &&
+    p.snapshot_digest !== p.install_snapshot_digest;
+  let verification = '';
+  if (v) {
+    const since = formatDate(v.at, '');
+    if (v.state === 'failed') {
+      const key = VERIFY_CLASS_LABEL[v.class ?? ''];
+      verification = t.installedPackagesVerificationFailed(key ? t[key] : (v.class ?? ''), since);
+    } else if (v.state === 'ok') {
+      verification = t.installedPackagesVerificationOk(since);
+    }
+  }
+  return (
+    <>
+      {digestsDiffer && <div>{t.installedPackagesStateDiffers}</div>}
+      {verification && <div>{verification}</div>}
+      <div>{t.installedPackagesWitnessHint}</div>
+    </>
+  );
 }
 
 function packageName(p: InstalledPackage): string {
@@ -285,6 +329,7 @@ export function InstalledPackagesSection({
                   <TableCell>{t.installedPackagesColVersion}</TableCell>
                   <TableCell>{t.installedPackagesColSize}</TableCell>
                   <TableCell>{t.installedPackagesColInstalled}</TableCell>
+                  <TableCell>{t.installedPackagesColTarget}</TableCell>
                   <TableCell>{t.installedPackagesColPath}</TableCell>
                   <TableCell>{t.installedPackagesColStatus}</TableCell>
                   <TableCell />
@@ -304,6 +349,7 @@ export function InstalledPackagesSection({
                       <TableCell>{p.version}</TableCell>
                       <TableCell>{formatBytes(p.bytes)}</TableCell>
                       <TableCell>{formatDate(p.installed_at, '')}</TableCell>
+                      <TableCell>{targetLabel(t, p.target)}</TableCell>
                       <TableCell>
                         <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
                           <Typography
@@ -330,7 +376,21 @@ export function InstalledPackagesSection({
                           </Tooltip>
                         </Box>
                       </TableCell>
-                      <TableCell>{status(p)}</TableCell>
+                      <TableCell>
+                        <Stack spacing={0.5} sx={{ alignItems: 'flex-start' }}>
+                          {p.state_changed && (
+                            <Tooltip title={<StateChangedHint p={p} t={t} />}>
+                              <Chip
+                                size="small"
+                                color="warning"
+                                variant="outlined"
+                                label={t.installedPackagesStateChanged}
+                              />
+                            </Tooltip>
+                          )}
+                          {status(p)}
+                        </Stack>
+                      </TableCell>
                       <TableCell>
                         <Button
                           size="small"

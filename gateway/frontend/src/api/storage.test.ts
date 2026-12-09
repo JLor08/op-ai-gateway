@@ -45,6 +45,23 @@ describe('storage routes', () => {
     ]);
   });
 
+  it('posts the copy targets, never the legacy target_server_ids', async () => {
+    const fetcher = vi.fn().mockResolvedValue(json({ data: [] }));
+    await createPortalApi(fetcher).createCopyJobs('s1', 'p1', [
+      { server_id: 'a', target: 'native' },
+      { server_id: 'a', target: 'wsl:Ubuntu-24.04' },
+    ]);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe('/api/portal/storage-servers/s1/packages/p1/copies');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body)).toEqual({
+      targets: [
+        { server_id: 'a', target: 'native' },
+        { server_id: 'a', target: 'wsl:Ubuntu-24.04' },
+      ],
+    });
+  });
+
   it('cancels a job with POST and reads the 204', async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
     await createPortalApi(fetcher).cancelStorageJob('j/1');

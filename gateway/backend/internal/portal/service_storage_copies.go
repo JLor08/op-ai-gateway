@@ -159,7 +159,9 @@ func loopbackHost(host string) bool {
 // space is not reported is eligible without Fits: its agent reserves the
 // space at admission). TargetLabel is "native" or the distro name, Platform
 // the target's package platform, and PlatformWarning marks a legacy binary
-// (no platform) offered natively.
+// (no platform) offered natively. DistroStopped marks a WSL target whose
+// distro is stopped while its helper was ok when it last ran: a copy there
+// starts the distro.
 type CopyTargetDTO struct {
 	ServerID        string `json:"server_id"`
 	Name            string `json:"name"`
@@ -172,6 +174,7 @@ type CopyTargetDTO struct {
 	Fits            *bool  `json:"fits,omitempty"`
 	FreeBytes       int64  `json:"free_bytes,omitempty"`
 	RequiredBytes   int64  `json:"required_bytes,omitempty"`
+	DistroStopped   bool   `json:"distro_stopped,omitempty"`
 }
 
 // CopyTargetRef names one copy target: an AI server and native (also when
@@ -427,6 +430,7 @@ func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, vi
 		return refuse(CopyReasonTargetNotConfigured)
 	}
 	dto.Platform = row.Platform
+	dto.DistroStopped = target != routing.StorageInstallTargetNative && row.Helper == "stopped" && wslHelperUsable(row)
 	if reason := copyPackageVerdict(view, row, pkg, &dto); reason != "" {
 		return refuse(reason)
 	}

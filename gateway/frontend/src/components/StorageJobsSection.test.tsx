@@ -295,4 +295,83 @@ describe('StorageJobsSection', () => {
     );
     expect(await screen.findByText(t.errorCopyHashMismatch)).toBeInTheDocument();
   });
+  it('labels the scripting phase and the WSL target of a copy', async () => {
+    const copy = job({
+      id: 'c3',
+      kind: 'copy',
+      install_target: 'wsl:Ubuntu-24.04',
+      progress: { ...progress, phase: 'scripting' },
+    });
+    const listServerStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? [copy] : [],
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listServerStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="ai1"
+        scope="server"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-c3');
+    expect(row).toHaveTextContent(t.storageJobPhaseScripting);
+    expect(row).toHaveTextContent('qwen · WSL Ubuntu-24.04');
+  });
+
+  it('shows the script log of a job collapsed, as plain monospace text without ANSI escapes', async () => {
+    const log = '\u001b[31merror\u001b[0m: pip <b>failed</b>\u001b]0;title\u0007\nline two\u001bc';
+    const failed = job({
+      id: 'c4',
+      kind: 'copy',
+      state: 'failed',
+      error_code: 'install.script_failed',
+      script_log: log,
+    });
+    const listServerStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? [] : [failed],
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listServerStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="ai1"
+        scope="server"
+        sleep={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(t.errorInstallScriptFailed)).toBeInTheDocument();
+    const toggle = screen.getByRole('button', { name: t.storageJobShowScriptLog });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('script-log-c4')).toBeNull();
+    fireEvent.click(toggle);
+    const pre = await screen.findByTestId('script-log-c4');
+    expect(pre.tagName).toBe('PRE');
+    expect(pre.textContent).toBe('error: pip <b>failed</b>\nline two');
+    expect(pre.querySelector('b')).toBeNull();
+    expect(screen.getByRole('button', { name: t.storageJobHideScriptLog })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+  });
+
+  it('hides the script log from a caller who cannot manage the server', async () => {
+    const failed = job({ id: 'c5', state: 'failed', script_log: 'secret output' });
+    const listStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? [] : [failed],
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="s"
+        scope="storage"
+        canManage={false}
+        sleep={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText('chat/qwen')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: t.storageJobShowScriptLog })).toBeNull();
+    expect(screen.queryByText('secret output')).toBeNull();
+  });
 });

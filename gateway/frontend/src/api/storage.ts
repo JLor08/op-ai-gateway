@@ -109,6 +109,12 @@ export interface StorageJob {
   started_at: string | null;
   finished_at: string | null;
   progress?: StorageJobProgress;
+  // A copy's install target: native or wsl:<distro> (absent for other kinds
+  // and for an older gateway).
+  install_target?: string;
+  // The tail of the install script's output; sent only to callers who can
+  // manage the server. Free text from the script: render as plain text only.
+  script_log?: string;
 }
 
 export interface UploadFileRequest {
@@ -186,10 +192,24 @@ export interface HFImportRequest {
   paths: string[];
 }
 
-// One AI server as a copy target of a package (CopyTargetDTO).
+// The install target of an AI server's native install directories.
+export const COPY_TARGET_NATIVE = 'native';
+
+// One copy target of a package (CopyTargetDTO): an AI server and native or
+// one of its WSL distros.
 export interface CopyTarget {
   server_id: string;
   name: string;
+  // native or wsl:<distro>.
+  target: string;
+  // native, or the distro of a WSL target.
+  target_label: string;
+  // The target's package platform; empty when it reports none.
+  platform: string;
+  // A package without a matching platform is offered natively anyway.
+  platform_warning: boolean;
+  // A stopped WSL distro whose helper was ok at its last run: the copy starts it.
+  distro_stopped?: boolean;
   eligible: boolean;
   // copy.target_not_configured, copy.space_insufficient ... typed wide.
   reason?: string;
@@ -198,10 +218,17 @@ export interface CopyTarget {
   required_bytes?: number;
 }
 
+// One requested copy target (CopyTargetRef).
+export interface CopyTargetRef {
+  server_id: string;
+  target: string;
+}
+
 // The outcome for one requested target (CopyJobResultDTO): the queued job or
 // the code it was refused with.
 export interface CopyJobResult {
   target_server_id: string;
+  target: string;
   job?: StorageJob;
   error_code?: string;
 }
@@ -223,6 +250,25 @@ export interface InstalledPackage {
   installed_at: string;
   // The running delete, else the newest failed/cancelled one.
   delete_job?: StorageJob;
+  // native or wsl:<distro> (path is then a POSIX path inside the distro).
+  target: string;
+  // Display-only witness: the digest recomputed from the tree on disk and the
+  // install job's (both empty when unknown), and whether the state differs
+  // from the install (digests differ, or the verification failed).
+  snapshot_digest: string;
+  install_snapshot_digest: string;
+  state_changed: boolean;
+  verification?: InstalledVerification;
+}
+
+// The agent's last verification result of an installed snapshot package.
+export interface InstalledVerification {
+  // ok | failed
+  state: string;
+  // The failure class (failed only): file missing, file changed ...
+  class?: string;
+  // Since when this result holds; not the time of the last check.
+  at: string;
 }
 
 export interface InstalledPackages {
@@ -300,12 +346,12 @@ export function storageApi(fetcher: Fetcher) {
     createCopyJobs: async (
       serverId: string,
       packageId: string,
-      targetServerIds: string[],
+      targets: CopyTargetRef[],
     ): Promise<CopyJobResult[]> => {
       const res = await request<{ data: CopyJobResult[] }>(
         fetcher,
         `${base(serverId)}/packages/${encodeURIComponent(packageId)}/copies`,
-        { method: 'POST', body: { target_server_ids: targetServerIds } },
+        { method: 'POST', body: { targets } },
       );
       return res.data;
     },

@@ -207,7 +207,17 @@ export function StorageCatalogSection({
             <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
               <span>{p.platform || t.storagePlatformUnknown}</span>
               {p.install_script && <Chip size="small" label={t.storageScriptBadge} />}
+              {p.network && (
+                <Tooltip title={t.storageNetworkHint}>
+                  <Chip size="small" variant="outlined" label={t.storageNetworkBadge} />
+                </Tooltip>
+              )}
             </Stack>
+            {p.entrypoints.length > 0 && (
+              <Typography variant="caption" component="div" sx={{ wordBreak: 'break-all' }}>
+                {`${t.storageEntrypoints}: ${p.entrypoints.join(', ')}`}
+              </Typography>
+            )}
           </TableCell>
         )}
         <TableCell>{formatBytes(p.size_bytes)}</TableCell>
