@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
+	"slices"
 	"strings"
 	"time"
 )
@@ -263,7 +264,9 @@ type agentInstallCaps = portal.InstallCaps
 
 // validInstallCaps parses the block and reports whether it is plausible: a
 // transfer concurrency in 1..16. An invalid block is ignored, never rejects
-// the sample.
+// the sample. A host platform that is none of the package platforms is kept
+// as unknown, and a malformed targets list (validInstallTargets) is dropped
+// on its own: the rest of the block stays.
 func validInstallCaps(raw json.RawMessage) (agentInstallCaps, bool) {
 	var c agentInstallCaps
 	if err := json.Unmarshal(raw, &c); err != nil {
@@ -272,7 +275,65 @@ func validInstallCaps(raw json.RawMessage) (agentInstallCaps, bool) {
 	if c.MaxConcurrentTransfers < 1 || c.MaxConcurrentTransfers > 16 {
 		return agentInstallCaps{}, false
 	}
+	if c.Platform != "" && !portal.ValidPackagePlatform(c.Platform) {
+		c.Platform = ""
+	}
+	if !validInstallTargets(c.Targets) {
+		c.Targets = nil
+	}
 	return c, true
+}
+
+// maxInstallTargets bounds an agent's reported copy targets: native plus at
+// most eight WSL install roots. The agent's configuration refuses more
+// roots (server-agent config.MaxWSLInstallRoots), so a valid agent never
+// reports a list this check drops whole.
+const maxInstallTargets = 9
+
+// WSL install helper statuses an agent reports (InstallTarget.Helper and
+// .LastStatus).
+var installHelperStatuses = []string{"ok", "missing", "version_mismatch", "unavailable", "stopped"}
+
+// validInstallTargets reports whether a reported targets list is well formed:
+// at most maxInstallTargets rows, exactly one native row without helper fields, the
+// others wsl:<distro> with a helper status (and a last status, when present)
+// from the list, no target twice, and every platform a package platform or
+// empty.
+func validInstallTargets(ts []portal.InstallTarget) bool {
+	if ts == nil {
+		return true
+	}
+	if len(ts) > maxInstallTargets {
+		return false
+	}
+	seen := make(map[string]struct{}, len(ts))
+	natives := 0
+	for _, t := range ts {
+		if _, dup := seen[t.Target]; dup || !portal.ValidCopyTarget(t.Target) {
+			return false
+		}
+		seen[t.Target] = struct{}{}
+		if !validInstallTargetRow(t) {
+			return false
+		}
+		if t.Target == routing.StorageInstallTargetNative {
+			natives++
+		}
+	}
+	return natives == 1
+}
+
+// validInstallTargetRow checks one row of a targets list on its own: a
+// package platform or empty; the native row without helper fields, a WSL
+// row with a helper status (and a last status, when present) from the list.
+func validInstallTargetRow(t portal.InstallTarget) bool {
+	if t.Platform != "" && !portal.ValidPackagePlatform(t.Platform) {
+		return false
+	}
+	if t.Target == routing.StorageInstallTargetNative {
+		return t.Helper == "" && t.LastStatus == ""
+	}
+	return slices.Contains(installHelperStatuses, t.Helper) && (t.LastStatus == "" || slices.Contains(installHelperStatuses, t.LastStatus))
 }
 
 // sanitizeStorageInventory bounds and cleans a reported inventory: more than

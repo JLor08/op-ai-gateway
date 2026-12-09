@@ -35,3 +35,17 @@ func PackageDigest(files []FileDigest) string {
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
+
+// ValidSHA256 reports whether s is a SHA-256 in the form every package
+// document and record uses: 64 lowercase hex digits.
+func ValidSHA256(s string) bool {
+	if len(s) != 2*sha256.Size {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}

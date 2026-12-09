@@ -51,6 +51,9 @@ type Listing struct {
 	Format        string
 	Entries       []Entry
 	UnpackedBytes int64
+	// Descriptor is the validated root op-package.json, nil when the archive
+	// has none.
+	Descriptor *Descriptor `json:"descriptor,omitempty"`
 }
 
 // Archive error codes.
@@ -159,6 +162,7 @@ type inspector struct {
 	listed  map[string]struct{} // exact paths of directories already in the listing
 	ex      *extractor          // non-nil: write accepted entries (see Extract)
 	ctx     context.Context     // non-nil: checked per entry and while copying
+	descBuf *capBuffer          // non-nil once the root descriptor was seen
 }
 
 func newInspector(format string, lim Limits) *inspector {
@@ -174,6 +178,16 @@ func newInspector(format string, lim Limits) *inspector {
 func (in *inspector) result(err error) (Listing, error) {
 	if err != nil {
 		return Listing{}, err
+	}
+	if in.descBuf != nil {
+		d, perr := ParseDescriptor(in.descBuf.b)
+		if perr == nil {
+			perr = d.CheckAgainst(in.listing.Entries)
+		}
+		if perr != nil {
+			return Listing{}, perr
+		}
+		in.listing.Descriptor = &d
 	}
 	return in.listing, nil
 }
@@ -320,6 +334,10 @@ func (in *inspector) addFileEntry(p string, exec, scanDescriptorSig bool, r io.R
 	writers := []io.Writer{sha, crc}
 	if scanDescriptorSig {
 		writers = append(writers, sigScan)
+	}
+	if p == DescriptorName {
+		in.descBuf = &capBuffer{max: maxDescriptorBytes + 1}
+		writers = append(writers, in.descBuf)
 	}
 	out, sink, err := in.createExtracted(p, exec, remaining)
 	if err != nil {

@@ -6,11 +6,15 @@ package transfer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-server-agent/internal/gwapi"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 )
 
 type fakeConsumer struct {
@@ -119,5 +123,48 @@ func TestTransferDriverNeverAppliesBeforeADocumentIsHeld(t *testing.T) {
 	d.Sync(context.Background(), nil)
 	if len(c.applied) != 1 || c.applied[0].ETag != "v1" || !d.Applied() {
 		t.Fatalf("after 200: applied=%+v", c.applied)
+	}
+}
+
+// TestReportFitsTheGatewayFrameLimit pins the report bound: sixteen scripted
+// jobs whose 16 KiB logs escape six-fold would come to about 1.5 MiB, over the
+// gateway's 1 MiB frame read limit. The marshalled report stays within it,
+// every log keeping its tail, and a report that fits is left as it is.
+func TestReportFitsTheGatewayFrameLimit(t *testing.T) {
+	log := strings.Repeat("<\x01", 8<<10-2) + "end ✓"
+	jobs := make([]JobReport, 16)
+	for i := range jobs {
+		jobs[i] = JobReport{JobID: fmt.Sprintf("job_%02d", i), Phase: PhaseScripting, ScriptLog: log}
+	}
+	full, _ := json.Marshal(Report{Jobs: jobs})
+	if len(full) <= int(gwapi.MaxWSFrameBytes) {
+		t.Fatalf("setup: the unbounded report is %d bytes, not over the limit", len(full))
+	}
+	d := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), nil, &fakeConsumer{report: Report{Jobs: jobs}})
+	raw, ok := d.Report()
+	if !ok || len(raw)+reportFrameEnvelopeBytes > int(gwapi.MaxWSFrameBytes) {
+		t.Fatalf("report = %d bytes, ok %v", len(raw), ok)
+	}
+	frame, _ := json.Marshal(struct {
+		Type string          `json:"type"`
+		Data json.RawMessage `json:"data"`
+	}{"transfer_report", raw})
+	if len(frame) > int(gwapi.MaxWSFrameBytes) {
+		t.Fatalf("frame = %d bytes", len(frame))
+	}
+	var got Report
+	if err := json.Unmarshal(raw, &got); err != nil || len(got.Jobs) != 16 {
+		t.Fatalf("decoded = %d jobs, %v", len(got.Jobs), err)
+	}
+	for _, j := range got.Jobs {
+		if j.ScriptLog == "" || !strings.HasSuffix(log, j.ScriptLog) || !strings.HasSuffix(j.ScriptLog, "end ✓") || !utf8.ValidString(j.ScriptLog) {
+			t.Fatalf("%s log = %d bytes", j.JobID, len(j.ScriptLog))
+		}
+	}
+
+	small := []JobReport{{JobID: "a", Phase: PhaseScripting, ScriptLog: log}}
+	raw, _ = NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), nil, &fakeConsumer{report: Report{Jobs: small}}).Report()
+	if err := json.Unmarshal(raw, &got); err != nil || got.Jobs[0].ScriptLog != log {
+		t.Fatalf("a report that fits must keep its log whole: %v", err)
 	}
 }

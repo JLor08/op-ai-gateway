@@ -137,6 +137,29 @@ type InstalledPackage struct {
 	Files       int       `json:"files"`
 	Bytes       int64     `json:"bytes"`
 	InstalledAt time.Time `json:"installed_at"`
+	// Target is where the package is installed: "native" for the agent's
+	// own host ("wsl:<distro>" for a WSL distro).
+	Target string `json:"target,omitempty"`
+	// SnapshotDigest is a snapshot package's digest recomputed from the tree
+	// on disk by the last re-verification (never copied from the ledger);
+	// empty for a package without a snapshot, before its first
+	// re-verification, when the tree could not be read as a snapshot, or
+	// after a failed check of a WSL package (the distro's install helper
+	// recomputes no digest).
+	SnapshotDigest string `json:"snapshot_digest,omitempty"`
+	// Verification is a snapshot package's last verification result; nil
+	// for a package without a snapshot or before its first check.
+	Verification *Verification `json:"verification,omitempty"`
+}
+
+// Verification is the last verification result of an installed snapshot
+// package: State "ok" or "failed", the failure Class ("file missing", "file
+// changed", "unexpected file", "link changed" or "verification error"; never
+// a path) and the time of the check.
+type Verification struct {
+	State string    `json:"state"`
+	Class string    `json:"class,omitempty"`
+	At    time.Time `json:"at"`
 }
 
 // StorageCaps describes this agent's storage-server role.
@@ -161,6 +184,40 @@ type InstallCaps struct {
 	// portal can say whether installed binaries may run here; the gateway can
 	// never change it.
 	AllowInstalledBinaries bool `json:"allow_installed_binaries"`
+	// Platform is this host's package platform (linux-x86_64, linux-aarch64,
+	// darwin-arm64 or windows-x86_64), empty when the host is none of them.
+	Platform string `json:"platform,omitempty"`
+	// AllowScripts is the effective install_allow_scripts opt-in: on, a
+	// binaries dir configured, and the agent not running as uid 0 (natively
+	// it never runs a script as root; never on Windows).
+	AllowScripts bool `json:"allow_scripts,omitempty"`
+	// Targets lists where this agent installs copies: first always
+	// {target:"native"} with Platform, then one row per configured WSL install
+	// root, {target:"wsl:<distro>"} with the platform its helper reported
+	// (linux-<arch>), the helper status (ok, missing, version_mismatch,
+	// unavailable or stopped), the status of the last check of the running
+	// distro (last_status) and the root's total and free bytes from the last
+	// ok statfs (kept while it is stopped, absent before the first).
+	Targets []InstallTarget `json:"targets,omitempty"`
+}
+
+// InstallTarget is one copy target of an agent (InstallCaps.Targets).
+type InstallTarget struct {
+	Target   string `json:"target"`
+	Platform string `json:"platform"`
+	Helper   string `json:"helper,omitempty"`
+	// LastStatus is a WSL target's helper status at the last check that
+	// reached its running distro (absent before one, and for native). A
+	// stopped target whose last_status is ok had a working helper when it
+	// last ran, so a copy into it may start the distro.
+	LastStatus string `json:"last_status,omitempty"`
+	// AllowScripts is, for a WSL target, whether a scripted package may be
+	// copied there: install_allow_scripts is on and runtime_wsl_user is not
+	// refused (never root). Absent (false) for native, whose value is
+	// InstallCaps.AllowScripts.
+	AllowScripts bool    `json:"allow_scripts,omitempty"`
+	TotalBytes   *uint64 `json:"total_bytes,omitempty"`
+	FreeBytes    *uint64 `json:"free_bytes,omitempty"`
 }
 
 // StoragePackageInventory lists the files of one package found on disk.

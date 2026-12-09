@@ -20,3 +20,12 @@ func changeTime(fi fs.FileInfo) (ns int64, ok bool) {
 	}
 	return st.Ctimespec.Nano(), true
 }
+
+// fileIdentity returns the device and inode os.SameFile compares on macOS.
+func fileIdentity(fi fs.FileInfo) (dev, ino uint64, ok bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, false
+	}
+	return uint64(st.Dev), st.Ino, true
+}

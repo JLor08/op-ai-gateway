@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -35,6 +36,18 @@ const AgentFeatureStorageTarget = "storage_target"
 // delete only for an agent that declares it; an agent whose declaration is not
 // known yet counts as not declaring it.
 const AgentFeatureInstalledBinaries = "runtime_installed_binaries"
+
+// AgentFeatureInstallScripts is the feature an agent declares when it runs a
+// binary package's install script (op-package.json install_script). A script
+// package is offered to and copied onto only such an agent: an older one
+// would install it as a plain archive and never run the script.
+const AgentFeatureInstallScripts = "install_scripts"
+
+// AgentFeatureInstallWSLTargets is the feature an agent declares when it
+// installs copies into its WSL distros. The WSL rows of its install block
+// count only for such an agent, and a copy entry names a non-native target
+// only to it.
+const AgentFeatureInstallWSLTargets = "install_wsl_targets"
 
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
@@ -74,6 +87,11 @@ const (
 	// job's snapshot.
 	CopyErrResultInvalid = "copy.result_invalid"
 )
+
+// maxStorageScriptLogBytes bounds the script log a copy outcome stores: the
+// agent's own tail size (16 KiB of UTF-8). A longer log is cut from the front,
+// keeping its last bytes, as the agent's tail does.
+const maxStorageScriptLogBytes = 16 << 10
 
 // Bounds of what an agent-reported outcome may store on a job.
 const (
@@ -151,6 +169,10 @@ type AgentCopyJobDTO struct {
 	Source        AgentSourceEndpointDTO `json:"source"`
 	Secret        string                 `json:"secret"`
 	ExpiresAt     time.Time              `json:"expires_at"`
+	// Target is where the package is installed: omitted for the agent's own
+	// host, "wsl:<distro>" for one of its WSL install roots (only for an
+	// agent that declares AgentFeatureInstallWSLTargets).
+	Target string `json:"target,omitempty"`
 }
 
 // AgentSourceEndpointDTO is where the storage server's listener is reached.
@@ -236,6 +258,10 @@ type AgentTransferJobReport struct {
 	ErrorCode    string                  `json:"error_code,omitempty"`
 	ErrorMessage string                  `json:"error_message,omitempty"`
 	Result       *AgentTransferJobResult `json:"result,omitempty"`
+	// ScriptLog is the tail of a scripted install's output, the one
+	// free-text field of a report: stored bounded with a copy's outcome and
+	// shown only to those who manage the target server.
+	ScriptLog string `json:"script_log,omitempty"`
 }
 
 // AgentTransferJobResult is what a finished job produced.
@@ -244,6 +270,12 @@ type AgentTransferJobResult struct {
 	Entries       json.RawMessage    `json:"entries,omitempty"`
 	UnpackedBytes int64              `json:"unpacked_bytes,omitempty"`
 	Path          string             `json:"path,omitempty"`
+	// Descriptor is the archive's op-package.json as the agent reports it. It
+	// is re-validated before it is stored; see settleIngestPackageLocked.
+	Descriptor json.RawMessage `json:"descriptor,omitempty"`
+	// SnapshotDigest is the digest over the sealed tree of a scripted
+	// install; a copy's done result keeps it (recordCopyOutcome).
+	SnapshotDigest string `json:"snapshot_digest,omitempty"`
 }
 
 // AgentHFListResult is the outcome of one Hugging Face list request.
@@ -287,6 +319,10 @@ type StorageJobSnapshot struct {
 	// stored snapshot keeps parsing); absent on every other job.
 	Entries       json.RawMessage `json:"entries,omitempty"`
 	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
+	// InstallScript marks a copy of a binary whose descriptor names an
+	// install script: delivery checks that the target agent still declares
+	// install_scripts. Additive; absent on every other job.
+	InstallScript bool `json:"install_script,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`
@@ -338,6 +374,10 @@ type storageRuntime struct {
 	// by mu.
 	copyGood      map[string]copyGoodEntry
 	copyFailSince map[string]time.Time
+	// copyPhase is the newest phase the target reported for each running
+	// copy (a copy past its pull keeps its entry without a source,
+	// copyPastPull). Guarded by mu.
+	copyPhase map[string]string
 	// hfListings are the Hugging Face list requests and their results by
 	// request id, kept for hfListingTTL (service_storage_hf.go). Guarded by mu.
 	hfListings map[string]*hfListing
@@ -368,6 +408,30 @@ type InstallCaps struct {
 	// runtime_allow_installed_binaries (ADR-024): informational only, the
 	// gateway cannot change it.
 	AllowInstalledBinaries bool `json:"allow_installed_binaries,omitempty"`
+	// Platform is the host's package platform, empty when unknown.
+	Platform string `json:"platform,omitempty"`
+	// AllowScripts is the agent's effective native script opt-in.
+	AllowScripts bool `json:"allow_scripts,omitempty"`
+	// Targets lists the agent's copy targets: native, then one row per WSL
+	// install root (they count only for an agent declaring
+	// AgentFeatureInstallWSLTargets).
+	Targets []InstallTarget `json:"targets,omitempty"`
+}
+
+// InstallTarget is one copy target of an agent (mirrors the agent's
+// sample.InstallTarget). For a WSL row Helper is the helper status of the
+// last check (ok, missing, version_mismatch, unavailable or stopped),
+// LastStatus the one of the last check that reached the running distro,
+// AllowScripts whether a script package may be copied there, and the bytes
+// come from the root's last ok statfs (absent before one).
+type InstallTarget struct {
+	Target       string  `json:"target"`
+	Platform     string  `json:"platform"`
+	Helper       string  `json:"helper,omitempty"`
+	LastStatus   string  `json:"last_status,omitempty"`
+	AllowScripts bool    `json:"allow_scripts,omitempty"`
+	TotalBytes   *uint64 `json:"total_bytes,omitempty"`
+	FreeBytes    *uint64 `json:"free_bytes,omitempty"`
 }
 
 // StorageTargetStatusDTO is the live state of a server's copy-target role.
@@ -381,32 +445,20 @@ type StorageTargetStatusDTO struct {
 }
 
 // storageTargetStatus derives srv's copy-target status from the declared
-// features and the stored install capabilities. A read error or an unreadable
-// document counts as "no capabilities".
+// features and the stored install capabilities (copyTargetView). A read error
+// or an unreadable document counts as "no capabilities".
 func (s *Service) storageTargetStatus(ctx context.Context, srv routing.AIServer) StorageTargetStatusDTO {
-	var st StorageTargetStatusDTO
-	st.Declared = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureStorageTarget)
-	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
-	if err != nil {
-		// The error is not logged: it may carry store details beyond the id.
-		slog.Warn("storage target status: capabilities read failed", "server_id", srv.ID)
-		return st
+	v := s.copyTargetView(ctx, srv)
+	return StorageTargetStatusDTO{
+		Declared: v.declared, BinariesDir: v.caps.BinariesDir, ModelsDir: v.caps.ModelsDir,
+		MaxConcurrentTransfers: v.caps.MaxConcurrentTransfers,
 	}
-	if !ok || caps.InstallJSON == "" {
-		return st
-	}
-	var raw InstallCaps
-	if err := json.Unmarshal([]byte(caps.InstallJSON), &raw); err != nil {
-		return st
-	}
-	st.BinariesDir, st.ModelsDir, st.MaxConcurrentTransfers = raw.BinariesDir, raw.ModelsDir, raw.MaxConcurrentTransfers
-	return st
 }
 
 // ValidTransferPhase reports whether p is a job phase an agent may report.
 func ValidTransferPhase(p string) bool {
 	switch p {
-	case "queued", "transferring", "verifying", "extracting", "installing", transferPhaseDone, transferPhaseFailed, transferPhaseCancelled:
+	case "queued", "transferring", "verifying", "extracting", "installing", "scripting", transferPhaseDone, transferPhaseFailed, transferPhaseCancelled:
 		return true
 	}
 	return false
@@ -543,6 +595,9 @@ func (s *Service) addStorageSectionJob(ctx context.Context, sec *AgentStorageSec
 			return true, nil
 		case res.code != "":
 			// omitted; the sweeper fails it with the code
+		case res.d.path.Host == "":
+			// past its pull without a path (deriveCopyGraced): the target
+			// reads nothing more, so it needs no grant
 		default:
 			sec.Grants = append(sec.Grants, res.d.grant(job))
 		}
@@ -657,6 +712,10 @@ type storageOutcome struct {
 	ErrorCode    string
 	ErrorMessage string
 	Result       *AgentTransferJobResult
+	// ScriptLog (bounded) and SnapshotDigest (validated) are a copy's only:
+	// they are written with the job's outcome (FinishStorageCopyJob).
+	ScriptLog      string
+	SnapshotDigest string
 }
 
 func (o storageOutcome) resultJSON() string {
@@ -670,9 +729,32 @@ func (o storageOutcome) resultJSON() string {
 	return string(raw)
 }
 
-// clampText cuts s to at most n bytes on a rune boundary (a split rune would be
-// invalid UTF-8, which Postgres rejects in a text column).
+// clampScriptLog bounds a reported script log: NUL bytes are dropped
+// (cleanText), then at most maxStorageScriptLogBytes are kept from the end,
+// starting at a rune boundary.
+func clampScriptLog(s string) string {
+	s = cleanText(s)
+	if len(s) <= maxStorageScriptLogBytes {
+		return s
+	}
+	s = s[len(s)-maxStorageScriptLogBytes:]
+	for len(s) > 0 && !utf8.RuneStart(s[0]) {
+		s = s[1:]
+	}
+	return s
+}
+
+// cleanText makes agent-reported text storable in a text column: Postgres
+// rejects a NUL byte (valid UTF-8, and what a JSON \u0000 decodes to) and
+// invalid UTF-8, so NUL is dropped and invalid sequences become U+FFFD.
+func cleanText(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "\uFFFD")
+}
+
+// clampText cleans s (cleanText) and cuts it to at most n bytes on a rune
+// boundary (a split rune would be invalid UTF-8).
 func clampText(s string, n int) string {
+	s = cleanText(s)
 	if len(s) <= n {
 		return s
 	}
@@ -732,6 +814,9 @@ func (s *Service) ingestReportedJob(ctx context.Context, serverID string, jr Age
 	}
 	state, terminal := reportedJobState(jr.Phase)
 	if !terminal {
+		if job.Kind == routing.StorageJobCopy {
+			s.noteCopyPhase(job.ID, jr.Phase)
+		}
 		return true, nil
 	}
 	out := storageOutcome{
@@ -739,6 +824,9 @@ func (s *Service) ingestReportedJob(ctx context.Context, serverID string, jr Age
 		ErrorCode:    clampText(jr.ErrorCode, maxStorageErrorCodeLen),
 		ErrorMessage: clampText(jr.ErrorMessage, maxStorageErrorMessageLen),
 		Result:       jr.Result,
+	}
+	if job.Kind == routing.StorageJobCopy {
+		out.ScriptLog = clampScriptLog(jr.ScriptLog)
 	}
 	if state == routing.StorageJobFailed && out.ErrorCode == "" {
 		out.ErrorCode = storageErrJobFailed
@@ -798,7 +886,15 @@ func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.Storag
 // its document). It does not push the document: every caller finishes under
 // catalogMu and pushes after releasing it.
 func (s *Service) finishStorageJobStore(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
-	err := s.routes.FinishStorageJob(ctx, job.ID, out.State, s.clock().UTC(), out.ErrorCode, out.ErrorMessage, out.resultJSON())
+	err := s.routes.FinishStorageCopyJob(ctx, job.ID, routing.StorageJobOutcome{
+		State:          out.State,
+		At:             s.clock().UTC(),
+		ErrorCode:      out.ErrorCode,
+		ErrorMessage:   out.ErrorMessage,
+		ResultJSON:     out.resultJSON(),
+		ScriptLog:      out.ScriptLog,
+		SnapshotDigest: out.SnapshotDigest,
+	})
 	if err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
 		return err
 	}
@@ -844,7 +940,8 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 // agent-driven job fails when it went silent. A store error skips the job
 // until the next pass.
 func (s *Service) sweepVerdict(ctx context.Context, job routing.StorageJob, now time.Time, lastReport func(string) (time.Time, bool), servers *serverPresence) (storageOutcome, bool) {
-	if out, ok, done := sweepServersVerdict(ctx, job, servers); done {
+	pastPull := job.Kind == routing.StorageJobCopy && job.State == routing.StorageJobRunning && s.copyIsPastPull(job.ID)
+	if out, ok, done := sweepServersVerdict(ctx, job, servers, pastPull); done {
 		return out, ok
 	}
 	if job.State != routing.StorageJobRunning {
@@ -867,11 +964,16 @@ func sweepFail(code, msg string) (storageOutcome, bool) {
 
 // sweepServersVerdict fails a job whose source or target server is gone, or a
 // copy whose source lost the storage role or whose target lost the ai role.
-// done is false when the job passes; a store error skips the job (done, not
-// ok).
-func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *serverPresence) (out storageOutcome, ok, done bool) {
+// A copy past its pull (pastPull) no longer needs its source: its source is
+// not checked, like a lost network path (deriveCopyGraced keeps delivering
+// it), so a running install script is not killed. done is false when the job
+// passes; a store error skips the job (done, not ok).
+func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *serverPresence, pastPull bool) (out storageOutcome, ok, done bool) {
 	rows := map[string]routing.AIServer{}
 	for _, id := range jobServerIDs(job) {
+		if pastPull && id == job.SourceServerID {
+			continue
+		}
 		srv, exists, err := servers.get(ctx, id)
 		if err != nil {
 			slog.Error("storage sweep: server lookup failed", "job_id", job.ID, "err", err)
@@ -884,7 +986,7 @@ func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *s
 		rows[id] = srv
 	}
 	if job.Kind == routing.StorageJobCopy &&
-		(!rows[job.SourceServerID].HasRole(routing.ServerRoleStorage) || !rows[job.TargetServerID].HasRole(routing.ServerRoleAI)) {
+		((!pastPull && !rows[job.SourceServerID].HasRole(routing.ServerRoleStorage)) || !rows[job.TargetServerID].HasRole(routing.ServerRoleAI)) {
 		// A role removed after the job was created (defence in depth: the
 		// roles are checked at creation).
 		out, ok = sweepFail(copyResultServerNotFound, "the source lost its storage role or the target its ai role")

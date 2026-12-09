@@ -34,14 +34,15 @@ const intentFileName = "intent.json"
 // layout files are this job's partial install. The package coordinates are
 // recorded so that a staging directory alone locates its package directory.
 type installIntent struct {
-	PackageID     string          `json:"package_id"`
-	Kind          string          `json:"kind"`
-	Category      string          `json:"category,omitempty"`
-	Name          string          `json:"name"`
-	Version       string          `json:"version"`
-	Files         []intentFile    `json:"files"`
-	Entries       json.RawMessage `json:"entries,omitempty"`
-	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
+	PackageID     string             `json:"package_id"`
+	Kind          string             `json:"kind"`
+	Category      string             `json:"category,omitempty"`
+	Name          string             `json:"name"`
+	Version       string             `json:"version"`
+	Files         []intentFile       `json:"files"`
+	Entries       json.RawMessage    `json:"entries,omitempty"`
+	UnpackedBytes int64              `json:"unpacked_bytes,omitempty"`
+	Descriptor    *pkgfmt.Descriptor `json:"descriptor,omitempty"`
 }
 
 type intentFile struct {
@@ -158,7 +159,7 @@ func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailu
 	if e.Kind != p.Kind || e.Category != p.Category || e.Name != p.Name || e.Version != p.Version || e.ArchiveFormat != p.ArchiveFormat || len(e.Files) != len(j.files) {
 		return nil, conflict
 	}
-	res := &transfer.JobResult{Entries: e.Entries, UnpackedBytes: e.UnpackedBytes}
+	res := &transfer.JobResult{Entries: e.Entries, UnpackedBytes: e.UnpackedBytes, Descriptor: e.Descriptor}
 	for i, f := range j.files {
 		mf := e.Files[i]
 		if mf.RelPath != f.rel || mf.Size != f.size || (f.expected != "" && mf.SHA256 != f.expected) {
@@ -287,7 +288,7 @@ func newIntent(j *installJob, listing *pkgfmt.Listing) (*installIntent, error) {
 		if err != nil {
 			return nil, err
 		}
-		in.Entries, in.UnpackedBytes = raw, listing.UnpackedBytes
+		in.Entries, in.UnpackedBytes, in.Descriptor = raw, listing.UnpackedBytes, listing.Descriptor
 	}
 	return in, nil
 }
@@ -392,7 +393,7 @@ func (s *Server) loadIntent(j *installJob) (*installIntent, *jobFailure) {
 	}
 	for i, f := range j.files {
 		fi := in.Files[i]
-		if fi.RelPath != f.rel || fi.Size != f.size || !validHexSHA256(fi.SHA256) || (f.expected != "" && fi.SHA256 != f.expected) {
+		if fi.RelPath != f.rel || fi.Size != f.size || !pkgfmt.ValidSHA256(fi.SHA256) || (f.expected != "" && fi.SHA256 != f.expected) {
 			return nil, bad
 		}
 	}
@@ -513,8 +514,8 @@ func moveRecovered(j *installJob, dests []string, move []bool, ioFail *jobFailur
 func (s *Server) writeInstalledManifest(j *installJob, dests []string, in *installIntent) (*transfer.JobResult, *jobFailure) {
 	ioFail := j.ioFail("the package manifest could not be written")
 	p := j.spec
-	e := catalogEntry{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, ArchiveFormat: p.ArchiveFormat, Entries: in.Entries, UnpackedBytes: in.UnpackedBytes}
-	res := &transfer.JobResult{Entries: in.Entries, UnpackedBytes: in.UnpackedBytes}
+	e := catalogEntry{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, ArchiveFormat: p.ArchiveFormat, Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor}
+	res := &transfer.JobResult{Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor}
 	for i, f := range in.Files {
 		fi, err := j.root.Lstat(dests[i])
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {
@@ -760,7 +761,7 @@ func (s *Server) readUndoIntent(root *os.Root, jobID string) (undoPlan, bool) {
 	}
 	dests := make([]string, 0, len(in.Files))
 	for _, f := range in.Files {
-		if !pkgfmt.ValidRelPath(f.RelPath) || !validHexSHA256(f.SHA256) {
+		if !pkgfmt.ValidRelPath(f.RelPath) || !pkgfmt.ValidSHA256(f.SHA256) {
 			return undoPlan{}, false
 		}
 		dests = append(dests, path.Join(pkgDir, f.RelPath))

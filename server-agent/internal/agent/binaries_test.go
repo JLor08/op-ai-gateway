@@ -5,10 +5,14 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/install"
+	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/sample"
 	"os"
 	"os/exec"
@@ -16,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -316,8 +321,8 @@ func TestWSLEntriesNotProbedWithoutExeOrUser(t *testing.T) {
 				t.Fatalf("calls: %v", f.joined())
 			}
 			list, _ := b.pending()
-			if len(*list) != 1 || (*list)[0].Path != wslVLLM {
-				t.Fatalf("rows: %+v", list)
+			if len(*list) != 1 || (*list)[0].Path != wslVLLM || (*list)[0].Allowed {
+				t.Fatalf("rows: %+v, want the entry listed unallowed (Permit refuses every WSL spec)", list)
 			}
 		})
 	}
@@ -830,32 +835,6 @@ func TestWSLListFailureAddressesNoDistroAndKeepsVersion(t *testing.T) {
 	}
 }
 
-func TestParseRunningDistros(t *testing.T) {
-	utf16 := "\xff\xfeU\x00b\x00u\x00n\x00t\x00u\x00\r\x00\n\x00D\x00e\x00b\x00i\x00a\x00n\x00\r\x00\n\x00"
-	for _, tc := range []struct {
-		name string
-		in   string
-		want []string
-	}{
-		{"plain", "Ubuntu-24.04\nDebian\n", []string{"ubuntu-24.04", "debian"}},
-		{"crlf and blanks", "Ubuntu-24.04\r\n\r\n  \r\nDebian\r\n", []string{"ubuntu-24.04", "debian"}},
-		{"bom", "\uFEFFUbuntu-24.04\n", []string{"ubuntu-24.04"}},
-		{"case folded", "UBUNTU-24.04\n", []string{"ubuntu-24.04"}},
-		{"utf16 as bytes", utf16, []string{"ubuntu", "debian"}},
-		{"empty", "", nil},
-	} {
-		got := parseRunningDistros([]byte(tc.in))
-		if len(got) != len(tc.want) {
-			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
-		}
-		for _, n := range tc.want {
-			if !got[n] {
-				t.Errorf("%s: %q missing from %v", tc.name, n, got)
-			}
-		}
-	}
-}
-
 const rpcBanner = "ggml_cuda_init: found 1 CUDA devices\nStarting RPC server v10.0.2\n  endpoint       : 127.0.0.1:50052\n"
 
 func protoRunner(proto string, ran *[]string) func(context.Context, string) (string, error) {
@@ -1222,4 +1201,211 @@ func TestExecRPCProtocolReturnsWhenSessionLeaderHoldsOutput(t *testing.T) {
 	if d, limit := time.Since(start), timeout+binaryWaitDelay+2*time.Second; d > limit {
 		t.Fatalf("probe returned after %v, want within %v", d, limit)
 	}
+}
+
+// TestInventoryListsEntrypointsOnly runs the inventory against a real install
+// ledger: a package whose descriptor declares entry points contributes only
+// those (another executable of the package is neither listed nor probed),
+// while a legacy package keeps contributing every executable file.
+func TestInventoryListsEntrypointsOnly(t *testing.T) {
+	root := t.TempDir()
+	bins := filepath.Join(root, "bins")
+	sum := func(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
+	// Every executable is named llama-server, so the inventory probes each
+	// one it lists.
+	write := func(pkg, rel string, body []byte) install.RecordFile {
+		t.Helper()
+		abs := filepath.Join(pkg, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, body, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return install.RecordFile{RelPath: rel, Size: int64(len(body)), SHA256: sum(body), Executable: true}
+	}
+	led := install.OpenLedger(filepath.Join(root, "state", "ledger.json"), install.LedgerDirs{Binaries: bins, Models: filepath.Join(root, "models")}, t.Logf)
+	limited := filepath.Join(bins, "tool", "v1")
+	entry := write(limited, "bin/"+exeName("llama-server"), []byte("entry"))
+	helper := write(limited, "tools/"+exeName("llama-server"), []byte("helper"))
+	if err := led.Add(install.Record{
+		JobID: "j1", Kind: pkgfmt.KindBinary, Name: "tool", Version: "v1", Path: limited, InstalledAt: time.Unix(1000, 0).UTC(),
+		Files:      []install.RecordFile{helper, entry},
+		Descriptor: &pkgfmt.Descriptor{Platform: pkgfmt.PlatformLinuxX8664, Entrypoints: []string{entry.RelPath}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(bins, "legacy", "v1")
+	a := write(legacy, "a/"+exeName("llama-server"), []byte("a"))
+	b := write(legacy, "b/"+exeName("llama-server"), []byte("b"))
+	if err := led.Add(install.Record{
+		JobID: "j2", Kind: pkgfmt.KindBinary, Name: "legacy", Version: "v1", Path: legacy, InstalledAt: time.Unix(2000, 0).UTC(),
+		Files: []install.RecordFile{a, b},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	probed := map[string]bool{}
+	inv := newBinaryInventory(nil, wslProbeConfig{}).withInstalled(led)
+	inv.runVersion = func(_ context.Context, p string) (string, error) {
+		mu.Lock()
+		probed[p] = true
+		mu.Unlock()
+		return llamaVersionOutput, nil
+	}
+	inv.runProtocol = func(context.Context, string) (string, error) { return "", errors.New("no") }
+	inv.rescan(context.Background())
+
+	want := map[string]bool{
+		filepath.Join(limited, filepath.FromSlash(entry.RelPath)): true,
+		filepath.Join(legacy, filepath.FromSlash(a.RelPath)):      true,
+		filepath.Join(legacy, filepath.FromSlash(b.RelPath)):      true,
+	}
+	got := map[string]bool{}
+	for _, bi := range inv.current {
+		got[bi.Path] = true
+		if !bi.Allowed {
+			t.Errorf("%s listed allowed:false", bi.Path)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("inventory = %v, want %v", got, want)
+	}
+	for p := range want {
+		if !got[p] || !probed[p] {
+			t.Errorf("%s: listed %v, probed %v; want both", p, got[p], probed[p])
+		}
+	}
+	if h := filepath.Join(limited, filepath.FromSlash(helper.RelPath)); got[h] || probed[h] {
+		t.Errorf("non-entry-point executable listed %v, probed %v", got[h], probed[h])
+	}
+}
+
+// TestInventoryListsWSLEntrypoints: an installed WSL package's entry point
+// is listed as wsl://<distro><path>. While the distro runs it is verified
+// (the start's verification) and then probed through the distro, exactly as
+// an allowlisted wsl:// entry; a failed verification lists it unallowed and
+// runs nothing. A stopped distro is never addressed: neither verified nor
+// probed, the entry keeps its last good version, while one whose last check
+// failed and a package a delete has marked are listed unallowed. Each check
+// runs under the inventory's own bound. Without a usable WSL configuration
+// every entry point is listed unallowed and nothing is called.
+func TestInventoryListsWSLEntrypoints(t *testing.T) {
+	const lp = "/srv/wsl/binaries/vllm/0.33/venv/bin/vllm"
+	entry := "wsl://Ubuntu-24.04" + lp
+	bad := "wsl://Ubuntu-24.04/srv/wsl/binaries/vllm/0.34/venv/bin/vllm"
+	f := &fakeWSL{running: "Ubuntu-24.04\n", stat: "100:200:regular file\n", version: map[string]string{lp: "0.33.0\n"}}
+	src := newFakeInstalledSource()
+	src.setWSL(entry, nil)
+	src.setWSL(bad, errors.New("unexpected file"))
+	b := wslInventory(f, wslProbeConfig{Exe: "wsl.exe", User: "ai"}).withInstalled(src)
+	b.rescan(context.Background())
+	want := []string{
+		"--list --running --quiet",
+		"-d Ubuntu-24.04 -u ai --cd / --exec stat -L -c %s:%Y:%F -- " + lp,
+		"-d Ubuntu-24.04 -u ai --cd / --exec " + lp + " --version",
+	}
+	if got := f.joined(); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s", strings.Join(got, "\n"))
+	}
+	if src.verifiesOf(entry) != 1 || src.verifiesOf(bad) != 1 {
+		t.Fatalf("verifications: %d, %d; want 1 each", src.verifiesOf(entry), src.verifiesOf(bad))
+	}
+	list, _ := b.pending()
+	if list == nil || len(*list) != 2 {
+		t.Fatalf("inventory: %+v", list)
+	}
+	rows := map[string]BinaryInfo{}
+	for _, r := range *list {
+		rows[r.Path] = r
+	}
+	if r := rows[entry]; !r.Allowed || r.Kind != "vllm" || r.Version != "0.33.0" || r.VersionSource != "agent" {
+		t.Fatalf("verified row: %+v", r)
+	}
+	if r := rows[bad]; r.Allowed || r.Version != "" {
+		t.Fatalf("failed row: %+v", r)
+	}
+	src.mu.Lock()
+	for _, d := range src.deadlines {
+		if d <= 0 || d > binaryWSLVerifyTimeout {
+			t.Fatalf("verification bound %v, want at most %v", d, binaryWSLVerifyTimeout)
+		}
+	}
+	src.mu.Unlock()
+
+	// The distro stops: one listing call, nothing verified or probed.
+	f.running, f.calls = "", nil
+	b.rescan(context.Background())
+	if got := f.joined(); len(got) != 1 || got[0] != "--list --running --quiet" {
+		t.Fatalf("calls while stopped: %v", got)
+	}
+	if src.verifiesOf(entry) != 1 {
+		t.Fatalf("a stopped distro's entry point was verified (%d)", src.verifiesOf(entry))
+	}
+	list, _ = b.pending()
+	rows = map[string]BinaryInfo{}
+	for _, r := range *list {
+		rows[r.Path] = r
+	}
+	if r := rows[entry]; !r.Allowed || r.Version != "0.33.0" {
+		t.Fatalf("stopped row: %+v, want its last good version", r)
+	}
+	if r := rows[bad]; r.Allowed {
+		t.Fatalf("a package whose last check failed is listed allowed once its distro stopped: %+v", r)
+	}
+
+	// The package is repaired: a later check while running passes, and it
+	// stays allowed when the distro stops again.
+	src.setVerdict(bad, nil)
+	f.running = "Ubuntu-24.04\n"
+	b.rescan(context.Background())
+	if r := rowOf(t, b, bad); !r.Allowed {
+		t.Fatalf("a repaired package's row while running: %+v", r)
+	}
+	f.running = ""
+	b.rescan(context.Background())
+	if r := rowOf(t, b, bad); !r.Allowed {
+		t.Fatalf("a repaired package's row while stopped: %+v", r)
+	}
+
+	// A delete marks the package: unallowed, still not addressed.
+	src.mu.Lock()
+	src.marked[entry] = true
+	src.mu.Unlock()
+	f.calls = nil
+	b.rescan(context.Background())
+	list, _ = b.pending()
+	for _, r := range *list {
+		if r.Path == entry && r.Allowed {
+			t.Fatalf("a marked package's entry point is listed allowed: %+v", r)
+		}
+	}
+
+	// Without a WSL probe configuration the entry point is never verified.
+	src2 := newFakeInstalledSource()
+	src2.setWSL(entry, nil)
+	f2 := &fakeWSL{running: "Ubuntu-24.04\n"}
+	b2 := wslInventory(f2, wslProbeConfig{Exe: "wsl.exe", User: "root"}).withInstalled(src2)
+	b2.rescan(context.Background())
+	if len(f2.calls) != 0 || src2.verifiesOf(entry) != 0 {
+		t.Fatalf("a refused WSL user: calls %v, verifications %d", f2.joined(), src2.verifiesOf(entry))
+	}
+	if r := rowOf(t, b2, entry); r.Allowed {
+		t.Fatalf("a refused WSL user: row %+v listed allowed", r)
+	}
+}
+
+// rowOf is the inventory row of path after the last rescan.
+func rowOf(t *testing.T, b *binaryInventory, path string) BinaryInfo {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, r := range b.current {
+		if r.Path == path {
+			return r
+		}
+	}
+	t.Fatalf("no row for %s in %+v", path, b.current)
+	return BinaryInfo{}
 }

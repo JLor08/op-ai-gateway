@@ -55,6 +55,24 @@ func (l *fakeLedger) Commit(id string) error {
 	return nil
 }
 
+func (l *fakeLedger) SetSnapshot(id string, entries []SnapshotEntry) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, ok := l.pend[id]
+	if !ok {
+		return ErrLedgerNotPending
+	}
+	r.SnapshotDigest = SnapshotDigest(entries)
+	l.pend[id] = r
+	return nil
+}
+
+func (l *fakeLedger) ReconciledAtOpen() map[string]ReconcileOutcome { return nil }
+
+func (l *fakeLedger) PendingWSL(string) []WSLPending { return nil }
+
+func (l *fakeLedger) SettleWSL(string, ReconcileOutcome, bool) error { return ErrLedgerNotPending }
+
 func (l *fakeLedger) Abort(id string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -89,6 +107,14 @@ func (l *fakeLedger) Records() []Record {
 }
 
 func (l *fakeLedger) Subscribe() <-chan struct{} { return l.sub }
+
+func (l *fakeLedger) Snapshot(string) ([]SnapshotEntry, bool) { return nil, false }
+
+func (l *fakeLedger) Verifications() map[string]PackageVerification { return nil }
+
+func (l *fakeLedger) VerificationGen() uint64 { return 0 }
+
+func (l *fakeLedger) SetWSLStats(string, []StatKey) {}
 
 func (l *fakeLedger) MarkDeleting(string) {}
 
@@ -150,7 +176,7 @@ func TestInstallReconcilesToDoneAfterCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	led2 := e.open(t)
-	if !led2.ReconciledAtOpen("job-1") || led2.Pending("job-1") {
+	if led2.ReconciledAtOpen()["job-1"] != ReconcileCommitted || led2.Pending("job-1") {
 		t.Fatal("the pending install was not reconciled to committed")
 	}
 	in2 := ledgerInstaller(t, e, led2, nil)
@@ -214,7 +240,7 @@ func TestInstallRollbackRenameFailureKeepsPending(t *testing.T) {
 		t.Fatal("the undeletable part of the tree is gone; the test did not exercise the failure")
 	}
 	led2 := e.open(t)
-	if led2.Pending("job-1") || len(led2.Records()) != 0 || led2.ReconciledAtOpen("job-1") {
+	if led2.Pending("job-1") || len(led2.Records()) != 0 || led2.ReconciledAtOpen()["job-1"] == ReconcileCommitted {
 		t.Fatal("a partial tree must not be committed by reconcile")
 	}
 	if !exists(filepath.Join(final, "sub", "b.json")) {

@@ -282,6 +282,38 @@
   // packages copied from a storage server.
   "install_models_dir": "",
 
+  // Run install scripts of binary packages. File or environment only
+  // (OP_AGENT_INSTALL_ALLOW_SCRIPTS), no flag. false (the default) refuses
+  // every package whose op-package.json names an install script. When true,
+  // the script runs with sh at the package's final path, with a minimal
+  // environment and network access, never as root (the agent refuses scripts
+  // while it runs as uid 0, and never runs them natively on Windows). Needs
+  // install_binaries_dir.
+  "install_allow_scripts": false,
+
+  // Upper bound for one install script's run, a Go duration. File or
+  // environment only (OP_AGENT_INSTALL_SCRIPT_TIMEOUT), no flag. Empty means
+  // the default 2h; valid 1m..24h (anything else fails startup). A script
+  // still running then is killed and the install fails.
+  "install_script_timeout": "2h",
+
+  // Install roots inside WSL distros (Windows only), as
+  // wsl://<distro>/<absolute Linux path> entries, at most one per distro.
+  // File or environment only (OP_AGENT_INSTALL_WSL_ROOTS, comma-separated), no
+  // flag. Empty (the default) means no WSL install target. Each root holds
+  // binaries/, models/ and its own .staging/; a copy into it is pulled and
+  // staged in the native install directory of its kind first, which must be
+  // set. Needs runtime_wsl_exe, a runtime_wsl_user other than root and an
+  // install_wsl_helpers entry for the distro.
+  "install_wsl_roots": [],
+
+  // The install helper per WSL install root's distro: the Linux build of this
+  // agent inside the distro, as wsl://<distro>/<absolute Linux path>. File or
+  // environment only (OP_AGENT_INSTALL_WSL_HELPERS, comma-separated), no flag.
+  // Empty (the default) means none; every install_wsl_roots distro needs
+  // exactly one, and every entry needs a root.
+  "install_wsl_helpers": [],
+
   // Bind host of the storage-server listener. File or environment only
   // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent
   // derives it from its gateway-issued certificate, else all interfaces with

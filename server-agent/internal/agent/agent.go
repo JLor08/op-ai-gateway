@@ -551,7 +551,21 @@ import (
 // feature flag disk_telemetry (Since 0.28.0). The directory paths never leave
 // the host and nothing is read or written there yet. This is the ONE bump for
 // the whole branch; later commits on it do not bump again.
-const Version = "0.28.0"
+//
+// 0.28.0 -> 0.29.0 is the single bump for installable packages. MINOR: a
+// binary package may carry an op-package.json descriptor (platform, entry
+// points, an optional install script); the agent runs the script at the
+// final path under the agent-local install_allow_scripts opt-in
+// (install_script_timeout bounds it), seals and snapshots the tree into the
+// install ledger and reports `scripting`, a script log and the snapshot
+// digest. It declares install_scripts (Since 0.29.0) and reports the host's
+// platform and the effective opt-in in Sample.Install. A Windows agent gains
+// WSL install targets (install_wsl_roots, install_wsl_helpers, through the
+// install helper in each distro), declared as install_wsl_targets (Since
+// 0.29.0) and listed in Sample.Install.Targets beside the native target.
+// This is the ONE bump for the whole branch; later commits on it do not bump
+// again.
+const Version = "0.29.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
@@ -1245,7 +1259,7 @@ type Deps struct {
 	// Install is the copy-target role (nil = absent, e.g. the installer
 	// failed to open its dirs; assign only a proven-non-nil value).
 	Install installHook
-	// InstalledBinaries adds the install ledger's executable files to the
+	// InstalledBinaries adds the install ledger's entry points to the
 	// binary inventory (verified before any probe). main sets it exactly when
 	// it sets the local policy's InstalledBinaries: the operator's
 	// runtime_allow_installed_binaries is on, an install binaries dir is

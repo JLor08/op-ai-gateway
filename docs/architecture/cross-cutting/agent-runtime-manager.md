@@ -163,7 +163,8 @@ with an argv array, as an unprivileged user, in its own process group on unix.
 
 A second, equally local way to permit a binary exists for binaries the agent installed
 itself through a verified copy job: the opt-in `runtime_allow_installed_binaries`, bound to the
-install ledger's hashes of the whole package and checked before every start (§3.1.4). With it
+install ledger's hashes of the whole package (or its snapshot, for a package built by an install
+script), limited to declared entry points, and verified off the event loop before a start (§3.1.4). With it
 off, everything above holds unchanged.
 
 #### 3.1.1 Wildcards in `runtime_allowed_dirs` are subtree synonyms, not a glob
@@ -359,13 +360,17 @@ allowlists
 4. Otherwise, with no verifier, the ordinary `is not in the allowed-binaries list` refusal.
    With one, `permitInstalled`: on Windows a binary that does not end in `.exe` (ASCII case
    insensitive) is "not installed", because `os/exec` would re-resolve an extension-less name to
-   another file and a `.bat` or `.cmd` runs through `cmd.exe`; then `VerifyInstalledBinary`:
-   not installed is the same not-in-the-list refusal (an operator who never installed anything
-   sees what they always saw), installed but failed is `runtime: installed binary failed
-   verification (runtime_allow_installed_binaries): <class>` with the class `file missing`, `file
-   changed`, `unexpected file`, or `verification error` for any error without a known class (the
-   verifier's own wording never passes through, so no path can leak), installed and verified
-   permits.
+   another file and a `.bat` or `.cmd` runs through `cmd.exe`; then `CheckInstalledEntrypoint`,
+   the only verifier call made on the event loop: not installed (not an entry point of a
+   committed record, or its package is being deleted) is the same not-in-the-list refusal (an
+   operator who never installed anything sees what they always saw); an entry point that is no
+   longer the file the last off-loop check saw, no such result, or a result whose check ended more
+   than 30 s ago (`installedVerifyFreshness`) is `ErrVerificationCold` (`ErrEntrypointChanged`
+   for the first), which is **not a refusal** (below); a failure is `runtime: installed binary
+   failed verification (runtime_allow_installed_binaries): <class>` with the class `file
+   missing`, `file changed`, `unexpected file`, `link changed`, or `verification error` for any
+   error without a known class (the verifier's own wording never passes through, so no path can
+   leak); a fresh, unchanged result permits.
 5. The RPC member rule ([§3.6](#36-rpc-cluster-members-and-heads)) and the work-directory rules,
    unchanged, except that a verified installed binary's directory counts like an allowlisted
    binary's: R2 runs an empty `work_dir` in the package directory, and with
@@ -386,19 +391,42 @@ directory, nothing more: `spec.Env` (`LD_LIBRARY_PATH`, `LD_PRELOAD`, `DYLD_*`) 
 `work_dir` (on the Windows DLL search path) can still make the process load other code, exactly
 as for an allowlisted binary.
 
-**The event-loop bound.** `Permit` runs on the manager's event loop, and so does the
-verification. The ledger caches each file's hash by (file identity, size, mtime, and on Linux and
-macOS the inode change time) and its prewarm
-goroutine (woken at start, on every ledger change and every 10 minutes, binary packages only)
-keeps the cache hot, so a start normally costs a few `stat` calls per package file. A cold cache,
-a file just replaced or a start racing the first prewarm, hashes the package **once, on the
-loop**: correctness first, bounded by one package's bytes. Meanwhile every other loop command
-waits (`ResolveAddress`, `Status`, `BinariesInUse`), so request routing on the agent stalls for
-that long. A WSL spec never consults the verifier.
+**Only declared entry points.** For a package with `op-package.json` (an install package,
+[Storage Servers §20](storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)) only its declared entry points may start, and one that declares
+none has nothing startable; a legacy package (no descriptor) keeps
+"every executable file of the archive", and a snapshot package (built by an install script) is
+verified against its snapshot instead of the archive file list.
+
+**The event-loop bound: no package walk on the loop.** `Permit` runs on the manager's event loop
+and costs one `Lstat` of the entry point there, never a walk of the package and never a hash
+([ADR-139](../09-architecture-decisions.md#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper)). An installed binary without a fresh, unchanged result is held back by
+`heldForInstalledVerify` (`manager.go`) before admission, the way the WSL UID lookup holds a
+spec: `waitingOnVerify`, `decidedTurn` 0, its state untouched, no error recorded, nothing evicted.
+`requestInstalledVerify` (`proc_control.go`) starts at most one check per binary, however many
+instances wait for it, on a goroutine **not** tracked by the manager's WaitGroup (a cold check
+reads the whole package and cannot be cancelled, and `Close` must not wait for it; its answer is
+dropped once the owner stopped): natively the stat-only warm check (`CheckInstalledBinaryWarm`,
+hashes from the ledger's cache, cold for any file the cache does not cover), then on a cold answer
+the full `VerifyInstalledBinary`, skipped while the manager closes; for a WSL spec
+`VerifyInstalledWSL` (§3.8). The answer returns as `cmdInstalledVerified`
+(`handleInstalledVerified`): a failure refuses every waiting instance `not_permitted` with the
+class; a success wakes admission, whose ask runs `Permit`'s entry-point check, the deleting mark
+included, in the turn that starts the process, so a delete that began during the check still
+refuses the start (the delete-while-in-use guarantee of
+[Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion) holds). If that
+ask finds the entry point changed again, one more check runs, and a second change in a row is
+refused as `file changed`, so an entry point that keeps changing cannot keep an instance verifying
+forever. A **burst** instance does not wait: it is refused with `ErrInstanceNoCapacity` while the
+check starts anyway, so the next attempt finds the cache warm. Freshness is measured from the end
+of the check, so a check longer than 30 s still lets its start go, and a result more than 30 s in
+the future does not count. A change elsewhere in the tree inside the 30 s window is caught by the
+next start's check and by the background re-verification, not by this start. The waiting
+instance's admission timeout keeps running, so a slow first verification of a large cold package
+can time the request out; the next one finds the cache warm.
 
 **Binary inventory.** With the opt-in on, the inventory's entries are the allowlist plus the
-ledger's executable files under the install binaries directory (see
-[Binary inventory](#binary-inventory)).
+ledger's entry points under the install binaries directory, and the `wsl://` entry points of
+packages installed in a distro (see [Binary inventory](#binary-inventory)).
 
 ### 3.2 Placeholders, and why no secret enters the gateway
 
@@ -2531,16 +2559,28 @@ until a binary changes. An empty list means the agent allows no binaries, and an
 unchanged inventory omits the field.
 
 **Installed binaries.** With `runtime_allow_installed_binaries` on (§3.1.4), the inventory's
-entry list is the allowlist plus the install ledger's executable files under the install
-binaries directory (on Windows only `.exe` files, and there every `.exe` of a binary package is
-one, also from a ZIP made on Windows that carries no mode bits:
-[Storage Servers §17](storage-servers.md#17-the-install-ledger)). An installed entry that is not also an
-allowlist entry is verified against the ledger **right before** it is probed, and the probe runs
+entry list is the allowlist plus the install ledger's entry points under the install binaries
+directory: a package's declared entry points, or for a legacy package every executable file (on
+Windows only `.exe` files, and there every `.exe` of a binary package is one, also from a ZIP made
+on Windows that carries no mode bits:
+[Storage Servers §18](storage-servers.md#18-installed-binaries-the-local-opt-in)). An installed entry that is not also an
+allowlist entry is verified against the ledger **right before** it is probed (the full
+verification, on the scan's own goroutine, never on the runtime loop), and the probe runs
 the very path that verified; one that fails verification is listed with `allowed: false` and no
 version, its cached probe is dropped, and it is never executed. Sibling inheritance skips
 `allowed: false` entries in both directions. The inventory rescans when the ledger changes, and
 its retry and cache bookkeeping cover the installed paths of the last scan, so a deleted package
-cannot keep the loop busy. With the opt-in off nothing installed is listed. A version probe that
+cannot keep the loop busy. The declared entry points of packages installed in a WSL distro
+([Storage Servers §20.4](storage-servers.md#204-wsl-install-targets)) are listed as
+`wsl://<distro><path>`: for a running distro after the same helper verification a start makes,
+bounded to 2 min (`binaryWSLVerifyTimeout`; a cold package that needs longer is listed unallowed
+until a start or the background re-verification warms its cache), then probed like an
+allowlisted `wsl://` entry; for a distro that is not running, never addressed (the inventory never
+boots the VM), with its last good version while the package is committed, not being deleted and
+its last check did not fail (that last verdict is held in memory only, so after an agent restart
+a tampered package of a stopped distro is listed allowed until its next check; a start still
+verifies). Without a usable WSL configuration every such entry is listed unallowed. With the
+opt-in off nothing installed is listed. A version probe that
 verified just before a delete marked the package can still run during that delete: it is short,
 it is not a runtime instance, and on Windows its open handle makes the removal fail, which keeps
 the record for a retry ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)).
@@ -2561,7 +2601,8 @@ failed list call, is never called: the row keeps its last good version (source
 status 1, or output that does not parse, is treated the same way. While a distro is
 stopped, a failed version run keeps its cache entry and failure count and pushes its
 retry to at least one rescan interval (5 min) out. With `runtime_wsl_exe` empty or
-the user refused, `wsl://` rows are listed and never probed. An `rpc-server`'s
+the user refused, `wsl://` rows are listed with `allowed: false` and never probed
+(Permit refuses every WSL spec then). An `rpc-server`'s
 sibling inheritance keys a `wsl://` entry by distro and the Linux directory. One
 residual is accepted: the running list is read once per scan, so a distro that idles
 out during a long scan (a `vllm --version` can take up to 60 s) can be started again
@@ -3548,6 +3589,39 @@ everything in this section, the mapping is lexical and unit-tested on Linux; the
 tail of a `wsl` spec's log through a real `/mnt/<drive>` mount has not been run
 on a Windows host.
 
+#### Install targets in a distro
+
+An agent 0.29.0 on Windows can install storage packages into a distro
+([Storage Servers §20.4](storage-servers.md#204-wsl-install-targets),
+[ADR-139](../09-architecture-decisions.md#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper)). `install_wsl_roots` names one root per distro (`wsl://<distro>/<path>`) and
+`install_wsl_helpers` the **install helper** of each: the Linux build of this agent's binary,
+placed inside the distro and run per step as `wsl.exe -d <distro> -u <runtime_wsl_user> --cd /
+--exec <helper> install-helper <cmd>`. It keeps no state; the ledger, the snapshots and the hash
+cache stay on the Windows side. Staging, pull and space reservation stay native, which is why a
+WSL root needs the native install directory of its kind, and a WSL root without any native install
+directory is a startup error. The roots require `runtime_wsl_exe` and a non-root
+`runtime_wsl_user`, and the helper refuses to run as uid 0. Each target reports a helper status
+every minute in the transfer capabilities (`ok`, `missing`, `version_mismatch`, `unavailable`,
+`stopped`).
+
+**Which calls may start the VM.** Telemetry, the helper status check, the binary inventory and
+the background re-verification act only on a distro `wsl.exe --list --running` shows, so none of
+them starts the WSL VM. A copy job admitted for the distro, a delete of a package there and the
+start of a spec in that distro may start it, and only that distro. A distro that stops between
+the running list and the next helper call is started again by that call (an accepted residual).
+
+**Starting an installed entry point in a distro.** Under `runtime_allow_installed_binaries` a
+`wsl` spec whose binary is a declared entry point of a committed package of the spec's distro is
+permitted without a `wsl://` allowlist entry (`permitInstalledWSL`, `policy_local.go`). The event
+loop checks only the deleting mark and that the last helper verification of the package ended at
+most 30 s ago; it never calls into the distro. Otherwise the instance waits while the off-loop
+check (§5.5) reconciles the distro's pending installs and has the helper verify the package, which
+may start the distro. The user, work-directory and mode rules above apply unchanged; with
+`runtime_allow_binary_dirs` the entry point's directory counts like an allowlisted binary's. The
+spec must spell the distro **exactly** as the configured root does: the ledger keeps the
+configured spelling and the lookup compares bytes, so another case is not an installed entry
+point.
+
 #### What the host needs
 
 Installing and configuring WSL, the distro and the engines stays the operator's
@@ -3575,7 +3649,10 @@ trust level of a native binary run as the agent's account, which is acceptable o
 because that account is now an unprivileged user and not LocalSystem. A dedicated
 distro with `[interop] enabled=false` narrows it, and where no `wsl` spec needs its
 config files through `/mnt/<drive>`, so does turning the drive mounts off
-(`[automount] enabled=false`).
+(`[automount] enabled=false`). The same holds for install scripts run in a distro: a script runs
+as `runtime_wsl_user`, has the trust level of a workload run as that user, and can change what the
+helper and the start check rely on inside the distro; the helper is bookkeeping, not a boundary
+([Storage Servers §20](storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)).
 
 ### 3.9 The Windows process tree (`process_tree`)
 
@@ -3588,7 +3665,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) are not counted. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-129-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-132-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -5760,6 +5837,18 @@ reads a cached value, never polls hardware, and the owner loads the sample
 **once** per snapshot so the VRAM and RAM budgets of one admission come from the
 same sample.
 
+The verification of an installed binary is the second worked example (§3.1.4).
+Hashing a package of up to 200,000 files can take seconds, so the owner does only
+the entry point's `Lstat` and the deleting mark; the walk, and on a cold cache
+the hash, run on a goroutine (`requestInstalledVerify`) whose answer arrives as
+`cmdInstalledVerified`. Unlike the measurement, that goroutine is not counted in
+the manager's WaitGroup: a cold check cannot be cancelled and `Close` must not
+wait for a multi-GB hash, so its answer is simply dropped by `postCmd` once the
+owner has stopped. The instance it was asked for waits in the meantime, held
+before admission with its state untouched, and the answer's wake re-asks it, so
+the entry-point check that permits it runs in the same turn as its
+`exec.Cmd.Start()`.
+
 The ordering that guarantees at most one process per instance key — the spec
 id `S` for instance 0, `S#k` for instance k ≥ 1 (§4.8, §6.1), so a replicable
 spec runs one process per instance and never two for the same instance: inside
@@ -6320,7 +6409,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-four
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-six
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6328,8 +6417,8 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_model_params`, `runtime_ram_measurement`, `runtime_ram_accounting`,
 `runtime_role_eviction`, `runtime_stop`, `runtime_exec_wsl`, `realtime_proxy`,
 `runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
-`rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target` and
-`runtime_installed_binaries`); three,
+`rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target`,
+`runtime_installed_binaries`, `install_scripts` and `install_wsl_targets`); three,
 `capability_source_sdcpp`, `capability_source_audiocpp` and `storage_transfers`, are on
 the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
@@ -6383,7 +6472,9 @@ ignored on both sides. One flag per **shipped** capability, not per plan: today
 `storage_target` ([Storage Servers §16](storage-servers.md#16-copy-jobs)) and
 `runtime_installed_binaries` ([§3.1.4](#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in),
 [Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)),
-all `Since: "0.28.0"`
+all `Since: "0.28.0"`, and `install_scripts` and `install_wsl_targets`
+([Storage Servers §20](storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)),
+both `Since: "0.29.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)) and `storage_transfers`,
@@ -6417,6 +6508,20 @@ the precondition for the "already present" and "collision" verdicts of a copy an
 an installed-package delete, and treats an agent whose declaration is not known yet as not
 supporting either
 ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)).
+
+The **agent's** `install_scripts` says it runs the install script of a binary package whose
+`op-package.json` names one (rename onto the final path, script, seal, snapshot, digest and script
+log); whether scripts may run on that host is the agent-local `install_allow_scripts`, reported as
+the `install` block's `allow_scripts`. The **agent's** `install_wsl_targets` says it installs into
+WSL distros through the install helper and lists its copy targets in the `install` block's
+`targets`; which targets exist travels in that list. Both are static registry entries, declared
+on every platform. The gateway offers a package with a script, and creates such a copy, only for an
+agent that declared `install_scripts` (else `copy.scripts_unsupported`: an older agent would
+install the archive and never run the script), and counts the WSL rows of the `install` block, and
+names a non-native target in a copy entry, only for an agent that declared `install_wsl_targets`.
+An agent that withdraws either while such a copy is waiting fails it at derivation
+(`copy.scripts_unsupported`, `copy.target_not_configured`)
+([Storage Servers §16.1](storage-servers.md#161-creating-copies)).
 
 `realtime_proxy` ([ADR-104](../09-architecture-decisions.md#adr-104--v1realtime-a-websocket-relayed-through-a-new-agent-realtimemodel-route-that-holds-the-spec-admitted-for-the-session-meters-one-usage-row-and-is-served-only-by-an-agent-that-declared-realtime_proxy)) is, like `fullduplex_proxy`, on the **agent's list
 only**: the agent gates nothing on it (the route is there or not), and the gateway reads it as positive
@@ -7358,6 +7463,19 @@ keys and `runtime_allow_installed_binaries`
 default) nothing an upgraded agent permits changes. The features are on the
 agent's list only; the gateway reads them as positive evidence, and an older agent simply
 declares none and is delivered nothing, so no upgrade order is needed.
+
+**`0.28.0` → `0.29.0` (install packages) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `install_scripts` and `install_wsl_targets` (§7); the `install` block
+gained `platform`, `allow_scripts` and `targets`, each `installed_packages` entry `target`,
+`snapshot_digest` and `verification`, a job report the `scripting` phase, `script_log` and the
+result's `path` and `snapshot_digest`, and the binary inventory may list installed `wsl://` entry
+points; the configuration gained `install_allow_scripts`, `install_script_timeout`,
+`install_wsl_roots` and `install_wsl_helpers`, and the binary gained the `install-helper` mode
+([Storage Servers §20](storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)).
+With `install_allow_scripts` off and no WSL root (the defaults) no script runs and nothing is
+installed into a distro; what changes for every agent is that a package with a descriptor may
+start only its declared entry points. The gateway reads the two features as positive evidence: an
+older agent is offered no script package and no WSL target, so no upgrade order is needed.
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/
@@ -11960,6 +12078,14 @@ operator meets first:
   this flag back today; an operator who configures `set`/`random` against an
   agent older than `0.5.0` gets no portal warning before the spec fails to
   start with an unresolved `${API_TOKEN}`.
+- **An install script, and the package it builds, is trusted as far as the account it runs as.**
+  The start check of an installed entry point catches a tree changed after its install; it does
+  not contain a malicious package, which can write the ledger natively, undo the seal, or leave a
+  `setsid` process behind. A WSL spec waiting for RAM or VRAM re-verifies its installed entry
+  point through the helper about every 30 s, a slow first verification of a large cold package can
+  time its request out, and a distro that stops between the running list and a helper call is
+  started by that call
+  ([Storage Servers §20.6](storage-servers.md#206-known-limitations)).
 
 ## 14. Managed-process logs (T3)
 
@@ -12719,6 +12845,11 @@ registers, over the authoritative table in
 | `runtime_allow_binary_dirs` / `OP_AGENT_RUNTIME_ALLOW_BINARY_DIRS` (**no flag form**) | `false` | Auto-allow each allowed binary's parent directory as a `work_dir` subtree (§3.1.2). On while `runtime_allowed_dirs` is empty flips work-dir handling permissive→restrictive. |
 | `runtime_wsl_exe` / `OP_AGENT_RUNTIME_WSL_EXE` (**no flag form**) | `C:\Program Files\WSL\wsl.exe` on Windows, empty elsewhere | The `wsl.exe` a `wsl` spec is launched through ([§3.8](#38-execution-modes-wsl2)). **Empty means no `wsl` spec starts.** |
 | `runtime_wsl_user` / `OP_AGENT_RUNTIME_WSL_USER` (**no flag form**) | empty | The Linux user every `wsl.exe` call runs as (`-u`). `root` and UID 0 are refused. **Empty means no `wsl` spec starts.** |
+| `runtime_allow_installed_binaries` / `OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES` (**no flag form**) | `false` | Lets a declared entry point of a package this agent installed through a verified copy job start without an allowlist entry, natively or (`wsl://`) in a WSL install root's distro, while its package verifies against the install ledger ([§3.1.4](#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in), [§3.8](#38-execution-modes-wsl2)). Operator-only. |
+| `install_allow_scripts` / `OP_AGENT_INSTALL_ALLOW_SCRIPTS` (**no flag form**) | `false` | Lets a binary package's `sh` install script run at its final path, natively (never on Windows, never as uid 0) and in a WSL install root as `runtime_wsl_user` ([Storage Servers §20](storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)). Operator-only. |
+| `install_script_timeout` / `OP_AGENT_INSTALL_SCRIPT_TIMEOUT` (**no flag form**) | `2h` | Upper bound for one install script (`1m` to `24h`, anything else is a startup error). |
+| `install_wsl_roots` / `OP_AGENT_INSTALL_WSL_ROOTS` (**no flag form**) | empty | One install root per WSL distro, `wsl://<distro>/<path>`, reported as copy target `wsl:<distro>` ([§3.8](#38-execution-modes-wsl2)). Needs `runtime_wsl_exe`, a non-root `runtime_wsl_user`, a native install directory and a helper per distro. |
+| `install_wsl_helpers` / `OP_AGENT_INSTALL_WSL_HELPERS` (**no flag form**) | empty | The install helper per WSL install root's distro: the static Linux build of this agent inside the distro (§3.8). |
 | `runtime_cache` / `OP_AGENT_RUNTIME_CACHE` | next to the binary | Path to the persisted last-good runtime-config document. |
 | `config_files_dir` / `OP_AGENT_CONFIG_FILES_DIR` | `server-agent-config-files` next to the binary | Base directory the agent writes spec config files under, one `<spec-id>/` subdirectory each; `${CONFIG_DIR}` resolves to it ([§3.5](#35-config-files-the-agent-writes-before-it-launches-the-child)). A relative config-file value resolves beside that file. **The gateway never supplies it.** |
 | `runtime_router_bind` / `OP_AGENT_RUNTIME_ROUTER_BIND` | empty | Router bind host (§4.6). Empty derives the mesh identity, else all interfaces with a warning. **The gateway supplies only the port.** |

@@ -37,6 +37,10 @@ type Feature struct {
 // binaries): the branch's single MINOR bump.
 const sinceStorageServers = "0.28.0"
 
+// sinceInstallPackages is the release that shipped installable packages
+// (descriptors, install scripts, snapshots): the branch's single MINOR bump.
+const sinceInstallPackages = "0.29.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -496,6 +500,26 @@ var Features = []Feature{
 	//
 	// Since is 0.28.0 (the branch's single bump).
 	{Name: FeatureRuntimeInstalledBinaries, Since: sinceStorageServers},
+	// install_scripts: this agent installs a binary package whose
+	// op-package.json names an install script: it renames the verified tree
+	// onto its final path, runs the script there (sh, a minimal environment,
+	// never as uid 0, bounded by install_script_timeout), seals the tree,
+	// snapshots it into the install ledger and reports the snapshot digest
+	// and a bounded script log. Whether scripts may run here travels in
+	// Sample.Install.AllowScripts (the agent-local install_allow_scripts
+	// opt-in), not here: the registry is static.
+	//
+	// Since is 0.29.0 (the install-packages branch's single bump).
+	{Name: FeatureInstallScripts, Since: sinceInstallPackages},
+	// install_wsl_targets: a Windows agent installs copies into WSL distros
+	// through the install helper (install_wsl_roots, install_wsl_helpers)
+	// and lists every copy target in Sample.Install.Targets: native first,
+	// then wsl:<distro> with the helper's platform, its status (ok, missing,
+	// version_mismatch, unavailable, stopped) and the root's space. Which
+	// targets exist travels in that list, not here: the registry is static.
+	//
+	// Since is 0.29.0 (the install-packages branch's single bump).
+	{Name: FeatureInstallWSLTargets, Since: sinceInstallPackages},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -545,6 +569,15 @@ const FeatureDiskTelemetry = "disk_telemetry"
 
 // FeatureStorageRole names the storage_role feature (see its registry entry).
 const FeatureStorageRole = "storage_role"
+
+// FeatureInstallScripts names the install_scripts feature (see its registry
+// entry): scripted installs at the final path, sealed and snapshotted.
+const FeatureInstallScripts = "install_scripts"
+
+// FeatureInstallWSLTargets names the install_wsl_targets feature (see its
+// registry entry): copy targets inside WSL distros, listed in
+// Sample.Install.Targets.
+const FeatureInstallWSLTargets = "install_wsl_targets"
 
 // FeatureStorageTarget names the storage_target feature (see its registry entry).
 const FeatureStorageTarget = "storage_target"

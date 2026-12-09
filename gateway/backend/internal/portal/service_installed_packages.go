@@ -60,13 +60,17 @@ func (s *Service) installedDeclared(serverID string) bool {
 		s.agentFeatures.Has(serverID, AgentFeatureStorageTarget)
 }
 
-// installedCopyVerdict compares the installed inventory of dst with pkg for a
-// target that declares runtime_installed_binaries: the same kind, category,
-// name and version with an equal digest is CopyReasonAlreadyPresent, with a
-// different digest CopyReasonCollision, otherwise "". A target that does not
-// declare the feature is never judged here (its agent refuses with
-// install.target_exists).
-func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer, pkg routing.StoragePackage) (string, error) {
+// installedCopyVerdict compares the installed inventory of dst at target with
+// pkg for a target that declares runtime_installed_binaries: a row of that
+// target with the same kind, category, name and version and an equal digest is
+// CopyReasonAlreadyPresent, with a different digest CopyReasonCollision,
+// otherwise "". A row of another target never counts: a package installed
+// natively does not block a copy into a WSL distro, nor the other way round.
+// The verdict reads only the coordinates, the package digest and the target,
+// never the re-verification witness (snapshot digest, verification). A target
+// that does not declare the feature is never judged here (its agent refuses
+// with install.target_exists).
+func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer, target string, pkg routing.StoragePackage) (string, error) {
 	if !s.installedDeclared(dst.ID) {
 		return "", nil
 	}
@@ -77,7 +81,8 @@ func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer
 	digest := catalogPackageDigest(pkg.Files)
 	reason := ""
 	for _, r := range rows {
-		if r.Kind != pkg.Kind || r.Category != pkg.Category || r.Name != pkg.Name || r.Version != pkg.Version {
+		if routing.StorageJobInstallTarget(r.Target) != target ||
+			r.Kind != pkg.Kind || r.Category != pkg.Category || r.Name != pkg.Name || r.Version != pkg.Version {
 			continue
 		}
 		if r.Digest == digest {
@@ -92,19 +97,55 @@ func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer
 // reports it. DeleteJob is the running delete_installed job of the package, or
 // else the newest delete of it that failed or was cancelled (so the refusal,
 // e.g. install.package_in_use, stays visible until a new delete is started).
+//
+// Target is where it is installed (native or wsl:<distro>; Path is then a
+// POSIX path inside the distro). The rest is a display-only second witness of
+// a snapshot package, which never permits a start, a copy or a delete (the
+// agent decides those from its own ledger): SnapshotDigest is the digest the
+// agent recomputed from the tree on disk, InstallSnapshotDigest the one of the
+// install job's done result (both empty when unknown), Verification the
+// agent's last verification result, and StateChanged flags a package whose
+// state differs from its install (installedStateChanged).
 type InstalledPackageDTO struct {
-	InstallJobID string         `json:"install_job_id"`
-	PackageID    string         `json:"package_id"`
-	Kind         string         `json:"kind"`
-	Category     string         `json:"category"`
-	Name         string         `json:"name"`
-	Version      string         `json:"version"`
-	Digest       string         `json:"digest"`
-	Path         string         `json:"path"`
-	Files        int            `json:"files"`
-	Bytes        int64          `json:"bytes"`
-	InstalledAt  time.Time      `json:"installed_at"`
-	DeleteJob    *StorageJobDTO `json:"delete_job,omitempty"`
+	InstallJobID          string           `json:"install_job_id"`
+	PackageID             string           `json:"package_id"`
+	Kind                  string           `json:"kind"`
+	Category              string           `json:"category"`
+	Name                  string           `json:"name"`
+	Version               string           `json:"version"`
+	Digest                string           `json:"digest"`
+	Path                  string           `json:"path"`
+	Files                 int              `json:"files"`
+	Bytes                 int64            `json:"bytes"`
+	InstalledAt           time.Time        `json:"installed_at"`
+	DeleteJob             *StorageJobDTO   `json:"delete_job,omitempty"`
+	Target                string           `json:"target"`
+	SnapshotDigest        string           `json:"snapshot_digest"`
+	InstallSnapshotDigest string           `json:"install_snapshot_digest"`
+	StateChanged          bool             `json:"state_changed"`
+	Verification          *VerificationDTO `json:"verification,omitempty"`
+}
+
+// VerificationDTO is the agent's last verification result of an installed
+// snapshot package: State ok or failed, the allowlisted failure Class (only
+// with failed; never a path) and At, since when this result holds. At is not
+// the time of the last check: a later check with the same result keeps it.
+type VerificationDTO struct {
+	State string    `json:"state"`
+	Class string    `json:"class,omitempty"`
+	At    time.Time `json:"at"`
+}
+
+// installedStateChanged reports whether an installed package's witness says
+// its state differs from its install: the reported snapshot digest differs
+// from the install job's while both are non-empty, or the verification
+// failed. A legacy package (no digests), and one whose reported digest is
+// empty while its verification is ok, has not changed.
+func installedStateChanged(reported, install, verificationState string) bool {
+	if verificationState == routing.InstalledVerificationFailed {
+		return true
+	}
+	return reported != "" && install != "" && reported != install
 }
 
 // InstalledPackagesDTO is the installed inventory of one AI server. Supported
@@ -131,9 +172,7 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 		return InstalledPackagesDTO{}, err
 	}
 	out := InstalledPackagesDTO{Supported: s.installedDeclared(srv.ID), Packages: make([]InstalledPackageDTO, 0, len(rows))}
-	if caps, ok := s.installCapsOf(ctx, srv.ID); ok {
-		out.AllowInstalledBinaries = caps.AllowInstalledBinaries
-	}
+	out.AllowInstalledBinaries = s.copyTargetView(ctx, srv).caps.AllowInstalledBinaries
 	deletes, err := s.installedDeleteJobs(ctx, srv.ID)
 	if err != nil {
 		return InstalledPackagesDTO{}, err
@@ -142,7 +181,15 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 		dto := InstalledPackageDTO{
 			InstallJobID: r.InstallJobID, PackageID: r.PackageID, Kind: r.Kind, Category: r.Category, Name: r.Name,
 			Version: r.Version, Digest: r.Digest, Path: r.Path, Files: r.Files, Bytes: r.Bytes, InstalledAt: r.InstalledAt,
+			Target: routing.StorageJobInstallTarget(r.Target), SnapshotDigest: r.SnapshotDigest,
 		}
+		if r.VerificationState != "" && r.VerifiedAt != nil {
+			dto.Verification = &VerificationDTO{State: r.VerificationState, Class: r.VerificationClass, At: *r.VerifiedAt}
+		}
+		if dto.InstallSnapshotDigest, err = s.installSnapshotDigest(ctx, r); err != nil {
+			return InstalledPackagesDTO{}, err
+		}
+		dto.StateChanged = installedStateChanged(r.SnapshotDigest, dto.InstallSnapshotDigest, r.VerificationState)
 		if j, ok := deletes[r.InstallJobID]; ok {
 			d := s.storageJobDTOs(ctx, []routing.StorageJob{j})[0]
 			dto.DeleteJob = &d
@@ -152,17 +199,26 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 	return out, nil
 }
 
-// installCapsOf reads the stored install capabilities of serverID.
-func (s *Service) installCapsOf(ctx context.Context, serverID string) (InstallCaps, bool) {
-	caps, ok, err := s.routes.TransferCapabilities(ctx, serverID)
-	if err != nil || !ok || caps.InstallJSON == "" {
-		return InstallCaps{}, false
+// installSnapshotDigest is the snapshot digest of the done result of r's
+// install job, "" when the job is gone, is not a copy of r's server, or
+// recorded none. Only a row that carries a witness (a reported snapshot digest
+// or a verification) reads it: without one there is nothing to compare, so
+// the inventory of plain packages costs no job lookups.
+func (s *Service) installSnapshotDigest(ctx context.Context, r routing.InstalledPackage) (string, error) {
+	if r.SnapshotDigest == "" && r.VerificationState == "" {
+		return "", nil
 	}
-	var c InstallCaps
-	if json.Unmarshal([]byte(caps.InstallJSON), &c) != nil {
-		return InstallCaps{}, false
+	job, err := s.routes.StorageJob(ctx, r.InstallJobID)
+	if errors.Is(err, routing.ErrStorageJobNotFound) {
+		return "", nil
 	}
-	return c, true
+	if err != nil {
+		return "", err
+	}
+	if job.Kind != routing.StorageJobCopy || job.TargetServerID != r.ServerID {
+		return "", nil
+	}
+	return job.SnapshotDigest, nil
 }
 
 // installedDeleteIDOf is the install job id a delete_installed job targets.

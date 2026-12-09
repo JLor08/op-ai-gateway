@@ -8,9 +8,11 @@ import (
 	"errors"
 	"io/fs"
 	"op-ai-server-agent/internal/transfer"
+	"op-ai-server-agent/internal/wslentry"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -22,6 +24,11 @@ const (
 	// CodeLedgerUnavailable: the installer runs without a ledger, so nothing
 	// it installed is known and nothing can be deleted through it.
 	CodeLedgerUnavailable = "install.ledger_unavailable"
+	// CodePackageChanged: a snapshot package holds an entry its snapshot
+	// does not record (a foreign file, a link where the snapshot records a
+	// file). The delete removed the package's own entries, kept the foreign
+	// ones and the record; once they are gone, the same delete completes.
+	CodePackageChanged = "install.package_changed"
 )
 
 // maxPruneDepth bounds the empty-directory walk of a package tree.
@@ -112,13 +119,18 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 //     os.Root (removePackage); then the package's directories bottom-up, each
 //     only when empty, never above the package path; then drop the ledger
 //     record (last, so a failure leaves it deletable again; Remove clears the
-//     mark, a failure clears it here); done.
+//     mark, a failure clears it here); done. A snapshot record follows its
+//     snapshot instead (removeSnapshotIn).
 //
 // A foreign file in the package survives, and with it every directory up to
-// the package path. A cancel before step 2 reports nothing and changes
-// nothing; once the mark is set the delete completes, because a half-removed
-// package whose record is still listed is worse than either end state.
-// ok=false means cancelled.
+// the package path. For a snapshot record that fails the delete with
+// install.package_changed and keeps the record. A cancel before step 2
+// reports nothing and changes nothing; once the mark is set the delete
+// completes, because a half-removed package whose record is still listed is
+// worse than either end state. ok=false means cancelled.
+//
+// A record in a WSL distro is deleted through its install helper instead
+// (runWSLDelete), under its target's lock rather than installMu.
 //
 // Calling the runtime under installMu cannot deadlock: its event loop takes
 // only the ledger's leaf lock, never an installer lock. A copy waiting for
@@ -132,8 +144,12 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	if st.id == "" || st.installJobID == "" {
 		return failedReport(st.id, &Error{Code: CodeInvalidJob, Err: errors.New("delete without a job id")}), true
 	}
-	if _, ok := led.Committed(st.installJobID); !ok {
+	first, ok := led.Committed(st.installJobID)
+	if !ok {
 		return done, true
+	}
+	if first.Target != "" {
+		return in.runWSLDelete(ctx, st, first)
 	}
 	in.installMu.Lock()
 	defer in.installMu.Unlock()
@@ -151,7 +167,11 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	if f := in.opts.BinariesInUse; f != nil {
 		inUse = f()
 	}
-	if packageInUse(rec, inUse) {
+	var snap []SnapshotEntry
+	if rec.SnapshotDigest != "" {
+		snap, _ = led.Snapshot(st.installJobID)
+	}
+	if packageInUse(rec, snap, inUse) {
 		led.ClearDeleting(st.installJobID)
 		return failedReport(st.id, &Error{Code: CodePackageInUse}), true
 	}
@@ -166,18 +186,35 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	return done, true
 }
 
-// packageInUse reports whether any file of rec is one of the binaries in
-// inUse. Paths are compared as the ledger keys them (clean, ASCII-folded only
-// on Windows and macOS), and additionally by file identity (os.SameFile), so
-// a link or an alias spelling of a package file counts as in use too: the
-// check errs toward refusing.
-func packageInUse(rec Record, inUse []string) bool {
+// packageInUse reports whether a binary in inUse belongs to rec: any path
+// below rec.Path (whether the record lists it or not: a file an install
+// script or anyone else created after the snapshot counts too), or a file of
+// rec by identity. The files of a snapshot record are its snapshot's files
+// and links, of any other record its listed files. Paths are compared as the
+// ledger keys them (clean, ASCII-folded only on Windows and macOS), files
+// additionally by identity (os.SameFile), so a link or an alias spelling of
+// a package file counts as in use too: the check errs toward refusing.
+func packageInUse(rec Record, snap []SnapshotEntry, inUse []string) bool {
 	if len(inUse) == 0 {
 		return false
 	}
+	for _, b := range inUse {
+		if filepath.IsAbs(b) && pathStrictlyWithin(filepath.Clean(b), rec.Path, foldPaths) {
+			return true
+		}
+	}
 	keys, infos := inUseIndex(inUse)
+	rels := make([]string, 0, len(rec.Files)+len(snap))
 	for _, f := range rec.Files {
-		if fileInUse(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), keys, infos) {
+		rels = append(rels, f.RelPath)
+	}
+	for _, e := range snap {
+		if e.Type != EntryDir {
+			rels = append(rels, e.Path)
+		}
+	}
+	for _, rel := range rels {
+		if fileInUse(filepath.Join(rec.Path, filepath.FromSlash(rel)), keys, infos) {
 			return true
 		}
 	}
@@ -308,34 +345,48 @@ func (x *exactNames) entry(rel string, wantDir bool) (fs.FileInfo, error) {
 // error after every other file was tried; the record then stays, so the
 // delete can run again.
 func (in *Installer) removePackage(rec Record) error {
-	dir, rel, err := in.finalPath(rec.Kind, rec.Category, rec.Name, rec.Version)
+	var snap []SnapshotEntry
+	if rec.SnapshotDigest != "" {
+		var ok bool
+		if snap, ok = in.opts.Ledger.Snapshot(rec.JobID); !ok {
+			return &Error{Code: CodeIOFailed, Err: errors.New("the snapshot of the installed package is not available")}
+		}
+	}
+	rel, err := in.packageRel(rec)
 	if err != nil {
 		return err
 	}
-	if filepath.Join(dir, filepath.FromSlash(rel)) != rec.Path {
-		return &Error{Code: CodeInvalidJob, Err: errors.New("the installed record does not name its install path")}
+	if rec.SnapshotDigest != "" {
+		return removeSnapshotIn(in.roots[rec.Kind], rel, snap, in.beforePackageOpen)
 	}
-	root := in.roots[rec.Kind]
-	checked, err := checkPackagePath(&exactNames{root: root, dirs: map[string]map[string]struct{}{}}, rel)
-	if errors.Is(err, errNotOurs) {
-		return nil
-	} else if err != nil {
+	return removeArchiveIn(in.roots[rec.Kind], rel, rec.Files, in.beforePackageOpen)
+}
+
+// RemoveArchivePackage removes the package at rel (slash-separated) inside
+// root by its archive file list, exactly as the agent deletes a native
+// record without a snapshot (removePackage): only the listed regular files
+// under their exact names, then the empty directories, never anything
+// outside root/rel. A package that is not there is nil (idempotent). The
+// WSL helper's remove in archive mode.
+func RemoveArchivePackage(root *os.Root, rel string, files []RecordFile) error {
+	if !localSlashRel(rel) {
+		return errBadPackagePath
+	}
+	return removeArchiveIn(root, rel, files, nil)
+}
+
+// removeArchiveIn is removePackage for a record without a snapshot: the
+// package directory rel inside root (openPackageIn), its listed files, then
+// its empty directories. hook runs right before the package is opened (a
+// test seam).
+func removeArchiveIn(root *os.Root, rel string, files []RecordFile, hook func()) error {
+	pkg, err := openPackageIn(root, rel, hook)
+	if err != nil || pkg == nil {
 		return err
-	}
-	if in.beforePackageOpen != nil {
-		in.beforePackageOpen()
-	}
-	pkg, err := root.OpenRoot(rel)
-	if err != nil {
-		return &Error{Code: CodeIOFailed, Err: errors.New("the package directory could not be opened")}
-	}
-	if opened, err := pkg.Stat("."); err != nil || !os.SameFile(opened, checked) {
-		_ = pkg.Close()
-		return &Error{Code: CodeIOFailed, Err: errors.New("the package directory changed while it was being opened")}
 	}
 	x := &exactNames{root: pkg, dirs: map[string]map[string]struct{}{}}
 	var failed bool
-	for _, f := range rec.Files {
+	for _, f := range files {
 		if err := removeRecordedFile(x, f.RelPath); err != nil {
 			failed = true
 		}
@@ -345,6 +396,243 @@ func (in *Installer) removePackage(rec Record) error {
 	_ = root.Remove(rel) // the package directory itself, only when empty
 	if failed {
 		return &Error{Code: CodeIOFailed, Err: errors.New("an installed file could not be removed")}
+	}
+	return nil
+}
+
+// packageRel recomputes rec's package path from its validated segments
+// (finalPath): it must name exactly rec.Path. rel is the path inside the
+// install dir's root.
+func (in *Installer) packageRel(rec Record) (string, error) {
+	dir, rel, err := in.finalPath(nil, rec.Kind, rec.Category, rec.Name, rec.Version)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Join(dir, filepath.FromSlash(rel)) != rec.Path {
+		return "", &Error{Code: CodeInvalidJob, Err: errors.New("the installed record does not name its install path")}
+	}
+	return rel, nil
+}
+
+// openPackageIn opens the package directory rel inside root as an os.Root
+// (removePackage's checks): every component a real directory under exactly
+// its recorded name, and the opened root the very directory checked. A nil
+// root with a nil error: no component is ours, nothing is there to remove.
+func openPackageIn(root *os.Root, rel string, hook func()) (*os.Root, error) {
+	checked, err := checkPackagePath(&exactNames{root: root, dirs: map[string]map[string]struct{}{}}, rel)
+	if errors.Is(err, errNotOurs) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if hook != nil {
+		hook()
+	}
+	pkg, err := root.OpenRoot(rel)
+	if err != nil {
+		return nil, &Error{Code: CodeIOFailed, Err: errors.New("the package directory could not be opened")}
+	}
+	if opened, err := pkg.Stat("."); err != nil || !os.SameFile(opened, checked) {
+		_ = pkg.Close()
+		return nil, &Error{Code: CodeIOFailed, Err: errors.New("the package directory changed while it was being opened")}
+	}
+	return pkg, nil
+}
+
+// removeSnapshotIn removes a snapshot record's sealed tree at rel inside root
+// by following its snapshot, inside the package's own os.Root (openPackageIn:
+// nothing outside the record's final path is reachable):
+//
+//  1. unseal: every real directory gets owner rwx back, parents first, links
+//     never followed (unsealRoot);
+//  2. walk the snapshot's entries in reverse path order (children before
+//     their directory) and remove each one whose directory components are
+//     real directories under exactly the recorded names and whose leaf is,
+//     under exactly its recorded name, of the recorded type: a file a regular
+//     file whatever its content, a link a link (removed as a link, never
+//     followed) whatever its target, a directory a real directory, removed
+//     only when empty. An entry of another type at a recorded path (a link
+//     where a file was) is foreign and stays; an entry already gone is fine
+//     (a delete that ran before);
+//  3. prune empty directories the snapshot does not record (they hold
+//     nothing, as for a legacy package), then the package directory itself.
+//
+// Anything left at the package path is foreign: install.package_changed
+// (copy.io_failed when a recorded entry could not be removed), and the
+// record stays, so the same delete runs again once the operator removed it.
+func removeSnapshotIn(root *os.Root, rel string, snap []SnapshotEntry, hook func()) error {
+	pkg, err := openPackageIn(root, rel, hook)
+	if err != nil || pkg == nil {
+		return err
+	}
+	unsealRoot(pkg)
+	entries := append([]SnapshotEntry(nil), snap...)
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path > entries[j].Path })
+	x := &exactNames{root: pkg, dirs: map[string]map[string]struct{}{}}
+	realDirs := map[string]bool{}
+	var failed bool
+	for _, e := range entries {
+		if err := removeSnapshotEntry(x, e, realDirs); err != nil {
+			failed = true
+		}
+	}
+	pruneEmptyDirs(pkg, ".", 0)
+	_ = pkg.Close()
+	_ = root.Remove(rel) // the package directory itself, only when empty
+	switch _, err := root.Lstat(rel); {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil || failed:
+		return &Error{Code: CodeIOFailed, Err: errors.New("an installed entry could not be removed")}
+	default:
+		return &Error{Code: CodePackageChanged, Err: errors.New("the installed package holds entries it did not install")}
+	}
+}
+
+// RemoveSnapshotPackage removes the package at rel (slash-separated) inside
+// root by its snapshot, exactly as the agent deletes a native snapshot
+// record (removeSnapshotIn): unseal, entries in reverse path order, links as
+// links, foreign entries kept (install.package_changed), idempotent. The WSL
+// helper's remove in snapshot mode.
+func RemoveSnapshotPackage(root *os.Root, rel string, entries []SnapshotEntry) error {
+	if !localSlashRel(rel) {
+		return errBadPackagePath
+	}
+	return removeSnapshotIn(root, rel, entries, nil)
+}
+
+// unsealRoot gives every real directory of the tree inside pkg owner rwx
+// back, each before it is read (fs.WalkDir calls fn on a directory before
+// listing it), so a directory sealed or left without read or write bits by
+// an install script can be emptied. Links are never followed (a DirEntry of a
+// link is not a directory) and files keep their mode. Best effort: what it
+// cannot change fails the removal later.
+func unsealRoot(pkg *os.Root) { _ = unsealRootErr(pkg) }
+
+// unsealRootErr is unsealRoot that also returns the first error it met (a
+// directory it could not read or change); it carries on past each one.
+func unsealRootErr(pkg *os.Root) error {
+	var first error
+	keep := func(err error) {
+		if first == nil {
+			first = err
+		}
+	}
+	_ = fs.WalkDir(pkg.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			keep(err)
+			return nil
+		}
+		if d == nil || !d.IsDir() {
+			return nil
+		}
+		fi, err := pkg.Lstat(p)
+		if err != nil {
+			keep(err)
+			return nil
+		}
+		if fi.IsDir() {
+			if err := pkg.Chmod(p, fi.Mode().Perm()|0o700); err != nil {
+				keep(err)
+			}
+		}
+		return nil
+	})
+	return first
+}
+
+// removeSnapshotEntry removes the snapshot entry e inside x.root when it is
+// still the package's own (see removeSnapshotIn step 2); anything else
+// is left as it is (nil). realDirs caches, within one delete, whether a
+// directory component was found a real directory under its recorded name: the
+// entries are removed children first, so a component is never removed before
+// the last entry below it. An error: a component or the leaf could not be
+// checked, or the leaf could not be removed.
+func removeSnapshotEntry(x *exactNames, e SnapshotEntry, realDirs map[string]bool) error {
+	if !filepath.IsLocal(filepath.FromSlash(e.Path)) {
+		return nil // never a snapshot the ledger accepts; touch nothing
+	}
+	ours, err := snapshotParentsReal(x, e.Path, realDirs)
+	if err != nil {
+		return err
+	}
+	if !ours {
+		return nil
+	}
+	hit, err := x.has(path.Dir(e.Path), path.Base(e.Path))
+	if err != nil {
+		return err
+	}
+	if !hit {
+		return nil
+	}
+	fi, err := x.root.Lstat(e.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return removeSnapshotLeaf(x, e, fi.Mode())
+}
+
+// snapshotParentsReal reports whether every directory component above the
+// snapshot path p is a real directory under its recorded name inside
+// x.root, consulting and filling realDirs (see removeSnapshotEntry). false
+// with a nil error: a component is not ours (nothing is removed); an error:
+// a component could not be checked.
+func snapshotParentsReal(x *exactNames, p string, realDirs map[string]bool) (bool, error) {
+	parts := strings.Split(p, "/")
+	cur := ""
+	for _, part := range parts[:len(parts)-1] {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = path.Join(cur, part)
+		}
+		if ok, seen := realDirs[cur]; seen {
+			if !ok {
+				return false, nil
+			}
+			continue
+		}
+		_, err := x.entry(cur, true)
+		if errors.Is(err, errNotOurs) {
+			realDirs[cur] = false
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		realDirs[cur] = true
+	}
+	return true, nil
+}
+
+// removeSnapshotLeaf removes the leaf of the snapshot entry e, whose Lstat
+// mode is m, when it is still of the recorded type: a file or symlink is
+// removed (already gone is not an error); a directory is removed only when
+// empty (a failure is harmless); anything else is left as it is.
+func removeSnapshotLeaf(x *exactNames, e SnapshotEntry, m fs.FileMode) error {
+	switch e.Type {
+	case EntryFile:
+		if !m.IsRegular() {
+			return nil
+		}
+	case EntrySymlink:
+		if m&fs.ModeSymlink == 0 {
+			return nil
+		}
+	case EntryDir:
+		if m&fs.ModeSymlink == 0 && m.IsDir() {
+			_ = x.root.Remove(e.Path) // fails, harmlessly, while it holds a foreign entry
+		}
+		return nil
+	default:
+		return nil
+	}
+	if err := x.root.Remove(e.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	return nil
 }
@@ -438,4 +726,102 @@ func pruneEmptyDirs(root *os.Root, rel string, depth int) {
 	if rel != "." {
 		_ = root.Remove(rel) // fails, harmlessly, while the directory is not empty
 	}
+}
+
+// runWSLDelete is runDelete for a record in a WSL distro (rec0 as first
+// read). It may start the distro (spec 5.4). Under the target's lock (which
+// every job's Begin..rename..Commit there takes too), in order:
+//
+//  1. the distro's pending records are reconciled (a pending record waits
+//     for the first call into the distro that may boot it);
+//  2. the record is re-read (gone: done) and marked deleting, so the
+//     runtime's Permit refuses a start from the package from here on;
+//  3. the runtime is asked which binaries are in use: any running wsl://
+//     path of the record's distro below rec.Path refuses the delete,
+//     install.package_in_use, and the mark is cleared;
+//  4. the helper removes the package in the record's mode (snapshot: the
+//     recorded entries; script-less: the archive files; never tree mode,
+//     which is only for installs that never committed), restoring the
+//     owner write bit first; a foreign entry is kept and fails the delete
+//     with install.package_changed, the record kept (a second delete
+//     completes once it is gone);
+//  5. the record is removed.
+//
+// A cancel before step 2 reports nothing and changes nothing; from the mark
+// on the delete completes, its helper call on its own context bounded by
+// wslCleanupTimeout.
+func (in *Installer) runWSLDelete(ctx context.Context, st *deleteState, rec0 Record) (transfer.JobReport, bool) {
+	done := transfer.JobReport{JobID: st.id, Phase: transfer.PhaseDone}
+	led := in.opts.Ledger
+	distro := wslDistroOf(rec0)
+	key, t := in.wslTarget(distro)
+	if t == nil {
+		return failedReport(st.id, &Error{Code: CodeWSLTargetUnknown, Err: errors.New("no install_wsl_roots entry for the record's distro")}), true
+	}
+	lk := in.wslLock(key)
+	lk.Lock()
+	defer lk.Unlock()
+	if ctx.Err() != nil {
+		return transfer.JobReport{}, false
+	}
+	if err := in.reconcileWSLPendingLocked(ctx, t); err != nil || ctx.Err() != nil {
+		return transfer.JobReport{}, false
+	}
+	rec, ok := led.Committed(st.installJobID)
+	if !ok {
+		return done, true
+	}
+	led.MarkDeleting(st.installJobID)
+	var inUse []string
+	if f := in.opts.BinariesInUse; f != nil {
+		inUse = f()
+	}
+	if wslPackageInUse(rec, inUse) {
+		led.ClearDeleting(st.installJobID)
+		return failedReport(st.id, &Error{Code: CodePackageInUse}), true
+	}
+	rel, ok := wslPackageRel(t, rec)
+	if !ok {
+		led.ClearDeleting(st.installJobID)
+		return failedReport(st.id, &Error{Code: CodeInvalidJob, Err: errors.New("the record is not at a path this agent computes")}), true
+	}
+	var snap []SnapshotEntry
+	if rec.SnapshotDigest != "" {
+		if snap, ok = led.Snapshot(st.installJobID); !ok {
+			led.ClearDeleting(st.installJobID)
+			return failedReport(st.id, &Error{Code: CodeRecordFailed, Err: errors.New("the package snapshot is not available")}), true
+		}
+	}
+	rctx, cancel := context.WithTimeout(context.Background(), wslCleanupTimeout)
+	err := t.Call(rctx, "remove", []string{"--rel", rel}, wslRecordHeader(rec, snap), nil, nil)
+	cancel()
+	if err != nil {
+		led.ClearDeleting(st.installJobID)
+		return failedReport(st.id, err), true
+	}
+	if err := led.Remove(st.installJobID); err != nil {
+		led.ClearDeleting(st.installJobID)
+		return failedReport(st.id, &Error{Code: CodeRecordFailed, Err: errors.New("the deletion could not be recorded")}), true
+	}
+	return done, true
+}
+
+// wslPackageInUse reports whether a running binary of inUse belongs to the
+// WSL record rec: a wsl://<distro><path> entry (runtime.BinariesInUse's
+// form for a WSL spec) of rec's distro (named case-insensitively, as wsl.exe
+// does: the check errs toward refusing) whose path, cleaned, lies strictly
+// below rec.Path (Linux paths, compared exactly: no case folding). Any such
+// path counts, listed by the record or not.
+func wslPackageInUse(rec Record, inUse []string) bool {
+	distro := wslDistroOf(rec)
+	for _, b := range inUse {
+		d, p, ok := wslentry.Parse(b)
+		if !ok || !strings.EqualFold(d, distro) {
+			continue
+		}
+		if strings.HasPrefix(path.Clean(p), rec.Path+"/") {
+			return true
+		}
+	}
+	return false
 }

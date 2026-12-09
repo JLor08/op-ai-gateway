@@ -421,3 +421,130 @@ func TestStorageJobsListExcludesInstalledDelete(t *testing.T) {
 		t.Fatalf("storage-scope list = %+v, %v", jobs, err)
 	}
 }
+
+// TestInstalledStateChanged pins the witness rule: the reported snapshot
+// digest differing from the install job's (both non-empty), or a failed
+// verification, is a changed state; a legacy row is not.
+func TestInstalledStateChanged(t *testing.T) {
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for name, c := range map[string]struct {
+		reported, install, state string
+		want                     bool
+	}{
+		"equal digests":             {a, a, routing.InstalledVerificationOK, false},
+		"different digests":         {a, b, routing.InstalledVerificationOK, true},
+		"verification failed":       {"", a, routing.InstalledVerificationFailed, true},
+		"failed with equal digests": {a, a, routing.InstalledVerificationFailed, true},
+		"legacy (no digests)":       {"", "", "", false},
+		"reported empty, ok":        {"", a, routing.InstalledVerificationOK, false},
+		"no install digest":         {a, "", routing.InstalledVerificationOK, false},
+		"before the first check":    {"", a, "", false},
+	} {
+		if got := installedStateChanged(c.reported, c.install, c.state); got != c.want {
+			t.Errorf("%s: installedStateChanged = %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// TestInstalledPackagesWitness pins the DTO: target, the reported snapshot
+// digest, the install job's snapshot digest and the verification are shown,
+// state_changed follows installedStateChanged, and none of it changes a copy
+// verdict or the delete.
+func TestInstalledPackagesWitness(t *testing.T) {
+	f := newInstalledFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	installDigest, otherDigest := strings.Repeat("c", 64), strings.Repeat("d", 64)
+	install := routing.StorageJob{
+		ID: "sjb_inst", Kind: routing.StorageJobCopy, State: routing.StorageJobRunning, SourceServerID: f.st.ID,
+		TargetServerID: f.ai.ID, PackageSnapshot: "{}", CreatedAt: f.e.now,
+	}
+	if err := f.e.routes.CreateStorageJob(ctx, install); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.routes.FinishStorageCopyJob(ctx, install.ID, routing.StorageJobOutcome{State: routing.StorageJobDone, At: f.e.now, SnapshotDigest: installDigest}); err != nil {
+		t.Fatal(err)
+	}
+	pkg, _ := f.e.routes.StoragePackage(ctx, "spk_c")
+	at := f.e.now.Add(-time.Hour)
+	row := f.installed(install.ID, pkg.Name, catalogPackageDigest(pkg.Files))
+	row.Target, row.SnapshotDigest = routing.StorageInstallTargetNative, otherDigest
+	row.VerificationState, row.VerifiedAt = routing.InstalledVerificationOK, &at
+	legacy := f.installed("sjb_legacy", "other", strings.Repeat("a", 64))
+	f.setInstalled(row, legacy)
+
+	dto, err := svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if err != nil || len(dto.Packages) != 2 {
+		t.Fatalf("dto = %+v, %v", dto, err)
+	}
+	byID := map[string]InstalledPackageDTO{}
+	for _, p := range dto.Packages {
+		byID[p.InstallJobID] = p
+	}
+	got := byID[install.ID]
+	if got.Target != "native" || got.SnapshotDigest != otherDigest || got.InstallSnapshotDigest != installDigest || !got.StateChanged ||
+		got.Verification == nil || got.Verification.State != "ok" || got.Verification.Class != "" || !got.Verification.At.Equal(at) {
+		t.Fatalf("witness row = %+v (verification %+v)", got, got.Verification)
+	}
+	if l := byID["sjb_legacy"]; l.Target != "native" || l.SnapshotDigest != "" || l.InstallSnapshotDigest != "" || l.StateChanged || l.Verification != nil {
+		t.Fatalf("legacy row = %+v", l)
+	}
+	raw, _ := json.Marshal(byID["sjb_legacy"])
+	for _, k := range []string{`"target":"native"`, `"snapshot_digest":""`, `"install_snapshot_digest":""`, `"state_changed":false`} {
+		if !strings.Contains(string(raw), k) {
+			t.Fatalf("legacy wire shape lacks %s: %s", k, raw)
+		}
+	}
+	if strings.Contains(string(raw), `"verification"`) {
+		t.Fatalf("legacy row carries a verification: %s", raw)
+	}
+
+	// The witness never changes a verdict: a changed or failed package with
+	// the catalog digest is still already present, and it can be deleted.
+	row.VerificationState, row.VerificationClass = routing.InstalledVerificationFailed, "file changed"
+	f.setInstalled(row, legacy)
+	dto, _ = svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	for _, p := range dto.Packages {
+		if p.InstallJobID == install.ID && (!p.StateChanged || p.Verification == nil || p.Verification.Class != "file changed") {
+			t.Fatalf("failed verification = %+v", p)
+		}
+	}
+	targets, err := svc.CopyTargets(ctx, f.owner, f.st.ID, "spk_c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range targets {
+		if d.ServerID == f.ai.ID && d.Reason != CopyReasonAlreadyPresent {
+			t.Fatalf("verdict with a failed witness = %+v", d)
+		}
+	}
+	if _, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, install.ID); err != nil {
+		t.Fatalf("delete with a failed witness: %v", err)
+	}
+}
+
+// TestDeleteInstalledWSLPackage pins that a package installed in a WSL distro
+// is deleted by its install job id like a native one: the agent's ledger keys
+// both by the copy job, and its delete takes the WSL path from the record.
+func TestDeleteInstalledWSLPackage(t *testing.T) {
+	f := newInstalledFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	native := f.installed("sjb_n", "n-spk_c", strings.Repeat("a", 64))
+	wsl := native
+	wsl.InstallJobID, wsl.Target, wsl.Path = "sjb_w", "wsl:Ubuntu-24.04", "/opt/op/models/chat/n-spk_c"
+	f.setInstalled(native, wsl)
+	dto, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || doc.Target == nil || len(doc.Target.Deletes) != 1 ||
+		doc.Target.Deletes[0] != (AgentInstalledDeleteDTO{JobID: dto.ID, InstallJobID: "sjb_w"}) {
+		t.Fatalf("document = %+v, %v", doc.Target, err)
+	}
+	list, _ := svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	for _, p := range list.Packages {
+		if (p.InstallJobID == "sjb_w") != (p.DeleteJob != nil) {
+			t.Fatalf("delete job shown on the wrong row: %+v", list.Packages)
+		}
+	}
+}

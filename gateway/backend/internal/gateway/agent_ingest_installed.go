@@ -7,6 +7,7 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"strings"
 	"time"
@@ -35,18 +36,42 @@ type agentInstalledPackage struct {
 	Files       int       `json:"files"`
 	Bytes       int64     `json:"bytes"`
 	InstalledAt time.Time `json:"installed_at"`
+	// Target is "native" or "wsl:<distro>"; absent from older agents, which
+	// install natively only.
+	Target string `json:"target"`
+	// SnapshotDigest is the snapshot digest the agent recomputed from the tree
+	// on disk; empty for a package without a snapshot, before its first
+	// re-verification, or after a failed WSL check.
+	SnapshotDigest string `json:"snapshot_digest"`
+	// Verification is a snapshot package's last verification result; nil
+	// without one.
+	Verification *agentInstalledVerification `json:"verification"`
+}
+
+// agentInstalledVerification mirrors the agent's sample.Verification: State
+// ok or failed, the allowlisted failure Class (only with failed) and At, since
+// when this result holds (not the time of the last check).
+type agentInstalledVerification struct {
+	State string    `json:"state"`
+	Class string    `json:"class"`
+	At    time.Time `json:"at"`
 }
 
 // sanitizeInstalledPackages turns the reported entries into inventory rows. A
 // list longer than maxInstalledPackagesPerSample is rejected as a whole (nil,
 // false). An entry is dropped when its job id, package id, name, version or
 // category is not a safe segment (as in the storage catalog), its kind is
-// neither binary nor model, its digest is not 64 lowercase hex characters, its
-// path is not absolute (POSIX, drive letter or UNC) or too long, or its job id
-// repeats an earlier one (the stores themselves keep the last row of a
-// repeated id; ingest never relies on that). A negative count or size becomes
-// 0, a file count above int32 (the column is integer on Postgres) is clamped,
-// a missing install time becomes the sample's.
+// neither binary nor model, its digest or a non-empty snapshot digest is not
+// 64 lowercase hex characters, its target is neither native nor
+// wsl:<distro>, its verification is malformed (an unknown state, a class
+// outside the allowlist, a class with ok, or no time), its path is not
+// absolute for its target (POSIX, drive letter or UNC natively, POSIX only in
+// a WSL distro) or too long, or its job id repeats an earlier one (the stores
+// themselves keep the last row of a repeated id; ingest never relies on
+// that). Dropped entries are not logged, as before. A missing target becomes
+// native, a negative count or size 0, a file count above int32 (the column is
+// integer on Postgres) is clamped, a missing install time becomes the
+// sample's.
 func sanitizeInstalledPackages(in []agentInstalledPackage, serverID string, now time.Time) ([]routing.InstalledPackage, bool) {
 	if len(in) > maxInstalledPackagesPerSample {
 		return nil, false
@@ -65,11 +90,17 @@ func sanitizeInstalledPackages(in []agentInstalledPackage, serverID string, now 
 		if p.InstalledAt.IsZero() {
 			at = now.UTC()
 		}
-		out = append(out, routing.InstalledPackage{
+		row := routing.InstalledPackage{
 			ServerID: serverID, InstallJobID: p.JobID, PackageID: p.PackageID, Kind: p.Kind, Category: p.Category,
 			Name: p.Name, Version: p.Version, Digest: p.Digest, Path: p.Path,
 			Files: min(max(p.Files, 0), math.MaxInt32), Bytes: max(p.Bytes, 0), InstalledAt: at,
-		})
+			Target: routing.StorageJobInstallTarget(p.Target), SnapshotDigest: p.SnapshotDigest,
+		}
+		if v := p.Verification; v != nil {
+			verifiedAt := v.At.UTC()
+			row.VerificationState, row.VerificationClass, row.VerifiedAt = v.State, v.Class, &verifiedAt
+		}
+		out = append(out, row)
 	}
 	return out, true
 }
@@ -90,18 +121,34 @@ func validInstalledPackage(p agentInstalledPackage) bool {
 	if p.Kind != routing.StorageKindBinary && p.Kind != routing.StorageKindModel {
 		return false
 	}
-	if len(p.Digest) != installedDigestHexLen || strings.Trim(p.Digest, "0123456789abcdef") != "" {
+	if !installedHexDigest(p.Digest) || (p.SnapshotDigest != "" && !installedHexDigest(p.SnapshotDigest)) {
 		return false
 	}
-	return absoluteReportedPath(p.Path)
+	if v := p.Verification; v != nil && (!routing.ValidInstalledVerification(v.State, v.Class) || v.At.IsZero()) {
+		return false
+	}
+	target := routing.StorageJobInstallTarget(p.Target)
+	if !portal.ValidCopyTarget(target) {
+		return false
+	}
+	return absoluteReportedPath(p.Path, target)
 }
 
-// absoluteReportedPath reports whether p is an absolute path of the agent's
-// host: POSIX ("/..."), a drive letter ("C:\..." or "C:/...") or UNC
-// ("\\host\..."), without NUL and at most maxInstalledPathBytes.
-func absoluteReportedPath(p string) bool {
+// installedHexDigest reports whether d is 64 lowercase hex characters.
+func installedHexDigest(d string) bool {
+	return len(d) == installedDigestHexLen && strings.Trim(d, "0123456789abcdef") == ""
+}
+
+// absoluteReportedPath reports whether p is an absolute path of target,
+// without NUL and at most maxInstalledPathBytes: natively the agent's host
+// path, POSIX ("/..."), a drive letter ("C:\..." or "C:/...") or UNC
+// ("\\host\..."); in a WSL distro a POSIX path only.
+func absoluteReportedPath(p, target string) bool {
 	if p == "" || len(p) > maxInstalledPathBytes || strings.ContainsRune(p, 0) {
 		return false
+	}
+	if target != routing.StorageInstallTargetNative {
+		return p[0] == '/'
 	}
 	switch {
 	case p[0] == '/':

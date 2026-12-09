@@ -19,9 +19,11 @@ import (
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wslentry"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -294,6 +296,24 @@ type Config struct {
 	StorageModelsDir   string
 	InstallBinariesDir string
 	InstallModelsDir   string
+	// InstallAllowScripts is the operator's opt-in for install scripts: a
+	// binary package whose op-package.json names one is installed only while
+	// it is on, and the script then runs at the package's final path (never
+	// as uid 0: the agent refuses scripts while it runs as root). Off (the
+	// default) refuses every scripted package. Same operator-only provenance
+	// as the runtime allowlists: file or environment only, no flag form.
+	InstallAllowScripts bool
+	// InstallScriptTimeout bounds one install script's run (default 2h,
+	// 1m..24h). File or environment only, no flag form.
+	InstallScriptTimeout time.Duration
+	// InstallWSLRoots are install roots inside WSL distros, each
+	// wsl://<distro>/<absolute Linux path>, at most one per distro; a copy
+	// job may target one (spec: copy targets). InstallWSLHelpers name, per
+	// root's distro, the install helper there (the Linux build of this
+	// agent), in the same form. Validate holds the rules
+	// (validateWSLInstall). File or environment only, no flag form.
+	InstallWSLRoots   []string
+	InstallWSLHelpers []string
 	// StorageListen is the bind host of the storage-server listener (empty =
 	// derive it like the runtime router: the leaf's SAN, else all
 	// interfaces with a warning).
@@ -557,10 +577,15 @@ type fileConfig struct {
 	StorageModelsDir   string `json:"storage_models_dir"`
 	InstallBinariesDir string `json:"install_binaries_dir"`
 	InstallModelsDir   string `json:"install_models_dir"`
-	StorageListen      string `json:"storage_listen"`
-	StorageListenPort  *int   `json:"storage_listen_port"`
-	StorageHFTokenEnv  string `json:"storage_hf_token_env"`
-	StorageHFEndpoint  string `json:"storage_hf_endpoint"`
+	// InstallAllowScripts: a pointer bool so env > file > default works.
+	InstallAllowScripts  *bool    `json:"install_allow_scripts"`
+	InstallScriptTimeout string   `json:"install_script_timeout"`
+	InstallWSLRoots      []string `json:"install_wsl_roots"`
+	InstallWSLHelpers    []string `json:"install_wsl_helpers"`
+	StorageListen        string   `json:"storage_listen"`
+	StorageListenPort    *int     `json:"storage_listen_port"`
+	StorageHFTokenEnv    string   `json:"storage_hf_token_env"`
+	StorageHFEndpoint    string   `json:"storage_hf_endpoint"`
 
 	StorageMaxConcurrentTransfers *int   `json:"storage_max_concurrent_transfers"`
 	StorageMaxTransferMbps        int    `json:"storage_max_transfer_mbps"`
@@ -664,6 +689,11 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 
+	installScriptTimeout, err := resolveInstallScriptTimeout(getenv("OP_AGENT_INSTALL_SCRIPT_TIMEOUT"), file.InstallScriptTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+
 	helperSocketPath, helperSocketWarnings := resolveHelperSocket(strings.TrimSpace(resolveStr("helper-socket", *helperSocket, "OP_AGENT_HELPER_SOCKET", file.HelperSocket)))
 
 	cfg := Config{
@@ -707,6 +737,10 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		StorageModelsDir:              resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
 		InstallBinariesDir:            resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
 		InstallModelsDir:              resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
+		InstallAllowScripts:           resolveBool(false, false, getenv("OP_AGENT_INSTALL_ALLOW_SCRIPTS"), file.InstallAllowScripts),
+		InstallScriptTimeout:          installScriptTimeout,
+		InstallWSLRoots:               resolveStringList(getenv("OP_AGENT_INSTALL_WSL_ROOTS"), file.InstallWSLRoots),
+		InstallWSLHelpers:             resolveStringList(getenv("OP_AGENT_INSTALL_WSL_HELPERS"), file.InstallWSLHelpers),
 		StorageListen:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_LISTEN"), file.StorageListen),
 		StorageListenPort:             resolveOptInt(getenv("OP_AGENT_STORAGE_LISTEN_PORT"), file.StorageListenPort, DefaultStorageListenPort),
 		StorageHFTokenEnv:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_TOKEN_ENV"), file.StorageHFTokenEnv),
@@ -1329,6 +1363,34 @@ const (
 	DefaultStorageMaxConcurrentTransfers = 2
 )
 
+// The install_script_timeout default and range.
+const (
+	DefaultInstallScriptTimeout = 2 * time.Hour
+	minInstallScriptTimeout     = time.Minute
+	maxInstallScriptTimeout     = 24 * time.Hour
+)
+
+// resolveInstallScriptTimeout applies env > file > DefaultInstallScriptTimeout
+// to install_script_timeout. A value that does not parse as a Go duration, or
+// lies outside 1m..24h, is a startup error.
+func resolveInstallScriptTimeout(envVal, fileVal string) (time.Duration, error) {
+	raw := strings.TrimSpace(envVal)
+	if raw == "" {
+		raw = strings.TrimSpace(fileVal)
+	}
+	if raw == "" {
+		return DefaultInstallScriptTimeout, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid install_script_timeout %q: %w", raw, err)
+	}
+	if d < minInstallScriptTimeout || d > maxInstallScriptTimeout {
+		return 0, fmt.Errorf("install_script_timeout must be 1m..24h, got %q", raw)
+	}
+	return d, nil
+}
+
 var storageHFTokenEnvRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // StorageConfigured reports whether either storage directory is set.
@@ -1340,6 +1402,104 @@ func (c Config) StorageConfigured() bool {
 // can then act as a copy target.
 func (c Config) InstallConfigured() bool {
 	return c.InstallBinariesDir != "" || c.InstallModelsDir != ""
+}
+
+// WSLInstallTarget is one configured WSL install root with its distro's
+// helper (InstallWSLTargets).
+type WSLInstallTarget struct {
+	// Distro is the distro name as the root entry spells it; Root and
+	// Helper are Linux absolute paths inside it.
+	Distro, Root, Helper string
+}
+
+// InstallWSLTargets pairs every install_wsl_roots entry with its distro's
+// install_wsl_helpers entry, in the order of the roots. It reads a validated
+// Config (Validate): entries that do not parse are skipped.
+func (c Config) InstallWSLTargets() []WSLInstallTarget {
+	helpers := map[string]string{}
+	for _, e := range c.InstallWSLHelpers {
+		if d, p, ok := wslentry.Parse(e); ok {
+			helpers[strings.ToLower(d)] = p
+		}
+	}
+	out := make([]WSLInstallTarget, 0, len(c.InstallWSLRoots))
+	for _, e := range c.InstallWSLRoots {
+		if d, p, ok := wslentry.Parse(e); ok {
+			out = append(out, WSLInstallTarget{Distro: d, Root: p, Helper: helpers[strings.ToLower(d)]})
+		}
+	}
+	return out
+}
+
+// MaxWSLInstallRoots bounds install_wsl_roots: the agent reports native plus
+// one copy target per root, and the gateway refuses a targets list of more
+// than nine rows as a whole (gateway maxInstallTargets), which would hide
+// every WSL target.
+const MaxWSLInstallRoots = 8
+
+// validateWSLInstall checks install_wsl_roots and install_wsl_helpers. Each
+// entry is wsl://<distro>/<path> (wslentry.Parse) with a clean absolute Linux
+// path other than "/"; each list names a distro at most once (WSL names are
+// case-insensitive) and the roots at most MaxWSLInstallRoots distros; every
+// root's distro has a helper and every helper's distro a root. Roots need runtime_wsl_exe, a runtime_wsl_user that is not
+// refused (wslentry.UserRefused: the helper never runs as root) and a native
+// install dir: a WSL copy is pulled and staged natively before it is
+// streamed into the distro. The non-Windows precedent of the WSL execution
+// mode holds here too: nothing refuses the settings off Windows, but
+// runtime_wsl_exe has no default there, so an operator must name one.
+func (c Config) validateWSLInstall() error {
+	roots, err := parseWSLInstallList("install_wsl_roots", c.InstallWSLRoots)
+	if err != nil {
+		return err
+	}
+	if len(roots) > MaxWSLInstallRoots {
+		return fmt.Errorf("install_wsl_roots has %d entries, at most %d are allowed: the gateway accepts at most %d copy targets per agent (native plus the WSL roots)", len(roots), MaxWSLInstallRoots, MaxWSLInstallRoots+1)
+	}
+	helpers, err := parseWSLInstallList("install_wsl_helpers", c.InstallWSLHelpers)
+	if err != nil {
+		return err
+	}
+	for i, d := range roots {
+		if !slices.Contains(helpers, d) {
+			return fmt.Errorf("install_wsl_roots[%d] names a distro that has no install_wsl_helpers entry: every WSL install root needs its distro's install helper", i)
+		}
+	}
+	for i, d := range helpers {
+		if !slices.Contains(roots, d) {
+			return fmt.Errorf("install_wsl_helpers[%d] names a distro that has no install_wsl_roots entry", i)
+		}
+	}
+	if len(roots) == 0 {
+		return nil
+	}
+	switch {
+	case c.RuntimeWSLExe == "":
+		return fmt.Errorf("install_wsl_roots needs runtime_wsl_exe: the agent reaches the distro through wsl.exe")
+	case wslentry.UserRefused(c.RuntimeWSLUser):
+		return fmt.Errorf("install_wsl_roots needs a runtime_wsl_user other than root: the install helper never runs as root")
+	case !c.InstallConfigured():
+		return fmt.Errorf("install_wsl_roots needs install_binaries_dir or install_models_dir: WSL copies are pulled and staged in the native install directory of their kind")
+	}
+	return nil
+}
+
+// parseWSLInstallList checks one of the two WSL install lists and returns
+// its lowercased distros in entry order (index i is entry i), so every error
+// names the first offending entry.
+func parseWSLInstallList(key string, entries []string) ([]string, error) {
+	distros := make([]string, 0, len(entries))
+	for i, e := range entries {
+		d, p, ok := wslentry.Parse(e)
+		if !ok || p == "/" || path.Clean(p) != p {
+			return nil, fmt.Errorf("%s[%d] must be wsl://<distro>/<absolute Linux path> with a clean path other than / (lowercase scheme, forward slashes), got %q", key, i, e)
+		}
+		ld := strings.ToLower(d)
+		if j := slices.Index(distros, ld); j >= 0 {
+			return nil, fmt.Errorf("%s[%d] names the same distro as %s[%d]: at most one entry per distro", key, i, key, j)
+		}
+		distros = append(distros, ld)
+	}
+	return distros, nil
 }
 
 // TransferCachePath is where the last known-good transfer document is cached,
@@ -1486,6 +1646,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateLedgerPath(); err != nil {
+		return err
+	}
+	if err := c.validateWSLInstall(); err != nil {
 		return err
 	}
 	// The port and concurrency ranges are enforced when a storage directory is

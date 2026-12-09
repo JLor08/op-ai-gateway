@@ -25,13 +25,18 @@ type fakeInstalledSource struct {
 	verdict  map[string]error // absent: not installed; nil: verified
 	verifies map[string]int
 	sub      chan struct{}
+	wslPaths []string
+	marked   map[string]bool // WSL entry points a delete has marked
+	failed   map[string]bool // WSL entry points whose last verdict failed
+	// deadlines holds, per WSL verification, how long its ctx had left.
+	deadlines []time.Duration
 }
 
 func newFakeInstalledSource() *fakeInstalledSource {
-	return &fakeInstalledSource{verdict: map[string]error{}, verifies: map[string]int{}, sub: make(chan struct{}, 1)}
+	return &fakeInstalledSource{verdict: map[string]error{}, verifies: map[string]int{}, sub: make(chan struct{}, 1), marked: map[string]bool{}, failed: map[string]bool{}}
 }
 
-func (f *fakeInstalledSource) ExecutablePaths() []string {
+func (f *fakeInstalledSource) Entrypoints() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.paths...)
@@ -46,6 +51,63 @@ func (f *fakeInstalledSource) VerifyInstalledBinary(p string) (bool, error) {
 }
 
 func (f *fakeInstalledSource) Subscribe() <-chan struct{} { return f.sub }
+
+func (f *fakeInstalledSource) WSLEntrypoints() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.wslPaths...)
+}
+
+func (f *fakeInstalledSource) VerifyInstalledWSLRunning(ctx context.Context, distro, p string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k := "wsl://" + distro + p
+	f.verifies[k]++
+	if d, ok := ctx.Deadline(); ok {
+		f.deadlines = append(f.deadlines, time.Until(d))
+	} else {
+		f.deadlines = append(f.deadlines, -1)
+	}
+	err, ok := f.verdict[k]
+	if ok {
+		f.failed[k] = err != nil // the ledger's verdict rule
+	}
+	return ok, err
+}
+
+func (f *fakeInstalledSource) WSLLastCheckFailed(distro, p string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failed["wsl://"+distro+p]
+}
+
+// setVerdict changes an entry point's verdict for the next verification.
+func (f *fakeInstalledSource) setVerdict(entry string, verdict error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.verdict[entry] = verdict
+}
+
+func (f *fakeInstalledSource) CheckInstalledWSLWarm(distro, p string) (bool, time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.verdict["wsl://"+distro+p]
+	return ok && !f.marked["wsl://"+distro+p], time.Time{}, nil
+}
+
+// setWSL adds a WSL entry point (wsl://<distro><path>) with its verdict.
+func (f *fakeInstalledSource) setWSL(entry string, verdict error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.wslPaths = append(f.wslPaths, entry)
+	f.verdict[entry] = verdict
+}
+
+func (f *fakeInstalledSource) verifiesOf(k string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.verifies[k]
+}
 
 func (f *fakeInstalledSource) set(p string, verdict error) {
 	f.mu.Lock()

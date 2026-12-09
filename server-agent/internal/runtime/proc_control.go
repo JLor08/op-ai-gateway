@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"op-ai-server-agent/internal/wslentry"
@@ -97,6 +98,202 @@ func execWSLRunner(ctx context.Context, exe string, args, env []string) ([]byte,
 	return stdout.Bytes(), nil
 }
 
+// WSLStreamStdoutMax is a streaming helper call's default stdout bound: an
+// answer of the install helper is one JSON object, and every one but verify's
+// and seal-snapshot's is small. Those two carry a StatKey per file (up to
+// 200,000) and take a larger bound per call (the stdoutMax argument).
+const WSLStreamStdoutMax = 1 << 20
+
+// wslStreamStderrMax is how much of a streaming call's stderr is kept for its
+// error text; the rest is dropped (the install helper never writes stderr;
+// wsl.exe's own errors go to stdout).
+const wslStreamStderrMax = 4 << 10
+
+// ErrWSLStdoutTooLarge is a streaming call whose stdout outgrew its bound: the
+// process is killed and nothing it printed is returned, so a truncated
+// answer is never parsed.
+var ErrWSLStdoutTooLarge = errors.New("runtime: the wsl.exe call printed more than its stdout bound")
+
+// ErrWSLStdinRead is a streaming call whose stdin reader failed: the process
+// saw its stdin close early, so whatever it answered is not the call's
+// result. The error wraps the reader's.
+var ErrWSLStdinRead = errors.New("runtime: reading the wsl.exe call's stdin failed")
+
+// ErrWSLStdinStuck is a streaming call whose stdin reader had not returned
+// wslStreamStdinJoin after the process ended: the copy goroutine may still
+// be reading it, so the caller must not reuse or close it yet. It reports
+// StdinStuck() true, so a caller that cannot import this package (the WSL
+// install targets) recognises it with errors.As.
+var ErrWSLStdinStuck error = stdinStuckError{}
+
+// stdinStuckError is ErrWSLStdinStuck's type.
+type stdinStuckError struct{}
+
+func (stdinStuckError) Error() string {
+	return "runtime: the wsl.exe call's stdin reader did not return"
+}
+func (stdinStuckError) StdinStuck() bool { return true }
+
+// wslStreamStdinJoin bounds how long a streaming call waits for its stdin
+// copy after the process ended. The pipe is closed by then, so only a
+// reader that blocks in Read keeps it; a file or a pipe returns at once.
+var wslStreamStdinJoin = 5 * time.Second
+
+// readErrRecorder passes Read through and keeps its first error other than
+// io.EOF. Its err is read only once the copy goroutine finished (the join);
+// the ErrWSLStdinStuck return leaves before it, so a read still running
+// then never races that read.
+type readErrRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (rr *readErrRecorder) Read(p []byte) (int, error) {
+	n, err := rr.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && rr.err == nil {
+		rr.err = err
+	}
+	return n, err
+}
+
+// wslStreamCancelGrace is how long a cancelled streaming call waits, after it
+// closed the process's stdin, before it kills wsl.exe. Killing wsl.exe sends
+// the Linux process no signal (ARM 3.8), so the install helper treats EOF on
+// its stdin as the cancel: run-script then sends SIGTERM to the script's
+// process group, SIGKILL 5 s later, and drains the log for at most 2 s, so
+// 10 s covers its whole cancel path. A variable so a test can shorten it.
+var wslStreamCancelGrace = 10 * time.Second
+
+// wslStreamRunner runs one streaming call into a distro: wsl.exe with args and
+// env, stdin fed from the given reader, stdout returned. It has no fixed
+// timeout -- ctx bounds it -- and its stdout is bounded per call (stdoutMax,
+// <= 0 meaning WSLStreamStdoutMax). ExecWSLStreamRunner is the production one;
+// the WSL install targets take it as their runner.
+type wslStreamRunner func(ctx context.Context, exe string, args, env []string, stdin io.Reader, stdoutMax int64) ([]byte, error)
+
+var _ wslStreamRunner = ExecWSLStreamRunner
+
+// ExecWSLStreamRunner is the production wslStreamRunner.
+//
+//   - stdin: a non-nil reader is copied into the process's stdin, which is
+//     closed at the reader's EOF. A nil reader leaves stdin open until the
+//     process exits or the call is cancelled: the install helper's run-script
+//     reads any EOF as a cancel. The copy runs on its own goroutine, which
+//     the call joins before it returns, waiting at most wslStreamStdinJoin
+//     after the process ended (the reader may then still be in use:
+//     ErrWSLStdinStuck). A read error of the reader closes stdin and is the
+//     call's error (ErrWSLStdinRead, wrapping it), whatever the process
+//     answered; a write error (the process exited or stopped reading) is not
+//     an error of its own.
+//   - stdout: more than stdoutMax bytes is ErrWSLStdoutTooLarge, the process
+//     is killed and no bytes are returned. stderr is kept up to 4 KiB for the
+//     error text.
+//   - exit: a non-zero exit returns stdout (the helper's failure answer is
+//     there) with an error wrapping the *exec.ExitError and the error text
+//     (stderr, else stdout, as execWSLRunner).
+//   - cancel: when ctx ends, stdin is closed first, and wsl.exe is killed
+//     wslStreamCancelGrace later if it is still running; the error then wraps
+//     ctx.Err(), with whatever stdout the process printed.
+func ExecWSLStreamRunner(ctx context.Context, exe string, args, env []string, stdin io.Reader, stdoutMax int64) ([]byte, error) {
+	if stdoutMax <= 0 {
+		stdoutMax = WSLStreamStdoutMax
+	}
+	cmd := exec.CommandContext(ctx, exe, args...) //nolint:gosec // exe is the operator's runtime_wsl_exe; args are built by the agent
+	cmd.Env = env
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout := &boundedBuffer{max: stdoutMax}
+	stdout.overflow = func() { _ = cmd.Process.Kill() }
+	stderr := &boundedBuffer{max: wslStreamStderrMax, drop: true}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	// The cancel closes stdin, never kills: WaitDelay kills wsl.exe if it is
+	// still running a grace period later (and closes the pipes a relay may
+	// still hold once it exited).
+	cmd.Cancel = func() error { return in.Close() }
+	cmd.WaitDelay = wslStreamCancelGrace
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	var copied chan struct{}
+	src := &readErrRecorder{r: stdin}
+	if stdin != nil {
+		copied = make(chan struct{})
+		go func() {
+			defer close(copied)
+			_, _ = io.Copy(in, src) // a write error: the process is gone or stopped reading
+			_ = in.Close()
+		}()
+	}
+	err = cmd.Wait()
+	if copied != nil {
+		select {
+		case <-copied:
+		case <-time.After(wslStreamStdinJoin):
+			return stdout.Bytes(), ErrWSLStdinStuck
+		}
+	}
+	switch {
+	case stdout.overflowed:
+		return nil, ErrWSLStdoutTooLarge
+	case ctx.Err() != nil:
+		return stdout.Bytes(), fmt.Errorf("runtime: wsl.exe call cancelled: %w", ctx.Err())
+	case src.err != nil:
+		return stdout.Bytes(), fmt.Errorf("%w: %w", ErrWSLStdinRead, src.err)
+	case err == nil, errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success():
+		return stdout.Bytes(), nil
+	}
+	detail := strings.TrimSpace(stderr.String())
+	if detail == "" {
+		detail = strings.TrimSpace(stdout.String())
+	}
+	if detail == "" {
+		return stdout.Bytes(), err
+	}
+	return stdout.Bytes(), fmt.Errorf("%w: %s", err, clipText(detail, wslHelperDetailMax))
+}
+
+// boundedBuffer holds at most max bytes. Past that a dropping one keeps its
+// first max bytes and discards the rest; any other marks itself overflowed,
+// calls overflow once and fails the write. It is written by one goroutine
+// (exec's copy) and read after Wait. It wraps the buffer rather than
+// embedding it: an embedded bytes.Buffer's ReadFrom would let io.Copy bypass
+// Write and the bound with it.
+type boundedBuffer struct {
+	buf        bytes.Buffer
+	max        int64
+	drop       bool
+	overflow   func()
+	overflowed bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	room := b.max - int64(b.buf.Len())
+	if int64(len(p)) <= room {
+		return b.buf.Write(p)
+	}
+	if b.drop {
+		if room > 0 {
+			b.buf.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	if !b.overflowed {
+		b.overflowed = true
+		if b.overflow != nil {
+			b.overflow()
+		}
+	}
+	return 0, ErrWSLStdoutTooLarge
+}
+
+// Bytes returns what the buffer holds.
+func (b *boundedBuffer) Bytes() []byte { return b.buf.Bytes() }
+
+// String returns what the buffer holds as a string.
+func (b *boundedBuffer) String() string { return b.buf.String() }
+
 // clipText cuts s to at most n bytes without splitting a rune.
 func clipText(s string, n int) string {
 	if len(s) <= n {
@@ -109,24 +306,24 @@ func clipText(s string, n int) string {
 	return s + "..."
 }
 
-// WSLUserRefused reports whether user may not run anything in a distro: empty,
-// root by name, or root by UID ("0", "00", ...), which wsl.exe -u accepts as
-// well. The one rule permitWSL and every helper call share, so no
+// WSLUserRefused reports whether user may not run anything in a distro
+// (wslentry.UserRefused): empty, root by name, or root by UID ("0", "00",
+// ...). The one rule permitWSL and every helper call share, so no
 // gateway-chosen argv or env and no agent call ever reaches a root process.
-func WSLUserRefused(user string) bool {
-	return user == "" || user == "root" || isZeroUID(user)
+func WSLUserRefused(user string) bool { return wslentry.UserRefused(user) }
+
+// WSLHelperArgs is the wsl.exe argv of a helper call (wslentry.HelperArgs):
+// the distro, always the configured user, "/" as the working directory, and
+// the command through --exec, never a shell.
+func WSLHelperArgs(user, distro string, command ...string) []string {
+	return wslentry.HelperArgs(user, distro, command...)
 }
 
-// WSLHelperArgs is the wsl.exe argv of a helper call: the distro, always the
-// configured user, "/" as the working directory, and the command through
-// --exec, never a shell. Without --cd, wsl.exe starts the command in the
-// translation of the caller's Windows working directory -- the agent's, which
-// may have no mount in the distro at all (an operator may turn the drive
-// mounts off) -- and fails or warns on stdout when it cannot; "/" needs no
-// translation and exists in every distro.
-func WSLHelperArgs(user, distro string, command ...string) []string {
-	return append([]string{"-d", distro, "-u", user, "--cd", "/", "--exec"}, command...)
-}
+// WSLHelperEnv is the environment of a helper call that talks to no systemd
+// manager (wslHelperEnv without a UID): the agent's base variables and
+// WSL_UTF8, nothing carried across into the distro. The WSL install targets
+// call the install helper with it.
+func WSLHelperEnv(getenv func(string) string) []string { return wslHelperEnv(getenv, -1) }
 
 // wslHelperEnv is the environment of a helper call: the agent's base variables
 // (wsl.exe needs SYSTEMROOT and its siblings to run at all), WSL_UTF8 so the
@@ -261,6 +458,151 @@ func (o *owner) handleWSLUIDResolved(c cmdWSLUIDResolved) {
 	o.wakeAdmission(func(st *specState) bool {
 		return st.waitingOnWSLUID && st.spec.WSLDistro() == c.distro && wantsWake(st)
 	})
+}
+
+// installedVerifiedHook, when set (tests only, before the manager is created
+// and restored after its Close), is called on the owner as each
+// cmdInstalledVerified has been handled.
+var installedVerifiedHook func(key string)
+
+// installedVerifyKey is what an installed binary's off-owner verification is
+// keyed by (requestInstalledVerify, cmdInstalledVerified): a native spec's
+// binary path, verbatim -- the very string Permit checks and the manager
+// execs -- and for a WSL spec wsl://<distro><binary> (the install ledger's
+// WSL entry-point key), so one distro's entry point is never another's.
+func installedVerifyKey(spec Spec) string {
+	if spec.IsWSL() {
+		return wslentry.Scheme + spec.WSLDistro() + spec.Binary
+	}
+	return spec.Binary
+}
+
+// requestInstalledVerify starts the check of the installed binary key off
+// the owner, unless one is already running for it: however many instances
+// wait for one binary, it is checked once. The check is the stat-only warm
+// check first and, when that finds the hash cache cold, the full
+// verification; either success records the result the owner's entry-point
+// check reads. The answer comes back as cmdInstalledVerified.
+//
+// Unlike requestWSLUID's lookup, the goroutine is NOT tracked in the
+// manager's WaitGroup: a check is not bounded by a timeout (it reads the
+// whole package when the cache is cold) and cannot be cancelled, and Close
+// must not wait for it. It touches nothing but the verifier, which is
+// safe for concurrent use, and postCmd, which drops the answer once the owner
+// has stopped.
+//
+// A WSL spec's entry point is checked by one VerifyInstalledWSL: it
+// reconciles the distro's pending installs and has the install helper verify
+// the package in the distro with the cache it keeps (it may start the
+// distro, which a start is allowed to do).
+func (o *owner) requestInstalledVerify(spec Spec) {
+	key := installedVerifyKey(spec)
+	v := o.policy.InstalledBinaries
+	if o.closing || v == nil || o.installedVerifyInFlight[key] {
+		return
+	}
+	if o.installedVerifyInFlight == nil {
+		o.installedVerifyInFlight = make(map[string]bool)
+	}
+	o.installedVerifyInFlight[key] = true
+	m := o.m
+	if spec.IsWSL() {
+		go checkInstalledWSLOffOwner(m, v, key, spec.WSLDistro(), spec.Binary)
+		return
+	}
+	go checkInstalledNativeOffOwner(m, v, key)
+}
+
+// checkInstalledWSLOffOwner is requestInstalledVerify's check of a WSL entry point;
+// it runs on its own goroutine, off the owner, and posts the answer.
+func checkInstalledWSLOffOwner(m *Manager, v InstalledBinaryVerifier, key, distro, binary string) {
+	var installed bool
+	var err error
+	if !m.closing.Load() {
+		installed, err = v.VerifyInstalledWSL(distro, binary)
+	}
+	if !installed {
+		err = nil // not installed (or closing): the next check refuses it as unlisted
+	}
+	m.postCmd(cmdInstalledVerified{key: key, err: err})
+}
+
+// checkInstalledNativeOffOwner is requestInstalledVerify's check of a native
+// installed binary (warm check, then the full verification when the cache
+// is cold); it runs on its own goroutine, off the owner, and posts the
+// answer.
+func checkInstalledNativeOffOwner(m *Manager, v InstalledBinaryVerifier, key string) {
+	installed, err := v.CheckInstalledBinaryWarm(key)
+	if installed && isVerificationCold(err) {
+		if m.closing.Load() {
+			return // nothing will start any more: skip the full hash
+		}
+		installed, err = v.VerifyInstalledBinary(key)
+	}
+	if !installed {
+		err = nil // not installed: the next entry-point check refuses it as unlisted
+	}
+	m.postCmd(cmdInstalledVerified{key: key, err: err})
+}
+
+// handleInstalledVerified takes a verification's answer on the owner. A
+// failure refuses every instance waiting for that binary, not_permitted with
+// the failure class (never a path). Success re-asks them through the
+// ordinary admission wake: that ask runs Permit's entry-point check, the
+// deleting mark included, in the turn that starts the
+// process, so a delete that began during the verification still refuses the
+// start. An answer nobody waits for is dropped; the cache it warmed stays.
+func (o *owner) handleInstalledVerified(c cmdInstalledVerified) {
+	delete(o.installedVerifyInFlight, c.key)
+	if hook := installedVerifiedHook; hook != nil {
+		defer hook(c.key)
+	}
+	if o.closing {
+		return
+	}
+	waits := func(st *specState) bool {
+		return st.waitingOnVerify && st.proc == nil && installedVerifyKey(st.spec) == c.key
+	}
+	if c.err != nil {
+		o.refuseVerifyWaiters(waits, installedVerifyFailure(c.err).Error())
+		return
+	}
+	o.admitVerifyWaiters(waits)
+}
+
+// refuseVerifyWaiters is handleInstalledVerified's failure path (on the
+// owner): every instance waits selects stops waiting, and each one still
+// wanted up is refused not_permitted with msg.
+func (o *owner) refuseVerifyWaiters(waits func(*specState) bool, msg string) {
+	for _, st := range o.specs {
+		if !waits(st) {
+			continue
+		}
+		st.waitingOnVerify, st.verifyRetried = false, false
+		if !o.wantsUp(st) {
+			continue
+		}
+		o.setNotPermitted(st, msg)
+	}
+}
+
+// admitVerifyWaiters is handleInstalledVerified's success path (on the
+// owner): every instance waits selects is marked verified and re-asked
+// through the admission wake; one not re-asked has its wait cleared.
+func (o *owner) admitVerifyWaiters(waits func(*specState) bool) {
+	for _, st := range o.specs {
+		if waits(st) {
+			st.verifiedOK = true
+		}
+	}
+	o.wakeAdmission(func(st *specState) bool { return waits(st) && wantsWake(st) })
+	for _, st := range o.specs {
+		if st.verifiedOK {
+			// Not re-asked (no longer wanted): its wait is over, and so is
+			// the retry it may have spent.
+			st.verifiedOK, st.verifyRetried = false, false
+		}
+	}
 }
 
 // wslControl signals a WSL generation from inside its distro, through the

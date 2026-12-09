@@ -15,10 +15,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/diskspace"
+	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/resumable"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -982,5 +984,29 @@ func TestRemoveEmptyDirsKeepsForeignFiles(t *testing.T) {
 	removeEmptyDirs(root, "chat/m", []string{"chat/m/a/b/f", "chat/m/keep/g"})
 	if exists(filepath.Join(dir, "chat", "m", "a")) || !exists(filepath.Join(dir, "chat", "m", "keep", "foreign")) {
 		t.Fatal("wrong directories removed")
+	}
+}
+
+func TestUploadReportsDescriptorAndReReportCarriesIt(t *testing.T) {
+	e := newUploadEnv(t)
+	desc := `{"platform":"linux-x86_64","install_script":"install.sh","entrypoints":["bin/run"],"network":true}`
+	archive := zipOf(t, map[string]string{"op-package.json": desc, "install.sh": "#!/bin/sh\n", "bin/run": "x"})
+	applyUploads(e.s, "e1", binarySession("job-d", archive))
+	if r := put(t, e.s, "job-d", 0, 0, archive, testSecret); r.status != 200 {
+		t.Fatalf("put: %+v", r)
+	}
+	j := waitPhase(t, e.s, "job-d", transfer.PhaseDone)
+	want := &pkgfmt.Descriptor{Platform: pkgfmt.PlatformLinuxX8664, InstallScript: "install.sh", Entrypoints: []string{"bin/run"}, Network: true}
+	if !reflect.DeepEqual(j.Result.Descriptor, want) {
+		t.Fatalf("result descriptor: %+v", j.Result.Descriptor)
+	}
+	m, ok, _ := readCatalogEntry(e.s.bin, "spk_job-d")
+	if !ok || !reflect.DeepEqual(m.Descriptor, want) {
+		t.Fatalf("manifest descriptor: %+v", m.Descriptor)
+	}
+	// An idempotent re-report (restart after the install) carries it again.
+	u := e.s.newUploadSession(binarySession("job-d", archive))
+	if u.state != uploadDone || !reflect.DeepEqual(u.result.Descriptor, want) {
+		t.Fatalf("re-report: state %v result %+v", u.state, u.result)
 	}
 }

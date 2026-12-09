@@ -16,7 +16,13 @@ install directory. The target records every install in its **install ledger**
 entry, bound to the ledger's hashes of its whole package and re-verified before every
 start ([§18](#18-installed-binaries-the-local-opt-in)), and the AI server's managers see
 the installed packages and can delete them through the ledger
-([§19](#19-installed-packages-and-their-deletion)).
+([§19](#19-installed-packages-and-their-deletion)). A binary package may also be an **install
+package** ([§20](#20-install-packages-descriptor-scripts-and-snapshots)): an `op-package.json` descriptor names its platform, an optional `sh`
+install script and the entry points that may start. Under a second agent-local opt-in,
+`install_allow_scripts`, the target runs the script at the package's final path, seals the
+resulting tree read-only and records a snapshot of it, natively on Linux and macOS or inside a
+WSL distro of a Windows agent through a stateless helper (the Linux agent binary); the start
+check runs off the runtime's event loop.
 
 Decision records: [ADR-131](../09-architecture-decisions.md#adr-131--server-roles-and-the-per-role-infrastructure-rule)
 (roles and the infrastructure rule),
@@ -32,7 +38,11 @@ Decision records: [ADR-131](../09-architecture-decisions.md#adr-131--server-role
 (storage copy reachability is a gateway-managed NetBird family with a 24 h linger) and
 [ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)
 (installed binaries run only under the agent-local opt-in, bound to the ledger hashes of
-the whole package and re-verified before every start).
+the whole package and re-verified before every start) and
+[ADR-139](../09-architecture-decisions.md#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper)
+(install packages run an `sh` script at the final path under a local opt-in, are sealed and
+snapshotted, and are verified off the event loop; WSL targets use the Linux agent binary as a
+stateless helper).
 
 ## Intent, guarantees and the approaches taken
 
@@ -48,7 +58,9 @@ allows, and protected against manipulation by checksums. The design therefore tr
 as failures even if everything else works:
 
 - any path by which the gateway alone, without an agent-local opt-in on the AI server, can
-  make a new binary executable there ([§18](#18-installed-binaries-the-local-opt-in));
+  make a new binary executable there ([§18](#18-installed-binaries-the-local-opt-in)), or make an
+  install script run there ([§20](#20-install-packages-descriptor-scripts-and-snapshots));
+- an install script running as root, natively or in WSL;
 - any write by the target agent outside its locally configured install directories, or at a
   path chosen by the gateway or the storage server ([§16.4](#164-the-target-pulls-verifies-and-installs));
 - a file becoming visible at its final path before its hash was verified;
@@ -57,9 +69,10 @@ as failures even if everything else works:
 
 **Not in scope:** discovering files an operator placed into a storage directory by hand
 (only uploaded or imported packages are catalogued), copying between AI servers or back to a
-storage server, replicating between storage servers, Python-environment runtimes (a binary
-package is a self-contained archive such as a llama.cpp release), sources other than Hugging
-Face, and wiring installed packages into runtime specs automatically: there is no
+storage server, replicating between storage servers, the storage server as a pip or other
+package mirror (only the hook exists: two reserved, empty script variables,
+[§20](#20-install-packages-descriptor-scripts-and-snapshots)), native Windows install scripts, updating or re-running a script in
+place (a new version is a new package), sources other than Hugging Face, and wiring installed packages into runtime specs automatically: there is no
 `${MODELS_DIR}` placeholder (the placeholder rules pass such a token through literally), the
 portal shows the absolute installed path to paste instead ([§19](#19-installed-packages-and-their-deletion)).
 
@@ -69,6 +82,7 @@ portal shows the absolute installed path to paste instead ([§19](#19-installed-
 | Transport of a copy | The **target pulls** from a listener on the storage agent ([ADR-135](../09-architecture-decisions.md#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)): an AI server opens no new port and takes only what a gateway job asked for | Storage pushes (a listener on every AI server); a relay through the gateway (bandwidth, and the gateway is not on the data path); external object storage (upload, import and telemetry must live in the agent) |
 | Multi-file packages | **Models as individual files, binaries as one archive** (`zip` or `tar.gz`) unpacked on the AI server ([§7](#7-the-storage-catalog)) | Packing 100+ GB of model files: too slow, and double disk space |
 | Making a copied binary runnable | **A local opt-in on the AI server** bound to the ledger hashes ([§18](#18-installed-binaries-the-local-opt-in), [ADR-137](../09-architecture-decisions.md#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)) | Only a hand-edited allowlist (safe, but a copy is never enough on its own; it stays the behaviour with the opt-in off); the gateway marking binaries allowed (breaks [ADR-024](../09-architecture-decisions.md#adr-024--managed-runtime-the-gateway-specifies-the-launch-the-ai-server-permits-it)) |
+| Python-environment engines (vLLM, SGLang) | **A descriptor and an `sh` install script inside the archive**, run at the final path under the local opt-in `install_allow_scripts`, the result sealed and snapshotted ([§20](#20-install-packages-descriptor-scripts-and-snapshots), [ADR-139](../09-architecture-decisions.md#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper)); in WSL through the Linux agent binary as a stateless helper | Shell commands through `wsl.exe` (a second, drifting implementation of the archive and tree checks); a separate agent inside the distro (two servers sharing GPUs unknowingly); running the script in staging (a venv bakes its own path in) |
 | How the gateway asks agents for work | **Desired-state entries** of a per-agent document, results reported upward ([§8](#8-the-transfer-document-and-reports), [ADR-133](../09-architecture-decisions.md#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)) | One-shot commands over the WebSocket: a lost frame loses the command |
 
 The whole feature ships behind named feature flags ([Agent runtime §7](agent-runtime-manager.md#7-feature-negotiation)):
@@ -78,7 +92,7 @@ wire and the portal hides what it cannot do. The security model as a whole is su
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-129-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-132-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -173,7 +187,8 @@ and the one thing that consumes it is the read gate of the catalog
 ## 4. Agent directories
 
 The ServerAgent (0.28.0, features `disk_telemetry`, `storage_role`, `storage_target` and
-`runtime_installed_binaries`, [Agent runtime §7](agent-runtime-manager.md#7-feature-negotiation))
+`runtime_installed_binaries`; 0.29.0 adds `install_scripts` and `install_wsl_targets`,
+[§20](#20-install-packages-descriptor-scripts-and-snapshots), [Agent runtime §7](agent-runtime-manager.md#7-feature-negotiation))
 takes four optional absolute directories:
 
 | Config key | Env | Kind on the wire |
@@ -195,11 +210,18 @@ packages that copy jobs pull onto it ([§16](#16-copy-jobs)), recording each in 
 ledger ([§17](#17-the-install-ledger)). Every 0.28.0 agent declares `storage_target` and
 `runtime_installed_binaries` (features are static); whether the role is configured travels in
 the `install` block of its telemetry sample,
-`{binaries_dir, models_dir, max_concurrent_transfers, allow_installed_binaries}`, which the
-gateway validates (concurrency 1 to 16) and keeps in
-`server_transfer_capabilities.install_json`. `allow_installed_binaries` is the **effective**
-opt-in of [§18](#18-installed-binaries-the-local-opt-in) (`runtime_allow_installed_binaries`
-on **and** an install binaries directory configured); the portal only shows it. If either
+`{binaries_dir, models_dir, max_concurrent_transfers, allow_installed_binaries, platform?,
+allow_scripts?, targets?}`, which the gateway validates (concurrency 1 to 16, else the block is
+ignored; an unknown platform is cleared, and a malformed `targets` list, more than 9 rows, not
+exactly one `native` row, a repeated target, a bad distro name, platform or helper status, is
+dropped while the rest of the block is kept) and keeps in `server_transfer_capabilities.install_json`. `allow_installed_binaries` is the
+**effective** opt-in of [§18](#18-installed-binaries-the-local-opt-in)
+(`runtime_allow_installed_binaries` on **and** an install binaries directory configured); the
+portal only shows it. A 0.29.0 agent adds the host's package `platform` (`linux-x86_64`,
+`linux-aarch64`, `darwin-arm64` or `windows-x86_64`, absent on any other host), the effective
+script opt-in `allow_scripts` (`install_allow_scripts` on, an install binaries directory
+configured, the agent not running as uid 0, never on Windows) and `targets`: `{target:"native",
+platform}` first, then one row per WSL install root ([§20](#20-install-packages-descriptor-scripts-and-snapshots)). If either
 role fails to start the agent logs it and carries on with its other roles.
 
 **Storage and install directories must not overlap.** Both roles keep per-job
@@ -239,6 +261,19 @@ or environment only, no flag form, default `false`) lets an installed binary sta
 `runtime_allowed_binaries` entry, under the conditions of [§18](#18-installed-binaries-the-local-opt-in).
 It takes effect only together with `install_binaries_dir`. The **install ledger path** is not
 a setting: it is derived from `runtime_cache` ([§17](#17-the-install-ledger)).
+
+**Install packages add four keys** (0.29.0, file or environment only, no flag form; any
+violation is a startup error that names the setting), described in [§20](#20-install-packages-descriptor-scripts-and-snapshots):
+
+| Config key | Env | Meaning | Default |
+|---|---|---|---|
+| `install_allow_scripts` | `OP_AGENT_INSTALL_ALLOW_SCRIPTS` | The opt-in for install scripts, natively and in WSL | `false` |
+| `install_script_timeout` | `OP_AGENT_INSTALL_SCRIPT_TIMEOUT` | Upper bound of one script's run, `1m` to `24h` | `2h` |
+| `install_wsl_roots` | `OP_AGENT_INSTALL_WSL_ROOTS` | Install roots inside WSL distros, `wsl://<distro>/<absolute clean path>` (not `/`), at most one per distro (compared case-insensitively) | none |
+| `install_wsl_helpers` | `OP_AGENT_INSTALL_WSL_HELPERS` | The helper binary per root's distro, same form, exactly one per root and none without one | none |
+
+A WSL root needs `runtime_wsl_exe`, a `runtime_wsl_user` other than root and `install_binaries_dir`
+or `install_models_dir` (WSL copies stage natively).
 
 The **bind host is resolved once, when the agent starts.** An explicit
 `storage_listen` wins; when it is empty and a `cert_dir` is configured the agent
@@ -285,7 +320,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-129-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-132-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -325,7 +360,16 @@ entries are kept. The performance history and live view expose them as `disks`
   install directories (from the performance history). It polls once a second while a delete is
   active and until the deleted row leaves the next inventory (at most 120 polls).
 - The **Kopieren** dialog labels `copy.already_present` ("bereits vorhanden") and
-  `copy.collision` per target ([§16.1](#161-creating-copies)).
+  `copy.collision` per target ([§16.1](#161-creating-copies)). It lists one row per AI server and
+  copy target, a WSL target labelled `<server> · WSL <distro>`, shows the platform warning, the
+  refusal reason and, for a stopped distro whose helper was ok at its last run, that the copy
+  starts it, and posts `targets` ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
+- The catalog shows a binary's platform (or unknown), a script badge, the entry points and the
+  `network` flag. The job lists label the `scripting` phase and a copy's WSL target and show a scripted copy's log to those who
+  manage its target, in a collapsible block as plain text with terminal escape sequences
+  stripped. The installed packages show their target and, when the witness says the state
+  changed, a **State changed** marker whose tooltip names the verification class, since when it
+  holds and whether the snapshot digest differs from the install's.
 - The co-manager editor offers **Storage-Server verwalten**
   (`can_manage_storage_servers`).
 - The resource-group provision editor has a **Storage-Zugriff** entry that reads
@@ -335,7 +379,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-129-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-132-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -385,7 +429,17 @@ On a disk-backed store without the gateway's encryption key an upload is refused
   `category`, `name`, `version`, `archive_format`, `source` (`upload` or
   `huggingface`), `hf_repo`, `hf_revision`, `state`, `error`, `size_bytes`,
   `unpacked_bytes`, `files[]` (`rel_path`, `size_bytes`, `sha256`), `entry_count`
-  (a binary's archive entries) and `created_at`.
+  (a binary's archive entries), the descriptor of an install package ([§20](#20-install-packages-descriptor-scripts-and-snapshots)):
+  `platform` (`''` for a legacy package and a model), `install_script` (a boolean: whether
+  the descriptor names one, never its path), `entrypoints` (always an array) and `network`,
+  and `created_at`. The descriptor comes from the storage agent's ingest result; the gateway
+  validates it again with its own copy of the rules and stores the re-marshalled document in
+  `descriptor_json` with its `platform` (migration 130). A reported descriptor that fails that
+  check fails the ingest closed with `archive.descriptor_invalid` (the package goes the way of a
+  rejected ingest: `deleting`, then removed from the storage server); it is never stored as a
+  legacy package, which would offer a script package as a plain archive past the script and
+  platform gates (a newer storage agent's descriptor this gateway does not understand, for
+  example).
 - `DELETE /api/portal/storage-servers/{id}/packages/{pkg}` answers the delete job.
   A `ready`, `missing` or orphaned (`ingesting` or `deleting` with no queued or
   running job behind it, [§12](#12-ingest-jobs-progress-and-history)) package becomes `deleting` behind a
@@ -452,11 +506,17 @@ server carries the `storage` role and holds five arrays:
 
 `target` is present only for an agent that declared `storage_target` and holds
 `copies[]`, one `{job_id, package, entries?, unpacked_bytes?, source, secret,
-expires_at}` per running copy onto this server: `package` is `{id, kind, category,
+expires_at, target?}` per running copy onto this server: `package` is `{id, kind, category,
 name, version, archive_format, files[]}` with the gateway manifest, `entries` and
 `unpacked_bytes` (binary only) come from the job's snapshot, `source` is `{host, port,
 tls, server_name?}` and `secret` is the plaintext copy secret (the target needs it to
-authenticate; see the cache seal below). It also holds `deletes[]`, one `{job_id,
+authenticate; see the cache seal below). `target` is `wsl:<distro>` for a copy into a WSL install
+root and absent for the agent's own host; a non-native target is only ever named to an agent
+that declares `install_wsl_targets` ([§20](#20-install-packages-descriptor-scripts-and-snapshots)). A copy past its pull (the last phase its target
+reported to this gateway process is `installing` or `scripting`) keeps its entry when the network
+path or the secret can no longer be derived or its source server is gone, with the last good
+derivation or else without a source endpoint ([§16.3](#163-network-path-and-transport)); the
+target ignores any source change, an invalid one included, for a job from `verifying` on. It also holds `deletes[]`, one `{job_id,
 install_job_id}` per running `delete_installed` job of this server
 ([§19](#19-installed-packages-and-their-deletion)); both arrays are always present, possibly
 empty.
@@ -490,9 +550,15 @@ storage agent carry only a hash and are cached as they are.
 transport, `POST /api/agent/v1/transfer-report`, the same payload: `{jobs[],
 hf_lists?[]}`. The agent posts it every second while it has anything to say. Each
 `jobs[]` entry is `{job_id, phase, bytes_done, bytes_total, rate_bps,
-current_file?, error_code?, error_message?, result?}`; the phases are `queued`,
-`transferring`, `verifying`, `extracting`, `installing` and the terminal `done`,
-`failed`, `cancelled`. A `result` is `{files[], entries?, unpacked_bytes?, path?}`.
+current_file?, error_code?, error_message?, result?, script_log?}`; the phases are `queued`,
+`transferring`, `verifying`, `extracting`, `installing`, `scripting` (an install script runs at
+the final path, [§20](#20-install-packages-descriptor-scripts-and-snapshots)) and the terminal `done`, `failed`, `cancelled`. A `result` is
+`{files[], entries?, unpacked_bytes?, descriptor?, path?, snapshot_digest?}`: `descriptor` is an
+ingested binary's `op-package.json`, `snapshot_digest` the digest over a scripted copy's sealed
+tree. `script_log` is the tail (at most 16 KiB of UTF-8) of a scripted install's output, the one
+free-text field of a report, sent with every report while the script runs and with the outcome.
+One report must fit one WebSocket frame (1 MiB): when it would not, the agent cuts every script
+log to an equal share of the room left, keeping each log's end.
 A terminal outcome is **repeated** every report until the job leaves the document,
 so a lost frame or a gateway store error retries by itself.
 
@@ -503,7 +569,9 @@ is dropped, except the late-done case of [§12](#12-ingest-jobs-progress-and-his
 skipped and the stream continues); a store failure is `500
 agent.transfer_report_failed` (on the WebSocket it is logged and the stream goes on); success answers `{"accepted":true,"server_id":...}`.
 Error codes and messages from an agent are clamped (128 and 512 bytes, on a rune
-boundary) and a result is stored only up to 1 MiB.
+boundary) and a result is stored only up to 1 MiB. A copy's script log is stored only with its
+outcome (live progress does not carry it), NUL bytes dropped, invalid UTF-8 replaced and
+clamped to its last 16 KiB.
 
 ## 9. The storage listener
 
@@ -788,6 +856,22 @@ the target requires it bit for bit ([§16.4](#164-the-target-pulls-verifies-and-
 Windows host derives executability from the name when it records the install
 ([§17](#17-the-install-ledger)).
 
+**The descriptor.** A root entry `op-package.json` (a file, not a directory) makes the archive an
+**install package**, and the inspection parses it with the same walk (`pkgfmt.ParseDescriptor`
+and `Descriptor.CheckAgainst`): at most 64 KiB, one JSON object with no unknown field and no
+trailing data, `platform` one of `linux-x86_64`, `linux-aarch64`, `darwin-arm64` and
+`windows-x86_64`, an optional `install_script` that must be a file of the archive and is refused
+for `windows-x86_64`, `entrypoints` (1 to 16 with a script, 0 to 16 without), each path a clean
+relative archive name without a backslash, and an informational `network` flag. Without a
+script every entry point must be an executable file of the archive (for `windows-x86_64` a
+`.exe` counts as executable); with one the entry points name files of the tree the script leaves,
+which are checked after it ran. A violation refuses the archive with `archive.descriptor_invalid`,
+at ingest and again at extraction on the target. An archive without the file is a **legacy**
+package. The gateway keeps its own copy of these rules (`internal/portal/storage_descriptor.go`;
+it cannot import the agent's module) and checks a reported descriptor again before it stores it,
+refusing the ingest with the same code when it does not validate ([§7](#7-the-storage-catalog)). What the target does with
+it is [§20](#20-install-packages-descriptor-scripts-and-snapshots).
+
 ## 15. Runtime state and the single gateway process
 
 The storage state that is **not** in the store lives in the memory of the one
@@ -813,14 +897,23 @@ from the storage listener to the target and never through the gateway.
 ### 16.1 Creating copies
 
 - `GET /api/portal/storage-servers/{id}/packages/{pkg}/copy-targets` answers
-  `{"data":[{server_id, name, eligible, reason?, fits?, free_bytes?, required_bytes?}]}`:
-  every AI server the caller manages (`authorizeServer`) except the source, with the
-  verdict below.
+  `{"data":[{server_id, name, target, target_label, platform, platform_warning, eligible,
+  reason?, fits?, free_bytes?, required_bytes?, distro_stopped?}]}`: one row per **copy
+  target** of every AI server the caller manages (`authorizeServer`) except the source, with the
+  verdict below. A server always has the row `native` (its own host); an agent that declares
+  `install_wsl_targets` adds one row `wsl:<distro>` per WSL install root it reports
+  ([§20](#20-install-packages-descriptor-scripts-and-snapshots)). `target_label` is `native` or the distro, `platform` the target's package platform,
+  `platform_warning` marks a package offered without a platform match (below), and
+  `distro_stopped` a WSL target whose distro is stopped while its helper was ok when it last ran:
+  a copy there starts the distro.
 - `POST /api/portal/storage-servers/{id}/packages/{pkg}/copies` takes
-  `{"target_server_ids":[...]}` (1 to 32 safe segments after a repeated id is collapsed into
-  its first occurrence, else `400 storage.copy_invalid`; a duplicate is not an error) and answers `200 {"data":[{target_server_id, job?, error_code?}]}`,
-  one result per target in request order: the queued job, or the code the target was
-  refused with. Targets are independent: one refusal or store failure
+  `{"targets":[{server_id, target}]}` (`target` `native`, also when empty, or `wsl:<distro>`), or
+  the older `{"target_server_ids":[...]}`, which copies natively; both at once is `400
+  storage.copy_invalid`. After a repeated target is collapsed into its first occurrence 1 to 32
+  remain, each server id a safe segment and each target well formed, else `400
+  storage.copy_invalid`; a duplicate is not an error. It answers `200 {"data":[{target_server_id,
+  target, job?, error_code?}]}`, one result per target in request order: the queued job, or the
+  code the target was refused with. Targets are independent: one refusal or store failure
   (`storage.copy_failed`) leaves the others queued.
 
 **Authorization.** The source must be catalog-visible to the caller
@@ -836,18 +929,33 @@ manage; that is deliberate, the right to copy is the right to write to the targe
 The job records the initiating user.
 
 **Verdict per target**, in this order, each the `reason` of `copy-targets` and the
-result `error_code` of `copies`:
+result `error_code` of `copies` (`copyVerdict` and `copyPackageVerdict` in
+`internal/portal/service_storage_copies.go`):
 
 | Code | Meaning |
 |---|---|
-| `copy.target_not_configured` | The target's agent did not declare `storage_target`, or reported no install directory |
-| `copy.kind_not_configured` | It has no install directory for the package's kind (`install_binaries` for a binary, `install_models` for a model) |
-| `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds a package with the same kind, category, name and version **and** the same digest |
-| `copy.collision` | It holds a package at the same coordinates with a **different** digest; a copy never overwrites |
-| `copy.already_running` | A queued or running copy of this package onto this target exists (also re-checked under the catalog lock at insert time) |
+| `copy.target_not_configured` | The target's agent did not declare `storage_target`, or reported no install directory; also a WSL target the agent does not report, or one of an agent that does not declare `install_wsl_targets` |
+| `copy.kind_not_configured` | It has no **native** install directory for the package's kind (`install_binaries` for a binary, `install_models` for a model); a WSL target needs it too, because a WSL copy stages natively |
+| `copy.helper_unavailable` | A WSL target whose helper is not `ok`, unless the distro is `stopped` and its last check of the running distro was `ok` |
+| `copy.scripts_unsupported` | A script package onto an agent that does not declare `install_scripts` (it would install the archive and never run the script) |
+| `copy.platform_mismatch` | A binary whose descriptor platform is not the target's; a legacy binary (no descriptor) into a WSL target |
+| `copy.scripts_not_allowed` | A script package onto a target whose effective script opt-in is off (the `install` block's `allow_scripts` natively, the row's `allow_scripts` in WSL) |
+| `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds, **on that target**, a package with the same kind, category, name and version **and** the same digest |
+| `copy.collision` | It holds a package at the same coordinates on that target with a **different** digest; a copy never overwrites |
+| `copy.already_running` | A queued or running copy of this package onto this server and target exists (a native copy and one into a distro of the same server are independent; also re-checked under the catalog lock at insert time) |
 | `copy.no_network_path` | No allowed path ([§16.3](#163-network-path-and-transport)) |
-| `copy.space_unknown` | No disk sample of the last 10 minutes names the install directory's kind |
-| `copy.space_insufficient` | The newest such sample's free bytes are below `size + unpacked bytes + margin` (margin `max(1 GiB, bytes/50)` of that sum) |
+| `copy.space_unknown` | A native target: no disk sample of the last 10 minutes names the install directory's kind |
+| `copy.space_insufficient` | The free bytes are below `size + unpacked bytes + margin` (margin `max(1 GiB, bytes/50)` of that sum): natively the newest such sample's, in WSL the root's last reported `free_bytes` |
+
+**Platform matching** applies to binaries only; a model goes to any platform. A legacy binary
+goes natively only, offered with `platform_warning`. A script-less binary with a descriptor
+whose platform differs from the target's is `copy.platform_mismatch`, except natively on a
+target that reports no platform (an agent before 0.29.0, or a host that is none of the four
+platforms): it is offered with `platform_warning` like a legacy package, and such an agent
+installs it as a plain archive without enforcing the descriptor's entry-point limit. A script
+package always needs an exact platform match. A WSL target without a reported `free_bytes` (no
+ok `statfs` yet) skips the space verdict and is eligible without `fits`: the agent reserves the
+space at admission and fails closed (`install.no_space`, `install.space_unknown`).
 
 The two inventory verdicts apply only to a target whose agent declares
 `runtime_installed_binaries` and `storage_target` (it reports the inventory); for any other
@@ -860,12 +968,15 @@ refusal creates a job. An equal digest anywhere among the rows at those coordina
 collision.
 
 **The job** is a queued `storage_jobs` row of kind `copy` with `source_server_id`,
-`target_server_id`, the initiating user, `bytes_total` = the package's archive or file
+`target_server_id`, `install_target` (`native` or `wsl:<distro>`), the initiating user, `bytes_total` = the package's archive or file
 size, a fresh 32-byte secret sealed like an upload's and a **package snapshot**. The
 snapshot is the package as it was then; a binary also carries its archive `entries`
 listing and `unpacked_bytes`, and both agents' entries are built from the snapshot,
 never from the live package row, so the package changing later cannot change a running
-copy. Creating the job first runs the storage policy pass
+copy. A script package's snapshot is marked `install_script`, and every delivery checks that the
+target agent still declares what the copy needs: a target that withdrew `install_scripts` (for a
+script package) or `install_wsl_targets` (for a WSL target) fails the job permanently with
+`copy.scripts_unsupported` or `copy.target_not_configured`. Creating the job first runs the storage policy pass
 ([§16.6](#166-the-netbird-path)) and then releases the queued jobs of the source and every
 target.
 
@@ -971,6 +1082,13 @@ agents' documents. A sweeper also fails an active copy whose source or target no
 exists (`job.server_deleted`) and a queued or running copy whose source lost the `storage`
 role or whose target lost the `ai` role (`server.not_found`).
 
+**A copy past its pull no longer needs its source.** Once the target has reported `installing` or
+`scripting` (the phase is remembered in memory per running copy), a failure that concerns only the
+pull, no network path, an unopenable secret or a deleted source server, neither fails the job nor
+holds the documents: the copy is delivered with its last good derivation or without a source
+endpoint, is exempt from the grace, and the sweeper skips its source. Failing it would cancel a
+running install script ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
+
 ### 16.4 The target pulls, verifies and installs
 
 `server-agent/internal/install` is the target side (a `transfer.Consumer`). Everything it
@@ -1036,8 +1154,20 @@ for a binary, `<install_models_dir>/<category>/<name>/` for a model.
    back fails (a Windows open handle) and something remains at the final path, the pending
    record is **kept** for the reconcile at the next start ([§17](#17-the-install-ledger)).
 
+**Install packages change the flow after step 4** ([§20](#20-install-packages-descriptor-scripts-and-snapshots)). The target reads the descriptor
+from its own extracted tree. A **scripted** package is checked first (`install.scripts_not_allowed`,
+`install.platform_mismatch`, `install.script_root_refused`, `install.ledger_unavailable`, all
+before anything moves), then step 5 writes the pending record in phase `scripting` and renames,
+and the script runs at the final path (phase `scripting`); the tree is sealed and snapshotted and
+the record committed only after it succeeded, and the `done` result carries the
+`snapshot_digest`. Any failure removes the tree from the final path and drops the record. A
+script-less package with a descriptor follows the steps above unchanged; its record keeps the
+descriptor, which limits what may start to its declared entry points (none, when it declares
+none). A copy into a **WSL** target pulls and verifies exactly
+as above, natively, then streams into the distro through the helper ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
+
 Phases reported upward: `queued`, `transferring`, `verifying`, `extracting` (binary),
-`installing`, then `done`, `failed` or `cancelled`. Retries: a connection error, a `5xx`, a
+`installing`, `scripting` (a scripted package), then `done`, `failed` or `cancelled`. Retries: a connection error, a `5xx`, a
 header timeout and `404 copy.grant_unknown` (the storage agent has not applied the grant yet,
 the NetBird policy is not in force yet) are retried with a backoff of 2 s doubling to 30 s,
 until 5 minutes have passed **without progress**, then `copy.source_unreachable`. Terminal on
@@ -1059,7 +1189,12 @@ the target finished (`done`) whose report the **gateway** then rejects (`copy.re
 it is listed among the installed packages and is removed with an installed-package delete
 ([§19](#19-installed-packages-and-their-deletion)). An agent that crashes after the rename but
 before it reported is recognized by its ledger: the pending record is reconciled at start, and
-the job, still in the document, reports `done` instead of `install.target_exists`.
+the job, still in the document, reports `done` instead of `install.target_exists`. A **scripted**
+copy is the exception to "nothing outside `.staging`": once renamed, a failure or cancel removes its
+tree from the final path; an agent that stops cleanly mid-script removes the tree too, keeps the
+staged archive and runs the job again after its restart; an agent that crashes mid-script leaves
+the pending `scripting` record, whose tree the reconcile at start removes, and the job fails
+`install.script_interrupted` instead of running again ([§17](#17-the-install-ledger)).
 
 ### 16.5 Outcomes, cancel and progress
 
@@ -1071,8 +1206,14 @@ snapshot's files (path, size, SHA-256); a binary installs the files its archive 
 lists, compared by path and size and by SHA-256 where the manifest has one. A mismatch fails
 the job with `copy.result_invalid`. The files stay on the target, but the target recorded them
 in its ledger, so they appear in its installed packages and an AI-server manager deletes them
-there ([§19](#19-installed-packages-and-their-deletion)). The stored result is `{path, files}` only, whatever the
-agent sent. A failure outcome keeps the agent's code (clamped, [§8](#8-the-transfer-document-and-reports)).
+there ([§19](#19-installed-packages-and-their-deletion)). The stored result is `{path, files, snapshot_digest}`
+only, whatever the agent sent; a `snapshot_digest` must be 64 lowercase hex digits and is also
+written to the job's `snapshot_digest` column, the install side of the witness
+([§20](#20-install-packages-descriptor-scripts-and-snapshots)). A failure outcome keeps the agent's code (clamped, [§8](#8-the-transfer-document-and-reports)).
+The script log of a scripted copy is stored with every outcome, a failure and a rejected `done`
+included, and shown (`script_log` on the job) only to a caller who manages the copy's
+**target** server (`authorizeServer`): it is free text from that server. Every copy job carries
+its `install_target`.
 
 **Cancel.** `POST /api/portal/storage-jobs/{job}/cancel` for a copy is admitted for the
 **source's storage manager** (`authorizeStorageManage` on the source) **or** any caller who
@@ -1143,7 +1284,15 @@ path.
 the catalog package id, kind, category, name, version, the package **digest**
 (`pkgfmt.PackageDigest` over the gateway manifest, [§16.1](#161-creating-copies)), the absolute
 final path, the installed files (relative path, size, SHA-256, executable flag; a binary's files
-are its archive's file entries, a model's its manifest files) and the install time. A binary's
+are its archive's file entries, a model's its manifest files) and the install time. An install
+package ([§20](#20-install-packages-descriptor-scripts-and-snapshots)) adds four fields: `Target` (`wsl:<distro>` for a package in a WSL distro, with
+the distro spelled as configured and the path a Linux path there; absent natively), `Descriptor`
+(the package's `op-package.json`, whose entry points are then the only files that may start),
+`Phase` (on a pending record only: `scripting` while the tree is at its final path and the
+script runs or ran there) and `SnapshotDigest` (a scripted install's digest over its sealed
+tree). The ledger writes `"version":1` while no record (dormant ones included) uses one of them
+and `"version":2` otherwise, so an agent downgraded below 0.29.0 keeps reading a ledger that holds
+no install package; it reads both. A binary's
 file is executable when its listing entry is ([§14](#14-archive-compatibility)) and, **on a
 Windows host**, also when its name ends in `.exe` (ASCII case-insensitive,
 `pkgfmt.HasExeSuffix`, the same rule `Permit` applies there, [§18](#18-installed-binaries-the-local-opt-in)):
@@ -1156,7 +1305,9 @@ written with mode `0600` through an atomic replace: a dot-prefixed temporary fil
 directory, `fsync`, `chmod 0600`, rename, and a directory `fsync` outside Windows; stale
 temporary files are removed at open. A write that fails rolls the in-memory change back, so
 memory never runs ahead of the file. Every record (written or loaded) is validated: a job id,
-an absolute and clean path strictly below the install directory of its kind, at least one file,
+an absolute and clean path of exactly the shape the agent computes (`<install_binaries_dir>/<name>/<version>`
+or `<install_models_dir>/<category>/<name>`, and the same under the configured WSL root of its
+distro for a WSL record), at least one file,
 each relative path local, clean and unique, a lowercase hex SHA-256, a size of at least 0, the
 executable flag on binaries only; a second record with the same job id or path is a conflict.
 
@@ -1172,6 +1323,15 @@ a record. Nothing is then permitted or deletable through the ledger until new in
 fresh one. A single loaded record that fails validation (for example a forged path outside the
 install directory) is kept dormant: it is written back unchanged and permits nothing.
 
+**Snapshots live beside the ledger, not in it.** A scripted install's snapshot (every entry of
+its sealed tree: path, type, mode, size and SHA-256, or the link target) is stored as
+`<ledger dir>/server-agent-install-snapshots/<job id>.json` (mode `0600`, directory `0700`,
+atomic replace), because the ledger is rewritten whole on every change and a snapshot may hold up
+to 200,000 entries. It is read strictly, and its recomputed digest must equal the record's
+`SnapshotDigest`; a missing, unreadable or different snapshot makes the record **dormant**
+(it permits nothing and is not deletable through the ledger, as a record that fails validation).
+Snapshots of records that no longer exist are removed.
+
 **Two phases (Begin, Commit) and the reconcile at start.** The installer writes the record as
 **pending** before the rename (`Begin`) and commits it after (`Commit`); a rollback drops it
 (`Abort`). A pending record never permits a start, is never listed in the inventory and never
@@ -1185,11 +1345,24 @@ in the document, with `done` and the record's files instead of `install.target_e
 holds for any committed record of the job at its final path, so a done report lost before a
 restart is not turned into a failure either.
 
+**A pending `scripting` record is removed, not completed.** Its snapshot was never taken, so the
+install cannot be finished: the reconcile removes the tree at the recorded final path and drops
+the record, and the job reports `install.script_interrupted` and is not run again. This is the one
+case where the reconcile touches the disk, and it is bounded: the path must still have the shape
+the agent computes, must neither equal nor nest with the path of any other record, and every
+directory from the install directory down to its parent must be a real directory; a link at the
+final path is removed as a link, a directory is unsealed and removed with everything below it. A
+failed check or removal keeps the record pending for the next start; a final path that does not
+exist drops it. While a pending `scripting` record overlaps another record it stays pending until
+that one is aborted or removed. WSL pending records are not settled at open: they wait for the
+first call into their distro that may start it ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
+
 **Consumers.** The committed set, and every deleting mark set or cleared
 ([§19](#19-installed-packages-and-their-deletion)), signals changes per subscriber (one
 latest-wins channel each):
 the installed inventory ([§19](#19-installed-packages-and-their-deletion)), the binary
-inventory and the hash prewarm ([§18](#18-installed-binaries-the-local-opt-in)). The ledger lock
+inventory and the hash prewarm ([§18](#18-installed-binaries-the-local-opt-in)); a changed
+verification state of a snapshot package signals them too. The ledger lock
 is a leaf: hashing and file system calls run outside it, and it calls nothing out.
 
 ## 18. Installed binaries: the local opt-in
@@ -1209,7 +1382,9 @@ an exact allowlist entry is then permitted when **all** of this holds:
 
 1. **The path is the recorded one, spelled canonically.** `spec.binary` is absolute and already
    clean (no `..` element, no trailing separator), lies under the install binaries directory and
-   names a file the ledger marks executable, compared exactly on Unix and with **ASCII-only**
+   names an **entry point** of a record: for a package with a descriptor its declared entry
+   points (in a snapshot package those the snapshot holds as executable regular files), for a
+   legacy package every file the ledger marks executable ([§20](#20-install-packages-descriptor-scripts-and-snapshots)), compared exactly on Unix and with **ASCII-only**
    case folding on Windows and macOS (never Unicode folding). The path `Lstat`s to a regular file
    (no symlink) that is the same file (`os.SameFile`) as the recorded one, and every directory
    component below the install directory is a real directory and the same directory as the
@@ -1228,28 +1403,50 @@ an exact allowlist entry is then permitted when **all** of this holds:
    directory is allowed, since a directory carries no code; a file inside it is still
    unlisted). On-disk names are compared **byte-exactly** with the recorded ones. Every listed
    file, the binary and each shared library or DLL beside it, must be a regular file of the
-   recorded size whose SHA-256 equals the record's.
+   recorded size whose SHA-256 equals the record's. A **snapshot package** is checked against its
+   snapshot instead ([§20](#20-install-packages-descriptor-scripts-and-snapshots)): every recorded entry must be there with its type and permission
+   bits, a file with its size and SHA-256 and a symlink with its link target, and nothing else may
+   be (an unlisted directory included).
 
 A failure is `not_permitted` with `runtime: installed binary failed verification
 (runtime_allow_installed_binaries): <class>`, the class being `file missing`, `file changed`,
-`unexpected file`, or `verification error` for anything else; the message never carries a path.
+`unexpected file`, `link changed` (a snapshot's symlink is gone, no longer a link or points
+elsewhere), or `verification error` for anything else; the message never carries a path.
 A binary that is not recorded at all gets the ordinary `is not in the allowed-binaries list`
 refusal.
 
-**Hashing and its bound.** A file's hash is cached by its identity, size and mtime, and on
+**Hashing, and where it runs.** A file's hash is cached by its identity, size and mtime, and on
 Linux and macOS also its inode change time, for the ledger's files only (the cache is pruned on
 every ledger change). The change time closes the cache against an in-place rewrite whose mtime
 was set back: userland can set the mtime, never the ctime. On Windows the change time is
 settable, so the key stays identity, size and mtime there. A **prewarm** goroutine keeps it
 hot for binary packages (models are never hashed by the ledger), woken at start, after every
-ledger change and every 10 minutes. `Permit` runs on the runtime manager's event loop; a warm start
-costs a few `stat` calls per package file, and a cold cache (a file just replaced, or a start
-racing the first prewarm) hashes the package **once, on the loop**: correctness before latency,
-bounded by one package's bytes. While it hashes, every other command of the event loop waits,
-`ResolveAddress`, `Status` and `BinariesInUse` included, so request routing on that agent stalls
-for that long (seconds for a 1 to 2 GB CUDA package on a slow disk). A cold cache is most likely
-right after the agent starts, when instances started from the cached runtime config race the
-first prewarm.
+ledger change and every 10 minutes; the same goroutine re-verifies snapshot packages
+([§20](#20-install-packages-descriptor-scripts-and-snapshots)), which have a cache of their own.
+
+**No package walk on the event loop.** `Permit` runs on the runtime manager's event loop and
+asks the ledger only `CheckInstalledEntrypoint` (`internal/runtime/policy_local.go`): the
+deleting mark, then one `Lstat` of the entry point compared with the file the last off-loop check
+saw, then that check's age. It permits only on a result whose check **ended** at most 30 s ago
+(and not more than 30 s in the future); a check longer than 30 s still lets its start go. Anything
+else is "cold" (or "entry point changed"), which is no refusal: the instance waits in a
+**verifying** state before admission, queued, nothing evicted, while a goroutine
+(`requestInstalledVerify`, one per binary however many instances wait) runs the warm check (a
+stat walk of the package that takes hashes from the cache and answers cold for any file the
+cache does not cover) and, when that finds the cache cold, the full verification. A failure
+refuses every waiting instance with the class; a success wakes admission, which asks `Permit`
+again in the turn that starts the process, so a delete that marked the package meanwhile is still
+refused. If the entry point changed again right after a successful check, one more check runs,
+and a second change in a row refuses the start as `file changed`. A burst instance does not wait:
+it is refused with no capacity while the check runs, so the gateway's next attempt finds it warm.
+The cost bound on the loop is therefore one `Lstat` per start; the warm check costs a `stat` per
+package entry (up to 200,000 for a snapshot package) and the full check one package's bytes, both
+off the loop, and request routing never waits for them ([Agent runtime
+§3.1.4](agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in)).
+A change elsewhere in the tree within the 30 s window is caught by the next start's check and by
+the background re-verification, not by this start. The waiting instance's admission timeout keeps
+running, so a request that triggers a slow first full verification of a large cold package can
+time out; the next one finds the cache warm.
 
 **What verification does not defend against: other writers of the install directory.** The
 check before every start sees the disk as it is at that moment. A local account that can write
@@ -1271,7 +1468,9 @@ runs it in its own (verified) package directory, `runtime_allowed_dirs` bounds a
 ([Agent runtime §3.1](agent-runtime-manager.md#31-the-agent-local-policy)).
 
 **Binary inventory.** With the opt-in on, the telemetry's `binaries` list is the allowlist plus
-the ledger's executable files under the install binaries directory. An installed entry is
+the ledger's entry points under the install binaries directory (declared entry points, or every
+executable file of a legacy package), and the entry points of WSL packages as
+`wsl://<distro><path>` ([§20](#20-install-packages-descriptor-scripts-and-snapshots)). An installed entry is
 verified right before it is probed (`--version`, the RPC protocol banner) and probed at the very
 path; one that fails verification is listed with `allowed: false`, no version, and is never
 executed. The inventory rescans when the ledger changes. Version and RPC-protocol pairing then
@@ -1284,14 +1483,20 @@ the portal shows ([§19](#19-installed-packages-and-their-deletion)).
 `installed_packages`, a delta like `binaries`: absent means unchanged, `[]` means none, and the
 list is sent on the first sample after start, after every ledger change (compared by hash), and
 again on every reconnect and on the system-report cadence. An entry is `{job_id, package_id,
-kind, category?, name, version?, digest, path, files, bytes, installed_at}`, `files` being the
-count and `bytes` the sum of the sizes. Pending records are never listed; a record that is being
+kind, category?, name, version?, digest, path, files, bytes, installed_at, target,
+snapshot_digest?, verification?}`, `files` being the count and `bytes` the sum of the sizes;
+`target` is `native` or `wsl:<distro>` (a WSL package's `path` is a Linux path inside the
+distro), and a snapshot package carries the witness of [§20](#20-install-packages-descriptor-scripts-and-snapshots): the digest recomputed from its
+tree once it was checked, and `verification` `{state, class?, at}`. Pending records are never listed; a record that is being
 deleted still is. The gateway (`agent_ingest_installed.go`) ignores a delta of more than 4096
 entries whole and drops a malformed entry (a job id or name that is not a safe segment, an
-invalid category or kind, a digest that is not 64 lowercase hex digits, a path that is not
-absolute or longer than 4096 bytes, a repeated job id); it clamps negative counts to 0 and
+invalid category or kind, a digest or a non-empty `snapshot_digest` that is not 64 lowercase hex
+digits, a target that is neither `native` nor `wsl:<distro>`, a malformed `verification` (an
+unknown state, a class outside the allowlist, a class with `ok`, no time), a path that is not
+absolute for its target (natively POSIX, a drive letter or UNC; in a distro POSIX only) or longer
+than 4096 bytes, a repeated job id; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-129-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-132-migrations)) wholesale. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -1303,7 +1508,9 @@ finished delete does not edit the rows; the next sample drops the package.
   `runtime_installed_binaries` **and** `storage_target` (an agent whose declaration is not known
   yet counts as not supporting), `allow_installed_binaries` the effective opt-in from the
   `install` block ([§4](#4-agent-directories)). Each package is `{install_job_id, package_id,
-  kind, category, name, version, digest, path, files, bytes, installed_at, delete_job?}`;
+  kind, category, name, version, digest, path, files, bytes, installed_at, delete_job?, target,
+  snapshot_digest, install_snapshot_digest, state_changed, verification?}` (the last four are the
+  display-only witness of [§20](#20-install-packages-descriptor-scripts-and-snapshots));
   `delete_job` is the running delete of the package, or else the newest delete of it that failed
   or was cancelled, until a delete succeeds.
 - `DELETE /api/portal/servers/{id}/installed-packages/{installJobId}` answers `202` with the
@@ -1370,7 +1577,332 @@ before deleting it.
 A copy into the same final path and a delete are serialized by the install lock: the copy
 either sees the path and fails `install.target_exists`, or runs after the delete finished.
 
-## 20. Operator notes
+**A snapshot package is removed by its snapshot.** Its tree is sealed and may hold links and
+directories the archive never listed, so step 3 differs: inside the package's own `os.Root`
+(opened and checked as above) every real directory first gets owner `rwx` back, parents before
+children and links never followed; then the snapshot's entries are removed in reverse path order,
+each only when its directories are real directories under the byte-exact recorded names and its
+leaf is of the recorded type under its recorded name (a file whatever its content, a link as a
+link whatever its target, a directory only when empty); then empty unlisted directories are
+pruned and the package directory removed. Anything left is foreign and is kept: the job fails
+`install.package_changed` ("the installed package holds entries it did not install; they were
+kept"), or `copy.io_failed` when a recorded entry could not be removed, the mark is cleared and
+the record kept, so the same delete completes once the foreign entries are gone. What remains
+stays unsealed (owner `rwx` on its directories). The in-use question also counts any binary a
+live instance runs from below the package path, so an entry point the script built is in use too.
+A package in a WSL distro is deleted through the helper ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
+
+## 20. Install packages: descriptor, scripts and snapshots
+
+An **install package** is a binary package whose archive carries `op-package.json`
+([§14](#14-archive-compatibility)): a platform, optionally an `sh` install script, and the entry
+points a runtime may start. It exists for engines that are Python environments rather than single
+executables (vLLM, SGLang): thousands of files with absolute paths baked into their launch
+scripts, which must be built where they will run. The target verifies the unpacked files, runs
+the script at the final path, seals the result read-only, records a snapshot of it and verifies
+that snapshot before it starts an entry point, natively on Linux and macOS and inside a WSL
+distro of a Windows agent
+([ADR-139](../09-architecture-decisions.md#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper)).
+A binary package without the descriptor (a **legacy** package) and every model behave as before.
+
+**The trust model: a script is as trusted as the account it runs as.** An install script, and the
+package it builds, is trusted exactly as far as the account it runs as: the agent's account
+natively, `runtime_wsl_user` in WSL. That is the trust level every runtime workload already has
+([Agent runtime §3.8](agent-runtime-manager.md#38-execution-modes-wsl2)). A script, or a started
+entry point, can therefore write anything that account can write, natively including the install
+ledger and its snapshots, other installed packages and the WSL helper, and it can undo the seal;
+a process it detaches with `setsid` survives the kill of its process group and keeps running. The
+start check does **not** defend against a malicious package. Whether a package is trustworthy is
+the operator's decision, made by turning `install_allow_scripts` on and by controlling what is
+uploaded to the storage servers. What the seal, the snapshot and the start check do guarantee: an
+installed tree changed after its install, by another account, by an accident or by bit rot, does
+not start, and the change is visible in the gateway. The WSL helper and the ledger's WSL records
+are bookkeeping, not a security boundary. Separate accounts for scripts and runtimes are out of
+scope.
+
+### 20.1 What the descriptor limits
+
+| Package | Install | What may start (under `runtime_allow_installed_binaries`) |
+|---|---|---|
+| Legacy binary (no descriptor) | As in [§16.4](#164-the-target-pulls-verifies-and-installs), natively only | Every file its record marks executable, verified against the archive file list ([§18](#18-installed-binaries-the-local-opt-in)) |
+| Descriptor, no script | As in §16.4, natively or into a WSL root; the record keeps the descriptor | Only its declared entry points, verified against the archive file list (in WSL through the helper). One that declares none has nothing startable, natively and in WSL: a descriptor written only to tag the platform must list the entry points too |
+| Descriptor with a script | §16.4 up to the extraction, then the scripted steps below | Only its declared entry points, verified against the snapshot |
+| Model | As in §16.4, natively or into a WSL root | Nothing (models are never started) |
+
+The descriptor is part of the archive, so it is covered by the archive hashes and the package
+digest, and the gateway cannot change it after ingest. The target reads its **own** copy: from the
+tree it extracted natively, or for a WSL target from the verified staged archive, whose descriptor
+entry must carry the listing's SHA-256. The gateway's stored copy ([§7](#7-the-storage-catalog))
+serves display and copy-target matching only. The agent checks the platform only for a scripted
+package; a script-less package's platform is matched by the gateway ([§16.1](#161-creating-copies)).
+`network` is informational: the portal shows it, nothing enforces it, and a script may use the
+network.
+
+### 20.2 The scripted install, natively
+
+`server-agent/internal/install/finalize.go` and `script*.go`. After the pull, the verification and
+the extraction of [§16.4](#164-the-target-pulls-verifies-and-installs):
+
+1. **Gates, before anything moves.** `install.scripts_not_allowed` unless the effective opt-in is
+   on (`install_allow_scripts`, an install binaries directory configured; never natively on
+   Windows, where scripts are always refused); `install.platform_mismatch` unless the descriptor's
+   platform equals the host's (a host that is none of the four platforms matches nothing);
+   `install.script_root_refused` while the agent runs as uid 0; `install.ledger_unavailable`
+   without a ledger.
+2. **Pending, then rename.** Under the install lock the ledger record is written pending with
+   phase `scripting` (`Begin`), and the tree is renamed onto its final path
+   (`<install_binaries_dir>/<name>/<version>`), because a venv bakes that path into its files.
+   A pending record never permits and is never listed.
+3. **The script** runs as `/bin/sh ./<install_script>` with the final path as its working
+   directory, as the agent's account, in its own process group, with network access and exactly
+   this environment: `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `HOME`
+   (inherited, else the account's home directory from the user database, else `/`), `LANG=C.UTF-8`, `TMPDIR`
+   (inherited, else `/tmp`), `OP_INSTALL_DIR` (the final path), `OP_PACKAGE_NAME`,
+   `OP_PACKAGE_VERSION`, `OP_PLATFORM`, and the mirror hook `OP_MIRROR_PIP_INDEX_URL` and
+   `OP_MIRROR_CA_FILE`, both present and **empty**: they are reserved for the storage mirror, a
+   later project, so packages need no change when it arrives. Its stdout and stderr go to one
+   bounded tail (the last 16 KiB of UTF-8), reported with every report while it runs (phase
+   `scripting`) and with the outcome. It is bounded by `install_script_timeout` (default `2h`,
+   `1m` to `24h`) and by the job's cancel: either sends the process group SIGTERM and SIGKILL
+   5 s later, the group is killed again once the shell exited, and the log gets 2 s to drain. A
+   non-zero exit or a script that cannot start is `install.script_failed`, a timeout
+   `install.script_timeout`, a cancel `cancelled`.
+4. **Seal.** Every node of the tree except links, the package directory included, loses its
+   write bits (`Seal`: mode `&^ 0222`, every child before its directory). The chmod keeps
+   only the permission bits, so **setuid, setgid and sticky bits are cleared** too. Sealing comes
+   before the snapshot because it changes every node's change time: a snapshot taken first would
+   leave every cached hash stale at the first start.
+5. **Snapshot.** The tree is walked without following links (`TakeSnapshot`, at most 200,000
+   entries, else `install.snapshot_too_large`): each entry's slash-separated path, type (`file`,
+   `dir`, `symlink`), permission bits after sealing, and a file's size and SHA-256 or a link's
+   target verbatim. Symlinks are allowed (a venv's `bin/python` points at the system
+   interpreter), and a target outside the tree is accepted as operator-trusted; a special file
+   (FIFO, socket, device), or a package directory that is no longer the renamed one, is
+   `install.script_failed`. Every declared entry point must be an executable regular file of the
+   snapshot, else `install.entrypoint_missing`. The **snapshot digest** is the lowercase hex
+   SHA-256 over the entries sorted by path, each framed by length (`install.SnapshotDigest`, the
+   one implementation the native agent and the WSL helper share): the type, the path, then the
+   permission bits as a big-endian uint32 and the size as a big-endian uint64, then the last field
+   (a file's SHA-256, a link's target, empty for a directory); each of the three string fields is
+   its byte length as a big-endian uint64 followed by its bytes. No byte of a name (Linux allows
+   LF and other control characters) can pass for a separator. Equal packages may yield different digests (a script that downloads
+   is not reproducible), so the digest is compared only with the same install.
+6. **Record and commit.** The snapshot is stored beside the ledger and its digest set on the
+   pending record (`SetSnapshot`, [§17](#17-the-install-ledger)), then the record is committed and
+   the job reports `done` with `snapshot_digest`.
+
+Any failure from step 3 on unseals and removes the tree at the final path and drops the pending
+record (`discardScripted`); the staged archive is removed with the job. An agent that stops
+cleanly mid-script does the same and keeps the staging, so the job, still in the document, runs
+again after the restart. A crash leaves the pending `scripting` record, whose tree the reconcile
+at the next start removes ([§17](#17-the-install-ledger)); the job reports
+`install.script_interrupted` and is not run again. A script never runs in place a second time:
+a new version is a new package, and reinstalling is a delete plus a copy.
+
+### 20.3 Starting an entry point
+
+Natively the start rule is that of [§18](#18-installed-binaries-the-local-opt-in): only entry
+points may start, a snapshot package is checked against its snapshot (the sealed permission bits
+included, so a restored write bit is `file changed`), and the check runs off the event loop on a
+result at most 30 s old. A **WSL spec** under the same opt-in is permitted without a `wsl://`
+allowlist entry when its binary is a declared entry point of a committed WSL package of the
+spec's distro and the last off-loop helper verification of that package ended at most 30 s ago
+(`permitInstalledWSL`, [Agent runtime §3.8](agent-runtime-manager.md#38-execution-modes-wsl2)). On
+the loop nothing calls into the distro and nothing is stat'ed (the file is inside the distro):
+only the deleting mark and the result's age are checked. Otherwise the instance waits in the
+verifying state while a goroutine runs the WSL verification (pending records of that distro are
+reconciled first, then the helper verifies the package with the hash cache the agent keeps for
+it), which **may start the distro**. The other WSL rules (user, work directory, execution mode)
+apply unchanged, and the verified entry point's directory counts like an allowlisted binary's for
+`runtime_allow_binary_dirs`. A legacy WSL record has no startable entry points.
+
+The spec's distro must be spelled **exactly** as in the configured `install_wsl_roots` entry: a
+WSL record keeps the configured spelling, and the lookup compares it byte for byte, so a spec that
+names the distro in another case is not an installed entry point (it then needs a `wsl://`
+allowlist entry like any other binary). Every start whose last result has aged past 30 s verifies
+again, so a WSL spec that waits for RAM or VRAM asks for a helper verification about every 30 s
+while it waits (natively the same wait costs a warm stat check).
+
+### 20.4 WSL install targets
+
+**Configuration** ([§4](#4-agent-directories)): `install_wsl_roots` names one root per distro,
+`wsl://<distro>/<absolute clean path>`, holding `binaries/<name>/<version>/`,
+`models/<category>/<name>/` and its own `.staging/`; `install_wsl_helpers` names the helper of
+each root's distro. A root requires `runtime_wsl_exe`, a non-root `runtime_wsl_user` and the
+native install directory of at least one kind, and at most 8 roots are accepted (native plus 8
+WSL targets is the gateway's limit of copy targets per agent; it drops a longer list whole), because
+**staging stays native**: a WSL copy of a
+kind needs the native install directory of that kind (`copy.kind_not_configured` otherwise), the
+pull, its reservation and its resume run there unchanged, and only the verified bytes are
+streamed into the distro.
+
+**The helper** is the Linux build of `op-ai-server-agent` placed inside the distro and run as
+`wsl.exe -d <distro> -u <runtime_wsl_user> --cd / --exec <helper> install-helper <cmd> [--root
+<root>] ...` (`internal/installhelper`). It holds no state and reads no configuration file; the
+ledger, the snapshots and the hash cache stay on the Windows side and are passed in. Every
+archive, tree, snapshot, seal, removal and verification step it runs is the same Go code as
+natively. Its stdout is exactly one JSON object, `{"ok":true,...}` or `{"ok":false,"code",
+"message"}` with a fixed English message; larger inputs travel on stdin behind a header framed as
+a 4-byte big-endian length (1 byte to 128 MiB) plus strict JSON. It refuses every command but
+`version` as uid 0 (`helper.root_refused`), validates the root it is given and refuses any path
+outside it (`helper.bad_path`), and computes every path inside the root from validated segments.
+
+| Command | Does |
+|---|---|
+| `version` | Answers the protocol (exactly `1` is required) and the distro's platform (`linux-<arch>`) |
+| `statfs` | Total and free bytes of the root |
+| `extract`, `model-put`, `assemble` | Extract the streamed archive against the entry listing into `<root>/.staging/<job>/tree`, write a model file while hashing it, assemble the model tree |
+| `probe`, `rename` | Tell whether the final path or the staged tree exists; rename the tree onto the final path |
+| `run-script` | Run the script exactly as natively, with the environment the helper computes; the caller must pass `OP_PACKAGE_NAME`, `OP_PACKAGE_VERSION` (matching the path) and `OP_PLATFORM` (the helper's own platform, else `install.platform_mismatch`), and `--job`, whose staging `<root>/.staging/<job>` must exist: while the script runs its process group is recorded there (`script.pid`: group id, start time, session, boot id; removed when `run-script` returns). EOF on stdin is cancel (`helper.cancelled`), the helper enforces `--timeout` itself and kills the script's process group; a run whose cancel mark exists never starts the shell |
+| `cancel` | Stop the job's script without relying on `run-script`'s stdin: create the cancel mark (`script.cancel`), then send the recorded group SIGTERM and SIGKILL 5 s later, answering once no live process is left in it (a group still alive 5 s after SIGKILL is `copy.io_failed`). A record of another boot, or whose group leader is now another process (its start time differs) or whose group has no live member in the recorded session, is stale and signals nothing, so a reused PID is never signalled; no staging or no record answers `{}` (idempotent), a malformed record is `helper.protocol` |
+| `seal-snapshot` | Seal, snapshot, check the entry points; answers the entries, the digest and per-file stat keys |
+| `verify` | Verify a package in `snapshot` mode or `archive` mode (a script-less package against its archive file list, no links) with the agent's stat keys as the hash cache; answers verified, the class, what it re-hashed and fresh stat keys |
+| `remove` | Remove a job's staging, or a package in `snapshot`, `archive` or `tree` mode (`tree` only for an interrupted script) |
+| `staging-list` | List the root's staging entries, so stale ones are swept |
+
+**Status.** Every minute (`WSLStatusInterval`, on its own goroutine, never on the telemetry loop)
+the agent checks each target: `wsl.exe --list --running --quiet`; when the distro is not
+running, `--list --quiet` tells a stopped distro from one that does not exist; only for a running
+distro it calls `version` and then `statfs`, each call bounded at 10 s. A failing running list
+(`wsl.exe` may exit non-zero when nothing runs) counts as "not running": `--list --quiet` then
+decides, so a listed distro reports `stopped` and is never addressed (a distro that does run
+meanwhile shows `stopped` until the next check; a copy to it still runs). The status reported in the
+target's row is `ok`, `missing` (the helper cannot be executed: exit 127 or "No such file or
+directory", also a dynamically linked build whose loader is missing), `version_mismatch` (another
+protocol), `unavailable` (any other failure, a distro that does not exist, a refused
+`runtime_wsl_user`, an older agent binary that does not know `install-helper`, and before the
+first check) or `stopped`; `last_status` is the status of the last check that reached the running
+distro. A stopped distro keeps its last platform and space; `missing` and `version_mismatch`
+clear them, a distro that is gone clears everything. The row's `allow_scripts` is
+`install_allow_scripts` on and `runtime_wsl_user` not refused.
+
+**When the agent calls into a distro (the VM-boot rule).** Telemetry, the status check, the
+binary inventory and the background re-verification **never start the WSL VM**: they act only on
+a distro the running list shows. Only a copy job admitted for that target, a delete of a package
+there and the start of a spec in that distro may start it, and only that distro. One residual
+remains: a distro that stops between the running list and the following helper call (in the
+status check, the inventory or the re-verification) is started again by that call.
+
+**A WSL copy** (`finalize_wsl.go`):
+
+1. **Admission**, under the installer's apply lock and from cached state only (no helper call
+   there): the target must be configured (an exact name, else a case-insensitive match; otherwise
+   `install.wsl_target_unknown`), its helper `ok`, or `stopped` with `last_status` `ok` (otherwise
+   `install.wsl_helper_unavailable`), and a ledger must exist.
+2. **Preparation**, in the job's goroutine: a stopped target gets `version` first, which starts the
+   distro and must answer the exact protocol (bounded at 1 minute); the distro's pending records
+   are reconciled; `statfs` and a space reservation keyed `wsl:<distro>` for the staged plus
+   unpacked bytes follow (`install.no_space`, `install.space_unknown`), so a full root fails after
+   admission rather than at it.
+3. **Pull and verify natively**, as in §16.4; the descriptor is read from the staged archive; a
+   scripted package is checked (`install.scripts_not_allowed`, `install.platform_mismatch` against
+   the helper's platform, `install.script_root_refused` for a refused user).
+4. **Into the distro.** `extract` (or `model-put` per file and `assemble`), then `probe`: an
+   existing final path is `install.target_exists` before anything is recorded. `Begin`, `rename`
+   (a rename without an answer is decided by `probe`), then for a scripted package `run-script`
+   (bounded by `install_script_timeout` plus a 1-minute grace on this side; cancel closes the
+   helper's stdin first, then ends `wsl.exe` after a grace, because ending `wsl.exe` alone sends the
+   Linux process no signal; a `run-script` that ended without an answer, by a cancel, this side's
+   bound or a lost `wsl.exe`, is followed by the helper's `cancel` for the job, bounded at 30 s,
+   so the script is stopped whether or not the stdin EOF reached it) and `seal-snapshot`, whose stat keys seed the agent's hash cache for
+   the package, then `SetSnapshot` and `Commit`.
+5. Any failure after the rename removes the tree through the helper and drops the record; a
+   removal that fails keeps the record pending for the reconcile. When the helper's `cancel`
+   failed, the script may still run, so nothing is removed and the record stays pending (with its
+   staging) for the reconcile.
+
+**The reconcile of a distro** runs at the first call into it that may start it (a copy, a delete,
+a start), never at agent start. For each pending record of that distro `probe` decides: the rename
+never happened, so the record is dropped; the tree is at the final path, so a `scripting` record
+has its script stopped first (`cancel`: it may still run in the distro after an agent restart,
+since ending `wsl.exe` does not stop it; a failed `cancel` keeps the record pending) and then its
+tree removed (`remove` in `tree` mode, reported `install.script_interrupted`), and any
+other record is verified in `archive` mode and committed or dropped with the disk untouched; no
+answer keeps it pending. Then staging that belongs to no job is swept (`staging-list`).
+
+**Bounds.** A start's helper verification is bounded at 30 minutes; the binary inventory checks a
+running distro's package without the reconcile, bounded at 2 minutes; each removal at 2 minutes.
+
+**Deletion in WSL** takes the distro's lock, reconciles the distro, marks the record deleting,
+asks the runtime for live instances that run any `wsl://` path of the same distro (compared
+case-insensitively) below the package path (`install.package_in_use`), then has the helper remove
+the package in the record's mode (`snapshot` or `archive`, never `tree`), with the same foreign
+entry rule as natively (`install.package_changed`), bounded at 2 minutes, and finally removes the
+record.
+
+### 20.5 Re-verification and the gateway witness
+
+**On the agent.** The prewarm goroutine runs the re-verification after every prewarm, at start, on
+every ledger change and every 10 minutes (`Ledger.Reverify`). Each committed native snapshot
+package is checked against its snapshot through the snapshot hash cache (only files changed since
+they were hashed are read again); a success seeds the fresh result of its entry points, so a start
+in the next 30 s needs no check of its own, a failure drops them and recomputes the digest from the
+disk. Then the WSL snapshot packages of every **running** distro are checked through the helper;
+a stopped distro is skipped, and a failed WSL check stores no digest. A start's full verification
+and a WSL start's or inventory's helper verification store their result too. Records being deleted
+are skipped. The result is the package's **verification** `{state: ok|failed, class, at}`, where
+`at` is since when that result holds (a later check with the same result keeps it), plus the
+recomputed `snapshot_digest`; a change signals the installed inventory, which reports both
+([§19](#19-installed-packages-and-their-deletion)). Script-less packages carry no verification
+state. The state is kept in memory: after a restart the first result signals once per snapshot
+package.
+
+**In the gateway** (migrations 131 and 132): the install job keeps the `snapshot_digest` of its
+`done` result, and each installed row keeps the reported `target`, `snapshot_digest` and
+verification. The installed-package DTO adds `install_snapshot_digest` (the install job's digest,
+looked up only for a row that carries a witness) and `state_changed`, true when the verification
+failed or both digests are non-empty and differ; the portal shows it as **State changed**. The
+witness is **display and audit only**: it never permits or blocks a start, never feeds a copy
+verdict and never gates a delete, which the agent decides from its own ledger alone.
+
+### 20.6 Known limitations
+
+- **The trust model above:** a malicious package or script is not contained, a script can undo the
+  seal and write the ledger natively, and a `setsid` process outlives the group kill.
+- **Sealing clears setuid, setgid and sticky bits.** A package that needs one of them does not work
+  as an install package.
+- **A half-removed tree stays unsealed.** After `install.package_changed` the remainder keeps the
+  owner `rwx` the delete gave its directories.
+- **WSL distro spelling.** A spec must name the distro exactly as the configured root does
+  ([§20.3](#203-starting-an-entry-point)).
+- **WSL starts cost a helper call while they wait.** A WSL spec waiting for RAM or VRAM re-verifies
+  through the helper about every 30 s.
+- **A delete during a re-verification** can leave a transient `failed` verification state for the
+  package being removed, as natively.
+- **The last WSL verdict is memory only.** The binary inventory lists the entry points of a
+  stopped distro as allowed (with their last version) unless the last check of the package failed;
+  that memory does not survive an agent restart, so a tampered package of a stopped distro is listed
+  allowed again until the distro runs and is checked. A start still verifies it.
+- **A cold WSL package can be listed unallowed.** The inventory's helper check is bounded at
+  2 minutes; a package whose cold verification takes longer is listed unallowed until a start or the
+  re-verification warms its cache.
+- **The VM-boot residual:** a distro that stops between the running list and a helper call is
+  started by that call.
+- **A slow first verification can time a request out** (its admission timeout keeps running).
+- **The past-pull exemption is memory only** ([§16.3](#163-network-path-and-transport)): after a
+  gateway restart a running copy's phase is unknown until its target reports again, so a source
+  server deleted in that window fails the copy (`job.server_deleted` is permanent) and the target
+  stops its running script.
+- **A WSL copy reads its archive once more.** The descriptor is read from the staged archive by
+  inspecting the whole archive natively before it is streamed into the distro, a full extra read
+  for a multi-GB package.
+- **A WSL tree can be left unrecorded** without anything being deleted: a cancelled `rename`
+  whose helper still runs can complete after the settling `probe` saw "not done" and the record
+  was dropped, and a root on a mount point that is not mounted makes the reconcile's `probe` see
+  neither path, so the record is dropped and the tree reappears with the mount. Such a tree
+  cannot be deleted from the portal, and a copy of the same package there fails
+  `install.target_exists` until an operator removes it.
+- **Snapshots are held in memory.** Every committed snapshot is decoded at open and kept with an
+  index for verification: of the order of 80 MB for a 200,000-entry package, plus about 40 MB
+  of helper stat keys for a WSL package.
+- **A downgrade below 0.29.0 moves a v2 ledger aside** (it reads `"version":2` as unknown), and
+  its records are then gone for that agent. After an upgrade again the moved-aside ledger stays
+  aside, and the snapshot files beside it, which no current record names, are removed at open.
+- **An agent before 0.29.0** receives a script-less descriptor package natively (with a platform
+  warning in the portal) and installs it as a plain archive: every executable file of it may start
+  there, not only its declared entry points. A script package is never offered to it.
+
+## 21. Operator notes
 
 - **Install directories belong to the agent's account.** `install_binaries_dir` and
   `install_models_dir` must be writable only by the account the agent runs as (and
@@ -1408,9 +1940,28 @@ either sees the path and fails `install.target_exists`, or runs after the delete
   `install.record_failed`, the record still holding the path). Delete the installed package in
   the portal: the path is gone, so the delete only drops the record.
 - **Replacing a package** means deleting the installed one first: a copy never overwrites
-  (`copy.collision`, or `install.target_exists` on an agent without the inventory).
+  (`copy.collision`, or `install.target_exists` on an agent without the inventory). The same holds
+  for an install package: a script never runs in place again.
+- **Turn on `install_allow_scripts` only for packages you trust.** A script and the package it
+  builds run with the full rights of the agent's account (natively) or of `runtime_wsl_user` (in
+  WSL), and the start check does not contain a malicious package ([§20](#20-install-packages-descriptor-scripts-and-snapshots)). The agent refuses
+  scripts while it runs as root; give it an unprivileged account.
+- **A sealed tree is read-only for its own account too.** An engine that writes caches into its
+  install directory at run time gets a permission error there; have the script prepare what it
+  needs (for example precompiled bytecode) or point the cache elsewhere through the runtime
+  spec's `env`. A write bit restored by hand on an entry of the tree makes the next start fail
+  `file changed`.
+- **Name the distro exactly as configured.** A WSL spec starts an installed entry point only when
+  its distro is spelled byte for byte like the `install_wsl_roots` entry
+  ([§20.3](#203-starting-an-entry-point)).
+- **Keep the WSL helper current.** Place the current static Linux build of the agent at the
+  `install_wsl_helpers` path and replace it when the agent is upgraded: another protocol reads as
+  `version_mismatch` and an older binary as `unavailable`, and neither target is offered.
+- **`install.package_changed` after a delete** means something not recorded by the package's
+  snapshot is in its directory. The delete removed the package's own entries and kept the rest;
+  remove the leftovers on the host and run the delete again.
 
-## 21. Failure and restart behaviour
+## 22. Failure and restart behaviour
 
 | Event | What happens |
 |---|---|
@@ -1423,9 +1974,14 @@ either sees the path and fails `install.target_exists`, or runs after the delete
 | Corrupt or unreadable install ledger | Empty: nothing permitted or deletable through it, logged once, moved aside, never rebuilt from the disk ([§17](#17-the-install-ledger)) |
 | A file of an installed package changes | The next start refuses (`file changed`); the inventory lists the binary as not allowed |
 | A start while the package is being deleted | Refused as not installed ([§19](#19-installed-packages-and-their-deletion)) |
+| Agent crash while an install script runs | The reconcile removes the tree at the final path; the job fails `install.script_interrupted` ([§17](#17-the-install-ledger)); in WSL at the first call into the distro |
+| Agent stopped cleanly while an install script runs | The script's process group is killed, the tree removed and the staging kept; the job runs again after the restart ([§20.2](#202-the-scripted-install-natively)) |
+| A file of a snapshot package changes, or a write bit returns | The next start refuses (`file changed`, `unexpected file`, `link changed`); the re-verification reports `failed` and the portal shows "State changed" ([§20.5](#205-re-verification-and-the-gateway-witness)) |
+| The source of a copy disappears while its install script runs | The copy is past its pull and keeps running without its source ([§16.3](#163-network-path-and-transport)) |
+| A WSL distro is stopped | Telemetry, the inventory and the re-verification leave it stopped and keep its last state; a copy, delete or start for it starts it ([§20.4](#204-wsl-install-targets)) |
 | The source endpoint of a copy changes (TLS flip, new address, new port) | A queued or running copy adopts it from the next document and continues at its next attempt with a `Range` request ([§16.3](#163-network-path-and-transport)) |
 
-## 22. Error codes
+## 23. Error codes
 
 Codes that appear on copy and delete jobs, in `copy-targets` and `copies` results, or as HTTP
 errors of the routes above. The listener's HTTP status is given where it answers one.
@@ -1436,12 +1992,19 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `storage.package_not_ready` (409) | `copy-targets`, `copies`; also a per-target result | The package is not `ready` or its manifest is unreadable |
 | `storage.copy_failed` | `copies` per target, and the route's default code | A store error for this target |
 | `server.not_found` | per-target result, sweeper, cancel | The target is not one the caller may copy onto, or a server lost its role |
-| `copy.target_not_configured`, `copy.kind_not_configured`, `copy.already_present`, `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
+| `copy.target_not_configured`, `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`, `copy.scripts_unsupported`, `copy.scripts_not_allowed`, `copy.already_present`, `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
+| `copy.target_not_configured`, `copy.scripts_unsupported` | job error (gateway) | The target agent withdrew `install_wsl_targets` (a WSL copy) or `install_scripts` (a script package) while the copy ran ([§16.1](#161-creating-copies)) |
 | `copy.grant_unknown` (404), `copy.grant_expired` (410), `copy.unauthorized` (401), `copy.source_refused` (403), `copy.file_unknown` (404), `copy.source_changed` (409), `copy.range_invalid` (416), `copy.io_failed` (500) | storage listener | [§16.2](#162-queueing-grants-and-expiry) |
 | `copy.grant_expired` | job error | The copy ran past its 24 h grant (gateway) or the listener answered 410 (target) |
 | `copy.refused`, `copy.source_changed`, `copy.source_unreachable`, `copy.plaintext_refused`, `copy.tls_verify_failed`, `copy.size_mismatch`, `copy.hash_mismatch`, `copy.bad_response`, `copy.secret_missing`, `copy.invalid_job`, `copy.io_failed`, `copy.kind_not_configured` | job error (target) | [§16.4](#164-the-target-pulls-verifies-and-installs); on a delete, `copy.invalid_job` is a recorded path that no longer matches the configuration and `copy.io_failed` a file system error ([§19](#19-installed-packages-and-their-deletion)) |
 | `install.target_exists`, `install.no_space`, `install.space_unknown`, `install.record_failed` | job error (target) | The final path exists; the volume is too full or cannot be read; the install, or a delete, could not be recorded in the ledger |
-| `install.package_in_use`, `install.ledger_unavailable` | job error (target, `delete_installed`) | A running instance uses a binary of the package (model files are not checked, [§19](#19-installed-packages-and-their-deletion)); the agent has no ledger |
+| `install.package_in_use`, `install.ledger_unavailable` | job error (target, `delete_installed`; `install.ledger_unavailable` also on a scripted or WSL copy) | A running instance uses a binary of the package (model files are not checked, [§19](#19-installed-packages-and-their-deletion)); the agent has no ledger |
+| `install.package_changed` | job error (target, `delete_installed`) | A snapshot package holds entries its snapshot does not record; the package's own entries were removed, the foreign ones and the record kept ([§19](#19-installed-packages-and-their-deletion)) |
+| `install.scripts_not_allowed`, `install.platform_mismatch`, `install.script_root_refused` | job error (target, copy) | The script opt-in is off (or scripts never run here, natively on Windows); the descriptor's platform is not the target's; the agent runs as uid 0, or `runtime_wsl_user` is refused ([§20.2](#202-the-scripted-install-natively)) |
+| `install.script_failed`, `install.script_timeout`, `install.script_interrupted`, `install.entrypoint_missing`, `install.snapshot_too_large` | job error (target, copy) | The script failed to start, exited non-zero or left a special file; it ran past `install_script_timeout`; the agent crashed while it ran; an entry point is not an executable regular file of the result; more than 200,000 entries |
+| `install.wsl_target_unknown`, `install.wsl_helper_unavailable` | job error (target, WSL copy) | No `install_wsl_roots` entry for the distro; the helper is not usable or gave no answer ([§20.4](#204-wsl-install-targets)) |
+| `helper.bad_path`, `helper.bad_args`, `helper.root_refused`, `helper.protocol`, `helper.root_missing`, `helper.cancelled` | job error (target, WSL) | The WSL helper refused a path outside its root, malformed arguments, uid 0, a protocol violation or a missing root, or was cancelled |
+| `archive.descriptor_invalid` | ingest and job error | `op-package.json` is malformed or does not match the archive ([§14](#14-archive-compatibility)) |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |
 | `copy.secret_unavailable`, `copy.no_network_path` | job error (gateway) | A derivation failure outlasted the 5-minute grace |

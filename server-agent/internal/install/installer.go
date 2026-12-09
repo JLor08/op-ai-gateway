@@ -35,6 +35,10 @@ import (
 // stagingDir is the per-install-dir directory every job stages below.
 const stagingDir = ".staging"
 
+// StagingDir is stagingDir for the install helper, whose WSL root has the
+// same layout.
+const StagingDir = stagingDir
+
 const (
 	defaultRetryBudget   = 5 * time.Minute
 	defaultMaxConcurrent = 2
@@ -58,7 +62,26 @@ type Record struct {
 	// binary, the manifest files for a model.
 	Files       []RecordFile
 	InstalledAt time.Time
+	// Target is where the package is installed: "" natively, "wsl:<distro>"
+	// inside a WSL distro (Path is then a Linux path in that distro).
+	Target string `json:",omitempty"`
+	// Descriptor is the package's op-package.json, when it has one. Its entry
+	// points, when set, are the only files of the package that may start.
+	Descriptor *pkgfmt.Descriptor `json:",omitempty"`
+	// Phase is set on pending records only: "" or PhaseScripting (the tree
+	// is at its final path and the install script runs or ran there).
+	Phase string `json:",omitempty"`
+	// SnapshotDigest is SnapshotDigest over the installed tree's snapshot,
+	// set on a scripted install (Ledger.SetSnapshot) before its Commit. The
+	// snapshot itself is kept in a file beside the ledger; a committed record
+	// with a digest is verified against it instead of against Files.
+	SnapshotDigest string `json:",omitempty"`
 }
+
+// PhaseScripting is the pending phase of a scripted install: the tree was
+// renamed onto its final path and the install script runs there. A crash in
+// it cannot be completed; OpenLedger removes the tree.
+const PhaseScripting = "scripting"
 
 // RecordFile is one installed file of a Record.
 type RecordFile struct {
@@ -112,8 +135,35 @@ type Options struct {
 	// opt-in. The installer does not act on it; Caps reports it (effective
 	// only with a binaries dir) for the telemetry sample.
 	AllowInstalledBinaries bool
-	RetryBudget            time.Duration
-	Now                    func() time.Time
+	// AllowScripts is the effective install_allow_scripts opt-in: a binary
+	// package whose descriptor names an install script is installed only
+	// while it is on (install.scripts_not_allowed otherwise, before anything
+	// moves). The caller turns it off where scripts never run
+	// (NativeScriptsSupported).
+	AllowScripts bool
+	// ScriptTimeout bounds one script's run (install_script_timeout);
+	// <= 0 means DefaultScriptTimeout.
+	ScriptTimeout time.Duration
+	// Platform is this host's package platform (pkgfmt.HostPlatform; see
+	// NativePlatform), "" when unknown. A scripted package must name exactly
+	// it (install.platform_mismatch otherwise).
+	Platform string
+	// IsRoot reports whether the agent runs as uid 0; a script is then
+	// refused (install.script_root_refused). nil = the real check.
+	IsRoot func() bool
+	// WSLTargets are the configured WSL install roots by distro
+	// (install_wsl_roots; Windows only). Caps reports each as a copy target
+	// with its last helper check (RefreshWSLTargets); a copy job whose
+	// Target is "wsl:<distro>" installs there through the helper
+	// (finalize_wsl.go), staging in the native install dir of its kind.
+	// nil = none.
+	WSLTargets map[string]*WSLTarget
+	// WSLAllowScripts is install_allow_scripts for the WSL targets: their
+	// scripts run as runtime_wsl_user inside the distro, never natively, so
+	// AllowScripts (off on Windows) does not apply to them.
+	WSLAllowScripts bool
+	RetryBudget     time.Duration
+	Now             func() time.Time
 }
 
 // PackageLedger is the install ledger as the installer uses it. Its lock is a
@@ -122,6 +172,18 @@ type Options struct {
 type PackageLedger interface {
 	// Begin persists r as pending before the rename onto the final path.
 	Begin(r Record) error
+	// SetSnapshot records the snapshot of jobID's pending (scripting) record
+	// before its Commit.
+	SetSnapshot(jobID string, entries []SnapshotEntry) error
+	// ReconciledAtOpen returns what opening the ledger did with each pending
+	// record it found, by job id, and what SettleWSL recorded since.
+	ReconciledAtOpen() map[string]ReconcileOutcome
+	// PendingWSL returns the pending records of a WSL target
+	// ("wsl:<distro>") with whether each overlaps another record there.
+	PendingWSL(target string) []WSLPending
+	// SettleWSL records the reconcile outcome of jobID's pending WSL record:
+	// committed, or dropped unless keep.
+	SettleWSL(jobID string, outcome ReconcileOutcome, keep bool) error
 	// Commit turns jobID's pending record into a committed one.
 	Commit(jobID string) error
 	// Abort drops jobID's pending record (absent is not an error).
@@ -136,10 +198,23 @@ type PackageLedger interface {
 	MarkDeleting(jobID string)
 	// ClearDeleting removes jobID's deleting mark.
 	ClearDeleting(jobID string)
-	// Records returns the committed records, sorted by InstalledAt.
+	// Records returns the committed records, native and WSL, sorted by
+	// InstalledAt.
 	Records() []Record
-	// Subscribe returns a channel signalled when the committed set or a
-	// deleting mark changes.
+	// SetWSLStats stores the install helper's hash cache of jobID's
+	// committed WSL record (a seal-snapshot's stats), so the first verify of
+	// a start there is warm.
+	SetWSLStats(jobID string, stats []StatKey)
+	// Snapshot returns the snapshot of jobID's committed or pending record
+	// (a delete of a snapshot record follows it).
+	Snapshot(jobID string) ([]SnapshotEntry, bool)
+	// Verifications returns the last verification result of each committed
+	// snapshot record, by job id; VerificationGen changes with every stored
+	// result.
+	Verifications() map[string]PackageVerification
+	VerificationGen() uint64
+	// Subscribe returns a channel signalled when the committed set, a
+	// deleting mark or a snapshot record's verification state changes.
 	Subscribe() <-chan struct{}
 }
 
@@ -164,8 +239,15 @@ type Installer struct {
 	goos string
 
 	// afterRename is a test hook run right after the rename onto the final
-	// path (nil in production).
+	// path (natively and through the WSL helper; nil in production).
 	afterRename func()
+	// wslScriptGrace is how long after install_script_timeout a WSL job
+	// gives up on a run-script the helper did not end
+	// (defaultWSLScriptGrace; tests shorten it).
+	wslScriptGrace time.Duration
+	// onPhase is a test hook run with every phase a job's lifecycle sets
+	// (nil in production).
+	onPhase func(jobID, phase string)
 	// beforePackageOpen is a test hook run by a delete between checking the
 	// package path's components and opening the package root (nil in
 	// production).
@@ -186,11 +268,28 @@ type Installer struct {
 	// lock is a leaf.
 	inv installedInventory
 
+	// wslRes reserves the space of WSL jobs per distro ("wsl:<key>"), with
+	// the free space each job looked up itself through the helper's statfs
+	// (ReserveFree; nil without WSL targets).
+	wslRes *diskspace.Reservations
+	// wslLocks holds one lock per Options.WSLTargets key (fixed after New):
+	// it serialises the reconcile of that distro's pending records (and its
+	// staging sweep) and every job's probe..Begin..rename..Commit there.
+	// Taken without mu or installMu held; under it the ledger, wslMu and the
+	// helper are called, and the staging sweep takes mu briefly.
+	wslLocks map[string]*sync.Mutex
+	// wslMu (a leaf) guards wslLive: the jobs whose pending WSL record this
+	// installer holds (ReconcileWSLPending skips them).
+	wslMu   sync.Mutex
+	wslLive map[string]struct{}
+
 	// Lock order: applyMu, then mu, then a copyJob's mu. installMu,
 	// Reservations' lock, inv.mu and the ledger's lock are leaves: installMu
 	// is never taken while holding mu, and under installMu only the ledger,
 	// the os.Root and (by a delete) Options.BinariesInUse are called --
 	// the runtime's event loop answering it takes only the ledger's lock.
+	// A WSL target's lock (wslLocks) comes before mu: it is never taken
+	// while holding mu.
 	//
 	// mu guards everything below.
 	mu       sync.Mutex
@@ -214,9 +313,25 @@ func New(opts Options) (*Installer, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.ScriptTimeout <= 0 {
+		opts.ScriptTimeout = DefaultScriptTimeout
+	}
+	if opts.IsRoot == nil {
+		opts.IsRoot = defaultIsRoot
+	}
 	in := &Installer{
 		opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
 		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, removing: map[string]chan struct{}{},
+	}
+	in.wslLocks, in.wslLive = map[string]*sync.Mutex{}, map[string]struct{}{}
+	for d, t := range opts.WSLTargets {
+		if t != nil {
+			in.wslLocks[d] = &sync.Mutex{}
+		}
+	}
+	if len(in.wslLocks) > 0 {
+		in.wslRes = diskspace.NewReservations(noWSLFreeLookup, func(dir string) string { return dir })
+		in.wslScriptGrace = defaultWSLScriptGrace
 	}
 	if opts.Ledger == nil {
 		slog.Warn("install: no install ledger; installed packages are not recorded, listed or deletable")
@@ -244,6 +359,11 @@ func New(opts Options) (*Installer, error) {
 				"a local writer could replace verified package files, so restrict it to the agent's account",
 				"setting", installDirSetting[kind])
 		}
+	}
+	// The ledger checks its WSL records through the targets this installer
+	// owns (a start's verify, the re-verification while a distro runs).
+	if c, ok := opts.Ledger.(interface{ setWSLChecker(wslChecker) }); ok && len(in.wslLocks) > 0 {
+		c.setWSLChecker(in)
 	}
 	return in, nil
 }
@@ -339,6 +459,9 @@ type copyJob struct {
 	progress Progress
 	lastTick time.Time
 	tickDone int64
+	// log is the script log of a scripted install, set when its script
+	// starts (nil before and for every other job).
+	log *TailBuffer
 	// src is the source endpoint the next request dials. It starts as the
 	// admitted spec's and is replaced (setSource) when a later document
 	// derives another path for the job: the gateway computes the source
@@ -387,7 +510,7 @@ func validateManifestFiles(kind string, files []transfer.FileSpec) (int64, error
 	var total int64
 	seen := map[string]bool{}
 	for _, f := range files {
-		if f.Size < 0 || !validSHA256(f.SHA256) {
+		if f.Size < 0 || !pkgfmt.ValidSHA256(f.SHA256) {
 			return 0, &Error{Code: CodeInvalidJob, Err: errors.New("manifest file without size or a lowercase hex sha256")}
 		}
 		key := strings.ToLower(f.RelPath)
@@ -474,16 +597,4 @@ func (j *copyJob) stagedFiles() []StagedFile {
 		out[i] = StagedFile{Staged: j.stagedRel(i), RelPath: f.RelPath}
 	}
 	return out
-}
-
-func validSHA256(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
 }

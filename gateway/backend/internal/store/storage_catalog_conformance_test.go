@@ -51,14 +51,14 @@ func TestConformanceStoragePackageLifecycle(t *testing.T) {
 			{RelPath: "z/last.gguf", Size: 3, SHA256: "bb"},
 			{RelPath: "a/first.gguf", Size: 200 << 30, SHA256: "aa", HFPath: "a/first.gguf"},
 		}
-		if err := s.SetStoragePackageReady(ctx, "pkg_1", files, `[{"p":"a"}]`, 200<<30+3, 200<<30+3); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_1", routing.StoragePackageContent{Files: files, EntriesJSON: `[{"p":"a"}]`, DescriptorJSON: `{"platform":"linux-x86_64"}`, Platform: "linux-x86_64", SizeBytes: 200<<30 + 3, UnpackedBytes: 200<<30 + 3}); err != nil {
 			t.Fatalf("ready: %v", err)
 		}
 		got, err := s.StoragePackage(ctx, "pkg_1")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.State != routing.StoragePackageReady || got.SizeBytes != 200<<30+3 || got.UnpackedBytes != 200<<30+3 || got.EntriesJSON != `[{"p":"a"}]` {
+		if got.State != routing.StoragePackageReady || got.SizeBytes != 200<<30+3 || got.UnpackedBytes != 200<<30+3 || got.EntriesJSON != `[{"p":"a"}]` || got.DescriptorJSON != `{"platform":"linux-x86_64"}` || got.Platform != "linux-x86_64" {
 			t.Fatalf("ready package = %+v", got)
 		}
 		wantFiles := []routing.StoragePackageFile{files[1], files[0]}
@@ -69,7 +69,7 @@ func TestConformanceStoragePackageLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		collFiles := []routing.StoragePackageFile{{RelPath: "a/b"}, {RelPath: "a.b"}, {RelPath: "a-b"}}
-		if err := s.SetStoragePackageReady(ctx, "pkg_coll", collFiles, "", 0, 0); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_coll", routing.StoragePackageContent{Files: collFiles}); err != nil {
 			t.Fatal(err)
 		}
 		gc, _ := s.StoragePackage(ctx, "pkg_coll")
@@ -83,7 +83,7 @@ func TestConformanceStoragePackageLifecycle(t *testing.T) {
 			t.Fatalf("files = %+v, want %+v", got.Files, wantFiles)
 		}
 		// Ready replaces the file set.
-		if err := s.SetStoragePackageReady(ctx, "pkg_1", files[:1], "", 1, 1); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_1", routing.StoragePackageContent{Files: files[:1], SizeBytes: 1, UnpackedBytes: 1}); err != nil {
 			t.Fatal(err)
 		}
 		got, _ = s.StoragePackage(ctx, "pkg_1")
@@ -330,7 +330,7 @@ func TestConformanceStorageCascadeOnServerDelete(t *testing.T) {
 		if err := s.CreateStoragePackage(ctx, storageTestPackage("pkg_1", "srv_a", now)); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.SetStoragePackageReady(ctx, "pkg_1", []routing.StoragePackageFile{{RelPath: "a", Size: 1, SHA256: "x"}}, "", 1, 1); err != nil {
+		if err := s.SetStoragePackageReady(ctx, "pkg_1", routing.StoragePackageContent{Files: []routing.StoragePackageFile{{RelPath: "a", Size: 1, SHA256: "x"}}, SizeBytes: 1, UnpackedBytes: 1}); err != nil {
 			t.Fatal(err)
 		}
 		st := "{}"
@@ -410,6 +410,79 @@ func TestConformanceStorageCopyJobsFinishedSince(t *testing.T) {
 		}
 		if got[0].FinishedAt == nil || !got[0].FinishedAt.Equal(since) {
 			t.Fatalf("finished_at = %v", got[0].FinishedAt)
+		}
+	})
+}
+
+// TestConformanceStorageCatalogJobInstallTarget pins migration 131 on every
+// backend: a job keeps its install target (empty reads back as native), and
+// a copy outcome keeps its script log and snapshot digest; the plain finish
+// stores neither.
+func TestConformanceStorageCatalogJobInstallTarget(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		mk := func(id, target string) routing.StorageJob {
+			return routing.StorageJob{
+				ID: id, Kind: routing.StorageJobCopy, State: routing.StorageJobRunning, SourceServerID: "srv_s", TargetServerID: "srv_t",
+				PackageID: "pkg_x", PackageSnapshot: `{}`, InstallTarget: target, CreatedAt: now,
+			}
+		}
+		for _, j := range []routing.StorageJob{mk("job_w", "wsl:Ubuntu-24.04"), mk("job_n", ""), mk("job_p", "native")} {
+			if err := s.CreateStorageJob(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for id, want := range map[string]string{"job_w": "wsl:Ubuntu-24.04", "job_n": "native", "job_p": "native"} {
+			if got, err := s.StorageJob(ctx, id); err != nil || got.InstallTarget != want || got.ScriptLog != "" || got.SnapshotDigest != "" {
+				t.Fatalf("%s = %+v, %v", id, got, err)
+			}
+		}
+		active, err := s.ActiveStorageJobs(ctx)
+		if err != nil || len(active) != 3 {
+			t.Fatalf("active = %+v, %v", active, err)
+		}
+		for _, j := range active {
+			if j.ID == "job_w" && j.InstallTarget != "wsl:Ubuntu-24.04" {
+				t.Fatalf("listed = %+v", j)
+			}
+		}
+		log := "step 1\nstep 2 ✓\n"
+		if err := s.FinishStorageCopyJob(ctx, "job_w", routing.StorageJobOutcome{State: routing.StorageJobFailed, At: now, ErrorCode: "install.script_failed", ErrorMessage: "the script failed", ScriptLog: log}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FinishStorageCopyJob(ctx, "job_n", routing.StorageJobOutcome{State: routing.StorageJobDone, At: now, ResultJSON: `{"path":"/x"}`, SnapshotDigest: "ab12"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FinishStorageCopyJob(ctx, "job_n", routing.StorageJobOutcome{State: routing.StorageJobDone, At: now, ScriptLog: "again"}); !errors.Is(err, routing.ErrStorageJobFinished) {
+			t.Fatalf("second finish = %v", err)
+		}
+		if err := s.FinishStorageCopyJob(ctx, "job_nope", routing.StorageJobOutcome{State: routing.StorageJobDone, At: now}); !errors.Is(err, routing.ErrStorageJobNotFound) {
+			t.Fatalf("unknown = %v", err)
+		}
+		if err := s.FinishStorageJob(ctx, "job_p", routing.StorageJobCancelled, now, "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		w, _ := s.StorageJob(ctx, "job_w")
+		n, _ := s.StorageJob(ctx, "job_n")
+		p, _ := s.StorageJob(ctx, "job_p")
+		if w.State != routing.StorageJobFailed || w.ScriptLog != log || w.SnapshotDigest != "" || w.ErrorCode != "install.script_failed" {
+			t.Fatalf("failed = %+v", w)
+		}
+		if n.State != routing.StorageJobDone || n.SnapshotDigest != "ab12" || n.ScriptLog != "" || n.ResultJSON != `{"path":"/x"}` {
+			t.Fatalf("done = %+v", n)
+		}
+		if p.State != routing.StorageJobCancelled || p.ScriptLog != "" || p.SnapshotDigest != "" {
+			t.Fatalf("cancelled = %+v", p)
+		}
+		byTarget, err := s.StorageCopyJobsByTarget(ctx, "srv_t", false, 0)
+		if err != nil || len(byTarget) != 3 {
+			t.Fatalf("by target = %+v, %v", byTarget, err)
+		}
+		for _, j := range byTarget {
+			if j.ID == "job_w" && (j.ScriptLog != log || j.InstallTarget != "wsl:Ubuntu-24.04") {
+				t.Fatalf("listed = %+v", j)
+			}
 		}
 	})
 }

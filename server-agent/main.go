@@ -27,16 +27,17 @@ import (
 	"op-ai-server-agent/internal/helper"
 	"op-ai-server-agent/internal/hostpower"
 	"op-ai-server-agent/internal/install"
+	"op-ai-server-agent/internal/installhelper"
 	"op-ai-server-agent/internal/proxy"
 	"op-ai-server-agent/internal/storage"
 	"op-ai-server-agent/internal/transfer"
+	goruntime "runtime"
 	"slices"
 
-	// runtimectl is internal/runtime. main.go itself imports no stdlib
-	// "runtime" package, so there is no LOCAL collision here -- the alias
-	// is used anyway for consistency with every other import site in this
-	// module (internal/agent/agent.go DOES need it, since that file uses
-	// the stdlib runtime.GOOS/runtime.GOARCH).
+	// runtimectl is internal/runtime. main.go also imports the stdlib
+	// "runtime" package (as goruntime, for runtime.GOOS), so the alias
+	// avoids a local collision, as at every other import site in this
+	// module (internal/agent/agent.go uses runtime.GOOS/runtime.GOARCH too).
 	runtimectl "op-ai-server-agent/internal/runtime"
 	"op-ai-server-agent/internal/trust"
 	"os"
@@ -62,6 +63,14 @@ func main() {
 	// over a Unix socket; like hostpower it needs no config file.
 	if len(os.Args) > 1 && os.Args[1] == "helper" {
 		os.Exit(helper.Main(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
+	// install-helper is this binary's Linux build run inside a WSL distro by
+	// the Windows agent (wsl.exe -d <distro> -u <runtime_wsl_user> --cd /
+	// --exec <helper> install-helper <cmd>): it holds no state and reads no
+	// config file.
+	if len(os.Args) > 1 && os.Args[1] == "install-helper" {
+		os.Exit(installhelper.Main(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
 
 	cfg, err := config.Load(os.Args[1:], os.Getenv)
@@ -187,7 +196,7 @@ func main() {
 	// the policy verifies installed binaries against it.
 	var ledger *install.Ledger
 	if cfg.InstallConfigured() {
-		ledger = install.OpenLedger(cfg.InstallLedgerPath(), cfg.InstallBinariesDir, cfg.InstallModelsDir,
+		ledger = install.OpenLedger(cfg.InstallLedgerPath(), ledgerDirs(cfg),
 			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
 	}
 	// The binary inventory lists (and, verified, probes) the ledger's
@@ -430,9 +439,12 @@ func main() {
 	if ledger != nil {
 		prewarmCtx, stopPrewarm := context.WithCancel(context.Background())
 		defer stopPrewarm()
-		// One goroutine prewarms the binary hash cache, woken by a
-		// latest-wins trigger (start, every 10 minutes) and by the ledger's
-		// committed set changing (an install committed, a package deleted).
+		// One goroutine prewarms the binary hash cache and re-verifies the
+		// snapshot packages (their verification state and recomputed
+		// digest in the installed inventory), woken by a latest-wins
+		// trigger (start, every 10 minutes) and by the ledger changing (an
+		// install committed, a package deleted, a verification state
+		// changed: the pass after that one finds nothing new).
 		prewarm := make(chan struct{}, 1)
 		ledgerChanged := ledger.Subscribe()
 		trigger := func() {
@@ -440,6 +452,9 @@ func main() {
 			case prewarm <- struct{}{}:
 			default:
 			}
+		}
+		if cfg.InstallAllowScripts && !install.NativeScriptsSupported() {
+			slog.Warn("install_allow_scripts is on, but install scripts never run as root or natively on Windows; scripted packages are refused")
 		}
 		inst, err := install.New(install.Options{
 			BinariesDir:            cfg.InstallBinariesDir,
@@ -450,12 +465,28 @@ func main() {
 			VolumeOf:               diskspace.VolumeOf,
 			Reservations:           sharedSpace,
 			AllowInstalledBinaries: cfg.RuntimeAllowInstalledBinaries,
+			// Install scripts run only under the operator's opt-in and never
+			// natively on Windows. As uid 0 the installer refuses each
+			// scripted package with install.script_root_refused (Options.IsRoot);
+			// Caps reports the effective value and this host's package
+			// platform.
+			AllowScripts:  cfg.InstallAllowScripts && goruntime.GOOS != "windows",
+			ScriptTimeout: cfg.InstallScriptTimeout,
+			Platform:      install.NativePlatform(),
 			// The installer records every install two-phase (Begin before
 			// the rename, Commit after it), deletes through the ledger and
 			// reports its committed records as the installed inventory.
 			Ledger: ledger,
 			// A delete refuses while an instance runs a package binary.
 			BinariesInUse: mgr.BinariesInUse,
+			// Each install_wsl_roots entry is a copy target in its distro,
+			// reached through the install helper there (Windows only in
+			// practice: runtime_wsl_exe has no default elsewhere).
+			WSLTargets: wslInstallTargets(cfg),
+			// Scripts in a distro run as runtime_wsl_user there (never as
+			// root: install_wsl_roots requires a non-root user), so the
+			// opt-in alone decides for the WSL targets.
+			WSLAllowScripts: cfg.InstallAllowScripts,
 		})
 		if err != nil {
 			// Degrade: the agent keeps its other roles and offers no copies
@@ -465,6 +496,25 @@ func main() {
 			defer inst.Close()
 			consumers = append(consumers, inst)
 			deps.Install = inst
+			if len(cfg.InstallWSLRoots) > 0 {
+				// The WSL targets' helper checks run here, never on the
+				// telemetry loop (a check is up to three wsl.exe calls),
+				// at start and every WSLStatusInterval. A check never starts
+				// a stopped distro; the install block reports what the last
+				// one found.
+				go func() {
+					t := time.NewTicker(install.WSLStatusInterval)
+					defer t.Stop()
+					for {
+						inst.RefreshWSLTargets(prewarmCtx)
+						select {
+						case <-prewarmCtx.Done():
+							return
+						case <-t.C:
+						}
+					}
+				}()
+			}
 			go func() {
 				t := time.NewTicker(10 * time.Minute)
 				defer t.Stop()
@@ -474,8 +524,10 @@ func main() {
 						return
 					case <-prewarm:
 						ledger.Prewarm(prewarmCtx)
+						ledger.Reverify(prewarmCtx)
 					case <-ledgerChanged:
 						ledger.Prewarm(prewarmCtx)
+						ledger.Reverify(prewarmCtx)
 					case <-t.C:
 						trigger()
 					}
@@ -623,6 +675,43 @@ func collectorNames(gpus []collector.GPUCollector) []string {
 		names = append(names, g.Name())
 	}
 	return names
+}
+
+// ledgerDirs are the install directories the ledger validates its records
+// against: the native install dirs and every install_wsl_roots entry by
+// distro (a WSL record must lie in its distro's root).
+func ledgerDirs(cfg config.Config) install.LedgerDirs {
+	dirs := install.LedgerDirs{Binaries: cfg.InstallBinariesDir, Models: cfg.InstallModelsDir}
+	for _, r := range cfg.InstallWSLTargets() {
+		if dirs.WSLRoots == nil {
+			dirs.WSLRoots = map[string]string{}
+		}
+		dirs.WSLRoots[r.Distro] = r.Root
+	}
+	return dirs
+}
+
+// wslInstallTargets builds the helper client of every configured WSL install
+// root (config.InstallWSLTargets; Validate paired each root with its distro's
+// helper and requires runtime_wsl_exe and a non-root runtime_wsl_user). The
+// calls carry the agent's base environment and nothing into the distro
+// (runtimectl.WSLHelperEnv) and stream through runtimectl.ExecWSLStreamRunner.
+// nil when none is configured.
+func wslInstallTargets(cfg config.Config) map[string]*install.WSLTarget {
+	roots := cfg.InstallWSLTargets()
+	if len(roots) == 0 {
+		return nil
+	}
+	targets := make(map[string]*install.WSLTarget, len(roots))
+	env := runtimectl.WSLHelperEnv(os.Getenv)
+	for _, r := range roots {
+		targets[r.Distro] = &install.WSLTarget{
+			Distro: r.Distro, Root: r.Root, Helper: r.Helper,
+			Exe: cfg.RuntimeWSLExe, User: cfg.RuntimeWSLUser,
+			Env: env, Run: runtimectl.ExecWSLStreamRunner,
+		}
+	}
+	return targets
 }
 
 // installedBinaryVerifier is the local policy's InstalledBinaries: the ledger

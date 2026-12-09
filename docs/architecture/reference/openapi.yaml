@@ -2980,7 +2980,10 @@ paths:
         (binary or model), category, name, version, archive_format, source
         (upload or huggingface), hf_repo, hf_revision, state (ingesting, ready,
         failed, deleting, missing), error, size_bytes, unpacked_bytes, files
-        (rel_path, size_bytes, sha256), entry_count and created_at. status is
+        (rel_path, size_bytes, sha256), entry_count, platform, install_script,
+        entrypoints, network and created_at; platform (empty for a legacy
+        binary and a model), install_script (boolean), entrypoints (always an
+        array) and network come from the archive's op-package.json. status is
         {effective, declared, binaries_dir, models_dir, listening, tls,
         hf_token_configured, listen_port, max_concurrent_transfers,
         max_transfer_mbps}. A caller who reaches the server only through a
@@ -3067,11 +3070,20 @@ paths:
       tags: [portal]
       summary: AI servers a storage package can be copied onto
       description: >
-        Answers {"data": [{server_id, name, eligible, reason, fits,
-        free_bytes, required_bytes}]}: every AI server the caller manages
-        except the source. reason (when not eligible) is one of
-        copy.target_not_configured, copy.kind_not_configured,
-        copy.already_present (the target's installed inventory holds the same
+        Answers {"data": [{server_id, name, target, target_label, platform,
+        platform_warning, eligible, reason, fits, free_bytes, required_bytes,
+        distro_stopped}]}: one row per copy target (native, plus wsl:<distro>
+        per WSL install root of an agent declaring install_wsl_targets) of
+        every AI server the caller manages except the source. platform_warning
+        marks a binary offered without a platform match (a legacy package, or
+        a target that reports no platform); distro_stopped marks a WSL target
+        whose distro is stopped, which the copy starts. reason (when not
+        eligible) is, in this order, one of copy.target_not_configured,
+        copy.kind_not_configured (a WSL target needs the native install
+        directory of the kind too), copy.helper_unavailable,
+        copy.platform_mismatch, copy.scripts_unsupported (the agent does not
+        declare install_scripts), copy.scripts_not_allowed (the target's
+        script opt-in is off), copy.already_present (the target's installed inventory holds, on that target, the same
         kind, category, name and version with the same digest),
         copy.collision (same coordinates, different digest), copy.already_running,
         copy.no_network_path, copy.space_unknown or copy.space_insufficient;
@@ -3095,10 +3107,12 @@ paths:
       tags: [portal]
       summary: Queue a copy of a storage package onto AI servers
       description: >
-        Body {target_server_ids: [...]} (1 to 32 safe segments after a repeated
-        id is collapsed into its first occurrence, else 400
-        storage.copy_invalid). Answers 200 {"data": [{target_server_id, job,
-        error_code}]}, one entry per target in request order: the queued copy
+        Body {targets: [{server_id, target}]} (target native, also when empty,
+        or wsl:<distro>) or the older {target_server_ids: [...]}, which copies
+        natively; 1 to 32 well-formed targets after a repeated target is
+        collapsed into its first occurrence, else 400 storage.copy_invalid
+        (also for both fields at once). Answers 200 {"data":
+        [{target_server_id, target, job, error_code}]}, one entry per target in request order: the queued copy
         job, or the code the target was refused with (the verdict codes of
         copy-targets, server.not_found for a target the caller may not copy
         onto or that has no ai role, storage.package_not_ready, or
@@ -3126,7 +3140,9 @@ paths:
         the target (404 otherwise). A job whose source storage server's catalog
         the caller cannot see is reduced: source_server_id, package_id and
         error_message are blank and package keeps only kind, category, name and
-        version.
+        version. A copy job carries install_target (native or wsl:<distro>);
+        a finished scripted copy carries script_log, the bounded tail of the
+        script's output, shown only to callers who manage the target server.
       parameters:
         - { name: active, in: query, required: false, schema: { type: string } }
         - { name: limit, in: query, required: false, schema: { type: integer, minimum: 0 } }
@@ -3144,7 +3160,15 @@ paths:
       description: >
         Answers {supported, allow_installed_binaries, packages: [{install_job_id,
         package_id, kind, category, name, version, digest, path, files, bytes,
-        installed_at, delete_job}]}. supported is whether the agent declares
+        installed_at, target, snapshot_digest, install_snapshot_digest,
+        state_changed, verification, delete_job}]}. target is native or
+        wsl:<distro>. For a package built by an install script,
+        snapshot_digest is the digest the agent recomputed from the tree,
+        install_snapshot_digest the one its install job recorded, verification
+        {state ok|failed, class, at} the agent's last re-verification (at:
+        since when the result holds), and state_changed is true when it failed
+        or both digests are set and differ; this witness is display only and
+        never permits, blocks or gates anything. supported is whether the agent declares
         runtime_installed_binaries and storage_target; allow_installed_binaries
         is the agent-local opt-in as the agent reports it (display only). path
         is the absolute installed path to paste into a runtime spec. delete_job
@@ -3174,6 +3198,8 @@ paths:
         job. The agent removes only the files and then empty directories its
         ledger lists for the package, by exact name, and fails the job with
         install.package_in_use while a running instance uses a binary of it.
+        A package built by an install script is removed by its snapshot;
+        content that is not in it fails the job with install.package_changed.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '202': { $ref: '#/components/responses/OpaqueJSON' }

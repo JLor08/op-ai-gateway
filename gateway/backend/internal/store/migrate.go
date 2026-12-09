@@ -162,6 +162,9 @@ var migrations = []migration{
 	{version: 127, name: "server_telemetry_samples_disks", up: migration127Up},
 	{version: 128, name: "storage_catalog", up: migration128Up},
 	{version: 129, name: "server_installed_packages", up: migration129Up},
+	{version: 130, name: "storage_package_descriptor", up: migration130Up},
+	{version: 131, name: "storage_job_install_target", up: migration131Up},
+	{version: 132, name: "installed_package_witness", up: migration132Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5653,6 +5656,74 @@ func migration129Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		`create index if not exists idx_storage_jobs_kind_finished on storage_jobs(kind, finished_at)`,
 	} {
 		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration130Up stores a binary package's op-package.json descriptor next to
+// its catalog row: descriptor_json is the validated, re-marshalled document
+// and platform its platform key. Existing rows read back as legacy packages
+// (no descriptor, empty platform).
+func migration130Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"descriptor_json text not null default ''",
+		"platform text not null default ''",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "storage_packages", col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration131Up gives a storage job its copy target and a scripted
+// install's outcome details:
+//
+//   - install_target is where a copy installs, native or wsl:<distro>
+//     (default native, which every existing job and every other kind is);
+//   - script_log is the bounded tail of the install script's output, stored
+//     with the copy's outcome;
+//   - snapshot_digest is the digest over the sealed tree of a scripted
+//     install, from its done result.
+//
+// The two text columns default to the empty string.
+func migration131Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"install_target text not null default 'native'",
+		"script_log text not null default ''",
+		"snapshot_digest text not null default ''",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "storage_jobs", col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration132Up gives an installed package its target and the agent's
+// re-verification of a snapshot package, a display-only second witness:
+//
+//   - target is where the package is installed, native or wsl:<distro>
+//     (default native, which every existing row is);
+//   - snapshot_digest is the digest the agent recomputed from the tree on
+//     disk (empty without one);
+//   - verification_state and verification_class are its last verification
+//     result (ok, or failed with an allowlisted class; both empty without
+//     one);
+//   - verified_at is since when that result holds (null without one).
+//
+// The three other text columns default to the empty string.
+func migration132Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"target text not null default 'native'",
+		"snapshot_digest text not null default ''",
+		"verification_state text not null default ''",
+		"verification_class text not null default ''",
+		"verified_at " + dl.timestampType(),
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "server_installed_packages", col); err != nil {
 			return err
 		}
 	}

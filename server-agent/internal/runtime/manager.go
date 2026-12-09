@@ -384,6 +384,10 @@ type Manager struct {
 	done chan struct{}
 
 	closeOnce sync.Once
+	// closing is set once Close has been called. Off-owner work that is
+	// about to begin something long and cancel-free (requestInstalledVerify's
+	// full hash) reads it to skip that work.
+	closing atomic.Bool
 
 	// transitions is buffered(1): a state-change notification a consumer has
 	// not yet drained is never queued twice, it just stays pending -- "some
@@ -703,15 +707,16 @@ func (m *Manager) Status() []Status {
 	}
 }
 
-// BinariesInUse returns the binary of every native instance that is not
-// stopped or failed -- starting, running, draining, waiting in backoff or for
-// VRAM, or still holding a live process whatever its state -- deduplicated
-// and sorted, read on the event loop like Status. A deleted installed package
-// must not be one of them (install.package_in_use). WSL instances are left
-// out: their binary is a path inside the distro, never a host file. Stopped,
-// start_failed, crashed and not_permitted instances without a process run
-// nothing. The paths are the specs' binaries verbatim (what the manager
-// execs); the caller compares them as the install ledger keys its files.
+// BinariesInUse returns the binary of every instance that is not stopped or
+// failed -- starting, running, draining, waiting in backoff or for VRAM, or
+// still holding a live process whatever its state -- deduplicated and
+// sorted, read on the event loop like Status. A deleted installed package
+// must not be one of them (install.package_in_use). A native instance's
+// entry is its spec's binary verbatim (what the manager execs); a WSL
+// instance's is wsl://<distro><binary> (its binary is a path inside the
+// distro, never a host file), the form the install ledger keys WSL entry
+// points by. Stopped, start_failed, crashed and not_permitted instances
+// without a process run nothing.
 func (m *Manager) BinariesInUse() []string {
 	reply := make(chan []string, 1)
 	m.postCmd(cmdBinariesInUse{reply: reply})
@@ -1078,6 +1083,7 @@ func (o *owner) hostInfo() HostInfo {
 // up to one such call past drainGrace+killGrace to exit.
 func (m *Manager) Close() {
 	m.closeOnce.Do(func() {
+		m.closing.Store(true)
 		m.postCmd(cmdClose{})
 	})
 	<-m.done    // the owner has stopped reading cmds
@@ -1333,6 +1339,18 @@ type cmdWSLUIDResolved struct {
 
 func (cmdWSLUIDResolved) isCommand() {}
 
+// cmdInstalledVerified carries the answer of one off-owner installed-binary
+// verification (requestInstalledVerify) back to the owner: key is what was
+// verified (installedVerifyKey: a native spec's binary path), err nil when
+// the package verified or the path is not an installed binary at all (the
+// owner's next entry-point check tells the two apart), else the failure.
+type cmdInstalledVerified struct {
+	key string
+	err error
+}
+
+func (cmdInstalledVerified) isCommand() {}
+
 // ensureOutcome is what an EnsureRunning caller eventually receives.
 type ensureOutcome struct {
 	endpoint string
@@ -1498,6 +1516,26 @@ type specState struct {
 	// instances (handleWSLUIDResolved) or, if it failed, fails their start.
 	// admitAndStart rewrites it on every verdict, like waitingOnSibling.
 	waitingOnWSLUID bool
+
+	// waitingOnVerify is true while this instance is held back because its
+	// installed binary has no fresh, unchanged off-loop result (Permit
+	// answered ErrVerificationCold): the check, which walks and may hash the
+	// whole package, runs off the owner (requestInstalledVerify),
+	// and its answer re-asks exactly these instances or, if it failed, refuses
+	// them (handleInstalledVerified). admitAndStart rewrites it on every
+	// verdict, like waitingOnWSLUID.
+	waitingOnVerify bool
+	// verifiedOK is true only while the wake of a successful off-owner
+	// verification of this instance's binary runs (handleInstalledVerified),
+	// so the admission it asks can tell an entry point that changed right
+	// after its verification from an ordinary cold start. verifyRetried is
+	// set when such a change asked for one more verification, and cleared by
+	// any other outcome of Permit (a cold answer that is not a change
+	// included): a second change in a row right after a
+	// verification refuses the start ("file changed") instead of verifying
+	// forever while the entry point keeps changing (heldForInstalledVerify).
+	verifiedOK    bool
+	verifyRetried bool
 
 	// decidedTurn is the owner turn (owner.turn) of this instance's latest FULL
 	// admission decision -- one that went on to build a snapshot, whatever its
@@ -1834,6 +1872,10 @@ type owner struct {
 	// wslUIDInFlight names the distros whose lookup is running, so a burst of
 	// starts asks each distro once (requestWSLUID).
 	wslUIDInFlight map[string]bool
+	// installedVerifyInFlight names the installed binaries (installedVerifyKey)
+	// whose off-owner verification is running, so a burst of starts verifies
+	// each once (requestInstalledVerify).
+	installedVerifyInFlight map[string]bool
 	// wslSweepDue names the distros the orphan sweep has yet to visit: set by
 	// the applyConfig whose document first names the distro in a wsl spec,
 	// cleared as the distro's first UID answer starts its sweep, so a distro
@@ -1981,6 +2023,8 @@ func (o *owner) handle(cmd command) {
 		o.applyMeasurement(c)
 	case cmdWSLUIDResolved:
 		o.handleWSLUIDResolved(c)
+	case cmdInstalledVerified:
+		o.handleInstalledVerified(c)
 	case cmdStatus:
 		c.reply <- o.snapshotStatus()
 	case cmdLoadedModels:
@@ -3528,6 +3572,7 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	st.waitingOnDemand = false
 	st.waitingOnSibling = false
 	st.waitingOnWSLUID = false
+	st.waitingOnVerify = false
 	// The claimed member blocking this admission is decided afresh on every ask
 	// and recorded once, on the way out, so a wait that stays blocked by the
 	// same member does not ring the transitions doorbell on every re-ask.
@@ -3548,7 +3593,29 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 		return
 	}
 
-	if err := o.policy.Permit(st.spec); err != nil {
+	// Permit never walks a package on the owner: an installed binary without
+	// a fresh, unchanged off-owner result is ErrVerificationCold, and the
+	// start waits for an off-owner check (heldForInstalledVerify). A start
+	// Permit lets through goes on to exec in this very turn (or is decided
+	// again, entry-point check included, by a later ask), so a delete that
+	// marks the package meanwhile is still caught here.
+	err := o.policy.Permit(st.spec)
+	afterVerify := st.verifiedOK
+	st.verifiedOK = false // consumed by this ask
+	if errors.Is(err, ErrVerificationCold) {
+		changed := errors.Is(err, ErrEntrypointChanged)
+		if !changed {
+			// No result, or one that aged: not a change, so whatever change
+			// came before it is no longer the previous miss.
+			st.verifyRetried = false
+		}
+		if o.heldForInstalledVerify(st, specID, afterVerify && changed) {
+			return
+		}
+		err = installedVerifyFailure(installedClass("file changed"))
+	}
+	st.verifyRetried = false
+	if err != nil {
 		o.setNotPermitted(st, err.Error())
 		return
 	}
@@ -3748,6 +3815,52 @@ func (o *owner) heldForWSLUID(st *specState, specID string) bool {
 	st.waitingOnWSLUID = true
 	st.decidedTurn = 0
 	slog.Debug("runtime: wsl instance waits for the WSL user's uid", "spec", specID)
+	return true
+}
+
+// heldForInstalledVerify is admitAndStart's step for an instance whose
+// installed binary has no fresh, unchanged off-loop result
+// (ErrVerificationCold), and reports whether it held st back; false means
+// the start is to be refused as "file changed".
+//
+// The check walks the whole package -- up to MaxSnapshotEntries entries --
+// and on a cache miss hashes it, seconds for a multi-GB tree, and the owner's
+// every other client (ResolveAddress, Status, every ensure, health results,
+// kill graces) would queue behind it. So it runs off the owner
+// (requestInstalledVerify), and the instance waits for its answer here,
+// before admission: queued, its state untouched, no error recorded, nothing
+// evicted. The answer re-asks it (handleInstalledVerified), and that ask runs
+// the entry-point check again in the turn that starts the process. Like the
+// WSL UID wait it is held back rather than decided (decidedTurn 0).
+//
+// changedAfterVerify: the ask comes from a successful check's wake
+// (specState.verifiedOK) and the entry point is no longer the file that
+// check saw (ErrEntrypointChanged; a result that merely aged does not
+// count). One more check is asked, and a second such change in a row
+// refuses the start, so an entry point that keeps changing cannot keep the
+// instance verifying forever.
+//
+// A BURST instance does not wait (as in heldForWSLUID): it is refused at once
+// with ErrInstanceNoCapacity, and the verification is started all the same,
+// so the gateway's next attempt finds the cache warm.
+func (o *owner) heldForInstalledVerify(st *specState, specID string, changedAfterVerify bool) bool {
+	if changedAfterVerify {
+		if st.verifyRetried {
+			st.verifyRetried = false
+			slog.Warn("runtime: installed entry point changed again right after its verification; refusing the start", "spec", specID)
+			return false
+		}
+		st.verifyRetried = true
+	}
+	o.requestInstalledVerify(st.spec)
+	if st.burst() {
+		slog.Debug("runtime: burst instance refused: its installed binary needs verification", "spec", specID)
+		o.failPending(st, ErrInstanceNoCapacity)
+		return true
+	}
+	st.waitingOnVerify = true
+	st.decidedTurn = 0
+	slog.Debug("runtime: instance waits for the verification of its installed binary", "spec", specID)
 	return true
 }
 
@@ -6624,7 +6737,7 @@ func (o *owner) loadedModels() []string {
 func (o *owner) binariesInUse() []string {
 	seen := map[string]struct{}{}
 	for _, st := range o.specs {
-		if st.spec.IsWSL() || st.spec.Binary == "" {
+		if st.spec.Binary == "" {
 			continue
 		}
 		switch {
@@ -6632,7 +6745,7 @@ func (o *owner) binariesInUse() []string {
 		case st.state == StateStopped, st.state == StateStartFailed, st.state == StateCrashed, st.state == StateNotPermitted:
 			continue
 		}
-		seen[st.spec.Binary] = struct{}{}
+		seen[installedVerifyKey(st.spec)] = struct{}{}
 	}
 	out := make([]string, 0, len(seen))
 	for b := range seen {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"op-ai-server-agent/internal/config"
 	"op-ai-server-agent/internal/install"
@@ -56,7 +57,7 @@ func newInstalledEnv(t *testing.T) installedEnv {
 	if err := os.WriteFile(e.lib, lib, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	e.ledger = install.OpenLedger(filepath.Join(root, "state", "ledger.json"), e.bins, "", t.Logf)
+	e.ledger = install.OpenLedger(filepath.Join(root, "state", "ledger.json"), install.LedgerDirs{Binaries: e.bins}, t.Logf)
 	err := e.ledger.Add(install.Record{
 		JobID: "job-1", PackageID: "pkg-1", Kind: "binary", Category: "llama", Name: "llama", Version: "b1",
 		Digest: "d", Path: e.pkg, InstalledAt: time.Now(),
@@ -89,6 +90,33 @@ func replaceFile(t *testing.T, path string, data []byte) {
 	}
 }
 
+// permitAsManager is Permit as the runtime manager drives it: Permit makes
+// only the ledger's entry-point check, and a cold answer is followed by the
+// off-loop check and a second Permit (permitAfterWindow).
+func permitAsManager(p runtimectl.LocalPolicy, spec runtimectl.Spec) error {
+	err := p.Permit(spec)
+	if !errors.Is(err, runtimectl.ErrVerificationCold) {
+		return err
+	}
+	return permitAfterWindow(p, spec)
+}
+
+// permitAfterWindow is the start once the last result has aged past the
+// runtime's freshness window (or the first one after a ledger change dropped
+// it): the off-loop check runs first, its failure is the refusal, and only
+// then does Permit decide.
+func permitAfterWindow(p runtimectl.LocalPolicy, spec runtimectl.Spec) error {
+	v := p.InstalledBinaries
+	inst, verr := v.CheckInstalledBinaryWarm(spec.Binary)
+	if inst && errors.Is(verr, install.ErrVerificationCold) {
+		inst, verr = v.VerifyInstalledBinary(spec.Binary)
+	}
+	if inst && verr != nil {
+		return runtimectl.InstalledVerifyRefusal(verr)
+	}
+	return p.Permit(spec)
+}
+
 // mustRefuseInstalled asserts the verification refusal for class and that it
 // names no path.
 func mustRefuseInstalled(t *testing.T, e installedEnv, err error, class string) {
@@ -109,8 +137,16 @@ func TestPermitInstalledBinaryWithEmptyAllowlist(t *testing.T) {
 	if p.InstalledBinaries == nil {
 		t.Fatal("opt-in on with an install binaries dir and a ledger: no verifier wired")
 	}
-	if err := p.Permit(runtimectl.Spec{Binary: e.exe}); err != nil {
+	// The first start has no result: Permit checks only the entry point and
+	// asks for the off-loop check, after which it permits on the result.
+	if err := p.Permit(runtimectl.Spec{Binary: e.exe}); !errors.Is(err, runtimectl.ErrVerificationCold) {
+		t.Fatalf("cold cache: Permit = %v, want ErrVerificationCold", err)
+	}
+	if err := permitAsManager(p, runtimectl.Spec{Binary: e.exe}); err != nil {
 		t.Fatalf("verified installed binary, empty allowlist: %v", err)
+	}
+	if err := p.Permit(runtimectl.Spec{Binary: e.exe}); err != nil {
+		t.Fatalf("fresh result: %v", err)
 	}
 }
 
@@ -158,25 +194,34 @@ func TestPermitRefusesInstalledPackageWithSwappedLibrary(t *testing.T) {
 	t.Run("swapped", func(t *testing.T) {
 		e := newInstalledEnv(t)
 		p := e.policy(true)
-		if err := p.Permit(runtimectl.Spec{Binary: e.exe}); err != nil { // warms the cache
+		if err := permitAsManager(p, runtimectl.Spec{Binary: e.exe}); err != nil { // warms the cache
 			t.Fatal(err)
 		}
 		replaceFile(t, e.lib, []byte("libggml-EVIL!")) // same size as the original
-		mustRefuseInstalled(t, e, p.Permit(runtimectl.Spec{Binary: e.exe}), "file changed")
+		// Inside the freshness window the loop checks the entry point only
+		// (spec 5.5): the swap is the next off-loop check's to catch.
+		if err := p.Permit(runtimectl.Spec{Binary: e.exe}); err != nil {
+			t.Fatalf("swapped library inside the window: Permit = %v, want nil (entry point unchanged)", err)
+		}
+		mustRefuseInstalled(t, e, permitAfterWindow(p, runtimectl.Spec{Binary: e.exe}), "file changed")
+		// The failed check dropped the result: the next start checks again.
+		if err := p.Permit(runtimectl.Spec{Binary: e.exe}); !errors.Is(err, runtimectl.ErrVerificationCold) {
+			t.Fatalf("after the failed check: Permit = %v, want ErrVerificationCold", err)
+		}
 	})
 	t.Run("missing", func(t *testing.T) {
 		e := newInstalledEnv(t)
 		if err := os.Remove(e.lib); err != nil {
 			t.Fatal(err)
 		}
-		mustRefuseInstalled(t, e, e.policy(true).Permit(runtimectl.Spec{Binary: e.exe}), "file missing")
+		mustRefuseInstalled(t, e, permitAsManager(e.policy(true), runtimectl.Spec{Binary: e.exe}), "file missing")
 	})
 	t.Run("planted", func(t *testing.T) {
 		e := newInstalledEnv(t)
 		if err := os.WriteFile(filepath.Join(e.pkg, "libggml-cuda.so"), []byte("planted"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		mustRefuseInstalled(t, e, e.policy(true).Permit(runtimectl.Spec{Binary: e.exe}), "unexpected file")
+		mustRefuseInstalled(t, e, permitAsManager(e.policy(true), runtimectl.Spec{Binary: e.exe}), "unexpected file")
 	})
 }
 
@@ -211,13 +256,15 @@ func TestPermitNonLedgerBinaryUnderInstallDirRefused(t *testing.T) {
 	}
 }
 
-// TestPermitCacheMissesOnInodeChange pins the hash cache as Permit sees it on
-// Unix: warm starts pass, and any change to a package file's inode -- here a
-// chmod, which moves its change time but neither its size nor its mtime --
-// misses the cache, so the file is hashed again (and, unreadable, reported
+// TestPermitCacheMissesOnInodeChange pins the hash cache as the start path
+// sees it on Unix: after a prewarm the off-loop warm check passes without
+// hashing and the starts after it pass on the entry-point check alone; any
+// change to a package file's inode -- here a chmod, which moves its change
+// time but neither its size nor its mtime -- misses the cache, so the next
+// off-loop check hashes the file again (and, unreadable, reports it
 // changed). An in-place rewrite with the mtime set back is caught the same
-// way. That a warm start costs stats and no hashing is pinned by the
-// ledger's own TestVerifyUsesCacheWithoutRehash (it counts the hashes).
+// way. That the warm check hashes nothing is pinned by the ledger's own
+// TestCheckInstalledBinaryWarm (it counts the hashes).
 func TestPermitCacheMissesOnInodeChange(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("needs POSIX permissions enforced (non-root) and a change time in the cache key")
@@ -225,6 +272,9 @@ func TestPermitCacheMissesOnInodeChange(t *testing.T) {
 	e := newInstalledEnv(t)
 	e.ledger.Prewarm(context.Background())
 	p := e.policy(true)
+	if inst, err := e.ledger.CheckInstalledBinaryWarm(e.exe); !inst || err != nil {
+		t.Fatalf("warm check after a prewarm: %v %v", inst, err)
+	}
 	for i := 0; i < 3; i++ {
 		if err := p.Permit(runtimectl.Spec{Binary: e.exe}); err != nil {
 			t.Fatalf("start %d with a warm cache: %v", i, err)
@@ -242,11 +292,14 @@ func TestPermitCacheMissesOnInodeChange(t *testing.T) {
 	if after, err := os.Lstat(e.lib); err != nil || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
 		t.Fatalf("setup: chmod must keep size and mtime: %v", err)
 	}
-	mustRefuseInstalled(t, e, p.Permit(runtimectl.Spec{Binary: e.exe}), "file changed")
+	if _, err := e.ledger.CheckInstalledBinaryWarm(e.exe); !errors.Is(err, install.ErrVerificationCold) {
+		t.Fatalf("chmod: warm check = %v, want ErrVerificationCold", err)
+	}
+	mustRefuseInstalled(t, e, permitAfterWindow(p, runtimectl.Spec{Binary: e.exe}), "file changed")
 	if err := os.Chmod(e.lib, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Permit(runtimectl.Spec{Binary: e.exe}); err != nil {
+	if err := permitAsManager(p, runtimectl.Spec{Binary: e.exe}); err != nil {
 		t.Fatalf("readable again: %v", err)
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -263,7 +316,7 @@ func TestPermitCacheMissesOnInodeChange(t *testing.T) {
 	if err := os.Chtimes(e.lib, before.ModTime(), before.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	mustRefuseInstalled(t, e, p.Permit(runtimectl.Spec{Binary: e.exe}), "file changed")
+	mustRefuseInstalled(t, e, permitAfterWindow(p, runtimectl.Spec{Binary: e.exe}), "file changed")
 }
 
 // TestPermitInstalledBinaryWorkDirRules pins R2/R3 for a verified installed
@@ -273,7 +326,7 @@ func TestPermitInstalledBinaryWorkDirRules(t *testing.T) {
 	e := newInstalledEnv(t)
 	p := e.policy(true)
 	p.AllowedDirs = []string{filepath.Join(e.root, "work")}
-	if err := p.Permit(runtimectl.Spec{Binary: e.exe}); err != nil {
+	if err := permitAsManager(p, runtimectl.Spec{Binary: e.exe}); err != nil {
 		t.Fatalf("empty work_dir: %v", err)
 	}
 	if err := p.Permit(runtimectl.Spec{Binary: e.exe, WorkDir: e.pkg}); err == nil {
@@ -288,5 +341,5 @@ func TestPermitInstalledBinaryWorkDirRules(t *testing.T) {
 	}
 	// A failed verification refuses before any work_dir rule.
 	replaceFile(t, e.lib, []byte("libggml-EVIL!"))
-	mustRefuseInstalled(t, e, p.Permit(runtimectl.Spec{Binary: e.exe}), "file changed")
+	mustRefuseInstalled(t, e, permitAfterWindow(p, runtimectl.Spec{Binary: e.exe, WorkDir: e.pkg}), "file changed")
 }

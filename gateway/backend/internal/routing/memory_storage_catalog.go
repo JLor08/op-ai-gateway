@@ -71,7 +71,7 @@ func (m *MemoryStore) StoragePackagesByServer(_ context.Context, serverID string
 	return out, nil
 }
 
-func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, files []StoragePackageFile, entriesJSON string, sizeBytes, unpackedBytes int64) error {
+func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, c StoragePackageContent) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.storagePackages[id]
@@ -79,8 +79,9 @@ func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, files
 		return ErrStoragePackageNotFound
 	}
 	p.State, p.Error = StoragePackageReady, ""
-	p.Files = sortStorageFiles(files)
-	p.EntriesJSON, p.SizeBytes, p.UnpackedBytes = entriesJSON, sizeBytes, unpackedBytes
+	p.Files = sortStorageFiles(c.Files)
+	p.EntriesJSON, p.SizeBytes, p.UnpackedBytes = c.EntriesJSON, c.SizeBytes, c.UnpackedBytes
+	p.DescriptorJSON, p.Platform = c.DescriptorJSON, c.Platform
 	p.UpdatedAt = time.Now().UTC()
 	m.storagePackages[id] = p
 	return nil
@@ -115,6 +116,7 @@ func (m *MemoryStore) CreateStorageJob(_ context.Context, job StorageJob) error 
 	if _, ok := m.storageJobs[job.ID]; ok {
 		return storeerr.ErrConflict
 	}
+	job.InstallTarget = StorageJobInstallTarget(job.InstallTarget)
 	m.storageJobs[job.ID] = cloneStorageJob(job)
 	return nil
 }
@@ -146,9 +148,13 @@ func (m *MemoryStore) StartStorageJob(_ context.Context, id string, at time.Time
 	return nil
 }
 
-func (m *MemoryStore) FinishStorageJob(_ context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error {
-	if !IsTerminalStorageJobState(state) {
-		return fmt.Errorf("finish storage job: %q is not a terminal state", state)
+func (m *MemoryStore) FinishStorageJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error {
+	return m.FinishStorageCopyJob(ctx, id, StorageJobOutcome{State: state, At: at, ErrorCode: errCode, ErrorMessage: errMsg, ResultJSON: resultJSON})
+}
+
+func (m *MemoryStore) FinishStorageCopyJob(_ context.Context, id string, out StorageJobOutcome) error {
+	if !IsTerminalStorageJobState(out.State) {
+		return fmt.Errorf("finish storage job: %q is not a terminal state", out.State)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -159,8 +165,10 @@ func (m *MemoryStore) FinishStorageJob(_ context.Context, id, state string, at t
 	if IsTerminalStorageJobState(j.State) {
 		return ErrStorageJobFinished
 	}
-	j.State, j.FinishedAt = state, &at
-	j.ErrorCode, j.ErrorMessage, j.ResultJSON = errCode, errMsg, resultJSON
+	at := out.At
+	j.State, j.FinishedAt = out.State, &at
+	j.ErrorCode, j.ErrorMessage, j.ResultJSON = out.ErrorCode, out.ErrorMessage, out.ResultJSON
+	j.ScriptLog, j.SnapshotDigest = out.ScriptLog, out.SnapshotDigest
 	j.SecretSealed = ""
 	m.storageJobs[id] = cloneStorageJob(j)
 	return nil
@@ -322,7 +330,8 @@ func (m *MemoryStore) deleteStorageForServerLocked(serverID string) {
 }
 
 // ReplaceInstalledPackages mirrors the SQL transaction: the server's rows
-// become exactly pkgs (a repeated install job id keeps the last row).
+// become exactly pkgs (a repeated install job id keeps the last row; an empty
+// target is stored as native, times in UTC).
 func (m *MemoryStore) ReplaceInstalledPackages(_ context.Context, serverID string, pkgs []InstalledPackage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -333,6 +342,11 @@ func (m *MemoryStore) ReplaceInstalledPackages(_ context.Context, serverID strin
 	for _, p := range pkgs {
 		p.ServerID = serverID
 		p.InstalledAt = p.InstalledAt.UTC()
+		p.Target = StorageJobInstallTarget(p.Target)
+		if p.VerifiedAt != nil {
+			at := p.VerifiedAt.UTC()
+			p.VerifiedAt = &at
+		}
 		next[p.InstallJobID] = p
 	}
 	m.installedPackages[serverID] = next
@@ -345,6 +359,10 @@ func (m *MemoryStore) InstalledPackages(_ context.Context, serverID string) ([]I
 	defer m.mu.RUnlock()
 	out := make([]InstalledPackage, 0, len(m.installedPackages[serverID]))
 	for _, p := range m.installedPackages[serverID] {
+		if p.VerifiedAt != nil {
+			at := *p.VerifiedAt // the caller must not alias the stored time
+			p.VerifiedAt = &at
+		}
 		out = append(out, p)
 	}
 	SortInstalledPackages(out)

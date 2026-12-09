@@ -60,6 +60,16 @@ func Free(path string) (uint64, error) {
 	return u.Free, nil
 }
 
+// Usage reports the total and free bytes of the volume holding path (free
+// as Free reports it).
+func Usage(path string) (total, free uint64, err error) {
+	u, err := disk.Usage(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	return u.Total, u.Free, nil
+}
+
 // SafetyMargin is the headroom kept on top of a job's size: max(1 GiB, 2 %).
 func SafetyMargin(size int64) int64 { return max(1<<30, size/50) }
 
@@ -235,6 +245,17 @@ func (r *Reservations) Reserve(jobID, dir string, bytes int64) error {
 	free, err := bounded(func() (uint64, error) { return r.free(dir) })
 	if err != nil {
 		return err
+	}
+	return r.ReserveFree(jobID, vol, free, bytes)
+}
+
+// ReserveFree is Reserve with the volume and its free space already known
+// (looked up by the caller, e.g. through a call it bounds and observes
+// itself): the same check against the other jobs' reservations on vol, and
+// the same claim.
+func (r *Reservations) ReserveFree(jobID, vol string, free uint64, bytes int64) error {
+	if bytes < 0 {
+		return fmt.Errorf("diskspace: negative reservation %d", bytes)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

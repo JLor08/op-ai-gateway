@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InstalledPackagesSection } from './InstalledPackagesSection';
 import { messages } from '../i18n';
+import { formatDate } from './shared/format';
 import { PortalApiError } from '../api';
 import type { InstalledPackage, InstalledPackages, StorageJob } from '../api';
 
@@ -25,6 +26,10 @@ const pkg = (over: Partial<InstalledPackage> = {}): InstalledPackage => ({
   files: 3,
   bytes: 2048,
   installed_at: '2026-12-01T10:00:00Z',
+  target: 'native',
+  snapshot_digest: '',
+  install_snapshot_digest: '',
+  state_changed: false,
   ...over,
 });
 
@@ -240,5 +245,90 @@ describe('InstalledPackagesSection', () => {
     });
     expect(await screen.findByText(t.installedPackagesDisk('40.0 GiB', '100.0 GiB'))).toBeTruthy();
     expect(screen.getAllByTestId('installed-disk')).toHaveLength(1);
+  });
+  it('shows the install target of each package', async () => {
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({
+          packages: [
+            pkg(),
+            pkg({ install_job_id: 'ij2', target: 'wsl:Ubuntu-24.04', path: '/opt/ai/binaries/x' }),
+          ],
+        }),
+      ),
+    });
+    const native = await screen.findByTestId('installed-ij1');
+    expect(within(native).getByText(t.installedPackagesTargetNative)).toBeInTheDocument();
+    const wsl = screen.getByTestId('installed-ij2');
+    expect(within(wsl).getByText('WSL Ubuntu-24.04')).toBeInTheDocument();
+    expect(screen.getByText(t.installedPackagesColTarget)).toBeInTheDocument();
+    expect(screen.queryByText(t.installedPackagesStateChanged)).toBeNull();
+  });
+
+  it('marks a package whose verification failed, with the class and since when in its tooltip', async () => {
+    const at = '2026-12-05T08:00:00Z';
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({
+          packages: [
+            pkg({
+              snapshot_digest: 'aa',
+              install_snapshot_digest: 'aa',
+              state_changed: true,
+              verification: { state: 'failed', class: 'file changed', at },
+            }),
+          ],
+        }),
+      ),
+    });
+    const marker = await screen.findByText(t.installedPackagesStateChanged);
+    fireEvent.mouseOver(marker);
+    const tip = await screen.findByRole('tooltip');
+    expect(tip).toHaveTextContent(
+      t.installedPackagesVerificationFailed(
+        t.installedPackagesVerifyClassFileChanged,
+        formatDate(at, ''),
+      ),
+    );
+    expect(tip).not.toHaveTextContent(t.installedPackagesStateDiffers);
+  });
+
+  it('says that the state differs from the install when the digests differ', async () => {
+    const at = '2026-12-05T08:00:00Z';
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({
+          packages: [
+            pkg({
+              snapshot_digest: 'bb',
+              install_snapshot_digest: 'aa',
+              state_changed: true,
+              verification: { state: 'ok', at },
+            }),
+          ],
+        }),
+      ),
+    });
+    fireEvent.mouseOver(await screen.findByText(t.installedPackagesStateChanged));
+    const tip = await screen.findByRole('tooltip');
+    expect(tip).toHaveTextContent(t.installedPackagesStateDiffers);
+    expect(tip).toHaveTextContent(t.installedPackagesVerificationOk(formatDate(at, '')));
+  });
+
+  it('shows an unknown verification class as sent', async () => {
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({
+          packages: [
+            pkg({
+              state_changed: true,
+              verification: { state: 'failed', class: 'brand new', at: '2026-12-05T08:00:00Z' },
+            }),
+          ],
+        }),
+      ),
+    });
+    fireEvent.mouseOver(await screen.findByText(t.installedPackagesStateChanged));
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('brand new');
   });
 });

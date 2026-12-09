@@ -16,7 +16,13 @@ import {
   Stack,
   Typography,
 } from '@mui/material';
-import type { CopyJobResult, CopyTarget, StoragePackage } from '../api';
+import {
+  COPY_TARGET_NATIVE,
+  type CopyJobResult,
+  type CopyTarget,
+  type CopyTargetRef,
+  type StoragePackage,
+} from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatPortalError } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
@@ -34,6 +40,18 @@ export type CopyPackageDialogProps = Readonly<{
 
 type Phase = 'loading' | 'choose' | 'sending' | 'done';
 
+// A copy target's key: the server id for native (also when empty), else
+// "<server id>-<target>". It keys the rows, the choice and the results.
+function targetKey(serverId: string, target: string): string {
+  return target === '' || target === COPY_TARGET_NATIVE ? serverId : `${serverId}-${target}`;
+}
+
+// A row's label: the server's name, and for a WSL target its distro.
+function targetName(target: CopyTarget): string {
+  const native = target.target === '' || target.target === COPY_TARGET_NATIVE;
+  return native ? target.name : `${target.name} · WSL ${target.target_label}`;
+}
+
 function FitInfo({ target, t }: Readonly<{ target: CopyTarget; t: Translation }>) {
   if (target.fits === undefined) {
     // The space of the target is not known: only the requirement is shown.
@@ -48,7 +66,7 @@ function FitInfo({ target, t }: Readonly<{ target: CopyTarget; t: Translation }>
       variant="caption"
       component="div"
       color={target.fits ? 'success.main' : 'error'}
-      data-testid={`copy-fit-${target.server_id}`}
+      data-testid={`copy-fit-${targetKey(target.server_id, target.target)}`}
     >
       {target.fits ? t.copyDialogFits : t.copyDialogDoesNotFit} · {t.copyDialogFree}:{' '}
       {formatBytes(target.free_bytes ?? 0)} · {t.copyDialogRequired}:{' '}
@@ -110,15 +128,21 @@ export function CopyPackageDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, api, serverId, pkg.id]);
 
-  const toggle = (id: string) =>
-    setChosen((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const toggle = (key: string) =>
+    setChosen((prev) => (prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]));
 
   const start = async () => {
     setError('');
     setPhase('sending');
     const mine = generation.current;
     try {
-      const done = await api.createCopyJobs(serverId, pkg.id, chosen);
+      // The chosen keys in the order they were picked, as target references.
+      const refs: CopyTargetRef[] = [];
+      for (const key of chosen) {
+        const row = targets.find((x) => targetKey(x.server_id, x.target) === key);
+        if (row) refs.push({ server_id: row.server_id, target: row.target || COPY_TARGET_NATIVE });
+      }
+      const done = await api.createCopyJobs(serverId, pkg.id, refs);
       // The copies were queued whether or not the dialog is still open.
       onDone();
       if (mine !== generation.current) return;
@@ -131,7 +155,11 @@ export function CopyPackageDialog({
     }
   };
 
-  const nameOf = (id: string) => targets.find((x) => x.server_id === id)?.name ?? id;
+  const nameOf = (r: CopyJobResult) => {
+    const key = targetKey(r.target_server_id, r.target);
+    const row = targets.find((x) => targetKey(x.server_id, x.target) === key);
+    return row ? targetName(row) : key;
+  };
 
   return (
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
@@ -154,26 +182,39 @@ export function CopyPackageDialog({
               <Typography variant="body2">{t.copyDialogNoTargets}</Typography>
             )}
             <Stack spacing={1}>
-              {targets.map((target) => (
-                <Box key={target.server_id} data-testid={`copy-target-${target.server_id}`}>
-                  <FormControlLabel
-                    control={
-                      <Checkbox
-                        checked={chosen.includes(target.server_id)}
-                        disabled={!target.eligible || phase === 'sending'}
-                        onChange={() => toggle(target.server_id)}
-                      />
-                    }
-                    label={target.name}
-                  />
-                  <FitInfo target={target} t={t} />
-                  {!target.eligible && target.reason && (
-                    <Typography variant="caption" color="text.secondary" component="div">
-                      {formatChatRunErrorCode(target.reason, t)}
-                    </Typography>
-                  )}
-                </Box>
-              ))}
+              {targets.map((target) => {
+                const key = targetKey(target.server_id, target.target);
+                return (
+                  <Box key={key} data-testid={`copy-target-${key}`}>
+                    <FormControlLabel
+                      control={
+                        <Checkbox
+                          checked={chosen.includes(key)}
+                          disabled={!target.eligible || phase === 'sending'}
+                          onChange={() => toggle(key)}
+                        />
+                      }
+                      label={targetName(target)}
+                    />
+                    <FitInfo target={target} t={t} />
+                    {target.platform_warning && (
+                      <Typography variant="caption" color="warning.main" component="div">
+                        {t.copyDialogPlatformWarning}
+                      </Typography>
+                    )}
+                    {target.eligible && target.distro_stopped && (
+                      <Typography variant="caption" color="text.secondary" component="div">
+                        {t.copyDialogDistroStopped}
+                      </Typography>
+                    )}
+                    {!target.eligible && target.reason && (
+                      <Typography variant="caption" color="text.secondary" component="div">
+                        {formatChatRunErrorCode(target.reason, t)}
+                      </Typography>
+                    )}
+                  </Box>
+                );
+              })}
             </Stack>
           </>
         )}
@@ -182,11 +223,11 @@ export function CopyPackageDialog({
             <Typography variant="subtitle2">{t.copyDialogResults}</Typography>
             {results.map((r) => (
               <Alert
-                key={r.target_server_id}
+                key={targetKey(r.target_server_id, r.target)}
                 severity={r.job ? 'success' : 'error'}
-                data-testid={`copy-result-${r.target_server_id}`}
+                data-testid={`copy-result-${targetKey(r.target_server_id, r.target)}`}
               >
-                {nameOf(r.target_server_id)}:{' '}
+                {nameOf(r)}:{' '}
                 {r.job ? t.copyDialogQueued : formatChatRunErrorCode(r.error_code ?? '', t)}
               </Alert>
             ))}

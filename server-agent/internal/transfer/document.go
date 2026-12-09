@@ -17,6 +17,7 @@ package transfer
 
 import (
 	"encoding/json"
+	"op-ai-server-agent/internal/pkgfmt"
 	"time"
 )
 
@@ -32,9 +33,12 @@ const (
 	PhaseVerifying    = "verifying"
 	PhaseExtracting   = "extracting"
 	PhaseInstalling   = "installing"
-	PhaseDone         = "done"
-	PhaseFailed       = "failed"
-	PhaseCancelled    = "cancelled"
+	// PhaseScripting: a binary package's install script runs at its final
+	// path (after installing, before done).
+	PhaseScripting = "scripting"
+	PhaseDone      = "done"
+	PhaseFailed    = "failed"
+	PhaseCancelled = "cancelled"
 )
 
 // Document is the whole desired state for one agent. Storage is present for a
@@ -96,6 +100,9 @@ type CopyJob struct {
 	Source        SourceEndpoint  `json:"source"`
 	Secret        string          `json:"secret"`
 	ExpiresAt     time.Time       `json:"expires_at"`
+	// Target is where the package is installed: "" or "native" on this
+	// host, "wsl:<distro>" in one of its WSL install roots.
+	Target string `json:"target,omitempty"`
 }
 
 // SourceEndpoint is where the storage server's listener is reached.
@@ -184,15 +191,26 @@ type JobReport struct {
 	ErrorCode    string     `json:"error_code,omitempty"`
 	ErrorMessage string     `json:"error_message,omitempty"`
 	Result       *JobResult `json:"result,omitempty"`
+	// ScriptLog is the tail (at most 16 KiB of UTF-8) of a scripted install's
+	// stdout and stderr, sent with every report while the script runs and
+	// with the job's outcome. It is the one free-text field of a report.
+	ScriptLog string `json:"script_log,omitempty"`
 }
 
 // JobResult is what a finished job produced. Entries is the marshalled
-// []pkgfmt.Entry of an archive, so this package stays independent of pkgfmt.
+// []pkgfmt.Entry of an archive, carried raw (this package passes it through
+// and never reads it); Descriptor is typed, so this package imports pkgfmt
+// for it.
 type JobResult struct {
 	Files         []FileSpec      `json:"files,omitempty"`
 	Entries       json.RawMessage `json:"entries,omitempty"`
 	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
 	Path          string          `json:"path,omitempty"`
+	// Descriptor is the op-package.json of a binary archive that has one.
+	Descriptor *pkgfmt.Descriptor `json:"descriptor,omitempty"`
+	// SnapshotDigest is the digest over the sealed tree of a scripted
+	// install (the install ledger's snapshot of it).
+	SnapshotDigest string `json:"snapshot_digest,omitempty"`
 }
 
 // HFListResult is the outcome of one HFListRequest.

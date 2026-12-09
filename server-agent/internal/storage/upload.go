@@ -338,7 +338,7 @@ func validExpectedSHA256(files []transfer.FileSpec, expected map[string]string) 
 		known[f.RelPath] = struct{}{}
 	}
 	for rel, h := range expected {
-		if _, ok := known[rel]; !ok || (h != "" && !validHexSHA256(h)) {
+		if _, ok := known[rel]; !ok || (h != "" && !pkgfmt.ValidSHA256(h)) {
 			return false
 		}
 	}
@@ -369,19 +369,6 @@ func checkRelPaths(rels []string) string {
 		}
 	}
 	return ""
-}
-
-// validHexSHA256 reports whether h is 64 lowercase hex digits.
-func validHexSHA256(h string) bool {
-	if len(h) != 2*sha256.Size {
-		return false
-	}
-	for i := 0; i < len(h); i++ {
-		if c := h[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 // restoreStaging creates the staging directory and reads every file's

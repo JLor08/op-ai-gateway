@@ -214,7 +214,7 @@ func checkHFFile(f transfer.HFFileSpec) string {
 		return "invalid file size"
 	}
 	if f.LFSSHA256 != "" {
-		if !validHexSHA256(f.LFSSHA256) {
+		if !pkgfmt.ValidSHA256(f.LFSSHA256) {
 			return "invalid LFS SHA-256"
 		}
 	} else if !hfBlobIDRE.MatchString(f.BlobID) {

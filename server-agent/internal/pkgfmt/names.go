@@ -21,6 +21,14 @@ const (
 	FormatTarGz = "tar.gz"
 )
 
+// Package platforms of an op-package.json descriptor.
+const (
+	PlatformLinuxX8664   = "linux-x86_64"
+	PlatformLinuxAarch64 = "linux-aarch64"
+	PlatformDarwinArm64  = "darwin-arm64"
+	PlatformWindowsX8664 = "windows-x86_64"
+)
+
 // Categories are the model categories of the catalog.
 var Categories = []string{"chat", "embedding", "reranker", "image", "asr", "tts", "other"}
 

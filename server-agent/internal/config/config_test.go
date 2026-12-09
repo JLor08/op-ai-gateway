@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"op-ai-server-agent/internal/collector"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1524,6 +1527,9 @@ func TestGeneratedAgentConfigLoadsToDocumentedDefaults(t *testing.T) {
 	if cfg.Verbose {
 		t.Error("Verbose = true, want false")
 	}
+	if cfg.InstallAllowScripts || cfg.InstallScriptTimeout != 2*time.Hour {
+		t.Errorf("InstallAllowScripts/InstallScriptTimeout = %v/%v, want false/2h", cfg.InstallAllowScripts, cfg.InstallScriptTimeout)
+	}
 }
 
 // TestGeneratedAgentConfigFixtureHonoursAnExplicitRouterBind is the other half
@@ -2800,6 +2806,173 @@ func TestLedgerPathMustBeAbsoluteWithInstallDir(t *testing.T) {
 		c.InstallBinariesDir = filepath.Join(root, "state")
 		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "lies inside install_binaries_dir") {
 			t.Fatalf("case-folded: %v", err)
+		}
+	}
+}
+
+// TestInstallScriptSettings pins install_allow_scripts (env > file >
+// default false, no flag form) and install_script_timeout (env > file >
+// default 2h, range 1m..24h, an unparsable or out-of-range value fails
+// startup).
+func TestInstallScriptSettings(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noenv := func(string) string { return "" }
+	envOf := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+
+	cfg, err := Load(base, noenv)
+	if err != nil || cfg.InstallAllowScripts || cfg.InstallScriptTimeout != 2*time.Hour {
+		t.Fatalf("defaults = %v / %v (err %v), want false / 2h", cfg.InstallAllowScripts, cfg.InstallScriptTimeout, err)
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","install_allow_scripts":true,"install_script_timeout":"90m"}`)
+	cfg, err = Load([]string{"-config", path}, noenv)
+	if err != nil || !cfg.InstallAllowScripts || cfg.InstallScriptTimeout != 90*time.Minute {
+		t.Fatalf("file = %v / %v (err %v), want true / 90m", cfg.InstallAllowScripts, cfg.InstallScriptTimeout, err)
+	}
+	cfg, err = Load([]string{"-config", path}, envOf(map[string]string{
+		"OP_AGENT_INSTALL_ALLOW_SCRIPTS":  "false",
+		"OP_AGENT_INSTALL_SCRIPT_TIMEOUT": "3h",
+	}))
+	if err != nil || cfg.InstallAllowScripts || cfg.InstallScriptTimeout != 3*time.Hour {
+		t.Fatalf("env over file = %v / %v (err %v), want false / 3h", cfg.InstallAllowScripts, cfg.InstallScriptTimeout, err)
+	}
+	for _, bad := range []string{"30s", "59s", "24h1s", "48h", "soon", "-1h", "0"} {
+		if _, err := Load(base, envOf(map[string]string{"OP_AGENT_INSTALL_SCRIPT_TIMEOUT": bad})); err == nil {
+			t.Errorf("install_script_timeout %q was accepted, want a startup error", bad)
+		}
+	}
+	for _, ok := range []string{"1m", "24h"} {
+		if _, err := Load(base, envOf(map[string]string{"OP_AGENT_INSTALL_SCRIPT_TIMEOUT": ok})); err != nil {
+			t.Errorf("install_script_timeout %q refused: %v", ok, err)
+		}
+	}
+	for _, flagForm := range []string{"-install-allow-scripts", "-install-script-timeout=1h"} {
+		if _, err := Load(append(base, flagForm), noenv); err == nil {
+			t.Errorf("flag %s was accepted; the settings are file or environment only", flagForm)
+		}
+	}
+}
+
+// TestWSLSettingsValidation pins install_wsl_roots and install_wsl_helpers:
+// lists of wsl://<distro>/<path> entries (env > file, no flag form), at most
+// one per distro, paired root to helper by distro both ways, with
+// runtime_wsl_exe, a non-root runtime_wsl_user and a native install dir
+// required. Every violation is a startup error naming the setting.
+func TestWSLSettingsValidation(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	dir := t.TempDir()
+	good := map[string]string{
+		"OP_AGENT_INSTALL_BINARIES_DIR": filepath.Join(dir, "bin"),
+		"OP_AGENT_RUNTIME_WSL_EXE":      `C:\Program Files\WSL\wsl.exe`,
+		"OP_AGENT_RUNTIME_WSL_USER":     "ai",
+		"OP_AGENT_INSTALL_WSL_ROOTS":    "wsl://Ubuntu-24.04/home/ai/op-install, wsl://Debian/srv/op",
+		"OP_AGENT_INSTALL_WSL_HELPERS":  "wsl://debian/opt/op/op-ai-server-agent,wsl://Ubuntu-24.04/home/ai/bin/op-ai-server-agent",
+	}
+	with := func(changes map[string]string) func(string) string {
+		env := maps.Clone(good)
+		for k, v := range changes {
+			if v == "-" {
+				delete(env, k)
+				continue
+			}
+			env[k] = v
+		}
+		return func(k string) string { return env[k] }
+	}
+	cfg, err := Load(base, with(nil))
+	if err != nil {
+		t.Fatalf("a valid WSL install config was refused: %v", err)
+	}
+	want := []WSLInstallTarget{
+		{Distro: "Ubuntu-24.04", Root: "/home/ai/op-install", Helper: "/home/ai/bin/op-ai-server-agent"},
+		{Distro: "Debian", Root: "/srv/op", Helper: "/opt/op/op-ai-server-agent"},
+	}
+	if got := cfg.InstallWSLTargets(); !slices.Equal(got, want) {
+		t.Fatalf("InstallWSLTargets = %+v, want %+v", got, want)
+	}
+	if cfg, err := Load(base, with(map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "-", "OP_AGENT_INSTALL_WSL_HELPERS": "-", "OP_AGENT_RUNTIME_WSL_USER": "-"})); err != nil || len(cfg.InstallWSLTargets()) != 0 {
+		t.Fatalf("no WSL roots: %v, %+v", err, cfg.InstallWSLTargets())
+	}
+
+	for name, c := range map[string]struct {
+		changes map[string]string
+		setting string
+	}{
+		"malformed root":        {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": `wsl://Ubuntu-24.04\home\ai`}, "install_wsl_roots[0]"},
+		"wrong-case scheme":     {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "WSL://Ubuntu-24.04/home/ai"}, "install_wsl_roots[0]"},
+		"native path":           {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": `C:\op`}, "install_wsl_roots[0]"},
+		"root is /":             {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "wsl://Ubuntu-24.04/,wsl://Debian/srv/op"}, "install_wsl_roots[0]"},
+		"unclean root":          {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "wsl://Ubuntu-24.04/home/ai/../x,wsl://Debian/srv/op"}, "install_wsl_roots[0]"},
+		"trailing slash root":   {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "wsl://Ubuntu-24.04/home/ai/,wsl://Debian/srv/op"}, "install_wsl_roots[0]"},
+		"bad distro":            {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "wsl://-x/home/ai"}, "install_wsl_roots[0]"},
+		"two roots one distro":  {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "wsl://Ubuntu-24.04/a,wsl://ubuntu-24.04/b"}, "install_wsl_roots[1]"},
+		"malformed helper":      {map[string]string{"OP_AGENT_INSTALL_WSL_HELPERS": "wsl://Ubuntu-24.04/home/ai/bin/x,/opt/x"}, "install_wsl_helpers[1]"},
+		"helper is /":           {map[string]string{"OP_AGENT_INSTALL_WSL_HELPERS": "wsl://Ubuntu-24.04/,wsl://Debian/opt/x"}, "install_wsl_helpers[0]"},
+		"two helpers":           {map[string]string{"OP_AGENT_INSTALL_WSL_HELPERS": "wsl://Ubuntu-24.04/a,wsl://Debian/b,wsl://DEBIAN/c"}, "install_wsl_helpers[2]"},
+		"root without helper":   {map[string]string{"OP_AGENT_INSTALL_WSL_HELPERS": "wsl://Ubuntu-24.04/home/ai/bin/x"}, "install_wsl_roots[1]"},
+		"helper without root":   {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "wsl://Debian/srv/op"}, "install_wsl_helpers[1]"},
+		"helpers without roots": {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "-"}, "install_wsl_helpers[0]"},
+		"two unpaired roots":    {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "wsl://A/x,wsl://B/y,wsl://Debian/srv/op", "OP_AGENT_INSTALL_WSL_HELPERS": "wsl://Debian/opt/x"}, "install_wsl_roots[0] "},
+		"two unpaired helpers":  {map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "wsl://Debian/srv/op", "OP_AGENT_INSTALL_WSL_HELPERS": "wsl://A/x,wsl://Debian/opt/x,wsl://B/y"}, "install_wsl_helpers[0] "},
+		"no wsl exe":            {map[string]string{"OP_AGENT_RUNTIME_WSL_EXE": "-"}, "runtime_wsl_exe"},
+		"no wsl user":           {map[string]string{"OP_AGENT_RUNTIME_WSL_USER": "-"}, "runtime_wsl_user"},
+		"root user":             {map[string]string{"OP_AGENT_RUNTIME_WSL_USER": "root"}, "runtime_wsl_user"},
+		"uid 0 user":            {map[string]string{"OP_AGENT_RUNTIME_WSL_USER": "00"}, "runtime_wsl_user"},
+		"no native install dir": {map[string]string{"OP_AGENT_INSTALL_BINARIES_DIR": "-"}, "install_binaries_dir or install_models_dir"},
+	} {
+		if c.setting == "runtime_wsl_exe" && defaultWSLExe() != "" {
+			// On Windows runtime_wsl_exe has a default; an explicitly empty
+			// one cannot be expressed through the environment.
+			continue
+		}
+		_, err := Load(base, with(c.changes))
+		if err == nil {
+			t.Errorf("%s: accepted, want a startup error naming %s", name, c.setting)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.setting) {
+			t.Errorf("%s: error %q does not name %s", name, err, c.setting)
+		}
+	}
+	if _, err := Load(base, with(map[string]string{"OP_AGENT_INSTALL_BINARIES_DIR": "-", "OP_AGENT_INSTALL_MODELS_DIR": filepath.Join(dir, "models")})); err != nil {
+		t.Errorf("a models dir alone stages WSL copies too: %v", err)
+	}
+
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","install_binaries_dir":`+strconv.Quote(filepath.Join(dir, "b2"))+
+		`,"runtime_wsl_exe":"C:\\wsl.exe","runtime_wsl_user":"ai","install_wsl_roots":["wsl://Debian/srv/op"],"install_wsl_helpers":["wsl://Debian/opt/x"]}`)
+	cfg, err = Load([]string{"-config", path}, func(string) string { return "" })
+	if err != nil || !slices.Equal(cfg.InstallWSLTargets(), []WSLInstallTarget{{Distro: "Debian", Root: "/srv/op", Helper: "/opt/x"}}) {
+		t.Fatalf("file form: %+v, %v", cfg.InstallWSLTargets(), err)
+	}
+	cfg, err = Load([]string{"-config", path}, func(k string) string {
+		return map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": "wsl://Debian/srv/env", "OP_AGENT_INSTALL_WSL_HELPERS": "wsl://Debian/opt/env"}[k]
+	})
+	if err != nil || !slices.Equal(cfg.InstallWSLTargets(), []WSLInstallTarget{{Distro: "Debian", Root: "/srv/env", Helper: "/opt/env"}}) {
+		t.Fatalf("env over file: %+v, %v", cfg.InstallWSLTargets(), err)
+	}
+	// At most MaxWSLInstallRoots roots: native plus the roots is the
+	// gateway's cap of nine copy targets.
+	roots := func(n int) (string, string) {
+		var r, h []string
+		for i := range n {
+			r = append(r, fmt.Sprintf("wsl://D%d/srv/op", i))
+			h = append(h, fmt.Sprintf("wsl://D%d/opt/x", i))
+		}
+		return strings.Join(r, ","), strings.Join(h, ",")
+	}
+	r8, h8 := roots(MaxWSLInstallRoots)
+	if cfg, err := Load(base, with(map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": r8, "OP_AGENT_INSTALL_WSL_HELPERS": h8})); err != nil || len(cfg.InstallWSLTargets()) != MaxWSLInstallRoots {
+		t.Errorf("%d roots: %v", MaxWSLInstallRoots, err)
+	}
+	r9, h9 := roots(MaxWSLInstallRoots + 1)
+	if _, err := Load(base, with(map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": r9, "OP_AGENT_INSTALL_WSL_HELPERS": h9})); err == nil ||
+		!strings.Contains(err.Error(), "install_wsl_roots has 9 entries, at most 8") {
+		t.Errorf("9 roots: %v, want a startup error naming the cap", err)
+	}
+	for _, flagForm := range []string{"-install-wsl-roots=wsl://Debian/x", "-install-wsl-helpers=wsl://Debian/x"} {
+		if _, err := Load(append(base, flagForm), func(string) string { return "" }); err == nil {
+			t.Errorf("flag %s was accepted; the settings are file or environment only", flagForm)
 		}
 	}
 }
