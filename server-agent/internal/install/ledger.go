@@ -151,6 +151,13 @@ type Ledger struct {
 	// VerifyInstalledBinary, CheckInstalledBinaryWarm and the local policy's
 	// Permit, treat a marked record as not installed. In memory only; Remove clears it.
 	deleting map[string]struct{}
+	// verif holds the last verification result of each committed snapshot
+	// record (Reverify, and a start's VerifyInstalledBinary); rebuildLocked
+	// prunes it to the committed snapshot records. verifGen counts its
+	// changes: a result that changes only the digest or the time is not
+	// signalled (see storeVerification), so the inventory compares it.
+	verif    map[string]PackageVerification
+	verifGen uint64
 	changed  chan struct{}
 	subs     []chan struct{} // Subscribe's channels, signalled with changed
 }
@@ -224,6 +231,7 @@ func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger
 		reconciled: map[string]ReconcileOutcome{},
 		snapshots:  map[string][]SnapshotEntry{},
 		deleting:   map[string]struct{}{},
+		verif:      map[string]PackageVerification{},
 		changed:    make(chan struct{}, 1),
 	}
 	removeStaleTemps(path)
@@ -811,6 +819,11 @@ func (l *Ledger) rebuildLocked() {
 	for id := range l.snapshots {
 		if _, ok := keep[id]; !ok {
 			delete(l.snapshots, id)
+		}
+	}
+	for id, v := range l.verif {
+		if !l.committedSnapshotLocked(id, v.recordDigest) {
+			delete(l.verif, id)
 		}
 	}
 	l.snapCache.retain(func(k string) bool {
@@ -1415,7 +1428,16 @@ func (l *Ledger) verifyInstalled(path string, hash bool) (installed bool, err er
 		return false, nil // a different file under a name that only folds onto the record
 	}
 	if rec.SnapshotDigest != "" {
-		return true, l.verifySnapshotRecord(rec, hash)
+		if !hash {
+			return true, l.verifySnapshotRecord(context.Background(), rec, false)
+		}
+		// A start's full verification is a re-verification too: it stores
+		// the state, and the digest when the tree verified (a failure stops
+		// at the first difference, so no digest was computed).
+		at := time.Now()
+		err := l.verifySnapshotRecord(context.Background(), rec, true)
+		l.storeVerification(rec, at, err, rec.SnapshotDigest, err == nil)
+		return true, err
 	}
 	if err := l.checkTree(rec); err != nil {
 		return true, err
@@ -1438,8 +1460,9 @@ func (l *Ledger) verifyInstalled(path string, hash bool) (installed bool, err er
 // directory from the binaries dir down to the package is real, and the tree
 // is exactly its snapshot (VerifySnapshot, with the ledger's snapshot hash
 // cache; without hash, a file the cache does not cover is
-// ErrVerificationCold). Hashing happens outside the ledger lock.
-func (l *Ledger) verifySnapshotRecord(rec Record, hash bool) error {
+// ErrVerificationCold). Hashing happens outside the ledger lock. A cancelled
+// ctx stops the walk and returns its error.
+func (l *Ledger) verifySnapshotRecord(ctx context.Context, rec Record, hash bool) error {
 	l.mu.Lock()
 	snap, ok := l.snapshots[rec.JobID]
 	l.mu.Unlock()
@@ -1449,7 +1472,7 @@ func (l *Ledger) verifySnapshotRecord(rec Record, hash bool) error {
 	if err := l.checkPackageDirs(rec); err != nil {
 		return err
 	}
-	return verifySnapshot(rec.Path, snap, l.snapCache, hash)
+	return verifySnapshot(ctx, rec.Path, snap, l.snapCache, hash)
 }
 
 // sameDirs reports whether every directory on the way from the binaries dir
@@ -1523,8 +1546,7 @@ func sameDirComponents(pa, ra string, pparts, rparts []string) (same bool, err e
 // files into the file cache, a snapshot record's tree, verified against its
 // snapshot, into the snapshot cache. Model records are never hashed here:
 // nothing consults them. Failures are ignored; verification reports them. A
-// cancelled ctx stops it between files (between trees for a snapshot
-// record).
+// cancelled ctx stops it between files.
 func (l *Ledger) Prewarm(ctx context.Context) {
 	for _, rec := range l.Records() {
 		if rec.Kind != pkgfmt.KindBinary {
@@ -1534,7 +1556,7 @@ func (l *Ledger) Prewarm(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			_ = l.verifySnapshotRecord(rec, true)
+			_ = l.verifySnapshotRecord(ctx, rec, true)
 			continue
 		}
 		for _, f := range rec.Files {
@@ -1544,6 +1566,174 @@ func (l *Ledger) Prewarm(ctx context.Context) {
 			_ = l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, true, nil)
 		}
 	}
+}
+
+// Verification states of PackageVerification.
+const (
+	VerificationOK     = "ok"
+	VerificationFailed = "failed"
+)
+
+// TargetNative is the inventory's Target of a package on the agent's own host.
+const TargetNative = "native"
+
+// verificationClassOther is the class of a failure outside
+// verificationClasses.
+const verificationClassOther = "verification error"
+
+// verificationClasses are the failure classes a verification result may
+// name: the same allowlist as the runtime's refusal message
+// (installedReasonClasses), so neither ever carries a verifier's own wording,
+// which could hold a path.
+var verificationClasses = map[string]bool{"file missing": true, "file changed": true, "unexpected file": true, "link changed": true}
+
+// verificationClass maps a verification failure to its allowlisted class,
+// anything else to "verification error".
+func verificationClass(err error) string {
+	var rc interface{ ReasonClass() string }
+	if errors.As(err, &rc) && verificationClasses[rc.ReasonClass()] {
+		return rc.ReasonClass()
+	}
+	return verificationClassOther
+}
+
+// PackageVerification is the last verification result of a committed
+// snapshot record: State (VerificationOK or VerificationFailed), the failure
+// Class (verificationClasses or "verification error"; empty when ok), the
+// snapshot Digest recomputed from the tree on disk (empty when the tree could
+// not be read as a snapshot) and the time the check began.
+type PackageVerification struct {
+	State  string
+	Class  string
+	Digest string
+	At     time.Time
+	// recordDigest is the record's SnapshotDigest the result belongs to.
+	recordDigest string
+}
+
+// Reverify re-checks every committed native snapshot record against its
+// snapshot through the snapshot hash cache (only files changed since they
+// were hashed are read again) and stores each result: state, class and the
+// digest recomputed from the disk (on success the record's own, which the
+// verified tree reproduces exactly; on failure the tree is snapshotted
+// again, through the same cache). A state or class that changed signals the
+// subscribers; a result that differs only in its digest or time does not
+// (a tree being rewritten would otherwise keep waking the prewarm loop,
+// which calls Reverify), it only bumps VerificationGen. Records a delete has
+// marked are skipped. It hashes, so it never runs on the runtime's event
+// loop. A cancelled ctx stops it inside a tree's walk, storing nothing for
+// that record.
+func (l *Ledger) Reverify(ctx context.Context) {
+	for _, rec := range l.Records() {
+		if rec.SnapshotDigest == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if l.isDeleting(rec.JobID) {
+			continue
+		}
+		at := time.Now()
+		err := l.verifySnapshotRecord(ctx, rec, true)
+		if ctx.Err() != nil {
+			return
+		}
+		digest := rec.SnapshotDigest
+		if err != nil {
+			digest = l.diskDigest(ctx, rec)
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		l.storeVerification(rec, at, err, digest, true)
+	}
+}
+
+// diskDigest is the snapshot digest of rec's tree as it is on disk, or ""
+// when it cannot be taken (a directory down to the package is not real, a
+// special file, an unreadable entry, too many entries).
+func (l *Ledger) diskDigest(ctx context.Context, rec Record) string {
+	if l.checkPackageDirs(rec) != nil {
+		return ""
+	}
+	entries, err := takeSnapshot(ctx, rec.Path, l.snapCache)
+	if err != nil {
+		return ""
+	}
+	return SnapshotDigest(entries)
+}
+
+func (l *Ledger) isDeleting(jobID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, marked := l.deleting[jobID]
+	return marked
+}
+
+// storeVerification stores the result of a check of rec that began at at
+// (err nil: ok). With digestKnown, digest is the recomputed digest;
+// otherwise the stored one is kept. Nothing is stored when rec is no longer
+// a committed record with the same snapshot, or a check that began later
+// already stored its result. A changed state or class signals the
+// subscribers (MarkDeleting's contract: what the inventory says changed).
+func (l *Ledger) storeVerification(rec Record, at time.Time, err error, digest string, digestKnown bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.committedSnapshotLocked(rec.JobID, rec.SnapshotDigest) {
+		return
+	}
+	old, had := l.verif[rec.JobID]
+	if had && at.Before(old.At) {
+		return
+	}
+	v := PackageVerification{State: VerificationOK, At: at, recordDigest: rec.SnapshotDigest}
+	if err != nil {
+		v.State, v.Class = VerificationFailed, verificationClass(err)
+	}
+	switch {
+	case digestKnown:
+		v.Digest = digest
+	case had:
+		v.Digest = old.Digest
+	}
+	l.verif[rec.JobID] = v
+	l.verifGen++
+	if !had || old.State != v.State || old.Class != v.Class {
+		l.notify()
+	}
+}
+
+// committedSnapshotLocked reports whether jobID is a committed record whose
+// SnapshotDigest is digest. Caller holds mu.
+func (l *Ledger) committedSnapshotLocked(jobID, digest string) bool {
+	for _, r := range l.records {
+		if r.JobID == jobID {
+			return r.SnapshotDigest != "" && r.SnapshotDigest == digest
+		}
+	}
+	return false
+}
+
+// Verifications returns a copy of the last verification result of each
+// committed snapshot record, by job id. A record without one has not been
+// checked yet.
+func (l *Ledger) Verifications() map[string]PackageVerification {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(map[string]PackageVerification, len(l.verif))
+	for id, v := range l.verif {
+		out[id] = v
+	}
+	return out
+}
+
+// VerificationGen counts the stored verification results; it changes with
+// every result, signalled or not.
+func (l *Ledger) VerificationGen() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.verifGen
 }
 
 // verifyTree checks a record without the cache (reconcile): the tree shape,

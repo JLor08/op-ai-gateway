@@ -179,8 +179,16 @@ type PackageLedger interface {
 	ClearDeleting(jobID string)
 	// Records returns the committed records, sorted by InstalledAt.
 	Records() []Record
-	// Subscribe returns a channel signalled when the committed set or a
-	// deleting mark changes.
+	// Snapshot returns the snapshot of jobID's committed or pending record
+	// (a delete of a snapshot record follows it).
+	Snapshot(jobID string) ([]SnapshotEntry, bool)
+	// Verifications returns the last verification result of each committed
+	// snapshot record, by job id; VerificationGen changes with every stored
+	// result.
+	Verifications() map[string]PackageVerification
+	VerificationGen() uint64
+	// Subscribe returns a channel signalled when the committed set, a
+	// deleting mark or a snapshot record's verification state changes.
 	Subscribe() <-chan struct{}
 }
 

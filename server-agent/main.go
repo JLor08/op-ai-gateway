@@ -430,9 +430,12 @@ func main() {
 	if ledger != nil {
 		prewarmCtx, stopPrewarm := context.WithCancel(context.Background())
 		defer stopPrewarm()
-		// One goroutine prewarms the binary hash cache, woken by a
-		// latest-wins trigger (start, every 10 minutes) and by the ledger's
-		// committed set changing (an install committed, a package deleted).
+		// One goroutine prewarms the binary hash cache and re-verifies the
+		// snapshot packages (their verification state and recomputed
+		// digest in the installed inventory), woken by a latest-wins
+		// trigger (start, every 10 minutes) and by the ledger changing (an
+		// install committed, a package deleted, a verification state
+		// changed: the pass after that one finds nothing new).
 		prewarm := make(chan struct{}, 1)
 		ledgerChanged := ledger.Subscribe()
 		trigger := func() {
@@ -485,8 +488,10 @@ func main() {
 						return
 					case <-prewarm:
 						ledger.Prewarm(prewarmCtx)
+						ledger.Reverify(prewarmCtx)
 					case <-ledgerChanged:
 						ledger.Prewarm(prewarmCtx)
+						ledger.Reverify(prewarmCtx)
 					case <-t.C:
 						trigger()
 					}

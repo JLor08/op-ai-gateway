@@ -137,6 +137,27 @@ type InstalledPackage struct {
 	Files       int       `json:"files"`
 	Bytes       int64     `json:"bytes"`
 	InstalledAt time.Time `json:"installed_at"`
+	// Target is where the package is installed: "native" for the agent's
+	// own host ("wsl:<distro>" for a WSL distro).
+	Target string `json:"target,omitempty"`
+	// SnapshotDigest is a snapshot package's digest recomputed from the tree
+	// on disk by the last re-verification (never copied from the ledger);
+	// empty for a package without a snapshot, before its first
+	// re-verification, or when the tree could not be read as a snapshot.
+	SnapshotDigest string `json:"snapshot_digest,omitempty"`
+	// Verification is a snapshot package's last verification result; nil
+	// for a package without a snapshot or before its first check.
+	Verification *Verification `json:"verification,omitempty"`
+}
+
+// Verification is the last verification result of an installed snapshot
+// package: State "ok" or "failed", the failure Class ("file missing", "file
+// changed", "unexpected file", "link changed" or "verification error"; never
+// a path) and the time of the check.
+type Verification struct {
+	State string    `json:"state"`
+	Class string    `json:"class,omitempty"`
+	At    time.Time `json:"at"`
 }
 
 // StorageCaps describes this agent's storage-server role.

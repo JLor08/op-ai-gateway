@@ -24,7 +24,11 @@ type installedInventory struct {
 	mu  sync.Mutex      // guards everything below
 	cur []sample.InstalledPackage
 	// dirty: cur must be rebuilt before the next delivery decision.
-	dirty    bool
+	dirty bool
+	// gen is the ledger's VerificationGen cur was built at: a stored
+	// verification result that changed only a digest or a time is not
+	// signalled on sub.
+	gen      uint64
 	hash     [32]byte
 	sentOnce bool
 	sentHash [32]byte
@@ -36,19 +40,32 @@ func (v *installedInventory) init(l PackageLedger) {
 
 // installedPackages maps committed records to their wire form: Files is the
 // number of installed files, Bytes their summed size, Path the absolute final
-// directory, Digest the record's package digest.
-func installedPackages(recs []Record) []sample.InstalledPackage {
+// directory, Digest the record's package digest, Target "native" for a
+// record of the agent's own host. A snapshot record carries its last
+// verification result from verifs, once it has one: the snapshot digest
+// recomputed from the disk (never the ledger's) and the state, class and
+// time; any other record carries neither.
+func installedPackages(recs []Record, verifs map[string]PackageVerification) []sample.InstalledPackage {
 	out := make([]sample.InstalledPackage, 0, len(recs))
 	for _, r := range recs {
 		var n int64
 		for _, f := range r.Files {
 			n += f.Size
 		}
-		out = append(out, sample.InstalledPackage{
+		target := r.Target
+		if target == "" {
+			target = TargetNative
+		}
+		p := sample.InstalledPackage{
 			JobID: r.JobID, PackageID: r.PackageID, Kind: r.Kind, Category: r.Category,
 			Name: r.Name, Version: r.Version, Digest: r.Digest, Path: r.Path,
-			Files: len(r.Files), Bytes: n, InstalledAt: r.InstalledAt,
-		})
+			Files: len(r.Files), Bytes: n, InstalledAt: r.InstalledAt, Target: target,
+		}
+		if v, ok := verifs[r.JobID]; ok && r.SnapshotDigest != "" {
+			p.SnapshotDigest = v.Digest
+			p.Verification = &sample.Verification{State: v.State, Class: v.Class, At: v.At}
+		}
+		out = append(out, p)
 	}
 	return out
 }
@@ -70,9 +87,12 @@ func (in *Installer) PendingInstalledPackages() (*[]sample.InstalledPackage, fun
 		v.dirty = true
 	default:
 	}
+	if g := v.led.VerificationGen(); g != v.gen {
+		v.dirty, v.gen = true, g
+	}
 	if v.dirty {
 		v.dirty = false
-		v.cur = installedPackages(v.led.Records())
+		v.cur = installedPackages(v.led.Records(), v.led.Verifications())
 		raw, _ := json.Marshal(v.cur)
 		v.hash = sha256.Sum256(raw)
 	}

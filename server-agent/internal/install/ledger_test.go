@@ -1941,3 +1941,229 @@ func TestPrewarmCoversSnapshotRecords(t *testing.T) {
 		t.Fatalf("cancelled Prewarm hashed %d files", *n)
 	}
 }
+
+// signalled reports (and consumes) a pending signal on c.
+func signalled(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
+// rewriteSealed replaces the content of the sealed file rel and restores its
+// mode. Only that file's change time moves (Seal would touch every file's).
+func rewriteSealed(t *testing.T, root, rel string, data []byte) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	fi, err := os.Lstat(p)
+	must(t, err)
+	must(t, os.Chmod(p, 0o644))
+	must(t, os.WriteFile(p, data, 0o644))
+	must(t, os.Chmod(p, fi.Mode().Perm()))
+}
+
+// TestReverifyReportsChange: after an on-disk edit, Reverify makes the
+// inventory entry carry verification failed / "file changed" and a digest
+// recomputed from the disk that differs from the record's; it notifies on the
+// state change only; a restored tree is ok again.
+func TestReverifyReportsChange(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	installScripted(t, l, rec)
+	committed, _ := l.Committed("j1")
+	in := ledgerInstaller(t, e, l, nil)
+	sub := l.Subscribe()
+
+	l.Reverify(context.Background())
+	if !signalled(sub) {
+		t.Fatal("the first result was not signalled")
+	}
+	got := inventoryEntry(t, in, "j1")
+	if got.Verification == nil || got.Verification.State != VerificationOK || got.SnapshotDigest != committed.SnapshotDigest {
+		t.Fatalf("intact tree: %+v %+v", got, got.Verification)
+	}
+	firstAt := got.Verification.At
+
+	rewriteSealed(t, rec.Path, "venv/lib.py", []byte("print('changed')\n"))
+	l.Reverify(context.Background())
+	if !signalled(sub) {
+		t.Fatal("ok -> failed was not signalled")
+	}
+	got = inventoryEntry(t, in, "j1")
+	disk, err := TakeSnapshot(rec.Path)
+	must(t, err)
+	if got.Verification == nil || got.Verification.State != VerificationFailed || got.Verification.Class != "file changed" ||
+		got.SnapshotDigest == "" || got.SnapshotDigest == committed.SnapshotDigest || got.SnapshotDigest != SnapshotDigest(disk) ||
+		got.Verification.At.Before(firstAt) {
+		t.Fatalf("changed tree: %+v %+v", got, got.Verification)
+	}
+
+	// Unchanged state: no signal, but the inventory still follows the
+	// latest check.
+	l.Reverify(context.Background())
+	if signalled(sub) {
+		t.Fatal("an unchanged state was signalled")
+	}
+
+	rewriteSealed(t, rec.Path, "venv/lib.py", []byte("print(1)\n"))
+	l.Reverify(context.Background())
+	if !signalled(sub) {
+		t.Fatal("failed -> ok was not signalled")
+	}
+	if got := inventoryEntry(t, in, "j1"); got.Verification.State != VerificationOK || got.SnapshotDigest != committed.SnapshotDigest {
+		t.Fatalf("restored tree: %+v %+v", got, got.Verification)
+	}
+}
+
+// TestReverifyInventoryFollowsDigestWithoutSignal: a failed tree that keeps
+// changing changes the reported digest without a ledger signal (a signal
+// would wake the prewarm loop, which calls Reverify again), yet the
+// inventory offers the new digest.
+func TestReverifyInventoryFollowsDigestWithoutSignal(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	installScripted(t, l, rec)
+	in := ledgerInstaller(t, e, l, nil)
+	rewriteSealed(t, rec.Path, "venv/lib.py", []byte("one\n"))
+	l.Reverify(context.Background())
+	first := inventoryEntry(t, in, "j1").SnapshotDigest
+	_, delivered := in.PendingInstalledPackages()
+	delivered()
+	sub := l.Subscribe()
+	rewriteSealed(t, rec.Path, "venv/lib.py", []byte("two, longer\n"))
+	l.Reverify(context.Background())
+	if signalled(sub) {
+		t.Fatal("a digest-only change was signalled")
+	}
+	p, _ := in.PendingInstalledPackages()
+	if p == nil || len(*p) != 1 || (*p)[0].SnapshotDigest == first || (*p)[0].SnapshotDigest == "" {
+		t.Fatalf("inventory after a digest change = %v", p)
+	}
+}
+
+// TestReverifyHashesOnlyChangedFiles: Reverify goes through the snapshot
+// hash cache: a second run hashes nothing, a changed file is the only one
+// hashed again.
+func TestReverifyHashesOnlyChangedFiles(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		data []byte
+	}{{"same size", []byte("print(2)\n")}, {"other size", []byte("print('other size')\n")}} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newLedgerEnv(t)
+			l := e.open(t)
+			rec := writeScriptedPackage(t, e.bins, "j1")
+			installScripted(t, l, rec)
+			n := countSnapshotHashes(t)
+			l.Reverify(context.Background())
+			if *n == 0 {
+				t.Fatal("the first Reverify hashed nothing")
+			}
+			*n = 0
+			l.Reverify(context.Background())
+			if *n != 0 {
+				t.Fatalf("a warm Reverify hashed %d files", *n)
+			}
+			rewriteSealed(t, rec.Path, "venv/lib.py", c.data)
+			l.Reverify(context.Background())
+			if *n != 1 {
+				t.Fatalf("Reverify after one change hashed %d files, want 1", *n)
+			}
+			if v := l.Verifications()["j1"]; v.State != VerificationFailed || v.Class != "file changed" {
+				t.Fatalf("verification = %+v", v)
+			}
+		})
+	}
+}
+
+// TestReverifyStopsInsideTheWalk: a cancel takes effect between two files of
+// one tree, and a cancelled run stores no result.
+func TestReverifyStopsInsideTheWalk(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	installScripted(t, l, rec)
+	ctx, cancel := context.WithCancel(context.Background())
+	n := 0
+	orig := hashFile
+	hashFile = func(p string) (string, int64, error) { n++; cancel(); return orig(p) }
+	t.Cleanup(func() { hashFile = orig })
+	l.Reverify(ctx)
+	if n != 1 {
+		t.Fatalf("a cancelled Reverify hashed %d files, want 1", n)
+	}
+	if _, ok := l.Verifications()["j1"]; ok {
+		t.Fatal("a cancelled Reverify stored a result")
+	}
+}
+
+// TestVerifyInstalledBinaryUpdatesVerification: a start's full verification
+// of a snapshot record is a re-verification too: it stores the state (and,
+// when the tree verified, the digest) and signals a state change.
+func TestVerifyInstalledBinaryUpdatesVerification(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	installScripted(t, l, rec)
+	committed, _ := l.Committed("j1")
+	sub := l.Subscribe()
+	entry := filepath.Join(rec.Path, "venv", "bin", "vllm")
+	if inst, err := l.VerifyInstalledBinary(entry); !inst || err != nil {
+		t.Fatalf("installed=%v err=%v", inst, err)
+	}
+	v, ok := l.Verifications()["j1"]
+	if !ok || v.State != VerificationOK || v.Digest != committed.SnapshotDigest || v.At.IsZero() || !signalled(sub) {
+		t.Fatalf("after an ok start: %+v %v", v, ok)
+	}
+	rewriteSealed(t, rec.Path, "venv/lib.py", []byte("print('changed')\n"))
+	// The warm check on the event loop never stores anything.
+	if _, err := l.CheckInstalledBinaryWarm(entry); err == nil {
+		t.Fatal("warm check passed a changed tree")
+	}
+	if v := l.Verifications()["j1"]; v.State != VerificationOK || signalled(sub) {
+		t.Fatalf("the warm check stored a result: %+v", v)
+	}
+	if _, err := l.VerifyInstalledBinary(entry); !errors.Is(err, ErrInstalledFileChanged) {
+		t.Fatalf("changed tree: %v", err)
+	}
+	if v := l.Verifications()["j1"]; v.State != VerificationFailed || v.Class != "file changed" || !signalled(sub) {
+		t.Fatalf("after a failed start: %+v", v)
+	}
+	// A plain record never gets a verification state.
+	plain := writePackage(t, e.bins, "j2", time.Now())
+	must(t, l.Add(plain))
+	if _, err := l.VerifyInstalledBinary(filepath.Join(plain.Path, "bin", "server")); err != nil {
+		t.Fatal(err)
+	}
+	l.Reverify(context.Background())
+	if _, ok := l.Verifications()["j2"]; ok {
+		t.Fatal("a plain record has a verification state")
+	}
+	// Remove drops the state with the record.
+	must(t, l.Remove("j1"))
+	if _, ok := l.Verifications()["j1"]; ok {
+		t.Fatal("a removed record kept its verification state")
+	}
+}
+
+// TestVerificationClassAllowlisted: the reported class is one of the
+// runtime's allowlisted classes, never a verifier's own wording.
+func TestVerificationClassAllowlisted(t *testing.T) {
+	for err, want := range map[error]string{
+		ErrInstalledFileMissing:                            "file missing",
+		ErrInstalledFileChanged:                            "file changed",
+		ErrInstalledUnexpectedFile:                         "unexpected file",
+		ErrInstalledLinkChanged:                            "link changed",
+		fmt.Errorf("wrapped: %w", ErrInstalledFileChanged): "file changed",
+		errors.New("open /secret/path: denied"):            "verification error",
+		&verifyError{"x", "/some/path"}:                    "verification error",
+	} {
+		if got := verificationClass(err); got != want {
+			t.Errorf("verificationClass(%v) = %q, want %q", err, got, want)
+		}
+	}
+}

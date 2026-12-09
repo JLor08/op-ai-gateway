@@ -104,6 +104,12 @@ func (l *fakeLedger) Records() []Record {
 
 func (l *fakeLedger) Subscribe() <-chan struct{} { return l.sub }
 
+func (l *fakeLedger) Snapshot(string) ([]SnapshotEntry, bool) { return nil, false }
+
+func (l *fakeLedger) Verifications() map[string]PackageVerification { return nil }
+
+func (l *fakeLedger) VerificationGen() uint64 { return 0 }
+
 func (l *fakeLedger) MarkDeleting(string) {}
 
 func (l *fakeLedger) ClearDeleting(string) {}

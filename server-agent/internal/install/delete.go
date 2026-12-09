@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -22,6 +23,11 @@ const (
 	// CodeLedgerUnavailable: the installer runs without a ledger, so nothing
 	// it installed is known and nothing can be deleted through it.
 	CodeLedgerUnavailable = "install.ledger_unavailable"
+	// CodePackageChanged: a snapshot package holds an entry its snapshot
+	// does not record (a foreign file, a link where the snapshot records a
+	// file). The delete removed the package's own entries, kept the foreign
+	// ones and the record; once they are gone, the same delete completes.
+	CodePackageChanged = "install.package_changed"
 )
 
 // maxPruneDepth bounds the empty-directory walk of a package tree.
@@ -112,11 +118,13 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 //     os.Root (removePackage); then the package's directories bottom-up, each
 //     only when empty, never above the package path; then drop the ledger
 //     record (last, so a failure leaves it deletable again; Remove clears the
-//     mark, a failure clears it here); done.
+//     mark, a failure clears it here); done. A snapshot record follows its
+//     snapshot instead (removeSnapshotPackage).
 //
 // A foreign file in the package survives, and with it every directory up to
-// the package path. A cancel before step 2 reports nothing and changes
-// nothing; once the mark is set the delete completes, because a half-removed
+// the package path. For a snapshot record that fails the delete with
+// install.package_changed and keeps the record. A cancel before step 2
+// reports nothing and changes nothing; once the mark is set the delete completes, because a half-removed
 // package whose record is still listed is worse than either end state.
 // ok=false means cancelled.
 //
@@ -151,7 +159,11 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	if f := in.opts.BinariesInUse; f != nil {
 		inUse = f()
 	}
-	if packageInUse(rec, inUse) {
+	var snap []SnapshotEntry
+	if rec.SnapshotDigest != "" {
+		snap, _ = led.Snapshot(st.installJobID)
+	}
+	if packageInUse(rec, snap, inUse) {
 		led.ClearDeleting(st.installJobID)
 		return failedReport(st.id, &Error{Code: CodePackageInUse}), true
 	}
@@ -167,17 +179,28 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 }
 
 // packageInUse reports whether any file of rec is one of the binaries in
-// inUse. Paths are compared as the ledger keys them (clean, ASCII-folded only
-// on Windows and macOS), and additionally by file identity (os.SameFile), so
-// a link or an alias spelling of a package file counts as in use too: the
-// check errs toward refusing.
-func packageInUse(rec Record, inUse []string) bool {
+// inUse. The files of a snapshot record are its snapshot's files and links
+// (what its install script built, not only the archive's files), of any
+// other record its listed files. Paths are compared as the ledger keys them
+// (clean, ASCII-folded only on Windows and macOS), and additionally by file
+// identity (os.SameFile), so a link or an alias spelling of a package file
+// counts as in use too: the check errs toward refusing.
+func packageInUse(rec Record, snap []SnapshotEntry, inUse []string) bool {
 	if len(inUse) == 0 {
 		return false
 	}
 	keys, infos := inUseIndex(inUse)
+	rels := make([]string, 0, len(rec.Files)+len(snap))
 	for _, f := range rec.Files {
-		if fileInUse(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), keys, infos) {
+		rels = append(rels, f.RelPath)
+	}
+	for _, e := range snap {
+		if e.Type != EntryDir {
+			rels = append(rels, e.Path)
+		}
+	}
+	for _, rel := range rels {
+		if fileInUse(filepath.Join(rec.Path, filepath.FromSlash(rel)), keys, infos) {
 			return true
 		}
 	}
@@ -308,31 +331,14 @@ func (x *exactNames) entry(rel string, wantDir bool) (fs.FileInfo, error) {
 // error after every other file was tried; the record then stays, so the
 // delete can run again.
 func (in *Installer) removePackage(rec Record) error {
-	dir, rel, err := in.finalPath(rec.Kind, rec.Category, rec.Name, rec.Version)
-	if err != nil {
-		return err
+	if rec.SnapshotDigest != "" {
+		return in.removeSnapshotPackage(rec)
 	}
-	if filepath.Join(dir, filepath.FromSlash(rel)) != rec.Path {
-		return &Error{Code: CodeInvalidJob, Err: errors.New("the installed record does not name its install path")}
+	pkg, rel, err := in.openPackage(rec)
+	if err != nil || pkg == nil {
+		return err
 	}
 	root := in.roots[rec.Kind]
-	checked, err := checkPackagePath(&exactNames{root: root, dirs: map[string]map[string]struct{}{}}, rel)
-	if errors.Is(err, errNotOurs) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	if in.beforePackageOpen != nil {
-		in.beforePackageOpen()
-	}
-	pkg, err := root.OpenRoot(rel)
-	if err != nil {
-		return &Error{Code: CodeIOFailed, Err: errors.New("the package directory could not be opened")}
-	}
-	if opened, err := pkg.Stat("."); err != nil || !os.SameFile(opened, checked) {
-		_ = pkg.Close()
-		return &Error{Code: CodeIOFailed, Err: errors.New("the package directory changed while it was being opened")}
-	}
 	x := &exactNames{root: pkg, dirs: map[string]map[string]struct{}{}}
 	var failed bool
 	for _, f := range rec.Files {
@@ -345,6 +351,187 @@ func (in *Installer) removePackage(rec Record) error {
 	_ = root.Remove(rel) // the package directory itself, only when empty
 	if failed {
 		return &Error{Code: CodeIOFailed, Err: errors.New("an installed file could not be removed")}
+	}
+	return nil
+}
+
+// openPackage opens rec's package directory as an os.Root (removePackage's
+// checks): the path recomputed from the record's segments must be rec.Path,
+// every component a real directory under exactly its recorded name, and the
+// opened root the very directory checked. A nil root with a nil error: no
+// component is ours, nothing is there to remove. rel is the package path
+// inside the install dir's root.
+func (in *Installer) openPackage(rec Record) (pkg *os.Root, rel string, err error) {
+	dir, rel, err := in.finalPath(rec.Kind, rec.Category, rec.Name, rec.Version)
+	if err != nil {
+		return nil, "", err
+	}
+	if filepath.Join(dir, filepath.FromSlash(rel)) != rec.Path {
+		return nil, "", &Error{Code: CodeInvalidJob, Err: errors.New("the installed record does not name its install path")}
+	}
+	root := in.roots[rec.Kind]
+	checked, err := checkPackagePath(&exactNames{root: root, dirs: map[string]map[string]struct{}{}}, rel)
+	if errors.Is(err, errNotOurs) {
+		return nil, rel, nil
+	} else if err != nil {
+		return nil, "", err
+	}
+	if in.beforePackageOpen != nil {
+		in.beforePackageOpen()
+	}
+	pkg, err = root.OpenRoot(rel)
+	if err != nil {
+		return nil, "", &Error{Code: CodeIOFailed, Err: errors.New("the package directory could not be opened")}
+	}
+	if opened, err := pkg.Stat("."); err != nil || !os.SameFile(opened, checked) {
+		_ = pkg.Close()
+		return nil, "", &Error{Code: CodeIOFailed, Err: errors.New("the package directory changed while it was being opened")}
+	}
+	return pkg, rel, nil
+}
+
+// removeSnapshotPackage removes a snapshot record's sealed tree by following
+// its snapshot, inside the package's own os.Root (openPackage: nothing outside
+// the record's final path is reachable):
+//
+//  1. unseal: every real directory gets owner rwx back, parents first, links
+//     never followed (unsealRoot);
+//  2. walk the snapshot's entries in reverse path order (children before
+//     their directory) and remove each one whose directory components are
+//     real directories under exactly the recorded names and whose leaf is,
+//     under exactly its recorded name, of the recorded type: a file a regular
+//     file whatever its content, a link a link (removed as a link, never
+//     followed) whatever its target, a directory a real directory, removed
+//     only when empty. An entry of another type at a recorded path (a link
+//     where a file was) is foreign and stays; an entry already gone is fine
+//     (a delete that ran before);
+//  3. prune empty directories the snapshot does not record (they hold
+//     nothing, as for a legacy package), then the package directory itself.
+//
+// Anything left at the package path is foreign: install.package_changed
+// (copy.io_failed when a recorded entry could not be removed), and the
+// record stays, so the same delete runs again once the operator removed it.
+func (in *Installer) removeSnapshotPackage(rec Record) error {
+	snap, ok := in.opts.Ledger.Snapshot(rec.JobID)
+	if !ok {
+		return &Error{Code: CodeIOFailed, Err: errors.New("the snapshot of the installed package is not available")}
+	}
+	pkg, rel, err := in.openPackage(rec)
+	if err != nil || pkg == nil {
+		return err
+	}
+	root := in.roots[rec.Kind]
+	unsealRoot(pkg)
+	entries := append([]SnapshotEntry(nil), snap...)
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path > entries[j].Path })
+	x := &exactNames{root: pkg, dirs: map[string]map[string]struct{}{}}
+	realDirs := map[string]bool{}
+	var failed bool
+	for _, e := range entries {
+		if err := removeSnapshotEntry(x, e, realDirs); err != nil {
+			failed = true
+		}
+	}
+	pruneEmptyDirs(pkg, ".", 0)
+	_ = pkg.Close()
+	_ = root.Remove(rel) // the package directory itself, only when empty
+	switch _, err := root.Lstat(rel); {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil || failed:
+		return &Error{Code: CodeIOFailed, Err: errors.New("an installed entry could not be removed")}
+	default:
+		return &Error{Code: CodePackageChanged, Err: errors.New("the installed package holds entries it did not install")}
+	}
+}
+
+// unsealRoot gives every real directory of the tree inside pkg owner rwx
+// back, each before it is read (fs.WalkDir calls fn on a directory before
+// listing it), so a directory sealed or left without read or write bits by
+// an install script can be emptied. Links are never followed (a DirEntry of a
+// link is not a directory) and files keep their mode. Best effort: what it
+// cannot change fails the removal later.
+func unsealRoot(pkg *os.Root) {
+	_ = fs.WalkDir(pkg.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || !d.IsDir() {
+			return nil
+		}
+		if fi, err := pkg.Lstat(p); err == nil && fi.IsDir() {
+			_ = pkg.Chmod(p, fi.Mode().Perm()|0o700)
+		}
+		return nil
+	})
+}
+
+// removeSnapshotEntry removes the snapshot entry e inside x.root when it is
+// still the package's own (see removeSnapshotPackage step 2); anything else
+// is left as it is (nil). realDirs caches, within one delete, whether a
+// directory component was found a real directory under its recorded name: the
+// entries are removed children first, so a component is never removed before
+// the last entry below it. An error: a component or the leaf could not be
+// checked, or the leaf could not be removed.
+func removeSnapshotEntry(x *exactNames, e SnapshotEntry, realDirs map[string]bool) error {
+	if !filepath.IsLocal(filepath.FromSlash(e.Path)) {
+		return nil // never a snapshot the ledger accepts; touch nothing
+	}
+	parts := strings.Split(e.Path, "/")
+	cur := ""
+	for _, part := range parts[:len(parts)-1] {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = path.Join(cur, part)
+		}
+		if ok, seen := realDirs[cur]; seen {
+			if !ok {
+				return nil
+			}
+			continue
+		}
+		_, err := x.entry(cur, true)
+		if errors.Is(err, errNotOurs) {
+			realDirs[cur] = false
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		realDirs[cur] = true
+	}
+	hit, err := x.has(path.Dir(e.Path), path.Base(e.Path))
+	if err != nil {
+		return err
+	}
+	if !hit {
+		return nil
+	}
+	fi, err := x.root.Lstat(e.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	m := fi.Mode()
+	switch e.Type {
+	case EntryFile:
+		if !m.IsRegular() {
+			return nil
+		}
+	case EntrySymlink:
+		if m&fs.ModeSymlink == 0 {
+			return nil
+		}
+	case EntryDir:
+		if m&fs.ModeSymlink == 0 && m.IsDir() {
+			_ = x.root.Remove(e.Path) // fails, harmlessly, while it holds a foreign entry
+		}
+		return nil
+	default:
+		return nil
+	}
+	if err := x.root.Remove(e.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	return nil
 }

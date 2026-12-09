@@ -625,6 +625,7 @@ var codeMessages = map[string]string{
 	CodeRecordFailed:      "the installation could not be recorded",
 	CodePackageInUse:      "a runtime instance runs a binary of the installed package",
 	CodeLedgerUnavailable: "the install ledger is not available",
+	CodePackageChanged:    "the installed package holds entries it did not install; they were kept",
 	CodeScriptsNotAllowed: "install scripts are not allowed on this server",
 	CodePlatformMismatch:  "the package is built for another platform",
 	CodeScriptFailed:      "the install script failed",

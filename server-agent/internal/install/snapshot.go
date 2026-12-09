@@ -4,6 +4,7 @@
 package install
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -76,6 +77,9 @@ func newHashCache() *hashCache { return &hashCache{m: map[string]cacheEntry{}} }
 // lookup returns the cached hash for k when fi is still the file it was
 // computed for.
 func (c *hashCache) lookup(k string, fi os.FileInfo) (string, bool) {
+	if c == nil {
+		return "", false
+	}
 	c.mu.Lock()
 	e, ok := c.m[k]
 	c.mu.Unlock()
@@ -86,6 +90,9 @@ func (c *hashCache) lookup(k string, fi os.FileInfo) (string, bool) {
 }
 
 func (c *hashCache) store(k string, fi os.FileInfo, sum string) {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	c.m[k] = cacheEntry{fi: fi, sha: sum}
 	c.mu.Unlock()
@@ -153,6 +160,14 @@ func relSlash(root, p string) string {
 // ErrInstalledUnexpectedFile; more than MaxSnapshotEntries entries with
 // ErrSnapshotTooLarge.
 func TakeSnapshot(root string) ([]SnapshotEntry, error) {
+	return takeSnapshot(context.Background(), root, nil)
+}
+
+// takeSnapshot is TakeSnapshot with a hash cache (a file whose hash cache
+// holds for the file now on disk is not read; a hashed one is stored; nil
+// hashes every file) and a context checked at every node of the walk (its
+// error is returned as is).
+func takeSnapshot(ctx context.Context, root string, cache *hashCache) ([]SnapshotEntry, error) {
 	if fi, err := os.Lstat(root); err != nil {
 		return nil, err
 	} else if !fi.IsDir() {
@@ -160,6 +175,9 @@ func TakeSnapshot(root string) ([]SnapshotEntry, error) {
 	}
 	var out []SnapshotEntry
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if err != nil {
 			return err
 		}
@@ -184,6 +202,10 @@ func TakeSnapshot(root string) ([]SnapshotEntry, error) {
 			}
 		case m.IsRegular():
 			e.Type = EntryFile
+			if sum, ok := cache.lookup(p, fi); ok {
+				e.Size, e.SHA256 = fi.Size(), sum
+				break
+			}
 			sum, n, err := hashFile(p)
 			if err != nil {
 				return err
@@ -191,6 +213,7 @@ func TakeSnapshot(root string) ([]SnapshotEntry, error) {
 			if n != fi.Size() {
 				return fmt.Errorf("install: %s changed while it was hashed", e.Path)
 			}
+			cache.store(p, fi, sum)
 			e.Size, e.SHA256 = n, sum
 		default:
 			return ErrInstalledUnexpectedFile
@@ -234,20 +257,24 @@ func SnapshotDigest(entries []SnapshotEntry) string {
 // Hashes come from cache while the file is unchanged (sameCachedFile); a nil
 // cache hashes every file.
 func VerifySnapshot(root string, entries []SnapshotEntry, cache *hashCache) error {
-	return verifySnapshot(root, entries, cache, true)
+	return verifySnapshot(context.Background(), root, entries, cache, true)
 }
 
 // verifySnapshot is VerifySnapshot; without hash a file whose hash the cache
 // does not hold for the file now on disk is ErrVerificationCold instead of
 // being hashed (the ledger's CheckInstalledBinaryWarm). Every other check is
-// the same.
-func verifySnapshot(root string, entries []SnapshotEntry, cache *hashCache, hash bool) error {
+// the same. ctx is checked at every node of the walk; a cancelled walk
+// returns ctx's error.
+func verifySnapshot(ctx context.Context, root string, entries []SnapshotEntry, cache *hashCache, hash bool) error {
 	want := make(map[string]SnapshotEntry, len(entries))
 	for _, e := range entries {
 		want[e.Path] = e
 	}
 	seen := make(map[string]struct{}, len(entries))
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if err != nil {
 			if p == root && errors.Is(err, fs.ErrNotExist) {
 				return ErrInstalledFileMissing

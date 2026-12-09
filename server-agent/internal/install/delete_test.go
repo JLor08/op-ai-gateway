@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+//go:build unix
+
+package install
+
+import (
+	"op-ai-server-agent/internal/transfer"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// snapshotDeleteEnv is a scripted install committed through the real
+// installer and ledger, ready to be deleted.
+type snapshotDeleteEnv struct {
+	e     ledgerEnv
+	led   *Ledger
+	in    *Installer
+	job   transfer.CopyJob
+	final string
+}
+
+// installSnapshotPackage runs the scripted copy "job-s" with script and waits
+// for it to finish. The copy stays in every later document (deleteSnapshot),
+// as the gateway keeps it while its delete runs.
+func installSnapshotPackage(t *testing.T, script string) snapshotDeleteEnv {
+	t.Helper()
+	requireNonRoot(t)
+	src, srv := newFakeSource(t)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	opts := scriptOpts(t, led)
+	opts.BinariesDir, opts.ModelsDir = e.bins, e.models
+	in, _ := newLifecycle(t, opts)
+	final := filepath.Join(e.bins, "llama.cpp", "b6100")
+	unsealOnCleanup(t, final)
+	job := scriptedCopy(t, src, srv, "job-s", opts.Platform, script)
+	in.Apply(docOf(job))
+	waitPhase(t, in, "job-s", transfer.PhaseDone)
+	if _, ok := led.Committed("job-s"); !ok {
+		t.Fatal("the scripted install was not committed")
+	}
+	if _, ok := led.Snapshot("job-s"); !ok {
+		t.Fatal("the scripted install holds no snapshot")
+	}
+	return snapshotDeleteEnv{e: e, led: led, in: in, job: job, final: final}
+}
+
+// deleteSnapshot applies a delete of the scripted install and waits for its
+// terminal report.
+func (s snapshotDeleteEnv) deleteSnapshot(t *testing.T, id, phase string) transfer.JobReport {
+	t.Helper()
+	s.in.Apply(transfer.Document{ETag: id, Target: &transfer.TargetSection{
+		Copies:  []transfer.CopyJob{s.job},
+		Deletes: []transfer.InstalledDelete{{JobID: id, InstallJobID: "job-s"}},
+	}})
+	return waitPhase(t, s.in, id, phase)
+}
+
+// nestedVenv builds nested directories, links inside and outside the tree
+// (to a file and to a directory, one dangling) and a restrictive directory.
+func nestedVenv(outsideDir string) string {
+	return createsVenv + `mkdir -p venv/lib/python3/site/pkg deep/a/b/c
+echo mod > venv/lib/python3/site/pkg/mod.py
+echo leaf > deep/a/b/c/leaf.txt
+ln -s lib venv/lib64
+ln -s does-not-exist venv/dangling
+ln -s ` + outsideDir + ` venv/outside-dir
+ln -s ` + filepath.Join(outsideDir, "victim") + ` venv/outside-file
+chmod 0500 deep/a/b
+`
+}
+
+func TestDeleteSnapshotPackage(t *testing.T) {
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim")
+	must(t, os.WriteFile(victim, []byte("victim"), 0o644))
+	s := installSnapshotPackage(t, nestedVenv(outside))
+	if fi, err := os.Lstat(filepath.Join(s.final, "deep", "a")); err != nil || fi.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("the tree is not sealed: %v %v", fi, err)
+	}
+
+	r := s.deleteSnapshot(t, "del-1", transfer.PhaseDone)
+	if r.ErrorCode != "" {
+		t.Fatalf("delete = %+v", r)
+	}
+	if exists(s.final) {
+		t.Fatal("the package directory survived the delete")
+	}
+	if !exists(filepath.Join(s.e.bins, "llama.cpp")) {
+		t.Fatal("a directory above the package path was removed")
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "victim" {
+		t.Fatalf("a delete followed a link out of the package: %q %v", b, err)
+	}
+	if _, ok := s.led.Committed("job-s"); ok {
+		t.Fatal("record kept after a delete")
+	}
+	if _, ok := s.led.Snapshot("job-s"); ok {
+		t.Fatal("snapshot kept after a delete")
+	}
+
+	// A reinstall of the same package is admitted (no install.target_exists).
+	src, srv := newFakeSource(t)
+	again := scriptedCopy(t, src, srv, "job-t", hostPlatformOrSkip(t), createsVenv)
+	s.in.Apply(docOf(again))
+	if r := waitPhase(t, s.in, "job-t", transfer.PhaseDone); r.ErrorCode != "" {
+		t.Fatalf("reinstall = %+v", r)
+	}
+	if rec, ok := s.led.Committed("job-t"); !ok || rec.Path != s.final {
+		t.Fatalf("reinstall not recorded at the final path: %+v", rec)
+	}
+}
+
+func TestDeleteSnapshotRefusesForeignFile(t *testing.T) {
+	s := installSnapshotPackage(t, createsVenv)
+	bin := filepath.Join(s.final, "venv", "bin")
+	must(t, os.Chmod(bin, 0o755))
+	foreign := filepath.Join(bin, "notes.txt")
+	must(t, os.WriteFile(foreign, []byte("mine"), 0o644))
+	must(t, os.Chmod(bin, 0o555))
+
+	r := s.deleteSnapshot(t, "del-1", transfer.PhaseFailed)
+	if r.ErrorCode != CodePackageChanged || r.ErrorMessage != messageFor(CodePackageChanged) ||
+		strings.Contains(r.ErrorMessage, s.final) {
+		t.Fatalf("delete with a foreign file = %+v", r)
+	}
+	if b, err := os.ReadFile(foreign); err != nil || string(b) != "mine" {
+		t.Fatalf("the foreign file was not kept: %q %v", b, err)
+	}
+	if _, ok := s.led.Committed("job-s"); !ok {
+		t.Fatal("the record was dropped although the package could not be removed")
+	}
+	if exists(filepath.Join(bin, "vllm")) || exists(filepath.Join(bin, "python")) || exists(filepath.Join(s.final, "log.txt")) {
+		t.Fatal("a recorded entry survived beside the foreign file")
+	}
+	s.led.mu.Lock()
+	_, marked := s.led.deleting["job-s"]
+	s.led.mu.Unlock()
+	if marked {
+		t.Fatal("a failed delete left the deleting mark")
+	}
+
+	// The operator removes the foreign file; the same delete now goes
+	// through, although the recorded entries are already gone.
+	must(t, os.Remove(foreign))
+	if r := s.deleteSnapshot(t, "del-2", transfer.PhaseDone); r.ErrorCode != "" {
+		t.Fatalf("second delete = %+v", r)
+	}
+	if exists(s.final) {
+		t.Fatal("the package directory survived the second delete")
+	}
+	if _, ok := s.led.Committed("job-s"); ok {
+		t.Fatal("record kept after the second delete")
+	}
+}
+
+// TestDeleteSnapshotRemovesTamperedEntries: a changed file and a retargeted
+// link are still the package's own entries; the package stays removable.
+func TestDeleteSnapshotRemovesTamperedEntries(t *testing.T) {
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim")
+	must(t, os.WriteFile(victim, []byte("victim"), 0o644))
+	s := installSnapshotPackage(t, createsVenv)
+	must(t, Unseal(s.final))
+	must(t, os.Chmod(filepath.Join(s.final, "log.txt"), 0o644))
+	must(t, os.WriteFile(filepath.Join(s.final, "log.txt"), []byte("tampered content"), 0o644))
+	link := filepath.Join(s.final, "venv", "bin", "python")
+	must(t, os.Remove(link))
+	must(t, os.Symlink(victim, link))
+	// An unlisted empty directory holds nothing of the operator's: pruned.
+	must(t, os.MkdirAll(filepath.Join(s.final, "venv", "empty", "deeper"), 0o755))
+	must(t, Seal(s.final))
+
+	if r := s.deleteSnapshot(t, "del-1", transfer.PhaseDone); r.ErrorCode != "" {
+		t.Fatalf("delete of a tampered package = %+v", r)
+	}
+	if exists(s.final) {
+		t.Fatal("the tampered package survived")
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "victim" {
+		t.Fatalf("a retargeted link was followed: %q %v", b, err)
+	}
+}
+
+// TestDeleteSnapshotForeignLink: a link planted where the snapshot records a
+// file is not the package's entry: it stays and the delete fails
+// install.package_changed.
+func TestDeleteSnapshotForeignLink(t *testing.T) {
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim")
+	must(t, os.WriteFile(victim, []byte("victim"), 0o644))
+	s := installSnapshotPackage(t, createsVenv)
+	must(t, Unseal(s.final))
+	planted := filepath.Join(s.final, "log.txt") // recorded as a file
+	must(t, os.Remove(planted))
+	must(t, os.Symlink(victim, planted))
+	must(t, Seal(s.final))
+
+	if r := s.deleteSnapshot(t, "del-1", transfer.PhaseFailed); r.ErrorCode != CodePackageChanged {
+		t.Fatalf("delete with a planted link = %+v", r)
+	}
+	if fi, err := os.Lstat(planted); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the planted link was removed: %v %v", fi, err)
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "victim" {
+		t.Fatalf("the planted link was followed: %q %v", b, err)
+	}
+	if _, ok := s.led.Committed("job-s"); !ok {
+		t.Fatal("the record was dropped")
+	}
+}
+
+// TestDeleteSnapshotPackageInUse: the in-use rule of a legacy delete holds
+// unchanged for a snapshot package.
+func TestDeleteSnapshotPackageInUse(t *testing.T) {
+	requireNonRoot(t)
+	src, srv := newFakeSource(t)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	final := filepath.Join(e.bins, "llama.cpp", "b6100")
+	opts := scriptOpts(t, led)
+	opts.BinariesDir, opts.ModelsDir = e.bins, e.models
+	opts.BinariesInUse = func() []string { return []string{filepath.Join(final, "venv", "bin", "vllm")} }
+	in, _ := newLifecycle(t, opts)
+	unsealOnCleanup(t, final)
+	job := scriptedCopy(t, src, srv, "job-s", opts.Platform, createsVenv)
+	in.Apply(docOf(job))
+	waitPhase(t, in, "job-s", transfer.PhaseDone)
+	s := snapshotDeleteEnv{e: e, led: led, in: in, job: job, final: final}
+	if r := s.deleteSnapshot(t, "del-1", transfer.PhaseFailed); r.ErrorCode != CodePackageInUse {
+		t.Fatalf("delete in use = %+v", r)
+	}
+	if !exists(filepath.Join(final, "venv", "bin", "vllm")) || !exists(filepath.Join(final, "log.txt")) {
+		t.Fatal("a refused delete removed files")
+	}
+	if fi, err := os.Lstat(filepath.Join(final, "venv")); err != nil || fi.Mode().Perm()&0o222 != 0 {
+		t.Fatal("a refused delete unsealed the tree")
+	}
+}
