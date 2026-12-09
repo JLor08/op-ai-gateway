@@ -1279,3 +1279,79 @@ func lyingBombZip(t *testing.T) string {
 	}
 	return p
 }
+
+// TestInspectZipNonUnixCreatorCarriesNoExecBit pins what a Windows-made ZIP
+// (7-Zip, Compress-Archive, tar.exe -a: creator FAT, NTFS or VFAT in the
+// "version made by" high byte) yields: archive/zip reads Unix mode bits only
+// for Unix and macOS creators, so no entry, not even an .exe, is executable
+// in the listing. The listing is the host-independent archive verdict that
+// the gateway stores and Extract compares bit for bit, so it stays this way;
+// a Windows host derives executability from the name when it records the
+// install (install.recordFiles). A Unix creator's mode bits still decide.
+func TestInspectZipNonUnixCreatorCarriesNoExecBit(t *testing.T) {
+	const (
+		creatorFAT  = 0
+		creatorUnix = 3
+		creatorNTFS = 11
+		creatorVFAT = 14
+	)
+	build := func(t *testing.T, creator uint16, unixMode uint32) string {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for _, name := range []string{"llama-server.exe", "LLAMA-BENCH.EXE", "ggml.dll", "README.txt"} {
+			h := &zip.FileHeader{Name: name, Method: zip.Deflate, CreatorVersion: creator<<8 | 20}
+			if creator == creatorUnix {
+				h.ExternalAttrs = unixMode << 16
+			} else {
+				h.ExternalAttrs = 0x20 // MS-DOS archive attribute, what Windows tools write
+			}
+			w, err := zw.CreateHeader(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte("MZ " + name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(t.TempDir(), "w.zip")
+		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	execs := func(t *testing.T, p string) string {
+		t.Helper()
+		l, err := Inspect(p, FormatZip, DefaultLimits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, e := range l.Entries {
+			got = append(got, fmt.Sprintf("%s=%v", e.Path, e.Executable))
+		}
+		return strings.Join(got, " ")
+	}
+	none := "llama-server.exe=false LLAMA-BENCH.EXE=false ggml.dll=false README.txt=false"
+	for name, creator := range map[string]uint16{"FAT": creatorFAT, "NTFS": creatorNTFS, "VFAT": creatorVFAT} {
+		t.Run(name, func(t *testing.T) {
+			if got := execs(t, build(t, creator, 0)); got != none {
+				t.Errorf("entries %s, want %s", got, none)
+			}
+		})
+	}
+	t.Run("Unix 0755", func(t *testing.T) {
+		want := "llama-server.exe=true LLAMA-BENCH.EXE=true ggml.dll=true README.txt=true"
+		if got := execs(t, build(t, creatorUnix, 0o100755)); got != want {
+			t.Errorf("entries %s, want %s", got, want)
+		}
+	})
+	t.Run("Unix 0644", func(t *testing.T) {
+		if got := execs(t, build(t, creatorUnix, 0o100644)); got != none {
+			t.Errorf("entries %s, want %s", got, none)
+		}
+	})
+}

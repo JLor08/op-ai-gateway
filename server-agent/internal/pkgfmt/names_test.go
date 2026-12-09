@@ -108,3 +108,34 @@ func TestArchiveExt(t *testing.T) {
 		}
 	}
 }
+
+// TestHasExeSuffix pins the Windows executable-name rule shared by the
+// install record (install.recordFiles) and the runtime's installed-binary
+// permit: the last path element ends in ".exe", ASCII case-insensitive, with
+// a non-empty stem. `/`, `\` and `:` separate elements, as in Go's hasExt.
+func TestHasExeSuffix(t *testing.T) {
+	for name, want := range map[string]bool{
+		"llama-server.exe":                  true,
+		"bin/LLAMA-SERVER.EXE":              true,
+		"bin/llama-server.Exe":              true,
+		`C:\bins\llama\v1\llama-server.exe`: true,
+		`C:llama-server.exe`:                true,
+		"llama-server":                      false,
+		".exe":                              false,
+		"bin/.exe":                          false,
+		"v1.exe/llama-server":               false,
+		`v1.exe\llama-server`:               false,
+		"ggml.dll":                          false,
+		"run.bat":                           false,
+		"run.cmd":                           false,
+		"tool.com":                          false,
+		"llama-server.exe.txt":              false,
+		"llama-server.ex":                   false,
+		"llama-server.\u0130xe":             false, // no Unicode folding
+		"":                                  false,
+	} {
+		if got := HasExeSuffix(name); got != want {
+			t.Errorf("HasExeSuffix(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

@@ -114,6 +114,7 @@ var allowedDeps = map[string][]string{
 	"internal/runtime": {
 		"internal/cacheseal",
 		"internal/gwapi",
+		"internal/pkgfmt",
 		"internal/wslentry",
 	},
 	"internal/sample": {},
