@@ -229,7 +229,7 @@ func TestWSLTargetStatusMissing(t *testing.T) {
 // not answer one JSON object, and a refused user (no call at all) are
 // unavailable.
 func TestWSLTargetStatusUnavailable(t *testing.T) {
-	s := &stubWSL{listErr: errors.New("wsl.exe not installed")}
+	s := &stubWSL{listErr: errors.New("wsl.exe not installed"), installErr: errors.New("wsl.exe not installed")}
 	if got := newStubTarget(s).Status(context.Background()); got != HelperUnavailable {
 		t.Errorf("list failure: Status = %q", got)
 	}
@@ -597,17 +597,84 @@ func TestWSLTargetUnknownDistro(t *testing.T) {
 }
 
 // TestWSLTargetListFailureAfterOK: a failing running list after an ok check
-// is unavailable, keeping last_status ok and the last values.
+// falls back to the installed list: the listed distro reports stopped,
+// keeping last_status ok and the last values, and no call names it.
 func TestWSLTargetListFailureAfterOK(t *testing.T) {
 	s := &stubWSL{running: true, answer: okAnswers(1000, 400)}
 	tg := newStubTarget(s)
 	tg.Status(context.Background())
+	before := len(s.recorded())
 	s.set(func() { s.listErr = errors.New("wsl.exe failed") })
-	if got := tg.Status(context.Background()); got != HelperUnavailable {
-		t.Fatalf("Status = %q, want unavailable", got)
+	if got := tg.Status(context.Background()); got != HelperStopped {
+		t.Fatalf("Status = %q, want stopped", got)
+	}
+	for _, c := range s.recorded()[before:] {
+		if c.addressesDistro() {
+			t.Fatalf("a call named the distro after a failed running list: %q", c.args)
+		}
 	}
 	if row := tg.Target(); row.LastStatus != "ok" || row.Platform != pkgfmt.PlatformLinuxX8664 || *row.FreeBytes != 400 {
 		t.Fatalf("row = %+v, want the last ok check kept", row)
+	}
+}
+
+// TestWSLTargetRunningListErrorFallsBack pins the fallback of a failing
+// wsl.exe --list --running --quiet (which may exit non-zero when nothing
+// runs): the installed list decides. A listed distro is stopped and never
+// addressed (that would boot it), an unlisted one is unavailable and gone,
+// and with both lists failing the target is unavailable.
+func TestWSLTargetRunningListErrorFallsBack(t *testing.T) {
+	cases := []struct {
+		name       string
+		notInstall bool
+		installErr error
+		want       HelperStatus
+		lastKept   bool
+	}{
+		{name: "listed", want: HelperStopped, lastKept: true},
+		{name: "not listed", notInstall: true, want: HelperUnavailable},
+		{name: "both fail", installErr: errors.New("wsl.exe failed"), want: HelperUnavailable, lastKept: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := &stubWSL{running: true, answer: okAnswers(1000, 400)}
+			tg := newStubTarget(s)
+			if got := tg.Status(context.Background()); got != HelperOK {
+				t.Fatalf("first Status = %q, want ok", got)
+			}
+			before := len(s.recorded())
+			s.set(func() {
+				s.listErr, s.notInstall, s.installErr = exitErr(1), c.notInstall, c.installErr
+			})
+			if got := tg.Status(context.Background()); got != c.want {
+				t.Fatalf("Status = %q, want %q", got, c.want)
+			}
+			calls := s.recorded()[before:]
+			if len(calls) != 2 {
+				t.Fatalf("calls = %+v, want the running and the installed list only", calls)
+			}
+			for _, call := range calls {
+				if call.addressesDistro() {
+					t.Fatalf("a call named the distro: %q", call.args)
+				}
+			}
+			row := tg.Target()
+			if kept := row.LastStatus == "ok" && row.TotalBytes != nil; kept != c.lastKept {
+				t.Fatalf("row = %+v, last check kept = %v, want %v", row, kept, c.lastKept)
+			}
+		})
+	}
+	// A distro never checked before: a failing running list and a listed
+	// distro is stopped from the first check on (the Ruling T9 offer).
+	s := &stubWSL{listErr: exitErr(1), answer: okAnswers(1, 1)}
+	tg := newStubTarget(s)
+	if got := tg.Status(context.Background()); got != HelperStopped {
+		t.Fatalf("first check: Status = %q, want stopped", got)
+	}
+	for _, c := range s.recorded() {
+		if c.addressesDistro() {
+			t.Fatalf("first check named the distro: %q", c.args)
+		}
 	}
 }
 

@@ -51,12 +51,24 @@ const scriptPATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 // ScriptRun is one install script run: `sh <Script>` with cwd Dir and
 // exactly the environment Env, its stdout and stderr into Log, killed (with
 // its whole process group) after Timeout or when the context ends.
+//
+// Started, when set, is called with the script's process group id right
+// after the shell started and before anything reaps it (so the shell's
+// /proc entry is still there, at worst as a zombie). An error from it stops
+// the group as a cancel does (SIGTERM, SIGKILL after ScriptKillGrace), and
+// RunScript returns that error. The install helper records the group there
+// (its cancel command) and refuses a run whose cancel came first.
 type ScriptRun struct {
 	Dir, Script string
 	Env         []string
 	Timeout     time.Duration
 	Log         *TailBuffer
+	Started     func(pgid int) error
 }
+
+// ScriptKillGrace is how long a script's process group has between SIGTERM
+// and SIGKILL, natively and through the install helper's cancel.
+const ScriptKillGrace = 5 * time.Second
 
 // ScriptExitError is the cause of a CodeScriptFailed whose shell ran and
 // exited unsuccessfully: Code is its exit status, -1 when a signal ended it.

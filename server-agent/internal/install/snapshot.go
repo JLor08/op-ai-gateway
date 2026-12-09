@@ -6,6 +6,7 @@ package install
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -238,18 +239,41 @@ func takeSnapshot(ctx context.Context, root string, cache fileHashCache) ([]Snap
 	return out, nil
 }
 
-// SnapshotDigest is the lowercase hex SHA-256 over the entries sorted by Path,
-// one line each: type NUL path NUL octal-mode NUL size NUL (sha256|link) LF.
+// SnapshotDigest is the lowercase hex SHA-256 over the entries sorted by
+// Path, each framed by length so that no byte of a path or a link target
+// (Linux names may hold LF and other control characters, and an entry
+// decoded from a snapshot file or a helper answer may even hold NUL) can
+// pass for a separator: per entry, in this order,
+//
+//   - the type, the path and the last field (a file's SHA-256, a link's
+//     target, empty for a directory), each as its length in bytes (uint64,
+//     big-endian) followed by the bytes;
+//   - between path and last field: the permission bits (uint32,
+//     big-endian) and the size (uint64, big-endian).
+//
+// The native agent and the install helper both call this function, so a
+// WSL snapshot's digest is computed exactly as a native one.
 func SnapshotDigest(entries []SnapshotEntry) string {
 	s := append([]SnapshotEntry(nil), entries...)
 	sort.Slice(s, func(i, j int) bool { return s[i].Path < s[j].Path })
 	h := sha256.New()
+	var buf []byte
+	field := func(v string) {
+		buf = binary.BigEndian.AppendUint64(buf, uint64(len(v)))
+		buf = append(buf, v...)
+	}
 	for _, e := range s {
 		last := e.SHA256
 		if e.Type == EntrySymlink {
 			last = e.Link
 		}
-		fmt.Fprintf(h, "%s\x00%s\x00%o\x00%d\x00%s\n", e.Type, e.Path, e.Mode, e.Size, last)
+		buf = buf[:0]
+		field(e.Type)
+		field(e.Path)
+		buf = binary.BigEndian.AppendUint32(buf, e.Mode)
+		buf = binary.BigEndian.AppendUint64(buf, uint64(e.Size)) //nolint:gosec // a snapshot size is never negative (ValidSnapshotEntries); the bits are hashed as they are either way
+		field(last)
+		_, _ = h.Write(buf)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

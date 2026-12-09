@@ -1431,11 +1431,17 @@ func (c Config) InstallWSLTargets() []WSLInstallTarget {
 	return out
 }
 
+// MaxWSLInstallRoots bounds install_wsl_roots: the agent reports native plus
+// one copy target per root, and the gateway refuses a targets list of more
+// than nine rows as a whole (gateway maxInstallTargets), which would hide
+// every WSL target.
+const MaxWSLInstallRoots = 8
+
 // validateWSLInstall checks install_wsl_roots and install_wsl_helpers. Each
 // entry is wsl://<distro>/<path> (wslentry.Parse) with a clean absolute Linux
 // path other than "/"; each list names a distro at most once (WSL names are
-// case-insensitive); every root's distro has a helper and every helper's
-// distro a root. Roots need runtime_wsl_exe, a runtime_wsl_user that is not
+// case-insensitive) and the roots at most MaxWSLInstallRoots distros; every
+// root's distro has a helper and every helper's distro a root. Roots need runtime_wsl_exe, a runtime_wsl_user that is not
 // refused (wslentry.UserRefused: the helper never runs as root) and a native
 // install dir: a WSL copy is pulled and staged natively before it is
 // streamed into the distro. The non-Windows precedent of the WSL execution
@@ -1445,6 +1451,9 @@ func (c Config) validateWSLInstall() error {
 	roots, err := parseWSLInstallList("install_wsl_roots", c.InstallWSLRoots)
 	if err != nil {
 		return err
+	}
+	if len(roots) > MaxWSLInstallRoots {
+		return fmt.Errorf("install_wsl_roots has %d entries, at most %d are allowed: the gateway accepts at most %d copy targets per agent (native plus the WSL roots)", len(roots), MaxWSLInstallRoots, MaxWSLInstallRoots+1)
 	}
 	helpers, err := parseWSLInstallList("install_wsl_helpers", c.InstallWSLHelpers)
 	if err != nil {

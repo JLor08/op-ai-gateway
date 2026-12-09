@@ -203,13 +203,19 @@ type helperStatfs struct {
 // check is one Status check. A distro that is not running is looked up in
 // the installed list (wsl.exe --list --quiet, which starts nothing either):
 // one that does not exist (a mistyped name) is unavailable, not stopped.
+//
+// A failing running list (wsl.exe --list --running --quiet may exit
+// non-zero when nothing runs) is read as "not running": the installed list
+// decides, so a listed distro reports stopped and is never addressed, which
+// would boot it. A distro that does run meanwhile then shows stopped until
+// the next check; a copy to it still runs.
 func (t *WSLTarget) check(ctx context.Context) checkResult {
 	if t.usable() != nil {
 		return checkResult{status: HelperUnavailable}
 	}
 	running, err := t.listed(ctx, wslentry.RunningArgs())
 	if err != nil {
-		return checkResult{status: HelperUnavailable}
+		running = false
 	}
 	if !running {
 		exists, err := t.listed(ctx, wslentry.ListArgs())

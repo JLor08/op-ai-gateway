@@ -324,6 +324,92 @@ func TestWSLTargetExists(t *testing.T) {
 	})
 }
 
+// before reports whether a occurs in cmds, followed later by b.
+func before(cmds []string, a, b string) bool {
+	i := slices.Index(cmds, a)
+	return i >= 0 && slices.Index(cmds[i+1:], b) >= 0
+}
+
+// TestWSLCancelCallsHelperCancel: a cancelled run-script that never answers
+// (the stdin EOF did not reach the helper) is followed by the helper's
+// cancel command for the job, after the run-script call returned (its stdin
+// closed) and before the tree is removed.
+func TestWSLCancelCallsHelperCancel(t *testing.T) {
+	w := newWSLEnv(t, nil)
+	var cancelArgs []string
+	var mu sync.Mutex
+	w.stub.wrapCmd("run-script", func(ctx context.Context, _ []string, _ func() ([]byte, error)) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	w.stub.wrapCmd("cancel", func(_ context.Context, args []string, real func() ([]byte, error)) ([]byte, error) {
+		mu.Lock()
+		cancelArgs = slices.Clone(args)
+		mu.Unlock()
+		return real()
+	})
+	w.in.Apply(docOf(toWSL(scriptedCopy(t, w.src, w.srv, "job-k", helperPlatform(t), "sleep 60\n"))))
+	waitPhase(t, w.in, "job-k", transfer.PhaseScripting)
+	waitFor(t, "run-script called", func() bool { return slices.Contains(w.stub.commands(), "run-script") })
+	w.in.Apply(docOf())
+	waitFor(t, "tree removed and record dropped", func() bool { return !exists(w.final()) && !w.led.Pending("job-k") })
+	cmds := w.stub.commands()
+	if !before(cmds, "run-script", "cancel") || !before(cmds, "cancel", "remove") {
+		t.Fatalf("helper commands = %v, want run-script, then cancel, then remove", cmds)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(cancelArgs, []string{"cancel", "--root", w.root, "--job", "job-k"}) {
+		t.Fatalf("cancel args = %q", cancelArgs)
+	}
+}
+
+// TestWSLScriptCancelFails: when the helper's cancel fails too, the script
+// may still run, so the tree is not removed: the record stays pending (the
+// job reports the cancel's cause). The next reconcile cancels first, then
+// removes the tree.
+func TestWSLScriptCancelFails(t *testing.T) {
+	w := newWSLEnv(t, nil)
+	w.in.opts.ScriptTimeout = 50 * time.Millisecond
+	w.in.wslScriptGrace = 50 * time.Millisecond
+	w.stub.wrapCmd("run-script", func(ctx context.Context, _ []string, _ func() ([]byte, error)) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	w.stub.wrapCmd("cancel", lost)
+	w.in.Apply(docOf(toWSL(scriptedCopy(t, w.src, w.srv, "job-f", helperPlatform(t), "sleep 60\n"))))
+	if r := waitPhase(t, w.in, "job-f", transfer.PhaseFailed); r.ErrorCode != CodeScriptTimeout {
+		t.Fatalf("report = %+v", r)
+	}
+	if !w.led.Pending("job-f") || !exists(w.final()) || len(w.removeModes()) != 0 {
+		t.Fatalf("a tree whose script could not be stopped was touched: pending=%v removals=%v", w.led.Pending("job-f"), w.removeModes())
+	}
+	if !exists(filepath.Join(w.root, ".staging", "job-f")) {
+		t.Fatal("the staging of a pending record was removed")
+	}
+	// The reconcile keeps it while the cancel still fails ...
+	n := len(w.stub.commands())
+	w.in.Apply(docOf())
+	waitFor(t, "job-f gone", func() bool { _, ok := jobReport(w.in, "job-f"); return !ok })
+	if err := w.in.ReconcileWSLPending(context.Background(), testDistro); err != nil {
+		t.Fatal(err)
+	}
+	if !w.led.Pending("job-f") || !exists(w.final()) || len(w.removeModes()) != 0 {
+		t.Fatal("the reconcile removed a tree whose script could not be stopped")
+	}
+	// ... and cancels, then removes, once the cancel works.
+	w.stub.wrapCmd("cancel", nil)
+	if err := w.in.ReconcileWSLPending(context.Background(), testDistro); err != nil {
+		t.Fatal(err)
+	}
+	if exists(w.final()) || w.led.Pending("job-f") || w.led.ReconciledAtOpen()["job-f"] != ReconcileInterrupted {
+		t.Fatalf("outcome = %v", w.led.ReconciledAtOpen()["job-f"])
+	}
+	if cmds := w.stub.commands()[n:]; !before(cmds, "cancel", "remove") {
+		t.Fatalf("reconcile commands = %v, want cancel before remove", cmds)
+	}
+}
+
 func TestWSLRunScriptOuterBound(t *testing.T) {
 	w := newWSLEnv(t, nil)
 	w.in.opts.ScriptTimeout = 50 * time.Millisecond
@@ -339,6 +425,9 @@ func TestWSLRunScriptOuterBound(t *testing.T) {
 	}
 	if exists(w.final()) || w.led.Pending("job-t") {
 		t.Fatal("the timed-out install was not removed")
+	}
+	if cmds := w.stub.commands(); !before(cmds, "run-script", "cancel") || !before(cmds, "cancel", "remove") {
+		t.Fatalf("helper commands = %v, want the helper's cancel before the removal", cmds)
 	}
 }
 

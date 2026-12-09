@@ -2951,6 +2951,25 @@ func TestWSLSettingsValidation(t *testing.T) {
 	if err != nil || !slices.Equal(cfg.InstallWSLTargets(), []WSLInstallTarget{{Distro: "Debian", Root: "/srv/env", Helper: "/opt/env"}}) {
 		t.Fatalf("env over file: %+v, %v", cfg.InstallWSLTargets(), err)
 	}
+	// At most MaxWSLInstallRoots roots: native plus the roots is the
+	// gateway's cap of nine copy targets.
+	roots := func(n int) (string, string) {
+		var r, h []string
+		for i := range n {
+			r = append(r, fmt.Sprintf("wsl://D%d/srv/op", i))
+			h = append(h, fmt.Sprintf("wsl://D%d/opt/x", i))
+		}
+		return strings.Join(r, ","), strings.Join(h, ",")
+	}
+	r8, h8 := roots(MaxWSLInstallRoots)
+	if cfg, err := Load(base, with(map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": r8, "OP_AGENT_INSTALL_WSL_HELPERS": h8})); err != nil || len(cfg.InstallWSLTargets()) != MaxWSLInstallRoots {
+		t.Errorf("%d roots: %v", MaxWSLInstallRoots, err)
+	}
+	r9, h9 := roots(MaxWSLInstallRoots + 1)
+	if _, err := Load(base, with(map[string]string{"OP_AGENT_INSTALL_WSL_ROOTS": r9, "OP_AGENT_INSTALL_WSL_HELPERS": h9})); err == nil ||
+		!strings.Contains(err.Error(), "install_wsl_roots has 9 entries, at most 8") {
+		t.Errorf("9 roots: %v, want a startup error naming the cap", err)
+	}
 	for _, flagForm := range []string{"-install-wsl-roots=wsl://Debian/x", "-install-wsl-helpers=wsl://Debian/x"} {
 		if _, err := Load(append(base, flagForm), func(string) string { return "" }); err == nil {
 			t.Errorf("flag %s was accepted; the settings are file or environment only", flagForm)

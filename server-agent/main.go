@@ -66,8 +66,9 @@ func main() {
 	}
 
 	// install-helper is this binary's Linux build run inside a WSL distro by
-	// the Windows agent (wsl.exe -d <distro> -u <runtime_wsl_user> --): it
-	// holds no state and reads no config file.
+	// the Windows agent (wsl.exe -d <distro> -u <runtime_wsl_user> --cd /
+	// --exec <helper> install-helper <cmd>): it holds no state and reads no
+	// config file.
 	if len(os.Args) > 1 && os.Args[1] == "install-helper" {
 		os.Exit(installhelper.Main(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}

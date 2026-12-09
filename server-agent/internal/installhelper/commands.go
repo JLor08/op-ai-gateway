@@ -341,25 +341,35 @@ func cmdStagingList(o *opts, _ io.Reader) (answer, error) {
 // /tmp, PATH, LANG, OP_INSTALL_DIR and the empty mirror hooks).
 var requiredScriptEnv = []string{"OP_PACKAGE_NAME", "OP_PACKAGE_VERSION", "OP_PLATFORM"}
 
-// cmdRunScript: --root --rel binaries/<name>/<version> --script --timeout
-// (0 < t <= 24h) and --env K=V (repeatable). Runs `sh ./<script>` with cwd
-// <root>/<rel> through install.RunScript (own process group, SIGTERM then
-// SIGKILL after 5 s, bounded log drain) under --timeout. Only binary
-// packages have install scripts: a models/ rel is helper.bad_path. The
-// environment is install.ScriptEnv: only its names are accepted;
+// cmdRunScript: --root --rel binaries/<name>/<version> --job --script
+// --timeout (0 < t <= 24h) and --env K=V (repeatable). Runs `sh ./<script>`
+// with cwd <root>/<rel> through install.RunScript (own process group,
+// SIGTERM then SIGKILL after 5 s, bounded log drain) under --timeout. Only
+// binary packages have install scripts: a models/ rel is helper.bad_path.
+// The environment is install.ScriptEnv: only its names are accepted;
 // OP_PACKAGE_NAME and OP_PACKAGE_VERSION are required and must equal rel's
 // name and version, OP_PLATFORM is required and must be this helper's
 // platform (install.platform_mismatch otherwise, and always when the
 // helper's platform is unknown); every other name may only be repeated with
-// the value the helper computes. EOF on stdin cancels (helper.cancelled). Answers {"exit":0,"log":"..."}; a failure
-// carries "exit" (the shell's status, -1 when it did not exit by itself)
-// and "log" as well.
+// the value the helper computes.
+//
+// --job names the job whose staging directory <root>/.staging/<job> (which
+// must exist as a real directory) holds the script's process group record
+// while it runs (scriptcancel.go), for the cancel command. A run whose
+// cancel mark exists already never starts the shell. EOF on stdin cancels
+// too. Either cancel answers helper.cancelled.
+//
+// Answers {"exit":0,"log":"..."}; a failure carries "exit" (the shell's
+// status, -1 when it did not exit by itself) and "log" as well.
 func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
 	root, err := checkRoot(o.root)
 	if err != nil {
 		return nil, err
 	}
-	_ = root.Close()
+	defer root.Close()
+	if err := checkJob(o.job); err != nil {
+		return nil, err
+	}
 	kind, err := checkRel(o.rel)
 	if err != nil {
 		return nil, err
@@ -382,6 +392,14 @@ func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
 	if err := checkPackageDir(o.root, o.rel); err != nil {
 		return nil, err
 	}
+	staging := stagingRel(o.job)
+	if err := checkPackageDir(o.root, staging); err != nil {
+		return nil, err
+	}
+	if cancelRequested(root, staging) {
+		return nil, &failure{code: CodeCancelled, extra: answer{"exit": -1, "log": ""}}
+	}
+	defer removeScriptRecord(root, staging)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if stdin != nil {
@@ -397,6 +415,7 @@ func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
 		Env:     env,
 		Timeout: o.timeout,
 		Log:     log,
+		Started: scriptStarted(root, staging),
 	})
 	if err == nil {
 		return answer{"exit": 0, "log": log.String()}, nil
@@ -406,7 +425,9 @@ func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
 		exit = ee.Code
 	}
 	code := codeOf(err)
-	if errors.Is(err, context.Canceled) {
+	// A cancel by EOF, by the mark seen at start, or by the cancel command
+	// (which kills the group: the shell then ended by a signal).
+	if errors.Is(err, context.Canceled) || errors.Is(err, errCancelMarked) || cancelRequested(root, staging) {
 		code = CodeCancelled
 	}
 	return nil, &failure{code: code, extra: answer{"exit": exit, "log": log.String()}}

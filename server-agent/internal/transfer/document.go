@@ -198,7 +198,9 @@ type JobReport struct {
 }
 
 // JobResult is what a finished job produced. Entries is the marshalled
-// []pkgfmt.Entry of an archive, so this package stays independent of pkgfmt.
+// []pkgfmt.Entry of an archive, carried raw (this package passes it through
+// and never reads it); Descriptor is typed, so this package imports pkgfmt
+// for it.
 type JobResult struct {
 	Files         []FileSpec      `json:"files,omitempty"`
 	Entries       json.RawMessage `json:"entries,omitempty"`

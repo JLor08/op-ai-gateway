@@ -5,10 +5,12 @@ package install
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -268,5 +270,68 @@ func TestTakeSnapshotRefusesNonDirectoryRoot(t *testing.T) {
 	must(t, os.WriteFile(file, []byte("x"), 0o644))
 	if _, err := TakeSnapshot(file); !errors.Is(err, ErrInstalledUnexpectedFile) {
 		t.Fatalf("file root: %v", err)
+	}
+}
+
+// oldSnapshotFraming is the digest input of the first snapshot format (type
+// NUL path NUL octal-mode NUL size NUL last LF), kept to show what the length
+// framing fixes.
+func oldSnapshotFraming(entries []SnapshotEntry) string {
+	var b strings.Builder
+	for _, e := range entries {
+		last := e.SHA256
+		if e.Type == EntrySymlink {
+			last = e.Link
+		}
+		fmt.Fprintf(&b, "%s\x00%s\x00%o\x00%d\x00%s\n", e.Type, e.Path, e.Mode, e.Size, last)
+	}
+	return b.String()
+}
+
+// TestSnapshotDigestFraming: the digest frames every field by length, so two
+// different entry lists never share a digest input. The first pair framed
+// alike under the separator format (a decoded entry whose path holds NUL
+// and LF swallows a second entry: ValidSnapshotEntries accepts both lists);
+// names with LF or other control characters, which Linux allows, stay
+// apart too.
+func TestSnapshotDigestFraming(t *testing.T) {
+	two := []SnapshotEntry{
+		{Path: "a", Type: EntryDir, Mode: 0o555},
+		{Path: "b", Type: EntryDir, Mode: 0o555},
+	}
+	one := []SnapshotEntry{{Path: "a\x00555\x000\x00\ndir\x00b", Type: EntryDir, Mode: 0o555}}
+	if !ValidSnapshotEntries(two) || !ValidSnapshotEntries(one) {
+		t.Fatal("fixture: both lists must pass ValidSnapshotEntries")
+	}
+	if oldSnapshotFraming(two) != oldSnapshotFraming(one) {
+		t.Fatal("fixture: the lists must collide under the old framing")
+	}
+	if SnapshotDigest(two) == SnapshotDigest(one) {
+		t.Fatal("two different snapshots share a digest")
+	}
+	sha := strings.Repeat("a", 64)
+	pairs := [][2][]SnapshotEntry{
+		{
+			{{Path: "x\nfile", Type: EntrySymlink, Mode: 0o777, Link: "t"}},
+			{{Path: "x", Type: EntrySymlink, Mode: 0o777, Link: "t\nfile"}},
+		},
+		{
+			{{Path: "a", Type: EntrySymlink, Mode: 0o777, Link: "t\x01"}, {Path: "b", Type: EntryFile, Mode: 0o444, Size: 1, SHA256: sha}},
+			{{Path: "a", Type: EntrySymlink, Mode: 0o777, Link: "t"}, {Path: "b", Type: EntryFile, Mode: 0o444, Size: 1, SHA256: sha}},
+		},
+		{
+			{{Path: "p\tq", Type: EntryFile, Mode: 0o444, Size: 10, SHA256: sha}},
+			{{Path: "p\tq", Type: EntryFile, Mode: 0o444, Size: 1, SHA256: sha}},
+		},
+	}
+	for i, p := range pairs {
+		if SnapshotDigest(p[0]) == SnapshotDigest(p[1]) {
+			t.Errorf("pair %d: different snapshots share a digest", i)
+		}
+	}
+	// Order-independent and stable, as before.
+	rev := []SnapshotEntry{two[1], two[0]}
+	if SnapshotDigest(rev) != SnapshotDigest(two) || len(SnapshotDigest(two)) != 64 {
+		t.Fatal("digest depends on entry order or is not hex SHA-256")
 	}
 }

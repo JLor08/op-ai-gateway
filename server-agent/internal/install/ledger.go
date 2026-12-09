@@ -929,9 +929,11 @@ func (l *Ledger) snapshotJobsLocked() map[string]struct{} {
 // may start (and that Lookup and VerifyInstalledBinary answer for):
 //   - a snapshot record: each descriptor entry point that its snapshot holds
 //     as a regular file with an execute bit;
-//   - a record whose descriptor has entry points: each entry point that is
-//     an executable file of the record;
-//   - any other record: every executable file (the legacy rule).
+//   - a record with a descriptor: each declared entry point that is an
+//     executable file of the record (a descriptor that declares none
+//     permits nothing, natively as in WSL: spec 5.5);
+//   - a record without a descriptor: every executable file (the legacy
+//     rule).
 //
 // Caller holds mu (or is the constructor).
 func (l *Ledger) entrypointFilesLocked(r Record) []RecordFile {
@@ -947,7 +949,7 @@ func (l *Ledger) entrypointFilesLocked(r Record) []RecordFile {
 				out = append(out, f)
 			}
 		}
-	case r.Descriptor != nil && len(r.Descriptor.Entrypoints) > 0:
+	case r.Descriptor != nil:
 		for _, ep := range r.Descriptor.Entrypoints {
 			for _, f := range r.Files {
 				if f.RelPath == ep && f.Executable {
@@ -1458,9 +1460,10 @@ func (l *Ledger) Records() []Record {
 }
 
 // Entrypoints lists, sorted, the absolute paths the binary inventory shows
-// for the native committed binary records: for a record whose descriptor has
-// entry points exactly <Path>/<entry point> each, for any other record every
-// executable file. Pending, dormant and WSL records contribute nothing.
+// for the native committed binary records: for a record with a descriptor
+// exactly <Path>/<entry point> for each declared entry point (none when it
+// declares none), for a record without one every executable file. Pending,
+// dormant and WSL records contribute nothing.
 // Listing says nothing about whether one may run, which
 // VerifyInstalledBinary decides per path.
 func (l *Ledger) Entrypoints() []string {
@@ -1471,7 +1474,7 @@ func (l *Ledger) Entrypoints() []string {
 		if r.Target != "" || r.Kind != pkgfmt.KindBinary {
 			continue
 		}
-		if r.Descriptor != nil && len(r.Descriptor.Entrypoints) > 0 {
+		if r.Descriptor != nil {
 			for _, ep := range r.Descriptor.Entrypoints {
 				out = append(out, filepath.Join(r.Path, filepath.FromSlash(ep)))
 			}
@@ -1880,11 +1883,15 @@ func sameDirComponents(pa, ra string, pparts, rparts []string) (same bool, err e
 // (CheckInstalledBinaryWarm) hits. Snapshot records are left to Reverify,
 // which verifies their trees through the snapshot cache and so warms it (the
 // prewarm loop runs both). Model records are never hashed here: nothing
-// consults them. Failures are ignored; verification reports them. A
-// cancelled ctx stops it between files.
+// consults them, nor is a record whose descriptor declares no entry points:
+// nothing of it can start. Failures are ignored; verification reports them.
+// A cancelled ctx stops it between files.
 func (l *Ledger) Prewarm(ctx context.Context) {
 	for _, rec := range l.Records() {
 		if rec.Target != "" || rec.Kind != pkgfmt.KindBinary || rec.SnapshotDigest != "" {
+			continue
+		}
+		if rec.Descriptor != nil && len(rec.Descriptor.Entrypoints) == 0 {
 			continue
 		}
 		for _, f := range rec.Files {

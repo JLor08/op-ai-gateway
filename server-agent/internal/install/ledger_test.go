@@ -1604,7 +1604,8 @@ func TestEntrypointsIndex(t *testing.T) {
 		Descriptor: testDescriptor("", "run"),
 	}
 	must(t, l.Add(limited))
-	// A descriptor without entry points keeps the legacy rule.
+	// A descriptor without entry points permits nothing (spec 5.5): no
+	// legacy fallback to "every executable file".
 	free := filepath.Join(e.bins, "free", "v3")
 	must(t, os.MkdirAll(free, 0o755))
 	must(t, os.WriteFile(filepath.Join(free, "x"), a, 0o755))
@@ -1613,7 +1614,7 @@ func TestEntrypointsIndex(t *testing.T) {
 		Files:      []RecordFile{{RelPath: "x", Size: int64(len(a)), SHA256: shaHex(a), Executable: true}},
 		Descriptor: testDescriptor(""),
 	}))
-	want := []string{filepath.Join(legacy.Path, "bin", "server"), filepath.Join(free, "x"), filepath.Join(lim, "run")}
+	want := []string{filepath.Join(legacy.Path, "bin", "server"), filepath.Join(lim, "run")}
 	sort.Strings(want)
 	if got := l.Entrypoints(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Entrypoints = %v, want %v", got, want)
@@ -1628,6 +1629,59 @@ func TestEntrypointsIndex(t *testing.T) {
 	}
 	if inst, err := l.VerifyInstalledBinary(filepath.Join(lim, "helper")); inst || err != nil {
 		t.Fatalf("non-entry-point: installed=%v err=%v", inst, err)
+	}
+	if inst, err := l.VerifyInstalledBinary(filepath.Join(free, "x")); inst || err != nil {
+		t.Fatalf("zero-entry-point descriptor: installed=%v err=%v", inst, err)
+	}
+}
+
+// TestZeroEntrypointDescriptorPermitsNothing pins spec 5.5 natively: a
+// script-less binary package whose descriptor declares no entry points has
+// nothing startable. Lookup, both verifications, the warm check and the
+// inventory all refuse or omit every one of its executables, while the
+// same files without a descriptor keep the legacy rule.
+func TestZeroEntrypointDescriptorPermitsNothing(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	dir := filepath.Join(e.bins, "plat", "v1")
+	must(t, os.MkdirAll(filepath.Join(dir, "bin"), 0o755))
+	a, b := []byte("server"), []byte("tool")
+	must(t, os.WriteFile(filepath.Join(dir, "bin", "server"), a, 0o755))
+	must(t, os.WriteFile(filepath.Join(dir, "bin", "tool"), b, 0o755))
+	files := []RecordFile{
+		{RelPath: "bin/server", Size: int64(len(a)), SHA256: shaHex(a), Executable: true},
+		{RelPath: "bin/tool", Size: int64(len(b)), SHA256: shaHex(b), Executable: true},
+	}
+	must(t, l.Add(Record{
+		JobID: "j1", Kind: "binary", Name: "plat", Version: "v1", Path: dir, InstalledAt: time.Unix(1000, 0).UTC(),
+		Files: files, Descriptor: testDescriptor(""),
+	}))
+	if got := l.Entrypoints(); len(got) != 0 {
+		t.Fatalf("Entrypoints = %v, want none", got)
+	}
+	for _, rel := range []string{"bin/server", "bin/tool"} {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if _, _, ok := l.Lookup(p); ok {
+			t.Fatalf("%s: Lookup found a zero-entry-point descriptor file", rel)
+		}
+		if inst, err := l.VerifyInstalledBinary(p); inst || err != nil {
+			t.Fatalf("%s: VerifyInstalledBinary installed=%v err=%v", rel, inst, err)
+		}
+		if inst, err := l.CheckInstalledBinaryWarm(p); inst || err != nil {
+			t.Fatalf("%s: CheckInstalledBinaryWarm installed=%v err=%v", rel, inst, err)
+		}
+	}
+	// The same files without a descriptor keep the legacy rule.
+	must(t, l.Remove("j1"))
+	must(t, l.Add(Record{
+		JobID: "j2", Kind: "binary", Name: "plat", Version: "v1", Path: dir, InstalledAt: time.Unix(2000, 0).UTC(),
+		Files: files,
+	}))
+	if got := l.Entrypoints(); len(got) != 2 {
+		t.Fatalf("legacy Entrypoints = %v, want both executables", got)
+	}
+	if inst, err := l.VerifyInstalledBinary(filepath.Join(dir, "bin", "tool")); !inst || err != nil {
+		t.Fatalf("legacy: installed=%v err=%v", inst, err)
 	}
 }
 

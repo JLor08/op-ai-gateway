@@ -88,6 +88,10 @@ const (
 	// side gives up on a run-script the helper did not end
 	// (Installer.wslScriptGrace).
 	defaultWSLScriptGrace = time.Minute
+	// wslCancelTimeout bounds the helper's cancel of a script (SIGTERM,
+	// SIGKILL after install.ScriptKillGrace, then the wait for the group to
+	// be gone) plus the wsl.exe start.
+	wslCancelTimeout = 30 * time.Second
 )
 
 // copyTarget resolves a copy job's target: "" or "native" is this host
@@ -584,6 +588,14 @@ func wslRenameOutcome(ctx context.Context, t *WSLTarget, jobID, rel string) rena
 // happened or neither path exists (aborted, nothing on disk touched), it
 // happened (undoWSLLocked), or it can not be told (the record stays pending
 // for the reconcile).
+//
+// The settling probe can race a rename that is still running: killing
+// wsl.exe does not stop the helper in the distro, so a cancelled rename may
+// complete after the probe saw "not done" and the record was aborted. The
+// tree then sits at the final path unrecorded: nothing is deleted (no
+// record, no removal), but the portal cannot delete it and a later copy of
+// the same package fails install.target_exists until an operator removes
+// it. A rename is one rename(2) call, so the window is the helper's start.
 func (in *Installer) beginRenameWSL(ctx context.Context, st *jobState, files []RecordFile, desc *pkgfmt.Descriptor, phase string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -675,11 +687,14 @@ func (in *Installer) undoWSLLocked(st *jobState, files []RecordFile, scripted bo
 //
 //  1. under the target's lock: the probe, Begin with PhaseScripting, then
 //     rename (beginRenameWSL);
-//  2. phase scripting, run-script at the final path (stdin held open for
-//     the whole run: a cancel closes it, which the helper reads as cancel
-//     and kills the script's process group; the helper enforces
+//  2. phase scripting, run-script at the final path with --job (stdin held
+//     open for the whole run: a cancel closes it, which the helper reads as
+//     cancel and kills the script's process group; the helper enforces
 //     install_script_timeout itself, and this side gives up
-//     wslScriptGrace later: install.script_timeout). The log is reported
+//     wslScriptGrace later: install.script_timeout). A run-script without
+//     an answer (a cancel, the outer bound, wsl.exe lost) is followed by
+//     the helper's cancel command (stopWSLScript), which stops the group
+//     whether or not the stdin EOF reached the helper. The log is reported
 //     once the helper answers;
 //  3. seal-snapshot with the entry points; the snapshot digest is computed
 //     again here from the entries the helper returned and must equal the
@@ -688,7 +703,10 @@ func (in *Installer) undoWSLLocked(st *jobState, files []RecordFile, scripted bo
 //  4. SetSnapshot, then Commit under the target's lock.
 //
 // Any failure after the rename removes the tree (remove mode "tree") and
-// aborts the record (discardWSL). It returns the snapshot digest.
+// aborts the record (discardWSL), except when the script may still run (its
+// cancel failed): then nothing is removed and the record stays pending, and
+// the reconcile cancels and removes it later. It returns the snapshot
+// digest.
 func (in *Installer) installWSLScripted(ctx context.Context, st *jobState, files []RecordFile, desc pkgfmt.Descriptor) (string, error) {
 	if err := in.beginRenameScripted(ctx, st, files, desc); err != nil {
 		return "", err
@@ -696,11 +714,39 @@ func (in *Installer) installWSLScripted(ctx context.Context, st *jobState, files
 	st.job.setPhase(transfer.PhaseScripting)
 	digest, err := in.wslScriptAndSnapshot(ctx, st, desc)
 	if err != nil {
+		var running *wslScriptMayRun
+		if errors.As(err, &running) {
+			in.setWSLLive(st.id, false)
+			return "", running.err
+		}
 		in.discardWSL(st, files)
 		return "", err
 	}
 	in.setWSLLive(st.id, false)
 	return digest, nil
+}
+
+// wslScriptMayRun is wslScriptAndSnapshot's failure when run-script ended
+// without an answer and the helper's cancel failed too: the script may
+// still write to the tree, so it must not be removed now.
+type wslScriptMayRun struct{ err error }
+
+func (e *wslScriptMayRun) Error() string { return e.err.Error() }
+func (e *wslScriptMayRun) Unwrap() error { return e.err }
+
+// stopWSLScript runs the helper's cancel command for job (on its own
+// context, bounded by wslCancelTimeout: the job's is over), after the
+// run-script call returned, so its stdin is closed already. The helper
+// stops the script's process group and answers once it is gone; it answers
+// {} as well when nothing runs. A failure is logged and returned.
+func stopWSLScript(t *WSLTarget, jobID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), wslCancelTimeout)
+	defer cancel()
+	err := t.Call(ctx, "cancel", []string{"--job", jobID}, nil, nil, nil)
+	if err != nil {
+		slog.Warn("install: the install script of a WSL job could not be stopped through the helper", "job", jobID, "error_code", reportCode(err))
+	}
+	return err
 }
 
 // beginRenameScripted is step 1 of installWSLScripted. The job stays live
@@ -740,7 +786,7 @@ type wslSnapshotAnswer struct {
 func (in *Installer) wslScriptAndSnapshot(ctx context.Context, st *jobState, desc pkgfmt.Descriptor) (string, error) {
 	pkg := st.job.spec.Package
 	args := []string{
-		"--rel", st.finalRel, "--script", desc.InstallScript, "--timeout", in.opts.ScriptTimeout.String(),
+		"--rel", st.finalRel, "--job", st.id, "--script", desc.InstallScript, "--timeout", in.opts.ScriptTimeout.String(),
 		"--env", "OP_PACKAGE_NAME=" + pkg.Name, "--env", "OP_PACKAGE_VERSION=" + pkg.Version, "--env", "OP_PLATFORM=" + desc.Platform,
 	}
 	var run wslRunScriptAnswer
@@ -751,8 +797,20 @@ func (in *Installer) wslScriptAndSnapshot(ctx context.Context, st *jobState, des
 	if run.Log != nil {
 		_, _ = st.job.startScriptLog().Write([]byte(*run.Log))
 	}
-	if timedOut {
-		return "", &Error{Code: CodeScriptTimeout, Err: errors.New("the helper did not end the script within install_script_timeout")}
+	// Call has returned, so the runner closed stdin. Without a helper answer
+	// the script may still run (the EOF may not have reached the helper, or
+	// wsl.exe was lost): stop it through the cancel command before anything
+	// removes the tree.
+	var he *HelperError
+	if err != nil && (timedOut || ctx.Err() != nil || !errors.As(err, &he)) {
+		cause := err
+		if timedOut {
+			cause = &Error{Code: CodeScriptTimeout, Err: errors.New("the helper did not end the script within install_script_timeout")}
+		}
+		if stopWSLScript(st.wsl, st.id) != nil {
+			return "", &wslScriptMayRun{err: cause}
+		}
+		return "", cause
 	}
 	if err != nil {
 		return "", err
@@ -842,7 +900,9 @@ func reportCode(err error) string { return failedReport("", err).ErrorCode }
 //     final path), or neither path exists (nothing on disk to remove): the
 //     record is dropped without any disk action (ReconcileDropped);
 //   - the rename happened (the tree at the final path, no staged tree): a
-//     scripting record (the script was interrupted) has its tree removed
+//     scripting record (the script was interrupted) has its script stopped
+//     through the helper's cancel command (it may still run in the distro;
+//     a failed cancel keeps the record pending), then its tree removed
 //     through the helper (remove mode "tree") and is dropped
 //     (ReconcileInterrupted; a listed job of that id reports
 //     install.script_interrupted); a removal that fails keeps it pending
@@ -925,6 +985,13 @@ func (in *Installer) reconcileWSLRecord(ctx context.Context, t *WSLTarget, p WSL
 		return
 	}
 	if scripting {
+		// The script of an earlier run of this agent may still run in the
+		// distro (killing wsl.exe does not stop it): stop it first, and keep
+		// the record pending while that fails.
+		if err := stopWSLScript(t, rec.JobID); err != nil {
+			_ = led.SettleWSL(rec.JobID, ReconcileInterrupted, true)
+			return
+		}
 		rctx, cancel := context.WithTimeout(ctx, wslCleanupTimeout)
 		err := t.Call(rctx, "remove", []string{"--rel", rel}, wslTreeHeader, nil, nil)
 		cancel()

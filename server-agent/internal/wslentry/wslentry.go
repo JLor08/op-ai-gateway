@@ -62,7 +62,8 @@ func RunningArgs() []string { return []string{"--list", "--running", "--quiet"} 
 func ListArgs() []string { return []string{"--list", "--quiet"} }
 
 // ParseRunning reads the output of wsl.exe --list --running --quiet (or
-// --list --quiet, the same format): one name per line, returned lowercased (WSL distro names are case-insensitive).
+// --list --quiet, the same format): one name per line, returned lowercased
+// (WSL distro names are case-insensitive).
 // A wsl.exe that ignores WSL_UTF8 answers in UTF-16LE, which reads as
 // NUL-interleaved bytes, so every NUL and the BOM (UTF-8 EF BB BF, or FF FE as
 // UTF-16LE bytes) are dropped before splitting; CRs and blanks are trimmed per

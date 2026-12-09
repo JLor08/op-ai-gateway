@@ -47,6 +47,15 @@ func TestParseDescriptorRefuses(t *testing.T) {
 		"not json":          `nope`,
 		"non-ascii path":    `{"platform":"linux-x86_64","entrypoints":["bin/é"]}`,
 		"empty entrypoint":  `{"platform":"linux-x86_64","entrypoints":[""]}`,
+		"dot segment":       `{"platform":"linux-x86_64","entrypoints":["a/./b"]}`,
+		"trailing slash":    `{"platform":"linux-x86_64","entrypoints":["a/"]}`,
+		"reserved name":     `{"platform":"linux-x86_64","entrypoints":["con.txt"]}`,
+		"reserved COM1":     `{"platform":"linux-x86_64","entrypoints":["bin/COM1.exe"]}`,
+		"reserved LPT9":     `{"platform":"linux-x86_64","entrypoints":["lpt9"]}`,
+		"trailing dot":      `{"platform":"linux-x86_64","entrypoints":["bin/x."]}`,
+		"trailing space":    `{"platform":"linux-x86_64","entrypoints":["bin/x "]}`,
+		"path too long":     `{"platform":"linux-x86_64","entrypoints":["` + strings.Repeat("a", maxNameLen+1) + `"]}`,
+		"path too deep":     `{"platform":"linux-x86_64","entrypoints":["` + strings.Repeat("a/", maxNameSegments) + `x"]}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {

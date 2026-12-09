@@ -3,7 +3,8 @@
 
 // Package installhelper is `op-ai-server-agent install-helper <cmd>`: the
 // Linux build of the agent run inside a WSL distro by the Windows agent
-// (wsl.exe -d <distro> -u <runtime_wsl_user> --), so packages can be
+// (wsl.exe -d <distro> -u <runtime_wsl_user> --cd / --exec <helper>
+// install-helper <cmd>), so packages can be
 // installed into the distro's own file system. It holds no state: the
 // ledger, the snapshots and the hash cache stay on the Windows side, which
 // passes them in. Every check and removal is the native agent's own code
@@ -84,11 +85,12 @@ var commands = map[string]command{
 	}), run: cmdModelPut},
 	"assemble": {flags: flagsOf(rootFlag, jobFlag), run: cmdAssemble},
 	"rename":   {flags: flagsOf(rootFlag, jobFlag, relFlag), run: cmdRename},
-	"run-script": {flags: flagsOf(rootFlag, relFlag, func(fs *flag.FlagSet, o *opts) {
+	"run-script": {flags: flagsOf(rootFlag, relFlag, jobFlag, func(fs *flag.FlagSet, o *opts) {
 		fs.StringVar(&o.script, "script", "", "")
 		fs.DurationVar(&o.timeout, "timeout", 0, "")
 		fs.Var(&o.env, "env", "")
 	}), run: cmdRunScript},
+	"cancel": {flags: flagsOf(rootFlag, jobFlag), run: cmdCancel},
 	"seal-snapshot": {flags: flagsOf(rootFlag, relFlag, func(fs *flag.FlagSet, o *opts) {
 		fs.Var(&o.entrypoints, "entrypoint", "")
 	}), run: cmdSealSnapshot},
@@ -101,8 +103,9 @@ var commands = map[string]command{
 }
 
 // Main runs `install-helper <args>` and returns the exit status. stdin
-// carries a command's header and payload (or, for run-script, the cancel:
-// EOF); stdout gets the one answer object. stderr is not written.
+// carries a command's header and payload (or, for run-script, a cancel:
+// EOF, besides the cancel command); stdout gets the one answer object.
+// stderr is not written.
 func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ans, err := dispatch(args, stdin)
 	out := answer{}

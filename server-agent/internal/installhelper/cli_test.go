@@ -192,9 +192,10 @@ func TestHelperRefusesRoot(t *testing.T) {
 	for _, args := range [][]string{
 		{"statfs", "--root", root},
 		{"rename", "--root", root, "--job", "j", "--rel", "binaries/a/b"},
-		{"run-script", "--root", root, "--rel", "binaries/a/b", "--script", "s.sh", "--timeout", "1m"},
+		{"run-script", "--root", root, "--rel", "binaries/a/b", "--job", "j", "--script", "s.sh", "--timeout", "1m"},
 		{"seal-snapshot", "--root", root, "--rel", "binaries/a/b"},
 		{"remove", "--root", root, "--staging", "--job", "j"},
+		{"cancel", "--root", root, "--job", "j"},
 		{},                               // no command
 		{"bogus"},                        // an unknown command
 		{"statfs", "--no-such-flag"},     // a flag nothing defines
@@ -222,8 +223,11 @@ func TestHelperRefusesPathEscape(t *testing.T) {
 		{"seal-snapshot", "--root", root, "--rel", "other/a/b"},
 		{"rename", "--root", root, "--job", "../j", "--rel", "binaries/a/b"},
 		{"remove", "--root", root, "--staging", "--job", ".."},
+		{"cancel", "--root", root, "--job", "../j"},
+		{"cancel", "--root", root, "--job", ""},
+		{"cancel", "--root", "relative", "--job", "j"},
 		{
-			"run-script", "--root", root, "--rel", "binaries/a/b", "--script", "../s.sh", "--timeout", "1m",
+			"run-script", "--root", root, "--rel", "binaries/a/b", "--job", "j", "--script", "../s.sh", "--timeout", "1m",
 			"--env", "OP_PACKAGE_NAME=a", "--env", "OP_PACKAGE_VERSION=b", "--env", "OP_PLATFORM=" + install.NativePlatform(),
 		},
 	} {
@@ -352,7 +356,7 @@ func TestHelperRunScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := []string{"--env", "OP_PACKAGE_NAME=tool", "--env", "OP_PACKAGE_VERSION=1.0", "--env", "OP_PLATFORM=" + install.NativePlatform()}
-	args := append([]string{"run-script", "--root", root, "--rel", "binaries/tool/1.0", "--script", "setup.sh", "--timeout", "1m"}, env...)
+	args := append([]string{"run-script", "--root", root, "--rel", "binaries/tool/1.0", "--job", "j1", "--script", "setup.sh", "--timeout", "1m"}, env...)
 
 	r := call(t, nil, args...)
 	wantOK(t, r)
@@ -404,23 +408,23 @@ func TestHelperRunScript(t *testing.T) {
 			"--env", "OP_PLATFORM="+install.NativePlatform())...), CodeBadArgs)
 	}
 	// Only binary packages have install scripts.
-	wantCode(t, call(t, nil, "run-script", "--root", root, "--rel", "models/chat/m", "--script", "setup.sh", "--timeout", "1m",
+	wantCode(t, call(t, nil, "run-script", "--root", root, "--rel", "models/chat/m", "--job", "j1", "--script", "setup.sh", "--timeout", "1m",
 		"--env", "OP_PACKAGE_NAME=m", "--env", "OP_PACKAGE_VERSION=1", "--env", "OP_PLATFORM="+install.NativePlatform()), CodeBadPath)
 	// A helper built for an unknown platform runs no script.
 	nativePlatform = func() string { return "" }
 	wantCode(t, call(t, nil, append(append([]string(nil), base...), "--env", "OP_PACKAGE_NAME=tool", "--env", "OP_PACKAGE_VERSION=1.0",
 		"--env", "OP_PLATFORM=")...), install.CodePlatformMismatch)
 	nativePlatform = install.NativePlatform
-	wantCode(t, call(t, nil, "run-script", "--root", root, "--rel", "binaries/tool/1.0", "--script", "setup.sh", "--timeout", "1m"), CodeBadArgs)
+	wantCode(t, call(t, nil, "run-script", "--root", root, "--rel", "binaries/tool/1.0", "--job", "j1", "--script", "setup.sh", "--timeout", "1m"), CodeBadArgs)
 	wantCode(t, call(t, nil, append(append([]string(nil), args[:len(args)-len(env)]...),
 		"--env", "OP_PACKAGE_NAME=tool", "--env", "OP_PACKAGE_VERSION=1.0", "--env", "OP_PLATFORM=other-platform")...), install.CodePlatformMismatch)
-	wantCode(t, call(t, nil, "run-script", "--root", root, "--rel", "binaries/tool/1.0", "--script", "setup.sh", "--timeout", "0s"), CodeBadArgs)
+	wantCode(t, call(t, nil, "run-script", "--root", root, "--rel", "binaries/tool/1.0", "--job", "j1", "--script", "setup.sh", "--timeout", "0s"), CodeBadArgs)
 
 	// A failing script: its exit code and log.
 	if err := os.WriteFile(filepath.Join(final, "fail.sh"), []byte("echo oops; exit 3\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	r = call(t, nil, append([]string{"run-script", "--root", root, "--rel", "binaries/tool/1.0", "--script", "fail.sh", "--timeout", "1m"}, env...)...)
+	r = call(t, nil, append([]string{"run-script", "--root", root, "--rel", "binaries/tool/1.0", "--job", "j1", "--script", "fail.sh", "--timeout", "1m"}, env...)...)
 	wantCode(t, r, install.CodeScriptFailed)
 	if r.Exit == nil || *r.Exit != 3 || !strings.Contains(r.Log, "oops") {
 		t.Fatalf("failed script: exit %v log %q", r.Exit, r.Log)
@@ -431,7 +435,7 @@ func TestHelperRunScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	r = call(t, nil, append([]string{"run-script", "--root", root, "--rel", "binaries/tool/1.0", "--script", "slow.sh", "--timeout", "300ms"}, env...)...)
+	r = call(t, nil, append([]string{"run-script", "--root", root, "--rel", "binaries/tool/1.0", "--job", "j1", "--script", "slow.sh", "--timeout", "300ms"}, env...)...)
 	wantCode(t, r, install.CodeScriptTimeout)
 	if time.Since(start) > 10*time.Second || !strings.Contains(r.Log, "slow") {
 		t.Fatalf("timeout took %v, log %q", time.Since(start), r.Log)
@@ -451,7 +455,7 @@ func TestHelperRunScriptCancelOnEOF(t *testing.T) {
 	pr, pw := io.Pipe()
 	done := make(chan result, 1)
 	go func() {
-		done <- call(t, pr, "run-script", "--root", root, "--rel", "binaries/tool/1.0", "--script", "s.sh", "--timeout", "1m",
+		done <- call(t, pr, "run-script", "--root", root, "--rel", "binaries/tool/1.0", "--job", "j1", "--script", "s.sh", "--timeout", "1m",
 			"--env", "OP_PACKAGE_NAME=tool", "--env", "OP_PACKAGE_VERSION=1.0", "--env", "OP_PLATFORM="+install.NativePlatform())
 	}()
 	var pid int

@@ -39,7 +39,8 @@ const (
 	CodeProtocol = install.CodeHelperProtocol
 	// CodeRootMissing: --root is not an existing directory.
 	CodeRootMissing = install.CodeHelperRootMissing
-	// CodeCancelled: run-script was cancelled by EOF on stdin.
+	// CodeCancelled: run-script was cancelled, by EOF on stdin or by the
+	// cancel command (its mark, or the kill of the recorded group).
 	CodeCancelled = install.CodeHelperCancelled
 )
 
