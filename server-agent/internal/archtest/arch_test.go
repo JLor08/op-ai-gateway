@@ -115,9 +115,10 @@ var allowedDeps = map[string][]string{
 		"internal/install",
 		"internal/pkgfmt",
 	},
-	"internal/pkgfmt":    {},
-	"internal/resumable": {},
-	"internal/rpcrelay":  {},
+	"internal/mirror/store": {},
+	"internal/pkgfmt":       {},
+	"internal/resumable":    {},
+	"internal/rpcrelay":     {},
 	"internal/runtime": {
 		"internal/cacheseal",
 		"internal/gwapi",
