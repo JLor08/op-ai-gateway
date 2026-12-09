@@ -187,7 +187,7 @@ func main() {
 	// the policy verifies installed binaries against it.
 	var ledger *install.Ledger
 	if cfg.InstallConfigured() {
-		ledger = install.OpenLedger(cfg.InstallLedgerPath(), cfg.InstallBinariesDir, cfg.InstallModelsDir,
+		ledger = install.OpenLedger(cfg.InstallLedgerPath(), install.LedgerDirs{Binaries: cfg.InstallBinariesDir, Models: cfg.InstallModelsDir},
 			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
 	}
 	// The binary inventory lists (and, verified, probes) the ledger's

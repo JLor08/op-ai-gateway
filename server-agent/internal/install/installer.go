@@ -58,7 +58,26 @@ type Record struct {
 	// binary, the manifest files for a model.
 	Files       []RecordFile
 	InstalledAt time.Time
+	// Target is where the package is installed: "" natively, "wsl:<distro>"
+	// inside a WSL distro (Path is then a Linux path in that distro).
+	Target string `json:",omitempty"`
+	// Descriptor is the package's op-package.json, when it has one. Its entry
+	// points, when set, are the only files of the package that may start.
+	Descriptor *pkgfmt.Descriptor `json:",omitempty"`
+	// Phase is set on pending records only: "" or PhaseScripting (the tree
+	// is at its final path and the install script runs or ran there).
+	Phase string `json:",omitempty"`
+	// SnapshotDigest is SnapshotDigest over the installed tree's snapshot,
+	// set on a scripted install (Ledger.SetSnapshot) before its Commit. The
+	// snapshot itself is kept in a file beside the ledger; a committed record
+	// with a digest is verified against it instead of against Files.
+	SnapshotDigest string `json:",omitempty"`
 }
+
+// PhaseScripting is the pending phase of a scripted install: the tree was
+// renamed onto its final path and the install script runs there. A crash in
+// it cannot be completed; OpenLedger removes the tree.
+const PhaseScripting = "scripting"
 
 // RecordFile is one installed file of a Record.
 type RecordFile struct {

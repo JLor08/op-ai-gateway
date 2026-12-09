@@ -56,7 +56,7 @@ func newInstalledEnv(t *testing.T) installedEnv {
 	if err := os.WriteFile(e.lib, lib, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	e.ledger = install.OpenLedger(filepath.Join(root, "state", "ledger.json"), e.bins, "", t.Logf)
+	e.ledger = install.OpenLedger(filepath.Join(root, "state", "ledger.json"), install.LedgerDirs{Binaries: e.bins}, t.Logf)
 	err := e.ledger.Add(install.Record{
 		JobID: "job-1", PackageID: "pkg-1", Kind: "binary", Category: "llama", Name: "llama", Version: "b1",
 		Digest: "d", Path: e.pkg, InstalledAt: time.Now(),

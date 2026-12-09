@@ -150,7 +150,7 @@ func TestInstallReconcilesToDoneAfterCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	led2 := e.open(t)
-	if !led2.ReconciledAtOpen("job-1") || led2.Pending("job-1") {
+	if led2.ReconciledAtOpen()["job-1"] != ReconcileCommitted || led2.Pending("job-1") {
 		t.Fatal("the pending install was not reconciled to committed")
 	}
 	in2 := ledgerInstaller(t, e, led2, nil)
@@ -214,7 +214,7 @@ func TestInstallRollbackRenameFailureKeepsPending(t *testing.T) {
 		t.Fatal("the undeletable part of the tree is gone; the test did not exercise the failure")
 	}
 	led2 := e.open(t)
-	if led2.Pending("job-1") || len(led2.Records()) != 0 || led2.ReconciledAtOpen("job-1") {
+	if led2.Pending("job-1") || len(led2.Records()) != 0 || led2.ReconciledAtOpen()["job-1"] == ReconcileCommitted {
 		t.Fatal("a partial tree must not be committed by reconcile")
 	}
 	if !exists(filepath.Join(final, "sub", "b.json")) {

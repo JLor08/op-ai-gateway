@@ -7,10 +7,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"op-ai-server-agent/internal/pkgfmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +41,7 @@ func (e ledgerEnv) ledgerPath() string { return filepath.Join(e.state, "ledger.j
 
 func (e ledgerEnv) open(t *testing.T) *Ledger {
 	t.Helper()
-	return OpenLedger(e.ledgerPath(), e.bins, e.models, t.Logf)
+	return OpenLedger(e.ledgerPath(), LedgerDirs{Binaries: e.bins, Models: e.models}, t.Logf)
 }
 
 func shaHex(b []byte) string {
@@ -104,7 +109,7 @@ func TestLedgerCorruptAllowsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs int
-	l := OpenLedger(e.ledgerPath(), e.bins, e.models, func(string, ...any) { logs++ })
+	l := OpenLedger(e.ledgerPath(), LedgerDirs{Binaries: e.bins, Models: e.models}, func(string, ...any) { logs++ })
 	if len(l.Records()) != 0 {
 		t.Fatal("corrupt ledger must be empty")
 	}
@@ -134,7 +139,7 @@ func TestLedgerCorruptAllowsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, mod := range map[string]func(string) string{
-		"version":  func(s string) string { return strings.Replace(s, `"version": 1`, `"version": 2`, 1) },
+		"version":  func(s string) string { return strings.Replace(s, `"version": 1`, `"version": 3`, 1) },
 		"unknown":  func(s string) string { return strings.Replace(s, `"version": 1,`, `"version": 1, "extra": 1,`, 1) },
 		"trailing": func(s string) string { return s + "{}" },
 	} {
@@ -383,8 +388,8 @@ func TestLedgerReconcileCommitsVerifiedTree(t *testing.T) {
 	}
 	// Simulated crash between rename and Commit: reopen.
 	l2 := e.open(t)
-	if l2.Pending("j1") || len(l2.Records()) != 1 || !l2.ReconciledAtOpen("j1") {
-		t.Fatalf("pending=%v records=%d reconciled=%v", l2.Pending("j1"), len(l2.Records()), l2.ReconciledAtOpen("j1"))
+	if l2.Pending("j1") || len(l2.Records()) != 1 || l2.ReconciledAtOpen()["j1"] != ReconcileCommitted {
+		t.Fatalf("pending=%v records=%d reconciled=%v", l2.Pending("j1"), len(l2.Records()), l2.ReconciledAtOpen())
 	}
 	if r, ok := l2.Committed("j1"); !ok || r.Path != rec.Path {
 		t.Fatal("Committed lookup failed")
@@ -399,7 +404,7 @@ func TestLedgerReconcileCommitsVerifiedTree(t *testing.T) {
 	}
 	// And it is persisted: a third open sees a committed, not pending, record.
 	l3 := e.open(t)
-	if len(l3.Records()) != 1 || l3.ReconciledAtOpen("j1") {
+	if len(l3.Records()) != 1 || len(l3.ReconciledAtOpen()) != 0 {
 		t.Fatal("reconcile result not persisted")
 	}
 }
@@ -440,7 +445,7 @@ func TestLedgerReconcileDropsUnverified(t *testing.T) {
 			mutate(t, rec)
 			before := snapshotTree(t, e.bins)
 			l := e.open(t)
-			if l.Pending("jX") || len(l.Records()) != 0 || l.ReconciledAtOpen("jX") {
+			if l.Pending("jX") || len(l.Records()) != 0 || l.ReconciledAtOpen()["jX"] != ReconcileDropped {
 				t.Fatal("unverified pending must be dropped, not committed")
 			}
 			if after := snapshotTree(t, e.bins); after != before {
@@ -760,7 +765,7 @@ func TestLedgerKeepsUnusableRecordsDormant(t *testing.T) {
 	}
 	// Open with a different binaries dir (operator typo): nothing is usable,
 	// nothing may be lost.
-	typo := OpenLedger(e.ledgerPath(), filepath.Join(e.state, "elsewhere"), e.models, t.Logf)
+	typo := OpenLedger(e.ledgerPath(), LedgerDirs{Binaries: filepath.Join(e.state, "elsewhere"), Models: e.models}, t.Logf)
 	if len(typo.Records()) != 0 {
 		t.Fatal("record outside the configured dir must not be usable")
 	}
@@ -965,7 +970,7 @@ func TestVerifyFollowsSymlinkedInstallDirOnly(t *testing.T) {
 	if err := os.Symlink(data, bins); err != nil {
 		t.Fatal(err)
 	}
-	l := OpenLedger(filepath.Join(state, "ledger.json"), bins, "", t.Logf)
+	l := OpenLedger(filepath.Join(state, "ledger.json"), LedgerDirs{Binaries: bins}, t.Logf)
 	rec := writePackage(t, bins, "j1", time.Now())
 	if err := l.Add(rec); err != nil {
 		t.Fatal(err)
@@ -1125,5 +1130,554 @@ func TestLedgerDeletingMarkNotifiesOnChange(t *testing.T) {
 		if got := signalled(); got != step.want {
 			t.Errorf("%s: signalled=%v, want %v", step.name, got, step.want)
 		}
+	}
+}
+
+// ledgerVersionOf returns the "version" of the persisted ledger file.
+func ledgerVersionOf(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc.Version
+}
+
+func testDescriptor(script string, eps ...string) *pkgfmt.Descriptor {
+	return &pkgfmt.Descriptor{Platform: pkgfmt.PlatformLinuxX8664, InstallScript: script, Entrypoints: eps}
+}
+
+func TestLedgerWritesV1WithoutNewFields(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	plain := writePackage(t, e.bins, "j1", time.Unix(1000, 0).UTC())
+	must(t, l.Add(plain))
+	if v := ledgerVersionOf(t, e.ledgerPath()); v != 1 {
+		t.Fatalf("plain record: version %d, want 1", v)
+	}
+	raw, _ := os.ReadFile(e.ledgerPath())
+	for _, f := range []string{"Target", "Descriptor", "Phase", "SnapshotDigest"} {
+		if strings.Contains(string(raw), `"`+f+`"`) {
+			t.Fatalf("v1 document carries %s:\n%s", f, raw)
+		}
+	}
+	dpath := filepath.Join(e.bins, "tool", "v2")
+	must(t, os.MkdirAll(dpath, 0o755))
+	must(t, os.WriteFile(filepath.Join(dpath, "run"), []byte("run"), 0o755))
+	desc := Record{
+		JobID: "j2", Kind: "binary", Name: "tool", Version: "v2", Path: dpath, InstalledAt: time.Unix(2000, 0).UTC(),
+		Files:      []RecordFile{{RelPath: "run", Size: 3, SHA256: shaHex([]byte("run")), Executable: true}},
+		Descriptor: testDescriptor("", "run"),
+	}
+	must(t, l.Add(desc))
+	if v := ledgerVersionOf(t, e.ledgerPath()); v != 2 {
+		t.Fatalf("record with a descriptor: version %d, want 2", v)
+	}
+	got, ok := e.open(t).Committed("j2")
+	if !ok || got.Descriptor == nil || got.Descriptor.Platform != pkgfmt.PlatformLinuxX8664 {
+		t.Fatalf("descriptor not reloaded: %+v", got)
+	}
+	must(t, l.Remove("j2"))
+	if v := ledgerVersionOf(t, e.ledgerPath()); v != 1 {
+		t.Fatalf("after removing the v2 record: version %d, want 1", v)
+	}
+}
+
+func TestLedgerLoadsV2(t *testing.T) {
+	e := newLedgerEnv(t)
+	rec := writePackage(t, e.bins, "j1", time.Unix(1000, 0).UTC())
+	rec.Descriptor = testDescriptor("", "bin/server")
+	doc := ledgerDoc{Version: 2, Records: []Record{rec}}
+	raw, err := json.Marshal(doc)
+	must(t, err)
+	must(t, os.WriteFile(e.ledgerPath(), raw, 0o600))
+	l := e.open(t)
+	if got := l.Records(); len(got) != 1 || got[0].Descriptor == nil {
+		t.Fatalf("v2 not loaded: %+v", got)
+	}
+	if inst, err := l.VerifyInstalledBinary(filepath.Join(rec.Path, "bin", "server")); !inst || err != nil {
+		t.Fatalf("installed=%v err=%v", inst, err)
+	}
+}
+
+func TestLedgerV3MovesAside(t *testing.T) {
+	e := newLedgerEnv(t)
+	rec := writePackage(t, e.bins, "j1", time.Unix(1000, 0).UTC())
+	raw, err := json.Marshal(ledgerDoc{Version: 3, Records: []Record{rec}})
+	must(t, err)
+	must(t, os.WriteFile(e.ledgerPath(), raw, 0o600))
+	l := e.open(t)
+	if len(l.Records()) != 0 {
+		t.Fatal("a v3 ledger must be empty")
+	}
+	if m, _ := filepath.Glob(e.ledgerPath() + ".corrupt-*"); len(m) != 1 {
+		t.Fatalf("v3 file not moved aside: %v", m)
+	}
+}
+
+// writeScriptedPackage writes the tree a scripted install leaves at
+// <bins>/vllm/v1: the archive's install.sh plus what "the script" built (an
+// entry point, another executable, a library, a symlink to the system
+// interpreter). The record is pending-shaped (Phase scripting).
+func writeScriptedPackage(t *testing.T, bins, job string) Record {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("install scripts do not run on Windows")
+	}
+	pkg := filepath.Join(bins, "vllm", "v1")
+	must(t, os.MkdirAll(filepath.Join(pkg, "venv", "bin"), 0o755))
+	script := []byte("#!/bin/sh\necho build\n")
+	must(t, os.WriteFile(filepath.Join(pkg, "install.sh"), script, 0o644))
+	must(t, os.WriteFile(filepath.Join(pkg, "venv", "bin", "vllm"), []byte("#!/bin/sh\nexec python -m vllm\n"), 0o755))
+	must(t, os.WriteFile(filepath.Join(pkg, "venv", "bin", "pip"), []byte("#!/bin/sh\n"), 0o755))
+	must(t, os.WriteFile(filepath.Join(pkg, "venv", "lib.py"), []byte("print(1)\n"), 0o644))
+	if err := os.Symlink("/usr/bin/python3", filepath.Join(pkg, "venv", "bin", "python")); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	t.Cleanup(func() { _ = Unseal(pkg) })
+	return Record{
+		JobID: job, PackageID: "p-" + job, Kind: "binary", Category: "vllm", Name: "vllm", Version: "v1",
+		Digest: "d", Path: pkg, InstalledAt: time.Unix(3000, 0).UTC(),
+		Files:      []RecordFile{{RelPath: "install.sh", Size: int64(len(script)), SHA256: shaHex(script)}},
+		Descriptor: testDescriptor("install.sh", "venv/bin/vllm"),
+		Phase:      PhaseScripting,
+	}
+}
+
+// installScripted runs a scripted install through the ledger: Begin, seal,
+// snapshot, SetSnapshot, Commit.
+func installScripted(t *testing.T, l *Ledger, rec Record) []SnapshotEntry {
+	t.Helper()
+	must(t, l.Begin(rec))
+	must(t, Seal(rec.Path))
+	snap, err := TakeSnapshot(rec.Path)
+	must(t, err)
+	must(t, l.SetSnapshot(rec.JobID, snap))
+	must(t, l.Commit(rec.JobID))
+	return snap
+}
+
+func TestLedgerSnapshotRecordVerifies(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	if err := l.SetSnapshot("j1", nil); !errors.Is(err, ErrLedgerNotPending) {
+		t.Fatalf("SetSnapshot without a pending record: %v", err)
+	}
+	snap := installScripted(t, l, rec)
+	if err := l.SetSnapshot("j1", snap); !errors.Is(err, ErrLedgerNotPending) {
+		t.Fatalf("SetSnapshot on a committed record: %v", err)
+	}
+	got, ok := l.Committed("j1")
+	if !ok || got.Phase != "" || got.SnapshotDigest != SnapshotDigest(snap) {
+		t.Fatalf("committed = %+v", got)
+	}
+	if v := ledgerVersionOf(t, e.ledgerPath()); v != 2 {
+		t.Fatalf("version %d, want 2", v)
+	}
+	file := filepath.Join(e.state, "server-agent-install-snapshots", "j1.json")
+	fi, err := os.Stat(file)
+	must(t, err)
+	di, err := os.Stat(filepath.Dir(file))
+	must(t, err)
+	if fi.Mode().Perm() != 0o600 || di.Mode().Perm() != 0o700 {
+		t.Fatalf("snapshot file %v, dir %v; want 0600, 0700", fi.Mode().Perm(), di.Mode().Perm())
+	}
+	entry := filepath.Join(rec.Path, "venv", "bin", "vllm")
+	other := filepath.Join(rec.Path, "venv", "bin", "pip")
+	for name, led := range map[string]*Ledger{"open": l, "reopened": e.open(t)} {
+		if inst, err := led.VerifyInstalledBinary(entry); !inst || err != nil {
+			t.Fatalf("%s: entry point installed=%v err=%v", name, inst, err)
+		}
+		if inst, err := led.VerifyInstalledBinary(other); inst || err != nil {
+			t.Fatalf("%s: non-entry-point installed=%v err=%v", name, inst, err)
+		}
+		if eps := led.Entrypoints(); len(eps) != 1 || eps[0] != entry {
+			t.Fatalf("%s: Entrypoints = %v", name, eps)
+		}
+		if s, ok := led.Snapshot("j1"); !ok || SnapshotDigest(s) != SnapshotDigest(snap) {
+			t.Fatalf("%s: Snapshot = %v %v", name, ok, s)
+		}
+	}
+	// A changed tree is refused with the snapshot's class.
+	must(t, Unseal(rec.Path))
+	must(t, os.WriteFile(filepath.Join(rec.Path, "venv", "extra.so"), []byte("x"), 0o644))
+	must(t, Seal(rec.Path))
+	if inst, err := l.VerifyInstalledBinary(entry); !inst || !errors.Is(err, ErrInstalledUnexpectedFile) {
+		t.Fatalf("planted file: installed=%v err=%v", inst, err)
+	}
+	must(t, Unseal(rec.Path))
+	must(t, os.Remove(filepath.Join(rec.Path, "venv", "extra.so")))
+	must(t, Seal(rec.Path))
+	if inst, err := l.VerifyInstalledBinary(entry); !inst || err != nil {
+		t.Fatalf("restored: installed=%v err=%v", inst, err)
+	}
+	// Remove drops the snapshot file too.
+	must(t, l.Remove("j1"))
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("snapshot file kept after Remove: %v", err)
+	}
+	if _, ok := l.Snapshot("j1"); ok {
+		t.Fatal("Snapshot after Remove")
+	}
+}
+
+func TestLedgerScriptingCommitNeedsSnapshot(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	must(t, l.Begin(rec))
+	if err := l.Commit("j1"); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("commit without snapshot: %v", err)
+	}
+	snap, err := TakeSnapshot(rec.Path)
+	must(t, err)
+	must(t, l.SetSnapshot("j1", snap))
+	file := filepath.Join(e.state, "server-agent-install-snapshots", "j1.json")
+	if _, err := os.Stat(file); err != nil {
+		t.Fatal(err)
+	}
+	must(t, l.Abort("j1"))
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("snapshot file kept after Abort: %v", err)
+	}
+}
+
+func TestLedgerRefusesNewFieldsOutOfPlace(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	if err := l.Add(rec); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("committed record with a phase: %v", err)
+	}
+	bad := rec
+	bad.Phase = "running"
+	if err := l.Begin(bad); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("unknown phase: %v", err)
+	}
+	bad = rec
+	bad.SnapshotDigest = strings.Repeat("a", 64)
+	if err := l.Begin(bad); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("Begin with a snapshot digest: %v", err)
+	}
+	bad = rec
+	bad.Descriptor = nil
+	if err := l.Begin(bad); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("scripting without a descriptor: %v", err)
+	}
+	bad = rec
+	bad.Descriptor = &pkgfmt.Descriptor{Platform: "plan9", Entrypoints: []string{"x"}}
+	if err := l.Begin(bad); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("invalid descriptor: %v", err)
+	}
+	bad = rec
+	bad.Target = "wsl:Ubuntu"
+	if err := l.Begin(bad); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("WSL target without a configured root: %v", err)
+	}
+}
+
+func TestLedgerSnapshotFileTamper(t *testing.T) {
+	cases := map[string]func(t *testing.T, file string){
+		"rewritten": func(t *testing.T, file string) {
+			raw, err := os.ReadFile(file)
+			must(t, err)
+			var doc map[string]any
+			must(t, json.Unmarshal(raw, &doc))
+			entries := doc["entries"].([]any)
+			doc["entries"] = entries[:len(entries)-1] // forget the last entry
+			raw, err = json.Marshal(doc)
+			must(t, err)
+			must(t, os.WriteFile(file, raw, 0o600))
+		},
+		"missing":     func(t *testing.T, file string) { must(t, os.Remove(file)) },
+		"unparsable":  func(t *testing.T, file string) { must(t, os.WriteFile(file, []byte("{"), 0o600)) },
+		"extra field": func(t *testing.T, file string) { must(t, os.WriteFile(file, []byte(`{"version":1,"x":1}`), 0o600)) },
+	}
+	for name, tamper := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newLedgerEnv(t)
+			rec := writeScriptedPackage(t, e.bins, "j1")
+			installScripted(t, e.open(t), rec)
+			tamper(t, filepath.Join(e.state, "server-agent-install-snapshots", "j1.json"))
+			var logs []string
+			l := OpenLedger(e.ledgerPath(), LedgerDirs{Binaries: e.bins, Models: e.models}, func(f string, a ...any) {
+				logs = append(logs, fmt.Sprintf(f, a...))
+			})
+			entry := filepath.Join(rec.Path, "venv", "bin", "vllm")
+			if inst, err := l.VerifyInstalledBinary(entry); inst || err != nil {
+				t.Fatalf("installed=%v err=%v, want dormant", inst, err)
+			}
+			if len(l.Records()) != 0 || len(l.Entrypoints()) != 0 {
+				t.Fatal("a dormant record must be listed nowhere")
+			}
+			if _, ok := l.Committed("j1"); ok {
+				t.Fatal("a dormant record must not be Committed")
+			}
+			if _, ok := l.Snapshot("j1"); ok {
+				t.Fatal("a dormant record has no snapshot")
+			}
+			if len(logs) != 1 {
+				t.Fatalf("logs = %q, want one line", logs)
+			}
+			// It is kept in the file, not dropped.
+			raw, _ := os.ReadFile(e.ledgerPath())
+			if !strings.Contains(string(raw), `"j1"`) {
+				t.Fatal("the dormant record was dropped from the file")
+			}
+		})
+	}
+}
+
+func TestReconcileRemovesScriptingTree(t *testing.T) {
+	t.Run("tree removed", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		rec := writeScriptedPackage(t, e.bins, "j1")
+		must(t, e.open(t).Begin(rec))
+		must(t, Seal(rec.Path)) // the script ran, the tree was sealed, then the crash
+		l := e.open(t)
+		if _, err := os.Lstat(rec.Path); !os.IsNotExist(err) {
+			t.Fatalf("the tree is still there: %v", err)
+		}
+		if l.Pending("j1") || len(l.Records()) != 0 {
+			t.Fatal("the record must be dropped")
+		}
+		if got := l.ReconciledAtOpen()["j1"]; got != ReconcileInterrupted {
+			t.Fatalf("outcome %q, want interrupted", got)
+		}
+		if _, err := os.Stat(filepath.Join(e.bins, "vllm")); err != nil {
+			t.Fatal("reconcile removed more than the final path")
+		}
+		if e.open(t).Pending("j1") {
+			t.Fatal("drop not persisted")
+		}
+	})
+	t.Run("with snapshot set", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		rec := writeScriptedPackage(t, e.bins, "j1")
+		l := e.open(t)
+		must(t, l.Begin(rec))
+		must(t, Seal(rec.Path))
+		snap, err := TakeSnapshot(rec.Path)
+		must(t, err)
+		must(t, l.SetSnapshot("j1", snap))
+		l2 := e.open(t)
+		if _, err := os.Lstat(rec.Path); !os.IsNotExist(err) || l2.ReconciledAtOpen()["j1"] != ReconcileInterrupted {
+			t.Fatalf("tree err=%v outcome=%q", err, l2.ReconciledAtOpen()["j1"])
+		}
+		if _, err := os.Stat(filepath.Join(e.state, "server-agent-install-snapshots", "j1.json")); !os.IsNotExist(err) {
+			t.Fatalf("orphaned snapshot file kept: %v", err)
+		}
+	})
+	t.Run("never renamed", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		rec := writeScriptedPackage(t, e.bins, "j1")
+		must(t, e.open(t).Begin(rec))
+		must(t, os.RemoveAll(rec.Path))
+		l := e.open(t)
+		if l.Pending("j1") || l.ReconciledAtOpen()["j1"] != ReconcileDropped {
+			t.Fatalf("pending=%v outcome=%q", l.Pending("j1"), l.ReconciledAtOpen()["j1"])
+		}
+	})
+	t.Run("symlink at the final path", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		rec := writeScriptedPackage(t, e.bins, "j1")
+		must(t, e.open(t).Begin(rec))
+		outside := filepath.Join(e.state, "outside")
+		must(t, os.Rename(rec.Path, outside))
+		t.Cleanup(func() { _ = Unseal(outside) })
+		must(t, os.Symlink(outside, rec.Path))
+		l := e.open(t)
+		if _, err := os.Lstat(rec.Path); !os.IsNotExist(err) {
+			t.Fatalf("the link is still there: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(outside, "venv", "bin", "vllm")); err != nil {
+			t.Fatalf("reconcile followed the link: %v", err)
+		}
+		if l.ReconciledAtOpen()["j1"] != ReconcileInterrupted {
+			t.Fatalf("outcome %q", l.ReconciledAtOpen()["j1"])
+		}
+	})
+	t.Run("symlinked parent", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		rec := writeScriptedPackage(t, e.bins, "j1")
+		must(t, e.open(t).Begin(rec))
+		outside := filepath.Join(e.state, "outside")
+		must(t, os.Rename(filepath.Join(e.bins, "vllm"), outside))
+		t.Cleanup(func() { _ = Unseal(outside) })
+		must(t, os.Symlink(outside, filepath.Join(e.bins, "vllm")))
+		e.open(t)
+		if _, err := os.Stat(filepath.Join(outside, "v1", "venv", "bin", "vllm")); err != nil {
+			t.Fatalf("reconcile removed through a symlinked parent: %v", err)
+		}
+	})
+	t.Run("plain pending reconciles as today", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		rec := writePackage(t, e.bins, "j2", time.Now())
+		must(t, e.open(t).Begin(rec))
+		l := e.open(t)
+		if l.ReconciledAtOpen()["j2"] != ReconcileCommitted || len(l.Records()) != 1 {
+			t.Fatalf("outcome %q", l.ReconciledAtOpen()["j2"])
+		}
+		if _, err := os.Stat(rec.Path); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("conflicting scripting pending keeps the committed tree", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		rec := writeScriptedPackage(t, e.bins, "j1")
+		l := e.open(t)
+		installScripted(t, l, rec)
+		// Forge a second, pending scripting record at the same path.
+		raw, err := os.ReadFile(e.ledgerPath())
+		must(t, err)
+		var doc ledgerDoc
+		must(t, json.Unmarshal(raw, &doc))
+		p := rec
+		p.JobID = "j9"
+		doc.Pending = []Record{p}
+		raw, err = json.Marshal(doc)
+		must(t, err)
+		must(t, os.WriteFile(e.ledgerPath(), raw, 0o600))
+		l2 := e.open(t)
+		if _, err := os.Stat(rec.Path); err != nil {
+			t.Fatalf("the committed tree was removed: %v", err)
+		}
+		if inst, err := l2.VerifyInstalledBinary(filepath.Join(rec.Path, "venv", "bin", "vllm")); !inst || err != nil {
+			t.Fatalf("installed=%v err=%v", inst, err)
+		}
+	})
+}
+
+func TestEntrypointsIndex(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	legacy := writePackage(t, e.bins, "j1", time.Unix(1000, 0).UTC())
+	must(t, l.Add(legacy))
+	// A descriptor-limited package with two executables, one an entry point.
+	lim := filepath.Join(e.bins, "tool", "v2")
+	must(t, os.MkdirAll(lim, 0o755))
+	a, b := []byte("entry"), []byte("other")
+	must(t, os.WriteFile(filepath.Join(lim, "run"), a, 0o755))
+	must(t, os.WriteFile(filepath.Join(lim, "helper"), b, 0o755))
+	limited := Record{
+		JobID: "j2", Kind: "binary", Name: "tool", Version: "v2", Path: lim, InstalledAt: time.Unix(2000, 0).UTC(),
+		Files: []RecordFile{
+			{RelPath: "helper", Size: int64(len(b)), SHA256: shaHex(b), Executable: true},
+			{RelPath: "run", Size: int64(len(a)), SHA256: shaHex(a), Executable: true},
+		},
+		Descriptor: testDescriptor("", "run"),
+	}
+	must(t, l.Add(limited))
+	// A descriptor without entry points keeps the legacy rule.
+	free := filepath.Join(e.bins, "free", "v3")
+	must(t, os.MkdirAll(free, 0o755))
+	must(t, os.WriteFile(filepath.Join(free, "x"), a, 0o755))
+	must(t, l.Add(Record{
+		JobID: "j3", Kind: "binary", Name: "free", Version: "v3", Path: free, InstalledAt: time.Unix(3000, 0).UTC(),
+		Files:      []RecordFile{{RelPath: "x", Size: int64(len(a)), SHA256: shaHex(a), Executable: true}},
+		Descriptor: testDescriptor(""),
+	}))
+	want := []string{filepath.Join(legacy.Path, "bin", "server"), filepath.Join(free, "x"), filepath.Join(lim, "run")}
+	sort.Strings(want)
+	if got := l.Entrypoints(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Entrypoints = %v, want %v", got, want)
+	}
+	if got := l.ExecutablePaths(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ExecutablePaths = %v, want %v", got, want)
+	}
+	for _, p := range want {
+		if inst, err := l.VerifyInstalledBinary(p); !inst || err != nil {
+			t.Fatalf("%s: installed=%v err=%v", p, inst, err)
+		}
+	}
+	if inst, err := l.VerifyInstalledBinary(filepath.Join(lim, "helper")); inst || err != nil {
+		t.Fatalf("non-entry-point: installed=%v err=%v", inst, err)
+	}
+}
+
+func TestLedgerWSLRecords(t *testing.T) {
+	e := newLedgerEnv(t)
+	dirs := LedgerDirs{Binaries: e.bins, Models: e.models, WSLRoots: map[string]string{"Ubuntu": "/home/op/ai"}}
+	l := OpenLedger(e.ledgerPath(), dirs, t.Logf)
+	sha := strings.Repeat("a", 64)
+	wsl := func(kind, p string) Record {
+		return Record{
+			JobID: "w", Kind: kind, Target: "wsl:Ubuntu", Path: p, InstalledAt: time.Unix(1, 0).UTC(),
+			Files: []RecordFile{{RelPath: "a", Size: 1, SHA256: sha}},
+		}
+	}
+	for _, ok := range []Record{
+		wsl("binary", "/home/op/ai/binaries/vllm/v1"),
+		wsl("model", "/home/op/ai/models/chat/qwen3"),
+	} {
+		if err := l.validate(ok, true); err != nil {
+			t.Errorf("%s: %v", ok.Path, err)
+		}
+	}
+	bad := []Record{
+		wsl("binary", "/home/op/ai/binaries/vllm"),
+		wsl("binary", "/home/op/ai/binaries/vllm/v1/x"),
+		wsl("binary", "/home/op/ai/models/chat/qwen3"),
+		wsl("model", "/home/op/ai/models/nocat/qwen3"),
+		wsl("binary", "/home/op/ai/binaries/vllm/../v1"),
+		wsl("binary", "/home/op/ai/binaries//vllm/v1"),
+		wsl("binary", "home/op/ai/binaries/vllm/v1"),
+		wsl("binary", "/home/op/other/binaries/vllm/v1"),
+		wsl("binary", `/home/op/ai/binaries/vllm\x/v1`),
+	}
+	other := wsl("binary", "/home/op/ai/binaries/vllm/v1")
+	other.Target = "wsl:Debian"
+	empty := other
+	empty.Target = "wsl:"
+	weird := other
+	weird.Target = "ssh:Ubuntu"
+	bad = append(bad, other, empty, weird)
+	for _, r := range bad {
+		if err := l.validate(r, true); err == nil {
+			t.Errorf("accepted %s %s %s", r.Target, r.Kind, r.Path)
+		}
+	}
+	// A WSL pending record is left as it is at open, and a WSL record is
+	// neither listed nor indexed.
+	must(t, l.Begin(wsl("binary", "/home/op/ai/binaries/vllm/v1")))
+	c := wsl("binary", "/home/op/ai/binaries/llama/v2")
+	c.JobID = "w2"
+	must(t, l.Add(c))
+	l2 := OpenLedger(e.ledgerPath(), dirs, t.Logf)
+	if !l2.Pending("w") || len(l2.ReconciledAtOpen()) != 0 {
+		t.Fatalf("WSL pending reconciled: pending=%v %v", l2.Pending("w"), l2.ReconciledAtOpen())
+	}
+	if len(l2.Records()) != 0 || len(l2.Entrypoints()) != 0 {
+		t.Fatal("WSL records are not listed yet")
+	}
+	if v := ledgerVersionOf(t, e.ledgerPath()); v != 2 {
+		t.Fatalf("version %d, want 2", v)
+	}
+	// Without the root configured both are dormant, and still kept.
+	l3 := e.open(t)
+	if l3.Pending("w") {
+		t.Fatal("a WSL pending record without its root must be dormant")
+	}
+	raw, _ := os.ReadFile(e.ledgerPath())
+	if !strings.Contains(string(raw), `"w2"`) {
+		t.Fatal("dormant WSL record dropped")
+	}
+}
+
+func TestLedgerCorruptKeepsSnapshotFiles(t *testing.T) {
+	e := newLedgerEnv(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	installScripted(t, e.open(t), rec)
+	must(t, os.WriteFile(e.ledgerPath(), []byte("{"), 0o600))
+	e.open(t)
+	if _, err := os.Stat(filepath.Join(e.state, "server-agent-install-snapshots", "j1.json")); err != nil {
+		t.Fatalf("a corrupt ledger's snapshot file was removed: %v", err)
 	}
 }

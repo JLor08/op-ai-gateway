@@ -31,7 +31,7 @@ func newFakeInstalledSource() *fakeInstalledSource {
 	return &fakeInstalledSource{verdict: map[string]error{}, verifies: map[string]int{}, sub: make(chan struct{}, 1)}
 }
 
-func (f *fakeInstalledSource) ExecutablePaths() []string {
+func (f *fakeInstalledSource) Entrypoints() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.paths...)

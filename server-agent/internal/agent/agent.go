@@ -1245,7 +1245,7 @@ type Deps struct {
 	// Install is the copy-target role (nil = absent, e.g. the installer
 	// failed to open its dirs; assign only a proven-non-nil value).
 	Install installHook
-	// InstalledBinaries adds the install ledger's executable files to the
+	// InstalledBinaries adds the install ledger's entry points to the
 	// binary inventory (verified before any probe). main sets it exactly when
 	// it sets the local policy's InstalledBinaries: the operator's
 	// runtime_allow_installed_binaries is on, an install binaries dir is

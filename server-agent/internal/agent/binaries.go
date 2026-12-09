@@ -432,7 +432,7 @@ type installedEntries struct {
 	verify func(string) bool
 }
 
-// scanWithInstalled is scanAll plus the install ledger's executable files
+// scanWithInstalled is scanAll plus the install ledger's entry points
 // (inst.paths, native absolute paths). An installed path that is also an
 // allowed entry is listed once, as the allowed entry. Every other installed
 // path is version/protocol-probed exactly like an allowed one -- through
@@ -851,9 +851,10 @@ func execRPCProtocol(ctx context.Context, path string) (string, error) {
 // InstalledBinarySource is the install ledger as the binary inventory sees
 // it (*install.Ledger implements it; this package does not import install).
 type InstalledBinarySource interface {
-	// ExecutablePaths lists the absolute paths of the committed binary
-	// records' executable files.
-	ExecutablePaths() []string
+	// Entrypoints lists the absolute paths of the committed binary records'
+	// entry points (every executable file of a record without declared entry
+	// points).
+	Entrypoints() []string
 	// VerifyInstalledBinary is the local policy's verification: installed
 	// and a nil error mean exec'ing exactly path runs the verified binary.
 	VerifyInstalledBinary(path string) (installed bool, err error)
@@ -866,7 +867,7 @@ type InstalledBinarySource interface {
 type binaryInventory struct {
 	allowed []string
 	// installed, when set (the operator's installed-binaries opt-in is on),
-	// adds the ledger's executable files to the inventory; installedChanged
+	// adds the ledger's entry points to the inventory; installedChanged
 	// is its change subscription, which triggers a rescan.
 	installed        InstalledBinarySource
 	installedChanged <-chan struct{}
@@ -879,7 +880,7 @@ type binaryInventory struct {
 
 	scanMu sync.Mutex // one scan at a time; guards cache and installedPaths
 	cache  map[string]cachedVersion
-	// installedPaths are the ledger's executable files of the last scan.
+	// installedPaths are the ledger's entry points of the last scan.
 	installedPaths []string
 
 	mu       sync.Mutex
@@ -902,7 +903,7 @@ func newBinaryInventory(allowed []string, wsl wslProbeConfig) *binaryInventory {
 	}
 }
 
-// withInstalled adds the install ledger's executable files to the inventory
+// withInstalled adds the install ledger's entry points to the inventory
 // (nil: none, the opt-in is off). It subscribes to the ledger's changes, so
 // an install or a delete rescans at once.
 func (b *binaryInventory) withInstalled(src InstalledBinarySource) *binaryInventory {
@@ -930,7 +931,7 @@ func (b *binaryInventory) rescan(ctx context.Context) {
 	var installed []string
 	var verify func(string) bool
 	if b.installed != nil {
-		installed, verify = b.installed.ExecutablePaths(), b.verifyInstalled
+		installed, verify = b.installed.Entrypoints(), b.verifyInstalled
 	}
 	list := scanWithInstalled(ctx, time.Now(), b.allowed, installedEntries{paths: installed, verify: verify},
 		&prober{stat: b.stat, runVersion: b.runVersion, runProtocol: b.runProtocol},

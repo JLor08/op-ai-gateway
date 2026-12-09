@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -61,7 +62,11 @@ var (
 )
 
 const (
-	ledgerVersion = 1
+	// ledgerVersionV1 is written while no record uses a field added in v2
+	// (Target, Descriptor, Phase, SnapshotDigest), so an agent that predates
+	// them keeps reading the ledger; ledgerVersionV2 otherwise. Both load.
+	ledgerVersionV1 = 1
+	ledgerVersionV2 = 2
 	// ledgerFileMode: the file lists what runs on the host.
 	ledgerFileMode = 0o600
 )
@@ -75,8 +80,8 @@ type ledgerDoc struct {
 }
 
 type lookupEntry struct {
-	rec  int // index into records
-	file int // index into records[rec].Files
+	rec  int        // index into records
+	file RecordFile // the indexed file (for a snapshot record, its snapshot entry)
 }
 
 // cacheEntry keeps the FileInfo the hash was computed for, so a hit needs the
@@ -98,14 +103,21 @@ type cacheEntry struct {
 // nothing until it is committed.
 //
 // The lock is a leaf: nothing is called out while holding it except the
-// ledger's own atomic file write. Hashing happens outside it.
+// ledger's own atomic file write (and pruning the snapshot hash cache, whose
+// own lock is a leaf). Hashing and snapshot file I/O happen outside it.
 type Ledger struct {
-	path   string
-	binDir string
-	modDir string
-	fold   bool // case-insensitive path compare (Windows, macOS)
-	logf   func(string, ...any)
-	hashFn func(*os.File) (string, error)
+	path     string
+	binDir   string
+	modDir   string
+	wslRoots map[string]string // distro -> Linux root (LedgerDirs.WSLRoots)
+	fold     bool              // case-insensitive path compare (Windows, macOS)
+	logf     func(string, ...any)
+	hashFn   func(*os.File) (string, error)
+	snaps    snapshotStore
+	// snapCache caches the file hashes of snapshot records' trees
+	// (VerifySnapshot); rebuildLocked prunes it to the trees of committed
+	// snapshot records.
+	snapCache *hashCache
 
 	mu         sync.Mutex
 	records    []Record
@@ -115,7 +127,10 @@ type Ledger struct {
 	asideOnWr  bool     // an unreadable ledger file is moved aside before the first write
 	index      map[string]lookupEntry
 	cache      map[string]cacheEntry
-	reconciled map[string]struct{}
+	reconciled map[string]ReconcileOutcome
+	// snapshots holds the snapshot of every live (committed or pending)
+	// record with a SnapshotDigest. Entries are never mutated once stored.
+	snapshots map[string][]SnapshotEntry
 	// deleting marks committed records a delete is removing: Lookup,
 	// and so VerifyInstalledBinary and the local policy's Permit, treat a
 	// marked record as not installed. In memory only; Remove clears it.
@@ -124,28 +139,74 @@ type Ledger struct {
 	subs     []chan struct{} // Subscribe's channels, signalled with changed
 }
 
+// LedgerDirs are the install directories records are validated against.
+type LedgerDirs struct {
+	// Binaries and Models are the native install dirs of kind binary and
+	// model; an empty dir refuses that kind.
+	Binaries, Models string
+	// WSLRoots maps a WSL distro to its Linux install root: a record with
+	// Target "wsl:<distro>" must lie at <root>/binaries/<name>/<version> or
+	// <root>/models/<category>/<name>. A distro without a root refuses
+	// such records (they stay dormant).
+	WSLRoots map[string]string
+}
+
+// ReconcileOutcome is what OpenLedger did with a pending record it found.
+type ReconcileOutcome string
+
+const (
+	// ReconcileCommitted: the tree at the final path verified; the install
+	// was committed.
+	ReconcileCommitted ReconcileOutcome = "committed"
+	// ReconcileDropped: the record was dropped; the disk was left untouched
+	// (nothing at the final path, or a tree that did not verify).
+	ReconcileDropped ReconcileOutcome = "dropped"
+	// ReconcileInterrupted: a scripted install crashed while at its final
+	// path (phase scripting). Its tree was removed (or, if that failed, the
+	// record is kept pending so the next open retries) and the job is a
+	// failure, never a retry.
+	ReconcileInterrupted ReconcileOutcome = "interrupted"
+)
+
+// wslTargetPrefix starts a WSL record's Target ("wsl:<distro>").
+const wslTargetPrefix = "wsl:"
+
 // OpenLedger loads the ledger at path. Install paths are validated against
-// binariesDir (kind binary) and modelsDir (kind model); an empty dir refuses
-// that kind. A missing file is an empty ledger; an unreadable or corrupt one
-// is also empty and logged once. Pending records are then reconciled: if the
-// final path exists and every listed file is a regular file of the recorded
-// size and SHA-256 the install is committed (the rename is atomic, so a
-// verified tree at the recorded path is ours); otherwise the pending record
-// is dropped and the disk is left untouched.
-func OpenLedger(path, binariesDir, modelsDir string, logf func(string, ...any)) *Ledger {
+// dirs (LedgerDirs). A missing file is an empty ledger; an unreadable or
+// corrupt one is also empty and logged once. A committed record with a
+// SnapshotDigest whose snapshot file is missing, unparsable or does not match
+// the digest is kept dormant (logged once). Native pending records are then
+// reconciled:
+//   - phase scripting: the install cannot be completed. The tree at the
+//     recorded final path, if any, is removed (Unseal, then RemoveAll; a
+//     symlink there is removed as a link, never followed) and the record
+//     dropped (ReconcileInterrupted). This is the one case where reconcile
+//     touches the disk;
+//   - otherwise, as before: if the final path exists and every listed file is
+//     a regular file of the recorded size and SHA-256 the install is
+//     committed (the rename is atomic, so a verified tree at the recorded
+//     path is ours); otherwise the pending record is dropped and the disk is
+//     left untouched.
+//
+// WSL pending records are left as they are: settling them needs the distro.
+func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger {
 	if logf == nil {
 		logf = func(string, ...any) {
 			// No logger configured: the ledger's messages are discarded.
 		}
 	}
 	l := &Ledger{
-		path: path, binDir: binariesDir, modDir: modelsDir,
+		path: path, binDir: dirs.Binaries, modDir: dirs.Models,
+		wslRoots:   validWSLRoots(dirs.WSLRoots, logf),
 		fold:       foldPaths,
 		logf:       logf,
 		hashFn:     hashOpenFile,
+		snaps:      newSnapshotStore(path),
+		snapCache:  newHashCache(),
 		index:      map[string]lookupEntry{},
 		cache:      map[string]cacheEntry{},
-		reconciled: map[string]struct{}{},
+		reconciled: map[string]ReconcileOutcome{},
+		snapshots:  map[string][]SnapshotEntry{},
 		deleting:   map[string]struct{}{},
 		changed:    make(chan struct{}, 1),
 	}
@@ -155,14 +216,14 @@ func OpenLedger(path, binariesDir, modelsDir string, logf func(string, ...any)) 
 		// Records that fail validation are kept dormant (neither used nor
 		// listed) and written back unchanged: an operator who briefly
 		// misconfigures an install dir must not lose the ledger.
-		l.records, l.dormant = l.sanitize(doc.Records, "committed")
-		l.pending, l.dormantP = l.sanitize(doc.Pending, "pending")
+		l.records, l.dormant = l.sanitize(doc.Records, false)
+		l.pending, l.dormantP = l.sanitize(doc.Pending, true)
+		l.loadSnapshots()
 	}
 	dirty, committed := false, false
 	seed := map[string]cacheEntry{}
 	if len(l.pending) > 0 {
-		committed = l.reconcilePending(seed)
-		dirty = true
+		committed, dirty = l.reconcilePending(seed)
 	}
 	sortRecords(l.records)
 	l.rebuildLocked()
@@ -172,34 +233,161 @@ func OpenLedger(path, binariesDir, modelsDir string, logf func(string, ...any)) 
 			l.logf("install ledger: could not persist the reconciled ledger: %v", err)
 		}
 	}
+	if ok {
+		// Orphaned snapshot files are only identifiable against a ledger
+		// that loaded: one moved aside as corrupt keeps its snapshots.
+		l.snaps.cleanup(l.snapshotJobsLocked(), l.logf)
+	}
 	if committed {
 		l.notify()
 	}
 	return l
 }
 
-// reconcilePending settles every pending record at open: one that conflicts
-// with a committed record stays dormant; one whose tree verifies is
-// committed (its binary hashes go to seed); any other is dropped. It reports
-// whether a record was committed.
-func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed bool) {
+// validWSLRoots keeps the roots that are clean absolute Linux paths below /
+// for a non-empty distro name; the others are logged and ignored (their
+// records stay dormant).
+func validWSLRoots(in map[string]string, logf func(string, ...any)) map[string]string {
+	out := make(map[string]string, len(in))
+	for distro, root := range in {
+		if distro == "" || !linuxCanonicalAbs(root) || root == "/" {
+			logf("install ledger: ignored an unusable WSL install root")
+			continue
+		}
+		out[distro] = root
+	}
+	return out
+}
+
+// loadSnapshots reads the snapshot file of every committed record with a
+// SnapshotDigest. A record whose file is missing, unparsable or does not
+// match its digest becomes dormant (it permits nothing and is listed
+// nowhere), logged once. Pending records' snapshots are not loaded: a
+// pending native snapshot record is a scripted install, which reconcile
+// removes, and a WSL one waits for its distro.
+func (l *Ledger) loadSnapshots() {
+	var keep []Record
+	for _, r := range l.records {
+		if r.SnapshotDigest == "" {
+			keep = append(keep, r)
+			continue
+		}
+		entries, err := l.snaps.read(r.JobID, r.SnapshotDigest)
+		if err != nil {
+			l.logf("install ledger: kept a committed record dormant: its snapshot file is missing or does not match (job %s)", r.JobID)
+			l.dormant = append(l.dormant, r)
+			continue
+		}
+		l.snapshots[r.JobID] = entries
+		keep = append(keep, r)
+	}
+	l.records = keep
+}
+
+// reconcilePending settles every native pending record at open: one that
+// conflicts with a committed record stays dormant; a scripting one has its
+// tree removed (removeInterrupted); one whose tree verifies is committed (its
+// binary hashes go to seed); any other is dropped. WSL pending records stay
+// pending. It reports whether a record was committed and whether anything
+// changed.
+func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, changed bool) {
 	pend := l.pending
 	l.pending = nil
 	for _, p := range pend {
+		if p.Target != "" {
+			l.pending = append(l.pending, p) // settled with the distro's helper, not here
+			continue
+		}
+		changed = true
 		if l.conflicts(p, l.records) {
 			l.dormantP = append(l.dormantP, p)
 			continue
 		}
+		if p.Phase == PhaseScripting {
+			outcome, keep := l.removeInterrupted(p)
+			l.reconciled[p.JobID] = outcome
+			if keep {
+				l.pending = append(l.pending, p)
+			}
+			continue
+		}
 		if l.verifyTree(p, seed) != nil {
+			l.reconciled[p.JobID] = ReconcileDropped
 			l.logf("install ledger: dropped a pending install that could not be verified (job %s)", p.JobID)
 			continue
 		}
 		l.records = append(l.records, p)
-		l.reconciled[p.JobID] = struct{}{}
+		l.reconciled[p.JobID] = ReconcileCommitted
 		committed = true
 		l.logf("install ledger: committed a verified install found pending (job %s)", p.JobID)
 	}
-	return committed
+	return committed, changed
+}
+
+// removeInterrupted removes the tree of a native pending scripting record p
+// at its recorded final path. The path is re-validated first (canonical,
+// strictly below the install dir of its kind) and every directory from the
+// install dir down to its parent must be a real directory, so the removal
+// can only reach the path the agent computed. The final path itself is
+// Lstat'ed: a symlink (or any non-directory) there is removed as such, never
+// followed; a directory is unsealed and removed with everything below it
+// (RemoveAll does not follow links). Nothing at the final path means the
+// rename never happened: the record is dropped (ReconcileDropped). A removal
+// that fails keeps the record pending (keep) so the next open retries.
+func (l *Ledger) removeInterrupted(p Record) (outcome ReconcileOutcome, keep bool) {
+	dir := l.nativeDir(p.Kind)
+	if !canonicalAbs(p.Path) || !pathStrictlyWithin(p.Path, dir, l.fold) || l.checkParentDirs(p.Path, dir) != nil {
+		l.logf("install ledger: an interrupted scripted install was dropped; its path is not a real directory below the install dir, so it was left on disk (job %s)", p.JobID)
+		return ReconcileInterrupted, false
+	}
+	fi, err := os.Lstat(p.Path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		l.logf("install ledger: dropped a pending scripted install that never reached its final path (job %s)", p.JobID)
+		return ReconcileDropped, false
+	case err != nil:
+		l.logf("install ledger: an interrupted scripted install could not be inspected; kept pending (job %s)", p.JobID)
+		return ReconcileInterrupted, true
+	case !fi.IsDir():
+		err = os.Remove(p.Path)
+	default:
+		if uerr := Unseal(p.Path); uerr != nil {
+			l.logf("install ledger: an interrupted scripted install could not be fully unsealed (job %s): %v", p.JobID, uerr)
+		}
+		err = os.RemoveAll(p.Path)
+	}
+	if err != nil {
+		l.logf("install ledger: an interrupted scripted install could not be removed; kept pending (job %s): %v", p.JobID, err)
+		return ReconcileInterrupted, true
+	}
+	l.logf("install ledger: removed the tree of an interrupted scripted install (job %s)", p.JobID)
+	return ReconcileInterrupted, false
+}
+
+// nativeDir is the native install dir of kind ("" for an unknown kind).
+func (l *Ledger) nativeDir(kind string) string {
+	switch kind {
+	case pkgfmt.KindBinary:
+		return l.binDir
+	case pkgfmt.KindModel:
+		return l.modDir
+	}
+	return ""
+}
+
+// checkParentDirs requires dir to be a directory (followed: operator-trusted)
+// and every component from it down to p's parent to be a real directory.
+// p is strictly within dir (caller-checked).
+func (l *Ledger) checkParentDirs(p, dir string) error {
+	base := filepath.Clean(dir)
+	if fi, err := os.Stat(base); err != nil || !fi.IsDir() {
+		return ErrInstalledUnexpectedFile
+	}
+	parent := filepath.Dir(p)
+	if len(parent) <= len(base) {
+		return nil // p lies directly in dir
+	}
+	return checkRealDirs(base, strings.TrimLeft(parent[len(base):], string(filepath.Separator)))
 }
 
 // warmCache adds the hashes the reconcile just computed (seed) to the cache,
@@ -226,7 +414,7 @@ func (l *Ledger) load() (ledgerDoc, bool) {
 	var doc ledgerDoc
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&doc); err != nil || doc.Version != ledgerVersion || dec.More() {
+	if err := dec.Decode(&doc); err != nil || (doc.Version != ledgerVersionV1 && doc.Version != ledgerVersionV2) || dec.More() {
 		l.logf("install ledger corrupt; treating it as empty")
 		l.moveAside()
 		return ledgerDoc{}, false
@@ -282,9 +470,13 @@ func removeStaleTemps(path string) {
 
 // sanitize splits loaded records into usable ones and dormant ones (invalid
 // or colliding). Dormant records are never indexed, listed or permitting.
-func (l *Ledger) sanitize(in []Record, what string) (ok, dormant []Record) {
+func (l *Ledger) sanitize(in []Record, pending bool) (ok, dormant []Record) {
+	what := "committed"
+	if pending {
+		what = "pending"
+	}
 	for _, r := range in {
-		if l.validate(r) != nil || l.conflicts(r, ok) {
+		if l.validate(r, pending) != nil || l.conflicts(r, ok) {
 			l.logf("install ledger: kept an unusable %s record dormant", what)
 			dormant = append(dormant, r)
 			continue
@@ -294,14 +486,25 @@ func (l *Ledger) sanitize(in []Record, what string) (ok, dormant []Record) {
 	return ok, dormant
 }
 
-// conflicts reports whether r shares its job id or path with one of set.
+// conflicts reports whether r shares its job id or its target and path with
+// one of set.
 func (l *Ledger) conflicts(r Record, set []Record) bool {
 	for _, o := range set {
-		if o.JobID == r.JobID || l.key(o.Path) == l.key(r.Path) {
+		if o.JobID == r.JobID || l.placeKey(o) == l.placeKey(r) {
 			return true
 		}
 	}
 	return false
+}
+
+// placeKey identifies where a record is installed: its target and its path
+// (natively normalised with key; a WSL path is a Linux path, compared
+// exactly).
+func (l *Ledger) placeKey(r Record) string {
+	if r.Target == "" {
+		return "\x00" + l.key(r.Path)
+	}
+	return r.Target + "\x00" + r.Path
 }
 
 // foldPaths: ledger paths compare ASCII-case-insensitively on Windows and
@@ -364,22 +567,102 @@ func validSHA(s string) bool {
 	return true
 }
 
-// validate checks a record against the install dir of its kind and the shape
-// of its files. The error is deliberately path-free.
-func (l *Ledger) validate(r Record) error {
-	if r.JobID == "" || !canonicalAbs(r.Path) || len(r.Files) == 0 {
+// validate checks a record against the install dir of its target and kind,
+// the shape of its files, and the v2 fields: a pending record's Phase is ""
+// or PhaseScripting (a committed record has none), a scripting record carries
+// a descriptor with an install script, and a SnapshotDigest is a SHA-256 on
+// a record with a descriptor with entry points (pending: phase scripting
+// only) whose job id can name a snapshot file. The error is deliberately
+// path-free.
+func (l *Ledger) validate(r Record, pending bool) error {
+	if r.JobID == "" || len(r.Files) == 0 {
 		return ErrLedgerRecordInvalid
 	}
-	var dir string
+	if err := l.validatePlace(r); err != nil {
+		return err
+	}
+	if err := validateV2Fields(r, pending); err != nil {
+		return err
+	}
+	return l.validateFiles(r)
+}
+
+// validatePlace checks the record's path against its target: natively a
+// canonical path strictly below the install dir of its kind; in WSL a clean
+// absolute Linux path at <root>/binaries/<name>/<version> or
+// <root>/models/<category>/<name> of the distro's configured root.
+func (l *Ledger) validatePlace(r Record) error {
+	if r.Target == "" {
+		if !canonicalAbs(r.Path) || !pathStrictlyWithin(r.Path, l.nativeDir(r.Kind), l.fold) {
+			return ErrLedgerRecordInvalid
+		}
+		return nil
+	}
+	distro, ok := strings.CutPrefix(r.Target, wslTargetPrefix)
+	root, configured := l.wslRoots[distro]
+	if !ok || distro == "" || !configured || !linuxCanonicalAbs(r.Path) {
+		return ErrLedgerRecordInvalid
+	}
+	var sub string
 	switch r.Kind {
 	case pkgfmt.KindBinary:
-		dir = l.binDir
+		sub = "binaries"
 	case pkgfmt.KindModel:
-		dir = l.modDir
-	}
-	if !pathStrictlyWithin(r.Path, dir, l.fold) {
+		sub = "models"
+	default:
 		return ErrLedgerRecordInvalid
 	}
+	rest, ok := strings.CutPrefix(r.Path, path.Join(root, sub)+"/")
+	segs := strings.Split(rest, "/")
+	if !ok || len(segs) != 2 || !pkgfmt.ValidSegment(segs[1]) {
+		return ErrLedgerRecordInvalid
+	}
+	if r.Kind == pkgfmt.KindBinary && !pkgfmt.ValidSegment(segs[0]) ||
+		r.Kind == pkgfmt.KindModel && !pkgfmt.ValidCategory(segs[0]) {
+		return ErrLedgerRecordInvalid
+	}
+	return nil
+}
+
+// linuxCanonicalAbs reports whether p is an absolute, already clean Linux
+// path without a backslash or NUL.
+func linuxCanonicalAbs(p string) bool {
+	return p != "" && path.IsAbs(p) && path.Clean(p) == p && !strings.ContainsAny(p, "\\\x00")
+}
+
+// validateV2Fields checks Phase, Descriptor and SnapshotDigest (see validate).
+func validateV2Fields(r Record, pending bool) error {
+	switch r.Phase {
+	case "":
+	case PhaseScripting:
+		if !pending || r.Descriptor == nil || r.Descriptor.InstallScript == "" {
+			return ErrLedgerRecordInvalid
+		}
+	default:
+		return ErrLedgerRecordInvalid
+	}
+	if r.Descriptor != nil {
+		// The descriptor must pass the very checks it passed when it was
+		// read from the archive.
+		raw, err := json.Marshal(r.Descriptor)
+		if err != nil {
+			return ErrLedgerRecordInvalid
+		}
+		if _, err := pkgfmt.ParseDescriptor(raw); err != nil {
+			return ErrLedgerRecordInvalid
+		}
+	}
+	if r.SnapshotDigest != "" {
+		if !validSHA(r.SnapshotDigest) || r.Descriptor == nil || len(r.Descriptor.Entrypoints) == 0 ||
+			(pending && r.Phase != PhaseScripting) || !validSnapshotJobID(r.JobID) {
+			return ErrLedgerRecordInvalid
+		}
+	}
+	return nil
+}
+
+// validateFiles checks the shape of the record's files.
+func (l *Ledger) validateFiles(r Record) error {
 	seen := map[string]struct{}{}
 	for _, f := range r.Files {
 		rel := filepath.FromSlash(f.RelPath)
@@ -400,7 +683,17 @@ func (l *Ledger) validate(r Record) error {
 
 func cloneRecord(r Record) Record {
 	r.Files = append([]RecordFile(nil), r.Files...)
+	if r.Descriptor != nil {
+		d := *r.Descriptor
+		d.Entrypoints = append([]string(nil), d.Entrypoints...)
+		r.Descriptor = &d
+	}
 	return r
+}
+
+// usesV2 reports whether r sets a field a v1 ledger does not know.
+func usesV2(r Record) bool {
+	return r.Target != "" || r.Descriptor != nil || r.Phase != "" || r.SnapshotDigest != ""
 }
 
 func sortRecords(rs []Record) {
@@ -412,18 +705,27 @@ func sortRecords(rs []Record) {
 	})
 }
 
-// rebuildLocked recomputes the lookup index and prunes the hash cache to the
-// committed files. Caller holds mu (or is the constructor).
+// rebuildLocked recomputes the lookup index (the entry points of native
+// binary records, entrypointFiles), prunes the hash cache to the committed
+// files, the snapshots to the live records holding one, and the snapshot
+// hash cache to the trees of committed snapshot records. Caller holds mu (or
+// is the constructor).
 func (l *Ledger) rebuildLocked() {
 	l.index = make(map[string]lookupEntry)
 	live := make(map[string]struct{})
+	var snapRoots []string
 	for i, r := range l.records {
-		for k, f := range r.Files {
-			abs := l.key(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)))
-			live[abs] = struct{}{}
-			if f.Executable && r.Kind == pkgfmt.KindBinary {
-				l.index[abs] = lookupEntry{rec: i, file: k}
-			}
+		for _, f := range r.Files {
+			live[l.key(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)))] = struct{}{}
+		}
+		if r.Target != "" || r.Kind != pkgfmt.KindBinary {
+			continue // WSL records are not indexed yet; models never run
+		}
+		if r.SnapshotDigest != "" {
+			snapRoots = append(snapRoots, r.Path+string(filepath.Separator))
+		}
+		for _, f := range l.entrypointFilesLocked(r) {
+			l.index[l.key(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)))] = lookupEntry{rec: i, file: f}
 		}
 	}
 	for k := range l.cache {
@@ -431,18 +733,109 @@ func (l *Ledger) rebuildLocked() {
 			delete(l.cache, k)
 		}
 	}
+	keep := l.snapshotJobsLocked()
+	for id := range l.snapshots {
+		if _, ok := keep[id]; !ok {
+			delete(l.snapshots, id)
+		}
+	}
+	l.snapCache.retain(func(k string) bool {
+		for _, root := range snapRoots {
+			if strings.HasPrefix(k, root) {
+				return true
+			}
+		}
+		return false
+	})
 }
 
-// persistLocked writes the current state atomically. Caller holds mu.
+// snapshotJobsLocked returns the job ids of every record (committed,
+// pending, dormant) that holds a SnapshotDigest: the snapshot files to keep.
+// Caller holds mu (or is the constructor).
+func (l *Ledger) snapshotJobsLocked() map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, set := range [][]Record{l.records, l.pending, l.dormant, l.dormantP} {
+		for _, r := range set {
+			if r.SnapshotDigest != "" {
+				out[r.JobID] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+// entrypointFilesLocked returns the files of the native binary record r that
+// may start (and that Lookup and VerifyInstalledBinary answer for):
+//   - a snapshot record: each descriptor entry point that its snapshot holds
+//     as a regular file with an execute bit;
+//   - a record whose descriptor has entry points: each entry point that is
+//     an executable file of the record;
+//   - any other record: every executable file (the legacy rule).
+//
+// Caller holds mu (or is the constructor).
+func (l *Ledger) entrypointFilesLocked(r Record) []RecordFile {
+	var out []RecordFile
+	switch {
+	case r.SnapshotDigest != "":
+		snap := l.snapshots[r.JobID]
+		if r.Descriptor == nil || snap == nil {
+			return nil
+		}
+		for _, ep := range r.Descriptor.Entrypoints {
+			if f, ok := snapshotEntryPoint(snap, ep); ok {
+				out = append(out, f)
+			}
+		}
+	case r.Descriptor != nil && len(r.Descriptor.Entrypoints) > 0:
+		for _, ep := range r.Descriptor.Entrypoints {
+			for _, f := range r.Files {
+				if f.RelPath == ep && f.Executable {
+					out = append(out, f)
+				}
+			}
+		}
+	default:
+		for _, f := range r.Files {
+			if f.Executable {
+				out = append(out, f)
+			}
+		}
+	}
+	return out
+}
+
+// retain drops every cached hash whose path keep refuses.
+func (c *hashCache) retain(keep func(string) bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.m {
+		if !keep(k) {
+			delete(c.m, k)
+		}
+	}
+}
+
+// persistLocked writes the current state atomically: version 1 while no
+// record (dormant ones included) uses a v2 field, version 2 otherwise.
+// Caller holds mu.
 func (l *Ledger) persistLocked() error {
 	if l.asideOnWr {
 		l.asideOnWr = false
 		l.moveAside()
 	}
 	doc := ledgerDoc{
-		Version: ledgerVersion,
+		Version: ledgerVersionV1,
 		Records: append(append([]Record{}, l.records...), l.dormant...),
 		Pending: append(append([]Record{}, l.pending...), l.dormantP...),
+	}
+	for _, r := range append(append([]Record{}, doc.Records...), doc.Pending...) {
+		if usesV2(r) {
+			doc.Version = ledgerVersionV2
+			break
+		}
 	}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -452,14 +845,33 @@ func (l *Ledger) persistLocked() error {
 }
 
 // mutate applies fn to copies of the state, persists, and only then makes the
-// change visible: a failed write leaves the ledger as it was.
+// change visible: a failed write leaves the ledger as it was. The snapshot
+// files of records the change dropped are then removed, outside the lock
+// (best effort, logged).
 func (l *Ledger) mutate(jobID string, fn func(records, pending []Record) ([]Record, []Record, error)) error {
+	return l.mutateThen(jobID, fn, nil)
+}
+
+// mutateThen is mutate with onOK, run under the lock after a successful write
+// and before the index is rebuilt (SetSnapshot stores the entries there).
+func (l *Ledger) mutateThen(jobID string, fn func(records, pending []Record) ([]Record, []Record, error), onOK func()) error {
+	dropped, err := l.mutateLocked(jobID, fn, onOK)
+	for _, id := range dropped {
+		if rerr := l.snaps.remove(id); rerr != nil {
+			l.logf("install ledger: the snapshot file of a dropped record could not be removed (job %s): %v", id, rerr)
+		}
+	}
+	return err
+}
+
+func (l *Ledger) mutateLocked(jobID string, fn func(records, pending []Record) ([]Record, []Record, error), onOK func()) (dropped []string, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	oldR, oldP, oldD, oldDP := l.records, l.pending, l.dormant, l.dormantP
+	before := l.snapshotJobsLocked()
 	nr, np, err := fn(append([]Record(nil), l.records...), append([]Record(nil), l.pending...))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	sortRecords(nr)
 	l.records, l.pending = nr, np
@@ -467,13 +879,22 @@ func (l *Ledger) mutate(jobID string, fn func(records, pending []Record) ([]Reco
 	l.dormant, l.dormantP = without(l.dormant, jobID), without(l.dormantP, jobID)
 	if err := l.persistLocked(); err != nil {
 		l.records, l.pending, l.dormant, l.dormantP = oldR, oldP, oldD, oldDP
-		return fmt.Errorf("install ledger could not be written: %w", err)
+		return nil, fmt.Errorf("install ledger could not be written: %w", err)
+	}
+	if onOK != nil {
+		onOK()
 	}
 	l.rebuildLocked()
+	after := l.snapshotJobsLocked()
+	for id := range before {
+		if _, ok := after[id]; !ok {
+			dropped = append(dropped, id)
+		}
+	}
 	if !reflect.DeepEqual(oldR, nr) { // pending-only changes are not inventory changes
 		l.notify()
 	}
-	return nil
+	return dropped, nil
 }
 
 // notify signals Changed and every subscriber (latest wins). Callers hold mu
@@ -522,8 +943,14 @@ func without(set []Record, jobID string) []Record {
 // Path is not below the install dir of its kind is refused. Adding a job id
 // again replaces its earlier record; a different job at the same path is a
 // conflict.
+//
+// Add takes plain records only: no Phase and no SnapshotDigest (a snapshot
+// record is made by Begin, SetSnapshot and Commit).
 func (l *Ledger) Add(r Record) error {
-	if err := l.validate(r); err != nil {
+	if r.SnapshotDigest != "" {
+		return ErrLedgerRecordInvalid
+	}
+	if err := l.validate(r, false); err != nil {
 		return err
 	}
 	r = cloneRecord(r)
@@ -538,27 +965,100 @@ func (l *Ledger) Add(r Record) error {
 
 // Begin persists r as pending, before the installer renames the tree. A
 // pending record permits nothing and is invisible to Records, Lookup and
-// VerifyInstalledBinary; OpenLedger reconciles it after a crash.
+// VerifyInstalledBinary; OpenLedger reconciles it after a crash. A scripted
+// install begins with Phase PhaseScripting; its SnapshotDigest is set later
+// by SetSnapshot, never here.
 func (l *Ledger) Begin(r Record) error {
-	if err := l.validate(r); err != nil {
+	if r.SnapshotDigest != "" {
+		return ErrLedgerRecordInvalid
+	}
+	if err := l.validate(r, true); err != nil {
 		return err
 	}
 	r = cloneRecord(r)
 	return l.mutate(r.JobID, func(rs, ps []Record) ([]Record, []Record, error) {
 		ps = without(ps, r.JobID)
-		for _, o := range rs {
-			if o.JobID == r.JobID || l.key(o.Path) == l.key(r.Path) {
-				return nil, nil, ErrLedgerConflict
-			}
-		}
-		if l.conflicts(r, ps) {
+		if l.conflicts(r, rs) || l.conflicts(r, ps) {
 			return nil, nil, ErrLedgerConflict
 		}
 		return rs, append(ps, r), nil
 	})
 }
 
-// Commit turns the job's pending record into a committed one.
+// SetSnapshot records the snapshot of the job's pending record (a scripted
+// install, after its tree was sealed): it writes the snapshot file beside the
+// ledger (0600, atomic replace) outside the ledger lock, then sets the
+// record's SnapshotDigest. Only a pending record takes a snapshot
+// (ErrLedgerNotPending otherwise).
+func (l *Ledger) SetSnapshot(jobID string, entries []SnapshotEntry) error {
+	if !l.Pending(jobID) {
+		return ErrLedgerNotPending
+	}
+	if !validSnapshotJobID(jobID) || !validSnapshotEntries(entries) {
+		return ErrLedgerRecordInvalid
+	}
+	entries = append([]SnapshotEntry(nil), entries...)
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	digest := SnapshotDigest(entries)
+	if err := l.snaps.write(jobID, entries); err != nil {
+		return snapshotWriteErr(err)
+	}
+	err := l.mutateThen(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
+		for i := range ps {
+			if ps[i].JobID != jobID {
+				continue
+			}
+			r := ps[i]
+			r.SnapshotDigest = digest
+			if err := l.validate(r, true); err != nil {
+				return nil, nil, err
+			}
+			// Snapshot files are named by job id; on a case-insensitive
+			// volume two ids that fold together would share one.
+			for _, set := range [][]Record{rs, ps, l.dormant, l.dormantP} {
+				for _, o := range set {
+					if o.JobID != jobID && o.SnapshotDigest != "" && strings.EqualFold(o.JobID, jobID) {
+						return nil, nil, ErrLedgerConflict
+					}
+				}
+			}
+			ps[i] = r
+			return rs, ps, nil
+		}
+		return nil, nil, ErrLedgerNotPending
+	}, func() { l.snapshots[jobID] = entries })
+	if err != nil && !l.holdsSnapshot(jobID) {
+		if rerr := l.snaps.remove(jobID); rerr != nil {
+			l.logf("install ledger: an unused snapshot file could not be removed (job %s): %v", jobID, rerr)
+		}
+	}
+	return err
+}
+
+// holdsSnapshot reports whether any record of jobID still holds a
+// SnapshotDigest (its snapshot file must stay).
+func (l *Ledger) holdsSnapshot(jobID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.snapshotJobsLocked()[jobID]
+	return ok
+}
+
+// Snapshot returns the snapshot of jobID's committed or pending record (a
+// copy), if it holds one. Dormant records have none.
+func (l *Ledger) Snapshot(jobID string) ([]SnapshotEntry, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s, ok := l.snapshots[jobID]
+	if !ok {
+		return nil, false
+	}
+	return append([]SnapshotEntry(nil), s...), true
+}
+
+// Commit turns the job's pending record into a committed one. A scripting
+// record needs its snapshot first (SetSnapshot; ErrLedgerRecordInvalid
+// otherwise); its Phase is cleared.
 func (l *Ledger) Commit(jobID string) error {
 	return l.mutate(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
 		var found *Record
@@ -571,6 +1071,13 @@ func (l *Ledger) Commit(jobID string) error {
 			return nil, nil, ErrLedgerNotPending
 		}
 		r := *found
+		if r.Phase == PhaseScripting && r.SnapshotDigest == "" {
+			return nil, nil, ErrLedgerRecordInvalid
+		}
+		r.Phase = ""
+		if err := l.validate(r, false); err != nil {
+			return nil, nil, err
+		}
 		ps = without(ps, jobID)
 		if l.conflicts(r, rs) {
 			return nil, nil, ErrLedgerConflict
@@ -579,8 +1086,8 @@ func (l *Ledger) Commit(jobID string) error {
 	})
 }
 
-// Abort drops the job's pending record (a rolled-back install). Absent is
-// not an error.
+// Abort drops the job's pending record (a rolled-back install) and its
+// snapshot file, if any. Absent is not an error.
 func (l *Ledger) Abort(jobID string) error {
 	if !l.Pending(jobID) {
 		return nil
@@ -602,15 +1109,20 @@ func (l *Ledger) Pending(jobID string) bool {
 	return false
 }
 
-// ReconciledAtOpen reports whether OpenLedger found jobID pending and
-// committed it after verifying the tree. It is diagnostic: the installer
-// reports such a job done through its committed record (Committed), which
-// also covers an install whose done report was lost across a restart.
-func (l *Ledger) ReconciledAtOpen(jobID string) bool {
+// ReconciledAtOpen returns what OpenLedger did with each pending record it
+// found (a copy, keyed by job id): committed after verifying the tree,
+// dropped, or interrupted (a scripted install whose tree was removed). The
+// installer reports a committed job done through its committed record
+// (Committed), which also covers an install whose done report was lost
+// across a restart.
+func (l *Ledger) ReconciledAtOpen() map[string]ReconcileOutcome {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_, ok := l.reconciled[jobID]
-	return ok
+	out := make(map[string]ReconcileOutcome, len(l.reconciled))
+	for k, v := range l.reconciled {
+		out[k] = v
+	}
+	return out
 }
 
 // Committed returns the committed record of jobID.
@@ -625,8 +1137,8 @@ func (l *Ledger) Committed(jobID string) (Record, bool) {
 	return Record{}, false
 }
 
-// Remove drops the job's committed (and any pending) record. Absent is not
-// an error. The job's deleting mark is cleared on every path (absent record,
+// Remove drops the job's committed (and any pending) record and its snapshot
+// file, if any. Absent is not an error. The job's deleting mark is cleared on every path (absent record,
 // failed write, success), so a mark never outlives the call that consumes
 // it; a failed write leaves the record as it was, findable again.
 func (l *Ledger) Remove(jobID string) error {
@@ -685,28 +1197,38 @@ func (l *Ledger) ClearDeleting(jobID string) {
 	l.notify()
 }
 
-// Records returns a copy of the committed records sorted by InstalledAt.
+// Records returns a copy of the native committed records sorted by
+// InstalledAt. WSL records are not listed yet.
 func (l *Ledger) Records() []Record {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out := make([]Record, len(l.records))
-	for i, r := range l.records {
-		out[i] = cloneRecord(r)
+	out := make([]Record, 0, len(l.records))
+	for _, r := range l.records {
+		if r.Target == "" {
+			out = append(out, cloneRecord(r))
+		}
 	}
 	return out
 }
 
-// ExecutablePaths lists the absolute path of every executable file of a
-// committed binary record (the paths Lookup and VerifyInstalledBinary
-// answer for), sorted. Pending and dormant records contribute nothing. The
-// binary inventory lists these; listing says nothing about whether one may
-// run, which VerifyInstalledBinary decides per path.
-func (l *Ledger) ExecutablePaths() []string {
+// Entrypoints lists, sorted, the absolute paths the binary inventory shows
+// for the native committed binary records: for a record whose descriptor has
+// entry points exactly <Path>/<entry point> each, for any other record every
+// executable file. Pending, dormant and WSL records contribute nothing.
+// Listing says nothing about whether one may run, which
+// VerifyInstalledBinary decides per path.
+func (l *Ledger) Entrypoints() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []string
 	for _, r := range l.records {
-		if r.Kind != pkgfmt.KindBinary {
+		if r.Target != "" || r.Kind != pkgfmt.KindBinary {
+			continue
+		}
+		if r.Descriptor != nil && len(r.Descriptor.Entrypoints) > 0 {
+			for _, ep := range r.Descriptor.Entrypoints {
+				out = append(out, filepath.Join(r.Path, filepath.FromSlash(ep)))
+			}
 			continue
 		}
 		for _, f := range r.Files {
@@ -719,8 +1241,13 @@ func (l *Ledger) ExecutablePaths() []string {
 	return out
 }
 
-// Lookup finds the committed record whose executable file lives at exactly
-// binaryPath. The path must be absolute, already clean (a lexical alias such
+// ExecutablePaths is Entrypoints.
+//
+// Deprecated: use Entrypoints.
+func (l *Ledger) ExecutablePaths() []string { return l.Entrypoints() }
+
+// Lookup finds the committed record whose entry point (entrypointFilesLocked)
+// lives at exactly binaryPath. The path must be absolute, already clean (a lexical alias such
 // as link/../x is not the recorded path), strictly below the binaries dir,
 // and equal to the recorded path (ASCII case-insensitive on Windows and macOS
 // only). A record a delete has marked (MarkDeleting) is not found.
@@ -738,7 +1265,7 @@ func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 	if _, marked := l.deleting[r.JobID]; marked {
 		return Record{}, RecordFile{}, false // being deleted: not installed
 	}
-	return cloneRecord(r), r.Files[e.file], true
+	return cloneRecord(r), e.file, true
 }
 
 // VerifyInstalledBinary reports whether path is an executable file of a
@@ -785,6 +1312,9 @@ func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) 
 	if !os.SameFile(pfi, rfi) {
 		return false, nil // a different file under a name that only folds onto the record
 	}
+	if rec.SnapshotDigest != "" {
+		return true, l.verifySnapshotRecord(rec)
+	}
 	if err := l.checkTree(rec); err != nil {
 		return true, err
 	}
@@ -794,6 +1324,23 @@ func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) 
 		}
 	}
 	return true, nil
+}
+
+// verifySnapshotRecord checks a committed snapshot record's tree: every
+// directory from the binaries dir down to the package is real, and the tree
+// is exactly its snapshot (VerifySnapshot, with the ledger's snapshot hash
+// cache). Hashing happens outside the ledger lock.
+func (l *Ledger) verifySnapshotRecord(rec Record) error {
+	l.mu.Lock()
+	snap, ok := l.snapshots[rec.JobID]
+	l.mu.Unlock()
+	if !ok {
+		return ErrInstalledFileMissing // removed since Lookup
+	}
+	if err := l.checkPackageDirs(rec); err != nil {
+		return err
+	}
+	return VerifySnapshot(rec.Path, snap, l.snapCache)
 }
 
 // sameDirs reports whether every directory on the way from the binaries dir
@@ -863,11 +1410,12 @@ func sameDirComponents(pa, ra string, pparts, rparts []string) (same bool, err e
 }
 
 // Prewarm hashes every committed BINARY file into the cache so a later Permit
-// hits it. Model records are never hashed here: nothing consults them. Failures
-// are ignored; verification reports them.
+// hits it. Model records are never hashed here: nothing consults them, and
+// neither are snapshot records, which are verified against their snapshot,
+// not their archive files. Failures are ignored; verification reports them.
 func (l *Ledger) Prewarm(ctx context.Context) {
 	for _, rec := range l.Records() {
-		if rec.Kind != pkgfmt.KindBinary {
+		if rec.Kind != pkgfmt.KindBinary || rec.SnapshotDigest != "" {
 			continue
 		}
 		for _, f := range rec.Files {
@@ -905,23 +1453,7 @@ func (l *Ledger) verifyTree(r Record, seed map[string]cacheEntry) error {
 // fine). A planted DLL or .so beside a verified binary would otherwise load
 // first.
 func (l *Ledger) checkTree(r Record) error {
-	dir := l.binDir
-	if r.Kind == pkgfmt.KindModel {
-		dir = l.modDir
-	}
-	if !pathStrictlyWithin(r.Path, dir, l.fold) {
-		return ErrInstalledUnexpectedFile
-	}
-	// ASCII folding keeps byte lengths, so the remainder is a plain slice.
-	rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
-	cur := filepath.Clean(dir)
-	// The configured dir itself is followed (os.Stat): like runtime_allowed_dirs
-	// it is operator-trusted and may be a symlink. Only what lies below
-	// it must be real directories.
-	if fi, err := os.Stat(cur); err != nil || !fi.IsDir() {
-		return ErrInstalledUnexpectedFile
-	}
-	if err := checkRealDirs(cur, rel); err != nil {
+	if err := l.checkPackageDirs(r); err != nil {
 		return err
 	}
 	// The listing is matched byte-exactly against the names the walk reports:
@@ -937,6 +1469,26 @@ func (l *Ledger) checkTree(r Record) error {
 	}
 	w := &listedTreeWalk{root: r.Path, prefix: r.Path + string(filepath.Separator), files: files}
 	return filepath.WalkDir(r.Path, w.visit)
+}
+
+// checkPackageDirs requires the install dir of r's kind to be a directory
+// and every directory below it down to (and including) the package to be a
+// real directory.
+func (l *Ledger) checkPackageDirs(r Record) error {
+	dir := l.nativeDir(r.Kind)
+	if !pathStrictlyWithin(r.Path, dir, l.fold) {
+		return ErrInstalledUnexpectedFile
+	}
+	// ASCII folding keeps byte lengths, so the remainder is a plain slice.
+	rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
+	cur := filepath.Clean(dir)
+	// The configured dir itself is followed (os.Stat): like runtime_allowed_dirs
+	// it is operator-trusted and may be a symlink. Only what lies below
+	// it must be real directories.
+	if fi, err := os.Stat(cur); err != nil || !fi.IsDir() {
+		return ErrInstalledUnexpectedFile
+	}
+	return checkRealDirs(cur, rel)
 }
 
 // checkRealDirs requires every component of rel below cur to be a real
