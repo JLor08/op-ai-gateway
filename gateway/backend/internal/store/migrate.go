@@ -163,6 +163,7 @@ var migrations = []migration{
 	{version: 128, name: "storage_catalog", up: migration128Up},
 	{version: 129, name: "server_installed_packages", up: migration129Up},
 	{version: 130, name: "storage_package_descriptor", up: migration130Up},
+	{version: 131, name: "storage_job_install_target", up: migration131Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5670,6 +5671,30 @@ func migration130Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		"platform text not null default ''",
 	} {
 		if err := addColumnIfMissing(ctx, tx, dl, "storage_packages", col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration131Up gives a storage job its copy target and a scripted
+// install's outcome details:
+//
+//   - install_target is where a copy installs, native or wsl:<distro>
+//     (default native, which every existing job and every other kind is);
+//   - script_log is the bounded tail of the install script's output, stored
+//     with the copy's outcome;
+//   - snapshot_digest is the digest over the sealed tree of a scripted
+//     install, from its done result.
+//
+// The two text columns default to the empty string.
+func migration131Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"install_target text not null default 'native'",
+		"script_log text not null default ''",
+		"snapshot_digest text not null default ''",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "storage_jobs", col); err != nil {
 			return err
 		}
 	}

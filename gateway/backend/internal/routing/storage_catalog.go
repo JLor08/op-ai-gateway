@@ -141,16 +141,37 @@ type StoragePackageFile struct {
 	SHA256, HFPath string
 }
 
+// StorageInstallTargetNative is the install target of a copy onto the target
+// agent's own host (StorageJob.InstallTarget); a copy into one of its WSL
+// distros has "wsl:<distro>".
+const StorageInstallTargetNative = "native"
+
 // StorageJob is a persisted storage job. PackageSnapshot is the package's JSON
 // at job creation so the history survives package deletion (PackageID has no
 // foreign key). SecretSealed is cleared when the job finishes.
+//
+// InstallTarget is where a copy installs (StorageInstallTargetNative or
+// "wsl:<distro>"); every store reads an empty one back as native, and every
+// other job kind keeps native. ScriptLog (the bounded tail of a scripted
+// install's output) and SnapshotDigest (the digest over its sealed tree) are
+// written by FinishStorageCopyJob only.
 type StorageJob struct {
 	ID, Kind, State, InitiatedBy, SourceServerID, TargetServerID string
 	PackageID, PackageSnapshot, SecretSealed                     string
 	ErrorCode, ErrorMessage, ResultJSON                          string
+	InstallTarget, ScriptLog, SnapshotDigest                     string
 	BytesTotal                                                   int64
 	CreatedAt                                                    time.Time
 	StartedAt, FinishedAt, ExpiresAt                             *time.Time
+}
+
+// StorageJobInstallTarget is the install target a job is stored with: its
+// InstallTarget, native when empty.
+func StorageJobInstallTarget(target string) string {
+	if target == "" {
+		return StorageInstallTargetNative
+	}
+	return target
 }
 
 // TransferCapabilities is the agent-reported storage/install capability
@@ -185,6 +206,9 @@ type StorageCatalogStore interface {
 	// FinishStorageJob moves a non-terminal job to a terminal state and clears
 	// secret_sealed; a job already terminal is ErrStorageJobFinished.
 	FinishStorageJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error
+	// FinishStorageCopyJob is FinishStorageJob that also stores a copy's
+	// script log and snapshot digest in the same write.
+	FinishStorageCopyJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON, scriptLog, snapshotDigest string) error
 	SetStorageJobSecret(ctx context.Context, id, sealed string) error
 	// StorageJobsByServer lists jobs whose source or target is serverID, newest
 	// first; active restricts to queued and running.

@@ -36,7 +36,10 @@ const defaultMaxConcurrentTransfers = 2
 
 // StorageJobDTO is one storage job as the portal shows it. Package is the
 // job's package snapshot; Progress is overlaid by the gateway endpoint from
-// the live progress registry.
+// the live progress registry. InstallTarget is a copy's target (native or
+// wsl:<distro>). ScriptLog is a scripted copy's output tail, set only for a
+// caller who manages the copy's target server (withScriptLogs): it is free
+// text from that server.
 type StorageJobDTO struct {
 	ID              string                 `json:"id"`
 	Kind            string                 `json:"kind"`
@@ -53,6 +56,8 @@ type StorageJobDTO struct {
 	CreatedAt       time.Time              `json:"created_at"`
 	StartedAt       *time.Time             `json:"started_at"`
 	FinishedAt      *time.Time             `json:"finished_at"`
+	InstallTarget   string                 `json:"install_target,omitempty"`
+	ScriptLog       string                 `json:"script_log,omitempty"`
 	Progress        *StorageJobProgressDTO `json:"progress,omitempty"`
 }
 
@@ -81,7 +86,39 @@ func (s *Service) StorageJobs(ctx context.Context, principal auth.Token, serverI
 	if err != nil {
 		return nil, err
 	}
-	return s.storageJobDTOs(ctx, jobs), nil
+	dtos := s.storageJobDTOs(ctx, jobs)
+	if err := s.withScriptLogs(ctx, principal, dtos, jobs); err != nil {
+		return nil, err
+	}
+	return dtos, nil
+}
+
+// withScriptLogs sets the script log of each copy in dtos (built from jobs,
+// in the same order) whose target server the caller manages
+// (authorizeServer); the other jobs keep none.
+func (s *Service) withScriptLogs(ctx context.Context, principal auth.Token, dtos []StorageJobDTO, jobs []routing.StorageJob) error {
+	manages := map[string]bool{}
+	for i, j := range jobs {
+		if j.Kind != routing.StorageJobCopy || j.ScriptLog == "" {
+			continue
+		}
+		ok, known := manages[j.TargetServerID]
+		if !known {
+			_, err := s.authorizeServer(ctx, principal, j.TargetServerID)
+			switch {
+			case err == nil:
+				ok = true
+			case errors.Is(err, ErrServerNotFound):
+			default:
+				return err
+			}
+			manages[j.TargetServerID] = ok
+		}
+		if ok {
+			dtos[i].ScriptLog = j.ScriptLog
+		}
+	}
+	return nil
 }
 
 // ServerStorageJobs lists the copy jobs that target serverID, newest first
@@ -113,6 +150,11 @@ func (s *Service) ServerStorageJobs(ctx context.Context, principal auth.Token, s
 		return nil, err
 	}
 	dtos := s.storageJobDTOs(ctx, jobs)
+	// The caller manages the target (authorizeServer above): every copy
+	// shows its script log.
+	for i, j := range jobs {
+		dtos[i].ScriptLog = j.ScriptLog
+	}
 	sees := map[string]bool{}
 	for i := range dtos {
 		src := dtos[i].SourceServerID
@@ -174,6 +216,9 @@ func (s *Service) storageJobDTOs(ctx context.Context, jobs []routing.StorageJob)
 			SourceServerID: j.SourceServerID, TargetServerID: j.TargetServerID, PackageID: j.PackageID,
 			ErrorCode: j.ErrorCode, ErrorMessage: j.ErrorMessage, BytesTotal: j.BytesTotal,
 			CreatedAt: j.CreatedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt,
+		}
+		if j.Kind == routing.StorageJobCopy {
+			dto.InstallTarget = routing.StorageJobInstallTarget(j.InstallTarget)
 		}
 		if json.Valid([]byte(j.PackageSnapshot)) {
 			dto.Package = json.RawMessage(j.PackageSnapshot)

@@ -712,6 +712,18 @@ func (_d *RoutingStoreWithTracing) EndClusterMemberRun(ctx context.Context, head
 	return _d.Store.EndClusterMemberRun(ctx, headSpecID, position, startedAt)
 }
 
+func (_d *RoutingStoreWithTracing) FinishStorageCopyJob(ctx context.Context, id string, state string, at time.Time, errCode string, errMsg string, resultJSON string, scriptLog string, snapshotDigest string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.FinishStorageCopyJob")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.FinishStorageCopyJob(ctx, id, state, at, errCode, errMsg, resultJSON, scriptLog, snapshotDigest)
+}
+
 func (_d *RoutingStoreWithTracing) FinishStorageJob(ctx context.Context, id string, state string, at time.Time, errCode string, errMsg string, resultJSON string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.FinishStorageJob")
 	defer span.End()

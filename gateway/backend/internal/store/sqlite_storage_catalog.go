@@ -189,7 +189,8 @@ func (s *SQLStore) DeleteStoragePackage(ctx context.Context, id string) error {
 }
 
 const storageJobColumns = `id, kind, state, initiated_by, source_server_id, target_server_id, package_id, package_snapshot,
-	secret_sealed, error_code, error_message, result_json, bytes_total, created_at, started_at, finished_at, expires_at`
+	secret_sealed, error_code, error_message, result_json, bytes_total, created_at, started_at, finished_at, expires_at,
+	install_target, script_log, snapshot_digest`
 
 func scanStorageJob(row interface{ Scan(...any) error }) (routing.StorageJob, error) {
 	var (
@@ -198,7 +199,7 @@ func scanStorageJob(row interface{ Scan(...any) error }) (routing.StorageJob, er
 	)
 	if err := row.Scan(&j.ID, &j.Kind, &j.State, &j.InitiatedBy, &j.SourceServerID, &j.TargetServerID, &j.PackageID,
 		&j.PackageSnapshot, &j.SecretSealed, &j.ErrorCode, &j.ErrorMessage, &j.ResultJSON, &j.BytesTotal,
-		&j.CreatedAt, &started, &finished, &expiresA); err != nil {
+		&j.CreatedAt, &started, &finished, &expiresA, &j.InstallTarget, &j.ScriptLog, &j.SnapshotDigest); err != nil {
 		return routing.StorageJob{}, err
 	}
 	j.CreatedAt = j.CreatedAt.UTC()
@@ -218,9 +219,10 @@ func scanStorageJob(row interface{ Scan(...any) error }) (routing.StorageJob, er
 // and servers).
 func (s *SQLStore) CreateStorageJob(ctx context.Context, j routing.StorageJob) error {
 	if _, err := s.exec(ctx, `insert into storage_jobs (`+storageJobColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		j.ID, j.Kind, j.State, j.InitiatedBy, j.SourceServerID, j.TargetServerID, j.PackageID, j.PackageSnapshot,
-		j.SecretSealed, j.ErrorCode, j.ErrorMessage, j.ResultJSON, j.BytesTotal, j.CreatedAt, j.StartedAt, j.FinishedAt, j.ExpiresAt); err != nil {
+		j.SecretSealed, j.ErrorCode, j.ErrorMessage, j.ResultJSON, j.BytesTotal, j.CreatedAt, j.StartedAt, j.FinishedAt, j.ExpiresAt,
+		routing.StorageJobInstallTarget(j.InstallTarget), j.ScriptLog, j.SnapshotDigest); err != nil {
 		if s.dl.isUniqueViolation(err) {
 			return ErrConflict
 		}
@@ -270,12 +272,18 @@ func (s *SQLStore) StartStorageJob(ctx context.Context, id string, at time.Time,
 // FinishStorageJob moves a non-terminal job to a terminal state exactly once
 // and clears its sealed secret.
 func (s *SQLStore) FinishStorageJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error {
+	return s.FinishStorageCopyJob(ctx, id, state, at, errCode, errMsg, resultJSON, "", "")
+}
+
+// FinishStorageCopyJob is FinishStorageJob that also writes a copy's script
+// log and snapshot digest, in the same conditional UPDATE.
+func (s *SQLStore) FinishStorageCopyJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON, scriptLog, snapshotDigest string) error {
 	if !routing.IsTerminalStorageJobState(state) {
 		return fmt.Errorf("finish storage job: %q is not a terminal state", state)
 	}
 	res, err := s.exec(ctx, `update storage_jobs set state = ?, finished_at = ?, error_code = ?, error_message = ?,
-		result_json = ?, secret_sealed = '' where id = ? and state in (?, ?)`,
-		state, at, errCode, errMsg, resultJSON, id, routing.StorageJobQueued, routing.StorageJobRunning)
+		result_json = ?, script_log = ?, snapshot_digest = ?, secret_sealed = '' where id = ? and state in (?, ?)`,
+		state, at, errCode, errMsg, resultJSON, scriptLog, snapshotDigest, id, routing.StorageJobQueued, routing.StorageJobRunning)
 	if err != nil {
 		return fmt.Errorf("finish storage job: %w", err)
 	}

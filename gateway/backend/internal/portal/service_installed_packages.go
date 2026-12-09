@@ -60,14 +60,17 @@ func (s *Service) installedDeclared(serverID string) bool {
 		s.agentFeatures.Has(serverID, AgentFeatureStorageTarget)
 }
 
-// installedCopyVerdict compares the installed inventory of dst with pkg for a
-// target that declares runtime_installed_binaries: the same kind, category,
-// name and version with an equal digest is CopyReasonAlreadyPresent, with a
-// different digest CopyReasonCollision, otherwise "". A target that does not
-// declare the feature is never judged here (its agent refuses with
-// install.target_exists).
-func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer, pkg routing.StoragePackage) (string, error) {
-	if !s.installedDeclared(dst.ID) {
+// installedCopyVerdict compares the installed inventory of dst at target with
+// pkg for a target that declares runtime_installed_binaries: the same kind,
+// category, name and version with an equal digest is CopyReasonAlreadyPresent,
+// with a different digest CopyReasonCollision, otherwise "". A target that does
+// not declare the feature is never judged here (its agent refuses with
+// install.target_exists). The judgement is per copy target: the stored
+// inventory records no target, so it is read as the native one, and a WSL
+// target is not judged here either (the helper's rename refuses an existing
+// final path with install.target_exists).
+func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer, target string, pkg routing.StoragePackage) (string, error) {
+	if !s.installedDeclared(dst.ID) || target != routing.StorageInstallTargetNative {
 		return "", nil
 	}
 	rows, err := s.routes.InstalledPackages(ctx, dst.ID)

@@ -538,3 +538,72 @@ func TestIngestPushesTransferDocumentWhenDeclarationBecomesKnown(t *testing.T) {
 		t.Fatal("a storage_role flip did not push")
 	}
 }
+
+func TestValidInstallCapsTargets(t *testing.T) {
+	wsl := func(name, platform, helper string) string {
+		return `{"target":"` + name + `","platform":"` + platform + `","helper":"` + helper + `","last_status":"ok","allow_scripts":true,"total_bytes":10,"free_bytes":5}`
+	}
+	native := `{"target":"native","platform":"windows-x86_64"}`
+	block := func(platform string, targets ...string) json.RawMessage {
+		return json.RawMessage(`{"binaries_dir":true,"max_concurrent_transfers":2,"platform":"` + platform + `","allow_scripts":true,"targets":[` + strings.Join(targets, ",") + `]}`)
+	}
+	c, ok := validInstallCaps(block("windows-x86_64", native, wsl("wsl:Ubuntu-24.04", "linux-x86_64", "ok"), wsl("wsl:Debian", "", "stopped")))
+	if !ok || c.Platform != "windows-x86_64" || !c.AllowScripts || len(c.Targets) != 3 {
+		t.Fatalf("valid = %+v, %v", c, ok)
+	}
+	w := c.Targets[1]
+	if w.Target != "wsl:Ubuntu-24.04" || w.Platform != "linux-x86_64" || w.Helper != "ok" || w.LastStatus != "ok" || !w.AllowScripts || w.TotalBytes == nil || *w.FreeBytes != 5 {
+		t.Fatalf("wsl row = %+v", w)
+	}
+
+	ten := make([]string, 0, 10)
+	ten = append(ten, native)
+	for i := range 9 {
+		ten = append(ten, wsl("wsl:d"+string(rune('a'+i)), "linux-x86_64", "ok"))
+	}
+	for name, raw := range map[string]json.RawMessage{
+		"ten targets":      block("windows-x86_64", ten...),
+		"bad distro":       block("windows-x86_64", native, wsl("wsl:-x", "linux-x86_64", "ok")),
+		"long distro":      block("windows-x86_64", native, wsl("wsl:"+strings.Repeat("a", 65), "linux-x86_64", "ok")),
+		"no prefix":        block("windows-x86_64", native, wsl("Ubuntu", "linux-x86_64", "ok")),
+		"bad platform":     block("windows-x86_64", native, wsl("wsl:Ubuntu", "linux-riscv64", "ok")),
+		"bad helper":       block("windows-x86_64", native, wsl("wsl:Ubuntu", "linux-x86_64", "fine")),
+		"no helper":        block("windows-x86_64", native, wsl("wsl:Ubuntu", "linux-x86_64", "")),
+		"duplicate target": block("windows-x86_64", native, wsl("wsl:Ubuntu", "linux-x86_64", "ok"), wsl("wsl:Ubuntu", "linux-x86_64", "ok")),
+		"two natives":      block("windows-x86_64", native, native),
+		"no native":        block("windows-x86_64", wsl("wsl:Ubuntu", "linux-x86_64", "ok")),
+		"native helper":    block("windows-x86_64", `{"target":"native","platform":"windows-x86_64","helper":"ok"}`),
+	} {
+		c, ok := validInstallCaps(raw)
+		if !ok || c.Targets != nil || c.MaxConcurrentTransfers != 2 || !c.BinariesDir || c.Platform != "windows-x86_64" {
+			t.Fatalf("%s: targets must be dropped, the block kept: %+v, %v", name, c, ok)
+		}
+	}
+	// An unknown host platform is kept as unknown, never dropping the block.
+	if c, ok := validInstallCaps(block("plan9-mips", `{"target":"native","platform":"plan9-mips"}`)); !ok || c.Platform != "" || c.Targets != nil {
+		t.Fatalf("unknown platform = %+v, %v", c, ok)
+	}
+	// The canonical document keeps the new fields.
+	doc := capabilityDoc("srv", "install", ptrRaw(block("windows-x86_64", native, wsl("wsl:Ubuntu", "linux-x86_64", "ok"))), validInstallCaps)
+	if doc == nil || !strings.Contains(*doc, `"targets":[{"target":"native"`) || !strings.Contains(*doc, `"platform":"windows-x86_64"`) {
+		t.Fatalf("canonical = %v", doc)
+	}
+}
+
+func ptrRaw(r json.RawMessage) *json.RawMessage { return &r }
+
+func TestValidTransferPhaseScripting(t *testing.T) {
+	if !portal.ValidTransferPhase("scripting") {
+		t.Fatal("scripting is a valid phase")
+	}
+	var reg storageProgressRegistry
+	now := time.Now()
+	reg.Set("srv", portal.AgentTransferJobReport{JobID: "j", Phase: "scripting", ScriptLog: "secret output"}, now)
+	p, ok := reg.Get("j")
+	if !ok || p.Phase != "scripting" {
+		t.Fatalf("progress = %+v, %v", p, ok)
+	}
+	if raw, _ := json.Marshal(p); strings.Contains(string(raw), "secret output") {
+		t.Fatalf("the progress overlay must not carry the script log: %s", raw)
+	}
+}

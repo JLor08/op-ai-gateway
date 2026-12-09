@@ -116,6 +116,7 @@ func (m *MemoryStore) CreateStorageJob(_ context.Context, job StorageJob) error 
 	if _, ok := m.storageJobs[job.ID]; ok {
 		return storeerr.ErrConflict
 	}
+	job.InstallTarget = StorageJobInstallTarget(job.InstallTarget)
 	m.storageJobs[job.ID] = cloneStorageJob(job)
 	return nil
 }
@@ -147,7 +148,11 @@ func (m *MemoryStore) StartStorageJob(_ context.Context, id string, at time.Time
 	return nil
 }
 
-func (m *MemoryStore) FinishStorageJob(_ context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error {
+func (m *MemoryStore) FinishStorageJob(ctx context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON string) error {
+	return m.FinishStorageCopyJob(ctx, id, state, at, errCode, errMsg, resultJSON, "", "")
+}
+
+func (m *MemoryStore) FinishStorageCopyJob(_ context.Context, id, state string, at time.Time, errCode, errMsg, resultJSON, scriptLog, snapshotDigest string) error {
 	if !IsTerminalStorageJobState(state) {
 		return fmt.Errorf("finish storage job: %q is not a terminal state", state)
 	}
@@ -162,6 +167,7 @@ func (m *MemoryStore) FinishStorageJob(_ context.Context, id, state string, at t
 	}
 	j.State, j.FinishedAt = state, &at
 	j.ErrorCode, j.ErrorMessage, j.ResultJSON = errCode, errMsg, resultJSON
+	j.ScriptLog, j.SnapshotDigest = scriptLog, snapshotDigest
 	j.SecretSealed = ""
 	m.storageJobs[id] = cloneStorageJob(j)
 	return nil
