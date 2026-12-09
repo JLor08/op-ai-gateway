@@ -351,8 +351,12 @@ func ExtractInto(ctx context.Context, root *os.Root, tree, archivePath, format s
 // executable regular file of the snapshot. Each file hashed is stored in
 // cache (nil: none). Failures carry their code: install.snapshot_too_large,
 // install.script_failed for a special file or a replaced package directory,
-// install.entrypoint_missing, copy.io_failed otherwise.
+// install.entrypoint_missing, copy.io_failed otherwise (also for an abs that
+// is not a clean absolute path).
 func SealAndSnapshot(abs string, entrypoints []string, cache *StatCache) ([]SnapshotEntry, error) {
+	if !filepath.IsAbs(abs) || filepath.Clean(abs) != abs {
+		return nil, errBadPackagePath
+	}
 	if err := Seal(abs); err != nil {
 		return nil, &Error{Code: CodeIOFailed, Err: errors.New("the installed package could not be sealed")}
 	}

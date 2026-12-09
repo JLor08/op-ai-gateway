@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/resumable"
 	"op-ai-server-agent/internal/transfer"
 	"os"
@@ -421,7 +422,7 @@ func hfFileOf(e hfTreeEntry) (transfer.HFFileSpec, bool) {
 	}
 	f := transfer.HFFileSpec{Path: e.Path, Size: e.Size}
 	if e.LFS != nil {
-		if !validHexSHA256(e.LFS.OID) || e.LFS.Size < 0 {
+		if !pkgfmt.ValidSHA256(e.LFS.OID) || e.LFS.Size < 0 {
 			return transfer.HFFileSpec{}, false
 		}
 		f.LFSSHA256, f.Size = e.LFS.OID, e.LFS.Size

@@ -448,7 +448,7 @@ func validateManifestFiles(kind string, files []transfer.FileSpec) (int64, error
 	var total int64
 	seen := map[string]bool{}
 	for _, f := range files {
-		if f.Size < 0 || !validSHA256(f.SHA256) {
+		if f.Size < 0 || !pkgfmt.ValidSHA256(f.SHA256) {
 			return 0, &Error{Code: CodeInvalidJob, Err: errors.New("manifest file without size or a lowercase hex sha256")}
 		}
 		key := strings.ToLower(f.RelPath)
@@ -535,16 +535,4 @@ func (j *copyJob) stagedFiles() []StagedFile {
 		out[i] = StagedFile{Staged: j.stagedRel(i), RelPath: f.RelPath}
 	}
 	return out
-}
-
-func validSHA256(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
 }

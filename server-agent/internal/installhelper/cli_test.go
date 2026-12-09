@@ -192,6 +192,10 @@ func TestHelperRefusesRoot(t *testing.T) {
 		{"run-script", "--root", root, "--rel", "binaries/a/b", "--script", "s.sh", "--timeout", "1m"},
 		{"seal-snapshot", "--root", root, "--rel", "binaries/a/b"},
 		{"remove", "--root", root, "--staging", "--job", "j"},
+		{},                               // no command
+		{"bogus"},                        // an unknown command
+		{"statfs", "--no-such-flag"},     // a flag nothing defines
+		{"verify", "--root", "relative"}, // a bad argument
 	} {
 		wantCode(t, call(t, nil, args...), CodeRootRefused)
 	}
@@ -239,7 +243,7 @@ func TestHelperRefusesLinkedComponent(t *testing.T) {
 	}
 	r := call(t, nil, "seal-snapshot", "--root", root, "--rel", "binaries/tool/1.0")
 	wantCode(t, r, CodeBadPath)
-	r = call(t, frame(t, map[string]any{"mode": "snapshot", "entries": []install.SnapshotEntry{}}, nil),
+	r = call(t, frame(t, map[string]any{"mode": "snapshot", "entries": []install.SnapshotEntry{{Path: "x", Type: install.EntryDir, Mode: 0o555}}}, nil),
 		"verify", "--root", root, "--rel", "binaries/tool/1.0")
 	wantOK(t, r)
 	if r.Verified || r.Class != "unexpected file" {
@@ -374,9 +378,36 @@ func TestHelperRunScript(t *testing.T) {
 		{"--env", "OP_INSTALL_DIR=/elsewhere"},
 		{"--env", "OP_PACKAGE_NAME=other"}, // a duplicate
 		{"--env", "NOEQUALS"},
+		{"--env", "HOME=/somewhere/else"},
+		{"--env", "TMPDIR=/somewhere/else"},
 	} {
 		wantCode(t, call(t, nil, append(append([]string(nil), args...), bad...)...), CodeBadArgs)
 	}
+	// HOME and TMPDIR may only be repeated with the helper's own values.
+	home, tmp := os.Getenv("HOME"), os.Getenv("TMPDIR")
+	if tmp == "" {
+		tmp = "/tmp"
+	}
+	if home != "" {
+		wantOK(t, call(t, nil, append(append([]string(nil), args...), "--env", "HOME="+home, "--env", "TMPDIR="+tmp)...))
+	}
+	// The package facts must be rel's name and version.
+	base := args[:len(args)-len(env)]
+	for _, facts := range [][]string{
+		{"OP_PACKAGE_NAME=other", "OP_PACKAGE_VERSION=1.0"},
+		{"OP_PACKAGE_NAME=tool", "OP_PACKAGE_VERSION=2.0"},
+	} {
+		wantCode(t, call(t, nil, append(append([]string(nil), base...), "--env", facts[0], "--env", facts[1],
+			"--env", "OP_PLATFORM="+install.NativePlatform())...), CodeBadArgs)
+	}
+	// Only binary packages have install scripts.
+	wantCode(t, call(t, nil, "run-script", "--root", root, "--rel", "models/chat/m", "--script", "setup.sh", "--timeout", "1m",
+		"--env", "OP_PACKAGE_NAME=m", "--env", "OP_PACKAGE_VERSION=1", "--env", "OP_PLATFORM="+install.NativePlatform()), CodeBadPath)
+	// A helper built for an unknown platform runs no script.
+	nativePlatform = func() string { return "" }
+	wantCode(t, call(t, nil, append(append([]string(nil), base...), "--env", "OP_PACKAGE_NAME=tool", "--env", "OP_PACKAGE_VERSION=1.0",
+		"--env", "OP_PLATFORM=")...), install.CodePlatformMismatch)
+	nativePlatform = install.NativePlatform
 	wantCode(t, call(t, nil, "run-script", "--root", root, "--rel", "binaries/tool/1.0", "--script", "setup.sh", "--timeout", "1m"), CodeBadArgs)
 	wantCode(t, call(t, nil, append(append([]string(nil), args[:len(args)-len(env)]...),
 		"--env", "OP_PACKAGE_NAME=tool", "--env", "OP_PACKAGE_VERSION=1.0", "--env", "OP_PLATFORM=other-platform")...), install.CodePlatformMismatch)
@@ -525,6 +556,25 @@ func TestHelperSealSnapshotVerify(t *testing.T) {
 	wantCode(t, call(t, frame(t, map[string]any{"mode": "other", "entries": r.Entries}, nil),
 		"verify", "--root", root, "--rel", "binaries/tool/1.0"), CodeBadArgs)
 	_ = os.Remove(filepath.Join(final, "planted.so"))
+	// A cache key with the file's stat but another hash: the hash comes from
+	// the key, so the file is refused without being hashed.
+	if v := verify(nil); !v.Verified {
+		t.Fatalf("restored tree: class %q", v.Class)
+	}
+	fresh := verify(nil).Stats
+	for i := range fresh {
+		if fresh[i].Path == "bin/tool" {
+			fresh[i].SHA256 = shaHex([]byte("something else"))
+		}
+	}
+	if v := verify(fresh); v.Verified || v.Class != "file changed" || *v.Rehashed != 0 {
+		t.Fatalf("forged cache hash: verified=%v class=%q rehashed=%d", v.Verified, v.Class, *v.Rehashed)
+	}
+	// An empty snapshot is never one the agent took.
+	wantCode(t, call(t, frame(t, map[string]any{"mode": "snapshot", "entries": []install.SnapshotEntry{}}, nil),
+		"verify", "--root", root, "--rel", "binaries/tool/1.0"), CodeBadArgs)
+	wantCode(t, call(t, frame(t, map[string]any{"mode": "snapshot", "entries": []install.SnapshotEntry{}}, nil),
+		"remove", "--root", root, "--rel", "binaries/tool/1.0"), CodeBadArgs)
 	wantCode(t, call(t, nil, "seal-snapshot", "--root", root, "--rel", "binaries/tool/1.0", "--entrypoint", "lib/data.txt"), install.CodeEntrypointMissing)
 }
 
@@ -617,4 +667,83 @@ func TestHelperRemoveSnapshot(t *testing.T) {
 	wantOK(t, rm())
 	wantCode(t, call(t, frame(t, map[string]any{"mode": "snapshot", "entries": []map[string]any{{"path": "../x", "type": "file"}}}, nil),
 		"remove", "--root", root, "--rel", "binaries/tool/1.0"), CodeBadArgs)
+}
+
+func TestHelperHeaderFraming(t *testing.T) {
+	skipAsRoot(t)
+	root := t.TempDir()
+	raw := func(n uint32, body string) io.Reader {
+		var b bytes.Buffer
+		_ = binary.Write(&b, binary.BigEndian, n)
+		b.WriteString(body)
+		return &b
+	}
+	for name, in := range map[string]io.Reader{
+		"empty stdin":      strings.NewReader(""),
+		"short length":     strings.NewReader("\x00\x00"),
+		"zero length":      raw(0, "{}"),
+		"oversize length":  raw(maxHeaderBytes+1, "{}"),
+		"maximal, no body": raw(maxHeaderBytes, ""),
+		"truncated body":   raw(100, `{"mode":"snapshot"`),
+		"two values":       raw(4, "{}{}"),
+		"not an object":    raw(2, "[]"),
+		"unknown field":    raw(11, `{"other":1}`),
+	} {
+		r := call(t, in, "verify", "--root", root, "--rel", "binaries/tool/1.0")
+		if r.OK || r.Code != CodeProtocol {
+			t.Errorf("%s: got ok=%v code=%q, want %s", name, r.OK, r.Code, CodeProtocol)
+		}
+	}
+	// A truncated extract header never reaches the archive.
+	wantCode(t, call(t, raw(1000, `{"format":"tar.gz"`), "extract", "--root", root, "--job", "j"), CodeProtocol)
+	if _, err := os.Lstat(filepath.Join(root, ".staging")); err == nil {
+		t.Fatal("a refused header created staging")
+	}
+}
+
+// TestHelperStagingLinks plants links at .staging and .staging/<job>: no
+// command writes through one.
+func TestHelperStagingLinks(t *testing.T) {
+	skipAsRoot(t)
+	arch := tarGz(t, tarFile{"x", 0o644, "x"})
+	extract := func(root string) result {
+		return call(t, frame(t, extractHdr(listing(t, arch)), arch), "extract", "--root", root, "--job", "j")
+	}
+	put := func(root string) result {
+		return call(t, frame(t, map[string]any{}, []byte("a")), "model-put", "--root", root, "--job", "j",
+			"--index", "0", "--size", "1", "--sha256", shaHex([]byte("a")))
+	}
+	for _, at := range []string{".staging", ".staging/j"} {
+		root, outside := t.TempDir(), t.TempDir()
+		if at == ".staging/j" {
+			if err := os.Mkdir(filepath.Join(root, ".staging"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(outside, filepath.Join(root, filepath.FromSlash(at))); err != nil {
+			t.Fatal(err)
+		}
+		wantCode(t, extract(root), CodeBadPath)
+		wantCode(t, put(root), CodeBadPath)
+		if names, _ := os.ReadDir(outside); len(names) != 0 {
+			t.Fatalf("link at %s: %d entries written through it", at, len(names))
+		}
+		marker := filepath.Join(outside, "keep")
+		if err := os.WriteFile(marker, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := call(t, nil, "remove", "--root", root, "--staging", "--job", "j")
+		if at == ".staging" {
+			wantCode(t, r, CodeBadPath)
+		} else {
+			// The job's staging entry is a link: it is removed as a link.
+			wantOK(t, r)
+			if _, err := os.Lstat(filepath.Join(root, ".staging", "j")); err == nil {
+				t.Fatal("the planted link stayed")
+			}
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("link at %s: remove --staging reached through it", at)
+		}
+	}
 }

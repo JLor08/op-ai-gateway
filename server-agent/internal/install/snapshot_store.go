@@ -188,7 +188,7 @@ func ValidSnapshotEntries(entries []SnapshotEntry) bool {
 				return false
 			}
 		case EntryFile:
-			if e.Size < 0 || !validSHA(e.SHA256) || e.Link != "" {
+			if e.Size < 0 || !pkgfmt.ValidSHA256(e.SHA256) || e.Link != "" {
 				return false
 			}
 		case EntrySymlink:

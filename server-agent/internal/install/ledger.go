@@ -657,18 +657,6 @@ func pathStrictlyWithin(p, dir string, fold bool) bool {
 	return strings.HasPrefix(np, prefix)
 }
 
-func validSHA(s string) bool {
-	if len(s) != sha256.Size*2 {
-		return false
-	}
-	for _, c := range s {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 // validate checks a record against the install dir of its target and kind,
 // the shape of its files, and the v2 fields: a pending record's Phase is ""
 // or PhaseScripting (a committed record has none), a scripting record carries
@@ -773,7 +761,7 @@ func validateV2Fields(r Record, pending bool) error {
 		}
 	}
 	if r.SnapshotDigest != "" {
-		if !validSHA(r.SnapshotDigest) || r.Descriptor == nil || len(r.Descriptor.Entrypoints) == 0 ||
+		if !pkgfmt.ValidSHA256(r.SnapshotDigest) || r.Descriptor == nil || len(r.Descriptor.Entrypoints) == 0 ||
 			(pending && r.Phase != PhaseScripting) || !validSnapshotJobID(r.JobID) {
 			return ErrLedgerRecordInvalid
 		}
@@ -797,7 +785,7 @@ func validRecordFiles(kind string, files []RecordFile, fold bool) bool {
 	seen := map[string]struct{}{}
 	for _, f := range files {
 		rel := filepath.FromSlash(f.RelPath)
-		if f.RelPath == "" || f.RelPath == "." || filepath.ToSlash(filepath.Clean(rel)) != f.RelPath || !filepath.IsLocal(rel) || f.Size < 0 || !validSHA(f.SHA256) {
+		if f.RelPath == "" || f.RelPath == "." || filepath.ToSlash(filepath.Clean(rel)) != f.RelPath || !filepath.IsLocal(rel) || f.Size < 0 || !pkgfmt.ValidSHA256(f.SHA256) {
 			return false
 		}
 		k := pathKey(rel, fold)
@@ -2071,10 +2059,15 @@ func (l *Ledger) checkPackageDirs(r Record) error {
 	return checkPackageDirsIn(dir, strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator)))
 }
 
-// checkPackageDirsIn requires the install dir dir to be a directory and every
-// component of rel (OS-separated, the package path inside dir) to be a real
-// directory.
+// checkPackageDirsIn requires rel (OS-separated, the package path inside
+// dir) to be a clean local path, the install dir dir to be a directory and
+// every component of rel to be a real directory.
 func checkPackageDirsIn(dir, rel string) error {
+	// Defence in depth: rel is computed by the caller, but a ".." or an
+	// absolute rel must never let the walk below start above dir.
+	if rel == "" || rel == "." || filepath.Clean(rel) != rel || !filepath.IsLocal(rel) {
+		return ErrInstalledUnexpectedFile
+	}
 	cur := filepath.Clean(dir)
 	// The configured dir itself is followed (os.Stat): like runtime_allowed_dirs
 	// it is operator-trusted and may be a symlink. Only what lies below

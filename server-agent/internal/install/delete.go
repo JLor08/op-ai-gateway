@@ -361,6 +361,9 @@ func (in *Installer) removePackage(rec Record) error {
 // outside root/rel. A package that is not there is nil (idempotent). The
 // WSL helper's remove in archive mode.
 func RemoveArchivePackage(root *os.Root, rel string, files []RecordFile) error {
+	if !localSlashRel(rel) {
+		return errBadPackagePath
+	}
 	return removeArchiveIn(root, rel, files, nil)
 }
 
@@ -484,6 +487,9 @@ func removeSnapshotIn(root *os.Root, rel string, snap []SnapshotEntry, hook func
 // links, foreign entries kept (install.package_changed), idempotent. The WSL
 // helper's remove in snapshot mode.
 func RemoveSnapshotPackage(root *os.Root, rel string, entries []SnapshotEntry) error {
+	if !localSlashRel(rel) {
+		return errBadPackagePath
+	}
 	return removeSnapshotIn(root, rel, entries, nil)
 }
 

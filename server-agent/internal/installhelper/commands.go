@@ -15,7 +15,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -126,7 +125,7 @@ func cmdModelPut(o *opts, stdin io.Reader) (answer, error) {
 	if err := checkJob(o.job); err != nil {
 		return nil, err
 	}
-	if o.index < 0 || o.size < 0 || !validSHA256(o.sha) {
+	if o.index < 0 || o.size < 0 || !pkgfmt.ValidSHA256(o.sha) {
 		return nil, fail(CodeBadArgs)
 	}
 	var h struct{}
@@ -155,18 +154,6 @@ func cmdModelPut(o *opts, stdin io.Reader) (answer, error) {
 		return nil, fail(install.CodeHashMismatch)
 	}
 	return answer{}, nil
-}
-
-func validSHA256(s string) bool {
-	if len(s) != sha256.Size*2 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 // cmdAssemble: --root --job; header {"files":[{"index","rel_path"}]}.
@@ -259,23 +246,23 @@ func cmdRename(o *opts, _ io.Reader) (answer, error) {
 	return answer{}, nil
 }
 
-// Script env names (install.ScriptEnv's): HOME and TMPDIR a caller may set,
-// the package facts it must set; every other name it may only repeat with
-// the value the helper computes.
-var (
-	callerScriptEnv   = []string{"HOME", "TMPDIR"}
-	requiredScriptEnv = []string{"OP_PACKAGE_NAME", "OP_PACKAGE_VERSION", "OP_PLATFORM"}
-)
+// requiredScriptEnv are the script env names a caller must set (the package
+// facts); every other name of install.ScriptEnv it may only repeat with the
+// value the helper computes (HOME the running user's, TMPDIR inherited or
+// /tmp, PATH, LANG, OP_INSTALL_DIR and the empty mirror hooks).
+var requiredScriptEnv = []string{"OP_PACKAGE_NAME", "OP_PACKAGE_VERSION", "OP_PLATFORM"}
 
-// cmdRunScript: --root --rel --script --timeout (0 < t <= 24h) and --env
-// K=V (repeatable). Runs `sh ./<script>` with cwd <root>/<rel> through
-// install.RunScript (own process group, SIGTERM then SIGKILL after 5 s,
-// bounded log drain) under --timeout. The environment is install.ScriptEnv:
-// only its names are accepted; OP_PACKAGE_NAME, OP_PACKAGE_VERSION and
-// OP_PLATFORM are required (OP_PLATFORM must be this helper's platform,
-// install.platform_mismatch otherwise), HOME and TMPDIR may be set, every
-// other name only repeated with the value the helper computes. EOF on stdin
-// cancels (helper.cancelled). Answers {"exit":0,"log":"..."}; a failure
+// cmdRunScript: --root --rel binaries/<name>/<version> --script --timeout
+// (0 < t <= 24h) and --env K=V (repeatable). Runs `sh ./<script>` with cwd
+// <root>/<rel> through install.RunScript (own process group, SIGTERM then
+// SIGKILL after 5 s, bounded log drain) under --timeout. Only binary
+// packages have install scripts: a models/ rel is helper.bad_path. The
+// environment is install.ScriptEnv: only its names are accepted;
+// OP_PACKAGE_NAME and OP_PACKAGE_VERSION are required and must equal rel's
+// name and version, OP_PLATFORM is required and must be this helper's
+// platform (install.platform_mismatch otherwise, and always when the
+// helper's platform is unknown); every other name may only be repeated with
+// the value the helper computes. EOF on stdin cancels (helper.cancelled). Answers {"exit":0,"log":"..."}; a failure
 // carries "exit" (the shell's status, -1 when it did not exit by itself)
 // and "log" as well.
 func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
@@ -284,8 +271,12 @@ func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
 		return nil, err
 	}
 	_ = root.Close()
-	if _, err := checkRel(o.rel); err != nil {
+	kind, err := checkRel(o.rel)
+	if err != nil {
 		return nil, err
+	}
+	if kind != pkgfmt.KindBinary {
+		return nil, fail(CodeBadPath)
 	}
 	if !pkgfmt.ValidDescriptorPath(o.script) {
 		return nil, fail(CodeBadPath)
@@ -294,7 +285,8 @@ func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
 		return nil, fail(CodeBadArgs)
 	}
 	dir := filepath.Join(o.root, filepath.FromSlash(o.rel))
-	env, err := scriptEnv(dir, o.env)
+	segs := strings.Split(o.rel, "/") // binaries/<name>/<version> (checkRel)
+	env, err := scriptEnv(dir, segs[1], segs[2], o.env)
 	if err != nil {
 		return nil, err
 	}
@@ -331,9 +323,9 @@ func cmdRunScript(o *opts, stdin io.Reader) (answer, error) {
 	return nil, &failure{code: code, extra: answer{"exit": exit, "log": log.String()}}
 }
 
-// scriptEnv builds the script environment from the --env values (see
-// cmdRunScript).
-func scriptEnv(dir string, given []string) ([]string, error) {
+// scriptEnv builds the script environment of the package name/version at
+// dir from the --env values (see cmdRunScript).
+func scriptEnv(dir, name, version string, given []string) ([]string, error) {
 	vals := map[string]string{}
 	for _, kv := range given {
 		k, v, ok := strings.Cut(kv, "=")
@@ -347,10 +339,13 @@ func scriptEnv(dir string, given []string) ([]string, error) {
 			return nil, fail(CodeBadArgs)
 		}
 	}
-	if vals["OP_PLATFORM"] != install.NativePlatform() {
+	if vals["OP_PACKAGE_NAME"] != name || vals["OP_PACKAGE_VERSION"] != version {
+		return nil, fail(CodeBadArgs)
+	}
+	if plat := nativePlatform(); plat == "" || vals["OP_PLATFORM"] != plat {
 		return nil, fail(install.CodePlatformMismatch)
 	}
-	env := install.ScriptEnv(dir, vals["OP_PACKAGE_NAME"], vals["OP_PACKAGE_VERSION"], vals["OP_PLATFORM"])
+	env := install.ScriptEnv(dir, name, version, vals["OP_PLATFORM"])
 	index := make(map[string]int, len(env))
 	for i, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")
@@ -358,12 +353,7 @@ func scriptEnv(dir string, given []string) ([]string, error) {
 	}
 	for k, v := range vals {
 		i, known := index[k]
-		switch {
-		case !known:
-			return nil, fail(CodeBadArgs)
-		case slices.Contains(callerScriptEnv, k):
-			env[i] = k + "=" + v
-		case env[i] != k+"="+v:
+		if !known || env[i] != k+"="+v {
 			return nil, fail(CodeBadArgs)
 		}
 	}
@@ -409,11 +399,10 @@ func decodePackage(h packageHeader, kind string) (snap []install.SnapshotEntry, 
 		if err := strictDecode(h.Entries, &snap); err != nil {
 			return nil, nil, err
 		}
-		if !install.ValidSnapshotEntries(snap) {
+		// A package directory always holds something; an empty snapshot is
+		// never one the agent took.
+		if len(snap) == 0 || !install.ValidSnapshotEntries(snap) {
 			return nil, nil, fail(CodeBadArgs)
-		}
-		if snap == nil {
-			snap = []install.SnapshotEntry{}
 		}
 		return snap, nil, nil
 	case modeArchive:

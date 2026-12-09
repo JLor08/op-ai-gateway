@@ -59,9 +59,14 @@ func messageFor(code string) string {
 	return install.MessageFor(code)
 }
 
-// maxHeaderBytes bounds a header: generous for a MaxSnapshotEntries snapshot
-// plus its hash cache.
-const maxHeaderBytes = 512 << 20
+// maxHeaderBytes bounds a header. The largest one is a verify of a
+// MaxSnapshotEntries (200,000) snapshot plus its cache: a snapshot entry is
+// about 190 bytes of JSON with a 70-byte path (keys, type, mode, size,
+// 64-digit hash), a StatKey about 280 (keys, dev, ino, size, two
+// nanosecond times, hash), so about 95 MB together; 128 MiB leaves room for
+// longer paths. The buffer grows with the bytes actually received, never
+// to the announced length up front.
+const maxHeaderBytes = 128 << 20
 
 // failure is a command's error answer. extra fields (run-script's exit and
 // log) are added to the answer object.
@@ -107,8 +112,8 @@ func readHeader(r io.Reader, v any) error {
 	if err := binary.Read(r, binary.BigEndian, &n); err != nil || n == 0 || n > maxHeaderBytes {
 		return fail(CodeProtocol)
 	}
-	raw := make([]byte, n)
-	if _, err := io.ReadFull(r, raw); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(r, int64(n)))
+	if err != nil || len(raw) != int(n) {
 		return fail(CodeProtocol)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))

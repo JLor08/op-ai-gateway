@@ -5,7 +5,9 @@ package install
 
 import (
 	"context"
+	"errors"
 	"op-ai-server-agent/internal/pkgfmt"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -14,6 +16,18 @@ import (
 // the Linux build of this agent run inside a distro) uses: the very checks
 // and removals the native agent applies, over paths the helper computed and
 // validated. No check is implemented twice.
+
+// errBadPackagePath refuses a package path that is not a clean local (or,
+// for SealAndSnapshot, absolute) path. Every caller computes its paths from
+// validated segments; this is defence in depth.
+var errBadPackagePath error = &Error{Code: CodeIOFailed, Err: errors.New("the package path is not valid")}
+
+// localSlashRel reports whether rel is a clean, local, slash-separated path
+// without a backslash: nothing built from it can leave the directory it is
+// joined to.
+func localSlashRel(rel string) bool {
+	return rel != "" && rel != "." && !strings.ContainsRune(rel, '\\') && path.Clean(rel) == rel && filepath.IsLocal(filepath.FromSlash(rel))
+}
 
 // LinuxCanonicalAbs reports whether p is an absolute, already clean Linux
 // path without a backslash or NUL (the shape of a configured WSL root).
@@ -50,9 +64,13 @@ func ValidRecordFiles(kind string, files []RecordFile) bool {
 // CheckPackageDirs requires installDir to be a directory (followed: it is
 // operator-trusted) and every component of rel (slash-separated) a real
 // directory (never followed): ErrInstalledFileMissing for a missing
-// component, ErrInstalledUnexpectedFile for a link or a non-directory. It is
+// component, ErrInstalledUnexpectedFile for a link or a non-directory, and
+// for a rel that is not a clean local path. It is
 // the ledger's package path check (checkPackageDirs).
 func CheckPackageDirs(installDir, rel string) error {
+	if !localSlashRel(rel) {
+		return ErrInstalledUnexpectedFile
+	}
 	return checkPackageDirsIn(installDir, filepath.FromSlash(rel))
 }
 
@@ -65,6 +83,9 @@ func CheckPackageDirs(installDir, rel string) error {
 // a file is unchanged (nil: every file is hashed); a hashed file is stored
 // in it. The failure classes are the ledger's.
 func VerifyArchivePackage(installDir, rel string, files []RecordFile, cache *StatCache) error {
+	if !localSlashRel(rel) {
+		return ErrInstalledUnexpectedFile
+	}
 	if err := checkPackageDirsIn(installDir, filepath.FromSlash(rel)); err != nil {
 		return err
 	}
@@ -88,6 +109,9 @@ func VerifyArchivePackage(installDir, rel string, files []RecordFile, cache *Sta
 // hashes from cache while a file is unchanged. A cancelled ctx stops the
 // walk and returns its error.
 func VerifySnapshotPackage(ctx context.Context, installDir, rel string, entries []SnapshotEntry, cache *StatCache) error {
+	if !localSlashRel(rel) {
+		return ErrInstalledUnexpectedFile
+	}
 	if err := checkPackageDirsIn(installDir, filepath.FromSlash(rel)); err != nil {
 		return err
 	}

@@ -33,6 +33,10 @@ import (
 // geteuid is os.Geteuid; a package var so a test can act as uid 0.
 var geteuid = os.Geteuid
 
+// nativePlatform is install.NativePlatform; a package var so a test can act
+// as a helper built for an unknown platform.
+var nativePlatform = install.NativePlatform
+
 // command is one helper command: its flags and its body.
 type command struct {
 	flags func(fs *flag.FlagSet, o *opts)
@@ -126,15 +130,17 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func dispatch(args []string, stdin io.Reader) (answer, error) {
+	// As uid 0 nothing but version is even looked at: no command lookup,
+	// no flag parsing.
+	if (len(args) == 0 || args[0] != "version") && geteuid() == 0 {
+		return nil, fail(CodeRootRefused)
+	}
 	if len(args) == 0 {
 		return nil, fail(CodeBadArgs)
 	}
 	cmd, ok := commands[args[0]]
 	if !ok {
 		return nil, fail(CodeBadArgs)
-	}
-	if args[0] != "version" && geteuid() == 0 {
-		return nil, fail(CodeRootRefused)
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)

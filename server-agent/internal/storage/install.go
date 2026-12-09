@@ -393,7 +393,7 @@ func (s *Server) loadIntent(j *installJob) (*installIntent, *jobFailure) {
 	}
 	for i, f := range j.files {
 		fi := in.Files[i]
-		if fi.RelPath != f.rel || fi.Size != f.size || !validHexSHA256(fi.SHA256) || (f.expected != "" && fi.SHA256 != f.expected) {
+		if fi.RelPath != f.rel || fi.Size != f.size || !pkgfmt.ValidSHA256(fi.SHA256) || (f.expected != "" && fi.SHA256 != f.expected) {
 			return nil, bad
 		}
 	}
@@ -761,7 +761,7 @@ func (s *Server) readUndoIntent(root *os.Root, jobID string) (undoPlan, bool) {
 	}
 	dests := make([]string, 0, len(in.Files))
 	for _, f := range in.Files {
-		if !pkgfmt.ValidRelPath(f.RelPath) || !validHexSHA256(f.SHA256) {
+		if !pkgfmt.ValidRelPath(f.RelPath) || !pkgfmt.ValidSHA256(f.SHA256) {
 			return undoPlan{}, false
 		}
 		dests = append(dests, path.Join(pkgDir, f.RelPath))
