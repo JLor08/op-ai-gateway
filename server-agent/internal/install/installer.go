@@ -25,6 +25,7 @@ import (
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -158,6 +159,10 @@ type Installer struct {
 	// reservation: neither Options.Reservations nor Free and VolumeOf set).
 	reservations *diskspace.Reservations
 
+	// goos is the host OS the install record's executable flags are derived
+	// for (recordFiles); runtime.GOOS, tests replace it.
+	goos string
+
 	// afterRename is a test hook run right after the rename onto the final
 	// path (nil in production).
 	afterRename func()
@@ -210,7 +215,7 @@ func New(opts Options) (*Installer, error) {
 		opts.Now = time.Now
 	}
 	in := &Installer{
-		opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog,
+		opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
 		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, removing: map[string]chan struct{}{},
 	}
 	if opts.Ledger == nil {

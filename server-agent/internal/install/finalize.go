@@ -74,12 +74,7 @@ func (in *Installer) buildTree(ctx context.Context, st *jobState, tree string) (
 		if err := in.extract(ctx, st, tree); err != nil {
 			return nil, err
 		}
-		for _, e := range st.entries {
-			if !e.Dir {
-				files = append(files, RecordFile{RelPath: e.Path, Size: e.Size, SHA256: e.SHA256, Executable: e.Executable})
-			}
-		}
-		return files, nil
+		return recordFiles(st.entries, in.goos), nil
 	}
 	if err := j.assembleTree(tree); err != nil {
 		return nil, err
@@ -88,6 +83,27 @@ func (in *Installer) buildTree(ctx context.Context, st *jobState, tree string) (
 		files = append(files, RecordFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256})
 	}
 	return files, nil
+}
+
+// recordFiles turns a binary's archive listing into the files its install
+// record lists. A file is executable when the archive says so (a Unix mode
+// with the owner execute bit) and, on a Windows host, also when its name ends
+// in ".exe" (pkgfmt.HasExeSuffix): Windows runs a file by its name, not by a
+// mode bit, and a ZIP made on Windows (7-Zip, Compress-Archive, tar.exe -a)
+// carries no Unix mode at all. The listing itself, the host-independent
+// archive verdict that the gateway stores and Extract requires bit for bit,
+// is left as it is. A DLL needs no flag: it is verified as a listed file of
+// the package.
+func recordFiles(entries []pkgfmt.Entry, goos string) []RecordFile {
+	var files []RecordFile
+	for _, e := range entries {
+		if e.Dir {
+			continue
+		}
+		exec := e.Executable || (goos == "windows" && pkgfmt.HasExeSuffix(e.Path))
+		files = append(files, RecordFile{RelPath: e.Path, Size: e.Size, SHA256: e.SHA256, Executable: exec})
+	}
+	return files
 }
 
 // setPhase records the job's lifecycle phase.

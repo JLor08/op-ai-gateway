@@ -2532,7 +2532,9 @@ unchanged inventory omits the field.
 
 **Installed binaries.** With `runtime_allow_installed_binaries` on (§3.1.4), the inventory's
 entry list is the allowlist plus the install ledger's executable files under the install
-binaries directory (on Windows only `.exe` files). An installed entry that is not also an
+binaries directory (on Windows only `.exe` files, and there every `.exe` of a binary package is
+one, also from a ZIP made on Windows that carries no mode bits:
+[Storage Servers §17](storage-servers.md#17-the-install-ledger)). An installed entry that is not also an
 allowlist entry is verified against the ledger **right before** it is probed, and the probe runs
 the very path that verified; one that fails verification is listed with `allowed: false` and no
 version, its cached probe is dropped, and it is never executed. Sibling inheritance skips

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"op-ai-server-agent/internal/pkgfmt"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -470,13 +471,10 @@ func installedReason(err error) string {
 //   - .com and every other PATHEXT entry add nothing a built server needs.
 //
 // Separators are recognised as Go's hasExt does (`:`, `\`, `/`), so the rule
-// is testable on every GOOS.
+// is testable on every GOOS (pkgfmt.HasExeSuffix, which the install record
+// shares).
 func installedExecOK(binary, goos string) bool {
-	if goos != "windows" {
-		return true
-	}
-	base := binary[strings.LastIndexAny(binary, `:\/`)+1:]
-	return len(base) > len(".exe") && strings.EqualFold(base[len(base)-len(".exe"):], ".exe")
+	return goos != "windows" || pkgfmt.HasExeSuffix(binary)
 }
 
 // InstalledExecOK is installedExecOK for this host's GOOS: whether binary

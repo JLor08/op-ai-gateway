@@ -93,3 +93,30 @@ func ArchiveExt(format string) string {
 	}
 	return ""
 }
+
+// HasExeSuffix reports whether the last element of name ends in ".exe"
+// (ASCII case-insensitive) after a non-empty stem. `/`, `\` and `:` separate
+// elements, as Go's os/exec recognises them on Windows. It is the Windows
+// executable-name rule: Windows runs a file by its name, not by a mode bit,
+// and only ".exe" is accepted for installed binaries (no PATHEXT search, no
+// cmd.exe for .bat/.cmd). The install record marks such a file executable on
+// a Windows host, and the runtime permits an installed binary there only by
+// such a name.
+func HasExeSuffix(name string) bool {
+	base := name[strings.LastIndexAny(name, `:\/`)+1:]
+	const ext = ".exe"
+	if len(base) <= len(ext) {
+		return false
+	}
+	tail := base[len(base)-len(ext):]
+	for i := 0; i < len(ext); i++ {
+		c := tail[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != ext[i] {
+			return false
+		}
+	}
+	return true
+}
