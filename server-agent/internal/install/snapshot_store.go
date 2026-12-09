@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -64,7 +65,7 @@ func (s snapshotStore) write(jobID string, entries []SnapshotEntry) error {
 	if !validSnapshotJobID(jobID) {
 		return ErrLedgerRecordInvalid
 	}
-	if err := os.MkdirAll(s.dir, snapshotDirMode); err != nil {
+	if err := s.ensureDir(); err != nil {
 		return err
 	}
 	data, err := json.Marshal(snapshotDoc{Version: snapshotDocVersion, JobID: jobID, Entries: entries})
@@ -72,6 +73,26 @@ func (s snapshotStore) write(jobID string, entries []SnapshotEntry) error {
 		return err
 	}
 	return writeLedgerAtomic(s.path(jobID), data)
+}
+
+// ensureDir creates the snapshot directory 0700, or tightens an existing one
+// to 0700 (MkdirAll leaves an existing directory's mode as it is). A path
+// that is not a real directory (a symlink, a file) is refused.
+func (s snapshotStore) ensureDir() error {
+	if err := os.MkdirAll(s.dir, snapshotDirMode); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(s.dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return errors.New("the install snapshot directory is not a real directory")
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != snapshotDirMode {
+		return os.Chmod(s.dir, snapshotDirMode)
+	}
+	return nil
 }
 
 // read loads jobID's snapshot and requires it to be well-formed and to match

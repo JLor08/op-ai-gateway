@@ -293,7 +293,7 @@ func (l *Ledger) loadSnapshots() {
 func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, changed bool) {
 	pend := l.pending
 	l.pending = nil
-	for _, p := range pend {
+	for i, p := range pend {
 		if p.Target != "" {
 			l.pending = append(l.pending, p) // settled with the distro's helper, not here
 			continue
@@ -304,7 +304,9 @@ func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, change
 			continue
 		}
 		if p.Phase == PhaseScripting {
-			outcome, keep := l.removeInterrupted(p)
+			others := append(append(append([]Record(nil), l.records...), l.dormant...), l.dormantP...)
+			others = append(append(others, pend[:i]...), pend[i+1:]...)
+			outcome, keep := l.removeInterrupted(p, others)
 			l.reconciled[p.JobID] = outcome
 			if keep {
 				l.pending = append(l.pending, p)
@@ -325,20 +327,38 @@ func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, change
 }
 
 // removeInterrupted removes the tree of a native pending scripting record p
-// at its recorded final path. The path is re-validated first (canonical,
-// strictly below the install dir of its kind) and every directory from the
-// install dir down to its parent must be a real directory, so the removal
-// can only reach the path the agent computed. The final path itself is
-// Lstat'ed: a symlink (or any non-directory) there is removed as such, never
-// followed; a directory is unsealed and removed with everything below it
-// (RemoveAll does not follow links). Nothing at the final path means the
-// rename never happened: the record is dropped (ReconcileDropped). A removal
-// that fails keeps the record pending (keep) so the next open retries.
-func (l *Ledger) removeInterrupted(p Record) (outcome ReconcileOutcome, keep bool) {
-	dir := l.nativeDir(p.Kind)
-	if !canonicalAbs(p.Path) || !pathStrictlyWithin(p.Path, dir, l.fold) || l.checkParentDirs(p.Path, dir) != nil {
-		l.logf("install ledger: an interrupted scripted install was dropped; its path is not a real directory below the install dir, so it was left on disk (job %s)", p.JobID)
-		return ReconcileInterrupted, false
+// at its recorded final path. Before anything is touched it checks:
+//   - the path still has the record shape validatePlace requires (canonical,
+//     <binaries dir>/<name>/<version> or <models dir>/<category>/<name>);
+//   - it neither equals nor nests with (as ancestor or descendant) the path
+//     of any of others: every other committed, dormant or pending record;
+//   - the install dir is available (a directory, followed: it may be a
+//     mount not there yet) and every component from it down to the final
+//     path's parent is a real directory (never a symlink).
+//
+// A failed check leaves the disk untouched and keeps the record pending
+// (keep) so a later open retries, except a missing component below an
+// existing install dir: then nothing can be at the final path and the
+// record is dropped (ReconcileDropped), as when the final path itself is
+// absent (the rename never happened). The final path is Lstat'ed: a symlink
+// (or any non-directory) there is removed as such, never followed; a
+// directory is unsealed and removed with everything below it (RemoveAll does
+// not follow links). A removal that fails keeps the record pending.
+func (l *Ledger) removeInterrupted(p Record, others []Record) (outcome ReconcileOutcome, keep bool) {
+	if l.validatePlace(p) != nil || l.nestsWithAny(p, others) {
+		l.logf("install ledger: an interrupted scripted install was not removed: its path is not one this agent computes, or it overlaps another record; kept pending (job %s)", p.JobID)
+		return ReconcileInterrupted, true
+	}
+	switch err := l.checkParentDirs(p.Path, l.nativeDir(p.Kind)); {
+	case errors.Is(err, errInstallDirUnavailable):
+		l.logf("install ledger: an interrupted scripted install was not removed: its install dir is not available; kept pending (job %s)", p.JobID)
+		return ReconcileInterrupted, true
+	case errors.Is(err, ErrInstalledFileMissing):
+		l.logf("install ledger: dropped a pending scripted install that never reached its final path (job %s)", p.JobID)
+		return ReconcileDropped, false
+	case err != nil:
+		l.logf("install ledger: an interrupted scripted install was not removed: a directory on its path is not a real directory; kept pending (job %s)", p.JobID)
+		return ReconcileInterrupted, true
 	}
 	fi, err := os.Lstat(p.Path)
 	switch {
@@ -364,6 +384,20 @@ func (l *Ledger) removeInterrupted(p Record) (outcome ReconcileOutcome, keep boo
 	return ReconcileInterrupted, false
 }
 
+// nestsWithAny reports whether p's path equals, lies below or lies above the
+// path of a native record of others (compared with the ledger's fold rule).
+func (l *Ledger) nestsWithAny(p Record, others []Record) bool {
+	for _, o := range others {
+		if o.Target != "" {
+			continue
+		}
+		if l.key(o.Path) == l.key(p.Path) || pathStrictlyWithin(o.Path, p.Path, l.fold) || pathStrictlyWithin(p.Path, o.Path, l.fold) {
+			return true
+		}
+	}
+	return false
+}
+
 // nativeDir is the native install dir of kind ("" for an unknown kind).
 func (l *Ledger) nativeDir(kind string) string {
 	switch kind {
@@ -375,13 +409,19 @@ func (l *Ledger) nativeDir(kind string) string {
 	return ""
 }
 
-// checkParentDirs requires dir to be a directory (followed: operator-trusted)
-// and every component from it down to p's parent to be a real directory.
-// p is strictly within dir (caller-checked).
+// errInstallDirUnavailable: the install dir itself is missing or not a
+// directory (checkParentDirs).
+var errInstallDirUnavailable = errors.New("the install dir is not available")
+
+// checkParentDirs requires dir to be a directory (followed: operator-trusted;
+// errInstallDirUnavailable otherwise) and every component from it down to
+// p's parent to be a real directory (ErrInstalledFileMissing for a missing
+// one, ErrInstalledUnexpectedFile for one that is not a real directory). p
+// is strictly within dir (caller-checked).
 func (l *Ledger) checkParentDirs(p, dir string) error {
 	base := filepath.Clean(dir)
 	if fi, err := os.Stat(base); err != nil || !fi.IsDir() {
-		return ErrInstalledUnexpectedFile
+		return errInstallDirUnavailable
 	}
 	parent := filepath.Dir(p)
 	if len(parent) <= len(base) {
@@ -588,12 +628,19 @@ func (l *Ledger) validate(r Record, pending bool) error {
 }
 
 // validatePlace checks the record's path against its target: natively a
-// canonical path strictly below the install dir of its kind; in WSL a clean
-// absolute Linux path at <root>/binaries/<name>/<version> or
-// <root>/models/<category>/<name> of the distro's configured root.
+// canonical path at <binaries dir>/<name>/<version> or
+// <models dir>/<category>/<name>; in WSL a clean absolute Linux path at
+// <root>/binaries/<name>/<version> or <root>/models/<category>/<name> of the
+// distro's configured root. That is the only shape the installer computes.
 func (l *Ledger) validatePlace(r Record) error {
 	if r.Target == "" {
-		if !canonicalAbs(r.Path) || !pathStrictlyWithin(r.Path, l.nativeDir(r.Kind), l.fold) {
+		dir := l.nativeDir(r.Kind)
+		if !canonicalAbs(r.Path) || !pathStrictlyWithin(r.Path, dir, l.fold) {
+			return ErrLedgerRecordInvalid
+		}
+		// ASCII folding keeps byte lengths, so the remainder is a plain slice.
+		rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
+		if !validInstallShape(r.Kind, strings.Split(rel, string(filepath.Separator))) {
 			return ErrLedgerRecordInvalid
 		}
 		return nil
@@ -613,15 +660,26 @@ func (l *Ledger) validatePlace(r Record) error {
 		return ErrLedgerRecordInvalid
 	}
 	rest, ok := strings.CutPrefix(r.Path, path.Join(root, sub)+"/")
-	segs := strings.Split(rest, "/")
-	if !ok || len(segs) != 2 || !pkgfmt.ValidSegment(segs[1]) {
-		return ErrLedgerRecordInvalid
-	}
-	if r.Kind == pkgfmt.KindBinary && !pkgfmt.ValidSegment(segs[0]) ||
-		r.Kind == pkgfmt.KindModel && !pkgfmt.ValidCategory(segs[0]) {
+	if !ok || !validInstallShape(r.Kind, strings.Split(rest, "/")) {
 		return ErrLedgerRecordInvalid
 	}
 	return nil
+}
+
+// validInstallShape reports whether segs (the path below the install dir of
+// kind) is the shape the installer computes (finalPath): <name>/<version>
+// for a binary, <category>/<name> for a model.
+func validInstallShape(kind string, segs []string) bool {
+	if len(segs) != 2 || !pkgfmt.ValidSegment(segs[1]) {
+		return false
+	}
+	switch kind {
+	case pkgfmt.KindBinary:
+		return pkgfmt.ValidSegment(segs[0])
+	case pkgfmt.KindModel:
+		return pkgfmt.ValidCategory(segs[0])
+	}
+	return false
 }
 
 // linuxCanonicalAbs reports whether p is an absolute, already clean Linux
@@ -1138,9 +1196,10 @@ func (l *Ledger) Committed(jobID string) (Record, bool) {
 }
 
 // Remove drops the job's committed (and any pending) record and its snapshot
-// file, if any. Absent is not an error. The job's deleting mark is cleared on every path (absent record,
-// failed write, success), so a mark never outlives the call that consumes
-// it; a failed write leaves the record as it was, findable again.
+// file, if any. Absent is not an error. The job's deleting mark is cleared
+// on every path (absent record, failed write, success), so a mark never
+// outlives the call that consumes it; a failed write leaves the record as it
+// was, findable again.
 func (l *Ledger) Remove(jobID string) error {
 	defer l.ClearDeleting(jobID)
 	l.mu.Lock()
@@ -1247,10 +1306,11 @@ func (l *Ledger) Entrypoints() []string {
 func (l *Ledger) ExecutablePaths() []string { return l.Entrypoints() }
 
 // Lookup finds the committed record whose entry point (entrypointFilesLocked)
-// lives at exactly binaryPath. The path must be absolute, already clean (a lexical alias such
-// as link/../x is not the recorded path), strictly below the binaries dir,
-// and equal to the recorded path (ASCII case-insensitive on Windows and macOS
-// only). A record a delete has marked (MarkDeleting) is not found.
+// lives at exactly binaryPath. The path must be absolute, already clean (a
+// lexical alias such as link/../x is not the recorded path), strictly below
+// the binaries dir, and equal to the recorded path (ASCII case-insensitive on
+// Windows and macOS only). A record a delete has marked (MarkDeleting) is not
+// found.
 func (l *Ledger) Lookup(binaryPath string) (Record, RecordFile, bool) {
 	if !canonicalAbs(binaryPath) || !pathStrictlyWithin(binaryPath, l.binDir, l.fold) {
 		return Record{}, RecordFile{}, false

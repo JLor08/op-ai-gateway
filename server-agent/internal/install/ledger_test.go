@@ -370,7 +370,7 @@ func TestLedgerBeginIsNotPermitting(t *testing.T) {
 		t.Fatalf("re-begin: %v", err)
 	}
 	other := rec
-	other.JobID, other.Path = "j2", filepath.Join(e.bins, "other")
+	other.JobID, other.Path = "j2", filepath.Join(e.bins, "other", "v1")
 	if err := l.Begin(other); err != nil {
 		t.Fatal(err)
 	}
@@ -735,7 +735,7 @@ func TestPrewarmHashesBinariesOnly(t *testing.T) {
 	if err := l.Add(bin); err != nil {
 		t.Fatal(err)
 	}
-	mdl := filepath.Join(e.models, "org", "m")
+	mdl := filepath.Join(e.models, "chat", "m")
 	if err := os.MkdirAll(mdl, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1512,9 +1512,38 @@ func TestReconcileRemovesScriptingTree(t *testing.T) {
 		must(t, os.Rename(filepath.Join(e.bins, "vllm"), outside))
 		t.Cleanup(func() { _ = Unseal(outside) })
 		must(t, os.Symlink(outside, filepath.Join(e.bins, "vllm")))
-		e.open(t)
+		l := e.open(t)
 		if _, err := os.Stat(filepath.Join(outside, "v1", "venv", "bin", "vllm")); err != nil {
 			t.Fatalf("reconcile removed through a symlinked parent: %v", err)
+		}
+		if !l.Pending("j1") || l.ReconciledAtOpen()["j1"] != ReconcileInterrupted {
+			t.Fatalf("pending=%v outcome=%q, want kept pending, interrupted", l.Pending("j1"), l.ReconciledAtOpen()["j1"])
+		}
+	})
+	t.Run("install dir missing keeps the record pending", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		rec := writeScriptedPackage(t, e.bins, "j1")
+		must(t, e.open(t).Begin(rec))
+		unmounted := e.bins + ".unmounted"
+		must(t, os.Rename(e.bins, unmounted))
+		l := e.open(t)
+		if !l.Pending("j1") || l.ReconciledAtOpen()["j1"] != ReconcileInterrupted {
+			t.Fatalf("pending=%v outcome=%q, want kept pending, interrupted", l.Pending("j1"), l.ReconciledAtOpen()["j1"])
+		}
+		must(t, os.Rename(unmounted, e.bins)) // mounted again: the next open removes the tree
+		l = e.open(t)
+		if _, err := os.Lstat(rec.Path); !os.IsNotExist(err) || l.Pending("j1") {
+			t.Fatalf("after remount: tree err=%v pending=%v", err, l.Pending("j1"))
+		}
+	})
+	t.Run("missing parent component drops the record", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		rec := writeScriptedPackage(t, e.bins, "j1")
+		must(t, e.open(t).Begin(rec))
+		must(t, os.RemoveAll(filepath.Join(e.bins, "vllm")))
+		l := e.open(t)
+		if l.Pending("j1") || l.ReconciledAtOpen()["j1"] != ReconcileDropped {
+			t.Fatalf("pending=%v outcome=%q, want dropped", l.Pending("j1"), l.ReconciledAtOpen()["j1"])
 		}
 	})
 	t.Run("plain pending reconciles as today", func(t *testing.T) {
@@ -1660,11 +1689,13 @@ func TestLedgerWSLRecords(t *testing.T) {
 	if v := ledgerVersionOf(t, e.ledgerPath()); v != 2 {
 		t.Fatalf("version %d, want 2", v)
 	}
-	// Without the root configured both are dormant, and still kept.
+	// Without the root configured both are dormant, and still kept when the
+	// ledger is next written.
 	l3 := e.open(t)
 	if l3.Pending("w") {
 		t.Fatal("a WSL pending record without its root must be dormant")
 	}
+	must(t, l3.Add(writePackage(t, e.bins, "n1", time.Unix(5, 0).UTC())))
 	raw, _ := os.ReadFile(e.ledgerPath())
 	if !strings.Contains(string(raw), `"w2"`) {
 		t.Fatal("dormant WSL record dropped")
@@ -1679,5 +1710,115 @@ func TestLedgerCorruptKeepsSnapshotFiles(t *testing.T) {
 	e.open(t)
 	if _, err := os.Stat(filepath.Join(e.state, "server-agent-install-snapshots", "j1.json")); err != nil {
 		t.Fatalf("a corrupt ledger's snapshot file was removed: %v", err)
+	}
+}
+
+// forgeLedger writes a ledger document holding records and pending as they
+// are, bypassing every check (a hand-edited or damaged ledger).
+func forgeLedger(t *testing.T, e ledgerEnv, records, pending []Record) {
+	t.Helper()
+	raw, err := json.Marshal(ledgerDoc{Version: 2, Records: records, Pending: pending})
+	must(t, err)
+	must(t, os.WriteFile(e.ledgerPath(), raw, 0o600))
+}
+
+func TestLedgerNativeRecordShape(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	sha := strings.Repeat("a", 64)
+	rec := func(kind, p string) Record {
+		return Record{JobID: "j", Kind: kind, Path: p, Files: []RecordFile{{RelPath: "a", Size: 1, SHA256: sha}}}
+	}
+	for _, ok := range []Record{
+		rec("binary", filepath.Join(e.bins, "vllm", "v1")),
+		rec("model", filepath.Join(e.models, "chat", "qwen3")),
+	} {
+		if err := l.validate(ok, false); err != nil {
+			t.Errorf("%s: %v", ok.Path, err)
+		}
+	}
+	for _, bad := range []Record{
+		rec("binary", filepath.Join(e.bins, "vllm")),
+		rec("binary", filepath.Join(e.bins, "vllm", "v1", "sub")),
+		rec("binary", filepath.Join(e.bins, ".staging", "v1")),
+		rec("model", filepath.Join(e.models, "nocat", "qwen3")),
+		rec("model", filepath.Join(e.models, "chat")),
+	} {
+		if err := l.validate(bad, false); err == nil {
+			t.Errorf("accepted %s", bad.Path)
+		}
+	}
+}
+
+// TestReconcileNeverRemovesAnotherRecordsTree: the removal of an interrupted
+// scripted install is refused (the disk left untouched, the record kept
+// pending, the job interrupted) when its path is not the two-segment shape
+// below the install dir, or equals or nests with the path of any other
+// record, dormant ones included.
+func TestReconcileNeverRemovesAnotherRecordsTree(t *testing.T) {
+	type setup struct {
+		records, pending []Record
+		keep             []string // trees that must survive
+	}
+	cases := map[string]func(t *testing.T, e ledgerEnv) setup{
+		"depth-1 path": func(t *testing.T, e ledgerEnv) setup {
+			other := writeScriptedPackage(t, e.bins, "j1") // <bins>/vllm/v1, another job's tree
+			p := other
+			p.JobID, p.Path = "j2", filepath.Join(e.bins, "vllm")
+			return setup{pending: []Record{p}, keep: []string{other.Path}}
+		},
+		"descendant of a dormant committed tree": func(t *testing.T, e ledgerEnv) setup {
+			tree := writeScriptedPackage(t, e.bins, "j1")
+			outer := tree
+			outer.Phase, outer.Path = "", filepath.Join(e.bins, "vllm") // forged, invalid shape: dormant
+			p := tree
+			p.JobID = "j2"
+			return setup{records: []Record{outer}, pending: []Record{p}, keep: []string{tree.Path}}
+		},
+		"ancestor of a dormant committed tree": func(t *testing.T, e ledgerEnv) setup {
+			tree := writeScriptedPackage(t, e.bins, "j1")
+			inner := tree
+			inner.Phase, inner.Path = "", filepath.Join(tree.Path, "venv") // forged, invalid shape: dormant
+			p := tree
+			p.JobID = "j2"
+			return setup{records: []Record{inner}, pending: []Record{p}, keep: []string{inner.Path}}
+		},
+		"path held by a dormant record": func(t *testing.T, e ledgerEnv) setup {
+			tree := writeScriptedPackage(t, e.bins, "j1")
+			held := tree
+			held.Phase, held.SnapshotDigest = "", strings.Repeat("b", 64) // no snapshot file: dormant
+			p := tree
+			p.JobID = "j2"
+			return setup{records: []Record{held}, pending: []Record{p}, keep: []string{tree.Path}}
+		},
+		"path nesting with another pending record": func(t *testing.T, e ledgerEnv) setup {
+			tree := writeScriptedPackage(t, e.bins, "j1")
+			inner := tree
+			inner.JobID, inner.Phase, inner.Path = "j3", "", filepath.Join(tree.Path, "venv") // dormant pending
+			p := tree
+			p.JobID = "j2"
+			return setup{pending: []Record{p, inner}, keep: []string{inner.Path}}
+		},
+	}
+	for name, mk := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newLedgerEnv(t)
+			su := mk(t, e)
+			must(t, Seal(filepath.Join(e.bins, "vllm", "v1")))
+			forgeLedger(t, e, su.records, su.pending)
+			before := snapshotTree(t, e.bins)
+			l := e.open(t)
+			if after := snapshotTree(t, e.bins); after != before {
+				t.Fatalf("disk touched:\n%s\n--\n%s", before, after)
+			}
+			for _, k := range su.keep {
+				if _, err := os.Stat(k); err != nil {
+					t.Fatalf("%s removed: %v", k, err)
+				}
+			}
+			if got := l.ReconciledAtOpen()["j2"]; got != "" && got != ReconcileInterrupted {
+				t.Fatalf("outcome %q", got)
+			}
+		})
 	}
 }

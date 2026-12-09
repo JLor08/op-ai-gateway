@@ -122,3 +122,32 @@ func TestSnapshotStoreCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotStoreTightensLooseDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	s := newSnapshotStore(filepath.Join(t.TempDir(), "ledger.json"))
+	must(t, os.MkdirAll(s.dir, 0o755))
+	must(t, os.Chmod(s.dir, 0o777))
+	must(t, s.write("job-1", sampleSnapshot()))
+	di, err := os.Stat(s.dir)
+	must(t, err)
+	if di.Mode().Perm() != 0o700 {
+		t.Fatalf("dir %v, want 0700", di.Mode().Perm())
+	}
+}
+
+func TestSnapshotStoreRefusesSymlinkedDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	root := t.TempDir()
+	s := newSnapshotStore(filepath.Join(root, "ledger.json"))
+	elsewhere := filepath.Join(root, "elsewhere")
+	must(t, os.MkdirAll(elsewhere, 0o755))
+	must(t, os.Symlink(elsewhere, s.dir))
+	if err := s.write("job-1", sampleSnapshot()); err == nil {
+		t.Fatal("wrote through a symlinked snapshot dir")
+	}
+}
