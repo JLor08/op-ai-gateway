@@ -197,6 +197,12 @@ type Ledger struct {
 	// cache as its last check returned it (StatKeys), handed back with the
 	// next check; rebuildLocked prunes it to the committed WSL records.
 	wslStats map[string][]StatKey
+	// wslFailed holds, per committed WSL record whose last helper verdict
+	// was a failure, when the check that answered it began; a verified check
+	// that began later clears it (noteWSLVerdict). It outlives the fresh
+	// result, so a stopped distro's entry point that failed is not listed
+	// as allowed (WSLLastCheckFailed). Pruned with wslStats.
+	wslFailed map[string]time.Time
 	// wslCheck checks a WSL record's tree in its distro (the installer,
 	// setWSLChecker); nil until one is attached.
 	wslCheck wslChecker
@@ -283,6 +289,7 @@ func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger
 		freshJobs:  map[string]struct{}{},
 		wslIndex:   map[string]lookupEntry{},
 		wslStats:   map[string][]StatKey{},
+		wslFailed:  map[string]time.Time{},
 		snapPrep:   map[string]*preparedSnapshot{},
 		changed:    make(chan struct{}, 1),
 	}
@@ -875,6 +882,11 @@ func (l *Ledger) rebuildLocked() {
 	for id := range l.wslStats {
 		if !l.committedWSLLocked(id) {
 			delete(l.wslStats, id)
+		}
+	}
+	for id := range l.wslFailed {
+		if !l.committedWSLLocked(id) {
+			delete(l.wslFailed, id)
 		}
 	}
 	for id := range l.freshJobs {

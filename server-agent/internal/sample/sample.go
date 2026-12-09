@@ -143,7 +143,9 @@ type InstalledPackage struct {
 	// SnapshotDigest is a snapshot package's digest recomputed from the tree
 	// on disk by the last re-verification (never copied from the ledger);
 	// empty for a package without a snapshot, before its first
-	// re-verification, or when the tree could not be read as a snapshot.
+	// re-verification, when the tree could not be read as a snapshot, or
+	// after a failed check of a WSL package (the distro's install helper
+	// recomputes no digest).
 	SnapshotDigest string `json:"snapshot_digest,omitempty"`
 	// Verification is a snapshot package's last verification result; nil
 	// for a package without a snapshot or before its first check.

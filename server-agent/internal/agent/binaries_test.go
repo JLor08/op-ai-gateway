@@ -321,8 +321,8 @@ func TestWSLEntriesNotProbedWithoutExeOrUser(t *testing.T) {
 				t.Fatalf("calls: %v", f.joined())
 			}
 			list, _ := b.pending()
-			if len(*list) != 1 || (*list)[0].Path != wslVLLM {
-				t.Fatalf("rows: %+v", list)
+			if len(*list) != 1 || (*list)[0].Path != wslVLLM || (*list)[0].Allowed {
+				t.Fatalf("rows: %+v, want the entry listed unallowed (Permit refuses every WSL spec)", list)
 			}
 		})
 	}
@@ -1287,8 +1287,10 @@ func TestInventoryListsEntrypointsOnly(t *testing.T) {
 // (the start's verification) and then probed through the distro, exactly as
 // an allowlisted wsl:// entry; a failed verification lists it unallowed and
 // runs nothing. A stopped distro is never addressed: neither verified nor
-// probed, the entry keeps its last good version, and a package a delete has
-// marked is listed unallowed.
+// probed, the entry keeps its last good version, while one whose last check
+// failed and a package a delete has marked are listed unallowed. Each check
+// runs under the inventory's own bound. Without a usable WSL configuration
+// every entry point is listed unallowed and nothing is called.
 func TestInventoryListsWSLEntrypoints(t *testing.T) {
 	const lp = "/srv/wsl/binaries/vllm/0.33/venv/bin/vllm"
 	entry := "wsl://Ubuntu-24.04" + lp
@@ -1324,6 +1326,13 @@ func TestInventoryListsWSLEntrypoints(t *testing.T) {
 	if r := rows[bad]; r.Allowed || r.Version != "" {
 		t.Fatalf("failed row: %+v", r)
 	}
+	src.mu.Lock()
+	for _, d := range src.deadlines {
+		if d <= 0 || d > binaryWSLVerifyTimeout {
+			t.Fatalf("verification bound %v, want at most %v", d, binaryWSLVerifyTimeout)
+		}
+	}
+	src.mu.Unlock()
 
 	// The distro stops: one listing call, nothing verified or probed.
 	f.running, f.calls = "", nil
@@ -1341,6 +1350,23 @@ func TestInventoryListsWSLEntrypoints(t *testing.T) {
 	}
 	if r := rows[entry]; !r.Allowed || r.Version != "0.33.0" {
 		t.Fatalf("stopped row: %+v, want its last good version", r)
+	}
+	if r := rows[bad]; r.Allowed {
+		t.Fatalf("a package whose last check failed is listed allowed once its distro stopped: %+v", r)
+	}
+
+	// The package is repaired: a later check while running passes, and it
+	// stays allowed when the distro stops again.
+	src.setVerdict(bad, nil)
+	f.running = "Ubuntu-24.04\n"
+	b.rescan(context.Background())
+	if r := rowOf(t, b, bad); !r.Allowed {
+		t.Fatalf("a repaired package's row while running: %+v", r)
+	}
+	f.running = ""
+	b.rescan(context.Background())
+	if r := rowOf(t, b, bad); !r.Allowed {
+		t.Fatalf("a repaired package's row while stopped: %+v", r)
 	}
 
 	// A delete marks the package: unallowed, still not addressed.
@@ -1365,4 +1391,21 @@ func TestInventoryListsWSLEntrypoints(t *testing.T) {
 	if len(f2.calls) != 0 || src2.verifiesOf(entry) != 0 {
 		t.Fatalf("a refused WSL user: calls %v, verifications %d", f2.joined(), src2.verifiesOf(entry))
 	}
+	if r := rowOf(t, b2, entry); r.Allowed {
+		t.Fatalf("a refused WSL user: row %+v listed allowed", r)
+	}
+}
+
+// rowOf is the inventory row of path after the last rescan.
+func rowOf(t *testing.T, b *binaryInventory, path string) BinaryInfo {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, r := range b.current {
+		if r.Path == path {
+			return r
+		}
+	}
+	t.Fatalf("no row for %s in %+v", path, b.current)
+	return BinaryInfo{}
 }

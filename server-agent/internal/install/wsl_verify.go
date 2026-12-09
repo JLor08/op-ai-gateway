@@ -205,17 +205,31 @@ func (l *Ledger) CheckInstalledWSLWarm(distro, linuxPath string) (installed bool
 // start: installed=false when LookupWSL refuses the path. Otherwise the
 // distro's pending records are reconciled and the record's tree is verified
 // by the install helper (wslChecker.checkWSLRecord with boot: a start may
-// start the distro), handing in and keeping the helper's hash cache. A
-// success stores a fresh result for the record's entry points; a failure
-// drops them and is a typed, path-free error with a failure class. A
-// failure of a path that LookupWSL no longer finds (a delete marked or
-// removed it meanwhile) is not installed.
+// start the distro), handing in and keeping the helper's hash cache, bounded
+// only by the helper call's own timeout (wslVerifyTimeout). A success stores
+// a fresh result for the record's entry points; a failure drops them and is
+// a typed, path-free error with a failure class. A failure of a path that
+// LookupWSL no longer finds (a delete marked or removed it meanwhile) is not
+// installed.
 func (l *Ledger) VerifyInstalledWSL(distro, linuxPath string) (installed bool, err error) {
+	return l.verifyInstalledWSL(context.Background(), distro, linuxPath, true)
+}
+
+// VerifyInstalledWSLRunning is VerifyInstalledWSL for a caller that has
+// seen the distro running and must not wait long (the binary inventory):
+// bounded by ctx as well, and without the reconcile (that belongs to the
+// calls that may start the distro, and it waits for the distro's lock). A
+// ctx that ends first stores nothing and returns installed with its error.
+func (l *Ledger) VerifyInstalledWSLRunning(ctx context.Context, distro, linuxPath string) (installed bool, err error) {
+	return l.verifyInstalledWSL(ctx, distro, linuxPath, false)
+}
+
+func (l *Ledger) verifyInstalledWSL(ctx context.Context, distro, linuxPath string, boot bool) (installed bool, err error) {
 	rec, _, ok := l.LookupWSL(distro, linuxPath)
 	if !ok {
 		return false, nil
 	}
-	err = l.verifyWSLRecord(context.Background(), rec, true)
+	err = l.verifyWSLRecord(ctx, rec, boot)
 	if err == nil {
 		return true, nil
 	}
@@ -225,14 +239,50 @@ func (l *Ledger) VerifyInstalledWSL(distro, linuxPath string) (installed bool, e
 	return true, err
 }
 
+// WSLLastCheckFailed reports whether the last helper verdict on the record
+// whose declared entry point is linuxPath in distro was a failure (a check
+// that answered "not verified", from a start, the inventory or a Reverify),
+// with no verified check begun after it. A check without a verdict changes
+// nothing. It is held in memory only: an agent restart forgets it.
+func (l *Ledger) WSLLastCheckFailed(distro, linuxPath string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.wslIndex[WSLEntrypointKey(distro, linuxPath)]
+	if !ok {
+		return false
+	}
+	_, failed := l.wslFailed[l.records[e.rec].JobID]
+	return failed
+}
+
+// noteWSLVerdict records the helper's verdict on jobID's committed WSL
+// record from a check that began at began: a failure is kept (the latest
+// failing check's begin), a success clears it only when it began after the
+// failing check did.
+func (l *Ledger) noteWSLVerdict(jobID string, began time.Time, verified bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.committedWSLLocked(jobID) {
+		return
+	}
+	failedAt, failed := l.wslFailed[jobID]
+	switch {
+	case !verified && (!failed || began.After(failedAt)):
+		l.wslFailed[jobID] = began
+	case verified && failed && began.After(failedAt):
+		delete(l.wslFailed, jobID)
+	}
+}
+
 // verifyWSLRecord checks rec in its distro and stores the outcome: the
-// helper's hash cache (whatever it returned), a fresh result for every
-// entry point (verified) or none (any other outcome), and, for a snapshot
-// record, the verification state (on success with the record's own digest,
-// which the verified tree reproduces; on a failure the digest stays what was
-// stored, since the helper recomputes none). A check without a verdict
-// (errWSLCheckUnavailable) drops the fresh results and stores no state. A
-// ctx that ended stores nothing and returns its error.
+// helper's hash cache (whatever it returned), the verdict (noteWSLVerdict),
+// a fresh result for every entry point (verified) or none (any other
+// outcome), and, for a snapshot record, the verification state (on success
+// with the record's own digest, which the verified tree reproduces; on a
+// failure with no digest at all, since the helper recomputes none and the
+// reported digest is only ever one recomputed from the disk). A check
+// without a verdict (errWSLCheckUnavailable) drops the fresh results and
+// stores no state. A ctx that ended stores nothing and returns its error.
 func (l *Ledger) verifyWSLRecord(ctx context.Context, rec Record, boot bool) error {
 	c := l.wslChecker()
 	if c == nil {
@@ -258,6 +308,7 @@ func (l *Ledger) verifyWSLRecord(ctx context.Context, rec Record, boot bool) err
 		return errors.Join(errWSLCheckUnavailable, err)
 	}
 	l.setWSLStats(rec.JobID, ans.Stats)
+	l.noteWSLVerdict(rec.JobID, at, ans.Verified)
 	if ans.Verified {
 		l.storeFresh(rec.JobID, gen, l.wslEntrypointKeys(rec), at, time.Now())
 		if rec.SnapshotDigest != "" {
@@ -268,7 +319,7 @@ func (l *Ledger) verifyWSLRecord(ctx context.Context, rec Record, boot bool) err
 	verr := wslClassError(ans.Class)
 	l.dropFresh(rec.JobID)
 	if rec.SnapshotDigest != "" {
-		l.storeVerification(rec, at, verr, "", false)
+		l.storeVerification(rec, at, verr, "", true)
 	}
 	return verr
 }

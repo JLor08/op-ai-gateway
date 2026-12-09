@@ -2561,7 +2561,8 @@ failed list call, is never called: the row keeps its last good version (source
 status 1, or output that does not parse, is treated the same way. While a distro is
 stopped, a failed version run keeps its cache entry and failure count and pushes its
 retry to at least one rescan interval (5 min) out. With `runtime_wsl_exe` empty or
-the user refused, `wsl://` rows are listed and never probed. An `rpc-server`'s
+the user refused, `wsl://` rows are listed with `allowed: false` and never probed
+(Permit refuses every WSL spec then). An `rpc-server`'s
 sibling inheritance keys a `wsl://` entry by distro and the Linux directory. One
 residual is accepted: the running list is read once per scan, so a distro that idles
 out during a long scan (a `vllm --version` can take up to 60 s) can be started again

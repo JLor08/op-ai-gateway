@@ -132,7 +132,10 @@ func modeOf(t *testing.T, header string) string {
 // is cold; the off-loop verification reconciles the distro first, verifies
 // in snapshot mode with the hash cache the install's seal-snapshot left (so
 // nothing is hashed again), stores a fresh result and the verification
-// state. A foreign file fails it with its class and drops the result.
+// state. A foreign file fails it with its class, drops the result, stores
+// the failed state with no digest (the helper recomputes none, and the
+// reported digest is never the ledger's) and marks the last verdict failed
+// until a later check passes.
 func TestVerifyInstalledWSLSnapshot(t *testing.T) {
 	w := newWSLEnv(t, nil)
 	p := installWSLScripted(t, w, "job-s")
@@ -181,6 +184,9 @@ func TestVerifyInstalledWSLSnapshot(t *testing.T) {
 	if v := w.led.Verifications()["job-s"]; v.State != VerificationOK {
 		t.Fatalf("verification = %+v", v)
 	}
+	if w.led.WSLLastCheckFailed(testDistro, p.ep) {
+		t.Fatal("a verified package reads as failed")
+	}
 
 	// A foreign file: "unexpected file", the result dropped, the state failed.
 	addForeign(t, filepath.Join(p.final, "venv", "bin"), "planted")
@@ -192,8 +198,92 @@ func TestVerifyInstalledWSLSnapshot(t *testing.T) {
 	if _, _, err := w.led.CheckInstalledWSLWarm(testDistro, p.ep); !errors.Is(err, ErrVerificationCold) {
 		t.Fatalf("after a failed verify: %v, want cold", err)
 	}
-	if v := w.led.Verifications()["job-s"]; v.State != VerificationFailed || v.Class != "unexpected file" {
-		t.Fatalf("verification = %+v", v)
+	if v := w.led.Verifications()["job-s"]; v.State != VerificationFailed || v.Class != "unexpected file" || v.Digest != "" {
+		t.Fatalf("verification = %+v, want failed with no digest", v)
+	}
+	list, _ := w.in.PendingInstalledPackages()
+	if list == nil || len(*list) != 1 || (*list)[0].SnapshotDigest != "" || (*list)[0].Verification.State != VerificationFailed {
+		t.Fatalf("inventory after a failed check = %+v", list)
+	}
+	if !w.led.WSLLastCheckFailed(testDistro, p.ep) {
+		t.Fatal("the failed verdict is not reported")
+	}
+
+	// A check without a verdict leaves the failed verdict in place.
+	w.stub.wrapCmd("verify", func(context.Context, []string, func() ([]byte, error)) ([]byte, error) {
+		return []byte("garbage"), nil
+	})
+	if _, err := w.led.VerifyInstalledWSL(testDistro, p.ep); err == nil {
+		t.Fatal("a garbled answer verified")
+	}
+	if !w.led.WSLLastCheckFailed(testDistro, p.ep) {
+		t.Fatal("a check without a verdict cleared the failed verdict")
+	}
+	w.stub.wrapCmd("verify", nil)
+
+	// Repaired: a later verified check clears it; a verified check that
+	// began before the failing one does not.
+	dir := filepath.Join(p.final, "venv", "bin")
+	must(t, os.Chmod(dir, 0o755))
+	must(t, os.Remove(filepath.Join(dir, "planted")))
+	must(t, os.Chmod(dir, 0o555))
+	if inst, err := w.led.VerifyInstalledWSL(testDistro, p.ep); !inst || err != nil {
+		t.Fatalf("verify of the repaired tree = %v %v", inst, err)
+	}
+	if w.led.WSLLastCheckFailed(testDistro, p.ep) {
+		t.Fatal("a later verified check left the failed verdict")
+	}
+	now := time.Now()
+	w.led.noteWSLVerdict("job-s", now, false)
+	w.led.noteWSLVerdict("job-s", now.Add(-time.Second), true)
+	if !w.led.WSLLastCheckFailed(testDistro, p.ep) {
+		t.Fatal("a verified check that began before the failing one cleared it")
+	}
+	must(t, w.led.Remove("job-s"))
+	w.led.mu.Lock()
+	defer w.led.mu.Unlock()
+	if len(w.led.wslFailed) != 0 {
+		t.Fatalf("failed verdicts left after Remove: %v", w.led.wslFailed)
+	}
+}
+
+// TestVerifyInstalledWSLRunning: the inventory's check verifies without the
+// start's reconcile and within its caller's bound: a helper that does not
+// answer in time stores nothing (neither a result nor a verdict) and leaves
+// the package installed with the ctx's error.
+func TestVerifyInstalledWSLRunning(t *testing.T) {
+	w := newWSLEnv(t, nil)
+	p := installWSLScripted(t, w, "job-s")
+	n := len(w.stub.commands())
+	if inst, err := w.led.VerifyInstalledWSLRunning(context.Background(), testDistro, p.ep); !inst || err != nil {
+		t.Fatalf("verify = %v %v", inst, err)
+	}
+	if got := w.commandsSince(n); !slices.Equal(got, []string{"verify"}) {
+		t.Fatalf("helper commands = %v, want verify only (no reconcile)", got)
+	}
+	if _, _, err := w.led.CheckInstalledWSLWarm(testDistro, p.ep); err != nil {
+		t.Fatalf("not fresh after the check: %v", err)
+	}
+
+	w.stub.wrapCmd("verify", func(ctx context.Context, _ []string, _ func() ([]byte, error)) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	inst, err := w.led.VerifyInstalledWSLRunning(ctx, testDistro, p.ep)
+	if !inst || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("verify past its bound = %v %v", inst, err)
+	}
+	if d := time.Since(start); d > 30*time.Second {
+		t.Fatalf("the bound was not kept: %v", d)
+	}
+	if _, _, err := w.led.CheckInstalledWSLWarm(testDistro, p.ep); err != nil {
+		t.Fatalf("a check cut off by its bound dropped the result: %v", err)
+	}
+	if w.led.WSLLastCheckFailed(testDistro, p.ep) {
+		t.Fatal("a check cut off by its bound stored a failed verdict")
 	}
 }
 

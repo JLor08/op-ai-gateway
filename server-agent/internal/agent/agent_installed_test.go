@@ -27,10 +27,13 @@ type fakeInstalledSource struct {
 	sub      chan struct{}
 	wslPaths []string
 	marked   map[string]bool // WSL entry points a delete has marked
+	failed   map[string]bool // WSL entry points whose last verdict failed
+	// deadlines holds, per WSL verification, how long its ctx had left.
+	deadlines []time.Duration
 }
 
 func newFakeInstalledSource() *fakeInstalledSource {
-	return &fakeInstalledSource{verdict: map[string]error{}, verifies: map[string]int{}, sub: make(chan struct{}, 1), marked: map[string]bool{}}
+	return &fakeInstalledSource{verdict: map[string]error{}, verifies: map[string]int{}, sub: make(chan struct{}, 1), marked: map[string]bool{}, failed: map[string]bool{}}
 }
 
 func (f *fakeInstalledSource) Entrypoints() []string {
@@ -55,13 +58,34 @@ func (f *fakeInstalledSource) WSLEntrypoints() []string {
 	return append([]string(nil), f.wslPaths...)
 }
 
-func (f *fakeInstalledSource) VerifyInstalledWSL(distro, p string) (bool, error) {
+func (f *fakeInstalledSource) VerifyInstalledWSLRunning(ctx context.Context, distro, p string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	k := "wsl://" + distro + p
 	f.verifies[k]++
+	if d, ok := ctx.Deadline(); ok {
+		f.deadlines = append(f.deadlines, time.Until(d))
+	} else {
+		f.deadlines = append(f.deadlines, -1)
+	}
 	err, ok := f.verdict[k]
+	if ok {
+		f.failed[k] = err != nil // the ledger's verdict rule
+	}
 	return ok, err
+}
+
+func (f *fakeInstalledSource) WSLLastCheckFailed(distro, p string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failed["wsl://"+distro+p]
+}
+
+// setVerdict changes an entry point's verdict for the next verification.
+func (f *fakeInstalledSource) setVerdict(entry string, verdict error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.verdict[entry] = verdict
 }
 
 func (f *fakeInstalledSource) CheckInstalledWSLWarm(distro, p string) (bool, time.Time, error) {
