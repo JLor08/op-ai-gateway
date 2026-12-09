@@ -329,7 +329,8 @@ func (m *MemoryStore) deleteStorageForServerLocked(serverID string) {
 }
 
 // ReplaceInstalledPackages mirrors the SQL transaction: the server's rows
-// become exactly pkgs (a repeated install job id keeps the last row).
+// become exactly pkgs (a repeated install job id keeps the last row; an empty
+// target is stored as native, times in UTC).
 func (m *MemoryStore) ReplaceInstalledPackages(_ context.Context, serverID string, pkgs []InstalledPackage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -340,6 +341,11 @@ func (m *MemoryStore) ReplaceInstalledPackages(_ context.Context, serverID strin
 	for _, p := range pkgs {
 		p.ServerID = serverID
 		p.InstalledAt = p.InstalledAt.UTC()
+		p.Target = StorageJobInstallTarget(p.Target)
+		if p.VerifiedAt != nil {
+			at := p.VerifiedAt.UTC()
+			p.VerifiedAt = &at
+		}
 		next[p.InstallJobID] = p
 	}
 	m.installedPackages[serverID] = next
@@ -352,6 +358,10 @@ func (m *MemoryStore) InstalledPackages(_ context.Context, serverID string) ([]I
 	defer m.mu.RUnlock()
 	out := make([]InstalledPackage, 0, len(m.installedPackages[serverID]))
 	for _, p := range m.installedPackages[serverID] {
+		if p.VerifiedAt != nil {
+			at := *p.VerifiedAt // the caller must not alias the stored time
+			p.VerifiedAt = &at
+		}
 		out = append(out, p)
 	}
 	SortInstalledPackages(out)

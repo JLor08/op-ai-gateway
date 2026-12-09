@@ -669,6 +669,37 @@ func TestCreateCopyJobsTargets(t *testing.T) {
 	if rows["native"].Reason != CopyReasonAlreadyPresent || !rows[wslTestTarget].Eligible {
 		t.Fatalf("installed per target = %+v", rows)
 	}
+	// ... and the other way round: installed in the distro, the WSL copy is
+	// present (or collides) while the native one proceeds; another distro's
+	// row judges neither.
+	inWSL := routing.InstalledPackage{
+		InstallJobID: "sjb_old", PackageID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name, Version: pkg.Version,
+		Digest: catalogPackageDigest(pkg.Files), Path: "/opt/op/models/chat/n-spk_c", Files: 1, Bytes: 10, InstalledAt: f.e.now,
+		Target: wslTestTarget,
+	}
+	setRows := func(rows ...routing.InstalledPackage) {
+		t.Helper()
+		if err := f.e.routes.ReplaceInstalledPackages(ctx, f.ai.ID, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRows(inWSL)
+	if rows = f.rows("spk_c"); rows[wslTestTarget].Reason != CopyReasonAlreadyPresent || !rows["native"].Eligible {
+		t.Fatalf("installed in WSL = %+v", rows)
+	}
+	collides := inWSL
+	collides.Digest = strings.Repeat("0", 64)
+	setRows(collides)
+	if rows = f.rows("spk_c"); rows[wslTestTarget].Reason != CopyReasonCollision || !rows["native"].Eligible {
+		t.Fatalf("collision in WSL = %+v", rows)
+	}
+	elsewhere := inWSL
+	elsewhere.Target = "wsl:Debian"
+	setRows(elsewhere)
+	if rows = f.rows("spk_c"); !rows[wslTestTarget].Eligible || !rows["native"].Eligible {
+		t.Fatalf("installed in another distro = %+v", rows)
+	}
+	setRows()
 
 	// Request validation: both forms at once, a bad target, duplicates.
 	for name, req := range map[string]CreateCopyJobsRequest{

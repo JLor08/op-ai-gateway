@@ -5,14 +5,16 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"op-ai-gateway/internal/routing"
+	"time"
 )
 
 // ReplaceInstalledPackages makes pkgs the complete installed-package
 // inventory of serverID in one transaction: the server's rows are deleted and
-// pkgs inserted (a repeated install job id keeps the last row). An unknown
-// server is ErrNotFound.
+// pkgs inserted (a repeated install job id keeps the last row; an empty
+// target is stored as native). An unknown server is ErrNotFound.
 func (s *SQLStore) ReplaceInstalledPackages(ctx context.Context, serverID string, pkgs []routing.InstalledPackage) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -40,11 +42,18 @@ func (s *SQLStore) ReplaceInstalledPackages(ctx context.Context, serverID string
 		rows = append(rows, p)
 	}
 	for _, p := range rows {
+		var verifiedAt *time.Time
+		if p.VerifiedAt != nil {
+			at := p.VerifiedAt.UTC()
+			verifiedAt = &at
+		}
 		if _, err := s.execOn(ctx, tx, `insert into server_installed_packages
-			(server_id, install_job_id, package_id, kind, category, name, version, digest, path, files, bytes, installed_at)
-			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(server_id, install_job_id, package_id, kind, category, name, version, digest, path, files, bytes, installed_at,
+			target, snapshot_digest, verification_state, verification_class, verified_at)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			serverID, p.InstallJobID, p.PackageID, p.Kind, p.Category, p.Name, p.Version, p.Digest, p.Path,
-			p.Files, p.Bytes, p.InstalledAt.UTC()); err != nil {
+			p.Files, p.Bytes, p.InstalledAt.UTC(), routing.StorageJobInstallTarget(p.Target), p.SnapshotDigest,
+			p.VerificationState, p.VerificationClass, verifiedAt); err != nil {
 			return fmt.Errorf("insert installed package: %w", err)
 		}
 	}
@@ -57,7 +66,8 @@ func (s *SQLStore) ReplaceInstalledPackages(ctx context.Context, serverID string
 // InstalledPackages lists serverID's inventory in routing.SortInstalledPackages
 // order; it is never nil.
 func (s *SQLStore) InstalledPackages(ctx context.Context, serverID string) ([]routing.InstalledPackage, error) {
-	rows, err := s.query(ctx, `select server_id, install_job_id, package_id, kind, category, name, version, digest, path, files, bytes, installed_at
+	rows, err := s.query(ctx, `select server_id, install_job_id, package_id, kind, category, name, version, digest, path, files, bytes, installed_at,
+		target, snapshot_digest, verification_state, verification_class, verified_at
 		from server_installed_packages where server_id = ?`, serverID)
 	if err != nil {
 		return nil, fmt.Errorf("list installed packages: %w", err)
@@ -65,12 +75,21 @@ func (s *SQLStore) InstalledPackages(ctx context.Context, serverID string) ([]ro
 	defer rows.Close()
 	out := []routing.InstalledPackage{}
 	for rows.Next() {
-		var p routing.InstalledPackage
+		var (
+			p          routing.InstalledPackage
+			verifiedAt sql.NullTime
+		)
 		if err := rows.Scan(&p.ServerID, &p.InstallJobID, &p.PackageID, &p.Kind, &p.Category, &p.Name, &p.Version,
-			&p.Digest, &p.Path, &p.Files, &p.Bytes, &p.InstalledAt); err != nil {
+			&p.Digest, &p.Path, &p.Files, &p.Bytes, &p.InstalledAt,
+			&p.Target, &p.SnapshotDigest, &p.VerificationState, &p.VerificationClass, &verifiedAt); err != nil {
 			return nil, fmt.Errorf("scan installed package: %w", err)
 		}
 		p.InstalledAt = p.InstalledAt.UTC()
+		p.Target = routing.StorageJobInstallTarget(p.Target)
+		if verifiedAt.Valid {
+			at := verifiedAt.Time.UTC()
+			p.VerifiedAt = &at
+		}
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {

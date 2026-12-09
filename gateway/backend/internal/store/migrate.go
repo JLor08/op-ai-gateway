@@ -164,6 +164,7 @@ var migrations = []migration{
 	{version: 129, name: "server_installed_packages", up: migration129Up},
 	{version: 130, name: "storage_package_descriptor", up: migration130Up},
 	{version: 131, name: "storage_job_install_target", up: migration131Up},
+	{version: 132, name: "installed_package_witness", up: migration132Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5695,6 +5696,34 @@ func migration131Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		"snapshot_digest text not null default ''",
 	} {
 		if err := addColumnIfMissing(ctx, tx, dl, "storage_jobs", col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration132Up gives an installed package its target and the agent's
+// re-verification of a snapshot package, a display-only second witness:
+//
+//   - target is where the package is installed, native or wsl:<distro>
+//     (default native, which every existing row is);
+//   - snapshot_digest is the digest the agent recomputed from the tree on
+//     disk (empty without one);
+//   - verification_state and verification_class are its last verification
+//     result (ok, or failed with an allowlisted class; both empty without
+//     one);
+//   - verified_at is since when that result holds (null without one).
+//
+// The three other text columns default to the empty string.
+func migration132Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"target text not null default 'native'",
+		"snapshot_digest text not null default ''",
+		"verification_state text not null default ''",
+		"verification_class text not null default ''",
+		"verified_at " + dl.timestampType(),
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "server_installed_packages", col); err != nil {
 			return err
 		}
 	}

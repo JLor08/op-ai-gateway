@@ -8,6 +8,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/routing"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -92,6 +93,98 @@ func TestConformanceInstalledPackagesReplaceAndCascade(t *testing.T) {
 		}
 		if got, err := s.InstalledPackages(ctx, "srv_ip2"); err != nil || len(got) != 0 {
 			t.Fatalf("server delete must cascade: %v %v", got, err)
+		}
+	})
+}
+
+// TestConformanceInstalledPackagesWitness pins migration 132 on every routing
+// store: the target (empty reads back as native), the reported snapshot digest
+// and the verification result round-trip, verified_at in UTC and nil without
+// a result.
+func TestConformanceInstalledPackagesWitness(t *testing.T) {
+	now := time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC)
+	verifiedAt := time.Date(2026, 12, 9, 11, 30, 0, 0, time.FixedZone("CET", 3600))
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		seedBinariesServer(ctx, t, s, "srv_iw", now)
+		base := routing.InstalledPackage{
+			Kind: "binary", Name: "llama", Version: "b1", Digest: strings.Repeat("ab", 32),
+			Path: "/opt/bin/llama", Files: 1, Bytes: 2, InstalledAt: now,
+		}
+		legacy, wsl, failed := base, base, base
+		legacy.InstallJobID = "sjb_w1"
+		wsl.InstallJobID, wsl.Target, wsl.Path = "sjb_w2", "wsl:Ubuntu-24.04", "/opt/op/llama"
+		wsl.SnapshotDigest, wsl.VerificationState, wsl.VerifiedAt = strings.Repeat("cd", 32), routing.InstalledVerificationOK, &verifiedAt
+		failed.InstallJobID, failed.Target = "sjb_w3", routing.StorageInstallTargetNative
+		failed.VerificationState, failed.VerificationClass, failed.VerifiedAt = routing.InstalledVerificationFailed, "file missing", &verifiedAt
+		if err := s.ReplaceInstalledPackages(ctx, "srv_iw", []routing.InstalledPackage{legacy, wsl, failed}); err != nil {
+			t.Fatalf("replace: %v", err)
+		}
+		got, err := s.InstalledPackages(ctx, "srv_iw")
+		if err != nil || len(got) != 3 {
+			t.Fatalf("list = %+v, %v", got, err)
+		}
+		byID := map[string]routing.InstalledPackage{}
+		for _, r := range got {
+			byID[r.InstallJobID] = r
+		}
+		if r := byID["sjb_w1"]; r.Target != routing.StorageInstallTargetNative || r.SnapshotDigest != "" ||
+			r.VerificationState != "" || r.VerificationClass != "" || r.VerifiedAt != nil {
+			t.Fatalf("legacy row = %+v", r)
+		}
+		r := byID["sjb_w2"]
+		if r.Target != "wsl:Ubuntu-24.04" || r.Path != "/opt/op/llama" || r.SnapshotDigest != wsl.SnapshotDigest ||
+			r.VerificationState != "ok" || r.VerificationClass != "" || r.VerifiedAt == nil ||
+			!r.VerifiedAt.Equal(verifiedAt) || r.VerifiedAt.Location() != time.UTC {
+			t.Fatalf("wsl row = %+v", r)
+		}
+		if r := byID["sjb_w3"]; r.Target != "native" || r.VerificationState != "failed" || r.VerificationClass != "file missing" ||
+			r.VerifiedAt == nil || !r.VerifiedAt.Equal(verifiedAt) {
+			t.Fatalf("failed row = %+v", r)
+		}
+	})
+}
+
+// TestMigration132InstalledPackageWitness runs migration 132 over a genuine
+// version-131 database: the five columns are added with their defaults, and a
+// row written before reads back as a native package without a witness.
+func TestMigration132InstalledPackageWitness(t *testing.T) {
+	forEachDialectMigratedTo(t, 131, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+		if _, ok := tableColumnDecls(ctx, t, s, "server_installed_packages")["target"]; ok {
+			t.Fatal("server_installed_packages already has target at v131")
+		}
+		seedBinariesServer(ctx, t, s, "srv_m132", now)
+		if _, err := s.exec(ctx, `insert into server_installed_packages
+			(server_id, install_job_id, kind, name, digest, path, files, bytes, installed_at)
+			values ('srv_m132', 'sjb_m132', 'binary', 'llama', ?, '/opt/bin/llama', 1, 2, ?)`, strings.Repeat("ab", 32), now); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Migrate(ctx); err != nil {
+			t.Fatalf("migrate to head: %v", err)
+		}
+		decls := tableColumnDecls(ctx, t, s, "server_installed_packages")
+		for col, want := range map[string]string{
+			"target":             "text not null default 'native'",
+			"snapshot_digest":    "text not null default ''",
+			"verification_state": "text not null default ''",
+			"verification_class": "text not null default ''",
+		} {
+			got, ok := decls[col]
+			if !ok || !strings.EqualFold(strings.ReplaceAll(got, "::text", ""), want) {
+				t.Fatalf("server_installed_packages.%s = %q (present %v), want %q", col, got, ok, want)
+			}
+		}
+		if _, ok := decls["verified_at"]; !ok {
+			t.Fatal("server_installed_packages.verified_at missing")
+		}
+		rows, err := s.InstalledPackages(ctx, "srv_m132")
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("rows = %+v, %v", rows, err)
+		}
+		if r := rows[0]; r.Target != "native" || r.SnapshotDigest != "" || r.VerificationState != "" || r.VerificationClass != "" || r.VerifiedAt != nil {
+			t.Fatalf("existing row = %+v", r)
 		}
 	})
 }
