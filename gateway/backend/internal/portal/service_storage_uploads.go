@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,10 @@ const (
 	// StorageErrUploadResultMismatch fails an upload whose reported files are
 	// not the files the job asked for.
 	StorageErrUploadResultMismatch = "upload.result_mismatch"
+	// StorageErrDescriptorInvalid fails a binary upload or import whose
+	// reported op-package.json the gateway cannot validate (the storage
+	// agent's pkgfmt code of the same name): fail closed, never legacy.
+	StorageErrDescriptorInvalid = "archive.descriptor_invalid"
 )
 
 // Disk-telemetry directory kinds a storage package lands in.
@@ -605,10 +610,16 @@ func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.Storage
 func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome, mismatchCode string) error {
 	agentDone := out.State == routing.StorageJobDone
 	rejected := false
+	rejectCode := mismatchCode
 	if agentDone {
 		if msg := ingestResultMismatch(job, out.Result); msg != "" {
 			slog.Warn("storage ingest: reported files do not match the job", "job_id", job.ID, "kind", job.Kind, "reason", msg)
 			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: mismatchCode, ErrorMessage: msg}
+			rejected = true
+		} else if ingestDescriptorInvalid(job, out.Result) {
+			slog.Warn("storage ingest: the reported descriptor does not validate", "job_id", job.ID, "kind", job.Kind)
+			rejectCode = StorageErrDescriptorInvalid
+			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: rejectCode, ErrorMessage: "op-package.json is malformed or does not match the archive"}
 			rejected = true
 		}
 	}
@@ -631,7 +642,7 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 	}
 	var err error
 	if rejected {
-		err = s.removeRejectedIngestLocked(ctx, job, mismatchCode)
+		err = s.removeRejectedIngestLocked(ctx, job, rejectCode)
 	} else {
 		err = s.settleIngestPackageLocked(ctx, job, out)
 	}
@@ -708,11 +719,38 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 	return s.routes.SetStoragePackageReady(ctx, pkg.ID, files, entries, descriptorJSON, platform, size, unpacked)
 }
 
-// checkedDescriptor re-validates a reported descriptor and returns its
-// re-marshalled JSON and platform. A malformed one is dropped to legacy (both
-// empty) with a warning; it never fails the ingest.
+// ingestDescriptorInvalid reports whether a done binary upload or import
+// reported a descriptor the gateway cannot validate (parseStorageDescriptor):
+// such an ingest is refused (archive.descriptor_invalid) rather than stored
+// as a legacy package, so a descriptor this gateway does not understand
+// (version skew with a newer storage agent) never lets a script package be
+// offered as a plain archive, past the script and platform gates. The same
+// fail-closed rule as copyDescriptorOf for an unparsable stored descriptor.
+func ingestDescriptorInvalid(job routing.StorageJob, res *AgentTransferJobResult) bool {
+	if res == nil || noDescriptor(res.Descriptor) {
+		return false
+	}
+	snap, ok := parseStorageSnapshot(job)
+	if !ok || snap.Kind != routing.StorageKindBinary {
+		return false
+	}
+	_, err := parseStorageDescriptor(res.Descriptor)
+	return err != nil
+}
+
+// noDescriptor reports whether a reported descriptor field is absent: empty
+// or JSON null (the agent omits it, but null means "none" too).
+func noDescriptor(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	return len(t) == 0 || bytes.Equal(t, []byte("null"))
+}
+
+// checkedDescriptor re-marshals a reported descriptor and returns it with
+// its platform. recordIngestOutcome has refused an ingest whose descriptor
+// does not validate (ingestDescriptorInvalid), so the empty answer of a
+// parse failure here only guards a direct caller.
 func checkedDescriptor(jobID string, raw json.RawMessage) (descriptorJSON, platform string) {
-	if len(raw) == 0 {
+	if noDescriptor(raw) {
 		return "", ""
 	}
 	d, err := parseStorageDescriptor(raw)

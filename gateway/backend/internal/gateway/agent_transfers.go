@@ -285,7 +285,9 @@ func validInstallCaps(raw json.RawMessage) (agentInstallCaps, bool) {
 }
 
 // maxInstallTargets bounds an agent's reported copy targets: native plus at
-// most eight WSL install roots.
+// most eight WSL install roots. The agent's configuration refuses more
+// roots (server-agent config.MaxWSLInstallRoots), so a valid agent never
+// reports a list this check drops whole.
 const maxInstallTargets = 9
 
 // WSL install helper statuses an agent reports (InstallTarget.Helper and
