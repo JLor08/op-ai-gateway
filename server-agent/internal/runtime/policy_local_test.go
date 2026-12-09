@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestPermitEmptyAllowlistRejectsEverything pins spec decision 2: an operator
@@ -2332,12 +2333,15 @@ func TestExpandSingleVendorHostKeepsLazyPlanRefusal(t *testing.T) {
 	}
 }
 
-// fakeInstalledVerifier answers both verifier methods from a fixed table and
-// counts the calls: calls the warm checks (all Permit may make), verifies
-// the full verifications.
+// fakeInstalledVerifier answers the verifier methods from a fixed table and
+// counts the calls: calls the entry-point checks (all Permit may make),
+// warms and verifies the off-loop checks. Its results are always fresh
+// unless at is set.
 type fakeInstalledVerifier struct {
 	installed map[string]error // path -> verification error (nil = verified)
+	at        time.Time        // verifiedAt of every result; zero = now
 	calls     int
+	warms     int
 	verifies  int
 }
 
@@ -2348,33 +2352,54 @@ func (f *fakeInstalledVerifier) VerifyInstalledBinary(path string) (bool, error)
 }
 
 func (f *fakeInstalledVerifier) CheckInstalledBinaryWarm(path string) (bool, error) {
-	f.calls++
+	f.warms++
 	err, ok := f.installed[path]
 	return ok, err
 }
 
-// coldErr mimics the install package's cold answer: not ErrVerificationCold
-// itself, only its VerificationCold marker.
-type coldErr struct{}
+func (f *fakeInstalledVerifier) CheckInstalledEntrypoint(path string) (bool, time.Time, error) {
+	f.calls++
+	err, ok := f.installed[path]
+	at := f.at
+	if at.IsZero() {
+		at = time.Now()
+	}
+	return ok, at, err
+}
 
-func (coldErr) Error() string          { return "install: needs verification at /some/path" }
-func (coldErr) VerificationCold() bool { return true }
+// coldErr mimics the install package's cold answers: not the runtime's
+// sentinels, only their markers.
+type coldErr struct{ changed bool }
 
-// TestPermitNeverVerifiesOnlyWarmChecks pins that Permit asks only the
-// stat-only warm check: a cold answer (the runtime's sentinel, or any error
-// carrying the VerificationCold marker) is ErrVerificationCold, not a
-// refusal, and the full verification is never called.
-func TestPermitNeverVerifiesOnlyWarmChecks(t *testing.T) {
+func (coldErr) Error() string             { return "install: needs verification at /some/path" }
+func (coldErr) VerificationCold() bool    { return true }
+func (e coldErr) EntrypointChanged() bool { return e.changed }
+
+// TestPermitAsksOnlyTheEntrypointCheck pins that Permit makes only the
+// entry-point check: a cold answer (the runtime's sentinel, or any error
+// carrying the VerificationCold marker) is ErrVerificationCold, a changed
+// one ErrEntrypointChanged, a result older than installedVerifyFreshness
+// is cold, and neither off-loop check is ever called.
+func TestPermitAsksOnlyTheEntrypointCheck(t *testing.T) {
 	inst := filepath.Join(t.TempDir(), "bins", "llama", "v1", "llama-server.exe")
-	for name, cold := range map[string]error{"sentinel": ErrVerificationCold, "marker": coldErr{}, "wrapped": fmt.Errorf("x: %w", coldErr{})} {
-		v := &fakeInstalledVerifier{installed: map[string]error{inst: cold}}
-		p := LocalPolicy{InstalledBinaries: v}
-		err := p.Permit(Spec{Binary: inst})
-		if !errors.Is(err, ErrVerificationCold) || err.Error() != ErrVerificationCold.Error() {
-			t.Errorf("%s: Permit = %v, want ErrVerificationCold verbatim", name, err)
+	for name, c := range map[string]struct {
+		err     error
+		changed bool
+	}{
+		"sentinel":        {ErrVerificationCold, false},
+		"marker":          {coldErr{}, false},
+		"wrapped":         {fmt.Errorf("x: %w", coldErr{}), false},
+		"changed":         {ErrEntrypointChanged, true},
+		"changed marker":  {coldErr{changed: true}, true},
+		"changed wrapped": {fmt.Errorf("x: %w", coldErr{changed: true}), true},
+	} {
+		v := &fakeInstalledVerifier{installed: map[string]error{inst: c.err}}
+		err := LocalPolicy{InstalledBinaries: v}.Permit(Spec{Binary: inst})
+		if !errors.Is(err, ErrVerificationCold) || errors.Is(err, ErrEntrypointChanged) != c.changed {
+			t.Errorf("%s: Permit = %v, want cold (changed %v)", name, err, c.changed)
 		}
-		if v.calls != 1 || v.verifies != 0 {
-			t.Errorf("%s: warm checks %d, verifications %d; want 1, 0", name, v.calls, v.verifies)
+		if v.calls != 1 || v.warms != 0 || v.verifies != 0 {
+			t.Errorf("%s: entry checks %d, warm %d, full %d; want 1, 0, 0", name, v.calls, v.warms, v.verifies)
 		}
 	}
 	// A marker reporting false is an ordinary failure.
@@ -2382,6 +2407,23 @@ func TestPermitNeverVerifiesOnlyWarmChecks(t *testing.T) {
 	if err := (LocalPolicy{InstalledBinaries: v}).Permit(Spec{Binary: inst}); err == nil || errors.Is(err, ErrVerificationCold) ||
 		!strings.HasSuffix(err.Error(), ": verification error") {
 		t.Errorf("marker false: %v", err)
+	}
+	// Freshness: a result is good for installedVerifyFreshness, no longer.
+	now := time.Unix(10_000, 0)
+	v = &fakeInstalledVerifier{installed: map[string]error{inst: nil}, at: now}
+	p := LocalPolicy{InstalledBinaries: v, now: func() time.Time { return now }}
+	for _, c := range []struct {
+		age  time.Duration
+		cold bool
+	}{{0, false}, {installedVerifyFreshness, false}, {installedVerifyFreshness + time.Second, true}, {-time.Hour, true}} {
+		now = v.at.Add(c.age)
+		err := p.Permit(Spec{Binary: inst})
+		if cold := errors.Is(err, ErrVerificationCold); cold != c.cold || (!c.cold && err != nil) || errors.Is(err, ErrEntrypointChanged) {
+			t.Errorf("age %s: Permit = %v, want cold %v", c.age, err, c.cold)
+		}
+	}
+	if v.warms != 0 || v.verifies != 0 {
+		t.Fatalf("Permit ran an off-loop check (warm %d, full %d)", v.warms, v.verifies)
 	}
 }
 

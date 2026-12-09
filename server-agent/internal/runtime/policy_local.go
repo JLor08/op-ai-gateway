@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // agentOwnEnvPrefix marks the agent's own configuration/credential
@@ -413,15 +414,19 @@ type LocalPolicy struct {
 	// operator-only provenance as the allowlists (ADR-024): nothing the gateway
 	// sends can set it or change what the verifier answers.
 	//
-	// Cost bound: Permit runs on the manager's event loop and never hashes
-	// there: it asks only CheckInstalledBinaryWarm, which stats the package
-	// and reads hashes from the ledger's cache (file identity, size, mtime
-	// and, on Linux and macOS, ctime), kept hot by its prewarm goroutine. A
-	// cold cache (a file just replaced, or a start racing the first prewarm)
-	// is ErrVerificationCold: the manager holds the start back, runs
-	// VerifyInstalledBinary off the loop, and asks Permit again
+	// Cost bound: Permit runs on the manager's event loop and never walks a
+	// package there, let alone hashes one: it asks only
+	// CheckInstalledEntrypoint (the deleting mark and one Lstat of the entry
+	// point against the last off-loop result) and requires that result to
+	// be at most installedVerifyFreshness old. Anything else is
+	// ErrVerificationCold: the manager holds the start back, checks the
+	// package off the loop (the stat-only warm check, then the full
+	// verification on a cache miss) and asks Permit again
 	// (requestInstalledVerify).
 	InstalledBinaries InstalledBinaryVerifier
+	// now is Permit's clock for installedVerifyFreshness; nil is time.Now.
+	// Tests set it.
+	now func() time.Time
 	// WSL is the launcher configuration for specs that run inside a WSL2
 	// distribution (Spec.IsWSL): the wsl.exe and the user. WHICH binaries,
 	// distros and directories are permitted is not here but in the two lists
@@ -430,18 +435,31 @@ type LocalPolicy struct {
 	WSL WSLPolicy
 }
 
-// ErrVerificationCold is the answer of Permit, and may be the answer of
-// InstalledBinaryVerifier.CheckInstalledBinaryWarm, when an installed
-// binary's package cannot be decided from the verifier's cache: the start
-// needs an off-loop VerifyInstalledBinary first. It is not a refusal.
+// ErrVerificationCold is Permit's answer for an installed binary that has
+// no off-loop result fresh enough to start on: the start needs an off-loop
+// check first (requestInstalledVerify). It is not a refusal.
 var ErrVerificationCold = errors.New("runtime: installed binary needs verification")
+
+// ErrEntrypointChanged is ErrVerificationCold (errors.Is holds for both) for
+// an entry point that is no longer the file its last off-loop check saw. Only
+// this kind of miss counts towards the manager's retry bound
+// (heldForInstalledVerify); a result that merely aged does not.
+var ErrEntrypointChanged = fmt.Errorf("%w: the entry point changed since it was verified", ErrVerificationCold)
+
+// installedVerifyFreshness is how long an off-loop result lets the event
+// loop start an installed binary on the entry-point check alone (spec
+// install packages section 5.5: 30 s, natively and in WSL; the WSL path is
+// meant to reuse this constant). A change elsewhere in the tree within the
+// window is caught by the next start's check and by the background
+// re-verification, not by this start.
+const installedVerifyFreshness = 30 * time.Second
 
 // InstalledBinaryVerifier answers whether a path is a binary this agent
 // installed through a verified copy job, and whether its package is still
 // exactly what was installed. It is implemented by *install.Ledger (wired in
 // main; this package does not import install).
 //
-// Both methods answer alike. installed=false: the path is not an installed
+// All methods answer alike. installed=false: the path is not an installed
 // binary at all (nothing is recorded at exactly that path, through exactly
 // the recorded directories, or the record is being deleted). installed=true
 // with a non-nil err: it is, but the package failed verification; err may
@@ -450,15 +468,27 @@ var ErrVerificationCold = errors.New("runtime: installed binary needs verificati
 // installed=true with err == nil: exec'ing the path verbatim runs the
 // verified binary from its verified package directory.
 //
-// VerifyInstalledBinary may hash the whole package and is never called on the
-// manager's event loop. CheckInstalledBinaryWarm makes stat calls only (and
-// directory reads), takes hashes from the cache VerifyInstalledBinary fills,
-// and answers ErrVerificationCold (errors.Is, or an error with a
-// VerificationCold() bool method reporting true) for any file the cache does
-// not cover as it is now. Permit calls only CheckInstalledBinaryWarm.
+// The two checks of the package run off the manager's event loop:
+// VerifyInstalledBinary may hash the whole package; CheckInstalledBinaryWarm
+// walks it with stat calls and directory reads only, takes hashes from the
+// cache VerifyInstalledBinary fills, and answers cold (below) for any file
+// the cache does not cover as it is now. Each success records a result: when
+// it began and the entry point as it saw it.
+//
+// CheckInstalledEntrypoint is the only method called on the loop (by
+// Permit): the deleting mark and one Lstat of the entry point against the
+// last result, nothing else. verifiedAt is when that result's check began;
+// with no result the answer is cold, with an entry point that is not the
+// file the result saw it is cold and "changed".
+//
+// Cold is an error for which errors.Is(err, ErrVerificationCold) holds or
+// that has a VerificationCold() bool method reporting true; changed is
+// errors.Is(err, ErrEntrypointChanged) or an EntrypointChanged() bool method
+// reporting true.
 type InstalledBinaryVerifier interface {
 	VerifyInstalledBinary(path string) (installed bool, err error)
 	CheckInstalledBinaryWarm(path string) (installed bool, err error)
+	CheckInstalledEntrypoint(path string) (installed bool, verifiedAt time.Time, err error)
 }
 
 // isVerificationCold reports whether err is the verifier's cold answer.
@@ -470,6 +500,16 @@ func isVerificationCold(err error) bool {
 	return errors.As(err, &c) && c.VerificationCold()
 }
 
+// isEntrypointChanged reports whether err is the verifier's "entry point
+// changed" answer.
+func isEntrypointChanged(err error) bool {
+	if errors.Is(err, ErrEntrypointChanged) {
+		return true
+	}
+	var c interface{ EntrypointChanged() bool }
+	return errors.As(err, &c) && c.EntrypointChanged()
+}
+
 // installedClass is a bare failure class (ReasonClass), for a refusal the
 // manager makes itself (heldForInstalledVerify).
 type installedClass string
@@ -478,11 +518,17 @@ func (c installedClass) Error() string       { return string(c) }
 func (c installedClass) ReasonClass() string { return string(c) }
 
 // installedVerifyFailure is the refusal of an installed binary that failed
-// verification (Permit's warm check, or the off-loop verification): the
-// setting and the class, never a path.
+// verification (off the loop, or Permit's entry-point check): the setting
+// and the class, never a path.
 func installedVerifyFailure(err error) error {
 	return fmt.Errorf("runtime: installed binary failed verification (runtime_allow_installed_binaries): %s", installedReason(err))
 }
+
+// InstalledVerifyRefusal is installedVerifyFailure for the wiring tests in
+// package main, which join Permit to the real ledger and drive the off-loop
+// verification by hand: they must report a failure exactly as the manager
+// does. Nothing else calls it.
+func InstalledVerifyRefusal(err error) error { return installedVerifyFailure(err) }
 
 // installedReasonClasses are the failure classes a refusal may name. A class
 // outside this set (or none) is reported as "verification error": the refusal
@@ -697,9 +743,11 @@ func (p LocalPolicy) Permit(spec Spec) error {
 // non-nil). A binary that is not an installed one gets the ordinary
 // not-in-the-list refusal, so an operator who never installed anything sees
 // what they always saw. A failed verification names the setting and the
-// failure class but never a path. It asks only the stat-only warm check; a
-// cold cache is ErrVerificationCold, which the manager answers with an
-// off-loop verification and a second ask. On Windows a binary whose name does not end
+// failure class but never a path. It asks only the entry-point check
+// (CheckInstalledEntrypoint) and requires its result to be at most
+// installedVerifyFreshness old; any miss is ErrVerificationCold
+// (ErrEntrypointChanged when the entry point changed), which the manager
+// answers with an off-loop check and a second ask. On Windows a binary whose name does not end
 // in ".exe" is not treated as installed (installedExecOK): os/exec would
 // re-resolve an extension-less name to a different file, and a .bat/.cmd runs
 // through cmd.exe.
@@ -708,15 +756,26 @@ func (p LocalPolicy) permitInstalled(binary string) error {
 	if !installedExecOK(binary, goruntime.GOOS) {
 		return notListed
 	}
-	installed, err := p.InstalledBinaries.CheckInstalledBinaryWarm(binary)
-	if isVerificationCold(err) {
-		return ErrVerificationCold
-	}
-	if !installed {
+	// 1. the deleting mark (Lookup), 2. the entry point's identity, 3. the
+	// result's age -- in that order, so a marked package is refused however
+	// fresh its result.
+	installed, verifiedAt, err := p.InstalledBinaries.CheckInstalledEntrypoint(binary)
+	switch {
+	case !installed:
 		return notListed
-	}
-	if err != nil {
+	case isEntrypointChanged(err):
+		return ErrEntrypointChanged
+	case isVerificationCold(err):
+		return ErrVerificationCold
+	case err != nil:
 		return installedVerifyFailure(err)
+	}
+	now := time.Now
+	if p.now != nil {
+		now = p.now
+	}
+	if age := now().Sub(verifiedAt); age > installedVerifyFreshness || age < -installedVerifyFreshness {
+		return ErrVerificationCold
 	}
 	return nil
 }

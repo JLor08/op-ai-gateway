@@ -57,14 +57,29 @@ func (e *verifyError) ReasonClass() string { return e.class }
 // (VerifyInstalledBinary), which hashes, and asks again.
 var ErrVerificationCold error = coldError{}
 
-type coldError struct{}
+// ErrEntrypointChanged is CheckInstalledEntrypoint's answer when the entry
+// point is not the file its last successful check saw (gone, or another
+// identity, size, mtime or ctime). Like ErrVerificationCold it is not a
+// failure: the caller verifies off its event loop and asks again.
+var ErrEntrypointChanged error = coldError{changed: true}
 
-func (coldError) Error() string { return "install: installed binary needs verification" }
+type coldError struct{ changed bool }
+
+func (e coldError) Error() string {
+	if e.changed {
+		return "install: installed entry point changed since it was verified"
+	}
+	return "install: installed binary needs verification"
+}
 
 // VerificationCold marks the error for the runtime's local policy, which
 // reads it through an interface (it cannot import this package) and answers
 // with its own runtime.ErrVerificationCold.
 func (coldError) VerificationCold() bool { return true }
+
+// EntrypointChanged tells ErrEntrypointChanged from ErrVerificationCold for
+// the runtime (runtime.ErrEntrypointChanged).
+func (e coldError) EntrypointChanged() bool { return e.changed }
 
 // Typed ledger write failures (path-free).
 var (
@@ -158,6 +173,20 @@ type Ledger struct {
 	// signalled (see storeVerification), so the inventory compares it.
 	verif    map[string]PackageVerification
 	verifGen uint64
+	// fresh holds, per entry-point key, what the last successful off-loop
+	// check of its package saw of the entry point (identity, size, mtime,
+	// ctime) and when that check began (verifyInstalled, Reverify):
+	// CheckInstalledEntrypoint answers the runtime's event loop from it
+	// alone. A failed check of the package, a delete mark (MarkDeleting) and
+	// the record leaving the index (rebuildLocked) drop it; freshGen counts
+	// those drops per job, so a check that began before one never stores a
+	// result after it (storeFresh).
+	fresh    map[string]freshResult
+	freshGen map[string]uint64
+	// snapPrep holds each committed snapshot's lookup map and sorted entry
+	// order, built once per record (preparedSnapshotFor); pruned with
+	// snapshots.
+	snapPrep map[string]*preparedSnapshot
 	changed  chan struct{}
 	subs     []chan struct{} // Subscribe's channels, signalled with changed
 }
@@ -232,6 +261,9 @@ func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger
 		snapshots:  map[string][]SnapshotEntry{},
 		deleting:   map[string]struct{}{},
 		verif:      map[string]PackageVerification{},
+		fresh:      map[string]freshResult{},
+		freshGen:   map[string]uint64{},
+		snapPrep:   map[string]*preparedSnapshot{},
 		changed:    make(chan struct{}, 1),
 	}
 	removeStaleTemps(path)
@@ -821,6 +853,25 @@ func (l *Ledger) rebuildLocked() {
 			delete(l.snapshots, id)
 		}
 	}
+	for id := range l.snapPrep {
+		if _, ok := keep[id]; !ok {
+			delete(l.snapPrep, id)
+		}
+	}
+	committed := make(map[string]struct{}, len(l.records))
+	for _, r := range l.records {
+		committed[r.JobID] = struct{}{}
+	}
+	for k, fr := range l.fresh {
+		if e, ok := l.index[k]; !ok || l.records[e.rec].JobID != fr.jobID {
+			delete(l.fresh, k)
+		}
+	}
+	for id := range l.freshGen {
+		if _, ok := committed[id]; !ok {
+			delete(l.freshGen, id)
+		}
+	}
 	for id, v := range l.verif {
 		if !l.committedSnapshotLocked(id, v.recordDigest) {
 			delete(l.verif, id)
@@ -1251,16 +1302,18 @@ func (l *Ledger) Remove(jobID string) error {
 }
 
 // MarkDeleting marks jobID's committed record as being deleted: until
-// ClearDeleting or Remove, Lookup, VerifyInstalledBinary and
-// CheckInstalledBinaryWarm answer "not installed" for its files, so Permit
-// refuses a start from the package and the binary inventory does not probe
-// it. A delete sets it before it asks the runtime which binaries are in use:
-// Permit (its warm check) and the exec of a start run in one turn of the
-// runtime's event loop, and that query is answered on the same loop, so a
-// start either ran before the answer (and is counted in use) or is refused.
-// A start that waited for an off-loop verification makes the warm check again
-// in the turn that execs, so a mark set during that verification refuses it
-// too. Setting a mark that was not set signals the subscribers
+// ClearDeleting or Remove, Lookup, VerifyInstalledBinary,
+// CheckInstalledBinaryWarm and CheckInstalledEntrypoint answer "not
+// installed" for its files, so Permit refuses a start from the package
+// however fresh its last result (the mark drops it), and the binary inventory
+// does not probe it. A delete sets it before it asks the runtime which
+// binaries are in use: Permit (its entry-point check) and the exec of a
+// start run in one turn of the runtime's event loop, and that query is
+// answered on the same loop, so a start either ran before the answer (and is
+// counted in use) or is refused. A start that waited for an off-loop check
+// makes the entry-point check again in the turn that execs, so a mark set
+// during that check refuses it too. Setting a mark that was not set signals
+// the subscribers
 // (the binary inventory rescans and lists the package's binaries
 // allowed:false while it is being deleted).
 func (l *Ledger) MarkDeleting(jobID string) {
@@ -1270,6 +1323,7 @@ func (l *Ledger) MarkDeleting(jobID string) {
 		return
 	}
 	l.deleting[jobID] = struct{}{}
+	l.dropFreshLocked(jobID)
 	l.notify()
 }
 
@@ -1394,42 +1448,184 @@ func (l *Ledger) VerifyInstalledBinary(path string) (installed bool, err error) 
 // hash only from the cache, valid for exactly the key the hashing path stores
 // (sameCachedFile: identity, size, mtime and, on Linux and macOS, ctime). A
 // file the cache does not cover as it is now is ErrVerificationCold. It costs
-// stat calls and directory reads only, so the runtime makes it on its event
-// loop, in the same turn as the start it permits.
+// stat calls and directory reads only -- but over the whole tree, so the
+// runtime makes it off its event loop too, before falling back to
+// VerifyInstalledBinary on ErrVerificationCold.
 func (l *Ledger) CheckInstalledBinaryWarm(path string) (installed bool, err error) {
 	return l.verifyInstalled(path, false)
 }
 
+// CheckInstalledEntrypoint is the only check the runtime makes on its event
+// loop, right before a start: no tree walk, no directory read, no hashing.
+// installed=false when Lookup refuses path (not an entry point, removed, or
+// marked deleting). Otherwise verifiedAt is when the last successful
+// off-loop check of the package that saw this entry point began
+// (VerifyInstalledBinary, CheckInstalledBinaryWarm, Reverify), and err is:
+//   - ErrVerificationCold when there is no such result (never checked, or
+//     dropped by a failed check, a delete mark or a ledger change);
+//   - ErrEntrypointChanged when the entry point (os.Lstat) is no longer the
+//     regular file that check saw (sameCachedFile: identity, size, mtime,
+//     and ctime on Linux and macOS);
+//   - nil otherwise. How old a result may be is the caller's rule.
+func (l *Ledger) CheckInstalledEntrypoint(path string) (installed bool, verifiedAt time.Time, err error) {
+	rec, _, ok := l.Lookup(path)
+	if !ok {
+		return false, time.Time{}, nil
+	}
+	l.mu.Lock()
+	fr, have := l.fresh[l.key(path)]
+	l.mu.Unlock()
+	if !have || fr.jobID != rec.JobID {
+		return true, time.Time{}, ErrVerificationCold
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || !sameCachedFile(fr.fi, fi) {
+		return true, fr.at, ErrEntrypointChanged
+	}
+	return true, fr.at, nil
+}
+
+// freshResult is one entry of Ledger.fresh.
+type freshResult struct {
+	jobID string
+	fi    os.FileInfo // the entry point as the check saw it, before checking
+	at    time.Time   // when the check began
+}
+
+// freshGenOf returns jobID's drop count (freshGen).
+func (l *Ledger) freshGenOf(jobID string) uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.freshGen[jobID]
+}
+
+// storeFresh records a successful check of jobID's package that began at at
+// with drop count gen, for each entry-point key in seen (the entry point as
+// the check saw it before it began). Nothing is stored when jobID is no
+// longer a committed record, is marked deleting, or had a result dropped
+// since gen was read; a key is stored only while it still indexes jobID,
+// and never over a result of a check that began later.
+func (l *Ledger) storeFresh(jobID string, gen uint64, seen map[string]os.FileInfo, at time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, marked := l.deleting[jobID]; marked || l.freshGen[jobID] != gen {
+		return
+	}
+	for k, fi := range seen {
+		e, ok := l.index[k]
+		if !ok || l.records[e.rec].JobID != jobID {
+			continue
+		}
+		if old, had := l.fresh[k]; had && old.jobID == jobID && at.Before(old.at) {
+			continue
+		}
+		l.fresh[k] = freshResult{jobID: jobID, fi: fi, at: at}
+	}
+}
+
+// dropFresh forgets every fresh result of jobID's package (a failed check).
+func (l *Ledger) dropFresh(jobID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dropFreshLocked(jobID)
+}
+
+// dropFreshLocked is dropFresh for a caller holding mu.
+func (l *Ledger) dropFreshLocked(jobID string) {
+	for k, fr := range l.fresh {
+		if fr.jobID == jobID {
+			delete(l.fresh, k)
+		}
+	}
+	l.freshGen[jobID]++
+}
+
+// entrypointStats is what a check of rec sees of its indexed entry points
+// before it begins (os.Lstat; a missing or non-regular one is left out),
+// keyed like the index.
+func (l *Ledger) entrypointStats(rec Record) map[string]os.FileInfo {
+	l.mu.Lock()
+	var keys []string
+	for _, e := range l.index {
+		if l.records[e.rec].JobID == rec.JobID {
+			keys = append(keys, filepath.Join(rec.Path, filepath.FromSlash(e.file.RelPath)))
+		}
+	}
+	l.mu.Unlock()
+	out := make(map[string]os.FileInfo, len(keys))
+	for _, p := range keys {
+		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
+			out[l.key(p)] = fi
+		}
+	}
+	return out
+}
+
 // verifyInstalled is VerifyInstalledBinary (hash true) and
-// CheckInstalledBinaryWarm (hash false).
+// CheckInstalledBinaryWarm (hash false). A success stores the entry point as
+// it was seen before the check as a fresh result (storeFresh); a failure
+// drops the package's fresh results. A failure of a path that Lookup no
+// longer finds (a delete marked or removed it meanwhile) is not installed,
+// so such a start gets the not-in-the-list refusal, not a class.
 func (l *Ledger) verifyInstalled(path string, hash bool) (installed bool, err error) {
-	rec, f, ok := l.Lookup(path)
+	rec, _, ok := l.Lookup(path)
 	if !ok {
 		return false, nil
+	}
+	gen := l.freshGenOf(rec.JobID)
+	at := time.Now()
+	pfi, err := l.checkInstalled(path, hash)
+	switch {
+	case err == nil:
+		l.storeFresh(rec.JobID, gen, map[string]os.FileInfo{l.key(path): pfi}, at)
+		return true, nil
+	case errors.Is(err, errNotInstalled):
+		return false, nil
+	}
+	if _, _, ok := l.Lookup(path); !ok {
+		return false, nil
+	}
+	if !errors.Is(err, ErrVerificationCold) {
+		l.dropFresh(rec.JobID)
+	}
+	return true, err
+}
+
+// errNotInstalled is checkInstalled's "the path is not the installed binary".
+var errNotInstalled = errors.New("install: not an installed binary")
+
+// checkInstalled is verifyInstalled's check: path must be the very entry
+// point recorded, through the very directories recorded, and its package
+// exactly what the record (or its snapshot) lists. It returns what it saw of
+// the entry point before checking the package.
+func (l *Ledger) checkInstalled(path string, hash bool) (os.FileInfo, error) {
+	rec, f, ok := l.Lookup(path)
+	if !ok {
+		return nil, errNotInstalled
 	}
 	recorded := filepath.Join(rec.Path, filepath.FromSlash(f.RelPath))
 	pfi, err := os.Lstat(path)
 	if err != nil {
-		return true, ErrInstalledFileMissing
+		return nil, ErrInstalledFileMissing
 	}
 	if !pfi.Mode().IsRegular() {
-		return true, ErrInstalledFileChanged
+		return nil, ErrInstalledFileChanged
 	}
 	rfi, err := os.Lstat(recorded)
 	if err != nil {
-		return true, ErrInstalledFileMissing
+		return nil, ErrInstalledFileMissing
 	}
 	if same, err := l.sameDirs(path, recorded); err != nil {
-		return true, err
+		return nil, err
 	} else if !same {
-		return false, nil // directories that only fold onto the recorded ones
+		return nil, errNotInstalled // directories that only fold onto the recorded ones
 	}
 	if !os.SameFile(pfi, rfi) {
-		return false, nil // a different file under a name that only folds onto the record
+		return nil, errNotInstalled // a different file under a name that only folds onto the record
 	}
 	if rec.SnapshotDigest != "" {
 		if !hash {
-			return true, l.verifySnapshotRecord(context.Background(), rec, false)
+			return pfi, l.verifySnapshotRecord(context.Background(), rec, false)
 		}
 		// A start's full verification is a re-verification too: it stores
 		// the state, and the digest when the tree verified (a failure stops
@@ -1437,23 +1633,21 @@ func (l *Ledger) verifyInstalled(path string, hash bool) (installed bool, err er
 		at := time.Now()
 		err := l.verifySnapshotRecord(context.Background(), rec, true)
 		l.storeVerification(rec, at, err, rec.SnapshotDigest, err == nil)
-		return true, err
+		return pfi, err
 	}
 	if err := l.checkTree(rec); err != nil {
-		return true, err
+		return pfi, err
+	}
+	mode := checkWarm
+	if hash {
+		mode = checkCached
 	}
 	for _, f := range rec.Files {
-		abs := filepath.Join(rec.Path, filepath.FromSlash(f.RelPath))
-		if hash {
-			err = l.checkFile(abs, f, true, nil)
-		} else {
-			err = l.checkFileWarm(abs, f)
-		}
-		if err != nil {
-			return true, err
+		if err := l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, mode, nil); err != nil {
+			return pfi, err
 		}
 	}
-	return true, nil
+	return pfi, nil
 }
 
 // verifySnapshotRecord checks a committed snapshot record's tree: every
@@ -1463,16 +1657,41 @@ func (l *Ledger) verifyInstalled(path string, hash bool) (installed bool, err er
 // ErrVerificationCold). Hashing happens outside the ledger lock. A cancelled
 // ctx stops the walk and returns its error.
 func (l *Ledger) verifySnapshotRecord(ctx context.Context, rec Record, hash bool) error {
-	l.mu.Lock()
-	snap, ok := l.snapshots[rec.JobID]
-	l.mu.Unlock()
+	prep, ok := l.preparedSnapshotFor(rec.JobID)
 	if !ok {
 		return ErrInstalledFileMissing // removed since Lookup
 	}
 	if err := l.checkPackageDirs(rec); err != nil {
 		return err
 	}
-	return verifySnapshot(ctx, rec.Path, snap, l.snapCache, hash)
+	return verifyPrepared(ctx, rec.Path, prep, l.snapCache, hash)
+}
+
+// preparedSnapshotFor returns jobID's snapshot prepared for verification,
+// building it on first use (snapPrep). Snapshots are immutable once stored,
+// so the prepared form never goes stale; it is pruned with them.
+func (l *Ledger) preparedSnapshotFor(jobID string) (*preparedSnapshot, bool) {
+	l.mu.Lock()
+	snap, ok := l.snapshots[jobID]
+	prep := l.snapPrep[jobID]
+	l.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	if prep != nil {
+		return prep, true
+	}
+	prep = prepareSnapshot(snap)
+	l.mu.Lock()
+	if _, still := l.snapshots[jobID]; still {
+		if cur := l.snapPrep[jobID]; cur != nil {
+			prep = cur
+		} else {
+			l.snapPrep[jobID] = prep
+		}
+	}
+	l.mu.Unlock()
+	return prep, true
 }
 
 // sameDirs reports whether every directory on the way from the binaries dir
@@ -1542,7 +1761,7 @@ func sameDirComponents(pa, ra string, pparts, rparts []string) (same bool, err e
 }
 
 // Prewarm hashes the archive files of every committed native BINARY record
-// without a snapshot into the file cache, so a later start's warm check
+// without a snapshot into the file cache, so a later start's off-loop warm check
 // (CheckInstalledBinaryWarm) hits. Snapshot records are left to Reverify,
 // which verifies their trees through the snapshot cache and so warms it (the
 // prewarm loop runs both). Model records are never hashed here: nothing
@@ -1557,7 +1776,7 @@ func (l *Ledger) Prewarm(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			_ = l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, true, nil)
+			_ = l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, checkCached, nil)
 		}
 	}
 }
@@ -1617,8 +1836,10 @@ type PackageVerification struct {
 // verified tree reproduces exactly; on failure the tree is snapshotted
 // again, through the same cache). A result whose state, class or digest
 // changed signals the subscribers; one that confirms the stored result
-// changes nothing (storeVerification). Records a delete has marked are
-// skipped. It hashes, so it never runs on the runtime's event
+// changes nothing (storeVerification). A verified record seeds the fresh
+// results of its entry points (CheckInstalledEntrypoint), a failed one drops
+// them. Records a delete has marked are skipped. It hashes, so it never runs
+// on the runtime's event
 // loop. A cancelled ctx stops it inside a tree's walk, storing nothing for
 // that record.
 func (l *Ledger) Reverify(ctx context.Context) {
@@ -1632,10 +1853,20 @@ func (l *Ledger) Reverify(ctx context.Context) {
 		if l.isDeleting(rec.JobID) {
 			continue
 		}
+		gen := l.freshGenOf(rec.JobID)
+		seen := l.entrypointStats(rec)
 		at := time.Now()
 		err := l.verifySnapshotRecord(ctx, rec, true)
 		if ctx.Err() != nil {
 			return
+		}
+		// A verified tree seeds the fresh results of its entry points (a
+		// start within the runtime's freshness window needs no check of its
+		// own); a failed one drops them.
+		if err == nil {
+			l.storeFresh(rec.JobID, gen, seen, at)
+		} else {
+			l.dropFresh(rec.JobID)
 		}
 		digest := rec.SnapshotDigest
 		if err != nil {
@@ -1751,7 +1982,7 @@ func (l *Ledger) verifyTree(r Record, seed map[string]cacheEntry) error {
 		into = seed
 	}
 	for _, f := range r.Files {
-		if err := l.checkFile(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)), f, false, into); err != nil {
+		if err := l.checkFile(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)), f, checkUncached, into); err != nil {
 			return err
 		}
 	}
@@ -1882,11 +2113,28 @@ func sameCachedFile(cached, fi os.FileInfo) bool {
 	return ok1 == ok2 && c1 == c2
 }
 
+// fileCheck selects how checkFile treats a file's hash.
+type fileCheck int
+
+const (
+	// checkCached takes the hash from the cache on a hit, hashes and stores
+	// it on a miss.
+	checkCached fileCheck = iota
+	// checkWarm takes the hash from the cache only: a miss is
+	// ErrVerificationCold (CheckInstalledBinaryWarm).
+	checkWarm
+	// checkUncached always hashes and never touches the cache (reconcile,
+	// which collects the observed hashes into a seed instead).
+	checkUncached
+)
+
 // checkFile verifies abs is a regular file (os.Lstat; symlinks are refused)
-// of f's size and SHA-256. With useCache a hit (sameCachedFile: same file,
-// size, mtime and, on Linux and macOS, change time) skips the hashing; a miss hashes and stores the result. A
-// non-nil seed receives the observed hash instead (reconcile).
-func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool, seed map[string]cacheEntry) error {
+// of f's size and SHA-256, its hash as mode says: checkCached and checkWarm
+// accept a cache hit (sameCachedFile: same file, size, mtime and, on Linux
+// and macOS, change time); on a miss checkCached hashes and stores the
+// result, checkWarm answers ErrVerificationCold. A non-nil seed receives the
+// observed hash (reconcile).
+func (l *Ledger) checkFile(abs string, f RecordFile, mode fileCheck, seed map[string]cacheEntry) error {
 	fi, err := os.Lstat(abs)
 	if errors.Is(err, fs.ErrNotExist) {
 		return ErrInstalledFileMissing
@@ -1895,10 +2143,13 @@ func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool, seed map[str
 		return ErrInstalledFileChanged
 	}
 	k := l.key(abs)
-	if useCache {
+	if mode != checkUncached {
 		if hit, verdict := l.cachedVerdict(k, fi, f.SHA256); hit {
 			return verdict
 		}
+	}
+	if mode == checkWarm {
+		return ErrVerificationCold
 	}
 	fh, err := os.Open(abs)
 	if err != nil {
@@ -1912,30 +2163,13 @@ func (l *Ledger) checkFile(abs string, f RecordFile, useCache bool, seed map[str
 	if seed != nil {
 		seed[k] = cacheEntry{fi: fi, sha: sum}
 	}
-	if useCache {
+	if mode == checkCached {
 		l.storeCached(k, fi, sum)
 	}
 	if sum != f.SHA256 {
 		return ErrInstalledFileChanged
 	}
 	return nil
-}
-
-// checkFileWarm is checkFile without hashing: the same type and size checks,
-// and the hash only from the cache (cachedVerdict); a miss is
-// ErrVerificationCold.
-func (l *Ledger) checkFileWarm(abs string, f RecordFile) error {
-	fi, err := os.Lstat(abs)
-	if errors.Is(err, fs.ErrNotExist) {
-		return ErrInstalledFileMissing
-	}
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {
-		return ErrInstalledFileChanged
-	}
-	if hit, verdict := l.cachedVerdict(l.key(abs), fi, f.SHA256); hit {
-		return verdict
-	}
-	return ErrVerificationCold
 }
 
 // cachedVerdict looks k up in the hash cache. On a hit for the file now

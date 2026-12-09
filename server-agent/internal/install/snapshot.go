@@ -266,11 +266,29 @@ func VerifySnapshot(root string, entries []SnapshotEntry, cache *hashCache) erro
 // the same. ctx is checked at every node of the walk; a cancelled walk
 // returns ctx's error.
 func verifySnapshot(ctx context.Context, root string, entries []SnapshotEntry, cache *hashCache, hash bool) error {
-	want := make(map[string]SnapshotEntry, len(entries))
+	return verifyPrepared(ctx, root, prepareSnapshot(entries), cache, hash)
+}
+
+// preparedSnapshot is a snapshot as verification reads it: entries by path,
+// and in Path order (the order missing entries are reported in). The ledger
+// builds it once per record (preparedSnapshotFor).
+type preparedSnapshot struct {
+	byPath map[string]SnapshotEntry
+	sorted []SnapshotEntry
+}
+
+func prepareSnapshot(entries []SnapshotEntry) *preparedSnapshot {
+	p := &preparedSnapshot{byPath: make(map[string]SnapshotEntry, len(entries)), sorted: append([]SnapshotEntry(nil), entries...)}
 	for _, e := range entries {
-		want[e.Path] = e
+		p.byPath[e.Path] = e
 	}
-	seen := make(map[string]struct{}, len(entries))
+	sort.Slice(p.sorted, func(i, j int) bool { return p.sorted[i].Path < p.sorted[j].Path })
+	return p
+}
+
+// verifyPrepared is verifySnapshot over a prepared snapshot.
+func verifyPrepared(ctx context.Context, root string, snap *preparedSnapshot, cache *hashCache, hash bool) error {
+	seen := make(map[string]struct{}, len(snap.sorted))
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -288,7 +306,7 @@ func verifySnapshot(ctx context.Context, root string, entries []SnapshotEntry, c
 			return nil
 		}
 		rel := relSlash(root, p)
-		e, ok := want[rel]
+		e, ok := snap.byPath[rel]
 		if !ok {
 			return ErrInstalledUnexpectedFile
 		}
@@ -305,9 +323,7 @@ func verifySnapshot(ctx context.Context, root string, entries []SnapshotEntry, c
 	// Anything recorded and not seen is gone. Entries are checked in Path
 	// order so the reported class is deterministic: a missing symlink is
 	// "link changed", any other missing entry "file missing".
-	sorted := append([]SnapshotEntry(nil), entries...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
-	for _, e := range sorted {
+	for _, e := range snap.sorted {
 		if _, ok := seen[e.Path]; !ok {
 			if e.Type == EntrySymlink {
 				return ErrInstalledLinkChanged

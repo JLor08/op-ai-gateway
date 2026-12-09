@@ -6,6 +6,8 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	goruntime "runtime"
 	"strconv"
 	"strings"
@@ -30,87 +32,177 @@ func goroutineID() int64 {
 	return id
 }
 
-// loopVerifier is an installed-binary verifier for one path. Its warm check
-// is cold until a full verification has succeeded (or always, with churn),
-// and it records the goroutine it is called on: Permit calls it on the
-// manager's event loop, so that goroutine is the loop. VerifyInstalledBinary
-// panics when called from the loop.
-type loopVerifier struct {
-	path string
-
-	mu         sync.Mutex
-	loop       map[int64]bool // goroutines the warm check ran on
-	warm       bool
-	churn      bool // every warm check misses
-	deleted    bool // a delete has marked the package: not installed
-	verifies   int
-	warmChecks int
-	verifyErr  error
-	delay      time.Duration
-	onVerify   func(*loopVerifier) // runs inside the verification, unlocked
-	started    chan struct{}       // closed when the first verification begins
-	startOnce  sync.Once
+// fakeClock is a settable clock shared by the policy and the verifier stub.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
 }
 
-func newLoopVerifier(path string) *loopVerifier {
-	return &loopVerifier{path: path, loop: map[int64]bool{}, started: make(chan struct{})}
+func newFakeClock() *fakeClock { return &fakeClock{now: time.Unix(1_000_000, 0)} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+// stubResult is the stub's record of its last successful off-loop check.
+type stubResult struct {
+	at    time.Time
+	entry int // the entry point's identity the check saw
+}
+
+// loopVerifier is an installed-binary verifier for one path, modelled on the
+// ledger. The entry-point check (the only one Permit makes) records the
+// goroutine it runs on -- the manager's event loop -- and both off-loop
+// checks panic when called from it. The warm check succeeds once the hash
+// cache is warm (after a full verification); each successful off-loop
+// check records a result: its start time and the entry point's identity as
+// it saw it before checking.
+type loopVerifier struct {
+	path  string
+	clock *fakeClock
+
+	mu          sync.Mutex
+	loop        map[int64]bool // goroutines the entry-point check ran on
+	cacheWarm   bool
+	deleted     bool // a delete has marked the package: not installed
+	entry       int  // the entry point's current identity
+	result      *stubResult
+	entryChecks int
+	warms       int
+	verifies    int
+	verifyErr   error
+	delay       time.Duration
+	block       chan struct{}       // when set, a full verification waits for it to close
+	onVerify    func(*loopVerifier) // runs inside a full verification, before it decides
+	onCheck     func(*loopVerifier) // runs after any successful off-loop check
+	started     chan struct{}       // closed when the first full verification begins
+	startOnce   sync.Once
+	returned    chan struct{} // closed when the first full verification returns
+	returnOnce  sync.Once
+}
+
+func newLoopVerifier(path string, clock *fakeClock) *loopVerifier {
+	return &loopVerifier{path: path, clock: clock, loop: map[int64]bool{}, started: make(chan struct{}), returned: make(chan struct{})}
+}
+
+func (v *loopVerifier) CheckInstalledEntrypoint(p string) (bool, time.Time, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.loop[goroutineID()] = true
+	v.entryChecks++
+	if p != v.path || v.deleted {
+		return false, time.Time{}, nil
+	}
+	switch {
+	case v.result == nil:
+		return true, time.Time{}, ErrVerificationCold
+	case v.result.entry != v.entry:
+		return true, v.result.at, ErrEntrypointChanged
+	}
+	return true, v.result.at, nil
+}
+
+// offLoop panics when called on a goroutine the entry-point check ran on.
+// Caller holds mu.
+func (v *loopVerifier) offLoopLocked(what string) {
+	if v.loop[goroutineID()] {
+		v.mu.Unlock()
+		panic(what + " called on the manager's event loop")
+	}
 }
 
 func (v *loopVerifier) CheckInstalledBinaryWarm(p string) (bool, error) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.loop[goroutineID()] = true
-	v.warmChecks++
+	v.offLoopLocked("CheckInstalledBinaryWarm")
+	v.warms++
 	if p != v.path || v.deleted {
+		v.mu.Unlock()
 		return false, nil
 	}
-	if !v.warm || v.churn {
+	if !v.cacheWarm {
+		v.mu.Unlock()
 		return true, ErrVerificationCold
+	}
+	v.result = &stubResult{at: v.clock.Now(), entry: v.entry}
+	hook := v.onCheck
+	v.mu.Unlock()
+	if hook != nil {
+		hook(v)
 	}
 	return true, nil
 }
 
 func (v *loopVerifier) VerifyInstalledBinary(p string) (bool, error) {
 	v.mu.Lock()
-	if v.loop[goroutineID()] {
-		v.mu.Unlock()
-		panic("VerifyInstalledBinary called on the manager's event loop")
-	}
+	v.offLoopLocked("VerifyInstalledBinary")
 	v.verifies++
-	delay, hook, verr := v.delay, v.onVerify, v.verifyErr
+	at, entry := v.clock.Now(), v.entry
+	delay, block, onVerify, verr := v.delay, v.block, v.onVerify, v.verifyErr
 	v.mu.Unlock()
+	defer v.returnOnce.Do(func() { close(v.returned) })
 	v.startOnce.Do(func() { close(v.started) })
 	time.Sleep(delay)
-	if hook != nil {
-		hook(v)
+	if block != nil {
+		<-block
 	}
-	if p != v.path {
+	if onVerify != nil {
+		onVerify(v)
+	}
+	v.mu.Lock()
+	if p != v.path || v.deleted {
+		v.mu.Unlock()
 		return false, nil
 	}
 	if verr != nil {
+		v.result = nil
+		v.mu.Unlock()
 		return true, verr
 	}
-	v.mu.Lock()
-	v.warm = true
+	v.cacheWarm = true
+	v.result = &stubResult{at: at, entry: entry}
+	hook := v.onCheck
 	v.mu.Unlock()
+	if hook != nil {
+		hook(v)
+	}
 	return true, nil
 }
 
-func (v *loopVerifier) counts() (verifies, warmChecks int) {
+func (v *loopVerifier) set(f func(v *loopVerifier)) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.verifies, v.warmChecks
+	f(v)
+}
+
+// offLoopChecks returns the warm and full check counts.
+func (v *loopVerifier) offLoopChecks() (warms, verifies int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.warms, v.verifies
 }
 
 // installedPolicy permits only what the verifier calls installed (an empty
-// allowlist).
-func installedPolicy(v InstalledBinaryVerifier) LocalPolicy {
-	return LocalPolicy{InstalledBinaries: v}
+// allowlist), on clock.
+func installedPolicy(v InstalledBinaryVerifier, clock *fakeClock) LocalPolicy {
+	p := LocalPolicy{InstalledBinaries: v}
+	if clock != nil {
+		p.now = clock.Now
+	}
+	return p
 }
 
-func ensure(t *testing.T, m *Manager, model string) error {
+// ensureWithin is EnsureRunning bounded by d, releasing at once.
+func ensureWithin(t *testing.T, m *Manager, model string, d time.Duration) error {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 	_, release, err := m.EnsureRunning(ctx, model)
 	if err == nil {
@@ -119,13 +211,35 @@ func ensure(t *testing.T, m *Manager, model string) error {
 	return err
 }
 
+func ensure(t *testing.T, m *Manager, model string) error {
+	t.Helper()
+	return ensureWithin(t, m, model, 8*time.Second)
+}
+
+// restart removes spec's row and applies it again, so the next ensure is a
+// fresh start.
+func restart(t *testing.T, m *Manager, specs ...Spec) {
+	t.Helper()
+	m.Apply(Config{})
+	waitUntil(t, 5*time.Second, "specs removed", func() bool { return len(m.Status()) == 0 })
+	m.Apply(Config{Specs: specs})
+}
+
+func newInstalledManager(t *testing.T) (*Manager, *loopVerifier, *fakeClock) {
+	t.Helper()
+	clock := newFakeClock()
+	v := newLoopVerifier(stubchildPath, clock)
+	return newTestManager(t, installedPolicy(v, clock)), v, clock
+}
+
+const fileChangedRefusal = "runtime: installed binary failed verification (runtime_allow_installed_binaries): file changed"
+
 // TestPermitNeverHashesOnLoop: a cold start of an installed binary verifies
 // it once, off the event loop, and then runs.
 func TestPermitNeverHashesOnLoop(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
-	v := newLoopVerifier(stubchildPath)
-	m := newTestManager(t, installedPolicy(v))
+	m, v, _ := newInstalledManager(t)
 	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
 	if err := ensure(t, m, "model-a"); err != nil {
 		t.Fatalf("EnsureRunning: %v", err)
@@ -133,18 +247,192 @@ func TestPermitNeverHashesOnLoop(t *testing.T) {
 	if st := statusFor(m, "spec-a"); st == nil || st.State != StateRunning {
 		t.Fatalf("status = %+v, want running", st)
 	}
-	if n, _ := v.counts(); n != 1 {
-		t.Fatalf("off-loop verifications = %d, want 1", n)
+	if warms, verifies := v.offLoopChecks(); warms != 1 || verifies != 1 {
+		t.Fatalf("off-loop checks: warm %d, full %d; want 1, 1 (the warm check found the cache cold)", warms, verifies)
 	}
-	// Warm now: a restart verifies nothing more.
-	m.Apply(Config{})
-	waitUntil(t, 5*time.Second, "spec removed", func() bool { return statusFor(m, "spec-a") == nil })
-	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+}
+
+// TestLoopNeverWalksTree: both off-loop checks panic on the event loop; a
+// cold start, a warm start and a burst of wakes while a check is in flight
+// all end correctly, with the loop making entry-point checks only.
+func TestLoopNeverWalksTree(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	m, v, clock := newInstalledManager(t)
+	a, b := baseSpec("spec-a", "model-a"), baseSpec("spec-b", "model-b")
+	m.Apply(Config{Specs: []Spec{a}})
 	if err := ensure(t, m, "model-a"); err != nil {
-		t.Fatalf("warm EnsureRunning: %v", err)
+		t.Fatalf("cold start: %v", err)
 	}
-	if n, _ := v.counts(); n != 1 {
-		t.Fatalf("a warm start verified again (%d)", n)
+	// A warm start: the result has aged out, the cache is warm.
+	clock.Advance(installedVerifyFreshness + time.Second)
+	restart(t, m, a)
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("warm start: %v", err)
+	}
+	if warms, verifies := v.offLoopChecks(); warms != 2 || verifies != 1 {
+		t.Fatalf("off-loop checks: warm %d, full %d; want 2, 1", warms, verifies)
+	}
+	// A burst of wakes while a full verification is in flight: Apply after
+	// Apply and a second spec's request, each asking every waiting spec.
+	clock.Advance(installedVerifyFreshness + time.Second)
+	block := make(chan struct{})
+	v.set(func(v *loopVerifier) { v.cacheWarm, v.block = false, block })
+	restart(t, m, a, b)
+	errs := make(chan error, 2)
+	for _, model := range []string{"model-a", "model-b"} {
+		go func() { errs <- ensure(t, m, model) }()
+	}
+	waitUntil(t, 5*time.Second, "the full verification to start", func() bool {
+		_, n := v.offLoopChecks()
+		return n == 2
+	})
+	for i := range 20 {
+		m.Apply(Config{ETag: strconv.Itoa(i), Specs: []Spec{a, b}})
+		_ = m.Status()
+	}
+	close(block)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("start after the burst: %v", err)
+		}
+	}
+	if _, verifies := v.offLoopChecks(); verifies != 2 {
+		t.Fatalf("full verifications = %d, want 2 (one per cold period, shared by both specs)", verifies)
+	}
+}
+
+// TestFreshResultStartsWithoutWalk: a start within installedVerifyFreshness
+// of a successful check makes neither off-loop check.
+func TestFreshResultStartsWithoutWalk(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	m, v, clock := newInstalledManager(t)
+	spec := baseSpec("spec-a", "model-a")
+	m.Apply(Config{Specs: []Spec{spec}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("cold start: %v", err)
+	}
+	w0, f0 := v.offLoopChecks()
+	clock.Advance(installedVerifyFreshness - time.Second)
+	restart(t, m, spec)
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("fresh start: %v", err)
+	}
+	if w, f := v.offLoopChecks(); w != w0 || f != f0 {
+		t.Fatalf("a fresh start ran off-loop checks: warm %d->%d, full %d->%d", w0, w, f0, f)
+	}
+}
+
+// TestStaleResultReverifies: once the result is older than
+// installedVerifyFreshness, the next start makes one off-loop warm check
+// (no hashing: the cache is warm) and starts.
+func TestStaleResultReverifies(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	m, v, clock := newInstalledManager(t)
+	spec := baseSpec("spec-a", "model-a")
+	m.Apply(Config{Specs: []Spec{spec}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("cold start: %v", err)
+	}
+	w0, f0 := v.offLoopChecks()
+	clock.Advance(31 * time.Second)
+	restart(t, m, spec)
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("stale start: %v", err)
+	}
+	if w, f := v.offLoopChecks(); w != w0+1 || f != f0 {
+		t.Fatalf("stale start: warm %d->%d, full %d->%d; want one warm check, no full one", w0, w, f0, f)
+	}
+	if st := statusFor(m, "spec-a"); st == nil || st.State != StateRunning {
+		t.Fatalf("status = %+v, want running", st)
+	}
+}
+
+// TestEntrypointChangedAfterVerify pins the controller's ruling: an entry
+// point replaced between a successful check and the start asks for exactly
+// one more check; replaced again, the start is refused as "file changed"
+// instead of checking forever.
+func TestEntrypointChangedAfterVerify(t *testing.T) {
+	skipOnWindows(t)
+	t.Run("once", func(t *testing.T) {
+		shrinkTimings(t)
+		m, v, _ := newInstalledManager(t)
+		replaced := false
+		v.set(func(v *loopVerifier) {
+			v.onCheck = func(v *loopVerifier) {
+				v.set(func(v *loopVerifier) {
+					if !replaced {
+						replaced = true
+						v.entry++
+					}
+				})
+			}
+		})
+		m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+		if err := ensure(t, m, "model-a"); err != nil {
+			t.Fatalf("EnsureRunning: %v", err)
+		}
+		if w, f := v.offLoopChecks(); w != 2 || f != 1 {
+			t.Fatalf("off-loop checks: warm %d, full %d; want 2, 1 (cold warm, full, one more warm)", w, f)
+		}
+	})
+	t.Run("twice", func(t *testing.T) {
+		shrinkTimings(t)
+		// Restored after the manager's Close (cleanups run last-registered
+		// first), as the owner reads it.
+		origInterval := notPermittedRetryInterval
+		notPermittedRetryInterval = 100 * time.Millisecond
+		t.Cleanup(func() { notPermittedRetryInterval = origInterval })
+		m, v, _ := newInstalledManager(t)
+		v.set(func(v *loopVerifier) {
+			v.onCheck = func(v *loopVerifier) { v.set(func(v *loopVerifier) { v.entry++ }) }
+		})
+		m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+		if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
+			t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
+		}
+		st := statusFor(m, "spec-a")
+		if st == nil || st.State != StateNotPermitted || st.LastError == nil || st.LastError.Message != fileChangedRefusal {
+			t.Fatalf("status = %+v, want not_permitted %q", st, fileChangedRefusal)
+		}
+		w, f := v.offLoopChecks()
+		if f != 1 || w != 2 {
+			t.Fatalf("off-loop checks: warm %d, full %d; want 2, 1", w, f)
+		}
+		// Once the entry point settles, a later start goes through. Each
+		// try is bounded well inside the poll's own deadline.
+		v.set(func(v *loopVerifier) { v.onCheck = nil })
+		waitUntil(t, 10*time.Second, "a later start runs", func() bool {
+			return ensureWithin(t, m, "model-a", time.Second) == nil
+		})
+	})
+}
+
+// TestDeleteMarkBeatsFreshResult: a delete mark refuses a start however fresh
+// the package's result, with no off-loop check.
+func TestDeleteMarkBeatsFreshResult(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	m, v, _ := newInstalledManager(t)
+	spec := baseSpec("spec-a", "model-a")
+	m.Apply(Config{Specs: []Spec{spec}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("cold start: %v", err)
+	}
+	w0, f0 := v.offLoopChecks()
+	v.set(func(v *loopVerifier) { v.deleted = true })
+	restart(t, m, spec)
+	if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
+	}
+	st := statusFor(m, "spec-a")
+	if st == nil || st.State != StateNotPermitted || st.LastError == nil || !strings.Contains(st.LastError.Message, "is not in the allowed-binaries list") {
+		t.Fatalf("status = %+v, want the not-in-the-list refusal", st)
+	}
+	if w, f := v.offLoopChecks(); w != w0 || f != f0 {
+		t.Fatalf("a marked package was checked off the loop: warm %d->%d, full %d->%d", w0, w, f0, f)
 	}
 }
 
@@ -153,33 +441,28 @@ func TestPermitNeverHashesOnLoop(t *testing.T) {
 func TestColdVerifyFailureNotPermitted(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
-	v := newLoopVerifier(stubchildPath)
-	v.verifyErr = classErr{"changed: " + stubchildPath, "file changed"}
-	m := newTestManager(t, installedPolicy(v))
+	m, v, _ := newInstalledManager(t)
+	v.set(func(v *loopVerifier) { v.verifyErr = classErr{"changed: " + stubchildPath, "file changed"} })
 	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
 	if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
 		t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
 	}
 	st := statusFor(m, "spec-a")
-	want := "runtime: installed binary failed verification (runtime_allow_installed_binaries): file changed"
-	if st == nil || st.State != StateNotPermitted || st.LastError == nil || st.LastError.Message != want {
-		t.Fatalf("status = %+v, want not_permitted %q", st, want)
+	if st == nil || st.State != StateNotPermitted || st.LastError == nil || st.LastError.Message != fileChangedRefusal {
+		t.Fatalf("status = %+v, want not_permitted %q", st, fileChangedRefusal)
 	}
 }
 
 // TestDeleteDuringVerifyRefusesStart: a delete marks the package while it is
-// being verified; the warm check made in the start's own turn sees the mark,
-// so the start is refused as not in the allowlist.
+// being verified; the entry-point check made in the start's own turn sees
+// the mark, so the start is refused as not in the allowlist.
 func TestDeleteDuringVerifyRefusesStart(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
-	v := newLoopVerifier(stubchildPath)
-	v.onVerify = func(v *loopVerifier) {
-		v.mu.Lock()
-		v.deleted = true
-		v.mu.Unlock()
-	}
-	m := newTestManager(t, installedPolicy(v))
+	m, v, _ := newInstalledManager(t)
+	v.set(func(v *loopVerifier) {
+		v.onVerify = func(v *loopVerifier) { v.set(func(v *loopVerifier) { v.deleted = true }) }
+	})
 	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
 	if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
 		t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
@@ -189,9 +472,6 @@ func TestDeleteDuringVerifyRefusesStart(t *testing.T) {
 		!strings.Contains(st.LastError.Message, "is not in the allowed-binaries list") {
 		t.Fatalf("status = %+v, want the not-in-the-list refusal", st)
 	}
-	if n, _ := v.counts(); n != 1 {
-		t.Fatalf("verifications = %d, want 1", n)
-	}
 }
 
 // TestLoopStaysResponsiveDuringColdVerify: a slow verification does not hold
@@ -199,9 +479,8 @@ func TestDeleteDuringVerifyRefusesStart(t *testing.T) {
 func TestLoopStaysResponsiveDuringColdVerify(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
-	v := newLoopVerifier(stubchildPath)
-	v.delay = 2 * time.Second
-	m := newTestManager(t, installedPolicy(v))
+	m, v, _ := newInstalledManager(t)
+	v.set(func(v *loopVerifier) { v.delay = 2 * time.Second })
 	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
 	done := make(chan error, 1)
 	go func() { done <- ensure(t, m, "model-a") }()
@@ -220,50 +499,13 @@ func TestLoopStaysResponsiveDuringColdVerify(t *testing.T) {
 	}
 }
 
-// TestColdAfterVerifyTwiceNotPermitted pins the controller's ruling: a warm
-// check that misses again right after a successful verification asks for
-// exactly one more verification, and a second such miss in a row refuses
-// the start as "file changed" instead of verifying forever.
-func TestColdAfterVerifyTwiceNotPermitted(t *testing.T) {
-	skipOnWindows(t)
-	shrinkTimings(t)
-	// Restored after the manager's Close (cleanups run last-registered
-	// first), as the owner reads it.
-	origInterval := notPermittedRetryInterval
-	notPermittedRetryInterval = 100 * time.Millisecond
-	t.Cleanup(func() { notPermittedRetryInterval = origInterval })
-	v := newLoopVerifier(stubchildPath)
-	v.churn = true
-	m := newTestManager(t, installedPolicy(v))
-	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
-	if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
-		t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
-	}
-	st := statusFor(m, "spec-a")
-	want := "runtime: installed binary failed verification (runtime_allow_installed_binaries): file changed"
-	if st == nil || st.State != StateNotPermitted || st.LastError == nil || st.LastError.Message != want {
-		t.Fatalf("status = %+v, want not_permitted %q", st, want)
-	}
-	if n, _ := v.counts(); n != 2 {
-		t.Fatalf("verifications = %d, want 2", n)
-	}
-	// Once the package settles, a later start goes through.
-	v.mu.Lock()
-	v.churn = false
-	v.mu.Unlock()
-	waitUntil(t, 5*time.Second, "a later start runs", func() bool {
-		return ensure(t, m, "model-a") == nil
-	})
-}
-
 // TestInstalledVerifyOnePerBinary: instances waiting on one binary share a
 // single verification.
 func TestInstalledVerifyOnePerBinary(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
-	v := newLoopVerifier(stubchildPath)
-	v.delay = 300 * time.Millisecond
-	m := newTestManager(t, installedPolicy(v))
+	m, v, _ := newInstalledManager(t)
+	v.set(func(v *loopVerifier) { v.delay = 300 * time.Millisecond })
 	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a"), baseSpec("spec-b", "model-b")}})
 	errs := make(chan error, 2)
 	for _, model := range []string{"model-a", "model-b"} {
@@ -274,21 +516,20 @@ func TestInstalledVerifyOnePerBinary(t *testing.T) {
 			t.Fatalf("EnsureRunning: %v", err)
 		}
 	}
-	if n, _ := v.counts(); n != 1 {
-		t.Fatalf("verifications = %d, want 1", n)
+	if _, f := v.offLoopChecks(); f != 1 {
+		t.Fatalf("verifications = %d, want 1", f)
 	}
 }
 
 // TestInstalledVerifyBurstRefusedAtOnce: a burst instance never waits for a
 // verification -- it is refused at once with ErrInstanceNoCapacity and leaves
 // no row behind -- while the verification it needs is started, so a later
-// attempt finds the cache warm.
+// attempt finds the result fresh.
 func TestInstalledVerifyBurstRefusedAtOnce(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
-	v := newLoopVerifier(stubchildPath)
-	v.delay = 300 * time.Millisecond
-	m := newTestManager(t, installedPolicy(v))
+	m, v, _ := newInstalledManager(t)
+	v.set(func(v *loopVerifier) { v.delay = 300 * time.Millisecond })
 	spec := baseSpec("S", "m")
 	spec.Replicable = true
 	spec.RAMMB = 64
@@ -304,9 +545,113 @@ func TestInstalledVerifyBurstRefusedAtOnce(t *testing.T) {
 		t.Fatalf("instance-1 row = %+v, want none", st)
 	}
 	waitUntil(t, 5*time.Second, "the verification the burst asked for", func() bool {
-		n, _ := v.counts()
+		_, f := v.offLoopChecks()
 		v.mu.Lock()
 		defer v.mu.Unlock()
-		return n == 1 && v.warm
+		return f == 1 && v.result != nil
+	})
+}
+
+// TestCloseDuringInstalledVerify: Close returns while a verification blocks;
+// the verification's late answer is dropped without a panic.
+func TestCloseDuringInstalledVerify(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	clock := newFakeClock()
+	v := newLoopVerifier(stubchildPath, clock)
+	block := make(chan struct{})
+	v.set(func(v *loopVerifier) { v.block = block })
+	m := NewManager(ManagerOptions{Policy: installedPolicy(v, clock), Getenv: func(string) string { return "" }})
+	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+	done := make(chan error, 1)
+	go func() { done <- ensure(t, m, "model-a") }()
+	<-v.started
+	closed := make(chan struct{})
+	go func() { m.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waited for the blocked verification")
+	}
+	if err := <-done; err == nil {
+		t.Fatal("EnsureRunning succeeded on a closed manager")
+	}
+	close(block)
+	select {
+	case <-v.returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the verification never returned")
+	}
+}
+
+// TestSpecChangedOrRemovedMidVerify: a verification whose spec was removed,
+// or changed to another binary, while it ran is ignored, and its in-flight
+// mark is cleared, so a later start checks again.
+func TestSpecChangedOrRemovedMidVerify(t *testing.T) {
+	skipOnWindows(t)
+	t.Run("removed", func(t *testing.T) {
+		shrinkTimings(t)
+		m, v, clock := newInstalledManager(t)
+		block := make(chan struct{})
+		v.set(func(v *loopVerifier) { v.block = block })
+		spec := baseSpec("spec-a", "model-a")
+		m.Apply(Config{Specs: []Spec{spec}})
+		done := make(chan error, 1)
+		go func() { done <- ensure(t, m, "model-a") }()
+		<-v.started
+		m.Apply(Config{})
+		if err := <-done; err == nil {
+			t.Fatal("EnsureRunning succeeded for a removed spec")
+		}
+		close(block)
+		<-v.returned
+		// The answer lands on a table without the spec. Once its result has
+		// aged, a new start must check again (the in-flight mark is gone).
+		waitUntil(t, 5*time.Second, "the answer handled", func() bool { return statusFor(m, "spec-a") == nil })
+		clock.Advance(installedVerifyFreshness + time.Second)
+		w0, _ := v.offLoopChecks()
+		m.Apply(Config{Specs: []Spec{spec}})
+		waitUntil(t, 10*time.Second, "a new start runs", func() bool {
+			return ensureWithin(t, m, "model-a", time.Second) == nil
+		})
+		if w, _ := v.offLoopChecks(); w <= w0 {
+			t.Fatalf("the new start made no off-loop check (warm %d -> %d)", w0, w)
+		}
+	})
+	t.Run("changed", func(t *testing.T) {
+		shrinkTimings(t)
+		// Another binary, allowlisted outright.
+		other := filepath.Join(t.TempDir(), "stubchild-copy")
+		data, err := os.ReadFile(stubchildPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(other, data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		clock := newFakeClock()
+		v := newLoopVerifier(stubchildPath, clock)
+		block := make(chan struct{})
+		v.set(func(v *loopVerifier) { v.block = block })
+		pol := installedPolicy(v, clock)
+		pol.AllowedBinaries = []string{other}
+		m := newTestManager(t, pol)
+		spec := baseSpec("spec-a", "model-a")
+		m.Apply(Config{Specs: []Spec{spec}})
+		go func() { _ = ensure(t, m, "model-a") }()
+		<-v.started
+		changed := spec
+		changed.Binary = other
+		m.Apply(Config{ETag: "v2", Specs: []Spec{changed}})
+		if err := ensure(t, m, "model-a"); err != nil {
+			t.Fatalf("the changed spec: %v", err)
+		}
+		close(block)
+		<-v.returned
+		// The late answer for the old binary leaves the running spec alone.
+		time.Sleep(50 * time.Millisecond)
+		if st := statusFor(m, "spec-a"); st == nil || st.State != StateRunning {
+			t.Fatalf("status = %+v, want running", st)
+		}
 	})
 }

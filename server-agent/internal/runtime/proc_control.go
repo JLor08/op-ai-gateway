@@ -271,15 +271,17 @@ func installedVerifyKey(spec Spec) string {
 	return spec.Binary
 }
 
-// requestInstalledVerify starts the full verification of the installed
-// binary key off the owner, unless one is already running for it: however
-// many instances wait for one binary, it is verified once. The answer comes
-// back as cmdInstalledVerified.
+// requestInstalledVerify starts the check of the installed binary key off
+// the owner, unless one is already running for it: however many instances
+// wait for one binary, it is checked once. The check is the stat-only warm
+// check first and, when that finds the hash cache cold, the full
+// verification; either success records the result the owner's entry-point
+// check reads. The answer comes back as cmdInstalledVerified.
 //
 // Unlike requestWSLUID's lookup, the goroutine is NOT tracked in the
-// manager's WaitGroup: a verification is not bounded by a timeout (it reads
-// the whole package when the cache is cold) and cannot be cancelled, and
-// Close must not wait for it. It touches nothing but the verifier, which is
+// manager's WaitGroup: a check is not bounded by a timeout (it reads the
+// whole package when the cache is cold) and cannot be cancelled, and Close
+// must not wait for it. It touches nothing but the verifier, which is
 // safe for concurrent use, and postCmd, which drops the answer once the owner
 // has stopped.
 func (o *owner) requestInstalledVerify(key string) {
@@ -293,9 +295,12 @@ func (o *owner) requestInstalledVerify(key string) {
 	o.installedVerifyInFlight[key] = true
 	m := o.m
 	go func() {
-		installed, err := v.VerifyInstalledBinary(key)
+		installed, err := v.CheckInstalledBinaryWarm(key)
+		if installed && isVerificationCold(err) {
+			installed, err = v.VerifyInstalledBinary(key)
+		}
 		if !installed {
-			err = nil // not installed: the next warm check refuses it as unlisted
+			err = nil // not installed: the next entry-point check refuses it as unlisted
 		}
 		m.postCmd(cmdInstalledVerified{key: key, err: err})
 	}()
@@ -303,9 +308,9 @@ func (o *owner) requestInstalledVerify(key string) {
 
 // handleInstalledVerified takes a verification's answer on the owner. A
 // failure refuses every instance waiting for that binary, not_permitted with
-// the failure class (never a path), like a failed warm check. Success
-// re-asks them through the ordinary admission wake: that ask runs Permit's
-// warm check again, the deleting mark included, in the turn that starts the
+// the failure class (never a path). Success re-asks them through the
+// ordinary admission wake: that ask runs Permit's entry-point check, the
+// deleting mark included, in the turn that starts the
 // process, so a delete that began during the verification still refuses the
 // start. An answer nobody waits for is dropped; the cache it warmed stays.
 func (o *owner) handleInstalledVerified(c cmdInstalledVerified) {

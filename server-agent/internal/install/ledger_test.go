@@ -2266,3 +2266,179 @@ func TestVerificationClassAllowlisted(t *testing.T) {
 		}
 	}
 }
+
+// TestRemovedRecordDropsFreshResult: a successful check leaves a fresh
+// result for the entry point; removing the record drops it, and a record
+// added again under the same job starts without one.
+func TestRemovedRecordDropsFreshResult(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	must(t, l.Add(rec))
+	exe := filepath.Join(rec.Path, "bin", "server")
+	if inst, at, err := l.CheckInstalledEntrypoint(exe); !inst || !at.IsZero() || !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("before any check: %v %v %v", inst, at, err)
+	}
+	before := time.Now()
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("verify: %v %v", inst, err)
+	}
+	if inst, at, err := l.CheckInstalledEntrypoint(exe); !inst || err != nil || at.Before(before.Add(-time.Second)) || at.After(time.Now()) {
+		t.Fatalf("after verify: %v %v %v", inst, at, err)
+	}
+	must(t, l.Remove("j1"))
+	if inst, at, err := l.CheckInstalledEntrypoint(exe); inst || !at.IsZero() || err != nil {
+		t.Fatalf("after Remove: %v %v %v", inst, at, err)
+	}
+	must(t, l.Add(rec))
+	if inst, _, err := l.CheckInstalledEntrypoint(exe); !inst || !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("added again: %v %v, want cold", inst, err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.fresh) != 0 {
+		t.Fatalf("fresh kept %d entries", len(l.fresh))
+	}
+}
+
+// TestEntrypointCheckIsStatOnly pins what the loop's check looks at: the
+// deleting mark and the entry point's identity, nothing else -- no hashing,
+// no walk (a file planted in the tree is the off-loop checks' to find).
+func TestEntrypointCheckIsStatOnly(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	must(t, l.Add(rec))
+	exe := filepath.Join(rec.Path, "bin", "server")
+	if _, err := l.CheckInstalledBinaryWarm(exe); !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("warm check on a cold cache: %v", err)
+	}
+	if _, _, err := l.CheckInstalledEntrypoint(exe); !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("a cold warm check left a result: %v", err)
+	}
+	must(t, firstErr(l.VerifyInstalledBinary(exe)))
+	var n int
+	l.hashFn = func(f *os.File) (string, error) { n++; return hashOpenFile(f) }
+	must(t, os.WriteFile(filepath.Join(rec.Path, "planted.so"), []byte("x"), 0o644))
+	if inst, _, err := l.CheckInstalledEntrypoint(exe); !inst || err != nil || n != 0 {
+		t.Fatalf("entry-point check: %v %v, hashes %d", inst, err, n)
+	}
+	// The warm check walks and finds it; its failure drops the result.
+	if _, err := l.CheckInstalledBinaryWarm(exe); !errors.Is(err, ErrInstalledUnexpectedFile) {
+		t.Fatalf("warm check: %v", err)
+	}
+	if _, _, err := l.CheckInstalledEntrypoint(exe); !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("after a failed check: %v, want cold", err)
+	}
+	must(t, os.Remove(filepath.Join(rec.Path, "planted.so")))
+	// A warm check that succeeds stores a result too, without hashing.
+	if inst, err := l.CheckInstalledBinaryWarm(exe); !inst || err != nil || n != 0 {
+		t.Fatalf("warm check: %v %v, hashes %d", inst, err, n)
+	}
+	if _, _, err := l.CheckInstalledEntrypoint(exe); err != nil {
+		t.Fatalf("after a warm check: %v", err)
+	}
+	// A replaced entry point is "changed".
+	data, err := os.ReadFile(exe)
+	must(t, err)
+	must(t, os.Remove(exe))
+	must(t, os.WriteFile(exe, data, 0o755))
+	if inst, at, err := l.CheckInstalledEntrypoint(exe); !inst || at.IsZero() || !errors.Is(err, ErrEntrypointChanged) {
+		t.Fatalf("replaced entry point: %v %v %v", inst, at, err)
+	}
+	must(t, os.Remove(exe))
+	if _, _, err := l.CheckInstalledEntrypoint(exe); !errors.Is(err, ErrEntrypointChanged) {
+		t.Fatalf("missing entry point: %v", err)
+	}
+}
+
+func firstErr(_ bool, err error) error { return err }
+
+// TestFreshResultDroppedByMarkAndFailures: a delete mark drops the result (and
+// clearing it does not bring it back); a check that began before a drop
+// stores nothing; a delete that lands during a failing check makes the path
+// not installed rather than a failure class.
+func TestFreshResultDroppedByMarkAndFailures(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	must(t, l.Add(rec))
+	exe := filepath.Join(rec.Path, "bin", "server")
+	must(t, firstErr(l.VerifyInstalledBinary(exe)))
+	l.MarkDeleting("j1")
+	if inst, _, err := l.CheckInstalledEntrypoint(exe); inst || err != nil {
+		t.Fatalf("marked: %v %v", inst, err)
+	}
+	l.ClearDeleting("j1")
+	if _, _, err := l.CheckInstalledEntrypoint(exe); !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("mark cleared: %v, want cold (the mark dropped the result)", err)
+	}
+	// A mark set and cleared while a check runs: that check stores nothing.
+	later := time.Now().Add(time.Hour)
+	must(t, os.Chtimes(filepath.Join(rec.Path, "lib.so"), later, later)) // forces a hash
+	l.hashFn = func(f *os.File) (string, error) {
+		l.MarkDeleting("j1")
+		l.ClearDeleting("j1")
+		return hashOpenFile(f)
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
+		t.Fatalf("verify: %v %v", inst, err)
+	}
+	if _, _, err := l.CheckInstalledEntrypoint(exe); !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("a check that began before a drop stored a result: %v", err)
+	}
+	// A delete that marks the package while a check fails: not installed.
+	must(t, os.Chtimes(filepath.Join(rec.Path, "lib.so"), later.Add(time.Hour), later.Add(time.Hour)))
+	l.hashFn = func(*os.File) (string, error) {
+		l.MarkDeleting("j1")
+		return "", errors.New("gone")
+	}
+	if inst, err := l.VerifyInstalledBinary(exe); inst || err != nil {
+		t.Fatalf("delete during a failing verify: %v %v, want not installed", inst, err)
+	}
+}
+
+// TestReverifyFeedsFreshResults: a verified snapshot record's entry points
+// get fresh results from Reverify (a start then needs no check of its own);
+// a failed Reverify drops them.
+func TestReverifyFeedsFreshResults(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	installScripted(t, l, rec)
+	entry := filepath.Join(rec.Path, "venv", "bin", "vllm")
+	if _, _, err := l.CheckInstalledEntrypoint(entry); !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("before Reverify: %v", err)
+	}
+	l.Reverify(context.Background())
+	if inst, at, err := l.CheckInstalledEntrypoint(entry); !inst || at.IsZero() || err != nil {
+		t.Fatalf("after Reverify: %v %v %v", inst, at, err)
+	}
+	if inst, _, err := l.CheckInstalledEntrypoint(filepath.Join(rec.Path, "venv", "bin", "pip")); inst || err != nil {
+		t.Fatalf("non-entry point: %v %v", inst, err)
+	}
+	must(t, Unseal(rec.Path))
+	must(t, os.WriteFile(filepath.Join(rec.Path, "venv", "extra.so"), []byte("x"), 0o644))
+	must(t, Seal(rec.Path))
+	l.Reverify(context.Background())
+	if _, _, err := l.CheckInstalledEntrypoint(entry); !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("after a failed Reverify: %v, want cold", err)
+	}
+	// The prepared snapshot is built once per record.
+	l.mu.Lock()
+	p1 := l.snapPrep["j1"]
+	l.mu.Unlock()
+	l.Reverify(context.Background())
+	l.mu.Lock()
+	p2 := l.snapPrep["j1"]
+	l.mu.Unlock()
+	if p1 == nil || p1 != p2 {
+		t.Fatalf("prepared snapshot rebuilt or missing: %p %p", p1, p2)
+	}
+	must(t, l.Remove("j1"))
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.snapPrep) != 0 || len(l.fresh) != 0 {
+		t.Fatalf("after Remove: snapPrep %d, fresh %d", len(l.snapPrep), len(l.fresh))
+	}
+}
