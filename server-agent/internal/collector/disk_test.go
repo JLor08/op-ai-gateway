@@ -225,3 +225,46 @@ func TestDiskCollectorReal(t *testing.T) {
 		t.Errorf("volume must be a real mount point or drive, got %q (dir %q)", got[0].Volume, dir)
 	}
 }
+
+// A Windows mount table as gopsutil reports it: drives as "C:" (no
+// separator), the I/O counters keyed by the same "C:". The models and binary
+// dirs on C: must merge into one volume that carries the counters.
+func TestDiskCollectorWindowsDrivesMergeWithCounters(t *testing.T) {
+	prev := windowsPaths
+	windowsPaths = true
+	t.Cleanup(func() { windowsPaths = prev })
+
+	src := &fakeDiskSource{
+		usage: map[string]*disk.UsageStat{
+			`C:\ai\models`: {Total: 1000, Free: 400},
+			`C:\ai\bin`:    {Total: 1000, Free: 400},
+			`D:\store`:     {Total: 5000, Free: 100},
+		},
+		partitions: []disk.PartitionStat{
+			{Device: "C:", Mountpoint: "C:"},
+			{Device: "D:", Mountpoint: "D:"},
+		},
+		counters: map[string]disk.IOCountersStat{
+			"C:": {ReadBytes: 11, WriteBytes: 22},
+			"D:": {ReadBytes: 33, WriteBytes: 44},
+		},
+	}
+	got := newDiskCollector(src).Collect(context.Background(), []sample.DiskDir{
+		{Kind: "install_models", Path: `C:\ai\models`},
+		{Kind: "install_binaries", Path: `C:\ai\bin`},
+		{Kind: "storage_models", Path: `D:\store`},
+	})
+	if len(got) != 2 {
+		t.Fatalf("disks = %+v, want 2 volumes (C: merged, D:)", got)
+	}
+	c := got[0]
+	if c.Volume != "C:" || len(c.Dirs) != 2 || c.Dirs[0] != "install_models" || c.Dirs[1] != "install_binaries" {
+		t.Errorf("C: entry = %+v, want both install kinds on C:", c)
+	}
+	if c.ReadBytes == nil || *c.ReadBytes != 11 || c.WriteBytes == nil || *c.WriteBytes != 22 {
+		t.Errorf("C: counters = %v/%v, want 11/22", c.ReadBytes, c.WriteBytes)
+	}
+	if d := got[1]; d.Volume != "D:" || d.ReadBytes == nil || *d.ReadBytes != 33 {
+		t.Errorf("D: entry = %+v", d)
+	}
+}

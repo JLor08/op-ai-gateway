@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	pathpkg "path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -66,9 +68,16 @@ func SafetyMargin(size int64) int64 { return max(1<<30, size/50) }
 // does. Among equal lengths the first wins. Windows drive letters compare
 // case-insensitively.
 func LongestMountPoint(path string, mounts []string) string {
+	return LongestMountPointFor(path, mounts, runtime.GOOS == "windows")
+}
+
+// LongestMountPointFor is LongestMountPoint with the path rules chosen by
+// windows instead of the running OS, so Windows mount tables can be tested
+// on every host.
+func LongestMountPointFor(path string, mounts []string, windows bool) string {
 	best, found := "", false
 	for _, m := range mounts {
-		if m == "" || !mountContains(m, path) {
+		if m == "" || !mountContains(m, path, windows) {
 			continue
 		}
 		if !found || len(m) > len(best) {
@@ -80,18 +89,39 @@ func LongestMountPoint(path string, mounts []string) string {
 
 // mountContains reports whether path is the mount point or lies beneath it,
 // on a path-boundary (so /srv does not contain /srv2).
-func mountContains(mount, path string) bool {
-	m, p := filepath.Clean(mount), filepath.Clean(path)
-	if filepath.VolumeName(m) != "" {
-		m, p = strings.ToLower(m), strings.ToLower(p)
+func mountContains(mount, path string, windows bool) bool {
+	if windows {
+		return windowsMountContains(mount, path)
 	}
+	m, p := filepath.Clean(mount), filepath.Clean(path)
 	if m == p {
 		return true
 	}
-	if !strings.HasSuffix(m, string(filepath.Separator)) {
-		m += string(filepath.Separator)
+	if !strings.HasSuffix(m, "/") {
+		m += "/"
 	}
 	return strings.HasPrefix(p, m)
+}
+
+// windowsMountContains compares case-insensitively and accepts either
+// separator. gopsutil reports a drive as "C:" without a separator, which
+// filepath.Clean turns into the drive-relative "C:." -- a prefix of no
+// absolute path on the drive. Comparing in a slash form cleaned with the
+// POSIX rules treats "C:", "C:\" and "C:/" alike as the drive root. Plain
+// string handling keeps this testable on every OS.
+func windowsMountContains(mount, path string) bool {
+	m, p := windowsMountKey(mount), windowsMountKey(path)
+	if m == p {
+		return true
+	}
+	if !strings.HasSuffix(m, "/") {
+		m += "/"
+	}
+	return strings.HasPrefix(p, m)
+}
+
+func windowsMountKey(s string) string {
+	return pathpkg.Clean(strings.ToLower(strings.ReplaceAll(s, `\`, "/")))
 }
 
 // Injectable for tests.

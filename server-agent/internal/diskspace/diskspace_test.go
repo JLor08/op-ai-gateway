@@ -228,3 +228,33 @@ func TestReserveBoundsHungLookups(t *testing.T) {
 		t.Fatalf("hung volumeOf: %v", err)
 	}
 }
+
+// gopsutil reports a Windows drive as "C:" (no separator), and
+// filepath.Clean("C:") is the drive-relative "C:." -- the bare drive must
+// still contain every path on it, or each directory looks like its own
+// volume (no I/O counters, no merging, separate reservations).
+func TestLongestMountPointWindows(t *testing.T) {
+	mounts := []string{"C:", "D:", `C:\mnt\vol`, `\\srv\share`, ""}
+	cases := []struct{ path, want string }{
+		{`C:\models`, "C:"},
+		{`c:\Models\llm`, "C:"},
+		{`C:\`, "C:"},
+		{"C:", "C:"},
+		{`C:/bin/llama`, "C:"},
+		{`D:\data`, "D:"},
+		{`C:\mnt\vol\models`, `C:\mnt\vol`},
+		{`C:\MNT\VOL`, `C:\mnt\vol`},
+		{`C:\mnt\volume2`, "C:"},
+		{`\\srv\share\models`, `\\srv\share`},
+		{`E:\x`, ""},
+	}
+	for _, c := range cases {
+		if got := LongestMountPointFor(c.path, mounts, true); got != c.want {
+			t.Errorf("LongestMountPointFor(%q, windows) = %q, want %q", c.path, got, c.want)
+		}
+	}
+	// Trailing separators on the mount, as other sources report them.
+	if got := LongestMountPointFor(`C:\models`, []string{`C:\`}, true); got != `C:\` {
+		t.Errorf(`mount "C:\" = %q, want "C:\"`, got)
+	}
+}

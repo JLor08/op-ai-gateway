@@ -10,6 +10,7 @@ import (
 	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/sample"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -220,6 +221,10 @@ func (c *diskCollector) clearErr(path string) {
 	c.mu.Unlock()
 }
 
+// windowsPaths selects the Windows path rules for matching directories to
+// mount points; a variable so tests can exercise a Windows mount table.
+var windowsPaths = runtime.GOOS == "windows"
+
 // volumeFor returns the partition with the longest mount point that contains
 // path.
 func volumeFor(parts []disk.PartitionStat, path string) (disk.PartitionStat, bool) {
@@ -227,7 +232,7 @@ func volumeFor(parts []disk.PartitionStat, path string) (disk.PartitionStat, boo
 	for i, p := range parts {
 		mounts[i] = p.Mountpoint
 	}
-	m := diskspace.LongestMountPoint(path, mounts)
+	m := diskspace.LongestMountPointFor(path, mounts, windowsPaths)
 	if m == "" {
 		return disk.PartitionStat{}, false
 	}
