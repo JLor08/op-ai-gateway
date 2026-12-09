@@ -1914,31 +1914,40 @@ func TestCheckInstalledBinaryWarm(t *testing.T) {
 	})
 }
 
-// TestPrewarmCoversSnapshotRecords: Prewarm hashes a snapshot record's tree
-// into the snapshot cache, so the first start's warm check hits.
-func TestPrewarmCoversSnapshotRecords(t *testing.T) {
+// TestReverifyWarmsSnapshotRecords: Prewarm leaves snapshot records to
+// Reverify, which hashes their trees into the snapshot cache, so the first
+// start's warm check after the prewarm loop's pass hits.
+func TestReverifyWarmsSnapshotRecords(t *testing.T) {
 	e := newLedgerEnv(t)
 	l := e.open(t)
 	rec := writeScriptedPackage(t, e.bins, "j1")
 	installScripted(t, l, rec)
 	n := countSnapshotHashes(t)
 	l.Prewarm(context.Background())
+	if *n != 0 {
+		t.Fatalf("Prewarm hashed %d files of a snapshot record", *n)
+	}
+	entry := filepath.Join(rec.Path, "venv", "bin", "vllm")
+	if inst, err := l.CheckInstalledBinaryWarm(entry); !inst || !errors.Is(err, ErrVerificationCold) {
+		t.Fatalf("after Prewarm only: installed=%v err=%v", inst, err)
+	}
+	l.Reverify(context.Background())
 	if *n == 0 {
-		t.Fatal("Prewarm hashed nothing of the snapshot record")
+		t.Fatal("Reverify hashed nothing of the snapshot record")
 	}
 	*n = 0
-	entry := filepath.Join(rec.Path, "venv", "bin", "vllm")
 	if inst, err := l.CheckInstalledBinaryWarm(entry); !inst || err != nil || *n != 0 {
-		t.Fatalf("after Prewarm: installed=%v err=%v hashes=%d", inst, err, *n)
+		t.Fatalf("after Reverify: installed=%v err=%v hashes=%d", inst, err, *n)
 	}
 	// A cancelled context hashes nothing.
 	later := time.Now().Add(time.Hour)
 	must(t, os.Chtimes(filepath.Join(rec.Path, "venv", "lib.py"), later, later))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+	l.Reverify(ctx)
 	l.Prewarm(ctx)
 	if *n != 0 {
-		t.Fatalf("cancelled Prewarm hashed %d files", *n)
+		t.Fatalf("a cancelled pass hashed %d files", *n)
 	}
 }
 
@@ -2001,11 +2010,19 @@ func TestReverifyReportsChange(t *testing.T) {
 		t.Fatalf("changed tree: %+v %+v", got, got.Verification)
 	}
 
-	// Unchanged state: no signal, but the inventory still follows the
-	// latest check.
+	// An unchanged result: no signal, and nothing new for the inventory
+	// (At still says since when the result holds).
+	_, delivered := in.PendingInstalledPackages()
+	delivered()
 	l.Reverify(context.Background())
 	if signalled(sub) {
 		t.Fatal("an unchanged state was signalled")
+	}
+	if p, _ := in.PendingInstalledPackages(); p != nil {
+		t.Fatalf("an unchanged result re-offered the inventory: %v", *p)
+	}
+	if v := l.Verifications()["j1"]; !v.At.Equal(got.Verification.At) {
+		t.Fatalf("an unchanged result moved At: %v -> %v", got.Verification.At, v.At)
 	}
 
 	rewriteSealed(t, rec.Path, "venv/lib.py", []byte("print(1)\n"))
@@ -2018,11 +2035,10 @@ func TestReverifyReportsChange(t *testing.T) {
 	}
 }
 
-// TestReverifyInventoryFollowsDigestWithoutSignal: a failed tree that keeps
-// changing changes the reported digest without a ledger signal (a signal
-// would wake the prewarm loop, which calls Reverify again), yet the
-// inventory offers the new digest.
-func TestReverifyInventoryFollowsDigestWithoutSignal(t *testing.T) {
+// TestReverifyDigestChangeSignals: a failed tree whose content changes again
+// keeps state and class but changes the recomputed digest: a real change,
+// signalled and offered to the inventory with a new At.
+func TestReverifyDigestChangeSignals(t *testing.T) {
 	e := newLedgerEnv(t)
 	l := e.open(t)
 	rec := writeScriptedPackage(t, e.bins, "j1")
@@ -2030,18 +2046,101 @@ func TestReverifyInventoryFollowsDigestWithoutSignal(t *testing.T) {
 	in := ledgerInstaller(t, e, l, nil)
 	rewriteSealed(t, rec.Path, "venv/lib.py", []byte("one\n"))
 	l.Reverify(context.Background())
-	first := inventoryEntry(t, in, "j1").SnapshotDigest
+	first := inventoryEntry(t, in, "j1")
 	_, delivered := in.PendingInstalledPackages()
 	delivered()
 	sub := l.Subscribe()
 	rewriteSealed(t, rec.Path, "venv/lib.py", []byte("two, longer\n"))
 	l.Reverify(context.Background())
-	if signalled(sub) {
-		t.Fatal("a digest-only change was signalled")
+	if !signalled(sub) {
+		t.Fatal("a digest change was not signalled")
 	}
 	p, _ := in.PendingInstalledPackages()
-	if p == nil || len(*p) != 1 || (*p)[0].SnapshotDigest == first || (*p)[0].SnapshotDigest == "" {
+	if p == nil || len(*p) != 1 {
 		t.Fatalf("inventory after a digest change = %v", p)
+	}
+	got := (*p)[0]
+	if got.SnapshotDigest == first.SnapshotDigest || got.SnapshotDigest == "" || got.Verification.Class != "file changed" ||
+		!got.Verification.At.After(first.Verification.At) {
+		t.Fatalf("after a digest change: %+v %+v (before %+v)", got, got.Verification, first.Verification)
+	}
+}
+
+// TestRepeatedVerifiesChangeNothing: verifications that confirm the stored
+// result, through Reverify or a start's VerifyInstalledBinary (which the
+// binary inventory's rescans call too), neither signal nor make the
+// inventory resend, and keep At; a real change does both.
+func TestRepeatedVerifiesChangeNothing(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	installScripted(t, l, rec)
+	in := ledgerInstaller(t, e, l, nil)
+	entry := filepath.Join(rec.Path, "venv", "bin", "vllm")
+	l.Reverify(context.Background())
+	at := l.Verifications()["j1"].At
+	gen := l.VerificationGen()
+	_, delivered := in.PendingInstalledPackages()
+	delivered()
+	sub := l.Subscribe()
+	quiet := func(what string) {
+		t.Helper()
+		if signalled(sub) {
+			t.Fatalf("%s: signalled", what)
+		}
+		if p, _ := in.PendingInstalledPackages(); p != nil {
+			t.Fatalf("%s: inventory re-offered", what)
+		}
+		if v := l.Verifications()["j1"]; !v.At.Equal(at) || l.VerificationGen() != gen {
+			t.Fatalf("%s: At %v -> %v, gen %d -> %d", what, at, v.At, gen, l.VerificationGen())
+		}
+	}
+	for i := 0; i < 2; i++ {
+		time.Sleep(2 * time.Millisecond) // a later check time
+		l.Reverify(context.Background())
+		quiet("ok Reverify")
+		if inst, err := l.VerifyInstalledBinary(entry); !inst || err != nil {
+			t.Fatalf("installed=%v err=%v", inst, err)
+		}
+		quiet("ok VerifyInstalledBinary")
+	}
+
+	rewriteSealed(t, rec.Path, "venv/lib.py", []byte("print('changed')\n"))
+	if _, err := l.VerifyInstalledBinary(entry); !errors.Is(err, ErrInstalledFileChanged) {
+		t.Fatalf("changed tree: %v", err)
+	}
+	if !signalled(sub) {
+		t.Fatal("ok -> failed by a start was not signalled")
+	}
+	p, delivered := in.PendingInstalledPackages()
+	if p == nil || (*p)[0].Verification.State != VerificationFailed || !(*p)[0].Verification.At.After(at) {
+		t.Fatalf("inventory after a failed start = %v", p)
+	}
+	delivered()
+	at, gen = l.Verifications()["j1"].At, l.VerificationGen()
+	for i := 0; i < 2; i++ {
+		time.Sleep(2 * time.Millisecond)
+		if _, err := l.VerifyInstalledBinary(entry); !errors.Is(err, ErrInstalledFileChanged) {
+			t.Fatalf("changed tree: %v", err)
+		}
+		quiet("failed VerifyInstalledBinary")
+	}
+	// Reverify recomputes the digest the start could not: a change.
+	l.Reverify(context.Background())
+	if !signalled(sub) {
+		t.Fatal("the recomputed digest was not signalled")
+	}
+	_, delivered = in.PendingInstalledPackages()
+	delivered()
+	at, gen = l.Verifications()["j1"].At, l.VerificationGen()
+	for i := 0; i < 2; i++ {
+		time.Sleep(2 * time.Millisecond)
+		l.Reverify(context.Background())
+		quiet("failed Reverify")
+		if _, err := l.VerifyInstalledBinary(entry); !errors.Is(err, ErrInstalledFileChanged) {
+			t.Fatalf("changed tree: %v", err)
+		}
+		quiet("failed VerifyInstalledBinary after Reverify")
 	}
 }
 

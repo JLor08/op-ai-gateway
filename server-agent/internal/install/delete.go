@@ -124,9 +124,9 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 // A foreign file in the package survives, and with it every directory up to
 // the package path. For a snapshot record that fails the delete with
 // install.package_changed and keeps the record. A cancel before step 2
-// reports nothing and changes nothing; once the mark is set the delete completes, because a half-removed
-// package whose record is still listed is worse than either end state.
-// ok=false means cancelled.
+// reports nothing and changes nothing; once the mark is set the delete
+// completes, because a half-removed package whose record is still listed is
+// worse than either end state. ok=false means cancelled.
 //
 // Calling the runtime under installMu cannot deadlock: its event loop takes
 // only the ledger's leaf lock, never an installer lock. A copy waiting for
@@ -178,16 +178,22 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	return done, true
 }
 
-// packageInUse reports whether any file of rec is one of the binaries in
-// inUse. The files of a snapshot record are its snapshot's files and links
-// (what its install script built, not only the archive's files), of any
-// other record its listed files. Paths are compared as the ledger keys them
-// (clean, ASCII-folded only on Windows and macOS), and additionally by file
-// identity (os.SameFile), so a link or an alias spelling of a package file
-// counts as in use too: the check errs toward refusing.
+// packageInUse reports whether a binary in inUse belongs to rec: any path
+// below rec.Path (whether the record lists it or not: a file an install
+// script or anyone else created after the snapshot counts too), or a file of
+// rec by identity. The files of a snapshot record are its snapshot's files
+// and links, of any other record its listed files. Paths are compared as the
+// ledger keys them (clean, ASCII-folded only on Windows and macOS), files
+// additionally by identity (os.SameFile), so a link or an alias spelling of
+// a package file counts as in use too: the check errs toward refusing.
 func packageInUse(rec Record, snap []SnapshotEntry, inUse []string) bool {
 	if len(inUse) == 0 {
 		return false
+	}
+	for _, b := range inUse {
+		if filepath.IsAbs(b) && pathStrictlyWithin(filepath.Clean(b), rec.Path, foldPaths) {
+			return true
+		}
 	}
 	keys, infos := inUseIndex(inUse)
 	rels := make([]string, 0, len(rec.Files)+len(snap))

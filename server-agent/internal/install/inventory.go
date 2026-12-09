@@ -25,9 +25,9 @@ type installedInventory struct {
 	cur []sample.InstalledPackage
 	// dirty: cur must be rebuilt before the next delivery decision.
 	dirty bool
-	// gen is the ledger's VerificationGen cur was built at: a stored
-	// verification result that changed only a digest or a time is not
-	// signalled on sub.
+	// gen is the ledger's VerificationGen cur was built at (every change of a
+	// verification result is also signalled on sub; gen makes the rebuild
+	// independent of that signal).
 	gen      uint64
 	hash     [32]byte
 	sentOnce bool

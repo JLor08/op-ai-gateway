@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -215,16 +216,24 @@ func TestDeleteSnapshotForeignLink(t *testing.T) {
 }
 
 // TestDeleteSnapshotPackageInUse: the in-use rule of a legacy delete holds
-// unchanged for a snapshot package.
+// unchanged for a snapshot package: an entry point the script built counts,
+// and so does any binary below the package path, recorded or not (a file
+// created after the snapshot).
 func TestDeleteSnapshotPackageInUse(t *testing.T) {
 	requireNonRoot(t)
 	src, srv := newFakeSource(t)
 	e := newLedgerEnv(t)
 	led := e.open(t)
 	final := filepath.Join(e.bins, "llama.cpp", "b6100")
+	var mu sync.Mutex
+	inUse := []string{filepath.Join(final, "venv", "bin", "vllm")}
 	opts := scriptOpts(t, led)
 	opts.BinariesDir, opts.ModelsDir = e.bins, e.models
-	opts.BinariesInUse = func() []string { return []string{filepath.Join(final, "venv", "bin", "vllm")} }
+	opts.BinariesInUse = func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), inUse...)
+	}
 	in, _ := newLifecycle(t, opts)
 	unsealOnCleanup(t, final)
 	job := scriptedCopy(t, src, srv, "job-s", opts.Platform, createsVenv)
@@ -239,5 +248,81 @@ func TestDeleteSnapshotPackageInUse(t *testing.T) {
 	}
 	if fi, err := os.Lstat(filepath.Join(final, "venv")); err != nil || fi.Mode().Perm()&0o222 != 0 {
 		t.Fatal("a refused delete unsealed the tree")
+	}
+
+	// A binary created in the tree after the snapshot, running.
+	bin := filepath.Join(final, "venv", "bin")
+	must(t, os.Chmod(bin, 0o755))
+	late := filepath.Join(bin, "late-tool")
+	must(t, os.WriteFile(late, []byte("#!/bin/sh\n"), 0o755))
+	must(t, os.Chmod(bin, 0o555))
+	mu.Lock()
+	inUse = []string{late}
+	mu.Unlock()
+	if r := s.deleteSnapshot(t, "del-2", transfer.PhaseFailed); r.ErrorCode != CodePackageInUse {
+		t.Fatalf("delete with an unrecorded binary in use = %+v", r)
+	}
+	if !exists(late) || !exists(filepath.Join(bin, "vllm")) {
+		t.Fatal("a refused delete removed files")
+	}
+	if _, ok := led.Committed("job-s"); !ok {
+		t.Fatal("a refused delete dropped the record")
+	}
+}
+
+// TestDeleteSnapshotDirReplacedByLink: a recorded directory replaced after
+// the snapshot by a link to an outside directory holding files under the
+// recorded names is foreign: nothing behind the link is touched, the delete
+// fails install.package_changed and the record stays.
+func TestDeleteSnapshotDirReplacedByLink(t *testing.T) {
+	outside := t.TempDir()
+	for _, n := range []string{"vllm", "python"} {
+		must(t, os.WriteFile(filepath.Join(outside, n), []byte("outside "+n), 0o755))
+	}
+	s := installSnapshotPackage(t, createsVenv)
+	must(t, Unseal(s.final))
+	bin := filepath.Join(s.final, "venv", "bin")
+	must(t, os.Chmod(filepath.Join(bin, "vllm"), 0o755))
+	must(t, os.RemoveAll(bin))
+	must(t, os.Symlink(outside, bin))
+	must(t, Seal(s.final))
+
+	if r := s.deleteSnapshot(t, "del-1", transfer.PhaseFailed); r.ErrorCode != CodePackageChanged {
+		t.Fatalf("delete with a linked directory = %+v", r)
+	}
+	for _, n := range []string{"vllm", "python"} {
+		if b, err := os.ReadFile(filepath.Join(outside, n)); err != nil || string(b) != "outside "+n {
+			t.Fatalf("an outside file behind the link was touched: %q %v", b, err)
+		}
+	}
+	if fi, err := os.Lstat(bin); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the planted link was removed: %v %v", fi, err)
+	}
+	if _, ok := s.led.Committed("job-s"); !ok {
+		t.Fatal("the record was dropped")
+	}
+}
+
+// TestDeleteSnapshotLinkReplacedByDir: a recorded link replaced by a
+// non-empty real directory is foreign: it stays with its content, the delete
+// fails install.package_changed and the record stays.
+func TestDeleteSnapshotLinkReplacedByDir(t *testing.T) {
+	s := installSnapshotPackage(t, createsVenv)
+	must(t, Unseal(s.final))
+	link := filepath.Join(s.final, "venv", "bin", "python")
+	must(t, os.Remove(link))
+	must(t, os.MkdirAll(link, 0o755))
+	held := filepath.Join(link, "data.txt")
+	must(t, os.WriteFile(held, []byte("held"), 0o644))
+	must(t, Seal(s.final))
+
+	if r := s.deleteSnapshot(t, "del-1", transfer.PhaseFailed); r.ErrorCode != CodePackageChanged {
+		t.Fatalf("delete with a directory at a link's place = %+v", r)
+	}
+	if b, err := os.ReadFile(held); err != nil || string(b) != "held" {
+		t.Fatalf("the directory's content was not kept: %q %v", b, err)
+	}
+	if _, ok := s.led.Committed("job-s"); !ok {
+		t.Fatal("the record was dropped")
 	}
 }

@@ -1541,22 +1541,16 @@ func sameDirComponents(pa, ra string, pparts, rparts []string) (same bool, err e
 	return true, nil
 }
 
-// Prewarm hashes every committed native BINARY record into its cache so a
-// later start's warm check (CheckInstalledBinaryWarm) hits: a record's archive
-// files into the file cache, a snapshot record's tree, verified against its
-// snapshot, into the snapshot cache. Model records are never hashed here:
-// nothing consults them. Failures are ignored; verification reports them. A
+// Prewarm hashes the archive files of every committed native BINARY record
+// without a snapshot into the file cache, so a later start's warm check
+// (CheckInstalledBinaryWarm) hits. Snapshot records are left to Reverify,
+// which verifies their trees through the snapshot cache and so warms it (the
+// prewarm loop runs both). Model records are never hashed here: nothing
+// consults them. Failures are ignored; verification reports them. A
 // cancelled ctx stops it between files.
 func (l *Ledger) Prewarm(ctx context.Context) {
 	for _, rec := range l.Records() {
-		if rec.Kind != pkgfmt.KindBinary {
-			continue
-		}
-		if rec.SnapshotDigest != "" {
-			if ctx.Err() != nil {
-				return
-			}
-			_ = l.verifySnapshotRecord(ctx, rec, true)
+		if rec.Kind != pkgfmt.KindBinary || rec.SnapshotDigest != "" {
 			continue
 		}
 		for _, f := range rec.Files {
@@ -1601,7 +1595,9 @@ func verificationClass(err error) string {
 // snapshot record: State (VerificationOK or VerificationFailed), the failure
 // Class (verificationClasses or "verification error"; empty when ok), the
 // snapshot Digest recomputed from the tree on disk (empty when the tree could
-// not be read as a snapshot) and the time the check began.
+// not be read as a snapshot) and At, since when this result holds: the
+// beginning of the first check that produced it (a later check with the same
+// state, class and digest keeps it).
 type PackageVerification struct {
 	State  string
 	Class  string
@@ -1609,6 +1605,9 @@ type PackageVerification struct {
 	At     time.Time
 	// recordDigest is the record's SnapshotDigest the result belongs to.
 	recordDigest string
+	// checkedAt is when the last check that stored or confirmed the result
+	// began: a check that began before it is older and is dropped.
+	checkedAt time.Time
 }
 
 // Reverify re-checks every committed native snapshot record against its
@@ -1616,11 +1615,10 @@ type PackageVerification struct {
 // were hashed are read again) and stores each result: state, class and the
 // digest recomputed from the disk (on success the record's own, which the
 // verified tree reproduces exactly; on failure the tree is snapshotted
-// again, through the same cache). A state or class that changed signals the
-// subscribers; a result that differs only in its digest or time does not
-// (a tree being rewritten would otherwise keep waking the prewarm loop,
-// which calls Reverify), it only bumps VerificationGen. Records a delete has
-// marked are skipped. It hashes, so it never runs on the runtime's event
+// again, through the same cache). A result whose state, class or digest
+// changed signals the subscribers; one that confirms the stored result
+// changes nothing (storeVerification). Records a delete has marked are
+// skipped. It hashes, so it never runs on the runtime's event
 // loop. A cancelled ctx stops it inside a tree's walk, storing nothing for
 // that record.
 func (l *Ledger) Reverify(ctx context.Context) {
@@ -1675,8 +1673,11 @@ func (l *Ledger) isDeleting(jobID string) bool {
 // (err nil: ok). With digestKnown, digest is the recomputed digest;
 // otherwise the stored one is kept. Nothing is stored when rec is no longer
 // a committed record with the same snapshot, or a check that began later
-// already stored its result. A changed state or class signals the
-// subscribers (MarkDeleting's contract: what the inventory says changed).
+// already stored or confirmed its result. A result with the stored state,
+// class and digest only confirms it: At (since when it holds) stays, nothing
+// is signalled and VerificationGen stays, so the inventory is not resent for
+// every start, probe or periodic pass. A real change sets At, bumps
+// VerificationGen and signals the subscribers.
 func (l *Ledger) storeVerification(rec Record, at time.Time, err error, digest string, digestKnown bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1684,10 +1685,10 @@ func (l *Ledger) storeVerification(rec Record, at time.Time, err error, digest s
 		return
 	}
 	old, had := l.verif[rec.JobID]
-	if had && at.Before(old.At) {
+	if had && at.Before(old.checkedAt) {
 		return
 	}
-	v := PackageVerification{State: VerificationOK, At: at, recordDigest: rec.SnapshotDigest}
+	v := PackageVerification{State: VerificationOK, At: at, recordDigest: rec.SnapshotDigest, checkedAt: at}
 	if err != nil {
 		v.State, v.Class = VerificationFailed, verificationClass(err)
 	}
@@ -1697,11 +1698,14 @@ func (l *Ledger) storeVerification(rec Record, at time.Time, err error, digest s
 	case had:
 		v.Digest = old.Digest
 	}
+	if had && old.State == v.State && old.Class == v.Class && old.Digest == v.Digest {
+		old.checkedAt = at
+		l.verif[rec.JobID] = old
+		return
+	}
 	l.verif[rec.JobID] = v
 	l.verifGen++
-	if !had || old.State != v.State || old.Class != v.Class {
-		l.notify()
-	}
+	l.notify()
 }
 
 // committedSnapshotLocked reports whether jobID is a committed record whose
@@ -1728,8 +1732,8 @@ func (l *Ledger) Verifications() map[string]PackageVerification {
 	return out
 }
 
-// VerificationGen counts the stored verification results; it changes with
-// every result, signalled or not.
+// VerificationGen counts the changes of the stored verification results
+// (a result that only confirms the stored one is not a change).
 func (l *Ledger) VerificationGen() uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
