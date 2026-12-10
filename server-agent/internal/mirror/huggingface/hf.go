@@ -182,7 +182,12 @@ func (h *handler) serveTree(w http.ResponseWriter, r *http.Request, rt route) {
 		writeError(w, err)
 		return
 	}
-	if next, ok := nextTreeQuery(e.Meta[mirror.MetaLink]); ok {
+	next, ok, err := nextTreeQuery(e.Meta[mirror.MetaLink])
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if ok {
 		w.Header().Set("Link", h.nextLink(r, rt, sha, next))
 	}
 	servePage(w, r, e, body)
@@ -215,23 +220,51 @@ func (h *handler) serveResolve(w http.ResponseWriter, r *http.Request, rt route)
 		writeError(w, err)
 		return
 	}
-	setFileHeaders(w.Header(), sha, fi.etag, size)
-	if _, stored := mirror.StreamEntry(s); stored {
-		// Only a stored blob answers ranges; a download in flight is served
-		// whole.
-		w.Header().Set("Accept-Ranges", "bytes")
-	}
-	mirror.ServeStream(w, r, s)
+	serveFile(w, r, s, sha, fi.etag, size)
 }
+
+// serveFile serves the file stream s with the file headers. Accept-Ranges
+// comes from mirror.ServeStream, which sends it only for a stored blob. When
+// the stream fails before its first byte, the error answer goes without the
+// file headers.
+func serveFile(w http.ResponseWriter, r *http.Request, s mirror.Stream, sha, etag, size string) {
+	// The headers are set before ServeStream: http.ServeContent compares
+	// If-None-Match and If-Range with the ETag already set.
+	setFileHeaders(w.Header(), sha, etag, size)
+	mirror.ServeStream(&fileAnswer{ResponseWriter: w}, r, s)
+}
+
+// fileHeaders are the headers huggingface_hub reads of a file answer.
+var fileHeaders = []string{"X-Repo-Commit", "ETag", "X-Linked-Etag", "X-Linked-Size"}
 
 // setFileHeaders sets what huggingface_hub reads of a file answer: the
 // commit, the published hash as ETag and the size.
 func setFileHeaders(hd http.Header, sha, etag, size string) {
-	hd.Set("X-Repo-Commit", sha)
-	hd.Set("ETag", `"`+etag+`"`)
-	hd.Set("X-Linked-Etag", `"`+etag+`"`)
-	hd.Set("X-Linked-Size", size)
+	hd.Set(fileHeaders[0], sha)
+	hd.Set(fileHeaders[1], `"`+etag+`"`)
+	hd.Set(fileHeaders[2], `"`+etag+`"`)
+	hd.Set(fileHeaders[3], size)
 }
+
+// fileAnswer drops the file headers from an error answer (status >= 400),
+// so a client never takes an error for a file at that commit.
+type fileAnswer struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (f *fileAnswer) WriteHeader(code int) {
+	if !f.wrote && code >= http.StatusBadRequest {
+		for _, k := range fileHeaders {
+			f.Header().Del(k)
+		}
+	}
+	f.wrote = true
+	f.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer (Flush).
+func (f *fileAnswer) Unwrap() http.ResponseWriter { return f.ResponseWriter }
 
 // errNoCommit: the revision document names no commit id.
 var errNoCommit = fmt.Errorf("%w: revision document without a commit id", mirror.ErrUpstream)
@@ -272,9 +305,11 @@ func servePage(w http.ResponseWriter, r *http.Request, e store.Entry, body []byt
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
 }
 
-// writeError answers err. An upstream 401, 403 or 404 keeps its status and
-// the hub's X-Error-Code and X-Error-Message, which huggingface_hub turns
-// into GatedRepoError, RepositoryNotFoundError and the like.
+// writeError answers err. An upstream 401, 403 or 404 of the hub itself
+// keeps its status and the hub's X-Error-Code and X-Error-Message, which
+// huggingface_hub turns into GatedRepoError, RepositoryNotFoundError and the
+// like. The same status from a redirect host (a CDN refusing an expired
+// signed URL) is not the hub's answer: it stays 502 mirror.upstream_failed.
 //
 // The X-Error-Message passthrough is the one place upstream text reaches an
 // answer: only the client's answer, cut by the fetcher to 256 bytes of
@@ -282,13 +317,19 @@ func servePage(w http.ResponseWriter, r *http.Request, e store.Entry, body []byt
 func writeError(w http.ResponseWriter, err error) {
 	var se *mirror.StatusError
 	switch {
-	case errors.As(err, &se) && (se.Status == http.StatusUnauthorized || se.Status == http.StatusForbidden || se.Status == http.StatusNotFound):
+	case errors.As(err, &se) && !se.OffBase && hubStatus(se.Status):
 		writeHubError(w, se.Status, se.Header.Get(headerErrorCode), se.Header.Get(headerErrorMessage))
 	case errors.Is(err, errEntryNotFound):
 		writeHubError(w, http.StatusNotFound, "EntryNotFound", "Entry not found")
 	default:
 		mirror.WriteError(w, err)
 	}
+}
+
+// hubStatus reports whether status is one the hub's error answer is passed
+// through with: 401, 403 or 404.
+func hubStatus(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound
 }
 
 // writeHubError answers status the way the hub does: the error headers when

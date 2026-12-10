@@ -31,11 +31,11 @@ import (
 const mirrorSetupStatePath = "/etc/op-ai-mirror/state.json"
 
 // newMirrorService builds the storage-side mirror (mirror_dir): the pypi,
-// files and huggingface adapters, the prefill runner with the operator's uv, and peer TLS that
-// verifies another storage listener against the agent's live trust roots
-// (the service keeps one config per server name, so it must follow a CA
-// rotation by itself). The effective internet switch is combined with the
-// document's flag inside the service.
+// files and huggingface adapters, the prefill runner with the operator's
+// uv, and peer TLS that verifies another storage listener against the
+// agent's live trust roots (the service keeps one config per server name,
+// so it must follow a CA rotation by itself). The effective internet switch
+// is combined with the document's flag inside the service.
 func newMirrorService(cfg config.Config, roots *trust.Store) (*serve.Service, error) {
 	return serve.New(serve.Options{
 		Dir:           cfg.MirrorDir,

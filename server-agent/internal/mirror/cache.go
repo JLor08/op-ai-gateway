@@ -171,6 +171,18 @@ func (c *Cache) get(ctx context.Context, src Source, key, upstreamURL string, h 
 	return resp, nil
 }
 
+// statusError is the StatusError of a non-200 answer to a request for src,
+// marked OffBase when an upstream answer came from another host than the
+// base host (a peer's answer is relayed as the peer gave it).
+func (c *Cache) statusError(src Source, resp *http.Response) *StatusError {
+	se := newStatusError(resp)
+	if c.peer == nil {
+		base, err := src.BaseHost()
+		se.OffBase = err != nil || offBase(resp, base)
+	}
+	return se
+}
+
 // Artifact is ArtifactChecked with a SHA-256 check; an empty expectSHA256 is
 // ErrIntegrityUnknown.
 func (c *Cache) Artifact(ctx context.Context, src Source, key, upstreamURL, expectSHA256 string, origin store.Origin) (Stream, error) {
@@ -439,7 +451,7 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 	body := newIdleBody(ctx, resp.Body)
 	defer body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, newStatusError(resp)
+		return nil, c.statusError(src, resp)
 	}
 	if err := c.planCommit(fl, resp); err != nil {
 		return nil, err
@@ -762,7 +774,7 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 		e, err := c.putMeta(src.Name, key, stale, meta, old.Origin)
 		return e, stale, err
 	case resp.StatusCode != http.StatusOK:
-		return store.Entry{}, nil, newStatusError(resp)
+		return store.Entry{}, nil, c.statusError(src, resp)
 	}
 	raw, err := io.ReadAll(io.LimitReader(body, maxMetaBytes+1))
 	if err != nil {
@@ -934,6 +946,37 @@ func (s *tailStream) Read(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+// skipTo positions s at byte n of the download, waiting until n bytes have
+// been written. It fails with the flight's error, or ctx's when it ends
+// first.
+func (s *tailStream) skipTo(n int64) error {
+	for {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		fl := s.fl
+		fl.mu.Lock()
+		written, done, err, ch := fl.written, fl.done, fl.err, fl.changed
+		fl.mu.Unlock()
+		switch {
+		case done && err != nil:
+			return err
+		case written >= n:
+			if _, err := s.f.Seek(n, io.SeekStart); err != nil {
+				return err
+			}
+			s.off = n
+			return nil
+		case done:
+			return io.ErrUnexpectedEOF // shorter than n: never a clean answer
+		}
+		select {
+		case <-ch:
+		case <-s.ctx.Done():
+		}
+	}
 }
 
 // Close closes the reader and releases its reference on the flight. Only the

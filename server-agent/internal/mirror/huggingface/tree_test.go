@@ -87,12 +87,17 @@ func TestNextLinkParsing(t *testing.T) {
 		`<https://other.example/x?cursor=z&secret=1>; rel=next`:                                                            "cursor=z&expand=false&recursive=false",
 		`<https://h/x?cursor=p>; rel="prev", <https://h/x?cursor=n>; rel="next"`:                                           "cursor=n&expand=false&recursive=false",
 		`<https://h/x?cursor=p>; rel="prev"`:                                                                               "",
-		`<https://h/x?limit=0&cursor=n>; rel="next"`:                                                                       "",
-		``: "",
+		`<https://h/x?limit=0&cursor=n>; rel="next"`:                                                                       "error",
+		`<https://h/x?cursor=` + strings.Repeat("c", 513) + `>; rel="next"`:                                                "error",
+		`<%zz>; rel="next"`: "error",
+		``:                  "",
 	} {
-		q, ok := nextTreeQuery(link)
+		q, ok, err := nextTreeQuery(link)
 		got := ""
-		if ok {
+		switch {
+		case err != nil:
+			got = "error"
+		case ok:
 			got = q.Encode()
 		}
 		if got != want {

@@ -149,9 +149,17 @@ func (f *Fetcher) Get(ctx context.Context, src Source, rawURL string, h http.Hea
 	}
 	if resp.StatusCode >= 500 {
 		_ = resp.Body.Close()
-		return nil, newStatusError(resp)
+		se := newStatusError(resp)
+		se.OffBase = offBase(resp, base)
+		return nil, se
 	}
 	return resp, nil
+}
+
+// offBase reports whether resp was answered by a host other than base (the
+// normalized base host): the last hop of a followed redirect.
+func offBase(resp *http.Response, base string) bool {
+	return resp.Request != nil && resp.Request.URL != nil && normalizeHost(resp.Request.URL.Host) != base
 }
 
 // redirectHostMatches reports whether the allowed host pattern matches host
@@ -240,10 +248,14 @@ func (f *Fetcher) refused(src Source, u *url.URL) {
 //
 // Header holds only the upstream's X-Error-Code and X-Error-Message, each cut
 // to 256 bytes of printable ASCII, so an adapter can pass the native error
-// reason of the upstream on to its client.
+// reason of the upstream on to its client. OffBase is set when the answer
+// came from a host other than the source's base host (a redirect target such
+// as a CDN), whose status is not the upstream's own answer; it is never set
+// for a peer's answer.
 type StatusError struct {
-	Status int
-	Header http.Header
+	Status  int
+	Header  http.Header
+	OffBase bool
 }
 
 // maxErrHeader bounds a passed-through upstream error header value.

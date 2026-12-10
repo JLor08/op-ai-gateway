@@ -41,11 +41,24 @@ const (
 	nextLink = `<https://huggingface.co/api/models/org/m/tree/%s?recursive=False&expand=False&cursor=abc>; rel="next"`
 )
 
-// reply is one canned upstream answer.
+// reply is one canned upstream answer. With gate set, the body sends its
+// first half at once and the rest only after gate is closed.
 type reply struct {
 	status int
 	header http.Header
 	body   []byte
+	gate   chan struct{}
+}
+
+// gatedReader blocks until gate is closed, then reads r.
+type gatedReader struct {
+	gate chan struct{}
+	r    io.Reader
+}
+
+func (g *gatedReader) Read(p []byte) (int, error) {
+	<-g.gate
+	return g.r.Read(p)
 }
 
 // seen is one request the fake upstream received.
@@ -76,6 +89,10 @@ func (u *fakeUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 			resp.Header[h] = v
 		}
 		resp.Body, resp.ContentLength = io.NopCloser(bytes.NewReader(rp.body)), int64(len(rp.body))
+		if rp.gate != nil {
+			half := len(rp.body) / 2
+			resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(rp.body[:half]), &gatedReader{rp.gate, bytes.NewReader(rp.body[half:])}))
+		}
 	}
 	return resp, nil
 }
@@ -675,4 +692,98 @@ func TestBadEndpoint(t *testing.T) {
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+// gateOnHeader is a recorder that opens a gated upstream body once the
+// answer's header is written, so the answer is decided while the download
+// is still in flight.
+type gateOnHeader struct {
+	*httptest.ResponseRecorder
+	once sync.Once
+	gate chan struct{}
+}
+
+func (g *gateOnHeader) WriteHeader(code int) {
+	g.ResponseRecorder.WriteHeader(code)
+	g.once.Do(func() { close(g.gate) })
+}
+
+// TestInFlightGetHasNoAcceptRanges: a GET answered while the file is still
+// downloading carries the file headers but no Accept-Ranges (it would ignore
+// a Range); the stored file then answers ranges.
+func TestInFlightGetHasNoAcceptRanges(t *testing.T) {
+	e := newHFEnv(t)
+	e.repoAt(t, shaA)
+	gate := make(chan struct{})
+	e.up.set(hub+"/org/m/resolve/"+shaA+"/tokenizer.json", reply{status: 200, body: []byte(tokenizerBody), gate: gate})
+	rec := &gateOnHeader{ResponseRecorder: httptest.NewRecorder(), gate: gate}
+	e.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/org/m/resolve/main/tokenizer.json", http.NoBody))
+	if rec.Code != 200 || rec.Body.String() != tokenizerBody || rec.Header().Get("X-Repo-Commit") != shaA {
+		t.Fatalf("in-flight GET %d %v %q", rec.Code, rec.Header(), rec.Body.String())
+	}
+	if got := rec.Header().Get("Accept-Ranges"); got != "" {
+		t.Fatalf("in-flight GET carries Accept-Ranges %q", got)
+	}
+	if a := e.get(t, "org/m/resolve/main/tokenizer.json"); a.header.Get("Accept-Ranges") != "bytes" {
+		t.Fatalf("stored GET headers %v", a.header)
+	}
+}
+
+// failingStream fails its first read.
+type failingStream struct{}
+
+func (failingStream) Read([]byte) (int, error) { return 0, mirror.ErrUpstream }
+func (failingStream) Close() error             { return nil }
+func (failingStream) Size() int64              { return 10 }
+func (failingStream) ContentType() string      { return "" }
+
+// TestFailedStreamDropsFileHeaders: a stream that fails before its first
+// byte is answered as an error without the file headers.
+func TestFailedStreamDropsFileHeaders(t *testing.T) {
+	rec := httptest.NewRecorder()
+	serveFile(rec, httptest.NewRequest(http.MethodGet, "/x", http.NoBody), failingStream{}, shaA, configOID, "10")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status %d", rec.Code)
+	}
+	for _, h := range fileHeaders {
+		if v := rec.Header().Get(h); v != "" {
+			t.Errorf("error answer carries %s: %q", h, v)
+		}
+	}
+}
+
+// TestBadNextLinkIsUpstreamFailure: a page naming a next page that cannot be
+// followed is an upstream failure, never a false EntryNotFound or a listing
+// that silently ends.
+func TestBadNextLinkIsUpstreamFailure(t *testing.T) {
+	e := newHFEnv(t)
+	e.repoAt(t, shaA)
+	e.up.set(hub+"/api/models/org/m/tree/"+shaA+"?expand=false&recursive=false",
+		ok(testdata(t, "tree-page1.json"), "Link", `<https://huggingface.co/x?cursor=`+strings.Repeat("c", 513)+`>; rel="next"`))
+	for _, target := range []string{"org/m/resolve/main/tokenizer.json", "api/models/org/m/tree/main"} {
+		if a := e.get(t, target); a.status != 502 || a.code() != "mirror.upstream_failed" || a.header.Get("X-Error-Code") != "" {
+			t.Errorf("%s: %d %v %s", target, a.status, a.header, a.body)
+		}
+	}
+	// A file on the page itself is still found.
+	if a := e.do(t, http.MethodHead, "org/m/resolve/main/config.json", nil); a.status != 200 {
+		t.Errorf("listed file: %d", a.status)
+	}
+}
+
+// TestRedirectHostRefusalIsNotPassedThrough: a CDN 403 (an expired signed
+// URL) is an upstream failure, not the hub's own 403; a 403 of the hub's
+// resolve answer keeps its error code.
+func TestRedirectHostRefusalIsNotPassedThrough(t *testing.T) {
+	e := newHFEnv(t)
+	e.repoAt(t, shaA)
+	e.up.set(cdnHost+"/repos/ab/cd/"+weightsSHA256+"?X-Amz-Signature=sig", reply{status: 403, header: http.Header{"X-Error-Message": {"Request has expired"}}})
+	a := e.get(t, "org/m/resolve/main/model.safetensors")
+	if a.status != 502 || a.code() != "mirror.upstream_failed" || a.header.Get("X-Error-Message") != "" || a.header.Get("X-Repo-Commit") != "" {
+		t.Fatalf("CDN 403: %d %v %s", a.status, a.header, a.body)
+	}
+	e.up.set(hub+"/org/m/resolve/"+shaA+"/config.json", reply{status: 403, header: http.Header{"X-Error-Code": {"GatedRepo"}}})
+	if a := e.get(t, "org/m/resolve/main/config.json"); a.status != 403 || a.header.Get("X-Error-Code") != "GatedRepo" {
+		t.Fatalf("hub 403: %d %v", a.status, a.header)
+	}
 }

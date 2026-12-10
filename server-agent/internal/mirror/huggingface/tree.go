@@ -159,10 +159,16 @@ func printable(v string) bool {
 	return true
 }
 
+// errBadNextLink: a stored page names a next page whose URL or query is
+// unusable, so the listing cannot be continued.
+var errBadNextLink = fmt.Errorf("%w: tree page names an unusable next page", mirror.ErrUpstream)
+
 // nextTreeQuery returns the tree query of the rel="next" URL of a stored
 // Link header (the upstream's absolute one or a peer's relative one,
-// whatever its host): only the tree parameters are kept.
-func nextTreeQuery(link string) (TreeQuery, bool) {
+// whatever its host): only the tree parameters are kept. found is false
+// when the header names no next page; a next page whose URL or tree
+// parameters do not parse is errBadNextLink.
+func nextTreeQuery(link string) (q TreeQuery, found bool, err error) {
 	for part := range strings.SplitSeq(link, ",") {
 		target, params, ok := strings.Cut(strings.TrimSpace(part), ">")
 		target, isRef := strings.CutPrefix(target, "<")
@@ -171,11 +177,14 @@ func nextTreeQuery(link string) (TreeQuery, bool) {
 		}
 		u, err := url.Parse(target)
 		if err != nil {
-			return TreeQuery{}, false
+			return TreeQuery{}, false, errBadNextLink
 		}
-		return parseTreeQuery(u.Query())
+		if q, ok = parseTreeQuery(u.Query()); !ok {
+			return TreeQuery{}, false, errBadNextLink
+		}
+		return q, true, nil
 	}
-	return TreeQuery{}, false
+	return TreeQuery{}, false, nil
 }
 
 // relNext reports whether Link parameters name rel="next".
@@ -277,7 +286,10 @@ func (h *handler) fileInfo(ctx context.Context, kind, repo, sha, filePath string
 		if found {
 			return te.info()
 		}
-		next, ok := nextTreeQuery(e.Meta[mirror.MetaLink])
+		next, ok, err := nextTreeQuery(e.Meta[mirror.MetaLink])
+		if err != nil {
+			return fileInfo{}, err
+		}
 		if !ok || next == q {
 			break
 		}
