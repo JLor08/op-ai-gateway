@@ -132,6 +132,10 @@ function HFFields({ idPrefix, spec, onChange, t }: Omit<Props, 'type'>) {
           }),
     );
   };
+  // Hints only; the gateway stays the authority. Quiet until a field is set.
+  const includeCount = splitPatterns(d.include).length;
+  const started = [d.repo, d.revision, d.include, d.exclude].some((x) => x.trim() !== '');
+  const includeBad = started && (includeCount < 1 || includeCount > 32);
   return (
     <Stack spacing={1} sx={{ flexGrow: 1 }}>
       <Stack direction="row" spacing={1}>
@@ -163,6 +167,9 @@ function HFFields({ idPrefix, spec, onChange, t }: Omit<Props, 'type'>) {
       <Field
         id={`${idPrefix}-include`}
         label={t.mirrorPrefillInclude}
+        required
+        error={includeBad}
+        helperText={t.mirrorPrefillIncludeHint}
         value={d.include}
         onChange={(e) => update({ include: e.target.value })}
       />
@@ -188,17 +195,25 @@ function FilesFields({ idPrefix, spec, onChange, t }: Omit<Props, 'type'>) {
     const sha256 = n.sha256.trim();
     onChange(url === '' && sha256 === '' ? '' : formatFilesSpec({ url, sha256 }));
   };
+  const url = d.url.trim();
+  const urlBad = url !== '' && !/^https:\/\//i.test(url);
+  const shaBad = d.sha256.trim() !== '' && !/^[0-9a-fA-F]{64}$/.test(d.sha256.trim());
   return (
     <Stack spacing={1} sx={{ flexGrow: 1 }}>
       <Field
         id={`${idPrefix}-url`}
         label={t.mirrorPrefillUrl}
+        required
+        error={urlBad}
+        helperText={urlBad ? t.mirrorPrefillUrlHttps : undefined}
         value={d.url}
         onChange={(e) => update({ url: e.target.value })}
       />
       <Field
         id={`${idPrefix}-sha256`}
         label={t.mirrorPrefillSha256}
+        error={shaBad}
+        helperText={shaBad ? t.mirrorPrefillSha256Invalid : undefined}
         value={d.sha256}
         onChange={(e) => update({ sha256: e.target.value })}
       />
@@ -208,12 +223,18 @@ function FilesFields({ idPrefix, spec, onChange, t }: Omit<Props, 'type'>) {
 
 // Which editor a row gets: by its type, falling back to the plain text field
 // for a pypi (or unknown) type and for a stored spec the structured editor
-// cannot read (it stays editable as text).
+// cannot read (it stays editable as text). Decided once on mount, so typing
+// in the fallback never swaps the editor under the cursor.
 export function PrefillSpecFields(props: Props) {
   const { type, spec } = props;
-  const readable = (parse: (s: string) => unknown) => spec.trim() === '' || parse(spec) !== null;
-  if (type === 'huggingface' && readable(parseHFSpec)) return <HFFields {...props} />;
-  if (type === 'files' && readable(parseFilesSpec)) return <FilesFields {...props} />;
+  const [mode] = useState<'huggingface' | 'files' | 'text'>(() => {
+    const blank = spec.trim() === '';
+    if (type === 'huggingface' && (blank || parseHFSpec(spec) !== null)) return 'huggingface';
+    if (type === 'files' && (blank || parseFilesSpec(spec) !== null)) return 'files';
+    return 'text';
+  });
+  if (mode === 'huggingface') return <HFFields {...props} />;
+  if (mode === 'files') return <FilesFields {...props} />;
   return (
     <Field
       id={`${props.idPrefix}-spec`}

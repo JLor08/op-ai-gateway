@@ -237,13 +237,13 @@ describe('MirrorProfilesSection', () => {
     fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillRevision), {
       target: { value: 'main' },
     });
-    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillInclude), {
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillInclude, { exact: false }), {
       target: { value: '*.json, *.safetensors' },
     });
     fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
     fireEvent.mouseDown(within(dialog).getAllByRole('combobox', { name: t.mirrorColType })[1]);
     fireEvent.click(screen.getByRole('option', { name: 'files' }));
-    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillUrl), {
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillUrl, { exact: false }), {
       target: { value: 'https://github.com/o/r/releases/download/v1/a.bin' },
     });
     fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
@@ -266,7 +266,7 @@ describe('MirrorProfilesSection', () => {
   });
 
   it('surfaces the gateway refusal of an uncovered files entry', async () => {
-    renderIt([], {
+    const api = renderIt([], {
       createMirrorProfile: vi.fn(async () => {
         throw new PortalApiError(
           400,
@@ -279,9 +279,38 @@ describe('MirrorProfilesSection', () => {
     const dialog = screen.getByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'x' } });
     addSource('github', 'files');
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillUrl, { exact: false }), {
+      target: { value: 'https://elsewhere.example.test/a.bin' },
+    });
     fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
     expect(
       await within(dialog).findByText(/files entry 1 is not below a files source/),
     ).toBeInTheDocument();
+    expect(api.createMirrorProfile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prefill: [{ type: 'files', spec: '{"url":"https://elsewhere.example.test/a.bin"}' }],
+      }),
+    );
+  });
+
+  it('resets the spec when the entry type changes', async () => {
+    const api = renderIt([]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorProfileAdd }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'x' } });
+    addSource('pypi');
+    addSource('hf', 'huggingface');
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillSpec), {
+      target: { value: 'numpy' },
+    });
+    fireEvent.mouseDown(within(dialog).getByRole('combobox', { name: t.mirrorColType }));
+    fireEvent.click(screen.getByRole('option', { name: 'huggingface' }));
+    expect(within(dialog).getByLabelText(t.mirrorPrefillRepo)).toHaveValue('');
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.createMirrorProfile).toHaveBeenCalledTimes(1));
+    // The reset row is blank, so it is dropped rather than sent as 'numpy'.
+    expect(api.createMirrorProfile).toHaveBeenCalledWith(expect.objectContaining({ prefill: [] }));
   });
 });

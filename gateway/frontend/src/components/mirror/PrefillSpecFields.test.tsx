@@ -70,7 +70,7 @@ describe('PrefillSpecFields', () => {
     const onChange = vi.fn();
     render(<PrefillSpecFields idPrefix="p" type="huggingface" spec="" onChange={onChange} t={t} />);
     fireEvent.change(screen.getByLabelText(t.mirrorPrefillRepo), { target: { value: 'org/m' } });
-    fireEvent.change(screen.getByLabelText(t.mirrorPrefillInclude), {
+    fireEvent.change(screen.getByLabelText(t.mirrorPrefillInclude, { exact: false }), {
       target: { value: '*.json, *.safetensors' },
     });
     const last = onChange.mock.calls.at(-1)?.[0] as string;
@@ -95,7 +95,7 @@ describe('PrefillSpecFields', () => {
   it('shows the files fields and emits url and sha256', () => {
     const onChange = vi.fn();
     render(<PrefillSpecFields idPrefix="p" type="files" spec="" onChange={onChange} t={t} />);
-    fireEvent.change(screen.getByLabelText(t.mirrorPrefillUrl), {
+    fireEvent.change(screen.getByLabelText(t.mirrorPrefillUrl, { exact: false }), {
       target: { value: 'https://x.test/f.bin' },
     });
     expect(onChange.mock.calls.at(-1)?.[0]).toBe('{"url":"https://x.test/f.bin"}');
@@ -110,5 +110,103 @@ describe('PrefillSpecFields', () => {
     render(<PrefillSpecFields idPrefix="p" type="pypi" spec="numpy" onChange={onChange} t={t} />);
     fireEvent.change(screen.getByLabelText(t.mirrorPrefillSpec), { target: { value: 'torch' } });
     expect(onChange).toHaveBeenCalledWith('torch');
+  });
+
+  it('pre-fills the huggingface editor from a stored spec and edits exclude and repo type', () => {
+    const onChange = vi.fn();
+    const stored =
+      '{"repo":"org/d","repo_type":"dataset","revision":"v1","include":["a","b"],"exclude":["*.bin"]}';
+    render(
+      <PrefillSpecFields idPrefix="p" type="huggingface" spec={stored} onChange={onChange} t={t} />,
+    );
+    expect(screen.getByLabelText(t.mirrorPrefillRepo)).toHaveValue('org/d');
+    expect(screen.getByLabelText(t.mirrorPrefillRevision)).toHaveValue('v1');
+    expect(screen.getByLabelText(t.mirrorPrefillInclude, { exact: false })).toHaveValue('a, b');
+    expect(screen.getByLabelText(t.mirrorPrefillExclude)).toHaveValue('*.bin');
+    expect(screen.getByRole('combobox', { name: t.mirrorPrefillRepoType })).toHaveTextContent(
+      t.mirrorRepoTypeDataset,
+    );
+    fireEvent.change(screen.getByLabelText(t.mirrorPrefillExclude), {
+      target: { value: '*.bin, *.pt' },
+    });
+    expect(JSON.parse(onChange.mock.calls.at(-1)?.[0] as string).exclude).toEqual([
+      '*.bin',
+      '*.pt',
+    ]);
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: t.mirrorPrefillRepoType }));
+    fireEvent.click(screen.getByRole('option', { name: t.mirrorRepoTypeModel }));
+    expect(JSON.parse(onChange.mock.calls.at(-1)?.[0] as string).repo_type).toBe('model');
+  });
+
+  it('pre-fills the files editor from a stored spec', () => {
+    const sha = 'b'.repeat(64);
+    render(
+      <PrefillSpecFields
+        idPrefix="p"
+        type="files"
+        spec={`{"url":"https://x.test/f.bin","sha256":"${sha}"}`}
+        onChange={vi.fn()}
+        t={t}
+      />,
+    );
+    expect(screen.getByLabelText(t.mirrorPrefillUrl, { exact: false })).toHaveValue(
+      'https://x.test/f.bin',
+    );
+    expect(screen.getByLabelText(t.mirrorPrefillSha256)).toHaveValue(sha);
+  });
+
+  it('keeps an unreadable stored spec as text and never swaps the editor while typing', () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <PrefillSpecFields idPrefix="p" type="huggingface" spec="legacy" onChange={onChange} t={t} />,
+    );
+    const input = screen.getByLabelText(t.mirrorPrefillSpec);
+    expect(input).toHaveValue('legacy');
+    // The parent now holds a spec that parses: the text field must stay.
+    rerender(
+      <PrefillSpecFields
+        idPrefix="p"
+        type="huggingface"
+        spec='{"repo":"a"}'
+        onChange={onChange}
+        t={t}
+      />,
+    );
+    expect(screen.getByLabelText(t.mirrorPrefillSpec)).toBe(input);
+    rerender(
+      <PrefillSpecFields idPrefix="p" type="huggingface" spec="" onChange={onChange} t={t} />,
+    );
+    expect(screen.getByLabelText(t.mirrorPrefillSpec)).toBe(input);
+  });
+
+  it('hints include, sha256 and https without blocking input', () => {
+    const onChange = vi.fn();
+    const { unmount } = render(
+      <PrefillSpecFields idPrefix="p" type="huggingface" spec="" onChange={onChange} t={t} />,
+    );
+    const include = screen.getByLabelText(t.mirrorPrefillInclude, { exact: false });
+    expect(include).toBeRequired();
+    expect(include).toHaveAttribute('aria-invalid', 'false');
+    fireEvent.change(screen.getByLabelText(t.mirrorPrefillRepo), { target: { value: 'org/m' } });
+    expect(include).toHaveAttribute('aria-invalid', 'true');
+    fireEvent.change(include, { target: { value: 'a' } });
+    expect(include).toHaveAttribute('aria-invalid', 'false');
+    fireEvent.change(include, {
+      target: { value: Array.from({ length: 33 }, (_, i) => `p${i}`).join(',') },
+    });
+    expect(include).toHaveAttribute('aria-invalid', 'true');
+    unmount();
+
+    render(<PrefillSpecFields idPrefix="p" type="files" spec="" onChange={onChange} t={t} />);
+    fireEvent.change(screen.getByLabelText(t.mirrorPrefillUrl, { exact: false }), {
+      target: { value: 'http://x.test/f' },
+    });
+    expect(screen.getByText(t.mirrorPrefillUrlHttps)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(t.mirrorPrefillSha256), { target: { value: 'zz' } });
+    expect(screen.getByText(t.mirrorPrefillSha256Invalid)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(t.mirrorPrefillSha256), {
+      target: { value: 'A'.repeat(64) },
+    });
+    expect(screen.queryByText(t.mirrorPrefillSha256Invalid)).toBeNull();
   });
 });

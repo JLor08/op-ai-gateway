@@ -145,6 +145,6 @@ describe('MirrorSourcesSection', () => {
     expect(within(dialog).queryByText(t.mirrorUnverifiedTypeNote)).toBeNull();
     fireEvent.mouseDown(within(dialog).getByRole('combobox', { name: t.mirrorColType }));
     fireEvent.click(screen.getByRole('option', { name: 'files' }));
-    expect(within(dialog).getByText(t.mirrorUnverifiedTypeNote)).toBeInTheDocument();
+    expect(within(dialog).getByRole('status')).toHaveTextContent(t.mirrorUnverifiedTypeNote);
   });
 });
