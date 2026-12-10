@@ -5355,7 +5355,8 @@ const de = {
   errorMirrorNotAiServer: 'Der Server hat nicht die KI-Rolle',
   errorMirrorNotStorageServer: 'Der Server hat nicht die Storage-Rolle',
   errorMirrorRequestFailed: 'Die Mirror-Anfrage ist fehlgeschlagen',
-  errorMirrorPrefillTooLarge: 'Der Prefill hat zu viele Dateien gespeichert (höchstens 20 000)',
+  errorMirrorPrefillTooLarge:
+    'Der Prefill hat zu viele Dateien gespeichert (höchstens 20 000 Pfade und 512 KiB Artefaktliste)',
   errorMirrorPrefillStalled: 'Der Prefill kam sechs Stunden lang nicht voran',
   errorMirrorPrefillSuperseded: 'Ein neuerer Prefill hat diesen abgelöst',
   errorMirrorPrefillFailed: 'Der Prefill ist fehlgeschlagen',
@@ -5396,7 +5397,7 @@ const de = {
   mirrorColType: 'Typ',
   mirrorColUpstream: 'Upstream',
   mirrorColServedBy: 'Bedient von',
-  mirrorColSync: 'Sync',
+  mirrorColSync: 'Sync (Phase 5, inaktiv)',
   mirrorColSources: 'Quellen',
   mirrorColTarget: 'Ziel',
   mirrorColPrefill: 'Prefill-Liste',
@@ -5471,6 +5472,7 @@ const de = {
   mirrorStateOutdated: 'Veraltet',
   mirrorStateAbsent: 'Nicht eingerichtet',
   mirrorStateUnknown: 'Unbekannt',
+  mirrorListLoadFailed: (reason: string) => `Liste konnte nicht geladen werden: ${reason}`,
   mirrorStateUserOwned: 'Eigene Benutzerkonfiguration vorhanden',
   mirrorStateHelperOutdated: 'Install-Helfer veraltet',
   mirrorStatePending: 'Ausstehend',
@@ -5510,7 +5512,8 @@ const de = {
   mirrorCacheDeleteBody:
     'Die gespeicherten Einträge werden auf diesem Server gelöscht; sie werden bei Bedarf erneut geladen, solange Internet an ist.',
   mirrorCacheDeletePrefix: 'Präfix (optional)',
-  mirrorCacheDeletePrefixHelp: 'Leer: die ganze Quelle',
+  mirrorCacheDeletePrefixHelp:
+    'Leer: die ganze Quelle. Schlüssel beginnen mit files/<projekt>/ oder simple/<projekt>/, z. B. files/vllm/',
   mirrorCacheDeleteStatus: (a: string, b: string, c: string) =>
     `Löschen in ${a}${b ? ` unter ${b}` : ``}: ${c}`,
   mirrorServerTitle: (a: string) => `Mirror für ${a}`,
@@ -10350,7 +10353,8 @@ const en: PortalMessages = {
   errorMirrorNotAiServer: 'The server does not have the AI role',
   errorMirrorNotStorageServer: 'The server does not have the storage role',
   errorMirrorRequestFailed: 'The mirror request failed',
-  errorMirrorPrefillTooLarge: 'The prefill run stored too many files (at most 20,000)',
+  errorMirrorPrefillTooLarge:
+    'The prefill run stored too many files (at most 20,000 paths and 512 KiB of artifacts)',
   errorMirrorPrefillStalled: 'The prefill run made no progress for six hours',
   errorMirrorPrefillSuperseded: 'A newer prefill run superseded this one',
   errorMirrorPrefillFailed: 'The prefill run failed',
@@ -10389,7 +10393,7 @@ const en: PortalMessages = {
   mirrorColType: 'Type',
   mirrorColUpstream: 'Upstream',
   mirrorColServedBy: 'Served by',
-  mirrorColSync: 'Sync',
+  mirrorColSync: 'Sync (phase 5, inactive)',
   mirrorColSources: 'Sources',
   mirrorColTarget: 'Target',
   mirrorColPrefill: 'Prefill list',
@@ -10462,6 +10466,7 @@ const en: PortalMessages = {
   mirrorStateOutdated: 'Outdated',
   mirrorStateAbsent: 'Not set up',
   mirrorStateUnknown: 'Unknown',
+  mirrorListLoadFailed: (reason: string) => `The list could not be loaded: ${reason}`,
   mirrorStateUserOwned: 'User config present',
   mirrorStateHelperOutdated: 'Install helper outdated',
   mirrorStatePending: 'Pending',
@@ -10501,7 +10506,8 @@ const en: PortalMessages = {
   mirrorCacheDeleteBody:
     'The stored entries are deleted on this server; they are fetched again on demand while internet is on.',
   mirrorCacheDeletePrefix: 'Prefix (optional)',
-  mirrorCacheDeletePrefixHelp: 'Empty: the whole source',
+  mirrorCacheDeletePrefixHelp:
+    'Empty: the whole source. Keys start with files/<project>/ or simple/<project>/, e.g. files/vllm/',
   mirrorCacheDeleteStatus: (a: string, b: string, c: string) =>
     `Delete in ${a}${b ? ` below ${b}` : ``}: ${c}`,
   mirrorServerTitle: (a: string) => `Mirror for ${a}`,

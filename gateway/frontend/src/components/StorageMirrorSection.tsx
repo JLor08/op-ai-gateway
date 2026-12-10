@@ -155,6 +155,7 @@ export function StorageMirrorSection({
   const [busy, setBusy] = useState(false);
   const [allSources, setAllSources] = useState<MirrorSource[]>([]);
   const [profiles, setProfiles] = useState<MirrorProfile[]>([]);
+  const [listError, setListError] = useState('');
   const [deleting, setDeleting] = useState<string | null>(null);
   const [prefix, setPrefix] = useState('');
   const [lastDelete, setLastDelete] = useState<MirrorCacheDelete | null>(null);
@@ -181,22 +182,30 @@ export function StorageMirrorSection({
     api
       .listMirrorProfiles()
       .then((list) => live && setProfiles(list))
-      .catch(() => live && setProfiles([]));
+      .catch((err) => {
+        if (!live) return;
+        setProfiles([]);
+        setListError(t.mirrorListLoadFailed(formatPortalError(err, t)));
+      });
     return () => {
       live = false;
     };
-  }, [api, canManage]);
+  }, [api, canManage, t]);
   useEffect(() => {
     if (!isSystemAdmin) return;
     let live = true;
     api
       .listMirrorSources()
       .then((list) => live && setAllSources(list))
-      .catch(() => live && setAllSources([]));
+      .catch((err) => {
+        if (!live) return;
+        setAllSources([]);
+        setListError(t.mirrorListLoadFailed(formatPortalError(err, t)));
+      });
     return () => {
       live = false;
     };
-  }, [api, isSystemAdmin]);
+  }, [api, isSystemAdmin, t]);
 
   const save = async () => {
     if (!edit) return;
@@ -286,6 +295,7 @@ export function StorageMirrorSection({
     >
       <Stack spacing={2}>
         {error && <Alert severity="error">{error}</Alert>}
+        {listError && <Alert severity="error">{listError}</Alert>}
         {!agent.declared && <Alert severity="info">{t.mirrorStorageNotDeclared}</Alert>}
         {agent.declared && !agent.listening && (
           <Alert severity="warning">{t.mirrorStorageNotListening}</Alert>

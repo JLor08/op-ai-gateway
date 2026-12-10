@@ -130,6 +130,17 @@ describe('StorageMirrorSection', () => {
     expect(api.listMirrorSources).not.toHaveBeenCalled();
   });
 
+  it('shows an error when the source or profile list fails to load', async () => {
+    renderIt(mirror({ can_manage: true }), true, {
+      listMirrorSources: vi.fn(async () => {
+        throw new Error('sources down');
+      }),
+    });
+    expect(await screen.findByText(/sources down/)).toHaveTextContent(
+      t.mirrorListLoadFailed('').trim(),
+    );
+  });
+
   it('lets a manager delete a cache prefix, and run the prefill of a profile with a served source', async () => {
     const api = renderIt(mirror({ can_manage: true }));
     fireEvent.click(await screen.findByRole('button', { name: t.mirrorCacheDelete('pypi') }));

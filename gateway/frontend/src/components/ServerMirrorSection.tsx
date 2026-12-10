@@ -63,6 +63,7 @@ export function ServerMirrorSection({
   const [mirror, setMirror] = useState<ServerMirror | null>(null);
   const [error, setError] = useState('');
   const [profiles, setProfiles] = useState<MirrorProfile[]>([]);
+  const [listError, setListError] = useState('');
   const [profileId, setProfileId] = useState('');
   const [containers, setContainers] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -94,11 +95,15 @@ export function ServerMirrorSection({
     api
       .listMirrorProfiles()
       .then((list) => live && setProfiles(list))
-      .catch(() => live && setProfiles([]));
+      .catch((err) => {
+        if (!live) return;
+        setProfiles([]);
+        setListError(t.mirrorListLoadFailed(formatPortalError(err, t)));
+      });
     return () => {
       live = false;
     };
-  }, [api, isSystemAdmin]);
+  }, [api, isSystemAdmin, t]);
 
   const save = async () => {
     setBusy(true);
@@ -151,6 +156,7 @@ export function ServerMirrorSection({
     <Panel titleId="server-mirror-heading" title={t.mirrorServerTitle(server.name)}>
       <Stack spacing={2}>
         {error && <Alert severity="error">{error}</Alert>}
+        {listError && <Alert severity="error">{listError}</Alert>}
         {notice && (
           <Alert severity="success" onClose={() => setNotice('')}>
             {notice}
@@ -210,7 +216,7 @@ export function ServerMirrorSection({
           <Typography variant="body2">{t.mirrorServerKeyHeld}:</Typography>
           <StatusChip
             status={client?.key_held ? 'active' : 'standby'}
-            label={client?.key_held ? t.mirrorYes : t.mirrorNo}
+            label={client ? (client.key_held ? t.mirrorYes : t.mirrorNo) : t.mirrorStateUnknown}
           />
           {mirror.key_created_at && (
             <Typography variant="body2" color="text.secondary">

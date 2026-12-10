@@ -175,6 +175,22 @@ describe('ServerMirrorSection', () => {
     expect(api.listMirrorProfiles).not.toHaveBeenCalled();
   });
 
+  it('shows the read key as unknown while the agent never reported', async () => {
+    renderIt(mirror({ client: null }));
+    await screen.findByTestId('server-mirror-assignment');
+    expect(screen.getByText(t.mirrorStateUnknown)).toBeInTheDocument();
+    expect(screen.queryByText(t.mirrorNo)).toBeNull();
+  });
+
+  it('shows an error when the profile list fails to load', async () => {
+    renderIt(mirror(), true, {
+      listMirrorProfiles: vi.fn(async () => {
+        throw new Error('boom');
+      }),
+    });
+    expect(await screen.findByText(/boom/)).toHaveTextContent(t.mirrorListLoadFailed('').trim());
+  });
+
   it('lets an admin assign a profile and rotate the key', async () => {
     const api = renderIt(mirror(), true);
     await waitFor(() => expect(api.listMirrorProfiles).toHaveBeenCalled());
