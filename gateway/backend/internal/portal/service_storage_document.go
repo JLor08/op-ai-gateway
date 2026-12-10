@@ -58,6 +58,11 @@ const AgentFeatureMirrorServe = "mirror_serve"
 // the mirror forwarder (mirror_client on).
 const AgentFeatureMirrorClient = "mirror_client"
 
+// AgentFeatureMirrorCacheList is the feature a storage agent declares when it
+// answers cache list requests (since agent 0.31.0); an older one is never
+// handed a list.
+const AgentFeatureMirrorCacheList = "mirror_cache_list"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent
@@ -399,6 +404,10 @@ type storageRuntime struct {
 	// hfListings are the Hugging Face list requests and their results by
 	// request id, kept for hfListingTTL (service_storage_hf.go). Guarded by mu.
 	hfListings map[string]*hfListing
+	// cacheListings are the mirror cache list requests and their answers by
+	// id, kept for mirrorCacheListTTL (service_mirror_cache_list.go).
+	// Guarded by mu.
+	cacheListings map[string]*mirrorCacheListing
 }
 
 // StorageCaps is the storage-role capability document an agent reports in its
@@ -963,6 +972,7 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 	s.pruneUploadChunks(running)
 	s.releaseAllQueuedStorageJobs(ctx, jobs)
 	s.pruneHFListings()
+	s.pruneMirrorCacheListings()
 }
 
 // sweepVerdict decides whether the sweeper fails an active job, and how. An

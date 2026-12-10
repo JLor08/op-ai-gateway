@@ -123,6 +123,8 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 		s.handleStorageMirror(w, r, token, serverID)
 	case len(parts) == 3 && parts[1] == "mirror" && parts[2] == "cache-deletes":
 		s.handleStorageMirrorCacheDeletes(w, r, token, serverID)
+	case len(parts) >= 3 && parts[1] == "mirror" && parts[2] == "cache-listings":
+		s.handleStorageMirrorCacheListings(w, r, token, serverID, parts[3:])
 	case len(parts) >= 2 && parts[1] == "uploads":
 		s.handlePortalStorageUploads(w, r, token, serverID, parts[2:])
 	case len(parts) >= 3 && parts[1] == "hf":

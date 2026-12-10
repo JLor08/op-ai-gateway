@@ -13,10 +13,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"slices"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 // Prefill runs, their fan-out fills and cache deletes (Ruling 12 and 13).
@@ -103,7 +100,7 @@ const (
 	// maxMirrorPrefillRunsListed is how many runs MirrorPrefillRuns lists.
 	maxMirrorPrefillRunsListed = 20
 	// maxMirrorCachePrefixBytes bounds a cache delete's key prefix.
-	maxMirrorCachePrefixBytes = 1024
+	maxMirrorCachePrefixBytes = mirrorCacheKeyMaxBytes
 )
 
 // isTerminalMirrorFill reports done or failed.
@@ -499,7 +496,12 @@ func mirrorPrefillRunDTO(run routing.MirrorPrefillRun, view mirrorServerView) Mi
 // returned (the agent repeats a terminal outcome while the entry stays in its
 // document). The active runs are reconciled afterwards.
 func (s *Service) recordMirrorReport(ctx context.Context, serverID string, rep *AgentMirrorReport) error {
-	if rep == nil || (len(rep.Prefill) == 0 && len(rep.Fills) == 0 && len(rep.CacheDeletes) == 0) {
+	if rep == nil {
+		return nil
+	}
+	// Cache listings live in memory only: no prefill lock, no store.
+	s.recordMirrorCacheListResults(serverID, rep.CacheLists)
+	if len(rep.Prefill) == 0 && len(rep.Fills) == 0 && len(rep.CacheDeletes) == 0 {
 		return nil
 	}
 	notify := map[string]bool{}
@@ -1204,7 +1206,7 @@ func (s *Service) failOpenFills(ctx context.Context, run *routing.MirrorPrefillR
 // travels in the server's document until the agent reports it done or
 // failed, or fails mirror.delete_stalled when the agent has not reported on
 // it for mirrorPrefillStallAfter after its document carried it.
-func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID, source, prefix string) (MirrorCacheDeleteDTO, error) {
+func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID, source, prefix string, exact bool) (MirrorCacheDeleteDTO, error) {
 	srv, err := s.authorizeStorageManage(ctx, p, serverID)
 	if err != nil {
 		return MirrorCacheDeleteDTO{}, err
@@ -1212,25 +1214,17 @@ func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID,
 	if !validMirrorSourceName(source) {
 		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: source %q", ErrMirrorConfigInvalid, source)
 	}
-	if len(prefix) > maxMirrorCachePrefixBytes || !utf8.ValidString(prefix) || strings.ContainsFunc(prefix, unicode.IsControl) {
+	if !validMirrorCacheText(prefix) {
 		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: prefix too long or not printable text", ErrMirrorConfigInvalid)
 	}
-	// Only a server that runs the mirror and serves some source carries a
-	// storage.mirror section, so only it can perform the delete: anything
-	// else would sit in a document no agent acts on. The source itself need
-	// not be served or still exist: the agent deletes a left-over cache too.
-	if s.agentLacks(srv.ID, AgentFeatureMirrorServe) {
-		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: the agent of %s does not serve the mirror", ErrMirrorConfigInvalid, srv.Name)
+	if exact && prefix == "" {
+		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: an exact delete names one key", ErrMirrorConfigInvalid)
 	}
-	st, err := s.loadMirrorState(ctx)
-	if err != nil {
+	if err := s.checkMirrorCacheServer(ctx, srv); err != nil {
 		return MirrorCacheDeleteDTO{}, err
 	}
-	if set, _ := st.settingsOf(srv.ID); len(set.Sources) == 0 {
-		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: %s serves no mirror source", ErrMirrorConfigInvalid, srv.Name)
-	}
 	d := routing.MirrorCacheDelete{
-		ID: "mcdl_" + compactRandomHex(16), ServerID: srv.ID, SourceName: source, Prefix: prefix,
+		ID: "mcdl_" + compactRandomHex(16), ServerID: srv.ID, SourceName: source, Prefix: prefix, Exact: exact,
 		State: routing.MirrorCacheDeleteQueued, CreatedAt: s.clock().UTC(),
 	}
 	if err := s.routes.CreateMirrorCacheDelete(ctx, d); err != nil {
@@ -1240,6 +1234,6 @@ func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID,
 	// Records its delivery (stampMirrorDelivery).
 	s.reconcileMirrorPrefill(ctx)
 	return MirrorCacheDeleteDTO{
-		ID: d.ID, ServerID: d.ServerID, Source: d.SourceName, Prefix: d.Prefix, State: d.State, CreatedAt: d.CreatedAt,
+		ID: d.ID, ServerID: d.ServerID, Source: d.SourceName, Prefix: d.Prefix, Exact: d.Exact, State: d.State, CreatedAt: d.CreatedAt,
 	}, nil
 }

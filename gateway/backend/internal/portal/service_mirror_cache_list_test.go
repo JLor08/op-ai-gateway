@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"op-ai-gateway/internal/routing"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// cacheListFixture is a prefill fixture whose server st serves source a and
+// whose agent declares mirror_cache_list.
+type cacheListFixture struct {
+	*prefillFixture
+}
+
+func newCacheListFixture(t *testing.T) cacheListFixture {
+	t.Helper()
+	m := cacheListFixture{newPrefillFixture(t)}
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorCacheList}
+	return m
+}
+
+func (m cacheListFixture) request(t *testing.T, serverID string) MirrorCacheListingDTO {
+	t.Helper()
+	dto, err := m.svc.RequestMirrorCacheListing(m.e.ctx, m.stCM, serverID, MirrorCacheListRequest{Source: "a", Prefix: "files/"})
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	return dto
+}
+
+func cacheListIDs(sec *AgentMirrorServeSectionDTO) []string {
+	out := []string{}
+	if sec != nil {
+		for _, l := range sec.CacheLists {
+			out = append(out, l.ID)
+		}
+	}
+	return out
+}
+
+func cacheListEntry(key string) AgentMirrorCacheEntryDTO {
+	return AgentMirrorCacheEntryDTO{Key: key, Size: 10, Kind: "artifact", Origin: "on_demand", FetchedAt: time.Unix(100, 0).UTC(), LastAccess: time.Unix(200, 0).UTC()}
+}
+
+func TestCacheListingRoundTrip(t *testing.T) {
+	m := newCacheListFixture(t)
+	m.notified = nil
+	dto := m.request(t, m.st.ID)
+	if dto.State != MirrorCacheListPending || dto.Source != "a" || dto.Prefix != "files/" || len(dto.Entries) != 0 || dto.ID == "" {
+		t.Fatalf("request = %+v", dto)
+	}
+	if !slices.Equal(m.notified, []string{m.st.ID}) {
+		t.Fatalf("notified %v", m.notified)
+	}
+	sec := m.serveSection(t, m.st.ID)
+	if len(sec.CacheLists) != 1 || sec.CacheLists[0] != (AgentMirrorCacheListDTO{ID: dto.ID, Source: "a", Prefix: "files/", Limit: 100}) {
+		t.Fatalf("document lists = %+v", sec.CacheLists)
+	}
+	m.notified = nil
+	m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{
+		ID: dto.ID, State: "done", Entries: []AgentMirrorCacheEntryDTO{cacheListEntry("files/a"), cacheListEntry("files/b")}, Next: "files/b", Matched: 5,
+	}}})
+	if !slices.Equal(m.notified, []string{m.st.ID}) || len(m.serveSection(t, m.st.ID).CacheLists) != 0 {
+		t.Fatalf("answered list: notified %v, still in the document", m.notified)
+	}
+	got, err := m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, dto.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != MirrorCacheListReady || len(got.Entries) != 2 || got.Entries[1].Key != "files/b" || got.Next != "files/b" || got.Matched != 5 || got.Entries[0].Origin != "on_demand" {
+		t.Fatalf("listing = %+v", got)
+	}
+	// A repeated result is ignored.
+	m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{ID: dto.ID, State: "failed", Code: "mirror.x"}}})
+	if again, _ := m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, dto.ID); again.State != MirrorCacheListReady {
+		t.Fatalf("a repeat changed the listing: %+v", again)
+	}
+}
+
+func TestCacheListingViewerAllowed(t *testing.T) {
+	m := newCacheListFixture(t)
+	e := m.e
+	e.svc.settings = NewMemorySystemSettings()
+	e.createUser("usr_viewer", "user")
+	e.mustAddMembers(m.system, m.sg.ID, "usr_viewer")
+	rg := e.mustCreateResourceGroup(routing.ResourceGroup{
+		ID: "rgrp_cl", Name: "RG_CL", Status: routing.ServerStatusActive,
+		SystemGroupID: m.sg.ID, CreatedAt: e.now, UpdatedAt: e.now,
+	})
+	e.mustLinkResourceGroupAdminGroup(rg.ID, m.ag.ID)
+	e.mustLinkResourceGroupServer(rg.ID, m.st.ID)
+	mustSetProvisioningEnforce(e, true)
+	viewer := token("usr_viewer")
+	req := MirrorCacheListRequest{Source: "a"}
+	if _, err := m.svc.RequestMirrorCacheListing(e.ctx, viewer, m.st.ID, req); err != ErrServerNotFound {
+		t.Fatalf("an unprovisioned caller: %v, want ErrServerNotFound", err)
+	}
+	if err := e.routes.SetResourceGroupStorageProvisions(e.ctx, rg.ID, []routing.ResourceGroupProvision{{Kind: routing.ProvisionKindUser, TargetID: "usr_viewer"}}); err != nil {
+		t.Fatal(err)
+	}
+	dto, err := m.svc.RequestMirrorCacheListing(e.ctx, viewer, m.st.ID, req)
+	if err != nil {
+		t.Fatalf("a viewer: %v", err)
+	}
+	if _, err := m.svc.MirrorCacheListing(e.ctx, viewer, m.st.ID, dto.ID); err != nil {
+		t.Fatalf("a viewer polling: %v", err)
+	}
+	// The viewer cannot delete.
+	if _, err := m.svc.DeleteMirrorCache(e.ctx, viewer, m.st.ID, "a", "", false); err == nil {
+		t.Fatal("a viewer deleted cache entries")
+	}
+	// A caller who cannot see the server, and an unknown server.
+	if _, err := m.svc.RequestMirrorCacheListing(e.ctx, m.stranger, m.st.ID, req); err != ErrServerNotFound {
+		t.Fatalf("stranger: %v, want ErrServerNotFound", err)
+	}
+	if _, err := m.svc.MirrorCacheListing(e.ctx, m.stranger, m.st.ID, dto.ID); err != ErrServerNotFound {
+		t.Fatalf("stranger polling: %v, want ErrServerNotFound", err)
+	}
+	// Another server's listing id is expired for this server.
+	m.features[m.st2.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorCacheList}
+	if _, err := m.svc.MirrorCacheListing(e.ctx, m.system, m.st2.ID, dto.ID); err != ErrMirrorCacheListExpired {
+		t.Fatalf("foreign listing: %v", err)
+	}
+}
+
+func TestCacheListingRefusals(t *testing.T) {
+	m := newCacheListFixture(t)
+	ctx := m.e.ctx
+	req := MirrorCacheListRequest{Source: "a"}
+	// An agent that does not declare mirror_cache_list.
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe}
+	_, err := m.svc.RequestMirrorCacheListing(ctx, m.stCM, m.st.ID, req)
+	wantErr(t, "agent without mirror_cache_list", err, ErrMirrorCacheListUnsupported)
+	// Not serving the mirror at all outranks the missing feature.
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole}
+	_, err = m.svc.RequestMirrorCacheListing(ctx, m.stCM, m.st.ID, req)
+	wantErr(t, "agent without mirror_serve", err, ErrMirrorConfigInvalid)
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorCacheList}
+	// A server serving no source.
+	m.features[m.st2.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorCacheList}
+	_, err = m.svc.RequestMirrorCacheListing(ctx, m.system, m.st2.ID, req)
+	wantErr(t, "server serving nothing", err, ErrMirrorConfigInvalid)
+	// Validation.
+	for name, bad := range map[string]MirrorCacheListRequest{
+		"bad source":    {Source: "Bad Name"},
+		"long prefix":   {Source: "a", Prefix: strings.Repeat("x", 1025)},
+		"control after": {Source: "a", After: "x\ny"},
+		"long after":    {Source: "a", After: strings.Repeat("x", 1025)},
+		"negative":      {Source: "a", Limit: -1},
+		"limit":         {Source: "a", Limit: 201},
+	} {
+		_, err = m.svc.RequestMirrorCacheListing(ctx, m.stCM, m.st.ID, bad)
+		wantErr(t, name, err, ErrMirrorConfigInvalid)
+	}
+	if _, err = m.svc.RequestMirrorCacheListing(ctx, m.stCM, m.st.ID, MirrorCacheListRequest{Source: "a", Prefix: strings.Repeat("x", 1024), Limit: 200}); err != nil {
+		t.Fatalf("prefix of 1024 bytes, limit 200: %v", err)
+	}
+	// The third pending request of a server.
+	m.request(t, m.st.ID)
+	_, err = m.svc.RequestMirrorCacheListing(ctx, m.stCM, m.st.ID, req)
+	wantErr(t, "third pending", err, ErrMirrorCacheListLimit)
+	if n := len(m.serveSection(t, m.st.ID).CacheLists); n != mirrorCacheListMaxPending {
+		t.Fatalf("document carries %d lists, want %d", n, mirrorCacheListMaxPending)
+	}
+	// Answering one makes room again.
+	ids := cacheListIDs(m.serveSection(t, m.st.ID))
+	m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{ID: ids[0], State: "done", Entries: []AgentMirrorCacheEntryDTO{}}}})
+	if _, err = m.svc.RequestMirrorCacheListing(ctx, m.stCM, m.st.ID, req); err != nil {
+		t.Fatalf("after an answer: %v", err)
+	}
+}
+
+func TestCacheListingResultFromOtherServerIgnored(t *testing.T) {
+	m := newCacheListFixture(t)
+	dto := m.request(t, m.st.ID)
+	m.report(t, m.st2.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{ID: dto.ID, State: "done", Entries: []AgentMirrorCacheEntryDTO{cacheListEntry("files/x")}}}})
+	got, err := m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, dto.ID)
+	if err != nil || got.State != MirrorCacheListPending || len(got.Entries) != 0 {
+		t.Fatalf("a foreign result changed the listing: %+v, %v", got, err)
+	}
+	if !slices.Equal(cacheListIDs(m.serveSection(t, m.st.ID)), []string{dto.ID}) {
+		t.Fatal("a foreign result took the request out of the document")
+	}
+	// A result for an id nobody asked is dropped quietly.
+	m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{ID: "mcl_nope", State: "done"}}})
+}
+
+func TestCacheListingExpires(t *testing.T) {
+	m := newCacheListFixture(t)
+	dto := m.request(t, m.st.ID)
+	if len(m.serveSection(t, m.st.ID).CacheLists) != 1 {
+		t.Fatal("the request is not in the document")
+	}
+	m.advance(mirrorCacheListTTL)
+	m.notified = nil
+	_, err := m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, dto.ID)
+	wantErr(t, "expired", err, ErrMirrorCacheListExpired)
+	m.svc.pruneMirrorCacheListings()
+	if !slices.Equal(m.notified, []string{m.st.ID}) {
+		t.Fatalf("the prune notified %v", m.notified)
+	}
+	if n := len(m.serveSection(t, m.st.ID).CacheLists); n != 0 {
+		t.Fatalf("the expired request is still in the document (%d)", n)
+	}
+	// A ready listing lives a full TTL after it arrived.
+	dto = m.request(t, m.st.ID)
+	m.advance(mirrorCacheListTTL - 10*time.Second)
+	m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{ID: dto.ID, State: "done", Entries: []AgentMirrorCacheEntryDTO{cacheListEntry("files/a")}, Matched: 1}}})
+	m.advance(mirrorCacheListTTL - 30*time.Second)
+	if got, err := m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, dto.ID); err != nil || got.State != MirrorCacheListReady {
+		t.Fatalf("a ready listing within its TTL: %+v, %v", got, err)
+	}
+	m.advance(mirrorCacheListTTL)
+	_, err = m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, dto.ID)
+	wantErr(t, "ready listing after its TTL", err, ErrMirrorCacheListExpired)
+}
+
+func TestCacheListingBadResultsFail(t *testing.T) {
+	m := newCacheListFixture(t)
+	long := strings.Repeat("k", 1025)
+	e := cacheListEntry("files/a")
+	badKind := e
+	badKind.Kind = "weird"
+	cases := map[string]AgentMirrorCacheListResult{
+		"unknown state":  {State: "maybe"},
+		"bad key":        {State: "done", Entries: []AgentMirrorCacheEntryDTO{cacheListEntry(long)}, Matched: 1},
+		"empty key":      {State: "done", Entries: []AgentMirrorCacheEntryDTO{cacheListEntry("")}, Matched: 1},
+		"bad kind":       {State: "done", Entries: []AgentMirrorCacheEntryDTO{badKind}, Matched: 1},
+		"bad next":       {State: "done", Next: long},
+		"matched < page": {State: "done", Entries: []AgentMirrorCacheEntryDTO{e}, Matched: 0},
+		"too many":       {State: "done", Entries: make([]AgentMirrorCacheEntryDTO, 3), Matched: 3},
+	}
+	for name, res := range cases {
+		dto, err := m.svc.RequestMirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, MirrorCacheListRequest{Source: "a", Limit: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.ID = dto.ID
+		m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{res}})
+		got, _ := m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, dto.ID)
+		if got.State != MirrorCacheListFailed || got.ErrorCode != "mirror.bad_response" || len(got.Entries) != 0 {
+			t.Fatalf("%s: %+v", name, got)
+		}
+	}
+	// An agent failure keeps its code when it is well-formed.
+	dto := m.request(t, m.st.ID)
+	m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{ID: dto.ID, State: "failed", Code: "mirror.source_unknown"}}})
+	if got, _ := m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, dto.ID); got.State != MirrorCacheListFailed || got.ErrorCode != "mirror.source_unknown" {
+		t.Fatalf("failed result: %+v", got)
+	}
+}
+
+func TestCacheListingAnsweredBounds(t *testing.T) {
+	m := newCacheListFixture(t)
+	var ids []string
+	for range mirrorCacheListMaxAnswered + 2 {
+		dto := m.request(t, m.st.ID)
+		ids = append(ids, dto.ID)
+		m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{ID: dto.ID, State: "done", Entries: []AgentMirrorCacheEntryDTO{}}}})
+	}
+	for i, id := range ids {
+		_, err := m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, id)
+		if want := i >= 2; (err == nil) != want {
+			t.Fatalf("listing %d kept = %v, want %v (the server's own oldest leave first)", i, err == nil, want)
+		}
+	}
+	// The byte budget: answered listings of other servers go oldest first.
+	now := m.tick
+	m.svc.storage.mu.Lock()
+	m.svc.storage.cacheListings = map[string]*mirrorCacheListing{}
+	for i, id := range []string{"mcl_old", "mcl_new"} {
+		m.svc.storage.cacheListings[id] = &mirrorCacheListing{
+			id: id, serverID: m.st2.ID, state: MirrorCacheListReady, bytes: 5 << 20,
+			createdAt: now.Add(time.Duration(i) * time.Second), expiresAt: now.Add(time.Hour),
+		}
+	}
+	m.svc.storage.mu.Unlock()
+	dto := m.request(t, m.st.ID)
+	m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{ID: dto.ID, State: "done", Entries: []AgentMirrorCacheEntryDTO{cacheListEntry("files/a")}, Matched: 1}}})
+	m.svc.storage.mu.Lock()
+	_, oldKept := m.svc.storage.cacheListings["mcl_old"]
+	_, newKept := m.svc.storage.cacheListings["mcl_new"]
+	total := m.svc.mirrorCacheListingBytesLocked()
+	m.svc.storage.mu.Unlock()
+	if oldKept || !newKept || total > mirrorCacheListMaxBytes {
+		t.Fatalf("old kept %v, new kept %v, %d bytes of %d", oldKept, newKept, total, mirrorCacheListMaxBytes)
+	}
+}
+
+// An exact delete names one key: it is stored, travels in the document with
+// exact set, and a prefix delete keeps its shape (exact omitted).
+func TestCacheDeleteExactPassthrough(t *testing.T) {
+	m := newCacheListFixture(t)
+	ctx := m.e.ctx
+	_, err := m.svc.DeleteMirrorCache(ctx, m.stCM, m.st.ID, "a", "", true)
+	wantErr(t, "exact without a key", err, ErrMirrorConfigInvalid)
+	exact, err := m.svc.DeleteMirrorCache(ctx, m.stCM, m.st.ID, "a", "files/x.whl", true)
+	if err != nil || !exact.Exact || exact.Prefix != "files/x.whl" {
+		t.Fatalf("exact delete = %+v, %v", exact, err)
+	}
+	prefix, err := m.svc.DeleteMirrorCache(ctx, m.stCM, m.st.ID, "a", "files/", false)
+	if err != nil || prefix.Exact {
+		t.Fatalf("prefix delete = %+v, %v", prefix, err)
+	}
+	sec := m.serveSection(t, m.st.ID)
+	want := map[string]AgentMirrorCacheDeleteDTO{
+		exact.ID:  {ID: exact.ID, Source: "a", Prefix: "files/x.whl", Exact: true},
+		prefix.ID: {ID: prefix.ID, Source: "a", Prefix: "files/"},
+	}
+	if len(sec.CacheDeletes) != 2 {
+		t.Fatalf("deletes = %+v", sec.CacheDeletes)
+	}
+	for _, d := range sec.CacheDeletes {
+		if d != want[d.ID] {
+			t.Fatalf("document delete = %+v, want %+v", d, want[d.ID])
+		}
+	}
+}

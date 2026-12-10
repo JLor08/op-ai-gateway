@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // mirrorDocFixture is a mirror fixture whose servers have storage listeners
@@ -505,7 +506,8 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 			PeerKey:      "p",
 			Prefill:      []AgentMirrorPrefillRunDTO{{RunID: "r", Target: map[string]string{}, Sources: []AgentMirrorRouteSourceDTO{{Name: "g", Type: "files", Endpoints: []AgentMirrorEndpointDTO{}, Config: map[string]string{"base_url": "https://x"}}}, Entries: []AgentMirrorPrefillEntryDTO{{Index: 0, Type: "pypi", Spec: "x"}}}},
 			Fills:        []AgentMirrorFillDTO{{RunID: "r", Source: "a", Paths: []string{}, Holder: AgentMirrorEndpointDTO{ServerID: "h", Host: "x", Port: 1}}},
-			CacheDeletes: []AgentMirrorCacheDeleteDTO{{ID: "d", Source: "a", Prefix: ""}},
+			CacheDeletes: []AgentMirrorCacheDeleteDTO{{ID: "d", Source: "a", Prefix: ""}, {ID: "e", Source: "a", Prefix: "k", Exact: true}},
+			CacheLists:   []AgentMirrorCacheListDTO{{ID: "l", Source: "a", Prefix: "p", After: "q", Limit: 5}},
 		}},
 		Mirror: &AgentMirrorClientSectionDTO{ReadKey: "k", Sources: []AgentMirrorRouteSourceDTO{{Name: "a", Type: "pypi", Primary: true, Endpoints: []AgentMirrorEndpointDTO{{ServerID: "s", Host: "h", Port: 2, TLS: true, ServerName: "n"}}}}},
 	}
@@ -519,7 +521,8 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 		`"keys":[{"key_sha256":"h","kind":"ai","server_id":"s","sources":["a"]}],"peer_key":"p",` +
 		`"prefill":[{"run_id":"r","target":{},"sources":[{"name":"g","type":"files","primary":false,"endpoints":[],"config":{"base_url":"https://x"}}],"entries":[{"index":0,"type":"pypi","spec":"x"}]}],` +
 		`"fills":[{"run_id":"r","source":"a","paths":[],"holder":{"server_id":"h","host":"x","port":1,"tls":false}}],` +
-		`"cache_deletes":[{"id":"d","source":"a","prefix":""}]}},` +
+		`"cache_deletes":[{"id":"d","source":"a","prefix":""},{"id":"e","source":"a","prefix":"k","exact":true}],` +
+		`"cache_lists":[{"id":"l","source":"a","prefix":"p","after":"q","limit":5}]}},` +
 		`"mirror":{"read_key":"k","container_access":false,"sources":[{"name":"a","type":"pypi","primary":true,` +
 		`"endpoints":[{"server_id":"s","host":"h","port":2,"tls":true,"server_name":"n"}]}]}}`
 	if string(raw) != want {
@@ -529,12 +532,14 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 		Prefill:      []AgentMirrorPrefillResult{{RunID: "r", State: "done", Entries: []AgentMirrorPrefillEntryResult{{Index: 1, State: "failed", Code: "c", Message: "m"}}, Artifacts: []AgentMirrorArtifacts{{Source: "a", Paths: []string{"p"}}}}},
 		Fills:        []AgentMirrorFillResult{{RunID: "r", Source: "a", State: "done", Done: 1}},
 		CacheDeletes: []AgentMirrorCacheDeleteResult{{ID: "d", State: "done", Entries: 2, Bytes: 3}},
+		CacheLists:   []AgentMirrorCacheListResult{{ID: "l", State: "done", Entries: []AgentMirrorCacheEntryDTO{{Key: "k", Size: 1, Kind: "meta", Origin: "sync", FetchedAt: time.Unix(0, 0).UTC(), LastAccess: time.Unix(0, 0).UTC()}}, Next: "k", Matched: 9}},
 	}}
 	raw, _ = json.Marshal(rep)
 	want = `{"jobs":[],"mirror":{"prefill":[{"run_id":"r","state":"done","entries":[{"index":1,"state":"failed","code":"c","message":"m"}],` +
 		`"artifacts":[{"source":"a","holder_server_id":"","paths":["p"]}]}],` +
 		`"fills":[{"run_id":"r","source":"a","state":"done","done":1,"failed":0}],` +
-		`"cache_deletes":[{"id":"d","state":"done","entries":2,"bytes":3}]}}`
+		`"cache_deletes":[{"id":"d","state":"done","entries":2,"bytes":3}],` +
+		`"cache_lists":[{"id":"l","state":"done","entries":[{"key":"k","size":1,"kind":"meta","origin":"sync","fetched_at":"1970-01-01T00:00:00Z","last_access":"1970-01-01T00:00:00Z","unverified":false}],"next":"k","matched":9}]}}`
 	if string(raw) != want {
 		t.Fatalf("report JSON =\n%s\nwant\n%s", raw, want)
 	}

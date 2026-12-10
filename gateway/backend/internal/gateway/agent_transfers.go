@@ -49,6 +49,12 @@ const (
 	// 500) and its artifact groups (one per source and holder).
 	maxTransferReportMirrorEntries   = 500
 	maxTransferReportMirrorArtifacts = 256
+	// The cache list results: the agent answers two lists at a time (it
+	// holds two results of up to 64 KiB in one report), each with at most
+	// 200 entries; keys and the cursor are at most 1024 bytes.
+	maxTransferReportMirrorLists       = 2
+	maxTransferReportMirrorListEntries = 200
+	maxTransferReportMirrorListKey     = 1024
 )
 
 // errAgentTransferReportInvalid marks a report that cannot be decoded or is
@@ -180,11 +186,30 @@ func mirrorReportWithinBounds(m *portal.AgentMirrorReport) bool {
 	if m == nil {
 		return true
 	}
-	if len(m.Prefill) > maxTransferReportMirrorPrefill || len(m.Fills) > maxTransferReportMirrorFills || len(m.CacheDeletes) > maxTransferReportMirrorDeletes {
+	if len(m.Prefill) > maxTransferReportMirrorPrefill || len(m.Fills) > maxTransferReportMirrorFills || len(m.CacheDeletes) > maxTransferReportMirrorDeletes || len(m.CacheLists) > maxTransferReportMirrorLists {
 		return false
+	}
+	for _, res := range m.CacheLists {
+		if !mirrorCacheListResultWithinBounds(res) {
+			return false
+		}
 	}
 	for _, run := range m.Prefill {
 		if len(run.Entries) > maxTransferReportMirrorEntries || len(run.Artifacts) > maxTransferReportMirrorArtifacts {
+			return false
+		}
+	}
+	return true
+}
+
+// mirrorCacheListResultWithinBounds reports whether one cache list result
+// stays within the maxTransferReportMirrorList* bounds.
+func mirrorCacheListResultWithinBounds(res portal.AgentMirrorCacheListResult) bool {
+	if len(res.Entries) > maxTransferReportMirrorListEntries || len(res.Next) > maxTransferReportMirrorListKey {
+		return false
+	}
+	for _, e := range res.Entries {
+		if len(e.Key) > maxTransferReportMirrorListKey {
 			return false
 		}
 	}

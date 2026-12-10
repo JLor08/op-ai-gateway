@@ -417,3 +417,51 @@ func TestValidMirrorClientSetupFlags(t *testing.T) {
 		t.Fatalf("setup = %+v ok=%v", c.Setup, ok)
 	}
 }
+
+// Cache list results: two per report (the agent answers two lists at a time),
+// 200 entries each, keys and the cursor at most 1024 bytes. A report over a
+// bound loses its mirror part only; its jobs are still ingested.
+func TestMirrorReportBoundsCacheLists(t *testing.T) {
+	srv := NewTestServer()
+	fake := &fakePortalTransfers{}
+	srv.Portal = fake
+	ctx := context.Background()
+	report := func(m portal.AgentMirrorReport) (*portal.AgentMirrorReport, int) {
+		t.Helper()
+		raw, _ := json.Marshal(portal.AgentTransferReport{Jobs: []portal.AgentTransferJobReport{{JobID: "job_1", Phase: "running"}}, Mirror: &m})
+		if err := srv.ingestTransferReport(ctx, transfersServerID, raw); err != nil {
+			t.Fatalf("report: %v", err)
+		}
+		last := fake.reports[len(fake.reports)-1]
+		return last.Mirror, len(last.Jobs)
+	}
+	list := func(entries int, key, next string) portal.AgentMirrorCacheListResult {
+		res := portal.AgentMirrorCacheListResult{ID: "mcl_x", State: "done", Next: next, Entries: make([]portal.AgentMirrorCacheEntryDTO, entries)}
+		for i := range res.Entries {
+			res.Entries[i].Key = key
+		}
+		return res
+	}
+	key := strings.Repeat("k", maxTransferReportMirrorListKey)
+	atBounds := portal.AgentMirrorReport{CacheLists: []portal.AgentMirrorCacheListResult{
+		list(maxTransferReportMirrorListEntries, key, key), list(0, "", ""),
+	}}
+	if got, jobs := report(atBounds); got == nil || len(got.CacheLists) != 2 || jobs != 1 {
+		t.Fatalf("the mirror part at its bounds did not reach the portal: %+v (jobs %d)", got, jobs)
+	}
+	over := map[string]portal.AgentMirrorReport{
+		"results": {CacheLists: []portal.AgentMirrorCacheListResult{list(0, "", ""), list(0, "", ""), list(0, "", "")}},
+		"entries": {CacheLists: []portal.AgentMirrorCacheListResult{list(maxTransferReportMirrorListEntries+1, "k", "")}},
+		"key":     {CacheLists: []portal.AgentMirrorCacheListResult{list(1, key+"k", "")}},
+		"next":    {CacheLists: []portal.AgentMirrorCacheListResult{list(1, "k", key+"k")}},
+	}
+	for name, m := range over {
+		got, jobs := report(m)
+		if got != nil {
+			t.Fatalf("%s over its bound: the mirror part reached the portal", name)
+		}
+		if jobs != 1 {
+			t.Fatalf("%s over its bound: the jobs were dropped with it", name)
+		}
+	}
+}

@@ -140,6 +140,9 @@ type AgentMirrorServeSectionDTO struct {
 	Prefill      []AgentMirrorPrefillRunDTO  `json:"prefill"`
 	Fills        []AgentMirrorFillDTO        `json:"fills"`
 	CacheDeletes []AgentMirrorCacheDeleteDTO `json:"cache_deletes"`
+	// CacheLists are the pending cache list requests (outside the work
+	// budget, at most mirrorCacheListMaxPending).
+	CacheLists []AgentMirrorCacheListDTO `json:"cache_lists"`
 }
 
 // AgentMirrorRetentionDTO is the store's retention: Mode keep or lru,
@@ -222,6 +225,20 @@ type AgentMirrorCacheDeleteDTO struct {
 	ID     string `json:"id"`
 	Source string `json:"source"`
 	Prefix string `json:"prefix"`
+	// Exact deletes the one entry whose key is Prefix instead of everything
+	// below it.
+	Exact bool `json:"exact,omitempty"`
+}
+
+// AgentMirrorCacheListDTO asks a storage server to list a source's store
+// entries whose key starts with Prefix and sorts after After, at most Limit
+// (1..200). Mirrors the agent's MirrorCacheList byte for byte.
+type AgentMirrorCacheListDTO struct {
+	ID     string `json:"id"`
+	Source string `json:"source"`
+	Prefix string `json:"prefix"`
+	After  string `json:"after"`
+	Limit  int    `json:"limit"`
 }
 
 // AgentMirrorClientSectionDTO is what an AI server's forwarder routes: its
@@ -239,6 +256,7 @@ type AgentMirrorReport struct {
 	Prefill      []AgentMirrorPrefillResult     `json:"prefill"`
 	Fills        []AgentMirrorFillResult        `json:"fills"`
 	CacheDeletes []AgentMirrorCacheDeleteResult `json:"cache_deletes"`
+	CacheLists   []AgentMirrorCacheListResult   `json:"cache_lists"`
 }
 
 // AgentMirrorPrefillResult is one prefill run's progress or outcome.
@@ -282,6 +300,30 @@ type AgentMirrorCacheDeleteResult struct {
 	State   string `json:"state"`
 	Entries int    `json:"entries"`
 	Bytes   int64  `json:"bytes"`
+}
+
+// AgentMirrorCacheEntryDTO is one store entry of a cache list result.
+type AgentMirrorCacheEntryDTO struct {
+	Key        string    `json:"key"`
+	Size       int64     `json:"size"`
+	Kind       string    `json:"kind"`
+	Origin     string    `json:"origin"`
+	FetchedAt  time.Time `json:"fetched_at"`
+	LastAccess time.Time `json:"last_access"`
+	Unverified bool      `json:"unverified"`
+}
+
+// AgentMirrorCacheListResult is one cache list's outcome: State done or
+// failed (with Code), the entries of the page, Next (the last key when more
+// match, else "") and Matched (all matching entries). One result is at most
+// 64 KiB encoded (the agent's MaxCacheListResultBytes).
+type AgentMirrorCacheListResult struct {
+	ID      string                     `json:"id"`
+	State   string                     `json:"state"`
+	Code    string                     `json:"code,omitempty"`
+	Entries []AgentMirrorCacheEntryDTO `json:"entries"`
+	Next    string                     `json:"next"`
+	Matched int                        `json:"matched"`
 }
 
 // MirrorServerRefDTO names a server in a mirror answer.
@@ -510,6 +552,7 @@ type MirrorCacheDeleteDTO struct {
 	ServerID   string     `json:"server_id"`
 	Source     string     `json:"source"`
 	Prefix     string     `json:"prefix"`
+	Exact      bool       `json:"exact"`
 	State      string     `json:"state"`
 	Entries    int64      `json:"entries"`
 	Bytes      int64      `json:"bytes"`

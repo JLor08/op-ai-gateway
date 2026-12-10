@@ -204,6 +204,7 @@ func (s *Service) mirrorServeSection(ctx context.Context, srv routing.AIServer, 
 		Retention: AgentMirrorRetentionDTO{Mode: routing.MirrorRetentionKeep},
 		Sources:   []AgentMirrorSourceSpecDTO{}, Keys: []AgentMirrorKeyGrantDTO{},
 		Prefill: []AgentMirrorPrefillRunDTO{}, Fills: []AgentMirrorFillDTO{}, CacheDeletes: []AgentMirrorCacheDeleteDTO{},
+		CacheLists: s.pendingMirrorCacheLists(serverID),
 	}
 	set, ok := in.st.settingsOf(serverID)
 	if ok {
@@ -214,7 +215,7 @@ func (s *Service) mirrorServeSection(ctx context.Context, srv routing.AIServer, 
 	if err := s.addMirrorWork(ctx, sec, srv, in); err != nil {
 		return nil, err
 	}
-	if len(served) == 0 && len(sec.Prefill) == 0 && len(sec.Fills) == 0 && len(sec.CacheDeletes) == 0 {
+	if len(served) == 0 && len(sec.Prefill) == 0 && len(sec.Fills) == 0 && len(sec.CacheDeletes) == 0 && len(sec.CacheLists) == 0 {
 		return nil, nil
 	}
 	for _, id := range in.st.identities {
@@ -461,7 +462,7 @@ func (w *mirrorWorkBuilder) addDeletes(delivered bool) {
 		if d.ServerID != w.srv.ID || (d.ProgressAt != nil) != delivered {
 			continue
 		}
-		item := AgentMirrorCacheDeleteDTO{ID: d.ID, Source: d.SourceName, Prefix: d.Prefix}
+		item := AgentMirrorCacheDeleteDTO{ID: d.ID, Source: d.SourceName, Prefix: d.Prefix, Exact: d.Exact}
 		if !w.budget.fits(item) {
 			w.deletesFull = true
 			return

@@ -181,9 +181,11 @@ type MirrorPrefillRun struct {
 // of the source when empty) on one storage server, with the counts the agent
 // reported when it finished and the gateway's code when it failed it.
 // ProgressAt is when its server's document first carried it or the agent
-// last reported on it (nil until then).
+// last reported on it (nil until then). With Exact the delete removes the one
+// entry whose key is Prefix instead of everything below it.
 type MirrorCacheDelete struct {
 	ID, ServerID, SourceName, Prefix, State, Code string
+	Exact                                         bool
 	Entries, Bytes                                int64
 	CreatedAt                                     time.Time
 	FinishedAt, ProgressAt                        *time.Time

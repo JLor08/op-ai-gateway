@@ -807,9 +807,9 @@ func (s *SQLStore) CreateMirrorCacheDelete(ctx context.Context, d routing.Mirror
 			return err
 		}
 		if _, err := s.execOn(ctx, tx, `insert into mirror_cache_deletes
-			(id, server_id, source_name, prefix, state, code, entries, bytes, created_at, finished_at, progress_at)
-			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			d.ID, d.ServerID, d.SourceName, d.Prefix, d.State, d.Code, d.Entries, d.Bytes, d.CreatedAt, d.FinishedAt, d.ProgressAt); err != nil {
+			(id, server_id, source_name, prefix, exact, state, code, entries, bytes, created_at, finished_at, progress_at)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			d.ID, d.ServerID, d.SourceName, d.Prefix, d.Exact, d.State, d.Code, d.Entries, d.Bytes, d.CreatedAt, d.FinishedAt, d.ProgressAt); err != nil {
 			if s.dl.isUniqueViolation(err) {
 				return ErrConflict
 			}
@@ -844,7 +844,7 @@ func (s *SQLStore) MarkMirrorCacheDeleteProgress(ctx context.Context, id string,
 
 // ActiveMirrorCacheDeletes lists every unfinished delete, oldest first.
 func (s *SQLStore) ActiveMirrorCacheDeletes(ctx context.Context) ([]routing.MirrorCacheDelete, error) {
-	rows, err := s.query(ctx, `select id, server_id, source_name, prefix, state, code, entries, bytes, created_at, finished_at, progress_at
+	rows, err := s.query(ctx, `select id, server_id, source_name, prefix, exact, state, code, entries, bytes, created_at, finished_at, progress_at
 		from mirror_cache_deletes where finished_at is null`)
 	if err != nil {
 		return nil, fmt.Errorf("list mirror cache deletes: %w", err)
@@ -856,7 +856,7 @@ func (s *SQLStore) ActiveMirrorCacheDeletes(ctx context.Context) ([]routing.Mirr
 			d                  routing.MirrorCacheDelete
 			finished, progress sql.NullTime
 		)
-		if err := rows.Scan(&d.ID, &d.ServerID, &d.SourceName, &d.Prefix, &d.State, &d.Code, &d.Entries, &d.Bytes, &d.CreatedAt, &finished, &progress); err != nil {
+		if err := rows.Scan(&d.ID, &d.ServerID, &d.SourceName, &d.Prefix, &d.Exact, &d.State, &d.Code, &d.Entries, &d.Bytes, &d.CreatedAt, &finished, &progress); err != nil {
 			return nil, fmt.Errorf("scan mirror cache delete: %w", err)
 		}
 		d.CreatedAt = d.CreatedAt.UTC()
