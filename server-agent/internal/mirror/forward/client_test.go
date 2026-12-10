@@ -572,8 +572,10 @@ func TestClientSetupStatus(t *testing.T) {
 	}
 
 	// A WSL setup follows a profile change at once, before the next pass.
-	h := &fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles(),
-		setup: json.RawMessage(`{"version":1,"port":` + p + `,"system_tools":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"]}`)}
+	h := &fakeHelper{
+		distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles(),
+		setup: json.RawMessage(`{"version":1,"port":` + p + `,"system_tools":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"]}`),
+	}
 	wc := newTestClient(t, Options{Port: port, WSL: []HelperCaller{h}})
 	wc.Apply(docWith(testSection(st.endpoint(t, "s1"))))
 	wc.wslPass(context.Background())
