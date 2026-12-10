@@ -5343,6 +5343,10 @@ const de = {
   errorMirrorTypeUnknown: 'Kein Server-Agent meldet diesen Quelltyp',
   errorMirrorConfigInvalid: 'Die Mirror-Konfiguration ist ungültig',
   errorMirrorProfileConflict: 'Ein Profil enthält höchstens eine Quelle je Variantengruppe',
+  errorMirrorCacheListUnsupported:
+    'Der Agent dieses Servers kann den Cache nicht auflisten; Agent aktualisieren.',
+  errorMirrorCacheListLimit: 'Es laufen bereits zu viele Auflistungen. Gleich erneut versuchen.',
+  errorMirrorCacheListExpired: 'Die Auflistung ist abgelaufen. Erneut anzeigen.',
   errorMirrorProfilePrimary: 'Genau eine Quelle des Profils muss die primäre Quelle sein',
   errorMirrorProfileTargetInvalid: 'Das Ziel des Profils ist ungültig',
   errorMirrorSourceInUse:
@@ -5535,6 +5539,8 @@ const de = {
   mirrorCacheTitle: 'Cache durchsuchen',
   mirrorCachePrefix: 'Präfix-Filter',
   mirrorCacheShow: 'Anzeigen',
+  mirrorCacheSource: 'Quelle',
+  mirrorCacheExpired: 'Die Auflistung ist abgelaufen. Erneut anzeigen.',
   mirrorCacheColPath: 'Pfad',
   mirrorCacheColSize: 'Größe',
   mirrorCacheColOrigin: 'Herkunft',
@@ -5552,7 +5558,8 @@ const de = {
       ? `Jeder Eintrag, dessen Schlüssel mit „${a}“ beginnt, wird gelöscht.`
       : 'Jeder Eintrag dieser Quelle wird gelöscht.',
   mirrorCacheDeleteConfirmRow: (a: string) => `Der Eintrag „${a}“ wird gelöscht.`,
-  mirrorCacheTimeout: 'Der Agent hat nicht rechtzeitig geantwortet. Erneut anzeigen.',
+  mirrorCacheTimeout:
+    'Der Agent hat nicht rechtzeitig geantwortet. In einigen Minuten erneut versuchen.',
   mirrorCacheUnsupported:
     'Der Agent dieses Servers kann den Cache nicht auflisten; Agent aktualisieren.',
   mirrorCacheBusy: 'Es laufen bereits zu viele Auflistungen. Gleich erneut versuchen.',
@@ -10388,6 +10395,9 @@ const en: PortalMessages = {
   errorMirrorTypeUnknown: 'No server agent reports this source type',
   errorMirrorConfigInvalid: 'The mirror configuration is invalid',
   errorMirrorProfileConflict: 'A profile holds at most one source per variant group',
+  errorMirrorCacheListUnsupported: "This server's agent cannot list its cache; update the agent.",
+  errorMirrorCacheListLimit: 'Too many listings are pending. Try again shortly.',
+  errorMirrorCacheListExpired: 'The listing has expired. Show again.',
   errorMirrorProfilePrimary: 'Exactly one source of the profile must be the primary source',
   errorMirrorProfileTargetInvalid: 'The profile target is invalid',
   errorMirrorSourceInUse: 'The source is still used by a profile or a storage server',
@@ -10575,6 +10585,8 @@ const en: PortalMessages = {
   mirrorCacheTitle: 'Browse the cache',
   mirrorCachePrefix: 'Prefix filter',
   mirrorCacheShow: 'Show',
+  mirrorCacheSource: 'Source',
+  mirrorCacheExpired: 'The listing has expired. Show again.',
   mirrorCacheColPath: 'Path',
   mirrorCacheColSize: 'Size',
   mirrorCacheColOrigin: 'Origin',
@@ -10592,7 +10604,7 @@ const en: PortalMessages = {
       ? `Every entry whose key starts with "${a}" is deleted.`
       : 'Every entry of this source is deleted.',
   mirrorCacheDeleteConfirmRow: (a: string) => `The entry "${a}" is deleted.`,
-  mirrorCacheTimeout: 'The agent did not answer in time. Show again.',
+  mirrorCacheTimeout: 'The agent did not answer in time. Try again in a few minutes.',
   mirrorCacheUnsupported: "This server's agent cannot list its cache; update the agent.",
   mirrorCacheBusy: 'Too many listings are pending. Try again shortly.',
   mirrorOriginOnDemand: 'On demand',

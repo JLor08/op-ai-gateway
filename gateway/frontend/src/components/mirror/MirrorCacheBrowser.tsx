@@ -20,7 +20,12 @@ import {
   Typography,
 } from '@mui/material';
 import DeleteIcon from '@mui/icons-material/Delete';
-import { PortalApiError, type MirrorCacheEntry, type MirrorCacheListing } from '../../api';
+import {
+  PortalApiError,
+  type MirrorCacheDelete,
+  type MirrorCacheEntry,
+  type MirrorCacheListing,
+} from '../../api';
 import type { PortalApi, Translation } from '../shared/types';
 import { formatDate, formatPortalError } from '../shared/format';
 import { formatBytes } from '../shared/formatBytes';
@@ -37,6 +42,9 @@ export type MirrorCacheApi = Pick<
 
 const POLL_INTERVAL_MS = 1000;
 const MAX_POLLS = 30;
+// The agent runs a delete in the background while it answers a listing at
+// once, so the page is listed again once after this delay.
+const RELIST_DELAY_MS = 3000;
 
 type ListingQuery = { source: string; prefix: string; after: string };
 
@@ -49,9 +57,18 @@ type ListingView = {
 
 const EMPTY_VIEW: ListingView = { listing: null, error: '', timedOut: false, busy: false };
 
-function sleep(ms: number) {
-  return new Promise<void>((resolve) => {
-    setTimeout(resolve, ms);
+// sleep waits ms; an abort clears the timer and rejects.
+function sleep(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -59,38 +76,36 @@ function listingErrorText(err: unknown, t: Translation): string {
   if (err instanceof PortalApiError) {
     if (err.code === 'mirror.cache_list_unsupported') return t.mirrorCacheUnsupported;
     if (err.code === 'mirror.cache_list_limit') return t.mirrorCacheBusy;
+    if (err.code === 'mirror.cache_list_expired') return t.mirrorCacheExpired;
   }
   return formatPortalError(err, t);
 }
 
 // useCacheListing requests a listing and polls it (every second, at most 30
-// times) while it is pending. A newer request or an unmount drops the older
-// one; a listing that expired or failed ends the polling with its error.
+// times) while it is pending. A newer request or an unmount aborts the older
+// one (and its timer); a listing that expired or failed ends the polling with
+// its error.
 function useCacheListing(api: MirrorCacheApi, serverId: string, t: Translation) {
   const [view, setView] = useState<ListingView>(EMPTY_VIEW);
-  const run = useRef(0);
+  const controller = useRef<AbortController | null>(null);
 
-  useEffect(
-    () => () => {
-      run.current += 1;
-    },
-    [],
-  );
+  useEffect(() => () => controller.current?.abort(), []);
 
   const load = useCallback(
     async (query: ListingQuery) => {
-      run.current += 1;
-      const mine = run.current;
+      controller.current?.abort();
+      const mine = new AbortController();
+      controller.current = mine;
+      const { signal } = mine;
       setView({ ...EMPTY_VIEW, busy: true });
       const finish = (next: Partial<ListingView>) => {
-        if (run.current === mine) setView({ ...EMPTY_VIEW, ...next });
+        if (!signal.aborted) setView({ ...EMPTY_VIEW, ...next });
       };
       try {
         let current = await api.requestMirrorCacheListing(serverId, query);
         for (let polls = 0; current.state === 'pending'; polls++) {
           if (polls >= MAX_POLLS) return finish({ timedOut: true });
-          await sleep(POLL_INTERVAL_MS);
-          if (run.current !== mine) return;
+          await sleep(POLL_INTERVAL_MS, signal);
           current = await api.getMirrorCacheListing(serverId, current.id);
         }
         finish({ listing: current });
@@ -102,6 +117,71 @@ function useCacheListing(api: MirrorCacheApi, serverId: string, t: Translation) 
   );
 
   return { view, load };
+}
+
+// useCachePages keeps the query the shown listing belongs to and the cursors
+// of the pages before the current one (Back pops one).
+function useCachePages(load: (query: ListingQuery) => Promise<void>) {
+  const [applied, setApplied] = useState<{ source: string; prefix: string } | null>(null);
+  const [cursors, setCursors] = useState<string[]>([]);
+
+  const show = (query: { source: string; prefix: string }) => {
+    setApplied(query);
+    setCursors([]);
+    void load({ ...query, after: '' });
+  };
+
+  const page = (nextCursors: string[]) => {
+    if (!applied) return;
+    setCursors(nextCursors);
+    void load({ ...applied, after: nextCursors[nextCursors.length - 1] ?? '' });
+  };
+
+  return { applied, cursors, show, page };
+}
+
+type DeleteTarget = { prefix: string; exact: boolean };
+
+// useCacheDelete runs the confirmed delete of the current source, reports the
+// queued delete, and lists the page again once after RELIST_DELAY_MS (the
+// delete's end state is not observable here).
+function useCacheDelete(
+  api: MirrorCacheApi,
+  serverId: string,
+  source: string | undefined,
+  t: Translation,
+  onDeleted: ((d: MirrorCacheDelete) => void) | undefined,
+  relist: () => void,
+) {
+  const [target, setTarget] = useState<DeleteTarget | null>(null);
+  const [error, setError] = useState('');
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const relistRef = useRef(relist);
+  relistRef.current = relist;
+
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  const confirm = async () => {
+    const chosen = target;
+    setTarget(null);
+    if (!chosen || source === undefined) return;
+    try {
+      const d = await api.deleteStorageMirrorCache(serverId, source, chosen.prefix, chosen.exact);
+      setError('');
+      onDeleted?.(d);
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = setTimeout(() => relistRef.current(), RELIST_DELAY_MS);
+    } catch (err) {
+      setError(formatPortalError(err, t));
+    }
+  };
+
+  return { target, setTarget, error, confirm };
 }
 
 function originLabel(origin: string, t: Translation): string {
@@ -189,12 +269,19 @@ function ListingStatus({ t, view }: Readonly<{ t: Translation; view: ListingView
       {view.error && <Alert severity="error">{view.error}</Alert>}
       {view.timedOut && <Alert severity="warning">{t.mirrorCacheTimeout}</Alert>}
       {failed && <Alert severity="error">{mirrorCodeLabel(failed, t)}</Alert>}
-      {view.busy && <Typography color="text.secondary">{t.mirrorLoading}</Typography>}
+      {view.busy && (
+        <Typography color="text.secondary" role="status">
+          {t.mirrorLoading}
+        </Typography>
+      )}
     </>
   );
 }
 
-type DeleteTarget = { prefix: string; exact: boolean };
+function deleteConfirmTitle(t: Translation, target: DeleteTarget | null): string {
+  if (!target) return '';
+  return target.exact ? t.mirrorCacheDeleteRow(target.prefix) : t.mirrorCacheDeleteFilter;
+}
 
 function deleteConfirmText(t: Translation, target: DeleteTarget | null): string {
   if (!target) return '';
@@ -209,51 +296,25 @@ export function MirrorCacheBrowser({
   serverId,
   sources,
   canManage,
+  onDeleted,
 }: Readonly<{
   t: Translation;
   api: MirrorCacheApi;
   serverId: string;
   sources: string[];
   canManage: boolean;
+  // Called with the queued delete (state queued) once it was accepted.
+  onDeleted?: (d: MirrorCacheDelete) => void;
 }>) {
   const [source, setSource] = useState(sources[0] ?? '');
   const [prefix, setPrefix] = useState('');
-  // The query the shown listing belongs to, and the cursors of the pages
-  // before the current one (Back pops one).
-  const [applied, setApplied] = useState<{ source: string; prefix: string } | null>(null);
-  const [cursors, setCursors] = useState<string[]>([]);
-  const [target, setTarget] = useState<DeleteTarget | null>(null);
-  const [deleteError, setDeleteError] = useState('');
   const { view, load } = useCacheListing(api, serverId, t);
+  const { applied, cursors, show, page } = useCachePages(load);
+  const del = useCacheDelete(api, serverId, applied?.source, t, onDeleted, () => page(cursors));
 
   const currentSource = sources.includes(source) ? source : (sources[0] ?? '');
   const listing = view.listing?.state === 'ready' ? view.listing : null;
-
-  const show = () => {
-    const query = { source: currentSource, prefix: prefix.trim() };
-    setApplied(query);
-    setCursors([]);
-    void load({ ...query, after: '' });
-  };
-
-  const page = (nextCursors: string[]) => {
-    if (!applied) return;
-    setCursors(nextCursors);
-    void load({ ...applied, after: nextCursors[nextCursors.length - 1] ?? '' });
-  };
-
-  const confirmDelete = async () => {
-    const chosen = target;
-    setTarget(null);
-    if (!chosen || !applied) return;
-    try {
-      await api.deleteStorageMirrorCache(serverId, applied.source, chosen.prefix, chosen.exact);
-      setDeleteError('');
-    } catch (err) {
-      setDeleteError(formatPortalError(err, t));
-    }
-    page(cursors);
-  };
+  const target = del.target;
 
   return (
     <Stack spacing={2} data-testid="mirror-cache-browser">
@@ -261,7 +322,7 @@ export function MirrorCacheBrowser({
       <Stack direction="row" spacing={1} sx={{ alignItems: 'flex-end', flexWrap: 'wrap' }}>
         <SelectField
           id="mirror-cache-source"
-          label={t.mirrorColName}
+          label={t.mirrorCacheSource}
           value={currentSource}
           onChange={(e) => setSource(e.target.value)}
           sx={{ minWidth: 200 }}
@@ -278,19 +339,23 @@ export function MirrorCacheBrowser({
           value={prefix}
           onChange={(e) => setPrefix(e.target.value)}
         />
-        <Button variant="outlined" onClick={show} disabled={currentSource === '' || view.busy}>
+        <Button
+          variant="outlined"
+          onClick={() => show({ source: currentSource, prefix: prefix.trim() })}
+          disabled={currentSource === '' || view.busy}
+        >
           {t.mirrorCacheShow}
         </Button>
         {canManage && listing && (
           <Button
             color="error"
-            onClick={() => setTarget({ prefix: applied?.prefix ?? '', exact: false })}
+            onClick={() => del.setTarget({ prefix: applied?.prefix ?? '', exact: false })}
           >
             {t.mirrorCacheDeleteFilter}
           </Button>
         )}
       </Stack>
-      {deleteError && <Alert severity="error">{deleteError}</Alert>}
+      {del.error && <Alert severity="error">{del.error}</Alert>}
       <ListingStatus t={t} view={view} />
       {listing && (
         <>
@@ -299,7 +364,7 @@ export function MirrorCacheBrowser({
             t={t}
             entries={listing.entries}
             canManage={canManage}
-            onDelete={(key) => setTarget({ prefix: key, exact: true })}
+            onDelete={(key) => del.setTarget({ prefix: key, exact: true })}
           />
           <Stack direction="row" spacing={1}>
             <Button disabled={cursors.length === 0} onClick={() => page(cursors.slice(0, -1))}>
@@ -313,12 +378,12 @@ export function MirrorCacheBrowser({
       )}
       <ConfirmDialog
         open={target !== null}
-        title={t.mirrorCacheTitle}
+        title={deleteConfirmTitle(t, target)}
         body={deleteConfirmText(t, target)}
         confirmLabel={t.mirrorDelete}
         cancelLabel={t.cancel}
-        onConfirm={() => void confirmDelete()}
-        onCancel={() => setTarget(null)}
+        onConfirm={() => void del.confirm()}
+        onCancel={() => del.setTarget(null)}
       />
     </Stack>
   );

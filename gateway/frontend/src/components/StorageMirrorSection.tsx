@@ -603,6 +603,7 @@ export function StorageMirrorSection({
           serverId={server.id}
           sources={rows.map((r) => r.source)}
           canManage={canManage}
+          onDeleted={setLastDelete}
         />
         {canManage && <MirrorPrefillPanels t={t} api={api} profiles={prefillProfiles} />}
       </Stack>

@@ -5,7 +5,12 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MirrorCacheBrowser } from './MirrorCacheBrowser';
 import { messages } from '../../i18n';
-import { PortalApiError, type MirrorCacheEntry, type MirrorCacheListing } from '../../api';
+import {
+  PortalApiError,
+  type MirrorCacheDelete,
+  type MirrorCacheEntry,
+  type MirrorCacheListing,
+} from '../../api';
 
 const t = messages.en;
 
@@ -59,7 +64,11 @@ function makeApi(over: Record<string, unknown> = {}) {
   };
 }
 
-function renderIt(api: ReturnType<typeof makeApi>, canManage = false) {
+function renderIt(
+  api: ReturnType<typeof makeApi>,
+  canManage = false,
+  onDeleted?: (d: MirrorCacheDelete) => void,
+) {
   render(
     <MirrorCacheBrowser
       t={t}
@@ -67,6 +76,7 @@ function renderIt(api: ReturnType<typeof makeApi>, canManage = false) {
       serverId="st1"
       sources={['pypi', 'old']}
       canManage={canManage}
+      onDeleted={onDeleted}
     />,
   );
 }
@@ -130,9 +140,11 @@ describe('MirrorCacheBrowser', () => {
     expect(screen.queryByRole('button', { name: /^Delete/ })).toBeNull();
   });
 
-  it('deletes a row exactly by its key after a confirm', async () => {
-    const api = makeApi();
-    renderIt(api, true);
+  it('deletes a row exactly by its key, reports it and lists again later', async () => {
+    const queued = { id: 'd1', state: 'queued' } as MirrorCacheDelete;
+    const api = makeApi({ deleteStorageMirrorCache: vi.fn(async () => queued) });
+    const onDeleted = vi.fn();
+    renderIt(api, true, onDeleted);
     await show();
     await tick();
     fireEvent.click(
@@ -149,8 +161,80 @@ describe('MirrorCacheBrowser', () => {
       'simple/torch/a.whl',
       true,
     );
-    // The delete refreshes the listing.
+    expect(onDeleted).toHaveBeenCalledWith(queued);
+    // The agent runs the delete in the background: the page is listed again
+    // once, after a delay, not at once.
+    expect(api.requestMirrorCacheListing).toHaveBeenCalledTimes(1);
+    await tick(3000);
     expect(api.requestMirrorCacheListing).toHaveBeenCalledTimes(2);
+    await tick(10000);
+    expect(api.requestMirrorCacheListing).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a rejected delete and lists nothing again', async () => {
+    const api = makeApi({
+      deleteStorageMirrorCache: vi.fn(async () => {
+        throw new Error('delete refused');
+      }),
+    });
+    const onDeleted = vi.fn();
+    renderIt(api, true, onDeleted);
+    await show();
+    await tick();
+    fireEvent.click(
+      screen.getByRole('button', { name: t.mirrorCacheDeleteRow('simple/torch/a.whl') }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorDelete }));
+    await tick(0);
+    expect(screen.getByText('delete refused')).toBeInTheDocument();
+    expect(onDeleted).not.toHaveBeenCalled();
+    await tick(5000);
+    expect(api.requestMirrorCacheListing).toHaveBeenCalledTimes(1);
+  });
+
+  it('names the whole source when the filter prefix is empty', async () => {
+    const api = makeApi();
+    renderIt(api, true);
+    await show();
+    await tick();
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorCacheDeleteFilter }));
+    expect(screen.getByText(t.mirrorCacheDeleteConfirm(''))).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorDelete }));
+    await tick(0);
+    expect(api.deleteStorageMirrorCache).toHaveBeenCalledWith('st1', 'pypi', '', false);
+  });
+
+  it('drops an in-flight poll when the delayed re-list supersedes it', async () => {
+    let n = 0;
+    const api = makeApi({
+      requestMirrorCacheListing: vi.fn(async () => {
+        n += 1;
+        if (n === 1) return listing({ entries: [entry('k1')], matched: 1 });
+        return listing({ id: `l${n}`, state: 'pending' });
+      }),
+      getMirrorCacheListing: vi.fn(async (_s: string, id: string) =>
+        id === 'l3'
+          ? listing({ id, matched: 1, entries: [entry('key-of-l3')] })
+          : listing({ id, state: 'pending' }),
+      ),
+      deleteStorageMirrorCache: vi.fn(async () => ({ id: 'd1', state: 'queued' })),
+    });
+    renderIt(api, true);
+    await show();
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorCacheDeleteRow('k1') }));
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorDelete }));
+    await tick(0);
+    // Show starts listing l2 (polled at 1 s and 2 s) ...
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorCacheShow, hidden: true }));
+    await tick(0);
+    await tick(2000);
+    expect(api.getMirrorCacheListing).toHaveBeenCalledTimes(2);
+    // ... the delayed re-list at 3 s supersedes it: l2 is never polled again.
+    await tick(1000);
+    await tick(1000);
+    expect(api.getMirrorCacheListing).toHaveBeenCalledTimes(3);
+    expect(api.getMirrorCacheListing).toHaveBeenLastCalledWith('st1', 'l3');
+    expect(screen.getByText('key-of-l3')).toBeInTheDocument();
   });
 
   it('deletes the filter prefix with prefix semantics', async () => {
@@ -182,6 +266,19 @@ describe('MirrorCacheBrowser', () => {
     renderIt(api);
     await show();
     expect(screen.getByText(t.mirrorCacheUnsupported)).toBeInTheDocument();
+  });
+
+  it('shows an expired listing localized', async () => {
+    const api = makeApi({
+      getMirrorCacheListing: vi.fn(async () => {
+        throw new PortalApiError(404, 'mirror.cache_list_expired', 'gateway english text');
+      }),
+    });
+    renderIt(api);
+    await show();
+    await tick();
+    expect(screen.getByText(t.mirrorCacheExpired)).toBeInTheDocument();
+    expect(screen.queryByText(/gateway english text/)).toBeNull();
   });
 
   it('shows busy on the pending bound', async () => {
