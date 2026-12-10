@@ -733,9 +733,7 @@ func TestHFMissingEnvironmentFileIsCreated(t *testing.T) {
 		t.Fatalf("state environment = %v, want an entry without backup", env)
 	}
 	mustRun(t, o, "--remove")
-	if b := readFile(t, rooted(o, environmentPath)); len(b) != 0 {
-		t.Fatalf("/etc/environment after remove = %q, want empty", b)
-	}
+	absent(t, rooted(o, environmentPath))
 }
 
 func TestHFRemoveRestoresOtherEdits(t *testing.T) {
@@ -793,4 +791,131 @@ func TestNoPyPI(t *testing.T) {
 			t.Fatalf("%v: err = %v, want exit 2", args, err)
 		}
 	}
+}
+
+func TestHFNewlineAddedIsTakenAway(t *testing.T) {
+	o := testOptions(t)
+	p := rooted(o, environmentPath)
+	writeFile(t, p, []byte("PATH=x"), 0o644)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	if got, want := string(readFile(t, p)), "PATH=x\n"+envBlock(7480, "hf"); got != want {
+		t.Fatalf("/etc/environment = %q, want %q", got, want)
+	}
+	mustRun(t, o, "--remove")
+	if got := string(readFile(t, p)); got != "PATH=x" {
+		t.Fatalf("/etc/environment after remove = %q, want the original bytes", got)
+	}
+}
+
+func TestHFCRLFContentKeptByteForByte(t *testing.T) {
+	o := testOptions(t)
+	p := rooted(o, environmentPath)
+	writeFile(t, p, []byte("A=1\r\nB=2\r\n"), 0o644)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	mustRun(t, o, "--remove")
+	if got := string(readFile(t, p)); got != "A=1\r\nB=2\r\n" {
+		t.Fatalf("/etc/environment after remove = %q", got)
+	}
+}
+
+func TestHFStrayBlockWithoutStateIsReplaced(t *testing.T) {
+	o := testOptions(t)
+	p := rooted(o, environmentPath)
+	stray := "A=1\n" + envBlock(7480, "old") + "B=2\n"
+	writeFile(t, p, []byte(stray), 0o644)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	if got, want := string(readFile(t, p)), "A=1\nB=2\n"+envBlock(7480, "hf"); got != want {
+		t.Fatalf("/etc/environment = %q, want %q", got, want)
+	}
+	if got := string(readFile(t, rooted(o, "/etc/op-ai-mirror/backup/environment"))); got != stray {
+		t.Fatalf("backup = %q, want the stray original", got)
+	}
+}
+
+func TestHFPartialMarkerIsReported(t *testing.T) {
+	for _, content := range []string{
+		"A=1\n# BEGIN op-ai-server-agent mirror\nHF_ENDPOINT=http://x\n",
+		"A=1\nHF_ENDPOINT=http://x\n# END op-ai-server-agent mirror\n",
+	} {
+		o := testOptions(t)
+		p := rooted(o, environmentPath)
+		writeFile(t, p, []byte(content), 0o644)
+		out := mustRun(t, o, "--system-tools", "--hf", "hf")
+		if !strings.Contains(out, "incomplete") || strings.Contains(out, "is already set") {
+			t.Fatalf("output %q, want the incomplete-block message", out)
+		}
+		if got := string(readFile(t, p)); got != content {
+			t.Fatalf("/etc/environment = %q, want unchanged", got)
+		}
+		if _, ok := readState(t, o)["environment"]; ok {
+			t.Fatal("state records an environment entry")
+		}
+	}
+}
+
+func TestHFJournalFailureLeavesFileAndNoBackup(t *testing.T) {
+	o := testOptions(t)
+	p := rooted(o, environmentPath)
+	writeFile(t, p, []byte("A=1\n"), 0o644)
+	testHookWriteState = func(final bool) error {
+		if !final {
+			return errors.New("journal failed")
+		}
+		return nil
+	}
+	defer func() { testHookWriteState = nil }()
+	if err := Run(o, []string{"--system-tools", "--hf", "hf"}, io.Discard); err == nil {
+		t.Fatal("Run succeeded, want the journal failure")
+	}
+	if got := string(readFile(t, p)); got != "A=1\n" {
+		t.Fatalf("/etc/environment = %q, want unchanged", got)
+	}
+	absent(t, rooted(o, "/etc/op-ai-mirror/backup/environment"))
+	if _, ok := readState(t, o)["environment"]; ok {
+		t.Fatal("state records an environment entry")
+	}
+}
+
+func TestHFRemoveKeepsBackupWhenBlockIsGone(t *testing.T) {
+	o := testOptions(t)
+	p := rooted(o, environmentPath)
+	writeFile(t, p, []byte("A=1\n"), 0o644)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	writeFile(t, p, []byte("A=1\nC=3\n"), 0o644)
+	out := mustRun(t, o, "--remove")
+	if got := string(readFile(t, p)); got != "A=1\nC=3\n" {
+		t.Fatalf("/etc/environment = %q, want unchanged", got)
+	}
+	if !strings.Contains(out, "/etc/op-ai-mirror/backup/environment") {
+		t.Fatalf("output %q does not name the kept backup", out)
+	}
+	if got := string(readFile(t, rooted(o, "/etc/op-ai-mirror/backup/environment"))); got != "A=1\n" {
+		t.Fatalf("backup = %q, want kept", got)
+	}
+}
+
+func TestHFRemoveDropsIdenticalBackupWithoutBlock(t *testing.T) {
+	o := testOptions(t)
+	p := rooted(o, environmentPath)
+	writeFile(t, p, []byte("A=1\n"), 0o644)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	writeFile(t, p, []byte("A=1\n"), 0o644)
+	mustRun(t, o, "--remove")
+	absent(t, rooted(o, "/etc/op-ai-mirror/backup/environment"))
+}
+
+func TestReadStateRefusesForeignEnvironmentBackup(t *testing.T) {
+	for _, bk := range []string{"/etc/shadow", "/etc/op-ai-mirror/backup/pip.conf", "/etc/op-ai-mirror/backup/environment.x", "/etc/op-ai-mirror/backup/sub/environment"} {
+		o := testOptions(t)
+		st := map[string]any{"version": 1, "port": 7480, "files": []any{}, "environment": map[string]any{"backup": bk}}
+		raw, _ := json.Marshal(st)
+		writeFile(t, rooted(o, statePath), raw, 0o644)
+		if err := Run(o, []string{"--remove"}, io.Discard); err == nil || !strings.Contains(err.Error(), "does not manage") {
+			t.Fatalf("backup %q: err = %v, want a refusal", bk, err)
+		}
+	}
+	o := testOptions(t)
+	raw, _ := json.Marshal(map[string]any{"version": 1, "port": 7480, "files": []any{}, "environment": map[string]any{"backup": "/etc/op-ai-mirror/backup/environment.2"}})
+	writeFile(t, rooted(o, statePath), raw, 0o644)
+	mustRun(t, o, "--remove")
 }

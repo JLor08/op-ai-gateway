@@ -9,6 +9,8 @@ import (
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"os"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -31,7 +33,7 @@ func environmentBlock(port int, hf string) string {
 	var b strings.Builder
 	b.WriteString(envBlockBegin + "\n")
 	for _, kv := range clientcfg.Env(clientcfg.Profile{Host: "127.0.0.1", Port: port, HF: hf}) {
-		if name, _, _ := strings.Cut(kv, "="); name == environmentNames[0] || name == environmentNames[1] {
+		if name, _, _ := strings.Cut(kv, "="); slices.Contains(environmentNames, name) {
 			b.WriteString(kv + "\n")
 		}
 	}
@@ -58,6 +60,32 @@ func stripBlock(content string) (string, bool) {
 		}
 	}
 	return content, false
+}
+
+// validEnvironmentBackup accepts "" and a backup of /etc/environment: its
+// name below the backup directory, numbered when an earlier one was kept.
+func validEnvironmentBackup(backup string) bool {
+	if !validBackup(backup) {
+		return false
+	}
+	name := path.Base(backup)
+	if backup == "" || name == "environment" {
+		return true
+	}
+	num, ok := strings.CutPrefix(name, "environment.")
+	_, err := strconv.ParseUint(num, 10, 8)
+	return ok && err == nil
+}
+
+// loneMarker reports whether a marker line of the block is in content (used
+// when stripBlock found no complete block).
+func loneMarker(content string) bool {
+	for l := range strings.SplitSeq(content, "\n") {
+		if l = strings.TrimRight(l, "\r"); l == envBlockBegin || l == envBlockEnd {
+			return true
+		}
+	}
+	return false
 }
 
 // operatorSetting returns the name of a variable of the block that a line
@@ -98,30 +126,35 @@ func (s *setup) writeEnvironment(st *state, f flags) error {
 			return err
 		}
 	}
-	rest, _ := stripBlock(string(old))
+	rest, found := stripBlock(string(old))
+	if !found && loneMarker(rest) {
+		s.say("warning: the mirror block in %s is incomplete (one marker line is missing); not changed", environmentPath)
+		return nil
+	}
 	if name, ok := operatorSetting(rest); ok {
 		s.say("warning: %s is already set in %s; not changed", name, environmentPath)
 		return nil
 	}
+	entry := &envEntry{Created: fi == nil}
 	if rest != "" && !strings.HasSuffix(rest, "\n") {
 		rest += "\n"
+		entry.NewlineAdded = true
 	}
-	entry := &envEntry{}
 	if fi != nil {
 		if entry.Backup, err = s.backupName(environmentPath); err != nil {
 			return err
 		}
-		if err := copyFile(dst, s.abs(entry.Backup)); err != nil {
-			return err
-		}
 	}
+	// Journal first: a backup that was never made is tolerated by restore.
 	st.Environment = entry
 	if err := s.writeState(st, false); err != nil {
 		st.Environment = nil
-		if entry.Backup != "" {
-			_ = os.Remove(s.abs(entry.Backup))
-		}
 		return err
+	}
+	if entry.Backup != "" {
+		if err := copyFile(dst, s.abs(entry.Backup)); err != nil {
+			return err
+		}
 	}
 	if err := s.replaceEnvironment(rest+environmentBlock(f.port, f.hf), fi); err != nil {
 		return err
@@ -185,32 +218,72 @@ func (s *setup) replaceEnvironment(content string, fi os.FileInfo) error {
 }
 
 // restoreEnvironment deletes the block from /etc/environment (every other
-// line stays byte for byte) and then the backup. Without a block the file is
-// not touched. An entry may describe a change that never happened, so a
-// missing file or backup is fine.
+// line stays byte for byte; a final newline mirror-setup added and a file it
+// created go with it) and then the backup. Without a block the file is not
+// touched, and the backup is kept when the file differs from it. An entry
+// may describe a change that never happened, so a missing file or backup is
+// fine.
 func (s *setup) restoreEnvironment(e envEntry) error {
 	dst := s.abs(environmentPath)
 	fi, err := os.Lstat(dst)
+	found := false
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
 		return err
 	case fi.Mode().IsRegular():
-		raw, err := os.ReadFile(dst)
-		if err != nil {
+		if found, err = s.stripEnvironment(e, dst, fi); err != nil {
 			return err
-		}
-		if rest, found := stripBlock(string(raw)); found {
-			if err := s.replaceEnvironment(rest, fi); err != nil {
-				return err
-			}
-			s.say("removed the mirror block from %s", environmentPath)
 		}
 	}
-	if e.Backup != "" {
-		if err := os.Remove(s.abs(e.Backup)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+	if e.Backup == "" {
+		return nil
+	}
+	if !found && s.backupDiffers(e.Backup, dst) {
+		s.say("kept the earlier %s at %s (no mirror block found in %s)", environmentPath, e.Backup, environmentPath)
+		return nil
+	}
+	if err := os.Remove(s.abs(e.Backup)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return nil
+}
+
+// stripEnvironment removes the block from the file at dst (fi), reporting
+// whether there was one.
+func (s *setup) stripEnvironment(e envEntry, dst string, fi os.FileInfo) (bool, error) {
+	raw, err := os.ReadFile(dst)
+	if err != nil {
+		return false, err
+	}
+	rest, found := stripBlock(string(raw))
+	if !found {
+		return false, nil
+	}
+	if e.NewlineAdded {
+		rest = strings.TrimSuffix(rest, "\n")
+	}
+	if e.Created && rest == "" {
+		if err := os.Remove(dst); err != nil {
+			return false, err
+		}
+		s.say("removed %s", environmentPath)
+		return true, nil
+	}
+	if err := s.replaceEnvironment(rest, fi); err != nil {
+		return false, err
+	}
+	s.say("removed the mirror block from %s", environmentPath)
+	return true, nil
+}
+
+// backupDiffers reports whether the backup exists and its bytes differ from
+// the file at dst (or dst is gone).
+func (s *setup) backupDiffers(backup, dst string) bool {
+	bk, err := os.ReadFile(s.abs(backup))
+	if err != nil {
+		return false
+	}
+	cur, err := os.ReadFile(dst)
+	return err != nil || string(cur) != string(bk)
 }

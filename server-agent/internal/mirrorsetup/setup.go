@@ -173,6 +173,12 @@ type fileEntry struct {
 // (empty when there was none) made before the block was appended.
 type envEntry struct {
 	Backup string `json:"backup,omitempty"`
+	// Created is set when mirror-setup created the file; restore deletes it
+	// again when nothing else is left in it.
+	Created bool `json:"created,omitempty"`
+	// NewlineAdded is set when the file lacked a final newline and one was
+	// added before the block; restore takes it away again.
+	NewlineAdded bool `json:"newline_added,omitempty"`
 }
 
 const usageText = `usage: server-agent mirror-setup [--port N] [--system-tools] [--containers]
@@ -374,7 +380,7 @@ func (s *setup) readState() (*state, error) {
 			return nil, failErr(msgPrefix + statePath + " names a file mirror-setup does not manage; move it away to start over")
 		}
 	}
-	if st.Environment != nil && !validBackup(st.Environment.Backup) {
+	if st.Environment != nil && !validEnvironmentBackup(st.Environment.Backup) {
 		return nil, failErr(msgPrefix + statePath + " names a backup mirror-setup does not manage; move it away to start over")
 	}
 	for _, d := range st.CreatedDirs {
