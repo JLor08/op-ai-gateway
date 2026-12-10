@@ -608,6 +608,8 @@ func (s *Service) mirrorEndpointPath(ctx context.Context, storage, client routin
 // the agents' poll.
 func (s *Service) NotifyMirrorDependents(ctx context.Context, serverID string) {
 	s.reconcileMirrorPrefill(ctx)
+	// A listener or declaration change moves the rules to its port.
+	s.reconcileMirrorPoliciesAsync()
 	for _, id := range s.mirrorDependents(ctx, serverID) {
 		s.transferDocumentChanged(id)
 	}

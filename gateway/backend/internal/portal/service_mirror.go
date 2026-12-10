@@ -410,6 +410,8 @@ func (s *Service) mirrorWrite(ctx context.Context, fn func(st mirrorState) (extr
 	// A config write can cost a prefill run its resolver or a fill its
 	// source.
 	s.reconcileMirrorPrefill(ctx)
+	// Served sources and profile assignments decide who may reach whom.
+	s.reconcileMirrorPoliciesAsync()
 	return err
 }
 

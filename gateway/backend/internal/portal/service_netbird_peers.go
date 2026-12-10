@@ -311,6 +311,8 @@ func (s *Service) ReconcileAllServerNetbird(ctx context.Context) {
 			s.reconcileRPCPoliciesWith(ctx, ncfg, servers, policies)
 			// Per-storage-server copy policies (same snapshot, same lock).
 			s.reconcileStoragePoliciesWith(ctx, ncfg, servers, policies)
+			// Per-storage-server mirror policies (same snapshot, same lock).
+			s.reconcileMirrorPoliciesWith(ctx, ncfg, servers, policies)
 		}
 		s.netbird.policyMu.Unlock()
 	}

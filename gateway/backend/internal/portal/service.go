@@ -5171,6 +5171,7 @@ func (s *Service) DeleteServer(ctx context.Context, principal auth.Token, id str
 	// take), and the documents routing to it drop its endpoint. Deletion is
 	// not refused, as with copies.
 	s.reconcileMirrorPrefill(ctx)
+	s.reconcileMirrorPoliciesAsync()
 	for _, sid := range mirrorDependents {
 		s.transferDocumentChanged(sid)
 	}
