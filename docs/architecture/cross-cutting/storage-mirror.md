@@ -503,9 +503,15 @@ serves a source. There is no linger.
   later phases; so are their tool settings and client files.
 - `mirror-setup` refuses the later flags (`--apt`, `--oci`, `--docker`, `--exclusive`,
   `--apt-ignore-valid-until`) with "not supported by this agent version".
-- No sync between storage servers: the `sync` column of `mirror_sources` exists unused, and
-  peers share artifacts only through prefill fills.
-- No cache browser and no list of cache deletes in the portal.
+- No sync between storage servers: the `sync` column of `mirror_sources` exists unused (the
+  portal shows it read-only as "phase 5, inactive"), and peers share artifacts only through
+  prefill fills.
+- No cache browser and no list of cache deletes in the portal. A prefix delete names the key
+  layout instead: `simple/<project>/` for pages, `files/<project>/` for files.
+- No per-AI-server usage view: the read key identifies the AI server to the storage agent, but
+  the portal shows usage per source and storage server only.
+- A source rename is a new source to the caches: the storage servers keep the old name's
+  entries (under `keep` they still count against the cap) until a cache delete of the old name.
 - Native Windows and macOS programs are not configured: the Windows agent writes no native file
   (its WSL distros are configured), and `mirror-setup` runs on Linux only.
 - The PyTorch index roots are HTML with root-relative links that break under the mirror; `pip`
@@ -514,7 +520,10 @@ serves a source. There is no linger.
 **Known residuals.** An address or certificate change reaches AI servers only at their next
 poll ([§10](#10-endpoints-and-the-network-path)). A fill's integrity rests on the holder's page,
 and one holder serves a fill ([§9](#9-prefill)). The report budget assumes the non-mirror part of
-a report stays under about 380 KiB ([§11](#11-documents-reports-and-budgets)).
+a report stays under about 380 KiB ([§11](#11-documents-reports-and-budgets)). The key grants
+are outside the storage document's work budget, so a storage server with a few thousand mirror
+clients would outgrow the 1 MiB frame. A cache delete does not stop a fetch already in flight:
+an artifact committed after the delete stays until the next delete.
 
 ## 15. Error codes
 
