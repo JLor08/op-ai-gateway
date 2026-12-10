@@ -115,6 +115,14 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 		s.handlePortalServerRoles(w, r, token, parts[0])
 		return
 	}
+	if len(parts) == 2 && parts[1] == "mirror" && parts[0] != "" {
+		s.handleServerMirror(w, r, token, parts[0])
+		return
+	}
+	if len(parts) == 3 && parts[1] == "mirror" && parts[2] == "rotate-key" && parts[0] != "" {
+		s.handleServerMirrorRotateKey(w, r, token, parts[0])
+		return
+	}
 	if len(parts) == 2 && parts[1] == "storage-jobs" && parts[0] != "" {
 		s.handlePortalServerStorageJobs(w, r, token, parts[0])
 		return
