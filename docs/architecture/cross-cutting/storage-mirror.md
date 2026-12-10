@@ -85,7 +85,11 @@ Two agent settings are local opt-ins that nothing the gateway sends can turn on
   both values and the effective one.
 - **`mirror_client`** (default `false`) on the AI server. Off, there is no forwarder, no file
   is written, no environment is set, and the agent does not declare `mirror_client`, so the
-  gateway sends it no mirror section.
+  gateway sends it no mirror section. An agent started with it off **removes what an earlier
+  client wrote**, by the marker rule of [§6](#6-client-configuration) (a user's file stays): the
+  native `pip.conf` and `uv.toml` at once, and in each WSL distro whose helper lists
+  `mirror_config` one `mirror-config {"remove":true}`, at the first minute's pass the distro
+  runs (a stopped distro is never started); the pass ends when every distro was handled.
 
 `mirror_dir` (the store; it needs a storage directory and must not overlap a storage or install
 directory) is what makes a storage server a mirror server at all. The other settings are

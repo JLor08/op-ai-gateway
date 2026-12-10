@@ -18,9 +18,12 @@ import (
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/storage"
 	"op-ai-server-agent/internal/trust"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestMainDispatchesMirrorSetup: mirror-setup returns before config.Load, so
@@ -209,7 +212,7 @@ func TestMirrorWiringInMain(t *testing.T) {
 	}
 	var envHooks, mirrorOpt []string
 	var deferSvc, deferStorage token.Pos
-	started := false
+	started, cleaned := false, false
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.KeyValueExpr:
@@ -229,8 +232,11 @@ func TestMirrorWiringInMain(t *testing.T) {
 				deferStorage = n.Pos()
 			}
 		case *ast.CallExpr:
-			if src(n) == "mirrorClient.Start(ctx)" {
+			switch src(n) {
+			case "mirrorClient.Start(ctx)":
 				started = true
+			case "startMirrorClientCleanup(ctx, goruntime.GOOS, wslTargets)":
+				cleaned = true
 			}
 		}
 		return true
@@ -246,5 +252,46 @@ func TestMirrorWiringInMain(t *testing.T) {
 	}
 	if !started {
 		t.Fatal("main.go never starts the mirror client")
+	}
+	if !cleaned {
+		t.Fatal("main.go never cleans up after a disabled mirror client")
+	}
+}
+
+// TestMirrorClientCleanupRemovesNativeFiles: with mirror_client off, a Linux
+// agent removes the native files an earlier client wrote; Windows has none
+// to remove (the client never writes them there).
+func TestMirrorClientCleanupRemovesNativeFiles(t *testing.T) {
+	setup := func() string {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		pip := filepath.Join(home, ".config", "pip", "pip.conf")
+		if _, err := clientcfg.WriteManaged(pip, []byte(clientcfg.Marker+"\n[global]\n")); err != nil {
+			t.Fatal(err)
+		}
+		return pip
+	}
+	gone := func(path string) bool {
+		_, err := os.Stat(path)
+		return errors.Is(err, os.ErrNotExist)
+	}
+
+	pip := setup()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startMirrorClientCleanup(ctx, "linux", nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for !gone(pip) {
+		if time.Now().After(deadline) {
+			t.Fatal("linux: the agent's pip.conf was not removed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	pip = setup()
+	startMirrorClientCleanup(ctx, "windows", nil)
+	time.Sleep(200 * time.Millisecond)
+	if gone(pip) {
+		t.Fatal("windows: a native file was removed")
 	}
 }

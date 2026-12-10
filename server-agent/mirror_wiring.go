@@ -68,6 +68,18 @@ func newMirrorClient(cfg config.Config, goos string, roots *trust.Store, wsl map
 	return forward.New(o)
 }
 
+// startMirrorClientCleanup starts, for an agent whose mirror_client is off,
+// the removal of what an earlier client wrote (forward.Cleanup): the native
+// user files (not on Windows, where the client writes none) and the WSL
+// distros' files, by marker. It runs until done or ctx ends.
+func startMirrorClientCleanup(ctx context.Context, goos string, wsl map[string]*install.WSLTarget) {
+	home := ""
+	if goos != "windows" {
+		home = agentHome()
+	}
+	go forward.Cleanup(ctx, home, wslMirrorHelpers(wsl))
+}
+
 // agentHome is the agent user's home: $HOME, else the account's; "" (no
 // native config) unless it is an absolute path other than /.
 func agentHome() string {

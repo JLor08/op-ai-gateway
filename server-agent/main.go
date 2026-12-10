@@ -603,6 +603,10 @@ func main() {
 		// The forwarder's listeners and the WSL config pass run until ctx
 		// ends; nothing listens before the first document.
 		mirrorClient.Start(ctx)
+	} else {
+		// mirror_client off: an earlier client's files (marker first) would
+		// keep pip and uv pointing at a forwarder that no longer listens.
+		startMirrorClientCleanup(ctx, goruntime.GOOS, wslTargets)
 	}
 
 	slog.Info("server-agent starting",
