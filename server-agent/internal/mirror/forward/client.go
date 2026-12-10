@@ -554,9 +554,8 @@ func (c *Client) setupWantLocked() setupWant {
 
 // setupStatus is a target's setup status from its state file: absent
 // without one (raw nil), unknown when it is not a version 1 or 2 state
-// object,
-// outdated when what it recorded no longer matches want (setupMatches),
-// else current.
+// object, outdated when what it recorded no longer matches want
+// (setupMatches), else current.
 func setupStatus(target, binary string, raw []byte, want setupWant, flags []string) sample.MirrorSetupStatus {
 	row := sample.MirrorSetupStatus{Target: target, Binary: binary, State: setupAbsent, Flags: flags}
 	if raw == nil {

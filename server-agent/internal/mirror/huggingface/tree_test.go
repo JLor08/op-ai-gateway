@@ -130,6 +130,11 @@ func TestStripXetHash(t *testing.T) {
 // upstream failure (502), never EntryNotFound: huggingface_hub records an
 // EntryNotFound as a missing file (.no_exist) and stops asking.
 func TestResolveEndlessListingIsUpstreamFailure(t *testing.T) {
+	// A short page bound keeps the chain case fast; no test of this
+	// package runs in parallel, so the change is not seen elsewhere.
+	saved := maxPages
+	maxPages = 5
+	t.Cleanup(func() { maxPages = saved })
 	treeURL := hub + "/api/models/org/m/tree/" + shaA
 	link := func(cursor string) string {
 		return `<https://huggingface.co/api/models/org/m/tree/` + shaA + `?recursive=false&expand=false&cursor=` + cursor + `>; rel="next"`
@@ -217,11 +222,11 @@ func TestTreePagesParsedOnce(t *testing.T) {
 	}
 }
 
-// TestTreePageCacheBound: the cache holds at most its bound of file entries
-// in total, dropping the least recently used pages; a page larger than the
-// bound is not kept.
+// TestTreePageCacheBound: the cache holds at most its bound of entries in
+// total -- each page costs its files plus one -- dropping the least recently
+// used pages; a page larger than the bound is not kept.
 func TestTreePageCacheBound(t *testing.T) {
-	c := newTreePageCache(5)
+	c := newTreePageCache(6)
 	pg := func(n int) *treePageInfo {
 		files := map[string]treeEntry{}
 		for i := range n {
@@ -244,5 +249,13 @@ func TestTreePageCacheBound(t *testing.T) {
 	}
 	if c.get("t", "a") != nil {
 		t.Fatal("pages are not keyed by source")
+	}
+	// Pages without files (a directory-only or empty last page) are not
+	// free: each costs one, so many of them stay within the bound.
+	for i := range 100 {
+		c.put("s", fmt.Sprintf("empty%d", i), pg(0))
+	}
+	if c.n > c.max || c.order.Len() > c.max {
+		t.Fatalf("zero-file pages: cost %d, %d pages, bound %d", c.n, c.order.Len(), c.max)
 	}
 }

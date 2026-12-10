@@ -311,7 +311,7 @@ config field `endpoint`) as `huggingface_hub` and the libraries built on it use 
 | Route | Behaviour |
 |---|---|
 | `api/{models,datasets}/<repo>` and `.../revision/<rev>` | Repo metadata, passed through as published under a canonical query (`blobs` and `securityStatus` as booleans, at most 32 letter-only `expand` values sorted and deduplicated, every other parameter dropped). Fresh for 10 min for a branch or tag revision; at a commit id it never changes. The revision document resolves a branch or tag to its commit; offline, the last good copy answers whatever its age |
-| `api/{models,datasets}/<repo>/tree/<rev>[/<dir>]` | A tree page **at the revision's commit**, stored forever under the canonical tree query (`recursive` and `expand` always, `cursor` of at most 2048 printable bytes (the hub's cursors are base64 of a base64 JSON object naming the last file, so a deep path needs more than 512) and `limit` 1..1000 when set; the booleans in any case of `true`/`false`/`1`/`0`; a repeated or malformed one is `400 mirror.bad_request`). Stored **without `xetHash`**; a next page is announced in `Link` (below) |
+| `api/{models,datasets}/<repo>/tree/<rev>[/<dir>]` | A tree page **at the revision's commit**, stored forever under the canonical tree query (`recursive` and `expand` always, `cursor` of at most 2048 printable bytes (the hub's cursors are base64 of a base64 JSON object naming the last file, so they grow with the file name and exceed a few hundred bytes for a deep path) and `limit` 1..1000 when set; the booleans in any case of `true`/`false`/`1`/`0`; a repeated or malformed one is `400 mirror.bad_request`). Stored **without `xetHash`**; a next page is announced in `Link` (below) |
 | `[datasets/]<repo>/resolve/<rev>/<path>` | A file at the revision's commit (below) |
 
 A repo id is an optional `<namespace>/` and a name, each 1 to 96 bytes of `[A-Za-z0-9._-]`
@@ -325,8 +325,9 @@ path, is `404`.
 come from its entry in the tree page of its parent directory at that commit (following that
 listing's stored next pages, at most 1000): `lfs.oid` (SHA-256) for an LFS file, otherwise the
 git blob id `oid` ([§3.3](#33-the-upstream-fetcher-no-open-proxy)). The parsed pages are kept in
-memory (at most 20 000 file entries in total, least recently used out, shared by the source's
-on-demand and prefill handlers), so a `HEAD` and `GET` of one file, or the files of one snapshot,
+memory (at most 20 000 in total, each page counting its file entries plus one, so pages without
+files are bounded too; least recently used out, shared by the source's on-demand and prefill
+handlers), so a `HEAD` and `GET` of one file, or the files of one snapshot,
 do not read and parse every page again; a kept page is used only while the stored page is still
 the blob it was parsed from, so a cache delete of the page (or a replaced page) is read again. The answer carries what
 `huggingface_hub` reads of a file answer: `X-Repo-Commit` (the commit), `ETag` and

@@ -21,15 +21,19 @@ import (
 const (
 	// maxCursor bounds a tree cursor; maxLimit is the largest page size.
 	// The hub's cursors are base64 of base64 of a JSON object naming the
-	// last file and the tree oid, plus a page counter, so a deep path
-	// needs well over 512 bytes. A page key with such a cursor may pass
+	// last file and the tree oid, plus a page counter: they grow with the
+	// file name and exceed a few hundred bytes for a deep path; 2048 holds
+	// both encodings of an ASCII path up to the 1024-byte request limit. A
+	// page key with such a cursor may pass
 	// the store's 1024-byte list bound: it is stored and served, but the
 	// cache browser does not list it (it is counted in matched).
 	maxCursor = 2048
 	maxLimit  = 1000
-	// maxPages bounds the pages of one directory followed for a file.
-	maxPages = 1000
 )
+
+// maxPages bounds the pages of one directory followed for a file. A
+// variable only so a test can lower it.
+var maxPages = 1000
 
 // TreeQuery is the canonical query of a tree page: recursive and expand are
 // always sent, the cursor and the limit only when set ("" and 0 = absent).

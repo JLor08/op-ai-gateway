@@ -15922,7 +15922,8 @@ what a storage server's cache holds.
   and `paths-info` is a `POST` the mirror does not carry. `EntryNotFound` is answered only when
   that listing ends without the file; a listing that does not end (a cycle, more than 1000 pages)
   is `502`, since the client records `EntryNotFound` as a missing file. The parsed pages are kept
-  in a bounded memory cache (20 000 file entries), checked against the stored blob before use.
+  in a bounded memory cache (20 000 in total, each page counting its file entries plus one),
+  checked against the stored blob before use.
 - **`xetHash` is stripped from stored tree pages** and the client environment sets
   `HF_HUB_DISABLE_XET=1`. This deviates from the rule that a rewrite keeps every hash as
   published: `xetHash` is a Xet content address that would let a client bypass the mirror, not a
@@ -16009,7 +16010,7 @@ what a storage server's cache holds.
   the mirror, and fail offline.
 - **Refusing every file without a published hash:** release assets and similar downloads could
   never be mirrored; the descriptor gate keeps the exception to the one type that needs it.
-- **An `exact` flag on the `cache_deletes` item:** the first cut; an agent before 0.31.0 drops
+- **An `exact` flag on the `cache_deletes` item:** an agent before 0.31.0 drops
   the unknown flag and runs the delete as a prefix delete, also from its cached document after a
   downgrade.
 - **A new WebSocket frame pair for the cache browser:** a second channel next to the transfer
