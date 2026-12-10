@@ -288,6 +288,7 @@ export function MirrorProfilesSection({
           profileId={p.id}
           profileName={p.name}
           entries={p.prefill}
+          revision={p.updated_at}
         />
       ))}
 

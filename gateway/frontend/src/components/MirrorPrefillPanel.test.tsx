@@ -100,6 +100,28 @@ describe('MirrorPrefillPanel', () => {
     expect(await screen.findByText(new RegExp(label))).toBeInTheDocument();
   });
 
+  it('reloads the runs when the profile changes, showing the run the edit started', async () => {
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce([run({ id: 'old', state: 'done' })])
+      .mockResolvedValueOnce([
+        run({
+          id: 'new',
+          state: 'done',
+          trigger_kind: 'list_changed',
+          created_at: '2026-12-10T10:00:00Z',
+        }),
+        run({ id: 'old', state: 'done' }),
+      ]);
+    const api = { listMirrorPrefillRuns: list, startMirrorPrefill: vi.fn() };
+    const props = { t, api: api as never, profileId: 'p1', profileName: 'cuda', entries };
+    const { rerender } = render(<MirrorPrefillPanel {...props} revision="2026-12-09T10:00:00Z" />);
+    expect(await screen.findByTestId('mirror-prefill-run-old')).toBeInTheDocument();
+    rerender(<MirrorPrefillPanel {...props} revision="2026-12-10T10:00:00Z" />);
+    expect(await screen.findByTestId('mirror-prefill-run-new')).toBeInTheDocument();
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
   it('shows a server the caller may not see as not visible, keeping its progress', async () => {
     const hidden = {
       server_id: '',

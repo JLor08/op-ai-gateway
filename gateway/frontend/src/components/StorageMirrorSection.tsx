@@ -466,6 +466,7 @@ export function StorageMirrorSection({
               profileId={p.id}
               profileName={p.name}
               entries={p.prefill}
+              revision={p.updated_at}
               limit={1}
             />
           ))}

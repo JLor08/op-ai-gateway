@@ -156,6 +156,7 @@ export function MirrorPrefillPanel({
   profileName,
   entries,
   limit = 3,
+  revision,
   pollSleep,
 }: Readonly<{
   t: Translation;
@@ -167,6 +168,9 @@ export function MirrorPrefillPanel({
   entries: readonly MirrorPrefillEntry[];
   // How many of the newest runs show.
   limit?: number;
+  // The profile's updated_at: an edit can supersede the active run and start
+  // a new one, so a new revision reloads the runs.
+  revision?: string;
   pollSleep?: AbortableSleep;
 }>) {
   const [runs, setRuns] = useState<MirrorPrefillRun[] | null>(null);
@@ -184,7 +188,7 @@ export function MirrorPrefillPanel({
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, revision]);
 
   // Newest first, whatever order the gateway lists them in.
   const sorted = [...(runs ?? [])].sort(
