@@ -836,3 +836,163 @@ func TestPrefillSpecValidationMirrorsAgent(t *testing.T) {
 	_, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, req)
 	wantErr(t, "over the list bound", err, ErrMirrorConfigInvalid)
 }
+
+// advance moves the fixture clock.
+func (m *prefillFixture) advance(d time.Duration) { m.tick = m.tick.Add(d) }
+
+func fillOf(t *testing.T, run MirrorPrefillRunDTO, serverID string) MirrorPrefillFillDTO {
+	t.Helper()
+	i := slices.IndexFunc(run.Fills, func(f MirrorPrefillFillDTO) bool { return f.ServerID == serverID })
+	if i < 0 {
+		t.Fatalf("no fill for %s in %+v", serverID, run.Fills)
+	}
+	return run.Fills[i]
+}
+
+func TestPrefillStalled(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch", "numpy"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	reconcile := func() { m.svc.NotifyMirrorDependents(m.e.ctx, m.st.ID) }
+	running := func(runID string, entries int) AgentMirrorReport {
+		res := AgentMirrorPrefillResult{RunID: runID, State: "running"}
+		for i := range entries {
+			res.Entries = append(res.Entries, AgentMirrorPrefillEntryResult{Index: i, State: "ok"})
+		}
+		return AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{res}}
+	}
+
+	// Resolving: a repeated report without change is no progress; one that
+	// adds an entry result is.
+	run := m.start(t, prof.ID)
+	m.report(t, m.st.ID, running(run.ID, 0))
+	m.advance(5 * time.Hour)
+	m.report(t, m.st.ID, running(run.ID, 0))
+	m.report(t, m.st.ID, running(run.ID, 1))
+	m.advance(5 * time.Hour)
+	reconcile()
+	if cur := m.latest(t, prof.ID); cur.State != routing.MirrorPrefillResolving {
+		t.Fatalf("a run with progress 5 h ago: %+v", cur)
+	}
+	m.report(t, m.st.ID, running(run.ID, 1)) // unchanged: no progress
+	m.advance(time.Hour + time.Minute)
+	m.notified = nil
+	reconcile()
+	cur := m.latest(t, prof.ID)
+	if cur.State != routing.MirrorPrefillFailed || cur.Code != mirrorCodePrefillStalled {
+		t.Fatalf("stalled resolving run = %+v", cur)
+	}
+	if !slices.Contains(m.notified, m.st.ID) {
+		t.Fatalf("resolver not notified: %v", m.notified)
+	}
+
+	// A queued run whose resolver never reports stalls too, and a manual
+	// start after the window supersedes it instead of being refused.
+	stale := m.start(t, prof.ID)
+	m.advance(mirrorPrefillStallAfter - time.Minute)
+	_, err := m.svc.StartMirrorPrefill(m.e.ctx, m.system, prof.ID)
+	wantErr(t, "start inside the window", err, ErrMirrorPrefillRunning)
+	m.advance(2 * time.Minute)
+	fresh := m.start(t, prof.ID)
+	runs := m.runs(t, prof.ID)
+	if runs[0].ID != fresh.ID || runs[1].ID != stale.ID || runs[1].State != routing.MirrorPrefillFailed || runs[1].Code != mirrorCodePrefillStalled {
+		t.Fatalf("runs after a start past the window = %+v", runs)
+	}
+	m.report(t, m.st.ID, AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{RunID: fresh.ID, State: "failed", Code: "mirror.prefill_tool_missing"}}})
+
+	// Filling: a fill without progress stalls on its own while another
+	// progresses; the run then ends done.
+	m.serve(t, m.st2.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.serve(t, m.both.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	run = m.start(t, prof.ID)
+	m.report(t, run.ResolverServerID, doneReport(run.ID, AgentMirrorArtifacts{Source: "a", Paths: []string{"p1", "p2"}}))
+	var others []string
+	for _, id := range []string{m.both.ID, m.st.ID, m.st2.ID} {
+		if id != run.ResolverServerID {
+			others = append(others, id)
+		}
+	}
+	m.advance(5 * time.Hour)
+	m.report(t, others[0], AgentMirrorReport{Fills: []AgentMirrorFillResult{{RunID: run.ID, Source: "a", State: "running", Done: 1}}})
+	m.advance(time.Hour + time.Minute)
+	reconcile()
+	cur = m.latest(t, prof.ID)
+	if cur.State != routing.MirrorPrefillFilling || fillOf(t, cur, others[1]).State != mirrorFillFailed ||
+		fillOf(t, cur, others[1]).Code != mirrorCodePrefillStalled || fillOf(t, cur, others[0]).State != mirrorFillRunning {
+		t.Fatalf("one fill stalled: %+v", cur)
+	}
+	if fills := m.serveSection(t, others[1]).Fills; len(fills) != 0 {
+		t.Fatalf("a stalled fill stays in the document: %+v", fills)
+	}
+	m.report(t, others[0], AgentMirrorReport{Fills: []AgentMirrorFillResult{{RunID: run.ID, Source: "a", State: "done", Done: 2}}})
+	if cur := m.latest(t, prof.ID); cur.State != routing.MirrorPrefillDone {
+		t.Fatalf("run after the last fill = %+v", cur)
+	}
+
+	// Filling without any progress: the run fails stalled with its fills.
+	run = m.start(t, prof.ID)
+	m.report(t, run.ResolverServerID, doneReport(run.ID, AgentMirrorArtifacts{Source: "a", Paths: []string{"p1"}}))
+	m.advance(mirrorPrefillStallAfter + time.Minute)
+	reconcile()
+	cur = m.latest(t, prof.ID)
+	if cur.State != routing.MirrorPrefillFailed || cur.Code != mirrorCodePrefillStalled ||
+		slices.ContainsFunc(cur.Fills, func(f MirrorPrefillFillDTO) bool {
+			return f.State != mirrorFillFailed || f.Code != mirrorCodePrefillStalled
+		}) {
+		t.Fatalf("stalled filling run = %+v", cur)
+	}
+}
+
+func TestPrefillFillTargetGoneFailsAtOnce(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	// st serves a and resolves; both and st2 take fills.
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.serve(t, m.both.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.serve(t, m.st2.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.caps(m.both.ID, false, true)
+	m.caps(m.st2.ID, false, true)
+	run := m.start(t, prof.ID)
+	if run.ResolverServerID != m.st.ID {
+		t.Fatalf("resolver = %s", run.ResolverServerID)
+	}
+	m.report(t, m.st.ID, doneReport(run.ID, AgentMirrorArtifacts{Source: "a", Paths: []string{"p"}}))
+	// both loses mirror_serve: its fill fails on the next reconcile.
+	m.features[m.both.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorClient}
+	m.svc.NotifyMirrorDependents(m.e.ctx, m.both.ID)
+	cur := m.latest(t, prof.ID)
+	if f := fillOf(t, cur, m.both.ID); f.State != mirrorFillFailed || f.Code != mirrorCodeSourceUnknown {
+		t.Fatalf("fill of a server without mirror_serve = %+v", f)
+	}
+	if f := fillOf(t, cur, m.st2.ID); f.State != mirrorFillQueued {
+		t.Fatalf("other fill = %+v", f)
+	}
+	// st2 is deleted: its fill fails and the run ends.
+	if err := m.e.routes.DeleteAIServer(m.e.ctx, m.st2.ID); err != nil {
+		t.Fatal(err)
+	}
+	m.svc.NotifyMirrorDependents(m.e.ctx, m.st2.ID)
+	cur = m.latest(t, prof.ID)
+	if f := fillOf(t, cur, m.st2.ID); f.State != mirrorFillFailed || f.Code != mirrorCodeSourceUnknown || cur.State != routing.MirrorPrefillDone {
+		t.Fatalf("run after the fill's server was deleted = %+v", cur)
+	}
+}
+
+// A bare running result (the agent defers one its report has no room for)
+// never wipes the stored entry results.
+func TestPrefillDeferredResultKeepsResults(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch", "numpy"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	run := m.start(t, prof.ID)
+	m.report(t, m.st.ID, AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{
+		RunID: run.ID, State: "running", Entries: []AgentMirrorPrefillEntryResult{{Index: 0, State: "ok"}, {Index: 1, State: "failed", Code: "mirror.prefill_no_wheel"}},
+	}}})
+	m.report(t, m.st.ID, AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{RunID: run.ID, State: "running"}}})
+	if cur := m.latest(t, prof.ID); len(cur.Results) != 2 || cur.FailedEntries != 1 {
+		t.Fatalf("results after a bare running report = %+v", cur.Results)
+	}
+}

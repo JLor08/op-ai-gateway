@@ -14,6 +14,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -26,9 +27,12 @@ import (
 // in) → done (every fill terminal). It fails when the resolver reports
 // failed, when the resolver loses its eligibility (mirror.resolver_lost),
 // when the profile goes (mirror.not_found), when a changed prefill list
-// supersedes it (mirror.prefill_superseded) or when the resolver stored more
-// than maxMirrorPrefillPaths paths (mirror.prefill_too_large). Entry failures
-// do not fail a run: it ends done and counts them.
+// supersedes it (mirror.prefill_superseded), when the resolver stored more
+// than maxMirrorPrefillPaths paths (mirror.prefill_too_large) or when it
+// makes no progress for mirrorPrefillStallAfter (mirror.prefill_stalled; a
+// fill stalls alike). Entry failures do not fail a run: it ends done and
+// counts them. Progress is any report that changes a run or fill (its
+// state, entry results or counts), recorded as its ProgressAt.
 //
 // Every state change runs under mirrorRuntime.prefillMu and publishes the
 // documents it changed. Eligibility is re-checked (reconcileMirrorPrefill) on
@@ -65,7 +69,15 @@ const (
 	// mirrorCodeSourceUnknown is a fill whose server no longer serves its
 	// source (the agent's own code for a fill of a source it does not serve).
 	mirrorCodeSourceUnknown = "mirror.source_unknown"
+	// mirrorCodePrefillStalled is a run or fill without progress for
+	// mirrorPrefillStallAfter.
+	mirrorCodePrefillStalled = "mirror.prefill_stalled"
 )
+
+// mirrorPrefillStallAfter is how long an active run or open fill may go
+// without progress before it fails, so a server that went offline for good
+// cannot block its profile.
+const mirrorPrefillStallAfter = 6 * time.Hour
 
 const (
 	// maxMirrorPrefillPaths caps the artifact paths of one run (Ruling 12,
@@ -218,6 +230,11 @@ func (s *Service) StartMirrorPrefill(ctx context.Context, p auth.Token, profileI
 	notify := map[string]bool{}
 	s.mirror.prefillMu.Lock()
 	run, names, err := func() (routing.MirrorPrefillRun, map[string]string, error) {
+		// A stalled or orphaned run ends first, so it does not hold the
+		// profile against this start.
+		if err := s.reconcileMirrorPrefillLocked(ctx, notify); err != nil {
+			slog.Warn("mirror: reconciling the prefill runs before a start failed", "err", err)
+		}
 		in, err := s.loadMirrorDocInputs(ctx)
 		if err != nil {
 			return routing.MirrorPrefillRun{}, nil, err
@@ -261,7 +278,7 @@ func (s *Service) startMirrorPrefillLocked(ctx context.Context, in mirrorDocInpu
 	}
 	now := s.clock().UTC()
 	run := routing.MirrorPrefillRun{
-		ID: "mpfr_" + compactRandomHex(16), ProfileID: prof.ID, TriggerKind: trigger, CreatedAt: now,
+		ID: "mpfr_" + compactRandomHex(16), ProfileID: prof.ID, TriggerKind: trigger, CreatedAt: now, ProgressAt: &now,
 		Results: []routing.MirrorPrefillResult{}, Fills: []routing.MirrorPrefillFill{},
 	}
 	switch {
@@ -337,7 +354,7 @@ func (s *Service) endMirrorPrefillRun(ctx context.Context, run *routing.MirrorPr
 		}
 	}
 	now := s.clock().UTC()
-	run.State, run.Code, run.FinishedAt = state, code, &now
+	run.State, run.Code, run.FinishedAt, run.ProgressAt = state, code, &now, &now
 	return s.routes.UpdateMirrorPrefillRun(ctx, *run)
 }
 
@@ -487,18 +504,27 @@ func (s *Service) ingestPrefillResult(ctx context.Context, in *mirrorDocInputs, 
 	if res.State != mirrorReportRunning && res.State != mirrorReportDone && res.State != mirrorReportFailed {
 		return nil
 	}
-	if results := mirrorPrefillResults(res.Entries); !slices.Equal(results, run.Results) {
+	now := s.clock().UTC()
+	progressed := false
+	// A running report never shrinks the results: the agent defers a
+	// result its report has no room for as a bare running one
+	// (transfer.BoundPrefillReport).
+	if results := mirrorPrefillResults(res.Entries); !slices.Equal(results, run.Results) &&
+		(res.State != mirrorReportRunning || len(results) > len(run.Results)) {
 		if err := s.routes.PutMirrorPrefillResults(ctx, run.ID, results); err != nil {
 			return err
 		}
-		run.Results = results
+		run.Results, progressed = results, true
 	}
 	if run.State == routing.MirrorPrefillQueued {
-		now := s.clock().UTC()
-		run.State, run.StartedAt = routing.MirrorPrefillResolving, &now
-		if res.State == mirrorReportRunning {
-			return s.routes.UpdateMirrorPrefillRun(ctx, *run)
+		run.State, run.StartedAt, progressed = routing.MirrorPrefillResolving, &now, true
+	}
+	if res.State == mirrorReportRunning {
+		if !progressed {
+			return nil
 		}
+		run.ProgressAt = &now
+		return s.routes.UpdateMirrorPrefillRun(ctx, *run)
 	}
 	switch res.State {
 	case mirrorReportFailed:
@@ -558,16 +584,17 @@ func (s *Service) fanOutPrefill(ctx context.Context, in mirrorDocInputs, run *ro
 	if paths > maxMirrorPrefillPaths || len(raw) > maxMirrorPrefillPathBytes {
 		return s.endMirrorPrefillRun(ctx, run, routing.MirrorPrefillFailed, mirrorCodePrefillTooLarge, notify)
 	}
+	now := s.clock().UTC()
 	fills := s.planMirrorFills(in, run.ResolverServerID, artifacts)
-	for _, f := range fills {
-		if err := s.routes.PutMirrorPrefillFill(ctx, run.ID, f); err != nil {
+	for i := range fills {
+		fills[i].ProgressAt = &now
+		if err := s.routes.PutMirrorPrefillFill(ctx, run.ID, fills[i]); err != nil {
 			return err
 		}
 	}
 	notify[run.ResolverServerID] = true
-	run.Fills = fills
+	run.Fills, run.ProgressAt = fills, &now
 	if len(fills) == 0 {
-		now := s.clock().UTC()
 		run.State, run.FinishedAt = routing.MirrorPrefillDone, &now
 		return s.routes.UpdateMirrorPrefillRun(ctx, *run)
 	}
@@ -673,6 +700,8 @@ func (s *Service) ingestFillResult(ctx context.Context, run *routing.MirrorPrefi
 	if next.State == cur.State && next.Code == cur.Code && next.Done == cur.Done && next.Failed == cur.Failed {
 		return nil
 	}
+	now := s.clock().UTC()
+	next.ProgressAt = &now
 	if err := s.routes.PutMirrorPrefillFill(ctx, run.ID, next); err != nil {
 		return err
 	}
@@ -680,7 +709,9 @@ func (s *Service) ingestFillResult(ctx context.Context, run *routing.MirrorPrefi
 	if isTerminalMirrorFill(state) {
 		notify[serverID] = true
 	}
-	return nil
+	// A fill's progress is its run's.
+	run.ProgressAt = &now
+	return s.routes.UpdateMirrorPrefillRun(ctx, *run)
 }
 
 // completeFilledRun ends a filling run done once every fill is terminal.
@@ -689,7 +720,7 @@ func (s *Service) completeFilledRun(ctx context.Context, run *routing.MirrorPref
 		return nil
 	}
 	now := s.clock().UTC()
-	run.State, run.FinishedAt = routing.MirrorPrefillDone, &now
+	run.State, run.FinishedAt, run.ProgressAt = routing.MirrorPrefillDone, &now, &now
 	return s.routes.UpdateMirrorPrefillRun(ctx, *run)
 }
 
@@ -727,12 +758,18 @@ func (s *Service) ingestCacheDeleteResults(ctx context.Context, serverID string,
 
 // ---- reconciliation ----
 
-// reconcileMirrorPrefill re-checks the active runs: a run whose profile is
-// gone fails (mirror.not_found); a queued or resolving run whose resolver is
-// no longer eligible fails (mirror.resolver_lost); a filling run's open
-// fills whose server no longer serves their source fail
-// (mirror.source_unknown), and a filling run whose fills are all terminal
-// is done. Best effort: a store error is logged and the next hook retries.
+// reconcileMirrorPrefill re-checks the active runs:
+//   - a run whose profile is gone fails (mirror.not_found);
+//   - a run without progress for mirrorPrefillStallAfter fails
+//     (mirror.prefill_stalled), with its open fills;
+//   - a queued or resolving run whose resolver is no longer eligible fails
+//     (mirror.resolver_lost);
+//   - a filling run's open fill fails when it stalled (mirror.prefill_stalled)
+//     or its server is gone, lacks mirror_serve or no longer serves the
+//     source (mirror.source_unknown); a filling run whose fills are all
+//     terminal is done.
+//
+// Best effort: a store error is logged and the next hook retries.
 func (s *Service) reconcileMirrorPrefill(ctx context.Context) {
 	notify := map[string]bool{}
 	s.mirror.prefillMu.Lock()
@@ -764,11 +801,17 @@ func (s *Service) reconcileMirrorPrefillLocked(ctx context.Context, notify map[s
 			firstErr = err
 		}
 	}
+	now := s.clock().UTC()
 	for i := range runs {
 		run := &runs[i]
 		prof, ok := in.st.profile(run.ProfileID)
 		if !ok {
 			keep(s.endMirrorPrefillRun(ctx, run, routing.MirrorPrefillFailed, ErrMirrorNotFound.Error(), notify))
+			continue
+		}
+		if mirrorStalled(now, run.ProgressAt, run.StartedAt, &run.CreatedAt) {
+			keep(s.failOpenFills(ctx, run, mirrorCodePrefillStalled, func(routing.MirrorPrefillFill) bool { return true }, notify))
+			keep(s.endMirrorPrefillRun(ctx, run, routing.MirrorPrefillFailed, mirrorCodePrefillStalled, notify))
 			continue
 		}
 		switch run.State {
@@ -784,25 +827,43 @@ func (s *Service) reconcileMirrorPrefillLocked(ctx context.Context, notify map[s
 				keep(s.endMirrorPrefillRun(ctx, run, routing.MirrorPrefillFailed, mirrorCodeResolverLost, notify))
 			}
 		case routing.MirrorPrefillFilling:
-			keep(s.reconcileFills(ctx, run, serving, byName, notify))
+			keep(s.failOpenFills(ctx, run, mirrorCodePrefillStalled, func(f routing.MirrorPrefillFill) bool {
+				return mirrorStalled(now, f.ProgressAt, run.ProgressAt, &run.CreatedAt)
+			}, notify))
+			// mirrorServers counts a server while it holds the storage
+			// role, is not known to lack mirror_serve and serves the
+			// source: a deleted server, one that lost mirror_serve or
+			// one that stopped serving the source fails its fill at once.
+			keep(s.failOpenFills(ctx, run, mirrorCodeSourceUnknown, func(f routing.MirrorPrefillFill) bool {
+				id, ok := byName[f.SourceName]
+				return !ok || !slices.ContainsFunc(serving[id], func(sv mirrorServing) bool { return sv.srv.ID == f.ServerID })
+			}, notify))
 			keep(s.completeFilledRun(ctx, run))
 		}
 	}
 	return firstErr
 }
 
-// reconcileFills fails the open fills of run whose server no longer serves
-// their source.
-func (s *Service) reconcileFills(ctx context.Context, run *routing.MirrorPrefillRun, serving map[string][]mirrorServing, byName map[string]string, notify map[string]bool) error {
+// mirrorStalled reports whether the latest known progress -- the first
+// non-nil of the times given -- lies more than mirrorPrefillStallAfter
+// before now.
+func mirrorStalled(now time.Time, times ...*time.Time) bool {
+	for _, t := range times {
+		if t != nil {
+			return now.Sub(*t) > mirrorPrefillStallAfter
+		}
+	}
+	return false
+}
+
+// failOpenFills fails the open fills of run that match with code.
+func (s *Service) failOpenFills(ctx context.Context, run *routing.MirrorPrefillRun, code string, match func(routing.MirrorPrefillFill) bool, notify map[string]bool) error {
 	for i, f := range run.Fills {
-		if isTerminalMirrorFill(f.State) {
+		if isTerminalMirrorFill(f.State) || !match(f) {
 			continue
 		}
-		id, ok := byName[f.SourceName]
-		if ok && slices.ContainsFunc(serving[id], func(sv mirrorServing) bool { return sv.srv.ID == f.ServerID }) {
-			continue
-		}
-		f.State, f.Code = mirrorFillFailed, mirrorCodeSourceUnknown
+		now := s.clock().UTC()
+		f.State, f.Code, f.ProgressAt = mirrorFillFailed, code, &now
 		if err := s.routes.PutMirrorPrefillFill(ctx, run.ID, f); err != nil {
 			return err
 		}

@@ -18,6 +18,7 @@ package transfer
 
 import (
 	"encoding/json"
+	"math"
 	"op-ai-server-agent/internal/pkgfmt"
 	"time"
 )
@@ -338,6 +339,67 @@ type MirrorArtifacts struct {
 	// the resolver itself (the gateway maps it to the resolver's id).
 	HolderServerID string   `json:"holder_server_id"`
 	Paths          []string `json:"paths"`
+}
+
+// Bounds of the prefill results in a report. A report travels as ONE frame of
+// at most gwapi.MaxWSFrameBytes (1 MiB), so a run's artifacts are capped at
+// MaxPrefillArtifactBytes JSON-encoded (the gateway fails a run over the same
+// bound, its maxMirrorPrefillPathBytes) and the prefill results of one report
+// at MaxPrefillReportBytes, which leaves the rest of the frame to jobs, fills
+// and deletes.
+const (
+	MaxPrefillArtifactBytes = 512 << 10
+	MaxPrefillReportBytes   = 640 << 10
+	// CodePrefillTooLarge fails a run whose artifacts exceed
+	// MaxPrefillArtifactBytes.
+	CodePrefillTooLarge = "mirror.prefill_too_large"
+)
+
+// BoundPrefillResult returns r unchanged while its encoded artifacts stay
+// within MaxPrefillArtifactBytes. Over the bound it returns r failed with
+// CodePrefillTooLarge and without artifacts; its entry results are kept
+// while they encode within the same bound, else dropped too. cut reports
+// that r was over the bound.
+func BoundPrefillResult(r MirrorPrefillResult) (bounded MirrorPrefillResult, cut bool) {
+	if encodedLen(r.Artifacts) <= MaxPrefillArtifactBytes {
+		return r, false
+	}
+	r.State, r.Code, r.Artifacts = "failed", CodePrefillTooLarge, []MirrorArtifacts{}
+	if encodedLen(r.Entries) > MaxPrefillArtifactBytes {
+		r.Entries = []MirrorPrefillEntryResult{}
+	}
+	return r, true
+}
+
+// BoundPrefillReport keeps the prefill results of one report, in order,
+// within MaxPrefillReportBytes encoded. A result that does not fit is
+// deferred: it is reported as a bare "running" result of its run (no code,
+// entries or artifacts, which the gateway reads as no change), and goes out
+// whole in a later report once the results before it left the document. The
+// first result always goes whole (BoundPrefillResult keeps it below the
+// budget).
+func BoundPrefillReport(list []MirrorPrefillResult) []MirrorPrefillResult {
+	out := make([]MirrorPrefillResult, 0, len(list))
+	left := MaxPrefillReportBytes
+	for i, r := range list {
+		n := encodedLen(r)
+		if i > 0 && n > left {
+			r = MirrorPrefillResult{RunID: r.RunID, State: "running", Entries: []MirrorPrefillEntryResult{}, Artifacts: []MirrorArtifacts{}}
+			n = encodedLen(r)
+		}
+		left -= n
+		out = append(out, r)
+	}
+	return out
+}
+
+// encodedLen is v's JSON length (the largest int when it cannot be encoded).
+func encodedLen(v any) int {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return math.MaxInt
+	}
+	return len(raw)
 }
 
 // MirrorFillResult is one fill's progress or outcome: paths done and failed

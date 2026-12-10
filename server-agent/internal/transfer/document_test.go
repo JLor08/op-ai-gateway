@@ -129,3 +129,69 @@ func TestMirrorReportWire(t *testing.T) {
 		t.Errorf("a nil mirror report travels: %s", raw)
 	}
 }
+
+// prefillArtifacts returns artifacts of about n encoded bytes.
+func prefillArtifacts(n int) []MirrorArtifacts {
+	path := strings.Repeat("p", 1000)
+	paths := make([]string, 0, n/1003+1)
+	for size := 0; size < n; size += len(path) + 3 {
+		paths = append(paths, path)
+	}
+	return []MirrorArtifacts{{Source: "pypi", Paths: paths}}
+}
+
+// TestBoundPrefillResult pins the per-run artifact cap: within the bound a
+// result is unchanged; over it the run fails mirror.prefill_too_large
+// without paths, keeping its entry results only while they fit.
+func TestBoundPrefillResult(t *testing.T) {
+	entries := []MirrorPrefillEntryResult{{Index: 0, State: "ok"}, {Index: 1, State: "failed", Code: "x"}}
+	small := MirrorPrefillResult{RunID: "r", State: "done", Entries: entries, Artifacts: prefillArtifacts(4 << 10)}
+	if got, cut := BoundPrefillResult(small); cut || got.State != "done" || len(got.Artifacts[0].Paths) != len(small.Artifacts[0].Paths) {
+		t.Fatalf("small result cut: %v %+v", cut, got.State)
+	}
+	big := small
+	big.Artifacts = prefillArtifacts(MaxPrefillArtifactBytes + 1)
+	got, cut := BoundPrefillResult(big)
+	if !cut || got.RunID != "r" || got.State != "failed" || got.Code != CodePrefillTooLarge || len(got.Artifacts) != 0 || len(got.Entries) != 2 {
+		t.Fatalf("big result: cut=%v %+v code=%q artifacts=%d entries=%d", cut, got.State, got.Code, len(got.Artifacts), len(got.Entries))
+	}
+	raw, err := json.Marshal(got)
+	if err != nil || !strings.Contains(string(raw), `"artifacts":[]`) {
+		t.Fatalf("cut result wire %s %v", raw, err)
+	}
+	// Entry results that alone outgrow the bound go too.
+	huge := big
+	huge.Entries = make([]MirrorPrefillEntryResult, 0, 20000)
+	for i := range 20000 {
+		huge.Entries = append(huge.Entries, MirrorPrefillEntryResult{Index: i, State: "failed", Code: "mirror.prefill_failed", Message: strings.Repeat("m", 40)})
+	}
+	if got, cut := BoundPrefillResult(huge); !cut || len(got.Entries) != 0 || encodedLen(got) > MaxPrefillArtifactBytes {
+		t.Fatalf("huge entries kept: cut=%v entries=%d", cut, len(got.Entries))
+	}
+}
+
+// TestBoundPrefillReport pins the report budget: results go whole in order
+// while they fit; a later one that does not fit is a bare running result.
+func TestBoundPrefillReport(t *testing.T) {
+	mk := func(id string, n int) MirrorPrefillResult {
+		return MirrorPrefillResult{RunID: id, State: "done", Entries: []MirrorPrefillEntryResult{{Index: 0, State: "ok"}}, Artifacts: prefillArtifacts(n)}
+	}
+	list := []MirrorPrefillResult{mk("a", 400<<10), mk("b", 400<<10), mk("c", 1<<10)}
+	got := BoundPrefillReport(list)
+	if len(got) != 3 || got[0].State != "done" || len(got[0].Artifacts) != 1 {
+		t.Fatalf("first result not whole: %+v", got[0].State)
+	}
+	if b := got[1]; b.RunID != "b" || b.State != "running" || b.Code != "" || len(b.Entries) != 0 || len(b.Artifacts) != 0 {
+		t.Fatalf("second result not deferred: %+v", b)
+	}
+	if c := got[2]; c.State != "done" || len(c.Artifacts) != 1 {
+		t.Fatalf("small result after a deferred one: %+v", c.State)
+	}
+	if n := encodedLen(got); n > MaxPrefillReportBytes+64 {
+		t.Fatalf("bounded report %d bytes", n)
+	}
+	// The caller's list is untouched.
+	if list[1].State != "done" || len(list[1].Artifacts) != 1 {
+		t.Fatal("input list changed")
+	}
+}

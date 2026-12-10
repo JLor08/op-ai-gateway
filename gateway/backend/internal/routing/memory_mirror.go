@@ -58,12 +58,13 @@ func cloneTimePtr(t *time.Time) *time.Time {
 
 func cloneMirrorPrefillFill(f MirrorPrefillFill) MirrorPrefillFill {
 	f.Paths = cloneStrings(f.Paths)
+	f.ProgressAt = cloneTimePtr(f.ProgressAt)
 	return f
 }
 
 func cloneMirrorPrefillRun(r MirrorPrefillRun) MirrorPrefillRun {
 	r.CreatedAt = r.CreatedAt.UTC()
-	r.StartedAt, r.FinishedAt = cloneTimePtr(r.StartedAt), cloneTimePtr(r.FinishedAt)
+	r.StartedAt, r.FinishedAt, r.ProgressAt = cloneTimePtr(r.StartedAt), cloneTimePtr(r.FinishedAt), cloneTimePtr(r.ProgressAt)
 	r.Results = append([]MirrorPrefillResult{}, r.Results...)
 	slices.SortFunc(r.Results, func(a, b MirrorPrefillResult) int { return cmp.Compare(a.Position, b.Position) })
 	fills := make([]MirrorPrefillFill, 0, len(r.Fills))
@@ -316,7 +317,7 @@ func (m *MemoryStore) UpdateMirrorPrefillRun(_ context.Context, run MirrorPrefil
 		return ErrMirrorNotFound
 	}
 	cur.ResolverServerID, cur.State, cur.Code = run.ResolverServerID, run.State, run.Code
-	cur.StartedAt, cur.FinishedAt = cloneTimePtr(run.StartedAt), cloneTimePtr(run.FinishedAt)
+	cur.StartedAt, cur.FinishedAt, cur.ProgressAt = cloneTimePtr(run.StartedAt), cloneTimePtr(run.FinishedAt), cloneTimePtr(run.ProgressAt)
 	m.mirrorPrefillRuns[run.ID] = cur
 	return nil
 }

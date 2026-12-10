@@ -259,11 +259,12 @@ func sameSpec(a, b transfer.MirrorSourceSpec) bool {
 
 // Report is the mirror part of the transfer report: every prefill run, fill
 // and cache delete still in the document, in document order; a terminal
-// result repeats until its entry leaves the document.
+// result repeats until its entry leaves the document. The prefill results
+// are bounded (transfer.BoundPrefillReport), so the report fits one frame.
 func (s *Service) Report() transfer.Report {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pre, fills, dels := s.prefill.list(), s.fills.list(), s.deletes.list()
+	pre, fills, dels := transfer.BoundPrefillReport(s.prefill.list()), s.fills.list(), s.deletes.list()
 	if len(pre) == 0 && len(fills) == 0 && len(dels) == 0 {
 		return transfer.Report{}
 	}
@@ -444,12 +445,18 @@ func (s *Service) runPrefill(ctx context.Context, j *job[transfer.MirrorPrefillR
 	defer stop()
 	res := s.opts.Prefill.Run(ctx, run, base, func(p transfer.MirrorPrefillResult) {
 		p = clonePrefill(p, run.RunID)
+		if bounded, cut := transfer.BoundPrefillResult(p); cut {
+			// Progress over the bound: no paths until the terminal result,
+			// which is cut the same way.
+			p.Entries, p.Artifacts = bounded.Entries, bounded.Artifacts
+		}
 		p.State = stateRunning
 		s.mu.Lock()
 		s.prefill.set(run.RunID, j, p)
 		s.mu.Unlock()
 	})
-	res = clonePrefill(res, run.RunID)
+	// Whatever runner resolved it, no result outgrows a report.
+	res, _ = transfer.BoundPrefillResult(clonePrefill(res, run.RunID))
 	if res.State != stateDone && res.State != stateFailed {
 		res.State = stateFailed
 	}

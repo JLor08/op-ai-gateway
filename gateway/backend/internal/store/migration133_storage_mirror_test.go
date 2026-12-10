@@ -23,9 +23,9 @@ var mirrorMigration133Columns = map[string][]string{
 	"storage_mirror_settings": {"internet", "max_bytes", "retention", "server_id", "updated_at"},
 	"storage_mirror_sources":  {"credential_env", "priority", "server_id", "source_id"},
 	"mirror_identities":       {"container_access", "key_created_at", "key_sealed", "kind", "profile_id", "server_id", "updated_at"},
-	"mirror_prefill_runs":     {"code", "created_at", "finished_at", "id", "profile_id", "resolver_server_id", "started_at", "state", "trigger_kind"},
+	"mirror_prefill_runs":     {"code", "created_at", "finished_at", "id", "profile_id", "progress_at", "resolver_server_id", "started_at", "state", "trigger_kind"},
 	"mirror_prefill_results":  {"code", "message", "position", "run_id", "state"},
-	"mirror_prefill_fills":    {"code", "done", "failed", "holder_server_id", "paths_json", "run_id", "server_id", "source_name", "state"},
+	"mirror_prefill_fills":    {"code", "done", "failed", "holder_server_id", "paths_json", "progress_at", "run_id", "server_id", "source_name", "state"},
 	"mirror_cache_deletes":    {"bytes", "created_at", "entries", "finished_at", "id", "prefix", "server_id", "source_name", "state"},
 }
 

@@ -401,6 +401,8 @@ func TestConformanceMirrorPrefillRunLifecycle(t *testing.T) {
 		r2 := run("mrun_2", "mprof_1", mirrorTestNow.Add(time.Minute))
 		r2.TriggerKind = routing.MirrorPrefillTriggerListChanged
 		r3 := run("mrun_3", "mprof_2", mirrorTestNow.Add(2*time.Minute))
+		created := mirrorTestNow.Add(2 * time.Minute)
+		r3.ProgressAt = &created // carried by the insert
 		for _, r := range []routing.MirrorPrefillRun{r1, r2, r3} {
 			if err := s.CreateMirrorPrefillRun(ctx, r); err != nil {
 				t.Fatalf("create %s: %v", r.ID, err)
@@ -415,7 +417,7 @@ func TestConformanceMirrorPrefillRunLifecycle(t *testing.T) {
 
 		// resolving: the resolver's first report.
 		started := mirrorTestNow.Add(3 * time.Minute)
-		r1.State, r1.StartedAt = routing.MirrorPrefillResolving, &started
+		r1.State, r1.StartedAt, r1.ProgressAt = routing.MirrorPrefillResolving, &started, &started
 		if err := s.UpdateMirrorPrefillRun(ctx, r1); err != nil {
 			t.Fatal(err)
 		}
@@ -447,7 +449,8 @@ func TestConformanceMirrorPrefillRunLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		fillB.State, fillB.Done, fillB.Failed, fillB.Code = "failed", 1, 2, "mirror.upstream_failed"
+		progressed := mirrorTestNow.Add(5 * time.Minute)
+		fillB.State, fillB.Done, fillB.Failed, fillB.Code, fillB.ProgressAt = "failed", 1, 2, "mirror.upstream_failed", &progressed
 		if err := s.PutMirrorPrefillFill(ctx, "mrun_1", fillB); err != nil {
 			t.Fatal(err)
 		}

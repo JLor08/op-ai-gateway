@@ -145,6 +145,9 @@ type MirrorPrefillFill struct {
 	State                                string
 	Done, Failed                         int
 	Code                                 string
+	// ProgressAt is when the fill last changed (nil: never recorded); the
+	// service fails a fill that stalls.
+	ProgressAt *time.Time
 }
 
 // MirrorPrefillRun is one prefill run of a profile on its resolver. Results
@@ -156,8 +159,11 @@ type MirrorPrefillRun struct {
 	State, Code, TriggerKind        string
 	CreatedAt                       time.Time
 	StartedAt, FinishedAt           *time.Time
-	Results                         []MirrorPrefillResult
-	Fills                           []MirrorPrefillFill
+	// ProgressAt is when the run last changed (nil: never recorded); the
+	// service fails a run that stalls.
+	ProgressAt *time.Time
+	Results    []MirrorPrefillResult
+	Fills      []MirrorPrefillFill
 }
 
 // MirrorCacheDelete is a delete of a source's cache entries under Prefix (all
@@ -220,7 +226,8 @@ type MirrorStore interface {
 	// carries, in one transaction; a taken id is store.ErrConflict.
 	CreateMirrorPrefillRun(ctx context.Context, run MirrorPrefillRun) error
 	// UpdateMirrorPrefillRun writes the run's resolver, state, code and
-	// times; its results and fills are written by their own methods.
+	// times (progress included); its results and fills are written by their
+	// own methods.
 	UpdateMirrorPrefillRun(ctx context.Context, run MirrorPrefillRun) error
 	// MirrorPrefillRuns lists a profile's runs newest first, with results
 	// and fills; a non-positive limit means no limit.

@@ -6,6 +6,7 @@ package prefill
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -888,5 +889,38 @@ func TestPrefillCancelledDuringResolveDoesNotWarn(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "level=WARN") {
 		t.Errorf("a cancelled resolve warned:\n%s", logs)
+	}
+}
+
+// TestPrefillTooLargeStops pins the per-run artifact cap: once a run's
+// artifacts outgrow transfer.MaxPrefillArtifactBytes it ends failed with
+// mirror.prefill_too_large and no paths, keeping the entry results, and the
+// next entry does not run.
+func TestPrefillTooLargeStops(t *testing.T) {
+	e := newEndpoint(t)
+	tag := strings.Repeat("a", 200)
+	var names []string
+	serve := map[string]file{}
+	for i := range 2200 {
+		n := fmt.Sprintf("demo-1.0-%d%s-py3-none-any.whl", i, tag)
+		names = append(names, n)
+		serve[n] = file{}
+	}
+	e.addProject("pypi", "demo", false, names, serve)
+	uv := &fakeUV{out: map[string]string{"spec": "demo==1.0\n", "next": "demo==1.0\n"}}
+	res, progress := run(t, newRunner(uv), newRun(pypiEntry(0, "spec"), pypiEntry(1, "next")), e.base())
+	if res.State != "failed" || res.Code != transfer.CodePrefillTooLarge || len(res.Artifacts) != 0 {
+		t.Fatalf("result %s %q artifacts=%d", res.State, res.Code, len(res.Artifacts))
+	}
+	if len(res.Entries) != 1 || entryOf(t, res, 0).State != "ok" {
+		t.Fatalf("entries %+v", res.Entries)
+	}
+	if n := len(uv.recorded()); n != 1 {
+		t.Fatalf("resolver runs = %d, want 1 (the run stops)", n)
+	}
+	for _, p := range progress {
+		if raw, _ := json.Marshal(p.Artifacts); len(raw) > transfer.MaxPrefillArtifactBytes {
+			t.Fatalf("progress with %d artifact bytes", len(raw))
+		}
 	}
 }

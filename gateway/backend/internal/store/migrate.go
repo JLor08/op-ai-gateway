@@ -5823,7 +5823,8 @@ func migration133Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			trigger_kind text not null,
 			created_at ` + ts + ` not null,
 			started_at ` + ts + `,
-			finished_at ` + ts + `
+			finished_at ` + ts + `,
+			progress_at ` + ts + `
 		)`,
 		`create index if not exists idx_mirror_prefill_runs_profile on mirror_prefill_runs(profile_id, created_at)`,
 		`create index if not exists idx_mirror_prefill_runs_state on mirror_prefill_runs(state)`,
@@ -5845,6 +5846,7 @@ func migration133Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			done integer not null default 0,
 			failed integer not null default 0,
 			code text not null default '',
+			progress_at ` + ts + `,
 			primary key (run_id, server_id, source_name)
 		)`,
 		`create table if not exists mirror_cache_deletes (

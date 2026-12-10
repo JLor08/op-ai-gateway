@@ -21,8 +21,10 @@
 // headerTimeout, then no read may wait longer than idleTimeout.
 //
 // Run state: a run is "failed" when it was cancelled (without a code; the
-// entry in progress is not reported) or when it has entries and every one
-// failed (its code is then the first entry's code); otherwise it is "done",
+// entry in progress is not reported), when it has entries and every one
+// failed (its code is then the first entry's code), or when its artifacts
+// outgrow transfer.MaxPrefillArtifactBytes (mirror.prefill_too_large: it
+// stops after that entry and reports no paths); otherwise it is "done",
 // with the failures in the entry results.
 package prefill
 
@@ -173,6 +175,12 @@ func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, interna
 		}
 		res.Entries = append(res.Entries, entryResult(e.Index, code))
 		res.Artifacts = arts.list()
+		if bounded, cut := transfer.BoundPrefillResult(res); cut {
+			// Over the report's artifact bound: the run cannot be
+			// reported whole, so it ends here.
+			r.log.Warn("mirror: prefill run stored more artifacts than a report can carry", "run", run.RunID)
+			return bounded
+		}
 		if progress != nil {
 			p := res
 			p.Entries = slices.Clone(res.Entries)

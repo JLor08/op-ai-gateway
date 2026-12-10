@@ -487,7 +487,7 @@ func (s *SQLStore) DeleteMirrorIdentity(ctx context.Context, serverID, kind stri
 
 // --- prefill runs
 
-const mirrorPrefillRunColumns = `id, profile_id, resolver_server_id, state, code, trigger_kind, created_at, started_at, finished_at`
+const mirrorPrefillRunColumns = `id, profile_id, resolver_server_id, state, code, trigger_kind, created_at, started_at, finished_at, progress_at`
 
 func (s *SQLStore) listMirrorPrefillRuns(ctx context.Context, q string, args ...any) ([]routing.MirrorPrefillRun, error) {
 	rows, err := s.query(ctx, q, args...)
@@ -497,11 +497,11 @@ func (s *SQLStore) listMirrorPrefillRuns(ctx context.Context, q string, args ...
 	out := []routing.MirrorPrefillRun{}
 	for rows.Next() {
 		var (
-			r                 routing.MirrorPrefillRun
-			started, finished sql.NullTime
+			r                           routing.MirrorPrefillRun
+			started, finished, progress sql.NullTime
 		)
 		if err := rows.Scan(&r.ID, &r.ProfileID, &r.ResolverServerID, &r.State, &r.Code, &r.TriggerKind, &r.CreatedAt,
-			&started, &finished); err != nil {
+			&started, &finished, &progress); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scan mirror prefill run: %w", err)
 		}
@@ -510,10 +510,7 @@ func (s *SQLStore) listMirrorPrefillRuns(ctx context.Context, q string, args ...
 			at := started.Time.UTC()
 			r.StartedAt = &at
 		}
-		if finished.Valid {
-			at := finished.Time.UTC()
-			r.FinishedAt = &at
-		}
+		r.FinishedAt, r.ProgressAt = mirrorNullTime(finished), mirrorNullTime(progress)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -584,21 +581,23 @@ func (s *SQLStore) loadMirrorPrefillResults(ctx context.Context, runs []routing.
 }
 
 func (s *SQLStore) loadMirrorPrefillFills(ctx context.Context, runs []routing.MirrorPrefillRun, byID map[string]int, in string, ids []any) error {
-	rows, err := s.query(ctx, `select run_id, server_id, source_name, holder_server_id, paths_json, state, done, failed, code
-		from mirror_prefill_fills where run_id in (`+in+`)`, ids...)
+	rows, err := s.query(ctx, `select run_id, server_id, source_name, holder_server_id, paths_json, state, done, failed, code,
+		progress_at from mirror_prefill_fills where run_id in (`+in+`)`, ids...)
 	if err != nil {
 		return fmt.Errorf("list mirror prefill fills: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			runID string
-			f     routing.MirrorPrefillFill
-			paths string
+			runID    string
+			f        routing.MirrorPrefillFill
+			paths    string
+			progress sql.NullTime
 		)
-		if err := rows.Scan(&runID, &f.ServerID, &f.SourceName, &f.HolderServerID, &paths, &f.State, &f.Done, &f.Failed, &f.Code); err != nil {
+		if err := rows.Scan(&runID, &f.ServerID, &f.SourceName, &f.HolderServerID, &paths, &f.State, &f.Done, &f.Failed, &f.Code, &progress); err != nil {
 			return fmt.Errorf("scan mirror prefill fill: %w", err)
 		}
+		f.ProgressAt = mirrorNullTime(progress)
 		if f.Paths, err = decodeMirrorStrings(paths, "mirror_prefill_fills.paths_json"); err != nil {
 			return err
 		}
@@ -629,12 +628,12 @@ func (s *SQLStore) upsertMirrorPrefillFill(ctx context.Context, ex execer, runID
 		return fmt.Errorf("encode fill paths: %w", err)
 	}
 	if _, err := s.execOn(ctx, ex, `insert into mirror_prefill_fills
-		(run_id, server_id, source_name, holder_server_id, paths_json, state, done, failed, code)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(run_id, server_id, source_name, holder_server_id, paths_json, state, done, failed, code, progress_at)
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		on conflict (run_id, server_id, source_name) do update set holder_server_id = excluded.holder_server_id,
 			paths_json = excluded.paths_json, state = excluded.state, done = excluded.done,
-			failed = excluded.failed, code = excluded.code`,
-		runID, f.ServerID, f.SourceName, f.HolderServerID, paths, f.State, f.Done, f.Failed, f.Code); err != nil {
+			failed = excluded.failed, code = excluded.code, progress_at = excluded.progress_at`,
+		runID, f.ServerID, f.SourceName, f.HolderServerID, paths, f.State, f.Done, f.Failed, f.Code, f.ProgressAt); err != nil {
 		if s.dl.isForeignKeyViolation(err) {
 			return routing.ErrMirrorNotFound
 		}
@@ -649,9 +648,9 @@ func (s *SQLStore) upsertMirrorPrefillFill(ctx context.Context, ex execer, runID
 func (s *SQLStore) CreateMirrorPrefillRun(ctx context.Context, run routing.MirrorPrefillRun) error {
 	return s.inMirrorTx(ctx, "create mirror prefill run", func(tx *sql.Tx) error {
 		if _, err := s.execOn(ctx, tx, `insert into mirror_prefill_runs (`+mirrorPrefillRunColumns+`)
-			values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			run.ID, run.ProfileID, run.ResolverServerID, run.State, run.Code, run.TriggerKind, run.CreatedAt,
-			run.StartedAt, run.FinishedAt); err != nil {
+			run.StartedAt, run.FinishedAt, run.ProgressAt); err != nil {
 			if s.dl.isUniqueViolation(err) {
 				return ErrConflict
 			}
@@ -678,8 +677,8 @@ func (s *SQLStore) CreateMirrorPrefillRun(ctx context.Context, run routing.Mirro
 // UpdateMirrorPrefillRun writes the run's resolver, state, code and times.
 func (s *SQLStore) UpdateMirrorPrefillRun(ctx context.Context, run routing.MirrorPrefillRun) error {
 	res, err := s.exec(ctx, `update mirror_prefill_runs set resolver_server_id = ?, state = ?, code = ?,
-		started_at = ?, finished_at = ? where id = ?`,
-		run.ResolverServerID, run.State, run.Code, run.StartedAt, run.FinishedAt, run.ID)
+		started_at = ?, finished_at = ?, progress_at = ? where id = ?`,
+		run.ResolverServerID, run.State, run.Code, run.StartedAt, run.FinishedAt, run.ProgressAt, run.ID)
 	if err != nil {
 		return fmt.Errorf("update mirror prefill run: %w", err)
 	}
@@ -821,4 +820,13 @@ func (s *SQLStore) ActiveMirrorCacheDeletes(ctx context.Context) ([]routing.Mirr
 	}
 	routing.SortMirrorCacheDeletesOldestFirst(out)
 	return out, nil
+}
+
+// mirrorNullTime is a nullable timestamp as a UTC pointer (nil when NULL).
+func mirrorNullTime(t sql.NullTime) *time.Time {
+	if !t.Valid {
+		return nil
+	}
+	at := t.Time.UTC()
+	return &at
 }

@@ -863,3 +863,60 @@ func TestFillWithoutPeerKeySkipsHolder(t *testing.T) {
 		t.Fatalf("holder asked without a peer key: %q", got)
 	}
 }
+
+// sizedRunner is a PrefillRunner whose runs return artifacts of the encoded
+// size set per run id.
+type sizedRunner struct{ sizes map[string]int }
+
+func (f *sizedRunner) Run(_ context.Context, run transfer.MirrorPrefillRun, _ string, _ func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
+	path := wheelPath("1.0") + strings.Repeat("x", 900)
+	var paths []string
+	for size := 0; size < f.sizes[run.RunID]; size += len(path) + 3 {
+		paths = append(paths, path)
+	}
+	return transfer.MirrorPrefillResult{
+		RunID: run.RunID, State: "done",
+		Entries:   []transfer.MirrorPrefillEntryResult{{Index: 0, State: "ok"}},
+		Artifacts: []transfer.MirrorArtifacts{{Source: "pypi", Paths: paths}},
+	}
+}
+
+// TestPrefillReportStaysWithinFrame pins the agent-side bounds: a run whose
+// artifacts outgrow transfer.MaxPrefillArtifactBytes is reported failed
+// mirror.prefill_too_large without paths, and results that together outgrow
+// the report budget are deferred until the ones before them leave.
+func TestPrefillReportStaysWithinFrame(t *testing.T) {
+	runner := &sizedRunner{sizes: map[string]int{"big": 600 << 10, "mid-1": 400 << 10, "mid-2": 400 << 10}}
+	e := newSvc(t, func(o *Options) { o.Prefill = runner })
+	src := []transfer.MirrorRouteSource{{Name: "pypi", Type: "pypi"}}
+	m := section(true)
+	m.Prefill = []transfer.MirrorPrefillRun{{RunID: "big", Sources: src}, {RunID: "mid-1", Sources: src}, {RunID: "mid-2", Sources: src}}
+	e.s.Apply(docOf(m))
+	within := func(r *transfer.MirrorReport) {
+		t.Helper()
+		raw, err := json.Marshal(r)
+		if err != nil || len(raw) > transfer.MaxPrefillReportBytes+(4<<10) {
+			t.Fatalf("report %d bytes (%v)", len(raw), err)
+		}
+	}
+	r := waitReport(t, e.s, func(r *transfer.MirrorReport) bool {
+		within(r)
+		return len(r.Prefill) == 3 && r.Prefill[0].State == "failed" && r.Prefill[1].State == "done"
+	})
+	if p := r.Prefill[0]; p.RunID != "big" || p.Code != transfer.CodePrefillTooLarge || len(p.Artifacts) != 0 || len(p.Entries) != 1 {
+		t.Fatalf("oversized run: %+v code=%q artifacts=%d", p.State, p.Code, len(p.Artifacts))
+	}
+	if p := r.Prefill[2]; p.RunID != "mid-2" || p.State != "running" || len(p.Artifacts) != 0 {
+		t.Fatalf("third run not deferred: %+v artifacts=%d", p.State, len(p.Artifacts))
+	}
+	// Once the earlier results leave the document, the deferred one goes whole.
+	m.Prefill = m.Prefill[2:]
+	e.s.Apply(docOf(m))
+	r = waitReport(t, e.s, func(r *transfer.MirrorReport) bool {
+		within(r)
+		return len(r.Prefill) == 1 && r.Prefill[0].State == "done"
+	})
+	if p := r.Prefill[0]; p.RunID != "mid-2" || len(p.Artifacts) != 1 || len(p.Artifacts[0].Paths) == 0 {
+		t.Fatalf("deferred run after release: %+v", p)
+	}
+}
