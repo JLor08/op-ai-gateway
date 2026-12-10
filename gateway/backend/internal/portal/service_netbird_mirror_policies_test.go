@@ -378,18 +378,28 @@ func TestMirrorWriteReconcilesPoliciesAsync(t *testing.T) {
 	}
 }
 
-// A server known to lack mirror_client gets no rule; one whose declaration is
-// not known yet keeps it (as everywhere else, a restart must not drop it).
+// A server known to lack mirror_client ("b": it reported an empty feature
+// list) gets no rule; one with no entry in the feature registry ("c": its
+// declaration is not known yet, as after a gateway restart) keeps its rule,
+// as everywhere else.
 func TestMirrorPoliciesFollowClientDeclaration(t *testing.T) {
 	e := newMirrorPolicyEnv(t)
+	seedManagedNetbirdServer(t, e.routes, "c", "c", "g-c", "", rpcPolicyNow)
+	if err := e.routes.UpdateServerNetbirdState(e.ctx, "c", "", "peer-c", "100.64.1.9", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.routes.UpdateServerRoles(e.ctx, "c", []string{routing.ServerRoleAI}); err != nil {
+		t.Fatal(err)
+	}
 	e.serve("st", "src-a")
-	e.identity("a", routing.MirrorIdentityAI, "p-src-a")
-	e.identity("b", routing.MirrorIdentityAI, "p-src-a")
+	for _, id := range []string{"a", "b", "c"} {
+		e.identity(id, routing.MirrorIdentityAI, "p-src-a")
+	}
 	e.svc.agentFeatures = fakeAgentFeatures{
 		"st": {AgentFeatureStorageRole, AgentFeatureMirrorServe}, "a": {AgentFeatureMirrorClient}, "b": {},
 	}
 	e.reconcile()
-	if got := policyGrants(t, e.fake.createdPolicyByName("op-gw-mirror-st")); !slices.Equal(got, []string{"g-a>g-st:7443"}) {
+	if got := policyGrants(t, e.fake.createdPolicyByName("op-gw-mirror-st")); !slices.Equal(got, []string{"g-a>g-st:7443", "g-c>g-st:7443"}) {
 		t.Fatalf("grants = %v", got)
 	}
 }
