@@ -73,10 +73,18 @@ type Options struct {
 	// serverName; it is asked once per new connection, so root changes
 	// apply to the next one. nil: the system roots.
 	TLS func(serverName string) *tls.Config
-	// BridgeAddr is docker0's IPv4 address; nil: DockerBridgeAddr.
-	BridgeAddr func() (netip.Addr, bool)
+	// Bridge is docker0's IPv4 address with its network: the bridge
+	// listener binds the address and accepts peers of the network. nil:
+	// DockerBridge.
+	Bridge func() (netip.Prefix, bool)
+	// BridgePeers are the other local bridge networks whose peers the
+	// bridge listener accepts (Docker's br-* networks), asked per accepted
+	// connection. nil: LocalBridgePrefixes.
+	BridgePeers func() []netip.Prefix
 	// Home is the agent user's home; pip.conf and uv.toml are written
-	// below it (.config/pip, .config/uv). "": no native config.
+	// below it (.config/pip, .config/uv). "": no native config at all
+	// (nothing written or removed, no native config row); the native
+	// environment stays.
 	Home string
 	// WSL are the configured WSL distros' helpers.
 	WSL []HelperCaller
@@ -101,7 +109,16 @@ type envSnapshot struct {
 type boundListener struct {
 	addr string
 	ip   netip.Addr
+	ln   net.Listener
 	srv  *http.Server
+}
+
+// close closes the server, then the listener itself too, so the address
+// is free at once (Serve may not have taken the listener over yet). The
+// server first: Serve then ends with ErrServerClosed, not a listener error.
+func (b *boundListener) close() {
+	_ = b.srv.Close()
+	_ = b.ln.Close()
 }
 
 // Client runs the mirror client from the transfer document's mirror section:
@@ -113,15 +130,17 @@ type Client struct {
 	env atomic.Pointer[envSnapshot]
 
 	mu sync.Mutex
-	// gen counts Applies (0: no document yet).
-	gen uint64
+	// gen counts changes of the effective section (0: no document yet);
+	// fingerprint is the effective section it was bumped for.
+	gen         uint64
+	fingerprint string
 	// active: a section is present; key and containerAccess are its.
 	active          bool
 	key             string
 	containerAccess bool
 	profile         clientcfg.Profile
 	pipConf, uvToml []byte
-	native          sample.MirrorConfigStatus
+	native          *sample.MirrorConfigStatus // nil without Home
 	wsl             []*wslState
 	started         bool
 	lo, br          *boundListener
@@ -132,13 +151,15 @@ func New(o Options) *Client {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	if o.BridgeAddr == nil {
-		o.BridgeAddr = DockerBridgeAddr
+	if o.Bridge == nil {
+		o.Bridge = DockerBridge
 	}
-	c := &Client{
-		o:      o,
-		fwd:    newForwarder(o.TLS, o.Now),
-		native: sample.MirrorConfigStatus{Target: TargetNative, State: configPending, Files: []sample.MirrorConfigFile{}},
+	if o.BridgePeers == nil {
+		o.BridgePeers = LocalBridgePrefixes
+	}
+	c := &Client{o: o, fwd: newForwarder(o.TLS, o.Now)}
+	if o.Home != "" {
+		c.native = &sample.MirrorConfigStatus{Target: TargetNative, State: configPending, Files: []sample.MirrorConfigFile{}}
 	}
 	for _, h := range o.WSL {
 		c.wsl = append(c.wsl, &wslState{h: h})
@@ -152,12 +173,14 @@ func New(o Options) *Client {
 // (or removes the agent's own when the profile has no pypi source), sets
 // the mirror environment and keeps the listeners up. A nil section stops
 // the listeners, removes the agent's native files and clears the
-// environment. The WSL distros follow on the next WSL pass.
+// environment. The WSL distros follow on the next WSL pass; their
+// generation moves only when the effective section (key, profile, file
+// contents, container access) changed, so an unrelated document change
+// neither resets them to pending nor resends a removal.
 func (c *Client) Apply(doc transfer.Document) {
 	sec := doc.Mirror
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.gen++
 	if sec == nil {
 		c.active, c.key, c.containerAccess = false, "", false
 		c.profile, c.pipConf, c.uvToml = clientcfg.Profile{}, nil, nil
@@ -168,9 +191,29 @@ func (c *Client) Apply(doc transfer.Document) {
 		c.pipConf, c.uvToml = clientcfg.PipConf(c.profile), clientcfg.UVToml(c.profile)
 		c.fwd.configure(sec.ReadKey, sec.Sources)
 	}
-	c.native = c.writeNative()
+	if fp := c.fingerprintLocked(); c.gen == 0 || fp != c.fingerprint {
+		c.gen++
+		c.fingerprint = fp
+	}
+	if c.o.Home != "" {
+		row := c.writeNative()
+		c.native = &row
+	}
 	c.publishEnvLocked()
 	c.reconcileLocked()
+}
+
+// fingerprintLocked identifies the effective section: whether one is
+// present, its key, container access, profile and file contents.
+func (c *Client) fingerprintLocked() string {
+	b, _ := json.Marshal(struct {
+		Active          bool
+		Key             string
+		ContainerAccess bool
+		Profile         clientcfg.Profile
+		PipConf, UVToml []byte
+	}{c.active, c.key, c.containerAccess, c.profile, c.pipConf, c.uvToml})
+	return string(b)
 }
 
 // Report is empty: the client's state travels in the capabilities.
@@ -278,9 +321,12 @@ func (c *Client) Caps() *sample.MirrorClientCaps {
 	if c.br != nil {
 		caps.BridgeAddr = c.br.ip.String()
 	}
-	native := c.native
-	native.Files = slices.Clone(native.Files)
-	caps.Config = []sample.MirrorConfigStatus{native}
+	caps.Config = []sample.MirrorConfigStatus{}
+	if c.native != nil {
+		native := *c.native
+		native.Files = slices.Clone(native.Files)
+		caps.Config = append(caps.Config, native)
+	}
 	caps.Setup = []sample.MirrorSetupStatus{nativeSetup}
 	for _, st := range c.wsl {
 		caps.Config = append(caps.Config, st.configRow(c.gen))
@@ -308,11 +354,8 @@ func profileOf(sources []transfer.MirrorRouteSource, port int) clientcfg.Profile
 }
 
 // writeNative writes (or, without content, removes) the native pip.conf and
-// uv.toml below Home and returns the native config status.
+// uv.toml below Home (set) and returns the native config status.
 func (c *Client) writeNative() sample.MirrorConfigStatus {
-	if c.o.Home == "" {
-		return sample.MirrorConfigStatus{Target: TargetNative, State: configFailed, Files: []sample.MirrorConfigFile{}}
-	}
 	targets := []struct {
 		name, path string
 		content    []byte
@@ -414,22 +457,45 @@ func setupStatus(target, binary string, raw []byte, port int) sample.MirrorSetup
 func (c *Client) reconcileLocked() {
 	port := strconv.Itoa(c.o.Port)
 	var wantLo, wantBr string
-	var brIP netip.Addr
+	var bridge netip.Prefix
 	if c.started && c.active {
 		wantLo = net.JoinHostPort("127.0.0.1", port)
 		if c.containerAccess {
-			if ip, ok := c.o.BridgeAddr(); ok && ip.IsValid() {
-				brIP, wantBr = ip, net.JoinHostPort(ip.String(), port)
+			if p, ok := c.o.Bridge(); ok && p.IsValid() {
+				bridge, wantBr = p, net.JoinHostPort(p.Addr().String(), port)
 			}
 		}
 	}
-	c.lo = c.ensureLocked(c.lo, wantLo, netip.AddrFrom4([4]byte{127, 0, 0, 1}))
-	c.br = c.ensureLocked(c.br, wantBr, brIP)
+	c.lo = c.ensureLocked(c.lo, wantLo, netip.AddrFrom4([4]byte{127, 0, 0, 1}), nil)
+	c.br = c.ensureLocked(c.br, wantBr, bridge.Addr(), c.bridgePeerAllowed(bridge))
 }
 
-func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr) *boundListener {
+// bridgePeerAllowed accepts a peer of bridge's network or of a local
+// bridge network (BridgePeers, asked per connection so a new compose
+// network is accepted at once): Linux accepts packets for the docker0
+// address on every interface (weak host model), so without this check an
+// off-host peer routing the bridge network through this host would read
+// the mirror with the agent's key.
+func (c *Client) bridgePeerAllowed(bridge netip.Prefix) func(netip.Addr) bool {
+	return func(peer netip.Addr) bool {
+		peer = peer.Unmap()
+		if bridge.Contains(peer) {
+			return true
+		}
+		for _, p := range c.o.BridgePeers() {
+			if p.Contains(peer) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// ensureLocked returns cur when it already listens on want, else closes it
+// and binds want (none for ""). allow, when set, filters the peers.
+func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr, allow func(netip.Addr) bool) *boundListener {
 	if cur != nil && cur.addr != want {
-		_ = cur.srv.Close()
+		cur.close()
 		cur = nil
 	}
 	if cur != nil || want == "" {
@@ -440,7 +506,10 @@ func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr) *b
 		slog.Warn("mirror client: forwarder bind failed; retrying", "addr", want, "error", err)
 		return nil
 	}
-	b := &boundListener{addr: want, ip: ip, srv: &http.Server{
+	if allow != nil {
+		ln = &peerFilter{Listener: ln, allow: allow}
+	}
+	b := &boundListener{addr: want, ip: ip, ln: ln, srv: &http.Server{
 		Handler:           c.fwd,
 		ReadHeaderTimeout: listenerReadHeaderTimeout,
 		IdleTimeout:       listenerIdleTimeout,
@@ -449,6 +518,27 @@ func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr) *b
 	}}
 	go c.serve(b, ln)
 	return b
+}
+
+// peerFilter closes every accepted connection whose peer allow refuses,
+// before any byte is read from it.
+type peerFilter struct {
+	net.Listener
+	allow func(netip.Addr) bool
+}
+
+func (l *peerFilter) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if tcp, ok := conn.RemoteAddr().(*net.TCPAddr); ok && l.allow(tcp.AddrPort().Addr()) {
+			return conn, nil
+		}
+		slog.Debug("mirror client: refused a bridge peer outside the local bridge networks", "peer", conn.RemoteAddr().String())
+		_ = conn.Close()
+	}
 }
 
 // serve serves b until it is closed; a listener that fails on its own is

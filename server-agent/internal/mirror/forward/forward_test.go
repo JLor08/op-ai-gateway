@@ -5,6 +5,7 @@ package forward
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -213,6 +214,7 @@ func TestForwarderRoutesWithKey(t *testing.T) {
 		"Authorization":   {"Bearer client-secret"},
 		"Accept":          {"text/html"},
 		"Range":           {"bytes=0-3"},
+		"If-Range":        {`"abc"`},
 		"If-None-Match":   {`"x"`},
 		"User-Agent":      {"pip/25.0"},
 		"Cookie":          {"session=1"},
@@ -229,7 +231,7 @@ func TestForwarderRoutesWithKey(t *testing.T) {
 	if got := r.Header.Get("Authorization"); got != "Bearer "+testKey {
 		t.Errorf("upstream Authorization = %q, want the read key", got)
 	}
-	for k, want := range map[string]string{"Accept": "text/html", "Range": "bytes=0-3", "If-None-Match": `"x"`, "User-Agent": "pip/25.0"} {
+	for k, want := range map[string]string{"Accept": "text/html", "Range": "bytes=0-3", "If-Range": `"abc"`, "If-None-Match": `"x"`, "User-Agent": "pip/25.0"} {
 		if got := r.Header.Get(k); got != want {
 			t.Errorf("upstream %s = %q, want %q", k, got, want)
 		}
@@ -423,7 +425,7 @@ func TestForwarderNoFailoverAfterBytes(t *testing.T) {
 		}
 	})
 	b := newStorage(t, ok("from b"))
-	_, fwd := newTestForwarder(t, newFakeClock(), nil, a.endpoint(t, "a"), b.endpoint(t, "b"))
+	f, fwd := newTestForwarder(t, newFakeClock(), nil, a.endpoint(t, "a"), b.endpoint(t, "b"))
 
 	resp, err := http.Get(fwd.URL + "/pypi/files/x/y.whl")
 	if err != nil {
@@ -436,6 +438,12 @@ func TestForwarderNoFailoverAfterBytes(t *testing.T) {
 	}
 	if strings.Contains(string(got), "from b") || b.hits.Load() != 0 {
 		t.Fatalf("failed over after bytes were sent (b hits %d, body %q)", b.hits.Load(), got)
+	}
+	// The storage side broke: a is backed off. The forwarder handler may
+	// still be unwinding; closing the test server waits for it.
+	fwd.Close()
+	if st := f.sourceStatus(); st[0].State != stateDegraded || st[0].ActiveServerID != "b" {
+		t.Fatalf("source status after a broken body = %+v, want degraded via b", st)
 	}
 }
 
@@ -463,7 +471,7 @@ func TestForwarderMethods(t *testing.T) {
 func TestForwarderUnknownSource404(t *testing.T) {
 	st := newStorage(t, ok("body"))
 	f, fwd := newTestForwarder(t, newFakeClock(), nil, st.endpoint(t, "s1"))
-	for _, p := range []string{"/other/simple/", "/", "/pypi", "/v1/mirror/pypi/simple/", "/pypi/../other/simple/", "/pypi/simple/%2e%2e/x", "/pypi/./simple/"} {
+	for _, p := range []string{"/other/simple/", "/", "/pypi", "/v1/mirror/pypi/simple/", "/pypi/../other/simple/", "/pypi/simple/%2e%2e/x", "/pypi/./simple/", "/pypi//simple/", "/pypi/simple//x"} {
 		resp, body := get(t, http.MethodGet, fwd.URL+p, nil)
 		if resp.StatusCode != http.StatusNotFound || errorCode(t, body) != codeSourceUnknown {
 			t.Errorf("%s: status %d body %q, want 404 %s", p, resp.StatusCode, body, codeSourceUnknown)
@@ -547,5 +555,88 @@ func TestForwarderNeverLogsTheKey(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), testKey) {
 		t.Fatalf("the read key was logged:\n%s", buf.String())
+	}
+}
+
+func TestForwarderMissWinsOverALater5xx(t *testing.T) {
+	a := newStorage(t, missOffline("a misses"))
+	b := newStorage(t, status(http.StatusServiceUnavailable))
+	_, fwd := newTestForwarder(t, newFakeClock(), nil, a.endpoint(t, "a"), b.endpoint(t, "b"))
+	resp, body := get(t, http.MethodGet, fwd.URL+"/pypi/files/x/y.whl", nil)
+	if resp.StatusCode != http.StatusNotFound || resp.Header.Get(headerMirror) != missOfflineValue || !strings.Contains(body, "a misses") {
+		t.Fatalf("status %d header %q body %q, want a's miss-offline", resp.StatusCode, resp.Header.Get(headerMirror), body)
+	}
+}
+
+func TestForwarderPartialContent(t *testing.T) {
+	content := strings.Repeat("0123456789", 10)
+	st := newStorage(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"v1"`)
+		http.ServeContent(w, r, "f.whl", time.Time{}, strings.NewReader(content))
+	})
+	_, fwd := newTestForwarder(t, newFakeClock(), nil, st.endpoint(t, "s1"))
+	resp, body := get(t, http.MethodGet, fwd.URL+"/pypi/files/x/f.whl", http.Header{"Range": {"bytes=10-19"}, "If-Range": {`"v1"`}})
+	if resp.StatusCode != http.StatusPartialContent || body != content[10:20] {
+		t.Fatalf("status %d body %q, want 206 with bytes 10-19", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Content-Range"); got != "bytes 10-19/100" {
+		t.Fatalf("Content-Range = %q", got)
+	}
+}
+
+func TestForwarderClientDisconnectDoesNotBackOff(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	st := newStorage(t, func(_ http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-r.Context().Done() // never answers; the client gives up
+	})
+	f, fwd := newTestForwarder(t, newFakeClock(), nil, st.endpoint(t, "s1"))
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fwd.URL+"/pypi/simple/", nil)
+	errc := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultTransport.RoundTrip(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		errc <- err
+	}()
+	<-entered
+	cancel()
+	<-errc
+	fwd.Close() // waits for the forwarder handler
+	if s := f.sourceStatus(); s[0].State != stateOK {
+		t.Fatalf("a client disconnect backed the endpoint off: %+v", s)
+	}
+}
+
+func TestForwarderRewritesMirrorLocations(t *testing.T) {
+	var loc atomic.Value
+	st := newStorage(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", loc.Load().(string))
+		w.WriteHeader(http.StatusMovedPermanently)
+	})
+	ep := st.endpoint(t, "s1")
+	_, fwd := newTestForwarder(t, newFakeClock(), nil, ep)
+	self := "http://" + net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port))
+	for in, want := range map[string]string{
+		"/v1/mirror/pypi/simple/torch/?x=1": "/pypi/simple/torch/?x=1",
+		self + "/v1/mirror/pypi/a%2Fb#frag": "/pypi/a%2Fb#frag",
+		"https://example.org/v1/mirror/x":   "https://example.org/v1/mirror/x",
+		"/other/path":                       "/other/path",
+		"https://" + ep.Host + ":1/v1/m":    "https://" + ep.Host + ":1/v1/m",
+	} {
+		loc.Store(in)
+		resp, _ := get(t, http.MethodGet, fwd.URL+"/pypi/simple/torch", nil)
+		if got := resp.Header.Get("Location"); got != want {
+			t.Errorf("Location %q became %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestUpstreamRequestRefusesABadEscape(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/pypi/simple/", nil)
+	if _, err := upstreamRequest(r, testKey, "pypi", "%zz"); err == nil {
+		t.Fatal("a bad escape built an upstream request")
 	}
 }

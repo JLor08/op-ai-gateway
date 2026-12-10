@@ -66,8 +66,11 @@ func newTestClient(t *testing.T, o Options) *Client {
 	if o.SetupStatePath == "" {
 		o.SetupStatePath = filepath.Join(t.TempDir(), "state.json")
 	}
-	if o.BridgeAddr == nil {
-		o.BridgeAddr = func() (netip.Addr, bool) { return netip.Addr{}, false }
+	if o.Bridge == nil {
+		o.Bridge = func() (netip.Prefix, bool) { return netip.Prefix{}, false }
+	}
+	if o.BridgePeers == nil {
+		o.BridgePeers = func() []netip.Prefix { return nil }
 	}
 	if o.Executable == "" {
 		o.Executable = "/opt/op/op-ai-server-agent"
@@ -258,8 +261,8 @@ func TestClientContainerBind(t *testing.T) {
 	_ = probe.Close()
 	st := newStorage(t, ok("index"))
 	port := freePort(t)
-	bridge := netip.MustParseAddr("::1")
-	c := newTestClient(t, Options{Port: port, BridgeAddr: func() (netip.Addr, bool) { return bridge, true }})
+	bridge := netip.MustParsePrefix("::1/128")
+	c := newTestClient(t, Options{Port: port, Bridge: func() (netip.Prefix, bool) { return bridge, true }})
 	sec := testSection(st.endpoint(t, "s1"))
 	sec.ContainerAccess = true
 	c.Apply(docWith(sec))
@@ -592,4 +595,178 @@ func TestClientReportIsEmpty(t *testing.T) {
 		t.Fatalf("Report = %+v, want empty", r)
 	}
 	var _ transfer.Consumer = c
+}
+
+func TestClientBridgePeerFilter(t *testing.T) {
+	var mu sync.Mutex
+	peers := []netip.Prefix{netip.MustParsePrefix("172.18.0.0/16")}
+	c := newTestClient(t, Options{Port: freePort(t), BridgePeers: func() []netip.Prefix {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(peers)
+	}})
+	allow := c.bridgePeerAllowed(netip.MustParsePrefix("172.17.0.1/16"))
+	for addr, want := range map[string]bool{
+		"172.17.0.2":        true, // docker0's network
+		"::ffff:172.17.0.9": true, // the same, v4-mapped
+		"172.18.0.3":        true, // a compose network
+		"198.51.100.7":      false,
+		"172.19.0.2":        false,
+		"::1":               false,
+	} {
+		if got := allow(netip.MustParseAddr(addr)); got != want {
+			t.Errorf("allow(%s) = %v, want %v", addr, got, want)
+		}
+	}
+	// The peer list is asked per connection: a new compose network is
+	// accepted at once.
+	mu.Lock()
+	peers = append(peers, netip.MustParsePrefix("172.19.0.0/16"))
+	mu.Unlock()
+	if !allow(netip.MustParseAddr("172.19.0.2")) {
+		t.Error("a new bridge network's peer is refused")
+	}
+}
+
+func TestPeerFilterClosesRefusedConnections(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	f := newForwarder(nil, time.Now)
+	f.configure(testKey, testSection(st.endpoint(t, "s1")).Sources)
+	t.Cleanup(f.close)
+	for _, tc := range []struct {
+		allowed []netip.Prefix
+		served  bool
+	}{
+		{[]netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}, false},
+		{[]netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}, true},
+	} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed := tc.allowed
+		srv := &http.Server{Handler: f, ReadHeaderTimeout: time.Second}
+		go func() {
+			_ = srv.Serve(&peerFilter{Listener: ln, allow: func(a netip.Addr) bool {
+				return slices.ContainsFunc(allowed, func(p netip.Prefix) bool { return p.Contains(a) })
+			}})
+		}()
+		req, _ := http.NewRequest(http.MethodGet, "http://"+ln.Addr().String()+"/pypi/simple/", nil)
+		resp, err := http.DefaultTransport.RoundTrip(req)
+		switch {
+		case tc.served && (err != nil || resp.StatusCode != http.StatusOK):
+			t.Errorf("an allowed peer was not served: %v", err)
+		case !tc.served && err == nil:
+			t.Errorf("a refused peer got an answer: %d", resp.StatusCode)
+		}
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		_ = srv.Close()
+	}
+	if st.hits.Load() != 1 {
+		t.Fatalf("storage hits = %d, want only the allowed peer's", st.hits.Load())
+	}
+}
+
+func TestClientNoHomeNoNativeConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home) // no fallback to the process's home either
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	c := New(Options{
+		Port: port, SetupStatePath: filepath.Join(t.TempDir(), "state.json"),
+		Bridge: func() (netip.Prefix, bool) { return netip.Prefix{}, false }, BridgePeers: func() []netip.Prefix { return nil },
+	})
+	t.Cleanup(c.close)
+	c.Apply(docWith(testSection(st.endpoint(t, "s1"))))
+	if row := configRow(c.Caps(), TargetNative); row.Target != "" {
+		t.Fatalf("native config row without Home: %+v", row)
+	}
+	if len(c.Caps().Config) != 0 {
+		t.Fatalf("config rows = %+v, want none", c.Caps().Config)
+	}
+	if got, want := c.EnvFor(TargetNative), clientcfg.Env(testProfile(port)); !slices.Equal(got, want) {
+		t.Fatalf("EnvFor(native) = %v, want %v", got, want)
+	}
+	c.Apply(docWith(nil))
+	if entries, _ := os.ReadDir(home); len(entries) != 0 {
+		t.Fatalf("something was written below $HOME: %v", entries)
+	}
+	if len(c.Caps().Config) != 0 {
+		t.Fatal("a nil section added a native config row")
+	}
+}
+
+func TestClientUnrelatedApplyKeepsWSLState(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	other := newStorage(t, ok("index"))
+	port := freePort(t)
+	h := &fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles()}
+	c := newTestClient(t, Options{Port: port, WSL: []HelperCaller{h}})
+	c.Apply(docWith(testSection(st.endpoint(t, "s1"))))
+	c.wslPass(context.Background())
+	// Another etag, the same section; then other endpoints only (they
+	// change no file): the distro stays current.
+	c.Apply(transfer.Document{ETag: "e2", Mirror: testSection(st.endpoint(t, "s1"))})
+	if row := configRow(c.Caps(), "wsl:Ubuntu"); row.State != configCurrent {
+		t.Fatalf("after an unrelated Apply: %+v, want current", row)
+	}
+	c.Apply(docWith(testSection(other.endpoint(t, "s2"))))
+	if row := configRow(c.Caps(), "wsl:Ubuntu"); row.State != configCurrent {
+		t.Fatalf("after an endpoint change: %+v, want current", row)
+	}
+	// A changed key is a new generation.
+	sec := testSection(st.endpoint(t, "s1"))
+	sec.ReadKey = "another-key"
+	c.Apply(docWith(sec))
+	if row := configRow(c.Caps(), "wsl:Ubuntu"); row.State != configPending {
+		t.Fatalf("after a key change: %+v, want pending", row)
+	}
+
+	// Inactive: the removal goes once, and a second nil document does not
+	// send it again.
+	h.mu.Lock()
+	h.files = []clientcfg.FileStatus{{Name: "pip.conf", State: clientcfg.StateRemoved}, {Name: "uv.toml", State: clientcfg.StateRemoved}}
+	h.mu.Unlock()
+	c.Apply(docWith(nil))
+	c.wslPass(context.Background())
+	c.Apply(transfer.Document{ETag: "e3"})
+	c.wslPass(context.Background())
+	_, cfgs := h.calls()
+	removes := 0
+	for _, hdr := range cfgs {
+		if hdr.Remove {
+			removes++
+		}
+	}
+	if removes != 1 {
+		t.Fatalf("remove sent %d times, want once", removes)
+	}
+	if row := configRow(c.Caps(), "wsl:Ubuntu"); row.State != configCurrent {
+		t.Fatalf("after the second nil document: %+v, want current", row)
+	}
+}
+
+func TestClientApplyMidPassDiscardsTheStaleResult(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	block := make(chan struct{})
+	h := &blockingHelper{fakeHelper: fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles()}, block: block, entered: make(chan struct{})}
+	c := newTestClient(t, Options{Port: freePort(t), WSL: []HelperCaller{h}})
+	c.Apply(docWith(testSection(st.endpoint(t, "s1"))))
+	h.armed.Store(true)
+	done := make(chan struct{})
+	go func() {
+		c.wslPass(context.Background())
+		close(done)
+	}()
+	<-h.entered
+	sec := testSection(st.endpoint(t, "s1"))
+	sec.Sources = append(sec.Sources, transfer.MirrorRouteSource{Name: "extra", Type: "pypi", Endpoints: sec.Sources[0].Endpoints})
+	c.Apply(docWith(sec)) // new file contents: a new generation
+	close(block)
+	<-done
+	if row := configRow(c.Caps(), "wsl:Ubuntu"); row.State != configPending {
+		t.Fatalf("the stale pass result was kept: %+v, want pending", row)
+	}
 }

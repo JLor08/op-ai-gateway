@@ -44,6 +44,7 @@ const (
 	codeSourceUnknown    = "mirror.source_unknown"
 	codeUpstreamFailed   = "mirror.upstream_failed"
 	codeMethodNotAllowed = "mirror.method_not_allowed"
+	codeBadRequest       = "mirror.bad_request"
 )
 
 // Source states (sample.MirrorSourceStatus.State).
@@ -56,7 +57,8 @@ const (
 // Timeouts and the backoff of the Global Constraints.
 const (
 	// backoff is how long an endpoint that failed (connection error,
-	// timeout, 5xx) is tried only as a last resort.
+	// timeout, 5xx, a body that broke off) is tried only as a last resort:
+	// the backoff reorders the endpoints, it never skips one.
 	backoff = 30 * time.Second
 	// dialTimeout bounds a TCP connect to a storage listener.
 	dialTimeout = 5 * time.Second
@@ -72,7 +74,7 @@ const (
 
 // forwardedRequestHeaders are the only client request headers passed on.
 // Everything else -- the client's Authorization above all -- is dropped.
-var forwardedRequestHeaders = []string{"Accept", "Range", "If-None-Match", "If-Modified-Since", "User-Agent"}
+var forwardedRequestHeaders = []string{"Accept", "Range", "If-Range", "If-None-Match", "If-Modified-Since", "User-Agent"}
 
 // hopByHopHeaders are never passed on in an answer (RFC 9110 7.6.1), nor
 // any header the answer's Connection names.
@@ -336,13 +338,20 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, codeSourceUnknown)
 		return
 	}
-	f.forward(w, r, t.key, name, rest, eps)
+	base, err := upstreamRequest(r, t.key, name, rest)
+	if err != nil {
+		// The client's request cannot be forwarded; no endpoint is to
+		// blame.
+		writeError(w, http.StatusBadRequest, codeBadRequest)
+		return
+	}
+	f.forward(w, r, base, t.key, name, eps)
 }
 
 // splitPath splits the request path into the source name and the escaped
-// rest after /<source>/. ok is false without that slash, or when a segment
-// of the rest is "." or ".." (the storage's router would clean it into
-// another route).
+// rest after /<source>/. ok is false without that slash, when a segment of
+// the rest is "." or ".." (the storage's router would clean it into another
+// route), or when a segment other than the last is empty (//).
 func splitPath(u *url.URL) (name, rest string, ok bool) {
 	name, _, found := strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
 	if !found || !clientcfg.ValidSourceName(name) {
@@ -354,80 +363,31 @@ func splitPath(u *url.URL) (name, rest string, ok bool) {
 		return "", "", false
 	}
 	rest = escaped[len(prefix):]
-	unescaped := u.Path[len(prefix):]
-	for _, seg := range strings.Split(unescaped, "/") {
-		if seg == "." || seg == ".." {
+	segs := strings.Split(u.Path[len(prefix):], "/")
+	for i, seg := range segs {
+		if seg == "." || seg == ".." || (seg == "" && i < len(segs)-1) {
 			return "", "", false
 		}
 	}
 	return name, rest, true
 }
 
-// failedAnswer is a failing storage answer kept to pass on when no endpoint
-// answers better: its status, headers and (bounded) body.
-type failedAnswer struct {
-	status int
-	header http.Header
-	body   []byte
-}
-
-// forward tries the endpoints in order and passes on the first answer that
-// is neither a failure (connection error, timeout, 5xx) nor a miss-offline
-// 404. When every endpoint fails, the last real answer is passed (with its
-// X-OP-Mirror header), else 502 mirror.upstream_failed. Once an answer's
-// headers are written there is no failover: a body that breaks off aborts
-// the client's connection.
-func (f *forwarder) forward(w http.ResponseWriter, r *http.Request, key, name, rest string, eps []endpoint) {
-	var last *failedAnswer
-	for _, ep := range f.order(eps) {
-		resp, err := f.roundTrip(r, key, ep, name, rest)
-		if err != nil {
-			if r.Context().Err() != nil {
-				return // the client went away; not the endpoint's fault
-			}
-			f.markFailed(name, ep, failureReason(err))
-			continue
-		}
-		switch {
-		case resp.StatusCode >= http.StatusInternalServerError:
-			f.markFailed(name, ep, "status "+strconv.Itoa(resp.StatusCode))
-			last = keepFailed(resp)
-			continue
-		case resp.Header.Get(headerMirror) == missOfflineValue:
-			// A miss is about one file, not the server's health: no backoff.
-			last = keepFailed(resp)
-			continue
-		}
-		f.markHealthy(ep)
-		f.pass(w, r, key, resp)
-		return
-	}
-	if last == nil {
-		writeError(w, http.StatusBadGateway, codeUpstreamFailed)
-		return
-	}
-	copyAnswerHeaders(w.Header(), last.header, key)
-	w.Header().Del("Content-Length")
-	w.WriteHeader(last.status)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(last.body)
-	}
-}
-
-// roundTrip sends the request to ep: the forwarded headers, the read key as
-// the bearer (none without a key), the path under /v1/mirror/<source>/ and
-// the client's query unchanged.
-func (f *forwarder) roundTrip(r *http.Request, key string, ep endpoint, name, rest string) (*http.Response, error) {
+// upstreamRequest is the request every endpoint gets, without its scheme
+// and host: the path under /v1/mirror/<source>/ with the client's escaping,
+// the client's query unchanged, the forwarded headers and the read key as
+// the bearer (none without a key). An error is the client's request's.
+func upstreamRequest(r *http.Request, key, name, rest string) (*http.Request, error) {
 	escaped := "/v1/mirror/" + name + "/" + rest
 	path, err := url.PathUnescape(escaped)
 	if err != nil {
 		return nil, err
 	}
-	u := &url.URL{Scheme: ep.scheme, Host: ep.hostport, Path: path, RawPath: escaped, RawQuery: r.URL.RawQuery}
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), http.NoBody)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://upstream.invalid/", http.NoBody)
 	if err != nil {
 		return nil, err
 	}
+	req.URL = &url.URL{Path: path, RawPath: escaped, RawQuery: r.URL.RawQuery}
+	req.Host = ""
 	for _, h := range forwardedRequestHeaders {
 		if vs := r.Header.Values(h); len(vs) > 0 {
 			req.Header[h] = append([]string(nil), vs...)
@@ -439,6 +399,72 @@ func (f *forwarder) roundTrip(r *http.Request, key string, ep endpoint, name, re
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
+	return req, nil
+}
+
+// failedAnswer is a failing storage answer kept to pass on when no endpoint
+// answers better: its status, headers, (bounded) body and endpoint.
+type failedAnswer struct {
+	status int
+	header http.Header
+	body   []byte
+	ep     endpoint
+}
+
+// forward tries the endpoints in order and passes on the first answer that
+// is neither a failure (connection error, timeout, 5xx) nor a miss-offline
+// 404. When every endpoint fails, a miss-offline answer is passed (with its
+// X-OP-Mirror header; the last one), else the last 5xx, else 502
+// mirror.upstream_failed. Once an answer's headers are written there is no
+// failover: a body that breaks off aborts the client's connection (and
+// backs the endpoint off when the storage side broke).
+func (f *forwarder) forward(w http.ResponseWriter, r *http.Request, base *http.Request, key, name string, eps []endpoint) {
+	var lastMiss, lastFail *failedAnswer
+	for _, ep := range f.order(eps) {
+		resp, err := f.roundTrip(r, base, ep)
+		if err != nil {
+			if r.Context().Err() != nil {
+				return // the client went away; not the endpoint's fault
+			}
+			f.markFailed(name, ep, failureReason(err))
+			continue
+		}
+		switch {
+		case resp.StatusCode >= http.StatusInternalServerError:
+			f.markFailed(name, ep, "status "+strconv.Itoa(resp.StatusCode))
+			lastFail = keepFailed(resp, ep)
+			continue
+		case resp.Header.Get(headerMirror) == missOfflineValue:
+			// A miss is about one file, not the server's health: no backoff.
+			lastMiss = keepFailed(resp, ep)
+			continue
+		}
+		f.markHealthy(ep)
+		f.pass(w, r, key, name, ep, resp)
+		return
+	}
+	last := lastMiss
+	if last == nil {
+		last = lastFail
+	}
+	if last == nil {
+		writeError(w, http.StatusBadGateway, codeUpstreamFailed)
+		return
+	}
+	copyAnswerHeaders(w.Header(), last.header, key, last.ep)
+	w.Header().Del("Content-Length")
+	w.WriteHeader(last.status)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(last.body)
+	}
+}
+
+// roundTrip sends base to ep.
+func (f *forwarder) roundTrip(r *http.Request, base *http.Request, ep endpoint) (*http.Response, error) {
+	req := base.Clone(r.Context())
+	u := *base.URL
+	u.Scheme, u.Host = ep.scheme, ep.hostport
+	req.URL = &u
 	return f.transport(ep).RoundTrip(req)
 }
 
@@ -460,36 +486,57 @@ func failureReason(err error) string {
 	return "connection error"
 }
 
-// keepFailed reads and closes a failing answer, keeping at most
+// keepFailed reads and closes a failing answer of ep, keeping at most
 // failedBodyMax of its body.
-func keepFailed(resp *http.Response) *failedAnswer {
+func keepFailed(resp *http.Response, ep endpoint) *failedAnswer {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, failedBodyMax))
-	return &failedAnswer{status: resp.StatusCode, header: resp.Header, body: body}
+	return &failedAnswer{status: resp.StatusCode, header: resp.Header, body: body, ep: ep}
 }
 
-// pass writes resp to the client. A body that breaks off once the headers
-// are out aborts the connection, so the client never takes a truncated
-// answer for a whole one.
-func (f *forwarder) pass(w http.ResponseWriter, r *http.Request, key string, resp *http.Response) {
+// readSide records a body's read error (not EOF), so a copy failure can be
+// told apart: the storage side broke, or the client did.
+type readSide struct {
+	r   io.Reader
+	err error
+}
+
+func (b *readSide) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && err != io.EOF {
+		b.err = err
+	}
+	return n, err
+}
+
+// pass writes ep's answer to the client. A body that breaks off once the
+// headers are out aborts the connection, so the client never takes a
+// truncated answer for a whole one; when the storage side broke (not the
+// client), ep is backed off.
+func (f *forwarder) pass(w http.ResponseWriter, r *http.Request, key, name string, ep endpoint, resp *http.Response) {
 	defer resp.Body.Close()
-	copyAnswerHeaders(w.Header(), resp.Header, key)
+	copyAnswerHeaders(w.Header(), resp.Header, key, ep)
 	w.WriteHeader(resp.StatusCode)
 	if r.Method == http.MethodHead {
 		return
 	}
 	rc := http.NewResponseController(w)
 	_ = rc.Flush() // the headers go out now, not with the first buffered bytes
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	body := &readSide{r: resp.Body}
+	if _, err := io.Copy(w, body); err != nil {
 		_ = rc.Flush()
+		if body.err != nil && r.Context().Err() == nil {
+			f.markFailed(name, ep, "answer body broke off")
+		}
 		panic(http.ErrAbortHandler)
 	}
 }
 
-// copyAnswerHeaders copies an answer's headers except the hop-by-hop ones,
+// copyAnswerHeaders copies ep's answer headers except the hop-by-hop ones,
 // those the answer's Connection names, any (Proxy-)Authorization, and any
-// value that carries the read key.
-func copyAnswerHeaders(dst, src http.Header, key string) {
+// value that carries the read key; a Location under /v1/mirror/ becomes
+// the forwarder's path.
+func copyAnswerHeaders(dst, src http.Header, key string, ep endpoint) {
 	drop := map[string]bool{"Authorization": true}
 	for _, h := range hopByHopHeaders {
 		drop[h] = true
@@ -507,9 +554,40 @@ func copyAnswerHeaders(dst, src http.Header, key string) {
 			if key != "" && strings.Contains(v, key) {
 				continue
 			}
+			if http.CanonicalHeaderKey(k) == "Location" {
+				v = forwarderLocation(v, ep)
+			}
 			dst.Add(k, v)
 		}
 	}
+}
+
+// forwarderLocation maps a storage Location under /v1/mirror/ (a path, or
+// an absolute URL of ep itself) to the forwarder's /<source>/... path with
+// the same query and fragment; any other Location is returned unchanged.
+func forwarderLocation(loc string, ep endpoint) string {
+	u, err := url.Parse(loc)
+	if err != nil || u.Opaque != "" || u.User != nil {
+		return loc
+	}
+	if u.Host != "" || u.Scheme != "" {
+		if !strings.EqualFold(u.Scheme, ep.scheme) || !strings.EqualFold(u.Host, ep.hostport) {
+			return loc
+		}
+	}
+	const mirrorPrefix = "/v1/mirror/"
+	p := u.EscapedPath()
+	if !strings.HasPrefix(p, mirrorPrefix) {
+		return loc
+	}
+	out := "/" + strings.TrimPrefix(p, mirrorPrefix)
+	if u.RawQuery != "" || u.ForceQuery {
+		out += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		out += "#" + u.EscapedFragment()
+	}
+	return out
 }
 
 // writeError writes the forwarder's own error answer, {"code":...}.

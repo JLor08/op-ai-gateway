@@ -7,6 +7,9 @@ package forward
 
 import "net/netip"
 
-// DockerBridgeAddr reports no Docker bridge: container access is a Linux
+// DockerBridge reports no Docker bridge: container access is a Linux
 // (docker0) feature.
-func DockerBridgeAddr() (netip.Addr, bool) { return netip.Addr{}, false }
+func DockerBridge() (netip.Prefix, bool) { return netip.Prefix{}, false }
+
+// LocalBridgePrefixes reports no bridge networks.
+func LocalBridgePrefixes() []netip.Prefix { return nil }
