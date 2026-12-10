@@ -137,7 +137,8 @@ type DeleteTarget = { prefix: string; exact: boolean };
 
 // useCacheDelete runs the confirmed delete of the current source, reports the
 // queued delete, and lists the page again once after RELIST_DELAY_MS (the
-// delete's end state is not observable here).
+// delete's end state is not observable here). A delete that resolves after
+// an unmount reports nothing and arms no re-list.
 function useCacheDelete(
   api: MirrorCacheApi,
   serverId: string,
@@ -149,15 +150,17 @@ function useCacheDelete(
   const [target, setTarget] = useState<DeleteTarget | null>(null);
   const [error, setError] = useState('');
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mounted = useRef(true);
   const relistRef = useRef(relist);
   relistRef.current = relist;
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
       if (timer.current) clearTimeout(timer.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const confirm = async () => {
     const chosen = target;
@@ -165,12 +168,13 @@ function useCacheDelete(
     if (!chosen || source === undefined) return;
     try {
       const d = await api.deleteStorageMirrorCache(serverId, source, chosen.prefix, chosen.exact);
+      if (!mounted.current) return;
       setError('');
       onDeleted?.(d);
       if (timer.current) clearTimeout(timer.current);
       timer.current = setTimeout(() => relistRef.current(), RELIST_DELAY_MS);
     } catch (err) {
-      setError(formatPortalError(err, t));
+      if (mounted.current) setError(formatPortalError(err, t));
     }
   };
 

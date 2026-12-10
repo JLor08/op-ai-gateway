@@ -54,6 +54,8 @@ func TestHFPrefillSpec(t *testing.T) {
 		"empty pattern":      `{"repo":"org/m","include":[""]}`,
 		"long pattern":       `{"repo":"org/m","include":["` + strings.Repeat("a", 201) + `"]}`,
 		"control in pattern": `{"repo":"org/m","include":["a\u0007"]}`,
+		"comma in include":   `{"repo":"org/m","include":["a,b"]}`,
+		"comma in exclude":   `{"repo":"org/m","include":["*"],"exclude":["*.bin,*.pt"]}`,
 		"pattern not string": `{"repo":"org/m","include":[1]}`,
 		"trailing data":      `{"repo":"org/m","include":["*"]} {}`,
 		"not an object":      `["org/m"]`,
@@ -116,7 +118,7 @@ func TestFilesPrefillSpec(t *testing.T) {
 }
 
 // TestRedirectHostWildcard: a redirect host may be "*.<domain>" with at
-// least two labels after "*." (the agent's redirectHostMatches never matches
+// least two labels after "*." (the agent's RedirectHostMatches never matches
 // a shorter one).
 func TestRedirectHostWildcard(t *testing.T) {
 	for _, h := range []string{"*.hf.co", "*.cdn.example.test", "files.pythonhosted.org"} {

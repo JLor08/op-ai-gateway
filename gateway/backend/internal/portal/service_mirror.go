@@ -820,11 +820,11 @@ func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string, confi
 		if !slices.Contains(typeOrder, e.Type) {
 			return nil, fmt.Errorf("%w: prefill entry %d has type %q, not one of the profile's", ErrMirrorConfigInvalid, i, e.Type)
 		}
-		spec, err := canonicalMirrorPrefillSpec(i, e)
+		spec, subject, err := canonicalMirrorPrefillSpec(i, e)
 		if err != nil {
 			return nil, err
 		}
-		if covered, ok := mirrorPrefillCoverage[e.Type]; ok && !covered(spec, configs[e.Type]) {
+		if covered, ok := mirrorPrefillCoverage[e.Type]; ok && !covered(subject, configs[e.Type]) {
 			return nil, fmt.Errorf("%w: prefill entry %d: no %s source of the profile covers the URL", ErrMirrorConfigInvalid, i, e.Type)
 		}
 		if total += len(spec); total > maxMirrorPrefillListBytes {
@@ -839,13 +839,14 @@ func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string, confi
 
 // canonicalMirrorPrefillSpec returns the spec to store for entry i: the
 // type's canonical spec (mirrorPrefillSpecCheckers), else the trimmed spec,
-// at most 4 KiB either way. A raw spec longer than the whole list's bound
+// at most 4 KiB either way, and the subject its coverage rule reads (the
+// checker's, else the spec). A raw spec longer than the whole list's bound
 // is refused before any parsing. A JSON-typed spec (mirrorPrefillJSONSpecs)
 // is compacted first, so the whitespace of a formatted object passes the
 // printable-text check; a raw control character inside a JSON string is no
 // JSON and stays refused.
-func canonicalMirrorPrefillSpec(i int, e MirrorPrefillEntryDTO) (string, error) {
-	spec := strings.TrimSpace(e.Spec)
+func canonicalMirrorPrefillSpec(i int, e MirrorPrefillEntryDTO) (spec, subject string, err error) {
+	spec = strings.TrimSpace(e.Spec)
 	if mirrorPrefillJSONSpecs[e.Type] && len(spec) <= maxMirrorPrefillListBytes {
 		var b bytes.Buffer
 		if json.Compact(&b, []byte(spec)) == nil {
@@ -856,19 +857,20 @@ func canonicalMirrorPrefillSpec(i int, e MirrorPrefillEntryDTO) (string, error) 
 		// A control character (a newline above all) could smuggle a
 		// second requirement line or a uv option into the resolver's
 		// input.
-		return "", fmt.Errorf("%w: prefill entry %d spec is blank, too long or not printable text", ErrMirrorConfigInvalid, i)
+		return "", "", fmt.Errorf("%w: prefill entry %d spec is blank, too long or not printable text", ErrMirrorConfigInvalid, i)
 	}
+	subject = spec
 	if check, ok := mirrorPrefillSpecCheckers[e.Type]; ok {
-		canonical, reason := check(spec)
+		canonical, subj, reason := check(spec)
 		if reason != "" {
-			return "", fmt.Errorf("%w: prefill entry %d spec refused: %s", ErrMirrorConfigInvalid, i, reason)
+			return "", "", fmt.Errorf("%w: prefill entry %d spec refused: %s", ErrMirrorConfigInvalid, i, reason)
 		}
-		spec = canonical
+		spec, subject = canonical, subj
 	}
 	if len(spec) > maxMirrorPrefillSpecBytes {
-		return "", fmt.Errorf("%w: prefill entry %d spec is longer than %d bytes", ErrMirrorConfigInvalid, i, maxMirrorPrefillSpecBytes)
+		return "", "", fmt.Errorf("%w: prefill entry %d spec is longer than %d bytes", ErrMirrorConfigInvalid, i, maxMirrorPrefillSpecBytes)
 	}
-	return spec, nil
+	return spec, subject, nil
 }
 
 // mirrorProfileConfigs are the decoded configs of the sources among links,

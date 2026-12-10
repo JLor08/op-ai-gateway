@@ -237,13 +237,8 @@ func TestCacheListingBadResultsFail(t *testing.T) {
 	m := newCacheListFixture(t)
 	long := strings.Repeat("k", 1025)
 	e := cacheListEntry("files/a")
-	badKind := e
-	badKind.Kind = "weird"
 	cases := map[string]AgentMirrorCacheListResult{
 		"unknown state":  {State: "maybe"},
-		"bad key":        {State: "done", Entries: []AgentMirrorCacheEntryDTO{cacheListEntry(long)}, Matched: 1},
-		"empty key":      {State: "done", Entries: []AgentMirrorCacheEntryDTO{cacheListEntry("")}, Matched: 1},
-		"bad kind":       {State: "done", Entries: []AgentMirrorCacheEntryDTO{badKind}, Matched: 1},
 		"bad next":       {State: "done", Next: long},
 		"matched < page": {State: "done", Entries: []AgentMirrorCacheEntryDTO{e}, Matched: 0},
 		"too many":       {State: "done", Entries: make([]AgentMirrorCacheEntryDTO, 3), Matched: 3},
@@ -265,6 +260,52 @@ func TestCacheListingBadResultsFail(t *testing.T) {
 	m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{ID: dto.ID, State: "failed", Code: "mirror.source_unknown"}}})
 	if got, _ := m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, dto.ID); got.State != MirrorCacheListFailed || got.ErrorCode != "mirror.source_unknown" {
 		t.Fatalf("failed result: %+v", got)
+	}
+}
+
+// An unusable entry (an empty, over-long or non-printable key, a negative
+// size, a kind or origin that is not a token) is left out of the listing
+// instead of failing the page; a kind or origin this gateway does not know
+// but that is a token is kept as sent, so a newer agent's values do not
+// break an older gateway.
+func TestCacheListingSkipsUnusableEntries(t *testing.T) {
+	m := newCacheListFixture(t)
+	with := func(key string, f func(*AgentMirrorCacheEntryDTO)) AgentMirrorCacheEntryDTO {
+		e := cacheListEntry(key)
+		f(&e)
+		return e
+	}
+	keep := func(*AgentMirrorCacheEntryDTO) {}
+	entries := []AgentMirrorCacheEntryDTO{
+		with("files/a", keep),
+		with("", keep),
+		with(strings.Repeat("k", 1025), keep),
+		with("files/\x01", keep),
+		with("files/\xff", keep),
+		with("files/neg", func(e *AgentMirrorCacheEntryDTO) { e.Size = -1 }),
+		with("files/badkind", func(e *AgentMirrorCacheEntryDTO) { e.Kind = "Weird!" }),
+		with("files/badorigin", func(e *AgentMirrorCacheEntryDTO) { e.Origin = "x y" }),
+		with("files/newkind", func(e *AgentMirrorCacheEntryDTO) { e.Kind = "blob" }),
+		with("files/neworigin", func(e *AgentMirrorCacheEntryDTO) { e.Origin = "peer_sync" }),
+	}
+	dto, err := m.svc.RequestMirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, MirrorCacheListRequest{Source: "a", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.report(t, m.st.ID, AgentMirrorReport{CacheLists: []AgentMirrorCacheListResult{{ID: dto.ID, State: "done", Entries: entries, Next: "files/neworigin", Matched: 40}}})
+	got, err := m.svc.MirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, dto.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{}
+	for _, e := range got.Entries {
+		keys = append(keys, e.Key)
+	}
+	if got.State != MirrorCacheListReady || !slices.Equal(keys, []string{"files/a", "files/newkind", "files/neworigin"}) || got.Matched != 40 || got.Next != "files/neworigin" {
+		t.Fatalf("listing = %+v (keys %v)", got, keys)
+	}
+	if got.Entries[1].Kind != "blob" || got.Entries[2].Origin != "peer_sync" {
+		t.Fatalf("unknown token values not kept: %+v", got.Entries)
 	}
 }
 

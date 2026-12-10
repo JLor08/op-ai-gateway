@@ -72,9 +72,11 @@ var (
 )
 
 var (
-	mirrorCacheListCodeRE   = regexp.MustCompile(`^[a-z0-9_.]{1,64}$`)
-	mirrorCacheListKinds    = []string{"artifact", "meta"}
-	mirrorCacheListOrigins  = []string{"on_demand", "prefill", "sync"}
+	mirrorCacheListCodeRE = regexp.MustCompile(`^[a-z0-9_.]{1,64}$`)
+	// mirrorCacheListTokenRE is what an entry's kind and origin must look
+	// like: the known values (artifact, meta; on_demand, prefill, sync) and
+	// any other a newer agent may report, passed through as sent.
+	mirrorCacheListTokenRE  = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 	errMirrorCacheListEntry = errors.New("unusable cache entry")
 )
 
@@ -381,9 +383,10 @@ func (s *Service) recordMirrorCacheListResult(serverID string, res AgentMirrorCa
 
 // judgeMirrorCacheListResult turns an agent's list result into a listing
 // state. A failure keeps a code of the agent's alphabet; a success must carry
-// at most limit well-formed entries, a well-formed cursor and a matched count
-// of at least the entries it lists, else the listing fails with
-// mirror.bad_response.
+// at most limit entries, a well-formed cursor and a matched count of at
+// least the entries it lists, else the listing fails with
+// mirror.bad_response. An unusable entry (checkMirrorCacheEntry) is left out
+// of the page rather than failing it, so one odd key does not hide the rest.
 func judgeMirrorCacheListResult(res AgentMirrorCacheListResult, limit int) (state, next string, matched int, entries []MirrorCacheEntryDTO, code string) {
 	bad := func(reason string) (string, string, int, []MirrorCacheEntryDTO, string) {
 		slog.Warn("mirror cache listing: unusable result", "list_id", res.ID, "reason", reason)
@@ -407,19 +410,26 @@ func judgeMirrorCacheListResult(res AgentMirrorCacheListResult, limit int) (stat
 		return bad("invalid cursor or count")
 	}
 	entries = make([]MirrorCacheEntryDTO, 0, len(res.Entries))
+	skipped := 0
 	for _, e := range res.Entries {
-		if err := checkMirrorCacheEntry(e); err != nil {
-			return bad(err.Error())
+		if checkMirrorCacheEntry(e) != nil {
+			skipped++
+			continue
 		}
 		entries = append(entries, MirrorCacheEntryDTO(e))
+	}
+	if skipped > 0 {
+		slog.Warn("mirror cache listing: unusable entries left out", "list_id", res.ID, "skipped", skipped)
 	}
 	return MirrorCacheListReady, res.Next, res.Matched, entries, ""
 }
 
-// checkMirrorCacheEntry is why one listed entry is unusable (nil when fine).
+// checkMirrorCacheEntry is why one listed entry is unusable (nil when fine):
+// an empty key or one validMirrorCacheText refuses, a negative size, or a
+// kind or origin that is not a token (mirrorCacheListTokenRE).
 func checkMirrorCacheEntry(e AgentMirrorCacheEntryDTO) error {
 	if e.Key == "" || !validMirrorCacheText(e.Key) || e.Size < 0 ||
-		!slices.Contains(mirrorCacheListKinds, e.Kind) || !slices.Contains(mirrorCacheListOrigins, e.Origin) {
+		!mirrorCacheListTokenRE.MatchString(e.Kind) || !mirrorCacheListTokenRE.MatchString(e.Origin) {
 		return errMirrorCacheListEntry
 	}
 	return nil

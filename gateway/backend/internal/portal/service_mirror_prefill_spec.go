@@ -27,19 +27,27 @@ const (
 	mirrorHFType        = "huggingface"
 	mirrorFilesType     = "files"
 	// mirrorFilesBaseURLField is the files source config value its entries
-	// must lie below (mirrorFilesEntryCovered).
+	// must lie below (mirrorFilesURLCovered).
 	mirrorFilesBaseURLField = "base_url"
 )
 
 // mirrorPrefillSpecCheckers check one trimmed, printable spec of their type
-// and return its canonical form, or why it is refused.
-var mirrorPrefillSpecCheckers = map[string]func(spec string) (canonical, reason string){
-	mirrorPrefillUVType: checkPypiPrefillSpec,
-	mirrorHFType:        checkHFPrefillSpec,
-	mirrorFilesType: func(spec string) (string, string) {
-		canonical, _, reason := checkFilesPrefillSpec(spec)
-		return canonical, reason
-	},
+// and return its canonical form and the subject a coverage rule
+// (mirrorPrefillCoverage) reads -- the file URL for files, the canonical
+// spec otherwise -- or why it is refused.
+var mirrorPrefillSpecCheckers = map[string]func(spec string) (canonical, subject, reason string){
+	mirrorPrefillUVType: canonicalIsSubject(checkPypiPrefillSpec),
+	mirrorHFType:        canonicalIsSubject(checkHFPrefillSpec),
+	mirrorFilesType:     checkFilesPrefillSpec,
+}
+
+// canonicalIsSubject adapts a checker whose coverage subject is its
+// canonical spec.
+func canonicalIsSubject(check func(string) (string, string)) func(string) (string, string, string) {
+	return func(spec string) (string, string, string) {
+		canonical, reason := check(spec)
+		return canonical, canonical, reason
+	}
 }
 
 // mirrorPrefillJSONSpecs are the types whose specs are JSON objects: their
@@ -49,11 +57,11 @@ var mirrorPrefillJSONSpecs = map[string]bool{mirrorHFType: true, mirrorFilesType
 
 // mirrorPrefillCoverage holds, per type whose entries must lie below one of
 // the profile's sources of that type, whether the configs of those sources
-// cover a canonical spec. A type without an entry needs no coverage. A
-// source write that changes the config of such a type's source rechecks the
-// profiles holding it (recheckSourceProfiles).
-var mirrorPrefillCoverage = map[string]func(spec string, configs []map[string]string) bool{
-	mirrorFilesType: mirrorFilesEntryCovered,
+// cover an entry's subject (what its checker returned). A type without an
+// entry needs no coverage. A source write that changes the config of such a
+// type's source rechecks the profiles holding it (recheckSourceProfiles).
+var mirrorPrefillCoverage = map[string]func(subject string, configs []map[string]string) bool{
+	mirrorFilesType: mirrorFilesURLCovered,
 }
 
 // checkPypiPrefillSpec is the pypi line screen (checkMirrorPrefillSpecLine);
@@ -276,7 +284,7 @@ func checkHFPrefillSpec(spec string) (string, string) {
 	case len(s.Include) == 0 || len(s.Include) > maxMirrorHFPatterns || len(s.Exclude) > maxMirrorHFPatterns:
 		return "", "include needs 1 to 32 patterns, exclude at most 32"
 	case !validMirrorHFPatterns(s.Include) || !validMirrorHFPatterns(s.Exclude):
-		return "", "a pattern is empty, longer than 200 bytes or not printable text"
+		return "", "a pattern is empty, longer than 200 bytes, not printable text or holds a comma"
 	}
 	if s.Exclude == nil {
 		s.Exclude = []string{}
@@ -284,9 +292,16 @@ func checkHFPrefillSpec(spec string) (string, string) {
 	return encodeMirrorSpec(s), ""
 }
 
+// validMirrorHFPatterns reports whether every pattern is usable: not empty,
+// at most maxMirrorHFPatternBytes of printable UTF-8 and without a comma.
+// The portal edits a pattern list as one comma-separated field, so a comma
+// inside a pattern would not survive an edit; Hugging Face's fnmatch has no
+// brace syntax, so a pattern with a comma is of little use anyway. The
+// agent accepts a superset.
 func validMirrorHFPatterns(list []string) bool {
 	return !slices.ContainsFunc(list, func(p string) bool {
-		return p == "" || len(p) > maxMirrorHFPatternBytes || !utf8.ValidString(p) || strings.ContainsFunc(p, unicode.IsControl)
+		return p == "" || len(p) > maxMirrorHFPatternBytes || !utf8.ValidString(p) || strings.ContainsFunc(p, unicode.IsControl) ||
+			strings.Contains(p, ",")
 	})
 }
 
@@ -333,13 +348,10 @@ func mirrorFilesPath(p string) bool {
 	return true
 }
 
-// mirrorFilesEntryCovered reports whether a files spec's URL lies below the
-// base URL of one of the files source configs (mirrorFilesCovers).
-func mirrorFilesEntryCovered(spec string, configs []map[string]string) bool {
-	_, fileURL, reason := checkFilesPrefillSpec(spec)
-	if reason != "" {
-		return false
-	}
+// mirrorFilesURLCovered reports whether a files entry's URL (the one
+// checkFilesPrefillSpec returned) lies below the base URL of one of the
+// files source configs (mirrorFilesCovers).
+func mirrorFilesURLCovered(fileURL string, configs []map[string]string) bool {
 	bases := make([]string, 0, len(configs))
 	for _, cfg := range configs {
 		if base := cfg[mirrorFilesBaseURLField]; base != "" {

@@ -214,12 +214,13 @@ export interface MirrorCacheDelete {
 }
 
 // One entry of a storage server's mirror cache. kind and origin are open
-// enums typed as the known values (a newer gateway may add more).
+// enums: the known values, or any other token a newer agent reports (the
+// gateway passes it through; the browser shows an unknown origin as sent).
 export interface MirrorCacheEntry {
   key: string;
   size: number;
-  kind: 'artifact' | 'meta';
-  origin: 'on_demand' | 'prefill' | 'sync';
+  kind: 'artifact' | 'meta' | (string & {});
+  origin: 'on_demand' | 'prefill' | 'sync' | (string & {});
   fetched_at: string;
   last_access: string;
   unverified: boolean;

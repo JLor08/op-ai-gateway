@@ -439,13 +439,12 @@ function MirrorLastDelete({
   lastDelete,
 }: Readonly<{ t: Translation; lastDelete: MirrorCacheDelete | null }>) {
   if (!lastDelete) return null;
+  const state = mirrorStateLabel(lastDelete.state, t);
   return (
     <Alert severity="info" data-testid="storage-mirror-last-delete">
-      {t.mirrorCacheDeleteStatus(
-        lastDelete.source,
-        lastDelete.prefix,
-        mirrorStateLabel(lastDelete.state, t),
-      )}
+      {lastDelete.exact
+        ? t.mirrorCacheDeleteEntryStatus(lastDelete.prefix, lastDelete.source, state)
+        : t.mirrorCacheDeleteStatus(lastDelete.source, lastDelete.prefix, state)}
     </Alert>
   );
 }

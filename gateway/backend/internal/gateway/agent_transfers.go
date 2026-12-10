@@ -144,7 +144,7 @@ func (s *Server) handleAgentTransferReport(w http.ResponseWriter, r *http.Reques
 
 // ingestTransferReport is the transport-agnostic core of the report ingest. It
 // decodes and bounds the report (a mirror part out of bounds is dropped on its
-// own), records the progress of the entries that name
+// own, a cache list result out of bounds fails alone), records the progress of the entries that name
 // a running job of serverID, and hands the report to the portal, which finishes
 // the jobs that report a terminal phase. A store error is returned (the agent
 // repeats a terminal outcome until the job leaves its document).
@@ -162,6 +162,7 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 		slog.Warn("agent transfer report: mirror part out of bounds; dropped", "server_id", serverID)
 		rep.Mirror = nil
 	}
+	boundMirrorCacheLists(serverID, rep.Mirror)
 	if s.Portal == nil {
 		return errors.New("transfer report: no portal")
 	}
@@ -181,18 +182,15 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 }
 
 // mirrorReportWithinBounds reports whether a report's mirror part (nil
-// passes) stays within the maxTransferReportMirror* bounds.
+// passes) stays within the maxTransferReportMirror* bounds of its prefill,
+// fill and delete results. The cache list results are bounded on their own
+// (boundMirrorCacheLists), so one bad list result costs only itself.
 func mirrorReportWithinBounds(m *portal.AgentMirrorReport) bool {
 	if m == nil {
 		return true
 	}
-	if len(m.Prefill) > maxTransferReportMirrorPrefill || len(m.Fills) > maxTransferReportMirrorFills || len(m.CacheDeletes) > maxTransferReportMirrorDeletes || len(m.CacheLists) > maxTransferReportMirrorLists {
+	if len(m.Prefill) > maxTransferReportMirrorPrefill || len(m.Fills) > maxTransferReportMirrorFills || len(m.CacheDeletes) > maxTransferReportMirrorDeletes {
 		return false
-	}
-	for _, res := range m.CacheLists {
-		if !mirrorCacheListResultWithinBounds(res) {
-			return false
-		}
 	}
 	for _, run := range m.Prefill {
 		if len(run.Entries) > maxTransferReportMirrorEntries || len(run.Artifacts) > maxTransferReportMirrorArtifacts {
@@ -200,6 +198,32 @@ func mirrorReportWithinBounds(m *portal.AgentMirrorReport) bool {
 		}
 	}
 	return true
+}
+
+// codeMirrorListBadResponse is the code a cache list result over its bounds
+// fails with (the portal's mirror.bad_response).
+const codeMirrorListBadResponse = "mirror.bad_response"
+
+// boundMirrorCacheLists bounds a mirror part's cache list results (nil m
+// passes): more than maxTransferReportMirrorLists results drop the list
+// results (which of them to trust is unknown), and one result over its
+// entry or key bounds becomes a failed result with mirror.bad_response, so
+// its listing ends at once; the other results stay.
+func boundMirrorCacheLists(serverID string, m *portal.AgentMirrorReport) {
+	if m == nil {
+		return
+	}
+	if len(m.CacheLists) > maxTransferReportMirrorLists {
+		slog.Warn("agent transfer report: too many mirror cache list results; dropped", "server_id", serverID, "results", len(m.CacheLists))
+		m.CacheLists = nil
+		return
+	}
+	for i, res := range m.CacheLists {
+		if !mirrorCacheListResultWithinBounds(res) {
+			slog.Warn("agent transfer report: mirror cache list result out of bounds; failed", "server_id", serverID, "list_id", res.ID)
+			m.CacheLists[i] = portal.AgentMirrorCacheListResult{ID: res.ID, State: "failed", Code: codeMirrorListBadResponse}
+		}
+	}
 }
 
 // mirrorCacheListResultWithinBounds reports whether one cache list result

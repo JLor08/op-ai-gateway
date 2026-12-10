@@ -168,6 +168,18 @@ describe('StorageMirrorSection', () => {
         entries: [entry],
       })),
       getMirrorCacheListing: vi.fn(),
+      deleteStorageMirrorCache: vi.fn(async () => ({
+        id: 'd2',
+        server_id: 'st1',
+        source: 'pypi',
+        prefix: 'simple/torch/a.whl',
+        exact: true,
+        state: 'queued',
+        entries: 0,
+        bytes: 0,
+        created_at: '2026-12-10T00:00:00Z',
+        finished_at: null,
+      })),
     });
     fireEvent.click(await screen.findByRole('button', { name: t.mirrorCacheShow }));
     fireEvent.click(
@@ -184,7 +196,10 @@ describe('StorageMirrorSection', () => {
         true,
       ),
     );
-    expect(await screen.findByTestId('storage-mirror-last-delete')).toBeInTheDocument();
+    // An exact delete names the one key, not a prefix.
+    expect(await screen.findByTestId('storage-mirror-last-delete')).toHaveTextContent(
+      t.mirrorCacheDeleteEntryStatus('simple/torch/a.whl', 'pypi', t.mirrorStateQueued),
+    );
   });
 
   it('lets a manager delete a cache prefix, and run the prefill of a profile with a served source', async () => {

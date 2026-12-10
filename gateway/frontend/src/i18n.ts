@@ -5344,7 +5344,7 @@ const de = {
   errorMirrorConfigInvalid: 'Die Mirror-Konfiguration ist ungültig',
   errorMirrorProfileConflict: 'Ein Profil enthält höchstens eine Quelle je Variantengruppe',
   errorMirrorCacheListUnsupported:
-    'Der Agent dieses Servers kann den Cache nicht auflisten; Agent aktualisieren.',
+    'Der Agent dieses Servers kann den Cache nicht auflisten und keine einzelnen Einträge löschen; Agent aktualisieren.',
   errorMirrorCacheListLimit: 'Es laufen bereits zu viele Auflistungen. Gleich erneut versuchen.',
   errorMirrorCacheListExpired: 'Die Auflistung ist abgelaufen. Erneut anzeigen.',
   errorMirrorProfilePrimary: 'Genau eine Quelle des Profils muss die primäre Quelle sein',
@@ -5536,6 +5536,8 @@ const de = {
     const below = b ? ` unter ${b}` : '';
     return `Löschen in ${a}${below}: ${c}`;
   },
+  mirrorCacheDeleteEntryStatus: (key: string, source: string, state: string) =>
+    `Löschen von ${key} in ${source}: ${state}`,
   mirrorCacheTitle: 'Cache durchsuchen',
   mirrorCachePrefix: 'Präfix-Filter',
   mirrorCacheShow: 'Anzeigen',
@@ -10391,7 +10393,8 @@ const en: PortalMessages = {
   errorMirrorTypeUnknown: 'No server agent reports this source type',
   errorMirrorConfigInvalid: 'The mirror configuration is invalid',
   errorMirrorProfileConflict: 'A profile holds at most one source per variant group',
-  errorMirrorCacheListUnsupported: "This server's agent cannot list its cache; update the agent.",
+  errorMirrorCacheListUnsupported:
+    "This server's agent cannot list its cache or delete single entries; update the agent.",
   errorMirrorCacheListLimit: 'Too many listings are pending. Try again shortly.',
   errorMirrorCacheListExpired: 'The listing has expired. Show again.',
   errorMirrorProfilePrimary: 'Exactly one source of the profile must be the primary source',
@@ -10578,6 +10581,8 @@ const en: PortalMessages = {
     const below = b ? ` below ${b}` : '';
     return `Delete in ${a}${below}: ${c}`;
   },
+  mirrorCacheDeleteEntryStatus: (key: string, source: string, state: string) =>
+    `Delete of ${key} in ${source}: ${state}`,
   mirrorCacheTitle: 'Browse the cache',
   mirrorCachePrefix: 'Prefix filter',
   mirrorCacheShow: 'Show',

@@ -459,19 +459,41 @@ func TestMirrorReportBoundsCacheLists(t *testing.T) {
 	if got, jobs := report(atBounds); got == nil || len(got.CacheLists) != 2 || jobs != 1 {
 		t.Fatalf("the mirror part at its bounds did not reach the portal: %+v (jobs %d)", got, jobs)
 	}
-	over := map[string]portal.AgentMirrorReport{
-		"results": {CacheLists: []portal.AgentMirrorCacheListResult{list(0, "", ""), list(0, "", ""), list(0, "", "")}},
-		"entries": {CacheLists: []portal.AgentMirrorCacheListResult{list(maxTransferReportMirrorListEntries+1, "k", "")}},
-		"key":     {CacheLists: []portal.AgentMirrorCacheListResult{list(1, key+"k", "")}},
-		"next":    {CacheLists: []portal.AgentMirrorCacheListResult{list(1, "k", key+"k")}},
-	}
-	for name, m := range over {
-		got, jobs := report(m)
-		if got != nil {
-			t.Fatalf("%s over its bound: the mirror part reached the portal", name)
+	// One list result over a bound fails alone (mirror.bad_response, so its
+	// listing ends instead of waiting out its TTL); the other list result
+	// and the prefill, fill and delete results still reach the portal.
+	rest := func(lists ...portal.AgentMirrorCacheListResult) portal.AgentMirrorReport {
+		return portal.AgentMirrorReport{
+			Fills:        []portal.AgentMirrorFillResult{{RunID: "r", Source: "a", State: "done"}},
+			CacheDeletes: []portal.AgentMirrorCacheDeleteResult{{ID: "d", State: "done"}},
+			CacheLists:   lists,
 		}
+	}
+	good := list(1, "k", "")
+	good.ID = "mcl_ok"
+	over := map[string]portal.AgentMirrorCacheListResult{
+		"entries": list(maxTransferReportMirrorListEntries+1, "k", ""),
+		"key":     list(1, key+"k", ""),
+		"next":    list(1, "k", key+"k"),
+	}
+	for name, bad := range over {
+		got, jobs := report(rest(good, bad))
 		if jobs != 1 {
 			t.Fatalf("%s over its bound: the jobs were dropped with it", name)
 		}
+		if got == nil || len(got.Fills) != 1 || len(got.CacheDeletes) != 1 || len(got.CacheLists) != 2 {
+			t.Fatalf("%s over its bound: the rest of the mirror part was dropped: %+v", name, got)
+		}
+		if l := got.CacheLists[0]; l.ID != "mcl_ok" || l.State != "done" || len(l.Entries) != 1 {
+			t.Fatalf("%s over its bound: the good list result changed: %+v", name, l)
+		}
+		if l := got.CacheLists[1]; l.ID != "mcl_x" || l.State != "failed" || l.Code != "mirror.bad_response" || len(l.Entries) != 0 || l.Next != "" {
+			t.Fatalf("%s over its bound: the offending result = %+v, want failed mirror.bad_response", name, l)
+		}
+	}
+	// Too many list results: the list results go, the rest stays.
+	got, jobs := report(rest(list(0, "", ""), list(0, "", ""), list(0, "", "")))
+	if jobs != 1 || got == nil || len(got.CacheLists) != 0 || len(got.Fills) != 1 || len(got.CacheDeletes) != 1 {
+		t.Fatalf("too many list results: %+v (jobs %d)", got, jobs)
 	}
 }

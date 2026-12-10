@@ -345,6 +345,46 @@ describe('MirrorCacheBrowser', () => {
     expect(api.getMirrorCacheListing).toHaveBeenCalledTimes(1);
   });
 
+  it('does nothing after a delete that resolves once unmounted', async () => {
+    let release: (d: MirrorCacheDelete) => void = () => {};
+    const api = makeApi({
+      deleteStorageMirrorCache: vi.fn(
+        () =>
+          new Promise<MirrorCacheDelete>((resolve) => {
+            release = resolve;
+          }),
+      ),
+    });
+    const onDeleted = vi.fn();
+    renderIt(api, true, onDeleted);
+    await show();
+    await tick();
+    fireEvent.click(
+      screen.getByRole('button', { name: t.mirrorCacheDeleteRow('simple/torch/a.whl') }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorDelete }));
+    await tick(0);
+    cleanup();
+    await act(async () => {
+      release({ id: 'd1', state: 'queued' } as MirrorCacheDelete);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await tick(10000);
+    expect(onDeleted).not.toHaveBeenCalled();
+    expect(api.requestMirrorCacheListing).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows an origin it does not know as sent', async () => {
+    const api = makeApi({
+      requestMirrorCacheListing: vi.fn(async () =>
+        listing({ entries: [entry('a/1', { origin: 'peer_sync', kind: 'blob' })], matched: 1 }),
+      ),
+    });
+    renderIt(api);
+    await show();
+    expect(screen.getByText('peer_sync')).toBeInTheDocument();
+  });
+
   it('stops polling when unmounted', async () => {
     const api = makeApi({
       getMirrorCacheListing: vi.fn(async () => listing({ state: 'pending' })),
