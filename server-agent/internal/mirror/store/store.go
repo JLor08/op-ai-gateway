@@ -642,8 +642,11 @@ func (s *Store) MarkOrigin(source, key string, o Origin) error {
 	return nil
 }
 
-// MarkVerified clears the Unverified flag of an existing entry.
-func (s *Store) MarkVerified(source, key string) error {
+// MarkVerified clears the Unverified flag of an existing entry, but only
+// while the entry still has content expectSHA256 (the hash the caller
+// compared); an absent key or a different content (the key was removed and
+// committed anew meanwhile) is ErrNotFound and changes nothing.
+func (s *Store) MarkVerified(source, key, expectSHA256 string) error {
 	if !validSource(source) {
 		return errInvalidName
 	}
@@ -653,7 +656,7 @@ func (s *Store) MarkVerified(source, key string) error {
 		return errClosed
 	}
 	src := s.sources[source]
-	if src == nil || src.entries[key] == nil {
+	if src == nil || src.entries[key] == nil || src.entries[key].SHA256 != expectSHA256 {
 		return ErrNotFound
 	}
 	e := src.entries[key]

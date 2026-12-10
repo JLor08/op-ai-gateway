@@ -96,7 +96,7 @@ func ValidBase(v, source string) (string, bool) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return "", false
 	}
-	if !strings.HasSuffix(u.Path, "/"+source+"/") {
+	if !strings.HasSuffix(v, "/"+source+"/") || !strings.HasSuffix(u.Path, "/"+source+"/") {
 		return "", false
 	}
 	return v, true

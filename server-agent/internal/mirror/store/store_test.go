@@ -963,14 +963,31 @@ func TestStoreMarkVerified(t *testing.T) {
 	clock := newClock()
 	s := openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
 	putUnverified(t, s, "files", "a", []byte("data"))
-	if err := s.MarkVerified("files", "a"); err != nil {
+	if err := s.MarkVerified("files", "a", sum([]byte("data"))); err != nil {
 		t.Fatal(err)
 	}
 	if e, _ := s.Lookup("files", "a"); e.Unverified {
 		t.Fatal("still unverified")
 	}
-	if err := s.MarkVerified("files", "absent"); !errors.Is(err, ErrNotFound) {
+	if err := s.MarkVerified("files", "absent", sum([]byte("data"))); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("absent key: %v, want ErrNotFound", err)
+	}
+	// A key recommitted with other content is not marked by the old hash.
+	if _, err := s.Remove("files", "a"); err != nil {
+		t.Fatal(err)
+	}
+	putUnverified(t, s, "files", "a", []byte("replacement"))
+	if err := s.MarkVerified("files", "a", sum([]byte("data"))); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale hash: %v, want ErrNotFound", err)
+	}
+	if e, _ := s.Lookup("files", "a"); !e.Unverified {
+		t.Fatal("a stale hash marked the new entry verified")
+	}
+	if err := s.MarkVerified("files", "a", sum([]byte("replacement"))); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Lookup("files", "a"); e.Unverified {
+		t.Fatal("still unverified")
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)

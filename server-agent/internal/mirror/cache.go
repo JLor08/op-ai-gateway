@@ -5,7 +5,6 @@ package mirror
 
 import (
 	"context"
-	"crypto/sha1" //nolint:gosec // git blob ids are SHA-1; this verifies a published id, not a security property of ours
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -42,26 +41,6 @@ const (
 	// header of a metadata document.
 	MetaLink = "link"
 )
-
-// ErrUnverifiedMismatch: a stored unverified entry does not match the hash a
-// checked request published for it; nothing is served.
-var ErrUnverifiedMismatch = fmt.Errorf("mirror: stored unverified content does not match the published hash: %w", store.ErrIntegrity)
-
-// Check is what an artifact is verified against: a SHA-256 of the body
-// and/or the git blob id (SHA-1 over "blob <Size>\x00" plus the body) with
-// the body's Size, which GitBlobSHA1 requires (>= 0). An empty Check is
-// ErrIntegrityUnknown.
-type Check struct {
-	SHA256, GitBlobSHA1 string
-	Size                int64
-}
-
-func (c Check) valid() bool {
-	if c.SHA256 == "" && c.GitBlobSHA1 == "" {
-		return false
-	}
-	return c.GitBlobSHA1 == "" || c.Size >= 0
-}
 
 // Stream is an artifact being served: a complete stored blob, or a download
 // still in flight that the reader follows as it grows.
@@ -234,7 +213,7 @@ func (c *Cache) ArtifactUnverified(ctx context.Context, src Source, key, upstrea
 func (c *Cache) artifact(ctx context.Context, src Source, key, upstreamURL string, chk Check, lax bool, origin store.Origin) (Stream, error) {
 	k := flightKey{src.Name, key}
 	for attempt := 0; ; attempt++ {
-		if s, ok, err := c.openHit(src.Name, key, chk, lax); err != nil || ok {
+		if s, ok, err := c.openHit(ctx, src.Name, key, chk, lax); err != nil || ok {
 			return s, err
 		}
 		c.mu.Lock()
@@ -284,7 +263,7 @@ func (c *Cache) awaitFlight(ctx context.Context, fl *flight) error {
 // openHit opens the stored blob of key, if there is one. A hit of an
 // unverified entry on a checked call is compared with chk first (see
 // ArtifactChecked); a mismatch is an error and nothing is opened.
-func (c *Cache) openHit(source, key string, chk Check, lax bool) (Stream, bool, error) {
+func (c *Cache) openHit(ctx context.Context, source, key string, chk Check, lax bool) (Stream, bool, error) {
 	e, ok := c.st.Lookup(source, key)
 	if !ok {
 		return nil, false, nil
@@ -294,7 +273,7 @@ func (c *Cache) openHit(source, key string, chk Check, lax bool) (Stream, bool, 
 		return nil, false, nil // evicted or replaced meanwhile: fetch
 	}
 	if e.Unverified && !lax {
-		if err := c.verifyHeld(b, e, chk); err != nil {
+		if err := c.verifyHeld(ctx, b, e, chk); err != nil {
 			_ = b.Close()
 			if errors.Is(err, store.ErrNotFound) {
 				return nil, false, nil
@@ -304,44 +283,6 @@ func (c *Cache) openHit(source, key string, chk Check, lax bool) (Stream, bool, 
 		e.Unverified = false
 	}
 	return newBlobStream(b, e), true, nil
-}
-
-// verifyHeld checks the unverified entry e (open as b) against chk and marks
-// it verified when they agree.
-func (c *Cache) verifyHeld(b *store.Blob, e store.Entry, chk Check) error {
-	if chk.SHA256 != "" {
-		if !strings.EqualFold(chk.SHA256, e.SHA256) {
-			return ErrUnverifiedMismatch
-		}
-	} else if err := matchGitBlob(b, chk); err != nil {
-		return err
-	}
-	return c.st.MarkVerified(e.Source, e.Key)
-}
-
-// matchGitBlob hashes the stored blob b as a git blob and compares it with
-// chk, then rewinds b.
-func matchGitBlob(b *store.Blob, chk Check) error {
-	h := newGitBlobHash(chk.Size)
-	n, err := io.Copy(h, b)
-	if err != nil {
-		return err
-	}
-	if _, err := b.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	if n != chk.Size || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), chk.GitBlobSHA1) {
-		return ErrUnverifiedMismatch
-	}
-	return nil
-}
-
-// newGitBlobHash returns a SHA-1 hasher primed with the git blob header of a
-// size-byte body.
-func newGitBlobHash(size int64) hash.Hash {
-	h := sha1.New() //nolint:gosec // see the import
-	_, _ = fmt.Fprintf(h, "blob %d\x00", size)
-	return h
 }
 
 // join waits until fl streams (or finished) and returns a stream of it. The
@@ -468,6 +409,9 @@ func (c *Cache) commitFlight(fl *flight, w *store.Writer, meta map[string]string
 	if fl.gitHash != nil && (written != fl.chk.Size || !strings.EqualFold(hex.EncodeToString(fl.gitHash.Sum(nil)), fl.chk.GitBlobSHA1)) {
 		w.Abort()
 		return store.Entry{}, store.ErrIntegrity
+	}
+	if fl.unverified && fl.chk.SHA256 == "" {
+		return w.CommitUnverified(meta, origin)
 	}
 	if fl.unverified {
 		return w.CommitUnverifiedExpect(meta, origin, fl.chk.SHA256)
@@ -914,15 +858,6 @@ func StreamEntry(s Stream) (store.Entry, bool) {
 		return b.entry, true
 	}
 	return store.Entry{}, false
-}
-
-func isLowerHex(s string) bool {
-	for i := range len(s) {
-		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *blobStream) Size() int64         { return s.size }

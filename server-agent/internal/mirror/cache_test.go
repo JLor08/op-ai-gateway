@@ -973,7 +973,12 @@ func TestArtifactGitBlobSHA1(t *testing.T) {
 			t.Fatal("not stored")
 		}
 	})
+	// The digest a 7-byte body would have: only the byte count (6 arrive)
+	// tells the body is not the published one.
+	h7 := newGitBlobHash(7)
+	_, _ = h7.Write([]byte(body))
 	for name, chk := range map[string]Check{
+		"size guard":   {GitBlobSHA1: hex.EncodeToString(h7.Sum(nil)), Size: 7},
 		"wrong size":   {GitBlobSHA1: digest, Size: 7},
 		"wrong digest": {GitBlobSHA1: strings.Repeat("0", 40), Size: 6},
 	} {
@@ -1140,5 +1145,116 @@ func TestStatusErrorCarriesErrorHeaders(t *testing.T) {
 	}
 	if len(se.Header) != 2 || se.Header.Get("X-Error-Code") != "EntryNotFound" || se.Header.Get("X-Error-Message") != "Entry not found" {
 		t.Fatalf("Header = %v", se.Header)
+	}
+}
+
+func TestCheckValid(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		c    Check
+		ok   bool
+	}{
+		{"empty", Check{}, false},
+		{"sha256", Check{SHA256: "ab"}, true},
+		{"git", Check{GitBlobSHA1: "ab", Size: 0}, true},
+		{"git negative size", Check{GitBlobSHA1: "ab", Size: -1}, false},
+		{"sha256 ignores size", Check{SHA256: "ab", Size: -1}, true},
+	} {
+		if got := tc.c.valid(); got != tc.ok {
+			t.Errorf("%s: valid() = %v, want %v", tc.name, got, tc.ok)
+		}
+	}
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "x"), nil })
+	_, err := e.cache.ArtifactChecked(context.Background(), testSource(), "k", fileURL, Check{GitBlobSHA1: "ab", Size: -1}, store.OriginOnDemand)
+	if !errors.Is(err, ErrIntegrityUnknown) || len(e.ft.requests()) != 0 {
+		t.Fatalf("err = %v, requests = %d", err, len(e.ft.requests()))
+	}
+}
+
+func TestCheckedHitOfUnverifiedEntryGitOnly(t *testing.T) {
+	const digest = "ce013625030ba8dba906f756967f9e9ca394464a"
+	body := "hello\n"
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, body), nil })
+	ctx := context.Background()
+	src := unverifiedSource(true)
+	s, err := e.cache.ArtifactUnverified(ctx, src, "f", fileURL, store.OriginOnDemand)
+	if _, err := readAll(t, s, err); err != nil {
+		t.Fatal(err)
+	}
+	for name, chk := range map[string]Check{
+		"wrong digest": {GitBlobSHA1: strings.Repeat("0", 40), Size: 6},
+		"wrong size":   {GitBlobSHA1: digest, Size: 7},
+	} {
+		_, err := e.cache.ArtifactChecked(ctx, src, "f", fileURL, chk, store.OriginOnDemand)
+		if !errors.Is(err, ErrUnverifiedMismatch) {
+			t.Fatalf("%s: err = %v, want ErrUnverifiedMismatch", name, err)
+		}
+		if ent, _ := e.st.Lookup("pypi", "f"); !ent.Unverified {
+			t.Fatalf("%s: entry marked verified", name)
+		}
+	}
+	s, err = e.cache.ArtifactChecked(ctx, src, "f", fileURL, Check{GitBlobSHA1: digest, Size: 6}, store.OriginOnDemand)
+	if got, err := readAll(t, s, err); err != nil || string(got) != body {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if ent, _ := e.st.Lookup("pypi", "f"); ent.Unverified {
+		t.Fatal("still unverified after a matching git-only hit")
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d requests, want 1", n)
+	}
+}
+
+// TestCheckedCallNeverJoinsUnverifiedFlight: a checked call that starts while
+// an unverified download runs gets no bytes from it; it waits for the flight
+// to commit, then meets the unverified entry and compares its hash.
+func TestCheckedCallNeverJoinsUnverifiedFlight(t *testing.T) {
+	body := []byte("unpublished bytes")
+	h, pw := pipeResponse(int64(len(body)))
+	e := newCacheEnv(t, h)
+	ctx := context.Background()
+	src := unverifiedSource(true)
+
+	lax, err := e.cache.ArtifactUnverified(ctx, src, "f", fileURL, store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lax.Close()
+
+	type result struct {
+		s   Stream
+		err error
+	}
+	res := make(chan result, 1)
+	go func() {
+		s, err := e.cache.ArtifactChecked(ctx, src, "f", fileURL, Check{SHA256: sum([]byte("other"))}, store.OriginOnDemand)
+		res <- result{s, err}
+	}()
+	select {
+	case r := <-res:
+		t.Fatalf("the checked call returned while the unverified flight was open: %v", r.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	go func() {
+		_, _ = pw.Write(body)
+		_ = pw.Close()
+	}()
+	if got, err := io.ReadAll(lax); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("unverified stream = %q, %v", got, err)
+	}
+	select {
+	case r := <-res:
+		if r.s != nil {
+			_ = r.s.Close()
+		}
+		if !errors.Is(r.err, ErrUnverifiedMismatch) {
+			t.Fatalf("err = %v, want ErrUnverifiedMismatch", r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the checked call did not finish after the flight committed")
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d upstream requests, want 1", n)
 	}
 }

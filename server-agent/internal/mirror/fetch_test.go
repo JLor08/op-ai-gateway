@@ -364,3 +364,23 @@ func TestFetcherWildcardRedirectHost(t *testing.T) {
 		t.Errorf("*.co matched a.hf.co: %v", err)
 	}
 }
+
+func TestStatusErrorHeaderSanitized(t *testing.T) {
+	resp := &http.Response{StatusCode: 404, Header: http.Header{}}
+	resp.Header.Set("X-Error-Code", "Entry\x00Not\x7fFound\xc3\xa9\r")
+	resp.Header.Set("X-Error-Message", strings.Repeat("m", 600))
+	resp.Header.Set("X-Other", "x")
+	se := newStatusError(resp)
+	if got := se.Header.Get("X-Error-Code"); got != "EntryNotFound" {
+		t.Errorf("X-Error-Code = %q", got)
+	}
+	if got := se.Header.Get("X-Error-Message"); got != strings.Repeat("m", 256) {
+		t.Errorf("X-Error-Message length = %d, want 256", len(got))
+	}
+	if len(se.Header) != 2 {
+		t.Errorf("Header = %v", se.Header)
+	}
+	if empty := newStatusError(&http.Response{StatusCode: 404, Header: http.Header{"X-Error-Code": {"\x01\x02"}}}); len(empty.Header) != 0 {
+		t.Errorf("a value without printable bytes was kept: %v", empty.Header)
+	}
+}

@@ -183,6 +183,11 @@ func TestValidBase(t *testing.T) {
 		{"angle", "http://h/hf/<", false},
 		{"too long", long, false},
 		{"empty", "", false},
+		{"space", "http://h/ x/hf/", false},
+		{"comma", "http://h/a,b/hf/", false},
+		{"semicolon", "http://h/a;b/hf/", false},
+		{"backslash", "http://h/a\\b/hf/", false},
+		{"encoded slash", "http://h/x%2Fhf/", false},
 	}
 	for _, tc := range tests {
 		got, ok := ValidBase(tc.in, "hf")
