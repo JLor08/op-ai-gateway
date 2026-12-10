@@ -22,6 +22,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -289,6 +290,54 @@ func (s *Store) Lookup(source, key string) (Entry, bool) {
 		return Entry{}, false
 	}
 	return e.clone(), true
+}
+
+// Limits of List: the page size (0 = defaultListLimit) and the longest key
+// returned; longer keys are skipped but counted in matched.
+const (
+	defaultListLimit = 100
+	maxListLimit     = 200
+	maxListKeyBytes  = 1024
+)
+
+// List returns the entries of source whose key starts with prefix and sorts
+// after after (byte order), at most limit of them (1..200, 0 = 100), ordered
+// by key. next is the last returned key when more entries match, else "".
+// matched counts every entry matching prefix (whatever after is), including
+// keys over 1024 bytes, which are never returned. An unknown source lists nothing.
+func (s *Store) List(source, prefix, after string, limit int) (entries []Entry, next string, matched int) {
+	if limit <= 0 {
+		limit = defaultListLimit
+	}
+	limit = min(limit, maxListLimit)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src := s.sources[source]
+	if src == nil {
+		return nil, "", 0
+	}
+	var hits []*Entry
+	for key, e := range src.entries {
+		if strings.HasPrefix(key, prefix) {
+			matched++
+			if key > after && len(key) <= maxListKeyBytes {
+				hits = append(hits, e)
+			}
+		}
+	}
+	slices.SortFunc(hits, func(a, b *Entry) int { return strings.Compare(a.Key, b.Key) })
+	more := len(hits) > limit
+	if more {
+		hits = hits[:limit]
+	}
+	entries = make([]Entry, len(hits))
+	for i, e := range hits {
+		entries[i] = e.clone()
+	}
+	if more {
+		next = entries[len(entries)-1].Key
+	}
+	return entries, next, matched
 }
 
 // Blob is an open blob. While it is open, retention never evicts the entries

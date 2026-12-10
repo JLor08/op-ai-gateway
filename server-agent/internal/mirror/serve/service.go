@@ -46,6 +46,7 @@ const (
 	codeUpstreamFailed     = "mirror.upstream_failed"
 	codeIOFailed           = "mirror.io_failed"
 	codePrefillToolMissing = "mirror.prefill_tool_missing"
+	codeConfigInvalid      = "mirror.config_invalid"
 )
 
 // Key kinds of a MirrorKeyGrant.
@@ -132,6 +133,7 @@ type Service struct {
 	prefill *results[transfer.MirrorPrefillResult]
 	fills   *results[transfer.MirrorFillResult]
 	deletes *results[transfer.MirrorCacheDeleteResult]
+	lists   *results[transfer.MirrorCacheListResult]
 }
 
 var _ transfer.Consumer = (*Service)(nil)
@@ -182,6 +184,7 @@ func New(o Options) (*Service, error) {
 		prefill:  newResults[transfer.MirrorPrefillResult](),
 		fills:    newResults[transfer.MirrorFillResult](),
 		deletes:  newResults[transfer.MirrorCacheDeleteResult](),
+		lists:    newResults[transfer.MirrorCacheListResult](),
 	}
 	s.retention.Store(&store.Retention{Mode: "keep"})
 	s.cfg.Store(&config{sources: map[string]*served{}})
@@ -224,6 +227,7 @@ func (s *Service) Apply(doc transfer.Document) {
 	s.applyPrefillLocked(m.Prefill)
 	s.applyFillsLocked(m.Fills)
 	s.applyDeletesLocked(m.CacheDeletes)
+	s.applyListsLocked(m.CacheLists)
 }
 
 // buildConfigLocked derives the served state from m, reusing the handlers of
@@ -272,15 +276,19 @@ func sameSpec(a, b transfer.MirrorSourceSpec) bool {
 // Report is the mirror part of the transfer report: every prefill run, fill
 // and cache delete still in the document, in document order; a terminal
 // result repeats until its entry leaves the document. The prefill results
-// are bounded (transfer.BoundPrefillReport), so the report fits one frame.
+// are bounded (transfer.BoundPrefillReport) by what remains of their budget
+// after the cache list results, each bounded itself, so the report fits one
+// frame.
 func (s *Service) Report() transfer.Report {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pre, fills, dels := transfer.BoundPrefillReport(s.prefill.list()), s.fills.list(), s.deletes.list()
-	if len(pre) == 0 && len(fills) == 0 && len(dels) == 0 {
+	lists := s.lists.list()
+	budget := max(transfer.MaxPrefillReportBytes-encodedSize(lists), 0)
+	pre, fills, dels := transfer.BoundPrefillReport(s.prefill.list(), budget), s.fills.list(), s.deletes.list()
+	if len(pre) == 0 && len(fills) == 0 && len(dels) == 0 && len(lists) == 0 {
 		return transfer.Report{}
 	}
-	return transfer.Report{Mirror: &transfer.MirrorReport{Prefill: pre, Fills: fills, CacheDeletes: dels}}
+	return transfer.Report{Mirror: &transfer.MirrorReport{Prefill: pre, Fills: fills, CacheDeletes: dels, CacheLists: lists}}
 }
 
 // Caps reports the mirror's capabilities and store usage. Listening is left

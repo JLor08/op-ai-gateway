@@ -33,14 +33,33 @@ func (s *Service) applyDeletesLocked(dels []transfer.MirrorCacheDelete) {
 	}
 }
 
-// runDelete removes the source's entries below the prefix, whether or not
-// the source is still served.
+// removeFor removes what d names: the one entry with the key d.Prefix when
+// d.Exact, else every entry below the prefix.
+func (s *Service) removeFor(d transfer.MirrorCacheDelete) (n int, bytes int64, err error) {
+	if !d.Exact {
+		return s.st.Delete(d.Source, d.Prefix)
+	}
+	e, ok := s.st.Lookup(d.Source, d.Prefix)
+	removed, err := s.st.Remove(d.Source, d.Prefix)
+	if err != nil || !removed {
+		return 0, 0, err
+	}
+	// The size read before the removal: a concurrent re-commit of the key
+	// cannot change an immutable artifact's size, a meta entry's may differ.
+	if ok {
+		return 1, e.Size, nil
+	}
+	return 1, 0, nil
+}
+
+// runDelete removes the source's entries below the prefix (or the one exact
+// entry), whether or not the source is still served.
 func (s *Service) runDelete(ctx context.Context, d transfer.MirrorCacheDelete) transfer.MirrorCacheDeleteResult {
 	res := transfer.MirrorCacheDeleteResult{ID: d.ID, State: stateFailed}
 	if ctx.Err() != nil {
 		return res
 	}
-	n, b, err := s.st.Delete(d.Source, d.Prefix)
+	n, b, err := s.removeFor(d)
 	if err != nil {
 		s.log.Warn("mirror: cache delete failed", "id", d.ID, "source", d.Source, "error", err)
 		return res

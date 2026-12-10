@@ -1065,3 +1065,34 @@ func TestFillCopiesUnverifiedMark(t *testing.T) {
 		t.Errorf("upstream requests = %d", n)
 	}
 }
+
+// TestCacheDeleteExact: an exact delete removes only the entry with that very
+// key; without it the key is a prefix.
+func TestCacheDeleteExact(t *testing.T) {
+	e := newSvc(t, nil)
+	e.s.Apply(docOf(section(true)))
+	for _, v := range []string{"1.0", "1.1"} {
+		if a := e.get(t, "pypi/"+wheelPath(v), aiKey); a.status != 200 {
+			t.Fatalf("%s: %d", v, a.status)
+		}
+	}
+	m := section(true)
+	m.CacheDeletes = []transfer.MirrorCacheDelete{{ID: "x1", Source: "pypi", Prefix: wheelPath("1.0")[:len(wheelPath("1.0"))-2], Exact: true}}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, deleteDone("x1"))
+	if d, _ := deleteOf(r, "x1"); d.State != "done" || d.Entries != 0 || d.Bytes != 0 {
+		t.Fatalf("exact delete of a mere prefix: %+v", d)
+	}
+	m.CacheDeletes = []transfer.MirrorCacheDelete{{ID: "x2", Source: "pypi", Prefix: wheelPath("1.0"), Exact: true}}
+	e.s.Apply(docOf(m))
+	r = waitReport(t, e.s, deleteDone("x2"))
+	if d, _ := deleteOf(r, "x2"); d.State != "done" || d.Entries != 1 || d.Bytes != int64(len(wheels["1.0"])) {
+		t.Fatalf("exact delete: %+v", d)
+	}
+	if _, ok := e.s.st.Lookup("pypi", wheelPath("1.0")); ok {
+		t.Fatal("entry still stored")
+	}
+	if _, ok := e.s.st.Lookup("pypi", wheelPath("1.1")); !ok {
+		t.Fatal("exact delete removed a neighbour")
+	}
+}

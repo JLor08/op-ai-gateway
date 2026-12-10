@@ -41,7 +41,7 @@ const mirrorDoc = `{"etag":"m1",` +
 	`"peer_key":"PEER-KEY-VALUE",` +
 	`"prefill":[{"run_id":"r1","target":{"platform":"linux-x86_64"},"sources":[{"name":"pypi","type":"pypi","primary":true,"endpoints":[]}],"entries":[{"index":0,"type":"pypi","spec":"torch==2.5"}]}],` +
 	`"fills":[{"run_id":"r1","source":"pypi","paths":["files/torch/x.whl"],"holder":{"server_id":"s2","host":"10.0.0.3","port":8700,"tls":true,"server_name":"s2.example"}}],` +
-	`"cache_deletes":[{"id":"d1","source":"pypi","prefix":"files/"}]}},` +
+	`"cache_deletes":[{"id":"d1","source":"pypi","prefix":"files/"}],"cache_lists":[]}},` +
 	`"mirror":{"read_key":"READ-KEY-VALUE","container_access":true,"sources":[{"name":"pypi","type":"pypi","primary":true,"endpoints":[{"server_id":"s2","host":"10.0.0.3","port":8700,"tls":false}]}]}}`
 
 // TestParseDocumentMirrorSections round-trips both mirror sections through
@@ -114,13 +114,15 @@ func TestMirrorReportWire(t *testing.T) {
 		}},
 		Fills:        []MirrorFillResult{{RunID: "r1", Source: "pypi", State: "running", Done: 2, Failed: 1}},
 		CacheDeletes: []MirrorCacheDeleteResult{{ID: "d1", State: "done", Entries: 3, Bytes: 4}},
+		CacheLists:   []MirrorCacheListResult{{ID: "l1", State: "failed", Code: "mirror.config_invalid", Entries: []MirrorCacheEntry{}}},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := `{"jobs":[],"mirror":{"prefill":[{"run_id":"r1","state":"done","entries":[{"index":0,"state":"failed","code":"mirror.prefill_no_wheel","message":"no wheel for this platform"},{"index":1,"state":"ok"}],"artifacts":[{"source":"pypi","holder_server_id":"","paths":["files/a.whl"]}]}],` +
 		`"fills":[{"run_id":"r1","source":"pypi","state":"running","done":2,"failed":1}],` +
-		`"cache_deletes":[{"id":"d1","state":"done","entries":3,"bytes":4}]}}`
+		`"cache_deletes":[{"id":"d1","state":"done","entries":3,"bytes":4}],` +
+		`"cache_lists":[{"id":"l1","state":"failed","code":"mirror.config_invalid","entries":[],"next":"","matched":0}]}}`
 	if string(raw) != want {
 		t.Fatalf("report wire:\n got %s\nwant %s", raw, want)
 	}
@@ -177,7 +179,7 @@ func TestBoundPrefillReport(t *testing.T) {
 		return MirrorPrefillResult{RunID: id, State: "done", Entries: []MirrorPrefillEntryResult{{Index: 0, State: "ok"}}, Artifacts: prefillArtifacts(n)}
 	}
 	list := []MirrorPrefillResult{mk("a", 400<<10), mk("b", 400<<10), mk("c", 1<<10)}
-	got := BoundPrefillReport(list)
+	got := BoundPrefillReport(list, MaxPrefillReportBytes)
 	if len(got) != 3 || got[0].State != "done" || len(got[0].Artifacts) != 1 {
 		t.Fatalf("first result not whole: %+v", got[0].State)
 	}
@@ -220,5 +222,49 @@ func TestRouteSourceConfigRoundTrip(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "config") {
 		t.Fatalf("encoded %s, want no config", raw)
+	}
+}
+
+func TestParseDocumentCacheLists(t *testing.T) {
+	doc, err := parseDocument([]byte(`{"etag":"x","storage":{"mirror":{"retention":{"mode":"keep","max_bytes":0},"cache_lists":[{"id":"l1","source":"pypi","prefix":"files/","after":"files/a","limit":50}],"cache_deletes":[{"id":"d","source":"pypi","prefix":"k","exact":true}]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := doc.Storage.Mirror
+	if l := m.CacheLists[0]; l.ID != "l1" || l.Source != "pypi" || l.Prefix != "files/" || l.After != "files/a" || l.Limit != 50 {
+		t.Fatalf("cache list = %+v", l)
+	}
+	if !m.CacheDeletes[0].Exact {
+		t.Fatal("exact lost")
+	}
+	doc, err = parseDocument([]byte(`{"etag":"x","storage":{"mirror":{"retention":{"mode":"keep","max_bytes":0}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := marshalDocument(doc)
+	if !strings.Contains(string(raw), `"cache_lists":[]`) {
+		t.Fatalf("nil cache_lists not normalised: %s", raw)
+	}
+}
+
+// TestPrefillBudgetShrinksByLists: the prefill part of a report is bounded
+// by the budget it is given, which the serving side lowers by the size of
+// the cache list results.
+func TestPrefillBudgetShrinksByLists(t *testing.T) {
+	mk := func(id string, n int) MirrorPrefillResult {
+		return MirrorPrefillResult{RunID: id, State: "done", Entries: []MirrorPrefillEntryResult{}, Artifacts: prefillArtifacts(n)}
+	}
+	list := []MirrorPrefillResult{mk("a", 1<<10), mk("b", 300<<10), mk("c", 300<<10)}
+	full := BoundPrefillReport(list, MaxPrefillReportBytes)
+	if full[2].State != "done" || len(full[2].Artifacts) != 1 {
+		t.Fatalf("with the whole budget the third result goes whole: %+v", full[2].State)
+	}
+	lists := 60 << 10
+	small := BoundPrefillReport(list, MaxPrefillReportBytes-lists)
+	if n := encodedLen(small); n > MaxPrefillReportBytes-lists+64 {
+		t.Fatalf("prefill part %d bytes over the shrunken budget", n)
+	}
+	if small[2].State != "running" || len(small[2].Artifacts) != 0 {
+		t.Fatalf("third result not deferred: %+v", small[2])
 	}
 }

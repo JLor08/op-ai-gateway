@@ -86,6 +86,7 @@ type MirrorServeSection struct {
 	Prefill      []MirrorPrefillRun  `json:"prefill"`
 	Fills        []MirrorFill        `json:"fills"`
 	CacheDeletes []MirrorCacheDelete `json:"cache_deletes"`
+	CacheLists   []MirrorCacheList   `json:"cache_lists"`
 }
 
 // MirrorRetention is the store's retention: Mode "keep" or "lru", MaxBytes
@@ -167,11 +168,23 @@ type MirrorFill struct {
 }
 
 // MirrorCacheDelete asks this server to delete a source's store entries
-// below Prefix ("" = all of the source).
+// below Prefix ("" = all of the source). With Exact it deletes the one entry
+// whose key is Prefix instead.
 type MirrorCacheDelete struct {
 	ID     string `json:"id"`
 	Source string `json:"source"`
 	Prefix string `json:"prefix"`
+	Exact  bool   `json:"exact,omitempty"`
+}
+
+// MirrorCacheList asks this server to list a source's store entries whose key
+// starts with Prefix and sorts after After, at most Limit (1..200, 0 = 100).
+type MirrorCacheList struct {
+	ID     string `json:"id"`
+	Source string `json:"source"`
+	Prefix string `json:"prefix"`
+	After  string `json:"after"`
+	Limit  int    `json:"limit"`
 }
 
 // MirrorClientSection is what an AI server's forwarder routes: the read key
@@ -312,6 +325,7 @@ type MirrorReport struct {
 	Prefill      []MirrorPrefillResult     `json:"prefill"`
 	Fills        []MirrorFillResult        `json:"fills"`
 	CacheDeletes []MirrorCacheDeleteResult `json:"cache_deletes"`
+	CacheLists   []MirrorCacheListResult   `json:"cache_lists"`
 }
 
 // MirrorPrefillResult is one prefill run's progress or outcome: State
@@ -353,6 +367,8 @@ type MirrorArtifacts struct {
 const (
 	MaxPrefillArtifactBytes = 512 << 10
 	MaxPrefillReportBytes   = 640 << 10
+	// MaxCacheListResultBytes bounds one cache list result, JSON-encoded.
+	MaxCacheListResultBytes = 64 << 10
 	// CodePrefillTooLarge fails a run whose artifacts exceed
 	// MaxPrefillArtifactBytes.
 	CodePrefillTooLarge = "mirror.prefill_too_large"
@@ -375,15 +391,16 @@ func BoundPrefillResult(r MirrorPrefillResult) (bounded MirrorPrefillResult, cut
 }
 
 // BoundPrefillReport keeps the prefill results of one report, in order,
-// within MaxPrefillReportBytes encoded. A result that does not fit is
+// within budget encoded (MaxPrefillReportBytes less what the cache list
+// results of the report take). A result that does not fit is
 // deferred: it is reported as a bare "running" result of its run (no code,
 // entries or artifacts, which the gateway reads as no change), and goes out
 // whole in a later report once the results before it left the document. The
 // first result always goes whole (BoundPrefillResult keeps it below the
 // budget).
-func BoundPrefillReport(list []MirrorPrefillResult) []MirrorPrefillResult {
+func BoundPrefillReport(list []MirrorPrefillResult, budget int) []MirrorPrefillResult {
 	out := make([]MirrorPrefillResult, 0, len(list))
-	left := MaxPrefillReportBytes
+	left := budget
 	for i, r := range list {
 		n := encodedLen(r)
 		if i > 0 && n > left {
@@ -414,6 +431,30 @@ type MirrorFillResult struct {
 	Done   int    `json:"done"`
 	Failed int    `json:"failed"`
 	Code   string `json:"code,omitempty"`
+}
+
+// MirrorCacheEntry is one listed store entry. Kind is "artifact" or "meta",
+// Origin "on_demand", "prefill" or "sync".
+type MirrorCacheEntry struct {
+	Key        string    `json:"key"`
+	Size       int64     `json:"size"`
+	Kind       string    `json:"kind"`
+	Origin     string    `json:"origin"`
+	FetchedAt  time.Time `json:"fetched_at"`
+	LastAccess time.Time `json:"last_access"`
+	Unverified bool      `json:"unverified"`
+}
+
+// MirrorCacheListResult is one cache list's outcome: State "done" or
+// "failed" (with Code), the entries of the page, Next (the last key when more
+// match, else "") and Matched (all matching entries).
+type MirrorCacheListResult struct {
+	ID      string             `json:"id"`
+	State   string             `json:"state"`
+	Code    string             `json:"code,omitempty"`
+	Entries []MirrorCacheEntry `json:"entries"`
+	Next    string             `json:"next"`
+	Matched int                `json:"matched"`
 }
 
 // MirrorCacheDeleteResult is one cache delete's outcome: the entries and
@@ -533,6 +574,7 @@ func normalizeMirrorServe(m *MirrorServeSection) {
 		m.Fills[i].Paths = orEmpty(m.Fills[i].Paths)
 	}
 	m.CacheDeletes = orEmpty(m.CacheDeletes)
+	m.CacheLists = orEmpty(m.CacheLists)
 }
 
 // normalizeRouteSources returns l non-nil with every Endpoints list non-nil.
@@ -560,6 +602,10 @@ func normalizeMirrorReport(r *MirrorReport) {
 	}
 	r.Fills = orEmpty(r.Fills)
 	r.CacheDeletes = orEmpty(r.CacheDeletes)
+	r.CacheLists = orEmpty(r.CacheLists)
+	for i := range r.CacheLists {
+		r.CacheLists[i].Entries = orEmpty(r.CacheLists[i].Entries)
+	}
 }
 
 // orEmpty returns l, or an empty non-nil slice when l is nil, so it marshals

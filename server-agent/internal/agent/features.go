@@ -49,6 +49,10 @@ const sinceInstallPackages = "0.29.0"
 // branch's single MINOR bump.
 const sinceStorageMirror = "0.30.0"
 
+// sinceMirrorPhase2 is the release that shipped the storage mirror's second
+// phase (cache listing and the further source types).
+const sinceMirrorPhase2 = "0.31.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -545,6 +549,15 @@ var Features = []Feature{
 	//
 	// Since is 0.30.0 (the storage-mirror branch's single bump).
 	{Name: FeatureMirrorClient, Since: sinceStorageMirror},
+	// mirror_cache_list: this storage server lists its mirror cache on
+	// request (the document's storage.mirror.cache_lists, answered in the
+	// report's mirror.cache_lists) and deletes one exact entry (cache
+	// deletes with exact). Declared with mirror_serve, only while the mirror
+	// is configured: the gateway sends lists only to a server that declares
+	// it.
+	//
+	// Since is 0.31.0 (the storage-mirror phase 2 bump).
+	{Name: FeatureMirrorCacheList, Since: sinceMirrorPhase2},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -608,6 +621,10 @@ const FeatureInstallWSLTargets = "install_wsl_targets"
 // declared only while config.MirrorConfigured.
 const FeatureMirrorServe = "mirror_serve"
 
+// FeatureMirrorCacheList names the mirror_cache_list feature (see its registry
+// entry): declared only while config.MirrorConfigured, like mirror_serve.
+const FeatureMirrorCacheList = "mirror_cache_list"
+
 // FeatureMirrorClient names the mirror_client feature (see its registry
 // entry): declared only while config.MirrorClientEnabled.
 const FeatureMirrorClient = "mirror_client"
@@ -633,7 +650,7 @@ func FeatureNames() []string {
 // the client role. Every other registry entry is declared unconditionally.
 func declaredFeatureNames(serve, client bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
-		return (name == FeatureMirrorServe && !serve) || (name == FeatureMirrorClient && !client)
+		return ((name == FeatureMirrorServe || name == FeatureMirrorCacheList) && !serve) || (name == FeatureMirrorClient && !client)
 	})
 }
 

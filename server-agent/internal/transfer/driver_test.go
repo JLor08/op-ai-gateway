@@ -224,3 +224,25 @@ func TestReportMergesMirror(t *testing.T) {
 		t.Fatalf("cut report = %d bytes, ok %v, err %v, mirror %+v", len(raw), ok, err, cut.Mirror)
 	}
 }
+
+func TestReportMergesCacheLists(t *testing.T) {
+	a := &fakeConsumer{report: Report{Mirror: &MirrorReport{CacheLists: []MirrorCacheListResult{{ID: "l1", State: "done", Entries: []MirrorCacheEntry{{Key: "k", Size: 1, Kind: "artifact", Origin: "prefill"}}, Matched: 1}}}}}
+	b := &fakeConsumer{report: Report{Mirror: &MirrorReport{CacheLists: []MirrorCacheListResult{{ID: "l2", State: "failed", Code: "mirror.config_invalid"}}}}}
+	open := func(context.Context) bool { return true }
+	raw, ok := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, a, b).Report()
+	if !ok {
+		t.Fatal("a cache-list-only report must not be empty")
+	}
+	var got Report
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Mirror.CacheLists) != 2 || got.Mirror.CacheLists[1].Code != "mirror.config_invalid" || got.Mirror.CacheLists[0].Entries[0].Origin != "prefill" {
+		t.Fatalf("merged = %s", raw)
+	}
+	for _, want := range []string{`"cache_lists":[`, `"prefill":[]`, `"entries":[]`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("report lacks %s: %s", want, raw)
+		}
+	}
+}

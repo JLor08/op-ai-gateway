@@ -106,9 +106,10 @@ func (d *Driver) Report() (json.RawMessage, bool) {
 			mirror.Prefill = append(mirror.Prefill, m.Prefill...)
 			mirror.Fills = append(mirror.Fills, m.Fills...)
 			mirror.CacheDeletes = append(mirror.CacheDeletes, m.CacheDeletes...)
+			mirror.CacheLists = append(mirror.CacheLists, m.CacheLists...)
 		}
 	}
-	if len(mirror.Prefill) > 0 || len(mirror.Fills) > 0 || len(mirror.CacheDeletes) > 0 {
+	if len(mirror.Prefill) > 0 || len(mirror.Fills) > 0 || len(mirror.CacheDeletes) > 0 || len(mirror.CacheLists) > 0 {
 		normalizeMirrorReport(&mirror)
 		merged.Mirror = &mirror
 	}

@@ -1056,3 +1056,47 @@ func TestMarkPrefillUpgradesOnDemandOnly(t *testing.T) {
 		t.Fatalf("MarkPrefill(missing) = %v, want ErrNotFound", err)
 	}
 }
+
+func TestStoreListPagesAndPrefix(t *testing.T) {
+	s := openStore(t, t.TempDir(), Retention{Mode: "keep"}, 0, newClock())
+	for _, k := range []string{"a/1", "a/2", "a/3", "b/1"} {
+		put(t, s, "s", k, KindArtifact, []byte(k), OriginOnDemand)
+	}
+	keys := func(es []Entry) []string {
+		var out []string
+		for _, e := range es {
+			out = append(out, e.Key)
+		}
+		return out
+	}
+	es, next, matched := s.List("s", "a/", "", 2)
+	if got := keys(es); len(got) != 2 || got[0] != "a/1" || got[1] != "a/2" || next != "a/2" || matched != 3 {
+		t.Fatalf("page 1 = %v next %q matched %d", got, next, matched)
+	}
+	es, next, matched = s.List("s", "a/", "a/2", 2)
+	if got := keys(es); len(got) != 1 || got[0] != "a/3" || next != "" || matched != 3 {
+		t.Fatalf("page 2 = %v next %q matched %d", got, next, matched)
+	}
+	if es, next, matched = s.List("nope", "", "", 0); len(es) != 0 || next != "" || matched != 0 {
+		t.Fatalf("unknown source = %v %q %d", es, next, matched)
+	}
+	// An over-long key is skipped but still counted.
+	long := "a/" + string(bytesOf('x', 1100))
+	put(t, s, "s", long, KindArtifact, []byte("long"), OriginOnDemand)
+	es, _, matched = s.List("s", "a/", "", 200)
+	if len(es) != 3 || matched != 4 {
+		t.Fatalf("long key: %d entries, matched %d; want 3, 4", len(es), matched)
+	}
+	// The limit is clamped to 200.
+	if es, _, _ = s.List("s", "", "", 100000); len(es) > 200 {
+		t.Fatalf("limit not clamped: %d", len(es))
+	}
+}
+
+func bytesOf(c byte, n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = c
+	}
+	return b
+}
