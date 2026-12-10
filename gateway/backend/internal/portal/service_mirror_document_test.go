@@ -530,3 +530,42 @@ func TestMirrorUnreadableSourceConfigIsNeitherServedNorRouted(t *testing.T) {
 		t.Fatalf("routes = %+v, want b listed without endpoints", route)
 	}
 }
+
+// An unreadable source config is logged once across derivations, and again
+// only after the stored config changed.
+func TestMirrorUnreadableSourceConfigLoggedOnce(t *testing.T) {
+	m := newMirrorDocFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	corrupt := func(cfg string) {
+		t.Helper()
+		srcs, err := m.e.routes.MirrorSources(m.e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := srcs[0]
+		src.ConfigJSON = cfg
+		if err := m.e.routes.UpdateMirrorSource(m.e.ctx, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(log string) int { return strings.Count(log, "source config unreadable") }
+	corrupt("{not json")
+	if n := count(captureSlog(t, func() { m.doc(t, m.st.ID); m.doc(t, m.st.ID) })); n != 1 {
+		t.Fatalf("two derivations logged %d times, want once", n)
+	}
+	if n := count(captureSlog(t, func() { m.doc(t, m.st.ID) })); n != 0 {
+		t.Fatalf("a third derivation logged %d times", n)
+	}
+	corrupt("{still not json")
+	if n := count(captureSlog(t, func() { m.doc(t, m.st.ID); m.doc(t, m.st.ID) })); n != 1 {
+		t.Fatalf("a changed corrupt config logged %d times, want once", n)
+	}
+	// Healed, then corrupt again: logged anew.
+	corrupt(`{"index_url":"https://a.example.test/simple"}`)
+	m.doc(t, m.st.ID)
+	corrupt("{not json")
+	if n := count(captureSlog(t, func() { m.doc(t, m.st.ID) })); n != 1 {
+		t.Fatalf("a renewed corruption logged %d times, want once", n)
+	}
+}

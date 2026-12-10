@@ -99,17 +99,45 @@ func (s *Service) loadMirrorDocInputs(ctx context.Context) (mirrorDocInputs, err
 		servers[srv.ID] = srv
 	}
 	configs := make(map[string]map[string]string, len(st.sources))
+	unreadable := map[string]error{}
 	for _, src := range st.sources {
 		cfg, err := decodeMirrorSourceConfig(src)
 		if err != nil {
 			// The service writes only validated config: an unreadable row
 			// is left out rather than served with a config it never had.
-			slog.Error("mirror: source config unreadable; source left out of the documents", "source_id", src.ID, "err", err)
+			unreadable[src.ID] = err
 			continue
 		}
 		configs[src.ID] = cfg
 	}
+	s.logUnreadableMirrorConfigs(st.sources, unreadable)
 	return mirrorDocInputs{st: st, servers: servers, configs: configs}, nil
+}
+
+// logUnreadableMirrorConfigs logs each source whose stored config cannot be
+// decoded once, and again only after that config changed: the inputs are
+// loaded on every derivation and push, so a corrupt row would otherwise
+// repeat on every agent poll. A source that decodes again, or is gone, is
+// forgotten, so a later corruption is logged anew.
+func (s *Service) logUnreadableMirrorConfigs(sources []routing.MirrorSource, unreadable map[string]error) {
+	s.mirror.mu.Lock()
+	defer s.mirror.mu.Unlock()
+	if len(unreadable) == 0 && len(s.mirror.badConfig) == 0 {
+		return
+	}
+	next := make(map[string][sha256.Size]byte, len(unreadable))
+	for _, src := range sources {
+		err, bad := unreadable[src.ID]
+		if !bad {
+			continue
+		}
+		sum := sha256.Sum256([]byte(src.ConfigJSON))
+		if prev, seen := s.mirror.badConfig[src.ID]; !seen || prev != sum {
+			slog.Error("mirror: source config unreadable; source left out of the documents", "source_id", src.ID, "err", err)
+		}
+		next[src.ID] = sum
+	}
+	s.mirror.badConfig = next
 }
 
 // mirrorServeSection derives a storage server's storage.mirror section: nil

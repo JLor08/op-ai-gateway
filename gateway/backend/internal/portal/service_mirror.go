@@ -6,6 +6,7 @@ package portal
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,13 +51,17 @@ var (
 // the role-removal check), so an in-use check and the write it guards
 // cannot interleave with another write. mu guards the agents' latest mirror
 // capability blocks (Ruling 11: client status and live usage are in memory),
-// which win over the stored copies.
+// which win over the stored copies, and the unreadable source configs already
+// logged.
 type mirrorRuntime struct {
 	writeMu sync.Mutex
 
 	mu     sync.Mutex
 	serve  map[string]MirrorCaps
 	client map[string]MirrorClientCaps
+	// badConfig holds, per source id whose stored config cannot be decoded,
+	// the SHA-256 of that config as last logged (logUnreadableMirrorConfigs).
+	badConfig map[string][sha256.Size]byte
 }
 
 // noteMirrorCaps records the agent's latest mirror (serve) and mirror_client
