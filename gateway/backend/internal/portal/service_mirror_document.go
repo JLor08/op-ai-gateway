@@ -68,7 +68,7 @@ func (s *Service) addMirrorSections(ctx context.Context, doc *AgentTransferDocum
 	if !found {
 		return nil
 	}
-	serve := doc.Storage != nil && s.agentHas(srv.ID, AgentFeatureMirrorServe)
+	serve := doc.Storage != nil && s.mirrorServeCarried(srv)
 	client := srv.HasRole(routing.ServerRoleAI) && s.agentHas(srv.ID, AgentFeatureMirrorClient)
 	if !serve && !client {
 		return nil
@@ -90,7 +90,30 @@ func (s *Service) addMirrorSections(ctx context.Context, doc *AgentTransferDocum
 	return nil
 }
 
+// mirrorServeCarried reports whether srv's document can carry a
+// storage.mirror section: the storage section (the storage role) and a
+// declared mirror_serve (false while the declaration is not known).
+func (s *Service) mirrorServeCarried(srv routing.AIServer) bool {
+	return srv.HasRole(routing.ServerRoleStorage) && s.agentHas(srv.ID, AgentFeatureMirrorServe)
+}
+
 func (s *Service) loadMirrorDocInputs(ctx context.Context) (mirrorDocInputs, error) {
+	in, err := s.loadMirrorDocBase(ctx)
+	if err != nil {
+		return mirrorDocInputs{}, err
+	}
+	if in.runs, err = s.routes.ActiveMirrorPrefillRuns(ctx); err != nil {
+		return mirrorDocInputs{}, err
+	}
+	if in.deletes, err = s.routes.ActiveMirrorCacheDeletes(ctx); err != nil {
+		return mirrorDocInputs{}, err
+	}
+	return in, nil
+}
+
+// loadMirrorDocBase reads the inputs without the active work (runs and
+// deletes), for a caller that has read that itself.
+func (s *Service) loadMirrorDocBase(ctx context.Context) (mirrorDocInputs, error) {
 	st, err := s.loadMirrorState(ctx)
 	if err != nil {
 		return mirrorDocInputs{}, err
@@ -116,15 +139,7 @@ func (s *Service) loadMirrorDocInputs(ctx context.Context) (mirrorDocInputs, err
 		configs[src.ID] = cfg
 	}
 	s.logUnreadableMirrorConfigs(st.sources, unreadable)
-	runs, err := s.routes.ActiveMirrorPrefillRuns(ctx)
-	if err != nil {
-		return mirrorDocInputs{}, err
-	}
-	deletes, err := s.routes.ActiveMirrorCacheDeletes(ctx)
-	if err != nil {
-		return mirrorDocInputs{}, err
-	}
-	return mirrorDocInputs{st: st, servers: servers, configs: configs, runs: runs, deletes: deletes}, nil
+	return mirrorDocInputs{st: st, servers: servers, configs: configs}, nil
 }
 
 // logUnreadableMirrorConfigs logs each source whose stored config cannot be

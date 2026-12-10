@@ -1248,3 +1248,66 @@ func TestCacheDeleteOfSourceNoLongerServed(t *testing.T) {
 		t.Fatal("finished deletes still delivered")
 	}
 }
+
+// TestMirrorDeliveryNeedsACarryingDocument pins that work starts aging only
+// once a document can carry it: while the server's features are not known
+// (a gateway restart) nothing is stamped, so nothing stalls; once they are,
+// the work is delivered and its clock starts then. A delete report in an
+// unknown or empty state is no progress.
+func TestMirrorDeliveryNeedsACarryingDocument(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	run := m.start(t, prof.ID)
+	d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Created before the features were lost, both are delivered: start a
+	// fresh pair while they are unknown.
+	m.report(t, m.st.ID, AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{RunID: run.ID, State: "failed", Code: "mirror.prefill_tool_missing"}}})
+	m.report(t, m.st.ID, AgentMirrorReport{CacheDeletes: []AgentMirrorCacheDeleteResult{{ID: d.ID, State: "done"}}})
+	saved := m.features[m.st.ID]
+	run = m.start(t, prof.ID)
+	delete(m.features, m.st.ID)
+	if d, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", ""); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() (*time.Time, *time.Time) {
+		t.Helper()
+		runs, err := m.e.routes.MirrorPrefillRuns(m.e.ctx, prof.ID, 1)
+		if err != nil || len(runs) != 1 || runs[0].ID != run.ID {
+			t.Fatalf("runs = %+v, %v", runs, err)
+		}
+		dels, err := m.e.routes.ActiveMirrorCacheDeletes(m.e.ctx)
+		if err != nil || len(dels) != 1 || dels[0].ID != d.ID {
+			t.Fatalf("deletes = %+v, %v", dels, err)
+		}
+		return runs[0].ProgressAt, dels[0].ProgressAt
+	}
+	runAt, _ := stored()
+	if runAt == nil {
+		t.Fatal("run started while the features were known is not delivered")
+	}
+	if _, delAt := stored(); delAt != nil {
+		t.Fatalf("delete stamped while the features are unknown: %v", delAt)
+	}
+	m.report(t, m.st.ID, AgentMirrorReport{CacheDeletes: []AgentMirrorCacheDeleteResult{{ID: d.ID, State: ""}, {ID: d.ID, State: "paused"}}})
+	m.advance(mirrorPrefillStallAfter + time.Hour)
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	if _, delAt := stored(); delAt != nil {
+		t.Fatalf("delete stamped by an unknown-state report or reconcile: %v", delAt)
+	}
+	if active, _ := m.e.routes.ActiveMirrorCacheDeletes(m.e.ctx); len(active) != 1 {
+		t.Fatal("an undelivered delete stalled")
+	}
+	// The features come back: the delete is delivered now and ages from
+	// here.
+	m.features[m.st.ID] = saved
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	_, delAt := stored()
+	if delAt == nil || m.tick.Sub(*delAt) > time.Minute {
+		t.Fatalf("delete delivered at %v, now %v", delAt, m.tick)
+	}
+}

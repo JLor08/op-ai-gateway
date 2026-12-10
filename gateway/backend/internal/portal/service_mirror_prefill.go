@@ -758,14 +758,17 @@ func (s *Service) ingestCacheDeleteResults(ctx context.Context, serverID string,
 			continue
 		}
 		now := s.clock().UTC()
-		if r.State != routing.MirrorCacheDeleteDone && r.State != routing.MirrorCacheDeleteFailed {
-			// A report on it is its progress (mirror.delete_stalled).
+		if r.State == mirrorReportRunning {
+			// A running report is its progress (mirror.delete_stalled).
 			if p := active[i].ProgressAt; p == nil || now.Sub(*p) >= mirrorDeleteProgressEvery {
 				if err := s.routes.MarkMirrorCacheDeleteProgress(ctx, r.ID, now); err != nil && firstErr == nil {
 					firstErr = err
 				}
 			}
 			continue
+		}
+		if r.State != routing.MirrorCacheDeleteDone && r.State != routing.MirrorCacheDeleteFailed {
+			continue // an unknown or empty state says nothing
 		}
 		if err := s.routes.FinishMirrorCacheDelete(ctx, r.ID, r.State, "", int64(max(r.Entries, 0)), max(r.Bytes, 0), now); err != nil {
 			if firstErr == nil {
@@ -818,10 +821,11 @@ func (s *Service) reconcileMirrorPrefillLocked(ctx context.Context, notify map[s
 	if err != nil || (len(runs) == 0 && len(deletes) == 0) {
 		return err
 	}
-	in, err := s.loadMirrorDocInputs(ctx)
+	in, err := s.loadMirrorDocBase(ctx)
 	if err != nil {
 		return err
 	}
+	in.runs, in.deletes = runs, deletes
 	serving := s.mirrorServers(in)
 	byName := make(map[string]string, len(in.st.sources)) // source name → id
 	for _, src := range in.st.sources {
@@ -916,7 +920,9 @@ func mirrorStalled(now time.Time, progress *time.Time) bool {
 // derived as its document derives them (addMirrorWork), and what they hold
 // is delivered. The selection depends only on the stored state, so it holds
 // whether or not the agent fetches its document: an offline server's work
-// is delivered (and later stalls), work the budget holds back is not.
+// is delivered (and later stalls), work the budget holds back is not, and
+// neither is work for a server whose document cannot carry a storage.mirror
+// section (mirrorServeCarried).
 // in.runs and in.deletes must be the active work after this reconcile; the
 // stamps are applied to them too. Called with prefillMu held.
 func (s *Service) stampMirrorDelivery(ctx context.Context, in mirrorDocInputs, now time.Time) error {
@@ -943,8 +949,11 @@ func (s *Service) stampMirrorDelivery(ctx context.Context, in mirrorDocInputs, n
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(pending)) {
+		// Only a document that carries a storage.mirror section delivers
+		// (addMirrorSections): while the server lacks the storage role or
+		// its mirror_serve declaration is not known, nothing ages.
 		srv, ok := in.servers[id]
-		if !ok {
+		if !ok || !s.mirrorServeCarried(srv) {
 			continue
 		}
 		sec := &AgentMirrorServeSectionDTO{Prefill: []AgentMirrorPrefillRunDTO{}, Fills: []AgentMirrorFillDTO{}, CacheDeletes: []AgentMirrorCacheDeleteDTO{}}
