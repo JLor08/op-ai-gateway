@@ -508,3 +508,29 @@ func TestInvalidPrimaryFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// TestIsManagedFile: only a regular file starting with the marker line is the
+// agent's; a missing path, the user's file, a marker without its newline, a
+// link to the agent's file and a directory are not.
+func TestIsManagedFile(t *testing.T) {
+	dir := t.TempDir()
+	own := filepath.Join(dir, "own.conf")
+	user := filepath.Join(dir, "user.conf")
+	bare := filepath.Join(dir, "bare.conf")
+	for p, c := range map[string]string{own: Marker + "\n[global]\n", user: "[global]\n", bare: Marker} {
+		if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := map[string]bool{own: true, user: false, bare: false, filepath.Join(dir, "missing"): false, dir: false}
+	link := filepath.Join(dir, "link.conf")
+	if err := os.Symlink(own, link); err == nil {
+		cases[link] = false
+	}
+	for p, want := range cases {
+		got, err := IsManagedFile(p)
+		if err != nil || got != want {
+			t.Errorf("IsManagedFile(%s) = %v, %v; want %v", filepath.Base(p), got, err, want)
+		}
+	}
+}

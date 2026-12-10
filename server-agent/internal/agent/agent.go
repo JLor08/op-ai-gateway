@@ -1142,6 +1142,11 @@ type Agent struct {
 	transferWake   <-chan json.RawMessage
 	transferPoster transferReportPoster
 	transferSync   runtimeSyncState
+	// transferWG counts the transfer sync goroutine, so Run returns only once
+	// no Sync (and so no consumer Apply) is in flight: main closes the
+	// consumers right after Run. Add runs on Run's goroutine only (every
+	// triggerTransferSync call is Run's), never concurrently with the Wait.
+	transferWG sync.WaitGroup
 	// runtimeReportResender is the optional periodic file-mode-report
 	// resend hook derived from runtimeDriver (see the interface doc above);
 	// nil when there is no driver, or the driver does not implement it.
@@ -1455,8 +1460,13 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 // resolver goroutines when it shuts down.
 const observerShutdownWait = 5 * time.Second
 
-// waitBounded waits for wg, giving up after d.
-func waitBounded(wg *sync.WaitGroup, d time.Duration) {
+// transferShutdownWait bounds how long Run waits for a transfer sync in
+// flight when it shuts down: Sync's fetch ends with the context, so only a
+// consumer's Apply can hold it. A variable so a test can shorten it.
+var transferShutdownWait = 10 * time.Second
+
+// waitBounded waits for wg, giving up after d with a warning naming what.
+func waitBounded(wg *sync.WaitGroup, d time.Duration, what string) {
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -1465,7 +1475,7 @@ func waitBounded(wg *sync.WaitGroup, d time.Duration) {
 	select {
 	case <-done:
 	case <-time.After(d):
-		slog.Warn("agent: rpc observer goroutines still running at shutdown")
+		slog.Warn("agent: " + what + " still running at shutdown")
 	}
 }
 
@@ -1478,6 +1488,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	// The relays close with the run: every session ends and every hold the
 	// relay reported is released while the runtime is still there to hear it.
 	defer a.relays.close()
+	// A transfer sync in flight finishes (bounded) before Run returns, so the
+	// consumers main closes after Run see no Apply racing their Close.
+	defer waitBounded(&a.transferWG, transferShutdownWait, "transfer sync")
 	if a.rpcObs != nil {
 		// The observer and the head resolver reach into the relays and the
 		// runtime, so Run waits (bounded: a wedged connection listing must not
@@ -1495,7 +1508,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}()
 		defer func() {
 			stopObs()
-			waitBounded(&obsWG, observerShutdownWait)
+			waitBounded(&obsWG, observerShutdownWait, "rpc observer goroutines")
 		}()
 	}
 	if a.binaries != nil {
@@ -1773,7 +1786,11 @@ func (a *Agent) triggerTransferSync(ctx context.Context, data json.RawMessage) {
 	}
 	s.running = true
 	s.mu.Unlock()
-	go a.runTransferSyncs(ctx, data)
+	a.transferWG.Add(1)
+	go func() {
+		defer a.transferWG.Done()
+		a.runTransferSyncs(ctx, data)
+	}()
 }
 
 // runTransferSyncs is runRuntimeSyncs for the transfer driver, including the

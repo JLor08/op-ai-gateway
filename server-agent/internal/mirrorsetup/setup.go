@@ -53,11 +53,12 @@ const (
 	maxBackupSuffix = 99
 	stateMode       = 0o644
 	stateDirMode    = 0o755
+	// systemDirMode is the mode of a directory created for a system file
+	// (/etc/uv): every user's pip and uv read below it.
+	systemDirMode = 0o755
 	// backupDirMode keeps the operator's files (an index URL may carry a
 	// token) readable by root only.
 	backupDirMode = 0o700
-	// headBytes is how much of a file is read to find the marker line.
-	headBytes = len(clientcfg.Marker) + 1
 )
 
 // laterPhaseFlags are the flags of the full mirror-setup that this agent
@@ -177,6 +178,13 @@ func Run(o Options, args []string, stdout io.Writer) error {
 		return failErr("docker0 not found; is Docker installed?")
 	}
 	s := &setup{o: o, out: stdout}
+	// Backups may carry index tokens: the directory is root-only on every
+	// run, whatever happened to it in between.
+	if s.exists(backupDir) {
+		if err := s.ensureDir(backupDir, backupDirMode, true); err != nil {
+			return opErr("secure the backup directory", err)
+		}
+	}
 	prev, err := s.readState()
 	if err != nil {
 		return err
@@ -312,9 +320,13 @@ func validEntry(e fileEntry) bool {
 }
 
 // restore puts back what prev recorded: each managed file is removed and
-// its backup returned. A file the operator took over (marker line removed)
-// stays, and so does its backup. Entries that fail stay recorded in the
-// state, so a later run retries them.
+// its backup returned. Because every entry is journaled before its change
+// (apply), an entry may describe a change that never happened: a backup
+// that was never made (the operator's file is still in place and stays), or
+// a managed file that was never written (the backup is simply returned). A
+// file the operator took over (marker line removed) stays, and so does its
+// backup. Entries that fail stay recorded in the state, so a later run
+// retries them.
 func (s *setup) restore(prev *state) error {
 	var left []fileEntry
 	var errs []error
@@ -328,7 +340,7 @@ func (s *setup) restore(prev *state) error {
 		return nil
 	}
 	prev.Files = left
-	if err := s.writeState(prev); err != nil {
+	if err := s.writeState(prev, true); err != nil {
 		errs = append(errs, err)
 	}
 	return opErr("restore the previous setup", errors.Join(errs...))
@@ -339,48 +351,78 @@ func (s *setup) restoreFile(e fileEntry) error {
 	if err != nil {
 		return err
 	}
-	if st == clientcfg.StateUserOwned {
-		if e.Backup != "" {
-			s.say("kept %s (no longer managed); the earlier file stays at %s", e.Path, e.Backup)
-		} else {
-			s.say("kept %s (no longer managed)", e.Path)
-		}
+	switch {
+	case st == clientcfg.StateUserOwned && e.Backup != "" && s.exists(e.Backup):
+		s.say("kept %s (no longer managed); the earlier file stays at %s", e.Path, e.Backup)
 		return nil
-	}
-	if e.Backup == "" {
+	case st == clientcfg.StateUserOwned:
+		s.say("kept %s (not managed)", e.Path)
+		return nil
+	case e.Backup == "":
 		s.say("removed %s", e.Path)
 		return nil
 	}
 	return s.putBack(e)
 }
 
-// putBack returns a backup to its path, which RemoveManaged just emptied:
-// a hard link, which never replaces a file that appeared meanwhile, then
-// the backup name goes; where links are not supported, a rename after a
-// last check. The bytes, mode and owner are the backup's own.
+// exists reports whether something (a link included) is at hostPath.
+func (s *setup) exists(hostPath string) bool {
+	_, err := os.Lstat(s.abs(hostPath))
+	return err == nil
+}
+
+// linkFile is os.Link; a test replaces it to take the rename fallback.
+var linkFile = os.Link
+
+// putBack returns a backup to its path, which RemoveManaged just emptied,
+// never replacing a file that appeared there meanwhile: a link backup is
+// recreated (os.Symlink fails on an existing path), a file is hard-linked
+// back; then the backup name goes. Where hard links are not supported it
+// falls back to a rename after a last check. The bytes, mode and owner are
+// the backup's own.
 func (s *setup) putBack(e fileEntry) error {
 	bk, dst := s.abs(e.Backup), s.abs(e.Path)
-	err := os.Link(bk, dst)
+	fi, err := os.Lstat(bk)
 	switch {
-	case err == nil:
-		if err := os.Remove(bk); err != nil {
+	case errors.Is(err, os.ErrNotExist):
+		s.say("removed %s; its backup %s is gone", e.Path, e.Backup)
+		return nil
+	case err != nil:
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(bk)
+		if err != nil {
 			return err
 		}
-	case errors.Is(err, os.ErrExist):
-		s.say("kept %s (it reappeared); the earlier file stays at %s", e.Path, e.Backup)
-		return nil
-	default:
-		if _, serr := os.Lstat(bk); errors.Is(serr, os.ErrNotExist) {
-			s.say("removed %s; its backup %s is gone", e.Path, e.Backup)
-			return nil
-		}
+		err = os.Symlink(target, dst)
+		return s.afterPutBack(e, bk, err)
+	}
+	err = linkFile(bk, dst)
+	if err != nil && !errors.Is(err, os.ErrExist) {
 		if _, lerr := os.Lstat(dst); !errors.Is(lerr, os.ErrNotExist) {
-			s.say("kept %s (it reappeared); the earlier file stays at %s", e.Path, e.Backup)
-			return nil
+			return s.afterPutBack(e, bk, os.ErrExist)
 		}
 		if err := os.Rename(bk, dst); err != nil {
 			return err
 		}
+		s.say("restored %s", e.Path)
+		return nil
+	}
+	return s.afterPutBack(e, bk, err)
+}
+
+// afterPutBack finishes putBack after the link or symlink call returned err.
+func (s *setup) afterPutBack(e fileEntry, bk string, err error) error {
+	switch {
+	case errors.Is(err, os.ErrExist):
+		s.say("kept %s (it reappeared); the earlier file stays at %s", e.Path, e.Backup)
+		return nil
+	case err != nil:
+		return err
+	}
+	if err := os.Remove(bk); err != nil {
+		return err
 	}
 	s.say("restored %s", e.Path)
 	return nil
@@ -402,16 +444,17 @@ func (s *setup) finishRemove(had bool) error {
 	return nil
 }
 
-// apply writes the system files (with --system-tools) and the state. A
-// failure after a change still records what was done, so --remove can undo
-// it.
+// apply writes the system files (with --system-tools) and the final state.
+// Each file is journaled in the state before it is touched (writeManaged),
+// so whatever happens afterwards -- a failed write, a failed final state, a
+// killed process -- the state names every change and --remove (or the next
+// run) can undo it.
 func (s *setup) apply(f flags) error {
 	st := &state{
 		Version: stateVersion, Port: f.port, SystemTools: f.systemTools, Containers: f.containers,
 		PyPI: f.pypi, PyPIExtra: f.pypiExtra, Files: []fileEntry{},
 		At: s.o.Now().UTC().Format(time.RFC3339),
 	}
-	var applyErr error
 	if f.systemTools {
 		profile := clientcfg.Profile{Host: "127.0.0.1", Port: f.port, PyPI: []clientcfg.PySource{{Name: f.pypi, Primary: true}}}
 		for _, name := range f.pypiExtra {
@@ -419,21 +462,17 @@ func (s *setup) apply(f flags) error {
 		}
 		contents := map[string][]byte{pipConfPath: clientcfg.PipConf(profile), uvTomlPath: clientcfg.UVToml(profile)}
 		for _, p := range managedPaths {
-			e, err := s.writeManaged(p, contents[p])
-			if e != nil {
-				st.Files = append(st.Files, *e)
-			}
-			if err != nil {
-				applyErr = opErr("write "+p, err)
-				break
+			if err := s.writeManaged(st, p, contents[p]); err != nil {
+				applyErr := opErr("write "+p, err)
+				if serr := s.writeState(st, true); serr != nil {
+					return errors.Join(applyErr, opErr("write the setup state", serr))
+				}
+				return applyErr
 			}
 		}
 	}
-	if err := s.writeState(st); err != nil {
-		return errors.Join(applyErr, opErr("write the setup state", err))
-	}
-	if applyErr != nil {
-		return applyErr
+	if err := s.writeState(st, true); err != nil {
+		return opErr("write the setup state", err)
 	}
 	s.say("mirror-setup: done (port %d)", f.port)
 	return nil
@@ -441,64 +480,65 @@ func (s *setup) apply(f flags) error {
 
 // writeManaged writes one system file. An operator's file there (anything
 // but the agent's own: no marker line, or a link) is moved to the backup
-// directory first. The returned entry is non-nil once something changed.
-func (s *setup) writeManaged(hostPath string, content []byte) (*fileEntry, error) {
-	e := &fileEntry{Path: hostPath}
+// directory first. The entry -- with the backup it is about to make -- is
+// appended to st and journaled before anything at the path changes; an
+// entry whose change did not happen is dropped again.
+func (s *setup) writeManaged(st *state, hostPath string, content []byte) error {
 	dst := s.abs(hostPath)
+	e := fileEntry{Path: hostPath}
 	fi, err := os.Lstat(dst)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
-		return nil, err
-	case fi.Mode().IsRegular() && ownFile(dst):
+		return err
 	case fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0:
-		bk, err := s.backup(hostPath)
+		own, err := clientcfg.IsManagedFile(dst)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		e.Backup = bk
-		s.say("moved %s to %s", hostPath, bk)
+		if !own {
+			if e.Backup, err = s.backupName(hostPath); err != nil {
+				return err
+			}
+		}
 	default:
-		return nil, errors.New("not a regular file")
+		return errors.New("not a regular file")
 	}
-	st, err := clientcfg.WriteManaged(dst, content)
-	if err != nil {
-		return entryIfBackedUp(e), err
+	if err := s.ensureDir(path.Dir(hostPath), systemDirMode, false); err != nil {
+		return err
 	}
-	if st == clientcfg.StateUserOwned {
-		return entryIfBackedUp(e), errors.New("the file changed while it was written")
+	st.Files = append(st.Files, e)
+	drop := func() { st.Files = st.Files[:len(st.Files)-1] }
+	if err := s.writeState(st, false); err != nil {
+		drop()
+		return err
+	}
+	if e.Backup != "" {
+		if err := os.Rename(dst, s.abs(e.Backup)); err != nil {
+			drop()
+			return err
+		}
+		s.say("moved %s to %s", hostPath, e.Backup)
+	}
+	res, err := clientcfg.WriteManaged(dst, content)
+	switch {
+	case err != nil:
+		return err
+	case res == clientcfg.StateUserOwned:
+		return errors.New("the file changed while it was written")
 	}
 	s.say("wrote %s", hostPath)
-	return e, nil
+	return nil
 }
 
-func entryIfBackedUp(e *fileEntry) *fileEntry {
-	if e.Backup == "" {
-		return nil
-	}
-	return e
-}
-
-// ownFile reports whether the regular file at p starts with the marker line.
-func ownFile(p string) bool {
-	f, err := os.Open(p)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	head := make([]byte, headBytes)
-	n, _ := io.ReadFull(f, head)
-	return clientcfg.Managed(head[:n])
-}
-
-// backup moves the file at hostPath into the backup directory under its
-// base name, or a numbered one while an earlier backup of it is kept, and
-// returns the backup's host path.
-func (s *setup) backup(hostPath string) (string, error) {
-	if err := os.MkdirAll(s.abs(stateDir), stateDirMode); err != nil {
+// backupName picks the backup of hostPath: its base name in the backup
+// directory, or a numbered one while an earlier backup of it is kept. It
+// creates the directory (root-only, 0700).
+func (s *setup) backupName(hostPath string) (string, error) {
+	if err := s.ensureDir(stateDir, stateDirMode, true); err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(s.abs(backupDir), backupDirMode); err != nil {
+	if err := s.ensureDir(backupDir, backupDirMode, true); err != nil {
 		return "", err
 	}
 	base := path.Base(hostPath)
@@ -507,30 +547,69 @@ func (s *setup) backup(hostPath string) (string, error) {
 		if i > 0 {
 			name += "." + strconv.Itoa(i)
 		}
-		bk := backupDir + "/" + name
-		if _, err := os.Lstat(s.abs(bk)); !errors.Is(err, os.ErrNotExist) {
-			continue
+		if bk := backupDir + "/" + name; !s.exists(bk) {
+			return bk, nil
 		}
-		if err := os.Rename(s.abs(hostPath), s.abs(bk)); err != nil {
-			return "", err
-		}
-		return bk, nil
 	}
 	return "", errors.New("too many kept backups in " + backupDir)
 }
 
-// writeState writes state.json atomically, mode 0644 (the agent reads it
-// as its own user).
-func (s *setup) writeState(st *state) error {
+// ensureDir creates the missing directories of hostDir below Root, each
+// chmodded to mode afterwards, so root's umask (027, 077) cannot leave a
+// directory others must read (the agent reads the state, every user's pip
+// and uv read /etc/uv) unreadable. With own the last directory is
+// mirror-setup's own and gets mode even when it exists already; a directory
+// the operator made is otherwise left as it is.
+func (s *setup) ensureDir(hostDir string, mode os.FileMode, own bool) error {
+	cur := s.o.Root
+	parts := strings.Split(strings.Trim(hostDir, "/"), "/")
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if err := os.Mkdir(cur, mode); err != nil && !errors.Is(err, os.ErrExist) {
+				return err
+			}
+		case err != nil:
+			return err
+		case !fi.IsDir():
+			return errors.New("not a directory: " + hostDir)
+		case !own || i != len(parts)-1:
+			continue
+		}
+		if err := os.Chmod(cur, mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// testHookWriteState runs first in writeState (final: the run's last state
+// write); an error fails that write. nil outside tests.
+var testHookWriteState func(final bool) error
+
+// writeState writes state.json atomically, mode 0644 in a 0755 directory
+// (the agent reads it as its own user). final marks the run's last write;
+// the others are journal writes before a change.
+func (s *setup) writeState(st *state, final bool) error {
+	if testHookWriteState != nil {
+		if err := testHookWriteState(final); err != nil {
+			return err
+		}
+	}
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-	dir := s.abs(stateDir)
-	if err := os.MkdirAll(dir, stateDirMode); err != nil {
+	if err := s.ensureDir(stateDir, stateDirMode, true); err != nil {
 		return err
 	}
+	dir := s.abs(stateDir)
 	tmp, err := os.CreateTemp(dir, ".state.json.tmp-*")
 	if err != nil {
 		return err

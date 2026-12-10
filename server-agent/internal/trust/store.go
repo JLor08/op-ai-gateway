@@ -259,12 +259,15 @@ func (s *Store) ClientTLSConfig(serverName string) *tls.Config {
 
 // LiveClientTLSConfig is ClientTLSConfig for a config that is kept and reused
 // (a cached transport): the chain and the name serverName are verified at
-// each handshake against the roots current then (file sources re-read
-// first), so a CA rotation reaches the next connection without a new config.
-// The standard verification is replaced, not skipped: InsecureSkipVerify only
-// hands it to VerifyConnection, which performs the same chain, name and
-// server-auth checks. Changing ServerName on a clone does not change the
-// verified name. Like ClientTLSConfig it ignores Options.TLSInsecure.
+// each handshake against the roots current then, file sources re-read first
+// -- the same live-roots rule as HTTPClient's dynamicTransport
+// (transport.go), which rebuilds its transport when the pool generation
+// moves; a caller that caches the config itself cannot be rebuilt that way,
+// so the check moves into the handshake. The standard verification is
+// replaced, not skipped: InsecureSkipVerify only hands it to
+// VerifyConnection, which performs the same chain, name and server-auth
+// checks. Changing ServerName on a clone does not change the verified name.
+// Like ClientTLSConfig it ignores Options.TLSInsecure.
 func (s *Store) LiveClientTLSConfig(serverName string) *tls.Config {
 	return &tls.Config{
 		ServerName: serverName,

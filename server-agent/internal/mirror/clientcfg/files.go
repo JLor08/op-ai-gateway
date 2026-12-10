@@ -120,6 +120,18 @@ func RemoveManaged(path string) (FileState, error) {
 	return StateRemoved, nil
 }
 
+// IsManagedFile reports whether path is the agent's own file: a regular file
+// (never a link followed) whose first line is exactly Marker, read from the
+// very file Lstat saw, the same inspection WriteManaged and RemoveManaged
+// decide by. A missing path is not managed (false, nil).
+func IsManagedFile(path string) (bool, error) {
+	cur, err := inspect(path, 0)
+	if err != nil {
+		return false, err
+	}
+	return cur.owner == ownerAgent, nil
+}
+
 // owner is who a path belongs to.
 type owner int
 

@@ -370,3 +370,154 @@ func TestMainPrintsTheMessageAndExitCode(t *testing.T) {
 		t.Fatalf("stderr = %q", got)
 	}
 }
+
+// writeJournal writes a state.json naming pip.conf with a backup, as a run
+// killed right after its journal write leaves it.
+func writeJournal(t *testing.T, o Options) {
+	t.Helper()
+	st := `{"version":1,"port":7480,"system_tools":true,"containers":false,"pypi":"pypi","pypi_extra":[],` +
+		`"files":[{"path":"/etc/pip.conf","backup":"/etc/op-ai-mirror/backup/pip.conf"}],"at":"2026-12-10T09:30:00Z"}`
+	writeFile(t, rooted(o, statePath), []byte(st), 0o644)
+}
+
+// TestSetupJournalsBeforeTheBackup: the state names the backup before the
+// operator's file moves.
+func TestSetupJournalsBeforeTheBackup(t *testing.T) {
+	o := testOptions(t)
+	userPip := []byte("[global]\ntimeout = 5\n")
+	writeFile(t, rooted(o, pipConfPath), userPip, 0o644)
+	checked := false
+	testHookWriteState = func(final bool) error {
+		if final || checked {
+			return nil
+		}
+		checked = true
+		if got := readFile(t, rooted(o, pipConfPath)); !bytes.Equal(got, userPip) {
+			t.Errorf("the operator's file moved before the journal write")
+		}
+		return nil
+	}
+	defer func() { testHookWriteState = nil }()
+	mustRun(t, o, "--system-tools")
+	if !checked {
+		t.Fatal("no journal write before the change")
+	}
+}
+
+// TestSetupFinalStateFailureStillRestores: when the final state write fails
+// after a backup, the journal still names it and --remove restores the
+// operator's bytes.
+func TestSetupFinalStateFailureStillRestores(t *testing.T) {
+	o := testOptions(t)
+	userPip := []byte("[global]\nindex-url = https://token@example.test/simple/\n")
+	writeFile(t, rooted(o, pipConfPath), userPip, 0o600)
+	testHookWriteState = func(final bool) error {
+		if final {
+			return errors.New("no space left on device")
+		}
+		return nil
+	}
+	err := Run(o, []string{"--system-tools"}, io.Discard)
+	testHookWriteState = nil
+	if err == nil || exitCode(t, err) != 1 {
+		t.Fatalf("err = %v, want exit 1", err)
+	}
+	if got := readFile(t, rooted(o, pipConfPath)); !clientcfg.Managed(got) {
+		t.Fatalf("pip.conf = %q, want the managed file", got)
+	}
+	mustRun(t, o, "--remove")
+	if got := readFile(t, rooted(o, pipConfPath)); !bytes.Equal(got, userPip) {
+		t.Fatalf("restored pip.conf = %q, want the operator's bytes", got)
+	}
+	absent(t, rooted(o, uvTomlPath))
+	absent(t, rooted(o, statePath))
+}
+
+// TestSetupJournalWithoutTheBackupKeepsTheFile: a journal whose backup was
+// never made (killed before the move) leaves the operator's file in place.
+func TestSetupJournalWithoutTheBackupKeepsTheFile(t *testing.T) {
+	o := testOptions(t)
+	userPip := []byte("[global]\ntimeout = 5\n")
+	writeFile(t, rooted(o, pipConfPath), userPip, 0o644)
+	writeJournal(t, o)
+	mustRun(t, o, "--remove")
+	if got := readFile(t, rooted(o, pipConfPath)); !bytes.Equal(got, userPip) {
+		t.Fatalf("pip.conf = %q, want the operator's file untouched", got)
+	}
+	absent(t, rooted(o, statePath))
+}
+
+// TestSetupJournalWithTheBackupOnlyRestores: a journal whose backup was made
+// but whose managed file was never written (killed in between) gets the
+// backup back.
+func TestSetupJournalWithTheBackupOnlyRestores(t *testing.T) {
+	o := testOptions(t)
+	userPip := []byte("[global]\ntimeout = 5\n")
+	writeFile(t, rooted(o, "/etc/op-ai-mirror/backup/pip.conf"), userPip, 0o644)
+	writeJournal(t, o)
+	mustRun(t, o, "--remove")
+	if got := readFile(t, rooted(o, pipConfPath)); !bytes.Equal(got, userPip) {
+		t.Fatalf("pip.conf = %q, want the backup", got)
+	}
+	absent(t, rooted(o, "/etc/op-ai-mirror/backup/pip.conf"))
+}
+
+// TestSetupSymlinkIsMovedAndRestoredAsALink: a link at /etc/pip.conf is
+// backed up as the link itself and comes back as the same link.
+func TestSetupSymlinkIsMovedAndRestoredAsALink(t *testing.T) {
+	o := testOptions(t)
+	target := rooted(o, "/opt/conf/pip.conf")
+	writeFile(t, target, []byte("[global]\n"), 0o644)
+	if err := os.MkdirAll(filepath.Dir(rooted(o, pipConfPath)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, rooted(o, pipConfPath)); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	mustRun(t, o, "--system-tools")
+	if fi, err := os.Lstat(rooted(o, pipConfPath)); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("pip.conf after setup: %v %v, want the managed regular file", fi, err)
+	}
+	if got := readFile(t, target); string(got) != "[global]\n" {
+		t.Fatalf("the link target was written through: %q", got)
+	}
+	mustRun(t, o, "--remove")
+	got, err := os.Readlink(rooted(o, pipConfPath))
+	if err != nil || got != target {
+		t.Fatalf("restored pip.conf: link to %q (%v), want a link to %q", got, err, target)
+	}
+}
+
+// TestSetupBackupMissingAtRestore: a backup deleted in between leaves the
+// path without the managed file, and the run succeeds.
+func TestSetupBackupMissingAtRestore(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, pipConfPath), []byte("[global]\n"), 0o644)
+	mustRun(t, o, "--system-tools")
+	backup := readState(t, o)["files"].([]any)[0].(map[string]any)["backup"].(string)
+	if err := os.Remove(rooted(o, backup)); err != nil {
+		t.Fatal(err)
+	}
+	if out := mustRun(t, o, "--remove"); !strings.Contains(out, "is gone") {
+		t.Fatalf("output %q, want the missing backup named", out)
+	}
+	absent(t, rooted(o, pipConfPath))
+	absent(t, rooted(o, statePath))
+}
+
+// TestSetupPutBackRenameFallback: without hard links the backup is renamed
+// back, byte for byte.
+func TestSetupPutBackRenameFallback(t *testing.T) {
+	o := testOptions(t)
+	userPip := []byte("[global]\ntimeout = 5\n")
+	writeFile(t, rooted(o, pipConfPath), userPip, 0o640)
+	mustRun(t, o, "--system-tools")
+	backup := readState(t, o)["files"].([]any)[0].(map[string]any)["backup"].(string)
+	linkFile = func(string, string) error { return errors.New("operation not supported") }
+	defer func() { linkFile = os.Link }()
+	mustRun(t, o, "--remove")
+	if got := readFile(t, rooted(o, pipConfPath)); !bytes.Equal(got, userPip) {
+		t.Fatalf("pip.conf = %q, want the operator's bytes", got)
+	}
+	absent(t, rooted(o, backup))
+}

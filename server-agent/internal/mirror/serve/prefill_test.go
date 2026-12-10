@@ -81,3 +81,42 @@ func TestPrefillRunnerStoresWhatItReports(t *testing.T) {
 		}
 	}
 }
+
+// blockingRunner holds a prefill run until its context ends, then records
+// that it returned.
+type blockingRunner struct {
+	started  chan struct{}
+	returned chan struct{}
+}
+
+func (b *blockingRunner) Run(ctx context.Context, run transfer.MirrorPrefillRun, _ string, _ func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
+	close(b.started)
+	<-ctx.Done()
+	close(b.returned)
+	return transfer.MirrorPrefillResult{RunID: run.RunID, State: "failed"}
+}
+
+// TestCloseWaitsForAPrefillInFlight: Close cancels a running prefill run
+// and returns only once the runner returned, so the store is never closed
+// under it; an Apply after Close starts nothing.
+func TestCloseWaitsForAPrefillInFlight(t *testing.T) {
+	b := &blockingRunner{started: make(chan struct{}), returned: make(chan struct{})}
+	e := newSvc(t, func(o *Options) { o.Prefill = b })
+	m := section(true)
+	m.Prefill = []transfer.MirrorPrefillRun{{RunID: "pre-1", Sources: []transfer.MirrorRouteSource{{Name: "pypi", Type: "pypi", Primary: true}}}}
+	e.s.Apply(docOf(m))
+	<-b.started
+	if err := e.s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-b.returned:
+	default:
+		t.Fatal("Close returned while the prefill run was still running")
+	}
+	m.Prefill[0].RunID = "pre-2"
+	e.s.Apply(docOf(m))
+	if r := e.s.Report(); r.Mirror != nil && len(r.Mirror.Prefill) > 1 {
+		t.Fatalf("an Apply after Close started a run: %+v", r.Mirror.Prefill)
+	}
+}

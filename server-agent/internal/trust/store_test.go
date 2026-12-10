@@ -1780,8 +1780,17 @@ func TestStoreLiveClientTLSConfigFollowsRootRotation(t *testing.T) {
 	if err := get(rotated); err != nil {
 		t.Fatalf("the same config did not follow the root rotation: %v", err)
 	}
+	if err := get(first); err == nil {
+		t.Fatal("a leaf of the removed root was still accepted after the rotation")
+	}
 
 	if err := store.LiveClientTLSConfig("").VerifyConnection(tls.ConnectionState{}); err == nil {
 		t.Fatal("an empty server name verified")
+	}
+	named := store.LiveClientTLSConfig("storage-a.example.test")
+	for _, cs := range []tls.ConnectionState{{}, {PeerCertificates: []*x509.Certificate{}}} {
+		if err := named.VerifyConnection(cs); err == nil {
+			t.Fatalf("no peer certificates (%v) verified", cs.PeerCertificates)
+		}
 	}
 }
