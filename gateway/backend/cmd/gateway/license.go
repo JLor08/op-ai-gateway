@@ -13,7 +13,7 @@ const (
 	programName     = "OP AI Gateway"
 	copyrightYear   = "2026"
 	copyrightAuthor = "OnPrem AI Gateway contributors"
-	sourceURL       = "https://github.com/JLor08/op-ai-gateway"
+	sourceURL       = "https://github.com/JL0R/op-ai-gateway"
 )
 
 // licenseNotice returns the AGPL "Appropriate Legal Notices" for the gateway:

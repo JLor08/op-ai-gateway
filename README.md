@@ -11,7 +11,7 @@ load-aware routing, agent-managed model processes (including llama.cpp RPC
 clusters across several servers), usage/cost/energy analytics, and an
 optional private mesh.
 
-[![CI](https://github.com/JLor08/op-ai-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/JLor08/op-ai-gateway/actions/workflows/ci.yml)
+[![CI](https://github.com/JL0R/op-ai-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/JL0R/op-ai-gateway/actions/workflows/ci.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](gateway/backend)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](gateway/frontend)
@@ -268,7 +268,7 @@ and [Agent-Managed Model Runtime](docs/architecture/cross-cutting/agent-runtime-
 Requires Docker with the Compose plugin.
 
 ```bash
-git clone https://github.com/JLor08/op-ai-gateway.git
+git clone https://github.com/JL0R/op-ai-gateway.git
 cd op-ai-gateway/gateway/deploy
 cp .env.example .env      # set OP_AI_GATEWAY_BOOTSTRAP_API_TOKEN, e.g. via: openssl rand -hex 32
 docker compose -f docker-compose.no-netbird.yml up --build
@@ -445,7 +445,7 @@ OnPrem AI Gateway is free software licensed under the **GNU Affero General
 Public License, version 3 only (`AGPL-3.0-only`)**. See [LICENSE](LICENSE) for
 the full text. Copyright (C) 2026 OnPrem AI Gateway contributors.
 
-The canonical source repository is <https://github.com/JLor08/op-ai-gateway>.
+The canonical source repository is <https://github.com/JL0R/op-ai-gateway>.
 
 Because the gateway is a network service, the AGPL's section 13 applies: if
 you run a **modified** version and let users interact with it over a network,

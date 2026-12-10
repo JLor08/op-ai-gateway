@@ -1394,7 +1394,7 @@ describe('App', () => {
     );
     expect(screen.getByRole('link', { name: 'Quelltext' })).toHaveAttribute(
       'href',
-      'https://github.com/JLor08/op-ai-gateway',
+      'https://github.com/JL0R/op-ai-gateway',
     );
     expect(screen.getByRole('button', { name: 'Datenschutz' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Nutzungsbedingungen' })).toBeInTheDocument();

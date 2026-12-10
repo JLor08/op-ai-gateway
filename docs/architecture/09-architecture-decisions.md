@@ -13192,7 +13192,7 @@ HTTP, not WebSocket. Each response's snapshot replaces the windows, so a respons
 OpenAI subscription's `x-codex-*` windows to Codex on `/v1/responses`. Codex users still saw no gateway limit, and a block hurt: a quota
 429 printed `exceeded retry limit, last status: 429 Too Many Requests`, with no limit and no reset time, and the cost-budget 402 was
 retried five times in about 7 s and then printed `unexpected status 402 Payment Required: cost budget exceeded, url: …`
-([issue #418](https://github.com/JLor08/op-ai-gateway/issues/418)). Verified in Codex CLI 0.137.0 (stub runs and a code read, issue #418):
+([issue #418](https://github.com/JL0R/op-ai-gateway/issues/418)). Verified in Codex CLI 0.137.0 (stub runs and a code read, issue #418):
 Codex keeps one rate-limit snapshot per response, so only the response's last header family reaches the display, and an extra family
 beside the subscription's `x-codex-*` windows hides them; only the default family `x-codex` drives the status line and the warnings at 75,
 90 and 95 %, while an extra family is a `/status` row only; at 90 % of the default family Codex opens a `gpt-5.4-mini` model-switch popup
@@ -13240,7 +13240,7 @@ neither `retry-after` nor `x-should-retry`.
 
 **Amended by [ADR-110](#adr-110--usage-limit-signals-leave-the-gateway-only-for-tokens-that-opt-in-and-what-stops-a-retry-survives-without-it) (opt-in and the popup switch).** The standing on a success and the window of the block need `send_usage_limits`; without it the block keeps only the 429, `Retry-After`, `X-Should-Retry: false`, the same body and `x-codex-promo-message`. With `codex_model_switch_prompt` the gateway no longer writes its own credits flag, which this ADR used to suppress the popup.
 
-**Amended (cached windows yield from 75 %, issue #418 follow-up, [PR #423](https://github.com/JLor08/op-ai-gateway/pull/423)).** On a `/v1/responses` success whose Codex figures would come only from
+**Amended (cached windows yield from 75 %, issue #418 follow-up, [PR #423](https://github.com/JL0R/op-ai-gateway/pull/423)).** On a `/v1/responses` success whose Codex figures would come only from
 ADR-108's window cache (a local model, a translated reply, or a native vendor reply without any Codex rate-limit header, as an API-key
 account usually sends), the gateway's own fullest limit replaces them, the whole cached set included, once its written percent (floored,
 at most 99) is 75 or more, which is Codex's first warning step (`codexGatewayLimitTakesOver`, `codexGatewayTakeoverPercent`). Fresh
