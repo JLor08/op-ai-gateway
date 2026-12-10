@@ -127,14 +127,17 @@ func marshal(v any) ([]byte, error) {
 }
 
 // rewriteHTML replaces the href value of every <a> tag with rw's result and
-// removes the whole element (through its </a>) when rw refuses it. The rest
-// of the page is copied byte for byte.
+// removes the element when rw refuses it: through its </a>, or only the start
+// tag when another <a> (or the end of the page) comes first. The rest of the
+// page is copied byte for byte.
 func rewriteHTML(page []byte, rw func(string) (string, bool)) []byte {
 	var out bytes.Buffer
 	out.Grow(len(page))
 	last := 0
 	scanAnchors(page, func(a anchor) {
-		if a.hrefStart < 0 {
+		// last never passes a later start tag (elementEnd stops before one),
+		// but never slice backwards whatever the page holds.
+		if a.hrefStart < 0 || a.start < last {
 			return
 		}
 		newHref, ok := rw(a.attrs["href"])
@@ -177,7 +180,7 @@ func scanAnchors(page []byte, fn func(anchor)) {
 			i = j + 4 + k + 3
 			continue
 		}
-		if j+2 < len(page) && (page[j+1] == 'a' || page[j+1] == 'A') && isTagNameEnd(page[j+2]) {
+		if j+2 < len(page) && isAnchorTag(page, j+1) {
 			a, ok := parseAnchor(page, j)
 			if !ok {
 				return // unterminated tag
@@ -256,24 +259,38 @@ func parseAnchor(page []byte, start int) (anchor, bool) {
 }
 
 // elementEnd returns the offset after the </a> closing the element whose
-// start tag ends at from, or from when there is none.
+// start tag ends at from. When another <a> start tag comes first, or there is
+// no </a>, the element is unclosed and elementEnd returns from, so removing
+// it removes only its start tag and never a later anchor.
 func elementEnd(page []byte, from int) int {
 	for i := from; i < len(page); {
-		j := bytes.Index(page[i:], []byte("</"))
+		j := bytes.IndexByte(page[i:], '<')
 		if j < 0 {
 			return from
 		}
 		j += i
-		if j+3 <= len(page) && (page[j+2] == 'a' || page[j+2] == 'A') && (j+3 == len(page) || isTagNameEnd(page[j+3])) {
+		switch {
+		case isAnchorTag(page, j+1):
+			return from
+		case j+1 < len(page) && page[j+1] == '/' && isAnchorTag(page, j+2):
 			k := bytes.IndexByte(page[j:], '>')
 			if k < 0 {
 				return from
 			}
 			return j + k + 1
 		}
-		i = j + 2
+		i = j + 1
 	}
 	return from
+}
+
+// isAnchorTag reports whether page[at:] starts with the tag name "a" (either
+// case) followed by the end of the name or of the page.
+func isAnchorTag(page []byte, at int) bool {
+	if at >= len(page) || (page[at] != 'a' && page[at] != 'A') {
+		return false
+	}
+	return at+1 == len(page) || isTagNameEnd(page[at+1])
 }
 
 // pageLink is one file link of a stored (rewritten) project page with the

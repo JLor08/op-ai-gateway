@@ -189,3 +189,68 @@ func TestRewriteInvalidJSON(t *testing.T) {
 		t.Fatal("want an error for a broken JSON page")
 	}
 }
+
+func TestRewriteUnclosedRefusedAnchors(t *testing.T) {
+	pageURL := mustURL(t, "https://pypi.org/simple/a/")
+	allowed := allowHosts("pypi.org", "files.pythonhosted.org")
+	for _, c := range []struct{ name, in, want string }{
+		{
+			"unclosed refused, then allowed",
+			`<a href="https://evil.example/x.whl">x<a href="https://files.pythonhosted.org/p/a.whl">a</a>`,
+			`x<a href="../../files/a/files.pythonhosted.org/p/a.whl">a</a>`,
+		},
+		{
+			"two refused in a row",
+			`<a href="https://evil.example/x.whl">x</a><a href="https://evil.example/y.whl">y</a><a href="https://files.pythonhosted.org/p/a.whl">a</a>`,
+			`<a href="../../files/a/files.pythonhosted.org/p/a.whl">a</a>`,
+		},
+		{
+			"two unclosed refused in a row",
+			`<a href="https://evil.example/x.whl">x<a href="https://evil.example/y.whl">y<a href="https://files.pythonhosted.org/p/a.whl">a</a>`,
+			`xy<a href="../../files/a/files.pythonhosted.org/p/a.whl">a</a>`,
+		},
+		{
+			"refused last on the page without </a>",
+			`<a href="https://files.pythonhosted.org/p/a.whl">a</a><a href="https://evil.example/x.whl">x`,
+			`<a href="../../files/a/files.pythonhosted.org/p/a.whl">a</a>x`,
+		},
+		{
+			"refused tag ends the page",
+			`<a href="https://files.pythonhosted.org/p/a.whl">a</a><a href="https://evil.example/x.whl">`,
+			`<a href="../../files/a/files.pythonhosted.org/p/a.whl">a</a>`,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out, _, err := rewritePage([]byte(c.in), "text/html", "a", pageURL, allowed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(out) != c.want {
+				t.Fatalf("got  %s\nwant %s", out, c.want)
+			}
+		})
+	}
+}
+
+// FuzzRewriteHTML checks that no page makes the rewrite or the stored-page
+// reader panic: the transform runs on upstream bytes.
+func FuzzRewriteHTML(f *testing.F) {
+	for _, seed := range []string{
+		`<a href="https://evil.example/x.whl">x<a href="https://files.pythonhosted.org/p/a.whl">a</a>`,
+		`<a href="/p/a.whl#sha256=00">a</a><!-- <a href="https://evil.example/c"> --><A HREF='https://evil.example/b'>b</A>`,
+		`<a href=https://evil.example/x.whl>x</a`,
+		`<a href="https://evil.example/x.whl"`,
+		`</a><a><a href=""></a>`,
+	} {
+		f.Add([]byte(seed))
+	}
+	pageURL, _ := url.Parse("https://pypi.org/simple/a/")
+	allowed := allowHosts("pypi.org", "files.pythonhosted.org")
+	f.Fuzz(func(t *testing.T, in []byte) {
+		out, _, err := rewritePage(in, "text/html", "a", pageURL, allowed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = pageLinks(out, "text/html")
+	})
+}

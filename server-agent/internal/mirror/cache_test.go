@@ -693,3 +693,92 @@ func TestCacheRequestDuringCommitJoinsIt(t *testing.T) {
 		t.Fatalf("%d upstream requests, want 1", n)
 	}
 }
+
+func TestCacheMetaTransformPanicIsAnError(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, "page", "Content-Type", "text/html"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	const page = "https://hub.example/simple/a/"
+	boom := func([]byte, *http.Response) ([]byte, map[string]string, error) {
+		var s []byte
+		_ = s[5] // index out of range
+		return nil, nil, nil
+	}
+	const n = 4
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			_, _, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, time.Hour, boom)
+			errs <- err
+		}()
+	}
+	for range n {
+		if err := <-errs; !errors.Is(err, errTransformFailed) {
+			t.Fatalf("err = %v, want errTransformFailed", err)
+		}
+	}
+	if _, ok := e.st.Lookup(src.Name, "simple/a/"); ok {
+		t.Fatal("a page whose transform panicked was stored")
+	}
+	rec := httptest.NewRecorder()
+	WriteError(rec, errTransformFailed)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("WriteError status = %d, want 500", rec.Code)
+	}
+	upper := func(b []byte, _ *http.Response) ([]byte, map[string]string, error) { return bytes.ToUpper(b), nil, nil }
+	if _, body, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, time.Hour, upper); err != nil || string(body) != "PAGE" {
+		t.Fatalf("after the panic: %q, %v", body, err)
+	}
+}
+
+func TestCacheMetaFreshHasNoStaleFallback(t *testing.T) {
+	var status atomic.Int32
+	status.Store(200)
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		if s := int(status.Load()); s != 200 {
+			return respond(r, s, "err"), nil
+		}
+		return respond(r, 200, "page", "Content-Type", "text/html"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	const ttl = 10 * time.Minute
+	const page = "https://hub.example/simple/a/"
+	fresh := func() (store.Entry, []byte, error) {
+		return e.cache.MetaFresh(ctx, src, "simple/a/", page, nil, ttl, nil)
+	}
+	ent, body, err := fresh()
+	if err != nil || string(body) != "page" || !e.cache.Fresh(ent, ttl) {
+		t.Fatalf("miss: %q, %v", body, err)
+	}
+	e.clk.advance(11 * time.Minute)
+	if e.cache.Fresh(ent, ttl) {
+		t.Fatal("an 11 minute old entry is fresh under a 10 minute TTL")
+	}
+
+	status.Store(503)
+	var se *StatusError
+	if _, _, err := fresh(); !errors.As(err, &se) || se.Status != 503 {
+		t.Fatalf("stale, upstream failing: err = %v, want StatusError 503", err)
+	}
+	status.Store(404)
+	if _, _, err := fresh(); !errors.As(err, &se) || se.Status != 404 {
+		t.Fatalf("stale, upstream 404: err = %v, want StatusError 404", err)
+	}
+	e.online.Store(false)
+	if _, _, err := fresh(); !errors.Is(err, ErrMissOffline) {
+		t.Fatalf("stale offline: err = %v, want ErrMissOffline", err)
+	}
+	// Meta still serves the stale copy in the same situation.
+	if _, body, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, ttl, nil); err != nil || string(body) != "page" {
+		t.Fatalf("Meta stale offline: %q, %v", body, err)
+	}
+	e.online.Store(true)
+	status.Store(200)
+	ent, _, err = fresh()
+	if err != nil || !e.cache.Fresh(ent, ttl) {
+		t.Fatalf("refreshed: %v, fresh %v", err, e.cache.Fresh(ent, ttl))
+	}
+}

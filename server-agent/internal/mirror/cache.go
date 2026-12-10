@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"op-ai-server-agent/internal/mirror/store"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -318,13 +320,33 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 // request (made with the first caller's h and transform) and its result,
 // whose body they must not modify; a fresh entry is read without touching
 // the shared fetch.
+//
+// A panic in transform is recovered and logged; the callers get an error and
+// nothing is stored.
 func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
 	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
+) (store.Entry, []byte, error) {
+	return c.meta(ctx, src, key, upstreamURL, h, ttl, transform, true)
+}
+
+// MetaFresh is Meta without the stale fallback: when the stored copy is older
+// than ttl and the refresh fails, it returns the refresh's error
+// (ErrMissOffline when internet is off) instead of the stale copy. Adapters
+// use it when a stale copy cannot answer the request, so the client learns
+// why. It shares Meta's single flight.
+func (c *Cache) MetaFresh(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
+	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
+) (store.Entry, []byte, error) {
+	return c.meta(ctx, src, key, upstreamURL, h, ttl, transform, false)
+}
+
+func (c *Cache) meta(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
+	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error), staleOK bool,
 ) (store.Entry, []byte, error) {
 	k := flightKey{src.Name, key}
 	for attempt := 0; ; attempt++ {
 		old, stale, haveOld := c.storedMeta(src.Name, key)
-		if haveOld && c.fresh(old, ttl) {
+		if haveOld && c.Fresh(old, ttl) {
 			return old, stale, nil
 		}
 		c.mu.Lock()
@@ -333,7 +355,7 @@ func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h
 			// A shared refresh may have stored a fresh copy since the read:
 			// look again (outside the lock) before fetching anew.
 			c.mu.Unlock()
-			if e, ok := c.st.Lookup(src.Name, key); ok && c.fresh(e, ttl) {
+			if e, ok := c.st.Lookup(src.Name, key); ok && c.Fresh(e, ttl) {
 				continue
 			}
 			c.mu.Lock()
@@ -368,7 +390,7 @@ func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h
 		switch {
 		case err == nil:
 			return e, body, nil
-		case haveOld && ctx.Err() == nil:
+		case staleOK && haveOld && ctx.Err() == nil:
 			return old, stale, nil
 		case errors.Is(err, ErrOffline):
 			return store.Entry{}, nil, ErrMissOffline
@@ -424,7 +446,10 @@ func (c *Cache) releaseMeta(mf *metaFlight) {
 	}
 }
 
-func (c *Cache) fresh(e store.Entry, ttl time.Duration) bool {
+// Fresh reports whether e is younger than ttl by the cache's clock, the test
+// Meta applies. Adapters use it to tell a document Meta found fresh or just
+// fetched from a stale copy served at any age.
+func (c *Cache) Fresh(e store.Entry, ttl time.Duration) bool {
 	return c.now().Sub(e.FetchedAt) < ttl
 }
 
@@ -486,7 +511,7 @@ func (c *Cache) refreshMeta(ctx context.Context, src Source, key, upstreamURL st
 	out := raw
 	if transform != nil {
 		var tm map[string]string
-		if out, tm, err = transform(raw, resp); err != nil {
+		if out, tm, err = c.runTransform(transform, raw, resp, src.Name, key); err != nil {
 			return store.Entry{}, nil, err
 		}
 		for k, v := range tm {
@@ -495,6 +520,31 @@ func (c *Cache) refreshMeta(ctx context.Context, src Source, key, upstreamURL st
 	}
 	e, err := c.putMeta(src.Name, key, out, meta, store.OriginOnDemand)
 	return e, out, err
+}
+
+// errTransformFailed: a metadata transform panicked. It has no mapping of
+// its own, so WriteError answers it as an I/O failure (500).
+var errTransformFailed = errors.New("mirror: metadata transform failed")
+
+// runTransform calls transform, turning a panic into errTransformFailed so a
+// malformed upstream document cannot crash the agent. The log carries the
+// source, the key and a runtime error's text, never the upstream URL.
+func (c *Cache) runTransform(transform func([]byte, *http.Response) ([]byte, map[string]string, error),
+	raw []byte, resp *http.Response, source, key string,
+) (out []byte, meta map[string]string, err error) {
+	defer func() {
+		p := recover()
+		if p == nil {
+			return
+		}
+		cause := fmt.Sprintf("%T", p)
+		if re, ok := p.(runtime.Error); ok {
+			cause = re.Error()
+		}
+		c.f.log.Error("mirror: metadata transform panicked", "source", source, "key", key, "panic", cause, "stack", string(debug.Stack()))
+		out, meta, err = nil, nil, errTransformFailed
+	}()
+	return transform(raw, resp)
 }
 
 // putMeta stores body as the KindMeta entry of key.

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // upstream is an https test server answering for any *.example.com host;
@@ -74,6 +75,13 @@ func (u *upstream) set(hostPath, ctype string, body []byte) {
 	u.mu.Unlock()
 }
 
+// fail makes hostPath answer status with an empty body.
+func (u *upstream) fail(hostPath string, status int) {
+	u.mu.Lock()
+	u.pages[hostPath] = upstreamPage{status: status}
+	u.mu.Unlock()
+}
+
 func (u *upstream) hitCount(hostPath string) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -111,6 +119,10 @@ func (u *upstream) transport() http.RoundTripper {
 type testEnv struct {
 	up     *upstream
 	online atomic.Bool
+	// shift moves the store's clock, which stamps FetchedAt: a negative
+	// shift while a page is fetched stores it already aged by that much
+	// (the cache judges freshness by the real clock).
+	shift  atomic.Int64
 	h      http.Handler
 	mirror *httptest.Server
 	client *http.Client
@@ -130,7 +142,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	e := &testEnv{up: newUpstream(t)}
 	e.online.Store(true)
-	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	now := func() time.Time { return time.Now().Add(time.Duration(e.shift.Load())) }
+	st, err := store.Open(t.TempDir(), store.Options{Now: now, Logger: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,6 +184,15 @@ func (e *testEnv) get(t *testing.T, rawURL string) answer {
 		t.Fatalf("read %s: %v", rawURL, err)
 	}
 	return answer{resp.StatusCode, resp.Header, b}
+}
+
+// getAged fetches path while the store's clock runs age behind, so what it
+// stores is that old.
+func (e *testEnv) getAged(t *testing.T, path string, age time.Duration) answer {
+	t.Helper()
+	e.shift.Store(int64(-age))
+	defer e.shift.Store(0)
+	return e.get(t, path)
 }
 
 func errCode(t *testing.T, a answer) string {
@@ -388,7 +410,6 @@ func TestFileWithoutPublishedHash(t *testing.T) {
 	e.up.set(file, "application/octet-stream", []byte("bytes"))
 	for _, p := range []string{
 		"/v1/mirror/pypi/files/nohash/" + file,
-		"/v1/mirror/pypi/files/nohash/files.example.com/p/unlisted-1.0-py3-none-any.whl",
 		"/v1/mirror/pypi/files/nohash/" + file + ".metadata",
 	} {
 		a := e.get(t, p)
@@ -534,4 +555,158 @@ func TestTypeDescriptor(t *testing.T) {
 func TestMain(m *testing.M) {
 	slog.SetDefault(slog.New(slog.DiscardHandler))
 	os.Exit(m.Run())
+}
+
+func TestFileNotListedOnFreshPage(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "pypi.example.com/simple/pkg/"
+	e.up.set(page, jsonType, jsonPage("pkg", "https://files.example.com/p/pkg-1.0-py3-none-any.whl", sha([]byte("x")), ""))
+	// No page stored yet: the first pass fetches it, and a just-fetched page
+	// is not fetched a second time.
+	a := e.get(t, "/v1/mirror/pypi/files/pkg/files.example.com/p/unlisted-1.0-py3-none-any.whl")
+	if a.status != http.StatusNotFound || a.header.Get(mirror.HeaderMirror) != "" || strings.Contains(string(a.body), "mirror.") {
+		t.Fatalf("status %d, header %q, body %s", a.status, a.header.Get(mirror.HeaderMirror), a.body)
+	}
+	if n := e.up.hitCount(page); n != 1 {
+		t.Fatalf("page fetched %d times, want 1", n)
+	}
+	// A fresh stored page is not refetched either.
+	e.get(t, "/v1/mirror/pypi/files/pkg/files.example.com/p/unlisted-1.0-py3-none-any.whl")
+	if n := e.up.hitCount(page); n != 1 {
+		t.Fatalf("page fetched %d times, want 1", n)
+	}
+}
+
+func TestStalePageRefreshedOnceForUnlistedFile(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "pypi.example.com/simple/pkg/"
+	const old = "files.example.com/p/pkg-1.0-py3-none-any.whl"
+	const added = "files.example.com/p/pkg-1.1-py3-none-any.whl"
+	data := []byte("pkg 1.1 wheel")
+	e.up.set(page, jsonType, jsonPage("pkg", "https://"+old, sha([]byte("1.0")), ""))
+	if a := e.getAged(t, "/v1/mirror/pypi/simple/pkg/", 11*time.Minute); a.status != 200 {
+		t.Fatalf("page status %d", a.status)
+	}
+	e.up.set(page, jsonType, jsonPage("pkg", "https://"+added, sha(data), ""))
+	e.up.set(added, "application/octet-stream", data)
+	a := e.get(t, "/v1/mirror/pypi/files/pkg/"+added)
+	if a.status != 200 || string(a.body) != string(data) {
+		t.Fatalf("status %d, body %q", a.status, a.body)
+	}
+	if n := e.up.hitCount(page); n != 2 {
+		t.Fatalf("page fetched %d times, want 2 (one refresh)", n)
+	}
+}
+
+func TestStalePageListingTheFileIsNotRefreshed(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "pypi.example.com/simple/pkg/"
+	const file = "files.example.com/p/pkg-1.0-py3-none-any.whl"
+	data := []byte("pkg wheel")
+	e.up.set(page, jsonType, jsonPage("pkg", "https://"+file, sha(data), ""))
+	e.up.set(file, "application/octet-stream", data)
+	e.getAged(t, "/v1/mirror/pypi/simple/pkg/", time.Hour)
+	if a := e.get(t, "/v1/mirror/pypi/files/pkg/"+file); a.status != 200 || string(a.body) != string(data) {
+		t.Fatalf("status %d, body %q", a.status, a.body)
+	}
+	if n := e.up.hitCount(page); n != 1 {
+		t.Fatalf("page fetched %d times, want 1 (a stale page that lists the file serves)", n)
+	}
+}
+
+func TestStalePageUnlistedFileRefreshFails(t *testing.T) {
+	const page = "pypi.example.com/simple/pkg/"
+	const unlisted = "/v1/mirror/pypi/files/pkg/files.example.com/p/pkg-2.0-py3-none-any.whl"
+	setup := func(t *testing.T) *testEnv {
+		e := newTestEnv(t)
+		e.up.set(page, jsonType, jsonPage("pkg", "https://files.example.com/p/pkg-1.0-py3-none-any.whl", sha([]byte("1.0")), ""))
+		if a := e.getAged(t, "/v1/mirror/pypi/simple/pkg/", 11*time.Minute); a.status != 200 {
+			t.Fatalf("page status %d", a.status)
+		}
+		return e
+	}
+	t.Run("offline", func(t *testing.T) {
+		e := setup(t)
+		e.online.Store(false)
+		a := e.get(t, unlisted)
+		if a.status != http.StatusNotFound || a.header.Get(mirror.HeaderMirror) != mirror.MissOffline {
+			t.Fatalf("status %d, header %q", a.status, a.header.Get(mirror.HeaderMirror))
+		}
+	})
+	t.Run("upstream failing", func(t *testing.T) {
+		e := setup(t)
+		e.up.fail(page, http.StatusServiceUnavailable)
+		a := e.get(t, unlisted)
+		if a.status != http.StatusBadGateway || errCode(t, a) != "mirror.upstream_failed" {
+			t.Fatalf("status %d, body %s", a.status, a.body)
+		}
+	})
+	t.Run("project gone upstream", func(t *testing.T) {
+		e := setup(t)
+		e.up.fail(page, http.StatusNotFound)
+		a := e.get(t, unlisted)
+		if a.status != http.StatusNotFound || a.header.Get(mirror.HeaderMirror) != "" {
+			t.Fatalf("status %d, header %q", a.status, a.header.Get(mirror.HeaderMirror))
+		}
+	})
+	t.Run("listed without hash, offline", func(t *testing.T) {
+		e := newTestEnv(t)
+		e.up.set(page, "text/html", []byte(`<a href="https://files.example.com/p/pkg-2.0-py3-none-any.whl">pkg</a>`))
+		e.getAged(t, "/v1/mirror/pypi/simple/pkg/", 11*time.Minute)
+		e.online.Store(false)
+		a := e.get(t, unlisted)
+		if a.status != http.StatusNotFound || a.header.Get(mirror.HeaderMirror) != mirror.MissOffline {
+			t.Fatalf("status %d, header %q", a.status, a.header.Get(mirror.HeaderMirror))
+		}
+	})
+}
+
+func TestMetadataThroughHTMLPage(t *testing.T) {
+	e := newTestEnv(t)
+	const core = "files.example.com/p/pkg-1.0-py3-none-any.whl"
+	const legacy = "files.example.com/p/pkg-0.9-py3-none-any.whl"
+	coreMeta, legacyMeta := []byte("Metadata-Version: 2.1\nName: pkg\nVersion: 1.0\n"), []byte("Metadata-Version: 2.1\nName: pkg\nVersion: 0.9\n")
+	e.up.set("pypi.example.com/simple/pkg/", "text/html", []byte(`<html><body>
+<a href="https://`+core+`#sha256=`+sha([]byte("w1"))+`" data-core-metadata="sha256=`+sha(coreMeta)+`">1.0</a>
+<a href="https://`+legacy+`#sha256=`+sha([]byte("w0"))+`" data-dist-info-metadata="sha256=`+sha(legacyMeta)+`">0.9</a>
+</body></html>`))
+	e.up.set(core+".metadata", "text/plain", coreMeta)
+	e.up.set(legacy+".metadata", "text/plain", legacyMeta)
+	for file, want := range map[string][]byte{core: coreMeta, legacy: legacyMeta} {
+		a := e.get(t, "/v1/mirror/pypi/files/pkg/"+file+".metadata")
+		if a.status != 200 || string(a.body) != string(want) {
+			t.Errorf("%s.metadata: status %d, body %q", file, a.status, a.body)
+		}
+	}
+}
+
+func TestMetadataTTLs(t *testing.T) {
+	const page, root = "pypi.example.com/simple/pkg/", "pypi.example.com/simple/"
+	for _, c := range []struct {
+		path, upstream string
+		age            time.Duration
+		refetched      bool
+	}{
+		{"/v1/mirror/pypi/simple/pkg/", page, 9 * time.Minute, false},
+		{"/v1/mirror/pypi/simple/pkg/", page, 11 * time.Minute, true},
+		{"/v1/mirror/pypi/simple/", root, 59 * time.Minute, false},
+		{"/v1/mirror/pypi/simple/", root, 61 * time.Minute, true},
+	} {
+		e := newTestEnv(t)
+		e.up.set(page, jsonType, jsonPage("pkg", "https://files.example.com/p/pkg-1.0-py3-none-any.whl", sha([]byte("x")), ""))
+		e.up.set(root, jsonType, []byte(`{"meta":{"api-version":"1.1"},"projects":[{"name":"pkg"}]}`))
+		if a := e.getAged(t, c.path, c.age); a.status != 200 {
+			t.Fatalf("%s: status %d", c.path, a.status)
+		}
+		if a := e.get(t, c.path); a.status != 200 {
+			t.Fatalf("%s: status %d", c.path, a.status)
+		}
+		want := 1
+		if c.refetched {
+			want = 2
+		}
+		if n := e.up.hitCount(c.upstream); n != want {
+			t.Errorf("%s stored %v ago: %d upstream fetches, want %d", c.path, c.age, n, want)
+		}
+	}
 }

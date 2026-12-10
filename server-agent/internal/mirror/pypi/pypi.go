@@ -163,7 +163,7 @@ func (h *handler) serveProject(w http.ResponseWriter, r *http.Request, rest stri
 		redirect(w, "../"+norm+"/")
 		return
 	}
-	e, body, err := h.projectPage(r.Context(), norm, projectTTL)
+	e, body, err := h.env.Cache.Meta(r.Context(), h.env.Source, pageKey(norm), h.pageURL(norm), acceptHeader(), projectTTL, h.transform(norm))
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -171,16 +171,16 @@ func (h *handler) serveProject(w http.ResponseWriter, r *http.Request, rest stri
 	servePage(w, r, e, body)
 }
 
-// projectPage returns the stored project page of a normalized project,
-// refreshed when older than ttl.
-func (h *handler) projectPage(ctx context.Context, project string, ttl time.Duration) (store.Entry, []byte, error) {
-	pageURL := h.index + "/" + project + "/"
-	return h.env.Cache.Meta(ctx, h.env.Source, "simple/"+project+"/", pageURL, acceptHeader(), ttl, h.transform(project, pageURL))
-}
+// pageKey is the store key of a normalized project's page.
+func pageKey(project string) string { return "simple/" + project + "/" }
+
+// pageURL is the upstream URL of a normalized project's page.
+func (h *handler) pageURL(project string) string { return h.index + "/" + project + "/" }
 
 // transform rewrites a fetched project page. It depends only on the project
 // (and the source), as every fetch of a key must use the same transform.
-func (h *handler) transform(project, pageURL string) func([]byte, *http.Response) ([]byte, map[string]string, error) {
+func (h *handler) transform(project string) func([]byte, *http.Response) ([]byte, map[string]string, error) {
+	pageURL := h.pageURL(project)
 	return func(body []byte, resp *http.Response) ([]byte, map[string]string, error) {
 		page, err := url.Parse(pageURL)
 		if resp.Request != nil && resp.Request.URL != nil {
@@ -215,6 +215,10 @@ func (h *handler) serveFile(w http.ResponseWriter, r *http.Request, rest string)
 	}
 	want := host + "/" + path
 	upstream, sum, err := h.lookupFile(r.Context(), project, want)
+	if errors.Is(err, errNotListed) {
+		http.NotFound(w, r)
+		return
+	}
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -231,21 +235,33 @@ func (h *handler) serveFile(w http.ResponseWriter, r *http.Request, rest string)
 	mirror.ServeStream(w, r, s)
 }
 
+// errNotListed: a fresh project page does not list the requested file.
+var errNotListed = errors.New("pypi: file not listed on the project page")
+
 // lookupFile finds want (<host>/<decoded path>) on the stored project page
-// and returns its upstream URL and published sha256 ("" = none found). A
-// stored page of any age serves; when it does not list the file, a stale
-// page is refreshed once.
+// and returns its upstream URL and published sha256 ("" = listed without
+// one). A stored page of any age serves when it lists the file with a hash.
+// Otherwise a stale page is refreshed once, without falling back to the stale
+// copy: offline that is ErrMissOffline, an upstream failure its error. Only a
+// fresh page (found fresh, just fetched or refreshed) yields errNotListed or
+// an empty hash.
 func (h *handler) lookupFile(ctx context.Context, project, want string) (upstreamURL, sum string, err error) {
-	for _, ttl := range []time.Duration{anyAge, projectTTL} {
-		e, body, err := h.projectPage(ctx, project, ttl)
-		if err != nil {
+	src, key, pageURL, tr := h.env.Source, pageKey(project), h.pageURL(project), h.transform(project)
+	e, body, err := h.env.Cache.Meta(ctx, src, key, pageURL, acceptHeader(), anyAge, tr)
+	if err != nil {
+		return "", "", err
+	}
+	upstreamURL, sum, found := findFile(pageLinks(body, e.Meta["content-type"]), project, want)
+	if (!found || sum == "") && !h.env.Cache.Fresh(e, projectTTL) {
+		if e, body, err = h.env.Cache.MetaFresh(ctx, src, key, pageURL, acceptHeader(), projectTTL, tr); err != nil {
 			return "", "", err
 		}
-		if upstreamURL, sum, found := findFile(pageLinks(body, e.Meta["content-type"]), project, want); found {
-			return upstreamURL, sum, nil
-		}
+		upstreamURL, sum, found = findFile(pageLinks(body, e.Meta["content-type"]), project, want)
 	}
-	return "", "", nil
+	if !found {
+		return "", "", errNotListed
+	}
+	return upstreamURL, sum, nil
 }
 
 // findFile matches want against the page's links. A link matches when its
