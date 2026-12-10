@@ -166,8 +166,8 @@ func ValidSourceName(name string) bool {
 
 // ValidEnvEntry reports whether kv is a mirror entry a consumer may pass on,
 // and returns its name: NAME=value with NAME one of EnvNames, no NUL in the
-// value, and OP_MIRROR_CA_FILE only with the empty value (Env never sets
-// another). Install scripts, the install helper and the runtime apply it.
+// value, OP_MIRROR_CA_FILE only with the empty value (Env never sets
+// another) and HF_HUB_DISABLE_XET only with the value 1. Install scripts, the install helper and the runtime apply it.
 func ValidEnvEntry(kv string) (name string, ok bool) {
 	name, value, found := strings.Cut(kv, "=")
 	if !found || !slices.Contains(EnvNames, name) || strings.ContainsRune(value, 0) {

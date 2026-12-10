@@ -50,8 +50,9 @@ type HelperCaller interface {
 }
 
 // Helper features (install-helper version) the client relies on: mirror_env
-// (run-script accepts the clientcfg.EnvNames entries) and mirror_config (the
-// mirror-config command).
+// (run-script accepts the clientcfg.EnvNamesV1 entries), mirror_config (the
+// mirror-config command) and mirror_env_hf (the Hugging Face and files
+// names of clientcfg.EnvNames, and the mirror-setup hf and no-pypi flags).
 const (
 	featureMirrorEnv    = "mirror_env"
 	featureMirrorConfig = "mirror_config"

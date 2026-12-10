@@ -1001,7 +1001,14 @@ func TestSetupOutdatedOnHFChange(t *testing.T) {
 	}
 	// The recorded primary matches again.
 	sec := hfSection(st.endpoint(t, "s1"))
-	sec.Sources[4].Primary, sec.Sources[3].Primary = false, true
+	for i := range sec.Sources {
+		switch sec.Sources[i].Name {
+		case "hf":
+			sec.Sources[i].Primary = true
+		case "hf2":
+			sec.Sources[i].Primary = false
+		}
+	}
 	c.Apply(docWith(sec))
 	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent {
 		t.Errorf("native after the primary is hf: %+v, want current", row)

@@ -294,9 +294,10 @@ func (c *Client) retryBinds() {
 func (c *Client) Env() []string { return c.EnvFor(TargetNative) }
 
 // EnvFor is the mirror environment for target: clientcfg.Env of the current
-// profile for "native", the same entries (the forwarder at 127.0.0.1: WSL
-// runs in mirrored networking mode) for "wsl:<distro>" when that distro's
-// helper listed mirror_env on the last pass that reached it, else nil. nil
+// profile for "native"; for "wsl:<distro>" (the forwarder at 127.0.0.1: WSL
+// runs in mirrored networking mode) the same entries when that distro's
+// helper listed mirror_env_hf on the last pass that reached it, only the
+// clientcfg.EnvNamesV1 subset when it lists mirror_env alone, else nil. nil
 // while no section is present. It reads a snapshot and never blocks.
 func (c *Client) EnvFor(target string) []string {
 	s := c.env.Load()
@@ -322,11 +323,12 @@ func (c *Client) publishEnvLocked() {
 	}
 	s := &envSnapshot{native: clientcfg.Env(c.profile), wsl: map[string][]string{}}
 	for _, st := range c.wsl {
-		switch {
-		case !st.known || !slices.Contains(st.features, featureMirrorEnv):
-		case slices.Contains(st.features, featureMirrorEnvHF):
+		if !st.known || !slices.Contains(st.features, featureMirrorEnv) {
+			continue
+		}
+		if slices.Contains(st.features, featureMirrorEnvHF) {
 			s.wsl[strings.ToLower(st.h.Distro())] = clientcfg.EnvNames
-		default:
+		} else {
 			s.wsl[strings.ToLower(st.h.Distro())] = clientcfg.EnvNamesV1
 		}
 	}

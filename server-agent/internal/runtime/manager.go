@@ -258,7 +258,8 @@ type ManagerOptions struct {
 	// the launch's target: "native", or "wsl:<distro>" for a wsl spec (none
 	// for a distro whose helper does not take mirror entries). It is called
 	// on the owner goroutine at every launch and must not block. nil, or an
-	// empty list, means no mirror.
+	// empty list, means no mirror. A WSL launch follows the helper's feature
+	// level: a helper without mirror_env_hf gets the pypi-only environment.
 	MirrorEnv func(target string) []string
 	// GPUVendor is the GPU stack this HOST actually has, discovered locally
 	// by main.go from collector.DetectGPUCollectors() -- never a
