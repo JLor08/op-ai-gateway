@@ -642,8 +642,8 @@ func TestUpstreamRequestRefusesABadEscape(t *testing.T) {
 }
 
 // TestForwarderRefusesANameHost pins the DNS-rebinding guard: a request
-// whose Host is a name other than localhost is refused before routing; an
-// IP literal or localhost is served.
+// whose Host is a name other than localhost or a container runtime's host
+// name is refused before routing; an IP literal or those names are served.
 func TestForwarderRefusesANameHost(t *testing.T) {
 	st := newTLSStorage(t, ok("x"))
 	pool := x509.NewCertPool()
@@ -653,13 +653,16 @@ func TestForwarderRefusesANameHost(t *testing.T) {
 	}
 	_, fwd := newTestForwarder(t, nil, tlsFor, st.endpoint(t, "s1"))
 	for host, want := range map[string]int{
-		"rebind.example.test:7480": http.StatusMisdirectedRequest,
-		"rebind.example.test":      http.StatusMisdirectedRequest,
-		"localhost:7480":           http.StatusOK,
-		"LOCALHOST":                http.StatusOK,
-		"127.0.0.1:7480":           http.StatusOK,
-		"172.17.0.1:7480":          http.StatusOK,
-		"[::1]:7480":               http.StatusOK,
+		"rebind.example.test:7480":       http.StatusMisdirectedRequest,
+		"rebind.example.test":            http.StatusMisdirectedRequest,
+		"localhost:7480":                 http.StatusOK,
+		"LOCALHOST":                      http.StatusOK,
+		"127.0.0.1:7480":                 http.StatusOK,
+		"172.17.0.1:7480":                http.StatusOK,
+		"[::1]:7480":                     http.StatusOK,
+		"host.docker.internal:7480":      http.StatusOK,
+		"host.containers.internal:7480":  http.StatusOK,
+		"host.docker.internal.evil.test": http.StatusMisdirectedRequest,
 	} {
 		req, err := http.NewRequest(http.MethodGet, fwd.URL+"/pypi/simple/", nil)
 		if err != nil {

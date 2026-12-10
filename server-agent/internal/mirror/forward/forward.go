@@ -356,7 +356,11 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // localHost reports whether a request's Host names the forwarder by an IP
-// literal or as localhost, the only ways its clients address it.
+// literal, as localhost, or by a container runtime's fixed name for the host
+// (host.docker.internal, host.containers.internal). The .internal top-level
+// domain is reserved for private use and absent from public DNS, so a
+// rebinding page cannot serve its own content under these names; only a
+// resolver the attacker already controls could, as it could for localhost.
 func localHost(hostport string) bool {
 	host := hostport
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
@@ -366,7 +370,12 @@ func localHost(hostport string) bool {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return true
 	}
-	return strings.EqualFold(host, "localhost")
+	for _, name := range []string{"localhost", "host.docker.internal", "host.containers.internal"} {
+		if strings.EqualFold(host, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // splitPath splits the request path into the source name and the escaped
