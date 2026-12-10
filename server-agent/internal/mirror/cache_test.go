@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package mirror
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"op-ai-server-agent/internal/mirror/store"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// clock is a settable time source shared by the store and the cache.
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+type cacheEnv struct {
+	st     *store.Store
+	cache  *Cache
+	ft     *fakeTransport
+	online atomic.Bool
+	clk    *clock
+}
+
+func newCacheEnv(t *testing.T, h func(*http.Request) (*http.Response, error)) *cacheEnv {
+	t.Helper()
+	e := &cacheEnv{clk: &clock{t: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}}
+	e.online.Store(true)
+	st, err := store.Open(t.TempDir(), store.Options{Now: e.clk.now, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	e.st = st
+	e.ft = &fakeTransport{h: h}
+	f := NewFetcher(FetcherOptions{Internet: e.online.Load, Transport: e.ft, Getenv: func(string) string { return "" }, Logger: slog.New(slog.DiscardHandler)})
+	e.cache = NewCache(st, f)
+	e.cache.now = e.clk.now
+	return e
+}
+
+func sum(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+// pipeResponse answers with a body the test writes into pw.
+func pipeResponse(size int64) (func(*http.Request) (*http.Response, error), *io.PipeWriter) {
+	pr, pw := io.Pipe()
+	return func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200, Request: r, Body: pr, ContentLength: size,
+			Header: http.Header{"Content-Type": {"application/octet-stream"}},
+		}, nil
+	}, pw
+}
+
+func writeAsync(t *testing.T, pw *io.PipeWriter, b []byte) {
+	t.Helper()
+	go func() { _, _ = pw.Write(b) }()
+}
+
+func readFullTimeout(t *testing.T, r io.Reader, n int) []byte {
+	t.Helper()
+	buf := make([]byte, n)
+	done := make(chan error, 1)
+	go func() { _, err := io.ReadFull(r, buf); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("read %d bytes: %v", n, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out reading %d bytes", n)
+	}
+	return buf
+}
+
+const fileURL = "https://files.example/pkg/a-1.0.whl"
+
+func TestCacheSingleFlightStreamsToJoiners(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abcdef"), 4096) // 64 KiB
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	ctx := context.Background()
+	src := testSource()
+
+	a, err := e.cache.Artifact(ctx, src, "files/a-1.0.whl", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if a.Size() != int64(len(data)) || a.ContentType() != "application/octet-stream" {
+		t.Fatalf("Size = %d, ContentType = %q", a.Size(), a.ContentType())
+	}
+	half := len(data) / 2
+	writeAsync(t, pw, data[:half])
+	gotA := readFullTimeout(t, a, half)
+
+	b, err := e.cache.Artifact(ctx, src, "files/a-1.0.whl", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	// The joiner sees the bytes written so far while the upstream is still
+	// sending.
+	gotB := readFullTimeout(t, b, half)
+
+	go func() {
+		_, _ = pw.Write(data[half:])
+		_ = pw.Close()
+	}()
+	restA, err := io.ReadAll(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restB, err := io.ReadAll(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(append(gotA, restA...), data) || !bytes.Equal(append(gotB, restB...), data) {
+		t.Fatal("readers got different bytes than the upstream sent")
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d upstream requests, want 1", n)
+	}
+	ent, ok := e.st.Lookup("pypi", "files/a-1.0.whl")
+	if !ok || ent.SHA256 != sum(data) || ent.Meta["content-type"] != "application/octet-stream" {
+		t.Fatalf("entry = %+v, %v", ent, ok)
+	}
+
+	// A hit is served from the store, with its size, and no request.
+	c, err := e.cache.Artifact(ctx, src, "files/a-1.0.whl", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(c)
+	_ = c.Close()
+	if err != nil || !bytes.Equal(got, data) || c.Size() != int64(len(data)) {
+		t.Fatalf("hit: err = %v, size = %d, equal = %v", err, c.Size(), bytes.Equal(got, data))
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d upstream requests after a hit, want 1", n)
+	}
+}
+
+func TestCacheIntegrityAbortsJoiners(t *testing.T) {
+	data := []byte("not the published content")
+	var calls atomic.Int32
+	pr, pw := io.Pipe()
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			return &http.Response{StatusCode: 200, Request: r, Body: pr, ContentLength: -1, Header: http.Header{}}, nil
+		}
+		return respond(r, 200, string(data)), nil
+	})
+	ctx := context.Background()
+	wrong := sum([]byte("published content"))
+	a, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, wrong, store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if a.Size() != -1 {
+		t.Fatalf("Size = %d, want -1 without a Content-Length", a.Size())
+	}
+	b, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, wrong, store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	go func() {
+		_, _ = pw.Write(data)
+		_ = pw.Close()
+	}()
+	for name, s := range map[string]Stream{"leader": a, "joiner": b} {
+		if _, err := io.ReadAll(s); !errors.Is(err, store.ErrIntegrity) {
+			t.Fatalf("%s: final read err = %v, want ErrIntegrity", name, err)
+		}
+	}
+	if _, ok := e.st.Lookup("pypi", "k"); ok {
+		t.Fatal("an entry exists after a failed check")
+	}
+	// The retry may fail its check before Artifact returns (then Artifact
+	// itself reports it) or while the stream is read.
+	c, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, wrong, store.OriginOnDemand)
+	if err == nil {
+		_, err = io.ReadAll(c)
+		_ = c.Close()
+	}
+	if !errors.Is(err, store.ErrIntegrity) {
+		t.Fatalf("retry: err = %v, want ErrIntegrity", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d upstream requests, want 2 (a later call fetches again)", n)
+	}
+}
+
+func TestCacheMissOffline(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "x"), nil })
+	e.online.Store(false)
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	if !errors.Is(err, ErrMissOffline) {
+		t.Fatalf("err = %v, want ErrMissOffline", err)
+	}
+	if n := len(e.ft.requests()); n != 0 {
+		t.Fatalf("%d requests made offline", n)
+	}
+}
+
+func TestCacheArtifactUpstreamStatus(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 404, "gone"), nil })
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	var se *StatusError
+	if !errors.As(err, &se) || se.Status != 404 || !errors.Is(err, ErrUpstream) {
+		t.Fatalf("err = %v, want a StatusError 404 that is ErrUpstream", err)
+	}
+}
+
+func TestCacheMetaTTLAndStaleOffline(t *testing.T) {
+	var status atomic.Int32
+	status.Store(200)
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		switch status.Load() {
+		case 304:
+			return respond(r, 304, "", "ETag", `"v1"`), nil
+		case 500:
+			return respond(r, 500, "boom"), nil
+		}
+		return respond(r, 200, "page v1", "ETag", `"v1"`, "Content-Type", "text/html"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	upper := func(body []byte, resp *http.Response) ([]byte, map[string]string, error) {
+		return bytes.ToUpper(body), map[string]string{"content-type": "application/vnd.test"}, nil
+	}
+	const ttl = 10 * time.Minute
+	page := "https://hub.example/simple/a/"
+	meta := func(key string) (store.Entry, []byte, error) {
+		t.Helper()
+		return e.cache.Meta(ctx, src, key, page, http.Header{"Accept": {"text/html"}}, ttl, upper)
+	}
+	nreq := func() int { return len(e.ft.requests()) }
+
+	ent, body, err := meta("simple/a/")
+	if err != nil || string(body) != "PAGE V1" {
+		t.Fatalf("miss: %q, %v", body, err)
+	}
+	if ent.Meta["etag"] != `"v1"` || ent.Meta["content-type"] != "application/vnd.test" {
+		t.Fatalf("stored meta = %v", ent.Meta)
+	}
+	if got := e.ft.requests()[0].Header.Get("Accept"); got != "text/html" {
+		t.Fatalf("Accept = %q", got)
+	}
+
+	e.clk.advance(5 * time.Minute)
+	if _, body, err = meta("simple/a/"); err != nil || string(body) != "PAGE V1" || nreq() != 1 {
+		t.Fatalf("fresh: %q, %v, %d requests", body, err, nreq())
+	}
+
+	e.clk.advance(6 * time.Minute)
+	status.Store(304)
+	ent, body, err = meta("simple/a/")
+	if err != nil || string(body) != "PAGE V1" || nreq() != 2 {
+		t.Fatalf("stale 304: %q, %v, %d requests", body, err, nreq())
+	}
+	if got := e.ft.requests()[1].Header.Get("If-None-Match"); got != `"v1"` {
+		t.Fatalf("If-None-Match = %q", got)
+	}
+	if !ent.FetchedAt.Equal(e.clk.now()) {
+		t.Fatalf("FetchedAt = %v, want refreshed to %v", ent.FetchedAt, e.clk.now())
+	}
+	if _, _, err = meta("simple/a/"); err != nil || nreq() != 2 {
+		t.Fatalf("after 304 the entry is fresh again: %v, %d requests", err, nreq())
+	}
+
+	e.clk.advance(11 * time.Minute)
+	status.Store(500)
+	if _, body, err = meta("simple/a/"); err != nil || string(body) != "PAGE V1" || nreq() != 3 {
+		t.Fatalf("stale, upstream failing: %q, %v, %d requests", body, err, nreq())
+	}
+
+	e.online.Store(false)
+	if _, body, err = meta("simple/a/"); err != nil || string(body) != "PAGE V1" || nreq() != 3 {
+		t.Fatalf("stale offline: %q, %v, %d requests", body, err, nreq())
+	}
+	if _, _, err = meta("simple/b/"); !errors.Is(err, ErrMissOffline) {
+		t.Fatalf("miss offline: err = %v, want ErrMissOffline", err)
+	}
+
+	e.online.Store(true)
+	status.Store(200)
+	e.clk.advance(11 * time.Minute)
+	if _, body, err = meta("simple/a/"); err != nil || string(body) != "PAGE V1" || nreq() != 4 {
+		t.Fatalf("stale refetched: %q, %v, %d requests", body, err, nreq())
+	}
+}
+
+func TestCacheLeaderSurvivesFirstReaderCancel(t *testing.T) {
+	data := []byte(strings.Repeat("payload ", 1000))
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	a, err := e.cache.Artifact(ctx1, testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	cancel1()
+	if _, err := a.Read(make([]byte, 10)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled reader: err = %v", err)
+	}
+	_ = a.Close()
+
+	go func() {
+		_, _ = pw.Write(data)
+		_ = pw.Close()
+	}()
+	got, err := io.ReadAll(b)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("second reader: err = %v, equal = %v", err, bytes.Equal(got, data))
+	}
+	if _, ok := e.st.Lookup("pypi", "k"); !ok {
+		t.Fatal("no entry after the download completed")
+	}
+}
+
+func TestCacheLeaderCancelledWhenNoStreamRemains(t *testing.T) {
+	reqCtx := make(chan context.Context, 1)
+	pr, _ := io.Pipe()
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		reqCtx <- r.Context()
+		return &http.Response{StatusCode: 200, Request: r, Body: pr, ContentLength: -1, Header: http.Header{}}, nil
+	})
+	a, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := <-reqCtx
+	_ = a.Close()
+	select {
+	case <-rc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upstream request survived its last stream")
+	}
+}

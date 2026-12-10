@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package mirror
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"op-ai-server-agent/internal/mirror/store"
+	"os"
+	"sync"
+	"time"
+)
+
+// ErrMissOffline: the item is not stored and effective internet is off.
+// Adapters answer it with their native 404 plus X-OP-Mirror: miss-offline.
+var ErrMissOffline = errors.New("mirror: not stored and internet access is off")
+
+const (
+	// idleTimeout ends an upstream body that sends nothing for this long, so
+	// a stalled upstream cannot hold a flight forever.
+	idleTimeout = 2 * time.Minute
+	// maxMetaBytes bounds a metadata document read into memory.
+	maxMetaBytes = 256 << 20
+	copyBufSize  = 32 << 10
+)
+
+// Stream is an artifact being served: a complete stored blob, or a download
+// still in flight that the reader follows as it grows.
+type Stream interface {
+	io.ReadCloser
+	// Size is the length in bytes, -1 when unknown.
+	Size() int64
+	ContentType() string
+}
+
+// Cache fetches, verifies and stores artifacts and metadata, one upstream
+// fetch per artifact at a time.
+type Cache struct {
+	st  *store.Store
+	f   *Fetcher
+	now func() time.Time
+
+	mu      sync.Mutex
+	flights map[flightKey]*flight
+}
+
+type flightKey struct{ source, key string }
+
+// flight is one running artifact download. Its state is guarded by mu;
+// changed is closed (and replaced) on every state change, so waiters select
+// on it alongside their context.
+type flight struct {
+	key    flightKey
+	cancel context.CancelFunc
+
+	mu      sync.Mutex
+	changed chan struct{}
+	refs    int           // callers waiting for the start plus open streams
+	w       *store.Writer // set once started
+	size    int64         // Content-Length, -1 unknown
+	ctype   string
+	started bool
+	written int64
+	done    bool
+	err     error       // set with done on failure
+	entry   store.Entry // set with done on success
+}
+
+// ref takes a reference on a flight that has not finished yet.
+func (fl *flight) ref() bool {
+	fl.mu.Lock()
+	defer fl.mu.Unlock()
+	if fl.done {
+		return false
+	}
+	fl.refs++
+	return true
+}
+
+// notify wakes every waiter. Called with fl.mu held.
+func (fl *flight) notify() {
+	close(fl.changed)
+	fl.changed = make(chan struct{})
+}
+
+// NewCache returns a cache over st that fetches with f.
+func NewCache(st *store.Store, f *Fetcher) *Cache {
+	return &Cache{st: st, f: f, now: time.Now, flights: map[flightKey]*flight{}}
+}
+
+// Artifact returns the artifact stored under key, fetching it from
+// upstreamURL on a miss and verifying it against expectSHA256 ("" = no
+// check). Concurrent misses share one fetch; every caller streams the bytes
+// as they arrive. When the check fails, every open stream's final Read
+// returns the error. The download runs under its own context and is
+// cancelled only when no stream of it remains. ctx bounds the wait for the
+// upstream answer and the reads of a stream that follows a download in
+// flight. The caller must Close the stream.
+func (c *Cache) Artifact(ctx context.Context, src Source, key, upstreamURL, expectSHA256 string, origin store.Origin) (Stream, error) {
+	if s, ok := c.openHit(src.Name, key); ok {
+		return s, nil
+	}
+	k := flightKey{src.Name, key}
+	c.mu.Lock()
+	fl := c.flights[k]
+	if fl != nil && !fl.ref() {
+		fl = nil // finished, about to leave the map: do not join it
+	}
+	if fl == nil {
+		// A flight may have committed between the first lookup and here.
+		if s, ok := c.openHit(src.Name, key); ok {
+			c.mu.Unlock()
+			return s, nil
+		}
+		lctx, cancel := context.WithCancel(context.Background())
+		fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), refs: 1, size: -1}
+		c.flights[k] = fl
+		go c.lead(lctx, fl, src, upstreamURL, expectSHA256, origin)
+	}
+	c.mu.Unlock()
+	return c.join(ctx, fl)
+}
+
+// openHit opens the stored blob of key, if there is one.
+func (c *Cache) openHit(source, key string) (Stream, bool) {
+	e, ok := c.st.Lookup(source, key)
+	if !ok {
+		return nil, false
+	}
+	b, err := c.st.OpenBlob(e)
+	if err != nil {
+		return nil, false // evicted or replaced meanwhile: fetch
+	}
+	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta["content-type"]}, true
+}
+
+// join waits until fl has its upstream response (or failed) and returns a
+// stream of it. The caller holds one reference on fl, which join hands to
+// the stream or releases.
+func (c *Cache) join(ctx context.Context, fl *flight) (Stream, error) {
+	for {
+		fl.mu.Lock()
+		if fl.started || fl.done {
+			break
+		}
+		ch := fl.changed
+		fl.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			c.release(fl)
+			return nil, ctx.Err()
+		}
+	}
+	// fl.mu is held. Commit and Abort also run under it, so the writer is
+	// still open when the flight is not done.
+	switch {
+	case fl.done && fl.err != nil:
+		err := fl.err
+		fl.mu.Unlock()
+		c.release(fl)
+		return nil, err
+	case fl.done:
+		e := fl.entry
+		fl.mu.Unlock()
+		c.release(fl)
+		b, err := c.st.OpenBlob(e)
+		if err != nil {
+			return nil, err
+		}
+		return &blobStream{Blob: b, size: e.Size, ctype: e.Meta["content-type"]}, nil
+	}
+	f, err := fl.w.OpenReader()
+	size, ctype := fl.size, fl.ctype
+	fl.mu.Unlock()
+	if err != nil {
+		c.release(fl)
+		return nil, err
+	}
+	return &tailStream{c: c, fl: fl, f: f, ctx: ctx, size: size, ctype: ctype}, nil
+}
+
+// release drops one reference on fl. The last one cancels an unfinished
+// download and takes the flight out of the map, so a later request starts
+// afresh instead of joining a cancelled fetch.
+func (c *Cache) release(fl *flight) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fl.mu.Lock()
+	defer fl.mu.Unlock()
+	if fl.refs--; fl.refs > 0 || fl.done {
+		return
+	}
+	fl.cancel()
+	if c.flights[fl.key] == fl {
+		delete(c.flights, fl.key)
+	}
+}
+
+// lead runs the download of fl.
+func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, expectSHA256 string, origin store.Origin) {
+	defer fl.cancel()
+	defer func() {
+		c.mu.Lock()
+		if c.flights[fl.key] == fl {
+			delete(c.flights, fl.key)
+		}
+		c.mu.Unlock()
+	}()
+	w, err := c.download(ctx, fl, src, upstreamURL)
+	fl.mu.Lock()
+	defer fl.mu.Unlock()
+	defer fl.notify()
+	fl.done = true
+	if err != nil {
+		if w != nil {
+			w.Abort()
+		}
+		fl.err = err
+		return
+	}
+	fl.entry, fl.err = w.Commit(map[string]string{"content-type": fl.ctype}, origin, expectSHA256)
+}
+
+// download fetches upstreamURL into a store writer, publishing progress on
+// fl. It returns the writer (nil when none was begun) and the first error.
+func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamURL string) (*store.Writer, error) {
+	resp, err := c.f.Get(ctx, src, upstreamURL, nil)
+	if errors.Is(err, ErrOffline) {
+		return nil, ErrMissOffline
+	}
+	if err != nil {
+		return nil, err
+	}
+	body := newIdleBody(ctx, resp.Body)
+	defer body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &StatusError{Status: resp.StatusCode}
+	}
+	w, err := c.st.Begin(fl.key.source, fl.key.key, store.KindArtifact)
+	if err != nil {
+		return nil, err
+	}
+	if resp.ContentLength >= 0 {
+		if err := w.Expect(resp.ContentLength); err != nil {
+			return w, err
+		}
+	}
+	fl.mu.Lock()
+	fl.w, fl.size, fl.ctype, fl.started = w, resp.ContentLength, resp.Header.Get("Content-Type"), true
+	fl.notify()
+	fl.mu.Unlock()
+
+	buf := make([]byte, copyBufSize)
+	for {
+		n, rerr := body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return w, werr
+			}
+			fl.mu.Lock()
+			fl.written += int64(n)
+			fl.notify()
+			fl.mu.Unlock()
+		}
+		if errors.Is(rerr, io.EOF) {
+			return w, nil
+		}
+		if rerr != nil {
+			return w, fmt.Errorf("%w: %w", ErrUpstream, rerr)
+		}
+	}
+}
+
+// Meta returns the metadata document stored under key, refreshing it from
+// upstreamURL when it is older than ttl. A refresh sends If-None-Match from
+// the stored etag; a 304 only renews the entry's FetchedAt. Offline, or when
+// the upstream fails, a stale copy is served; a miss offline is
+// ErrMissOffline. What transform returns (body and meta) is what is stored;
+// the upstream content-type and etag are kept unless transform overrides
+// them. A nil transform stores the body as fetched.
+func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
+	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
+) (store.Entry, []byte, error) {
+	old, stale, haveOld := c.storedMeta(src.Name, key)
+	if haveOld && c.now().Sub(old.FetchedAt) < ttl {
+		return old, stale, nil
+	}
+	hdr := h.Clone()
+	if hdr == nil {
+		hdr = http.Header{}
+	}
+	if etag := old.Meta["etag"]; haveOld && etag != "" {
+		hdr.Set("If-None-Match", etag)
+	}
+	e, body, err := c.refreshMeta(ctx, src, key, upstreamURL, hdr, old, stale, haveOld, transform)
+	switch {
+	case err == nil:
+		return e, body, nil
+	case haveOld && ctx.Err() == nil:
+		return old, stale, nil
+	case errors.Is(err, ErrOffline):
+		return store.Entry{}, nil, ErrMissOffline
+	}
+	return store.Entry{}, nil, err
+}
+
+// storedMeta reads the stored document of key, if any.
+func (c *Cache) storedMeta(source, key string) (store.Entry, []byte, bool) {
+	e, ok := c.st.Lookup(source, key)
+	if !ok {
+		return store.Entry{}, nil, false
+	}
+	b, err := c.st.OpenBlob(e)
+	if err != nil {
+		return store.Entry{}, nil, false
+	}
+	defer b.Close()
+	body, err := io.ReadAll(b)
+	if err != nil {
+		return store.Entry{}, nil, false
+	}
+	return e, body, true
+}
+
+// refreshMeta fetches the document and stores it; a 304 for a held copy
+// re-stores that copy to renew its FetchedAt.
+func (c *Cache) refreshMeta(ctx context.Context, src Source, key, upstreamURL string, hdr http.Header,
+	old store.Entry, stale []byte, haveOld bool,
+	transform func([]byte, *http.Response) ([]byte, map[string]string, error),
+) (store.Entry, []byte, error) {
+	resp, err := c.f.Get(ctx, src, upstreamURL, hdr)
+	if err != nil {
+		return store.Entry{}, nil, err
+	}
+	body := newIdleBody(ctx, resp.Body)
+	defer body.Close()
+	switch {
+	case resp.StatusCode == http.StatusNotModified && haveOld:
+		meta := old.Meta
+		if etag := resp.Header.Get("ETag"); etag != "" {
+			meta = cloneWith(meta, "etag", etag)
+		}
+		e, err := c.putMeta(src.Name, key, stale, meta, old.Origin)
+		return e, stale, err
+	case resp.StatusCode != http.StatusOK:
+		return store.Entry{}, nil, &StatusError{Status: resp.StatusCode}
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxMetaBytes+1))
+	if err != nil {
+		return store.Entry{}, nil, fmt.Errorf("%w: %w", ErrUpstream, err)
+	}
+	if len(raw) > maxMetaBytes {
+		return store.Entry{}, nil, fmt.Errorf("%w: metadata larger than %d bytes", ErrUpstream, maxMetaBytes)
+	}
+	meta := map[string]string{}
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		meta["content-type"] = ct
+	}
+	if etag := resp.Header.Get("ETag"); etag != "" {
+		meta["etag"] = etag
+	}
+	out := raw
+	if transform != nil {
+		var tm map[string]string
+		if out, tm, err = transform(raw, resp); err != nil {
+			return store.Entry{}, nil, err
+		}
+		for k, v := range tm {
+			meta[k] = v
+		}
+	}
+	e, err := c.putMeta(src.Name, key, out, meta, store.OriginOnDemand)
+	return e, out, err
+}
+
+// putMeta stores body as the KindMeta entry of key.
+func (c *Cache) putMeta(source, key string, body []byte, meta map[string]string, origin store.Origin) (store.Entry, error) {
+	w, err := c.st.Begin(source, key, store.KindMeta)
+	if err != nil {
+		return store.Entry{}, err
+	}
+	if err := w.Expect(int64(len(body))); err != nil {
+		w.Abort()
+		return store.Entry{}, err
+	}
+	if _, err := w.Write(body); err != nil {
+		w.Abort()
+		return store.Entry{}, err
+	}
+	return w.Commit(meta, origin, "")
+}
+
+func cloneWith(m map[string]string, k, v string) map[string]string {
+	out := make(map[string]string, len(m)+1)
+	for mk, mv := range m {
+		out[mk] = mv
+	}
+	out[k] = v
+	return out
+}
+
+// blobStream is a complete stored artifact.
+type blobStream struct {
+	*store.Blob
+	size  int64
+	ctype string
+}
+
+func (s *blobStream) Size() int64         { return s.size }
+func (s *blobStream) ContentType() string { return s.ctype }
+
+// tailStream follows a download in flight: it reads the temp file up to the
+// bytes written so far and waits for more until the flight ends.
+type tailStream struct {
+	c    *Cache
+	fl   *flight
+	f    *os.File
+	ctx  context.Context
+	off  int64
+	size int64
+
+	ctype string
+	once  sync.Once
+}
+
+func (s *tailStream) Size() int64         { return s.size }
+func (s *tailStream) ContentType() string { return s.ctype }
+
+// Read returns the next written bytes, io.EOF once the download committed,
+// or the flight's error once it failed (even with bytes left unread).
+func (s *tailStream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	var avail int64
+	for {
+		if err := s.ctx.Err(); err != nil {
+			return 0, err
+		}
+		fl := s.fl
+		fl.mu.Lock()
+		avail = fl.written - s.off
+		done, err, ch := fl.done, fl.err, fl.changed
+		fl.mu.Unlock()
+		switch {
+		case done && err != nil:
+			return 0, err
+		case avail > 0:
+		case done:
+			return 0, io.EOF
+		default:
+			select {
+			case <-ch:
+			case <-s.ctx.Done():
+			}
+			continue
+		}
+		break
+	}
+	if int64(len(p)) > avail {
+		p = p[:avail]
+	}
+	n, err := s.f.Read(p)
+	s.off += int64(n)
+	if n == 0 && err == nil {
+		err = io.ErrUnexpectedEOF
+	}
+	if errors.Is(err, io.EOF) {
+		if n > 0 {
+			err = nil
+		} else {
+			err = io.ErrUnexpectedEOF // the file is shorter than written: never a clean end
+		}
+	}
+	return n, err
+}
+
+// Close closes the reader and releases its reference on the flight. Only the
+// first call does anything.
+func (s *tailStream) Close() error {
+	var err error
+	s.once.Do(func() {
+		err = s.f.Close()
+		s.c.release(s.fl)
+	})
+	return err
+}
+
+// idleBody ends ctx's request when the body sends nothing for idleTimeout,
+// and closes the body when ctx ends, so a cancelled download stops even with
+// a transport that does not watch the context.
+type idleBody struct {
+	io.ReadCloser
+	timer  *time.Timer
+	stop   func() bool
+	cancel context.CancelFunc
+}
+
+func newIdleBody(ctx context.Context, body io.ReadCloser) *idleBody {
+	ictx, cancel := context.WithCancel(ctx)
+	b := &idleBody{ReadCloser: body, cancel: cancel}
+	b.timer = time.AfterFunc(idleTimeout, cancel)
+	b.stop = context.AfterFunc(ictx, func() { _ = body.Close() })
+	return b
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.timer.Reset(idleTimeout)
+	}
+	return n, err
+}
+
+func (b *idleBody) Close() error {
+	b.timer.Stop()
+	b.stop()
+	b.cancel()
+	return b.ReadCloser.Close()
+}

@@ -220,6 +220,41 @@ type InstallTarget struct {
 	FreeBytes    *uint64 `json:"free_bytes,omitempty"`
 }
 
+// MirrorField describes one config or target field of a mirror source type,
+// so the gateway can validate it and the portal can render a form for it.
+// Kind is string, url, host_list, enum or pattern; Enum lists the values of
+// an enum field and Pattern is the regular expression of a pattern field.
+type MirrorField struct {
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind"`
+	Required bool     `json:"required"`
+	Enum     []string `json:"enum,omitempty"`
+	Pattern  string   `json:"pattern,omitempty"`
+	Default  string   `json:"default,omitempty"`
+}
+
+// MirrorPreset is a ready-made source of a type: its config values and
+// redirect hosts. Sources sharing a VariantGroup compete (a profile holds at
+// most one of them).
+type MirrorPreset struct {
+	Name          string            `json:"name"`
+	Config        map[string]string `json:"config"`
+	RedirectHosts []string          `json:"redirect_hosts"`
+	VariantGroup  string            `json:"variant_group,omitempty"`
+}
+
+// MirrorType is the descriptor a mirror adapter reports for its source type.
+// Tool is the key of the prefill tool the type needs ("" = the agent fetches
+// prefill entries itself).
+type MirrorType struct {
+	Type           string         `json:"type"`
+	AdapterVersion int            `json:"adapter_version"`
+	Tool           string         `json:"tool,omitempty"`
+	ConfigFields   []MirrorField  `json:"config_fields"`
+	TargetFields   []MirrorField  `json:"target_fields"`
+	Presets        []MirrorPreset `json:"presets"`
+}
+
 // StoragePackageInventory lists the files of one package found on disk.
 type StoragePackageInventory struct {
 	PackageID string                 `json:"package_id"`

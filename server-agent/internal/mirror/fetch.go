@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package mirror
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"time"
+)
+
+var (
+	// ErrOffline: effective internet is off; no request was made.
+	ErrOffline = errors.New("mirror: internet access is off")
+	// ErrHostNotAllowed: the URL or a redirect leaves https or the source's
+	// allowed hosts.
+	ErrHostNotAllowed = errors.New("mirror: upstream host not allowed")
+	// ErrUpstream: the upstream is unreachable or failed (5xx, too many
+	// redirects, a broken body).
+	ErrUpstream = errors.New("mirror: upstream failed")
+)
+
+const maxRedirects = 5
+
+// FetcherOptions configure a Fetcher.
+type FetcherOptions struct {
+	// Internet reports whether effective internet is on; it is asked before
+	// every request. Nil means off.
+	Internet func() bool
+	// Transport replaces the production transport (tests).
+	Transport http.RoundTripper
+	// Getenv reads credential variables; nil means os.Getenv.
+	Getenv func(string) string
+	// Logger receives refused hosts; nil means slog.Default().
+	Logger *slog.Logger
+}
+
+// Fetcher makes upstream requests for mirror sources: https only, only to a
+// source's base host and redirect hosts, never through an environment proxy,
+// with the source's credential sent to the base host alone.
+type Fetcher struct {
+	client   *http.Client
+	internet func() bool
+	getenv   func(string) string
+	log      *slog.Logger
+}
+
+type fetchCtxKey struct{}
+
+// fetchState is what CheckRedirect needs to know about the request it
+// follows; it travels in the request context.
+type fetchState struct {
+	src     Source
+	allowed func(host string) bool
+	base    string
+}
+
+// NewFetcher returns a fetcher.
+func NewFetcher(o FetcherOptions) *Fetcher {
+	f := &Fetcher{internet: o.Internet, getenv: o.Getenv, log: o.Logger}
+	if f.internet == nil {
+		f.internet = func() bool { return false }
+	}
+	if f.getenv == nil {
+		f.getenv = os.Getenv
+	}
+	if f.log == nil {
+		f.log = slog.Default()
+	}
+	rt := o.Transport
+	if rt == nil {
+		rt = newTransport()
+	}
+	f.client = &http.Client{Transport: rt, CheckRedirect: f.checkRedirect}
+	return f
+}
+
+// newTransport is the production transport. Proxy stays nil, so no
+// environment proxy is ever read; compression is off, so the bytes hashed
+// are the bytes the upstream sent.
+func newTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+	}
+}
+
+// Get requests rawURL for src. A response with status >= 500 is an
+// ErrUpstream; any other response is returned and the caller owns its body.
+// h is copied into the request, except Authorization: the only credential
+// sent is the source's own, and only to the base host.
+func (f *Fetcher) Get(ctx context.Context, src Source, rawURL string, h http.Header) (*http.Response, error) {
+	if !f.internet() {
+		return nil, ErrOffline
+	}
+	base, err := src.BaseHost()
+	if err != nil {
+		return nil, err
+	}
+	st := &fetchState{src: src, base: base}
+	st.allowed = func(host string) bool {
+		host = normalizeHost(host)
+		return host == base || slices.ContainsFunc(src.RedirectHosts, func(r string) bool { return normalizeHost(r) == host })
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || !st.allowed(u.Host) {
+		f.refused(src, u)
+		return nil, ErrHostNotAllowed
+	}
+	req, err := http.NewRequestWithContext(context.WithValue(ctx, fetchCtxKey{}, st), http.MethodGet, u.String(), http.NoBody)
+	if err != nil {
+		return nil, ErrHostNotAllowed
+	}
+	for k, v := range h {
+		req.Header[k] = slices.Clone(v)
+	}
+	f.setCredential(req, st)
+	resp, err := f.client.Do(req)
+	if err != nil {
+		if errors.Is(err, ErrHostNotAllowed) || errors.Is(err, ErrUpstream) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrUpstream, err)
+	}
+	if resp.StatusCode >= 500 {
+		_ = resp.Body.Close()
+		return nil, &StatusError{Status: resp.StatusCode}
+	}
+	return resp, nil
+}
+
+// checkRedirect allows at most maxRedirects hops, each to an https URL on an
+// allowed host, and keeps Authorization on the base host only.
+func (f *Fetcher) checkRedirect(req *http.Request, via []*http.Request) error {
+	st, _ := req.Context().Value(fetchCtxKey{}).(*fetchState)
+	if st == nil {
+		return ErrHostNotAllowed
+	}
+	if len(via) > maxRedirects {
+		return fmt.Errorf("%w: more than %d redirects", ErrUpstream, maxRedirects)
+	}
+	if req.URL.Scheme != "https" || !st.allowed(req.URL.Host) {
+		f.refused(st.src, req.URL)
+		return ErrHostNotAllowed
+	}
+	f.setCredential(req, st)
+	return nil
+}
+
+// setCredential sets the source's bearer token on a request to the base host
+// and removes any Authorization from every other request.
+func (f *Fetcher) setCredential(req *http.Request, st *fetchState) {
+	req.Header.Del("Authorization")
+	if st.src.CredentialEnv == "" || normalizeHost(req.URL.Host) != st.base {
+		return
+	}
+	if tok := f.getenv(st.src.CredentialEnv); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+}
+
+// refused logs a refused destination: the source and the host, never the
+// full URL (it may carry a signed query).
+func (f *Fetcher) refused(src Source, u *url.URL) {
+	host, scheme := "", ""
+	if u != nil {
+		host, scheme = u.Host, u.Scheme
+	}
+	f.log.Warn("mirror: upstream destination refused", "source", src.Name, "scheme", scheme, "host", host)
+}
+
+// StatusError is an upstream answer the mirror cannot use: a 5xx from the
+// fetcher, or any status but 200 for an artifact. It is an ErrUpstream.
+type StatusError struct{ Status int }
+
+func (e *StatusError) Error() string { return fmt.Sprintf("mirror: upstream answered %d", e.Status) }
+
+// Unwrap makes a StatusError match ErrUpstream.
+func (e *StatusError) Unwrap() error { return ErrUpstream }
