@@ -59,6 +59,11 @@ const (
 	listenerReadHeaderTimeout = 10 * time.Second
 	listenerIdleTimeout       = 120 * time.Second
 	listenerMaxHeaderBytes    = 64 << 10
+	// bridgePeersTTL is how long a BridgePeers answer is used: the bridge
+	// listener's accept loop asks it for every peer outside docker0's
+	// network, and an interface dump per connection would let a flood of
+	// refused peers serialize the accepts.
+	bridgePeersTTL = 2 * time.Second
 	// maxSetupStateBytes bounds the native setup state read.
 	maxSetupStateBytes = 64 << 10
 	// setupStateVersion is the state.json version mirror-setup writes.
@@ -78,8 +83,9 @@ type Options struct {
 	// DockerBridge.
 	Bridge func() (netip.Prefix, bool)
 	// BridgePeers are the other local bridge networks whose peers the
-	// bridge listener accepts (Docker's br-* networks), asked per accepted
-	// connection. nil: LocalBridgePrefixes.
+	// bridge listener accepts (Docker's br-* networks). The answer is
+	// cached for bridgePeersTTL, so a new compose network is accepted
+	// within one TTL. nil: LocalBridgePrefixes.
 	BridgePeers func() []netip.Prefix
 	// Home is the agent user's home; pip.conf and uv.toml are written
 	// below it (.config/pip, .config/uv). "": no native config at all
@@ -89,11 +95,13 @@ type Options struct {
 	// WSL are the configured WSL distros' helpers.
 	WSL []HelperCaller
 	// SetupStatePath is mirror-setup's state file,
-	// /etc/op-ai-mirror/state.json.
+	// /etc/op-ai-mirror/state.json. With it or Home empty there is no
+	// native setup row (mirror-setup is Linux-only).
 	SetupStatePath string
 	// Executable is the agent binary, the native setup Binary.
 	Executable string
-	// Now is the clock of the forwarder's backoff; nil: time.Now.
+	// Now is the clock of the forwarder's backoff and of the bridge peer
+	// cache; nil: time.Now.
 	Now func() time.Time
 }
 
@@ -144,6 +152,11 @@ type Client struct {
 	wsl             []*wslState
 	started         bool
 	lo, br          *boundListener
+
+	// peersMu guards the BridgePeers cache: peers as of peersAt.
+	peersMu sync.Mutex
+	peers   []netip.Prefix
+	peersAt time.Time
 }
 
 // New builds a Client; nothing listens before Start and a document.
@@ -307,8 +320,13 @@ func (c *Client) publishEnvLocked() {
 }
 
 // Caps is the client's capability block. It never carries the read key.
+// Without Home there is no native config row; without Home or
+// SetupStatePath no native setup row.
 func (c *Client) Caps() *sample.MirrorClientCaps {
-	nativeSetup := c.nativeSetup()
+	setup := []sample.MirrorSetupStatus{}
+	if c.o.Home != "" && c.o.SetupStatePath != "" {
+		setup = append(setup, c.nativeSetup())
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	caps := &sample.MirrorClientCaps{
@@ -327,7 +345,7 @@ func (c *Client) Caps() *sample.MirrorClientCaps {
 		native.Files = slices.Clone(native.Files)
 		caps.Config = append(caps.Config, native)
 	}
-	caps.Setup = []sample.MirrorSetupStatus{nativeSetup}
+	caps.Setup = setup
 	for _, st := range c.wsl {
 		caps.Config = append(caps.Config, st.configRow(c.gen))
 		caps.Setup = append(caps.Setup, st.setupRow())
@@ -403,9 +421,6 @@ func configStatus(target string, files []clientcfg.FileStatus, err error) sample
 // nativeSetup reads the native setup state.
 func (c *Client) nativeSetup() sample.MirrorSetupStatus {
 	unknown := sample.MirrorSetupStatus{Target: TargetNative, Binary: c.o.Executable, State: setupUnknown}
-	if c.o.SetupStatePath == "" {
-		return setupStatus(TargetNative, c.o.Executable, nil, c.o.Port)
-	}
 	f, err := os.Open(c.o.SetupStatePath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return setupStatus(TargetNative, c.o.Executable, nil, c.o.Port)
@@ -471,8 +486,8 @@ func (c *Client) reconcileLocked() {
 }
 
 // bridgePeerAllowed accepts a peer of bridge's network or of a local
-// bridge network (BridgePeers, asked per connection so a new compose
-// network is accepted at once): Linux accepts packets for the docker0
+// bridge network (BridgePeers through the cache, so a new compose network
+// is accepted within bridgePeersTTL): Linux accepts packets for the docker0
 // address on every interface (weak host model), so without this check an
 // off-host peer routing the bridge network through this host would read
 // the mirror with the agent's key.
@@ -482,13 +497,25 @@ func (c *Client) bridgePeerAllowed(bridge netip.Prefix) func(netip.Addr) bool {
 		if bridge.Contains(peer) {
 			return true
 		}
-		for _, p := range c.o.BridgePeers() {
+		for _, p := range c.bridgePeers() {
 			if p.Contains(peer) {
 				return true
 			}
 		}
 		return false
 	}
+}
+
+// bridgePeers is BridgePeers' answer, asked again at most once per
+// bridgePeersTTL.
+func (c *Client) bridgePeers() []netip.Prefix {
+	c.peersMu.Lock()
+	defer c.peersMu.Unlock()
+	now := c.o.Now()
+	if c.peersAt.IsZero() || now.Sub(c.peersAt) >= bridgePeersTTL || now.Before(c.peersAt) {
+		c.peers, c.peersAt = c.o.BridgePeers(), now
+	}
+	return c.peers
 }
 
 // ensureLocked returns cur when it already listens on want, else closes it

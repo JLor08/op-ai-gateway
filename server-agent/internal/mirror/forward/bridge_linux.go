@@ -34,22 +34,51 @@ func DockerBridge() (netip.Prefix, bool) {
 	return netip.Prefix{}, false
 }
 
-// LocalBridgePrefixes are the networks of docker0 and of every br-*
+// LocalBridgePrefixes are the IPv4 networks of docker0 and of every br-*
 // interface (Docker's user-defined networks, compose's among them): the
-// peers the forwarder's bridge listener accepts. Errors yield none.
+// peers the forwarder's bridge listener accepts. The listener binds
+// docker0's IPv4 address, so IPv6 (link-local) networks are left out.
+// Errors yield none.
 func LocalBridgePrefixes() []netip.Prefix {
 	ifs, err := net.Interfaces()
 	if err != nil {
 		return nil
 	}
-	var out []netip.Prefix
+	named := make([]namedPrefixes, 0, len(ifs))
 	for i := range ifs {
-		if ifs[i].Name != dockerBridge && !strings.HasPrefix(ifs[i].Name, userBridgePrefix) {
+		if isBridgeInterface(ifs[i].Name) {
+			named = append(named, namedPrefixes{name: ifs[i].Name, prefixes: interfacePrefixes(&ifs[i])})
+		}
+	}
+	return bridgePrefixes(named)
+}
+
+// namedPrefixes is one interface's name and networks.
+type namedPrefixes struct {
+	name     string
+	prefixes []netip.Prefix
+}
+
+func isBridgeInterface(name string) bool {
+	return name == dockerBridge || strings.HasPrefix(name, userBridgePrefix)
+}
+
+// bridgePrefixes are the IPv4 networks of the bridge interfaces among ifs,
+// at most maxBridgePrefixes.
+func bridgePrefixes(ifs []namedPrefixes) []netip.Prefix {
+	var out []netip.Prefix
+	for _, ifi := range ifs {
+		if !isBridgeInterface(ifi.name) {
 			continue
 		}
-		out = append(out, interfacePrefixes(&ifs[i])...)
-		if len(out) >= maxBridgePrefixes {
-			break
+		for _, p := range ifi.prefixes {
+			if !p.Addr().Is4() {
+				continue
+			}
+			out = append(out, p)
+			if len(out) >= maxBridgePrefixes {
+				return out
+			}
 		}
 	}
 	return out

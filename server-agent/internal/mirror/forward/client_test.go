@@ -600,9 +600,12 @@ func TestClientReportIsEmpty(t *testing.T) {
 func TestClientBridgePeerFilter(t *testing.T) {
 	var mu sync.Mutex
 	peers := []netip.Prefix{netip.MustParsePrefix("172.18.0.0/16")}
-	c := newTestClient(t, Options{Port: freePort(t), BridgePeers: func() []netip.Prefix {
+	asked := 0
+	clock := newFakeClock()
+	c := newTestClient(t, Options{Port: freePort(t), Now: clock.Now, BridgePeers: func() []netip.Prefix {
 		mu.Lock()
 		defer mu.Unlock()
+		asked++
 		return slices.Clone(peers)
 	}})
 	allow := c.bridgePeerAllowed(netip.MustParsePrefix("172.17.0.1/16"))
@@ -618,13 +621,30 @@ func TestClientBridgePeerFilter(t *testing.T) {
 			t.Errorf("allow(%s) = %v, want %v", addr, got, want)
 		}
 	}
-	// The peer list is asked per connection: a new compose network is
-	// accepted at once.
+	// The peer list is cached: refused peers do not dump the interfaces
+	// per connection.
+	for range 100 {
+		allow(netip.MustParseAddr("198.51.100.7"))
+	}
 	mu.Lock()
+	if asked != 1 {
+		t.Errorf("BridgePeers asked %d times within one TTL, want 1", asked)
+	}
 	peers = append(peers, netip.MustParsePrefix("172.19.0.0/16"))
 	mu.Unlock()
+	clock.Advance(bridgePeersTTL - time.Millisecond)
+	if allow(netip.MustParseAddr("172.19.0.2")) {
+		t.Error("the cached list already knows the new network")
+	}
+	// A new compose network is accepted within one TTL.
+	clock.Advance(time.Millisecond)
 	if !allow(netip.MustParseAddr("172.19.0.2")) {
-		t.Error("a new bridge network's peer is refused")
+		t.Error("a new bridge network's peer is refused after the TTL")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if asked != 2 {
+		t.Errorf("BridgePeers asked %d times, want 2", asked)
 	}
 }
 
@@ -685,6 +705,9 @@ func TestClientNoHomeNoNativeConfig(t *testing.T) {
 	}
 	if len(c.Caps().Config) != 0 {
 		t.Fatalf("config rows = %+v, want none", c.Caps().Config)
+	}
+	if setup := c.Caps().Setup; len(setup) != 0 {
+		t.Fatalf("setup rows without Home = %+v, want none", setup)
 	}
 	if got, want := c.EnvFor(TargetNative), clientcfg.Env(testProfile(port)); !slices.Equal(got, want) {
 		t.Fatalf("EnvFor(native) = %v, want %v", got, want)
@@ -768,5 +791,25 @@ func TestClientApplyMidPassDiscardsTheStaleResult(t *testing.T) {
 	<-done
 	if row := configRow(c.Caps(), "wsl:Ubuntu"); row.State != configPending {
 		t.Fatalf("the stale pass result was kept: %+v, want pending", row)
+	}
+	// The stale outcome is not stored at all (configRow's own generation
+	// check would hide a stored one).
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if got := c.wsl[0].config; got != nil {
+		t.Fatalf("the stale pass result was stored: %+v", got)
+	}
+}
+
+func TestClientNoSetupStatePathNoNativeSetupRow(t *testing.T) {
+	h := &fakeHelper{distro: "Ubuntu"}
+	c := New(Options{
+		Port: freePort(t), Home: t.TempDir(), WSL: []HelperCaller{h},
+		Bridge: func() (netip.Prefix, bool) { return netip.Prefix{}, false }, BridgePeers: func() []netip.Prefix { return nil },
+	})
+	t.Cleanup(c.close)
+	setup := c.Caps().Setup
+	if len(setup) != 1 || setup[0].Target != "wsl:Ubuntu" {
+		t.Fatalf("setup rows = %+v, want only the WSL row", setup)
 	}
 }
