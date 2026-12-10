@@ -33,7 +33,8 @@ export interface MirrorType {
   tool?: string;
   // A profile with sources of this type names exactly one of them primary.
   primary?: boolean;
-  // The adapter was not verified against the real client yet.
+  // The type may store files without a published hash (the mirror cannot
+  // check them against one; a prefill SHA-256 pins a file).
   unverified?: boolean;
   config_fields: MirrorField[];
   target_fields: MirrorField[];
@@ -270,7 +271,7 @@ export interface MirrorSetupStatus {
   port: number;
   system_tools: boolean;
   containers: boolean;
-  // The optional mirror-setup flags the target's binary was run with.
+  // The optional mirror-setup flags the target's binary supports.
   flags?: string[];
 }
 

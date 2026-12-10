@@ -15978,7 +15978,11 @@ what a storage server's cache holds.
   the pattern of the Hugging Face listings. A row's delete is an **exact** cache delete
   (`exact: true`, one key), persisted by migration 134 (`mirror_cache_deletes.exact`) because a
   delete can wait in the document until the agent acts on it. The agent declares
-  `mirror_cache_list` with `mirror_serve`.
+  `mirror_cache_list` with `mirror_serve`, and an exact delete needs it: an older agent would read
+  `exact` as a prefix delete and remove every key starting with the named key, so the gateway
+  refuses an exact delete to an agent not known to declare `mirror_cache_list`
+  (`409 mirror.cache_list_unsupported`, as for a listing); a prefix delete needs only
+  `mirror_serve`.
 - **One agent bump**, `0.30.0 → 0.31.0`, for the two types, the integrity paths and the
   `mirror_cache_list` feature.
 
@@ -16002,9 +16006,6 @@ hub's gated and not-found reasons reach the user. `paths-info`, Spaces, the repl
 with `/` by fills, files with a query, and relative `Link`s without the base header are not
 covered. A larger Hugging Face repository needs narrower patterns over several profiles. Delete
 feedback in the portal is a queued delete and one re-list, since no route reads a delete's state.
-The gateway sends `exact` to any agent with `mirror_serve`, and an agent older than 0.31.0 reads
-an exact delete as a prefix delete; the portal sends exact deletes only from the cache browser,
-which needs `mirror_cache_list`.
 
 → [Storage Mirror](cross-cutting/storage-mirror.md),
 [Storage Mirror §3.6](cross-cutting/storage-mirror.md#36-the-huggingface-adapter),

@@ -3615,7 +3615,9 @@ paths:
         finished_at}: the agent removes the entries later and reports them. Needs the storage manage right (403
         storage.manage_forbidden for a viewer). 400 mirror.config_invalid also
         when the agent lacks mirror_serve or the server serves no source; 404
-        server.not_found.
+        server.not_found; 409 mirror.cache_list_unsupported for an exact delete
+        when the agent is not known to declare mirror_cache_list (an older
+        agent would delete by prefix).
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -3623,6 +3625,7 @@ paths:
         '400': { $ref: '#/components/responses/MirrorError' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
         '500': { $ref: '#/components/responses/MirrorError' }
   /api/portal/storage-servers/{id}/mirror/cache-listings:
     parameters:

@@ -26,7 +26,7 @@ const (
 // The 400 rows answer with the service's detail (mirrorDetailRow).
 var portalMirrorErrRows = []errRow{
 	{err: portal.ErrStorageManageForbidden, status: http.StatusForbidden, code: "storage.manage_forbidden", msg: "managing this storage server is not allowed"},
-	{err: portal.ErrMirrorCacheListUnsupported, status: http.StatusConflict, code: "mirror.cache_list_unsupported", msg: "the agent of this storage server cannot list its mirror cache; update it"},
+	{err: portal.ErrMirrorCacheListUnsupported, status: http.StatusConflict, code: "mirror.cache_list_unsupported", msg: "the agent of this storage server cannot list its mirror cache or delete single entries; update it"},
 	{err: portal.ErrMirrorCacheListLimit, status: http.StatusTooManyRequests, code: "mirror.cache_list_limit", msg: "too many cache listings are pending; try again shortly"},
 	{err: portal.ErrMirrorCacheListExpired, status: http.StatusNotFound, code: "mirror.cache_list_expired", msg: "the cache listing is unknown or has expired; list again"},
 	{err: portal.ErrMirrorNotFound, status: http.StatusNotFound, code: "mirror.not_found", msg: "mirror object not found"},

@@ -59,8 +59,9 @@ const (
 const storageErrMirrorListBadResponse = "mirror.bad_response"
 
 var (
-	// ErrMirrorCacheListUnsupported is a list request to an agent that does
-	// not declare mirror_cache_list (an older agent).
+	// ErrMirrorCacheListUnsupported is a list request or an exact cache
+	// delete to an agent that does not declare mirror_cache_list (an older
+	// agent).
 	ErrMirrorCacheListUnsupported = errors.New("mirror.cache_list_unsupported")
 	// ErrMirrorCacheListLimit is a list request beyond the pending bound of
 	// the server (or the global bound of cached listings).

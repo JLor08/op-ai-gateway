@@ -6570,10 +6570,10 @@ The **agent's** `mirror_cache_list` says this storage server answers the cache l
 its document (`storage.mirror.cache_lists`, answered in the report's `mirror.cache_lists`) and
 deletes one exact entry (a cache delete with `exact`). It is declared with `mirror_serve`, only
 while `mirror_dir` is set. The gateway reads it as positive evidence: it accepts a cache listing
-request only for an agent known to declare it (`409 mirror.cache_list_unsupported` otherwise), so
-an older agent is never handed a list
-([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)). The gateway does not check it
-before sending an exact delete.
+request or an exact cache delete only for an agent known to declare it
+(`409 mirror.cache_list_unsupported` otherwise), so an older agent is never handed a list, nor an
+exact delete it would read as a prefix delete
+([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)).
 
 `realtime_proxy` ([ADR-104](../09-architecture-decisions.md#adr-104--v1realtime-a-websocket-relayed-through-a-new-agent-realtimemodel-route-that-holds-the-spec-admitted-for-the-session-meters-one-usage-row-and-is-served-only-by-an-agent-that-declared-realtime_proxy)) is, like `fullduplex_proxy`, on the **agent's list
 only**: the agent gates nothing on it (the route is there or not), and the gateway reads it as positive

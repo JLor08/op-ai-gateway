@@ -5460,7 +5460,7 @@ const de = {
   mirrorRepoTypeModel: 'Modell',
   mirrorRepoTypeDataset: 'Datensatz',
   mirrorUnverifiedTypeNote:
-    'Dieser Quelltyp wurde noch nicht gegen den echten Client geprüft. Die Spiegelung kann sich anders verhalten als erwartet.',
+    'Dieser Quelltyp kann Dateien ohne veröffentlichten Hash speichern. Der Spiegel kann sie gegen keinen Hash prüfen; ein SHA-256 im Prefill-Eintrag legt eine Datei fest.',
   mirrorPrefillAddEntry: 'Eintrag hinzufügen',
   mirrorPrefillRemoveEntry: (a: number) => `Eintrag ${a} entfernen`,
   mirrorPrefillPanelTitle: (a: string) => `Prefill: ${a}`,
@@ -10504,7 +10504,7 @@ const en: PortalMessages = {
   mirrorRepoTypeModel: 'Model',
   mirrorRepoTypeDataset: 'Dataset',
   mirrorUnverifiedTypeNote:
-    'This source type has not been verified against the real client yet. Mirroring may behave differently than expected.',
+    'This source type may store files that have no published hash. The mirror cannot check those against one; a SHA-256 in a prefill entry pins a file.',
   mirrorPrefillAddEntry: 'Add entry',
   mirrorPrefillRemoveEntry: (a: number) => `Remove entry ${a}`,
   mirrorPrefillPanelTitle: (a: string) => `Prefill: ${a}`,

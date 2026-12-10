@@ -1202,7 +1202,10 @@ func (s *Service) failOpenFills(ctx context.Context, run *routing.MirrorPrefillR
 // (authorizeStorageManage). The server must serve some source and its
 // agent must not be known to lack mirror_serve (else
 // ErrMirrorConfigInvalid); the source is named as the agent stores it, so
-// the cache of a source the server no longer serves can go too. It
+// the cache of a source the server no longer serves can go too. An exact
+// delete (prefix names one key) needs an agent known to declare
+// mirror_cache_list, else ErrMirrorCacheListUnsupported: an older agent
+// ignores exact and would delete every key starting with prefix. It
 // travels in the server's document until the agent reports it done or
 // failed, or fails mirror.delete_stalled when the agent has not reported on
 // it for mirrorPrefillStallAfter after its document carried it.
@@ -1222,6 +1225,9 @@ func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID,
 	}
 	if err := s.checkMirrorCacheServer(ctx, srv); err != nil {
 		return MirrorCacheDeleteDTO{}, err
+	}
+	if exact && !s.agentHas(srv.ID, AgentFeatureMirrorCacheList) {
+		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: the agent of %s cannot delete one cache entry exactly", ErrMirrorCacheListUnsupported, srv.Name)
 	}
 	d := routing.MirrorCacheDelete{
 		ID: "mcdl_" + compactRandomHex(16), ServerID: srv.ID, SourceName: source, Prefix: prefix, Exact: exact,

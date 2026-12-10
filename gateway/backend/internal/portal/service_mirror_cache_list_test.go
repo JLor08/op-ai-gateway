@@ -334,6 +334,35 @@ func TestCacheDeleteExactPassthrough(t *testing.T) {
 	}
 }
 
+// An exact delete needs mirror_cache_list: an older agent ignores exact and
+// would delete every key starting with the named key, so the gateway refuses
+// it (nothing stored, nothing in the document). A prefix delete stays allowed.
+func TestCacheDeleteExactNeedsCacheListFeature(t *testing.T) {
+	m := newCacheListFixture(t)
+	ctx := m.e.ctx
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe}
+	m.notified = nil
+	_, err := m.svc.DeleteMirrorCache(ctx, m.stCM, m.st.ID, "a", "files/x.whl", true)
+	wantErr(t, "exact delete to an agent without mirror_cache_list", err, ErrMirrorCacheListUnsupported)
+	active, err := m.e.routes.ActiveMirrorCacheDeletes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 0 || len(m.notified) != 0 {
+		t.Fatalf("a refused exact delete was stored (%+v) or pushed (%v)", active, m.notified)
+	}
+	if sec := m.serveSection(t, m.st.ID); sec != nil && len(sec.CacheDeletes) != 0 {
+		t.Fatalf("a refused exact delete is in the document: %+v", sec.CacheDeletes)
+	}
+	prefix, err := m.svc.DeleteMirrorCache(ctx, m.stCM, m.st.ID, "a", "files/", false)
+	if err != nil || prefix.Exact {
+		t.Fatalf("prefix delete to an older agent = %+v, %v", prefix, err)
+	}
+	if sec := m.serveSection(t, m.st.ID); len(sec.CacheDeletes) != 1 || sec.CacheDeletes[0].ID != prefix.ID {
+		t.Fatalf("document deletes = %+v", sec.CacheDeletes)
+	}
+}
+
 // The global bound of 64 cached listings: a new request evicts the oldest
 // answered listing of another server; when all 64 are pending it is refused.
 func TestCacheListingGlobalCap(t *testing.T) {

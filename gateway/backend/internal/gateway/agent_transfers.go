@@ -527,9 +527,9 @@ const (
 	maxMirrorClientSetupFlags = 8
 	// maxMirrorTargetLen bounds a client target: native or wsl:<distro>.
 	maxMirrorTargetLen = 128
-	// The container environment's bounds: the agent produces nine names at
-	// most, and an entry grows with the extra indexes (the agent leaves the
-	// whole environment out past this length).
+	// The container environment's bounds: the agent produces 13 names at
+	// most (clientcfg.EnvNames), and an entry grows with the extra indexes
+	// (the agent leaves the whole environment out past this length).
 	maxMirrorClientEnvEntries  = 16
 	maxMirrorClientEnvEntryLen = 32 << 10
 )

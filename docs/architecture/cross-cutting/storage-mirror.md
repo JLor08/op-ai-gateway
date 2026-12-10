@@ -284,7 +284,11 @@ the cache browser's row button sends it ([§12](#12-rights-and-the-portal)). The
 with the delete (migration 134), because a delete may wait in the document until the agent acts
 on it. The source must be a valid name but need not be served any more, so a leftover cache of an
 unserved source stays deletable. The request is refused (`400 mirror.config_invalid`) only when
-the agent is known to lack `mirror_serve` or the server serves no source at all. The delete
+the agent is known to lack `mirror_serve` or the server serves no source at all. An exact delete
+also needs an agent known to declare `mirror_cache_list`, else
+`409 mirror.cache_list_unsupported` as for a listing, because an older agent ignores `exact` and
+would remove every key starting with the named key; a prefix delete needs only `mirror_serve`.
+The delete
 travels in the document; the agent runs it in the background and reports the entries and bytes
 removed (an exact delete of a missing key removes nothing and is done). A pending delete fails
 with `mirror.source_unknown` when its server loses the storage role or is known to lack
@@ -912,11 +916,7 @@ metadata, and one holder serves a fill ([§9](#9-prefill)). The report budget as
 non-mirror part of a report stays under about 380 KiB ([§11](#11-documents-reports-and-budgets)).
 The key grants are outside the storage document's work budget, so a storage server with a few
 thousand mirror clients would outgrow the 1 MiB frame. A cache delete does not stop a fetch
-already in flight: an artifact committed after the delete stays until the next delete. The
-gateway sends a delete's `exact` flag to any agent with `mirror_serve`, and an agent older than
-0.31.0 ignores the flag and deletes everything **starting with** the key; the portal sends exact
-deletes only from the cache browser, which needs `mirror_cache_list`, but the API does not check
-the feature.
+already in flight: an artifact committed after the delete stays until the next delete.
 
 ## 15. Error codes
 
