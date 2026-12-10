@@ -4,6 +4,7 @@
 package serve
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -22,6 +23,11 @@ import (
 
 // peerBackoff is how long an endpoint that failed is tried last.
 const peerBackoff = 30 * time.Second
+
+// internalShutdownTimeout bounds the graceful part of stopping an internal
+// endpoint; after it connections are closed, and stop still waits for the
+// handlers to return.
+const internalShutdownTimeout = 5 * time.Second
 
 // forwardHeaders are the client request headers passed on to a peer.
 var forwardHeaders = []string{"Accept", "Range", "If-Range", "If-None-Match", "If-Modified-Since"}
@@ -42,6 +48,8 @@ type internalRun struct {
 
 	mu      sync.Mutex
 	backoff map[string]time.Time // endpoint → failed-until
+	stopped bool                 // no handler starts once set
+	active  sync.WaitGroup       // running handlers; Add only while !stopped
 }
 
 // startInternal starts the internal endpoint of a prefill run on an
@@ -72,17 +80,40 @@ func (s *Service) startInternal(runID string, sources []transfer.MirrorRouteSour
 		Handler:           run,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
-		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
+		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelDebug),
 	}
 	go func() { _ = srv.Serve(ln) }()
-	stop = sync.OnceFunc(func() {
-		_ = srv.Close()
-		_ = ln.Close()
-	})
+	stop = sync.OnceFunc(func() { run.stop(srv, ln) })
 	return "http://" + ln.Addr().String() + "/r/" + run.token + "/", stop, nil
 }
 
+// stop closes the endpoint and returns once no handler runs, so the
+// service never closes the store under one: handlers starting from now on
+// are refused, running ones get internalShutdownTimeout to finish, then
+// their connections are closed (which cancels their requests).
+func (run *internalRun) stop(srv *http.Server, ln net.Listener) {
+	run.mu.Lock()
+	run.stopped = true
+	run.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), internalShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+	}
+	_ = ln.Close()
+	run.active.Wait()
+}
+
 func (run *internalRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	run.mu.Lock()
+	if run.stopped {
+		run.mu.Unlock()
+		http.Error(w, "run ended", http.StatusServiceUnavailable)
+		return
+	}
+	run.active.Add(1)
+	run.mu.Unlock()
+	defer run.active.Done()
 	rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/r/")
 	tok, rest, ok2 := strings.Cut(rest, "/")
 	if !ok || !ok2 || subtle.ConstantTimeCompare([]byte(tok), []byte(run.token)) != 1 {
@@ -119,6 +150,12 @@ func (run *internalRun) proxy(w http.ResponseWriter, r *http.Request, escapedPat
 		}
 	}
 	peerKey := run.s.cfg.Load().peerKey
+	if peerKey == "" {
+		// No peer key, no peer request: an empty bearer is never sent.
+		w.Header().Set(mirror.HeaderHolder, "")
+		writeCode(w, http.StatusBadGateway, codeUpstreamFailed)
+		return
+	}
 	missOffline := false
 	for _, ep := range run.order(endpoints) {
 		resp, err := run.s.peers.do(r.Context(), ep, r.Method, escapedPath, r.URL.RawQuery, h, peerKey)
@@ -126,7 +163,7 @@ func (run *internalRun) proxy(w http.ResponseWriter, r *http.Request, escapedPat
 			if r.Context().Err() != nil {
 				return // the client left
 			}
-			slog.Debug("mirror: peer unreachable", "run", run.runID, "server_id", ep.ServerID, "error", err)
+			run.s.log.Debug("mirror: peer unreachable", "run", run.runID, "server_id", ep.ServerID, "error", err)
 			run.failed(ep)
 			continue
 		}

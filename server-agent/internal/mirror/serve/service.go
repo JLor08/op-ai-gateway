@@ -5,7 +5,7 @@
 // transfer document assigns to this server on the storage listener
 // (/v1/mirror/<source>/..., read keys checked in auth.go), runs prefill runs
 // against a per-run internal endpoint (internal.go), takes fills from peer
-// mirror servers (peer.go) and performs cache deletes (deletes.go). It is a
+// mirror servers (fills.go, over the peer clients of peer.go) and performs cache deletes (deletes.go). It is a
 // transfer.Consumer.
 package serve
 

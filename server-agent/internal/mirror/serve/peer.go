@@ -7,12 +7,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"op-ai-server-agent/internal/mirror"
-	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/transfer"
 	"strconv"
 	"sync"
@@ -93,9 +91,16 @@ func serverName(ep transfer.MirrorEndpoint) string {
 	return ep.Host
 }
 
+// errNoPeerKey: the document carries no peer key, so no peer is asked.
+var errNoPeerKey = errors.New("mirror serve: no peer key")
+
 // do sends method to ep's listener at escapedPath (below the host, already
 // escaped) with the peer key and the prefill origin. h is copied first.
+// Without a peer key nothing is sent.
 func (p *peerClients) do(ctx context.Context, ep transfer.MirrorEndpoint, method, escapedPath, rawQuery string, h http.Header, peerKey string) (*http.Response, error) {
+	if peerKey == "" {
+		return nil, errNoPeerKey
+	}
 	scheme := "http"
 	if ep.TLS {
 		scheme = "https"
@@ -136,140 +141,4 @@ func (p *peerClients) closeIdle() {
 // mirrorPath is the escaped listener path of key (a path below /<source>/).
 func mirrorPath(source, key string) string {
 	return (&url.URL{Path: listenerPrefix + source + "/" + key}).EscapedPath()
-}
-
-// applyFillsLocked starts the fills not yet held. A fill is identified by
-// its run and source. Called with s.mu held.
-func (s *Service) applyFillsLocked(fills []transfer.MirrorFill) {
-	ids := make([]string, len(fills))
-	byID := map[string]transfer.MirrorFill{}
-	for i, f := range fills {
-		id := f.RunID + "\x00" + f.Source
-		ids[i] = id
-		if _, ok := byID[id]; !ok {
-			byID[id] = f
-		}
-	}
-	for _, id := range s.fills.sync(ids) {
-		f := byID[id]
-		ctx, cancel := context.WithCancel(s.ctx)
-		j := &job[transfer.MirrorFillResult]{cancel: cancel, result: transfer.MirrorFillResult{RunID: f.RunID, Source: f.Source, State: stateRunning}}
-		s.fills.byID[id] = j
-		cfg := s.cfg.Load()
-		s.goLocked(func() {
-			defer cancel()
-			s.runFill(ctx, id, j, f, cfg)
-		})
-	}
-}
-
-// runFill takes each path of f: already stored → done; else from the holder
-// through the source's adapter (so its hash checks apply); else from the
-// upstream when internet is on; else failed. Progress goes to the report.
-func (s *Service) runFill(ctx context.Context, id string, j *job[transfer.MirrorFillResult], f transfer.MirrorFill, cfg *config) {
-	res := j.result
-	update := func() {
-		s.mu.Lock()
-		s.fills.set(id, j, res)
-		s.mu.Unlock()
-	}
-	sv := cfg.sources[f.Source]
-	if sv == nil {
-		res.State, res.Code, res.Failed = stateFailed, codeSourceUnknown, len(f.Paths)
-		update()
-		return
-	}
-	var fromHolder http.Handler
-	if f.Holder.Host != "" && f.Holder.Port > 0 {
-		get := func(ctx context.Context, src mirror.Source, key string, h http.Header) (*http.Response, error) {
-			return s.peers.do(ctx, f.Holder, http.MethodGet, mirrorPath(src.Name, key), "", h, cfg.peerKey)
-		}
-		fromHolder = sv.adapter.Handler(mirror.Env{Source: sv.src, Cache: mirror.NewPeerCache(s.st, get), Origin: store.OriginPrefill})
-	}
-	for _, p := range f.Paths {
-		if ctx.Err() != nil {
-			return // the fill left the document or the service closes
-		}
-		if s.fillPath(ctx, sv, fromHolder, p) {
-			res.Done++
-		} else {
-			res.Failed++
-		}
-		update()
-	}
-	res.State = stateDone
-	update()
-}
-
-// fillPath stores one path of sv and reports whether it is stored.
-func (s *Service) fillPath(ctx context.Context, sv *served, fromHolder http.Handler, p string) bool {
-	if s.stored(sv.src.Name, p) {
-		return true
-	}
-	if fromHolder != nil && s.fetchThrough(ctx, fromHolder, p) && s.stored(sv.src.Name, p) {
-		return true
-	}
-	return s.effectiveInternet() && s.fetchThrough(ctx, sv.prefill, p) && s.stored(sv.src.Name, p)
-}
-
-// stored reports whether key is in the store, marking it prefill (a fill is
-// part of a prefill run).
-func (s *Service) stored(source, key string) bool {
-	if _, ok := s.st.Lookup(source, key); !ok {
-		return false
-	}
-	if err := s.st.MarkOrigin(source, key, store.OriginPrefill); err != nil && !errors.Is(err, store.ErrNotFound) {
-		s.log.Debug("mirror: marking a filled entry as prefill failed", "source", source, "error", err)
-	}
-	return true
-}
-
-// fetchThrough runs a GET of path on an adapter handler, discarding the
-// body, and reports whether it answered 200 in full. A handler that aborts
-// (a hash mismatch after the first byte) or panics is a failure.
-func (s *Service) fetchThrough(ctx context.Context, h http.Handler, path string) (ok bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, (&url.URL{Path: "/" + path}).EscapedPath(), http.NoBody)
-	if err != nil {
-		return false
-	}
-	w := &discardWriter{header: http.Header{}}
-	defer func() {
-		if p := recover(); p != nil {
-			if p != http.ErrAbortHandler {
-				slog.Error("mirror: adapter panicked during a fill", "panic", panicType(p))
-			}
-			ok = false
-		}
-	}()
-	h.ServeHTTP(w, req)
-	return w.status == http.StatusOK
-}
-
-func panicType(p any) string {
-	if e, ok := p.(error); ok {
-		return e.Error()
-	}
-	return "non-error panic"
-}
-
-// discardWriter is the ResponseWriter of a fill: it keeps the status and
-// drops the body.
-type discardWriter struct {
-	header http.Header
-	status int
-}
-
-func (d *discardWriter) Header() http.Header { return d.header }
-
-func (d *discardWriter) WriteHeader(code int) {
-	if d.status == 0 {
-		d.status = code
-	}
-}
-
-func (d *discardWriter) Write(b []byte) (int, error) {
-	if d.status == 0 {
-		d.status = http.StatusOK
-	}
-	return len(b), nil
 }

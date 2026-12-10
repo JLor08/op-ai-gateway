@@ -4,6 +4,7 @@
 package serve
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -168,5 +169,95 @@ func TestInternalEndpointAllFailing(t *testing.T) {
 	a := do(t, http.MethodGet, base+"remote/simple/demo/", "", nil)
 	if a.status != http.StatusBadGateway || a.code() != "mirror.upstream_failed" {
 		t.Fatalf("got %d %q", a.status, a.body)
+	}
+}
+
+// TestInternalStopWaitsForHandlers: stop returns only once a handler in
+// flight has finished, so the service never closes the store under one.
+func TestInternalStopWaitsForHandlers(t *testing.T) {
+	arrived, release := make(chan struct{}), make(chan struct{})
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(arrived)
+		<-release
+		_, _ = w.Write([]byte("late"))
+	}))
+	defer peer.Close()
+	releasePeer := sync.OnceFunc(func() { close(release) })
+	defer releasePeer() // runs before peer.Close, also when the test fails
+	e := newSvc(t, func(o *Options) { o.PeerTLS = peerTLS(peer) })
+	e.s.Apply(docOf(section(true)))
+	base, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "remote", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "peer", true)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	type result struct {
+		status int
+		body   string
+		err    error
+	}
+	got := make(chan result, 1)
+	go func() {
+		resp, err := http.Get(base + "remote/simple/demo/")
+		if err != nil {
+			got <- result{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		got <- result{resp.StatusCode, string(b), err}
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request never reached the peer")
+	}
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("stop returned while a handler was running")
+	case <-time.After(300 * time.Millisecond):
+	}
+	releasePeer()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stop never returned")
+	}
+	if r := <-got; r.err != nil || r.status != 200 || r.body != "late" {
+		t.Fatalf("in-flight answer: %+v", r)
+	}
+}
+
+// TestInternalProxyWithoutPeerKey: without a peer key no peer is asked and
+// the answer is a local 502.
+func TestInternalProxyWithoutPeerKey(t *testing.T) {
+	var asked sync.Mutex
+	n := 0
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Lock()
+		n++
+		asked.Unlock()
+		_, _ = w.Write([]byte("page"))
+	}))
+	defer peer.Close()
+	e := newSvc(t, func(o *Options) { o.PeerTLS = peerTLS(peer) })
+	m := section(true)
+	m.PeerKey = ""
+	e.s.Apply(docOf(m))
+	base, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "remote", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "peer", true)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	a := do(t, http.MethodGet, base+"remote/simple/demo/", "", nil)
+	if a.status != http.StatusBadGateway || a.code() != "mirror.upstream_failed" {
+		t.Fatalf("got %d %q", a.status, a.body)
+	}
+	asked.Lock()
+	defer asked.Unlock()
+	if n != 0 {
+		t.Fatalf("peer asked %d times without a peer key", n)
 	}
 }

@@ -810,6 +810,8 @@ func TestPeerCacheTakesKeysFromThePeer(t *testing.T) {
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(page)), Header: http.Header{"Content-Type": {"application/vnd.pypi.simple.v1+json"}}}, nil
 		case "files/broken.whl":
 			return &http.Response{StatusCode: 503, Body: http.NoBody, Header: http.Header{}}, nil
+		case "files/offline.whl":
+			return &http.Response{StatusCode: 404, Body: http.NoBody, Header: http.Header{http.CanonicalHeaderKey(HeaderMirror): {MissOffline}}}, nil
 		}
 		return &http.Response{StatusCode: 404, Body: http.NoBody, Header: http.Header{}}, nil
 	}
@@ -818,7 +820,7 @@ func TestPeerCacheTakesKeysFromThePeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	c := NewPeerCache(st, get)
+	c := NewPeerCache(st, get, false)
 	ctx := context.Background()
 	src := testSource()
 
@@ -862,6 +864,9 @@ func TestPeerCacheTakesKeysFromThePeer(t *testing.T) {
 	if _, err := c.Artifact(ctx, src, "files/broken.whl", "", sum(data), store.OriginPrefill); !errors.Is(err, ErrUpstream) {
 		t.Fatalf("peer 503 = %v, want ErrUpstream", err)
 	}
+	if _, err := c.Artifact(ctx, src, "files/offline.whl", "", sum(data), store.OriginPrefill); !errors.Is(err, ErrMissOffline) {
+		t.Fatalf("peer miss offline = %v, want ErrMissOffline", err)
+	}
 	mu.Lock()
 	fail = errors.New("connection refused")
 	mu.Unlock()
@@ -871,8 +876,59 @@ func TestPeerCacheTakesKeysFromThePeer(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{"pypi files/a-1.0.whl ", "pypi files/bad.whl ", "pypi simple/a/ x/y", "pypi files/broken.whl ", "pypi files/gone.whl "}
+	want := []string{"pypi files/a-1.0.whl ", "pypi files/bad.whl ", "pypi simple/a/ x/y", "pypi files/broken.whl ", "pypi files/offline.whl ", "pypi files/gone.whl "}
 	if strings.Join(keys, "|") != strings.Join(want, "|") {
 		t.Fatalf("peer requests = %q, want %q", keys, want)
+	}
+}
+
+// TestPeerCacheRefusesUnverifiedArtifacts: a peer cache never takes an
+// artifact without a hash to check it against; the peer is not asked.
+func TestPeerCacheRefusesUnverifiedArtifacts(t *testing.T) {
+	var asked atomic.Int32
+	get := func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		asked.Add(1)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("x")), Header: http.Header{}}, nil
+	}
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = NewPeerCache(st, get, false).Artifact(context.Background(), testSource(), "files/a.whl", "", "", store.OriginPrefill)
+	if !errors.Is(err, ErrIntegrityUnknown) || asked.Load() != 0 {
+		t.Fatalf("err = %v, peer asked %d times", err, asked.Load())
+	}
+	if _, ok := st.Lookup("pypi", "files/a.whl"); ok {
+		t.Fatal("stored")
+	}
+}
+
+// TestPeerCacheRefetchMeta: a fresh stored page is read locally by a plain
+// peer cache and re-taken from the peer by a refetching one.
+func TestPeerCacheRefetchMeta(t *testing.T) {
+	var asked atomic.Int32
+	get := func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		n := asked.Add(1)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("page " + strconv.Itoa(int(n)))), Header: http.Header{}}, nil
+	}
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx, src := context.Background(), testSource()
+	plain := NewPeerCache(st, get, false)
+	for range 2 {
+		if _, body, err := plain.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 1" {
+			t.Fatalf("plain: %q %v", body, err)
+		}
+	}
+	refetch := NewPeerCache(st, get, true)
+	if _, body, err := refetch.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 2" {
+		t.Fatalf("refetch: %q %v", body, err)
+	}
+	if _, body, _ := plain.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); string(body) != "page 2" || asked.Load() != 2 {
+		t.Fatalf("stored after refetch: %q, asked %d", body, asked.Load())
 	}
 }

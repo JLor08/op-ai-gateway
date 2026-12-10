@@ -52,6 +52,8 @@ type Cache struct {
 	// peer, when set, replaces the upstream: every key is taken from
 	// another mirror server (NewPeerCache).
 	peer PeerFunc
+	// refetchMeta makes every metadata read fetch (peer caches only).
+	refetchMeta bool
 	// commitHook, when set (tests), runs just before an artifact commit.
 	commitHook func(key string)
 
@@ -107,15 +109,20 @@ type PeerFunc func(ctx context.Context, src Source, key string, h http.Header) (
 // NewPeerCache returns a cache over st that takes every key from another
 // mirror server through get instead of from src's upstream; it serves fills.
 // The adapter runs unchanged on it, so artifacts are verified against the
-// hash the adapter finds, as on any fetch. Metadata is stored as the peer
-// served it -- already in its final, page-relative form -- so the adapter's
-// transform is not run on it. Effective internet does not apply: the peer
-// is not the internet. A peer cache shares the store, not the flights, of
-// the store's main cache; a race costs at most one duplicate fetch (the
-// first artifact commit wins, a later meta commit replaces the page).
-func NewPeerCache(st *store.Store, get PeerFunc) *Cache {
+// hash the adapter finds, as on any fetch; an artifact without a hash is
+// refused (ErrIntegrityUnknown), so peer bytes are always verified.
+// Metadata is stored as the peer served it -- already in its final,
+// page-relative form -- so the adapter's transform is not run on it. With
+// refetchMeta, every metadata read goes to the peer whatever the stored
+// copy's age (the peer may list what a fresh local copy does not yet). A
+// peer's miss offline (X-OP-Mirror: miss-offline) is a miss offline here.
+// Effective internet does not apply: the peer is not the internet. A peer
+// cache shares the store, not the flights, of the store's main cache; a race
+// costs at most one duplicate fetch (the first artifact commit wins, a later
+// meta commit replaces the page).
+func NewPeerCache(st *store.Store, get PeerFunc, refetchMeta bool) *Cache {
 	c := NewCache(st, NewFetcher(FetcherOptions{}))
-	c.peer = get
+	c.peer, c.refetchMeta = get, refetchMeta
 	return c
 }
 
@@ -136,18 +143,27 @@ func (c *Cache) get(ctx context.Context, src Source, key, upstreamURL string, h 
 		_ = resp.Body.Close()
 		return nil, &StatusError{Status: resp.StatusCode}
 	}
+	if resp.Header.Get(HeaderMirror) == MissOffline {
+		// The peer's miss offline is ours too (not "not found").
+		_ = resp.Body.Close()
+		return nil, ErrOffline
+	}
 	return resp, nil
 }
 
 // Artifact returns the artifact stored under key, fetching it from
 // upstreamURL on a miss and verifying it against expectSHA256 ("" = no
-// check). Concurrent misses share one fetch; every caller streams the bytes
-// as they arrive. When the check fails, every open stream's final Read
+// check; a peer cache refuses it with ErrIntegrityUnknown). Concurrent
+// misses share one fetch; every caller streams the bytes as they arrive.
+// When the check fails, every open stream's final Read
 // returns the error. The download runs under its own context and is
 // cancelled only when no stream of it remains. ctx bounds the wait for the
 // upstream answer and the reads of a stream that follows a download in
 // flight. The caller must Close the stream.
 func (c *Cache) Artifact(ctx context.Context, src Source, key, upstreamURL, expectSHA256 string, origin store.Origin) (Stream, error) {
+	if c.peer != nil && expectSHA256 == "" {
+		return nil, ErrIntegrityUnknown
+	}
 	k := flightKey{src.Name, key}
 	for attempt := 0; ; attempt++ {
 		if s, ok := c.openHit(src.Name, key); ok {
@@ -389,7 +405,7 @@ func (c *Cache) meta(ctx context.Context, src Source, key, upstreamURL string, h
 	k := flightKey{src.Name, key}
 	for attempt := 0; ; attempt++ {
 		old, stale, haveOld := c.storedMeta(src.Name, key)
-		if haveOld && c.Fresh(old, ttl) {
+		if haveOld && c.Fresh(old, ttl) && !c.refetchMeta {
 			return old, stale, nil
 		}
 		c.mu.Lock()
@@ -398,7 +414,7 @@ func (c *Cache) meta(ctx context.Context, src Source, key, upstreamURL string, h
 			// A shared refresh may have stored a fresh copy since the read:
 			// look again (outside the lock) before fetching anew.
 			c.mu.Unlock()
-			if e, ok := c.st.Lookup(src.Name, key); ok && c.Fresh(e, ttl) {
+			if e, ok := c.st.Lookup(src.Name, key); ok && c.Fresh(e, ttl) && !c.refetchMeta {
 				continue
 			}
 			c.mu.Lock()

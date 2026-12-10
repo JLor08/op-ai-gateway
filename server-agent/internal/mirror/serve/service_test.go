@@ -21,6 +21,7 @@ import (
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +42,11 @@ var wheels = map[string][]byte{
 	"1.1": []byte("wheel 1.1 bytes"),
 	"1.2": []byte("wheel 1.2 bytes"),
 	"1.3": []byte("wheel 1.3 bytes"),
+	"2.0": []byte("wheel 2.0 bytes"), // listed only on the holder's newer page
 }
+
+// upstreamVersions are the versions the upstream page lists.
+var upstreamVersions = []string{"1.0", "1.1", "1.2", "1.3"}
 
 func hexSum(b []byte) string {
 	s := sha256.Sum256(b)
@@ -56,7 +61,10 @@ func wheelPath(v string) string {
 }
 
 // upstreamPage is the fake index's PEP 691 page for the project.
-func upstreamPage() []byte {
+func upstreamPage() []byte { return pageFor(upstreamVersions) }
+
+// pageFor is an upstream-form page listing versions.
+func pageFor(versions []string) []byte {
 	type file struct {
 		Filename string            `json:"filename"`
 		URL      string            `json:"url"`
@@ -67,7 +75,7 @@ func upstreamPage() []byte {
 		Name  string            `json:"name"`
 		Files []file            `json:"files"`
 	}{Meta: map[string]string{"api-version": "1.0"}, Name: project}
-	for _, v := range []string{"1.0", "1.1", "1.2", "1.3"} {
+	for _, v := range versions {
 		page.Files = append(page.Files, file{
 			Filename: wheelName(v),
 			URL:      "https://files.example.com/packages/" + wheelName(v),
@@ -375,33 +383,48 @@ func TestPrefillOriginOnlyForStorageKeys(t *testing.T) {
 }
 
 // fakeHolder is another mirror server's listener: it serves the project
-// page in its stored (rewritten) form, wheel 1.0 intact, wheel 1.1 with
-// the wrong bytes and everything else as a miss offline.
+// page in its stored (rewritten) form, listing 2.0 as well, wheels 1.0 and
+// 2.0 intact, wheel 1.1 with the wrong bytes and everything else as a miss
+// offline. A non-nil gate holds the first page answer until it is closed.
 type fakeHolder struct {
-	srv *httptest.Server
+	srv  *httptest.Server
+	gate chan struct{}
+	// pageAsked is closed when the first page request arrives.
+	pageAsked chan struct{}
 
-	mu      sync.Mutex
-	auth    map[string]bool
-	origins map[string]bool
-	paths   []string
+	mu         sync.Mutex
+	auth       map[string]bool
+	authByPath map[string]string
+	origins    map[string]bool
+	paths      []string
+	pageOnce   sync.Once
 }
 
 func newFakeHolder(t *testing.T) *fakeHolder {
 	t.Helper()
-	h := &fakeHolder{auth: map[string]bool{}, origins: map[string]bool{}}
-	page := bytes.ReplaceAll(upstreamPage(), []byte("https://files.example.com/"), []byte("../../files/demo/files.example.com/"))
+	h := &fakeHolder{auth: map[string]bool{}, authByPath: map[string]string{}, origins: map[string]bool{}, pageAsked: make(chan struct{})}
+	page := bytes.ReplaceAll(pageFor(append(slices.Clone(upstreamVersions), "2.0")), []byte("https://files.example.com/"), []byte("../../files/demo/files.example.com/"))
 	h.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		h.auth[r.Header.Get("Authorization")] = true
+		h.authByPath[r.URL.Path] = r.Header.Get("Authorization")
 		h.origins[r.Header.Get(mirror.HeaderOrigin)] = true
 		h.paths = append(h.paths, r.URL.Path)
+		gate := h.gate
 		h.mu.Unlock()
 		switch r.URL.Path {
 		case "/v1/mirror/pypi/simple/demo/":
+			first := false
+			h.pageOnce.Do(func() { first = true; close(h.pageAsked) })
+			if first && gate != nil {
+				<-gate
+			}
 			w.Header().Set("Content-Type", "application/vnd.pypi.simple.v1+json")
 			_, _ = w.Write(page)
 		case "/v1/mirror/pypi/" + wheelPath("1.0"):
 			_, _ = w.Write(wheels["1.0"])
+		case "/v1/mirror/pypi/" + wheelPath("2.0"):
+			_, _ = w.Write(wheels["2.0"])
 		case "/v1/mirror/pypi/" + wheelPath("1.1"):
 			_, _ = w.Write([]byte("tampered bytes!"))
 		default:
@@ -747,5 +770,96 @@ func TestNewRejectsBadOptions(t *testing.T) {
 	}
 	if _, err := New(Options{Dir: t.TempDir(), Adapters: []mirror.Adapter{pypi.New(), pypi.New()}}); err == nil {
 		t.Fatal("duplicate adapter type accepted")
+	}
+}
+
+func (h *fakeHolder) requests() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.paths)
+}
+
+// TestFillRetakesPageFromHolder: a fresh local page that predates a file
+// the holder lists does not fail the path; the page is re-taken from the
+// holder once.
+func TestFillRetakesPageFromHolder(t *testing.T) {
+	holder := newFakeHolder(t)
+	e := newSvc(t, func(o *Options) { o.PeerTLS = peerTLS(holder.srv) })
+	e.s.Apply(docOf(section(true)))
+	// The local page is fresh and does not list 2.0 (nor does upstream).
+	if a := e.get(t, "pypi/simple/demo/", aiKey); a.status != 200 || bytes.Contains(a.body, []byte(wheelName("2.0"))) {
+		t.Fatalf("local page: %d", a.status)
+	}
+	m := section(true)
+	m.Fills = []transfer.MirrorFill{{RunID: "run-1", Source: "pypi", Holder: holder.endpoint(t, "holder-1"), Paths: []string{wheelPath("2.0")}}}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, fillDone("run-1"))
+	if f := fillOf(r, "run-1"); f.State != "done" || f.Done != 1 || f.Failed != 0 {
+		t.Fatalf("fill result %+v", f)
+	}
+	if ent, ok := e.s.st.Lookup("pypi", wheelPath("2.0")); !ok || ent.SHA256 != hexSum(wheels["2.0"]) {
+		t.Fatalf("entry %+v %v", ent, ok)
+	}
+	want := []string{"/v1/mirror/pypi/simple/demo/", "/v1/mirror/pypi/" + wheelPath("2.0")}
+	if got := holder.requests(); !slices.Equal(got, want) {
+		t.Fatalf("holder requests %q, want %q", got, want)
+	}
+}
+
+// TestFillReadsPeerKeyPerRequest: a peer key rotated while a fill runs is
+// used from the next holder request on.
+func TestFillReadsPeerKeyPerRequest(t *testing.T) {
+	holder := newFakeHolder(t)
+	holder.gate = make(chan struct{})
+	e := newSvc(t, func(o *Options) { o.PeerTLS = peerTLS(holder.srv) })
+	m := section(false)
+	m.Fills = []transfer.MirrorFill{{RunID: "run-1", Source: "pypi", Holder: holder.endpoint(t, "holder-1"), Paths: []string{wheelPath("1.0")}}}
+	e.s.Apply(docOf(m))
+	select {
+	case <-holder.pageAsked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the holder was never asked")
+	}
+	m.PeerKey = "rotated-peer-key"
+	e.s.Apply(docOf(m))
+	close(holder.gate)
+	r := waitReport(t, e.s, fillDone("run-1"))
+	if f := fillOf(r, "run-1"); f.Done != 1 {
+		t.Fatalf("fill result %+v", f)
+	}
+	holder.mu.Lock()
+	defer holder.mu.Unlock()
+	if got := holder.authByPath["/v1/mirror/pypi/simple/demo/"]; got != "Bearer "+peerSecret {
+		t.Errorf("page asked with %q", got)
+	}
+	if got := holder.authByPath["/v1/mirror/pypi/"+wheelPath("1.0")]; got != "Bearer rotated-peer-key" {
+		t.Errorf("wheel asked with %q, want the rotated key", got)
+	}
+}
+
+// TestFillWithoutPeerKeySkipsHolder: without a peer key the holder is never
+// asked (no empty bearer); online the path comes from upstream, offline it
+// fails.
+func TestFillWithoutPeerKeySkipsHolder(t *testing.T) {
+	holder := newFakeHolder(t)
+	e := newSvc(t, func(o *Options) { o.PeerTLS = peerTLS(holder.srv) })
+	m := section(true)
+	m.PeerKey = ""
+	m.Fills = []transfer.MirrorFill{{RunID: "run-1", Source: "pypi", Holder: holder.endpoint(t, "holder-1"), Paths: []string{wheelPath("1.0")}}}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, fillDone("run-1"))
+	if f := fillOf(r, "run-1"); f.Done != 1 {
+		t.Fatalf("online fill result %+v", f)
+	}
+	m = section(false)
+	m.PeerKey = ""
+	m.Fills = []transfer.MirrorFill{{RunID: "run-2", Source: "pypi", Holder: holder.endpoint(t, "holder-1"), Paths: []string{wheelPath("1.1")}}}
+	e.s.Apply(docOf(m))
+	r = waitReport(t, e.s, fillDone("run-2"))
+	if f := fillOf(r, "run-2"); f.Failed != 1 {
+		t.Fatalf("offline fill result %+v", f)
+	}
+	if got := holder.requests(); len(got) != 0 {
+		t.Fatalf("holder asked without a peer key: %q", got)
 	}
 }
