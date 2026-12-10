@@ -269,6 +269,64 @@ func (s *Service) authorizeMirrorRead(ctx context.Context, p auth.Token) error {
 	return ErrPrincipalForbidden
 }
 
+// mirrorServerView names the servers a mirror read may show. System scope
+// sees every server; anyone else only the servers they may view
+// (authorizeServerView, or a storage server visible to them, the storage
+// catalog's rule), so a manager of one storage server learns neither the ids
+// nor the names of servers they cannot see (the portal's no-leak rule).
+type mirrorServerView struct {
+	names   map[string]string
+	visible func(id string) bool
+}
+
+// shows reports whether the caller may see server id.
+func (v mirrorServerView) shows(id string) bool { return v.visible(id) }
+
+// ref returns the id and name to show for server id: both blank for a server
+// the caller may not see.
+func (v mirrorServerView) ref(id string) (string, string) {
+	if id == "" || !v.visible(id) {
+		return "", ""
+	}
+	return id, v.names[id]
+}
+
+// allServersView shows every server under its name (system scope, and the
+// write paths, which are system scope only).
+func allServersView(names map[string]string) mirrorServerView {
+	return mirrorServerView{names: names, visible: func(string) bool { return true }}
+}
+
+// mirrorServerViewOf builds p's view over names. A non-system caller's
+// visibility is decided per server on first use and remembered for the call;
+// an access read that fails hides the server (fail closed).
+func (s *Service) mirrorServerViewOf(ctx context.Context, p auth.Token, names map[string]string) (mirrorServerView, error) {
+	if isSystem(p) {
+		return allServersView(names), nil
+	}
+	storageVisible, err := s.StorageVisibleServerIDs(ctx, p)
+	if err != nil {
+		return mirrorServerView{}, err
+	}
+	memo := map[string]bool{}
+	visible := func(id string) bool {
+		if v, ok := memo[id]; ok {
+			return v
+		}
+		v := storageVisible[id]
+		if !v {
+			_, err := s.authorizeServerView(ctx, p, id)
+			if err != nil && !errors.Is(err, ErrServerNotFound) {
+				slog.Warn("mirror: server access read failed; hiding the server", "server_id", id, "err", err)
+			}
+			v = err == nil
+		}
+		memo[id] = v
+		return v
+	}
+	return mirrorServerView{names: names, visible: visible}, nil
+}
+
 // mirrorState is one read of the mirror's persisted desired state.
 type mirrorState struct {
 	sources    []routing.MirrorSource
@@ -769,12 +827,14 @@ func mirrorSourceConfig(src routing.MirrorSource) map[string]string {
 	return out
 }
 
-func mirrorSourceDTO(src routing.MirrorSource, st mirrorState, names map[string]string) MirrorSourceDTO {
+// mirrorSourceDTO lists the servers serving src that view shows; the others
+// are left out.
+func mirrorSourceDTO(src routing.MirrorSource, st mirrorState, view mirrorServerView) MirrorSourceDTO {
 	served := []MirrorServedByDTO{}
 	for _, set := range st.settings {
 		for _, ss := range set.Sources {
-			if ss.SourceID == src.ID {
-				served = append(served, MirrorServedByDTO{ServerID: set.ServerID, Name: names[set.ServerID], Priority: ss.Priority})
+			if ss.SourceID == src.ID && view.shows(set.ServerID) {
+				served = append(served, MirrorServedByDTO{ServerID: set.ServerID, Name: view.names[set.ServerID], Priority: ss.Priority})
 			}
 		}
 	}
@@ -791,7 +851,9 @@ func mirrorSourceDTO(src routing.MirrorSource, st mirrorState, names map[string]
 	}
 }
 
-func mirrorProfileDTO(p routing.MirrorProfile, st mirrorState, names map[string]string) MirrorProfileDTO {
+// mirrorProfileDTO lists the assigned servers view shows; the others are
+// left out.
+func mirrorProfileDTO(p routing.MirrorProfile, st mirrorState, view mirrorServerView) MirrorProfileDTO {
 	dto := MirrorProfileDTO{
 		ID: p.ID, Name: p.Name, Target: p.Target, Sources: make([]MirrorProfileSourceDTO, 0, len(p.Sources)),
 		Prefill: make([]MirrorPrefillEntryDTO, 0, len(p.Prefill)), AssignedServers: []MirrorServerRefDTO{},
@@ -808,8 +870,8 @@ func mirrorProfileDTO(p routing.MirrorProfile, st mirrorState, names map[string]
 		dto.Prefill = append(dto.Prefill, MirrorPrefillEntryDTO(e))
 	}
 	for _, id := range st.identities {
-		if id.Kind == routing.MirrorIdentityAI && id.ProfileID == p.ID {
-			dto.AssignedServers = append(dto.AssignedServers, MirrorServerRefDTO{ServerID: id.ServerID, Name: names[id.ServerID]})
+		if id.Kind == routing.MirrorIdentityAI && id.ProfileID == p.ID && view.shows(id.ServerID) {
+			dto.AssignedServers = append(dto.AssignedServers, MirrorServerRefDTO{ServerID: id.ServerID, Name: view.names[id.ServerID]})
 		}
 	}
 	return dto
@@ -829,7 +891,7 @@ func (s *Service) mirrorSourceByID(ctx context.Context, id string) (MirrorSource
 	if err != nil {
 		return MirrorSourceDTO{}, err
 	}
-	return mirrorSourceDTO(src, st, names), nil
+	return mirrorSourceDTO(src, st, allServersView(names)), nil
 }
 
 // mirrorProfileByID reads one profile as a DTO.
@@ -846,7 +908,7 @@ func (s *Service) mirrorProfileByID(ctx context.Context, id string) (MirrorProfi
 	if err != nil {
 		return MirrorProfileDTO{}, err
 	}
-	return mirrorProfileDTO(p, st, names), nil
+	return mirrorProfileDTO(p, st, allServersView(names)), nil
 }
 
 // ---- service methods ----
@@ -882,9 +944,13 @@ func (s *Service) MirrorSources(ctx context.Context, p auth.Token) ([]MirrorSour
 	if err != nil {
 		return nil, err
 	}
+	view, err := s.mirrorServerViewOf(ctx, p, names)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]MirrorSourceDTO, 0, len(st.sources))
 	for _, src := range st.sources {
-		out = append(out, mirrorSourceDTO(src, st, names))
+		out = append(out, mirrorSourceDTO(src, st, view))
 	}
 	return out, nil
 }
@@ -997,9 +1063,13 @@ func (s *Service) MirrorProfiles(ctx context.Context, p auth.Token) ([]MirrorPro
 	if err != nil {
 		return nil, err
 	}
+	view, err := s.mirrorServerViewOf(ctx, p, names)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]MirrorProfileDTO, 0, len(st.profiles))
 	for _, prof := range st.profiles {
-		out = append(out, mirrorProfileDTO(prof, st, names))
+		out = append(out, mirrorProfileDTO(prof, st, view))
 	}
 	return out, nil
 }

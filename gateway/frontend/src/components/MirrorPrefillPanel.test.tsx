@@ -87,6 +87,30 @@ describe('MirrorPrefillPanel', () => {
     expect(screen.getByText(new RegExp(t.mirrorPrefillResolver('Store A')))).toBeInTheDocument();
   });
 
+  it('shows a server the caller may not see as not visible, keeping its progress', async () => {
+    const hidden = {
+      server_id: '',
+      name: '',
+      source: 'pypi',
+      holder_server_id: '',
+      paths: 5,
+      state: 'done' as const,
+      done: 5,
+      failed: 0,
+      code: '',
+    };
+    renderIt({
+      listMirrorPrefillRuns: vi.fn(async () => [
+        run({ resolver_server_id: '', resolver_name: '', fills: [hidden, { ...hidden, done: 4 }] }),
+      ]),
+      startMirrorPrefill: vi.fn(),
+    });
+    const fills = await screen.findByRole('table', { name: t.mirrorPrefillFills });
+    expect(within(fills).getAllByText(t.mirrorServerHidden)).toHaveLength(2);
+    expect(within(fills).getByText(t.mirrorPrefillFillCounts(4, 5, 0))).toBeInTheDocument();
+    expect(screen.queryByText(/aufgelöst von/)).toBeNull();
+  });
+
   it('names each result by the spec stored with it, not by the current list', async () => {
     // The profile's list was edited after the run: position 0 is now numpy.
     render(

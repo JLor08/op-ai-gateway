@@ -112,9 +112,11 @@ function RunView({ run, t }: Readonly<{ run: MirrorPrefillRun; t: Translation }>
             </TableRow>
           </TableHead>
           <TableBody>
-            {run.fills.map((f) => (
-              <TableRow key={`${f.server_id}|${f.source}`}>
-                <TableCell>{f.name || f.server_id}</TableCell>
+            {run.fills.map((f, i) => (
+              // A server the caller may not see comes with a blank id, so
+              // the position keeps the keys apart.
+              <TableRow key={`${i}|${f.server_id}|${f.source}`}>
+                <TableCell>{f.name || f.server_id || t.mirrorServerHidden}</TableCell>
                 <TableCell>{f.source}</TableCell>
                 <TableCell>{t.mirrorPrefillFillCounts(f.done, f.paths, f.failed)}</TableCell>
                 <TableCell>

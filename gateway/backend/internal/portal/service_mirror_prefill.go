@@ -276,7 +276,11 @@ func (s *Service) StartMirrorPrefill(ctx context.Context, p auth.Token, profileI
 	if err != nil {
 		return MirrorPrefillRunDTO{}, err
 	}
-	return mirrorPrefillRunDTO(run, names), nil
+	view, err := s.mirrorServerViewOf(ctx, p, names)
+	if err != nil {
+		return MirrorPrefillRunDTO{}, err
+	}
+	return mirrorPrefillRunDTO(run, view), nil
 }
 
 // startMirrorPrefillLocked records a run of prof on the chosen resolver and
@@ -409,9 +413,13 @@ func (s *Service) MirrorPrefillRuns(ctx context.Context, p auth.Token, profileID
 	if err != nil {
 		return nil, err
 	}
+	view, err := s.mirrorServerViewOf(ctx, p, names)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]MirrorPrefillRunDTO, 0, len(runs))
 	for _, run := range runs {
-		out = append(out, mirrorPrefillRunDTO(run, names))
+		out = append(out, mirrorPrefillRunDTO(run, view))
 	}
 	return out, nil
 }
@@ -424,9 +432,13 @@ func serverNamesOf(servers map[string]routing.AIServer) map[string]string {
 	return out
 }
 
-func mirrorPrefillRunDTO(run routing.MirrorPrefillRun, names map[string]string) MirrorPrefillRunDTO {
+// mirrorPrefillRunDTO blanks the id and name of every server view does not
+// show (the resolver, a fill's server and its holder); the fill's progress
+// stays.
+func mirrorPrefillRunDTO(run routing.MirrorPrefillRun, view mirrorServerView) MirrorPrefillRunDTO {
+	resolverID, resolverName := view.ref(run.ResolverServerID)
 	dto := MirrorPrefillRunDTO{
-		ID: run.ID, ProfileID: run.ProfileID, ResolverServerID: run.ResolverServerID, ResolverName: names[run.ResolverServerID],
+		ID: run.ID, ProfileID: run.ProfileID, ResolverServerID: resolverID, ResolverName: resolverName,
 		State: run.State, Code: run.Code, TriggerKind: run.TriggerKind,
 		CreatedAt: run.CreatedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt,
 		Results: make([]MirrorPrefillResultDTO, 0, len(run.Results)), Fills: make([]MirrorPrefillFillDTO, 0, len(run.Fills)),
@@ -438,8 +450,10 @@ func mirrorPrefillRunDTO(run routing.MirrorPrefillRun, names map[string]string) 
 		}
 	}
 	for _, f := range run.Fills {
+		serverID, name := view.ref(f.ServerID)
+		holderID, _ := view.ref(f.HolderServerID)
 		dto.Fills = append(dto.Fills, MirrorPrefillFillDTO{
-			ServerID: f.ServerID, Name: names[f.ServerID], Source: f.SourceName, HolderServerID: f.HolderServerID,
+			ServerID: serverID, Name: name, Source: f.SourceName, HolderServerID: holderID,
 			Paths: len(f.Paths), State: f.State, Done: f.Done, Failed: f.Failed, Code: f.Code,
 		})
 	}

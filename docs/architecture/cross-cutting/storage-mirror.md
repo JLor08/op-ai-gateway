@@ -430,6 +430,13 @@ serves sources.
 | Delete a storage server's cache | Its managers (`403 storage.manage_forbidden` for a viewer) |
 | Read an AI server's mirror | Who may view the server |
 
+The read routes show other servers only as far as the caller may view them, the portal's
+no-leak rule: for a caller without system scope, a source's `served_by` and a profile's
+`assigned_servers` leave out the servers they cannot view, and a prefill run shows such a
+resolver, fill server or fill holder with a blank id and name (the fill's progress stays; the
+portal labels it "server not visible"). A manager of one storage server thus learns nothing about
+the rest of the fleet.
+
 The portal's **Mirror** area is shown in system admin mode only. A storage server's page has a
 mirror section (settings, usage, cache delete, prefill for the profiles that include a source it
 serves); an AI server's page shows its profile, container access, per-source state, the config

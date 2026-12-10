@@ -1460,3 +1460,72 @@ func TestPrefillResultUsesTheRunSnapshot(t *testing.T) {
 	}
 	t.Fatalf("run %s gone", run.ID)
 }
+
+// TestMirrorReadsHideServersTheCallerCannotSee: a manager of one storage
+// server reads the mirror's sources, profiles and runs without learning the
+// id or name of any server they cannot view (the portal's no-leak rule);
+// system scope still sees every server.
+func TestMirrorReadsHideServersTheCallerCannotSee(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.serve(t, m.st2.ID, true, StorageMirrorSourceRequest{SourceID: a.ID, Priority: 1})
+	m.assign(t, m.both.ID, prof.ID, false)
+	m.assign(t, m.ai2.ID, prof.ID, false)
+	if err := m.e.routes.CreateMirrorPrefillRun(m.e.ctx, routing.MirrorPrefillRun{
+		ID: "mpfr_hidden", ProfileID: prof.ID, ResolverServerID: m.st2.ID, State: routing.MirrorPrefillDone,
+		TriggerKind: routing.MirrorPrefillTriggerManual, CreatedAt: m.e.now,
+		Fills: []routing.MirrorPrefillFill{
+			{ServerID: m.st.ID, SourceName: "a", HolderServerID: m.st2.ID, Paths: []string{"p"}, State: mirrorFillDone, Done: 1},
+			{ServerID: m.st2.ID, SourceName: "a", HolderServerID: m.st.ID, Paths: []string{"p"}, State: mirrorFillDone, Done: 1},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := m.e.ctx
+	sources, err := m.svc.MirrorSources(ctx, m.stCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := m.svc.MirrorProfiles(ctx, m.stCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs, err := m.svc.MirrorPrefillRuns(ctx, m.stCM, prof.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal([]any{sources, profiles, runs})
+	for _, hidden := range []string{m.st2.ID, m.ai2.ID} {
+		if strings.Contains(string(raw), hidden) {
+			t.Fatalf("storage manager learns %s: %s", hidden, raw)
+		}
+	}
+	if !slices.Equal(sources[0].ServedBy, []MirrorServedByDTO{{ServerID: m.st.ID, Name: m.st.Name}}) {
+		t.Fatalf("served_by = %+v", sources[0].ServedBy)
+	}
+	if !slices.Equal(profiles[0].AssignedServers, []MirrorServerRefDTO{{ServerID: m.both.ID, Name: m.both.Name}}) {
+		t.Fatalf("assigned = %+v", profiles[0].AssignedServers)
+	}
+	run := runs[0]
+	if run.ResolverServerID != "" || run.ResolverName != "" || len(run.Fills) != 2 {
+		t.Fatalf("run = %+v", run)
+	}
+	if f := run.Fills[0]; f.ServerID != m.st.ID || f.Name != m.st.Name || f.HolderServerID != "" || f.Done != 1 {
+		t.Fatalf("visible fill = %+v", f)
+	}
+	if f := run.Fills[1]; f.ServerID != "" || f.Name != "" || f.HolderServerID != m.st.ID || f.Done != 1 {
+		t.Fatalf("hidden fill = %+v", f)
+	}
+
+	// System scope sees every server.
+	all, err := m.svc.MirrorPrefillRuns(ctx, m.system, prof.ID)
+	if err != nil || all[0].ResolverServerID != m.st2.ID || all[0].ResolverName != m.st2.Name || all[0].Fills[1].ServerID != m.st2.ID {
+		t.Fatalf("system runs = %+v, %v", all, err)
+	}
+	sysSources, err := m.svc.MirrorSources(ctx, m.system)
+	if err != nil || len(sysSources[0].ServedBy) != 2 {
+		t.Fatalf("system sources = %+v, %v", sysSources, err)
+	}
+}
