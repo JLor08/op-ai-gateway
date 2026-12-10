@@ -2240,7 +2240,10 @@ The mirror routes ([Storage Mirror](../cross-cutting/storage-mirror.md), `portal
 and a key rotation `204`. Starting a prefill run and a cache delete answer **`202`**: the
 gateway records the work, and the agents carry it out later through their transfer documents.
 Lists answer `{"data":[…]}`, a wrong method `405 request.method_not_allowed` with `Allow`, an
-undecodable body `400 request.invalid_json`.
+undecodable body `400 request.invalid_json`. A `400 mirror.*` answer's `message` is the detail
+of the refusal: the field, the prefill entry (by index) or the reference at fault, for example
+`prefill entry 3 spec refused: direct reference`; it is built from request values only, never
+from a key. The portal shows it in parentheses after the code's label.
 
 | Status | Code | When |
 |---|---|---|

@@ -1492,3 +1492,32 @@ describe('manual runtime start and stop refusals', () => {
     );
   });
 });
+
+describe('mirror validation refusals', () => {
+  it.each([
+    'mirror.config_invalid',
+    'mirror.name_invalid',
+    'mirror.type_unknown',
+    'mirror.profile_conflict',
+    'mirror.profile_primary',
+    'mirror.profile_target_invalid',
+  ])('appends the gateway detail to the %s label', (code) => {
+    const err = new PortalApiError(400, code, 'prefill entry 3 spec refused: direct reference');
+    const key = errorLabelByCode[code];
+    expect(key).toBeDefined();
+    expect(formatPortalError(err, messages.de)).toBe(
+      `${code}: ${messages.de[key!]} (prefill entry 3 spec refused: direct reference)`,
+    );
+  });
+
+  it('keeps a mirror refusal without detail to the label', () => {
+    const err = new PortalApiError(
+      409,
+      'mirror.prefill_running',
+      'a prefill run of this profile is already active',
+    );
+    expect(formatPortalError(err, messages.en)).toBe(
+      `mirror.prefill_running: ${messages.en.errorMirrorPrefillRunning}`,
+    );
+  });
+});

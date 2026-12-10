@@ -769,6 +769,14 @@ const clusterDetailCodes: ReadonlySet<string> = new Set([
   // error, the parse error of a body that is no price list.
   'price_list.fetch_failed',
   'price_list.invalid',
+  // The mirror's validation refusals: the message names the field, the
+  // prefill entry or the reference at fault (mirrorDetailRow).
+  'mirror.config_invalid',
+  'mirror.name_invalid',
+  'mirror.type_unknown',
+  'mirror.profile_conflict',
+  'mirror.profile_primary',
+  'mirror.profile_target_invalid',
 ]);
 
 export function formatPortalError(err: unknown, t: Translation): string {

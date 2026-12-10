@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -234,5 +235,45 @@ func TestPortalMirrorBadRequests(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("%s: status = %d, want 404", path, rec.Code)
 		}
+	}
+}
+
+// TestPortalMirrorValidationDetailReachesTheBody: a 400 mirror refusal answers
+// with the service's detail (the field, the entry index, the reference), not
+// the row's generic text; a bare sentinel keeps the generic text.
+func TestPortalMirrorValidationDetailReachesTheBody(t *testing.T) {
+	cases := []struct {
+		err  error
+		code string
+		want string
+	}{
+		{fmt.Errorf("%w: prefill entry 3 spec refused: direct reference", portal.ErrMirrorConfigInvalid), "mirror.config_invalid", "prefill entry 3 spec refused: direct reference"},
+		{fmt.Errorf("%w: %w", portal.ErrMirrorProfileTargetInvalid, errors.New(`field "python_version": does not match the pattern`)), "mirror.profile_target_invalid", `field "python_version": does not match the pattern`},
+		{fmt.Errorf("%w: %q", portal.ErrMirrorNameInvalid, "v1"), "mirror.name_invalid", `"v1"`},
+		{fmt.Errorf("%w: %q", portal.ErrMirrorTypeUnknown, "apt"), "mirror.type_unknown", `"apt"`},
+		{fmt.Errorf("%w: two sources of variant group %q", portal.ErrMirrorProfileConflict, "pytorch"), "mirror.profile_conflict", `two sources of variant group "pytorch"`},
+		{fmt.Errorf("%w: 2 primary sources, want exactly one", portal.ErrMirrorProfilePrimary), "mirror.profile_primary", "2 primary sources, want exactly one"},
+		{portal.ErrMirrorConfigInvalid, "mirror.config_invalid", "the mirror configuration is invalid"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.err.Error(), func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			mirrorTestServer(&fakePortalMirror{err: tc.err}).ServeHTTP(rec, newJSONRequest(http.MethodPut, "/api/portal/mirror/profiles/mpf_1", `{"name":"p"}`))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", rec.Code)
+			}
+			var body struct {
+				Error struct {
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal: %v (%s)", err, rec.Body.String())
+			}
+			if body.Error.Code != tc.code || body.Error.Message != tc.want {
+				t.Fatalf("error = %+v, want code %q message %q", body.Error, tc.code, tc.want)
+			}
+		})
 	}
 }

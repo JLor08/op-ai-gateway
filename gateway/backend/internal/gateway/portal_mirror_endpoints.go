@@ -23,16 +23,17 @@ const (
 // is the manage gate of a cache delete (a storage viewer), with the storage
 // routes' answer. An unknown source or profile in a request body is
 // ErrMirrorConfigInvalid (400); ErrMirrorNotFound (404) is for the id in the path.
+// The 400 rows answer with the service's detail (mirrorDetailRow).
 var portalMirrorErrRows = []errRow{
 	{err: portal.ErrStorageManageForbidden, status: http.StatusForbidden, code: "storage.manage_forbidden", msg: "managing this storage server is not allowed"},
 	{err: portal.ErrMirrorNotFound, status: http.StatusNotFound, code: "mirror.not_found", msg: "mirror object not found"},
 	{err: portal.ErrMirrorNameTaken, status: http.StatusConflict, code: "mirror.name_taken", msg: "a mirror object with this name already exists"},
-	{err: portal.ErrMirrorNameInvalid, status: http.StatusBadRequest, code: "mirror.name_invalid", msg: "the name is invalid or reserved"},
-	{err: portal.ErrMirrorTypeUnknown, status: http.StatusBadRequest, code: "mirror.type_unknown", msg: "no server agent reports this source type"},
-	{err: portal.ErrMirrorConfigInvalid, status: http.StatusBadRequest, code: "mirror.config_invalid", msg: "the mirror configuration is invalid"},
-	{err: portal.ErrMirrorProfileConflict, status: http.StatusBadRequest, code: "mirror.profile_conflict", msg: "a profile holds at most one source per variant group"},
-	{err: portal.ErrMirrorProfilePrimary, status: http.StatusBadRequest, code: "mirror.profile_primary", msg: "exactly one source of the profile must be the primary index"},
-	{err: portal.ErrMirrorProfileTargetInvalid, status: http.StatusBadRequest, code: "mirror.profile_target_invalid", msg: "the profile target is invalid"},
+	mirrorDetailRow(portal.ErrMirrorNameInvalid, "mirror.name_invalid", "the name is invalid or reserved"),
+	mirrorDetailRow(portal.ErrMirrorTypeUnknown, "mirror.type_unknown", "no server agent reports this source type"),
+	mirrorDetailRow(portal.ErrMirrorConfigInvalid, "mirror.config_invalid", "the mirror configuration is invalid"),
+	mirrorDetailRow(portal.ErrMirrorProfileConflict, "mirror.profile_conflict", "a profile holds at most one source per variant group"),
+	mirrorDetailRow(portal.ErrMirrorProfilePrimary, "mirror.profile_primary", "exactly one source of the profile must be the primary index"),
+	mirrorDetailRow(portal.ErrMirrorProfileTargetInvalid, "mirror.profile_target_invalid", "the profile target is invalid"),
 	{err: portal.ErrMirrorSourceInUse, status: http.StatusConflict, code: "mirror.source_in_use", msg: "the source is still used by a profile or a storage server"},
 	{err: portal.ErrMirrorProfileInUse, status: http.StatusConflict, code: "mirror.profile_in_use", msg: "the profile is still assigned to a server"},
 	{err: portal.ErrMirrorPrefillRunning, status: http.StatusConflict, code: "mirror.prefill_running", msg: "a prefill run of this profile is already active"},
@@ -40,6 +41,21 @@ var portalMirrorErrRows = []errRow{
 	{err: portal.ErrMirrorSecretKeyRequired, status: http.StatusConflict, code: "mirror.secret_key_required", msg: "an encryption key is required to keep mirror read keys on a disk-backed store"},
 	{err: portal.ErrMirrorNotAIServer, status: http.StatusConflict, code: "mirror.not_ai_server", msg: "the server does not have the ai role"},
 	{err: portal.ErrMirrorNotStorageServer, status: http.StatusConflict, code: "mirror.not_storage_server", msg: "the server does not have the storage role"},
+}
+
+// mirrorDetailRow is a 400 row whose message is the detail the service wraps
+// around the sentinel ("<sentinel>: <detail>"): the field, the entry index or
+// the reference at fault, built from request values only (never a key). A bare
+// sentinel answers with msg.
+func mirrorDetailRow(sentinel error, code, msg string) errRow {
+	prefix := sentinel.Error() + ": "
+	return errRow{err: sentinel, status: http.StatusBadRequest, code: code, msgFn: func(err error) string {
+		text := err.Error()
+		if i := strings.Index(text, prefix); i >= 0 && len(text) > i+len(prefix) {
+			return text[i+len(prefix):]
+		}
+		return msg
+	}}
 }
 
 func writePortalMirrorError(w http.ResponseWriter, err error) {
