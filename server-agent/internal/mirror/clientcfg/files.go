@@ -73,6 +73,14 @@ func Managed(content []byte) bool { return bytes.HasPrefix(content, []byte(Marke
 // check. The agent's own file is replaced by a rename after checking that
 // it is still the file whose first line was read; a replacement in the few
 // instructions between that check and the rename is not detected.
+//
+// File identity is the device and inode number (the volume and file ID on
+// Windows). A file deleted and recreated in place may get the same number
+// again (ext4 and overlayfs reuse a freed inode at once), and no identity
+// check can tell such a file from the one before. Recreated between the
+// Lstat and the open, it is judged by its own first line, which is read
+// from the opened file; recreated after that read, the commit-time recheck
+// cannot tell either, the same limit as the window above.
 func WriteManaged(path string, content []byte) (FileState, error) {
 	if !Managed(content) {
 		return "", ErrUnmanagedContent
@@ -135,7 +143,10 @@ type current struct {
 // is read only from the very file Lstat saw: its identity is pinned at once
 // (pinFileID), the open does not follow a link and does not block on a FIFO
 // where the platform allows (openNoFollow), and the opened file must be the
-// Lstat'ed one (os.SameFile); anything else is the user's.
+// Lstat'ed one (os.SameFile); anything else is the user's. A delete and
+// recreate that reuses the inode number passes the identity check; the
+// first line is then the recreated file's own, read from the opened file,
+// so ownership is still decided by what is actually there.
 func inspect(path string, want int) (current, error) {
 	fi, err := os.Lstat(path)
 	switch {

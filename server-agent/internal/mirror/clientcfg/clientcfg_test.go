@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -351,6 +352,21 @@ func TestValidEnvEntry(t *testing.T) {
 
 func testEnvAll() []string { return append(Env(testProfile()), Env(Profile{Port: 7480})...) }
 
+// moveAside renames path out of the way instead of removing it, so its
+// inode stays in use and whatever is created at path next gets another one.
+// A removed file's inode number may be reused at once (overlayfs, ext4), and
+// then no identity check can see the swap; these tests are about identity,
+// not about inode numbers never being reused.
+func moveAside(path string) {
+	for i := 0; ; i++ {
+		aside := path + ".aside-" + strconv.Itoa(i)
+		if _, err := os.Lstat(aside); os.IsNotExist(err) {
+			_ = os.Rename(path, aside)
+			return
+		}
+	}
+}
+
 // setHook installs a test hook for one test.
 func setHook(t *testing.T, hook *func(string), fn func(string)) {
 	t.Helper()
@@ -370,7 +386,7 @@ func TestInspectReadsOnlyTheLstatedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	setHook(t, &testHookAfterLstat, func(path string) {
-		_ = os.Remove(path)
+		moveAside(path)
 		_ = os.WriteFile(path, []byte(Marker+"\nswapped\n"), 0o644)
 	})
 	if st, err := WriteManaged(p, newer); err != nil || st != StateUserOwned {
@@ -400,7 +416,7 @@ func TestInspectReadsOnlyTheLstatedFile(t *testing.T) {
 	}
 	linked := true
 	setHook(t, &testHookAfterLstat, func(path string) {
-		_ = os.Remove(path)
+		moveAside(path)
 		if os.Symlink(target, path) != nil {
 			linked = false
 		}
@@ -426,7 +442,7 @@ func TestCommitRechecksTheFile(t *testing.T) {
 	newer := PipConf(Profile{Port: 7481, PyPI: []PySource{{Name: "pypi"}}})
 	user := "[global]\nindex-url = https://example.invalid/simple/\n"
 	replaceWithUser := func(path string) {
-		_ = os.Remove(path)
+		moveAside(path)
 		_ = os.WriteFile(path, []byte(user), 0o644)
 	}
 
