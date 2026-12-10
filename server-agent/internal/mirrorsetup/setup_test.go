@@ -634,3 +634,59 @@ func TestSetupFollowsASymlinkedUVDirectory(t *testing.T) {
 	}
 	absent(t, filepath.Join(elsewhere, "state.json"))
 }
+
+// TestSetupKeepsAnOperatorLinkInPlaceOfTheCreatedDirectory: once the
+// operator replaced the /etc/uv mirror-setup created with a link to their
+// own directory, --remove leaves the link and its target alone.
+func TestSetupKeepsAnOperatorLinkInPlaceOfTheCreatedDirectory(t *testing.T) {
+	o := testOptions(t)
+	mustRun(t, o, "--system-tools")
+	theirs := rooted(o, "/srv/uv")
+	writeFile(t, filepath.Join(theirs, "uv.toml"), []byte("# theirs\n"), 0o644)
+	if err := os.Remove(rooted(o, uvTomlPath)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(rooted(o, "/etc/uv")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(theirs, rooted(o, "/etc/uv")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	out := mustRun(t, o, "--remove")
+	if !strings.Contains(out, "kept /etc/uv (no longer the directory mirror-setup created)") {
+		t.Fatalf("output %q", out)
+	}
+	if got, err := os.Readlink(rooted(o, "/etc/uv")); err != nil || got != theirs {
+		t.Fatalf("/etc/uv link = %q, %v; want it kept", got, err)
+	}
+	if got := readFile(t, filepath.Join(theirs, "uv.toml")); string(got) != "# theirs\n" {
+		t.Fatalf("link target file = %q", got)
+	}
+	absent(t, rooted(o, statePath))
+}
+
+// TestSetupToleratesADirectoryAppearingBeforeMkdir: a directory created
+// between the Lstat and the Mkdir is used, not recorded as created.
+func TestSetupToleratesADirectoryAppearingBeforeMkdir(t *testing.T) {
+	o := testOptions(t)
+	if err := os.MkdirAll(rooted(o, "/etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mkdir = func(name string, perm os.FileMode) error {
+		if filepath.Base(name) == "uv" {
+			if err := os.Mkdir(name, 0o755); err != nil {
+				return err
+			}
+			return os.ErrExist
+		}
+		return os.Mkdir(name, perm)
+	}
+	defer func() { mkdir = os.Mkdir }()
+	mustRun(t, o, "--system-tools")
+	if !clientcfg.Managed(readFile(t, rooted(o, uvTomlPath))) {
+		t.Fatal("uv.toml not written")
+	}
+	if _, has := readState(t, o)["created_dirs"]; has {
+		t.Fatal("a directory that appeared meanwhile was recorded as created")
+	}
+}

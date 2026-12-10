@@ -110,3 +110,29 @@ func TestSetupRestoredLinkKeepsItsOwner(t *testing.T) {
 		t.Fatalf("restored link owner %d:%d, want %d:%d (output %q)", a.Uid, a.Gid, b.Uid, b.Gid, out)
 	}
 }
+
+// TestSetupReportsWhyACreatedDirectoryStays: a removal failing for another
+// reason than "not empty" prints that error, not "not empty".
+func TestSetupReportsWhyACreatedDirectoryStays(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the directory permission this test relies on")
+	}
+	o := testOptions(t)
+	mustRun(t, o, "--system-tools")
+	if err := os.Remove(rooted(o, uvTomlPath)); err != nil {
+		t.Fatal(err)
+	}
+	// /etc read-only for its owner: the empty /etc/uv cannot be unlinked
+	// (and /etc/pip.conf neither, so it is dropped from the run first).
+	if err := os.Remove(rooted(o, pipConfPath)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(rooted(o, "/etc"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(rooted(o, "/etc"), 0o755) }()
+	out := mustRun(t, o, "--remove")
+	if strings.Contains(out, "not empty") || !strings.Contains(out, "kept /etc/uv: ") || !strings.Contains(out, "permission denied") {
+		t.Fatalf("output %q, want the permission error", out)
+	}
+}

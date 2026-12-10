@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -363,12 +364,33 @@ func (s *setup) restore(prev *state) error {
 // removeCreatedDirs removes the directories a run created, each only when
 // empty (a file the operator put there keeps it, and it is no longer
 // tracked).
+//
+// Only a real directory is removed: anything else there now (an operator's
+// symlink to a directory of their own, a file) is theirs and stays. Either
+// way the entry leaves the state with the restore.
 func (s *setup) removeCreatedDirs(dirs []string) {
 	for _, d := range dirs {
-		if err := os.Remove(s.abs(d)); err == nil {
+		p := s.abs(d)
+		fi, err := os.Lstat(p)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			continue
+		case err != nil:
+			s.say("kept %s: %v", d, err)
+			continue
+		case !fi.IsDir():
+			s.say("kept %s (no longer the directory mirror-setup created)", d)
+			continue
+		}
+		err = os.Remove(p)
+		switch {
+		case err == nil:
 			s.say("removed %s", d)
-		} else if !errors.Is(err, os.ErrNotExist) {
+		case errors.Is(err, os.ErrNotExist):
+		case errors.Is(err, syscall.ENOTEMPTY), errors.Is(err, os.ErrExist):
 			s.say("kept %s (not empty)", d)
+		default:
+			s.say("kept %s: %v", d, err)
 		}
 	}
 }
@@ -614,12 +636,22 @@ func (s *setup) ensureDir(hostDir string, mode os.FileMode, own bool) ([]string,
 		cur, host = filepath.Join(cur, part), host+"/"+part
 		ownTree := host == stateDir || strings.HasPrefix(host, stateDir+"/")
 		fi, err := os.Lstat(cur)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			if err := os.Mkdir(cur, mode); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			err = mkdir(cur, mode)
+			if err == nil {
+				created = append(created, host)
+				if err := os.Chmod(cur, mode); err != nil {
+					return created, err
+				}
+				continue
+			}
+			if !errors.Is(err, os.ErrExist) {
 				return created, err
 			}
-			created = append(created, host)
+			// It appeared meanwhile: not ours, judged like any existing one.
+			fi, err = os.Lstat(cur)
+		}
+		switch {
 		case err != nil:
 			return created, err
 		case fi.Mode()&os.ModeSymlink != 0 && !ownTree:
@@ -638,6 +670,10 @@ func (s *setup) ensureDir(hostDir string, mode os.FileMode, own bool) ([]string,
 	}
 	return created, nil
 }
+
+// mkdir is os.Mkdir; a test replaces it to make a directory appear between
+// the Lstat and the Mkdir.
+var mkdir = os.Mkdir
 
 // warnUnsearchable warns when a directory above the system file at hostPath
 // (below Root) is not searchable by other users: non-root pip and uv cannot
