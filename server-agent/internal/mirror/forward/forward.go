@@ -38,6 +38,8 @@ import (
 const (
 	headerMirror     = "X-OP-Mirror"
 	missOfflineValue = "miss-offline"
+	// headerMirrorBase is internal/mirror's HeaderBase (pinned by a test).
+	headerMirrorBase = "X-OP-Mirror-Base"
 )
 
 // Error codes of the forwarder's own answers (body {"code":...}).
@@ -433,6 +435,10 @@ func upstreamRequest(r *http.Request, key, name, rest string) (*http.Request, er
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
+	// The base the client reached the forwarder at, so a local handler can
+	// build links the client resolves again through the forwarder. Always
+	// set here: a client's own value never passes.
+	req.Header.Set(headerMirrorBase, "http://"+r.Host+"/"+name+"/")
 	return req, nil
 }
 

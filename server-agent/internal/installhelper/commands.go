@@ -27,9 +27,10 @@ const maxScriptTimeout = 24 * time.Hour
 
 // helperFeatures are what this helper can do beyond its protocol, as version
 // lists them: mirror_env (run-script accepts the clientcfg.EnvNames entries)
-// and mirror_config (the mirror-config command). The Windows agent uses a
+// and mirror_config (the mirror-config command); mirror_env_hf extends
+// mirror_env to the Hugging Face and files names. The Windows agent uses a
 // feature only with a helper that lists it.
-var helperFeatures = []string{"mirror_env", "mirror_config"}
+var helperFeatures = []string{"mirror_env", "mirror_config", "mirror_env_hf"}
 
 // cmdVersion answers {"protocol":1,"platform":"<pkgfmt.HostPlatform>",
 // "features":[...]}.
