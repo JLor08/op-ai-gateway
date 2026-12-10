@@ -936,8 +936,12 @@ func (s *Service) finishStorageJobStore(ctx context.Context, job routing.Storage
 // chunk for StorageUploadIdleTimeout (upload.expired). lastReport answers the
 // gateway's newest report time of a job. A failing job does not stop the sweep.
 // It then releases the queued jobs of every server that has one and drops the
-// expired Hugging Face listings.
+// expired Hugging Face listings. The same tick reconciles the mirror's prefill
+// work (reconcileMirrorPrefill), so a run, fill or cache delete whose agent
+// never reports again ends within a tick of its stall window, also when the
+// job listing fails.
 func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastReport func(jobID string) (time.Time, bool)) {
+	defer s.reconcileMirrorPrefill(ctx)
 	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
 		slog.Error("storage sweep: listing active jobs failed", "err", err)

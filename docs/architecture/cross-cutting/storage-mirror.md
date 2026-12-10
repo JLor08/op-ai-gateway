@@ -367,10 +367,13 @@ holder does not have count as the fill's failures, and the next run fills them a
 **States and codes.** A run moves `queued → resolving → filling → done | failed`. Codes:
 `mirror.resolver_lost` (the resolver lost eligibility), `mirror.prefill_too_large` (more than
 20 000 paths, or more than 512 KiB of encoded artifacts), `mirror.prefill_superseded`,
-`mirror.prefill_failed`, `mirror.not_found`. A fill fails with `mirror.prefill_stalled` after
-6 h without progress, and with `mirror.source_unknown` at once when its server loses the storage
-role or is known to lack `mirror_serve`. The gateway reconciles prefill work on mirror config
-writes, reports, capability changes and declaration flips; there is no timer.
+`mirror.prefill_stalled` (a queued or resolving run without progress for 6 h, or a filling run
+whose last open fills all stalled), `mirror.prefill_failed`, `mirror.not_found`. A fill fails
+with `mirror.prefill_stalled` after 6 h without progress, and with `mirror.source_unknown` at once
+when its server loses the storage role or is known to lack `mirror_serve`. The gateway reconciles
+prefill work and cache deletes on mirror config writes, reports, capability changes and
+declaration flips, and on the storage sweeper's tick (every 30 s), so stalled work ends within a
+tick of its 6 h window even when no agent reports again.
 `GET .../prefill-runs` lists the last 20 runs.
 
 ## 10. Endpoints and the network path

@@ -599,6 +599,22 @@ func TestTargetOrSourceChangeRestartsRun(t *testing.T) {
 	}
 }
 
+// TestStorageSweepEndsStalledMirrorWork: the storage sweeper's tick
+// reconciles prefill work, so a run whose resolver never reports again fails
+// stalled within a tick, without any other event.
+func TestStorageSweepEndsStalledMirrorWork(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.start(t, prof.ID)
+	m.advance(mirrorPrefillStallAfter + time.Minute)
+	m.svc.SweepStorageJobs(m.e.ctx, m.tick, func(string) (time.Time, bool) { return time.Time{}, false })
+	if cur := m.latest(t, prof.ID); cur.State != routing.MirrorPrefillFailed || cur.Code != mirrorCodePrefillStalled {
+		t.Fatalf("after a sweep: run = %+v", cur)
+	}
+}
+
 func TestPrefillResolverLost(t *testing.T) {
 	m := newPrefillFixture(t)
 	a := m.source(t, "a", "https://a.example.test/simple", "")

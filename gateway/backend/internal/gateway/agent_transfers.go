@@ -244,8 +244,9 @@ const (
 // caller runs it in its own goroutine.
 func (s *Server) StartStorageSweeper(ctx context.Context) { s.runStorageSweeper(ctx) }
 
-// runStorageSweeper fails the storage jobs whose agent went silent
-// (portal.Service.SweepStorageJobs) every storageSweepInterval.
+// runStorageSweeper fails the storage jobs whose agent went silent and ends
+// stalled mirror prefill work (portal.Service.SweepStorageJobs) every
+// storageSweepInterval.
 func (s *Server) runStorageSweeper(ctx context.Context) {
 	ticker := time.NewTicker(storageSweepInterval)
 	defer ticker.Stop()
