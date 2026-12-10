@@ -828,6 +828,7 @@ func TestScriptEnvWithMirror(t *testing.T) {
 func TestScriptEnvDropsForeignNames(t *testing.T) {
 	mirror := append([]string{
 		"PATH=/evil", "HOME=/evil", "LD_PRELOAD=/evil.so", "OP_AGENT_TOKEN=x", "no-equals-sign", "=x",
+		"OP_MIRROR_CA_FILE=/etc/ssl/evil.pem", // always empty: a value is dropped, the later empty one kept
 	}, mirrorEnvFixture()...)
 	mirror = append(mirror, "PIP_INDEX_URL=http://second.invalid/", "pip_index_url=http://lower.invalid/")
 	got := ScriptEnv("/d", "n", "v", "p", mirror)

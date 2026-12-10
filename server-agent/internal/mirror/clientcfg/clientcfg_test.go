@@ -4,6 +4,7 @@
 package clientcfg
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -190,6 +191,8 @@ func TestUserConfigRespectsOwnership(t *testing.T) {
 		"[global]\n" + Marker + "\n",
 		" " + Marker + "\n",
 		Marker + " extra\n",
+		Marker, // the marker without its newline is not the marker line
+		Marker + "\r\n",
 		"",
 	} {
 		f := filepath.Join(dir, "variant"+string(rune('a'+i)))
@@ -261,5 +264,212 @@ func assertMode(t *testing.T, p string, want os.FileMode) {
 	}
 	if got := fi.Mode().Perm(); got != want {
 		t.Errorf("mode of %s = %o, want %o", filepath.Base(p), got, want)
+	}
+}
+
+func TestWriteManagedRefusesUnmanagedContent(t *testing.T) {
+	dir := t.TempDir()
+	absent := filepath.Join(dir, "absent.conf")
+	own := filepath.Join(dir, "own.conf")
+	ownBytes := PipConf(testProfile())
+	if err := os.WriteFile(own, ownBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, content := range [][]byte{nil, {}, []byte("[global]\n"), []byte(Marker), []byte(" " + Marker + "\n")} {
+		for _, p := range []string{absent, own} {
+			st, err := WriteManaged(p, content)
+			if !errors.Is(err, ErrUnmanagedContent) || st != "" {
+				t.Errorf("WriteManaged(%s, %q) = %q, %v; want ErrUnmanagedContent", filepath.Base(p), content, st, err)
+			}
+		}
+	}
+	if _, err := os.Lstat(absent); !os.IsNotExist(err) {
+		t.Fatalf("an unmanaged write created the file: %v", err)
+	}
+	if got := readFile(t, own); got != string(ownBytes) {
+		t.Fatalf("an unmanaged write changed the agent's file: %q", got)
+	}
+	if !Managed([]byte(Marker+"\n")) || Managed([]byte(Marker)) {
+		t.Fatal("Managed does not require the marker line with its newline")
+	}
+}
+
+func TestValidSourceName(t *testing.T) {
+	for _, ok := range []string{"pypi", "pytorch-cu128", "a", "0", "a-", strings.Repeat("a", 32)} {
+		if !ValidSourceName(ok) {
+			t.Errorf("ValidSourceName(%q) = false", ok)
+		}
+	}
+	for _, bad := range []string{"", "-a", "A", "py pi", "a\nb", "a/b", "a_b", "a.b", "é", strings.Repeat("a", 33), "v1", "r", "files"} {
+		if ValidSourceName(bad) {
+			t.Errorf("ValidSourceName(%q) = true", bad)
+		}
+	}
+}
+
+func TestInvalidSourceNamesAreSkipped(t *testing.T) {
+	p := Profile{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{
+		{Name: "evil\nindex-url = http://attacker.invalid/", Primary: true},
+		{Name: "pypi"},
+		{Name: "two words"},
+		{Name: "files"},
+		{Name: "extra"},
+	}}
+	want := Profile{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{{Name: "pypi"}, {Name: "extra"}}}
+	if got, w := Env(p), Env(want); !slices.Equal(got, w) {
+		t.Errorf("Env = %v, want %v", got, w)
+	}
+	if got, w := string(PipConf(p)), string(PipConf(want)); got != w {
+		t.Errorf("PipConf =\n%s\nwant\n%s", got, w)
+	}
+	if got, w := string(UVToml(p)), string(UVToml(want)); got != w {
+		t.Errorf("UVToml =\n%s\nwant\n%s", got, w)
+	}
+	none := Profile{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{{Name: "Bad", Primary: true}}}
+	if got := Env(none); !slices.Equal(got, Env(Profile{Host: "127.0.0.1", Port: 7480})) || PipConf(none) != nil || UVToml(none) != nil {
+		t.Errorf("a profile of invalid sources is not treated as having none: %v", got)
+	}
+}
+
+func TestValidEnvEntry(t *testing.T) {
+	for _, kv := range testEnvAll() {
+		if _, ok := ValidEnvEntry(kv); !ok {
+			t.Errorf("ValidEnvEntry(%q) = false for an Env entry", kv)
+		}
+	}
+	for _, kv := range []string{
+		"OP_MIRROR_CA_FILE=/etc/ssl/evil.pem", "PATH=/x", "pip_index_url=http://a/", "PIP_INDEX_URL", "PIP_INDEX_URL=a\x00b", "=x",
+	} {
+		if _, ok := ValidEnvEntry(kv); ok {
+			t.Errorf("ValidEnvEntry(%q) = true", kv)
+		}
+	}
+	if name, ok := ValidEnvEntry("PIP_INDEX_URL=http://a/"); !ok || name != "PIP_INDEX_URL" {
+		t.Errorf("ValidEnvEntry name = %q, %v", name, ok)
+	}
+}
+
+func testEnvAll() []string { return append(Env(testProfile()), Env(Profile{Port: 7480})...) }
+
+// setHook installs a test hook for one test.
+func setHook(t *testing.T, hook *func(string), fn func(string)) {
+	t.Helper()
+	*hook = fn
+	t.Cleanup(func() { *hook = nil })
+}
+
+func TestInspectReadsOnlyTheLstatedFile(t *testing.T) {
+	dir := t.TempDir()
+	content := PipConf(testProfile())
+	newer := PipConf(Profile{Port: 7481, PyPI: []PySource{{Name: "pypi"}}})
+
+	// The agent's file is swapped for another regular file (with the
+	// marker, even) between Lstat and open: not trusted, left alone.
+	p := filepath.Join(dir, "swapped.conf")
+	if err := os.WriteFile(p, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setHook(t, &testHookAfterLstat, func(path string) {
+		_ = os.Remove(path)
+		_ = os.WriteFile(path, []byte(Marker+"\nswapped\n"), 0o644)
+	})
+	if st, err := WriteManaged(p, newer); err != nil || st != StateUserOwned {
+		t.Fatalf("WriteManaged(swapped file) = %q, %v; want user_owned", st, err)
+	}
+	if got := readFile(t, p); got != Marker+"\nswapped\n" {
+		t.Fatalf("swapped file changed: %q", got)
+	}
+	// inspect itself does not trust the swapped file's first line (the
+	// commit's own recheck is a second guard, pinned below).
+	if err := os.WriteFile(p, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := inspect(p, len(content)); err != nil || cur.owner != ownerUser {
+		t.Fatalf("inspect(swapped file) = %v, %v; want the user's", cur.owner, err)
+	}
+
+	// Swapped for a link to an agent-looking file: the open does not follow
+	// it.
+	target := filepath.Join(dir, "target.conf")
+	if err := os.WriteFile(target, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	q := filepath.Join(dir, "linked.conf")
+	if err := os.WriteFile(q, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linked := true
+	setHook(t, &testHookAfterLstat, func(path string) {
+		_ = os.Remove(path)
+		if os.Symlink(target, path) != nil {
+			linked = false
+		}
+	})
+	st, err := RemoveManaged(q)
+	if !linked {
+		t.Skip("no symlinks here")
+	}
+	if err != nil || st != StateUserOwned {
+		t.Fatalf("RemoveManaged(swapped link) = %q, %v; want user_owned", st, err)
+	}
+	if fi, err := os.Lstat(q); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the link was touched: %v", err)
+	}
+	if got := readFile(t, target); got != string(content) {
+		t.Fatalf("link target changed: %q", got)
+	}
+}
+
+func TestCommitRechecksTheFile(t *testing.T) {
+	dir := t.TempDir()
+	content := PipConf(testProfile())
+	newer := PipConf(Profile{Port: 7481, PyPI: []PySource{{Name: "pypi"}}})
+	user := "[global]\nindex-url = https://example.invalid/simple/\n"
+	replaceWithUser := func(path string) {
+		_ = os.Remove(path)
+		_ = os.WriteFile(path, []byte(user), 0o644)
+	}
+
+	// Rewrite: the agent's file becomes the user's just before the rename.
+	p := filepath.Join(dir, "rewrite.conf")
+	if err := os.WriteFile(p, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setHook(t, &testHookBeforeCommit, replaceWithUser)
+	if st, err := WriteManaged(p, newer); err != nil || st != StateUserOwned {
+		t.Fatalf("WriteManaged(replaced before rename) = %q, %v; want user_owned", st, err)
+	}
+	if got := readFile(t, p); got != user {
+		t.Fatalf("user file clobbered: %q", got)
+	}
+
+	// Create: a user file appears where nothing was.
+	q := filepath.Join(dir, "create.conf")
+	setHook(t, &testHookBeforeCommit, func(path string) { _ = os.WriteFile(path, []byte(user), 0o644) })
+	if st, err := WriteManaged(q, newer); err != nil || st != StateUserOwned {
+		t.Fatalf("WriteManaged(created meanwhile) = %q, %v; want user_owned", st, err)
+	}
+	if got := readFile(t, q); got != user {
+		t.Fatalf("user file clobbered: %q", got)
+	}
+
+	// Remove: the agent's file becomes the user's just before the removal.
+	r := filepath.Join(dir, "remove.conf")
+	if err := os.WriteFile(r, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setHook(t, &testHookBeforeCommit, replaceWithUser)
+	if st, err := RemoveManaged(r); err != nil || st != StateUserOwned {
+		t.Fatalf("RemoveManaged(replaced before removal) = %q, %v; want user_owned", st, err)
+	}
+	if got := readFile(t, r); got != user {
+		t.Fatalf("user file removed or changed: %q", got)
+	}
+
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Errorf("temporary file left: %s", e.Name())
+		}
 	}
 }

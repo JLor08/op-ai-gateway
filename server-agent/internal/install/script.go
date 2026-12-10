@@ -122,15 +122,15 @@ func ScriptEnv(dir, name, version, platform string, mirror []string) []string {
 var scriptMirrorHooks = []string{"OP_MIRROR_PIP_INDEX_URL", "OP_MIRROR_CA_FILE"}
 
 // mirrorEntries returns the entries of mirror (the agent's clientcfg.Env)
-// whose name is one of clientcfg.EnvNames, in order, each name once (the
-// first wins). Anything else is dropped silently: the list is the agent's
-// own, so a foreign name is a bug, never a reason to fail an install.
+// that clientcfg.ValidEnvEntry accepts, in order, each name once (the first
+// wins). Anything else is dropped silently: the list is the agent's own, so
+// a foreign entry is a bug, never a reason to fail an install.
 func mirrorEntries(mirror []string) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, kv := range mirror {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || seen[k] || !slices.Contains(clientcfg.EnvNames, k) {
+		k, ok := clientcfg.ValidEnvEntry(kv)
+		if !ok || seen[k] {
 			continue
 		}
 		seen[k] = true

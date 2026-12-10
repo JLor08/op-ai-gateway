@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"op-ai-server-agent/internal/diskspace"
@@ -15,7 +14,6 @@ import (
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
-	"os/user"
 	"path"
 	"path/filepath"
 	"sort"
@@ -347,7 +345,7 @@ func cmdStagingList(o *opts, _ io.Reader) (answer, error) {
 
 // requiredScriptEnv are the script env names a caller must set (the package
 // facts). The clientcfg.EnvNames (the agent's mirror environment) it may set
-// to any value; every other name of install.ScriptEnv it may only repeat
+// to any value clientcfg.ValidEnvEntry accepts; every other name of install.ScriptEnv it may only repeat
 // with the value the helper computes (HOME the running user's, TMPDIR
 // inherited or /tmp, PATH, LANG, OP_INSTALL_DIR).
 var requiredScriptEnv = []string{"OP_PACKAGE_NAME", "OP_PACKAGE_VERSION", "OP_PLATFORM"}
@@ -362,7 +360,8 @@ var requiredScriptEnv = []string{"OP_PACKAGE_NAME", "OP_PACKAGE_VERSION", "OP_PL
 // name and version, OP_PLATFORM is required and must be this helper's
 // platform (install.platform_mismatch otherwise, and always when the
 // helper's platform is unknown); the clientcfg.EnvNames are the mirror
-// entries, taken as given (the mirror hooks a caller leaves out are set
+// entries, taken as given when clientcfg.ValidEnvEntry accepts them
+// (OP_MIRROR_CA_FILE only empty; the mirror hooks a caller leaves out are set
 // empty); every other name may only be repeated with the value the helper
 // computes.
 //
@@ -477,9 +476,14 @@ func scriptEnv(dir, name, version string, given []string) ([]string, error) {
 	}
 	var mirror []string
 	for _, k := range clientcfg.EnvNames {
-		if v, ok := vals[k]; ok {
-			mirror = append(mirror, k+"="+v)
+		v, ok := vals[k]
+		if !ok {
+			continue
 		}
+		if _, valid := clientcfg.ValidEnvEntry(k + "=" + v); !valid {
+			return nil, fail(CodeBadArgs)
+		}
+		mirror = append(mirror, k+"="+v)
 	}
 	env := install.ScriptEnv(dir, name, version, vals["OP_PLATFORM"], mirror)
 	index := make(map[string]int, len(env))
@@ -717,109 +721,4 @@ func removeTree(root *os.Root, rel string, h packageHeader) (answer, error) {
 		return nil, err
 	}
 	return answer{}, nil
-}
-
-// setupStatePath is the state file mirror-setup writes (in a WSL distro, the
-// distro's own /etc); a package var so a test can point it elsewhere.
-var setupStatePath = "/etc/op-ai-mirror/state.json"
-
-// maxSetupStateBytes bounds the setup state mirror-config passes on; a larger
-// file is reported as null (the whole answer must stay within the agent's
-// install.WSLAnswerMax).
-const maxSetupStateBytes = 64 << 10
-
-// maxClientConfigBytes bounds each file mirror-config writes.
-const maxClientConfigBytes = 64 << 10
-
-// cmdMirrorConfig: header {"pip_conf":"...","uv_toml":"..."} or
-// {"remove":true}. Writes $HOME/.config/pip/pip.conf and
-// $HOME/.config/uv/uv.toml of the running user with clientcfg.WriteManaged
-// (each content must start with the clientcfg.Marker line, so the agent keeps
-// owning what it writes), or removes them with clientcfg.RemoveManaged. A
-// file the user owns is never touched. It takes no --root and ignores the
-// one WSLTarget.Call adds. Answers {"files":[{"name":"pip.conf","state"},
-// {"name":"uv.toml","state"}],"setup":<the setup state, or null>}: the
-// state file of mirror-setup verbatim when it is valid JSON, else null.
-func cmdMirrorConfig(_ *opts, stdin io.Reader) (answer, error) {
-	var h mirrorConfigHeader
-	if err := readHeader(stdin, &h); err != nil {
-		return nil, err
-	}
-	if err := checkMirrorConfig(h); err != nil {
-		return nil, err
-	}
-	home, err := userHome()
-	if err != nil {
-		return nil, err
-	}
-	targets := []struct {
-		name, path string
-		content    string
-	}{
-		{"pip.conf", filepath.Join(home, ".config", "pip", "pip.conf"), h.PipConf},
-		{"uv.toml", filepath.Join(home, ".config", "uv", "uv.toml"), h.UVToml},
-	}
-	files := make([]clientcfg.FileStatus, 0, len(targets))
-	for _, f := range targets {
-		var st clientcfg.FileState
-		var err error
-		if h.Remove {
-			st, err = clientcfg.RemoveManaged(f.path)
-		} else {
-			st, err = clientcfg.WriteManaged(f.path, []byte(f.content))
-		}
-		if err != nil {
-			return nil, fail(install.CodeIOFailed)
-		}
-		files = append(files, clientcfg.FileStatus{Name: f.name, State: st})
-	}
-	return answer{"files": files, "setup": readSetupState()}, nil
-}
-
-// checkMirrorConfig requires either remove alone or both contents, each
-// starting with the marker line and at most maxClientConfigBytes long.
-func checkMirrorConfig(h mirrorConfigHeader) error {
-	if h.Remove {
-		if h.PipConf != "" || h.UVToml != "" {
-			return fail(CodeBadArgs)
-		}
-		return nil
-	}
-	for _, c := range []string{h.PipConf, h.UVToml} {
-		if !strings.HasPrefix(c, clientcfg.Marker+"\n") || len(c) > maxClientConfigBytes {
-			return fail(CodeBadArgs)
-		}
-	}
-	return nil
-}
-
-// userHome is the running user's home: $HOME, else the account's. It must
-// be an absolute path other than /, or nothing is written.
-func userHome() (string, error) {
-	home := os.Getenv("HOME")
-	if home == "" {
-		if u, err := user.Current(); err == nil {
-			home = u.HomeDir
-		}
-	}
-	if !filepath.IsAbs(home) || filepath.Clean(home) == "/" {
-		return "", fail(install.CodeIOFailed)
-	}
-	return home, nil
-}
-
-// readSetupState is the setup state for mirror-config's answer: the file's
-// JSON verbatim, nil (null) when it is absent, unreadable, too large or not
-// valid JSON. Its schema is mirror-setup's, not read here.
-func readSetupState() json.RawMessage {
-	f, err := os.Open(setupStatePath)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, maxSetupStateBytes+1))
-	if err != nil || len(raw) > maxSetupStateBytes || !json.Valid(raw) {
-		return nil
-	}
-	return json.RawMessage(raw)
 }

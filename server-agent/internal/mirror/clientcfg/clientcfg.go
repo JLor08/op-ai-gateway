@@ -10,6 +10,7 @@ package clientcfg
 
 import (
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -31,7 +32,8 @@ type PySource struct {
 
 // Profile is what the client config is made from: the forwarder's address
 // (Host, normally 127.0.0.1, empty meaning that; Port, mirror_client_port)
-// and the profile's pypi sources in profile order.
+// and the profile's pypi sources in profile order. A source whose name is
+// not a ValidSourceName is skipped by Env, PipConf and UVToml.
 type Profile struct {
 	Host string
 	Port int
@@ -70,26 +72,72 @@ func (p Profile) base() string {
 // simpleURL is the simple index of the source name on the forwarder.
 func (p Profile) simpleURL(name string) string { return p.base() + name + "/simple/" }
 
-// split returns the primary pypi source and the extras in profile order. The
-// primary is the first source flagged Primary, else the first source. ok is
-// false when the profile has no pypi source.
+// split returns the primary pypi source and the extras in profile order,
+// counting only sources with a valid name (ValidSourceName; the others are
+// skipped, so no name can break a config line or a space-separated list).
+// The primary is the first such source flagged Primary, else the first such
+// source. ok is false when no pypi source is left.
 func (p Profile) split() (primary PySource, extras []PySource, ok bool) {
-	if len(p.PyPI) == 0 {
+	valid := make([]PySource, 0, len(p.PyPI))
+	for _, s := range p.PyPI {
+		if ValidSourceName(s.Name) {
+			valid = append(valid, s)
+		}
+	}
+	if len(valid) == 0 {
 		return PySource{}, nil, false
 	}
 	at := 0
-	for i, s := range p.PyPI {
+	for i, s := range valid {
 		if s.Primary {
 			at = i
 			break
 		}
 	}
-	for i, s := range p.PyPI {
+	for i, s := range valid {
 		if i != at {
 			extras = append(extras, s)
 		}
 	}
-	return p.PyPI[at], extras, true
+	return valid[at], extras, true
+}
+
+// maxSourceNameLen is the longest source name (the wire rule).
+const maxSourceNameLen = 32
+
+// reservedSourceNames are refused as source names (they name the listener's
+// own routes).
+var reservedSourceNames = []string{"v1", "r", "files"}
+
+// ValidSourceName reports whether name is a valid mirror source name, the
+// wire rule the gateway enforces: ^[a-z0-9][a-z0-9-]{0,31}$ and not one of
+// the reserved names v1, r and files.
+func ValidSourceName(name string) bool {
+	if name == "" || len(name) > maxSourceNameLen || name[0] == '-' || slices.Contains(reservedSourceNames, name) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidEnvEntry reports whether kv is a mirror entry a consumer may pass on,
+// and returns its name: NAME=value with NAME one of EnvNames, no NUL in the
+// value, and OP_MIRROR_CA_FILE only with the empty value (Env never sets
+// another). Install scripts, the install helper and the runtime apply it.
+func ValidEnvEntry(kv string) (name string, ok bool) {
+	name, value, found := strings.Cut(kv, "=")
+	if !found || !slices.Contains(EnvNames, name) || strings.ContainsRune(value, 0) {
+		return "", false
+	}
+	if name == "OP_MIRROR_CA_FILE" && value != "" {
+		return "", false
+	}
+	return name, true
 }
 
 // Env is the mirror environment of p, in EnvNames order:
@@ -104,7 +152,8 @@ func (p Profile) split() (primary PySource, extras []PySource, ok bool) {
 //     UV_INDEX, their <name>=<url> pairs (both only when extras exist);
 //   - UV_INDEX_STRATEGY=unsafe-best-match.
 //
-// Without pypi sources it is only OP_MIRROR_URL and OP_MIRROR_CA_FILE.
+// Without (valid) pypi sources it is only OP_MIRROR_URL and
+// OP_MIRROR_CA_FILE.
 func Env(p Profile) []string {
 	primary, extras, ok := p.split()
 	if !ok {
@@ -176,8 +225,9 @@ func UVToml(p Profile) []byte {
 	return []byte(b.String())
 }
 
-// tomlString is s as a TOML basic string. Source names and URLs are plain
-// ASCII by the gateway's rules; the escaping keeps the file valid regardless.
+// tomlString is s as a TOML basic string. Source names are valid names
+// (split) and URLs plain ASCII; the escaping keeps the file valid
+// regardless.
 func tomlString(s string) string {
 	var b strings.Builder
 	b.WriteByte('"')

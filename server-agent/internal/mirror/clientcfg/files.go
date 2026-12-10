@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -23,7 +24,8 @@ const (
 	// content.
 	StateUnchanged FileState = "unchanged"
 	// StateUserOwned: something is there whose first line is not Marker (or
-	// that is not a regular file); it was left alone.
+	// that is not a regular file, or that changed under the check); it was
+	// left alone.
 	StateUserOwned FileState = "user_owned"
 	// StateRemoved: the agent's own file was removed, or nothing was there.
 	StateRemoved FileState = "removed"
@@ -35,6 +37,11 @@ type FileStatus struct {
 	State FileState `json:"state"`
 }
 
+// ErrUnmanagedContent is WriteManaged's refusal of content that does not
+// start with the marker line: written, it would belong to the user from then
+// on and the agent would lose the file for good.
+var ErrUnmanagedContent = errors.New("clientcfg: content does not start with the marker line")
+
 // managedFileMode and managedDirMode are the modes of a written file and of
 // the parent directories WriteManaged creates.
 const (
@@ -42,40 +49,62 @@ const (
 	managedDirMode  os.FileMode = 0o755
 )
 
+// Test hooks: afterLstat runs between the first Lstat and the open of an
+// existing file, beforeCommit between the ownership check and the link,
+// rename or remove that acts on it. nil outside tests.
+var testHookAfterLstat, testHookBeforeCommit func(path string)
+
+// Managed reports whether content is something the agent may write: it
+// starts with the Marker line, newline included.
+func Managed(content []byte) bool { return bytes.HasPrefix(content, []byte(Marker+"\n")) }
+
 // WriteManaged writes content to path when path is absent or the agent's own
-// (a regular file whose first line is exactly Marker): atomically, through a
-// temporary file in the same directory renamed onto path, mode 0644, the
+// (a regular file whose first line is exactly Marker, terminated by a
+// newline: a file holding only Marker without one is the user's). It writes
+// atomically, through a temporary file in the same directory, mode 0644, the
 // parent directories created 0755. Anything else at path (a file without the
-// marker, a link, a directory) is user_owned and not touched. content should
-// start with the Marker line, or the file becomes the user's.
+// marker, a link, a directory, a file that changes under the check) is
+// user_owned and not touched. content must be Managed (ErrUnmanagedContent
+// otherwise, nothing written).
+//
+// An absent path is created with a hard link of the temporary file, which
+// fails rather than replace a file that appeared meanwhile (user_owned); on
+// a file system without hard links it falls back to a rename after a last
+// check. The agent's own file is replaced by a rename after checking that
+// it is still the file whose first line was read; a replacement in the few
+// instructions between that check and the rename is not detected.
 func WriteManaged(path string, content []byte) (FileState, error) {
-	own, cur, err := inspect(path, len(content))
+	if !Managed(content) {
+		return "", ErrUnmanagedContent
+	}
+	cur, err := inspect(path, len(content))
 	switch {
 	case err != nil:
 		return "", err
-	case own == ownerUser:
+	case cur.owner == ownerUser:
 		return StateUserOwned, nil
-	case own == ownerAgent && bytes.Equal(cur, content):
+	case cur.owner == ownerAgent && bytes.Equal(cur.head, content):
 		return StateUnchanged, nil
 	}
-	if err := writeAtomic(path, content); err != nil {
-		return "", err
-	}
-	return StateWritten, nil
+	return writeAtomic(path, content, cur)
 }
 
 // RemoveManaged removes path when it is the agent's own file (see
-// WriteManaged). A missing file is removed already; anything else is
-// user_owned and stays.
+// WriteManaged), after checking that it is still the file whose first line
+// was read. A missing file is removed already; anything else is user_owned
+// and stays.
 func RemoveManaged(path string) (FileState, error) {
-	own, _, err := inspect(path, 0)
+	cur, err := inspect(path, 0)
 	switch {
 	case err != nil:
 		return "", err
-	case own == ownerUser:
+	case cur.owner == ownerUser:
 		return StateUserOwned, nil
-	case own == ownerNone:
+	case cur.owner == ownerNone:
 		return StateRemoved, nil
+	}
+	if !stillSame(path, cur.fi) {
+		return StateUserOwned, nil
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
@@ -92,62 +121,147 @@ const (
 	ownerUser
 )
 
-// inspect tells who path belongs to (never following a link) and, for the
-// agent's own file, returns its content when it is at most want bytes long
-// (else a prefix of want+1 bytes, which no content of length want equals).
-func inspect(path string, want int) (owner, []byte, error) {
+// current is what inspect found at a path: its owner and, for the agent's
+// own file, the file (fi, from Lstat) and its content (head) when at most
+// the asked length (else a longer prefix, which equals no content of that
+// length).
+type current struct {
+	owner owner
+	fi    os.FileInfo
+	head  []byte
+}
+
+// inspect tells who path belongs to, never following a link. The first line
+// is read only from the very file Lstat saw: the open does not follow a link
+// and does not block on a FIFO where the platform allows (openNoFollow), and
+// the opened file must be the Lstat'ed one (os.SameFile); anything else is
+// the user's.
+func inspect(path string, want int) (current, error) {
 	fi, err := os.Lstat(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return ownerNone, nil, nil
+		return current{owner: ownerNone}, nil
 	case err != nil:
-		return 0, nil, err
+		return current{}, err
 	case !fi.Mode().IsRegular():
-		return ownerUser, nil, nil
+		return current{owner: ownerUser}, nil
 	}
-	f, err := os.Open(path)
+	if testHookAfterLstat != nil {
+		testHookAfterLstat(path)
+	}
+	f, err := openNoFollow(path)
 	if err != nil {
-		return 0, nil, err
+		return openFailure(path, err)
 	}
 	defer f.Close()
+	ffi, err := f.Stat()
+	if err != nil {
+		return current{}, err
+	}
+	if !ffi.Mode().IsRegular() || !os.SameFile(fi, ffi) {
+		return current{owner: ownerUser}, nil
+	}
 	limit := max(want, len(Marker)+1) + 1
 	head, err := io.ReadAll(io.LimitReader(f, int64(limit)))
 	if err != nil {
-		return 0, nil, err
+		return current{}, err
 	}
 	line, _, found := bytes.Cut(head, []byte("\n"))
 	if !found || string(line) != Marker {
-		return ownerUser, nil, nil
+		return current{owner: ownerUser}, nil
 	}
-	return ownerAgent, head, nil
+	return current{owner: ownerAgent, fi: fi, head: head}, nil
 }
 
-// writeAtomic writes content to a temporary file beside path, syncs it and
-// renames it onto path (os.Rename replaces an existing file on every
-// platform), mode 0644 regardless of the umask. The temporary file is removed on any failure.
-func writeAtomic(path string, content []byte) (err error) {
+// openFailure classifies a failed open after a regular-file Lstat: gone
+// meanwhile is absent, anything now there that is not a regular file (a
+// link the open refused to follow) is the user's, and a regular file that
+// cannot be opened is an error.
+func openFailure(path string, openErr error) (current, error) {
+	fi, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return current{owner: ownerNone}, nil
+	case err != nil:
+		return current{}, err
+	case !fi.Mode().IsRegular():
+		return current{owner: ownerUser}, nil
+	}
+	return current{}, openErr
+}
+
+// stillSame reports whether path is still the file fi describes (Lstat,
+// never followed).
+func stillSame(path string, fi os.FileInfo) bool {
+	if testHookBeforeCommit != nil {
+		testHookBeforeCommit(path)
+	}
+	now, err := os.Lstat(path)
+	return err == nil && now.Mode().IsRegular() && os.SameFile(fi, now)
+}
+
+// writeAtomic writes content to a temporary file beside path (synced, mode
+// 0644 regardless of the umask) and puts it in place as WriteManaged
+// describes for cur. The temporary file never stays behind.
+func writeAtomic(path string, content []byte, cur current) (st FileState, err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, managedDirMode); err != nil {
-		return err
+		return "", err
 	}
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmp := f.Name()
+	renamed := false
 	defer func() {
-		if err != nil {
+		if !renamed {
 			_ = os.Remove(tmp)
 		}
 	}()
 	_, werr := f.Write(content)
 	serr := f.Sync()
 	if err := errors.Join(werr, serr, f.Close()); err != nil {
-		return err
+		return "", err
 	}
 	// By path, not (*os.File).Chmod, which Windows does not implement.
 	if err := os.Chmod(tmp, managedFileMode); err != nil {
-		return err
+		return "", err
 	}
-	return os.Rename(tmp, path)
+	if cur.owner == ownerNone {
+		return createFrom(tmp, path, &renamed)
+	}
+	if !stillSame(path, cur.fi) {
+		return StateUserOwned, nil
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return "", err
+	}
+	renamed = true
+	return StateWritten, nil
+}
+
+// createFrom puts tmp at the absent path without replacing anything that
+// appeared there meanwhile: a hard link (which fails on an existing path),
+// else, where hard links are not supported, a rename after a last check.
+// *renamed is set once tmp itself became path.
+func createFrom(tmp, path string, renamed *bool) (FileState, error) {
+	if testHookBeforeCommit != nil {
+		testHookBeforeCommit(path)
+	}
+	err := os.Link(tmp, path)
+	switch {
+	case err == nil:
+		return StateWritten, nil // the deferred removal drops the tmp name
+	case errors.Is(err, fs.ErrExist):
+		return StateUserOwned, nil
+	}
+	if _, lerr := os.Lstat(path); !errors.Is(lerr, os.ErrNotExist) {
+		return StateUserOwned, nil
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return "", err
+	}
+	*renamed = true
+	return StateWritten, nil
 }

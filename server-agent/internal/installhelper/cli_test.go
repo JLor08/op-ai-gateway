@@ -50,6 +50,7 @@ type result struct {
 	Features []string                `json:"features"`
 	Files    []clientcfg.FileStatus  `json:"files"`
 	Setup    json.RawMessage         `json:"setup"`
+	Failed   []string                `json:"failed"`
 }
 
 // call runs Main and decodes its single JSON answer. It fails the test when
@@ -981,6 +982,7 @@ func TestHelperAcceptsMirrorEnv(t *testing.T) {
 		{"--env", "PIP_INDEX_URL=http://a/", "--env", "PIP_INDEX_URL=http://b/"},
 		{"--env", "PIP_TRUSTED_HOST=x"},
 		{"--env", "pip_index_url=http://a/"},
+		{"--env", "OP_MIRROR_CA_FILE=/etc/ssl/evil.pem"}, // always empty
 	} {
 		wantCode(t, call(t, nil, append(append([]string(nil), args...), bad...)...), CodeBadArgs)
 	}
@@ -1087,4 +1089,40 @@ func TestHelperMirrorConfig(t *testing.T) {
 	wantCode(t, call(t, frame(t, map[string]any{"bogus": 1}, nil), "mirror-config"), CodeProtocol)
 	wantCode(t, call(t, nil, "mirror-config"), CodeProtocol)
 	wantCode(t, call(t, frame(t, hdr, nil), "mirror-config", "--job", "j"), CodeBadArgs)
+}
+
+// TestHelperMirrorConfigPartialFailure: one file failing does not hide the
+// other's outcome; the failure answer names the failed file and still
+// carries the states and the setup.
+func TestHelperMirrorConfigPartialFailure(t *testing.T) {
+	home, state := mirrorHome(t)
+	if err := os.WriteFile(state, []byte(`{"port":7480}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// uv.toml's directory cannot be created: a file is in the way.
+	if err := os.MkdirAll(filepath.Join(home, ".config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".config", "uv"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	profile := clientcfg.Profile{Host: "127.0.0.1", Port: 7480, PyPI: []clientcfg.PySource{{Name: "pypi", Primary: true}}}
+	hdr := map[string]any{"pip_conf": string(clientcfg.PipConf(profile)), "uv_toml": string(clientcfg.UVToml(profile))}
+	r := call(t, frame(t, hdr, nil), "mirror-config")
+	wantCode(t, r, install.CodeIOFailed)
+	if got := filesOf(r); got != "pip.conf=written" {
+		t.Fatalf("files = %s, want pip.conf=written", got)
+	}
+	if strings.Join(r.Failed, ",") != "uv.toml" {
+		t.Fatalf("failed = %v, want [uv.toml]", r.Failed)
+	}
+	if string(r.Setup) != `{"port":7480}` {
+		t.Fatalf("setup = %s", r.Setup)
+	}
+	if b, err := os.ReadFile(filepath.Join(home, ".config", "pip", "pip.conf")); err != nil || !bytes.Equal(b, clientcfg.PipConf(profile)) {
+		t.Fatalf("pip.conf = %q (%v)", b, err)
+	}
+	if strings.Contains(r.Message, home) {
+		t.Fatalf("the message carries a path: %q", r.Message)
+	}
 }

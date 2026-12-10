@@ -2718,7 +2718,8 @@ func countName(env []string, name string) (n int, last string) {
 func TestMirrorEnvInChildEnv(t *testing.T) {
 	spec := Spec{ID: "s", Binary: "/opt/bin/server", Env: map[string]string{"HF_HOME": "/data/hf"}}
 	getenv := func(k string) string { return map[string]string{"PATH": "/usr/bin"}[k] }
-	mirror := append(testMirrorEnv(), "LD_PRELOAD=/evil.so", "PATH=/evil", "no-equals", "PIP_INDEX_URL=http://second.invalid/")
+	mirror := append([]string{"OP_MIRROR_CA_FILE=/etc/ssl/evil.pem"}, testMirrorEnv()...)
+	mirror = append(mirror, "LD_PRELOAD=/evil.so", "PATH=/evil", "no-equals", "PIP_INDEX_URL=http://second.invalid/")
 	ex, err := expandSpec(spec, 8080, GPUTopology{}, getenv, "", mirror)
 	if err != nil {
 		t.Fatal(err)

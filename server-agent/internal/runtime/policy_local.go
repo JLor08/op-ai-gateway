@@ -1741,7 +1741,8 @@ func checkSpecEnv(spec Spec, envKeys []string, gpuIDs string) error {
 // variable.
 //
 // After that come the mirror entries (mirror, ManagerOptions.MirrorEnv: the
-// agent's clientcfg.Env), only clientcfg.EnvNames, each name once. Unlike
+// agent's clientcfg.Env), only those clientcfg.ValidEnvEntry accepts, each
+// name once. Unlike
 // the variables above they are defaults, not reservations: an entry whose
 // name the spec's own env sets (in any case spelling) is dropped, so the
 // spec wins and the child sees the name once. They are never added to
@@ -1762,16 +1763,16 @@ func agentBaseEnv(spec Spec, visVar, visValue string, getenv func(string) string
 	return append(env, mirrorEntries(spec, mirror)...)
 }
 
-// mirrorEntries are the entries of mirror whose name is one of
-// clientcfg.EnvNames and not set by spec.Env (case-insensitively), in order,
-// each name once (the first wins). Anything else is dropped silently: the
-// list is the agent's own.
+// mirrorEntries are the entries of mirror that clientcfg.ValidEnvEntry
+// accepts and whose name spec.Env does not set (case-insensitively), in
+// order, each name once (the first wins). Anything else is dropped
+// silently: the list is the agent's own.
 func mirrorEntries(spec Spec, mirror []string) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, kv := range mirror {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || seen[k] || !slices.Contains(clientcfg.EnvNames, k) || specSetsEnv(spec, k) {
+		k, ok := clientcfg.ValidEnvEntry(kv)
+		if !ok || seen[k] || specSetsEnv(spec, k) {
 			continue
 		}
 		seen[k] = true
