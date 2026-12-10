@@ -210,9 +210,31 @@ jobs:
       - name: Install e2e dependencies
         working-directory: gateway/e2e
         run: npm ci
+      # Some ubuntu-26.04 runners come up with no Ubuntu archive in apt's
+      # sources: `apt-get update` fetches only packages.microsoft.com, and the
+      # browser's font dependencies (fonts-unifont, xfonts-cyrillic, ...) then
+      # have no install candidate, so `--with-deps` fails with exit code 100
+      # before a single test runs. When the archive is missing, add the official
+      # one for the runner's release and refresh once; a healthy runner skips it.
       - name: Install the Playwright browser
         working-directory: gateway/e2e
-        run: npx playwright install --with-deps chromium
+        run: |
+          sudo apt-get update
+          if ! apt-cache policy fonts-unifont | grep -q 'Candidate: [0-9]'; then
+            echo "::warning::apt sources lack the Ubuntu archive; adding it"
+            codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+            case "$(dpkg --print-architecture)" in
+              amd64 | i386) main=http://archive.ubuntu.com/ubuntu sec=http://security.ubuntu.com/ubuntu ;;
+              *) main=http://ports.ubuntu.com/ubuntu-ports sec=$main ;;
+            esac
+            printf '%s\n' \
+              "deb ${main} ${codename} main universe" \
+              "deb ${main} ${codename}-updates main universe" \
+              "deb ${sec} ${codename}-security main universe" \
+              | sudo tee /etc/apt/sources.list.d/op-ubuntu-archive.list
+            sudo apt-get update
+          fi
+          npx playwright install --with-deps chromium
       # The suite's webServer builds the gateway with a 120s timeout, and the
       # spec's beforeAll builds the agent and the stub server. Warming GOCACHE
       # and the module cache here (all three build to /dev/null) keeps those
