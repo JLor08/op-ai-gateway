@@ -128,7 +128,7 @@ and PEP 691 simple API below `/<source>/`:
 | Route | Behaviour |
 |---|---|
 | `simple/` | The index root, stored as fetched; fresh for 1 h |
-| `simple/<project>/` | A project page (JSON preferred, HTML accepted), every file link rewritten page-relative to `../../files/<project>/<host>/<path>` with its hash fragment and every other field kept; fresh for 10 min |
+| `simple/<project>/` | A project page (JSON preferred upstream, HTML accepted), every file link rewritten page-relative to `../../files/<project>/<host>/<path>` with its hash fragment and every other field kept; fresh for 10 min. A page stored as JSON is answered as JSON only to a client whose `Accept` asks for `application/vnd.pypi.simple.v1+json` or `…latest+json`; any other client (an older pip) gets a PEP 503 HTML page rendered from it (hash fragment, `data-requires-python`, `data-yanked`, `data-dist-info-metadata`/`data-core-metadata`). A page stored as HTML is served as stored. The answer carries `Vary: Accept` |
 | `files/<project>/<host>/<path...>` | A file, verified against the sha256 the stored page publishes for it |
 | `files/.../<file>.metadata` | The PEP 658 metadata file, verified against its own published hash |
 

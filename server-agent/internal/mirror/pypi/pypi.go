@@ -168,6 +168,18 @@ func (h *handler) serveProject(w http.ResponseWriter, r *http.Request, rest stri
 		writeError(w, r, err)
 		return
 	}
+	// One stored page, two forms: a client that does not accept the PEP 691
+	// JSON form (pip before 22.2) gets the PEP 503 HTML rendered from it.
+	w.Header().Add("Vary", "Accept")
+	if isJSON(e.Meta["content-type"]) && !acceptsJSON(r.Header.Get("Accept")) {
+		page, err := renderHTML(body, norm)
+		if err == nil {
+			w.Header().Set("Content-Type", htmlPageType)
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(page))
+			return
+		}
+		h.log.Warn("mirror: rendering the HTML form of a stored page failed; serving it as stored", "source", h.env.Source.Name, "error", err)
+	}
 	servePage(w, r, e, body)
 }
 

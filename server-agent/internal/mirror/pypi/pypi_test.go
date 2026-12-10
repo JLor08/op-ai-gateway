@@ -169,12 +169,29 @@ type answer struct {
 	body   []byte
 }
 
+// clientAccept is what pip 22.2+ and uv send: the JSON form first.
+const clientAccept = "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.1, text/html;q=0.01"
+
+// get fetches rawURL as a current client does (clientAccept).
 func (e *testEnv) get(t *testing.T, rawURL string) answer {
+	t.Helper()
+	return e.getAccept(t, rawURL, clientAccept)
+}
+
+// getAccept fetches rawURL with the given Accept ("" sends none).
+func (e *testEnv) getAccept(t *testing.T, rawURL, accept string) answer {
 	t.Helper()
 	if strings.HasPrefix(rawURL, "/") {
 		rawURL = e.mirror.URL + rawURL
 	}
-	resp, err := e.client.Get(rawURL)
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	resp, err := e.client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
