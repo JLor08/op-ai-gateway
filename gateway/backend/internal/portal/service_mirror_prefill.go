@@ -13,10 +13,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"slices"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 // Prefill runs, their fan-out fills and cache deletes (Ruling 12 and 13).
@@ -81,6 +78,10 @@ const (
 	// mirrorCodeDeleteStalled is a cache delete its agent has not reported
 	// on for mirrorPrefillStallAfter after its document carried it.
 	mirrorCodeDeleteStalled = "mirror.delete_stalled"
+	// mirrorCodeCacheListUnsupported is an exact cache delete whose server
+	// is known not to declare mirror_cache_list (it was downgraded after the
+	// delete was queued): no document will carry it.
+	mirrorCodeCacheListUnsupported = "mirror.cache_list_unsupported"
 )
 
 // mirrorPrefillStallAfter is how long an active run, open fill or cache
@@ -103,7 +104,7 @@ const (
 	// maxMirrorPrefillRunsListed is how many runs MirrorPrefillRuns lists.
 	maxMirrorPrefillRunsListed = 20
 	// maxMirrorCachePrefixBytes bounds a cache delete's key prefix.
-	maxMirrorCachePrefixBytes = 1024
+	maxMirrorCachePrefixBytes = mirrorCacheKeyMaxBytes
 )
 
 // isTerminalMirrorFill reports done or failed.
@@ -408,6 +409,7 @@ func (s *Service) endMirrorPrefillRun(ctx context.Context, run *routing.MirrorPr
 	}
 	now := s.clock().UTC()
 	run.State, run.Code, run.FinishedAt, run.ProgressAt = state, code, &now, &now
+	delete(s.mirror.prefillPaths, run.ID)
 	return s.routes.UpdateMirrorPrefillRun(ctx, *run)
 }
 
@@ -498,7 +500,12 @@ func mirrorPrefillRunDTO(run routing.MirrorPrefillRun, view mirrorServerView) Mi
 // returned (the agent repeats a terminal outcome while the entry stays in its
 // document). The active runs are reconciled afterwards.
 func (s *Service) recordMirrorReport(ctx context.Context, serverID string, rep *AgentMirrorReport) error {
-	if rep == nil || (len(rep.Prefill) == 0 && len(rep.Fills) == 0 && len(rep.CacheDeletes) == 0) {
+	if rep == nil {
+		return nil
+	}
+	// Cache listings live in memory only: no prefill lock, no store.
+	s.recordMirrorCacheListResults(serverID, rep.CacheLists)
+	if len(rep.Prefill) == 0 && len(rep.Fills) == 0 && len(rep.CacheDeletes) == 0 {
 		return nil
 	}
 	notify := map[string]bool{}
@@ -604,11 +611,7 @@ func (s *Service) ingestPrefillResult(ctx context.Context, in *mirrorDocInputs, 
 		run.State, run.StartedAt, progressed = routing.MirrorPrefillResolving, &now, true
 	}
 	if res.State == mirrorReportRunning {
-		if !progressed {
-			return nil
-		}
-		run.ProgressAt = &now
-		return s.routes.UpdateMirrorPrefillRun(ctx, *run)
+		return s.ingestRunningPrefill(ctx, run, res.Artifacts, progressed, now)
 	}
 	switch res.State {
 	case mirrorReportFailed:
@@ -619,6 +622,34 @@ func (s *Service) ingestPrefillResult(ctx context.Context, in *mirrorDocInputs, 
 		return s.endMirrorPrefillRun(ctx, run, routing.MirrorPrefillFailed, code, notify)
 	case mirrorReportDone:
 		return s.fanOutPrefill(ctx, *in, run, res.Artifacts, notify)
+	}
+	return nil
+}
+
+// ingestRunningPrefill records a running report's progress: progressed (its
+// results or state changed) or an artifact path count above the run's last
+// seen one (a long Hugging Face entry reports files, not results, for
+// hours). The count is remembered whenever it changes, a drop included (a
+// resolver that restarted the run counts from scratch, and its next rise is
+// progress); a rise only once its progress is stored. Called with prefillMu
+// held.
+func (s *Service) ingestRunningPrefill(ctx context.Context, run *routing.MirrorPrefillRun, artifacts []AgentMirrorArtifacts, progressed bool, now time.Time) error {
+	paths := 0
+	for _, a := range artifacts {
+		paths += len(a.Paths)
+	}
+	last, seen := s.mirror.prefillPaths[run.ID]
+	if grew := paths > last; progressed || grew {
+		run.ProgressAt = &now
+		if err := s.routes.UpdateMirrorPrefillRun(ctx, *run); err != nil {
+			return err
+		}
+	}
+	if !seen || paths != last {
+		if s.mirror.prefillPaths == nil {
+			s.mirror.prefillPaths = map[string]int{}
+		}
+		s.mirror.prefillPaths[run.ID] = paths
 	}
 	return nil
 }
@@ -674,6 +705,8 @@ func (s *Service) fanOutPrefill(ctx context.Context, in mirrorDocInputs, run *ro
 		return s.endMirrorPrefillRun(ctx, run, routing.MirrorPrefillFailed, mirrorCodePrefillTooLarge, notify)
 	}
 	now := s.clock().UTC()
+	// The run leaves resolving: its running path count is no longer read.
+	delete(s.mirror.prefillPaths, run.ID)
 	fills := s.planMirrorFills(in, run.ResolverServerID, artifacts)
 	for i := range fills {
 		// Undelivered: stampMirrorDelivery starts its clock.
@@ -1015,6 +1048,13 @@ func (s *Service) reconcileDeletes(ctx context.Context, rc *mirrorReconcile) []r
 			// was unknown) or without the storage role: no section will
 			// carry it, so it fails at once, as such a fill does.
 			code = mirrorCodeSourceUnknown
+		case ok && d.Exact && s.agentLacks(srv.ID, AgentFeatureMirrorCacheList):
+			// An exact delete travels only to a server declaring
+			// mirror_cache_list (addDeletes); one known to lack it --
+			// downgraded after the delete was queued -- never gets it.
+			// An unknown declaration keeps it waiting (held back, so
+			// its clock does not start).
+			code = mirrorCodeCacheListUnsupported
 		case mirrorStalled(rc.now, d.ProgressAt):
 			code = mirrorCodeDeleteStalled
 		}
@@ -1060,7 +1100,7 @@ func (s *Service) stampMirrorDelivery(ctx context.Context, in mirrorDocInputs, n
 		if !ok || !s.mirrorWorkAges(srv) {
 			continue
 		}
-		sec := &AgentMirrorServeSectionDTO{Prefill: []AgentMirrorPrefillRunDTO{}, Fills: []AgentMirrorFillDTO{}, CacheDeletes: []AgentMirrorCacheDeleteDTO{}}
+		sec := &AgentMirrorServeSectionDTO{Prefill: []AgentMirrorPrefillRunDTO{}, Fills: []AgentMirrorFillDTO{}, CacheDeletes: []AgentMirrorCacheDeleteDTO{}, CacheEntryDeletes: []AgentMirrorCacheEntryDeleteDTO{}}
 		if err := s.addMirrorWork(ctx, sec, srv, in); err != nil {
 			return err
 		}
@@ -1125,13 +1165,20 @@ func (s *Service) stampMirrorSection(ctx context.Context, in mirrorDocInputs, ru
 			return err
 		}
 	}
+	ids := make([]string, 0, mirrorDeleteCount(sec))
 	for _, item := range sec.CacheDeletes {
-		i := slices.IndexFunc(in.deletes, func(d routing.MirrorCacheDelete) bool { return d.ID == item.ID })
+		ids = append(ids, item.ID)
+	}
+	for _, item := range sec.CacheEntryDeletes {
+		ids = append(ids, item.ID)
+	}
+	for _, id := range ids {
+		i := slices.IndexFunc(in.deletes, func(d routing.MirrorCacheDelete) bool { return d.ID == id })
 		if i < 0 || in.deletes[i].ProgressAt != nil {
 			continue
 		}
 		in.deletes[i].ProgressAt = &now
-		if err := s.routes.MarkMirrorCacheDeleteProgress(ctx, item.ID, now); err != nil {
+		if err := s.routes.MarkMirrorCacheDeleteProgress(ctx, id, now); err != nil {
 			return err
 		}
 	}
@@ -1173,11 +1220,14 @@ func (s *Service) failOpenFills(ctx context.Context, run *routing.MirrorPrefillR
 // (authorizeStorageManage). The server must serve some source and its
 // agent must not be known to lack mirror_serve (else
 // ErrMirrorConfigInvalid); the source is named as the agent stores it, so
-// the cache of a source the server no longer serves can go too. It
+// the cache of a source the server no longer serves can go too. An exact
+// delete (prefix names one key) needs an agent known to declare
+// mirror_cache_list, else ErrMirrorCacheListUnsupported: an older agent
+// ignores exact and would delete every key starting with prefix. It
 // travels in the server's document until the agent reports it done or
 // failed, or fails mirror.delete_stalled when the agent has not reported on
 // it for mirrorPrefillStallAfter after its document carried it.
-func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID, source, prefix string) (MirrorCacheDeleteDTO, error) {
+func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID, source, prefix string, exact bool) (MirrorCacheDeleteDTO, error) {
 	srv, err := s.authorizeStorageManage(ctx, p, serverID)
 	if err != nil {
 		return MirrorCacheDeleteDTO{}, err
@@ -1185,25 +1235,20 @@ func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID,
 	if !validMirrorSourceName(source) {
 		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: source %q", ErrMirrorConfigInvalid, source)
 	}
-	if len(prefix) > maxMirrorCachePrefixBytes || !utf8.ValidString(prefix) || strings.ContainsFunc(prefix, unicode.IsControl) {
+	if !validMirrorCacheText(prefix) {
 		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: prefix too long or not printable text", ErrMirrorConfigInvalid)
 	}
-	// Only a server that runs the mirror and serves some source carries a
-	// storage.mirror section, so only it can perform the delete: anything
-	// else would sit in a document no agent acts on. The source itself need
-	// not be served or still exist: the agent deletes a left-over cache too.
-	if s.agentLacks(srv.ID, AgentFeatureMirrorServe) {
-		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: the agent of %s does not serve the mirror", ErrMirrorConfigInvalid, srv.Name)
+	if exact && prefix == "" {
+		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: an exact delete names one key", ErrMirrorConfigInvalid)
 	}
-	st, err := s.loadMirrorState(ctx)
-	if err != nil {
+	if err := s.checkMirrorCacheServer(ctx, srv); err != nil {
 		return MirrorCacheDeleteDTO{}, err
 	}
-	if set, _ := st.settingsOf(srv.ID); len(set.Sources) == 0 {
-		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: %s serves no mirror source", ErrMirrorConfigInvalid, srv.Name)
+	if exact && !s.agentHas(srv.ID, AgentFeatureMirrorCacheList) {
+		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: the agent of %s cannot delete one cache entry exactly", ErrMirrorCacheListUnsupported, srv.Name)
 	}
 	d := routing.MirrorCacheDelete{
-		ID: "mcdl_" + compactRandomHex(16), ServerID: srv.ID, SourceName: source, Prefix: prefix,
+		ID: "mcdl_" + compactRandomHex(16), ServerID: srv.ID, SourceName: source, Prefix: prefix, Exact: exact,
 		State: routing.MirrorCacheDeleteQueued, CreatedAt: s.clock().UTC(),
 	}
 	if err := s.routes.CreateMirrorCacheDelete(ctx, d); err != nil {
@@ -1213,6 +1258,6 @@ func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID,
 	// Records its delivery (stampMirrorDelivery).
 	s.reconcileMirrorPrefill(ctx)
 	return MirrorCacheDeleteDTO{
-		ID: d.ID, ServerID: d.ServerID, Source: d.SourceName, Prefix: d.Prefix, State: d.State, CreatedAt: d.CreatedAt,
+		ID: d.ID, ServerID: d.ServerID, Source: d.SourceName, Prefix: d.Prefix, Exact: d.Exact, State: d.State, CreatedAt: d.CreatedAt,
 	}, nil
 }

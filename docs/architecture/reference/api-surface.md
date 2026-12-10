@@ -401,14 +401,16 @@ routing resolves it deterministically instead (first account in id order wins).
 | `/api/portal/storage-servers/{id}/hf/listings` | POST | `gateway:use` + storage right | Ask the storage server to list a Hugging Face repository; `201`, the listing |
 | `/api/portal/storage-servers/{id}/hf/listings/{rid}` | GET | `gateway:use` + storage right | Poll a listing (`no-store`); `410 storage.hf_listing_expired` once gone |
 | `/api/portal/storage-servers/{id}/hf/imports` | POST | `gateway:use` + storage right | Import chosen files of a ready listing as a model; `201`, the job |
-| `/api/portal/mirror/types` | GET | `gateway:use` + mirror read gate (system scope or a manager of a storage server) | The source types the storage servers report (the highest `adapter_version` per type): `{"data":[{type, adapter_version, tool, config_fields, target_fields, presets}]}` ([Storage Mirror §3.2](../cross-cutting/storage-mirror.md#32-source-types-and-the-pypi-adapter)) |
-| `/api/portal/mirror/sources` | GET, POST | GET: mirror read gate; POST: `gateway:use`, system scope in the service | List the sources `{"data":[…]}` with the servers serving each (only the servers the caller may view, [Storage Mirror §12](../cross-cutting/storage-mirror.md#12-rights-and-the-portal)); create one (`201`, the source DTO), validated against the reported type descriptor |
+| `/api/portal/mirror/types` | GET | `gateway:use` + mirror read gate (system scope or a manager of a storage server) | The source types the storage servers report (the highest `adapter_version` per type): `{"data":[{type, adapter_version, tool, config_fields, target_fields, presets, primary?, unverified?}]}`; `primary` marks a type whose profile sources need exactly one primary, `unverified` a type that may store files without a published hash (only `files`); a pypi descriptor of adapter version 1 reads as `primary` ([Storage Mirror §3.2](../cross-cutting/storage-mirror.md#32-source-types-and-the-pypi-adapter)) |
+| `/api/portal/mirror/sources` | GET, POST | GET: mirror read gate; POST: `gateway:use`, system scope in the service | List the sources `{"data":[…]}` with the servers serving each (only the servers the caller may view, [Storage Mirror §12](../cross-cutting/storage-mirror.md#12-rights-and-the-portal)); create one (`201`, the source DTO), validated against the reported type descriptor; a redirect host is a bare host name or `*.<domain>` with a domain of at least two labels |
 | `/api/portal/mirror/sources/{id}` | PUT, DELETE | `gateway:use`, system scope in the service | Replace a source (`200`); delete it (`204`; `409 mirror.source_in_use` while a profile or storage server uses it) |
-| `/api/portal/mirror/profiles` | GET, POST | GET: mirror read gate; POST: `gateway:use`, system scope in the service | List the profiles `{"data":[…]}` with their sources, prefill list and assigned servers; create one (`201`) |
+| `/api/portal/mirror/profiles` | GET, POST | GET: mirror read gate; POST: `gateway:use`, system scope in the service | List the profiles `{"data":[…]}` with their sources, prefill list and assigned servers; create one (`201`). Exactly one `primary` source per type whose descriptor sets `primary`. A prefill entry `{type, spec}`: a `pypi` spec is one requirement line; a `huggingface` spec the JSON object `{repo, repo_type, revision, include, exclude}` (`repo_type` `model` or `dataset`, default `model`; `revision` default `main`; 1 to 32 include and at most 32 exclude patterns of 1 to 200 bytes without a comma); a `files` spec `{url, sha256?}` (an absolute `https` URL of at most 2048 bytes without userinfo, query or fragment, below the `base_url` of one of the profile's `files` sources; 64 hex digits). JSON specs may be formatted; they are stored as canonical compact JSON (keys in that order, defaults filled in), at most 4 KiB each ([Storage Mirror §9](../cross-cutting/storage-mirror.md#9-prefill)) |
 | `/api/portal/mirror/profiles/{id}` | PUT, DELETE | `gateway:use`, system scope in the service | Replace a profile (`200`; a changed prefill list, target or source set supersedes the active run and starts a `list_changed`, `target_changed` or `sources_changed` one); delete it (`204`; `409 mirror.profile_in_use` while assigned) |
 | `/api/portal/mirror/profiles/{id}/prefill-runs` | GET, POST | GET: mirror read gate; POST: system scope or a manager of a storage server serving one of the profile's sources | The last 20 runs `{"data":[…]}` with results and fills; start a run (`202`, the run DTO; `409 mirror.prefill_running`, `409 mirror.no_resolver`) ([Storage Mirror §9](../cross-cutting/storage-mirror.md#9-prefill)) |
 | `/api/portal/storage-servers/{id}/mirror` | GET, PUT | GET: storage read gate (`can_manage` in the body); PUT: `gateway:use`, system scope in the service | A storage server's mirror settings and agent state (`credential_env` names only for a manager); replace them (`200`; `409 mirror.not_storage_server`; a `credential_env` outside `OP_MIRROR_CRED_` is `400 mirror.config_invalid`) |
-| `/api/portal/storage-servers/{id}/mirror/cache-deletes` | POST | `gateway:use` + storage right | Delete cached entries `{source, prefix}`; `202`, the delete DTO (`400 mirror.config_invalid` when the agent lacks `mirror_serve` or the server serves no source) ([Storage Mirror §3.5](../cross-cutting/storage-mirror.md#35-cache-deletes)) |
+| `/api/portal/storage-servers/{id}/mirror/cache-deletes` | POST | `gateway:use` + storage manage right | Delete cached entries `{source, prefix, exact?}`: everything whose key starts with `prefix`, or with `exact: true` the one entry whose key is `prefix` (a non-empty prefix); `202`, the delete DTO with `exact` (`400 mirror.config_invalid` when the agent lacks `mirror_serve` or the server serves no source; `409 mirror.cache_list_unsupported` for an exact delete when the agent is not known to declare `mirror_cache_list`) ([Storage Mirror §3.5](../cross-cutting/storage-mirror.md#35-cache-deletes)) |
+| `/api/portal/storage-servers/{id}/mirror/cache-listings` | POST | `gateway:use` + storage read gate (viewers and managers) | Ask the storage server to list a source's cache entries `{source, prefix, after, limit}` (`after` the cursor of the previous page, `limit` 1 to 200, `0` = 100); `202` with a pending listing `{id, state, source, prefix, after, next, error_code, matched, entries}`, `Cache-Control: no-store`. `400 mirror.config_invalid` (an invalid source name, a prefix or cursor over 1024 bytes or not printable text, a limit out of range, an agent that lacks `mirror_serve` or a server that serves no source), `409 mirror.cache_list_unsupported` (an agent not known to declare `mirror_cache_list`), `429 mirror.cache_list_limit` (two requests of the server pending, or no room among the cached listings) ([Storage Mirror §3.8](../cross-cutting/storage-mirror.md#38-cache-listings), [§12](../cross-cutting/storage-mirror.md#12-rights-and-the-portal)) |
+| `/api/portal/storage-servers/{id}/mirror/cache-listings/{listing}` | GET | `gateway:use` + storage read gate | A listing: `state` `pending`, `ready` (with `entries` `[{key, size, kind, origin, fetched_at, last_access, unverified}]` -- `kind` and `origin` the known values or another token a newer agent reports, an entry the gateway cannot show left out -- `next`, empty on the last page, and `matched`, every matching entry) or `failed` (`error_code`, such as `mirror.bad_response`); `Cache-Control: no-store`; `404 mirror.cache_list_expired` for an unknown or expired listing or one of another server. A listing stays readable for 2 minutes |
 | `/api/portal/servers/{id}/mirror` | GET, PUT | GET: server view right; PUT: `gateway:use`, system scope in the service | An AI server's profile, container access, client state and `mirror-setup` commands; assign or unassign a profile and set container access (`200`; `409 mirror.not_ai_server`) |
 | `/api/portal/servers/{id}/mirror/rotate-key` | POST | `gateway:use`, system scope in the service | Rotate every mirror key the server holds; `204` (`404 mirror.not_found` when it holds none) ([Storage Mirror §4](../cross-cutting/storage-mirror.md#4-keys-and-scopes)) |
 | `/api/portal/servers/{id}/perf` | GET | `gateway:use` + server view right | The decimated telemetry history of a server. Each point carries `disks`, always an array: `{volume, dirs, total_bytes, free_bytes, read_bytes?, write_bytes?}` per volume (counters cumulative, omitted when the agent could not attribute a device); an older sample or an agent without directories reads `[]` ([Telemetry §8.2.9](../cross-cutting/telemetry-usage-observability.md#829-disk-telemetry)) |
@@ -2237,7 +2239,7 @@ each route does.
 The mirror routes ([Storage Mirror](../cross-cutting/storage-mirror.md), `portal_mirror_endpoints.go`) are behind
 `requireWebScope(gateway:use)`; the finer gates are in the service ([Storage Mirror
 §12](../cross-cutting/storage-mirror.md#12-rights-and-the-portal)). A create answers `201`, an update `200`, a delete
-and a key rotation `204`. Starting a prefill run and a cache delete answer **`202`**: the
+and a key rotation `204`. Starting a prefill run, a cache delete and a cache listing answer **`202`**: the
 gateway records the work, and the agents carry it out later through their transfer documents.
 Lists answer `{"data":[…]}`, a wrong method `405 request.method_not_allowed` with `Allow`, an
 undecodable body `400 request.invalid_json`. A `400 mirror.*` answer's `message` is the detail
@@ -2250,15 +2252,18 @@ from a key. The portal shows it in parentheses after the code's label.
 | 400 | `mirror.name_invalid` | A source or profile name breaks the naming rule |
 | 400 | `mirror.type_unknown` | No storage server reports the source type |
 | 400 | `mirror.config_invalid` | A field fails validation, a referenced source or profile does not exist, or a cache delete the server cannot perform |
-| 400 | `mirror.profile_conflict`, `mirror.profile_primary`, `mirror.profile_target_invalid` | A source listed twice or two sources of one variant group; not exactly one primary among the pypi sources (or a primary flag on another type); a target that fails the target fields of the profile's source types |
+| 400 | `mirror.profile_conflict`, `mirror.profile_primary`, `mirror.profile_target_invalid` | A source listed twice or two sources of one variant group; not exactly one primary among the sources of a type whose descriptor sets `primary` (or a primary flag on a type whose descriptor does not); a target that fails the target fields of the profile's source types |
 | 403 | `storage.manage_forbidden` | A storage viewer asked for a manage action |
 | 403 | `portal.principal_forbidden` | A write that needs system scope (below) |
 | 404 | `mirror.not_found`, `server.not_found` | An unknown source, profile, run or key set; a server the caller cannot see |
+| 404 | `mirror.cache_list_expired` | A cache listing that is unknown, expired or of another server |
 | 409 | `mirror.name_taken` | The name is in use |
 | 409 | `mirror.source_in_use`, `mirror.profile_in_use` | A delete of a source or profile still in use |
 | 409 | `mirror.prefill_running`, `mirror.no_resolver` | The profile has an active run; no storage server can resolve it |
 | 409 | `mirror.secret_key_required` | Keys cannot be sealed: the store has no secret key |
 | 409 | `mirror.not_ai_server`, `mirror.not_storage_server` | The server lacks the role the route needs |
+| 409 | `mirror.cache_list_unsupported` | The storage server's agent is not known to declare `mirror_cache_list` (older than 0.31.0): a cache listing, or an exact cache delete |
+| 429 | `mirror.cache_list_limit` | Too many cache listings pending for the server, or no room among the cached listings |
 | 500 | `mirror.request_failed` | Anything else |
 
 ### Authorization refusals across the portal surface
@@ -2653,14 +2658,19 @@ delivered only while the gateway lists `storage_mirror`: a server with the stora
 declared `mirror_serve` gets `storage.mirror` = `{internet, retention:{mode, max_bytes},
 sources:[{name, type, config, redirect_hosts, credential_env?}], keys:[{key_sha256, kind,
 server_id, sources}], peer_key, prefill:[{run_id, target, sources, entries:[{index, type,
-spec}]}], fills:[{run_id, source, paths, holder}], cache_deletes:[{id, source, prefix}]}`
-(absent while it serves no source and has no work); a server that declared `mirror_client` gets
+spec}]}], fills:[{run_id, source, paths, holder}], cache_deletes:[{id, source, prefix}],
+cache_entry_deletes:[{id, source, key}], cache_lists:[{id, source, prefix, after, limit}]}`
+(absent while it serves no source and has no work; `cache_entry_deletes` are exact one-entry
+deletes, sent only to a server that declared `mirror_cache_list` and kept out of `cache_deletes`
+so an agent before 0.31.0 ignores them instead of running a prefix delete); a prefill run's `sources` also carry each source's decoded `config`, which a client
+section never does, and a fill path may carry a `?query` (a Hugging Face tree page key); a server that declared `mirror_client` gets
 the top-level `mirror` = `{read_key, container_access, sources:[{name, type, primary,
 endpoints:[{server_id, host, port, tls, server_name?}]}]}` (absent without a profile; an empty
 `endpoints` list means the source has no network path). A `holder` and a prefill source's
 endpoints have the endpoint shape. The keys travel in plaintext inside TLS; the agent seals them
 in its document cache. A document carries at most 64 prefill runs, 256 fills and 64 cache deletes
-and about 640 KiB of mirror work, delivered work first, then oldest first.
+(both delete arrays together) and about 640 KiB of mirror work, delivered work first, then oldest first; the cache list requests
+(at most two pending per storage server) are outside that budget.
 
 **`POST /api/agent/v1/transfer-report`** takes `{"jobs":[{job_id, phase, bytes_done,
 bytes_total, rate_bps, current_file?, error_code?, error_message?, result?}],
@@ -2678,9 +2688,13 @@ a store error is logged, neither closes the connection.
 A report may carry the storage mirror's part `mirror` = `{prefill:[{run_id, state, code?,
 entries:[{index, state, code?, message?}], artifacts:[{source, holder_server_id, paths}]}],
 fills:[{run_id, source, state, done, failed, code?}], cache_deletes:[{id, state, entries,
-bytes}]}` (run states `running`, `done`, `failed`; entry states `ok`, `failed`). A part beyond
-its bounds (64 runs, 256 fills, 64 deletes, 500 entries or 256 artifact groups per run) is
-dropped on its own and the jobs are still ingested.
+bytes}] (the results of both delete arrays, by id), cache_lists:[{id, state, code?, entries:[{key, size, kind, origin, fetched_at,
+last_access, unverified}], next, matched}]}` (run states `running`, `done`, `failed`; entry
+states `ok`, `failed`; list states `done`, `failed`). A part beyond its bounds (64 runs, 256
+fills, 64 deletes, 500 entries or 256 artifact groups per run) is dropped on its own and the jobs
+are still ingested; a cache list result beyond its bounds (200 entries, a key or `next` over 1024
+bytes) fails its listing with `mirror.bad_response` alone, and more than 2 list results drop the
+list results only.
 
 | Frame | Direction | Payload |
 |---|---|---|

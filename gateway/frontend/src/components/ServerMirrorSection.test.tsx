@@ -25,6 +25,10 @@ const containerEnvLines = [
   'UV_DEFAULT_INDEX=http://172.17.0.1:7480/pypi/simple/',
   'UV_INDEX=pytorch-cu128=http://172.17.0.1:7480/pytorch-cu128/simple/',
   'UV_INDEX_STRATEGY=unsafe-best-match',
+  'OP_MIRROR_HUGGINGFACE_URL=http://172.17.0.1:7480/huggingface/',
+  'OP_MIRROR_FILES_URL=http://172.17.0.1:7480/files/',
+  'HF_ENDPOINT=http://172.17.0.1:7480/huggingface/',
+  'HF_HUB_DISABLE_XET=1',
 ];
 
 function mirror(over: Partial<ServerMirror> = {}): ServerMirror {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -168,14 +169,14 @@ func TestStoreCommitAndLookup(t *testing.T) {
 	if u := s.Usage()["pypi"]; u != (Usage{Entries: 1, Bytes: int64(len(data))}) {
 		t.Fatalf("Usage = %+v", u)
 	}
-	if err := s.MarkOrigin("pypi", "files/torch/x.whl", OriginPrefill); err != nil {
-		t.Fatalf("MarkOrigin: %v", err)
+	if err := s.MarkPrefill("pypi", "files/torch/x.whl"); err != nil {
+		t.Fatalf("MarkPrefill: %v", err)
 	}
-	if err := s.MarkOrigin("pypi", "missing", OriginPrefill); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("MarkOrigin(missing) = %v, want ErrNotFound", err)
+	if err := s.MarkPrefill("pypi", "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("MarkPrefill(missing) = %v, want ErrNotFound", err)
 	}
 	if u := s.Usage()["pypi"]; u.PrefillBytes != int64(len(data)) {
-		t.Fatalf("Usage after MarkOrigin = %+v", u)
+		t.Fatalf("Usage after MarkPrefill = %+v", u)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -897,4 +898,222 @@ func TestStoreSpaceExhaustedLatchLRU(t *testing.T) {
 	if s.SpaceExhausted() {
 		t.Fatal("an eviction that made room kept the latch")
 	}
+}
+
+func putUnverified(t *testing.T, s *Store, source, key string, data []byte) Entry {
+	t.Helper()
+	w, err := s.Begin(source, key, KindArtifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(data); err != nil {
+		w.Abort()
+		t.Fatal(err)
+	}
+	e, err := w.CommitUnverified(nil, OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestStoreCommitUnverifiedPersists(t *testing.T) {
+	dir := t.TempDir()
+	clock := newClock()
+	s := openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	if e := putUnverified(t, s, "files", "a", []byte("data")); !e.Unverified || e.SHA256 != sum([]byte("data")) {
+		t.Fatalf("committed entry = %+v", e)
+	}
+	if e, ok := s.Lookup("files", "a"); !ok || !e.Unverified {
+		t.Fatalf("Lookup = %+v, %v", e, ok)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	if e, ok := s.Lookup("files", "a"); !ok || !e.Unverified {
+		t.Fatalf("after reopen: %+v, %v", e, ok)
+	}
+	put(t, s, "files", "b", KindArtifact, []byte("other"), OriginOnDemand)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// An old-format journal (no "unverified" field) reads as verified.
+	journal := filepath.Join(dir, "index", "files.jsonl")
+	raw, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := bytes.ReplaceAll(raw, []byte(`,"unverified":true`), nil)
+	if bytes.Equal(old, raw) || bytes.Contains(old, []byte("unverified")) {
+		t.Fatalf("test setup: journal = %s", raw)
+	}
+	if err := os.WriteFile(journal, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	defer s.Close()
+	if e, ok := s.Lookup("files", "a"); !ok || e.Unverified {
+		t.Fatalf("old journal entry = %+v, %v", e, ok)
+	}
+}
+
+func TestStoreMarkVerified(t *testing.T) {
+	dir := t.TempDir()
+	clock := newClock()
+	s := openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	putUnverified(t, s, "files", "a", []byte("data"))
+	if err := s.MarkVerified("files", "a", sum([]byte("data"))); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Lookup("files", "a"); e.Unverified {
+		t.Fatal("still unverified")
+	}
+	if err := s.MarkVerified("files", "absent", sum([]byte("data"))); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("absent key: %v, want ErrNotFound", err)
+	}
+	// A key recommitted with other content is not marked by the old hash.
+	if _, _, err := s.Remove("files", "a"); err != nil {
+		t.Fatal(err)
+	}
+	putUnverified(t, s, "files", "a", []byte("replacement"))
+	if err := s.MarkVerified("files", "a", sum([]byte("data"))); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale hash: %v, want ErrNotFound", err)
+	}
+	if e, _ := s.Lookup("files", "a"); !e.Unverified {
+		t.Fatal("a stale hash marked the new entry verified")
+	}
+	if err := s.MarkVerified("files", "a", sum([]byte("replacement"))); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Lookup("files", "a"); e.Unverified {
+		t.Fatal("still unverified")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	defer s.Close()
+	if e, ok := s.Lookup("files", "a"); !ok || e.Unverified {
+		t.Fatalf("after reopen: %+v, %v", e, ok)
+	}
+}
+
+func TestStoreRemoveExactKey(t *testing.T) {
+	s := openStore(t, t.TempDir(), Retention{Mode: "keep"}, 0, newClock())
+	defer s.Close()
+	put(t, s, "s", "a/b", KindArtifact, []byte("one"), OriginOnDemand)
+	put(t, s, "s", "a/bc", KindArtifact, []byte("two"), OriginOnDemand)
+	if removed, size, err := s.Remove("s", "a/b"); err != nil || !removed || size != int64(len("one")) {
+		t.Fatalf("Remove = %v, %d, %v; want true, 3, nil", removed, size, err)
+	}
+	if _, ok := s.Lookup("s", "a/b"); ok {
+		t.Fatal("a/b still present")
+	}
+	if _, ok := s.Lookup("s", "a/bc"); !ok {
+		t.Fatal("a/bc was removed too")
+	}
+	if n := s.Usage()["s"].Entries; n != 1 {
+		t.Fatalf("entries = %d, want 1", n)
+	}
+	if removed, size, err := s.Remove("s", "a/b"); err != nil || removed || size != 0 {
+		t.Fatalf("second Remove = %v, %d, %v", removed, size, err)
+	}
+}
+
+// TestMarkPrefillUpgradesOnDemandOnly: MarkPrefill turns an on-demand entry
+// prefill and leaves a sync entry sync; a missing key is ErrNotFound.
+func TestMarkPrefillUpgradesOnDemandOnly(t *testing.T) {
+	s := openStore(t, t.TempDir(), Retention{Mode: "keep"}, 0, newClock())
+	defer s.Close()
+	put := func(key string, o Origin) {
+		t.Helper()
+		w, err := s.Begin("pypi", key, KindMeta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("page")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Commit(nil, o, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("on-demand", OriginOnDemand)
+	put("sync", OriginSync)
+	put("prefill", OriginPrefill)
+	for _, k := range []string{"on-demand", "sync", "prefill"} {
+		if err := s.MarkPrefill("pypi", k); err != nil {
+			t.Fatalf("MarkPrefill(%s): %v", k, err)
+		}
+	}
+	for k, want := range map[string]Origin{"on-demand": OriginPrefill, "sync": OriginSync, "prefill": OriginPrefill} {
+		if e, ok := s.Lookup("pypi", k); !ok || e.Origin != want {
+			t.Errorf("%s: %+v %v, want origin %v", k, e, ok, want)
+		}
+	}
+	if err := s.MarkPrefill("pypi", "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("MarkPrefill(missing) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestStoreListPagesAndPrefix(t *testing.T) {
+	s := openStore(t, t.TempDir(), Retention{Mode: "keep"}, 0, newClock())
+	for _, k := range []string{"a/1", "a/2", "a/3", "b/1"} {
+		put(t, s, "s", k, KindArtifact, []byte(k), OriginOnDemand)
+	}
+	keys := func(es []Entry) []string {
+		var out []string
+		for _, e := range es {
+			out = append(out, e.Key)
+		}
+		return out
+	}
+	es, next, matched := s.List("s", "a/", "", 2)
+	if got := keys(es); len(got) != 2 || got[0] != "a/1" || got[1] != "a/2" || next != "a/2" || matched != 3 {
+		t.Fatalf("page 1 = %v next %q matched %d", got, next, matched)
+	}
+	es, next, matched = s.List("s", "a/", "a/2", 2)
+	if got := keys(es); len(got) != 1 || got[0] != "a/3" || next != "" || matched != 3 {
+		t.Fatalf("page 2 = %v next %q matched %d", got, next, matched)
+	}
+	if es, next, matched = s.List("nope", "", "", 0); len(es) != 0 || next != "" || matched != 0 {
+		t.Fatalf("unknown source = %v %q %d", es, next, matched)
+	}
+	// An over-long key is skipped but still counted.
+	long := "a/" + string(bytesOf('x', 1100))
+	put(t, s, "s", long, KindArtifact, []byte("long"), OriginOnDemand)
+	es, _, matched = s.List("s", "a/", "", 200)
+	if len(es) != 3 || matched != 4 {
+		t.Fatalf("long key: %d entries, matched %d; want 3, 4", len(es), matched)
+	}
+	// A key that is not UTF-8 or holds a control character is skipped (the
+	// gateway refuses such a key) but still counted.
+	for _, k := range []string{"a/\xff", "a/x\u0085y"} {
+		put(t, s, "s", k, KindArtifact, []byte(k), OriginOnDemand)
+	}
+	es, _, matched = s.List("s", "a/", "", 200)
+	if len(es) != 3 || matched != 6 {
+		t.Fatalf("unusable keys: %d entries, matched %d; want 3, 6", len(es), matched)
+	}
+	// The limit is clamped to 200 and a negative one means the default.
+	for i := range 300 {
+		put(t, s, "s", fmt.Sprintf("z/%03d", i), KindArtifact, []byte{byte(i), byte(i >> 8)}, OriginOnDemand)
+	}
+	es, next, matched = s.List("s", "z/", "", 100000)
+	if len(es) != 200 || next != "z/199" || matched != 300 {
+		t.Fatalf("limit not clamped: %d next %q matched %d", len(es), next, matched)
+	}
+	if es, _, _ = s.List("s", "z/", "z/150", -5); len(es) != 100 || es[0].Key != "z/151" {
+		t.Fatalf("negative limit: %d first %q", len(es), es[0].Key)
+	}
+}
+
+func bytesOf(c byte, n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = c
+	}
+	return b
 }

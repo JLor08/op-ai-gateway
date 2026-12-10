@@ -140,6 +140,13 @@ func testSource() mirror.Source {
 // storage listener and the internal endpoint do.
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
+	return newTestEnvFor(t, testSource(), nil)
+}
+
+// newTestEnvFor is newTestEnv for src, with the upstream transport passed
+// through tweak (nil: unchanged).
+func newTestEnvFor(t *testing.T, src mirror.Source, tweak func(*http.Transport)) *testEnv {
+	t.Helper()
 	e := &testEnv{up: newUpstream(t)}
 	e.online.Store(true)
 	now := func() time.Time { return time.Now().Add(time.Duration(e.shift.Load())) }
@@ -148,11 +155,15 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	tr := e.up.transport()
+	if tweak != nil {
+		tweak(tr.(*http.Transport))
+	}
 	f := mirror.NewFetcher(mirror.FetcherOptions{
-		Internet: e.online.Load, Transport: e.up.transport(),
+		Internet: e.online.Load, Transport: tr,
 		Getenv: func(string) string { return "" }, Logger: slog.New(slog.DiscardHandler),
 	})
-	h := New().Handler(mirror.Env{Source: testSource(), Cache: mirror.NewCache(st, f), Origin: store.OriginOnDemand})
+	h := New().Handler(mirror.Env{Source: src, Cache: mirror.NewCache(st, f), Origin: store.OriginOnDemand})
 	e.h = h
 	mux := http.NewServeMux()
 	mux.Handle("/v1/mirror/pypi/", http.StripPrefix("/v1/mirror/pypi", h))
@@ -450,6 +461,53 @@ func TestFileHostNotAllowed(t *testing.T) {
 	}
 }
 
+// A wildcard redirect host ("*.<domain>") admits file links on its
+// subdomains, as the fetcher does: the link is rewritten and the file served.
+// The bare domain and look-alike hosts stay refused.
+func TestFileWildcardRedirectHost(t *testing.T) {
+	src := testSource()
+	src.RedirectHosts = []string{"*.cdn.example.com"}
+	// The test certificate covers *.example.com only; verifying every host
+	// against one name keeps TLS on while the host rule is under test.
+	e := newTestEnvFor(t, src, func(tr *http.Transport) { tr.TLSClientConfig.ServerName = "files.example.com" })
+	data := []byte("wheel bytes")
+	const file = "eu.cdn.example.com/p/pkg-1.0-py3-none-any.whl"
+	links := []string{
+		"https://" + file,
+		"https://cdn.example.com/p/bare-1.0-py3-none-any.whl",
+		"https://evilcdn.example.com/p/look-1.0-py3-none-any.whl",
+		"https://eu.cdn.example.com.evil.test/p/suffix-1.0-py3-none-any.whl",
+		"https://evil.test/p/eu.cdn.example.com-1.0-py3-none-any.whl",
+	}
+	var body strings.Builder
+	body.WriteString("<html><body>")
+	for _, l := range links {
+		body.WriteString(`<a href="` + l + `#sha256=` + sha(data) + `">x</a>`)
+	}
+	body.WriteString("</body></html>")
+	e.up.set("pypi.example.com/simple/pkg/", "text/html", []byte(body.String()))
+	e.up.set(file, "application/octet-stream", data)
+	page := e.get(t, "/v1/mirror/pypi/simple/pkg/")
+	if page.status != 200 || !strings.Contains(string(page.body), `href="../../files/pkg/`+file+`#sha256=`) {
+		t.Fatalf("page: status %d, body %s", page.status, page.body)
+	}
+	for _, l := range links[1:] {
+		if strings.Contains(string(page.body), strings.TrimPrefix(l, "https://")) {
+			t.Errorf("link %s kept: %s", l, page.body)
+		}
+	}
+	a := e.get(t, "/v1/mirror/pypi/files/pkg/"+file)
+	if a.status != 200 || string(a.body) != string(data) {
+		t.Fatalf("file on the subdomain: status %d, body %q", a.status, a.body)
+	}
+	for _, host := range []string{"cdn.example.com", "evilcdn.example.com", "eu.cdn.example.com.evil.test", "evil.test"} {
+		a := e.get(t, "/v1/mirror/pypi/files/pkg/"+host+"/p/pkg-1.0-py3-none-any.whl")
+		if a.status != http.StatusBadGateway || errCode(t, a) != "mirror.host_not_allowed" {
+			t.Errorf("%s: status %d, body %s", host, a.status, a.body)
+		}
+	}
+}
+
 func TestMissOfflineHeader(t *testing.T) {
 	e := newTestEnv(t)
 	e.online.Store(false)
@@ -528,7 +586,7 @@ func TestTypeDescriptor(t *testing.T) {
 		t.Fatalf("BaseURLField = %q", a.BaseURLField())
 	}
 	d := a.Type()
-	if d.Type != "pypi" || d.AdapterVersion != 1 || d.Tool != "uv" {
+	if d.Type != "pypi" || d.AdapterVersion != 2 || d.Tool != "uv" || !d.Primary || d.Unverified {
 		t.Fatalf("descriptor = %+v", d)
 	}
 	if len(d.ConfigFields) != 1 || d.ConfigFields[0].Name != "index_url" || d.ConfigFields[0].Kind != "url" || !d.ConfigFields[0].Required {

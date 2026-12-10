@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -33,9 +34,6 @@ const (
 	maxMirrorFieldValueBytes  = 2048
 	maxMirrorProfileNameRunes = 64
 	maxMirrorCredentialEnvLen = 128
-	// mirrorPrimaryType is the source type whose profile sources need one
-	// default index (spec 5.2, Ruling 6).
-	mirrorPrimaryType = "pypi"
 )
 
 var (
@@ -70,6 +68,10 @@ type mirrorRuntime struct {
 	// badConfig holds, per source id whose stored config cannot be decoded,
 	// the SHA-256 of that config as last logged (logUnreadableMirrorConfigs).
 	badConfig map[string][sha256.Size]byte
+	// prefillPaths holds, per resolving prefill run, the artifact path count
+	// of its last running report (guarded by prefillMu; dropped when the run
+	// leaves resolving): a report whose count grew is progress.
+	prefillPaths map[string]int
 }
 
 // noteMirrorCaps records the agent's latest mirror (serve) and mirror_client
@@ -199,7 +201,14 @@ func cloneMirrorClientCaps(c MirrorClientCaps) MirrorClientCaps {
 		}
 		c.Config = cfg
 	}
-	c.Setup = slices.Clone(c.Setup)
+	if c.Setup != nil {
+		setup := make([]MirrorSetupStatus, len(c.Setup))
+		for i, st := range c.Setup {
+			st.Flags = slices.Clone(st.Flags)
+			setup[i] = st
+		}
+		c.Setup = setup
+	}
 	return c
 }
 
@@ -249,8 +258,13 @@ func (s *Service) mirrorServerTypes(ctx context.Context, srv routing.AIServer) (
 	return serve.Types, nil
 }
 
-// normalizeMirrorType gives a descriptor's lists non-nil values.
+// normalizeMirrorType gives a descriptor's lists non-nil values. A pypi
+// descriptor of adapter version 1 is the descriptor of 0.30.0 agents, which
+// predates the primary flag: pypi was the primary type then.
 func normalizeMirrorType(t MirrorTypeDTO) MirrorTypeDTO {
+	if t.Type == mirrorPrefillUVType && t.AdapterVersion < 2 {
+		t.Primary = true
+	}
 	if t.ConfigFields == nil {
 		t.ConfigFields = []MirrorFieldDTO{}
 	}
@@ -537,8 +551,20 @@ func validMirrorHost(h string) bool {
 	return true
 }
 
-// normalizeMirrorHosts lower-cases and checks redirect hosts, dropping
-// repeats; the list reads back non-nil.
+// validMirrorRedirectHost reports a redirect host: a bare host name
+// (validMirrorHost) or a wildcard "*.<domain>" whose domain is one with at
+// least two labels. The agent's wildcard matches one or more labels before
+// the domain, never the domain itself, and never a one-label domain.
+func validMirrorRedirectHost(h string) bool {
+	domain, wild := strings.CutPrefix(h, "*.")
+	if !wild {
+		return validMirrorHost(h)
+	}
+	return validMirrorHost(domain) && strings.Contains(domain, ".")
+}
+
+// normalizeMirrorHosts lower-cases and checks redirect hosts
+// (validMirrorRedirectHost), dropping repeats; the list reads back non-nil.
 func normalizeMirrorHosts(in []string) ([]string, error) {
 	if len(in) > maxMirrorRedirectHosts {
 		return nil, fmt.Errorf("%w: more than %d redirect hosts", ErrMirrorConfigInvalid, maxMirrorRedirectHosts)
@@ -546,8 +572,8 @@ func normalizeMirrorHosts(in []string) ([]string, error) {
 	out := make([]string, 0, len(in))
 	for _, raw := range in {
 		h := strings.ToLower(strings.TrimSpace(raw))
-		if !validMirrorHost(h) {
-			return nil, fmt.Errorf("%w: redirect host %q is not a bare host name", ErrMirrorConfigInvalid, raw)
+		if !validMirrorRedirectHost(h) {
+			return nil, fmt.Errorf("%w: redirect host %q is not a bare host name or *.<domain>", ErrMirrorConfigInvalid, raw)
 		}
 		if !slices.Contains(out, h) {
 			out = append(out, h)
@@ -696,12 +722,16 @@ func validateMirrorSource(req MirrorSourceRequest, types map[string]MirrorTypeDT
 }
 
 // validateMirrorProfileSources checks a profile's source list: the sources
-// exist, none twice, at most one per variant group, and exactly one primary
-// pypi source when any pypi source is present (primary only on pypi). It
-// returns the links and the profile's types in first-use order.
-func validateMirrorProfileSources(in []MirrorProfileSourceRequest, sources map[string]routing.MirrorSource) ([]routing.MirrorProfileSource, []string, error) {
+// exist, none twice, at most one per variant group, and for every type whose
+// descriptor in types sets primary, exactly one primary source of that type
+// when the profile holds any; a primary on a type whose descriptor does not
+// set it is refused. A type types does not know is not checked here
+// (validateMirrorTarget refuses it on a profile write; a recheck after a
+// source write keeps a profile whose type no storage server reports right
+// now). It returns the links and the profile's types in first-use order.
+func validateMirrorProfileSources(in []MirrorProfileSourceRequest, sources map[string]routing.MirrorSource, types map[string]MirrorTypeDTO) ([]routing.MirrorProfileSource, []string, error) {
 	links := make([]routing.MirrorProfileSource, 0, len(in))
-	chk := profileSourceCheck{seen: map[string]bool{}, groups: map[string]bool{}}
+	chk := profileSourceCheck{seen: map[string]bool{}, groups: map[string]bool{}, primaries: map[string]int{}, types: types}
 	for _, ps := range in {
 		src, ok := sources[ps.SourceID]
 		if !ok {
@@ -712,8 +742,10 @@ func validateMirrorProfileSources(in []MirrorProfileSourceRequest, sources map[s
 		}
 		links = append(links, routing.MirrorProfileSource{SourceID: src.ID, Primary: ps.Primary})
 	}
-	if chk.primaryTypeCount > 0 && chk.primaryCount != 1 {
-		return nil, nil, fmt.Errorf("%w: %d primary sources, want exactly one", ErrMirrorProfilePrimary, chk.primaryCount)
+	for _, t := range chk.typeOrder {
+		if n := chk.primaries[t]; types[t].Primary && n != 1 {
+			return nil, nil, fmt.Errorf("%w: %d primary %s sources, want exactly one", ErrMirrorProfilePrimary, n, t)
+		}
 	}
 	return links, chk.typeOrder, nil
 }
@@ -721,11 +753,11 @@ func validateMirrorProfileSources(in []MirrorProfileSourceRequest, sources map[s
 // profileSourceCheck accumulates what validateMirrorProfileSources checks
 // across a profile's sources.
 type profileSourceCheck struct {
-	typeOrder        []string // the profile's types in first-use order
-	seen             map[string]bool
-	groups           map[string]bool
-	primaryCount     int // sources marked primary
-	primaryTypeCount int // sources of the primary type
+	typeOrder []string // the profile's types in first-use order
+	seen      map[string]bool
+	groups    map[string]bool
+	primaries map[string]int // sources marked primary, per type
+	types     map[string]MirrorTypeDTO
 }
 
 // add checks one source of the profile against those before it.
@@ -740,14 +772,11 @@ func (c *profileSourceCheck) add(ps MirrorProfileSourceRequest, src routing.Mirr
 		}
 		c.groups[src.VariantGroup] = true
 	}
-	switch {
-	case src.Type == mirrorPrimaryType:
-		c.primaryTypeCount++
-		if ps.Primary {
-			c.primaryCount++
+	if ps.Primary {
+		if typ, known := c.types[src.Type]; known && !typ.Primary {
+			return fmt.Errorf("%w: a %s source cannot be primary", ErrMirrorProfilePrimary, src.Type)
 		}
-	case ps.Primary:
-		return fmt.Errorf("%w: only a %s source can be primary", ErrMirrorProfilePrimary, mirrorPrimaryType)
+		c.primaries[src.Type]++
 	}
 	if !slices.Contains(c.typeOrder, src.Type) {
 		c.typeOrder = append(c.typeOrder, src.Type)
@@ -773,31 +802,30 @@ func validateMirrorTarget(target map[string]string, typeOrder []string, types ma
 	return out, nil
 }
 
-// validateMirrorPrefill checks the prefill list: at most 500 entries whose
-// specs total at most 256 KiB, each of one of the profile's types with a
-// non-blank spec of at most 4 KiB and no control characters. A pypi spec must
-// also pass the agent's own screen (checkMirrorPrefillSpecLine).
-func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string) ([]routing.MirrorPrefillEntry, error) {
+// validateMirrorPrefill checks the prefill list: at most 500 entries, each
+// of one of the profile's types with a non-blank spec of printable text. A
+// type with a checker (mirrorPrefillSpecCheckers) must pass it and has its
+// canonical spec stored; any other type stores the trimmed spec. Each stored
+// spec is at most 4 KiB and the stored specs total at most 256 KiB. An entry
+// of a type with a coverage rule (mirrorPrefillCoverage) must also be covered
+// by the configs of the profile's sources of its type (configs, by type), as
+// the resolver matches it.
+func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string, configs map[string][]map[string]string) ([]routing.MirrorPrefillEntry, error) {
 	if len(in) > maxMirrorPrefillEntries {
 		return nil, fmt.Errorf("%w: more than %d prefill entries", ErrMirrorConfigInvalid, maxMirrorPrefillEntries)
 	}
 	out := make([]routing.MirrorPrefillEntry, 0, len(in))
 	total := 0
 	for i, e := range in {
-		spec := strings.TrimSpace(e.Spec)
-		switch {
-		case !slices.Contains(typeOrder, e.Type):
+		if !slices.Contains(typeOrder, e.Type) {
 			return nil, fmt.Errorf("%w: prefill entry %d has type %q, not one of the profile's", ErrMirrorConfigInvalid, i, e.Type)
-		case spec == "" || len(spec) > maxMirrorPrefillSpecBytes || !utf8.ValidString(spec) || strings.ContainsFunc(spec, unicode.IsControl):
-			// A control character (a newline above all) could smuggle a
-			// second requirement line or a uv option into the resolver's
-			// input.
-			return nil, fmt.Errorf("%w: prefill entry %d spec is blank, too long or not printable text", ErrMirrorConfigInvalid, i)
 		}
-		if e.Type == mirrorPrefillUVType {
-			if reason := checkMirrorPrefillSpecLine(spec); reason != "" {
-				return nil, fmt.Errorf("%w: prefill entry %d spec refused: %s", ErrMirrorConfigInvalid, i, reason)
-			}
+		spec, subject, err := canonicalMirrorPrefillSpec(i, e)
+		if err != nil {
+			return nil, err
+		}
+		if covered, ok := mirrorPrefillCoverage[e.Type]; ok && !covered(subject, configs[e.Type]) {
+			return nil, fmt.Errorf("%w: prefill entry %d: no %s source of the profile covers the URL", ErrMirrorConfigInvalid, i, e.Type)
 		}
 		if total += len(spec); total > maxMirrorPrefillListBytes {
 			// The list travels whole in the resolver's transfer document,
@@ -809,6 +837,59 @@ func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string) ([]ro
 	return out, nil
 }
 
+// canonicalMirrorPrefillSpec returns the spec to store for entry i: the
+// type's canonical spec (mirrorPrefillSpecCheckers), else the trimmed spec,
+// at most 4 KiB either way, and the subject its coverage rule reads (the
+// checker's, else the spec). A raw spec longer than the whole list's bound
+// is refused before any parsing. A JSON-typed spec (mirrorPrefillJSONSpecs)
+// is compacted first, so the whitespace of a formatted object passes the
+// printable-text check; a raw control character inside a JSON string is no
+// JSON and stays refused.
+func canonicalMirrorPrefillSpec(i int, e MirrorPrefillEntryDTO) (spec, subject string, err error) {
+	spec = strings.TrimSpace(e.Spec)
+	if mirrorPrefillJSONSpecs[e.Type] && len(spec) <= maxMirrorPrefillListBytes {
+		var b bytes.Buffer
+		if json.Compact(&b, []byte(spec)) == nil {
+			spec = b.String()
+		}
+	}
+	if spec == "" || len(spec) > maxMirrorPrefillListBytes || !utf8.ValidString(spec) || strings.ContainsFunc(spec, unicode.IsControl) {
+		// A control character (a newline above all) could smuggle a
+		// second requirement line or a uv option into the resolver's
+		// input.
+		return "", "", fmt.Errorf("%w: prefill entry %d spec is blank, too long or not printable text", ErrMirrorConfigInvalid, i)
+	}
+	subject = spec
+	if check, ok := mirrorPrefillSpecCheckers[e.Type]; ok {
+		canonical, subj, reason := check(spec)
+		if reason != "" {
+			return "", "", fmt.Errorf("%w: prefill entry %d spec refused: %s", ErrMirrorConfigInvalid, i, reason)
+		}
+		spec, subject = canonical, subj
+	}
+	if len(spec) > maxMirrorPrefillSpecBytes {
+		return "", "", fmt.Errorf("%w: prefill entry %d spec is longer than %d bytes", ErrMirrorConfigInvalid, i, maxMirrorPrefillSpecBytes)
+	}
+	return spec, subject, nil
+}
+
+// mirrorProfileConfigs are the decoded configs of the sources among links,
+// by type, in profile order (a source whose stored config is unreadable has
+// none), for the prefill coverage rules (mirrorPrefillCoverage).
+func mirrorProfileConfigs(links []routing.MirrorProfileSource, sources map[string]routing.MirrorSource) map[string][]map[string]string {
+	out := map[string][]map[string]string{}
+	for _, ps := range links {
+		src, ok := sources[ps.SourceID]
+		if !ok {
+			continue
+		}
+		if cfg, err := decodeMirrorSourceConfig(src); err == nil {
+			out[src.Type] = append(out[src.Type], cfg)
+		}
+	}
+	return out
+}
+
 // validateMirrorProfile checks a profile request and returns the profile to
 // store (without id and times).
 func validateMirrorProfile(req MirrorProfileRequest, sources map[string]routing.MirrorSource, types map[string]MirrorTypeDTO) (routing.MirrorProfile, error) {
@@ -816,7 +897,7 @@ func validateMirrorProfile(req MirrorProfileRequest, sources map[string]routing.
 	if name == "" || utf8.RuneCountInString(name) > maxMirrorProfileNameRunes || !utf8.ValidString(name) || strings.ContainsFunc(name, unicode.IsControl) {
 		return routing.MirrorProfile{}, fmt.Errorf("%w: profile name", ErrMirrorNameInvalid)
 	}
-	links, typeOrder, err := validateMirrorProfileSources(req.Sources, sources)
+	links, typeOrder, err := validateMirrorProfileSources(req.Sources, sources, types)
 	if err != nil {
 		return routing.MirrorProfile{}, err
 	}
@@ -824,7 +905,7 @@ func validateMirrorProfile(req MirrorProfileRequest, sources map[string]routing.
 	if err != nil {
 		return routing.MirrorProfile{}, err
 	}
-	prefill, err := validateMirrorPrefill(req.Prefill, typeOrder)
+	prefill, err := validateMirrorPrefill(req.Prefill, typeOrder, mirrorProfileConfigs(links, sources))
 	if err != nil {
 		return routing.MirrorProfile{}, err
 	}
@@ -1016,9 +1097,11 @@ func (s *Service) CreateMirrorSource(ctx context.Context, p auth.Token, req Mirr
 
 // UpdateMirrorSource replaces a source (system scope only). The profiles
 // holding it are checked again with the new source in place: its variant
-// group and type must keep them free of conflicts and primary errors, and a
+// group and type must keep them free of conflicts and primary errors, a
 // changed type must accept their targets and leave their prefill entries of
-// a type the profile still holds.
+// a type the profile still holds, and a changed type or files config must
+// leave their files entries covered (recheckSourceProfiles,
+// mirrorPrefillCoverage).
 func (s *Service) UpdateMirrorSource(ctx context.Context, p auth.Token, id string, req MirrorSourceRequest) (MirrorSourceDTO, error) {
 	if !isSystem(p) {
 		return MirrorSourceDTO{}, ErrPrincipalForbidden
@@ -1039,7 +1122,7 @@ func (s *Service) UpdateMirrorSource(ctx context.Context, p auth.Token, id strin
 		src.ID, src.CreatedAt, src.UpdatedAt = id, cur.CreatedAt, s.clock().UTC()
 		next := maps.Clone(st.byID)
 		next[id] = src
-		if err := recheckSourceProfiles(st.profiles, next, id, src.Type != cur.Type, types); err != nil {
+		if err := recheckSourceProfiles(st.profiles, next, id, sourceChange(cur, src), types); err != nil {
 			return nil, err
 		}
 		return nil, mirrorStoreErr(s.routes.UpdateMirrorSource(ctx, src))
@@ -1050,27 +1133,52 @@ func (s *Service) UpdateMirrorSource(ctx context.Context, p auth.Token, id strin
 	return s.mirrorSourceByID(ctx, id)
 }
 
+// mirrorSourceChange is what a source write changed that its profiles
+// depend on beyond their source list: its type (the profiles' targets and
+// prefill types), and the config of a source whose type has a prefill
+// coverage rule (mirrorPrefillCoverage).
+type mirrorSourceChange struct{ typ, coverageConfig bool }
+
+func sourceChange(cur, next routing.MirrorSource) mirrorSourceChange {
+	_, covers := mirrorPrefillCoverage[next.Type]
+	return mirrorSourceChange{
+		typ:            cur.Type != next.Type,
+		coverageConfig: covers && cur.ConfigJSON != next.ConfigJSON,
+	}
+}
+
 // recheckSourceProfiles checks the profiles that hold source id again with
-// the source's new state in next. With typeChanged a profile must also accept
-// the new type's target fields and keep its prefill entries of a type it
-// still holds.
-func recheckSourceProfiles(profiles []routing.MirrorProfile, next map[string]routing.MirrorSource, id string, typeChanged bool, types map[string]MirrorTypeDTO) error {
+// the source's new state in next. A changed type must also leave each
+// profile's target valid for its types; a changed type or coverage config
+// must leave its prefill entries valid (of a type it still holds, covered by
+// its sources of their type).
+func recheckSourceProfiles(profiles []routing.MirrorProfile, next map[string]routing.MirrorSource, id string, change mirrorSourceChange, types map[string]MirrorTypeDTO) error {
 	for _, prof := range profiles {
 		if !slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == id }) {
 			continue
 		}
-		_, typeOrder, err := validateMirrorProfileSources(profileSourceRequests(prof), next)
-		if err == nil && typeChanged {
-			_, err = validateMirrorTarget(prof.Target, typeOrder, types)
-			if err == nil {
-				_, err = validateMirrorPrefill(profilePrefillDTOs(prof), typeOrder)
-			}
-		}
-		if err != nil {
+		if err := recheckSourceProfile(prof, next, change, types); err != nil {
 			return fmt.Errorf("profile %q: %w", prof.Name, err)
 		}
 	}
 	return nil
+}
+
+// recheckSourceProfile is recheckSourceProfiles for one profile.
+func recheckSourceProfile(prof routing.MirrorProfile, next map[string]routing.MirrorSource, change mirrorSourceChange, types map[string]MirrorTypeDTO) error {
+	_, typeOrder, err := validateMirrorProfileSources(profileSourceRequests(prof), next, types)
+	if err != nil {
+		return err
+	}
+	if change.typ {
+		if _, err := validateMirrorTarget(prof.Target, typeOrder, types); err != nil {
+			return err
+		}
+	}
+	if change.typ || change.coverageConfig {
+		_, err = validateMirrorPrefill(profilePrefillDTOs(prof), typeOrder, mirrorProfileConfigs(prof.Sources, next))
+	}
+	return err
 }
 
 // DeleteMirrorSource removes a source (system scope only); one a profile or

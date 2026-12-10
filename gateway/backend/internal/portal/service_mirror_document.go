@@ -204,6 +204,8 @@ func (s *Service) mirrorServeSection(ctx context.Context, srv routing.AIServer, 
 		Retention: AgentMirrorRetentionDTO{Mode: routing.MirrorRetentionKeep},
 		Sources:   []AgentMirrorSourceSpecDTO{}, Keys: []AgentMirrorKeyGrantDTO{},
 		Prefill: []AgentMirrorPrefillRunDTO{}, Fills: []AgentMirrorFillDTO{}, CacheDeletes: []AgentMirrorCacheDeleteDTO{},
+		CacheEntryDeletes: []AgentMirrorCacheEntryDeleteDTO{},
+		CacheLists:        s.pendingMirrorCacheLists(serverID),
 	}
 	set, ok := in.st.settingsOf(serverID)
 	if ok {
@@ -214,7 +216,7 @@ func (s *Service) mirrorServeSection(ctx context.Context, srv routing.AIServer, 
 	if err := s.addMirrorWork(ctx, sec, srv, in); err != nil {
 		return nil, err
 	}
-	if len(served) == 0 && len(sec.Prefill) == 0 && len(sec.Fills) == 0 && len(sec.CacheDeletes) == 0 {
+	if len(served) == 0 && len(sec.Prefill) == 0 && len(sec.Fills) == 0 && mirrorDeleteCount(sec) == 0 && len(sec.CacheLists) == 0 {
 		return nil, nil
 	}
 	for _, id := range in.st.identities {
@@ -452,29 +454,49 @@ func (w *mirrorWorkBuilder) fillItem(run routing.MirrorPrefillRun, f routing.Mir
 	return item, nil
 }
 
-// addDeletes appends the unfinished cache deletes of one delivery pass.
+// mirrorDeleteCount is the number of cache deletes sec carries, prefix and
+// exact together (their results share the report's cache_deletes).
+func mirrorDeleteCount(sec *AgentMirrorServeSectionDTO) int {
+	return len(sec.CacheDeletes) + len(sec.CacheEntryDeletes)
+}
+
+// addDeletes appends the unfinished cache deletes of one delivery pass: a
+// prefix delete to cache_deletes, an exact one to cache_entry_deletes. Both
+// arrays share the count bound (maxMirrorDocDeletes) and the byte budget.
+// An exact delete goes only to a server that declares mirror_cache_list
+// (never into cache_deletes, which an older agent reads as a prefix
+// delete); without the declaration it is held back -- not carried, so not
+// stamped -- until the declaration arrives or reconcileDeletes fails it.
 func (w *mirrorWorkBuilder) addDeletes(delivered bool) {
+	exactOK := w.s.agentHas(w.srv.ID, AgentFeatureMirrorCacheList)
 	for _, d := range w.in.deletes {
-		if w.deletesFull || len(w.sec.CacheDeletes) >= maxMirrorDocDeletes {
+		if w.deletesFull || mirrorDeleteCount(w.sec) >= maxMirrorDocDeletes {
 			return
 		}
-		if d.ServerID != w.srv.ID || (d.ProgressAt != nil) != delivered {
+		if d.ServerID != w.srv.ID || (d.ProgressAt != nil) != delivered || (d.Exact && !exactOK) {
+			continue
+		}
+		if d.Exact {
+			item := AgentMirrorCacheEntryDeleteDTO{ID: d.ID, Source: d.SourceName, Key: d.Prefix}
+			if w.deletesFull = !w.budget.fits(item); !w.deletesFull {
+				w.sec.CacheEntryDeletes = append(w.sec.CacheEntryDeletes, item)
+			}
 			continue
 		}
 		item := AgentMirrorCacheDeleteDTO{ID: d.ID, Source: d.SourceName, Prefix: d.Prefix}
-		if !w.budget.fits(item) {
-			w.deletesFull = true
-			return
+		if w.deletesFull = !w.budget.fits(item); !w.deletesFull {
+			w.sec.CacheDeletes = append(w.sec.CacheDeletes, item)
 		}
-		w.sec.CacheDeletes = append(w.sec.CacheDeletes, item)
 	}
 }
 
 // mirrorPrefillRunDoc is a run as its resolver performs it: the profile's
 // target and prefill entries (by position), and every profile source with
-// the OTHER servers serving it that the resolver reaches, in failover order
-// (the internal endpoint serves the resolver's own sources locally and
-// proxies the rest to these endpoints).
+// its config and the OTHER servers serving it that the resolver reaches, in
+// failover order (the internal endpoint serves the resolver's own sources
+// locally and proxies the rest to these endpoints). The config lets the
+// resolver match a files URL to a source it does not serve itself; a client
+// section never carries one.
 func (s *Service) mirrorPrefillRunDoc(run routing.MirrorPrefillRun, prof routing.MirrorProfile, resolver routing.AIServer, in mirrorDocInputs, serving map[string][]mirrorServing, endpoint func(from, to routing.AIServer) (*AgentMirrorEndpointDTO, error)) (AgentMirrorPrefillRunDTO, error) {
 	item := AgentMirrorPrefillRunDTO{
 		RunID: run.ID, Target: maps.Clone(prof.Target),
@@ -492,6 +514,9 @@ func (s *Service) mirrorPrefillRunDoc(run routing.MirrorPrefillRun, prof routing
 		if err != nil {
 			return AgentMirrorPrefillRunDTO{}, err
 		}
+		// A source whose config is unreadable has no endpoints either
+		// (mirrorServers); it travels without a config.
+		route.Config = maps.Clone(in.configs[src.ID])
 		item.Sources = append(item.Sources, route)
 	}
 	// The run's snapshot, not the profile's current list: the results the

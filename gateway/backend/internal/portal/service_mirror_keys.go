@@ -4,11 +4,13 @@
 package portal
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -99,30 +101,32 @@ func (s *Service) rotatedMirrorIdentities(st mirrorState, serverID string) ([]ro
 	return rotated, nil
 }
 
+// Optional mirror-setup flags a target's binary reports (MirrorSetupStatus
+// Flags): --hf, and --no-pypi for a profile without a pypi source (a binary
+// without it applies its --pypi default).
+const (
+	mirrorSetupFlagHF     = "hf"
+	mirrorSetupFlagNoPypi = "no-pypi"
+)
+
 // mirrorSetupCommands builds the one-time system setup command of each
 // target the client reports a setup binary for: native or wsl:<distro>, in
 // the agent's order; a target without a binary, or whose binary is not an
 // absolute path (a leading dash would read as a sudo option), is skipped.
 // The binary is single-quoted against every shell metacharacter
-// (shellQuote). The pypi flags
-// come from the profile (the primary, then the others in profile order); a
-// profile without a pypi source, a client that never reported, or a port
-// outside the forwarder's range yields none.
+// (shellQuote). The flags come from the profile (mirrorPrimarySources) and
+// what the target's binary supports (mirrorSetupArgs); a target that cannot
+// express the profile, a client that never reported, or a port outside the
+// forwarder's range yields none.
 func mirrorSetupCommands(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, client *MirrorClientCaps, containers bool) []MirrorSetupCommandDTO {
 	out := []MirrorSetupCommandDTO{}
 	if client == nil || client.Port < minMirrorClientPort || client.Port > maxMirrorClientPort {
 		return out
 	}
-	primary, extras := mirrorPypiSources(prof, sources)
-	if primary == "" {
+	p := mirrorSetupProfile{port: client.Port, containers: containers}
+	p.pypi, p.extras, p.hf = mirrorPrimarySources(prof, sources)
+	if p.pypi == "" && p.hf == "" {
 		return out
-	}
-	args := "mirror-setup --port " + strconv.Itoa(client.Port) + " --system-tools --pypi " + primary
-	if len(extras) > 0 {
-		args += " --pypi-extra " + strings.Join(extras, ",")
-	}
-	if containers {
-		args += " --containers"
 	}
 	seen := map[string]bool{}
 	for _, set := range client.Setup {
@@ -132,26 +136,75 @@ func mirrorSetupCommands(prof routing.MirrorProfile, sources map[string]routing.
 			continue
 		}
 		seen[set.Target] = true
-		out = append(out, MirrorSetupCommandDTO{Target: set.Target, Command: "sudo " + shellQuote(set.Binary) + " " + args})
+		if args, ok := p.args(set.Flags); ok {
+			out = append(out, MirrorSetupCommandDTO{Target: set.Target, Command: "sudo " + shellQuote(set.Binary) + " " + args})
+		}
 	}
 	return out
 }
 
-// mirrorPypiSources are the names of prof's pypi sources: the primary ("" for
-// none) and the others in profile order.
-func mirrorPypiSources(prof routing.MirrorProfile, sources map[string]routing.MirrorSource) (primary string, extras []string) {
+// mirrorSetupProfile is what a setup command expresses of a profile.
+type mirrorSetupProfile struct {
+	port       int
+	pypi       string   // the primary pypi source, "" for none
+	extras     []string // the other pypi sources, in profile order
+	hf         string   // the primary huggingface source, "" for none
+	containers bool
+}
+
+// args are the mirror-setup arguments for a binary supporting flags: --pypi
+// with the extras when the profile has pypi, else --no-pypi (none when the
+// binary lacks it); --hf when the profile has a huggingface source and the
+// binary supports it. ok is false when nothing of the profile can be set up.
+func (p mirrorSetupProfile) args(flags []string) (string, bool) {
+	hf := p.hf != "" && slices.Contains(flags, mirrorSetupFlagHF)
+	if p.pypi == "" && !hf {
+		return "", false
+	}
+	args := "mirror-setup --port " + strconv.Itoa(p.port) + " --system-tools"
+	switch {
+	case p.pypi != "":
+		args += " --pypi " + p.pypi
+		if len(p.extras) > 0 {
+			args += " --pypi-extra " + strings.Join(p.extras, ",")
+		}
+	case slices.Contains(flags, mirrorSetupFlagNoPypi):
+		args += " --no-pypi"
+	default:
+		// The binary would apply its --pypi default.
+		return "", false
+	}
+	if hf {
+		args += " --hf " + p.hf
+	}
+	if p.containers {
+		args += " --containers"
+	}
+	return args, true
+}
+
+// mirrorPrimarySources are the names of prof's sources a setup command
+// points at: its pypi primary ("" for none) with the other pypi sources in
+// profile order, and its huggingface primary, else its first huggingface
+// source ("" for none; the forwarder's choice, so a recorded setup and the
+// routes agree).
+func mirrorPrimarySources(prof routing.MirrorProfile, sources map[string]routing.MirrorSource) (pypi string, extras []string, hf string) {
+	var firstHF string
 	for _, ps := range prof.Sources {
 		src, ok := sources[ps.SourceID]
-		if !ok || src.Type != mirrorPrimaryType {
-			continue
-		}
-		if ps.Primary {
-			primary = src.Name
-		} else {
+		switch {
+		case !ok:
+		case src.Type == mirrorPrefillUVType && ps.Primary:
+			pypi = src.Name
+		case src.Type == mirrorPrefillUVType:
 			extras = append(extras, src.Name)
+		case src.Type == mirrorHFType && ps.Primary:
+			hf = src.Name
+		case src.Type == mirrorHFType && firstHF == "":
+			firstHF = src.Name
 		}
 	}
-	return primary, extras
+	return pypi, extras, cmp.Or(hf, firstHF)
 }
 
 // shellQuote quotes s for a POSIX shell unless it is plainly safe: in single

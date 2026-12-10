@@ -5,13 +5,13 @@ package serve
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/url"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/transfer"
 	"runtime/debug"
+	"strings"
 )
 
 // applyFillsLocked starts the fills not yet held. A fill is identified by
@@ -65,9 +65,11 @@ func (s *Service) runFill(ctx context.Context, id string, j *job[transfer.Mirror
 	var holder *holderSteps
 	if f.Holder.Host != "" && f.Holder.Port > 0 {
 		// The peer key is read per request: a document may rotate it while
-		// the fill runs.
+		// the fill runs. A key may carry a query (a Hugging Face tree page):
+		// it is split off at the first "?" and sent as the query.
 		get := func(ctx context.Context, src mirror.Source, key string, h http.Header) (*http.Response, error) {
-			return s.peers.do(ctx, f.Holder, http.MethodGet, mirrorPath(src.Name, key), "", h, s.cfg.Load().peerKey)
+			p, rawQuery, _ := strings.Cut(key, "?")
+			return s.peers.do(ctx, f.Holder, http.MethodGet, mirrorPath(src.Name, p), rawQuery, h, s.cfg.Load().peerKey)
 		}
 		env := func(refetch bool) mirror.Env {
 			return mirror.Env{Source: sv.src, Cache: mirror.NewPeerCache(s.st, get, refetch), Origin: store.OriginPrefill}
@@ -90,13 +92,22 @@ func (s *Service) runFill(ctx context.Context, id string, j *job[transfer.Mirror
 }
 
 // fillPath stores one path of sv and reports whether it is stored. The
-// holder is skipped while the document carries no peer key.
+// holder is skipped while the document carries no peer key. A stored
+// metadata document (a Hugging Face revision or tree page) is re-taken from
+// the holder, so the fill replicates the holder's copy; without a holder, or
+// when the holder fails, the local copy counts.
 func (s *Service) fillPath(ctx context.Context, sv *served, holder *holderSteps, p string) bool {
 	name := sv.src.Name
-	if s.stored(name, p) {
-		return true
+	useHolder := holder != nil && s.cfg.Load().peerKey != ""
+	if e, ok := s.st.Lookup(name, p); ok {
+		if e.Kind == store.KindMeta && useHolder {
+			if st, _ := s.fetchThrough(ctx, holder.refetch, p); st != http.StatusOK {
+				s.log.Debug("mirror: refreshing a stored document from the holder failed; keeping the local copy", "source", name, "status", st)
+			}
+		}
+		return s.stored(name, p)
 	}
-	if holder != nil && s.cfg.Load().peerKey != "" {
+	if useHolder {
 		status, missOffline := s.fetchThrough(ctx, holder.plain, p)
 		if status == http.StatusOK && s.stored(name, p) {
 			return true
@@ -121,18 +132,27 @@ func (s *Service) stored(source, key string) bool {
 	if _, ok := s.st.Lookup(source, key); !ok {
 		return false
 	}
-	if err := s.st.MarkOrigin(source, key, store.OriginPrefill); err != nil && !errors.Is(err, store.ErrNotFound) {
-		s.log.Debug("mirror: marking a filled entry as prefill failed", "source", source, "error", err)
-	}
+	s.markPrefill(source, key)
 	return true
 }
+
+// markPrefill marks key as prefill: a path a prefill run reported or a fill
+// took is part of a prefill, whether it was fetched for it or already
+// stored on demand. It is the cache's rule (Cache.MarkPrefill): only an
+// on-demand entry changes, a missing key is skipped.
+func (s *Service) markPrefill(source, key string) { s.cache.MarkPrefill(source, key) }
 
 // fetchThrough runs a GET of path on an adapter handler, discarding the
 // body, and returns the answer's status (0 when the handler aborted -- a
 // hash mismatch after the first byte -- or panicked) and whether it was a
-// miss offline.
+// miss offline. A path may carry a query, split off at the first "?".
 func (s *Service) fetchThrough(ctx context.Context, h http.Handler, path string) (status int, missOffline bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, (&url.URL{Path: "/" + path}).EscapedPath(), http.NoBody)
+	p, rawQuery, _ := strings.Cut(path, "?")
+	target := (&url.URL{Path: "/" + p}).EscapedPath()
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, http.NoBody)
 	if err != nil {
 		return 0, false
 	}

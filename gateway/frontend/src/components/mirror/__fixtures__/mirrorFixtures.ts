@@ -10,6 +10,7 @@ export const pypiType: MirrorType = {
   type: 'pypi',
   adapter_version: 1,
   tool: 'uv',
+  primary: true,
   config_fields: [{ name: 'base_url', kind: 'url', required: true }],
   target_fields: [
     {
@@ -32,6 +33,38 @@ export const pypiType: MirrorType = {
       config: { base_url: 'https://download.pytorch.org/whl/cu128' },
       redirect_hosts: ['download.pytorch.org'],
       variant_group: 'pytorch',
+    },
+  ],
+};
+
+// The huggingface type: a primary-capable source type with no target fields.
+export const hfType: MirrorType = {
+  type: 'huggingface',
+  adapter_version: 1,
+  primary: true,
+  config_fields: [{ name: 'endpoint', kind: 'url', required: true }],
+  target_fields: [],
+  presets: [
+    {
+      name: 'hf',
+      config: { endpoint: 'https://huggingface.co' },
+      redirect_hosts: ['*.hf.co'],
+    },
+  ],
+};
+
+// The files type: unverified (no real-client check yet), no primary.
+export const filesType: MirrorType = {
+  type: 'files',
+  adapter_version: 1,
+  unverified: true,
+  config_fields: [{ name: 'base_url', kind: 'url', required: true }],
+  target_fields: [],
+  presets: [
+    {
+      name: 'github',
+      config: { base_url: 'https://github.com' },
+      redirect_hosts: ['*.githubusercontent.com'],
     },
   ],
 };

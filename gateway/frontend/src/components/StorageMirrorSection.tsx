@@ -46,6 +46,7 @@ import { IconAction } from './shared/IconAction';
 import { StatusChip } from './shared/StatusChip';
 import { MirrorPrefillPanel, type MirrorPrefillApi } from './MirrorPrefillPanel';
 import { mirrorStateLabel } from './mirror/mirrorStates';
+import { MirrorCacheBrowser, type MirrorCacheApi } from './mirror/MirrorCacheBrowser';
 
 export type StorageMirrorApi = Pick<
   PortalApi,
@@ -55,6 +56,7 @@ export type StorageMirrorApi = Pick<
   | 'listMirrorSources'
   | 'listMirrorProfiles'
 > &
+  MirrorCacheApi &
   MirrorPrefillApi;
 
 const GIB = 1024 ** 3;
@@ -437,13 +439,12 @@ function MirrorLastDelete({
   lastDelete,
 }: Readonly<{ t: Translation; lastDelete: MirrorCacheDelete | null }>) {
   if (!lastDelete) return null;
+  const state = mirrorStateLabel(lastDelete.state, t);
   return (
     <Alert severity="info" data-testid="storage-mirror-last-delete">
-      {t.mirrorCacheDeleteStatus(
-        lastDelete.source,
-        lastDelete.prefix,
-        mirrorStateLabel(lastDelete.state, t),
-      )}
+      {lastDelete.exact
+        ? t.mirrorCacheDeleteEntryStatus(lastDelete.prefix, lastDelete.source, state)
+        : t.mirrorCacheDeleteStatus(lastDelete.source, lastDelete.prefix, state)}
     </Alert>
   );
 }
@@ -594,6 +595,14 @@ export function StorageMirrorSection({
             setPrefix('');
             setDeleting(source);
           }}
+        />
+        <MirrorCacheBrowser
+          t={t}
+          api={api}
+          serverId={server.id}
+          sources={rows.map((r) => r.source)}
+          canManage={canManage}
+          onDeleted={setLastDelete}
         />
         {canManage && <MirrorPrefillPanels t={t} api={api} profiles={prefillProfiles} />}
       </Stack>

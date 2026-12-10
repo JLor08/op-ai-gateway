@@ -125,6 +125,9 @@ describe('StorageMirrorSection', () => {
     // A cache the server no longer serves still shows.
     expect(within(table).getByText(t.mirrorStorageNotServed)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: t.mirrorCacheDelete('pypi') })).toBeNull();
+    // The cache browser is there for a viewer, without delete controls.
+    expect(screen.getByRole('button', { name: t.mirrorCacheShow })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: t.mirrorCacheDeleteFilter })).toBeNull();
     expect(screen.queryByRole('button', { name: t.mirrorStorageEdit })).toBeNull();
     expect(screen.queryByRole('button', { name: t.mirrorPrefillRun })).toBeNull();
     expect(api.listMirrorProfiles).not.toHaveBeenCalled();
@@ -139,6 +142,63 @@ describe('StorageMirrorSection', () => {
     });
     expect(await screen.findByText(/sources down/)).toHaveTextContent(
       t.mirrorListLoadFailed('').trim(),
+    );
+  });
+
+  it('reports an entry deleted from the cache browser in the last-delete status', async () => {
+    const entry = {
+      key: 'simple/torch/a.whl',
+      size: 10,
+      kind: 'artifact',
+      origin: 'on_demand',
+      fetched_at: '2026-12-01T10:00:00Z',
+      last_access: '2026-12-02T10:00:00Z',
+      unverified: false,
+    };
+    const api = renderIt(mirror({ can_manage: true }), false, {
+      requestMirrorCacheListing: vi.fn(async () => ({
+        id: 'l1',
+        state: 'ready',
+        source: 'pypi',
+        prefix: '',
+        after: '',
+        next: '',
+        matched: 1,
+        error_code: '',
+        entries: [entry],
+      })),
+      getMirrorCacheListing: vi.fn(),
+      deleteStorageMirrorCache: vi.fn(async () => ({
+        id: 'd2',
+        server_id: 'st1',
+        source: 'pypi',
+        prefix: 'simple/torch/a.whl',
+        exact: true,
+        state: 'queued',
+        entries: 0,
+        bytes: 0,
+        created_at: '2026-12-10T00:00:00Z',
+        finished_at: null,
+      })),
+    });
+    fireEvent.click(await screen.findByRole('button', { name: t.mirrorCacheShow }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: t.mirrorCacheDeleteRow('simple/torch/a.whl') }),
+    );
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: t.mirrorDelete }),
+    );
+    await waitFor(() =>
+      expect(api.deleteStorageMirrorCache).toHaveBeenCalledWith(
+        'st1',
+        'pypi',
+        'simple/torch/a.whl',
+        true,
+      ),
+    );
+    // An exact delete names the one key, not a prefix.
+    expect(await screen.findByTestId('storage-mirror-last-delete')).toHaveTextContent(
+      t.mirrorCacheDeleteEntryStatus('simple/torch/a.whl', 'pypi', t.mirrorStateQueued),
     );
   });
 

@@ -576,7 +576,11 @@ import (
 // is configured -- reports Sample.Mirror and Sample.MirrorClient, and the
 // disk telemetry kind storage_mirror. This is the ONE bump for the whole
 // branch; later commits on it do not bump again.
-const Version = "0.30.0"
+//
+// 0.30.0 -> 0.31.0 is the single bump for storage mirror phase 2 (the
+// huggingface and files source types, integrity checks for git blobs and
+// unverified files).
+const Version = "0.31.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

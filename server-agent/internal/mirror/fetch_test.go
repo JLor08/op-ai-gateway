@@ -329,3 +329,58 @@ func TestFetcherErrorsCarryNoQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestFetcherWildcardRedirectHost(t *testing.T) {
+	run := func(t *testing.T, pattern, target string) error {
+		t.Helper()
+		src := testSource()
+		src.RedirectHosts = []string{pattern}
+		ft := &fakeTransport{h: func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "hub.example" {
+				return redirectTo(r, "https://"+target+"/a"), nil
+			}
+			return respond(r, 200, "ok"), nil
+		}}
+		resp, err := newTestFetcher(ft, true, nil).Get(context.Background(), src, "https://hub.example/simple/a", nil)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+	for _, host := range []string{"us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co"} {
+		if err := run(t, "*.hf.co", host); err != nil {
+			t.Errorf("redirect to %s: %v", host, err)
+		}
+	}
+	for _, host := range []string{"hf.co", "evilhf.co", "hf.co.evil.example"} {
+		if err := run(t, "*.hf.co", host); !errors.Is(err, ErrHostNotAllowed) {
+			t.Errorf("redirect to %s: err = %v, want ErrHostNotAllowed", host, err)
+		}
+	}
+	if err := run(t, "*.co", "hf.co"); !errors.Is(err, ErrHostNotAllowed) {
+		t.Errorf("*.co matched hf.co: %v", err)
+	}
+	if err := run(t, "*.co", "a.hf.co"); !errors.Is(err, ErrHostNotAllowed) {
+		t.Errorf("*.co matched a.hf.co: %v", err)
+	}
+}
+
+func TestStatusErrorHeaderSanitized(t *testing.T) {
+	resp := &http.Response{StatusCode: 404, Header: http.Header{}}
+	resp.Header.Set("X-Error-Code", "Entry\x00Not\x7fFound\xc3\xa9\r")
+	resp.Header.Set("X-Error-Message", strings.Repeat("m", 600))
+	resp.Header.Set("X-Other", "x")
+	se := newStatusError(resp)
+	if got := se.Header.Get("X-Error-Code"); got != "EntryNotFound" {
+		t.Errorf("X-Error-Code = %q", got)
+	}
+	if got := se.Header.Get("X-Error-Message"); got != strings.Repeat("m", 256) {
+		t.Errorf("X-Error-Message length = %d, want 256", len(got))
+	}
+	if len(se.Header) != 2 {
+		t.Errorf("Header = %v", se.Header)
+	}
+	if empty := newStatusError(&http.Response{StatusCode: 404, Header: http.Header{"X-Error-Code": {"\x01\x02"}}}); len(empty.Header) != 0 {
+		t.Errorf("a value without printable bytes was kept: %v", empty.Header)
+	}
+}

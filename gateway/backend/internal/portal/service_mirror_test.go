@@ -839,7 +839,7 @@ func TestUpdateSourceTypeChecksPrefill(t *testing.T) {
 	if _, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{
 		Name: "p", Target: pypiTarget(),
 		Sources: []MirrorProfileSourceRequest{{SourceID: pypi.ID, Primary: true}, {SourceID: gh.ID}},
-		Prefill: []MirrorPrefillEntryDTO{{Type: "files", Spec: "org/repo/releases/v1/tool.tar.gz"}},
+		Prefill: []MirrorPrefillEntryDTO{{Type: "files", Spec: `{"url":"https://github.com/org/repo/releases/download/v1/tool.tar.gz"}`}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -938,5 +938,169 @@ func TestMirrorSetupCommandQuotesShellMetacharacters(t *testing.T) {
 	out, err := exec.Command("/bin/sh", "-c", "printf '%s' "+quoted).Output()
 	if err != nil || string(out) != binary {
 		t.Fatalf("the shell read %q (%v), want %q", out, err, binary)
+	}
+}
+
+// mirrorHFTypeDTO and mirrorFilesTypeDTO are the huggingface and files descriptors
+// as the agent's adapters report them (primary-capable; files unverified).
+func mirrorHFTypeDTO() MirrorTypeDTO {
+	return MirrorTypeDTO{
+		Type: "huggingface", AdapterVersion: 1, Primary: true,
+		ConfigFields: []MirrorFieldDTO{{Name: "base_url", Kind: "url", Required: true}},
+		TargetFields: []MirrorFieldDTO{}, Presets: []MirrorPresetDTO{},
+	}
+}
+
+func mirrorFilesTypeDTO() MirrorTypeDTO {
+	return MirrorTypeDTO{
+		Type: "files", AdapterVersion: 1, Primary: true, Unverified: true,
+		ConfigFields: []MirrorFieldDTO{
+			{Name: "base_url", Kind: "url", Required: true},
+			{Name: "mutable_paths", Kind: "pattern", Pattern: "[A-Za-z0-9._*/,-]{0,1024}"},
+		},
+		TargetFields: []MirrorFieldDTO{}, Presets: []MirrorPresetDTO{},
+	}
+}
+
+// TestProfilePrimaryPerDescriptor: the primary rule follows the descriptors'
+// primary flag per type -- exactly one primary per primary-capable type the
+// profile holds, none on a type without the flag -- and a pypi descriptor of
+// adapter version 1 (0.30.0 agents) counts as primary-capable.
+func TestProfilePrimaryPerDescriptor(t *testing.T) {
+	pypi2 := mirrorPypiType(2)
+	pypi2.Primary = true
+	types := map[string]MirrorTypeDTO{
+		"pypi": pypi2, "huggingface": mirrorHFTypeDTO(), "files": mirrorFilesTypeDTO(),
+		"x": {Type: "x", AdapterVersion: 1},
+	}
+	sources := map[string]routing.MirrorSource{
+		"p1": {ID: "p1", Name: "pypi", Type: "pypi"},
+		"p2": {ID: "p2", Name: "cu128", Type: "pypi"},
+		"h1": {ID: "h1", Name: "hf", Type: "huggingface"},
+		"f1": {ID: "f1", Name: "github", Type: "files"},
+		"x1": {ID: "x1", Name: "x", Type: "x"},
+	}
+	check := func(srcs ...MirrorProfileSourceRequest) error {
+		_, _, err := validateMirrorProfileSources(srcs, sources, types)
+		return err
+	}
+	ps := func(id string, primary bool) MirrorProfileSourceRequest {
+		return MirrorProfileSourceRequest{SourceID: id, Primary: primary}
+	}
+	wantErr(t, "a pypi source without a primary", check(ps("p1", false)), ErrMirrorProfilePrimary)
+	wantErr(t, "an hf source without a primary", check(ps("p1", true), ps("h1", false)), ErrMirrorProfilePrimary)
+	wantErr(t, "two pypi primaries", check(ps("p1", true), ps("p2", true), ps("h1", true)), ErrMirrorProfilePrimary)
+	if err := check(ps("p1", true), ps("p2", false), ps("h1", true), ps("f1", true), ps("x1", false)); err != nil {
+		t.Fatalf("one primary per type: %v", err)
+	}
+	if err := check(ps("h1", true)); err != nil {
+		t.Fatalf("an hf-only profile: %v", err)
+	}
+	wantErr(t, "a primary x source", check(ps("p1", true), ps("x1", true)), ErrMirrorProfilePrimary)
+	// A type the union does not know (no storage server reports it right
+	// now) is not checked: neither a primary flag nor a missing primary is
+	// refused here (a profile write refuses the unknown type itself in
+	// validateMirrorTarget; a source write's recheck keeps the profile).
+	sources["u1"] = routing.MirrorSource{ID: "u1", Name: "u1", Type: "gone"}
+	sources["u2"] = routing.MirrorSource{ID: "u2", Name: "u2", Type: "gone"}
+	if err := check(ps("p1", true), ps("u1", true), ps("u2", true)); err != nil {
+		t.Fatalf("primaries on an unknown type: %v", err)
+	}
+	if err := check(ps("p1", true), ps("u1", false)); err != nil {
+		t.Fatalf("no primary on an unknown type: %v", err)
+	}
+	// The descriptor of 0.30.0 agents: pypi version 1 without the flag.
+	types["pypi"] = normalizeMirrorType(mirrorPypiType(1))
+	if !types["pypi"].Primary {
+		t.Fatal("pypi v1 not normalized to primary")
+	}
+	wantErr(t, "pypi v1 without a primary", check(ps("p1", false)), ErrMirrorProfilePrimary)
+	if err := check(ps("p1", true)); err != nil {
+		t.Fatalf("pypi v1 with a primary: %v", err)
+	}
+	// A pypi descriptor of version 2 without the flag is taken as reported.
+	if normalizeMirrorType(mirrorPypiType(2)).Primary {
+		t.Fatal("pypi v2 without the flag normalized to primary")
+	}
+}
+
+// TestFilesPrefillNeedsCoveringSource: a files prefill entry's URL must lie
+// below the base URL of one of the profile's files sources, at save time and
+// when a files source's config changes later.
+func TestFilesPrefillNeedsCoveringSource(t *testing.T) {
+	m := newMirrorFixture(t)
+	m.reportServe(t, m.both.ID, mirrorPypiType(1), mirrorFilesTypeDTO())
+	gh, err := m.svc.CreateMirrorSource(m.e.ctx, m.system, MirrorSourceRequest{Name: "github", Type: "files", Config: map[string]string{"base_url": "https://github.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(name, url string) error {
+		_, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{
+			Name: name, Sources: []MirrorProfileSourceRequest{{SourceID: gh.ID, Primary: true}},
+			Prefill: []MirrorPrefillEntryDTO{{Type: "files", Spec: `{"url":"` + url + `"}`}},
+		})
+		return err
+	}
+	err = create("a", "https://example.org/x")
+	wantErr(t, "an uncovered URL", err, ErrMirrorConfigInvalid)
+	if err == nil || !strings.Contains(err.Error(), "prefill entry 0: no files source of the profile covers the URL") {
+		t.Fatalf("error = %v", err)
+	}
+	wantErr(t, "a host sharing the base's prefix", create("b", "https://github.comx/y"), ErrMirrorConfigInvalid)
+	if err := create("c", "https://github.com/o/r/releases/download/v1/x"); err != nil {
+		t.Fatalf("a covered URL: %v", err)
+	}
+	// Moving the source's base away from the stored entry is refused (a
+	// config change of a files source rechecks coverage, no type change
+	// needed); a base that still covers it is fine.
+	_, err = m.svc.UpdateMirrorSource(m.e.ctx, m.system, gh.ID, MirrorSourceRequest{Name: "github", Type: "files", Config: map[string]string{"base_url": "https://gitlab.com"}})
+	wantErr(t, "a base no longer covering the entry", err, ErrMirrorConfigInvalid)
+	if err == nil || !strings.Contains(err.Error(), `profile "c"`) {
+		t.Fatalf("error does not name the profile: %v", err)
+	}
+	if _, err := m.svc.UpdateMirrorSource(m.e.ctx, m.system, gh.ID, MirrorSourceRequest{Name: "github", Type: "files", Config: map[string]string{"base_url": "https://github.com/o/"}}); err != nil {
+		t.Fatalf("a base still covering the entry: %v", err)
+	}
+}
+
+// TestSetupCommandsHF: the setup command carries --hf for the profile's
+// primary huggingface source on a target whose binary reports the hf flag,
+// and --no-pypi for a profile without pypi on a binary that knows it; a
+// target that cannot express the profile gets no command.
+func TestSetupCommandsHF(t *testing.T) {
+	sources := map[string]routing.MirrorSource{
+		"p": {ID: "p", Name: "pypi", Type: "pypi"},
+		"h": {ID: "h", Name: "hf", Type: "huggingface"},
+		"g": {ID: "g", Name: "github", Type: "files"},
+	}
+	both := routing.MirrorProfile{Sources: []routing.MirrorProfileSource{{SourceID: "p", Primary: true}, {SourceID: "h", Primary: true}}}
+	hfOnly := routing.MirrorProfile{Sources: []routing.MirrorProfileSource{{SourceID: "g", Primary: true}, {SourceID: "h", Primary: true}}}
+	client := func(flags ...string) *MirrorClientCaps {
+		return &MirrorClientCaps{Port: 7480, Setup: []MirrorSetupStatus{{Target: "native", Binary: "/opt/a", Flags: flags}}}
+	}
+	cases := []struct {
+		what string
+		prof routing.MirrorProfile
+		c    *MirrorClientCaps
+		want string // "" = no command
+	}{
+		{"pypi and hf, new binary", both, client("hf", "no-pypi"), "sudo /opt/a mirror-setup --port 7480 --system-tools --pypi pypi --hf hf"},
+		{"pypi and hf, old binary", both, client(), "sudo /opt/a mirror-setup --port 7480 --system-tools --pypi pypi"},
+		{"hf only, new binary", hfOnly, client("hf", "no-pypi"), "sudo /opt/a mirror-setup --port 7480 --system-tools --no-pypi --hf hf"},
+		{"hf only, old binary", hfOnly, client(), ""},
+		{"hf only, hf without no-pypi", hfOnly, client("hf"), ""},
+	}
+	for _, tc := range cases {
+		cmds := mirrorSetupCommands(tc.prof, sources, tc.c, false)
+		switch {
+		case tc.want == "" && len(cmds) != 0:
+			t.Errorf("%s: commands %#v, want none", tc.what, cmds)
+		case tc.want != "" && (len(cmds) != 1 || cmds[0].Command != tc.want):
+			t.Errorf("%s: commands %#v, want %q", tc.what, cmds, tc.want)
+		}
+	}
+	cmds := mirrorSetupCommands(hfOnly, sources, client("hf", "no-pypi"), true)
+	if len(cmds) != 1 || cmds[0].Command != "sudo /opt/a mirror-setup --port 7480 --system-tools --no-pypi --hf hf --containers" {
+		t.Fatalf("with containers: %#v", cmds)
 	}
 }

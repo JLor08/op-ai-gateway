@@ -23,7 +23,8 @@ install script and the entry points that may start. Under a second agent-local o
 resulting tree read-only and records a snapshot of it, natively on Linux and macOS or inside a
 WSL distro of a Windows agent through a stateless helper (the Linux agent binary); the start
 check runs off the runtime's event loop. A storage server with a mirror directory also serves
-**package indexes** (pypi first) to the AI servers as a pull-through cache, reached through a
+**package indexes, Hugging Face repositories and plain file downloads** to the AI servers as a
+pull-through cache, reached through a
 local forwarder on each AI server: the [Storage Mirror](storage-mirror.md) chapter describes it
 ([§24](#24-storage-mirror)).
 
@@ -97,7 +98,7 @@ wire and the portal hides what it cannot do. The security model as a whole is su
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-133-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-134-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -325,7 +326,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-133-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-134-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -384,7 +385,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-133-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-134-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -1508,7 +1509,7 @@ unknown state, a class outside the allowlist, a class with `ok`, no time), a pat
 absolute for its target (natively POSIX, a drive letter or UNC; in a distro POSIX only) or longer
 than 4096 bytes, a repeated job id; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-133-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-134-migrations)) wholesale. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -1673,8 +1674,9 @@ the extraction of [§16.4](#164-the-target-pulls-verifies-and-installs):
    `OP_PACKAGE_VERSION`, `OP_PLATFORM`, and the storage mirror's environment
    ([Storage Mirror §6](storage-mirror.md#6-client-configuration)): with a mirror client
    configured, `OP_MIRROR_URL`, `OP_MIRROR_PYPI_URL`, `OP_MIRROR_PIP_INDEX_URL`, `PIP_INDEX_URL`,
-   `PIP_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, `UV_INDEX` and `UV_INDEX_STRATEGY`, all pointing at the
-   local forwarder; `OP_MIRROR_PIP_INDEX_URL` and `OP_MIRROR_CA_FILE` are always present, empty
+   `PIP_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, `UV_INDEX` and `UV_INDEX_STRATEGY`, and for a profile
+   with such sources `OP_MIRROR_HUGGINGFACE_URL`, `OP_MIRROR_FILES_URL`, `HF_ENDPOINT` and
+   `HF_HUB_DISABLE_XET=1`, all pointing at the local forwarder; `OP_MIRROR_PIP_INDEX_URL` and `OP_MIRROR_CA_FILE` are always present, empty
    without a mirror (`OP_MIRROR_CA_FILE` is always empty). Its stdout and stderr go to one
    bounded tail (the last 16 KiB of UTF-8), reported with every report while it runs (phase
    `scripting`) and with the outcome. It is bounded by `install_script_timeout` (default `2h`,
@@ -1764,11 +1766,11 @@ outside it (`helper.bad_path`), and computes every path inside the root from val
 
 | Command | Does |
 |---|---|
-| `version` | Answers the protocol (exactly `1` is required), the distro's platform (`linux-<arch>`) and the helper's `features` (`mirror_env`, `mirror_config`; a helper that lacks one gives the storage mirror's config state `helper_outdated` and that distro no mirror environment) |
+| `version` | Answers the protocol (exactly `1` is required), the distro's platform (`linux-<arch>`) and the helper's `features` (`mirror_env`, `mirror_config`, `mirror_env_hf`; a helper that lacks one of the first two gives the storage mirror's config state `helper_outdated` and that distro no mirror environment, one that lacks `mirror_env_hf` gets the pypi names only and offers no `mirror-setup --hf`/`--no-pypi`) |
 | `statfs` | Total and free bytes of the root |
 | `extract`, `model-put`, `assemble` | Extract the streamed archive against the entry listing into `<root>/.staging/<job>/tree`, write a model file while hashing it, assemble the model tree |
 | `probe`, `rename` | Tell whether the final path or the staged tree exists; rename the tree onto the final path |
-| `run-script` | Run the script exactly as natively, with the environment the helper computes, plus the storage mirror's entries the caller passes (only the mirror names, `OP_MIRROR_URL`, `OP_MIRROR_PYPI_URL`, `OP_MIRROR_PIP_INDEX_URL`, `OP_MIRROR_CA_FILE` (empty only), `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, `UV_INDEX`, `UV_INDEX_STRATEGY`; the hooks left out are set empty); the caller must pass `OP_PACKAGE_NAME`, `OP_PACKAGE_VERSION` (matching the path) and `OP_PLATFORM` (the helper's own platform, else `install.platform_mismatch`), and `--job`, whose staging `<root>/.staging/<job>` must exist: while the script runs its process group is recorded there (`script.pid`: group id, start time, session, boot id; removed when `run-script` returns). EOF on stdin is cancel (`helper.cancelled`), the helper enforces `--timeout` itself and kills the script's process group; a run whose cancel mark exists never starts the shell |
+| `run-script` | Run the script exactly as natively, with the environment the helper computes, plus the storage mirror's entries the caller passes (only the mirror names, `OP_MIRROR_URL`, `OP_MIRROR_PYPI_URL`, `OP_MIRROR_PIP_INDEX_URL`, `OP_MIRROR_CA_FILE` (empty only), `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, `UV_INDEX`, `UV_INDEX_STRATEGY`, `OP_MIRROR_HUGGINGFACE_URL`, `OP_MIRROR_FILES_URL`, `HF_ENDPOINT` and `HF_HUB_DISABLE_XET` (`1` only), the last four only by a helper that lists `mirror_env_hf`, which is why the Windows agent passes them only to such a helper; the hooks left out are set empty); the caller must pass `OP_PACKAGE_NAME`, `OP_PACKAGE_VERSION` (matching the path) and `OP_PLATFORM` (the helper's own platform, else `install.platform_mismatch`), and `--job`, whose staging `<root>/.staging/<job>` must exist: while the script runs its process group is recorded there (`script.pid`: group id, start time, session, boot id; removed when `run-script` returns). EOF on stdin is cancel (`helper.cancelled`), the helper enforces `--timeout` itself and kills the script's process group; a run whose cancel mark exists never starts the shell |
 | `cancel` | Stop the job's script without relying on `run-script`'s stdin: create the cancel mark (`script.cancel`), then send the recorded group SIGTERM and SIGKILL 5 s later, answering once no live process is left in it (a group still alive 5 s after SIGKILL is `copy.io_failed`). A record of another boot, or whose group leader is now another process (its start time differs) or whose group has no live member in the recorded session, is stale and signals nothing, so a reused PID is never signalled; no staging or no record answers `{}` (idempotent), a malformed record is `helper.protocol` |
 | `seal-snapshot` | Seal, snapshot, check the entry points; answers the entries, the digest and per-file stat keys |
 | `verify` | Verify a package in `snapshot` mode or `archive` mode (a script-less package against its archive file list, no links) with the agent's stat keys as the hash cache; answers verified, the class, what it re-hashed and fresh stat keys |
@@ -2031,13 +2033,14 @@ errors of the routes above. The listener's HTTP status is given where it answers
 
 ## 24. Storage mirror
 
-A storage server with `mirror_dir` set also serves package indexes to the AI servers: a
-pull-through cache on its storage listener (`/v1/mirror/{source}/{path...}`), reached through a
+A storage server with `mirror_dir` set also serves package indexes, Hugging Face repositories
+and plain file downloads to the AI servers: a pull-through cache on its storage listener (`/v1/mirror/{source}/{path...}`), reached through a
 forwarder of each AI server's agent, filled on demand or by prefill runs, configured from the
 portal's Mirror area and the mirror sections of the storage and AI server pages. It rides the
 transfer document of [§8](#8-the-transfer-document-and-reports) (sections `storage.mirror` and
 `mirror`, a report part `mirror`), uses the listener of [§9](#9-the-storage-listener) and the WSL
 helper of [§20.4](#204-wsl-install-targets), and has its own NetBird family
 (`op-gw-mirror-<storage server id>`). Everything else, from keys and the forwarder to
-`mirror-setup` and the phase-1 limits, is in [Storage Mirror](storage-mirror.md) and
-[ADR-140](../09-architecture-decisions.md#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command).
+`mirror-setup`, the cache browser and the limits, is in [Storage Mirror](storage-mirror.md),
+[ADR-140](../09-architecture-decisions.md#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command)
+and [ADR-141](../09-architecture-decisions.md#adr-141--hugging-face-and-plain-files-join-the-storage-mirror-the-mirror-answers-hugging-face-resolve-itself-files-may-be-stored-unverified-only-through-a-descriptor-gated-core-path-and-the-cache-browser-is-a-requestresult-pair-of-the-transfer-document).

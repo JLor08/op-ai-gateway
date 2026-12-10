@@ -135,7 +135,7 @@ func TestMirrorCapsPartsFollowTheRoles(t *testing.T) {
 }
 
 // TestMirrorCapsListeningIsTheStorageListeners: the serving capabilities
-// carry the pypi type from newMirrorService and the storage listener's state,
+// carry the types from newMirrorService and the storage listener's state,
 // which the service itself cannot see.
 func TestMirrorCapsListeningIsTheStorageListeners(t *testing.T) {
 	roots, err := trust.New(trust.Options{})
@@ -160,8 +160,8 @@ func TestMirrorCapsListeningIsTheStorageListeners(t *testing.T) {
 	t.Cleanup(srv.Close)
 	m := mirrorCaps{serve: svc, storage: srv}
 	c := m.MirrorCaps()
-	if c == nil || c.Listening || len(c.Types) != 1 || c.Types[0].Type != "pypi" {
-		t.Fatalf("before Start: %+v, want the pypi type and not listening", c)
+	if c == nil || c.Listening || len(c.Types) != 3 || c.Types[0].Type != "files" || c.Types[1].Type != "huggingface" || c.Types[2].Type != "pypi" {
+		t.Fatalf("before Start: %+v, want the files, huggingface and pypi types and not listening", c)
 	}
 	if err := srv.Start(t.Context()); err != nil {
 		t.Skipf("storage listener did not bind: %v", err)

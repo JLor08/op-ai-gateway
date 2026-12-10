@@ -690,7 +690,7 @@ func TestCacheDeleteLifecycle(t *testing.T) {
 	a := m.source(t, "a", "https://a.example.test/simple", "")
 	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
 	m.notified = nil
-	d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.stCM, m.st.ID, "a", "files/torch/")
+	d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.stCM, m.st.ID, "a", "files/torch/", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -726,27 +726,27 @@ func TestCacheDeleteLifecycle(t *testing.T) {
 	// A server serving no source (no storage.mirror section), and a server
 	// whose agent lacks mirror_serve, are refused: no agent would act on
 	// the delete.
-	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st2.ID, "a", "")
+	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st2.ID, "a", "", false)
 	wantErr(t, "server serving nothing", err, ErrMirrorConfigInvalid)
 	m.features[m.st.ID] = []string{AgentFeatureStorageRole}
-	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "")
+	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "", false)
 	wantErr(t, "agent without mirror_serve", err, ErrMirrorConfigInvalid)
 	m.features[m.st.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe}
 	if active, _ := m.e.routes.ActiveMirrorCacheDeletes(m.e.ctx); len(active) != 0 {
 		t.Fatalf("refused deletes were recorded: %+v", active)
 	}
 	// Validation and rights.
-	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "Bad Name", "")
+	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "Bad Name", "", false)
 	wantErr(t, "bad source", err, ErrMirrorConfigInvalid)
-	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "x\ny")
+	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "x\ny", false)
 	wantErr(t, "control prefix", err, ErrMirrorConfigInvalid)
-	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", strings.Repeat("x", maxMirrorCachePrefixBytes+1))
+	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", strings.Repeat("x", maxMirrorCachePrefixBytes+1), false)
 	wantErr(t, "long prefix", err, ErrMirrorConfigInvalid)
-	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.aiCM, m.st.ID, "a", "")
+	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.aiCM, m.st.ID, "a", "", false)
 	if err == nil {
 		t.Fatal("a manager of AI servers only deleted cache entries")
 	}
-	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.stCM, m.st2.ID, "a", "")
+	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.stCM, m.st2.ID, "a", "", false)
 	if err == nil {
 		t.Fatal("a storage manager deleted the cache of a server it does not manage")
 	}
@@ -815,7 +815,7 @@ func TestMirrorDocumentWorkBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := m2.svc.DeleteMirrorCache(ctx, m2.system, m2.st.ID, "a", ""); err != nil {
+	if _, err := m2.svc.DeleteMirrorCache(ctx, m2.system, m2.st.ID, "a", "", false); err != nil {
 		t.Fatal(err)
 	}
 	sec = m2.serveSection(t, m2.st.ID)
@@ -1309,7 +1309,7 @@ func TestCacheDeleteStalled(t *testing.T) {
 	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
 	var ids []string
 	for range maxMirrorDocDeletes + 1 {
-		d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "")
+		d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1365,11 +1365,11 @@ func TestCacheDeleteOfSourceNoLongerServed(t *testing.T) {
 	b := m.source(t, "b", "https://b.example.test/simple", "")
 	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID}, StorageMirrorSourceRequest{SourceID: b.ID})
 	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: b.ID})
-	stopped, err := m.svc.DeleteMirrorCache(m.e.ctx, m.stCM, m.st.ID, "a", "")
+	stopped, err := m.svc.DeleteMirrorCache(m.e.ctx, m.stCM, m.st.ID, "a", "", false)
 	if err != nil {
 		t.Fatalf("delete of a source no longer served: %v", err)
 	}
-	unknown, err := m.svc.DeleteMirrorCache(m.e.ctx, m.stCM, m.st.ID, "gone", "files/")
+	unknown, err := m.svc.DeleteMirrorCache(m.e.ctx, m.stCM, m.st.ID, "gone", "files/", false)
 	if err != nil {
 		t.Fatalf("delete of a source the gateway no longer knows: %v", err)
 	}
@@ -1403,7 +1403,7 @@ func TestMirrorDeliveryNeedsACarryingDocument(t *testing.T) {
 	a := m.source(t, "a", "https://a.example.test/simple", "")
 	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
 	delete(m.features, m.st.ID)
-	d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "")
+	d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "", false)
 	if err != nil {
 		t.Fatalf("delete while the declaration is unknown: %v", err)
 	}
@@ -1467,7 +1467,7 @@ func TestMirrorUnknownFeaturesWorkAges(t *testing.T) {
 	if cur.State != routing.MirrorPrefillFilling || fillOf(t, cur, m.st2.ID).State != mirrorFillQueued {
 		t.Fatalf("run = %+v", cur)
 	}
-	d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st2.ID, "a", "")
+	d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st2.ID, "a", "", false)
 	if err != nil {
 		t.Fatalf("delete on a server with unknown features: %v", err)
 	}
@@ -1685,5 +1685,115 @@ func TestMirrorReadsHideServersTheCallerCannotSee(t *testing.T) {
 	sysSM, err := m.svc.ServerMirror(ctx, m.system, m.both.ID)
 	if err != nil || sysSM.Client.Sources[1].ActiveServerID != m.st2.ID {
 		t.Fatalf("system server mirror = %+v, %v", sysSM.Client, err)
+	}
+}
+
+// hfFilesCaps sets a server's in-memory mirror block with the huggingface and
+// files types only: no prefill tool reported at all.
+func (m *prefillFixture) hfFilesCaps(serverID string) {
+	m.svc.noteMirrorCaps(serverID, &MirrorCaps{
+		Types: []MirrorTypeDTO{mirrorHFTypeDTO(), mirrorFilesTypeDTO()}, Internet: true, Tools: map[string]bool{}, Usage: []MirrorSourceUsage{},
+	}, nil)
+}
+
+// hfFilesProfile creates an hf and a github source and a profile prefilling
+// one entry of each.
+func (m *prefillFixture) hfFilesProfile(t *testing.T) (hf, gh MirrorSourceDTO, prof MirrorProfileDTO) {
+	t.Helper()
+	var err error
+	if hf, err = m.svc.CreateMirrorSource(m.e.ctx, m.system, MirrorSourceRequest{Name: "hf", Type: "huggingface", Config: map[string]string{"base_url": "https://huggingface.co"}, RedirectHosts: []string{"*.hf.co"}}); err != nil {
+		t.Fatal(err)
+	}
+	if gh, err = m.svc.CreateMirrorSource(m.e.ctx, m.system, MirrorSourceRequest{Name: "github", Type: "files", Config: map[string]string{"base_url": "https://github.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	prof, err = m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{
+		Name:    "models",
+		Sources: []MirrorProfileSourceRequest{{SourceID: hf.ID, Primary: true}, {SourceID: gh.ID, Primary: true}},
+		Prefill: []MirrorPrefillEntryDTO{
+			{Type: "huggingface", Spec: `{"repo":"org/m","include":["*.json"]}`},
+			{Type: "files", Spec: `{"url":"https://github.com/o/r/releases/download/v1/x"}`},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hf, gh, prof
+}
+
+// A server reporting the huggingface and files types, which name no prefill
+// tool, can resolve their entries: only a type's named tool must be usable.
+func TestResolverForHFAndFilesNeedsNoTool(t *testing.T) {
+	m := newPrefillFixture(t)
+	m.hfFilesCaps(m.st.ID)
+	hf, gh, prof := m.hfFilesProfile(t)
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: hf.ID}, StorageMirrorSourceRequest{SourceID: gh.ID})
+	in, err := m.svc.loadMirrorDocInputs(m.e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := in.st.profile(prof.ID)
+	srv, ok, err := m.svc.chooseMirrorResolver(m.e.ctx, in, p)
+	if err != nil || !ok || srv.ID != m.st.ID {
+		t.Fatalf("resolver = %q, %v, %v; want %s", srv.ID, ok, err, m.st.ID)
+	}
+}
+
+// A running report whose artifact path count grew past the run's last seen
+// count is progress: a long Hugging Face entry reports files, not entry
+// results, and must not stall.
+func TestRunningArtifactGrowthIsProgress(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch==2.8.0"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	run := m.start(t, prof.ID)
+	progressAt := func() time.Time {
+		t.Helper()
+		runs, err := m.e.routes.ActiveMirrorPrefillRuns(m.e.ctx)
+		if err != nil || len(runs) != 1 || runs[0].ProgressAt == nil {
+			t.Fatalf("active runs = %+v, %v", runs, err)
+		}
+		return *runs[0].ProgressAt
+	}
+	running := func(n int) AgentMirrorReport {
+		paths := make([]string, n)
+		for i := range paths {
+			paths[i] = fmt.Sprintf("files/f%d", i)
+		}
+		return AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{
+			RunID: run.ID, State: "running", Entries: []AgentMirrorPrefillEntryResult{},
+			Artifacts: []AgentMirrorArtifacts{{Source: "a", Paths: paths}},
+		}}}
+	}
+	m.report(t, m.st.ID, running(3))
+	first := progressAt()
+	m.report(t, m.st.ID, running(5))
+	second := progressAt()
+	if !second.After(first) {
+		t.Fatalf("5 paths after 3: progress %v, was %v", second, first)
+	}
+	m.report(t, m.st.ID, running(5))
+	if third := progressAt(); !third.Equal(second) {
+		t.Fatalf("5 paths again: progress moved to %v from %v", third, second)
+	}
+	// The resolver restarted the run and counts from scratch: a drop is no
+	// progress, but the next rise above the new count is (not only one past
+	// the old maximum).
+	m.report(t, m.st.ID, running(1))
+	if got := progressAt(); !got.Equal(second) {
+		t.Fatalf("1 path after 5: progress moved to %v", got)
+	}
+	m.report(t, m.st.ID, running(2))
+	if got := progressAt(); !got.After(second) {
+		t.Fatalf("2 paths after a drop to 1: progress %v, was %v", got, second)
+	}
+	// Ending the run forgets its count.
+	m.report(t, m.st.ID, AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{RunID: run.ID, State: "failed", Code: "mirror.prefill_failed", Entries: []AgentMirrorPrefillEntryResult{}}}})
+	m.svc.mirror.prefillMu.Lock()
+	_, kept := m.svc.mirror.prefillPaths[run.ID]
+	m.svc.mirror.prefillMu.Unlock()
+	if kept {
+		t.Fatal("the ended run's path count is kept")
 	}
 }

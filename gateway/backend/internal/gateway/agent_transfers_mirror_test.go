@@ -109,6 +109,16 @@ func TestFeatureFlipPushesDocument(t *testing.T) {
 	if len(fp.notified) != 2 || fp.notified[1] != transfersServerID {
 		t.Fatalf("a mirror_serve flip notified %v", fp.notified)
 	}
+	// mirror_cache_list decides whether exact cache deletes and cache
+	// lists travel (held back without it), so its flip pushes too.
+	sample(`["storage_role","mirror_client","mirror_serve","mirror_cache_list"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a mirror_cache_list flip did not push")
+	}
+	sample(`["storage_role","mirror_client","mirror_serve"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a mirror_cache_list drop did not push")
+	}
 }
 
 func TestValidMirrorCapsDropsPartsOnly(t *testing.T) {
@@ -381,5 +391,109 @@ func TestDiskKindStorageMirrorAccepted(t *testing.T) {
 	}
 	if len(s.Disks) != 1 || !reflect.DeepEqual(s.Disks[0].Dirs, []string{"storage_mirror", "storage_models"}) {
 		t.Fatalf("disks = %+v", s.Disks)
+	}
+}
+
+// TestValidMirrorClientSetupFlags: a setup row's flags are at most 8 tokens
+// of 1..32 bytes of [a-z0-9-] (the portal turns them into command-line
+// flags); a row breaking that is dropped.
+func TestValidMirrorClientSetupFlags(t *testing.T) {
+	row := func(flags []string) portal.MirrorSetupStatus {
+		return portal.MirrorSetupStatus{Target: "native", Binary: "/opt/agent", State: "current", Flags: flags}
+	}
+	eight := []string{"hf", "no-pypi", "a", "b", "c", "d", "e", strings.Repeat("z", 32)}
+	for _, flags := range [][]string{nil, {}, {"hf", "no-pypi"}, eight} {
+		if !validMirrorClientSetup(row(flags)) {
+			t.Errorf("flags %q refused", flags)
+		}
+	}
+	for _, flags := range [][]string{
+		append(slices.Clone(eight), "f"),
+		{""},
+		{strings.Repeat("z", 33)},
+		{"HF"},
+		{"hf x"},
+		{"hf;id"},
+		{"no_pypi"},
+	} {
+		if validMirrorClientSetup(row(flags)) {
+			t.Errorf("flags %q accepted", flags)
+		}
+	}
+	c, ok := validMirrorClientCaps(json.RawMessage(`{"port":7480,"sources":[],"config":[],"setup":[` +
+		`{"target":"native","binary":"/opt/agent","state":"current","flags":["hf","no-pypi"]},` +
+		`{"target":"wsl:A","binary":"/opt/agent","state":"current","flags":["hf --pypi x"]}]}`))
+	if !ok || len(c.Setup) != 1 || c.Setup[0].Target != "native" || !slices.Equal(c.Setup[0].Flags, []string{"hf", "no-pypi"}) {
+		t.Fatalf("setup = %+v ok=%v", c.Setup, ok)
+	}
+}
+
+// Cache list results: two per report (the agent answers two lists at a time),
+// 200 entries each, keys and the cursor at most 1024 bytes. A report over a
+// bound loses its mirror part only; its jobs are still ingested.
+func TestMirrorReportBoundsCacheLists(t *testing.T) {
+	srv := NewTestServer()
+	fake := &fakePortalTransfers{}
+	srv.Portal = fake
+	ctx := context.Background()
+	report := func(m portal.AgentMirrorReport) (*portal.AgentMirrorReport, int) {
+		t.Helper()
+		raw, _ := json.Marshal(portal.AgentTransferReport{Jobs: []portal.AgentTransferJobReport{{JobID: "job_1", Phase: "running"}}, Mirror: &m})
+		if err := srv.ingestTransferReport(ctx, transfersServerID, raw); err != nil {
+			t.Fatalf("report: %v", err)
+		}
+		last := fake.reports[len(fake.reports)-1]
+		return last.Mirror, len(last.Jobs)
+	}
+	list := func(entries int, key, next string) portal.AgentMirrorCacheListResult {
+		res := portal.AgentMirrorCacheListResult{ID: "mcl_x", State: "done", Next: next, Entries: make([]portal.AgentMirrorCacheEntryDTO, entries)}
+		for i := range res.Entries {
+			res.Entries[i].Key = key
+		}
+		return res
+	}
+	key := strings.Repeat("k", maxTransferReportMirrorListKey)
+	atBounds := portal.AgentMirrorReport{CacheLists: []portal.AgentMirrorCacheListResult{
+		list(maxTransferReportMirrorListEntries, key, key), list(0, "", ""),
+	}}
+	if got, jobs := report(atBounds); got == nil || len(got.CacheLists) != 2 || jobs != 1 {
+		t.Fatalf("the mirror part at its bounds did not reach the portal: %+v (jobs %d)", got, jobs)
+	}
+	// One list result over a bound fails alone (mirror.bad_response, so its
+	// listing ends instead of waiting out its TTL); the other list result
+	// and the prefill, fill and delete results still reach the portal.
+	rest := func(lists ...portal.AgentMirrorCacheListResult) portal.AgentMirrorReport {
+		return portal.AgentMirrorReport{
+			Fills:        []portal.AgentMirrorFillResult{{RunID: "r", Source: "a", State: "done"}},
+			CacheDeletes: []portal.AgentMirrorCacheDeleteResult{{ID: "d", State: "done"}},
+			CacheLists:   lists,
+		}
+	}
+	good := list(1, "k", "")
+	good.ID = "mcl_ok"
+	over := map[string]portal.AgentMirrorCacheListResult{
+		"entries": list(maxTransferReportMirrorListEntries+1, "k", ""),
+		"key":     list(1, key+"k", ""),
+		"next":    list(1, "k", key+"k"),
+	}
+	for name, bad := range over {
+		got, jobs := report(rest(good, bad))
+		if jobs != 1 {
+			t.Fatalf("%s over its bound: the jobs were dropped with it", name)
+		}
+		if got == nil || len(got.Fills) != 1 || len(got.CacheDeletes) != 1 || len(got.CacheLists) != 2 {
+			t.Fatalf("%s over its bound: the rest of the mirror part was dropped: %+v", name, got)
+		}
+		if l := got.CacheLists[0]; l.ID != "mcl_ok" || l.State != "done" || len(l.Entries) != 1 {
+			t.Fatalf("%s over its bound: the good list result changed: %+v", name, l)
+		}
+		if l := got.CacheLists[1]; l.ID != "mcl_x" || l.State != "failed" || l.Code != "mirror.bad_response" || len(l.Entries) != 0 || l.Next != "" {
+			t.Fatalf("%s over its bound: the offending result = %+v, want failed mirror.bad_response", name, l)
+		}
+	}
+	// Too many list results: the list results go, the rest stays.
+	got, jobs := report(rest(list(0, "", ""), list(0, "", ""), list(0, "", "")))
+	if jobs != 1 || got == nil || len(got.CacheLists) != 0 || len(got.Fills) != 1 || len(got.CacheDeletes) != 1 {
+		t.Fatalf("too many list results: %+v (jobs %d)", got, jobs)
 	}
 }

@@ -166,6 +166,7 @@ var migrations = []migration{
 	{version: 131, name: "storage_job_install_target", up: migration131Up},
 	{version: 132, name: "installed_package_witness", up: migration132Up},
 	{version: 133, name: "storage_mirror", up: migration133Up},
+	{version: 134, name: "mirror_cache_delete_exact", up: migration134Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5877,4 +5878,12 @@ func migration133Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration134Up adds mirror_cache_deletes.exact: a delete of one cache entry
+// (prefix is its key) instead of everything below the prefix. Existing rows
+// are prefix deletes (0). Append-only: migration 133's create-table is not
+// touched, so a fresh install gets the column by replaying this migration.
+func migration134Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "mirror_cache_deletes", "exact integer not null default 0")
 }

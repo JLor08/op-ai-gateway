@@ -39,12 +39,25 @@ type Profile struct {
 	Host string
 	Port int
 	PyPI []PySource
+	// HF and Files are the names of the primary huggingface and files
+	// sources ("" = none). An invalid name (a ValidSourceName is required)
+	// is treated as none.
+	HF, Files string
 }
 
 // EnvNames are every environment name Env can produce. Consumers that pass
 // mirror entries on (install scripts, the install helper, runtime children)
 // accept only these names.
-var EnvNames = []string{
+var EnvNames = append(slices.Clone(EnvNamesV1),
+	"OP_MIRROR_HUGGINGFACE_URL",
+	"OP_MIRROR_FILES_URL",
+	"HF_ENDPOINT",
+	"HF_HUB_DISABLE_XET",
+)
+
+// EnvNamesV1 are the names of the first mirror phase (pypi only): what a
+// helper without the mirror_env_hf feature accepts.
+var EnvNamesV1 = []string{
 	"OP_MIRROR_URL",
 	"OP_MIRROR_PYPI_URL",
 	"OP_MIRROR_PIP_INDEX_URL",
@@ -54,6 +67,17 @@ var EnvNames = []string{
 	"UV_DEFAULT_INDEX",
 	"UV_INDEX",
 	"UV_INDEX_STRATEGY",
+}
+
+// FilterEnv returns the entries of env whose name is in names, in env order.
+func FilterEnv(env, names []string) []string {
+	var out []string
+	for _, kv := range env {
+		if name, _, _ := strings.Cut(kv, "="); slices.Contains(names, name) {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 // uvIndexStrategy lets uv pick the best version across the primary and the
@@ -142,14 +166,18 @@ func ValidSourceName(name string) bool {
 
 // ValidEnvEntry reports whether kv is a mirror entry a consumer may pass on,
 // and returns its name: NAME=value with NAME one of EnvNames, no NUL in the
-// value, and OP_MIRROR_CA_FILE only with the empty value (Env never sets
-// another). Install scripts, the install helper and the runtime apply it.
+// value, OP_MIRROR_CA_FILE only with the empty value (Env never sets
+// another) and HF_HUB_DISABLE_XET only with the value 1. Install scripts,
+// the install helper and the runtime apply it.
 func ValidEnvEntry(kv string) (name string, ok bool) {
 	name, value, found := strings.Cut(kv, "=")
 	if !found || !slices.Contains(EnvNames, name) || strings.ContainsRune(value, 0) {
 		return "", false
 	}
 	if name == "OP_MIRROR_CA_FILE" && value != "" {
+		return "", false
+	}
+	if name == "HF_HUB_DISABLE_XET" && value != "1" {
 		return "", false
 	}
 	return name, true
@@ -167,9 +195,35 @@ func ValidEnvEntry(kv string) (name string, ok bool) {
 //     UV_INDEX, their <name>=<url> pairs (both only when extras exist);
 //   - UV_INDEX_STRATEGY=unsafe-best-match.
 //
-// Without (valid) pypi sources it is only OP_MIRROR_URL and
+// Then, each only for a valid source name, OP_MIRROR_HUGGINGFACE_URL (the
+// hf source's root), OP_MIRROR_FILES_URL (the files source's root),
+// HF_ENDPOINT (the hf root without trailing slash) and HF_HUB_DISABLE_XET=1
+// (the Xet transfer would bypass the mirror).
+//
+// Without (valid) pypi sources the pypi part is only OP_MIRROR_URL and
 // OP_MIRROR_CA_FILE.
 func Env(p Profile) []string {
+	return append(p.pypiEnv(), p.storageEnv()...)
+}
+
+// storageEnv is the huggingface and files part of Env.
+func (p Profile) storageEnv() []string {
+	var env []string
+	hf := ValidSourceName(p.HF)
+	if hf {
+		env = append(env, "OP_MIRROR_HUGGINGFACE_URL="+p.base()+p.HF+"/")
+	}
+	if ValidSourceName(p.Files) {
+		env = append(env, "OP_MIRROR_FILES_URL="+p.base()+p.Files+"/")
+	}
+	if hf {
+		env = append(env, "HF_ENDPOINT="+p.base()+p.HF, "HF_HUB_DISABLE_XET=1")
+	}
+	return env
+}
+
+// pypiEnv is the pypi part of Env.
+func (p Profile) pypiEnv() []string {
 	primary, extras, ok := p.split()
 	if !ok {
 		return []string{"OP_MIRROR_URL=" + p.base(), "OP_MIRROR_CA_FILE="}

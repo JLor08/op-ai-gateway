@@ -225,7 +225,7 @@ func TestCacheIntegrityAbortsJoiners(t *testing.T) {
 func TestCacheMissOffline(t *testing.T) {
 	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "x"), nil })
 	e.online.Store(false)
-	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum([]byte("x")), store.OriginOnDemand)
 	if !errors.Is(err, ErrMissOffline) {
 		t.Fatalf("err = %v, want ErrMissOffline", err)
 	}
@@ -236,7 +236,7 @@ func TestCacheMissOffline(t *testing.T) {
 
 func TestCacheArtifactUpstreamStatus(t *testing.T) {
 	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 404, "gone"), nil })
-	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum([]byte("gone")), store.OriginOnDemand)
 	var se *StatusError
 	if !errors.As(err, &se) || se.Status != 404 || !errors.Is(err, ErrUpstream) {
 		t.Fatalf("err = %v, want a StatusError 404 that is ErrUpstream", err)
@@ -264,7 +264,7 @@ func TestCacheMetaTTLAndStaleOffline(t *testing.T) {
 	page := "https://hub.example/simple/a/"
 	meta := func(key string) (store.Entry, []byte, error) {
 		t.Helper()
-		return e.cache.Meta(ctx, src, key, page, http.Header{"Accept": {"text/html"}}, ttl, upper)
+		return metaEnv(e.cache, src).Meta(ctx, key, page, http.Header{"Accept": {"text/html"}}, ttl, upper)
 	}
 	nreq := func() int { return len(e.ft.requests()) }
 
@@ -362,7 +362,7 @@ func TestCacheLeaderCancelledWhenNoStreamRemains(t *testing.T) {
 		reqCtx <- r.Context()
 		return &http.Response{StatusCode: 200, Request: r, Body: pr, ContentLength: -1, Header: http.Header{}}, nil
 	})
-	a, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	a, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum([]byte("x")), store.OriginOnDemand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,7 +410,7 @@ func TestCacheMetaSingleFlight(t *testing.T) {
 		var wg sync.WaitGroup
 		for i, ctx := range ctxs {
 			wg.Go(func() {
-				_, body, err := e.cache.Meta(ctx, testSource(), "simple/a/", page, nil, ttl, nil)
+				_, body, err := metaEnv(e.cache, testSource()).Meta(ctx, "simple/a/", page, nil, ttl, nil)
 				out[i] = result{body, err}
 			})
 		}
@@ -445,7 +445,7 @@ func TestCacheMetaSingleFlight(t *testing.T) {
 			want := 0
 			if tc.stale {
 				close(gate)
-				if _, _, err := e.cache.Meta(context.Background(), testSource(), "simple/a/", page, nil, ttl, nil); err != nil {
+				if _, _, err := metaEnv(e.cache, testSource()).Meta(context.Background(), "simple/a/", page, nil, ttl, nil); err != nil {
 					t.Fatal(err)
 				}
 				want = 1
@@ -478,7 +478,7 @@ func TestCacheMetaSingleFlight(t *testing.T) {
 		var wg sync.WaitGroup
 		for i, ctx := range cs {
 			wg.Go(func() {
-				_, b, err := e.cache.Meta(ctx, testSource(), "simple/a/", page, nil, ttl, nil)
+				_, b, err := metaEnv(e.cache, testSource()).Meta(ctx, "simple/a/", page, nil, ttl, nil)
 				out[i] = result{b, err}
 			})
 		}
@@ -589,7 +589,7 @@ func TestCacheCommitDoesNotBlockTheCache(t *testing.T) {
 		}
 	})
 	within(t, 2*time.Second, "a metadata fetch", func() {
-		if _, body, err := e.cache.Meta(ctx, src, "simple/", "https://hub.example/simple/", nil, time.Hour, nil); err != nil || string(body) != "page" {
+		if _, body, err := metaEnv(e.cache, src).Meta(ctx, "simple/", "https://hub.example/simple/", nil, time.Hour, nil); err != nil || string(body) != "page" {
 			t.Errorf("meta: %q, %v", body, err)
 		}
 	})
@@ -710,7 +710,7 @@ func TestCacheMetaTransformPanicIsAnError(t *testing.T) {
 	errs := make(chan error, n)
 	for range n {
 		go func() {
-			_, _, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, time.Hour, boom)
+			_, _, err := metaEnv(e.cache, src).Meta(ctx, "simple/a/", page, nil, time.Hour, boom)
 			errs <- err
 		}()
 	}
@@ -728,7 +728,7 @@ func TestCacheMetaTransformPanicIsAnError(t *testing.T) {
 		t.Fatalf("WriteError status = %d, want 500", rec.Code)
 	}
 	upper := func(b []byte, _ *http.Response) ([]byte, map[string]string, error) { return bytes.ToUpper(b), nil, nil }
-	if _, body, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, time.Hour, upper); err != nil || string(body) != "PAGE" {
+	if _, body, err := metaEnv(e.cache, src).Meta(ctx, "simple/a/", page, nil, time.Hour, upper); err != nil || string(body) != "PAGE" {
 		t.Fatalf("after the panic: %q, %v", body, err)
 	}
 }
@@ -747,7 +747,7 @@ func TestCacheMetaFreshHasNoStaleFallback(t *testing.T) {
 	const ttl = 10 * time.Minute
 	const page = "https://hub.example/simple/a/"
 	fresh := func() (store.Entry, []byte, error) {
-		return e.cache.MetaFresh(ctx, src, "simple/a/", page, nil, ttl, nil)
+		return metaEnv(e.cache, src).MetaFresh(ctx, "simple/a/", page, nil, ttl, nil)
 	}
 	ent, body, err := fresh()
 	if err != nil || string(body) != "page" || !e.cache.Fresh(ent, ttl) {
@@ -772,7 +772,7 @@ func TestCacheMetaFreshHasNoStaleFallback(t *testing.T) {
 		t.Fatalf("stale offline: err = %v, want ErrMissOffline", err)
 	}
 	// Meta still serves the stale copy in the same situation.
-	if _, body, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, ttl, nil); err != nil || string(body) != "page" {
+	if _, body, err := metaEnv(e.cache, src).Meta(ctx, "simple/a/", page, nil, ttl, nil); err != nil || string(body) != "page" {
 		t.Fatalf("Meta stale offline: %q, %v", body, err)
 	}
 	e.online.Store(true)
@@ -856,7 +856,7 @@ func TestPeerCacheTakesKeysFromThePeer(t *testing.T) {
 		transformed = true
 		return []byte("rewritten"), nil, nil
 	}
-	e, body, err := c.Meta(ctx, src, "simple/a/", "https://not.used/simple/a/", http.Header{"Accept": {"x/y"}}, time.Minute, tr)
+	e, body, err := metaEnv(c, src).Meta(ctx, "simple/a/", "https://not.used/simple/a/", http.Header{"Accept": {"x/y"}}, time.Minute, tr)
 	if err != nil || !bytes.Equal(body, page) || transformed || e.Meta["content-type"] != "application/vnd.pypi.simple.v1+json" {
 		t.Fatalf("meta = %q %+v, transformed %v, %v", body, e.Meta, transformed, err)
 	}
@@ -920,15 +920,544 @@ func TestPeerCacheRefetchMeta(t *testing.T) {
 	ctx, src := context.Background(), testSource()
 	plain := NewPeerCache(st, get, false)
 	for range 2 {
-		if _, body, err := plain.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 1" {
+		if _, body, err := metaEnv(plain, src).Meta(ctx, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 1" {
 			t.Fatalf("plain: %q %v", body, err)
 		}
 	}
 	refetch := NewPeerCache(st, get, true)
-	if _, body, err := refetch.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 2" {
+	if _, body, err := metaEnv(refetch, src).Meta(ctx, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 2" {
 		t.Fatalf("refetch: %q %v", body, err)
 	}
-	if _, body, _ := plain.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); string(body) != "page 2" || asked.Load() != 2 {
+	if _, body, _ := metaEnv(plain, src).Meta(ctx, "simple/a/", "", nil, time.Hour, nil); string(body) != "page 2" || asked.Load() != 2 {
 		t.Fatalf("stored after refetch: %q, asked %d", body, asked.Load())
 	}
+}
+
+func readAll(t *testing.T, s Stream, err error) ([]byte, error) {
+	t.Helper()
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	return io.ReadAll(s)
+}
+
+func TestArtifactRefusesEmptyHash(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "x"), nil })
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	if !errors.Is(err, ErrIntegrityUnknown) {
+		t.Fatalf("err = %v, want ErrIntegrityUnknown", err)
+	}
+	if n := len(e.ft.requests()); n != 0 {
+		t.Fatalf("%d requests, want 0", n)
+	}
+}
+
+func TestArtifactGitBlobSHA1(t *testing.T) {
+	const digest = "ce013625030ba8dba906f756967f9e9ca394464a" // git hash-object of "hello\n"
+	body := "hello\n"
+	newEnv := func(t *testing.T) *cacheEnv {
+		return newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, body), nil })
+	}
+	get := func(e *cacheEnv, chk Check) ([]byte, error) {
+		s, err := e.cache.ArtifactChecked(context.Background(), testSource(), "blob", fileURL, chk, store.OriginOnDemand)
+		return readAll(t, s, err)
+	}
+	t.Run("match", func(t *testing.T) {
+		e := newEnv(t)
+		got, err := get(e, Check{GitBlobSHA1: digest, Size: 6})
+		if err != nil || string(got) != body {
+			t.Fatalf("got %q, %v", got, err)
+		}
+		if _, ok := e.st.Lookup("pypi", "blob"); !ok {
+			t.Fatal("not stored")
+		}
+	})
+	// The digest a 7-byte body would have: only the byte count (6 arrive)
+	// tells the body is not the published one.
+	h7 := newGitBlobHash(7)
+	_, _ = h7.Write([]byte(body))
+	for name, chk := range map[string]Check{
+		"size guard":   {GitBlobSHA1: hex.EncodeToString(h7.Sum(nil)), Size: 7},
+		"wrong size":   {GitBlobSHA1: digest, Size: 7},
+		"wrong digest": {GitBlobSHA1: strings.Repeat("0", 40), Size: 6},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			if _, err := get(e, chk); !errors.Is(err, store.ErrIntegrity) {
+				t.Fatalf("err = %v, want store.ErrIntegrity", err)
+			}
+			if _, ok := e.st.Lookup("pypi", "blob"); ok {
+				t.Fatal("a mismatching blob was stored")
+			}
+		})
+	}
+}
+
+func unverifiedSource(allow bool) Source {
+	s := testSource()
+	s.AllowUnverified = allow
+	return s
+}
+
+func TestArtifactUnverifiedNeedsAllow(t *testing.T) {
+	body := []byte("unpublished bytes")
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, string(body)), nil })
+	ctx := context.Background()
+	if _, err := e.cache.ArtifactUnverified(ctx, unverifiedSource(false), "f", fileURL, store.OriginOnDemand); !errors.Is(err, ErrIntegrityUnknown) {
+		t.Fatalf("err = %v, want ErrIntegrityUnknown", err)
+	}
+	if n := len(e.ft.requests()); n != 0 {
+		t.Fatalf("%d requests, want 0", n)
+	}
+	s, err := e.cache.ArtifactUnverified(ctx, unverifiedSource(true), "f", fileURL, store.OriginOnDemand)
+	if got, err := readAll(t, s, err); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	ent, ok := e.st.Lookup("pypi", "f")
+	if !ok || !ent.Unverified || ent.SHA256 != sum(body) {
+		t.Fatalf("entry = %+v, %v", ent, ok)
+	}
+}
+
+func TestCheckedHitOfUnverifiedEntry(t *testing.T) {
+	body := []byte("unpublished bytes")
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, string(body)), nil })
+	ctx := context.Background()
+	src := unverifiedSource(true)
+	s, err := e.cache.ArtifactUnverified(ctx, src, "f", fileURL, store.OriginOnDemand)
+	if _, err := readAll(t, s, err); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.cache.ArtifactChecked(ctx, src, "f", fileURL, Check{SHA256: sum([]byte("other"))}, store.OriginOnDemand)
+	if !errors.Is(err, ErrUnverifiedMismatch) || !errors.Is(err, store.ErrIntegrity) {
+		t.Fatalf("err = %v, want ErrUnverifiedMismatch (an integrity error)", err)
+	}
+	if ent, _ := e.st.Lookup("pypi", "f"); !ent.Unverified {
+		t.Fatal("a mismatch marked the entry verified")
+	}
+	s, err = e.cache.ArtifactChecked(ctx, src, "f", fileURL, Check{SHA256: sum(body)}, store.OriginOnDemand)
+	if got, err := readAll(t, s, err); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if ent, _ := e.st.Lookup("pypi", "f"); ent.Unverified {
+		t.Fatal("entry still unverified after a matching checked hit")
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d requests, want 1", n)
+	}
+}
+
+func peerHeader(sha, unverified string) http.Header {
+	h := http.Header{}
+	if sha != "" {
+		h.Set(HeaderSHA256, sha)
+	}
+	if unverified != "" {
+		h.Set(HeaderUnverified, unverified)
+	}
+	return h
+}
+
+func TestPeerUnverifiedUsesHolderHash(t *testing.T) {
+	body := []byte("holder bytes")
+	var hdr http.Header
+	get := func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Header: hdr.Clone()}, nil
+	}
+	newPeer := func(t *testing.T) (*Cache, *store.Store) {
+		st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		return NewPeerCache(st, get, false), st
+	}
+	ask := func(c *Cache) error {
+		s, err := c.ArtifactUnverified(context.Background(), unverifiedSource(true), "f", "", store.OriginSync)
+		_, err = readAll(t, s, err)
+		return err
+	}
+	t.Run("stored unverified", func(t *testing.T) {
+		hdr = peerHeader(sum(body), "1")
+		c, st := newPeer(t)
+		if err := ask(c); err != nil {
+			t.Fatal(err)
+		}
+		if ent, ok := st.Lookup("pypi", "f"); !ok || !ent.Unverified || ent.SHA256 != sum(body) {
+			t.Fatalf("entry = %+v, %v", ent, ok)
+		}
+	})
+	t.Run("verified holder", func(t *testing.T) {
+		hdr = peerHeader(sum(body), "")
+		c, st := newPeer(t)
+		if err := ask(c); err != nil {
+			t.Fatal(err)
+		}
+		if ent, ok := st.Lookup("pypi", "f"); !ok || ent.Unverified {
+			t.Fatalf("entry = %+v, %v", ent, ok)
+		}
+	})
+	t.Run("no hash header", func(t *testing.T) {
+		hdr = peerHeader("", "1")
+		c, st := newPeer(t)
+		if err := ask(c); !errors.Is(err, ErrIntegrityUnknown) {
+			t.Fatalf("err = %v, want ErrIntegrityUnknown", err)
+		}
+		if _, ok := st.Lookup("pypi", "f"); ok {
+			t.Fatal("stored")
+		}
+	})
+	t.Run("wrong hash header", func(t *testing.T) {
+		hdr = peerHeader(sum([]byte("other")), "1")
+		c, st := newPeer(t)
+		if err := ask(c); !errors.Is(err, store.ErrIntegrity) {
+			t.Fatalf("err = %v, want store.ErrIntegrity", err)
+		}
+		if _, ok := st.Lookup("pypi", "f"); ok {
+			t.Fatal("stored")
+		}
+	})
+}
+
+func TestMetaKeepsLinkHeader(t *testing.T) {
+	const link = `<https://hub.example/p2>; rel="next"`
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, "{}", "Link", link), nil
+	})
+	ent, _, err := metaEnv(e.cache, testSource()).Meta(context.Background(), "m", "https://hub.example/m", nil, time.Minute, nil)
+	if err != nil || ent.Meta[MetaLink] != link {
+		t.Fatalf("entry meta = %v, %v", ent.Meta, err)
+	}
+	if st, _ := e.st.Lookup("pypi", "m"); st.Meta["link"] != link {
+		t.Fatalf("stored meta = %v", st.Meta)
+	}
+}
+
+func TestStatusErrorCarriesErrorHeaders(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 404, "", "X-Error-Code", "EntryNotFound", "X-Error-Message", "Entry not found", "X-Other", "x"), nil
+	})
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum([]byte("x")), store.OriginOnDemand)
+	var se *StatusError
+	if !errors.As(err, &se) || se.Status != 404 {
+		t.Fatalf("err = %v, want StatusError 404", err)
+	}
+	if len(se.Header) != 2 || se.Header.Get("X-Error-Code") != "EntryNotFound" || se.Header.Get("X-Error-Message") != "Entry not found" {
+		t.Fatalf("Header = %v", se.Header)
+	}
+}
+
+func TestCheckValid(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		c    Check
+		ok   bool
+	}{
+		{"empty", Check{}, false},
+		{"sha256", Check{SHA256: "ab"}, true},
+		{"git", Check{GitBlobSHA1: "ab", Size: 0}, true},
+		{"git negative size", Check{GitBlobSHA1: "ab", Size: -1}, false},
+		{"sha256 ignores size", Check{SHA256: "ab", Size: -1}, true},
+	} {
+		if got := tc.c.valid(); got != tc.ok {
+			t.Errorf("%s: valid() = %v, want %v", tc.name, got, tc.ok)
+		}
+	}
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "x"), nil })
+	_, err := e.cache.ArtifactChecked(context.Background(), testSource(), "k", fileURL, Check{GitBlobSHA1: "ab", Size: -1}, store.OriginOnDemand)
+	if !errors.Is(err, ErrIntegrityUnknown) || len(e.ft.requests()) != 0 {
+		t.Fatalf("err = %v, requests = %d", err, len(e.ft.requests()))
+	}
+}
+
+func TestCheckedHitOfUnverifiedEntryGitOnly(t *testing.T) {
+	const digest = "ce013625030ba8dba906f756967f9e9ca394464a"
+	body := "hello\n"
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, body), nil })
+	ctx := context.Background()
+	src := unverifiedSource(true)
+	s, err := e.cache.ArtifactUnverified(ctx, src, "f", fileURL, store.OriginOnDemand)
+	if _, err := readAll(t, s, err); err != nil {
+		t.Fatal(err)
+	}
+	for name, chk := range map[string]Check{
+		"wrong digest": {GitBlobSHA1: strings.Repeat("0", 40), Size: 6},
+		"wrong size":   {GitBlobSHA1: digest, Size: 7},
+	} {
+		_, err := e.cache.ArtifactChecked(ctx, src, "f", fileURL, chk, store.OriginOnDemand)
+		if !errors.Is(err, ErrUnverifiedMismatch) {
+			t.Fatalf("%s: err = %v, want ErrUnverifiedMismatch", name, err)
+		}
+		if ent, _ := e.st.Lookup("pypi", "f"); !ent.Unverified {
+			t.Fatalf("%s: entry marked verified", name)
+		}
+	}
+	s, err = e.cache.ArtifactChecked(ctx, src, "f", fileURL, Check{GitBlobSHA1: digest, Size: 6}, store.OriginOnDemand)
+	if got, err := readAll(t, s, err); err != nil || string(got) != body {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if ent, _ := e.st.Lookup("pypi", "f"); ent.Unverified {
+		t.Fatal("still unverified after a matching git-only hit")
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d requests, want 1", n)
+	}
+}
+
+// TestCheckedCallNeverJoinsUnverifiedFlight: a checked call that starts while
+// an unverified download runs gets no bytes from it; it waits for the flight
+// to commit, then meets the unverified entry and compares its hash.
+func TestCheckedCallNeverJoinsUnverifiedFlight(t *testing.T) {
+	body := []byte("unpublished bytes")
+	h, pw := pipeResponse(int64(len(body)))
+	e := newCacheEnv(t, h)
+	ctx := context.Background()
+	src := unverifiedSource(true)
+
+	lax, err := e.cache.ArtifactUnverified(ctx, src, "f", fileURL, store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lax.Close()
+
+	type result struct {
+		s   Stream
+		err error
+	}
+	res := make(chan result, 1)
+	go func() {
+		s, err := e.cache.ArtifactChecked(ctx, src, "f", fileURL, Check{SHA256: sum([]byte("other"))}, store.OriginOnDemand)
+		res <- result{s, err}
+	}()
+	select {
+	case r := <-res:
+		t.Fatalf("the checked call returned while the unverified flight was open: %v", r.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	go func() {
+		_, _ = pw.Write(body)
+		_ = pw.Close()
+	}()
+	if got, err := io.ReadAll(lax); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("unverified stream = %q, %v", got, err)
+	}
+	select {
+	case r := <-res:
+		if r.s != nil {
+			_ = r.s.Close()
+		}
+		if !errors.Is(r.err, ErrUnverifiedMismatch) {
+			t.Fatalf("err = %v, want ErrUnverifiedMismatch", r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the checked call did not finish after the flight committed")
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d upstream requests, want 1", n)
+	}
+}
+
+// TestCheckedCallsJoinOnlyTheirOwnCheck: a checked call whose Check differs
+// from the running flight's gets no bytes from it; it waits for the flight and
+// answers from what is stored then.
+func TestCheckedCallsJoinOnlyTheirOwnCheck(t *testing.T) {
+	data := []byte("the published bytes")
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	ctx := context.Background()
+	s1, err := e.cache.ArtifactChecked(ctx, testSource(), "k", fileURL, Check{SHA256: sum(data)}, store.OriginPrefill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		s   Stream
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		s, err := e.cache.ArtifactChecked(ctx, testSource(), "k", fileURL, Check{SHA256: sum([]byte("other"))}, store.OriginPrefill)
+		done <- result{s, err}
+	}()
+	select {
+	case r := <-done:
+		t.Fatalf("the second call returned while the first flight ran: %v", r.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	go func() { _, _ = pw.Write(data); _ = pw.Close() }()
+	if got, err := readAll(t, s1, nil); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("first stream %q, %v", got, err)
+	}
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("second call: %v", r.err)
+	}
+	defer r.s.Close()
+	ent, ok := StreamEntry(r.s)
+	if !ok || ent.SHA256 != sum(data) {
+		t.Fatalf("second stream is not the stored entry: %+v %v", ent, ok)
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d upstream requests, want 1", n)
+	}
+}
+
+// TestEnvMetaRecordsOrigin: a metadata document an env fetches is stored
+// with the env's origin, as artifacts are; a refresh by an on-demand
+// request keeps a prefill document prefill, and a refresh by a prefill
+// request marks an on-demand document prefill.
+func TestEnvMetaRecordsOrigin(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, "page", "Content-Type", "text/html"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	prefill := Env{Source: src, Cache: e.cache, Origin: store.OriginPrefill}
+	onDemand := Env{Source: src, Cache: e.cache, Origin: store.OriginOnDemand}
+	origin := func(key string) store.Origin {
+		t.Helper()
+		ent, ok := e.st.Lookup(src.Name, key)
+		if !ok {
+			t.Fatalf("%s not stored", key)
+		}
+		return ent.Origin
+	}
+	if ent, _, err := prefill.Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Minute, nil); err != nil || ent.Origin != store.OriginPrefill {
+		t.Fatalf("prefill fetch: %+v %v", ent, err)
+	}
+	if _, _, err := metaEnv(e.cache, src).Meta(ctx, "simple/b/", "https://hub.example/simple/b/", nil, time.Minute, nil); err != nil {
+		t.Fatal(err)
+	}
+	if origin("simple/a/") != store.OriginPrefill || origin("simple/b/") != store.OriginOnDemand {
+		t.Fatalf("origins a=%v b=%v", origin("simple/a/"), origin("simple/b/"))
+	}
+	e.clk.advance(2 * time.Minute)
+	if _, _, err := onDemand.Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Minute, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := prefill.MetaFresh(ctx, "simple/b/", "https://hub.example/simple/b/", nil, time.Minute, nil); err != nil {
+		t.Fatal(err)
+	}
+	if origin("simple/a/") != store.OriginPrefill || origin("simple/b/") != store.OriginPrefill {
+		t.Fatalf("after refresh origins a=%v b=%v", origin("simple/a/"), origin("simple/b/"))
+	}
+	if n := len(e.ft.requests()); n != 4 {
+		t.Fatalf("upstream requests = %d, want 4 (two fetches, two refreshes)", n)
+	}
+}
+
+// TestPrefillHitMarksOrigin: a prefill request served from an on-demand
+// copy (an artifact, verified or unverified, or a metadata document) marks
+// it prefill without asking the upstream; an on-demand hit changes nothing.
+func TestPrefillHitMarksOrigin(t *testing.T) {
+	data := []byte("wheel bytes")
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, string(data), "Content-Type", "application/octet-stream"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	src.AllowUnverified = true
+	origin := func(key string) store.Origin {
+		t.Helper()
+		ent, ok := e.st.Lookup(src.Name, key)
+		if !ok {
+			t.Fatalf("%s not stored", key)
+		}
+		return ent.Origin
+	}
+	read := func(s Stream, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if _, err := io.ReadAll(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read(e.cache.Artifact(ctx, src, "files/v.whl", fileURL, sum(data), store.OriginOnDemand))
+	read(e.cache.ArtifactUnverified(ctx, src, "files/u.bin", fileURL, store.OriginOnDemand))
+	if _, _, err := metaEnv(e.cache, src).Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Hour, nil); err != nil {
+		t.Fatal(err)
+	}
+	asked := len(e.ft.requests())
+
+	// On-demand hits stay on-demand.
+	read(e.cache.Artifact(ctx, src, "files/v.whl", fileURL, sum(data), store.OriginOnDemand))
+	read(e.cache.ArtifactUnverified(ctx, src, "files/u.bin", fileURL, store.OriginOnDemand))
+	if _, _, err := (Env{Source: src, Cache: e.cache, Origin: store.OriginOnDemand}).Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Hour, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"files/v.whl", "files/u.bin", "simple/a/"} {
+		if o := origin(k); o != store.OriginOnDemand {
+			t.Fatalf("%s after an on-demand hit: origin %v", k, o)
+		}
+	}
+
+	// Prefill hits mark them prefill.
+	read(e.cache.Artifact(ctx, src, "files/v.whl", fileURL, sum(data), store.OriginPrefill))
+	read(e.cache.ArtifactUnverified(ctx, src, "files/u.bin", fileURL, store.OriginPrefill))
+	if _, _, err := (Env{Source: src, Cache: e.cache, Origin: store.OriginPrefill}).Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Hour, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"files/v.whl", "files/u.bin", "simple/a/"} {
+		if o := origin(k); o != store.OriginPrefill {
+			t.Errorf("%s after a prefill hit: origin %v", k, o)
+		}
+	}
+	if n := len(e.ft.requests()); n != asked {
+		t.Fatalf("upstream requests %d, want %d (hits only)", n, asked)
+	}
+}
+
+// TestPrefillJoinerMarksFlightOrigin: a prefill request that joins a
+// download an on-demand request started leaves the entry prefill.
+func TestPrefillJoinerMarksFlightOrigin(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abcdef"), 1024)
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	ctx := context.Background()
+	src := testSource()
+	a, err := e.cache.Artifact(ctx, src, "files/a-1.0.whl", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	writeAsync(t, pw, data[:16])
+	readFullTimeout(t, a, 16)
+	b, err := e.cache.Artifact(ctx, src, "files/a-1.0.whl", fileURL, sum(data), store.OriginPrefill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	go func() {
+		_, _ = pw.Write(data[16:])
+		_ = pw.Close()
+	}()
+	for _, s := range []Stream{a, b} {
+		if _, err := io.ReadAll(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ent, ok := e.st.Lookup(src.Name, "files/a-1.0.whl")
+		if ok && ent.Origin == store.OriginPrefill {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("entry %+v %v, want origin prefill", ent, ok)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("upstream requests %d, want 1", n)
+	}
+}
+
+// metaEnv is an on-demand env of src over c, the env tests read metadata
+// documents through.
+func metaEnv(c *Cache, src Source) Env {
+	return Env{Source: src, Cache: c, Origin: store.OriginOnDemand}
 }

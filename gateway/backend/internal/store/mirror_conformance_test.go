@@ -576,7 +576,7 @@ func TestConformanceMirrorCacheDeletes(t *testing.T) {
 		}
 		d2 := routing.MirrorCacheDelete{ID: "mdel_2", ServerID: "srv_a", SourceName: "pypi", Prefix: "", State: routing.MirrorCacheDeleteQueued, CreatedAt: mirrorTestNow.Add(time.Minute)}
 		delivered := mirrorTestNow.Add(30 * time.Second)
-		d1 := routing.MirrorCacheDelete{ID: "mdel_1", ServerID: "srv_a", SourceName: "pypi", Prefix: "simple/torch/", State: routing.MirrorCacheDeleteQueued, CreatedAt: mirrorTestNow, ProgressAt: &delivered}
+		d1 := routing.MirrorCacheDelete{ID: "mdel_1", ServerID: "srv_a", SourceName: "pypi", Prefix: "simple/torch/", Exact: true, State: routing.MirrorCacheDeleteQueued, CreatedAt: mirrorTestNow, ProgressAt: &delivered}
 		for _, d := range []routing.MirrorCacheDelete{d2, d1} {
 			if err := s.CreateMirrorCacheDelete(ctx, d); err != nil {
 				t.Fatalf("create %s: %v", d.ID, err)

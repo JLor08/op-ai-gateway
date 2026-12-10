@@ -172,6 +172,7 @@ func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
 			seeded: []string{"code", "done", "failed", "holder_server_id", "paths_json", "progress_at", "run_id", "server_id", "source_name", "state"},
 		},
 		"mirror_cache_deletes": {
+			bools:  []string{"exact"},
 			seeded: []string{"created_at", "id", "prefix", "progress_at", "server_id", "source_name", "state"},
 			ignored: map[string]string{
 				"code":        "written by FinishMirrorCacheDelete only; the one reader (ActiveMirrorCacheDeletes) lists unfinished deletes, whose code is always empty",

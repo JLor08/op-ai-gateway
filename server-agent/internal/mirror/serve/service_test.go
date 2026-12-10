@@ -16,8 +16,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/files"
 	"op-ai-server-agent/internal/mirror/pypi"
 	"op-ai-server-agent/internal/mirror/store"
+	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
@@ -712,7 +714,7 @@ func TestCapsUsageAndTypes(t *testing.T) {
 		if got, ok := caps.Tools["uv"]; !ok || got != c.want {
 			t.Errorf("tool %q: Tools = %v", c.tool, caps.Tools)
 		}
-		if len(caps.Types) != 1 || caps.Types[0].Type != "pypi" || caps.Types[0].AdapterVersion != 1 {
+		if len(caps.Types) != 1 || caps.Types[0].Type != "pypi" || caps.Types[0].AdapterVersion != 2 {
 			t.Errorf("types %+v", caps.Types)
 		}
 		if !caps.Internet || caps.MaxBytes != 1<<30 {
@@ -742,8 +744,11 @@ func TestCapsUsageAndTypes(t *testing.T) {
 		pageLen = ent.Size
 	}
 	wantBytes := int64(len(wheels["1.0"])+len(wheels["1.1"])) + pageLen
-	if u.Source != "pypi" || u.Entries != 3 || u.Bytes != wantBytes || u.PrefillBytes != int64(len(wheels["1.1"])) {
-		t.Fatalf("usage %+v, want 3 entries, %d bytes", u, wantBytes)
+	// The prefill request read the project page the first request stored,
+	// which marks it prefill too.
+	wantPrefill := int64(len(wheels["1.1"])) + pageLen
+	if u.Source != "pypi" || u.Entries != 3 || u.Bytes != wantBytes || u.PrefillBytes != wantPrefill {
+		t.Fatalf("usage %+v, want 3 entries, %d bytes, %d prefill bytes", u, wantBytes, wantPrefill)
 	}
 	if caps.SpaceExhausted {
 		t.Fatal("space exhausted with room left")
@@ -951,5 +956,178 @@ func TestPrefillReportStaysWithinFrame(t *testing.T) {
 	})
 	if p := r.Prefill[0]; p.RunID != "mid-2" || len(p.Artifacts) != 1 || len(p.Artifacts[0].Paths) == 0 {
 		t.Fatalf("deferred run after release: %+v", p)
+	}
+}
+
+// stubAdapter is an adapter of a given type that serves nothing.
+type stubAdapter struct {
+	typ        string
+	unverified bool
+}
+
+func (a stubAdapter) Type() sample.MirrorType {
+	return sample.MirrorType{Type: a.typ, AdapterVersion: 1, Unverified: a.unverified}
+}
+func (stubAdapter) BaseURLField() string { return "base_url" }
+func (stubAdapter) Handler(mirror.Env) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+}
+
+func TestOnlyUnverifiedTypesAllowUnverified(t *testing.T) {
+	e := newSvc(t, func(o *Options) {
+		o.Adapters = []mirror.Adapter{stubAdapter{typ: "strict"}, stubAdapter{typ: "lax", unverified: true}}
+	})
+	cfg := map[string]string{"base_url": "https://up.example/"}
+	e.s.Apply(docOf(&transfer.MirrorServeSection{
+		Internet:  true,
+		Retention: transfer.MirrorRetention{Mode: "keep"},
+		Sources: []transfer.MirrorSourceSpec{
+			{Name: "a", Type: "strict", Config: cfg},
+			{Name: "b", Type: "lax", Config: cfg},
+		},
+		PeerKey: peerSecret,
+	}))
+	c := e.s.cfg.Load()
+	if c.sources["a"] == nil || c.sources["b"] == nil {
+		t.Fatalf("sources = %v", c.sources)
+	}
+	if c.sources["a"].src.AllowUnverified {
+		t.Error("a strict type's source allows unverified content")
+	}
+	if !c.sources["b"].src.AllowUnverified {
+		t.Error("an unverified type's source does not allow unverified content")
+	}
+}
+
+// TestFillCopiesUnverifiedMark: a fill takes a file from a holder as the
+// holder stores it: an unverified holder entry fills unverified (with the
+// same SHA-256), a verified one fills verified.
+func TestFillCopiesUnverifiedMark(t *testing.T) {
+	unverifiedBody, verifiedBody := []byte("unverified release asset"), []byte("verified release asset")
+	holder := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/mirror/gh/o/r/releases/download/v1/u.bin":
+			w.Header().Set(mirror.HeaderSHA256, hexSum(unverifiedBody))
+			w.Header().Set(mirror.HeaderUnverified, "1")
+			_, _ = w.Write(unverifiedBody)
+		case "/v1/mirror/gh/o/r/releases/download/v1/v.bin":
+			w.Header().Set(mirror.HeaderSHA256, hexSum(verifiedBody))
+			_, _ = w.Write(verifiedBody)
+		default:
+			w.Header().Set(mirror.HeaderMirror, mirror.MissOffline)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(holder.Close)
+	e := newSvc(t, func(o *Options) {
+		o.Adapters = []mirror.Adapter{files.New()}
+		o.PeerTLS = peerTLS(holder)
+	})
+	host, port, err := net.SplitHostPort(holder.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	portNum, _ := strconv.Atoi(port)
+	m := &transfer.MirrorServeSection{
+		Internet:  false,
+		Retention: transfer.MirrorRetention{Mode: "keep"},
+		Sources: []transfer.MirrorSourceSpec{{
+			Name: "gh", Type: "files",
+			Config: map[string]string{"base_url": "https://github.example.com"},
+		}},
+		Keys:    []transfer.MirrorKeyGrant{grant(aiKey, "ai", "gh")},
+		PeerKey: peerSecret,
+		Fills: []transfer.MirrorFill{{
+			RunID: "run-u", Source: "gh",
+			Holder: transfer.MirrorEndpoint{ServerID: "holder-1", Host: host, Port: portNum, TLS: true, ServerName: "example.com"},
+			Paths:  []string{"o/r/releases/download/v1/u.bin", "o/r/releases/download/v1/v.bin"},
+		}},
+	}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, fillDone("run-u"))
+	if f := fillOf(r, "run-u"); f.State != "done" || f.Done != 2 || f.Failed != 0 {
+		t.Fatalf("fill result %+v", f)
+	}
+	for _, tc := range []struct {
+		key        string
+		body       []byte
+		unverified bool
+	}{
+		{"o/r/releases/download/v1/u.bin", unverifiedBody, true},
+		{"o/r/releases/download/v1/v.bin", verifiedBody, false},
+	} {
+		ent, ok := e.s.st.Lookup("gh", tc.key)
+		if !ok || ent.SHA256 != hexSum(tc.body) || ent.Unverified != tc.unverified {
+			t.Errorf("%s: entry %+v %v, want unverified=%v", tc.key, ent, ok, tc.unverified)
+		}
+	}
+	if n := e.up.total(); n != 0 {
+		t.Errorf("upstream requests = %d", n)
+	}
+}
+
+// TestCacheEntryDelete: an entry delete (cache_entry_deletes) removes only
+// the entry with that very key -- a mere prefix of a key removes nothing --
+// and its result is reported in cache_deletes by id.
+func TestCacheEntryDelete(t *testing.T) {
+	e := newSvc(t, nil)
+	e.s.Apply(docOf(section(true)))
+	for _, v := range []string{"1.0", "1.1"} {
+		if a := e.get(t, "pypi/"+wheelPath(v), aiKey); a.status != 200 {
+			t.Fatalf("%s: %d", v, a.status)
+		}
+	}
+	m := section(true)
+	m.CacheEntryDeletes = []transfer.MirrorCacheEntryDelete{{ID: "x1", Source: "pypi", Key: wheelPath("1.0")[:len(wheelPath("1.0"))-2]}}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, deleteDone("x1"))
+	if d, _ := deleteOf(r, "x1"); d.State != "done" || d.Entries != 0 || d.Bytes != 0 {
+		t.Fatalf("entry delete of a mere prefix: %+v", d)
+	}
+	m.CacheEntryDeletes = []transfer.MirrorCacheEntryDelete{{ID: "x2", Source: "pypi", Key: wheelPath("1.0")}}
+	e.s.Apply(docOf(m))
+	r = waitReport(t, e.s, deleteDone("x2"))
+	if d, _ := deleteOf(r, "x2"); d.State != "done" || d.Entries != 1 || d.Bytes != int64(len(wheels["1.0"])) {
+		t.Fatalf("entry delete: %+v", d)
+	}
+	if _, ok := e.s.st.Lookup("pypi", wheelPath("1.0")); ok {
+		t.Fatal("entry still stored")
+	}
+	if _, ok := e.s.st.Lookup("pypi", wheelPath("1.1")); !ok {
+		t.Fatal("entry delete removed a neighbour")
+	}
+}
+
+// TestCacheEntryDeleteRunsOncePerID: an entry delete runs once per id; a
+// repeat of the id (in either delete array, or a re-applied document) does
+// not run it again, so a re-fetched entry stays.
+func TestCacheEntryDeleteRunsOncePerID(t *testing.T) {
+	e := newSvc(t, nil)
+	e.s.Apply(docOf(section(true)))
+	if a := e.get(t, "pypi/"+wheelPath("1.0"), aiKey); a.status != 200 {
+		t.Fatalf("get: %d", a.status)
+	}
+	m := section(true)
+	m.CacheEntryDeletes = []transfer.MirrorCacheEntryDelete{
+		{ID: "x1", Source: "pypi", Key: wheelPath("1.0")},
+		{ID: "x1", Source: "pypi", Key: wheelPath("1.1")},
+	}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, deleteDone("x1"))
+	if len(r.CacheDeletes) != 1 {
+		t.Fatalf("results = %+v, want one per id", r.CacheDeletes)
+	}
+	if a := e.get(t, "pypi/"+wheelPath("1.0"), aiKey); a.status != 200 {
+		t.Fatalf("re-get: %d", a.status)
+	}
+	m.CacheDeletes = []transfer.MirrorCacheDelete{{ID: "x1", Source: "pypi", Prefix: ""}}
+	e.s.Apply(docOf(m))
+	e.s.Apply(docOf(m))
+	r = waitReport(t, e.s, deleteDone("x1"))
+	if d, _ := deleteOf(r, "x1"); d.Entries != 1 {
+		t.Fatalf("result changed on a repeat: %+v", d)
+	}
+	if _, ok := e.s.st.Lookup("pypi", wheelPath("1.0")); !ok {
+		t.Fatal("a repeated id ran again")
 	}
 }

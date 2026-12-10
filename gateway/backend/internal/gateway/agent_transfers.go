@@ -49,6 +49,12 @@ const (
 	// 500) and its artifact groups (one per source and holder).
 	maxTransferReportMirrorEntries   = 500
 	maxTransferReportMirrorArtifacts = 256
+	// The cache list results: the agent answers two lists at a time (it
+	// holds two results of up to 64 KiB in one report), each with at most
+	// 200 entries; keys and the cursor are at most 1024 bytes.
+	maxTransferReportMirrorLists       = 2
+	maxTransferReportMirrorListEntries = 200
+	maxTransferReportMirrorListKey     = 1024
 )
 
 // errAgentTransferReportInvalid marks a report that cannot be decoded or is
@@ -138,7 +144,7 @@ func (s *Server) handleAgentTransferReport(w http.ResponseWriter, r *http.Reques
 
 // ingestTransferReport is the transport-agnostic core of the report ingest. It
 // decodes and bounds the report (a mirror part out of bounds is dropped on its
-// own), records the progress of the entries that name
+// own, a cache list result out of bounds fails alone), records the progress of the entries that name
 // a running job of serverID, and hands the report to the portal, which finishes
 // the jobs that report a terminal phase. A store error is returned (the agent
 // repeats a terminal outcome until the job leaves its document).
@@ -156,6 +162,7 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 		slog.Warn("agent transfer report: mirror part out of bounds; dropped", "server_id", serverID)
 		rep.Mirror = nil
 	}
+	boundMirrorCacheLists(serverID, rep.Mirror)
 	if s.Portal == nil {
 		return errors.New("transfer report: no portal")
 	}
@@ -175,7 +182,9 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 }
 
 // mirrorReportWithinBounds reports whether a report's mirror part (nil
-// passes) stays within the maxTransferReportMirror* bounds.
+// passes) stays within the maxTransferReportMirror* bounds of its prefill,
+// fill and delete results. The cache list results are bounded on their own
+// (boundMirrorCacheLists), so one bad list result costs only itself.
 func mirrorReportWithinBounds(m *portal.AgentMirrorReport) bool {
 	if m == nil {
 		return true
@@ -185,6 +194,46 @@ func mirrorReportWithinBounds(m *portal.AgentMirrorReport) bool {
 	}
 	for _, run := range m.Prefill {
 		if len(run.Entries) > maxTransferReportMirrorEntries || len(run.Artifacts) > maxTransferReportMirrorArtifacts {
+			return false
+		}
+	}
+	return true
+}
+
+// codeMirrorListBadResponse is the code a cache list result over its bounds
+// fails with (the portal's mirror.bad_response).
+const codeMirrorListBadResponse = "mirror.bad_response"
+
+// boundMirrorCacheLists bounds a mirror part's cache list results (nil m
+// passes): more than maxTransferReportMirrorLists results drop the list
+// results (which of them to trust is unknown), and one result over its
+// entry or key bounds becomes a failed result with mirror.bad_response, so
+// its listing ends at once; the other results stay.
+func boundMirrorCacheLists(serverID string, m *portal.AgentMirrorReport) {
+	if m == nil {
+		return
+	}
+	if len(m.CacheLists) > maxTransferReportMirrorLists {
+		slog.Warn("agent transfer report: too many mirror cache list results; dropped", "server_id", serverID, "results", len(m.CacheLists))
+		m.CacheLists = nil
+		return
+	}
+	for i, res := range m.CacheLists {
+		if !mirrorCacheListResultWithinBounds(res) {
+			slog.Warn("agent transfer report: mirror cache list result out of bounds; failed", "server_id", serverID, "list_id", res.ID)
+			m.CacheLists[i] = portal.AgentMirrorCacheListResult{ID: res.ID, State: "failed", Code: codeMirrorListBadResponse}
+		}
+	}
+}
+
+// mirrorCacheListResultWithinBounds reports whether one cache list result
+// stays within the maxTransferReportMirrorList* bounds.
+func mirrorCacheListResultWithinBounds(res portal.AgentMirrorCacheListResult) bool {
+	if len(res.Entries) > maxTransferReportMirrorListEntries || len(res.Next) > maxTransferReportMirrorListKey {
+		return false
+	}
+	for _, e := range res.Entries {
+		if len(e.Key) > maxTransferReportMirrorListKey {
 			return false
 		}
 	}
@@ -497,17 +546,24 @@ const (
 	maxMirrorClientFiles         = 8
 	maxMirrorClientSetups        = maxInstallTargets
 	maxMirrorClientBinaryLen     = 4096
+	// maxMirrorClientSetupFlags bounds a setup row's flags (the agent
+	// reports two today).
+	maxMirrorClientSetupFlags = 8
 	// maxMirrorTargetLen bounds a client target: native or wsl:<distro>.
 	maxMirrorTargetLen = 128
-	// The container environment's bounds: the agent produces nine names at
-	// most, and an entry grows with the extra indexes (the agent leaves the
-	// whole environment out past this length).
+	// The container environment's bounds: the agent produces 13 names at
+	// most (clientcfg.EnvNames), and an entry grows with the extra indexes
+	// (the agent leaves the whole environment out past this length).
 	maxMirrorClientEnvEntries  = 16
 	maxMirrorClientEnvEntryLen = 32 << 10
 )
 
 // mirrorEnvNameRE is a container environment entry's name.
 var mirrorEnvNameRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+
+// mirrorSetupFlagRE is one optional mirror-setup flag a setup row reports
+// ("hf", "no-pypi"); the portal only compares them with its own names.
+var mirrorSetupFlagRE = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 
 // agentMirrorCaps is the wire shape of the telemetry "mirror" block (mirrors
 // the agent's sample.MirrorCaps).
@@ -734,10 +790,14 @@ func validMirrorClientConfig(cfg portal.MirrorConfigStatus) bool {
 	})
 }
 
-// validMirrorClientSetup checks one setup row's target, state and binary
-// (empty, or an absolute path without control characters).
+// validMirrorClientSetup checks one setup row's target, state, binary
+// (empty, or an absolute path without control characters) and flags (at
+// most maxMirrorClientSetupFlags tokens of mirrorSetupFlagRE).
 func validMirrorClientSetup(st portal.MirrorSetupStatus) bool {
 	if st.Target == "" || len(st.Target) > maxMirrorTargetLen || len(st.State) > maxMirrorTokenLen || len(st.Binary) > maxMirrorClientBinaryLen {
+		return false
+	}
+	if len(st.Flags) > maxMirrorClientSetupFlags || slices.ContainsFunc(st.Flags, func(f string) bool { return !mirrorSetupFlagRE.MatchString(f) }) {
 		return false
 	}
 	return st.Binary == "" || (strings.HasPrefix(st.Binary, "/") && !strings.ContainsFunc(st.Binary, unicode.IsControl))

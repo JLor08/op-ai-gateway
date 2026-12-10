@@ -895,7 +895,7 @@ func (_d *APIWithTracing) DeleteMessageAudio(ctx context.Context, t1 auth.Token,
 	return _d.API.DeleteMessageAudio(ctx, t1, s1, s2)
 }
 
-func (_d *APIWithTracing) DeleteMirrorCache(ctx context.Context, t1 auth.Token, s1 string, s2 string, s3 string) (m1 MirrorCacheDeleteDTO, err error) {
+func (_d *APIWithTracing) DeleteMirrorCache(ctx context.Context, t1 auth.Token, s1 string, s2 string, s3 string, b1 bool) (m1 MirrorCacheDeleteDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteMirrorCache")
 	defer span.End()
 	defer func() {
@@ -904,7 +904,7 @@ func (_d *APIWithTracing) DeleteMirrorCache(ctx context.Context, t1 auth.Token, 
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.API.DeleteMirrorCache(ctx, t1, s1, s2, s3)
+	return _d.API.DeleteMirrorCache(ctx, t1, s1, s2, s3, b1)
 }
 
 func (_d *APIWithTracing) DeleteMirrorProfile(ctx context.Context, t1 auth.Token, s1 string) (err error) {
@@ -1667,6 +1667,18 @@ func (_d *APIWithTracing) MeshTLSPendingServers(ctx context.Context) (ca1 []Cert
 	return _d.API.MeshTLSPendingServers(ctx)
 }
 
+func (_d *APIWithTracing) MirrorCacheListing(ctx context.Context, t1 auth.Token, s1 string, s2 string) (m1 MirrorCacheListingDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MirrorCacheListing")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MirrorCacheListing(ctx, t1, s1, s2)
+}
+
 func (_d *APIWithTracing) MirrorPrefillRuns(ctx context.Context, t1 auth.Token, s1 string) (ma1 []MirrorPrefillRunDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MirrorPrefillRuns")
 	defer span.End()
@@ -2403,6 +2415,18 @@ func (_d *APIWithTracing) RequestHFListing(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.RequestHFListing(ctx, t1, s1, h1)
+}
+
+func (_d *APIWithTracing) RequestMirrorCacheListing(ctx context.Context, t1 auth.Token, s1 string, m1 MirrorCacheListRequest) (m2 MirrorCacheListingDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequestMirrorCacheListing")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RequestMirrorCacheListing(ctx, t1, s1, m1)
 }
 
 func (_d *APIWithTracing) RequestVendorUsagePull(s1 string) {

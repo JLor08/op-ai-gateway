@@ -5,14 +5,18 @@ package mirror
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"op-ai-server-agent/internal/mirror/store"
 	"os"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 )
@@ -33,6 +37,9 @@ const (
 	// of the upstream Content-Type and ETag headers.
 	metaContentType = "content-type"
 	metaETag        = "etag"
+	// MetaLink is the stored meta key of the upstream's (or a peer's) Link
+	// header of a metadata document.
+	MetaLink = "link"
 )
 
 // Stream is an artifact being served: a complete stored blob, or a download
@@ -89,6 +96,19 @@ type flight struct {
 	done      bool        // finished; the flight has left Cache.flights
 	err       error       // set with done on failure
 	entry     store.Entry // set with done on success
+
+	// The rest is set by Artifact* before the flight starts and by lead
+	// alone afterwards.
+	lax        bool      // started by ArtifactUnverified: a checked call never joins it
+	chk        Check     // what lead verifies against
+	want       Check     // what the starting caller asked for; never changed
+	gitHash    hash.Hash // git blob hasher, fed by copyBody; nil without GitBlobSHA1
+	unverified bool      // commit the entry as unverified
+
+	// prefill is set (under Cache.mu) when a prefill request joined: the
+	// committed entry is marked prefill whatever origin started it, also
+	// when that request left before the end (a prefill asked for it).
+	prefill bool
 }
 
 // notify wakes every waiter. Called with fl.mu held.
@@ -146,7 +166,7 @@ func (c *Cache) get(ctx context.Context, src Source, key, upstreamURL string, h 
 	}
 	if resp.StatusCode >= 500 {
 		_ = resp.Body.Close()
-		return nil, &StatusError{Status: resp.StatusCode}
+		return nil, newStatusError(resp)
 	}
 	if resp.Header.Get(HeaderMirror) == MissOffline {
 		// The peer's miss offline is ours too (not "not found").
@@ -156,23 +176,63 @@ func (c *Cache) get(ctx context.Context, src Source, key, upstreamURL string, h 
 	return resp, nil
 }
 
-// Artifact returns the artifact stored under key, fetching it from
-// upstreamURL on a miss and verifying it against expectSHA256 ("" = no
-// check; a peer cache refuses it with ErrIntegrityUnknown). Concurrent
-// misses share one fetch; every caller streams the bytes as they arrive.
-// When the check fails, every open stream's final Read
-// returns the error. The download runs under its own context and is
-// cancelled only when no stream of it remains. ctx bounds the wait for the
-// upstream answer and the reads of a stream that follows a download in
-// flight. The caller must Close the stream.
+// statusError is the StatusError of a non-200 answer to a request for src,
+// marked OffBase when an upstream answer came from another host than the
+// base host (a peer's answer is relayed as the peer gave it).
+func (c *Cache) statusError(src Source, resp *http.Response) *StatusError {
+	se := newStatusError(resp)
+	if c.peer == nil {
+		base, err := src.BaseHost()
+		se.OffBase = err != nil || offBase(resp, base)
+	}
+	return se
+}
+
+// Artifact is ArtifactChecked with a SHA-256 check; an empty expectSHA256 is
+// ErrIntegrityUnknown.
 func (c *Cache) Artifact(ctx context.Context, src Source, key, upstreamURL, expectSHA256 string, origin store.Origin) (Stream, error) {
-	if c.peer != nil && expectSHA256 == "" {
+	return c.ArtifactChecked(ctx, src, key, upstreamURL, Check{SHA256: expectSHA256}, origin)
+}
+
+// ArtifactChecked returns the artifact stored under key, fetching it from
+// upstreamURL on a miss and verifying it against chk (an empty Check is
+// ErrIntegrityUnknown, on every cache). Concurrent misses share one fetch;
+// every caller streams the bytes as they arrive. When the check fails, every
+// open stream's final Read returns the error. The download runs under its
+// own context and is cancelled only when no stream of it remains. ctx bounds
+// the wait for the upstream answer and the reads of a stream that follows a
+// download in flight. The caller must Close the stream.
+//
+// A hit of a verified entry is served without comparing. A hit of an
+// unverified entry is compared with chk.SHA256 (or, with only GitBlobSHA1,
+// with the blob's git id): equal marks it verified, different is
+// ErrUnverifiedMismatch. A checked call never joins an unverified flight; it
+// waits for it to end and looks again.
+func (c *Cache) ArtifactChecked(ctx context.Context, src Source, key, upstreamURL string, chk Check, origin store.Origin) (Stream, error) {
+	if !chk.valid() {
 		return nil, ErrIntegrityUnknown
 	}
+	return c.artifact(ctx, src, key, upstreamURL, chk, false, origin)
+}
+
+// ArtifactUnverified is ArtifactChecked for content with no published hash:
+// the source must allow it (Source.AllowUnverified, else ErrIntegrityUnknown
+// and no request). Upstream bytes are stored as unverified entries. From a
+// peer cache the answer must carry HeaderSHA256, which the body is verified
+// against; the entry is unverified exactly when the answer carries
+// HeaderUnverified "1". A stored entry is served as it is.
+func (c *Cache) ArtifactUnverified(ctx context.Context, src Source, key, upstreamURL string, origin store.Origin) (Stream, error) {
+	if !src.AllowUnverified {
+		return nil, ErrIntegrityUnknown
+	}
+	return c.artifact(ctx, src, key, upstreamURL, Check{}, true, origin)
+}
+
+func (c *Cache) artifact(ctx context.Context, src Source, key, upstreamURL string, chk Check, lax bool, origin store.Origin) (Stream, error) {
 	k := flightKey{src.Name, key}
 	for attempt := 0; ; attempt++ {
-		if s, ok := c.openHit(src.Name, key); ok {
-			return s, nil
+		if s, ok, err := c.hit(ctx, src.Name, key, chk, lax, origin); err != nil || ok {
+			return s, err
 		}
 		c.mu.Lock()
 		fl := c.flights[k]
@@ -182,29 +242,92 @@ func (c *Cache) Artifact(ctx context.Context, src Source, key, upstreamURL, expe
 			c.mu.Unlock()
 			continue
 		}
-		if fl == nil {
-			lctx, cancel := context.WithCancel(context.Background())
-			fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), size: -1}
-			c.flights[k] = fl
-			go c.lead(lctx, fl, src, upstreamURL, expectSHA256, origin)
+		if fl != nil && !lax && (fl.lax || !sameCheck(fl.want, chk)) {
+			c.mu.Unlock()
+			if err := c.awaitFlight(ctx, fl); err != nil {
+				return nil, err
+			}
+			continue
 		}
-		fl.refs++
+		fl = c.takeFlight(fl, src, key, upstreamURL, chk, lax, origin)
 		c.mu.Unlock()
 		return c.join(ctx, fl)
 	}
 }
 
-// openHit opens the stored blob of key, if there is one.
-func (c *Cache) openHit(source, key string) (Stream, bool) {
+// takeFlight returns fl, or a flight it starts when fl is nil, with one
+// more reference taken for a request of origin. A prefill request leaves
+// the committed entry prefill, even when it cancels before the download
+// ends: a prefill asked for it. The caller holds c.mu.
+func (c *Cache) takeFlight(fl *flight, src Source, key, upstreamURL string, chk Check, lax bool, origin store.Origin) *flight {
+	if fl == nil {
+		k := flightKey{src.Name, key}
+		lctx, cancel := context.WithCancel(context.Background())
+		fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), size: -1, lax: lax, chk: chk, want: chk}
+		c.flights[k] = fl
+		go c.lead(lctx, fl, src, upstreamURL, origin)
+	}
+	fl.refs++
+	fl.prefill = fl.prefill || origin == store.OriginPrefill
+	return fl
+}
+
+// sameCheck reports whether two checks ask for the same content: a checked
+// caller joins only a flight that verifies what it asked for.
+func sameCheck(a, b Check) bool {
+	return strings.EqualFold(a.SHA256, b.SHA256) && strings.EqualFold(a.GitBlobSHA1, b.GitBlobSHA1) && a.Size == b.Size
+}
+
+// awaitFlight waits until fl has ended, without taking a reference on it.
+func (c *Cache) awaitFlight(ctx context.Context, fl *flight) error {
+	for {
+		fl.mu.Lock()
+		done, ch := fl.done, fl.changed
+		fl.mu.Unlock()
+		if done {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// hit is openHit for a request of origin: a prefill request served from an
+// on-demand entry marks it prefill (upgradeOrigin).
+func (c *Cache) hit(ctx context.Context, source, key string, chk Check, lax bool, origin store.Origin) (Stream, bool, error) {
+	s, ok, err := c.openHit(ctx, source, key, chk, lax)
+	if e, isBlob := StreamEntry(s); ok && isBlob {
+		c.upgradeOrigin(e, origin)
+	}
+	return s, ok, err
+}
+
+// openHit opens the stored blob of key, if there is one. A hit of an
+// unverified entry on a checked call is compared with chk first (see
+// ArtifactChecked); a mismatch is an error and nothing is opened.
+func (c *Cache) openHit(ctx context.Context, source, key string, chk Check, lax bool) (Stream, bool, error) {
 	e, ok := c.st.Lookup(source, key)
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
 	b, err := c.st.OpenBlob(e)
 	if err != nil {
-		return nil, false // evicted or replaced meanwhile: fetch
+		return nil, false, nil // evicted or replaced meanwhile: fetch
 	}
-	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[metaContentType]}, true
+	if e.Unverified && !lax {
+		if err := c.verifyHeld(ctx, b, e, chk); err != nil {
+			_ = b.Close()
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		e.Unverified = false
+	}
+	return newBlobStream(b, e), true, nil
 }
 
 // join waits until fl streams (or finished) and returns a stream of it. The
@@ -238,7 +361,7 @@ func (c *Cache) join(ctx context.Context, fl *flight) (Stream, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[metaContentType]}, nil
+		return newBlobStream(b, e), nil
 	}
 	// Started and not finishing: the writer is open, and stays open until
 	// lead sets finishing, which needs fl.mu.
@@ -288,15 +411,18 @@ func (c *Cache) keepCommitting(fl *flight) {
 // lead runs the download of fl, then commits or aborts it outside fl.mu, so
 // a slow commit (it fsyncs the whole file) blocks only this flight's
 // waiters.
-func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, expectSHA256 string, origin store.Origin) {
+func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL string, origin store.Origin) {
 	defer fl.cancel()
+	if fl.chk.GitBlobSHA1 != "" {
+		fl.gitHash = newGitBlobHash(fl.chk.Size)
+	}
 	w, err := c.download(ctx, fl, src, upstreamURL)
 	if err == nil {
 		c.keepCommitting(fl)
 	}
 	fl.mu.Lock()
 	fl.finishing = true
-	ctype := fl.ctype
+	ctype, written := fl.ctype, fl.written
 	fl.mu.Unlock()
 	var entry store.Entry
 	switch {
@@ -306,7 +432,7 @@ func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, e
 		if c.commitHook != nil {
 			c.commitHook(fl.key.key)
 		}
-		entry, err = w.Commit(map[string]string{metaContentType: ctype}, origin, expectSHA256)
+		entry, err = c.commitFlight(fl, w, map[string]string{metaContentType: ctype}, origin, written)
 	}
 	// Leave the map before reporting done: a caller that no longer finds
 	// the flight finds the committed entry, or fetches again after a
@@ -315,11 +441,31 @@ func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, e
 	if c.flights[fl.key] == fl {
 		delete(c.flights, fl.key)
 	}
+	joinedPrefill := fl.prefill // no request joins once the flight left the map
 	c.mu.Unlock()
+	if err == nil && joinedPrefill {
+		c.upgradeOrigin(entry, store.OriginPrefill)
+	}
 	fl.mu.Lock()
 	fl.done, fl.err, fl.entry = true, err, entry
 	fl.notify()
 	fl.mu.Unlock()
+}
+
+// commitFlight verifies the git blob id (when asked for) and commits w, as an
+// unverified entry when the flight is one.
+func (c *Cache) commitFlight(fl *flight, w *store.Writer, meta map[string]string, origin store.Origin, written int64) (store.Entry, error) {
+	if fl.gitHash != nil && (written != fl.chk.Size || !strings.EqualFold(hex.EncodeToString(fl.gitHash.Sum(nil)), fl.chk.GitBlobSHA1)) {
+		w.Abort()
+		return store.Entry{}, store.ErrIntegrity
+	}
+	if fl.unverified && fl.chk.SHA256 == "" {
+		return w.CommitUnverified(meta, origin)
+	}
+	if fl.unverified {
+		return w.CommitUnverifiedExpect(meta, origin, fl.chk.SHA256)
+	}
+	return w.Commit(meta, origin, fl.chk.SHA256)
 }
 
 // download fetches upstreamURL into a store writer, publishing progress on
@@ -335,13 +481,40 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 	body := newIdleBody(ctx, resp.Body)
 	defer body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, &StatusError{Status: resp.StatusCode}
+		return nil, c.statusError(src, resp)
+	}
+	if err := c.planCommit(fl, resp); err != nil {
+		return nil, err
 	}
 	w, err := c.beginDownload(fl, resp)
 	if err != nil {
 		return w, err
 	}
 	return w, c.copyBody(fl, w, body)
+}
+
+// planCommit decides how fl's download is verified and committed. An
+// unverified call upstream commits unverified; from a peer it takes the
+// SHA-256 the answer states (HeaderSHA256, required) as the check and is
+// unverified exactly when the peer says so.
+func (c *Cache) planCommit(fl *flight, resp *http.Response) error {
+	if !fl.lax {
+		return nil
+	}
+	if c.peer == nil {
+		fl.unverified = true
+		return nil
+	}
+	sum := resp.Header.Get(HeaderSHA256)
+	if len(sum) != sha256.Size*2 || !isLowerHex(sum) {
+		return ErrIntegrityUnknown
+	}
+	fl.chk.SHA256 = sum
+	fl.unverified = false
+	if resp.Header.Get(HeaderUnverified) == "1" {
+		fl.unverified = true
+	}
+	return nil
 }
 
 // beginDownload opens the store writer for fl, announces the expected size
@@ -374,6 +547,9 @@ func (c *Cache) copyBody(fl *flight, w *store.Writer, body io.Reader) error {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return werr
 			}
+			if fl.gitHash != nil {
+				_, _ = fl.gitHash.Write(buf[:n])
+			}
 			fl.mu.Lock()
 			fl.written += int64(n)
 			fl.notify()
@@ -388,36 +564,11 @@ func (c *Cache) copyBody(fl *flight, w *store.Writer, body io.Reader) error {
 	}
 }
 
-// Meta returns the metadata document stored under key, refreshing it from
-// upstreamURL when it is older than ttl. A refresh sends If-None-Match from
-// the stored etag; a 304 only renews the entry's FetchedAt. Offline, or when
-// the upstream fails, a stale copy is served; a miss offline is
-// ErrMissOffline. What transform returns (body and meta) is what is stored;
-// the upstream content-type and etag are kept unless transform overrides
-// them. A nil transform stores the body as fetched.
-//
-// Concurrent callers that need a fetch for the same key share one upstream
-// request (made with the first caller's h and transform) and its result,
-// whose body they must not modify; a fresh entry is read without touching
-// the shared fetch.
-//
-// A panic in transform is recovered and logged; the callers get an error and
-// nothing is stored.
-func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
-	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
-) (store.Entry, []byte, error) {
-	return c.meta(ctx, metaRequest{src: src, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, staleOK: true})
-}
-
-// MetaFresh is Meta without the stale fallback: when the stored copy is older
-// than ttl and the refresh fails, it returns the refresh's error
-// (ErrMissOffline when internet is off) instead of the stale copy. Adapters
-// use it when a stale copy cannot answer the request, so the client learns
-// why. It shares Meta's single flight.
-func (c *Cache) MetaFresh(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
-	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
-) (store.Entry, []byte, error) {
-	return c.meta(ctx, metaRequest{src: src, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform})
+// Remove deletes exactly the entry key of src (no prefix match); a missing
+// entry is not an error.
+func (c *Cache) Remove(src Source, key string) error {
+	_, _, err := c.st.Remove(src.Name, key)
+	return err
 }
 
 // metaTransform turns a fetched metadata document into the body and the
@@ -425,7 +576,8 @@ func (c *Cache) MetaFresh(ctx context.Context, src Source, key, upstreamURL stri
 type metaTransform = func(body []byte, resp *http.Response) ([]byte, map[string]string, error)
 
 // metaRequest is one Meta call: what to fetch, how long a stored copy stays
-// fresh, and whether a stale copy may answer when the refresh fails.
+// fresh, whether a stale copy may answer when the refresh fails, and the
+// origin to record for a fetched document.
 type metaRequest struct {
 	src       Source
 	key       string
@@ -434,6 +586,7 @@ type metaRequest struct {
 	ttl       time.Duration
 	transform metaTransform
 	staleOK   bool
+	origin    store.Origin
 }
 
 // heldMeta is the stored copy of a metadata document, when there is one.
@@ -444,7 +597,8 @@ type heldMeta struct {
 }
 
 // metaJob is what a metadata fetch needs: the request's source, key and
-// URL, the headers to send, the copy held, and the transform to apply.
+// URL, the headers to send, the copy held, the transform to apply and the
+// origin of the request that started it.
 type metaJob struct {
 	src       Source
 	key       string
@@ -452,12 +606,14 @@ type metaJob struct {
 	hdr       http.Header
 	held      heldMeta
 	transform metaTransform
+	origin    store.Origin
 }
 
 func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, error) {
 	for attempt := 0; ; attempt++ {
 		old, stale, haveOld := c.storedMeta(r.src.Name, r.key)
 		if haveOld && c.Fresh(old, r.ttl) && !c.refetchMeta {
+			c.upgradeOrigin(old, r.origin)
 			return old, stale, nil
 		}
 		mf, again := c.joinMetaFlight(ctx, r, attempt, heldMeta{old, stale, haveOld})
@@ -467,8 +623,10 @@ func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, e
 		e, body, err := c.awaitMeta(ctx, mf)
 		switch {
 		case err == nil:
+			c.upgradeOrigin(e, r.origin) // a fetch another request started
 			return e, body, nil
 		case r.staleOK && haveOld && ctx.Err() == nil:
+			c.upgradeOrigin(old, r.origin)
 			return old, stale, nil
 		case errors.Is(err, ErrOffline):
 			return store.Entry{}, nil, ErrMissOffline
@@ -516,7 +674,7 @@ func (c *Cache) startMetaFlight(ctx context.Context, k flightKey, r metaRequest,
 	fctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	mf := &metaFlight{key: k, cancel: cancel, done: make(chan struct{})}
 	c.metaFlights[k] = mf
-	go c.leadMeta(fctx, mf, metaJob{src: r.src, key: r.key, url: r.url, hdr: hdr, held: held, transform: r.transform})
+	go c.leadMeta(fctx, mf, metaJob{src: r.src, key: r.key, url: r.url, hdr: hdr, held: held, transform: r.transform, origin: r.origin})
 	return mf
 }
 
@@ -583,6 +741,26 @@ func (c *Cache) Fresh(e store.Entry, ttl time.Duration) bool {
 	return c.now().Sub(e.FetchedAt) < ttl
 }
 
+// held is Env.Held: the entry of key, its LastAccess touched by opening
+// (not reading) its blob, an on-demand entry marked prefill for a prefill
+// origin.
+func (c *Cache) held(source, key string, origin store.Origin) (store.Entry, bool) {
+	if c.refetchMeta {
+		return store.Entry{}, false
+	}
+	e, ok := c.st.Lookup(source, key)
+	if !ok {
+		return store.Entry{}, false
+	}
+	b, err := c.st.OpenBlob(e)
+	if err != nil {
+		return store.Entry{}, false
+	}
+	_ = b.Close()
+	c.upgradeOrigin(e, origin)
+	return e, true
+}
+
 // storedMeta reads the stored document of key, if any.
 func (c *Cache) storedMeta(source, key string) (store.Entry, []byte, bool) {
 	e, ok := c.st.Lookup(source, key)
@@ -618,10 +796,10 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 		if etag := resp.Header.Get("ETag"); etag != "" {
 			meta = cloneWith(meta, metaETag, etag)
 		}
-		e, err := c.putMeta(src.Name, key, stale, meta, old.Origin)
+		e, err := c.putMeta(src.Name, key, stale, meta, job.metaOrigin())
 		return e, stale, err
 	case resp.StatusCode != http.StatusOK:
-		return store.Entry{}, nil, &StatusError{Status: resp.StatusCode}
+		return store.Entry{}, nil, c.statusError(src, resp)
 	}
 	raw, err := io.ReadAll(io.LimitReader(body, maxMetaBytes+1))
 	if err != nil {
@@ -637,6 +815,9 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 	if etag := resp.Header.Get("ETag"); etag != "" {
 		meta[metaETag] = etag
 	}
+	if link := resp.Header.Get("Link"); link != "" {
+		meta[MetaLink] = link
+	}
 	out := raw
 	if transform != nil && c.peer == nil {
 		var tm map[string]string
@@ -647,8 +828,38 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 			meta[k] = v
 		}
 	}
-	e, err := c.putMeta(src.Name, key, out, meta, store.OriginOnDemand)
+	e, err := c.putMeta(src.Name, key, out, meta, job.metaOrigin())
 	return e, out, err
+}
+
+// metaOrigin is the origin a fetched (or 304-renewed) document is stored
+// with: the request's when nothing is held or the held copy is on-demand,
+// else the held copy's (a document a prefill fetched stays prefill).
+func (job metaJob) metaOrigin() store.Origin {
+	if job.held.ok && (job.origin == store.OriginOnDemand || job.held.entry.Origin != store.OriginOnDemand) {
+		return job.held.entry.Origin
+	}
+	return job.origin
+}
+
+// upgradeOrigin marks e prefill (MarkPrefill) when a prefill request was
+// served from it and it is on-demand: a copy stored on demand becomes part
+// of the prefill that found it (a hit, a stale copy served, a fetch another
+// request started).
+func (c *Cache) upgradeOrigin(e store.Entry, origin store.Origin) {
+	if origin == store.OriginPrefill && e.Origin == store.OriginOnDemand {
+		c.MarkPrefill(e.Source, e.Key)
+	}
+}
+
+// MarkPrefill is the one rule for making a stored entry part of a prefill:
+// an on-demand entry becomes prefill, any other origin (prefill, sync) is
+// kept (store.MarkPrefill). A key no longer stored is skipped; another
+// failure is logged at debug.
+func (c *Cache) MarkPrefill(source, key string) {
+	if err := c.st.MarkPrefill(source, key); err != nil && !errors.Is(err, store.ErrNotFound) {
+		c.f.log.Debug("mirror: marking an entry as prefill failed", "source", source, "error", err)
+	}
 }
 
 // errTransformFailed: a metadata transform panicked. It has no mapping of
@@ -707,6 +918,20 @@ type blobStream struct {
 	*store.Blob
 	size  int64
 	ctype string
+	entry store.Entry
+}
+
+func newBlobStream(b *store.Blob, e store.Entry) *blobStream {
+	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[metaContentType], entry: e}
+}
+
+// StreamEntry returns the stored entry s serves: true for a complete stored
+// blob, false while the download is still in flight.
+func StreamEntry(s Stream) (store.Entry, bool) {
+	if b, ok := s.(*blobStream); ok {
+		return b.entry, true
+	}
+	return store.Entry{}, false
 }
 
 func (s *blobStream) Size() int64         { return s.size }
@@ -776,6 +1001,37 @@ func (s *tailStream) Read(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+// skipTo positions s at byte n of the download, waiting until n bytes have
+// been written. It fails with the flight's error, or ctx's when it ends
+// first.
+func (s *tailStream) skipTo(n int64) error {
+	for {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		fl := s.fl
+		fl.mu.Lock()
+		written, done, err, ch := fl.written, fl.done, fl.err, fl.changed
+		fl.mu.Unlock()
+		switch {
+		case done && err != nil:
+			return err
+		case written >= n:
+			if _, err := s.f.Seek(n, io.SeekStart); err != nil {
+				return err
+			}
+			s.off = n
+			return nil
+		case done:
+			return io.ErrUnexpectedEOF // shorter than n: never a clean answer
+		}
+		select {
+		case <-ch:
+		case <-s.ctx.Done():
+		}
+	}
 }
 
 // Close closes the reader and releases its reference on the flight. Only the

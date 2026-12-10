@@ -1065,7 +1065,8 @@ reconcile delay on a first copy, the loader levers).
 #### Storage mirror: rights, threats and defences
 
 The storage mirror ([Storage Mirror](storage-mirror.md),
-[ADR-140](../09-architecture-decisions.md#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command))
+[ADR-140](../09-architecture-decisions.md#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command),
+[ADR-141](../09-architecture-decisions.md#adr-141--hugging-face-and-plain-files-join-the-storage-mirror-the-mirror-answers-hugging-face-resolve-itself-files-may-be-stored-unverified-only-through-a-descriptor-gated-core-path-and-the-cache-browser-is-a-requestresult-pair-of-the-transfer-document))
 adds these rights, all behind the `gateway:use` route gate:
 
 - **Reads** of source types, sources, profiles and a profile's prefill runs: system scope, or a
@@ -1077,16 +1078,18 @@ adds these rights, all behind the `gateway:use` route gate:
   ([API surface](../reference/api-surface.md#authorization-refusals-across-the-portal-surface)).
 - **Starting a prefill run**: system scope, or a manager of a storage server that serves one of
   the profile's sources.
-- **A storage server's mirror page**: its viewers and managers (`authorizeStorageCatalog`,
-  `can_manage`); **cache deletes**: its managers (`authorizeStorageManage`,
-  `403 storage.manage_forbidden` for a viewer).
+- **A storage server's mirror page and its cache listings** (the cache browser): its viewers and
+  managers (`authorizeStorageCatalog`, `can_manage`); **cache deletes**, by prefix or of one exact
+  entry: its managers (`authorizeStorageManage`, `403 storage.manage_forbidden` for a viewer).
 - **An AI server's mirror page**: whoever may view the server (`authorizeServerView`).
 - The portal's Mirror area is shown in system admin mode only.
 
 | Threat | Defence |
 |---|---|
 | The storage server used as an open download proxy | Every read needs a key; the fetcher reaches only the source's base host and listed redirect hosts, over `https`, never a URL a client names, and never through an environment proxy |
-| A manipulated file from an upstream or a peer | Every file is verified against the hash its index publishes; a file without one is refused (`409 mirror.integrity_unknown`); signed metadata is never rewritten, and a rewritten page keeps every hash |
+| A manipulated file from an upstream or a peer | Every file is verified against the hash its upstream publishes (pypi's sha256, a Hugging Face file's `lfs.oid` or git blob id); a file without one is refused (`409 mirror.integrity_unknown`); signed metadata is never rewritten, and a rewritten page keeps every hash (a Hugging Face tree page loses only `xetHash`, a Xet content address that would bypass the mirror) |
+| A `files` download, whose upstream publishes no hash | **Not defended** beyond marking: what a `files` source fetches on demand is stored and served unverified (`X-OP-Mirror-Unverified: 1`) until a prefill entry names its SHA-256, which then verifies it and replaces a stored copy of another hash; only a type whose descriptor sets `unverified` can store such a file |
+| Upstream text in an answer | Agent messages are fixed per code; the one exception is the Hugging Face hub's `X-Error-Message`, passed to the client's answer only, cut to 256 printable ASCII bytes, never logged or reported |
 | A read key leaks to a program on the AI server | The key lives only in the agent (sealed in its document cache); the forwarder adds it, and no file or environment variable carries it |
 | An AI server reads sources outside its profile | The read key's grants list only the profile's sources the storage server serves (`403 mirror.source_forbidden`) |
 | The gateway alone makes a storage server go online | Effective internet needs the agent-local `mirror_allow_internet` as well |
@@ -1094,7 +1097,7 @@ adds these rights, all behind the `gateway:use` route gate:
 | The gateway changes system files on an AI server | Never: `mirror-setup` is a manual `sudo` command an operator runs, journaled with backups that `--remove` restores |
 | Untrusted local processes or containers use the forwarder | **Not defended** beyond the read key's scope: any local process can use the loopback forwarder, and with container access any container on the Docker bridges |
 | A prefill list as an attack vector | Prefill lists are administrator input; only plain name-based requirements are accepted, the indexes are passed in `uv`'s environment, and the tool runs with the storage agent's rights |
-| A compromised peer storage server poisons a fill | **Not defended** beyond the peer key: a fill checks artifacts against the holder's project page, which replaces the local one; the holder is a storage server the administrator configured |
+| A compromised peer storage server poisons a fill | **Not defended** beyond the peer key: a fill checks artifacts against the holder's metadata (its project page, which replaces the local one, its Hugging Face tree page, its stated SHA-256 of a files entry with its unverified mark); the holder is a storage server the administrator configured |
 
 Authorization reach differs meaningfully by resource type — the following
 table is the load-bearing reference for "who can actually touch this":

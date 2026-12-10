@@ -8,12 +8,14 @@
 package mirror
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/sample"
 	"strings"
+	"time"
 )
 
 // Source is one mirror source as the storage server serves it.
@@ -30,6 +32,9 @@ type Source struct {
 	// BaseURLField is the Config key holding the upstream base URL, taken
 	// from the type's Adapter.BaseURLField by whoever builds the Source.
 	BaseURLField string
+	// AllowUnverified lets ArtifactUnverified store content without a
+	// published hash (set from the adapter type's Unverified descriptor).
+	AllowUnverified bool
 }
 
 // BaseHost returns the normalized host of the source's base URL: lower case,
@@ -65,9 +70,82 @@ type Adapter interface {
 }
 
 // Env is what an adapter's handler works with: the source, the shared cache
-// and the origin to record for fetched artifacts.
+// and the origin to record for fetched artifacts and metadata documents.
 type Env struct {
 	Source Source
 	Cache  *Cache
 	Origin store.Origin
+}
+
+// Meta returns the env's source's metadata document stored under key,
+// refreshing it from upstreamURL when it is older than ttl. A refresh sends
+// If-None-Match from the stored etag; a 304 only renews the entry's
+// FetchedAt. Offline, or when the upstream fails, a stale copy is served; a
+// miss offline is ErrMissOffline. What transform returns (body and meta) is
+// what is stored; the upstream content-type and etag are kept unless
+// transform overrides them. A nil transform stores the body as fetched.
+//
+// Concurrent callers that need a fetch for the same key share one upstream
+// request (made with the first caller's h and transform) and its result,
+// whose body they must not modify; a fresh entry is read without touching
+// the shared fetch.
+//
+// A panic in transform is recovered and logged; the callers get an error and
+// nothing is stored.
+//
+// A document Meta fetches is stored with the env's origin (an on-demand
+// refresh keeps a held copy's origin).
+func (e Env) Meta(ctx context.Context, key, upstreamURL string, h http.Header, ttl time.Duration,
+	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
+) (store.Entry, []byte, error) {
+	return e.Cache.meta(ctx, metaRequest{src: e.Source, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, staleOK: true, origin: e.Origin})
+}
+
+// MetaFresh is Meta without the stale fallback: when the stored copy is
+// older than ttl and the refresh fails, it returns the refresh's error
+// (ErrMissOffline when internet is off) instead of the stale copy. Adapters
+// use it when a stale copy cannot answer the request, so the client learns
+// why. It shares Meta's single flight and records the env's origin as Meta
+// does.
+func (e Env) MetaFresh(ctx context.Context, key, upstreamURL string, h http.Header, ttl time.Duration,
+	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
+) (store.Entry, []byte, error) {
+	return e.Cache.meta(ctx, metaRequest{src: e.Source, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, origin: e.Origin})
+}
+
+// Held returns the stored entry of key without reading its body -- for an
+// adapter that keeps what it parsed from the body and only needs to know the
+// entry is still the one it parsed -- touching it for retention and
+// recording the env's origin as a fresh Meta hit does. False when nothing is
+// stored under key, and always on a cache whose metadata reads must fetch
+// (NewPeerCache with refetchMeta), so the caller goes through Meta.
+func (e Env) Held(key string) (store.Entry, bool) {
+	return e.Cache.held(e.Source.Name, key, e.Origin)
+}
+
+// maxBaseLen bounds a base URL taken from a request header.
+const maxBaseLen = 512
+
+// ValidBase reports whether v is usable as the client-visible base URL of
+// source: http or https, a host without userinfo, a path ending in
+// "/<source>/", at most 512 bytes of printable ASCII without space, quote,
+// angle bracket, comma, semicolon or backslash (it is echoed into JSON, HTML
+// and Link headers). It returns v and true, else "" and false.
+func ValidBase(v, source string) (string, bool) {
+	if v == "" || len(v) > maxBaseLen || strings.ContainsAny(v, "\"<>,;\\?#") {
+		return "", false
+	}
+	for i := range len(v) {
+		if c := v[i]; c <= ' ' || c >= 0x7f {
+			return "", false
+		}
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return "", false
+	}
+	if !strings.HasSuffix(v, "/"+source+"/") || !strings.HasSuffix(u.Path, "/"+source+"/") {
+		return "", false
+	}
+	return v, true
 }

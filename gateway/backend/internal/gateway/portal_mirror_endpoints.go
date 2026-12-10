@@ -26,6 +26,9 @@ const (
 // The 400 rows answer with the service's detail (mirrorDetailRow).
 var portalMirrorErrRows = []errRow{
 	{err: portal.ErrStorageManageForbidden, status: http.StatusForbidden, code: "storage.manage_forbidden", msg: "managing this storage server is not allowed"},
+	{err: portal.ErrMirrorCacheListUnsupported, status: http.StatusConflict, code: "mirror.cache_list_unsupported", msg: "the agent of this storage server cannot list its mirror cache or delete single entries; update it"},
+	{err: portal.ErrMirrorCacheListLimit, status: http.StatusTooManyRequests, code: "mirror.cache_list_limit", msg: "too many cache listings are pending; try again shortly"},
+	{err: portal.ErrMirrorCacheListExpired, status: http.StatusNotFound, code: "mirror.cache_list_expired", msg: "the cache listing is unknown or has expired; list again"},
 	{err: portal.ErrMirrorNotFound, status: http.StatusNotFound, code: "mirror.not_found", msg: "mirror object not found"},
 	{err: portal.ErrMirrorNameTaken, status: http.StatusConflict, code: "mirror.name_taken", msg: "a mirror object with this name already exists"},
 	mirrorDetailRow(portal.ErrMirrorNameInvalid, "mirror.name_invalid", "the name is invalid or reserved"),
@@ -264,7 +267,8 @@ func (s *Server) handleStorageMirror(w http.ResponseWriter, r *http.Request, tok
 }
 
 // handleStorageMirrorCacheDeletes serves POST
-// /api/portal/storage-servers/{id}/mirror/cache-deletes with {source, prefix}.
+// /api/portal/storage-servers/{id}/mirror/cache-deletes with {source, prefix,
+// exact}: with exact the delete removes the one entry whose key is prefix.
 func (s *Server) handleStorageMirrorCacheDeletes(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -272,16 +276,54 @@ func (s *Server) handleStorageMirrorCacheDeletes(w http.ResponseWriter, r *http.
 	var req struct {
 		Source string `json:"source"`
 		Prefix string `json:"prefix"`
+		Exact  bool   `json:"exact"`
 	}
 	if !decodeMirrorBody(w, r, &req) {
 		return
 	}
-	dto, err := s.Portal.DeleteMirrorCache(r.Context(), token, serverID, req.Source, req.Prefix)
+	dto, err := s.Portal.DeleteMirrorCache(r.Context(), token, serverID, req.Source, req.Prefix, req.Exact)
 	if err != nil {
 		writePortalMirrorError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, dto)
+}
+
+// handleStorageMirrorCacheListings serves POST
+// /api/portal/storage-servers/{id}/mirror/cache-listings (202, a pending
+// listing) and GET .../cache-listings/{listing} (200). rest is the path after
+// cache-listings. The catalog gate applies: viewers may list.
+func (s *Server) handleStorageMirrorCacheListings(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string, rest []string) {
+	switch {
+	case len(rest) == 0:
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		var req portal.MirrorCacheListRequest
+		if !decodeMirrorBody(w, r, &req) {
+			return
+		}
+		dto, err := s.Portal.RequestMirrorCacheListing(r.Context(), token, serverID, req)
+		if err != nil {
+			writePortalMirrorError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusAccepted, dto)
+	case len(rest) == 1 && rest[0] != "":
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		dto, err := s.Portal.MirrorCacheListing(r.Context(), token, serverID, rest[0])
+		if err != nil {
+			writePortalMirrorError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, dto)
+	default:
+		http.NotFound(w, r)
+	}
 }
 
 // handleServerMirror serves GET and PUT /api/portal/servers/{id}/mirror.

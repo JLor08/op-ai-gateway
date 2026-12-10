@@ -50,11 +50,13 @@ type HelperCaller interface {
 }
 
 // Helper features (install-helper version) the client relies on: mirror_env
-// (run-script accepts the clientcfg.EnvNames entries) and mirror_config (the
-// mirror-config command).
+// (run-script accepts the clientcfg.EnvNamesV1 entries), mirror_config (the
+// mirror-config command) and mirror_env_hf (the Hugging Face and files
+// names of clientcfg.EnvNames, and the mirror-setup hf and no-pypi flags).
 const (
 	featureMirrorEnv    = "mirror_env"
 	featureMirrorConfig = "mirror_config"
+	featureMirrorEnvHF  = "mirror_env_hf"
 )
 
 // wslCallTimeout bounds each helper call of the WSL pass.
@@ -111,10 +113,16 @@ func (s *wslState) configRow(gen uint64) sample.MirrorConfigStatus {
 }
 
 func (s *wslState) setupRow(want setupWant) sample.MirrorSetupStatus {
-	if !s.setupSeen {
-		return sample.MirrorSetupStatus{Target: s.target(), Binary: s.h.HelperPath(), State: setupUnknown}
+	var flags []string
+	if s.known && slices.Contains(s.features, featureMirrorEnvHF) {
+		flags = setupFlags()
+	} else {
+		want.HF = ""
 	}
-	return setupStatus(s.target(), s.h.HelperPath(), s.setup, want)
+	if !s.setupSeen {
+		return sample.MirrorSetupStatus{Target: s.target(), Binary: s.h.HelperPath(), State: setupUnknown, Flags: flags}
+	}
+	return setupStatus(s.target(), s.h.HelperPath(), s.setup, want, flags)
 }
 
 // wslLoop runs the WSL config pass now and then every minute until ctx ends.

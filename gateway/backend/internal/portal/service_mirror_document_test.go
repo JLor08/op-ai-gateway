@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // mirrorDocFixture is a mirror fixture whose servers have storage listeners
@@ -500,12 +501,14 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 		ETag: "e",
 		Storage: &AgentStorageSectionDTO{Mirror: &AgentMirrorServeSectionDTO{
 			Internet: true, Retention: AgentMirrorRetentionDTO{Mode: "keep"},
-			Sources:      []AgentMirrorSourceSpecDTO{{Name: "a", Type: "pypi", Config: map[string]string{}, RedirectHosts: []string{}}},
-			Keys:         []AgentMirrorKeyGrantDTO{{KeySHA256: "h", Kind: "ai", ServerID: "s", Sources: []string{"a"}}},
-			PeerKey:      "p",
-			Prefill:      []AgentMirrorPrefillRunDTO{{RunID: "r", Target: map[string]string{}, Sources: []AgentMirrorRouteSourceDTO{}, Entries: []AgentMirrorPrefillEntryDTO{{Index: 0, Type: "pypi", Spec: "x"}}}},
-			Fills:        []AgentMirrorFillDTO{{RunID: "r", Source: "a", Paths: []string{}, Holder: AgentMirrorEndpointDTO{ServerID: "h", Host: "x", Port: 1}}},
-			CacheDeletes: []AgentMirrorCacheDeleteDTO{{ID: "d", Source: "a", Prefix: ""}},
+			Sources:           []AgentMirrorSourceSpecDTO{{Name: "a", Type: "pypi", Config: map[string]string{}, RedirectHosts: []string{}}},
+			Keys:              []AgentMirrorKeyGrantDTO{{KeySHA256: "h", Kind: "ai", ServerID: "s", Sources: []string{"a"}}},
+			PeerKey:           "p",
+			Prefill:           []AgentMirrorPrefillRunDTO{{RunID: "r", Target: map[string]string{}, Sources: []AgentMirrorRouteSourceDTO{{Name: "g", Type: "files", Endpoints: []AgentMirrorEndpointDTO{}, Config: map[string]string{"base_url": "https://x"}}}, Entries: []AgentMirrorPrefillEntryDTO{{Index: 0, Type: "pypi", Spec: "x"}}}},
+			Fills:             []AgentMirrorFillDTO{{RunID: "r", Source: "a", Paths: []string{}, Holder: AgentMirrorEndpointDTO{ServerID: "h", Host: "x", Port: 1}}},
+			CacheDeletes:      []AgentMirrorCacheDeleteDTO{{ID: "d", Source: "a", Prefix: ""}},
+			CacheEntryDeletes: []AgentMirrorCacheEntryDeleteDTO{{ID: "e", Source: "a", Key: "k"}},
+			CacheLists:        []AgentMirrorCacheListDTO{{ID: "l", Source: "a", Prefix: "p", After: "q", Limit: 5}},
 		}},
 		Mirror: &AgentMirrorClientSectionDTO{ReadKey: "k", Sources: []AgentMirrorRouteSourceDTO{{Name: "a", Type: "pypi", Primary: true, Endpoints: []AgentMirrorEndpointDTO{{ServerID: "s", Host: "h", Port: 2, TLS: true, ServerName: "n"}}}}},
 	}
@@ -517,9 +520,10 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 		`"mirror":{"internet":true,"retention":{"mode":"keep","max_bytes":0},` +
 		`"sources":[{"name":"a","type":"pypi","config":{},"redirect_hosts":[]}],` +
 		`"keys":[{"key_sha256":"h","kind":"ai","server_id":"s","sources":["a"]}],"peer_key":"p",` +
-		`"prefill":[{"run_id":"r","target":{},"sources":[],"entries":[{"index":0,"type":"pypi","spec":"x"}]}],` +
+		`"prefill":[{"run_id":"r","target":{},"sources":[{"name":"g","type":"files","primary":false,"endpoints":[],"config":{"base_url":"https://x"}}],"entries":[{"index":0,"type":"pypi","spec":"x"}]}],` +
 		`"fills":[{"run_id":"r","source":"a","paths":[],"holder":{"server_id":"h","host":"x","port":1,"tls":false}}],` +
-		`"cache_deletes":[{"id":"d","source":"a","prefix":""}]}},` +
+		`"cache_deletes":[{"id":"d","source":"a","prefix":""}],"cache_entry_deletes":[{"id":"e","source":"a","key":"k"}],` +
+		`"cache_lists":[{"id":"l","source":"a","prefix":"p","after":"q","limit":5}]}},` +
 		`"mirror":{"read_key":"k","container_access":false,"sources":[{"name":"a","type":"pypi","primary":true,` +
 		`"endpoints":[{"server_id":"s","host":"h","port":2,"tls":true,"server_name":"n"}]}]}}`
 	if string(raw) != want {
@@ -529,12 +533,14 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 		Prefill:      []AgentMirrorPrefillResult{{RunID: "r", State: "done", Entries: []AgentMirrorPrefillEntryResult{{Index: 1, State: "failed", Code: "c", Message: "m"}}, Artifacts: []AgentMirrorArtifacts{{Source: "a", Paths: []string{"p"}}}}},
 		Fills:        []AgentMirrorFillResult{{RunID: "r", Source: "a", State: "done", Done: 1}},
 		CacheDeletes: []AgentMirrorCacheDeleteResult{{ID: "d", State: "done", Entries: 2, Bytes: 3}},
+		CacheLists:   []AgentMirrorCacheListResult{{ID: "l", State: "done", Entries: []AgentMirrorCacheEntryDTO{{Key: "k", Size: 1, Kind: "meta", Origin: "sync", FetchedAt: time.Unix(0, 0).UTC(), LastAccess: time.Unix(0, 0).UTC()}}, Next: "k", Matched: 9}},
 	}}
 	raw, _ = json.Marshal(rep)
 	want = `{"jobs":[],"mirror":{"prefill":[{"run_id":"r","state":"done","entries":[{"index":1,"state":"failed","code":"c","message":"m"}],` +
 		`"artifacts":[{"source":"a","holder_server_id":"","paths":["p"]}]}],` +
 		`"fills":[{"run_id":"r","source":"a","state":"done","done":1,"failed":0}],` +
-		`"cache_deletes":[{"id":"d","state":"done","entries":2,"bytes":3}]}}`
+		`"cache_deletes":[{"id":"d","state":"done","entries":2,"bytes":3}],` +
+		`"cache_lists":[{"id":"l","state":"done","entries":[{"key":"k","size":1,"kind":"meta","origin":"sync","fetched_at":"1970-01-01T00:00:00Z","last_access":"1970-01-01T00:00:00Z","unverified":false}],"next":"k","matched":9}]}}`
 	if string(raw) != want {
 		t.Fatalf("report JSON =\n%s\nwant\n%s", raw, want)
 	}
@@ -611,5 +617,47 @@ func TestMirrorUnreadableSourceConfigLoggedOnce(t *testing.T) {
 	corrupt("{not json")
 	if n := count(captureSlog(t, func() { m.doc(t, m.st.ID) })); n != 1 {
 		t.Fatalf("a renewed corruption logged %d times, want once", n)
+	}
+}
+
+// A prefill run's document carries each source's config, so the resolver can
+// match a files URL to a source it does not serve itself; the AI client
+// section never carries a config.
+func TestPrefillRunDocCarriesConfig(t *testing.T) {
+	m := newPrefillFixture(t)
+	for _, id := range []string{m.st.ID, m.both.ID} {
+		m.hfFilesCaps(id)
+	}
+	hf, gh, prof := m.hfFilesProfile(t)
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: hf.ID})
+	m.serve(t, m.both.ID, true, StorageMirrorSourceRequest{SourceID: gh.ID})
+	m.assign(t, m.both.ID, prof.ID, false)
+	run := m.start(t, prof.ID)
+	sec := m.serveSection(t, run.ResolverServerID)
+	if sec == nil || len(sec.Prefill) != 1 {
+		t.Fatalf("resolver %s section = %+v", run.ResolverServerID, sec)
+	}
+	byName := map[string]AgentMirrorRouteSourceDTO{}
+	for _, s := range sec.Prefill[0].Sources {
+		byName[s.Name] = s
+	}
+	if byName["github"].Config["base_url"] != "https://github.com" || byName["hf"].Config["base_url"] != "https://huggingface.co" {
+		t.Fatalf("run sources = %+v", sec.Prefill[0].Sources)
+	}
+	if want := `{"url":"https://github.com/o/r/releases/download/v1/x"}`; sec.Prefill[0].Entries[1].Spec != want {
+		t.Fatalf("files entry = %q, want %q", sec.Prefill[0].Entries[1].Spec, want)
+	}
+	doc := m.doc(t, m.both.ID)
+	if doc.Mirror == nil || len(doc.Mirror.Sources) != 2 {
+		t.Fatalf("client section = %+v", doc.Mirror)
+	}
+	for _, s := range doc.Mirror.Sources {
+		if s.Config != nil {
+			t.Fatalf("client source %s carries config %v", s.Name, s.Config)
+		}
+	}
+	raw, _ := json.Marshal(doc.Mirror)
+	if strings.Contains(string(raw), `"config"`) {
+		t.Fatalf("client section JSON carries config: %s", raw)
 	}
 }

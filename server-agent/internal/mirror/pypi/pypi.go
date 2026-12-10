@@ -71,7 +71,7 @@ func (adapter) Type() sample.MirrorType {
 		}
 	}
 	return sample.MirrorType{
-		Type: "pypi", AdapterVersion: 1, Tool: "uv",
+		Type: "pypi", AdapterVersion: 2, Tool: "uv", Primary: true,
 		ConfigFields: []sample.MirrorField{{Name: baseURLField, Kind: "url", Required: true}},
 		TargetFields: []sample.MirrorField{
 			{Name: "platform", Kind: "enum", Required: true, Enum: slices.Clone(platformEnum)},
@@ -100,22 +100,22 @@ func (adapter) Handler(env mirror.Env) http.Handler {
 			mirror.WriteError(w, mirror.ErrHostNotAllowed)
 		})
 	}
-	h.hosts = map[string]bool{base: true}
-	for _, r := range env.Source.RedirectHosts {
-		h.hosts[normalizeHost(r)] = true
-	}
+	h.base, h.redirect = base, slices.Clone(env.Source.RedirectHosts)
 	h.index = strings.TrimRight(env.Source.Config[env.Source.BaseURLField], "/")
 	return h
 }
 
 type handler struct {
-	env   mirror.Env
-	log   *slog.Logger
-	hosts map[string]bool // base host and redirect hosts, normalized
-	index string          // the index URL without a trailing slash
+	env      mirror.Env
+	log      *slog.Logger
+	base     string   // the index URL's host, normalized
+	redirect []string // the redirect host patterns ("*.<domain>" allowed)
+	index    string   // the index URL without a trailing slash
 }
 
-func (h *handler) allowed(host string) bool { return h.hosts[host] }
+// allowed reports whether a file link may point at host: the fetcher's rule
+// (mirror.HostAllowed), wildcard redirect hosts included.
+func (h *handler) allowed(host string) bool { return mirror.HostAllowed(h.base, h.redirect, host) }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -147,7 +147,7 @@ func redirect(w http.ResponseWriter, location string) {
 }
 
 func (h *handler) serveRoot(w http.ResponseWriter, r *http.Request) {
-	e, body, err := h.env.Cache.Meta(r.Context(), h.env.Source, simplePath, h.index+"/", acceptHeader(), rootTTL, nil)
+	e, body, err := h.env.Meta(r.Context(), simplePath, h.index+"/", acceptHeader(), rootTTL, nil)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -170,7 +170,7 @@ func (h *handler) serveProject(w http.ResponseWriter, r *http.Request, rest stri
 		redirect(w, "../"+norm+"/")
 		return
 	}
-	e, body, err := h.env.Cache.Meta(r.Context(), h.env.Source, pageKey(norm), h.pageURL(norm), acceptHeader(), projectTTL, h.transform(norm))
+	e, body, err := h.env.Meta(r.Context(), pageKey(norm), h.pageURL(norm), acceptHeader(), projectTTL, h.transform(norm))
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -265,14 +265,14 @@ var errNotListed = errors.New("pypi: file not listed on the project page")
 // fresh page (found fresh, just fetched or refreshed) yields errNotListed or
 // an empty hash.
 func (h *handler) lookupFile(ctx context.Context, project, want string) (upstreamURL, sum string, err error) {
-	src, key, pageURL, tr := h.env.Source, pageKey(project), h.pageURL(project), h.transform(project)
-	e, body, err := h.env.Cache.Meta(ctx, src, key, pageURL, acceptHeader(), anyAge, tr)
+	key, pageURL, tr := pageKey(project), h.pageURL(project), h.transform(project)
+	e, body, err := h.env.Meta(ctx, key, pageURL, acceptHeader(), anyAge, tr)
 	if err != nil {
 		return "", "", err
 	}
 	upstreamURL, sum, found := findFile(pageLinks(body, e.Meta[metaContentType]), project, want)
 	if (!found || sum == "") && !h.env.Cache.Fresh(e, projectTTL) {
-		if e, body, err = h.env.Cache.MetaFresh(ctx, src, key, pageURL, acceptHeader(), projectTTL, tr); err != nil {
+		if e, body, err = h.env.MetaFresh(ctx, key, pageURL, acceptHeader(), projectTTL, tr); err != nil {
 			return "", "", err
 		}
 		upstreamURL, sum, found = findFile(pageLinks(body, e.Meta[metaContentType]), project, want)

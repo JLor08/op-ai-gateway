@@ -560,6 +560,8 @@ func TestClientSetupStatus(t *testing.T) {
 		{"null", setupAbsent},
 		{`{"version":1,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
 		{`{"version":1,"port":1}`, setupOutdated},
+		{`{"version":2,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
+		{`{"version":3,"port":` + strconv.Itoa(port) + `}`, setupUnknown},
 		{`[1]`, setupUnknown},
 	} {
 		h := &fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles(), setup: json.RawMessage(tc.setup)}
@@ -926,4 +928,111 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
+}
+
+func hfSection(ep transfer.MirrorEndpoint) *transfer.MirrorClientSection {
+	sec := testSection(ep)
+	eps := []transfer.MirrorEndpoint{ep}
+	sec.Sources = append(sec.Sources,
+		transfer.MirrorRouteSource{Name: "hf", Type: "huggingface", Endpoints: eps},
+		transfer.MirrorRouteSource{Name: "hf2", Type: "huggingface", Primary: true, Endpoints: eps},
+		transfer.MirrorRouteSource{Name: "github", Type: "files", Endpoints: eps})
+	return sec
+}
+
+func hasName(env []string, name string) bool {
+	for _, kv := range env {
+		if strings.HasPrefix(kv, name+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestEnvForWSLByHelperFeatures(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	full := &fakeHelper{distro: "Full", running: true, features: []string{"mirror_env", "mirror_config", "mirror_env_hf"}, files: writtenFiles()}
+	v1 := &fakeHelper{distro: "V1", running: true, features: bothFeatures, files: writtenFiles()}
+	none := &fakeHelper{distro: "None", running: true, features: []string{"mirror_config"}}
+	c := newTestClient(t, Options{Port: freePort(t), WSL: []HelperCaller{full, v1, none}})
+	c.Apply(docWith(hfSection(st.endpoint(t, "s1"))))
+	c.wslPass(context.Background())
+
+	native := c.Env()
+	if !hasName(native, "HF_ENDPOINT") || !slices.Contains(native, "HF_ENDPOINT=http://127.0.0.1:"+strconv.Itoa(c.o.Port)+"/hf2") {
+		t.Fatalf("native env lacks the primary hf source: %v", native)
+	}
+	if got := c.EnvFor("wsl:Full"); !slices.Equal(got, native) {
+		t.Errorf("EnvFor(wsl:Full) = %v, want the native env", got)
+	}
+	got := c.EnvFor("wsl:V1")
+	if !hasName(got, "PIP_INDEX_URL") || hasName(got, "HF_ENDPOINT") || hasName(got, "OP_MIRROR_FILES_URL") || hasName(got, "OP_MIRROR_HUGGINGFACE_URL") || hasName(got, "HF_HUB_DISABLE_XET") {
+		t.Errorf("EnvFor(wsl:V1) = %v, want the pypi names only", got)
+	}
+	if got := c.EnvFor("wsl:None"); got != nil {
+		t.Errorf("EnvFor(wsl:None) = %v, want nil", got)
+	}
+}
+
+func TestSetupOutdatedOnHFChange(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	p := strconv.Itoa(port)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	state := `{"version":1,"port":` + p + `,"system_tools":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"],"hf":"hf"}`
+	if err := os.WriteFile(statePath, []byte(state), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wslSetup := json.RawMessage(`{"version":1,"port":` + p + `,"system_tools":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"],"hf":"hf"}`)
+	oldSetup := json.RawMessage(`{"version":1,"port":` + p + `,"system_tools":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"]}`)
+	oldHelper := &fakeHelper{distro: "Old", running: true, features: bothFeatures, files: writtenFiles(), setup: oldSetup}
+	newHelper := &fakeHelper{distro: "New", running: true, features: []string{"mirror_env", "mirror_config", "mirror_env_hf"}, files: writtenFiles(), setup: wslSetup}
+	c := newTestClient(t, Options{Port: port, SetupStatePath: statePath, WSL: []HelperCaller{oldHelper, newHelper}})
+	c.Apply(docWith(hfSection(st.endpoint(t, "s1")))) // primary hf2
+	c.wslPass(context.Background())
+
+	caps := c.Caps()
+	if row := setupRow(caps, TargetNative); row.State != setupOutdated {
+		t.Errorf("native: %+v, want outdated (recorded hf, primary hf2)", row)
+	}
+	if row := setupRow(caps, "wsl:New"); row.State != setupOutdated {
+		t.Errorf("wsl:New: %+v, want outdated", row)
+	}
+	if row := setupRow(caps, "wsl:Old"); row.State != setupCurrent {
+		t.Errorf("wsl:Old: %+v, want current (its setup has no hf flag)", row)
+	}
+	// The recorded primary matches again.
+	sec := hfSection(st.endpoint(t, "s1"))
+	for i := range sec.Sources {
+		switch sec.Sources[i].Name {
+		case "hf":
+			sec.Sources[i].Primary = true
+		case "hf2":
+			sec.Sources[i].Primary = false
+		}
+	}
+	c.Apply(docWith(sec))
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent {
+		t.Errorf("native after the primary is hf: %+v, want current", row)
+	}
+}
+
+func TestSetupFlagsReported(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	full := &fakeHelper{distro: "Full", running: true, features: []string{"mirror_env", "mirror_config", "mirror_env_hf"}, files: writtenFiles()}
+	old := &fakeHelper{distro: "Old", running: true, features: bothFeatures, files: writtenFiles()}
+	c := newTestClient(t, Options{Port: freePort(t), WSL: []HelperCaller{full, old}})
+	c.Apply(docWith(testSection(st.endpoint(t, "s1"))))
+	c.wslPass(context.Background())
+	caps := c.Caps()
+	want := []string{"hf", "no-pypi"}
+	if row := setupRow(caps, TargetNative); !slices.Equal(row.Flags, want) {
+		t.Errorf("native flags = %v, want %v", row.Flags, want)
+	}
+	if row := setupRow(caps, "wsl:Full"); !slices.Equal(row.Flags, want) {
+		t.Errorf("wsl:Full flags = %v, want %v", row.Flags, want)
+	}
+	if row := setupRow(caps, "wsl:Old"); len(row.Flags) != 0 {
+		t.Errorf("wsl:Old flags = %v, want none", row.Flags)
+	}
 }

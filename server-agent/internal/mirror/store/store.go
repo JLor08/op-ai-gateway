@@ -22,9 +22,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Kind tells how a key behaves on a second commit.
@@ -62,6 +65,9 @@ type Entry struct {
 	Origin                Origin
 	FetchedAt, LastAccess time.Time
 	Meta                  map[string]string // e.g. content-type, etag
+	// Unverified: the content was not checked against a published hash; its
+	// SHA256 is only what the store computed.
+	Unverified bool
 }
 
 // Usage is the per-source disk usage, counting each entry's size.
@@ -288,6 +294,75 @@ func (s *Store) Lookup(source, key string) (Entry, bool) {
 	return e.clone(), true
 }
 
+// ValidKeyText reports whether s is valid UTF-8 without a control character
+// (unicode.IsControl): the gateway's rule for a cache key it lists or
+// deletes. The adapters refuse a request path that breaks it, and List
+// skips a stored key that does.
+func ValidKeyText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, unicode.IsControl)
+}
+
+// Limits of List: the page size (0 = defaultListLimit) and the longest key
+// returned; longer keys, and keys that are not ValidKeyText, are skipped but
+// counted in matched.
+const (
+	defaultListLimit = 100
+	maxListLimit     = 200
+	maxListKeyBytes  = 1024
+)
+
+// List returns the entries of source whose key starts with prefix and sorts
+// after after (byte order), at most limit of them (1..200, 0 = 100), ordered
+// by key. next is the last returned key when more entries match, else "".
+// matched counts every entry matching prefix (whatever after is), including
+// keys over 1024 bytes and keys that are not ValidKeyText, which are never
+// returned. An unknown source lists nothing.
+func (s *Store) List(source, prefix, after string, limit int) (entries []Entry, next string, matched int) {
+	if limit <= 0 {
+		limit = defaultListLimit
+	}
+	limit = min(limit, maxListLimit)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src := s.sources[source]
+	if src == nil {
+		return nil, "", 0
+	}
+	// Keep only the limit+1 smallest candidates (sorted insertion into a
+	// bounded window), so a page costs O(matches * log limit), not a sort of
+	// every match.
+	hits := make([]*Entry, 0, limit+1)
+	for key, e := range src.entries {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		matched++
+		if key <= after || len(key) > maxListKeyBytes || !ValidKeyText(key) {
+			continue
+		}
+		i, _ := slices.BinarySearchFunc(hits, key, func(h *Entry, k string) int { return strings.Compare(h.Key, k) })
+		if i > limit {
+			continue
+		}
+		hits = slices.Insert(hits, i, e)
+		if len(hits) > limit+1 {
+			hits = hits[:limit+1]
+		}
+	}
+	more := len(hits) > limit
+	if more {
+		hits = hits[:limit]
+	}
+	entries = make([]Entry, len(hits))
+	for i, e := range hits {
+		entries[i] = e.clone()
+	}
+	if more {
+		next = entries[len(entries)-1].Key
+	}
+	return entries, next, matched
+}
+
 // Blob is an open blob. While it is open, retention never evicts the entries
 // naming it; Close releases that pin.
 type Blob struct {
@@ -446,6 +521,23 @@ func (w *Writer) OpenReader() (*os.File, error) {
 // ErrIntegrity and leaves neither an entry nor the temp file. A second commit
 // of a KindArtifact key keeps and returns the first entry.
 func (w *Writer) Commit(meta map[string]string, origin Origin, expectSHA256 string) (Entry, error) {
+	return w.finish(meta, origin, expectSHA256, false)
+}
+
+// CommitUnverified indexes the content without any expected hash and marks
+// the entry Unverified (see Store.MarkVerified).
+func (w *Writer) CommitUnverified(meta map[string]string, origin Origin) (Entry, error) {
+	return w.finish(meta, origin, "", true)
+}
+
+// CommitUnverifiedExpect is CommitUnverified that also verifies the content
+// against expectSHA256 first (ErrIntegrity on a mismatch), for content whose
+// hash only a peer stated.
+func (w *Writer) CommitUnverifiedExpect(meta map[string]string, origin Origin, expectSHA256 string) (Entry, error) {
+	return w.finish(meta, origin, expectSHA256, true)
+}
+
+func (w *Writer) finish(meta map[string]string, origin Origin, expectSHA256 string, unverified bool) (Entry, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.done {
@@ -467,7 +559,7 @@ func (w *Writer) Commit(meta map[string]string, origin Origin, expectSHA256 stri
 		w.s.discard(w)
 		return Entry{}, err
 	}
-	return w.s.commit(w, sum, meta, origin)
+	return w.s.commit(w, sum, meta, origin, unverified)
 }
 
 // Abort discards the temp file and releases the writer's reservation.
@@ -491,7 +583,7 @@ func (s *Store) discard(w *Writer) {
 	_ = s.root.Remove(w.name)
 }
 
-func (s *Store) commit(w *Writer, sum string, meta map[string]string, origin Origin) (Entry, error) {
+func (s *Store) commit(w *Writer, sum string, meta map[string]string, origin Origin, unverified bool) (Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reserved -= w.reserved
@@ -532,7 +624,7 @@ func (s *Store) commit(w *Writer, sum string, meta map[string]string, origin Ori
 	e := &Entry{
 		Source: w.source, Key: w.key, SHA256: sum, Size: w.n,
 		Kind: w.kind, Origin: origin, FetchedAt: now, LastAccess: now,
-		Meta: maps.Clone(meta),
+		Meta: maps.Clone(meta), Unverified: unverified,
 	}
 	if err := s.appendRecords(src, putRecord(e)); err != nil {
 		s.unref(sum)
@@ -594,9 +686,16 @@ func (s *Store) SpaceExhausted() bool {
 	return s.exhausted
 }
 
-// MarkOrigin changes the origin of an existing entry (a prefill run upgrading
-// an entry fetched on demand).
-func (s *Store) MarkOrigin(source, key string, o Origin) error {
+// MarkPrefill upgrades an on-demand entry to prefill; an entry of another
+// origin (prefill, sync) is left as it is. The check and the change are one
+// step under the store's lock.
+func (s *Store) MarkPrefill(source, key string) error {
+	return s.markOrigin(source, key, OriginPrefill, func(cur Origin) bool { return cur == OriginOnDemand })
+}
+
+// markOrigin sets the origin of key to o when change accepts its current
+// origin.
+func (s *Store) markOrigin(source, key string, o Origin, change func(Origin) bool) error {
 	if !validSource(source) || o > OriginSync {
 		return errInvalidName
 	}
@@ -610,7 +709,7 @@ func (s *Store) MarkOrigin(source, key string, o Origin) error {
 		return ErrNotFound
 	}
 	e := src.entries[key]
-	if e.Origin == o {
+	if e.Origin == o || !change(e.Origin) {
 		return nil
 	}
 	up := e.clone()
@@ -620,6 +719,61 @@ func (s *Store) MarkOrigin(source, key string, o Origin) error {
 	}
 	e.Origin = o
 	return nil
+}
+
+// MarkVerified clears the Unverified flag of an existing entry, but only
+// while the entry still has content expectSHA256 (the hash the caller
+// compared); an absent key or a different content (the key was removed and
+// committed anew meanwhile) is ErrNotFound and changes nothing.
+func (s *Store) MarkVerified(source, key, expectSHA256 string) error {
+	if !validSource(source) {
+		return errInvalidName
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errClosed
+	}
+	src := s.sources[source]
+	if src == nil || src.entries[key] == nil || src.entries[key].SHA256 != expectSHA256 {
+		return ErrNotFound
+	}
+	e := src.entries[key]
+	if !e.Unverified {
+		return nil
+	}
+	up := e.clone()
+	up.Unverified = false
+	if err := s.appendRecords(src, putRecord(&up)); err != nil {
+		return err
+	}
+	e.Unverified = false
+	return nil
+}
+
+// Remove deletes exactly one entry (no prefix match) and reports whether it
+// existed and the size of the entry it removed.
+func (s *Store) Remove(source, key string) (removed bool, size int64, err error) {
+	if !validSource(source) {
+		return false, 0, errInvalidName
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false, 0, errClosed
+	}
+	src := s.sources[source]
+	if src == nil || src.entries[key] == nil {
+		return false, 0, nil
+	}
+	e := src.entries[key]
+	if err := s.removeEntries(src, []*Entry{e}); err != nil {
+		return false, 0, err
+	}
+	if e.Size > 0 {
+		s.exhausted = false
+	}
+	return true, e.Size, nil
 }
 
 // TotalBytes returns the bytes of the stored blobs: each blob once, however

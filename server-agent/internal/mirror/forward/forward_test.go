@@ -683,3 +683,34 @@ func TestForwarderRefusesANameHost(t *testing.T) {
 		}
 	}
 }
+
+func TestForwarderSetsBase(t *testing.T) {
+	st := newTLSStorage(t, ok("x"))
+	pool := x509.NewCertPool()
+	pool.AddCert(st.srv.Certificate())
+	tlsFor := func(serverName string) *tls.Config {
+		return &tls.Config{RootCAs: pool, ServerName: serverName, MinVersion: tls.VersionTLS12}
+	}
+	f, fwd := newTestForwarder(t, nil, tlsFor, st.endpoint(t, "s1"))
+	f.configure(testKey, []transfer.MirrorRouteSource{{Name: "hf", Type: "huggingface", Primary: true, Endpoints: []transfer.MirrorEndpoint{st.endpoint(t, "s1")}}})
+	req, err := http.NewRequest(http.MethodGet, fwd.URL+"/hf/api/models/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "127.0.0.1:7480"
+	req.Header.Set("X-OP-Mirror-Base", "http://evil/hf/")
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if got := st.lastRequest().Header.Values("X-OP-Mirror-Base"); len(got) != 1 || got[0] != "http://127.0.0.1:7480/hf/" {
+		t.Fatalf("upstream X-OP-Mirror-Base = %q, want the forwarder base", got)
+	}
+}
+
+func TestBaseHeaderConstantMatchesTheStorage(t *testing.T) {
+	if headerMirrorBase != mirror.HeaderBase {
+		t.Fatalf("forward's %q differs from internal/mirror's %q", headerMirrorBase, mirror.HeaderBase)
+	}
+}

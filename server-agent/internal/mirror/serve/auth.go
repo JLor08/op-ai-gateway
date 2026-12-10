@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"net/http"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/transfer"
@@ -86,7 +85,8 @@ func (c *config) authorize(header string) *keyGrant {
 // (404 mirror.source_unknown) and the key's scope (403
 // mirror.source_forbidden), in that order. The source's adapter answers the
 // rest, recording fetches as prefill only for a storage key that sends
-// X-OP-Mirror-Origin: prefill.
+// X-OP-Mirror-Origin: prefill; such a request also upgrades an on-demand
+// entry it is served from to prefill (Cache.MarkPrefill).
 func (s *Service) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !methodAllowed(w, r) {
@@ -134,10 +134,5 @@ func methodAllowed(w http.ResponseWriter, r *http.Request) bool {
 
 // writeCode answers status with the mirror's error body.
 func writeCode(w http.ResponseWriter, status int, code string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(struct {
-		Code string `json:"code"`
-	}{code})
+	mirror.WriteCode(w, status, code)
 }

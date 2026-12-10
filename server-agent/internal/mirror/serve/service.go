@@ -46,6 +46,7 @@ const (
 	codeUpstreamFailed     = "mirror.upstream_failed"
 	codeIOFailed           = "mirror.io_failed"
 	codePrefillToolMissing = "mirror.prefill_tool_missing"
+	codeConfigInvalid      = "mirror.config_invalid"
 )
 
 // Key kinds of a MirrorKeyGrant.
@@ -91,6 +92,17 @@ type Options struct {
 // internalBase (http://127.0.0.1:<port>/r/<token>/; a source's paths are
 // below <internalBase><source>/). It reports progress through progress and
 // returns the run's terminal result.
+//
+// A progress result must already be within transfer.BoundPrefillResult's
+// bound (prefill.Runner checks it before every call and ends the run when
+// it would not be): the service takes progress as it comes, since checking
+// it would encode the whole artifact list after every file. The terminal
+// result is bounded by the service whatever the runner did.
+//
+// The paths a run reports without a holder are this server's store keys;
+// the service marks them prefill (a copy stored on demand before included)
+// as progress reports them, assuming each group's list only grows, and once
+// more in full from the terminal result.
 type PrefillRunner interface {
 	Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult
 }
@@ -121,6 +133,7 @@ type Service struct {
 	prefill *results[transfer.MirrorPrefillResult]
 	fills   *results[transfer.MirrorFillResult]
 	deletes *results[transfer.MirrorCacheDeleteResult]
+	lists   *results[transfer.MirrorCacheListResult]
 }
 
 var _ transfer.Consumer = (*Service)(nil)
@@ -171,6 +184,7 @@ func New(o Options) (*Service, error) {
 		prefill:  newResults[transfer.MirrorPrefillResult](),
 		fills:    newResults[transfer.MirrorFillResult](),
 		deletes:  newResults[transfer.MirrorCacheDeleteResult](),
+		lists:    newResults[transfer.MirrorCacheListResult](),
 	}
 	s.retention.Store(&store.Retention{Mode: "keep"})
 	s.cfg.Store(&config{sources: map[string]*served{}})
@@ -212,7 +226,8 @@ func (s *Service) Apply(doc transfer.Document) {
 	s.cfg.Store(s.buildConfigLocked(m))
 	s.applyPrefillLocked(m.Prefill)
 	s.applyFillsLocked(m.Fills)
-	s.applyDeletesLocked(m.CacheDeletes)
+	s.applyDeletesLocked(m.CacheDeletes, m.CacheEntryDeletes)
+	s.applyListsLocked(m.CacheLists)
 }
 
 // buildConfigLocked derives the served state from m, reusing the handlers of
@@ -238,10 +253,11 @@ func (s *Service) buildConfigLocked(m transfer.MirrorServeSection) *config {
 		}
 		src := mirror.Source{
 			Name: spec.Name, Type: spec.Type,
-			Config:        maps.Clone(spec.Config),
-			RedirectHosts: slices.Clone(spec.RedirectHosts),
-			CredentialEnv: spec.CredentialEnv,
-			BaseURLField:  a.BaseURLField(),
+			Config:          maps.Clone(spec.Config),
+			RedirectHosts:   slices.Clone(spec.RedirectHosts),
+			CredentialEnv:   spec.CredentialEnv,
+			BaseURLField:    a.BaseURLField(),
+			AllowUnverified: a.Type().Unverified,
 		}
 		c.sources[spec.Name] = &served{
 			spec: spec, src: src, adapter: a,
@@ -260,15 +276,19 @@ func sameSpec(a, b transfer.MirrorSourceSpec) bool {
 // Report is the mirror part of the transfer report: every prefill run, fill
 // and cache delete still in the document, in document order; a terminal
 // result repeats until its entry leaves the document. The prefill results
-// are bounded (transfer.BoundPrefillReport), so the report fits one frame.
+// are bounded (transfer.BoundPrefillReport) by what remains of their budget
+// after the cache list results, each bounded itself, so the report fits one
+// frame.
 func (s *Service) Report() transfer.Report {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pre, fills, dels := transfer.BoundPrefillReport(s.prefill.list()), s.fills.list(), s.deletes.list()
-	if len(pre) == 0 && len(fills) == 0 && len(dels) == 0 {
+	lists := s.lists.list()
+	budget := max(transfer.MaxPrefillReportBytes-transfer.EncodedLen(lists), 0)
+	pre, fills, dels := transfer.BoundPrefillReport(s.prefill.list(), budget), s.fills.list(), s.deletes.list()
+	if len(pre) == 0 && len(fills) == 0 && len(dels) == 0 && len(lists) == 0 {
 		return transfer.Report{}
 	}
-	return transfer.Report{Mirror: &transfer.MirrorReport{Prefill: pre, Fills: fills, CacheDeletes: dels}}
+	return transfer.Report{Mirror: &transfer.MirrorReport{Prefill: pre, Fills: fills, CacheDeletes: dels, CacheLists: lists}}
 }
 
 // Caps reports the mirror's capabilities and store usage. Listening is left
@@ -445,13 +465,11 @@ func (s *Service) runPrefill(ctx context.Context, j *job[transfer.MirrorPrefillR
 		return prefillResult(run.RunID, stateFailed, codeIOFailed)
 	}
 	defer stop()
+	marked := map[string]int{} // source → paths of its holderless group marked
 	res := s.opts.Prefill.Run(ctx, run, base, func(p transfer.MirrorPrefillResult) {
+		// Within the bound by the PrefillRunner contract.
 		p = clonePrefill(p, run.RunID)
-		if bounded, cut := transfer.BoundPrefillResult(p); cut {
-			// Progress over the bound: no paths until the terminal result,
-			// which is cut the same way.
-			p.Entries, p.Artifacts = bounded.Entries, bounded.Artifacts
-		}
+		s.markReported(p.Artifacts, marked)
 		p.State = stateRunning
 		s.mu.Lock()
 		s.prefill.set(run.RunID, j, p)
@@ -459,10 +477,30 @@ func (s *Service) runPrefill(ctx context.Context, j *job[transfer.MirrorPrefillR
 	})
 	// Whatever runner resolved it, no result outgrows a report.
 	res, _ = transfer.BoundPrefillResult(clonePrefill(res, run.RunID))
+	s.markReported(res.Artifacts, map[string]int{})
 	if res.State != stateDone && res.State != stateFailed {
 		res.State = stateFailed
 	}
 	return res
+}
+
+// markReported marks the paths of arts held by this server (no holder) as
+// prefill, skipping per source the first marked[source] paths, which an
+// earlier report of the same run marked, and records the new counts.
+func (s *Service) markReported(arts []transfer.MirrorArtifacts, marked map[string]int) {
+	for _, g := range arts {
+		if g.HolderServerID != "" {
+			continue
+		}
+		from := marked[g.Source]
+		if from > len(g.Paths) {
+			from = 0 // not the list marked before: mark it whole
+		}
+		for _, p := range g.Paths[from:] {
+			s.markPrefill(g.Source, p)
+		}
+		marked[g.Source] = len(g.Paths)
+	}
 }
 
 // clonePrefill copies a runner's result, so the runner may keep changing its

@@ -6,6 +6,7 @@
 package mirrorsetup
 
 import (
+	"io"
 	"os"
 	"strings"
 	"syscall"
@@ -134,5 +135,80 @@ func TestSetupReportsWhyACreatedDirectoryStays(t *testing.T) {
 	out := mustRun(t, o, "--remove")
 	if strings.Contains(out, "not empty") || !strings.Contains(out, "kept /etc/uv: ") || !strings.Contains(out, "permission denied") {
 		t.Fatalf("output %q, want the permission error", out)
+	}
+}
+
+func TestEnvironmentSymlinkLeftAlone(t *testing.T) {
+	o := testOptions(t)
+	other := rooted(o, "/elsewhere/environment")
+	writeFile(t, other, []byte("PATH=x\n"), 0o644)
+	if err := os.MkdirAll(rooted(o, "/etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, rooted(o, environmentPath)); err != nil {
+		t.Fatal(err)
+	}
+	out := mustRun(t, o, "--system-tools", "--hf", "hf")
+	if got := string(readFile(t, other)); got != "PATH=x\n" {
+		t.Fatalf("target = %q, want unchanged", got)
+	}
+	if fi, err := os.Lstat(rooted(o, environmentPath)); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("/etc/environment is no longer a link (err %v)", err)
+	}
+	if !strings.Contains(out, "symlink") {
+		t.Fatalf("output %q lacks the warning", out)
+	}
+	if _, ok := readState(t, o)["environment"]; ok {
+		t.Fatal("state records an environment entry")
+	}
+}
+
+func TestHFKeepsEnvironmentMode(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, environmentPath), []byte("A=1\n"), 0o600)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	fi, err := os.Stat(rooted(o, environmentPath))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v (err %v), want 0600", fi.Mode().Perm(), err)
+	}
+}
+
+func TestHFFailedRestoreKeepsEnvironmentInState(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a read-only directory does not stop root")
+	}
+	o := testOptions(t)
+	writeFile(t, rooted(o, environmentPath), []byte("A=1\n"), 0o644)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	etc := rooted(o, "/etc")
+	if err := os.Chmod(etc, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(etc, 0o755) }()
+	if err := Run(o, []string{"--remove"}, io.Discard); err == nil {
+		t.Fatal("--remove succeeded, want the restore failure")
+	}
+	if _, ok := readState(t, o)["environment"]; !ok {
+		t.Fatal("state lost the environment entry of a failed restore")
+	}
+}
+
+func TestHFKeepsEnvironmentOwner(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown")
+	}
+	o := testOptions(t)
+	p := rooted(o, environmentPath)
+	writeFile(t, p, []byte("A=1\n"), 0o644)
+	if err := os.Chown(p, 12345, 23456); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 12345 || st.Gid != 23456 {
+		t.Fatalf("owner = %d:%d, want 12345:23456", st.Uid, st.Gid)
 	}
 }

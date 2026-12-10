@@ -81,8 +81,16 @@ func (f *fakePortalMirror) PutStorageMirror(_ context.Context, _ auth.Token, id 
 	return portal.StorageMirrorDTO{}, f.rec("put-storage-mirror %s %s", id, req.Retention)
 }
 
-func (f *fakePortalMirror) DeleteMirrorCache(_ context.Context, _ auth.Token, id, source, prefix string) (portal.MirrorCacheDeleteDTO, error) {
-	return portal.MirrorCacheDeleteDTO{}, f.rec("cache-delete %s %s %q", id, source, prefix)
+func (f *fakePortalMirror) DeleteMirrorCache(_ context.Context, _ auth.Token, id, source, prefix string, exact bool) (portal.MirrorCacheDeleteDTO, error) {
+	return portal.MirrorCacheDeleteDTO{}, f.rec("cache-delete %s %s %q %t", id, source, prefix, exact)
+}
+
+func (f *fakePortalMirror) RequestMirrorCacheListing(_ context.Context, _ auth.Token, id string, req portal.MirrorCacheListRequest) (portal.MirrorCacheListingDTO, error) {
+	return portal.MirrorCacheListingDTO{}, f.rec("cache-list %s %s %q %q %d", id, req.Source, req.Prefix, req.After, req.Limit)
+}
+
+func (f *fakePortalMirror) MirrorCacheListing(_ context.Context, _ auth.Token, id, listing string) (portal.MirrorCacheListingDTO, error) {
+	return portal.MirrorCacheListingDTO{}, f.rec("cache-listing %s %s", id, listing)
 }
 
 func (f *fakePortalMirror) ServerMirror(_ context.Context, _ auth.Token, id string) (portal.ServerMirrorDTO, error) {
@@ -122,7 +130,8 @@ func TestPortalMirrorRoutes(t *testing.T) {
 		{http.MethodPost, "/api/portal/mirror/profiles/mpf_1/prefill-runs", "", 202, "start-prefill mpf_1"},
 		{http.MethodGet, "/api/portal/storage-servers/srv_1/mirror", "", 200, "storage-mirror srv_1"},
 		{http.MethodPut, "/api/portal/storage-servers/srv_1/mirror", `{"retention":"keep"}`, 200, "put-storage-mirror srv_1 keep"},
-		{http.MethodPost, "/api/portal/storage-servers/srv_1/mirror/cache-deletes", `{"source":"pypi","prefix":"a/"}`, 202, `cache-delete srv_1 pypi "a/"`},
+		{http.MethodPost, "/api/portal/storage-servers/srv_1/mirror/cache-deletes", `{"source":"pypi","prefix":"a/"}`, 202, `cache-delete srv_1 pypi "a/" false`},
+		{http.MethodPost, "/api/portal/storage-servers/srv_1/mirror/cache-deletes", `{"source":"pypi","prefix":"a/b.whl","exact":true}`, 202, `cache-delete srv_1 pypi "a/b.whl" true`},
 		{http.MethodGet, "/api/portal/servers/srv_1/mirror", "", 200, "server-mirror srv_1"},
 		{http.MethodPut, "/api/portal/servers/srv_1/mirror", `{"container_access":true}`, 200, "put-server-mirror srv_1 true"},
 		{http.MethodPost, "/api/portal/servers/srv_1/mirror/rotate-key", "", 204, "rotate-key srv_1"},
@@ -275,5 +284,71 @@ func TestPortalMirrorValidationDetailReachesTheBody(t *testing.T) {
 				t.Fatalf("error = %+v, want code %q message %q", body.Error, tc.code, tc.want)
 			}
 		})
+	}
+}
+
+// The cache listing routes: 202 for the request, 200 for the poll, 405 for
+// any other method, and the three sentinels with their codes.
+func TestPortalMirrorCacheListingEndpoints(t *testing.T) {
+	const base = "/api/portal/storage-servers/srv_1/mirror/cache-listings"
+	ok := []struct {
+		method, path, body string
+		status             int
+		call               string
+	}{
+		{http.MethodPost, base, `{"source":"pypi","prefix":"a/","after":"a/b","limit":50}`, 202, `cache-list srv_1 pypi "a/" "a/b" 50`},
+		{http.MethodGet, base + "/mcl_1", "", 200, "cache-listing srv_1 mcl_1"},
+	}
+	for _, tc := range ok {
+		t.Run(tc.method, func(t *testing.T) {
+			fake := &fakePortalMirror{}
+			rec := httptest.NewRecorder()
+			mirrorTestServer(fake).ServeHTTP(rec, newJSONRequest(tc.method, tc.path, tc.body))
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d (body %s)", rec.Code, tc.status, rec.Body.String())
+			}
+			if len(fake.calls) != 1 || fake.calls[0] != tc.call {
+				t.Fatalf("calls = %v, want [%s]", fake.calls, tc.call)
+			}
+		})
+	}
+	notAllowed := []struct{ method, path, allow string }{
+		{http.MethodGet, base, "POST"},
+		{http.MethodDelete, base, "POST"},
+		{http.MethodPost, base + "/mcl_1", "GET"},
+		{http.MethodPut, base + "/mcl_1", "GET"},
+	}
+	for _, tc := range notAllowed {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			fake := &fakePortalMirror{}
+			rec := httptest.NewRecorder()
+			mirrorTestServer(fake).ServeHTTP(rec, newJSONRequest(tc.method, tc.path, ""))
+			if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != tc.allow || len(fake.calls) != 0 {
+				t.Fatalf("status = %d, Allow = %q, calls = %v", rec.Code, rec.Header().Get("Allow"), fake.calls)
+			}
+		})
+	}
+	errs := []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{portal.ErrMirrorCacheListUnsupported, 409, "mirror.cache_list_unsupported"},
+		{portal.ErrMirrorCacheListLimit, 429, "mirror.cache_list_limit"},
+		{portal.ErrMirrorCacheListExpired, 404, "mirror.cache_list_expired"},
+		{fmt.Errorf("wrapped: %w", portal.ErrMirrorCacheListLimit), 429, "mirror.cache_list_limit"},
+		{portal.ErrMirrorConfigInvalid, 400, "mirror.config_invalid"},
+		{portal.ErrServerNotFound, 404, portal.CodeServerNotFound},
+	}
+	for _, tc := range errs {
+		for _, req := range []struct{ method, path, body string }{{http.MethodPost, base, `{"source":"pypi"}`}, {http.MethodGet, base + "/mcl_1", ""}} {
+			t.Run(tc.code+" "+req.method, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				mirrorTestServer(&fakePortalMirror{err: tc.err}).ServeHTTP(rec, newJSONRequest(req.method, req.path, req.body))
+				if rec.Code != tc.status || errorBodyOf(t, rec) != tc.code {
+					t.Fatalf("status = %d, code = %q; want %d %s", rec.Code, errorBodyOf(t, rec), tc.status, tc.code)
+				}
+			})
+		}
 	}
 }

@@ -534,3 +534,76 @@ func TestIsManagedFile(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvHuggingFaceAndFiles(t *testing.T) {
+	got := Env(Profile{Port: 7480, PyPI: []PySource{{Name: "pypi", Primary: true}}, HF: "hf", Files: "github"})
+	want := []string{
+		"OP_MIRROR_HUGGINGFACE_URL=http://127.0.0.1:7480/hf/",
+		"OP_MIRROR_FILES_URL=http://127.0.0.1:7480/github/",
+		"HF_ENDPOINT=http://127.0.0.1:7480/hf",
+		"HF_HUB_DISABLE_XET=1",
+	}
+	if tail := got[len(got)-len(want):]; !slices.Equal(tail, want) {
+		t.Fatalf("storage entries =\n%s\nwant\n%s", strings.Join(tail, "\n"), strings.Join(want, "\n"))
+	}
+	// Env follows the EnvNames order.
+	last := -1
+	for _, kv := range got {
+		name, _, _ := strings.Cut(kv, "=")
+		at := slices.Index(EnvNames, name)
+		if at <= last {
+			t.Errorf("%s out of EnvNames order", name)
+		}
+		last = at
+	}
+}
+
+func TestEnvHFWithoutPyPI(t *testing.T) {
+	got := Env(Profile{Port: 7480, HF: "hf"})
+	want := []string{
+		"OP_MIRROR_URL=http://127.0.0.1:7480/",
+		"OP_MIRROR_CA_FILE=",
+		"OP_MIRROR_HUGGINGFACE_URL=http://127.0.0.1:7480/hf/",
+		"HF_ENDPOINT=http://127.0.0.1:7480/hf",
+		"HF_HUB_DISABLE_XET=1",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Env = %v, want %v", got, want)
+	}
+}
+
+func TestEnvInvalidHFNameSkipped(t *testing.T) {
+	for _, kv := range Env(Profile{Port: 7480, HF: "files", Files: "Bad Name"}) {
+		if strings.Contains(kv, "HF_") || strings.Contains(kv, "HUGGINGFACE") || strings.Contains(kv, "FILES") {
+			t.Errorf("entry %q for an invalid source name", kv)
+		}
+	}
+}
+
+func TestValidEnvEntryNewNames(t *testing.T) {
+	for kv, want := range map[string]bool{
+		"HF_HUB_DISABLE_XET=1":                   true,
+		"HF_HUB_DISABLE_XET=0":                   false,
+		"HF_ENDPOINT=http://127.0.0.1:7480/hf":   true,
+		"OP_MIRROR_HUGGINGFACE_URL=http://x/hf/": true,
+		"OP_MIRROR_FILES_URL=http://x/github/":   true,
+		"HF_TOKEN=secret":                        false,
+	} {
+		if _, ok := ValidEnvEntry(kv); ok != want {
+			t.Errorf("ValidEnvEntry(%q) = %v, want %v", kv, ok, want)
+		}
+	}
+}
+
+func TestFilterEnvAndV1Names(t *testing.T) {
+	env := Env(Profile{Port: 7480, PyPI: []PySource{{Name: "pypi", Primary: true}}, HF: "hf", Files: "github"})
+	got := FilterEnv(env, EnvNamesV1)
+	if len(got) != len(env)-4 {
+		t.Fatalf("FilterEnv = %v", got)
+	}
+	for _, kv := range got {
+		if strings.Contains(kv, "HF_") || strings.Contains(kv, "HUGGINGFACE") || strings.Contains(kv, "FILES") {
+			t.Errorf("V1 filter kept %q", kv)
+		}
+	}
+}

@@ -31,6 +31,11 @@ export interface MirrorType {
   type: string;
   adapter_version: number;
   tool?: string;
+  // A profile with sources of this type names exactly one of them primary.
+  primary?: boolean;
+  // The type may store files without a published hash (the mirror cannot
+  // check them against one; a prefill SHA-256 pins a file).
+  unverified?: boolean;
   config_fields: MirrorField[];
   target_fields: MirrorField[];
   presets: MirrorPreset[];
@@ -199,11 +204,48 @@ export interface MirrorCacheDelete {
   server_id: string;
   source: string;
   prefix: string;
+  // The delete removed the one entry whose key is prefix.
+  exact?: boolean;
   state: string;
   entries: number;
   bytes: number;
   created_at: string;
   finished_at: string | null;
+}
+
+// One entry of a storage server's mirror cache. kind and origin are open
+// enums: the known values, or any other token a newer agent reports (the
+// gateway passes it through; the browser shows an unknown origin as sent).
+export interface MirrorCacheEntry {
+  key: string;
+  size: number;
+  kind: 'artifact' | 'meta' | (string & {});
+  origin: 'on_demand' | 'prefill' | 'sync' | (string & {});
+  fetched_at: string;
+  last_access: string;
+  unverified: boolean;
+}
+
+// A cache listing: pending until the agent answered, then ready (entries,
+// next = cursor of the next page or "", matched = all matching entries) or
+// failed (error_code).
+export interface MirrorCacheListing {
+  id: string;
+  state: 'pending' | 'ready' | 'failed';
+  source: string;
+  prefix: string;
+  after: string;
+  next: string;
+  matched: number;
+  error_code: string;
+  entries: MirrorCacheEntry[];
+}
+
+export interface MirrorCacheListingRequest {
+  source: string;
+  prefix: string;
+  after: string;
+  limit?: number;
 }
 
 export interface MirrorSourceStatus {
@@ -230,6 +272,8 @@ export interface MirrorSetupStatus {
   port: number;
   system_tools: boolean;
   containers: boolean;
+  // The optional mirror-setup flags the target's binary supports.
+  flags?: string[];
 }
 
 export interface MirrorClientCaps {
@@ -314,11 +358,24 @@ export function mirrorApi(fetcher: Fetcher) {
         method: 'PUT',
         body,
       }),
-    deleteStorageMirrorCache: (serverId: string, source: string, prefix: string) =>
+    // exact deletes the one entry whose key is prefix; without it everything
+    // starting with prefix goes.
+    deleteStorageMirrorCache: (serverId: string, source: string, prefix: string, exact = false) =>
       request<MirrorCacheDelete>(
         fetcher,
         `/api/portal/storage-servers/${enc(serverId)}/mirror/cache-deletes`,
-        { method: 'POST', body: { source, prefix } },
+        { method: 'POST', body: exact ? { source, prefix, exact } : { source, prefix } },
+      ),
+    requestMirrorCacheListing: (serverId: string, body: MirrorCacheListingRequest) =>
+      request<MirrorCacheListing>(
+        fetcher,
+        `/api/portal/storage-servers/${enc(serverId)}/mirror/cache-listings`,
+        { method: 'POST', body },
+      ),
+    getMirrorCacheListing: (serverId: string, listingId: string) =>
+      request<MirrorCacheListing>(
+        fetcher,
+        `/api/portal/storage-servers/${enc(serverId)}/mirror/cache-listings/${enc(listingId)}`,
       ),
     getServerMirror: (serverId: string) =>
       request<ServerMirror>(fetcher, `/api/portal/servers/${enc(serverId)}/mirror`),

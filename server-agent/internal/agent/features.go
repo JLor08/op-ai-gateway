@@ -49,6 +49,10 @@ const sinceInstallPackages = "0.29.0"
 // branch's single MINOR bump.
 const sinceStorageMirror = "0.30.0"
 
+// sinceMirrorPhase2 is the release that shipped the storage mirror's second
+// phase (cache listing and the further source types).
+const sinceMirrorPhase2 = "0.31.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -545,6 +549,16 @@ var Features = []Feature{
 	//
 	// Since is 0.30.0 (the storage-mirror branch's single bump).
 	{Name: FeatureMirrorClient, Since: sinceStorageMirror},
+	// mirror_cache_list: this storage server lists its mirror cache on
+	// request (the document's storage.mirror.cache_lists, answered in the
+	// report's mirror.cache_lists) and deletes one exact entry (the
+	// document's storage.mirror.cache_entry_deletes, answered in the
+	// report's mirror.cache_deletes by id). Declared with mirror_serve, only
+	// while the mirror is configured: the gateway sends lists and entry
+	// deletes only to a server that declares it.
+	//
+	// Since is 0.31.0 (the storage-mirror phase 2 bump).
+	{Name: FeatureMirrorCacheList, Since: sinceMirrorPhase2},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -608,6 +622,10 @@ const FeatureInstallWSLTargets = "install_wsl_targets"
 // declared only while config.MirrorConfigured.
 const FeatureMirrorServe = "mirror_serve"
 
+// FeatureMirrorCacheList names the mirror_cache_list feature (see its registry
+// entry): declared only while config.MirrorConfigured, like mirror_serve.
+const FeatureMirrorCacheList = "mirror_cache_list"
+
 // FeatureMirrorClient names the mirror_client feature (see its registry
 // entry): declared only while config.MirrorClientEnabled.
 const FeatureMirrorClient = "mirror_client"
@@ -629,18 +647,20 @@ func FeatureNames() []string {
 }
 
 // declaredFeatureNames is FeatureNames without the features whose role is
-// not configured: mirror_serve without the serve role, mirror_client without
-// the client role. Every other registry entry is declared unconditionally.
+// not configured: mirror_serve and mirror_cache_list without the serve role,
+// mirror_client without the client role. Every other registry entry is
+// declared unconditionally.
 func declaredFeatureNames(serve, client bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
-		return (name == FeatureMirrorServe && !serve) || (name == FeatureMirrorClient && !client)
+		return ((name == FeatureMirrorServe || name == FeatureMirrorCacheList) && !serve) || (name == FeatureMirrorClient && !client)
 	})
 }
 
 // capabilitiesTemplates holds the capabilities object's bytes, marshaled
 // ONCE at package initialization: Features is a compile-time registry and
-// the only per-host part is which of the two conditional mirror features are
-// declared, so there is one template per combination (index
+// the only per-host part is which of the conditional mirror features
+// (mirror_serve and mirror_cache_list with the serve role, mirror_client with
+// the client role) are declared, so there is one template per combination (index
 // capabilitiesIndex), each identical for the whole process lifetime, and
 // nothing per-sample about them.
 //

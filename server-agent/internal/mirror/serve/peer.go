@@ -138,7 +138,9 @@ func (p *peerClients) closeIdle() {
 	}
 }
 
-// mirrorPath is the escaped listener path of key (a path below /<source>/).
+// mirrorPath is the escaped listener path of key (a path below /<source>/,
+// without a query: a "?" in key is escaped as part of the path, so callers
+// split a query off first and pass it to do as rawQuery).
 func mirrorPath(source, key string) string {
 	return (&url.URL{Path: listenerPrefix + source + "/" + key}).EscapedPath()
 }

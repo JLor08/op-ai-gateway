@@ -66,8 +66,11 @@ const (
 	bridgePeersTTL = 2 * time.Second
 	// maxSetupStateBytes bounds the native setup state read.
 	maxSetupStateBytes = 64 << 10
-	// setupStateVersion is the state.json version mirror-setup writes.
-	setupStateVersion = 1
+	// setupStateVersion and setupStateVersionEnv are the state.json
+	// versions mirror-setup writes: 2 when the state records the
+	// /etc/environment block, else 1.
+	setupStateVersion    = 1
+	setupStateVersionEnv = 2
 	// maxContainerEnvEntryLen bounds one container environment entry, the
 	// gateway's bound: a longer entry (hundreds of extra indexes) leaves the
 	// container environment out of the report.
@@ -111,10 +114,11 @@ type Options struct {
 
 // envSnapshot is the environment EnvFor reads without a lock: the native
 // entries (nil while inactive) and the distros (lower-case) whose helper
-// listed mirror_env on the last pass that reached it.
+// listed mirror_env on the last pass that reached it, each with the entries
+// that helper takes: all of them with mirror_env_hf, else the pypi names.
 type envSnapshot struct {
 	native []string
-	wsl    map[string]bool
+	wsl    map[string][]string
 }
 
 // boundListener is one serving forwarder listener.
@@ -293,9 +297,10 @@ func (c *Client) retryBinds() {
 func (c *Client) Env() []string { return c.EnvFor(TargetNative) }
 
 // EnvFor is the mirror environment for target: clientcfg.Env of the current
-// profile for "native", the same entries (the forwarder at 127.0.0.1: WSL
-// runs in mirrored networking mode) for "wsl:<distro>" when that distro's
-// helper listed mirror_env on the last pass that reached it, else nil. nil
+// profile for "native"; for "wsl:<distro>" (the forwarder at 127.0.0.1: WSL
+// runs in mirrored networking mode) the same entries when that distro's
+// helper listed mirror_env_hf on the last pass that reached it, only the
+// clientcfg.EnvNamesV1 subset when it lists mirror_env alone, else nil. nil
 // while no section is present. It reads a snapshot and never blocks.
 func (c *Client) EnvFor(target string) []string {
 	s := c.env.Load()
@@ -305,8 +310,10 @@ func (c *Client) EnvFor(target string) []string {
 	if target == TargetNative {
 		return slices.Clone(s.native)
 	}
-	if distro, ok := strings.CutPrefix(target, "wsl:"); ok && s.wsl[strings.ToLower(distro)] {
-		return slices.Clone(s.native)
+	if distro, ok := strings.CutPrefix(target, "wsl:"); ok {
+		if names, listed := s.wsl[strings.ToLower(distro)]; listed {
+			return clientcfg.FilterEnv(s.native, names)
+		}
 	}
 	return nil
 }
@@ -317,10 +324,15 @@ func (c *Client) publishEnvLocked() {
 		c.env.Store(&envSnapshot{})
 		return
 	}
-	s := &envSnapshot{native: clientcfg.Env(c.profile), wsl: map[string]bool{}}
+	s := &envSnapshot{native: clientcfg.Env(c.profile), wsl: map[string][]string{}}
 	for _, st := range c.wsl {
-		if st.known && slices.Contains(st.features, featureMirrorEnv) {
-			s.wsl[strings.ToLower(st.h.Distro())] = true
+		if !st.known || !slices.Contains(st.features, featureMirrorEnv) {
+			continue
+		}
+		if slices.Contains(st.features, featureMirrorEnvHF) {
+			s.wsl[strings.ToLower(st.h.Distro())] = clientcfg.EnvNames
+		} else {
+			s.wsl[strings.ToLower(st.h.Distro())] = clientcfg.EnvNamesV1
 		}
 	}
 	c.env.Store(s)
@@ -341,9 +353,9 @@ func (c *Client) Caps() *sample.MirrorClientCaps {
 	want := c.setupWantLocked()
 	setup := []sample.MirrorSetupStatus{}
 	if native {
-		row := sample.MirrorSetupStatus{Target: TargetNative, Binary: c.o.Executable, State: setupUnknown}
+		row := sample.MirrorSetupStatus{Target: TargetNative, Binary: c.o.Executable, State: setupUnknown, Flags: setupFlags()}
 		if nativeErr == nil {
-			row = setupStatus(TargetNative, c.o.Executable, nativeRaw, want)
+			row = setupStatus(TargetNative, c.o.Executable, nativeRaw, want, setupFlags())
 		}
 		setup = append(setup, row)
 	}
@@ -391,21 +403,45 @@ func containerEnv(p clientcfg.Profile, bridge string) []string {
 
 // profileOf is the client profile of sources: the forwarder at
 // 127.0.0.1:port and the pypi sources with a valid name, first of a name
-// only, in profile order.
+// only, in profile order. HF and Files are the type's primary source, else
+// the first of the type.
 func profileOf(sources []transfer.MirrorRouteSource, port int) clientcfg.Profile {
 	p := clientcfg.Profile{Host: "127.0.0.1", Port: port}
 	seen := map[string]bool{}
+	var hf, files storageSource
 	for _, s := range sources {
 		if !clientcfg.ValidSourceName(s.Name) || seen[s.Name] {
 			continue
 		}
 		seen[s.Name] = true
-		if s.Type == "pypi" {
+		switch s.Type {
+		case "pypi":
 			p.PyPI = append(p.PyPI, clientcfg.PySource{Name: s.Name, Primary: s.Primary})
+		case "huggingface":
+			hf.consider(s)
+		case "files":
+			files.consider(s)
 		}
 	}
+	p.HF, p.Files = hf.name, files.name
 	return p
 }
+
+// storageSource picks the primary source of one type: the first flagged
+// Primary, else the first.
+type storageSource struct {
+	name    string
+	primary bool
+}
+
+func (c *storageSource) consider(s transfer.MirrorRouteSource) {
+	if c.name == "" || (s.Primary && !c.primary) {
+		c.name, c.primary = s.Name, s.Primary
+	}
+}
+
+// setupFlags are the optional mirror-setup flags a current binary supports.
+func setupFlags() []string { return []string{"hf", "no-pypi"} }
 
 // writeNative writes (or, without content, removes) the native pip.conf and
 // uv.toml below Home (set) and returns the native config status.
@@ -486,6 +522,7 @@ type setupState struct {
 	Containers  bool     `json:"containers"`
 	PyPI        string   `json:"pypi"`
 	PyPIExtra   []string `json:"pypi_extra"`
+	HF          string   `json:"hf,omitempty"`
 }
 
 // setupWant is what a current mirror-setup has written for the client's
@@ -498,6 +535,9 @@ type setupWant struct {
 	Primary    string
 	Extras     []string
 	Containers bool
+	// HF is the profile's hf primary; only set for a target whose
+	// mirror-setup supports the hf flag.
+	HF string
 }
 
 // setupWantLocked is setupWant for the current state. Called with c.mu
@@ -506,22 +546,23 @@ func (c *Client) setupWantLocked() setupWant {
 	w := setupWant{Port: c.o.Port, Known: c.active}
 	if c.active {
 		w.Primary, w.Extras = c.profile.PyPINames()
+		w.HF = c.profile.HF
 		w.Containers = c.containerAccess
 	}
 	return w
 }
 
 // setupStatus is a target's setup status from its state file: absent
-// without one (raw nil), unknown when it is not a version 1 state object,
-// outdated when what it recorded no longer matches want (setupMatches),
-// else current.
-func setupStatus(target, binary string, raw []byte, want setupWant) sample.MirrorSetupStatus {
-	row := sample.MirrorSetupStatus{Target: target, Binary: binary, State: setupAbsent}
+// without one (raw nil), unknown when it is not a version 1 or 2 state
+// object, outdated when what it recorded no longer matches want
+// (setupMatches), else current.
+func setupStatus(target, binary string, raw []byte, want setupWant, flags []string) sample.MirrorSetupStatus {
+	row := sample.MirrorSetupStatus{Target: target, Binary: binary, State: setupAbsent, Flags: flags}
 	if raw == nil {
 		return row
 	}
 	var s setupState
-	if err := json.Unmarshal(raw, &s); err != nil || s.Version != setupStateVersion {
+	if err := json.Unmarshal(raw, &s); err != nil || (s.Version != setupStateVersion && s.Version != setupStateVersionEnv) {
 		row.State = setupUnknown
 		return row
 	}
@@ -548,7 +589,7 @@ func setupMatches(s setupState, want setupWant) bool {
 	if s.Containers != want.Containers {
 		return false
 	}
-	return !s.SystemTools || (s.PyPI == want.Primary && slices.Equal(s.PyPIExtra, want.Extras))
+	return !s.SystemTools || (s.PyPI == want.Primary && slices.Equal(s.PyPIExtra, want.Extras) && s.HF == want.HF)
 }
 
 // reconcileLocked brings the listeners to the wanted state: the loopback
