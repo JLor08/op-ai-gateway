@@ -873,3 +873,91 @@ func TestInstallCapsWSLAllowScripts(t *testing.T) {
 		})
 	}
 }
+
+// TestWSLTargetRunningNeverAddressesTheDistro: Running asks only the running
+// list; a failing list and a refused user count as not running.
+func TestWSLTargetRunningNeverAddressesTheDistro(t *testing.T) {
+	s := &stubWSL{running: true}
+	tg := newStubTarget(s)
+	if !tg.Running(context.Background()) {
+		t.Fatal("Running = false for a listed distro")
+	}
+	s.set(func() { s.running = false })
+	if tg.Running(context.Background()) {
+		t.Fatal("Running = true for an unlisted distro")
+	}
+	s.set(func() { s.listErr = errors.New("wsl.exe failed") })
+	if tg.Running(context.Background()) {
+		t.Fatal("Running = true on a failing list")
+	}
+	for _, c := range s.recorded() {
+		if c.addressesDistro() {
+			t.Fatalf("Running named the distro: %q", c.args)
+		}
+	}
+	root := newStubTarget(&stubWSL{running: true})
+	root.User = "root"
+	if root.Running(context.Background()) {
+		t.Fatal("Running = true for a refused user")
+	}
+}
+
+// TestWSLTargetFeatures: the features of the version answer, nil without
+// any, an error without an answer.
+func TestWSLTargetFeatures(t *testing.T) {
+	answer := `{"features":["mirror_env","mirror_config"],"ok":true,"platform":"linux-x86_64","protocol":1}`
+	s := &stubWSL{running: true, answer: func(cmd string, flags []string, _ []byte) ([]byte, error) {
+		if cmd != "version" || len(flags) != 0 {
+			return nil, fmt.Errorf("unexpected %s %q", cmd, flags)
+		}
+		return []byte(answer), nil
+	}}
+	tg := newStubTarget(s)
+	got, err := tg.Features(context.Background())
+	if err != nil || !slices.Equal(got, []string{"mirror_env", "mirror_config"}) {
+		t.Fatalf("Features = %q, %v", got, err)
+	}
+	answer = `{"ok":true,"platform":"linux-x86_64","protocol":1}`
+	if got, err := tg.Features(context.Background()); err != nil || got != nil {
+		t.Fatalf("Features of an older helper = %q, %v; want nil, nil", got, err)
+	}
+	answer = `garbled`
+	if _, err := tg.Features(context.Background()); err == nil {
+		t.Fatal("Features without an answer: no error")
+	}
+}
+
+// TestWSLTargetMirrorConfigPartialFailure: a copy.io_failed answer comes back
+// with its files, failed names and setup next to the error; the header is
+// framed on stdin.
+func TestWSLTargetMirrorConfigPartialFailure(t *testing.T) {
+	s := &stubWSL{running: true, answer: func(cmd string, _ []string, stdin []byte) ([]byte, error) {
+		if cmd != "mirror-config" {
+			return nil, fmt.Errorf("unexpected %s", cmd)
+		}
+		if len(stdin) < 4 || !strings.Contains(string(stdin[4:]), `"remove":true`) {
+			return nil, fmt.Errorf("header not framed: %q", stdin)
+		}
+		return []byte(`{"code":"copy.io_failed","failed":["uv.toml"],"files":[{"name":"pip.conf","state":"removed"}],` +
+			`"message":"an I/O error","ok":false,"setup":{"version":1,"port":7480}}`), exitErr(1)
+	}}
+	ans, err := newStubTarget(s).MirrorConfig(context.Background(), map[string]bool{"remove": true})
+	var e *Error
+	if !errors.As(err, &e) || e.Code != CodeIOFailed {
+		t.Fatalf("err = %v, want copy.io_failed", err)
+	}
+	if len(ans.Files) != 1 || ans.Files[0].Name != "pip.conf" || ans.Files[0].State != "removed" {
+		t.Fatalf("files = %+v", ans.Files)
+	}
+	if !slices.Equal(ans.Failed, []string{"uv.toml"}) || string(ans.Setup) != `{"version":1,"port":7480}` {
+		t.Fatalf("failed = %q, setup = %s", ans.Failed, ans.Setup)
+	}
+
+	s.set(func() {
+		s.answer = func(string, []string, []byte) ([]byte, error) { return nil, errors.New("wsl.exe failed") }
+	})
+	ans, err = newStubTarget(s).MirrorConfig(context.Background(), map[string]bool{"remove": true})
+	if err == nil || ans.Files != nil || ans.Setup != nil {
+		t.Fatalf("no answer: ans = %+v, err = %v; want a zero answer and an error", ans, err)
+	}
+}

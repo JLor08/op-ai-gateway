@@ -1739,3 +1739,49 @@ func TestClientTLSConfigUsesCurrentPool(t *testing.T) {
 	}
 	conn.Close()
 }
+
+// TestStoreLiveClientTLSConfigFollowsRootRotation: one config, kept across a
+// root change, verifies each new connection against the roots current then,
+// and still checks the name.
+func TestStoreLiveClientTLSConfigFollowsRootRotation(t *testing.T) {
+	useSystemRoots(t)
+	root1 := newTestCA(t, "live-root-one")
+	root2 := newTestCA(t, "live-root-two")
+	path := filepath.Join(t.TempDir(), "operator.pem")
+	writePEM(t, path, root1.pem)
+	store, err := New(Options{CAFile: path})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cfg := store.LiveClientTLSConfig("storage-a.example.test")
+	get := func(srv *httptest.Server) error {
+		tr := &http.Transport{TLSClientConfig: cfg.Clone(), Proxy: nil}
+		defer tr.CloseIdleConnections()
+		resp, err := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Get(srv.URL)
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+
+	first := tlsServer(t, leafFor(t, root1, []string{"storage-a.example.test"}, nil))
+	if err := get(first); err != nil {
+		t.Fatalf("trusted server refused: %v", err)
+	}
+	wrongName := tlsServer(t, leafFor(t, root1, []string{"storage-b.example.test"}, nil))
+	if err := get(wrongName); err == nil {
+		t.Fatal("a trusted certificate for another name was accepted")
+	}
+	rotated := tlsServer(t, leafFor(t, root2, []string{"storage-a.example.test"}, nil))
+	if err := get(rotated); err == nil {
+		t.Fatal("a certificate of an untrusted root was accepted")
+	}
+	writePEM(t, path, root2.pem)
+	if err := get(rotated); err != nil {
+		t.Fatalf("the same config did not follow the root rotation: %v", err)
+	}
+
+	if err := store.LiveClientTLSConfig("").VerifyConnection(tls.ConnectionState{}); err == nil {
+		t.Fatal("an empty server name verified")
+	}
+}

@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package mirrorsetup
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"op-ai-server-agent/internal/mirror/clientcfg"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+var fixedNow = time.Date(2026, 12, 10, 9, 30, 0, 0, time.UTC)
+
+// testOptions is a root, Linux run below a temp root with docker0 present.
+func testOptions(t *testing.T) Options {
+	t.Helper()
+	return Options{
+		Root:      t.TempDir(),
+		Euid:      func() int { return 0 },
+		GOOS:      "linux",
+		Interface: func(name string) bool { return name == "docker0" },
+		Now:       func() time.Time { return fixedNow },
+	}
+}
+
+func isWindows() bool { return runtime.GOOS == "windows" }
+
+func rooted(o Options, p string) string { return filepath.Join(o.Root, filepath.FromSlash(p)) }
+
+func mustRun(t *testing.T, o Options, args ...string) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := Run(o, args, &out); err != nil {
+		t.Fatalf("Run(%q): %v", args, err)
+	}
+	return out.String()
+}
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return b
+}
+
+func writeFile(t *testing.T, path string, content []byte, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, content, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readState(t *testing.T, o Options) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(readFile(t, rooted(o, statePath)), &m); err != nil {
+		t.Fatalf("state.json: %v", err)
+	}
+	return m
+}
+
+func absent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s exists (err %v), want absent", path, err)
+	}
+}
+
+func exitCode(t *testing.T, err error) int {
+	t.Helper()
+	var ee *ExitError
+	if !errors.As(err, &ee) {
+		t.Fatalf("error %v is not an *ExitError", err)
+	}
+	return ee.Code
+}
+
+func TestSetupRefusesNonRoot(t *testing.T) {
+	o := testOptions(t)
+	o.Euid = func() int { return 1000 }
+	err := Run(o, []string{"--system-tools"}, io.Discard)
+	if err == nil || err.Error() != "mirror-setup must run as root (sudo)" || exitCode(t, err) != 1 {
+		t.Fatalf("err = %v, want the root refusal with exit 1", err)
+	}
+	absent(t, rooted(o, statePath))
+	absent(t, rooted(o, pipConfPath))
+}
+
+func TestSetupRefusesNonLinux(t *testing.T) {
+	for _, goos := range []string{"windows", "darwin"} {
+		o := testOptions(t)
+		o.GOOS = goos
+		err := Run(o, []string{"--system-tools"}, io.Discard)
+		if err == nil || err.Error() != "mirror-setup runs on Linux only" || exitCode(t, err) != 1 {
+			t.Fatalf("%s: err = %v, want the Linux-only refusal with exit 1", goos, err)
+		}
+		absent(t, rooted(o, statePath))
+	}
+}
+
+func TestSetupRefusesLaterPhaseFlags(t *testing.T) {
+	cases := map[string][]string{
+		"apt":                    {"--apt", "ubuntu"},
+		"oci":                    {"--oci=dockerhub"},
+		"docker":                 {"--docker"},
+		"exclusive":              {"-exclusive"},
+		"apt-ignore-valid-until": {"--system-tools", "--apt-ignore-valid-until"},
+	}
+	for flag, args := range cases {
+		o := testOptions(t)
+		err := Run(o, args, io.Discard)
+		want := "mirror-setup: --" + flag + " is not supported by this agent version"
+		if err == nil || err.Error() != want || exitCode(t, err) != 2 {
+			t.Fatalf("%v: err = %v, want %q with exit 2", args, err, want)
+		}
+		absent(t, rooted(o, statePath))
+		absent(t, rooted(o, pipConfPath))
+	}
+}
+
+func TestSetupRefusesBadArguments(t *testing.T) {
+	cases := [][]string{
+		{"--port", "80"},
+		{"--port", "65536"},
+		{"--pypi", "Bad_Name"},
+		{"--pypi", "files"},
+		{"--pypi-extra", "pytorch,v1"},
+		{"--pypi-extra", "pytorch,,cu"},
+		{"--pypi-extra", "pytorch,pytorch"},
+		{"--pypi", "pypi", "--pypi-extra", "pypi"},
+		{"--remove", "--system-tools"},
+		{"stray"},
+		{"--unknown"},
+	}
+	for _, args := range cases {
+		o := testOptions(t)
+		err := Run(o, args, io.Discard)
+		if err == nil || exitCode(t, err) != 2 {
+			t.Fatalf("%v: err = %v, want a usage error (exit 2)", args, err)
+		}
+		absent(t, rooted(o, statePath))
+	}
+}
+
+func TestSetupSystemToolsWritesFilesAndState(t *testing.T) {
+	o := testOptions(t)
+	mustRun(t, o, "--system-tools", "--port", "7490", "--pypi", "pypi", "--pypi-extra", "pytorch-cu128,internal")
+
+	profile := clientcfg.Profile{Host: "127.0.0.1", Port: 7490, PyPI: []clientcfg.PySource{
+		{Name: "pypi", Primary: true}, {Name: "pytorch-cu128"}, {Name: "internal"},
+	}}
+	if got, want := readFile(t, rooted(o, pipConfPath)), clientcfg.PipConf(profile); !bytes.Equal(got, want) {
+		t.Fatalf("pip.conf =\n%s\nwant\n%s", got, want)
+	}
+	if got, want := readFile(t, rooted(o, uvTomlPath)), clientcfg.UVToml(profile); !bytes.Equal(got, want) {
+		t.Fatalf("uv.toml =\n%s\nwant\n%s", got, want)
+	}
+
+	raw := readFile(t, rooted(o, statePath))
+	want := `{"version":1,"port":7490,"system_tools":true,"containers":false,"pypi":"pypi",` +
+		`"pypi_extra":["pytorch-cu128","internal"],` +
+		`"files":[{"path":"/etc/pip.conf"},{"path":"/etc/uv/uv.toml"}],"at":"2026-12-10T09:30:00Z"}`
+	if strings.TrimSpace(string(raw)) != want {
+		t.Fatalf("state.json =\n%s\nwant\n%s", raw, want)
+	}
+	fi, err := os.Stat(rooted(o, statePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := fi.Mode().Perm(); !isWindows() && mode != 0o644 {
+		t.Fatalf("state.json mode = %v, want 0644", mode)
+	}
+}
+
+func TestSetupWithoutSystemToolsWritesOnlyState(t *testing.T) {
+	o := testOptions(t)
+	mustRun(t, o)
+	st := readState(t, o)
+	if st["system_tools"] != false || st["port"] != float64(7480) || st["pypi"] != "pypi" {
+		t.Fatalf("state = %v", st)
+	}
+	if files, ok := st["files"].([]any); !ok || len(files) != 0 {
+		t.Fatalf("files = %v, want []", st["files"])
+	}
+	if extra, ok := st["pypi_extra"].([]any); !ok || len(extra) != 0 {
+		t.Fatalf("pypi_extra = %v, want []", st["pypi_extra"])
+	}
+	absent(t, rooted(o, pipConfPath))
+	absent(t, rooted(o, uvTomlPath))
+}
+
+func TestSetupBacksUpUserFileAndRemoveRestores(t *testing.T) {
+	o := testOptions(t)
+	userPip := []byte("[global]\nindex-url = https://example.test/simple/\n")
+	writeFile(t, rooted(o, pipConfPath), userPip, 0o600)
+
+	mustRun(t, o, "--system-tools")
+
+	if got := readFile(t, rooted(o, pipConfPath)); !clientcfg.Managed(got) {
+		t.Fatalf("pip.conf not replaced by the managed file:\n%s", got)
+	}
+	st := readState(t, o)
+	files := st["files"].([]any)
+	pip := files[0].(map[string]any)
+	backup, _ := pip["backup"].(string)
+	if pip["path"] != "/etc/pip.conf" || !strings.HasPrefix(backup, "/etc/op-ai-mirror/backup/") {
+		t.Fatalf("files[0] = %v, want /etc/pip.conf with a backup below /etc/op-ai-mirror/backup/", pip)
+	}
+	if _, has := files[1].(map[string]any)["backup"]; has {
+		t.Fatalf("files[1] = %v, want no backup (uv.toml did not exist)", files[1])
+	}
+	if got := readFile(t, rooted(o, backup)); !bytes.Equal(got, userPip) {
+		t.Fatalf("backup = %q, want the user's file", got)
+	}
+
+	mustRun(t, o, "--remove")
+
+	if got := readFile(t, rooted(o, pipConfPath)); !bytes.Equal(got, userPip) {
+		t.Fatalf("restored pip.conf = %q, want the user's bytes", got)
+	}
+	if fi, err := os.Stat(rooted(o, pipConfPath)); err != nil || (!isWindows() && fi.Mode().Perm() != 0o600) {
+		t.Fatalf("restored pip.conf mode: %v %v, want 0600", fi, err)
+	}
+	absent(t, rooted(o, uvTomlPath))
+	absent(t, rooted(o, statePath))
+	absent(t, rooted(o, backup))
+}
+
+func TestSetupRerunIsIdempotent(t *testing.T) {
+	o := testOptions(t)
+	userPip := []byte("[global]\ntimeout = 5\n")
+	writeFile(t, rooted(o, pipConfPath), userPip, 0o644)
+	args := []string{"--system-tools", "--containers", "--pypi-extra", "pytorch"}
+
+	mustRun(t, o, args...)
+	snapshot := func() map[string][]byte {
+		m := map[string][]byte{}
+		_ = filepath.WalkDir(o.Root, func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				m[p] = readFile(t, p)
+			}
+			return nil
+		})
+		return m
+	}
+	first := snapshot()
+	mustRun(t, o, args...)
+	second := snapshot()
+	if len(first) != len(second) {
+		t.Fatalf("rerun changed the file set: %d vs %d files", len(first), len(second))
+	}
+	for p, b := range first {
+		if !bytes.Equal(second[p], b) {
+			t.Fatalf("rerun changed %s:\n%s\nvs\n%s", p, b, second[p])
+		}
+	}
+
+	// A later --remove still restores the user's original file.
+	mustRun(t, o, "--remove")
+	if got := readFile(t, rooted(o, pipConfPath)); !bytes.Equal(got, userPip) {
+		t.Fatalf("after rerun and --remove pip.conf = %q, want the user's bytes", got)
+	}
+}
+
+func TestSetupChangedFlagsRestoreFirst(t *testing.T) {
+	o := testOptions(t)
+	mustRun(t, o, "--system-tools")
+	mustRun(t, o, "--port", "7481")
+	absent(t, rooted(o, pipConfPath))
+	absent(t, rooted(o, uvTomlPath))
+	st := readState(t, o)
+	if st["port"] != float64(7481) || st["system_tools"] != false {
+		t.Fatalf("state = %v", st)
+	}
+}
+
+func TestSetupContainersNeedsDocker0(t *testing.T) {
+	o := testOptions(t)
+	o.Interface = func(string) bool { return false }
+	err := Run(o, []string{"--containers"}, io.Discard)
+	if err == nil || err.Error() != "docker0 not found; is Docker installed?" || exitCode(t, err) != 1 {
+		t.Fatalf("err = %v, want the docker0 refusal with exit 1", err)
+	}
+	absent(t, rooted(o, statePath))
+
+	o.Interface = func(name string) bool { return name == "docker0" }
+	mustRun(t, o, "--containers")
+	if st := readState(t, o); st["containers"] != true {
+		t.Fatalf("containers = %v, want true", st["containers"])
+	}
+}
+
+func TestSetupRemoveWithoutStateIsANoOp(t *testing.T) {
+	o := testOptions(t)
+	if out := mustRun(t, o, "--remove"); !strings.Contains(out, "nothing to remove") {
+		t.Fatalf("output %q", out)
+	}
+	absent(t, rooted(o, statePath))
+}
+
+func TestSetupRemoveKeepsAFileTheUserTookOver(t *testing.T) {
+	o := testOptions(t)
+	userPip := []byte("[global]\ntimeout = 5\n")
+	writeFile(t, rooted(o, pipConfPath), userPip, 0o644)
+	mustRun(t, o, "--system-tools")
+	backup := readState(t, o)["files"].([]any)[0].(map[string]any)["backup"].(string)
+
+	// The user removes the marker line: the file is theirs now.
+	edited := []byte("[global]\ntimeout = 9\n")
+	writeFile(t, rooted(o, pipConfPath), edited, 0o644)
+
+	mustRun(t, o, "--remove")
+	if got := readFile(t, rooted(o, pipConfPath)); !bytes.Equal(got, edited) {
+		t.Fatalf("pip.conf = %q, want the user's edit kept", got)
+	}
+	if got := readFile(t, rooted(o, backup)); !bytes.Equal(got, userPip) {
+		t.Fatalf("backup = %q, want it kept", got)
+	}
+	absent(t, rooted(o, statePath))
+
+	// A new setup backs the edit up beside the kept backup, never over it.
+	mustRun(t, o, "--system-tools")
+	files := readState(t, o)["files"].([]any)
+	second := files[0].(map[string]any)["backup"].(string)
+	if second == backup {
+		t.Fatalf("second backup reuses %s", backup)
+	}
+	if got := readFile(t, rooted(o, backup)); !bytes.Equal(got, userPip) {
+		t.Fatalf("first backup overwritten: %q", got)
+	}
+	if got := readFile(t, rooted(o, second)); !bytes.Equal(got, edited) {
+		t.Fatalf("second backup = %q, want the edit", got)
+	}
+}
+
+func TestSetupRefusesAStateNamingForeignPaths(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, "/etc/passwd"), []byte("root:x:0:0\n"), 0o644)
+	bad := `{"version":1,"port":7480,"system_tools":true,"containers":false,"pypi":"pypi","pypi_extra":[],` +
+		`"files":[{"path":"/etc/passwd"}],"at":"2026-12-10T09:30:00Z"}`
+	writeFile(t, rooted(o, statePath), []byte(bad), 0o644)
+	err := Run(o, []string{"--remove"}, io.Discard)
+	if err == nil || exitCode(t, err) != 1 {
+		t.Fatalf("err = %v, want exit 1", err)
+	}
+	if got := readFile(t, rooted(o, "/etc/passwd")); string(got) != "root:x:0:0\n" {
+		t.Fatalf("/etc/passwd touched: %q", got)
+	}
+}
+
+func TestMainPrintsTheMessageAndExitCode(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := Main([]string{"--docker"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("exit %d, want 2", code)
+	}
+	if got := stderr.String(); got != "mirror-setup: --docker is not supported by this agent version\n" {
+		t.Fatalf("stderr = %q", got)
+	}
+}

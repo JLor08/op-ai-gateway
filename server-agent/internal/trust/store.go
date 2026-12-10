@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
 	"op-ai-server-agent/internal/certfiles"
@@ -254,6 +255,50 @@ func (s *Store) rebuildPoolLocked() {
 func (s *Store) ClientTLSConfig(serverName string) *tls.Config {
 	pool, _ := s.poolSnapshot()
 	return &tls.Config{RootCAs: pool, ServerName: serverName, MinVersion: tls.VersionTLS12}
+}
+
+// LiveClientTLSConfig is ClientTLSConfig for a config that is kept and reused
+// (a cached transport): the chain and the name serverName are verified at
+// each handshake against the roots current then (file sources re-read
+// first), so a CA rotation reaches the next connection without a new config.
+// The standard verification is replaced, not skipped: InsecureSkipVerify only
+// hands it to VerifyConnection, which performs the same chain, name and
+// server-auth checks. Changing ServerName on a clone does not change the
+// verified name. Like ClientTLSConfig it ignores Options.TLSInsecure.
+func (s *Store) LiveClientTLSConfig(serverName string) *tls.Config {
+	return &tls.Config{
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
+		//nolint:gosec // VerifyConnection below verifies the chain and the name against the live roots
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return s.verifyPeer(cs, serverName)
+		},
+	}
+}
+
+// verifyPeer verifies the server chain of cs for serverName against the
+// current roots.
+func (s *Store) verifyPeer(cs tls.ConnectionState, serverName string) error {
+	switch {
+	case serverName == "":
+		return errors.New("trust: no server name to verify")
+	case len(cs.PeerCertificates) == 0:
+		return errors.New("trust: the server sent no certificate")
+	}
+	s.refreshFileSources()
+	roots, _ := s.poolSnapshot()
+	intermediates := x509.NewCertPool()
+	for _, c := range cs.PeerCertificates[1:] {
+		intermediates.AddCert(c)
+	}
+	_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		DNSName:       serverName,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	})
+	return err
 }
 
 func (s *Store) poolSnapshot() (*x509.CertPool, uint64) {

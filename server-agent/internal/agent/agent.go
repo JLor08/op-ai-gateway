@@ -1272,7 +1272,11 @@ type Deps struct {
 	ProxyDriver   certProxyDriver
 	RuntimeDriver runtimeDriver
 	// Transfers is the storage-transfer hook (nil = feature absent; assign only
-	// a proven-non-nil value). Its gate is Agent.TransferGate.
+	// a proven-non-nil value). Its gate is Agent.TransferGate. main builds it
+	// whenever a consumer runs -- the storage server, the installer, the
+	// mirror service or the mirror client -- so its poll, push and report run
+	// for storage_role, storage_target, mirror_serve and mirror_client agents
+	// alike.
 	Transfers transferDriver
 	// Storage is the storage-server role (nil = absent; assign only a
 	// proven-non-nil value).
