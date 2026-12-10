@@ -639,6 +639,30 @@ func (_d *APIWithTracing) CreateMapping(ctx context.Context, t1 auth.Token, s1 s
 	return _d.API.CreateMapping(ctx, t1, s1, c2)
 }
 
+func (_d *APIWithTracing) CreateMirrorProfile(ctx context.Context, t1 auth.Token, m1 MirrorProfileRequest) (m2 MirrorProfileDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateMirrorProfile")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateMirrorProfile(ctx, t1, m1)
+}
+
+func (_d *APIWithTracing) CreateMirrorSource(ctx context.Context, t1 auth.Token, m1 MirrorSourceRequest) (m2 MirrorSourceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateMirrorSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateMirrorSource(ctx, t1, m1)
+}
+
 func (_d *APIWithTracing) CreateModelGroup(ctx context.Context, t1 auth.Token, c2 CreateModelGroupRequest) (m1 ModelGroupDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateModelGroup")
 	defer span.End()
@@ -869,6 +893,30 @@ func (_d *APIWithTracing) DeleteMessageAudio(ctx context.Context, t1 auth.Token,
 		}
 	}()
 	return _d.API.DeleteMessageAudio(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) DeleteMirrorProfile(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteMirrorProfile")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteMirrorProfile(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) DeleteMirrorSource(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteMirrorSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteMirrorSource(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) DeleteModelGroup(ctx context.Context, t1 auth.Token, s1 string) (err error) {
@@ -1607,6 +1655,42 @@ func (_d *APIWithTracing) MeshTLSPendingServers(ctx context.Context) (ca1 []Cert
 	return _d.API.MeshTLSPendingServers(ctx)
 }
 
+func (_d *APIWithTracing) MirrorProfiles(ctx context.Context, t1 auth.Token) (ma1 []MirrorProfileDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MirrorProfiles")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MirrorProfiles(ctx, t1)
+}
+
+func (_d *APIWithTracing) MirrorSources(ctx context.Context, t1 auth.Token) (ma1 []MirrorSourceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MirrorSources")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MirrorSources(ctx, t1)
+}
+
+func (_d *APIWithTracing) MirrorTypes(ctx context.Context, t1 auth.Token) (ma1 []MirrorTypeDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MirrorTypes")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MirrorTypes(ctx, t1)
+}
+
 func (_d *APIWithTracing) ModelImageOptionViews(ctx context.Context, t1 auth.Token, s1 string) (ia1 []ImageOptionMapping, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ModelImageOptionViews")
 	defer span.End()
@@ -1999,6 +2083,30 @@ func (_d *APIWithTracing) PutRuntimeSpec(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.PutRuntimeSpec(ctx, t1, s1, p1)
+}
+
+func (_d *APIWithTracing) PutServerMirror(ctx context.Context, t1 auth.Token, s1 string, s2 ServerMirrorRequest) (s3 ServerMirrorDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PutServerMirror")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PutServerMirror(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) PutStorageMirror(ctx context.Context, t1 auth.Token, s1 string, s2 StorageMirrorRequest) (s3 StorageMirrorDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PutStorageMirror")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PutStorageMirror(ctx, t1, s1, s2)
 }
 
 func (_d *APIWithTracing) RPCMemberDisplayNames(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (m1 map[string]RPCMemberName, err error) {
@@ -2439,6 +2547,18 @@ func (_d *APIWithTracing) RotateNetbirdToken(ctx context.Context, t1 auth.Token)
 	return _d.API.RotateNetbirdToken(ctx, t1)
 }
 
+func (_d *APIWithTracing) RotateServerMirrorKey(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RotateServerMirrorKey")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RotateServerMirrorKey(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) RotateServiceToken(ctx context.Context, t1 auth.Token, s1 string, s2 string) (c2 CreateServiceTokenResponse, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RotateServiceToken")
 	defer span.End()
@@ -2545,6 +2665,18 @@ func (_d *APIWithTracing) ServerHardware(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.ServerHardware(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) ServerMirror(ctx context.Context, t1 auth.Token, s1 string) (s2 ServerMirrorDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ServerMirror")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ServerMirror(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) ServerModels(ctx context.Context, t1 auth.Token, s1 string) (sa1 []ServerModelDTO, err error) {
@@ -3031,6 +3163,18 @@ func (_d *APIWithTracing) StorageJobs(ctx context.Context, t1 auth.Token, s1 str
 	return _d.API.StorageJobs(ctx, t1, s1, b1, i1)
 }
 
+func (_d *APIWithTracing) StorageMirror(ctx context.Context, t1 auth.Token, s1 string) (s2 StorageMirrorDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.StorageMirror")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.StorageMirror(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) StorageUploadTarget(ctx context.Context, t1 auth.Token, s1 string, s2 string) (s3 StorageListenerTarget, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.StorageUploadTarget")
 	defer span.End()
@@ -3174,6 +3318,30 @@ func (_d *APIWithTracing) UpdateMapping(ctx context.Context, t1 auth.Token, s1 s
 		}
 	}()
 	return _d.API.UpdateMapping(ctx, t1, s1, u1)
+}
+
+func (_d *APIWithTracing) UpdateMirrorProfile(ctx context.Context, t1 auth.Token, s1 string, m1 MirrorProfileRequest) (m2 MirrorProfileDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.UpdateMirrorProfile")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.UpdateMirrorProfile(ctx, t1, s1, m1)
+}
+
+func (_d *APIWithTracing) UpdateMirrorSource(ctx context.Context, t1 auth.Token, s1 string, m1 MirrorSourceRequest) (m2 MirrorSourceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.UpdateMirrorSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.UpdateMirrorSource(ctx, t1, s1, m1)
 }
 
 func (_d *APIWithTracing) UpdateModelGroup(ctx context.Context, t1 auth.Token, s1 string, u1 UpdateModelGroupRequest) (m1 ModelGroupDTO, err error) {

@@ -49,6 +49,15 @@ const AgentFeatureInstallScripts = "install_scripts"
 // only to it.
 const AgentFeatureInstallWSLTargets = "install_wsl_targets"
 
+// AgentFeatureMirrorServe is the feature a storage agent declares when it can
+// serve the storage mirror (mirror_dir configured); its reported source-type
+// descriptors count only while it declares it.
+const AgentFeatureMirrorServe = "mirror_serve"
+
+// AgentFeatureMirrorClient is the feature an agent declares when it can run
+// the mirror forwarder (mirror_client on).
+const AgentFeatureMirrorClient = "mirror_client"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent
