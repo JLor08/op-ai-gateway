@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/pkgfmt"
 	"path"
 	"path/filepath"
@@ -1325,8 +1326,12 @@ var placeholderPattern = regexp.MustCompile(`\$\{[^}]*\}`)
 // that performed the substitution. command.go turns that into the masked,
 // reportable ResolvedCommand; see its doc for why span-level provenance is
 // the only honest basis for masking a resolved command.
+//
+// The environment it returns carries no mirror entries (ManagerOptions.
+// MirrorEnv): those are defaults the launch adds, never a reason to refuse a
+// spec, so the validation this function serves does not need them.
 func ExpandPlaceholders(spec Spec, port int, topo GPUTopology, getenv func(string) string, configFilesDir string) (args []string, env []string, err error) {
-	ex, err := expandSpec(spec, port, topo, getenv, configFilesDir)
+	ex, err := expandSpec(spec, port, topo, getenv, configFilesDir, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1734,8 +1739,16 @@ func checkSpecEnv(spec Spec, envKeys []string, gpuIDs string) error {
 // cluster head runs with the RPC backend's collective communication off: it is
 // unsupported across rpc-server members, and agent-owned like the visibility
 // variable.
-func agentBaseEnv(spec Spec, visVar, visValue string, getenv func(string) string) []string {
-	env := make([]string, 0, len(baseEnvNames)+2)
+//
+// After that come the mirror entries (mirror, ManagerOptions.MirrorEnv: the
+// agent's clientcfg.Env), only those clientcfg.ValidEnvEntry accepts, each
+// name once. Unlike
+// the variables above they are defaults, not reservations: an entry whose
+// name the spec's own env sets (in any case spelling) is dropped, so the
+// spec wins and the child sees the name once. They are never added to
+// baseEnvNames.
+func agentBaseEnv(spec Spec, visVar, visValue string, getenv func(string) string, mirror []string) []string {
+	env := make([]string, 0, len(baseEnvNames)+2+len(mirror))
 	for _, name := range baseEnvNames {
 		if v := getenv(name); v != "" {
 			env = append(env, name+"="+v)
@@ -1747,7 +1760,35 @@ func agentBaseEnv(spec Spec, visVar, visValue string, getenv func(string) string
 	if spec.IsClusterHead() {
 		env = append(env, "GGML_RPC_NO_COMM=1")
 	}
-	return env
+	return append(env, mirrorEntries(spec, mirror)...)
+}
+
+// mirrorEntries are the entries of mirror that clientcfg.ValidEnvEntry
+// accepts and whose name spec.Env does not set (case-insensitively), in
+// order, each name once (the first wins). Anything else is dropped
+// silently: the list is the agent's own.
+func mirrorEntries(spec Spec, mirror []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, kv := range mirror {
+		k, ok := clientcfg.ValidEnvEntry(kv)
+		if !ok || seen[k] || specSetsEnv(spec, k) {
+			continue
+		}
+		seen[k] = true
+		out = append(out, kv)
+	}
+	return out
+}
+
+// specSetsEnv reports whether spec.Env sets name in any case spelling.
+func specSetsEnv(spec Spec, name string) bool {
+	for k := range spec.Env {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // expandSpec is ExpandPlaceholders' worker. Everything in ExpandPlaceholders'
@@ -1763,7 +1804,10 @@ func agentBaseEnv(spec Spec, visVar, visValue string, getenv func(string) string
 // yields the identical error because the walk was, and is, left to right.
 // topo is the host's GPU topology (owner.topology), from which the per-spec
 // device plan decides the visibility variable and the device tokens.
-func expandSpec(spec Spec, port int, topo GPUTopology, getenv func(string) string, configFilesDir string) (expandedSpec, error) {
+//
+// mirror is the agent's mirror environment for this launch (see
+// agentBaseEnv); nil means none.
+func expandSpec(spec Spec, port int, topo GPUTopology, getenv func(string) string, configFilesDir string, mirror []string) (expandedSpec, error) {
 	dev := newSpecDevices(spec, topo)
 	if err := dev.mixedHostRefusal(spec); err != nil {
 		return expandedSpec{}, err
@@ -1796,9 +1840,9 @@ func expandSpec(spec Spec, port int, topo GPUTopology, getenv func(string) strin
 		return expandedSpec{}, err
 	}
 
-	// Minimal base: the agent-provided block (agentBaseEnv), then the spec's
-	// own entries.
-	base := agentBaseEnv(spec, visVar, visValue, getenv)
+	// Minimal base: the agent-provided block (agentBaseEnv, the mirror
+	// defaults last), then the spec's own entries.
+	base := agentBaseEnv(spec, visVar, visValue, getenv, mirror)
 	resultEnv := make([]string, 0, len(envKeys)+len(base))
 	// Index-aligned with resultEnv throughout: every append below appends to
 	// all three, so a later reader can never be off by one between a value

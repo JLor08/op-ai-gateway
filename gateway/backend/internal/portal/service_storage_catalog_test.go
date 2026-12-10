@@ -60,7 +60,7 @@ func TestCatalogVisibleButNotManageable(t *testing.T) {
 	f.pkg("spk_1", routing.StoragePackageReady, fileOf("a.gguf", 10))
 	// Capabilities with a configured token: only a manager may learn that.
 	caps := `{"binaries_dir":true,"models_dir":true,"listen_port":9,"listening":true,"hf_token_configured":true,"max_concurrent_transfers":2}`
-	if err := f.e.routes.UpsertTransferCapabilities(f.e.ctx, f.st.ID, &caps, nil, f.e.now); err != nil {
+	if err := f.e.routes.UpsertTransferCapabilities(f.e.ctx, f.st.ID, &caps, nil, nil, nil, f.e.now); err != nil {
 		t.Fatal(err)
 	}
 	ctx, svc := f.e.ctx, f.e.svc

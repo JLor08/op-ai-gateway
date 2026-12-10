@@ -25,7 +25,7 @@ import (
 // reportable command, failing the test on any expansion error.
 func commandFor(t *testing.T, spec Spec, port int, vendor GPUVendor, getenv func(string) string, fromFile bool) ResolvedCommand {
 	t.Helper()
-	ex, err := expandSpec(spec, port, GPUTopology{Legacy: vendor}, getenv, "")
+	ex, err := expandSpec(spec, port, GPUTopology{Legacy: vendor}, getenv, "", nil)
 	if err != nil {
 		t.Fatalf("expandSpec: %v", err)
 	}

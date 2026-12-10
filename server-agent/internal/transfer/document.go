@@ -3,8 +3,9 @@
 
 // Package transfer carries the gateway's per-agent transfer document: the
 // desired state of upload sessions, Hugging Face list requests, Hugging Face
-// imports and package deletes, copy grants, and a copy target's copies and
-// installed-package deletes. It is delivered like
+// imports and package deletes, copy grants, a copy target's copies and
+// installed-package deletes, and the mirror (what a storage server serves,
+// and what an AI server's forwarder routes). It is delivered like
 // the runtime-config document -- a WebSocket push, an HTTP poll backstop and an
 // on-disk cache -- and the agent reports progress and results upward in a
 // Report. This package only moves the document and the report; the consumers
@@ -17,6 +18,7 @@ package transfer
 
 import (
 	"encoding/json"
+	"math"
 	"op-ai-server-agent/internal/pkgfmt"
 	"time"
 )
@@ -25,6 +27,11 @@ import (
 // and serves the transfer document and ingests transfer reports. Nothing is
 // fetched or applied while it is not declared.
 const GatewayFeature = "storage_transfers"
+
+// MirrorGatewayFeature is the gateway-declared feature that says the gateway
+// derives the document's mirror sections (storage.mirror, mirror) and
+// ingests the report's mirror part.
+const MirrorGatewayFeature = "storage_mirror"
 
 // Job phases, as reported in JobReport.Phase.
 const (
@@ -42,11 +49,13 @@ const (
 )
 
 // Document is the whole desired state for one agent. Storage is present for a
-// storage server; Target is reserved for the copy-target role.
+// storage server; Target is reserved for the copy-target role; Mirror is the
+// mirror client's section (an agent that runs the forwarder).
 type Document struct {
-	ETag    string          `json:"etag"`
-	Storage *StorageSection `json:"storage,omitempty"`
-	Target  *TargetSection  `json:"target,omitempty"`
+	ETag    string               `json:"etag"`
+	Storage *StorageSection      `json:"storage,omitempty"`
+	Target  *TargetSection       `json:"target,omitempty"`
+	Mirror  *MirrorClientSection `json:"mirror,omitempty"`
 }
 
 // StorageSection is what a storage server has to serve or do.
@@ -57,6 +66,118 @@ type StorageSection struct {
 	Deletes   []PackageDelete `json:"deletes"`
 	// Grants authorise target agents to pull package files from this server.
 	Grants []CopyGrant `json:"grants"`
+	// Mirror is what this server's mirror serves and does; absent while the
+	// server serves no mirror source.
+	Mirror *MirrorServeSection `json:"mirror,omitempty"`
+}
+
+// MirrorServeSection is a storage server's mirror: whether it may reach the
+// internet (the effective switch is this AND the local
+// mirror_allow_internet), its retention, the sources it serves, the read keys
+// that open them, this server's own peer key (the bearer it presents to other
+// mirror servers; sealed in the on-disk cache, never logged), and the prefill
+// runs, fills and cache deletes it has to perform.
+type MirrorServeSection struct {
+	Internet     bool                `json:"internet"`
+	Retention    MirrorRetention     `json:"retention"`
+	Sources      []MirrorSourceSpec  `json:"sources"`
+	Keys         []MirrorKeyGrant    `json:"keys"`
+	PeerKey      string              `json:"peer_key"`
+	Prefill      []MirrorPrefillRun  `json:"prefill"`
+	Fills        []MirrorFill        `json:"fills"`
+	CacheDeletes []MirrorCacheDelete `json:"cache_deletes"`
+}
+
+// MirrorRetention is the store's retention: Mode "keep" or "lru", MaxBytes
+// the gateway's cap (0 = none; the local mirror_max_bytes caps it further).
+type MirrorRetention struct {
+	Mode     string `json:"mode"`
+	MaxBytes int64  `json:"max_bytes"`
+}
+
+// MirrorSourceSpec is one source this server serves: its name, type, the
+// type's config values, the extra hosts redirects and file links may lead
+// to, and the NAME of the environment variable holding the upstream
+// credential (never the credential).
+type MirrorSourceSpec struct {
+	Name          string            `json:"name"`
+	Type          string            `json:"type"`
+	Config        map[string]string `json:"config"`
+	RedirectHosts []string          `json:"redirect_hosts"`
+	CredentialEnv string            `json:"credential_env,omitempty"`
+}
+
+// MirrorKeyGrant authorises one read key: only its SHA-256 travels. Kind is
+// "ai" (an AI server's forwarder) or "storage" (another mirror server's peer
+// key); Sources lists the sources the key opens.
+type MirrorKeyGrant struct {
+	KeySHA256 string   `json:"key_sha256"`
+	Kind      string   `json:"kind"`
+	ServerID  string   `json:"server_id"`
+	Sources   []string `json:"sources"`
+}
+
+// MirrorEndpoint is a mirror server's storage listener. ServerName is the
+// certificate name TLS is verified against.
+type MirrorEndpoint struct {
+	ServerID   string `json:"server_id"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	TLS        bool   `json:"tls"`
+	ServerName string `json:"server_name,omitempty"`
+}
+
+// MirrorRouteSource is one source as a client routes it: Primary marks a
+// profile's default index of its type, and Endpoints are the servers serving
+// it in failover order (empty = no server serving it is reachable).
+type MirrorRouteSource struct {
+	Name      string           `json:"name"`
+	Type      string           `json:"type"`
+	Primary   bool             `json:"primary"`
+	Endpoints []MirrorEndpoint `json:"endpoints"`
+}
+
+// MirrorPrefillRun is one prefill run this server resolves: the profile's
+// target fields, its sources and the prefill entries.
+type MirrorPrefillRun struct {
+	RunID   string               `json:"run_id"`
+	Target  map[string]string    `json:"target"`
+	Sources []MirrorRouteSource  `json:"sources"`
+	Entries []MirrorPrefillEntry `json:"entries"`
+}
+
+// MirrorPrefillEntry is one prefill list entry: its position, its source
+// type and the type's spec (for pypi a requirements text).
+type MirrorPrefillEntry struct {
+	Index int    `json:"index"`
+	Type  string `json:"type"`
+	Spec  string `json:"spec"`
+}
+
+// MirrorFill asks this server to take a prefill run's artifacts of one
+// source from the holder (and else from upstream when online).
+type MirrorFill struct {
+	RunID  string         `json:"run_id"`
+	Source string         `json:"source"`
+	Paths  []string       `json:"paths"`
+	Holder MirrorEndpoint `json:"holder"`
+}
+
+// MirrorCacheDelete asks this server to delete a source's store entries
+// below Prefix ("" = all of the source).
+type MirrorCacheDelete struct {
+	ID     string `json:"id"`
+	Source string `json:"source"`
+	Prefix string `json:"prefix"`
+}
+
+// MirrorClientSection is what an AI server's forwarder routes: the read key
+// it presents (sealed in the on-disk cache, never logged), whether
+// containers may reach it, and the profile's sources.
+type MirrorClientSection struct {
+	ReadKey         string              `json:"read_key"`
+	ContainerAccess bool                `json:"container_access"`
+	Sources         []MirrorRouteSource `json:"sources"`
 }
 
 // CopyGrant lets one copy job read a package's files from a storage server.
@@ -178,6 +299,127 @@ type PackageDelete struct {
 type Report struct {
 	Jobs    []JobReport    `json:"jobs"`
 	HFLists []HFListResult `json:"hf_lists,omitempty"`
+	Mirror  *MirrorReport  `json:"mirror,omitempty"`
+}
+
+// MirrorReport is the mirror's upward state: prefill runs, fills and cache
+// deletes still in the document (a terminal result is repeated until the
+// entry leaves it).
+type MirrorReport struct {
+	Prefill      []MirrorPrefillResult     `json:"prefill"`
+	Fills        []MirrorFillResult        `json:"fills"`
+	CacheDeletes []MirrorCacheDeleteResult `json:"cache_deletes"`
+}
+
+// MirrorPrefillResult is one prefill run's progress or outcome: State
+// "running", "done" or "failed" (Code says why a whole run failed), the
+// per-entry results and the artifacts it stored.
+type MirrorPrefillResult struct {
+	RunID     string                     `json:"run_id"`
+	State     string                     `json:"state"`
+	Code      string                     `json:"code,omitempty"`
+	Entries   []MirrorPrefillEntryResult `json:"entries"`
+	Artifacts []MirrorArtifacts          `json:"artifacts"`
+}
+
+// MirrorPrefillEntryResult is one prefill entry's outcome: State "ok" or
+// "failed", with a fixed English Message per Code (never a path).
+type MirrorPrefillEntryResult struct {
+	Index   int    `json:"index"`
+	State   string `json:"state"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// MirrorArtifacts are the paths (below the source) of one source a prefill
+// run stored, grouped by the server whose store took them.
+type MirrorArtifacts struct {
+	Source string `json:"source"`
+	// HolderServerID is the server whose store holds the paths; empty means
+	// the resolver itself (the gateway maps it to the resolver's id).
+	HolderServerID string   `json:"holder_server_id"`
+	Paths          []string `json:"paths"`
+}
+
+// Bounds of the prefill results in a report. A report travels as ONE frame of
+// at most gwapi.MaxWSFrameBytes (1 MiB), so a run's artifacts are capped at
+// MaxPrefillArtifactBytes JSON-encoded (the gateway fails a run over the same
+// bound, its maxMirrorPrefillPathBytes) and the prefill results of one report
+// at MaxPrefillReportBytes, which leaves the rest of the frame to jobs, fills
+// and deletes.
+const (
+	MaxPrefillArtifactBytes = 512 << 10
+	MaxPrefillReportBytes   = 640 << 10
+	// CodePrefillTooLarge fails a run whose artifacts exceed
+	// MaxPrefillArtifactBytes.
+	CodePrefillTooLarge = "mirror.prefill_too_large"
+)
+
+// BoundPrefillResult returns r unchanged while its encoded artifacts stay
+// within MaxPrefillArtifactBytes. Over the bound it returns r failed with
+// CodePrefillTooLarge and without artifacts; its entry results are kept
+// while they encode within the same bound, else dropped too. cut reports
+// that r was over the bound.
+func BoundPrefillResult(r MirrorPrefillResult) (bounded MirrorPrefillResult, cut bool) {
+	if encodedLen(r.Artifacts) <= MaxPrefillArtifactBytes {
+		return r, false
+	}
+	r.State, r.Code, r.Artifacts = "failed", CodePrefillTooLarge, []MirrorArtifacts{}
+	if encodedLen(r.Entries) > MaxPrefillArtifactBytes {
+		r.Entries = []MirrorPrefillEntryResult{}
+	}
+	return r, true
+}
+
+// BoundPrefillReport keeps the prefill results of one report, in order,
+// within MaxPrefillReportBytes encoded. A result that does not fit is
+// deferred: it is reported as a bare "running" result of its run (no code,
+// entries or artifacts, which the gateway reads as no change), and goes out
+// whole in a later report once the results before it left the document. The
+// first result always goes whole (BoundPrefillResult keeps it below the
+// budget).
+func BoundPrefillReport(list []MirrorPrefillResult) []MirrorPrefillResult {
+	out := make([]MirrorPrefillResult, 0, len(list))
+	left := MaxPrefillReportBytes
+	for i, r := range list {
+		n := encodedLen(r)
+		if i > 0 && n > left {
+			r = MirrorPrefillResult{RunID: r.RunID, State: "running", Entries: []MirrorPrefillEntryResult{}, Artifacts: []MirrorArtifacts{}}
+			n = encodedLen(r)
+		}
+		left -= n
+		out = append(out, r)
+	}
+	return out
+}
+
+// encodedLen is v's JSON length (the largest int when it cannot be encoded).
+func encodedLen(v any) int {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return math.MaxInt
+	}
+	return len(raw)
+}
+
+// MirrorFillResult is one fill's progress or outcome: paths done and failed
+// so far.
+type MirrorFillResult struct {
+	RunID  string `json:"run_id"`
+	Source string `json:"source"`
+	State  string `json:"state"`
+	Done   int    `json:"done"`
+	Failed int    `json:"failed"`
+	Code   string `json:"code,omitempty"`
+}
+
+// MirrorCacheDeleteResult is one cache delete's outcome: the entries and
+// bytes it removed.
+type MirrorCacheDeleteResult struct {
+	ID      string `json:"id"`
+	State   string `json:"state"`
+	Entries int    `json:"entries"`
+	Bytes   int64  `json:"bytes"`
 }
 
 // JobReport is one job's progress or outcome.
@@ -232,8 +474,8 @@ type Consumer interface {
 }
 
 // parseDocument decodes raw as a Document, tolerating unknown fields and
-// normalising the storage lists to non-nil so a re-marshalled document keeps
-// the contract's empty arrays.
+// normalising every list to non-nil so a re-marshalled document keeps the
+// contract's empty arrays.
 func parseDocument(raw []byte) (Document, error) {
 	var doc Document
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -245,12 +487,76 @@ func parseDocument(raw []byte) (Document, error) {
 		s.HFImports = orEmpty(s.HFImports)
 		s.Deletes = orEmpty(s.Deletes)
 		s.Grants = orEmpty(s.Grants)
+		normalizeMirrorServe(s.Mirror)
 	}
 	if t := doc.Target; t != nil {
 		t.Copies = orEmpty(t.Copies)
 		t.Deletes = orEmpty(t.Deletes)
 	}
+	if c := doc.Mirror; c != nil {
+		c.Sources = normalizeRouteSources(c.Sources)
+	}
 	return doc, nil
+}
+
+// normalizeMirrorServe sets every list and map of a storage mirror section
+// (nil tolerated) to non-nil, so a re-marshal writes [] and {} rather than
+// null.
+func normalizeMirrorServe(m *MirrorServeSection) {
+	if m == nil {
+		return
+	}
+	m.Sources = orEmpty(m.Sources)
+	for i := range m.Sources {
+		if m.Sources[i].Config == nil {
+			m.Sources[i].Config = map[string]string{}
+		}
+		m.Sources[i].RedirectHosts = orEmpty(m.Sources[i].RedirectHosts)
+	}
+	m.Keys = orEmpty(m.Keys)
+	for i := range m.Keys {
+		m.Keys[i].Sources = orEmpty(m.Keys[i].Sources)
+	}
+	m.Prefill = orEmpty(m.Prefill)
+	for i := range m.Prefill {
+		if m.Prefill[i].Target == nil {
+			m.Prefill[i].Target = map[string]string{}
+		}
+		m.Prefill[i].Sources = normalizeRouteSources(m.Prefill[i].Sources)
+		m.Prefill[i].Entries = orEmpty(m.Prefill[i].Entries)
+	}
+	m.Fills = orEmpty(m.Fills)
+	for i := range m.Fills {
+		m.Fills[i].Paths = orEmpty(m.Fills[i].Paths)
+	}
+	m.CacheDeletes = orEmpty(m.CacheDeletes)
+}
+
+// normalizeRouteSources returns l non-nil with every Endpoints list non-nil.
+func normalizeRouteSources(l []MirrorRouteSource) []MirrorRouteSource {
+	l = orEmpty(l)
+	for i := range l {
+		l[i].Endpoints = orEmpty(l[i].Endpoints)
+	}
+	return l
+}
+
+// normalizeMirrorReport sets every list of a mirror report (nil tolerated)
+// to non-nil.
+func normalizeMirrorReport(r *MirrorReport) {
+	if r == nil {
+		return
+	}
+	r.Prefill = orEmpty(r.Prefill)
+	for i := range r.Prefill {
+		r.Prefill[i].Entries = orEmpty(r.Prefill[i].Entries)
+		r.Prefill[i].Artifacts = orEmpty(r.Prefill[i].Artifacts)
+		for k := range r.Prefill[i].Artifacts {
+			r.Prefill[i].Artifacts[k].Paths = orEmpty(r.Prefill[i].Artifacts[k].Paths)
+		}
+	}
+	r.Fills = orEmpty(r.Fills)
+	r.CacheDeletes = orEmpty(r.CacheDeletes)
 }
 
 // orEmpty returns l, or an empty non-nil slice when l is nil, so it marshals

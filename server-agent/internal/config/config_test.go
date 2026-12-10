@@ -1530,6 +1530,11 @@ func TestGeneratedAgentConfigLoadsToDocumentedDefaults(t *testing.T) {
 	if cfg.InstallAllowScripts || cfg.InstallScriptTimeout != 2*time.Hour {
 		t.Errorf("InstallAllowScripts/InstallScriptTimeout = %v/%v, want false/2h", cfg.InstallAllowScripts, cfg.InstallScriptTimeout)
 	}
+	if cfg.MirrorConfigured() || cfg.MirrorAllowInternet || cfg.MirrorMaxBytes != 0 || cfg.MirrorToolUV != "" ||
+		cfg.MirrorClientEnabled() || cfg.MirrorClientPort != DefaultMirrorClientPort {
+		t.Errorf("mirror settings = dir %q internet %v max %d uv %q client %v port %d, want the defaults",
+			cfg.MirrorDir, cfg.MirrorAllowInternet, cfg.MirrorMaxBytes, cfg.MirrorToolUV, cfg.MirrorClient, cfg.MirrorClientPort)
+	}
 }
 
 // TestGeneratedAgentConfigFixtureHonoursAnExplicitRouterBind is the other half
@@ -2764,6 +2769,7 @@ func TestLedgerPathInsideInstallDirRejected(t *testing.T) {
 		"install_models_dir":   func(c *Config) { c.InstallModelsDir = p("state") },
 		"storage_binaries_dir": func(c *Config) { c.StorageBinariesDir = p() },
 		"storage_models_dir":   func(c *Config) { c.StorageModelsDir = p("state", "..", "state") },
+		"mirror_dir":           func(c *Config) { c.StorageModelsDir, c.MirrorDir = p("store"), p("state") },
 	}
 	for name, set := range refused {
 		c := base()
@@ -2974,5 +2980,182 @@ func TestWSLSettingsValidation(t *testing.T) {
 		if _, err := Load(append(base, flagForm), func(string) string { return "" }); err == nil {
 			t.Errorf("flag %s was accepted; the settings are file or environment only", flagForm)
 		}
+	}
+}
+
+// mirrorBase is a valid Config with a storage models dir, the baseline the
+// mirror validation tests change one setting of.
+func mirrorBase(t *testing.T) Config {
+	t.Helper()
+	return Config{
+		GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second,
+		Transport: TransportWebSocket, CertMode: CertModeOff, StorageModelsDir: filepath.Join(t.TempDir(), "models"),
+		StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		MirrorClientPort: DefaultMirrorClientPort,
+	}
+}
+
+// TestMirrorSettingsDefaults pins the six mirror settings: their defaults,
+// file values, env > file precedence, the two role predicates, the
+// storage_mirror disk kind, and that none has a flag form.
+func TestMirrorSettingsDefaults(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noEnv := func(string) string { return "" }
+
+	cfg, err := Load(base, noEnv)
+	if err != nil {
+		t.Fatalf("Load(defaults): %v", err)
+	}
+	if cfg.MirrorDir != "" || cfg.MirrorAllowInternet || cfg.MirrorMaxBytes != 0 || cfg.MirrorToolUV != "" ||
+		cfg.MirrorClient || cfg.MirrorClientPort != 7480 {
+		t.Errorf("defaults = dir %q internet %v max %d uv %q client %v port %d, want \"\" false 0 \"\" false 7480",
+			cfg.MirrorDir, cfg.MirrorAllowInternet, cfg.MirrorMaxBytes, cfg.MirrorToolUV, cfg.MirrorClient, cfg.MirrorClientPort)
+	}
+	if cfg.MirrorConfigured() || cfg.MirrorClientEnabled() {
+		t.Errorf("MirrorConfigured/MirrorClientEnabled = %v/%v with nothing set, want false/false", cfg.MirrorConfigured(), cfg.MirrorClientEnabled())
+	}
+
+	root := t.TempDir()
+	sm, mirror, uv := filepath.Join(root, "sm"), filepath.Join(root, "mirror"), filepath.Join(root, "bin", "uv")
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","storage_models_dir":`+strconv.Quote(sm)+
+		`,"mirror_dir":`+strconv.Quote(mirror)+`,"mirror_allow_internet":true,"mirror_max_bytes":10737418240`+
+		`,"mirror_tool_uv":`+strconv.Quote(uv)+`,"mirror_client":true,"mirror_client_port":7500}`)
+	cfg, err = Load([]string{"-config", path}, noEnv)
+	if err != nil {
+		t.Fatalf("Load(file): %v", err)
+	}
+	if cfg.MirrorDir != mirror || !cfg.MirrorAllowInternet || cfg.MirrorMaxBytes != 10<<30 || cfg.MirrorToolUV != uv ||
+		!cfg.MirrorClient || cfg.MirrorClientPort != 7500 {
+		t.Errorf("file = dir %q internet %v max %d uv %q client %v port %d",
+			cfg.MirrorDir, cfg.MirrorAllowInternet, cfg.MirrorMaxBytes, cfg.MirrorToolUV, cfg.MirrorClient, cfg.MirrorClientPort)
+	}
+	if !cfg.MirrorConfigured() || !cfg.MirrorClientEnabled() {
+		t.Errorf("MirrorConfigured/MirrorClientEnabled = %v/%v, want true/true", cfg.MirrorConfigured(), cfg.MirrorClientEnabled())
+	}
+	if dirs := cfg.DiskDirs(); !slices.Contains(dirs, DiskDir{Kind: "storage_mirror", Path: mirror}) {
+		t.Errorf("DiskDirs() = %v, want a storage_mirror entry for the mirror dir", dirs)
+	}
+
+	envMirror := filepath.Join(root, "env-mirror")
+	env := map[string]string{
+		"OP_AGENT_MIRROR_DIR":            " " + envMirror + " ",
+		"OP_AGENT_MIRROR_ALLOW_INTERNET": "false",
+		"OP_AGENT_MIRROR_MAX_BYTES":      "1024",
+		"OP_AGENT_MIRROR_TOOL_UV":        "",
+		"OP_AGENT_MIRROR_CLIENT":         "0",
+		"OP_AGENT_MIRROR_CLIENT_PORT":    "65535",
+	}
+	cfg, err = Load([]string{"-config", path}, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load(env): %v", err)
+	}
+	if cfg.MirrorDir != envMirror || cfg.MirrorAllowInternet || cfg.MirrorMaxBytes != 1024 || cfg.MirrorToolUV != uv ||
+		cfg.MirrorClient || cfg.MirrorClientPort != 65535 {
+		t.Errorf("env over file = dir %q internet %v max %d uv %q client %v port %d",
+			cfg.MirrorDir, cfg.MirrorAllowInternet, cfg.MirrorMaxBytes, cfg.MirrorToolUV, cfg.MirrorClient, cfg.MirrorClientPort)
+	}
+	// A malformed env value falls through to the file (resolveOptInt64).
+	env["OP_AGENT_MIRROR_MAX_BYTES"] = "lots"
+	if cfg, err = Load([]string{"-config", path}, func(k string) string { return env[k] }); err != nil || cfg.MirrorMaxBytes != 10<<30 {
+		t.Errorf("malformed env max bytes = %d (err %v), want the file value", cfg.MirrorMaxBytes, err)
+	}
+	// A negative cap is refused.
+	if _, err := Load(base, func(k string) string {
+		return map[string]string{"OP_AGENT_MIRROR_MAX_BYTES": "-1"}[k]
+	}); err == nil || !strings.Contains(err.Error(), "mirror_max_bytes") {
+		t.Errorf("mirror_max_bytes -1: err = %v, want an error naming the setting", err)
+	}
+	for _, flagForm := range []string{"-mirror-dir=/x", "-mirror-allow-internet", "-mirror-max-bytes=1", "-mirror-tool-uv=/x", "-mirror-client", "-mirror-client-port=7480"} {
+		if _, err := Load(append(base, flagForm), noEnv); err == nil {
+			t.Errorf("flag %s was accepted; the mirror settings are file or environment only", flagForm)
+		}
+	}
+}
+
+func TestMirrorDirRequiresStorageDir(t *testing.T) {
+	c := mirrorBase(t)
+	c.StorageModelsDir = ""
+	c.MirrorDir = filepath.Join(t.TempDir(), "mirror")
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "mirror_dir") {
+		t.Errorf("mirror_dir without a storage dir: Validate() = %v, want an error naming mirror_dir", err)
+	}
+	c.StorageBinariesDir = filepath.Join(t.TempDir(), "bin")
+	if err := c.Validate(); err != nil {
+		t.Errorf("mirror_dir with a storage binaries dir: Validate() = %v", err)
+	}
+	c = mirrorBase(t)
+	c.MirrorDir = "rel/mirror"
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "mirror_dir") {
+		t.Errorf("relative mirror_dir: Validate() = %v, want an error naming mirror_dir", err)
+	}
+}
+
+func TestMirrorDirOverlapRefused(t *testing.T) {
+	root := t.TempDir()
+	p := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	refused := map[string]struct {
+		set func(*Config)
+		key string
+	}{
+		"equals storage models":    {func(c *Config) { c.StorageModelsDir, c.MirrorDir = p("s"), p("s") }, "storage_models_dir"},
+		"inside storage models":    {func(c *Config) { c.StorageModelsDir, c.MirrorDir = p("s"), p("s", "mirror") }, "storage_models_dir"},
+		"holds storage binaries":   {func(c *Config) { c.StorageBinariesDir, c.MirrorDir = p("m", "bin"), p("m") }, "storage_binaries_dir"},
+		"equals install binaries":  {func(c *Config) { c.InstallBinariesDir, c.MirrorDir = p("i"), p("i") }, "install_binaries_dir"},
+		"inside install models":    {func(c *Config) { c.InstallModelsDir, c.MirrorDir = p("i"), p("i", "m") }, "install_models_dir"},
+		"holds install models dir": {func(c *Config) { c.InstallModelsDir, c.MirrorDir = p("m", "im"), p("m") }, "install_models_dir"},
+	}
+	for name, tc := range refused {
+		c := mirrorBase(t)
+		tc.set(&c)
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "mirror_dir") || !strings.Contains(err.Error(), tc.key) {
+			t.Errorf("%s: Validate() = %v, want an error naming mirror_dir and %s", name, err, tc.key)
+		}
+	}
+	c := mirrorBase(t)
+	c.StorageModelsDir, c.MirrorDir = p("models"), p("models-mirror")
+	if err := c.Validate(); err != nil {
+		t.Errorf("sibling with a shared prefix: Validate() = %v", err)
+	}
+}
+
+func TestMirrorClientPortRange(t *testing.T) {
+	for port, ok := range map[int]bool{1023: false, 1024: true, 7480: true, 65535: true, 65536: false, -1: false} {
+		c := mirrorBase(t)
+		c.MirrorClient = true
+		c.MirrorClientPort = port
+		err := c.Validate()
+		if ok && err != nil {
+			t.Errorf("port %d: Validate() = %v, want ok", port, err)
+		}
+		if !ok && (err == nil || !strings.Contains(err.Error(), "mirror_client_port")) {
+			t.Errorf("port %d: Validate() = %v, want an error naming mirror_client_port", port, err)
+		}
+	}
+	// The range holds without mirror_client too (Load defaults an absent
+	// value), and an explicit 0 is refused like the storage port.
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	for _, v := range []string{"0", "80"} {
+		if _, err := Load(base, func(k string) string {
+			return map[string]string{"OP_AGENT_MIRROR_CLIENT_PORT": v}[k]
+		}); err == nil || !strings.Contains(err.Error(), "mirror_client_port") {
+			t.Errorf("env port %s: err = %v, want an error naming mirror_client_port", v, err)
+		}
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","mirror_client_port":0}`)
+	if _, err := Load([]string{"-config", path}, func(string) string { return "" }); err == nil || !strings.Contains(err.Error(), "mirror_client_port") {
+		t.Errorf("file port 0: err = %v, want an error naming mirror_client_port", err)
+	}
+}
+
+func TestMirrorToolUVMustBeAbsolute(t *testing.T) {
+	c := mirrorBase(t)
+	c.MirrorToolUV = "bin/uv"
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "mirror_tool_uv") {
+		t.Errorf("relative mirror_tool_uv: Validate() = %v, want an error naming mirror_tool_uv", err)
+	}
+	c.MirrorToolUV = filepath.Join(t.TempDir(), "uv")
+	if err := c.Validate(); err != nil {
+		t.Errorf("absolute mirror_tool_uv: Validate() = %v", err)
 	}
 }

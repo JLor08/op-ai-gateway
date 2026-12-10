@@ -565,7 +565,18 @@ import (
 // 0.29.0) and listed in Sample.Install.Targets beside the native target.
 // This is the ONE bump for the whole branch; later commits on it do not bump
 // again.
-const Version = "0.29.0"
+//
+// 0.29.0 -> 0.30.0 is the single bump for the storage mirror. MINOR: the
+// agent gains the optional settings mirror_dir, mirror_allow_internet,
+// mirror_max_bytes and mirror_tool_uv (a storage server's mirror) and
+// mirror_client, mirror_client_port (an AI server's forwarder), file or
+// environment only; the transfer document gains storage.mirror and a
+// top-level mirror section, the report a mirror part. It declares
+// mirror_serve and mirror_client (Since 0.30.0) -- each only while its role
+// is configured -- reports Sample.Mirror and Sample.MirrorClient, and the
+// disk telemetry kind storage_mirror. This is the ONE bump for the whole
+// branch; later commits on it do not bump again.
+const Version = "0.30.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
@@ -797,6 +808,15 @@ type installHook interface {
 	Caps() *sample.InstallCaps
 	PendingInstalledPackages() (*[]sample.InstalledPackage, func())
 	ResendInstalledPackages()
+}
+
+// mirrorHook is the optional mirror: the storage-side serving capabilities
+// and the AI-side client capabilities, each nil while its role is absent.
+// Sample.Mirror and Sample.MirrorClient travel only while their role is also
+// configured (config.MirrorConfigured, config.MirrorClientEnabled).
+type mirrorHook interface {
+	MirrorCaps() *sample.MirrorCaps
+	MirrorClientCaps() *sample.MirrorClientCaps
 }
 
 // transferWaker is the optional interface a poster may implement to deliver
@@ -1118,9 +1138,15 @@ type Agent struct {
 	transfers      transferDriver
 	storage        storageHook
 	install        installHook
+	mirror         mirrorHook
 	transferWake   <-chan json.RawMessage
 	transferPoster transferReportPoster
 	transferSync   runtimeSyncState
+	// transferWG counts the transfer sync goroutine, so Run returns only once
+	// no Sync (and so no consumer Apply) is in flight: main closes the
+	// consumers right after Run. Add runs on Run's goroutine only (every
+	// triggerTransferSync call is Run's), never concurrently with the Wait.
+	transferWG sync.WaitGroup
 	// runtimeReportResender is the optional periodic file-mode-report
 	// resend hook derived from runtimeDriver (see the interface doc above);
 	// nil when there is no driver, or the driver does not implement it.
@@ -1251,7 +1277,11 @@ type Deps struct {
 	ProxyDriver   certProxyDriver
 	RuntimeDriver runtimeDriver
 	// Transfers is the storage-transfer hook (nil = feature absent; assign only
-	// a proven-non-nil value). Its gate is Agent.TransferGate.
+	// a proven-non-nil value). Its gate is Agent.TransferGate. main builds it
+	// whenever a consumer runs -- the storage server, the installer, the
+	// mirror service or the mirror client -- so its poll, push and report run
+	// for storage_role, storage_target, mirror_serve and mirror_client agents
+	// alike.
 	Transfers transferDriver
 	// Storage is the storage-server role (nil = absent; assign only a
 	// proven-non-nil value).
@@ -1259,6 +1289,9 @@ type Deps struct {
 	// Install is the copy-target role (nil = absent, e.g. the installer
 	// failed to open its dirs; assign only a proven-non-nil value).
 	Install installHook
+	// Mirror reports the mirror's serving and client capabilities (nil =
+	// absent; assign only a proven-non-nil value).
+	Mirror mirrorHook
 	// InstalledBinaries adds the install ledger's entry points to the
 	// binary inventory (verified before any probe). main sets it exactly when
 	// it sets the local policy's InstalledBinaries: the operator's
@@ -1382,6 +1415,7 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 	a.transfers = d.Transfers
 	a.storage = d.Storage
 	a.install = d.Install
+	a.mirror = d.Mirror
 	a.certReloaders = d.CertReloaders
 	if w, ok := d.Poster.(transferWaker); ok && d.Transfers != nil {
 		a.transferWake = w.TransferUpdates()
@@ -1426,8 +1460,13 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 // resolver goroutines when it shuts down.
 const observerShutdownWait = 5 * time.Second
 
-// waitBounded waits for wg, giving up after d.
-func waitBounded(wg *sync.WaitGroup, d time.Duration) {
+// transferShutdownWait bounds how long Run waits for a transfer sync in
+// flight when it shuts down: Sync's fetch ends with the context, so only a
+// consumer's Apply can hold it. A variable so a test can shorten it.
+var transferShutdownWait = 10 * time.Second
+
+// waitBounded waits for wg, giving up after d with a warning naming what.
+func waitBounded(wg *sync.WaitGroup, d time.Duration, what string) {
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -1436,7 +1475,7 @@ func waitBounded(wg *sync.WaitGroup, d time.Duration) {
 	select {
 	case <-done:
 	case <-time.After(d):
-		slog.Warn("agent: rpc observer goroutines still running at shutdown")
+		slog.Warn("agent: " + what + " still running at shutdown")
 	}
 }
 
@@ -1449,6 +1488,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	// The relays close with the run: every session ends and every hold the
 	// relay reported is released while the runtime is still there to hear it.
 	defer a.relays.close()
+	// A transfer sync in flight finishes (bounded) before Run returns, so the
+	// consumers main closes after Run see no Apply racing their Close.
+	defer waitBounded(&a.transferWG, transferShutdownWait, "transfer sync")
 	if a.rpcObs != nil {
 		// The observer and the head resolver reach into the relays and the
 		// runtime, so Run waits (bounded: a wedged connection listing must not
@@ -1466,7 +1508,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}()
 		defer func() {
 			stopObs()
-			waitBounded(&obsWG, observerShutdownWait)
+			waitBounded(&obsWG, observerShutdownWait, "rpc observer goroutines")
 		}()
 	}
 	if a.binaries != nil {
@@ -1744,7 +1786,11 @@ func (a *Agent) triggerTransferSync(ctx context.Context, data json.RawMessage) {
 	}
 	s.running = true
 	s.mu.Unlock()
-	go a.runTransferSyncs(ctx, data)
+	a.transferWG.Add(1)
+	go func() {
+		defer a.transferWG.Done()
+		a.runTransferSyncs(ctx, data)
+	}()
 }
 
 // runTransferSyncs is runRuntimeSyncs for the transfer driver, including the
@@ -3073,7 +3119,7 @@ func (a *Agent) collectOnce(ctx context.Context) {
 		// binary can do so the gateway can gate agent-only behavior (e.g.
 		// runtime_manager) on name equality instead of guessing from
 		// AgentVersion.
-		Capabilities: capabilitiesJSON(),
+		Capabilities: capabilitiesJSON(a.cfg),
 	}
 	if a.host != nil {
 		cctx, cancel := context.WithTimeout(ctx, collectTimeout)
@@ -3360,6 +3406,14 @@ func (a *Agent) collectOnce(ctx context.Context) {
 	if a.install != nil && a.cfg.InstallConfigured() {
 		s.Install = a.install.Caps()
 		s.InstalledPackages, installedDelivered = a.install.PendingInstalledPackages()
+	}
+	if a.mirror != nil {
+		if a.cfg.MirrorConfigured() {
+			s.Mirror = a.mirror.MirrorCaps()
+		}
+		if a.cfg.MirrorClientEnabled() {
+			s.MirrorClient = a.mirror.MirrorClientCaps()
+		}
 	}
 	ifaceDelivered := func() { /* no interface list is attached, so there is no delivery to record */ }
 	if a.netifCollector != nil && a.ifaces != nil {

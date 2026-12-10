@@ -179,3 +179,70 @@ func TestTransferGateConcurrentWithCollectCycle(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// blockingTransferDriver's Sync blocks until release is closed.
+type blockingTransferDriver struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingTransferDriver) Sync(context.Context, json.RawMessage) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+}
+
+func (b *blockingTransferDriver) Report() (json.RawMessage, bool) { return nil, false }
+
+// TestRunWaitsForTheTransferSyncInFlight: Run returns only after a Sync in
+// flight (a consumer's Apply) has finished, so main's Close of the consumers
+// never races it; the wait is bounded.
+func TestRunWaitsForTheTransferSyncInFlight(t *testing.T) {
+	drv := &blockingTransferDriver{entered: make(chan struct{}), release: make(chan struct{})}
+	cfg := config.Config{Interval: time.Hour, SystemReportInterval: time.Hour}
+	a := NewFromDeps(cfg, Deps{Poster: &capturePoster{}, Transfers: drv})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = a.Run(ctx)
+	}()
+	<-drv.entered
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("Run returned while a transfer sync was in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(drv.release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after the sync finished")
+	}
+}
+
+// TestRunTransferShutdownWaitIsBounded: a Sync that never returns holds Run
+// at most transferShutdownWait.
+func TestRunTransferShutdownWaitIsBounded(t *testing.T) {
+	old := transferShutdownWait
+	transferShutdownWait = 50 * time.Millisecond
+	defer func() { transferShutdownWait = old }()
+	drv := &blockingTransferDriver{entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(drv.release)
+	cfg := config.Config{Interval: time.Hour, SystemReportInterval: time.Hour}
+	a := NewFromDeps(cfg, Deps{Poster: &capturePoster{}, Transfers: drv})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = a.Run(ctx)
+	}()
+	<-drv.entered
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run waited past transferShutdownWait")
+	}
+}

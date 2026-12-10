@@ -130,7 +130,7 @@ func (e uploadRelayEnv) setCaps(t *testing.T, port int, tls bool) {
 	t.Helper()
 	caps, _ := json.Marshal(portal.StorageCaps{ModelsDir: true, ListenPort: port, Listening: true, TLS: tls})
 	s := string(caps)
-	if err := e.srv.Routes.UpsertTransferCapabilities(context.Background(), e.storageServer, &s, nil, time.Now().UTC()); err != nil {
+	if err := e.srv.Routes.UpsertTransferCapabilities(context.Background(), e.storageServer, &s, nil, nil, nil, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 }

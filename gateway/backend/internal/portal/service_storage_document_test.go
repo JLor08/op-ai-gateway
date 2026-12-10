@@ -277,7 +277,7 @@ func TestRecordTransferCapabilitiesWritesOnlyOnChange(t *testing.T) {
 	e := newStorageDocEnv(t)
 	ctx := context.Background()
 	first := `{"binaries_dir":true,"models_dir":false,"listen_port":8443}`
-	if err := e.svc.RecordTransferCapabilities(ctx, "srv_s", &first, nil); err != nil {
+	if err := e.svc.RecordTransferCapabilities(ctx, "srv_s", &first, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	caps, ok, _ := e.routes.TransferCapabilities(ctx, "srv_s")
@@ -288,17 +288,17 @@ func TestRecordTransferCapabilitiesWritesOnlyOnChange(t *testing.T) {
 	// Unchanged: no write (UpdatedAt stays) even though the clock is the same;
 	// prove it by tampering with the row and seeing it left alone.
 	tampered := `{"tampered":true}`
-	if err := e.routes.UpsertTransferCapabilities(ctx, "srv_s", &tampered, nil, at); err != nil {
+	if err := e.routes.UpsertTransferCapabilities(ctx, "srv_s", &tampered, nil, nil, nil, at); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.svc.RecordTransferCapabilities(ctx, "srv_s", &first, nil); err != nil {
+	if err := e.svc.RecordTransferCapabilities(ctx, "srv_s", &first, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if caps, _, _ = e.routes.TransferCapabilities(ctx, "srv_s"); caps.StorageJSON != tampered {
 		t.Fatal("an unchanged document was written again")
 	}
 	second := `{"binaries_dir":true,"models_dir":true,"listen_port":8443}`
-	if err := e.svc.RecordTransferCapabilities(ctx, "srv_s", &second, nil); err != nil {
+	if err := e.svc.RecordTransferCapabilities(ctx, "srv_s", &second, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if caps, _, _ = e.routes.TransferCapabilities(ctx, "srv_s"); caps.StorageJSON != second {
@@ -311,7 +311,7 @@ func TestStorageStatusEffective(t *testing.T) {
 	ctx := context.Background()
 	srv, _ := e.routes.AIServerByID(ctx, "srv_s")
 	caps := `{"binaries_dir":true,"models_dir":false,"listen_port":8443,"listening":true,"tls":true,"hf_token_configured":true,"max_concurrent_transfers":3,"max_transfer_mbps":50}`
-	if err := e.routes.UpsertTransferCapabilities(ctx, "srv_s", &caps, nil, storageDocNow); err != nil {
+	if err := e.routes.UpsertTransferCapabilities(ctx, "srv_s", &caps, nil, nil, nil, storageDocNow); err != nil {
 		t.Fatal(err)
 	}
 	// Not declared: not effective.
@@ -325,7 +325,7 @@ func TestStorageStatusEffective(t *testing.T) {
 	}
 	// Neither directory: not effective.
 	none := `{"binaries_dir":false,"models_dir":false}`
-	_ = e.routes.UpsertTransferCapabilities(ctx, "srv_s", &none, nil, storageDocNow)
+	_ = e.routes.UpsertTransferCapabilities(ctx, "srv_s", &none, nil, nil, nil, storageDocNow)
 	if st := e.svc.storageStatus(ctx, srv); st.Effective {
 		t.Fatalf("no dirs = %+v", st)
 	}
@@ -487,7 +487,7 @@ func TestStorageTargetStatus(t *testing.T) {
 		t.Fatalf("no report = %+v", st)
 	}
 	install := `{"binaries_dir":false,"models_dir":true,"max_concurrent_transfers":4}`
-	if err := e.svc.RecordTransferCapabilities(ctx, "srv_t", nil, &install); err != nil {
+	if err := e.svc.RecordTransferCapabilities(ctx, "srv_t", nil, &install, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Reported but not declared.
@@ -500,7 +500,7 @@ func TestStorageTargetStatus(t *testing.T) {
 	}
 	// A storage-only report leaves the install half alone.
 	storage := `{"binaries_dir":true,"models_dir":false,"listen_port":8443}`
-	if err := e.svc.RecordTransferCapabilities(ctx, "srv_t", &storage, nil); err != nil {
+	if err := e.svc.RecordTransferCapabilities(ctx, "srv_t", &storage, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if st := e.svc.storageTargetStatus(ctx, srv); st.MaxConcurrentTransfers != 4 {
@@ -526,7 +526,7 @@ func TestRecordTransferCapabilitiesDedupsPerBlock(t *testing.T) {
 	in := `{"binaries_dir":false,"models_dir":true,"max_concurrent_transfers":4}`
 	rec := func(a, b *string) {
 		t.Helper()
-		if err := e.svc.RecordTransferCapabilities(ctx, "srv_s", a, b); err != nil {
+		if err := e.svc.RecordTransferCapabilities(ctx, "srv_s", a, b, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -534,7 +534,7 @@ func TestRecordTransferCapabilitiesDedupsPerBlock(t *testing.T) {
 	tamper := func() {
 		t.Helper()
 		x, y := `{"t":1}`, `{"t":2}`
-		_ = e.routes.UpsertTransferCapabilities(ctx, "srv_s", &x, &y, storageDocNow)
+		_ = e.routes.UpsertTransferCapabilities(ctx, "srv_s", &x, &y, nil, nil, storageDocNow)
 	}
 	wrote := func() bool {
 		c, _, _ := e.routes.TransferCapabilities(ctx, "srv_s")
@@ -1087,14 +1087,14 @@ func TestCapabilityChangePushesCopyCounterparts(t *testing.T) {
 	copyJobOf(t, f, "spk_c", f.ai.ID)
 	f.changed = nil
 	s := `{"binaries_dir":true,"models_dir":true,"listen_port":7443,"listening":true,"max_concurrent_transfers":9}`
-	if err := f.e.svc.RecordTransferCapabilities(f.e.ctx, f.st.ID, &s, nil); err != nil {
+	if err := f.e.svc.RecordTransferCapabilities(f.e.ctx, f.st.ID, &s, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(f.changed, f.st.ID) || !slices.Contains(f.changed, f.ai.ID) {
 		t.Fatalf("pushed = %v", f.changed)
 	}
 	f.changed = nil
-	if err := f.e.svc.RecordTransferCapabilities(f.e.ctx, f.st.ID, &s, nil); err != nil || len(f.changed) != 0 {
+	if err := f.e.svc.RecordTransferCapabilities(f.e.ctx, f.st.ID, &s, nil, nil, nil); err != nil || len(f.changed) != 0 {
 		t.Fatalf("an unchanged report pushed: %v, %v", f.changed, err)
 	}
 }

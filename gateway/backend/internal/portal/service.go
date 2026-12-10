@@ -309,6 +309,57 @@ var (
 	ErrVendorAccountCredentialUnreadable = errors.New("vendor_account.credential_unreadable")
 )
 
+// Storage mirror sentinels (service_mirror.go). Each carries its API error
+// code; a wrapped one adds the offending field for logs.
+var (
+	// ErrMirrorNotFound is an unknown mirror source or profile addressed by
+	// its id, or a server without a mirror key to rotate. A reference to an
+	// unknown source or profile inside a request body is
+	// ErrMirrorConfigInvalid instead.
+	ErrMirrorNotFound = errors.New("mirror.not_found")
+	// ErrMirrorNameTaken is a source or profile name another one holds.
+	ErrMirrorNameTaken = errors.New("mirror.name_taken")
+	// ErrMirrorNameInvalid is a source name outside ^[a-z0-9][a-z0-9-]{0,31}$
+	// or a reserved one (v1, r, files), or a blank or overlong profile name.
+	ErrMirrorNameInvalid = errors.New("mirror.name_invalid")
+	// ErrMirrorTypeUnknown is a source type no mirror_serve agent reports.
+	ErrMirrorTypeUnknown = errors.New("mirror.type_unknown")
+	// ErrMirrorConfigInvalid is a source config, redirect host, variant
+	// group, storage setting, credential env name or prefill entry that
+	// fails its check, or a request body referencing a source or profile
+	// that does not exist (the message names it).
+	ErrMirrorConfigInvalid = errors.New("mirror.config_invalid")
+	// ErrMirrorProfileConflict is a profile holding a source twice or two
+	// sources of one variant group.
+	ErrMirrorProfileConflict = errors.New("mirror.profile_conflict")
+	// ErrMirrorProfilePrimary is a profile with pypi sources and not exactly
+	// one of them flagged primary, or a primary flag on another type.
+	ErrMirrorProfilePrimary = errors.New("mirror.profile_primary")
+	// ErrMirrorProfileTargetInvalid is a target that fails the target fields
+	// of the profile's source types.
+	ErrMirrorProfileTargetInvalid = errors.New("mirror.profile_target_invalid")
+	// ErrMirrorSourceInUse is a delete of a source a profile or a storage
+	// server references.
+	ErrMirrorSourceInUse = errors.New("mirror.source_in_use")
+	// ErrMirrorProfileInUse is a delete of a profile assigned to a server.
+	ErrMirrorProfileInUse = errors.New("mirror.profile_in_use")
+	// ErrMirrorSecretKeyRequired is a read key that cannot be sealed: a disk
+	// store without an encryption key.
+	ErrMirrorSecretKeyRequired = errors.New("mirror.secret_key_required")
+	// ErrMirrorNotAIServer is a profile assignment on a server without the
+	// ai role.
+	ErrMirrorNotAIServer = errors.New("mirror.not_ai_server")
+	// ErrMirrorNotStorageServer is mirror settings on a server without the
+	// storage role.
+	ErrMirrorNotStorageServer = errors.New("mirror.not_storage_server")
+	// ErrMirrorPrefillRunning is a prefill start for a profile that already
+	// has a queued, resolving or filling run.
+	ErrMirrorPrefillRunning = errors.New("mirror.prefill_running")
+	// ErrMirrorNoResolver is a prefill start for a profile no storage server
+	// can resolve (chooseMirrorResolver).
+	ErrMirrorNoResolver = errors.New("mirror.no_resolver")
+)
+
 // ChatSessionTokenID is the sentinel id of the synthetic, non-deletable
 // ChatSession row prepended to ListTokens. It represents token-less session
 // chat and carries the user's profile chat flags; it is never a real token, so
@@ -980,6 +1031,9 @@ type Service struct {
 	transferChanged func(serverID string)
 	// storage is the volatile storage-role state (service_storage_document.go).
 	storage storageRuntime
+	// mirror is the storage mirror's write lock and its in-memory agent
+	// capabilities (service_mirror.go).
+	mirror mirrorRuntime
 	// benchmarkReserved answers "is a benchmark run holding this server right
 	// now" (see SetBenchmarkReservationHook). nil-safe: read only through
 	// serverIsBenchmarking (service_runtime.go), where nil means no.
@@ -5107,8 +5161,20 @@ func (s *Service) DeleteServer(ctx context.Context, principal auth.Token, id str
 			}
 		}
 	}
+	// The servers routing to its mirror, and those whose key grants name its
+	// keys, are read before its mirror settings go with the row (ruling
+	// R-T13d).
+	mirrorDependents := s.mirrorDeleteDependents(ctx, server.ID)
 	if err := s.routes.DeleteAIServer(ctx, server.ID); err != nil {
 		return false, err
+	}
+	// Its prefill work ends at once (a run it resolved, the fills it was to
+	// take), and the documents routing to it drop its endpoint. Deletion is
+	// not refused, as with copies.
+	s.reconcileMirrorPrefill(ctx)
+	s.reconcileMirrorPoliciesAsync()
+	for _, sid := range mirrorDependents {
+		s.transferDocumentChanged(sid)
 	}
 	for _, sid := range clusterServers {
 		if sid != server.ID {

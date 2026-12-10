@@ -16,8 +16,9 @@
 //  2. TestForbiddenEdges asserts specific import directions/leaf
 //     properties that must never exist, independent of the allowlist
 //     above -- these encode the load-bearing parts of the architecture
-//     (mainly: gwapi, certfiles and wslentry are stdlib-only
-//     transport/cert-path/entry-grammar contracts, and
+//     (mainly: gwapi, certfiles, wslentry and mirror/clientcfg are
+//     stdlib-only transport/cert-path/entry-grammar/mirror-client
+//     contracts, and
 //     trust/proxy/certinstall must not depend on each other).
 package archtest
 
@@ -57,8 +58,16 @@ var allowedDeps = map[string][]string{
 		"internal/hostpower",
 		"internal/install",
 		"internal/installhelper",
+		"internal/mirror",
+		"internal/mirror/clientcfg",
+		"internal/mirror/forward",
+		"internal/mirror/prefill",
+		"internal/mirror/pypi",
+		"internal/mirror/serve",
+		"internal/mirrorsetup",
 		"internal/proxy",
 		"internal/runtime",
+		"internal/sample",
 		"internal/storage",
 		"internal/transfer",
 		"internal/trust",
@@ -104,6 +113,7 @@ var allowedDeps = map[string][]string{
 	},
 	"internal/install": {
 		"internal/diskspace",
+		"internal/mirror/clientcfg",
 		"internal/pkgfmt",
 		"internal/resumable",
 		"internal/sample",
@@ -113,14 +123,44 @@ var allowedDeps = map[string][]string{
 	"internal/installhelper": {
 		"internal/diskspace",
 		"internal/install",
+		"internal/mirror/clientcfg",
 		"internal/pkgfmt",
 	},
-	"internal/pkgfmt":    {},
-	"internal/resumable": {},
-	"internal/rpcrelay":  {},
+	"internal/mirror": {
+		"internal/mirror/store",
+		"internal/sample",
+	},
+	"internal/mirror/clientcfg": {},
+	"internal/mirror/forward": {
+		"internal/mirror/clientcfg",
+		"internal/sample",
+		"internal/transfer",
+	},
+	"internal/mirror/prefill": {
+		"internal/mirror",
+		"internal/mirror/pypi",
+		"internal/transfer",
+	},
+	"internal/mirror/pypi": {
+		"internal/mirror",
+		"internal/mirror/store",
+		"internal/sample",
+	},
+	"internal/mirror/serve": {
+		"internal/mirror",
+		"internal/mirror/store",
+		"internal/sample",
+		"internal/transfer",
+	},
+	"internal/mirror/store": {},
+	"internal/mirrorsetup":  {"internal/mirror/clientcfg"},
+	"internal/pkgfmt":       {},
+	"internal/resumable":    {},
+	"internal/rpcrelay":     {},
 	"internal/runtime": {
 		"internal/cacheseal",
 		"internal/gwapi",
+		"internal/mirror/clientcfg",
 		"internal/pkgfmt",
 		"internal/wslentry",
 	},
@@ -201,14 +241,16 @@ func TestForbiddenEdges(t *testing.T) {
 	pkgs := loadPackages(t)
 	graph := loadInternalGraph(t)
 
-	t.Run("gwapi, certfiles and wslentry are stdlib-only leaves", func(t *testing.T) {
+	t.Run("gwapi, certfiles, wslentry and mirror/clientcfg are stdlib-only leaves", func(t *testing.T) {
 		// internal/gwapi is the agent<->gateway transport contract and
 		// internal/certfiles is the shared cert-path leaf, and
 		// internal/wslentry is the wsl:// allowlist-entry grammar (config must
-		// not import the runtime to read it); all must stay free of any dependency (module-internal or third-party) so every
+		// not import the runtime to read it), and internal/mirror/clientcfg
+		// is the mirror client environment and config files the installer,
+		// the install helper and the runtime share; all must stay free of any dependency (module-internal or third-party) so every
 		// other package can depend on them without dragging anything else
 		// in.
-		for _, pkg := range []string{"internal/gwapi", "internal/certfiles", "internal/wslentry"} {
+		for _, pkg := range []string{"internal/gwapi", "internal/certfiles", "internal/wslentry", "internal/mirror/clientcfg"} {
 			info, ok := pkgs[pkg]
 			if !ok {
 				t.Fatalf("package %q not found in loaded packages", pkg)

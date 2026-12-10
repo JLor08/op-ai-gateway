@@ -49,6 +49,15 @@ const AgentFeatureInstallScripts = "install_scripts"
 // only to it.
 const AgentFeatureInstallWSLTargets = "install_wsl_targets"
 
+// AgentFeatureMirrorServe is the feature a storage agent declares when it can
+// serve the storage mirror (mirror_dir configured); its reported source-type
+// descriptors count only while it declares it.
+const AgentFeatureMirrorServe = "mirror_serve"
+
+// AgentFeatureMirrorClient is the feature an agent declares when it can run
+// the mirror forwarder (mirror_client on).
+const AgentFeatureMirrorClient = "mirror_client"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent
@@ -110,6 +119,9 @@ type AgentTransferDocumentDTO struct {
 	ETag    string                  `json:"etag"`
 	Storage *AgentStorageSectionDTO `json:"storage,omitempty"`
 	Target  *AgentTargetSectionDTO  `json:"target,omitempty"`
+	// Mirror is the mirror client's section (mirrorClientSection): present
+	// only for an AI server that declared mirror_client and has a profile.
+	Mirror *AgentMirrorClientSectionDTO `json:"mirror,omitempty"`
 
 	// AwaitsAgentFeatures marks a document derived while the agent's feature
 	// declaration is not known (after a gateway start, until its first
@@ -132,6 +144,10 @@ type AgentStorageSectionDTO struct {
 	HFImports []AgentHFImportDTO      `json:"hf_imports"`
 	Deletes   []AgentPackageDeleteDTO `json:"deletes"`
 	Grants    []AgentCopyGrantDTO     `json:"grants"`
+	// Mirror is what this server's mirror serves and does
+	// (mirrorServeSection); absent while it serves no source and has no
+	// mirror work.
+	Mirror *AgentMirrorServeSectionDTO `json:"mirror,omitempty"`
 }
 
 // AgentCopyGrantDTO lets one copy job read a package's files from a storage
@@ -241,10 +257,12 @@ type AgentPackageDeleteDTO struct {
 }
 
 // AgentTransferReport is the agent's upward state: one entry per job still in
-// its document and the results of Hugging Face list requests.
+// its document, the results of Hugging Face list requests and the mirror's
+// state.
 type AgentTransferReport struct {
 	Jobs    []AgentTransferJobReport `json:"jobs"`
 	HFLists []AgentHFListResult      `json:"hf_lists,omitempty"`
+	Mirror  *AgentMirrorReport       `json:"mirror,omitempty"`
 }
 
 // AgentTransferJobReport is one job's progress or outcome.
@@ -350,8 +368,8 @@ type StorageSnapshotFile struct {
 // replicas would need these moved into the store.
 type storageRuntime struct {
 	mu         sync.Mutex
-	capsDigest map[string][2]*[sha256.Size]byte // last storage and install blocks written, per server
-	chunkAt    map[string]time.Time             // last relayed upload chunk, per job
+	capsDigest map[string][capsBlocks]*[sha256.Size]byte // last capability blocks written, per server (capsBlock*)
+	chunkAt    map[string]time.Time                      // last relayed upload chunk, per job
 
 	// processStart is when this process began watching jobs. Silence is never
 	// measured from before it: a gateway restart is not agent silence.
@@ -506,7 +524,8 @@ func (s *Service) forgetUploadChunk(jobID string) {
 // AgentTransferDocument derives serverID's transfer document: the running
 // uploads, imports and deletes whose source is the server, plus its pending
 // Hugging Face list requests, in a storage section present only while the
-// server holds the storage role. A store error is returned: the agent treats
+// server holds the storage role; the target section of a copy target; and the
+// mirror sections (addMirrorSections). A store error is returned: the agent treats
 // the first document it applies as authoritative, so a document derived from
 // a failed read must never be served as an empty one.
 func (s *Service) AgentTransferDocument(ctx context.Context, serverID string) (AgentTransferDocumentDTO, error) {
@@ -520,7 +539,8 @@ func (s *Service) AgentTransferDocument(ctx context.Context, serverID string) (A
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return AgentTransferDocumentDTO{}, err
 	}
-	if err == nil && srv.HasRole(routing.ServerRoleStorage) {
+	found := err == nil
+	if found && srv.HasRole(routing.ServerRoleStorage) {
 		section, held, err := s.storageSection(ctx, serverID, now)
 		if err != nil {
 			return AgentTransferDocumentDTO{}, err
@@ -535,6 +555,9 @@ func (s *Service) AgentTransferDocument(ctx context.Context, serverID string) (A
 		}
 		doc.Target = section
 		doc.AwaitsCopyDerivation = doc.AwaitsCopyDerivation || held
+	}
+	if err := s.addMirrorSections(ctx, &doc, srv, found); err != nil {
+		return AgentTransferDocumentDTO{}, err
 	}
 	doc.ETag = agentTransferDocumentETag(doc)
 	return doc, nil
@@ -789,6 +812,11 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 		}
 	}
 	s.recordHFListResults(ctx, serverID, rep.HFLists)
+	// rep.Mirror (bounded by the gateway's ingest) reports the prefill
+	// runs, fills and cache deletes of the server's document.
+	if err := s.recordMirrorReport(ctx, serverID, rep.Mirror); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	return accepted, firstErr
 }
 
@@ -908,8 +936,12 @@ func (s *Service) finishStorageJobStore(ctx context.Context, job routing.Storage
 // chunk for StorageUploadIdleTimeout (upload.expired). lastReport answers the
 // gateway's newest report time of a job. A failing job does not stop the sweep.
 // It then releases the queued jobs of every server that has one and drops the
-// expired Hugging Face listings.
+// expired Hugging Face listings. The same tick reconciles the mirror's prefill
+// work (reconcileMirrorPrefill), so a run, fill or cache delete whose agent
+// never reports again ends within a tick of its stall window, also when the
+// job listing fails.
 func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastReport func(jobID string) (time.Time, bool)) {
+	defer s.reconcileMirrorPrefill(ctx)
 	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
 		slog.Error("storage sweep: listing active jobs failed", "err", err)
@@ -1089,24 +1121,32 @@ func (s *Service) pruneUploadChunks(running map[string]struct{}) {
 	}
 }
 
-// RecordTransferCapabilities stores the agent-reported storage/install
-// capability documents of serverID, only when they differ from what this
-// process last wrote for the server (a nil document leaves its column alone).
+// RecordTransferCapabilities stores the agent-reported capability documents
+// of serverID -- storage, install, mirror (serve) and mirror_client -- each
+// only when it differs from what this process last wrote for the server (a
+// nil document leaves its column alone). The mirror blocks also go to the
+// in-memory runtime (noteMirrorCaps, Ruling 11), which keeps them whole; the
+// stored mirror block leaves out the per-source usage, which moves with every
+// fetch and is live state only.
 //
 // A report that changes what the server's op-gw-access policy opens for its
 // storage listener (the port, or whether the role is effective) reconciles
 // that policy in the background, so an upload does not wait for the periodic
 // fleet reconcile; the first report of a server in this process counts as a
-// change.
-func (s *Service) RecordTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string) error {
-	if storageJSON == nil && installJSON == nil {
+// change. A changed storage block also publishes the documents of the AI
+// servers that route to this server's mirror (its endpoint moves with the
+// listener) and, like a changed mirror block, re-checks the active prefill
+// runs (reconcileMirrorPrefill). The mirror blocks shape no document.
+func (s *Service) RecordTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON, mirrorJSON, mirrorClientJSON *string) error {
+	if storageJSON == nil && installJSON == nil && mirrorJSON == nil && mirrorClientJSON == nil {
 		return nil
 	}
-	changed, err := s.recordTransferCapabilities(ctx, serverID, storageJSON, installJSON)
+	storedMirror := s.noteReportedMirrorCaps(serverID, mirrorJSON, mirrorClientJSON)
+	changed, err := s.recordTransferCapabilities(ctx, serverID, [capsBlocks]*string{storageJSON, installJSON, storedMirror, mirrorClientJSON})
 	if err != nil {
 		return err
 	}
-	if changed {
+	if changed[capsBlockStorage] || changed[capsBlockInstall] {
 		s.pushCapabilityDependents(ctx, serverID)
 		if storageJSON != nil {
 			// A listener or port change moves which copies take the mesh
@@ -1115,10 +1155,54 @@ func (s *Service) RecordTransferCapabilities(ctx context.Context, serverID strin
 			s.reconcileStoragePoliciesAsync()
 		}
 	}
+	switch {
+	case changed[capsBlockStorage]:
+		s.NotifyMirrorDependents(ctx, serverID)
+	case changed[capsBlockMirror]:
+		// Tools or the local internet switch moved: a prefill run may
+		// have lost its resolver.
+		s.reconcileMirrorPrefill(ctx)
+	}
 	if storageJSON != nil {
 		s.reconcilePolicyOnStoragePortChange(serverID, *storageJSON)
 	}
 	return nil
+}
+
+// noteReportedMirrorCaps hands the reported mirror blocks to the in-memory
+// runtime and returns the serve block to store: the same block without its
+// usage (nil when there is none, or it cannot be read).
+func (s *Service) noteReportedMirrorCaps(serverID string, mirrorJSON, mirrorClientJSON *string) *string {
+	var serve *MirrorCaps
+	var client *MirrorClientCaps
+	var stored *string
+	if mirrorJSON != nil {
+		var v MirrorCaps
+		if err := json.Unmarshal([]byte(*mirrorJSON), &v); err != nil {
+			slog.Warn("mirror: reported mirror capabilities unreadable", "server_id", serverID)
+		} else {
+			serve = &v
+			persisted := v
+			persisted.Usage = []MirrorSourceUsage{}
+			raw, err := json.Marshal(persisted)
+			if err == nil {
+				doc := string(raw)
+				stored = &doc
+			}
+		}
+	}
+	if mirrorClientJSON != nil {
+		var v MirrorClientCaps
+		if err := json.Unmarshal([]byte(*mirrorClientJSON), &v); err != nil {
+			slog.Warn("mirror: reported mirror client capabilities unreadable", "server_id", serverID)
+		} else {
+			client = &v
+		}
+	}
+	if serve != nil || client != nil {
+		s.noteMirrorCaps(serverID, serve, client)
+	}
+	return stored
 }
 
 // storagePolicyPort is the listener port the access policy opens by a
@@ -1181,9 +1265,20 @@ func (s *Service) pushCapabilityDependents(ctx context.Context, serverID string)
 	}
 }
 
-func (s *Service) recordTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string) (bool, error) {
-	blocks := [2]*string{storageJSON, installJSON}
-	var digests [2]*[sha256.Size]byte
+// The capability blocks of one server, in UpsertTransferCapabilities order.
+const (
+	capsBlockStorage = iota
+	capsBlockInstall
+	capsBlockMirror
+	capsBlockMirrorClient
+	capsBlocks
+)
+
+// recordTransferCapabilities writes the present blocks when at least one
+// differs from the last one this process wrote, and reports which differed.
+func (s *Service) recordTransferCapabilities(ctx context.Context, serverID string, blocks [capsBlocks]*string) ([capsBlocks]bool, error) {
+	var changed [capsBlocks]bool
+	var digests [capsBlocks]*[sha256.Size]byte
 	for i, p := range blocks {
 		if p != nil {
 			d := sha256.Sum256([]byte(*p))
@@ -1195,21 +1290,21 @@ func (s *Service) recordTransferCapabilities(ctx context.Context, serverID strin
 	s.storage.mu.Lock()
 	prev := s.storage.capsDigest[serverID]
 	s.storage.mu.Unlock()
-	changed := false
+	anyChanged := false
 	for i, d := range digests {
 		if d != nil && (prev[i] == nil || *prev[i] != *d) {
-			changed = true
+			changed[i], anyChanged = true, true
 		}
 	}
-	if !changed {
-		return false, nil
+	if !anyChanged {
+		return changed, nil
 	}
-	if err := s.routes.UpsertTransferCapabilities(ctx, serverID, storageJSON, installJSON, s.clock().UTC()); err != nil {
-		return false, err
+	if err := s.routes.UpsertTransferCapabilities(ctx, serverID, blocks[capsBlockStorage], blocks[capsBlockInstall], blocks[capsBlockMirror], blocks[capsBlockMirrorClient], s.clock().UTC()); err != nil {
+		return [capsBlocks]bool{}, err
 	}
 	s.storage.mu.Lock()
 	if s.storage.capsDigest == nil {
-		s.storage.capsDigest = map[string][2]*[sha256.Size]byte{}
+		s.storage.capsDigest = map[string][capsBlocks]*[sha256.Size]byte{}
 	}
 	cur := s.storage.capsDigest[serverID]
 	for i, d := range digests {
@@ -1219,7 +1314,7 @@ func (s *Service) recordTransferCapabilities(ctx context.Context, serverID strin
 	}
 	s.storage.capsDigest[serverID] = cur
 	s.storage.mu.Unlock()
-	return true, nil
+	return changed, nil
 }
 
 // StorageInventoryEntry is one package of an agent-reported on-disk inventory.

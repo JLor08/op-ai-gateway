@@ -143,8 +143,15 @@ accepts plaintext only from mesh (`100.64.0.0/10`) or loopback peers and serves 
 when it holds a leaf ([Storage Servers §9](storage-servers.md#9-the-storage-listener)).
 
 A copy over the mesh needs a rule of its own, the `op-gw-storage-<id>` family
-([§13](#13-storage-copy-policies-op-gw-storage)); the access policy opens the listener
-for the gateway only.
+([§13](#13-storage-copy-policies-op-gw-storage)), and so does a storage mirror client, the
+`op-gw-mirror-<id>` family ([§14](#14-storage-mirror-policies-op-gw-mirror)); the access policy
+opens the listener for the gateway only.
+
+The gateway manages four policy families, each under its own name prefix and never touching
+another's: `op-gw-access-<server id>` (this section), `op-gw-rpc-<member server id>`
+([§12](#12-rpc-cluster-policies-op-gw-rpc)), `op-gw-storage-<storage server id>`
+([§13](#13-storage-copy-policies-op-gw-storage)) and `op-gw-mirror-<storage server id>`
+([§14](#14-storage-mirror-policies-op-gw-mirror)).
 
 A send on the loop's `trigger` channel (used after a NetBird `dns_domain`
 change) forces an extra Loop-A pass immediately, independent of the ticker.
@@ -592,7 +599,7 @@ the synchronous server reconcile, alongside the `op-gw-rpc` pass.
   (the target retries `404 copy.grant_unknown` and connection errors for 5 minutes).
 - **Naming and isolation.** The prefix is deliberately **not** `op-gw-access-`, so the
   status endpoint's managed-policy count does not count these, and it differs from
-  `op-gw-rpc-`, so the three families never delete each other's policies: each pass only
+  `op-gw-rpc-` and `op-gw-mirror-`, so the four families never delete each other's policies: each pass only
   reads, rewrites and deletes the policies whose name carries its own prefix (a
   `op-gw-storage` name without the dash, manual policies and `Default` are left alone). A
   policy whose storage server has no rule any more is deleted, and so is a duplicate of one
@@ -603,6 +610,39 @@ the synchronous server reconcile, alongside the `op-gw-rpc` pass.
 
 Without policy management the operator adds the target-to-storage-listener rule by hand,
 as for RPC members.
+
+## 14. Storage mirror policies (`op-gw-mirror`)
+
+An AI server's mirror forwarder, and a storage server routing a prefill run or taking a fill
+from a peer, dial a storage server's listener for `/v1/mirror/`
+([Storage Mirror](storage-mirror.md#13-netbird-and-the-trust-model)). While `manage_policies`
+is on, the pass in `service_netbird_mirror_policies.go` reconciles one policy per storage server
+that serves a mirror source, `op-gw-mirror-<storage server id>`, against the same
+`ListPolicies` snapshot and under the same lock as the other families. It shares the rule
+derivation, drift check and naming code of the `op-gw-storage` family
+(`service_netbird_rule_family.go`).
+
+- **Rules.** One accept / TCP / unidirectional rule per client, from the client's tracking
+  group to the storage server's tracking group, on the storage server's reported `listen_port`
+  only; deduplicated and sorted, so the desired policy is stable.
+- **Who gets a rule.** An AI server (role `ai`) whose assigned profile holds a source the
+  storage server serves and that is not known to lack `mirror_client`, and every other storage
+  server that serves any source (it holds a peer key). A server needs no rule to itself. Both
+  ends must be mesh-ready (NetBird-enabled, a tracking group, a mesh address) and the storage
+  server's listener reachable. A storage server counts as serving while it holds the storage
+  role and is not known to lack `mirror_serve`.
+- **No linger.** Unlike copies, mirror reads are not jobs: a rule exists exactly while the
+  assignment and the served sources exist.
+- **Triggers.** The end of Loop B, the synchronous server reconcile, every mirror config write
+  (sources, profiles, a storage server's settings, an AI server's assignment),
+  `NotifyMirrorDependents` (a change of a storage server's listener block or of its
+  `mirror_serve` declaration) and a server delete start a pass. Role and group changes apply at the next full sync,
+  the same as the storage family.
+- **Naming and errors.** As for `op-gw-storage`: only policies with the `op-gw-mirror-` prefix
+  are read, rewritten or deleted; a policy whose storage server needs no rule any more is
+  deleted. Best-effort and Debug-logged; a store error skips the whole pass.
+
+Without policy management the operator adds the client-to-storage-listener rules by hand.
 
 ## Related chapters
 

@@ -445,23 +445,33 @@ func (s *SQLStore) StorageCopyJobsFinishedSince(ctx context.Context, since time.
 }
 
 // UpsertTransferCapabilities writes the non-nil documents of serverID; a nil
-// document leaves its column as it is.
-func (s *SQLStore) UpsertTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string, at time.Time) error {
+// document leaves its column as it is. The mirror columns are nullable: a
+// first report without a mirror block stores NULL there, read back empty.
+func (s *SQLStore) UpsertTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON, mirrorJSON, mirrorClientJSON *string, at time.Time) error {
 	var st, in string
-	var setSt, setIn int64
+	var mi, mc any
+	var setSt, setIn, setMi, setMc int64
 	if storageJSON != nil {
 		st, setSt = *storageJSON, 1
 	}
 	if installJSON != nil {
 		in, setIn = *installJSON, 1
 	}
-	if _, err := s.exec(ctx, `insert into server_transfer_capabilities (server_id, storage_json, install_json, updated_at)
-		values (?, ?, ?, ?)
+	if mirrorJSON != nil {
+		mi, setMi = *mirrorJSON, 1
+	}
+	if mirrorClientJSON != nil {
+		mc, setMc = *mirrorClientJSON, 1
+	}
+	if _, err := s.exec(ctx, `insert into server_transfer_capabilities (server_id, storage_json, install_json, mirror_json, mirror_client_json, updated_at)
+		values (?, ?, ?, ?, ?, ?)
 		on conflict (server_id) do update set
 			storage_json = case when ? = 1 then excluded.storage_json else server_transfer_capabilities.storage_json end,
 			install_json = case when ? = 1 then excluded.install_json else server_transfer_capabilities.install_json end,
+			mirror_json = case when ? = 1 then excluded.mirror_json else server_transfer_capabilities.mirror_json end,
+			mirror_client_json = case when ? = 1 then excluded.mirror_client_json else server_transfer_capabilities.mirror_client_json end,
 			updated_at = excluded.updated_at`,
-		serverID, st, in, at, setSt, setIn); err != nil {
+		serverID, st, in, mi, mc, at, setSt, setIn, setMi, setMc); err != nil {
 		if s.dl.isForeignKeyViolation(err) {
 			return ErrNotFound
 		}
@@ -471,17 +481,21 @@ func (s *SQLStore) UpsertTransferCapabilities(ctx context.Context, serverID stri
 }
 
 // TransferCapabilities returns the stored documents of serverID; ok is false
-// when the server never reported any.
+// when the server never reported any. A NULL mirror column reads back empty.
 func (s *SQLStore) TransferCapabilities(ctx context.Context, serverID string) (routing.TransferCapabilities, bool, error) {
-	var c routing.TransferCapabilities
-	err := s.queryRow(ctx, `select server_id, storage_json, install_json, updated_at from server_transfer_capabilities
-		where server_id = ?`, serverID).Scan(&c.ServerID, &c.StorageJSON, &c.InstallJSON, &c.UpdatedAt)
+	var (
+		c      routing.TransferCapabilities
+		mi, mc sql.NullString
+	)
+	err := s.queryRow(ctx, `select server_id, storage_json, install_json, mirror_json, mirror_client_json, updated_at
+		from server_transfer_capabilities where server_id = ?`, serverID).Scan(&c.ServerID, &c.StorageJSON, &c.InstallJSON, &mi, &mc, &c.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.TransferCapabilities{}, false, nil
 	}
 	if err != nil {
 		return routing.TransferCapabilities{}, false, fmt.Errorf("get transfer capabilities: %w", err)
 	}
+	c.MirrorJSON, c.MirrorClientJSON = mi.String, mc.String
 	c.UpdatedAt = c.UpdatedAt.UTC()
 	return c, true, nil
 }

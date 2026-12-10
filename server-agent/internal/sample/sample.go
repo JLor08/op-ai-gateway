@@ -119,6 +119,14 @@ type Sample struct {
 	// delivery" and omits the field, an empty list travels as []. It is sent
 	// when the ledger changes and again after a reconnect.
 	InstalledPackages *[]InstalledPackage `json:"installed_packages,omitempty"`
+	// Mirror reports the storage-side mirror: its source types, local
+	// limits, tools and per-source usage (feature "mirror_serve"). Absent
+	// while mirror_dir is not configured.
+	Mirror *MirrorCaps `json:"mirror,omitempty"`
+	// MirrorClient reports the AI-server side of the mirror: the forwarder,
+	// per-source routing state, the generated client config and the system
+	// setup (feature "mirror_client"). Absent while mirror_client is off.
+	MirrorClient *MirrorClientCaps `json:"mirror_client,omitempty"`
 }
 
 // InstalledPackage is one committed install-ledger record: the package's
@@ -220,6 +228,126 @@ type InstallTarget struct {
 	FreeBytes    *uint64 `json:"free_bytes,omitempty"`
 }
 
+// MirrorField describes one config or target field of a mirror source type,
+// so the gateway can validate it and the portal can render a form for it.
+// Kind is string, url, host_list, enum or pattern; Enum lists the values of
+// an enum field and Pattern is the regular expression of a pattern field.
+type MirrorField struct {
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind"`
+	Required bool     `json:"required"`
+	Enum     []string `json:"enum,omitempty"`
+	Pattern  string   `json:"pattern,omitempty"`
+	Default  string   `json:"default,omitempty"`
+}
+
+// MirrorPreset is a ready-made source of a type: its config values and
+// redirect hosts. Sources sharing a VariantGroup compete (a profile holds at
+// most one of them).
+type MirrorPreset struct {
+	Name          string            `json:"name"`
+	Config        map[string]string `json:"config"`
+	RedirectHosts []string          `json:"redirect_hosts"`
+	VariantGroup  string            `json:"variant_group,omitempty"`
+}
+
+// MirrorType is the descriptor a mirror adapter reports for its source type.
+// Tool is the key of the prefill tool the type needs ("" = the agent fetches
+// prefill entries itself).
+type MirrorType struct {
+	Type           string         `json:"type"`
+	AdapterVersion int            `json:"adapter_version"`
+	Tool           string         `json:"tool,omitempty"`
+	ConfigFields   []MirrorField  `json:"config_fields"`
+	TargetFields   []MirrorField  `json:"target_fields"`
+	Presets        []MirrorPreset `json:"presets"`
+}
+
+// MirrorCaps describes this agent's storage-side mirror. Types are the
+// descriptors of the source types it can serve; Internet is the local
+// mirror_allow_internet switch and MaxBytes the local mirror_max_bytes cap
+// (0 = none); Tools says per prefill tool key ("uv") whether it is usable;
+// Usage is the store's use per source; Listening is whether the storage
+// listener serving the mirror is up; UsedBytes is the store's total, each
+// blob counted once (what the cap applies to; the per-source Usage counts a
+// blob shared by two sources twice); SpaceExhausted is whether the store
+// refused a new file for lack of space and no room was made since (the
+// portal's "store full" signal).
+type MirrorCaps struct {
+	Types          []MirrorType        `json:"types"`
+	Internet       bool                `json:"internet"`
+	MaxBytes       int64               `json:"max_bytes"`
+	Tools          map[string]bool     `json:"tools"`
+	Usage          []MirrorSourceUsage `json:"usage"`
+	Listening      bool                `json:"listening"`
+	UsedBytes      int64               `json:"used_bytes"`
+	SpaceExhausted bool                `json:"space_exhausted"`
+}
+
+// MirrorSourceUsage is the store's use by one source: its entries, their
+// bytes, and the part of those bytes a prefill run stored.
+type MirrorSourceUsage struct {
+	Source       string `json:"source"`
+	Entries      int    `json:"entries"`
+	Bytes        int64  `json:"bytes"`
+	PrefillBytes int64  `json:"prefill_bytes"`
+}
+
+// MirrorClientCaps describes this agent's mirror client: the forwarder's
+// Port and whether it is Listening, whether it also listens for containers
+// (ContainerAccess) and on which bridge address, whether a read key is held
+// (KeyHeld; never the key), and the per-source, per-target config and
+// per-target setup state. ContainerEnv is the environment a container on the
+// Docker bridge passes to use the mirror: the host's (clientcfg.Env) with the
+// bridge address; nil without container access or a bridge listener.
+type MirrorClientCaps struct {
+	Port            int                  `json:"port"`
+	Listening       bool                 `json:"listening"`
+	ContainerAccess bool                 `json:"container_access"`
+	BridgeAddr      string               `json:"bridge_addr"`
+	ContainerEnv    []string             `json:"container_env,omitempty"`
+	KeyHeld         bool                 `json:"key_held"`
+	Sources         []MirrorSourceStatus `json:"sources"`
+	Config          []MirrorConfigStatus `json:"config"`
+	Setup           []MirrorSetupStatus  `json:"setup"`
+}
+
+// MirrorSourceStatus is the forwarder's view of one source: State ok,
+// degraded or down, and the server it currently routes to.
+type MirrorSourceStatus struct {
+	Name           string `json:"name"`
+	State          string `json:"state"`
+	ActiveServerID string `json:"active_server_id,omitempty"`
+}
+
+// MirrorConfigStatus is the generated user-level client config of one
+// target ("native" or "wsl:<distro>"): State current, user_owned,
+// helper_outdated, pending or failed, and each file's state.
+type MirrorConfigStatus struct {
+	Target string             `json:"target"`
+	State  string             `json:"state"`
+	Files  []MirrorConfigFile `json:"files"`
+}
+
+// MirrorConfigFile is one generated config file (by name, never its path):
+// State written, unchanged, user_owned or removed.
+type MirrorConfigFile struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
+// MirrorSetupStatus is the system-level setup (mirror-setup) of one target:
+// the setup Binary, State absent, current, outdated or unknown, and the
+// recorded port and options.
+type MirrorSetupStatus struct {
+	Target      string `json:"target"`
+	Binary      string `json:"binary"`
+	State       string `json:"state"`
+	Port        int    `json:"port"`
+	SystemTools bool   `json:"system_tools"`
+	Containers  bool   `json:"containers"`
+}
+
 // StoragePackageInventory lists the files of one package found on disk.
 type StoragePackageInventory struct {
 	PackageID string                 `json:"package_id"`
@@ -245,6 +373,7 @@ const (
 	DiskKindStorageModels   = "storage_models"
 	DiskKindInstallBinaries = "install_binaries"
 	DiskKindInstallModels   = "install_models"
+	DiskKindStorageMirror   = "storage_mirror"
 )
 
 // Disk is one volume holding at least one configured directory. Dirs lists
@@ -761,6 +890,42 @@ func (s *Sample) Normalize() {
 			s.Runtimes[i].Capabilities.Verdicts = []CapabilityVerdict{}
 		}
 	}
+	if m := s.Mirror; m != nil {
+		m.Types = orEmpty(m.Types)
+		for i := range m.Types {
+			t := &m.Types[i]
+			t.ConfigFields = orEmpty(t.ConfigFields)
+			t.TargetFields = orEmpty(t.TargetFields)
+			t.Presets = orEmpty(t.Presets)
+			for k := range t.Presets {
+				if t.Presets[k].Config == nil {
+					t.Presets[k].Config = map[string]string{}
+				}
+				t.Presets[k].RedirectHosts = orEmpty(t.Presets[k].RedirectHosts)
+			}
+		}
+		if m.Tools == nil {
+			m.Tools = map[string]bool{}
+		}
+		m.Usage = orEmpty(m.Usage)
+	}
+	if c := s.MirrorClient; c != nil {
+		c.Sources = orEmpty(c.Sources)
+		c.Config = orEmpty(c.Config)
+		for i := range c.Config {
+			c.Config[i].Files = orEmpty(c.Config[i].Files)
+		}
+		c.Setup = orEmpty(c.Setup)
+	}
+}
+
+// orEmpty returns l, or an empty non-nil slice when l is nil, so it marshals
+// as [] rather than null.
+func orEmpty[T any](l []T) []T {
+	if l == nil {
+		return []T{}
+	}
+	return l
 }
 
 // MergeUniqueStrings returns the non-empty strings from groups in stable first-

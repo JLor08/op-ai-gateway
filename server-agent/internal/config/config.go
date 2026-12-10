@@ -329,6 +329,25 @@ type Config struct {
 	StorageHFEndpoint             string
 	StorageMaxConcurrentTransfers int
 	StorageMaxTransferMbps        int
+	// MirrorDir is the storage mirror's absolute store directory (empty =
+	// the server serves no mirror). It needs a storage directory and must
+	// not equal or nest with a storage or install directory.
+	// MirrorAllowInternet is the local hard switch for upstream fetches: the
+	// effective switch is the document's internet AND this one.
+	// MirrorMaxBytes caps the store locally (0 = no local cap; the
+	// document's retention cap applies too). MirrorToolUV is the absolute
+	// path of the uv binary pypi prefill runs (empty = none).
+	// MirrorClient is the local opt-in for the mirror client (the
+	// forwarder); MirrorClientPort is its port on loopback (and on the
+	// docker0 bridge with container access), default 7480, 1024..65535.
+	// Operator-only like the storage settings: file or environment only, no
+	// flag form.
+	MirrorDir           string
+	MirrorAllowInternet bool
+	MirrorMaxBytes      int64
+	MirrorToolUV        string
+	MirrorClient        bool
+	MirrorClientPort    int
 	// RuntimeCachePath is where the runtime process-state cache is
 	// persisted. Defaults to defaultRuntimeCacheName next to the binary. A
 	// relative value from the config file is anchored beside that config
@@ -593,6 +612,17 @@ type fileConfig struct {
 	ConfigFilesDir                string `json:"config_files_dir"`
 	RuntimeRouterBindHost         string `json:"runtime_router_bind"`
 
+	// The mirror settings; see the matching Config fields.
+	MirrorDir string `json:"mirror_dir"`
+	// MirrorAllowInternet and MirrorClient: pointer bools so env > file >
+	// default works; MirrorMaxBytes and MirrorClientPort: pointers so an
+	// explicit 0 is told from an absent key.
+	MirrorAllowInternet *bool  `json:"mirror_allow_internet"`
+	MirrorMaxBytes      *int64 `json:"mirror_max_bytes"`
+	MirrorToolUV        string `json:"mirror_tool_uv"`
+	MirrorClient        *bool  `json:"mirror_client"`
+	MirrorClientPort    *int   `json:"mirror_client_port"`
+
 	RuntimeLogBufferBytes      int `json:"runtime_log_buffer_bytes"`
 	RuntimeLogBufferTotalBytes int `json:"runtime_log_buffer_total_bytes"`
 }
@@ -747,6 +777,12 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		StorageHFEndpoint:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_ENDPOINT"), file.StorageHFEndpoint),
 		StorageMaxConcurrentTransfers: resolveOptInt(getenv("OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS"), file.StorageMaxConcurrentTransfers, DefaultStorageMaxConcurrentTransfers),
 		StorageMaxTransferMbps:        resolveInt(getenv("OP_AGENT_STORAGE_MAX_TRANSFER_MBPS"), file.StorageMaxTransferMbps),
+		MirrorDir:                     resolveTrimmed(getenv("OP_AGENT_MIRROR_DIR"), file.MirrorDir),
+		MirrorAllowInternet:           resolveBool(false, false, getenv("OP_AGENT_MIRROR_ALLOW_INTERNET"), file.MirrorAllowInternet),
+		MirrorMaxBytes:                resolveOptInt64(getenv("OP_AGENT_MIRROR_MAX_BYTES"), file.MirrorMaxBytes, 0),
+		MirrorToolUV:                  resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_UV"), file.MirrorToolUV),
+		MirrorClient:                  resolveBool(false, false, getenv("OP_AGENT_MIRROR_CLIENT"), file.MirrorClient),
+		MirrorClientPort:              resolveOptInt(getenv("OP_AGENT_MIRROR_CLIENT_PORT"), file.MirrorClientPort, DefaultMirrorClientPort),
 		RuntimeCachePath:              strings.TrimSpace(resolveStr("runtime-cache", *runtimeCachePath, "OP_AGENT_RUNTIME_CACHE", file.RuntimeCachePath)),
 		ConfigFilesDir:                strings.TrimSpace(resolveStr("config-files-dir", *configFilesDir, "OP_AGENT_CONFIG_FILES_DIR", file.ConfigFilesDir)),
 		RuntimeRouterBindHost:         strings.TrimSpace(resolveStr("runtime-router-bind", *runtimeRouterBindHost, "OP_AGENT_RUNTIME_ROUTER_BIND", file.RuntimeRouterBindHost)),
@@ -794,6 +830,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	}
 	if cfg.StorageMaxConcurrentTransfers == 0 {
 		return Config{}, fmt.Errorf("storage_max_concurrent_transfers must be 1..16, got 0")
+	}
+	if cfg.MirrorClientPort == 0 {
+		return Config{}, fmt.Errorf("mirror_client_port must be 1024..65535, got 0")
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -1007,6 +1046,21 @@ func resolveInt(envVal string, fileVal int) int {
 func resolveOptInt(envVal string, fileVal *int, def int) int {
 	if v := strings.TrimSpace(envVal); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	if fileVal != nil {
+		return *fileVal
+	}
+	return def
+}
+
+// resolveOptInt64 is resolveOptInt for an int64 setting: env (when a base-10
+// integer; a blank or malformed env value falls through) > file (a pointer,
+// so an explicit 0 is kept) > def.
+func resolveOptInt64(envVal string, fileVal *int64, def int64) int64 {
+	if v := strings.TrimSpace(envVal); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			return n
 		}
 	}
@@ -1363,6 +1417,11 @@ const (
 	DefaultStorageMaxConcurrentTransfers = 2
 )
 
+// DefaultMirrorClientPort is the default port of the mirror client's
+// forwarder, which listens on loopback and, with container access, also on
+// the docker0 bridge.
+const DefaultMirrorClientPort = 7480
+
 // The install_script_timeout default and range.
 const (
 	DefaultInstallScriptTimeout = 2 * time.Hour
@@ -1396,6 +1455,18 @@ var storageHFTokenEnvRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // StorageConfigured reports whether either storage directory is set.
 func (c Config) StorageConfigured() bool {
 	return c.StorageBinariesDir != "" || c.StorageModelsDir != ""
+}
+
+// MirrorConfigured reports whether mirror_dir is set: the storage server then
+// serves the mirror (Validate requires a storage directory with it).
+func (c Config) MirrorConfigured() bool {
+	return c.MirrorDir != ""
+}
+
+// MirrorClientEnabled reports whether the operator opted into the mirror
+// client (mirror_client): the agent then runs the forwarder.
+func (c Config) MirrorClientEnabled() bool {
+	return c.MirrorClient
 }
 
 // InstallConfigured reports whether either install directory is set: the agent
@@ -1528,6 +1599,7 @@ func (c Config) DiskDirs() []DiskDir {
 		{Kind: sample.DiskKindStorageModels, Path: c.StorageModelsDir},
 		{Kind: sample.DiskKindInstallBinaries, Path: c.InstallBinariesDir},
 		{Kind: sample.DiskKindInstallModels, Path: c.InstallModelsDir},
+		{Kind: sample.DiskKindStorageMirror, Path: c.MirrorDir},
 	} {
 		if d.Path != "" {
 			dirs = append(dirs, d)
@@ -1543,7 +1615,9 @@ func (c Config) DiskDirs() []DiskDir {
 // in each other. Within one role equal dirs are fine (the role sweeps both
 // dirs with one job-id set), but a strictly nested pair is refused: the inner
 // dir (and its .staging) would lie inside the outer one's managed tree, or
-// even inside the outer's .staging, which the outer's sweep removes.
+// even inside the outer's .staging, which the outer's sweep removes. The
+// mirror dir is a role of its own with one dir: the mirror store owns its
+// whole tree, so it must not equal or nest with any storage or install dir.
 func (c Config) validateDirOverlap() error {
 	type dir struct{ key, value, role string }
 	dirs := []dir{
@@ -1551,6 +1625,7 @@ func (c Config) validateDirOverlap() error {
 		{"storage_models_dir", c.StorageModelsDir, "storage"},
 		{"install_binaries_dir", c.InstallBinariesDir, "install"},
 		{"install_models_dir", c.InstallModelsDir, "install"},
+		{"mirror_dir", c.MirrorDir, "mirror"},
 	}
 	for i := 0; i < len(dirs); i++ {
 		for k := i + 1; k < len(dirs); k++ {
@@ -1563,9 +1638,9 @@ func (c Config) validateDirOverlap() error {
 			nested := dirWithin(na, nb) || dirWithin(nb, na)
 			switch {
 			case a.role != b.role && equal:
-				return fmt.Errorf("%s and %s must not be the same directory (%q): storage and install directories must not overlap", a.key, b.key, a.value)
+				return fmt.Errorf("%s and %s must not be the same directory (%q): storage, install and mirror directories must not overlap", a.key, b.key, a.value)
 			case nested:
-				return fmt.Errorf("%s (%q) and %s (%q) must not be nested in each other: storage and install directories must not overlap", a.key, a.value, b.key, b.value)
+				return fmt.Errorf("%s (%q) and %s (%q) must not be nested in each other: storage, install and mirror directories must not overlap", a.key, a.value, b.key, b.value)
 			}
 		}
 	}
@@ -1587,9 +1662,10 @@ func (c Config) validateLedgerPath() error {
 		{"install_models_dir", c.InstallModelsDir},
 		{"storage_binaries_dir", c.StorageBinariesDir},
 		{"storage_models_dir", c.StorageModelsDir},
+		{"mirror_dir", c.MirrorDir},
 	} {
 		if d.value != "" && dirWithin(ledger, normalizeDir(d.value)) {
-			return fmt.Errorf("install ledger path (derived from runtime_cache) lies inside %s: keep runtime_cache outside the install and storage directories", d.key)
+			return fmt.Errorf("install ledger path (derived from runtime_cache) lies inside %s: keep runtime_cache outside the install, storage and mirror directories", d.key)
 		}
 	}
 	return nil
@@ -1637,10 +1713,15 @@ func (c Config) Validate() error {
 		{"storage_models_dir", c.StorageModelsDir},
 		{"install_binaries_dir", c.InstallBinariesDir},
 		{"install_models_dir", c.InstallModelsDir},
+		{"mirror_dir", c.MirrorDir},
+		{"mirror_tool_uv", c.MirrorToolUV},
 	} {
 		if d.value != "" && !filepath.IsAbs(d.value) {
 			return fmt.Errorf("%s must be an absolute path, got %q", d.key, d.value)
 		}
+	}
+	if c.MirrorConfigured() && !c.StorageConfigured() {
+		return fmt.Errorf("mirror_dir needs storage_binaries_dir or storage_models_dir: the mirror is served by the storage server")
 	}
 	if err := c.validateDirOverlap(); err != nil {
 		return err
@@ -1667,6 +1748,16 @@ func (c Config) Validate() error {
 	}
 	if c.StorageMaxTransferMbps < 0 {
 		return fmt.Errorf("storage_max_transfer_mbps must be >= 0, got %d", c.StorageMaxTransferMbps)
+	}
+	if c.MirrorMaxBytes < 0 {
+		return fmt.Errorf("mirror_max_bytes must be >= 0, got %d", c.MirrorMaxBytes)
+	}
+	// Like the storage port: enforced while the client is on, or whenever
+	// a non-zero value is out of range (Load defaults an absent value).
+	if c.MirrorClient || c.MirrorClientPort != 0 {
+		if c.MirrorClientPort < 1024 || c.MirrorClientPort > 65535 {
+			return fmt.Errorf("mirror_client_port must be 1024..65535, got %d", c.MirrorClientPort)
+		}
 	}
 	if c.StorageHFTokenEnv != "" && !storageHFTokenEnvRE.MatchString(c.StorageHFTokenEnv) {
 		return fmt.Errorf("storage_hf_token_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*), got %q", c.StorageHFTokenEnv)

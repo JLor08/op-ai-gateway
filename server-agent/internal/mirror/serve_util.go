@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package mirror
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"op-ai-server-agent/internal/mirror/store"
+	"strconv"
+	"time"
+)
+
+// ErrIntegrityUnknown: the upstream publishes no hash for the artifact, so
+// it cannot be verified and is not served.
+var ErrIntegrityUnknown = errors.New("mirror: no published hash for the artifact")
+
+const (
+	// headerContentType is the response header naming the body's media type.
+	headerContentType = "Content-Type"
+	// HeaderMirror carries mirror-level facts about an answer.
+	HeaderMirror = "X-OP-Mirror"
+	// MissOffline is the HeaderMirror value of a miss with internet off;
+	// forwarders fail over on it.
+	MissOffline = "miss-offline"
+	// HeaderOrigin is sent by a storage server's peer requests (prefill
+	// routing and fills); with PrefillOrigin, and only from a storage peer
+	// key, the answering server records what it fetches as prefill.
+	HeaderOrigin  = "X-OP-Mirror-Origin"
+	PrefillOrigin = "prefill"
+	// HeaderHolder is on every routed answer of the internal endpoint: the
+	// server id of the mirror server that answered, empty when the resolver
+	// answered from its own store or upstream.
+	HeaderHolder = "X-OP-Mirror-Holder"
+)
+
+// Error codes of mirror answers. They are fixed per code; the message never
+// carries an error's text (which may hold a path or a URL).
+const (
+	codeUpstreamFailed   = "mirror.upstream_failed"
+	codeIntegrityFailed  = "mirror.integrity_failed"
+	codeHostNotAllowed   = "mirror.host_not_allowed"
+	codeIntegrityUnknown = "mirror.integrity_unknown"
+	codeSpaceExhausted   = "mirror.space_exhausted"
+	codeIOFailed         = "mirror.io_failed"
+)
+
+// ServeStream answers r with s and closes s. A complete stored blob is served
+// with HEAD and Range support; a download in flight is served whole (200,
+// Range ignored), with Content-Length when known, and a HEAD lets it run to
+// completion (it warms the cache). When s fails before its first byte the
+// error is answered with WriteError; when it fails after bytes were sent,
+// the connection is aborted (panic(http.ErrAbortHandler)). The last byte
+// read is held back until s ends cleanly, so a client never receives a body
+// that looks complete (all Content-Length bytes) before s has succeeded.
+func ServeStream(w http.ResponseWriter, r *http.Request, s Stream) {
+	defer s.Close()
+	ctype := s.ContentType()
+	if ctype == "" {
+		ctype = "application/octet-stream"
+	}
+	w.Header().Set(headerContentType, ctype)
+	if b, ok := s.(*blobStream); ok {
+		http.ServeContent(w, r, "", time.Time{}, b.Blob)
+		return
+	}
+	if size := s.Size(); size >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	}
+	if r.Method == http.MethodHead {
+		if t, ok := s.(*tailStream); ok {
+			t.c.keep(t.fl)
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	streamBody(w, s)
+}
+
+// streamBody copies s to w, holding the last byte read back until s ends
+// cleanly. A failure before the first byte is answered with WriteError; one
+// after bytes were sent aborts the connection.
+func streamBody(w http.ResponseWriter, s Stream) {
+	// buf[0] holds the held-back byte when held is 1.
+	buf := make([]byte, copyBufSize+1)
+	held, sent := 0, false
+	rc := http.NewResponseController(w)
+	for {
+		n, err := s.Read(buf[held:])
+		total := held + n
+		if err != nil && !errors.Is(err, io.EOF) {
+			failStream(w, sent, err)
+			return
+		}
+		out := writableLen(total, err)
+		if !sent && (out > 0 || err != nil) {
+			w.WriteHeader(http.StatusOK)
+			sent = true
+		}
+		if !writeChunk(w, rc, buf[:out]) {
+			return // the client left
+		}
+		if err != nil { // io.EOF: everything was written
+			return
+		}
+		held = total - out
+		if held == 1 {
+			buf[0] = buf[total-1]
+		}
+	}
+}
+
+// writableLen is how many of the total buffered bytes may be written now:
+// all of them at a clean end of stream, otherwise all but the last, which is
+// held back until the stream ends cleanly.
+func writableLen(total int, err error) int {
+	if err == nil && total > 0 {
+		return total - 1
+	}
+	return total
+}
+
+// writeChunk writes chunk and flushes it. An empty chunk is a no-op. It
+// reports false when the client has gone away.
+func writeChunk(w http.ResponseWriter, rc *http.ResponseController, chunk []byte) bool {
+	if len(chunk) == 0 {
+		return true
+	}
+	if _, err := w.Write(chunk); err != nil {
+		return false
+	}
+	_ = rc.Flush()
+	return true
+}
+
+// failStream reports a stream error: an answer when nothing was sent yet,
+// otherwise an aborted connection.
+func failStream(w http.ResponseWriter, sent bool, err error) {
+	if sent {
+		panic(http.ErrAbortHandler)
+	}
+	w.Header().Del(headerContentType)
+	w.Header().Del("Content-Length")
+	WriteError(w, err)
+}
+
+// WriteError answers err with the mirror's status and code. ErrMissOffline
+// (and ErrOffline) get a plain 404 with X-OP-Mirror: miss-offline; adapters
+// that have a native "not found" answer write that themselves.
+func WriteError(w http.ResponseWriter, err error) {
+	var status int
+	var code string
+	switch {
+	case errors.Is(err, ErrMissOffline), errors.Is(err, ErrOffline):
+		w.Header().Set(HeaderMirror, MissOffline)
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	case errors.Is(err, ErrHostNotAllowed):
+		status, code = http.StatusBadGateway, codeHostNotAllowed
+	case errors.Is(err, ErrIntegrityUnknown):
+		status, code = http.StatusConflict, codeIntegrityUnknown
+	case errors.Is(err, store.ErrIntegrity):
+		status, code = http.StatusBadGateway, codeIntegrityFailed
+	case errors.Is(err, store.ErrSpaceExhausted):
+		status, code = http.StatusInsufficientStorage, codeSpaceExhausted
+	case errors.Is(err, ErrUpstream):
+		status, code = http.StatusBadGateway, codeUpstreamFailed
+	default:
+		status, code = http.StatusInternalServerError, codeIOFailed
+	}
+	w.Header().Set(headerContentType, "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Code string `json:"code"`
+	}{code})
+}

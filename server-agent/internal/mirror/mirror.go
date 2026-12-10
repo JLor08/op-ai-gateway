@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// Package mirror is the source-type core of the storage mirror: the source
+// and adapter types, the allowlisted upstream fetcher (fetch.go), the
+// single-flight fetch-verify-store cache (cache.go) and the helpers adapters
+// answer with (serve_util.go). Source-type adapters (pypi, ...) build on it.
+package mirror
+
+import (
+	"errors"
+	"net/http"
+	"net/url"
+	"op-ai-server-agent/internal/mirror/store"
+	"op-ai-server-agent/internal/sample"
+	"strings"
+)
+
+// Source is one mirror source as the storage server serves it.
+type Source struct {
+	Name, Type string
+	Config     map[string]string
+	// RedirectHosts are the bare host names the fetcher may contact besides
+	// the base host (redirect targets and file hosts).
+	RedirectHosts []string
+	// CredentialEnv names the environment variable holding the upstream
+	// token ("" = none). The token is read per request and sent only to the
+	// base host, and only from a name that starts with OP_MIRROR_CRED_.
+	CredentialEnv string
+	// BaseURLField is the Config key holding the upstream base URL, taken
+	// from the type's Adapter.BaseURLField by whoever builds the Source.
+	BaseURLField string
+}
+
+// BaseHost returns the normalized host of the source's base URL: lower case,
+// with a default :443 port dropped. The base URL must be https.
+func (s Source) BaseHost() (string, error) {
+	if s.BaseURLField == "" {
+		return "", errors.New("mirror: source has no base URL field")
+	}
+	u, err := url.Parse(s.Config[s.BaseURLField])
+	if err != nil {
+		return "", errors.New("mirror: invalid base URL")
+	}
+	if u.Scheme != "https" || u.Hostname() == "" {
+		return "", errors.New("mirror: base URL must be an https URL with a host")
+	}
+	return normalizeHost(u.Host), nil
+}
+
+// normalizeHost lower-cases a URL host and drops a default :443 port, so
+// "Hub.Example:443" and "hub.example" compare equal.
+func normalizeHost(h string) string {
+	return strings.TrimSuffix(strings.ToLower(h), ":443")
+}
+
+// Adapter implements one source type.
+type Adapter interface {
+	// Type is the descriptor reported in the agent's capabilities.
+	Type() sample.MirrorType
+	// BaseURLField names the config field holding the upstream base URL.
+	BaseURLField() string
+	// Handler serves the paths below /<source>/ (the prefix is stripped).
+	Handler(env Env) http.Handler
+}
+
+// Env is what an adapter's handler works with: the source, the shared cache
+// and the origin to record for fetched artifacts.
+type Env struct {
+	Source Source
+	Cache  *Cache
+	Origin store.Origin
+}

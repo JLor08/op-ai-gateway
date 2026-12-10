@@ -89,18 +89,30 @@ func (d *Driver) Applied() bool {
 	return d.applied
 }
 
-// Report merges every consumer's report and marshals it; false when it is empty.
+// Report merges every consumer's report and marshals it; false when it is
+// empty. The consumers' mirror lists are concatenated into one mirror part,
+// present only when one of them holds an entry.
 func (d *Driver) Report() (json.RawMessage, bool) {
 	if d == nil {
 		return nil, false
 	}
 	merged := Report{Jobs: []JobReport{}}
+	var mirror MirrorReport
 	for _, c := range d.consumers {
 		r := c.Report()
 		merged.Jobs = append(merged.Jobs, r.Jobs...)
 		merged.HFLists = append(merged.HFLists, r.HFLists...)
+		if m := r.Mirror; m != nil {
+			mirror.Prefill = append(mirror.Prefill, m.Prefill...)
+			mirror.Fills = append(mirror.Fills, m.Fills...)
+			mirror.CacheDeletes = append(mirror.CacheDeletes, m.CacheDeletes...)
+		}
 	}
-	if len(merged.Jobs) == 0 && len(merged.HFLists) == 0 {
+	if len(mirror.Prefill) > 0 || len(mirror.Fills) > 0 || len(mirror.CacheDeletes) > 0 {
+		normalizeMirrorReport(&mirror)
+		merged.Mirror = &mirror
+	}
+	if len(merged.Jobs) == 0 && len(merged.HFLists) == 0 && merged.Mirror == nil {
 		return nil, false
 	}
 	raw, err := marshalReport(merged)
@@ -141,7 +153,7 @@ func marshalReport(r Report) (json.RawMessage, error) {
 	if err != nil || len(raw) <= maxReportBytes {
 		return raw, err
 	}
-	bare := Report{Jobs: make([]JobReport, len(r.Jobs)), HFLists: r.HFLists}
+	bare := Report{Jobs: make([]JobReport, len(r.Jobs)), HFLists: r.HFLists, Mirror: r.Mirror}
 	logs := 0
 	for i, j := range r.Jobs {
 		if j.ScriptLog != "" {

@@ -21,6 +21,7 @@ export type View =
   | 'models'
   | 'servers'
   | 'storageServers'
+  | 'mirror'
   | 'providers'
   | 'resourceGroups'
   | 'services'

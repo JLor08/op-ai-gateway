@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
 	"os"
@@ -618,7 +619,7 @@ func TestScriptStopRacingShellExit(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		scriptExitedHook = cancel
-		err := RunScript(ctx, ScriptRun{Dir: dir, Script: "./s.sh", Env: ScriptEnv(dir, "n", "v", "p"), Timeout: time.Minute, Log: &TailBuffer{}})
+		err := RunScript(ctx, ScriptRun{Dir: dir, Script: "./s.sh", Env: ScriptEnv(dir, "n", "v", "p", nil), Timeout: time.Minute, Log: &TailBuffer{}})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
@@ -767,7 +768,7 @@ func TestScriptStragglerDoesNotHang(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "s.sh"), []byte(script), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	env := append(ScriptEnv(dir, "n", "v", "p"), "OP_TEST_STRAGGLER_PID="+pidFile)
+	env := append(ScriptEnv(dir, "n", "v", "p", nil), "OP_TEST_STRAGGLER_PID="+pidFile)
 	log := &TailBuffer{}
 	start := time.Now()
 	err = RunScript(context.Background(), ScriptRun{Dir: dir, Script: "./s.sh", Env: env, Timeout: time.Minute, Log: log})
@@ -782,5 +783,99 @@ func TestScriptStragglerDoesNotHang(t *testing.T) {
 	}
 	if processGone(pid) {
 		t.Fatal("the straggler did not survive the group kill; the test proves nothing")
+	}
+}
+
+// mirrorEnvFixture is what clientcfg.Env produces for a profile with a
+// primary and an extra pypi source on the default forwarder port.
+func mirrorEnvFixture() []string {
+	return clientcfg.Env(clientcfg.Profile{Host: "127.0.0.1", Port: 7480, PyPI: []clientcfg.PySource{
+		{Name: "pypi", Primary: true}, {Name: "pytorch-cu128"},
+	}})
+}
+
+func TestScriptEnvWithMirror(t *testing.T) {
+	t.Setenv("HOME", "/home/u")
+	t.Setenv("TMPDIR", "/tmp/x")
+	mirror := mirrorEnvFixture()
+	got := ScriptEnv("/d", "n", "v", "p", mirror)
+	want := append([]string{
+		"PATH=" + scriptPATH, "HOME=/home/u", "LANG=C.UTF-8", "TMPDIR=/tmp/x",
+		"OP_INSTALL_DIR=/d", "OP_PACKAGE_NAME=n", "OP_PACKAGE_VERSION=v", "OP_PLATFORM=p",
+	}, mirror...)
+	if !slices.Equal(got, want) {
+		t.Fatalf("ScriptEnv =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	// Without a mirror the two reserved hooks stay, empty.
+	got = ScriptEnv("/d", "n", "v", "p", nil)
+	if n := len(got); n < 2 || got[n-2] != "OP_MIRROR_PIP_INDEX_URL=" || got[n-1] != "OP_MIRROR_CA_FILE=" {
+		t.Fatalf("ScriptEnv without a mirror ends %v", got)
+	}
+
+	// A mirror without pypi sources still leaves OP_MIRROR_PIP_INDEX_URL
+	// set (empty), so a script can always read both hooks.
+	noPyPI := clientcfg.Env(clientcfg.Profile{Host: "127.0.0.1", Port: 7480})
+	got = ScriptEnv("/d", "n", "v", "p", noPyPI)
+	for _, w := range []string{"OP_MIRROR_URL=http://127.0.0.1:7480/", "OP_MIRROR_CA_FILE=", "OP_MIRROR_PIP_INDEX_URL="} {
+		if !slices.Contains(got, w) {
+			t.Errorf("ScriptEnv lacks %q: %v", w, got)
+		}
+	}
+	assertUniqueNames(t, got)
+}
+
+func TestScriptEnvDropsForeignNames(t *testing.T) {
+	mirror := append([]string{
+		"PATH=/evil", "HOME=/evil", "LD_PRELOAD=/evil.so", "OP_AGENT_TOKEN=x", "no-equals-sign", "=x",
+		"OP_MIRROR_CA_FILE=/etc/ssl/evil.pem", // always empty: a value is dropped, the later empty one kept
+	}, mirrorEnvFixture()...)
+	mirror = append(mirror, "PIP_INDEX_URL=http://second.invalid/", "pip_index_url=http://lower.invalid/")
+	got := ScriptEnv("/d", "n", "v", "p", mirror)
+	want := ScriptEnv("/d", "n", "v", "p", mirrorEnvFixture())
+	if !slices.Equal(got, want) {
+		t.Fatalf("ScriptEnv kept foreign or repeated entries:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func assertUniqueNames(t *testing.T, env []string) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if seen[k] {
+			t.Errorf("%s set twice in %v", k, env)
+		}
+		seen[k] = true
+	}
+}
+
+func TestScriptedInstallPassesMirrorEnv(t *testing.T) {
+	requireNonRoot(t)
+	src, srv := newFakeSource(t)
+	out := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	opts := scriptOpts(t, led)
+	opts.BinariesDir, opts.ModelsDir = e.bins, e.models
+	var targets []string
+	opts.MirrorEnv = func(target string) []string {
+		targets = append(targets, target)
+		return mirrorEnvFixture()
+	}
+	in, _ := newLifecycle(t, opts)
+	unsealOnCleanup(t, filepath.Join(e.bins, "llama.cpp", "b6100"))
+
+	script := "set -e\nenv > " + filepath.Join(out, "env.txt") + "\n" + createsVenv
+	in.Apply(docOf(scriptedCopy(t, src, srv, "job-m", opts.Platform, script)))
+	waitPhase(t, in, "job-m", transfer.PhaseDone)
+
+	env := readEnvDump(t, filepath.Join(out, "env.txt"))
+	for _, kv := range mirrorEnvFixture() {
+		k, v, _ := strings.Cut(kv, "=")
+		if got, ok := env[k]; !ok || got != v {
+			t.Errorf("script env %s = %q (set %v), want %q", k, got, ok, v)
+		}
 	}
 }

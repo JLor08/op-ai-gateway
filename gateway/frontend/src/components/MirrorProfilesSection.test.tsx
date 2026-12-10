@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MirrorProfilesSection } from './MirrorProfilesSection';
+import { messages } from '../i18n';
+import type { MirrorProfile, MirrorSource } from '../api';
+import { pypiType } from './mirror/__fixtures__/mirrorFixtures';
+
+const t = messages.de;
+afterEach(cleanup);
+
+function source(id: string, name: string): MirrorSource {
+  return {
+    id,
+    name,
+    type: 'pypi',
+    config: { base_url: `https://${name}.example.test/simple` },
+    redirect_hosts: [],
+    variant_group: '',
+    sync: false,
+    served_by: [],
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+  };
+}
+const sources = [source('s1', 'pypi'), source('s2', 'pytorch-cu128')];
+
+const profile: MirrorProfile = {
+  id: 'p1',
+  name: 'cuda',
+  target: { platform: 'linux-x86_64', python_version: '3.12', manylinux: '2_28' },
+  sources: [
+    { source_id: 's1', name: 'pypi', type: 'pypi', primary: true },
+    { source_id: 's2', name: 'pytorch-cu128', type: 'pypi', primary: false },
+  ],
+  prefill: [{ type: 'pypi', spec: 'torch==2.5.1' }],
+  assigned_servers: [{ server_id: 'ai1', name: 'GPU 1' }],
+  created_at: '2026-12-01T00:00:00Z',
+  updated_at: '2026-12-01T00:00:00Z',
+};
+
+function renderIt(profiles: MirrorProfile[] = [profile], extra: Record<string, unknown> = {}) {
+  const api = {
+    createMirrorProfile: vi.fn(async () => profile),
+    updateMirrorProfile: vi.fn(async () => profile),
+    deleteMirrorProfile: vi.fn(async () => undefined),
+    listMirrorPrefillRuns: vi.fn(async () => []),
+    startMirrorPrefill: vi.fn(),
+    ...extra,
+  };
+  render(
+    <MirrorProfilesSection
+      t={t}
+      api={api as never}
+      types={[pypiType]}
+      sources={sources}
+      profiles={profiles}
+      onChanged={vi.fn()}
+    />,
+  );
+  return api;
+}
+
+function addSource(name: string) {
+  fireEvent.mouseDown(screen.getByRole('combobox', { name: t.mirrorProfileAddSource }));
+  fireEvent.click(screen.getByRole('option', { name: `${name} (pypi)` }));
+}
+
+describe('MirrorProfilesSection', () => {
+  it('lists the profile with its ordered sources, primary, target and servers', async () => {
+    renderIt();
+    const row = screen.getByRole('row', { name: /GPU 1/ });
+    expect(within(row).getByText(`pypi (${t.mirrorPrimary}) → pytorch-cu128`)).toBeInTheDocument();
+    expect(
+      within(row).getByText('platform=linux-x86_64, python_version=3.12, manylinux=2_28'),
+    ).toBeInTheDocument();
+    // One prefill panel per profile.
+    expect(
+      await screen.findByRole('region', { name: t.mirrorPrefillPanelTitle('cuda') }),
+    ).toBeInTheDocument();
+  });
+
+  it('reorders the sources with up/down and sends the new order', async () => {
+    const api = renderIt();
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorEdit }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorMoveUp('pytorch-cu128') }));
+    const items = within(within(dialog).getByRole('list', { name: t.mirrorColSources }))
+      .getAllByRole('listitem')
+      .map((li) => li.getAttribute('data-testid'));
+    expect(items).toEqual(['mirror-profile-source-pytorch-cu128', 'mirror-profile-source-pypi']);
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.updateMirrorProfile).toHaveBeenCalledTimes(1));
+    expect(api.updateMirrorProfile).toHaveBeenCalledWith('p1', {
+      name: 'cuda',
+      target: { platform: 'linux-x86_64', python_version: '3.12', manylinux: '2_28' },
+      sources: [
+        { source_id: 's2', primary: false },
+        { source_id: 's1', primary: true },
+      ],
+      prefill: [{ type: 'pypi', spec: 'torch==2.5.1' }],
+    });
+  });
+
+  it('keeps the primary toggle single-select', async () => {
+    const api = renderIt();
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorEdit }));
+    const dialog = screen.getByRole('dialog');
+    const first = within(dialog).getByRole('checkbox', { name: t.mirrorPrimaryFor('pypi') });
+    const second = within(dialog).getByRole('checkbox', {
+      name: t.mirrorPrimaryFor('pytorch-cu128'),
+    });
+    expect(first).toBeChecked();
+    expect(second).not.toBeChecked();
+    fireEvent.click(second);
+    expect(first).not.toBeChecked();
+    expect(second).toBeChecked();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.updateMirrorProfile).toHaveBeenCalledTimes(1));
+    expect(api.updateMirrorProfile).toHaveBeenCalledWith(
+      'p1',
+      expect.objectContaining({
+        sources: [
+          { source_id: 's1', primary: false },
+          { source_id: 's2', primary: true },
+        ],
+      }),
+    );
+  });
+
+  it('renders the target fields from the descriptor with the default 2_28 and posts a new profile', async () => {
+    const api = renderIt([]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorProfileAdd }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'cpu' } });
+    // No source yet: no target fields.
+    expect(within(dialog).queryByRole('combobox', { name: /manylinux/ })).toBeNull();
+    addSource('pypi');
+    expect(within(dialog).getByRole('combobox', { name: /^platform/ })).toBeInTheDocument();
+    expect(within(dialog).getByLabelText(/^python_version/)).toHaveValue('');
+    expect(within(dialog).getByRole('combobox', { name: /manylinux/ })).toHaveTextContent('2_28');
+    // The first pypi source becomes the primary.
+    expect(
+      within(dialog).getByRole('checkbox', { name: t.mirrorPrimaryFor('pypi') }),
+    ).toBeChecked();
+
+    fireEvent.mouseDown(within(dialog).getByRole('combobox', { name: /^platform/ }));
+    fireEvent.click(screen.getByRole('option', { name: 'linux-aarch64' }));
+    fireEvent.change(within(dialog).getByLabelText(/^python_version/), {
+      target: { value: '3.12' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillSpec), {
+      target: { value: ' numpy ' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.createMirrorProfile).toHaveBeenCalledTimes(1));
+    expect(api.createMirrorProfile).toHaveBeenCalledWith({
+      name: 'cpu',
+      target: { platform: 'linux-aarch64', python_version: '3.12', manylinux: '2_28' },
+      sources: [{ source_id: 's1', primary: true }],
+      prefill: [{ type: 'pypi', spec: 'numpy' }],
+    });
+  });
+
+  it('keeps the rows after a removed middle prefill row, and sends no row id', async () => {
+    const withThree: MirrorProfile = {
+      ...profile,
+      prefill: [
+        { type: 'pypi', spec: 'alpha' },
+        { type: 'pypi', spec: 'beta' },
+        { type: 'pypi', spec: 'gamma' },
+      ],
+    };
+    const api = renderIt([withThree]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorEdit }));
+    const dialog = screen.getByRole('dialog');
+    const specs = () => within(dialog).getAllByLabelText(t.mirrorPrefillSpec) as HTMLInputElement[];
+    // Typed input on the last row must stay with that row.
+    fireEvent.change(specs()[2], { target: { value: 'gamma==1' } });
+    const [first, , last] = specs();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillRemoveEntry(2) }));
+    expect(specs().map((i) => i.value)).toEqual(['alpha', 'gamma==1']);
+    // The rows after the removed one are the same inputs, not re-used ones.
+    expect(specs()[0]).toBe(first);
+    expect(specs()[1]).toBe(last);
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.updateMirrorProfile).toHaveBeenCalledTimes(1));
+    expect(api.updateMirrorProfile).toHaveBeenCalledWith(
+      'p1',
+      expect.objectContaining({
+        prefill: [
+          { type: 'pypi', spec: 'alpha' },
+          { type: 'pypi', spec: 'gamma==1' },
+        ],
+      }),
+    );
+  });
+});

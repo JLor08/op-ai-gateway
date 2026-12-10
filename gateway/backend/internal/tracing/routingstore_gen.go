@@ -64,6 +64,30 @@ func (_d *RoutingStoreWithTracing) ActiveMappingsForModel(ctx context.Context, g
 	return _d.Store.ActiveMappingsForModel(ctx, gatewayModel, apiFlavor)
 }
 
+func (_d *RoutingStoreWithTracing) ActiveMirrorCacheDeletes(ctx context.Context) (ma1 []_sourceRouting.MirrorCacheDelete, err error) {
+	ctx, span := Start(ctx, "routing.Store.ActiveMirrorCacheDeletes")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ActiveMirrorCacheDeletes(ctx)
+}
+
+func (_d *RoutingStoreWithTracing) ActiveMirrorPrefillRuns(ctx context.Context) (ma1 []_sourceRouting.MirrorPrefillRun, err error) {
+	ctx, span := Start(ctx, "routing.Store.ActiveMirrorPrefillRuns")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ActiveMirrorPrefillRuns(ctx)
+}
+
 func (_d *RoutingStoreWithTracing) ActiveStorageJobs(ctx context.Context) (sa1 []_sourceRouting.StorageJob, err error) {
 	ctx, span := Start(ctx, "routing.Store.ActiveStorageJobs")
 	defer span.End()
@@ -364,6 +388,54 @@ func (_d *RoutingStoreWithTracing) CreateMapping(ctx context.Context, mapping _s
 	return _d.Store.CreateMapping(ctx, mapping)
 }
 
+func (_d *RoutingStoreWithTracing) CreateMirrorCacheDelete(ctx context.Context, d _sourceRouting.MirrorCacheDelete) (err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateMirrorCacheDelete")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateMirrorCacheDelete(ctx, d)
+}
+
+func (_d *RoutingStoreWithTracing) CreateMirrorPrefillRun(ctx context.Context, run _sourceRouting.MirrorPrefillRun) (err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateMirrorPrefillRun")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateMirrorPrefillRun(ctx, run)
+}
+
+func (_d *RoutingStoreWithTracing) CreateMirrorProfile(ctx context.Context, p _sourceRouting.MirrorProfile) (err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateMirrorProfile")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateMirrorProfile(ctx, p)
+}
+
+func (_d *RoutingStoreWithTracing) CreateMirrorSource(ctx context.Context, src _sourceRouting.MirrorSource) (err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateMirrorSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateMirrorSource(ctx, src)
+}
+
 func (_d *RoutingStoreWithTracing) CreateModelGroup(ctx context.Context, group _sourceRouting.ModelGroup) (err error) {
 	ctx, span := Start(ctx, "routing.Store.CreateModelGroup")
 	defer span.End()
@@ -556,6 +628,42 @@ func (_d *RoutingStoreWithTracing) DeleteMappingReasoning(ctx context.Context, m
 	return _d.Store.DeleteMappingReasoning(ctx, mappingID)
 }
 
+func (_d *RoutingStoreWithTracing) DeleteMirrorIdentity(ctx context.Context, serverID string, kind string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteMirrorIdentity")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteMirrorIdentity(ctx, serverID, kind)
+}
+
+func (_d *RoutingStoreWithTracing) DeleteMirrorProfile(ctx context.Context, id string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteMirrorProfile")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteMirrorProfile(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) DeleteMirrorSource(ctx context.Context, id string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteMirrorSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteMirrorSource(ctx, id)
+}
+
 func (_d *RoutingStoreWithTracing) DeleteModelGroup(ctx context.Context, id string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.DeleteModelGroup")
 	defer span.End()
@@ -710,6 +818,18 @@ func (_d *RoutingStoreWithTracing) EndClusterMemberRun(ctx context.Context, head
 		}
 	}()
 	return _d.Store.EndClusterMemberRun(ctx, headSpecID, position, startedAt)
+}
+
+func (_d *RoutingStoreWithTracing) FinishMirrorCacheDelete(ctx context.Context, id string, state string, code string, entries int64, bytes int64, at time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.FinishMirrorCacheDelete")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.FinishMirrorCacheDelete(ctx, id, state, code, entries, bytes, at)
 }
 
 func (_d *RoutingStoreWithTracing) FinishStorageCopyJob(ctx context.Context, id string, out _sourceRouting.StorageJobOutcome) (err error) {
@@ -904,6 +1024,66 @@ func (_d *RoutingStoreWithTracing) MappingsByServer(ctx context.Context, serverI
 	return _d.Store.MappingsByServer(ctx, serverID)
 }
 
+func (_d *RoutingStoreWithTracing) MarkMirrorCacheDeleteProgress(ctx context.Context, id string, at time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.MarkMirrorCacheDeleteProgress")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.MarkMirrorCacheDeleteProgress(ctx, id, at)
+}
+
+func (_d *RoutingStoreWithTracing) MirrorIdentities(ctx context.Context) (ma1 []_sourceRouting.MirrorIdentity, err error) {
+	ctx, span := Start(ctx, "routing.Store.MirrorIdentities")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.MirrorIdentities(ctx)
+}
+
+func (_d *RoutingStoreWithTracing) MirrorPrefillRuns(ctx context.Context, profileID string, limit int) (ma1 []_sourceRouting.MirrorPrefillRun, err error) {
+	ctx, span := Start(ctx, "routing.Store.MirrorPrefillRuns")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.MirrorPrefillRuns(ctx, profileID, limit)
+}
+
+func (_d *RoutingStoreWithTracing) MirrorProfiles(ctx context.Context) (ma1 []_sourceRouting.MirrorProfile, err error) {
+	ctx, span := Start(ctx, "routing.Store.MirrorProfiles")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.MirrorProfiles(ctx)
+}
+
+func (_d *RoutingStoreWithTracing) MirrorSources(ctx context.Context) (ma1 []_sourceRouting.MirrorSource, err error) {
+	ctx, span := Start(ctx, "routing.Store.MirrorSources")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.MirrorSources(ctx)
+}
+
 func (_d *RoutingStoreWithTracing) ModelGroupByID(ctx context.Context, id string) (m1 _sourceRouting.ModelGroup, err error) {
 	ctx, span := Start(ctx, "routing.Store.ModelGroupByID")
 	defer span.End()
@@ -1094,6 +1274,54 @@ func (_d *RoutingStoreWithTracing) PruneVendorCreditReadings(ctx context.Context
 		}
 	}()
 	return _d.Store.PruneVendorCreditReadings(ctx, before)
+}
+
+func (_d *RoutingStoreWithTracing) PutMirrorIdentity(ctx context.Context, id _sourceRouting.MirrorIdentity) (err error) {
+	ctx, span := Start(ctx, "routing.Store.PutMirrorIdentity")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PutMirrorIdentity(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) PutMirrorPrefillFill(ctx context.Context, runID string, fill _sourceRouting.MirrorPrefillFill) (err error) {
+	ctx, span := Start(ctx, "routing.Store.PutMirrorPrefillFill")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PutMirrorPrefillFill(ctx, runID, fill)
+}
+
+func (_d *RoutingStoreWithTracing) PutMirrorPrefillResults(ctx context.Context, runID string, results []_sourceRouting.MirrorPrefillResult) (err error) {
+	ctx, span := Start(ctx, "routing.Store.PutMirrorPrefillResults")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PutMirrorPrefillResults(ctx, runID, results)
+}
+
+func (_d *RoutingStoreWithTracing) PutStorageMirrorSettings(ctx context.Context, st _sourceRouting.StorageMirrorSettings) (err error) {
+	ctx, span := Start(ctx, "routing.Store.PutStorageMirrorSettings")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PutStorageMirrorSettings(ctx, st)
 }
 
 func (_d *RoutingStoreWithTracing) RPCMemberSpecByID(ctx context.Context, id string) (r1 _sourceRouting.RPCMemberSpec, b1 bool, err error) {
@@ -2116,6 +2344,18 @@ func (_d *RoutingStoreWithTracing) StorageJobsByTargetKind(ctx context.Context, 
 	return _d.Store.StorageJobsByTargetKind(ctx, serverID, kind, active, limit)
 }
 
+func (_d *RoutingStoreWithTracing) StorageMirrorSettingsAll(ctx context.Context) (sa1 []_sourceRouting.StorageMirrorSettings, err error) {
+	ctx, span := Start(ctx, "routing.Store.StorageMirrorSettingsAll")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StorageMirrorSettingsAll(ctx)
+}
+
 func (_d *RoutingStoreWithTracing) StoragePackage(ctx context.Context, id string) (s1 _sourceRouting.StoragePackage, err error) {
 	ctx, span := Start(ctx, "routing.Store.StoragePackage")
 	defer span.End()
@@ -2306,6 +2546,42 @@ func (_d *RoutingStoreWithTracing) UpdateMappingOpportunisticMetrics(ctx context
 		}
 	}()
 	return _d.Store.UpdateMappingOpportunisticMetrics(ctx, id, genSample, promptSample, alpha, at)
+}
+
+func (_d *RoutingStoreWithTracing) UpdateMirrorPrefillRun(ctx context.Context, run _sourceRouting.MirrorPrefillRun) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateMirrorPrefillRun")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateMirrorPrefillRun(ctx, run)
+}
+
+func (_d *RoutingStoreWithTracing) UpdateMirrorProfile(ctx context.Context, p _sourceRouting.MirrorProfile) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateMirrorProfile")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateMirrorProfile(ctx, p)
+}
+
+func (_d *RoutingStoreWithTracing) UpdateMirrorSource(ctx context.Context, src _sourceRouting.MirrorSource) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateMirrorSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateMirrorSource(ctx, src)
 }
 
 func (_d *RoutingStoreWithTracing) UpdateModelGroup(ctx context.Context, group _sourceRouting.ModelGroup) (err error) {
@@ -2824,7 +3100,7 @@ func (_d *RoutingStoreWithTracing) UpsertTelemetry(ctx context.Context, telemetr
 	return _d.Store.UpsertTelemetry(ctx, telemetry)
 }
 
-func (_d *RoutingStoreWithTracing) UpsertTransferCapabilities(ctx context.Context, serverID string, storageJSON *string, installJSON *string, at time.Time) (err error) {
+func (_d *RoutingStoreWithTracing) UpsertTransferCapabilities(ctx context.Context, serverID string, storageJSON *string, installJSON *string, mirrorJSON *string, mirrorClientJSON *string, at time.Time) (err error) {
 	ctx, span := Start(ctx, "routing.Store.UpsertTransferCapabilities")
 	defer span.End()
 	defer func() {
@@ -2833,7 +3109,7 @@ func (_d *RoutingStoreWithTracing) UpsertTransferCapabilities(ctx context.Contex
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.Store.UpsertTransferCapabilities(ctx, serverID, storageJSON, installJSON, at)
+	return _d.Store.UpsertTransferCapabilities(ctx, serverID, storageJSON, installJSON, mirrorJSON, mirrorClientJSON, at)
 }
 
 func (_d *RoutingStoreWithTracing) UpsertVendorAccountUsage(ctx context.Context, u _sourceRouting.VendorAccountUsage) (err error) {

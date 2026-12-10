@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wslentry"
 	"regexp"
@@ -250,6 +251,53 @@ func (t *WSLTarget) check(ctx context.Context) checkResult {
 		r.space = &space
 	}
 	return r
+}
+
+// Running reports whether the distro is in wsl.exe --list --running, a call
+// that addresses no distro and so never starts a stopped one. A failing list,
+// or a target that may not call into its distro at all, counts as not
+// running.
+func (t *WSLTarget) Running(ctx context.Context) bool {
+	if t.usable() != nil {
+		return false
+	}
+	running, err := t.listed(ctx, wslentry.RunningArgs())
+	return err == nil && running
+}
+
+// Features is the "features" list of the helper's version answer (nil for a
+// helper that lists none). It addresses the distro, so ask it only of a
+// running one (Running). An error means no answer.
+func (t *WSLTarget) Features(ctx context.Context) ([]string, error) {
+	var ver struct {
+		Features []string `json:"features"`
+	}
+	if err := t.call(ctx, "version", false, nil, nil, &ver); err != nil {
+		return nil, err
+	}
+	return ver.Features, nil
+}
+
+// MirrorConfigAnswer is the helper's mirror-config answer: the states of the
+// files it handled, the names of those that failed, and mirror-setup's state
+// in the distro (JSON null without one).
+type MirrorConfigAnswer struct {
+	Files  []clientcfg.FileStatus `json:"files"`
+	Failed []string               `json:"failed"`
+	Setup  json.RawMessage        `json:"setup"`
+}
+
+// MirrorConfig runs `install-helper mirror-config` with header (marshalled
+// and framed like every Call header). A failure answer that carries the
+// answer fields -- copy.io_failed when a file failed: Files are the files
+// that succeeded, Failed the others, Setup as on success -- is returned
+// together with its error (Call decodes a failure answer too); a call
+// without a helper answer returns a zero answer with the error. It
+// addresses the distro, so ask it only of a running one.
+func (t *WSLTarget) MirrorConfig(ctx context.Context, header any) (MirrorConfigAnswer, error) {
+	var ans MirrorConfigAnswer
+	err := t.Call(ctx, "mirror-config", nil, header, nil, &ans)
+	return ans, err
 }
 
 // listed reports whether the distro is in the wsl.exe list args asks for

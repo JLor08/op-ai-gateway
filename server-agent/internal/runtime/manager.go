@@ -252,6 +252,14 @@ type ManagerOptions struct {
 	// PATH/HOME (see ExpandPlaceholders). os.Getenv in production; injected
 	// in tests so no real environment variable is required.
 	Getenv func(string) string
+	// MirrorEnv returns the mirror environment (clientcfg.Env of the local
+	// forwarder) a child gets as defaults (agentBaseEnv: only
+	// clientcfg.EnvNames, a name the spec's own env sets is the spec's), for
+	// the launch's target: "native", or "wsl:<distro>" for a wsl spec (none
+	// for a distro whose helper does not take mirror entries). It is called
+	// on the owner goroutine at every launch and must not block. nil, or an
+	// empty list, means no mirror.
+	MirrorEnv func(target string) []string
 	// GPUVendor is the GPU stack this HOST actually has, discovered locally
 	// by main.go from collector.DetectGPUCollectors() -- never a
 	// gateway-supplied value. It is the legacy vendor: the one a spec GPU
@@ -500,6 +508,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		m:                   m,
 		policy:              policy,
 		getenv:              getenv,
+		mirrorEnv:           opts.MirrorEnv,
 		gpuVendor:           opts.GPUVendor,
 		gpuVendors:          opts.GPUVendors,
 		specsFromLocalFile:  opts.SpecsFromLocalFile,
@@ -1768,6 +1777,8 @@ type owner struct {
 	m      *Manager
 	policy LocalPolicy
 	getenv func(string) string
+	// mirrorEnv is ManagerOptions.MirrorEnv (nil: no mirror).
+	mirrorEnv func(target string) []string
 	// processTrees is ManagerOptions.ProcessTrees, fixed at construction.
 	processTrees func(root int, members func() []int) (unregister func())
 	// gpuVendor is fixed for the process lifetime (the host's hardware does
@@ -5038,7 +5049,15 @@ func (o *owner) startProcess(st *specState) {
 		port = p
 	}
 
-	ex, err := expandSpec(spec, port, topo, o.getenv, o.configFilesDir)
+	var mirror []string
+	if o.mirrorEnv != nil {
+		target := "native"
+		if spec.IsWSL() {
+			target = "wsl:" + spec.WSLDistro()
+		}
+		mirror = o.mirrorEnv(target)
+	}
+	ex, err := expandSpec(spec, port, topo, o.getenv, o.configFilesDir, mirror)
 	if err != nil {
 		// Already validated above (that dry run used port 0); reaching
 		// here would mean ExpandPlaceholders' result depends on the port

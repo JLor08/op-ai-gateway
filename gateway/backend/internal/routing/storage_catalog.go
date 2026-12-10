@@ -196,10 +196,12 @@ func StorageJobInstallTarget(target string) string {
 	return target
 }
 
-// TransferCapabilities is the agent-reported storage/install capability
-// documents of one server, kept verbatim as JSON.
+// TransferCapabilities is the agent-reported storage, install, mirror and
+// mirror_client capability documents of one server, kept verbatim as JSON.
+// A document the agent never reported reads back empty.
 type TransferCapabilities struct {
 	ServerID, StorageJSON, InstallJSON string
+	MirrorJSON, MirrorClientJSON       string
 	UpdatedAt                          time.Time
 }
 
@@ -257,7 +259,7 @@ type StorageCatalogStore interface {
 
 	// UpsertTransferCapabilities writes the non-nil documents; a nil one leaves
 	// its column untouched. An unknown server is store.ErrNotFound.
-	UpsertTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON *string, at time.Time) error
+	UpsertTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON, mirrorJSON, mirrorClientJSON *string, at time.Time) error
 	TransferCapabilities(ctx context.Context, serverID string) (TransferCapabilities, bool, error)
 }
 

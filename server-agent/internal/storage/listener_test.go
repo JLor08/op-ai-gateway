@@ -301,3 +301,87 @@ func TestStartWithLeafServesTLSAtOnce(t *testing.T) {
 	}
 	_ = c.Close()
 }
+
+// TestListenerMountsMirror: Options.Mirror is mounted at /v1/mirror/ on the
+// same listener and under the same transport rule as the other routes:
+// plaintext for loopback peers before a leaf, TLS only once one is loaded.
+func TestListenerMountsMirror(t *testing.T) {
+	cert, pool := selfSignedCert(t)
+	var loaded atomic.Bool
+	var hits atomic.Int32
+	var lastPath atomic.Value
+	mirror := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		lastPath.Store(r.URL.Path)
+		w.WriteHeader(http.StatusTeapot)
+	})
+	s, err := New(Options{
+		ModelsDir:  t.TempDir(),
+		ListenHost: "127.0.0.1",
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return &cert, nil
+		},
+		LeafLoaded: loaded.Load,
+		Mirror:     mirror,
+		freeSpace:  func(string) (uint64, error) { return 1 << 40, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	addr := s.listenAddr()
+
+	resp, err := http.Get("http://" + addr + "/v1/mirror/x/y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTeapot || hits.Load() != 1 || lastPath.Load() != "/v1/mirror/x/y" {
+		t.Fatalf("plaintext loopback: %d, hits %d, path %v", resp.StatusCode, hits.Load(), lastPath.Load())
+	}
+	// The other routes are unaffected.
+	if resp, err := http.Get("http://" + addr + "/v1/uploads/job-x"); err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("uploads route: %v %v", resp, err)
+	} else {
+		_ = resp.Body.Close()
+	}
+
+	loaded.Store(true)
+	s.ReloadCert()
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "storage.test", MinVersion: tls.VersionTLS12}}}
+	resp, err = client.Get("https://" + addr + "/v1/mirror/x/y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTeapot || resp.TLS == nil || hits.Load() != 2 {
+		t.Fatalf("TLS: %d, tls %v, hits %d", resp.StatusCode, resp.TLS != nil, hits.Load())
+	}
+	plain := &http.Client{Timeout: 2 * time.Second}
+	if resp, err := plain.Get("http://" + addr + "/v1/mirror/x/y"); err == nil {
+		_ = resp.Body.Close()
+	}
+	if hits.Load() != 2 {
+		t.Fatal("a plaintext request reached the mirror on the TLS listener")
+	}
+}
+
+// TestListenerWithoutMirror: no handler, no route.
+func TestListenerWithoutMirror(t *testing.T) {
+	e := newUploadEnv(t)
+	e.s.opts.ListenHost, e.s.opts.ListenPort = "127.0.0.1", 0
+	if err := e.s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get("http://" + e.s.listenAddr() + "/v1/mirror/x/y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("got %d", resp.StatusCode)
+	}
+}

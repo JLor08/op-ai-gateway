@@ -404,7 +404,7 @@ func TestConfigDirInContentKeepsNativeWhenSeamOff(t *testing.T) {
 func TestConfigDirInArgsKeepsNativeForm(t *testing.T) {
 	useSlashesInContent(t, true)
 	spec := Spec{ID: "strata", Args: []string{"--config", "${CONFIG_DIR}"}}
-	ex, err := expandSpec(spec, 1, GPUTopology{}, func(string) string { return "" }, `C:\agent\cfg`)
+	ex, err := expandSpec(spec, 1, GPUTopology{}, func(string) string { return "" }, `C:\agent\cfg`, nil)
 	if err != nil {
 		t.Fatalf("expandSpec: %v", err)
 	}

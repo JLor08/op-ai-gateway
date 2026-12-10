@@ -230,6 +230,27 @@ func TestRoutingStoreDeleteAIServerCascadesEverything(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("upsert runtime report: %v", err)
 		}
+		// The storage mirror's per-server tables (migration 133):
+		// storage_mirror_settings with its storage_mirror_sources,
+		// mirror_identities and mirror_cache_deletes.
+		if err := s.PutStorageMirrorSettings(ctx, routing.StorageMirrorSettings{
+			ServerID: "srv_casc", Retention: routing.MirrorRetentionKeep, UpdatedAt: now,
+			Sources: []routing.StorageMirrorSource{{SourceID: "msrc_casc", Priority: 1}},
+		}); err != nil {
+			t.Fatalf("put storage mirror settings: %v", err)
+		}
+		for _, kind := range []string{routing.MirrorIdentityAI, routing.MirrorIdentityStorage} {
+			if err := s.PutMirrorIdentity(ctx, routing.MirrorIdentity{
+				ServerID: "srv_casc", Kind: kind, KeySealed: "plain:casc-mirror-" + kind, KeyCreatedAt: now, UpdatedAt: now,
+			}); err != nil {
+				t.Fatalf("put mirror identity %s: %v", kind, err)
+			}
+		}
+		if err := s.CreateMirrorCacheDelete(ctx, routing.MirrorCacheDelete{
+			ID: "mdel_casc", ServerID: "srv_casc", SourceName: "pypi", State: routing.MirrorCacheDeleteQueued, CreatedAt: now,
+		}); err != nil {
+			t.Fatalf("create mirror cache delete: %v", err)
+		}
 
 		// --- every read must see the seeded row BEFORE the delete, so a
 		// post-delete "empty" assertion is never vacuous.
@@ -426,6 +447,45 @@ func assertCascadeState(t *testing.T, ctx context.Context, s routing.Store, affi
 		t.Fatalf("%s: ServerRuntimeReportByServer: %v", stage, err)
 	}
 	check("server_runtime_reports", ok)
+
+	mirrorSettings, err := s.StorageMirrorSettingsAll(ctx)
+	if err != nil {
+		t.Fatalf("%s: StorageMirrorSettingsAll: %v", stage, err)
+	}
+	served := false
+	for _, st := range mirrorSettings {
+		if st.ServerID == "srv_casc" && len(st.Sources) > 0 {
+			served = true
+		}
+	}
+	check("storage_mirror_settings + storage_mirror_sources", served)
+
+	identities, err := s.MirrorIdentities(ctx)
+	if err != nil {
+		t.Fatalf("%s: MirrorIdentities: %v", stage, err)
+	}
+	kinds := 0
+	for _, id := range identities {
+		if id.ServerID == "srv_casc" {
+			kinds++
+		}
+	}
+	if want && kinds != 2 {
+		t.Fatalf("%s: srv_casc holds %d mirror identities, want both kinds", stage, kinds)
+	}
+	check("mirror_identities", kinds > 0)
+
+	cacheDeletes, err := s.ActiveMirrorCacheDeletes(ctx)
+	if err != nil {
+		t.Fatalf("%s: ActiveMirrorCacheDeletes: %v", stage, err)
+	}
+	hasCacheDelete := false
+	for _, d := range cacheDeletes {
+		if d.ServerID == "srv_casc" {
+			hasCacheDelete = true
+		}
+	}
+	check("mirror_cache_deletes", hasCacheDelete)
 }
 
 // TestRoutingStoreDeleteApplicationAndMappingCascade covers the same defect

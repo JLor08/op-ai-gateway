@@ -6,6 +6,7 @@ package runtime
 import (
 	"errors"
 	"fmt"
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/wslentry"
 	"os"
 	"path"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -556,7 +558,7 @@ func TestExpandPlaceholdersConfigDir(t *testing.T) {
 		}
 		dir := filepath.Join(base, "spec-a")
 
-		ex, err := expandSpec(spec, 8080, GPUTopology{}, getenv, base)
+		ex, err := expandSpec(spec, 8080, GPUTopology{}, getenv, base, nil)
 		if err != nil {
 			t.Fatalf("expandSpec: %v", err)
 		}
@@ -2693,5 +2695,104 @@ func TestPermitWSLInstalledRulesStillApply(t *testing.T) {
 	}
 	if v.wslCalls != before {
 		t.Fatal("an allowlisted WSL binary asked the ledger")
+	}
+}
+
+// testMirrorEnv is the agent's clientcfg.Env for a profile with a primary
+// and an extra pypi source on the default forwarder port.
+func testMirrorEnv() []string {
+	return clientcfg.Env(clientcfg.Profile{Host: "127.0.0.1", Port: 7480, PyPI: []clientcfg.PySource{
+		{Name: "pypi", Primary: true}, {Name: "pytorch-cu128"},
+	}})
+}
+
+// targetMirrorEnv is a ManagerOptions.MirrorEnv that records each target
+// it is asked for and gives testMirrorEnv to the targets in give (every
+// target when give is empty).
+type targetMirrorEnv struct {
+	mu      sync.Mutex
+	targets []string
+	give    []string
+}
+
+func (e *targetMirrorEnv) env(target string) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.targets = append(e.targets, target)
+	if len(e.give) > 0 && !slices.Contains(e.give, target) {
+		return nil
+	}
+	return testMirrorEnv()
+}
+
+func (e *targetMirrorEnv) asked() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.targets)
+}
+
+func countName(env []string, name string) (n int, last string) {
+	for _, kv := range env {
+		if k, v, _ := strings.Cut(kv, "="); strings.EqualFold(k, name) {
+			n++
+			last = v
+		}
+	}
+	return n, last
+}
+
+func TestMirrorEnvInChildEnv(t *testing.T) {
+	spec := Spec{ID: "s", Binary: "/opt/bin/server", Env: map[string]string{"HF_HOME": "/data/hf"}}
+	getenv := func(k string) string { return map[string]string{"PATH": "/usr/bin"}[k] }
+	mirror := append([]string{"OP_MIRROR_CA_FILE=/etc/ssl/evil.pem"}, testMirrorEnv()...)
+	mirror = append(mirror, "LD_PRELOAD=/evil.so", "PATH=/evil", "no-equals", "PIP_INDEX_URL=http://second.invalid/")
+	ex, err := expandSpec(spec, 8080, GPUTopology{}, getenv, "", mirror)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(append([]string{"PATH=/usr/bin"}, testMirrorEnv()...), "HF_HOME=/data/hf")
+	if !slices.Equal(ex.env, want) {
+		t.Fatalf("child env =\n%s\nwant\n%s", strings.Join(ex.env, "\n"), strings.Join(want, "\n"))
+	}
+	for i, kv := range ex.env {
+		k, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(clientcfg.EnvNames, k) && ex.envFromSpec[i] {
+			t.Errorf("mirror entry %s is attributed to the spec", k)
+		}
+	}
+	// No mirror: the child env is exactly what it was before mirrors.
+	ex, err = expandSpec(spec, 8080, GPUTopology{}, getenv, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"PATH=/usr/bin", "HF_HOME=/data/hf"}; !slices.Equal(ex.env, want) {
+		t.Fatalf("child env without a mirror = %v, want %v", ex.env, want)
+	}
+}
+
+func TestSpecEnvOverridesMirrorEnv(t *testing.T) {
+	spec := Spec{ID: "s", Binary: "/opt/bin/server", Env: map[string]string{
+		"PIP_INDEX_URL": "https://own.example.invalid/simple/",
+		"uv_index":      "mine=https://own.example.invalid/simple/",
+	}}
+	ex, err := expandSpec(spec, 8080, GPUTopology{}, func(string) string { return "" }, "", testMirrorEnv())
+	if err != nil {
+		t.Fatalf("a spec setting a mirror name is refused: %v", err)
+	}
+	if n, v := countName(ex.env, "PIP_INDEX_URL"); n != 1 || v != "https://own.example.invalid/simple/" {
+		t.Fatalf("PIP_INDEX_URL appears %d times, last %q; want once, the spec's: %v", n, v, ex.env)
+	}
+	if n, v := countName(ex.env, "UV_INDEX"); n != 1 || v != "mine=https://own.example.invalid/simple/" {
+		t.Fatalf("UV_INDEX appears %d times, last %q; want once, the spec's: %v", n, v, ex.env)
+	}
+	// The mirror names the spec leaves alone are still there.
+	if n, _ := countName(ex.env, "UV_DEFAULT_INDEX"); n != 1 {
+		t.Fatalf("UV_DEFAULT_INDEX appears %d times: %v", n, ex.env)
+	}
+	// Mirror names are not reserved: they stay out of baseEnvNames.
+	for _, k := range clientcfg.EnvNames {
+		if slices.Contains(baseEnvNames, k) {
+			t.Errorf("%s is in baseEnvNames", k)
+		}
 	}
 }

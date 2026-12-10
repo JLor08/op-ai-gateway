@@ -33,7 +33,7 @@ type API interface {
 	AgentRuntimeConfig(context.Context, string) (AgentRuntimeConfigDTO, error)
 	AgentTransferDocument(context.Context, string) (AgentTransferDocumentDTO, error)
 	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
-	RecordTransferCapabilities(context.Context, string, *string, *string) error
+	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
 	SweepStorageJobs(context.Context, time.Time, func(jobID string) (time.Time, bool))
 	CreateVendorAccountGroup(context.Context, auth.Token, CreateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)
@@ -41,6 +41,7 @@ type API interface {
 	GetVendorAccountGroup(context.Context, auth.Token, string) (VendorAccountGroupDTO, error)
 	ListVendorAccountGroups(context.Context, auth.Token) (VendorAccountGroupListResponse, error)
 	NotifyClustersOfServer(context.Context, string)
+	NotifyMirrorDependents(context.Context, string)
 	KeptUpClusterHeads(context.Context) ([]string, error)
 	ReconcileRPCPolicies(context.Context) []RPCPolicyWrite
 	AllowedServerIDs(context.Context, auth.Token, []string) (map[string]bool, error)
@@ -60,6 +61,23 @@ type API interface {
 	CreateHFImport(context.Context, auth.Token, string, CreateHFImportRequest) (StorageJobDTO, error)
 	CopyTargets(context.Context, auth.Token, string, string) ([]CopyTargetDTO, error)
 	CreateCopyJobs(context.Context, auth.Token, string, string, CreateCopyJobsRequest) ([]CopyJobResultDTO, error)
+	MirrorTypes(context.Context, auth.Token) ([]MirrorTypeDTO, error)
+	MirrorSources(context.Context, auth.Token) ([]MirrorSourceDTO, error)
+	CreateMirrorSource(context.Context, auth.Token, MirrorSourceRequest) (MirrorSourceDTO, error)
+	UpdateMirrorSource(context.Context, auth.Token, string, MirrorSourceRequest) (MirrorSourceDTO, error)
+	DeleteMirrorSource(context.Context, auth.Token, string) error
+	MirrorProfiles(context.Context, auth.Token) ([]MirrorProfileDTO, error)
+	CreateMirrorProfile(context.Context, auth.Token, MirrorProfileRequest) (MirrorProfileDTO, error)
+	UpdateMirrorProfile(context.Context, auth.Token, string, MirrorProfileRequest) (MirrorProfileDTO, error)
+	DeleteMirrorProfile(context.Context, auth.Token, string) error
+	StorageMirror(context.Context, auth.Token, string) (StorageMirrorDTO, error)
+	PutStorageMirror(context.Context, auth.Token, string, StorageMirrorRequest) (StorageMirrorDTO, error)
+	ServerMirror(context.Context, auth.Token, string) (ServerMirrorDTO, error)
+	PutServerMirror(context.Context, auth.Token, string, ServerMirrorRequest) (ServerMirrorDTO, error)
+	RotateServerMirrorKey(context.Context, auth.Token, string) error
+	StartMirrorPrefill(context.Context, auth.Token, string) (MirrorPrefillRunDTO, error)
+	MirrorPrefillRuns(context.Context, auth.Token, string) ([]MirrorPrefillRunDTO, error)
+	DeleteMirrorCache(context.Context, auth.Token, string, string, string) (MirrorCacheDeleteDTO, error)
 	ResourceGroupStorageProvisionsView(context.Context, auth.Token, string) ([]ResourceGroupProvisionDTO, error)
 	SetResourceGroupStorageProvisions(context.Context, auth.Token, string, []routing.ResourceGroupProvision) error
 	AnthropicPromptCachingEnabled(context.Context) bool

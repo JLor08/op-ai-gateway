@@ -1,0 +1,934 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package mirror
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"op-ai-server-agent/internal/mirror/store"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// clock is a settable time source shared by the store and the cache.
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+type cacheEnv struct {
+	st     *store.Store
+	cache  *Cache
+	ft     *fakeTransport
+	online atomic.Bool
+	clk    *clock
+}
+
+func newCacheEnv(t *testing.T, h func(*http.Request) (*http.Response, error)) *cacheEnv {
+	t.Helper()
+	e := &cacheEnv{clk: &clock{t: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}}
+	e.online.Store(true)
+	st, err := store.Open(t.TempDir(), store.Options{Now: e.clk.now, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	e.st = st
+	e.ft = &fakeTransport{h: h}
+	f := NewFetcher(FetcherOptions{Internet: e.online.Load, Transport: e.ft, Getenv: func(string) string { return "" }, Logger: slog.New(slog.DiscardHandler)})
+	e.cache = NewCache(st, f)
+	e.cache.now = e.clk.now
+	return e
+}
+
+func sum(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+// pipeResponse answers with a body the test writes into pw.
+func pipeResponse(size int64) (func(*http.Request) (*http.Response, error), *io.PipeWriter) {
+	pr, pw := io.Pipe()
+	return func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200, Request: r, Body: pr, ContentLength: size,
+			Header: http.Header{"Content-Type": {"application/octet-stream"}},
+		}, nil
+	}, pw
+}
+
+func writeAsync(t *testing.T, pw *io.PipeWriter, b []byte) {
+	t.Helper()
+	go func() { _, _ = pw.Write(b) }()
+}
+
+func readFullTimeout(t *testing.T, r io.Reader, n int) []byte {
+	t.Helper()
+	buf := make([]byte, n)
+	done := make(chan error, 1)
+	go func() { _, err := io.ReadFull(r, buf); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("read %d bytes: %v", n, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out reading %d bytes", n)
+	}
+	return buf
+}
+
+const fileURL = "https://files.example/pkg/a-1.0.whl"
+
+func TestCacheSingleFlightStreamsToJoiners(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abcdef"), 4096) // 64 KiB
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	ctx := context.Background()
+	src := testSource()
+
+	a, err := e.cache.Artifact(ctx, src, "files/a-1.0.whl", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if a.Size() != int64(len(data)) || a.ContentType() != "application/octet-stream" {
+		t.Fatalf("Size = %d, ContentType = %q", a.Size(), a.ContentType())
+	}
+	half := len(data) / 2
+	writeAsync(t, pw, data[:half])
+	gotA := readFullTimeout(t, a, half)
+
+	b, err := e.cache.Artifact(ctx, src, "files/a-1.0.whl", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	// The joiner sees the bytes written so far while the upstream is still
+	// sending.
+	gotB := readFullTimeout(t, b, half)
+
+	go func() {
+		_, _ = pw.Write(data[half:])
+		_ = pw.Close()
+	}()
+	restA, err := io.ReadAll(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restB, err := io.ReadAll(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(append(gotA, restA...), data) || !bytes.Equal(append(gotB, restB...), data) {
+		t.Fatal("readers got different bytes than the upstream sent")
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d upstream requests, want 1", n)
+	}
+	ent, ok := e.st.Lookup("pypi", "files/a-1.0.whl")
+	if !ok || ent.SHA256 != sum(data) || ent.Meta["content-type"] != "application/octet-stream" {
+		t.Fatalf("entry = %+v, %v", ent, ok)
+	}
+
+	// A hit is served from the store, with its size, and no request.
+	c, err := e.cache.Artifact(ctx, src, "files/a-1.0.whl", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(c)
+	_ = c.Close()
+	if err != nil || !bytes.Equal(got, data) || c.Size() != int64(len(data)) {
+		t.Fatalf("hit: err = %v, size = %d, equal = %v", err, c.Size(), bytes.Equal(got, data))
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d upstream requests after a hit, want 1", n)
+	}
+}
+
+func TestCacheIntegrityAbortsJoiners(t *testing.T) {
+	data := []byte("not the published content")
+	var calls atomic.Int32
+	pr, pw := io.Pipe()
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			return &http.Response{StatusCode: 200, Request: r, Body: pr, ContentLength: -1, Header: http.Header{}}, nil
+		}
+		return respond(r, 200, string(data)), nil
+	})
+	ctx := context.Background()
+	wrong := sum([]byte("published content"))
+	a, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, wrong, store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if a.Size() != -1 {
+		t.Fatalf("Size = %d, want -1 without a Content-Length", a.Size())
+	}
+	b, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, wrong, store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	go func() {
+		_, _ = pw.Write(data)
+		_ = pw.Close()
+	}()
+	for name, s := range map[string]Stream{"leader": a, "joiner": b} {
+		if _, err := io.ReadAll(s); !errors.Is(err, store.ErrIntegrity) {
+			t.Fatalf("%s: final read err = %v, want ErrIntegrity", name, err)
+		}
+	}
+	if _, ok := e.st.Lookup("pypi", "k"); ok {
+		t.Fatal("an entry exists after a failed check")
+	}
+	// The retry may fail its check before Artifact returns (then Artifact
+	// itself reports it) or while the stream is read.
+	c, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, wrong, store.OriginOnDemand)
+	if err == nil {
+		_, err = io.ReadAll(c)
+		_ = c.Close()
+	}
+	if !errors.Is(err, store.ErrIntegrity) {
+		t.Fatalf("retry: err = %v, want ErrIntegrity", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d upstream requests, want 2 (a later call fetches again)", n)
+	}
+}
+
+func TestCacheMissOffline(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "x"), nil })
+	e.online.Store(false)
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	if !errors.Is(err, ErrMissOffline) {
+		t.Fatalf("err = %v, want ErrMissOffline", err)
+	}
+	if n := len(e.ft.requests()); n != 0 {
+		t.Fatalf("%d requests made offline", n)
+	}
+}
+
+func TestCacheArtifactUpstreamStatus(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 404, "gone"), nil })
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	var se *StatusError
+	if !errors.As(err, &se) || se.Status != 404 || !errors.Is(err, ErrUpstream) {
+		t.Fatalf("err = %v, want a StatusError 404 that is ErrUpstream", err)
+	}
+}
+
+func TestCacheMetaTTLAndStaleOffline(t *testing.T) {
+	var status atomic.Int32
+	status.Store(200)
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		switch status.Load() {
+		case 304:
+			return respond(r, 304, "", "ETag", `"v1"`), nil
+		case 500:
+			return respond(r, 500, "boom"), nil
+		}
+		return respond(r, 200, "page v1", "ETag", `"v1"`, "Content-Type", "text/html"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	upper := func(body []byte, resp *http.Response) ([]byte, map[string]string, error) {
+		return bytes.ToUpper(body), map[string]string{"content-type": "application/vnd.test"}, nil
+	}
+	const ttl = 10 * time.Minute
+	page := "https://hub.example/simple/a/"
+	meta := func(key string) (store.Entry, []byte, error) {
+		t.Helper()
+		return e.cache.Meta(ctx, src, key, page, http.Header{"Accept": {"text/html"}}, ttl, upper)
+	}
+	nreq := func() int { return len(e.ft.requests()) }
+
+	ent, body, err := meta("simple/a/")
+	if err != nil || string(body) != "PAGE V1" {
+		t.Fatalf("miss: %q, %v", body, err)
+	}
+	if ent.Meta["etag"] != `"v1"` || ent.Meta["content-type"] != "application/vnd.test" {
+		t.Fatalf("stored meta = %v", ent.Meta)
+	}
+	if got := e.ft.requests()[0].Header.Get("Accept"); got != "text/html" {
+		t.Fatalf("Accept = %q", got)
+	}
+
+	e.clk.advance(5 * time.Minute)
+	if _, body, err = meta("simple/a/"); err != nil || string(body) != "PAGE V1" || nreq() != 1 {
+		t.Fatalf("fresh: %q, %v, %d requests", body, err, nreq())
+	}
+
+	e.clk.advance(6 * time.Minute)
+	status.Store(304)
+	ent, body, err = meta("simple/a/")
+	if err != nil || string(body) != "PAGE V1" || nreq() != 2 {
+		t.Fatalf("stale 304: %q, %v, %d requests", body, err, nreq())
+	}
+	if got := e.ft.requests()[1].Header.Get("If-None-Match"); got != `"v1"` {
+		t.Fatalf("If-None-Match = %q", got)
+	}
+	if !ent.FetchedAt.Equal(e.clk.now()) {
+		t.Fatalf("FetchedAt = %v, want refreshed to %v", ent.FetchedAt, e.clk.now())
+	}
+	if _, _, err = meta("simple/a/"); err != nil || nreq() != 2 {
+		t.Fatalf("after 304 the entry is fresh again: %v, %d requests", err, nreq())
+	}
+
+	e.clk.advance(11 * time.Minute)
+	status.Store(500)
+	if _, body, err = meta("simple/a/"); err != nil || string(body) != "PAGE V1" || nreq() != 3 {
+		t.Fatalf("stale, upstream failing: %q, %v, %d requests", body, err, nreq())
+	}
+
+	e.online.Store(false)
+	if _, body, err = meta("simple/a/"); err != nil || string(body) != "PAGE V1" || nreq() != 3 {
+		t.Fatalf("stale offline: %q, %v, %d requests", body, err, nreq())
+	}
+	if _, _, err = meta("simple/b/"); !errors.Is(err, ErrMissOffline) {
+		t.Fatalf("miss offline: err = %v, want ErrMissOffline", err)
+	}
+
+	e.online.Store(true)
+	status.Store(200)
+	e.clk.advance(11 * time.Minute)
+	if _, body, err = meta("simple/a/"); err != nil || string(body) != "PAGE V1" || nreq() != 4 {
+		t.Fatalf("stale refetched: %q, %v, %d requests", body, err, nreq())
+	}
+}
+
+func TestCacheLeaderSurvivesFirstReaderCancel(t *testing.T) {
+	data := []byte(strings.Repeat("payload ", 1000))
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	a, err := e.cache.Artifact(ctx1, testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	cancel1()
+	if _, err := a.Read(make([]byte, 10)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled reader: err = %v", err)
+	}
+	_ = a.Close()
+
+	go func() {
+		_, _ = pw.Write(data)
+		_ = pw.Close()
+	}()
+	got, err := io.ReadAll(b)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("second reader: err = %v, equal = %v", err, bytes.Equal(got, data))
+	}
+	if _, ok := e.st.Lookup("pypi", "k"); !ok {
+		t.Fatal("no entry after the download completed")
+	}
+}
+
+func TestCacheLeaderCancelledWhenNoStreamRemains(t *testing.T) {
+	reqCtx := make(chan context.Context, 1)
+	pr, _ := io.Pipe()
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		reqCtx <- r.Context()
+		return &http.Response{StatusCode: 200, Request: r, Body: pr, ContentLength: -1, Header: http.Header{}}, nil
+	})
+	a, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := <-reqCtx
+	_ = a.Close()
+	select {
+	case <-rc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upstream request survived its last stream")
+	}
+}
+
+// metaWaiters returns how many callers wait on the shared fetch of key.
+func (c *Cache) metaWaiters(source, key string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if mf := c.metaFlights[flightKey{source, key}]; mf != nil {
+		return mf.refs
+	}
+	return 0
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestCacheMetaSingleFlight(t *testing.T) {
+	const n = 8
+	const ttl = 10 * time.Minute
+	page := "https://hub.example/simple/a/"
+	type result struct {
+		body []byte
+		err  error
+	}
+	run := func(t *testing.T, e *cacheEnv, gate chan struct{}, ctxs []context.Context) []result {
+		t.Helper()
+		out := make([]result, len(ctxs))
+		var wg sync.WaitGroup
+		for i, ctx := range ctxs {
+			wg.Go(func() {
+				_, body, err := e.cache.Meta(ctx, testSource(), "simple/a/", page, nil, ttl, nil)
+				out[i] = result{body, err}
+			})
+		}
+		waitFor(t, "all callers to join", func() bool { return e.cache.metaWaiters("pypi", "simple/a/") == len(ctxs) })
+		close(gate)
+		wg.Wait()
+		return out
+	}
+	newEnv := func(t *testing.T, gate *chan struct{}, body *atomic.Value) *cacheEnv {
+		return newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+			<-*gate
+			return respond(r, 200, body.Load().(string), "ETag", `"`+body.Load().(string)+`"`), nil
+		})
+	}
+	ctxs := func(k int) []context.Context {
+		out := make([]context.Context, k)
+		for i := range out {
+			out[i] = context.Background()
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name  string
+		stale bool
+	}{{"missing", false}, {"stale", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body atomic.Value
+			body.Store("v1")
+			gate := make(chan struct{})
+			e := newEnv(t, &gate, &body)
+			want := 0
+			if tc.stale {
+				close(gate)
+				if _, _, err := e.cache.Meta(context.Background(), testSource(), "simple/a/", page, nil, ttl, nil); err != nil {
+					t.Fatal(err)
+				}
+				want = 1
+				e.clk.advance(ttl + time.Minute)
+				body.Store("v2")
+				gate = make(chan struct{})
+			}
+			for i, r := range run(t, e, gate, ctxs(n)) {
+				if r.err != nil || string(r.body) != body.Load().(string) {
+					t.Fatalf("caller %d: %q, %v; want %q", i, r.body, r.err, body.Load())
+				}
+			}
+			if got := len(e.ft.requests()); got != want+1 {
+				t.Fatalf("%d upstream requests, want %d", got, want+1)
+			}
+			if got := len(e.ft.requests()[want].Header.Values("If-None-Match")); tc.stale != (got == 1) {
+				t.Fatalf("If-None-Match sent %d times on the shared refresh (stale=%v)", got, tc.stale)
+			}
+		})
+	}
+
+	t.Run("first caller cancelled", func(t *testing.T) {
+		var body atomic.Value
+		body.Store("v1")
+		gate := make(chan struct{})
+		e := newEnv(t, &gate, &body)
+		first, cancel := context.WithCancel(context.Background())
+		cs := append([]context.Context{first}, ctxs(n-1)...)
+		out := make([]result, len(cs))
+		var wg sync.WaitGroup
+		for i, ctx := range cs {
+			wg.Go(func() {
+				_, b, err := e.cache.Meta(ctx, testSource(), "simple/a/", page, nil, ttl, nil)
+				out[i] = result{b, err}
+			})
+		}
+		waitFor(t, "all callers to join", func() bool { return e.cache.metaWaiters("pypi", "simple/a/") == len(cs) })
+		cancel()
+		waitFor(t, "the cancelled caller to leave", func() bool { return e.cache.metaWaiters("pypi", "simple/a/") == len(cs)-1 })
+		close(gate)
+		wg.Wait()
+		if !errors.Is(out[0].err, context.Canceled) {
+			t.Fatalf("cancelled caller: err = %v", out[0].err)
+		}
+		for i, r := range out[1:] {
+			if r.err != nil || string(r.body) != "v1" {
+				t.Fatalf("caller %d: %q, %v", i+1, r.body, r.err)
+			}
+		}
+		if got := len(e.ft.requests()); got != 1 {
+			t.Fatalf("%d upstream requests, want 1", got)
+		}
+	})
+}
+
+// artifactWaiters returns the references on the flight of key, or -1 while
+// the cache lock is held (so a cache frozen by a held lock fails the test
+// instead of hanging it).
+func (c *Cache) artifactWaiters(source, key string) int {
+	if !c.mu.TryLock() {
+		return -1
+	}
+	defer c.mu.Unlock()
+	if fl := c.flights[flightKey{source, key}]; fl != nil {
+		return fl.refs
+	}
+	return 0
+}
+
+// within fails the test unless fn returns within d.
+func within(t *testing.T, d time.Duration, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); fn() }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("%s did not complete within %v", what, d)
+	}
+}
+
+func TestCacheCommitDoesNotBlockTheCache(t *testing.T) {
+	data := []byte("artifact being committed")
+	other := []byte("another artifact")
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/slow.whl":
+			return respond(r, 200, string(data)), nil
+		case "/other.whl":
+			return respond(r, 200, string(other)), nil
+		}
+		return respond(r, 200, "page"), nil
+	})
+	inCommit, unblock := make(chan struct{}), make(chan struct{})
+	var unblockOnce sync.Once
+	release := func() { unblockOnce.Do(func() { close(unblock) }) }
+	t.Cleanup(release)
+	e.cache.commitHook = func(key string) {
+		if key == "slow" {
+			close(inCommit)
+			<-unblock
+		}
+	}
+	ctx := context.Background()
+	src := testSource()
+	type result struct {
+		s   Stream
+		err error
+	}
+	artifact := func(ctx context.Context, key, path string, want []byte) chan result {
+		ch := make(chan result, 1)
+		go func() {
+			s, err := e.cache.Artifact(ctx, src, key, "https://files.example"+path, sum(want), store.OriginOnDemand)
+			ch <- result{s, err}
+		}()
+		return ch
+	}
+
+	aCh := artifact(ctx, "slow", "/slow.whl", data)
+	select {
+	case <-inCommit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the commit never started")
+	}
+	// A joiner of the committing artifact waits for it ...
+	bctx, bcancel := context.WithCancel(ctx)
+	bCh := artifact(bctx, "slow", "/slow.whl", data)
+	waitFor(t, "the joiner to join", func() bool { return e.cache.artifactWaiters("pypi", "slow") == 2 })
+
+	// ... while every other key is served promptly.
+	within(t, 2*time.Second, "an artifact of another key", func() {
+		r := <-artifact(ctx, "other", "/other.whl", other)
+		if r.err != nil {
+			t.Error(r.err)
+			return
+		}
+		got, err := io.ReadAll(r.s)
+		_ = r.s.Close()
+		if err != nil || !bytes.Equal(got, other) {
+			t.Errorf("other artifact: %q, %v", got, err)
+		}
+	})
+	within(t, 2*time.Second, "a metadata fetch", func() {
+		if _, body, err := e.cache.Meta(ctx, src, "simple/", "https://hub.example/simple/", nil, time.Hour, nil); err != nil || string(body) != "page" {
+			t.Errorf("meta: %q, %v", body, err)
+		}
+	})
+	// A caller leaving during the commit does not block either.
+	within(t, 2*time.Second, "a cancelled joiner", func() {
+		bcancel()
+		if r := <-bCh; !errors.Is(r.err, context.Canceled) {
+			t.Errorf("cancelled joiner: err = %v", r.err)
+		}
+	})
+
+	release()
+	r := <-aCh
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	got, err := io.ReadAll(r.s)
+	_ = r.s.Close()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("committed artifact: %q, %v", got, err)
+	}
+	if _, ok := e.st.Lookup("pypi", "slow"); !ok {
+		t.Fatal("no entry after the commit")
+	}
+}
+
+func TestCacheHeadOnMissWarmsCache(t *testing.T) {
+	data := []byte(strings.Repeat("wheel ", 500))
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	s, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	ServeStream(rec, httptest.NewRequest(http.MethodHead, "/k", nil), s)
+	if rec.Code != 200 || rec.Header().Get("Content-Length") != strconv.Itoa(len(data)) || rec.Body.Len() != 0 {
+		t.Fatalf("HEAD: status = %d, headers = %v, body = %q", rec.Code, rec.Header(), rec.Body)
+	}
+	// The HEAD's stream is closed; the download still completes and is stored.
+	go func() {
+		_, _ = pw.Write(data)
+		_ = pw.Close()
+	}()
+	waitFor(t, "the download to be stored", func() bool {
+		_, ok := e.st.Lookup("pypi", "k")
+		return ok
+	})
+}
+
+func TestCacheRequestDuringCommitJoinsIt(t *testing.T) {
+	data := []byte(strings.Repeat("committed ", 300))
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	inCommit, unblock := make(chan struct{}), make(chan struct{})
+	var unblockOnce sync.Once
+	release := func() { unblockOnce.Do(func() { close(unblock) }) }
+	t.Cleanup(release)
+	e.cache.commitHook = func(string) {
+		close(inCommit)
+		<-unblock
+	}
+	ctx := context.Background()
+	a, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = pw.Write(data)
+		_ = pw.Close()
+	}()
+	select {
+	case <-inCommit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the commit never started")
+	}
+	// The only stream leaves while the commit runs ...
+	_ = a.Close()
+	// ... and a new request arrives before it finished.
+	type result struct {
+		s   Stream
+		err error
+	}
+	bCh := make(chan result, 1)
+	go func() {
+		s, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+		bCh <- result{s, err}
+	}()
+	waitFor(t, "the new request to join the committing flight", func() bool { return e.cache.artifactWaiters("pypi", "k") == 1 })
+	release()
+	r := <-bCh
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	got, err := io.ReadAll(r.s)
+	_ = r.s.Close()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("second caller: err = %v, equal = %v", err, bytes.Equal(got, data))
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d upstream requests, want 1", n)
+	}
+}
+
+func TestCacheMetaTransformPanicIsAnError(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, "page", "Content-Type", "text/html"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	const page = "https://hub.example/simple/a/"
+	boom := func([]byte, *http.Response) ([]byte, map[string]string, error) {
+		var s []byte
+		_ = s[5] // index out of range
+		return nil, nil, nil
+	}
+	const n = 4
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			_, _, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, time.Hour, boom)
+			errs <- err
+		}()
+	}
+	for range n {
+		if err := <-errs; !errors.Is(err, errTransformFailed) {
+			t.Fatalf("err = %v, want errTransformFailed", err)
+		}
+	}
+	if _, ok := e.st.Lookup(src.Name, "simple/a/"); ok {
+		t.Fatal("a page whose transform panicked was stored")
+	}
+	rec := httptest.NewRecorder()
+	WriteError(rec, errTransformFailed)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("WriteError status = %d, want 500", rec.Code)
+	}
+	upper := func(b []byte, _ *http.Response) ([]byte, map[string]string, error) { return bytes.ToUpper(b), nil, nil }
+	if _, body, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, time.Hour, upper); err != nil || string(body) != "PAGE" {
+		t.Fatalf("after the panic: %q, %v", body, err)
+	}
+}
+
+func TestCacheMetaFreshHasNoStaleFallback(t *testing.T) {
+	var status atomic.Int32
+	status.Store(200)
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		if s := int(status.Load()); s != 200 {
+			return respond(r, s, "err"), nil
+		}
+		return respond(r, 200, "page", "Content-Type", "text/html"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	const ttl = 10 * time.Minute
+	const page = "https://hub.example/simple/a/"
+	fresh := func() (store.Entry, []byte, error) {
+		return e.cache.MetaFresh(ctx, src, "simple/a/", page, nil, ttl, nil)
+	}
+	ent, body, err := fresh()
+	if err != nil || string(body) != "page" || !e.cache.Fresh(ent, ttl) {
+		t.Fatalf("miss: %q, %v", body, err)
+	}
+	e.clk.advance(11 * time.Minute)
+	if e.cache.Fresh(ent, ttl) {
+		t.Fatal("an 11 minute old entry is fresh under a 10 minute TTL")
+	}
+
+	status.Store(503)
+	var se *StatusError
+	if _, _, err := fresh(); !errors.As(err, &se) || se.Status != 503 {
+		t.Fatalf("stale, upstream failing: err = %v, want StatusError 503", err)
+	}
+	status.Store(404)
+	if _, _, err := fresh(); !errors.As(err, &se) || se.Status != 404 {
+		t.Fatalf("stale, upstream 404: err = %v, want StatusError 404", err)
+	}
+	e.online.Store(false)
+	if _, _, err := fresh(); !errors.Is(err, ErrMissOffline) {
+		t.Fatalf("stale offline: err = %v, want ErrMissOffline", err)
+	}
+	// Meta still serves the stale copy in the same situation.
+	if _, body, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, ttl, nil); err != nil || string(body) != "page" {
+		t.Fatalf("Meta stale offline: %q, %v", body, err)
+	}
+	e.online.Store(true)
+	status.Store(200)
+	ent, _, err = fresh()
+	if err != nil || !e.cache.Fresh(ent, ttl) {
+		t.Fatalf("refreshed: %v, fresh %v", err, e.cache.Fresh(ent, ttl))
+	}
+}
+
+// TestPeerCacheTakesKeysFromThePeer: a peer cache asks the peer for the key
+// (never the upstream URL, internet off), verifies artifacts against the
+// adapter's hash, stores metadata as served without the transform, and maps
+// a peer's 5xx and transport errors to ErrUpstream.
+func TestPeerCacheTakesKeysFromThePeer(t *testing.T) {
+	data := []byte("wheel bytes from the holder")
+	page := []byte(`{"files":[{"url":"../../files/a/files.example/a-1.0.whl"}]}`)
+	var (
+		mu   sync.Mutex
+		keys []string
+		fail error
+	)
+	get := func(_ context.Context, src Source, key string, h http.Header) (*http.Response, error) {
+		mu.Lock()
+		keys = append(keys, src.Name+" "+key+" "+h.Get("Accept"))
+		err := fail
+		mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		switch key {
+		case "files/a-1.0.whl", "files/bad.whl":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(len(data)), Header: http.Header{}}, nil
+		case "simple/a/":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(page)), Header: http.Header{"Content-Type": {"application/vnd.pypi.simple.v1+json"}}}, nil
+		case "files/broken.whl":
+			return &http.Response{StatusCode: 503, Body: http.NoBody, Header: http.Header{}}, nil
+		case "files/offline.whl":
+			return &http.Response{StatusCode: 404, Body: http.NoBody, Header: http.Header{http.CanonicalHeaderKey(HeaderMirror): {MissOffline}}}, nil
+		}
+		return &http.Response{StatusCode: 404, Body: http.NoBody, Header: http.Header{}}, nil
+	}
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	c := NewPeerCache(st, get, false)
+	ctx := context.Background()
+	src := testSource()
+
+	s, err := c.Artifact(ctx, src, "files/a-1.0.whl", "https://not.used/x", sum(data), store.OriginPrefill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(s)
+	_ = s.Close()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("artifact = %q, %v", got, err)
+	}
+	if e, ok := st.Lookup("pypi", "files/a-1.0.whl"); !ok || e.Origin != store.OriginPrefill {
+		t.Fatalf("stored entry = %+v, %v", e, ok)
+	}
+
+	// A hash mismatch is the store's integrity error; nothing is stored.
+	if s, err := c.Artifact(ctx, src, "files/bad.whl", "", sum([]byte("other")), store.OriginPrefill); err == nil {
+		_, err = io.ReadAll(s)
+		_ = s.Close()
+		if !errors.Is(err, store.ErrIntegrity) {
+			t.Fatalf("mismatch read error = %v", err)
+		}
+	} else if !errors.Is(err, store.ErrIntegrity) {
+		t.Fatalf("mismatch = %v", err)
+	}
+	if _, ok := st.Lookup("pypi", "files/bad.whl"); ok {
+		t.Fatal("a mismatching artifact was stored")
+	}
+
+	transformed := false
+	tr := func([]byte, *http.Response) ([]byte, map[string]string, error) {
+		transformed = true
+		return []byte("rewritten"), nil, nil
+	}
+	e, body, err := c.Meta(ctx, src, "simple/a/", "https://not.used/simple/a/", http.Header{"Accept": {"x/y"}}, time.Minute, tr)
+	if err != nil || !bytes.Equal(body, page) || transformed || e.Meta["content-type"] != "application/vnd.pypi.simple.v1+json" {
+		t.Fatalf("meta = %q %+v, transformed %v, %v", body, e.Meta, transformed, err)
+	}
+
+	if _, err := c.Artifact(ctx, src, "files/broken.whl", "", sum(data), store.OriginPrefill); !errors.Is(err, ErrUpstream) {
+		t.Fatalf("peer 503 = %v, want ErrUpstream", err)
+	}
+	if _, err := c.Artifact(ctx, src, "files/offline.whl", "", sum(data), store.OriginPrefill); !errors.Is(err, ErrMissOffline) {
+		t.Fatalf("peer miss offline = %v, want ErrMissOffline", err)
+	}
+	mu.Lock()
+	fail = errors.New("connection refused")
+	mu.Unlock()
+	if _, err := c.Artifact(ctx, src, "files/gone.whl", "", sum(data), store.OriginPrefill); !errors.Is(err, ErrUpstream) {
+		t.Fatalf("peer transport error = %v, want ErrUpstream", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"pypi files/a-1.0.whl ", "pypi files/bad.whl ", "pypi simple/a/ x/y", "pypi files/broken.whl ", "pypi files/offline.whl ", "pypi files/gone.whl "}
+	if strings.Join(keys, "|") != strings.Join(want, "|") {
+		t.Fatalf("peer requests = %q, want %q", keys, want)
+	}
+}
+
+// TestPeerCacheRefusesUnverifiedArtifacts: a peer cache never takes an
+// artifact without a hash to check it against; the peer is not asked.
+func TestPeerCacheRefusesUnverifiedArtifacts(t *testing.T) {
+	var asked atomic.Int32
+	get := func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		asked.Add(1)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("x")), Header: http.Header{}}, nil
+	}
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = NewPeerCache(st, get, false).Artifact(context.Background(), testSource(), "files/a.whl", "", "", store.OriginPrefill)
+	if !errors.Is(err, ErrIntegrityUnknown) || asked.Load() != 0 {
+		t.Fatalf("err = %v, peer asked %d times", err, asked.Load())
+	}
+	if _, ok := st.Lookup("pypi", "files/a.whl"); ok {
+		t.Fatal("stored")
+	}
+}
+
+// TestPeerCacheRefetchMeta: a fresh stored page is read locally by a plain
+// peer cache and re-taken from the peer by a refetching one.
+func TestPeerCacheRefetchMeta(t *testing.T) {
+	var asked atomic.Int32
+	get := func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		n := asked.Add(1)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("page " + strconv.Itoa(int(n)))), Header: http.Header{}}, nil
+	}
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx, src := context.Background(), testSource()
+	plain := NewPeerCache(st, get, false)
+	for range 2 {
+		if _, body, err := plain.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 1" {
+			t.Fatalf("plain: %q %v", body, err)
+		}
+	}
+	refetch := NewPeerCache(st, get, true)
+	if _, body, err := refetch.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 2" {
+		t.Fatalf("refetch: %q %v", body, err)
+	}
+	if _, body, _ := plain.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); string(body) != "page 2" || asked.Load() != 2 {
+		t.Fatalf("stored after refetch: %q, asked %d", body, asked.Load())
+	}
+}

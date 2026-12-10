@@ -299,20 +299,20 @@ func TestConformanceTransferCapabilities(t *testing.T) {
 		st, in := `{"s":1}`, `{"i":1}`
 		// An unknown server is ErrNotFound in every driver (the SQL foreign
 		// key, the memory store's server check) and stores nothing.
-		if err := s.UpsertTransferCapabilities(ctx, "srv_nope", &st, &in, now); !errors.Is(err, ErrNotFound) {
+		if err := s.UpsertTransferCapabilities(ctx, "srv_nope", &st, &in, nil, nil, now); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("unknown server: err=%v, want ErrNotFound", err)
 		}
 		if _, ok, err := s.TransferCapabilities(ctx, "srv_nope"); err != nil || ok {
 			t.Fatalf("unknown server stored: %v, %v", ok, err)
 		}
-		if err := s.UpsertTransferCapabilities(ctx, "srv_a", &st, nil, now); err != nil {
+		if err := s.UpsertTransferCapabilities(ctx, "srv_a", &st, nil, nil, nil, now); err != nil {
 			t.Fatal(err)
 		}
 		got, ok, err := s.TransferCapabilities(ctx, "srv_a")
 		if err != nil || !ok || got.StorageJSON != st || got.InstallJSON != "" {
 			t.Fatalf("after storage = %+v, %v, %v", got, ok, err)
 		}
-		if err := s.UpsertTransferCapabilities(ctx, "srv_a", nil, &in, now.Add(time.Minute)); err != nil {
+		if err := s.UpsertTransferCapabilities(ctx, "srv_a", nil, &in, nil, nil, now.Add(time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 		got, _, _ = s.TransferCapabilities(ctx, "srv_a")
@@ -334,7 +334,7 @@ func TestConformanceStorageCascadeOnServerDelete(t *testing.T) {
 			t.Fatal(err)
 		}
 		st := "{}"
-		if err := s.UpsertTransferCapabilities(ctx, "srv_a", &st, &st, now); err != nil {
+		if err := s.UpsertTransferCapabilities(ctx, "srv_a", &st, &st, nil, nil, now); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.CreateStorageJob(ctx, routing.StorageJob{ID: "job_1", Kind: routing.StorageJobUpload, State: routing.StorageJobQueued, SourceServerID: "srv_a", PackageID: "pkg_1", CreatedAt: now}); err != nil {

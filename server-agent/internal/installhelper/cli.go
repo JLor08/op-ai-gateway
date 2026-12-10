@@ -100,6 +100,10 @@ var commands = map[string]command{
 	"remove": {flags: flagsOf(rootFlag, relFlag, jobFlag, func(fs *flag.FlagSet, o *opts) {
 		fs.BoolVar(&o.staging, "staging", false, "")
 	}), run: cmdRemove},
+	// mirror-config acts on the user's home, not an install root: --root is
+	// parsed only because WSLTarget.Call adds it to every command, and
+	// ignored.
+	"mirror-config": {flags: flagsOf(rootFlag), run: cmdMirrorConfig},
 }
 
 // Main runs `install-helper <args>` and returns the exit status. stdin

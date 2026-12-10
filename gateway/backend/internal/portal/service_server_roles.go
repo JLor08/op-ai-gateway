@@ -17,7 +17,9 @@ import (
 // while the server still has applications, or storage while the server is the
 // source of a queued or running storage job (an upload, import or delete, or
 // a copy it serves), is ErrServerRoleInUse: the jobs would drop out of the
-// agent's transfer document at once and fail only on their timeouts. An empty
+// agent's transfer document at once and fail only on their timeouts. So is
+// removing ai while a mirror profile is assigned, or storage while the server
+// serves mirror sources. An empty
 // or unknown role set is rejected by routing.NormalizeServerRoles.
 func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id string, roles []string) (ServerDTO, error) {
 	server, err := s.authorizeServerInfra(ctx, principal, id)
@@ -31,10 +33,7 @@ func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id s
 	if err := s.checkAddedRoleRights(ctx, principal, server, desired); err != nil {
 		return ServerDTO{}, err
 	}
-	if err := s.checkRemovedRolesUnused(ctx, server, desired); err != nil {
-		return ServerDTO{}, err
-	}
-	if err := s.routes.UpdateServerRoles(ctx, id, desired); err != nil {
+	if err := s.updateServerRolesChecked(ctx, server, desired); err != nil {
 		return ServerDTO{}, err
 	}
 	if server.HasRole(routing.ServerRoleStorage) != slices.Contains(desired, routing.ServerRoleStorage) {
@@ -63,9 +62,22 @@ func (s *Service) checkAddedRoleRights(ctx context.Context, principal auth.Token
 	return nil
 }
 
+// updateServerRolesChecked writes the roles after checkRemovedRolesUnused,
+// under the mirror's write lock: a mirror write cannot add a served source or
+// assign a profile between the check and the role change.
+func (s *Service) updateServerRolesChecked(ctx context.Context, server routing.AIServer, desired []string) error {
+	s.mirror.writeMu.Lock()
+	defer s.mirror.writeMu.Unlock()
+	if err := s.checkRemovedRolesUnused(ctx, server, desired); err != nil {
+		return err
+	}
+	return s.routes.UpdateServerRoles(ctx, server.ID, desired)
+}
+
 // checkRemovedRolesUnused refuses to drop ai while the server has
-// applications, or storage while it is the source of a queued or running
-// storage job (ErrServerRoleInUse).
+// applications or a mirror profile assigned, or storage while it is the
+// source of a queued or running storage job or serves mirror sources
+// (ErrServerRoleInUse).
 func (s *Service) checkRemovedRolesUnused(ctx context.Context, server routing.AIServer, desired []string) error {
 	if server.HasRole(routing.ServerRoleAI) && !slices.Contains(desired, routing.ServerRoleAI) {
 		apps, err := s.routes.ApplicationsByServer(ctx, server.ID)
@@ -75,6 +87,13 @@ func (s *Service) checkRemovedRolesUnused(ctx context.Context, server routing.AI
 		if len(apps) > 0 {
 			return ErrServerRoleInUse
 		}
+		assigned, err := s.mirrorProfileAssigned(ctx, server.ID)
+		if err != nil {
+			return err
+		}
+		if assigned {
+			return ErrServerRoleInUse
+		}
 	}
 	if server.HasRole(routing.ServerRoleStorage) && !slices.Contains(desired, routing.ServerRoleStorage) {
 		active, err := s.routes.StorageJobsBySource(ctx, server.ID, true, 1)
@@ -82,6 +101,13 @@ func (s *Service) checkRemovedRolesUnused(ctx context.Context, server routing.AI
 			return err
 		}
 		if len(active) > 0 {
+			return ErrServerRoleInUse
+		}
+		serving, err := s.mirrorServesSources(ctx, server.ID)
+		if err != nil {
+			return err
+		}
+		if serving {
 			return ErrServerRoleInUse
 		}
 	}

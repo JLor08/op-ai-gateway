@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"io"
 	"op-ai-server-agent/internal/install"
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
 	"path/filepath"
@@ -46,6 +47,10 @@ type result struct {
 	Final    *bool                   `json:"final_exists"`
 	Staged   *bool                   `json:"staging_tree_exists"`
 	Jobs     []string                `json:"jobs"`
+	Features []string                `json:"features"`
+	Files    []clientcfg.FileStatus  `json:"files"`
+	Setup    json.RawMessage         `json:"setup"`
+	Failed   []string                `json:"failed"`
 }
 
 // call runs Main and decodes its single JSON answer. It fails the test when
@@ -196,6 +201,7 @@ func TestHelperRefusesRoot(t *testing.T) {
 		{"seal-snapshot", "--root", root, "--rel", "binaries/a/b"},
 		{"remove", "--root", root, "--staging", "--job", "j"},
 		{"cancel", "--root", root, "--job", "j"},
+		{"mirror-config"},
 		{},                               // no command
 		{"bogus"},                        // an unknown command
 		{"statfs", "--no-such-flag"},     // a flag nothing defines
@@ -905,4 +911,218 @@ func TestHelperStagingList(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantCode(t, list(), CodeBadPath)
+}
+
+func TestHelperVersionFeatures(t *testing.T) {
+	r := call(t, nil, "version")
+	wantOK(t, r)
+	if got := strings.Join(r.Features, ","); got != "mirror_env,mirror_config" {
+		t.Fatalf("features = %v, want [mirror_env mirror_config]", r.Features)
+	}
+}
+
+// helperMirrorEnv is the agent's own clientcfg.Env for a profile with a
+// primary and an extra pypi source.
+func helperMirrorEnv() []string {
+	return clientcfg.Env(clientcfg.Profile{Host: "127.0.0.1", Port: 7480, PyPI: []clientcfg.PySource{
+		{Name: "pypi", Primary: true}, {Name: "pytorch-cu128"},
+	}})
+}
+
+func TestHelperAcceptsMirrorEnv(t *testing.T) {
+	skipAsRoot(t)
+	root := t.TempDir()
+	installedTree(t, root)
+	final := filepath.Join(root, "binaries", "tool", "1.0")
+	if err := os.WriteFile(filepath.Join(final, "setup.sh"), []byte("#!/bin/sh\nenv | sort > env.txt\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{
+		"run-script", "--root", root, "--rel", "binaries/tool/1.0", "--job", "j1", "--script", "setup.sh", "--timeout", "1m",
+		"--env", "OP_PACKAGE_NAME=tool", "--env", "OP_PACKAGE_VERSION=1.0", "--env", "OP_PLATFORM=" + install.NativePlatform(),
+	}
+	withMirror := append([]string(nil), args...)
+	for _, kv := range helperMirrorEnv() {
+		withMirror = append(withMirror, "--env", kv)
+	}
+	wantOK(t, call(t, nil, withMirror...))
+	raw, err := os.ReadFile(filepath.Join(final, "env.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		k, v, _ := strings.Cut(line, "=")
+		got[k] = v
+	}
+	for _, kv := range helperMirrorEnv() {
+		k, v, _ := strings.Cut(kv, "=")
+		if g, ok := got[k]; !ok || g != v {
+			t.Errorf("script env %s = %q (set %v), want %q", k, g, ok, v)
+		}
+	}
+
+	// A mirror without pypi sources: the helper still sets the empty
+	// OP_MIRROR_PIP_INDEX_URL hook.
+	noPyPI := append([]string(nil), args...)
+	for _, kv := range clientcfg.Env(clientcfg.Profile{Host: "127.0.0.1", Port: 7480}) {
+		noPyPI = append(noPyPI, "--env", kv)
+	}
+	wantOK(t, call(t, nil, noPyPI...))
+	raw, err = os.ReadFile(filepath.Join(final, "env.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "\nOP_MIRROR_PIP_INDEX_URL=\n") || !strings.Contains(string(raw), "\nOP_MIRROR_URL=http://127.0.0.1:7480/\n") {
+		t.Fatalf("script env without pypi:\n%s", raw)
+	}
+
+	// A mirror name twice, or a name outside clientcfg.EnvNames, is refused.
+	for _, bad := range [][]string{
+		{"--env", "PIP_INDEX_URL=http://a/", "--env", "PIP_INDEX_URL=http://b/"},
+		{"--env", "PIP_TRUSTED_HOST=x"},
+		{"--env", "pip_index_url=http://a/"},
+		{"--env", "OP_MIRROR_CA_FILE=/etc/ssl/evil.pem"}, // always empty
+	} {
+		wantCode(t, call(t, nil, append(append([]string(nil), args...), bad...)...), CodeBadArgs)
+	}
+}
+
+// mirrorHome points HOME and the setup state at temp paths for one test.
+func mirrorHome(t *testing.T) (home, state string) {
+	t.Helper()
+	skipAsRoot(t)
+	home = t.TempDir()
+	t.Setenv("HOME", home)
+	state = filepath.Join(t.TempDir(), "state.json")
+	old := setupStatePath
+	setupStatePath = state
+	t.Cleanup(func() { setupStatePath = old })
+	return home, state
+}
+
+func filesOf(r result) string {
+	var parts []string
+	for _, f := range r.Files {
+		parts = append(parts, f.Name+"="+string(f.State))
+	}
+	return strings.Join(parts, " ")
+}
+
+func TestHelperMirrorConfig(t *testing.T) {
+	home, state := mirrorHome(t)
+	profile := clientcfg.Profile{Host: "127.0.0.1", Port: 7480, PyPI: []clientcfg.PySource{{Name: "pypi", Primary: true}}}
+	hdr := map[string]any{"pip_conf": string(clientcfg.PipConf(profile)), "uv_toml": string(clientcfg.UVToml(profile))}
+	pip := filepath.Join(home, ".config", "pip", "pip.conf")
+	uv := filepath.Join(home, ".config", "uv", "uv.toml")
+
+	// Written, then unchanged; no setup state yet.
+	r := call(t, frame(t, hdr, nil), "mirror-config")
+	wantOK(t, r)
+	if got := filesOf(r); got != "pip.conf=written uv.toml=written" {
+		t.Fatalf("files = %s", got)
+	}
+	if string(r.Setup) != "null" {
+		t.Fatalf("setup = %s, want null", r.Setup)
+	}
+	for p, want := range map[string][]byte{pip: clientcfg.PipConf(profile), uv: clientcfg.UVToml(profile)} {
+		if b, err := os.ReadFile(p); err != nil || !bytes.Equal(b, want) {
+			t.Fatalf("%s = %q (%v), want %q", filepath.Base(p), b, err, want)
+		}
+	}
+	// The --root every WSLTarget.Call adds is ignored.
+	r = call(t, frame(t, hdr, nil), "mirror-config", "--root", "/srv/ai")
+	wantOK(t, r)
+	if got := filesOf(r); got != "pip.conf=unchanged uv.toml=unchanged" {
+		t.Fatalf("files = %s", got)
+	}
+
+	// The setup state travels verbatim when it is valid JSON.
+	if err := os.WriteFile(state, []byte(`{"port":7480,"system_tools":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = call(t, frame(t, hdr, nil), "mirror-config")
+	wantOK(t, r)
+	if string(r.Setup) != `{"port":7480,"system_tools":true}` {
+		t.Fatalf("setup = %s", r.Setup)
+	}
+	if err := os.WriteFile(state, []byte(`{"port":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r = call(t, frame(t, hdr, nil), "mirror-config"); string(r.Setup) != "null" {
+		t.Fatalf("setup of an invalid state = %s, want null", r.Setup)
+	}
+
+	// A user-owned uv.toml stays; pip.conf is still the agent's.
+	userUV := "[[index]]\nname = \"mine\"\nurl = \"https://example.invalid/simple/\"\n"
+	if err := os.WriteFile(uv, []byte(userUV), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = call(t, frame(t, hdr, nil), "mirror-config")
+	if got := filesOf(r); got != "pip.conf=unchanged uv.toml=user_owned" {
+		t.Fatalf("files = %s", got)
+	}
+
+	// Remove: the agent's pip.conf goes, the user's uv.toml stays.
+	r = call(t, frame(t, map[string]any{"remove": true}, nil), "mirror-config", "--root", "/srv/ai")
+	wantOK(t, r)
+	if got := filesOf(r); got != "pip.conf=removed uv.toml=user_owned" {
+		t.Fatalf("files = %s", got)
+	}
+	if _, err := os.Lstat(pip); !os.IsNotExist(err) {
+		t.Fatalf("pip.conf still there: %v", err)
+	}
+	if b, err := os.ReadFile(uv); err != nil || string(b) != userUV {
+		t.Fatalf("user uv.toml changed: %q (%v)", b, err)
+	}
+
+	// Malformed requests.
+	for _, h := range []map[string]any{
+		{},
+		{"pip_conf": hdr["pip_conf"]},
+		{"remove": true, "pip_conf": hdr["pip_conf"], "uv_toml": hdr["uv_toml"]},
+		{"pip_conf": "[global]\n", "uv_toml": hdr["uv_toml"]}, // no marker: would hand the file to the user
+		{"pip_conf": hdr["pip_conf"], "uv_toml": clientcfg.Marker},
+	} {
+		wantCode(t, call(t, frame(t, h, nil), "mirror-config"), CodeBadArgs)
+	}
+	wantCode(t, call(t, frame(t, map[string]any{"bogus": 1}, nil), "mirror-config"), CodeProtocol)
+	wantCode(t, call(t, nil, "mirror-config"), CodeProtocol)
+	wantCode(t, call(t, frame(t, hdr, nil), "mirror-config", "--job", "j"), CodeBadArgs)
+}
+
+// TestHelperMirrorConfigPartialFailure: one file failing does not hide the
+// other's outcome; the failure answer names the failed file and still
+// carries the states and the setup.
+func TestHelperMirrorConfigPartialFailure(t *testing.T) {
+	home, state := mirrorHome(t)
+	if err := os.WriteFile(state, []byte(`{"port":7480}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// uv.toml's directory cannot be created: a file is in the way.
+	if err := os.MkdirAll(filepath.Join(home, ".config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".config", "uv"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	profile := clientcfg.Profile{Host: "127.0.0.1", Port: 7480, PyPI: []clientcfg.PySource{{Name: "pypi", Primary: true}}}
+	hdr := map[string]any{"pip_conf": string(clientcfg.PipConf(profile)), "uv_toml": string(clientcfg.UVToml(profile))}
+	r := call(t, frame(t, hdr, nil), "mirror-config")
+	wantCode(t, r, install.CodeIOFailed)
+	if got := filesOf(r); got != "pip.conf=written" {
+		t.Fatalf("files = %s, want pip.conf=written", got)
+	}
+	if strings.Join(r.Failed, ",") != "uv.toml" {
+		t.Fatalf("failed = %v, want [uv.toml]", r.Failed)
+	}
+	if string(r.Setup) != `{"port":7480}` {
+		t.Fatalf("setup = %s", r.Setup)
+	}
+	if b, err := os.ReadFile(filepath.Join(home, ".config", "pip", "pip.conf")); err != nil || !bytes.Equal(b, clientcfg.PipConf(profile)) {
+		t.Fatalf("pip.conf = %q (%v)", b, err)
+	}
+	if strings.Contains(r.Message, home) {
+		t.Fatalf("the message carries a path: %q", r.Message)
+	}
 }

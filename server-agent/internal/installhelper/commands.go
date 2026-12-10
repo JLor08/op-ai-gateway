@@ -11,6 +11,7 @@ import (
 	"io"
 	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/install"
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
 	"path"
@@ -24,9 +25,16 @@ import (
 // maxScriptTimeout is the upper bound of install_script_timeout.
 const maxScriptTimeout = 24 * time.Hour
 
-// cmdVersion answers {"protocol":1,"platform":"<pkgfmt.HostPlatform>"}.
+// helperFeatures are what this helper can do beyond its protocol, as version
+// lists them: mirror_env (run-script accepts the clientcfg.EnvNames entries)
+// and mirror_config (the mirror-config command). The Windows agent uses a
+// feature only with a helper that lists it.
+var helperFeatures = []string{"mirror_env", "mirror_config"}
+
+// cmdVersion answers {"protocol":1,"platform":"<pkgfmt.HostPlatform>",
+// "features":[...]}.
 func cmdVersion(*opts, io.Reader) (answer, error) {
-	return answer{"protocol": Protocol, "platform": install.NativePlatform()}, nil
+	return answer{"protocol": Protocol, "platform": install.NativePlatform(), "features": helperFeatures}, nil
 }
 
 // cmdStatfs: --root. Answers {"total":<bytes>,"free":<bytes>} of the volume
@@ -336,9 +344,10 @@ func cmdStagingList(o *opts, _ io.Reader) (answer, error) {
 }
 
 // requiredScriptEnv are the script env names a caller must set (the package
-// facts); every other name of install.ScriptEnv it may only repeat with the
-// value the helper computes (HOME the running user's, TMPDIR inherited or
-// /tmp, PATH, LANG, OP_INSTALL_DIR and the empty mirror hooks).
+// facts). The clientcfg.EnvNames (the agent's mirror environment) it may set
+// to any value clientcfg.ValidEnvEntry accepts; every other name of install.ScriptEnv it may only repeat
+// with the value the helper computes (HOME the running user's, TMPDIR
+// inherited or /tmp, PATH, LANG, OP_INSTALL_DIR).
 var requiredScriptEnv = []string{"OP_PACKAGE_NAME", "OP_PACKAGE_VERSION", "OP_PLATFORM"}
 
 // cmdRunScript: --root --rel binaries/<name>/<version> --job --script
@@ -350,8 +359,11 @@ var requiredScriptEnv = []string{"OP_PACKAGE_NAME", "OP_PACKAGE_VERSION", "OP_PL
 // OP_PACKAGE_NAME and OP_PACKAGE_VERSION are required and must equal rel's
 // name and version, OP_PLATFORM is required and must be this helper's
 // platform (install.platform_mismatch otherwise, and always when the
-// helper's platform is unknown); every other name may only be repeated with
-// the value the helper computes.
+// helper's platform is unknown); the clientcfg.EnvNames are the mirror
+// entries, taken as given when clientcfg.ValidEnvEntry accepts them
+// (OP_MIRROR_CA_FILE only empty; the mirror hooks a caller leaves out are set
+// empty); every other name may only be repeated with the value the helper
+// computes.
 //
 // --job names the job whose staging directory <root>/.staging/<job> (which
 // must exist as a real directory) holds the script's process group record
@@ -462,7 +474,18 @@ func scriptEnv(dir, name, version string, given []string) ([]string, error) {
 	if plat := nativePlatform(); plat == "" || vals["OP_PLATFORM"] != plat {
 		return nil, fail(install.CodePlatformMismatch)
 	}
-	env := install.ScriptEnv(dir, name, version, vals["OP_PLATFORM"])
+	var mirror []string
+	for _, k := range clientcfg.EnvNames {
+		v, ok := vals[k]
+		if !ok {
+			continue
+		}
+		if _, valid := clientcfg.ValidEnvEntry(k + "=" + v); !valid {
+			return nil, fail(CodeBadArgs)
+		}
+		mirror = append(mirror, k+"="+v)
+	}
+	env := install.ScriptEnv(dir, name, version, vals["OP_PLATFORM"], mirror)
 	index := make(map[string]int, len(env))
 	for i, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")

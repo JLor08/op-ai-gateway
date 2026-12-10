@@ -1,0 +1,1218 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"net/url"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Bounds and fixed values of the mirror's portal objects.
+const (
+	maxMirrorRedirectHosts    = 16
+	maxMirrorPrefillEntries   = 500
+	maxMirrorPrefillSpecBytes = 4 << 10
+	maxMirrorPrefillListBytes = 256 << 10
+	maxMirrorFieldValueBytes  = 2048
+	maxMirrorProfileNameRunes = 64
+	maxMirrorCredentialEnvLen = 128
+	// mirrorPrimaryType is the source type whose profile sources need one
+	// default index (spec 5.2, Ruling 6).
+	mirrorPrimaryType = "pypi"
+)
+
+var (
+	mirrorSourceNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	// mirrorCredentialEnvRE keeps a source credential inside its own
+	// namespace, so the gateway can never name the agent's own secrets
+	// (OP_AGENT_*) or storage_hf_token_env's variable; the agent enforces the
+	// same prefix.
+	mirrorCredentialEnvRE = regexp.MustCompile(`^OP_MIRROR_CRED_[A-Za-z0-9_]+$`)
+	mirrorHostLabelRE     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	// mirrorReservedNames are the first path segments the storage listener
+	// and the internal endpoint use themselves.
+	mirrorReservedNames = []string{"v1", "r", "files"}
+)
+
+// mirrorRuntime is the mirror's volatile state on the Service. writeMu
+// serializes the config writes (sources, profiles, settings, identities and
+// the role-removal check), so an in-use check and the write it guards
+// cannot interleave with another write. mu guards the agents' latest mirror
+// capability blocks (Ruling 11: client status and live usage are in memory),
+// which win over the stored copies, and the unreadable source configs already
+// logged. prefillMu serializes the prefill runs' and cache deletes' state
+// changes (starts, report ingestion, reconciliation); it may be taken under
+// writeMu, never the other way round.
+type mirrorRuntime struct {
+	writeMu   sync.Mutex
+	prefillMu sync.Mutex
+
+	mu     sync.Mutex
+	serve  map[string]MirrorCaps
+	client map[string]MirrorClientCaps
+	// badConfig holds, per source id whose stored config cannot be decoded,
+	// the SHA-256 of that config as last logged (logUnreadableMirrorConfigs).
+	badConfig map[string][sha256.Size]byte
+}
+
+// noteMirrorCaps records the agent's latest mirror (serve) and mirror_client
+// blocks; a nil block leaves the previous one. The cache keeps deep copies:
+// nothing a caller holds shares memory with it.
+func (s *Service) noteMirrorCaps(serverID string, serve *MirrorCaps, client *MirrorClientCaps) {
+	s.mirror.mu.Lock()
+	defer s.mirror.mu.Unlock()
+	if serve != nil {
+		if s.mirror.serve == nil {
+			s.mirror.serve = map[string]MirrorCaps{}
+		}
+		s.mirror.serve[serverID] = cloneMirrorCaps(*serve)
+	}
+	if client != nil {
+		if s.mirror.client == nil {
+			s.mirror.client = map[string]MirrorClientCaps{}
+		}
+		s.mirror.client[serverID] = cloneMirrorClientCaps(*client)
+	}
+}
+
+// mirrorCapsOf returns the server's mirror blocks: the in-memory ones, else
+// the stored copies (after a gateway restart, before the first report). A
+// block never reported, or stored unreadable, is nil. A cached block is
+// returned as a deep copy, so no DTO or descriptor built from it shares memory
+// with the cache.
+func (s *Service) mirrorCapsOf(ctx context.Context, serverID string) (*MirrorCaps, *MirrorClientCaps, error) {
+	s.mirror.mu.Lock()
+	serve, haveServe := s.mirror.serve[serverID]
+	client, haveClient := s.mirror.client[serverID]
+	s.mirror.mu.Unlock()
+	outServe := cachedMirrorCaps(serve, haveServe, cloneMirrorCaps)
+	outClient := cachedMirrorCaps(client, haveClient, cloneMirrorClientCaps)
+	if haveServe && haveClient {
+		return outServe, outClient, nil
+	}
+	caps, ok, err := s.routes.TransferCapabilities(ctx, serverID)
+	if err != nil || !ok {
+		return outServe, outClient, err
+	}
+	if !haveServe && caps.MirrorJSON != "" {
+		outServe = decodeStoredMirrorCaps[MirrorCaps](serverID, caps.MirrorJSON, "mirror capabilities")
+	}
+	if !haveClient && caps.MirrorClientJSON != "" {
+		outClient = decodeStoredMirrorCaps[MirrorClientCaps](serverID, caps.MirrorClientJSON, "mirror client capabilities")
+	}
+	return outServe, outClient, nil
+}
+
+// cachedMirrorCaps returns a deep copy of a cached block, nil when there is
+// none.
+func cachedMirrorCaps[T any](v T, have bool, clone func(T) T) *T {
+	if !have {
+		return nil
+	}
+	v = clone(v)
+	return &v
+}
+
+// decodeStoredMirrorCaps reads a stored block; one that is unreadable is
+// logged and reads as none.
+func decodeStoredMirrorCaps[T any](serverID, raw, what string) *T {
+	var v T
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		slog.Warn("mirror: stored "+what+" unreadable", "server_id", serverID, "err", err)
+		return nil
+	}
+	return &v
+}
+
+// cloneMirrorField deep-copies a field descriptor.
+func cloneMirrorField(f MirrorFieldDTO) MirrorFieldDTO {
+	f.Enum = slices.Clone(f.Enum)
+	return f
+}
+
+// cloneMirrorType deep-copies a type descriptor.
+func cloneMirrorType(t MirrorTypeDTO) MirrorTypeDTO {
+	t.ConfigFields = cloneMirrorFields(t.ConfigFields)
+	t.TargetFields = cloneMirrorFields(t.TargetFields)
+	if t.Presets != nil {
+		presets := make([]MirrorPresetDTO, len(t.Presets))
+		for i, p := range t.Presets {
+			p.Config = maps.Clone(p.Config)
+			p.RedirectHosts = slices.Clone(p.RedirectHosts)
+			presets[i] = p
+		}
+		t.Presets = presets
+	}
+	return t
+}
+
+func cloneMirrorFields(in []MirrorFieldDTO) []MirrorFieldDTO {
+	if in == nil {
+		return nil
+	}
+	out := make([]MirrorFieldDTO, len(in))
+	for i, f := range in {
+		out[i] = cloneMirrorField(f)
+	}
+	return out
+}
+
+// cloneMirrorCaps deep-copies a serve capability block.
+func cloneMirrorCaps(c MirrorCaps) MirrorCaps {
+	if c.Types != nil {
+		types := make([]MirrorTypeDTO, len(c.Types))
+		for i, t := range c.Types {
+			types[i] = cloneMirrorType(t)
+		}
+		c.Types = types
+	}
+	c.Tools = maps.Clone(c.Tools)
+	c.Usage = slices.Clone(c.Usage)
+	return c
+}
+
+// cloneMirrorClientCaps deep-copies a client capability block.
+func cloneMirrorClientCaps(c MirrorClientCaps) MirrorClientCaps {
+	c.Sources = slices.Clone(c.Sources)
+	if c.Config != nil {
+		cfg := make([]MirrorConfigStatus, len(c.Config))
+		for i, st := range c.Config {
+			st.Files = slices.Clone(st.Files)
+			cfg[i] = st
+		}
+		c.Config = cfg
+	}
+	c.Setup = slices.Clone(c.Setup)
+	return c
+}
+
+// mirrorTypeUnion is the union of the source-type descriptors the storage
+// servers report, the highest adapter_version per type (Ruling 5). A server
+// counts while it carries the storage role and has not been heard to lack
+// mirror_serve: one whose features are not known yet (a gateway restart)
+// keeps its stored descriptors, so a restart does not make types unknown.
+func (s *Service) mirrorTypeUnion(ctx context.Context) (map[string]MirrorTypeDTO, error) {
+	servers, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(servers, func(a, b routing.AIServer) int { return strings.Compare(a.ID, b.ID) })
+	out := map[string]MirrorTypeDTO{}
+	for _, srv := range servers {
+		types, err := s.mirrorServerTypes(ctx, srv)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range types {
+			if t.Type == "" {
+				continue
+			}
+			if cur, ok := out[t.Type]; !ok || t.AdapterVersion > cur.AdapterVersion {
+				out[t.Type] = normalizeMirrorType(t)
+			}
+		}
+	}
+	return out, nil
+}
+
+// mirrorServerTypes returns the type descriptors srv contributes to the
+// union: none for a server without the storage role or known to lack
+// mirror_serve, or one that never reported.
+func (s *Service) mirrorServerTypes(ctx context.Context, srv routing.AIServer) ([]MirrorTypeDTO, error) {
+	if !srv.HasRole(routing.ServerRoleStorage) {
+		return nil, nil
+	}
+	if s.agentFeatures != nil && s.agentFeatures.Known(srv.ID) && !s.agentFeatures.Has(srv.ID, AgentFeatureMirrorServe) {
+		return nil, nil
+	}
+	serve, _, err := s.mirrorCapsOf(ctx, srv.ID)
+	if err != nil || serve == nil {
+		return nil, err
+	}
+	return serve.Types, nil
+}
+
+// normalizeMirrorType gives a descriptor's lists non-nil values.
+func normalizeMirrorType(t MirrorTypeDTO) MirrorTypeDTO {
+	if t.ConfigFields == nil {
+		t.ConfigFields = []MirrorFieldDTO{}
+	}
+	if t.TargetFields == nil {
+		t.TargetFields = []MirrorFieldDTO{}
+	}
+	if t.Presets == nil {
+		t.Presets = []MirrorPresetDTO{}
+	}
+	return t
+}
+
+// authorizeMirrorRead admits system scope and anyone who manages at least
+// one storage server (they serve the sources, run prefills and delete cache
+// entries); everyone else is ErrPrincipalForbidden.
+func (s *Service) authorizeMirrorRead(ctx context.Context, p auth.Token) error {
+	if isSystem(p) {
+		return nil
+	}
+	servers, err := s.storageManagedServers(ctx, p)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(servers, func(srv routing.AIServer) bool { return srv.HasRole(routing.ServerRoleStorage) }) {
+		return nil
+	}
+	return ErrPrincipalForbidden
+}
+
+// mirrorServerView names the servers a mirror read may show. System scope
+// sees every server; anyone else only the servers they may view
+// (authorizeServerView, or a storage server visible to them, the storage
+// catalog's rule), so a manager of one storage server learns neither the ids
+// nor the names of servers they cannot see (the portal's no-leak rule).
+type mirrorServerView struct {
+	names   map[string]string
+	visible func(id string) bool
+}
+
+// shows reports whether the caller may see server id.
+func (v mirrorServerView) shows(id string) bool { return v.visible(id) }
+
+// ref returns the id and name to show for server id: both blank for a server
+// the caller may not see.
+func (v mirrorServerView) ref(id string) (string, string) {
+	if id == "" || !v.visible(id) {
+		return "", ""
+	}
+	return id, v.names[id]
+}
+
+// allServersView shows every server under its name (system scope, and the
+// write paths, which are system scope only).
+func allServersView(names map[string]string) mirrorServerView {
+	return mirrorServerView{names: names, visible: func(string) bool { return true }}
+}
+
+// mirrorServerViewOf builds p's view over names. A non-system caller's
+// visibility is decided per server on first use and remembered for the call;
+// an access read that fails hides the server (fail closed).
+func (s *Service) mirrorServerViewOf(ctx context.Context, p auth.Token, names map[string]string) (mirrorServerView, error) {
+	if isSystem(p) {
+		return allServersView(names), nil
+	}
+	storageVisible, err := s.StorageVisibleServerIDs(ctx, p)
+	if err != nil {
+		return mirrorServerView{}, err
+	}
+	memo := map[string]bool{}
+	visible := func(id string) bool {
+		if v, ok := memo[id]; ok {
+			return v
+		}
+		v := storageVisible[id]
+		if !v {
+			_, err := s.authorizeServerView(ctx, p, id)
+			if err != nil && !errors.Is(err, ErrServerNotFound) {
+				slog.Warn("mirror: server access read failed; hiding the server", "server_id", id, "err", err)
+			}
+			v = err == nil
+		}
+		memo[id] = v
+		return v
+	}
+	return mirrorServerView{names: names, visible: visible}, nil
+}
+
+// mirrorState is one read of the mirror's persisted desired state.
+type mirrorState struct {
+	sources    []routing.MirrorSource
+	byID       map[string]routing.MirrorSource
+	profiles   []routing.MirrorProfile
+	settings   []routing.StorageMirrorSettings
+	identities []routing.MirrorIdentity
+}
+
+func (s *Service) loadMirrorState(ctx context.Context) (mirrorState, error) {
+	var st mirrorState
+	var err error
+	if st.sources, err = s.routes.MirrorSources(ctx); err != nil {
+		return st, err
+	}
+	if st.profiles, err = s.routes.MirrorProfiles(ctx); err != nil {
+		return st, err
+	}
+	if st.settings, err = s.routes.StorageMirrorSettingsAll(ctx); err != nil {
+		return st, err
+	}
+	if st.identities, err = s.routes.MirrorIdentities(ctx); err != nil {
+		return st, err
+	}
+	st.byID = make(map[string]routing.MirrorSource, len(st.sources))
+	for _, src := range st.sources {
+		st.byID[src.ID] = src
+	}
+	return st, nil
+}
+
+// serverIDs are the servers whose transfer document the mirror shapes: every
+// server holding a mirror identity or serving a source.
+func (st mirrorState) serverIDs() map[string]bool {
+	out := map[string]bool{}
+	for _, id := range st.identities {
+		out[id.ServerID] = true
+	}
+	for _, set := range st.settings {
+		if len(set.Sources) > 0 {
+			out[set.ServerID] = true
+		}
+	}
+	return out
+}
+
+func (st mirrorState) identity(serverID, kind string) (routing.MirrorIdentity, bool) {
+	for _, id := range st.identities {
+		if id.ServerID == serverID && id.Kind == kind {
+			return id, true
+		}
+	}
+	return routing.MirrorIdentity{}, false
+}
+
+func (st mirrorState) settingsOf(serverID string) (routing.StorageMirrorSettings, bool) {
+	for _, set := range st.settings {
+		if set.ServerID == serverID {
+			return set, true
+		}
+	}
+	return routing.StorageMirrorSettings{}, false
+}
+
+func (st mirrorState) profile(id string) (routing.MirrorProfile, bool) {
+	for _, p := range st.profiles {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return routing.MirrorProfile{}, false
+}
+
+// sourceInUse reports whether a profile or a storage server references the
+// source.
+func (st mirrorState) sourceInUse(id string) bool {
+	for _, p := range st.profiles {
+		if slices.ContainsFunc(p.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == id }) {
+			return true
+		}
+	}
+	for _, set := range st.settings {
+		if slices.ContainsFunc(set.Sources, func(ss routing.StorageMirrorSource) bool { return ss.SourceID == id }) {
+			return true
+		}
+	}
+	return false
+}
+
+// mirrorPartialError marks a write error that came after an earlier store
+// write of the same write had already landed (partialMirrorWrite).
+type mirrorPartialError struct{ err error }
+
+func (e mirrorPartialError) Error() string { return e.err.Error() }
+func (e mirrorPartialError) Unwrap() error { return e.err }
+
+// partialMirrorWrite wraps an error a write function returns after one of its
+// store writes already landed, so mirrorWrite still publishes the documents
+// that write may have changed.
+func partialMirrorWrite(err error) error {
+	if err == nil {
+		return nil
+	}
+	return mirrorPartialError{err: err}
+}
+
+// mirrorWrite runs one config write under writeMu with the state read under
+// it. After a successful write it publishes the transfer document of every
+// server the mirror shaped before or shapes after the write, plus extra (the
+// hook runs outside the lock), and reconciles the active prefill runs. A
+// failed write publishes nothing, unless fn
+// marked its error partial (partialMirrorWrite): part of the write is stored
+// then, so the same set is published and the inner error is returned.
+func (s *Service) mirrorWrite(ctx context.Context, fn func(st mirrorState) (extra []string, err error)) error {
+	s.mirror.writeMu.Lock()
+	before, err := s.loadMirrorState(ctx)
+	if err != nil {
+		s.mirror.writeMu.Unlock()
+		return err
+	}
+	extra, err := fn(before)
+	var partial mirrorPartialError
+	if errors.As(err, &partial) {
+		err = partial.err
+	} else if err != nil {
+		s.mirror.writeMu.Unlock()
+		return err
+	}
+	after, afterErr := s.loadMirrorState(ctx)
+	s.mirror.writeMu.Unlock()
+	ids := before.serverIDs()
+	if afterErr == nil {
+		maps.Copy(ids, after.serverIDs())
+	} else {
+		slog.Warn("mirror: state read after a write failed; publishing the servers known before it", "err", afterErr)
+	}
+	for _, id := range extra {
+		ids[id] = true
+	}
+	for _, id := range slices.Sorted(maps.Keys(ids)) {
+		s.transferDocumentChanged(id)
+	}
+	// A config write can cost a prefill run its resolver or a fill its
+	// source.
+	s.reconcileMirrorPrefill(ctx)
+	// Served sources and profile assignments decide who may reach whom.
+	s.reconcileMirrorPoliciesAsync()
+	return err
+}
+
+// mirrorStoreErr maps the store's mirror sentinels onto the portal's.
+func mirrorStoreErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, routing.ErrMirrorNotFound):
+		return ErrMirrorNotFound
+	case errors.Is(err, routing.ErrMirrorNameTaken):
+		return ErrMirrorNameTaken
+	case errors.Is(err, store.ErrNotFound):
+		return ErrServerNotFound
+	}
+	return err
+}
+
+// serverNames maps every server id to its name, for the DTOs.
+func (s *Service) serverNames(ctx context.Context) (map[string]string, error) {
+	servers, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(servers))
+	for _, srv := range servers {
+		out[srv.ID] = srv.Name
+	}
+	return out, nil
+}
+
+// ---- validation ----
+
+// validMirrorSourceName is the wire-name rule minus the reserved names.
+func validMirrorSourceName(name string) bool {
+	return mirrorSourceNameRE.MatchString(name) && !slices.Contains(mirrorReservedNames, name)
+}
+
+// validMirrorHost reports a bare DNS host name: lower case, no scheme, port,
+// path or userinfo.
+func validMirrorHost(h string) bool {
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(h, ".") {
+		if !mirrorHostLabelRE.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeMirrorHosts lower-cases and checks redirect hosts, dropping
+// repeats; the list reads back non-nil.
+func normalizeMirrorHosts(in []string) ([]string, error) {
+	if len(in) > maxMirrorRedirectHosts {
+		return nil, fmt.Errorf("%w: more than %d redirect hosts", ErrMirrorConfigInvalid, maxMirrorRedirectHosts)
+	}
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		if !validMirrorHost(h) {
+			return nil, fmt.Errorf("%w: redirect host %q is not a bare host name", ErrMirrorConfigInvalid, raw)
+		}
+		if !slices.Contains(out, h) {
+			out = append(out, h)
+		}
+	}
+	return out, nil
+}
+
+// checkMirrorHTTPSURL accepts an absolute https URL with a host and no
+// userinfo, query or fragment. net/url hides a bare "?" or "#", so the raw
+// text is screened for them too.
+func checkMirrorHTTPSURL(v string) error {
+	u, err := url.Parse(v)
+	if err != nil || strings.ContainsAny(v, "?# ") || u.Scheme != "https" || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("not an absolute https URL without userinfo, query or fragment")
+	}
+	return nil
+}
+
+// checkMirrorFieldValue checks one non-empty value against one field
+// descriptor. An unknown kind or an unusable pattern fails closed.
+func checkMirrorFieldValue(f MirrorFieldDTO, v string) error {
+	if len(v) > maxMirrorFieldValueBytes || !utf8.ValidString(v) ||
+		strings.ContainsFunc(v, unicode.IsControl) {
+		return errors.New("value too long or not printable text")
+	}
+	switch f.Kind {
+	case "string":
+		return nil
+	case "url":
+		return checkMirrorHTTPSURL(v)
+	case "host_list":
+		for h := range strings.SplitSeq(v, ",") {
+			if !validMirrorHost(strings.TrimSpace(h)) {
+				return errors.New("not a comma-separated list of bare host names")
+			}
+		}
+		return nil
+	case "enum":
+		if !slices.Contains(f.Enum, v) {
+			return errors.New("not one of the allowed values")
+		}
+		return nil
+	case "pattern":
+		re, err := regexp.Compile(`^(?:` + f.Pattern + `)$`)
+		if err != nil {
+			return errors.New("the type's pattern is unusable")
+		}
+		if !re.MatchString(v) {
+			return errors.New("does not match the pattern")
+		}
+		return nil
+	}
+	return fmt.Errorf("unknown field kind %q", f.Kind)
+}
+
+// checkMirrorFields checks values against field descriptors: an unknown
+// key, a missing required field or a value a descriptor refuses is an error.
+// A name may carry several descriptors (the target fields of several types);
+// the value must pass each, and it is required when any requires it. Blank
+// values count as absent. With fillDefaults an absent field takes its first
+// non-empty default. The result is non-nil.
+func checkMirrorFields(fields []MirrorFieldDTO, values map[string]string, fillDefaults bool) (map[string]string, error) {
+	byName := map[string][]MirrorFieldDTO{}
+	var order []string
+	for _, f := range fields {
+		if _, ok := byName[f.Name]; !ok {
+			order = append(order, f.Name)
+		}
+		byName[f.Name] = append(byName[f.Name], f)
+	}
+	out := map[string]string{}
+	for _, k := range slices.Sorted(maps.Keys(values)) {
+		if _, ok := byName[k]; !ok {
+			return nil, fmt.Errorf("unknown field %q", k)
+		}
+		if v := strings.TrimSpace(values[k]); v != "" {
+			out[k] = v
+		}
+	}
+	for _, name := range order {
+		if err := checkMirrorFieldGroup(name, byName[name], out, fillDefaults); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// checkMirrorFieldGroup checks the value of one field name against all its
+// descriptors, defs. With fillDefaults an absent value takes the first
+// non-empty default and is stored in out.
+func checkMirrorFieldGroup(name string, defs []MirrorFieldDTO, out map[string]string, fillDefaults bool) error {
+	v, ok := out[name]
+	if !ok && fillDefaults {
+		if i := slices.IndexFunc(defs, func(f MirrorFieldDTO) bool { return f.Default != "" }); i >= 0 {
+			v, ok = defs[i].Default, true
+			out[name] = v
+		}
+	}
+	if !ok {
+		if slices.ContainsFunc(defs, func(f MirrorFieldDTO) bool { return f.Required }) {
+			return fmt.Errorf("field %q is required", name)
+		}
+		return nil
+	}
+	for _, f := range defs {
+		if err := checkMirrorFieldValue(f, v); err != nil {
+			return fmt.Errorf("field %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// validateMirrorSource checks a source request against the type union and
+// returns the source to store (without id and times).
+func validateMirrorSource(req MirrorSourceRequest, types map[string]MirrorTypeDTO) (routing.MirrorSource, error) {
+	name := strings.TrimSpace(req.Name)
+	if !validMirrorSourceName(name) {
+		return routing.MirrorSource{}, fmt.Errorf("%w: %q", ErrMirrorNameInvalid, req.Name)
+	}
+	typ, ok := types[req.Type]
+	if !ok {
+		return routing.MirrorSource{}, fmt.Errorf("%w: %q", ErrMirrorTypeUnknown, req.Type)
+	}
+	config, err := checkMirrorFields(typ.ConfigFields, req.Config, false)
+	if err != nil {
+		return routing.MirrorSource{}, fmt.Errorf("%w: %w", ErrMirrorConfigInvalid, err)
+	}
+	hosts, err := normalizeMirrorHosts(req.RedirectHosts)
+	if err != nil {
+		return routing.MirrorSource{}, err
+	}
+	group := strings.TrimSpace(req.VariantGroup)
+	if group != "" && !mirrorSourceNameRE.MatchString(group) {
+		return routing.MirrorSource{}, fmt.Errorf("%w: variant group %q", ErrMirrorConfigInvalid, req.VariantGroup)
+	}
+	raw, err := json.Marshal(config)
+	if err != nil {
+		return routing.MirrorSource{}, err
+	}
+	return routing.MirrorSource{
+		Name: name, Type: req.Type, ConfigJSON: string(raw), RedirectHosts: hosts,
+		VariantGroup: group, Sync: req.Sync,
+	}, nil
+}
+
+// validateMirrorProfileSources checks a profile's source list: the sources
+// exist, none twice, at most one per variant group, and exactly one primary
+// pypi source when any pypi source is present (primary only on pypi). It
+// returns the links and the profile's types in first-use order.
+func validateMirrorProfileSources(in []MirrorProfileSourceRequest, sources map[string]routing.MirrorSource) ([]routing.MirrorProfileSource, []string, error) {
+	links := make([]routing.MirrorProfileSource, 0, len(in))
+	chk := profileSourceCheck{seen: map[string]bool{}, groups: map[string]bool{}}
+	for _, ps := range in {
+		src, ok := sources[ps.SourceID]
+		if !ok {
+			return nil, nil, fmt.Errorf("%w: profile source %q does not exist", ErrMirrorConfigInvalid, ps.SourceID)
+		}
+		if err := chk.add(ps, src); err != nil {
+			return nil, nil, err
+		}
+		links = append(links, routing.MirrorProfileSource{SourceID: src.ID, Primary: ps.Primary})
+	}
+	if chk.primaryTypeCount > 0 && chk.primaryCount != 1 {
+		return nil, nil, fmt.Errorf("%w: %d primary sources, want exactly one", ErrMirrorProfilePrimary, chk.primaryCount)
+	}
+	return links, chk.typeOrder, nil
+}
+
+// profileSourceCheck accumulates what validateMirrorProfileSources checks
+// across a profile's sources.
+type profileSourceCheck struct {
+	typeOrder        []string // the profile's types in first-use order
+	seen             map[string]bool
+	groups           map[string]bool
+	primaryCount     int // sources marked primary
+	primaryTypeCount int // sources of the primary type
+}
+
+// add checks one source of the profile against those before it.
+func (c *profileSourceCheck) add(ps MirrorProfileSourceRequest, src routing.MirrorSource) error {
+	if c.seen[src.ID] {
+		return fmt.Errorf("%w: source %q listed twice", ErrMirrorProfileConflict, src.Name)
+	}
+	c.seen[src.ID] = true
+	if src.VariantGroup != "" {
+		if c.groups[src.VariantGroup] {
+			return fmt.Errorf("%w: two sources of variant group %q", ErrMirrorProfileConflict, src.VariantGroup)
+		}
+		c.groups[src.VariantGroup] = true
+	}
+	switch {
+	case src.Type == mirrorPrimaryType:
+		c.primaryTypeCount++
+		if ps.Primary {
+			c.primaryCount++
+		}
+	case ps.Primary:
+		return fmt.Errorf("%w: only a %s source can be primary", ErrMirrorProfilePrimary, mirrorPrimaryType)
+	}
+	if !slices.Contains(c.typeOrder, src.Type) {
+		c.typeOrder = append(c.typeOrder, src.Type)
+	}
+	return nil
+}
+
+// validateMirrorTarget checks a target against the target fields of the
+// profile's types, defaults filled.
+func validateMirrorTarget(target map[string]string, typeOrder []string, types map[string]MirrorTypeDTO) (map[string]string, error) {
+	var fields []MirrorFieldDTO
+	for _, t := range typeOrder {
+		typ, ok := types[t]
+		if !ok {
+			return nil, fmt.Errorf("%w: %q", ErrMirrorTypeUnknown, t)
+		}
+		fields = append(fields, typ.TargetFields...)
+	}
+	out, err := checkMirrorFields(fields, target, true)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrMirrorProfileTargetInvalid, err)
+	}
+	return out, nil
+}
+
+// validateMirrorPrefill checks the prefill list: at most 500 entries whose
+// specs total at most 256 KiB, each of one of the profile's types with a
+// non-blank spec of at most 4 KiB and no control characters. A pypi spec must
+// also pass the agent's own screen (checkMirrorPrefillSpecLine).
+func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string) ([]routing.MirrorPrefillEntry, error) {
+	if len(in) > maxMirrorPrefillEntries {
+		return nil, fmt.Errorf("%w: more than %d prefill entries", ErrMirrorConfigInvalid, maxMirrorPrefillEntries)
+	}
+	out := make([]routing.MirrorPrefillEntry, 0, len(in))
+	total := 0
+	for i, e := range in {
+		spec := strings.TrimSpace(e.Spec)
+		switch {
+		case !slices.Contains(typeOrder, e.Type):
+			return nil, fmt.Errorf("%w: prefill entry %d has type %q, not one of the profile's", ErrMirrorConfigInvalid, i, e.Type)
+		case spec == "" || len(spec) > maxMirrorPrefillSpecBytes || !utf8.ValidString(spec) || strings.ContainsFunc(spec, unicode.IsControl):
+			// A control character (a newline above all) could smuggle a
+			// second requirement line or a uv option into the resolver's
+			// input.
+			return nil, fmt.Errorf("%w: prefill entry %d spec is blank, too long or not printable text", ErrMirrorConfigInvalid, i)
+		}
+		if e.Type == mirrorPrefillUVType {
+			if reason := checkMirrorPrefillSpecLine(spec); reason != "" {
+				return nil, fmt.Errorf("%w: prefill entry %d spec refused: %s", ErrMirrorConfigInvalid, i, reason)
+			}
+		}
+		if total += len(spec); total > maxMirrorPrefillListBytes {
+			// The list travels whole in the resolver's transfer document,
+			// which must stay inside one agent frame.
+			return nil, fmt.Errorf("%w: prefill specs total more than %d bytes", ErrMirrorConfigInvalid, maxMirrorPrefillListBytes)
+		}
+		out = append(out, routing.MirrorPrefillEntry{Type: e.Type, Spec: spec})
+	}
+	return out, nil
+}
+
+// validateMirrorProfile checks a profile request and returns the profile to
+// store (without id and times).
+func validateMirrorProfile(req MirrorProfileRequest, sources map[string]routing.MirrorSource, types map[string]MirrorTypeDTO) (routing.MirrorProfile, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" || utf8.RuneCountInString(name) > maxMirrorProfileNameRunes || !utf8.ValidString(name) || strings.ContainsFunc(name, unicode.IsControl) {
+		return routing.MirrorProfile{}, fmt.Errorf("%w: profile name", ErrMirrorNameInvalid)
+	}
+	links, typeOrder, err := validateMirrorProfileSources(req.Sources, sources)
+	if err != nil {
+		return routing.MirrorProfile{}, err
+	}
+	target, err := validateMirrorTarget(req.Target, typeOrder, types)
+	if err != nil {
+		return routing.MirrorProfile{}, err
+	}
+	prefill, err := validateMirrorPrefill(req.Prefill, typeOrder)
+	if err != nil {
+		return routing.MirrorProfile{}, err
+	}
+	return routing.MirrorProfile{Name: name, Target: target, Sources: links, Prefill: prefill}, nil
+}
+
+func profilePrefillDTOs(p routing.MirrorProfile) []MirrorPrefillEntryDTO {
+	out := make([]MirrorPrefillEntryDTO, 0, len(p.Prefill))
+	for _, e := range p.Prefill {
+		out = append(out, MirrorPrefillEntryDTO(e))
+	}
+	return out
+}
+
+func profileSourceRequests(p routing.MirrorProfile) []MirrorProfileSourceRequest {
+	out := make([]MirrorProfileSourceRequest, 0, len(p.Sources))
+	for _, ps := range p.Sources {
+		out = append(out, MirrorProfileSourceRequest{SourceID: ps.SourceID, Primary: ps.Primary})
+	}
+	return out
+}
+
+// ---- DTOs ----
+
+func mirrorSourceConfig(src routing.MirrorSource) map[string]string {
+	out := map[string]string{}
+	if src.ConfigJSON != "" {
+		if err := json.Unmarshal([]byte(src.ConfigJSON), &out); err != nil {
+			slog.Warn("mirror: stored source config unreadable", "source_id", src.ID, "err", err)
+			return map[string]string{}
+		}
+	}
+	return out
+}
+
+// mirrorSourceDTO lists the servers serving src that view shows; the others
+// are left out.
+func mirrorSourceDTO(src routing.MirrorSource, st mirrorState, view mirrorServerView) MirrorSourceDTO {
+	served := []MirrorServedByDTO{}
+	for _, set := range st.settings {
+		for _, ss := range set.Sources {
+			if ss.SourceID == src.ID && view.shows(set.ServerID) {
+				served = append(served, MirrorServedByDTO{ServerID: set.ServerID, Name: view.names[set.ServerID], Priority: ss.Priority})
+			}
+		}
+	}
+	slices.SortFunc(served, func(a, b MirrorServedByDTO) int {
+		return cmp.Or(cmp.Compare(a.Priority, b.Priority), strings.Compare(a.ServerID, b.ServerID))
+	})
+	hosts := src.RedirectHosts
+	if hosts == nil {
+		hosts = []string{}
+	}
+	return MirrorSourceDTO{
+		ID: src.ID, Name: src.Name, Type: src.Type, Config: mirrorSourceConfig(src), RedirectHosts: hosts,
+		VariantGroup: src.VariantGroup, Sync: src.Sync, ServedBy: served, CreatedAt: src.CreatedAt, UpdatedAt: src.UpdatedAt,
+	}
+}
+
+// mirrorProfileDTO lists the assigned servers view shows; the others are
+// left out.
+func mirrorProfileDTO(p routing.MirrorProfile, st mirrorState, view mirrorServerView) MirrorProfileDTO {
+	dto := MirrorProfileDTO{
+		ID: p.ID, Name: p.Name, Target: p.Target, Sources: make([]MirrorProfileSourceDTO, 0, len(p.Sources)),
+		Prefill: make([]MirrorPrefillEntryDTO, 0, len(p.Prefill)), AssignedServers: []MirrorServerRefDTO{},
+		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
+	}
+	if dto.Target == nil {
+		dto.Target = map[string]string{}
+	}
+	for _, ps := range p.Sources {
+		src := st.byID[ps.SourceID]
+		dto.Sources = append(dto.Sources, MirrorProfileSourceDTO{SourceID: ps.SourceID, Name: src.Name, Type: src.Type, Primary: ps.Primary})
+	}
+	for _, e := range p.Prefill {
+		dto.Prefill = append(dto.Prefill, MirrorPrefillEntryDTO(e))
+	}
+	for _, id := range st.identities {
+		if id.Kind == routing.MirrorIdentityAI && id.ProfileID == p.ID && view.shows(id.ServerID) {
+			dto.AssignedServers = append(dto.AssignedServers, MirrorServerRefDTO{ServerID: id.ServerID, Name: view.names[id.ServerID]})
+		}
+	}
+	return dto
+}
+
+// mirrorSourceByID reads one source as a DTO.
+func (s *Service) mirrorSourceByID(ctx context.Context, id string) (MirrorSourceDTO, error) {
+	st, err := s.loadMirrorState(ctx)
+	if err != nil {
+		return MirrorSourceDTO{}, err
+	}
+	src, ok := st.byID[id]
+	if !ok {
+		return MirrorSourceDTO{}, ErrMirrorNotFound
+	}
+	names, err := s.serverNames(ctx)
+	if err != nil {
+		return MirrorSourceDTO{}, err
+	}
+	return mirrorSourceDTO(src, st, allServersView(names)), nil
+}
+
+// mirrorProfileByID reads one profile as a DTO.
+func (s *Service) mirrorProfileByID(ctx context.Context, id string) (MirrorProfileDTO, error) {
+	st, err := s.loadMirrorState(ctx)
+	if err != nil {
+		return MirrorProfileDTO{}, err
+	}
+	p, ok := st.profile(id)
+	if !ok {
+		return MirrorProfileDTO{}, ErrMirrorNotFound
+	}
+	names, err := s.serverNames(ctx)
+	if err != nil {
+		return MirrorProfileDTO{}, err
+	}
+	return mirrorProfileDTO(p, st, allServersView(names)), nil
+}
+
+// ---- service methods ----
+
+// MirrorTypes lists the source types the storage servers report, the highest
+// adapter_version per type, by type name. System scope or a storage manager.
+func (s *Service) MirrorTypes(ctx context.Context, p auth.Token) ([]MirrorTypeDTO, error) {
+	if err := s.authorizeMirrorRead(ctx, p); err != nil {
+		return nil, err
+	}
+	types, err := s.mirrorTypeUnion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]MirrorTypeDTO, 0, len(types))
+	for _, name := range slices.Sorted(maps.Keys(types)) {
+		out = append(out, types[name])
+	}
+	return out, nil
+}
+
+// MirrorSources lists every source by name, with the servers serving it.
+// System scope or a storage manager.
+func (s *Service) MirrorSources(ctx context.Context, p auth.Token) ([]MirrorSourceDTO, error) {
+	if err := s.authorizeMirrorRead(ctx, p); err != nil {
+		return nil, err
+	}
+	st, err := s.loadMirrorState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names, err := s.serverNames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.mirrorServerViewOf(ctx, p, names)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]MirrorSourceDTO, 0, len(st.sources))
+	for _, src := range st.sources {
+		out = append(out, mirrorSourceDTO(src, st, view))
+	}
+	return out, nil
+}
+
+// CreateMirrorSource adds a source (system scope only), validated against the
+// reported descriptor of its type.
+func (s *Service) CreateMirrorSource(ctx context.Context, p auth.Token, req MirrorSourceRequest) (MirrorSourceDTO, error) {
+	if !isSystem(p) {
+		return MirrorSourceDTO{}, ErrPrincipalForbidden
+	}
+	id := "msrc_" + compactRandomHex(16)
+	err := s.mirrorWrite(ctx, func(mirrorState) ([]string, error) {
+		types, err := s.mirrorTypeUnion(ctx)
+		if err != nil {
+			return nil, err
+		}
+		src, err := validateMirrorSource(req, types)
+		if err != nil {
+			return nil, err
+		}
+		now := s.clock().UTC()
+		src.ID, src.CreatedAt, src.UpdatedAt = id, now, now
+		return nil, mirrorStoreErr(s.routes.CreateMirrorSource(ctx, src))
+	})
+	if err != nil {
+		return MirrorSourceDTO{}, err
+	}
+	return s.mirrorSourceByID(ctx, id)
+}
+
+// UpdateMirrorSource replaces a source (system scope only). The profiles
+// holding it are checked again with the new source in place: its variant
+// group and type must keep them free of conflicts and primary errors, and a
+// changed type must accept their targets and leave their prefill entries of
+// a type the profile still holds.
+func (s *Service) UpdateMirrorSource(ctx context.Context, p auth.Token, id string, req MirrorSourceRequest) (MirrorSourceDTO, error) {
+	if !isSystem(p) {
+		return MirrorSourceDTO{}, ErrPrincipalForbidden
+	}
+	err := s.mirrorWrite(ctx, func(st mirrorState) ([]string, error) {
+		cur, ok := st.byID[id]
+		if !ok {
+			return nil, ErrMirrorNotFound
+		}
+		types, err := s.mirrorTypeUnion(ctx)
+		if err != nil {
+			return nil, err
+		}
+		src, err := validateMirrorSource(req, types)
+		if err != nil {
+			return nil, err
+		}
+		src.ID, src.CreatedAt, src.UpdatedAt = id, cur.CreatedAt, s.clock().UTC()
+		next := maps.Clone(st.byID)
+		next[id] = src
+		if err := recheckSourceProfiles(st.profiles, next, id, src.Type != cur.Type, types); err != nil {
+			return nil, err
+		}
+		return nil, mirrorStoreErr(s.routes.UpdateMirrorSource(ctx, src))
+	})
+	if err != nil {
+		return MirrorSourceDTO{}, err
+	}
+	return s.mirrorSourceByID(ctx, id)
+}
+
+// recheckSourceProfiles checks the profiles that hold source id again with
+// the source's new state in next. With typeChanged a profile must also accept
+// the new type's target fields and keep its prefill entries of a type it
+// still holds.
+func recheckSourceProfiles(profiles []routing.MirrorProfile, next map[string]routing.MirrorSource, id string, typeChanged bool, types map[string]MirrorTypeDTO) error {
+	for _, prof := range profiles {
+		if !slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == id }) {
+			continue
+		}
+		_, typeOrder, err := validateMirrorProfileSources(profileSourceRequests(prof), next)
+		if err == nil && typeChanged {
+			_, err = validateMirrorTarget(prof.Target, typeOrder, types)
+			if err == nil {
+				_, err = validateMirrorPrefill(profilePrefillDTOs(prof), typeOrder)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("profile %q: %w", prof.Name, err)
+		}
+	}
+	return nil
+}
+
+// DeleteMirrorSource removes a source (system scope only); one a profile or
+// a storage server references is ErrMirrorSourceInUse.
+func (s *Service) DeleteMirrorSource(ctx context.Context, p auth.Token, id string) error {
+	if !isSystem(p) {
+		return ErrPrincipalForbidden
+	}
+	return s.mirrorWrite(ctx, func(st mirrorState) ([]string, error) {
+		if _, ok := st.byID[id]; !ok {
+			return nil, ErrMirrorNotFound
+		}
+		if st.sourceInUse(id) {
+			return nil, ErrMirrorSourceInUse
+		}
+		return nil, mirrorStoreErr(s.routes.DeleteMirrorSource(ctx, id))
+	})
+}
+
+// MirrorProfiles lists every profile by name, with its sources, target,
+// prefill list and the servers it is assigned to. System scope or a storage
+// manager.
+func (s *Service) MirrorProfiles(ctx context.Context, p auth.Token) ([]MirrorProfileDTO, error) {
+	if err := s.authorizeMirrorRead(ctx, p); err != nil {
+		return nil, err
+	}
+	st, err := s.loadMirrorState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names, err := s.serverNames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.mirrorServerViewOf(ctx, p, names)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]MirrorProfileDTO, 0, len(st.profiles))
+	for _, prof := range st.profiles {
+		out = append(out, mirrorProfileDTO(prof, st, view))
+	}
+	return out, nil
+}
+
+// CreateMirrorProfile adds a profile (system scope only).
+func (s *Service) CreateMirrorProfile(ctx context.Context, p auth.Token, req MirrorProfileRequest) (MirrorProfileDTO, error) {
+	if !isSystem(p) {
+		return MirrorProfileDTO{}, ErrPrincipalForbidden
+	}
+	id := "mprf_" + compactRandomHex(16)
+	err := s.mirrorWrite(ctx, func(st mirrorState) ([]string, error) {
+		types, err := s.mirrorTypeUnion(ctx)
+		if err != nil {
+			return nil, err
+		}
+		prof, err := validateMirrorProfile(req, st.byID, types)
+		if err != nil {
+			return nil, err
+		}
+		now := s.clock().UTC()
+		prof.ID, prof.CreatedAt, prof.UpdatedAt = id, now, now
+		return nil, mirrorStoreErr(s.routes.CreateMirrorProfile(ctx, prof))
+	})
+	if err != nil {
+		return MirrorProfileDTO{}, err
+	}
+	return s.mirrorProfileByID(ctx, id)
+}
+
+// UpdateMirrorProfile replaces a profile (system scope only). A change of
+// what the profile prefills restarts prefill: an active run of the profile is
+// superseded and, while the list is not empty, a run starts
+// (restartMirrorPrefill) whose trigger names the change (prefillRestartTrigger).
+func (s *Service) UpdateMirrorProfile(ctx context.Context, p auth.Token, id string, req MirrorProfileRequest) (MirrorProfileDTO, error) {
+	if !isSystem(p) {
+		return MirrorProfileDTO{}, ErrPrincipalForbidden
+	}
+	err := s.mirrorWrite(ctx, func(st mirrorState) ([]string, error) {
+		cur, ok := st.profile(id)
+		if !ok {
+			return nil, ErrMirrorNotFound
+		}
+		types, err := s.mirrorTypeUnion(ctx)
+		if err != nil {
+			return nil, err
+		}
+		prof, err := validateMirrorProfile(req, st.byID, types)
+		if err != nil {
+			return nil, err
+		}
+		prof.ID, prof.CreatedAt, prof.UpdatedAt = id, cur.CreatedAt, s.clock().UTC()
+		if err := s.routes.UpdateMirrorProfile(ctx, prof); err != nil {
+			return nil, mirrorStoreErr(err)
+		}
+		trigger := prefillRestartTrigger(cur, prof)
+		if trigger == "" {
+			return nil, nil
+		}
+		// The profile is stored: a prefill failure from here on is a
+		// partial write.
+		extra, err := s.restartMirrorPrefill(ctx, prof.ID, trigger)
+		return extra, partialMirrorWrite(err)
+	})
+	if err != nil {
+		return MirrorProfileDTO{}, err
+	}
+	return s.mirrorProfileByID(ctx, id)
+}
+
+// prefillRestartTrigger names what changed between two versions of a profile
+// that prefill depends on: the list (entries or order) first, then the
+// target, then the sources (set, order or primary). "" means nothing did.
+// A run resolves the list for the target from the sources, so a run started
+// before such a change no longer matches the profile.
+func prefillRestartTrigger(cur, next routing.MirrorProfile) string {
+	switch {
+	case !slices.Equal(cur.Prefill, next.Prefill):
+		return routing.MirrorPrefillTriggerListChanged
+	case !maps.Equal(cur.Target, next.Target):
+		return routing.MirrorPrefillTriggerTargetChanged
+	case !slices.Equal(cur.Sources, next.Sources):
+		return routing.MirrorPrefillTriggerSourcesChanged
+	}
+	return ""
+}
+
+// DeleteMirrorProfile removes a profile (system scope only); one assigned to
+// a server is ErrMirrorProfileInUse.
+func (s *Service) DeleteMirrorProfile(ctx context.Context, p auth.Token, id string) error {
+	if !isSystem(p) {
+		return ErrPrincipalForbidden
+	}
+	return s.mirrorWrite(ctx, func(st mirrorState) ([]string, error) {
+		if _, ok := st.profile(id); !ok {
+			return nil, ErrMirrorNotFound
+		}
+		if slices.ContainsFunc(st.identities, func(i routing.MirrorIdentity) bool {
+			return i.Kind == routing.MirrorIdentityAI && i.ProfileID == id
+		}) {
+			return nil, ErrMirrorProfileInUse
+		}
+		return nil, mirrorStoreErr(s.routes.DeleteMirrorProfile(ctx, id))
+	})
+}

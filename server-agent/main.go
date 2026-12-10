@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -28,6 +29,9 @@ import (
 	"op-ai-server-agent/internal/hostpower"
 	"op-ai-server-agent/internal/install"
 	"op-ai-server-agent/internal/installhelper"
+	"op-ai-server-agent/internal/mirror/forward"
+	"op-ai-server-agent/internal/mirror/serve"
+	"op-ai-server-agent/internal/mirrorsetup"
 	"op-ai-server-agent/internal/proxy"
 	"op-ai-server-agent/internal/storage"
 	"op-ai-server-agent/internal/transfer"
@@ -49,28 +53,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "-license" {
-		fmt.Print(licenseNotice())
-		os.Exit(0)
-	}
-	// hostpower runs on a Proxmox host as its own systemd service: no gateway,
-	// token or config file, so it returns before config.Load.
-	if len(os.Args) > 1 && os.Args[1] == "hostpower" {
-		os.Exit(hostpower.Main(os.Args[2:], os.Stdout, os.Stderr))
-	}
-
-	// helper is the root-only RAPL/DMI reader serving the unprivileged agent
-	// over a Unix socket; like hostpower it needs no config file.
-	if len(os.Args) > 1 && os.Args[1] == "helper" {
-		os.Exit(helper.Main(os.Args[2:], os.Stdout, os.Stderr))
-	}
-
-	// install-helper is this binary's Linux build run inside a WSL distro by
-	// the Windows agent (wsl.exe -d <distro> -u <runtime_wsl_user> --cd /
-	// --exec <helper> install-helper <cmd>): it holds no state and reads no
-	// config file.
-	if len(os.Args) > 1 && os.Args[1] == "install-helper" {
-		os.Exit(installhelper.Main(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	if code, ok := runSubcommand(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); ok {
+		os.Exit(code)
 	}
 
 	cfg, err := config.Load(os.Args[1:], os.Getenv)
@@ -216,6 +200,19 @@ func main() {
 			User: cfg.RuntimeWSLUser,
 		},
 	}
+	// The helper clients of the WSL install roots, shared by the installer and
+	// the mirror client (both address the same helpers).
+	wslTargets := wslInstallTargets(cfg)
+	// The mirror client (mirror_client, a local opt-in): the forwarder, the
+	// user config and the mirror environment. Built before the runtime
+	// manager and the installer, whose children and scripts get its
+	// environment (EnvFor, per target; it never blocks). It serves once the
+	// agent runs (Start below) and follows the transfer document's mirror
+	// section as a transfer consumer.
+	var mirrorClient *forward.Client
+	if cfg.MirrorClientEnabled() {
+		mirrorClient = newMirrorClient(cfg, goruntime.GOOS, trustStore, wslTargets)
+	}
 	// The GPU vendor comes from the SAME detection the telemetry collectors
 	// use (gpus, above): DetectGPUCollectors probes nvidia-smi, then
 	// rocm-smi, then Apple's ioreg, in that fixed order and keeps whichever
@@ -229,6 +226,8 @@ func main() {
 		Getenv:     os.Getenv,
 		GPUVendor:  runtimeGPUVendor(gpus),
 		GPUVendors: runtimeGPUVendors(gpus),
+		// The mirror environment a child gets as defaults (nil: no mirror).
+		MirrorEnv: mirrorEnvHook(mirrorClient),
 		// Managed-process output retention (T3). Operator-owned, exactly
 		// like the allowlists above: how much of this host's memory goes to
 		// remembering what the models printed is the operator's call, and
@@ -380,8 +379,9 @@ func main() {
 		proxyManager.SetLocalUpstream(drv.LocalRouter)
 	}
 
-	// Storage-server and copy-target roles: the transfer driver exists only
-	// when a consumer does (the storage server, the installer, or both). Its
+	// Storage-server, copy-target and mirror roles: the transfer driver exists
+	// only when a consumer does (the storage server, the installer, the mirror
+	// service, the mirror client, or any of them together). Its
 	// gate is Agent.TransferGate, but the Agent is built after Deps, so the
 	// gate reads a late-bound pointer and stays closed until it is set.
 	var agentRef atomic.Pointer[agent.Agent]
@@ -393,7 +393,21 @@ func main() {
 		sharedSpace = diskspace.NewReservations(diskspace.Free, diskspace.VolumeOf)
 	}
 	var storageSrv *storage.Server
+	// mirrorSvc serves the mirror on the storage listener (mirror_dir, which
+	// Validate allows only with a storage dir); nil without it, or when the
+	// mirror or the storage server failed to start.
+	var mirrorSvc *serve.Service
 	if cfg.StorageConfigured() {
+		var mirrorHandler http.Handler
+		if cfg.MirrorConfigured() {
+			svc, err := newMirrorService(cfg, trustStore)
+			if err != nil {
+				// Degrade: the storage server keeps its other routes.
+				slog.Error("storage mirror failed to start; continuing without serving the mirror", "error", err)
+			} else {
+				mirrorSvc, mirrorHandler = svc, svc.Handler()
+			}
+		}
 		leaf := proxy.NewLeafHolder(cfg.CertDir)
 		var getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 		var leafLoaded func() bool
@@ -424,11 +438,23 @@ func main() {
 			LeafLoaded:      leafLoaded,
 			ReloadLeaf:      reloadLeaf,
 			Reservations:    sharedSpace,
+			Mirror:          mirrorHandler,
 		})
 		if err != nil {
 			// Degrade: the agent keeps its other roles.
 			slog.Error("storage server failed to start; continuing without the storage role", "error", err)
+			if mirrorSvc != nil {
+				_ = mirrorSvc.Close()
+				mirrorSvc = nil
+			}
 		} else {
+			if mirrorSvc != nil {
+				// Deferred before the storage server's Close, so it runs
+				// after it: the listener stops serving the handler before
+				// Close closes the store behind it.
+				defer mirrorSvc.Close()
+				consumers = append(consumers, mirrorSvc)
+			}
 			storageSrv = srv
 			defer storageSrv.Close()
 			consumers = append(consumers, storageSrv)
@@ -482,7 +508,10 @@ func main() {
 			// Each install_wsl_roots entry is a copy target in its distro,
 			// reached through the install helper there (Windows only in
 			// practice: runtime_wsl_exe has no default elsewhere).
-			WSLTargets: wslInstallTargets(cfg),
+			WSLTargets: wslTargets,
+			// The mirror environment of the next install script, per target
+			// (nil: no mirror).
+			MirrorEnv: mirrorEnvHook(mirrorClient),
 			// Scripts in a distro run as runtime_wsl_user there (never as
 			// root: install_wsl_roots requires a non-root user), so the
 			// opt-in alone decides for the WSL targets.
@@ -536,6 +565,18 @@ func main() {
 			trigger()
 		}
 	}
+	if mirrorClient != nil {
+		consumers = append(consumers, mirrorClient)
+	}
+	// The mirror hook reports what runs: a struct value, so never a typed-nil
+	// interface, and only set when a mirror role runs at all.
+	if mirrorSvc != nil || mirrorClient != nil {
+		deps.Mirror = mirrorCaps{serve: mirrorSvc, storage: storageSrv, client: mirrorClient}
+	}
+	// The transfer driver exists whenever a consumer does -- a storage server,
+	// an installer, a mirror service or a mirror client -- so a mirror-client-
+	// only agent also polls and receives the document that carries its mirror
+	// section.
 	if len(consumers) > 0 {
 		transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), agentKey.Subkey(agentkey.PurposeTransferCache))
 		gate := func(ctx context.Context) bool {
@@ -558,6 +599,15 @@ func main() {
 			slog.Error("storage listener failed to start", "error", err)
 		}
 	}
+	if mirrorClient != nil {
+		// The forwarder's listeners and the WSL config pass run until ctx
+		// ends; nothing listens before the first document.
+		mirrorClient.Start(ctx)
+	} else {
+		// mirror_client off: an earlier client's files (marker first) would
+		// keep pip and uv pointing at a forwarder that no longer listens.
+		startMirrorClientCleanup(ctx, goruntime.GOOS, wslTargets)
+	}
 
 	slog.Info("server-agent starting",
 		"version", agent.Version,
@@ -572,6 +622,8 @@ func main() {
 		"transport", cfg.Transport,
 		"cert_mode", cfg.CertMode,
 		"runtime_source", cfg.RuntimeSource,
+		"mirror_serve", mirrorSvc != nil,
+		"mirror_client", mirrorClient != nil,
 		"agent_key_configured", cfg.AgentKey != "")
 	// runtime_manager activation is no longer known synchronously at this
 	// point (fix round 1, I3: no more one-shot startup probe) -- the
@@ -609,6 +661,38 @@ func main() {
 		os.Exit(1) //nolint:gocritic // process is exiting; defer cleanup is moot
 	}
 	slog.Info("server-agent shutdown complete")
+}
+
+// runSubcommand runs the modes that return before config.Load (they need no
+// gateway, token or config file) and reports whether args named one.
+func runSubcommand(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, bool) {
+	if len(args) == 0 {
+		return 0, false
+	}
+	switch args[0] {
+	case "-license":
+		fmt.Fprint(stdout, licenseNotice())
+		return 0, true
+	case "hostpower":
+		// hostpower runs on a Proxmox host as its own systemd service.
+		return hostpower.Main(args[1:], stdout, stderr), true
+	case "helper":
+		// helper is the root-only RAPL/DMI reader serving the unprivileged
+		// agent over a Unix socket.
+		return helper.Main(args[1:], stdout, stderr), true
+	case "install-helper":
+		// install-helper is this binary's Linux build run inside a WSL
+		// distro by the Windows agent (wsl.exe -d <distro> -u
+		// <runtime_wsl_user> --cd / --exec <helper> install-helper <cmd>):
+		// it holds no state.
+		return installhelper.Main(args[1:], stdin, stdout, stderr), true
+	case "mirror-setup":
+		// mirror-setup is the root-only, Linux-only system setup of the
+		// mirror client (/etc/pip.conf, /etc/uv/uv.toml); it never contacts
+		// the network.
+		return mirrorsetup.Main(args[1:], stdout, stderr), true
+	}
+	return 0, false
 }
 
 // isLoopbackHost reports whether host is the exact name "localhost" or an IP

@@ -163,7 +163,7 @@ func TestRunCollectsMergesPushes(t *testing.T) {
 	// normalized to {} downstream, but a current build reports its real
 	// feature set. The version is reported ONCE, as the top-level
 	// agent_version asserted above, and deliberately NOT repeated inside
-	// capabilities (see capabilitiesTemplate's comment).
+	// capabilities (see capabilitiesTemplates' comment).
 	if len(got.Capabilities) == 0 {
 		t.Fatal("Capabilities is empty; want collectOnce to populate it")
 	}
@@ -182,10 +182,12 @@ func TestRunCollectsMergesPushes(t *testing.T) {
 		t.Fatalf("Capabilities.features does not decode as a string array: %v (raw=%s)", err, got.Capabilities)
 	}
 	// Derived from the registry, not a second copy of it: what a sample must
-	// carry is exactly what this binary declares, in registry order --
-	// TestFeatureRegistry is what guards the contents of that registry.
-	if !reflect.DeepEqual(features, FeatureNames()) {
-		t.Errorf("Capabilities.features = %v, want %v (the declared registry, in order)", features, FeatureNames())
+	// carry is exactly what this binary declares for its config, in registry
+	// order -- TestFeatureRegistry is what guards the contents of that
+	// registry, TestMirrorFeaturesDeclaredOnlyWhenConfigured the two
+	// conditional names (this config configures neither mirror role).
+	if want := declaredFeatureNames(false, false); !reflect.DeepEqual(features, want) {
+		t.Errorf("Capabilities.features = %v, want %v (the declared registry, in order)", features, want)
 	}
 }
 
