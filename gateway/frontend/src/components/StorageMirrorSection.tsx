@@ -46,6 +46,7 @@ import { IconAction } from './shared/IconAction';
 import { StatusChip } from './shared/StatusChip';
 import { MirrorPrefillPanel, type MirrorPrefillApi } from './MirrorPrefillPanel';
 import { mirrorStateLabel } from './mirror/mirrorStates';
+import { MirrorCacheBrowser, type MirrorCacheApi } from './mirror/MirrorCacheBrowser';
 
 export type StorageMirrorApi = Pick<
   PortalApi,
@@ -55,6 +56,7 @@ export type StorageMirrorApi = Pick<
   | 'listMirrorSources'
   | 'listMirrorProfiles'
 > &
+  MirrorCacheApi &
   MirrorPrefillApi;
 
 const GIB = 1024 ** 3;
@@ -594,6 +596,13 @@ export function StorageMirrorSection({
             setPrefix('');
             setDeleting(source);
           }}
+        />
+        <MirrorCacheBrowser
+          t={t}
+          api={api}
+          serverId={server.id}
+          sources={rows.map((r) => r.source)}
+          canManage={canManage}
         />
         {canManage && <MirrorPrefillPanels t={t} api={api} profiles={prefillProfiles} />}
       </Stack>

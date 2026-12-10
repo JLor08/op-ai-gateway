@@ -5343,7 +5343,7 @@ const de = {
   errorMirrorTypeUnknown: 'Kein Server-Agent meldet diesen Quelltyp',
   errorMirrorConfigInvalid: 'Die Mirror-Konfiguration ist ungültig',
   errorMirrorProfileConflict: 'Ein Profil enthält höchstens eine Quelle je Variantengruppe',
-  errorMirrorProfilePrimary: 'Genau eine Quelle des Profils muss der primäre Index sein',
+  errorMirrorProfilePrimary: 'Genau eine Quelle des Profils muss die primäre Quelle sein',
   errorMirrorProfileTargetInvalid: 'Das Ziel des Profils ist ungültig',
   errorMirrorSourceInUse:
     'Die Quelle wird noch von einem Profil oder einem Storage-Server verwendet',
@@ -5532,6 +5532,33 @@ const de = {
     const below = b ? ` unter ${b}` : '';
     return `Löschen in ${a}${below}: ${c}`;
   },
+  mirrorCacheTitle: 'Cache durchsuchen',
+  mirrorCachePrefix: 'Präfix-Filter',
+  mirrorCacheShow: 'Anzeigen',
+  mirrorCacheColPath: 'Pfad',
+  mirrorCacheColSize: 'Größe',
+  mirrorCacheColOrigin: 'Herkunft',
+  mirrorCacheColFetched: 'Erster Abruf',
+  mirrorCacheColAccess: 'Letzter Zugriff',
+  mirrorCacheUnverified: 'ungeprüft',
+  mirrorCacheNext: 'Nächste Seite',
+  mirrorCacheBack: 'Zurück',
+  mirrorCacheMatched: (a: number) => `${a} Treffer`,
+  mirrorCacheEmpty: 'Keine Einträge.',
+  mirrorCacheDeleteRow: (a: string) => `Eintrag ${a} löschen`,
+  mirrorCacheDeleteFilter: 'Alle Treffer des Filters löschen',
+  mirrorCacheDeleteConfirm: (a: string) =>
+    a
+      ? `Jeder Eintrag, dessen Schlüssel mit „${a}“ beginnt, wird gelöscht.`
+      : 'Jeder Eintrag dieser Quelle wird gelöscht.',
+  mirrorCacheDeleteConfirmRow: (a: string) => `Der Eintrag „${a}“ wird gelöscht.`,
+  mirrorCacheTimeout: 'Der Agent hat nicht rechtzeitig geantwortet. Erneut anzeigen.',
+  mirrorCacheUnsupported:
+    'Der Agent dieses Servers kann den Cache nicht auflisten; Agent aktualisieren.',
+  mirrorCacheBusy: 'Es laufen bereits zu viele Auflistungen. Gleich erneut versuchen.',
+  mirrorOriginOnDemand: 'Bei Bedarf',
+  mirrorOriginPrefill: 'Prefill',
+  mirrorOriginSync: 'Sync',
   mirrorServerTitle: (a: string) => `Mirror für ${a}`,
   mirrorServerNotDeclared:
     'Der Agent dieses Servers meldet die Funktion mirror_client nicht (mirror_client in der Agent-Konfiguration einschalten).',
@@ -10361,7 +10388,7 @@ const en: PortalMessages = {
   errorMirrorTypeUnknown: 'No server agent reports this source type',
   errorMirrorConfigInvalid: 'The mirror configuration is invalid',
   errorMirrorProfileConflict: 'A profile holds at most one source per variant group',
-  errorMirrorProfilePrimary: 'Exactly one source of the profile must be the primary index',
+  errorMirrorProfilePrimary: 'Exactly one source of the profile must be the primary source',
   errorMirrorProfileTargetInvalid: 'The profile target is invalid',
   errorMirrorSourceInUse: 'The source is still used by a profile or a storage server',
   errorMirrorProfileInUse: 'The profile is still assigned to a server',
@@ -10545,6 +10572,32 @@ const en: PortalMessages = {
     const below = b ? ` below ${b}` : '';
     return `Delete in ${a}${below}: ${c}`;
   },
+  mirrorCacheTitle: 'Browse the cache',
+  mirrorCachePrefix: 'Prefix filter',
+  mirrorCacheShow: 'Show',
+  mirrorCacheColPath: 'Path',
+  mirrorCacheColSize: 'Size',
+  mirrorCacheColOrigin: 'Origin',
+  mirrorCacheColFetched: 'First fetch',
+  mirrorCacheColAccess: 'Last access',
+  mirrorCacheUnverified: 'unverified',
+  mirrorCacheNext: 'Next page',
+  mirrorCacheBack: 'Back',
+  mirrorCacheMatched: (a: number) => `${a} matches`,
+  mirrorCacheEmpty: 'No entries.',
+  mirrorCacheDeleteRow: (a: string) => `Delete entry ${a}`,
+  mirrorCacheDeleteFilter: 'Delete all matches of the filter',
+  mirrorCacheDeleteConfirm: (a: string) =>
+    a
+      ? `Every entry whose key starts with "${a}" is deleted.`
+      : 'Every entry of this source is deleted.',
+  mirrorCacheDeleteConfirmRow: (a: string) => `The entry "${a}" is deleted.`,
+  mirrorCacheTimeout: 'The agent did not answer in time. Show again.',
+  mirrorCacheUnsupported: "This server's agent cannot list its cache; update the agent.",
+  mirrorCacheBusy: 'Too many listings are pending. Try again shortly.',
+  mirrorOriginOnDemand: 'On demand',
+  mirrorOriginPrefill: 'Prefill',
+  mirrorOriginSync: 'Sync',
   mirrorServerTitle: (a: string) => `Mirror for ${a}`,
   mirrorServerNotDeclared:
     "This server's agent does not declare mirror_client (turn on mirror_client in the agent config).",

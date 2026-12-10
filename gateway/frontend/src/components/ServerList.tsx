@@ -476,6 +476,8 @@ export function ServerList({
     | 'getStorageMirror'
     | 'putStorageMirror'
     | 'deleteStorageMirrorCache'
+    | 'requestMirrorCacheListing'
+    | 'getMirrorCacheListing'
     | 'listMirrorSources'
     | 'listMirrorProfiles'
     | 'listMirrorPrefillRuns'

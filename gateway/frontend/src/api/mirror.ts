@@ -203,11 +203,47 @@ export interface MirrorCacheDelete {
   server_id: string;
   source: string;
   prefix: string;
+  // The delete removed the one entry whose key is prefix.
+  exact?: boolean;
   state: string;
   entries: number;
   bytes: number;
   created_at: string;
   finished_at: string | null;
+}
+
+// One entry of a storage server's mirror cache. kind and origin are open
+// enums typed as the known values (a newer gateway may add more).
+export interface MirrorCacheEntry {
+  key: string;
+  size: number;
+  kind: 'artifact' | 'meta';
+  origin: 'on_demand' | 'prefill' | 'sync';
+  fetched_at: string;
+  last_access: string;
+  unverified: boolean;
+}
+
+// A cache listing: pending until the agent answered, then ready (entries,
+// next = cursor of the next page or "", matched = all matching entries) or
+// failed (error_code).
+export interface MirrorCacheListing {
+  id: string;
+  state: 'pending' | 'ready' | 'failed';
+  source: string;
+  prefix: string;
+  after: string;
+  next: string;
+  matched: number;
+  error_code: string;
+  entries: MirrorCacheEntry[];
+}
+
+export interface MirrorCacheListingRequest {
+  source: string;
+  prefix: string;
+  after: string;
+  limit?: number;
 }
 
 export interface MirrorSourceStatus {
@@ -320,11 +356,24 @@ export function mirrorApi(fetcher: Fetcher) {
         method: 'PUT',
         body,
       }),
-    deleteStorageMirrorCache: (serverId: string, source: string, prefix: string) =>
+    // exact deletes the one entry whose key is prefix; without it everything
+    // starting with prefix goes.
+    deleteStorageMirrorCache: (serverId: string, source: string, prefix: string, exact = false) =>
       request<MirrorCacheDelete>(
         fetcher,
         `/api/portal/storage-servers/${enc(serverId)}/mirror/cache-deletes`,
-        { method: 'POST', body: { source, prefix } },
+        { method: 'POST', body: exact ? { source, prefix, exact } : { source, prefix } },
+      ),
+    requestMirrorCacheListing: (serverId: string, body: MirrorCacheListingRequest) =>
+      request<MirrorCacheListing>(
+        fetcher,
+        `/api/portal/storage-servers/${enc(serverId)}/mirror/cache-listings`,
+        { method: 'POST', body },
+      ),
+    getMirrorCacheListing: (serverId: string, listingId: string) =>
+      request<MirrorCacheListing>(
+        fetcher,
+        `/api/portal/storage-servers/${enc(serverId)}/mirror/cache-listings/${enc(listingId)}`,
       ),
     getServerMirror: (serverId: string) =>
       request<ServerMirror>(fetcher, `/api/portal/servers/${enc(serverId)}/mirror`),

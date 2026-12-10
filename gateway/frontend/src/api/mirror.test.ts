@@ -26,6 +26,29 @@ const profileBody = {
   prefill: [{ type: 'pypi', spec: 'torch' }],
 };
 
+describe('mirror cache routes', () => {
+  it('lists through the listing routes and sends exact only when set', async () => {
+    const fetcher = vi.fn(async (_url: string, _init: { method?: string; body?: unknown }) =>
+      json({}),
+    );
+    const api = createPortalApi(fetcher as never);
+    await api.requestMirrorCacheListing('st 1', { source: 'pypi', prefix: 'a', after: '' });
+    await api.getMirrorCacheListing('st 1', 'l/1');
+    await api.deleteStorageMirrorCache('st 1', 'pypi', 'a');
+    await api.deleteStorageMirrorCache('st 1', 'pypi', 'a/b', true);
+    const calls = fetcher.mock.calls.map((c) => [c[1]?.method ?? 'GET', c[0], c[1]?.body]);
+    const base = '/api/portal/storage-servers/st%201/mirror';
+    expect(calls.map((c) => c.slice(0, 2))).toEqual([
+      ['POST', `${base}/cache-listings`],
+      ['GET', `${base}/cache-listings/l%2F1`],
+      ['POST', `${base}/cache-deletes`],
+      ['POST', `${base}/cache-deletes`],
+    ]);
+    expect(JSON.parse(String(calls[2][2]))).toEqual({ source: 'pypi', prefix: 'a' });
+    expect(JSON.parse(String(calls[3][2]))).toEqual({ source: 'pypi', prefix: 'a/b', exact: true });
+  });
+});
+
 describe('mirror routes', () => {
   it('hits the documented path and method for every call', async () => {
     const fetcher = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
@@ -57,7 +80,7 @@ describe('mirror routes', () => {
     await api.getServerMirror('ai 1');
     await api.putServerMirror('ai1', { profile_id: 'p1', container_access: true });
     await api.rotateServerMirrorKey('ai1');
-    const calls = fetcher.mock.calls.map((c) => [c[1].method ?? 'GET', c[0]]);
+    const calls = fetcher.mock.calls.map((c) => [c[1]?.method ?? 'GET', c[0]]);
     expect(calls).toEqual([
       ['GET', '/api/portal/mirror/types'],
       ['GET', '/api/portal/mirror/sources'],

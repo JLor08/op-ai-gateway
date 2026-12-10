@@ -404,6 +404,8 @@ function baseServerListApi(): ServerListApi {
     getStorageMirror: vi.fn(),
     putStorageMirror: vi.fn(),
     deleteStorageMirrorCache: vi.fn(),
+    requestMirrorCacheListing: vi.fn(),
+    getMirrorCacheListing: vi.fn(),
     listMirrorSources: vi.fn(async () => []),
     listMirrorProfiles: vi.fn(async () => []),
     listMirrorPrefillRuns: vi.fn(async () => []),

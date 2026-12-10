@@ -125,6 +125,9 @@ describe('StorageMirrorSection', () => {
     // A cache the server no longer serves still shows.
     expect(within(table).getByText(t.mirrorStorageNotServed)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: t.mirrorCacheDelete('pypi') })).toBeNull();
+    // The cache browser is there for a viewer, without delete controls.
+    expect(screen.getByRole('button', { name: t.mirrorCacheShow })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: t.mirrorCacheDeleteFilter })).toBeNull();
     expect(screen.queryByRole('button', { name: t.mirrorStorageEdit })).toBeNull();
     expect(screen.queryByRole('button', { name: t.mirrorPrefillRun })).toBeNull();
     expect(api.listMirrorProfiles).not.toHaveBeenCalled();
