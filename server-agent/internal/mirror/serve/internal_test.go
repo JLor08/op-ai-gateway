@@ -70,6 +70,7 @@ func TestInternalEndpointTokenAndRouting(t *testing.T) {
 			endpointOf(t, peerA, "peer-a", true), endpointOf(t, peerB, "peer-b", true), endpointOf(t, peerC, "peer-c", true),
 		}},
 		{Name: "missing", Type: "pypi", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peerB, "peer-b", true)}},
+		{Name: "unreachable", Type: "pypi"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -135,6 +136,11 @@ func TestInternalEndpointTokenAndRouting(t *testing.T) {
 	}
 	if a := do(t, http.MethodGet, base+"nope/simple/demo/", "", nil); a.status != 404 || a.code() != "mirror.source_unknown" {
 		t.Fatalf("unknown source: %d %q", a.status, a.body)
+	}
+	// A run source no reachable server serves is an upstream failure, not
+	// a project the index lacks.
+	if a := do(t, http.MethodGet, base+"unreachable/simple/demo/", "", nil); a.status != http.StatusBadGateway || a.code() != "mirror.upstream_failed" {
+		t.Fatalf("unreachable source: %d %q", a.status, a.body)
 	}
 	tok := strings.TrimSuffix(base[strings.Index(base, "/r/")+3:], "/")
 	wrong := strings.Replace(base, tok, strings.Repeat("0", 64), 1)

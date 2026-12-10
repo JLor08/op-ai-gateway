@@ -369,7 +369,8 @@ profile change is recorded as failed with that code.
 **The run on the resolver.** The agent opens an internal endpoint per run: plain HTTP on
 `127.0.0.1:0`, every path below `/r/<32-byte hex token>/<source>/`. Sources it serves itself are
 read from its own mirror with origin prefill; the others are proxied to the servers serving them
-with its peer key, with the same 30 s failover. Each answer names its holder in
+with its peer key, with the same 30 s failover; a run source no reachable server serves answers
+`502 mirror.upstream_failed`. Each answer names its holder in
 `X-OP-Mirror-Holder` (empty: the resolver itself). Per entry it runs one
 `uv pip compile` against the profile's target, the indexes passed in uv's environment (not on the
 command line) and `--no-python-downloads`; only plain name-based requirements are accepted. It

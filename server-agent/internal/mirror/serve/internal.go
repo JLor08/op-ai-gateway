@@ -130,9 +130,16 @@ func (run *internalRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.StripPrefix("/r/"+run.token+"/"+name, sv.prefill).ServeHTTP(w, r)
 		return
 	}
-	if !inRun || len(rs.Endpoints) == 0 {
+	if !inRun {
 		w.Header().Set(mirror.HeaderHolder, "")
 		writeCode(w, http.StatusNotFound, codeSourceUnknown)
+		return
+	}
+	if len(rs.Endpoints) == 0 {
+		// A run source no reachable server serves: an upstream failure, so
+		// the prefill reports mirror.upstream_failed, not a missing wheel.
+		w.Header().Set(mirror.HeaderHolder, "")
+		writeCode(w, http.StatusBadGateway, codeUpstreamFailed)
 		return
 	}
 	run.proxy(w, r, listenerPrefix+name+"/"+tail, rs.Endpoints)
