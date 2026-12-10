@@ -1668,4 +1668,22 @@ func TestMirrorReadsHideServersTheCallerCannotSee(t *testing.T) {
 	if err != nil || len(sysSources[0].ServedBy) != 2 {
 		t.Fatalf("system sources = %+v, %v", sysSources, err)
 	}
+
+	// An AI server's client report names each source's active storage
+	// server; one the caller may not see reads blank.
+	m.svc.noteMirrorCaps(m.both.ID, nil, &MirrorClientCaps{Sources: []MirrorSourceStatus{
+		{Name: "a", State: "ok", ActiveServerID: m.st.ID},
+		{Name: "b", State: "ok", ActiveServerID: m.st2.ID},
+	}})
+	sm, err := m.svc.ServerMirror(ctx, m.stCM, m.both.ID)
+	if err != nil || sm.Client == nil || len(sm.Client.Sources) != 2 {
+		t.Fatalf("server mirror = %+v, %v", sm, err)
+	}
+	if got := sm.Client.Sources; got[0].ActiveServerID != m.st.ID || got[1].ActiveServerID != "" || got[1].State != "ok" {
+		t.Fatalf("client sources = %+v, want st2 blanked", got)
+	}
+	sysSM, err := m.svc.ServerMirror(ctx, m.system, m.both.ID)
+	if err != nil || sysSM.Client.Sources[1].ActiveServerID != m.st2.ID {
+		t.Fatalf("system server mirror = %+v, %v", sysSM.Client, err)
+	}
 }

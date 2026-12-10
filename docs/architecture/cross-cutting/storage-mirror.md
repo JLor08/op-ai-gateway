@@ -475,7 +475,9 @@ The read routes show other servers only as far as the caller may view them, the 
 no-leak rule: for a caller without system scope, a source's `served_by` and a profile's
 `assigned_servers` leave out the servers they cannot view, and a prefill run shows such a
 resolver, fill server or fill holder with a blank id and name (the fill's progress stays; the
-portal labels it "server not visible"). A manager of one storage server thus learns nothing about
+portal labels it "server not visible"). An AI server's mirror blanks a source's
+`active_server_id` (the storage server its forwarder last used) when the caller cannot view that
+server; the portal then shows `-`. A manager of one storage server thus learns nothing about
 the rest of the fleet.
 
 The portal's **Mirror** area is shown in system admin mode only. A storage server's page has a

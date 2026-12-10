@@ -200,16 +200,22 @@ func (s *Service) mirrorProfileAssigned(ctx context.Context, serverID string) (b
 }
 
 // ServerMirror returns a server's mirror assignment, its agent's client
-// report and the setup commands, to anyone who may view the server.
+// report and the setup commands, to anyone who may view the server. A
+// source's active storage server the caller may not see is blanked
+// (mirrorServerView).
 func (s *Service) ServerMirror(ctx context.Context, p auth.Token, serverID string) (ServerMirrorDTO, error) {
 	srv, err := s.authorizeServerView(ctx, p, serverID)
 	if err != nil {
 		return ServerMirrorDTO{}, err
 	}
-	return s.serverMirrorDTO(ctx, srv)
+	view, err := s.mirrorServerViewOf(ctx, p, nil)
+	if err != nil {
+		return ServerMirrorDTO{}, err
+	}
+	return s.serverMirrorDTO(ctx, srv, view)
 }
 
-func (s *Service) serverMirrorDTO(ctx context.Context, srv routing.AIServer) (ServerMirrorDTO, error) {
+func (s *Service) serverMirrorDTO(ctx context.Context, srv routing.AIServer, view mirrorServerView) (ServerMirrorDTO, error) {
 	in, err := s.loadMirrorDocBase(ctx)
 	if err != nil {
 		return ServerMirrorDTO{}, err
@@ -218,6 +224,12 @@ func (s *Service) serverMirrorDTO(ctx context.Context, srv routing.AIServer) (Se
 	_, client, err := s.mirrorCapsOf(ctx, srv.ID)
 	if err != nil {
 		return ServerMirrorDTO{}, err
+	}
+	if client != nil {
+		// client is a clone (mirrorCapsOf): blanking edits no shared state.
+		for i := range client.Sources {
+			client.Sources[i].ActiveServerID, _ = view.ref(client.Sources[i].ActiveServerID)
+		}
 	}
 	dto := ServerMirrorDTO{
 		ServerID: srv.ID, Client: client, SetupCommands: []MirrorSetupCommandDTO{}, NoNetworkPath: []string{},
@@ -300,5 +312,5 @@ func (s *Service) PutServerMirror(ctx context.Context, p auth.Token, serverID st
 	if err != nil {
 		return ServerMirrorDTO{}, err
 	}
-	return s.serverMirrorDTO(ctx, srv)
+	return s.serverMirrorDTO(ctx, srv, allServersView(nil))
 }
