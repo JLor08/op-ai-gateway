@@ -33,7 +33,7 @@ type API interface {
 	AgentRuntimeConfig(context.Context, string) (AgentRuntimeConfigDTO, error)
 	AgentTransferDocument(context.Context, string) (AgentTransferDocumentDTO, error)
 	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
-	RecordTransferCapabilities(context.Context, string, *string, *string) error
+	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
 	SweepStorageJobs(context.Context, time.Time, func(jobID string) (time.Time, bool))
 	CreateVendorAccountGroup(context.Context, auth.Token, CreateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)
@@ -41,6 +41,7 @@ type API interface {
 	GetVendorAccountGroup(context.Context, auth.Token, string) (VendorAccountGroupDTO, error)
 	ListVendorAccountGroups(context.Context, auth.Token) (VendorAccountGroupListResponse, error)
 	NotifyClustersOfServer(context.Context, string)
+	NotifyMirrorDependents(context.Context, string)
 	KeptUpClusterHeads(context.Context) ([]string, error)
 	ReconcileRPCPolicies(context.Context) []RPCPolicyWrite
 	AllowedServerIDs(context.Context, auth.Token, []string) (map[string]bool, error)

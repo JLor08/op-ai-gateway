@@ -337,7 +337,7 @@ func TestStorageCapabilityChangeReconcilesStoragePolicy(t *testing.T) {
 	e := newStoragePolicyEnv(t, "a")
 	e.job("j1", "a", routing.StorageJobRunning, 0)
 	doc := `{"listening":true,"listen_port":7555,"binaries_dir":true}`
-	if err := e.svc.RecordTransferCapabilities(e.ctx, "st", &doc, nil); err != nil {
+	if err := e.svc.RecordTransferCapabilities(e.ctx, "st", &doc, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	e.svc.waitPolicySideEffects()

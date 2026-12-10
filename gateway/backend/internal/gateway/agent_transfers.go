@@ -9,12 +9,14 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // storageTransfersFeature is the gateway-declared feature that says this
@@ -23,11 +25,25 @@ import (
 // transfer.GatewayFeature spells the same string).
 const storageTransfersFeature = "storage_transfers"
 
+// storageMirrorFeature is the gateway-declared feature that says this gateway
+// derives the transfer document's mirror sections (storage.mirror and the
+// client mirror) and ingests the agents' mirror capabilities and the report's
+// mirror part. The agent's transfer.MirrorGatewayFeature spells the same
+// string; it applies no mirror section while this is not declared.
+const storageMirrorFeature = "storage_mirror"
+
 // Bounds of one transfer report: far above anything real, they only keep a
 // misbehaving agent from driving unbounded store reads.
 const (
 	maxTransferReportJobs    = 1024
 	maxTransferReportHFLists = 64
+	// The mirror part: prefill runs, fills, cache deletes, and the artifact
+	// paths over all prefill runs (a run is capped at 20 000 paths,
+	// mirror.prefill_too_large).
+	maxTransferReportMirrorPrefill = 64
+	maxTransferReportMirrorFills   = 256
+	maxTransferReportMirrorDeletes = 64
+	maxTransferReportMirrorPaths   = 20000
 )
 
 // errAgentTransferReportInvalid marks a report that cannot be decoded or is
@@ -125,7 +141,7 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		return errors.Join(errAgentTransferReportInvalid, err)
 	}
-	if len(rep.Jobs) > maxTransferReportJobs || len(rep.HFLists) > maxTransferReportHFLists {
+	if len(rep.Jobs) > maxTransferReportJobs || len(rep.HFLists) > maxTransferReportHFLists || !mirrorReportWithinBounds(rep.Mirror) {
 		return errors.Join(errAgentTransferReportInvalid, errors.New("report too large"))
 	}
 	if s.Portal == nil {
@@ -146,6 +162,27 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 	return err
 }
 
+// mirrorReportWithinBounds reports whether a report's mirror part (nil
+// passes) stays within the maxTransferReportMirror* bounds.
+func mirrorReportWithinBounds(m *portal.AgentMirrorReport) bool {
+	if m == nil {
+		return true
+	}
+	if len(m.Prefill) > maxTransferReportMirrorPrefill || len(m.Fills) > maxTransferReportMirrorFills || len(m.CacheDeletes) > maxTransferReportMirrorDeletes {
+		return false
+	}
+	paths := 0
+	for _, run := range m.Prefill {
+		for _, a := range run.Artifacts {
+			paths += len(a.Paths)
+			if paths > maxTransferReportMirrorPaths {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // PushTransferDocument is the WS push of serverID's current transfer document,
 // the twin of PushRuntimeConfig on its own per-server worker. It returns at
 // once; see runtimeConfigPusher for the ordering and coalescing rules.
@@ -155,12 +192,14 @@ func (s *Server) PushTransferDocument(serverID string) {
 
 // pushTransferDocumentPass derives serverID's document and enqueues it as a
 // transfer_config frame on every open connection of the server. It is gated on
-// the agent having declared storage_role or storage_target (a binary that never declared it would
-// not understand the frame); a failed or timed-out derivation pushes nothing --
+// the agent having declared storage_role, storage_target or mirror_client (a
+// binary that declared none would not understand the frame); a failed or
+// timed-out derivation pushes nothing --
 // the agent's poll is the backstop and the gateway never pushes a document it
 // did not derive.
 func (s *Server) pushTransferDocumentPass(serverID string) (sent bool) {
-	declared := s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageRole) || s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageTarget)
+	declared := s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageRole) || s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageTarget) ||
+		s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorClient)
 	if !declared || s.Portal == nil {
 		return false
 	}
@@ -373,7 +412,7 @@ func sanitizeStorageInventory(in []agentStoragePackageInventory) ([]portal.Stora
 
 // capabilityDoc returns the canonical JSON of one telemetry capability block
 // (nil when the block is absent, null or invalid; an invalid one is logged at
-// debug). kind is "storage" or "install" and only labels the log line.
+// debug). kind names the block and only labels the log line.
 func capabilityDoc[T any](serverID, kind string, raw *json.RawMessage, valid func(json.RawMessage) (T, bool)) *string {
 	if raw == nil || len(*raw) == 0 || string(*raw) == "null" {
 		return nil
@@ -396,8 +435,10 @@ func (s *Server) ingestStorageTelemetry(ctx context.Context, serverID string, re
 	}
 	storageDoc := capabilityDoc(serverID, "storage", req.Storage, validStorageCaps)
 	installDoc := capabilityDoc(serverID, "install", req.Install, validInstallCaps)
-	if storageDoc != nil || installDoc != nil {
-		if err := s.Portal.RecordTransferCapabilities(ctx, serverID, storageDoc, installDoc); err != nil {
+	mirrorDoc := capabilityDoc(serverID, "mirror", req.Mirror, validMirrorCaps)
+	mirrorClientDoc := capabilityDoc(serverID, "mirror_client", req.MirrorClient, validMirrorClientCaps)
+	if storageDoc != nil || installDoc != nil || mirrorDoc != nil || mirrorClientDoc != nil {
+		if err := s.Portal.RecordTransferCapabilities(ctx, serverID, storageDoc, installDoc, mirrorDoc, mirrorClientDoc); err != nil {
 			slog.Warn("agent telemetry: capabilities write failed", "server_id", serverID, "err", err)
 		}
 	}
@@ -411,4 +452,152 @@ func (s *Server) ingestStorageTelemetry(ctx context.Context, serverID string, re
 			slog.Warn("agent telemetry: storage inventory write failed", "server_id", serverID, "err", err)
 		}
 	}
+}
+
+// Bounds of the telemetry mirror blocks. A list over its bound, or one entry
+// that is malformed, is dropped on its own: the rest of the block stays (as
+// validInstallCaps does with its targets).
+const (
+	maxMirrorCapsTypes        = 32
+	maxMirrorCapsTypeFields   = 32 // config fields, and target fields, per type
+	maxMirrorCapsTypePresets  = 32
+	maxMirrorCapsTools        = 32
+	maxMirrorCapsUsage        = 256
+	maxMirrorClientSources    = 256
+	maxMirrorClientConfigs    = maxInstallTargets // native plus the WSL roots
+	maxMirrorClientFiles      = 8
+	maxMirrorClientSetups     = maxInstallTargets
+	maxMirrorClientBinaryLen  = 4096
+	maxMirrorCapsTypeNameLen  = 32
+	maxMirrorCapsSourceLength = 32 // a source name's longest form
+)
+
+// agentMirrorCaps is the wire shape of the telemetry "mirror" block (mirrors
+// the agent's sample.MirrorCaps).
+type agentMirrorCaps = portal.MirrorCaps
+
+// validMirrorCaps parses the block; only a block that is not a JSON object of
+// the right shape is invalid. Within it, a types list over
+// maxMirrorCapsTypes, a tools map over maxMirrorCapsTools and a usage list
+// over maxMirrorCapsUsage are dropped whole; a type without a name, with a
+// negative adapter version, a repeated name, or more fields or presets than
+// allowed is dropped on its own, as is a usage row without a source or with
+// negative figures. A negative local cap reads as none. Lists come back
+// non-nil.
+func validMirrorCaps(raw json.RawMessage) (agentMirrorCaps, bool) {
+	var c agentMirrorCaps
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return agentMirrorCaps{}, false
+	}
+	c.MaxBytes = max(c.MaxBytes, 0)
+	types := []portal.MirrorTypeDTO{}
+	if len(c.Types) <= maxMirrorCapsTypes {
+		seen := map[string]bool{}
+		for _, t := range c.Types {
+			if !validMirrorCapsType(t) || seen[t.Type] {
+				continue
+			}
+			seen[t.Type] = true
+			types = append(types, normalizeMirrorCapsType(t))
+		}
+	}
+	c.Types = types
+	if c.Tools == nil || len(c.Tools) > maxMirrorCapsTools {
+		c.Tools = map[string]bool{}
+	}
+	usage := []portal.MirrorSourceUsage{}
+	if len(c.Usage) <= maxMirrorCapsUsage {
+		for _, u := range c.Usage {
+			if u.Source == "" || len(u.Source) > maxMirrorCapsSourceLength || u.Entries < 0 || u.Bytes < 0 || u.PrefillBytes < 0 {
+				continue
+			}
+			usage = append(usage, u)
+		}
+	}
+	c.Usage = usage
+	return c, true
+}
+
+// validMirrorCapsType checks one type descriptor's name, version and list
+// sizes.
+func validMirrorCapsType(t portal.MirrorTypeDTO) bool {
+	return t.Type != "" && len(t.Type) <= maxMirrorCapsTypeNameLen && t.AdapterVersion >= 0 &&
+		len(t.ConfigFields) <= maxMirrorCapsTypeFields && len(t.TargetFields) <= maxMirrorCapsTypeFields &&
+		len(t.Presets) <= maxMirrorCapsTypePresets
+}
+
+// normalizeMirrorCapsType gives a descriptor's lists and maps non-nil values,
+// as the agent marshals them.
+func normalizeMirrorCapsType(t portal.MirrorTypeDTO) portal.MirrorTypeDTO {
+	if t.ConfigFields == nil {
+		t.ConfigFields = []portal.MirrorFieldDTO{}
+	}
+	if t.TargetFields == nil {
+		t.TargetFields = []portal.MirrorFieldDTO{}
+	}
+	if t.Presets == nil {
+		t.Presets = []portal.MirrorPresetDTO{}
+	}
+	for i := range t.Presets {
+		if t.Presets[i].Config == nil {
+			t.Presets[i].Config = map[string]string{}
+		}
+		if t.Presets[i].RedirectHosts == nil {
+			t.Presets[i].RedirectHosts = []string{}
+		}
+	}
+	return t
+}
+
+// agentMirrorClientCaps is the wire shape of the telemetry "mirror_client"
+// block (mirrors the agent's sample.MirrorClientCaps).
+type agentMirrorClientCaps = portal.MirrorClientCaps
+
+// validMirrorClientCaps parses the block; only a block that is not a JSON
+// object of the right shape is invalid. Within it, a port outside 0..65535
+// reads as 0 and a bridge address that is not an IP as none; a sources,
+// config or setup list over its bound is dropped whole, and a config row
+// with too many files, or a setup row whose binary is too long or holds a
+// control character (an admin pastes it into a root shell), on its own.
+// Lists come back non-nil.
+func validMirrorClientCaps(raw json.RawMessage) (agentMirrorClientCaps, bool) {
+	var c agentMirrorClientCaps
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return agentMirrorClientCaps{}, false
+	}
+	if c.Port < 0 || c.Port > 65535 {
+		c.Port = 0
+	}
+	if c.BridgeAddr != "" {
+		if _, err := netip.ParseAddr(c.BridgeAddr); err != nil {
+			c.BridgeAddr = ""
+		}
+	}
+	if c.Sources == nil || len(c.Sources) > maxMirrorClientSources {
+		c.Sources = []portal.MirrorSourceStatus{}
+	}
+	configs := []portal.MirrorConfigStatus{}
+	if len(c.Config) <= maxMirrorClientConfigs {
+		for _, cfg := range c.Config {
+			if len(cfg.Files) > maxMirrorClientFiles {
+				continue
+			}
+			if cfg.Files == nil {
+				cfg.Files = []portal.MirrorConfigFile{}
+			}
+			configs = append(configs, cfg)
+		}
+	}
+	c.Config = configs
+	setups := []portal.MirrorSetupStatus{}
+	if len(c.Setup) <= maxMirrorClientSetups {
+		for _, st := range c.Setup {
+			if len(st.Binary) > maxMirrorClientBinaryLen || strings.ContainsFunc(st.Binary, unicode.IsControl) {
+				continue
+			}
+			setups = append(setups, st)
+		}
+	}
+	c.Setup = setups
+	return c, true
 }

@@ -144,6 +144,13 @@ type agentTelemetryRequest struct {
 	// storage_target). Additive and optional; an absent block keeps the stored
 	// capabilities. See validInstallCaps.
 	Install *json.RawMessage `json:"install"`
+	// Mirror carries the storage-side mirror's capabilities (feature
+	// mirror_serve: source-type descriptors, local switch and cap, tools,
+	// usage) and MirrorClient the forwarder's state (feature mirror_client).
+	// Additive and optional; an absent block keeps the stored one. See
+	// validMirrorCaps and validMirrorClientCaps.
+	Mirror       *json.RawMessage `json:"mirror"`
+	MirrorClient *json.RawMessage `json:"mirror_client"`
 	// InstalledPackages is the agent's installed-package inventory (feature
 	// runtime_installed_binaries). Same three states as Binaries: absent
 	// leaves the stored inventory alone, an empty array records "none". See
@@ -170,6 +177,7 @@ const maxDiskReports = 16
 var diskDirKinds = map[string]struct{}{
 	"storage_binaries": {}, "storage_models": {},
 	"install_binaries": {}, "install_models": {},
+	"storage_mirror": {},
 }
 
 // knownDiskDirs keeps the known dir kinds of one disk report, in order, with
@@ -2456,6 +2464,8 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	hadGPUVendors := s.AgentFeatures.Has(serverID, portal.AgentFeatureGPUVendorIdentity)
 	hadStorageRole := s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageRole)
 	hadStorageTarget := s.AgentFeatures.Has(serverID, portal.AgentFeatureStorageTarget)
+	hadMirrorServe := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorServe)
+	hadMirrorClient := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorClient)
 	if capsReadable {
 		s.AgentFeatures.Set(serverID, caps)
 	} else {
@@ -2485,13 +2495,22 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	// The transfer document is held while the declaration is not known
 	// (portal.AgentTransferDocumentDTO.AwaitsAgentFeatures: an agent handed
 	// one without its target section would delete the staging of every
-	// copy), and whether it has a storage or target section depends on
-	// storage_role and storage_target. So a sample that makes the declaration
-	// known pushes it, and so does one that flips either feature. An
-	// unreadable sample pushes nothing: it holds the document.
+	// copy), and whether it has a storage, target or mirror section depends
+	// on storage_role, storage_target, mirror_serve and mirror_client. So a
+	// sample that makes the declaration known pushes it, and so does one that
+	// flips any of them. An unreadable sample pushes nothing: it holds the
+	// document.
+	mirrorServeFlip := slices.Contains(caps, portal.AgentFeatureMirrorServe) != hadMirrorServe
 	if capsReadable && (!knewFeatures || slices.Contains(caps, portal.AgentFeatureStorageRole) != hadStorageRole ||
-		slices.Contains(caps, portal.AgentFeatureStorageTarget) != hadStorageTarget) {
+		slices.Contains(caps, portal.AgentFeatureStorageTarget) != hadStorageTarget ||
+		mirrorServeFlip || slices.Contains(caps, portal.AgentFeatureMirrorClient) != hadMirrorClient) {
 		s.PushTransferDocument(serverID)
+	}
+	// The AI servers routing to this server's mirror list it as an endpoint
+	// unless it is known to lack mirror_serve, so the same two moves of that
+	// feature publish their documents too.
+	if capsReadable && s.Portal != nil && (!knewFeatures || mirrorServeFlip) {
+		s.Portal.NotifyMirrorDependents(ctx, serverID)
 	}
 	// A cluster is pushed only while every agent of it declares rpc_cluster
 	// and every declaration is known (an unknown one withholds the cluster

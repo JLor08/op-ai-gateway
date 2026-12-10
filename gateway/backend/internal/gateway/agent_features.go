@@ -85,7 +85,7 @@ import (
 // rpc_server member specs and cluster heads; the agent honours a document's
 // kind, cluster and rpc fields only while this list carries the name, so a
 // file-mode document or an older gateway can never start a member as a model.
-var gatewayAgentFeatures = []string{"runtime_manager", runtimeLogsFeature, runtimeConfigAckFeature, capabilitySourceSdcppFeature, capabilitySourceAudioCppFeature, runtimeInstancesFeature, rpcClusterFeature, runtimeLogFilesFeature, storageTransfersFeature}
+var gatewayAgentFeatures = []string{"runtime_manager", runtimeLogsFeature, runtimeConfigAckFeature, capabilitySourceSdcppFeature, capabilitySourceAudioCppFeature, runtimeInstancesFeature, rpcClusterFeature, runtimeLogFilesFeature, storageTransfersFeature, storageMirrorFeature}
 
 // runtimeLogFilesFeature says this gateway's runtime documents may carry a
 // spec's log_files (#430) and that it accepts the agent's file-tail events and

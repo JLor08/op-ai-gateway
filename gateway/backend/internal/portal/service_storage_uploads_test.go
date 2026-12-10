@@ -820,7 +820,7 @@ func TestCapabilitiesChangeReconcilesAccessPolicy(t *testing.T) {
 	svc.agentFeatures = fakeAgentFeatures{"srvS": {AgentFeatureStorageRole}}
 	record := func(caps string) {
 		t.Helper()
-		if err := svc.RecordTransferCapabilities(context.Background(), "srvS", &caps, nil); err != nil {
+		if err := svc.RecordTransferCapabilities(context.Background(), "srvS", &caps, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		svc.waitPolicySideEffects()

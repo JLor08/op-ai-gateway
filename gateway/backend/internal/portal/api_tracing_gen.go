@@ -1899,6 +1899,13 @@ func (_d *APIWithTracing) NotifyClustersOfServer(ctx context.Context, s1 string)
 	return
 }
 
+func (_d *APIWithTracing) NotifyMirrorDependents(ctx context.Context, s1 string) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.NotifyMirrorDependents")
+	defer span.End()
+	_d.API.NotifyMirrorDependents(ctx, s1)
+	return
+}
+
 func (_d *APIWithTracing) PollVendorAccountDeviceConnect(ctx context.Context, t1 auth.Token, s1 string) (b1 bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PollVendorAccountDeviceConnect")
 	defer span.End()
@@ -2182,7 +2189,7 @@ func (_d *APIWithTracing) RecordStorageInventory(ctx context.Context, s1 string,
 	return _d.API.RecordStorageInventory(ctx, s1, sa1)
 }
 
-func (_d *APIWithTracing) RecordTransferCapabilities(ctx context.Context, s1 string, sp1 *string, sp2 *string) (err error) {
+func (_d *APIWithTracing) RecordTransferCapabilities(ctx context.Context, s1 string, sp1 *string, sp2 *string, sp3 *string, sp4 *string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RecordTransferCapabilities")
 	defer span.End()
 	defer func() {
@@ -2191,7 +2198,7 @@ func (_d *APIWithTracing) RecordTransferCapabilities(ctx context.Context, s1 str
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.API.RecordTransferCapabilities(ctx, s1, sp1, sp2)
+	return _d.API.RecordTransferCapabilities(ctx, s1, sp1, sp2, sp3, sp4)
 }
 
 func (_d *APIWithTracing) RecordTransferReport(ctx context.Context, s1 string, a1 AgentTransferReport) (aa1 []AgentTransferJobReport, err error) {

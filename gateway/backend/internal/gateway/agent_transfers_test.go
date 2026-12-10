@@ -440,12 +440,12 @@ func TestPushTransferDocumentToTargetAgent(t *testing.T) {
 
 type capsRecorder struct {
 	portal.API
-	calls [][2]*string
+	calls [][4]*string
 }
 
-func (r *capsRecorder) RecordTransferCapabilities(ctx context.Context, id string, st, in *string) error {
-	r.calls = append(r.calls, [2]*string{st, in})
-	return r.API.RecordTransferCapabilities(ctx, id, st, in)
+func (r *capsRecorder) RecordTransferCapabilities(ctx context.Context, id string, st, in, mirror, mirrorClient *string) error {
+	r.calls = append(r.calls, [4]*string{st, in, mirror, mirrorClient})
+	return r.API.RecordTransferCapabilities(ctx, id, st, in, mirror, mirrorClient)
 }
 
 func TestIngestCapsOneCombinedCallPerSample(t *testing.T) {

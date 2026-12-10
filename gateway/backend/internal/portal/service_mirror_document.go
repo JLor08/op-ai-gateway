@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"op-ai-gateway/internal/routing"
+	"slices"
+	"strings"
+)
+
+// The mirror sections of the transfer document: storage.mirror for a storage
+// server that serves sources, and the top-level mirror for an AI server's
+// forwarder. Both are derived from the persisted desired state on every
+// derivation, so the document's ETag covers them like every other section.
+
+// mirrorLoopbackHost is the dial host of an AI server's own plaintext storage
+// listener when no LAN or mesh path to it can be derived (mirrorEndpointPath).
+const mirrorLoopbackHost = "127.0.0.1"
+
+// mirrorDocInputs is what one derivation of the mirror sections reads: the
+// mirror's desired state and every server by id.
+type mirrorDocInputs struct {
+	st      mirrorState
+	servers map[string]routing.AIServer
+}
+
+// agentHas reports whether the agent of serverID declared feature (false
+// while its declaration is not known).
+func (s *Service) agentHas(serverID, feature string) bool {
+	return s.agentFeatures != nil && s.agentFeatures.Has(serverID, feature)
+}
+
+// agentLacks reports whether the agent of serverID is known NOT to declare
+// feature. A server whose declaration is not known yet (a gateway restart,
+// before its first sample) does not lack it, so a restart does not drop it
+// from other servers' documents until it reports.
+func (s *Service) agentLacks(serverID, feature string) bool {
+	return s.agentFeatures != nil && s.agentFeatures.Known(serverID) && !s.agentFeatures.Has(serverID, feature)
+}
+
+// addMirrorSections derives doc's mirror sections for srv (found: the server
+// row exists). storage.mirror needs the storage section (the storage role),
+// a mirror_serve declaration and at least one served source; the client
+// mirror section needs the ai role, a mirror_client declaration and an
+// assigned profile. Nothing is read when neither can apply. A store error or
+// a key that cannot be opened is returned: a document derived without them
+// would drop keys or routes the agent is serving with.
+func (s *Service) addMirrorSections(ctx context.Context, doc *AgentTransferDocumentDTO, srv routing.AIServer, found bool) error {
+	if !found {
+		return nil
+	}
+	serve := doc.Storage != nil && s.agentHas(srv.ID, AgentFeatureMirrorServe)
+	client := srv.HasRole(routing.ServerRoleAI) && s.agentHas(srv.ID, AgentFeatureMirrorClient)
+	if !serve && !client {
+		return nil
+	}
+	in, err := s.loadMirrorDocInputs(ctx)
+	if err != nil {
+		return err
+	}
+	if serve {
+		if doc.Storage.Mirror, err = s.mirrorServeSection(srv.ID, in); err != nil {
+			return err
+		}
+	}
+	if client {
+		if doc.Mirror, err = s.mirrorClientSection(ctx, srv, in); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) loadMirrorDocInputs(ctx context.Context) (mirrorDocInputs, error) {
+	st, err := s.loadMirrorState(ctx)
+	if err != nil {
+		return mirrorDocInputs{}, err
+	}
+	list, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return mirrorDocInputs{}, err
+	}
+	servers := make(map[string]routing.AIServer, len(list))
+	for _, srv := range list {
+		servers[srv.ID] = srv
+	}
+	return mirrorDocInputs{st: st, servers: servers}, nil
+}
+
+// mirrorServeSection derives a storage server's storage.mirror section: nil
+// while it serves no source. Sources come in priority order. Keys holds one
+// grant per identity whose scope meets the served sources (ruling R-T5c): an
+// ai identity (its server holds the ai role and has a profile) opens its
+// profile's sources that this server serves, and every OTHER server's storage
+// identity opens all of them. Only a key's SHA-256 travels, recomputed here
+// from the opened key; the server's own storage key is its peer key.
+func (s *Service) mirrorServeSection(serverID string, in mirrorDocInputs) (*AgentMirrorServeSectionDTO, error) {
+	set, ok := in.st.settingsOf(serverID)
+	if !ok {
+		return nil, nil
+	}
+	sec := &AgentMirrorServeSectionDTO{
+		Internet:  set.Internet,
+		Retention: AgentMirrorRetentionDTO{Mode: set.Retention, MaxBytes: set.MaxBytes},
+		Sources:   []AgentMirrorSourceSpecDTO{}, Keys: []AgentMirrorKeyGrantDTO{},
+		Prefill: []AgentMirrorPrefillRunDTO{}, Fills: []AgentMirrorFillDTO{}, CacheDeletes: []AgentMirrorCacheDeleteDTO{},
+	}
+	served := make([]routing.MirrorSource, 0, len(set.Sources))
+	for _, ss := range set.Sources {
+		src, ok := in.st.byID[ss.SourceID]
+		if !ok {
+			continue
+		}
+		cfg, err := decodeMirrorSourceConfig(src)
+		if err != nil {
+			// The service writes only validated config: an unreadable row
+			// is left out rather than served with a config it never had.
+			slog.Error("mirror: source config unreadable; source left out of the document", "source_id", src.ID, "err", err)
+			continue
+		}
+		served = append(served, src)
+		sec.Sources = append(sec.Sources, AgentMirrorSourceSpecDTO{
+			Name: src.Name, Type: src.Type, Config: cfg,
+			RedirectHosts: append([]string{}, src.RedirectHosts...), CredentialEnv: ss.CredentialEnv,
+		})
+	}
+	if len(served) == 0 {
+		return nil, nil
+	}
+	for _, id := range in.st.identities {
+		if id.ServerID == serverID && id.Kind == routing.MirrorIdentityStorage {
+			key, err := s.openMirrorKey(id)
+			if err != nil {
+				return nil, err
+			}
+			sec.PeerKey = key
+			continue
+		}
+		scope := in.keyScope(id, serverID, served)
+		if len(scope) == 0 {
+			continue
+		}
+		key, err := s.openMirrorKey(id)
+		if err != nil {
+			return nil, err
+		}
+		if key == "" {
+			continue
+		}
+		sum := sha256.Sum256([]byte(key))
+		sec.Keys = append(sec.Keys, AgentMirrorKeyGrantDTO{
+			KeySHA256: hex.EncodeToString(sum[:]), Kind: id.Kind, ServerID: id.ServerID, Sources: scope,
+		})
+	}
+	return sec, nil
+}
+
+// keyScope is the names of the served sources (in their order) identity id
+// opens on the storage server servingID; empty when it opens none.
+func (in mirrorDocInputs) keyScope(id routing.MirrorIdentity, servingID string, served []routing.MirrorSource) []string {
+	holder, ok := in.servers[id.ServerID]
+	if !ok {
+		return nil
+	}
+	var open func(routing.MirrorSource) bool
+	switch id.Kind {
+	case routing.MirrorIdentityAI:
+		prof, ok := in.st.profile(id.ProfileID)
+		if !ok || id.ProfileID == "" || !holder.HasRole(routing.ServerRoleAI) {
+			return nil
+		}
+		open = func(src routing.MirrorSource) bool {
+			return slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == src.ID })
+		}
+	case routing.MirrorIdentityStorage:
+		if id.ServerID == servingID || !holder.HasRole(routing.ServerRoleStorage) {
+			return nil
+		}
+		open = func(routing.MirrorSource) bool { return true }
+	default:
+		return nil
+	}
+	var scope []string
+	for _, src := range served {
+		if open(src) {
+			scope = append(scope, src.Name)
+		}
+	}
+	return scope
+}
+
+// openMirrorKey opens an identity's sealed key; a failure names the identity,
+// never the key.
+func (s *Service) openMirrorKey(id routing.MirrorIdentity) (string, error) {
+	key, err := s.openSecret(id.KeySealed)
+	if err != nil {
+		return "", fmt.Errorf("open mirror %s key of server %s: %w", id.Kind, id.ServerID, err)
+	}
+	return key, nil
+}
+
+// decodeMirrorSourceConfig decodes a source's stored config values ({} when
+// none), with the error (mirrorSourceConfig, for the portal DTOs, hides it).
+func decodeMirrorSourceConfig(src routing.MirrorSource) (map[string]string, error) {
+	cfg := map[string]string{}
+	if strings.TrimSpace(src.ConfigJSON) == "" {
+		return cfg, nil
+	}
+	if err := json.Unmarshal([]byte(src.ConfigJSON), &cfg); err != nil {
+		return nil, err
+	}
+	if cfg == nil {
+		cfg = map[string]string{}
+	}
+	return cfg, nil
+}
+
+// mirrorServing is one server serving a source, with its priority.
+type mirrorServing struct {
+	srv      routing.AIServer
+	priority int
+}
+
+// mirrorServers are the servers serving each source id, in failover order
+// (priority, then server id). A server counts while it holds the storage
+// role and is not known to lack mirror_serve (agentLacks).
+func (s *Service) mirrorServers(in mirrorDocInputs) map[string][]mirrorServing {
+	out := map[string][]mirrorServing{}
+	for _, set := range in.st.settings {
+		srv, ok := in.servers[set.ServerID]
+		if !ok || !srv.HasRole(routing.ServerRoleStorage) || s.agentLacks(srv.ID, AgentFeatureMirrorServe) {
+			continue
+		}
+		for _, ss := range set.Sources {
+			out[ss.SourceID] = append(out[ss.SourceID], mirrorServing{srv: srv, priority: ss.Priority})
+		}
+	}
+	for id := range out {
+		slices.SortFunc(out[id], func(a, b mirrorServing) int {
+			if c := cmp.Compare(a.priority, b.priority); c != 0 {
+				return c
+			}
+			return strings.Compare(a.srv.ID, b.srv.ID)
+		})
+	}
+	return out
+}
+
+// mirrorClientSection derives an AI server's mirror section: nil without an
+// ai identity carrying a profile that exists. Sources come in profile order,
+// each with every server serving it as an endpoint, in failover order
+// (ruling R-T8b: the list is always explicit and includes the AI server's own
+// listener when it serves the source itself). An endpoint without a network
+// path is left out; a source left without any keeps an empty list.
+func (s *Service) mirrorClientSection(ctx context.Context, srv routing.AIServer, in mirrorDocInputs) (*AgentMirrorClientSectionDTO, error) {
+	id, ok := in.st.identity(srv.ID, routing.MirrorIdentityAI)
+	if !ok || id.ProfileID == "" {
+		return nil, nil
+	}
+	prof, ok := in.st.profile(id.ProfileID)
+	if !ok {
+		return nil, nil
+	}
+	key, err := s.openMirrorKey(id)
+	if err != nil {
+		return nil, err
+	}
+	if key == "" {
+		return nil, nil
+	}
+	sec := &AgentMirrorClientSectionDTO{ReadKey: key, ContainerAccess: id.ContainerAccess, Sources: []AgentMirrorRouteSourceDTO{}}
+	serving := s.mirrorServers(in)
+	paths := map[string]*AgentMirrorEndpointDTO{} // per serving server; nil: no path
+	for _, ps := range prof.Sources {
+		src, ok := in.st.byID[ps.SourceID]
+		if !ok {
+			continue
+		}
+		route := AgentMirrorRouteSourceDTO{Name: src.Name, Type: src.Type, Primary: ps.Primary, Endpoints: []AgentMirrorEndpointDTO{}}
+		for _, sv := range serving[src.ID] {
+			ep, seen := paths[sv.srv.ID]
+			if !seen {
+				if ep, err = s.mirrorEndpoint(ctx, sv.srv, srv); err != nil {
+					return nil, err
+				}
+				paths[sv.srv.ID] = ep
+			}
+			if ep != nil {
+				route.Endpoints = append(route.Endpoints, *ep)
+			}
+		}
+		sec.Sources = append(sec.Sources, route)
+	}
+	return sec, nil
+}
+
+// mirrorEndpoint is the storage listener of storage as client reaches it
+// (mirrorEndpointPath); nil when there is no path.
+func (s *Service) mirrorEndpoint(ctx context.Context, storage, client routing.AIServer) (*AgentMirrorEndpointDTO, error) {
+	p, err := s.mirrorEndpointPath(ctx, storage, client)
+	if errors.Is(err, errCopyNoNetworkPath) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &AgentMirrorEndpointDTO{ServerID: storage.ID, Host: p.Host, Port: p.Port, TLS: p.TLS, ServerName: p.ServerName}, nil
+}
+
+// mirrorEndpointPath is how client reaches storage's listener: the copy rule
+// (copyNetworkPath: mesh, else LAN with TLS or between loopback addresses).
+// For the AI server's own listener (storage == client) the same rule applies
+// first, so the dial address is the one the listener binds for its peers;
+// when it yields no path and the listener speaks plaintext, the listener is
+// dialled on loopback, which its transport rule admits without TLS (a
+// listener bound to a single other address refuses it, and the forwarder
+// fails over). A TLS listener without a path stays without one: its name
+// cannot be verified on an address the gateway does not know it binds.
+func (s *Service) mirrorEndpointPath(ctx context.Context, storage, client routing.AIServer) (copyPath, error) {
+	p, err := s.copyNetworkPath(ctx, storage, client)
+	if storage.ID != client.ID || !errors.Is(err, errCopyNoNetworkPath) {
+		return p, err
+	}
+	st, err := s.storageStatusErr(ctx, storage)
+	if err != nil {
+		return copyPath{}, err
+	}
+	if storageListenerReachable(st) != nil || st.TLS {
+		return copyPath{}, errCopyNoNetworkPath
+	}
+	return copyPath{Host: mirrorLoopbackHost, Port: st.ListenPort}, nil
+}
+
+// NotifyMirrorDependents publishes the documents of the AI servers that
+// route to serverID's mirror: those whose profile holds a source serverID
+// serves. Their endpoints move with its listener (a capabilities change) and
+// with its mirror_serve declaration (the gateway calls this when it flips or
+// first becomes known). Best effort: a failed read is left to the agents'
+// poll.
+func (s *Service) NotifyMirrorDependents(ctx context.Context, serverID string) {
+	st, err := s.loadMirrorState(ctx)
+	if err != nil {
+		slog.Debug("mirror: reading the state to notify dependents failed", "server_id", serverID, "err", err)
+		return
+	}
+	set, ok := st.settingsOf(serverID)
+	if !ok || len(set.Sources) == 0 {
+		return
+	}
+	for _, id := range st.identities {
+		if id.Kind != routing.MirrorIdentityAI || id.ServerID == serverID {
+			continue
+		}
+		prof, ok := st.profile(id.ProfileID)
+		if !ok {
+			continue
+		}
+		if slices.ContainsFunc(set.Sources, func(ss routing.StorageMirrorSource) bool {
+			return slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == ss.SourceID })
+		}) {
+			s.transferDocumentChanged(id.ServerID)
+		}
+	}
+}
