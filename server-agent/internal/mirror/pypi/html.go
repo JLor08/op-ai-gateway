@@ -127,6 +127,9 @@ func fileHref(f jsonFile) string {
 // yankedValue maps PEP 691's yanked (false, true or a reason) to PEP 592's
 // data-yanked: absent, empty or the reason.
 func yankedValue(raw json.RawMessage) (string, bool) {
+	if absentJSON(raw) {
+		return "", false
+	}
 	var reason string
 	if json.Unmarshal(raw, &reason) == nil {
 		return reason, true
@@ -138,12 +141,19 @@ func yankedValue(raw json.RawMessage) (string, bool) {
 	return "", false
 }
 
+// absentJSON reports whether a field is missing or JSON null: PEP 691 does
+// not allow null for yanked or the metadata keys, so a null from a lax index
+// reads as the field's absence.
+func absentJSON(raw json.RawMessage) bool {
+	return len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
 // metadataValue maps the first present of PEP 691's core-metadata (or its
 // older dist-info-metadata names), true or a hash map, to PEP 658's
 // attribute value: "true", or "sha256=<hash>".
 func metadataValue(raws ...json.RawMessage) (string, bool) {
 	for _, raw := range raws {
-		if len(raw) == 0 {
+		if absentJSON(raw) {
 			continue
 		}
 		var hashes map[string]string

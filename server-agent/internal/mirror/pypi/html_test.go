@@ -117,6 +117,30 @@ func TestRenderHTMLEscapesAndMapsFields(t *testing.T) {
 	}
 }
 
+// TestRenderHTMLNullIsAbsent: a JSON null for yanked or a metadata key (not
+// allowed by PEP 691, but a lax index may send it) reads as absent: the file
+// is not yanked, and a later metadata name still counts.
+func TestRenderHTMLNullIsAbsent(t *testing.T) {
+	body := []byte(`{"name":"p","files":[` +
+		`{"filename":"a.whl","url":"../../files/p/h/a.whl","yanked":null,"core-metadata":null,"dist-info-metadata":{"sha256":"` + strings.Repeat("c", 64) + `"}},` +
+		`{"filename":"b.whl","url":"../../files/p/h/b.whl","yanked":null,"core-metadata":null,"dist-info-metadata":null}]}`)
+	out, err := renderHTML(body, "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(out)
+	if strings.Contains(page, "data-yanked") {
+		t.Errorf("a null yanked renders as yanked:\n%s", page)
+	}
+	meta := `sha256=` + strings.Repeat("c", 64)
+	if !strings.Contains(page, `<a href="../../files/p/h/a.whl" data-dist-info-metadata="`+meta+`" data-core-metadata="`+meta+`">a.whl</a>`) {
+		t.Errorf("a null core-metadata hides the later name:\n%s", page)
+	}
+	if !strings.Contains(page, `<a href="../../files/p/h/b.whl">b.whl</a>`) {
+		t.Errorf("all-null file carries attributes:\n%s", page)
+	}
+}
+
 // TestHTMLStoredPageServedAsStored: an index that publishes HTML (the
 // PyTorch indexes) is served as stored, whatever the client accepts.
 func TestHTMLStoredPageServedAsStored(t *testing.T) {
