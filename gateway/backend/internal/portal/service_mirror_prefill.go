@@ -795,7 +795,9 @@ func (s *Service) ingestCacheDeleteResults(ctx context.Context, serverID string,
 //     and when it stalled (mirror.prefill_stalled); when every open fill
 //     stalled, the run fails stalled with them; a filling run whose fills
 //     are all terminal is done;
-//   - a cache delete without a report for mirrorPrefillStallAfter fails
+//   - a cache delete fails at once when its server is known to lack
+//     mirror_serve or lost the storage role (mirror.source_unknown, as a
+//     fill there does), and without a report for mirrorPrefillStallAfter
 //     (mirror.delete_stalled);
 //   - the work the documents now carry for the first time starts its clock
 //     (stampMirrorDelivery).
@@ -891,11 +893,21 @@ func (s *Service) reconcileMirrorPrefillLocked(ctx context.Context, notify map[s
 	}
 	live := in.deletes[:0:0]
 	for _, d := range in.deletes {
-		if !mirrorStalled(now, d.ProgressAt) {
+		code := ""
+		switch srv, ok := in.servers[d.ServerID]; {
+		case ok && !s.mirrorWorkAges(srv):
+			// Known to lack mirror_serve (created while its declaration
+			// was unknown) or without the storage role: no section will
+			// carry it, so it fails at once, as such a fill does.
+			code = mirrorCodeSourceUnknown
+		case mirrorStalled(now, d.ProgressAt):
+			code = mirrorCodeDeleteStalled
+		}
+		if code == "" {
 			live = append(live, d)
 			continue
 		}
-		if err := s.routes.FinishMirrorCacheDelete(ctx, d.ID, routing.MirrorCacheDeleteFailed, mirrorCodeDeleteStalled, 0, 0, now); err != nil {
+		if err := s.routes.FinishMirrorCacheDelete(ctx, d.ID, routing.MirrorCacheDeleteFailed, code, 0, 0, now); err != nil {
 			keep(err)
 			live = append(live, d)
 			continue

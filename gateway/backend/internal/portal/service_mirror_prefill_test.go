@@ -1250,50 +1250,55 @@ func TestCacheDeleteOfSourceNoLongerServed(t *testing.T) {
 }
 
 // TestMirrorDeliveryNeedsACarryingDocument pins the aging gate (ruling
-// R-T13g): a server known to lack mirror_serve gets nothing stamped, so its
-// work never stalls; once its declaration is unknown (as after a gateway
-// restart) its work is delivered for aging, and its clock starts then. A
-// delete report in an unknown or empty state is no progress.
+// R-T13g) for a cache delete: created while its server's declaration is
+// unknown (as after a gateway restart) it is delivered for aging at once,
+// though the document carries no section for the unknown agent; a report in
+// an unknown or empty state is no progress; and once the server is known to
+// lack mirror_serve, the next reconcile fails it (mirror.source_unknown).
 func TestMirrorDeliveryNeedsACarryingDocument(t *testing.T) {
 	m := newPrefillFixture(t)
+	rec := &finishRecorder{Store: m.svc.routes}
+	m.svc.routes = rec
 	a := m.source(t, "a", "https://a.example.test/simple", "")
 	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
-	m.features[m.st.ID] = []string{AgentFeatureStorageRole}
-	// The service refuses a delete for it; one left over from before is
-	// written to the store directly.
-	if err := m.e.routes.CreateMirrorCacheDelete(m.e.ctx, routing.MirrorCacheDelete{
-		ID: "mcdl_left", ServerID: m.st.ID, SourceName: "a", State: routing.MirrorCacheDeleteQueued, CreatedAt: m.tick,
-	}); err != nil {
-		t.Fatal(err)
+	delete(m.features, m.st.ID)
+	d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "")
+	if err != nil {
+		t.Fatalf("delete while the declaration is unknown: %v", err)
 	}
 	stamped := func() *time.Time {
 		t.Helper()
 		dels, err := m.e.routes.ActiveMirrorCacheDeletes(m.e.ctx)
-		if err != nil || len(dels) != 1 {
+		if err != nil || len(dels) != 1 || dels[0].ID != d.ID {
 			t.Fatalf("deletes = %+v, %v", dels, err)
 		}
 		return dels[0].ProgressAt
 	}
-	m.svc.reconcileMirrorPrefill(m.e.ctx)
-	if at := stamped(); at != nil {
-		t.Fatalf("delete of a server lacking mirror_serve stamped: %v", at)
+	first := stamped()
+	if first == nil {
+		t.Fatal("delete of a server with an unknown declaration not delivered for aging")
 	}
-	m.report(t, m.st.ID, AgentMirrorReport{CacheDeletes: []AgentMirrorCacheDeleteResult{{ID: "mcdl_left", State: ""}, {ID: "mcdl_left", State: "paused"}}})
-	m.advance(mirrorPrefillStallAfter + time.Hour)
-	m.svc.reconcileMirrorPrefill(m.e.ctx)
-	if at := stamped(); at != nil {
-		t.Fatalf("delete stamped by an unknown-state report or a reconcile: %v", at)
-	}
-	// The declaration becomes unknown: the delete is delivered for aging
-	// now, its clock starting here.
-	delete(m.features, m.st.ID)
-	m.svc.reconcileMirrorPrefill(m.e.ctx)
-	if at := stamped(); at == nil || m.tick.Sub(*at) > time.Minute {
-		t.Fatalf("delete delivered at %v, now %v", at, m.tick)
-	}
-	// The document itself still carries no section for the unknown agent.
 	if doc := m.doc(t, m.st.ID); doc.Storage != nil && doc.Storage.Mirror != nil {
 		t.Fatalf("section for an unknown agent: %+v", doc.Storage.Mirror)
+	}
+	m.advance(time.Hour)
+	m.report(t, m.st.ID, AgentMirrorReport{CacheDeletes: []AgentMirrorCacheDeleteResult{{ID: d.ID, State: ""}, {ID: d.ID, State: "paused"}}})
+	if at := stamped(); !at.Equal(*first) {
+		t.Fatalf("an unknown-state report moved the progress: %v -> %v", first, at)
+	}
+	// The declaration arrives without mirror_serve: the delete fails at
+	// the next reconcile instead of waiting for the stall.
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole}
+	m.notified = nil
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	if len(rec.finished) != 1 || rec.finished[0].ID != d.ID || rec.finished[0].State != routing.MirrorCacheDeleteFailed || rec.finished[0].Code != mirrorCodeSourceUnknown {
+		t.Fatalf("finished = %+v", rec.finished)
+	}
+	if active, _ := m.e.routes.ActiveMirrorCacheDeletes(m.e.ctx); len(active) != 0 {
+		t.Fatalf("active = %+v", active)
+	}
+	if !slices.Equal(m.notified, []string{m.st.ID}) {
+		t.Fatalf("notified %v", m.notified)
 	}
 }
 
