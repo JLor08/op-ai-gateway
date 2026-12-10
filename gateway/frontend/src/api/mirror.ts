@@ -31,6 +31,10 @@ export interface MirrorType {
   type: string;
   adapter_version: number;
   tool?: string;
+  // A profile with sources of this type names exactly one of them primary.
+  primary?: boolean;
+  // The adapter was not verified against the real client yet.
+  unverified?: boolean;
   config_fields: MirrorField[];
   target_fields: MirrorField[];
   presets: MirrorPreset[];
@@ -230,6 +234,8 @@ export interface MirrorSetupStatus {
   port: number;
   system_tools: boolean;
   containers: boolean;
+  // The optional mirror-setup flags the target's binary was run with.
+  flags?: string[];
 }
 
 export interface MirrorClientCaps {

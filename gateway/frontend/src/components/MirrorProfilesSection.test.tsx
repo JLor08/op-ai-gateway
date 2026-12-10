@@ -5,17 +5,18 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MirrorProfilesSection } from './MirrorProfilesSection';
 import { messages } from '../i18n';
+import { PortalApiError } from '../api';
 import type { MirrorProfile, MirrorSource } from '../api';
-import { pypiType } from './mirror/__fixtures__/mirrorFixtures';
+import { filesType, hfType, pypiType } from './mirror/__fixtures__/mirrorFixtures';
 
 const t = messages.de;
 afterEach(cleanup);
 
-function source(id: string, name: string): MirrorSource {
+function source(id: string, name: string, type = 'pypi'): MirrorSource {
   return {
     id,
     name,
-    type: 'pypi',
+    type,
     config: { base_url: `https://${name}.example.test/simple` },
     redirect_hosts: [],
     variant_group: '',
@@ -25,7 +26,13 @@ function source(id: string, name: string): MirrorSource {
     updated_at: '2026-12-01T00:00:00Z',
   };
 }
-const sources = [source('s1', 'pypi'), source('s2', 'pytorch-cu128')];
+const sources = [
+  source('s1', 'pypi'),
+  source('s2', 'pytorch-cu128'),
+  source('h1', 'hf', 'huggingface'),
+  source('h2', 'hf-eu', 'huggingface'),
+  source('f1', 'github', 'files'),
+];
 
 const profile: MirrorProfile = {
   id: 'p1',
@@ -54,7 +61,7 @@ function renderIt(profiles: MirrorProfile[] = [profile], extra: Record<string, u
     <MirrorProfilesSection
       t={t}
       api={api as never}
-      types={[pypiType]}
+      types={[pypiType, hfType, filesType]}
       sources={sources}
       profiles={profiles}
       onChanged={vi.fn()}
@@ -63,9 +70,9 @@ function renderIt(profiles: MirrorProfile[] = [profile], extra: Record<string, u
   return api;
 }
 
-function addSource(name: string) {
+function addSource(name: string, type = 'pypi') {
   fireEvent.mouseDown(screen.getByRole('combobox', { name: t.mirrorProfileAddSource }));
-  fireEvent.click(screen.getByRole('option', { name: `${name} (pypi)` }));
+  fireEvent.click(screen.getByRole('option', { name: `${name} (${type})` }));
 }
 
 describe('MirrorProfilesSection', () => {
@@ -197,5 +204,84 @@ describe('MirrorProfilesSection', () => {
         ],
       }),
     );
+  });
+
+  it('marks the first of two huggingface sources primary and offers the radio for HF only', () => {
+    renderIt([]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorProfileAdd }));
+    const dialog = screen.getByRole('dialog');
+    addSource('hf', 'huggingface');
+    addSource('hf-eu', 'huggingface');
+    addSource('github', 'files');
+    expect(within(dialog).getByRole('checkbox', { name: t.mirrorPrimaryFor('hf') })).toBeChecked();
+    expect(
+      within(dialog).getByRole('checkbox', { name: t.mirrorPrimaryFor('hf-eu') }),
+    ).not.toBeChecked();
+    // files carries no primary in the descriptors.
+    expect(
+      within(dialog).queryByRole('checkbox', { name: t.mirrorPrimaryFor('github') }),
+    ).toBeNull();
+  });
+
+  it('saves a huggingface row as the formatted JSON spec and a files row likewise', async () => {
+    const api = renderIt([]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorProfileAdd }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'models' } });
+    addSource('hf', 'huggingface');
+    addSource('github', 'files');
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillRepo), {
+      target: { value: 'org/m' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillRevision), {
+      target: { value: 'main' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillInclude), {
+      target: { value: '*.json, *.safetensors' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
+    fireEvent.mouseDown(within(dialog).getAllByRole('combobox', { name: t.mirrorColType })[1]);
+    fireEvent.click(screen.getByRole('option', { name: 'files' }));
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillUrl), {
+      target: { value: 'https://github.com/o/r/releases/download/v1/a.bin' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.createMirrorProfile).toHaveBeenCalledTimes(1));
+    expect(api.createMirrorProfile).toHaveBeenCalledWith({
+      name: 'models',
+      target: {},
+      sources: [
+        { source_id: 'h1', primary: true },
+        { source_id: 'f1', primary: false },
+      ],
+      prefill: [
+        {
+          type: 'huggingface',
+          spec: '{"repo":"org/m","repo_type":"model","revision":"main","include":["*.json","*.safetensors"],"exclude":[]}',
+        },
+        { type: 'files', spec: '{"url":"https://github.com/o/r/releases/download/v1/a.bin"}' },
+      ],
+    });
+  });
+
+  it('surfaces the gateway refusal of an uncovered files entry', async () => {
+    renderIt([], {
+      createMirrorProfile: vi.fn(async () => {
+        throw new PortalApiError(
+          400,
+          'mirror.invalid',
+          'files entry 1 is not below a files source',
+        );
+      }),
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorProfileAdd }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'x' } });
+    addSource('github', 'files');
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    expect(
+      await within(dialog).findByText(/files entry 1 is not below a files source/),
+    ).toBeInTheDocument();
   });
 });

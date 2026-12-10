@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MirrorSourcesSection } from './MirrorSourcesSection';
 import { messages } from '../i18n';
 import { PortalApiError, type MirrorSource } from '../api';
-import { pypiType } from './mirror/__fixtures__/mirrorFixtures';
+import { filesType, pypiType } from './mirror/__fixtures__/mirrorFixtures';
 
 const t = messages.de;
 afterEach(cleanup);
@@ -36,7 +36,7 @@ function renderIt(extra: Record<string, unknown> = {}, sources: MirrorSource[] =
     <MirrorSourcesSection
       t={t}
       api={api as never}
-      types={[pypiType]}
+      types={[pypiType, filesType]}
       sources={sources}
       onChanged={onChanged}
     />,
@@ -136,5 +136,15 @@ describe('MirrorSourcesSection', () => {
     expect(
       await screen.findByText(`mirror.source_in_use: ${t.errorMirrorSourceInUse}`),
     ).toBeInTheDocument();
+  });
+
+  it('shows the unverified note for the files type only', () => {
+    renderIt();
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorSourceAdd }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).queryByText(t.mirrorUnverifiedTypeNote)).toBeNull();
+    fireEvent.mouseDown(within(dialog).getByRole('combobox', { name: t.mirrorColType }));
+    fireEvent.click(screen.getByRole('option', { name: 'files' }));
+    expect(within(dialog).getByText(t.mirrorUnverifiedTypeNote)).toBeInTheDocument();
   });
 });

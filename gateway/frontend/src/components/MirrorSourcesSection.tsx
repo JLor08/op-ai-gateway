@@ -291,6 +291,9 @@ export function MirrorSourcesSection({
                   </option>
                 ))}
               </SelectField>
+              {typeOf(draft.type)?.unverified && (
+                <Alert severity="info">{t.mirrorUnverifiedTypeNote}</Alert>
+              )}
               <DescriptorForm
                 idPrefix="mirror-source-config"
                 fields={configFields}

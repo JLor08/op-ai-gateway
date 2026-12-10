@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// The editors of one prefill entry's spec. A pypi entry is a plain text line;
+// a huggingface entry is a JSON object (repo, repo_type, revision, include,
+// exclude) and a files entry one (url, optional sha256), both edited as
+// fields and sent as compact JSON in the gateway's canonical key order (the
+// gateway canonicalises and checks them again).
+
+import { useState } from 'react';
+import { Stack } from '@mui/material';
+import type { MirrorType } from '../../api';
+import type { Translation } from '../shared/types';
+import { Field } from '../shared/Field';
+import { SelectField } from '../shared/SelectField';
+
+export interface HFPrefillSpec {
+  repo: string;
+  repo_type: 'model' | 'dataset';
+  revision: string;
+  include: string[];
+  exclude: string[];
+}
+
+export interface FilesPrefillSpec {
+  url: string;
+  sha256?: string;
+}
+
+function parseObject(spec: string): Record<string, unknown> | null {
+  try {
+    const v: unknown = JSON.parse(spec);
+    return v !== null && typeof v === 'object' && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const strList = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+
+export function parseHFSpec(spec: string): HFPrefillSpec | null {
+  const o = parseObject(spec);
+  if (!o || typeof o.repo !== 'string') return null;
+  return {
+    repo: o.repo,
+    repo_type: o.repo_type === 'dataset' ? 'dataset' : 'model',
+    revision: str(o.revision),
+    include: strList(o.include),
+    exclude: strList(o.exclude),
+  };
+}
+
+export function formatHFSpec(s: HFPrefillSpec): string {
+  return JSON.stringify({
+    repo: s.repo,
+    repo_type: s.repo_type,
+    revision: s.revision,
+    include: s.include,
+    exclude: s.exclude,
+  });
+}
+
+export function parseFilesSpec(spec: string): FilesPrefillSpec | null {
+  const o = parseObject(spec);
+  if (!o || typeof o.url !== 'string') return null;
+  const sha256 = str(o.sha256);
+  return sha256 === '' ? { url: o.url } : { url: o.url, sha256 };
+}
+
+export function formatFilesSpec(s: FilesPrefillSpec): string {
+  return JSON.stringify(s.sha256 ? { url: s.url, sha256: s.sha256 } : { url: s.url });
+}
+
+// The types whose profile sources carry a primary flag, from the descriptors.
+export function primaryTypes(types: readonly MirrorType[]): string[] {
+  return types.filter((ty) => ty.primary === true).map((ty) => ty.type);
+}
+
+// Patterns split on commas, trimmed, empties dropped.
+const splitPatterns = (text: string): string[] =>
+  text
+    .split(',')
+    .map((p) => p.trim())
+    .filter((p) => p !== '');
+
+type Props = Readonly<{
+  idPrefix: string;
+  type: string;
+  spec: string;
+  onChange: (spec: string) => void;
+  t: Translation;
+}>;
+
+type HFDraft = {
+  repo: string;
+  repoType: 'model' | 'dataset';
+  revision: string;
+  include: string;
+  exclude: string;
+};
+
+// The fields keep their typed text (a trailing comma must survive the
+// keystroke), so the draft lives here and only the formatted spec goes up.
+function HFFields({ idPrefix, spec, onChange, t }: Omit<Props, 'type'>) {
+  const [d, setD] = useState<HFDraft>(() => {
+    const p = parseHFSpec(spec);
+    return {
+      repo: p?.repo ?? '',
+      repoType: p?.repo_type ?? 'model',
+      revision: p?.revision ?? '',
+      include: p?.include.join(', ') ?? '',
+      exclude: p?.exclude.join(', ') ?? '',
+    };
+  });
+  const update = (patch: Partial<HFDraft>) => {
+    const n = { ...d, ...patch };
+    setD(n);
+    const blank = [n.repo, n.revision, n.include, n.exclude].every((x) => x.trim() === '');
+    onChange(
+      blank
+        ? ''
+        : formatHFSpec({
+            repo: n.repo.trim(),
+            repo_type: n.repoType,
+            revision: n.revision.trim(),
+            include: splitPatterns(n.include),
+            exclude: splitPatterns(n.exclude),
+          }),
+    );
+  };
+  return (
+    <Stack spacing={1} sx={{ flexGrow: 1 }}>
+      <Stack direction="row" spacing={1}>
+        <Field
+          id={`${idPrefix}-repo`}
+          label={t.mirrorPrefillRepo}
+          value={d.repo}
+          onChange={(e) => update({ repo: e.target.value })}
+          sx={{ flexGrow: 1 }}
+        />
+        <SelectField
+          id={`${idPrefix}-repo-type`}
+          label={t.mirrorPrefillRepoType}
+          value={d.repoType}
+          onChange={(e) => update({ repoType: e.target.value === 'dataset' ? 'dataset' : 'model' })}
+          sx={{ minWidth: 140 }}
+        >
+          <option value="model">{t.mirrorRepoTypeModel}</option>
+          <option value="dataset">{t.mirrorRepoTypeDataset}</option>
+        </SelectField>
+        <Field
+          id={`${idPrefix}-revision`}
+          label={t.mirrorPrefillRevision}
+          placeholder="main"
+          value={d.revision}
+          onChange={(e) => update({ revision: e.target.value })}
+        />
+      </Stack>
+      <Field
+        id={`${idPrefix}-include`}
+        label={t.mirrorPrefillInclude}
+        value={d.include}
+        onChange={(e) => update({ include: e.target.value })}
+      />
+      <Field
+        id={`${idPrefix}-exclude`}
+        label={t.mirrorPrefillExclude}
+        value={d.exclude}
+        onChange={(e) => update({ exclude: e.target.value })}
+      />
+    </Stack>
+  );
+}
+
+function FilesFields({ idPrefix, spec, onChange, t }: Omit<Props, 'type'>) {
+  const [d, setD] = useState(() => {
+    const p = parseFilesSpec(spec);
+    return { url: p?.url ?? '', sha256: p?.sha256 ?? '' };
+  });
+  const update = (patch: Partial<typeof d>) => {
+    const n = { ...d, ...patch };
+    setD(n);
+    const url = n.url.trim();
+    const sha256 = n.sha256.trim();
+    onChange(url === '' && sha256 === '' ? '' : formatFilesSpec({ url, sha256 }));
+  };
+  return (
+    <Stack spacing={1} sx={{ flexGrow: 1 }}>
+      <Field
+        id={`${idPrefix}-url`}
+        label={t.mirrorPrefillUrl}
+        value={d.url}
+        onChange={(e) => update({ url: e.target.value })}
+      />
+      <Field
+        id={`${idPrefix}-sha256`}
+        label={t.mirrorPrefillSha256}
+        value={d.sha256}
+        onChange={(e) => update({ sha256: e.target.value })}
+      />
+    </Stack>
+  );
+}
+
+// Which editor a row gets: by its type, falling back to the plain text field
+// for a pypi (or unknown) type and for a stored spec the structured editor
+// cannot read (it stays editable as text).
+export function PrefillSpecFields(props: Props) {
+  const { type, spec } = props;
+  const readable = (parse: (s: string) => unknown) => spec.trim() === '' || parse(spec) !== null;
+  if (type === 'huggingface' && readable(parseHFSpec)) return <HFFields {...props} />;
+  if (type === 'files' && readable(parseFilesSpec)) return <FilesFields {...props} />;
+  return (
+    <Field
+      id={`${props.idPrefix}-spec`}
+      label={props.t.mirrorPrefillSpec}
+      value={spec}
+      onChange={(ev) => props.onChange(ev.target.value)}
+      sx={{ flexGrow: 1 }}
+    />
+  );
+}

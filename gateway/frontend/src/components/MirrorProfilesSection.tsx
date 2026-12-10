@@ -5,8 +5,9 @@
 // with the primary index marked, its target, prefill list and the servers it
 // is assigned to), add / edit / delete dialogs, and a prefill panel per
 // profile. The form orders the sources with up/down buttons, picks the
-// primary pypi index (single-select), renders the target fields from the
-// descriptors of the source types it holds and edits the prefill list.
+// primary index per primary-capable type (single-select), renders the target
+// fields from the descriptors of the source types it holds and edits the
+// prefill list.
 
 import { useState } from 'react';
 import {
@@ -53,11 +54,8 @@ import {
   descriptorValues,
   mergeDescriptorFields,
 } from './mirror/DescriptorForm';
+import { PrefillSpecFields, primaryTypes } from './mirror/PrefillSpecFields';
 import { MirrorPrefillPanel, type MirrorPrefillApi } from './MirrorPrefillPanel';
-
-// The source types whose profile sources carry a primary flag: a profile with
-// sources of such a type names exactly one of them its default index.
-export const PRIMARY_TYPES: readonly string[] = ['pypi'];
 
 export type MirrorProfilesApi = Pick<
   PortalApi,
@@ -120,6 +118,9 @@ export function MirrorProfilesSection({
     );
   };
   const targetFields = draft ? targetFieldsOf(draft.sources) : [];
+  // The types whose profile sources carry a primary flag (from the
+  // descriptors): a profile with sources of such a type names exactly one.
+  const primaryOf = primaryTypes(types);
 
   const open = (d: Draft) => {
     setDialogError('');
@@ -151,7 +152,7 @@ export function MirrorProfilesSection({
     if (!src) return;
     // The first source of a primary type becomes the primary.
     const primary =
-      PRIMARY_TYPES.includes(src.type) && !d.sources.some((s) => s.type === src.type && s.primary);
+      primaryOf.includes(src.type) && !d.sources.some((s) => s.type === src.type && s.primary);
     setSources(d, [...d.sources, { sourceId: src.id, name: src.name, type: src.type, primary }]);
   };
   const move = (d: Draft, i: number, delta: number) => {
@@ -183,7 +184,7 @@ export function MirrorProfilesSection({
       target: descriptorValues(targetFields, draft.target),
       sources: draft.sources.map((s) => ({
         source_id: s.sourceId,
-        primary: PRIMARY_TYPES.includes(s.type) && s.primary,
+        primary: primaryOf.includes(s.type) && s.primary,
       })),
       prefill: draft.prefill
         .map((e) => ({ type: e.type, spec: e.spec.trim() }))
@@ -327,7 +328,7 @@ export function MirrorProfilesSection({
                     <Typography sx={{ flexGrow: 1 }}>
                       {s.name} ({s.type})
                     </Typography>
-                    {PRIMARY_TYPES.includes(s.type) && (
+                    {primaryOf.includes(s.type) && (
                       <FormControlLabel
                         control={
                           <Checkbox
@@ -394,7 +395,7 @@ export function MirrorProfilesSection({
                     id={`mirror-profile-prefill-type-${i}`}
                     label={t.mirrorColType}
                     value={e.type}
-                    onChange={(ev) => setEntry(draft, i, { ...e, type: ev.target.value })}
+                    onChange={(ev) => setEntry(draft, i, { ...e, type: ev.target.value, spec: '' })}
                     sx={{ minWidth: 140 }}
                   >
                     {(draftTypes.includes(e.type) || e.type === ''
@@ -406,12 +407,13 @@ export function MirrorProfilesSection({
                       </option>
                     ))}
                   </SelectField>
-                  <Field
-                    id={`mirror-profile-prefill-spec-${i}`}
-                    label={t.mirrorPrefillSpec}
-                    value={e.spec}
-                    onChange={(ev) => setEntry(draft, i, { ...e, spec: ev.target.value })}
-                    sx={{ flexGrow: 1 }}
+                  <PrefillSpecFields
+                    key={e.type}
+                    idPrefix={`mirror-profile-prefill-${i}`}
+                    type={e.type}
+                    spec={e.spec}
+                    onChange={(spec) => setEntry(draft, i, { ...e, spec })}
+                    t={t}
                   />
                   <IconAction
                     label={t.mirrorPrefillRemoveEntry(i + 1)}
