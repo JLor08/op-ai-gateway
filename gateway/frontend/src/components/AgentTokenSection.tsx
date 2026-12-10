@@ -430,6 +430,41 @@ export function buildServerAgentConfig(
   // unlimited.
   "storage_max_transfer_mbps": 0,
 
+  // Absolute store directory of the storage mirror (pypi and other package
+  // indexes for offline installs). File or environment only
+  // (OP_AGENT_MIRROR_DIR), no flag. Empty (the default) means this server
+  // serves no mirror. Needs storage_binaries_dir or storage_models_dir, and
+  // must not be, contain or lie inside a storage or install directory. Its
+  // volume is also reported in the disk telemetry.
+  "mirror_dir": "",
+
+  // Let the mirror fetch from the internet. File or environment only
+  // (OP_AGENT_MIRROR_ALLOW_INTERNET), no flag. false (the default) serves
+  // only what the store already holds, whatever the gateway says; the mirror
+  // goes online only while this AND the gateway's internet setting are on.
+  "mirror_allow_internet": false,
+
+  // Local size cap of the mirror store in bytes. File or environment only
+  // (OP_AGENT_MIRROR_MAX_BYTES), no flag. 0 (the default) means no local
+  // cap (the gateway's retention cap still applies); negative is refused.
+  "mirror_max_bytes": 0,
+
+  // Absolute path of the uv binary pypi prefill runs. File or environment
+  // only (OP_AGENT_MIRROR_TOOL_UV), no flag. Empty (the default) means none:
+  // pypi prefill entries fail until it is set.
+  "mirror_tool_uv": "",
+
+  // Run the mirror client: a local forwarder that routes pip and uv to the
+  // storage servers' mirror. File or environment only
+  // (OP_AGENT_MIRROR_CLIENT), no flag. false (the default) means no
+  // forwarder and no generated client config on this server.
+  "mirror_client": false,
+
+  // Loopback port of the mirror client's forwarder. File or environment
+  // only (OP_AGENT_MIRROR_CLIENT_PORT), no flag. Default 7480 when absent;
+  // valid 1024..65535 (anything else, an explicit 0 included, is refused).
+  "mirror_client_port": 7480,
+
   // Skip TLS certificate verification. Self-signed dev gateways only. Default false.
   "tls_insecure": false,
 

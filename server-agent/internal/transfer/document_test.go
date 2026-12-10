@@ -30,3 +30,102 @@ func TestScriptedJobReportWire(t *testing.T) {
 		t.Fatalf("empty script fields travel: %s", raw)
 	}
 }
+
+// mirrorDoc carries both mirror sections with every list present, the shape
+// the gateway sends.
+const mirrorDoc = `{"etag":"m1",` +
+	`"storage":{"uploads":[],"hf_lists":[],"hf_imports":[],"deletes":[],"grants":[],` +
+	`"mirror":{"internet":true,"retention":{"mode":"lru","max_bytes":1024},` +
+	`"sources":[{"name":"pypi","type":"pypi","config":{"base_url":"https://pypi.org/simple/"},"redirect_hosts":["files.pythonhosted.org"],"credential_env":"PYPI_TOKEN"}],` +
+	`"keys":[{"key_sha256":"aa","kind":"ai","server_id":"s1","sources":["pypi"]}],` +
+	`"peer_key":"PEER-KEY-VALUE",` +
+	`"prefill":[{"run_id":"r1","target":{"platform":"linux-x86_64"},"sources":[{"name":"pypi","type":"pypi","primary":true,"endpoints":[]}],"entries":[{"index":0,"type":"pypi","spec":"torch==2.5"}]}],` +
+	`"fills":[{"run_id":"r1","source":"pypi","paths":["files/torch/x.whl"],"holder":{"server_id":"s2","host":"10.0.0.3","port":8700,"tls":true,"server_name":"s2.example"}}],` +
+	`"cache_deletes":[{"id":"d1","source":"pypi","prefix":"files/"}]}},` +
+	`"mirror":{"read_key":"READ-KEY-VALUE","container_access":true,"sources":[{"name":"pypi","type":"pypi","primary":true,"endpoints":[{"server_id":"s2","host":"10.0.0.3","port":8700,"tls":false}]}]}}`
+
+// TestParseDocumentMirrorSections round-trips both mirror sections through
+// parseDocument and marshalDocument byte for byte, and normalises every list
+// a gateway may omit to [].
+func TestParseDocumentMirrorSections(t *testing.T) {
+	doc, err := parseDocument([]byte(mirrorDoc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := doc.Storage.Mirror
+	if m == nil || !m.Internet || m.Retention.Mode != "lru" || m.Retention.MaxBytes != 1024 || m.PeerKey != "PEER-KEY-VALUE" ||
+		m.Sources[0].CredentialEnv != "PYPI_TOKEN" || m.Keys[0].KeySHA256 != "aa" || m.Prefill[0].Entries[0].Spec != "torch==2.5" ||
+		m.Fills[0].Holder.ServerID != "s2" || m.CacheDeletes[0].Prefix != "files/" {
+		t.Fatalf("storage.mirror = %+v", m)
+	}
+	if c := doc.Mirror; c == nil || c.ReadKey != "READ-KEY-VALUE" || !c.ContainerAccess || c.Sources[0].Endpoints[0].Port != 8700 || c.Sources[0].Endpoints[0].TLS {
+		t.Fatalf("mirror = %+v", doc.Mirror)
+	}
+	raw, err := marshalDocument(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != mirrorDoc {
+		t.Fatalf("round trip changed the document:\n got %s\nwant %s", raw, mirrorDoc)
+	}
+
+	// Every list absent from the wire comes back as [].
+	sparse := `{"etag":"m2","storage":{"mirror":{"retention":{"mode":"keep","max_bytes":0},` +
+		`"sources":[{"name":"pypi","type":"pypi","config":{}}],"keys":[{"key_sha256":"aa","kind":"storage","server_id":"s1"}],` +
+		`"prefill":[{"run_id":"r1","target":{},"sources":[{"name":"pypi","type":"pypi","primary":true}]}],` +
+		`"fills":[{"run_id":"r1","source":"pypi","holder":{"server_id":"s2","host":"h","port":1,"tls":true}}]}},` +
+		`"mirror":{"read_key":"k","sources":[{"name":"pypi","type":"pypi","primary":true}]}}`
+	doc, err = parseDocument([]byte(sparse))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = marshalDocument(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "null") {
+		t.Fatalf("a nil list survives normalisation: %s", raw)
+	}
+	for _, want := range []string{
+		`"uploads":[]`, `"grants":[]`, `"redirect_hosts":[]`, `"sources":[]`, `"cache_deletes":[]`,
+		`"entries":[]`, `"endpoints":[]`, `"paths":[]`,
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("normalised document lacks %s: %s", want, raw)
+		}
+	}
+	if strings.Contains(string(raw), "credential_env") || strings.Contains(string(raw), "server_name") {
+		t.Errorf("empty optional fields travel: %s", raw)
+	}
+	if MirrorGatewayFeature != "storage_mirror" {
+		t.Errorf("MirrorGatewayFeature = %q", MirrorGatewayFeature)
+	}
+}
+
+// TestMirrorReportWire pins the report's wire names, the optional fields
+// omitted when empty, and the holder that stays present when empty (the
+// resolver itself).
+func TestMirrorReportWire(t *testing.T) {
+	raw, err := json.Marshal(Report{Jobs: []JobReport{}, Mirror: &MirrorReport{
+		Prefill: []MirrorPrefillResult{{
+			RunID: "r1", State: "done",
+			Entries:   []MirrorPrefillEntryResult{{Index: 0, State: "failed", Code: "mirror.prefill_no_wheel", Message: "no wheel for this platform"}, {Index: 1, State: "ok"}},
+			Artifacts: []MirrorArtifacts{{Source: "pypi", Paths: []string{"files/a.whl"}}},
+		}},
+		Fills:        []MirrorFillResult{{RunID: "r1", Source: "pypi", State: "running", Done: 2, Failed: 1}},
+		CacheDeletes: []MirrorCacheDeleteResult{{ID: "d1", State: "done", Entries: 3, Bytes: 4}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"jobs":[],"mirror":{"prefill":[{"run_id":"r1","state":"done","entries":[{"index":0,"state":"failed","code":"mirror.prefill_no_wheel","message":"no wheel for this platform"},{"index":1,"state":"ok"}],"artifacts":[{"source":"pypi","holder_server_id":"","paths":["files/a.whl"]}]}],` +
+		`"fills":[{"run_id":"r1","source":"pypi","state":"running","done":2,"failed":1}],` +
+		`"cache_deletes":[{"id":"d1","state":"done","entries":3,"bytes":4}]}}`
+	if string(raw) != want {
+		t.Fatalf("report wire:\n got %s\nwant %s", raw, want)
+	}
+	raw, _ = json.Marshal(Report{Jobs: []JobReport{}})
+	if strings.Contains(string(raw), "mirror") {
+		t.Errorf("a nil mirror report travels: %s", raw)
+	}
+}

@@ -1230,3 +1230,96 @@ func TestSampleInstalledPackagesDelta(t *testing.T) {
 		t.Errorf("round trip = %+v", got.InstalledPackages)
 	}
 }
+
+// TestSampleMirrorNormalize pins the mirror blocks: absent (omitted) while
+// nil, and every list inside them normalised to [] (never null) when present.
+func TestSampleMirrorNormalize(t *testing.T) {
+	s := Sample{}
+	s.Normalize()
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(`"mirror"`)) || bytes.Contains(raw, []byte(`"mirror_client"`)) {
+		t.Fatalf("nil mirror blocks travel: %s", raw)
+	}
+
+	s = Sample{
+		Mirror: &MirrorCaps{Types: []MirrorType{{Type: "pypi", AdapterVersion: 1, Presets: []MirrorPreset{{Name: "pypi"}}}}},
+		MirrorClient: &MirrorClientCaps{
+			Port:   7480,
+			Config: []MirrorConfigStatus{{Target: "native", State: "pending"}},
+		},
+	}
+	s.Normalize()
+	m := s.Mirror
+	if m.Usage == nil || m.Tools == nil || m.Types[0].ConfigFields == nil || m.Types[0].TargetFields == nil ||
+		m.Types[0].Presets[0].RedirectHosts == nil {
+		t.Errorf("mirror caps lists not normalised: %+v", m)
+	}
+	c := s.MirrorClient
+	if c.Sources == nil || c.Setup == nil || c.Config[0].Files == nil {
+		t.Errorf("mirror client caps lists not normalised: %+v", c)
+	}
+	raw, err = json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("null")) {
+		t.Errorf("a normalised mirror block carries null: %s", raw)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"types":[`, `"internet":false`, `"max_bytes":0`, `"tools":{}`, `"usage":[]`, `"listening":false`,
+	} {
+		if !bytes.Contains(got["mirror"], []byte(want)) {
+			t.Errorf("mirror %s lacks %s", got["mirror"], want)
+		}
+	}
+	for _, want := range []string{
+		`"port":7480`, `"listening":false`, `"container_access":false`, `"bridge_addr":""`, `"key_held":false`,
+		`"sources":[]`, `"config":[{"target":"native","state":"pending","files":[]}]`, `"setup":[]`,
+	} {
+		if !bytes.Contains(got["mirror_client"], []byte(want)) {
+			t.Errorf("mirror_client %s lacks %s", got["mirror_client"], want)
+		}
+	}
+}
+
+// TestSampleMirrorWireNames pins the snake_case names of the mirror rows.
+func TestSampleMirrorWireNames(t *testing.T) {
+	raw, err := json.Marshal(struct {
+		U MirrorSourceUsage
+		S MirrorSourceStatus
+		E MirrorSetupStatus
+		F MirrorConfigFile
+	}{
+		U: MirrorSourceUsage{Source: "pypi", Entries: 2, Bytes: 3, PrefillBytes: 1},
+		S: MirrorSourceStatus{Name: "pypi", State: "ok", ActiveServerID: "srv"},
+		E: MirrorSetupStatus{Target: "native", Binary: "/usr/bin/x", State: "current", Port: 7480, SystemTools: true, Containers: true},
+		F: MirrorConfigFile{Name: "pip.conf", State: "written"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`{"source":"pypi","entries":2,"bytes":3,"prefill_bytes":1}`,
+		`{"name":"pypi","state":"ok","active_server_id":"srv"}`,
+		`{"target":"native","binary":"/usr/bin/x","state":"current","port":7480,"system_tools":true,"containers":true}`,
+		`{"name":"pip.conf","state":"written"}`,
+	} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Errorf("%s lacks %s", raw, want)
+		}
+	}
+	raw, _ = json.Marshal(MirrorSourceStatus{Name: "pypi", State: "down"})
+	if bytes.Contains(raw, []byte("active_server_id")) {
+		t.Errorf("an empty active_server_id travels: %s", raw)
+	}
+	if DiskKindStorageMirror != "storage_mirror" {
+		t.Errorf("DiskKindStorageMirror = %q", DiskKindStorageMirror)
+	}
+}

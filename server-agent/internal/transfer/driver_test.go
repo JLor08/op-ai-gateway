@@ -168,3 +168,59 @@ func TestReportFitsTheGatewayFrameLimit(t *testing.T) {
 		t.Fatalf("a report that fits must keep its log whole: %v", err)
 	}
 }
+
+// TestReportMergesMirror pins the mirror part of the merged report: the
+// consumers' mirror lists are concatenated, a report that carries only mirror
+// state is not empty, and a mirror report with nothing in it is.
+func TestReportMergesMirror(t *testing.T) {
+	a := &fakeConsumer{report: Report{Mirror: &MirrorReport{
+		Prefill: []MirrorPrefillResult{{RunID: "r1", State: "running"}},
+	}}}
+	b := &fakeConsumer{report: Report{
+		Jobs: []JobReport{{JobID: "j", Phase: PhaseDone}},
+		Mirror: &MirrorReport{
+			Fills:        []MirrorFillResult{{RunID: "r1", Source: "pypi", State: "done", Done: 1}},
+			CacheDeletes: []MirrorCacheDeleteResult{{ID: "d1", State: "done"}},
+		},
+	}}
+	c := &fakeConsumer{}
+	open := func(context.Context) bool { return true }
+	raw, ok := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, a, b, c).Report()
+	if !ok {
+		t.Fatal("report empty")
+	}
+	var got Report
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Jobs) != 1 || got.Mirror == nil || len(got.Mirror.Prefill) != 1 || len(got.Mirror.Fills) != 1 || len(got.Mirror.CacheDeletes) != 1 {
+		t.Fatalf("merged = %s", raw)
+	}
+
+	// Mirror state alone is a report; its absent lists travel as [].
+	raw, ok = NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, a).Report()
+	if !ok {
+		t.Fatal("a mirror-only report must not be empty")
+	}
+	if !strings.Contains(string(raw), `"fills":[]`) || !strings.Contains(string(raw), `"cache_deletes":[]`) || strings.Contains(string(raw), "null") {
+		t.Fatalf("mirror-only report = %s", raw)
+	}
+
+	// Nothing in any list: no report.
+	empty := &fakeConsumer{report: Report{Mirror: &MirrorReport{}}}
+	if _, ok := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, empty, c).Report(); ok {
+		t.Fatal("an empty mirror report must count as empty")
+	}
+
+	// A report whose script logs are cut to fit the frame keeps its mirror part.
+	jobs := make([]JobReport, 16)
+	for i := range jobs {
+		jobs[i] = JobReport{JobID: fmt.Sprintf("job_%02d", i), Phase: PhaseScripting, ScriptLog: strings.Repeat("<", 16<<10)}
+	}
+	big := &fakeConsumer{report: Report{Jobs: jobs, Mirror: a.report.Mirror}}
+	raw, ok = NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, big).Report()
+	var cut Report
+	if err := json.Unmarshal(raw, &cut); !ok || err != nil || len(raw) > maxReportBytes || cut.Mirror == nil || len(cut.Mirror.Prefill) != 1 {
+		t.Fatalf("cut report = %d bytes, ok %v, err %v, mirror %+v", len(raw), ok, err, cut.Mirror)
+	}
+}

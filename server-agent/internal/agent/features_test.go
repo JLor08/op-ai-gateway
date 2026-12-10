@@ -5,6 +5,7 @@ package agent
 
 import (
 	"encoding/json"
+	"op-ai-server-agent/internal/config"
 	"regexp"
 	"slices"
 	"strconv"
@@ -102,12 +103,19 @@ func TestFeatureNamesMatchesRegistry(t *testing.T) {
 	}
 }
 
+// mirrorBothConfig is a config with both mirror roles on, under which every
+// registry feature is declared.
+func mirrorBothConfig() config.Config {
+	return config.Config{StorageModelsDir: "/srv/models", MirrorDir: "/srv/mirror", MirrorClient: true}
+}
+
 // TestCapabilitiesJSONShape pins the wire shape: exactly one key,
-// "features", carrying the registry names. agent_version must NOT appear --
-// it is reported once, as the sample's own top-level field, so a version
-// bump has a single place to touch.
+// "features", carrying the registry names (all of them with both mirror
+// roles configured). agent_version must NOT appear -- it is reported once,
+// as the sample's own top-level field, so a version bump has a single place
+// to touch.
 func TestCapabilitiesJSONShape(t *testing.T) {
-	raw := capabilitiesJSON()
+	raw := capabilitiesJSON(mirrorBothConfig())
 	if raw == nil {
 		t.Fatal("capabilitiesJSON() returned nil, want a valid JSON object")
 	}
@@ -141,12 +149,12 @@ func TestCapabilitiesJSONShape(t *testing.T) {
 // be able to corrupt every later sample's capabilities -- the same class of
 // bug sample.EmptyCapabilities exists as a function to prevent.
 func TestCapabilitiesJSONReturnsAFreshSliceEachCall(t *testing.T) {
-	first := capabilitiesJSON()
+	first := capabilitiesJSON(config.Config{})
 	want := string(first)
 	for i := range first {
 		first[i] = 'X'
 	}
-	if got := string(capabilitiesJSON()); got != want {
+	if got := string(capabilitiesJSON(config.Config{})); got != want {
 		t.Fatalf("after overwriting a returned capabilities slice, the next call returned %q, want %q -- capabilitiesJSON must copy, never alias the package-level template", got, want)
 	}
 }
@@ -615,8 +623,8 @@ func TestFeaturesDeclareRuntimeStop(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_stop") {
 		t.Fatal("FeatureNames() does not carry runtime_stop, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.29.0" {
-		t.Fatalf("Version = %q, want 0.29.0; runtime_stop keeps Since 0.17.0", Version)
+	if Version != "0.30.0" {
+		t.Fatalf("Version = %q, want 0.30.0; runtime_stop keeps Since 0.17.0", Version)
 	}
 }
 
@@ -639,8 +647,8 @@ func TestFeaturesDeclareRPCCluster(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "rpc_cluster") {
 		t.Fatal("FeatureNames() does not carry rpc_cluster")
 	}
-	if Version != "0.29.0" {
-		t.Fatalf("Version = %q, want 0.29.0; rpc_cluster keeps Since 0.18.0", Version)
+	if Version != "0.30.0" {
+		t.Fatalf("Version = %q, want 0.30.0; rpc_cluster keeps Since 0.18.0", Version)
 	}
 }
 
@@ -696,8 +704,8 @@ func TestFeaturesDeclareRealtimeProxy(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "realtime_proxy") {
 		t.Fatal("FeatureNames() does not carry realtime_proxy, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.29.0" {
-		t.Fatalf("Version = %q, want 0.29.0; realtime_proxy keeps Since 0.20.0", Version)
+	if Version != "0.30.0" {
+		t.Fatalf("Version = %q, want 0.30.0; realtime_proxy keeps Since 0.20.0", Version)
 	}
 }
 
@@ -725,8 +733,8 @@ func TestFeaturesDeclareStrataFlags(t *testing.T) {
 			t.Fatalf("FeatureNames() does not carry %s", name)
 		}
 	}
-	if Version != "0.29.0" {
-		t.Fatalf("Version = %q, want 0.29.0", Version)
+	if Version != "0.30.0" {
+		t.Fatalf("Version = %q, want 0.30.0", Version)
 	}
 }
 
@@ -758,8 +766,8 @@ func TestAgentFeaturesDeclaresRuntimeLogFiles(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_log_files") {
 		t.Fatal("FeatureNames() does not carry runtime_log_files, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.29.0" {
-		t.Fatalf("Version = %q, want 0.29.0", Version)
+	if Version != "0.30.0" {
+		t.Fatalf("Version = %q, want 0.30.0", Version)
 	}
 }
 
@@ -872,8 +880,8 @@ func TestFeaturesDeclareInstallScripts(t *testing.T) {
 			if !slices.Contains(FeatureNames(), FeatureInstallScripts) {
 				t.Fatal("FeatureNames() does not carry install_scripts")
 			}
-			if Version != "0.29.0" {
-				t.Fatalf("Version = %q, want 0.29.0", Version)
+			if Version != "0.30.0" {
+				t.Fatalf("Version = %q, want 0.30.0", Version)
 			}
 			return
 		}
@@ -900,4 +908,63 @@ func TestFeaturesDeclareInstallWSLTargets(t *testing.T) {
 		}
 	}
 	t.Fatal("Features does not declare install_wsl_targets")
+}
+
+// TestMirrorFeaturesRegistered pins mirror_serve and mirror_client: their
+// wire literals, their Since (the storage-mirror bump, 0.30.0) and Version.
+func TestMirrorFeaturesRegistered(t *testing.T) {
+	if FeatureMirrorServe != "mirror_serve" || FeatureMirrorClient != "mirror_client" {
+		t.Fatalf("FeatureMirrorServe/FeatureMirrorClient = %q/%q, want the wire literals mirror_serve/mirror_client", FeatureMirrorServe, FeatureMirrorClient)
+	}
+	if sinceStorageMirror != "0.30.0" || Version != "0.30.0" {
+		t.Fatalf("sinceStorageMirror/Version = %q/%q, want 0.30.0", sinceStorageMirror, Version)
+	}
+	for _, name := range []string{FeatureMirrorServe, FeatureMirrorClient} {
+		i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == name })
+		if i < 0 {
+			t.Fatalf("Features does not register %s", name)
+		}
+		if Features[i].Since != "0.30.0" {
+			t.Errorf("%s Since = %q, want 0.30.0", name, Features[i].Since)
+		}
+		if !slices.Contains(FeatureNames(), name) {
+			t.Errorf("FeatureNames() does not carry %s", name)
+		}
+	}
+}
+
+// TestMirrorFeaturesDeclaredOnlyWhenConfigured pins the one conditional part
+// of capabilities.features: mirror_serve rides only while mirror_dir is set
+// (MirrorConfigured), mirror_client only while mirror_client is on
+// (MirrorClientEnabled); every other registry name always rides, in registry
+// order.
+func TestMirrorFeaturesDeclaredOnlyWhenConfigured(t *testing.T) {
+	declared := func(cfg config.Config) []string {
+		t.Helper()
+		var caps struct {
+			Features []string `json:"features"`
+		}
+		if err := json.Unmarshal(capabilitiesJSON(cfg), &caps); err != nil {
+			t.Fatal(err)
+		}
+		return caps.Features
+	}
+	without := func(drop ...string) []string {
+		return slices.DeleteFunc(FeatureNames(), func(n string) bool { return slices.Contains(drop, n) })
+	}
+	serveOnly := config.Config{StorageModelsDir: "/srv/models", MirrorDir: "/srv/mirror"}
+	clientOnly := config.Config{MirrorClient: true}
+	for name, tc := range map[string]struct {
+		cfg  config.Config
+		want []string
+	}{
+		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient)},
+		"serve only":  {serveOnly, without(FeatureMirrorClient)},
+		"client only": {clientOnly, without(FeatureMirrorServe)},
+		"both":        {mirrorBothConfig(), FeatureNames()},
+	} {
+		if got := declared(tc.cfg); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: features = %v, want %v", name, got, tc.want)
+		}
+	}
 }

@@ -565,7 +565,18 @@ import (
 // 0.29.0) and listed in Sample.Install.Targets beside the native target.
 // This is the ONE bump for the whole branch; later commits on it do not bump
 // again.
-const Version = "0.29.0"
+//
+// 0.29.0 -> 0.30.0 is the single bump for the storage mirror. MINOR: the
+// agent gains the optional settings mirror_dir, mirror_allow_internet,
+// mirror_max_bytes and mirror_tool_uv (a storage server's mirror) and
+// mirror_client, mirror_client_port (an AI server's forwarder), file or
+// environment only; the transfer document gains storage.mirror and a
+// top-level mirror section, the report a mirror part. It declares
+// mirror_serve and mirror_client (Since 0.30.0) -- each only while its role
+// is configured -- reports Sample.Mirror and Sample.MirrorClient, and the
+// disk telemetry kind storage_mirror. This is the ONE bump for the whole
+// branch; later commits on it do not bump again.
+const Version = "0.30.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
@@ -797,6 +808,15 @@ type installHook interface {
 	Caps() *sample.InstallCaps
 	PendingInstalledPackages() (*[]sample.InstalledPackage, func())
 	ResendInstalledPackages()
+}
+
+// mirrorHook is the optional mirror: the storage-side serving capabilities
+// and the AI-side client capabilities, each nil while its role is absent.
+// Sample.Mirror and Sample.MirrorClient travel only while their role is also
+// configured (config.MirrorConfigured, config.MirrorClientEnabled).
+type mirrorHook interface {
+	MirrorCaps() *sample.MirrorCaps
+	MirrorClientCaps() *sample.MirrorClientCaps
 }
 
 // transferWaker is the optional interface a poster may implement to deliver
@@ -1118,6 +1138,7 @@ type Agent struct {
 	transfers      transferDriver
 	storage        storageHook
 	install        installHook
+	mirror         mirrorHook
 	transferWake   <-chan json.RawMessage
 	transferPoster transferReportPoster
 	transferSync   runtimeSyncState
@@ -1259,6 +1280,9 @@ type Deps struct {
 	// Install is the copy-target role (nil = absent, e.g. the installer
 	// failed to open its dirs; assign only a proven-non-nil value).
 	Install installHook
+	// Mirror reports the mirror's serving and client capabilities (nil =
+	// absent; assign only a proven-non-nil value).
+	Mirror mirrorHook
 	// InstalledBinaries adds the install ledger's entry points to the
 	// binary inventory (verified before any probe). main sets it exactly when
 	// it sets the local policy's InstalledBinaries: the operator's
@@ -1382,6 +1406,7 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 	a.transfers = d.Transfers
 	a.storage = d.Storage
 	a.install = d.Install
+	a.mirror = d.Mirror
 	a.certReloaders = d.CertReloaders
 	if w, ok := d.Poster.(transferWaker); ok && d.Transfers != nil {
 		a.transferWake = w.TransferUpdates()
@@ -3073,7 +3098,7 @@ func (a *Agent) collectOnce(ctx context.Context) {
 		// binary can do so the gateway can gate agent-only behavior (e.g.
 		// runtime_manager) on name equality instead of guessing from
 		// AgentVersion.
-		Capabilities: capabilitiesJSON(),
+		Capabilities: capabilitiesJSON(a.cfg),
 	}
 	if a.host != nil {
 		cctx, cancel := context.WithTimeout(ctx, collectTimeout)
@@ -3360,6 +3385,14 @@ func (a *Agent) collectOnce(ctx context.Context) {
 	if a.install != nil && a.cfg.InstallConfigured() {
 		s.Install = a.install.Caps()
 		s.InstalledPackages, installedDelivered = a.install.PendingInstalledPackages()
+	}
+	if a.mirror != nil {
+		if a.cfg.MirrorConfigured() {
+			s.Mirror = a.mirror.MirrorCaps()
+		}
+		if a.cfg.MirrorClientEnabled() {
+			s.MirrorClient = a.mirror.MirrorClientCaps()
+		}
 	}
 	ifaceDelivered := func() { /* no interface list is attached, so there is no delivery to record */ }
 	if a.netifCollector != nil && a.ifaces != nil {

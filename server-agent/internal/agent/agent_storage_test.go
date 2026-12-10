@@ -164,3 +164,42 @@ func TestSampleCarriesInstallCapsFromTheInstaller(t *testing.T) {
 		t.Fatal("install caps without a running installer")
 	}
 }
+
+type fakeMirror struct {
+	caps   *sample.MirrorCaps
+	client *sample.MirrorClientCaps
+}
+
+func (f *fakeMirror) MirrorCaps() *sample.MirrorCaps             { return f.caps }
+func (f *fakeMirror) MirrorClientCaps() *sample.MirrorClientCaps { return f.client }
+
+// TestSampleCarriesMirrorCaps pins the mirror blocks of a sample: each comes
+// from the hook only while its role is configured, and a nil hook or nil caps
+// leave them absent.
+func TestSampleCarriesMirrorCaps(t *testing.T) {
+	both := config.Config{Interval: time.Hour, StorageModelsDir: "/srv/m", MirrorDir: "/srv/mirror", MirrorClient: true}
+	full := &fakeMirror{caps: &sample.MirrorCaps{MaxBytes: 7}, client: &sample.MirrorClientCaps{Port: 7480}}
+	for name, tc := range map[string]struct {
+		cfg              config.Config
+		hook             mirrorHook
+		wantServe, wantC bool
+	}{
+		"both configured":    {both, full, true, true},
+		"no hook":            {both, nil, false, false},
+		"nil caps":           {both, &fakeMirror{}, false, false},
+		"serve only":         {config.Config{Interval: time.Hour, StorageModelsDir: "/srv/m", MirrorDir: "/srv/mirror"}, full, true, false},
+		"client only":        {config.Config{Interval: time.Hour, MirrorClient: true}, full, false, true},
+		"neither configured": {config.Config{Interval: time.Hour}, full, false, false},
+	} {
+		poster := &flakyPoster{}
+		a := NewFromDeps(tc.cfg, Deps{Poster: poster, Mirror: tc.hook})
+		a.collectOnce(context.Background())
+		s := poster.samples[0]
+		if got := s.Mirror != nil && s.Mirror.MaxBytes == 7; got != tc.wantServe || (!tc.wantServe && s.Mirror != nil) {
+			t.Errorf("%s: Mirror = %+v, want present %v", name, s.Mirror, tc.wantServe)
+		}
+		if got := s.MirrorClient != nil && s.MirrorClient.Port == 7480; got != tc.wantC || (!tc.wantC && s.MirrorClient != nil) {
+			t.Errorf("%s: MirrorClient = %+v, want present %v", name, s.MirrorClient, tc.wantC)
+		}
+	}
+}

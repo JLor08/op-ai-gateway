@@ -5,6 +5,8 @@ package agent
 
 import (
 	"encoding/json"
+	"op-ai-server-agent/internal/config"
+	"slices"
 )
 
 // Feature is one named capability this agent binary ships. Behavior gates on
@@ -19,7 +21,8 @@ import (
 // is read from the gateway's list and has no entry here.
 //
 // This side of the negotiation only DECLARES: FeatureNames() rides on every
-// telemetry sample as capabilities.features (capabilitiesJSON below). The
+// telemetry sample as capabilities.features (capabilitiesJSON below), less
+// the two mirror features while their role is not configured. The
 // intersection itself is computed where the behavior it gates actually
 // lives -- runtime.Driver.featureActive, against runtime.FeaturesClient's
 // fetch of GET /api/agent/v1/features. internal/runtime cannot import this
@@ -40,6 +43,11 @@ const sinceStorageServers = "0.28.0"
 // sinceInstallPackages is the release that shipped installable packages
 // (descriptors, install scripts, snapshots): the branch's single MINOR bump.
 const sinceInstallPackages = "0.29.0"
+
+// sinceStorageMirror is the release that shipped the storage mirror (serving
+// package indexes from storage servers, the AI-server forwarder): the
+// branch's single MINOR bump.
+const sinceStorageMirror = "0.30.0"
 
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
@@ -520,6 +528,23 @@ var Features = []Feature{
 	//
 	// Since is 0.29.0 (the install-packages branch's single bump).
 	{Name: FeatureInstallWSLTargets, Since: sinceInstallPackages},
+	// mirror_serve: this storage server serves the mirror -- the document's
+	// storage.mirror section, /v1/mirror/ on the storage listener, prefill
+	// runs, fills and cache deletes -- and reports Sample.Mirror. Unlike the
+	// entries above it is declared only while the operator configured it
+	// (mirror_dir, config.MirrorConfigured): the gateway offers mirror
+	// sources only to a server that declares it.
+	//
+	// Since is 0.30.0 (the storage-mirror branch's single bump).
+	{Name: FeatureMirrorServe, Since: sinceStorageMirror},
+	// mirror_client: this agent runs the mirror forwarder and the generated
+	// client config for the document's top-level mirror section, and reports
+	// Sample.MirrorClient. Declared only while the operator opted in
+	// (mirror_client, config.MirrorClientEnabled): the gateway pushes a
+	// mirror section only to an agent that declares it.
+	//
+	// Since is 0.30.0 (the storage-mirror branch's single bump).
+	{Name: FeatureMirrorClient, Since: sinceStorageMirror},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -579,6 +604,14 @@ const FeatureInstallScripts = "install_scripts"
 // Sample.Install.Targets.
 const FeatureInstallWSLTargets = "install_wsl_targets"
 
+// FeatureMirrorServe names the mirror_serve feature (see its registry entry):
+// declared only while config.MirrorConfigured.
+const FeatureMirrorServe = "mirror_serve"
+
+// FeatureMirrorClient names the mirror_client feature (see its registry
+// entry): declared only while config.MirrorClientEnabled.
+const FeatureMirrorClient = "mirror_client"
+
 // FeatureStorageTarget names the storage_target feature (see its registry entry).
 const FeatureStorageTarget = "storage_target"
 
@@ -595,12 +628,23 @@ func FeatureNames() []string {
 	return names
 }
 
-// capabilitiesTemplate holds the capabilities object's bytes, marshaled
-// ONCE at package initialization: Features is a compile-time registry, so
-// the bytes are identical for the whole process lifetime and there is
+// declaredFeatureNames is FeatureNames without the features whose role is
+// not configured: mirror_serve without the serve role, mirror_client without
+// the client role. Every other registry entry is declared unconditionally.
+func declaredFeatureNames(serve, client bool) []string {
+	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
+		return (name == FeatureMirrorServe && !serve) || (name == FeatureMirrorClient && !client)
+	})
+}
+
+// capabilitiesTemplates holds the capabilities object's bytes, marshaled
+// ONCE at package initialization: Features is a compile-time registry and
+// the only per-host part is which of the two conditional mirror features are
+// declared, so there is one template per combination (index
+// capabilitiesIndex), each identical for the whole process lifetime, and
 // nothing per-sample about them.
 //
-// It carries ONLY the declared feature names. The agent version is NOT
+// Each carries ONLY the declared feature names. The agent version is NOT
 // repeated here: it already rides on every sample as the top-level
 // agent_version field (sample.Sample.AgentVersion), which is what the
 // gateway persists (routing.ServerTelemetry.AgentVersion) and what the
@@ -651,12 +695,30 @@ func FeatureNames() []string {
 // edit that ever makes this payload unmarshalable (a channel, a func, a
 // NaN float) fails immediately, loudly, and identically everywhere,
 // instead of rotting as a branch nothing can reach.
-var capabilitiesTemplate = mustMarshalCapabilities()
+var capabilitiesTemplates = func() (t [4]json.RawMessage) {
+	for i := range t {
+		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0))
+	}
+	return t
+}()
 
-func mustMarshalCapabilities() json.RawMessage {
+// capabilitiesIndex is the capabilitiesTemplates index of cfg: bit 0 the
+// mirror serve role, bit 1 the mirror client role.
+func capabilitiesIndex(cfg config.Config) int {
+	i := 0
+	if cfg.MirrorConfigured() {
+		i |= 1
+	}
+	if cfg.MirrorClientEnabled() {
+		i |= 2
+	}
+	return i
+}
+
+func mustMarshalCapabilities(names []string) json.RawMessage {
 	raw, err := json.Marshal(struct {
 		Features []string `json:"features"`
-	}{Features: FeatureNames()})
+	}{Features: names})
 	if err != nil {
 		panic("agent: marshal capabilities: " + err.Error())
 	}
@@ -664,15 +726,17 @@ func mustMarshalCapabilities() json.RawMessage {
 }
 
 // capabilitiesJSON returns the capabilities object for one telemetry
-// sample: a FRESH copy of capabilitiesTemplate on every call, never the
-// package-level slice itself. json.RawMessage is a []byte, and the same
+// sample of an agent configured as cfg: a FRESH copy of cfg's
+// capabilitiesTemplates entry on every call, never the package-level slice
+// itself. json.RawMessage is a []byte, and the same
 // reasoning sample.EmptyCapabilities records applies here -- a caller that
 // ever wrote through a Sample.Capabilities value would otherwise corrupt
 // the template for every later sample in the process. Copying ~30 bytes is
 // far cheaper than the marshal it replaces, so nothing is lost by keeping
 // the aliasing bug impossible rather than merely unlikely.
-func capabilitiesJSON() json.RawMessage {
-	out := make(json.RawMessage, len(capabilitiesTemplate))
-	copy(out, capabilitiesTemplate)
+func capabilitiesJSON(cfg config.Config) json.RawMessage {
+	tmpl := capabilitiesTemplates[capabilitiesIndex(cfg)]
+	out := make(json.RawMessage, len(tmpl))
+	copy(out, tmpl)
 	return out
 }
