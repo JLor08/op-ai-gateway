@@ -94,19 +94,13 @@ func streamBody(w http.ResponseWriter, s Stream) {
 			failStream(w, sent, err)
 			return
 		}
-		out := total
-		if err == nil && total > 0 {
-			out = total - 1 // hold the last byte until the stream ends cleanly
-		}
+		out := writableLen(total, err)
 		if !sent && (out > 0 || err != nil) {
 			w.WriteHeader(http.StatusOK)
 			sent = true
 		}
-		if out > 0 {
-			if _, werr := w.Write(buf[:out]); werr != nil {
-				return // the client left
-			}
-			_ = rc.Flush()
+		if !writeChunk(w, rc, buf[:out]) {
+			return // the client left
 		}
 		if err != nil { // io.EOF: everything was written
 			return
@@ -116,6 +110,29 @@ func streamBody(w http.ResponseWriter, s Stream) {
 			buf[0] = buf[total-1]
 		}
 	}
+}
+
+// writableLen is how many of the total buffered bytes may be written now:
+// all of them at a clean end of stream, otherwise all but the last, which is
+// held back until the stream ends cleanly.
+func writableLen(total int, err error) int {
+	if err == nil && total > 0 {
+		return total - 1
+	}
+	return total
+}
+
+// writeChunk writes chunk and flushes it. An empty chunk is a no-op. It
+// reports false when the client has gone away.
+func writeChunk(w http.ResponseWriter, rc *http.ResponseController, chunk []byte) bool {
+	if len(chunk) == 0 {
+		return true
+	}
+	if _, err := w.Write(chunk); err != nil {
+		return false
+	}
+	_ = rc.Flush()
+	return true
 }
 
 // failStream reports a stream error: an answer when nothing was sent yet,

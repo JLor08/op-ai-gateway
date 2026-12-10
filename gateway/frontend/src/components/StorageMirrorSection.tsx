@@ -180,6 +180,297 @@ function useMirrorList<T>(
   }, [enabled, fetchList, setList, setListError, t]);
 }
 
+type Setter<T> = (value: T) => void;
+
+function MirrorStatusAlerts({
+  t,
+  mirror,
+  error,
+  listError,
+}: Readonly<{ t: Translation; mirror: StorageMirror; error: string; listError: string }>) {
+  const agent = mirror.agent;
+  return (
+    <>
+      {error && <Alert severity="error">{error}</Alert>}
+      {listError && <Alert severity="error">{listError}</Alert>}
+      {!agent.declared && <Alert severity="info">{t.mirrorStorageNotDeclared}</Alert>}
+      {agent.declared && !agent.listening && (
+        <Alert severity="warning">{t.mirrorStorageNotListening}</Alert>
+      )}
+      {agent.reported && keepStoreFull(mirror) && (
+        <Alert severity="warning" data-testid="storage-mirror-full">
+          {t.mirrorStorageFull}
+        </Alert>
+      )}
+    </>
+  );
+}
+
+function MirrorEditor({
+  t,
+  edit,
+  setEdit,
+  editError,
+  allSources,
+  busy,
+  onSave,
+}: Readonly<{
+  t: Translation;
+  edit: Edit;
+  setEdit: Setter<Edit | null>;
+  editError: string;
+  allSources: MirrorSource[];
+  busy: boolean;
+  onSave: () => void;
+}>) {
+  const editRow = (i: number, patch: Partial<EditSource>) => {
+    setEdit({ ...edit, sources: edit.sources.map((s, k) => (k === i ? { ...s, ...patch } : s)) });
+  };
+  const unserved = allSources.filter((s) => !edit.sources.some((e) => e.sourceId === s.id));
+  return (
+    <Stack spacing={2} data-testid="storage-mirror-editor">
+      {editError && <Alert severity="error">{editError}</Alert>}
+      <FormControlLabel
+        control={
+          <Checkbox
+            checked={edit.internet}
+            onChange={(e) => setEdit({ ...edit, internet: e.target.checked })}
+          />
+        }
+        label={t.mirrorStorageInternet}
+      />
+      <Stack direction="row" spacing={2}>
+        <SelectField
+          id="storage-mirror-retention"
+          label={t.mirrorStorageRetention}
+          value={edit.retention}
+          onChange={(e) => setEdit({ ...edit, retention: e.target.value })}
+          sx={{ minWidth: 200 }}
+        >
+          <option value="keep">{t.mirrorRetentionKeep}</option>
+          <option value="lru">{t.mirrorRetentionLru}</option>
+        </SelectField>
+        <Field
+          id="storage-mirror-max"
+          label={t.mirrorStorageLimitGiB}
+          type="number"
+          value={edit.maxGiB}
+          onChange={(e) => setEdit({ ...edit, maxGiB: e.target.value, maxEdited: true })}
+        />
+      </Stack>
+      <Typography variant="subtitle2">{t.mirrorStorageServedSources}</Typography>
+      {edit.sources.map((s, i) => (
+        <Stack key={s.sourceId} direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+          <Typography sx={{ minWidth: 160 }}>{s.name}</Typography>
+          <Field
+            id={`storage-mirror-priority-${s.sourceId}`}
+            label={t.mirrorColPriority}
+            type="number"
+            value={s.priority}
+            onChange={(e) => editRow(i, { priority: e.target.value })}
+          />
+          <Field
+            id={`storage-mirror-credential-${s.sourceId}`}
+            label={t.mirrorColCredentialEnv}
+            placeholder="OP_MIRROR_CRED_…"
+            value={s.credentialEnv}
+            onChange={(e) => editRow(i, { credentialEnv: e.target.value })}
+          />
+          <IconAction
+            label={t.mirrorRemove(s.name)}
+            icon={<CloseIcon fontSize="small" />}
+            onClick={() => setEdit({ ...edit, sources: edit.sources.filter((_, k) => k !== i) })}
+          />
+        </Stack>
+      ))}
+      {unserved.length > 0 && (
+        <SelectField
+          id="storage-mirror-add-source"
+          label={t.mirrorStorageAddSource}
+          value=""
+          onChange={(e) => {
+            const src = allSources.find((x) => x.id === e.target.value);
+            if (src) {
+              setEdit({
+                ...edit,
+                sources: [
+                  ...edit.sources,
+                  { sourceId: src.id, name: src.name, priority: '0', credentialEnv: '' },
+                ],
+              });
+            }
+          }}
+        >
+          {unserved.map((s) => (
+            <option key={s.id} value={s.id}>
+              {`${s.name} (${s.type})`}
+            </option>
+          ))}
+        </SelectField>
+      )}
+      <Stack direction="row" spacing={1}>
+        <Button variant="contained" onClick={() => onSave()} disabled={busy}>
+          {t.mirrorSave}
+        </Button>
+        <Button color="secondary" onClick={() => setEdit(null)}>
+          {t.cancel}
+        </Button>
+      </Stack>
+    </Stack>
+  );
+}
+
+function MirrorSettings({ t, mirror }: Readonly<{ t: Translation; mirror: StorageMirror }>) {
+  const agent = mirror.agent;
+  const localOff = agent.reported && !agent.local_internet;
+  const used = agent.used_bytes;
+  const cap = effectiveCap(mirror);
+  return (
+    <Stack spacing={1} data-testid="storage-mirror-settings">
+      <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+        <Typography variant="body2">{t.mirrorStorageInternet}:</Typography>
+        <StatusChip
+          status={mirror.effective_internet ? 'active' : 'standby'}
+          label={mirror.effective_internet ? t.mirrorOn : t.mirrorOff}
+        />
+        {mirror.internet && !mirror.effective_internet && !localOff && (
+          <Typography variant="body2" color="text.secondary">
+            {t.mirrorStoragePortalOn}
+          </Typography>
+        )}
+        {localOff && <StatusChip status="watch" label={t.mirrorStorageLocalSwitchOff} />}
+      </Stack>
+      <Typography variant="body2">
+        {t.mirrorStorageRetention}:{' '}
+        {mirror.retention === 'lru' ? t.mirrorRetentionLru : t.mirrorRetentionKeep}
+        {' · '}
+        {mirror.max_bytes > 0 ? formatBytes(mirror.max_bytes) : t.mirrorNoLimit}
+        {agent.local_max_bytes > 0 &&
+          ` · ${t.mirrorStorageLocalLimit(formatBytes(agent.local_max_bytes))}`}
+      </Typography>
+      {agent.reported && (
+        <Typography variant="body2" data-testid="storage-mirror-used">
+          {cap > 0
+            ? t.mirrorStorageUsedOf(formatBytes(used), formatBytes(cap))
+            : t.mirrorStorageUsed(formatBytes(used))}
+        </Typography>
+      )}
+    </Stack>
+  );
+}
+
+function MirrorSourcesTable({
+  t,
+  rows,
+  canManage,
+  onDelete,
+}: Readonly<{
+  t: Translation;
+  rows: UsageRow[];
+  canManage: boolean;
+  onDelete: (source: string) => void;
+}>) {
+  if (rows.length === 0) {
+    return <Typography color="text.secondary">{t.mirrorStorageNoSources}</Typography>;
+  }
+  return (
+    <Table size="small" aria-label={t.mirrorStorageServedSources}>
+      <TableHead>
+        <TableRow>
+          <TableCell>{t.mirrorColName}</TableCell>
+          <TableCell>{t.mirrorColType}</TableCell>
+          <TableCell>{t.mirrorColPriority}</TableCell>
+          <TableCell>{t.mirrorColCredentialEnv}</TableCell>
+          <TableCell>{t.mirrorColEntries}</TableCell>
+          <TableCell>{t.mirrorColBytes}</TableCell>
+          <TableCell>{t.mirrorColPrefillBytes}</TableCell>
+          {canManage && <TableCell align="right">{t.tableActions}</TableCell>}
+        </TableRow>
+      </TableHead>
+      <TableBody>
+        {rows.map((r) => (
+          <TableRow key={r.source}>
+            <TableCell>
+              {r.source}
+              {!r.served && (
+                <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                  {t.mirrorStorageNotServed}
+                </Typography>
+              )}
+            </TableCell>
+            <TableCell>{r.served?.type ?? '-'}</TableCell>
+            <TableCell>{r.served ? r.served.priority : '-'}</TableCell>
+            <TableCell>{r.served?.credential_env || '-'}</TableCell>
+            <TableCell>{r.entries}</TableCell>
+            <TableCell>{formatBytes(r.bytes)}</TableCell>
+            <TableCell>{formatBytes(r.prefillBytes)}</TableCell>
+            {canManage && (
+              <TableCell align="right">
+                <IconAction
+                  label={t.mirrorCacheDelete(r.source)}
+                  icon={<DeleteSweepIcon fontSize="small" />}
+                  onClick={() => onDelete(r.source)}
+                />
+              </TableCell>
+            )}
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
+  );
+}
+
+function MirrorPendingPanel({
+  t,
+  title,
+  error,
+}: Readonly<{ t: Translation; title: string; error: string }>) {
+  return (
+    <Panel titleId="storage-mirror-heading" title={title}>
+      {error ? <Alert severity="error">{error}</Alert> : <Typography>{t.mirrorLoading}</Typography>}
+    </Panel>
+  );
+}
+
+function MirrorLastDelete({
+  t,
+  lastDelete,
+}: Readonly<{ t: Translation; lastDelete: MirrorCacheDelete | null }>) {
+  if (!lastDelete) return null;
+  return (
+    <Alert severity="info" data-testid="storage-mirror-last-delete">
+      {t.mirrorCacheDeleteStatus(
+        lastDelete.source,
+        lastDelete.prefix,
+        mirrorStateLabel(lastDelete.state, t),
+      )}
+    </Alert>
+  );
+}
+
+function MirrorPrefillPanels({
+  t,
+  api,
+  profiles,
+}: Readonly<{ t: Translation; api: StorageMirrorApi; profiles: MirrorProfile[] }>) {
+  return (
+    <>
+      {profiles.map((p) => (
+        <MirrorPrefillPanel
+          key={`prefill-${p.id}`}
+          t={t}
+          api={api}
+          profileId={p.id}
+          profileName={p.name}
+          entries={p.prefill}
+          revision={p.updated_at}
+          limit={1}
+        />
+      ))}
+    </>
+  );
+}
+
 export function StorageMirrorSection({
   t,
   api,
@@ -252,33 +543,12 @@ export function StorageMirrorSection({
   };
 
   if (!mirror) {
-    return (
-      <Panel titleId="storage-mirror-heading" title={t.mirrorStorageTitle(server.name)}>
-        {error ? (
-          <Alert severity="error">{error}</Alert>
-        ) : (
-          <Typography>{t.mirrorLoading}</Typography>
-        )}
-      </Panel>
-    );
+    return <MirrorPendingPanel t={t} title={t.mirrorStorageTitle(server.name)} error={error} />;
   }
 
-  const agent = mirror.agent;
-  const localOff = agent.reported && !agent.local_internet;
   const servedIds = new Set(mirror.sources.map((s) => s.source_id));
   const prefillProfiles = profiles.filter((p) => p.sources.some((s) => servedIds.has(s.source_id)));
   const rows = usageRows(mirror);
-  // The agent's total counts a blob shared by two sources once, as the cap
-  // does; the per-source rows count it per source.
-  const used = agent.used_bytes;
-  const cap = effectiveCap(mirror);
-  const editRow = (i: number, patch: Partial<EditSource>) => {
-    if (!edit) return;
-    setEdit({ ...edit, sources: edit.sources.map((s, k) => (k === i ? { ...s, ...patch } : s)) });
-  };
-  const unserved = edit
-    ? allSources.filter((s) => !edit.sources.some((e) => e.sourceId === s.id))
-    : [];
 
   return (
     <Panel
@@ -300,221 +570,32 @@ export function StorageMirrorSection({
       }
     >
       <Stack spacing={2}>
-        {error && <Alert severity="error">{error}</Alert>}
-        {listError && <Alert severity="error">{listError}</Alert>}
-        {!agent.declared && <Alert severity="info">{t.mirrorStorageNotDeclared}</Alert>}
-        {agent.declared && !agent.listening && (
-          <Alert severity="warning">{t.mirrorStorageNotListening}</Alert>
-        )}
-        {agent.reported && keepStoreFull(mirror) && (
-          <Alert severity="warning" data-testid="storage-mirror-full">
-            {t.mirrorStorageFull}
-          </Alert>
-        )}
-
+        <MirrorStatusAlerts t={t} mirror={mirror} error={error} listError={listError} />
         {edit ? (
-          <Stack spacing={2} data-testid="storage-mirror-editor">
-            {editError && <Alert severity="error">{editError}</Alert>}
-            <FormControlLabel
-              control={
-                <Checkbox
-                  checked={edit.internet}
-                  onChange={(e) => setEdit({ ...edit, internet: e.target.checked })}
-                />
-              }
-              label={t.mirrorStorageInternet}
-            />
-            <Stack direction="row" spacing={2}>
-              <SelectField
-                id="storage-mirror-retention"
-                label={t.mirrorStorageRetention}
-                value={edit.retention}
-                onChange={(e) => setEdit({ ...edit, retention: e.target.value })}
-                sx={{ minWidth: 200 }}
-              >
-                <option value="keep">{t.mirrorRetentionKeep}</option>
-                <option value="lru">{t.mirrorRetentionLru}</option>
-              </SelectField>
-              <Field
-                id="storage-mirror-max"
-                label={t.mirrorStorageLimitGiB}
-                type="number"
-                value={edit.maxGiB}
-                onChange={(e) => setEdit({ ...edit, maxGiB: e.target.value, maxEdited: true })}
-              />
-            </Stack>
-            <Typography variant="subtitle2">{t.mirrorStorageServedSources}</Typography>
-            {edit.sources.map((s, i) => (
-              <Stack key={s.sourceId} direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-                <Typography sx={{ minWidth: 160 }}>{s.name}</Typography>
-                <Field
-                  id={`storage-mirror-priority-${s.sourceId}`}
-                  label={t.mirrorColPriority}
-                  type="number"
-                  value={s.priority}
-                  onChange={(e) => editRow(i, { priority: e.target.value })}
-                />
-                <Field
-                  id={`storage-mirror-credential-${s.sourceId}`}
-                  label={t.mirrorColCredentialEnv}
-                  placeholder="OP_MIRROR_CRED_…"
-                  value={s.credentialEnv}
-                  onChange={(e) => editRow(i, { credentialEnv: e.target.value })}
-                />
-                <IconAction
-                  label={t.mirrorRemove(s.name)}
-                  icon={<CloseIcon fontSize="small" />}
-                  onClick={() =>
-                    setEdit({ ...edit, sources: edit.sources.filter((_, k) => k !== i) })
-                  }
-                />
-              </Stack>
-            ))}
-            {unserved.length > 0 && (
-              <SelectField
-                id="storage-mirror-add-source"
-                label={t.mirrorStorageAddSource}
-                value=""
-                onChange={(e) => {
-                  const src = allSources.find((x) => x.id === e.target.value);
-                  if (src) {
-                    setEdit({
-                      ...edit,
-                      sources: [
-                        ...edit.sources,
-                        { sourceId: src.id, name: src.name, priority: '0', credentialEnv: '' },
-                      ],
-                    });
-                  }
-                }}
-              >
-                {unserved.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {`${s.name} (${s.type})`}
-                  </option>
-                ))}
-              </SelectField>
-            )}
-            <Stack direction="row" spacing={1}>
-              <Button variant="contained" onClick={() => void save()} disabled={busy}>
-                {t.mirrorSave}
-              </Button>
-              <Button color="secondary" onClick={() => setEdit(null)}>
-                {t.cancel}
-              </Button>
-            </Stack>
-          </Stack>
+          <MirrorEditor
+            t={t}
+            edit={edit}
+            setEdit={setEdit}
+            editError={editError}
+            allSources={allSources}
+            busy={busy}
+            onSave={() => void save()}
+          />
         ) : (
-          <Stack spacing={1} data-testid="storage-mirror-settings">
-            <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-              <Typography variant="body2">{t.mirrorStorageInternet}:</Typography>
-              <StatusChip
-                status={mirror.effective_internet ? 'active' : 'standby'}
-                label={mirror.effective_internet ? t.mirrorOn : t.mirrorOff}
-              />
-              {mirror.internet && !mirror.effective_internet && !localOff && (
-                <Typography variant="body2" color="text.secondary">
-                  {t.mirrorStoragePortalOn}
-                </Typography>
-              )}
-              {localOff && <StatusChip status="watch" label={t.mirrorStorageLocalSwitchOff} />}
-            </Stack>
-            <Typography variant="body2">
-              {t.mirrorStorageRetention}:{' '}
-              {mirror.retention === 'lru' ? t.mirrorRetentionLru : t.mirrorRetentionKeep}
-              {' · '}
-              {mirror.max_bytes > 0 ? formatBytes(mirror.max_bytes) : t.mirrorNoLimit}
-              {agent.local_max_bytes > 0 &&
-                ` · ${t.mirrorStorageLocalLimit(formatBytes(agent.local_max_bytes))}`}
-            </Typography>
-            {agent.reported && (
-              <Typography variant="body2" data-testid="storage-mirror-used">
-                {cap > 0
-                  ? t.mirrorStorageUsedOf(formatBytes(used), formatBytes(cap))
-                  : t.mirrorStorageUsed(formatBytes(used))}
-              </Typography>
-            )}
-          </Stack>
+          <MirrorSettings t={t} mirror={mirror} />
         )}
 
-        {lastDelete && (
-          <Alert severity="info" data-testid="storage-mirror-last-delete">
-            {t.mirrorCacheDeleteStatus(
-              lastDelete.source,
-              lastDelete.prefix,
-              mirrorStateLabel(lastDelete.state, t),
-            )}
-          </Alert>
-        )}
-
-        {rows.length === 0 ? (
-          <Typography color="text.secondary">{t.mirrorStorageNoSources}</Typography>
-        ) : (
-          <Table size="small" aria-label={t.mirrorStorageServedSources}>
-            <TableHead>
-              <TableRow>
-                <TableCell>{t.mirrorColName}</TableCell>
-                <TableCell>{t.mirrorColType}</TableCell>
-                <TableCell>{t.mirrorColPriority}</TableCell>
-                <TableCell>{t.mirrorColCredentialEnv}</TableCell>
-                <TableCell>{t.mirrorColEntries}</TableCell>
-                <TableCell>{t.mirrorColBytes}</TableCell>
-                <TableCell>{t.mirrorColPrefillBytes}</TableCell>
-                {canManage && <TableCell align="right">{t.tableActions}</TableCell>}
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {rows.map((r) => (
-                <TableRow key={r.source}>
-                  <TableCell>
-                    {r.source}
-                    {!r.served && (
-                      <Typography
-                        variant="caption"
-                        color="text.secondary"
-                        sx={{ display: 'block' }}
-                      >
-                        {t.mirrorStorageNotServed}
-                      </Typography>
-                    )}
-                  </TableCell>
-                  <TableCell>{r.served?.type ?? '-'}</TableCell>
-                  <TableCell>{r.served ? r.served.priority : '-'}</TableCell>
-                  <TableCell>{r.served?.credential_env || '-'}</TableCell>
-                  <TableCell>{r.entries}</TableCell>
-                  <TableCell>{formatBytes(r.bytes)}</TableCell>
-                  <TableCell>{formatBytes(r.prefillBytes)}</TableCell>
-                  {canManage && (
-                    <TableCell align="right">
-                      <IconAction
-                        label={t.mirrorCacheDelete(r.source)}
-                        icon={<DeleteSweepIcon fontSize="small" />}
-                        onClick={() => {
-                          setPrefix('');
-                          setDeleting(r.source);
-                        }}
-                      />
-                    </TableCell>
-                  )}
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        )}
-
-        {canManage &&
-          prefillProfiles.map((p) => (
-            <MirrorPrefillPanel
-              key={`prefill-${p.id}`}
-              t={t}
-              api={api}
-              profileId={p.id}
-              profileName={p.name}
-              entries={p.prefill}
-              revision={p.updated_at}
-              limit={1}
-            />
-          ))}
+        <MirrorLastDelete t={t} lastDelete={lastDelete} />
+        <MirrorSourcesTable
+          t={t}
+          rows={rows}
+          canManage={canManage}
+          onDelete={(source) => {
+            setPrefix('');
+            setDeleting(source);
+          }}
+        />
+        {canManage && <MirrorPrefillPanels t={t} api={api} profiles={prefillProfiles} />}
       </Stack>
 
       <ConfirmDialog
