@@ -93,14 +93,15 @@ function useCacheListing(api: MirrorCacheApi, serverId: string, t: Translation) 
       };
       try {
         let current = await api.requestMirrorCacheListing(serverId, query);
-        for (let polls = 0; current.state === 'pending'; polls++) {
+        for (let polls = 0; polls < MAX_POLLS && current.state === 'pending'; polls++) {
           // No request starts after an abort (a superseded or unmounted run).
           if (signal.aborted) return;
-          if (polls >= MAX_POLLS) return finish({ timedOut: true });
           await sleep(POLL_INTERVAL_MS, signal);
           if (signal.aborted) return;
           current = await api.getMirrorCacheListing(serverId, current.id);
         }
+        if (signal.aborted) return;
+        if (current.state === 'pending') return finish({ timedOut: true });
         finish({ listing: current });
       } catch (err) {
         finish({ error: formatPortalError(err, t) });
@@ -127,7 +128,7 @@ function useCachePages(load: (query: ListingQuery) => Promise<void>) {
   const page = (nextCursors: string[]) => {
     if (!applied) return;
     setCursors(nextCursors);
-    void load({ ...applied, after: nextCursors[nextCursors.length - 1] ?? '' });
+    void load({ ...applied, after: nextCursors.at(-1) ?? '' });
   };
 
   return { applied, cursors, show, page };

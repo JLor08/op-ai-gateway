@@ -140,14 +140,7 @@ func (h *handler) open(r *http.Request, key, upstream string) (mirror.Stream, er
 		return h.env.Cache.ArtifactUnverified(r.Context(), h.env.Source, key, upstream, h.env.Origin)
 	}
 	for attempt := 0; ; attempt++ {
-		s, err := h.env.Cache.ArtifactChecked(r.Context(), h.env.Source, key, upstream, mirror.Check{SHA256: want}, h.env.Origin)
-		if err == nil {
-			// A verified hit is served without a comparison by the cache.
-			if e, ok := mirror.StreamEntry(s); ok && e.SHA256 != want {
-				_ = s.Close()
-				err = mirror.ErrUnverifiedMismatch
-			}
-		}
+		s, err := h.openChecked(r, key, upstream, want)
 		if !errors.Is(err, mirror.ErrUnverifiedMismatch) {
 			return s, err
 		}
@@ -158,6 +151,20 @@ func (h *handler) open(r *http.Request, key, upstream string) (mirror.Stream, er
 			return nil, err
 		}
 	}
+}
+
+// openChecked opens key checked against want. A verified hit is served
+// without a comparison by the cache, so its hash is compared here.
+func (h *handler) openChecked(r *http.Request, key, upstream, want string) (mirror.Stream, error) {
+	s, err := h.env.Cache.ArtifactChecked(r.Context(), h.env.Source, key, upstream, mirror.Check{SHA256: want}, h.env.Origin)
+	if err != nil {
+		return s, err
+	}
+	if e, ok := mirror.StreamEntry(s); ok && e.SHA256 != want {
+		_ = s.Close()
+		return s, mirror.ErrUnverifiedMismatch
+	}
+	return s, nil
 }
 
 // expectedHash is v lower-cased when it is a SHA-256 in hex, else "".

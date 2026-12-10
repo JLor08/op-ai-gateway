@@ -395,6 +395,6 @@ describe('MirrorCacheBrowser', () => {
     cleanup();
     const calls = api.getMirrorCacheListing.mock.calls.length;
     await tick(5000);
-    expect(api.getMirrorCacheListing.mock.calls.length).toBe(calls);
+    expect(api.getMirrorCacheListing.mock.calls).toHaveLength(calls);
   });
 });

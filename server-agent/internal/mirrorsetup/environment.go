@@ -115,22 +115,9 @@ func operatorSetting(content string) (string, bool) {
 // in the state, then replace the file.
 func (s *setup) writeEnvironment(st *state, f flags) error {
 	dst := s.abs(environmentPath)
-	fi, err := os.Lstat(dst)
-	var old []byte
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
+	fi, old, ok, err := s.readEnvironment(dst)
+	if err != nil || !ok {
 		return err
-	case fi.Mode()&os.ModeSymlink != 0:
-		s.say("warning: %s is a symlink; not changed", environmentPath)
-		return nil
-	case !fi.Mode().IsRegular():
-		s.say("warning: %s is not a regular file; not changed", environmentPath)
-		return nil
-	default:
-		if old, err = os.ReadFile(dst); err != nil {
-			return err
-		}
 	}
 	rest, found := stripBlock(string(old))
 	if !found && loneMarker(rest) {
@@ -167,6 +154,27 @@ func (s *setup) writeEnvironment(st *state, f flags) error {
 	}
 	s.say("wrote %s", environmentPath)
 	return nil
+}
+
+// readEnvironment reads the file at dst (nil info and content when it does
+// not exist). ok is false, with a warning said, when the file is a link or
+// not a regular file and must be left alone.
+func (s *setup) readEnvironment(dst string) (fi os.FileInfo, old []byte, ok bool, err error) {
+	fi, err = os.Lstat(dst)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil, true, nil
+	case err != nil:
+		return nil, nil, false, err
+	case fi.Mode()&os.ModeSymlink != 0:
+		s.say("warning: %s is a symlink; not changed", environmentPath)
+		return fi, nil, false, nil
+	case !fi.Mode().IsRegular():
+		s.say("warning: %s is not a regular file; not changed", environmentPath)
+		return fi, nil, false, nil
+	}
+	old, err = os.ReadFile(dst)
+	return fi, old, err == nil, err
 }
 
 // copyFile copies src to a new root-only file dst.

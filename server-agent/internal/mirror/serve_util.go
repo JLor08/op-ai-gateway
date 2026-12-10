@@ -22,6 +22,8 @@ var ErrIntegrityUnknown = errors.New("mirror: no published hash for the artifact
 const (
 	// headerContentType is the response header naming the body's media type.
 	headerContentType = "Content-Type"
+	// headerContentRange is the response header naming the served byte range.
+	headerContentRange = "Content-Range"
 	// HeaderMirror carries mirror-level facts about an answer.
 	HeaderMirror = "X-OP-Mirror"
 	// MissOffline is the HeaderMirror value of a miss with internet off;
@@ -127,7 +129,7 @@ func resumeRange(r *http.Request, size int64) (int64, bool) {
 func serveTailRange(w http.ResponseWriter, t *tailStream, start int64) {
 	if start >= t.size {
 		w.Header().Del("Content-Length")
-		w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(t.size, 10))
+		w.Header().Set(headerContentRange, "bytes */"+strconv.FormatInt(t.size, 10))
 		http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
@@ -140,7 +142,7 @@ func serveTailRange(w http.ResponseWriter, t *tailStream, start int64) {
 		failStream(w, false, err)
 		return
 	}
-	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, t.size-1, t.size))
+	w.Header().Set(headerContentRange, fmt.Sprintf("bytes %d-%d/%d", start, t.size-1, t.size))
 	w.Header().Set("Content-Length", strconv.FormatInt(t.size-start, 10))
 	streamBody(w, t, http.StatusPartialContent)
 }
@@ -209,7 +211,7 @@ func failStream(w http.ResponseWriter, sent bool, err error) {
 	}
 	w.Header().Del(headerContentType)
 	w.Header().Del("Content-Length")
-	w.Header().Del("Content-Range")
+	w.Header().Del(headerContentRange)
 	WriteError(w, err)
 }
 
