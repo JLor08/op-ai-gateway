@@ -401,6 +401,16 @@ function baseServerListApi(): ServerListApi {
     deleteInstalledPackage: vi.fn(),
     listCopyTargets: vi.fn(async () => []),
     createCopyJobs: vi.fn(async () => []),
+    getStorageMirror: vi.fn(),
+    putStorageMirror: vi.fn(),
+    deleteStorageMirrorCache: vi.fn(),
+    listMirrorSources: vi.fn(async () => []),
+    listMirrorProfiles: vi.fn(async () => []),
+    listMirrorPrefillRuns: vi.fn(async () => []),
+    startMirrorPrefill: vi.fn(),
+    getServerMirror: vi.fn(),
+    putServerMirror: vi.fn(),
+    rotateServerMirrorKey: vi.fn(),
     serverAvailability: vi.fn(async () => ({ points: [], from: '', to: '' })),
     serverHardware: vi.fn(async () => ({ available: false })),
     serverPerfHistory: vi.fn(async () => ({ points: [], from: '', to: '' })),
@@ -3863,6 +3873,63 @@ describe('ServerList copy jobs action', () => {
     renderIn('ai', [storageOnly]);
     await screen.findByText('Server stor');
     expect(screen.queryByRole('button', { name: t.serverActionCopyJobs })).toBeNull();
+  });
+});
+
+describe('ServerList mirror action', () => {
+  const aiServer = makeServer('ai1', 'healthy');
+  const dual = { ...makeServer('dual', 'healthy'), roles: ['ai' as const, 'storage' as const] };
+
+  function renderIn(section: 'ai' | 'storage', servers: PortalServer[], over = {}) {
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      listStorageServers: vi.fn(async () => ({ data: servers })),
+      ...over,
+    };
+    render(
+      <ToastProvider>
+        <ServerList
+          t={t}
+          api={fakeApi}
+          servers={section === 'ai' ? servers : []}
+          setServers={vi.fn()}
+          role="admin"
+          section={section}
+        />
+      </ToastProvider>,
+    );
+    return fakeApi;
+  }
+
+  it('opens the storage mirror of a storage server from the storage section', async () => {
+    const fakeApi = renderIn('storage', [dual], {
+      getStorageMirror: vi.fn(async () => {
+        throw new PortalApiError(404, 'server.not_found', 'gone');
+      }),
+    });
+    const actions = await screen.findAllByRole('button', { name: t.mirrorServerAction });
+    expect(actions).toHaveLength(1);
+    fireEvent.click(actions[0]);
+    expect(
+      await screen.findByRole('heading', { name: t.mirrorStorageTitle('Server dual') }),
+    ).toBeInTheDocument();
+    expect(fakeApi.getStorageMirror).toHaveBeenCalledWith('dual');
+    expect(fakeApi.getServerMirror).not.toHaveBeenCalled();
+  });
+
+  it('opens the AI server mirror from the AI section', async () => {
+    const fakeApi = renderIn('ai', [aiServer], {
+      getServerMirror: vi.fn(async () => {
+        throw new PortalApiError(404, 'server.not_found', 'gone');
+      }),
+    });
+    fireEvent.click(await screen.findByRole('button', { name: t.mirrorServerAction }));
+    expect(
+      await screen.findByRole('heading', { name: t.mirrorServerTitle('Server ai1') }),
+    ).toBeInTheDocument();
+    expect(fakeApi.getServerMirror).toHaveBeenCalledWith('ai1');
   });
 });
 

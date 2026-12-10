@@ -10,6 +10,7 @@ import {
   Network,
   ScrollText,
   SlidersHorizontal,
+  Warehouse,
   Wrench,
 } from 'lucide-react';
 import { NavSidebar } from './NavSidebar';
@@ -22,6 +23,7 @@ const navItems: NavItem[] = [
   { id: 'dashboard', labelKey: 'dashboard', href: '/dashboard', icon: LayoutDashboard },
   { id: 'chat', labelKey: 'chat', href: '/chat', icon: MessageSquare },
   { id: 'providers', labelKey: 'providers', href: '/providers', icon: Cloud },
+  { id: 'mirror', labelKey: 'mirrorNav', href: '/mirror', icon: Warehouse },
   { id: 'tools', labelKey: 'tools', href: '/tools', icon: Wrench },
   { id: 'system', labelKey: 'system', href: '/system', icon: SlidersHorizontal },
   { id: 'netbird', labelKey: 'settingsNetbirdTitle', href: '/netbird', icon: Network },
@@ -132,6 +134,42 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       );
       expect(screen.getByRole('link', { name: t.system })).toBeInTheDocument();
       expect(screen.getByRole('link', { name: t.logsNav })).toBeInTheDocument();
+    });
+
+    it('shows the Mirror item to an elevated system admin only', () => {
+      for (const [role, elevated] of [
+        ['user', false],
+        ['admin', false],
+        ['system_admin', false],
+      ] as const) {
+        render(
+          <NavSidebar
+            navItems={navItems}
+            view="dashboard"
+            onSelect={vi.fn()}
+            currentUser={asUser(role)}
+            expanded
+            systemAdminMode={elevated}
+            t={t}
+          />,
+        );
+        expect(screen.queryByRole('link', { name: t.mirrorNav }), role).not.toBeInTheDocument();
+        cleanup();
+      }
+      const onSelect = vi.fn();
+      render(
+        <NavSidebar
+          navItems={navItems}
+          view="dashboard"
+          onSelect={onSelect}
+          currentUser={asUser('system_admin')}
+          expanded
+          systemAdminMode
+          t={t}
+        />,
+      );
+      fireEvent.click(screen.getByRole('link', { name: t.mirrorNav }));
+      expect(onSelect).toHaveBeenCalledWith('mirror');
     });
 
     it('shows the elevated System-Admin-Modus hint above Dashboard, only when elevated', () => {

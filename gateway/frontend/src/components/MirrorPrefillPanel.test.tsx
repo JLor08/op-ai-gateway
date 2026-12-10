@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MirrorPrefillPanel } from './MirrorPrefillPanel';
+import { messages } from '../i18n';
+import { PortalApiError, type MirrorPrefillRun } from '../api';
+
+const t = messages.de;
+afterEach(cleanup);
+
+function run(over: Partial<MirrorPrefillRun> = {}): MirrorPrefillRun {
+  return {
+    id: 'run1',
+    profile_id: 'p1',
+    resolver_server_id: 'st1',
+    resolver_name: 'Store A',
+    state: 'done',
+    code: '',
+    trigger_kind: 'manual',
+    created_at: '2026-12-09T10:00:00Z',
+    started_at: '2026-12-09T10:00:01Z',
+    finished_at: '2026-12-09T10:05:00Z',
+    results: [
+      { position: 0, state: 'ok', code: '', message: '' },
+      {
+        position: 1,
+        state: 'failed',
+        code: 'mirror.prefill_no_wheel',
+        message: 'no wheel for legacy-pkg',
+      },
+    ],
+    failed_entries: 1,
+    fills: [
+      {
+        server_id: 'st2',
+        name: 'Store B',
+        source: 'pypi',
+        holder_server_id: 'st1',
+        paths: 40,
+        state: 'running',
+        done: 12,
+        failed: 3,
+        code: '',
+      },
+    ],
+    ...over,
+  };
+}
+
+const entries = [
+  { type: 'pypi', spec: 'torch' },
+  { type: 'pypi', spec: 'legacy-pkg' },
+];
+
+function renderIt(
+  api: Record<string, unknown>,
+  pollSleep?: (ms: number, signal: AbortSignal) => Promise<void>,
+) {
+  render(
+    <MirrorPrefillPanel
+      t={t}
+      api={api as never}
+      profileId="p1"
+      profileName="cuda"
+      entries={entries}
+      pollSleep={pollSleep}
+    />,
+  );
+}
+
+describe('MirrorPrefillPanel', () => {
+  it('shows the failed entries, each entry outcome and the fill progress', async () => {
+    renderIt({ listMirrorPrefillRuns: vi.fn(async () => [run()]), startMirrorPrefill: vi.fn() });
+    expect(await screen.findByText(t.mirrorPrefillFailedEntries(1))).toBeInTheDocument();
+    const results = screen.getByRole('table', { name: t.mirrorPrefillEntries });
+    const failedRow = within(results).getByRole('row', { name: /legacy-pkg/ });
+    expect(
+      within(failedRow).getByText(`${t.errorMirrorPrefillNoWheel} — no wheel for legacy-pkg`),
+    ).toBeInTheDocument();
+    const fills = screen.getByRole('table', { name: t.mirrorPrefillFills });
+    expect(within(fills).getByText('Store B')).toBeInTheDocument();
+    expect(within(fills).getByText(t.mirrorPrefillFillCounts(12, 40, 3))).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(t.mirrorPrefillResolver('Store A')))).toBeInTheDocument();
+  });
+
+  it('labels a failed run by its code', async () => {
+    renderIt({
+      listMirrorPrefillRuns: vi.fn(async () => [
+        run({
+          state: 'failed',
+          code: 'mirror.prefill_stalled',
+          results: [],
+          fills: [],
+          failed_entries: 0,
+        }),
+      ]),
+      startMirrorPrefill: vi.fn(),
+    });
+    expect(await screen.findByText(t.errorMirrorPrefillStalled)).toBeInTheDocument();
+  });
+
+  it('posts on "Run prefill" and reloads the runs', async () => {
+    const list = vi.fn(async () => [] as MirrorPrefillRun[]);
+    const start = vi.fn(async () => run({ state: 'done' }));
+    renderIt({ listMirrorPrefillRuns: list, startMirrorPrefill: start });
+    expect(await screen.findByText(t.mirrorPrefillNoRuns)).toBeInTheDocument();
+    list.mockResolvedValue([run({ state: 'done', fills: [] })]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorPrefillRun }));
+    await waitFor(() => expect(start).toHaveBeenCalledWith('p1'));
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  });
+
+  it('shows the mirror.prefill_running refusal', async () => {
+    renderIt({
+      listMirrorPrefillRuns: vi.fn(async () => []),
+      startMirrorPrefill: vi.fn(async () => {
+        throw new PortalApiError(409, 'mirror.prefill_running', 'running');
+      }),
+    });
+    fireEvent.click(await screen.findByRole('button', { name: t.mirrorPrefillRun }));
+    expect(
+      await screen.findByText(`mirror.prefill_running: ${t.errorMirrorPrefillRunning}`),
+    ).toBeInTheDocument();
+  });
+
+  it('reloads while a run is active, through the injected wait', async () => {
+    let calls = 0;
+    const list = vi.fn(async () => {
+      calls++;
+      return [run({ state: calls === 1 ? 'filling' : 'done' })];
+    });
+    // The first wait ends at once; a later one only ends with its signal, so
+    // the loop cannot spin.
+    let waits = 0;
+    const sleep = vi.fn(
+      (_ms: number, signal: AbortSignal) =>
+        new Promise<void>((resolve, reject) => {
+          if (waits++ === 0) {
+            resolve();
+            return;
+          }
+          signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        }),
+    );
+    renderIt({ listMirrorPrefillRuns: list, startMirrorPrefill: vi.fn() }, sleep);
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    expect(sleep).toHaveBeenCalled();
+    expect(await screen.findByText(t.mirrorStateDone)).toBeInTheDocument();
+  });
+});

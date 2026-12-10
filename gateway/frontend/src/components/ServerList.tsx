@@ -36,6 +36,7 @@ import LayersIcon from '@mui/icons-material/Layers';
 import InventoryIcon from '@mui/icons-material/Inventory2';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import WorkHistoryIcon from '@mui/icons-material/WorkHistory';
+import DnsIcon from '@mui/icons-material/Dns';
 import type {
   AdminGroupCandidate,
   AdminUser,
@@ -64,6 +65,8 @@ import { Breadcrumbs } from './shared/Breadcrumbs';
 import { StorageCatalogSection } from './StorageCatalogSection';
 import { InstalledPackagesSection } from './InstalledPackagesSection';
 import { StorageJobsSection } from './StorageJobsSection';
+import { StorageMirrorSection } from './StorageMirrorSection';
+import { ServerMirrorSection } from './ServerMirrorSection';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
 import type { RowAction } from './shared/RowActionsMenu';
 import { useToast } from './shared/ToastProvider';
@@ -306,7 +309,9 @@ type Mode =
   | { kind: 'benchmark'; server: PortalServer }
   | { kind: 'catalog'; server: PortalServer }
   | { kind: 'storageJobs'; server: PortalServer }
-  | { kind: 'copyJobs'; server: PortalServer };
+  | { kind: 'copyJobs'; server: PortalServer }
+  | { kind: 'storageMirror'; server: PortalServer }
+  | { kind: 'serverMirror'; server: PortalServer };
 
 const SERVER_ROLES: ServerRole[] = ['ai', 'storage'];
 
@@ -467,6 +472,17 @@ export function ServerList({
     | 'createCopyJobs'
     | 'serverAvailability'
     | 'serverHardware'
+    // Storage mirror (storage-role and AI-role server sub-views).
+    | 'getStorageMirror'
+    | 'putStorageMirror'
+    | 'deleteStorageMirrorCache'
+    | 'listMirrorSources'
+    | 'listMirrorProfiles'
+    | 'listMirrorPrefillRuns'
+    | 'startMirrorPrefill'
+    | 'getServerMirror'
+    | 'putServerMirror'
+    | 'rotateServerMirrorKey'
     // #434: the runtime screen's legacy GPU vendor note.
     | 'dismissGpuVendorNote'
     | 'serverPerfHistory'
@@ -1270,6 +1286,29 @@ export function ServerList({
           } as RowAction,
         ]
       : []),
+    // The storage mirror: a storage server's settings and cache in the storage
+    // section, an AI server's assignment and client status in the AI section
+    // (one Mirror action per section, also for a server with both roles).
+    ...(isStorage && rolesOf(server).includes('storage')
+      ? [
+          {
+            key: 'storage-mirror',
+            label: t.mirrorServerAction,
+            icon: <DnsIcon fontSize="small" />,
+            onClick: () => setMode({ kind: 'storageMirror', server }),
+          } as RowAction,
+        ]
+      : []),
+    ...(!isStorage && rolesOf(server).includes('ai')
+      ? [
+          {
+            key: 'server-mirror',
+            label: t.mirrorServerAction,
+            icon: <DnsIcon fontSize="small" />,
+            onClick: () => setMode({ kind: 'serverMirror', server }),
+          } as RowAction,
+        ]
+      : []),
     // The AI section's view of the copies onto this server.
     ...(!isStorage && rolesOf(server).includes('ai')
       ? [
@@ -1413,6 +1452,37 @@ export function ServerList({
               scope={mode.kind === 'copyJobs' ? 'server' : 'storage'}
             />
           </>
+        )}
+      </>
+    );
+  }
+
+  // Storage mirror sub-views: a storage server's mirror, an AI server's mirror.
+  if (typeof mode !== 'string' && (mode.kind === 'storageMirror' || mode.kind === 'serverMirror')) {
+    const server = servers.find((s) => s.id === mode.server.id) ?? mode.server;
+    return (
+      <>
+        <Breadcrumbs
+          ariaLabel={t.breadcrumb}
+          backLabel={t.back}
+          items={[{ label: sectionTitle, onClick: () => setMode('list') }, { label: server.name }]}
+        />
+        {mode.kind === 'storageMirror' ? (
+          <StorageMirrorSection
+            key={`storage-mirror-${server.id}`}
+            t={t}
+            api={api}
+            server={server}
+            isSystemAdmin={isSystemAdmin}
+          />
+        ) : (
+          <ServerMirrorSection
+            key={`server-mirror-${server.id}`}
+            t={t}
+            api={api}
+            server={server}
+            isSystemAdmin={isSystemAdmin}
+          />
         )}
       </>
     );
@@ -1986,7 +2056,7 @@ export function ServerList({
           columns={columns}
           rowKey={(s) => s.id}
           actions={rowActions}
-          maxInlineActions={isStorage ? 11 : 10}
+          maxInlineActions={isStorage ? 12 : 11}
           storageKey={isStorage ? 'op.storageServers' : 'op.servers'}
           minWidth={860}
           labels={listTableLabels(t)}

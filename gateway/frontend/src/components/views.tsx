@@ -29,6 +29,7 @@ import {
   SlidersHorizontal,
   Users,
   UsersRound,
+  Warehouse,
   Wrench,
   type LucideIcon,
 } from 'lucide-react';
@@ -43,6 +44,7 @@ import { Activity } from './Activity';
 import { ModelList } from './ModelList';
 import { ModelGroupSection } from './ModelGroupSection';
 import { ServerList } from './ServerList';
+import { MirrorView } from './MirrorView';
 import { ResourceGroupsView } from './ResourceGroupsView';
 import { ServicesView } from './ServicesView';
 import { VendorAccountsView } from './VendorAccountsView';
@@ -267,6 +269,18 @@ export const viewRegistry: Record<View, ViewEntry> = {
         section="storage"
       />
     ),
+  },
+  // The storage mirror's sources and profiles. Every mirror write needs the
+  // system scope (and the reads too, for anyone who manages no storage
+  // server), so the area is gated like the other system-admin views: an
+  // elevated system admin.
+  mirror: {
+    id: 'mirror',
+    labelKey: 'mirrorNav',
+    href: '/mirror',
+    icon: Warehouse,
+    gate: (ctx) => ctx.systemAdminMode,
+    render: (ctx) => <MirrorView t={ctx.t} api={ctx.api} />,
   },
   // Vendor accounts ("Anbieter"): every authenticated user manages their OWN
   // accounts at external AI vendors, so there is deliberately NO role gate --
