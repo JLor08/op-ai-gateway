@@ -12,9 +12,12 @@ import (
 // (server-agent/internal/mirror/prefill/uv.go) line for line: the agent
 // refuses the same specs before it runs uv, and the gateway refuses them
 // when the prefill list is saved, so a spec that would only fail on the
-// resolver never reaches it (defense in depth). The rules must stay the
-// agent's -- neither stricter nor looser. The gateway already refuses every
-// control character (validateMirrorPrefill), so a spec it screens is one line.
+// resolver never reaches it (defense in depth). The rules follow the
+// agent's with two known edges: the gateway refuses every control character
+// in a spec, a tab included (validateMirrorPrefill), where the agent allows a
+// tab; and a spec that is only a comment passes both screens though it holds
+// no requirement. Neither edge lets a spec through that the agent would
+// refuse.
 
 // mirrorPrefillUVType is the prefill entry type the agent resolves with uv.
 const mirrorPrefillUVType = "pypi"

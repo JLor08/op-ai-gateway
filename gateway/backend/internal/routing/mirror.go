@@ -161,8 +161,9 @@ type MirrorPrefillFill struct {
 // is the profile's prefill list as the run started (a snapshot: positions in
 // results and in the resolver's document refer to it, whatever the profile's
 // list became since). Results are ordered by position and Fills by server
-// id, then source name; Entries, Results and Fills read back non-nil. ProfileID and the server ids have no foreign key: a run
-// is history that outlives its profile and servers.
+// id, then source name; Entries, Results and Fills read back non-nil.
+// ProfileID and the server ids have no foreign key: a run is history that
+// outlives its profile and servers.
 type MirrorPrefillRun struct {
 	ID, ProfileID, ResolverServerID string
 	State, Code, TriggerKind        string
