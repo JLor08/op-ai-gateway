@@ -42,6 +42,8 @@ func (s *Store) reserve(n int64) error {
 			s.exhausted, s.exhaustedAt = true, lim
 			return err
 		}
+		// The eviction made room: the store is no longer exhausted.
+		s.exhausted = false
 	}
 	s.reserved += n
 	return nil

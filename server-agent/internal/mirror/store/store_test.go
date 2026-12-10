@@ -843,3 +843,37 @@ func TestStoreSpaceExhaustedLatch(t *testing.T) {
 		t.Fatal("removing the limit kept the latch")
 	}
 }
+
+// TestStoreSpaceExhaustedLatchLRU: under lru a refused reservation latches
+// too, and a later reservation whose eviction made room clears it.
+func TestStoreSpaceExhaustedLatchLRU(t *testing.T) {
+	s, err := Open(t.TempDir(), Options{
+		Retention: func() Retention { return Retention{Mode: "lru", MaxBytes: 1024} },
+		Now:       newClock().Now,
+		Logger:    slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	put(t, s, "pypi", "files/a.whl", KindArtifact, payload(512, 'a'), OriginOnDemand)
+	w, err := s.Begin("pypi", "files/big.whl", KindArtifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Expect(2048); !errors.Is(err, ErrSpaceExhausted) {
+		t.Fatalf("Expect = %v, want ErrSpaceExhausted", err)
+	}
+	w.Abort()
+	if !s.SpaceExhausted() {
+		t.Fatal("a refused write did not latch under lru")
+	}
+	// 512 + 768 > 1024: the write evicts a.whl, which makes room.
+	put(t, s, "pypi", "files/b.whl", KindArtifact, payload(768, 'b'), OriginOnDemand)
+	if _, ok := s.Lookup("pypi", "files/a.whl"); ok {
+		t.Fatal("a.whl not evicted")
+	}
+	if s.SpaceExhausted() {
+		t.Fatal("an eviction that made room kept the latch")
+	}
+}
