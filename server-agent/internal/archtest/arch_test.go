@@ -123,6 +123,11 @@ var allowedDeps = map[string][]string{
 		"internal/sample",
 	},
 	"internal/mirror/clientcfg": {},
+	"internal/mirror/forward": {
+		"internal/mirror/clientcfg",
+		"internal/sample",
+		"internal/transfer",
+	},
 	"internal/mirror/prefill": {
 		"internal/mirror",
 		"internal/mirror/pypi",

@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// Package forward is the AI server's side of the storage mirror: a local
+// HTTP forwarder that routes /<source>/<rest> to the mirror servers' storage
+// listeners with the agent's read key and fails over between them
+// (forward.go), and the client that runs it from the transfer document's
+// mirror section, writes the user-level pip and uv config natively and in
+// the WSL distros, keeps the mirror environment for install scripts and
+// runtimes, and reports the client capabilities (client.go, wsl.go).
+package forward
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"op-ai-server-agent/internal/mirror/clientcfg"
+	"op-ai-server-agent/internal/sample"
+	"op-ai-server-agent/internal/transfer"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// The storage listener's mirror header and its miss-offline value. They are
+// internal/mirror's HeaderMirror and MissOffline (a test pins that); forward
+// redeclares them rather than import internal/mirror, which pulls in the
+// store.
+const (
+	headerMirror     = "X-OP-Mirror"
+	missOfflineValue = "miss-offline"
+)
+
+// Error codes of the forwarder's own answers (body {"code":...}).
+const (
+	codeSourceUnknown    = "mirror.source_unknown"
+	codeUpstreamFailed   = "mirror.upstream_failed"
+	codeMethodNotAllowed = "mirror.method_not_allowed"
+)
+
+// Source states (sample.MirrorSourceStatus.State).
+const (
+	stateOK       = "ok"
+	stateDegraded = "degraded"
+	stateDown     = "down"
+)
+
+// Timeouts and the backoff of the Global Constraints.
+const (
+	// backoff is how long an endpoint that failed (connection error,
+	// timeout, 5xx) is tried only as a last resort.
+	backoff = 30 * time.Second
+	// dialTimeout bounds a TCP connect to a storage listener.
+	dialTimeout = 5 * time.Second
+	// tlsHandshakeTimeout bounds the TLS handshake after the connect.
+	tlsHandshakeTimeout = 10 * time.Second
+	// responseHeaderTimeout bounds the wait for a storage answer's headers
+	// (a cold miss fetches from upstream before it answers).
+	responseHeaderTimeout = 120 * time.Second
+	// failedBodyMax bounds what is kept of a failing answer (a 5xx or a
+	// miss-offline 404) to pass on when no endpoint answers better.
+	failedBodyMax = 64 << 10
+)
+
+// forwardedRequestHeaders are the only client request headers passed on.
+// Everything else -- the client's Authorization above all -- is dropped.
+var forwardedRequestHeaders = []string{"Accept", "Range", "If-None-Match", "If-Modified-Since", "User-Agent"}
+
+// hopByHopHeaders are never passed on in an answer (RFC 9110 7.6.1), nor
+// any header the answer's Connection names.
+var hopByHopHeaders = []string{
+	"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
+	"Proxy-Connection", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+}
+
+// endpoint is one storage listener a source routes to.
+type endpoint struct {
+	serverID   string
+	scheme     string // https, or http when the endpoint says tls:false
+	hostport   string
+	serverName string // the TLS name: the endpoint's ServerName, else its host
+	id         string // the backoff key
+}
+
+func newEndpoint(e transfer.MirrorEndpoint) endpoint {
+	scheme := "http"
+	if e.TLS {
+		scheme = "https"
+	}
+	name := e.ServerName
+	if name == "" {
+		name = e.Host
+	}
+	hostport := net.JoinHostPort(e.Host, strconv.Itoa(e.Port))
+	return endpoint{
+		serverID: e.ServerID, scheme: scheme, hostport: hostport, serverName: name,
+		id: e.ServerID + "|" + scheme + "://" + hostport + "|" + name,
+	}
+}
+
+// routeTable is one configuration: the read key and each routed source's
+// endpoints in failover order (names in profile order).
+type routeTable struct {
+	key     string
+	names   []string
+	sources map[string][]endpoint
+}
+
+// forwarder is the HTTP handler. The route table is swapped atomically by
+// configure; the backoff state and the transports are guarded by mu.
+type forwarder struct {
+	tlsFor func(serverName string) *tls.Config
+	now    func() time.Time
+
+	table atomic.Pointer[routeTable]
+
+	mu         sync.Mutex
+	until      map[string]time.Time       // endpoint id -> end of its backoff
+	transports map[string]*http.Transport // by scheme and TLS name
+}
+
+func newForwarder(tlsFor func(serverName string) *tls.Config, now func() time.Time) *forwarder {
+	f := &forwarder{tlsFor: tlsFor, now: now, until: map[string]time.Time{}, transports: map[string]*http.Transport{}}
+	f.table.Store(&routeTable{sources: map[string][]endpoint{}})
+	return f
+}
+
+// configure routes the sources whose name is a clientcfg.ValidSourceName
+// (the first of a repeated name wins) with key. Transports and backoff
+// entries no source uses any more are dropped.
+func (f *forwarder) configure(key string, sources []transfer.MirrorRouteSource) {
+	t := &routeTable{key: key, sources: map[string][]endpoint{}}
+	usedTransport, usedEndpoint := map[string]bool{}, map[string]bool{}
+	for _, s := range sources {
+		if !clientcfg.ValidSourceName(s.Name) {
+			continue
+		}
+		if _, dup := t.sources[s.Name]; dup {
+			continue
+		}
+		eps := make([]endpoint, 0, len(s.Endpoints))
+		for _, e := range s.Endpoints {
+			ep := newEndpoint(e)
+			eps = append(eps, ep)
+			usedTransport[transportKey(ep)], usedEndpoint[ep.id] = true, true
+		}
+		t.names = append(t.names, s.Name)
+		t.sources[s.Name] = eps
+	}
+	f.table.Store(t)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k, tr := range f.transports {
+		if !usedTransport[k] {
+			tr.CloseIdleConnections()
+			delete(f.transports, k)
+		}
+	}
+	for id := range f.until {
+		if !usedEndpoint[id] {
+			delete(f.until, id)
+		}
+	}
+}
+
+// close drops every idle upstream connection.
+func (f *forwarder) close() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k, tr := range f.transports {
+		tr.CloseIdleConnections()
+		delete(f.transports, k)
+	}
+}
+
+// sourceStatus is each routed source's state: ok while its first endpoint
+// is not backed off, degraded while a later one is the first healthy one,
+// down when none is healthy (or it has no endpoint). ActiveServerID is the
+// first healthy endpoint's server.
+func (f *forwarder) sourceStatus() []sample.MirrorSourceStatus {
+	t := f.table.Load()
+	now := f.now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]sample.MirrorSourceStatus, 0, len(t.names))
+	for _, name := range t.names {
+		st := sample.MirrorSourceStatus{Name: name, State: stateDown}
+		for i, ep := range t.sources[name] {
+			if f.backedOffLocked(ep, now) {
+				continue
+			}
+			st.ActiveServerID = ep.serverID
+			st.State = stateDegraded
+			if i == 0 {
+				st.State = stateOK
+			}
+			break
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func (f *forwarder) backedOffLocked(ep endpoint, now time.Time) bool {
+	until, ok := f.until[ep.id]
+	return ok && now.Before(until)
+}
+
+// order is eps with the healthy endpoints first and the backed-off ones
+// after them, each group in failover order: a backed-off endpoint is still
+// the last resort, so one server's blip is not a 30 s outage.
+func (f *forwarder) order(eps []endpoint) []endpoint {
+	now := f.now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	healthy := make([]endpoint, 0, len(eps))
+	var later []endpoint
+	for _, ep := range eps {
+		if f.backedOffLocked(ep, now) {
+			later = append(later, ep)
+		} else {
+			healthy = append(healthy, ep)
+		}
+	}
+	return append(healthy, later...)
+}
+
+// markFailed backs ep off for 30 s; it logs only when ep was healthy, so a
+// down server is not logged on every request.
+func (f *forwarder) markFailed(source string, ep endpoint, reason string) {
+	now := f.now()
+	f.mu.Lock()
+	was := f.backedOffLocked(ep, now)
+	f.until[ep.id] = now.Add(backoff)
+	f.mu.Unlock()
+	if !was {
+		slog.Warn("mirror forwarder: endpoint failed, backing off", "source", source, "server_id", ep.serverID, "reason", reason)
+	}
+}
+
+func (f *forwarder) markHealthy(ep endpoint) {
+	f.mu.Lock()
+	delete(f.until, ep.id)
+	f.mu.Unlock()
+}
+
+func transportKey(ep endpoint) string {
+	if ep.scheme == "http" {
+		return "http"
+	}
+	return "https|" + ep.serverName
+}
+
+// transport is the shared transport of ep's scheme and TLS name. It reads
+// no environment proxy, does not decompress (bytes pass through as the
+// storage sent them), and builds a fresh TLS config from tlsFor for every
+// connection, so a CA rotation reaches the next connection.
+func (f *forwarder) transport(ep endpoint) *http.Transport {
+	k := transportKey(ep)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if tr, ok := f.transports[k]; ok {
+		return tr
+	}
+	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dialer.DialContext,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		DisableCompression:    true,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
+	}
+	if ep.scheme == "https" {
+		name := ep.serverName
+		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return f.dialTLS(ctx, dialer, network, addr, name)
+		}
+	}
+	f.transports[k] = tr
+	return tr
+}
+
+func (f *forwarder) dialTLS(ctx context.Context, dialer *net.Dialer, network, addr, serverName string) (net.Conn, error) {
+	cfg := f.tlsConfig(serverName)
+	raw, err := dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	hctx, cancel := context.WithTimeout(ctx, tlsHandshakeTimeout)
+	defer cancel()
+	conn := tls.Client(raw, cfg)
+	if err := conn.HandshakeContext(hctx); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// tlsConfig is tlsFor's config for serverName (a clone, with ServerName
+// set), or a config verifying against the system roots without tlsFor.
+func (f *forwarder) tlsConfig(serverName string) *tls.Config {
+	var cfg *tls.Config
+	if f.tlsFor != nil {
+		cfg = f.tlsFor(serverName)
+	}
+	if cfg == nil {
+		return &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}
+	}
+	cfg = cfg.Clone()
+	if cfg.ServerName == "" {
+		cfg.ServerName = serverName
+	}
+	return cfg
+}
+
+// ServeHTTP routes GET and HEAD /<source>/<rest> to the source's endpoints.
+func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed)
+		return
+	}
+	t := f.table.Load()
+	name, rest, ok := splitPath(r.URL)
+	eps, routed := t.sources[name]
+	if !ok || !routed {
+		writeError(w, http.StatusNotFound, codeSourceUnknown)
+		return
+	}
+	f.forward(w, r, t.key, name, rest, eps)
+}
+
+// splitPath splits the request path into the source name and the escaped
+// rest after /<source>/. ok is false without that slash, or when a segment
+// of the rest is "." or ".." (the storage's router would clean it into
+// another route).
+func splitPath(u *url.URL) (name, rest string, ok bool) {
+	name, _, found := strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
+	if !found || !clientcfg.ValidSourceName(name) {
+		return "", "", false
+	}
+	escaped := u.EscapedPath()
+	prefix := "/" + name + "/"
+	if !strings.HasPrefix(escaped, prefix) {
+		return "", "", false
+	}
+	rest = escaped[len(prefix):]
+	unescaped := u.Path[len(prefix):]
+	for _, seg := range strings.Split(unescaped, "/") {
+		if seg == "." || seg == ".." {
+			return "", "", false
+		}
+	}
+	return name, rest, true
+}
+
+// failedAnswer is a failing storage answer kept to pass on when no endpoint
+// answers better: its status, headers and (bounded) body.
+type failedAnswer struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+// forward tries the endpoints in order and passes on the first answer that
+// is neither a failure (connection error, timeout, 5xx) nor a miss-offline
+// 404. When every endpoint fails, the last real answer is passed (with its
+// X-OP-Mirror header), else 502 mirror.upstream_failed. Once an answer's
+// headers are written there is no failover: a body that breaks off aborts
+// the client's connection.
+func (f *forwarder) forward(w http.ResponseWriter, r *http.Request, key, name, rest string, eps []endpoint) {
+	var last *failedAnswer
+	for _, ep := range f.order(eps) {
+		resp, err := f.roundTrip(r, key, ep, name, rest)
+		if err != nil {
+			if r.Context().Err() != nil {
+				return // the client went away; not the endpoint's fault
+			}
+			f.markFailed(name, ep, failureReason(err))
+			continue
+		}
+		switch {
+		case resp.StatusCode >= http.StatusInternalServerError:
+			f.markFailed(name, ep, "status "+strconv.Itoa(resp.StatusCode))
+			last = keepFailed(resp)
+			continue
+		case resp.Header.Get(headerMirror) == missOfflineValue:
+			// A miss is about one file, not the server's health: no backoff.
+			last = keepFailed(resp)
+			continue
+		}
+		f.markHealthy(ep)
+		f.pass(w, r, key, resp)
+		return
+	}
+	if last == nil {
+		writeError(w, http.StatusBadGateway, codeUpstreamFailed)
+		return
+	}
+	copyAnswerHeaders(w.Header(), last.header, key)
+	w.Header().Del("Content-Length")
+	w.WriteHeader(last.status)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(last.body)
+	}
+}
+
+// roundTrip sends the request to ep: the forwarded headers, the read key as
+// the bearer (none without a key), the path under /v1/mirror/<source>/ and
+// the client's query unchanged.
+func (f *forwarder) roundTrip(r *http.Request, key string, ep endpoint, name, rest string) (*http.Response, error) {
+	escaped := "/v1/mirror/" + name + "/" + rest
+	path, err := url.PathUnescape(escaped)
+	if err != nil {
+		return nil, err
+	}
+	u := &url.URL{Scheme: ep.scheme, Host: ep.hostport, Path: path, RawPath: escaped, RawQuery: r.URL.RawQuery}
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range forwardedRequestHeaders {
+		if vs := r.Header.Values(h); len(vs) > 0 {
+			req.Header[h] = append([]string(nil), vs...)
+		}
+	}
+	if _, ok := req.Header["User-Agent"]; !ok {
+		req.Header["User-Agent"] = nil // no Go default User-Agent either
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	return f.transport(ep).RoundTrip(req)
+}
+
+// failureReason names a round-trip failure for the log without its text
+// (which carries the request URL): a timeout, a TLS failure or a
+// connection error.
+func failureReason(err error) string {
+	var ne net.Error
+	var cv *tls.CertificateVerificationError
+	var rh tls.RecordHeaderError
+	switch {
+	case errors.As(err, &cv):
+		return "tls certificate verification failed"
+	case errors.As(err, &rh):
+		return "tls handshake failed"
+	case errors.As(err, &ne) && ne.Timeout():
+		return "timeout"
+	}
+	return "connection error"
+}
+
+// keepFailed reads and closes a failing answer, keeping at most
+// failedBodyMax of its body.
+func keepFailed(resp *http.Response) *failedAnswer {
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, failedBodyMax))
+	return &failedAnswer{status: resp.StatusCode, header: resp.Header, body: body}
+}
+
+// pass writes resp to the client. A body that breaks off once the headers
+// are out aborts the connection, so the client never takes a truncated
+// answer for a whole one.
+func (f *forwarder) pass(w http.ResponseWriter, r *http.Request, key string, resp *http.Response) {
+	defer resp.Body.Close()
+	copyAnswerHeaders(w.Header(), resp.Header, key)
+	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.Flush() // the headers go out now, not with the first buffered bytes
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		_ = rc.Flush()
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// copyAnswerHeaders copies an answer's headers except the hop-by-hop ones,
+// those the answer's Connection names, any (Proxy-)Authorization, and any
+// value that carries the read key.
+func copyAnswerHeaders(dst, src http.Header, key string) {
+	drop := map[string]bool{"Authorization": true}
+	for _, h := range hopByHopHeaders {
+		drop[h] = true
+	}
+	for _, v := range src.Values("Connection") {
+		for _, name := range strings.Split(v, ",") {
+			drop[http.CanonicalHeaderKey(strings.TrimSpace(name))] = true
+		}
+	}
+	for k, vs := range src {
+		if drop[http.CanonicalHeaderKey(k)] {
+			continue
+		}
+		for _, v := range vs {
+			if key != "" && strings.Contains(v, key) {
+				continue
+			}
+			dst.Add(k, v)
+		}
+	}
+}
+
+// writeError writes the forwarder's own error answer, {"code":...}.
+func writeError(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Code string `json:"code"`
+	}{code})
+}

@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package forward
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"op-ai-server-agent/internal/mirror/clientcfg"
+	"op-ai-server-agent/internal/sample"
+	"op-ai-server-agent/internal/transfer"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// TargetNative is the native target's name; a WSL distro's is
+// "wsl:<distro>" (the install block's target names).
+const TargetNative = "native"
+
+// Config states (sample.MirrorConfigStatus.State).
+const (
+	configCurrent        = "current"
+	configUserOwned      = "user_owned"
+	configHelperOutdated = "helper_outdated"
+	configPending        = "pending"
+	configFailed         = "failed"
+)
+
+// Setup states (sample.MirrorSetupStatus.State).
+const (
+	setupAbsent   = "absent"
+	setupCurrent  = "current"
+	setupOutdated = "outdated"
+	setupUnknown  = "unknown"
+)
+
+const (
+	// bindRetryInterval is how often a listener that could not bind (or
+	// whose bridge address changed) is retried.
+	bindRetryInterval = 30 * time.Second
+	// wslPassInterval is the WSL config pass's period.
+	wslPassInterval = time.Minute
+	// The forwarder listeners' HTTP server limits. No write timeout: a
+	// large file streams as long as it takes.
+	listenerReadHeaderTimeout = 10 * time.Second
+	listenerIdleTimeout       = 120 * time.Second
+	listenerMaxHeaderBytes    = 64 << 10
+	// maxSetupStateBytes bounds the native setup state read.
+	maxSetupStateBytes = 64 << 10
+	// setupStateVersion is the state.json version mirror-setup writes.
+	setupStateVersion = 1
+)
+
+// Options configure a Client.
+type Options struct {
+	// Port is mirror_client_port, the forwarder's port on every address.
+	Port int
+	// TLS returns the client TLS config verifying a storage listener for
+	// serverName; it is asked once per new connection, so root changes
+	// apply to the next one. nil: the system roots.
+	TLS func(serverName string) *tls.Config
+	// BridgeAddr is docker0's IPv4 address; nil: DockerBridgeAddr.
+	BridgeAddr func() (netip.Addr, bool)
+	// Home is the agent user's home; pip.conf and uv.toml are written
+	// below it (.config/pip, .config/uv). "": no native config.
+	Home string
+	// WSL are the configured WSL distros' helpers.
+	WSL []HelperCaller
+	// SetupStatePath is mirror-setup's state file,
+	// /etc/op-ai-mirror/state.json.
+	SetupStatePath string
+	// Executable is the agent binary, the native setup Binary.
+	Executable string
+	// Now is the clock of the forwarder's backoff; nil: time.Now.
+	Now func() time.Time
+}
+
+// envSnapshot is the environment EnvFor reads without a lock: the native
+// entries (nil while inactive) and the distros (lower-case) whose helper
+// listed mirror_env on the last pass that reached it.
+type envSnapshot struct {
+	native []string
+	wsl    map[string]bool
+}
+
+// boundListener is one serving forwarder listener.
+type boundListener struct {
+	addr string
+	ip   netip.Addr
+	srv  *http.Server
+}
+
+// Client runs the mirror client from the transfer document's mirror section:
+// the forwarder's listeners, the native and WSL user config, the mirror
+// environment and the client capabilities. It is a transfer.Consumer.
+type Client struct {
+	o   Options
+	fwd *forwarder
+	env atomic.Pointer[envSnapshot]
+
+	mu sync.Mutex
+	// gen counts Applies (0: no document yet).
+	gen uint64
+	// active: a section is present; key and containerAccess are its.
+	active          bool
+	key             string
+	containerAccess bool
+	profile         clientcfg.Profile
+	pipConf, uvToml []byte
+	native          sample.MirrorConfigStatus
+	wsl             []*wslState
+	started         bool
+	lo, br          *boundListener
+}
+
+// New builds a Client; nothing listens before Start and a document.
+func New(o Options) *Client {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.BridgeAddr == nil {
+		o.BridgeAddr = DockerBridgeAddr
+	}
+	c := &Client{
+		o:      o,
+		fwd:    newForwarder(o.TLS, o.Now),
+		native: sample.MirrorConfigStatus{Target: TargetNative, State: configPending, Files: []sample.MirrorConfigFile{}},
+	}
+	for _, h := range o.WSL {
+		c.wsl = append(c.wsl, &wslState{h: h})
+	}
+	c.env.Store(&envSnapshot{})
+	return c
+}
+
+// Apply (re)configures the client from doc.Mirror. A section routes its
+// valid sources with its read key, writes the native pip.conf and uv.toml
+// (or removes the agent's own when the profile has no pypi source), sets
+// the mirror environment and keeps the listeners up. A nil section stops
+// the listeners, removes the agent's native files and clears the
+// environment. The WSL distros follow on the next WSL pass.
+func (c *Client) Apply(doc transfer.Document) {
+	sec := doc.Mirror
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gen++
+	if sec == nil {
+		c.active, c.key, c.containerAccess = false, "", false
+		c.profile, c.pipConf, c.uvToml = clientcfg.Profile{}, nil, nil
+		c.fwd.configure("", nil)
+	} else {
+		c.active, c.key, c.containerAccess = true, sec.ReadKey, sec.ContainerAccess
+		c.profile = profileOf(sec.Sources, c.o.Port)
+		c.pipConf, c.uvToml = clientcfg.PipConf(c.profile), clientcfg.UVToml(c.profile)
+		c.fwd.configure(sec.ReadKey, sec.Sources)
+	}
+	c.native = c.writeNative()
+	c.publishEnvLocked()
+	c.reconcileLocked()
+}
+
+// Report is empty: the client's state travels in the capabilities.
+func (c *Client) Report() transfer.Report { return transfer.Report{} }
+
+// Start serves the listeners (retrying a failed bind every 30 s) and runs
+// the WSL config pass now and every minute, until ctx ends; then the
+// listeners close. It returns at once.
+func (c *Client) Start(ctx context.Context) {
+	c.mu.Lock()
+	if c.started {
+		c.mu.Unlock()
+		return
+	}
+	c.started = true
+	c.reconcileLocked()
+	c.mu.Unlock()
+	go c.bindLoop(ctx)
+	if len(c.wsl) > 0 {
+		go c.wslLoop(ctx)
+	}
+}
+
+// close stops the listeners and drops idle upstream connections (ctx's end
+// does the same for a started client).
+func (c *Client) close() {
+	c.mu.Lock()
+	c.started = false
+	c.reconcileLocked()
+	c.mu.Unlock()
+	c.fwd.close()
+}
+
+func (c *Client) bindLoop(ctx context.Context) {
+	t := time.NewTicker(bindRetryInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			c.close()
+			return
+		case <-t.C:
+			c.retryBinds()
+		}
+	}
+}
+
+// retryBinds binds what should listen and does not (and follows a changed
+// bridge address).
+func (c *Client) retryBinds() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reconcileLocked()
+}
+
+// Env is EnvFor(TargetNative).
+func (c *Client) Env() []string { return c.EnvFor(TargetNative) }
+
+// EnvFor is the mirror environment for target: clientcfg.Env of the current
+// profile for "native", the same entries (the forwarder at 127.0.0.1: WSL
+// runs in mirrored networking mode) for "wsl:<distro>" when that distro's
+// helper listed mirror_env on the last pass that reached it, else nil. nil
+// while no section is present. It reads a snapshot and never blocks.
+func (c *Client) EnvFor(target string) []string {
+	s := c.env.Load()
+	if s.native == nil {
+		return nil
+	}
+	if target == TargetNative {
+		return slices.Clone(s.native)
+	}
+	if distro, ok := strings.CutPrefix(target, "wsl:"); ok && s.wsl[strings.ToLower(distro)] {
+		return slices.Clone(s.native)
+	}
+	return nil
+}
+
+// publishEnvLocked stores the environment snapshot of the current state.
+func (c *Client) publishEnvLocked() {
+	if !c.active {
+		c.env.Store(&envSnapshot{})
+		return
+	}
+	s := &envSnapshot{native: clientcfg.Env(c.profile), wsl: map[string]bool{}}
+	for _, st := range c.wsl {
+		if st.known && slices.Contains(st.features, featureMirrorEnv) {
+			s.wsl[strings.ToLower(st.h.Distro())] = true
+		}
+	}
+	c.env.Store(s)
+}
+
+// Caps is the client's capability block. It never carries the read key.
+func (c *Client) Caps() *sample.MirrorClientCaps {
+	nativeSetup := c.nativeSetup()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	caps := &sample.MirrorClientCaps{
+		Port:            c.o.Port,
+		Listening:       c.lo != nil,
+		ContainerAccess: c.active && c.containerAccess,
+		KeyHeld:         c.active && c.key != "",
+		Sources:         c.fwd.sourceStatus(),
+	}
+	if c.br != nil {
+		caps.BridgeAddr = c.br.ip.String()
+	}
+	native := c.native
+	native.Files = slices.Clone(native.Files)
+	caps.Config = []sample.MirrorConfigStatus{native}
+	caps.Setup = []sample.MirrorSetupStatus{nativeSetup}
+	for _, st := range c.wsl {
+		caps.Config = append(caps.Config, st.configRow(c.gen))
+		caps.Setup = append(caps.Setup, st.setupRow())
+	}
+	return caps
+}
+
+// profileOf is the client profile of sources: the forwarder at
+// 127.0.0.1:port and the pypi sources with a valid name, first of a name
+// only, in profile order.
+func profileOf(sources []transfer.MirrorRouteSource, port int) clientcfg.Profile {
+	p := clientcfg.Profile{Host: "127.0.0.1", Port: port}
+	seen := map[string]bool{}
+	for _, s := range sources {
+		if !clientcfg.ValidSourceName(s.Name) || seen[s.Name] {
+			continue
+		}
+		seen[s.Name] = true
+		if s.Type == "pypi" {
+			p.PyPI = append(p.PyPI, clientcfg.PySource{Name: s.Name, Primary: s.Primary})
+		}
+	}
+	return p
+}
+
+// writeNative writes (or, without content, removes) the native pip.conf and
+// uv.toml below Home and returns the native config status.
+func (c *Client) writeNative() sample.MirrorConfigStatus {
+	if c.o.Home == "" {
+		return sample.MirrorConfigStatus{Target: TargetNative, State: configFailed, Files: []sample.MirrorConfigFile{}}
+	}
+	targets := []struct {
+		name, path string
+		content    []byte
+	}{
+		{"pip.conf", filepath.Join(c.o.Home, ".config", "pip", "pip.conf"), c.pipConf},
+		{"uv.toml", filepath.Join(c.o.Home, ".config", "uv", "uv.toml"), c.uvToml},
+	}
+	files := make([]clientcfg.FileStatus, 0, len(targets))
+	var failed error
+	for _, f := range targets {
+		var st clientcfg.FileState
+		var err error
+		if f.content == nil {
+			st, err = clientcfg.RemoveManaged(f.path)
+		} else {
+			st, err = clientcfg.WriteManaged(f.path, f.content)
+		}
+		if err != nil {
+			slog.Warn("mirror client: writing the client config failed", "file", f.name, "error", err)
+			failed = err
+			continue
+		}
+		files = append(files, clientcfg.FileStatus{Name: f.name, State: st})
+	}
+	return configStatus(TargetNative, files, failed)
+}
+
+// configStatus is a target's config status from its file outcomes: failed
+// when err is set (keeping the files that succeeded), user_owned when the
+// user owns a file, else current.
+func configStatus(target string, files []clientcfg.FileStatus, err error) sample.MirrorConfigStatus {
+	row := sample.MirrorConfigStatus{Target: target, State: configCurrent, Files: make([]sample.MirrorConfigFile, 0, len(files))}
+	for _, f := range files {
+		row.Files = append(row.Files, sample.MirrorConfigFile{Name: f.Name, State: string(f.State)})
+		if f.State == clientcfg.StateUserOwned {
+			row.State = configUserOwned
+		}
+	}
+	if err != nil {
+		row.State = configFailed
+	}
+	return row
+}
+
+// nativeSetup reads the native setup state.
+func (c *Client) nativeSetup() sample.MirrorSetupStatus {
+	unknown := sample.MirrorSetupStatus{Target: TargetNative, Binary: c.o.Executable, State: setupUnknown}
+	if c.o.SetupStatePath == "" {
+		return setupStatus(TargetNative, c.o.Executable, nil, c.o.Port)
+	}
+	f, err := os.Open(c.o.SetupStatePath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return setupStatus(TargetNative, c.o.Executable, nil, c.o.Port)
+	}
+	if err != nil {
+		return unknown
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxSetupStateBytes+1))
+	if err != nil || len(raw) > maxSetupStateBytes {
+		return unknown
+	}
+	return setupStatus(TargetNative, c.o.Executable, raw, c.o.Port)
+}
+
+// setupState is the part of mirror-setup's state.json the status reads.
+type setupState struct {
+	Version     int  `json:"version"`
+	Port        int  `json:"port"`
+	SystemTools bool `json:"system_tools"`
+	Containers  bool `json:"containers"`
+}
+
+// setupStatus is a target's setup status from its state file: absent
+// without one (raw nil), unknown when it is not a version 1 state object,
+// outdated when its port is not port, else current.
+func setupStatus(target, binary string, raw []byte, port int) sample.MirrorSetupStatus {
+	row := sample.MirrorSetupStatus{Target: target, Binary: binary, State: setupAbsent}
+	if raw == nil {
+		return row
+	}
+	var s setupState
+	if err := json.Unmarshal(raw, &s); err != nil || s.Version != setupStateVersion {
+		row.State = setupUnknown
+		return row
+	}
+	row.Port, row.SystemTools, row.Containers = s.Port, s.SystemTools, s.Containers
+	row.State = setupCurrent
+	if s.Port != port {
+		row.State = setupOutdated
+	}
+	return row
+}
+
+// reconcileLocked brings the listeners to the wanted state: the loopback
+// listener while started and active, the bridge listener too with
+// container access and a bridge address. A listener whose address changed
+// is rebound; a bind failure is logged and retried by the next tick.
+func (c *Client) reconcileLocked() {
+	port := strconv.Itoa(c.o.Port)
+	var wantLo, wantBr string
+	var brIP netip.Addr
+	if c.started && c.active {
+		wantLo = net.JoinHostPort("127.0.0.1", port)
+		if c.containerAccess {
+			if ip, ok := c.o.BridgeAddr(); ok && ip.IsValid() {
+				brIP, wantBr = ip, net.JoinHostPort(ip.String(), port)
+			}
+		}
+	}
+	c.lo = c.ensureLocked(c.lo, wantLo, netip.AddrFrom4([4]byte{127, 0, 0, 1}))
+	c.br = c.ensureLocked(c.br, wantBr, brIP)
+}
+
+func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr) *boundListener {
+	if cur != nil && cur.addr != want {
+		_ = cur.srv.Close()
+		cur = nil
+	}
+	if cur != nil || want == "" {
+		return cur
+	}
+	ln, err := net.Listen("tcp", want)
+	if err != nil {
+		slog.Warn("mirror client: forwarder bind failed; retrying", "addr", want, "error", err)
+		return nil
+	}
+	b := &boundListener{addr: want, ip: ip, srv: &http.Server{
+		Handler:           c.fwd,
+		ReadHeaderTimeout: listenerReadHeaderTimeout,
+		IdleTimeout:       listenerIdleTimeout,
+		MaxHeaderBytes:    listenerMaxHeaderBytes,
+		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
+	}}
+	go c.serve(b, ln)
+	return b
+}
+
+// serve serves b until it is closed; a listener that fails on its own is
+// dropped, so the next tick binds it again.
+func (c *Client) serve(b *boundListener, ln net.Listener) {
+	err := b.srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return
+	}
+	slog.Warn("mirror client: forwarder listener stopped; retrying", "addr", b.addr, "error", err)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lo == b {
+		c.lo = nil
+	}
+	if c.br == b {
+		c.br = nil
+	}
+}
