@@ -782,3 +782,97 @@ func TestCacheMetaFreshHasNoStaleFallback(t *testing.T) {
 		t.Fatalf("refreshed: %v, fresh %v", err, e.cache.Fresh(ent, ttl))
 	}
 }
+
+// TestPeerCacheTakesKeysFromThePeer: a peer cache asks the peer for the key
+// (never the upstream URL, internet off), verifies artifacts against the
+// adapter's hash, stores metadata as served without the transform, and maps
+// a peer's 5xx and transport errors to ErrUpstream.
+func TestPeerCacheTakesKeysFromThePeer(t *testing.T) {
+	data := []byte("wheel bytes from the holder")
+	page := []byte(`{"files":[{"url":"../../files/a/files.example/a-1.0.whl"}]}`)
+	var (
+		mu   sync.Mutex
+		keys []string
+		fail error
+	)
+	get := func(_ context.Context, src Source, key string, h http.Header) (*http.Response, error) {
+		mu.Lock()
+		keys = append(keys, src.Name+" "+key+" "+h.Get("Accept"))
+		err := fail
+		mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		switch key {
+		case "files/a-1.0.whl", "files/bad.whl":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(len(data)), Header: http.Header{}}, nil
+		case "simple/a/":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(page)), Header: http.Header{"Content-Type": {"application/vnd.pypi.simple.v1+json"}}}, nil
+		case "files/broken.whl":
+			return &http.Response{StatusCode: 503, Body: http.NoBody, Header: http.Header{}}, nil
+		}
+		return &http.Response{StatusCode: 404, Body: http.NoBody, Header: http.Header{}}, nil
+	}
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	c := NewPeerCache(st, get)
+	ctx := context.Background()
+	src := testSource()
+
+	s, err := c.Artifact(ctx, src, "files/a-1.0.whl", "https://not.used/x", sum(data), store.OriginPrefill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(s)
+	_ = s.Close()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("artifact = %q, %v", got, err)
+	}
+	if e, ok := st.Lookup("pypi", "files/a-1.0.whl"); !ok || e.Origin != store.OriginPrefill {
+		t.Fatalf("stored entry = %+v, %v", e, ok)
+	}
+
+	// A hash mismatch is the store's integrity error; nothing is stored.
+	if s, err := c.Artifact(ctx, src, "files/bad.whl", "", sum([]byte("other")), store.OriginPrefill); err == nil {
+		_, err = io.ReadAll(s)
+		_ = s.Close()
+		if !errors.Is(err, store.ErrIntegrity) {
+			t.Fatalf("mismatch read error = %v", err)
+		}
+	} else if !errors.Is(err, store.ErrIntegrity) {
+		t.Fatalf("mismatch = %v", err)
+	}
+	if _, ok := st.Lookup("pypi", "files/bad.whl"); ok {
+		t.Fatal("a mismatching artifact was stored")
+	}
+
+	transformed := false
+	tr := func([]byte, *http.Response) ([]byte, map[string]string, error) {
+		transformed = true
+		return []byte("rewritten"), nil, nil
+	}
+	e, body, err := c.Meta(ctx, src, "simple/a/", "https://not.used/simple/a/", http.Header{"Accept": {"x/y"}}, time.Minute, tr)
+	if err != nil || !bytes.Equal(body, page) || transformed || e.Meta["content-type"] != "application/vnd.pypi.simple.v1+json" {
+		t.Fatalf("meta = %q %+v, transformed %v, %v", body, e.Meta, transformed, err)
+	}
+
+	if _, err := c.Artifact(ctx, src, "files/broken.whl", "", sum(data), store.OriginPrefill); !errors.Is(err, ErrUpstream) {
+		t.Fatalf("peer 503 = %v, want ErrUpstream", err)
+	}
+	mu.Lock()
+	fail = errors.New("connection refused")
+	mu.Unlock()
+	if _, err := c.Artifact(ctx, src, "files/gone.whl", "", sum(data), store.OriginPrefill); !errors.Is(err, ErrUpstream) {
+		t.Fatalf("peer transport error = %v, want ErrUpstream", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"pypi files/a-1.0.whl ", "pypi files/bad.whl ", "pypi simple/a/ x/y", "pypi files/broken.whl ", "pypi files/gone.whl "}
+	if strings.Join(keys, "|") != strings.Join(want, "|") {
+		t.Fatalf("peer requests = %q, want %q", keys, want)
+	}
+}

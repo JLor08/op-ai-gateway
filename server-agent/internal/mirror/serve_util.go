@@ -23,6 +23,15 @@ const (
 	// MissOffline is the HeaderMirror value of a miss with internet off;
 	// forwarders fail over on it.
 	MissOffline = "miss-offline"
+	// HeaderOrigin is sent by a storage server's peer requests (prefill
+	// routing and fills); with PrefillOrigin, and only from a storage peer
+	// key, the answering server records what it fetches as prefill.
+	HeaderOrigin  = "X-OP-Mirror-Origin"
+	PrefillOrigin = "prefill"
+	// HeaderHolder is on every routed answer of the internal endpoint: the
+	// server id of the mirror server that answered, empty when the resolver
+	// answered from its own store or upstream.
+	HeaderHolder = "X-OP-Mirror-Holder"
 )
 
 // Error codes of mirror answers. They are fixed per code; the message never

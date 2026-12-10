@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/sample"
@@ -53,7 +54,10 @@ type Options struct {
 	// ReloadLeaf re-reads the gateway-issued leaf from cert_dir; ReloadCert
 	// calls it first (nil = nothing to reload).
 	ReloadLeaf func() error
-	Now        func() time.Time
+	// Mirror, when set, serves /v1/mirror/ on the listener (the storage
+	// mirror; it gets the full request path).
+	Mirror http.Handler
+	Now    func() time.Time
 	// Reservations, when set, is the space tracker shared with the other
 	// writers on this host (the copy-target installer), so concurrent jobs of
 	// both roles do not overcommit one volume. nil = the server keeps its own.

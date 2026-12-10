@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package serve
+
+import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/store"
+	"op-ai-server-agent/internal/transfer"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func endpointOf(t *testing.T, srv *httptest.Server, id string, tlsOn bool) transfer.MirrorEndpoint {
+	t.Helper()
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := strconv.Atoi(port)
+	return transfer.MirrorEndpoint{ServerID: id, Host: host, Port: p, TLS: tlsOn, ServerName: "example.com"}
+}
+
+func TestInternalEndpointTokenAndRouting(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string][]string{}
+	record := func(id string, r *http.Request) {
+		mu.Lock()
+		seen[id] = append(seen[id], r.Header.Get("Authorization")+"|"+r.Header.Get(mirror.HeaderOrigin)+"|"+r.URL.RequestURI())
+		mu.Unlock()
+	}
+	// peer-a fails (5xx), peer-b answers misses offline, peer-c serves.
+	peerA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("peer-a", r)
+		http.Error(w, "boom", http.StatusBadGateway)
+	}))
+	defer peerA.Close()
+	peerB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("peer-b", r)
+		w.Header().Set(mirror.HeaderMirror, mirror.MissOffline)
+		http.NotFound(w, r)
+	}))
+	defer peerB.Close()
+	peerC := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("peer-c", r)
+		if r.URL.Path == "/v1/mirror/remote/simple/" {
+			w.Header().Set("Location", "x/") // a relative redirect is relayed, not followed
+			w.WriteHeader(http.StatusMovedPermanently)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("peer page"))
+	}))
+	defer peerC.Close()
+
+	// All httptest TLS servers share one certificate.
+	e := newSvc(t, func(o *Options) { o.PeerTLS = peerTLS(peerA) })
+	e.s.Apply(docOf(section(true)))
+	base, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{
+		{Name: "pypi", Type: "pypi"},
+		{Name: "remote", Type: "pypi", Endpoints: []transfer.MirrorEndpoint{
+			endpointOf(t, peerA, "peer-a", true), endpointOf(t, peerB, "peer-b", true), endpointOf(t, peerC, "peer-c", true),
+		}},
+		{Name: "missing", Type: "pypi", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peerB, "peer-b", true)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if !regexp.MustCompile(`^http://127\.0\.0\.1:[0-9]+/r/[0-9a-f]{64}/$`).MatchString(base) {
+		t.Fatalf("base %q", base)
+	}
+
+	// A local source is served from this server's store with origin prefill
+	// and an empty holder.
+	a := do(t, http.MethodGet, base+"pypi/"+wheelPath("1.0"), "", nil)
+	if a.status != 200 || string(a.body) != string(wheels["1.0"]) {
+		t.Fatalf("local: %d %q", a.status, a.body)
+	}
+	if v, ok := a.header[http.CanonicalHeaderKey(mirror.HeaderHolder)]; !ok || len(v) != 1 || v[0] != "" {
+		t.Fatalf("local holder header %v (present %v)", v, ok)
+	}
+	if ent, ok := e.s.st.Lookup("pypi", wheelPath("1.0")); !ok || ent.Origin != store.OriginPrefill {
+		t.Fatalf("local entry %+v %v", ent, ok)
+	}
+
+	// A remote source is proxied with the peer key and the origin header,
+	// failing over past a 5xx and a miss offline.
+	a = do(t, http.MethodGet, base+"remote/simple/demo/?x=1", "", nil)
+	if a.status != 200 || string(a.body) != "peer page" || a.header.Get(mirror.HeaderHolder) != "peer-c" || a.header.Get("Content-Type") != "text/html" {
+		t.Fatalf("proxied: %d %q %v", a.status, a.body, a.header)
+	}
+	want := "Bearer " + peerSecret + "|prefill|/v1/mirror/remote/simple/demo/?x=1"
+	mu.Lock()
+	for _, id := range []string{"peer-a", "peer-b", "peer-c"} {
+		if len(seen[id]) != 1 || seen[id][0] != want {
+			t.Errorf("%s saw %q, want %q", id, seen[id], want)
+		}
+	}
+	mu.Unlock()
+
+	// Failed endpoints back off: the next request goes to peer-c first.
+	a = do(t, http.MethodGet, base+"remote/simple/other/", "", nil)
+	if a.status != 200 || a.header.Get(mirror.HeaderHolder) != "peer-c" {
+		t.Fatalf("second proxied: %d %v", a.status, a.header)
+	}
+	mu.Lock()
+	if len(seen["peer-a"]) != 1 || len(seen["peer-b"]) != 1 {
+		t.Errorf("backed-off endpoints were asked again: a %d, b %d", len(seen["peer-a"]), len(seen["peer-b"]))
+	}
+	mu.Unlock()
+
+	// Redirects are relayed.
+	if a := do(t, http.MethodGet, base+"remote/simple/", "", nil); a.status != http.StatusMovedPermanently || a.header.Get("Location") != "x/" {
+		t.Fatalf("redirect: %d %v", a.status, a.header)
+	}
+
+	// Every endpoint missing offline: a miss offline.
+	a = do(t, http.MethodGet, base+"missing/simple/demo/", "", nil)
+	if a.status != 404 || a.header.Get(mirror.HeaderMirror) != mirror.MissOffline {
+		t.Fatalf("all endpoints offline: %d %v", a.status, a.header)
+	}
+
+	// Methods, unknown sources and wrong tokens.
+	if a := do(t, http.MethodPost, base+"pypi/simple/demo/", "", nil); a.status != http.StatusMethodNotAllowed {
+		t.Fatalf("POST: %d", a.status)
+	}
+	if a := do(t, http.MethodGet, base+"nope/simple/demo/", "", nil); a.status != 404 || a.code() != "mirror.source_unknown" {
+		t.Fatalf("unknown source: %d %q", a.status, a.body)
+	}
+	tok := strings.TrimSuffix(base[strings.Index(base, "/r/")+3:], "/")
+	wrong := strings.Replace(base, tok, strings.Repeat("0", 64), 1)
+	if a := do(t, http.MethodGet, wrong+"pypi/simple/demo/", "", nil); a.status != 404 {
+		t.Fatalf("wrong token: %d", a.status)
+	}
+	if a := do(t, http.MethodGet, strings.TrimSuffix(base, tok+"/")+"pypi/simple/demo/", "", nil); a.status != 404 {
+		t.Fatalf("no token: %d", a.status)
+	}
+
+	// After stop the port refuses.
+	stop()
+	c := &http.Client{Timeout: 2 * time.Second}
+	if resp, err := c.Get(base + "pypi/simple/demo/"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("answered after stop: %d", resp.StatusCode)
+	}
+}
+
+// TestInternalEndpointAllFailing: no endpoint answers usefully → 502.
+func TestInternalEndpointAllFailing(t *testing.T) {
+	dead := httptest.NewTLSServer(http.NotFoundHandler())
+	ep := endpointOf(t, dead, "dead", true)
+	dead.Close()
+	e := newSvc(t, func(o *Options) { o.PeerTLS = peerTLS(dead) })
+	e.s.Apply(docOf(section(true)))
+	base, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "remote", Endpoints: []transfer.MirrorEndpoint{ep}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	a := do(t, http.MethodGet, base+"remote/simple/demo/", "", nil)
+	if a.status != http.StatusBadGateway || a.code() != "mirror.upstream_failed" {
+		t.Fatalf("got %d %q", a.status, a.body)
+	}
+}

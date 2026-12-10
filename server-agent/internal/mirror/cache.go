@@ -49,6 +49,9 @@ type Cache struct {
 	st  *store.Store
 	f   *Fetcher
 	now func() time.Time
+	// peer, when set, replaces the upstream: every key is taken from
+	// another mirror server (NewPeerCache).
+	peer PeerFunc
 	// commitHook, when set (tests), runs just before an artifact commit.
 	commitHook func(key string)
 
@@ -94,6 +97,46 @@ func NewCache(st *store.Store, f *Fetcher) *Cache {
 		flights:     map[flightKey]*flight{},
 		metaFlights: map[flightKey]*metaFlight{},
 	}
+}
+
+// PeerFunc fetches key (a path below /<source>/) of src from another mirror
+// server's listener. It returns the server's answer as sent (any status);
+// the caller owns the body. h carries the adapter's request headers.
+type PeerFunc func(ctx context.Context, src Source, key string, h http.Header) (*http.Response, error)
+
+// NewPeerCache returns a cache over st that takes every key from another
+// mirror server through get instead of from src's upstream; it serves fills.
+// The adapter runs unchanged on it, so artifacts are verified against the
+// hash the adapter finds, as on any fetch. Metadata is stored as the peer
+// served it -- already in its final, page-relative form -- so the adapter's
+// transform is not run on it. Effective internet does not apply: the peer
+// is not the internet. A peer cache shares the store, not the flights, of
+// the store's main cache; a race costs at most one duplicate fetch (the
+// first artifact commit wins, a later meta commit replaces the page).
+func NewPeerCache(st *store.Store, get PeerFunc) *Cache {
+	c := NewCache(st, NewFetcher(FetcherOptions{}))
+	c.peer = get
+	return c
+}
+
+// get requests key of src: from the peer when the cache has one (the
+// upstream URL is unused), else from upstreamURL through the fetcher.
+func (c *Cache) get(ctx context.Context, src Source, key, upstreamURL string, h http.Header) (*http.Response, error) {
+	if c.peer == nil {
+		return c.f.Get(ctx, src, upstreamURL, h)
+	}
+	resp, err := c.peer(ctx, src, key, h)
+	if err != nil {
+		if errors.Is(err, ErrUpstream) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrUpstream, err)
+	}
+	if resp.StatusCode >= 500 {
+		_ = resp.Body.Close()
+		return nil, &StatusError{Status: resp.StatusCode}
+	}
+	return resp, nil
 }
 
 // Artifact returns the artifact stored under key, fetching it from
@@ -261,7 +304,7 @@ func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, e
 // download fetches upstreamURL into a store writer, publishing progress on
 // fl. It returns the writer (nil when none was begun) and the first error.
 func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamURL string) (*store.Writer, error) {
-	resp, err := c.f.Get(ctx, src, upstreamURL, nil)
+	resp, err := c.get(ctx, src, fl.key.key, upstreamURL, nil)
 	if errors.Is(err, ErrOffline) {
 		return nil, ErrMissOffline
 	}
@@ -477,7 +520,7 @@ func (c *Cache) refreshMeta(ctx context.Context, src Source, key, upstreamURL st
 	old store.Entry, stale []byte, haveOld bool,
 	transform func([]byte, *http.Response) ([]byte, map[string]string, error),
 ) (store.Entry, []byte, error) {
-	resp, err := c.f.Get(ctx, src, upstreamURL, hdr)
+	resp, err := c.get(ctx, src, key, upstreamURL, hdr)
 	if err != nil {
 		return store.Entry{}, nil, err
 	}
@@ -509,7 +552,7 @@ func (c *Cache) refreshMeta(ctx context.Context, src Source, key, upstreamURL st
 		meta["etag"] = etag
 	}
 	out := raw
-	if transform != nil {
+	if transform != nil && c.peer == nil {
 		var tm map[string]string
 		if out, tm, err = c.runTransform(transform, raw, resp, src.Name, key); err != nil {
 			return store.Entry{}, nil, err
