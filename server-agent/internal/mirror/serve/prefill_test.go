@@ -291,3 +291,78 @@ func TestPrefillMarksOnDemandCopies(t *testing.T) {
 		}
 	}
 }
+
+// reportingRunner reports keys it never fetched: first in progress, then in
+// its terminal result with more. It records the origin of the progress
+// keys right after its progress call.
+type reportingRunner struct {
+	st           *store.Store
+	progressKeys []string
+	finalKeys    []string
+	afterReport  map[string]store.Origin
+}
+
+func (f *reportingRunner) Run(_ context.Context, run transfer.MirrorPrefillRun, _ string, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
+	res := transfer.MirrorPrefillResult{
+		RunID: run.RunID, State: "running",
+		Entries:   []transfer.MirrorPrefillEntryResult{},
+		Artifacts: []transfer.MirrorArtifacts{{Source: "pypi", Paths: f.progressKeys}, {Source: "pypi", HolderServerID: "srv-x", Paths: []string{"elsewhere"}}},
+	}
+	progress(res)
+	f.afterReport = map[string]store.Origin{}
+	for _, k := range f.progressKeys {
+		ent, _ := f.st.Lookup("pypi", k)
+		f.afterReport[k] = ent.Origin
+	}
+	res.State = "done"
+	res.Entries = []transfer.MirrorPrefillEntryResult{{Index: 0, State: "ok"}}
+	res.Artifacts = []transfer.MirrorArtifacts{{Source: "pypi", Paths: append(slices.Clone(f.progressKeys), f.finalKeys...)}}
+	return res
+}
+
+// TestPrefillReportMarksStoredPaths pins the service's report-based
+// marking on its own: a runner that reports keys stored on demand without
+// reading them through the cache still leaves them prefill (the progress
+// keys at once, the rest from the terminal result); a sync entry stays
+// sync, and a path held elsewhere is not touched.
+func TestPrefillReportMarksStoredPaths(t *testing.T) {
+	runner := &reportingRunner{progressKeys: []string{"simple/a/", "simple/s/"}, finalKeys: []string{"simple/b/", "simple/gone/"}}
+	e := newSvc(t, func(o *Options) { o.Prefill = runner })
+	runner.st = e.s.st
+	m := section(true)
+	e.s.Apply(docOf(m))
+	put := func(key string, o store.Origin) {
+		t.Helper()
+		w, err := e.s.st.Begin("pypi", key, store.KindMeta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, "page"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Commit(map[string]string{"content-type": "text/html"}, o, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("simple/a/", store.OriginOnDemand)
+	put("simple/b/", store.OriginOnDemand)
+	put("simple/s/", store.OriginSync)
+	put("elsewhere", store.OriginOnDemand)
+	m.Prefill = []transfer.MirrorPrefillRun{{RunID: "pre-1", Sources: []transfer.MirrorRouteSource{{Name: "pypi", Type: "pypi", Primary: true}}}}
+	e.s.Apply(docOf(m))
+	waitReport(t, e.s, func(m *transfer.MirrorReport) bool { return len(m.Prefill) == 1 && m.Prefill[0].State == "done" })
+	if o := runner.afterReport["simple/a/"]; o != store.OriginPrefill {
+		t.Errorf("progress key after its report: origin %v, want prefill", o)
+	}
+	for key, want := range map[string]store.Origin{
+		"simple/a/": store.OriginPrefill, "simple/b/": store.OriginPrefill,
+		"simple/s/": store.OriginSync, "elsewhere": store.OriginOnDemand,
+	} {
+		if ent, ok := e.s.st.Lookup("pypi", key); !ok || ent.Origin != want {
+			t.Errorf("%s: entry %+v %v, want origin %v", key, ent, ok, want)
+		}
+	}
+	if n := e.up.total(); n != 0 {
+		t.Errorf("upstream requests = %d", n)
+	}
+}

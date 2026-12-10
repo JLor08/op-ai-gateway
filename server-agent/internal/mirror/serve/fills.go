@@ -5,7 +5,6 @@ package serve
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/url"
 	"op-ai-server-agent/internal/mirror"
@@ -139,12 +138,9 @@ func (s *Service) stored(source, key string) bool {
 
 // markPrefill marks key as prefill: a path a prefill run reported or a fill
 // took is part of a prefill, whether it was fetched for it or already
-// stored on demand. A key no longer stored is skipped.
-func (s *Service) markPrefill(source, key string) {
-	if err := s.st.MarkOrigin(source, key, store.OriginPrefill); err != nil && !errors.Is(err, store.ErrNotFound) {
-		s.log.Debug("mirror: marking an entry as prefill failed", "source", source, "error", err)
-	}
-}
+// stored on demand. It is the cache's rule (Cache.MarkPrefill): only an
+// on-demand entry changes, a missing key is skipped.
+func (s *Service) markPrefill(source, key string) { s.cache.MarkPrefill(source, key) }
 
 // fetchThrough runs a GET of path on an adapter handler, discarding the
 // body, and returns the answer's status (0 when the handler aborted -- a

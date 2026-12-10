@@ -106,7 +106,8 @@ type flight struct {
 	unverified bool      // commit the entry as unverified
 
 	// prefill is set (under Cache.mu) when a prefill request joined: the
-	// committed entry is marked prefill whatever origin started it.
+	// committed entry is marked prefill whatever origin started it, also
+	// when that request left before the end (a prefill asked for it).
 	prefill bool
 }
 
@@ -255,8 +256,9 @@ func (c *Cache) artifact(ctx context.Context, src Source, key, upstreamURL strin
 }
 
 // takeFlight returns fl, or a flight it starts when fl is nil, with one
-// more reference taken for a request of origin (a prefill request leaves
-// the committed entry prefill). The caller holds c.mu.
+// more reference taken for a request of origin. A prefill request leaves
+// the committed entry prefill, even when it cancels before the download
+// ends: a prefill asked for it. The caller holds c.mu.
 func (c *Cache) takeFlight(fl *flight, src Source, key, upstreamURL string, chk Check, lax bool, origin store.Origin) *flight {
 	if fl == nil {
 		k := flightKey{src.Name, key}
@@ -855,16 +857,23 @@ func (job metaJob) metaOrigin() store.Origin {
 	return job.origin
 }
 
-// upgradeOrigin marks e prefill when a prefill request was served from it
-// and it is on-demand: a copy stored on demand becomes part of the prefill
-// that found it (a hit, a stale copy served, a fetch another request
-// started). A key no longer stored is skipped.
+// upgradeOrigin marks e prefill (MarkPrefill) when a prefill request was
+// served from it and it is on-demand: a copy stored on demand becomes part
+// of the prefill that found it (a hit, a stale copy served, a fetch another
+// request started).
 func (c *Cache) upgradeOrigin(e store.Entry, origin store.Origin) {
-	if origin != store.OriginPrefill || e.Origin != store.OriginOnDemand {
-		return
+	if origin == store.OriginPrefill && e.Origin == store.OriginOnDemand {
+		c.MarkPrefill(e.Source, e.Key)
 	}
-	if err := c.st.MarkOrigin(e.Source, e.Key, store.OriginPrefill); err != nil && !errors.Is(err, store.ErrNotFound) {
-		c.f.log.Debug("mirror: marking an entry as prefill failed", "source", e.Source, "error", err)
+}
+
+// MarkPrefill is the one rule for making a stored entry part of a prefill:
+// an on-demand entry becomes prefill, any other origin (prefill, sync) is
+// kept (store.MarkPrefill). A key no longer stored is skipped; another
+// failure is logged at debug.
+func (c *Cache) MarkPrefill(source, key string) {
+	if err := c.st.MarkPrefill(source, key); err != nil && !errors.Is(err, store.ErrNotFound) {
+		c.f.log.Debug("mirror: marking an entry as prefill failed", "source", source, "error", err)
 	}
 }
 

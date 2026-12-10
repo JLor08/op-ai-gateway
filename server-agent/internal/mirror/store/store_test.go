@@ -1020,3 +1020,39 @@ func TestStoreRemoveExactKey(t *testing.T) {
 		t.Fatalf("second Remove = %v, %v", removed, err)
 	}
 }
+
+// TestMarkPrefillUpgradesOnDemandOnly: MarkPrefill turns an on-demand entry
+// prefill and leaves a sync entry sync; a missing key is ErrNotFound.
+func TestMarkPrefillUpgradesOnDemandOnly(t *testing.T) {
+	s := openStore(t, t.TempDir(), Retention{Mode: "keep"}, 0, newClock())
+	defer s.Close()
+	put := func(key string, o Origin) {
+		t.Helper()
+		w, err := s.Begin("pypi", key, KindMeta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("page")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Commit(nil, o, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("on-demand", OriginOnDemand)
+	put("sync", OriginSync)
+	put("prefill", OriginPrefill)
+	for _, k := range []string{"on-demand", "sync", "prefill"} {
+		if err := s.MarkPrefill("pypi", k); err != nil {
+			t.Fatalf("MarkPrefill(%s): %v", k, err)
+		}
+	}
+	for k, want := range map[string]Origin{"on-demand": OriginPrefill, "sync": OriginSync, "prefill": OriginPrefill} {
+		if e, ok := s.Lookup("pypi", k); !ok || e.Origin != want {
+			t.Errorf("%s: %+v %v, want origin %v", k, e, ok, want)
+		}
+	}
+	if err := s.MarkPrefill("pypi", "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("MarkPrefill(missing) = %v, want ErrNotFound", err)
+	}
+}

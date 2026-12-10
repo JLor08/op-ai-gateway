@@ -617,6 +617,19 @@ func (s *Store) SpaceExhausted() bool {
 // MarkOrigin changes the origin of an existing entry (a prefill run upgrading
 // an entry fetched on demand).
 func (s *Store) MarkOrigin(source, key string, o Origin) error {
+	return s.markOrigin(source, key, o, func(Origin) bool { return true })
+}
+
+// MarkPrefill upgrades an on-demand entry to prefill; an entry of another
+// origin (prefill, sync) is left as it is. The check and the change are one
+// step under the store's lock.
+func (s *Store) MarkPrefill(source, key string) error {
+	return s.markOrigin(source, key, OriginPrefill, func(cur Origin) bool { return cur == OriginOnDemand })
+}
+
+// markOrigin sets the origin of key to o when change accepts its current
+// origin.
+func (s *Store) markOrigin(source, key string, o Origin, change func(Origin) bool) error {
 	if !validSource(source) || o > OriginSync {
 		return errInvalidName
 	}
@@ -630,7 +643,7 @@ func (s *Store) MarkOrigin(source, key string, o Origin) error {
 		return ErrNotFound
 	}
 	e := src.entries[key]
-	if e.Origin == o {
+	if e.Origin == o || !change(e.Origin) {
 		return nil
 	}
 	up := e.clone()
