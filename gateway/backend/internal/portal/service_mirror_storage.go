@@ -55,7 +55,7 @@ func validateStorageMirror(req StorageMirrorRequest, sources map[string]routing.
 		case ss.Priority < 0:
 			return routing.StorageMirrorSettings{}, fmt.Errorf("%w: negative priority", ErrMirrorConfigInvalid)
 		case env != "" && (len(env) > maxMirrorCredentialEnvLen || !mirrorCredentialEnvRE.MatchString(env)):
-			return routing.StorageMirrorSettings{}, fmt.Errorf("%w: credential_env %q", ErrMirrorConfigInvalid, ss.CredentialEnv)
+			return routing.StorageMirrorSettings{}, fmt.Errorf("%w: credential_env %q must start with OP_MIRROR_CRED_ and hold only letters, digits and underscores", ErrMirrorConfigInvalid, ss.CredentialEnv)
 		}
 		seen[ss.SourceID] = true
 		out.Sources = append(out.Sources, routing.StorageMirrorSource{SourceID: ss.SourceID, Priority: ss.Priority, CredentialEnv: env})
@@ -65,7 +65,8 @@ func validateStorageMirror(req StorageMirrorRequest, sources map[string]routing.
 
 // StorageMirror returns a storage server's mirror settings, served sources,
 // peer key time and the agent's mirror report, to anyone who may see the
-// storage server (authorizeStorageCatalog).
+// storage server (authorizeStorageCatalog). The credential env names are a
+// manager's knowledge only, like HFTokenConfigured in the catalog.
 func (s *Service) StorageMirror(ctx context.Context, p auth.Token, serverID string) (StorageMirrorDTO, error) {
 	srv, canManage, err := s.authorizeStorageCatalog(ctx, p, serverID)
 	if err != nil {
@@ -87,9 +88,11 @@ func (s *Service) storageMirrorDTO(ctx context.Context, srv routing.AIServer, ca
 		dto.Internet, dto.Retention, dto.MaxBytes = set.Internet, set.Retention, set.MaxBytes
 		for _, ss := range set.Sources {
 			src := st.byID[ss.SourceID]
-			dto.Sources = append(dto.Sources, StorageMirrorSourceDTO{
-				SourceID: ss.SourceID, Name: src.Name, Type: src.Type, Priority: ss.Priority, CredentialEnv: ss.CredentialEnv,
-			})
+			row := StorageMirrorSourceDTO{SourceID: ss.SourceID, Name: src.Name, Type: src.Type, Priority: ss.Priority}
+			if canManage {
+				row.CredentialEnv = ss.CredentialEnv
+			}
+			dto.Sources = append(dto.Sources, row)
 		}
 	}
 	if id, ok := st.identity(srv.ID, routing.MirrorIdentityStorage); ok {

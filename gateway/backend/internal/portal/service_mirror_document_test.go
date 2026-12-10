@@ -116,7 +116,7 @@ func TestMirrorServeSectionKeysAndScopes(t *testing.T) {
 	p1 := m.profile(t, "p1", MirrorProfileSourceRequest{SourceID: a.ID, Primary: true}, MirrorProfileSourceRequest{SourceID: b.ID})
 	p2 := m.profile(t, "p2", MirrorProfileSourceRequest{SourceID: b.ID, Primary: true}, MirrorProfileSourceRequest{SourceID: c.ID})
 	m.serve(t, m.st.ID, true,
-		StorageMirrorSourceRequest{SourceID: c.ID, Priority: 3, CredentialEnv: "C_TOKEN"},
+		StorageMirrorSourceRequest{SourceID: c.ID, Priority: 3, CredentialEnv: "OP_MIRROR_CRED_C"},
 		StorageMirrorSourceRequest{SourceID: a.ID, Priority: 1},
 		StorageMirrorSourceRequest{SourceID: b.ID, Priority: 2})
 	m.serve(t, m.both.ID, false, StorageMirrorSourceRequest{SourceID: a.ID})
@@ -138,7 +138,7 @@ func TestMirrorServeSectionKeysAndScopes(t *testing.T) {
 	if !slices.Equal(names, []string{"a", "b", "c"}) {
 		t.Fatalf("sources = %v, want priority order a, b, c", names)
 	}
-	if got := sec.Sources[2]; got.CredentialEnv != "C_TOKEN" || got.Type != "pypi" || got.Config["index_url"] != "https://c.example.test/simple" || got.RedirectHosts == nil {
+	if got := sec.Sources[2]; got.CredentialEnv != "OP_MIRROR_CRED_C" || got.Type != "pypi" || got.Config["index_url"] != "https://c.example.test/simple" || got.RedirectHosts == nil {
 		t.Fatalf("source c = %+v", got)
 	}
 	grants := grantsByServer(sec.Keys)

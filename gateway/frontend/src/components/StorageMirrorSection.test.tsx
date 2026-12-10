@@ -20,7 +20,13 @@ function mirror(over: Partial<StorageMirror> = {}): StorageMirror {
     retention: 'lru',
     max_bytes: 10 * 1024 ** 3,
     sources: [
-      { source_id: 's1', name: 'pypi', type: 'pypi', priority: 1, credential_env: 'PYPI_TOKEN' },
+      {
+        source_id: 's1',
+        name: 'pypi',
+        type: 'pypi',
+        priority: 1,
+        credential_env: 'OP_MIRROR_CRED_PYPI',
+      },
     ],
     agent: {
       declared: true,
@@ -109,7 +115,7 @@ describe('StorageMirrorSection', () => {
   it('shows a viewer the sources and usage only', async () => {
     const api = renderIt(mirror());
     const table = await screen.findByRole('table', { name: t.mirrorStorageServedSources });
-    const row = within(table).getByRole('row', { name: /PYPI_TOKEN/ });
+    const row = within(table).getByRole('row', { name: /OP_MIRROR_CRED_PYPI/ });
     expect(within(row).getByText('42')).toBeInTheDocument();
     expect(within(row).getByText('2.00 KiB')).toBeInTheDocument();
     expect(within(row).getByText('1.00 KiB')).toBeInTheDocument();
@@ -171,7 +177,7 @@ describe('StorageMirrorSection', () => {
       retention: 'lru',
       max_bytes: 2 * 1024 ** 3,
       sources: [
-        { source_id: 's1', priority: 3, credential_env: 'PYPI_TOKEN' },
+        { source_id: 's1', priority: 3, credential_env: 'OP_MIRROR_CRED_PYPI' },
         { source_id: 's2', priority: 0, credential_env: '' },
       ],
     });

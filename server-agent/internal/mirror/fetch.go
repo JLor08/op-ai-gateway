@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -29,6 +31,13 @@ var (
 )
 
 const maxRedirects = 5
+
+// credentialEnvRE is the only namespace a source credential may be read
+// from. The gateway names the variable, so without it a gateway admin could
+// make the agent send its own secrets (OP_AGENT_*) or the variable
+// storage_hf_token_env names to a host of the admin's choosing. The gateway
+// refuses other names as well; this check does not rely on it.
+var credentialEnvRE = regexp.MustCompile(`^OP_MIRROR_CRED_[A-Za-z0-9_]+$`)
 
 // FetcherOptions configure a Fetcher.
 type FetcherOptions struct {
@@ -51,6 +60,9 @@ type Fetcher struct {
 	internet func() bool
 	getenv   func(string) string
 	log      *slog.Logger
+	// refusedEnv holds the credential names already warned about, so a
+	// refused name logs once, not on every request.
+	refusedEnv sync.Map
 }
 
 type fetchCtxKey struct{}
@@ -173,10 +185,18 @@ func (f *Fetcher) checkRedirect(req *http.Request, via []*http.Request) error {
 }
 
 // setCredential sets the source's bearer token on a request to the base host
-// and removes any Authorization from every other request.
+// and removes any Authorization from every other request. A variable outside
+// the OP_MIRROR_CRED_ namespace is never read.
 func (f *Fetcher) setCredential(req *http.Request, st *fetchState) {
 	req.Header.Del("Authorization")
 	if st.src.CredentialEnv == "" || normalizeHost(req.URL.Host) != st.base {
+		return
+	}
+	if !credentialEnvRE.MatchString(st.src.CredentialEnv) {
+		if _, seen := f.refusedEnv.LoadOrStore(st.src.CredentialEnv, true); !seen {
+			f.log.Warn("mirror: credential variable outside OP_MIRROR_CRED_ refused; no credential sent",
+				"source", st.src.Name, "variable", st.src.CredentialEnv)
+		}
 		return
 	}
 	if tok := f.getenv(st.src.CredentialEnv); tok != "" {

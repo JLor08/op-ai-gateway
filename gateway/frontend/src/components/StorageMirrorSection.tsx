@@ -319,6 +319,7 @@ export function StorageMirrorSection({
                 <Field
                   id={`storage-mirror-credential-${s.sourceId}`}
                   label={t.mirrorColCredentialEnv}
+                  placeholder="OP_MIRROR_CRED_…"
                   value={s.credentialEnv}
                   onChange={(e) => editRow(i, { credentialEnv: e.target.value })}
                 />

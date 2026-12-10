@@ -150,7 +150,13 @@ and the metadata files (served as published); the project pages are unsigned and
   adapter maps that to the source's own base URL.
 - A source's `credential_env` names an environment variable of the storage agent; its value is
   read per request and sent as `Authorization` to the base host only, never to a redirect host.
-  The gateway stores only the name.
+  The gateway stores only the name, and shows it only to the storage server's managers. The name
+  must start with **`OP_MIRROR_CRED_`**: the gateway chooses the variable and the base URL, so
+  without a namespace a gateway administrator could make the agent send its own secrets
+  (`OP_AGENT_*`) or the variable `storage_hf_token_env` names to a host of their choice. The
+  gateway refuses any other name (`400 mirror.config_invalid`, naming the field), and the agent
+  refuses it on its own: it sends no credential and logs one warning naming the variable, never
+  a value.
 - An idle timeout of 2 min, and metadata bodies capped at 256 MiB.
 
 Adapter failures answer with a code:

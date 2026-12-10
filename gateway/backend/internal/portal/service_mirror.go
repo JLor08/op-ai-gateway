@@ -40,7 +40,11 @@ const (
 
 var (
 	mirrorSourceNameRE    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
-	mirrorCredentialEnvRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// mirrorCredentialEnvRE keeps a source credential inside its own
+	// namespace, so the gateway can never name the agent's own secrets
+	// (OP_AGENT_*) or storage_hf_token_env's variable; the agent enforces the
+	// same prefix.
+	mirrorCredentialEnvRE = regexp.MustCompile(`^OP_MIRROR_CRED_[A-Za-z0-9_]+$`)
 	mirrorHostLabelRE     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	// mirrorReservedNames are the first path segments the storage listener
 	// and the internal endpoint use themselves.

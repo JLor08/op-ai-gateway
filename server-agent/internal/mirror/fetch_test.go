@@ -168,8 +168,8 @@ func TestFetcherCredentialOnlyToBaseHost(t *testing.T) {
 		return respond(r, 200, "blob"), nil
 	}}
 	src := testSource()
-	src.CredentialEnv = "HUB_TOKEN"
-	f := newTestFetcher(ft, true, map[string]string{"HUB_TOKEN": "s3cret"})
+	src.CredentialEnv = "OP_MIRROR_CRED_HUB"
+	f := newTestFetcher(ft, true, map[string]string{"OP_MIRROR_CRED_HUB": "s3cret"})
 	hdr := http.Header{"Authorization": {"Bearer caller-supplied"}}
 	resp, err := f.Get(context.Background(), src, "https://hub.example/simple/a", hdr)
 	if err != nil {
@@ -195,6 +195,43 @@ func TestFetcherCredentialOnlyToBaseHost(t *testing.T) {
 	_ = resp.Body.Close()
 	if got := ft.requests()[2].Header.Get("Authorization"); got != "" {
 		t.Fatalf("direct redirect-host Authorization = %q, want none", got)
+	}
+}
+
+// TestFetcherRefusesCredentialOutsideNamespace: the gateway names the
+// variable, so the agent reads only OP_MIRROR_CRED_*; any other name (the
+// agent's own key, storage_hf_token_env's variable) sends no credential and
+// logs one warning naming the variable, never its value.
+func TestFetcherRefusesCredentialOutsideNamespace(t *testing.T) {
+	ft := &fakeTransport{h: func(r *http.Request) (*http.Response, error) { return respond(r, 200, "ok"), nil }}
+	var logs strings.Builder
+	f := NewFetcher(FetcherOptions{
+		Internet:  func() bool { return true },
+		Transport: ft,
+		Getenv:    func(string) string { return "agent-secret" },
+		Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	for _, name := range []string{"OP_AGENT_TOKEN", "HF_TOKEN", "OP_MIRROR_CRED_", "op_mirror_cred_x"} {
+		src := testSource()
+		src.CredentialEnv = name
+		for range 2 {
+			resp, err := f.Get(context.Background(), src, "https://hub.example/simple/a", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+		}
+		if strings.Count(logs.String(), "variable="+name+"\n") != 1 {
+			t.Fatalf("%s: want one warning naming it, logs:\n%s", name, logs.String())
+		}
+	}
+	for _, r := range ft.requests() {
+		if got := r.Header.Get("Authorization"); got != "" {
+			t.Fatalf("Authorization = %q sent for a refused variable", got)
+		}
+	}
+	if strings.Contains(logs.String(), "agent-secret") {
+		t.Fatalf("a value reached the log: %s", logs.String())
 	}
 }
 

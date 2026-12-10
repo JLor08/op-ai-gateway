@@ -408,7 +408,10 @@ func TestPutStorageMirrorIssuesStorageKey(t *testing.T) {
 		"bad retention":       {Retention: "fifo"},
 		"negative max bytes":  {MaxBytes: -1},
 		"bad credential env":  {Sources: []StorageMirrorSourceRequest{{SourceID: src.ID, CredentialEnv: "1TOKEN"}}},
-		"credential env dash": {Sources: []StorageMirrorSourceRequest{{SourceID: src.ID, CredentialEnv: "MY-TOKEN"}}},
+		"credential env dash": {Sources: []StorageMirrorSourceRequest{{SourceID: src.ID, CredentialEnv: "OP_MIRROR_CRED_MY-TOKEN"}}},
+		"agent secret env":    {Sources: []StorageMirrorSourceRequest{{SourceID: src.ID, CredentialEnv: "OP_AGENT_TOKEN"}}},
+		"outside namespace":   {Sources: []StorageMirrorSourceRequest{{SourceID: src.ID, CredentialEnv: "PYPI_TOKEN"}}},
+		"bare prefix":         {Sources: []StorageMirrorSourceRequest{{SourceID: src.ID, CredentialEnv: "OP_MIRROR_CRED_"}}},
 		"negative priority":   {Sources: []StorageMirrorSourceRequest{{SourceID: src.ID, Priority: -1}}},
 		"source twice":        {Sources: []StorageMirrorSourceRequest{{SourceID: src.ID}, {SourceID: src.ID}}},
 	} {
@@ -421,12 +424,12 @@ func TestPutStorageMirrorIssuesStorageKey(t *testing.T) {
 		t.Fatal("a refused write issued a key")
 	}
 
-	dto, err := put(m.st.ID, StorageMirrorRequest{Internet: true, Retention: "lru", MaxBytes: 1 << 30, Sources: []StorageMirrorSourceRequest{{SourceID: src.ID, Priority: 5, CredentialEnv: "PYPI_TOKEN"}}})
+	dto, err := put(m.st.ID, StorageMirrorRequest{Internet: true, Retention: "lru", MaxBytes: 1 << 30, Sources: []StorageMirrorSourceRequest{{SourceID: src.ID, Priority: 5, CredentialEnv: "OP_MIRROR_CRED_PYPI"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !dto.Internet || !dto.EffectiveInternet || dto.Retention != "lru" || dto.MaxBytes != 1<<30 || dto.PeerKeyCreatedAt == nil ||
-		!slices.Equal(dto.Sources, []StorageMirrorSourceDTO{{SourceID: src.ID, Name: "pypi", Type: "pypi", Priority: 5, CredentialEnv: "PYPI_TOKEN"}}) ||
+		!slices.Equal(dto.Sources, []StorageMirrorSourceDTO{{SourceID: src.ID, Name: "pypi", Type: "pypi", Priority: 5, CredentialEnv: "OP_MIRROR_CRED_PYPI"}}) ||
 		!dto.Agent.Declared || !dto.Agent.Reported || !dto.Agent.Tools["uv"] || !dto.CanManage {
 		t.Fatalf("dto = %+v", dto)
 	}
@@ -441,7 +444,7 @@ func TestPutStorageMirrorIssuesStorageKey(t *testing.T) {
 		t.Fatalf("response leaks the key: %s", raw)
 	}
 	// A second write with sources keeps the key.
-	if _, err := put(m.st.ID, StorageMirrorRequest{Sources: []StorageMirrorSourceRequest{{SourceID: src.ID}}}); err != nil {
+	if _, err := put(m.st.ID, StorageMirrorRequest{Sources: []StorageMirrorSourceRequest{{SourceID: src.ID, CredentialEnv: "OP_MIRROR_CRED_PYPI"}}}); err != nil {
 		t.Fatal(err)
 	}
 	id, _ = m.identity(t, m.st.ID, routing.MirrorIdentityStorage)
@@ -450,11 +453,16 @@ func TestPutStorageMirrorIssuesStorageKey(t *testing.T) {
 	}
 	// A storage manager reads the same view; an AI-side manager cannot see it.
 	view, err := m.svc.StorageMirror(m.e.ctx, m.stCM, m.st.ID)
-	if err != nil || !view.CanManage || len(view.Sources) != 1 {
+	if err != nil || !view.CanManage || len(view.Sources) != 1 || view.Sources[0].CredentialEnv != "OP_MIRROR_CRED_PYPI" {
 		t.Fatalf("stCM view = %+v, %v", view, err)
 	}
 	_, err = m.svc.StorageMirror(m.e.ctx, m.aiCM, m.st.ID)
 	wantErr(t, "aiCM storage view", err, ErrServerNotFound)
+	// A viewer (no manage right) never learns the credential env names.
+	viewer, err := m.svc.storageMirrorDTO(m.e.ctx, m.st, false)
+	if err != nil || viewer.CanManage || len(viewer.Sources) != 1 || viewer.Sources[0].CredentialEnv != "" {
+		t.Fatalf("viewer view = %+v, %v", viewer, err)
+	}
 	// No source left: the key goes.
 	dto, err = put(m.st.ID, StorageMirrorRequest{})
 	if err != nil || dto.PeerKeyCreatedAt != nil || dto.Retention != routing.MirrorRetentionKeep {

@@ -25,7 +25,7 @@ type Source struct {
 	RedirectHosts []string
 	// CredentialEnv names the environment variable holding the upstream
 	// token ("" = none). The token is read per request and sent only to the
-	// base host.
+	// base host, and only from a name that starts with OP_MIRROR_CRED_.
 	CredentialEnv string
 	// BaseURLField is the Config key holding the upstream base URL, taken
 	// from the type's Adapter.BaseURLField by whoever builds the Source.
