@@ -128,6 +128,16 @@ func (m *mirrorFixture) keyHash(t *testing.T, id routing.MirrorIdentity) string 
 	return hex.EncodeToString(sum[:])
 }
 
+// wantMirrorRefErr asserts a request body's reference to a missing source or
+// profile: mirror.config_invalid (a 400, unlike a missing id in the path),
+// with the reference named in the message.
+func wantMirrorRefErr(t *testing.T, what string, err error, ref string) {
+	t.Helper()
+	if !errors.Is(err, ErrMirrorConfigInvalid) || errors.Is(err, ErrMirrorNotFound) || !strings.Contains(err.Error(), ref) {
+		t.Fatalf("%s = %v, want %v naming %q", what, err, ErrMirrorConfigInvalid, ref)
+	}
+}
+
 func TestMirrorConfigRequiresSystem(t *testing.T) {
 	m := newMirrorFixture(t)
 	src := m.source(t, "pypi", "https://pypi.org/simple", "")
@@ -276,10 +286,10 @@ func TestProfileVariantConflict(t *testing.T) {
 	wantErr(t, "a source twice", create(
 		MirrorProfileSourceRequest{SourceID: pypi.ID, Primary: true}, MirrorProfileSourceRequest{SourceID: pypi.ID},
 	), ErrMirrorProfileConflict)
-	wantErr(t, "unknown source", create(MirrorProfileSourceRequest{SourceID: "msrc_missing", Primary: true}), ErrMirrorNotFound)
+	wantMirrorRefErr(t, "unknown profile source", create(MirrorProfileSourceRequest{SourceID: "msrc_missing", Primary: true}), "msrc_missing")
 	prof := m.profile(t, "ok", MirrorProfileSourceRequest{SourceID: pypi.ID, Primary: true}, MirrorProfileSourceRequest{SourceID: cu128.ID})
-	// A source update that moves cu126 into another profile member's group
-	// is checked against the profiles that hold it.
+	// A source update that moves pypi into the group of another source of
+	// the profile is checked against the profiles that hold it.
 	upd := MirrorSourceRequest{Name: "pypi", Type: "pypi", Config: map[string]string{"index_url": "https://pypi.org/simple"}, VariantGroup: "pytorch"}
 	_, err := m.svc.UpdateMirrorSource(m.e.ctx, m.system, pypi.ID, upd)
 	wantErr(t, "source update creating a conflict in "+prof.Name, err, ErrMirrorProfileConflict)
@@ -401,7 +411,7 @@ func TestPutStorageMirrorIssuesStorageKey(t *testing.T) {
 		wantErr(t, what, err, ErrMirrorConfigInvalid)
 	}
 	_, err = put(m.st.ID, StorageMirrorRequest{Sources: []StorageMirrorSourceRequest{{SourceID: "msrc_missing"}}})
-	wantErr(t, "unknown source", err, ErrMirrorNotFound)
+	wantMirrorRefErr(t, "unknown served source", err, "msrc_missing")
 	if _, ok := m.identity(t, m.st.ID, routing.MirrorIdentityStorage); ok {
 		t.Fatal("a refused write issued a key")
 	}
@@ -492,7 +502,7 @@ func TestPutServerMirrorIssuesAIKeyAndCommands(t *testing.T) {
 	wantErr(t, "storage-only server", err, ErrMirrorNotAIServer)
 	missing := "mprf_missing"
 	_, err = m.svc.PutServerMirror(m.e.ctx, m.system, m.both.ID, ServerMirrorRequest{ProfileID: &missing})
-	wantErr(t, "unknown profile", err, ErrMirrorNotFound)
+	wantMirrorRefErr(t, "unknown profile", err, "mprf_missing")
 
 	dto, err := m.svc.PutServerMirror(m.e.ctx, m.system, m.both.ID, ServerMirrorRequest{ProfileID: &prof.ID, ContainerAccess: true})
 	if err != nil {
@@ -705,5 +715,23 @@ func TestMirrorRuntimeCapsWinOverStored(t *testing.T) {
 	sm, _ = m.svc.ServerMirror(m.e.ctx, m.system, m.ai.ID)
 	if sm.Client == nil || sm.Client.Port != 7999 {
 		t.Fatalf("runtime client = %+v", sm.Client)
+	}
+}
+
+func TestRemoveAIRoleBlockedWhileProfileAssigned(t *testing.T) {
+	m := newMirrorFixture(t)
+	src := m.source(t, "pypi", "https://pypi.org/simple", "")
+	prof := m.profile(t, "p", MirrorProfileSourceRequest{SourceID: src.ID, Primary: true})
+	if _, err := m.svc.PutServerMirror(m.e.ctx, m.system, m.both.ID, ServerMirrorRequest{ProfileID: &prof.ID}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := m.svc.SetServerRoles(m.e.ctx, m.system, m.both.ID, []string{routing.ServerRoleStorage})
+	wantErr(t, "remove ai while a profile is assigned", err, ErrServerRoleInUse)
+	// The storage side of the same server is unaffected by the assignment.
+	if _, err := m.svc.PutServerMirror(m.e.ctx, m.system, m.both.ID, ServerMirrorRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.svc.SetServerRoles(m.e.ctx, m.system, m.both.ID, []string{routing.ServerRoleStorage}); err != nil {
+		t.Fatalf("remove ai after unassigning: %v", err)
 	}
 }

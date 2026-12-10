@@ -312,8 +312,10 @@ var (
 // Storage mirror sentinels (service_mirror.go). Each carries its API error
 // code; a wrapped one adds the offending field for logs.
 var (
-	// ErrMirrorNotFound is an unknown mirror source or profile (also one a
-	// request references), or a server without a mirror key to rotate.
+	// ErrMirrorNotFound is an unknown mirror source or profile addressed by
+	// its id, or a server without a mirror key to rotate. A reference to an
+	// unknown source or profile inside a request body is
+	// ErrMirrorConfigInvalid instead.
 	ErrMirrorNotFound = errors.New("mirror.not_found")
 	// ErrMirrorNameTaken is a source or profile name another one holds.
 	ErrMirrorNameTaken = errors.New("mirror.name_taken")
@@ -324,7 +326,8 @@ var (
 	ErrMirrorTypeUnknown = errors.New("mirror.type_unknown")
 	// ErrMirrorConfigInvalid is a source config, redirect host, variant
 	// group, storage setting, credential env name or prefill entry that
-	// fails its check.
+	// fails its check, or a request body referencing a source or profile
+	// that does not exist (the message names it).
 	ErrMirrorConfigInvalid = errors.New("mirror.config_invalid")
 	// ErrMirrorProfileConflict is a profile holding a source twice or two
 	// sources of one variant group.

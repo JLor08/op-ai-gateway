@@ -47,7 +47,7 @@ var (
 
 // mirrorRuntime is the mirror's volatile state on the Service. writeMu
 // serializes the config writes (sources, profiles, settings, identities and
-// the storage-role removal check), so an in-use check and the write it guards
+// the role-removal check), so an in-use check and the write it guards
 // cannot interleave with another write. mu guards the agents' latest mirror
 // capability blocks (Ruling 11: client status and live usage are in memory),
 // which win over the stored copies.
@@ -523,7 +523,7 @@ func validateMirrorProfileSources(in []MirrorProfileSourceRequest, sources map[s
 	for _, ps := range in {
 		src, ok := sources[ps.SourceID]
 		if !ok {
-			return nil, nil, fmt.Errorf("%w: source %q", ErrMirrorNotFound, ps.SourceID)
+			return nil, nil, fmt.Errorf("%w: profile source %q does not exist", ErrMirrorConfigInvalid, ps.SourceID)
 		}
 		if seen[src.ID] {
 			return nil, nil, fmt.Errorf("%w: source %q listed twice", ErrMirrorProfileConflict, src.Name)

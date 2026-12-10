@@ -46,7 +46,7 @@ func validateStorageMirror(req StorageMirrorRequest, sources map[string]routing.
 	seen := map[string]bool{}
 	for _, ss := range req.Sources {
 		if _, ok := sources[ss.SourceID]; !ok {
-			return routing.StorageMirrorSettings{}, fmt.Errorf("%w: source %q", ErrMirrorNotFound, ss.SourceID)
+			return routing.StorageMirrorSettings{}, fmt.Errorf("%w: served source %q does not exist", ErrMirrorConfigInvalid, ss.SourceID)
 		}
 		env := strings.TrimSpace(ss.CredentialEnv)
 		switch {
@@ -180,6 +180,18 @@ func (s *Service) mirrorServesSources(ctx context.Context, serverID string) (boo
 	}), nil
 }
 
+// mirrorProfileAssigned reports whether the server has a mirror profile
+// assigned (checkRemovedRolesUnused).
+func (s *Service) mirrorProfileAssigned(ctx context.Context, serverID string) (bool, error) {
+	ids, err := s.routes.MirrorIdentities(ctx)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(ids, func(id routing.MirrorIdentity) bool {
+		return id.ServerID == serverID && id.Kind == routing.MirrorIdentityAI && id.ProfileID != ""
+	}), nil
+}
+
 // ServerMirror returns a server's mirror assignment, its agent's client
 // report and the setup commands, to anyone who may view the server.
 func (s *Service) ServerMirror(ctx context.Context, p auth.Token, serverID string) (ServerMirrorDTO, error) {
@@ -251,7 +263,7 @@ func (s *Service) PutServerMirror(ctx context.Context, p auth.Token, serverID st
 			return []string{srv.ID}, nil
 		}
 		if _, ok := st.profile(profileID); !ok {
-			return nil, fmt.Errorf("%w: profile %q", ErrMirrorNotFound, profileID)
+			return nil, fmt.Errorf("%w: profile %q does not exist", ErrMirrorConfigInvalid, profileID)
 		}
 		now := s.clock().UTC()
 		ident := cur
