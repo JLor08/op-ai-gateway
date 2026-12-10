@@ -801,6 +801,8 @@ func TestRPCPolicyPassOnlyForClusterWrites(t *testing.T) {
 		if err := op(); err != nil {
 			t.Fatalf("%s: %v", what, err)
 		}
+		// Count the background passes (the mirror family) too.
+		e.settle()
 		if got := e.fake.policyListCount() - before; got != want {
 			t.Fatalf("%s listed policies %d times, want %d", what, got, want)
 		}
@@ -816,7 +818,8 @@ func TestRPCPolicyPassOnlyForClusterWrites(t *testing.T) {
 		return err
 	})
 	lists("DeleteApplication", 1, func() error { return e.svc.DeleteApplication(e.ctx, systemToken(), app.ID) })
-	lists("DeleteServer", 1, func() error {
+	// The access policy and the mirror family's background pass.
+	lists("DeleteServer", 2, func() error {
 		_, err := e.svc.DeleteServer(e.ctx, systemToken(), "plain", false)
 		return err
 	})

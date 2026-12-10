@@ -128,11 +128,17 @@ func (s *Service) loadMirrorDocInputs(ctx context.Context) (mirrorDocInputs, err
 // loadMirrorDocBase reads the inputs without the active work (runs and
 // deletes), for a caller that has read that itself.
 func (s *Service) loadMirrorDocBase(ctx context.Context) (mirrorDocInputs, error) {
-	st, err := s.loadMirrorState(ctx)
+	list, err := s.routes.AIServers(ctx)
 	if err != nil {
 		return mirrorDocInputs{}, err
 	}
-	list, err := s.routes.AIServers(ctx)
+	return s.loadMirrorDocBaseFor(ctx, list)
+}
+
+// loadMirrorDocBaseFor is loadMirrorDocBase over a server list the caller
+// already read.
+func (s *Service) loadMirrorDocBaseFor(ctx context.Context, list []routing.AIServer) (mirrorDocInputs, error) {
+	st, err := s.loadMirrorState(ctx)
 	if err != nil {
 		return mirrorDocInputs{}, err
 	}

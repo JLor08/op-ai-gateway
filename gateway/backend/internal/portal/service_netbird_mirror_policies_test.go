@@ -4,12 +4,15 @@
 package portal
 
 import (
+	"context"
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 )
+
+func allClients(string) bool { return true }
 
 func mirrorRuleTestState() (mirrorState, map[string]routing.AIServer, map[string][]mirrorServing, map[string]int) {
 	servers := map[string]routing.AIServer{
@@ -43,7 +46,7 @@ func mirrorRuleTestState() (mirrorState, map[string]routing.AIServer, map[string
 
 func TestDesiredMirrorRules(t *testing.T) {
 	st, servers, serving, ports := mirrorRuleTestState()
-	got := desiredMirrorRules(st, servers, serving, ports)
+	got := desiredMirrorRules(st, servers, serving, ports, allClients)
 	want := map[string][]storageRule{
 		// ai (profile has src-a) and the peers; ai-x's profile does not match;
 		// "both" holds the ai identity too but needs no rule to itself.
@@ -80,11 +83,14 @@ func TestDesiredMirrorRules(t *testing.T) {
 		st2 := servers["st2"]
 		st2.NetbirdGroupID = ""
 		servers["st2"] = st2
-		got := desiredMirrorRules(st, servers, serving, ports)
+		got := desiredMirrorRules(st, servers, serving, ports, allClients)
 		for _, r := range got["st"] {
-			if r.SourceGroupID == "g-ai" || r.SourceGroupID == "g-" {
+			if r.SourceGroupID == "g-ai" || r.SourceGroupID == "g-st2" {
 				t.Fatalf("a server that is not mesh-ready got a rule: %+v", r)
 			}
+		}
+		if len(got["st"]) != 1 || got["st"][0].SourceGroupID != "g-both" {
+			t.Fatalf("rules of st = %+v, want only the mesh-ready peer", got["st"])
 		}
 		if len(got["st2"]) != 0 {
 			t.Fatalf("a destination that is not mesh-ready got rules: %+v", got["st2"])
@@ -94,26 +100,48 @@ func TestDesiredMirrorRules(t *testing.T) {
 	t.Run("no listener port", func(t *testing.T) {
 		st, servers, serving, ports := mirrorRuleTestState()
 		delete(ports, "st")
-		if got := desiredMirrorRules(st, servers, serving, ports); len(got["st"]) != 0 {
+		if got := desiredMirrorRules(st, servers, serving, ports, allClients); len(got["st"]) != 0 {
 			t.Fatalf("rules without a port = %+v", got["st"])
 		}
 	})
 
 	t.Run("nothing served", func(t *testing.T) {
 		st, servers, _, ports := mirrorRuleTestState()
-		if got := desiredMirrorRules(st, servers, nil, ports); len(got) != 0 {
+		if got := desiredMirrorRules(st, servers, nil, ports, allClients); len(got) != 0 {
 			t.Fatalf("rules with nothing served = %+v", got)
 		}
 	})
 
-	t.Run("profile without a server role or identity", func(t *testing.T) {
+	t.Run("no ai role", func(t *testing.T) {
 		st, servers, serving, ports := mirrorRuleTestState()
 		ai := servers["ai"]
 		ai.Roles = []string{routing.ServerRoleStorage}
 		servers["ai"] = ai
-		got := desiredMirrorRules(st, servers, serving, ports)
+		got := desiredMirrorRules(st, servers, serving, ports, allClients)
 		if slices.Contains(got["st"], storageRule{SourceGroupID: "g-ai", DestGroupID: "g-st", Port: "7443"}) {
 			t.Fatal("a server without the ai role got a client rule")
+		}
+	})
+
+	t.Run("server without an ai identity", func(t *testing.T) {
+		st, servers, serving, ports := mirrorRuleTestState()
+		servers["ai-no-id"] = meshServer("ai-no-id", "100.64.0.9", routing.ServerRoleAI)
+		got := desiredMirrorRules(st, servers, serving, ports, allClients)
+		for _, r := range got["st"] {
+			if r.SourceGroupID == "g-ai-no-id" {
+				t.Fatalf("a server without a profile got a rule: %+v", r)
+			}
+		}
+	})
+
+	t.Run("client known to lack mirror_client", func(t *testing.T) {
+		st, servers, serving, ports := mirrorRuleTestState()
+		got := desiredMirrorRules(st, servers, serving, ports, func(id string) bool { return id != "ai" })
+		if slices.Contains(got["st"], storageRule{SourceGroupID: "g-ai", DestGroupID: "g-st", Port: "7443"}) {
+			t.Fatal("a client without mirror_client got a rule")
+		}
+		if !slices.Contains(got["st"], storageRule{SourceGroupID: "g-both", DestGroupID: "g-st", Port: "7443"}) {
+			t.Fatal("the other client lost its rule")
 		}
 	})
 }
@@ -129,7 +157,7 @@ func TestMirrorPolicyPrefixDistinct(t *testing.T) {
 func TestMirrorPolicyRequestShape(t *testing.T) {
 	st := meshServer("st", "100.64.0.1", routing.ServerRoleStorage)
 	rules := []storageRule{{SourceGroupID: "g-a", DestGroupID: "g-st", Port: "7443"}, {SourceGroupID: "g-b", DestGroupID: "g-st", Port: "7443"}}
-	req := desiredMirrorPolicyRequest(st, rules)
+	req := mirrorFamily.request(st, rules)
 	desc := managedPolicyDescription(netbirdMirrorPolicyPurpose)
 	if req.Name != "op-gw-mirror-st" || !req.Enabled || req.Description != desc || len(req.Rules) != 2 {
 		t.Fatalf("request = %+v", req)
@@ -347,5 +375,67 @@ func TestMirrorWriteReconcilesPoliciesAsync(t *testing.T) {
 	e.settle()
 	if e.fake.policyCreateCountByName("op-gw-mirror-st") != 1 {
 		t.Fatal("a second pass over a matching policy created it again")
+	}
+}
+
+// A server known to lack mirror_client gets no rule; one whose declaration is
+// not known yet keeps it (as everywhere else, a restart must not drop it).
+func TestMirrorPoliciesFollowClientDeclaration(t *testing.T) {
+	e := newMirrorPolicyEnv(t)
+	e.serve("st", "src-a")
+	e.identity("a", routing.MirrorIdentityAI, "p-src-a")
+	e.identity("b", routing.MirrorIdentityAI, "p-src-a")
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"st": {AgentFeatureStorageRole, AgentFeatureMirrorServe}, "a": {AgentFeatureMirrorClient}, "b": {},
+	}
+	e.reconcile()
+	if got := policyGrants(t, e.fake.createdPolicyByName("op-gw-mirror-st")); !slices.Equal(got, []string{"g-a>g-st:7443"}) {
+		t.Fatalf("grants = %v", got)
+	}
+}
+
+// profileReadFailingStore fails the profile read the pass derives its rules from.
+type profileReadFailingStore struct{ routing.Store }
+
+func (*profileReadFailingStore) MirrorProfiles(context.Context) ([]routing.MirrorProfile, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestMirrorPolicyPassSkippedOnMirrorStateError(t *testing.T) {
+	e := newMirrorPolicyEnv(t)
+	e.serve("st", "src-a")
+	e.identity("a", routing.MirrorIdentityAI, "p-src-a")
+	seedMirrorPolicy(e.fake, "pol-other", "gone", storageRule{"g-a", "g-gone", "1"})
+	e.svc.routes = &profileReadFailingStore{Store: e.routes}
+	e.reconcile()
+	if e.fake.deletedPolicyCount() != 0 || e.fake.policyCreateCount() != 0 || e.fake.policyUpdateCount() != 0 {
+		t.Fatal("an unreadable mirror state deleted, created or updated policies")
+	}
+}
+
+// Deleting an AI server reconciles the family: its rule goes.
+func TestDeleteServerReconcilesMirrorPolicies(t *testing.T) {
+	e := newMirrorPolicyEnv(t)
+	e.serve("st", "src-a")
+	e.identity("a", routing.MirrorIdentityAI, "p-src-a")
+	seedMirrorPolicy(e.fake, "pol-st", "st", storageRule{"g-a", "g-st", "7443"})
+	if _, err := e.svc.DeleteServer(e.ctx, systemToken(), "a", false); err != nil {
+		t.Fatal(err)
+	}
+	e.settle()
+	if !e.fake.wasPolicyDeleted("pol-st") {
+		t.Fatal("the deleted server's rule was not removed")
+	}
+}
+
+// A capability change notifies the dependents and reconciles the family.
+func TestNotifyMirrorDependentsReconcilesMirrorPolicies(t *testing.T) {
+	e := newMirrorPolicyEnv(t)
+	e.serve("st", "src-a")
+	e.identity("a", routing.MirrorIdentityAI, "p-src-a")
+	e.svc.NotifyMirrorDependents(e.ctx, "st")
+	e.settle()
+	if got := policyGrants(t, e.fake.createdPolicyByName("op-gw-mirror-st")); !slices.Equal(got, []string{"g-a>g-st:7443"}) {
+		t.Fatalf("grants = %v", got)
 	}
 }

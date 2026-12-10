@@ -11,7 +11,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -99,83 +98,15 @@ func desiredStorageRules(jobs []routing.StorageJob, servers map[string]routing.A
 	return out
 }
 
+// storageFamily is the "op-gw-storage-<id>" policy family.
+var storageFamily = storageRuleFamily{prefix: StoragePolicyPrefix, purpose: netbirdStoragePolicyPurpose, label: "storage"}
+
 // desiredStoragePolicyRequest builds the "op-gw-storage-<storage server id>"
 // policy: one accept/tcp/unidirectional rule per target group, each opening the
 // listen port only. Rules are named by position, which the sorted grants keep
 // stable.
 func desiredStoragePolicyRequest(storage routing.AIServer, rules []storageRule) netbird.PolicyRequest {
-	name := StoragePolicyPrefix + storage.ID
-	desc := managedPolicyDescription(netbirdStoragePolicyPurpose)
-	out := make([]netbird.PolicyRuleRequest, 0, len(rules))
-	for i, r := range rules {
-		out = append(out, netbird.PolicyRuleRequest{
-			Name:          name + "-" + strconv.Itoa(i+1),
-			Description:   desc,
-			Enabled:       true,
-			Action:        "accept",
-			Bidirectional: false,
-			Protocol:      "tcp",
-			Ports:         []string{r.Port},
-			Sources:       []string{r.SourceGroupID},
-			Destinations:  []string{r.DestGroupID},
-		})
-	}
-	return netbird.PolicyRequest{Name: name, Description: desc, Enabled: true, Rules: out}
-}
-
-// storagePolicyMatches reports whether p grants exactly the given rules and
-// nothing else (same strictness as rpcPolicyMatches).
-func storagePolicyMatches(p netbird.Policy, rules []storageRule) bool {
-	desc := managedPolicyDescription(netbirdStoragePolicyPurpose)
-	if !p.Enabled || p.Description != desc || len(p.Rules) != len(rules) {
-		return false
-	}
-	got := make([]storageRule, 0, len(p.Rules))
-	for _, r := range p.Rules {
-		if !r.Enabled || r.Action != "accept" || r.Bidirectional || r.Protocol != "tcp" || r.Description != desc ||
-			len(r.PortRanges) != 0 || len(r.Ports) != 1 || len(r.Sources) != 1 || len(r.Destinations) != 1 {
-			return false
-		}
-		got = append(got, storageRule{SourceGroupID: r.Sources[0].ID, DestGroupID: r.Destinations[0].ID, Port: r.Ports[0]})
-	}
-	want := slices.Clone(rules)
-	sortStorageRules(got)
-	sortStorageRules(want)
-	return slices.Equal(got, want)
-}
-
-// existingStoragePolicies indexes the op-gw-storage policies by storage server
-// id; of a duplicated name only the first is kept, the rest are extras.
-func existingStoragePolicies(policies []netbird.Policy) (existing map[string]netbird.Policy, extras []netbird.Policy) {
-	existing = map[string]netbird.Policy{}
-	for _, p := range policies {
-		if !strings.HasPrefix(p.Name, StoragePolicyPrefix) {
-			continue
-		}
-		id := strings.TrimPrefix(p.Name, StoragePolicyPrefix)
-		if _, dup := existing[id]; dup {
-			extras = append(extras, p)
-			continue
-		}
-		existing[id] = p
-	}
-	return existing, extras
-}
-
-// applyStoragePolicy creates storage's policy when there is none and rewrites
-// cur when it does not grant exactly rules. Best-effort.
-func applyStoragePolicy(ctx context.Context, ncfg netbird.Config, storage routing.AIServer, rules []storageRule, cur netbird.Policy, exists bool) {
-	req := desiredStoragePolicyRequest(storage, rules)
-	switch {
-	case !exists:
-		if _, err := netbird.CreatePolicy(ctx, ncfg, netbirdCallTimeout, req); err != nil {
-			slog.Debug("storage policy reconcile: create", "server_id", storage.ID, "error", err)
-		}
-	case !storagePolicyMatches(cur, rules):
-		if _, err := netbird.UpdatePolicy(ctx, ncfg, netbirdCallTimeout, cur.ID, req); err != nil {
-			slog.Debug("storage policy reconcile: update", "server_id", storage.ID, "error", err)
-		}
-	}
+	return storageFamily.request(storage, rules)
 }
 
 // storagePolicyInputs reads what the desired rules derive from: every queued
@@ -273,29 +204,7 @@ func (s *Service) reconcileStoragePoliciesWith(ctx context.Context, ncfg netbird
 		return
 	}
 	desired := desiredStorageRules(jobs, byID, ports, now)
-	existing, extras := existingStoragePolicies(policies)
-	for _, p := range extras {
-		if err := netbird.DeletePolicy(ctx, ncfg, netbirdCallTimeout, p.ID); err != nil {
-			slog.Debug("storage policy reconcile: delete duplicate", "policy_id", p.ID, "error", err)
-		}
-	}
-	ids := make([]string, 0, len(desired))
-	for id := range desired {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		cur, ok := existing[id]
-		applyStoragePolicy(ctx, ncfg, byID[id], desired[id], cur, ok)
-	}
-	for id, p := range existing {
-		if _, ok := desired[id]; ok {
-			continue
-		}
-		if err := netbird.DeletePolicy(ctx, ncfg, netbirdCallTimeout, p.ID); err != nil {
-			slog.Debug("storage policy reconcile: delete", "server_id", id, "error", err)
-		}
-	}
+	storageFamily.sync(ctx, ncfg, byID, desired, policies)
 }
 
 // storagePolicyPassTimeout bounds a pass run for a request or a capability
@@ -305,19 +214,13 @@ const storagePolicyPassTimeout = 30 * time.Second
 // reconcileStoragePoliciesDetached runs one pass on a context detached from
 // the caller's, bounded by storagePolicyPassTimeout.
 func (s *Service) reconcileStoragePoliciesDetached(ctx context.Context) {
-	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storagePolicyPassTimeout)
-	defer cancel()
-	s.reconcileStoragePolicies(dctx)
+	s.reconcileFamilyDetached(ctx, s.reconcileStoragePolicies)
 }
 
 // reconcileStoragePoliciesAsync starts a background pass, tracked like the
 // other policy side effects.
 func (s *Service) reconcileStoragePoliciesAsync() {
-	s.netbird.policySideEffectWG.Add(1)
-	go func() {
-		defer s.netbird.policySideEffectWG.Done()
-		s.reconcileStoragePoliciesDetached(context.Background())
-	}()
+	s.reconcileFamilyAsync(s.reconcileStoragePolicies)
 }
 
 // reconcileStoragePolicies is the synchronous hook of copy job creation: it
@@ -325,25 +228,5 @@ func (s *Service) reconcileStoragePoliciesAsync() {
 // for a new copy exists before the target first connects. Gated on the module
 // and on policy management; best-effort and never fails the request.
 func (s *Service) reconcileStoragePolicies(ctx context.Context) {
-	s.netbird.policyMu.Lock()
-	defer s.netbird.policyMu.Unlock()
-	cfg, ok, err := s.NetbirdConfig(ctx)
-	if err != nil || !ok {
-		return
-	}
-	if !s.NetbirdPolicySettings(ctx, 0).ManagePolicies {
-		return
-	}
-	ncfg := netbird.Config{URL: cfg.URL, Token: cfg.Token}
-	policies, err := netbird.ListPolicies(ctx, ncfg, netbirdCallTimeout)
-	if err != nil {
-		slog.Debug("storage policy reconcile: list policies", "error", err)
-		return
-	}
-	servers, err := s.routes.AIServers(ctx)
-	if err != nil {
-		slog.Debug("storage policy reconcile: list servers", "error", err)
-		return
-	}
-	s.reconcileStoragePoliciesWith(ctx, ncfg, servers, policies)
+	s.reconcileFamilyLocked(ctx, storageFamily.label, s.reconcileStoragePoliciesWith)
 }
