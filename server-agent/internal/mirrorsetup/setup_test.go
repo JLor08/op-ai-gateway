@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"os"
@@ -688,5 +689,108 @@ func TestSetupToleratesADirectoryAppearingBeforeMkdir(t *testing.T) {
 	}
 	if _, has := readState(t, o)["created_dirs"]; has {
 		t.Fatal("a directory that appeared meanwhile was recorded as created")
+	}
+}
+
+const envBlockFmt = "# BEGIN op-ai-server-agent mirror\n" +
+	"HF_ENDPOINT=http://127.0.0.1:%d/%s\n" +
+	"HF_HUB_DISABLE_XET=1\n" +
+	"# END op-ai-server-agent mirror\n"
+
+func envBlock(port int, hf string) string { return fmt.Sprintf(envBlockFmt, port, hf) }
+
+func TestHFFlagWritesEnvironmentBlock(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, environmentPath), []byte("PATH=\"/usr/bin\"\n"), 0o644)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	got := string(readFile(t, rooted(o, environmentPath)))
+	if want := "PATH=\"/usr/bin\"\n" + envBlock(7480, "hf"); got != want {
+		t.Fatalf("/etc/environment = %q, want %q", got, want)
+	}
+	if !isWindows() {
+		fi, err := os.Stat(rooted(o, environmentPath))
+		if err != nil || fi.Mode().Perm() != 0o644 {
+			t.Fatalf("mode = %v (err %v), want 0644", fi.Mode().Perm(), err)
+		}
+	}
+	st := readState(t, o)
+	env, _ := st["environment"].(map[string]any)
+	if env["backup"] != "/etc/op-ai-mirror/backup/environment" || st["hf"] != "hf" {
+		t.Fatalf("state = %v, want hf and the environment backup", st)
+	}
+	if b := readFile(t, rooted(o, "/etc/op-ai-mirror/backup/environment")); string(b) != "PATH=\"/usr/bin\"\n" {
+		t.Fatalf("backup = %q", b)
+	}
+}
+
+func TestHFMissingEnvironmentFileIsCreated(t *testing.T) {
+	o := testOptions(t)
+	mustRun(t, o, "--system-tools", "--hf", "hf", "--port", "7500")
+	if got, want := string(readFile(t, rooted(o, environmentPath))), envBlock(7500, "hf"); got != want {
+		t.Fatalf("/etc/environment = %q, want %q", got, want)
+	}
+	if env, _ := readState(t, o)["environment"].(map[string]any); env == nil || env["backup"] != nil {
+		t.Fatalf("state environment = %v, want an entry without backup", env)
+	}
+	mustRun(t, o, "--remove")
+	if b := readFile(t, rooted(o, environmentPath)); len(b) != 0 {
+		t.Fatalf("/etc/environment after remove = %q, want empty", b)
+	}
+}
+
+func TestHFRemoveRestoresOtherEdits(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, environmentPath), []byte("PATH=\"/usr/bin\"\n"), 0o644)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	p := rooted(o, environmentPath)
+	writeFile(t, p, append(readFile(t, p), "LANG=C.UTF-8\n"...), 0o644)
+	mustRun(t, o, "--remove")
+	if got, want := string(readFile(t, p)), "PATH=\"/usr/bin\"\nLANG=C.UTF-8\n"; got != want {
+		t.Fatalf("/etc/environment = %q, want %q", got, want)
+	}
+	absent(t, rooted(o, "/etc/op-ai-mirror/backup/environment"))
+}
+
+func TestHFRerunDoesNotStack(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, environmentPath), []byte("PATH=\"/usr/bin\"\n"), 0o644)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	mustRun(t, o, "--system-tools", "--hf", "hf2")
+	got := string(readFile(t, rooted(o, environmentPath)))
+	if want := "PATH=\"/usr/bin\"\n" + envBlock(7480, "hf2"); got != want {
+		t.Fatalf("/etc/environment = %q, want %q", got, want)
+	}
+}
+
+func TestHFOperatorLineLeftAlone(t *testing.T) {
+	for _, line := range []string{"HF_ENDPOINT=https://x\n", "export HF_HUB_DISABLE_XET=0\n"} {
+		o := testOptions(t)
+		writeFile(t, rooted(o, environmentPath), []byte(line), 0o644)
+		out := mustRun(t, o, "--system-tools", "--hf", "hf")
+		if got := string(readFile(t, rooted(o, environmentPath))); got != line {
+			t.Fatalf("/etc/environment = %q, want %q unchanged", got, line)
+		}
+		if !strings.Contains(out, "is already set in /etc/environment; not changed") {
+			t.Fatalf("output %q lacks the warning", out)
+		}
+		if _, ok := readState(t, o)["environment"]; ok {
+			t.Fatal("state records an environment entry")
+		}
+		absent(t, rooted(o, "/etc/op-ai-mirror/backup/environment"))
+	}
+}
+
+func TestNoPyPI(t *testing.T) {
+	o := testOptions(t)
+	mustRun(t, o, "--system-tools", "--no-pypi", "--hf", "hf")
+	absent(t, rooted(o, pipConfPath))
+	absent(t, rooted(o, uvTomlPath))
+	if st := readState(t, o); st["pypi"] != "" {
+		t.Fatalf("state pypi = %v, want empty", st["pypi"])
+	}
+	for _, args := range [][]string{{"--no-pypi", "--pypi", "x"}, {"--no-pypi", "--pypi-extra", "a"}, {"--hf", "Bad_Name"}} {
+		if err := Run(testOptions(t), args, io.Discard); err == nil || exitCode(t, err) != 2 {
+			t.Fatalf("%v: err = %v, want exit 2", args, err)
+		}
 	}
 }

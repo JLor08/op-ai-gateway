@@ -32,11 +32,12 @@ import (
 
 // The files mirror-setup manages, as host paths (below Options.Root).
 const (
-	pipConfPath = "/etc/pip.conf"
-	uvTomlPath  = "/etc/uv/uv.toml"
-	stateDir    = "/etc/op-ai-mirror"
-	statePath   = stateDir + "/state.json"
-	backupDir   = stateDir + "/backup"
+	pipConfPath     = "/etc/pip.conf"
+	uvTomlPath      = "/etc/uv/uv.toml"
+	environmentPath = "/etc/environment"
+	stateDir        = "/etc/op-ai-mirror"
+	statePath       = stateDir + "/state.json"
+	backupDir       = stateDir + "/backup"
 )
 
 // managedPaths are the only files a state may name (in write order).
@@ -137,6 +138,8 @@ type flags struct {
 	remove      bool
 	pypi        string
 	pypiExtra   []string
+	hf          string
+	noPyPI      bool
 }
 
 // state is state.json. Paths are host paths (never below Options.Root).
@@ -147,7 +150,11 @@ type state struct {
 	Containers  bool        `json:"containers"`
 	PyPI        string      `json:"pypi"`
 	PyPIExtra   []string    `json:"pypi_extra"`
+	HF          string      `json:"hf,omitempty"`
 	Files       []fileEntry `json:"files"`
+	// Environment is the /etc/environment block of --hf (absent without
+	// one).
+	Environment *envEntry `json:"environment,omitempty"`
 	// CreatedDirs are the system directories mirror-setup created for its
 	// files (only /etc/uv), removed again when empty on restore. Absent in
 	// states of earlier runs.
@@ -162,13 +169,22 @@ type fileEntry struct {
 	Backup string `json:"backup,omitempty"`
 }
 
+// envEntry is the /etc/environment change of --hf: the backup of the file
+// (empty when there was none) made before the block was appended.
+type envEntry struct {
+	Backup string `json:"backup,omitempty"`
+}
+
 const usageText = `usage: server-agent mirror-setup [--port N] [--system-tools] [--containers]
-                                 [--pypi NAME] [--pypi-extra A,B]
+                                 [--pypi NAME] [--pypi-extra A,B] [--no-pypi]
+                                 [--hf NAME]
        server-agent mirror-setup --remove
 
 Points the system-wide pip and uv at the local mirror forwarder
-(/etc/pip.conf, /etc/uv/uv.toml) and records the setup in
-/etc/op-ai-mirror/state.json. Run as root on Linux.
+(/etc/pip.conf, /etc/uv/uv.toml; not with --no-pypi) and, with --hf and
+--system-tools, HF_ENDPOINT at its Hugging Face source (a block in
+/etc/environment). The setup is recorded in /etc/op-ai-mirror/state.json.
+Run as root on Linux.
 `
 
 // Run is mirror-setup: parse args, check the preconditions, restore what a
@@ -228,6 +244,8 @@ func parseArgs(args []string, stdout io.Writer) (flags, error) {
 	fs.BoolVar(&f.remove, "remove", false, "restore the backups and remove the setup")
 	fs.StringVar(&f.pypi, "pypi", "pypi", "the profile's primary pypi source")
 	fs.StringVar(&extra, "pypi-extra", "", "the profile's extra pypi sources, comma-separated, in profile order")
+	fs.BoolVar(&f.noPyPI, "no-pypi", false, "set up no pypi source (no pip.conf, no uv.toml)")
+	fs.StringVar(&f.hf, "hf", "", "the profile's Hugging Face source (HF_ENDPOINT in /etc/environment)")
 	if err := parseFlagSet(fs, args, stdout); err != nil {
 		return flags{}, err
 	}
@@ -238,6 +256,13 @@ func parseArgs(args []string, stdout io.Writer) (flags, error) {
 			return flags{}, usageErr("--remove takes no other flags")
 		}
 		return f, nil
+	}
+	if f.noPyPI {
+		explicit := false
+		fs.Visit(func(fl *flag.Flag) { explicit = explicit || fl.Name == "pypi" || fl.Name == "pypi-extra" })
+		if explicit {
+			return flags{}, usageErr("--no-pypi cannot be combined with --pypi or --pypi-extra")
+		}
 	}
 	if err := f.validate(extra); err != nil {
 		return flags{}, err
@@ -286,10 +311,17 @@ func (f *flags) validate(extra string) error {
 	if f.port < minPort || f.port > maxPort {
 		return usageErr("--port must be between %d and %d", minPort, maxPort)
 	}
+	if f.hf != "" && !clientcfg.ValidSourceName(f.hf) {
+		return usageErr("--hf %q is not a valid source name", f.hf)
+	}
+	f.pypiExtra = []string{}
+	if f.noPyPI {
+		f.pypi = ""
+		return nil
+	}
 	if !clientcfg.ValidSourceName(f.pypi) {
 		return usageErr("--pypi %q is not a valid source name", f.pypi)
 	}
-	f.pypiExtra = []string{}
 	if extra == "" {
 		return nil
 	}
@@ -342,6 +374,9 @@ func (s *setup) readState() (*state, error) {
 			return nil, failErr(msgPrefix + statePath + " names a file mirror-setup does not manage; move it away to start over")
 		}
 	}
+	if st.Environment != nil && !validBackup(st.Environment.Backup) {
+		return nil, failErr(msgPrefix + statePath + " names a backup mirror-setup does not manage; move it away to start over")
+	}
 	for _, d := range st.CreatedDirs {
 		if !slices.Contains(trackedDirs, d) {
 			return nil, failErr(msgPrefix + statePath + " names a directory mirror-setup does not manage; move it away to start over")
@@ -356,10 +391,16 @@ func validEntry(e fileEntry) bool {
 	if !slices.Contains(managedPaths, e.Path) {
 		return false
 	}
-	if e.Backup == "" {
+	return validBackup(e.Backup)
+}
+
+// validBackup accepts "" (no backup) and a name directly below the backup
+// directory.
+func validBackup(backup string) bool {
+	if backup == "" {
 		return true
 	}
-	dir, name := path.Split(e.Backup)
+	dir, name := path.Split(backup)
 	return dir == backupDir+"/" && name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `\`)
 }
 
@@ -378,6 +419,13 @@ func (s *setup) restore(prev *state) error {
 		if err := s.restoreFile(e); err != nil {
 			left = append(left, e)
 			errs = append(errs, err)
+		}
+	}
+	if prev.Environment != nil {
+		if err := s.restoreEnvironment(*prev.Environment); err != nil {
+			errs = append(errs, err)
+		} else {
+			prev.Environment = nil
 		}
 	}
 	if len(errs) == 0 {
@@ -537,10 +585,28 @@ func (s *setup) finishRemove(had bool) error {
 func (s *setup) apply(f flags) error {
 	st := &state{
 		Version: stateVersion, Port: f.port, SystemTools: f.systemTools, Containers: f.containers,
-		PyPI: f.pypi, PyPIExtra: f.pypiExtra, Files: []fileEntry{},
+		PyPI: f.pypi, PyPIExtra: f.pypiExtra, HF: f.hf, Files: []fileEntry{},
 		At: s.o.Now().UTC().Format(time.RFC3339),
 	}
 	if f.systemTools {
+		if err := s.applySystemTools(st, f); err != nil {
+			if serr := s.writeState(st, true); serr != nil {
+				return errors.Join(err, opErr("write the setup state", serr))
+			}
+			return err
+		}
+	}
+	if err := s.writeState(st, true); err != nil {
+		return opErr("write the setup state", err)
+	}
+	s.say(msgPrefix+"done (port %d)", f.port)
+	return nil
+}
+
+// applySystemTools writes pip.conf and uv.toml (only with a pypi source)
+// and the /etc/environment block (only with --hf).
+func (s *setup) applySystemTools(st *state, f flags) error {
+	if f.pypi != "" {
 		profile := clientcfg.Profile{Host: "127.0.0.1", Port: f.port, PyPI: []clientcfg.PySource{{Name: f.pypi, Primary: true}}}
 		for _, name := range f.pypiExtra {
 			profile.PyPI = append(profile.PyPI, clientcfg.PySource{Name: name})
@@ -548,18 +614,15 @@ func (s *setup) apply(f flags) error {
 		contents := map[string][]byte{pipConfPath: clientcfg.PipConf(profile), uvTomlPath: clientcfg.UVToml(profile)}
 		for _, p := range managedPaths {
 			if err := s.writeManaged(st, p, contents[p]); err != nil {
-				applyErr := opErr("write "+p, err)
-				if serr := s.writeState(st, true); serr != nil {
-					return errors.Join(applyErr, opErr("write the setup state", serr))
-				}
-				return applyErr
+				return opErr("write "+p, err)
 			}
 		}
 	}
-	if err := s.writeState(st, true); err != nil {
-		return opErr("write the setup state", err)
+	if f.hf != "" {
+		if err := s.writeEnvironment(st, f); err != nil {
+			return opErr("write "+environmentPath, err)
+		}
 	}
-	s.say(msgPrefix+"done (port %d)", f.port)
 	return nil
 }
 
