@@ -1072,6 +1072,13 @@ func TestPrefillFillTargetGoneFailsAtOnce(t *testing.T) {
 	if !slices.Contains(m.notified, m.ai.ID) {
 		t.Fatalf("ai not republished after st2's delete: %v", m.notified)
 	}
+	// The other storage servers drop st2's peer key from their grants now,
+	// not at their next poll.
+	for _, id := range []string{m.st.ID, m.both.ID} {
+		if !slices.Contains(m.notified, id) {
+			t.Fatalf("%s not republished after st2's delete: %v", id, m.notified)
+		}
+	}
 	if got, want := routed(), []string{m.both.ID, m.st.ID}; !slices.Equal(got, want) {
 		t.Fatalf("ai routes to %v after st2's delete, want %v", got, want)
 	}

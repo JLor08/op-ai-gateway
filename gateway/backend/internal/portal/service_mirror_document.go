@@ -636,6 +636,24 @@ func (s *Service) NotifyMirrorDependents(ctx context.Context, serverID string) {
 	}
 }
 
+// mirrorDeleteDependents lists the servers to republish when serverID is
+// deleted: its mirrorDependents and, when it holds a mirror identity or
+// serves a source, every server the mirror shapes, since their key grants
+// name its keys. Best effort: a failed read lists the dependents only.
+func (s *Service) mirrorDeleteDependents(ctx context.Context, serverID string) []string {
+	out := map[string]bool{}
+	for _, id := range s.mirrorDependents(ctx, serverID) {
+		out[id] = true
+	}
+	if st, err := s.loadMirrorState(ctx); err == nil {
+		if ids := st.serverIDs(); ids[serverID] {
+			maps.Copy(out, ids)
+		}
+	}
+	delete(out, serverID)
+	return slices.Sorted(maps.Keys(out))
+}
+
 // mirrorDependents lists the servers whose documents route to serverID's
 // mirror: the AI servers whose profile holds a source serverID serves, and
 // the servers with an open fill serverID holds (its endpoint travels as the

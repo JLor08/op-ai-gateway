@@ -5161,9 +5161,10 @@ func (s *Service) DeleteServer(ctx context.Context, principal auth.Token, id str
 			}
 		}
 	}
-	// The servers routing to its mirror are read before its mirror settings
-	// go with the row (ruling R-T13d).
-	mirrorDependents := s.mirrorDependents(ctx, server.ID)
+	// The servers routing to its mirror, and those whose key grants name its
+	// keys, are read before its mirror settings go with the row (ruling
+	// R-T13d).
+	mirrorDependents := s.mirrorDeleteDependents(ctx, server.ID)
 	if err := s.routes.DeleteAIServer(ctx, server.ID); err != nil {
 		return false, err
 	}
