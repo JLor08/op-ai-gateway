@@ -129,12 +129,15 @@ type MirrorEndpoint struct {
 
 // MirrorRouteSource is one source as a client routes it: Primary marks a
 // profile's default index of its type, and Endpoints are the servers serving
-// it in failover order (empty = no server serving it is reachable).
+// it in failover order (empty = no server serving it is reachable). Config
+// is the source's decoded config, sent in prefill runs only (a resolver
+// matches a files URL to a source it does not serve by its base_url).
 type MirrorRouteSource struct {
-	Name      string           `json:"name"`
-	Type      string           `json:"type"`
-	Primary   bool             `json:"primary"`
-	Endpoints []MirrorEndpoint `json:"endpoints"`
+	Name      string            `json:"name"`
+	Type      string            `json:"type"`
+	Primary   bool              `json:"primary"`
+	Endpoints []MirrorEndpoint  `json:"endpoints"`
+	Config    map[string]string `json:"config,omitempty"`
 }
 
 // MirrorPrefillRun is one prefill run this server resolves: the profile's

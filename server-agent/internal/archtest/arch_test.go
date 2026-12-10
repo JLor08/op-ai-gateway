@@ -150,6 +150,8 @@ var allowedDeps = map[string][]string{
 	},
 	"internal/mirror/prefill": {
 		"internal/mirror",
+		"internal/mirror/files",
+		"internal/mirror/huggingface",
 		"internal/mirror/pypi",
 		"internal/transfer",
 	},

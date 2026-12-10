@@ -69,13 +69,13 @@ func TestTreeQueryParsing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		q, ok := parseTreeQuery(v)
+		q, ok := ParseTreeQuery(v)
 		got := ""
 		if ok {
 			got = q.Encode()
 		}
 		if got != want {
-			t.Errorf("parseTreeQuery(%q) = %q, want %q", raw, got, want)
+			t.Errorf("ParseTreeQuery(%q) = %q, want %q", raw, got, want)
 		}
 	}
 }

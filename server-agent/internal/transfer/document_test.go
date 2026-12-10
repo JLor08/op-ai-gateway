@@ -195,3 +195,30 @@ func TestBoundPrefillReport(t *testing.T) {
 		t.Fatal("input list changed")
 	}
 }
+
+// TestRouteSourceConfigRoundTrip: a route source's config travels in
+// prefill runs when set and is left out when nil.
+func TestRouteSourceConfigRoundTrip(t *testing.T) {
+	with := MirrorRouteSource{Name: "github", Type: "files", Config: map[string]string{"base_url": "https://github.com"}}
+	raw, err := json.Marshal(with)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"config":{"base_url":"https://github.com"}`) {
+		t.Fatalf("encoded %s, want the config", raw)
+	}
+	var back MirrorRouteSource
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Config["base_url"] != "https://github.com" {
+		t.Fatalf("decoded config %v", back.Config)
+	}
+	raw, err = json.Marshal(MirrorRouteSource{Name: "pypi", Type: "pypi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "config") {
+		t.Fatalf("encoded %s, want no config", raw)
+	}
+}

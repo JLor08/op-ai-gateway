@@ -16,6 +16,18 @@
 // stores it). The stored paths are reported per source and holder, the
 // holder taken from each wheel answer's X-OP-Mirror-Holder.
 //
+// huggingface and files entries are JSON specs (hfSpec, filesSpec). A
+// huggingface entry is read from the type's primary source (else its first):
+// the revision's commit, the recursive listing at that commit page by page
+// (next links followed only within the same listing on the endpoint), then
+// every listed file an include pattern (fnmatch) and no exclude pattern
+// matches; the revision document (for a revision without "/"), each page
+// read and each file are reported, with progress after each file. A files
+// entry is one GET below the files source whose base_url (from the run's
+// source config) is the longest prefix of the URL, carrying the spec's hash
+// in X-OP-Mirror-Expect-SHA256. Endpoint answers map to entry codes in
+// answerCode.
+//
 // Options.Timeout bounds each uv call. Page and wheel fetches are bounded by
 // the run's context and by stall limits: the response header within
 // headerTimeout, then no read may wait longer than idleTimeout.
@@ -24,12 +36,14 @@
 // entry in progress is not reported), when it has entries and every one
 // failed (its code is then the first entry's code), or when its artifacts
 // outgrow transfer.MaxPrefillArtifactBytes (mirror.prefill_too_large: it
-// stops after that entry and reports no paths); otherwise it is "done",
-// with the failures in the entry results.
+// stops after that entry, or after that file of a huggingface entry, and
+// reports no paths); otherwise it is "done", with the failures in the entry
+// results.
 package prefill
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,13 +70,21 @@ const (
 	entryOK      = "ok"
 )
 
-// Entry error codes.
+// Entry error codes. codeMutablePath and codeIntegrityFailed are also the
+// codes of the endpoint answers they come from.
 const (
 	codeNoWheel         = "mirror.prefill_no_wheel"
 	codeResolveFailed   = "mirror.prefill_resolve_failed"
 	codeToolMissing     = "mirror.prefill_tool_missing"
 	codeTypeUnsupported = "mirror.prefill_type_unsupported"
 	codeUpstreamFailed  = "mirror.upstream_failed"
+	codeSpecInvalid     = "mirror.prefill_spec_invalid"
+	codeNoSource        = "mirror.prefill_no_source"
+	codeNotFound        = "mirror.prefill_not_found"
+	codeAccessDenied    = "mirror.prefill_access_denied"
+	codeNoMatch         = "mirror.prefill_no_match"
+	codeMutablePath     = "mirror.mutable_path"
+	codeIntegrityFailed = "mirror.integrity_failed"
 )
 
 // messages are the fixed English entry messages per code.
@@ -72,10 +94,19 @@ var messages = map[string]string{
 	codeToolMissing:     "the resolver tool is not available",
 	codeTypeUnsupported: "prefill does not support this source type",
 	codeUpstreamFailed:  "a file could not be fetched",
+	codeSpecInvalid:     "the entry is not a valid spec",
+	codeNoSource:        "no source of the profile serves this entry",
+	codeNotFound:        "the upstream has no such item",
+	codeAccessDenied:    "the upstream refused access",
+	codeNoMatch:         "no file matches the patterns",
+	codeMutablePath:     "the path is a moving pointer",
+	codeIntegrityFailed: "a file failed its hash check",
 }
 
 const (
-	typePyPI = "pypi"
+	typePyPI  = "pypi"
+	typeHF    = "huggingface"
+	typeFiles = "files"
 	// defaultTimeout bounds one uv call.
 	defaultTimeout = 30 * time.Minute
 	// headerTimeout bounds the wait for an endpoint answer's header.
@@ -86,8 +117,10 @@ const (
 	// pageAccept is the pypi adapter's own Accept; the endpoint serves the
 	// stored form either way, and both forms are read.
 	pageAccept = "application/vnd.pypi.simple.v1+json, text/html;q=0.1"
-	// maxPageBytes caps a project page read.
+	// maxPageBytes caps a project page or metadata document read.
 	maxPageBytes = 64 << 20
+	// maxErrorBytes caps the read of an error answer's {"code": …} body.
+	maxErrorBytes = 4 << 10
 	// stderrLogBytes is how much of a failed resolver's stderr is logged.
 	stderrLogBytes = 512
 	maxRedirects   = 5
@@ -147,48 +180,226 @@ func defaultClient() *http.Client {
 
 // Run resolves run against the internal endpoint at internalBase, entry by
 // entry in document order, calling progress with a "running" result after
-// each entry, and returns the terminal result.
+// each entry (and a huggingface entry after each file), and returns the
+// terminal result.
 func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
-	res := transfer.MirrorPrefillResult{
-		RunID: run.RunID, State: stateRunning,
-		Entries: []transfer.MirrorPrefillEntryResult{}, Artifacts: []transfer.MirrorArtifacts{},
+	st := &runState{
+		res: transfer.MirrorPrefillResult{
+			RunID: run.RunID, State: stateRunning,
+			Entries: []transfer.MirrorPrefillEntryResult{}, Artifacts: []transfer.MirrorArtifacts{},
+		},
+		arts:     &artifacts{seen: map[string]bool{}, groups: map[string]int{}},
+		progress: progress,
 	}
-	arts := &artifacts{seen: map[string]bool{}, groups: map[string]int{}}
+	env := &entryEnv{run: run, base: endpointBase(internalBase), arts: st.arts, fileDone: st.report}
 	py := sync.OnceValue(func() *pypiRun { return r.newPyPIRun(run, internalBase) }) // built on the first pypi entry
 	for _, e := range run.Entries {
 		if ctx.Err() != nil {
 			break
 		}
-		code := r.runEntry(ctx, e, py, arts)
-		if ctx.Err() != nil {
+		code := r.runEntry(ctx, e, py, env)
+		if st.cut == nil && ctx.Err() != nil {
 			// Cancelled during the entry: it did not finish, so it gets no
 			// result (its failures would only be the cancellation's).
 			break
 		}
-		res.Entries = append(res.Entries, entryResult(e.Index, code))
-		res.Artifacts = arts.list()
-		if bounded, cut := transfer.BoundPrefillResult(res); cut {
+		if st.cut == nil {
+			st.res.Entries = append(st.res.Entries, entryResult(e.Index, code))
+			st.res.Artifacts = st.arts.list()
+			st.report()
+		}
+		if st.cut != nil {
 			// Over the report's artifact bound: the run cannot be
 			// reported whole, so it ends here.
 			r.log.Warn("mirror: prefill run stored more artifacts than a report can carry", "run", run.RunID)
-			return bounded
-		}
-		if progress != nil {
-			p := res
-			p.Entries = slices.Clone(res.Entries)
-			progress(p)
+			return *st.cut
 		}
 	}
-	return finishRun(ctx, res)
+	return finishRun(ctx, st.res)
+}
+
+// runState is a run's result so far.
+type runState struct {
+	res      transfer.MirrorPrefillResult // entries finished so far
+	arts     *artifacts
+	progress func(transfer.MirrorPrefillResult)
+	// cut is the terminal result once the artifacts outgrew the report
+	// bound (transfer.BoundPrefillResult); the run ends with it.
+	cut *transfer.MirrorPrefillResult
+}
+
+// report publishes the finished entries and the artifacts stored so far as
+// a "running" result. Over the report bound it publishes nothing, sets cut
+// and returns false: the run must stop.
+func (st *runState) report() bool {
+	p := st.res
+	p.Entries = slices.Clone(st.res.Entries)
+	p.Artifacts = st.arts.list()
+	// Only a list over the bound needs the (encoding) check: a huggingface
+	// entry reports after every file, and encoding the whole list each time
+	// would cost quadratic time.
+	if st.arts.size > transfer.MaxPrefillArtifactBytes {
+		if bounded, cut := transfer.BoundPrefillResult(p); cut {
+			st.cut = &bounded
+			return false
+		}
+	}
+	if st.progress != nil {
+		st.progress(p)
+	}
+	return true
+}
+
+// entryEnv is what the huggingface and files entries of a run work with.
+type entryEnv struct {
+	run  transfer.MirrorPrefillRun
+	base *url.URL // the internal endpoint base, ending in /; nil = unusable
+	arts *artifacts
+	// fileDone reports progress after a file; false means the run is over
+	// its report bound and the entry must stop.
+	fileDone func() bool
+}
+
+// endpointBase parses the internal endpoint base; nil when it is not an
+// absolute URL ending in /.
+func endpointBase(internalBase string) *url.URL {
+	u, err := url.Parse(internalBase)
+	if err != nil || u.Host == "" || !strings.HasSuffix(u.Path, "/") {
+		return nil
+	}
+	return u
 }
 
 // runEntry resolves one entry and returns its error code ("" = ok). py
 // builds the run's pypi state on its first call.
-func (r *Runner) runEntry(ctx context.Context, e transfer.MirrorPrefillEntry, py func() *pypiRun, arts *artifacts) string {
-	if e.Type == typePyPI {
-		return r.pypiEntry(ctx, py(), e, arts)
+func (r *Runner) runEntry(ctx context.Context, e transfer.MirrorPrefillEntry, py func() *pypiRun, env *entryEnv) string {
+	switch e.Type {
+	case typePyPI:
+		return r.pypiEntry(ctx, py(), e, env.arts)
+	case typeHF:
+		return r.hfEntry(ctx, env, e)
+	case typeFiles:
+		return r.filesEntry(ctx, env, e)
 	}
 	return codeTypeUnsupported
+}
+
+// primarySource is the name of the primary source of type typ in sources,
+// else of its first source of that type ("" = none).
+func primarySource(sources []transfer.MirrorRouteSource, typ string) string {
+	first := ""
+	for _, s := range sources {
+		if s.Type != typ {
+			continue
+		}
+		if s.Primary {
+			return s.Name
+		}
+		if first == "" {
+			first = s.Name
+		}
+	}
+	return first
+}
+
+// decodeStrict decodes the JSON object spec into v: no unknown key and
+// nothing after the object.
+func decodeStrict(spec string, v any) bool {
+	dec := json.NewDecoder(strings.NewReader(spec))
+	dec.DisallowUnknownFields()
+	if dec.Decode(v) != nil {
+		return false
+	}
+	_, err := dec.Token()
+	return errors.Is(err, io.EOF)
+}
+
+// answerCode maps a non-2xx endpoint answer to an entry code ("" for a
+// 2xx). A miss offline is an upstream failure, not a missing item; the
+// endpoint's 409 mirror.mutable_path and 502 mirror.integrity_failed keep
+// their codes.
+func answerCode(resp *http.Response, body io.Reader) string {
+	switch s := resp.StatusCode; {
+	case s >= 200 && s <= 299:
+		return ""
+	case s == http.StatusNotFound && resp.Header.Get(mirror.HeaderMirror) == mirror.MissOffline:
+		return codeUpstreamFailed
+	case s == http.StatusNotFound:
+		return codeNotFound
+	case s == http.StatusUnauthorized || s == http.StatusForbidden:
+		return codeAccessDenied
+	case s == http.StatusConflict && errorCode(body) == codeMutablePath:
+		return codeMutablePath
+	case s == http.StatusBadGateway && errorCode(body) == codeIntegrityFailed:
+		return codeIntegrityFailed
+	}
+	return codeUpstreamFailed
+}
+
+// errorCode reads the code of a mirror error body {"code": …} ("" when the
+// body is not one).
+func errorCode(body io.Reader) string {
+	var v struct {
+		Code string `json:"code"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxErrorBytes))
+	if err != nil || json.Unmarshal(raw, &v) != nil {
+		return ""
+	}
+	return v.Code
+}
+
+// docAnswer is a metadata document read from the endpoint.
+type docAnswer struct {
+	body   []byte
+	url    *url.URL // the final request URL, which relative links resolve against
+	header http.Header
+}
+
+// fetchDoc reads a metadata document (at most maxPageBytes) and returns it,
+// or the entry code of the failure.
+func (r *Runner) fetchDoc(ctx context.Context, runID, u string) (docAnswer, string) {
+	resp, body, done, err := r.get(ctx, u, nil)
+	if err != nil {
+		r.log.Debug("mirror: prefill document fetch failed", "run", runID, "error", redact(err.Error()))
+		return docAnswer{}, codeUpstreamFailed
+	}
+	defer done()
+	if code := answerCode(resp, body); code != "" {
+		r.log.Debug("mirror: prefill document refused", "run", runID, "url", redact(u), "status", resp.StatusCode)
+		return docAnswer{}, code
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxPageBytes+1))
+	if err != nil || len(raw) > maxPageBytes {
+		r.log.Debug("mirror: prefill document unreadable", "run", runID, "url", redact(u))
+		return docAnswer{}, codeUpstreamFailed
+	}
+	final, _ := url.Parse(u) // u was already sent, so it parses
+	if resp.Request != nil && resp.Request.URL != nil {
+		final = resp.Request.URL
+	}
+	return docAnswer{body: raw, url: final, header: resp.Header}, ""
+}
+
+// fetchArtifact downloads u in full with header, discarding the body so the
+// endpoint commits it to a store, and returns the answer's holder or the
+// entry code of the failure.
+func (r *Runner) fetchArtifact(ctx context.Context, runID, u string, header http.Header) (holder, code string) {
+	resp, body, done, err := r.get(ctx, u, header)
+	if err != nil {
+		r.log.Debug("mirror: prefill file fetch failed", "run", runID, "error", redact(err.Error()))
+		return "", codeUpstreamFailed
+	}
+	defer done()
+	if code := answerCode(resp, body); code != "" {
+		r.log.Debug("mirror: prefill file refused", "run", runID, "url", redact(u), "status", resp.StatusCode, "code", code)
+		return "", code
+	}
+	if _, err := io.Copy(io.Discard, body); err != nil {
+		r.log.Debug("mirror: prefill file download failed", "run", runID, "url", redact(u), "error", redact(body.err(err).Error()))
+		return "", codeUpstreamFailed
+	}
+	return resp.Header.Get(mirror.HeaderHolder), ""
 }
 
 // finishRun sets the terminal state of res: failed when the run was
@@ -420,7 +631,7 @@ func (r *Runner) page(ctx context.Context, p *pypiRun, source, project string) (
 	if err != nil {
 		return nil, err
 	}
-	resp, body, done, err := r.get(ctx, pageURL.String(), pageAccept)
+	resp, body, done, err := r.get(ctx, pageURL.String(), http.Header{"Accept": {pageAccept}})
 	if err != nil {
 		return nil, err // names the URL; logged redacted
 	}
@@ -474,7 +685,7 @@ func (p *pypiRun) wheelLinks(page []byte, ctype string, pageURL *url.URL, source
 // fetchFile downloads u in full and discards the body, so the endpoint
 // commits it to a store, and returns the answer's holder.
 func (r *Runner) fetchFile(ctx context.Context, u *url.URL) (string, error) {
-	resp, body, done, err := r.get(ctx, u.String(), "")
+	resp, body, done, err := r.get(ctx, u.String(), nil)
 	if err != nil {
 		return "", err
 	}
@@ -491,10 +702,10 @@ func (r *Runner) fetchFile(ctx context.Context, u *url.URL) (string, error) {
 // errStalled: an endpoint answer sent nothing for the idle timeout.
 var errStalled = errors.New("prefill: the endpoint sent nothing within the idle timeout")
 
-// get sends a GET bounded by ctx and by r.idle: it is cancelled when no
-// header or body byte arrives for that long. The caller reads the body
-// through the returned reader and calls done when finished.
-func (r *Runner) get(ctx context.Context, u, accept string) (*http.Response, *idleBody, func(), error) {
+// get sends a GET with header bounded by ctx and by r.idle: it is cancelled
+// when no header or body byte arrives for that long. The caller reads the
+// body through the returned reader and calls done when finished.
+func (r *Runner) get(ctx context.Context, u string, header http.Header) (*http.Response, *idleBody, func(), error) {
 	gctx, cancel := context.WithCancelCause(ctx)
 	b := &idleBody{ctx: gctx, idle: r.idle}
 	b.timer = time.AfterFunc(r.idle, func() { cancel(errStalled) })
@@ -507,8 +718,8 @@ func (r *Runner) get(ctx context.Context, u, accept string) (*http.Response, *id
 		stop()
 		return nil, nil, nil, err
 	}
-	if accept != "" {
-		req.Header.Set("Accept", accept)
+	for k, v := range header {
+		req.Header[k] = v
 	}
 	resp, err := r.opts.HTTP.Do(req)
 	if err != nil {
@@ -579,6 +790,8 @@ type artifacts struct {
 	seen   map[string]bool // source \x00 path
 	groups map[string]int  // source \x00 holder → index in out
 	out    []transfer.MirrorArtifacts
+	// size is the JSON length of out, kept as paths are added.
+	size int
 }
 
 func (a *artifacts) add(source, holder, path string) {
@@ -586,14 +799,36 @@ func (a *artifacts) add(source, holder, path string) {
 		return
 	}
 	a.seen[source+"\x00"+path] = true
+	if a.size == 0 {
+		a.size = len("[]")
+	}
 	k := source + "\x00" + holder
 	i, ok := a.groups[k]
 	if !ok {
 		i = len(a.out)
 		a.groups[k] = i
-		a.out = append(a.out, transfer.MirrorArtifacts{Source: source, HolderServerID: holder, Paths: []string{}})
+		g := transfer.MirrorArtifacts{Source: source, HolderServerID: holder, Paths: []string{}}
+		a.out = append(a.out, g)
+		a.size += jsonLen(g)
+		if i > 0 {
+			a.size++ // the comma before the group
+		}
 	}
+	if len(a.out[i].Paths) > 0 {
+		a.size++ // the comma before the path
+	}
+	a.size += jsonLen(path)
 	a.out[i].Paths = append(a.out[i].Paths, path)
+}
+
+// jsonLen is v's JSON length (encoding/json, as reports are encoded); a value
+// that cannot be encoded counts as over every bound.
+func jsonLen(v any) int {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return transfer.MaxPrefillArtifactBytes + 1
+	}
+	return len(raw)
 }
 
 // list returns a copy of the groups.

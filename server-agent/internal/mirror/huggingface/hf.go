@@ -167,7 +167,7 @@ func (h *handler) serveInfo(w http.ResponseWriter, r *http.Request, rt route) {
 // serveTree answers a tree page at the revision's commit, with a Link to the
 // next page when the stored page has one.
 func (h *handler) serveTree(w http.ResponseWriter, r *http.Request, rt route) {
-	q, ok := parseTreeQuery(r.URL.Query())
+	q, ok := ParseTreeQuery(r.URL.Query())
 	if !ok {
 		mirror.WriteCode(w, http.StatusBadRequest, codeBadRequest)
 		return

@@ -6,12 +6,18 @@ package serve
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"io"
 	"net/http"
+	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/huggingface"
 	"op-ai-server-agent/internal/mirror/prefill"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/transfer"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -119,5 +125,98 @@ func TestCloseWaitsForAPrefillInFlight(t *testing.T) {
 	r := e.s.Report()
 	if r.Mirror == nil || len(r.Mirror.Prefill) != 1 || r.Mirror.Prefill[0].RunID != "pre-1" {
 		t.Fatalf("after an Apply past Close the report holds %+v, want only the closed run pre-1", r.Mirror)
+	}
+}
+
+// hfUpstream is a hub serving org/m at hfSHA: the revision, the recursive
+// listing in two pages (the first linking the second absolutely, as the hub
+// does), the root directory listing and two files.
+type hfUpstream struct{ files map[string]string }
+
+func (u hfUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
+	reply := func(status int, body string, header ...string) (*http.Response, error) {
+		h := http.Header{"Content-Type": {"application/json"}}
+		for i := 0; i+1 < len(header); i += 2 {
+			h.Set(header[i], header[i+1])
+		}
+		return &http.Response{Request: r, StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body))}, nil
+	}
+	entry := func(name string) string {
+		return `{"type":"file","oid":"` + gitBlobID(u.files[name]) + `","size":` + strconv.Itoa(len(u.files[name])) + `,"path":"` + name + `"}`
+	}
+	tree := "/api/models/org/m/tree/" + hfSHA
+	switch r.URL.Host + r.URL.Path + "?" + r.URL.RawQuery {
+	case "huggingface.co/api/models/org/m/revision/main?":
+		return reply(200, `{"id":"org/m","sha":"`+hfSHA+`"}`)
+	case "huggingface.co" + tree + "?expand=false&recursive=true":
+		return reply(200, "["+entry("config.json")+"]",
+			"Link", `<https://huggingface.co`+tree+`?recursive=true&expand=false&cursor=c2>; rel="next"`)
+	case "huggingface.co" + tree + "?cursor=c2&expand=false&recursive=true":
+		return reply(200, "["+entry("tokenizer.json")+`,{"type":"file","oid":"`+strings.Repeat("0", 40)+`","size":1,"path":"model.bin"}]`)
+	case "huggingface.co" + tree + "?expand=false&recursive=false":
+		return reply(200, "["+entry("config.json")+","+entry("tokenizer.json")+"]")
+	}
+	if name, ok := strings.CutPrefix(r.URL.Path, "/org/m/resolve/"+hfSHA+"/"); ok && r.URL.Host == "huggingface.co" && u.files[name] != "" {
+		return reply(200, u.files[name])
+	}
+	return reply(404, `{"error":"not found"}`)
+}
+
+func gitBlobID(content string) string {
+	sum := sha1.Sum([]byte("blob " + strconv.Itoa(len(content)) + "\x00" + content))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestPrefillRunnerStoresHFPagesAndFiles runs the real prefill runner
+// through the internal endpoint and the huggingface adapter: the runner
+// follows the listing's next link (which the adapter writes below the
+// endpoint's own base), fetches the matching files, and every path it
+// reports is a key of this server's store.
+func TestPrefillRunnerStoresHFPagesAndFiles(t *testing.T) {
+	up := hfUpstream{files: map[string]string{"config.json": `{"model_type":"demo"}`, "tokenizer.json": tokenizer}}
+	e := newSvc(t, func(o *Options) {
+		o.Prefill = prefill.New(prefill.Options{})
+		o.Adapters = []mirror.Adapter{huggingface.New()}
+		o.upstream = up
+	})
+	m := hfSection(t, e.srv)
+	m.Internet, m.Fills = true, nil
+	m.Prefill = []transfer.MirrorPrefillRun{{
+		RunID:   "pre-hf",
+		Target:  map[string]string{},
+		Sources: []transfer.MirrorRouteSource{{Name: "hf", Type: "huggingface", Primary: true}},
+		Entries: []transfer.MirrorPrefillEntry{{Index: 0, Type: "huggingface", Spec: `{"repo":"org/m","include":["*.json"]}`}},
+	}}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, func(m *transfer.MirrorReport) bool { return len(m.Prefill) == 1 && m.Prefill[0].State != "running" })
+	p := r.Prefill[0]
+	if p.State != "done" || len(p.Entries) != 1 || p.Entries[0].State != "ok" {
+		t.Fatalf("prefill result %+v", p)
+	}
+	want := []string{
+		huggingface.RevisionKey("models", "org/m", "main"),
+		huggingface.TreeKey("models", "org/m", hfSHA, "", huggingface.TreeQuery{Recursive: true}),
+		huggingface.ResolveKey("models", "org/m", hfSHA, "config.json"),
+		huggingface.TreeKey("models", "org/m", hfSHA, "", huggingface.TreeQuery{Recursive: true, Cursor: "c2"}),
+		huggingface.ResolveKey("models", "org/m", hfSHA, "tokenizer.json"),
+	}
+	if len(p.Artifacts) != 1 || p.Artifacts[0].Source != "hf" || p.Artifacts[0].HolderServerID != "" {
+		t.Fatalf("artifacts %+v", p.Artifacts)
+	}
+	got := slices.Sorted(slices.Values(p.Artifacts[0].Paths))
+	if slices.Sort(want); !slices.Equal(got, want) {
+		t.Fatalf("paths %q, want %q", got, want)
+	}
+	// Every reported path is stored; the files with origin prefill (the
+	// cache stores metadata documents as on-demand, which retention never
+	// evicts anyway).
+	for _, k := range want {
+		ent, ok := e.s.st.Lookup("hf", k)
+		if !ok || (ent.Kind == store.KindArtifact && ent.Origin != store.OriginPrefill) {
+			t.Errorf("%s: entry %+v %v", k, ent, ok)
+		}
+	}
+	if got := e.body(t, "hf", want[4]); got != tokenizer {
+		t.Errorf("stored tokenizer %q", got)
 	}
 }

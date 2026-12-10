@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/store"
+	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/transfer"
 	"regexp"
 	"strconv"
@@ -265,5 +266,73 @@ func TestInternalProxyWithoutPeerKey(t *testing.T) {
 	defer asked.Unlock()
 	if n != 0 {
 		t.Fatalf("peer asked %d times without a peer key", n)
+	}
+}
+
+// echoAdapter's handler answers the request's base and expected-hash
+// headers, so a test sees what a local handler of the internal endpoint
+// receives.
+type echoAdapter struct{}
+
+func (echoAdapter) Type() sample.MirrorType {
+	return sample.MirrorType{Type: "echo", AdapterVersion: 1}
+}
+func (echoAdapter) BaseURLField() string { return "base_url" }
+func (echoAdapter) Handler(mirror.Env) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(r.Header.Get(mirror.HeaderBase) + "|" + r.Header.Get(mirror.HeaderExpectSHA256)))
+	})
+}
+
+// TestInternalEndpointSetsBaseAndForwardsExpect: a local handler sees the
+// endpoint's own base for its source, whatever base the caller sent; a
+// proxied request carries the expected hash to the peer but no base (the
+// peer answers relative links, which resolve against the endpoint URL).
+func TestInternalEndpointSetsBaseAndForwardsExpect(t *testing.T) {
+	type seen struct{ base, expect []string }
+	got := make(chan seen, 1)
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- seen{r.Header.Values(mirror.HeaderBase), r.Header.Values(mirror.HeaderExpectSHA256)}
+		_, _ = w.Write([]byte("peer file"))
+	}))
+	defer peer.Close()
+	e := newSvc(t, func(o *Options) {
+		o.PeerTLS = peerTLS(peer)
+		o.Adapters = []mirror.Adapter{echoAdapter{}}
+	})
+	e.s.Apply(docOf(&transfer.MirrorServeSection{
+		Internet:  true,
+		Retention: transfer.MirrorRetention{Mode: "keep"},
+		Sources:   []transfer.MirrorSourceSpec{{Name: "local", Type: "echo", Config: map[string]string{"base_url": "https://up.example/"}}},
+		PeerKey:   peerSecret,
+	}))
+	base, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{
+		{Name: "local", Type: "echo"},
+		{Name: "remote", Type: "echo", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "peer", true)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	expect := strings.Repeat("ab", 32)
+	h := http.Header{}
+	h.Set(mirror.HeaderBase, "http://elsewhere.example/other/local/")
+	h.Set(mirror.HeaderExpectSHA256, expect)
+
+	a := do(t, http.MethodGet, base+"local/some/file", "", h)
+	if want := base + "local/|" + expect; a.status != 200 || string(a.body) != want {
+		t.Fatalf("local handler saw %d %q, want %q", a.status, a.body, want)
+	}
+
+	a = do(t, http.MethodGet, base+"remote/some/file", "", h)
+	if a.status != 200 || string(a.body) != "peer file" {
+		t.Fatalf("proxied: %d %q", a.status, a.body)
+	}
+	s := <-got
+	if len(s.base) != 0 {
+		t.Errorf("the peer got a base header %q", s.base)
+	}
+	if len(s.expect) != 1 || s.expect[0] != expect {
+		t.Errorf("the peer got expected hash %q, want %q", s.expect, expect)
 	}
 }

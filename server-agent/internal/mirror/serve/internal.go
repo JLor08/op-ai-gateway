@@ -29,8 +29,11 @@ const peerBackoff = 30 * time.Second
 // handlers to return.
 const internalShutdownTimeout = 5 * time.Second
 
-// forwardHeaders are the client request headers passed on to a peer.
-var forwardHeaders = []string{"Accept", "Range", "If-Range", "If-None-Match", "If-Modified-Since"}
+// forwardHeaders are the client request headers passed on to a peer. The
+// expected hash goes along (a files entry's hash is checked by whoever
+// fetches it); the base does not: a peer answers relative links, which
+// resolve against the endpoint URL the resolver asked.
+var forwardHeaders = []string{"Accept", "Range", "If-Range", "If-None-Match", "If-Modified-Since", mirror.HeaderExpectSHA256}
 
 // hopHeaders are not relayed from a peer's answer.
 var hopHeaders = map[string]bool{
@@ -44,6 +47,7 @@ type internalRun struct {
 	s       *Service
 	runID   string
 	token   string
+	base    string // http://127.0.0.1:<port>/r/<token>/
 	sources map[string]transfer.MirrorRouteSource
 
 	mu      sync.Mutex
@@ -76,6 +80,7 @@ func (s *Service) startInternal(runID string, sources []transfer.MirrorRouteSour
 	if err != nil {
 		return "", nil, err
 	}
+	run.base = "http://" + ln.Addr().String() + "/r/" + run.token + "/"
 	srv := &http.Server{
 		Handler:           run,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -84,7 +89,7 @@ func (s *Service) startInternal(runID string, sources []transfer.MirrorRouteSour
 	}
 	go func() { _ = srv.Serve(ln) }()
 	stop = sync.OnceFunc(func() { run.stop(srv, ln) })
-	return "http://" + ln.Addr().String() + "/r/" + run.token + "/", stop, nil
+	return run.base, stop, nil
 }
 
 // stop closes the endpoint and returns once no handler runs, so the
@@ -126,6 +131,10 @@ func (run *internalRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name, tail, _ := strings.Cut(rest, "/")
 	rs, inRun := run.sources[name]
 	if sv := run.s.cfg.Load().sources[name]; inRun && sv != nil {
+		// The client-visible base of the source is this endpoint's, whatever
+		// the caller sent: links in the answer (a tree page's next page)
+		// point back here.
+		r.Header.Set(mirror.HeaderBase, run.base+name+"/")
 		w.Header().Set(mirror.HeaderHolder, "")
 		http.StripPrefix("/r/"+run.token+"/"+name, sv.prefill).ServeHTTP(w, r)
 		return

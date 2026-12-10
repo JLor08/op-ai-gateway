@@ -87,10 +87,11 @@ func treePath(kind, repo, sha, dir string, escaped bool) string {
 	return p + "/" + dir
 }
 
-// parseTreeQuery reads the tree parameters of q, ignoring any other: the
+// ParseTreeQuery reads the tree parameters of q, ignoring any other: the
 // booleans in any case of true/false/1/0, a cursor of at most 512 printable
 // bytes, a limit of 1..1000. A repeated or malformed parameter is refused.
-func parseTreeQuery(q url.Values) (TreeQuery, bool) {
+// The prefill derives the store key of a page it followed with it.
+func ParseTreeQuery(q url.Values) (TreeQuery, bool) {
 	var out TreeQuery
 	var ok bool
 	if out.Recursive, ok = boolParam(q, "recursive"); !ok {
@@ -179,7 +180,7 @@ func nextTreeQuery(link string) (q TreeQuery, found bool, err error) {
 		if err != nil {
 			return TreeQuery{}, false, errBadNextLink
 		}
-		if q, ok = parseTreeQuery(u.Query()); !ok {
+		if q, ok = ParseTreeQuery(u.Query()); !ok {
 			return TreeQuery{}, false, errBadNextLink
 		}
 		return q, true, nil
