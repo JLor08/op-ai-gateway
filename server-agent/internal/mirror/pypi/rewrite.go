@@ -203,59 +203,82 @@ func parseAnchor(page []byte, start int) (anchor, bool) {
 	k := start + 2
 	for k < len(page) {
 		c := page[k]
-		switch {
-		case isSpace(c) || c == '/':
+		if isSpace(c) || c == '/' {
 			k++
 			continue
-		case c == '>':
+		}
+		if c == '>' {
 			a.end = k + 1
 			return a, true
 		}
-		nameStart := k
-		for k < len(page) && !isSpace(page[k]) && page[k] != '=' && page[k] != '>' && page[k] != '/' {
-			k++
-		}
-		name := strings.ToLower(string(page[nameStart:k]))
-		for k < len(page) && isSpace(page[k]) {
-			k++
-		}
+		var name string
+		name, k = scanAttrName(page, k)
+		k = skipSpaces(page, k)
 		if k >= len(page) || page[k] != '=' {
-			if _, dup := a.attrs[name]; !dup {
-				a.attrs[name] = ""
-			}
+			a.setAttr(name, "", -1, -1) // no value
 			continue
 		}
-		k++ // '='
-		for k < len(page) && isSpace(page[k]) {
-			k++
-		}
+		k = skipSpaces(page, k+1) // past the '='
 		if k >= len(page) {
 			break
 		}
 		var vs, ve int
-		if q := page[k]; q == '"' || q == '\'' {
-			end := bytes.IndexByte(page[k+1:], q)
-			if end < 0 {
-				return anchor{}, false
-			}
-			vs, ve = k+1, k+1+end
-			k = ve + 1
-		} else {
-			vs = k
-			for k < len(page) && !isSpace(page[k]) && page[k] != '>' {
-				k++
-			}
-			ve = k
+		var ok bool
+		if vs, ve, k, ok = scanAttrValue(page, k); !ok {
+			return anchor{}, false
 		}
-		if _, dup := a.attrs[name]; dup {
-			continue // the first of duplicate attributes wins, as in HTML
-		}
-		a.attrs[name] = html.UnescapeString(string(page[vs:ve]))
-		if name == "href" {
-			a.hrefStart, a.hrefEnd = vs, ve
-		}
+		a.setAttr(name, html.UnescapeString(string(page[vs:ve])), vs, ve)
 	}
 	return anchor{}, false
+}
+
+// setAttr records the attribute name with its unescaped value; vs and ve
+// bound the raw value in the page (-1 without one). The first of duplicate
+// attributes wins, as in HTML.
+func (a *anchor) setAttr(name, value string, vs, ve int) {
+	if _, dup := a.attrs[name]; dup {
+		return
+	}
+	a.attrs[name] = value
+	if name == "href" {
+		a.hrefStart, a.hrefEnd = vs, ve
+	}
+}
+
+// skipSpaces returns the offset of the first non-space byte at or after k.
+func skipSpaces(page []byte, k int) int {
+	for k < len(page) && isSpace(page[k]) {
+		k++
+	}
+	return k
+}
+
+// scanAttrName reads the lower-cased attribute name at k and returns it with
+// the offset after it.
+func scanAttrName(page []byte, k int) (string, int) {
+	nameStart := k
+	for k < len(page) && !isSpace(page[k]) && page[k] != '=' && page[k] != '>' && page[k] != '/' {
+		k++
+	}
+	return strings.ToLower(string(page[nameStart:k])), k
+}
+
+// scanAttrValue reads the attribute value at k, quoted or bare. It returns
+// the raw value's bounds (inside any quotes) and the offset after it; ok is
+// false for a quote that is never closed.
+func scanAttrValue(page []byte, k int) (vs, ve, next int, ok bool) {
+	if q := page[k]; q == '"' || q == '\'' {
+		end := bytes.IndexByte(page[k+1:], q)
+		if end < 0 {
+			return 0, 0, k, false
+		}
+		return k + 1, k + 1 + end, k + 1 + end + 1, true
+	}
+	vs = k
+	for k < len(page) && !isSpace(page[k]) && page[k] != '>' {
+		k++
+	}
+	return vs, k, k, true
 }
 
 // elementEnd returns the offset after the </a> closing the element whose

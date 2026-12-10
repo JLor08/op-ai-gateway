@@ -84,6 +84,9 @@ type Options struct {
 	Now func() time.Time
 }
 
+// msgPrefix starts every message mirror-setup prints.
+const msgPrefix = "mirror-setup: "
+
 // ExitError is a failure with the process exit code Main returns for it: 2
 // for a usage error, 1 for everything else.
 type ExitError struct {
@@ -94,13 +97,13 @@ type ExitError struct {
 func (e *ExitError) Error() string { return e.Msg }
 
 func usageErr(format string, args ...any) error {
-	return &ExitError{Code: 2, Msg: "mirror-setup: " + fmt.Sprintf(format, args...)}
+	return &ExitError{Code: 2, Msg: msgPrefix + fmt.Sprintf(format, args...)}
 }
 
 func failErr(msg string) error { return &ExitError{Code: 1, Msg: msg} }
 
 func opErr(what string, err error) error {
-	return &ExitError{Code: 1, Msg: "mirror-setup: " + what + ": " + err.Error()}
+	return &ExitError{Code: 1, Msg: msgPrefix + what + ": " + err.Error()}
 }
 
 // Main runs mirror-setup on the real host and returns the exit code.
@@ -212,17 +215,8 @@ func Run(o Options, args []string, stdout io.Writer) error {
 // parseArgs parses the command line; a later-phase flag is refused by name
 // before anything else.
 func parseArgs(args []string, stdout io.Writer) (flags, error) {
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		if !strings.HasPrefix(a, "-") {
-			continue
-		}
-		name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
-		if slices.Contains(laterPhaseFlags, name) {
-			return flags{}, usageErr("--%s is not supported by this agent version", name)
-		}
+	if err := refuseLaterPhaseFlags(args); err != nil {
+		return flags{}, err
 	}
 	var f flags
 	var extra string
@@ -234,17 +228,8 @@ func parseArgs(args []string, stdout io.Writer) (flags, error) {
 	fs.BoolVar(&f.remove, "remove", false, "restore the backups and remove the setup")
 	fs.StringVar(&f.pypi, "pypi", "pypi", "the profile's primary pypi source")
 	fs.StringVar(&extra, "pypi-extra", "", "the profile's extra pypi sources, comma-separated, in profile order")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprint(stdout, usageText)
-			fs.SetOutput(stdout)
-			fs.PrintDefaults()
-			return flags{}, err
-		}
-		return flags{}, usageErr("%v", err)
-	}
-	if fs.NArg() > 0 {
-		return flags{}, usageErr("unexpected argument %q", fs.Arg(0))
+	if err := parseFlagSet(fs, args, stdout); err != nil {
+		return flags{}, err
 	}
 	if f.remove {
 		only := true
@@ -254,25 +239,70 @@ func parseArgs(args []string, stdout io.Writer) (flags, error) {
 		}
 		return f, nil
 	}
-	if f.port < minPort || f.port > maxPort {
-		return flags{}, usageErr("--port must be between %d and %d", minPort, maxPort)
-	}
-	if !clientcfg.ValidSourceName(f.pypi) {
-		return flags{}, usageErr("--pypi %q is not a valid source name", f.pypi)
-	}
-	f.pypiExtra = []string{}
-	if extra != "" {
-		for name := range strings.SplitSeq(extra, ",") {
-			switch {
-			case !clientcfg.ValidSourceName(name):
-				return flags{}, usageErr("--pypi-extra %q is not a valid source name", name)
-			case name == f.pypi || slices.Contains(f.pypiExtra, name):
-				return flags{}, usageErr("--pypi-extra names %q twice", name)
-			}
-			f.pypiExtra = append(f.pypiExtra, name)
-		}
+	if err := f.validate(extra); err != nil {
+		return flags{}, err
 	}
 	return f, nil
+}
+
+// refuseLaterPhaseFlags refuses a flag of a later phase by name.
+func refuseLaterPhaseFlags(args []string) error {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if slices.Contains(laterPhaseFlags, name) {
+			return usageErr("--%s is not supported by this agent version", name)
+		}
+	}
+	return nil
+}
+
+// parseFlagSet parses args into fs. -h prints the usage to stdout and
+// returns flag.ErrHelp; a stray positional argument is a usage error.
+func parseFlagSet(fs *flag.FlagSet, args []string, stdout io.Writer) error {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usageText)
+			fs.SetOutput(stdout)
+			fs.PrintDefaults()
+			return err
+		}
+		return usageErr("%v", err)
+	}
+	if fs.NArg() > 0 {
+		return usageErr("unexpected argument %q", fs.Arg(0))
+	}
+	return nil
+}
+
+// validate checks the values of a setup (not a removal) and fills pypiExtra
+// from the comma-separated extra.
+func (f *flags) validate(extra string) error {
+	if f.port < minPort || f.port > maxPort {
+		return usageErr("--port must be between %d and %d", minPort, maxPort)
+	}
+	if !clientcfg.ValidSourceName(f.pypi) {
+		return usageErr("--pypi %q is not a valid source name", f.pypi)
+	}
+	f.pypiExtra = []string{}
+	if extra == "" {
+		return nil
+	}
+	for name := range strings.SplitSeq(extra, ",") {
+		switch {
+		case !clientcfg.ValidSourceName(name):
+			return usageErr("--pypi-extra %q is not a valid source name", name)
+		case name == f.pypi || slices.Contains(f.pypiExtra, name):
+			return usageErr("--pypi-extra names %q twice", name)
+		}
+		f.pypiExtra = append(f.pypiExtra, name)
+	}
+	return nil
 }
 
 // setup is one run against Options.Root.
@@ -305,16 +335,16 @@ func (s *setup) readState() (*state, error) {
 	}
 	var st state
 	if len(raw) > maxStateBytes || json.Unmarshal(raw, &st) != nil || st.Version != stateVersion {
-		return nil, failErr("mirror-setup: " + statePath + " is not a setup state of this agent; move it away to start over")
+		return nil, failErr(msgPrefix + statePath + " is not a setup state of this agent; move it away to start over")
 	}
 	for _, e := range st.Files {
 		if !validEntry(e) {
-			return nil, failErr("mirror-setup: " + statePath + " names a file mirror-setup does not manage; move it away to start over")
+			return nil, failErr(msgPrefix + statePath + " names a file mirror-setup does not manage; move it away to start over")
 		}
 	}
 	for _, d := range st.CreatedDirs {
 		if !slices.Contains(trackedDirs, d) {
-			return nil, failErr("mirror-setup: " + statePath + " names a directory mirror-setup does not manage; move it away to start over")
+			return nil, failErr(msgPrefix + statePath + " names a directory mirror-setup does not manage; move it away to start over")
 		}
 	}
 	return &st, nil
@@ -486,7 +516,7 @@ func (s *setup) afterPutBack(e fileEntry, bk string, err error) error {
 // finishRemove removes the state (and the setup directories when empty).
 func (s *setup) finishRemove(had bool) error {
 	if !had {
-		s.say("mirror-setup: nothing to remove")
+		s.say(msgPrefix + "nothing to remove")
 		return nil
 	}
 	if err := os.Remove(s.abs(statePath)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -495,7 +525,7 @@ func (s *setup) finishRemove(had bool) error {
 	// Kept backups keep their directory.
 	_ = os.Remove(s.abs(backupDir))
 	_ = os.Remove(s.abs(stateDir))
-	s.say("mirror-setup: removed")
+	s.say(msgPrefix + "removed")
 	return nil
 }
 
@@ -529,7 +559,7 @@ func (s *setup) apply(f flags) error {
 	if err := s.writeState(st, true); err != nil {
 		return opErr("write the setup state", err)
 	}
-	s.say("mirror-setup: done (port %d)", f.port)
+	s.say(msgPrefix+"done (port %d)", f.port)
 	return nil
 }
 
@@ -541,33 +571,15 @@ func (s *setup) apply(f flags) error {
 func (s *setup) writeManaged(st *state, hostPath string, content []byte) error {
 	dst := s.abs(hostPath)
 	e := fileEntry{Path: hostPath}
-	fi, err := os.Lstat(dst)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
+	var err error
+	if e.Backup, err = s.planBackup(hostPath, dst); err != nil {
 		return err
-	case fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0:
-		own, err := clientcfg.IsManagedFile(dst)
-		if err != nil {
-			return err
-		}
-		if !own {
-			if e.Backup, err = s.backupName(hostPath); err != nil {
-				return err
-			}
-		}
-	default:
-		return errors.New("not a regular file")
 	}
 	created, err := s.ensureDir(path.Dir(hostPath), systemDirMode, false)
 	if err != nil {
 		return err
 	}
-	for _, d := range created {
-		if slices.Contains(trackedDirs, d) && !slices.Contains(st.CreatedDirs, d) {
-			st.CreatedDirs = append(st.CreatedDirs, d)
-		}
-	}
+	st.trackCreated(created)
 	s.warnUnsearchable(hostPath)
 	st.Files = append(st.Files, e)
 	drop := func() { st.Files = st.Files[:len(st.Files)-1] }
@@ -591,6 +603,37 @@ func (s *setup) writeManaged(st *state, hostPath string, content []byte) error {
 	}
 	s.say("wrote %s", hostPath)
 	return nil
+}
+
+// planBackup returns the backup directory path the operator's file at dst
+// must move to before the agent's file replaces it, "" when nothing needs a
+// backup (no file, or the agent's own). Anything but a regular file or a
+// link there is an error.
+func (s *setup) planBackup(hostPath, dst string) (string, error) {
+	fi, err := os.Lstat(dst)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "", nil
+	case err != nil:
+		return "", err
+	case fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0:
+		own, err := clientcfg.IsManagedFile(dst)
+		if err != nil || own {
+			return "", err
+		}
+		return s.backupName(hostPath)
+	}
+	return "", errors.New("not a regular file")
+}
+
+// trackCreated records the tracked directories among created that the state
+// does not name yet.
+func (st *state) trackCreated(created []string) {
+	for _, d := range created {
+		if slices.Contains(trackedDirs, d) && !slices.Contains(st.CreatedDirs, d) {
+			st.CreatedDirs = append(st.CreatedDirs, d)
+		}
+	}
 }
 
 // backupName picks the backup of hostPath: its base name in the backup
@@ -634,41 +677,48 @@ func (s *setup) ensureDir(hostDir string, mode os.FileMode, own bool) ([]string,
 			continue
 		}
 		cur, host = filepath.Join(cur, part), host+"/"+part
-		ownTree := host == stateDir || strings.HasPrefix(host, stateDir+"/")
-		fi, err := os.Lstat(cur)
-		if errors.Is(err, os.ErrNotExist) {
-			err = mkdir(cur, mode)
-			if err == nil {
-				created = append(created, host)
-				if err := os.Chmod(cur, mode); err != nil {
-					return created, err
-				}
-				continue
-			}
-			if !errors.Is(err, os.ErrExist) {
-				return created, err
-			}
-			// It appeared meanwhile: not ours, judged like any existing one.
-			fi, err = os.Lstat(cur)
+		made, err := ensureOne(cur, host, mode, own && i == len(parts)-1)
+		if made {
+			created = append(created, host)
 		}
-		switch {
-		case err != nil:
-			return created, err
-		case fi.Mode()&os.ModeSymlink != 0 && !ownTree:
-			if target, err := os.Stat(cur); err != nil || !target.IsDir() {
-				return created, errors.New("not a directory: " + host)
-			}
-			continue
-		case !fi.IsDir():
-			return created, errors.New("not a directory: " + host)
-		case !own || i != len(parts)-1:
-			continue
-		}
-		if err := os.Chmod(cur, mode); err != nil {
+		if err != nil {
 			return created, err
 		}
 	}
 	return created, nil
+}
+
+// ensureOne makes sure the directory cur (host path host) exists, reporting
+// whether it created it. A directory that exists already keeps its mode
+// unless chmodExisting.
+func ensureOne(cur, host string, mode os.FileMode, chmodExisting bool) (made bool, err error) {
+	ownTree := host == stateDir || strings.HasPrefix(host, stateDir+"/")
+	fi, err := os.Lstat(cur)
+	if errors.Is(err, os.ErrNotExist) {
+		err = mkdir(cur, mode)
+		if err == nil {
+			return true, os.Chmod(cur, mode)
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return false, err
+		}
+		// It appeared meanwhile: not ours, judged like any existing one.
+		fi, err = os.Lstat(cur)
+	}
+	switch {
+	case err != nil:
+		return false, err
+	case fi.Mode()&os.ModeSymlink != 0 && !ownTree:
+		if target, err := os.Stat(cur); err != nil || !target.IsDir() {
+			return false, errors.New("not a directory: " + host)
+		}
+		return false, nil
+	case !fi.IsDir():
+		return false, errors.New("not a directory: " + host)
+	case !chmodExisting:
+		return false, nil
+	}
+	return false, os.Chmod(cur, mode)
 }
 
 // mkdir is os.Mkdir; a test replaces it to make a directory appear between

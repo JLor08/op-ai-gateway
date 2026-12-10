@@ -28,6 +28,11 @@ const (
 	// maxMetaBytes bounds a metadata document read into memory.
 	maxMetaBytes = 256 << 20
 	copyBufSize  = 32 << 10
+
+	// metaContentType and metaETag are the metadata keys a stored entry keeps
+	// of the upstream Content-Type and ETag headers.
+	metaContentType = "content-type"
+	metaETag        = "etag"
 )
 
 // Stream is an artifact being served: a complete stored blob, or a download
@@ -199,7 +204,7 @@ func (c *Cache) openHit(source, key string) (Stream, bool) {
 	if err != nil {
 		return nil, false // evicted or replaced meanwhile: fetch
 	}
-	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta["content-type"]}, true
+	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[metaContentType]}, true
 }
 
 // join waits until fl streams (or finished) and returns a stream of it. The
@@ -233,7 +238,7 @@ func (c *Cache) join(ctx context.Context, fl *flight) (Stream, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &blobStream{Blob: b, size: e.Size, ctype: e.Meta["content-type"]}, nil
+		return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[metaContentType]}, nil
 	}
 	// Started and not finishing: the writer is open, and stays open until
 	// lead sets finishing, which needs fl.mu.
@@ -301,7 +306,7 @@ func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, e
 		if c.commitHook != nil {
 			c.commitHook(fl.key.key)
 		}
-		entry, err = w.Commit(map[string]string{"content-type": ctype}, origin, expectSHA256)
+		entry, err = w.Commit(map[string]string{metaContentType: ctype}, origin, expectSHA256)
 	}
 	// Leave the map before reporting done: a caller that no longer finds
 	// the flight finds the committed entry, or fetches again after a
@@ -332,6 +337,17 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 	if resp.StatusCode != http.StatusOK {
 		return nil, &StatusError{Status: resp.StatusCode}
 	}
+	w, err := c.beginDownload(fl, resp)
+	if err != nil {
+		return w, err
+	}
+	return w, c.copyBody(fl, w, body)
+}
+
+// beginDownload opens the store writer for fl, announces the expected size
+// and publishes the response's headers to the followers. It returns the
+// writer (nil when none was begun) and the first error.
+func (c *Cache) beginDownload(fl *flight, resp *http.Response) (*store.Writer, error) {
 	w, err := c.st.Begin(fl.key.source, fl.key.key, store.KindArtifact)
 	if err != nil {
 		return nil, err
@@ -345,13 +361,18 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 	fl.w, fl.size, fl.ctype, fl.started = w, resp.ContentLength, resp.Header.Get("Content-Type"), true
 	fl.notify()
 	fl.mu.Unlock()
+	return w, nil
+}
 
+// copyBody copies body into w, publishing the written count on fl as it
+// grows. It returns nil once body ended cleanly.
+func (c *Cache) copyBody(fl *flight, w *store.Writer, body io.Reader) error {
 	buf := make([]byte, copyBufSize)
 	for {
 		n, rerr := body.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				return w, werr
+				return werr
 			}
 			fl.mu.Lock()
 			fl.written += int64(n)
@@ -359,10 +380,10 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 			fl.mu.Unlock()
 		}
 		if errors.Is(rerr, io.EOF) {
-			return w, nil
+			return nil
 		}
 		if rerr != nil {
-			return w, fmt.Errorf("%w: %w", ErrUpstream, rerr)
+			return fmt.Errorf("%w: %w", ErrUpstream, rerr)
 		}
 	}
 }
@@ -385,7 +406,7 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
 	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
 ) (store.Entry, []byte, error) {
-	return c.meta(ctx, src, key, upstreamURL, h, ttl, transform, true)
+	return c.meta(ctx, metaRequest{src: src, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, staleOK: true})
 }
 
 // MetaFresh is Meta without the stale fallback: when the stored copy is older
@@ -396,65 +417,118 @@ func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h
 func (c *Cache) MetaFresh(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
 	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
 ) (store.Entry, []byte, error) {
-	return c.meta(ctx, src, key, upstreamURL, h, ttl, transform, false)
+	return c.meta(ctx, metaRequest{src: src, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform})
 }
 
-func (c *Cache) meta(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
-	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error), staleOK bool,
-) (store.Entry, []byte, error) {
-	k := flightKey{src.Name, key}
+// metaTransform turns a fetched metadata document into the body and the
+// metadata that are stored.
+type metaTransform = func(body []byte, resp *http.Response) ([]byte, map[string]string, error)
+
+// metaRequest is one Meta call: what to fetch, how long a stored copy stays
+// fresh, and whether a stale copy may answer when the refresh fails.
+type metaRequest struct {
+	src       Source
+	key       string
+	url       string
+	h         http.Header
+	ttl       time.Duration
+	transform metaTransform
+	staleOK   bool
+}
+
+// heldMeta is the stored copy of a metadata document, when there is one.
+type heldMeta struct {
+	entry store.Entry
+	body  []byte
+	ok    bool
+}
+
+// metaJob is what a metadata fetch needs: the request's source, key and
+// URL, the headers to send, the copy held, and the transform to apply.
+type metaJob struct {
+	src       Source
+	key       string
+	url       string
+	hdr       http.Header
+	held      heldMeta
+	transform metaTransform
+}
+
+func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, error) {
 	for attempt := 0; ; attempt++ {
-		old, stale, haveOld := c.storedMeta(src.Name, key)
-		if haveOld && c.Fresh(old, ttl) && !c.refetchMeta {
+		old, stale, haveOld := c.storedMeta(r.src.Name, r.key)
+		if haveOld && c.Fresh(old, r.ttl) && !c.refetchMeta {
 			return old, stale, nil
 		}
-		c.mu.Lock()
-		mf := c.metaFlights[k]
-		if mf == nil && attempt == 0 {
-			// A shared refresh may have stored a fresh copy since the read:
-			// look again (outside the lock) before fetching anew.
-			c.mu.Unlock()
-			if e, ok := c.st.Lookup(src.Name, key); ok && c.Fresh(e, ttl) && !c.refetchMeta {
-				continue
-			}
-			c.mu.Lock()
-			mf = c.metaFlights[k]
+		mf, again := c.joinMetaFlight(ctx, r, attempt, heldMeta{old, stale, haveOld})
+		if again {
+			continue
 		}
-		if mf == nil {
-			hdr := h.Clone()
-			if hdr == nil {
-				hdr = http.Header{}
-			}
-			if etag := old.Meta["etag"]; haveOld && etag != "" {
-				hdr.Set("If-None-Match", etag)
-			}
-			fctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-			mf = &metaFlight{key: k, cancel: cancel, done: make(chan struct{})}
-			c.metaFlights[k] = mf
-			go c.leadMeta(fctx, mf, src, key, upstreamURL, hdr, old, stale, haveOld, transform)
-		}
-		mf.refs++
-		c.mu.Unlock()
-
-		var e store.Entry
-		var body []byte
-		var err error
-		select {
-		case <-mf.done:
-			e, body, err = mf.entry, mf.body, mf.err
-		case <-ctx.Done():
-			c.releaseMeta(mf)
-			err = ctx.Err()
-		}
+		e, body, err := c.awaitMeta(ctx, mf)
 		switch {
 		case err == nil:
 			return e, body, nil
-		case staleOK && haveOld && ctx.Err() == nil:
+		case r.staleOK && haveOld && ctx.Err() == nil:
 			return old, stale, nil
 		case errors.Is(err, ErrOffline):
 			return store.Entry{}, nil, ErrMissOffline
 		}
 		return store.Entry{}, nil, err
+	}
+}
+
+// joinMetaFlight returns the shared fetch of r's document with one more
+// reference held by the caller, starting it when none runs. On the first
+// attempt a shared refresh may have stored a fresh copy since the caller's
+// read: joinMetaFlight then reports again (without a flight) so the caller
+// reads the store once more.
+func (c *Cache) joinMetaFlight(ctx context.Context, r metaRequest, attempt int, held heldMeta) (mf *metaFlight, again bool) {
+	k := flightKey{r.src.Name, r.key}
+	c.mu.Lock()
+	mf = c.metaFlights[k]
+	if mf == nil && attempt == 0 {
+		// Look again (outside the lock) before fetching anew.
+		c.mu.Unlock()
+		if e, ok := c.st.Lookup(r.src.Name, r.key); ok && c.Fresh(e, r.ttl) && !c.refetchMeta {
+			return nil, true
+		}
+		c.mu.Lock()
+		mf = c.metaFlights[k]
+	}
+	if mf == nil {
+		mf = c.startMetaFlight(ctx, k, r, held)
+	}
+	mf.refs++
+	c.mu.Unlock()
+	return mf, false
+}
+
+// startMetaFlight registers and launches the fetch of r's document. The
+// caller holds c.mu.
+func (c *Cache) startMetaFlight(ctx context.Context, k flightKey, r metaRequest, held heldMeta) *metaFlight {
+	hdr := r.h.Clone()
+	if hdr == nil {
+		hdr = http.Header{}
+	}
+	if etag := held.entry.Meta[metaETag]; held.ok && etag != "" {
+		hdr.Set("If-None-Match", etag)
+	}
+	fctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	mf := &metaFlight{key: k, cancel: cancel, done: make(chan struct{})}
+	c.metaFlights[k] = mf
+	go c.leadMeta(fctx, mf, metaJob{src: r.src, key: r.key, url: r.url, hdr: hdr, held: held, transform: r.transform})
+	return mf
+}
+
+// awaitMeta waits for mf's result; when ctx ends first it drops the caller's
+// reference and returns ctx's error.
+func (c *Cache) awaitMeta(ctx context.Context, mf *metaFlight) (store.Entry, []byte, error) {
+	select {
+	case <-mf.done:
+		return mf.entry, mf.body, mf.err
+	case <-ctx.Done():
+		c.releaseMeta(mf)
+		return store.Entry{}, nil, ctx.Err()
 	}
 }
 
@@ -473,12 +547,9 @@ type metaFlight struct {
 
 // leadMeta runs the fetch of mf under its own context, which ends when the
 // fetch does or when every caller left.
-func (c *Cache) leadMeta(ctx context.Context, mf *metaFlight, src Source, key, upstreamURL string, hdr http.Header,
-	old store.Entry, stale []byte, haveOld bool,
-	transform func([]byte, *http.Response) ([]byte, map[string]string, error),
-) {
+func (c *Cache) leadMeta(ctx context.Context, mf *metaFlight, job metaJob) {
 	defer mf.cancel()
-	mf.entry, mf.body, mf.err = c.refreshMeta(ctx, src, key, upstreamURL, hdr, old, stale, haveOld, transform)
+	mf.entry, mf.body, mf.err = c.refreshMeta(ctx, job)
 	c.mu.Lock()
 	if c.metaFlights[mf.key] == mf {
 		delete(c.metaFlights, mf.key)
@@ -532,11 +603,10 @@ func (c *Cache) storedMeta(source, key string) (store.Entry, []byte, bool) {
 
 // refreshMeta fetches the document and stores it; a 304 for a held copy
 // re-stores that copy to renew its FetchedAt.
-func (c *Cache) refreshMeta(ctx context.Context, src Source, key, upstreamURL string, hdr http.Header,
-	old store.Entry, stale []byte, haveOld bool,
-	transform func([]byte, *http.Response) ([]byte, map[string]string, error),
-) (store.Entry, []byte, error) {
-	resp, err := c.get(ctx, src, key, upstreamURL, hdr)
+func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []byte, error) {
+	src, key, transform := job.src, job.key, job.transform
+	old, stale, haveOld := job.held.entry, job.held.body, job.held.ok
+	resp, err := c.get(ctx, src, key, job.url, job.hdr)
 	if err != nil {
 		return store.Entry{}, nil, err
 	}
@@ -546,7 +616,7 @@ func (c *Cache) refreshMeta(ctx context.Context, src Source, key, upstreamURL st
 	case resp.StatusCode == http.StatusNotModified && haveOld:
 		meta := old.Meta
 		if etag := resp.Header.Get("ETag"); etag != "" {
-			meta = cloneWith(meta, "etag", etag)
+			meta = cloneWith(meta, metaETag, etag)
 		}
 		e, err := c.putMeta(src.Name, key, stale, meta, old.Origin)
 		return e, stale, err
@@ -562,10 +632,10 @@ func (c *Cache) refreshMeta(ctx context.Context, src Source, key, upstreamURL st
 	}
 	meta := map[string]string{}
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		meta["content-type"] = ct
+		meta[metaContentType] = ct
 	}
 	if etag := resp.Header.Get("ETag"); etag != "" {
-		meta["etag"] = etag
+		meta[metaETag] = etag
 	}
 	out := raw
 	if transform != nil && c.peer == nil {

@@ -73,9 +73,13 @@ const (
 	failedBodyMax = 64 << 10
 )
 
+// headerUserAgent is the request header the forwarder passes on verbatim and
+// never defaults.
+const headerUserAgent = "User-Agent"
+
 // forwardedRequestHeaders are the only client request headers passed on.
 // Everything else -- the client's Authorization above all -- is dropped.
-var forwardedRequestHeaders = []string{"Accept", "Range", "If-Range", "If-None-Match", "If-Modified-Since", "User-Agent"}
+var forwardedRequestHeaders = []string{"Accept", "Range", "If-Range", "If-None-Match", "If-Modified-Since", headerUserAgent}
 
 // hopByHopHeaders are never passed on in an answer (RFC 9110 7.6.1), nor
 // any header the answer's Connection names.
@@ -423,8 +427,8 @@ func upstreamRequest(r *http.Request, key, name, rest string) (*http.Request, er
 			req.Header[h] = append([]string(nil), vs...)
 		}
 	}
-	if _, ok := req.Header["User-Agent"]; !ok {
-		req.Header["User-Agent"] = nil // no Go default User-Agent either
+	if _, ok := req.Header[headerUserAgent]; !ok {
+		req.Header[headerUserAgent] = nil // no Go default User-Agent either
 	}
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
@@ -567,6 +571,28 @@ func (f *forwarder) pass(w http.ResponseWriter, r *http.Request, key, name strin
 // value that carries the read key; a Location under /v1/mirror/ becomes
 // the forwarder's path.
 func copyAnswerHeaders(dst, src http.Header, key string, ep endpoint) {
+	drop := droppedAnswerHeaders(src)
+	for k, vs := range src {
+		ck := http.CanonicalHeaderKey(k)
+		if drop[ck] {
+			continue
+		}
+		for _, v := range vs {
+			if key != "" && strings.Contains(v, key) {
+				continue
+			}
+			if ck == "Location" {
+				v = forwarderLocation(v, ep)
+			}
+			dst.Add(k, v)
+		}
+	}
+}
+
+// droppedAnswerHeaders is the set of canonical header names copyAnswerHeaders
+// never copies: Authorization, the hop-by-hop headers and those src's
+// Connection names.
+func droppedAnswerHeaders(src http.Header) map[string]bool {
 	drop := map[string]bool{"Authorization": true}
 	for _, h := range hopByHopHeaders {
 		drop[h] = true
@@ -576,20 +602,7 @@ func copyAnswerHeaders(dst, src http.Header, key string, ep endpoint) {
 			drop[http.CanonicalHeaderKey(strings.TrimSpace(name))] = true
 		}
 	}
-	for k, vs := range src {
-		if drop[http.CanonicalHeaderKey(k)] {
-			continue
-		}
-		for _, v := range vs {
-			if key != "" && strings.Contains(v, key) {
-				continue
-			}
-			if http.CanonicalHeaderKey(k) == "Location" {
-				v = forwarderLocation(v, ep)
-			}
-			dst.Add(k, v)
-		}
-	}
+	return drop
 }
 
 // forwarderLocation maps a storage Location under /v1/mirror/ (a path, or

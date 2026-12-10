@@ -44,6 +44,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -153,21 +154,12 @@ func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, interna
 		Entries: []transfer.MirrorPrefillEntryResult{}, Artifacts: []transfer.MirrorArtifacts{},
 	}
 	arts := &artifacts{seen: map[string]bool{}, groups: map[string]int{}}
-	var py *pypiRun // built on the first pypi entry
+	py := sync.OnceValue(func() *pypiRun { return r.newPyPIRun(run, internalBase) }) // built on the first pypi entry
 	for _, e := range run.Entries {
 		if ctx.Err() != nil {
 			break
 		}
-		var code string
-		switch e.Type {
-		case typePyPI:
-			if py == nil {
-				py = r.newPyPIRun(run, internalBase)
-			}
-			code = r.pypiEntry(ctx, py, e, arts)
-		default:
-			code = codeTypeUnsupported
-		}
+		code := r.runEntry(ctx, e, py, arts)
 		if ctx.Err() != nil {
 			// Cancelled during the entry: it did not finish, so it gets no
 			// result (its failures would only be the cancellation's).
@@ -187,6 +179,21 @@ func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, interna
 			progress(p)
 		}
 	}
+	return finishRun(ctx, res)
+}
+
+// runEntry resolves one entry and returns its error code ("" = ok). py
+// builds the run's pypi state on its first call.
+func (r *Runner) runEntry(ctx context.Context, e transfer.MirrorPrefillEntry, py func() *pypiRun, arts *artifacts) string {
+	if e.Type == typePyPI {
+		return r.pypiEntry(ctx, py(), e, arts)
+	}
+	return codeTypeUnsupported
+}
+
+// finishRun sets the terminal state of res: failed when the run was
+// cancelled or every entry failed (with the first entry's code), else done.
+func finishRun(ctx context.Context, res transfer.MirrorPrefillResult) transfer.MirrorPrefillResult {
 	res.State = stateDone
 	allFailed := len(res.Entries) > 0
 	for _, e := range res.Entries {
@@ -360,27 +367,13 @@ func (r *Runner) fetchPin(ctx context.Context, p *pypiRun, pn pin, arts *artifac
 			}
 			continue
 		}
-		var match []wheelFile
-		for _, f := range files {
-			if wheelOf(f.filename, pn) && pypi.WheelMatches(f.filename, p.target) {
-				match = append(match, f)
-			}
-		}
+		match := matchingWheels(files, p.target, pn)
 		if len(match) == 0 {
 			continue
 		}
-		code := ""
-		for _, f := range match {
-			holder, err := r.fetchFile(ctx, f.url)
-			if ctx.Err() != nil {
-				return ""
-			}
-			if err != nil {
-				r.log.Debug("mirror: prefill wheel fetch failed", "run", p.runID, "source", src, "file", f.filename, "url", redact(f.url.String()), "error", redact(err.Error()))
-				code = codeUpstreamFailed
-				continue
-			}
-			arts.add(src, holder, f.path)
+		code, ok := r.fetchWheels(ctx, p, src, match, arts)
+		if !ok {
+			return "" // cancelled
 		}
 		return code
 	}
@@ -389,6 +382,36 @@ func (r *Runner) fetchPin(ctx context.Context, p *pypiRun, pn pin, arts *artifac
 	}
 	r.log.Debug("mirror: prefill found no wheel", "run", p.runID, "project", pn.name, "version", pn.version)
 	return codeNoWheel
+}
+
+// matchingWheels selects the wheels of files that are builds of pn and fit
+// target.
+func matchingWheels(files []wheelFile, target pypi.Target, pn pin) []wheelFile {
+	var match []wheelFile
+	for _, f := range files {
+		if wheelOf(f.filename, pn) && pypi.WheelMatches(f.filename, target) {
+			match = append(match, f)
+		}
+	}
+	return match
+}
+
+// fetchWheels downloads the wheels of match from src and returns the pin's
+// error code ("" = ok). ok is false when ctx ended, which leaves no code.
+func (r *Runner) fetchWheels(ctx context.Context, p *pypiRun, src string, match []wheelFile, arts *artifacts) (code string, ok bool) {
+	for _, f := range match {
+		holder, err := r.fetchFile(ctx, f.url)
+		if ctx.Err() != nil {
+			return "", false
+		}
+		if err != nil {
+			r.log.Debug("mirror: prefill wheel fetch failed", "run", p.runID, "source", src, "file", f.filename, "url", redact(f.url.String()), "error", redact(err.Error()))
+			code = codeUpstreamFailed
+			continue
+		}
+		arts.add(src, holder, f.path)
+	}
+	return code, true
 }
 
 // page reads a project's page from a source and returns its wheel links.
@@ -420,9 +443,15 @@ func (r *Runner) page(ctx context.Context, p *pypiRun, source, project string) (
 	if resp.Request != nil && resp.Request.URL != nil {
 		pageURL = resp.Request.URL
 	}
+	return p.wheelLinks(page, resp.Header.Get("Content-Type"), pageURL, source), nil
+}
+
+// wheelLinks lists the file links of a project page that are files of source
+// on the endpoint. Links resolve against pageURL.
+func (p *pypiRun) wheelLinks(page []byte, ctype string, pageURL *url.URL, source string) []wheelFile {
 	prefix := p.base.EscapedPath() + source + "/"
 	var files []wheelFile
-	for _, href := range pypi.FileLinks(page, resp.Header.Get("Content-Type")) {
+	for _, href := range pypi.FileLinks(page, ctype) {
 		ref, err := url.Parse(href)
 		if err != nil {
 			continue
@@ -439,7 +468,7 @@ func (r *Runner) page(ctx context.Context, p *pypiRun, source, project string) (
 		}
 		files = append(files, wheelFile{url: u, path: decoded, filename: decoded[strings.LastIndex(decoded, "/")+1:]})
 	}
-	return files, nil
+	return files
 }
 
 // fetchFile downloads u in full and discards the body, so the endpoint

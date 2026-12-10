@@ -164,26 +164,44 @@ func refusedRune(r rune) bool {
 // strings holding printable ASCII other than the quote, a backslash, @ and :.
 func validMarker(m string) bool {
 	for i := 0; i < len(m); {
-		c := m[i]
-		switch {
-		case c == ' ' || c == '\t' || c == '(' || c == ')' || strings.IndexByte("<>=!~", c) >= 0:
+		n := markerTokenLen(m[i:])
+		if n == 0 {
+			return false
+		}
+		i += n
+	}
+	return true
+}
+
+// markerTokenLen returns the length of the marker token at the start of m (a
+// single character, an identifier or a quoted string), 0 when m does not
+// start with a valid one.
+func markerTokenLen(m string) int {
+	c := m[0]
+	switch {
+	case c == ' ' || c == '\t' || c == '(' || c == ')' || strings.IndexByte("<>=!~", c) >= 0:
+		return 1
+	case c == '_' || isLetter(c):
+		i := 0
+		for i < len(m) && (m[i] == '_' || m[i] == '.' || isLetter(m[i]) || isDigit(m[i])) {
 			i++
-		case c == '_' || isLetter(c):
-			for i < len(m) && (m[i] == '_' || m[i] == '.' || isLetter(m[i]) || isDigit(m[i])) {
-				i++
-			}
-		case c == '\'' || c == '"':
-			end := strings.IndexByte(m[i+1:], c)
-			if end < 0 {
-				return false
-			}
-			for _, q := range []byte(m[i+1 : i+1+end]) {
-				if q < 0x20 || q > 0x7e || q == '\\' || q == '@' || q == ':' {
-					return false
-				}
-			}
-			i += end + 2
-		default:
+		}
+		return i
+	case c == '\'' || c == '"':
+		end := strings.IndexByte(m[1:], c)
+		if end < 0 || !plainQuoted(m[1:1+end]) {
+			return 0
+		}
+		return end + 2
+	}
+	return 0
+}
+
+// plainQuoted reports whether s holds only printable ASCII other than a
+// backslash, @ and :.
+func plainQuoted(s string) bool {
+	for _, q := range []byte(s) {
+		if q < 0x20 || q > 0x7e || q == '\\' || q == '@' || q == ':' {
 			return false
 		}
 	}
@@ -271,15 +289,21 @@ func canonicalVersion(v string) string {
 		b.WriteString(".dev" + trimZeros(m[9]))
 	}
 	if m[10] != "" {
-		local := strings.FieldsFunc(m[10], func(r rune) bool { return r == '-' || r == '_' || r == '.' })
-		for i, seg := range local {
-			if isDigits(seg) {
-				local[i] = trimZeros(seg)
-			}
-		}
-		b.WriteString("+" + strings.Join(local, "."))
+		b.WriteString("+" + canonicalLocal(m[10]))
 	}
 	return b.String()
+}
+
+// canonicalLocal normalizes the separators of a local version label to dots
+// and drops the leading zeros of its numeric segments.
+func canonicalLocal(label string) string {
+	local := strings.FieldsFunc(label, func(r rune) bool { return r == '-' || r == '_' || r == '.' })
+	for i, seg := range local {
+		if isDigits(seg) {
+			local[i] = trimZeros(seg)
+		}
+	}
+	return strings.Join(local, ".")
 }
 
 // trimZeros drops the leading zeros of a digit string ("" and "000" are

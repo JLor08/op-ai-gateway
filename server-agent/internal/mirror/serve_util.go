@@ -18,6 +18,8 @@ import (
 var ErrIntegrityUnknown = errors.New("mirror: no published hash for the artifact")
 
 const (
+	// headerContentType is the response header naming the body's media type.
+	headerContentType = "Content-Type"
 	// HeaderMirror carries mirror-level facts about an answer.
 	HeaderMirror = "X-OP-Mirror"
 	// MissOffline is the HeaderMirror value of a miss with internet off;
@@ -59,7 +61,7 @@ func ServeStream(w http.ResponseWriter, r *http.Request, s Stream) {
 	if ctype == "" {
 		ctype = "application/octet-stream"
 	}
-	w.Header().Set("Content-Type", ctype)
+	w.Header().Set(headerContentType, ctype)
 	if b, ok := s.(*blobStream); ok {
 		http.ServeContent(w, r, "", time.Time{}, b.Blob)
 		return
@@ -74,6 +76,13 @@ func ServeStream(w http.ResponseWriter, r *http.Request, s Stream) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	streamBody(w, s)
+}
+
+// streamBody copies s to w, holding the last byte read back until s ends
+// cleanly. A failure before the first byte is answered with WriteError; one
+// after bytes were sent aborts the connection.
+func streamBody(w http.ResponseWriter, s Stream) {
 	// buf[0] holds the held-back byte when held is 1.
 	buf := make([]byte, copyBufSize+1)
 	held, sent := 0, false
@@ -82,13 +91,8 @@ func ServeStream(w http.ResponseWriter, r *http.Request, s Stream) {
 		n, err := s.Read(buf[held:])
 		total := held + n
 		if err != nil && !errors.Is(err, io.EOF) {
-			if !sent {
-				w.Header().Del("Content-Type")
-				w.Header().Del("Content-Length")
-				WriteError(w, err)
-				return
-			}
-			panic(http.ErrAbortHandler)
+			failStream(w, sent, err)
+			return
 		}
 		out := total
 		if err == nil && total > 0 {
@@ -112,6 +116,17 @@ func ServeStream(w http.ResponseWriter, r *http.Request, s Stream) {
 			buf[0] = buf[total-1]
 		}
 	}
+}
+
+// failStream reports a stream error: an answer when nothing was sent yet,
+// otherwise an aborted connection.
+func failStream(w http.ResponseWriter, sent bool, err error) {
+	if sent {
+		panic(http.ErrAbortHandler)
+	}
+	w.Header().Del(headerContentType)
+	w.Header().Del("Content-Length")
+	WriteError(w, err)
 }
 
 // WriteError answers err with the mirror's status and code. ErrMissOffline
@@ -138,7 +153,7 @@ func WriteError(w http.ResponseWriter, err error) {
 	default:
 		status, code = http.StatusInternalServerError, codeIOFailed
 	}
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(headerContentType, "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(struct {

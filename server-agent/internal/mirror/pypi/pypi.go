@@ -34,6 +34,13 @@ import (
 )
 
 const (
+	// simplePath and filesPath are the store-key and request-path prefixes of
+	// project pages and files; metaContentType is the metadata key of a stored
+	// entry's content type, headerContentType the HTTP header.
+	simplePath        = "simple/"
+	filesPath         = "files/"
+	metaContentType   = "content-type"
+	headerContentType = "Content-Type"
 	// accept asks for the PEP 691 JSON form, HTML as the fallback. Every
 	// fetch of a key uses it, since concurrent callers share one fetch.
 	accept = "application/vnd.pypi.simple.v1+json, text/html;q=0.1"
@@ -119,13 +126,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimPrefix(r.URL.Path, "/")
 	switch {
 	case p == "simple":
-		redirect(w, "simple/")
-	case p == "simple/":
+		redirect(w, simplePath)
+	case p == simplePath:
 		h.serveRoot(w, r)
-	case strings.HasPrefix(p, "simple/"):
-		h.serveProject(w, r, strings.TrimPrefix(p, "simple/"))
-	case strings.HasPrefix(p, "files/"):
-		h.serveFile(w, r, strings.TrimPrefix(p, "files/"))
+	case strings.HasPrefix(p, simplePath):
+		h.serveProject(w, r, strings.TrimPrefix(p, simplePath))
+	case strings.HasPrefix(p, filesPath):
+		h.serveFile(w, r, strings.TrimPrefix(p, filesPath))
 	default:
 		http.NotFound(w, r)
 	}
@@ -140,7 +147,7 @@ func redirect(w http.ResponseWriter, location string) {
 }
 
 func (h *handler) serveRoot(w http.ResponseWriter, r *http.Request) {
-	e, body, err := h.env.Cache.Meta(r.Context(), h.env.Source, "simple/", h.index+"/", acceptHeader(), rootTTL, nil)
+	e, body, err := h.env.Cache.Meta(r.Context(), h.env.Source, simplePath, h.index+"/", acceptHeader(), rootTTL, nil)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -171,10 +178,10 @@ func (h *handler) serveProject(w http.ResponseWriter, r *http.Request, rest stri
 	// One stored page, two forms: a client that does not accept the PEP 691
 	// JSON form (pip before 22.2) gets the PEP 503 HTML rendered from it.
 	w.Header().Add("Vary", "Accept")
-	if isJSON(e.Meta["content-type"]) && !acceptsJSON(r.Header.Get("Accept")) {
+	if isJSON(e.Meta[metaContentType]) && !acceptsJSON(r.Header.Get("Accept")) {
 		page, err := renderHTML(body, norm)
 		if err == nil {
-			w.Header().Set("Content-Type", htmlPageType)
+			w.Header().Set(headerContentType, htmlPageType)
 			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(page))
 			return
 		}
@@ -184,7 +191,7 @@ func (h *handler) serveProject(w http.ResponseWriter, r *http.Request, rest stri
 }
 
 // pageKey is the store key of a normalized project's page.
-func pageKey(project string) string { return "simple/" + project + "/" }
+func pageKey(project string) string { return simplePath + project + "/" }
 
 // pageURL is the upstream URL of a normalized project's page.
 func (h *handler) pageURL(project string) string { return h.index + "/" + project + "/" }
@@ -201,7 +208,7 @@ func (h *handler) transform(project string) func([]byte, *http.Response) ([]byte
 		if err != nil {
 			return nil, nil, err
 		}
-		out, dropped, err := rewritePage(body, resp.Header.Get("Content-Type"), project, page, h.allowed)
+		out, dropped, err := rewritePage(body, resp.Header.Get(headerContentType), project, page, h.allowed)
 		if err != nil {
 			return nil, nil, errors.Join(mirror.ErrUpstream, err)
 		}
@@ -239,7 +246,7 @@ func (h *handler) serveFile(w http.ResponseWriter, r *http.Request, rest string)
 		mirror.WriteError(w, mirror.ErrIntegrityUnknown)
 		return
 	}
-	s, err := h.env.Cache.Artifact(r.Context(), h.env.Source, "files/"+project+"/"+want, upstream, sum, h.env.Origin)
+	s, err := h.env.Cache.Artifact(r.Context(), h.env.Source, filesPath+project+"/"+want, upstream, sum, h.env.Origin)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -263,12 +270,12 @@ func (h *handler) lookupFile(ctx context.Context, project, want string) (upstrea
 	if err != nil {
 		return "", "", err
 	}
-	upstreamURL, sum, found := findFile(pageLinks(body, e.Meta["content-type"]), project, want)
+	upstreamURL, sum, found := findFile(pageLinks(body, e.Meta[metaContentType]), project, want)
 	if (!found || sum == "") && !h.env.Cache.Fresh(e, projectTTL) {
 		if e, body, err = h.env.Cache.MetaFresh(ctx, src, key, pageURL, acceptHeader(), projectTTL, tr); err != nil {
 			return "", "", err
 		}
-		upstreamURL, sum, found = findFile(pageLinks(body, e.Meta["content-type"]), project, want)
+		upstreamURL, sum, found = findFile(pageLinks(body, e.Meta[metaContentType]), project, want)
 	}
 	if !found {
 		return "", "", errNotListed
@@ -305,11 +312,11 @@ func findFile(links []pageLink, project, want string) (upstreamURL, sum string, 
 
 // servePage answers a stored metadata document with its stored content type.
 func servePage(w http.ResponseWriter, r *http.Request, e store.Entry, body []byte) {
-	ctype := e.Meta["content-type"]
+	ctype := e.Meta[metaContentType]
 	if ctype == "" {
 		ctype = "text/html; charset=utf-8"
 	}
-	w.Header().Set("Content-Type", ctype)
+	w.Header().Set(headerContentType, ctype)
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
 }
 

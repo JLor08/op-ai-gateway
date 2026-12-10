@@ -199,24 +199,37 @@ func (s *Store) dropMissingBlobs() {
 		for key, e := range src.entries {
 			size, seen := present[e.SHA256]
 			if !seen {
-				size = -1
-				if fi, err := s.root.Lstat(blobPath(e.SHA256)); err == nil && fi.Mode().IsRegular() {
-					size = fi.Size()
-				}
+				size = s.blobSizeOnDisk(e.SHA256)
 				present[e.SHA256] = size
 			}
 			if size < 0 || size != e.Size {
 				delete(src.entries, key)
 				continue
 			}
-			if b := s.blobs[e.SHA256]; b != nil {
-				b.refs++
-			} else {
-				s.blobs[e.SHA256] = &blobRef{size: size, refs: 1}
-				s.blobBytes += size
-			}
+			s.refBlob(e.SHA256, size)
 		}
 	}
+}
+
+// blobSizeOnDisk is the size of the blob of hash when it is a regular file,
+// -1 otherwise.
+func (s *Store) blobSizeOnDisk(hash string) int64 {
+	fi, err := s.root.Lstat(blobPath(hash))
+	if err != nil || !fi.Mode().IsRegular() {
+		return -1
+	}
+	return fi.Size()
+}
+
+// refBlob counts one more entry on the blob of hash, registering the blob
+// (of size) on its first reference.
+func (s *Store) refBlob(hash string, size int64) {
+	if b := s.blobs[hash]; b != nil {
+		b.refs++
+		return
+	}
+	s.blobs[hash] = &blobRef{size: size, refs: 1}
+	s.blobBytes += size
 }
 
 // removeOrphanBlobs deletes everything under blobs/sha256 that is not the
@@ -234,18 +247,27 @@ func (s *Store) removeOrphanBlobs() error {
 			}
 			continue
 		}
-		files, err := readDir(s.root, sub)
-		if err != nil {
+		if err := s.removeOrphansIn(sub, d.Name()); err != nil {
 			return err
 		}
-		for _, f := range files {
-			name := f.Name()
-			if f.Type().IsRegular() && validHash(name) && name[:2] == d.Name() && s.blobs[name] != nil {
-				continue
-			}
-			if err := s.root.RemoveAll(sub + "/" + name); err != nil {
-				return err
-			}
+	}
+	return nil
+}
+
+// removeOrphansIn deletes the files of the blob shard sub (named prefix)
+// that are not the blob of an entry.
+func (s *Store) removeOrphansIn(sub, prefix string) error {
+	files, err := readDir(s.root, sub)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		name := f.Name()
+		if f.Type().IsRegular() && validHash(name) && name[:2] == prefix && s.blobs[name] != nil {
+			continue
+		}
+		if err := s.root.RemoveAll(sub + "/" + name); err != nil {
+			return err
 		}
 	}
 	return nil

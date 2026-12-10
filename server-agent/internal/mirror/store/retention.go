@@ -61,24 +61,7 @@ func (s *Store) evictTo(target int64) error {
 		return ErrSpaceExhausted
 	}
 	cands := s.evictionCandidates()
-	// Simulate first: a blob is freed only with its last reference.
-	refsLeft := map[string]int{}
-	cut := -1
-	for i, e := range cands {
-		left, seen := refsLeft[e.SHA256]
-		if !seen {
-			left = s.blobs[e.SHA256].refs
-		}
-		left--
-		refsLeft[e.SHA256] = left
-		if left == 0 {
-			used -= s.blobs[e.SHA256].size
-		}
-		if used <= target {
-			cut = i + 1
-			break
-		}
-	}
+	cut := s.evictionCut(cands, used, target)
 	if cut < 0 {
 		return ErrSpaceExhausted
 	}
@@ -101,6 +84,28 @@ func (s *Store) evictTo(target int64) error {
 		return fmt.Errorf("%w: %w", ErrSpaceExhausted, ioErr)
 	}
 	return ErrSpaceExhausted
+}
+
+// evictionCut simulates evicting cands in order and returns how many of them
+// bring used down to target, -1 when all of them do not. A blob is freed
+// only with its last reference.
+func (s *Store) evictionCut(cands []*Entry, used, target int64) int {
+	refsLeft := map[string]int{}
+	for i, e := range cands {
+		left, seen := refsLeft[e.SHA256]
+		if !seen {
+			left = s.blobs[e.SHA256].refs
+		}
+		left--
+		refsLeft[e.SHA256] = left
+		if left == 0 {
+			used -= s.blobs[e.SHA256].size
+		}
+		if used <= target {
+			return i + 1
+		}
+	}
+	return -1
 }
 
 func (s *Store) evictionCandidates() []*Entry {

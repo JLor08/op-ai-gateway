@@ -144,26 +144,30 @@ func (f *Fetcher) Get(ctx context.Context, src Source, rawURL string, h http.Hea
 	f.setCredential(req, st)
 	resp, err := f.client.Do(req)
 	if err != nil {
-		// A *url.Error's text carries the full URL, signed query included:
-		// keep only its cause and the host.
-		host := u.Host
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-			if pu, perr := url.Parse(ue.URL); perr == nil {
-				host = pu.Host // the hop that failed
-			}
-		}
-		if errors.Is(err, ErrHostNotAllowed) || errors.Is(err, ErrUpstream) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: %s: %w", ErrUpstream, host, err)
+		return nil, upstreamError(err, u.Host)
 	}
 	if resp.StatusCode >= 500 {
 		_ = resp.Body.Close()
 		return nil, &StatusError{Status: resp.StatusCode}
 	}
 	return resp, nil
+}
+
+// upstreamError maps a transport error of a request to host. A *url.Error's
+// text carries the full URL, signed query included: only its cause and the
+// host (of the hop that failed) are kept.
+func upstreamError(err error, host string) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+		if pu, perr := url.Parse(ue.URL); perr == nil {
+			host = pu.Host
+		}
+	}
+	if errors.Is(err, ErrHostNotAllowed) || errors.Is(err, ErrUpstream) {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %w", ErrUpstream, host, err)
 }
 
 // checkRedirect allows at most maxRedirects hops, each to an https URL on an
