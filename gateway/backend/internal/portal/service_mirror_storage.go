@@ -107,7 +107,7 @@ func (s *Service) storageMirrorDTO(ctx context.Context, srv routing.AIServer, ca
 	if serve != nil {
 		dto.Agent.Reported = true
 		dto.Agent.LocalInternet, dto.Agent.LocalMaxBytes, dto.Agent.Listening = serve.Internet, serve.MaxBytes, serve.Listening
-		dto.Agent.SpaceExhausted = serve.SpaceExhausted
+		dto.Agent.UsedBytes, dto.Agent.SpaceExhausted = serve.UsedBytes, serve.SpaceExhausted
 		if serve.Tools != nil {
 			dto.Agent.Tools = maps.Clone(serve.Tools)
 		}

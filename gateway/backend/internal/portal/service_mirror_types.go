@@ -40,8 +40,9 @@ type MirrorTypeDTO struct {
 }
 
 // MirrorCaps is a storage agent's mirror capability block (sample.MirrorCaps).
-// SpaceExhausted: the store refused a new file for lack of space and no room
-// was made since.
+// UsedBytes: the store's total, each blob counted once (what the cap applies
+// to). SpaceExhausted: the store refused a new file for lack of space and no
+// room was made since.
 type MirrorCaps struct {
 	Types          []MirrorTypeDTO     `json:"types"`
 	Internet       bool                `json:"internet"`
@@ -49,6 +50,7 @@ type MirrorCaps struct {
 	Tools          map[string]bool     `json:"tools"`
 	Usage          []MirrorSourceUsage `json:"usage"`
 	Listening      bool                `json:"listening"`
+	UsedBytes      int64               `json:"used_bytes"`
 	SpaceExhausted bool                `json:"space_exhausted"`
 }
 
@@ -363,8 +365,10 @@ type StorageMirrorSourceDTO struct {
 // StorageMirrorAgentDTO is what the storage agent reports about its mirror:
 // whether it declared mirror_serve and reported a mirror block, its local
 // internet switch and cap, its prefill tools, its listener, its usage per
-// source and whether its store refused a file for lack of space
-// (SpaceExhausted, the portal's "store full" warning).
+// source, its store's total with each blob counted once (UsedBytes, compared
+// with the cap; the per-source usage counts a shared blob per source) and
+// whether its store refused a file for lack of space (SpaceExhausted, the
+// portal's "store full" warning).
 type StorageMirrorAgentDTO struct {
 	Declared       bool                `json:"declared"`
 	Reported       bool                `json:"reported"`
@@ -373,6 +377,7 @@ type StorageMirrorAgentDTO struct {
 	Tools          map[string]bool     `json:"tools"`
 	Listening      bool                `json:"listening"`
 	Usage          []MirrorSourceUsage `json:"usage"`
+	UsedBytes      int64               `json:"used_bytes"`
 	SpaceExhausted bool                `json:"space_exhausted"`
 }
 

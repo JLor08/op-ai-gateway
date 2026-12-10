@@ -763,6 +763,23 @@ func TestCapsReportSpaceExhausted(t *testing.T) {
 	}
 }
 
+// TestCapsReportUsedBytes: the caps carry the store's total, each blob
+// once, the figure the portal compares with the cap.
+func TestCapsReportUsedBytes(t *testing.T) {
+	e := newSvc(t, nil)
+	e.s.Apply(docOf(section(true)))
+	if got := e.s.Caps().UsedBytes; got != 0 {
+		t.Fatalf("empty store: UsedBytes = %d", got)
+	}
+	if a := e.get(t, "pypi/"+wheelPath("1.0"), aiKey); a.status != 200 {
+		t.Fatalf("fetch: %d %q", a.status, a.body)
+	}
+	c := e.s.Caps()
+	if c.UsedBytes <= 0 || c.UsedBytes != e.s.st.TotalBytes() {
+		t.Fatalf("UsedBytes = %d, store total %d", c.UsedBytes, e.s.st.TotalBytes())
+	}
+}
+
 // TestUnknownTypeNotServed: a source whose type no adapter implements is not
 // served.
 func TestUnknownTypeNotServed(t *testing.T) {

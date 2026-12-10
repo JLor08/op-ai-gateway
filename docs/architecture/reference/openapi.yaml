@@ -3560,8 +3560,10 @@ paths:
         Answers {server_id, internet, effective_internet, retention, max_bytes,
         sources [{source_id, name, type, priority, credential_env}], agent
         {declared, reported, local_internet, local_max_bytes, tools, listening,
-        usage, space_exhausted}, peer_key_created_at, can_manage}. Storage read gate (a viewer or
-        a manager); credential_env is blank for a viewer. 404 server.not_found.
+        usage, used_bytes, space_exhausted}, peer_key_created_at, can_manage}. used_bytes is the
+        store's total with each blob counted once (what the cap applies to); usage counts a blob
+        shared by two sources per source. Storage read gate (a viewer or a manager);
+        credential_env is blank for a viewer. 404 server.not_found.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

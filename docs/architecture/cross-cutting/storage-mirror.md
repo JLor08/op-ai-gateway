@@ -185,14 +185,16 @@ written, so a record never names a missing blob. Entries are **artifacts** (immu
 Retention is per storage server: **`keep`** (the default) never evicts and fails a new file
 with `mirror.space_exhausted` at the cap; **`lru`** evicts on-demand and sync entries first and
 prefill entries last, each by last access. The cap is the smaller of the portal's `max_bytes`
-and the local `mirror_max_bytes` (`0` means none). The `mirror` capability block reports per
-source the entries, bytes and prefill bytes, and **`space_exhausted`**: the store refused a new
-file for lack of space (`mirror.space_exhausted`) and no room was made since (a delete that freed
-bytes, a larger or removed cap, or under `lru` an eviction that made room clears it; a smaller
-file that still fits without one does not). The
-volume is reported as disk kind `storage_mirror`. The portal's storage mirror view shows the
-total used against the effective cap and, under `keep`, warns that the store is full when the
-agent reports `space_exhausted` or the total reached the cap.
+and the local `mirror_max_bytes` (`0` means none); it applies to the stored blobs, each counted
+once however many sources share it. The `mirror` capability block reports per source the
+entries, bytes and prefill bytes (a blob two sources share counts in both), the store's total
+**`used_bytes`** (each blob once, the figure the cap applies to), and **`space_exhausted`**: the
+store refused a new file for lack of space (`mirror.space_exhausted`) and no room was made since
+(a delete that freed bytes, a larger or removed cap, or under `lru` an eviction that made room
+clears it; a smaller file that still fits without one does not). The volume is reported as disk
+kind `storage_mirror`. The portal's storage mirror view shows
+`used_bytes` against the effective cap ("Used X of cap") and, under `keep`, warns that the store
+is full when the agent reports `space_exhausted` or `used_bytes` reached the cap.
 
 ### 3.5 Cache deletes
 

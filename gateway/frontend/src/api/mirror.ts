@@ -165,6 +165,9 @@ export interface StorageMirrorAgent {
   tools: Record<string, boolean> | null;
   listening: boolean;
   usage: MirrorSourceUsage[] | null;
+  // The store's total, each blob counted once (what the cap applies to);
+  // the per-source usage counts a blob shared by two sources per source.
+  used_bytes: number;
   // The store refused a new file for lack of space and no room was made
   // since (the "store full" signal).
   space_exhausted: boolean;

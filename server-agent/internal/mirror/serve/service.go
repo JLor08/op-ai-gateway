@@ -281,6 +281,7 @@ func (s *Service) Caps() *sample.MirrorCaps {
 		MaxBytes:       s.opts.LocalMax,
 		Tools:          map[string]bool{},
 		Usage:          []sample.MirrorSourceUsage{},
+		UsedBytes:      s.st.TotalBytes(),
 		SpaceExhausted: s.st.SpaceExhausted(),
 	}
 	for _, t := range slices.Sorted(maps.Keys(s.adapters)) {

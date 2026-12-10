@@ -480,10 +480,14 @@ func TestStorageMirrorReportsSpaceExhausted(t *testing.T) {
 	if dto, err := m.svc.StorageMirror(m.e.ctx, m.system, m.st.ID); err != nil || dto.Agent.SpaceExhausted {
 		t.Fatalf("before: %+v, %v", dto.Agent, err)
 	}
-	m.svc.noteMirrorCaps(m.st.ID, &MirrorCaps{Types: []MirrorTypeDTO{mirrorPypiType(1)}, Tools: map[string]bool{}, Usage: []MirrorSourceUsage{{Source: "pypi", Bytes: 1 << 30}}, SpaceExhausted: true}, nil)
+	m.svc.noteMirrorCaps(m.st.ID, &MirrorCaps{Types: []MirrorTypeDTO{mirrorPypiType(1)}, Tools: map[string]bool{}, Usage: []MirrorSourceUsage{{Source: "pypi", Bytes: 1 << 30}, {Source: "pytorch", Bytes: 1 << 29}}, UsedBytes: 1 << 30, SpaceExhausted: true}, nil)
 	dto, err := m.svc.StorageMirror(m.e.ctx, m.system, m.st.ID)
-	if err != nil || !dto.Agent.SpaceExhausted || len(dto.Agent.Usage) != 1 {
+	if err != nil || !dto.Agent.SpaceExhausted || len(dto.Agent.Usage) != 2 {
 		t.Fatalf("after: %+v, %v", dto.Agent, err)
+	}
+	// The deduplicated total travels as reported, not as the usage sum.
+	if dto.Agent.UsedBytes != 1<<30 {
+		t.Fatalf("UsedBytes = %d, want the agent's total", dto.Agent.UsedBytes)
 	}
 }
 

@@ -527,6 +527,7 @@ func validMirrorCaps(raw json.RawMessage) (agentMirrorCaps, bool) {
 		return agentMirrorCaps{}, false
 	}
 	c.MaxBytes = max(c.MaxBytes, 0)
+	c.UsedBytes = max(c.UsedBytes, 0)
 	types := []portal.MirrorTypeDTO{}
 	if len(c.Types) <= maxMirrorCapsTypes {
 		seen := map[string]bool{}

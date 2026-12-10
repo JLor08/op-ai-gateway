@@ -600,6 +600,14 @@ func (s *Store) MarkOrigin(source, key string, o Origin) error {
 	return nil
 }
 
+// TotalBytes returns the bytes of the stored blobs: each blob once, however
+// many entries of however many sources share it. The cap applies to it.
+func (s *Store) TotalBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.blobBytes
+}
+
 // Usage returns the disk usage per source.
 func (s *Store) Usage() map[string]Usage {
 	s.mu.Lock()

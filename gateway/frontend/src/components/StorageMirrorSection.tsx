@@ -114,11 +114,12 @@ export function effectiveCap(m: StorageMirror): number {
 }
 
 // Whether a keep store is full: the agent refused a file for lack of space,
-// or the total reached the cap. Under lru the agent evicts instead.
-export function keepStoreFull(m: StorageMirror, used: number): boolean {
+// or its total (each blob once, agent.used_bytes) reached the cap. Under lru
+// the agent evicts instead.
+export function keepStoreFull(m: StorageMirror): boolean {
   if (m.retention === 'lru') return false;
   const cap = effectiveCap(m);
-  return m.agent.space_exhausted || (cap > 0 && used >= cap);
+  return m.agent.space_exhausted || (cap > 0 && m.agent.used_bytes >= cap);
 }
 
 function editOf(m: StorageMirror): Edit {
@@ -264,7 +265,9 @@ export function StorageMirrorSection({
     p.sources.some((s) => servedIds.includes(s.source_id)),
   );
   const rows = usageRows(mirror);
-  const used = (agent.usage ?? []).reduce((n, u) => n + u.bytes, 0);
+  // The agent's total counts a blob shared by two sources once, as the cap
+  // does; the per-source rows count it per source.
+  const used = agent.used_bytes;
   const cap = effectiveCap(mirror);
   const editRow = (i: number, patch: Partial<EditSource>) => {
     if (!edit) return;
@@ -300,7 +303,7 @@ export function StorageMirrorSection({
         {agent.declared && !agent.listening && (
           <Alert severity="warning">{t.mirrorStorageNotListening}</Alert>
         )}
-        {agent.reported && keepStoreFull(mirror, used) && (
+        {agent.reported && keepStoreFull(mirror) && (
           <Alert severity="warning" data-testid="storage-mirror-full">
             {t.mirrorStorageFull}
           </Alert>

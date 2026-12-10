@@ -36,6 +36,7 @@ function mirror(over: Partial<StorageMirror> = {}): StorageMirror {
       local_max_bytes: 0,
       tools: { uv: true },
       listening: true,
+      used_bytes: 2560,
       space_exhausted: false,
       usage: [
         { source: 'pypi', entries: 42, bytes: 2048, prefill_bytes: 1024 },
@@ -246,6 +247,22 @@ describe('StorageMirrorSection', () => {
   it('warns that a keep store is full when the total reaches the cap', async () => {
     renderIt(mirror({ retention: 'keep', max_bytes: 2560 }));
     expect(await screen.findByTestId('storage-mirror-full')).toBeInTheDocument();
+  });
+
+  it('compares the cap with the agent total, not the per-source sum', async () => {
+    // A 1 KiB blob shared by both sources: the rows sum to 2.5 KiB, the
+    // store holds 1.5 KiB, under the 2 KiB cap.
+    renderIt(
+      mirror({
+        retention: 'keep',
+        max_bytes: 2048,
+        agent: { ...mirror().agent, used_bytes: 1536 },
+      }),
+    );
+    expect(await screen.findByTestId('storage-mirror-used')).toHaveTextContent(
+      t.mirrorStorageUsedOf(formatBytes(1536), formatBytes(2048)),
+    );
+    expect(screen.queryByTestId('storage-mirror-full')).toBeNull();
   });
 
   it('does not warn under lru, which evicts', async () => {

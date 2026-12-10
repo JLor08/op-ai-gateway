@@ -131,7 +131,7 @@ func TestValidMirrorCapsDropsPartsOnly(t *testing.T) {
 	}
 	raw := `{"types":[` + typ("pypi", 2, 1) + `,` + typ("big", maxMirrorCapsTypeFields+1, 0) + `,` + typ("presets", 0, maxMirrorCapsTypePresets+1) + `,` +
 		typ("", 0, 0) + `,` + typ("pypi", 0, 0) + `],"internet":true,"max_bytes":-5,"tools":{"uv":true},` +
-		`"usage":[{"source":"a","entries":1,"bytes":2,"prefill_bytes":0},{"source":"","entries":1,"bytes":2,"prefill_bytes":0},{"source":"b","entries":-1,"bytes":2,"prefill_bytes":0}],"listening":true}`
+		`"usage":[{"source":"a","entries":1,"bytes":2,"prefill_bytes":0},{"source":"","entries":1,"bytes":2,"prefill_bytes":0},{"source":"b","entries":-1,"bytes":2,"prefill_bytes":0}],"listening":true,"used_bytes":-3}`
 	c, ok := validMirrorCaps(json.RawMessage(raw))
 	if !ok {
 		t.Fatal("a block with malformed parts was refused whole")
@@ -140,7 +140,7 @@ func TestValidMirrorCapsDropsPartsOnly(t *testing.T) {
 		c.Types[0].Presets[0].Config == nil || c.Types[0].Presets[0].RedirectHosts == nil {
 		t.Fatalf("types = %+v, want the first pypi only, normalized", c.Types)
 	}
-	if !c.Internet || c.MaxBytes != 0 || !c.Tools["uv"] || !c.Listening || len(c.Usage) != 1 || c.Usage[0].Source != "a" {
+	if !c.Internet || c.MaxBytes != 0 || c.UsedBytes != 0 || !c.Tools["uv"] || !c.Listening || len(c.Usage) != 1 || c.Usage[0].Source != "a" {
 		t.Fatalf("block = %+v", c)
 	}
 
@@ -153,9 +153,9 @@ func TestValidMirrorCapsDropsPartsOnly(t *testing.T) {
 	for i := range tools {
 		tools[i] = fmt.Sprintf(`"t%d":true`, i)
 	}
-	raw = `{"types":[` + strings.Join(many, ",") + `],"internet":true,"max_bytes":7,"tools":{` + strings.Join(tools, ",") + `},"usage":[` + usage(maxMirrorCapsUsage+1) + `],"listening":false}`
+	raw = `{"types":[` + strings.Join(many, ",") + `],"internet":true,"max_bytes":7,"tools":{` + strings.Join(tools, ",") + `},"usage":[` + usage(maxMirrorCapsUsage+1) + `],"listening":false,"used_bytes":9}`
 	c, ok = validMirrorCaps(json.RawMessage(raw))
-	if !ok || len(c.Types) != 0 || len(c.Tools) != 0 || len(c.Usage) != 0 || c.Types == nil || c.Usage == nil || c.Tools == nil || c.MaxBytes != 7 || !c.Internet {
+	if !ok || len(c.Types) != 0 || len(c.Tools) != 0 || len(c.Usage) != 0 || c.Types == nil || c.Usage == nil || c.Tools == nil || c.MaxBytes != 7 || c.UsedBytes != 9 || !c.Internet {
 		t.Fatalf("over-bound block = %+v ok=%v", c, ok)
 	}
 	c, ok = validMirrorCaps(json.RawMessage(`{"types":[],"usage":[` + usage(maxMirrorCapsUsage) + `]}`))
@@ -290,7 +290,7 @@ func TestIngestMirrorCapsReachPortal(t *testing.T) {
 	if len(rec.calls) != 1 || rec.calls[0][0] != nil || rec.calls[0][2] == nil || rec.calls[0][3] == nil {
 		t.Fatalf("calls = %+v", rec.calls)
 	}
-	if got := *rec.calls[0][2]; got != `{"types":[],"internet":false,"max_bytes":0,"tools":{},"usage":[],"listening":true,"space_exhausted":false}` {
+	if got := *rec.calls[0][2]; got != `{"types":[],"internet":false,"max_bytes":0,"tools":{},"usage":[],"listening":true,"used_bytes":0,"space_exhausted":false}` {
 		t.Fatalf("mirror block = %s", got)
 	}
 	caps, ok, err := srv.Routes.TransferCapabilities(ctx, transfersServerID)

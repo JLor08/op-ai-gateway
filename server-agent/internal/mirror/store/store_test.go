@@ -844,6 +844,27 @@ func TestStoreSpaceExhaustedLatch(t *testing.T) {
 	}
 }
 
+// TestStoreTotalBytesCountsSharedBlobsOnce: the same artifact stored under
+// two sources is one blob: the per-source usage counts it per source, the
+// total (what the cap applies to) once.
+func TestStoreTotalBytesCountsSharedBlobsOnce(t *testing.T) {
+	s, err := Open(t.TempDir(), Options{Now: newClock().Now, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	body := payload(700, 'n')
+	put(t, s, "pypi", "files/numpy.whl", KindArtifact, body, OriginOnDemand)
+	put(t, s, "pytorch", "files/numpy.whl", KindArtifact, body, OriginOnDemand)
+	u := s.Usage()
+	if u["pypi"].Bytes != 700 || u["pytorch"].Bytes != 700 {
+		t.Fatalf("usage = %+v", u)
+	}
+	if got := s.TotalBytes(); got != 700 {
+		t.Fatalf("TotalBytes = %d, want 700 (the shared blob once)", got)
+	}
+}
+
 // TestStoreSpaceExhaustedLatchLRU: under lru a refused reservation latches
 // too, and a later reservation whose eviction made room clears it.
 func TestStoreSpaceExhaustedLatchLRU(t *testing.T) {
