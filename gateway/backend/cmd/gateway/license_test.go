@@ -13,7 +13,7 @@ func TestLicenseNoticeMentionsAGPLAndSource(t *testing.T) {
 	if !strings.Contains(s, "AGPL") {
 		t.Errorf("notice missing AGPL: %q", s)
 	}
-	if !strings.Contains(s, "https://github.com/JLor08/op-ai-gateway") {
+	if !strings.Contains(s, "https://github.com/JL0R/op-ai-gateway") {
 		t.Errorf("notice missing source URL: %q", s)
 	}
 	if !strings.Contains(s, "OnPrem AI Gateway contributors") {

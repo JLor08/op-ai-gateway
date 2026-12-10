@@ -4799,7 +4799,7 @@ sentence with the reset time after exactly one request. Both depend on the token
 Decisions: [ADR-110](../09-architecture-decisions.md#adr-110--usage-limit-signals-leave-the-gateway-only-for-tokens-that-opt-in-and-what-stops-a-retry-survives-without-it) for the switches,
 [ADR-109](../09-architecture-decisions.md#adr-109--the-gateways-own-principal-limits-reach-codex-in-the-default-x-codex-family-and-as-a-429-usage_limit_reached-and-a-subscriptions-figures-win).
 
-**Verified client behavior** (Codex CLI 0.137.0, [issue #418](https://github.com/JLor08/op-ai-gateway/issues/418): stub runs
+**Verified client behavior** (Codex CLI 0.137.0, [issue #418](https://github.com/JL0R/op-ai-gateway/issues/418): stub runs
 with an isolated `CODEX_HOME` and a code read at tag `rust-v0.137.0`):
 
 - **One family per response.** Codex parses every header family (`x-codex-*` first, then each `x-<id>-*` family in sorted id
