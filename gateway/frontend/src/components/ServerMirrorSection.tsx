@@ -27,13 +27,13 @@ import {
 import AutorenewIcon from '@mui/icons-material/Autorenew';
 import type { MirrorProfile, PortalServer, ServerMirror } from '../api';
 import type { PortalApi, Translation } from './shared/types';
-import { formatDate, formatPortalError, formatChatRunErrorCode } from './shared/format';
+import { formatDate, formatPortalError } from './shared/format';
 import { Panel } from './shared/Panel';
 import { SelectField } from './shared/SelectField';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { CurlRow } from './shared/CurlRow';
 import { StatusChip } from './shared/StatusChip';
-import { mirrorStateLabel, mirrorStateStatus } from './mirror/mirrorStates';
+import { mirrorCodeLabel, mirrorStateLabel, mirrorStateStatus } from './mirror/mirrorStates';
 
 export type ServerMirrorApi = Pick<
   PortalApi,
@@ -201,7 +201,7 @@ export function ServerMirrorSection({
 
         {mirror.no_network_path.map((name) => (
           <Alert key={name} severity="warning">
-            {`${name}: ${formatChatRunErrorCode('mirror.no_network_path', t)}`}
+            {`${name}: ${mirrorCodeLabel('mirror.no_network_path', t)}`}
           </Alert>
         ))}
 

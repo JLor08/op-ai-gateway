@@ -5451,7 +5451,8 @@ const de = {
   mirrorPrefillTriggerManual: 'manuell gestartet',
   mirrorPrefillTriggerListChanged: 'nach Änderung der Liste',
   mirrorPrefillResolver: (a: string) => `aufgelöst von ${a}`,
-  mirrorPrefillFailedEntries: (a: number) => `${a} Einträge fehlgeschlagen`,
+  mirrorPrefillFailedEntries: (a: number) =>
+    a === 1 ? '1 Eintrag fehlgeschlagen' : `${a} Einträge fehlgeschlagen`,
   mirrorPrefillEntries: 'Prefill-Einträge',
   mirrorPrefillEntry: 'Eintrag',
   mirrorPrefillFills: 'Verteilung auf weitere Server',
@@ -10436,7 +10437,7 @@ const en: PortalMessages = {
   mirrorPrefillTriggerManual: 'started manually',
   mirrorPrefillTriggerListChanged: 'after a list change',
   mirrorPrefillResolver: (a: string) => `resolved by ${a}`,
-  mirrorPrefillFailedEntries: (a: number) => `${a} entries failed`,
+  mirrorPrefillFailedEntries: (a: number) => (a === 1 ? '1 entry failed' : `${a} entries failed`),
   mirrorPrefillEntries: 'Prefill entries',
   mirrorPrefillEntry: 'Entry',
   mirrorPrefillFills: 'Fills on other servers',

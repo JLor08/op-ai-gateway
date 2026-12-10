@@ -3860,7 +3860,8 @@ describe('ServerList copy jobs action', () => {
     expect(await screen.findByText(t.storageJobsNoneActive)).toBeInTheDocument();
     expect(fakeApi.listServerStorageJobs).toHaveBeenCalledWith('ai1', { active: true });
     expect(fakeApi.listStorageJobs).not.toHaveBeenCalled();
-    // The same sub-view carries the installed packages (one action, no 11th).
+    // The same sub-view carries the installed packages (one action, not a
+    // separate one).
     expect(fakeApi.listInstalledPackages).toHaveBeenCalledWith('ai1');
     expect(await screen.findByText(t.installedPackagesNone)).toBeInTheDocument();
   });

@@ -177,6 +177,23 @@ describe('StorageMirrorSection', () => {
     });
   });
 
+  it('sends the stored byte limit back unchanged unless the GiB field is edited', async () => {
+    const odd = 1234567891; // not a whole number of GiB at 3 decimals
+    const api = renderIt(mirror({ can_manage: true, max_bytes: odd }), true);
+    fireEvent.click(await screen.findByRole('button', { name: t.mirrorStorageEdit }));
+    const editor = screen.getByTestId('storage-mirror-editor');
+    expect(within(editor).getByLabelText(t.mirrorStorageLimitGiB)).toHaveValue(1.15);
+    fireEvent.change(within(editor).getByLabelText(t.mirrorColPriority), {
+      target: { value: '4' },
+    });
+    fireEvent.click(within(editor).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.putStorageMirror).toHaveBeenCalledTimes(1));
+    expect(api.putStorageMirror).toHaveBeenCalledWith(
+      'st1',
+      expect.objectContaining({ max_bytes: odd }),
+    );
+  });
+
   it('says "local switch off" when the agent reports internet off', async () => {
     renderIt(
       mirror({

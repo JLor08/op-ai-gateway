@@ -100,9 +100,12 @@ export interface MirrorProfileRequest {
 }
 
 // One prefill entry's outcome by its position in the profile's list when
-// the run started. state: ok or failed.
+// the run started, with that entry's type and spec as the run had them (''
+// when unknown); the profile's current list may differ. state: ok or failed.
 export interface MirrorPrefillResult {
   position: number;
+  type: string;
+  spec: string;
   state: string;
   code: string;
   message: string;

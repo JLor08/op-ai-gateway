@@ -23,9 +23,11 @@ function run(over: Partial<MirrorPrefillRun> = {}): MirrorPrefillRun {
     started_at: '2026-12-09T10:00:01Z',
     finished_at: '2026-12-09T10:05:00Z',
     results: [
-      { position: 0, state: 'ok', code: '', message: '' },
+      { position: 0, type: 'pypi', spec: 'torch', state: 'ok', code: '', message: '' },
       {
         position: 1,
+        type: 'pypi',
+        spec: 'legacy-pkg',
         state: 'failed',
         code: 'mirror.prefill_no_wheel',
         message: 'no wheel for legacy-pkg',
@@ -83,6 +85,49 @@ describe('MirrorPrefillPanel', () => {
     expect(within(fills).getByText('Store B')).toBeInTheDocument();
     expect(within(fills).getByText(t.mirrorPrefillFillCounts(12, 40, 3))).toBeInTheDocument();
     expect(screen.getByText(new RegExp(t.mirrorPrefillResolver('Store A')))).toBeInTheDocument();
+  });
+
+  it('names each result by the spec stored with it, not by the current list', async () => {
+    // The profile's list was edited after the run: position 0 is now numpy.
+    render(
+      <MirrorPrefillPanel
+        t={t}
+        api={
+          {
+            listMirrorPrefillRuns: vi.fn(async () => [run()]),
+            startMirrorPrefill: vi.fn(),
+          } as never
+        }
+        profileId="p1"
+        profileName="cuda"
+        entries={[{ type: 'pypi', spec: 'numpy' }]}
+      />,
+    );
+    const results = await screen.findByRole('table', { name: t.mirrorPrefillEntries });
+    expect(within(results).getByText('pypi: torch')).toBeInTheDocument();
+    expect(within(results).getByText('pypi: legacy-pkg')).toBeInTheDocument();
+    expect(within(results).queryByText(/numpy/)).toBeNull();
+  });
+
+  it('falls back to the position for a result without a stored spec', async () => {
+    renderIt({
+      listMirrorPrefillRuns: vi.fn(async () => [
+        run({
+          results: [{ position: 4, type: '', spec: '', state: 'failed', code: '', message: '' }],
+          fills: [],
+        }),
+      ]),
+      startMirrorPrefill: vi.fn(),
+    });
+    const results = await screen.findByRole('table', { name: t.mirrorPrefillEntries });
+    expect(within(results).getByText('#5')).toBeInTheDocument();
+  });
+
+  it('counts one failed entry in the singular', () => {
+    expect(messages.de.mirrorPrefillFailedEntries(1)).toBe('1 Eintrag fehlgeschlagen');
+    expect(messages.de.mirrorPrefillFailedEntries(2)).toBe('2 Einträge fehlgeschlagen');
+    expect(messages.en.mirrorPrefillFailedEntries(1)).toBe('1 entry failed');
+    expect(messages.en.mirrorPrefillFailedEntries(2)).toBe('2 entries failed');
   });
 
   it('labels a failed run by its code', async () => {

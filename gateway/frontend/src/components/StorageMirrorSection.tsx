@@ -64,6 +64,10 @@ type Edit = {
   internet: boolean;
   retention: string;
   maxGiB: string;
+  // The stored byte limit, sent back as is unless the GiB field was edited
+  // (the GiB text rounds to 3 decimals).
+  maxBytes: number;
+  maxEdited: boolean;
   sources: EditSource[];
 };
 
@@ -107,6 +111,8 @@ function editOf(m: StorageMirror): Edit {
     internet: m.internet,
     retention: m.retention || 'keep',
     maxGiB: m.max_bytes > 0 ? String(Number((m.max_bytes / GIB).toFixed(3))) : '0',
+    maxBytes: m.max_bytes,
+    maxEdited: false,
     sources: m.sources.map((s) => ({
       sourceId: s.source_id,
       name: s.name,
@@ -182,7 +188,9 @@ export function StorageMirrorSection({
     const body: StorageMirrorRequest = {
       internet: edit.internet,
       retention: edit.retention,
-      max_bytes: Math.max(0, Math.round((Number(edit.maxGiB) || 0) * GIB)),
+      max_bytes: edit.maxEdited
+        ? Math.max(0, Math.round((Number(edit.maxGiB) || 0) * GIB))
+        : edit.maxBytes,
       sources: edit.sources.map((s) => ({
         source_id: s.sourceId,
         priority: Number.parseInt(s.priority, 10) || 0,
@@ -294,7 +302,7 @@ export function StorageMirrorSection({
                 label={t.mirrorStorageLimitGiB}
                 type="number"
                 value={edit.maxGiB}
-                onChange={(e) => setEdit({ ...edit, maxGiB: e.target.value })}
+                onChange={(e) => setEdit({ ...edit, maxGiB: e.target.value, maxEdited: true })}
               />
             </Stack>
             <Typography variant="subtitle2">{t.mirrorStorageServedSources}</Typography>

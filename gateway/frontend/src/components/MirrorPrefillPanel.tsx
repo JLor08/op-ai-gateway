@@ -24,7 +24,7 @@ import {
   Typography,
 } from '@mui/material';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
-import type { MirrorPrefillEntry, MirrorPrefillRun } from '../api';
+import type { MirrorPrefillEntry, MirrorPrefillResult, MirrorPrefillRun } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { formatDate, formatPortalError } from './shared/format';
 import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
@@ -41,11 +41,14 @@ export type MirrorPrefillApi = Pick<PortalApi, 'listMirrorPrefillRuns' | 'startM
 // While a run is active the runs reload this often.
 export const PREFILL_POLL_MS = 3000;
 
-function RunView({
-  run,
-  entries,
-  t,
-}: Readonly<{ run: MirrorPrefillRun; entries: readonly MirrorPrefillEntry[]; t: Translation }>) {
+// A result names its entry by the type and spec stored with it (the run's
+// list), never by a lookup into the profile's current list, which may have
+// changed since the run started.
+function resultEntry(r: MirrorPrefillResult): string {
+  return r.spec ? `${r.type}: ${r.spec}` : `#${r.position + 1}`;
+}
+
+function RunView({ run, t }: Readonly<{ run: MirrorPrefillRun; t: Translation }>) {
   const trigger =
     run.trigger_kind === 'list_changed'
       ? t.mirrorPrefillTriggerListChanged
@@ -80,10 +83,9 @@ function RunView({
           </TableHead>
           <TableBody>
             {run.results.map((r) => {
-              const e = entries[r.position];
               return (
                 <TableRow key={r.position}>
-                  <TableCell>{e ? `${e.type}: ${e.spec}` : `#${r.position + 1}`}</TableCell>
+                  <TableCell>{resultEntry(r)}</TableCell>
                   <TableCell>
                     <StatusChip
                       status={mirrorStateStatus(r.state)}
@@ -148,6 +150,8 @@ export function MirrorPrefillPanel({
   api: MirrorPrefillApi;
   profileId: string;
   profileName: string;
+  // The profile's current list: it only decides whether a run can start;
+  // past runs name their entries from their own results.
   entries: readonly MirrorPrefillEntry[];
   // How many of the newest runs show.
   limit?: number;
@@ -244,7 +248,7 @@ export function MirrorPrefillPanel({
         </Typography>
       )}
       {sorted.slice(0, limit).map((run) => (
-        <RunView key={run.id} run={run} entries={entries} t={t} />
+        <RunView key={run.id} run={run} t={t} />
       ))}
     </Box>
   );
