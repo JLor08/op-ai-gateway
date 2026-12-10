@@ -1249,65 +1249,100 @@ func TestCacheDeleteOfSourceNoLongerServed(t *testing.T) {
 	}
 }
 
-// TestMirrorDeliveryNeedsACarryingDocument pins that work starts aging only
-// once a document can carry it: while the server's features are not known
-// (a gateway restart) nothing is stamped, so nothing stalls; once they are,
-// the work is delivered and its clock starts then. A delete report in an
-// unknown or empty state is no progress.
+// TestMirrorDeliveryNeedsACarryingDocument pins the aging gate (ruling
+// R-T13g): a server known to lack mirror_serve gets nothing stamped, so its
+// work never stalls; once its declaration is unknown (as after a gateway
+// restart) its work is delivered for aging, and its clock starts then. A
+// delete report in an unknown or empty state is no progress.
 func TestMirrorDeliveryNeedsACarryingDocument(t *testing.T) {
 	m := newPrefillFixture(t)
 	a := m.source(t, "a", "https://a.example.test/simple", "")
-	prof := m.prefillProfile(t, "p", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
 	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
-	run := m.start(t, prof.ID)
-	d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "")
-	if err != nil {
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole}
+	// The service refuses a delete for it; one left over from before is
+	// written to the store directly.
+	if err := m.e.routes.CreateMirrorCacheDelete(m.e.ctx, routing.MirrorCacheDelete{
+		ID: "mcdl_left", ServerID: m.st.ID, SourceName: "a", State: routing.MirrorCacheDeleteQueued, CreatedAt: m.tick,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	// Created before the features were lost, both are delivered: start a
-	// fresh pair while they are unknown.
-	m.report(t, m.st.ID, AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{RunID: run.ID, State: "failed", Code: "mirror.prefill_tool_missing"}}})
-	m.report(t, m.st.ID, AgentMirrorReport{CacheDeletes: []AgentMirrorCacheDeleteResult{{ID: d.ID, State: "done"}}})
-	saved := m.features[m.st.ID]
-	run = m.start(t, prof.ID)
-	delete(m.features, m.st.ID)
-	if d, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", ""); err != nil {
-		t.Fatal(err)
-	}
-	stored := func() (*time.Time, *time.Time) {
+	stamped := func() *time.Time {
 		t.Helper()
-		runs, err := m.e.routes.MirrorPrefillRuns(m.e.ctx, prof.ID, 1)
-		if err != nil || len(runs) != 1 || runs[0].ID != run.ID {
-			t.Fatalf("runs = %+v, %v", runs, err)
-		}
 		dels, err := m.e.routes.ActiveMirrorCacheDeletes(m.e.ctx)
-		if err != nil || len(dels) != 1 || dels[0].ID != d.ID {
+		if err != nil || len(dels) != 1 {
 			t.Fatalf("deletes = %+v, %v", dels, err)
 		}
-		return runs[0].ProgressAt, dels[0].ProgressAt
+		return dels[0].ProgressAt
 	}
-	runAt, _ := stored()
-	if runAt == nil {
-		t.Fatal("run started while the features were known is not delivered")
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	if at := stamped(); at != nil {
+		t.Fatalf("delete of a server lacking mirror_serve stamped: %v", at)
 	}
-	if _, delAt := stored(); delAt != nil {
-		t.Fatalf("delete stamped while the features are unknown: %v", delAt)
-	}
-	m.report(t, m.st.ID, AgentMirrorReport{CacheDeletes: []AgentMirrorCacheDeleteResult{{ID: d.ID, State: ""}, {ID: d.ID, State: "paused"}}})
+	m.report(t, m.st.ID, AgentMirrorReport{CacheDeletes: []AgentMirrorCacheDeleteResult{{ID: "mcdl_left", State: ""}, {ID: "mcdl_left", State: "paused"}}})
 	m.advance(mirrorPrefillStallAfter + time.Hour)
 	m.svc.reconcileMirrorPrefill(m.e.ctx)
-	if _, delAt := stored(); delAt != nil {
-		t.Fatalf("delete stamped by an unknown-state report or reconcile: %v", delAt)
+	if at := stamped(); at != nil {
+		t.Fatalf("delete stamped by an unknown-state report or a reconcile: %v", at)
 	}
-	if active, _ := m.e.routes.ActiveMirrorCacheDeletes(m.e.ctx); len(active) != 1 {
-		t.Fatal("an undelivered delete stalled")
-	}
-	// The features come back: the delete is delivered now and ages from
-	// here.
-	m.features[m.st.ID] = saved
+	// The declaration becomes unknown: the delete is delivered for aging
+	// now, its clock starting here.
+	delete(m.features, m.st.ID)
 	m.svc.reconcileMirrorPrefill(m.e.ctx)
-	_, delAt := stored()
-	if delAt == nil || m.tick.Sub(*delAt) > time.Minute {
-		t.Fatalf("delete delivered at %v, now %v", delAt, m.tick)
+	if at := stamped(); at == nil || m.tick.Sub(*at) > time.Minute {
+		t.Fatalf("delete delivered at %v, now %v", at, m.tick)
+	}
+	// The document itself still carries no section for the unknown agent.
+	if doc := m.doc(t, m.st.ID); doc.Storage != nil && doc.Storage.Mirror != nil {
+		t.Fatalf("section for an unknown agent: %+v", doc.Storage.Mirror)
+	}
+}
+
+// TestMirrorUnknownFeaturesWorkAges pins that a server whose mirror_serve
+// declaration is unknown (the in-memory registry after a gateway restart,
+// the agent offline) cannot block a profile: its fill stalls after the
+// window, the run ends, and a manual start succeeds; its cache delete
+// stalls alike.
+func TestMirrorUnknownFeaturesWorkAges(t *testing.T) {
+	m := newPrefillFixture(t)
+	rec := &finishRecorder{Store: m.svc.routes}
+	m.svc.routes = rec
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.serve(t, m.st2.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.caps(m.st2.ID, false, true)
+	delete(m.features, m.st2.ID)
+	run := m.start(t, prof.ID)
+	if run.ResolverServerID != m.st.ID {
+		t.Fatalf("resolver = %s", run.ResolverServerID)
+	}
+	m.report(t, m.st.ID, doneReport(run.ID, AgentMirrorArtifacts{Source: "a", Paths: []string{"p"}}))
+	cur := m.latest(t, prof.ID)
+	if cur.State != routing.MirrorPrefillFilling || fillOf(t, cur, m.st2.ID).State != mirrorFillQueued {
+		t.Fatalf("run = %+v", cur)
+	}
+	d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st2.ID, "a", "")
+	if err != nil {
+		t.Fatalf("delete on a server with unknown features: %v", err)
+	}
+	m.advance(mirrorPrefillStallAfter - time.Minute)
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	if cur := m.latest(t, prof.ID); cur.State != routing.MirrorPrefillFilling || len(rec.finished) != 0 {
+		t.Fatalf("inside the window: run %+v, finished %+v", cur, rec.finished)
+	}
+	_, err = m.svc.StartMirrorPrefill(m.e.ctx, m.system, prof.ID)
+	wantErr(t, "start inside the window", err, ErrMirrorPrefillRunning)
+	m.advance(2 * time.Minute)
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	cur = m.latest(t, prof.ID)
+	if cur.State != routing.MirrorPrefillFailed || cur.Code != mirrorCodePrefillStalled ||
+		fillOf(t, cur, m.st2.ID).State != mirrorFillFailed || fillOf(t, cur, m.st2.ID).Code != mirrorCodePrefillStalled {
+		t.Fatalf("run past the window = %+v", cur)
+	}
+	if len(rec.finished) != 1 || rec.finished[0].ID != d.ID || rec.finished[0].Code != mirrorCodeDeleteStalled {
+		t.Fatalf("finished = %+v", rec.finished)
+	}
+	if fresh := m.start(t, prof.ID); fresh.ID == run.ID || fresh.State != routing.MirrorPrefillQueued {
+		t.Fatalf("start after the stall = %+v", fresh)
 	}
 }

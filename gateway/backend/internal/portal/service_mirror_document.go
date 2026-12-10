@@ -90,11 +90,25 @@ func (s *Service) addMirrorSections(ctx context.Context, doc *AgentTransferDocum
 	return nil
 }
 
-// mirrorServeCarried reports whether srv's document can carry a
-// storage.mirror section: the storage section (the storage role) and a
-// declared mirror_serve (false while the declaration is not known).
+// mirrorServeCarried reports whether srv's document carries a
+// storage.mirror section: the storage role and a declared mirror_serve
+// (false while the declaration is not known, so an unknown agent is never
+// handed one). This is the document's own gate only; the aging of work
+// uses mirrorWorkAges.
 func (s *Service) mirrorServeCarried(srv routing.AIServer) bool {
 	return srv.HasRole(routing.ServerRoleStorage) && s.agentHas(srv.ID, AgentFeatureMirrorServe)
+}
+
+// mirrorWorkAges reports whether srv's mirror work counts as delivered for
+// aging (stampMirrorDelivery): the storage role and mirror_serve not known
+// to be lacking -- the rule fill targets (mirrorServers) and the
+// cache-delete refusal use (ruling R-T13g). Unlike mirrorServeCarried, an
+// unknown declaration counts as carried here: the feature registry is in
+// memory only, so after a gateway restart an offline agent's declaration
+// stays unknown, and its work must still age out instead of blocking its
+// profile for good.
+func (s *Service) mirrorWorkAges(srv routing.AIServer) bool {
+	return srv.HasRole(routing.ServerRoleStorage) && !s.agentLacks(srv.ID, AgentFeatureMirrorServe)
 }
 
 func (s *Service) loadMirrorDocInputs(ctx context.Context) (mirrorDocInputs, error) {

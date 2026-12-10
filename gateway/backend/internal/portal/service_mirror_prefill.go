@@ -921,8 +921,8 @@ func mirrorStalled(now time.Time, progress *time.Time) bool {
 // is delivered. The selection depends only on the stored state, so it holds
 // whether or not the agent fetches its document: an offline server's work
 // is delivered (and later stalls), work the budget holds back is not, and
-// neither is work for a server whose document cannot carry a storage.mirror
-// section (mirrorServeCarried).
+// neither is work for a server without the storage role or known to lack
+// mirror_serve (mirrorWorkAges; an unknown declaration ages).
 // in.runs and in.deletes must be the active work after this reconcile; the
 // stamps are applied to them too. Called with prefillMu held.
 func (s *Service) stampMirrorDelivery(ctx context.Context, in mirrorDocInputs, now time.Time) error {
@@ -949,11 +949,11 @@ func (s *Service) stampMirrorDelivery(ctx context.Context, in mirrorDocInputs, n
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(pending)) {
-		// Only a document that carries a storage.mirror section delivers
-		// (addMirrorSections): while the server lacks the storage role or
-		// its mirror_serve declaration is not known, nothing ages.
+		// Work ages once a storage.mirror section can carry it
+		// (mirrorWorkAges: an unknown declaration counts as carried, a
+		// known-lacking one or no storage role does not).
 		srv, ok := in.servers[id]
-		if !ok || !s.mirrorServeCarried(srv) {
+		if !ok || !s.mirrorWorkAges(srv) {
 			continue
 		}
 		sec := &AgentMirrorServeSectionDTO{Prefill: []AgentMirrorPrefillRunDTO{}, Fills: []AgentMirrorFillDTO{}, CacheDeletes: []AgentMirrorCacheDeleteDTO{}}
