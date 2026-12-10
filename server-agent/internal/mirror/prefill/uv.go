@@ -20,27 +20,30 @@ import (
 const execWaitDelay = 5 * time.Second
 
 // compileArgs is the uv argv (after the program name) resolving the spec on
-// stdin for a target, with defaultIndex as the default index and extra as
-// the further indexes, in order.
-func compileArgs(triple, python, defaultIndex string, extra []string) []string {
-	args := []string{
+// stdin for a target. The indexes travel in the environment (uvEnv), so the
+// run token never shows in the process list.
+func compileArgs(triple, python string) []string {
+	return []string{
 		"pip", "compile", "-",
 		"--python-platform", triple,
 		"--python-version", python,
 		"--only-binary", ":all:",
 		"--index-strategy", "unsafe-best-match",
-		"--default-index", defaultIndex,
+		"--no-python-downloads",
+		"--no-header", "--no-annotate", "--no-cache", "--quiet",
 	}
-	for _, x := range extra {
-		args = append(args, "--index", x)
-	}
-	return append(args, "--no-header", "--no-annotate", "--no-cache", "--quiet")
 }
 
 // uvEnv is the resolver's whole environment: the agent's PATH, a temporary
-// HOME and no uv configuration files.
-func uvEnv(home string) []string {
-	return []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "UV_NO_CONFIG=1"}
+// HOME, no uv configuration files (UV_NO_CONFIG leaves environment settings
+// in force), defaultIndex as the default index and extra, when any, as the
+// further indexes in order (UV_INDEX is space-separated).
+func uvEnv(home, defaultIndex string, extra []string) []string {
+	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "UV_NO_CONFIG=1", "UV_DEFAULT_INDEX=" + defaultIndex}
+	if len(extra) > 0 {
+		env = append(env, "UV_INDEX="+strings.Join(extra, " "))
+	}
+	return env
 }
 
 // execRun runs name with args, env and stdin under ctx and returns its
@@ -86,4 +89,155 @@ func parsePins(out []byte) []pin {
 		}
 	}
 	return pins
+}
+
+// requirementRe is a name-based PEP 508 requirement without its marker: a
+// project name, optional extras and an optional version specifier list.
+var requirementRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\s*(?:\[[A-Za-z0-9._,\s-]*\])?\s*(?:[<>=!~][A-Za-z0-9.*+!_,<>=~\s-]*)?$`)
+
+// optionRe finds an option inside a requirement line (uv reads per-line
+// options after a requirement).
+var optionRe = regexp.MustCompile(`\s-`)
+
+// archiveSuffixes make a bare name a local file to uv.
+var archiveSuffixes = []string{".whl", ".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz"}
+
+// checkSpec refuses a spec uv could use to reach anything but the indexes it
+// is given: option lines (-r, -c, -e, --index-url, --find-links, ...), URLs
+// and file: references, direct references (name @ url), local paths and
+// archives, per-requirement options and line continuations. It returns the
+// 1-based number of the first refused line and why ("" = the spec is plain
+// name-based requirements, comments and blank lines).
+func checkSpec(spec string) (line int, reason string) {
+	for i, l := range strings.Split(spec, "\n") {
+		l = strings.TrimSpace(stripComment(l))
+		if l == "" {
+			continue
+		}
+		req, marker, _ := strings.Cut(l, ";")
+		req = strings.TrimSpace(req)
+		switch {
+		case strings.HasPrefix(l, "-"):
+			return i + 1, "option line"
+		case strings.Contains(l, "://") || strings.Contains(strings.ToLower(l), "file:"):
+			return i + 1, "URL or file reference"
+		case strings.Contains(req, "@"):
+			return i + 1, "direct reference"
+		case strings.HasSuffix(l, "\\"):
+			return i + 1, "line continuation"
+		case optionRe.MatchString(l):
+			return i + 1, "option after a requirement"
+		case !requirementRe.MatchString(req) || hasArchiveSuffix(req):
+			return i + 1, "not a name-based requirement"
+		case strings.ContainsAny(marker, "@\\"):
+			return i + 1, "unexpected character in the marker"
+		}
+	}
+	return 0, ""
+}
+
+// hasRequirements reports whether spec holds a line other than blanks and
+// comments.
+func hasRequirements(spec string) bool {
+	for l := range strings.SplitSeq(spec, "\n") {
+		if strings.TrimSpace(stripComment(l)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// stripComment drops a "#" comment: one at the start of the line or after
+// whitespace, as requirements files define it.
+func stripComment(l string) string {
+	for i := 0; i < len(l); i++ {
+		if l[i] == '#' && (i == 0 || l[i-1] == ' ' || l[i-1] == '\t') {
+			return l[:i]
+		}
+	}
+	return l
+}
+
+func hasArchiveSuffix(req string) bool {
+	low := strings.ToLower(req)
+	for _, s := range archiveSuffixes {
+		if strings.HasSuffix(low, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// pep440Re is the PEP 440 version grammar (with its alternate spellings), on
+// a lower-cased version.
+var pep440Re = regexp.MustCompile(`^v?(?:(\d+)!)?(\d+(?:\.\d+)*)` +
+	`(?:[-_.]?(alpha|a|beta|b|preview|pre|c|rc)[-_.]?(\d+)?)?` +
+	`(?:-(\d+)|[-_.]?(post|rev|r)[-_.]?(\d+)?)?` +
+	`(?:[-_.]?(dev)[-_.]?(\d+)?)?` +
+	`(?:\+([a-z0-9]+(?:[-_.][a-z0-9]+)*))?$`)
+
+// preSpellings maps the pre-release spellings to their normal form.
+var preSpellings = map[string]string{"alpha": "a", "a": "a", "beta": "b", "b": "b", "c": "rc", "pre": "rc", "preview": "rc", "rc": "rc"}
+
+// canonicalVersion is the PEP 440 normal form of v (lower case, no leading
+// v, leading zeros dropped, alternate spellings and separators normalized),
+// so a pin compares equal to the version in a wheel's file name however
+// either is spelled. A string that is no PEP 440 version is only
+// lower-cased.
+func canonicalVersion(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	m := pep440Re.FindStringSubmatch(v)
+	if m == nil {
+		return v
+	}
+	var b strings.Builder
+	if m[1] != "" && trimZeros(m[1]) != "0" {
+		b.WriteString(trimZeros(m[1]) + "!")
+	}
+	for i, seg := range strings.Split(m[2], ".") {
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(trimZeros(seg))
+	}
+	if m[3] != "" {
+		b.WriteString(preSpellings[m[3]] + trimZeros(m[4]))
+	}
+	switch {
+	case m[5] != "":
+		b.WriteString(".post" + trimZeros(m[5]))
+	case m[6] != "":
+		b.WriteString(".post" + trimZeros(m[7]))
+	}
+	if m[8] != "" {
+		b.WriteString(".dev" + trimZeros(m[9]))
+	}
+	if m[10] != "" {
+		local := strings.FieldsFunc(m[10], func(r rune) bool { return r == '-' || r == '_' || r == '.' })
+		for i, seg := range local {
+			if isDigits(seg) {
+				local[i] = trimZeros(seg)
+			}
+		}
+		b.WriteString("+" + strings.Join(local, "."))
+	}
+	return b.String()
+}
+
+// trimZeros drops the leading zeros of a digit string ("" and "000" are
+// "0").
+func trimZeros(d string) string {
+	if t := strings.TrimLeft(d, "0"); t != "" {
+		return t
+	}
+	return "0"
+}
+
+func isDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
 }

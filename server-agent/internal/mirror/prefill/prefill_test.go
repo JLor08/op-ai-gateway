@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const (
@@ -41,14 +42,17 @@ func TestMain(m *testing.M) {
 
 // page is one project page the fake endpoint serves.
 type page struct {
-	ctype string
-	body  string
+	ctype  string
+	body   string
+	status int // 0 = 200
 }
 
 // file is one file the fake endpoint serves.
 type file struct {
 	holder string
-	status int // 0 = 200
+	status int  // 0 = 200
+	hangup bool // close the connection without an answer
+	stall  bool // send the header and some bytes, then nothing until the client leaves
 }
 
 // endpoint is a fake internal endpoint: pages and files below /r/<token>/,
@@ -62,11 +66,12 @@ type endpoint struct {
 	pageReq []string // decoded paths of page requests, in order
 	fileReq []string // request URIs of file requests, in order
 	accepts []string
+	stalled chan struct{} // closed when a stalling file starts stalling
 }
 
 func newEndpoint(t *testing.T) *endpoint {
 	t.Helper()
-	e := &endpoint{pages: map[string]page{}, files: map[string]file{}}
+	e := &endpoint{pages: map[string]page{}, files: map[string]file{}, stalled: make(chan struct{})}
 	e.srv = httptest.NewServer(e)
 	t.Cleanup(e.srv.Close)
 	return e
@@ -75,35 +80,54 @@ func newEndpoint(t *testing.T) *endpoint {
 func (e *endpoint) base() string { return e.srv.URL + "/r/" + token + "/" }
 
 func (e *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	rest, ok := strings.CutPrefix(r.URL.Path, "/r/"+token+"/")
 	if !ok || r.Method != http.MethodGet {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if p, ok := e.pages[rest]; ok {
+	e.mu.Lock()
+	p, isPage := e.pages[rest]
+	f, isFile := e.files[rest]
+	switch {
+	case isPage:
 		e.pageReq = append(e.pageReq, rest)
 		e.accepts = append(e.accepts, r.Header.Get("Accept"))
+	case isFile:
+		e.fileReq = append(e.fileReq, r.RequestURI)
+	case strings.Contains(rest, "/simple/"):
+		e.pageReq = append(e.pageReq, rest)
+	}
+	e.mu.Unlock()
+	switch {
+	case isPage:
 		w.Header().Set(mirror.HeaderHolder, "")
 		w.Header().Set("Content-Type", p.ctype)
+		if p.status != 0 {
+			w.WriteHeader(p.status)
+		}
 		_, _ = w.Write([]byte(p.body))
-		return
-	}
-	if f, ok := e.files[rest]; ok {
-		e.fileReq = append(e.fileReq, r.RequestURI)
+	case isFile && f.hangup:
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	case isFile && f.stall:
+		w.Header().Set(mirror.HeaderHolder, f.holder)
+		w.Header().Set("Content-Length", "1000")
+		_, _ = w.Write([]byte("partial"))
+		_ = http.NewResponseController(w).Flush()
+		close(e.stalled)
+		<-r.Context().Done()
+	case isFile:
 		w.Header().Set(mirror.HeaderHolder, f.holder)
 		if f.status != 0 {
 			w.WriteHeader(f.status)
 		}
 		_, _ = w.Write([]byte("wheel bytes of " + rest))
-		return
+	default:
+		w.Header().Set(mirror.HeaderHolder, "")
+		http.NotFound(w, r)
 	}
-	if strings.Contains(rest, "/simple/") {
-		e.pageReq = append(e.pageReq, rest)
-	}
-	w.Header().Set(mirror.HeaderHolder, "")
-	http.NotFound(w, r)
 }
 
 // addProject serves source's page for project listing filenames (in the
@@ -257,65 +281,86 @@ func TestPrefillCompileArgs(t *testing.T) {
 		"--python-version", "3.12",
 		"--only-binary", ":all:",
 		"--index-strategy", "unsafe-best-match",
-		"--default-index", e.base() + "pypi/simple/",
-		"--index", e.base() + "pytorch/simple/",
+		"--no-python-downloads",
 		"--no-header", "--no-annotate", "--no-cache", "--quiet",
 	}
 	if c.name != "/opt/uv/bin/uv" || !slices.Equal(c.args, want) {
 		t.Fatalf("argv = %q %q\nwant %q", c.name, c.args, want)
 	}
+	if strings.Contains(strings.Join(c.args, " "), token) {
+		t.Error("the run token is in the resolver's argv")
+	}
 	if c.stdin != spec {
 		t.Errorf("stdin = %q, want the spec", c.stdin)
 	}
-	var names []string
-	var home string
-	for _, kv := range c.env {
-		k, v, _ := strings.Cut(kv, "=")
-		names = append(names, k)
-		switch k {
-		case "PATH":
-			if v != os.Getenv("PATH") {
-				t.Errorf("PATH = %q, want the agent's", v)
-			}
-		case "HOME":
-			home = v
-		case "UV_NO_CONFIG":
-			if v != "1" {
-				t.Errorf("UV_NO_CONFIG = %q", v)
-			}
-		}
+	env := envMap(t, c.env)
+	if names := envNames(c.env); !slices.Equal(names, []string{"PATH", "HOME", "UV_NO_CONFIG", "UV_DEFAULT_INDEX", "UV_INDEX"}) {
+		t.Errorf("env names = %q, want exactly PATH, HOME, UV_NO_CONFIG, UV_DEFAULT_INDEX, UV_INDEX", names)
 	}
-	if !slices.Equal(names, []string{"PATH", "HOME", "UV_NO_CONFIG"}) {
-		t.Errorf("env names = %q, want exactly PATH, HOME, UV_NO_CONFIG", names)
+	if env["PATH"] != os.Getenv("PATH") {
+		t.Errorf("PATH = %q, want the agent's", env["PATH"])
+	}
+	if env["UV_NO_CONFIG"] != "1" {
+		t.Errorf("UV_NO_CONFIG = %q", env["UV_NO_CONFIG"])
+	}
+	if env["UV_DEFAULT_INDEX"] != e.base()+"pypi/simple/" || env["UV_INDEX"] != e.base()+"pytorch/simple/" {
+		t.Errorf("indexes: default %q, extra %q", env["UV_DEFAULT_INDEX"], env["UV_INDEX"])
 	}
 	if !c.homeExisted {
 		t.Error("HOME was not an existing directory during the run")
 	}
-	if _, err := os.Stat(home); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("the temporary HOME %q is left behind (%v)", home, err)
+	if _, err := os.Stat(env["HOME"]); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the temporary HOME %q is left behind (%v)", env["HOME"], err)
 	}
 	if res.State != "done" || entryOf(t, res, 0).State != "ok" {
 		t.Fatalf("result %+v", res)
 	}
 
-	// manylinux and aarch64 reach the triple; a non-primary-only profile
-	// order is kept for the extra indexes.
+	// manylinux and aarch64 reach the triple; the extra indexes keep the
+	// profile order, space-separated.
 	uv2 := &fakeUV{out: map[string]string{}}
 	pr := newRun(pypiEntry(0, "x"))
 	pr.Target = map[string]string{"platform": "linux-aarch64", "python_version": "3.10", "manylinux": "2_17"}
 	pr.Sources = append(pr.Sources, transfer.MirrorRouteSource{Name: "extra", Type: "pypi"})
 	run(t, newRunner(uv2), pr, e.base())
-	got := uv2.recorded()[0].args
-	if !slices.Equal(got[3:7], []string{"--python-platform", "aarch64-manylinux_2_17", "--python-version", "3.10"}) {
-		t.Errorf("target args = %q", got[3:7])
+	c = uv2.recorded()[0]
+	if !slices.Equal(c.args[3:7], []string{"--python-platform", "aarch64-manylinux_2_17", "--python-version", "3.10"}) {
+		t.Errorf("target args = %q", c.args[3:7])
 	}
-	if !slices.Equal(got[11:17], []string{
-		"--default-index", e.base() + "pypi/simple/",
-		"--index", e.base() + "pytorch/simple/",
-		"--index", e.base() + "extra/simple/",
-	}) {
-		t.Errorf("index args = %q", got[11:17])
+	if got, want := envMap(t, c.env)["UV_INDEX"], e.base()+"pytorch/simple/ "+e.base()+"extra/simple/"; got != want {
+		t.Errorf("UV_INDEX = %q, want %q", got, want)
 	}
+
+	// A profile with the primary pypi source only: no UV_INDEX at all.
+	uv3 := &fakeUV{out: map[string]string{}}
+	pr = newRun(pypiEntry(0, "x"))
+	pr.Sources = []transfer.MirrorRouteSource{{Name: "pypi", Type: "pypi", Primary: true}}
+	run(t, newRunner(uv3), pr, e.base())
+	if names := envNames(uv3.recorded()[0].env); !slices.Equal(names, []string{"PATH", "HOME", "UV_NO_CONFIG", "UV_DEFAULT_INDEX"}) {
+		t.Errorf("env names without extras = %q", names)
+	}
+}
+
+func envNames(env []string) []string {
+	var names []string
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		names = append(names, k)
+	}
+	return names
+}
+
+func envMap(t *testing.T, env []string) map[string]string {
+	t.Helper()
+	m := map[string]string{}
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("env entry %q has no =", kv)
+		}
+		m[k] = v
+	}
+	return m
 }
 
 func TestPrefillFetchesMatchingWheelsOnly(t *testing.T) {
@@ -611,5 +656,180 @@ func TestPrefillExecRunner(t *testing.T) {
 	res, _ = run(t, New(Options{UV: filepath.Join(t.TempDir(), "uv")}), newRun(pypiEntry(0, "demo==1.0\n")), e.base())
 	if got := entryOf(t, res, 0); got.Code != "mirror.prefill_tool_missing" {
 		t.Fatalf("absent uv: entry %+v", got)
+	}
+}
+
+func TestPrefillRefusesUnsafeSpecs(t *testing.T) {
+	e := newEndpoint(t)
+	want := transfer.MirrorPrefillEntryResult{Index: 0, State: "failed", Code: "mirror.prefill_resolve_failed", Message: "the resolver failed"}
+	for _, spec := range []string{
+		"--extra-index-url https://host.example/simple/\ntorch",
+		"--index-url=https://host.example/simple/",
+		"--find-links /srv/wheels",
+		"-f ./wheels",
+		"-r /etc/requirements.txt",
+		"-c constraints.txt",
+		"-e .",
+		"  --trusted-host host.example",
+		"pkg @ https://host.example/pkg-1.0-py3-none-any.whl",
+		"pkg@ git+ssh://git@host.example/pkg.git",
+		"pkg @ ./local/pkg",
+		"https://host.example/pkg-1.0-py3-none-any.whl",
+		"file:///srv/pkg-1.0-py3-none-any.whl",
+		"pkg @ FILE:/srv/pkg.whl",
+		"./local/pkg",
+		"/srv/pkg-1.0-py3-none-any.whl",
+		"C:\\wheels\\pkg.whl",
+		"pkg-1.0-py3-none-any.whl",
+		"pkg-1.0.tar.gz",
+		"torch==2.8.0 \\\n--index-url https://host.example/simple/",
+		"torch==2.8.0 --hash=sha256:00",
+		"torch==2.8.0 ; python_version >= '3.10' --config-settings x=y",
+		"torch (>=2.0)",
+		"ok==1.0\nnumpy\n-r other.txt",
+	} {
+		uv := &fakeUV{out: map[string]string{}}
+		res, _ := run(t, newRunner(uv), newRun(pypiEntry(0, spec)), e.base())
+		if got := entryOf(t, res, 0); got != want || len(uv.recorded()) != 0 {
+			t.Errorf("%q: entry %+v, resolver runs %d; want refused before uv", spec, got, len(uv.recorded()))
+		}
+	}
+	for _, spec := range []string{
+		"torch==2.8.0",
+		`vllm>=0.11; python_version >= "3.10"`,
+		"numpy[extra]~=2.0",
+		"Typing_Extensions >= 4.0, < 5 ; sys_platform == 'linux'",
+		"torch==2.8.0+cu128  # the CUDA 12.8 build",
+		"# a comment\n\n   \nrequests[socks,security] != 2.0.*\r\nfoo.bar===1.0",
+		"",
+	} {
+		uv := &fakeUV{out: map[string]string{}}
+		res, _ := run(t, newRunner(uv), newRun(pypiEntry(0, spec)), e.base())
+		if got := entryOf(t, res, 0); got.State != "ok" || len(uv.recorded()) != 1 {
+			t.Errorf("%q: entry %+v, resolver runs %d; want resolved", spec, got, len(uv.recorded()))
+		}
+	}
+}
+
+func TestCanonicalVersion(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"1.0", "1.0"},
+		{"V1.0", "1.0"},
+		{"v2.8.0+CU128", "2.8.0+cu128"},
+		{"01.002.0", "1.2.0"},
+		{"1.0alpha1", "1.0a1"},
+		{"1.0-a.1", "1.0a1"},
+		{"1.0beta2", "1.0b2"},
+		{"1.0.b", "1.0b0"},
+		{"1.0c1", "1.0rc1"},
+		{"1.0pre1", "1.0rc1"},
+		{"1.0preview3", "1.0rc3"},
+		{"1.0-RC_01", "1.0rc1"},
+		{"1.0-1", "1.0.post1"},
+		{"1.0post2", "1.0.post2"},
+		{"1.0.rev3", "1.0.post3"},
+		{"1.0r", "1.0.post0"},
+		{"1.0_post_04", "1.0.post4"},
+		{"1.0dev", "1.0.dev0"},
+		{"1.0-dev-5", "1.0.dev5"},
+		{"1.0a1.post2.dev3", "1.0a1.post2.dev3"},
+		{"0!1.0", "1.0"},
+		{"2!1.0", "2!1.0"},
+		{"1.0+local-007_x", "1.0+local.7.x"},
+		{"not a version", "not a version"},
+	} {
+		if got := canonicalVersion(c.in); got != c.want {
+			t.Errorf("canonicalVersion(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	// A pin matches a wheel whose file name spells the version differently.
+	if !wheelOf("demo-1.0.0rc1-py3-none-any.whl", pin{name: "demo", version: "1.0.0-RC1"}) {
+		t.Error("1.0.0rc1 does not match 1.0.0-RC1")
+	}
+	if wheelOf("demo-1.0.1-py3-none-any.whl", pin{name: "demo", version: "1.0.10"}) {
+		t.Error("1.0.1 matches 1.0.10")
+	}
+}
+
+func TestPrefillNoPinsWarns(t *testing.T) {
+	e := newEndpoint(t)
+	uv := &fakeUV{out: map[string]string{}} // stdout empty for any spec
+	r := newRunner(uv)
+	logs := logBuffer(r)
+	res, _ := run(t, r, newRun(pypiEntry(0, "torch")), e.base())
+	if res.State != "done" || !strings.Contains(logs.String(), "level=WARN msg=\"mirror: prefill resolver returned no pins\"") {
+		t.Fatalf("run %+v, log:\n%s", res, logs)
+	}
+	logs.Reset()
+	run(t, r, newRun(pypiEntry(0, "# only a comment\n")), e.base())
+	if strings.Contains(logs.String(), "no pins") {
+		t.Errorf("an empty spec warned:\n%s", logs)
+	}
+}
+
+func TestPrefillFetchFailuresLogRedacted(t *testing.T) {
+	e := newEndpoint(t)
+	e.mu.Lock()
+	e.pages["pytorch/simple/demo/"] = page{ctype: "text/plain", body: "bad gateway", status: http.StatusBadGateway}
+	e.mu.Unlock()
+	names := []string{"demo-1.0-py3-none-any.whl"}
+	e.addProject("pypi", "demo", false, names, map[string]file{names[0]: {hangup: true}})
+	uv := &fakeUV{out: map[string]string{"s": "demo==1.0\n"}}
+	r := newRunner(uv)
+	logs := logBuffer(r)
+	res, _ := run(t, r, newRun(pypiEntry(0, "s")), e.base())
+	if got := entryOf(t, res, 0); got.Code != "mirror.upstream_failed" {
+		t.Fatalf("entry %+v", got)
+	}
+	out := logs.String()
+	for _, msg := range []string{"mirror: prefill page fetch failed", "mirror: prefill wheel fetch failed"} {
+		var line string
+		for l := range strings.SplitSeq(out, "\n") {
+			if strings.Contains(l, msg) {
+				line = l
+			}
+		}
+		if line == "" || !strings.Contains(line, "/r/<redacted>/") {
+			t.Errorf("%q: no redacted URL in %q", msg, line)
+		}
+	}
+	if strings.Contains(out, token) {
+		t.Errorf("the run token reached the log:\n%s", out)
+	}
+}
+
+func TestPrefillStalledDownloadFails(t *testing.T) {
+	e := newEndpoint(t)
+	names := []string{"demo-1.0-py3-none-any.whl", "demo-1.0-cp312-cp312-manylinux_2_28_x86_64.whl"}
+	e.addProject("pypi", "demo", false, names, map[string]file{names[0]: {stall: true}, names[1]: {}})
+	uv := &fakeUV{out: map[string]string{"s": "demo==1.0\n"}}
+	r := newRunner(uv)
+	r.idle = 100 * time.Millisecond
+	logs := logBuffer(r)
+	res, _ := run(t, r, newRun(pypiEntry(0, "s")), e.base())
+	if got := entryOf(t, res, 0); got.Code != "mirror.upstream_failed" || res.State != "failed" {
+		t.Fatalf("run %+v", res)
+	}
+	assertArtifacts(t, res.Artifacts, []transfer.MirrorArtifacts{{Source: "pypi", Paths: []string{artifactPath("demo", names[1])}}})
+	if !strings.Contains(logs.String(), "idle timeout") {
+		t.Errorf("the stall is not named in the log:\n%s", logs)
+	}
+}
+
+func TestPrefillCancelledDuringDownload(t *testing.T) {
+	e := newEndpoint(t)
+	names := []string{"demo-1.0-py3-none-any.whl"}
+	e.addProject("pypi", "demo", false, names, map[string]file{names[0]: {stall: true}})
+	uv := &fakeUV{out: map[string]string{"s": "demo==1.0\n"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-e.stalled
+		cancel()
+	}()
+	res := newRunner(uv).Run(ctx, newRun(pypiEntry(0, "s"), pypiEntry(1, "s")), e.base(), func(transfer.MirrorPrefillResult) {})
+	// The cancellation is not reported as an entry failure.
+	if res.State != "failed" || res.Code != "" || len(res.Entries) != 0 || len(uv.recorded()) != 1 {
+		t.Fatalf("cancelled run %+v, resolver runs %d", res, len(uv.recorded()))
 	}
 }

@@ -6,16 +6,24 @@
 // which routes each source to this server's store or to a peer holding it.
 //
 // A pypi entry is resolved by one `uv pip compile` against the profile's
-// pypi sources on the endpoint; then, per pin, the project page is read
+// pypi sources on the endpoint (handed to uv in its environment, so the run
+// token is not in the process's argv; a spec that is not plain name-based
+// requirements is refused first, as uv would otherwise reach other hosts or
+// local files); then, per pin, the project page is read
 // from the pypi sources in profile order, and the first source listing
 // wheels of the pinned version that pypi.WheelMatches accepts for the
 // target has every such wheel downloaded in full (the endpoint verifies and
 // stores it). The stored paths are reported per source and holder, the
 // holder taken from each wheel answer's X-OP-Mirror-Holder.
 //
-// Run state: a run is "failed" when it was cancelled or when it has entries
-// and every one failed (its code is then the first entry's code); otherwise
-// it is "done", with the failures in the entry results.
+// Options.Timeout bounds each uv call. Page and wheel fetches are bounded by
+// the run's context and by stall limits: the response header within
+// headerTimeout, then no read may wait longer than idleTimeout.
+//
+// Run state: a run is "failed" when it was cancelled (without a code; the
+// entry in progress is not reported) or when it has entries and every one
+// failed (its code is then the first entry's code); otherwise it is "done",
+// with the failures in the entry results.
 package prefill
 
 import (
@@ -65,8 +73,13 @@ var messages = map[string]string{
 
 const (
 	typePyPI = "pypi"
-	// defaultTimeout bounds one entry: the resolver and the downloads.
+	// defaultTimeout bounds one uv call.
 	defaultTimeout = 30 * time.Minute
+	// headerTimeout bounds the wait for an endpoint answer's header.
+	headerTimeout = 120 * time.Second
+	// idleTimeout ends a fetch that receives nothing for this long, as the
+	// core fetcher does.
+	idleTimeout = 2 * time.Minute
 	// pageAccept is the pypi adapter's own Accept; the endpoint serves the
 	// stored form either way, and both forms are read.
 	pageAccept = "application/vnd.pypi.simple.v1+json, text/html;q=0.1"
@@ -86,9 +99,10 @@ type Options struct {
 	// stdout and stderr; nil means os/exec. Tests replace it.
 	Run func(ctx context.Context, name string, args, env []string, stdin []byte) (stdout, stderr []byte, err error)
 	// HTTP fetches from the internal endpoint; nil means a client that
-	// never uses a proxy and follows redirects only on the endpoint's host.
+	// never uses a proxy, waits at most headerTimeout for a header and
+	// follows redirects only on the endpoint's host.
 	HTTP *http.Client
-	// Timeout bounds one entry (resolver and downloads); 0 means 30m.
+	// Timeout bounds one uv call; 0 means 30m.
 	Timeout time.Duration
 }
 
@@ -96,6 +110,7 @@ type Options struct {
 type Runner struct {
 	opts Options
 	log  *slog.Logger
+	idle time.Duration // idleTimeout; tests shorten it
 }
 
 // New returns a Runner with o's defaults filled in.
@@ -109,12 +124,13 @@ func New(o Options) *Runner {
 	if o.Timeout <= 0 {
 		o.Timeout = defaultTimeout
 	}
-	return &Runner{opts: o, log: slog.Default()}
+	return &Runner{opts: o, log: slog.Default(), idle: idleTimeout}
 }
 
 func defaultClient() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
+	tr.ResponseHeaderTimeout = headerTimeout
 	return &http.Client{
 		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -150,6 +166,11 @@ func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, interna
 		default:
 			code = codeTypeUnsupported
 		}
+		if ctx.Err() != nil {
+			// Cancelled during the entry: it did not finish, so it gets no
+			// result (its failures would only be the cancellation's).
+			break
+		}
 		res.Entries = append(res.Entries, entryResult(e.Index, code))
 		res.Artifacts = arts.list()
 		if progress != nil {
@@ -164,10 +185,10 @@ func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, interna
 		allFailed = allFailed && e.State == stateFailed
 	}
 	switch {
-	case allFailed:
-		res.State, res.Code = stateFailed, res.Entries[0].Code
 	case ctx.Err() != nil:
 		res.State = stateFailed
+	case allFailed:
+		res.State, res.Code = stateFailed, res.Entries[0].Code
 	}
 	return res
 }
@@ -239,14 +260,22 @@ func (r *Runner) pypiEntry(ctx context.Context, p *pypiRun, e transfer.MirrorPre
 		r.log.Warn("mirror: prefill entry cannot be resolved", "run", p.runID, "entry", e.Index, "reason", p.invalid)
 		return codeResolveFailed
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.opts.Timeout)
-	defer cancel()
+	if line, reason := checkSpec(e.Spec); reason != "" {
+		r.log.Warn("mirror: prefill spec refused", "run", p.runID, "entry", e.Index, "line", line, "reason", reason)
+		return codeResolveFailed
+	}
 	pins, code := r.compile(ctx, p, e)
 	if code != "" {
 		return code
 	}
+	if len(pins) == 0 && hasRequirements(e.Spec) {
+		r.log.Warn("mirror: prefill resolver returned no pins", "run", p.runID, "entry", e.Index)
+	}
 	first := ""
 	for _, pn := range pins {
+		if ctx.Err() != nil {
+			return ""
+		}
 		if c := r.fetchPin(ctx, p, pn, arts); c != "" && first == "" {
 			first = c
 		}
@@ -254,8 +283,11 @@ func (r *Runner) pypiEntry(ctx context.Context, p *pypiRun, e transfer.MirrorPre
 	return first
 }
 
-// compile runs uv for an entry and returns the pinned list.
+// compile runs uv for an entry, bounded by Options.Timeout, and returns the
+// pinned list.
 func (r *Runner) compile(ctx context.Context, p *pypiRun, e transfer.MirrorPrefillEntry) ([]pin, string) {
+	uvCtx, cancel := context.WithTimeout(ctx, r.opts.Timeout)
+	defer cancel()
 	home, err := os.MkdirTemp("", "op-mirror-uv-")
 	if err != nil {
 		r.log.Warn("mirror: prefill could not create the resolver's home", "run", p.runID, "error", err)
@@ -268,15 +300,19 @@ func (r *Runner) compile(ctx context.Context, p *pypiRun, e transfer.MirrorPrefi
 			extra = append(extra, p.simpleURL(s))
 		}
 	}
-	args := compileArgs(p.triple, p.python, p.simpleURL(p.primary), extra)
+	args := compileArgs(p.triple, p.python)
 	r.log.Debug("mirror: prefill resolving", "run", p.runID, "entry", e.Index, "spec", e.Spec)
-	out, stderr, err := r.opts.Run(ctx, r.opts.UV, args, uvEnv(home), []byte(e.Spec))
+	out, stderr, err := r.opts.Run(uvCtx, r.opts.UV, args, uvEnv(home, p.simpleURL(p.primary), extra), []byte(e.Spec))
 	if err != nil {
-		if toolNotFound(err) {
+		switch {
+		case toolNotFound(err):
 			r.log.Warn("mirror: prefill tool uv not found", "run", p.runID, "entry", e.Index)
 			return nil, codeToolMissing
+		case ctx.Err() == nil && errors.Is(uvCtx.Err(), context.DeadlineExceeded):
+			r.log.Warn("mirror: prefill resolver timed out", "run", p.runID, "entry", e.Index, "timeout", r.opts.Timeout)
+		default:
+			r.log.Warn("mirror: prefill resolver failed", "run", p.runID, "entry", e.Index, "error", redact(err.Error()))
 		}
-		r.log.Warn("mirror: prefill resolver failed", "run", p.runID, "entry", e.Index, "error", redact(err.Error()))
 		if len(stderr) > stderrLogBytes {
 			stderr = stderr[:stderrLogBytes]
 		}
@@ -302,6 +338,9 @@ func (r *Runner) fetchPin(ctx context.Context, p *pypiRun, pn pin, arts *artifac
 	pageFailed := false
 	for _, src := range p.sources {
 		files, err := r.page(ctx, p, src, pn.name)
+		if ctx.Err() != nil {
+			return ""
+		}
 		if err != nil {
 			if !errors.Is(err, errPageNotFound) {
 				pageFailed = true
@@ -321,8 +360,11 @@ func (r *Runner) fetchPin(ctx context.Context, p *pypiRun, pn pin, arts *artifac
 		code := ""
 		for _, f := range match {
 			holder, err := r.fetchFile(ctx, f.url)
+			if ctx.Err() != nil {
+				return ""
+			}
 			if err != nil {
-				r.log.Debug("mirror: prefill wheel fetch failed", "run", p.runID, "source", src, "file", f.filename, "error", redact(err.Error()))
+				r.log.Debug("mirror: prefill wheel fetch failed", "run", p.runID, "source", src, "file", f.filename, "url", redact(f.url.String()), "error", redact(err.Error()))
 				code = codeUpstreamFailed
 				continue
 			}
@@ -343,27 +385,22 @@ func (r *Runner) page(ctx context.Context, p *pypiRun, source, project string) (
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL.String(), nil)
+	resp, body, done, err := r.get(ctx, pageURL.String(), pageAccept)
 	if err != nil {
-		return nil, err
+		return nil, err // names the URL; logged redacted
 	}
-	req.Header.Set("Accept", pageAccept)
-	resp, err := r.opts.HTTP.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+	defer done()
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
 		return nil, errPageNotFound
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
-		return nil, fmt.Errorf("prefill: project page answered %d", resp.StatusCode)
+		return nil, fmt.Errorf("prefill: project page %s answered %d", redact(pageURL.String()), resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes+1))
+	page, err := io.ReadAll(io.LimitReader(body, maxPageBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, body.err(err)
 	}
-	if len(body) > maxPageBytes {
+	if len(page) > maxPageBytes {
 		return nil, errors.New("prefill: project page too large")
 	}
 	// Links resolve against the final page URL; the source's paths are
@@ -373,7 +410,7 @@ func (r *Runner) page(ctx context.Context, p *pypiRun, source, project string) (
 	}
 	prefix := p.base.EscapedPath() + source + "/"
 	var files []wheelFile
-	for _, href := range pypi.FileLinks(body, resp.Header.Get("Content-Type")) {
+	for _, href := range pypi.FileLinks(page, resp.Header.Get("Content-Type")) {
 		ref, err := url.Parse(href)
 		if err != nil {
 			continue
@@ -396,22 +433,77 @@ func (r *Runner) page(ctx context.Context, p *pypiRun, source, project string) (
 // fetchFile downloads u in full and discards the body, so the endpoint
 // commits it to a store, and returns the answer's holder.
 func (r *Runner) fetchFile(ctx context.Context, u *url.URL) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	resp, body, done, err := r.get(ctx, u.String(), "")
 	if err != nil {
 		return "", err
 	}
-	resp, err := r.opts.HTTP.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
+	defer done()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return "", fmt.Errorf("prefill: file answered %d", resp.StatusCode)
 	}
-	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		return "", err
+	if _, err := io.Copy(io.Discard, body); err != nil {
+		return "", body.err(err)
 	}
 	return resp.Header.Get(mirror.HeaderHolder), nil
+}
+
+// errStalled: an endpoint answer sent nothing for the idle timeout.
+var errStalled = errors.New("prefill: the endpoint sent nothing within the idle timeout")
+
+// get sends a GET bounded by ctx and by r.idle: it is cancelled when no
+// header or body byte arrives for that long. The caller reads the body
+// through the returned reader and calls done when finished.
+func (r *Runner) get(ctx context.Context, u, accept string) (*http.Response, *idleBody, func(), error) {
+	gctx, cancel := context.WithCancelCause(ctx)
+	b := &idleBody{ctx: gctx, idle: r.idle}
+	b.timer = time.AfterFunc(r.idle, func() { cancel(errStalled) })
+	stop := func() {
+		b.timer.Stop()
+		cancel(nil)
+	}
+	req, err := http.NewRequestWithContext(gctx, http.MethodGet, u, nil)
+	if err != nil {
+		stop()
+		return nil, nil, nil, err
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	resp, err := r.opts.HTTP.Do(req)
+	if err != nil {
+		err = b.err(err)
+		stop()
+		return nil, nil, nil, err
+	}
+	b.timer.Reset(r.idle)
+	b.body = resp.Body
+	return resp, b, func() { _ = resp.Body.Close(); stop() }, nil
+}
+
+// idleBody reads an answer's body, re-arming the idle timer on every read
+// that returns bytes.
+type idleBody struct {
+	ctx   context.Context
+	idle  time.Duration
+	timer *time.Timer
+	body  io.Reader
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if n > 0 {
+		b.timer.Reset(b.idle)
+	}
+	return n, err
+}
+
+// err names a stall as such; any other error (a cancelled run included) is
+// returned as is.
+func (b *idleBody) err(err error) error {
+	if errors.Is(context.Cause(b.ctx), errStalled) {
+		return errStalled
+	}
+	return err
 }
 
 // wheelOf reports whether filename is a wheel of pn's project and version.
@@ -424,7 +516,7 @@ func wheelOf(filename string, pn pin) bool {
 	if len(parts) != 5 && len(parts) != 6 {
 		return false
 	}
-	return normalizeProject(parts[0]) == normalizeProject(pn.name) && strings.EqualFold(parts[1], pn.version)
+	return normalizeProject(parts[0]) == normalizeProject(pn.name) && canonicalVersion(parts[1]) == canonicalVersion(pn.version)
 }
 
 var separatorsRe = regexp.MustCompile(`[-_.]+`)
