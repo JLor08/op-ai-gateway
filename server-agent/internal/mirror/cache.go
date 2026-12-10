@@ -567,7 +567,7 @@ func (c *Cache) copyBody(fl *flight, w *store.Writer, body io.Reader) error {
 // Remove deletes exactly the entry key of src (no prefix match); a missing
 // entry is not an error.
 func (c *Cache) Remove(src Source, key string) error {
-	_, err := c.st.Remove(src.Name, key)
+	_, _, err := c.st.Remove(src.Name, key)
 	return err
 }
 

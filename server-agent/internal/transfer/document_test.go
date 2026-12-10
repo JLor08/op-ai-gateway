@@ -5,6 +5,7 @@ package transfer
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -167,7 +168,7 @@ func TestBoundPrefillResult(t *testing.T) {
 	for i := range 20000 {
 		huge.Entries = append(huge.Entries, MirrorPrefillEntryResult{Index: i, State: "failed", Code: "mirror.prefill_failed", Message: strings.Repeat("m", 40)})
 	}
-	if got, cut := BoundPrefillResult(huge); !cut || len(got.Entries) != 0 || encodedLen(got) > MaxPrefillArtifactBytes {
+	if got, cut := BoundPrefillResult(huge); !cut || len(got.Entries) != 0 || EncodedLen(got) > MaxPrefillArtifactBytes {
 		t.Fatalf("huge entries kept: cut=%v entries=%d", cut, len(got.Entries))
 	}
 }
@@ -189,7 +190,7 @@ func TestBoundPrefillReport(t *testing.T) {
 	if c := got[2]; c.State != "done" || len(c.Artifacts) != 1 {
 		t.Fatalf("small result after a deferred one: %+v", c.State)
 	}
-	if n := encodedLen(got); n > MaxPrefillReportBytes+64 {
+	if n := EncodedLen(got); n > MaxPrefillReportBytes+64 {
 		t.Fatalf("bounded report %d bytes", n)
 	}
 	// The caller's list is untouched.
@@ -261,10 +262,33 @@ func TestPrefillBudgetShrinksByLists(t *testing.T) {
 	}
 	lists := 60 << 10
 	small := BoundPrefillReport(list, MaxPrefillReportBytes-lists)
-	if n := encodedLen(small); n > MaxPrefillReportBytes-lists+64 {
+	if n := EncodedLen(small); n > MaxPrefillReportBytes-lists+64 {
 		t.Fatalf("prefill part %d bytes over the shrunken budget", n)
 	}
 	if small[2].State != "running" || len(small[2].Artifacts) != 0 {
 		t.Fatalf("third result not deferred: %+v", small[2])
+	}
+}
+
+func TestBoundCacheListResult(t *testing.T) {
+	mk := func(n int) MirrorCacheListResult {
+		r := MirrorCacheListResult{ID: "l", State: "done", Entries: []MirrorCacheEntry{}, Matched: n}
+		for i := range n {
+			r.Entries = append(r.Entries, MirrorCacheEntry{Key: fmt.Sprintf("k%03d%s", i, strings.Repeat("x", 100))})
+		}
+		return r
+	}
+	r := mk(10)
+	if got := BoundCacheListResult(r, "a"); len(got.Entries) != 10 || got.Next != "" {
+		t.Fatalf("within the bound changed: %d %q", len(got.Entries), got.Next)
+	}
+	one := EncodedLen(mk(1))
+	got := boundCacheListResult(r, "a", one+len(`,"next":""`)+300)
+	if len(got.Entries) == 0 || len(got.Entries) >= 10 || got.Next != got.Entries[len(got.Entries)-1].Key || EncodedLen(got) > one+len(`,"next":""`)+300 {
+		t.Fatalf("cut = %d entries next %q", len(got.Entries), got.Next)
+	}
+	// Not even one entry fits: next resumes at after.
+	if got := boundCacheListResult(r, "after-key", 20); len(got.Entries) != 0 || got.Next != "after-key" {
+		t.Fatalf("empty cut = %d next %q", len(got.Entries), got.Next)
 	}
 }

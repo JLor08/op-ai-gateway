@@ -283,7 +283,7 @@ func (s *Service) Report() transfer.Report {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	lists := s.lists.list()
-	budget := max(transfer.MaxPrefillReportBytes-encodedSize(lists), 0)
+	budget := max(transfer.MaxPrefillReportBytes-transfer.EncodedLen(lists), 0)
 	pre, fills, dels := transfer.BoundPrefillReport(s.prefill.list(), budget), s.fills.list(), s.deletes.list()
 	if len(pre) == 0 && len(fills) == 0 && len(dels) == 0 && len(lists) == 0 {
 		return transfer.Report{}

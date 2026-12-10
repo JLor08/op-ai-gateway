@@ -103,16 +103,18 @@ func TestCacheListBoundedBytes(t *testing.T) {
 func TestCacheListInvalidSource(t *testing.T) {
 	e := newSvc(t, nil)
 	m := section(true)
-	m.CacheLists = []transfer.MirrorCacheList{
-		{ID: "bad", Source: "../x"},
-		{ID: "longprefix", Source: "pypi", Prefix: strings.Repeat("p", 1025)},
-		{ID: "longafter", Source: "pypi", After: strings.Repeat("p", 1025)},
+	cases := [][]transfer.MirrorCacheList{
+		{{ID: "bad", Source: "../x"}, {ID: "longprefix", Source: "pypi", Prefix: strings.Repeat("p", 1025)}},
+		{{ID: "longafter", Source: "pypi", After: strings.Repeat("p", 1025)}},
 	}
-	e.s.Apply(docOf(m))
-	for _, id := range []string{"bad", "longprefix", "longafter"} {
-		r := waitReport(t, e.s, listDone(id))
-		if l, _ := listOf(r, id); l.State != "failed" || l.Code != "mirror.config_invalid" || l.Entries == nil {
-			t.Fatalf("%s = %+v", id, l)
+	for _, lists := range cases {
+		m.CacheLists = lists
+		e.s.Apply(docOf(m))
+		for _, l := range lists {
+			r := waitReport(t, e.s, listDone(l.ID))
+			if got, _ := listOf(r, l.ID); got.State != "failed" || got.Code != "mirror.config_invalid" || got.Entries == nil {
+				t.Fatalf("%s = %+v", l.ID, got)
+			}
 		}
 	}
 }
@@ -157,5 +159,29 @@ func TestReportPassesBudgetMinusLists(t *testing.T) {
 	}
 	if len(rep.Mirror.CacheLists) != 1 {
 		t.Fatal("list result missing")
+	}
+}
+
+// TestCacheListsHeldAtMost: only maxHeldLists lists are answered at a time;
+// the rest are answered once a held one leaves the document.
+func TestCacheListsHeldAtMost(t *testing.T) {
+	e := newSvc(t, nil)
+	e.s.Apply(docOf(section(true)))
+	putEntry(t, e.s.st, "files/a.whl", store.KindArtifact, store.OriginOnDemand, "a", false)
+	m := section(true)
+	m.CacheLists = []transfer.MirrorCacheList{{ID: "l1", Source: "pypi"}, {ID: "l2", Source: "pypi"}, {ID: "l3", Source: "pypi"}}
+	e.s.Apply(docOf(m))
+	r := e.s.Report().Mirror
+	if len(r.CacheLists) != maxHeldLists || maxHeldLists != 2 {
+		t.Fatalf("held %d lists, want %d (2)", len(r.CacheLists), maxHeldLists)
+	}
+	if _, ok := listOf(r, "l3"); ok {
+		t.Fatal("the third list was answered")
+	}
+	m.CacheLists = m.CacheLists[1:] // l1 leaves
+	e.s.Apply(docOf(m))
+	r = e.s.Report().Mirror
+	if _, ok := listOf(r, "l3"); !ok || len(r.CacheLists) != 2 {
+		t.Fatalf("l3 not answered after l1 left: %+v", r.CacheLists)
 	}
 }

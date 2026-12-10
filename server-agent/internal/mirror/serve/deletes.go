@@ -39,17 +39,11 @@ func (s *Service) removeFor(d transfer.MirrorCacheDelete) (n int, bytes int64, e
 	if !d.Exact {
 		return s.st.Delete(d.Source, d.Prefix)
 	}
-	e, ok := s.st.Lookup(d.Source, d.Prefix)
-	removed, err := s.st.Remove(d.Source, d.Prefix)
+	removed, size, err := s.st.Remove(d.Source, d.Prefix)
 	if err != nil || !removed {
 		return 0, 0, err
 	}
-	// The size read before the removal: a concurrent re-commit of the key
-	// cannot change an immutable artifact's size, a meta entry's may differ.
-	if ok {
-		return 1, e.Size, nil
-	}
-	return 1, 0, nil
+	return 1, size, nil
 }
 
 // runDelete removes the source's entries below the prefix (or the one exact

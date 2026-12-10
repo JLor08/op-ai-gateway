@@ -4,7 +4,6 @@
 package serve
 
 import (
-	"encoding/json"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/transfer"
 )
@@ -12,9 +11,16 @@ import (
 // maxListFieldBytes bounds a list's prefix and after.
 const maxListFieldBytes = 1024
 
+// maxHeldLists is how many list results the service holds (and so reports) at
+// once. The first prefill result always goes whole (up to
+// MaxPrefillArtifactBytes), so the list results must fit in what the report
+// budget leaves beside it; lists beyond that stay unanswered until a held one
+// leaves the document.
+const maxHeldLists = (transfer.MaxPrefillReportBytes - transfer.MaxPrefillArtifactBytes) / transfer.MaxCacheListResultBytes
+
 // applyListsLocked answers the cache lists not yet held. A list is answered
 // once; its result repeats in the report until its id leaves the document.
-// The answer is a quick read of the store's index, so it is made inline.
+// At most maxHeldLists are held at a time. The answer is a quick read of the store's index, so it is made inline.
 // Called with s.mu held.
 func (s *Service) applyListsLocked(lists []transfer.MirrorCacheList) {
 	ids := make([]string, len(lists))
@@ -26,6 +32,9 @@ func (s *Service) applyListsLocked(lists []transfer.MirrorCacheList) {
 		}
 	}
 	for _, id := range s.lists.sync(ids) {
+		if len(s.lists.byID) >= maxHeldLists {
+			break // left unheld: fresh again on the next Apply
+		}
 		s.lists.byID[id] = &job[transfer.MirrorCacheListResult]{result: s.runList(byID[id])}
 	}
 }
@@ -42,35 +51,7 @@ func (s *Service) runList(l transfer.MirrorCacheList) transfer.MirrorCacheListRe
 	for _, e := range entries {
 		res.Entries = append(res.Entries, cacheEntry(e))
 	}
-	return boundListResult(res)
-}
-
-// boundListResult cuts r to the longest leading run of entries whose result
-// encodes within transfer.MaxCacheListResultBytes, setting next to the last
-// kept key when it cut.
-func boundListResult(r transfer.MirrorCacheListResult) transfer.MirrorCacheListResult {
-	if encodedSize(r) <= transfer.MaxCacheListResultBytes {
-		return r
-	}
-	full, origNext := r.Entries, r.Next
-	cut := func(n int) transfer.MirrorCacheListResult {
-		c := r
-		c.Entries, c.Next = full[:n], origNext
-		if n > 0 {
-			c.Next = full[n-1].Key
-		}
-		return c
-	}
-	lo, hi := 0, len(full)-1 // the largest count that fits lies in [lo, hi]
-	for lo < hi {
-		mid := (lo + hi + 1) / 2
-		if encodedSize(cut(mid)) <= transfer.MaxCacheListResultBytes {
-			lo = mid
-		} else {
-			hi = mid - 1
-		}
-	}
-	return cut(lo)
+	return transfer.BoundCacheListResult(res, l.After)
 }
 
 func cacheEntry(e store.Entry) transfer.MirrorCacheEntry {
@@ -89,13 +70,4 @@ func cacheEntry(e store.Entry) transfer.MirrorCacheEntry {
 		Key: e.Key, Size: e.Size, Kind: kind, Origin: origin,
 		FetchedAt: e.FetchedAt, LastAccess: e.LastAccess, Unverified: e.Unverified,
 	}
-}
-
-// encodedSize is v's JSON length.
-func encodedSize(v any) int {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return 0
-	}
-	return len(raw)
 }

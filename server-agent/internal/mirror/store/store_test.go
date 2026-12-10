@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -973,7 +974,7 @@ func TestStoreMarkVerified(t *testing.T) {
 		t.Fatalf("absent key: %v, want ErrNotFound", err)
 	}
 	// A key recommitted with other content is not marked by the old hash.
-	if _, err := s.Remove("files", "a"); err != nil {
+	if _, _, err := s.Remove("files", "a"); err != nil {
 		t.Fatal(err)
 	}
 	putUnverified(t, s, "files", "a", []byte("replacement"))
@@ -1004,7 +1005,7 @@ func TestStoreRemoveExactKey(t *testing.T) {
 	defer s.Close()
 	put(t, s, "s", "a/b", KindArtifact, []byte("one"), OriginOnDemand)
 	put(t, s, "s", "a/bc", KindArtifact, []byte("two"), OriginOnDemand)
-	if removed, err := s.Remove("s", "a/b"); err != nil || !removed {
+	if removed, _, err := s.Remove("s", "a/b"); err != nil || !removed {
 		t.Fatalf("Remove = %v, %v", removed, err)
 	}
 	if _, ok := s.Lookup("s", "a/b"); ok {
@@ -1016,7 +1017,7 @@ func TestStoreRemoveExactKey(t *testing.T) {
 	if n := s.Usage()["s"].Entries; n != 1 {
 		t.Fatalf("entries = %d, want 1", n)
 	}
-	if removed, err := s.Remove("s", "a/b"); err != nil || removed {
+	if removed, _, err := s.Remove("s", "a/b"); err != nil || removed {
 		t.Fatalf("second Remove = %v, %v", removed, err)
 	}
 }
@@ -1087,9 +1088,16 @@ func TestStoreListPagesAndPrefix(t *testing.T) {
 	if len(es) != 3 || matched != 4 {
 		t.Fatalf("long key: %d entries, matched %d; want 3, 4", len(es), matched)
 	}
-	// The limit is clamped to 200.
-	if es, _, _ = s.List("s", "", "", 100000); len(es) > 200 {
-		t.Fatalf("limit not clamped: %d", len(es))
+	// The limit is clamped to 200 and a negative one means the default.
+	for i := range 300 {
+		put(t, s, "s", fmt.Sprintf("z/%03d", i), KindArtifact, []byte{byte(i), byte(i >> 8)}, OriginOnDemand)
+	}
+	es, next, matched = s.List("s", "z/", "", 100000)
+	if len(es) != 200 || next != "z/199" || matched != 300 {
+		t.Fatalf("limit not clamped: %d next %q matched %d", len(es), next, matched)
+	}
+	if es, _, _ = s.List("s", "z/", "z/150", -5); len(es) != 100 || es[0].Key != "z/151" {
+		t.Fatalf("negative limit: %d first %q", len(es), es[0].Key)
 	}
 }
 

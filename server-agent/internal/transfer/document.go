@@ -380,14 +380,50 @@ const (
 // while they encode within the same bound, else dropped too. cut reports
 // that r was over the bound.
 func BoundPrefillResult(r MirrorPrefillResult) (bounded MirrorPrefillResult, cut bool) {
-	if encodedLen(r.Artifacts) <= MaxPrefillArtifactBytes {
+	if EncodedLen(r.Artifacts) <= MaxPrefillArtifactBytes {
 		return r, false
 	}
 	r.State, r.Code, r.Artifacts = "failed", CodePrefillTooLarge, []MirrorArtifacts{}
-	if encodedLen(r.Entries) > MaxPrefillArtifactBytes {
+	if EncodedLen(r.Entries) > MaxPrefillArtifactBytes {
 		r.Entries = []MirrorPrefillEntryResult{}
 	}
 	return r, true
+}
+
+// BoundCacheListResult cuts r to the longest leading run of entries whose
+// result encodes within MaxCacheListResultBytes and sets Next to the last
+// kept key (to after when not even one entry fits, so the reader resumes
+// where it was). A result within the bound is returned unchanged.
+func BoundCacheListResult(r MirrorCacheListResult, after string) MirrorCacheListResult {
+	return boundCacheListResult(r, after, MaxCacheListResultBytes)
+}
+
+func boundCacheListResult(r MirrorCacheListResult, after string, bound int) MirrorCacheListResult {
+	if EncodedLen(r) <= bound {
+		return r
+	}
+	full, origNext := r.Entries, r.Next
+	cut := func(n int) MirrorCacheListResult {
+		c := r
+		c.Entries, c.Next = full[:n], origNext
+		switch {
+		case n > 0:
+			c.Next = full[n-1].Key
+		case len(full) > 0:
+			c.Next = after
+		}
+		return c
+	}
+	lo, hi := 0, len(full)-1 // the largest count that fits lies in [lo, hi]
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if EncodedLen(cut(mid)) <= bound {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return cut(lo)
 }
 
 // BoundPrefillReport keeps the prefill results of one report, in order,
@@ -402,10 +438,10 @@ func BoundPrefillReport(list []MirrorPrefillResult, budget int) []MirrorPrefillR
 	out := make([]MirrorPrefillResult, 0, len(list))
 	left := budget
 	for i, r := range list {
-		n := encodedLen(r)
+		n := EncodedLen(r)
 		if i > 0 && n > left {
 			r = MirrorPrefillResult{RunID: r.RunID, State: "running", Entries: []MirrorPrefillEntryResult{}, Artifacts: []MirrorArtifacts{}}
-			n = encodedLen(r)
+			n = EncodedLen(r)
 		}
 		left -= n
 		out = append(out, r)
@@ -413,8 +449,8 @@ func BoundPrefillReport(list []MirrorPrefillResult, budget int) []MirrorPrefillR
 	return out
 }
 
-// encodedLen is v's JSON length (the largest int when it cannot be encoded).
-func encodedLen(v any) int {
+// EncodedLen is v's JSON length (the largest int when it cannot be encoded).
+func EncodedLen(v any) int {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return math.MaxInt

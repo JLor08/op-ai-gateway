@@ -316,16 +316,27 @@ func (s *Store) List(source, prefix, after string, limit int) (entries []Entry, 
 	if src == nil {
 		return nil, "", 0
 	}
-	var hits []*Entry
+	// Keep only the limit+1 smallest candidates (sorted insertion into a
+	// bounded window), so a page costs O(matches * log limit), not a sort of
+	// every match.
+	hits := make([]*Entry, 0, limit+1)
 	for key, e := range src.entries {
-		if strings.HasPrefix(key, prefix) {
-			matched++
-			if key > after && len(key) <= maxListKeyBytes {
-				hits = append(hits, e)
-			}
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		matched++
+		if key <= after || len(key) > maxListKeyBytes {
+			continue
+		}
+		i, _ := slices.BinarySearchFunc(hits, key, func(h *Entry, k string) int { return strings.Compare(h.Key, k) })
+		if i > limit {
+			continue
+		}
+		hits = slices.Insert(hits, i, e)
+		if len(hits) > limit+1 {
+			hits = hits[:limit+1]
 		}
 	}
-	slices.SortFunc(hits, func(a, b *Entry) int { return strings.Compare(a.Key, b.Key) })
 	more := len(hits) > limit
 	if more {
 		hits = hits[:limit]
@@ -735,28 +746,28 @@ func (s *Store) MarkVerified(source, key, expectSHA256 string) error {
 }
 
 // Remove deletes exactly one entry (no prefix match) and reports whether it
-// existed.
-func (s *Store) Remove(source, key string) (removed bool, err error) {
+// existed and the size of the entry it removed.
+func (s *Store) Remove(source, key string) (removed bool, size int64, err error) {
 	if !validSource(source) {
-		return false, errInvalidName
+		return false, 0, errInvalidName
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return false, errClosed
+		return false, 0, errClosed
 	}
 	src := s.sources[source]
 	if src == nil || src.entries[key] == nil {
-		return false, nil
+		return false, 0, nil
 	}
 	e := src.entries[key]
 	if err := s.removeEntries(src, []*Entry{e}); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if e.Size > 0 {
 		s.exhausted = false
 	}
-	return true, nil
+	return true, e.Size, nil
 }
 
 // TotalBytes returns the bytes of the stored blobs: each blob once, however
