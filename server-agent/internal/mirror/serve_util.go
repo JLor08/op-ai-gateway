@@ -122,7 +122,8 @@ func resumeRange(r *http.Request, size int64) (int64, bool) {
 }
 
 // serveTailRange answers a resumed download in flight: 416 when start is not
-// below the size, else 206 with the bytes from start, once they arrived.
+// below the size, else 206 with the bytes from start, once they arrived. The
+// download is kept running even when the client leaves while waiting.
 func serveTailRange(w http.ResponseWriter, t *tailStream, start int64) {
 	if start >= t.size {
 		w.Header().Del("Content-Length")
@@ -130,6 +131,11 @@ func serveTailRange(w http.ResponseWriter, t *tailStream, start int64) {
 		http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
+	// The resuming client may be the flight's only reference and may give up
+	// before byte start arrives (a read timeout); the download then still
+	// finishes and commits, so a retry joins further along or hits the
+	// stored blob instead of restarting from byte 0 (as the HEAD above).
+	t.c.keep(t.fl)
 	if err := t.skipTo(start); err != nil {
 		failStream(w, false, err)
 		return

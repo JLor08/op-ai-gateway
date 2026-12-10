@@ -196,3 +196,45 @@ func TestStatusErrorOffBase(t *testing.T) {
 		t.Errorf("meta via a redirect host: %v", err)
 	}
 }
+
+// TestInFlightResumeKeepsTheDownload: a resuming client that is the
+// flight's only reference and gives up before its range start arrived does
+// not cancel the download; it commits, and a retry gets its range from the
+// stored file.
+func TestInFlightResumeKeepsTheDownload(t *testing.T) {
+	data := bytes.Repeat([]byte("klmnopqrst"), 10) // 100 bytes
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	t.Cleanup(func() { _ = pw.CloseWithError(errors.New("test over")) })
+	ctx, cancel := context.WithCancel(context.Background())
+	s, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, done := serveAsync(s, "bytes=60-")
+	if _, err := pw.Write(data[:10]); err != nil {
+		t.Fatal(err)
+	}
+	cancel() // the client's read timeout, before byte 60
+	waitDone(t, done)
+	if rec.Code < 400 {
+		t.Fatalf("the abandoned resume answered %d", rec.Code)
+	}
+	if _, err := pw.Write(data[10:]); err != nil {
+		t.Fatalf("the download was cancelled with its last stream: %v", err)
+	}
+	_ = pw.Close()
+	waitFor(t, "the download to be stored", func() bool {
+		_, ok := e.st.Lookup("pypi", "k")
+		return ok
+	})
+	s2, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec2, done2 := serveAsync(s2, "bytes=60-")
+	waitDone(t, done2)
+	if rec2.Code != http.StatusPartialContent || !bytes.Equal(rec2.Body.Bytes(), data[60:]) {
+		t.Fatalf("retry: %d %v %q", rec2.Code, rec2.Header(), rec2.Body.Bytes())
+	}
+}
