@@ -129,7 +129,7 @@ type MirrorEndpoint struct {
 
 // MirrorRouteSource is one source as a client routes it: Primary marks a
 // profile's default index of its type, and Endpoints are the servers serving
-// it in failover order (empty = served by this server itself).
+// it in failover order (empty = no server serving it is reachable).
 type MirrorRouteSource struct {
 	Name      string           `json:"name"`
 	Type      string           `json:"type"`
