@@ -997,6 +997,18 @@ func TestProfilePrimaryPerDescriptor(t *testing.T) {
 		t.Fatalf("an hf-only profile: %v", err)
 	}
 	wantErr(t, "a primary x source", check(ps("p1", true), ps("x1", true)), ErrMirrorProfilePrimary)
+	// A type the union does not know (no storage server reports it right
+	// now) is not checked: neither a primary flag nor a missing primary is
+	// refused here (a profile write refuses the unknown type itself in
+	// validateMirrorTarget; a source write's recheck keeps the profile).
+	sources["u1"] = routing.MirrorSource{ID: "u1", Name: "u1", Type: "gone"}
+	sources["u2"] = routing.MirrorSource{ID: "u2", Name: "u2", Type: "gone"}
+	if err := check(ps("p1", true), ps("u1", true), ps("u2", true)); err != nil {
+		t.Fatalf("primaries on an unknown type: %v", err)
+	}
+	if err := check(ps("p1", true), ps("u1", false)); err != nil {
+		t.Fatalf("no primary on an unknown type: %v", err)
+	}
 	// The descriptor of 0.30.0 agents: pypi version 1 without the flag.
 	types["pypi"] = normalizeMirrorType(mirrorPypiType(1))
 	if !types["pypi"].Primary {

@@ -25,9 +25,9 @@ const (
 	// uv.
 	mirrorPrefillUVType = "pypi"
 	mirrorHFType        = "huggingface"
-	// mirrorFilesType's prefill entries must lie below one of the profile's
-	// files sources, by the source's mirrorFilesBaseURLField config value.
-	mirrorFilesType         = "files"
+	mirrorFilesType     = "files"
+	// mirrorFilesBaseURLField is the files source config value its entries
+	// must lie below (mirrorFilesEntryCovered).
 	mirrorFilesBaseURLField = "base_url"
 )
 
@@ -36,7 +36,24 @@ const (
 var mirrorPrefillSpecCheckers = map[string]func(spec string) (canonical, reason string){
 	mirrorPrefillUVType: checkPypiPrefillSpec,
 	mirrorHFType:        checkHFPrefillSpec,
-	mirrorFilesType:     checkFilesPrefillSpec,
+	mirrorFilesType: func(spec string) (string, string) {
+		canonical, _, reason := checkFilesPrefillSpec(spec)
+		return canonical, reason
+	},
+}
+
+// mirrorPrefillJSONSpecs are the types whose specs are JSON objects: their
+// spec is compacted (json.Compact) before the printable-text check, so a
+// formatted spec is accepted and stored canonical.
+var mirrorPrefillJSONSpecs = map[string]bool{mirrorHFType: true, mirrorFilesType: true}
+
+// mirrorPrefillCoverage holds, per type whose entries must lie below one of
+// the profile's sources of that type, whether the configs of those sources
+// cover a canonical spec. A type without an entry needs no coverage. A
+// source write that changes the config of such a type's source rechecks the
+// profiles holding it (recheckSourceProfiles).
+var mirrorPrefillCoverage = map[string]func(spec string, configs []map[string]string) bool{
+	mirrorFilesType: mirrorFilesEntryCovered,
 }
 
 // checkPypiPrefillSpec is the pypi line screen (checkMirrorPrefillSpecLine);
@@ -277,24 +294,25 @@ func validMirrorHFPatterns(list []string) bool {
 // optional sha256; url an absolute https URL without userinfo, query or
 // fragment (checkMirrorHTTPSURL) of at most 2048 bytes whose decoded path
 // names a file (mirrorFilesPath); sha256 64 hex digits, stored lower-cased.
-func checkFilesPrefillSpec(spec string) (string, string) {
+// It returns the canonical spec and its url.
+func checkFilesPrefillSpec(spec string) (canonical, fileURL, reason string) {
 	var s mirrorFilesSpec
 	if !decodeMirrorSpecObject(spec, []string{"url", "sha256"}, &s) {
-		return "", "not a JSON object of url and sha256"
+		return "", "", "not a JSON object of url and sha256"
 	}
 	if len(s.URL) > maxMirrorFilesURLBytes || checkMirrorHTTPSURL(s.URL) != nil {
-		return "", "url is not an absolute https URL of at most 2048 bytes without userinfo, query or fragment"
+		return "", "", "url is not an absolute https URL of at most 2048 bytes without userinfo, query or fragment"
 	}
 	if u, err := url.Parse(s.URL); err != nil || !mirrorFilesPath(u.Path) {
-		return "", "url does not name a file (an empty, . or .. segment, a control character or ?)"
+		return "", "", "url does not name a file (an empty, . or .. segment, a control character or ?)"
 	}
 	if s.SHA256 != "" {
 		s.SHA256 = strings.ToLower(s.SHA256)
 		if !mirrorSHA256RE.MatchString(s.SHA256) {
-			return "", "sha256 is not 64 hex digits"
+			return "", "", "sha256 is not 64 hex digits"
 		}
 	}
-	return encodeMirrorSpec(s), ""
+	return encodeMirrorSpec(s), s.URL, ""
 }
 
 var mirrorSHA256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -315,14 +333,20 @@ func mirrorFilesPath(p string) bool {
 	return true
 }
 
-// mirrorFilesSpecURL is the url of a canonical files spec ("" when it has
-// none).
-func mirrorFilesSpecURL(canonical string) string {
-	var s mirrorFilesSpec
-	if json.Unmarshal([]byte(canonical), &s) != nil {
-		return ""
+// mirrorFilesEntryCovered reports whether a files spec's URL lies below the
+// base URL of one of the files source configs (mirrorFilesCovers).
+func mirrorFilesEntryCovered(spec string, configs []map[string]string) bool {
+	_, fileURL, reason := checkFilesPrefillSpec(spec)
+	if reason != "" {
+		return false
 	}
-	return s.URL
+	bases := make([]string, 0, len(configs))
+	for _, cfg := range configs {
+		if base := cfg[mirrorFilesBaseURLField]; base != "" {
+			bases = append(bases, base)
+		}
+	}
+	return mirrorFilesCovers(fileURL, bases)
 }
 
 // mirrorFilesCovers reports whether one of bases covers rawURL the way the

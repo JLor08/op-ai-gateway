@@ -100,22 +100,22 @@ func (adapter) Handler(env mirror.Env) http.Handler {
 			mirror.WriteError(w, mirror.ErrHostNotAllowed)
 		})
 	}
-	h.hosts = map[string]bool{base: true}
-	for _, r := range env.Source.RedirectHosts {
-		h.hosts[normalizeHost(r)] = true
-	}
+	h.base, h.redirect = base, slices.Clone(env.Source.RedirectHosts)
 	h.index = strings.TrimRight(env.Source.Config[env.Source.BaseURLField], "/")
 	return h
 }
 
 type handler struct {
-	env   mirror.Env
-	log   *slog.Logger
-	hosts map[string]bool // base host and redirect hosts, normalized
-	index string          // the index URL without a trailing slash
+	env      mirror.Env
+	log      *slog.Logger
+	base     string   // the index URL's host, normalized
+	redirect []string // the redirect host patterns ("*.<domain>" allowed)
+	index    string   // the index URL without a trailing slash
 }
 
-func (h *handler) allowed(host string) bool { return h.hosts[host] }
+// allowed reports whether a file link may point at host: the fetcher's rule
+// (mirror.HostAllowed), wildcard redirect hosts included.
+func (h *handler) allowed(host string) bool { return mirror.HostAllowed(h.base, h.redirect, host) }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {

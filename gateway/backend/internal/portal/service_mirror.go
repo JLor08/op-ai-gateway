@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -805,10 +806,11 @@ func validateMirrorTarget(target map[string]string, typeOrder []string, types ma
 // of one of the profile's types with a non-blank spec of printable text. A
 // type with a checker (mirrorPrefillSpecCheckers) must pass it and has its
 // canonical spec stored; any other type stores the trimmed spec. Each stored
-// spec is at most 4 KiB and the stored specs total at most 256 KiB. A files
-// entry's URL must also lie below the base URL of one of the profile's files
-// sources (filesBases, mirrorFilesCovers), as the resolver matches it.
-func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string, filesBases []string) ([]routing.MirrorPrefillEntry, error) {
+// spec is at most 4 KiB and the stored specs total at most 256 KiB. An entry
+// of a type with a coverage rule (mirrorPrefillCoverage) must also be covered
+// by the configs of the profile's sources of its type (configs, by type), as
+// the resolver matches it.
+func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string, configs map[string][]map[string]string) ([]routing.MirrorPrefillEntry, error) {
 	if len(in) > maxMirrorPrefillEntries {
 		return nil, fmt.Errorf("%w: more than %d prefill entries", ErrMirrorConfigInvalid, maxMirrorPrefillEntries)
 	}
@@ -822,8 +824,8 @@ func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string, files
 		if err != nil {
 			return nil, err
 		}
-		if e.Type == mirrorFilesType && !mirrorFilesCovers(mirrorFilesSpecURL(spec), filesBases) {
-			return nil, fmt.Errorf("%w: prefill entry %d: no files source of the profile covers the URL", ErrMirrorConfigInvalid, i)
+		if covered, ok := mirrorPrefillCoverage[e.Type]; ok && !covered(spec, configs[e.Type]) {
+			return nil, fmt.Errorf("%w: prefill entry %d: no %s source of the profile covers the URL", ErrMirrorConfigInvalid, i, e.Type)
 		}
 		if total += len(spec); total > maxMirrorPrefillListBytes {
 			// The list travels whole in the resolver's transfer document,
@@ -838,9 +840,18 @@ func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string, files
 // canonicalMirrorPrefillSpec returns the spec to store for entry i: the
 // type's canonical spec (mirrorPrefillSpecCheckers), else the trimmed spec,
 // at most 4 KiB either way. A raw spec longer than the whole list's bound
-// is refused before any parsing.
+// is refused before any parsing. A JSON-typed spec (mirrorPrefillJSONSpecs)
+// is compacted first, so the whitespace of a formatted object passes the
+// printable-text check; a raw control character inside a JSON string is no
+// JSON and stays refused.
 func canonicalMirrorPrefillSpec(i int, e MirrorPrefillEntryDTO) (string, error) {
 	spec := strings.TrimSpace(e.Spec)
+	if mirrorPrefillJSONSpecs[e.Type] && len(spec) <= maxMirrorPrefillListBytes {
+		var b bytes.Buffer
+		if json.Compact(&b, []byte(spec)) == nil {
+			spec = b.String()
+		}
+	}
 	if spec == "" || len(spec) > maxMirrorPrefillListBytes || !utf8.ValidString(spec) || strings.ContainsFunc(spec, unicode.IsControl) {
 		// A control character (a newline above all) could smuggle a
 		// second requirement line or a uv option into the resolver's
@@ -860,21 +871,18 @@ func canonicalMirrorPrefillSpec(i int, e MirrorPrefillEntryDTO) (string, error) 
 	return spec, nil
 }
 
-// mirrorFilesBases are the base URLs of the files sources among links, in
-// profile order (a source whose stored config is unreadable has none).
-func mirrorFilesBases(links []routing.MirrorProfileSource, sources map[string]routing.MirrorSource) []string {
-	var out []string
+// mirrorProfileConfigs are the decoded configs of the sources among links,
+// by type, in profile order (a source whose stored config is unreadable has
+// none), for the prefill coverage rules (mirrorPrefillCoverage).
+func mirrorProfileConfigs(links []routing.MirrorProfileSource, sources map[string]routing.MirrorSource) map[string][]map[string]string {
+	out := map[string][]map[string]string{}
 	for _, ps := range links {
 		src, ok := sources[ps.SourceID]
-		if !ok || src.Type != mirrorFilesType {
+		if !ok {
 			continue
 		}
-		cfg, err := decodeMirrorSourceConfig(src)
-		if err != nil {
-			continue
-		}
-		if base := cfg[mirrorFilesBaseURLField]; base != "" {
-			out = append(out, base)
+		if cfg, err := decodeMirrorSourceConfig(src); err == nil {
+			out[src.Type] = append(out[src.Type], cfg)
 		}
 	}
 	return out
@@ -895,7 +903,7 @@ func validateMirrorProfile(req MirrorProfileRequest, sources map[string]routing.
 	if err != nil {
 		return routing.MirrorProfile{}, err
 	}
-	prefill, err := validateMirrorPrefill(req.Prefill, typeOrder, mirrorFilesBases(links, sources))
+	prefill, err := validateMirrorPrefill(req.Prefill, typeOrder, mirrorProfileConfigs(links, sources))
 	if err != nil {
 		return routing.MirrorProfile{}, err
 	}
@@ -1090,7 +1098,8 @@ func (s *Service) CreateMirrorSource(ctx context.Context, p auth.Token, req Mirr
 // group and type must keep them free of conflicts and primary errors, a
 // changed type must accept their targets and leave their prefill entries of
 // a type the profile still holds, and a changed type or files config must
-// leave their files entries covered (recheckSourceProfiles).
+// leave their files entries covered (recheckSourceProfiles,
+// mirrorPrefillCoverage).
 func (s *Service) UpdateMirrorSource(ctx context.Context, p auth.Token, id string, req MirrorSourceRequest) (MirrorSourceDTO, error) {
 	if !isSystem(p) {
 		return MirrorSourceDTO{}, ErrPrincipalForbidden
@@ -1124,22 +1133,23 @@ func (s *Service) UpdateMirrorSource(ctx context.Context, p auth.Token, id strin
 
 // mirrorSourceChange is what a source write changed that its profiles
 // depend on beyond their source list: its type (the profiles' targets and
-// prefill types), and the config of a files source (the prefill entries'
-// coverage).
-type mirrorSourceChange struct{ typ, filesConfig bool }
+// prefill types), and the config of a source whose type has a prefill
+// coverage rule (mirrorPrefillCoverage).
+type mirrorSourceChange struct{ typ, coverageConfig bool }
 
 func sourceChange(cur, next routing.MirrorSource) mirrorSourceChange {
+	_, covers := mirrorPrefillCoverage[next.Type]
 	return mirrorSourceChange{
-		typ:         cur.Type != next.Type,
-		filesConfig: next.Type == mirrorFilesType && cur.ConfigJSON != next.ConfigJSON,
+		typ:            cur.Type != next.Type,
+		coverageConfig: covers && cur.ConfigJSON != next.ConfigJSON,
 	}
 }
 
 // recheckSourceProfiles checks the profiles that hold source id again with
 // the source's new state in next. A changed type must also leave each
-// profile's target valid for its types; a changed type or files config must
-// leave its prefill entries valid (of a type it still holds, files entries
-// covered by its files sources).
+// profile's target valid for its types; a changed type or coverage config
+// must leave its prefill entries valid (of a type it still holds, covered by
+// its sources of their type).
 func recheckSourceProfiles(profiles []routing.MirrorProfile, next map[string]routing.MirrorSource, id string, change mirrorSourceChange, types map[string]MirrorTypeDTO) error {
 	for _, prof := range profiles {
 		if !slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == id }) {
@@ -1163,8 +1173,8 @@ func recheckSourceProfile(prof routing.MirrorProfile, next map[string]routing.Mi
 			return err
 		}
 	}
-	if change.typ || change.filesConfig {
-		_, err = validateMirrorPrefill(profilePrefillDTOs(prof), typeOrder, mirrorFilesBases(prof.Sources, next))
+	if change.typ || change.coverageConfig {
+		_, err = validateMirrorPrefill(profilePrefillDTOs(prof), typeOrder, mirrorProfileConfigs(prof.Sources, next))
 	}
 	return err
 }

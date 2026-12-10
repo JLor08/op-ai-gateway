@@ -1777,6 +1777,17 @@ func TestRunningArtifactGrowthIsProgress(t *testing.T) {
 	if third := progressAt(); !third.Equal(second) {
 		t.Fatalf("5 paths again: progress moved to %v from %v", third, second)
 	}
+	// The resolver restarted the run and counts from scratch: a drop is no
+	// progress, but the next rise above the new count is (not only one past
+	// the old maximum).
+	m.report(t, m.st.ID, running(1))
+	if got := progressAt(); !got.Equal(second) {
+		t.Fatalf("1 path after 5: progress moved to %v", got)
+	}
+	m.report(t, m.st.ID, running(2))
+	if got := progressAt(); !got.After(second) {
+		t.Fatalf("2 paths after a drop to 1: progress %v, was %v", got, second)
+	}
 	// Ending the run forgets its count.
 	m.report(t, m.st.ID, AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{RunID: run.ID, State: "failed", Code: "mirror.prefill_failed", Entries: []AgentMirrorPrefillEntryResult{}}}})
 	m.svc.mirror.prefillMu.Lock()

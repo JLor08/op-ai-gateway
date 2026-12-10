@@ -126,10 +126,7 @@ func (f *Fetcher) Get(ctx context.Context, src Source, rawURL string, h http.Hea
 		return nil, err
 	}
 	st := &fetchState{src: src, base: base}
-	st.allowed = func(host string) bool {
-		host = normalizeHost(host)
-		return host == base || slices.ContainsFunc(src.RedirectHosts, func(r string) bool { return redirectHostMatches(normalizeHost(r), host) })
-	}
+	st.allowed = func(host string) bool { return HostAllowed(base, src.RedirectHosts, host) }
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "https" || !st.allowed(u.Host) {
 		f.refused(src, u)
@@ -162,11 +159,22 @@ func offBase(resp *http.Response, base string) bool {
 	return resp.Request != nil && resp.Request.URL != nil && normalizeHost(resp.Request.URL.Host) != base
 }
 
-// redirectHostMatches reports whether the allowed host pattern matches host
+// HostAllowed reports whether host is a source's normalized base host or
+// matches one of its redirect host patterns (RedirectHostMatches). host and
+// the patterns are normalized here; base must be already (Source.BaseHost).
+// The fetcher and every adapter that rewrites or serves links to other hosts
+// share this rule, so a host the fetcher would follow is never refused by an
+// adapter, nor the other way round.
+func HostAllowed(base string, redirectHosts []string, host string) bool {
+	host = normalizeHost(host)
+	return host == base || slices.ContainsFunc(redirectHosts, func(r string) bool { return RedirectHostMatches(normalizeHost(r), host) })
+}
+
+// RedirectHostMatches reports whether the allowed host pattern matches host
 // (both normalized). A pattern "*.d" matches "x.d" with one or more labels
 // before ".d", never "d" itself, and only when d has at least two labels
 // (so "*.co" matches nothing); any other pattern matches exactly.
-func redirectHostMatches(pattern, host string) bool {
+func RedirectHostMatches(pattern, host string) bool {
 	domain, wild := strings.CutPrefix(pattern, "*.")
 	if !wild {
 		return pattern == host

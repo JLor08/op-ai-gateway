@@ -623,22 +623,23 @@ func (s *Service) ingestPrefillResult(ctx context.Context, in *mirrorDocInputs, 
 // ingestRunningPrefill records a running report's progress: progressed (its
 // results or state changed) or an artifact path count above the run's last
 // seen one (a long Hugging Face entry reports files, not results, for
-// hours). The count is remembered once the progress is stored. Called with
-// prefillMu held.
+// hours). The count is remembered whenever it changes, a drop included (a
+// resolver that restarted the run counts from scratch, and its next rise is
+// progress); a rise only once its progress is stored. Called with prefillMu
+// held.
 func (s *Service) ingestRunningPrefill(ctx context.Context, run *routing.MirrorPrefillRun, artifacts []AgentMirrorArtifacts, progressed bool, now time.Time) error {
 	paths := 0
 	for _, a := range artifacts {
 		paths += len(a.Paths)
 	}
-	grew := paths > s.mirror.prefillPaths[run.ID]
-	if !progressed && !grew {
-		return nil
+	last, seen := s.mirror.prefillPaths[run.ID]
+	if grew := paths > last; progressed || grew {
+		run.ProgressAt = &now
+		if err := s.routes.UpdateMirrorPrefillRun(ctx, *run); err != nil {
+			return err
+		}
 	}
-	run.ProgressAt = &now
-	if err := s.routes.UpdateMirrorPrefillRun(ctx, *run); err != nil {
-		return err
-	}
-	if grew {
+	if !seen || paths != last {
 		if s.mirror.prefillPaths == nil {
 			s.mirror.prefillPaths = map[string]int{}
 		}

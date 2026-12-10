@@ -76,15 +76,15 @@ func TestHFPrefillSpec(t *testing.T) {
 func TestFilesPrefillSpec(t *testing.T) {
 	url := "https://github.com/o/r/releases/download/v1/x"
 	sha := strings.Repeat("AB", 32)
-	got, reason := checkFilesPrefillSpec(`{"url":"` + url + `","sha256":"` + sha + `"}`)
-	if want := `{"url":"` + url + `","sha256":"` + strings.ToLower(sha) + `"}`; reason != "" || got != want {
-		t.Fatalf("canonical = %q (%q), want %q", got, reason, want)
+	got, gotURL, reason := checkFilesPrefillSpec(`{"url":"` + url + `","sha256":"` + sha + `"}`)
+	if want := `{"url":"` + url + `","sha256":"` + strings.ToLower(sha) + `"}`; reason != "" || got != want || gotURL != url {
+		t.Fatalf("canonical = %q, url %q (%q), want %q", got, gotURL, reason, want)
 	}
-	if got, reason := checkFilesPrefillSpec(`{"sha256":"","url":"` + url + `"}`); reason != "" || got != `{"url":"`+url+`"}` {
+	if got, _, reason := checkFilesPrefillSpec(`{"sha256":"","url":"` + url + `"}`); reason != "" || got != `{"url":"`+url+`"}` {
 		t.Fatalf("without a hash = %q (%q)", got, reason)
 	}
 	long := "https://github.com/" + strings.Repeat("a", 2048-len("https://github.com/"))
-	if _, reason := checkFilesPrefillSpec(`{"url":"` + long + `"}`); reason != "" {
+	if _, _, reason := checkFilesPrefillSpec(`{"url":"` + long + `"}`); reason != "" {
 		t.Fatalf("a 2048-byte URL refused: %s", reason)
 	}
 	for what, spec := range map[string]string{
@@ -109,7 +109,7 @@ func TestFilesPrefillSpec(t *testing.T) {
 		"unknown key":     `{"url":"` + url + `","size":1}`,
 		"not JSON":        url,
 	} {
-		if got, reason := checkFilesPrefillSpec(spec); reason == "" {
+		if got, _, reason := checkFilesPrefillSpec(spec); reason == "" {
 			t.Errorf("%s: accepted as %q", what, got)
 		}
 	}
@@ -179,4 +179,31 @@ func TestPrefillSpecCapAppliesToCanonical(t *testing.T) {
 	}
 	_, err = validateMirrorPrefill([]MirrorPrefillEntryDTO{{Type: "x", Spec: generic + "g"}}, []string{"x"}, nil)
 	wantErr(t, "generic over the cap", err, ErrMirrorConfigInvalid)
+}
+
+// TestPrefillJSONSpecsMayBeFormatted: a huggingface or files spec may arrive
+// formatted over several lines; it is compacted before the printable-text
+// check and stored canonical. A pypi spec with a newline is still refused
+// (a second requirement line).
+func TestPrefillJSONSpecsMayBeFormatted(t *testing.T) {
+	hf := "{\n  \"include\": [\n    \"*.json\"\n  ],\n\t\"repo\": \"org/m\"\n}\n"
+	files := "{\r\n  \"url\": \"https://github.com/o/r/x\",\r\n  \"sha256\": \"" + strings.Repeat("A", 64) + "\"\r\n}"
+	configs := map[string][]map[string]string{"files": {{"base_url": "https://github.com"}}}
+	out, err := validateMirrorPrefill([]MirrorPrefillEntryDTO{{Type: "huggingface", Spec: hf}, {Type: "files", Spec: files}}, []string{"huggingface", "files"}, configs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"repo":"org/m","repo_type":"model","revision":"main","include":["*.json"],"exclude":[]}`; out[0].Spec != want {
+		t.Fatalf("hf = %q, want %q", out[0].Spec, want)
+	}
+	if want := `{"url":"https://github.com/o/r/x","sha256":"` + strings.Repeat("a", 64) + `"}`; out[1].Spec != want {
+		t.Fatalf("files = %q, want %q", out[1].Spec, want)
+	}
+	// A raw control character inside a JSON string is not JSON: refused.
+	_, err = validateMirrorPrefill([]MirrorPrefillEntryDTO{{Type: "huggingface", Spec: "{\"repo\":\"org/m\",\"include\":[\"a\nb\"]}"}}, []string{"huggingface"}, nil)
+	wantErr(t, "a newline inside a pattern", err, ErrMirrorConfigInvalid)
+	for _, spec := range []string{"torch==2.8.0\nnumpy", "torch==2.8.0\n--index-url https://evil.test/simple"} {
+		_, err = validateMirrorPrefill([]MirrorPrefillEntryDTO{{Type: "pypi", Spec: spec}}, []string{"pypi"}, nil)
+		wantErr(t, "a pypi spec with a newline", err, ErrMirrorConfigInvalid)
+	}
 }
