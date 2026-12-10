@@ -3368,8 +3368,12 @@ paths:
       summary: Storage mirror source types the storage servers report
       description: >
         Answers {"data": [{type, adapter_version, tool, config_fields,
-        target_fields, presets}]}, the highest adapter_version per type over the
-        storage servers' mirror capability blocks. System scope or a manager of
+        target_fields, presets, primary, unverified}]}, the highest
+        adapter_version per type over the storage servers' mirror capability
+        blocks. primary (omitted when false) marks a type whose profile sources
+        need exactly one primary; unverified (omitted when false) a type that
+        may store files without a published hash (files only). A pypi
+        descriptor of adapter version 1 reads as primary. System scope or a manager of
         at least one storage server (403 portal.principal_forbidden otherwise).
         See storage-mirror.md.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
@@ -3461,8 +3465,16 @@ paths:
       summary: Create a storage mirror profile
       description: >
         Body {name, target, sources [{source_id, primary}], prefill [{type,
-        spec}]} (at most 500 prefill entries, 4 KiB per spec, 256 KiB in all).
-        Answers 201 with the profile. System scope only (403
+        spec}]} (at most 500 prefill entries, 4 KiB per stored spec, 256 KiB in
+        all). Exactly one primary source per type whose descriptor sets
+        primary. A pypi spec is one requirement line; a huggingface spec the
+        JSON object {repo, repo_type, revision, include, exclude} (repo_type
+        model or dataset, default model; revision default main; 1 to 32
+        include and at most 32 exclude patterns of 1 to 200 bytes); a files
+        spec {url, sha256} (an absolute https URL of at most 2048 bytes without
+        userinfo, query or fragment, below the base_url of one of the
+        profile's files sources; sha256 optional, 64 hex digits). JSON specs
+        are stored as canonical compact JSON. Answers 201 with the profile. System scope only (403
         portal.principal_forbidden). 400 mirror.name_invalid,
         mirror.config_invalid (also an unknown source), mirror.profile_conflict,
         mirror.profile_primary, mirror.profile_target_invalid; 409
@@ -3595,11 +3607,12 @@ paths:
       tags: [portal]
       summary: Delete cached mirror entries of a storage server
       description: >
-        Body {source, prefix} (a valid source name, served or not; a prefix of
-        at most 1024 bytes of printable UTF-8, empty for the whole source).
-        Answers 202 with the delete {id, server_id, source, prefix, state,
-        entries, bytes, created_at, finished_at}: the agent removes the entries
-        later and reports them. Needs the storage manage right (403
+        Body {source, prefix, exact} (a valid source name, served or not; a
+        prefix of at most 1024 bytes of printable UTF-8, empty for the whole
+        source; exact true deletes only the one entry whose key is prefix, and
+        needs a non-empty prefix). Answers 202 with the delete {id, server_id,
+        source, prefix, exact, state, entries, bytes, created_at,
+        finished_at}: the agent removes the entries later and reports them. Needs the storage manage right (403
         storage.manage_forbidden for a viewer). 400 mirror.config_invalid also
         when the agent lacks mirror_serve or the server serves no source; 404
         server.not_found.
@@ -3610,6 +3623,56 @@ paths:
         '400': { $ref: '#/components/responses/MirrorError' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/storage-servers/{id}/mirror/cache-listings:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Ask a storage server to list its mirror cache
+      description: >
+        Body {source, prefix, after, limit}: the entries of a source (served or
+        not) whose key starts with prefix and sorts after the cursor after, at
+        most limit (1 to 200, 0 = 100). Answers 202 with a pending listing {id,
+        state, source, prefix, after, next, error_code, matched, entries}; the
+        agent answers through its transfer document and the caller polls the
+        listing. Viewers and managers of the storage server. 400
+        mirror.config_invalid (an invalid source name, a prefix or cursor over
+        1024 bytes or not printable text, a limit out of range, an agent that
+        lacks mirror_serve or a server that serves no source), 404
+        server.not_found, 409 mirror.cache_list_unsupported (an agent not known
+        to declare mirror_cache_list), 429 mirror.cache_list_limit (two
+        requests of the server pending, or no room among the cached listings).
+        Cache-Control: no-store. See storage-mirror.md.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '202': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/MirrorError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '429': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/storage-servers/{id}/mirror/cache-listings/{listing}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: listing, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: A mirror cache listing of a storage server
+      description: >
+        Answers the listing: state pending, ready (entries [{key, size, kind
+        (artifact or meta), origin (on_demand, prefill or sync), fetched_at,
+        last_access, unverified}], next, empty on the last page, and matched,
+        every matching entry) or failed (error_code, such as
+        mirror.bad_response). A listing stays readable for 2 minutes. Viewers
+        and managers of the storage server. 404 server.not_found, or
+        mirror.cache_list_expired for an unknown or expired listing or one of
+        another server. Cache-Control: no-store.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/MirrorError' }
         '500': { $ref: '#/components/responses/MirrorError' }
   /api/portal/servers/{id}/mirror:
     parameters:
@@ -6458,7 +6521,9 @@ paths:
         credential_env}], keys [{key_sha256, kind, server_id, sources}],
         peer_key, prefill [{run_id, target, sources, entries [{index, type,
         spec}]}], fills [{run_id, source, paths, holder}], cache_deletes [{id,
-        source, prefix}]}, and a server that declared mirror_client gets mirror
+        source, prefix, exact}], cache_lists [{id, source, prefix, after,
+        limit}]} (a prefill run's sources also carry each source's config),
+        and a server that declared mirror_client gets mirror
         {read_key, container_access, sources [{name, type, primary, endpoints
         [{server_id, host, port, tls, server_name}]}]}; see storage-mirror.md.
       security: [{ agentToken: [] }]
@@ -6486,9 +6551,12 @@ paths:
         the storage mirror's part mirror {prefill [{run_id, state, code,
         entries [{index, state, code, message}], artifacts [{source,
         holder_server_id, paths}]}], fills [{run_id, source, state, done,
-        failed, code}], cache_deletes [{id, state, entries, bytes}]}; a part
-        beyond its bounds (64 runs, 256 fills, 64 deletes, 500 entries or 256
-        artifact groups per run) is dropped alone. Answers
+        failed, code}], cache_deletes [{id, state, entries, bytes}],
+        cache_lists [{id, state, code, entries [{key, size, kind, origin,
+        fetched_at, last_access, unverified}], next, matched}]}; a part beyond
+        its bounds (64 runs, 256 fills, 64 deletes, 500 entries or 256
+        artifact groups per run, 2 cache list results of at most 200 entries,
+        a key or next over 1024 bytes) is dropped alone. Answers
         {"accepted":true,"server_id":"..."}. Cache-Control: no-store.
       security: [{ agentToken: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }

@@ -654,7 +654,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -714,7 +714,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -883,7 +883,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1095,7 +1095,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1310,7 +1310,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-133-migrations),
+[§4](reference/data-model.md#4-migration-history-134-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1536,7 +1536,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-133-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-134-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1683,7 +1683,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-133-migrations),
+[§4](reference/data-model.md#4-migration-history-134-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3654,7 +3654,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-133-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-134-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3894,7 +3894,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-133-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-134-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4926,7 +4926,7 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
@@ -5054,7 +5054,7 @@ decisions with different authority.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
@@ -5201,7 +5201,7 @@ opt-in and owner-credentialed).
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-133-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-134-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7715,7 +7715,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-133-migrations),
+[Data Model](reference/data-model.md#4-migration-history-134-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7938,7 +7938,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-133-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-134-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8079,7 +8079,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-133-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-134-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8343,7 +8343,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-133-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-134-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12215,7 +12215,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13696,7 +13696,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-133-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-134-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13745,7 +13745,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-133-migrations).
+  [Data model](reference/data-model.md#4-migration-history-134-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14472,7 +14472,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-133-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-134-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14559,7 +14559,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-133-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-134-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14658,7 +14658,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-133-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-134-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14791,7 +14791,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14855,7 +14855,7 @@ counter) but no per-request cost, and the gateway sees only its own share of the
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations).
 
 ## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
 
@@ -14973,7 +14973,7 @@ value would refuse on a figure that may itself be off.
 [Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
 and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
 [HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations).
 
 ## ADR-128 — Comparison cost is priced at read time on the server, with the API cache split simulated per conversation chain
 
@@ -15082,7 +15082,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-133-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-134-migrations).
 
 ## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
 
@@ -15114,7 +15114,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels),
-[Data Model](reference/data-model.md#4-migration-history-133-migrations),
+[Data Model](reference/data-model.md#4-migration-history-134-migrations),
 [Building Block View](05-building-block-view.md),
 [Risks & Technical Debt](11-risks-and-technical-debt.md).
 
@@ -15192,7 +15192,7 @@ flag for everything would let an AI-server co-manager reach storage hosts.
 **Decision:**
 
 - **A role list on the server.** `ai_servers.roles` (`text not null default 'ai'`,
-  [migration 126](reference/data-model.md#4-migration-history-133-migrations)) holds
+  [migration 126](reference/data-model.md#4-migration-history-134-migrations)) holds
   a comma-joined subset of `ai`, `storage` in canonical order, at least one. Existing
   rows read as `ai`. Only `CreateAIServer` and the narrow `UpdateServerRoles` write
   it; the full-row `UpdateAIServer` never does, so no other edit can change it.
@@ -15229,7 +15229,7 @@ the server but cannot reconfigure it. Code that needs the role set must read
 
 → [Storage Servers §1-2](cross-cutting/storage-servers.md#1-server-roles),
 [Security, Authentication & Authorization §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-133-migrations),
+[Data Model](reference/data-model.md#4-migration-history-134-migrations),
 [HTTP API Surface](reference/api-surface.md).
 
 ## ADR-132 — Storage-access provisions are a separate set and never grant routing
@@ -15886,8 +15886,128 @@ server's address or certificate reaches AI servers only at their next poll. The 
 assumes the non-mirror part of a report stays under about 380 KiB of the 1 MiB frame. Phase 1 is
 `pypi` only, and `mirror-setup` refuses the later phases' flags.
 
+**Amended by [ADR-141](#adr-141--hugging-face-and-plain-files-join-the-storage-mirror-the-mirror-answers-hugging-face-resolve-itself-files-may-be-stored-unverified-only-through-a-descriptor-gated-core-path-and-the-cache-browser-is-a-requestresult-pair-of-the-transfer-document)
+(Hugging Face and plain files).** The decision above holds for `pypi` and `huggingface`. A
+`files` source is the one type whose descriptor lets it store a file without a published hash,
+marked unverified; the primary type is a descriptor flag rather than `pypi` by name; and the
+gateway keeps per-type prefill and setup rules with a generic fallback.
+
 → [Storage Mirror](cross-cutting/storage-mirror.md),
 [Storage Servers §24](cross-cutting/storage-servers.md#24-storage-mirror),
 [Networking §14](cross-cutting/networking-mesh.md#14-storage-mirror-policies-op-gw-mirror),
 [Agent-Managed Model Runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Security](cross-cutting/security-auth-rbac.md#storage-mirror-rights-threats-and-defences).
+
+## ADR-141 — Hugging Face and plain files join the storage mirror: the mirror answers Hugging Face resolve itself, files may be stored unverified only through a descriptor-gated core path, and the cache browser is a request/result pair of the transfer document
+
+**Context:** The storage mirror of
+[ADR-140](#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command)
+served pypi only. AI servers also download models from the Hugging Face Hub and release assets
+from plain URLs, and both break offline. Two facts of those upstreams do not fit ADR-140's
+model. huggingface.co answers a file download with a redirect (a relative one to its resolve
+cache for small files, one to a regional CDN host below `hf.co` for LFS files), and a tree entry
+may carry a `xetHash` with which `huggingface_hub` downloads over Xet storage directly; a client
+that follows either leaves the mirror. And a plain file download publishes no hash at all, while
+ADR-140 refuses every file whose hash is not published. Administrators also had no way to see
+what a storage server's cache holds.
+
+**Decision:**
+
+- **The mirror answers Hugging Face `resolve` itself and never redirects the client.** `HEAD`
+  and `GET` of `[datasets/]<repo>/resolve/<rev>/<path>` are answered `200` with `X-Repo-Commit`,
+  `ETag`, `X-Linked-Etag` and `X-Linked-Size`, never a `Location`; the fetcher follows the hub's
+  redirects within the allowlist, and `HEAD` never fetches the file. A file's hash comes from the
+  tree page of its parent directory at the commit (`lfs.oid` for LFS files, the git blob id
+  `oid` otherwise, both checked with the size), because the tree API answers a file path `404`
+  and `paths-info` is a `POST` the mirror does not carry.
+- **`xetHash` is stripped from stored tree pages** and the client environment sets
+  `HF_HUB_DISABLE_XET=1`. This deviates from the rule that a rewrite keeps every hash as
+  published: `xetHash` is a Xet content address that would let a client bypass the mirror, not a
+  hash the client verifies in non-Xet mode; `oid` and `lfs.oid` stay as published.
+- **`X-OP-Mirror-Base`.** `huggingface_hub` follows a tree page's `Link` verbatim, so the forwarder
+  sets `X-OP-Mirror-Base: http://<Host>/<source>/` (always its own value) and the internal prefill
+  endpoint its own base; the adapter validates it and writes an absolute `Link` below it, else a
+  query-only relative one. The header never travels to a peer: the token of the internal endpoint
+  stays local, and a peer's relative `Link` resolves against the resolver's request URL.
+- **Wildcard redirect hosts `*.<domain>`** (a domain of at least two labels, matching one or more
+  labels before it, never the domain itself), in the agent's fetcher and file-link check and in
+  the gateway's validation, because the hub's CDN hosts differ by region.
+- **Files may be stored unverified only through a descriptor-gated core path.** A type descriptor
+  gains `unverified` (only `files` sets it); the agent copies it into the source, the cache's
+  unverified entry point refuses any source without it, and its checked entry points refuse an
+  empty hash on every source, so `pypi` and `huggingface` cannot reach the unverified path by
+  construction. An unverified entry is marked in the store and on every answer
+  (`X-OP-Mirror-SHA256`, `X-OP-Mirror-Unverified: 1`). A prefill entry's SHA-256 is the authority:
+  sent as `X-OP-Mirror-Expect-SHA256` with prefill origin only, it verifies the file, and a stored
+  entry with another hash is removed and fetched again, once. A files request with a query, or
+  whose path contains `?`, is refused, and a source's `mutable_paths` refuses moving pointers.
+- **A descriptor flag `primary`** replaces the gateway's and the portal's hard-coded "pypi is the
+  primary type": a profile holding sources of such a type names exactly one primary. `pypi`
+  (adapter version 2), `huggingface` and `files` set it; a version-1 pypi descriptor is read as
+  primary.
+- **Per-type rules stay in the gateway and portal, with a generic fallback.** The prefill spec
+  checks (the pypi line screen, the canonical JSON of `huggingface` and `files` specs), the files
+  coverage rule (an entry must lie below a profile files source's `base_url`) and the setup
+  command's `--hf`/`--no-pypi` are registries keyed by type; a type without an entry gets the
+  generic rule (a bounded line of printable text, no coverage, no setup flag). This extends
+  ADR-140's pypi exception to "types are agent adapters": a descriptor schema for prefill specs
+  would cost a phase of its own, and the files coverage check is not expressible generically.
+- **System setup for Hugging Face.** `mirror-setup --hf NAME` (with `--system-tools`) appends a
+  marked block with `HF_ENDPOINT` and `HF_HUB_DISABLE_XET` to `/etc/environment`, journaled before
+  the backup copy and replaced atomically, and leaves an operator's own setting or a symlinked file
+  alone with a warning; `--no-pypi` serves a profile without pypi. A changed Hugging Face primary
+  marks a system-tools setup outdated, like a changed pypi primary, since `/etc/environment` names
+  the source. A target's binary reports the flags it supports, and the portal emits only those;
+  WSL helpers that lack the feature `mirror_env_hf` get the pypi environment only, because an older
+  helper refuses unknown names.
+- **Prefill and fills for both types.** A `huggingface` entry is read from the type's primary
+  source: the revision's commit, the recursive listing page by page, every file the
+  `include`/`exclude` patterns select; it reports the revision document, the listing pages and the
+  files, and progress after each file, and a running report whose path count grew is progress, so
+  a long entry does not stall. A `files` entry is one `GET` below the source whose `base_url`
+  covers it; prefill runs carry each source's `config` for that match. A fill path may carry a
+  query (a tree page key), and a stored metadata document is taken from the holder again. A peer
+  answer of a files entry states its SHA-256 and mark, which a fill verifies and copies. ADR-140's
+  per-run bounds (20 000 paths, 512 KiB of encoded artifacts) stay, which is about 5 000 Hugging
+  Face files per run.
+- **The cache browser is a request/result pair of the transfer document.** The gateway puts list
+  requests into `storage.mirror.cache_lists` (at most two pending per storage server, outside the
+  work budget), the agent answers each from its store index in the report's `mirror.cache_lists`
+  (at most two results of at most 64 KiB held, the report's prefill budget shrinking by their
+  size), and the gateway keeps requests and answers in memory for 2 minutes while the portal polls,
+  the pattern of the Hugging Face listings. A row's delete is an **exact** cache delete
+  (`exact: true`, one key), persisted by migration 134 (`mirror_cache_deletes.exact`) because a
+  delete can wait in the document until the agent acts on it. The agent declares
+  `mirror_cache_list` with `mirror_serve`.
+- **One agent bump**, `0.30.0 → 0.31.0`, for the two types, the integrity paths and the
+  `mirror_cache_list` feature.
+
+**Rejected:**
+
+- **Passing the hub's CDN redirects to the client:** the client would download from the CDN, not
+  the mirror, and fail offline.
+- **Refusing every file without a published hash:** release assets and similar downloads could
+  never be mirrored; the descriptor gate keeps the exception to the one type that needs it.
+- **A new WebSocket frame pair for the cache browser:** a second channel next to the transfer
+  document; the runtime-log watch frame is a stream, not a request and answer; the full index in
+  the capability report is unbounded.
+- **The gateway reading the storage listener:** the gateway is not on the data path and has
+  neither a mesh path nor a key for it.
+
+**Consequence:** The trust model gains one stated exception: a `files` file fetched on demand is
+served unverified, marked as such, until a prefill entry names its hash; everything else is still
+checked against a published hash. The Hugging Face `X-Error-Message` is the one upstream text that
+reaches a client's answer (bounded to 256 printable ASCII bytes, never logged or reported), so the
+hub's gated and not-found reasons reach the user. `paths-info`, Spaces, the replay of revisions
+with `/` by fills, files with a query, and relative `Link`s without the base header are not
+covered. A larger Hugging Face repository needs narrower patterns over several profiles. Delete
+feedback in the portal is a queued delete and one re-list, since no route reads a delete's state.
+The gateway sends `exact` to any agent with `mirror_serve`, and an agent older than 0.31.0 reads
+an exact delete as a prefix delete; the portal sends exact deletes only from the cache browser,
+which needs `mirror_cache_list`.
+
+→ [Storage Mirror](cross-cutting/storage-mirror.md),
+[Storage Mirror §3.6](cross-cutting/storage-mirror.md#36-the-huggingface-adapter),
+[Storage Mirror §3.7](cross-cutting/storage-mirror.md#37-the-files-adapter),
+[Storage Mirror §12](cross-cutting/storage-mirror.md#12-rights-and-the-portal),
+[Agent-Managed Model Runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).

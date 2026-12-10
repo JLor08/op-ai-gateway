@@ -56,7 +56,7 @@ flowchart TD
 - [Licensing & Third-Party Notices](cross-cutting/licensing.md)
 - [Configuration](cross-cutting/configuration.md)
 - [Storage Servers (roles, rights, catalog, transfer document, uploads, Hugging Face import, copy jobs, install ledger, installed binaries and packages, drift)](cross-cutting/storage-servers.md)
-- [Storage Mirror (pull-through package cache on storage servers, keys, forwarder, client configuration, prefill, `mirror-setup`)](cross-cutting/storage-mirror.md)
+- [Storage Mirror (pull-through cache for pypi, Hugging Face and plain files on storage servers, keys, forwarder, client configuration, prefill, `mirror-setup`, cache browser)](cross-cutting/storage-mirror.md)
 - [Architecture Tests](cross-cutting/architecture-tests.md)
 - [Development Tooling & Quality Gates](cross-cutting/development-and-quality.md)
 

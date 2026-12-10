@@ -3628,7 +3628,11 @@ With the mirror client on ([Storage Mirror §7](storage-mirror.md#7-wsl-distros)
 Windows agent configures pip and uv inside each distro its `install_wsl_roots` name through the
 same install helper: `install-helper version` lists the helper's `features`, and only a helper
 listing `mirror_env` and `mirror_config` is used for the mirror (otherwise the distro's config
-state is `helper_outdated` and its install scripts and specs get no mirror environment).
+state is `helper_outdated` and its install scripts and specs get no mirror environment). A helper
+that also lists `mirror_env_hf` takes the Hugging Face and files variables and the `mirror-setup`
+flags `--hf` and `--no-pypi`; one without it gets the pypi variables only, for install scripts
+and runtime starts in that distro alike, and its setup row reports no flags
+([Storage Mirror §6](storage-mirror.md#6-client-configuration)).
 `install-helper mirror-config` writes the marker-owned `pip.conf` and `uv.toml` under the
 running user's `$HOME` (`runtime_wsl_user`), or removes the owned ones, and answers each file's
 state plus the distro's `mirror-setup` state. A distro that only runtime specs use, with no
@@ -3685,7 +3689,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) are not counted. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-133-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-134-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -6429,7 +6433,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-eight
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-nine
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6438,8 +6442,8 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_role_eviction`, `runtime_stop`, `runtime_exec_wsl`, `realtime_proxy`,
 `runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
 `rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target`,
-`runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve` and
-`mirror_client`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve`,
+`mirror_client` and `mirror_cache_list`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).
@@ -6495,7 +6499,8 @@ ignored on both sides. One flag per **shipped** capability, not per plan: today
 all `Since: "0.28.0"`, and `install_scripts` and `install_wsl_targets`
 ([Storage Servers §20](storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)),
 both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
-([Storage Mirror](storage-mirror.md#11-documents-reports-and-budgets)), both `Since: "0.30.0"`
+([Storage Mirror](storage-mirror.md#11-documents-reports-and-budgets)), both `Since: "0.30.0"`, and
+`mirror_cache_list` ([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)), `Since: "0.31.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -6560,6 +6565,15 @@ feature pushes the agent's document, and a flip of `mirror_serve` also publishes
 the AI servers routing to it. The **gateway's** `storage_mirror` says it derives the mirror
 sections and ingests the report's `mirror` part; without it the agent applies no mirror section,
 so an older gateway never has keys or work applied.
+
+The **agent's** `mirror_cache_list` says this storage server answers the cache list requests of
+its document (`storage.mirror.cache_lists`, answered in the report's `mirror.cache_lists`) and
+deletes one exact entry (a cache delete with `exact`). It is declared with `mirror_serve`, only
+while `mirror_dir` is set. The gateway reads it as positive evidence: it accepts a cache listing
+request only for an agent known to declare it (`409 mirror.cache_list_unsupported` otherwise), so
+an older agent is never handed a list
+([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)). The gateway does not check it
+before sending an exact delete.
 
 `realtime_proxy` ([ADR-104](../09-architecture-decisions.md#adr-104--v1realtime-a-websocket-relayed-through-a-new-agent-realtimemodel-route-that-holds-the-spec-admitted-for-the-session-meters-one-usage-row-and-is-served-only-by-an-agent-that-declared-realtime_proxy)) is, like `fullduplex_proxy`, on the **agent's list
 only**: the agent gates nothing on it (the route is there or not), and the gateway reads it as positive
@@ -7526,6 +7540,20 @@ subcommand and the install helper the `mirror-config` command and the `mirror_en
 `mirror_client` off (the defaults) nothing is served, forwarded or written; install scripts get
 the same empty mirror variables as before. The gateway reads the features as positive evidence
 and the agent waits for `storage_mirror`, so no upgrade order is needed.
+
+**`0.30.0` → `0.31.0` (storage mirror phase 2) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `mirror_cache_list` (§7, declared with `mirror_serve`); the storage mirror
+gained the `huggingface` and `files` adapters, the `primary` and `unverified` descriptor flags
+(pypi's adapter version is now 2), unverified store entries and git-blob checks; the transfer
+document gained `storage.mirror.cache_lists`, the cache delete's `exact` and a prefill route
+source's `config`, and the report the `mirror.cache_lists` part; the mirror environment gained
+`OP_MIRROR_HUGGINGFACE_URL`, `OP_MIRROR_FILES_URL`, `HF_ENDPOINT` and `HF_HUB_DISABLE_XET`; the
+`mirror_client` block's setup rows gained `flags`; `mirror-setup` gained `--hf` and `--no-pypi`;
+the install helper gained the `mirror_env_hf` feature ([Storage Mirror](storage-mirror.md)). No
+setting was added. The gateway reads a version-1 pypi descriptor as primary, asks only an agent
+that declares `mirror_cache_list` for a listing, and emits only the setup flags a target reports,
+so no upgrade order is needed; a Windows agent sends the new variables only to distros whose
+helper lists `mirror_env_hf`.
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/
