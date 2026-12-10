@@ -260,7 +260,7 @@ func (s *Service) StartMirrorPrefill(ctx context.Context, p auth.Token, profileI
 	}
 	notify := map[string]bool{}
 	s.mirror.prefillMu.Lock()
-	run, names, err := s.startMirrorPrefillAuthorized(ctx, p, profileID, notify)
+	run, names, err := s.startMirrorPrefillAuthorizedLocked(ctx, p, profileID, notify)
 	s.mirror.prefillMu.Unlock()
 	s.publishMirrorWork(notify)
 	if err != nil {
@@ -273,10 +273,11 @@ func (s *Service) StartMirrorPrefill(ctx context.Context, p auth.Token, profileI
 	return mirrorPrefillRunDTO(run, view), nil
 }
 
-// startMirrorPrefillAuthorized runs StartMirrorPrefill's start under
+// startMirrorPrefillAuthorizedLocked runs StartMirrorPrefill's start under
 // prefillMu: it reconciles, finds the profile, authorizes p and records the
-// run. It returns the run and the server names for the response.
-func (s *Service) startMirrorPrefillAuthorized(ctx context.Context, p auth.Token, profileID string, notify map[string]bool) (routing.MirrorPrefillRun, map[string]string, error) {
+// run. It returns the run and the server names for the response. Called with
+// prefillMu held.
+func (s *Service) startMirrorPrefillAuthorizedLocked(ctx context.Context, p auth.Token, profileID string, notify map[string]bool) (routing.MirrorPrefillRun, map[string]string, error) {
 	// A stalled or orphaned run ends first, so it does not hold the
 	// profile against this start.
 	if err := s.reconcileMirrorPrefillLocked(ctx, notify); err != nil {

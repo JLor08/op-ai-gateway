@@ -99,9 +99,9 @@ func servedMirrorSources(serving map[string][]mirrorServing) map[string]map[stri
 }
 
 // mirrorIdentityReaches reports whether the server src, holding identity id,
-// is reached from a storage server serving sources: an ai server whose
-// profile holds one of them and that may carry mirror_client, or another
-// storage server that serves any source (served).
+// reaches a storage server serving sources. It does when it is an ai server
+// whose profile holds one of them and that may carry mirror_client, or
+// another storage server that serves any source (served).
 func mirrorIdentityReaches(st mirrorState, id routing.MirrorIdentity, src routing.AIServer, sources map[string]bool, served map[string]map[string]bool, clientOK func(serverID string) bool) bool {
 	switch id.Kind {
 	case routing.MirrorIdentityAI:

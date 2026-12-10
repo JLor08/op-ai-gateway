@@ -87,7 +87,7 @@ func (s *Store) evictTo(target int64) error {
 }
 
 // evictionCut simulates evicting cands in order and returns how many of them
-// bring used down to target, -1 when all of them do not. A blob is freed
+// bring used down to target, -1 when even all of them do not. A blob is freed
 // only with its last reference.
 func (s *Store) evictionCut(cands []*Entry, used, target int64) int {
 	refsLeft := map[string]int{}
