@@ -3922,6 +3922,7 @@ type Store interface {
 	ServerRolesStore
 	StorageCatalogStore
 	InstalledPackageStore
+	MirrorStore
 	NetbirdStateStore
 	AgentTokenStore
 	TelemetryStore

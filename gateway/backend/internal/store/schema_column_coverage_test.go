@@ -127,3 +127,65 @@ func TestUsageEventsSchemaColumnsAllCovered(t *testing.T) {
 		})
 	})
 }
+
+// TestMirrorSchemaColumnsAllCovered is the #84 guard applied to the storage
+// mirror tables of migration 133 and to server_transfer_capabilities, which
+// gained the mirror blocks there. Their fixture is mirror_conformance_test.go:
+// every seeded column round-trips through a field-by-field reflect.DeepEqual
+// against the value written, on all three drivers, and every integer-boolean
+// is written TRUE in at least one row there (sync, primary_source, internet,
+// container_access) so a reader that drops one reads back a visible false.
+func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
+	tables := map[string]columnCoverage{
+		"mirror_sources": {
+			bools:  []string{"sync"},
+			seeded: []string{"config_json", "created_at", "id", "name", "redirect_hosts_json", "type", "updated_at", "variant_group"},
+		},
+		"mirror_profiles": {
+			seeded: []string{"created_at", "id", "name", "target_json", "updated_at"},
+		},
+		"mirror_profile_sources": {
+			bools:  []string{"primary_source"},
+			seeded: []string{"position", "profile_id", "source_id"},
+		},
+		"mirror_prefill_entries": {
+			seeded: []string{"position", "profile_id", "spec", "type"},
+		},
+		"storage_mirror_settings": {
+			bools:  []string{"internet"},
+			seeded: []string{"max_bytes", "retention", "server_id", "updated_at"},
+		},
+		"storage_mirror_sources": {
+			seeded: []string{"credential_env", "priority", "server_id", "source_id"},
+		},
+		"mirror_identities": {
+			bools:  []string{"container_access"},
+			seeded: []string{"key_created_at", "key_sealed", "kind", "profile_id", "server_id", "updated_at"},
+		},
+		"mirror_prefill_runs": {
+			seeded: []string{"code", "created_at", "finished_at", "id", "profile_id", "resolver_server_id", "started_at", "state", "trigger_kind"},
+		},
+		"mirror_prefill_results": {
+			seeded: []string{"code", "message", "position", "run_id", "state"},
+		},
+		"mirror_prefill_fills": {
+			seeded: []string{"code", "done", "failed", "holder_server_id", "paths_json", "run_id", "server_id", "source_name", "state"},
+		},
+		"mirror_cache_deletes": {
+			seeded: []string{"created_at", "id", "prefix", "server_id", "source_name", "state"},
+			ignored: map[string]string{
+				"entries":     "written by FinishMirrorCacheDelete only; the one reader (ActiveMirrorCacheDeletes) lists unfinished deletes, whose counts are always zero",
+				"bytes":       "written by FinishMirrorCacheDelete only; the one reader (ActiveMirrorCacheDeletes) lists unfinished deletes, whose counts are always zero",
+				"finished_at": "written by FinishMirrorCacheDelete only; the one reader (ActiveMirrorCacheDeletes) filters on it being NULL, which the conformance test pins by the finished delete leaving the list",
+			},
+		},
+		"server_transfer_capabilities": {
+			seeded: []string{"install_json", "mirror_client_json", "mirror_json", "server_id", "storage_json", "updated_at"},
+		},
+	}
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		for table, cov := range tables {
+			assertColumnCoverage(context.Background(), t, s, table, cov)
+		}
+	})
+}

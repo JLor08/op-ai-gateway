@@ -129,7 +129,7 @@ func newStoragePolicyEnv(t *testing.T, targets ...string) storagePolicyEnv {
 		t.Fatal(err)
 	}
 	raw := `{"listening":true,"listen_port":7443,"binaries_dir":true}`
-	if err := e.routes.UpsertTransferCapabilities(e.ctx, "st", &raw, nil, rpcPolicyNow); err != nil {
+	if err := e.routes.UpsertTransferCapabilities(e.ctx, "st", &raw, nil, nil, nil, rpcPolicyNow); err != nil {
 		t.Fatal(err)
 	}
 	e.svc.agentFeatures = fakeAgentFeatures{"st": {AgentFeatureStorageRole}}
@@ -304,7 +304,7 @@ func TestStoragePolicyKeepsRunningCopyRuleAcrossBlip(t *testing.T) {
 		"j1": {path: copyPath{Host: "100.64.1.1", Port: 7443, Mesh: true, RequesterAddrs: []string{"100.64.1.2"}}},
 	}
 	down := `{"listening":false,"listen_port":7443,"binaries_dir":true}`
-	if err := e.routes.UpsertTransferCapabilities(e.ctx, "st", &down, nil, rpcPolicyNow); err != nil {
+	if err := e.routes.UpsertTransferCapabilities(e.ctx, "st", &down, nil, nil, nil, rpcPolicyNow); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.routes.UpdateServerNetbirdState(e.ctx, "a", "", "peer-a", "", true); err != nil {

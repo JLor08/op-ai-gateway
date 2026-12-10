@@ -291,7 +291,7 @@ func (m *MemoryStore) StorageCopyJobsFinishedSince(_ context.Context, since time
 
 // UpsertTransferCapabilities mirrors the SQL foreign key: an unknown server
 // is ErrNotFound and stores nothing.
-func (m *MemoryStore) UpsertTransferCapabilities(_ context.Context, serverID string, storageJSON, installJSON *string, at time.Time) error {
+func (m *MemoryStore) UpsertTransferCapabilities(_ context.Context, serverID string, storageJSON, installJSON, mirrorJSON, mirrorClientJSON *string, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.servers[serverID]; !ok {
@@ -304,6 +304,12 @@ func (m *MemoryStore) UpsertTransferCapabilities(_ context.Context, serverID str
 	}
 	if installJSON != nil {
 		c.InstallJSON = *installJSON
+	}
+	if mirrorJSON != nil {
+		c.MirrorJSON = *mirrorJSON
+	}
+	if mirrorClientJSON != nil {
+		c.MirrorClientJSON = *mirrorClientJSON
 	}
 	c.UpdatedAt = at
 	m.transferCaps[serverID] = c

@@ -288,7 +288,7 @@ func TestRecordTransferCapabilitiesWritesOnlyOnChange(t *testing.T) {
 	// Unchanged: no write (UpdatedAt stays) even though the clock is the same;
 	// prove it by tampering with the row and seeing it left alone.
 	tampered := `{"tampered":true}`
-	if err := e.routes.UpsertTransferCapabilities(ctx, "srv_s", &tampered, nil, at); err != nil {
+	if err := e.routes.UpsertTransferCapabilities(ctx, "srv_s", &tampered, nil, nil, nil, at); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.svc.RecordTransferCapabilities(ctx, "srv_s", &first, nil); err != nil {
@@ -311,7 +311,7 @@ func TestStorageStatusEffective(t *testing.T) {
 	ctx := context.Background()
 	srv, _ := e.routes.AIServerByID(ctx, "srv_s")
 	caps := `{"binaries_dir":true,"models_dir":false,"listen_port":8443,"listening":true,"tls":true,"hf_token_configured":true,"max_concurrent_transfers":3,"max_transfer_mbps":50}`
-	if err := e.routes.UpsertTransferCapabilities(ctx, "srv_s", &caps, nil, storageDocNow); err != nil {
+	if err := e.routes.UpsertTransferCapabilities(ctx, "srv_s", &caps, nil, nil, nil, storageDocNow); err != nil {
 		t.Fatal(err)
 	}
 	// Not declared: not effective.
@@ -325,7 +325,7 @@ func TestStorageStatusEffective(t *testing.T) {
 	}
 	// Neither directory: not effective.
 	none := `{"binaries_dir":false,"models_dir":false}`
-	_ = e.routes.UpsertTransferCapabilities(ctx, "srv_s", &none, nil, storageDocNow)
+	_ = e.routes.UpsertTransferCapabilities(ctx, "srv_s", &none, nil, nil, nil, storageDocNow)
 	if st := e.svc.storageStatus(ctx, srv); st.Effective {
 		t.Fatalf("no dirs = %+v", st)
 	}
@@ -534,7 +534,7 @@ func TestRecordTransferCapabilitiesDedupsPerBlock(t *testing.T) {
 	tamper := func() {
 		t.Helper()
 		x, y := `{"t":1}`, `{"t":2}`
-		_ = e.routes.UpsertTransferCapabilities(ctx, "srv_s", &x, &y, storageDocNow)
+		_ = e.routes.UpsertTransferCapabilities(ctx, "srv_s", &x, &y, nil, nil, storageDocNow)
 	}
 	wrote := func() bool {
 		c, _, _ := e.routes.TransferCapabilities(ctx, "srv_s")

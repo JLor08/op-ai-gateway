@@ -104,6 +104,16 @@ type MemoryStore struct {
 	// installedPackages mirrors server_installed_packages (migrations 129, 132):
 	// serverID -> install job id -> row.
 	installedPackages map[string]map[string]InstalledPackage
+	// mirrorSources, mirrorProfiles (+ their sources and prefill entries),
+	// storageMirror (+ served sources), mirrorIdentities, mirrorPrefillRuns
+	// (+ results and fills) and mirrorCacheDeletes mirror the storage-mirror
+	// tables of migration 133.
+	mirrorSources      map[string]MirrorSource
+	mirrorProfiles     map[string]MirrorProfile
+	storageMirror      map[string]StorageMirrorSettings
+	mirrorIdentities   map[string]MirrorIdentity
+	mirrorPrefillRuns  map[string]MirrorPrefillRun
+	mirrorCacheDeletes map[string]MirrorCacheDelete
 	// principalLimits mirrors principal_limits: principalType -> principalID ->
 	// LimitConfig (Phase 2 of the service-accounts work).
 	principalLimits map[string]map[string]LimitConfig
@@ -262,6 +272,12 @@ func NewMemoryStore() *MemoryStore {
 		storageJobs:                    map[string]StorageJob{},
 		transferCaps:                   map[string]TransferCapabilities{},
 		installedPackages:              map[string]map[string]InstalledPackage{},
+		mirrorSources:                  map[string]MirrorSource{},
+		mirrorProfiles:                 map[string]MirrorProfile{},
+		storageMirror:                  map[string]StorageMirrorSettings{},
+		mirrorIdentities:               map[string]MirrorIdentity{},
+		mirrorPrefillRuns:              map[string]MirrorPrefillRun{},
+		mirrorCacheDeletes:             map[string]MirrorCacheDelete{},
 		principalLimits:                map[string]map[string]LimitConfig{},
 		certificates:                   map[string]Certificate{},
 		runtimeSpecs:                   map[string]RuntimeSpec{},
@@ -593,6 +609,7 @@ func (m *MemoryStore) DeleteAIServer(_ context.Context, id string) error {
 	delete(m.serverBinaries, id)          // server_binaries
 	m.deleteStorageForServerLocked(id)    // storage_packages, server_transfer_capabilities
 	delete(m.installedPackages, id)       // server_installed_packages
+	m.deleteMirrorForServerLocked(id)     // storage_mirror_settings/_sources, mirror_identities, mirror_cache_deletes
 	m.deleteRPCServerStateLocked(id)      // rpc_member_specs, rpc_cluster_members
 	delete(m.runtimeReports, id)          // server_runtime_reports
 	m.deleteAffinitiesForServerLocked(id) // route_affinity.server_id

@@ -39,7 +39,7 @@ func (f copyFixture) installCaps(id string, c InstallCaps) {
 	f.e.t.Helper()
 	raw, _ := json.Marshal(c)
 	s := string(raw)
-	if err := f.e.routes.UpsertTransferCapabilities(f.e.ctx, id, nil, &s, f.e.now); err != nil {
+	if err := f.e.routes.UpsertTransferCapabilities(f.e.ctx, id, nil, &s, nil, nil, f.e.now); err != nil {
 		f.e.t.Fatal(err)
 	}
 }

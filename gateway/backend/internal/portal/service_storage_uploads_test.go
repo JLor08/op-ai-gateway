@@ -41,7 +41,7 @@ func (f uploadFixture) caps(c StorageCaps) {
 	f.e.t.Helper()
 	raw, _ := json.Marshal(c)
 	s := string(raw)
-	if err := f.e.routes.UpsertTransferCapabilities(f.e.ctx, f.st.ID, &s, nil, f.e.now); err != nil {
+	if err := f.e.routes.UpsertTransferCapabilities(f.e.ctx, f.st.ID, &s, nil, nil, nil, f.e.now); err != nil {
 		f.e.t.Fatal(err)
 	}
 }
@@ -732,7 +732,7 @@ func TestAccessPolicyIncludesStoragePort(t *testing.T) {
 		t.Fatal(err)
 	}
 	caps := `{"binaries_dir":true,"models_dir":false,"listen_port":7443,"listening":true}`
-	if err := routeStore.UpsertTransferCapabilities(context.Background(), "srvS", &caps, nil, now); err != nil {
+	if err := routeStore.UpsertTransferCapabilities(context.Background(), "srvS", &caps, nil, nil, nil, now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -783,7 +783,7 @@ func TestAccessPolicyKeepsStoragePortWhileDeclarationUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	caps := `{"binaries_dir":true,"listen_port":7443,"listening":true}`
-	if err := routeStore.UpsertTransferCapabilities(context.Background(), "srvS", &caps, nil, now); err != nil {
+	if err := routeStore.UpsertTransferCapabilities(context.Background(), "srvS", &caps, nil, nil, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	// A gateway restart: no declaration known yet. The stored port stays open,

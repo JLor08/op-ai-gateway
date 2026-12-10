@@ -1204,7 +1204,7 @@ func (s *Service) recordTransferCapabilities(ctx context.Context, serverID strin
 	if !changed {
 		return false, nil
 	}
-	if err := s.routes.UpsertTransferCapabilities(ctx, serverID, storageJSON, installJSON, s.clock().UTC()); err != nil {
+	if err := s.routes.UpsertTransferCapabilities(ctx, serverID, storageJSON, installJSON, nil, nil, s.clock().UTC()); err != nil {
 		return false, err
 	}
 	s.storage.mu.Lock()

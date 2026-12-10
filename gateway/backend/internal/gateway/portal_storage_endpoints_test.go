@@ -145,7 +145,7 @@ func newHFEndpointEnv(t *testing.T) storageEndpointEnv {
 	env.srv.AgentFeatures.Set(env.storageServer, []string{portal.AgentFeatureStorageRole})
 	caps, _ := json.Marshal(portal.StorageCaps{ModelsDir: true, ListenPort: 7443, Listening: true, MaxConcurrentTransfers: 1})
 	s := string(caps)
-	if err := env.srv.Routes.UpsertTransferCapabilities(ctx, env.storageServer, &s, nil, now); err != nil {
+	if err := env.srv.Routes.UpsertTransferCapabilities(ctx, env.storageServer, &s, nil, nil, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := env.srv.Routes.InsertTelemetrySample(ctx, routing.TelemetrySample{
@@ -343,10 +343,10 @@ func copyReadyEnv(t *testing.T) storageEndpointEnv {
 	reg.Set(env.aiServer, []string{portal.AgentFeatureStorageTarget})
 	storageCaps := `{"listening":true,"listen_port":7443,"binaries_dir":true,"models_dir":true}`
 	installCaps := `{"binaries_dir":true,"models_dir":true,"max_concurrent_transfers":2}`
-	if err := srv.Routes.UpsertTransferCapabilities(ctx, env.storageServer, &storageCaps, nil, now); err != nil {
+	if err := srv.Routes.UpsertTransferCapabilities(ctx, env.storageServer, &storageCaps, nil, nil, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.Routes.UpsertTransferCapabilities(ctx, env.aiServer, nil, &installCaps, now); err != nil {
+	if err := srv.Routes.UpsertTransferCapabilities(ctx, env.aiServer, nil, &installCaps, nil, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{env.storageServer, env.aiServer} {

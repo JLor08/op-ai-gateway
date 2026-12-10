@@ -165,6 +165,7 @@ var migrations = []migration{
 	{version: 130, name: "storage_package_descriptor", up: migration130Up},
 	{version: 131, name: "storage_job_install_target", up: migration131Up},
 	{version: 132, name: "installed_package_witness", up: migration132Up},
+	{version: 133, name: "storage_mirror", up: migration133Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5724,6 +5725,145 @@ func migration132Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		"verified_at " + dl.timestampType(),
 	} {
 		if err := addColumnIfMissing(ctx, tx, dl, "server_installed_packages", col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration133Up lays the storage mirror's desired state:
+//
+//   - mirror_sources: the upstreams the mirror serves, under a unique short
+//     name, with their type, verbatim type-specific config, the redirect
+//     hosts a fetch may follow and an optional variant group;
+//   - mirror_profiles with their ordered sources (mirror_profile_sources;
+//     primary_source flags the profile's default index, a per-profile
+//     choice) and their prefill list (mirror_prefill_entries), both
+//     cascading with the profile;
+//   - storage_mirror_settings and storage_mirror_sources: a storage server's
+//     internet switch, retention and size limit, and the sources it serves
+//     with their priority and credential env name;
+//   - mirror_identities: a server's sealed mirror key, kind ai (with its
+//     profile and container-access flag) or storage (the peer key);
+//   - mirror_prefill_runs with their per-entry results and per-server fills,
+//     and mirror_cache_deletes.
+//
+// The per-server tables cascade with ai_servers. Source and profile ids
+// elsewhere carry no foreign key, as storage_jobs does: the service refuses
+// deleting a referenced source, and a prefill run is history that outlives
+// its profile and servers. server_transfer_capabilities gains the agent's
+// verbatim mirror and mirror_client capability blocks, nullable so a server
+// that never reported one reads back empty.
+func migration133Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	for _, stmt := range []string{
+		`create table if not exists mirror_sources (
+			id text primary key,
+			name text not null unique,
+			type text not null,
+			config_json text not null,
+			redirect_hosts_json text not null,
+			variant_group text not null default '',
+			sync integer not null default 0,
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null
+		)`,
+		`create table if not exists mirror_profiles (
+			id text primary key,
+			name text not null unique,
+			target_json text not null,
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null
+		)`,
+		`create table if not exists mirror_profile_sources (
+			profile_id text not null references mirror_profiles(id) on delete cascade,
+			source_id text not null,
+			position integer not null,
+			primary_source integer not null default 0,
+			primary key (profile_id, source_id)
+		)`,
+		`create table if not exists mirror_prefill_entries (
+			profile_id text not null references mirror_profiles(id) on delete cascade,
+			position integer not null,
+			type text not null,
+			spec text not null,
+			primary key (profile_id, position)
+		)`,
+		`create table if not exists storage_mirror_settings (
+			server_id text primary key references ai_servers(id) on delete cascade,
+			internet integer not null default 0,
+			retention text not null default 'keep',
+			max_bytes bigint not null default 0,
+			updated_at ` + ts + ` not null
+		)`,
+		`create table if not exists storage_mirror_sources (
+			server_id text not null references ai_servers(id) on delete cascade,
+			source_id text not null,
+			priority integer not null,
+			credential_env text not null default '',
+			primary key (server_id, source_id)
+		)`,
+		`create table if not exists mirror_identities (
+			server_id text primary key references ai_servers(id) on delete cascade,
+			kind text not null,
+			profile_id text,
+			container_access integer not null default 0,
+			key_sealed text not null,
+			key_created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null
+		)`,
+		`create table if not exists mirror_prefill_runs (
+			id text primary key,
+			profile_id text not null,
+			resolver_server_id text not null,
+			state text not null,
+			code text not null default '',
+			trigger_kind text not null,
+			created_at ` + ts + ` not null,
+			started_at ` + ts + `,
+			finished_at ` + ts + `
+		)`,
+		`create index if not exists idx_mirror_prefill_runs_profile on mirror_prefill_runs(profile_id, created_at)`,
+		`create index if not exists idx_mirror_prefill_runs_state on mirror_prefill_runs(state)`,
+		`create table if not exists mirror_prefill_results (
+			run_id text not null references mirror_prefill_runs(id) on delete cascade,
+			position integer not null,
+			state text not null,
+			code text not null default '',
+			message text not null default '',
+			primary key (run_id, position)
+		)`,
+		`create table if not exists mirror_prefill_fills (
+			run_id text not null references mirror_prefill_runs(id) on delete cascade,
+			server_id text not null,
+			source_name text not null,
+			holder_server_id text not null default '',
+			paths_json text not null default '[]',
+			state text not null,
+			done integer not null default 0,
+			failed integer not null default 0,
+			code text not null default '',
+			primary key (run_id, server_id, source_name)
+		)`,
+		`create table if not exists mirror_cache_deletes (
+			id text primary key,
+			server_id text not null references ai_servers(id) on delete cascade,
+			source_name text not null,
+			prefix text not null default '',
+			state text not null,
+			entries bigint not null default 0,
+			bytes bigint not null default 0,
+			created_at ` + ts + ` not null,
+			finished_at ` + ts + `
+		)`,
+		`create index if not exists idx_mirror_cache_deletes_server on mirror_cache_deletes(server_id)`,
+	} {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	for _, col := range []string{"mirror_json text", "mirror_client_json text"} {
+		if err := addColumnIfMissing(ctx, tx, dl, "server_transfer_capabilities", col); err != nil {
 			return err
 		}
 	}
