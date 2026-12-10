@@ -332,8 +332,9 @@ var (
 	// ErrMirrorProfileConflict is a profile holding a source twice or two
 	// sources of one variant group.
 	ErrMirrorProfileConflict = errors.New("mirror.profile_conflict")
-	// ErrMirrorProfilePrimary is a profile with pypi sources and not exactly
-	// one of them flagged primary, or a primary flag on another type.
+	// ErrMirrorProfilePrimary is a profile holding sources of a primary type
+	// (its descriptor sets primary) and not exactly one of them flagged
+	// primary, or a primary flag on a type whose descriptor does not set it.
 	ErrMirrorProfilePrimary = errors.New("mirror.profile_primary")
 	// ErrMirrorProfileTargetInvalid is a target that fails the target fields
 	// of the profile's source types.

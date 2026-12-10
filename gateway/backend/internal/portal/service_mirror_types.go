@@ -37,6 +37,11 @@ type MirrorTypeDTO struct {
 	ConfigFields   []MirrorFieldDTO  `json:"config_fields"`
 	TargetFields   []MirrorFieldDTO  `json:"target_fields"`
 	Presets        []MirrorPresetDTO `json:"presets"`
+	// Primary marks a type whose profile sources need exactly one primary
+	// (the index a target's setup points at); Unverified a type that may
+	// store artifacts without a published hash.
+	Primary    bool `json:"primary,omitempty"`
+	Unverified bool `json:"unverified,omitempty"`
 }
 
 // MirrorCaps is a storage agent's mirror capability block (sample.MirrorCaps).
@@ -109,6 +114,9 @@ type MirrorSetupStatus struct {
 	Port        int    `json:"port"`
 	SystemTools bool   `json:"system_tools"`
 	Containers  bool   `json:"containers"`
+	// Flags are the optional mirror-setup flags the target's binary
+	// supports: "hf", "no-pypi".
+	Flags []string `json:"flags,omitempty"`
 }
 
 // The transfer-document and report types below mirror
@@ -181,6 +189,7 @@ type AgentMirrorRouteSourceDTO struct {
 	Type      string                   `json:"type"`
 	Primary   bool                     `json:"primary"`
 	Endpoints []AgentMirrorEndpointDTO `json:"endpoints"`
+	Config    map[string]string        `json:"config,omitempty"`
 }
 
 // AgentMirrorPrefillRunDTO is one prefill run a storage server resolves.

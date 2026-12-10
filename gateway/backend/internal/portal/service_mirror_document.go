@@ -472,9 +472,11 @@ func (w *mirrorWorkBuilder) addDeletes(delivered bool) {
 
 // mirrorPrefillRunDoc is a run as its resolver performs it: the profile's
 // target and prefill entries (by position), and every profile source with
-// the OTHER servers serving it that the resolver reaches, in failover order
-// (the internal endpoint serves the resolver's own sources locally and
-// proxies the rest to these endpoints).
+// its config and the OTHER servers serving it that the resolver reaches, in
+// failover order (the internal endpoint serves the resolver's own sources
+// locally and proxies the rest to these endpoints). The config lets the
+// resolver match a files URL to a source it does not serve itself; a client
+// section never carries one.
 func (s *Service) mirrorPrefillRunDoc(run routing.MirrorPrefillRun, prof routing.MirrorProfile, resolver routing.AIServer, in mirrorDocInputs, serving map[string][]mirrorServing, endpoint func(from, to routing.AIServer) (*AgentMirrorEndpointDTO, error)) (AgentMirrorPrefillRunDTO, error) {
 	item := AgentMirrorPrefillRunDTO{
 		RunID: run.ID, Target: maps.Clone(prof.Target),
@@ -492,6 +494,9 @@ func (s *Service) mirrorPrefillRunDoc(run routing.MirrorPrefillRun, prof routing
 		if err != nil {
 			return AgentMirrorPrefillRunDTO{}, err
 		}
+		// A source whose config is unreadable has no endpoints either
+		// (mirrorServers); it travels without a config.
+		route.Config = maps.Clone(in.configs[src.ID])
 		item.Sources = append(item.Sources, route)
 	}
 	// The run's snapshot, not the profile's current list: the results the

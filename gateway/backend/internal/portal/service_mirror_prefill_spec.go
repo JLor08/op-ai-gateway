@@ -4,9 +4,46 @@
 package portal
 
 import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"net/url"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+// The per-type prefill spec rules. A type with an entry in
+// mirrorPrefillSpecCheckers has its spec checked and stored in canonical
+// form; a type without one keeps the generic rule (a trimmed, bounded spec
+// of printable text, validateMirrorPrefill). The source types the rules
+// name:
+const (
+	// mirrorPrefillUVType is the prefill entry type the agent resolves with
+	// uv.
+	mirrorPrefillUVType = "pypi"
+	mirrorHFType        = "huggingface"
+	// mirrorFilesType's prefill entries must lie below one of the profile's
+	// files sources, by the source's mirrorFilesBaseURLField config value.
+	mirrorFilesType         = "files"
+	mirrorFilesBaseURLField = "base_url"
+)
+
+// mirrorPrefillSpecCheckers check one trimmed, printable spec of their type
+// and return its canonical form, or why it is refused.
+var mirrorPrefillSpecCheckers = map[string]func(spec string) (canonical, reason string){
+	mirrorPrefillUVType: checkPypiPrefillSpec,
+	mirrorHFType:        checkHFPrefillSpec,
+	mirrorFilesType:     checkFilesPrefillSpec,
+}
+
+// checkPypiPrefillSpec is the pypi line screen (checkMirrorPrefillSpecLine);
+// the canonical spec is the trimmed spec itself.
+func checkPypiPrefillSpec(spec string) (string, string) {
+	return spec, checkMirrorPrefillSpecLine(spec)
+}
 
 // The pypi prefill spec screen below mirrors the storage agent's checkSpec
 // (server-agent/internal/mirror/prefill/uv.go) line for line: the agent
@@ -18,9 +55,6 @@ import (
 // tab; and a spec that is only a comment passes both screens though it holds
 // no requirement. Neither edge lets a spec through that the agent would
 // refuse.
-
-// mirrorPrefillUVType is the prefill entry type the agent resolves with uv.
-const mirrorPrefillUVType = "pypi"
 
 // mirrorSpecRequirementRE is a name-based PEP 508 requirement without its
 // marker: a project name, optional extras and an optional version specifier
@@ -144,4 +178,160 @@ func hasMirrorSpecArchiveSuffix(req string) bool {
 		}
 	}
 	return false
+}
+
+// The huggingface and files spec rules below mirror the agent's parseHFSpec
+// (server-agent/internal/mirror/prefill/hf.go) and parseFilesSpec
+// (prefill/files.go): a canonical spec passes the agent's parser, and a spec
+// the agent would refuse is refused here already, when the list is saved.
+// The gateway is stricter in one respect: keys must be spelled exactly (the
+// agent's JSON decoder also matches them case-insensitively).
+
+// Bounds of the huggingface and files specs (the agent's).
+const (
+	maxMirrorHFPatterns     = 32
+	maxMirrorHFPatternBytes = 200
+	maxMirrorFilesURLBytes  = 2048
+)
+
+// mirrorHFSpec is a huggingface spec in canonical key order; Exclude is
+// always present.
+type mirrorHFSpec struct {
+	Repo     string   `json:"repo"`
+	RepoType string   `json:"repo_type"`
+	Revision string   `json:"revision"`
+	Include  []string `json:"include"`
+	Exclude  []string `json:"exclude"`
+}
+
+// mirrorFilesSpec is a files spec in canonical key order.
+type mirrorFilesSpec struct {
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+// decodeMirrorSpecObject decodes a JSON object holding only the keys allowed
+// (spelled exactly) into v, with nothing after it.
+func decodeMirrorSpecObject(spec string, allowed []string, v any) bool {
+	var keys map[string]json.RawMessage
+	if json.Unmarshal([]byte(spec), &keys) != nil || keys == nil {
+		return false
+	}
+	for k := range keys {
+		if !slices.Contains(allowed, k) {
+			return false
+		}
+	}
+	return json.Unmarshal([]byte(spec), v) == nil
+}
+
+// encodeMirrorSpec is v's compact JSON without HTML escaping.
+func encodeMirrorSpec(v any) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(v) != nil {
+		return ""
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// checkHFPrefillSpec checks a huggingface spec: a JSON object of only repo,
+// repo_type, revision, include and exclude; repo a repository id
+// (validHFRepo); repo_type model (default) or dataset; revision per
+// validHFRevision (default main); 1..32 include and 0..32 exclude patterns
+// of 1..200 bytes of printable text. The canonical spec has every key, in
+// that order.
+func checkHFPrefillSpec(spec string) (string, string) {
+	var s mirrorHFSpec
+	if !decodeMirrorSpecObject(spec, []string{"repo", "repo_type", "revision", "include", "exclude"}, &s) {
+		return "", "not a JSON object of repo, repo_type, revision, include and exclude"
+	}
+	s.RepoType = cmp.Or(s.RepoType, "model")
+	s.Revision = cmp.Or(s.Revision, "main")
+	switch {
+	case !validHFRepo(s.Repo):
+		return "", "repo is not a repository id"
+	case s.RepoType != "model" && s.RepoType != "dataset":
+		return "", "repo_type is neither model nor dataset"
+	case !validHFRevision(s.Revision):
+		return "", "revision is not a usable revision"
+	case len(s.Include) == 0 || len(s.Include) > maxMirrorHFPatterns || len(s.Exclude) > maxMirrorHFPatterns:
+		return "", "include needs 1 to 32 patterns, exclude at most 32"
+	case !validMirrorHFPatterns(s.Include) || !validMirrorHFPatterns(s.Exclude):
+		return "", "a pattern is empty, longer than 200 bytes or not printable text"
+	}
+	if s.Exclude == nil {
+		s.Exclude = []string{}
+	}
+	return encodeMirrorSpec(s), ""
+}
+
+func validMirrorHFPatterns(list []string) bool {
+	return !slices.ContainsFunc(list, func(p string) bool {
+		return p == "" || len(p) > maxMirrorHFPatternBytes || !utf8.ValidString(p) || strings.ContainsFunc(p, unicode.IsControl)
+	})
+}
+
+// checkFilesPrefillSpec checks a files spec: a JSON object of url and an
+// optional sha256; url an absolute https URL without userinfo, query or
+// fragment (checkMirrorHTTPSURL) of at most 2048 bytes whose decoded path
+// names a file (mirrorFilesPath); sha256 64 hex digits, stored lower-cased.
+func checkFilesPrefillSpec(spec string) (string, string) {
+	var s mirrorFilesSpec
+	if !decodeMirrorSpecObject(spec, []string{"url", "sha256"}, &s) {
+		return "", "not a JSON object of url and sha256"
+	}
+	if len(s.URL) > maxMirrorFilesURLBytes || checkMirrorHTTPSURL(s.URL) != nil {
+		return "", "url is not an absolute https URL of at most 2048 bytes without userinfo, query or fragment"
+	}
+	if u, err := url.Parse(s.URL); err != nil || !mirrorFilesPath(u.Path) {
+		return "", "url does not name a file (an empty, . or .. segment, a control character or ?)"
+	}
+	if s.SHA256 != "" {
+		s.SHA256 = strings.ToLower(s.SHA256)
+		if !mirrorSHA256RE.MatchString(s.SHA256) {
+			return "", "sha256 is not 64 hex digits"
+		}
+	}
+	return encodeMirrorSpec(s), ""
+}
+
+var mirrorSHA256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// mirrorFilesPath reports whether a decoded URL path names a file the way
+// the files adapter accepts one (the agent's filesPath): "/" and segments
+// none of which is empty, "." or "..", without a control character or "?".
+func mirrorFilesPath(p string) bool {
+	rest, ok := strings.CutPrefix(p, "/")
+	if !ok || strings.ContainsFunc(rest, func(c rune) bool { return c < 0x20 || c == 0x7f || c == '?' }) {
+		return false
+	}
+	for seg := range strings.SplitSeq(rest, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// mirrorFilesSpecURL is the url of a canonical files spec ("" when it has
+// none).
+func mirrorFilesSpecURL(canonical string) string {
+	var s mirrorFilesSpec
+	if json.Unmarshal([]byte(canonical), &s) != nil {
+		return ""
+	}
+	return s.URL
+}
+
+// mirrorFilesCovers reports whether one of bases covers rawURL the way the
+// resolver matches a files entry to a source (the agent's filesSource): the
+// base without a trailing "/", then "/" and a non-empty rest.
+func mirrorFilesCovers(rawURL string, bases []string) bool {
+	return slices.ContainsFunc(bases, func(base string) bool {
+		base = strings.TrimSuffix(base, "/")
+		rest, ok := strings.CutPrefix(rawURL, base+"/")
+		return base != "" && ok && rest != ""
+	})
 }

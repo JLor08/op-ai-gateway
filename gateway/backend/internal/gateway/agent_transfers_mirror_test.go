@@ -383,3 +383,37 @@ func TestDiskKindStorageMirrorAccepted(t *testing.T) {
 		t.Fatalf("disks = %+v", s.Disks)
 	}
 }
+
+// TestValidMirrorClientSetupFlags: a setup row's flags are at most 8 tokens
+// of 1..32 bytes of [a-z0-9-] (the portal turns them into command-line
+// flags); a row breaking that is dropped.
+func TestValidMirrorClientSetupFlags(t *testing.T) {
+	row := func(flags []string) portal.MirrorSetupStatus {
+		return portal.MirrorSetupStatus{Target: "native", Binary: "/opt/agent", State: "current", Flags: flags}
+	}
+	eight := []string{"hf", "no-pypi", "a", "b", "c", "d", "e", strings.Repeat("z", 32)}
+	for _, flags := range [][]string{nil, {}, {"hf", "no-pypi"}, eight} {
+		if !validMirrorClientSetup(row(flags)) {
+			t.Errorf("flags %q refused", flags)
+		}
+	}
+	for _, flags := range [][]string{
+		append(slices.Clone(eight), "f"),
+		{""},
+		{strings.Repeat("z", 33)},
+		{"HF"},
+		{"hf x"},
+		{"hf;id"},
+		{"no_pypi"},
+	} {
+		if validMirrorClientSetup(row(flags)) {
+			t.Errorf("flags %q accepted", flags)
+		}
+	}
+	c, ok := validMirrorClientCaps(json.RawMessage(`{"port":7480,"sources":[],"config":[],"setup":[` +
+		`{"target":"native","binary":"/opt/agent","state":"current","flags":["hf","no-pypi"]},` +
+		`{"target":"wsl:A","binary":"/opt/agent","state":"current","flags":["hf --pypi x"]}]}`))
+	if !ok || len(c.Setup) != 1 || c.Setup[0].Target != "native" || !slices.Equal(c.Setup[0].Flags, []string{"hf", "no-pypi"}) {
+		t.Fatalf("setup = %+v ok=%v", c.Setup, ok)
+	}
+}

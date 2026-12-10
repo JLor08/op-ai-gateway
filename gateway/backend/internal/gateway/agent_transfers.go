@@ -497,6 +497,9 @@ const (
 	maxMirrorClientFiles         = 8
 	maxMirrorClientSetups        = maxInstallTargets
 	maxMirrorClientBinaryLen     = 4096
+	// maxMirrorClientSetupFlags bounds a setup row's flags (the agent
+	// reports two today).
+	maxMirrorClientSetupFlags = 8
 	// maxMirrorTargetLen bounds a client target: native or wsl:<distro>.
 	maxMirrorTargetLen = 128
 	// The container environment's bounds: the agent produces nine names at
@@ -508,6 +511,10 @@ const (
 
 // mirrorEnvNameRE is a container environment entry's name.
 var mirrorEnvNameRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+
+// mirrorSetupFlagRE is one optional mirror-setup flag a setup row reports
+// ("hf", "no-pypi"); the portal only compares them with its own names.
+var mirrorSetupFlagRE = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 
 // agentMirrorCaps is the wire shape of the telemetry "mirror" block (mirrors
 // the agent's sample.MirrorCaps).
@@ -734,10 +741,14 @@ func validMirrorClientConfig(cfg portal.MirrorConfigStatus) bool {
 	})
 }
 
-// validMirrorClientSetup checks one setup row's target, state and binary
-// (empty, or an absolute path without control characters).
+// validMirrorClientSetup checks one setup row's target, state, binary
+// (empty, or an absolute path without control characters) and flags (at
+// most maxMirrorClientSetupFlags tokens of mirrorSetupFlagRE).
 func validMirrorClientSetup(st portal.MirrorSetupStatus) bool {
 	if st.Target == "" || len(st.Target) > maxMirrorTargetLen || len(st.State) > maxMirrorTokenLen || len(st.Binary) > maxMirrorClientBinaryLen {
+		return false
+	}
+	if len(st.Flags) > maxMirrorClientSetupFlags || slices.ContainsFunc(st.Flags, func(f string) bool { return !mirrorSetupFlagRE.MatchString(f) }) {
 		return false
 	}
 	return st.Binary == "" || (strings.HasPrefix(st.Binary, "/") && !strings.ContainsFunc(st.Binary, unicode.IsControl))

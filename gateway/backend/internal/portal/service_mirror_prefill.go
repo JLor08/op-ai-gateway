@@ -408,6 +408,7 @@ func (s *Service) endMirrorPrefillRun(ctx context.Context, run *routing.MirrorPr
 	}
 	now := s.clock().UTC()
 	run.State, run.Code, run.FinishedAt, run.ProgressAt = state, code, &now, &now
+	delete(s.mirror.prefillPaths, run.ID)
 	return s.routes.UpdateMirrorPrefillRun(ctx, *run)
 }
 
@@ -604,11 +605,7 @@ func (s *Service) ingestPrefillResult(ctx context.Context, in *mirrorDocInputs, 
 		run.State, run.StartedAt, progressed = routing.MirrorPrefillResolving, &now, true
 	}
 	if res.State == mirrorReportRunning {
-		if !progressed {
-			return nil
-		}
-		run.ProgressAt = &now
-		return s.routes.UpdateMirrorPrefillRun(ctx, *run)
+		return s.ingestRunningPrefill(ctx, run, res.Artifacts, progressed, now)
 	}
 	switch res.State {
 	case mirrorReportFailed:
@@ -619,6 +616,33 @@ func (s *Service) ingestPrefillResult(ctx context.Context, in *mirrorDocInputs, 
 		return s.endMirrorPrefillRun(ctx, run, routing.MirrorPrefillFailed, code, notify)
 	case mirrorReportDone:
 		return s.fanOutPrefill(ctx, *in, run, res.Artifacts, notify)
+	}
+	return nil
+}
+
+// ingestRunningPrefill records a running report's progress: progressed (its
+// results or state changed) or an artifact path count above the run's last
+// seen one (a long Hugging Face entry reports files, not results, for
+// hours). The count is remembered once the progress is stored. Called with
+// prefillMu held.
+func (s *Service) ingestRunningPrefill(ctx context.Context, run *routing.MirrorPrefillRun, artifacts []AgentMirrorArtifacts, progressed bool, now time.Time) error {
+	paths := 0
+	for _, a := range artifacts {
+		paths += len(a.Paths)
+	}
+	grew := paths > s.mirror.prefillPaths[run.ID]
+	if !progressed && !grew {
+		return nil
+	}
+	run.ProgressAt = &now
+	if err := s.routes.UpdateMirrorPrefillRun(ctx, *run); err != nil {
+		return err
+	}
+	if grew {
+		if s.mirror.prefillPaths == nil {
+			s.mirror.prefillPaths = map[string]int{}
+		}
+		s.mirror.prefillPaths[run.ID] = paths
 	}
 	return nil
 }
@@ -674,6 +698,8 @@ func (s *Service) fanOutPrefill(ctx context.Context, in mirrorDocInputs, run *ro
 		return s.endMirrorPrefillRun(ctx, run, routing.MirrorPrefillFailed, mirrorCodePrefillTooLarge, notify)
 	}
 	now := s.clock().UTC()
+	// The run leaves resolving: its running path count is no longer read.
+	delete(s.mirror.prefillPaths, run.ID)
 	fills := s.planMirrorFills(in, run.ResolverServerID, artifacts)
 	for i := range fills {
 		// Undelivered: stampMirrorDelivery starts its clock.
