@@ -157,6 +157,7 @@ func TestPortalMirrorErrorRows(t *testing.T) {
 	}{
 		{portal.ErrPrincipalForbidden, 403, portal.CodePrincipalForbidden},
 		{portal.ErrServerNotFound, 404, portal.CodeServerNotFound},
+		{portal.ErrStorageManageForbidden, 403, "storage.manage_forbidden"},
 		{portal.ErrMirrorNotFound, 404, "mirror.not_found"},
 		{portal.ErrMirrorNameTaken, 409, "mirror.name_taken"},
 		{portal.ErrMirrorNameInvalid, 400, "mirror.name_invalid"},

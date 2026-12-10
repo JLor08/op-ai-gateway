@@ -19,10 +19,12 @@ const (
 )
 
 // portalMirrorErrRows maps the mirror service's sentinels. ErrPrincipalForbidden
-// and ErrServerRoleInUse are answered by their shared rows. An unknown source
-// or profile in a request body is ErrMirrorConfigInvalid (400); ErrMirrorNotFound
-// (404) is for the id in the path.
+// and ErrServerNotFound are answered by their shared rows. ErrStorageManageForbidden
+// is the manage gate of a cache delete (a storage viewer), with the storage
+// routes' answer. An unknown source or profile in a request body is
+// ErrMirrorConfigInvalid (400); ErrMirrorNotFound (404) is for the id in the path.
 var portalMirrorErrRows = []errRow{
+	{err: portal.ErrStorageManageForbidden, status: http.StatusForbidden, code: "storage.manage_forbidden", msg: "managing this storage server is not allowed"},
 	{err: portal.ErrMirrorNotFound, status: http.StatusNotFound, code: "mirror.not_found", msg: "mirror object not found"},
 	{err: portal.ErrMirrorNameTaken, status: http.StatusConflict, code: "mirror.name_taken", msg: "a mirror object with this name already exists"},
 	{err: portal.ErrMirrorNameInvalid, status: http.StatusBadRequest, code: "mirror.name_invalid", msg: "the name is invalid or reserved"},
