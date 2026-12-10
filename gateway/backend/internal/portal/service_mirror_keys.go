@@ -97,19 +97,7 @@ func mirrorSetupCommands(prof routing.MirrorProfile, sources map[string]routing.
 	if client == nil || client.Port < minMirrorClientPort || client.Port > maxMirrorClientPort {
 		return out
 	}
-	primary := ""
-	var extras []string
-	for _, ps := range prof.Sources {
-		src, ok := sources[ps.SourceID]
-		if !ok || src.Type != mirrorPrimaryType {
-			continue
-		}
-		if ps.Primary {
-			primary = src.Name
-		} else {
-			extras = append(extras, src.Name)
-		}
-	}
+	primary, extras := mirrorPypiSources(prof, sources)
 	if primary == "" {
 		return out
 	}
@@ -131,6 +119,23 @@ func mirrorSetupCommands(prof routing.MirrorProfile, sources map[string]routing.
 		out = append(out, MirrorSetupCommandDTO{Target: set.Target, Command: "sudo " + shellQuote(set.Binary) + " " + args})
 	}
 	return out
+}
+
+// mirrorPypiSources are the names of prof's pypi sources: the primary ("" for
+// none) and the others in profile order.
+func mirrorPypiSources(prof routing.MirrorProfile, sources map[string]routing.MirrorSource) (primary string, extras []string) {
+	for _, ps := range prof.Sources {
+		src, ok := sources[ps.SourceID]
+		if !ok || src.Type != mirrorPrimaryType {
+			continue
+		}
+		if ps.Primary {
+			primary = src.Name
+		} else {
+			extras = append(extras, src.Name)
+		}
+	}
+	return primary, extras
 }
 
 // shellQuote quotes s for a POSIX shell unless it is plainly safe: in single
