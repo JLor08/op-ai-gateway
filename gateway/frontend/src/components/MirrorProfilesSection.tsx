@@ -66,12 +66,22 @@ export type MirrorProfilesApi = Pick<
   MirrorPrefillApi;
 
 type DraftSource = { sourceId: string; name: string; type: string; primary: boolean };
+// A prefill row as the draft holds it: the entry plus a client-side row id,
+// so a row keeps its identity (and its input state) when one before it is
+// removed. The id never leaves the draft (submit sends type and spec only).
+type DraftPrefill = MirrorPrefillEntry & { rowId: number };
+let nextPrefillRowId = 0;
+const newPrefillRow = (e: MirrorPrefillEntry): DraftPrefill => ({
+  ...e,
+  rowId: nextPrefillRowId++,
+});
+
 type Draft = {
   id: string; // '' for a new profile
   name: string;
   sources: DraftSource[];
   target: Record<string, string>;
-  prefill: MirrorPrefillEntry[];
+  prefill: DraftPrefill[];
 };
 
 function targetSummary(target: Record<string, string>): string {
@@ -128,7 +138,7 @@ export function MirrorProfilesSection({
       name: p.name,
       sources: list,
       target: descriptorDefaults(targetFieldsOf(list), p.target),
-      prefill: p.prefill.map((e) => ({ ...e })),
+      prefill: p.prefill.map(newPrefillRow),
     });
   };
 
@@ -163,7 +173,7 @@ export function MirrorProfilesSection({
       sources: d.sources.map((s, k) => (s.type === type ? { ...s, primary: k === i } : s)),
     });
   };
-  const setEntry = (d: Draft, i: number, e: MirrorPrefillEntry) =>
+  const setEntry = (d: Draft, i: number, e: DraftPrefill) =>
     setDraft({ ...d, prefill: d.prefill.map((x, k) => (k === i ? e : x)) });
 
   const submit = async () => {
@@ -379,8 +389,7 @@ export function MirrorProfilesSection({
               )}
               <Typography variant="subtitle2">{t.mirrorColPrefill}</Typography>
               {draft.prefill.map((e, i) => (
-                // The list has no ids; a row is its position.
-                <Stack key={i} direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+                <Stack key={e.rowId} direction="row" spacing={1} sx={{ alignItems: 'center' }}>
                   <SelectField
                     id={`mirror-profile-prefill-type-${i}`}
                     label={t.mirrorColType}
@@ -421,7 +430,10 @@ export function MirrorProfilesSection({
                   onClick={() =>
                     setDraft({
                       ...draft,
-                      prefill: [...draft.prefill, { type: draftTypes[0] ?? '', spec: '' }],
+                      prefill: [
+                        ...draft.prefill,
+                        newPrefillRow({ type: draftTypes[0] ?? '', spec: '' }),
+                      ],
                     })
                   }
                 >

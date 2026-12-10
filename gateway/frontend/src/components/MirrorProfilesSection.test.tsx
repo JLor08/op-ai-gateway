@@ -164,4 +164,38 @@ describe('MirrorProfilesSection', () => {
       prefill: [{ type: 'pypi', spec: 'numpy' }],
     });
   });
+
+  it('keeps the rows after a removed middle prefill row, and sends no row id', async () => {
+    const withThree: MirrorProfile = {
+      ...profile,
+      prefill: [
+        { type: 'pypi', spec: 'alpha' },
+        { type: 'pypi', spec: 'beta' },
+        { type: 'pypi', spec: 'gamma' },
+      ],
+    };
+    const api = renderIt([withThree]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorEdit }));
+    const dialog = screen.getByRole('dialog');
+    const specs = () => within(dialog).getAllByLabelText(t.mirrorPrefillSpec) as HTMLInputElement[];
+    // Typed input on the last row must stay with that row.
+    fireEvent.change(specs()[2], { target: { value: 'gamma==1' } });
+    const [first, , last] = specs();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillRemoveEntry(2) }));
+    expect(specs().map((i) => i.value)).toEqual(['alpha', 'gamma==1']);
+    // The rows after the removed one are the same inputs, not re-used ones.
+    expect(specs()[0]).toBe(first);
+    expect(specs()[1]).toBe(last);
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.updateMirrorProfile).toHaveBeenCalledTimes(1));
+    expect(api.updateMirrorProfile).toHaveBeenCalledWith(
+      'p1',
+      expect.objectContaining({
+        prefill: [
+          { type: 'pypi', spec: 'alpha' },
+          { type: 'pypi', spec: 'gamma==1' },
+        ],
+      }),
+    );
+  });
 });
