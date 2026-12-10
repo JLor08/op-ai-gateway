@@ -8,12 +8,14 @@
 package mirror
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/sample"
 	"strings"
+	"time"
 )
 
 // Source is one mirror source as the storage server serves it.
@@ -68,11 +70,27 @@ type Adapter interface {
 }
 
 // Env is what an adapter's handler works with: the source, the shared cache
-// and the origin to record for fetched artifacts.
+// and the origin to record for fetched artifacts and metadata documents.
 type Env struct {
 	Source Source
 	Cache  *Cache
 	Origin store.Origin
+}
+
+// Meta is Cache.Meta for the env's source, storing a document it fetches
+// with the env's origin (an on-demand refresh keeps a held copy's origin).
+func (e Env) Meta(ctx context.Context, key, upstreamURL string, h http.Header, ttl time.Duration,
+	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
+) (store.Entry, []byte, error) {
+	return e.Cache.meta(ctx, metaRequest{src: e.Source, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, staleOK: true, origin: e.Origin})
+}
+
+// MetaFresh is Cache.MetaFresh for the env's source, recording the env's
+// origin as Meta does.
+func (e Env) MetaFresh(ctx context.Context, key, upstreamURL string, h http.Header, ttl time.Duration,
+	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
+) (store.Entry, []byte, error) {
+	return e.Cache.meta(ctx, metaRequest{src: e.Source, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, origin: e.Origin})
 }
 
 // maxBaseLen bounds a base URL taken from a request header.

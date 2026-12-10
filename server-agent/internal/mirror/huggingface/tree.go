@@ -317,7 +317,7 @@ func findFile(page []byte, filePath string) (treeEntry, bool, error) {
 // at a commit never changes.
 func (h *handler) treePage(ctx context.Context, kind, repo, sha, dir string, q TreeQuery) (store.Entry, []byte, error) {
 	upstream := h.endpoint + "/" + treePath(kind, repo, sha, dir, true) + "?" + q.Encode()
-	return h.env.Cache.Meta(ctx, h.env.Source, TreeKey(kind, repo, sha, dir, q), upstream, nil, immutableTTL, stripXetHash)
+	return h.env.Meta(ctx, TreeKey(kind, repo, sha, dir, q), upstream, nil, immutableTTL, stripXetHash)
 }
 
 // escapePath escapes every segment of p.

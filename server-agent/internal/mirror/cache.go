@@ -556,6 +556,9 @@ func (c *Cache) Remove(src Source, key string) error {
 //
 // A panic in transform is recovered and logged; the callers get an error and
 // nothing is stored.
+//
+// A document Meta fetches is stored with origin on-demand; adapters call
+// Env.Meta, which records the env's origin.
 func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
 	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
 ) (store.Entry, []byte, error) {
@@ -578,7 +581,8 @@ func (c *Cache) MetaFresh(ctx context.Context, src Source, key, upstreamURL stri
 type metaTransform = func(body []byte, resp *http.Response) ([]byte, map[string]string, error)
 
 // metaRequest is one Meta call: what to fetch, how long a stored copy stays
-// fresh, and whether a stale copy may answer when the refresh fails.
+// fresh, whether a stale copy may answer when the refresh fails, and the
+// origin to record for a fetched document.
 type metaRequest struct {
 	src       Source
 	key       string
@@ -587,6 +591,7 @@ type metaRequest struct {
 	ttl       time.Duration
 	transform metaTransform
 	staleOK   bool
+	origin    store.Origin
 }
 
 // heldMeta is the stored copy of a metadata document, when there is one.
@@ -597,7 +602,8 @@ type heldMeta struct {
 }
 
 // metaJob is what a metadata fetch needs: the request's source, key and
-// URL, the headers to send, the copy held, and the transform to apply.
+// URL, the headers to send, the copy held, the transform to apply and the
+// origin of the request that started it.
 type metaJob struct {
 	src       Source
 	key       string
@@ -605,6 +611,7 @@ type metaJob struct {
 	hdr       http.Header
 	held      heldMeta
 	transform metaTransform
+	origin    store.Origin
 }
 
 func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, error) {
@@ -669,7 +676,7 @@ func (c *Cache) startMetaFlight(ctx context.Context, k flightKey, r metaRequest,
 	fctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	mf := &metaFlight{key: k, cancel: cancel, done: make(chan struct{})}
 	c.metaFlights[k] = mf
-	go c.leadMeta(fctx, mf, metaJob{src: r.src, key: r.key, url: r.url, hdr: hdr, held: held, transform: r.transform})
+	go c.leadMeta(fctx, mf, metaJob{src: r.src, key: r.key, url: r.url, hdr: hdr, held: held, transform: r.transform, origin: r.origin})
 	return mf
 }
 
@@ -803,8 +810,18 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 			meta[k] = v
 		}
 	}
-	e, err := c.putMeta(src.Name, key, out, meta, store.OriginOnDemand)
+	e, err := c.putMeta(src.Name, key, out, meta, job.metaOrigin())
 	return e, out, err
+}
+
+// metaOrigin is the origin a fetched document is stored with: the
+// request's, except that an on-demand refresh keeps the held copy's origin
+// (a document a prefill fetched stays prefill).
+func (job metaJob) metaOrigin() store.Origin {
+	if job.origin == store.OriginOnDemand && job.held.ok {
+		return job.held.entry.Origin
+	}
+	return job.origin
 }
 
 // errTransformFailed: a metadata transform panicked. It has no mapping of

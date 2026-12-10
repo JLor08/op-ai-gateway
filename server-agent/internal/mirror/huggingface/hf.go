@@ -156,7 +156,7 @@ func (h *handler) serveInfo(w http.ResponseWriter, r *http.Request, rt route) {
 	if isSHA(rt.rev) {
 		ttl = immutableTTL
 	}
-	e, body, err := h.env.Cache.Meta(r.Context(), h.env.Source, key, upstream, nil, ttl, nil)
+	e, body, err := h.env.Meta(r.Context(), key, upstream, nil, ttl, nil)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -276,7 +276,7 @@ func (h *handler) commit(ctx context.Context, kind, repo, rev string) (string, e
 	if isSHA(rev) {
 		return rev, nil
 	}
-	_, body, err := h.env.Cache.Meta(ctx, h.env.Source, RevisionKey(kind, repo, rev), h.revisionURL(kind, repo, rev), nil, metaTTL, nil)
+	_, body, err := h.env.Meta(ctx, RevisionKey(kind, repo, rev), h.revisionURL(kind, repo, rev), nil, metaTTL, nil)
 	if err != nil {
 		return "", err
 	}

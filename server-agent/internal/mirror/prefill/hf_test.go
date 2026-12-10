@@ -264,7 +264,9 @@ func TestHFEntryFollowsPagination(t *testing.T) {
 		}
 	}
 
-	// A next link that leaves the base fails the entry before any file.
+	// A next link that leaves the base (another host, another token,
+	// another repository) or whose tree query does not parse (a repeated
+	// cursor) fails the entry before any file.
 	for _, bad := range []string{
 		"http://elsewhere.example/r/" + token + "/hf/api/models/org/m/tree/" + hfSHA + "?cursor=c2&expand=false&recursive=true",
 		e.srv.URL + "/r/other-token/hf/api/models/org/m/tree/" + hfSHA + "?cursor=c2&expand=false&recursive=true",
@@ -280,6 +282,25 @@ func TestHFEntryFollowsPagination(t *testing.T) {
 		if got := e2.requestsWith("hf/org/m/resolve/"); len(got) != 0 {
 			t.Fatalf("next %q: files fetched %q", bad, got)
 		}
+	}
+}
+
+// TestHFEntryCyclicListingFails: a next link back to a page already read
+// would loop; the listing is incomplete, so the entry fails before any file
+// instead of prefilling the files seen so far.
+func TestHFEntryCyclicListingFails(t *testing.T) {
+	e := newRouted(t)
+	hfRepo(t, e, "hf", "a.json")
+	e.set("hf/"+treeRoute(""), answer{body: treeJSON(t, "a.json"), header: map[string]string{"Link": `<?cursor=c2&expand=false&recursive=true>; rel="next"`}})
+	e.set("hf/"+treeRoute("c2"), answer{body: treeJSON(t, "b.json"), header: map[string]string{"Link": `<?expand=false&recursive=true>; rel="next"`}})
+	e.set("hf/"+huggingface.ResolveKey(huggingface.KindModels, "org/m", hfSHA, "b.json"), answer{})
+	res, _ := run(t, newHTTPRunner(), hfRun(hfSources(), hfSpecJSON(`["*.json"]`, `[]`)), e.base())
+	wantCode(t, res, 0, "mirror.upstream_failed")
+	if got := e.requestsWith("hf/api/models/org/m/tree/"); len(got) != 2 {
+		t.Fatalf("tree requests %q, want each page once", got)
+	}
+	if got := e.requestsWith("hf/org/m/resolve/"); len(got) != 0 {
+		t.Fatalf("files fetched %q", got)
 	}
 }
 

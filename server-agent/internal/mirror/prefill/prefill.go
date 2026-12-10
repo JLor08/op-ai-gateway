@@ -790,7 +790,8 @@ type artifacts struct {
 	seen   map[string]bool // source \x00 path
 	groups map[string]int  // source \x00 holder → index in out
 	out    []transfer.MirrorArtifacts
-	// size is the JSON length of out, kept as paths are added.
+	// size is the JSON length of out, kept as paths are added (0 while out
+	// is empty, though an empty list encodes as "[]").
 	size int
 }
 

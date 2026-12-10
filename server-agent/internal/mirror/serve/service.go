@@ -91,6 +91,12 @@ type Options struct {
 // internalBase (http://127.0.0.1:<port>/r/<token>/; a source's paths are
 // below <internalBase><source>/). It reports progress through progress and
 // returns the run's terminal result.
+//
+// A progress result must already be within transfer.BoundPrefillResult's
+// bound (prefill.Runner checks it before every call and ends the run when
+// it would not be): the service takes progress as it comes, since checking
+// it would encode the whole artifact list after every file. The terminal
+// result is bounded by the service whatever the runner did.
 type PrefillRunner interface {
 	Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult
 }
@@ -447,12 +453,8 @@ func (s *Service) runPrefill(ctx context.Context, j *job[transfer.MirrorPrefillR
 	}
 	defer stop()
 	res := s.opts.Prefill.Run(ctx, run, base, func(p transfer.MirrorPrefillResult) {
+		// Within the bound by the PrefillRunner contract.
 		p = clonePrefill(p, run.RunID)
-		if bounded, cut := transfer.BoundPrefillResult(p); cut {
-			// Progress over the bound: no paths until the terminal result,
-			// which is cut the same way.
-			p.Entries, p.Artifacts = bounded.Entries, bounded.Artifacts
-		}
 		p.State = stateRunning
 		s.mu.Lock()
 		s.prefill.set(run.RunID, j, p)

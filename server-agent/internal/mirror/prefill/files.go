@@ -25,7 +25,8 @@ type filesSpec struct {
 
 // parseFilesSpec reads a files spec by the gateway's rules: a JSON object of
 // only url and sha256; the URL absolute https without userinfo, query or
-// fragment, at most 2048 bytes; the hash 64 hex digits, returned lower-case.
+// fragment, at most 2048 bytes, with a file path (filesPath); the hash 64 hex
+// digits, returned lower-case.
 func parseFilesSpec(spec string) (filesSpec, bool) {
 	var s filesSpec
 	if !decodeStrict(spec, &s) || len(s.URL) > maxFilesURLBytes || !httpsURL(s.URL) {
@@ -41,11 +42,28 @@ func parseFilesSpec(spec string) (filesSpec, bool) {
 }
 
 // httpsURL reports whether v is an absolute https URL without userinfo,
-// query or fragment.
+// query or fragment whose path is a file path (filesPath).
 func httpsURL(v string) bool {
 	u, err := url.Parse(v)
 	return err == nil && !strings.ContainsAny(v, "?# ") && u.Scheme == "https" && u.Hostname() != "" &&
-		u.User == nil && u.RawQuery == "" && u.Fragment == ""
+		u.User == nil && u.RawQuery == "" && u.Fragment == "" && filesPath(u.Path)
+}
+
+// filesPath reports whether a decoded URL path names a file the way the
+// files adapter accepts one below its base: "/" and segments none of which
+// is empty, "." or "..", without a control character or "?". (The adapter
+// refuses any other path, which would only fail the entry later.)
+func filesPath(p string) bool {
+	rest, ok := strings.CutPrefix(p, "/")
+	if !ok || strings.ContainsFunc(rest, func(c rune) bool { return c < 0x20 || c == 0x7f || c == '?' }) {
+		return false
+	}
+	for seg := range strings.SplitSeq(rest, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // filesSource returns the files source of sources whose base URL (trailing

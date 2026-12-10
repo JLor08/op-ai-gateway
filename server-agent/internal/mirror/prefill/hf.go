@@ -152,8 +152,9 @@ var errBadNext = errors.New("prefill: unusable next page link")
 
 // listing reads the recursive listing of the repository at sha, following
 // each page's rel="next" link (only to the same listing on the endpoint, at
-// most maxTreePages pages), reports every page read under the store key of
-// the URL followed, and returns the listed file paths.
+// most maxTreePages pages, never back to a page already read), reports every
+// page read under the store key of the URL followed, and returns the listed
+// file paths. A listing that cannot be read to its end is upstream_failed.
 func (h *hfFetch) listing(ctx context.Context, sha string) ([]string, string) {
 	first, err := url.Parse(h.srcURL + "api/" + h.kind + "/" + h.repo + "/tree/" + sha + "?" + huggingface.TreeQuery{Recursive: true}.Encode())
 	if err != nil {
@@ -170,7 +171,10 @@ func (h *hfFetch) listing(ctx context.Context, sha string) ([]string, string) {
 			return nil, codeUpstreamFailed
 		}
 		if seen[key] {
-			return paths, "" // a page names one already read: the listing ends
+			// A page names one already read: the listing loops and would
+			// never be complete.
+			h.r.log.Debug("mirror: prefill listing loops back to a page already read", "run", h.env.run.RunID, "repo", h.repo)
+			return nil, codeUpstreamFailed
 		}
 		seen[key] = true
 		ans, code := h.r.fetchDoc(ctx, h.env.run.RunID, next.String())

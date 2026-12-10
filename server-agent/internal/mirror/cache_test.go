@@ -1302,3 +1302,48 @@ func TestCheckedCallsJoinOnlyTheirOwnCheck(t *testing.T) {
 		t.Fatalf("%d upstream requests, want 1", n)
 	}
 }
+
+// TestEnvMetaRecordsOrigin: a metadata document an env fetches is stored
+// with the env's origin, as artifacts are; a refresh by an on-demand
+// request keeps a prefill document prefill, and a refresh by a prefill
+// request marks an on-demand document prefill. Cache.Meta itself stores
+// on-demand.
+func TestEnvMetaRecordsOrigin(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, "page", "Content-Type", "text/html"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	prefill := Env{Source: src, Cache: e.cache, Origin: store.OriginPrefill}
+	onDemand := Env{Source: src, Cache: e.cache, Origin: store.OriginOnDemand}
+	origin := func(key string) store.Origin {
+		t.Helper()
+		ent, ok := e.st.Lookup(src.Name, key)
+		if !ok {
+			t.Fatalf("%s not stored", key)
+		}
+		return ent.Origin
+	}
+	if ent, _, err := prefill.Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Minute, nil); err != nil || ent.Origin != store.OriginPrefill {
+		t.Fatalf("prefill fetch: %+v %v", ent, err)
+	}
+	if _, _, err := e.cache.Meta(ctx, src, "simple/b/", "https://hub.example/simple/b/", nil, time.Minute, nil); err != nil {
+		t.Fatal(err)
+	}
+	if origin("simple/a/") != store.OriginPrefill || origin("simple/b/") != store.OriginOnDemand {
+		t.Fatalf("origins a=%v b=%v", origin("simple/a/"), origin("simple/b/"))
+	}
+	e.clk.advance(2 * time.Minute)
+	if _, _, err := onDemand.Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Minute, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := prefill.MetaFresh(ctx, "simple/b/", "https://hub.example/simple/b/", nil, time.Minute, nil); err != nil {
+		t.Fatal(err)
+	}
+	if origin("simple/a/") != store.OriginPrefill || origin("simple/b/") != store.OriginPrefill {
+		t.Fatalf("after refresh origins a=%v b=%v", origin("simple/a/"), origin("simple/b/"))
+	}
+	if n := len(e.ft.requests()); n != 4 {
+		t.Fatalf("upstream requests = %d, want 4 (two fetches, two refreshes)", n)
+	}
+}

@@ -74,9 +74,8 @@ func TestFilesEntryNoSource(t *testing.T) {
 	res, _ := run(t, newHTTPRunner(), filesRun(
 		`{"url":"https://example.org/x"}`,
 		`{"url":"https://github.comx/y"}`,
-		`{"url":"https://github.com/"}`,
 	), e.base())
-	for i := range 3 {
+	for i := range 2 {
 		wantCode(t, res, i, "mirror.prefill_no_source")
 	}
 	if got := e.requests(); len(got) != 0 {
@@ -127,6 +126,14 @@ func TestFilesSpecInvalid(t *testing.T) {
 		`{"url":"https://github.com/o/r/a","sha256":"zz"}`,
 		`{"url":"https://github.com/o/r/a","x":1}`,
 		`{"url":""}`,
+		`{"url":"https://github.com/o/../x"}`,
+		`{"url":"https://github.com/o/./x"}`,
+		`{"url":"https://github.com/o/%2e%2e/x"}`,
+		`{"url":"https://github.com/o//x"}`,
+		`{"url":"https://github.com/o/r/"}`,
+		`{"url":"https://github.com/"}`,
+		`{"url":"https://github.com/o/a%00b"}`,
+		`{"url":"https://github.com/o/a%3Fb"}`,
 		`{"url":"https://github.com/` + strings.Repeat("a", 2048) + `"}`,
 		`not json`,
 	}

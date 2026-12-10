@@ -86,6 +86,10 @@ func TestPrefillRunnerStoresWhatItReports(t *testing.T) {
 			t.Errorf("%s: entry %+v %v", path, ent, ok)
 		}
 	}
+	// The project page the run read is stored with origin prefill too.
+	if ent, ok := e.s.st.Lookup("pypi", "simple/"+project+"/"); !ok || ent.Origin != store.OriginPrefill {
+		t.Errorf("project page: entry %+v %v", ent, ok)
+	}
 }
 
 // blockingRunner holds a prefill run until its context ends, then records
@@ -207,12 +211,10 @@ func TestPrefillRunnerStoresHFPagesAndFiles(t *testing.T) {
 	if slices.Sort(want); !slices.Equal(got, want) {
 		t.Fatalf("paths %q, want %q", got, want)
 	}
-	// Every reported path is stored; the files with origin prefill (the
-	// cache stores metadata documents as on-demand, which retention never
-	// evicts anyway).
+	// Every reported path is stored with origin prefill, the revision
+	// document and the tree pages included.
 	for _, k := range want {
-		ent, ok := e.s.st.Lookup("hf", k)
-		if !ok || (ent.Kind == store.KindArtifact && ent.Origin != store.OriginPrefill) {
+		if ent, ok := e.s.st.Lookup("hf", k); !ok || ent.Origin != store.OriginPrefill {
 			t.Errorf("%s: entry %+v %v", k, ent, ok)
 		}
 	}
