@@ -7,8 +7,10 @@ package clientcfg
 
 import "os"
 
-// openNoFollow opens path for reading. Windows has no O_NOFOLLOW: the
-// protection is the Lstat before (a link or reparse point is not a regular
-// file, so it is the user's) and the os.SameFile check after the open, which
-// refuses a file swapped in between.
+// openNoFollow opens path for reading. Windows has no O_NOFOLLOW; the guards
+// are inspect's: the Lstat before (a link or reparse point is not a regular
+// file, so it is the user's), its file ID pinned right after it (pinFileID:
+// os.Lstat alone keeps only the path), and the os.SameFile check of the
+// opened file against that ID, which refuses a file or link swapped in
+// between. The commit-time recheck (stillSame) applies as on unix.
 func openNoFollow(path string) (*os.File, error) { return os.Open(path) }

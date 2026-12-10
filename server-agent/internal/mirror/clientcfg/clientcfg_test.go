@@ -309,13 +309,13 @@ func TestValidSourceName(t *testing.T) {
 
 func TestInvalidSourceNamesAreSkipped(t *testing.T) {
 	p := Profile{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{
-		{Name: "evil\nindex-url = http://attacker.invalid/", Primary: true},
-		{Name: "pypi"},
+		{Name: "evil\nextra-index-url = http://attacker.invalid/"},
+		{Name: "pypi", Primary: true},
 		{Name: "two words"},
 		{Name: "files"},
 		{Name: "extra"},
 	}}
-	want := Profile{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{{Name: "pypi"}, {Name: "extra"}}}
+	want := Profile{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{{Name: "pypi", Primary: true}, {Name: "extra"}}}
 	if got, w := Env(p), Env(want); !slices.Equal(got, w) {
 		t.Errorf("Env = %v, want %v", got, w)
 	}
@@ -470,6 +470,25 @@ func TestCommitRechecksTheFile(t *testing.T) {
 	for _, e := range entries {
 		if strings.Contains(e.Name(), ".tmp-") {
 			t.Errorf("temporary file left: %s", e.Name())
+		}
+	}
+}
+
+// TestInvalidPrimaryFailsClosed: an invalid primary is never replaced by
+// another source (which may be an extra index such as pytorch's): the
+// profile then has no pypi sources at all.
+func TestInvalidPrimaryFailsClosed(t *testing.T) {
+	noPyPI := Env(Profile{Host: "127.0.0.1", Port: 7480})
+	for _, p := range []Profile{
+		{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{{Name: "pytorch-cu128"}, {Name: "Bad Name", Primary: true}, {Name: "pypi"}}},
+		{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{{Name: "v1", Primary: true}, {Name: "pytorch-cu128"}}},
+		{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{{Name: "bad\nname"}, {Name: "pytorch-cu128"}}}, // no flag: the first is the primary
+	} {
+		if got := Env(p); !slices.Equal(got, noPyPI) {
+			t.Errorf("Env(%v) = %v, want %v", p.PyPI, got, noPyPI)
+		}
+		if PipConf(p) != nil || UVToml(p) != nil {
+			t.Errorf("PipConf/UVToml(%v) not nil", p.PyPI)
 		}
 	}
 }

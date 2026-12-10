@@ -132,10 +132,10 @@ type current struct {
 }
 
 // inspect tells who path belongs to, never following a link. The first line
-// is read only from the very file Lstat saw: the open does not follow a link
-// and does not block on a FIFO where the platform allows (openNoFollow), and
-// the opened file must be the Lstat'ed one (os.SameFile); anything else is
-// the user's.
+// is read only from the very file Lstat saw: its identity is pinned at once
+// (pinFileID), the open does not follow a link and does not block on a FIFO
+// where the platform allows (openNoFollow), and the opened file must be the
+// Lstat'ed one (os.SameFile); anything else is the user's.
 func inspect(path string, want int) (current, error) {
 	fi, err := os.Lstat(path)
 	switch {
@@ -146,6 +146,7 @@ func inspect(path string, want int) (current, error) {
 	case !fi.Mode().IsRegular():
 		return current{owner: ownerUser}, nil
 	}
+	pinFileID(fi)
 	if testHookAfterLstat != nil {
 		testHookAfterLstat(path)
 	}
@@ -189,6 +190,15 @@ func openFailure(path string, openErr error) (current, error) {
 	}
 	return current{}, openErr
 }
+
+// pinFileID makes fi (from Lstat) carry the identity of the file at its
+// path now. On Windows os.Lstat keeps only the path and os.SameFile loads
+// the file ID at its first comparison (by opening the path, reparse points
+// not followed) and caches it; comparing fi with itself right away pins the
+// ID of the file Lstat just saw, instead of whatever is at the path when the
+// opened file is compared with it later. On unix the identity is already in
+// fi (device and inode) and this is a no-op comparison.
+func pinFileID(fi os.FileInfo) { _ = os.SameFile(fi, fi) }
 
 // stillSame reports whether path is still the file fi describes (Lstat,
 // never followed).

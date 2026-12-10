@@ -32,8 +32,9 @@ type PySource struct {
 
 // Profile is what the client config is made from: the forwarder's address
 // (Host, normally 127.0.0.1, empty meaning that; Port, mirror_client_port)
-// and the profile's pypi sources in profile order. A source whose name is
-// not a ValidSourceName is skipped by Env, PipConf and UVToml.
+// and the profile's pypi sources in profile order. An extra whose name is
+// not a ValidSourceName is skipped by Env, PipConf and UVToml; an invalid
+// primary leaves the profile without pypi sources (fail closed).
 type Profile struct {
 	Host string
 	Port int
@@ -72,34 +73,33 @@ func (p Profile) base() string {
 // simpleURL is the simple index of the source name on the forwarder.
 func (p Profile) simpleURL(name string) string { return p.base() + name + "/simple/" }
 
-// split returns the primary pypi source and the extras in profile order,
-// counting only sources with a valid name (ValidSourceName; the others are
-// skipped, so no name can break a config line or a space-separated list).
-// The primary is the first such source flagged Primary, else the first such
-// source. ok is false when no pypi source is left.
+// split returns the primary pypi source and the extras in profile order.
+// The primary is the first source flagged Primary, else the first source.
+// It fails closed: a primary whose name is not a ValidSourceName leaves the
+// profile without pypi sources (ok false) rather than promote another
+// source, which may be an extra index such as pytorch's. An extra with an
+// invalid name is skipped, so no name can break a config line or a
+// space-separated list. ok is false when there is no pypi source.
 func (p Profile) split() (primary PySource, extras []PySource, ok bool) {
-	valid := make([]PySource, 0, len(p.PyPI))
-	for _, s := range p.PyPI {
-		if ValidSourceName(s.Name) {
-			valid = append(valid, s)
-		}
-	}
-	if len(valid) == 0 {
+	if len(p.PyPI) == 0 {
 		return PySource{}, nil, false
 	}
 	at := 0
-	for i, s := range valid {
+	for i, s := range p.PyPI {
 		if s.Primary {
 			at = i
 			break
 		}
 	}
-	for i, s := range valid {
-		if i != at {
+	if !ValidSourceName(p.PyPI[at].Name) {
+		return PySource{}, nil, false
+	}
+	for i, s := range p.PyPI {
+		if i != at && ValidSourceName(s.Name) {
 			extras = append(extras, s)
 		}
 	}
-	return valid[at], extras, true
+	return p.PyPI[at], extras, true
 }
 
 // maxSourceNameLen is the longest source name (the wire rule).
