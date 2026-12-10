@@ -77,20 +77,50 @@ type Env struct {
 	Origin store.Origin
 }
 
-// Meta is Cache.Meta for the env's source, storing a document it fetches
-// with the env's origin (an on-demand refresh keeps a held copy's origin).
+// Meta returns the env's source's metadata document stored under key,
+// refreshing it from upstreamURL when it is older than ttl. A refresh sends
+// If-None-Match from the stored etag; a 304 only renews the entry's
+// FetchedAt. Offline, or when the upstream fails, a stale copy is served; a
+// miss offline is ErrMissOffline. What transform returns (body and meta) is
+// what is stored; the upstream content-type and etag are kept unless
+// transform overrides them. A nil transform stores the body as fetched.
+//
+// Concurrent callers that need a fetch for the same key share one upstream
+// request (made with the first caller's h and transform) and its result,
+// whose body they must not modify; a fresh entry is read without touching
+// the shared fetch.
+//
+// A panic in transform is recovered and logged; the callers get an error and
+// nothing is stored.
+//
+// A document Meta fetches is stored with the env's origin (an on-demand
+// refresh keeps a held copy's origin).
 func (e Env) Meta(ctx context.Context, key, upstreamURL string, h http.Header, ttl time.Duration,
 	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
 ) (store.Entry, []byte, error) {
 	return e.Cache.meta(ctx, metaRequest{src: e.Source, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, staleOK: true, origin: e.Origin})
 }
 
-// MetaFresh is Cache.MetaFresh for the env's source, recording the env's
-// origin as Meta does.
+// MetaFresh is Meta without the stale fallback: when the stored copy is
+// older than ttl and the refresh fails, it returns the refresh's error
+// (ErrMissOffline when internet is off) instead of the stale copy. Adapters
+// use it when a stale copy cannot answer the request, so the client learns
+// why. It shares Meta's single flight and records the env's origin as Meta
+// does.
 func (e Env) MetaFresh(ctx context.Context, key, upstreamURL string, h http.Header, ttl time.Duration,
 	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
 ) (store.Entry, []byte, error) {
 	return e.Cache.meta(ctx, metaRequest{src: e.Source, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, origin: e.Origin})
+}
+
+// Held returns the stored entry of key without reading its body -- for an
+// adapter that keeps what it parsed from the body and only needs to know the
+// entry is still the one it parsed -- touching it for retention and
+// recording the env's origin as a fresh Meta hit does. False when nothing is
+// stored under key, and always on a cache whose metadata reads must fetch
+// (NewPeerCache with refetchMeta), so the caller goes through Meta.
+func (e Env) Held(key string) (store.Entry, bool) {
+	return e.Cache.held(e.Source.Name, key, e.Origin)
 }
 
 // maxBaseLen bounds a base URL taken from a request header.

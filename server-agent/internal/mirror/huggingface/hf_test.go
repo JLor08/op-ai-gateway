@@ -645,8 +645,10 @@ func TestBadRequests(t *testing.T) {
 		"org/m/resolve/main/a%3Fb",
 		"org/m/resolve/main/" + strings.Repeat("a", 1025),
 		"org/m/resolve/main/a%01b",
+		"org/m/resolve/main/a%ffb",    // not UTF-8
+		"org/m/resolve/main/a%c2%85b", // U+0085, a C1 control
 		"api/models/org/m/tree/main?limit=0",
-		"api/models/org/m/tree/main?cursor=" + strings.Repeat("c", 513),
+		"api/models/org/m/tree/main?cursor=" + strings.Repeat("c", 2049),
 	} {
 		if a := e.get(t, target); a.status != 400 || a.code() != "mirror.bad_request" {
 			t.Errorf("%.60s: %d %s", target, a.status, a.body)
@@ -759,7 +761,7 @@ func TestBadNextLinkIsUpstreamFailure(t *testing.T) {
 	e := newHFEnv(t)
 	e.repoAt(t, shaA)
 	e.up.set(hub+"/api/models/org/m/tree/"+shaA+"?expand=false&recursive=false",
-		ok(testdata(t, "tree-page1.json"), "Link", `<https://huggingface.co/x?cursor=`+strings.Repeat("c", 513)+`>; rel="next"`))
+		ok(testdata(t, "tree-page1.json"), "Link", `<https://huggingface.co/x?cursor=`+strings.Repeat("c", 2049)+`>; rel="next"`))
 	for _, target := range []string{"org/m/resolve/main/tokenizer.json", "api/models/org/m/tree/main"} {
 		if a := e.get(t, target); a.status != 502 || a.code() != "mirror.upstream_failed" || a.header.Get("X-Error-Code") != "" {
 			t.Errorf("%s: %d %v %s", target, a.status, a.header, a.body)

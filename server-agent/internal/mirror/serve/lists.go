@@ -20,8 +20,8 @@ const maxHeldLists = (transfer.MaxPrefillReportBytes - transfer.MaxPrefillArtifa
 
 // applyListsLocked answers the cache lists not yet held. A list is answered
 // once; its result repeats in the report until its id leaves the document.
-// At most maxHeldLists are held at a time. The answer is a quick read of the store's index, so it is made inline.
-// Called with s.mu held.
+// At most maxHeldLists are held at a time. The answer is a quick read of the
+// store's index, so it is made inline. Called with s.mu held.
 func (s *Service) applyListsLocked(lists []transfer.MirrorCacheList) {
 	ids := make([]string, len(lists))
 	byID := map[string]transfer.MirrorCacheList{}

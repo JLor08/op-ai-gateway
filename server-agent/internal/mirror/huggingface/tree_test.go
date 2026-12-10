@@ -4,7 +4,12 @@
 package huggingface
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/store"
 	"strings"
 	"testing"
 )
@@ -52,18 +57,19 @@ func TestValidRepoAndRevision(t *testing.T) {
 
 func TestTreeQueryParsing(t *testing.T) {
 	for raw, want := range map[string]string{
-		"":                                   "expand=false&recursive=false",
-		"recursive=True&expand=FALSE":        "expand=false&recursive=true",
-		"recursive=1&expand=0&foo=bar":       "expand=false&recursive=true",
-		"cursor=abc&limit=1000":              "cursor=abc&expand=false&limit=1000&recursive=false",
-		"cursor=&expand=tRuE":                "expand=true&recursive=false",
-		"recursive=true&recursive=false":     "", // repeated
-		"recursive=yes":                      "",
-		"limit=0":                            "",
-		"limit=1001":                         "",
-		"limit=x":                            "",
-		"cursor=" + strings.Repeat("c", 513): "",
-		"cursor=a%20b":                       "",
+		"":                                    "expand=false&recursive=false",
+		"recursive=True&expand=FALSE":         "expand=false&recursive=true",
+		"recursive=1&expand=0&foo=bar":        "expand=false&recursive=true",
+		"cursor=abc&limit=1000":               "cursor=abc&expand=false&limit=1000&recursive=false",
+		"cursor=&expand=tRuE":                 "expand=true&recursive=false",
+		"recursive=true&recursive=false":      "", // repeated
+		"recursive=yes":                       "",
+		"limit=0":                             "",
+		"limit=1001":                          "",
+		"limit=x":                             "",
+		"cursor=" + strings.Repeat("c", 2048): "cursor=" + strings.Repeat("c", 2048) + "&expand=false&recursive=false",
+		"cursor=" + strings.Repeat("c", 2049): "",
+		"cursor=a%20b":                        "",
 	} {
 		v, err := url.ParseQuery(raw)
 		if err != nil {
@@ -88,7 +94,7 @@ func TestNextLinkParsing(t *testing.T) {
 		`<https://h/x?cursor=p>; rel="prev", <https://h/x?cursor=n>; rel="next"`:                                           "cursor=n&expand=false&recursive=false",
 		`<https://h/x?cursor=p>; rel="prev"`:                                                                               "",
 		`<https://h/x?limit=0&cursor=n>; rel="next"`:                                                                       "error",
-		`<https://h/x?cursor=` + strings.Repeat("c", 513) + `>; rel="next"`:                                                "error",
+		`<https://h/x?cursor=` + strings.Repeat("c", 2049) + `>; rel="next"`:                                               "error",
 		`<%zz>; rel="next"`: "error",
 		``:                  "",
 	} {
@@ -116,5 +122,127 @@ func TestStripXetHash(t *testing.T) {
 	}
 	if _, _, err := stripXetHash([]byte(`{"error":"x"}`), nil); err == nil {
 		t.Fatal("a non-array page was accepted")
+	}
+}
+
+// TestResolveEndlessListingIsUpstreamFailure: a listing that never ends -- a
+// page naming itself, a longer cycle, or more than maxPages pages -- is an
+// upstream failure (502), never EntryNotFound: huggingface_hub records an
+// EntryNotFound as a missing file (.no_exist) and stops asking.
+func TestResolveEndlessListingIsUpstreamFailure(t *testing.T) {
+	treeURL := hub + "/api/models/org/m/tree/" + shaA
+	link := func(cursor string) string {
+		return `<https://huggingface.co/api/models/org/m/tree/` + shaA + `?recursive=false&expand=false&cursor=` + cursor + `>; rel="next"`
+	}
+	page := func(cursor string) string {
+		if cursor == "" {
+			return treeURL + "?expand=false&recursive=false"
+		}
+		return treeURL + "?cursor=" + cursor + "&expand=false&recursive=false"
+	}
+	for name, setup := range map[string]func(e *hfEnv){
+		"self": func(e *hfEnv) {
+			e.up.set(page("abc"), ok([]byte(`[]`), "Link", link("abc")))
+		},
+		"cycle": func(e *hfEnv) {
+			e.up.set(page("abc"), ok([]byte(`[]`), "Link", link("def")))
+			e.up.set(page("def"), ok([]byte(`[]`), "Link", link("abc")))
+		},
+		"too many pages": func(e *hfEnv) {
+			e.up.set(page("abc"), ok([]byte(`[]`), "Link", link("p0")))
+			for i := range maxPages {
+				e.up.set(page(fmt.Sprintf("p%d", i)), ok([]byte(`[]`), "Link", link(fmt.Sprintf("p%d", i+1))))
+			}
+		},
+	} {
+		e := newHFEnv(t)
+		e.repoAt(t, shaA)
+		setup(e)
+		a := e.do(t, http.MethodHead, "org/m/resolve/main/absent.bin", nil)
+		if a.status != 502 || a.header.Get("X-Error-Code") != "" {
+			t.Errorf("%s: %d %v, want 502 without an error code", name, a.status, a.header)
+		}
+		if name != "too many pages" && e.up.countPrefix(treeURL) > 4 {
+			t.Errorf("%s: %d tree requests, want the cycle stopped early", name, e.up.countPrefix(treeURL))
+		}
+	}
+	// A listing whose last page has no next link ends: EntryNotFound.
+	e := newHFEnv(t)
+	e.repoAt(t, shaA)
+	if a := e.do(t, http.MethodHead, "org/m/resolve/main/absent.bin", nil); a.status != 404 || a.header.Get("X-Error-Code") != "EntryNotFound" {
+		t.Errorf("ended listing: %d %v", a.status, a.header)
+	}
+}
+
+// TestTreePagesParsedOnce: a resolve's HEAD and GET look the file up in the
+// tree pages once; the second lookup takes the parsed pages from memory
+// instead of re-reading and re-parsing the store. A cache delete of a page
+// (or any change of the stored entry) makes the next lookup read it again.
+func TestTreePagesParsedOnce(t *testing.T) {
+	e := newHFEnv(t)
+	e.repoAt(t, shaA)
+	a := New().(adapter)
+	h := a.Handler(mirror.Env{Source: e.src, Cache: e.cache, Origin: store.OriginOnDemand})
+	do := func(method string) int {
+		req := httptest.NewRequest(method, "/org/m/resolve/main/tokenizer.json", http.NoBody)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if c := do(http.MethodHead); c != 200 {
+		t.Fatalf("HEAD %d", c)
+	}
+	if got := a.pages.parsed.Load(); got != 2 {
+		t.Fatalf("first lookup parsed %d pages, want 2", got)
+	}
+	if c := do(http.MethodGet); c != 200 {
+		t.Fatalf("GET %d", c)
+	}
+	if got := a.pages.parsed.Load(); got != 2 {
+		t.Fatalf("second lookup parsed %d pages, want none more (2)", got)
+	}
+	// Another handler of the adapter (the prefill one) shares the pages.
+	h = a.Handler(mirror.Env{Source: e.src, Cache: e.cache, Origin: store.OriginPrefill})
+	if c := do(http.MethodHead); c != 200 || a.pages.parsed.Load() != 2 {
+		t.Fatalf("prefill handler: %d, parsed %d", c, a.pages.parsed.Load())
+	}
+	if _, _, err := e.st.Remove("hf", TreeKey("models", "org/m", shaA, "", TreeQuery{Cursor: "abc"})); err != nil {
+		t.Fatal(err)
+	}
+	if c := do(http.MethodHead); c != 200 {
+		t.Fatalf("HEAD after the page delete %d", c)
+	}
+	if got := a.pages.parsed.Load(); got != 3 {
+		t.Fatalf("after a page delete parsed %d pages, want 3 (the deleted one again)", got)
+	}
+}
+
+// TestTreePageCacheBound: the cache holds at most its bound of file entries
+// in total, dropping the least recently used pages; a page larger than the
+// bound is not kept.
+func TestTreePageCacheBound(t *testing.T) {
+	c := newTreePageCache(5)
+	pg := func(n int) *treePageInfo {
+		files := map[string]treeEntry{}
+		for i := range n {
+			files[fmt.Sprint(i)] = treeEntry{}
+		}
+		return &treePageInfo{files: files}
+	}
+	c.put("s", "a", pg(2))
+	c.put("s", "b", pg(2))
+	if c.get("s", "a") == nil { // a is now the most recent
+		t.Fatal("a missing")
+	}
+	c.put("s", "c", pg(2))
+	if c.get("s", "b") != nil || c.get("s", "a") == nil || c.get("s", "c") == nil {
+		t.Fatal("the least recently used page was not the one dropped")
+	}
+	c.put("s", "big", pg(6))
+	if c.get("s", "big") != nil || c.get("s", "a") == nil {
+		t.Fatal("a page over the bound was kept or evicted the others")
+	}
+	if c.get("t", "a") != nil {
+		t.Fatal("pages are not keyed by source")
 	}
 }

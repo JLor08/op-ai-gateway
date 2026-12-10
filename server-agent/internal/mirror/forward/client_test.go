@@ -560,6 +560,8 @@ func TestClientSetupStatus(t *testing.T) {
 		{"null", setupAbsent},
 		{`{"version":1,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
 		{`{"version":1,"port":1}`, setupOutdated},
+		{`{"version":2,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
+		{`{"version":3,"port":` + strconv.Itoa(port) + `}`, setupUnknown},
 		{`[1]`, setupUnknown},
 	} {
 		h := &fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles(), setup: json.RawMessage(tc.setup)}

@@ -718,6 +718,11 @@ func TestHFFlagWritesEnvironmentBlock(t *testing.T) {
 	if env["backup"] != "/etc/op-ai-mirror/backup/environment" || st["hf"] != "hf" {
 		t.Fatalf("state = %v, want hf and the environment backup", st)
 	}
+	// A state recording the /etc/environment block is version 2: an older
+	// binary refuses it instead of restoring the files but not the block.
+	if st["version"] != float64(2) {
+		t.Fatalf("state version = %v, want 2", st["version"])
+	}
 	if b := readFile(t, rooted(o, "/etc/op-ai-mirror/backup/environment")); string(b) != "PATH=\"/usr/bin\"\n" {
 		t.Fatalf("backup = %q", b)
 	}
@@ -916,6 +921,22 @@ func TestHFRemoveDropsIdenticalBackupWithoutBlock(t *testing.T) {
 	writeFile(t, p, []byte("A=1\n"), 0o644)
 	mustRun(t, o, "--remove")
 	absent(t, rooted(o, "/etc/op-ai-mirror/backup/environment"))
+}
+
+// TestReadStateVersions: a state of version 1 or 2 is read (and removed); a
+// later version is not a setup state of this agent.
+func TestReadStateVersions(t *testing.T) {
+	for _, v := range []int{1, 2} {
+		o := testOptions(t)
+		raw, _ := json.Marshal(map[string]any{"version": v, "port": 7480, "files": []any{}, "environment": map[string]any{"backup": "/etc/op-ai-mirror/backup/environment"}})
+		writeFile(t, rooted(o, statePath), raw, 0o644)
+		mustRun(t, o, "--remove")
+	}
+	o := testOptions(t)
+	writeFile(t, rooted(o, statePath), []byte(`{"version":3,"port":7480,"files":[]}`), 0o644)
+	if err := Run(o, []string{"--remove"}, io.Discard); err == nil || !strings.Contains(err.Error(), "not a setup state of this agent") {
+		t.Fatalf("version 3: err = %v, want a refusal", err)
+	}
 }
 
 func TestReadStateRefusesForeignEnvironmentBackup(t *testing.T) {

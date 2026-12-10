@@ -175,16 +175,12 @@ func expectedHash(v string) string {
 }
 
 // validPath reports whether p (a decoded path without its leading slash) is
-// a usable file path: not empty, at most 1024 bytes, no empty, "." or ".."
-// segment, no "?" and no control character.
+// a usable file path: not empty, at most 1024 bytes of UTF-8, no empty, "."
+// or ".." segment, no "?" and no control character (store.ValidKeyText, the
+// gateway's rule for a cache key).
 func validPath(p string) bool {
-	if p == "" || len(p) > maxPath {
+	if p == "" || len(p) > maxPath || strings.Contains(p, "?") || !store.ValidKeyText(p) {
 		return false
-	}
-	for i := range len(p) {
-		if c := p[i]; c < 0x20 || c == 0x7f || c == '?' {
-			return false
-		}
 	}
 	for seg := range strings.SplitSeq(p, "/") {
 		if seg == "" || seg == "." || seg == ".." {

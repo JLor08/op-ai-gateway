@@ -191,7 +191,7 @@ func TestStatusErrorOffBase(t *testing.T) {
 			t.Errorf("%s: err %v (%+v), want 403 OffBase=%v", tc.url, err, se, tc.offBase)
 		}
 	}
-	_, _, err := e.cache.Meta(context.Background(), testSource(), "m", viaCDN, nil, time.Minute, nil)
+	_, _, err := metaEnv(e.cache, testSource()).Meta(context.Background(), "m", viaCDN, nil, time.Minute, nil)
 	if se := (*StatusError)(nil); !errors.As(err, &se) || !se.OffBase {
 		t.Errorf("meta via a redirect host: %v", err)
 	}

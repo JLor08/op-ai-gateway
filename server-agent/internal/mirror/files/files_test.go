@@ -246,7 +246,7 @@ func TestMutablePath(t *testing.T) {
 
 func TestFilesBadRequests(t *testing.T) {
 	e := newEnv(t)
-	for _, target := range []string{"a/b?x=1", "a/b?", "", "a//b", "a/./b", "a/../b", "a/b/", "a/%3F", "a/%01", strings.Repeat("a/", 600)} {
+	for _, target := range []string{"a/b?x=1", "a/b?", "", "a//b", "a/./b", "a/../b", "a/b/", "a/%3F", "a/%01", "a/%ff", "a/%c2%85", strings.Repeat("a/", 600)} {
 		a := e.get(t, store.OriginOnDemand, target, nil)
 		if a.status != 400 || a.code() != "mirror.bad_request" {
 			t.Errorf("%q = %d %s", target, a.status, a.body)
@@ -381,12 +381,11 @@ func TestFilesUpstreamNotFoundIsNativeNotFound(t *testing.T) {
 
 func TestFilesPrefillRefusesAnEntryThatComesBackWithAnotherHash(t *testing.T) {
 	e := newEnv(t)
-	a1, c1, want := []byte("body A"), []byte("body C"), []byte("body B")
+	c1, want := []byte("body C"), []byte("body B")
 	e.up.set("github.com/"+tarPath, want)
 	if a := e.get(t, store.OriginOnDemand, tarPath, nil); a.status != 200 {
 		t.Fatalf("seed = %d", a.status)
 	}
-	_ = a1
 	h := New().Handler(mirror.Env{Source: e.src, Cache: e.cache, Origin: store.OriginPrefill})
 	h.(*handler).remove = func(src mirror.Source, key string) error {
 		if err := e.cache.Remove(src, key); err != nil {

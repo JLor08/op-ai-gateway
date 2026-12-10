@@ -264,7 +264,7 @@ func TestCacheMetaTTLAndStaleOffline(t *testing.T) {
 	page := "https://hub.example/simple/a/"
 	meta := func(key string) (store.Entry, []byte, error) {
 		t.Helper()
-		return e.cache.Meta(ctx, src, key, page, http.Header{"Accept": {"text/html"}}, ttl, upper)
+		return metaEnv(e.cache, src).Meta(ctx, key, page, http.Header{"Accept": {"text/html"}}, ttl, upper)
 	}
 	nreq := func() int { return len(e.ft.requests()) }
 
@@ -410,7 +410,7 @@ func TestCacheMetaSingleFlight(t *testing.T) {
 		var wg sync.WaitGroup
 		for i, ctx := range ctxs {
 			wg.Go(func() {
-				_, body, err := e.cache.Meta(ctx, testSource(), "simple/a/", page, nil, ttl, nil)
+				_, body, err := metaEnv(e.cache, testSource()).Meta(ctx, "simple/a/", page, nil, ttl, nil)
 				out[i] = result{body, err}
 			})
 		}
@@ -445,7 +445,7 @@ func TestCacheMetaSingleFlight(t *testing.T) {
 			want := 0
 			if tc.stale {
 				close(gate)
-				if _, _, err := e.cache.Meta(context.Background(), testSource(), "simple/a/", page, nil, ttl, nil); err != nil {
+				if _, _, err := metaEnv(e.cache, testSource()).Meta(context.Background(), "simple/a/", page, nil, ttl, nil); err != nil {
 					t.Fatal(err)
 				}
 				want = 1
@@ -478,7 +478,7 @@ func TestCacheMetaSingleFlight(t *testing.T) {
 		var wg sync.WaitGroup
 		for i, ctx := range cs {
 			wg.Go(func() {
-				_, b, err := e.cache.Meta(ctx, testSource(), "simple/a/", page, nil, ttl, nil)
+				_, b, err := metaEnv(e.cache, testSource()).Meta(ctx, "simple/a/", page, nil, ttl, nil)
 				out[i] = result{b, err}
 			})
 		}
@@ -589,7 +589,7 @@ func TestCacheCommitDoesNotBlockTheCache(t *testing.T) {
 		}
 	})
 	within(t, 2*time.Second, "a metadata fetch", func() {
-		if _, body, err := e.cache.Meta(ctx, src, "simple/", "https://hub.example/simple/", nil, time.Hour, nil); err != nil || string(body) != "page" {
+		if _, body, err := metaEnv(e.cache, src).Meta(ctx, "simple/", "https://hub.example/simple/", nil, time.Hour, nil); err != nil || string(body) != "page" {
 			t.Errorf("meta: %q, %v", body, err)
 		}
 	})
@@ -710,7 +710,7 @@ func TestCacheMetaTransformPanicIsAnError(t *testing.T) {
 	errs := make(chan error, n)
 	for range n {
 		go func() {
-			_, _, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, time.Hour, boom)
+			_, _, err := metaEnv(e.cache, src).Meta(ctx, "simple/a/", page, nil, time.Hour, boom)
 			errs <- err
 		}()
 	}
@@ -728,7 +728,7 @@ func TestCacheMetaTransformPanicIsAnError(t *testing.T) {
 		t.Fatalf("WriteError status = %d, want 500", rec.Code)
 	}
 	upper := func(b []byte, _ *http.Response) ([]byte, map[string]string, error) { return bytes.ToUpper(b), nil, nil }
-	if _, body, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, time.Hour, upper); err != nil || string(body) != "PAGE" {
+	if _, body, err := metaEnv(e.cache, src).Meta(ctx, "simple/a/", page, nil, time.Hour, upper); err != nil || string(body) != "PAGE" {
 		t.Fatalf("after the panic: %q, %v", body, err)
 	}
 }
@@ -747,7 +747,7 @@ func TestCacheMetaFreshHasNoStaleFallback(t *testing.T) {
 	const ttl = 10 * time.Minute
 	const page = "https://hub.example/simple/a/"
 	fresh := func() (store.Entry, []byte, error) {
-		return e.cache.MetaFresh(ctx, src, "simple/a/", page, nil, ttl, nil)
+		return metaEnv(e.cache, src).MetaFresh(ctx, "simple/a/", page, nil, ttl, nil)
 	}
 	ent, body, err := fresh()
 	if err != nil || string(body) != "page" || !e.cache.Fresh(ent, ttl) {
@@ -772,7 +772,7 @@ func TestCacheMetaFreshHasNoStaleFallback(t *testing.T) {
 		t.Fatalf("stale offline: err = %v, want ErrMissOffline", err)
 	}
 	// Meta still serves the stale copy in the same situation.
-	if _, body, err := e.cache.Meta(ctx, src, "simple/a/", page, nil, ttl, nil); err != nil || string(body) != "page" {
+	if _, body, err := metaEnv(e.cache, src).Meta(ctx, "simple/a/", page, nil, ttl, nil); err != nil || string(body) != "page" {
 		t.Fatalf("Meta stale offline: %q, %v", body, err)
 	}
 	e.online.Store(true)
@@ -856,7 +856,7 @@ func TestPeerCacheTakesKeysFromThePeer(t *testing.T) {
 		transformed = true
 		return []byte("rewritten"), nil, nil
 	}
-	e, body, err := c.Meta(ctx, src, "simple/a/", "https://not.used/simple/a/", http.Header{"Accept": {"x/y"}}, time.Minute, tr)
+	e, body, err := metaEnv(c, src).Meta(ctx, "simple/a/", "https://not.used/simple/a/", http.Header{"Accept": {"x/y"}}, time.Minute, tr)
 	if err != nil || !bytes.Equal(body, page) || transformed || e.Meta["content-type"] != "application/vnd.pypi.simple.v1+json" {
 		t.Fatalf("meta = %q %+v, transformed %v, %v", body, e.Meta, transformed, err)
 	}
@@ -920,15 +920,15 @@ func TestPeerCacheRefetchMeta(t *testing.T) {
 	ctx, src := context.Background(), testSource()
 	plain := NewPeerCache(st, get, false)
 	for range 2 {
-		if _, body, err := plain.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 1" {
+		if _, body, err := metaEnv(plain, src).Meta(ctx, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 1" {
 			t.Fatalf("plain: %q %v", body, err)
 		}
 	}
 	refetch := NewPeerCache(st, get, true)
-	if _, body, err := refetch.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 2" {
+	if _, body, err := metaEnv(refetch, src).Meta(ctx, "simple/a/", "", nil, time.Hour, nil); err != nil || string(body) != "page 2" {
 		t.Fatalf("refetch: %q %v", body, err)
 	}
-	if _, body, _ := plain.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); string(body) != "page 2" || asked.Load() != 2 {
+	if _, body, _ := metaEnv(plain, src).Meta(ctx, "simple/a/", "", nil, time.Hour, nil); string(body) != "page 2" || asked.Load() != 2 {
 		t.Fatalf("stored after refetch: %q, asked %d", body, asked.Load())
 	}
 }
@@ -1125,7 +1125,7 @@ func TestMetaKeepsLinkHeader(t *testing.T) {
 	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
 		return respond(r, 200, "{}", "Link", link), nil
 	})
-	ent, _, err := e.cache.Meta(context.Background(), testSource(), "m", "https://hub.example/m", nil, time.Minute, nil)
+	ent, _, err := metaEnv(e.cache, testSource()).Meta(context.Background(), "m", "https://hub.example/m", nil, time.Minute, nil)
 	if err != nil || ent.Meta[MetaLink] != link {
 		t.Fatalf("entry meta = %v, %v", ent.Meta, err)
 	}
@@ -1306,8 +1306,7 @@ func TestCheckedCallsJoinOnlyTheirOwnCheck(t *testing.T) {
 // TestEnvMetaRecordsOrigin: a metadata document an env fetches is stored
 // with the env's origin, as artifacts are; a refresh by an on-demand
 // request keeps a prefill document prefill, and a refresh by a prefill
-// request marks an on-demand document prefill. Cache.Meta itself stores
-// on-demand.
+// request marks an on-demand document prefill.
 func TestEnvMetaRecordsOrigin(t *testing.T) {
 	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
 		return respond(r, 200, "page", "Content-Type", "text/html"), nil
@@ -1327,7 +1326,7 @@ func TestEnvMetaRecordsOrigin(t *testing.T) {
 	if ent, _, err := prefill.Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Minute, nil); err != nil || ent.Origin != store.OriginPrefill {
 		t.Fatalf("prefill fetch: %+v %v", ent, err)
 	}
-	if _, _, err := e.cache.Meta(ctx, src, "simple/b/", "https://hub.example/simple/b/", nil, time.Minute, nil); err != nil {
+	if _, _, err := metaEnv(e.cache, src).Meta(ctx, "simple/b/", "https://hub.example/simple/b/", nil, time.Minute, nil); err != nil {
 		t.Fatal(err)
 	}
 	if origin("simple/a/") != store.OriginPrefill || origin("simple/b/") != store.OriginOnDemand {
@@ -1379,7 +1378,7 @@ func TestPrefillHitMarksOrigin(t *testing.T) {
 	}
 	read(e.cache.Artifact(ctx, src, "files/v.whl", fileURL, sum(data), store.OriginOnDemand))
 	read(e.cache.ArtifactUnverified(ctx, src, "files/u.bin", fileURL, store.OriginOnDemand))
-	if _, _, err := e.cache.Meta(ctx, src, "simple/a/", "https://hub.example/simple/a/", nil, time.Hour, nil); err != nil {
+	if _, _, err := metaEnv(e.cache, src).Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Hour, nil); err != nil {
 		t.Fatal(err)
 	}
 	asked := len(e.ft.requests())
@@ -1455,4 +1454,10 @@ func TestPrefillJoinerMarksFlightOrigin(t *testing.T) {
 	if n := len(e.ft.requests()); n != 1 {
 		t.Fatalf("upstream requests %d, want 1", n)
 	}
+}
+
+// metaEnv is an on-demand env of src over c, the env tests read metadata
+// documents through.
+func metaEnv(c *Cache, src Source) Env {
+	return Env{Source: src, Cache: c, Origin: store.OriginOnDemand}
 }

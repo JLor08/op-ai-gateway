@@ -48,10 +48,15 @@ var managedPaths = []string{pipConfPath, uvTomlPath}
 var trackedDirs = []string{path.Dir(uvTomlPath)}
 
 const (
-	stateVersion = 1
-	defaultPort  = 7480
-	minPort      = 1024
-	maxPort      = 65535
+	// stateVersion is a state without the /etc/environment block;
+	// stateVersionEnv one that records it (Environment set). An agent
+	// before the block reads only version 1, so it refuses a state it
+	// would restore only half of (the files, not the block) instead.
+	stateVersion    = 1
+	stateVersionEnv = 2
+	defaultPort     = 7480
+	minPort         = 1024
+	maxPort         = 65535
 	// maxStateBytes bounds the state read.
 	maxStateBytes = 64 << 10
 	// maxBackupSuffix bounds the numbered backup names tried when a backup
@@ -372,7 +377,7 @@ func (s *setup) readState() (*state, error) {
 		return nil, opErr("read the setup state", err)
 	}
 	var st state
-	if len(raw) > maxStateBytes || json.Unmarshal(raw, &st) != nil || st.Version != stateVersion {
+	if len(raw) > maxStateBytes || json.Unmarshal(raw, &st) != nil || (st.Version != stateVersion && st.Version != stateVersionEnv) {
 		return nil, failErr(msgPrefix + statePath + " is not a setup state of this agent; move it away to start over")
 	}
 	for _, e := range st.Files {
@@ -813,13 +818,18 @@ func (s *setup) warnUnsearchable(hostPath string) {
 var testHookWriteState func(final bool) error
 
 // writeState writes state.json atomically, mode 0644 in a 0755 directory
-// (the agent reads it as its own user). final marks the run's last write;
-// the others are journal writes before a change.
+// (the agent reads it as its own user), as version 2 when it records the
+// /etc/environment block and version 1 otherwise. final marks the run's
+// last write; the others are journal writes before a change.
 func (s *setup) writeState(st *state, final bool) error {
 	if testHookWriteState != nil {
 		if err := testHookWriteState(final); err != nil {
 			return err
 		}
+	}
+	st.Version = stateVersion
+	if st.Environment != nil {
+		st.Version = stateVersionEnv
 	}
 	raw, err := json.Marshal(st)
 	if err != nil {

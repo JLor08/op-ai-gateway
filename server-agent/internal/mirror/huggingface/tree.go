@@ -20,7 +20,12 @@ import (
 
 const (
 	// maxCursor bounds a tree cursor; maxLimit is the largest page size.
-	maxCursor = 512
+	// The hub's cursors are base64 of base64 of a JSON object naming the
+	// last file and the tree oid, plus a page counter, so a deep path
+	// needs well over 512 bytes. A page key with such a cursor may pass
+	// the store's 1024-byte list bound: it is stored and served, but the
+	// cache browser does not list it (it is counted in matched).
+	maxCursor = 2048
 	maxLimit  = 1000
 	// maxPages bounds the pages of one directory followed for a file.
 	maxPages = 1000
@@ -88,7 +93,7 @@ func treePath(kind, repo, sha, dir string, escaped bool) string {
 }
 
 // ParseTreeQuery reads the tree parameters of q, ignoring any other: the
-// booleans in any case of true/false/1/0, a cursor of at most 512 printable
+// booleans in any case of true/false/1/0, a cursor of at most 2048 printable
 // bytes, a limit of 1..1000. A repeated or malformed parameter is refused.
 // The prefill derives the store key of a page it followed with it.
 func ParseTreeQuery(q url.Values) (TreeQuery, bool) {
@@ -268,49 +273,81 @@ func (e treeEntry) info() (fileInfo, error) {
 }
 
 // fileInfo finds filePath in the pages of its parent directory at sha,
-// following the stored next links (at most maxPages pages).
+// following the stored next links. It is errEntryNotFound only when the
+// listing ends: the last page names no next page. A listing that does not
+// end -- a next page already followed (a cycle, a page naming itself) or
+// more than maxPages pages -- is errBadNextLink (502), never a false
+// EntryNotFound, which huggingface_hub would record as a missing file.
 func (h *handler) fileInfo(ctx context.Context, kind, repo, sha, filePath string) (fileInfo, error) {
 	dir := path.Dir(filePath)
 	if dir == "." {
 		dir = ""
 	}
 	q := TreeQuery{}
+	seen := map[TreeQuery]bool{}
 	for range maxPages {
-		e, body, err := h.treePage(ctx, kind, repo, sha, dir, q)
+		seen[q] = true
+		pg, err := h.parsedTreePage(ctx, kind, repo, sha, dir, q)
 		if err != nil {
 			return fileInfo{}, err
 		}
-		te, found, err := findFile(body, filePath)
-		if err != nil {
-			return fileInfo{}, err
-		}
-		if found {
+		if te, found := pg.files[filePath]; found {
 			return te.info()
 		}
-		next, ok, err := nextTreeQuery(e.Meta[mirror.MetaLink])
-		if err != nil {
+		next, ok, err := nextTreeQuery(pg.link)
+		switch {
+		case err != nil:
 			return fileInfo{}, err
-		}
-		if !ok || next == q {
-			break
+		case !ok:
+			return fileInfo{}, errEntryNotFound
+		case seen[next]:
+			return fileInfo{}, errBadNextLink
 		}
 		q = next
 	}
-	return fileInfo{}, errEntryNotFound
+	return fileInfo{}, errBadNextLink
 }
 
-// findFile looks filePath up among the files of a tree page.
-func findFile(page []byte, filePath string) (treeEntry, bool, error) {
+// parseTreeFiles returns the files of a tree page by path (the first entry
+// of a path wins).
+func parseTreeFiles(page []byte) (map[string]treeEntry, error) {
 	var entries []treeEntry
 	if err := json.Unmarshal(page, &entries); err != nil {
-		return treeEntry{}, false, fmt.Errorf("%w: tree page is not a JSON array", mirror.ErrUpstream)
+		return nil, fmt.Errorf("%w: tree page is not a JSON array", mirror.ErrUpstream)
 	}
+	files := make(map[string]treeEntry, len(entries))
 	for _, te := range entries {
-		if te.Path == filePath && te.Type == "file" {
-			return te, true, nil
+		if _, dup := files[te.Path]; !dup && te.Type == "file" {
+			files[te.Path] = te
 		}
 	}
-	return treeEntry{}, false, nil
+	return files, nil
+}
+
+// parsedTreePage is the tree page of dir at sha as fileInfo reads it: from
+// the parsed-page cache while the stored entry is still the one it was
+// parsed from (same blob; a cache delete or a replaced page is read again),
+// else read through treePage, parsed and cached.
+func (h *handler) parsedTreePage(ctx context.Context, kind, repo, sha, dir string, q TreeQuery) (*treePageInfo, error) {
+	key := TreeKey(kind, repo, sha, dir, q)
+	source := h.env.Source.Name
+	if pg := h.pages.get(source, key); pg != nil {
+		if e, ok := h.env.Held(key); ok && e.SHA256 == pg.sha {
+			return pg, nil
+		}
+	}
+	e, body, err := h.treePage(ctx, kind, repo, sha, dir, q)
+	if err != nil {
+		return nil, err
+	}
+	files, err := parseTreeFiles(body)
+	if err != nil {
+		return nil, err
+	}
+	h.pages.parsed.Add(1)
+	pg := &treePageInfo{sha: e.SHA256, files: files, link: e.Meta[mirror.MetaLink]}
+	h.pages.put(source, key, pg)
+	return pg, nil
 }
 
 // treePage returns the stored (or fetched) tree page of dir at sha. A page

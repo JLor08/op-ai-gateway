@@ -26,6 +26,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Kind tells how a key behaves on a second commit.
@@ -292,8 +294,17 @@ func (s *Store) Lookup(source, key string) (Entry, bool) {
 	return e.clone(), true
 }
 
+// ValidKeyText reports whether s is valid UTF-8 without a control character
+// (unicode.IsControl): the gateway's rule for a cache key it lists or
+// deletes. The adapters refuse a request path that breaks it, and List
+// skips a stored key that does.
+func ValidKeyText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, unicode.IsControl)
+}
+
 // Limits of List: the page size (0 = defaultListLimit) and the longest key
-// returned; longer keys are skipped but counted in matched.
+// returned; longer keys, and keys that are not ValidKeyText, are skipped but
+// counted in matched.
 const (
 	defaultListLimit = 100
 	maxListLimit     = 200
@@ -304,7 +315,8 @@ const (
 // after after (byte order), at most limit of them (1..200, 0 = 100), ordered
 // by key. next is the last returned key when more entries match, else "".
 // matched counts every entry matching prefix (whatever after is), including
-// keys over 1024 bytes, which are never returned. An unknown source lists nothing.
+// keys over 1024 bytes and keys that are not ValidKeyText, which are never
+// returned. An unknown source lists nothing.
 func (s *Store) List(source, prefix, after string, limit int) (entries []Entry, next string, matched int) {
 	if limit <= 0 {
 		limit = defaultListLimit
@@ -325,7 +337,7 @@ func (s *Store) List(source, prefix, after string, limit int) (entries []Entry, 
 			continue
 		}
 		matched++
-		if key <= after || len(key) > maxListKeyBytes {
+		if key <= after || len(key) > maxListKeyBytes || !ValidKeyText(key) {
 			continue
 		}
 		i, _ := slices.BinarySearchFunc(hits, key, func(h *Entry, k string) int { return strings.Compare(h.Key, k) })
@@ -672,12 +684,6 @@ func (s *Store) SpaceExhausted() bool {
 		s.exhausted = false
 	}
 	return s.exhausted
-}
-
-// MarkOrigin changes the origin of an existing entry (a prefill run upgrading
-// an entry fetched on demand).
-func (s *Store) MarkOrigin(source, key string, o Origin) error {
-	return s.markOrigin(source, key, o, func(Origin) bool { return true })
 }
 
 // MarkPrefill upgrades an on-demand entry to prefill; an entry of another

@@ -66,8 +66,11 @@ const (
 	bridgePeersTTL = 2 * time.Second
 	// maxSetupStateBytes bounds the native setup state read.
 	maxSetupStateBytes = 64 << 10
-	// setupStateVersion is the state.json version mirror-setup writes.
-	setupStateVersion = 1
+	// setupStateVersion and setupStateVersionEnv are the state.json
+	// versions mirror-setup writes: 2 when the state records the
+	// /etc/environment block, else 1.
+	setupStateVersion    = 1
+	setupStateVersionEnv = 2
 	// maxContainerEnvEntryLen bounds one container environment entry, the
 	// gateway's bound: a longer entry (hundreds of extra indexes) leaves the
 	// container environment out of the report.
@@ -550,7 +553,8 @@ func (c *Client) setupWantLocked() setupWant {
 }
 
 // setupStatus is a target's setup status from its state file: absent
-// without one (raw nil), unknown when it is not a version 1 state object,
+// without one (raw nil), unknown when it is not a version 1 or 2 state
+// object,
 // outdated when what it recorded no longer matches want (setupMatches),
 // else current.
 func setupStatus(target, binary string, raw []byte, want setupWant, flags []string) sample.MirrorSetupStatus {
@@ -559,7 +563,7 @@ func setupStatus(target, binary string, raw []byte, want setupWant, flags []stri
 		return row
 	}
 	var s setupState
-	if err := json.Unmarshal(raw, &s); err != nil || s.Version != setupStateVersion {
+	if err := json.Unmarshal(raw, &s); err != nil || (s.Version != setupStateVersion && s.Version != setupStateVersionEnv) {
 		row.State = setupUnknown
 		return row
 	}

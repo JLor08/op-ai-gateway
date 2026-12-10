@@ -61,10 +61,14 @@ const (
 	headerContentType  = "Content-Type"
 )
 
-type adapter struct{}
+// adapter holds the parsed tree pages its handlers share (all sources,
+// on-demand and prefill handlers alike).
+type adapter struct {
+	pages *treePageCache
+}
 
 // New returns the huggingface adapter.
-func New() mirror.Adapter { return adapter{} }
+func New() mirror.Adapter { return adapter{pages: newTreePageCache(maxCachedTreeEntries)} }
 
 func (adapter) BaseURLField() string { return BaseURLField }
 
@@ -84,19 +88,24 @@ func (adapter) Type() sample.MirrorType {
 	}
 }
 
-func (adapter) Handler(env mirror.Env) http.Handler {
+func (a adapter) Handler(env mirror.Env) http.Handler {
 	if _, err := env.Source.BaseHost(); err != nil {
 		slog.Default().Error("mirror: huggingface source has no usable endpoint", "source", env.Source.Name)
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			mirror.WriteError(w, mirror.ErrHostNotAllowed)
 		})
 	}
-	return &handler{env: env, endpoint: strings.TrimSuffix(env.Source.Config[env.Source.BaseURLField], "/")}
+	pages := a.pages
+	if pages == nil { // the zero adapter
+		pages = newTreePageCache(maxCachedTreeEntries)
+	}
+	return &handler{env: env, endpoint: strings.TrimSuffix(env.Source.Config[env.Source.BaseURLField], "/"), pages: pages}
 }
 
 type handler struct {
 	env      mirror.Env
 	endpoint string // the endpoint URL without a trailing slash
+	pages    *treePageCache
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -125,17 +134,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // validDecoded reports whether a decoded request path is acceptable: at most
-// 1024 bytes, no "?" and no control character.
+// 1024 bytes of UTF-8, no "?" and no control character (unicode.IsControl,
+// the gateway's rule for a cache key, so every stored key can be listed).
 func validDecoded(p string) bool {
-	if len(p) > maxPath {
-		return false
-	}
-	for i := range len(p) {
-		if c := p[i]; c < 0x20 || c == 0x7f || c == '?' {
-			return false
-		}
-	}
-	return true
+	return len(p) <= maxPath && !strings.Contains(p, "?") && store.ValidKeyText(p)
 }
 
 // serveInfo passes a repo's metadata through, under its canonical query.

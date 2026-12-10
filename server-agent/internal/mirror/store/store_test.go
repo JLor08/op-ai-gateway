@@ -169,14 +169,14 @@ func TestStoreCommitAndLookup(t *testing.T) {
 	if u := s.Usage()["pypi"]; u != (Usage{Entries: 1, Bytes: int64(len(data))}) {
 		t.Fatalf("Usage = %+v", u)
 	}
-	if err := s.MarkOrigin("pypi", "files/torch/x.whl", OriginPrefill); err != nil {
-		t.Fatalf("MarkOrigin: %v", err)
+	if err := s.MarkPrefill("pypi", "files/torch/x.whl"); err != nil {
+		t.Fatalf("MarkPrefill: %v", err)
 	}
-	if err := s.MarkOrigin("pypi", "missing", OriginPrefill); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("MarkOrigin(missing) = %v, want ErrNotFound", err)
+	if err := s.MarkPrefill("pypi", "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("MarkPrefill(missing) = %v, want ErrNotFound", err)
 	}
 	if u := s.Usage()["pypi"]; u.PrefillBytes != int64(len(data)) {
-		t.Fatalf("Usage after MarkOrigin = %+v", u)
+		t.Fatalf("Usage after MarkPrefill = %+v", u)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -1005,8 +1005,8 @@ func TestStoreRemoveExactKey(t *testing.T) {
 	defer s.Close()
 	put(t, s, "s", "a/b", KindArtifact, []byte("one"), OriginOnDemand)
 	put(t, s, "s", "a/bc", KindArtifact, []byte("two"), OriginOnDemand)
-	if removed, _, err := s.Remove("s", "a/b"); err != nil || !removed {
-		t.Fatalf("Remove = %v, %v", removed, err)
+	if removed, size, err := s.Remove("s", "a/b"); err != nil || !removed || size != int64(len("one")) {
+		t.Fatalf("Remove = %v, %d, %v; want true, 3, nil", removed, size, err)
 	}
 	if _, ok := s.Lookup("s", "a/b"); ok {
 		t.Fatal("a/b still present")
@@ -1017,8 +1017,8 @@ func TestStoreRemoveExactKey(t *testing.T) {
 	if n := s.Usage()["s"].Entries; n != 1 {
 		t.Fatalf("entries = %d, want 1", n)
 	}
-	if removed, _, err := s.Remove("s", "a/b"); err != nil || removed {
-		t.Fatalf("second Remove = %v, %v", removed, err)
+	if removed, size, err := s.Remove("s", "a/b"); err != nil || removed || size != 0 {
+		t.Fatalf("second Remove = %v, %d, %v", removed, size, err)
 	}
 }
 
@@ -1087,6 +1087,15 @@ func TestStoreListPagesAndPrefix(t *testing.T) {
 	es, _, matched = s.List("s", "a/", "", 200)
 	if len(es) != 3 || matched != 4 {
 		t.Fatalf("long key: %d entries, matched %d; want 3, 4", len(es), matched)
+	}
+	// A key that is not UTF-8 or holds a control character is skipped (the
+	// gateway refuses such a key) but still counted.
+	for _, k := range []string{"a/\xff", "a/x\u0085y"} {
+		put(t, s, "s", k, KindArtifact, []byte(k), OriginOnDemand)
+	}
+	es, _, matched = s.List("s", "a/", "", 200)
+	if len(es) != 3 || matched != 6 {
+		t.Fatalf("unusable keys: %d entries, matched %d; want 3, 6", len(es), matched)
 	}
 	// The limit is clamped to 200 and a negative one means the default.
 	for i := range 300 {

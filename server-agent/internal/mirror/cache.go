@@ -571,41 +571,6 @@ func (c *Cache) Remove(src Source, key string) error {
 	return err
 }
 
-// Meta returns the metadata document stored under key, refreshing it from
-// upstreamURL when it is older than ttl. A refresh sends If-None-Match from
-// the stored etag; a 304 only renews the entry's FetchedAt. Offline, or when
-// the upstream fails, a stale copy is served; a miss offline is
-// ErrMissOffline. What transform returns (body and meta) is what is stored;
-// the upstream content-type and etag are kept unless transform overrides
-// them. A nil transform stores the body as fetched.
-//
-// Concurrent callers that need a fetch for the same key share one upstream
-// request (made with the first caller's h and transform) and its result,
-// whose body they must not modify; a fresh entry is read without touching
-// the shared fetch.
-//
-// A panic in transform is recovered and logged; the callers get an error and
-// nothing is stored.
-//
-// A document Meta fetches is stored with origin on-demand; adapters call
-// Env.Meta, which records the env's origin.
-func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
-	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
-) (store.Entry, []byte, error) {
-	return c.meta(ctx, metaRequest{src: src, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, staleOK: true})
-}
-
-// MetaFresh is Meta without the stale fallback: when the stored copy is older
-// than ttl and the refresh fails, it returns the refresh's error
-// (ErrMissOffline when internet is off) instead of the stale copy. Adapters
-// use it when a stale copy cannot answer the request, so the client learns
-// why. It shares Meta's single flight.
-func (c *Cache) MetaFresh(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
-	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
-) (store.Entry, []byte, error) {
-	return c.meta(ctx, metaRequest{src: src, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform})
-}
-
 // metaTransform turns a fetched metadata document into the body and the
 // metadata that are stored.
 type metaTransform = func(body []byte, resp *http.Response) ([]byte, map[string]string, error)
@@ -774,6 +739,26 @@ func (c *Cache) releaseMeta(mf *metaFlight) {
 // fetched from a stale copy served at any age.
 func (c *Cache) Fresh(e store.Entry, ttl time.Duration) bool {
 	return c.now().Sub(e.FetchedAt) < ttl
+}
+
+// held is Env.Held: the entry of key, its LastAccess touched by opening
+// (not reading) its blob, an on-demand entry marked prefill for a prefill
+// origin.
+func (c *Cache) held(source, key string, origin store.Origin) (store.Entry, bool) {
+	if c.refetchMeta {
+		return store.Entry{}, false
+	}
+	e, ok := c.st.Lookup(source, key)
+	if !ok {
+		return store.Entry{}, false
+	}
+	b, err := c.st.OpenBlob(e)
+	if err != nil {
+		return store.Entry{}, false
+	}
+	_ = b.Close()
+	c.upgradeOrigin(e, origin)
+	return e, true
 }
 
 // storedMeta reads the stored document of key, if any.
