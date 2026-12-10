@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/routing"
+	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -882,5 +884,33 @@ func TestMirrorPartialWriteStillNotifies(t *testing.T) {
 	wantErr(t, "first rotation fails", m.svc.RotateServerMirrorKey(m.e.ctx, m.system, m.both.ID), errMirrorStoreDown)
 	if len(m.notified) != 0 {
 		t.Fatalf("failed rotation notified %v", m.notified)
+	}
+}
+
+// The setup command's binary is single-quoted against every shell
+// metacharacter, and a binary that is not an absolute path (a leading dash
+// would read as a sudo option) yields no command.
+func TestMirrorSetupCommandQuotesShellMetacharacters(t *testing.T) {
+	src := routing.MirrorSource{ID: "s1", Name: "pypi", Type: "pypi"}
+	prof := routing.MirrorProfile{Sources: []routing.MirrorProfileSource{{SourceID: src.ID, Primary: true}}}
+	binary := "/opt/a $(id) `id`; it's \"x\"/agent"
+	client := &MirrorClientCaps{Port: 7480, Setup: []MirrorSetupStatus{
+		{Target: "native", Binary: binary},
+		{Target: "wsl:A", Binary: "-u root /bin/sh"},
+		{Target: "wsl:B", Binary: "relative/agent"},
+	}}
+	cmds := mirrorSetupCommands(prof, map[string]routing.MirrorSource{src.ID: src}, client, false)
+	want := `sudo '/opt/a $(id) ` + "`id`" + `; it'\''s "x"/agent' mirror-setup --port 7480 --system-tools --pypi pypi`
+	if len(cmds) != 1 || cmds[0].Target != "native" || cmds[0].Command != want {
+		t.Fatalf("commands = %#v, want only\n%s", cmds, want)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	// A POSIX shell reads the quoted word back as the binary, unexpanded.
+	quoted := strings.TrimSuffix(strings.TrimPrefix(cmds[0].Command, "sudo "), " mirror-setup --port 7480 --system-tools --pypi pypi")
+	out, err := exec.Command("/bin/sh", "-c", "printf '%s' "+quoted).Output()
+	if err != nil || string(out) != binary {
+		t.Fatalf("the shell read %q (%v), want %q", out, err, binary)
 	}
 }

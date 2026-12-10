@@ -27,10 +27,15 @@ import (
 const mirrorLoopbackHost = "127.0.0.1"
 
 // mirrorDocInputs is what one derivation of the mirror sections reads: the
-// mirror's desired state and every server by id.
+// mirror's desired state, every server by id, and the decoded config of each
+// servable source. A source whose stored config cannot be decoded is not
+// servable: no storage section serves it and no client routes it to a
+// server (that server would answer mirror.source_unknown, which a forwarder
+// does not fail over on), so its routes keep an empty endpoint list.
 type mirrorDocInputs struct {
 	st      mirrorState
 	servers map[string]routing.AIServer
+	configs map[string]map[string]string // by source id
 }
 
 // agentHas reports whether the agent of serverID declared feature (false
@@ -93,7 +98,18 @@ func (s *Service) loadMirrorDocInputs(ctx context.Context) (mirrorDocInputs, err
 	for _, srv := range list {
 		servers[srv.ID] = srv
 	}
-	return mirrorDocInputs{st: st, servers: servers}, nil
+	configs := make(map[string]map[string]string, len(st.sources))
+	for _, src := range st.sources {
+		cfg, err := decodeMirrorSourceConfig(src)
+		if err != nil {
+			// The service writes only validated config: an unreadable row
+			// is left out rather than served with a config it never had.
+			slog.Error("mirror: source config unreadable; source left out of the documents", "source_id", src.ID, "err", err)
+			continue
+		}
+		configs[src.ID] = cfg
+	}
+	return mirrorDocInputs{st: st, servers: servers, configs: configs}, nil
 }
 
 // mirrorServeSection derives a storage server's storage.mirror section: nil
@@ -117,14 +133,8 @@ func (s *Service) mirrorServeSection(serverID string, in mirrorDocInputs) (*Agen
 	served := make([]routing.MirrorSource, 0, len(set.Sources))
 	for _, ss := range set.Sources {
 		src, ok := in.st.byID[ss.SourceID]
-		if !ok {
-			continue
-		}
-		cfg, err := decodeMirrorSourceConfig(src)
-		if err != nil {
-			// The service writes only validated config: an unreadable row
-			// is left out rather than served with a config it never had.
-			slog.Error("mirror: source config unreadable; source left out of the document", "source_id", src.ID, "err", err)
+		cfg, servable := in.configs[ss.SourceID]
+		if !ok || !servable {
 			continue
 		}
 		served = append(served, src)
@@ -231,8 +241,9 @@ type mirrorServing struct {
 }
 
 // mirrorServers are the servers serving each source id, in failover order
-// (priority, then server id). A server counts while it holds the storage
-// role and is not known to lack mirror_serve (agentLacks).
+// (priority, then server id), for the servable sources only (the ones
+// mirrorServeSection serves). A server counts while it holds the storage role
+// and is not known to lack mirror_serve (agentLacks).
 func (s *Service) mirrorServers(in mirrorDocInputs) map[string][]mirrorServing {
 	out := map[string][]mirrorServing{}
 	for _, set := range in.st.settings {
@@ -241,6 +252,9 @@ func (s *Service) mirrorServers(in mirrorDocInputs) map[string][]mirrorServing {
 			continue
 		}
 		for _, ss := range set.Sources {
+			if _, servable := in.configs[ss.SourceID]; !servable {
+				continue
+			}
 			out[ss.SourceID] = append(out[ss.SourceID], mirrorServing{srv: srv, priority: ss.Priority})
 		}
 	}

@@ -85,7 +85,10 @@ func (s *Service) RotateServerMirrorKey(ctx context.Context, p auth.Token, serve
 
 // mirrorSetupCommands builds the one-time system setup command of each
 // target the client reports a setup binary for: native or wsl:<distro>, in
-// the agent's order; a target without a binary is skipped. The pypi flags
+// the agent's order; a target without a binary, or whose binary is not an
+// absolute path (a leading dash would read as a sudo option), is skipped.
+// The binary is single-quoted against every shell metacharacter
+// (shellQuote). The pypi flags
 // come from the profile (the primary, then the others in profile order); a
 // profile without a pypi source, a client that never reported, or a port
 // outside the forwarder's range yields none.
@@ -121,7 +124,7 @@ func mirrorSetupCommands(prof routing.MirrorProfile, sources map[string]routing.
 	for _, set := range client.Setup {
 		native := set.Target == routing.StorageInstallTargetNative
 		wsl := strings.HasPrefix(set.Target, "wsl:") && len(set.Target) > len("wsl:")
-		if set.Binary == "" || (!native && !wsl) || seen[set.Target] {
+		if !strings.HasPrefix(set.Binary, "/") || (!native && !wsl) || seen[set.Target] {
 			continue
 		}
 		seen[set.Target] = true
@@ -130,7 +133,11 @@ func mirrorSetupCommands(prof routing.MirrorProfile, sources map[string]routing.
 	return out
 }
 
-// shellQuote quotes s for a POSIX shell unless it is plainly safe.
+// shellQuote quotes s for a POSIX shell unless it is plainly safe: in single
+// quotes, which nothing but a quote ends, with each embedded quote closed,
+// escaped and reopened:
+//
+//	'\''
 func shellQuote(s string) string {
 	if mirrorShellSafeRE.MatchString(s) {
 		return s

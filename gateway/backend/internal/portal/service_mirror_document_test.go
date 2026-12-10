@@ -495,3 +495,38 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 		t.Fatalf("report JSON =\n%s\nwant\n%s", raw, want)
 	}
 }
+
+// A source whose stored config cannot be decoded is neither served nor
+// routed: a client never gets an endpoint that would answer
+// mirror.source_unknown.
+func TestMirrorUnreadableSourceConfigIsNeitherServedNorRouted(t *testing.T) {
+	m := newMirrorDocFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	b := m.source(t, "b", "https://b.example.test/simple", "")
+	p := m.profile(t, "p", MirrorProfileSourceRequest{SourceID: a.ID, Primary: true}, MirrorProfileSourceRequest{SourceID: b.ID})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID}, StorageMirrorSourceRequest{SourceID: b.ID})
+	m.assign(t, m.ai.ID, p.ID, false)
+	srcs, err := m.e.routes.MirrorSources(m.e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range srcs {
+		if src.ID == b.ID {
+			src.ConfigJSON = "{not json"
+			if err := m.e.routes.UpdateMirrorSource(m.e.ctx, src); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sec := m.doc(t, m.st.ID).Storage.Mirror
+	if len(sec.Sources) != 1 || sec.Sources[0].Name != "a" {
+		t.Fatalf("served sources = %+v, want a only", sec.Sources)
+	}
+	if g := grantsByServer(sec.Keys)[m.ai.ID+"/ai"]; !slices.Equal(g.Sources, []string{"a"}) {
+		t.Fatalf("ai grant = %+v, want a only", g)
+	}
+	route := m.doc(t, m.ai.ID).Mirror.Sources
+	if len(route) != 2 || endpointIDs(route[0].Endpoints)[0] != m.st.ID || route[1].Name != "b" || route[1].Endpoints == nil || len(route[1].Endpoints) != 0 {
+		t.Fatalf("routes = %+v, want b listed without endpoints", route)
+	}
+}

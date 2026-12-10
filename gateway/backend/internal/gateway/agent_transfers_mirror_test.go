@@ -6,7 +6,6 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"op-ai-gateway/internal/portal"
 	"reflect"
@@ -163,6 +162,26 @@ func TestValidMirrorCapsDropsPartsOnly(t *testing.T) {
 	if !ok || len(c.Usage) != maxMirrorCapsUsage {
 		t.Fatalf("usage at its bound = %d rows", len(c.Usage))
 	}
+	// String and map bounds: a field out of bounds drops its type, a preset
+	// or a tool key out of bounds only itself.
+	long := strings.Repeat("x", maxMirrorFieldPatternLen+1)
+	fieldTypes := []string{
+		`{"type":"ok","adapter_version":1,"config_fields":[{"name":"f","kind":"pattern","required":true,"pattern":"^a$"}],"target_fields":[],"presets":[` +
+			`{"name":"good","config":{"f":"a"},"redirect_hosts":["h.example.test"]},` +
+			`{"name":"hosts","config":{},"redirect_hosts":[` + strings.TrimSuffix(strings.Repeat(`"h.example.test",`, maxMirrorPresetRedirectHosts+1), ",") + `]},` +
+			`{"name":"value","config":{"f":"` + strings.Repeat("v", maxMirrorValueLen+1) + `"},"redirect_hosts":[]}]}`,
+		`{"type":"pattern","adapter_version":1,"config_fields":[{"name":"f","kind":"pattern","required":true,"pattern":"` + long + `"}],"target_fields":[],"presets":[]}`,
+		`{"type":"enum","adapter_version":1,"config_fields":[],"target_fields":[{"name":"f","kind":"enum","required":true,"enum":["` + strings.Repeat("e", maxMirrorTokenLen+1) + `"]}],"presets":[]}`,
+		`{"type":"noname","adapter_version":1,"config_fields":[{"name":"","kind":"string","required":false}],"target_fields":[],"presets":[]}`,
+	}
+	raw = `{"types":[` + strings.Join(fieldTypes, ",") + `],"tools":{"uv":true,"` + strings.Repeat("k", maxMirrorNameLen+1) + `":true},"usage":[]}`
+	c, ok = validMirrorCaps(json.RawMessage(raw))
+	if !ok || len(c.Types) != 1 || c.Types[0].Type != "ok" || len(c.Types[0].Presets) != 1 || c.Types[0].Presets[0].Name != "good" {
+		t.Fatalf("types = %+v ok=%v, want type ok with preset good only", c.Types, ok)
+	}
+	if len(c.Tools) != 1 || !c.Tools["uv"] {
+		t.Fatalf("tools = %v, want uv only", c.Tools)
+	}
 	for name, bad := range map[string]string{"not an object": `"x"`, "wrong type": `{"types":"pypi"}`} {
 		if _, ok := validMirrorCaps(json.RawMessage(bad)); ok {
 			t.Fatalf("%s: accepted", name)
@@ -194,6 +213,19 @@ func TestValidMirrorClientCapsDropsPartsOnly(t *testing.T) {
 	}
 	if len(c.Setup) != 1 || c.Setup[0].Target != "native" {
 		t.Fatalf("setup = %+v, want the native row only", c.Setup)
+	}
+	longName := strings.Repeat("s", maxMirrorNameLen+1)
+	c, ok = validMirrorClientCaps(json.RawMessage(`{"port":7480,` +
+		`"sources":[{"name":"a","state":"ok"},{"name":"` + longName + `","state":"ok"},{"name":"b","state":"` + strings.Repeat("z", maxMirrorTokenLen+1) + `"}],` +
+		`"config":[{"target":"native","state":"current","files":[{"name":"` + strings.Repeat("f", maxMirrorTokenLen+1) + `","state":"written"}]},{"target":"wsl:A","state":"current","files":[]}],` +
+		`"setup":[{"target":"native","binary":"relative/agent","state":"absent"},{"target":"wsl:B","binary":"-u root /bin/sh","state":"absent"},` +
+		`{"target":"wsl:C","binary":"","state":"unknown"},{"target":"` + strings.Repeat("t", maxMirrorTargetLen+1) + `","binary":"/a","state":"absent"},` +
+		`{"target":"wsl:D","binary":"/opt/a $(id) ` + "`x`" + ` it's/agent","state":"absent"}]}`))
+	if !ok || len(c.Sources) != 1 || c.Sources[0].Name != "a" || len(c.Config) != 1 || c.Config[0].Target != "wsl:A" {
+		t.Fatalf("string bounds: sources %+v config %+v ok=%v", c.Sources, c.Config, ok)
+	}
+	if len(c.Setup) != 2 || c.Setup[0].Target != "wsl:C" || c.Setup[1].Target != "wsl:D" {
+		t.Fatalf("setup = %+v, want the empty binary and the absolute one (quoted by the portal) only", c.Setup)
 	}
 	c, ok = validMirrorClientCaps(json.RawMessage(`{"port":7480,"bridge_addr":"172.17.0.1","sources":null,"config":null,"setup":null}`))
 	if !ok || c.Port != 7480 || c.BridgeAddr != "172.17.0.1" || c.Sources == nil || c.Config == nil || c.Setup == nil {
@@ -229,14 +261,20 @@ func TestIngestMirrorCapsReachPortal(t *testing.T) {
 	}
 }
 
+// A mirror part over its bounds is dropped on its own; the rest of the
+// report still reaches the portal.
 func TestTransferReportMirrorBounds(t *testing.T) {
 	srv := NewTestServer()
 	fake := &fakePortalTransfers{}
 	srv.Portal = fake
 	ctx := context.Background()
-	report := func(m portal.AgentMirrorReport) error {
+	report := func(m portal.AgentMirrorReport) *portal.AgentMirrorReport {
+		t.Helper()
 		raw, _ := json.Marshal(portal.AgentTransferReport{Jobs: []portal.AgentTransferJobReport{}, Mirror: &m})
-		return srv.ingestTransferReport(ctx, transfersServerID, raw)
+		if err := srv.ingestTransferReport(ctx, transfersServerID, raw); err != nil {
+			t.Fatalf("report: %v", err)
+		}
+		return fake.reports[len(fake.reports)-1].Mirror
 	}
 	paths := func(n int) []string {
 		out := make([]string, n)
@@ -250,12 +288,11 @@ func TestTransferReportMirrorBounds(t *testing.T) {
 		Fills:   make([]portal.AgentMirrorFillResult, maxTransferReportMirrorFills), CacheDeletes: make([]portal.AgentMirrorCacheDeleteResult, maxTransferReportMirrorDeletes),
 	}
 	atBounds.Prefill[0].Artifacts = []portal.AgentMirrorArtifacts{{Paths: paths(maxTransferReportMirrorPaths - 1)}}
-	atBounds.Prefill[1].Artifacts = []portal.AgentMirrorArtifacts{{Paths: paths(1)}}
-	if err := report(atBounds); err != nil {
-		t.Fatalf("a report at its bounds: %v", err)
-	}
-	if len(fake.reports) != 1 || fake.reports[0].Mirror == nil || len(fake.reports[0].Mirror.Fills) != maxTransferReportMirrorFills {
-		t.Fatalf("the mirror part did not reach the portal: %+v", fake.reports)
+	atBounds.Prefill[1].Artifacts = make([]portal.AgentMirrorArtifacts, maxTransferReportMirrorArtifacts)
+	atBounds.Prefill[1].Artifacts[0].Paths = paths(1)
+	atBounds.Prefill[2].Entries = make([]portal.AgentMirrorPrefillEntryResult, maxTransferReportMirrorEntries)
+	if got := report(atBounds); got == nil || len(got.Fills) != maxTransferReportMirrorFills {
+		t.Fatalf("the mirror part at its bounds did not reach the portal: %+v", got)
 	}
 	over := map[string]func(m *portal.AgentMirrorReport){
 		"prefill": func(m *portal.AgentMirrorReport) { m.Prefill = append(m.Prefill, portal.AgentMirrorPrefillResult{}) },
@@ -264,19 +301,38 @@ func TestTransferReportMirrorBounds(t *testing.T) {
 			m.CacheDeletes = append(m.CacheDeletes, portal.AgentMirrorCacheDeleteResult{})
 		},
 		"paths": func(m *portal.AgentMirrorReport) {
-			m.Prefill[2].Artifacts = []portal.AgentMirrorArtifacts{{Paths: paths(1)}}
+			m.Prefill[3].Artifacts = []portal.AgentMirrorArtifacts{{Paths: paths(1)}}
+		},
+		"entries per run": func(m *portal.AgentMirrorReport) {
+			m.Prefill[4].Entries = make([]portal.AgentMirrorPrefillEntryResult, maxTransferReportMirrorEntries+1)
+		},
+		"artifacts per run": func(m *portal.AgentMirrorReport) {
+			m.Prefill[4].Artifacts = make([]portal.AgentMirrorArtifacts, maxTransferReportMirrorArtifacts+1)
 		},
 	}
 	for name, grow := range over {
 		m := atBounds
 		m.Prefill = slices.Clone(atBounds.Prefill)
 		grow(&m)
-		if err := report(m); !errors.Is(err, errAgentTransferReportInvalid) {
-			t.Fatalf("%s over its bound: err = %v", name, err)
+		if got := report(m); got != nil {
+			t.Fatalf("%s over its bound: the mirror part reached the portal", name)
 		}
 	}
-	if len(fake.reports) != 1 {
-		t.Fatalf("an oversized report reached the portal (%d reports)", len(fake.reports))
+}
+
+// An over-bound mirror part does not cost the report its job progress.
+func TestOverBoundMirrorReportStillRecordsJobProgress(t *testing.T) {
+	srv := NewTestServer()
+	seedTransferJob(t, srv, "job_m", transfersServerID)
+	raw, _ := json.Marshal(portal.AgentTransferReport{
+		Jobs:   []portal.AgentTransferJobReport{{JobID: "job_m", Phase: "transferring", BytesDone: 5, BytesTotal: 10, RateBPS: 1}},
+		Mirror: &portal.AgentMirrorReport{Fills: make([]portal.AgentMirrorFillResult, maxTransferReportMirrorFills+1)},
+	})
+	if err := srv.ingestTransferReport(context.Background(), transfersServerID, raw); err != nil {
+		t.Fatalf("report with an over-bound mirror part: %v", err)
+	}
+	if p, ok := srv.storageProgress.Get("job_m"); !ok || p.BytesDone != 5 {
+		t.Fatalf("progress = %+v ok=%v", p, ok)
 	}
 }
 

@@ -44,6 +44,10 @@ const (
 	maxTransferReportMirrorFills   = 256
 	maxTransferReportMirrorDeletes = 64
 	maxTransferReportMirrorPaths   = 20000
+	// Per prefill run: its entries (a profile's prefill list holds at most
+	// 500) and its artifact groups (one per source and holder).
+	maxTransferReportMirrorEntries   = 500
+	maxTransferReportMirrorArtifacts = 256
 )
 
 // errAgentTransferReportInvalid marks a report that cannot be decoded or is
@@ -132,7 +136,8 @@ func (s *Server) handleAgentTransferReport(w http.ResponseWriter, r *http.Reques
 }
 
 // ingestTransferReport is the transport-agnostic core of the report ingest. It
-// decodes and bounds the report, records the progress of the entries that name
+// decodes and bounds the report (a mirror part out of bounds is dropped on its
+// own), records the progress of the entries that name
 // a running job of serverID, and hands the report to the portal, which finishes
 // the jobs that report a terminal phase. A store error is returned (the agent
 // repeats a terminal outcome until the job leaves its document).
@@ -141,8 +146,14 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		return errors.Join(errAgentTransferReportInvalid, err)
 	}
-	if len(rep.Jobs) > maxTransferReportJobs || len(rep.HFLists) > maxTransferReportHFLists || !mirrorReportWithinBounds(rep.Mirror) {
+	if len(rep.Jobs) > maxTransferReportJobs || len(rep.HFLists) > maxTransferReportHFLists {
 		return errors.Join(errAgentTransferReportInvalid, errors.New("report too large"))
+	}
+	if !mirrorReportWithinBounds(rep.Mirror) {
+		// Only the mirror part is malformed: it is dropped, the jobs and
+		// listings still count.
+		slog.Warn("agent transfer report: mirror part out of bounds; dropped", "server_id", serverID)
+		rep.Mirror = nil
 	}
 	if s.Portal == nil {
 		return errors.New("transfer report: no portal")
@@ -173,6 +184,9 @@ func mirrorReportWithinBounds(m *portal.AgentMirrorReport) bool {
 	}
 	paths := 0
 	for _, run := range m.Prefill {
+		if len(run.Entries) > maxTransferReportMirrorEntries || len(run.Artifacts) > maxTransferReportMirrorArtifacts {
+			return false
+		}
 		for _, a := range run.Artifacts {
 			paths += len(a.Paths)
 			if paths > maxTransferReportMirrorPaths {
@@ -456,20 +470,40 @@ func (s *Server) ingestStorageTelemetry(ctx context.Context, serverID string, re
 
 // Bounds of the telemetry mirror blocks. A list over its bound, or one entry
 // that is malformed, is dropped on its own: the rest of the block stays (as
-// validInstallCaps does with its targets).
+// validInstallCaps does with its targets). A descriptor field out of bounds
+// drops its whole type, never the field alone: a type without one of its
+// fields would validate sources more loosely than its adapter does.
 const (
-	maxMirrorCapsTypes        = 32
-	maxMirrorCapsTypeFields   = 32 // config fields, and target fields, per type
-	maxMirrorCapsTypePresets  = 32
-	maxMirrorCapsTools        = 32
-	maxMirrorCapsUsage        = 256
-	maxMirrorClientSources    = 256
-	maxMirrorClientConfigs    = maxInstallTargets // native plus the WSL roots
-	maxMirrorClientFiles      = 8
-	maxMirrorClientSetups     = maxInstallTargets
-	maxMirrorClientBinaryLen  = 4096
-	maxMirrorCapsTypeNameLen  = 32
-	maxMirrorCapsSourceLength = 32 // a source name's longest form
+	maxMirrorCapsTypes       = 32
+	maxMirrorCapsTypeFields  = 32 // config fields, and target fields, per type
+	maxMirrorCapsTypePresets = 32
+	maxMirrorCapsTools       = 32
+	maxMirrorCapsUsage       = 256
+	maxMirrorCapsTypeNameLen = 32
+	// maxMirrorNameLen bounds a source name (its wire rule's longest form),
+	// a tool key and a variant group.
+	maxMirrorNameLen = 32
+	// maxMirrorTokenLen bounds a field's name and kind, an enum value, a
+	// preset name and config key, a state, a file name and a server id.
+	maxMirrorTokenLen = 64
+	// maxMirrorFieldEnum bounds an enum field's values.
+	maxMirrorFieldEnum = 64
+	// maxMirrorFieldPatternLen bounds a pattern field's regular expression.
+	maxMirrorFieldPatternLen = 512
+	// maxMirrorValueLen bounds a field default and a preset config value
+	// (the portal's own bound on a config value).
+	maxMirrorValueLen = 2048
+	// maxMirrorPresetRedirectHosts bounds a preset's redirect hosts (the
+	// portal's bound on a source's); a host is a DNS name.
+	maxMirrorPresetRedirectHosts = 16
+	maxMirrorHostLen             = 253
+	maxMirrorClientSources       = 256
+	maxMirrorClientConfigs       = maxInstallTargets // native plus the WSL roots
+	maxMirrorClientFiles         = 8
+	maxMirrorClientSetups        = maxInstallTargets
+	maxMirrorClientBinaryLen     = 4096
+	// maxMirrorTargetLen bounds a client target: native or wsl:<distro>.
+	maxMirrorTargetLen = 128
 )
 
 // agentMirrorCaps is the wire shape of the telemetry "mirror" block (mirrors
@@ -479,11 +513,11 @@ type agentMirrorCaps = portal.MirrorCaps
 // validMirrorCaps parses the block; only a block that is not a JSON object of
 // the right shape is invalid. Within it, a types list over
 // maxMirrorCapsTypes, a tools map over maxMirrorCapsTools and a usage list
-// over maxMirrorCapsUsage are dropped whole; a type without a name, with a
-// negative adapter version, a repeated name, or more fields or presets than
-// allowed is dropped on its own, as is a usage row without a source or with
-// negative figures. A negative local cap reads as none. Lists come back
-// non-nil.
+// over maxMirrorCapsUsage are dropped whole. A type that fails
+// validMirrorCapsType or repeats a name is dropped on its own, as is a preset
+// out of bounds (validMirrorCapsPreset), a tool key that is empty or too long,
+// and a usage row without a source or with negative figures. A negative local
+// cap reads as none. Lists come back non-nil.
 func validMirrorCaps(raw json.RawMessage) (agentMirrorCaps, bool) {
 	var c agentMirrorCaps
 	if err := json.Unmarshal(raw, &c); err != nil {
@@ -502,13 +536,19 @@ func validMirrorCaps(raw json.RawMessage) (agentMirrorCaps, bool) {
 		}
 	}
 	c.Types = types
-	if c.Tools == nil || len(c.Tools) > maxMirrorCapsTools {
-		c.Tools = map[string]bool{}
+	tools := map[string]bool{}
+	if len(c.Tools) <= maxMirrorCapsTools {
+		for k, v := range c.Tools {
+			if k != "" && len(k) <= maxMirrorNameLen {
+				tools[k] = v
+			}
+		}
 	}
+	c.Tools = tools
 	usage := []portal.MirrorSourceUsage{}
 	if len(c.Usage) <= maxMirrorCapsUsage {
 		for _, u := range c.Usage {
-			if u.Source == "" || len(u.Source) > maxMirrorCapsSourceLength || u.Entries < 0 || u.Bytes < 0 || u.PrefillBytes < 0 {
+			if u.Source == "" || len(u.Source) > maxMirrorNameLen || u.Entries < 0 || u.Bytes < 0 || u.PrefillBytes < 0 {
 				continue
 			}
 			usage = append(usage, u)
@@ -518,16 +558,49 @@ func validMirrorCaps(raw json.RawMessage) (agentMirrorCaps, bool) {
 	return c, true
 }
 
-// validMirrorCapsType checks one type descriptor's name, version and list
-// sizes.
+// validMirrorCapsType checks one type descriptor: its name, version, tool key,
+// list sizes and every field (validMirrorCapsField).
 func validMirrorCapsType(t portal.MirrorTypeDTO) bool {
-	return t.Type != "" && len(t.Type) <= maxMirrorCapsTypeNameLen && t.AdapterVersion >= 0 &&
-		len(t.ConfigFields) <= maxMirrorCapsTypeFields && len(t.TargetFields) <= maxMirrorCapsTypeFields &&
-		len(t.Presets) <= maxMirrorCapsTypePresets
+	if t.Type == "" || len(t.Type) > maxMirrorCapsTypeNameLen || t.AdapterVersion < 0 || len(t.Tool) > maxMirrorNameLen ||
+		len(t.ConfigFields) > maxMirrorCapsTypeFields || len(t.TargetFields) > maxMirrorCapsTypeFields ||
+		len(t.Presets) > maxMirrorCapsTypePresets {
+		return false
+	}
+	for _, f := range slices.Concat(t.ConfigFields, t.TargetFields) {
+		if !validMirrorCapsField(f) {
+			return false
+		}
+	}
+	return true
 }
 
-// normalizeMirrorCapsType gives a descriptor's lists and maps non-nil values,
-// as the agent marshals them.
+// validMirrorCapsField checks one field's name, kind, enum, pattern and
+// default against their bounds.
+func validMirrorCapsField(f portal.MirrorFieldDTO) bool {
+	if f.Name == "" || len(f.Name) > maxMirrorTokenLen || len(f.Kind) > maxMirrorTokenLen || len(f.Enum) > maxMirrorFieldEnum ||
+		len(f.Pattern) > maxMirrorFieldPatternLen || len(f.Default) > maxMirrorValueLen {
+		return false
+	}
+	return !slices.ContainsFunc(f.Enum, func(v string) bool { return len(v) > maxMirrorTokenLen })
+}
+
+// validMirrorCapsPreset checks one preset's name, variant group, config
+// (at most maxMirrorCapsTypeFields values) and redirect hosts.
+func validMirrorCapsPreset(p portal.MirrorPresetDTO) bool {
+	if p.Name == "" || len(p.Name) > maxMirrorTokenLen || len(p.VariantGroup) > maxMirrorNameLen ||
+		len(p.Config) > maxMirrorCapsTypeFields || len(p.RedirectHosts) > maxMirrorPresetRedirectHosts {
+		return false
+	}
+	for k, v := range p.Config {
+		if k == "" || len(k) > maxMirrorTokenLen || len(v) > maxMirrorValueLen {
+			return false
+		}
+	}
+	return !slices.ContainsFunc(p.RedirectHosts, func(h string) bool { return h == "" || len(h) > maxMirrorHostLen })
+}
+
+// normalizeMirrorCapsType drops the presets out of bounds and gives a
+// descriptor's lists and maps non-nil values, as the agent marshals them.
 func normalizeMirrorCapsType(t portal.MirrorTypeDTO) portal.MirrorTypeDTO {
 	if t.ConfigFields == nil {
 		t.ConfigFields = []portal.MirrorFieldDTO{}
@@ -535,17 +608,20 @@ func normalizeMirrorCapsType(t portal.MirrorTypeDTO) portal.MirrorTypeDTO {
 	if t.TargetFields == nil {
 		t.TargetFields = []portal.MirrorFieldDTO{}
 	}
-	if t.Presets == nil {
-		t.Presets = []portal.MirrorPresetDTO{}
-	}
-	for i := range t.Presets {
-		if t.Presets[i].Config == nil {
-			t.Presets[i].Config = map[string]string{}
+	presets := []portal.MirrorPresetDTO{}
+	for _, p := range t.Presets {
+		if !validMirrorCapsPreset(p) {
+			continue
 		}
-		if t.Presets[i].RedirectHosts == nil {
-			t.Presets[i].RedirectHosts = []string{}
+		if p.Config == nil {
+			p.Config = map[string]string{}
 		}
+		if p.RedirectHosts == nil {
+			p.RedirectHosts = []string{}
+		}
+		presets = append(presets, p)
 	}
+	t.Presets = presets
 	return t
 }
 
@@ -556,10 +632,11 @@ type agentMirrorClientCaps = portal.MirrorClientCaps
 // validMirrorClientCaps parses the block; only a block that is not a JSON
 // object of the right shape is invalid. Within it, a port outside 0..65535
 // reads as 0 and a bridge address that is not an IP as none; a sources,
-// config or setup list over its bound is dropped whole, and a config row
-// with too many files, or a setup row whose binary is too long or holds a
-// control character (an admin pastes it into a root shell), on its own.
-// Lists come back non-nil.
+// config or setup list over its bound is dropped whole, and a row whose
+// strings are out of bounds on its own. A setup row is also dropped when its
+// binary is not an absolute path or holds a control character: the binary
+// opens the setup command the portal prints (which shell-quotes it), and a
+// leading dash would read as a sudo option. Lists come back non-nil.
 func validMirrorClientCaps(raw json.RawMessage) (agentMirrorClientCaps, bool) {
 	var c agentMirrorClientCaps
 	if err := json.Unmarshal(raw, &c); err != nil {
@@ -573,13 +650,19 @@ func validMirrorClientCaps(raw json.RawMessage) (agentMirrorClientCaps, bool) {
 			c.BridgeAddr = ""
 		}
 	}
-	if c.Sources == nil || len(c.Sources) > maxMirrorClientSources {
-		c.Sources = []portal.MirrorSourceStatus{}
+	sources := []portal.MirrorSourceStatus{}
+	if len(c.Sources) <= maxMirrorClientSources {
+		for _, src := range c.Sources {
+			if src.Name != "" && len(src.Name) <= maxMirrorNameLen && len(src.State) <= maxMirrorTokenLen && len(src.ActiveServerID) <= maxMirrorTokenLen {
+				sources = append(sources, src)
+			}
+		}
 	}
+	c.Sources = sources
 	configs := []portal.MirrorConfigStatus{}
 	if len(c.Config) <= maxMirrorClientConfigs {
 		for _, cfg := range c.Config {
-			if len(cfg.Files) > maxMirrorClientFiles {
+			if !validMirrorClientConfig(cfg) {
 				continue
 			}
 			if cfg.Files == nil {
@@ -592,12 +675,30 @@ func validMirrorClientCaps(raw json.RawMessage) (agentMirrorClientCaps, bool) {
 	setups := []portal.MirrorSetupStatus{}
 	if len(c.Setup) <= maxMirrorClientSetups {
 		for _, st := range c.Setup {
-			if len(st.Binary) > maxMirrorClientBinaryLen || strings.ContainsFunc(st.Binary, unicode.IsControl) {
-				continue
+			if validMirrorClientSetup(st) {
+				setups = append(setups, st)
 			}
-			setups = append(setups, st)
 		}
 	}
 	c.Setup = setups
 	return c, true
+}
+
+// validMirrorClientConfig checks one config row's target, state and files.
+func validMirrorClientConfig(cfg portal.MirrorConfigStatus) bool {
+	if cfg.Target == "" || len(cfg.Target) > maxMirrorTargetLen || len(cfg.State) > maxMirrorTokenLen || len(cfg.Files) > maxMirrorClientFiles {
+		return false
+	}
+	return !slices.ContainsFunc(cfg.Files, func(f portal.MirrorConfigFile) bool {
+		return len(f.Name) > maxMirrorTokenLen || len(f.State) > maxMirrorTokenLen
+	})
+}
+
+// validMirrorClientSetup checks one setup row's target, state and binary
+// (empty, or an absolute path without control characters).
+func validMirrorClientSetup(st portal.MirrorSetupStatus) bool {
+	if st.Target == "" || len(st.Target) > maxMirrorTargetLen || len(st.State) > maxMirrorTokenLen || len(st.Binary) > maxMirrorClientBinaryLen {
+		return false
+	}
+	return st.Binary == "" || (strings.HasPrefix(st.Binary, "/") && !strings.ContainsFunc(st.Binary, unicode.IsControl))
 }
