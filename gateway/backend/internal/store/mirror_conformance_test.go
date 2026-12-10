@@ -422,14 +422,17 @@ func TestConformanceMirrorPrefillRunLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		results := []routing.MirrorPrefillResult{
-			{Position: 1, State: "failed", Code: "mirror.prefill_no_wheel", Message: "no wheel for the target"},
+			{Position: 1, Type: "pypi", Spec: "legacy-pkg", State: "failed", Code: "mirror.prefill_no_wheel", Message: "no wheel for the target"},
 			{Position: 0, State: "done"},
 		}
 		if err := s.PutMirrorPrefillResults(ctx, "mrun_1", results); err != nil {
 			t.Fatal(err)
 		}
 		// A second put replaces the whole result set.
-		results = []routing.MirrorPrefillResult{{Position: 0, State: "done"}, {Position: 1, State: "done"}}
+		results = []routing.MirrorPrefillResult{
+			{Position: 0, Type: "pypi", Spec: "torch==2.5.1", State: "done"},
+			{Position: 1, Type: "pypi", Spec: "numpy", State: "done"},
+		}
 		if err := s.PutMirrorPrefillResults(ctx, "mrun_1", results); err != nil {
 			t.Fatal(err)
 		}

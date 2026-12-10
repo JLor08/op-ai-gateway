@@ -5,6 +5,7 @@ package portal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"op-ai-gateway/internal/routing"
@@ -1349,5 +1350,51 @@ func TestMirrorUnknownFeaturesWorkAges(t *testing.T) {
 	}
 	if fresh := m.start(t, prof.ID); fresh.ID == run.ID || fresh.State != routing.MirrorPrefillQueued {
 		t.Fatalf("start after the stall = %+v", fresh)
+	}
+}
+
+// A result names its entry by the type and spec of the run's list, stored
+// with it, so it keeps naming the right package after the profile's list is
+// edited (positions then point into a different list).
+func TestPrefillResultKeepsItsSpecAfterListEdit(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch==2.8.0", "legacy-pkg"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	run := m.start(t, prof.ID)
+	m.report(t, run.ResolverServerID, AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{
+		RunID: run.ID, State: "failed", Code: "mirror.prefill_resolve_failed",
+		Entries: []AgentMirrorPrefillEntryResult{
+			{Index: 0, State: "ok"},
+			{Index: 1, State: "failed", Code: "mirror.prefill_no_wheel", Message: "sdist only"},
+			{Index: 7, State: "failed"}, // past the run's list: no type or spec
+		},
+	}}})
+	want := []MirrorPrefillResultDTO{
+		{Position: 0, Type: "pypi", Spec: "torch==2.8.0", State: "ok"},
+		{Position: 1, Type: "pypi", Spec: "legacy-pkg", State: "failed", Code: "mirror.prefill_no_wheel", Message: "sdist only"},
+		{Position: 7, State: "failed"},
+	}
+	byID := func() MirrorPrefillRunDTO {
+		t.Helper()
+		for _, r := range m.runs(t, prof.ID) {
+			if r.ID == run.ID {
+				return r
+			}
+		}
+		t.Fatalf("run %s gone", run.ID)
+		return MirrorPrefillRunDTO{}
+	}
+	if got := byID().Results; !slices.Equal(got, want) {
+		t.Fatalf("results = %+v, want %+v", got, want)
+	}
+
+	m.setPrefill(t, prof, "numpy", "torch==2.8.0")
+	if got := byID().Results; !slices.Equal(got, want) {
+		t.Fatalf("results after the list edit = %+v, want %+v", got, want)
+	}
+	raw, _ := json.Marshal(want[1])
+	if !strings.Contains(string(raw), `"type":"pypi","spec":"legacy-pkg"`) {
+		t.Fatalf("wire shape = %s", raw)
 	}
 }

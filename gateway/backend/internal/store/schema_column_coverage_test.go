@@ -166,7 +166,7 @@ func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
 			seeded: []string{"code", "created_at", "finished_at", "id", "profile_id", "progress_at", "resolver_server_id", "started_at", "state", "trigger_kind"},
 		},
 		"mirror_prefill_results": {
-			seeded: []string{"code", "message", "position", "run_id", "state"},
+			seeded: []string{"code", "message", "position", "run_id", "spec", "state", "type"},
 		},
 		"mirror_prefill_fills": {
 			seeded: []string{"code", "done", "failed", "holder_server_id", "paths_json", "progress_at", "run_id", "server_id", "source_name", "state"},

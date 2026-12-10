@@ -5831,6 +5831,8 @@ func migration133Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		`create table if not exists mirror_prefill_results (
 			run_id text not null references mirror_prefill_runs(id) on delete cascade,
 			position integer not null,
+			type text not null default '',
+			spec text not null default '',
 			state text not null,
 			code text not null default '',
 			message text not null default '',

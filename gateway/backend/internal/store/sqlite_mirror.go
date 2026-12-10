@@ -559,7 +559,7 @@ func (s *SQLStore) loadMirrorPrefillRunParts(ctx context.Context, runs []routing
 }
 
 func (s *SQLStore) loadMirrorPrefillResults(ctx context.Context, runs []routing.MirrorPrefillRun, byID map[string]int, in string, ids []any) error {
-	rows, err := s.query(ctx, `select run_id, position, state, code, message from mirror_prefill_results
+	rows, err := s.query(ctx, `select run_id, position, type, spec, state, code, message from mirror_prefill_results
 		where run_id in (`+in+`)`, ids...)
 	if err != nil {
 		return fmt.Errorf("list mirror prefill results: %w", err)
@@ -570,7 +570,7 @@ func (s *SQLStore) loadMirrorPrefillResults(ctx context.Context, runs []routing.
 			runID string
 			res   routing.MirrorPrefillResult
 		)
-		if err := rows.Scan(&runID, &res.Position, &res.State, &res.Code, &res.Message); err != nil {
+		if err := rows.Scan(&runID, &res.Position, &res.Type, &res.Spec, &res.State, &res.Code, &res.Message); err != nil {
 			return fmt.Errorf("scan mirror prefill result: %w", err)
 		}
 		if i, ok := byID[runID]; ok {
@@ -610,8 +610,8 @@ func (s *SQLStore) loadMirrorPrefillFills(ctx context.Context, runs []routing.Mi
 
 func (s *SQLStore) insertMirrorPrefillResults(ctx context.Context, tx *sql.Tx, runID string, results []routing.MirrorPrefillResult) error {
 	for _, res := range results {
-		if _, err := s.execOn(ctx, tx, `insert into mirror_prefill_results (run_id, position, state, code, message)
-			values (?, ?, ?, ?, ?)`, runID, res.Position, res.State, res.Code, res.Message); err != nil {
+		if _, err := s.execOn(ctx, tx, `insert into mirror_prefill_results (run_id, position, type, spec, state, code, message)
+			values (?, ?, ?, ?, ?, ?, ?)`, runID, res.Position, res.Type, res.Spec, res.State, res.Code, res.Message); err != nil {
 			if s.dl.isUniqueViolation(err) {
 				return ErrConflict
 			}

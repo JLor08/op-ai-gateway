@@ -435,9 +435,12 @@ type ServerMirrorRequest struct {
 }
 
 // MirrorPrefillResultDTO is one prefill entry's outcome, by its position in
-// the profile's list when the run started. State is ok or failed.
+// the profile's list when the run started, with that entry's type and spec
+// (empty when unknown). State is ok or failed.
 type MirrorPrefillResultDTO struct {
 	Position int    `json:"position"`
+	Type     string `json:"type"`
+	Spec     string `json:"spec"`
 	State    string `json:"state"`
 	Code     string `json:"code"`
 	Message  string `json:"message"`

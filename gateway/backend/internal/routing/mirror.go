@@ -130,10 +130,12 @@ type MirrorIdentity struct {
 }
 
 // MirrorPrefillResult is the outcome of one prefill entry, by its position in
-// the profile's list at run start.
+// the profile's list at run start, with that entry's type and spec (empty
+// when the list was not known), so the result keeps naming its package after
+// the list changes.
 type MirrorPrefillResult struct {
-	Position             int
-	State, Code, Message string
+	Position                         int
+	Type, Spec, State, Code, Message string
 }
 
 // MirrorPrefillFill is the fan-out of one artifact group of a run to one
