@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -135,9 +136,13 @@ func TestCloseWaitsForAPrefillInFlight(t *testing.T) {
 // hfUpstream is a hub serving org/m at hfSHA: the revision, the recursive
 // listing in two pages (the first linking the second absolutely, as the hub
 // does), the root directory listing and two files.
-type hfUpstream struct{ files map[string]string }
+type hfUpstream struct {
+	files map[string]string
+	asked *atomic.Int64 // requests answered
+}
 
 func (u hfUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
+	u.asked.Add(1)
 	reply := func(status int, body string, header ...string) (*http.Response, error) {
 		h := http.Header{"Content-Type": {"application/json"}}
 		for i := 0; i+1 < len(header); i += 2 {
@@ -177,33 +182,9 @@ func gitBlobID(content string) string {
 // endpoint's own base), fetches the matching files, and every path it
 // reports is a key of this server's store.
 func TestPrefillRunnerStoresHFPagesAndFiles(t *testing.T) {
-	up := hfUpstream{files: map[string]string{"config.json": `{"model_type":"demo"}`, "tokenizer.json": tokenizer}}
-	e := newSvc(t, func(o *Options) {
-		o.Prefill = prefill.New(prefill.Options{})
-		o.Adapters = []mirror.Adapter{huggingface.New()}
-		o.upstream = up
-	})
-	m := hfSection(t, e.srv)
-	m.Internet, m.Fills = true, nil
-	m.Prefill = []transfer.MirrorPrefillRun{{
-		RunID:   "pre-hf",
-		Target:  map[string]string{},
-		Sources: []transfer.MirrorRouteSource{{Name: "hf", Type: "huggingface", Primary: true}},
-		Entries: []transfer.MirrorPrefillEntry{{Index: 0, Type: "huggingface", Spec: `{"repo":"org/m","include":["*.json"]}`}},
-	}}
-	e.s.Apply(docOf(m))
-	r := waitReport(t, e.s, func(m *transfer.MirrorReport) bool { return len(m.Prefill) == 1 && m.Prefill[0].State != "running" })
-	p := r.Prefill[0]
-	if p.State != "done" || len(p.Entries) != 1 || p.Entries[0].State != "ok" {
-		t.Fatalf("prefill result %+v", p)
-	}
-	want := []string{
-		huggingface.RevisionKey("models", "org/m", "main"),
-		huggingface.TreeKey("models", "org/m", hfSHA, "", huggingface.TreeQuery{Recursive: true}),
-		huggingface.ResolveKey("models", "org/m", hfSHA, "config.json"),
-		huggingface.TreeKey("models", "org/m", hfSHA, "", huggingface.TreeQuery{Recursive: true, Cursor: "c2"}),
-		huggingface.ResolveKey("models", "org/m", hfSHA, "tokenizer.json"),
-	}
+	e, up := newHFPrefillSvc(t)
+	p := runHFPrefill(t, e)
+	want := hfPrefillKeys()
 	if len(p.Artifacts) != 1 || p.Artifacts[0].Source != "hf" || p.Artifacts[0].HolderServerID != "" {
 		t.Fatalf("artifacts %+v", p.Artifacts)
 	}
@@ -220,5 +201,93 @@ func TestPrefillRunnerStoresHFPagesAndFiles(t *testing.T) {
 	}
 	if got := e.body(t, "hf", want[4]); got != tokenizer {
 		t.Errorf("stored tokenizer %q", got)
+	}
+	if up.asked.Load() == 0 {
+		t.Error("the upstream was never asked")
+	}
+}
+
+func newHFPrefillSvc(t *testing.T) (*svcEnv, hfUpstream) {
+	t.Helper()
+	up := hfUpstream{files: map[string]string{"config.json": `{"model_type":"demo"}`, "tokenizer.json": tokenizer}, asked: &atomic.Int64{}}
+	e := newSvc(t, func(o *Options) {
+		o.Prefill = prefill.New(prefill.Options{})
+		o.Adapters = []mirror.Adapter{huggingface.New()}
+		o.upstream = up
+	})
+	m := hfSection(t, e.srv)
+	m.Internet, m.Fills = true, nil
+	e.s.Apply(docOf(m))
+	return e, up
+}
+
+// runHFPrefill runs a prefill of org/m's json files and returns its result,
+// which must be done.
+func runHFPrefill(t *testing.T, e *svcEnv) transfer.MirrorPrefillResult {
+	t.Helper()
+	m := hfSection(t, e.srv)
+	m.Internet, m.Fills = true, nil
+	m.Prefill = []transfer.MirrorPrefillRun{{
+		RunID:   "pre-hf",
+		Target:  map[string]string{},
+		Sources: []transfer.MirrorRouteSource{{Name: "hf", Type: "huggingface", Primary: true}},
+		Entries: []transfer.MirrorPrefillEntry{{Index: 0, Type: "huggingface", Spec: `{"repo":"org/m","include":["*.json"]}`}},
+	}}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, func(m *transfer.MirrorReport) bool { return len(m.Prefill) == 1 && m.Prefill[0].State != "running" })
+	p := r.Prefill[0]
+	if p.State != "done" || len(p.Entries) != 1 || p.Entries[0].State != "ok" {
+		t.Fatalf("prefill result %+v", p)
+	}
+	return p
+}
+
+// hfPrefillKeys are the paths runHFPrefill reports.
+func hfPrefillKeys() []string {
+	return []string{
+		huggingface.RevisionKey("models", "org/m", "main"),
+		huggingface.TreeKey("models", "org/m", hfSHA, "", huggingface.TreeQuery{Recursive: true}),
+		huggingface.ResolveKey("models", "org/m", hfSHA, "config.json"),
+		huggingface.TreeKey("models", "org/m", hfSHA, "", huggingface.TreeQuery{Recursive: true, Cursor: "c2"}),
+		huggingface.ResolveKey("models", "org/m", hfSHA, "tokenizer.json"),
+	}
+}
+
+// TestPrefillMarksOnDemandCopies: what a prefill run reports from copies
+// this server already stored on demand is marked prefill, with no upstream
+// request: a client fetched the revision, both listing pages and the files
+// first.
+func TestPrefillMarksOnDemandCopies(t *testing.T) {
+	e, up := newHFPrefillSvc(t)
+	tree := "hf/api/models/org/m/tree/" + hfSHA
+	for _, path := range []string{
+		"hf/api/models/org/m/revision/main",
+		tree + "?recursive=true&expand=false",
+		tree + "?recursive=true&expand=false&cursor=c2",
+		"hf/org/m/resolve/" + hfSHA + "/config.json",
+		"hf/org/m/resolve/" + hfSHA + "/tokenizer.json",
+	} {
+		if a := e.get(t, path, aiKey); a.status != 200 {
+			t.Fatalf("on-demand GET %s: %d %q", path, a.status, a.body)
+		}
+	}
+	want := hfPrefillKeys()
+	for _, k := range want {
+		if ent, ok := e.s.st.Lookup("hf", k); !ok || ent.Origin != store.OriginOnDemand {
+			t.Fatalf("%s before the run: entry %+v %v", k, ent, ok)
+		}
+	}
+	asked := up.asked.Load()
+	p := runHFPrefill(t, e)
+	if n := up.asked.Load() - asked; n != 0 {
+		t.Errorf("upstream requests during the run = %d, want 0", n)
+	}
+	if len(p.Artifacts) != 1 || len(p.Artifacts[0].Paths) != len(want) {
+		t.Fatalf("artifacts %+v", p.Artifacts)
+	}
+	for _, k := range want {
+		if ent, ok := e.s.st.Lookup("hf", k); !ok || ent.Origin != store.OriginPrefill {
+			t.Errorf("%s after the run: entry %+v %v", k, ent, ok)
+		}
 	}
 }

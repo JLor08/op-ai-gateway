@@ -133,10 +133,17 @@ func (s *Service) stored(source, key string) bool {
 	if _, ok := s.st.Lookup(source, key); !ok {
 		return false
 	}
-	if err := s.st.MarkOrigin(source, key, store.OriginPrefill); err != nil && !errors.Is(err, store.ErrNotFound) {
-		s.log.Debug("mirror: marking a filled entry as prefill failed", "source", source, "error", err)
-	}
+	s.markPrefill(source, key)
 	return true
+}
+
+// markPrefill marks key as prefill: a path a prefill run reported or a fill
+// took is part of a prefill, whether it was fetched for it or already
+// stored on demand. A key no longer stored is skipped.
+func (s *Service) markPrefill(source, key string) {
+	if err := s.st.MarkOrigin(source, key, store.OriginPrefill); err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.log.Debug("mirror: marking an entry as prefill failed", "source", source, "error", err)
+	}
 }
 
 // fetchThrough runs a GET of path on an adapter handler, discarding the

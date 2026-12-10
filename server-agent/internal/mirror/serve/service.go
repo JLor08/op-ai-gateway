@@ -97,6 +97,11 @@ type Options struct {
 // it would not be): the service takes progress as it comes, since checking
 // it would encode the whole artifact list after every file. The terminal
 // result is bounded by the service whatever the runner did.
+//
+// The paths a run reports without a holder are this server's store keys;
+// the service marks them prefill (a copy stored on demand before included)
+// as progress reports them, assuming each group's list only grows, and once
+// more in full from the terminal result.
 type PrefillRunner interface {
 	Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult
 }
@@ -452,9 +457,11 @@ func (s *Service) runPrefill(ctx context.Context, j *job[transfer.MirrorPrefillR
 		return prefillResult(run.RunID, stateFailed, codeIOFailed)
 	}
 	defer stop()
+	marked := map[string]int{} // source → paths of its holderless group marked
 	res := s.opts.Prefill.Run(ctx, run, base, func(p transfer.MirrorPrefillResult) {
 		// Within the bound by the PrefillRunner contract.
 		p = clonePrefill(p, run.RunID)
+		s.markReported(p.Artifacts, marked)
 		p.State = stateRunning
 		s.mu.Lock()
 		s.prefill.set(run.RunID, j, p)
@@ -462,10 +469,30 @@ func (s *Service) runPrefill(ctx context.Context, j *job[transfer.MirrorPrefillR
 	})
 	// Whatever runner resolved it, no result outgrows a report.
 	res, _ = transfer.BoundPrefillResult(clonePrefill(res, run.RunID))
+	s.markReported(res.Artifacts, map[string]int{})
 	if res.State != stateDone && res.State != stateFailed {
 		res.State = stateFailed
 	}
 	return res
+}
+
+// markReported marks the paths of arts held by this server (no holder) as
+// prefill, skipping per source the first marked[source] paths, which an
+// earlier report of the same run marked, and records the new counts.
+func (s *Service) markReported(arts []transfer.MirrorArtifacts, marked map[string]int) {
+	for _, g := range arts {
+		if g.HolderServerID != "" {
+			continue
+		}
+		from := marked[g.Source]
+		if from > len(g.Paths) {
+			from = 0 // not the list marked before: mark it whole
+		}
+		for _, p := range g.Paths[from:] {
+			s.markPrefill(g.Source, p)
+		}
+		marked[g.Source] = len(g.Paths)
+	}
 }
 
 // clonePrefill copies a runner's result, so the runner may keep changing its
