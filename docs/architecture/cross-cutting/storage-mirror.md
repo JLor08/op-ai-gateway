@@ -393,10 +393,13 @@ holder does not have count as the fill's failures, and the next run fills them a
 **States and codes.** A run moves `queued → resolving → filling → done | failed`. Codes:
 `mirror.resolver_lost` (the resolver lost eligibility), `mirror.prefill_too_large` (more than
 20 000 paths, or more than 512 KiB of encoded artifacts), `mirror.prefill_superseded`,
-`mirror.prefill_stalled` (a queued or resolving run without progress for 6 h, or a filling run
-whose last open fills all stalled), `mirror.prefill_failed`, `mirror.not_found`. A fill fails
-with `mirror.prefill_stalled` after 6 h without progress, and with `mirror.source_unknown` at once
-when its server loses the storage role or is known to lack `mirror_serve`. The gateway reconciles
+`mirror.prefill_stalled` (a queued or resolving run without progress for 6 h),
+`mirror.prefill_failed`, `mirror.not_found`. A fill fails on its own with
+`mirror.prefill_stalled` after 6 h without progress, and with `mirror.source_unknown` at once
+when its server loses the storage role or is known to lack `mirror_serve`. A filling run ends
+`done` once every fill is done or failed, whatever made its fills fail and in whatever order:
+fill failures, stalls included, do not fail the run, so the outcome never depends on the order
+in which the reconcile meets its fills. The gateway reconciles
 prefill work and cache deletes on mirror config writes, reports, capability changes and
 declaration flips, and on the storage sweeper's tick (every 30 s), so stalled work ends within a
 tick of its 6 h window even when no agent reports again.
@@ -518,6 +521,8 @@ serves a source. There is no linger.
   entries (under `keep` they still count against the cap) until a cache delete of the old name.
 - Native Windows and macOS programs are not configured: the Windows agent writes no native file
   (its WSL distros are configured), and `mirror-setup` runs on Linux only.
+- Query strings on index file links are dropped when a page is rewritten, so an index that
+  authenticates its file downloads through link queries (signed URLs) is not supported.
 - The PyTorch index roots are HTML with root-relative links that break under the mirror; `pip`
   and `uv` never read an index root, only project pages.
 
