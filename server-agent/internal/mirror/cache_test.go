@@ -372,3 +372,129 @@ func TestCacheLeaderCancelledWhenNoStreamRemains(t *testing.T) {
 		t.Fatal("the upstream request survived its last stream")
 	}
 }
+
+// metaWaiters returns how many callers wait on the shared fetch of key.
+func (c *Cache) metaWaiters(source, key string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if mf := c.metaFlights[flightKey{source, key}]; mf != nil {
+		return mf.refs
+	}
+	return 0
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestCacheMetaSingleFlight(t *testing.T) {
+	const n = 8
+	const ttl = 10 * time.Minute
+	page := "https://hub.example/simple/a/"
+	type result struct {
+		body []byte
+		err  error
+	}
+	run := func(t *testing.T, e *cacheEnv, gate chan struct{}, ctxs []context.Context) []result {
+		t.Helper()
+		out := make([]result, len(ctxs))
+		var wg sync.WaitGroup
+		for i, ctx := range ctxs {
+			wg.Go(func() {
+				_, body, err := e.cache.Meta(ctx, testSource(), "simple/a/", page, nil, ttl, nil)
+				out[i] = result{body, err}
+			})
+		}
+		waitFor(t, "all callers to join", func() bool { return e.cache.metaWaiters("pypi", "simple/a/") == len(ctxs) })
+		close(gate)
+		wg.Wait()
+		return out
+	}
+	newEnv := func(t *testing.T, gate *chan struct{}, body *atomic.Value) *cacheEnv {
+		return newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+			<-*gate
+			return respond(r, 200, body.Load().(string), "ETag", `"`+body.Load().(string)+`"`), nil
+		})
+	}
+	ctxs := func(k int) []context.Context {
+		out := make([]context.Context, k)
+		for i := range out {
+			out[i] = context.Background()
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name  string
+		stale bool
+	}{{"missing", false}, {"stale", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body atomic.Value
+			body.Store("v1")
+			gate := make(chan struct{})
+			e := newEnv(t, &gate, &body)
+			want := 0
+			if tc.stale {
+				close(gate)
+				if _, _, err := e.cache.Meta(context.Background(), testSource(), "simple/a/", page, nil, ttl, nil); err != nil {
+					t.Fatal(err)
+				}
+				want = 1
+				e.clk.advance(ttl + time.Minute)
+				body.Store("v2")
+				gate = make(chan struct{})
+			}
+			for i, r := range run(t, e, gate, ctxs(n)) {
+				if r.err != nil || string(r.body) != body.Load().(string) {
+					t.Fatalf("caller %d: %q, %v; want %q", i, r.body, r.err, body.Load())
+				}
+			}
+			if got := len(e.ft.requests()); got != want+1 {
+				t.Fatalf("%d upstream requests, want %d", got, want+1)
+			}
+			if got := len(e.ft.requests()[want].Header.Values("If-None-Match")); tc.stale != (got == 1) {
+				t.Fatalf("If-None-Match sent %d times on the shared refresh (stale=%v)", got, tc.stale)
+			}
+		})
+	}
+
+	t.Run("first caller cancelled", func(t *testing.T) {
+		var body atomic.Value
+		body.Store("v1")
+		gate := make(chan struct{})
+		e := newEnv(t, &gate, &body)
+		first, cancel := context.WithCancel(context.Background())
+		cs := append([]context.Context{first}, ctxs(n-1)...)
+		out := make([]result, len(cs))
+		var wg sync.WaitGroup
+		for i, ctx := range cs {
+			wg.Go(func() {
+				_, b, err := e.cache.Meta(ctx, testSource(), "simple/a/", page, nil, ttl, nil)
+				out[i] = result{b, err}
+			})
+		}
+		waitFor(t, "all callers to join", func() bool { return e.cache.metaWaiters("pypi", "simple/a/") == len(cs) })
+		cancel()
+		waitFor(t, "the cancelled caller to leave", func() bool { return e.cache.metaWaiters("pypi", "simple/a/") == len(cs)-1 })
+		close(gate)
+		wg.Wait()
+		if !errors.Is(out[0].err, context.Canceled) {
+			t.Fatalf("cancelled caller: err = %v", out[0].err)
+		}
+		for i, r := range out[1:] {
+			if r.err != nil || string(r.body) != "v1" {
+				t.Fatalf("caller %d: %q, %v", i+1, r.body, r.err)
+			}
+		}
+		if got := len(e.ft.requests()); got != 1 {
+			t.Fatalf("%d upstream requests, want 1", got)
+		}
+	})
+}

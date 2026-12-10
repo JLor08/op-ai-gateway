@@ -44,8 +44,9 @@ type Cache struct {
 	f   *Fetcher
 	now func() time.Time
 
-	mu      sync.Mutex
-	flights map[flightKey]*flight
+	mu          sync.Mutex
+	flights     map[flightKey]*flight
+	metaFlights map[flightKey]*metaFlight
 }
 
 type flightKey struct{ source, key string }
@@ -89,7 +90,11 @@ func (fl *flight) notify() {
 
 // NewCache returns a cache over st that fetches with f.
 func NewCache(st *store.Store, f *Fetcher) *Cache {
-	return &Cache{st: st, f: f, now: time.Now, flights: map[flightKey]*flight{}}
+	return &Cache{
+		st: st, f: f, now: time.Now,
+		flights:     map[flightKey]*flight{},
+		metaFlights: map[flightKey]*metaFlight{},
+	}
 }
 
 // Artifact returns the artifact stored under key, fetching it from
@@ -283,30 +288,116 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 // ErrMissOffline. What transform returns (body and meta) is what is stored;
 // the upstream content-type and etag are kept unless transform overrides
 // them. A nil transform stores the body as fetched.
+//
+// Concurrent callers that need a fetch for the same key share one upstream
+// request (made with the first caller's h and transform) and its result,
+// whose body they must not modify; a fresh entry is read without touching
+// the shared fetch.
 func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h http.Header, ttl time.Duration,
 	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
 ) (store.Entry, []byte, error) {
-	old, stale, haveOld := c.storedMeta(src.Name, key)
-	if haveOld && c.now().Sub(old.FetchedAt) < ttl {
-		return old, stale, nil
+	k := flightKey{src.Name, key}
+	for attempt := 0; ; attempt++ {
+		old, stale, haveOld := c.storedMeta(src.Name, key)
+		if haveOld && c.fresh(old, ttl) {
+			return old, stale, nil
+		}
+		c.mu.Lock()
+		mf := c.metaFlights[k]
+		if mf == nil && attempt == 0 {
+			// A shared refresh may have stored a fresh copy since the read.
+			if e, ok := c.st.Lookup(src.Name, key); ok && c.fresh(e, ttl) {
+				c.mu.Unlock()
+				continue
+			}
+		}
+		if mf == nil {
+			hdr := h.Clone()
+			if hdr == nil {
+				hdr = http.Header{}
+			}
+			if etag := old.Meta["etag"]; haveOld && etag != "" {
+				hdr.Set("If-None-Match", etag)
+			}
+			fctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+			mf = &metaFlight{key: k, cancel: cancel, done: make(chan struct{})}
+			c.metaFlights[k] = mf
+			go c.leadMeta(fctx, mf, src, key, upstreamURL, hdr, old, stale, haveOld, transform)
+		}
+		mf.refs++
+		c.mu.Unlock()
+
+		var e store.Entry
+		var body []byte
+		var err error
+		select {
+		case <-mf.done:
+			e, body, err = mf.entry, mf.body, mf.err
+		case <-ctx.Done():
+			c.releaseMeta(mf)
+			err = ctx.Err()
+		}
+		switch {
+		case err == nil:
+			return e, body, nil
+		case haveOld && ctx.Err() == nil:
+			return old, stale, nil
+		case errors.Is(err, ErrOffline):
+			return store.Entry{}, nil, ErrMissOffline
+		}
+		return store.Entry{}, nil, err
 	}
-	hdr := h.Clone()
-	if hdr == nil {
-		hdr = http.Header{}
+}
+
+// metaFlight is one shared metadata fetch. refs is guarded by Cache.mu; the
+// result fields are written before done is closed and read only after it.
+type metaFlight struct {
+	key    flightKey
+	cancel context.CancelFunc
+	done   chan struct{}
+	refs   int
+
+	entry store.Entry
+	body  []byte
+	err   error
+}
+
+// leadMeta runs the fetch of mf under its own context, which ends when the
+// fetch does or when every caller left.
+func (c *Cache) leadMeta(ctx context.Context, mf *metaFlight, src Source, key, upstreamURL string, hdr http.Header,
+	old store.Entry, stale []byte, haveOld bool,
+	transform func([]byte, *http.Response) ([]byte, map[string]string, error),
+) {
+	defer mf.cancel()
+	mf.entry, mf.body, mf.err = c.refreshMeta(ctx, src, key, upstreamURL, hdr, old, stale, haveOld, transform)
+	c.mu.Lock()
+	if c.metaFlights[mf.key] == mf {
+		delete(c.metaFlights, mf.key)
 	}
-	if etag := old.Meta["etag"]; haveOld && etag != "" {
-		hdr.Set("If-None-Match", etag)
+	c.mu.Unlock()
+	close(mf.done)
+}
+
+// releaseMeta drops a caller that stopped waiting. The last one cancels the
+// fetch and takes it out of the map, so a later call starts afresh.
+func (c *Cache) releaseMeta(mf *metaFlight) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if mf.refs--; mf.refs > 0 {
+		return
 	}
-	e, body, err := c.refreshMeta(ctx, src, key, upstreamURL, hdr, old, stale, haveOld, transform)
-	switch {
-	case err == nil:
-		return e, body, nil
-	case haveOld && ctx.Err() == nil:
-		return old, stale, nil
-	case errors.Is(err, ErrOffline):
-		return store.Entry{}, nil, ErrMissOffline
+	select {
+	case <-mf.done:
+	default:
+		mf.cancel()
+		if c.metaFlights[mf.key] == mf {
+			delete(c.metaFlights, mf.key)
+		}
 	}
-	return store.Entry{}, nil, err
+}
+
+func (c *Cache) fresh(e store.Entry, ttl time.Duration) bool {
+	return c.now().Sub(e.FetchedAt) < ttl
 }
 
 // storedMeta reads the stored document of key, if any.
