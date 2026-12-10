@@ -639,3 +639,57 @@ func TestCacheHeadOnMissWarmsCache(t *testing.T) {
 		return ok
 	})
 }
+
+func TestCacheRequestDuringCommitJoinsIt(t *testing.T) {
+	data := []byte(strings.Repeat("committed ", 300))
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	inCommit, unblock := make(chan struct{}), make(chan struct{})
+	var unblockOnce sync.Once
+	release := func() { unblockOnce.Do(func() { close(unblock) }) }
+	t.Cleanup(release)
+	e.cache.commitHook = func(string) {
+		close(inCommit)
+		<-unblock
+	}
+	ctx := context.Background()
+	a, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = pw.Write(data)
+		_ = pw.Close()
+	}()
+	select {
+	case <-inCommit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the commit never started")
+	}
+	// The only stream leaves while the commit runs ...
+	_ = a.Close()
+	// ... and a new request arrives before it finished.
+	type result struct {
+		s   Stream
+		err error
+	}
+	bCh := make(chan result, 1)
+	go func() {
+		s, err := e.cache.Artifact(ctx, testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+		bCh <- result{s, err}
+	}()
+	waitFor(t, "the new request to join the committing flight", func() bool { return e.cache.artifactWaiters("pypi", "k") == 1 })
+	release()
+	r := <-bCh
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	got, err := io.ReadAll(r.s)
+	_ = r.s.Close()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("second caller: err = %v, equal = %v", err, bytes.Equal(got, data))
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d upstream requests, want 1", n)
+	}
+}

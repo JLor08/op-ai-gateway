@@ -206,12 +206,28 @@ func (c *Cache) keep(fl *flight) {
 	c.mu.Unlock()
 }
 
+// keepCommitting keeps fl in the map while it commits, even when its last
+// stream closes meanwhile, so a request arriving during the commit waits for
+// it instead of starting a second download. A flight that its last stream
+// already took out of the map is put back, unless a new one replaced it.
+func (c *Cache) keepCommitting(fl *flight) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fl.keep = true
+	if c.flights[fl.key] == nil {
+		c.flights[fl.key] = fl
+	}
+}
+
 // lead runs the download of fl, then commits or aborts it outside fl.mu, so
 // a slow commit (it fsyncs the whole file) blocks only this flight's
 // waiters.
 func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, expectSHA256 string, origin store.Origin) {
 	defer fl.cancel()
 	w, err := c.download(ctx, fl, src, upstreamURL)
+	if err == nil {
+		c.keepCommitting(fl)
+	}
 	fl.mu.Lock()
 	fl.finishing = true
 	ctype := fl.ctype
