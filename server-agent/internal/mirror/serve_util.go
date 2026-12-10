@@ -34,6 +34,15 @@ const (
 	// server id of the mirror server that answered, empty when the resolver
 	// answered from its own store or upstream.
 	HeaderHolder = "X-OP-Mirror-Holder"
+	// HeaderSHA256 carries the lower-hex SHA-256 of the body a peer answer
+	// sends; HeaderUnverified ("1") says the holder's entry was never checked
+	// against a published hash. A resolver sends HeaderExpectSHA256 with the
+	// hash it expects, and HeaderBase with the client-visible base URL of the
+	// source (see ValidBase).
+	HeaderSHA256       = "X-OP-Mirror-SHA256"
+	HeaderUnverified   = "X-OP-Mirror-Unverified"
+	HeaderExpectSHA256 = "X-OP-Mirror-Expect-SHA256"
+	HeaderBase         = "X-OP-Mirror-Base"
 )
 
 // Error codes of mirror answers. They are fixed per code; the message never

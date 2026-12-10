@@ -5,14 +5,19 @@ package mirror
 
 import (
 	"context"
+	"crypto/sha1" //nolint:gosec // git blob ids are SHA-1; this verifies a published id, not a security property of ours
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"op-ai-server-agent/internal/mirror/store"
 	"os"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 )
@@ -33,7 +38,30 @@ const (
 	// of the upstream Content-Type and ETag headers.
 	metaContentType = "content-type"
 	metaETag        = "etag"
+	// MetaLink is the stored meta key of the upstream's (or a peer's) Link
+	// header of a metadata document.
+	MetaLink = "link"
 )
+
+// ErrUnverifiedMismatch: a stored unverified entry does not match the hash a
+// checked request published for it; nothing is served.
+var ErrUnverifiedMismatch = fmt.Errorf("mirror: stored unverified content does not match the published hash: %w", store.ErrIntegrity)
+
+// Check is what an artifact is verified against: a SHA-256 of the body
+// and/or the git blob id (SHA-1 over "blob <Size>\x00" plus the body) with
+// the body's Size, which GitBlobSHA1 requires (>= 0). An empty Check is
+// ErrIntegrityUnknown.
+type Check struct {
+	SHA256, GitBlobSHA1 string
+	Size                int64
+}
+
+func (c Check) valid() bool {
+	if c.SHA256 == "" && c.GitBlobSHA1 == "" {
+		return false
+	}
+	return c.GitBlobSHA1 == "" || c.Size >= 0
+}
 
 // Stream is an artifact being served: a complete stored blob, or a download
 // still in flight that the reader follows as it grows.
@@ -89,6 +117,13 @@ type flight struct {
 	done      bool        // finished; the flight has left Cache.flights
 	err       error       // set with done on failure
 	entry     store.Entry // set with done on success
+
+	// The rest is set by Artifact* before the flight starts and by lead
+	// alone afterwards.
+	lax        bool      // started by ArtifactUnverified: a checked call never joins it
+	chk        Check     // what lead verifies against
+	gitHash    hash.Hash // git blob hasher, fed by copyBody; nil without GitBlobSHA1
+	unverified bool      // commit the entry as unverified
 }
 
 // notify wakes every waiter. Called with fl.mu held.
@@ -146,7 +181,7 @@ func (c *Cache) get(ctx context.Context, src Source, key, upstreamURL string, h 
 	}
 	if resp.StatusCode >= 500 {
 		_ = resp.Body.Close()
-		return nil, &StatusError{Status: resp.StatusCode}
+		return nil, newStatusError(resp)
 	}
 	if resp.Header.Get(HeaderMirror) == MissOffline {
 		// The peer's miss offline is ours too (not "not found").
@@ -156,23 +191,51 @@ func (c *Cache) get(ctx context.Context, src Source, key, upstreamURL string, h 
 	return resp, nil
 }
 
-// Artifact returns the artifact stored under key, fetching it from
-// upstreamURL on a miss and verifying it against expectSHA256 ("" = no
-// check; a peer cache refuses it with ErrIntegrityUnknown). Concurrent
-// misses share one fetch; every caller streams the bytes as they arrive.
-// When the check fails, every open stream's final Read
-// returns the error. The download runs under its own context and is
-// cancelled only when no stream of it remains. ctx bounds the wait for the
-// upstream answer and the reads of a stream that follows a download in
-// flight. The caller must Close the stream.
+// Artifact is ArtifactChecked with a SHA-256 check; an empty expectSHA256 is
+// ErrIntegrityUnknown.
 func (c *Cache) Artifact(ctx context.Context, src Source, key, upstreamURL, expectSHA256 string, origin store.Origin) (Stream, error) {
-	if c.peer != nil && expectSHA256 == "" {
+	return c.ArtifactChecked(ctx, src, key, upstreamURL, Check{SHA256: expectSHA256}, origin)
+}
+
+// ArtifactChecked returns the artifact stored under key, fetching it from
+// upstreamURL on a miss and verifying it against chk (an empty Check is
+// ErrIntegrityUnknown, on every cache). Concurrent misses share one fetch;
+// every caller streams the bytes as they arrive. When the check fails, every
+// open stream's final Read returns the error. The download runs under its
+// own context and is cancelled only when no stream of it remains. ctx bounds
+// the wait for the upstream answer and the reads of a stream that follows a
+// download in flight. The caller must Close the stream.
+//
+// A hit of a verified entry is served without comparing. A hit of an
+// unverified entry is compared with chk.SHA256 (or, with only GitBlobSHA1,
+// with the blob's git id): equal marks it verified, different is
+// ErrUnverifiedMismatch. A checked call never joins an unverified flight; it
+// waits for it to end and looks again.
+func (c *Cache) ArtifactChecked(ctx context.Context, src Source, key, upstreamURL string, chk Check, origin store.Origin) (Stream, error) {
+	if !chk.valid() {
 		return nil, ErrIntegrityUnknown
 	}
+	return c.artifact(ctx, src, key, upstreamURL, chk, false, origin)
+}
+
+// ArtifactUnverified is ArtifactChecked for content with no published hash:
+// the source must allow it (Source.AllowUnverified, else ErrIntegrityUnknown
+// and no request). Upstream bytes are stored as unverified entries. From a
+// peer cache the answer must carry HeaderSHA256, which the body is verified
+// against; the entry is unverified exactly when the answer carries
+// HeaderUnverified "1". A stored entry is served as it is.
+func (c *Cache) ArtifactUnverified(ctx context.Context, src Source, key, upstreamURL string, origin store.Origin) (Stream, error) {
+	if !src.AllowUnverified {
+		return nil, ErrIntegrityUnknown
+	}
+	return c.artifact(ctx, src, key, upstreamURL, Check{}, true, origin)
+}
+
+func (c *Cache) artifact(ctx context.Context, src Source, key, upstreamURL string, chk Check, lax bool, origin store.Origin) (Stream, error) {
 	k := flightKey{src.Name, key}
 	for attempt := 0; ; attempt++ {
-		if s, ok := c.openHit(src.Name, key); ok {
-			return s, nil
+		if s, ok, err := c.openHit(src.Name, key, chk, lax); err != nil || ok {
+			return s, err
 		}
 		c.mu.Lock()
 		fl := c.flights[k]
@@ -182,11 +245,18 @@ func (c *Cache) Artifact(ctx context.Context, src Source, key, upstreamURL, expe
 			c.mu.Unlock()
 			continue
 		}
+		if fl != nil && fl.lax && !lax {
+			c.mu.Unlock()
+			if err := c.awaitFlight(ctx, fl); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if fl == nil {
 			lctx, cancel := context.WithCancel(context.Background())
-			fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), size: -1}
+			fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), size: -1, lax: lax, chk: chk}
 			c.flights[k] = fl
-			go c.lead(lctx, fl, src, upstreamURL, expectSHA256, origin)
+			go c.lead(lctx, fl, src, upstreamURL, origin)
 		}
 		fl.refs++
 		c.mu.Unlock()
@@ -194,17 +264,84 @@ func (c *Cache) Artifact(ctx context.Context, src Source, key, upstreamURL, expe
 	}
 }
 
-// openHit opens the stored blob of key, if there is one.
-func (c *Cache) openHit(source, key string) (Stream, bool) {
+// awaitFlight waits until fl has ended, without taking a reference on it.
+func (c *Cache) awaitFlight(ctx context.Context, fl *flight) error {
+	for {
+		fl.mu.Lock()
+		done, ch := fl.done, fl.changed
+		fl.mu.Unlock()
+		if done {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// openHit opens the stored blob of key, if there is one. A hit of an
+// unverified entry on a checked call is compared with chk first (see
+// ArtifactChecked); a mismatch is an error and nothing is opened.
+func (c *Cache) openHit(source, key string, chk Check, lax bool) (Stream, bool, error) {
 	e, ok := c.st.Lookup(source, key)
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
 	b, err := c.st.OpenBlob(e)
 	if err != nil {
-		return nil, false // evicted or replaced meanwhile: fetch
+		return nil, false, nil // evicted or replaced meanwhile: fetch
 	}
-	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[metaContentType]}, true
+	if e.Unverified && !lax {
+		if err := c.verifyHeld(b, e, chk); err != nil {
+			_ = b.Close()
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		e.Unverified = false
+	}
+	return newBlobStream(b, e), true, nil
+}
+
+// verifyHeld checks the unverified entry e (open as b) against chk and marks
+// it verified when they agree.
+func (c *Cache) verifyHeld(b *store.Blob, e store.Entry, chk Check) error {
+	if chk.SHA256 != "" {
+		if !strings.EqualFold(chk.SHA256, e.SHA256) {
+			return ErrUnverifiedMismatch
+		}
+	} else if err := matchGitBlob(b, chk); err != nil {
+		return err
+	}
+	return c.st.MarkVerified(e.Source, e.Key)
+}
+
+// matchGitBlob hashes the stored blob b as a git blob and compares it with
+// chk, then rewinds b.
+func matchGitBlob(b *store.Blob, chk Check) error {
+	h := newGitBlobHash(chk.Size)
+	n, err := io.Copy(h, b)
+	if err != nil {
+		return err
+	}
+	if _, err := b.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if n != chk.Size || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), chk.GitBlobSHA1) {
+		return ErrUnverifiedMismatch
+	}
+	return nil
+}
+
+// newGitBlobHash returns a SHA-1 hasher primed with the git blob header of a
+// size-byte body.
+func newGitBlobHash(size int64) hash.Hash {
+	h := sha1.New() //nolint:gosec // see the import
+	_, _ = fmt.Fprintf(h, "blob %d\x00", size)
+	return h
 }
 
 // join waits until fl streams (or finished) and returns a stream of it. The
@@ -238,7 +375,7 @@ func (c *Cache) join(ctx context.Context, fl *flight) (Stream, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[metaContentType]}, nil
+		return newBlobStream(b, e), nil
 	}
 	// Started and not finishing: the writer is open, and stays open until
 	// lead sets finishing, which needs fl.mu.
@@ -288,15 +425,18 @@ func (c *Cache) keepCommitting(fl *flight) {
 // lead runs the download of fl, then commits or aborts it outside fl.mu, so
 // a slow commit (it fsyncs the whole file) blocks only this flight's
 // waiters.
-func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, expectSHA256 string, origin store.Origin) {
+func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL string, origin store.Origin) {
 	defer fl.cancel()
+	if fl.chk.GitBlobSHA1 != "" {
+		fl.gitHash = newGitBlobHash(fl.chk.Size)
+	}
 	w, err := c.download(ctx, fl, src, upstreamURL)
 	if err == nil {
 		c.keepCommitting(fl)
 	}
 	fl.mu.Lock()
 	fl.finishing = true
-	ctype := fl.ctype
+	ctype, written := fl.ctype, fl.written
 	fl.mu.Unlock()
 	var entry store.Entry
 	switch {
@@ -306,7 +446,7 @@ func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, e
 		if c.commitHook != nil {
 			c.commitHook(fl.key.key)
 		}
-		entry, err = w.Commit(map[string]string{metaContentType: ctype}, origin, expectSHA256)
+		entry, err = c.commitFlight(fl, w, map[string]string{metaContentType: ctype}, origin, written)
 	}
 	// Leave the map before reporting done: a caller that no longer finds
 	// the flight finds the committed entry, or fetches again after a
@@ -322,6 +462,19 @@ func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, e
 	fl.mu.Unlock()
 }
 
+// commitFlight verifies the git blob id (when asked for) and commits w, as an
+// unverified entry when the flight is one.
+func (c *Cache) commitFlight(fl *flight, w *store.Writer, meta map[string]string, origin store.Origin, written int64) (store.Entry, error) {
+	if fl.gitHash != nil && (written != fl.chk.Size || !strings.EqualFold(hex.EncodeToString(fl.gitHash.Sum(nil)), fl.chk.GitBlobSHA1)) {
+		w.Abort()
+		return store.Entry{}, store.ErrIntegrity
+	}
+	if fl.unverified {
+		return w.CommitUnverifiedExpect(meta, origin, fl.chk.SHA256)
+	}
+	return w.Commit(meta, origin, fl.chk.SHA256)
+}
+
 // download fetches upstreamURL into a store writer, publishing progress on
 // fl. It returns the writer (nil when none was begun) and the first error.
 func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamURL string) (*store.Writer, error) {
@@ -335,13 +488,40 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 	body := newIdleBody(ctx, resp.Body)
 	defer body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, &StatusError{Status: resp.StatusCode}
+		return nil, newStatusError(resp)
+	}
+	if err := c.planCommit(fl, resp); err != nil {
+		return nil, err
 	}
 	w, err := c.beginDownload(fl, resp)
 	if err != nil {
 		return w, err
 	}
 	return w, c.copyBody(fl, w, body)
+}
+
+// planCommit decides how fl's download is verified and committed. An
+// unverified call upstream commits unverified; from a peer it takes the
+// SHA-256 the answer states (HeaderSHA256, required) as the check and is
+// unverified exactly when the peer says so.
+func (c *Cache) planCommit(fl *flight, resp *http.Response) error {
+	if !fl.lax {
+		return nil
+	}
+	if c.peer == nil {
+		fl.unverified = true
+		return nil
+	}
+	sum := resp.Header.Get(HeaderSHA256)
+	if len(sum) != sha256.Size*2 || !isLowerHex(sum) {
+		return ErrIntegrityUnknown
+	}
+	fl.chk.SHA256 = sum
+	fl.unverified = false
+	if resp.Header.Get(HeaderUnverified) == "1" {
+		fl.unverified = true
+	}
+	return nil
 }
 
 // beginDownload opens the store writer for fl, announces the expected size
@@ -374,6 +554,9 @@ func (c *Cache) copyBody(fl *flight, w *store.Writer, body io.Reader) error {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return werr
 			}
+			if fl.gitHash != nil {
+				_, _ = fl.gitHash.Write(buf[:n])
+			}
 			fl.mu.Lock()
 			fl.written += int64(n)
 			fl.notify()
@@ -386,6 +569,13 @@ func (c *Cache) copyBody(fl *flight, w *store.Writer, body io.Reader) error {
 			return fmt.Errorf("%w: %w", ErrUpstream, rerr)
 		}
 	}
+}
+
+// Remove deletes exactly the entry key of src (no prefix match); a missing
+// entry is not an error.
+func (c *Cache) Remove(src Source, key string) error {
+	_, err := c.st.Remove(src.Name, key)
+	return err
 }
 
 // Meta returns the metadata document stored under key, refreshing it from
@@ -621,7 +811,7 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 		e, err := c.putMeta(src.Name, key, stale, meta, old.Origin)
 		return e, stale, err
 	case resp.StatusCode != http.StatusOK:
-		return store.Entry{}, nil, &StatusError{Status: resp.StatusCode}
+		return store.Entry{}, nil, newStatusError(resp)
 	}
 	raw, err := io.ReadAll(io.LimitReader(body, maxMetaBytes+1))
 	if err != nil {
@@ -636,6 +826,9 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 	}
 	if etag := resp.Header.Get("ETag"); etag != "" {
 		meta[metaETag] = etag
+	}
+	if link := resp.Header.Get("Link"); link != "" {
+		meta[MetaLink] = link
 	}
 	out := raw
 	if transform != nil && c.peer == nil {
@@ -707,6 +900,29 @@ type blobStream struct {
 	*store.Blob
 	size  int64
 	ctype string
+	entry store.Entry
+}
+
+func newBlobStream(b *store.Blob, e store.Entry) *blobStream {
+	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[metaContentType], entry: e}
+}
+
+// StreamEntry returns the stored entry s serves: true for a complete stored
+// blob, false while the download is still in flight.
+func StreamEntry(s Stream) (store.Entry, bool) {
+	if b, ok := s.(*blobStream); ok {
+		return b.entry, true
+	}
+	return store.Entry{}, false
+}
+
+func isLowerHex(s string) bool {
+	for i := range len(s) {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *blobStream) Size() int64         { return s.size }

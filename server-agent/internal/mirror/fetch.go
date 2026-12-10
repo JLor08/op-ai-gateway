@@ -15,6 +15,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -127,7 +128,7 @@ func (f *Fetcher) Get(ctx context.Context, src Source, rawURL string, h http.Hea
 	st := &fetchState{src: src, base: base}
 	st.allowed = func(host string) bool {
 		host = normalizeHost(host)
-		return host == base || slices.ContainsFunc(src.RedirectHosts, func(r string) bool { return normalizeHost(r) == host })
+		return host == base || slices.ContainsFunc(src.RedirectHosts, func(r string) bool { return redirectHostMatches(normalizeHost(r), host) })
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "https" || !st.allowed(u.Host) {
@@ -148,9 +149,25 @@ func (f *Fetcher) Get(ctx context.Context, src Source, rawURL string, h http.Hea
 	}
 	if resp.StatusCode >= 500 {
 		_ = resp.Body.Close()
-		return nil, &StatusError{Status: resp.StatusCode}
+		return nil, newStatusError(resp)
 	}
 	return resp, nil
+}
+
+// redirectHostMatches reports whether the allowed host pattern matches host
+// (both normalized). A pattern "*.d" matches "x.d" with one or more labels
+// before ".d", never "d" itself, and only when d has at least two labels
+// (so "*.co" matches nothing); any other pattern matches exactly.
+func redirectHostMatches(pattern, host string) bool {
+	domain, wild := strings.CutPrefix(pattern, "*.")
+	if !wild {
+		return pattern == host
+	}
+	if !strings.Contains(domain, ".") || slices.Contains(strings.Split(domain, "."), "") {
+		return false
+	}
+	prefix, ok := strings.CutSuffix(host, "."+domain)
+	return ok && !slices.Contains(strings.Split(prefix, "."), "")
 }
 
 // upstreamError maps a transport error of a request to host. A *url.Error's
@@ -220,7 +237,49 @@ func (f *Fetcher) refused(src Source, u *url.URL) {
 
 // StatusError is an upstream answer the mirror cannot use: a 5xx from the
 // fetcher, or any status but 200 for an artifact. It is an ErrUpstream.
-type StatusError struct{ Status int }
+//
+// Header holds only the upstream's X-Error-Code and X-Error-Message, each cut
+// to 256 bytes of printable ASCII, so an adapter can pass the native error
+// reason of the upstream on to its client.
+type StatusError struct {
+	Status int
+	Header http.Header
+}
+
+// maxErrHeader bounds a passed-through upstream error header value.
+const maxErrHeader = 256
+
+// newStatusError builds the StatusError of resp, keeping only the two error
+// headers.
+func newStatusError(resp *http.Response) *StatusError {
+	e := &StatusError{Status: resp.StatusCode}
+	for _, name := range []string{"X-Error-Code", "X-Error-Message"} {
+		v := printableASCII(resp.Header.Get(name), maxErrHeader)
+		if v == "" {
+			continue
+		}
+		if e.Header == nil {
+			e.Header = http.Header{}
+		}
+		e.Header.Set(name, v)
+	}
+	return e
+}
+
+// printableASCII drops every byte outside 0x20..0x7e from v and cuts the
+// result to max bytes.
+func printableASCII(v string, limit int) string {
+	var b strings.Builder
+	for i := range len(v) {
+		if c := v[i]; c >= 0x20 && c < 0x7f {
+			b.WriteByte(c)
+			if b.Len() == limit {
+				break
+			}
+		}
+	}
+	return b.String()
+}
 
 func (e *StatusError) Error() string { return fmt.Sprintf("mirror: upstream answered %d", e.Status) }
 

@@ -261,6 +261,11 @@ type MirrorType struct {
 	ConfigFields   []MirrorField  `json:"config_fields"`
 	TargetFields   []MirrorField  `json:"target_fields"`
 	Presets        []MirrorPreset `json:"presets"`
+	// Primary marks the type whose single source the setup of a target can
+	// point at (the package index); Unverified marks a type that may serve
+	// content without a published hash (its sources get AllowUnverified).
+	Primary    bool `json:"primary,omitempty"`
+	Unverified bool `json:"unverified,omitempty"`
 }
 
 // MirrorCaps describes this agent's storage-side mirror. Types are the

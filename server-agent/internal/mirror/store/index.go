@@ -68,6 +68,7 @@ type record struct {
 	FetchedAt  time.Time         `json:"fetched_at,omitzero"`
 	LastAccess time.Time         `json:"last_access,omitzero"`
 	Meta       map[string]string `json:"meta,omitempty"`
+	Unverified bool              `json:"unverified,omitempty"`
 }
 
 // The persisted names of Kind and Origin; the numeric values never reach disk.
@@ -81,6 +82,7 @@ func putRecord(e *Entry) record {
 		Op: opPut, Key: e.Key, SHA256: e.SHA256, Size: e.Size,
 		Kind: kindNames[e.Kind], Origin: originNames[e.Origin],
 		FetchedAt: e.FetchedAt, LastAccess: e.LastAccess, Meta: e.Meta,
+		Unverified: e.Unverified,
 	}
 }
 
@@ -95,6 +97,7 @@ func (r *record) entry(source string) (*Entry, bool) {
 		Source: source, Key: r.Key, SHA256: r.SHA256, Size: r.Size,
 		Kind: Kind(kind), Origin: Origin(origin),
 		FetchedAt: r.FetchedAt, LastAccess: r.LastAccess, Meta: r.Meta,
+		Unverified: r.Unverified,
 	}, true
 }
 

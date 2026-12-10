@@ -329,3 +329,38 @@ func TestFetcherErrorsCarryNoQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestFetcherWildcardRedirectHost(t *testing.T) {
+	run := func(t *testing.T, pattern, target string) error {
+		t.Helper()
+		src := testSource()
+		src.RedirectHosts = []string{pattern}
+		ft := &fakeTransport{h: func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "hub.example" {
+				return redirectTo(r, "https://"+target+"/a"), nil
+			}
+			return respond(r, 200, "ok"), nil
+		}}
+		resp, err := newTestFetcher(ft, true, nil).Get(context.Background(), src, "https://hub.example/simple/a", nil)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+	for _, host := range []string{"us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co"} {
+		if err := run(t, "*.hf.co", host); err != nil {
+			t.Errorf("redirect to %s: %v", host, err)
+		}
+	}
+	for _, host := range []string{"hf.co", "evilhf.co", "hf.co.evil.example"} {
+		if err := run(t, "*.hf.co", host); !errors.Is(err, ErrHostNotAllowed) {
+			t.Errorf("redirect to %s: err = %v, want ErrHostNotAllowed", host, err)
+		}
+	}
+	if err := run(t, "*.co", "hf.co"); !errors.Is(err, ErrHostNotAllowed) {
+		t.Errorf("*.co matched hf.co: %v", err)
+	}
+	if err := run(t, "*.co", "a.hf.co"); !errors.Is(err, ErrHostNotAllowed) {
+		t.Errorf("*.co matched a.hf.co: %v", err)
+	}
+}

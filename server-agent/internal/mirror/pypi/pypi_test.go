@@ -528,7 +528,7 @@ func TestTypeDescriptor(t *testing.T) {
 		t.Fatalf("BaseURLField = %q", a.BaseURLField())
 	}
 	d := a.Type()
-	if d.Type != "pypi" || d.AdapterVersion != 1 || d.Tool != "uv" {
+	if d.Type != "pypi" || d.AdapterVersion != 2 || d.Tool != "uv" {
 		t.Fatalf("descriptor = %+v", d)
 	}
 	if len(d.ConfigFields) != 1 || d.ConfigFields[0].Name != "index_url" || d.ConfigFields[0].Kind != "url" || !d.ConfigFields[0].Required {

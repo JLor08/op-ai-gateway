@@ -62,6 +62,9 @@ type Entry struct {
 	Origin                Origin
 	FetchedAt, LastAccess time.Time
 	Meta                  map[string]string // e.g. content-type, etag
+	// Unverified: the content was not checked against a published hash; its
+	// SHA256 is only what the store computed.
+	Unverified bool
 }
 
 // Usage is the per-source disk usage, counting each entry's size.
@@ -446,6 +449,23 @@ func (w *Writer) OpenReader() (*os.File, error) {
 // ErrIntegrity and leaves neither an entry nor the temp file. A second commit
 // of a KindArtifact key keeps and returns the first entry.
 func (w *Writer) Commit(meta map[string]string, origin Origin, expectSHA256 string) (Entry, error) {
+	return w.finish(meta, origin, expectSHA256, false)
+}
+
+// CommitUnverified indexes the content without any expected hash and marks
+// the entry Unverified (see Store.MarkVerified).
+func (w *Writer) CommitUnverified(meta map[string]string, origin Origin) (Entry, error) {
+	return w.finish(meta, origin, "", true)
+}
+
+// CommitUnverifiedExpect is CommitUnverified that also verifies the content
+// against expectSHA256 first (ErrIntegrity on a mismatch), for content whose
+// hash only a peer stated.
+func (w *Writer) CommitUnverifiedExpect(meta map[string]string, origin Origin, expectSHA256 string) (Entry, error) {
+	return w.finish(meta, origin, expectSHA256, true)
+}
+
+func (w *Writer) finish(meta map[string]string, origin Origin, expectSHA256 string, unverified bool) (Entry, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.done {
@@ -467,7 +487,7 @@ func (w *Writer) Commit(meta map[string]string, origin Origin, expectSHA256 stri
 		w.s.discard(w)
 		return Entry{}, err
 	}
-	return w.s.commit(w, sum, meta, origin)
+	return w.s.commit(w, sum, meta, origin, unverified)
 }
 
 // Abort discards the temp file and releases the writer's reservation.
@@ -491,7 +511,7 @@ func (s *Store) discard(w *Writer) {
 	_ = s.root.Remove(w.name)
 }
 
-func (s *Store) commit(w *Writer, sum string, meta map[string]string, origin Origin) (Entry, error) {
+func (s *Store) commit(w *Writer, sum string, meta map[string]string, origin Origin, unverified bool) (Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reserved -= w.reserved
@@ -532,7 +552,7 @@ func (s *Store) commit(w *Writer, sum string, meta map[string]string, origin Ori
 	e := &Entry{
 		Source: w.source, Key: w.key, SHA256: sum, Size: w.n,
 		Kind: w.kind, Origin: origin, FetchedAt: now, LastAccess: now,
-		Meta: maps.Clone(meta),
+		Meta: maps.Clone(meta), Unverified: unverified,
 	}
 	if err := s.appendRecords(src, putRecord(e)); err != nil {
 		s.unref(sum)
@@ -620,6 +640,58 @@ func (s *Store) MarkOrigin(source, key string, o Origin) error {
 	}
 	e.Origin = o
 	return nil
+}
+
+// MarkVerified clears the Unverified flag of an existing entry.
+func (s *Store) MarkVerified(source, key string) error {
+	if !validSource(source) {
+		return errInvalidName
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errClosed
+	}
+	src := s.sources[source]
+	if src == nil || src.entries[key] == nil {
+		return ErrNotFound
+	}
+	e := src.entries[key]
+	if !e.Unverified {
+		return nil
+	}
+	up := e.clone()
+	up.Unverified = false
+	if err := s.appendRecords(src, putRecord(&up)); err != nil {
+		return err
+	}
+	e.Unverified = false
+	return nil
+}
+
+// Remove deletes exactly one entry (no prefix match) and reports whether it
+// existed.
+func (s *Store) Remove(source, key string) (removed bool, err error) {
+	if !validSource(source) {
+		return false, errInvalidName
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false, errClosed
+	}
+	src := s.sources[source]
+	if src == nil || src.entries[key] == nil {
+		return false, nil
+	}
+	e := src.entries[key]
+	if err := s.removeEntries(src, []*Entry{e}); err != nil {
+		return false, err
+	}
+	if e.Size > 0 {
+		s.exhausted = false
+	}
+	return true, nil
 }
 
 // TotalBytes returns the bytes of the stored blobs: each blob once, however

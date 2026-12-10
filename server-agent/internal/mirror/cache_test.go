@@ -225,7 +225,7 @@ func TestCacheIntegrityAbortsJoiners(t *testing.T) {
 func TestCacheMissOffline(t *testing.T) {
 	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "x"), nil })
 	e.online.Store(false)
-	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum([]byte("x")), store.OriginOnDemand)
 	if !errors.Is(err, ErrMissOffline) {
 		t.Fatalf("err = %v, want ErrMissOffline", err)
 	}
@@ -236,7 +236,7 @@ func TestCacheMissOffline(t *testing.T) {
 
 func TestCacheArtifactUpstreamStatus(t *testing.T) {
 	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 404, "gone"), nil })
-	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum([]byte("gone")), store.OriginOnDemand)
 	var se *StatusError
 	if !errors.As(err, &se) || se.Status != 404 || !errors.Is(err, ErrUpstream) {
 		t.Fatalf("err = %v, want a StatusError 404 that is ErrUpstream", err)
@@ -362,7 +362,7 @@ func TestCacheLeaderCancelledWhenNoStreamRemains(t *testing.T) {
 		reqCtx <- r.Context()
 		return &http.Response{StatusCode: 200, Request: r, Body: pr, ContentLength: -1, Header: http.Header{}}, nil
 	})
-	a, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	a, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum([]byte("x")), store.OriginOnDemand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -930,5 +930,215 @@ func TestPeerCacheRefetchMeta(t *testing.T) {
 	}
 	if _, body, _ := plain.Meta(ctx, src, "simple/a/", "", nil, time.Hour, nil); string(body) != "page 2" || asked.Load() != 2 {
 		t.Fatalf("stored after refetch: %q, asked %d", body, asked.Load())
+	}
+}
+
+func readAll(t *testing.T, s Stream, err error) ([]byte, error) {
+	t.Helper()
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	return io.ReadAll(s)
+}
+
+func TestArtifactRefusesEmptyHash(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "x"), nil })
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, "", store.OriginOnDemand)
+	if !errors.Is(err, ErrIntegrityUnknown) {
+		t.Fatalf("err = %v, want ErrIntegrityUnknown", err)
+	}
+	if n := len(e.ft.requests()); n != 0 {
+		t.Fatalf("%d requests, want 0", n)
+	}
+}
+
+func TestArtifactGitBlobSHA1(t *testing.T) {
+	const digest = "ce013625030ba8dba906f756967f9e9ca394464a" // git hash-object of "hello\n"
+	body := "hello\n"
+	newEnv := func(t *testing.T) *cacheEnv {
+		return newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, body), nil })
+	}
+	get := func(e *cacheEnv, chk Check) ([]byte, error) {
+		s, err := e.cache.ArtifactChecked(context.Background(), testSource(), "blob", fileURL, chk, store.OriginOnDemand)
+		return readAll(t, s, err)
+	}
+	t.Run("match", func(t *testing.T) {
+		e := newEnv(t)
+		got, err := get(e, Check{GitBlobSHA1: digest, Size: 6})
+		if err != nil || string(got) != body {
+			t.Fatalf("got %q, %v", got, err)
+		}
+		if _, ok := e.st.Lookup("pypi", "blob"); !ok {
+			t.Fatal("not stored")
+		}
+	})
+	for name, chk := range map[string]Check{
+		"wrong size":   {GitBlobSHA1: digest, Size: 7},
+		"wrong digest": {GitBlobSHA1: strings.Repeat("0", 40), Size: 6},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			if _, err := get(e, chk); !errors.Is(err, store.ErrIntegrity) {
+				t.Fatalf("err = %v, want store.ErrIntegrity", err)
+			}
+			if _, ok := e.st.Lookup("pypi", "blob"); ok {
+				t.Fatal("a mismatching blob was stored")
+			}
+		})
+	}
+}
+
+func unverifiedSource(allow bool) Source {
+	s := testSource()
+	s.AllowUnverified = allow
+	return s
+}
+
+func TestArtifactUnverifiedNeedsAllow(t *testing.T) {
+	body := []byte("unpublished bytes")
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, string(body)), nil })
+	ctx := context.Background()
+	if _, err := e.cache.ArtifactUnverified(ctx, unverifiedSource(false), "f", fileURL, store.OriginOnDemand); !errors.Is(err, ErrIntegrityUnknown) {
+		t.Fatalf("err = %v, want ErrIntegrityUnknown", err)
+	}
+	if n := len(e.ft.requests()); n != 0 {
+		t.Fatalf("%d requests, want 0", n)
+	}
+	s, err := e.cache.ArtifactUnverified(ctx, unverifiedSource(true), "f", fileURL, store.OriginOnDemand)
+	if got, err := readAll(t, s, err); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	ent, ok := e.st.Lookup("pypi", "f")
+	if !ok || !ent.Unverified || ent.SHA256 != sum(body) {
+		t.Fatalf("entry = %+v, %v", ent, ok)
+	}
+}
+
+func TestCheckedHitOfUnverifiedEntry(t *testing.T) {
+	body := []byte("unpublished bytes")
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, string(body)), nil })
+	ctx := context.Background()
+	src := unverifiedSource(true)
+	s, err := e.cache.ArtifactUnverified(ctx, src, "f", fileURL, store.OriginOnDemand)
+	if _, err := readAll(t, s, err); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.cache.ArtifactChecked(ctx, src, "f", fileURL, Check{SHA256: sum([]byte("other"))}, store.OriginOnDemand)
+	if !errors.Is(err, ErrUnverifiedMismatch) || !errors.Is(err, store.ErrIntegrity) {
+		t.Fatalf("err = %v, want ErrUnverifiedMismatch (an integrity error)", err)
+	}
+	if ent, _ := e.st.Lookup("pypi", "f"); !ent.Unverified {
+		t.Fatal("a mismatch marked the entry verified")
+	}
+	s, err = e.cache.ArtifactChecked(ctx, src, "f", fileURL, Check{SHA256: sum(body)}, store.OriginOnDemand)
+	if got, err := readAll(t, s, err); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if ent, _ := e.st.Lookup("pypi", "f"); ent.Unverified {
+		t.Fatal("entry still unverified after a matching checked hit")
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d requests, want 1", n)
+	}
+}
+
+func peerHeader(sha, unverified string) http.Header {
+	h := http.Header{}
+	if sha != "" {
+		h.Set(HeaderSHA256, sha)
+	}
+	if unverified != "" {
+		h.Set(HeaderUnverified, unverified)
+	}
+	return h
+}
+
+func TestPeerUnverifiedUsesHolderHash(t *testing.T) {
+	body := []byte("holder bytes")
+	var hdr http.Header
+	get := func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Header: hdr.Clone()}, nil
+	}
+	newPeer := func(t *testing.T) (*Cache, *store.Store) {
+		st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		return NewPeerCache(st, get, false), st
+	}
+	ask := func(c *Cache) error {
+		s, err := c.ArtifactUnverified(context.Background(), unverifiedSource(true), "f", "", store.OriginSync)
+		_, err = readAll(t, s, err)
+		return err
+	}
+	t.Run("stored unverified", func(t *testing.T) {
+		hdr = peerHeader(sum(body), "1")
+		c, st := newPeer(t)
+		if err := ask(c); err != nil {
+			t.Fatal(err)
+		}
+		if ent, ok := st.Lookup("pypi", "f"); !ok || !ent.Unverified || ent.SHA256 != sum(body) {
+			t.Fatalf("entry = %+v, %v", ent, ok)
+		}
+	})
+	t.Run("verified holder", func(t *testing.T) {
+		hdr = peerHeader(sum(body), "")
+		c, st := newPeer(t)
+		if err := ask(c); err != nil {
+			t.Fatal(err)
+		}
+		if ent, ok := st.Lookup("pypi", "f"); !ok || ent.Unverified {
+			t.Fatalf("entry = %+v, %v", ent, ok)
+		}
+	})
+	t.Run("no hash header", func(t *testing.T) {
+		hdr = peerHeader("", "1")
+		c, st := newPeer(t)
+		if err := ask(c); !errors.Is(err, ErrIntegrityUnknown) {
+			t.Fatalf("err = %v, want ErrIntegrityUnknown", err)
+		}
+		if _, ok := st.Lookup("pypi", "f"); ok {
+			t.Fatal("stored")
+		}
+	})
+	t.Run("wrong hash header", func(t *testing.T) {
+		hdr = peerHeader(sum([]byte("other")), "1")
+		c, st := newPeer(t)
+		if err := ask(c); !errors.Is(err, store.ErrIntegrity) {
+			t.Fatalf("err = %v, want store.ErrIntegrity", err)
+		}
+		if _, ok := st.Lookup("pypi", "f"); ok {
+			t.Fatal("stored")
+		}
+	})
+}
+
+func TestMetaKeepsLinkHeader(t *testing.T) {
+	const link = `<https://hub.example/p2>; rel="next"`
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, "{}", "Link", link), nil
+	})
+	ent, _, err := e.cache.Meta(context.Background(), testSource(), "m", "https://hub.example/m", nil, time.Minute, nil)
+	if err != nil || ent.Meta[MetaLink] != link {
+		t.Fatalf("entry meta = %v, %v", ent.Meta, err)
+	}
+	if st, _ := e.st.Lookup("pypi", "m"); st.Meta["link"] != link {
+		t.Fatalf("stored meta = %v", st.Meta)
+	}
+}
+
+func TestStatusErrorCarriesErrorHeaders(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 404, "", "X-Error-Code", "EntryNotFound", "X-Error-Message", "Entry not found", "X-Other", "x"), nil
+	})
+	_, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum([]byte("x")), store.OriginOnDemand)
+	var se *StatusError
+	if !errors.As(err, &se) || se.Status != 404 {
+		t.Fatalf("err = %v, want StatusError 404", err)
+	}
+	if len(se.Header) != 2 || se.Header.Get("X-Error-Code") != "EntryNotFound" || se.Header.Get("X-Error-Message") != "Entry not found" {
+		t.Fatalf("Header = %v", se.Header)
 	}
 }

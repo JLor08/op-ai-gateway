@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/mirror/store"
+	"strings"
 	"testing"
 )
 
@@ -161,5 +162,35 @@ func TestWriteErrorCodes(t *testing.T) {
 		if rec.Code != http.StatusNotFound || rec.Header().Get(HeaderMirror) != MissOffline {
 			t.Errorf("%v: status %d, %s = %q", err, rec.Code, HeaderMirror, rec.Header().Get(HeaderMirror))
 		}
+	}
+}
+
+func TestValidBase(t *testing.T) {
+	hash64 := strings.Repeat("a", 64)
+	long := "http://h/" + strings.Repeat("x", 520) + "/hf/"
+	tests := []struct {
+		name, in string
+		ok       bool
+	}{
+		{"direct", "http://127.0.0.1:7480/hf/", true},
+		{"routed", "http://127.0.0.1:7480/r/" + hash64 + "/hf/", true},
+		{"https", "https://mirror.example/hf/", true},
+		{"wrong source", "http://h/other/", false},
+		{"scheme", "ftp://h/hf/", false},
+		{"userinfo", "http://u@h/hf/", false},
+		{"control chars", "http://h/hf/\r\nX: y", false},
+		{"quote", "http://h/hf/\"", false},
+		{"angle", "http://h/hf/<", false},
+		{"too long", long, false},
+		{"empty", "", false},
+	}
+	for _, tc := range tests {
+		got, ok := ValidBase(tc.in, "hf")
+		if ok != tc.ok || (ok && got != tc.in) || (!ok && got != "") {
+			t.Errorf("%s: ValidBase(%q) = %q, %v; want ok=%v", tc.name, tc.in, got, ok, tc.ok)
+		}
+	}
+	if len(long) <= 512 {
+		t.Fatalf("test input is %d bytes, want > 512", len(long))
 	}
 }

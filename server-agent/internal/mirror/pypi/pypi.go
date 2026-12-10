@@ -71,7 +71,7 @@ func (adapter) Type() sample.MirrorType {
 		}
 	}
 	return sample.MirrorType{
-		Type: "pypi", AdapterVersion: 1, Tool: "uv",
+		Type: "pypi", AdapterVersion: 2, Tool: "uv", Primary: true,
 		ConfigFields: []sample.MirrorField{{Name: baseURLField, Kind: "url", Required: true}},
 		TargetFields: []sample.MirrorField{
 			{Name: "platform", Kind: "enum", Required: true, Enum: slices.Clone(platformEnum)},

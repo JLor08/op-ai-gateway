@@ -898,3 +898,108 @@ func TestStoreSpaceExhaustedLatchLRU(t *testing.T) {
 		t.Fatal("an eviction that made room kept the latch")
 	}
 }
+
+func putUnverified(t *testing.T, s *Store, source, key string, data []byte) Entry {
+	t.Helper()
+	w, err := s.Begin(source, key, KindArtifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(data); err != nil {
+		w.Abort()
+		t.Fatal(err)
+	}
+	e, err := w.CommitUnverified(nil, OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestStoreCommitUnverifiedPersists(t *testing.T) {
+	dir := t.TempDir()
+	clock := newClock()
+	s := openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	if e := putUnverified(t, s, "files", "a", []byte("data")); !e.Unverified || e.SHA256 != sum([]byte("data")) {
+		t.Fatalf("committed entry = %+v", e)
+	}
+	if e, ok := s.Lookup("files", "a"); !ok || !e.Unverified {
+		t.Fatalf("Lookup = %+v, %v", e, ok)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	if e, ok := s.Lookup("files", "a"); !ok || !e.Unverified {
+		t.Fatalf("after reopen: %+v, %v", e, ok)
+	}
+	put(t, s, "files", "b", KindArtifact, []byte("other"), OriginOnDemand)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// An old-format journal (no "unverified" field) reads as verified.
+	journal := filepath.Join(dir, "index", "files.jsonl")
+	raw, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := bytes.ReplaceAll(raw, []byte(`,"unverified":true`), nil)
+	if bytes.Equal(old, raw) || bytes.Contains(old, []byte("unverified")) {
+		t.Fatalf("test setup: journal = %s", raw)
+	}
+	if err := os.WriteFile(journal, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	defer s.Close()
+	if e, ok := s.Lookup("files", "a"); !ok || e.Unverified {
+		t.Fatalf("old journal entry = %+v, %v", e, ok)
+	}
+}
+
+func TestStoreMarkVerified(t *testing.T) {
+	dir := t.TempDir()
+	clock := newClock()
+	s := openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	putUnverified(t, s, "files", "a", []byte("data"))
+	if err := s.MarkVerified("files", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Lookup("files", "a"); e.Unverified {
+		t.Fatal("still unverified")
+	}
+	if err := s.MarkVerified("files", "absent"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("absent key: %v, want ErrNotFound", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir, Retention{Mode: "keep"}, 0, clock)
+	defer s.Close()
+	if e, ok := s.Lookup("files", "a"); !ok || e.Unverified {
+		t.Fatalf("after reopen: %+v, %v", e, ok)
+	}
+}
+
+func TestStoreRemoveExactKey(t *testing.T) {
+	s := openStore(t, t.TempDir(), Retention{Mode: "keep"}, 0, newClock())
+	defer s.Close()
+	put(t, s, "s", "a/b", KindArtifact, []byte("one"), OriginOnDemand)
+	put(t, s, "s", "a/bc", KindArtifact, []byte("two"), OriginOnDemand)
+	if removed, err := s.Remove("s", "a/b"); err != nil || !removed {
+		t.Fatalf("Remove = %v, %v", removed, err)
+	}
+	if _, ok := s.Lookup("s", "a/b"); ok {
+		t.Fatal("a/b still present")
+	}
+	if _, ok := s.Lookup("s", "a/bc"); !ok {
+		t.Fatal("a/bc was removed too")
+	}
+	if n := s.Usage()["s"].Entries; n != 1 {
+		t.Fatalf("entries = %d, want 1", n)
+	}
+	if removed, err := s.Remove("s", "a/b"); err != nil || removed {
+		t.Fatalf("second Remove = %v, %v", removed, err)
+	}
+}

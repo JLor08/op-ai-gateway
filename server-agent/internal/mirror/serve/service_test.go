@@ -18,6 +18,7 @@ import (
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/pypi"
 	"op-ai-server-agent/internal/mirror/store"
+	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
@@ -712,7 +713,7 @@ func TestCapsUsageAndTypes(t *testing.T) {
 		if got, ok := caps.Tools["uv"]; !ok || got != c.want {
 			t.Errorf("tool %q: Tools = %v", c.tool, caps.Tools)
 		}
-		if len(caps.Types) != 1 || caps.Types[0].Type != "pypi" || caps.Types[0].AdapterVersion != 1 {
+		if len(caps.Types) != 1 || caps.Types[0].Type != "pypi" || caps.Types[0].AdapterVersion != 2 {
 			t.Errorf("types %+v", caps.Types)
 		}
 		if !caps.Internet || caps.MaxBytes != 1<<30 {
@@ -951,5 +952,45 @@ func TestPrefillReportStaysWithinFrame(t *testing.T) {
 	})
 	if p := r.Prefill[0]; p.RunID != "mid-2" || len(p.Artifacts) != 1 || len(p.Artifacts[0].Paths) == 0 {
 		t.Fatalf("deferred run after release: %+v", p)
+	}
+}
+
+// stubAdapter is an adapter of a given type that serves nothing.
+type stubAdapter struct {
+	typ        string
+	unverified bool
+}
+
+func (a stubAdapter) Type() sample.MirrorType {
+	return sample.MirrorType{Type: a.typ, AdapterVersion: 1, Unverified: a.unverified}
+}
+func (stubAdapter) BaseURLField() string { return "base_url" }
+func (stubAdapter) Handler(mirror.Env) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+}
+
+func TestOnlyUnverifiedTypesAllowUnverified(t *testing.T) {
+	e := newSvc(t, func(o *Options) {
+		o.Adapters = []mirror.Adapter{stubAdapter{typ: "strict"}, stubAdapter{typ: "lax", unverified: true}}
+	})
+	cfg := map[string]string{"base_url": "https://up.example/"}
+	e.s.Apply(docOf(&transfer.MirrorServeSection{
+		Internet:  true,
+		Retention: transfer.MirrorRetention{Mode: "keep"},
+		Sources: []transfer.MirrorSourceSpec{
+			{Name: "a", Type: "strict", Config: cfg},
+			{Name: "b", Type: "lax", Config: cfg},
+		},
+		PeerKey: peerSecret,
+	}))
+	c := e.s.cfg.Load()
+	if c.sources["a"] == nil || c.sources["b"] == nil {
+		t.Fatalf("sources = %v", c.sources)
+	}
+	if c.sources["a"].src.AllowUnverified {
+		t.Error("a strict type's source allows unverified content")
+	}
+	if !c.sources["b"].src.AllowUnverified {
+		t.Error("an unverified type's source does not allow unverified content")
 	}
 }

@@ -238,10 +238,11 @@ func (s *Service) buildConfigLocked(m transfer.MirrorServeSection) *config {
 		}
 		src := mirror.Source{
 			Name: spec.Name, Type: spec.Type,
-			Config:        maps.Clone(spec.Config),
-			RedirectHosts: slices.Clone(spec.RedirectHosts),
-			CredentialEnv: spec.CredentialEnv,
-			BaseURLField:  a.BaseURLField(),
+			Config:          maps.Clone(spec.Config),
+			RedirectHosts:   slices.Clone(spec.RedirectHosts),
+			CredentialEnv:   spec.CredentialEnv,
+			BaseURLField:    a.BaseURLField(),
+			AllowUnverified: a.Type().Unverified,
 		}
 		c.sources[spec.Name] = &served{
 			spec: spec, src: src, adapter: a,

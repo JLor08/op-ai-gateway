@@ -30,6 +30,9 @@ type Source struct {
 	// BaseURLField is the Config key holding the upstream base URL, taken
 	// from the type's Adapter.BaseURLField by whoever builds the Source.
 	BaseURLField string
+	// AllowUnverified lets ArtifactUnverified store content without a
+	// published hash (set from the adapter type's Unverified descriptor).
+	AllowUnverified bool
 }
 
 // BaseHost returns the normalized host of the source's base URL: lower case,
@@ -70,4 +73,31 @@ type Env struct {
 	Source Source
 	Cache  *Cache
 	Origin store.Origin
+}
+
+// maxBaseLen bounds a base URL taken from a request header.
+const maxBaseLen = 512
+
+// ValidBase reports whether v is usable as the client-visible base URL of
+// source: http or https, a host without userinfo, a path ending in
+// "/<source>/", at most 512 bytes of printable ASCII without space, quote,
+// angle bracket, comma, semicolon or backslash (it is echoed into JSON, HTML
+// and Link headers). It returns v and true, else "" and false.
+func ValidBase(v, source string) (string, bool) {
+	if v == "" || len(v) > maxBaseLen || strings.ContainsAny(v, "\"<>,;\\?#") {
+		return "", false
+	}
+	for i := range len(v) {
+		if c := v[i]; c <= ' ' || c >= 0x7f {
+			return "", false
+		}
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return "", false
+	}
+	if !strings.HasSuffix(u.Path, "/"+source+"/") {
+		return "", false
+	}
+	return v, true
 }
