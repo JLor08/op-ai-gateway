@@ -253,11 +253,13 @@ type ManagerOptions struct {
 	// in tests so no real environment variable is required.
 	Getenv func(string) string
 	// MirrorEnv returns the mirror environment (clientcfg.Env of the local
-	// forwarder) a child gets as defaults, native and wsl alike (agentBaseEnv:
-	// only clientcfg.EnvNames, a name the spec's own env sets is the spec's).
-	// It is called on the owner goroutine at every launch and must not block.
-	// nil, or an empty list, means no mirror.
-	MirrorEnv func() []string
+	// forwarder) a child gets as defaults (agentBaseEnv: only
+	// clientcfg.EnvNames, a name the spec's own env sets is the spec's), for
+	// the launch's target: "native", or "wsl:<distro>" for a wsl spec (none
+	// for a distro whose helper does not take mirror entries). It is called
+	// on the owner goroutine at every launch and must not block. nil, or an
+	// empty list, means no mirror.
+	MirrorEnv func(target string) []string
 	// GPUVendor is the GPU stack this HOST actually has, discovered locally
 	// by main.go from collector.DetectGPUCollectors() -- never a
 	// gateway-supplied value. It is the legacy vendor: the one a spec GPU
@@ -1776,7 +1778,7 @@ type owner struct {
 	policy LocalPolicy
 	getenv func(string) string
 	// mirrorEnv is ManagerOptions.MirrorEnv (nil: no mirror).
-	mirrorEnv func() []string
+	mirrorEnv func(target string) []string
 	// processTrees is ManagerOptions.ProcessTrees, fixed at construction.
 	processTrees func(root int, members func() []int) (unregister func())
 	// gpuVendor is fixed for the process lifetime (the host's hardware does
@@ -5049,7 +5051,11 @@ func (o *owner) startProcess(st *specState) {
 
 	var mirror []string
 	if o.mirrorEnv != nil {
-		mirror = o.mirrorEnv()
+		target := "native"
+		if spec.IsWSL() {
+			target = "wsl:" + spec.WSLDistro()
+		}
+		mirror = o.mirrorEnv(target)
 	}
 	ex, err := expandSpec(spec, port, topo, o.getenv, o.configFilesDir, mirror)
 	if err != nil {

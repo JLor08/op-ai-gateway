@@ -501,12 +501,13 @@ func (in *Installer) installScripted(ctx context.Context, st *jobState, tree str
 	return abs, digest, nil
 }
 
-// mirrorEnv is Options.MirrorEnv's current list, nil without one.
-func (in *Installer) mirrorEnv() []string {
+// mirrorEnv is Options.MirrorEnv's current list for target ("native" or
+// "wsl:<distro>"), nil without one.
+func (in *Installer) mirrorEnv(target string) []string {
 	if in.opts.MirrorEnv == nil {
 		return nil
 	}
-	return in.opts.MirrorEnv()
+	return in.opts.MirrorEnv(target)
 }
 
 // scriptAndSnapshot runs steps 2 to 4 of installScripted and returns the
@@ -519,7 +520,7 @@ func (in *Installer) scriptAndSnapshot(ctx context.Context, st *jobState, abs st
 	err := RunScript(ctx, ScriptRun{
 		Dir:     abs,
 		Script:  "./" + desc.InstallScript, // never read as an option of sh
-		Env:     ScriptEnv(abs, pkg.Name, pkg.Version, desc.Platform, in.mirrorEnv()),
+		Env:     ScriptEnv(abs, pkg.Name, pkg.Version, desc.Platform, in.mirrorEnv("native")),
 		Timeout: in.opts.ScriptTimeout,
 		Log:     log,
 	})

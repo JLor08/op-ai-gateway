@@ -812,7 +812,9 @@ func (in *Installer) wslRunScript(ctx context.Context, st *jobState, desc pkgfmt
 	}
 	// The mirror entries travel as --env too; the helper accepts exactly
 	// clientcfg.EnvNames with any value and fills the empty hooks itself.
-	for _, kv := range mirrorEntries(in.mirrorEnv()) {
+	// MirrorEnv gives entries only for a distro whose helper lists
+	// mirror_env (an older helper would refuse the unknown --env names).
+	for _, kv := range mirrorEntries(in.mirrorEnv("wsl:" + st.wsl.Distro)) {
 		args = append(args, "--env", kv)
 	}
 	var run wslRunScriptAnswer

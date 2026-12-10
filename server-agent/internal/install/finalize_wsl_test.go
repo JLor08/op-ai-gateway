@@ -747,7 +747,14 @@ func TestWSLConcurrentJobs(t *testing.T) {
 // script through run-script's --env, and the real helper accepts them.
 func TestWSLScriptedPassesMirrorEnv(t *testing.T) {
 	w := newWSLEnv(t, nil)
-	w.in.opts.MirrorEnv = func() []string { return append(mirrorEnvFixture(), "LD_PRELOAD=/evil.so") }
+	var targets []string
+	var mu sync.Mutex
+	w.in.opts.MirrorEnv = func(target string) []string {
+		mu.Lock()
+		targets = append(targets, target)
+		mu.Unlock()
+		return append(mirrorEnvFixture(), "LD_PRELOAD=/evil.so")
+	}
 	platform := helperPlatform(t)
 	out := t.TempDir()
 	script := "set -e\nenv > " + filepath.Join(out, "env.txt") + "\n" + createsVenv
@@ -763,5 +770,33 @@ func TestWSLScriptedPassesMirrorEnv(t *testing.T) {
 	}
 	if _, ok := env["LD_PRELOAD"]; ok {
 		t.Error("a foreign name reached the WSL script")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"wsl:" + w.target.Distro}; !slices.Equal(targets, want) {
+		t.Errorf("MirrorEnv targets = %q, want %q", targets, want)
+	}
+}
+
+// TestWSLScriptedWithoutMirrorEnvForTheDistro: a distro MirrorEnv gives no
+// entries (its helper does not list mirror_env) runs the script without
+// any, so an older helper never sees an --env name it would refuse.
+func TestWSLScriptedWithoutMirrorEnvForTheDistro(t *testing.T) {
+	w := newWSLEnv(t, nil)
+	w.in.opts.MirrorEnv = func(target string) []string {
+		if target == "native" {
+			return mirrorEnvFixture()
+		}
+		return nil
+	}
+	platform := helperPlatform(t)
+	out := t.TempDir()
+	script := "set -e\nenv > " + filepath.Join(out, "env.txt") + "\n" + createsVenv
+	w.in.Apply(docOf(toWSL(scriptedCopy(t, w.src, w.srv, "job-n", platform, script))))
+	waitPhase(t, w.in, "job-n", transfer.PhaseDone)
+
+	env := readEnvDump(t, filepath.Join(out, "env.txt"))
+	if got := env["PIP_INDEX_URL"]; got != "" {
+		t.Errorf("WSL script got PIP_INDEX_URL = %q, want the empty hook", got)
 	}
 }

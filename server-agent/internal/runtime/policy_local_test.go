@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -2703,6 +2704,31 @@ func testMirrorEnv() []string {
 	return clientcfg.Env(clientcfg.Profile{Host: "127.0.0.1", Port: 7480, PyPI: []clientcfg.PySource{
 		{Name: "pypi", Primary: true}, {Name: "pytorch-cu128"},
 	}})
+}
+
+// targetMirrorEnv is a ManagerOptions.MirrorEnv that records each target
+// it is asked for and gives testMirrorEnv to the targets in give (every
+// target when give is empty).
+type targetMirrorEnv struct {
+	mu      sync.Mutex
+	targets []string
+	give    []string
+}
+
+func (e *targetMirrorEnv) env(target string) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.targets = append(e.targets, target)
+	if len(e.give) > 0 && !slices.Contains(e.give, target) {
+		return nil
+	}
+	return testMirrorEnv()
+}
+
+func (e *targetMirrorEnv) asked() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.targets)
 }
 
 func countName(env []string, name string) (n int, last string) {

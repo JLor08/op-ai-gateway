@@ -152,10 +152,13 @@ type Options struct {
 	// refused (install.script_root_refused). nil = the real check.
 	IsRoot func() bool
 	// MirrorEnv returns the mirror environment (clientcfg.Env of the local
-	// forwarder) for the next install script, native or in a WSL target.
-	// Only clientcfg.EnvNames entries are passed on (ScriptEnv). nil, or an
-	// empty list, means no mirror: the scripts get the empty mirror hooks.
-	MirrorEnv func() []string
+	// forwarder) for the next install script of one target: "native", or
+	// "wsl:<distro>" for a WSL target (the target names of the install
+	// block). For a distro whose helper does not accept mirror entries it
+	// returns none. Only clientcfg.EnvNames entries are passed on
+	// (ScriptEnv). It must not block. nil, or an empty list, means no
+	// mirror: the scripts get the empty mirror hooks.
+	MirrorEnv func(target string) []string
 	// WSLTargets are the configured WSL install roots by distro
 	// (install_wsl_roots; Windows only). Caps reports each as a copy target
 	// with its last helper check (RefreshWSLTargets); a copy job whose

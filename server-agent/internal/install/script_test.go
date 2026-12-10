@@ -859,7 +859,11 @@ func TestScriptedInstallPassesMirrorEnv(t *testing.T) {
 	led := e.open(t)
 	opts := scriptOpts(t, led)
 	opts.BinariesDir, opts.ModelsDir = e.bins, e.models
-	opts.MirrorEnv = mirrorEnvFixture
+	var targets []string
+	opts.MirrorEnv = func(target string) []string {
+		targets = append(targets, target)
+		return mirrorEnvFixture()
+	}
 	in, _ := newLifecycle(t, opts)
 	unsealOnCleanup(t, filepath.Join(e.bins, "llama.cpp", "b6100"))
 

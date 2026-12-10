@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/wslentry"
 	"os"
 	"os/exec"
@@ -1496,6 +1497,30 @@ func TestWSLVMWaitAsksForASampleAtOnce(t *testing.T) {
 	m.wg.Wait()
 }
 
+// TestWSLSpecWithoutMirrorEnvForTheDistro: a distro MirrorEnv gives no
+// entries (its helper does not list mirror_env) launches without any, even
+// while native children get them.
+func TestWSLSpecWithoutMirrorEnvForTheDistro(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	f := newFakeWSL(t)
+	mirror := &targetMirrorEnv{give: []string{"native"}}
+	m := NewManager(ManagerOptions{Policy: wslLocalPolicy(), WSLRunner: f.runner(), Getenv: func(string) string { return "" }, MirrorEnv: mirror.env})
+	t.Cleanup(m.Close)
+	m.Apply(Config{ETag: "v1", Specs: []Spec{wslTestSpec(f, "S", "m")}})
+	ensureWSL(t, m, "m")
+
+	launches := f.find(t, "systemd-run")
+	if len(launches) != 1 {
+		t.Fatalf("workload launches = %d, want 1", len(launches))
+	}
+	for _, name := range clientcfg.EnvNames {
+		if v, ok := launches[0].Env[name]; ok {
+			t.Errorf("launch carries %s=%q for a distro without mirror entries", name, v)
+		}
+	}
+}
+
 // TestWSLSpecGetsMirrorEnv: a wsl spec's launch carries the mirror entries
 // and forwards each into the distro through WSLENV, the path every other
 // child variable takes.
@@ -1503,10 +1528,14 @@ func TestWSLSpecGetsMirrorEnv(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
 	f := newFakeWSL(t)
-	m := NewManager(ManagerOptions{Policy: wslLocalPolicy(), WSLRunner: f.runner(), Getenv: func(string) string { return "" }, MirrorEnv: testMirrorEnv})
+	mirror := &targetMirrorEnv{}
+	m := NewManager(ManagerOptions{Policy: wslLocalPolicy(), WSLRunner: f.runner(), Getenv: func(string) string { return "" }, MirrorEnv: mirror.env})
 	t.Cleanup(m.Close)
 	m.Apply(Config{ETag: "v1", Specs: []Spec{wslTestSpec(f, "S", "m")}})
 	ensureWSL(t, m, "m")
+	if got := mirror.asked(); !slices.Equal(got, []string{"wsl:" + wslTestDistro}) {
+		t.Errorf("MirrorEnv targets = %q, want [wsl:%s]", got, wslTestDistro)
+	}
 
 	launches := f.find(t, "systemd-run")
 	if len(launches) != 1 {
