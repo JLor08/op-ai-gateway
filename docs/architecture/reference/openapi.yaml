@@ -3470,7 +3470,8 @@ paths:
         primary. A pypi spec is one requirement line; a huggingface spec the
         JSON object {repo, repo_type, revision, include, exclude} (repo_type
         model or dataset, default model; revision default main; 1 to 32
-        include and at most 32 exclude patterns of 1 to 200 bytes); a files
+        include and at most 32 exclude patterns of 1 to 200 bytes without a
+        comma); a files
         spec {url, sha256} (an absolute https URL of at most 2048 bytes without
         userinfo, query or fragment, below the base_url of one of the
         profile's files sources; sha256 optional, 64 hex digits). JSON specs
@@ -3665,10 +3666,11 @@ paths:
       summary: A mirror cache listing of a storage server
       description: >
         Answers the listing: state pending, ready (entries [{key, size, kind
-        (artifact or meta), origin (on_demand, prefill or sync), fetched_at,
-        last_access, unverified}], next, empty on the last page, and matched,
-        every matching entry) or failed (error_code, such as
-        mirror.bad_response). A listing stays readable for 2 minutes. Viewers
+        (artifact, meta or another token a newer agent reports), origin
+        (on_demand, prefill, sync or another token), fetched_at, last_access,
+        unverified}], next, empty on the last page, and matched, every
+        matching entry; an entry the gateway cannot show is left out) or
+        failed (error_code, such as mirror.bad_response). A listing stays readable for 2 minutes. Viewers
         and managers of the storage server. 404 server.not_found, or
         mirror.cache_list_expired for an unknown or expired listing or one of
         another server. Cache-Control: no-store.
@@ -6561,8 +6563,10 @@ paths:
         results of both delete arrays, by id), cache_lists [{id, state, code, entries [{key, size, kind, origin,
         fetched_at, last_access, unverified}], next, matched}]}; a part beyond
         its bounds (64 runs, 256 fills, 64 deletes, 500 entries or 256
-        artifact groups per run, 2 cache list results of at most 200 entries,
-        a key or next over 1024 bytes) is dropped alone. Answers
+        artifact groups per run) is dropped alone; a cache list result over
+        its bounds (more than 200 entries, a key or next over 1024 bytes)
+        fails its listing with mirror.bad_response and more than 2 list
+        results drop the list results only. Answers
         {"accepted":true,"server_id":"..."}. Cache-Control: no-store.
       security: [{ agentToken: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }

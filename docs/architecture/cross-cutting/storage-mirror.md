@@ -311,18 +311,24 @@ config field `endpoint`) as `huggingface_hub` and the libraries built on it use 
 | Route | Behaviour |
 |---|---|
 | `api/{models,datasets}/<repo>` and `.../revision/<rev>` | Repo metadata, passed through as published under a canonical query (`blobs` and `securityStatus` as booleans, at most 32 letter-only `expand` values sorted and deduplicated, every other parameter dropped). Fresh for 10 min for a branch or tag revision; at a commit id it never changes. The revision document resolves a branch or tag to its commit; offline, the last good copy answers whatever its age |
-| `api/{models,datasets}/<repo>/tree/<rev>[/<dir>]` | A tree page **at the revision's commit**, stored forever under the canonical tree query (`recursive` and `expand` always, `cursor` of at most 512 printable bytes and `limit` 1..1000 when set; the booleans in any case of `true`/`false`/`1`/`0`; a repeated or malformed one is `400 mirror.bad_request`). Stored **without `xetHash`**; a next page is announced in `Link` (below) |
+| `api/{models,datasets}/<repo>/tree/<rev>[/<dir>]` | A tree page **at the revision's commit**, stored forever under the canonical tree query (`recursive` and `expand` always, `cursor` of at most 2048 printable bytes (the hub's cursors are base64 of a base64 JSON object naming the last file, so a deep path needs more than 512) and `limit` 1..1000 when set; the booleans in any case of `true`/`false`/`1`/`0`; a repeated or malformed one is `400 mirror.bad_request`). Stored **without `xetHash`**; a next page is announced in `Link` (below) |
 | `[datasets/]<repo>/resolve/<rev>/<path>` | A file at the revision's commit (below) |
 
 A repo id is an optional `<namespace>/` and a name, each 1 to 96 bytes of `[A-Za-z0-9._-]`
 starting alphanumeric; a revision is 1 to 128 bytes of `[A-Za-z0-9._/-]` without `..` (a quoted
-`refs%2Fpr%2F1` is one segment). A decoded request path over 1024 bytes, or with `?` or a control
-character, is `400 mirror.bad_request`; a `spaces/` path, or any other path, is `404`.
+`refs%2Fpr%2F1` is one segment). A decoded request path over 1024 bytes, not valid UTF-8, or with
+`?` or a control character (`unicode.IsControl`, the gateway's rule for a cache key, so every
+stored key can be listed and deleted) is `400 mirror.bad_request`; a `spaces/` path, or any other
+path, is `404`.
 
 **`resolve`.** The revision is resolved to its commit; the file's hash and size
 come from its entry in the tree page of its parent directory at that commit (following that
 listing's stored next pages, at most 1000): `lfs.oid` (SHA-256) for an LFS file, otherwise the
-git blob id `oid` ([§3.3](#33-the-upstream-fetcher-no-open-proxy)). The answer carries what
+git blob id `oid` ([§3.3](#33-the-upstream-fetcher-no-open-proxy)). The parsed pages are kept in
+memory (at most 20 000 file entries in total, least recently used out, shared by the source's
+on-demand and prefill handlers), so a `HEAD` and `GET` of one file, or the files of one snapshot,
+do not read and parse every page again; a kept page is used only while the stored page is still
+the blob it was parsed from, so a cache delete of the page (or a replaced page) is read again. The answer carries what
 `huggingface_hub` reads of a file answer: `X-Repo-Commit` (the commit), `ETag` and
 `X-Linked-Etag` (the published hash, quoted) and `X-Linked-Size`. **The client is never
 redirected:** `HEAD` is answered `200` from the metadata alone (with `Content-Length`, without
@@ -357,7 +363,10 @@ one place upstream text reaches an answer: only the client's answer, cut to 256 
 printable ASCII, never logged and never put in a report. The same status from a redirect host (a
 CDN refusing an expired signed URL) is not the hub's answer and stays
 `502 mirror.upstream_failed`. A file not listed in its directory at the commit is `404` with
-`X-Error-Code: EntryNotFound`. A listed entry without a usable hash is
+`X-Error-Code: EntryNotFound` -- only when the listing ends (its last page names no next page).
+A listing that does not end (a next page that names an earlier one, or more than 1000 pages) or
+names an unusable next page is `502 mirror.upstream_failed`, never `EntryNotFound`, which
+`huggingface_hub` records as a missing file (`.no_exist`) and stops asking for. A listed entry without a usable hash is
 `409 mirror.integrity_unknown`. A miss offline is a plain `404` with `X-OP-Mirror: miss-offline`
 and **no** `X-Error-Code`, so the client does not report the repository as missing.
 
@@ -371,7 +380,8 @@ links.
 The `files` adapter serves plain file downloads below a base URL (config field `base_url`; GitHub
 release assets, for one). Every path below `/<source>/` is a file: the store key is the decoded
 path and the upstream URL is the base URL plus the escaped path. A path must be 1 to 1024 bytes
-without an empty, `.` or `..` segment, `?` or a control character, and a request with any query
+of UTF-8 without an empty, `.` or `..` segment, `?` or a control character (`unicode.IsControl`,
+as for huggingface), and a request with any query
 (even an empty `?`) is refused: both `400 mirror.bad_request`, since a query string would make two
 keys of one file and a signed URL's query would be stored as part of the key.
 
@@ -411,12 +421,23 @@ a prefix and sorts after a cursor (`after`), ordered by key in byte order, at mo
 `size`, `kind` (`artifact` or `meta`), `origin` (`on_demand`, `prefill` or `sync`), `fetched_at`,
 `last_access` and `unverified`. `next` is the last returned key when more entries match, else
 empty; `matched` counts every entry matching the prefix, whatever the cursor. A key longer than
-1024 bytes is never listed but counts in `matched`. A result is at most 64 KiB encoded: a longer
+1024 bytes, or one that is not valid UTF-8 or holds a control character, is never listed but
+counts in `matched` (a Hugging Face tree page key with a long cursor can pass 1024 bytes: it is
+stored and served, not listed). A result is at most 64 KiB encoded: a longer
 one is cut to its leading entries and `next` set to the last kept key. A request with an invalid
 source name, or a prefix or cursor over 1024 bytes, fails `mirror.config_invalid`. A list is
 answered once, from the store's index, as soon as the document carries it, and its result repeats
 in every report until the request leaves the document; at most **two** results are held at a
 time, and a further request stays unanswered until a held one leaves.
+
+The gateway takes a result apart from the rest of the report: one over its bounds (more than 200
+entries, a key or `next` over 1024 bytes) fails its listing with `mirror.bad_response` while the
+other results are ingested, and more than two results drop the list results only. Within a
+usable result, an entry the gateway cannot show (an empty or non-printable key, a negative size,
+a `kind` or `origin` that is not a token `^[a-z][a-z0-9_-]{0,31}$`) is left out of the page rather
+than failing it; a `kind` or `origin` the gateway does not know but that is such a token passes
+through, and the portal shows an unknown origin as sent, so a newer agent does not break an older
+gateway.
 
 The key layouts a prefix names: `simple/<project>/` and `files/<project>/` for `pypi`;
 `api/<kind>/<repo>…` (revision documents, tree pages with their query) and
@@ -591,6 +612,12 @@ failures 1.
   sources (the pypi primary and extras, the Hugging Face source), each written file with its
   backup, the `/etc/environment` change, and the directories it created. Each change is
   journaled in the state **before** it is made, so an interrupted run is undone by the next.
+  A state that records the `/etc/environment` block is written as `version` 2, any other as
+  version 1; this agent (and the client's setup status) reads both, and an agent before the
+  block refuses a version 2 state ("not a setup state of this agent") instead of restoring the
+  files but leaving the block. The recorded sources are what the client's setup status compares
+  with the profile: a changed pypi primary or extras, or a changed Hugging Face primary, marks
+  the target's setup `outdated` ([§6](#6-client-configuration)).
 - An existing file the operator owns (or a link) is **moved to a backup** in
   `/etc/op-ai-mirror/backup/` (0700) before the managed file is written; while an earlier backup
   is kept, the next one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves the
@@ -630,7 +657,7 @@ A profile's prefill list holds entries `{type, spec}` (at most 500, 4 KiB per st
 | Type | Spec | Rules |
 |---|---|---|
 | `pypi` | One requirement line, such as `vllm==0.11.0` | Only plain name-based requirements (no URL, path, option or second line) |
-| `huggingface` | `{"repo":"<id>","repo_type":"model","revision":"main","include":["*.json","*.safetensors"],"exclude":[]}` | `repo` a repo id ([§3.6](#36-the-huggingface-adapter)); `repo_type` `model` (default) or `dataset`; `revision` default `main`; 1 to 32 `include` and at most 32 `exclude` patterns of 1 to 200 bytes of printable text |
+| `huggingface` | `{"repo":"<id>","repo_type":"model","revision":"main","include":["*.json","*.safetensors"],"exclude":[]}` | `repo` a repo id ([§3.6](#36-the-huggingface-adapter)); `repo_type` `model` (default) or `dataset`; `revision` default `main`; 1 to 32 `include` and at most 32 `exclude` patterns of 1 to 200 bytes of printable text without a comma (the portal edits each list as one comma-separated field, so a comma would split a pattern; Hugging Face's fnmatch has no brace syntax; the agent accepts a superset) |
 | `files` | `{"url":"https://github.com/<owner>/<repo>/releases/download/<tag>/<file>","sha256":"<64 hex>"}` | `url` absolute `https` without userinfo, query or fragment, at most 2048 bytes, naming a file (no empty, `.` or `..` segment, no `?`), and **below the `base_url` of one of the profile's `files` sources**; `sha256` optional, stored lower-case |
 
 The gateway stores the `huggingface` and `files` specs in canonical form: compact JSON, every key
@@ -772,8 +799,10 @@ two pending per storage server, each a few KiB at most. The agent caps a prefill
 part at 640 KiB **less the encoded size of the cache list results** it carries (at most two of up
 to 64 KiB each), deferring what does not fit as a bare `running`, so the mirror part stays within
 640 KiB. The gateway drops an over-bound report mirror part on its own (64 runs, 256 fills,
-64 deletes, 500 entries and 256 artifact groups per run, 2 cache list results of at most 200
-entries each, a key or cursor over 1024 bytes) and still ingests the jobs. A frame is 1 MiB: the
+64 deletes, 500 entries and 256 artifact groups per run) and still ingests the jobs. The cache
+list results are bounded apart: one over its bounds (more than 200 entries, a key or cursor over
+1024 bytes) fails its listing `mirror.bad_response` and the rest of the part stays; more than 2
+results drop the list results only ([§3.8](#38-cache-listings)). A frame is 1 MiB: the
 rest of a report is assumed to fit in about 380 KiB, which 1024 job rows do well.
 
 **Cache listings on the gateway.** A list request is recorded in gateway memory only, for
@@ -784,8 +813,8 @@ agent-supplied entries are held (the oldest answered listings leave first). A re
 from the server whose document carried the request and only while it is pending; recording it
 takes the request out of the document, which is republished, and the agent's repeats are
 ignored. A result outside the wire contract (an unknown state, more entries than asked for, a
-malformed entry or cursor, `matched` below the entries listed) fails the listing
-`mirror.bad_response`; a failure keeps the agent's code when it is one of `[a-z0-9_.]`, at most 64
+malformed cursor, `matched` below the entries listed) fails the listing `mirror.bad_response`; an
+unusable entry is left out of the page instead ([§3.8](#38-cache-listings)); a failure keeps the agent's code when it is one of `[a-z0-9_.]`, at most 64
 bytes. A request the agent leaves unanswered stays pending until it expires.
 
 **Aging and emission.** Stalls and delivery stamps count for a server with the storage role that
@@ -937,7 +966,8 @@ Storage listener and forwarder: `mirror.unauthorized`, `mirror.source_unknown`,
 `mirror.method_not_allowed`, `mirror.bad_request` (a malformed Hugging Face or files path or
 query; the forwarder's `421` for a foreign `Host`), `mirror.mutable_path` (a files moving
 pointer). The Hugging Face adapter also passes the hub's own `401`, `403` and `404` with its
-`X-Error-Code` and answers `404 EntryNotFound` ([§3.6](#36-the-huggingface-adapter)). Prefill,
+`X-Error-Code` and answers `404 EntryNotFound` only for a listing that ended without the file
+([§3.6](#36-the-huggingface-adapter)). Prefill,
 fills and deletes: see [§9](#9-prefill) and [§3.5](#35-cache-deletes); cache listings:
 `mirror.config_invalid` and `mirror.bad_response` ([§11](#11-documents-reports-and-budgets)).
 Portal API: see [API surface](../reference/api-surface.md#storage-mirror).

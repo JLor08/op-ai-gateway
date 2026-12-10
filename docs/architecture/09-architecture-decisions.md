@@ -15919,7 +15919,10 @@ what a storage server's cache holds.
   redirects within the allowlist, and `HEAD` never fetches the file. A file's hash comes from the
   tree page of its parent directory at the commit (`lfs.oid` for LFS files, the git blob id
   `oid` otherwise, both checked with the size), because the tree API answers a file path `404`
-  and `paths-info` is a `POST` the mirror does not carry.
+  and `paths-info` is a `POST` the mirror does not carry. `EntryNotFound` is answered only when
+  that listing ends without the file; a listing that does not end (a cycle, more than 1000 pages)
+  is `502`, since the client records `EntryNotFound` as a missing file. The parsed pages are kept
+  in a bounded memory cache (20 000 file entries), checked against the stored blob before use.
 - **`xetHash` is stripped from stored tree pages** and the client environment sets
   `HF_HUB_DISABLE_XET=1`. This deviates from the rule that a rewrite keeps every hash as
   published: `xetHash` is a Xet content address that would let a client bypass the mirror, not a
@@ -15955,7 +15958,9 @@ what a storage server's cache holds.
 - **System setup for Hugging Face.** `mirror-setup --hf NAME` (with `--system-tools`) appends a
   marked block with `HF_ENDPOINT` and `HF_HUB_DISABLE_XET` to `/etc/environment`, journaled before
   the backup copy and replaced atomically, and leaves an operator's own setting or a symlinked file
-  alone with a warning; `--no-pypi` serves a profile without pypi. A changed Hugging Face primary
+  alone with a warning; `--no-pypi` serves a profile without pypi. A state that records the block
+  is written as version 2, so an agent that predates the block refuses it instead of restoring
+  only half of it. A changed Hugging Face primary
   marks a system-tools setup outdated, like a changed pypi primary, since `/etc/environment` names
   the source. A target's binary reports the flags it supports, and the portal emits only those;
   WSL helpers that lack the feature `mirror_env_hf` get the pypi environment only, because an older
