@@ -29,9 +29,9 @@ import (
 // when the profile goes (mirror.not_found), when a changed prefill list
 // supersedes it (mirror.prefill_superseded), when the resolver stored more
 // than maxMirrorPrefillPaths paths (mirror.prefill_too_large) or when it
-// makes no progress for mirrorPrefillStallAfter (mirror.prefill_stalled; a
-// fill stalls alike). Entry failures do not fail a run: it ends done and
-// counts them. Progress is any report that changes a run or fill (its
+// makes no progress for mirrorPrefillStallAfter while queued or resolving
+// (mirror.prefill_stalled; a fill stalls alike, on its own). Entry and fill
+// failures do not fail a run: it ends done and counts them. Progress is any report that changes a run or fill (its
 // state, entry results or counts), recorded as its ProgressAt. A queued run,
 // a fill and a cache delete start that clock when a document first carries
 // them (stampMirrorDelivery): work the document budget holds back never
@@ -818,9 +818,9 @@ func (s *Service) ingestCacheDeleteResults(ctx context.Context, serverID string,
 //     (mirror.resolver_lost);
 //   - a filling run's open fill fails at once when its server is gone, lacks
 //     mirror_serve or no longer serves the source (mirror.source_unknown),
-//     and when it stalled (mirror.prefill_stalled); when every open fill
-//     stalled, the run fails stalled with them; a filling run whose fills
-//     are all terminal is done;
+//     and when it stalled (mirror.prefill_stalled), each on its own; a
+//     filling run whose fills are all terminal is done, whatever ended
+//     them (completeFilledRun);
 //   - a cache delete fails at once when its server is known to lack
 //     mirror_serve or lost the storage role (mirror.source_unknown, as a
 //     fill there does), and without a report for mirrorPrefillStallAfter
@@ -898,19 +898,9 @@ func (s *Service) reconcileMirrorPrefillLocked(ctx context.Context, notify map[s
 				id, ok := byName[f.SourceName]
 				return !ok || !slices.ContainsFunc(serving[id], func(sv mirrorServing) bool { return sv.srv.ID == f.ServerID })
 			}, notify))
-			open, stalled := 0, 0
-			for _, f := range run.Fills {
-				if !isTerminalMirrorFill(f.State) {
-					open++
-					if mirrorStalled(now, f.ProgressAt) {
-						stalled++
-					}
-				}
-			}
-			if open > 0 && stalled == open {
-				keep(s.endMirrorPrefillRun(ctx, run, routing.MirrorPrefillFailed, mirrorCodePrefillStalled, notify))
-				continue
-			}
+			// A stalled fill fails on its own, like a fill its agent
+			// reported failed; the completion rule then decides the run,
+			// so the outcome does not depend on the order fills stall in.
 			keep(s.failOpenFills(ctx, run, mirrorCodePrefillStalled, func(f routing.MirrorPrefillFill) bool {
 				return mirrorStalled(now, f.ProgressAt)
 			}, notify))

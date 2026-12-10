@@ -1004,17 +1004,78 @@ func TestPrefillStalled(t *testing.T) {
 		t.Fatalf("run after the last fill = %+v", cur)
 	}
 
-	// Filling without any progress: the run fails stalled with its fills.
+	// Filling without any progress: every fill fails stalled on its own
+	// and the completion rule ends the run done, as for fills their agents
+	// reported failed.
 	run = m.start(t, prof.ID)
 	m.report(t, run.ResolverServerID, doneReport(run.ID, AgentMirrorArtifacts{Source: "a", Paths: []string{"p1"}}))
 	m.advance(mirrorPrefillStallAfter + time.Minute)
 	reconcile()
 	cur = m.latest(t, prof.ID)
-	if cur.State != routing.MirrorPrefillFailed || cur.Code != mirrorCodePrefillStalled ||
+	if cur.State != routing.MirrorPrefillDone || cur.Code != "" ||
 		slices.ContainsFunc(cur.Fills, func(f MirrorPrefillFillDTO) bool {
 			return f.State != mirrorFillFailed || f.Code != mirrorCodePrefillStalled
 		}) {
 		t.Fatalf("stalled filling run = %+v", cur)
+	}
+}
+
+// TestStalledFillsEndTheSameInEitherOrder pins that a run's outcome does
+// not depend on the order its fills end in. One fill's server never
+// reports; the other fill finishes either before that fill stalls or
+// after. Both orders end the run done, the silent fill failed
+// mirror.prefill_stalled and the other done.
+func TestStalledFillsEndTheSameInEitherOrder(t *testing.T) {
+	outcome := func(t *testing.T, doneFirst bool) (MirrorPrefillRunDTO, string, string) {
+		t.Helper()
+		m := newPrefillFixture(t)
+		a := m.source(t, "a", "https://a.example.test/simple", "")
+		prof := m.prefillProfile(t, "p", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+		for _, id := range []string{m.st.ID, m.st2.ID, m.both.ID} {
+			m.serve(t, id, true, StorageMirrorSourceRequest{SourceID: a.ID})
+		}
+		run := m.start(t, prof.ID)
+		m.report(t, run.ResolverServerID, doneReport(run.ID, AgentMirrorArtifacts{Source: "a", Paths: []string{"p1", "p2"}}))
+		var others []string
+		for _, id := range []string{m.both.ID, m.st.ID, m.st2.ID} {
+			if id != run.ResolverServerID {
+				others = append(others, id)
+			}
+		}
+		if len(others) != 2 {
+			t.Fatalf("fill targets = %v", others)
+		}
+		silent, busy := others[0], others[1]
+		finish := func() {
+			m.report(t, busy, AgentMirrorReport{Fills: []AgentMirrorFillResult{{RunID: run.ID, Source: "a", State: "done", Done: 2}}})
+		}
+		if doneFirst {
+			// The busy fill is done, then the silent one stalls: the
+			// last open fill stalls alone.
+			finish()
+			m.advance(mirrorPrefillStallAfter + time.Minute)
+			m.svc.reconcileMirrorPrefill(m.e.ctx)
+		} else {
+			// The silent fill stalls while the busy one still progresses,
+			// then the busy one is done.
+			m.advance(5 * time.Hour)
+			m.report(t, busy, AgentMirrorReport{Fills: []AgentMirrorFillResult{{RunID: run.ID, Source: "a", State: "running", Done: 1}}})
+			m.advance(time.Hour + time.Minute)
+			m.svc.reconcileMirrorPrefill(m.e.ctx)
+			if cur := m.latest(t, prof.ID); cur.State != routing.MirrorPrefillFilling || fillOf(t, cur, silent).Code != mirrorCodePrefillStalled {
+				t.Fatalf("after the stall: %+v", cur)
+			}
+			finish()
+		}
+		return m.latest(t, prof.ID), silent, busy
+	}
+	for _, doneFirst := range []bool{true, false} {
+		cur, silent, busy := outcome(t, doneFirst)
+		if cur.State != routing.MirrorPrefillDone || cur.Code != "" ||
+			fillOf(t, cur, silent).State != mirrorFillFailed || fillOf(t, cur, silent).Code != mirrorCodePrefillStalled ||
+			fillOf(t, cur, busy).State != mirrorFillDone {
+			t.Fatalf("doneFirst=%v: run = %+v", doneFirst, cur)
+		}
 	}
 }
 
@@ -1207,12 +1268,14 @@ func TestMirrorDeliveredWorkKeepsItsPlace(t *testing.T) {
 	if len(sec.Fills) != 1 || sec.Fills[0].RunID != "mpfr_fill" || len(sec.Prefill) != 0 {
 		t.Fatalf("delivered fill lost its place: fills %d, prefill %v", len(sec.Fills), prefillRunIDs(sec))
 	}
-	// Past the window the delivered fill stalls (its run with it), while
-	// the held-back run is not stalled: it is delivered now instead.
+	// Past the window the delivered fill stalls (its run then ends by the
+	// completion rule), while the held-back run is not stalled: it is
+	// delivered now instead.
 	m.advance(mirrorPrefillStallAfter + time.Hour)
 	m.svc.reconcileMirrorPrefill(m.e.ctx)
 	stored, err := m.e.routes.MirrorPrefillRuns(m.e.ctx, small.ID, 1)
-	if err != nil || len(stored) != 1 || stored[0].State != routing.MirrorPrefillFailed || stored[0].Code != mirrorCodePrefillStalled {
+	if err != nil || len(stored) != 1 || stored[0].State != routing.MirrorPrefillDone ||
+		len(stored[0].Fills) != 1 || stored[0].Fills[0].State != mirrorFillFailed || stored[0].Fills[0].Code != mirrorCodePrefillStalled {
 		t.Fatalf("stalled fill run = %+v, %v", stored, err)
 	}
 	if cur := m.latest(t, big.ID); cur.ID != run.ID || cur.State != routing.MirrorPrefillQueued {
@@ -1418,7 +1481,7 @@ func TestMirrorUnknownFeaturesWorkAges(t *testing.T) {
 	m.advance(2 * time.Minute)
 	m.svc.reconcileMirrorPrefill(m.e.ctx)
 	cur = m.latest(t, prof.ID)
-	if cur.State != routing.MirrorPrefillFailed || cur.Code != mirrorCodePrefillStalled ||
+	if cur.State != routing.MirrorPrefillDone ||
 		fillOf(t, cur, m.st2.ID).State != mirrorFillFailed || fillOf(t, cur, m.st2.ID).Code != mirrorCodePrefillStalled {
 		t.Fatalf("run past the window = %+v", cur)
 	}
