@@ -301,6 +301,19 @@ type pageLink struct {
 	metaSHA256 string // of its core metadata file (PEP 658/714)
 }
 
+// FileLinks lists the file links of a project page as the adapter serves it
+// (PEP 691 JSON or PEP 503 HTML, chosen by ctype), as written on the page:
+// page-relative, fragments included. The prefill runner reads the pages of
+// the internal endpoint with it.
+func FileLinks(body []byte, ctype string) []string {
+	links := pageLinks(body, ctype)
+	out := make([]string, len(links))
+	for i, l := range links {
+		out[i] = l.href
+	}
+	return out
+}
+
 // pageLinks lists the file links of a stored project page. A file's sha256
 // is taken from the JSON hashes, else from the #sha256= fragment; the
 // metadata hash from core-metadata (or the older dist-info-metadata).

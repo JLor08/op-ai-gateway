@@ -254,3 +254,22 @@ func FuzzRewriteHTML(f *testing.F) {
 		_ = pageLinks(out, "text/html")
 	})
 }
+
+func TestFileLinksListsServedPageLinks(t *testing.T) {
+	jsonPage := `{"meta":{"api-version":"1.0"},"name":"a","files":[` +
+		`{"filename":"a-1.0-py3-none-any.whl","url":"../../files/a/h.example/p/a-1.0-py3-none-any.whl#sha256=00"},` +
+		`{"filename":"a-1.0.tar.gz","url":"../../files/a/h.example/p/a-1.0.tar.gz"}]}`
+	if got, want := FileLinks([]byte(jsonPage), "application/vnd.pypi.simple.v1+json"), []string{
+		"../../files/a/h.example/p/a-1.0-py3-none-any.whl#sha256=00",
+		"../../files/a/h.example/p/a-1.0.tar.gz",
+	}; !slices.Equal(got, want) {
+		t.Errorf("JSON links = %q, want %q", got, want)
+	}
+	htmlPage := `<html><body><a href="../../files/a/h.example/p/a-1.0%2Bx-py3-none-any.whl#sha256=00">a</a>` +
+		`<!-- <a href="../../files/a/h.example/p/hidden.whl"> --><a name="x">no href</a></body></html>`
+	if got, want := FileLinks([]byte(htmlPage), "text/html"), []string{
+		"../../files/a/h.example/p/a-1.0%2Bx-py3-none-any.whl#sha256=00",
+	}; !slices.Equal(got, want) {
+		t.Errorf("HTML links = %q, want %q", got, want)
+	}
+}
