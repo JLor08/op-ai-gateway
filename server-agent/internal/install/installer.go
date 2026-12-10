@@ -151,6 +151,11 @@ type Options struct {
 	// IsRoot reports whether the agent runs as uid 0; a script is then
 	// refused (install.script_root_refused). nil = the real check.
 	IsRoot func() bool
+	// MirrorEnv returns the mirror environment (clientcfg.Env of the local
+	// forwarder) for the next install script, native or in a WSL target.
+	// Only clientcfg.EnvNames entries are passed on (ScriptEnv). nil, or an
+	// empty list, means no mirror: the scripts get the empty mirror hooks.
+	MirrorEnv func() []string
 	// WSLTargets are the configured WSL install roots by distro
 	// (install_wsl_roots; Windows only). Caps reports each as a copy target
 	// with its last helper check (RefreshWSLTargets); a copy job whose

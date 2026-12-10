@@ -810,6 +810,11 @@ func (in *Installer) wslRunScript(ctx context.Context, st *jobState, desc pkgfmt
 		"--rel", st.finalRel, "--job", st.id, "--script", desc.InstallScript, "--timeout", in.opts.ScriptTimeout.String(),
 		"--env", "OP_PACKAGE_NAME=" + pkg.Name, "--env", "OP_PACKAGE_VERSION=" + pkg.Version, "--env", "OP_PLATFORM=" + desc.Platform,
 	}
+	// The mirror entries travel as --env too; the helper accepts exactly
+	// clientcfg.EnvNames with any value and fills the empty hooks itself.
+	for _, kv := range mirrorEntries(in.mirrorEnv()) {
+		args = append(args, "--env", kv)
+	}
 	var run wslRunScriptAnswer
 	sctx, cancel := context.WithTimeout(ctx, in.opts.ScriptTimeout+in.wslScriptGrace)
 	err := st.wsl.Call(sctx, "run-script", args, nil, nil, &run)

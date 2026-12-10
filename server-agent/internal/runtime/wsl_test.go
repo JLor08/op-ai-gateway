@@ -142,7 +142,7 @@ func TestResolvedCommandMasksSecretUnderWSLWrapper(t *testing.T) {
 	spec := wslSpec(wslBin, "/home/ai/vllm")
 	spec.Args = []string{"serve", "--api-key", "${API_TOKEN}"}
 	spec.APIToken = "tok-secret"
-	ex, err := expandSpec(spec, 41234, GPUTopology{}, func(string) string { return "" }, "")
+	ex, err := expandSpec(spec, 41234, GPUTopology{}, func(string) string { return "" }, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

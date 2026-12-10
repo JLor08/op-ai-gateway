@@ -45,8 +45,13 @@ import (
 	"syscall"
 )
 
-// loggedEnv are the variables each log line reports, when set.
-var loggedEnv = []string{"WSLENV", "XDG_RUNTIME_DIR", "WSL_UTF8", "PYTHONUNBUFFERED", "CUDA_DEVICE_ORDER"}
+// loggedEnv are the variables each log line reports, when set: the WSL
+// launcher's own, and the mirror environment (clientcfg.EnvNames).
+var loggedEnv = []string{
+	"WSLENV", "XDG_RUNTIME_DIR", "WSL_UTF8", "PYTHONUNBUFFERED", "CUDA_DEVICE_ORDER",
+	"OP_MIRROR_URL", "OP_MIRROR_PYPI_URL", "OP_MIRROR_PIP_INDEX_URL", "OP_MIRROR_CA_FILE",
+	"PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_DEFAULT_INDEX", "UV_INDEX", "UV_INDEX_STRATEGY",
+}
 
 type logLine struct {
 	Argv []string          `json:"argv"`

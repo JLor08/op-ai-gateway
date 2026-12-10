@@ -1495,3 +1495,32 @@ func TestWSLVMWaitAsksForASampleAtOnce(t *testing.T) {
 	close(m.done)
 	m.wg.Wait()
 }
+
+// TestWSLSpecGetsMirrorEnv: a wsl spec's launch carries the mirror entries
+// and forwards each into the distro through WSLENV, the path every other
+// child variable takes.
+func TestWSLSpecGetsMirrorEnv(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	f := newFakeWSL(t)
+	m := NewManager(ManagerOptions{Policy: wslLocalPolicy(), WSLRunner: f.runner(), Getenv: func(string) string { return "" }, MirrorEnv: testMirrorEnv})
+	t.Cleanup(m.Close)
+	m.Apply(Config{ETag: "v1", Specs: []Spec{wslTestSpec(f, "S", "m")}})
+	ensureWSL(t, m, "m")
+
+	launches := f.find(t, "systemd-run")
+	if len(launches) != 1 {
+		t.Fatalf("workload launches = %d, want 1", len(launches))
+	}
+	c := launches[0]
+	wslenv := strings.Split(c.Env["WSLENV"], ":")
+	for _, kv := range testMirrorEnv() {
+		k, v, _ := strings.Cut(kv, "=")
+		if got, ok := c.Env[k]; !ok || got != v {
+			t.Errorf("launch %s = %q (set %v), want %q", k, got, ok, v)
+		}
+		if !slices.Contains(wslenv, k+"/u") {
+			t.Errorf("launch WSLENV %q does not forward %s", c.Env["WSLENV"], k)
+		}
+	}
+}

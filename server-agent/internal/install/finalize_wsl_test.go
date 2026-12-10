@@ -742,3 +742,26 @@ func TestWSLConcurrentJobs(t *testing.T) {
 		t.Fatal("the first install was lost")
 	}
 }
+
+// TestWSLScriptedPassesMirrorEnv: the mirror entries reach a WSL install
+// script through run-script's --env, and the real helper accepts them.
+func TestWSLScriptedPassesMirrorEnv(t *testing.T) {
+	w := newWSLEnv(t, nil)
+	w.in.opts.MirrorEnv = func() []string { return append(mirrorEnvFixture(), "LD_PRELOAD=/evil.so") }
+	platform := helperPlatform(t)
+	out := t.TempDir()
+	script := "set -e\nenv > " + filepath.Join(out, "env.txt") + "\n" + createsVenv
+	w.in.Apply(docOf(toWSL(scriptedCopy(t, w.src, w.srv, "job-m", platform, script))))
+	waitPhase(t, w.in, "job-m", transfer.PhaseDone)
+
+	env := readEnvDump(t, filepath.Join(out, "env.txt"))
+	for _, kv := range mirrorEnvFixture() {
+		k, v, _ := strings.Cut(kv, "=")
+		if got, ok := env[k]; !ok || got != v {
+			t.Errorf("WSL script env %s = %q (set %v), want %q", k, got, ok, v)
+		}
+	}
+	if _, ok := env["LD_PRELOAD"]; ok {
+		t.Error("a foreign name reached the WSL script")
+	}
+}

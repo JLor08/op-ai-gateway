@@ -174,3 +174,11 @@ type archiveFile struct {
 	SHA256     string `json:"sha256"`
 	Executable bool   `json:"executable,omitempty"`
 }
+
+// mirrorConfigHeader is mirror-config's header: the two files' contents, or
+// remove alone.
+type mirrorConfigHeader struct {
+	PipConf string `json:"pip_conf,omitempty"`
+	UVToml  string `json:"uv_toml,omitempty"`
+	Remove  bool   `json:"remove,omitempty"`
+}

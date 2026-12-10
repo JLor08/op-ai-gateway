@@ -5506,3 +5506,32 @@ func TestPartialReadingKeepsSpecVendorsMixed(t *testing.T) {
 		t.Fatalf("member plan err = %v, want %s", err, codeVulkanMappingUnavailable)
 	}
 }
+
+// TestManagerMirrorEnvReachesChild: ManagerOptions.MirrorEnv's entries reach
+// a native child on the real Apply -> EnsureRunning -> exec path.
+func TestManagerMirrorEnvReachesChild(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+
+	envLog := filepath.Join(t.TempDir(), "env")
+	spec := baseSpec("spec-a", "model-a")
+	spec.Args = visibleDevicesStubArgs(envLog, "PIP_INDEX_URL")
+	m := NewManager(ManagerOptions{
+		Policy:    allowlistPolicy(),
+		Getenv:    func(string) string { return "" },
+		MirrorEnv: testMirrorEnv,
+	})
+	t.Cleanup(m.Close)
+	m.Apply(Config{Specs: []Spec{spec}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, release, err := m.EnsureRunning(ctx, "model-a")
+	if err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	defer release()
+	if got, want := readEnvLog(t, envLog), "set:http://127.0.0.1:7480/pypi/simple/"; got != want {
+		t.Errorf("child read PIP_INDEX_URL as %q, want %q", got, want)
+	}
+}

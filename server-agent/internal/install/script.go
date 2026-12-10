@@ -4,10 +4,12 @@
 package install
 
 import (
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
 	"os/user"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -78,9 +80,11 @@ func (e *ScriptExitError) Error() string { return "the script exited unsuccessfu
 
 // ScriptEnv is the complete environment of an install script: a fixed PATH,
 // the running user's HOME, LANG=C.UTF-8, TMPDIR (inherited or /tmp), the
-// package facts, and the reserved mirror hooks, always empty here. Nothing
-// else of the agent's environment reaches the script.
-func ScriptEnv(dir, name, version, platform string) []string {
+// package facts, and the mirror entries (mirrorEntries of mirror, the
+// agent's clientcfg.Env). OP_MIRROR_PIP_INDEX_URL and OP_MIRROR_CA_FILE are
+// always set, empty when the mirror does not set them. Nothing else of the
+// agent's environment reaches the script.
+func ScriptEnv(dir, name, version, platform string, mirror []string) []string {
 	home := os.Getenv("HOME")
 	if home == "" {
 		if u, err := user.Current(); err == nil && u.HomeDir != "" {
@@ -93,7 +97,7 @@ func ScriptEnv(dir, name, version, platform string) []string {
 	if tmp == "" {
 		tmp = "/tmp"
 	}
-	return []string{
+	env := []string{
 		"PATH=" + scriptPATH,
 		"HOME=" + home,
 		"LANG=C.UTF-8",
@@ -102,9 +106,37 @@ func ScriptEnv(dir, name, version, platform string) []string {
 		"OP_PACKAGE_NAME=" + name,
 		"OP_PACKAGE_VERSION=" + version,
 		"OP_PLATFORM=" + platform,
-		"OP_MIRROR_PIP_INDEX_URL=",
-		"OP_MIRROR_CA_FILE=",
 	}
+	entries := mirrorEntries(mirror)
+	env = append(env, entries...)
+	for _, hook := range scriptMirrorHooks {
+		if !slices.ContainsFunc(entries, func(kv string) bool { return strings.HasPrefix(kv, hook+"=") }) {
+			env = append(env, hook+"=")
+		}
+	}
+	return env
+}
+
+// scriptMirrorHooks are the mirror variables every install script gets, empty
+// when no mirror sets them.
+var scriptMirrorHooks = []string{"OP_MIRROR_PIP_INDEX_URL", "OP_MIRROR_CA_FILE"}
+
+// mirrorEntries returns the entries of mirror (the agent's clientcfg.Env)
+// whose name is one of clientcfg.EnvNames, in order, each name once (the
+// first wins). Anything else is dropped silently: the list is the agent's
+// own, so a foreign name is a bug, never a reason to fail an install.
+func mirrorEntries(mirror []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, kv := range mirror {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || seen[k] || !slices.Contains(clientcfg.EnvNames, k) {
+			continue
+		}
+		seen[k] = true
+		out = append(out, kv)
+	}
+	return out
 }
 
 // NativePlatform is this host's package platform (pkgfmt.HostPlatform of

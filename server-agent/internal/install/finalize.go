@@ -501,6 +501,14 @@ func (in *Installer) installScripted(ctx context.Context, st *jobState, tree str
 	return abs, digest, nil
 }
 
+// mirrorEnv is Options.MirrorEnv's current list, nil without one.
+func (in *Installer) mirrorEnv() []string {
+	if in.opts.MirrorEnv == nil {
+		return nil
+	}
+	return in.opts.MirrorEnv()
+}
+
 // scriptAndSnapshot runs steps 2 to 4 of installScripted and returns the
 // snapshot digest.
 func (in *Installer) scriptAndSnapshot(ctx context.Context, st *jobState, abs string, desc pkgfmt.Descriptor, log *TailBuffer) (string, error) {
@@ -511,7 +519,7 @@ func (in *Installer) scriptAndSnapshot(ctx context.Context, st *jobState, abs st
 	err := RunScript(ctx, ScriptRun{
 		Dir:     abs,
 		Script:  "./" + desc.InstallScript, // never read as an option of sh
-		Env:     ScriptEnv(abs, pkg.Name, pkg.Version, desc.Platform),
+		Env:     ScriptEnv(abs, pkg.Name, pkg.Version, desc.Platform, in.mirrorEnv()),
 		Timeout: in.opts.ScriptTimeout,
 		Log:     log,
 	})
