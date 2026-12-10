@@ -265,7 +265,9 @@ describe('MirrorCacheBrowser', () => {
     });
     renderIt(api);
     await show();
-    expect(screen.getByText(t.mirrorCacheUnsupported)).toBeInTheDocument();
+    expect(
+      screen.getByText(new RegExp(t.errorMirrorCacheListUnsupported.slice(0, 20))),
+    ).toBeInTheDocument();
   });
 
   it('shows an expired listing localized', async () => {
@@ -277,7 +279,9 @@ describe('MirrorCacheBrowser', () => {
     renderIt(api);
     await show();
     await tick();
-    expect(screen.getByText(t.mirrorCacheExpired)).toBeInTheDocument();
+    expect(
+      screen.getByText(new RegExp(t.errorMirrorCacheListExpired.slice(0, 20))),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/gateway english text/)).toBeNull();
   });
 
@@ -289,7 +293,9 @@ describe('MirrorCacheBrowser', () => {
     });
     renderIt(api);
     await show();
-    expect(screen.getByText(t.mirrorCacheBusy)).toBeInTheDocument();
+    expect(
+      screen.getByText(new RegExp(t.errorMirrorCacheListLimit.slice(0, 20))),
+    ).toBeInTheDocument();
   });
 
   it('shows the code of a failed listing', async () => {
@@ -313,6 +319,30 @@ describe('MirrorCacheBrowser', () => {
     for (let i = 0; i < 35; i++) await tick();
     expect(api.getMirrorCacheListing).toHaveBeenCalledTimes(30);
     expect(screen.getByText(t.mirrorCacheTimeout)).toBeInTheDocument();
+  });
+
+  it('starts no request after an abort that landed during an in-flight poll', async () => {
+    let release: (l: MirrorCacheListing) => void = () => {};
+    const api = makeApi({
+      getMirrorCacheListing: vi.fn(
+        () =>
+          new Promise<MirrorCacheListing>((resolve) => {
+            release = resolve;
+          }),
+      ),
+    });
+    renderIt(api);
+    await show();
+    await tick();
+    expect(api.getMirrorCacheListing).toHaveBeenCalledTimes(1);
+    // Unmount while the poll is in flight, then let it answer pending.
+    cleanup();
+    await act(async () => {
+      release(listing({ state: 'pending' }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await tick(10000);
+    expect(api.getMirrorCacheListing).toHaveBeenCalledTimes(1);
   });
 
   it('stops polling when unmounted', async () => {

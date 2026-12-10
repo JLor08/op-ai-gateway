@@ -20,12 +20,7 @@ import {
   Typography,
 } from '@mui/material';
 import DeleteIcon from '@mui/icons-material/Delete';
-import {
-  PortalApiError,
-  type MirrorCacheDelete,
-  type MirrorCacheEntry,
-  type MirrorCacheListing,
-} from '../../api';
+import { type MirrorCacheDelete, type MirrorCacheEntry, type MirrorCacheListing } from '../../api';
 import type { PortalApi, Translation } from '../shared/types';
 import { formatDate, formatPortalError } from '../shared/format';
 import { formatBytes } from '../shared/formatBytes';
@@ -60,6 +55,10 @@ const EMPTY_VIEW: ListingView = { listing: null, error: '', timedOut: false, bus
 // sleep waits ms; an abort clears the timer and rejects.
 function sleep(ms: number, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('aborted', 'AbortError'));
+      return;
+    }
     const onAbort = () => {
       clearTimeout(timer);
       reject(new DOMException('aborted', 'AbortError'));
@@ -70,15 +69,6 @@ function sleep(ms: number, signal: AbortSignal) {
     }, ms);
     signal.addEventListener('abort', onAbort, { once: true });
   });
-}
-
-function listingErrorText(err: unknown, t: Translation): string {
-  if (err instanceof PortalApiError) {
-    if (err.code === 'mirror.cache_list_unsupported') return t.mirrorCacheUnsupported;
-    if (err.code === 'mirror.cache_list_limit') return t.mirrorCacheBusy;
-    if (err.code === 'mirror.cache_list_expired') return t.mirrorCacheExpired;
-  }
-  return formatPortalError(err, t);
 }
 
 // useCacheListing requests a listing and polls it (every second, at most 30
@@ -104,13 +94,16 @@ function useCacheListing(api: MirrorCacheApi, serverId: string, t: Translation) 
       try {
         let current = await api.requestMirrorCacheListing(serverId, query);
         for (let polls = 0; current.state === 'pending'; polls++) {
+          // No request starts after an abort (a superseded or unmounted run).
+          if (signal.aborted) return;
           if (polls >= MAX_POLLS) return finish({ timedOut: true });
           await sleep(POLL_INTERVAL_MS, signal);
+          if (signal.aborted) return;
           current = await api.getMirrorCacheListing(serverId, current.id);
         }
         finish({ listing: current });
       } catch (err) {
-        finish({ error: listingErrorText(err, t) });
+        finish({ error: formatPortalError(err, t) });
       }
     },
     [api, serverId, t],
