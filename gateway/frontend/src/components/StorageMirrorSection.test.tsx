@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StorageMirrorSection } from './StorageMirrorSection';
 import { messages } from '../i18n';
+import { formatBytes } from './shared/formatBytes';
 import type { MirrorProfile, MirrorSource, StorageMirror } from '../api';
 
 const t = messages.de;
@@ -35,6 +36,7 @@ function mirror(over: Partial<StorageMirror> = {}): StorageMirror {
       local_max_bytes: 0,
       tools: { uv: true },
       listening: true,
+      space_exhausted: false,
       usage: [
         { source: 'pypi', entries: 42, bytes: 2048, prefill_bytes: 1024 },
         { source: 'old', entries: 3, bytes: 512, prefill_bytes: 0 },
@@ -214,5 +216,30 @@ describe('StorageMirrorSection', () => {
     renderIt(mirror());
     await screen.findByTestId('storage-mirror-settings');
     expect(screen.queryByText(t.mirrorStorageLocalSwitchOff)).toBeNull();
+  });
+
+  it('shows the total used against the effective cap', async () => {
+    // The local cap (4 KiB) is smaller than the portal's (10 GiB).
+    renderIt(mirror({ agent: { ...mirror().agent, local_max_bytes: 4096 } }));
+    expect(await screen.findByTestId('storage-mirror-used')).toHaveTextContent(
+      t.mirrorStorageUsedOf(formatBytes(2560), formatBytes(4096)),
+    );
+    expect(screen.queryByTestId('storage-mirror-full')).toBeNull();
+  });
+
+  it('warns that a keep store is full when the agent reports it', async () => {
+    renderIt(mirror({ retention: 'keep', agent: { ...mirror().agent, space_exhausted: true } }));
+    expect(await screen.findByTestId('storage-mirror-full')).toHaveTextContent(t.mirrorStorageFull);
+  });
+
+  it('warns that a keep store is full when the total reaches the cap', async () => {
+    renderIt(mirror({ retention: 'keep', max_bytes: 2560 }));
+    expect(await screen.findByTestId('storage-mirror-full')).toBeInTheDocument();
+  });
+
+  it('does not warn under lru, which evicts', async () => {
+    renderIt(mirror({ max_bytes: 2560 }));
+    await screen.findByTestId('storage-mirror-used');
+    expect(screen.queryByTestId('storage-mirror-full')).toBeNull();
   });
 });

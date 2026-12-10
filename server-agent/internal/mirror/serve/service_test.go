@@ -745,6 +745,22 @@ func TestCapsUsageAndTypes(t *testing.T) {
 	if u.Source != "pypi" || u.Entries != 3 || u.Bytes != wantBytes || u.PrefillBytes != int64(len(wheels["1.1"])) {
 		t.Fatalf("usage %+v, want 3 entries, %d bytes", u, wantBytes)
 	}
+	if caps.SpaceExhausted {
+		t.Fatal("space exhausted with room left")
+	}
+}
+
+// TestCapsReportSpaceExhausted: a file refused under keep for lack of space
+// answers 507 and the caps report the store full.
+func TestCapsReportSpaceExhausted(t *testing.T) {
+	e := newSvc(t, func(o *Options) { o.LocalMax = 64 })
+	e.s.Apply(docOf(section(true)))
+	if a := e.get(t, "pypi/"+wheelPath("1.0"), aiKey); a.status != http.StatusInsufficientStorage || a.code() != "mirror.space_exhausted" {
+		t.Fatalf("over the cap: %d %q", a.status, a.body)
+	}
+	if !e.s.Caps().SpaceExhausted {
+		t.Fatal("caps do not report the store full")
+	}
 }
 
 // TestUnknownTypeNotServed: a source whose type no adapter implements is not

@@ -40,13 +40,16 @@ type MirrorTypeDTO struct {
 }
 
 // MirrorCaps is a storage agent's mirror capability block (sample.MirrorCaps).
+// SpaceExhausted: the store refused a new file for lack of space and no room
+// was made since.
 type MirrorCaps struct {
-	Types     []MirrorTypeDTO     `json:"types"`
-	Internet  bool                `json:"internet"`
-	MaxBytes  int64               `json:"max_bytes"`
-	Tools     map[string]bool     `json:"tools"`
-	Usage     []MirrorSourceUsage `json:"usage"`
-	Listening bool                `json:"listening"`
+	Types          []MirrorTypeDTO     `json:"types"`
+	Internet       bool                `json:"internet"`
+	MaxBytes       int64               `json:"max_bytes"`
+	Tools          map[string]bool     `json:"tools"`
+	Usage          []MirrorSourceUsage `json:"usage"`
+	Listening      bool                `json:"listening"`
+	SpaceExhausted bool                `json:"space_exhausted"`
 }
 
 // MirrorSourceUsage is one source's store use (sample.MirrorSourceUsage).
@@ -359,16 +362,18 @@ type StorageMirrorSourceDTO struct {
 
 // StorageMirrorAgentDTO is what the storage agent reports about its mirror:
 // whether it declared mirror_serve and reported a mirror block, its local
-// internet switch and cap, its prefill tools, its listener and its usage per
-// source.
+// internet switch and cap, its prefill tools, its listener, its usage per
+// source and whether its store refused a file for lack of space
+// (SpaceExhausted, the portal's "store full" warning).
 type StorageMirrorAgentDTO struct {
-	Declared      bool                `json:"declared"`
-	Reported      bool                `json:"reported"`
-	LocalInternet bool                `json:"local_internet"`
-	LocalMaxBytes int64               `json:"local_max_bytes"`
-	Tools         map[string]bool     `json:"tools"`
-	Listening     bool                `json:"listening"`
-	Usage         []MirrorSourceUsage `json:"usage"`
+	Declared       bool                `json:"declared"`
+	Reported       bool                `json:"reported"`
+	LocalInternet  bool                `json:"local_internet"`
+	LocalMaxBytes  int64               `json:"local_max_bytes"`
+	Tools          map[string]bool     `json:"tools"`
+	Listening      bool                `json:"listening"`
+	Usage          []MirrorSourceUsage `json:"usage"`
+	SpaceExhausted bool                `json:"space_exhausted"`
 }
 
 // StorageMirrorDTO is a storage server's mirror: its portal settings, the

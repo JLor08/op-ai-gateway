@@ -276,11 +276,12 @@ func (s *Service) Report() transfer.Report {
 // handler.
 func (s *Service) Caps() *sample.MirrorCaps {
 	c := &sample.MirrorCaps{
-		Types:    []sample.MirrorType{},
-		Internet: s.opts.AllowInternet,
-		MaxBytes: s.opts.LocalMax,
-		Tools:    map[string]bool{},
-		Usage:    []sample.MirrorSourceUsage{},
+		Types:          []sample.MirrorType{},
+		Internet:       s.opts.AllowInternet,
+		MaxBytes:       s.opts.LocalMax,
+		Tools:          map[string]bool{},
+		Usage:          []sample.MirrorSourceUsage{},
+		SpaceExhausted: s.st.SpaceExhausted(),
 	}
 	for _, t := range slices.Sorted(maps.Keys(s.adapters)) {
 		mt := s.adapters[t].Type()

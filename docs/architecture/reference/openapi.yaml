@@ -3560,7 +3560,7 @@ paths:
         Answers {server_id, internet, effective_internet, retention, max_bytes,
         sources [{source_id, name, type, priority, credential_env}], agent
         {declared, reported, local_internet, local_max_bytes, tools, listening,
-        usage}, peer_key_created_at, can_manage}. Storage read gate (a viewer or
+        usage, space_exhausted}, peer_key_created_at, can_manage}. Storage read gate (a viewer or
         a manager); credential_env is blank for a viewer. 404 server.not_found.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:

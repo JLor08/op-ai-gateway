@@ -182,8 +182,12 @@ Retention is per storage server: **`keep`** (the default) never evicts and fails
 with `mirror.space_exhausted` at the cap; **`lru`** evicts on-demand and sync entries first and
 prefill entries last, each by last access. The cap is the smaller of the portal's `max_bytes`
 and the local `mirror_max_bytes` (`0` means none). The `mirror` capability block reports per
-source the entries, bytes and prefill bytes; the volume is reported as disk kind
-`storage_mirror`.
+source the entries, bytes and prefill bytes, and **`space_exhausted`**: the store refused a new
+file for lack of space (`mirror.space_exhausted`) and no room was made since (a delete that freed
+bytes, or a larger or removed cap, clears it; a smaller file that still fits does not). The
+volume is reported as disk kind `storage_mirror`. The portal's storage mirror view shows the
+total used against the effective cap and, under `keep`, warns that the store is full when the
+agent reports `space_exhausted` or the total reached the cap.
 
 ### 3.5 Cache deletes
 

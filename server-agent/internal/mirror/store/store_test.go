@@ -780,3 +780,66 @@ func TestStoreLRUEvictionJournalError(t *testing.T) {
 		t.Fatalf("entries were dropped although their removal was not journaled: %+v", u)
 	}
 }
+
+// TestStoreSpaceExhaustedLatch: a refused write latches SpaceExhausted; a
+// later write that fits does not clear it (the store is still full), a
+// delete that frees bytes or a larger limit does.
+func TestStoreSpaceExhaustedLatch(t *testing.T) {
+	var mu sync.Mutex
+	ret := Retention{Mode: "keep", MaxBytes: 1024}
+	s, err := Open(t.TempDir(), Options{
+		Retention: func() Retention { mu.Lock(); defer mu.Unlock(); return ret },
+		Now:       newClock().Now,
+		Logger:    slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	refuse := func() {
+		t.Helper()
+		w, err := s.Begin("pypi", "files/big.whl", KindArtifact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Expect(2048); !errors.Is(err, ErrSpaceExhausted) {
+			t.Fatalf("Expect = %v, want ErrSpaceExhausted", err)
+		}
+		w.Abort()
+	}
+	if s.SpaceExhausted() {
+		t.Fatal("a fresh store reports exhausted")
+	}
+	put(t, s, "pypi", "files/a.whl", KindArtifact, payload(512, 'a'), OriginOnDemand)
+	refuse()
+	if !s.SpaceExhausted() {
+		t.Fatal("a refused write did not latch")
+	}
+	put(t, s, "pypi", "files/b.whl", KindArtifact, payload(128, 'b'), OriginOnDemand)
+	if !s.SpaceExhausted() {
+		t.Fatal("a small write that fit cleared the latch")
+	}
+	if _, _, err := s.Delete("pypi", "files/a"); err != nil {
+		t.Fatal(err)
+	}
+	if s.SpaceExhausted() {
+		t.Fatal("a delete that freed bytes kept the latch")
+	}
+	refuse()
+	mu.Lock()
+	ret.MaxBytes = 1 << 20
+	mu.Unlock()
+	if s.SpaceExhausted() {
+		t.Fatal("a larger limit kept the latch")
+	}
+	mu.Lock()
+	ret.MaxBytes = 1024
+	mu.Unlock()
+	refuse()
+	mu.Lock()
+	ret.MaxBytes = 0
+	mu.Unlock()
+	if s.SpaceExhausted() {
+		t.Fatal("removing the limit kept the latch")
+	}
+}

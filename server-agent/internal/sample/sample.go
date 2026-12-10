@@ -268,14 +268,17 @@ type MirrorType struct {
 // mirror_allow_internet switch and MaxBytes the local mirror_max_bytes cap
 // (0 = none); Tools says per prefill tool key ("uv") whether it is usable;
 // Usage is the store's use per source; Listening is whether the storage
-// listener serving the mirror is up.
+// listener serving the mirror is up; SpaceExhausted is whether the store
+// refused a new file for lack of space and no room was made since (the
+// portal's "store full" signal).
 type MirrorCaps struct {
-	Types     []MirrorType        `json:"types"`
-	Internet  bool                `json:"internet"`
-	MaxBytes  int64               `json:"max_bytes"`
-	Tools     map[string]bool     `json:"tools"`
-	Usage     []MirrorSourceUsage `json:"usage"`
-	Listening bool                `json:"listening"`
+	Types          []MirrorType        `json:"types"`
+	Internet       bool                `json:"internet"`
+	MaxBytes       int64               `json:"max_bytes"`
+	Tools          map[string]bool     `json:"tools"`
+	Usage          []MirrorSourceUsage `json:"usage"`
+	Listening      bool                `json:"listening"`
+	SpaceExhausted bool                `json:"space_exhausted"`
 }
 
 // MirrorSourceUsage is the store's use by one source: its entries, their

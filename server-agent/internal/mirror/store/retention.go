@@ -35,9 +35,11 @@ func (s *Store) reserve(n int64) error {
 	}
 	if lim, mode := s.limit(); lim > 0 && s.blobBytes+s.reserved+n > lim {
 		if mode != modeLRU {
+			s.exhausted, s.exhaustedAt = true, lim
 			return ErrSpaceExhausted
 		}
 		if err := s.evictTo(lim - n); err != nil {
+			s.exhausted, s.exhaustedAt = true, lim
 			return err
 		}
 	}

@@ -473,6 +473,20 @@ func TestPutStorageMirrorIssuesStorageKey(t *testing.T) {
 	}
 }
 
+// TestStorageMirrorReportsSpaceExhausted: the agent's "store full" signal
+// reaches the storage server's mirror view.
+func TestStorageMirrorReportsSpaceExhausted(t *testing.T) {
+	m := newMirrorFixture(t)
+	if dto, err := m.svc.StorageMirror(m.e.ctx, m.system, m.st.ID); err != nil || dto.Agent.SpaceExhausted {
+		t.Fatalf("before: %+v, %v", dto.Agent, err)
+	}
+	m.svc.noteMirrorCaps(m.st.ID, &MirrorCaps{Types: []MirrorTypeDTO{mirrorPypiType(1)}, Tools: map[string]bool{}, Usage: []MirrorSourceUsage{{Source: "pypi", Bytes: 1 << 30}}, SpaceExhausted: true}, nil)
+	dto, err := m.svc.StorageMirror(m.e.ctx, m.system, m.st.ID)
+	if err != nil || !dto.Agent.SpaceExhausted || len(dto.Agent.Usage) != 1 {
+		t.Fatalf("after: %+v, %v", dto.Agent, err)
+	}
+}
+
 func TestMirrorKeyNeedsSecretKey(t *testing.T) {
 	m := newMirrorFixture(t)
 	src := m.source(t, "pypi", "https://pypi.org/simple", "")

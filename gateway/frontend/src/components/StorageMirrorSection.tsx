@@ -106,6 +106,21 @@ function usageRows(m: StorageMirror): UsageRow[] {
   return rows;
 }
 
+// The effective store cap: the smaller of the portal's and the local cap,
+// ignoring zeros (0 = none), the agent's own rule.
+export function effectiveCap(m: StorageMirror): number {
+  const caps = [m.max_bytes, m.agent.local_max_bytes].filter((c) => c > 0);
+  return caps.length === 0 ? 0 : Math.min(...caps);
+}
+
+// Whether a keep store is full: the agent refused a file for lack of space,
+// or the total reached the cap. Under lru the agent evicts instead.
+export function keepStoreFull(m: StorageMirror, used: number): boolean {
+  if (m.retention === 'lru') return false;
+  const cap = effectiveCap(m);
+  return m.agent.space_exhausted || (cap > 0 && used >= cap);
+}
+
 function editOf(m: StorageMirror): Edit {
   return {
     internet: m.internet,
@@ -240,6 +255,8 @@ export function StorageMirrorSection({
     p.sources.some((s) => servedIds.includes(s.source_id)),
   );
   const rows = usageRows(mirror);
+  const used = (agent.usage ?? []).reduce((n, u) => n + u.bytes, 0);
+  const cap = effectiveCap(mirror);
   const editRow = (i: number, patch: Partial<EditSource>) => {
     if (!edit) return;
     setEdit({ ...edit, sources: edit.sources.map((s, k) => (k === i ? { ...s, ...patch } : s)) });
@@ -272,6 +289,11 @@ export function StorageMirrorSection({
         {!agent.declared && <Alert severity="info">{t.mirrorStorageNotDeclared}</Alert>}
         {agent.declared && !agent.listening && (
           <Alert severity="warning">{t.mirrorStorageNotListening}</Alert>
+        )}
+        {agent.reported && keepStoreFull(mirror, used) && (
+          <Alert severity="warning" data-testid="storage-mirror-full">
+            {t.mirrorStorageFull}
+          </Alert>
         )}
 
         {edit ? (
@@ -389,6 +411,13 @@ export function StorageMirrorSection({
               {agent.local_max_bytes > 0 &&
                 ` · ${t.mirrorStorageLocalLimit(formatBytes(agent.local_max_bytes))}`}
             </Typography>
+            {agent.reported && (
+              <Typography variant="body2" data-testid="storage-mirror-used">
+                {cap > 0
+                  ? t.mirrorStorageUsedOf(formatBytes(used), formatBytes(cap))
+                  : t.mirrorStorageUsed(formatBytes(used))}
+              </Typography>
+            )}
           </Stack>
         )}
 

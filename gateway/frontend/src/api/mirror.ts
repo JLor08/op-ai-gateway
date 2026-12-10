@@ -165,6 +165,9 @@ export interface StorageMirrorAgent {
   tools: Record<string, boolean> | null;
   listening: boolean;
   usage: MirrorSourceUsage[] | null;
+  // The store refused a new file for lack of space and no room was made
+  // since (the "store full" signal).
+  space_exhausted: boolean;
 }
 
 // retention: keep or lru.

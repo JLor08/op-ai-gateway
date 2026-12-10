@@ -117,6 +117,10 @@ type Store struct {
 	reserved  int64               // bytes reserved by unfinished writers
 	pins      map[string]int      // open Blobs per hash; a pinned blob's entries are never evicted
 	skipped   int                 // corrupt journal records skipped by Open
+	// exhausted latches a reservation refused for lack of space, under the
+	// limit exhaustedAt; SpaceExhausted clears it.
+	exhausted   bool
+	exhaustedAt int64
 }
 
 // blobRef counts the entries (across all sources) naming one blob.
@@ -546,7 +550,26 @@ func (s *Store) Delete(source, keyPrefix string) (entries int, bytes int64, err 
 	for _, e := range victims {
 		bytes += e.Size
 	}
+	if bytes > 0 {
+		s.exhausted = false
+	}
 	return len(victims), bytes, nil
+}
+
+// SpaceExhausted reports whether the store refused a write for lack of space
+// (ErrSpaceExhausted) and no room was made since: a delete that freed bytes,
+// or a larger or removed limit, clears it. A later write that still fits
+// does not: the store stays full for anything larger.
+func (s *Store) SpaceExhausted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.exhausted {
+		return false
+	}
+	if lim, _ := s.limit(); lim == 0 || lim > s.exhaustedAt {
+		s.exhausted = false
+	}
+	return s.exhausted
 }
 
 // MarkOrigin changes the origin of an existing entry (a prefill run upgrading

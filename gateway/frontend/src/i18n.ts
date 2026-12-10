@@ -5498,6 +5498,10 @@ const de = {
   mirrorRetentionLru: 'LRU (am längsten Ungenutztes zuerst entfernen)',
   mirrorStorageLimitGiB: 'Limit in GiB (0 = ohne)',
   mirrorStorageLocalLimit: (a: string) => `lokales Limit ${a}`,
+  mirrorStorageUsedOf: (used: string, cap: string) => `Belegt: ${used} von ${cap}`,
+  mirrorStorageUsed: (used: string) => `Belegt: ${used} (ohne Limit)`,
+  mirrorStorageFull:
+    'Der Mirror-Speicher ist voll (Aufbewahrung „behalten“): neue Dateien schlagen mit mirror.space_exhausted fehl. Cache-Einträge löschen oder das Limit erhöhen.',
   mirrorStorageServedSources: 'Bediente Quellen',
   mirrorStorageAddSource: 'Quelle bedienen',
   mirrorStorageNoSources: 'Dieser Server bedient keine Quelle.',
@@ -10485,6 +10489,10 @@ const en: PortalMessages = {
   mirrorRetentionLru: 'LRU (evict the least recently used first)',
   mirrorStorageLimitGiB: 'Limit in GiB (0 = none)',
   mirrorStorageLocalLimit: (a: string) => `local limit ${a}`,
+  mirrorStorageUsedOf: (used: string, cap: string) => `Used: ${used} of ${cap}`,
+  mirrorStorageUsed: (used: string) => `Used: ${used} (no limit)`,
+  mirrorStorageFull:
+    'The mirror store is full (retention "keep"): new files fail with mirror.space_exhausted. Delete cache entries or raise the limit.',
   mirrorStorageServedSources: 'Served sources',
   mirrorStorageAddSource: 'Serve source',
   mirrorStorageNoSources: 'This server serves no source.',
