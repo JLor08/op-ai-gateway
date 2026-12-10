@@ -4,9 +4,11 @@
 package forward
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -869,4 +871,57 @@ func TestClientNoSetupStatePathNoNativeSetupRow(t *testing.T) {
 	if len(setup) != 1 || setup[0].Target != "wsl:Ubuntu" {
 		t.Fatalf("setup rows = %+v, want only the WSL row", setup)
 	}
+}
+
+// TestBindFailureLogsOnce pins that a taken forwarder port warns once and
+// logs its recovery, not a warning on every 30 s retry.
+func TestBindFailureLogsOnce(t *testing.T) {
+	var buf bytes.Buffer
+	var bufMu sync.Mutex
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &bufMu}, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := taken.Addr().String()
+	c := newTestClient(t, Options{})
+	c.mu.Lock()
+	for range 3 {
+		if b := c.ensureLocked(nil, addr, netip.Addr{}, nil); b != nil {
+			t.Fatal("bound a taken port")
+		}
+	}
+	c.mu.Unlock()
+	_ = taken.Close()
+	c.mu.Lock()
+	b := c.ensureLocked(nil, addr, netip.Addr{}, nil)
+	c.mu.Unlock()
+	if b == nil {
+		t.Fatal("no bind after the port came free")
+	}
+	b.close()
+
+	bufMu.Lock()
+	out := buf.String()
+	bufMu.Unlock()
+	if n := strings.Count(out, "level=WARN msg=\"mirror client: forwarder bind failed; retrying\" addr="+addr); n != 1 {
+		t.Fatalf("bind warnings = %d, want 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, "level=INFO msg=\"mirror client: forwarder bound after a failed bind\" addr="+addr) {
+		t.Fatalf("no recovery line:\n%s", out)
+	}
+}
+
+type lockedWriter struct {
+	w  *bytes.Buffer
+	mu *sync.Mutex
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

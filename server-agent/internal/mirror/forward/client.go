@@ -156,6 +156,9 @@ type Client struct {
 	wsl             []*wslState
 	started         bool
 	lo, br          *boundListener
+	// bindFailed holds the addresses whose last bind failed: the first
+	// failure warns, retries log at debug, the recovery at info.
+	bindFailed map[string]bool
 
 	// peersMu guards the BridgePeers cache: peers as of peersAt.
 	peersMu sync.Mutex
@@ -613,8 +616,20 @@ func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr, al
 	}
 	ln, err := net.Listen("tcp", want)
 	if err != nil {
+		if c.bindFailed[want] {
+			slog.Debug("mirror client: forwarder bind failed again", "addr", want, "error", err)
+			return nil
+		}
+		if c.bindFailed == nil {
+			c.bindFailed = map[string]bool{}
+		}
+		c.bindFailed[want] = true
 		slog.Warn("mirror client: forwarder bind failed; retrying", "addr", want, "error", err)
 		return nil
+	}
+	if c.bindFailed[want] {
+		delete(c.bindFailed, want)
+		slog.Info("mirror client: forwarder bound after a failed bind", "addr", want)
 	}
 	if allow != nil {
 		ln = &peerFilter{Listener: ln, allow: allow}
