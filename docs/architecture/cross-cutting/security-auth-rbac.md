@@ -1062,6 +1062,40 @@ Accepted residuals are listed in [Risks §11.4](../11-risks-and-technical-debt.m
 trust model, a slow first verification of a cold package, the WSL boot residual, the NetBird
 reconcile delay on a first copy, the loader levers).
 
+#### Storage mirror: rights, threats and defences
+
+The storage mirror ([Storage Mirror](storage-mirror.md),
+[ADR-140](../09-architecture-decisions.md#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command))
+adds these rights, all behind the `gateway:use` route gate:
+
+- **Reads** of source types, sources, profiles and a profile's prefill runs: system scope, or a
+  manager of at least one storage server (`authorizeMirrorRead`).
+- **Writes** of sources and profiles, a storage server's mirror settings, an AI server's profile
+  assignment and container access, and key rotation: **system scope only**, checked in the
+  service (`isSystem`). A caller without it receives `403 portal.principal_forbidden` over HTTP,
+  a deliberate exception like the token routes
+  ([API surface](../reference/api-surface.md#authorization-refusals-across-the-portal-surface)).
+- **Starting a prefill run**: system scope, or a manager of a storage server that serves one of
+  the profile's sources.
+- **A storage server's mirror page**: its viewers and managers (`authorizeStorageCatalog`,
+  `can_manage`); **cache deletes**: its managers (`authorizeStorageManage`,
+  `403 storage.manage_forbidden` for a viewer).
+- **An AI server's mirror page**: whoever may view the server (`authorizeServerView`).
+- The portal's Mirror area is shown in system admin mode only.
+
+| Threat | Defence |
+|---|---|
+| The storage server used as an open download proxy | Every read needs a key; the fetcher reaches only the source's base host and listed redirect hosts, over `https`, never a URL a client names, and never through an environment proxy |
+| A manipulated file from an upstream or a peer | Every file is verified against the hash its index publishes; a file without one is refused (`409 mirror.integrity_unknown`); signed metadata is never rewritten, and a rewritten page keeps every hash |
+| A read key leaks to a program on the AI server | The key lives only in the agent (sealed in its document cache); the forwarder adds it, and no file or environment variable carries it |
+| An AI server reads sources outside its profile | The read key's grants list only the profile's sources the storage server serves (`403 mirror.source_forbidden`) |
+| The gateway alone makes a storage server go online | Effective internet needs the agent-local `mirror_allow_internet` as well |
+| The gateway alone starts a forwarder or writes client files | Only under the agent-local `mirror_client`; a file whose first line is not the agent's marker is never written or removed |
+| The gateway changes system files on an AI server | Never: `mirror-setup` is a manual `sudo` command an operator runs, journaled with backups that `--remove` restores |
+| Untrusted local processes or containers use the forwarder | **Not defended** beyond the read key's scope: any local process can use the loopback forwarder, and with container access any container on the Docker bridges |
+| A prefill list as an attack vector | Prefill lists are administrator input; only plain name-based requirements are accepted, the indexes are passed in `uv`'s environment, and the tool runs with the storage agent's rights |
+| A compromised peer storage server poisons a fill | **Not defended** beyond the peer key: a fill checks artifacts against the holder's project page, which replaces the local one; the holder is a storage server the administrator configured |
+
 Authorization reach differs meaningfully by resource type — the following
 table is the load-bearing reference for "who can actually touch this":
 

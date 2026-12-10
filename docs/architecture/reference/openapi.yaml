@@ -3362,6 +3362,302 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
         '410': { $ref: '#/components/responses/StorageError' }
+  /api/portal/mirror/types:
+    get:
+      tags: [portal]
+      summary: Storage mirror source types the storage servers report
+      description: >
+        Answers {"data": [{type, adapter_version, tool, config_fields,
+        target_fields, presets}]}, the highest adapter_version per type over the
+        storage servers' mirror capability blocks. System scope or a manager of
+        at least one storage server (403 portal.principal_forbidden otherwise).
+        See storage-mirror.md.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/mirror/sources:
+    get:
+      tags: [portal]
+      summary: List storage mirror sources
+      description: >
+        Answers {"data": [source]}, a source being {id, name, type, config,
+        redirect_hosts, variant_group, sync, served_by [{server_id, name,
+        priority}], created_at, updated_at}. System scope or a manager of at
+        least one storage server.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+    post:
+      tags: [portal]
+      summary: Create a storage mirror source
+      description: >
+        Body {name, type, config, redirect_hosts, variant_group, sync},
+        validated against the reported descriptor of its type. Answers 201 with
+        the source. System scope only, checked in the service: a caller without
+        it gets 403 portal.principal_forbidden (a deliberate exception, see api-
+        surface.md). 400 mirror.name_invalid, mirror.type_unknown,
+        mirror.config_invalid; 409 mirror.name_taken.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/MirrorError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/mirror/sources/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace a storage mirror source
+      description: >
+        Body as for the create; answers 200 with the source. System scope only
+        (403 portal.principal_forbidden). 404 mirror.not_found, 400 and 409 as
+        for the create.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/MirrorError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+    delete:
+      tags: [portal]
+      summary: Delete a storage mirror source
+      description: >
+        Answers 204. System scope only (403 portal.principal_forbidden). 404
+        mirror.not_found; 409 mirror.source_in_use while a profile or a storage
+        server references it.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: No content (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/mirror/profiles:
+    get:
+      tags: [portal]
+      summary: List storage mirror profiles
+      description: >
+        Answers {"data": [profile]}, a profile being {id, name, target, sources
+        [{source_id, name, type, primary}], prefill [{type, spec}],
+        assigned_servers [{server_id, name}], created_at, updated_at}. System
+        scope or a manager of at least one storage server.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+    post:
+      tags: [portal]
+      summary: Create a storage mirror profile
+      description: >
+        Body {name, target, sources [{source_id, primary}], prefill [{type,
+        spec}]} (at most 500 prefill entries, 4 KiB per spec, 256 KiB in all).
+        Answers 201 with the profile. System scope only (403
+        portal.principal_forbidden). 400 mirror.name_invalid,
+        mirror.config_invalid (also an unknown source), mirror.profile_conflict,
+        mirror.profile_primary, mirror.profile_target_invalid; 409
+        mirror.name_taken.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/MirrorError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/mirror/profiles/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace a storage mirror profile
+      description: >
+        Body as for the create; answers 200 with the profile. A changed prefill
+        list supersedes the active run (mirror.prefill_superseded) and starts a
+        list_changed run. System scope only (403 portal.principal_forbidden).
+        404 mirror.not_found, 400 and 409 as for the create.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/MirrorError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+    delete:
+      tags: [portal]
+      summary: Delete a storage mirror profile
+      description: >
+        Answers 204. System scope only (403 portal.principal_forbidden). 404
+        mirror.not_found; 409 mirror.profile_in_use while a server has it
+        assigned.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: No content (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/mirror/profiles/{id}/prefill-runs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: List the prefill runs of a profile
+      description: >
+        Answers {"data": [run]} with the last 20 runs, newest first, a run being
+        {id, profile_id, resolver_server_id, resolver_name, state (queued,
+        resolving, filling, done, failed), code, trigger_kind (manual,
+        list_changed), created_at, started_at, finished_at, results [{position,
+        type, spec, state, code, message}], failed_entries, fills [{server_id,
+        name, source, holder_server_id, paths, state, done, failed, code}]}.
+        System scope or a manager of at least one storage server. 404
+        mirror.not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+    post:
+      tags: [portal]
+      summary: Start a prefill run of a profile
+      description: >
+        No body. Answers 202 with the queued run: the resolver and the fills run
+        later on the storage agents, through their transfer documents. System
+        scope, or a manager of a storage server serving one of the profile's
+        sources. 400 mirror.config_invalid (no prefill entries), 404
+        mirror.not_found, 409 mirror.prefill_running (an active run exists) or
+        mirror.no_resolver (no storage server can resolve the profile).
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '202': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/MirrorError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/storage-servers/{id}/mirror:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: A storage server's mirror settings and agent state
+      description: >
+        Answers {server_id, internet, effective_internet, retention, max_bytes,
+        sources [{source_id, name, type, priority, credential_env}], agent
+        {declared, reported, local_internet, local_max_bytes, tools, listening,
+        usage}, peer_key_created_at, can_manage}. Storage read gate (a viewer or
+        a manager). 404 server.not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+    put:
+      tags: [portal]
+      summary: Replace a storage server's mirror settings
+      description: >
+        Body {internet, retention (keep or lru; empty means keep), max_bytes (>=
+        0), sources [{source_id, priority (>= 0), credential_env}]}. Answers 200
+        with the settings. System scope only (403 portal.principal_forbidden).
+        400 mirror.config_invalid, 404 server.not_found, 409
+        mirror.not_storage_server or mirror.secret_key_required.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/MirrorError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/storage-servers/{id}/mirror/cache-deletes:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Delete cached mirror entries of a storage server
+      description: >
+        Body {source, prefix} (a valid source name, served or not; a prefix of
+        at most 1024 bytes of printable UTF-8, empty for the whole source).
+        Answers 202 with the delete {id, server_id, source, prefix, state,
+        entries, bytes, created_at, finished_at}: the agent removes the entries
+        later and reports them. Needs the storage manage right (403
+        storage.manage_forbidden for a viewer). 400 mirror.config_invalid also
+        when the agent lacks mirror_serve or the server serves no source; 404
+        server.not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '202': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/MirrorError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/servers/{id}/mirror:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: An AI server's mirror assignment and client state
+      description: >
+        Answers {server_id, profile_id, profile_name, container_access,
+        key_created_at, declared, client (the agent's mirror_client block),
+        setup_commands [{target, command}], no_network_path, pypi_primary}.
+        Server view right. 404 server.not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+    put:
+      tags: [portal]
+      summary: Assign a mirror profile to an AI server
+      description: >
+        Body {profile_id (null or empty unassigns), container_access}. Answers
+        200 with the assignment. System scope only (403
+        portal.principal_forbidden). 400 mirror.config_invalid (an unknown
+        profile), 404 server.not_found, 409 mirror.not_ai_server or
+        mirror.secret_key_required.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/MirrorError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
+  /api/portal/servers/{id}/mirror/rotate-key:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Rotate the mirror keys of a server
+      description: >
+        No body. Rotates every mirror identity the server holds (its read key,
+        its peer key); answers 204. System scope only (403
+        portal.principal_forbidden). 404 server.not_found, or mirror.not_found
+        when the server holds no key; 409 mirror.secret_key_required.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: No content (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
+        '500': { $ref: '#/components/responses/MirrorError' }
   /api/portal/servers/{id}/roles:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -6150,7 +6446,15 @@ paths:
         while the agent's feature declaration is unknown, and
         transfers.copy_derivation_pending while a running copy cannot be
         derived and has no earlier derivation (at most 5 minutes). Cache-Control:
-        no-store.
+        no-store. While the gateway lists storage_mirror, a storage server that
+        declared mirror_serve also gets storage.mirror {internet, retention
+        {mode, max_bytes}, sources [{name, type, config, redirect_hosts,
+        credential_env}], keys [{key_sha256, kind, server_id, sources}],
+        peer_key, prefill [{run_id, target, sources, entries [{index, type,
+        spec}]}], fills [{run_id, source, paths, holder}], cache_deletes [{id,
+        source, prefix}]}, and a server that declared mirror_client gets mirror
+        {read_key, container_access, sources [{name, type, primary, endpoints
+        [{server_id, host, port, tls, server_name}]}]}; see storage-mirror.md.
       security: [{ agentToken: [] }]
       parameters:
         - { name: If-None-Match, in: header, required: false, schema: { type: string } }
@@ -6172,7 +6476,13 @@ paths:
         only for a running job that names the calling server; more than 1024
         jobs or 64 list results is 400 agent.transfer_report_invalid; a store
         error is 500 agent.transfer_report_failed (the agent repeats a terminal
-        outcome until the job leaves its document). Answers
+        outcome until the job leaves its document). A report may also carry
+        the storage mirror's part mirror {prefill [{run_id, state, code,
+        entries [{index, state, code, message}], artifacts [{source,
+        holder_server_id, paths}]}], fills [{run_id, source, state, done,
+        failed, code}], cache_deletes [{id, state, entries, bytes}]}; a part
+        beyond its bounds (64 runs, 256 fills, 64 deletes, 500 entries or 256
+        artifact groups per run) is dropped alone. Answers
         {"accepted":true,"server_id":"..."}. Cache-Control: no-store.
       security: [{ agentToken: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
@@ -6772,6 +7082,14 @@ components:
         description (storage.*, upload.*, agent.transfer_report_failed). A chunk
         relay adds the storage listener's own fields code, received_bytes and
         error_code to the body.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    MirrorError:
+      description: >
+        The Error envelope with the stable mirror.* code named in the
+        operation's description (portal_mirror_endpoints.go); anything
+        unmapped is 500 mirror.request_failed.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }

@@ -77,7 +77,7 @@ lists have no flag form (env, comma-separated, or the file), and
 | `OP_AGENT_STORAGE_MODELS_DIR` | — (file/env only) | `storage_models_dir` | — (empty) | Absolute directory for storage-server models. Must be an absolute path when set; a relative value fails startup. A storage directory and an install directory must not be the same directory or nested in each other (compared after cleaning, case-insensitively on Windows and macOS), and two directories of one role may be equal but not nested; startup fails otherwise. It switches on the **storage role** (packages, `.catalog` manifests and `.staging/<job>` below it, the listener, uploads, Hugging Face imports and the copies it serves; feature `storage_role`) and drives the **disk telemetry** (`disks` on every sample, feature `disk_telemetry`): the agent reports the capacity, free space and I/O byte counters of the volume holding the directory, never the directory path itself. |
 | `OP_AGENT_INSTALL_BINARIES_DIR` | — (file/env only) | `install_binaries_dir` | — (empty) | Absolute directory for installed binaries on this server. Must be an absolute path when set; a relative value fails startup. A storage directory and an install directory must not be the same directory or nested in each other (compared after cleaning, case-insensitively on Windows and macOS), and two directories of one role may be equal but not nested; startup fails otherwise. It switches on the **copy-target role** (feature `storage_target`): copy jobs pull packages into `.staging/<job>` below it and rename them onto `<dir>/<name>/<version>` (binaries) or `<dir>/<category>/<name>` (models), never overwriting an existing path; the agent also drives the **disk telemetry** (`disks` on every sample, feature `disk_telemetry`) from it, reporting capacity, free space and I/O byte counters of the volume, never the directory path itself. |
 | `OP_AGENT_INSTALL_MODELS_DIR` | — (file/env only) | `install_models_dir` | — (empty) | Absolute directory for installed models on this server. Must be an absolute path when set; a relative value fails startup. A storage directory and an install directory must not be the same directory or nested in each other (compared after cleaning, case-insensitively on Windows and macOS), and two directories of one role may be equal but not nested; startup fails otherwise. It switches on the **copy-target role** (feature `storage_target`): copy jobs pull packages into `.staging/<job>` below it and rename them onto `<dir>/<name>/<version>` (binaries) or `<dir>/<category>/<name>` (models), never overwriting an existing path; the agent also drives the **disk telemetry** (`disks` on every sample, feature `disk_telemetry`) from it, reporting capacity, free space and I/O byte counters of the volume, never the directory path itself. |
-| `OP_AGENT_INSTALL_ALLOW_SCRIPTS` | — (file/env only) | `install_allow_scripts` | `false` | Opt-in for install scripts. A binary package whose `op-package.json` names an `install_script` is installed only while this is on; otherwise the job fails `install.scripts_not_allowed` before anything moves. The script runs as `sh <install_script>` at the package's **final** path, with a minimal environment (`PATH`, `HOME`, `LANG=C.UTF-8`, `TMPDIR`, `OP_INSTALL_DIR`, `OP_PACKAGE_NAME`, `OP_PACKAGE_VERSION`, `OP_PLATFORM`, and the reserved, always empty `OP_MIRROR_PIP_INDEX_URL` and `OP_MIRROR_CA_FILE`) and network access; its output tail (16 KiB) is reported with the job. The tree is then sealed (no write bit) and snapshotted into the install ledger; every entry point must be an executable regular file. The agent never runs a script as root: while it runs as uid 0 scripts are refused (`install.script_root_refused`), and it never runs one natively on Windows. On a Windows agent the same opt-in covers copies into an `install_wsl_roots` target: the script runs inside the distro through the install helper, as `runtime_wsl_user` (never root), and must name the distro's platform. A package for another platform fails `install.platform_mismatch`. Needs `install_binaries_dir`. Same operator-only provenance as the allowlists: the gateway can never turn it on. No flag form. |
+| `OP_AGENT_INSTALL_ALLOW_SCRIPTS` | — (file/env only) | `install_allow_scripts` | `false` | Opt-in for install scripts. A binary package whose `op-package.json` names an `install_script` is installed only while this is on; otherwise the job fails `install.scripts_not_allowed` before anything moves. The script runs as `sh <install_script>` at the package's **final** path, with a minimal environment (`PATH`, `HOME`, `LANG=C.UTF-8`, `TMPDIR`, `OP_INSTALL_DIR`, `OP_PACKAGE_NAME`, `OP_PACKAGE_VERSION`, `OP_PLATFORM`, the storage mirror's variables when a mirror client is configured, and `OP_MIRROR_PIP_INDEX_URL` and `OP_MIRROR_CA_FILE` always, empty without a mirror) and network access; its output tail (16 KiB) is reported with the job. The tree is then sealed (no write bit) and snapshotted into the install ledger; every entry point must be an executable regular file. The agent never runs a script as root: while it runs as uid 0 scripts are refused (`install.script_root_refused`), and it never runs one natively on Windows. On a Windows agent the same opt-in covers copies into an `install_wsl_roots` target: the script runs inside the distro through the install helper, as `runtime_wsl_user` (never root), and must name the distro's platform. A package for another platform fails `install.platform_mismatch`. Needs `install_binaries_dir`. Same operator-only provenance as the allowlists: the gateway can never turn it on. No flag form. |
 | `OP_AGENT_INSTALL_SCRIPT_TIMEOUT` | — (file/env only) | `install_script_timeout` | `2h` | Upper bound for one install script's run, a Go duration in `1m`..`24h`; any other value fails startup. A script still running then is killed with its whole process group (SIGTERM, SIGKILL 5 s later) and the job fails `install.script_timeout`. No flag form. |
 | `OP_AGENT_INSTALL_WSL_ROOTS` | — (file/env only) | `install_wsl_roots` | — (none) | Install roots inside WSL distros, as `wsl://<distro>/<absolute Linux path>` (env: comma-separated), at most one per distro; the path must be clean and not `/`. Each becomes a copy target `wsl:<distro>` in the install block, with the platform its helper reports (`linux-<arch>`) and the root's total and free bytes. The agent checks the helper only while the distro is already running (`wsl.exe --list --running`, then `--list --quiet` to tell a stopped distro from one that does not exist; a failing running list counts as nothing running) and never starts the WSL VM for telemetry, except for a distro that stops between the list and the helper call; a copy, delete or start for that target may. At most 8 entries (native plus 8 WSL targets is the gateway's limit); more is a startup error. A WSL copy is pulled and staged in the native install directory of its kind first, so `install_binaries_dir` or `install_models_dir` is required, as are `runtime_wsl_exe`, a `runtime_wsl_user` other than root and an `install_wsl_helpers` entry per distro; any violation fails startup naming the setting. Off Windows the settings are accepted like the WSL execution mode's, but `runtime_wsl_exe` has no default there. No flag form. |
 | `OP_AGENT_INSTALL_WSL_HELPERS` | — (file/env only) | `install_wsl_helpers` | — (none) | The install helper of each WSL install root's distro, as `wsl://<distro>/<absolute Linux path>` (env: comma-separated): the Linux build of this agent inside the distro, which the Windows agent runs as `wsl.exe -d <distro> -u <runtime_wsl_user> --cd / --exec <helper> install-helper <cmd>`. Exactly one per `install_wsl_roots` distro, and none for a distro without a root; anything else fails startup. The helper must speak the agent's helper protocol (reported as the target's helper status `ok`, `missing`, `version_mismatch`, `unavailable` or `stopped`, with `last_status` for the last check of the running distro). Place the **current** Linux build of this agent there (the published binaries are static, `CGO_ENABLED=0`): a dynamically linked build whose loader is missing in the distro fails to exec and reads as `missing`; an older agent binary does not know `install-helper` and reads as `unavailable` -- and, with a config file beside it, may even start as a full agent. A distro name that does not exist reads as `unavailable`. No flag form. |
@@ -1401,6 +1401,58 @@ hotplug. Single PVE host only: there is no cluster support, and after a
 migration the HTTP transports report `null` until the guest's URL points at
 the node that runs the VM (token mode also needs a new token on that node). `system_power_w` stays `null` in a guest. LXC
 containers and macOS guests are out of scope.
+
+## Mirror setup (`mirror-setup`)
+
+On a Linux AI server with the storage mirror client (`mirror_client` on), the agent writes only
+the user-level pip and uv files of its own account. To point the **system-wide** `pip` and `uv`
+at the local forwarder, an operator runs the `mirror-setup` subcommand once, as root. The portal
+shows the exact command on the AI server's mirror section (per native target and per WSL distro,
+with the binary path the agent reports), for example:
+
+```
+sudo /opt/op-ai/server-agent mirror-setup --port 7480 --system-tools --pypi pypi --pypi-extra pytorch-cu128
+```
+
+It runs on Linux only, refuses to run without root, and never contacts the network.
+
+| Flag | Meaning |
+|---|---|
+| `--port N` | The forwarder's port, `mirror_client_port` (default 7480, `1024`..`65535`) |
+| `--system-tools` | Write `/etc/pip.conf` and `/etc/uv/uv.toml` pointing at `http://127.0.0.1:<port>/` |
+| `--pypi NAME` | The profile's primary pypi source (default `pypi`) |
+| `--pypi-extra A,B` | The profile's extra pypi sources, in profile order |
+| `--containers` | Record container access; needs a `docker0` interface ("docker0 not found; is Docker installed?") |
+| `--remove` | Undo the recorded setup; takes no other flag |
+
+`--apt`, `--oci`, `--docker`, `--exclusive` and `--apt-ignore-valid-until` belong to later
+mirror phases and exit with "--X is not supported by this agent version". A usage error exits
+2, any other failure 1.
+
+What it guarantees:
+
+- **State and journal.** The setup is recorded in `/etc/op-ai-mirror/state.json` (mode 0644, in
+  a 0755 directory): the port and flags, each file it wrote with its backup, and the directories
+  it created. Each change is recorded **before** it is made, and every run first restores what
+  the previous run recorded, so a rerun with other flags, or after an interruption, never stacks
+  changes.
+- **Backups.** A file the operator owns (or a link) at a target path is moved to
+  `/etc/op-ai-mirror/backup/` (mode 0700) before the managed file is written; while an earlier
+  backup is kept, a new one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves
+  the older backup unreferenced in that directory.
+- **Ownership.** Every file it writes starts with the line
+  `# Managed by op-ai-server-agent (mirror). Remove this line to take ownership.` Remove that
+  line and the file is yours: neither a rerun nor `--remove` changes it.
+- **Directories.** A directory it creates (`/etc/uv`) is made 0755 regardless of the umask, and a
+  parent directory other users cannot search is reported as a warning. A symlinked `/etc/uv`
+  that points to a directory is followed; links are refused only inside `/etc/op-ai-mirror`.
+- **`--remove`** restores every backup to its path, keeps a file you took over (together with
+  its backup), removes a directory only if it created it and it is still an empty real directory
+  (never your link or file that replaced it), and then removes the state file.
+
+The agent reads the state file (in a WSL distro through the install helper) and reports the
+setup as `absent`, `current`, `outdated` or `unknown` in the portal. See
+[Storage Mirror §8](../docs/architecture/cross-cutting/storage-mirror.md#8-system-setup-mirror-setup).
 
 ## Privileged helper (Linux)
 

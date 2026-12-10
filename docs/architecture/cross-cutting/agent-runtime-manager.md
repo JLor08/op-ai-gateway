@@ -3622,6 +3622,26 @@ spec must spell the distro **exactly** as the configured root does: the ledger k
 configured spelling and the lookup compares bytes, so another case is not an installed entry
 point.
 
+#### Mirror configuration in a distro
+
+With the mirror client on ([Storage Mirror §7](storage-mirror.md#7-wsl-distros)), the
+Windows agent configures pip and uv inside each distro its `install_wsl_roots` name through the
+same install helper: `install-helper version` lists the helper's `features`, and only a helper
+listing `mirror_env` and `mirror_config` is used for the mirror (otherwise the distro's config
+state is `helper_outdated` and its install scripts and specs get no mirror environment).
+`install-helper mirror-config` writes the marker-owned `pip.conf` and `uv.toml` under the
+running user's `$HOME` (`runtime_wsl_user`), or removes the owned ones, and answers each file's
+state plus the distro's `mirror-setup` state. A distro that only runtime specs use, with no
+install root, gets no mirror configuration and no mirror environment. The entries name
+`127.0.0.1:<mirror_client_port>` and rely on WSL's mirrored networking mode to reach the
+Windows forwarder.
+
+**The VM-boot rule holds for the mirror.** The forwarder runs its own WSL pass every minute
+and calls `mirror-config` only for a distro `wsl.exe --list --running` shows, each call bounded at
+30 s; it never starts the WSL VM. A distro that is stopped when its configuration changes is
+configured at the first pass after it runs again, and a WSL install or spec start that boots the
+distro carries the mirror environment of that moment.
+
 #### What the host needs
 
 Installing and configuring WSL, the distro and the engines stays the operator's
@@ -3665,7 +3685,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) are not counted. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-132-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-133-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -6409,7 +6429,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-six
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-eight
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6418,9 +6438,9 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_role_eviction`, `runtime_stop`, `runtime_exec_wsl`, `realtime_proxy`,
 `runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
 `rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target`,
-`runtime_installed_binaries`, `install_scripts` and `install_wsl_targets`); three,
-`capability_source_sdcpp`, `capability_source_audiocpp` and `storage_transfers`, are on
-the gateway's list only and read by the agent (below); and three, `runtime_instances`,
+`runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve` and
+`mirror_client`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).
 See [ADR-025](../09-architecture-decisions.md#adr-025--agent-capabilities-negotiate-by-named-feature-flags-not-versions).
@@ -6474,14 +6494,16 @@ ignored on both sides. One flag per **shipped** capability, not per plan: today
 [Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)),
 all `Since: "0.28.0"`, and `install_scripts` and `install_wsl_targets`
 ([Storage Servers §20](storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)),
-both `Since: "0.29.0"`
+both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
+([Storage Mirror](storage-mirror.md#11-documents-reports-and-budgets)), both `Since: "0.30.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
-([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)) and `storage_transfers`,
-which have no `Since` because the agent's registry does not carry them. The gateway's own
-list is `runtime_manager`, `runtime_logs`, `runtime_config_ack`, `capability_source_sdcpp`,
-`capability_source_audiocpp`, `runtime_instances`, `rpc_cluster`, `runtime_log_files` and
-`storage_transfers` (`gatewayAgentFeatures`, `internal/gateway/agent_features.go`).
+([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
+`storage_mirror`, which have no `Since` because the agent's registry does not carry them. The
+gateway's own list is `runtime_manager`, `runtime_logs`, `runtime_config_ack`,
+`capability_source_sdcpp`, `capability_source_audiocpp`, `runtime_instances`, `rpc_cluster`,
+`runtime_log_files`, `storage_transfers` and `storage_mirror` (`gatewayAgentFeatures`,
+`internal/gateway/agent_features.go`).
 
 `storage_role`, `storage_target` and `storage_transfers` are the storage-server trio, and each
 states a fact about one side alone. The **agent's** `storage_role` says it can act as a storage
@@ -6522,6 +6544,22 @@ names a non-native target in a copy entry, only for an agent that declared `inst
 An agent that withdraws either while such a copy is waiting fails it at derivation
 (`copy.scripts_unsupported`, `copy.target_not_configured`)
 ([Storage Servers §16.1](storage-servers.md#161-creating-copies)).
+
+`mirror_serve`, `mirror_client` and `storage_mirror` are the storage-mirror trio
+([Storage Mirror](storage-mirror.md)). Unlike every other agent feature, the agent declares the
+first two **conditionally**: `mirror_serve` only while `mirror_dir` is set (it then serves the
+mirror on its storage listener) and `mirror_client` only while the local opt-in `mirror_client`
+is on (it then runs the forwarder). The gateway reads them as positive evidence: it derives a
+storage server's `storage.mirror` section only for an agent that declared `mirror_serve` (and
+holds the storage role), an AI server's `mirror` section only for one that declared
+`mirror_client`, and pushes the transfer document to an agent that declared `mirror_client` even
+without the storage pair. An agent **known to lack** `mirror_serve` is dropped from every
+endpoint list, prefill resolver choice and fill, and its pending fills and cache deletes fail at
+once; an agent whose declaration is not known yet is not treated as lacking it. A flip of either
+feature pushes the agent's document, and a flip of `mirror_serve` also publishes the documents of
+the AI servers routing to it. The **gateway's** `storage_mirror` says it derives the mirror
+sections and ingests the report's `mirror` part; without it the agent applies no mirror section,
+so an older gateway never has keys or work applied.
 
 `realtime_proxy` ([ADR-104](../09-architecture-decisions.md#adr-104--v1realtime-a-websocket-relayed-through-a-new-agent-realtimemodel-route-that-holds-the-spec-admitted-for-the-session-meters-one-usage-row-and-is-served-only-by-an-agent-that-declared-realtime_proxy)) is, like `fullduplex_proxy`, on the **agent's list
 only**: the agent gates nothing on it (the route is there or not), and the gateway reads it as positive
@@ -7476,6 +7514,18 @@ With `install_allow_scripts` off and no WSL root (the defaults) no script runs a
 installed into a distro; what changes for every agent is that a package with a descriptor may
 start only its declared entry points. The gateway reads the two features as positive evidence: an
 older agent is offered no script package and no WSL target, so no upgrade order is needed.
+
+**`0.29.0` → `0.30.0` (storage mirror) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `mirror_serve` and `mirror_client` (§7, declared conditionally); the
+sample gained the `mirror` and `mirror_client` blocks and the disk kind `storage_mirror`; the
+transfer document gained the `storage.mirror` and `mirror` sections and the report its `mirror`
+part; the configuration gained `mirror_dir`, `mirror_allow_internet`, `mirror_max_bytes`,
+`mirror_tool_uv`, `mirror_client` and `mirror_client_port`; the binary gained the `mirror-setup`
+subcommand and the install helper the `mirror-config` command and the `mirror_env` and
+`mirror_config` features ([Storage Mirror](storage-mirror.md)). With `mirror_dir` unset and
+`mirror_client` off (the defaults) nothing is served, forwarded or written; install scripts get
+the same empty mirror variables as before. The gateway reads the features as positive evidence
+and the agent waits for `storage_mirror`, so no upgrade order is needed.
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/
@@ -12850,6 +12900,12 @@ registers, over the authoritative table in
 | `install_script_timeout` / `OP_AGENT_INSTALL_SCRIPT_TIMEOUT` (**no flag form**) | `2h` | Upper bound for one install script (`1m` to `24h`, anything else is a startup error). |
 | `install_wsl_roots` / `OP_AGENT_INSTALL_WSL_ROOTS` (**no flag form**) | empty | One install root per WSL distro, `wsl://<distro>/<path>`, reported as copy target `wsl:<distro>` ([§3.8](#38-execution-modes-wsl2)). Needs `runtime_wsl_exe`, a non-root `runtime_wsl_user`, a native install directory and a helper per distro. |
 | `install_wsl_helpers` / `OP_AGENT_INSTALL_WSL_HELPERS` (**no flag form**) | empty | The install helper per WSL install root's distro: the static Linux build of this agent inside the distro (§3.8). |
+| `mirror_dir` / `OP_AGENT_MIRROR_DIR` (**no flag form**) | empty | The storage mirror's store; set, the storage server serves the mirror and declares `mirror_serve`. Needs a storage directory, absolute, must not overlap a storage or install directory ([Storage Mirror §2](storage-mirror.md#2-local-hard-switches)). |
+| `mirror_allow_internet` / `OP_AGENT_MIRROR_ALLOW_INTERNET` (**no flag form**) | `false` | The local hard switch for the mirror's upstream fetches; effective internet is this **and** the portal's setting. Operator-only. |
+| `mirror_max_bytes` / `OP_AGENT_MIRROR_MAX_BYTES` (**no flag form**) | `0` | Local size cap of the mirror store; the smaller of it and the portal's cap applies, `0` means none. |
+| `mirror_tool_uv` / `OP_AGENT_MIRROR_TOOL_UV` (**no flag form**) | empty | Absolute path of `uv` for pypi prefill; empty fails pypi prefill entries. |
+| `mirror_client` / `OP_AGENT_MIRROR_CLIENT` (**no flag form**) | `false` | The local opt-in for the mirror client: the forwarder, the client configuration and the `mirror_client` declaration. Operator-only. |
+| `mirror_client_port` / `OP_AGENT_MIRROR_CLIENT_PORT` (**no flag form**) | `7480` | The forwarder's port on loopback (and on `docker0` with container access), `1024`..`65535`. |
 | `runtime_cache` / `OP_AGENT_RUNTIME_CACHE` | next to the binary | Path to the persisted last-good runtime-config document. |
 | `config_files_dir` / `OP_AGENT_CONFIG_FILES_DIR` | `server-agent-config-files` next to the binary | Base directory the agent writes spec config files under, one `<spec-id>/` subdirectory each; `${CONFIG_DIR}` resolves to it ([§3.5](#35-config-files-the-agent-writes-before-it-launches-the-child)). A relative config-file value resolves beside that file. **The gateway never supplies it.** |
 | `runtime_router_bind` / `OP_AGENT_RUNTIME_ROUTER_BIND` | empty | Router bind host (§4.6). Empty derives the mesh identity, else all interfaces with a warning. **The gateway supplies only the port.** |
