@@ -179,6 +179,11 @@ func WriteError(w http.ResponseWriter, err error) {
 	default:
 		status, code = http.StatusInternalServerError, codeIOFailed
 	}
+	WriteCode(w, status, code)
+}
+
+// WriteCode answers status with the mirror's JSON error body {"code": code}.
+func WriteCode(w http.ResponseWriter, status int, code string) {
 	w.Header().Set(headerContentType, "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)

@@ -113,30 +113,39 @@ func newEnv(t *testing.T) *env {
 }
 
 type answer struct {
-	status int
-	header http.Header
-	body   []byte
+	status  int
+	header  http.Header
+	body    []byte
+	aborted bool // the handler aborted the connection (a failed stream)
 }
 
 func (e *env) get(t *testing.T, origin store.Origin, target string, h http.Header) answer {
 	t.Helper()
-	handler := New().Handler(mirror.Env{Source: e.src, Cache: e.cache, Origin: origin})
+	return e.getWith(t, New().Handler(mirror.Env{Source: e.src, Cache: e.cache, Origin: origin}), target, h)
+}
+
+func (e *env) getWith(t *testing.T, handler http.Handler, target string, h http.Header) answer {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/"+target, http.NoBody)
 	for k, v := range h {
 		req.Header[k] = v
 	}
 	rec := httptest.NewRecorder()
+	aborted := false
 	func() {
 		defer func() {
-			if p := recover(); p != nil && p != http.ErrAbortHandler {
-				panic(p)
+			if p := recover(); p != nil {
+				if p != http.ErrAbortHandler {
+					panic(p)
+				}
+				aborted = true
 			}
 		}()
 		handler.ServeHTTP(rec, req)
 	}()
 	res := rec.Result()
 	b, _ := io.ReadAll(res.Body)
-	return answer{res.StatusCode, res.Header, b}
+	return answer{res.StatusCode, res.Header, b, aborted}
 }
 
 func (a answer) code() string {
@@ -283,8 +292,8 @@ func TestFilesPrefillHashVerifies(t *testing.T) {
 	e2 := newEnv(t)
 	e2.up.set("github.com/"+tarPath, body)
 	a = e2.get(t, store.OriginPrefill, tarPath, expect(sha([]byte("other"))))
-	if a.status == 200 && bytes.Equal(a.body, body) && a.header.Get(mirror.HeaderSHA256) != "" {
-		t.Fatalf("a wrong hash was served: %d", a.status)
+	if !a.aborted && (a.status != 502 || a.code() != "mirror.integrity_failed") {
+		t.Fatalf("a wrong hash: aborted=%v status=%d %s", a.aborted, a.status, a.body)
 	}
 	if _, ok := e2.st.Lookup("gh", tarPath); ok {
 		t.Error("a wrong hash left an entry")
@@ -367,5 +376,89 @@ func TestFilesUpstreamNotFoundIsNativeNotFound(t *testing.T) {
 	e.up.statuses["github.com/o/r/releases/download/v1/s"] = 500
 	if a := e.get(t, store.OriginOnDemand, "o/r/releases/download/v1/s", nil); a.status != 502 || a.code() != "mirror.upstream_failed" {
 		t.Errorf("500 -> %d %s", a.status, a.body)
+	}
+}
+
+func TestFilesPrefillRefusesAnEntryThatComesBackWithAnotherHash(t *testing.T) {
+	e := newEnv(t)
+	a1, c1, want := []byte("body A"), []byte("body C"), []byte("body B")
+	e.up.set("github.com/"+tarPath, want)
+	if a := e.get(t, store.OriginOnDemand, tarPath, nil); a.status != 200 {
+		t.Fatalf("seed = %d", a.status)
+	}
+	_ = a1
+	h := New().Handler(mirror.Env{Source: e.src, Cache: e.cache, Origin: store.OriginPrefill})
+	h.(*handler).remove = func(src mirror.Source, key string) error {
+		if err := e.cache.Remove(src, key); err != nil {
+			return err
+		}
+		// Another writer stores a verified entry of a third hash meanwhile.
+		w, err := e.st.Begin(src.Name, key, store.KindArtifact)
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(c1); err != nil {
+			return err
+		}
+		_, err = w.Commit(nil, store.OriginOnDemand, sha(c1))
+		return err
+	}
+	a := e.getWith(t, h, tarPath, expect(sha([]byte("wanted"))))
+	if a.status != 502 || a.code() != "mirror.integrity_failed" || a.header.Get(mirror.HeaderSHA256) != "" {
+		t.Fatalf("= %d %s %v", a.status, a.body, a.header)
+	}
+}
+
+func TestFilesTypeDescriptor(t *testing.T) {
+	typ := New().Type()
+	if typ.Type != "files" || typ.AdapterVersion != 1 || !typ.Primary || !typ.Unverified || len(typ.TargetFields) != 0 {
+		t.Fatalf("type %+v", typ)
+	}
+	if len(typ.ConfigFields) != 2 {
+		t.Fatalf("config fields %+v", typ.ConfigFields)
+	}
+	if f := typ.ConfigFields[0]; f.Name != "base_url" || f.Kind != "url" || !f.Required {
+		t.Errorf("field 0 %+v", f)
+	}
+	if f := typ.ConfigFields[1]; f.Name != "mutable_paths" || f.Kind != "pattern" || f.Required || f.Pattern != "[A-Za-z0-9._*/,-]{0,1024}" {
+		t.Errorf("field 1 %+v", f)
+	}
+	if len(typ.Presets) != 1 {
+		t.Fatalf("presets %+v", typ.Presets)
+	}
+	p := typ.Presets[0]
+	if p.Name != "github" || p.Config["base_url"] != "https://github.com" ||
+		p.Config["mutable_paths"] != "*/*/releases/latest,*/*/archive/refs/heads" ||
+		len(p.Config) != 2 || len(p.RedirectHosts) != 2 ||
+		p.RedirectHosts[0] != "objects.githubusercontent.com" || p.RedirectHosts[1] != "release-assets.githubusercontent.com" {
+		t.Errorf("preset %+v", p)
+	}
+	if New().BaseURLField() != "base_url" {
+		t.Error("BaseURLField")
+	}
+}
+
+func TestFilesBadBaseURL(t *testing.T) {
+	e := newEnv(t)
+	for _, base := range []string{"", "http://github.com", "not a url"} {
+		e.src.Config[BaseURLField] = base
+		a := e.get(t, store.OriginOnDemand, tarPath, nil)
+		if a.status != 502 || a.code() != "mirror.host_not_allowed" {
+			t.Errorf("base %q = %d %s", base, a.status, a.body)
+		}
+	}
+	if e.up.total() != 0 {
+		t.Error("upstream request")
+	}
+}
+
+func TestFilesMalformedExpectHeaderStoresUnverified(t *testing.T) {
+	e := newEnv(t)
+	e.up.set("github.com/"+tarPath, []byte("x"))
+	if a := e.get(t, store.OriginPrefill, tarPath, expect("zz")); a.status != 200 {
+		t.Fatalf("= %d", a.status)
+	}
+	if ent, ok := e.st.Lookup("gh", tarPath); !ok || !ent.Unverified {
+		t.Fatalf("entry %+v %v", ent, ok)
 	}
 }

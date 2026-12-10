@@ -101,6 +101,7 @@ type flight struct {
 	// alone afterwards.
 	lax        bool      // started by ArtifactUnverified: a checked call never joins it
 	chk        Check     // what lead verifies against
+	want       Check     // what the starting caller asked for; never changed
 	gitHash    hash.Hash // git blob hasher, fed by copyBody; nil without GitBlobSHA1
 	unverified bool      // commit the entry as unverified
 }
@@ -224,7 +225,7 @@ func (c *Cache) artifact(ctx context.Context, src Source, key, upstreamURL strin
 			c.mu.Unlock()
 			continue
 		}
-		if fl != nil && fl.lax && !lax {
+		if fl != nil && !lax && (fl.lax || !sameCheck(fl.want, chk)) {
 			c.mu.Unlock()
 			if err := c.awaitFlight(ctx, fl); err != nil {
 				return nil, err
@@ -233,7 +234,7 @@ func (c *Cache) artifact(ctx context.Context, src Source, key, upstreamURL strin
 		}
 		if fl == nil {
 			lctx, cancel := context.WithCancel(context.Background())
-			fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), size: -1, lax: lax, chk: chk}
+			fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), size: -1, lax: lax, chk: chk, want: chk}
 			c.flights[k] = fl
 			go c.lead(lctx, fl, src, upstreamURL, origin)
 		}
@@ -241,6 +242,12 @@ func (c *Cache) artifact(ctx context.Context, src Source, key, upstreamURL strin
 		c.mu.Unlock()
 		return c.join(ctx, fl)
 	}
+}
+
+// sameCheck reports whether two checks ask for the same content: a checked
+// caller joins only a flight that verifies what it asked for.
+func sameCheck(a, b Check) bool {
+	return strings.EqualFold(a.SHA256, b.SHA256) && strings.EqualFold(a.GitBlobSHA1, b.GitBlobSHA1) && a.Size == b.Size
 }
 
 // awaitFlight waits until fl has ended, without taking a reference on it.

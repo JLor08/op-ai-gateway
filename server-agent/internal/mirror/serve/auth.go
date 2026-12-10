@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"net/http"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/transfer"
@@ -134,10 +133,5 @@ func methodAllowed(w http.ResponseWriter, r *http.Request) bool {
 
 // writeCode answers status with the mirror's error body.
 func writeCode(w http.ResponseWriter, status int, code string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(struct {
-		Code string `json:"code"`
-	}{code})
+	mirror.WriteCode(w, status, code)
 }

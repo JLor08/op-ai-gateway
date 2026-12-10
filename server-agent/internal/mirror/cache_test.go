@@ -1258,3 +1258,47 @@ func TestCheckedCallNeverJoinsUnverifiedFlight(t *testing.T) {
 		t.Fatalf("%d upstream requests, want 1", n)
 	}
 }
+
+// TestCheckedCallsJoinOnlyTheirOwnCheck: a checked call whose Check differs
+// from the running flight's gets no bytes from it; it waits for the flight and
+// answers from what is stored then.
+func TestCheckedCallsJoinOnlyTheirOwnCheck(t *testing.T) {
+	data := []byte("the published bytes")
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	ctx := context.Background()
+	s1, err := e.cache.ArtifactChecked(ctx, testSource(), "k", fileURL, Check{SHA256: sum(data)}, store.OriginPrefill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		s   Stream
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		s, err := e.cache.ArtifactChecked(ctx, testSource(), "k", fileURL, Check{SHA256: sum([]byte("other"))}, store.OriginPrefill)
+		done <- result{s, err}
+	}()
+	select {
+	case r := <-done:
+		t.Fatalf("the second call returned while the first flight ran: %v", r.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	go func() { _, _ = pw.Write(data); _ = pw.Close() }()
+	if got, err := readAll(t, s1, nil); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("first stream %q, %v", got, err)
+	}
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("second call: %v", r.err)
+	}
+	defer r.s.Close()
+	ent, ok := StreamEntry(r.s)
+	if !ok || ent.SHA256 != sum(data) {
+		t.Fatalf("second stream is not the stored entry: %+v %v", ent, ok)
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("%d upstream requests, want 1", n)
+	}
+}

@@ -15,7 +15,6 @@
 package files
 
 import (
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -76,17 +75,23 @@ func (adapter) Handler(env mirror.Env) http.Handler {
 			mirror.WriteError(w, mirror.ErrHostNotAllowed)
 		})
 	}
-	return &handler{
+	h := &handler{
 		env:     env,
 		base:    strings.TrimSuffix(env.Source.Config[env.Source.BaseURLField], "/"),
 		mutable: env.Source.Config[MutablePathsField],
+		log:     slog.Default(),
 	}
+	h.remove = env.Cache.Remove
+	return h
 }
 
 type handler struct {
 	env     mirror.Env
 	base    string // the base URL without a trailing slash
 	mutable string // the mutable_paths patterns
+	log     *slog.Logger
+	// remove deletes a stored entry (Cache.Remove; a seam for tests).
+	remove func(src mirror.Source, key string) error
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -97,11 +102,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	key := strings.TrimPrefix(r.URL.Path, "/")
 	if r.URL.RawQuery != "" || r.URL.ForceQuery || !validPath(key) {
-		writeCode(w, http.StatusBadRequest, codeBadRequest)
+		mirror.WriteCode(w, http.StatusBadRequest, codeBadRequest)
 		return
 	}
 	if MutablePath(h.mutable, key) {
-		writeCode(w, http.StatusConflict, codeMutablePath)
+		mirror.WriteCode(w, http.StatusConflict, codeMutablePath)
 		return
 	}
 	upstream := h.base + "/" + escapePath(key)
@@ -126,24 +131,30 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *handler) open(r *http.Request, key, upstream string) (mirror.Stream, error) {
 	want := ""
 	if h.env.Origin == store.OriginPrefill {
-		want = expectedHash(r.Header.Get(mirror.HeaderExpectSHA256))
+		raw := r.Header.Get(mirror.HeaderExpectSHA256)
+		if want = expectedHash(raw); want == "" && raw != "" {
+			h.log.Debug("mirror: malformed expected hash ignored", "source", h.env.Source.Name, "key", key)
+		}
 	}
 	if want == "" {
 		return h.env.Cache.ArtifactUnverified(r.Context(), h.env.Source, key, upstream, h.env.Origin)
 	}
 	for attempt := 0; ; attempt++ {
 		s, err := h.env.Cache.ArtifactChecked(r.Context(), h.env.Source, key, upstream, mirror.Check{SHA256: want}, h.env.Origin)
-		retry := errors.Is(err, mirror.ErrUnverifiedMismatch)
 		if err == nil {
+			// A verified hit is served without a comparison by the cache.
 			if e, ok := mirror.StreamEntry(s); ok && e.SHA256 != want {
 				_ = s.Close()
-				retry = true
+				err = mirror.ErrUnverifiedMismatch
 			}
 		}
-		if !retry || attempt > 0 {
+		if !errors.Is(err, mirror.ErrUnverifiedMismatch) {
 			return s, err
 		}
-		if err := h.env.Cache.Remove(h.env.Source, key); err != nil {
+		if attempt > 0 {
+			return nil, err // the entry came back with another hash: refuse
+		}
+		if err := h.remove(h.env.Source, key); err != nil {
 			return nil, err
 		}
 	}
@@ -212,16 +223,6 @@ func MutablePath(patterns, decodedPath string) bool {
 		}
 	}
 	return false
-}
-
-// writeCode answers with a JSON error code.
-func writeCode(w http.ResponseWriter, status int, code string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(struct {
-		Code string `json:"code"`
-	}{code})
 }
 
 // writeError answers err: an upstream 404 or 410 is a plain native 404 (no
