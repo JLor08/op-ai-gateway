@@ -336,3 +336,62 @@ func TestInternalEndpointSetsBaseAndForwardsExpect(t *testing.T) {
 		t.Errorf("the peer got expected hash %q, want %q", s.expect, expect)
 	}
 }
+
+// TestProxiedPrefillMarksHolderCopies: a holder that stored a page and a
+// wheel on demand marks them prefill when a resolver's internal endpoint
+// asks for them (the storage peer key and the prefill origin), without
+// asking its upstream; its on-demand answers, and an ai key claiming the
+// prefill origin, leave entries on-demand.
+func TestProxiedPrefillMarksHolderCopies(t *testing.T) {
+	holder := newSvc(t, nil)
+	holder.s.Apply(docOf(section(true)))
+	for _, v := range []string{"1.0", "1.1"} {
+		if a := holder.get(t, "pypi/"+wheelPath(v), aiKey); a.status != 200 {
+			t.Fatalf("on-demand wheel %s: %d %q", v, a.status, a.body)
+		}
+	}
+	page := "simple/" + project + "/"
+	origin := func(key string) store.Origin {
+		t.Helper()
+		ent, ok := holder.s.st.Lookup("pypi", key)
+		if !ok {
+			t.Fatalf("%s not stored on the holder", key)
+		}
+		return ent.Origin
+	}
+	asked := holder.up.total()
+
+	// An ai key claiming the prefill origin is an on-demand request.
+	h := http.Header{mirror.HeaderOrigin: {mirror.PrefillOrigin}}
+	if a := do(t, http.MethodGet, holder.srv.URL+"/v1/mirror/pypi/"+wheelPath("1.1"), aiKey, h); a.status != 200 {
+		t.Fatalf("ai key wheel: %d", a.status)
+	}
+
+	resolver := newSvc(t, nil)
+	resolver.s.Apply(docOf(&transfer.MirrorServeSection{Retention: transfer.MirrorRetention{Mode: "keep"}, PeerKey: storageKey}))
+	base, stop, err := resolver.s.startInternal("run-1", []transfer.MirrorRouteSource{
+		{Name: "pypi", Type: "pypi", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, holder.srv, "holder-1", false)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	for _, path := range []string{page, wheelPath("1.0")} {
+		a := do(t, http.MethodGet, base+"pypi/"+path, "", nil)
+		if a.status != 200 || a.header.Get(mirror.HeaderHolder) != "holder-1" {
+			t.Fatalf("proxied %s: %d %v", path, a.status, a.header)
+		}
+	}
+	if origin(page) != store.OriginPrefill || origin(wheelPath("1.0")) != store.OriginPrefill {
+		t.Fatalf("holder origins after the proxied prefill: page %v, wheel %v", origin(page), origin(wheelPath("1.0")))
+	}
+	if o := origin(wheelPath("1.1")); o != store.OriginOnDemand {
+		t.Fatalf("wheel 1.1 (on-demand hits only): origin %v", o)
+	}
+	if n := holder.up.total() - asked; n != 0 {
+		t.Fatalf("holder upstream requests = %d, want 0", n)
+	}
+	if _, ok := resolver.s.st.Lookup("pypi", wheelPath("1.0")); ok {
+		t.Fatal("the resolver stored a proxied answer")
+	}
+}

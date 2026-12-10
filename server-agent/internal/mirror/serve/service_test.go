@@ -744,8 +744,11 @@ func TestCapsUsageAndTypes(t *testing.T) {
 		pageLen = ent.Size
 	}
 	wantBytes := int64(len(wheels["1.0"])+len(wheels["1.1"])) + pageLen
-	if u.Source != "pypi" || u.Entries != 3 || u.Bytes != wantBytes || u.PrefillBytes != int64(len(wheels["1.1"])) {
-		t.Fatalf("usage %+v, want 3 entries, %d bytes", u, wantBytes)
+	// The prefill request read the project page the first request stored,
+	// which marks it prefill too.
+	wantPrefill := int64(len(wheels["1.1"])) + pageLen
+	if u.Source != "pypi" || u.Entries != 3 || u.Bytes != wantBytes || u.PrefillBytes != wantPrefill {
+		t.Fatalf("usage %+v, want 3 entries, %d bytes, %d prefill bytes", u, wantBytes, wantPrefill)
 	}
 	if caps.SpaceExhausted {
 		t.Fatal("space exhausted with room left")

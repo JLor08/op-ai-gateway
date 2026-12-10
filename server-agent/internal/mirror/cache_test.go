@@ -1347,3 +1347,112 @@ func TestEnvMetaRecordsOrigin(t *testing.T) {
 		t.Fatalf("upstream requests = %d, want 4 (two fetches, two refreshes)", n)
 	}
 }
+
+// TestPrefillHitMarksOrigin: a prefill request served from an on-demand
+// copy (an artifact, verified or unverified, or a metadata document) marks
+// it prefill without asking the upstream; an on-demand hit changes nothing.
+func TestPrefillHitMarksOrigin(t *testing.T) {
+	data := []byte("wheel bytes")
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, string(data), "Content-Type", "application/octet-stream"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	src.AllowUnverified = true
+	origin := func(key string) store.Origin {
+		t.Helper()
+		ent, ok := e.st.Lookup(src.Name, key)
+		if !ok {
+			t.Fatalf("%s not stored", key)
+		}
+		return ent.Origin
+	}
+	read := func(s Stream, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if _, err := io.ReadAll(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read(e.cache.Artifact(ctx, src, "files/v.whl", fileURL, sum(data), store.OriginOnDemand))
+	read(e.cache.ArtifactUnverified(ctx, src, "files/u.bin", fileURL, store.OriginOnDemand))
+	if _, _, err := e.cache.Meta(ctx, src, "simple/a/", "https://hub.example/simple/a/", nil, time.Hour, nil); err != nil {
+		t.Fatal(err)
+	}
+	asked := len(e.ft.requests())
+
+	// On-demand hits stay on-demand.
+	read(e.cache.Artifact(ctx, src, "files/v.whl", fileURL, sum(data), store.OriginOnDemand))
+	read(e.cache.ArtifactUnverified(ctx, src, "files/u.bin", fileURL, store.OriginOnDemand))
+	if _, _, err := (Env{Source: src, Cache: e.cache, Origin: store.OriginOnDemand}).Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Hour, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"files/v.whl", "files/u.bin", "simple/a/"} {
+		if o := origin(k); o != store.OriginOnDemand {
+			t.Fatalf("%s after an on-demand hit: origin %v", k, o)
+		}
+	}
+
+	// Prefill hits mark them prefill.
+	read(e.cache.Artifact(ctx, src, "files/v.whl", fileURL, sum(data), store.OriginPrefill))
+	read(e.cache.ArtifactUnverified(ctx, src, "files/u.bin", fileURL, store.OriginPrefill))
+	if _, _, err := (Env{Source: src, Cache: e.cache, Origin: store.OriginPrefill}).Meta(ctx, "simple/a/", "https://hub.example/simple/a/", nil, time.Hour, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"files/v.whl", "files/u.bin", "simple/a/"} {
+		if o := origin(k); o != store.OriginPrefill {
+			t.Errorf("%s after a prefill hit: origin %v", k, o)
+		}
+	}
+	if n := len(e.ft.requests()); n != asked {
+		t.Fatalf("upstream requests %d, want %d (hits only)", n, asked)
+	}
+}
+
+// TestPrefillJoinerMarksFlightOrigin: a prefill request that joins a
+// download an on-demand request started leaves the entry prefill.
+func TestPrefillJoinerMarksFlightOrigin(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abcdef"), 1024)
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	ctx := context.Background()
+	src := testSource()
+	a, err := e.cache.Artifact(ctx, src, "files/a-1.0.whl", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	writeAsync(t, pw, data[:16])
+	readFullTimeout(t, a, 16)
+	b, err := e.cache.Artifact(ctx, src, "files/a-1.0.whl", fileURL, sum(data), store.OriginPrefill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	go func() {
+		_, _ = pw.Write(data[16:])
+		_ = pw.Close()
+	}()
+	for _, s := range []Stream{a, b} {
+		if _, err := io.ReadAll(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ent, ok := e.st.Lookup(src.Name, "files/a-1.0.whl")
+		if ok && ent.Origin == store.OriginPrefill {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("entry %+v %v, want origin prefill", ent, ok)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := len(e.ft.requests()); n != 1 {
+		t.Fatalf("upstream requests %d, want 1", n)
+	}
+}

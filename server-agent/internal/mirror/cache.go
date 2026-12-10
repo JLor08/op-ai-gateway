@@ -104,6 +104,10 @@ type flight struct {
 	want       Check     // what the starting caller asked for; never changed
 	gitHash    hash.Hash // git blob hasher, fed by copyBody; nil without GitBlobSHA1
 	unverified bool      // commit the entry as unverified
+
+	// prefill is set (under Cache.mu) when a prefill request joined: the
+	// committed entry is marked prefill whatever origin started it.
+	prefill bool
 }
 
 // notify wakes every waiter. Called with fl.mu held.
@@ -226,7 +230,7 @@ func (c *Cache) ArtifactUnverified(ctx context.Context, src Source, key, upstrea
 func (c *Cache) artifact(ctx context.Context, src Source, key, upstreamURL string, chk Check, lax bool, origin store.Origin) (Stream, error) {
 	k := flightKey{src.Name, key}
 	for attempt := 0; ; attempt++ {
-		if s, ok, err := c.openHit(ctx, src.Name, key, chk, lax); err != nil || ok {
+		if s, ok, err := c.hit(ctx, src.Name, key, chk, lax, origin); err != nil || ok {
 			return s, err
 		}
 		c.mu.Lock()
@@ -244,16 +248,26 @@ func (c *Cache) artifact(ctx context.Context, src Source, key, upstreamURL strin
 			}
 			continue
 		}
-		if fl == nil {
-			lctx, cancel := context.WithCancel(context.Background())
-			fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), size: -1, lax: lax, chk: chk, want: chk}
-			c.flights[k] = fl
-			go c.lead(lctx, fl, src, upstreamURL, origin)
-		}
-		fl.refs++
+		fl = c.takeFlight(fl, src, key, upstreamURL, chk, lax, origin)
 		c.mu.Unlock()
 		return c.join(ctx, fl)
 	}
+}
+
+// takeFlight returns fl, or a flight it starts when fl is nil, with one
+// more reference taken for a request of origin (a prefill request leaves
+// the committed entry prefill). The caller holds c.mu.
+func (c *Cache) takeFlight(fl *flight, src Source, key, upstreamURL string, chk Check, lax bool, origin store.Origin) *flight {
+	if fl == nil {
+		k := flightKey{src.Name, key}
+		lctx, cancel := context.WithCancel(context.Background())
+		fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), size: -1, lax: lax, chk: chk, want: chk}
+		c.flights[k] = fl
+		go c.lead(lctx, fl, src, upstreamURL, origin)
+	}
+	fl.refs++
+	fl.prefill = fl.prefill || origin == store.OriginPrefill
+	return fl
 }
 
 // sameCheck reports whether two checks ask for the same content: a checked
@@ -277,6 +291,16 @@ func (c *Cache) awaitFlight(ctx context.Context, fl *flight) error {
 			return ctx.Err()
 		}
 	}
+}
+
+// hit is openHit for a request of origin: a prefill request served from an
+// on-demand entry marks it prefill (upgradeOrigin).
+func (c *Cache) hit(ctx context.Context, source, key string, chk Check, lax bool, origin store.Origin) (Stream, bool, error) {
+	s, ok, err := c.openHit(ctx, source, key, chk, lax)
+	if e, isBlob := StreamEntry(s); ok && isBlob {
+		c.upgradeOrigin(e, origin)
+	}
+	return s, ok, err
 }
 
 // openHit opens the stored blob of key, if there is one. A hit of an
@@ -415,7 +439,11 @@ func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL st
 	if c.flights[fl.key] == fl {
 		delete(c.flights, fl.key)
 	}
+	joinedPrefill := fl.prefill // no request joins once the flight left the map
 	c.mu.Unlock()
+	if err == nil && joinedPrefill {
+		c.upgradeOrigin(entry, store.OriginPrefill)
+	}
 	fl.mu.Lock()
 	fl.done, fl.err, fl.entry = true, err, entry
 	fl.notify()
@@ -618,6 +646,7 @@ func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, e
 	for attempt := 0; ; attempt++ {
 		old, stale, haveOld := c.storedMeta(r.src.Name, r.key)
 		if haveOld && c.Fresh(old, r.ttl) && !c.refetchMeta {
+			c.upgradeOrigin(old, r.origin)
 			return old, stale, nil
 		}
 		mf, again := c.joinMetaFlight(ctx, r, attempt, heldMeta{old, stale, haveOld})
@@ -627,8 +656,10 @@ func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, e
 		e, body, err := c.awaitMeta(ctx, mf)
 		switch {
 		case err == nil:
+			c.upgradeOrigin(e, r.origin) // a fetch another request started
 			return e, body, nil
 		case r.staleOK && haveOld && ctx.Err() == nil:
+			c.upgradeOrigin(old, r.origin)
 			return old, stale, nil
 		case errors.Is(err, ErrOffline):
 			return store.Entry{}, nil, ErrMissOffline
@@ -778,7 +809,7 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 		if etag := resp.Header.Get("ETag"); etag != "" {
 			meta = cloneWith(meta, metaETag, etag)
 		}
-		e, err := c.putMeta(src.Name, key, stale, meta, old.Origin)
+		e, err := c.putMeta(src.Name, key, stale, meta, job.metaOrigin())
 		return e, stale, err
 	case resp.StatusCode != http.StatusOK:
 		return store.Entry{}, nil, c.statusError(src, resp)
@@ -814,14 +845,27 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 	return e, out, err
 }
 
-// metaOrigin is the origin a fetched document is stored with: the
-// request's, except that an on-demand refresh keeps the held copy's origin
-// (a document a prefill fetched stays prefill).
+// metaOrigin is the origin a fetched (or 304-renewed) document is stored
+// with: the request's when nothing is held or the held copy is on-demand,
+// else the held copy's (a document a prefill fetched stays prefill).
 func (job metaJob) metaOrigin() store.Origin {
-	if job.origin == store.OriginOnDemand && job.held.ok {
+	if job.held.ok && (job.origin == store.OriginOnDemand || job.held.entry.Origin != store.OriginOnDemand) {
 		return job.held.entry.Origin
 	}
 	return job.origin
+}
+
+// upgradeOrigin marks e prefill when a prefill request was served from it
+// and it is on-demand: a copy stored on demand becomes part of the prefill
+// that found it (a hit, a stale copy served, a fetch another request
+// started). A key no longer stored is skipped.
+func (c *Cache) upgradeOrigin(e store.Entry, origin store.Origin) {
+	if origin != store.OriginPrefill || e.Origin != store.OriginOnDemand {
+		return
+	}
+	if err := c.st.MarkOrigin(e.Source, e.Key, store.OriginPrefill); err != nil && !errors.Is(err, store.ErrNotFound) {
+		c.f.log.Debug("mirror: marking an entry as prefill failed", "source", e.Source, "error", err)
+	}
 }
 
 // errTransformFailed: a metadata transform panicked. It has no mapping of
