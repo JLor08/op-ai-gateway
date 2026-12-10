@@ -1007,8 +1007,10 @@ func (s *Service) failOpenFills(ctx context.Context, run *routing.MirrorPrefillR
 
 // DeleteMirrorCache queues a delete of a source's cache entries below prefix
 // ("" = all of the source) on a storage server, for its managers
-// (authorizeStorageManage). The server must serve the source and its agent
-// must not be known to lack mirror_serve (else ErrMirrorConfigInvalid). It
+// (authorizeStorageManage). The server must serve some source and its
+// agent must not be known to lack mirror_serve (else
+// ErrMirrorConfigInvalid); the source is named as the agent stores it, so
+// the cache of a source the server no longer serves can go too. It
 // travels in the server's document until the agent reports it done or
 // failed, or fails mirror.delete_stalled when the agent has not reported on
 // it for mirrorPrefillStallAfter after its document carried it.
@@ -1023,8 +1025,10 @@ func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID,
 	if len(prefix) > maxMirrorCachePrefixBytes || !utf8.ValidString(prefix) || strings.ContainsFunc(prefix, unicode.IsControl) {
 		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: prefix too long or not printable text", ErrMirrorConfigInvalid)
 	}
-	// Only a server that runs the mirror and serves the source can perform
-	// it: anything else would sit in a document no agent acts on.
+	// Only a server that runs the mirror and serves some source carries a
+	// storage.mirror section, so only it can perform the delete: anything
+	// else would sit in a document no agent acts on. The source itself need
+	// not be served or still exist: the agent deletes a left-over cache too.
 	if s.agentLacks(srv.ID, AgentFeatureMirrorServe) {
 		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: the agent of %s does not serve the mirror", ErrMirrorConfigInvalid, srv.Name)
 	}
@@ -1032,12 +1036,8 @@ func (s *Service) DeleteMirrorCache(ctx context.Context, p auth.Token, serverID,
 	if err != nil {
 		return MirrorCacheDeleteDTO{}, err
 	}
-	set, _ := st.settingsOf(srv.ID)
-	if !slices.ContainsFunc(set.Sources, func(ss routing.StorageMirrorSource) bool {
-		src, ok := st.byID[ss.SourceID]
-		return ok && src.Name == source
-	}) {
-		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: %s does not serve source %q", ErrMirrorConfigInvalid, srv.Name, source)
+	if set, _ := st.settingsOf(srv.ID); len(set.Sources) == 0 {
+		return MirrorCacheDeleteDTO{}, fmt.Errorf("%w: %s serves no mirror source", ErrMirrorConfigInvalid, srv.Name)
 	}
 	d := routing.MirrorCacheDelete{
 		ID: "mcdl_" + compactRandomHex(16), ServerID: srv.ID, SourceName: source, Prefix: prefix,

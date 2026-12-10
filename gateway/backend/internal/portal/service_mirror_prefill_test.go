@@ -652,10 +652,11 @@ func TestCacheDeleteLifecycle(t *testing.T) {
 	if len(rec.finished) != 1 {
 		t.Fatal("a repeated report finished the delete twice")
 	}
-	// A source the server does not serve, and a server whose agent lacks
-	// mirror_serve, are refused: no agent would act on the delete.
+	// A server serving no source (no storage.mirror section), and a server
+	// whose agent lacks mirror_serve, are refused: no agent would act on
+	// the delete.
 	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st2.ID, "a", "")
-	wantErr(t, "source not served", err, ErrMirrorConfigInvalid)
+	wantErr(t, "server serving nothing", err, ErrMirrorConfigInvalid)
 	m.features[m.st.ID] = []string{AgentFeatureStorageRole}
 	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "")
 	wantErr(t, "agent without mirror_serve", err, ErrMirrorConfigInvalid)
@@ -1208,5 +1209,42 @@ func TestCacheDeleteStalled(t *testing.T) {
 	m.svc.reconcileMirrorPrefill(m.e.ctx)
 	if active, _ := m.e.routes.ActiveMirrorCacheDeletes(m.e.ctx); len(active) != 0 {
 		t.Fatalf("active after every window = %+v", active)
+	}
+}
+
+// TestCacheDeleteOfSourceNoLongerServed pins that a left-over cache stays
+// deletable: a source the server stopped serving (and one the gateway no
+// longer knows) is accepted while the server serves another source,
+// delivered, and finished by the agent's report.
+func TestCacheDeleteOfSourceNoLongerServed(t *testing.T) {
+	m := newPrefillFixture(t)
+	rec := &finishRecorder{Store: m.svc.routes}
+	m.svc.routes = rec
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	b := m.source(t, "b", "https://b.example.test/simple", "")
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID}, StorageMirrorSourceRequest{SourceID: b.ID})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: b.ID})
+	stopped, err := m.svc.DeleteMirrorCache(m.e.ctx, m.stCM, m.st.ID, "a", "")
+	if err != nil {
+		t.Fatalf("delete of a source no longer served: %v", err)
+	}
+	unknown, err := m.svc.DeleteMirrorCache(m.e.ctx, m.stCM, m.st.ID, "gone", "files/")
+	if err != nil {
+		t.Fatalf("delete of a source the gateway no longer knows: %v", err)
+	}
+	sec := m.serveSection(t, m.st.ID)
+	if len(sec.Sources) != 1 || sec.Sources[0].Name != "b" || len(sec.CacheDeletes) != 2 ||
+		sec.CacheDeletes[0] != (AgentMirrorCacheDeleteDTO{ID: stopped.ID, Source: "a"}) ||
+		sec.CacheDeletes[1] != (AgentMirrorCacheDeleteDTO{ID: unknown.ID, Source: "gone", Prefix: "files/"}) {
+		t.Fatalf("section = sources %+v, deletes %+v", sec.Sources, sec.CacheDeletes)
+	}
+	m.report(t, m.st.ID, AgentMirrorReport{CacheDeletes: []AgentMirrorCacheDeleteResult{
+		{ID: stopped.ID, State: "done", Entries: 7, Bytes: 1 << 20}, {ID: unknown.ID, State: "done"},
+	}})
+	if len(rec.finished) != 2 || rec.finished[0].ID != stopped.ID || rec.finished[0].State != routing.MirrorCacheDeleteDone || rec.finished[0].Entries != 7 {
+		t.Fatalf("finished = %+v", rec.finished)
+	}
+	if len(m.serveSection(t, m.st.ID).CacheDeletes) != 0 {
+		t.Fatal("finished deletes still delivered")
 	}
 }
