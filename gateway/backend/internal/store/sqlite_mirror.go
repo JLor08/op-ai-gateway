@@ -854,11 +854,13 @@ func (s *SQLStore) ActiveMirrorCacheDeletes(ctx context.Context) ([]routing.Mirr
 	for rows.Next() {
 		var (
 			d                  routing.MirrorCacheDelete
+			exact              int64
 			finished, progress sql.NullTime
 		)
-		if err := rows.Scan(&d.ID, &d.ServerID, &d.SourceName, &d.Prefix, &d.Exact, &d.State, &d.Code, &d.Entries, &d.Bytes, &d.CreatedAt, &finished, &progress); err != nil {
+		if err := rows.Scan(&d.ID, &d.ServerID, &d.SourceName, &d.Prefix, &exact, &d.State, &d.Code, &d.Entries, &d.Bytes, &d.CreatedAt, &finished, &progress); err != nil {
 			return nil, fmt.Errorf("scan mirror cache delete: %w", err)
 		}
+		d.Exact = exact != 0
 		d.CreatedAt = d.CreatedAt.UTC()
 		d.FinishedAt, d.ProgressAt = mirrorNullTime(finished), mirrorNullTime(progress)
 		out = append(out, d)

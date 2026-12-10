@@ -4,6 +4,8 @@
 package portal
 
 import (
+	"errors"
+	"fmt"
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
@@ -113,8 +115,8 @@ func TestCacheListingViewerAllowed(t *testing.T) {
 		t.Fatalf("a viewer polling: %v", err)
 	}
 	// The viewer cannot delete.
-	if _, err := m.svc.DeleteMirrorCache(e.ctx, viewer, m.st.ID, "a", "", false); err == nil {
-		t.Fatal("a viewer deleted cache entries")
+	if _, err := m.svc.DeleteMirrorCache(e.ctx, viewer, m.st.ID, "a", "", false); !errors.Is(err, ErrStorageManageForbidden) {
+		t.Fatalf("a viewer's delete = %v, want ErrStorageManageForbidden", err)
 	}
 	// A caller who cannot see the server, and an unknown server.
 	if _, err := m.svc.RequestMirrorCacheListing(e.ctx, m.stranger, m.st.ID, req); err != ErrServerNotFound {
@@ -147,6 +149,14 @@ func TestCacheListingRefusals(t *testing.T) {
 	m.features[m.st2.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorCacheList}
 	_, err = m.svc.RequestMirrorCacheListing(ctx, m.system, m.st2.ID, req)
 	wantErr(t, "server serving nothing", err, ErrMirrorConfigInvalid)
+	// Validation comes before the server check: a bad source sent to a server
+	// serving nothing is a validation error either way, and an unknown
+	// feature does not matter.
+	_, err = m.svc.RequestMirrorCacheListing(ctx, m.system, m.st2.ID, MirrorCacheListRequest{Source: "Bad Name"})
+	wantErr(t, "bad source on a server serving nothing", err, ErrMirrorConfigInvalid)
+	if err == nil || !strings.Contains(err.Error(), `source "Bad Name"`) {
+		t.Fatalf("validation did not win: %v", err)
+	}
 	// Validation.
 	for name, bad := range map[string]MirrorCacheListRequest{
 		"bad source":    {Source: "Bad Name"},
@@ -322,4 +332,37 @@ func TestCacheDeleteExactPassthrough(t *testing.T) {
 			t.Fatalf("document delete = %+v, want %+v", d, want[d.ID])
 		}
 	}
+}
+
+// The global bound of 64 cached listings: a new request evicts the oldest
+// answered listing of another server; when all 64 are pending it is refused.
+func TestCacheListingGlobalCap(t *testing.T) {
+	m := newCacheListFixture(t)
+	now := m.tick
+	fill := func(state string) {
+		m.svc.storage.mu.Lock()
+		defer m.svc.storage.mu.Unlock()
+		m.svc.storage.cacheListings = map[string]*mirrorCacheListing{}
+		for i := range mirrorCacheListMaxCached {
+			id := fmt.Sprintf("mcl_%03d", i)
+			m.svc.storage.cacheListings[id] = &mirrorCacheListing{
+				id: id, serverID: m.st2.ID, state: state,
+				createdAt: now.Add(time.Duration(i) * time.Second), expiresAt: now.Add(time.Hour),
+			}
+		}
+	}
+	fill(MirrorCacheListReady)
+	dto := m.request(t, m.st.ID)
+	m.svc.storage.mu.Lock()
+	_, oldestKept := m.svc.storage.cacheListings["mcl_000"]
+	_, secondKept := m.svc.storage.cacheListings["mcl_001"]
+	_, newKept := m.svc.storage.cacheListings[dto.ID]
+	n := len(m.svc.storage.cacheListings)
+	m.svc.storage.mu.Unlock()
+	if oldestKept || !secondKept || !newKept || n != mirrorCacheListMaxCached {
+		t.Fatalf("oldest kept %v, second kept %v, new kept %v, %d cached", oldestKept, secondKept, newKept, n)
+	}
+	fill(MirrorCacheListPending)
+	_, err := m.svc.RequestMirrorCacheListing(m.e.ctx, m.stCM, m.st.ID, MirrorCacheListRequest{Source: "a"})
+	wantErr(t, "all 64 pending", err, ErrMirrorCacheListLimit)
 }
