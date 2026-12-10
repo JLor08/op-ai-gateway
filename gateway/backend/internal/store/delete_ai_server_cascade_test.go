@@ -239,10 +239,12 @@ func TestRoutingStoreDeleteAIServerCascadesEverything(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("put storage mirror settings: %v", err)
 		}
-		if err := s.PutMirrorIdentity(ctx, routing.MirrorIdentity{
-			ServerID: "srv_casc", Kind: routing.MirrorIdentityStorage, KeySealed: "plain:casc-mirror", KeyCreatedAt: now, UpdatedAt: now,
-		}); err != nil {
-			t.Fatalf("put mirror identity: %v", err)
+		for _, kind := range []string{routing.MirrorIdentityAI, routing.MirrorIdentityStorage} {
+			if err := s.PutMirrorIdentity(ctx, routing.MirrorIdentity{
+				ServerID: "srv_casc", Kind: kind, KeySealed: "plain:casc-mirror-" + kind, KeyCreatedAt: now, UpdatedAt: now,
+			}); err != nil {
+				t.Fatalf("put mirror identity %s: %v", kind, err)
+			}
 		}
 		if err := s.CreateMirrorCacheDelete(ctx, routing.MirrorCacheDelete{
 			ID: "mdel_casc", ServerID: "srv_casc", SourceName: "pypi", State: routing.MirrorCacheDeleteQueued, CreatedAt: now,
@@ -462,13 +464,16 @@ func assertCascadeState(t *testing.T, ctx context.Context, s routing.Store, affi
 	if err != nil {
 		t.Fatalf("%s: MirrorIdentities: %v", stage, err)
 	}
-	hasIdentity := false
+	kinds := 0
 	for _, id := range identities {
 		if id.ServerID == "srv_casc" {
-			hasIdentity = true
+			kinds++
 		}
 	}
-	check("mirror_identities", hasIdentity)
+	if want && kinds != 2 {
+		t.Fatalf("%s: srv_casc holds %d mirror identities, want both kinds", stage, kinds)
+	}
+	check("mirror_identities", kinds > 0)
 
 	cacheDeletes, err := s.ActiveMirrorCacheDeletes(ctx)
 	if err != nil {

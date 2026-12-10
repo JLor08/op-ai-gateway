@@ -307,14 +307,76 @@ func TestConformanceMirrorIdentity(t *testing.T) {
 		if list, _ = s.MirrorIdentities(ctx); !reflect.DeepEqual(list, []routing.MirrorIdentity{ai2, st}) {
 			t.Fatalf("after overwrite = %+v", list)
 		}
-		if err := s.DeleteMirrorIdentity(ctx, "srv_ai"); err != nil {
+		if err := s.DeleteMirrorIdentity(ctx, "srv_ai", routing.MirrorIdentityStorage); !errors.Is(err, routing.ErrMirrorNotFound) {
+			t.Fatalf("delete a kind the server does not hold = %v, want ErrMirrorNotFound", err)
+		}
+		if err := s.DeleteMirrorIdentity(ctx, "srv_ai", routing.MirrorIdentityAI); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.DeleteMirrorIdentity(ctx, "srv_ai"); !errors.Is(err, routing.ErrMirrorNotFound) {
+		if err := s.DeleteMirrorIdentity(ctx, "srv_ai", routing.MirrorIdentityAI); !errors.Is(err, routing.ErrMirrorNotFound) {
 			t.Fatalf("delete twice = %v, want ErrMirrorNotFound", err)
 		}
 		if list, _ = s.MirrorIdentities(ctx); !reflect.DeepEqual(list, []routing.MirrorIdentity{st}) {
 			t.Fatalf("after delete = %+v", list)
+		}
+	})
+}
+
+// TestConformanceMirrorIdentityBothKinds pins the (server_id, kind) key: an
+// AI server that also serves sources holds its ai read key and its storage
+// peer key side by side, each upserted and deleted on its own, and a server
+// delete removes both.
+func TestConformanceMirrorIdentityBothKinds(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_both", mirrorTestNow)
+		storageTestServer(ctx, t, s, "srv_other", mirrorTestNow)
+		ai := routing.MirrorIdentity{
+			ServerID: "srv_both", Kind: routing.MirrorIdentityAI, ProfileID: "mprof_1", ContainerAccess: true,
+			KeySealed: "sealed:both-ai", KeyCreatedAt: mirrorTestNow, UpdatedAt: mirrorTestNow,
+		}
+		st := routing.MirrorIdentity{
+			ServerID: "srv_both", Kind: routing.MirrorIdentityStorage,
+			KeySealed: "sealed:both-st", KeyCreatedAt: mirrorTestNow.Add(time.Minute), UpdatedAt: mirrorTestNow.Add(time.Minute),
+		}
+		other := routing.MirrorIdentity{
+			ServerID: "srv_other", Kind: routing.MirrorIdentityStorage,
+			KeySealed: "sealed:other", KeyCreatedAt: mirrorTestNow, UpdatedAt: mirrorTestNow,
+		}
+		for _, id := range []routing.MirrorIdentity{st, other, ai} {
+			if err := s.PutMirrorIdentity(ctx, id); err != nil {
+				t.Fatalf("put %s/%s: %v", id.ServerID, id.Kind, err)
+			}
+		}
+		// Listed by server id, then kind.
+		if list, _ := s.MirrorIdentities(ctx); !reflect.DeepEqual(list, []routing.MirrorIdentity{ai, st, other}) {
+			t.Fatalf("both kinds = %+v", list)
+		}
+		// A put of one kind (a rotation) leaves the other kind untouched.
+		st2 := st
+		st2.KeySealed, st2.UpdatedAt = "sealed:both-st2", mirrorTestNow.Add(time.Hour)
+		if err := s.PutMirrorIdentity(ctx, st2); err != nil {
+			t.Fatal(err)
+		}
+		if list, _ := s.MirrorIdentities(ctx); !reflect.DeepEqual(list, []routing.MirrorIdentity{ai, st2, other}) {
+			t.Fatalf("after rotating the storage key = %+v", list)
+		}
+		// Deleting one kind leaves the other in place.
+		if err := s.DeleteMirrorIdentity(ctx, "srv_both", routing.MirrorIdentityAI); err != nil {
+			t.Fatal(err)
+		}
+		if list, _ := s.MirrorIdentities(ctx); !reflect.DeepEqual(list, []routing.MirrorIdentity{st2, other}) {
+			t.Fatalf("after deleting the ai key = %+v", list)
+		}
+		// Deleting the server removes every kind it holds.
+		if err := s.PutMirrorIdentity(ctx, ai); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DeleteAIServer(ctx, "srv_both"); err != nil {
+			t.Fatal(err)
+		}
+		if list, _ := s.MirrorIdentities(ctx); !reflect.DeepEqual(list, []routing.MirrorIdentity{other}) {
+			t.Fatalf("after the server delete = %+v", list)
 		}
 	})
 }
@@ -498,10 +560,12 @@ func TestConformanceMirrorServerDeleteCascade(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.PutMirrorIdentity(ctx, routing.MirrorIdentity{
-				ServerID: id, Kind: routing.MirrorIdentityStorage, KeySealed: "k", KeyCreatedAt: mirrorTestNow, UpdatedAt: mirrorTestNow,
-			}); err != nil {
-				t.Fatal(err)
+			for _, kind := range []string{routing.MirrorIdentityAI, routing.MirrorIdentityStorage} {
+				if err := s.PutMirrorIdentity(ctx, routing.MirrorIdentity{
+					ServerID: id, Kind: kind, KeySealed: "k", KeyCreatedAt: mirrorTestNow, UpdatedAt: mirrorTestNow,
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := s.CreateMirrorCacheDelete(ctx, routing.MirrorCacheDelete{
 				ID: "mdel_" + id, ServerID: id, SourceName: "pypi", State: routing.MirrorCacheDeleteQueued, CreatedAt: mirrorTestNow,
@@ -534,7 +598,7 @@ func TestConformanceMirrorServerDeleteCascade(t *testing.T) {
 			t.Fatalf("settings after delete = %+v, %v", settings, err)
 		}
 		ids, err := s.MirrorIdentities(ctx)
-		if err != nil || len(ids) != 1 || ids[0].ServerID != "srv_stay" {
+		if err != nil || len(ids) != 2 || ids[0].ServerID != "srv_stay" || ids[1].ServerID != "srv_stay" {
 			t.Fatalf("identities after delete = %+v, %v", ids, err)
 		}
 		dels, err := s.ActiveMirrorCacheDeletes(ctx)

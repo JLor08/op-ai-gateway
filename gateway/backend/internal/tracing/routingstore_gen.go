@@ -628,7 +628,7 @@ func (_d *RoutingStoreWithTracing) DeleteMappingReasoning(ctx context.Context, m
 	return _d.Store.DeleteMappingReasoning(ctx, mappingID)
 }
 
-func (_d *RoutingStoreWithTracing) DeleteMirrorIdentity(ctx context.Context, serverID string) (err error) {
+func (_d *RoutingStoreWithTracing) DeleteMirrorIdentity(ctx context.Context, serverID string, kind string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.DeleteMirrorIdentity")
 	defer span.End()
 	defer func() {
@@ -637,7 +637,7 @@ func (_d *RoutingStoreWithTracing) DeleteMirrorIdentity(ctx context.Context, ser
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.Store.DeleteMirrorIdentity(ctx, serverID)
+	return _d.Store.DeleteMirrorIdentity(ctx, serverID, kind)
 }
 
 func (_d *RoutingStoreWithTracing) DeleteMirrorProfile(ctx context.Context, id string) (err error) {

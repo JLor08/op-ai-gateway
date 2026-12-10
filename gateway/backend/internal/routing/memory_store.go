@@ -111,7 +111,7 @@ type MemoryStore struct {
 	mirrorSources      map[string]MirrorSource
 	mirrorProfiles     map[string]MirrorProfile
 	storageMirror      map[string]StorageMirrorSettings
-	mirrorIdentities   map[string]MirrorIdentity
+	mirrorIdentities   map[mirrorIdentityKey]MirrorIdentity
 	mirrorPrefillRuns  map[string]MirrorPrefillRun
 	mirrorCacheDeletes map[string]MirrorCacheDelete
 	// principalLimits mirrors principal_limits: principalType -> principalID ->
@@ -275,7 +275,7 @@ func NewMemoryStore() *MemoryStore {
 		mirrorSources:                  map[string]MirrorSource{},
 		mirrorProfiles:                 map[string]MirrorProfile{},
 		storageMirror:                  map[string]StorageMirrorSettings{},
-		mirrorIdentities:               map[string]MirrorIdentity{},
+		mirrorIdentities:               map[mirrorIdentityKey]MirrorIdentity{},
 		mirrorPrefillRuns:              map[string]MirrorPrefillRun{},
 		mirrorCacheDeletes:             map[string]MirrorCacheDelete{},
 		principalLimits:                map[string]map[string]LimitConfig{},

@@ -235,6 +235,10 @@ func (m *MemoryStore) PutStorageMirrorSettings(_ context.Context, st StorageMirr
 	return nil
 }
 
+// mirrorIdentityKey mirrors the (server_id, kind) primary key of
+// mirror_identities.
+type mirrorIdentityKey struct{ serverID, kind string }
+
 func (m *MemoryStore) MirrorIdentities(_ context.Context) ([]MirrorIdentity, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -253,17 +257,18 @@ func (m *MemoryStore) PutMirrorIdentity(_ context.Context, id MirrorIdentity) er
 		return storeerr.ErrNotFound
 	}
 	id.KeyCreatedAt, id.UpdatedAt = id.KeyCreatedAt.UTC(), id.UpdatedAt.UTC()
-	m.mirrorIdentities[id.ServerID] = id
+	m.mirrorIdentities[mirrorIdentityKey{id.ServerID, id.Kind}] = id
 	return nil
 }
 
-func (m *MemoryStore) DeleteMirrorIdentity(_ context.Context, serverID string) error {
+func (m *MemoryStore) DeleteMirrorIdentity(_ context.Context, serverID, kind string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.mirrorIdentities[serverID]; !ok {
+	k := mirrorIdentityKey{serverID, kind}
+	if _, ok := m.mirrorIdentities[k]; !ok {
 		return ErrMirrorNotFound
 	}
-	delete(m.mirrorIdentities, serverID)
+	delete(m.mirrorIdentities, k)
 	return nil
 }
 
@@ -424,7 +429,11 @@ func (m *MemoryStore) ActiveMirrorCacheDeletes(_ context.Context) ([]MirrorCache
 // foreign key and stay.
 func (m *MemoryStore) deleteMirrorForServerLocked(serverID string) {
 	delete(m.storageMirror, serverID)
-	delete(m.mirrorIdentities, serverID)
+	for k := range m.mirrorIdentities {
+		if k.serverID == serverID {
+			delete(m.mirrorIdentities, k)
+		}
+	}
 	for id, d := range m.mirrorCacheDeletes {
 		if d.ServerID == serverID {
 			delete(m.mirrorCacheDeletes, id)

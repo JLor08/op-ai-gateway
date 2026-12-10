@@ -29,9 +29,10 @@ var mirrorMigration133Columns = map[string][]string{
 }
 
 // TestMigration133StorageMirror runs migration 133 over a genuine version-132
-// database: the eleven mirror tables appear with exactly their columns, the
-// two nullable capability columns are added to server_transfer_capabilities,
-// and a capability row written before reads back with empty mirror blocks.
+// database: the eleven mirror tables appear with exactly their columns,
+// mirror_identities is keyed by (server_id, kind), the two nullable capability
+// columns are added to server_transfer_capabilities, and a capability row
+// written before reads back with empty mirror blocks.
 func TestMigration133StorageMirror(t *testing.T) {
 	forEachDialectMigratedTo(t, 132, func(t *testing.T, s *SQLStore) {
 		ctx := context.Background()
@@ -60,6 +61,18 @@ func TestMigration133StorageMirror(t *testing.T) {
 			if got := decls[col]; !strings.EqualFold(got, "text null (no default)") {
 				t.Errorf("server_transfer_capabilities.%s = %q, want a nullable text column without a default", col, got)
 			}
+		}
+		// mirror_identities is keyed by (server_id, kind): one server holds
+		// an ai and a storage key side by side, never two of one kind.
+		for _, kind := range []string{"ai", "storage"} {
+			if _, err := s.exec(ctx, `insert into mirror_identities (server_id, kind, key_sealed, key_created_at, updated_at)
+				values ('srv_m133', ?, 'k', ?, ?)`, kind, now, now); err != nil {
+				t.Fatalf("insert %s identity: %v", kind, err)
+			}
+		}
+		if _, err := s.exec(ctx, `insert into mirror_identities (server_id, kind, key_sealed, key_created_at, updated_at)
+			values ('srv_m133', 'ai', 'k2', ?, ?)`, now, now); err == nil || !s.dl.isUniqueViolation(err) {
+			t.Fatalf("a second ai identity for one server = %v, want a unique violation", err)
 		}
 		c, ok, err := s.TransferCapabilities(ctx, "srv_m133")
 		if err != nil || !ok || c.StorageJSON != `{"s":1}` || c.InstallJSON != `{"i":1}` || c.MirrorJSON != "" || c.MirrorClientJSON != "" {

@@ -446,13 +446,13 @@ func (s *SQLStore) MirrorIdentities(ctx context.Context) ([]routing.MirrorIdenti
 	return out, nil
 }
 
-// PutMirrorIdentity upserts the server's identity; an empty ProfileID is
-// stored as NULL. An unknown server is ErrNotFound.
+// PutMirrorIdentity upserts the identity of (server, kind); an empty
+// ProfileID is stored as NULL. An unknown server is ErrNotFound.
 func (s *SQLStore) PutMirrorIdentity(ctx context.Context, id routing.MirrorIdentity) error {
 	if _, err := s.exec(ctx, `insert into mirror_identities
 		(server_id, kind, profile_id, container_access, key_sealed, key_created_at, updated_at)
 		values (?, ?, ?, ?, ?, ?, ?)
-		on conflict (server_id) do update set kind = excluded.kind, profile_id = excluded.profile_id,
+		on conflict (server_id, kind) do update set profile_id = excluded.profile_id,
 			container_access = excluded.container_access, key_sealed = excluded.key_sealed,
 			key_created_at = excluded.key_created_at, updated_at = excluded.updated_at`,
 		id.ServerID, id.Kind, nullableString(id.ProfileID), id.ContainerAccess, id.KeySealed, id.KeyCreatedAt, id.UpdatedAt); err != nil {
@@ -464,8 +464,9 @@ func (s *SQLStore) PutMirrorIdentity(ctx context.Context, id routing.MirrorIdent
 	return nil
 }
 
-func (s *SQLStore) DeleteMirrorIdentity(ctx context.Context, serverID string) error {
-	res, err := s.exec(ctx, `delete from mirror_identities where server_id = ?`, serverID)
+// DeleteMirrorIdentity removes the server's identity of kind only.
+func (s *SQLStore) DeleteMirrorIdentity(ctx context.Context, serverID, kind string) error {
+	res, err := s.exec(ctx, `delete from mirror_identities where server_id = ? and kind = ?`, serverID, kind)
 	if err != nil {
 		return fmt.Errorf("delete mirror identity: %w", err)
 	}

@@ -5743,8 +5743,9 @@ func migration132Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 //   - storage_mirror_settings and storage_mirror_sources: a storage server's
 //     internet switch, retention and size limit, and the sources it serves
 //     with their priority and credential env name;
-//   - mirror_identities: a server's sealed mirror key, kind ai (with its
-//     profile and container-access flag) or storage (the peer key);
+//   - mirror_identities: a server's sealed mirror keys, one per kind: ai
+//     (with its profile and container-access flag) and storage (the peer
+//     key); a server with a profile that also serves sources holds both;
 //   - mirror_prefill_runs with their per-entry results and per-server fills,
 //     and mirror_cache_deletes.
 //
@@ -5804,13 +5805,14 @@ func migration133Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			primary key (server_id, source_id)
 		)`,
 		`create table if not exists mirror_identities (
-			server_id text primary key references ai_servers(id) on delete cascade,
+			server_id text not null references ai_servers(id) on delete cascade,
 			kind text not null,
 			profile_id text,
 			container_access integer not null default 0,
 			key_sealed text not null,
 			key_created_at ` + ts + ` not null,
-			updated_at ` + ts + ` not null
+			updated_at ` + ts + ` not null,
+			primary key (server_id, kind)
 		)`,
 		`create table if not exists mirror_prefill_runs (
 			id text primary key,

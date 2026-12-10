@@ -117,8 +117,10 @@ type StorageMirrorSettings struct {
 	UpdatedAt time.Time
 }
 
-// MirrorIdentity is a server's mirror key, sealed. An ai identity carries
-// the assigned ProfileID (empty when none) and the container-access flag; a
+// MirrorIdentity is one of a server's mirror keys, sealed, keyed by
+// (ServerID, Kind): a server that has a profile and also serves sources holds
+// an ai and a storage identity side by side. An ai identity carries the
+// assigned ProfileID (empty when none) and the container-access flag; a
 // storage identity carries neither.
 type MirrorIdentity struct {
 	ServerID, Kind, ProfileID string
@@ -206,11 +208,13 @@ type MirrorStore interface {
 	// store.ErrConflict.
 	PutStorageMirrorSettings(ctx context.Context, st StorageMirrorSettings) error
 
-	// MirrorIdentities lists every identity by server id.
+	// MirrorIdentities lists every identity by server id, then kind.
 	MirrorIdentities(ctx context.Context) ([]MirrorIdentity, error)
-	// PutMirrorIdentity upserts the server's identity, every field.
+	// PutMirrorIdentity upserts the identity of (ServerID, Kind), every
+	// field; the server's identity of the other kind is untouched.
 	PutMirrorIdentity(ctx context.Context, id MirrorIdentity) error
-	DeleteMirrorIdentity(ctx context.Context, serverID string) error
+	// DeleteMirrorIdentity removes the server's identity of kind only.
+	DeleteMirrorIdentity(ctx context.Context, serverID, kind string) error
 
 	// CreateMirrorPrefillRun inserts a run with any results and fills it
 	// carries, in one transaction; a taken id is store.ErrConflict.
@@ -330,7 +334,12 @@ func SortStorageMirrorSettings(list []StorageMirrorSettings) {
 	slices.SortFunc(list, func(a, b StorageMirrorSettings) int { return strings.Compare(a.ServerID, b.ServerID) })
 }
 
-// SortMirrorIdentities orders identities by server id.
+// SortMirrorIdentities orders identities by server id, then kind.
 func SortMirrorIdentities(list []MirrorIdentity) {
-	slices.SortFunc(list, func(a, b MirrorIdentity) int { return strings.Compare(a.ServerID, b.ServerID) })
+	slices.SortFunc(list, func(a, b MirrorIdentity) int {
+		if c := strings.Compare(a.ServerID, b.ServerID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Kind, b.Kind)
+	})
 }
