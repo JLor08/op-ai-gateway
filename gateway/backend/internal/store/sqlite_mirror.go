@@ -4,11 +4,14 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"op-ai-gateway/internal/routing"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -64,6 +67,15 @@ func (s *SQLStore) mirrorServerExists(ctx context.Context, tx *sql.Tx, serverID 
 		return ErrNotFound
 	}
 	return nil
+}
+
+// byteOrder is col compared in byte order: postgres sorts text by the
+// database collation, so it gets collate "C"; sqlite's default is binary.
+func (s *SQLStore) byteOrder(col string) string {
+	if s.dl.name() == "postgres" {
+		return col + ` collate "C"`
+	}
+	return col
 }
 
 // --- sources
@@ -509,61 +521,92 @@ func (s *SQLStore) listMirrorPrefillRuns(ctx context.Context, q string, args ...
 		return nil, err
 	}
 	rows.Close()
-	for i := range out {
-		if err := s.loadMirrorPrefillRunParts(ctx, &out[i]); err != nil {
-			return nil, err
-		}
+	if err := s.loadMirrorPrefillRunParts(ctx, out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-// loadMirrorPrefillRunParts reads a run's results (by position) and fills
-// (by server id, then source name).
-func (s *SQLStore) loadMirrorPrefillRunParts(ctx context.Context, r *routing.MirrorPrefillRun) error {
-	rows, err := s.query(ctx, `select position, state, code, message from mirror_prefill_results where run_id = ? order by position`, r.ID)
+// mirrorPrefillRunChunk bounds the run ids bound into one "in (...)" list,
+// far below either driver's placeholder limit.
+const mirrorPrefillRunChunk = 500
+
+// loadMirrorPrefillRunParts reads the results (by position) and fills (by
+// server id, then source name) of runs: one query per child table and chunk
+// of run ids, grouped in Go.
+func (s *SQLStore) loadMirrorPrefillRunParts(ctx context.Context, runs []routing.MirrorPrefillRun) error {
+	byID := make(map[string]int, len(runs))
+	for i := range runs {
+		runs[i].Results, runs[i].Fills = []routing.MirrorPrefillResult{}, []routing.MirrorPrefillFill{}
+		byID[runs[i].ID] = i
+	}
+	for start := 0; start < len(runs); start += mirrorPrefillRunChunk {
+		chunk := runs[start:min(start+mirrorPrefillRunChunk, len(runs))]
+		in := strings.TrimSuffix(strings.Repeat("?, ", len(chunk)), ", ")
+		ids := make([]any, 0, len(chunk))
+		for _, r := range chunk {
+			ids = append(ids, r.ID)
+		}
+		if err := s.loadMirrorPrefillResults(ctx, runs, byID, in, ids); err != nil {
+			return err
+		}
+		if err := s.loadMirrorPrefillFills(ctx, runs, byID, in, ids); err != nil {
+			return err
+		}
+	}
+	for i := range runs {
+		slices.SortFunc(runs[i].Results, func(a, b routing.MirrorPrefillResult) int { return cmp.Compare(a.Position, b.Position) })
+		routing.SortMirrorPrefillFills(runs[i].Fills)
+	}
+	return nil
+}
+
+func (s *SQLStore) loadMirrorPrefillResults(ctx context.Context, runs []routing.MirrorPrefillRun, byID map[string]int, in string, ids []any) error {
+	rows, err := s.query(ctx, `select run_id, position, state, code, message from mirror_prefill_results
+		where run_id in (`+in+`)`, ids...)
 	if err != nil {
 		return fmt.Errorf("list mirror prefill results: %w", err)
 	}
-	r.Results = []routing.MirrorPrefillResult{}
+	defer rows.Close()
 	for rows.Next() {
-		var res routing.MirrorPrefillResult
-		if err := rows.Scan(&res.Position, &res.State, &res.Code, &res.Message); err != nil {
-			rows.Close()
+		var (
+			runID string
+			res   routing.MirrorPrefillResult
+		)
+		if err := rows.Scan(&runID, &res.Position, &res.State, &res.Code, &res.Message); err != nil {
 			return fmt.Errorf("scan mirror prefill result: %w", err)
 		}
-		r.Results = append(r.Results, res)
+		if i, ok := byID[runID]; ok {
+			runs[i].Results = append(runs[i].Results, res)
+		}
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
+	return rows.Err()
+}
 
-	fills, err := s.query(ctx, `select server_id, source_name, holder_server_id, paths_json, state, done, failed, code
-		from mirror_prefill_fills where run_id = ?`, r.ID)
+func (s *SQLStore) loadMirrorPrefillFills(ctx context.Context, runs []routing.MirrorPrefillRun, byID map[string]int, in string, ids []any) error {
+	rows, err := s.query(ctx, `select run_id, server_id, source_name, holder_server_id, paths_json, state, done, failed, code
+		from mirror_prefill_fills where run_id in (`+in+`)`, ids...)
 	if err != nil {
 		return fmt.Errorf("list mirror prefill fills: %w", err)
 	}
-	defer fills.Close()
-	r.Fills = []routing.MirrorPrefillFill{}
-	for fills.Next() {
+	defer rows.Close()
+	for rows.Next() {
 		var (
+			runID string
 			f     routing.MirrorPrefillFill
 			paths string
 		)
-		if err := fills.Scan(&f.ServerID, &f.SourceName, &f.HolderServerID, &paths, &f.State, &f.Done, &f.Failed, &f.Code); err != nil {
+		if err := rows.Scan(&runID, &f.ServerID, &f.SourceName, &f.HolderServerID, &paths, &f.State, &f.Done, &f.Failed, &f.Code); err != nil {
 			return fmt.Errorf("scan mirror prefill fill: %w", err)
 		}
 		if f.Paths, err = decodeMirrorStrings(paths, "mirror_prefill_fills.paths_json"); err != nil {
 			return err
 		}
-		r.Fills = append(r.Fills, f)
+		if i, ok := byID[runID]; ok {
+			runs[i].Fills = append(runs[i].Fills, f)
+		}
 	}
-	if err := fills.Err(); err != nil {
-		return err
-	}
-	routing.SortMirrorPrefillFills(r.Fills)
-	return nil
+	return rows.Err()
 }
 
 func (s *SQLStore) insertMirrorPrefillResults(ctx context.Context, tx *sql.Tx, runID string, results []routing.MirrorPrefillResult) error {
@@ -646,7 +689,11 @@ func (s *SQLStore) UpdateMirrorPrefillRun(ctx context.Context, run routing.Mirro
 // MirrorPrefillRuns lists profileID's runs newest first; a non-positive
 // limit means no limit.
 func (s *SQLStore) MirrorPrefillRuns(ctx context.Context, profileID string, limit int) ([]routing.MirrorPrefillRun, error) {
-	q := `select ` + mirrorPrefillRunColumns + ` from mirror_prefill_runs where profile_id = ? order by created_at desc, id desc`
+	// The id tie-break must be byte order, as routing.SortMirrorPrefillRunsNewestFirst
+	// is, or a limit could cut a created_at tie at a different run than the
+	// memory store under a non-C collation.
+	q := `select ` + mirrorPrefillRunColumns + ` from mirror_prefill_runs where profile_id = ?
+		order by created_at desc, ` + s.byteOrder("id") + ` desc`
 	args := []any{profileID}
 	if limit > 0 {
 		q += ` limit ?`
@@ -710,22 +757,25 @@ func (s *SQLStore) PutMirrorPrefillFill(ctx context.Context, runID string, fill 
 
 // --- cache deletes
 
-// CreateMirrorCacheDelete inserts d; an unknown server is ErrNotFound and a
-// taken id ErrConflict.
+// CreateMirrorCacheDelete inserts d; an unknown server is ErrNotFound (checked
+// first, so it wins over a taken id, as in the memory store) and a taken id
+// ErrConflict.
 func (s *SQLStore) CreateMirrorCacheDelete(ctx context.Context, d routing.MirrorCacheDelete) error {
-	if _, err := s.exec(ctx, `insert into mirror_cache_deletes
-		(id, server_id, source_name, prefix, state, entries, bytes, created_at, finished_at)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.ServerID, d.SourceName, d.Prefix, d.State, d.Entries, d.Bytes, d.CreatedAt, d.FinishedAt); err != nil {
-		if s.dl.isForeignKeyViolation(err) {
-			return ErrNotFound
+	return s.inMirrorTx(ctx, "create mirror cache delete", func(tx *sql.Tx) error {
+		if err := s.mirrorServerExists(ctx, tx, d.ServerID); err != nil {
+			return err
 		}
-		if s.dl.isUniqueViolation(err) {
-			return ErrConflict
+		if _, err := s.execOn(ctx, tx, `insert into mirror_cache_deletes
+			(id, server_id, source_name, prefix, state, entries, bytes, created_at, finished_at)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			d.ID, d.ServerID, d.SourceName, d.Prefix, d.State, d.Entries, d.Bytes, d.CreatedAt, d.FinishedAt); err != nil {
+			if s.dl.isUniqueViolation(err) {
+				return ErrConflict
+			}
+			return fmt.Errorf("insert mirror cache delete: %w", err)
 		}
-		return fmt.Errorf("insert mirror cache delete: %w", err)
-	}
-	return nil
+		return nil
+	})
 }
 
 // FinishMirrorCacheDelete gives the delete a terminal state, its counts and

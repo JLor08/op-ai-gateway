@@ -497,6 +497,64 @@ func TestConformanceMirrorPrefillRunLifecycle(t *testing.T) {
 	})
 }
 
+// assertMirrorPrefillRunsTieByteOrder writes two runs of one profile that
+// share created_at, with ids whose byte order ("mrun_B" < "mrun_a") differs
+// from a linguistic order, and pins that a limit of one keeps the byte-wise
+// newest ("mrun_a"), as routing.SortMirrorPrefillRunsNewestFirst orders.
+func assertMirrorPrefillRunsTieByteOrder(ctx context.Context, t *testing.T, s routing.Store) {
+	t.Helper()
+	for _, id := range []string{"mrun_B", "mrun_a"} {
+		if err := s.CreateMirrorPrefillRun(ctx, routing.MirrorPrefillRun{
+			ID: id, ProfileID: "mprof_tie", ResolverServerID: "srv_r", State: routing.MirrorPrefillDone,
+			TriggerKind: routing.MirrorPrefillTriggerManual, CreatedAt: mirrorTestNow,
+		}); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+	}
+	runs, err := s.MirrorPrefillRuns(ctx, "mprof_tie", 1)
+	if err != nil || len(runs) != 1 || runs[0].ID != "mrun_a" {
+		t.Fatalf("limit 1 over a created_at tie = %+v, %v, want only mrun_a", runs, err)
+	}
+	runs, _ = s.MirrorPrefillRuns(ctx, "mprof_tie", 0)
+	if len(runs) != 2 || runs[0].ID != "mrun_a" || runs[1].ID != "mrun_B" {
+		t.Fatalf("tie order = %+v, want mrun_a, mrun_B", runs)
+	}
+}
+
+func TestConformanceMirrorPrefillRunsLimitTieByteOrder(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		assertMirrorPrefillRunsTieByteOrder(context.Background(), t, s)
+	})
+}
+
+// TestMirrorPrefillRunsLimitTieUnderLinguisticCollation repeats the tie case
+// on a postgres id column with a linguistic (ICU) collation, where "mrun_B"
+// sorts after "mrun_a": the local and CI images (alpine, musl) sort the
+// default collation like C, so only an explicit collation proves the query
+// breaks the tie in byte order and not by the column's collation.
+func TestMirrorPrefillRunsLimitTieUnderLinguisticCollation(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		if s.dl.name() == "postgres" {
+			var icu int
+			if err := s.queryRow(ctx, `select count(*) from pg_collation where collname = 'en-x-icu'`).Scan(&icu); err != nil {
+				t.Fatal(err)
+			}
+			if icu == 0 {
+				t.Skip("postgres has no en-x-icu collation")
+			}
+			if _, err := s.exec(ctx, `alter table mirror_prefill_runs alter column id type text collate "en-x-icu"`); err != nil {
+				t.Fatal(err)
+			}
+			var linguistic bool
+			if err := s.queryRow(ctx, `select 'mrun_B' collate "en-x-icu" > 'mrun_a'`).Scan(&linguistic); err != nil || !linguistic {
+				t.Fatalf("en-x-icu must sort mrun_B after mrun_a for this test to discriminate: %v, %v", linguistic, err)
+			}
+		}
+		assertMirrorPrefillRunsTieByteOrder(ctx, t, s)
+	})
+}
+
 func TestConformanceMirrorCacheDeletes(t *testing.T) {
 	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
 		ctx := context.Background()
@@ -518,6 +576,12 @@ func TestConformanceMirrorCacheDeletes(t *testing.T) {
 		bad.ID, bad.ServerID = "mdel_3", "srv_nope"
 		if err := s.CreateMirrorCacheDelete(ctx, bad); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("unknown server = %v, want ErrNotFound", err)
+		}
+		// A taken id on an unknown server: the server check wins in every
+		// driver.
+		bad.ID = d1.ID
+		if err := s.CreateMirrorCacheDelete(ctx, bad); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("taken id on an unknown server = %v, want ErrNotFound", err)
 		}
 		if list, _ := s.ActiveMirrorCacheDeletes(ctx); !reflect.DeepEqual(list, []routing.MirrorCacheDelete{d1, d2}) {
 			t.Fatalf("active (oldest first) = %+v", list)

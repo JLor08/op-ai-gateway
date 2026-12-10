@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"op-ai-gateway/internal/routing"
 	"reflect"
 	"strings"
 	"testing"
@@ -77,6 +78,87 @@ func TestMigration133StorageMirror(t *testing.T) {
 		c, ok, err := s.TransferCapabilities(ctx, "srv_m133")
 		if err != nil || !ok || c.StorageJSON != `{"s":1}` || c.InstallJSON != `{"i":1}` || c.MirrorJSON != "" || c.MirrorClientJSON != "" {
 			t.Fatalf("existing capabilities = %+v, %v, %v", c, ok, err)
+		}
+	})
+}
+
+// TestMigration133CascadeClauses pins the cascade clauses no store reader can
+// observe, by counting the child rows directly on both dialects:
+//
+//   - storage_mirror_sources with its server (the reader sees served sources
+//     only through the settings row, which cascades too);
+//   - mirror_profile_sources and mirror_prefill_entries with their profile;
+//   - mirror_prefill_results and mirror_prefill_fills with their run (no
+//     store method deletes a run, so the clause is exercised by a raw delete).
+func TestMigration133CascadeClauses(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		count := func(table, col, val string) int {
+			t.Helper()
+			var n int
+			if err := s.queryRow(ctx, `select count(*) from `+table+` where `+col+` = ?`, val).Scan(&n); err != nil {
+				t.Fatalf("count %s: %v", table, err)
+			}
+			return n
+		}
+		storageTestServer(ctx, t, s, "srv_cc", now)
+		if err := s.PutStorageMirrorSettings(ctx, routing.StorageMirrorSettings{
+			ServerID: "srv_cc", Retention: routing.MirrorRetentionKeep, UpdatedAt: now,
+			Sources: []routing.StorageMirrorSource{{SourceID: "msrc_a", Priority: 1}, {SourceID: "msrc_b", Priority: 2}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CreateMirrorProfile(ctx, routing.MirrorProfile{
+			ID: "mprof_cc", Name: "cc", CreatedAt: now, UpdatedAt: now,
+			Sources: []routing.MirrorProfileSource{{SourceID: "msrc_a", Primary: true}},
+			Prefill: []routing.MirrorPrefillEntry{{Type: "pypi", Spec: "torch"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CreateMirrorPrefillRun(ctx, routing.MirrorPrefillRun{
+			ID: "mrun_cc", ProfileID: "mprof_cc", ResolverServerID: "srv_cc", State: routing.MirrorPrefillFilling,
+			TriggerKind: routing.MirrorPrefillTriggerManual, CreatedAt: now,
+			Results: []routing.MirrorPrefillResult{{Position: 0, State: "done"}},
+			Fills:   []routing.MirrorPrefillFill{{ServerID: "srv_x", SourceName: "pypi", State: "queued"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		before := map[string]int{
+			"storage_mirror_sources": count("storage_mirror_sources", "server_id", "srv_cc"),
+			"mirror_profile_sources": count("mirror_profile_sources", "profile_id", "mprof_cc"),
+			"mirror_prefill_entries": count("mirror_prefill_entries", "profile_id", "mprof_cc"),
+			"mirror_prefill_results": count("mirror_prefill_results", "run_id", "mrun_cc"),
+			"mirror_prefill_fills":   count("mirror_prefill_fills", "run_id", "mrun_cc"),
+		}
+		if !reflect.DeepEqual(before, map[string]int{
+			"storage_mirror_sources": 2, "mirror_profile_sources": 1, "mirror_prefill_entries": 1,
+			"mirror_prefill_results": 1, "mirror_prefill_fills": 1,
+		}) {
+			t.Fatalf("child rows before the deletes = %v", before)
+		}
+
+		if err := s.DeleteAIServer(ctx, "srv_cc"); err != nil {
+			t.Fatal(err)
+		}
+		if n := count("storage_mirror_sources", "server_id", "srv_cc"); n != 0 {
+			t.Errorf("storage_mirror_sources kept %d rows of the deleted server", n)
+		}
+		if err := s.DeleteMirrorProfile(ctx, "mprof_cc"); err != nil {
+			t.Fatal(err)
+		}
+		for _, table := range []string{"mirror_profile_sources", "mirror_prefill_entries"} {
+			if n := count(table, "profile_id", "mprof_cc"); n != 0 {
+				t.Errorf("%s kept %d rows of the deleted profile", table, n)
+			}
+		}
+		if _, err := s.exec(ctx, `delete from mirror_prefill_runs where id = ?`, "mrun_cc"); err != nil {
+			t.Fatal(err)
+		}
+		for _, table := range []string{"mirror_prefill_results", "mirror_prefill_fills"} {
+			if n := count(table, "run_id", "mrun_cc"); n != 0 {
+				t.Errorf("%s kept %d rows of the deleted run", table, n)
+			}
 		}
 	})
 }
