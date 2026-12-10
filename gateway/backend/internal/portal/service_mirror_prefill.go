@@ -31,8 +31,9 @@ import (
 // than maxMirrorPrefillPaths paths (mirror.prefill_too_large) or when it
 // makes no progress for mirrorPrefillStallAfter while queued or resolving
 // (mirror.prefill_stalled; a fill stalls alike, on its own). Entry and fill
-// failures do not fail a run: it ends done and counts them. Progress is any report that changes a run or fill (its
-// state, entry results or counts), recorded as its ProgressAt. A queued run,
+// failures do not fail a run: it ends done and counts them. Progress is any
+// report that changes a run or fill (its state, entry results or counts),
+// recorded as its ProgressAt. A queued run,
 // a fill and a cache delete start that clock when a document first carries
 // them (stampMirrorDelivery): work the document budget holds back never
 // ages, and work once delivered keeps its place in the document ahead of
@@ -42,7 +43,8 @@ import (
 // documents it changed. Eligibility is re-checked (reconcileMirrorPrefill) on
 // every mirror config write, on every report carrying a mirror part, on a
 // changed storage or mirror capability block and when a server's
-// mirror_serve declaration flips or first becomes known; there is no timer.
+// mirror_serve declaration flips or first becomes known, and on the storage
+// sweeper's tick (SweepStorageJobs), so stalled work ends within a tick.
 
 // States of a fill (routing.MirrorPrefillFill.State); done and failed are
 // terminal.
