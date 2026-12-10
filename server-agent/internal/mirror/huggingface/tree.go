@@ -24,9 +24,9 @@ const (
 	// last file and the tree oid, plus a page counter: they grow with the
 	// file name and exceed a few hundred bytes for a deep path; 2048 holds
 	// both encodings of an ASCII path up to the 1024-byte request limit. A
-	// page key with such a cursor may pass
-	// the store's 1024-byte list bound: it is stored and served, but the
-	// cache browser does not list it (it is counted in matched).
+	// page key with such a cursor may pass the store's 1024-byte list bound:
+	// it is stored and served, but the cache browser does not list it (it is
+	// counted in matched).
 	maxCursor = 2048
 	maxLimit  = 1000
 )
