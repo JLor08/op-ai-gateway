@@ -172,7 +172,7 @@ func TestSetupSystemToolsWritesFilesAndState(t *testing.T) {
 	raw := readFile(t, rooted(o, statePath))
 	want := `{"version":1,"port":7490,"system_tools":true,"containers":false,"pypi":"pypi",` +
 		`"pypi_extra":["pytorch-cu128","internal"],` +
-		`"files":[{"path":"/etc/pip.conf"},{"path":"/etc/uv/uv.toml"}],"at":"2026-12-10T09:30:00Z"}`
+		`"files":[{"path":"/etc/pip.conf"},{"path":"/etc/uv/uv.toml"}],"created_dirs":["/etc/uv"],"at":"2026-12-10T09:30:00Z"}`
 	if strings.TrimSpace(string(raw)) != want {
 		t.Fatalf("state.json =\n%s\nwant\n%s", raw, want)
 	}
@@ -520,4 +520,117 @@ func TestSetupPutBackRenameFallback(t *testing.T) {
 		t.Fatalf("pip.conf = %q, want the operator's bytes", got)
 	}
 	absent(t, rooted(o, backup))
+}
+
+// TestSetupRemovesTheDirectoryItCreated: /etc/uv created by mirror-setup is
+// recorded and removed by --remove; one the operator had stays, unrecorded;
+// a created one the operator filled meanwhile stays too.
+func TestSetupRemovesTheDirectoryItCreated(t *testing.T) {
+	o := testOptions(t)
+	mustRun(t, o, "--system-tools")
+	if dirs, _ := readState(t, o)["created_dirs"].([]any); len(dirs) != 1 || dirs[0] != "/etc/uv" {
+		t.Fatalf("created_dirs = %v, want [/etc/uv]", readState(t, o)["created_dirs"])
+	}
+	mustRun(t, o, "--remove")
+	absent(t, rooted(o, "/etc/uv"))
+
+	// The operator's own /etc/uv is neither recorded nor removed.
+	if err := os.MkdirAll(rooted(o, "/etc/uv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, o, "--system-tools")
+	if _, has := readState(t, o)["created_dirs"]; has {
+		t.Fatalf("an existing /etc/uv was recorded as created: %v", readState(t, o))
+	}
+	mustRun(t, o, "--remove")
+	if fi, err := os.Stat(rooted(o, "/etc/uv")); err != nil || !fi.IsDir() {
+		t.Fatalf("the operator's /etc/uv was removed: %v", err)
+	}
+
+	// A created /etc/uv the operator put a file into stays.
+	o = testOptions(t)
+	mustRun(t, o, "--system-tools")
+	writeFile(t, rooted(o, "/etc/uv/other.toml"), []byte("x\n"), 0o644)
+	if out := mustRun(t, o, "--remove"); !strings.Contains(out, "kept /etc/uv (not empty)") {
+		t.Fatalf("output %q", out)
+	}
+	if got := readFile(t, rooted(o, "/etc/uv/other.toml")); string(got) != "x\n" {
+		t.Fatalf("other.toml = %q", got)
+	}
+}
+
+// TestSetupReadsAStateWithoutCreatedDirs: a state of an earlier run (no
+// created_dirs) still parses and restores.
+func TestSetupReadsAStateWithoutCreatedDirs(t *testing.T) {
+	o := testOptions(t)
+	mustRun(t, o, "--system-tools")
+	st := `{"version":1,"port":7480,"system_tools":true,"containers":false,"pypi":"pypi","pypi_extra":[],` +
+		`"files":[{"path":"/etc/pip.conf"},{"path":"/etc/uv/uv.toml"}],"at":"2026-12-10T09:30:00Z"}`
+	writeFile(t, rooted(o, statePath), []byte(st), 0o644)
+	mustRun(t, o, "--remove")
+	absent(t, rooted(o, pipConfPath))
+	absent(t, rooted(o, uvTomlPath))
+	absent(t, rooted(o, statePath))
+}
+
+// TestSetupRefusesAStateNamingAForeignDirectory: created_dirs may only name
+// /etc/uv.
+func TestSetupRefusesAStateNamingAForeignDirectory(t *testing.T) {
+	o := testOptions(t)
+	if err := os.MkdirAll(rooted(o, "/etc/ssl"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := `{"version":1,"port":7480,"system_tools":false,"containers":false,"pypi":"pypi","pypi_extra":[],` +
+		`"files":[],"created_dirs":["/etc/ssl"],"at":"2026-12-10T09:30:00Z"}`
+	writeFile(t, rooted(o, statePath), []byte(st), 0o644)
+	if err := Run(o, []string{"--remove"}, io.Discard); err == nil || exitCode(t, err) != 1 {
+		t.Fatalf("err = %v, want exit 1", err)
+	}
+	if _, err := os.Stat(rooted(o, "/etc/ssl")); err != nil {
+		t.Fatalf("/etc/ssl touched: %v", err)
+	}
+}
+
+// TestSetupFollowsASymlinkedUVDirectory: an operator's /etc/uv that links to
+// a directory is used as it is (not recorded as created); a link in
+// mirror-setup's own tree is refused.
+func TestSetupFollowsASymlinkedUVDirectory(t *testing.T) {
+	o := testOptions(t)
+	real := rooted(o, "/srv/uv-config")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rooted(o, "/etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, rooted(o, "/etc/uv")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	mustRun(t, o, "--system-tools")
+	if got := readFile(t, filepath.Join(real, "uv.toml")); !clientcfg.Managed(got) {
+		t.Fatalf("uv.toml in the link target = %q", got)
+	}
+	if _, has := readState(t, o)["created_dirs"]; has {
+		t.Fatal("the linked /etc/uv was recorded as created")
+	}
+	mustRun(t, o, "--remove")
+	if fi, err := os.Lstat(rooted(o, "/etc/uv")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the /etc/uv link did not stay: %v %v", fi, err)
+	}
+
+	o = testOptions(t)
+	elsewhere := rooted(o, "/srv/mirror-state")
+	if err := os.MkdirAll(elsewhere, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rooted(o, "/etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, rooted(o, stateDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(o, nil, io.Discard); err == nil || exitCode(t, err) != 1 {
+		t.Fatalf("err = %v, want a refusal of the linked state directory", err)
+	}
+	absent(t, filepath.Join(elsewhere, "state.json"))
 }

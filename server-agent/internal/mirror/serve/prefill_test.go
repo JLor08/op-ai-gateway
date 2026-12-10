@@ -116,7 +116,8 @@ func TestCloseWaitsForAPrefillInFlight(t *testing.T) {
 	}
 	m.Prefill[0].RunID = "pre-2"
 	e.s.Apply(docOf(m))
-	if r := e.s.Report(); r.Mirror != nil && len(r.Mirror.Prefill) > 1 {
-		t.Fatalf("an Apply after Close started a run: %+v", r.Mirror.Prefill)
+	r := e.s.Report()
+	if r.Mirror == nil || len(r.Mirror.Prefill) != 1 || r.Mirror.Prefill[0].RunID != "pre-1" {
+		t.Fatalf("after an Apply past Close the report holds %+v, want only the closed run pre-1", r.Mirror)
 	}
 }

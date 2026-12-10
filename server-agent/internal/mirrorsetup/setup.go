@@ -41,6 +41,10 @@ const (
 // managedPaths are the only files a state may name (in write order).
 var managedPaths = []string{pipConfPath, uvTomlPath}
 
+// trackedDirs are the system directories whose creation a state records
+// (and the only ones it may name): /etc itself is never mirror-setup's.
+var trackedDirs = []string{path.Dir(uvTomlPath)}
+
 const (
 	stateVersion = 1
 	defaultPort  = 7480
@@ -140,7 +144,11 @@ type state struct {
 	PyPI        string      `json:"pypi"`
 	PyPIExtra   []string    `json:"pypi_extra"`
 	Files       []fileEntry `json:"files"`
-	At          string      `json:"at"`
+	// CreatedDirs are the system directories mirror-setup created for its
+	// files (only /etc/uv), removed again when empty on restore. Absent in
+	// states of earlier runs.
+	CreatedDirs []string `json:"created_dirs,omitempty"`
+	At          string   `json:"at"`
 }
 
 // fileEntry is one file mirror-setup wrote and, when the operator had one
@@ -181,7 +189,7 @@ func Run(o Options, args []string, stdout io.Writer) error {
 	// Backups may carry index tokens: the directory is root-only on every
 	// run, whatever happened to it in between.
 	if s.exists(backupDir) {
-		if err := s.ensureDir(backupDir, backupDirMode, true); err != nil {
+		if _, err := s.ensureDir(backupDir, backupDirMode, true); err != nil {
 			return opErr("secure the backup directory", err)
 		}
 	}
@@ -303,6 +311,11 @@ func (s *setup) readState() (*state, error) {
 			return nil, failErr("mirror-setup: " + statePath + " names a file mirror-setup does not manage; move it away to start over")
 		}
 	}
+	for _, d := range st.CreatedDirs {
+		if !slices.Contains(trackedDirs, d) {
+			return nil, failErr("mirror-setup: " + statePath + " names a directory mirror-setup does not manage; move it away to start over")
+		}
+	}
 	return &st, nil
 }
 
@@ -337,6 +350,7 @@ func (s *setup) restore(prev *state) error {
 		}
 	}
 	if len(errs) == 0 {
+		s.removeCreatedDirs(prev.CreatedDirs)
 		return nil
 	}
 	prev.Files = left
@@ -344,6 +358,19 @@ func (s *setup) restore(prev *state) error {
 		errs = append(errs, err)
 	}
 	return opErr("restore the previous setup", errors.Join(errs...))
+}
+
+// removeCreatedDirs removes the directories a run created, each only when
+// empty (a file the operator put there keeps it, and it is no longer
+// tracked).
+func (s *setup) removeCreatedDirs(dirs []string) {
+	for _, d := range dirs {
+		if err := os.Remove(s.abs(d)); err == nil {
+			s.say("removed %s", d)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			s.say("kept %s (not empty)", d)
+		}
+	}
 }
 
 func (s *setup) restoreFile(e fileEntry) error {
@@ -378,8 +405,9 @@ var linkFile = os.Link
 // never replacing a file that appeared there meanwhile: a link backup is
 // recreated (os.Symlink fails on an existing path), a file is hard-linked
 // back; then the backup name goes. Where hard links are not supported it
-// falls back to a rename after a last check. The bytes, mode and owner are
-// the backup's own.
+// falls back to a rename after a last check. A file keeps the backup's
+// bytes, mode and owner (it is the same inode); a recreated link gets the
+// backup link's owner back (lchownAs, unix).
 func (s *setup) putBack(e fileEntry) error {
 	bk, dst := s.abs(e.Backup), s.abs(e.Path)
 	fi, err := os.Lstat(bk)
@@ -395,8 +423,13 @@ func (s *setup) putBack(e fileEntry) error {
 		if err != nil {
 			return err
 		}
-		err = os.Symlink(target, dst)
-		return s.afterPutBack(e, bk, err)
+		if err := os.Symlink(target, dst); err != nil {
+			return s.afterPutBack(e, bk, err)
+		}
+		if err := lchownAs(dst, fi); err != nil {
+			s.say("warning: restored link %s is owned by root, not by its original owner: %v", e.Path, err)
+		}
+		return s.afterPutBack(e, bk, nil)
 	}
 	err = linkFile(bk, dst)
 	if err != nil && !errors.Is(err, os.ErrExist) {
@@ -504,9 +537,16 @@ func (s *setup) writeManaged(st *state, hostPath string, content []byte) error {
 	default:
 		return errors.New("not a regular file")
 	}
-	if err := s.ensureDir(path.Dir(hostPath), systemDirMode, false); err != nil {
+	created, err := s.ensureDir(path.Dir(hostPath), systemDirMode, false)
+	if err != nil {
 		return err
 	}
+	for _, d := range created {
+		if slices.Contains(trackedDirs, d) && !slices.Contains(st.CreatedDirs, d) {
+			st.CreatedDirs = append(st.CreatedDirs, d)
+		}
+	}
+	s.warnUnsearchable(hostPath)
 	st.Files = append(st.Files, e)
 	drop := func() { st.Files = st.Files[:len(st.Files)-1] }
 	if err := s.writeState(st, false); err != nil {
@@ -535,10 +575,10 @@ func (s *setup) writeManaged(st *state, hostPath string, content []byte) error {
 // directory, or a numbered one while an earlier backup of it is kept. It
 // creates the directory (root-only, 0700).
 func (s *setup) backupName(hostPath string) (string, error) {
-	if err := s.ensureDir(stateDir, stateDirMode, true); err != nil {
+	if _, err := s.ensureDir(stateDir, stateDirMode, true); err != nil {
 		return "", err
 	}
-	if err := s.ensureDir(backupDir, backupDirMode, true); err != nil {
+	if _, err := s.ensureDir(backupDir, backupDirMode, true); err != nil {
 		return "", err
 	}
 	base := path.Base(hostPath)
@@ -557,35 +597,60 @@ func (s *setup) backupName(hostPath string) (string, error) {
 // ensureDir creates the missing directories of hostDir below Root, each
 // chmodded to mode afterwards, so root's umask (027, 077) cannot leave a
 // directory others must read (the agent reads the state, every user's pip
-// and uv read /etc/uv) unreadable. With own the last directory is
-// mirror-setup's own and gets mode even when it exists already; a directory
-// the operator made is otherwise left as it is.
-func (s *setup) ensureDir(hostDir string, mode os.FileMode, own bool) error {
-	cur := s.o.Root
+// and uv read /etc/uv) unreadable, and returns the host paths it created.
+// With own the last directory is mirror-setup's own and gets mode even when
+// it exists already; a directory the operator made is otherwise left as it
+// is. Inside mirror-setup's own tree (/etc/op-ai-mirror) a symlink is
+// refused; elsewhere (/etc, /etc/uv) a symlink to a directory is the
+// operator's layout and is followed.
+func (s *setup) ensureDir(hostDir string, mode os.FileMode, own bool) ([]string, error) {
+	var created []string
+	cur, host := s.o.Root, ""
 	parts := strings.Split(strings.Trim(hostDir, "/"), "/")
 	for i, part := range parts {
 		if part == "" {
 			continue
 		}
-		cur = filepath.Join(cur, part)
+		cur, host = filepath.Join(cur, part), host+"/"+part
+		ownTree := host == stateDir || strings.HasPrefix(host, stateDir+"/")
 		fi, err := os.Lstat(cur)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			if err := os.Mkdir(cur, mode); err != nil && !errors.Is(err, os.ErrExist) {
-				return err
+			if err := os.Mkdir(cur, mode); err != nil {
+				return created, err
 			}
+			created = append(created, host)
 		case err != nil:
-			return err
+			return created, err
+		case fi.Mode()&os.ModeSymlink != 0 && !ownTree:
+			if target, err := os.Stat(cur); err != nil || !target.IsDir() {
+				return created, errors.New("not a directory: " + host)
+			}
+			continue
 		case !fi.IsDir():
-			return errors.New("not a directory: " + hostDir)
+			return created, errors.New("not a directory: " + host)
 		case !own || i != len(parts)-1:
 			continue
 		}
 		if err := os.Chmod(cur, mode); err != nil {
-			return err
+			return created, err
 		}
 	}
-	return nil
+	return created, nil
+}
+
+// warnUnsearchable warns when a directory above the system file at hostPath
+// (below Root) is not searchable by other users: non-root pip and uv cannot
+// read the file then. The operator's directory mode is not changed.
+func (s *setup) warnUnsearchable(hostPath string) {
+	cur, host := s.o.Root, ""
+	for _, part := range strings.Split(strings.Trim(path.Dir(hostPath), "/"), "/") {
+		cur, host = filepath.Join(cur, part), host+"/"+part
+		if fi, err := os.Stat(cur); err == nil && fi.Mode().Perm()&0o001 == 0 {
+			s.say("warning: %s is not searchable by other users; non-root pip and uv cannot read %s", host, hostPath)
+			return
+		}
+	}
 }
 
 // testHookWriteState runs first in writeState (final: the run's last state
@@ -606,7 +671,7 @@ func (s *setup) writeState(st *state, final bool) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	if err := s.ensureDir(stateDir, stateDirMode, true); err != nil {
+	if _, err := s.ensureDir(stateDir, stateDirMode, true); err != nil {
 		return err
 	}
 	dir := s.abs(stateDir)

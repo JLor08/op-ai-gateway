@@ -7,6 +7,7 @@ package mirrorsetup
 
 import (
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -56,5 +57,56 @@ func TestSetupDirectoryModesIgnoreTheUmask(t *testing.T) {
 		if got := fi.Mode().Perm(); got != mode {
 			t.Errorf("after a rerun %s mode = %v, want %v", p, got, mode)
 		}
+	}
+}
+
+// TestSetupWarnsAboutAnUnsearchableUVDirectory: an operator's /etc/uv that
+// others cannot search is reported and left as it is.
+func TestSetupWarnsAboutAnUnsearchableUVDirectory(t *testing.T) {
+	o := testOptions(t)
+	if err := os.MkdirAll(rooted(o, "/etc/uv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(rooted(o, "/etc/uv"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out := mustRun(t, o, "--system-tools")
+	if !strings.Contains(out, "warning: /etc/uv is not searchable by other users; non-root pip and uv cannot read /etc/uv/uv.toml") {
+		t.Fatalf("output %q, want the warning", out)
+	}
+	if strings.Contains(out, "warning: /etc ") {
+		t.Fatalf("output %q warns about /etc", out)
+	}
+	fi, err := os.Stat(rooted(o, "/etc/uv"))
+	if err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("/etc/uv mode %v (%v), want 0700 unchanged", fi.Mode().Perm(), err)
+	}
+}
+
+// TestSetupRestoredLinkKeepsItsOwner: a link backup comes back with the
+// original link's owner (lchownAs).
+func TestSetupRestoredLinkKeepsItsOwner(t *testing.T) {
+	o := testOptions(t)
+	target := rooted(o, "/opt/conf/pip.conf")
+	writeFile(t, target, []byte("[global]\n"), 0o644)
+	if err := os.MkdirAll(rooted(o, "/etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, rooted(o, pipConfPath)); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(rooted(o, pipConfPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, o, "--system-tools")
+	out := mustRun(t, o, "--remove")
+	after, err := os.Lstat(rooted(o, pipConfPath))
+	if err != nil || after.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("restored pip.conf is not a link: %v", err)
+	}
+	b, a := before.Sys().(*syscall.Stat_t), after.Sys().(*syscall.Stat_t)
+	if a.Uid != b.Uid || a.Gid != b.Gid || strings.Contains(out, "warning") {
+		t.Fatalf("restored link owner %d:%d, want %d:%d (output %q)", a.Uid, a.Gid, b.Uid, b.Gid, out)
 	}
 }
