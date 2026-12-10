@@ -138,6 +138,48 @@ function editOf(m: StorageMirror): Edit {
   };
 }
 
+// requestOf is the PUT body of an edit: the cap is the edited GiB figure, or
+// the stored bytes while it was not touched.
+function requestOf(edit: Edit): StorageMirrorRequest {
+  return {
+    internet: edit.internet,
+    retention: edit.retention,
+    max_bytes: edit.maxEdited
+      ? Math.max(0, Math.round((Number(edit.maxGiB) || 0) * GIB))
+      : edit.maxBytes,
+    sources: edit.sources.map((s) => ({
+      source_id: s.sourceId,
+      priority: Number.parseInt(s.priority, 10) || 0,
+      credential_env: s.credentialEnv.trim(),
+    })),
+  };
+}
+
+// useMirrorList loads a list while enabled; a failure empties it and shows
+// the load error.
+function useMirrorList<T>(
+  enabled: boolean,
+  fetchList: () => Promise<T[]>,
+  setList: (list: T[]) => void,
+  setListError: (message: string) => void,
+  t: Translation,
+) {
+  useEffect(() => {
+    if (!enabled) return;
+    let live = true;
+    fetchList()
+      .then((list) => live && setList(list))
+      .catch((err) => {
+        if (!live) return;
+        setList([]);
+        setListError(t.mirrorListLoadFailed(formatPortalError(err, t)));
+      });
+    return () => {
+      live = false;
+    };
+  }, [enabled, fetchList, setList, setListError, t]);
+}
+
 export function StorageMirrorSection({
   t,
   api,
@@ -175,53 +217,16 @@ export function StorageMirrorSection({
   }, [load]);
 
   const canManage = mirror?.can_manage ?? false;
+  const fetchProfiles = useCallback(() => api.listMirrorProfiles(), [api]);
+  const fetchSources = useCallback(() => api.listMirrorSources(), [api]);
   // Storage managers read the profiles (to start their prefill runs); the
   // admin's editor also needs every source.
-  useEffect(() => {
-    if (!canManage) return;
-    let live = true;
-    api
-      .listMirrorProfiles()
-      .then((list) => live && setProfiles(list))
-      .catch((err) => {
-        if (!live) return;
-        setProfiles([]);
-        setListError(t.mirrorListLoadFailed(formatPortalError(err, t)));
-      });
-    return () => {
-      live = false;
-    };
-  }, [api, canManage, t]);
-  useEffect(() => {
-    if (!isSystemAdmin) return;
-    let live = true;
-    api
-      .listMirrorSources()
-      .then((list) => live && setAllSources(list))
-      .catch((err) => {
-        if (!live) return;
-        setAllSources([]);
-        setListError(t.mirrorListLoadFailed(formatPortalError(err, t)));
-      });
-    return () => {
-      live = false;
-    };
-  }, [api, isSystemAdmin, t]);
+  useMirrorList(canManage, fetchProfiles, setProfiles, setListError, t);
+  useMirrorList(isSystemAdmin, fetchSources, setAllSources, setListError, t);
 
   const save = async () => {
     if (!edit) return;
-    const body: StorageMirrorRequest = {
-      internet: edit.internet,
-      retention: edit.retention,
-      max_bytes: edit.maxEdited
-        ? Math.max(0, Math.round((Number(edit.maxGiB) || 0) * GIB))
-        : edit.maxBytes,
-      sources: edit.sources.map((s) => ({
-        source_id: s.sourceId,
-        priority: Number.parseInt(s.priority, 10) || 0,
-        credential_env: s.credentialEnv.trim(),
-      })),
-    };
+    const body = requestOf(edit);
     setBusy(true);
     try {
       setMirror(await api.putStorageMirror(server.id, body));
@@ -260,10 +265,8 @@ export function StorageMirrorSection({
 
   const agent = mirror.agent;
   const localOff = agent.reported && !agent.local_internet;
-  const servedIds = mirror.sources.map((s) => s.source_id);
-  const prefillProfiles = profiles.filter((p) =>
-    p.sources.some((s) => servedIds.includes(s.source_id)),
-  );
+  const servedIds = new Set(mirror.sources.map((s) => s.source_id));
+  const prefillProfiles = profiles.filter((p) => p.sources.some((s) => servedIds.has(s.source_id)));
   const rows = usageRows(mirror);
   // The agent's total counts a blob shared by two sources once, as the cap
   // does; the per-source rows count it per source.

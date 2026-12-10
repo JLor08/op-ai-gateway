@@ -18,7 +18,7 @@ export const pypiType: MirrorType = {
       required: true,
       enum: ['linux-x86_64', 'linux-aarch64'],
     },
-    { name: 'python_version', kind: 'pattern', required: true, pattern: '3\\.[0-9]{1,2}' },
+    { name: 'python_version', kind: 'pattern', required: true, pattern: String.raw`3\.[0-9]{1,2}` },
     { name: 'manylinux', kind: 'enum', required: false, enum: ['2_17', '2_28'], default: '2_28' },
   ],
   presets: [

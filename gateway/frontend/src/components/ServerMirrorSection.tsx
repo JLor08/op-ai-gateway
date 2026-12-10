@@ -49,6 +49,12 @@ export function containerEnv(m: ServerMirror): string[] {
   return m.client?.container_env ?? [];
 }
 
+// keyHeldLabel is the key-held chip text: unknown until the agent reported.
+function keyHeldLabel(client: ServerMirror['client'], t: Translation): string {
+  if (!client) return t.mirrorStateUnknown;
+  return client.key_held ? t.mirrorYes : t.mirrorNo;
+}
+
 export function ServerMirrorSection({
   t,
   api,
@@ -216,7 +222,7 @@ export function ServerMirrorSection({
           <Typography variant="body2">{t.mirrorServerKeyHeld}:</Typography>
           <StatusChip
             status={client?.key_held ? 'active' : 'standby'}
-            label={client ? (client.key_held ? t.mirrorYes : t.mirrorNo) : t.mirrorStateUnknown}
+            label={keyHeldLabel(client, t)}
           />
           {mirror.key_created_at && (
             <Typography variant="body2" color="text.secondary">

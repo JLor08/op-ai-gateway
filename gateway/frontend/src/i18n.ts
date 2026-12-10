@@ -5514,8 +5514,10 @@ const de = {
   mirrorCacheDeletePrefix: 'Präfix (optional)',
   mirrorCacheDeletePrefixHelp:
     'Leer: die ganze Quelle. Schlüssel beginnen mit files/<projekt>/ oder simple/<projekt>/, z. B. files/vllm/',
-  mirrorCacheDeleteStatus: (a: string, b: string, c: string) =>
-    `Löschen in ${a}${b ? ` unter ${b}` : ``}: ${c}`,
+  mirrorCacheDeleteStatus: (a: string, b: string, c: string) => {
+    const below = b ? ` unter ${b}` : '';
+    return `Löschen in ${a}${below}: ${c}`;
+  },
   mirrorServerTitle: (a: string) => `Mirror für ${a}`,
   mirrorServerNotDeclared:
     'Der Agent dieses Servers meldet die Funktion mirror_client nicht (mirror_client in der Agent-Konfiguration einschalten).',
@@ -5541,7 +5543,10 @@ const de = {
   mirrorServerSetup: 'System-Einrichtung',
   mirrorServerSetupOptions: 'Erfasste Einrichtung',
   mirrorServerSetupOutdated: 'Passt nicht mehr zum Profil: den Einrichtungsbefehl erneut ausführen',
-  mirrorServerSetupRecorded: (a: number, b: string) => `Port ${a}${b ? `, ${b}` : ``}`,
+  mirrorServerSetupRecorded: (a: number, b: string) => {
+    const rest = b ? `, ${b}` : '';
+    return `Port ${a}${rest}`;
+  },
   mirrorServerSetupSystemTools: 'Systemwerkzeuge',
   mirrorServerSetupContainers: 'Container',
   mirrorServerSetupCommands: 'Einrichtungsbefehl',
@@ -10508,8 +10513,10 @@ const en: PortalMessages = {
   mirrorCacheDeletePrefix: 'Prefix (optional)',
   mirrorCacheDeletePrefixHelp:
     'Empty: the whole source. Keys start with files/<project>/ or simple/<project>/, e.g. files/vllm/',
-  mirrorCacheDeleteStatus: (a: string, b: string, c: string) =>
-    `Delete in ${a}${b ? ` below ${b}` : ``}: ${c}`,
+  mirrorCacheDeleteStatus: (a: string, b: string, c: string) => {
+    const below = b ? ` below ${b}` : '';
+    return `Delete in ${a}${below}: ${c}`;
+  },
   mirrorServerTitle: (a: string) => `Mirror for ${a}`,
   mirrorServerNotDeclared:
     "This server's agent does not declare mirror_client (turn on mirror_client in the agent config).",
@@ -10535,7 +10542,10 @@ const en: PortalMessages = {
   mirrorServerSetup: 'System setup',
   mirrorServerSetupOptions: 'Recorded setup',
   mirrorServerSetupOutdated: 'No longer matches the profile: run the setup command again',
-  mirrorServerSetupRecorded: (a: number, b: string) => `port ${a}${b ? `, ${b}` : ``}`,
+  mirrorServerSetupRecorded: (a: number, b: string) => {
+    const rest = b ? `, ${b}` : '';
+    return `port ${a}${rest}`;
+  },
   mirrorServerSetupSystemTools: 'system tools',
   mirrorServerSetupContainers: 'containers',
   mirrorServerSetupCommands: 'Setup command',
