@@ -38,7 +38,55 @@ const (
 // A server needs no rule to itself. A rule needs both ends mesh-ready and a
 // port for S. Grants are deduplicated and sorted so the policy is stable.
 func desiredMirrorRules(st mirrorState, servers map[string]routing.AIServer, serving map[string][]mirrorServing, ports map[string]int, clientOK func(serverID string) bool) map[string][]storageRule {
-	served := map[string]map[string]bool{} // storage server id -> source ids
+	plan := &mirrorRulePlan{
+		st: st, servers: servers, served: servedMirrorSources(serving), clientOK: clientOK,
+		out: map[string][]storageRule{},
+	}
+	for sid, sources := range plan.served {
+		dst, ok := servers[sid]
+		port := ports[sid]
+		if !ok || port <= 0 || port > 65535 || !netbirdMeshReady(dst) {
+			continue
+		}
+		plan.addInto(dst, port, sources)
+	}
+	for id := range plan.out {
+		sortStorageRules(plan.out[id])
+	}
+	return plan.out
+}
+
+// mirrorRulePlan accumulates the rules of desiredMirrorRules.
+type mirrorRulePlan struct {
+	st       mirrorState
+	servers  map[string]routing.AIServer
+	served   map[string]map[string]bool // storage server id -> source ids
+	clientOK func(serverID string) bool
+	out      map[string][]storageRule // by destination server id
+}
+
+// addInto adds the rules into storage server dst (listening on port, serving
+// sources) from every server that reaches it.
+func (p *mirrorRulePlan) addInto(dst routing.AIServer, port int, sources map[string]bool) {
+	for _, id := range p.st.identities {
+		if id.ServerID == dst.ID {
+			continue
+		}
+		src, ok := p.servers[id.ServerID]
+		if !ok || !netbirdMeshReady(src) || !mirrorIdentityReaches(p.st, id, src, sources, p.served, p.clientOK) {
+			continue
+		}
+		r := storageRule{SourceGroupID: src.NetbirdGroupID, DestGroupID: dst.NetbirdGroupID, Port: strconv.Itoa(port)}
+		if !slices.Contains(p.out[dst.ID], r) {
+			p.out[dst.ID] = append(p.out[dst.ID], r)
+		}
+	}
+}
+
+// servedMirrorSources maps each storage server id to the ids of the sources
+// it serves.
+func servedMirrorSources(serving map[string][]mirrorServing) map[string]map[string]bool {
+	served := map[string]map[string]bool{}
 	for sourceID, list := range serving {
 		for _, sv := range list {
 			if served[sv.srv.ID] == nil {
@@ -47,44 +95,23 @@ func desiredMirrorRules(st mirrorState, servers map[string]routing.AIServer, ser
 			served[sv.srv.ID][sourceID] = true
 		}
 	}
-	out := map[string][]storageRule{}
-	add := func(dst, src routing.AIServer, port int) {
-		r := storageRule{SourceGroupID: src.NetbirdGroupID, DestGroupID: dst.NetbirdGroupID, Port: strconv.Itoa(port)}
-		if !slices.Contains(out[dst.ID], r) {
-			out[dst.ID] = append(out[dst.ID], r)
-		}
+	return served
+}
+
+// mirrorIdentityReaches reports whether the server src, holding identity id,
+// is reached from a storage server serving sources: an ai server whose
+// profile holds one of them and that may carry mirror_client, or another
+// storage server that serves any source (served).
+func mirrorIdentityReaches(st mirrorState, id routing.MirrorIdentity, src routing.AIServer, sources map[string]bool, served map[string]map[string]bool, clientOK func(serverID string) bool) bool {
+	switch id.Kind {
+	case routing.MirrorIdentityAI:
+		prof, ok := st.profile(id.ProfileID)
+		return ok && src.HasRole(routing.ServerRoleAI) && clientOK(src.ID) &&
+			slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return sources[ps.SourceID] })
+	case routing.MirrorIdentityStorage:
+		return len(served[src.ID]) > 0
 	}
-	for sid, sources := range served {
-		dst, ok := servers[sid]
-		port := ports[sid]
-		if !ok || port <= 0 || port > 65535 || !netbirdMeshReady(dst) {
-			continue
-		}
-		for _, id := range st.identities {
-			if id.ServerID == sid {
-				continue
-			}
-			src, ok := servers[id.ServerID]
-			if !ok || !netbirdMeshReady(src) {
-				continue
-			}
-			switch id.Kind {
-			case routing.MirrorIdentityAI:
-				prof, ok := st.profile(id.ProfileID)
-				if ok && src.HasRole(routing.ServerRoleAI) && clientOK(src.ID) && slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return sources[ps.SourceID] }) {
-					add(dst, src, port)
-				}
-			case routing.MirrorIdentityStorage:
-				if len(served[src.ID]) > 0 {
-					add(dst, src, port)
-				}
-			}
-		}
-	}
-	for id := range out {
-		sortStorageRules(out[id])
-	}
-	return out
+	return false
 }
 
 // mirrorFamily is the "op-gw-mirror-<id>" policy family.

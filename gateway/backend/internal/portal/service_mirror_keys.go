@@ -53,34 +53,50 @@ func (s *Service) RotateServerMirrorKey(ctx context.Context, p auth.Token, serve
 		if err != nil {
 			return nil, err
 		}
-		var rotated []routing.MirrorIdentity
-		now := s.clock().UTC()
-		for _, id := range st.identities {
-			if id.ServerID != srv.ID {
-				continue
-			}
-			sealed, err := s.newMirrorKey()
-			if err != nil {
-				return nil, err
-			}
-			id.KeySealed, id.KeyCreatedAt, id.UpdatedAt = sealed, now, now
-			rotated = append(rotated, id)
+		rotated, err := s.rotatedMirrorIdentities(st, srv.ID)
+		if err != nil {
+			return nil, err
 		}
 		if len(rotated) == 0 {
 			return nil, ErrMirrorNotFound
 		}
-		for i, id := range rotated {
-			if err := s.routes.PutMirrorIdentity(ctx, id); err != nil {
-				err = mirrorStoreErr(err)
-				if i > 0 {
-					// An earlier key is already rotated.
-					return []string{srv.ID}, partialMirrorWrite(err)
-				}
-				return nil, err
-			}
-		}
-		return []string{srv.ID}, nil
+		return s.putRotatedMirrorIdentities(ctx, srv.ID, rotated)
 	})
+}
+
+// putRotatedMirrorIdentities stores the rotated identities and returns the
+// server to publish. A failure after the first store is a partial write.
+func (s *Service) putRotatedMirrorIdentities(ctx context.Context, serverID string, rotated []routing.MirrorIdentity) ([]string, error) {
+	for i, id := range rotated {
+		if err := s.routes.PutMirrorIdentity(ctx, id); err != nil {
+			err = mirrorStoreErr(err)
+			if i > 0 {
+				// An earlier key is already rotated.
+				return []string{serverID}, partialMirrorWrite(err)
+			}
+			return nil, err
+		}
+	}
+	return []string{serverID}, nil
+}
+
+// rotatedMirrorIdentities returns the identities of server serverID, each
+// with a fresh sealed key.
+func (s *Service) rotatedMirrorIdentities(st mirrorState, serverID string) ([]routing.MirrorIdentity, error) {
+	var rotated []routing.MirrorIdentity
+	now := s.clock().UTC()
+	for _, id := range st.identities {
+		if id.ServerID != serverID {
+			continue
+		}
+		sealed, err := s.newMirrorKey()
+		if err != nil {
+			return nil, err
+		}
+		id.KeySealed, id.KeyCreatedAt, id.UpdatedAt = sealed, now, now
+		rotated = append(rotated, id)
+	}
+	return rotated, nil
 }
 
 // mirrorSetupCommands builds the one-time system setup command of each

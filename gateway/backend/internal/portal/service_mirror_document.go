@@ -209,19 +209,8 @@ func (s *Service) mirrorServeSection(ctx context.Context, srv routing.AIServer, 
 	if ok {
 		sec.Internet, sec.Retention = set.Internet, AgentMirrorRetentionDTO{Mode: set.Retention, MaxBytes: set.MaxBytes}
 	}
-	served := make([]routing.MirrorSource, 0, len(set.Sources))
-	for _, ss := range set.Sources {
-		src, ok := in.st.byID[ss.SourceID]
-		cfg, servable := in.configs[ss.SourceID]
-		if !ok || !servable {
-			continue
-		}
-		served = append(served, src)
-		sec.Sources = append(sec.Sources, AgentMirrorSourceSpecDTO{
-			Name: src.Name, Type: src.Type, Config: cfg,
-			RedirectHosts: append([]string{}, src.RedirectHosts...), CredentialEnv: ss.CredentialEnv,
-		})
-	}
+	served, specs := mirrorServedSources(in, set)
+	sec.Sources = append(sec.Sources, specs...)
 	if err := s.addMirrorWork(ctx, sec, srv, in); err != nil {
 		return nil, err
 	}
@@ -229,31 +218,59 @@ func (s *Service) mirrorServeSection(ctx context.Context, srv routing.AIServer, 
 		return nil, nil
 	}
 	for _, id := range in.st.identities {
-		if id.ServerID == serverID && id.Kind == routing.MirrorIdentityStorage {
-			key, err := s.openMirrorKey(id)
-			if err != nil {
-				return nil, err
-			}
-			sec.PeerKey = key
-			continue
-		}
-		scope := in.keyScope(id, serverID, served)
-		if len(scope) == 0 {
-			continue
-		}
-		key, err := s.openMirrorKey(id)
-		if err != nil {
+		if err := s.addMirrorKey(sec, in, id, serverID, served); err != nil {
 			return nil, err
 		}
-		if key == "" {
-			continue
-		}
-		sum := sha256.Sum256([]byte(key))
-		sec.Keys = append(sec.Keys, AgentMirrorKeyGrantDTO{
-			KeySHA256: hex.EncodeToString(sum[:]), Kind: id.Kind, ServerID: id.ServerID, Sources: scope,
-		})
 	}
 	return sec, nil
+}
+
+// mirrorServedSources returns the sources a server serves (those of its
+// settings that exist and have a readable config) and their specs, in
+// priority order.
+func mirrorServedSources(in mirrorDocInputs, set routing.StorageMirrorSettings) ([]routing.MirrorSource, []AgentMirrorSourceSpecDTO) {
+	served := make([]routing.MirrorSource, 0, len(set.Sources))
+	specs := make([]AgentMirrorSourceSpecDTO, 0, len(set.Sources))
+	for _, ss := range set.Sources {
+		src, ok := in.st.byID[ss.SourceID]
+		cfg, servable := in.configs[ss.SourceID]
+		if !ok || !servable {
+			continue
+		}
+		served = append(served, src)
+		specs = append(specs, AgentMirrorSourceSpecDTO{
+			Name: src.Name, Type: src.Type, Config: cfg,
+			RedirectHosts: append([]string{}, src.RedirectHosts...), CredentialEnv: ss.CredentialEnv,
+		})
+	}
+	return served, specs
+}
+
+// addMirrorKey adds the grant of identity id to sec: the server's own storage
+// identity is its peer key; any other identity whose scope meets the served
+// sources gets a key grant.
+func (s *Service) addMirrorKey(sec *AgentMirrorServeSectionDTO, in mirrorDocInputs, id routing.MirrorIdentity, serverID string, served []routing.MirrorSource) error {
+	if id.ServerID == serverID && id.Kind == routing.MirrorIdentityStorage {
+		key, err := s.openMirrorKey(id)
+		if err != nil {
+			return err
+		}
+		sec.PeerKey = key
+		return nil
+	}
+	scope := in.keyScope(id, serverID, served)
+	if len(scope) == 0 {
+		return nil
+	}
+	key, err := s.openMirrorKey(id)
+	if err != nil || key == "" {
+		return err
+	}
+	sum := sha256.Sum256([]byte(key))
+	sec.Keys = append(sec.Keys, AgentMirrorKeyGrantDTO{
+		KeySHA256: hex.EncodeToString(sum[:]), Kind: id.Kind, ServerID: id.ServerID, Sources: scope,
+	})
+	return nil
 }
 
 // Bounds of the work arrays of one storage.mirror section. The counts are
@@ -297,93 +314,160 @@ func (b *mirrorWorkBudget) fits(v any) bool {
 // array, and the rest waits for a later document (each terminal report
 // frees room and publishes the document again).
 func (s *Service) addMirrorWork(ctx context.Context, sec *AgentMirrorServeSectionDTO, srv routing.AIServer, in mirrorDocInputs) error {
-	budget := &mirrorWorkBudget{left: mirrorDocWorkBytes}
-	var serving map[string][]mirrorServing
-	eps := map[string]*AgentMirrorEndpointDTO{} // by "from\x00to"
-	endpoint := func(from, to routing.AIServer) (*AgentMirrorEndpointDTO, error) {
-		k := from.ID + "\x00" + to.ID
-		if ep, ok := eps[k]; ok {
-			return ep, nil
+	w := &mirrorWorkBuilder{
+		s: s, ctx: ctx, sec: sec, srv: srv, in: in,
+		budget: mirrorWorkBudget{left: mirrorDocWorkBytes},
+		eps:    map[string]*AgentMirrorEndpointDTO{},
+	}
+	for _, delivered := range []bool{true, false} {
+		if err := w.addPrefill(delivered); err != nil {
+			return err
 		}
-		ep, err := s.mirrorEndpoint(ctx, from, to)
-		if err != nil {
-			return nil, err
+		if err := w.addFills(delivered); err != nil {
+			return err
 		}
-		eps[k] = ep
+		w.addDeletes(delivered)
+	}
+	return nil
+}
+
+// mirrorWorkBuilder carries addMirrorWork's state across its passes: the
+// shared byte budget, the endpoints resolved so far (by "from\x00to") and
+// which arrays ended because an item did not fit.
+type mirrorWorkBuilder struct {
+	s       *Service
+	ctx     context.Context
+	sec     *AgentMirrorServeSectionDTO
+	srv     routing.AIServer
+	in      mirrorDocInputs
+	budget  mirrorWorkBudget
+	serving map[string][]mirrorServing // built on the first prefill run
+	eps     map[string]*AgentMirrorEndpointDTO
+
+	prefillFull, fillsFull, deletesFull bool
+}
+
+// endpoint is the (memoized) descriptor of how to reach to from from.
+func (w *mirrorWorkBuilder) endpoint(from, to routing.AIServer) (*AgentMirrorEndpointDTO, error) {
+	k := from.ID + "\x00" + to.ID
+	if ep, ok := w.eps[k]; ok {
 		return ep, nil
 	}
-	var prefillFull, fillsFull, deletesFull bool
-	for _, delivered := range []bool{true, false} {
-		for _, run := range in.runs {
-			if prefillFull || len(sec.Prefill) >= maxMirrorDocPrefill {
-				break
-			}
-			if run.ResolverServerID != srv.ID || (run.State != routing.MirrorPrefillQueued && run.State != routing.MirrorPrefillResolving) ||
-				(run.ProgressAt != nil) != delivered {
-				continue
-			}
-			prof, ok := in.st.profile(run.ProfileID)
-			if !ok {
-				continue
-			}
-			if serving == nil {
-				serving = s.mirrorServers(in)
-			}
-			item, err := s.mirrorPrefillRunDoc(run, prof, srv, in, serving, endpoint)
-			if err != nil {
-				return err
-			}
-			if !budget.fits(item) {
-				prefillFull = true
-				break
-			}
-			sec.Prefill = append(sec.Prefill, item)
+	ep, err := w.s.mirrorEndpoint(w.ctx, from, to)
+	if err != nil {
+		return nil, err
+	}
+	w.eps[k] = ep
+	return ep, nil
+}
+
+// prefillDue reports whether run is a queued or resolving run of the
+// section's server in the given delivery pass.
+func (w *mirrorWorkBuilder) prefillDue(run routing.MirrorPrefillRun, delivered bool) bool {
+	return run.ResolverServerID == w.srv.ID &&
+		(run.State == routing.MirrorPrefillQueued || run.State == routing.MirrorPrefillResolving) &&
+		(run.ProgressAt != nil) == delivered
+}
+
+// addPrefill appends the prefill runs of one delivery pass.
+func (w *mirrorWorkBuilder) addPrefill(delivered bool) error {
+	for _, run := range w.in.runs {
+		if w.prefillFull || len(w.sec.Prefill) >= maxMirrorDocPrefill {
+			return nil
 		}
-	fills:
-		for _, run := range in.runs {
-			if run.State != routing.MirrorPrefillFilling {
-				continue
-			}
-			for _, f := range run.Fills {
-				if fillsFull || len(sec.Fills) >= maxMirrorDocFills {
-					break fills
-				}
-				if f.ServerID != srv.ID || isTerminalMirrorFill(f.State) || (f.ProgressAt != nil) != delivered {
-					continue
-				}
-				item := AgentMirrorFillDTO{RunID: run.ID, Source: f.SourceName, Paths: append([]string{}, f.Paths...), Holder: AgentMirrorEndpointDTO{ServerID: f.HolderServerID}}
-				if holder, ok := in.servers[f.HolderServerID]; ok {
-					ep, err := endpoint(holder, srv)
-					if err != nil {
-						return err
-					}
-					if ep != nil {
-						item.Holder = *ep
-					}
-				}
-				if !budget.fits(item) {
-					fillsFull = true
-					break fills
-				}
-				sec.Fills = append(sec.Fills, item)
-			}
+		if !w.prefillDue(run, delivered) {
+			continue
 		}
-		for _, d := range in.deletes {
-			if deletesFull || len(sec.CacheDeletes) >= maxMirrorDocDeletes {
-				break
-			}
-			if d.ServerID != srv.ID || (d.ProgressAt != nil) != delivered {
-				continue
-			}
-			item := AgentMirrorCacheDeleteDTO{ID: d.ID, Source: d.SourceName, Prefix: d.Prefix}
-			if !budget.fits(item) {
-				deletesFull = true
-				break
-			}
-			sec.CacheDeletes = append(sec.CacheDeletes, item)
+		prof, ok := w.in.st.profile(run.ProfileID)
+		if !ok {
+			continue
+		}
+		if w.serving == nil {
+			w.serving = w.s.mirrorServers(w.in)
+		}
+		item, err := w.s.mirrorPrefillRunDoc(run, prof, w.srv, w.in, w.serving, w.endpoint)
+		if err != nil {
+			return err
+		}
+		if !w.budget.fits(item) {
+			w.prefillFull = true
+			return nil
+		}
+		w.sec.Prefill = append(w.sec.Prefill, item)
+	}
+	return nil
+}
+
+// addFills appends the open fills of the filling runs of one delivery pass.
+func (w *mirrorWorkBuilder) addFills(delivered bool) error {
+	for _, run := range w.in.runs {
+		if run.State != routing.MirrorPrefillFilling {
+			continue
+		}
+		if done, err := w.addRunFills(run, delivered); done || err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// addRunFills appends the open fills of run for one delivery pass. done
+// reports that the array is full, which ends the pass.
+func (w *mirrorWorkBuilder) addRunFills(run routing.MirrorPrefillRun, delivered bool) (done bool, err error) {
+	for _, f := range run.Fills {
+		if w.fillsFull || len(w.sec.Fills) >= maxMirrorDocFills {
+			return true, nil
+		}
+		if f.ServerID != w.srv.ID || isTerminalMirrorFill(f.State) || (f.ProgressAt != nil) != delivered {
+			continue
+		}
+		item, err := w.fillItem(run, f)
+		if err != nil {
+			return false, err
+		}
+		if !w.budget.fits(item) {
+			w.fillsFull = true
+			return true, nil
+		}
+		w.sec.Fills = append(w.sec.Fills, item)
+	}
+	return false, nil
+}
+
+// fillItem is fill f of run as the section carries it, with how to reach its
+// holder when the holder is a known server.
+func (w *mirrorWorkBuilder) fillItem(run routing.MirrorPrefillRun, f routing.MirrorPrefillFill) (AgentMirrorFillDTO, error) {
+	item := AgentMirrorFillDTO{RunID: run.ID, Source: f.SourceName, Paths: append([]string{}, f.Paths...), Holder: AgentMirrorEndpointDTO{ServerID: f.HolderServerID}}
+	holder, ok := w.in.servers[f.HolderServerID]
+	if !ok {
+		return item, nil
+	}
+	ep, err := w.endpoint(holder, w.srv)
+	if err != nil {
+		return AgentMirrorFillDTO{}, err
+	}
+	if ep != nil {
+		item.Holder = *ep
+	}
+	return item, nil
+}
+
+// addDeletes appends the unfinished cache deletes of one delivery pass.
+func (w *mirrorWorkBuilder) addDeletes(delivered bool) {
+	for _, d := range w.in.deletes {
+		if w.deletesFull || len(w.sec.CacheDeletes) >= maxMirrorDocDeletes {
+			return
+		}
+		if d.ServerID != w.srv.ID || (d.ProgressAt != nil) != delivered {
+			continue
+		}
+		item := AgentMirrorCacheDeleteDTO{ID: d.ID, Source: d.SourceName, Prefix: d.Prefix}
+		if !w.budget.fits(item) {
+			w.deletesFull = true
+			return
+		}
+		w.sec.CacheDeletes = append(w.sec.CacheDeletes, item)
+	}
 }
 
 // mirrorPrefillRunDoc is a run as its resolver performs it: the profile's
@@ -404,18 +488,9 @@ func (s *Service) mirrorPrefillRunDoc(run routing.MirrorPrefillRun, prof routing
 		if !ok {
 			continue
 		}
-		route := AgentMirrorRouteSourceDTO{Name: src.Name, Type: src.Type, Primary: ps.Primary, Endpoints: []AgentMirrorEndpointDTO{}}
-		for _, sv := range serving[src.ID] {
-			if sv.srv.ID == resolver.ID {
-				continue
-			}
-			ep, err := endpoint(sv.srv, resolver)
-			if err != nil {
-				return AgentMirrorPrefillRunDTO{}, err
-			}
-			if ep != nil {
-				route.Endpoints = append(route.Endpoints, *ep)
-			}
+		route, err := mirrorRouteSource(src, ps.Primary, resolver, serving[src.ID], endpoint)
+		if err != nil {
+			return AgentMirrorPrefillRunDTO{}, err
 		}
 		item.Sources = append(item.Sources, route)
 	}
@@ -425,6 +500,25 @@ func (s *Service) mirrorPrefillRunDoc(run routing.MirrorPrefillRun, prof routing
 		item.Entries = append(item.Entries, AgentMirrorPrefillEntryDTO{Index: i, Type: e.Type, Spec: e.Spec})
 	}
 	return item, nil
+}
+
+// mirrorRouteSource is one profile source of a prefill run: the endpoints of
+// the other servers serving it (serving), as resolver reaches them.
+func mirrorRouteSource(src routing.MirrorSource, primary bool, resolver routing.AIServer, serving []mirrorServing, endpoint func(from, to routing.AIServer) (*AgentMirrorEndpointDTO, error)) (AgentMirrorRouteSourceDTO, error) {
+	route := AgentMirrorRouteSourceDTO{Name: src.Name, Type: src.Type, Primary: primary, Endpoints: []AgentMirrorEndpointDTO{}}
+	for _, sv := range serving {
+		if sv.srv.ID == resolver.ID {
+			continue
+		}
+		ep, err := endpoint(sv.srv, resolver)
+		if err != nil {
+			return AgentMirrorRouteSourceDTO{}, err
+		}
+		if ep != nil {
+			route.Endpoints = append(route.Endpoints, *ep)
+		}
+	}
+	return route, nil
 }
 
 // keyScope is the names of the served sources (in their order) identity id
@@ -665,26 +759,41 @@ func (s *Service) mirrorDependents(ctx context.Context, serverID string) []strin
 		slog.Debug("mirror: reading the state to notify dependents failed", "server_id", serverID, "err", err)
 		return nil
 	}
-	if set, ok := st.settingsOf(serverID); ok && len(set.Sources) > 0 {
-		for _, id := range st.identities {
-			if id.Kind != routing.MirrorIdentityAI || id.ServerID == serverID {
-				continue
-			}
-			prof, ok := st.profile(id.ProfileID)
-			if !ok {
-				continue
-			}
-			if slices.ContainsFunc(set.Sources, func(ss routing.StorageMirrorSource) bool {
-				return slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == ss.SourceID })
-			}) {
-				out[id.ServerID] = true
-			}
-		}
-	}
+	addProfileDependents(out, st, serverID)
 	runs, err := s.routes.ActiveMirrorPrefillRuns(ctx)
 	if err != nil {
 		slog.Debug("mirror: reading the prefill runs to notify dependents failed", "server_id", serverID, "err", err)
 	}
+	addFillDependents(out, runs, serverID)
+	return slices.Sorted(maps.Keys(out))
+}
+
+// addProfileDependents adds to out the AI servers whose profile holds a
+// source serverID serves.
+func addProfileDependents(out map[string]bool, st mirrorState, serverID string) {
+	set, ok := st.settingsOf(serverID)
+	if !ok || len(set.Sources) == 0 {
+		return
+	}
+	for _, id := range st.identities {
+		if id.Kind != routing.MirrorIdentityAI || id.ServerID == serverID {
+			continue
+		}
+		prof, ok := st.profile(id.ProfileID)
+		if !ok {
+			continue
+		}
+		if slices.ContainsFunc(set.Sources, func(ss routing.StorageMirrorSource) bool {
+			return slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == ss.SourceID })
+		}) {
+			out[id.ServerID] = true
+		}
+	}
+}
+
+// addFillDependents adds to out the servers with an open fill that serverID
+// holds.
+func addFillDependents(out map[string]bool, runs []routing.MirrorPrefillRun, serverID string) {
 	for _, run := range runs {
 		if run.State != routing.MirrorPrefillFilling {
 			continue
@@ -695,5 +804,4 @@ func (s *Service) mirrorDependents(ctx context.Context, serverID string) []strin
 			}
 		}
 	}
-	return slices.Sorted(maps.Keys(out))
 }

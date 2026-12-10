@@ -528,38 +528,61 @@ func validMirrorCaps(raw json.RawMessage) (agentMirrorCaps, bool) {
 	}
 	c.MaxBytes = max(c.MaxBytes, 0)
 	c.UsedBytes = max(c.UsedBytes, 0)
-	types := []portal.MirrorTypeDTO{}
-	if len(c.Types) <= maxMirrorCapsTypes {
-		seen := map[string]bool{}
-		for _, t := range c.Types {
-			if !validMirrorCapsType(t) || seen[t.Type] {
-				continue
-			}
-			seen[t.Type] = true
-			types = append(types, normalizeMirrorCapsType(t))
-		}
-	}
-	c.Types = types
-	tools := map[string]bool{}
-	if len(c.Tools) <= maxMirrorCapsTools {
-		for k, v := range c.Tools {
-			if k != "" && len(k) <= maxMirrorNameLen {
-				tools[k] = v
-			}
-		}
-	}
-	c.Tools = tools
-	usage := []portal.MirrorSourceUsage{}
-	if len(c.Usage) <= maxMirrorCapsUsage {
-		for _, u := range c.Usage {
-			if u.Source == "" || len(u.Source) > maxMirrorNameLen || u.Entries < 0 || u.Bytes < 0 || u.PrefillBytes < 0 {
-				continue
-			}
-			usage = append(usage, u)
-		}
-	}
-	c.Usage = usage
+	c.Types = sanitizeMirrorCapsTypes(c.Types)
+	c.Tools = sanitizeMirrorCapsTools(c.Tools)
+	c.Usage = keepRows(c.Usage, maxMirrorCapsUsage, validMirrorCapsUsage)
 	return c, true
+}
+
+// keepRows filters rows through keep, which may also rewrite a row. The
+// result is non-nil, and empty when rows is longer than limit.
+func keepRows[T any](rows []T, limit int, keep func(T) (T, bool)) []T {
+	out := []T{}
+	if len(rows) > limit {
+		return out
+	}
+	for _, r := range rows {
+		if r, ok := keep(r); ok {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// sanitizeMirrorCapsTypes drops the types that fail validMirrorCapsType or
+// repeat a name, and normalizes the rest; a list over maxMirrorCapsTypes is
+// dropped whole.
+func sanitizeMirrorCapsTypes(in []portal.MirrorTypeDTO) []portal.MirrorTypeDTO {
+	seen := map[string]bool{}
+	return keepRows(in, maxMirrorCapsTypes, func(t portal.MirrorTypeDTO) (portal.MirrorTypeDTO, bool) {
+		if !validMirrorCapsType(t) || seen[t.Type] {
+			return t, false
+		}
+		seen[t.Type] = true
+		return normalizeMirrorCapsType(t), true
+	})
+}
+
+// sanitizeMirrorCapsTools drops the tool keys that are empty or too long; a
+// map over maxMirrorCapsTools is dropped whole. The result is non-nil.
+func sanitizeMirrorCapsTools(in map[string]bool) map[string]bool {
+	tools := map[string]bool{}
+	if len(in) > maxMirrorCapsTools {
+		return tools
+	}
+	for k, v := range in {
+		if k != "" && len(k) <= maxMirrorNameLen {
+			tools[k] = v
+		}
+	}
+	return tools
+}
+
+// validMirrorCapsUsage keeps a usage row that has a source within bounds and
+// no negative figure.
+func validMirrorCapsUsage(u portal.MirrorSourceUsage) (portal.MirrorSourceUsage, bool) {
+	ok := u.Source != "" && len(u.Source) <= maxMirrorNameLen && u.Entries >= 0 && u.Bytes >= 0 && u.PrefillBytes >= 0
+	return u, ok
 }
 
 // validMirrorCapsType checks one type descriptor: its name, version, tool key,
@@ -654,41 +677,33 @@ func validMirrorClientCaps(raw json.RawMessage) (agentMirrorClientCaps, bool) {
 			c.BridgeAddr = ""
 		}
 	}
-	sources := []portal.MirrorSourceStatus{}
-	if len(c.Sources) <= maxMirrorClientSources {
-		for _, src := range c.Sources {
-			if src.Name != "" && len(src.Name) <= maxMirrorNameLen && len(src.State) <= maxMirrorTokenLen && len(src.ActiveServerID) <= maxMirrorTokenLen {
-				sources = append(sources, src)
-			}
-		}
-	}
-	c.Sources = sources
-	configs := []portal.MirrorConfigStatus{}
-	if len(c.Config) <= maxMirrorClientConfigs {
-		for _, cfg := range c.Config {
-			if !validMirrorClientConfig(cfg) {
-				continue
-			}
-			if cfg.Files == nil {
-				cfg.Files = []portal.MirrorConfigFile{}
-			}
-			configs = append(configs, cfg)
-		}
-	}
-	c.Config = configs
-	setups := []portal.MirrorSetupStatus{}
-	if len(c.Setup) <= maxMirrorClientSetups {
-		for _, st := range c.Setup {
-			if validMirrorClientSetup(st) {
-				setups = append(setups, st)
-			}
-		}
-	}
-	c.Setup = setups
+	c.Sources = keepRows(c.Sources, maxMirrorClientSources, validMirrorClientSource)
+	c.Config = keepRows(c.Config, maxMirrorClientConfigs, validMirrorClientConfigRow)
+	c.Setup = keepRows(c.Setup, maxMirrorClientSetups, func(st portal.MirrorSetupStatus) (portal.MirrorSetupStatus, bool) {
+		return st, validMirrorClientSetup(st)
+	})
 	if !validMirrorContainerEnv(c.ContainerEnv) {
 		c.ContainerEnv = nil
 	}
 	return c, true
+}
+
+// validMirrorClientSource keeps a source row whose strings are in bounds.
+func validMirrorClientSource(src portal.MirrorSourceStatus) (portal.MirrorSourceStatus, bool) {
+	ok := src.Name != "" && len(src.Name) <= maxMirrorNameLen && len(src.State) <= maxMirrorTokenLen && len(src.ActiveServerID) <= maxMirrorTokenLen
+	return src, ok
+}
+
+// validMirrorClientConfigRow keeps a valid config row, with a non-nil file
+// list.
+func validMirrorClientConfigRow(cfg portal.MirrorConfigStatus) (portal.MirrorConfigStatus, bool) {
+	if !validMirrorClientConfig(cfg) {
+		return cfg, false
+	}
+	if cfg.Files == nil {
+		cfg.Files = []portal.MirrorConfigFile{}
+	}
+	return cfg, true
 }
 
 // validMirrorContainerEnv checks the container environment: at most

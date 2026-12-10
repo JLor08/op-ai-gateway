@@ -86,14 +86,7 @@ func (s *Service) storageMirrorDTO(ctx context.Context, srv routing.AIServer, ca
 	}
 	if set, ok := st.settingsOf(srv.ID); ok {
 		dto.Internet, dto.Retention, dto.MaxBytes = set.Internet, set.Retention, set.MaxBytes
-		for _, ss := range set.Sources {
-			src := st.byID[ss.SourceID]
-			row := StorageMirrorSourceDTO{SourceID: ss.SourceID, Name: src.Name, Type: src.Type, Priority: ss.Priority}
-			if canManage {
-				row.CredentialEnv = ss.CredentialEnv
-			}
-			dto.Sources = append(dto.Sources, row)
-		}
+		dto.Sources = storageMirrorSourceRows(set, st, canManage)
 	}
 	if id, ok := st.identity(srv.ID, routing.MirrorIdentityStorage); ok {
 		at := id.KeyCreatedAt
@@ -105,18 +98,39 @@ func (s *Service) storageMirrorDTO(ctx context.Context, srv routing.AIServer, ca
 		return StorageMirrorDTO{}, err
 	}
 	if serve != nil {
-		dto.Agent.Reported = true
-		dto.Agent.LocalInternet, dto.Agent.LocalMaxBytes, dto.Agent.Listening = serve.Internet, serve.MaxBytes, serve.Listening
-		dto.Agent.UsedBytes, dto.Agent.SpaceExhausted = serve.UsedBytes, serve.SpaceExhausted
-		if serve.Tools != nil {
-			dto.Agent.Tools = maps.Clone(serve.Tools)
-		}
-		if serve.Usage != nil {
-			dto.Agent.Usage = slices.Clone(serve.Usage)
-		}
+		fillStorageMirrorAgent(&dto.Agent, serve)
 	}
 	dto.EffectiveInternet = dto.Internet && dto.Agent.LocalInternet
 	return dto, nil
+}
+
+// storageMirrorSourceRows lists the sources a server serves; the credential
+// env names go to a manager only.
+func storageMirrorSourceRows(set routing.StorageMirrorSettings, st mirrorState, canManage bool) []StorageMirrorSourceDTO {
+	rows := []StorageMirrorSourceDTO{}
+	for _, ss := range set.Sources {
+		src := st.byID[ss.SourceID]
+		row := StorageMirrorSourceDTO{SourceID: ss.SourceID, Name: src.Name, Type: src.Type, Priority: ss.Priority}
+		if canManage {
+			row.CredentialEnv = ss.CredentialEnv
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// fillStorageMirrorAgent copies the agent's reported mirror block into the
+// DTO's agent part.
+func fillStorageMirrorAgent(agent *StorageMirrorAgentDTO, serve *MirrorCaps) {
+	agent.Reported = true
+	agent.LocalInternet, agent.LocalMaxBytes, agent.Listening = serve.Internet, serve.MaxBytes, serve.Listening
+	agent.UsedBytes, agent.SpaceExhausted = serve.UsedBytes, serve.SpaceExhausted
+	if serve.Tools != nil {
+		agent.Tools = maps.Clone(serve.Tools)
+	}
+	if serve.Usage != nil {
+		agent.Usage = slices.Clone(serve.Usage)
+	}
 }
 
 // PutStorageMirror replaces a storage server's mirror settings and served
@@ -136,43 +150,50 @@ func (s *Service) PutStorageMirror(ctx context.Context, p auth.Token, serverID s
 		if !srv.HasRole(routing.ServerRoleStorage) {
 			return nil, ErrMirrorNotStorageServer
 		}
-		settings, err := validateStorageMirror(req, st.byID)
-		if err != nil {
-			return nil, err
-		}
-		now := s.clock().UTC()
-		settings.ServerID, settings.UpdatedAt = srv.ID, now
-		_, hasKey := st.identity(srv.ID, routing.MirrorIdentityStorage)
-		var issue *routing.MirrorIdentity
-		if len(settings.Sources) > 0 && !hasKey {
-			sealed, err := s.newMirrorKey()
-			if err != nil {
-				return nil, err
-			}
-			issue = &routing.MirrorIdentity{ServerID: srv.ID, Kind: routing.MirrorIdentityStorage, KeySealed: sealed, KeyCreatedAt: now, UpdatedAt: now}
-		}
-		if err := s.routes.PutStorageMirrorSettings(ctx, settings); err != nil {
-			return nil, mirrorStoreErr(err)
-		}
-		// The settings are stored: an identity failure from here on is a
-		// partial write.
-		extra := []string{srv.ID}
-		switch {
-		case issue != nil:
-			if err := s.routes.PutMirrorIdentity(ctx, *issue); err != nil {
-				return extra, partialMirrorWrite(mirrorStoreErr(err))
-			}
-		case len(settings.Sources) == 0 && hasKey:
-			if err := s.routes.DeleteMirrorIdentity(ctx, srv.ID, routing.MirrorIdentityStorage); err != nil && !errors.Is(err, routing.ErrMirrorNotFound) {
-				return extra, partialMirrorWrite(err)
-			}
-		}
-		return extra, nil
+		return s.putStorageMirrorLocked(ctx, st, srv, req)
 	})
 	if err != nil {
 		return StorageMirrorDTO{}, err
 	}
 	return s.storageMirrorDTO(ctx, srv, true)
+}
+
+// putStorageMirrorLocked validates and stores srv's settings, issuing or
+// deleting its storage identity key as the served sources require. It
+// returns the servers to publish.
+func (s *Service) putStorageMirrorLocked(ctx context.Context, st mirrorState, srv routing.AIServer, req StorageMirrorRequest) ([]string, error) {
+	settings, err := validateStorageMirror(req, st.byID)
+	if err != nil {
+		return nil, err
+	}
+	now := s.clock().UTC()
+	settings.ServerID, settings.UpdatedAt = srv.ID, now
+	_, hasKey := st.identity(srv.ID, routing.MirrorIdentityStorage)
+	var issue *routing.MirrorIdentity
+	if len(settings.Sources) > 0 && !hasKey {
+		sealed, err := s.newMirrorKey()
+		if err != nil {
+			return nil, err
+		}
+		issue = &routing.MirrorIdentity{ServerID: srv.ID, Kind: routing.MirrorIdentityStorage, KeySealed: sealed, KeyCreatedAt: now, UpdatedAt: now}
+	}
+	if err := s.routes.PutStorageMirrorSettings(ctx, settings); err != nil {
+		return nil, mirrorStoreErr(err)
+	}
+	// The settings are stored: an identity failure from here on is a
+	// partial write.
+	extra := []string{srv.ID}
+	switch {
+	case issue != nil:
+		if err := s.routes.PutMirrorIdentity(ctx, *issue); err != nil {
+			return extra, partialMirrorWrite(mirrorStoreErr(err))
+		}
+	case len(settings.Sources) == 0 && hasKey:
+		if err := s.routes.DeleteMirrorIdentity(ctx, srv.ID, routing.MirrorIdentityStorage); err != nil && !errors.Is(err, routing.ErrMirrorNotFound) {
+			return extra, partialMirrorWrite(err)
+		}
+	}
+	return extra, nil
 }
 
 // mirrorServesSources reports whether the server serves at least one mirror
@@ -278,39 +299,46 @@ func (s *Service) PutServerMirror(ctx context.Context, p auth.Token, serverID st
 		if !srv.HasRole(routing.ServerRoleAI) {
 			return nil, ErrMirrorNotAIServer
 		}
-		profileID := ""
-		if req.ProfileID != nil {
-			profileID = strings.TrimSpace(*req.ProfileID)
-		}
-		cur, has := st.identity(srv.ID, routing.MirrorIdentityAI)
-		if profileID == "" {
-			if has {
-				if err := s.routes.DeleteMirrorIdentity(ctx, srv.ID, routing.MirrorIdentityAI); err != nil && !errors.Is(err, routing.ErrMirrorNotFound) {
-					return nil, err
-				}
-			}
-			return []string{srv.ID}, nil
-		}
-		if _, ok := st.profile(profileID); !ok {
-			return nil, fmt.Errorf("%w: profile %q does not exist", ErrMirrorConfigInvalid, profileID)
-		}
-		now := s.clock().UTC()
-		ident := cur
-		if !has {
-			sealed, err := s.newMirrorKey()
-			if err != nil {
-				return nil, err
-			}
-			ident = routing.MirrorIdentity{ServerID: srv.ID, Kind: routing.MirrorIdentityAI, KeySealed: sealed, KeyCreatedAt: now}
-		}
-		ident.ProfileID, ident.ContainerAccess, ident.UpdatedAt = profileID, req.ContainerAccess, now
-		if err := s.routes.PutMirrorIdentity(ctx, ident); err != nil {
-			return nil, mirrorStoreErr(err)
-		}
-		return []string{srv.ID}, nil
+		return s.putServerMirrorLocked(ctx, st, srv, req)
 	})
 	if err != nil {
 		return ServerMirrorDTO{}, err
 	}
 	return s.serverMirrorDTO(ctx, srv, allServersView(nil))
+}
+
+// putServerMirrorLocked assigns the profile of req to srv (the ai identity),
+// issuing its read key on the first assignment; no profile deletes the
+// identity. It returns the servers to publish.
+func (s *Service) putServerMirrorLocked(ctx context.Context, st mirrorState, srv routing.AIServer, req ServerMirrorRequest) ([]string, error) {
+	profileID := ""
+	if req.ProfileID != nil {
+		profileID = strings.TrimSpace(*req.ProfileID)
+	}
+	cur, has := st.identity(srv.ID, routing.MirrorIdentityAI)
+	if profileID == "" {
+		if has {
+			if err := s.routes.DeleteMirrorIdentity(ctx, srv.ID, routing.MirrorIdentityAI); err != nil && !errors.Is(err, routing.ErrMirrorNotFound) {
+				return nil, err
+			}
+		}
+		return []string{srv.ID}, nil
+	}
+	if _, ok := st.profile(profileID); !ok {
+		return nil, fmt.Errorf("%w: profile %q does not exist", ErrMirrorConfigInvalid, profileID)
+	}
+	now := s.clock().UTC()
+	ident := cur
+	if !has {
+		sealed, err := s.newMirrorKey()
+		if err != nil {
+			return nil, err
+		}
+		ident = routing.MirrorIdentity{ServerID: srv.ID, Kind: routing.MirrorIdentityAI, KeySealed: sealed, KeyCreatedAt: now}
+	}
+	ident.ProfileID, ident.ContainerAccess, ident.UpdatedAt = profileID, req.ContainerAccess, now
+	if err := s.routes.PutMirrorIdentity(ctx, ident); err != nil {
+		return nil, mirrorStoreErr(err)
+	}
+	return []string{srv.ID}, nil
 }

@@ -77,26 +77,44 @@ func checkMirrorPrefillSpecLine(l string) string {
 // strings holding printable ASCII other than the quote, a backslash, @ and :.
 func validMirrorSpecMarker(m string) bool {
 	for i := 0; i < len(m); {
-		c := m[i]
-		switch {
-		case c == ' ' || c == '\t' || c == '(' || c == ')' || strings.IndexByte("<>=!~", c) >= 0:
+		n := mirrorSpecMarkerTokenLen(m[i:])
+		if n == 0 {
+			return false
+		}
+		i += n
+	}
+	return true
+}
+
+// mirrorSpecMarkerTokenLen returns the length of the marker token at the
+// start of m (a single character, an identifier or a quoted string), 0 when
+// m does not start with a valid one.
+func mirrorSpecMarkerTokenLen(m string) int {
+	c := m[0]
+	switch {
+	case c == ' ' || c == '\t' || c == '(' || c == ')' || strings.IndexByte("<>=!~", c) >= 0:
+		return 1
+	case c == '_' || isMirrorSpecLetter(c):
+		i := 0
+		for i < len(m) && (m[i] == '_' || m[i] == '.' || isMirrorSpecLetter(m[i]) || isMirrorSpecDigit(m[i])) {
 			i++
-		case c == '_' || isMirrorSpecLetter(c):
-			for i < len(m) && (m[i] == '_' || m[i] == '.' || isMirrorSpecLetter(m[i]) || isMirrorSpecDigit(m[i])) {
-				i++
-			}
-		case c == '\'' || c == '"':
-			end := strings.IndexByte(m[i+1:], c)
-			if end < 0 {
-				return false
-			}
-			for _, q := range []byte(m[i+1 : i+1+end]) {
-				if q < 0x20 || q > 0x7e || q == '\\' || q == '@' || q == ':' {
-					return false
-				}
-			}
-			i += end + 2
-		default:
+		}
+		return i
+	case c == '\'' || c == '"':
+		end := strings.IndexByte(m[1:], c)
+		if end < 0 || !plainMirrorSpecQuoted(m[1:1+end]) {
+			return 0
+		}
+		return end + 2
+	}
+	return 0
+}
+
+// plainMirrorSpecQuoted reports whether s holds only printable ASCII other
+// than a backslash, @ and :.
+func plainMirrorSpecQuoted(s string) bool {
+	for _, q := range []byte(s) {
+		if q < 0x20 || q > 0x7e || q == '\\' || q == '@' || q == ':' {
 			return false
 		}
 	}

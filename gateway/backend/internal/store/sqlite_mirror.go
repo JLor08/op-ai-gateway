@@ -695,19 +695,25 @@ func (s *SQLStore) CreateMirrorPrefillRun(ctx context.Context, run routing.Mirro
 		if err := s.insertMirrorPrefillResults(ctx, tx, run.ID, run.Results); err != nil {
 			return err
 		}
-		seen := make(map[[2]string]bool, len(run.Fills))
-		for _, f := range run.Fills {
-			k := [2]string{f.ServerID, f.SourceName}
-			if seen[k] {
-				return ErrConflict
-			}
-			seen[k] = true
-			if err := s.upsertMirrorPrefillFill(ctx, tx, run.ID, f); err != nil {
-				return err
-			}
-		}
-		return nil
+		return s.insertMirrorPrefillFills(ctx, tx, run.ID, run.Fills)
 	})
+}
+
+// insertMirrorPrefillFills writes the fills of a new run; a duplicate
+// (server, source) key is ErrConflict.
+func (s *SQLStore) insertMirrorPrefillFills(ctx context.Context, tx *sql.Tx, runID string, fills []routing.MirrorPrefillFill) error {
+	seen := make(map[[2]string]bool, len(fills))
+	for _, f := range fills {
+		k := [2]string{f.ServerID, f.SourceName}
+		if seen[k] {
+			return ErrConflict
+		}
+		seen[k] = true
+		if err := s.upsertMirrorPrefillFill(ctx, tx, runID, f); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpdateMirrorPrefillRun writes the run's resolver, state, code and times.
