@@ -12,7 +12,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"op-ai-server-agent/internal/mirror/store"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -496,5 +498,144 @@ func TestCacheMetaSingleFlight(t *testing.T) {
 		if got := len(e.ft.requests()); got != 1 {
 			t.Fatalf("%d upstream requests, want 1", got)
 		}
+	})
+}
+
+// artifactWaiters returns the references on the flight of key, or -1 while
+// the cache lock is held (so a cache frozen by a held lock fails the test
+// instead of hanging it).
+func (c *Cache) artifactWaiters(source, key string) int {
+	if !c.mu.TryLock() {
+		return -1
+	}
+	defer c.mu.Unlock()
+	if fl := c.flights[flightKey{source, key}]; fl != nil {
+		return fl.refs
+	}
+	return 0
+}
+
+// within fails the test unless fn returns within d.
+func within(t *testing.T, d time.Duration, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); fn() }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("%s did not complete within %v", what, d)
+	}
+}
+
+func TestCacheCommitDoesNotBlockTheCache(t *testing.T) {
+	data := []byte("artifact being committed")
+	other := []byte("another artifact")
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/slow.whl":
+			return respond(r, 200, string(data)), nil
+		case "/other.whl":
+			return respond(r, 200, string(other)), nil
+		}
+		return respond(r, 200, "page"), nil
+	})
+	inCommit, unblock := make(chan struct{}), make(chan struct{})
+	var unblockOnce sync.Once
+	release := func() { unblockOnce.Do(func() { close(unblock) }) }
+	t.Cleanup(release)
+	e.cache.commitHook = func(key string) {
+		if key == "slow" {
+			close(inCommit)
+			<-unblock
+		}
+	}
+	ctx := context.Background()
+	src := testSource()
+	type result struct {
+		s   Stream
+		err error
+	}
+	artifact := func(ctx context.Context, key, path string, want []byte) chan result {
+		ch := make(chan result, 1)
+		go func() {
+			s, err := e.cache.Artifact(ctx, src, key, "https://files.example"+path, sum(want), store.OriginOnDemand)
+			ch <- result{s, err}
+		}()
+		return ch
+	}
+
+	aCh := artifact(ctx, "slow", "/slow.whl", data)
+	select {
+	case <-inCommit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the commit never started")
+	}
+	// A joiner of the committing artifact waits for it ...
+	bctx, bcancel := context.WithCancel(ctx)
+	bCh := artifact(bctx, "slow", "/slow.whl", data)
+	waitFor(t, "the joiner to join", func() bool { return e.cache.artifactWaiters("pypi", "slow") == 2 })
+
+	// ... while every other key is served promptly.
+	within(t, 2*time.Second, "an artifact of another key", func() {
+		r := <-artifact(ctx, "other", "/other.whl", other)
+		if r.err != nil {
+			t.Error(r.err)
+			return
+		}
+		got, err := io.ReadAll(r.s)
+		_ = r.s.Close()
+		if err != nil || !bytes.Equal(got, other) {
+			t.Errorf("other artifact: %q, %v", got, err)
+		}
+	})
+	within(t, 2*time.Second, "a metadata fetch", func() {
+		if _, body, err := e.cache.Meta(ctx, src, "simple/", "https://hub.example/simple/", nil, time.Hour, nil); err != nil || string(body) != "page" {
+			t.Errorf("meta: %q, %v", body, err)
+		}
+	})
+	// A caller leaving during the commit does not block either.
+	within(t, 2*time.Second, "a cancelled joiner", func() {
+		bcancel()
+		if r := <-bCh; !errors.Is(r.err, context.Canceled) {
+			t.Errorf("cancelled joiner: err = %v", r.err)
+		}
+	})
+
+	release()
+	r := <-aCh
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	got, err := io.ReadAll(r.s)
+	_ = r.s.Close()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("committed artifact: %q, %v", got, err)
+	}
+	if _, ok := e.st.Lookup("pypi", "slow"); !ok {
+		t.Fatal("no entry after the commit")
+	}
+}
+
+func TestCacheHeadOnMissWarmsCache(t *testing.T) {
+	data := []byte(strings.Repeat("wheel ", 500))
+	h, pw := pipeResponse(int64(len(data)))
+	e := newCacheEnv(t, h)
+	s, err := e.cache.Artifact(context.Background(), testSource(), "k", fileURL, sum(data), store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	ServeStream(rec, httptest.NewRequest(http.MethodHead, "/k", nil), s)
+	if rec.Code != 200 || rec.Header().Get("Content-Length") != strconv.Itoa(len(data)) || rec.Body.Len() != 0 {
+		t.Fatalf("HEAD: status = %d, headers = %v, body = %q", rec.Code, rec.Header(), rec.Body)
+	}
+	// The HEAD's stream is closed; the download still completes and is stored.
+	go func() {
+		_, _ = pw.Write(data)
+		_ = pw.Close()
+	}()
+	waitFor(t, "the download to be stored", func() bool {
+		_, ok := e.st.Lookup("pypi", "k")
+		return ok
 	})
 }

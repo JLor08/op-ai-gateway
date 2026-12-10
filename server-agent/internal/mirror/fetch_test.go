@@ -270,3 +270,25 @@ func TestSourceBaseHost(t *testing.T) {
 		}
 	}
 }
+
+func TestFetcherErrorsCarryNoQuery(t *testing.T) {
+	for name, h := range map[string]func(*http.Request) (*http.Response, error){
+		"transport error": func(*http.Request) (*http.Response, error) { return nil, errors.New("connection reset") },
+		"refused redirect": func(r *http.Request) (*http.Response, error) {
+			return redirectTo(r, "https://evil.example/x?sig=SECRET-REDIRECT"), nil
+		},
+		"redirect loop": func(r *http.Request) (*http.Response, error) {
+			return redirectTo(r, r.URL.Path+"/r?sig=SECRET-LOOP"), nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := newTestFetcher(&fakeTransport{h: h}, true, nil).Get(context.Background(), testSource(), "https://hub.example/simple/a?sig=SECRET-QUERY", nil)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			if strings.Contains(err.Error(), "SECRET") || strings.Contains(err.Error(), "sig=") {
+				t.Fatalf("error text carries the query: %q", err)
+			}
+		})
+	}
+}

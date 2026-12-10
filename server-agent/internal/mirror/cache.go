@@ -39,10 +39,16 @@ type Stream interface {
 
 // Cache fetches, verifies and stores artifacts and metadata, one upstream
 // fetch per artifact at a time.
+//
+// Locking: mu guards the flight maps and the flights' reference counts and
+// is never held across I/O, a store call or another lock. A flight's own mu
+// guards its download state and is never held across a store commit.
 type Cache struct {
 	st  *store.Store
 	f   *Fetcher
 	now func() time.Time
+	// commitHook, when set (tests), runs just before an artifact commit.
+	commitHook func(key string)
 
 	mu          sync.Mutex
 	flights     map[flightKey]*flight
@@ -51,35 +57,26 @@ type Cache struct {
 
 type flightKey struct{ source, key string }
 
-// flight is one running artifact download. Its state is guarded by mu;
-// changed is closed (and replaced) on every state change, so waiters select
-// on it alongside their context.
+// flight is one running artifact download. refs and keep are guarded by
+// Cache.mu; the rest by mu. changed is closed (and replaced) on every state
+// change, so waiters select on it alongside their context.
 type flight struct {
 	key    flightKey
 	cancel context.CancelFunc
+	refs   int  // callers waiting for the start plus open streams
+	keep   bool // finish the download even when no stream remains
 
-	mu      sync.Mutex
-	changed chan struct{}
-	refs    int           // callers waiting for the start plus open streams
-	w       *store.Writer // set once started
-	size    int64         // Content-Length, -1 unknown
-	ctype   string
-	started bool
-	written int64
-	done    bool
-	err     error       // set with done on failure
-	entry   store.Entry // set with done on success
-}
-
-// ref takes a reference on a flight that has not finished yet.
-func (fl *flight) ref() bool {
-	fl.mu.Lock()
-	defer fl.mu.Unlock()
-	if fl.done {
-		return false
-	}
-	fl.refs++
-	return true
+	mu        sync.Mutex
+	changed   chan struct{}
+	w         *store.Writer // set once started
+	size      int64         // Content-Length, -1 unknown
+	ctype     string
+	started   bool
+	written   int64
+	finishing bool        // the writer is being committed or aborted
+	done      bool        // finished; the flight has left Cache.flights
+	err       error       // set with done on failure
+	entry     store.Entry // set with done on success
 }
 
 // notify wakes every waiter. Called with fl.mu held.
@@ -106,28 +103,29 @@ func NewCache(st *store.Store, f *Fetcher) *Cache {
 // upstream answer and the reads of a stream that follows a download in
 // flight. The caller must Close the stream.
 func (c *Cache) Artifact(ctx context.Context, src Source, key, upstreamURL, expectSHA256 string, origin store.Origin) (Stream, error) {
-	if s, ok := c.openHit(src.Name, key); ok {
-		return s, nil
-	}
 	k := flightKey{src.Name, key}
-	c.mu.Lock()
-	fl := c.flights[k]
-	if fl != nil && !fl.ref() {
-		fl = nil // finished, about to leave the map: do not join it
-	}
-	if fl == nil {
-		// A flight may have committed between the first lookup and here.
+	for attempt := 0; ; attempt++ {
 		if s, ok := c.openHit(src.Name, key); ok {
-			c.mu.Unlock()
 			return s, nil
 		}
-		lctx, cancel := context.WithCancel(context.Background())
-		fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), refs: 1, size: -1}
-		c.flights[k] = fl
-		go c.lead(lctx, fl, src, upstreamURL, expectSHA256, origin)
+		c.mu.Lock()
+		fl := c.flights[k]
+		if fl == nil && attempt == 0 {
+			// A flight may have committed and left between the lookup and
+			// here: look again (outside the lock) before fetching anew.
+			c.mu.Unlock()
+			continue
+		}
+		if fl == nil {
+			lctx, cancel := context.WithCancel(context.Background())
+			fl = &flight{key: k, cancel: cancel, changed: make(chan struct{}), size: -1}
+			c.flights[k] = fl
+			go c.lead(lctx, fl, src, upstreamURL, expectSHA256, origin)
+		}
+		fl.refs++
+		c.mu.Unlock()
+		return c.join(ctx, fl)
 	}
-	c.mu.Unlock()
-	return c.join(ctx, fl)
 }
 
 // openHit opens the stored blob of key, if there is one.
@@ -143,15 +141,13 @@ func (c *Cache) openHit(source, key string) (Stream, bool) {
 	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta["content-type"]}, true
 }
 
-// join waits until fl has its upstream response (or failed) and returns a
-// stream of it. The caller holds one reference on fl, which join hands to
-// the stream or releases.
+// join waits until fl streams (or finished) and returns a stream of it. The
+// caller holds one reference on fl, which join hands to the stream or
+// releases. While the writer is being committed, join waits for the result
+// and opens the blob.
 func (c *Cache) join(ctx context.Context, fl *flight) (Stream, error) {
-	for {
-		fl.mu.Lock()
-		if fl.started || fl.done {
-			break
-		}
+	fl.mu.Lock()
+	for !fl.done && (!fl.started || fl.finishing) {
 		ch := fl.changed
 		fl.mu.Unlock()
 		select {
@@ -160,9 +156,8 @@ func (c *Cache) join(ctx context.Context, fl *flight) (Stream, error) {
 			c.release(fl)
 			return nil, ctx.Err()
 		}
+		fl.mu.Lock()
 	}
-	// fl.mu is held. Commit and Abort also run under it, so the writer is
-	// still open when the flight is not done.
 	switch {
 	case fl.done && fl.err != nil:
 		err := fl.err
@@ -179,6 +174,8 @@ func (c *Cache) join(ctx context.Context, fl *flight) (Stream, error) {
 		}
 		return &blobStream{Blob: b, size: e.Size, ctype: e.Meta["content-type"]}, nil
 	}
+	// Started and not finishing: the writer is open, and stays open until
+	// lead sets finishing, which needs fl.mu.
 	f, err := fl.w.OpenReader()
 	size, ctype := fl.size, fl.ctype
 	fl.mu.Unlock()
@@ -189,46 +186,58 @@ func (c *Cache) join(ctx context.Context, fl *flight) (Stream, error) {
 	return &tailStream{c: c, fl: fl, f: f, ctx: ctx, size: size, ctype: ctype}, nil
 }
 
-// release drops one reference on fl. The last one cancels an unfinished
-// download and takes the flight out of the map, so a later request starts
-// afresh instead of joining a cancelled fetch.
+// release drops one reference on fl. The last one cancels a download still
+// running (unless it is kept) and takes the flight out of the map, so a
+// later request starts afresh instead of joining a cancelled fetch.
 func (c *Cache) release(fl *flight) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	fl.mu.Lock()
-	defer fl.mu.Unlock()
-	if fl.refs--; fl.refs > 0 || fl.done {
+	if fl.refs--; fl.refs > 0 || fl.keep || c.flights[fl.key] != fl {
 		return
 	}
 	fl.cancel()
+	delete(c.flights, fl.key)
+}
+
+// keep makes fl finish its download even when no stream remains.
+func (c *Cache) keep(fl *flight) {
+	c.mu.Lock()
+	fl.keep = true
+	c.mu.Unlock()
+}
+
+// lead runs the download of fl, then commits or aborts it outside fl.mu, so
+// a slow commit (it fsyncs the whole file) blocks only this flight's
+// waiters.
+func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, expectSHA256 string, origin store.Origin) {
+	defer fl.cancel()
+	w, err := c.download(ctx, fl, src, upstreamURL)
+	fl.mu.Lock()
+	fl.finishing = true
+	ctype := fl.ctype
+	fl.mu.Unlock()
+	var entry store.Entry
+	switch {
+	case err != nil && w != nil:
+		w.Abort()
+	case err == nil:
+		if c.commitHook != nil {
+			c.commitHook(fl.key.key)
+		}
+		entry, err = w.Commit(map[string]string{"content-type": ctype}, origin, expectSHA256)
+	}
+	// Leave the map before reporting done: a caller that no longer finds
+	// the flight finds the committed entry, or fetches again after a
+	// failure.
+	c.mu.Lock()
 	if c.flights[fl.key] == fl {
 		delete(c.flights, fl.key)
 	}
-}
-
-// lead runs the download of fl.
-func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL, expectSHA256 string, origin store.Origin) {
-	defer fl.cancel()
-	defer func() {
-		c.mu.Lock()
-		if c.flights[fl.key] == fl {
-			delete(c.flights, fl.key)
-		}
-		c.mu.Unlock()
-	}()
-	w, err := c.download(ctx, fl, src, upstreamURL)
+	c.mu.Unlock()
 	fl.mu.Lock()
-	defer fl.mu.Unlock()
-	defer fl.notify()
-	fl.done = true
-	if err != nil {
-		if w != nil {
-			w.Abort()
-		}
-		fl.err = err
-		return
-	}
-	fl.entry, fl.err = w.Commit(map[string]string{"content-type": fl.ctype}, origin, expectSHA256)
+	fl.done, fl.err, fl.entry = true, err, entry
+	fl.notify()
+	fl.mu.Unlock()
 }
 
 // download fetches upstreamURL into a store writer, publishing progress on
@@ -305,11 +314,14 @@ func (c *Cache) Meta(ctx context.Context, src Source, key, upstreamURL string, h
 		c.mu.Lock()
 		mf := c.metaFlights[k]
 		if mf == nil && attempt == 0 {
-			// A shared refresh may have stored a fresh copy since the read.
+			// A shared refresh may have stored a fresh copy since the read:
+			// look again (outside the lock) before fetching anew.
+			c.mu.Unlock()
 			if e, ok := c.st.Lookup(src.Name, key); ok && c.fresh(e, ttl) {
-				c.mu.Unlock()
 				continue
 			}
+			c.mu.Lock()
+			mf = c.metaFlights[k]
 		}
 		if mf == nil {
 			hdr := h.Clone()

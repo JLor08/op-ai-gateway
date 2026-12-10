@@ -38,10 +38,12 @@ const (
 
 // ServeStream answers r with s and closes s. A complete stored blob is served
 // with HEAD and Range support; a download in flight is served whole (200,
-// Range ignored), with Content-Length when known. When s fails before its
-// first byte the error is answered with WriteError; when it fails after
-// bytes were sent, the connection is aborted (panic(http.ErrAbortHandler))
-// so the client never takes a truncated body for a complete one.
+// Range ignored), with Content-Length when known, and a HEAD lets it run to
+// completion (it warms the cache). When s fails before its first byte the
+// error is answered with WriteError; when it fails after bytes were sent,
+// the connection is aborted (panic(http.ErrAbortHandler)). The last byte
+// read is held back until s ends cleanly, so a client never receives a body
+// that looks complete (all Content-Length bytes) before s has succeeded.
 func ServeStream(w http.ResponseWriter, r *http.Request, s Stream) {
 	defer s.Close()
 	ctype := s.ContentType()
@@ -57,33 +59,49 @@ func ServeStream(w http.ResponseWriter, r *http.Request, s Stream) {
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	}
 	if r.Method == http.MethodHead {
+		if t, ok := s.(*tailStream); ok {
+			t.c.keep(t.fl)
+		}
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	buf := make([]byte, copyBufSize)
-	n, err := s.Read(buf)
-	if err != nil && n == 0 && !errors.Is(err, io.EOF) {
-		w.Header().Del("Content-Type")
-		w.Header().Del("Content-Length")
-		WriteError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
+	// buf[0] holds the held-back byte when held is 1.
+	buf := make([]byte, copyBufSize+1)
+	held, sent := 0, false
 	rc := http.NewResponseController(w)
 	for {
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
+		n, err := s.Read(buf[held:])
+		total := held + n
+		if err != nil && !errors.Is(err, io.EOF) {
+			if !sent {
+				w.Header().Del("Content-Type")
+				w.Header().Del("Content-Length")
+				WriteError(w, err)
+				return
+			}
+			panic(http.ErrAbortHandler)
+		}
+		out := total
+		if err == nil && total > 0 {
+			out = total - 1 // hold the last byte until the stream ends cleanly
+		}
+		if !sent && (out > 0 || err != nil) {
+			w.WriteHeader(http.StatusOK)
+			sent = true
+		}
+		if out > 0 {
+			if _, werr := w.Write(buf[:out]); werr != nil {
 				return // the client left
 			}
 			_ = rc.Flush()
 		}
-		if errors.Is(err, io.EOF) {
+		if err != nil { // io.EOF: everything was written
 			return
 		}
-		if err != nil {
-			panic(http.ErrAbortHandler)
+		held = total - out
+		if held == 1 {
+			buf[0] = buf[total-1]
 		}
-		n, err = s.Read(buf)
 	}
 }
 

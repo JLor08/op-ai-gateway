@@ -36,10 +36,13 @@ func (s *fakeStream) Size() int64         { return s.size }
 func (s *fakeStream) ContentType() string { return "application/octet-stream" }
 
 func TestServeStreamAbortsOnLateError(t *testing.T) {
-	for _, size := range []int64{-1, 100} {
+	data := []byte("first bytes")
+	// With the exact size, every byte arrives before the error: the client
+	// must still not see a complete body.
+	for _, size := range []int64{-1, int64(len(data))} {
 		t.Run(fmt.Sprintf("size %d", size), func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				ServeStream(w, r, &fakeStream{data: []byte("first bytes"), err: store.ErrIntegrity, size: size})
+				ServeStream(w, r, &fakeStream{data: data, err: store.ErrIntegrity, size: size})
 			}))
 			defer srv.Close()
 			resp, err := http.Get(srv.URL)
@@ -58,10 +61,14 @@ func TestServeStreamAbortsOnLateError(t *testing.T) {
 }
 
 func TestServeStreamEarlyErrorAnswers(t *testing.T) {
-	rec := httptest.NewRecorder()
-	ServeStream(rec, httptest.NewRequest(http.MethodGet, "/x", nil), &fakeStream{err: store.ErrIntegrity, size: 10})
-	if rec.Code != http.StatusBadGateway || errorCode(t, rec) != "mirror.integrity_failed" {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	// No byte, or only the held-back last byte, was read before the error:
+	// nothing was sent, so the error gets a proper answer.
+	for _, data := range []string{"", "x"} {
+		rec := httptest.NewRecorder()
+		ServeStream(rec, httptest.NewRequest(http.MethodGet, "/x", nil), &fakeStream{data: []byte(data), err: store.ErrIntegrity, size: 10})
+		if rec.Code != http.StatusBadGateway || errorCode(t, rec) != "mirror.integrity_failed" || rec.Header().Get("Content-Length") != "" {
+			t.Fatalf("data %q: status = %d, headers = %v, body = %s", data, rec.Code, rec.Header(), rec.Body)
+		}
 	}
 }
 
