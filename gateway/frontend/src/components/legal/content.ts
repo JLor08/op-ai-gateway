@@ -21,7 +21,7 @@ export interface LegalDoc {
   sections: LegalSection[];
 }
 
-const REPO = 'https://github.com/JLor08/op-ai-gateway';
+const REPO = 'https://github.com/JL0R/op-ai-gateway';
 
 const BANNER_DE =
   'Vorlage (Template) — vom Betreiber mit echten Angaben zu füllen und vor ' +

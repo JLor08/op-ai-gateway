@@ -651,7 +651,7 @@ export default function App() {
                 AGPL-3.0
               </Link>
               <Link
-                href="https://github.com/JLor08/op-ai-gateway"
+                href="https://github.com/JL0R/op-ai-gateway"
                 target="_blank"
                 rel="noopener noreferrer"
                 underline="none"
