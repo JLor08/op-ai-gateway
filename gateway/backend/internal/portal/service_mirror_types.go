@@ -256,7 +256,9 @@ type ServerMirrorDTO struct {
 }
 
 // ServerMirrorRequest assigns a profile (nil or "": none, which removes the
-// read key) and the container-access flag.
+// read key) and the container-access flag. ContainerAccess is ignored when
+// ProfileID is nil or "": the flag lives on the read key, which goes with the
+// assignment.
 type ServerMirrorRequest struct {
 	ProfileID       *string `json:"profile_id"`
 	ContainerAccess bool    `json:"container_access"`

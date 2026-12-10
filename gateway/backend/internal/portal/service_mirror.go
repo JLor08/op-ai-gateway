@@ -60,7 +60,8 @@ type mirrorRuntime struct {
 }
 
 // noteMirrorCaps records the agent's latest mirror (serve) and mirror_client
-// blocks; a nil block leaves the previous one.
+// blocks; a nil block leaves the previous one. The cache keeps deep copies:
+// nothing a caller holds shares memory with it.
 func (s *Service) noteMirrorCaps(serverID string, serve *MirrorCaps, client *MirrorClientCaps) {
 	s.mirror.mu.Lock()
 	defer s.mirror.mu.Unlock()
@@ -68,19 +69,21 @@ func (s *Service) noteMirrorCaps(serverID string, serve *MirrorCaps, client *Mir
 		if s.mirror.serve == nil {
 			s.mirror.serve = map[string]MirrorCaps{}
 		}
-		s.mirror.serve[serverID] = *serve
+		s.mirror.serve[serverID] = cloneMirrorCaps(*serve)
 	}
 	if client != nil {
 		if s.mirror.client == nil {
 			s.mirror.client = map[string]MirrorClientCaps{}
 		}
-		s.mirror.client[serverID] = *client
+		s.mirror.client[serverID] = cloneMirrorClientCaps(*client)
 	}
 }
 
 // mirrorCapsOf returns the server's mirror blocks: the in-memory ones, else
 // the stored copies (after a gateway restart, before the first report). A
-// block never reported, or stored unreadable, is nil.
+// block never reported, or stored unreadable, is nil. A cached block is
+// returned as a deep copy, so no DTO or descriptor built from it shares memory
+// with the cache.
 func (s *Service) mirrorCapsOf(ctx context.Context, serverID string) (*MirrorCaps, *MirrorClientCaps, error) {
 	s.mirror.mu.Lock()
 	serve, haveServe := s.mirror.serve[serverID]
@@ -89,9 +92,11 @@ func (s *Service) mirrorCapsOf(ctx context.Context, serverID string) (*MirrorCap
 	var outServe *MirrorCaps
 	var outClient *MirrorClientCaps
 	if haveServe {
+		serve = cloneMirrorCaps(serve)
 		outServe = &serve
 	}
 	if haveClient {
+		client = cloneMirrorClientCaps(client)
 		outClient = &client
 	}
 	if haveServe && haveClient {
@@ -118,6 +123,68 @@ func (s *Service) mirrorCapsOf(ctx context.Context, serverID string) (*MirrorCap
 		}
 	}
 	return outServe, outClient, nil
+}
+
+// cloneMirrorField deep-copies a field descriptor.
+func cloneMirrorField(f MirrorFieldDTO) MirrorFieldDTO {
+	f.Enum = slices.Clone(f.Enum)
+	return f
+}
+
+// cloneMirrorType deep-copies a type descriptor.
+func cloneMirrorType(t MirrorTypeDTO) MirrorTypeDTO {
+	t.ConfigFields = cloneMirrorFields(t.ConfigFields)
+	t.TargetFields = cloneMirrorFields(t.TargetFields)
+	if t.Presets != nil {
+		presets := make([]MirrorPresetDTO, len(t.Presets))
+		for i, p := range t.Presets {
+			p.Config = maps.Clone(p.Config)
+			p.RedirectHosts = slices.Clone(p.RedirectHosts)
+			presets[i] = p
+		}
+		t.Presets = presets
+	}
+	return t
+}
+
+func cloneMirrorFields(in []MirrorFieldDTO) []MirrorFieldDTO {
+	if in == nil {
+		return nil
+	}
+	out := make([]MirrorFieldDTO, len(in))
+	for i, f := range in {
+		out[i] = cloneMirrorField(f)
+	}
+	return out
+}
+
+// cloneMirrorCaps deep-copies a serve capability block.
+func cloneMirrorCaps(c MirrorCaps) MirrorCaps {
+	if c.Types != nil {
+		types := make([]MirrorTypeDTO, len(c.Types))
+		for i, t := range c.Types {
+			types[i] = cloneMirrorType(t)
+		}
+		c.Types = types
+	}
+	c.Tools = maps.Clone(c.Tools)
+	c.Usage = slices.Clone(c.Usage)
+	return c
+}
+
+// cloneMirrorClientCaps deep-copies a client capability block.
+func cloneMirrorClientCaps(c MirrorClientCaps) MirrorClientCaps {
+	c.Sources = slices.Clone(c.Sources)
+	if c.Config != nil {
+		cfg := make([]MirrorConfigStatus, len(c.Config))
+		for i, st := range c.Config {
+			st.Files = slices.Clone(st.Files)
+			cfg[i] = st
+		}
+		c.Config = cfg
+	}
+	c.Setup = slices.Clone(c.Setup)
+	return c
 }
 
 // mirrorTypeUnion is the union of the source-type descriptors the storage
@@ -278,10 +345,29 @@ func (st mirrorState) sourceInUse(id string) bool {
 	return false
 }
 
+// mirrorPartialError marks a write error that came after an earlier store
+// write of the same write had already landed (partialMirrorWrite).
+type mirrorPartialError struct{ err error }
+
+func (e mirrorPartialError) Error() string { return e.err.Error() }
+func (e mirrorPartialError) Unwrap() error { return e.err }
+
+// partialMirrorWrite wraps an error a write function returns after one of its
+// store writes already landed, so mirrorWrite still publishes the documents
+// that write may have changed.
+func partialMirrorWrite(err error) error {
+	if err == nil {
+		return nil
+	}
+	return mirrorPartialError{err: err}
+}
+
 // mirrorWrite runs one config write under writeMu with the state read under
 // it. After a successful write it publishes the transfer document of every
 // server the mirror shaped before or shapes after the write, plus extra (the
-// hook runs outside the lock). A failed write publishes nothing.
+// hook runs outside the lock). A failed write publishes nothing, unless fn
+// marked its error partial (partialMirrorWrite): part of the write is stored
+// then, so the same set is published and the inner error is returned.
 func (s *Service) mirrorWrite(ctx context.Context, fn func(st mirrorState) (extra []string, err error)) error {
 	s.mirror.writeMu.Lock()
 	before, err := s.loadMirrorState(ctx)
@@ -290,7 +376,10 @@ func (s *Service) mirrorWrite(ctx context.Context, fn func(st mirrorState) (extr
 		return err
 	}
 	extra, err := fn(before)
-	if err != nil {
+	var partial mirrorPartialError
+	if errors.As(err, &partial) {
+		err = partial.err
+	} else if err != nil {
 		s.mirror.writeMu.Unlock()
 		return err
 	}
@@ -299,6 +388,8 @@ func (s *Service) mirrorWrite(ctx context.Context, fn func(st mirrorState) (extr
 	ids := before.serverIDs()
 	if afterErr == nil {
 		maps.Copy(ids, after.serverIDs())
+	} else {
+		slog.Warn("mirror: state read after a write failed; publishing the servers known before it", "err", afterErr)
 	}
 	for _, id := range extra {
 		ids[id] = true
@@ -306,7 +397,7 @@ func (s *Service) mirrorWrite(ctx context.Context, fn func(st mirrorState) (extr
 	for _, id := range slices.Sorted(maps.Keys(ids)) {
 		s.transferDocumentChanged(id)
 	}
-	return nil
+	return err
 }
 
 // mirrorStoreErr maps the store's mirror sentinels onto the portal's.
@@ -573,7 +664,8 @@ func validateMirrorTarget(target map[string]string, typeOrder []string, types ma
 }
 
 // validateMirrorPrefill checks the prefill list: at most 500 entries, each of
-// one of the profile's types with a non-blank spec of at most 4 KiB.
+// one of the profile's types with a non-blank spec of at most 4 KiB and no
+// control characters.
 func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string) ([]routing.MirrorPrefillEntry, error) {
 	if len(in) > maxMirrorPrefillEntries {
 		return nil, fmt.Errorf("%w: more than %d prefill entries", ErrMirrorConfigInvalid, maxMirrorPrefillEntries)
@@ -584,8 +676,11 @@ func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string) ([]ro
 		switch {
 		case !slices.Contains(typeOrder, e.Type):
 			return nil, fmt.Errorf("%w: prefill entry %d has type %q, not one of the profile's", ErrMirrorConfigInvalid, i, e.Type)
-		case spec == "" || len(spec) > maxMirrorPrefillSpecBytes || !utf8.ValidString(spec):
-			return nil, fmt.Errorf("%w: prefill entry %d spec is blank, too long or not text", ErrMirrorConfigInvalid, i)
+		case spec == "" || len(spec) > maxMirrorPrefillSpecBytes || !utf8.ValidString(spec) || strings.ContainsFunc(spec, unicode.IsControl):
+			// A control character (a newline above all) could smuggle a
+			// second requirement line or a uv option into the resolver's
+			// input.
+			return nil, fmt.Errorf("%w: prefill entry %d spec is blank, too long or not printable text", ErrMirrorConfigInvalid, i)
 		}
 		out = append(out, routing.MirrorPrefillEntry{Type: e.Type, Spec: spec})
 	}
@@ -612,6 +707,14 @@ func validateMirrorProfile(req MirrorProfileRequest, sources map[string]routing.
 		return routing.MirrorProfile{}, err
 	}
 	return routing.MirrorProfile{Name: name, Target: target, Sources: links, Prefill: prefill}, nil
+}
+
+func profilePrefillDTOs(p routing.MirrorProfile) []MirrorPrefillEntryDTO {
+	out := make([]MirrorPrefillEntryDTO, 0, len(p.Prefill))
+	for _, e := range p.Prefill {
+		out = append(out, MirrorPrefillEntryDTO(e))
+	}
+	return out
 }
 
 func profileSourceRequests(p routing.MirrorProfile) []MirrorProfileSourceRequest {
@@ -784,7 +887,8 @@ func (s *Service) CreateMirrorSource(ctx context.Context, p auth.Token, req Mirr
 // UpdateMirrorSource replaces a source (system scope only). The profiles
 // holding it are checked again with the new source in place: its variant
 // group and type must keep them free of conflicts and primary errors, and a
-// changed type must accept their targets.
+// changed type must accept their targets and leave their prefill entries of
+// a type the profile still holds.
 func (s *Service) UpdateMirrorSource(ctx context.Context, p auth.Token, id string, req MirrorSourceRequest) (MirrorSourceDTO, error) {
 	if !isSystem(p) {
 		return MirrorSourceDTO{}, ErrPrincipalForbidden
@@ -815,6 +919,9 @@ func (s *Service) UpdateMirrorSource(ctx context.Context, p auth.Token, id strin
 			}
 			if src.Type != cur.Type {
 				if _, err := validateMirrorTarget(prof.Target, typeOrder, types); err != nil {
+					return nil, fmt.Errorf("profile %q: %w", prof.Name, err)
+				}
+				if _, err := validateMirrorPrefill(profilePrefillDTOs(prof), typeOrder); err != nil {
 					return nil, fmt.Errorf("profile %q: %w", prof.Name, err)
 				}
 			}

@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -357,6 +358,8 @@ func TestProfileTargetDefaults(t *testing.T) {
 	wantErr(t, "prefill of another type", prefill(MirrorPrefillEntryDTO{Type: "apt", Spec: "curl"}), ErrMirrorConfigInvalid)
 	wantErr(t, "prefill spec too long", prefill(MirrorPrefillEntryDTO{Type: "pypi", Spec: strings.Repeat("a", 4097)}), ErrMirrorConfigInvalid)
 	wantErr(t, "prefill spec blank", prefill(MirrorPrefillEntryDTO{Type: "pypi", Spec: " "}), ErrMirrorConfigInvalid)
+	wantErr(t, "prefill spec with a newline", prefill(MirrorPrefillEntryDTO{Type: "pypi", Spec: "torch\n--index-url https://evil.example"}), ErrMirrorConfigInvalid)
+	wantErr(t, "prefill spec with a CR", prefill(MirrorPrefillEntryDTO{Type: "pypi", Spec: "torch\r--extra-index-url https://evil.example"}), ErrMirrorConfigInvalid)
 	many := make([]MirrorPrefillEntryDTO, 501)
 	for i := range many {
 		many[i] = MirrorPrefillEntryDTO{Type: "pypi", Spec: "torch"}
@@ -678,6 +681,24 @@ func TestMirrorWritesNotifyDocuments(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect("rotation", m.ai.ID, m.st.ID)
+	other, err := m.svc.CreateMirrorSource(m.e.ctx, m.system, MirrorSourceRequest{Name: "other", Type: "pypi", Config: map[string]string{"index_url": "https://other.example/simple"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect("source create", m.ai.ID, m.st.ID)
+	spare, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{Name: "spare", Target: pypiTarget(), Sources: []MirrorProfileSourceRequest{{SourceID: other.ID, Primary: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect("profile create", m.ai.ID, m.st.ID)
+	if err := m.svc.DeleteMirrorProfile(m.e.ctx, m.system, spare.ID); err != nil {
+		t.Fatal(err)
+	}
+	expect("profile delete", m.ai.ID, m.st.ID)
+	if err := m.svc.DeleteMirrorSource(m.e.ctx, m.system, other.ID); err != nil {
+		t.Fatal(err)
+	}
+	expect("source delete", m.ai.ID, m.st.ID)
 	if _, err := m.svc.PutServerMirror(m.e.ctx, m.system, m.ai.ID, ServerMirrorRequest{}); err != nil {
 		t.Fatal(err)
 	}
@@ -711,10 +732,33 @@ func TestMirrorRuntimeCapsWinOverStored(t *testing.T) {
 	if err != nil || sm.Client == nil || sm.Client.Port != 7480 {
 		t.Fatalf("stored client = %+v, %v", sm.Client, err)
 	}
-	m.svc.noteMirrorCaps(m.ai.ID, nil, &MirrorClientCaps{Port: 7999})
+	noted := MirrorClientCaps{Port: 7999, Setup: []MirrorSetupStatus{{Target: "native", Binary: "/bin/agent"}}, Config: []MirrorConfigStatus{{Target: "native", Files: []MirrorConfigFile{{Name: "pip.conf"}}}}}
+	m.svc.noteMirrorCaps(m.ai.ID, nil, &noted)
 	sm, _ = m.svc.ServerMirror(m.e.ctx, m.system, m.ai.ID)
 	if sm.Client == nil || sm.Client.Port != 7999 {
 		t.Fatalf("runtime client = %+v", sm.Client)
+	}
+	// Neither the noting caller nor a DTO shares memory with the cache.
+	noted.Setup[0].Binary = "/tmp/evil"
+	noted.Config[0].Files[0].Name = "changed"
+	sm.Client.Setup[0].Binary = "/tmp/evil2"
+	sm.Client.Config[0].Files[0].State = "changed"
+	sm, _ = m.svc.ServerMirror(m.e.ctx, m.system, m.ai.ID)
+	if sm.Client.Setup[0].Binary != "/bin/agent" || sm.Client.Config[0].Files[0] != (MirrorConfigFile{Name: "pip.conf"}) {
+		t.Fatalf("client cache shares memory: %+v", sm.Client)
+	}
+	types, err := m.svc.MirrorTypes(m.e.ctx, m.system)
+	if err != nil || len(types) != 1 {
+		t.Fatalf("types = %+v, %v", types, err)
+	}
+	types[0].TargetFields[0].Enum[0] = "changed"
+	types[0].Presets[0].Config["index_url"] = "https://evil.example"
+	view, _ = m.svc.StorageMirror(m.e.ctx, m.system, m.st.ID)
+	view.Agent.Usage[0].Bytes = 1
+	types, _ = m.svc.MirrorTypes(m.e.ctx, m.system)
+	view, _ = m.svc.StorageMirror(m.e.ctx, m.system, m.st.ID)
+	if types[0].TargetFields[0].Enum[0] != "linux-x86_64" || types[0].Presets[0].Config["index_url"] != "https://pypi.org/simple" || view.Agent.Usage[0].Bytes != 42 {
+		t.Fatalf("serve cache shares memory: %+v, %+v", types[0], view.Agent.Usage)
 	}
 }
 
@@ -733,5 +777,110 @@ func TestRemoveAIRoleBlockedWhileProfileAssigned(t *testing.T) {
 	}
 	if _, err := m.svc.SetServerRoles(m.e.ctx, m.system, m.both.ID, []string{routing.ServerRoleStorage}); err != nil {
 		t.Fatalf("remove ai after unassigning: %v", err)
+	}
+}
+
+func TestProfileNameTaken(t *testing.T) {
+	m := newMirrorFixture(t)
+	src := m.source(t, "pypi", "https://pypi.org/simple", "")
+	srcs := []MirrorProfileSourceRequest{{SourceID: src.ID, Primary: true}}
+	m.profile(t, "base", srcs...)
+	other := m.profile(t, "other", srcs...)
+	_, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{Name: "base", Target: pypiTarget(), Sources: srcs})
+	wantErr(t, "create with a taken name", err, ErrMirrorNameTaken)
+	_, err = m.svc.UpdateMirrorProfile(m.e.ctx, m.system, other.ID, MirrorProfileRequest{Name: " base ", Target: pypiTarget(), Sources: srcs})
+	wantErr(t, "rename to a taken name", err, ErrMirrorNameTaken)
+	if _, err := m.svc.UpdateMirrorProfile(m.e.ctx, m.system, other.ID, MirrorProfileRequest{Name: "other", Target: pypiTarget(), Sources: srcs}); err != nil {
+		t.Fatalf("keeping its own name: %v", err)
+	}
+}
+
+func TestUpdateSourceTypeChecksPrefill(t *testing.T) {
+	m := newMirrorFixture(t)
+	files := MirrorTypeDTO{
+		Type: "files", AdapterVersion: 1,
+		ConfigFields: []MirrorFieldDTO{{Name: "base_url", Kind: "url", Required: true}},
+		TargetFields: []MirrorFieldDTO{}, Presets: []MirrorPresetDTO{},
+	}
+	m.reportServe(t, m.both.ID, mirrorPypiType(1), files)
+	pypi := m.source(t, "pypi", "https://pypi.org/simple", "")
+	gh, err := m.svc.CreateMirrorSource(m.e.ctx, m.system, MirrorSourceRequest{Name: "gh", Type: "files", Config: map[string]string{"base_url": "https://github.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{
+		Name: "p", Target: pypiTarget(),
+		Sources: []MirrorProfileSourceRequest{{SourceID: pypi.ID, Primary: true}, {SourceID: gh.ID}},
+		Prefill: []MirrorPrefillEntryDTO{{Type: "files", Spec: "org/repo/releases/v1/tool.tar.gz"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Turning gh into a pypi source leaves the profile without a files
+	// source, so its files prefill entry would dangle.
+	_, err = m.svc.UpdateMirrorSource(m.e.ctx, m.system, gh.ID, MirrorSourceRequest{Name: "gh", Type: "pypi", Config: map[string]string{"index_url": "https://gh.example/simple"}})
+	wantErr(t, "type change orphaning a prefill entry", err, ErrMirrorConfigInvalid)
+	if err == nil || !strings.Contains(err.Error(), `profile "p"`) {
+		t.Fatalf("error does not name the profile: %v", err)
+	}
+}
+
+// failingMirrorStore fails PutMirrorIdentity from its failFrom-th call on
+// (1-based; 0 never fails).
+type failingMirrorStore struct {
+	routing.Store
+	calls, failFrom int
+}
+
+var errMirrorStoreDown = errors.New("store down")
+
+func (f *failingMirrorStore) PutMirrorIdentity(ctx context.Context, id routing.MirrorIdentity) error {
+	f.calls++
+	if f.failFrom > 0 && f.calls >= f.failFrom {
+		return errMirrorStoreDown
+	}
+	return f.Store.PutMirrorIdentity(ctx, id)
+}
+
+func TestMirrorPartialWriteStillNotifies(t *testing.T) {
+	m := newMirrorFixture(t)
+	src := m.source(t, "pypi", "https://pypi.org/simple", "")
+	prof := m.profile(t, "p", MirrorProfileSourceRequest{SourceID: src.ID, Primary: true})
+	fs := &failingMirrorStore{Store: m.e.routes}
+	m.svc.routes = fs
+
+	// The settings land, the key does not: the server's document is still
+	// published.
+	fs.failFrom = 1
+	m.notified = nil
+	_, err := m.svc.PutStorageMirror(m.e.ctx, m.system, m.st.ID, StorageMirrorRequest{Sources: []StorageMirrorSourceRequest{{SourceID: src.ID}}})
+	wantErr(t, "identity put fails after the settings", err, errMirrorStoreDown)
+	if all, _ := m.e.routes.StorageMirrorSettingsAll(m.e.ctx); len(all) != 1 || len(all[0].Sources) != 1 {
+		t.Fatalf("settings = %+v", all)
+	}
+	if !slices.Contains(m.notified, m.st.ID) {
+		t.Fatalf("partial storage write notified %v", m.notified)
+	}
+
+	// Rotation: the first key rotates, the second fails.
+	fs.failFrom = 0
+	if _, err := m.svc.PutStorageMirror(m.e.ctx, m.system, m.both.ID, StorageMirrorRequest{Sources: []StorageMirrorSourceRequest{{SourceID: src.ID}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.svc.PutServerMirror(m.e.ctx, m.system, m.both.ID, ServerMirrorRequest{ProfileID: &prof.ID}); err != nil {
+		t.Fatal(err)
+	}
+	fs.calls, fs.failFrom = 0, 2
+	m.notified = nil
+	wantErr(t, "second rotation fails", m.svc.RotateServerMirrorKey(m.e.ctx, m.system, m.both.ID), errMirrorStoreDown)
+	if !slices.Contains(m.notified, m.both.ID) {
+		t.Fatalf("partial rotation notified %v", m.notified)
+	}
+
+	// A failure before any store write notifies no one.
+	fs.calls, fs.failFrom = 0, 1
+	m.notified = nil
+	wantErr(t, "first rotation fails", m.svc.RotateServerMirrorKey(m.e.ctx, m.system, m.both.ID), errMirrorStoreDown)
+	if len(m.notified) != 0 {
+		t.Fatalf("failed rotation notified %v", m.notified)
 	}
 }

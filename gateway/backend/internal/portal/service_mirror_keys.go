@@ -69,9 +69,14 @@ func (s *Service) RotateServerMirrorKey(ctx context.Context, p auth.Token, serve
 		if len(rotated) == 0 {
 			return nil, ErrMirrorNotFound
 		}
-		for _, id := range rotated {
+		for i, id := range rotated {
 			if err := s.routes.PutMirrorIdentity(ctx, id); err != nil {
-				return nil, mirrorStoreErr(err)
+				err = mirrorStoreErr(err)
+				if i > 0 {
+					// An earlier key is already rotated.
+					return []string{srv.ID}, partialMirrorWrite(err)
+				}
+				return nil, err
 			}
 		}
 		return []string{srv.ID}, nil

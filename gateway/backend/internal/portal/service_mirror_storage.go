@@ -150,17 +150,20 @@ func (s *Service) PutStorageMirror(ctx context.Context, p auth.Token, serverID s
 		if err := s.routes.PutStorageMirrorSettings(ctx, settings); err != nil {
 			return nil, mirrorStoreErr(err)
 		}
+		// The settings are stored: an identity failure from here on is a
+		// partial write.
+		extra := []string{srv.ID}
 		switch {
 		case issue != nil:
 			if err := s.routes.PutMirrorIdentity(ctx, *issue); err != nil {
-				return nil, mirrorStoreErr(err)
+				return extra, partialMirrorWrite(mirrorStoreErr(err))
 			}
 		case len(settings.Sources) == 0 && hasKey:
 			if err := s.routes.DeleteMirrorIdentity(ctx, srv.ID, routing.MirrorIdentityStorage); err != nil && !errors.Is(err, routing.ErrMirrorNotFound) {
-				return nil, err
+				return extra, partialMirrorWrite(err)
 			}
 		}
-		return []string{srv.ID}, nil
+		return extra, nil
 	})
 	if err != nil {
 		return StorageMirrorDTO{}, err
