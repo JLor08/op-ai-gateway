@@ -87,6 +87,19 @@ describe('MirrorPrefillPanel', () => {
     expect(screen.getByText(new RegExp(t.mirrorPrefillResolver('Store A')))).toBeInTheDocument();
   });
 
+  it.each([
+    ['list_changed', t.mirrorPrefillTriggerListChanged],
+    ['target_changed', t.mirrorPrefillTriggerTargetChanged],
+    ['sources_changed', t.mirrorPrefillTriggerSourcesChanged],
+    ['manual', t.mirrorPrefillTriggerManual],
+  ])('names the %s trigger', async (kind, label) => {
+    renderIt({
+      listMirrorPrefillRuns: vi.fn(async () => [run({ trigger_kind: kind })]),
+      startMirrorPrefill: vi.fn(),
+    });
+    expect(await screen.findByText(new RegExp(label))).toBeInTheDocument();
+  });
+
   it('shows a server the caller may not see as not visible, keeping its progress', async () => {
     const hidden = {
       server_id: '',

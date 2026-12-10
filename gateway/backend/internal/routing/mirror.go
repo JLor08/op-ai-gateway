@@ -37,6 +37,11 @@ const (
 
 	MirrorPrefillTriggerManual      = "manual"
 	MirrorPrefillTriggerListChanged = "list_changed"
+	// MirrorPrefillTriggerTargetChanged and MirrorPrefillTriggerSourcesChanged
+	// start a run after the profile's target, or its sources (set, order or
+	// primary), changed while its list did not.
+	MirrorPrefillTriggerTargetChanged  = "target_changed"
+	MirrorPrefillTriggerSourcesChanged = "sources_changed"
 )
 
 // States of a cache delete (MirrorCacheDelete). A delete is active until

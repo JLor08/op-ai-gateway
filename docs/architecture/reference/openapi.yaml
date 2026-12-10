@@ -3483,8 +3483,10 @@ paths:
       summary: Replace a storage mirror profile
       description: >
         Body as for the create; answers 200 with the profile. A changed prefill
-        list supersedes the active run (mirror.prefill_superseded) and starts a
-        list_changed run. System scope only (403 portal.principal_forbidden).
+        list, target or source set (ids, order, primary) supersedes the active
+        run (mirror.prefill_superseded) and starts a list_changed,
+        target_changed or sources_changed run (the list first). System scope
+        only (403 portal.principal_forbidden).
         404 mirror.not_found, 400 and 409 as for the create.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
@@ -3519,11 +3521,11 @@ paths:
         Answers {"data": [run]} with the last 20 runs, newest first, a run being
         {id, profile_id, resolver_server_id, resolver_name, state (queued,
         resolving, filling, done, failed), code, trigger_kind (manual,
-        list_changed), created_at, started_at, finished_at, results [{position,
+        list_changed, target_changed, sources_changed), created_at, started_at, finished_at, results [{position,
         type, spec, state, code, message}], failed_entries, fills [{server_id,
         name, source, holder_server_id, paths, state, done, failed, code}]}.
-        System scope or a manager of at least one storage server. 404
-        mirror.not_found.
+        System scope or a manager of at least one storage server; a server the
+        caller may not view has a blank id and name. 404 mirror.not_found.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

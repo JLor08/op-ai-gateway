@@ -545,6 +545,60 @@ func TestListChangeStartsRun(t *testing.T) {
 	}
 }
 
+// TestTargetOrSourceChangeRestartsRun: a changed target or source set is a
+// change of what the profile prefills, so it supersedes the active run and
+// starts one (target_changed, sources_changed); the run document then always
+// matches the run. A list change keeps list_changed.
+func TestTargetOrSourceChangeRestartsRun(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	b := m.source(t, "b", "https://b.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID}, StorageMirrorSourceRequest{SourceID: b.ID})
+	first := m.start(t, prof.ID)
+	update := func(target map[string]string, specs []string, sources ...MirrorProfileSourceRequest) {
+		t.Helper()
+		if _, err := m.svc.UpdateMirrorProfile(m.e.ctx, m.system, prof.ID, MirrorProfileRequest{Name: "p", Target: target, Sources: sources, Prefill: pypiEntries(specs...)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	onlyA := MirrorProfileSourceRequest{SourceID: a.ID, Primary: true}
+	// The same profile again (the stored target carries the default
+	// manylinux) starts nothing.
+	update(pypiTarget(), []string{"torch"}, onlyA)
+	if runs := m.runs(t, prof.ID); len(runs) != 1 {
+		t.Fatalf("an unchanged profile started a run: %+v", runs)
+	}
+	target := pypiTarget()
+	target["python_version"] = "3.11"
+	update(target, []string{"torch"}, onlyA)
+	runs := m.runs(t, prof.ID)
+	if len(runs) != 2 || runs[1].ID != first.ID || runs[1].Code != mirrorCodePrefillSuperseded ||
+		runs[0].TriggerKind != routing.MirrorPrefillTriggerTargetChanged || runs[0].State != routing.MirrorPrefillQueued {
+		t.Fatalf("target change: runs = %+v", runs)
+	}
+	sec := m.serveSection(t, m.st.ID)
+	if len(sec.Prefill) != 1 || sec.Prefill[0].RunID != runs[0].ID || sec.Prefill[0].Target["python_version"] != "3.11" {
+		t.Fatalf("resolver document = %+v", sec.Prefill)
+	}
+	update(target, []string{"torch"}, onlyA, MirrorProfileSourceRequest{SourceID: b.ID})
+	runs = m.runs(t, prof.ID)
+	if len(runs) != 3 || runs[1].Code != mirrorCodePrefillSuperseded || runs[0].TriggerKind != routing.MirrorPrefillTriggerSourcesChanged {
+		t.Fatalf("source change: runs = %+v", runs)
+	}
+	// A changed primary is a source change too.
+	update(target, []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID}, MirrorProfileSourceRequest{SourceID: b.ID, Primary: true})
+	if runs = m.runs(t, prof.ID); len(runs) != 4 || runs[0].TriggerKind != routing.MirrorPrefillTriggerSourcesChanged {
+		t.Fatalf("primary change: runs = %+v", runs)
+	}
+	// A list change together with a target change is list_changed.
+	target["python_version"] = "3.12"
+	update(target, []string{"numpy"}, MirrorProfileSourceRequest{SourceID: a.ID}, MirrorProfileSourceRequest{SourceID: b.ID, Primary: true})
+	if runs = m.runs(t, prof.ID); len(runs) != 5 || runs[0].TriggerKind != routing.MirrorPrefillTriggerListChanged {
+		t.Fatalf("list and target change: runs = %+v", runs)
+	}
+}
+
 func TestPrefillResolverLost(t *testing.T) {
 	m := newPrefillFixture(t)
 	a := m.source(t, "a", "https://a.example.test/simple", "")

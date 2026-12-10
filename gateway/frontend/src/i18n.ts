@@ -5450,6 +5450,8 @@ const de = {
   mirrorPrefillNoRuns: 'Noch kein Prefill.',
   mirrorPrefillTriggerManual: 'manuell gestartet',
   mirrorPrefillTriggerListChanged: 'nach Änderung der Liste',
+  mirrorPrefillTriggerTargetChanged: 'nach Änderung des Ziels',
+  mirrorPrefillTriggerSourcesChanged: 'nach Änderung der Quellen',
   mirrorPrefillResolver: (a: string) => `aufgelöst von ${a}`,
   mirrorServerHidden: 'Server nicht sichtbar',
   mirrorPrefillFailedEntries: (a: number) =>
@@ -10437,6 +10439,8 @@ const en: PortalMessages = {
   mirrorPrefillNoRuns: 'No prefill run yet.',
   mirrorPrefillTriggerManual: 'started manually',
   mirrorPrefillTriggerListChanged: 'after a list change',
+  mirrorPrefillTriggerTargetChanged: 'after a target change',
+  mirrorPrefillTriggerSourcesChanged: 'after a source change',
   mirrorPrefillResolver: (a: string) => `resolved by ${a}`,
   mirrorServerHidden: 'Server not visible',
   mirrorPrefillFailedEntries: (a: number) => (a === 1 ? '1 entry failed' : `${a} entries failed`),

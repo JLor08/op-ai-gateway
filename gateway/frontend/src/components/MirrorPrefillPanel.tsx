@@ -48,11 +48,21 @@ function resultEntry(r: MirrorPrefillResult): string {
   return r.spec ? `${r.type}: ${r.spec}` : `#${r.position + 1}`;
 }
 
+function triggerLabel(kind: string, t: Translation): string {
+  switch (kind) {
+    case 'list_changed':
+      return t.mirrorPrefillTriggerListChanged;
+    case 'target_changed':
+      return t.mirrorPrefillTriggerTargetChanged;
+    case 'sources_changed':
+      return t.mirrorPrefillTriggerSourcesChanged;
+    default:
+      return t.mirrorPrefillTriggerManual;
+  }
+}
+
 function RunView({ run, t }: Readonly<{ run: MirrorPrefillRun; t: Translation }>) {
-  const trigger =
-    run.trigger_kind === 'list_changed'
-      ? t.mirrorPrefillTriggerListChanged
-      : t.mirrorPrefillTriggerManual;
+  const trigger = triggerLabel(run.trigger_kind, t);
   return (
     <Box data-testid={`mirror-prefill-run-${run.id}`} sx={{ mb: 2 }}>
       <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>

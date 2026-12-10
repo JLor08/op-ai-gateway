@@ -1099,10 +1099,10 @@ func (s *Service) CreateMirrorProfile(ctx context.Context, p auth.Token, req Mir
 	return s.mirrorProfileByID(ctx, id)
 }
 
-// UpdateMirrorProfile replaces a profile (system scope only). A changed
-// prefill list (entries or their order) restarts prefill: an active run of
-// the profile is superseded and, while the list is not empty, a list_changed
-// run starts (restartMirrorPrefill).
+// UpdateMirrorProfile replaces a profile (system scope only). A change of
+// what the profile prefills restarts prefill: an active run of the profile is
+// superseded and, while the list is not empty, a run starts
+// (restartMirrorPrefill) whose trigger names the change (prefillRestartTrigger).
 func (s *Service) UpdateMirrorProfile(ctx context.Context, p auth.Token, id string, req MirrorProfileRequest) (MirrorProfileDTO, error) {
 	if !isSystem(p) {
 		return MirrorProfileDTO{}, ErrPrincipalForbidden
@@ -1124,18 +1124,36 @@ func (s *Service) UpdateMirrorProfile(ctx context.Context, p auth.Token, id stri
 		if err := s.routes.UpdateMirrorProfile(ctx, prof); err != nil {
 			return nil, mirrorStoreErr(err)
 		}
-		if slices.Equal(cur.Prefill, prof.Prefill) {
+		trigger := prefillRestartTrigger(cur, prof)
+		if trigger == "" {
 			return nil, nil
 		}
 		// The profile is stored: a prefill failure from here on is a
 		// partial write.
-		extra, err := s.restartMirrorPrefill(ctx, prof.ID)
+		extra, err := s.restartMirrorPrefill(ctx, prof.ID, trigger)
 		return extra, partialMirrorWrite(err)
 	})
 	if err != nil {
 		return MirrorProfileDTO{}, err
 	}
 	return s.mirrorProfileByID(ctx, id)
+}
+
+// prefillRestartTrigger names what changed between two versions of a profile
+// that prefill depends on: the list (entries or order) first, then the
+// target, then the sources (set, order or primary). "" means nothing did.
+// A run resolves the list for the target from the sources, so a run started
+// before such a change no longer matches the profile.
+func prefillRestartTrigger(cur, next routing.MirrorProfile) string {
+	switch {
+	case !slices.Equal(cur.Prefill, next.Prefill):
+		return routing.MirrorPrefillTriggerListChanged
+	case !maps.Equal(cur.Target, next.Target):
+		return routing.MirrorPrefillTriggerTargetChanged
+	case !slices.Equal(cur.Sources, next.Sources):
+		return routing.MirrorPrefillTriggerSourcesChanged
+	}
+	return ""
 }
 
 // DeleteMirrorProfile removes a profile (system scope only); one assigned to

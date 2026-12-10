@@ -331,14 +331,18 @@ failures 1.
 
 A profile's prefill list holds entries `{type, spec}` (at most 500, 4 KiB per spec, 256 KiB in
 all). `POST .../profiles/{id}/prefill-runs` starts a run (`409 mirror.prefill_running` while
-the profile has an active one, `400 mirror.config_invalid` for an empty list). A change of the
-list supersedes the active run (`mirror.prefill_superseded`) and starts a `list_changed` run.
+the profile has an active one, `400 mirror.config_invalid` for an empty list). A change of what
+the profile prefills supersedes the active run (`mirror.prefill_superseded`) and, while the list
+holds entries, starts a run named after the change: `list_changed` (the entries or their order),
+else `target_changed` (the target), else `sources_changed` (the profile's sources, their order or
+the primary). A run therefore always resolves the profile as it is: its document is built from
+the profile's current target and sources, and any change of them is a new run.
 
 **Resolver choice.** Eligible are storage servers with the storage role that declare
 `mirror_serve`, have effective internet, report every entry type with its tool usable, serve at
 least one of the profile's sources and reach the others; the one serving the most sources wins,
-then the lowest id. None is `409 mirror.no_resolver` for a manual start; a `list_changed` run
-is recorded as failed with that code.
+then the lowest id. None is `409 mirror.no_resolver` for a manual start; a run started by a
+profile change is recorded as failed with that code.
 
 **The run on the resolver.** The agent opens an internal endpoint per run: plain HTTP on
 `127.0.0.1:0`, every path below `/r/<32-byte hex token>/<source>/`. Sources it serves itself are

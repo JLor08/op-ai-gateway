@@ -124,8 +124,8 @@ export interface MirrorPrefillFill {
   code: string;
 }
 
-// state: queued, resolving, filling, done or failed; trigger_kind: manual or
-// list_changed.
+// state: queued, resolving, filling, done or failed; trigger_kind: manual,
+// list_changed, target_changed or sources_changed.
 export interface MirrorPrefillRun {
   id: string;
   profile_id: string;

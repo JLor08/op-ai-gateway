@@ -285,8 +285,8 @@ func (s *Service) StartMirrorPrefill(ctx context.Context, p auth.Token, profileI
 
 // startMirrorPrefillLocked records a run of prof on the chosen resolver and
 // marks the resolver for publishing. A manual start without a resolver is
-// ErrMirrorNoResolver; a list_changed one records a failed run
-// (mirror.no_resolver) instead. Called with prefillMu held.
+// ErrMirrorNoResolver; a run started by a profile change records a failed
+// run (mirror.no_resolver) instead. Called with prefillMu held.
 func (s *Service) startMirrorPrefillLocked(ctx context.Context, in mirrorDocInputs, prof routing.MirrorProfile, active []routing.MirrorPrefillRun, trigger string, notify map[string]bool) (routing.MirrorPrefillRun, error) {
 	if len(prof.Prefill) == 0 {
 		return routing.MirrorPrefillRun{}, fmt.Errorf("%w: profile %q has no prefill entries", ErrMirrorConfigInvalid, prof.Name)
@@ -323,12 +323,12 @@ func (s *Service) startMirrorPrefillLocked(ctx context.Context, in mirrorDocInpu
 	return run, nil
 }
 
-// restartMirrorPrefill follows a changed prefill list of a stored profile:
-// its active run is superseded (failed, mirror.prefill_superseded) and, while
-// the list holds entries, a list_changed run starts. It returns the servers
-// whose documents changed, for the caller's publish (UpdateMirrorProfile runs
-// it under writeMu).
-func (s *Service) restartMirrorPrefill(ctx context.Context, profileID string) ([]string, error) {
+// restartMirrorPrefill follows a change of what a stored profile prefills
+// (its list, target or sources): its active run is superseded (failed,
+// mirror.prefill_superseded) and, while the list holds entries, a run with
+// the given trigger starts. It returns the servers whose documents changed,
+// for the caller's publish (UpdateMirrorProfile runs it under writeMu).
+func (s *Service) restartMirrorPrefill(ctx context.Context, profileID, trigger string) ([]string, error) {
 	s.mirror.prefillMu.Lock()
 	defer s.mirror.prefillMu.Unlock()
 	notify := map[string]bool{}
@@ -358,7 +358,7 @@ func (s *Service) restartMirrorPrefill(ctx context.Context, profileID string) ([
 		if len(prof.Prefill) == 0 {
 			return nil
 		}
-		_, err = s.startMirrorPrefillLocked(ctx, in, prof, rest, routing.MirrorPrefillTriggerListChanged, notify)
+		_, err = s.startMirrorPrefillLocked(ctx, in, prof, rest, trigger, notify)
 		return err
 	}()
 	return slices.Sorted(maps.Keys(notify)), err
