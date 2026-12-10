@@ -807,6 +807,18 @@ func TestHFNewlineAddedIsTakenAway(t *testing.T) {
 	}
 }
 
+func TestHFNewlineKeptWhenTextFollowsTheBlock(t *testing.T) {
+	o := testOptions(t)
+	p := rooted(o, environmentPath)
+	writeFile(t, p, []byte("PATH=x"), 0o644)
+	mustRun(t, o, "--system-tools", "--hf", "hf")
+	writeFile(t, p, append(readFile(t, p), "LANG=C\n"...), 0o644)
+	mustRun(t, o, "--remove")
+	if got := string(readFile(t, p)); got != "PATH=x\nLANG=C\n" {
+		t.Fatalf("/etc/environment after remove = %q", got)
+	}
+}
+
 func TestHFCRLFContentKeptByteForByte(t *testing.T) {
 	o := testOptions(t)
 	p := rooted(o, environmentPath)
@@ -892,6 +904,8 @@ func TestHFRemoveKeepsBackupWhenBlockIsGone(t *testing.T) {
 	if got := string(readFile(t, rooted(o, "/etc/op-ai-mirror/backup/environment"))); got != "A=1\n" {
 		t.Fatalf("backup = %q, want kept", got)
 	}
+	// The state is gone and the non-empty backup directory stays.
+	absent(t, rooted(o, statePath))
 }
 
 func TestHFRemoveDropsIdenticalBackupWithoutBlock(t *testing.T) {

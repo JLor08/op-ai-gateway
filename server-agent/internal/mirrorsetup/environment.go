@@ -45,6 +45,12 @@ func environmentBlock(port int, hf string) string {
 // (both included) and keeps every other line byte for byte. Without a
 // complete block it returns content unchanged.
 func stripBlock(content string) (string, bool) {
+	before, after, found := splitBlock(content)
+	return before + after, found
+}
+
+// splitBlock is stripBlock returning the text before and after the block.
+func splitBlock(content string) (before, after string, found bool) {
 	lines := strings.SplitAfter(content, "\n")
 	begin := -1
 	for i, l := range lines {
@@ -55,11 +61,11 @@ func stripBlock(content string) (string, bool) {
 			}
 		case envBlockEnd:
 			if begin >= 0 {
-				return strings.Join(lines[:begin], "") + strings.Join(lines[i+1:], ""), true
+				return strings.Join(lines[:begin], ""), strings.Join(lines[i+1:], ""), true
 			}
 		}
 	}
-	return content, false
+	return content, "", false
 }
 
 // validEnvironmentBackup accepts "" and a backup of /etc/environment: its
@@ -256,13 +262,16 @@ func (s *setup) stripEnvironment(e envEntry, dst string, fi os.FileInfo) (bool, 
 	if err != nil {
 		return false, err
 	}
-	rest, found := stripBlock(string(raw))
+	before, after, found := splitBlock(string(raw))
 	if !found {
 		return false, nil
 	}
-	if e.NewlineAdded {
-		rest = strings.TrimSuffix(rest, "\n")
+	// The separator newline went in before the block: it goes only when the
+	// block was the last thing in the file.
+	if e.NewlineAdded && after == "" {
+		before = strings.TrimSuffix(before, "\n")
 	}
+	rest := before + after
 	if e.Created && rest == "" {
 		if err := os.Remove(dst); err != nil {
 			return false, err
