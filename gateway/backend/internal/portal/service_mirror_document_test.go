@@ -291,6 +291,50 @@ func TestMirrorClientSectionIncludesOwnListener(t *testing.T) {
 	}
 }
 
+// R-T16a: ServerMirror names the profile sources the document routes with
+// endpoints: [] (no serving server, or none reachable), in profile order.
+func TestServerMirrorNoNetworkPathFollowsDocument(t *testing.T) {
+	m := newMirrorDocFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	b := m.source(t, "b", "https://b.example.test/simple", "")
+	c := m.source(t, "c", "https://c.example.test/simple", "")
+	p := m.profile(t, "p", MirrorProfileSourceRequest{SourceID: c.ID}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true}, MirrorProfileSourceRequest{SourceID: b.ID})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.serve(t, m.st2.ID, true, StorageMirrorSourceRequest{SourceID: b.ID})
+
+	unassigned, err := m.svc.ServerMirror(m.e.ctx, m.system, m.ai.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unassigned.NoNetworkPath == nil || len(unassigned.NoNetworkPath) != 0 {
+		t.Fatalf("without a profile no_network_path = %#v, want []", unassigned.NoNetworkPath)
+	}
+	raw, _ := json.Marshal(unassigned)
+	if !strings.Contains(string(raw), `"no_network_path":[]`) {
+		t.Fatalf("wire shape = %s", raw)
+	}
+
+	m.assign(t, m.ai.ID, p.ID, false)
+	// st2's listener goes down: b keeps no endpoint; c is served by nobody.
+	m.listener(t, m.st2.ID, StorageCaps{BinariesDir: true, ListenPort: 7443, MaxConcurrentTransfers: 1})
+	dto, err := m.svc.ServerMirror(m.e.ctx, m.system, m.ai.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(dto.NoNetworkPath, []string{"c", "b"}) {
+		t.Fatalf("no_network_path = %v, want [c b]", dto.NoNetworkPath)
+	}
+	var empty []string
+	for _, r := range m.doc(t, m.ai.ID).Mirror.Sources {
+		if len(r.Endpoints) == 0 {
+			empty = append(empty, r.Name)
+		}
+	}
+	if !slices.Equal(dto.NoNetworkPath, empty) {
+		t.Fatalf("no_network_path = %v, document routes with endpoints: [] = %v", dto.NoNetworkPath, empty)
+	}
+}
+
 func TestMirrorClientSectionRequiresFeature(t *testing.T) {
 	m := newMirrorDocFixture(t)
 	a := m.source(t, "a", "https://a.example.test/simple", "")

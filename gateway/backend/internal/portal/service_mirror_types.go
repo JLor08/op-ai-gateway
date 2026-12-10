@@ -406,8 +406,10 @@ type MirrorSetupCommandDTO struct {
 
 // ServerMirrorDTO is an AI server's mirror: its profile (nil: none), container
 // access, when its read key was issued (nil: none), whether the agent declared
-// mirror_client, the agent's client report (nil until one), and the setup
-// commands (only while a profile is assigned).
+// mirror_client, the agent's client report (nil until one), the setup
+// commands (only while a profile is assigned) and the names of the profile's
+// sources the server has no network path to (the document routes them with
+// endpoints: []; the portal shows mirror.no_network_path).
 type ServerMirrorDTO struct {
 	ServerID        string                  `json:"server_id"`
 	ProfileID       *string                 `json:"profile_id"`
@@ -417,6 +419,7 @@ type ServerMirrorDTO struct {
 	Declared        bool                    `json:"declared"`
 	Client          *MirrorClientCaps       `json:"client"`
 	SetupCommands   []MirrorSetupCommandDTO `json:"setup_commands"`
+	NoNetworkPath   []string                `json:"no_network_path"`
 }
 
 // ServerMirrorRequest assigns a profile (nil or "": none, which removes the

@@ -206,16 +206,17 @@ func (s *Service) ServerMirror(ctx context.Context, p auth.Token, serverID strin
 }
 
 func (s *Service) serverMirrorDTO(ctx context.Context, srv routing.AIServer) (ServerMirrorDTO, error) {
-	st, err := s.loadMirrorState(ctx)
+	in, err := s.loadMirrorDocBase(ctx)
 	if err != nil {
 		return ServerMirrorDTO{}, err
 	}
+	st := in.st
 	_, client, err := s.mirrorCapsOf(ctx, srv.ID)
 	if err != nil {
 		return ServerMirrorDTO{}, err
 	}
 	dto := ServerMirrorDTO{
-		ServerID: srv.ID, Client: client, SetupCommands: []MirrorSetupCommandDTO{},
+		ServerID: srv.ID, Client: client, SetupCommands: []MirrorSetupCommandDTO{}, NoNetworkPath: []string{},
 		Declared: s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureMirrorClient),
 	}
 	id, ok := st.identity(srv.ID, routing.MirrorIdentityAI)
@@ -231,6 +232,15 @@ func (s *Service) serverMirrorDTO(ctx context.Context, srv routing.AIServer) (Se
 	pid := prof.ID
 	dto.ProfileID, dto.ProfileName = &pid, prof.Name
 	dto.SetupCommands = mirrorSetupCommands(prof, st.byID, client, id.ContainerAccess)
+	routes, err := s.mirrorClientRoutes(ctx, srv, prof, in)
+	if err != nil {
+		return ServerMirrorDTO{}, err
+	}
+	for _, r := range routes {
+		if len(r.Endpoints) == 0 {
+			dto.NoNetworkPath = append(dto.NoNetworkPath, r.Name)
+		}
+	}
 	return dto, nil
 }
 

@@ -542,7 +542,19 @@ func (s *Service) mirrorClientSection(ctx context.Context, srv routing.AIServer,
 	if key == "" {
 		return nil, nil
 	}
-	sec := &AgentMirrorClientSectionDTO{ReadKey: key, ContainerAccess: id.ContainerAccess, Sources: []AgentMirrorRouteSourceDTO{}}
+	routes, err := s.mirrorClientRoutes(ctx, srv, prof, in)
+	if err != nil {
+		return nil, err
+	}
+	return &AgentMirrorClientSectionDTO{ReadKey: key, ContainerAccess: id.ContainerAccess, Sources: routes}, nil
+}
+
+// mirrorClientRoutes are prof's sources as srv routes them, in profile order,
+// each with every server serving it as an endpoint in failover order. An
+// endpoint without a network path is left out; a source left without any
+// keeps an empty list (the portal shows it as mirror.no_network_path).
+func (s *Service) mirrorClientRoutes(ctx context.Context, srv routing.AIServer, prof routing.MirrorProfile, in mirrorDocInputs) ([]AgentMirrorRouteSourceDTO, error) {
+	out := []AgentMirrorRouteSourceDTO{}
 	serving := s.mirrorServers(in)
 	paths := map[string]*AgentMirrorEndpointDTO{} // per serving server; nil: no path
 	for _, ps := range prof.Sources {
@@ -554,6 +566,7 @@ func (s *Service) mirrorClientSection(ctx context.Context, srv routing.AIServer,
 		for _, sv := range serving[src.ID] {
 			ep, seen := paths[sv.srv.ID]
 			if !seen {
+				var err error
 				if ep, err = s.mirrorEndpoint(ctx, sv.srv, srv); err != nil {
 					return nil, err
 				}
@@ -563,9 +576,9 @@ func (s *Service) mirrorClientSection(ctx context.Context, srv routing.AIServer,
 				route.Endpoints = append(route.Endpoints, *ep)
 			}
 		}
-		sec.Sources = append(sec.Sources, route)
+		out = append(out, route)
 	}
-	return sec, nil
+	return out, nil
 }
 
 // mirrorEndpoint is the storage listener of storage as client reaches it
