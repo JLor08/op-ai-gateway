@@ -58,11 +58,15 @@ type MirrorSourceUsage struct {
 }
 
 // MirrorClientCaps is an agent's mirror client block (sample.MirrorClientCaps).
+// ContainerEnv is the environment a container on the Docker bridge passes:
+// the agent's own host environment with the bridge address (nil without
+// container access).
 type MirrorClientCaps struct {
 	Port            int                  `json:"port"`
 	Listening       bool                 `json:"listening"`
 	ContainerAccess bool                 `json:"container_access"`
 	BridgeAddr      string               `json:"bridge_addr"`
+	ContainerEnv    []string             `json:"container_env,omitempty"`
 	KeyHeld         bool                 `json:"key_held"`
 	Sources         []MirrorSourceStatus `json:"sources"`
 	Config          []MirrorConfigStatus `json:"config"`
@@ -409,9 +413,8 @@ type MirrorSetupCommandDTO struct {
 // mirror_client, the agent's client report (nil until one), the setup
 // commands (only while a profile is assigned), the names of the profile's
 // sources the server has no network path to (the document routes them with
-// endpoints: []; the portal shows mirror.no_network_path) and the name of the
-// profile's primary pypi source ("" without one), from which the portal shows
-// the index URL containers pass when container access is on.
+// endpoints: []; the portal shows mirror.no_network_path). The environment
+// containers pass is the agent's own (Client.ContainerEnv).
 type ServerMirrorDTO struct {
 	ServerID        string                  `json:"server_id"`
 	ProfileID       *string                 `json:"profile_id"`
@@ -422,7 +425,6 @@ type ServerMirrorDTO struct {
 	Client          *MirrorClientCaps       `json:"client"`
 	SetupCommands   []MirrorSetupCommandDTO `json:"setup_commands"`
 	NoNetworkPath   []string                `json:"no_network_path"`
-	PypiPrimary     string                  `json:"pypi_primary"`
 }
 
 // ServerMirrorRequest assigns a profile (nil or "": none, which removes the

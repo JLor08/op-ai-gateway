@@ -102,6 +102,21 @@ func (p Profile) split() (primary PySource, extras []PySource, ok bool) {
 	return p.PyPI[at], extras, true
 }
 
+// PyPINames are the names Env, PipConf and UVToml use: the primary pypi
+// source ("" when the profile has none) and the extras in profile order.
+// mirror-setup records the same two in its state, so the client can tell
+// whether the system files still match the profile.
+func (p Profile) PyPINames() (primary string, extras []string) {
+	pri, ex, ok := p.split()
+	if !ok {
+		return "", nil
+	}
+	for _, s := range ex {
+		extras = append(extras, s.Name)
+	}
+	return pri.Name, extras
+}
+
 // maxSourceNameLen is the longest source name (the wire rule).
 const maxSourceNameLen = 32
 

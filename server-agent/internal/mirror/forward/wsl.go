@@ -79,9 +79,12 @@ type wslState struct {
 	// generation configGen; nil before the first.
 	config    *sample.MirrorConfigStatus
 	configGen uint64
-	// setup is the setup state from the last mirror-config answer that
-	// carried one; nil before.
-	setup *sample.MirrorSetupStatus
+	// setup is the raw setup state from the last mirror-config answer that
+	// carried one (nil inside: absent); setupSeen is false before. The
+	// status is computed against the current document (setupRow), so a
+	// profile change shows at once, not at the next pass.
+	setup     []byte
+	setupSeen bool
 }
 
 func (s *wslState) target() string { return "wsl:" + s.h.Distro() }
@@ -107,11 +110,11 @@ func (s *wslState) configRow(gen uint64) sample.MirrorConfigStatus {
 	return row
 }
 
-func (s *wslState) setupRow() sample.MirrorSetupStatus {
-	if s.setup == nil {
+func (s *wslState) setupRow(want setupWant) sample.MirrorSetupStatus {
+	if !s.setupSeen {
 		return sample.MirrorSetupStatus{Target: s.target(), Binary: s.h.HelperPath(), State: setupUnknown}
 	}
-	return *s.setup
+	return setupStatus(s.target(), s.h.HelperPath(), s.setup, want)
 }
 
 // wslLoop runs the WSL config pass now and then every minute until ctx ends.
@@ -192,8 +195,7 @@ func (c *Client) wslConfigure(ctx context.Context, st *wslState, gen uint64, act
 		st.config, st.configGen = &row, gen
 	}
 	if err == nil || files != nil || setup != nil {
-		s := setupStatus(st.target(), st.h.HelperPath(), setupBytes(setup), c.o.Port)
-		st.setup = &s
+		st.setup, st.setupSeen = setupBytes(setup), true
 	}
 }
 

@@ -276,6 +276,12 @@ func TestClientContainerBind(t *testing.T) {
 	if !caps.Listening || !caps.ContainerAccess || caps.BridgeAddr != "::1" {
 		t.Fatalf("caps = %+v", caps)
 	}
+	// The container environment is the host's, with the bridge address.
+	want := testProfile(port)
+	want.Host = "::1"
+	if !slices.Equal(caps.ContainerEnv, clientcfg.Env(want)) || !slices.Contains(caps.ContainerEnv, "UV_INDEX_STRATEGY=unsafe-best-match") {
+		t.Fatalf("container env = %q, want %q", caps.ContainerEnv, clientcfg.Env(want))
+	}
 	if resp, body := get(t, http.MethodGet, "http://"+bridgeAddr+"/pypi/simple/", nil); resp.StatusCode != http.StatusOK || body != "index" {
 		t.Fatalf("via the bridge: status %d body %q", resp.StatusCode, body)
 	}
@@ -286,7 +292,7 @@ func TestClientContainerBind(t *testing.T) {
 	if reachable(bridgeAddr) || !reachable("127.0.0.1:"+strconv.Itoa(port)) {
 		t.Fatal("container access off did not close only the bridge listener")
 	}
-	if caps := c.Caps(); caps.ContainerAccess || caps.BridgeAddr != "" {
+	if caps := c.Caps(); caps.ContainerAccess || caps.BridgeAddr != "" || caps.ContainerEnv != nil {
 		t.Fatalf("caps = %+v", caps)
 	}
 }
@@ -348,7 +354,7 @@ func TestClientWSLOnlyWhenRunning(t *testing.T) {
 	st := newStorage(t, ok("index"))
 	port := freePort(t)
 	stopped := &fakeHelper{distro: "Stopped", features: bothFeatures}
-	running := &fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles(), setup: json.RawMessage(`{"version":1,"port":` + strconv.Itoa(port) + `,"system_tools":true}`)}
+	running := &fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles(), setup: json.RawMessage(`{"version":1,"port":` + strconv.Itoa(port) + `,"system_tools":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"]}`)}
 	c := newTestClient(t, Options{Port: port, WSL: []HelperCaller{stopped, running}})
 	c.Apply(docWith(testSection(st.endpoint(t, "s1"))))
 
@@ -497,14 +503,47 @@ func TestClientSetupStatus(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(`{"version":1,"port":` + strconv.Itoa(port) + `,"system_tools":true,"containers":true,"pypi":"pypi","files":[],"at":"2026-12-10T12:00:00Z"}`)
-	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent || row.Port != port || !row.SystemTools || !row.Containers {
+	p := strconv.Itoa(port)
+	write(`{"version":1,"port":` + p + `,"system_tools":true,"containers":false,"pypi":"pypi","pypi_extra":["pytorch-cu128"],"files":[],"at":"2026-12-10T12:00:00Z"}`)
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent || row.Port != port || !row.SystemTools || row.Containers {
 		t.Fatalf("current state: %+v", row)
 	}
 	write(`{"version":1,"port":7481}`)
 	if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated || row.Port != 7481 {
 		t.Fatalf("other port: %+v, want outdated", row)
 	}
+	// What mirror-setup wrote no longer matches the profile: the primary,
+	// the extras (in order) or container access.
+	for what, state := range map[string]string{
+		"other primary":   `{"version":1,"port":` + p + `,"system_tools":true,"pypi":"pypi-old","pypi_extra":["pytorch-cu128"]}`,
+		"missing extra":   `{"version":1,"port":` + p + `,"system_tools":true,"pypi":"pypi"}`,
+		"extra too many":  `{"version":1,"port":` + p + `,"system_tools":true,"pypi":"pypi","pypi_extra":["pytorch-cu128","pytorch-cu126"]}`,
+		"containers kept": `{"version":1,"port":` + p + `,"system_tools":true,"containers":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"]}`,
+	} {
+		write(state)
+		if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated {
+			t.Errorf("%s: %+v, want outdated", what, row)
+		}
+	}
+	// Container access turned on in the portal: a setup without
+	// --containers is outdated, one with it current.
+	sec := testSection(st.endpoint(t, "s1"))
+	sec.ContainerAccess = true
+	c.Apply(docWith(sec))
+	write(`{"version":1,"port":` + p + `,"system_tools":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"]}`)
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated {
+		t.Fatalf("containers missing: %+v, want outdated", row)
+	}
+	write(`{"version":1,"port":` + p + `,"system_tools":true,"containers":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"]}`)
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent {
+		t.Fatalf("containers recorded: %+v, want current", row)
+	}
+	// Without system tools the pypi sources are not compared.
+	write(`{"version":1,"port":` + p + `,"containers":true}`)
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent {
+		t.Fatalf("containers only: %+v, want current", row)
+	}
+	c.Apply(docWith(testSection(st.endpoint(t, "s1"))))
 	write(`not json`)
 	if row := setupRow(c.Caps(), TargetNative); row.State != setupUnknown {
 		t.Fatalf("garbage: %+v, want unknown", row)
@@ -528,6 +567,24 @@ func TestClientSetupStatus(t *testing.T) {
 		if row := setupRow(wc.Caps(), "wsl:Ubuntu"); row.State != tc.want || row.Binary != "/opt/op/op-ai-server-agent" {
 			t.Errorf("setup %q: %+v, want %s", tc.setup, row, tc.want)
 		}
+	}
+
+	// A WSL setup follows a profile change at once, before the next pass.
+	h := &fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles(),
+		setup: json.RawMessage(`{"version":1,"port":` + p + `,"system_tools":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"]}`)}
+	wc := newTestClient(t, Options{Port: port, WSL: []HelperCaller{h}})
+	wc.Apply(docWith(testSection(st.endpoint(t, "s1"))))
+	wc.wslPass(context.Background())
+	if row := setupRow(wc.Caps(), "wsl:Ubuntu"); row.State != setupCurrent {
+		t.Fatalf("wsl before the change: %+v, want current", row)
+	}
+	eps := []transfer.MirrorEndpoint{st.endpoint(t, "s1")}
+	wc.Apply(docWith(&transfer.MirrorClientSection{ReadKey: testKey, Sources: []transfer.MirrorRouteSource{
+		{Name: "pypi", Type: "pypi", Primary: true, Endpoints: eps},
+		{Name: "pytorch-cu126", Type: "pypi", Endpoints: eps},
+	}}))
+	if row := setupRow(wc.Caps(), "wsl:Ubuntu"); row.State != setupOutdated {
+		t.Fatalf("wsl after an extra changed: %+v, want outdated", row)
 	}
 }
 

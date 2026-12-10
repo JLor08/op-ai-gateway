@@ -3618,8 +3618,9 @@ paths:
       description: >
         Answers {server_id, profile_id, profile_name, container_access,
         key_created_at, declared, client (the agent's mirror_client block),
-        setup_commands [{target, command}], no_network_path, pypi_primary}.
-        Server view right. 404 server.not_found.
+        setup_commands [{target, command}], no_network_path}. The client block
+        carries container_env, the environment a container passes (with
+        container access). Server view right. 404 server.not_found.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

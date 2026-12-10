@@ -13,6 +13,7 @@ import (
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -498,7 +499,15 @@ const (
 	maxMirrorClientBinaryLen     = 4096
 	// maxMirrorTargetLen bounds a client target: native or wsl:<distro>.
 	maxMirrorTargetLen = 128
+	// The container environment's bounds: the agent produces nine names at
+	// most, and an entry grows with the extra indexes (the agent leaves the
+	// whole environment out past this length).
+	maxMirrorClientEnvEntries  = 16
+	maxMirrorClientEnvEntryLen = 32 << 10
 )
+
+// mirrorEnvNameRE is a container environment entry's name.
+var mirrorEnvNameRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 
 // agentMirrorCaps is the wire shape of the telemetry "mirror" block (mirrors
 // the agent's sample.MirrorCaps).
@@ -675,7 +684,28 @@ func validMirrorClientCaps(raw json.RawMessage) (agentMirrorClientCaps, bool) {
 		}
 	}
 	c.Setup = setups
+	if !validMirrorContainerEnv(c.ContainerEnv) {
+		c.ContainerEnv = nil
+	}
 	return c, true
+}
+
+// validMirrorContainerEnv checks the container environment: at most
+// maxMirrorClientEnvEntries NAME=value entries, each within
+// maxMirrorClientEnvEntryLen and free of control characters. The portal
+// prints it, so one bad entry drops the whole environment.
+func validMirrorContainerEnv(env []string) bool {
+	if len(env) > maxMirrorClientEnvEntries {
+		return false
+	}
+	for _, kv := range env {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok || len(kv) > maxMirrorClientEnvEntryLen || !mirrorEnvNameRE.MatchString(name) ||
+			strings.ContainsFunc(value, unicode.IsControl) {
+			return false
+		}
+	}
+	return true
 }
 
 // validMirrorClientConfig checks one config row's target, state and files.

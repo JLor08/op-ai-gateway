@@ -39,7 +39,7 @@ const (
 )
 
 var (
-	mirrorSourceNameRE    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	mirrorSourceNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 	// mirrorCredentialEnvRE keeps a source credential inside its own
 	// namespace, so the gateway can never name the agent's own secrets
 	// (OP_AGENT_*) or storage_hf_token_env's variable; the agent enforces the

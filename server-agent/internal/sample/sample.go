@@ -291,12 +291,15 @@ type MirrorSourceUsage struct {
 // Port and whether it is Listening, whether it also listens for containers
 // (ContainerAccess) and on which bridge address, whether a read key is held
 // (KeyHeld; never the key), and the per-source, per-target config and
-// per-target setup state.
+// per-target setup state. ContainerEnv is the environment a container on the
+// Docker bridge passes to use the mirror: the host's (clientcfg.Env) with the
+// bridge address; nil without container access or a bridge listener.
 type MirrorClientCaps struct {
 	Port            int                  `json:"port"`
 	Listening       bool                 `json:"listening"`
 	ContainerAccess bool                 `json:"container_access"`
 	BridgeAddr      string               `json:"bridge_addr"`
+	ContainerEnv    []string             `json:"container_env,omitempty"`
 	KeyHeld         bool                 `json:"key_held"`
 	Sources         []MirrorSourceStatus `json:"sources"`
 	Config          []MirrorConfigStatus `json:"config"`

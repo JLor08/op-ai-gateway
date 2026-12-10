@@ -68,6 +68,10 @@ const (
 	maxSetupStateBytes = 64 << 10
 	// setupStateVersion is the state.json version mirror-setup writes.
 	setupStateVersion = 1
+	// maxContainerEnvEntryLen bounds one container environment entry, the
+	// gateway's bound: a longer entry (hundreds of extra indexes) leaves the
+	// container environment out of the report.
+	maxContainerEnvEntryLen = 32 << 10
 )
 
 // Options configure a Client.
@@ -323,12 +327,23 @@ func (c *Client) publishEnvLocked() {
 // Without Home there is no native config row; without Home or
 // SetupStatePath no native setup row.
 func (c *Client) Caps() *sample.MirrorClientCaps {
-	setup := []sample.MirrorSetupStatus{}
-	if c.o.Home != "" && c.o.SetupStatePath != "" {
-		setup = append(setup, c.nativeSetup())
+	native := c.o.Home != "" && c.o.SetupStatePath != ""
+	var nativeRaw []byte
+	var nativeErr error
+	if native {
+		nativeRaw, nativeErr = readSetupState(c.o.SetupStatePath)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	want := c.setupWantLocked()
+	setup := []sample.MirrorSetupStatus{}
+	if native {
+		row := sample.MirrorSetupStatus{Target: TargetNative, Binary: c.o.Executable, State: setupUnknown}
+		if nativeErr == nil {
+			row = setupStatus(TargetNative, c.o.Executable, nativeRaw, want)
+		}
+		setup = append(setup, row)
+	}
 	caps := &sample.MirrorClientCaps{
 		Port:            c.o.Port,
 		Listening:       c.lo != nil,
@@ -338,6 +353,9 @@ func (c *Client) Caps() *sample.MirrorClientCaps {
 	}
 	if c.br != nil {
 		caps.BridgeAddr = c.br.ip.String()
+		if c.active && c.containerAccess {
+			caps.ContainerEnv = containerEnv(c.profile, caps.BridgeAddr)
+		}
 	}
 	caps.Config = []sample.MirrorConfigStatus{}
 	if c.native != nil {
@@ -348,9 +366,24 @@ func (c *Client) Caps() *sample.MirrorClientCaps {
 	caps.Setup = setup
 	for _, st := range c.wsl {
 		caps.Config = append(caps.Config, st.configRow(c.gen))
-		caps.Setup = append(caps.Setup, st.setupRow())
+		caps.Setup = append(caps.Setup, st.setupRow(want))
 	}
 	return caps
+}
+
+// containerEnv is the host's mirror environment (clientcfg.Env of the
+// profile) with the forwarder at the bridge address, so a container
+// resolves exactly as the host does: the primary, the extras and the uv
+// settings. nil when an entry exceeds the report's bound.
+func containerEnv(p clientcfg.Profile, bridge string) []string {
+	p.Host = bridge
+	env := clientcfg.Env(p)
+	for _, kv := range env {
+		if len(kv) > maxContainerEnvEntryLen {
+			return nil
+		}
+	}
+	return env
 }
 
 // profileOf is the client profile of sources: the forwarder at
@@ -418,36 +451,68 @@ func configStatus(target string, files []clientcfg.FileStatus, err error) sample
 	return row
 }
 
-// nativeSetup reads the native setup state.
-func (c *Client) nativeSetup() sample.MirrorSetupStatus {
-	unknown := sample.MirrorSetupStatus{Target: TargetNative, Binary: c.o.Executable, State: setupUnknown}
-	f, err := os.Open(c.o.SetupStatePath)
+// readSetupState reads the native setup state: nil without one, an error
+// when it cannot be read or exceeds maxSetupStateBytes.
+func readSetupState(path string) ([]byte, error) {
+	f, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return setupStatus(TargetNative, c.o.Executable, nil, c.o.Port)
+		return nil, nil
 	}
 	if err != nil {
-		return unknown
+		return nil, err
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, maxSetupStateBytes+1))
-	if err != nil || len(raw) > maxSetupStateBytes {
-		return unknown
+	if err != nil {
+		return nil, err
 	}
-	return setupStatus(TargetNative, c.o.Executable, raw, c.o.Port)
+	if len(raw) > maxSetupStateBytes {
+		return nil, errors.New("setup state too large")
+	}
+	if raw == nil {
+		raw = []byte{}
+	}
+	return raw, nil
 }
 
 // setupState is the part of mirror-setup's state.json the status reads.
 type setupState struct {
-	Version     int  `json:"version"`
-	Port        int  `json:"port"`
-	SystemTools bool `json:"system_tools"`
-	Containers  bool `json:"containers"`
+	Version     int      `json:"version"`
+	Port        int      `json:"port"`
+	SystemTools bool     `json:"system_tools"`
+	Containers  bool     `json:"containers"`
+	PyPI        string   `json:"pypi"`
+	PyPIExtra   []string `json:"pypi_extra"`
+}
+
+// setupWant is what a current mirror-setup has written for the client's
+// document: the port, and with a mirror section (Known) the profile's pypi
+// primary, its extras in order and container access, the values of the
+// command the portal prints.
+type setupWant struct {
+	Port       int
+	Known      bool
+	Primary    string
+	Extras     []string
+	Containers bool
+}
+
+// setupWantLocked is setupWant for the current state. Called with c.mu
+// held.
+func (c *Client) setupWantLocked() setupWant {
+	w := setupWant{Port: c.o.Port, Known: c.active}
+	if c.active {
+		w.Primary, w.Extras = c.profile.PyPINames()
+		w.Containers = c.containerAccess
+	}
+	return w
 }
 
 // setupStatus is a target's setup status from its state file: absent
 // without one (raw nil), unknown when it is not a version 1 state object,
-// outdated when its port is not port, else current.
-func setupStatus(target, binary string, raw []byte, port int) sample.MirrorSetupStatus {
+// outdated when what it recorded no longer matches want (setupMatches),
+// else current.
+func setupStatus(target, binary string, raw []byte, want setupWant) sample.MirrorSetupStatus {
 	row := sample.MirrorSetupStatus{Target: target, Binary: binary, State: setupAbsent}
 	if raw == nil {
 		return row
@@ -459,10 +524,28 @@ func setupStatus(target, binary string, raw []byte, port int) sample.MirrorSetup
 	}
 	row.Port, row.SystemTools, row.Containers = s.Port, s.SystemTools, s.Containers
 	row.State = setupCurrent
-	if s.Port != port {
+	if !setupMatches(s, want) {
 		row.State = setupOutdated
 	}
 	return row
+}
+
+// setupMatches reports whether a recorded setup still fits the document:
+// the same port; and with a mirror section, the same container access and,
+// when the system tools were set up, the same pypi primary and extras in
+// the same order (the system files name the sources, so a renamed, removed
+// or added source leaves them pointing at the wrong indexes).
+func setupMatches(s setupState, want setupWant) bool {
+	if s.Port != want.Port {
+		return false
+	}
+	if !want.Known {
+		return true
+	}
+	if s.Containers != want.Containers {
+		return false
+	}
+	return !s.SystemTools || (s.PyPI == want.Primary && slices.Equal(s.PyPIExtra, want.Extras))
 }
 
 // reconcileLocked brings the listeners to the wanted state: the loopback

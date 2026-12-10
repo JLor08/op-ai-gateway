@@ -236,6 +236,44 @@ func TestValidMirrorClientCapsDropsPartsOnly(t *testing.T) {
 	}
 }
 
+// TestValidMirrorClientCapsContainerEnv: the container environment is kept
+// when every entry is a NAME=value line inside the bounds, and dropped as a
+// whole otherwise (the rest of the block stays).
+func TestValidMirrorClientCapsContainerEnv(t *testing.T) {
+	block := func(env string) string {
+		return `{"port":7480,"bridge_addr":"172.17.0.1","container_env":` + env + `,"sources":[],"config":[],"setup":[]}`
+	}
+	good := `["PIP_INDEX_URL=http://172.17.0.1:7480/pypi/simple/","OP_MIRROR_CA_FILE=","UV_INDEX=pytorch=http://172.17.0.1:7480/pytorch/simple/"]`
+	c, ok := validMirrorClientCaps(json.RawMessage(block(good)))
+	if !ok || len(c.ContainerEnv) != 3 || c.ContainerEnv[2] != "UV_INDEX=pytorch=http://172.17.0.1:7480/pytorch/simple/" {
+		t.Fatalf("good env = %q ok=%v", c.ContainerEnv, ok)
+	}
+	tooMany := make([]string, maxMirrorClientEnvEntries+1)
+	for i := range tooMany {
+		tooMany[i] = `"A=b"`
+	}
+	for what, env := range map[string]string{
+		"no name":     `["=x"]`,
+		"no equals":   `["PIP_INDEX_URL"]`,
+		"lower name":  `["pip=x"]`,
+		"newline":     `["A=b\nB=c"]`,
+		"too long":    `["A=` + strings.Repeat("x", maxMirrorClientEnvEntryLen) + `"]`,
+		"too many":    `[` + strings.Join(tooMany, ",") + `]`,
+		"wrong typed": `"A=b"`,
+	} {
+		c, ok := validMirrorClientCaps(json.RawMessage(block(env)))
+		if what == "wrong typed" {
+			if ok {
+				t.Errorf("%s: accepted", what)
+			}
+			continue
+		}
+		if !ok || c.ContainerEnv != nil || c.BridgeAddr != "172.17.0.1" {
+			t.Errorf("%s: env = %q ok=%v, want it dropped alone", what, c.ContainerEnv, ok)
+		}
+	}
+}
+
 // The telemetry's mirror blocks reach the portal canonical and validated, in
 // the same combined call as the storage and install blocks.
 func TestIngestMirrorCapsReachPortal(t *testing.T) {

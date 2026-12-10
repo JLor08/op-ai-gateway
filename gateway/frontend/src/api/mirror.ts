@@ -231,6 +231,9 @@ export interface MirrorClientCaps {
   listening: boolean;
   container_access: boolean;
   bridge_addr: string;
+  // The environment a container on the Docker bridge passes: the agent's own
+  // host environment with the bridge address. Absent without container access.
+  container_env?: string[] | null;
   key_held: boolean;
   sources: MirrorSourceStatus[] | null;
   config: MirrorConfigStatus[] | null;
@@ -254,8 +257,6 @@ export interface ServerMirror {
   setup_commands: MirrorSetupCommand[];
   // The profile's sources the server has no network path to.
   no_network_path: string[];
-  // The profile's primary pypi source ('' without one).
-  pypi_primary: string;
 }
 
 export interface ServerMirrorRequest {

@@ -262,10 +262,24 @@ extras in profile order), all pointing at the forwarder:
 - **Windows:** the native agent writes no pip or uv file (they read `%APPDATA%` there); its
   WSL distros are configured as in [§7](#7-wsl-distros).
 
+- **Containers** started by the operator get no automatic environment. With container access
+  on and the bridge listener bound, the agent reports `container_env`: the same environment the
+  host gets (the list above, made by the same function), with the forwarder at the `docker0`
+  address instead of `127.0.0.1`, so a container resolves exactly as the host does: the
+  primary, the extras and `UV_INDEX_STRATEGY`. The portal prints it as an env file (one
+  `NAME=value` per line) to pass with `docker run --env-file`. An entry over 32 KiB leaves it
+  out; the gateway keeps at most 16 entries of `NAME=value` without control characters.
+
 The `mirror_client` block reports per target (`native`, `wsl:<distro>`) a config state
 (`current`, `user_owned`, `helper_outdated`, `pending`, `failed`) with each file's state
 (`written`, `unchanged`, `user_owned`, `removed`), and the `mirror-setup` state read from
-`/etc/op-ai-mirror/state.json` (`absent`, `current`, `outdated`, `unknown`).
+`/etc/op-ai-mirror/state.json` (`absent`, `current`, `outdated`, `unknown`). **`outdated`**
+means what `mirror-setup` recorded no longer matches the client's document, which the portal's
+command would change: another port; with a mirror section, another container access; and when
+the system tools were set up, another pypi primary or other extras (in order), since the system
+files name the sources. The status is computed against the current document on every report, for
+the WSL rows too (from the setup state of the last pass), so a profile change shows at once. The
+portal highlights an outdated target and asks to run its command again.
 
 ## 7. WSL distros
 

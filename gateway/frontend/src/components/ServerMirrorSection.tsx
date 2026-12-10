@@ -40,12 +40,13 @@ export type ServerMirrorApi = Pick<
   'getServerMirror' | 'putServerMirror' | 'rotateServerMirrorKey' | 'listMirrorProfiles'
 >;
 
-// The pip index URL a container on the Docker bridge passes, or '' when the
-// forwarder is not reachable from containers.
-export function containerIndexUrl(m: ServerMirror): string {
-  const c = m.client;
-  if (!m.container_access || !c?.bridge_addr || !c.port || !m.pypi_primary) return '';
-  return `http://${c.bridge_addr}:${c.port}/${m.pypi_primary}/simple/`;
+// The environment a container on the Docker bridge passes, one NAME=value
+// per line (an env file): the agent derives it from the same source as the
+// host's environment, with the bridge address. Empty when the forwarder is
+// not reachable from containers.
+export function containerEnv(m: ServerMirror): string[] {
+  if (!m.container_access) return [];
+  return m.client?.container_env ?? [];
 }
 
 export function ServerMirrorSection({
@@ -141,7 +142,7 @@ export function ServerMirrorSection({
   }
 
   const client = mirror.client;
-  const indexUrl = containerIndexUrl(mirror);
+  const envLines = containerEnv(mirror);
   const sources = client?.sources ?? [];
   const config = client?.config ?? [];
   const setup = client?.setup ?? [];
@@ -362,11 +363,11 @@ export function ServerMirrorSection({
           </Typography>
         )}
 
-        {indexUrl && (
+        {envLines.length > 0 && (
           <Box>
             <Typography variant="subtitle2">{t.mirrorServerContainerEnv}</Typography>
             <CurlRow
-              command={`PIP_INDEX_URL=${indexUrl}`}
+              command={envLines.join('\n')}
               copyLabel={t.mirrorCopyContainerEnv}
               testId="server-mirror-container-env"
             />

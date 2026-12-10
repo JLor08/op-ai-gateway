@@ -235,7 +235,6 @@ func (s *Service) serverMirrorDTO(ctx context.Context, srv routing.AIServer) (Se
 	pid := prof.ID
 	dto.ProfileID, dto.ProfileName = &pid, prof.Name
 	dto.SetupCommands = mirrorSetupCommands(prof, st.byID, client, id.ContainerAccess)
-	dto.PypiPrimary, _ = mirrorPypiSources(prof, st.byID)
 	routes, err := s.mirrorClientRoutes(ctx, srv, prof, in)
 	if err != nil {
 		return ServerMirrorDTO{}, err

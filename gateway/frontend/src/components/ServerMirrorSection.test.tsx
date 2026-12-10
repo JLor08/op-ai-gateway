@@ -14,6 +14,19 @@ const server = { id: 'ai1', name: 'GPU 1' };
 const nativeCommand =
   "sudo '/opt/op ai/op-ai-server-agent' mirror-setup --port 7480 --system-tools --pypi pypi --containers";
 
+// The agent's container environment: the host's, with the bridge address.
+const containerEnvLines = [
+  'OP_MIRROR_URL=http://172.17.0.1:7480/',
+  'OP_MIRROR_PYPI_URL=http://172.17.0.1:7480/pypi/',
+  'OP_MIRROR_PIP_INDEX_URL=http://172.17.0.1:7480/pypi/simple/',
+  'OP_MIRROR_CA_FILE=',
+  'PIP_INDEX_URL=http://172.17.0.1:7480/pypi/simple/',
+  'PIP_EXTRA_INDEX_URL=http://172.17.0.1:7480/pytorch-cu128/simple/',
+  'UV_DEFAULT_INDEX=http://172.17.0.1:7480/pypi/simple/',
+  'UV_INDEX=pytorch-cu128=http://172.17.0.1:7480/pytorch-cu128/simple/',
+  'UV_INDEX_STRATEGY=unsafe-best-match',
+];
+
 function mirror(over: Partial<ServerMirror> = {}): ServerMirror {
   return {
     server_id: 'ai1',
@@ -27,6 +40,7 @@ function mirror(over: Partial<ServerMirror> = {}): ServerMirror {
       listening: true,
       container_access: true,
       bridge_addr: '172.17.0.1',
+      container_env: containerEnvLines,
       key_held: true,
       sources: [{ name: 'pypi', state: 'ok', active_server_id: 'st1' }],
       config: [
@@ -57,7 +71,6 @@ function mirror(over: Partial<ServerMirror> = {}): ServerMirror {
     },
     setup_commands: [{ target: 'native', command: nativeCommand }],
     no_network_path: [],
-    pypi_primary: 'pypi',
     ...over,
   };
 }
@@ -128,11 +141,17 @@ describe('ServerMirrorSection', () => {
     );
   });
 
-  it('shows the container env line only with container access', async () => {
+  it('shows the agent container env, extras and uv settings included, only with container access', async () => {
     renderIt(mirror());
-    expect(await screen.findByTestId('server-mirror-container-env')).toHaveTextContent(
-      'PIP_INDEX_URL=http://172.17.0.1:7480/pypi/simple/',
-    );
+    const block = await screen.findByTestId('server-mirror-container-env');
+    expect(block.textContent).toBe(containerEnvLines.join('\n'));
+    for (const name of [
+      'PIP_EXTRA_INDEX_URL=',
+      'UV_INDEX=',
+      'UV_INDEX_STRATEGY=unsafe-best-match',
+    ]) {
+      expect(block).toHaveTextContent(name);
+    }
     cleanup();
     renderIt(mirror({ container_access: false }));
     await screen.findByTestId('server-mirror-command-native');

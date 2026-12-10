@@ -528,7 +528,7 @@ func TestPutServerMirrorIssuesAIKeyAndCommands(t *testing.T) {
 	if !slices.Equal(dto.SetupCommands, want) {
 		t.Fatalf("setup commands = %#v", dto.SetupCommands)
 	}
-	if dto.ProfileID == nil || *dto.ProfileID != prof.ID || dto.ProfileName != "cuda" || !dto.ContainerAccess || dto.KeyCreatedAt == nil || !dto.Declared || dto.Client == nil || dto.Client.Port != 7480 || dto.PypiPrimary != "pypi" {
+	if dto.ProfileID == nil || *dto.ProfileID != prof.ID || dto.ProfileName != "cuda" || !dto.ContainerAccess || dto.KeyCreatedAt == nil || !dto.Declared || dto.Client == nil || dto.Client.Port != 7480 {
 		t.Fatalf("dto = %+v", dto)
 	}
 	id, ok := m.identity(t, m.both.ID, routing.MirrorIdentityAI)
@@ -564,7 +564,7 @@ func TestPutServerMirrorIssuesAIKeyAndCommands(t *testing.T) {
 	wantErr(t, "stranger view", err, ErrServerNotFound)
 	// Unassigning removes the ai key and the commands, not the storage key.
 	dto, err = m.svc.PutServerMirror(m.e.ctx, m.system, m.both.ID, ServerMirrorRequest{})
-	if err != nil || dto.ProfileID != nil || dto.KeyCreatedAt != nil || len(dto.SetupCommands) != 0 || dto.PypiPrimary != "" {
+	if err != nil || dto.ProfileID != nil || dto.KeyCreatedAt != nil || len(dto.SetupCommands) != 0 {
 		t.Fatalf("unassigned = %+v, %v", dto, err)
 	}
 	if _, ok := m.identity(t, m.both.ID, routing.MirrorIdentityAI); ok {
