@@ -75,6 +75,9 @@ type API interface {
 	ServerMirror(context.Context, auth.Token, string) (ServerMirrorDTO, error)
 	PutServerMirror(context.Context, auth.Token, string, ServerMirrorRequest) (ServerMirrorDTO, error)
 	RotateServerMirrorKey(context.Context, auth.Token, string) error
+	StartMirrorPrefill(context.Context, auth.Token, string) (MirrorPrefillRunDTO, error)
+	MirrorPrefillRuns(context.Context, auth.Token, string) ([]MirrorPrefillRunDTO, error)
+	DeleteMirrorCache(context.Context, auth.Token, string, string, string) (MirrorCacheDeleteDTO, error)
 	ResourceGroupStorageProvisionsView(context.Context, auth.Token, string) ([]ResourceGroupProvisionDTO, error)
 	SetResourceGroupStorageProvisions(context.Context, auth.Token, string, []routing.ResourceGroupProvision) error
 	AnthropicPromptCachingEnabled(context.Context) bool

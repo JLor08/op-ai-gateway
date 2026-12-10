@@ -145,7 +145,8 @@ type AgentStorageSectionDTO struct {
 	Deletes   []AgentPackageDeleteDTO `json:"deletes"`
 	Grants    []AgentCopyGrantDTO     `json:"grants"`
 	// Mirror is what this server's mirror serves and does
-	// (mirrorServeSection); absent while it serves no source.
+	// (mirrorServeSection); absent while it serves no source and has no
+	// mirror work.
 	Mirror *AgentMirrorServeSectionDTO `json:"mirror,omitempty"`
 }
 
@@ -811,9 +812,11 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 		}
 	}
 	s.recordHFListResults(ctx, serverID, rep.HFLists)
-	// rep.Mirror (bounded by the gateway's ingest) reports prefill runs,
-	// fills and cache deletes. The document delivers none of them yet, so
-	// every entry names nothing this gateway handed out and is dropped.
+	// rep.Mirror (bounded by the gateway's ingest) reports the prefill
+	// runs, fills and cache deletes of the server's document.
+	if err := s.recordMirrorReport(ctx, serverID, rep.Mirror); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	return accepted, firstErr
 }
 
@@ -1128,7 +1131,8 @@ func (s *Service) pruneUploadChunks(running map[string]struct{}) {
 // fleet reconcile; the first report of a server in this process counts as a
 // change. A changed storage block also publishes the documents of the AI
 // servers that route to this server's mirror (its endpoint moves with the
-// listener). The mirror blocks shape no document.
+// listener) and, like a changed mirror block, re-checks the active prefill
+// runs (reconcileMirrorPrefill). The mirror blocks shape no document.
 func (s *Service) RecordTransferCapabilities(ctx context.Context, serverID string, storageJSON, installJSON, mirrorJSON, mirrorClientJSON *string) error {
 	if storageJSON == nil && installJSON == nil && mirrorJSON == nil && mirrorClientJSON == nil {
 		return nil
@@ -1147,8 +1151,13 @@ func (s *Service) RecordTransferCapabilities(ctx context.Context, serverID strin
 			s.reconcileStoragePoliciesAsync()
 		}
 	}
-	if changed[capsBlockStorage] {
+	switch {
+	case changed[capsBlockStorage]:
 		s.NotifyMirrorDependents(ctx, serverID)
+	case changed[capsBlockMirror]:
+		// Tools or the local internet switch moved: a prefill run may
+		// have lost its resolver.
+		s.reconcileMirrorPrefill(ctx)
 	}
 	if storageJSON != nil {
 		s.reconcilePolicyOnStoragePortChange(serverID, *storageJSON)

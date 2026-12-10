@@ -427,3 +427,62 @@ type ServerMirrorRequest struct {
 	ProfileID       *string `json:"profile_id"`
 	ContainerAccess bool    `json:"container_access"`
 }
+
+// MirrorPrefillResultDTO is one prefill entry's outcome, by its position in
+// the profile's list when the run started. State is ok or failed.
+type MirrorPrefillResultDTO struct {
+	Position int    `json:"position"`
+	State    string `json:"state"`
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+}
+
+// MirrorPrefillFillDTO is one fill of a run: the server taking a source's
+// artifacts from the holder, how many paths it takes, and its progress.
+// State is queued, running, done or failed.
+type MirrorPrefillFillDTO struct {
+	ServerID       string `json:"server_id"`
+	Name           string `json:"name"`
+	Source         string `json:"source"`
+	HolderServerID string `json:"holder_server_id"`
+	Paths          int    `json:"paths"`
+	State          string `json:"state"`
+	Done           int    `json:"done"`
+	Failed         int    `json:"failed"`
+	Code           string `json:"code"`
+}
+
+// MirrorPrefillRunDTO is a prefill run of a profile: its resolver (empty when
+// none could be chosen), state (queued, resolving, filling, done or failed)
+// and failure code, what started it (manual or list_changed), its per-entry
+// results with the count of failed entries, and its fills.
+type MirrorPrefillRunDTO struct {
+	ID               string                   `json:"id"`
+	ProfileID        string                   `json:"profile_id"`
+	ResolverServerID string                   `json:"resolver_server_id"`
+	ResolverName     string                   `json:"resolver_name"`
+	State            string                   `json:"state"`
+	Code             string                   `json:"code"`
+	TriggerKind      string                   `json:"trigger_kind"`
+	CreatedAt        time.Time                `json:"created_at"`
+	StartedAt        *time.Time               `json:"started_at"`
+	FinishedAt       *time.Time               `json:"finished_at"`
+	Results          []MirrorPrefillResultDTO `json:"results"`
+	FailedEntries    int                      `json:"failed_entries"`
+	Fills            []MirrorPrefillFillDTO   `json:"fills"`
+}
+
+// MirrorCacheDeleteDTO is a delete of a source's cache entries below Prefix
+// ("" = all of the source) on one storage server. State is queued until the
+// agent reports it done or failed, with the counts it removed.
+type MirrorCacheDeleteDTO struct {
+	ID         string     `json:"id"`
+	ServerID   string     `json:"server_id"`
+	Source     string     `json:"source"`
+	Prefix     string     `json:"prefix"`
+	State      string     `json:"state"`
+	Entries    int64      `json:"entries"`
+	Bytes      int64      `json:"bytes"`
+	CreatedAt  time.Time  `json:"created_at"`
+	FinishedAt *time.Time `json:"finished_at"`
+}

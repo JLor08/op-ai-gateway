@@ -352,6 +352,12 @@ var (
 	// ErrMirrorNotStorageServer is mirror settings on a server without the
 	// storage role.
 	ErrMirrorNotStorageServer = errors.New("mirror.not_storage_server")
+	// ErrMirrorPrefillRunning is a prefill start for a profile that already
+	// has a queued, resolving or filling run.
+	ErrMirrorPrefillRunning = errors.New("mirror.prefill_running")
+	// ErrMirrorNoResolver is a prefill start for a profile no storage server
+	// can resolve (chooseMirrorResolver).
+	ErrMirrorNoResolver = errors.New("mirror.no_resolver")
 )
 
 // ChatSessionTokenID is the sentinel id of the synthetic, non-deletable

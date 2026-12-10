@@ -895,6 +895,18 @@ func (_d *APIWithTracing) DeleteMessageAudio(ctx context.Context, t1 auth.Token,
 	return _d.API.DeleteMessageAudio(ctx, t1, s1, s2)
 }
 
+func (_d *APIWithTracing) DeleteMirrorCache(ctx context.Context, t1 auth.Token, s1 string, s2 string, s3 string) (m1 MirrorCacheDeleteDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteMirrorCache")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteMirrorCache(ctx, t1, s1, s2, s3)
+}
+
 func (_d *APIWithTracing) DeleteMirrorProfile(ctx context.Context, t1 auth.Token, s1 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteMirrorProfile")
 	defer span.End()
@@ -1653,6 +1665,18 @@ func (_d *APIWithTracing) MeshTLSPendingServers(ctx context.Context) (ca1 []Cert
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MeshTLSPendingServers")
 	defer span.End()
 	return _d.API.MeshTLSPendingServers(ctx)
+}
+
+func (_d *APIWithTracing) MirrorPrefillRuns(ctx context.Context, t1 auth.Token, s1 string) (ma1 []MirrorPrefillRunDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MirrorPrefillRuns")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MirrorPrefillRuns(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) MirrorProfiles(ctx context.Context, t1 auth.Token) (ma1 []MirrorProfileDTO, err error) {
@@ -3144,6 +3168,18 @@ func (_d *APIWithTracing) SetVendorAccountShareUsage(ctx context.Context, t1 aut
 		}
 	}()
 	return _d.API.SetVendorAccountShareUsage(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) StartMirrorPrefill(ctx context.Context, t1 auth.Token, s1 string) (m1 MirrorPrefillRunDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.StartMirrorPrefill")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.StartMirrorPrefill(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) StorageCatalog(ctx context.Context, t1 auth.Token, s1 string) (s2 StorageCatalogDTO, err error) {

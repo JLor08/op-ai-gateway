@@ -37,13 +37,13 @@ const storageMirrorFeature = "storage_mirror"
 const (
 	maxTransferReportJobs    = 1024
 	maxTransferReportHFLists = 64
-	// The mirror part: prefill runs, fills, cache deletes, and the artifact
-	// paths over all prefill runs (a run is capped at 20 000 paths,
-	// mirror.prefill_too_large).
+	// The mirror part: prefill runs, fills and cache deletes. The artifact
+	// paths are bounded by the frame alone: the portal fails a run over its
+	// path cap (mirror.prefill_too_large), which it could not do if an
+	// over-cap run were dropped here.
 	maxTransferReportMirrorPrefill = 64
 	maxTransferReportMirrorFills   = 256
 	maxTransferReportMirrorDeletes = 64
-	maxTransferReportMirrorPaths   = 20000
 	// Per prefill run: its entries (a profile's prefill list holds at most
 	// 500) and its artifact groups (one per source and holder).
 	maxTransferReportMirrorEntries   = 500
@@ -182,16 +182,9 @@ func mirrorReportWithinBounds(m *portal.AgentMirrorReport) bool {
 	if len(m.Prefill) > maxTransferReportMirrorPrefill || len(m.Fills) > maxTransferReportMirrorFills || len(m.CacheDeletes) > maxTransferReportMirrorDeletes {
 		return false
 	}
-	paths := 0
 	for _, run := range m.Prefill {
 		if len(run.Entries) > maxTransferReportMirrorEntries || len(run.Artifacts) > maxTransferReportMirrorArtifacts {
 			return false
-		}
-		for _, a := range run.Artifacts {
-			paths += len(a.Paths)
-			if paths > maxTransferReportMirrorPaths {
-				return false
-			}
 		}
 	}
 	return true

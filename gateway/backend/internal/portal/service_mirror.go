@@ -29,6 +29,7 @@ const (
 	maxMirrorRedirectHosts    = 16
 	maxMirrorPrefillEntries   = 500
 	maxMirrorPrefillSpecBytes = 4 << 10
+	maxMirrorPrefillListBytes = 256 << 10
 	maxMirrorFieldValueBytes  = 2048
 	maxMirrorProfileNameRunes = 64
 	maxMirrorCredentialEnvLen = 128
@@ -52,9 +53,12 @@ var (
 // cannot interleave with another write. mu guards the agents' latest mirror
 // capability blocks (Ruling 11: client status and live usage are in memory),
 // which win over the stored copies, and the unreadable source configs already
-// logged.
+// logged. prefillMu serializes the prefill runs' and cache deletes' state
+// changes (starts, report ingestion, reconciliation); it may be taken under
+// writeMu, never the other way round.
 type mirrorRuntime struct {
-	writeMu sync.Mutex
+	writeMu   sync.Mutex
+	prefillMu sync.Mutex
 
 	mu     sync.Mutex
 	serve  map[string]MirrorCaps
@@ -370,7 +374,8 @@ func partialMirrorWrite(err error) error {
 // mirrorWrite runs one config write under writeMu with the state read under
 // it. After a successful write it publishes the transfer document of every
 // server the mirror shaped before or shapes after the write, plus extra (the
-// hook runs outside the lock). A failed write publishes nothing, unless fn
+// hook runs outside the lock), and reconciles the active prefill runs. A
+// failed write publishes nothing, unless fn
 // marked its error partial (partialMirrorWrite): part of the write is stored
 // then, so the same set is published and the inner error is returned.
 func (s *Service) mirrorWrite(ctx context.Context, fn func(st mirrorState) (extra []string, err error)) error {
@@ -402,6 +407,9 @@ func (s *Service) mirrorWrite(ctx context.Context, fn func(st mirrorState) (extr
 	for _, id := range slices.Sorted(maps.Keys(ids)) {
 		s.transferDocumentChanged(id)
 	}
+	// A config write can cost a prefill run its resolver or a fill its
+	// source.
+	s.reconcileMirrorPrefill(ctx)
 	return err
 }
 
@@ -668,14 +676,16 @@ func validateMirrorTarget(target map[string]string, typeOrder []string, types ma
 	return out, nil
 }
 
-// validateMirrorPrefill checks the prefill list: at most 500 entries, each of
-// one of the profile's types with a non-blank spec of at most 4 KiB and no
-// control characters.
+// validateMirrorPrefill checks the prefill list: at most 500 entries whose
+// specs total at most 256 KiB, each of one of the profile's types with a
+// non-blank spec of at most 4 KiB and no control characters. A pypi spec must
+// also pass the agent's own screen (checkMirrorPrefillSpecLine).
 func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string) ([]routing.MirrorPrefillEntry, error) {
 	if len(in) > maxMirrorPrefillEntries {
 		return nil, fmt.Errorf("%w: more than %d prefill entries", ErrMirrorConfigInvalid, maxMirrorPrefillEntries)
 	}
 	out := make([]routing.MirrorPrefillEntry, 0, len(in))
+	total := 0
 	for i, e := range in {
 		spec := strings.TrimSpace(e.Spec)
 		switch {
@@ -686,6 +696,16 @@ func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string) ([]ro
 			// second requirement line or a uv option into the resolver's
 			// input.
 			return nil, fmt.Errorf("%w: prefill entry %d spec is blank, too long or not printable text", ErrMirrorConfigInvalid, i)
+		}
+		if e.Type == mirrorPrefillUVType {
+			if reason := checkMirrorPrefillSpecLine(spec); reason != "" {
+				return nil, fmt.Errorf("%w: prefill entry %d spec refused: %s", ErrMirrorConfigInvalid, i, reason)
+			}
+		}
+		if total += len(spec); total > maxMirrorPrefillListBytes {
+			// The list travels whole in the resolver's transfer document,
+			// which must stay inside one agent frame.
+			return nil, fmt.Errorf("%w: prefill specs total more than %d bytes", ErrMirrorConfigInvalid, maxMirrorPrefillListBytes)
 		}
 		out = append(out, routing.MirrorPrefillEntry{Type: e.Type, Spec: spec})
 	}
@@ -1003,7 +1023,10 @@ func (s *Service) CreateMirrorProfile(ctx context.Context, p auth.Token, req Mir
 	return s.mirrorProfileByID(ctx, id)
 }
 
-// UpdateMirrorProfile replaces a profile (system scope only).
+// UpdateMirrorProfile replaces a profile (system scope only). A changed
+// prefill list (entries or their order) restarts prefill: an active run of
+// the profile is superseded and, while the list is not empty, a list_changed
+// run starts (restartMirrorPrefill).
 func (s *Service) UpdateMirrorProfile(ctx context.Context, p auth.Token, id string, req MirrorProfileRequest) (MirrorProfileDTO, error) {
 	if !isSystem(p) {
 		return MirrorProfileDTO{}, ErrPrincipalForbidden
@@ -1022,7 +1045,16 @@ func (s *Service) UpdateMirrorProfile(ctx context.Context, p auth.Token, id stri
 			return nil, err
 		}
 		prof.ID, prof.CreatedAt, prof.UpdatedAt = id, cur.CreatedAt, s.clock().UTC()
-		return nil, mirrorStoreErr(s.routes.UpdateMirrorProfile(ctx, prof))
+		if err := s.routes.UpdateMirrorProfile(ctx, prof); err != nil {
+			return nil, mirrorStoreErr(err)
+		}
+		if slices.Equal(cur.Prefill, prof.Prefill) {
+			return nil, nil
+		}
+		// The profile is stored: a prefill failure from here on is a
+		// partial write.
+		extra, err := s.restartMirrorPrefill(ctx, prof.ID)
+		return extra, partialMirrorWrite(err)
 	})
 	if err != nil {
 		return MirrorProfileDTO{}, err

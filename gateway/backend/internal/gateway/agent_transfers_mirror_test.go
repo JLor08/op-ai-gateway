@@ -287,7 +287,9 @@ func TestTransferReportMirrorBounds(t *testing.T) {
 		Prefill: make([]portal.AgentMirrorPrefillResult, maxTransferReportMirrorPrefill),
 		Fills:   make([]portal.AgentMirrorFillResult, maxTransferReportMirrorFills), CacheDeletes: make([]portal.AgentMirrorCacheDeleteResult, maxTransferReportMirrorDeletes),
 	}
-	atBounds.Prefill[0].Artifacts = []portal.AgentMirrorArtifacts{{Paths: paths(maxTransferReportMirrorPaths - 1)}}
+	// Paths are bounded by the frame only: the portal fails a run over its
+	// path cap, so an over-cap run must reach it.
+	atBounds.Prefill[0].Artifacts = []portal.AgentMirrorArtifacts{{Paths: paths(20001)}}
 	atBounds.Prefill[1].Artifacts = make([]portal.AgentMirrorArtifacts, maxTransferReportMirrorArtifacts)
 	atBounds.Prefill[1].Artifacts[0].Paths = paths(1)
 	atBounds.Prefill[2].Entries = make([]portal.AgentMirrorPrefillEntryResult, maxTransferReportMirrorEntries)
@@ -299,9 +301,6 @@ func TestTransferReportMirrorBounds(t *testing.T) {
 		"fills":   func(m *portal.AgentMirrorReport) { m.Fills = append(m.Fills, portal.AgentMirrorFillResult{}) },
 		"deletes": func(m *portal.AgentMirrorReport) {
 			m.CacheDeletes = append(m.CacheDeletes, portal.AgentMirrorCacheDeleteResult{})
-		},
-		"paths": func(m *portal.AgentMirrorReport) {
-			m.Prefill[3].Artifacts = []portal.AgentMirrorArtifacts{{Paths: paths(1)}}
 		},
 		"entries per run": func(m *portal.AgentMirrorReport) {
 			m.Prefill[4].Entries = make([]portal.AgentMirrorPrefillEntryResult, maxTransferReportMirrorEntries+1)
