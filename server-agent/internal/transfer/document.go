@@ -437,14 +437,18 @@ func parseDocument(raw []byte) (Document, error) {
 	return doc, nil
 }
 
-// normalizeMirrorServe sets every list of a storage mirror section (nil
-// tolerated) to non-nil.
+// normalizeMirrorServe sets every list and map of a storage mirror section
+// (nil tolerated) to non-nil, so a re-marshal writes [] and {} rather than
+// null.
 func normalizeMirrorServe(m *MirrorServeSection) {
 	if m == nil {
 		return
 	}
 	m.Sources = orEmpty(m.Sources)
 	for i := range m.Sources {
+		if m.Sources[i].Config == nil {
+			m.Sources[i].Config = map[string]string{}
+		}
 		m.Sources[i].RedirectHosts = orEmpty(m.Sources[i].RedirectHosts)
 	}
 	m.Keys = orEmpty(m.Keys)
@@ -453,6 +457,9 @@ func normalizeMirrorServe(m *MirrorServeSection) {
 	}
 	m.Prefill = orEmpty(m.Prefill)
 	for i := range m.Prefill {
+		if m.Prefill[i].Target == nil {
+			m.Prefill[i].Target = map[string]string{}
+		}
 		m.Prefill[i].Sources = normalizeRouteSources(m.Prefill[i].Sources)
 		m.Prefill[i].Entries = orEmpty(m.Prefill[i].Entries)
 	}

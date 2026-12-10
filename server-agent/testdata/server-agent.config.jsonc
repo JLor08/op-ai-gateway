@@ -379,7 +379,8 @@
   // forwarder and no generated client config on this server.
   "mirror_client": false,
 
-  // Loopback port of the mirror client's forwarder. File or environment
+  // Port of the mirror client's forwarder, which listens on loopback and,
+  // with container access, also on the docker0 bridge. File or environment
   // only (OP_AGENT_MIRROR_CLIENT_PORT), no flag. Default 7480 when absent;
   // valid 1024..65535 (anything else, an explicit 0 included, is refused).
   "mirror_client_port": 7480,

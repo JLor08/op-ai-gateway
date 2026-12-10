@@ -309,7 +309,7 @@ Every row below also has a matching CLI flag (kebab-case, e.g. `-gateway-url`) a
 | `OP_AGENT_MIRROR_MAX_BYTES` | int, bytes (**no flag form**; `0` = no local cap, negative is a startup error) | Local size cap of the mirror store (config key `mirror_max_bytes`); the smaller of it and the gateway's retention cap applies | `0` |
 | `OP_AGENT_MIRROR_TOOL_UV` | string (**no flag form**) | Absolute path of the `uv` binary that resolves pypi prefill lists (config key `mirror_tool_uv`); empty means pypi prefill entries fail; a relative path is a startup error | `` (unset) |
 | `OP_AGENT_MIRROR_CLIENT` | bool (**no flag form**) | Local opt-in for the mirror client on an AI server (config key `mirror_client`): a forwarder on `127.0.0.1:<mirror_client_port>` routes pip and uv to the storage servers' mirror, and the agent declares `mirror_client` | `false` |
-| `OP_AGENT_MIRROR_CLIENT_PORT` | int (**no flag form**; `1024`..`65535`, anything else, an explicit `0` included, is a startup error) | Loopback port of the mirror client's forwarder (config key `mirror_client_port`) | `7480` |
+| `OP_AGENT_MIRROR_CLIENT_PORT` | int (**no flag form**; `1024`..`65535`, anything else, an explicit `0` included, is a startup error) | Port of the mirror client's forwarder (config key `mirror_client_port`), which listens on loopback and, with container access, also on the docker0 bridge | `7480` |
 | `OP_AGENT_TLS_INSECURE` | bool | Skip TLS certificate verification (development only) | `false` |
 | `OP_AGENT_VERBOSE` | bool | Emit detailed debug logs to the console (alias of `-v`/`-verbose`) | `false` |
 

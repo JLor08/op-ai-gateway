@@ -71,8 +71,8 @@ func TestParseDocumentMirrorSections(t *testing.T) {
 
 	// Every list absent from the wire comes back as [].
 	sparse := `{"etag":"m2","storage":{"mirror":{"retention":{"mode":"keep","max_bytes":0},` +
-		`"sources":[{"name":"pypi","type":"pypi","config":{}}],"keys":[{"key_sha256":"aa","kind":"storage","server_id":"s1"}],` +
-		`"prefill":[{"run_id":"r1","target":{},"sources":[{"name":"pypi","type":"pypi","primary":true}]}],` +
+		`"sources":[{"name":"pypi","type":"pypi"}],"keys":[{"key_sha256":"aa","kind":"storage","server_id":"s1"}],` +
+		`"prefill":[{"run_id":"r1","sources":[{"name":"pypi","type":"pypi","primary":true}]}],` +
 		`"fills":[{"run_id":"r1","source":"pypi","holder":{"server_id":"s2","host":"h","port":1,"tls":true}}]}},` +
 		`"mirror":{"read_key":"k","sources":[{"name":"pypi","type":"pypi","primary":true}]}}`
 	doc, err = parseDocument([]byte(sparse))
@@ -88,7 +88,7 @@ func TestParseDocumentMirrorSections(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"uploads":[]`, `"grants":[]`, `"redirect_hosts":[]`, `"sources":[]`, `"cache_deletes":[]`,
-		`"entries":[]`, `"endpoints":[]`, `"paths":[]`,
+		`"entries":[]`, `"endpoints":[]`, `"paths":[]`, `"config":{}`, `"target":{}`,
 	} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("normalised document lacks %s: %s", want, raw)

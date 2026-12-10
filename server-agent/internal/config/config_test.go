@@ -2769,6 +2769,7 @@ func TestLedgerPathInsideInstallDirRejected(t *testing.T) {
 		"install_models_dir":   func(c *Config) { c.InstallModelsDir = p("state") },
 		"storage_binaries_dir": func(c *Config) { c.StorageBinariesDir = p() },
 		"storage_models_dir":   func(c *Config) { c.StorageModelsDir = p("state", "..", "state") },
+		"mirror_dir":           func(c *Config) { c.StorageModelsDir, c.MirrorDir = p("store"), p("state") },
 	}
 	for name, set := range refused {
 		c := base()

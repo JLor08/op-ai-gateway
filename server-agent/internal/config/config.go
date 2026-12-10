@@ -1417,8 +1417,9 @@ const (
 	DefaultStorageMaxConcurrentTransfers = 2
 )
 
-// DefaultMirrorClientPort is the mirror client's (the forwarder's) default
-// loopback port.
+// DefaultMirrorClientPort is the default port of the mirror client's
+// forwarder, which listens on loopback and, with container access, also on
+// the docker0 bridge.
 const DefaultMirrorClientPort = 7480
 
 // The install_script_timeout default and range.
@@ -1661,9 +1662,10 @@ func (c Config) validateLedgerPath() error {
 		{"install_models_dir", c.InstallModelsDir},
 		{"storage_binaries_dir", c.StorageBinariesDir},
 		{"storage_models_dir", c.StorageModelsDir},
+		{"mirror_dir", c.MirrorDir},
 	} {
 		if d.value != "" && dirWithin(ledger, normalizeDir(d.value)) {
-			return fmt.Errorf("install ledger path (derived from runtime_cache) lies inside %s: keep runtime_cache outside the install and storage directories", d.key)
+			return fmt.Errorf("install ledger path (derived from runtime_cache) lies inside %s: keep runtime_cache outside the install, storage and mirror directories", d.key)
 		}
 	}
 	return nil
