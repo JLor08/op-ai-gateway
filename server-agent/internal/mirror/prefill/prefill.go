@@ -305,6 +305,10 @@ func (r *Runner) compile(ctx context.Context, p *pypiRun, e transfer.MirrorPrefi
 	out, stderr, err := r.opts.Run(uvCtx, r.opts.UV, args, uvEnv(home, p.simpleURL(p.primary), extra), []byte(e.Spec))
 	if err != nil {
 		switch {
+		case ctx.Err() != nil:
+			// The run was cancelled: no resolver failure to report.
+			r.log.Debug("mirror: prefill resolver stopped, the run was cancelled", "run", p.runID, "entry", e.Index)
+			return nil, codeResolveFailed
 		case toolNotFound(err):
 			r.log.Warn("mirror: prefill tool uv not found", "run", p.runID, "entry", e.Index)
 			return nil, codeToolMissing

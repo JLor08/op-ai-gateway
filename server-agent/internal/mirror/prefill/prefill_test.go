@@ -60,13 +60,14 @@ type file struct {
 type endpoint struct {
 	srv *httptest.Server
 
-	mu      sync.Mutex
-	pages   map[string]page
-	files   map[string]file
-	pageReq []string // decoded paths of page requests, in order
-	fileReq []string // request URIs of file requests, in order
-	accepts []string
-	stalled chan struct{} // closed when a stalling file starts stalling
+	mu          sync.Mutex
+	pages       map[string]page
+	files       map[string]file
+	pageReq     []string // decoded paths of page requests, in order
+	fileReq     []string // request URIs of file requests, in order
+	accepts     []string
+	stalled     chan struct{} // closed when a stalling file starts stalling
+	stalledOnce sync.Once
 }
 
 func newEndpoint(t *testing.T) *endpoint {
@@ -116,7 +117,7 @@ func (e *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "1000")
 		_, _ = w.Write([]byte("partial"))
 		_ = http.NewResponseController(w).Flush()
-		close(e.stalled)
+		e.stalledOnce.Do(func() { close(e.stalled) })
 		<-r.Context().Done()
 	case isFile:
 		w.Header().Set(mirror.HeaderHolder, f.holder)
@@ -197,6 +198,7 @@ type fakeUV struct {
 	out    map[string]string // spec → stdout
 	stderr string
 	err    error
+	hook   func() // called during each run
 }
 
 func (f *fakeUV) run(_ context.Context, name string, args, env []string, stdin []byte) ([]byte, []byte, error) {
@@ -210,6 +212,9 @@ func (f *fakeUV) run(_ context.Context, name string, args, env []string, stdin [
 		}
 	}
 	f.calls = append(f.calls, c)
+	if f.hook != nil {
+		f.hook()
+	}
 	return []byte(f.out[string(stdin)]), []byte(f.stderr), f.err
 }
 
@@ -687,6 +692,33 @@ func TestPrefillRefusesUnsafeSpecs(t *testing.T) {
 		"torch==2.8.0 ; python_version >= '3.10' --config-settings x=y",
 		"torch (>=2.0)",
 		"ok==1.0\nnumpy\n-r other.txt",
+		// uv ends a line at a lone CR: what follows would be a new line.
+		"torch; python_version >= '3.10'\rhttps:/evil.example/pkg-1.0-py3-none-any.whl",
+		"torch;python_version>='3.10'\rhttp:evil.example/simple/pkg.whl",
+		"pkg; python_version > '3'\r/srv/wheels/evil-1.0-py3-none-any.whl",
+		"pkg; python_version > '3'\r./local/pkg",
+		"pkg; python_version > '3'\r~/pkg",
+		"pkg; python_version > '3'\rC:/x/pkg.whl",
+		"torch\rhttps:/evil.example/x.whl",
+		// Other line breaks and control characters.
+		"pkg; python_version > '3'\u2028https:/evil.example/x.whl",
+		"pkg; python_version > '3'\u2029./local",
+		"pkg; python_version > '3'\u0085./local",
+		"pkg\x00https:/evil.example/x.whl",
+		"pkg\x0b./local",
+		"pkg\x7f",
+		"pkg\xff",
+		// Markers beyond identifiers, operators, parentheses and plain strings.
+		"pkg; python_version > '3' https:/evil.example/x.whl",
+		"pkg; python_version > 'https:/evil.example'",
+		"pkg; python_version > '3\\x'",
+		"pkg; python_version > 'a@b'",
+		"pkg; python_version > '3",
+		"pkg; python_version > '3'; os_name == 'posix'",
+		"pkg; python_version > '3' /srv/x.whl",
+		"pkg; python_version > '3\t'",
+		"pkg.tar",
+		"pkg.TGZ",
 	} {
 		uv := &fakeUV{out: map[string]string{}}
 		res, _ := run(t, newRunner(uv), newRun(pypiEntry(0, spec)), e.base())
@@ -702,6 +734,15 @@ func TestPrefillRefusesUnsafeSpecs(t *testing.T) {
 		"torch==2.8.0+cu128  # the CUDA 12.8 build",
 		"# a comment\n\n   \nrequests[socks,security] != 2.0.*\r\nfoo.bar===1.0",
 		"",
+		"torch==2.8.0+cu128",
+		`pkg[a,b]>=1; sys_platform == "linux"`,
+		"pkg===1.0",
+		"pkg >=1.0, <2.0",
+		"pkg ~= 1.0",
+		`pkg; python_version >= "3.10" and (sys_platform == 'linux' or platform_machine != "aarch64")  # pinned`,
+		"pkg; platform_release >= '5.4.0-generic'",
+		"pkg;\tos_name in 'posix nt' and extra not in 'gpu'",
+		"a==1\r\nb==2\r\n",
 	} {
 		uv := &fakeUV{out: map[string]string{}}
 		res, _ := run(t, newRunner(uv), newRun(pypiEntry(0, spec)), e.base())
@@ -831,5 +872,21 @@ func TestPrefillCancelledDuringDownload(t *testing.T) {
 	// The cancellation is not reported as an entry failure.
 	if res.State != "failed" || res.Code != "" || len(res.Entries) != 0 || len(uv.recorded()) != 1 {
 		t.Fatalf("cancelled run %+v, resolver runs %d", res, len(uv.recorded()))
+	}
+}
+
+func TestPrefillCancelledDuringResolveDoesNotWarn(t *testing.T) {
+	e := newEndpoint(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	uv := &fakeUV{err: context.Canceled, hook: cancel}
+	r := newRunner(uv)
+	logs := logBuffer(r)
+	res := r.Run(ctx, newRun(pypiEntry(0, "s")), e.base(), func(transfer.MirrorPrefillResult) {})
+	if res.State != "failed" || res.Code != "" || len(res.Entries) != 0 {
+		t.Fatalf("run %+v", res)
+	}
+	if strings.Contains(logs.String(), "level=WARN") {
+		t.Errorf("a cancelled resolve warned:\n%s", logs)
 	}
 }

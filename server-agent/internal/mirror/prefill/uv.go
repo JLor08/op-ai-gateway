@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // execWaitDelay bounds how long a resolver that was killed (timeout or
@@ -100,21 +102,33 @@ var requirementRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9
 var optionRe = regexp.MustCompile(`\s-`)
 
 // archiveSuffixes make a bare name a local file to uv.
-var archiveSuffixes = []string{".whl", ".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz"}
+var archiveSuffixes = []string{".whl", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz"}
 
 // checkSpec refuses a spec uv could use to reach anything but the indexes it
-// is given: option lines (-r, -c, -e, --index-url, --find-links, ...), URLs
-// and file: references, direct references (name @ url), local paths and
-// archives, per-requirement options and line continuations. It returns the
-// 1-based number of the first refused line and why ("" = the spec is plain
-// name-based requirements, comments and blank lines).
+// is given. After CRLF is normalized to LF, the spec may hold no control
+// character but tab and LF (uv also ends a line at a lone CR, and Unicode
+// line separators are refused alike), so the lines checked are the lines uv
+// reads. Each line, its comment stripped, must then be blank or a plain
+// name-based requirement: not an option line (-r, -c, -e, --index-url,
+// --find-links, ...), no URL, file: reference, direct reference (name @
+// url), local path or archive, no per-requirement option or continuation,
+// and a marker built only from identifiers, comparison operators,
+// parentheses and plain quoted strings. It returns the 1-based number of the
+// first refused line and why ("" = the spec is acceptable).
 func checkSpec(spec string) (line int, reason string) {
+	spec = strings.ReplaceAll(spec, "\r\n", "\n")
+	if i := strings.IndexFunc(spec, refusedRune); i >= 0 {
+		return strings.Count(spec[:i], "\n") + 1, "control character"
+	}
+	if !utf8.ValidString(spec) {
+		return 0, "not UTF-8"
+	}
 	for i, l := range strings.Split(spec, "\n") {
 		l = strings.TrimSpace(stripComment(l))
 		if l == "" {
 			continue
 		}
-		req, marker, _ := strings.Cut(l, ";")
+		req, marker, hasMarker := strings.Cut(l, ";")
 		req = strings.TrimSpace(req)
 		switch {
 		case strings.HasPrefix(l, "-"):
@@ -129,12 +143,56 @@ func checkSpec(spec string) (line int, reason string) {
 			return i + 1, "option after a requirement"
 		case !requirementRe.MatchString(req) || hasArchiveSuffix(req):
 			return i + 1, "not a name-based requirement"
-		case strings.ContainsAny(marker, "@\\"):
-			return i + 1, "unexpected character in the marker"
+		case hasMarker && !validMarker(marker):
+			return i + 1, "not a plain marker"
 		}
 	}
 	return 0, ""
 }
+
+// refusedRune reports a control character other than tab and LF, or a
+// Unicode line or paragraph separator.
+func refusedRune(r rune) bool {
+	if r == '\t' || r == '\n' {
+		return false
+	}
+	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+}
+
+// validMarker reports whether m is made only of identifiers (names, and/or/
+// in/not), whitespace, the operators < > = ! ~, parentheses and quoted
+// strings holding printable ASCII other than the quote, a backslash, @ and :.
+func validMarker(m string) bool {
+	for i := 0; i < len(m); {
+		c := m[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '(' || c == ')' || strings.IndexByte("<>=!~", c) >= 0:
+			i++
+		case c == '_' || isLetter(c):
+			for i < len(m) && (m[i] == '_' || m[i] == '.' || isLetter(m[i]) || isDigit(m[i])) {
+				i++
+			}
+		case c == '\'' || c == '"':
+			end := strings.IndexByte(m[i+1:], c)
+			if end < 0 {
+				return false
+			}
+			for _, q := range []byte(m[i+1 : i+1+end]) {
+				if q < 0x20 || q > 0x7e || q == '\\' || q == '@' || q == ':' {
+					return false
+				}
+			}
+			i += end + 2
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isLetter(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // hasRequirements reports whether spec holds a line other than blanks and
 // comments.
