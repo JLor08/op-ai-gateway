@@ -640,3 +640,43 @@ func TestUpstreamRequestRefusesABadEscape(t *testing.T) {
 		t.Fatal("a bad escape built an upstream request")
 	}
 }
+
+// TestForwarderRefusesANameHost pins the DNS-rebinding guard: a request
+// whose Host is a name other than localhost is refused before routing; an
+// IP literal or localhost is served.
+func TestForwarderRefusesANameHost(t *testing.T) {
+	st := newTLSStorage(t, ok("x"))
+	pool := x509.NewCertPool()
+	pool.AddCert(st.srv.Certificate())
+	tlsFor := func(serverName string) *tls.Config {
+		return &tls.Config{RootCAs: pool, ServerName: "example.com", MinVersion: tls.VersionTLS12}
+	}
+	_, fwd := newTestForwarder(t, nil, tlsFor, st.endpoint(t, "s1"))
+	for host, want := range map[string]int{
+		"rebind.example.test:7480": http.StatusMisdirectedRequest,
+		"rebind.example.test":      http.StatusMisdirectedRequest,
+		"localhost:7480":           http.StatusOK,
+		"LOCALHOST":                http.StatusOK,
+		"127.0.0.1:7480":           http.StatusOK,
+		"172.17.0.1:7480":          http.StatusOK,
+		"[::1]:7480":               http.StatusOK,
+	} {
+		req, err := http.NewRequest(http.MethodGet, fwd.URL+"/pypi/simple/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		resp, err := http.DefaultTransport.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("%s: %v", host, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("Host %q: status %d, want %d", host, resp.StatusCode, want)
+		}
+		if want != http.StatusOK && errorCode(t, string(b)) != "mirror.bad_request" {
+			t.Errorf("Host %q: body %q", host, b)
+		}
+	}
+}

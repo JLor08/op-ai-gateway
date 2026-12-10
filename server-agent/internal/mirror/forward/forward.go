@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/sample"
@@ -331,6 +332,12 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed)
 		return
 	}
+	if !localHost(r.Host) {
+		// A name other than localhost is a page that rebound a name of its
+		// own to this address: it must not read through the agent's key.
+		writeError(w, http.StatusMisdirectedRequest, codeBadRequest)
+		return
+	}
 	t := f.table.Load()
 	name, rest, ok := splitPath(r.URL)
 	eps, routed := t.sources[name]
@@ -346,6 +353,20 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.forward(w, r, base, t.key, name, eps)
+}
+
+// localHost reports whether a request's Host names the forwarder by an IP
+// literal or as localhost, the only ways its clients address it.
+func localHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	return strings.EqualFold(host, "localhost")
 }
 
 // splitPath splits the request path into the source name and the escaped

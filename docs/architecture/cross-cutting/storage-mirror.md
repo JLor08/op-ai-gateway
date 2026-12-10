@@ -232,6 +232,9 @@ the document marks `tls:false`), adding the read key. The read key never reaches
 is neither in a file nor in an environment variable, and a `Location` under `/v1/mirror/` is
 rewritten back to the forwarder's path.
 
+- A request whose `Host` is a name other than `localhost` (not an IP literal) is refused with
+  `421 mirror.bad_request`: a browser page that rebinds a name of its own to the forwarder's
+  address cannot read through it with the agent's key.
 - Only `GET` and `HEAD` (`405 mirror.method_not_allowed`). Request headers passed on: `Accept`,
   `Range`, `If-Range`, `If-None-Match`, `If-Modified-Since`, `User-Agent`.
 - **Failover.** Each source carries its endpoints in failover order (the storage servers'
