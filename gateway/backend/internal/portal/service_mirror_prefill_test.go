@@ -1398,3 +1398,65 @@ func TestPrefillResultKeepsItsSpecAfterListEdit(t *testing.T) {
 		t.Fatalf("wire shape = %s", raw)
 	}
 }
+
+// TestPrefillResultUsesTheRunSnapshot stores a list change straight in the
+// store, as a profile update whose supersede then fails leaves it: the run
+// stays active under the changed list. Its results and its resolver document
+// still name the entries the run started with.
+func TestPrefillResultUsesTheRunSnapshot(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch==2.8.0", "legacy-pkg"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	run := m.start(t, prof.ID)
+
+	profiles, err := m.e.routes.MirrorProfiles(m.e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(profiles, func(p routing.MirrorProfile) bool { return p.ID == prof.ID })
+	if i < 0 {
+		t.Fatalf("profile %s gone", prof.ID)
+	}
+	changed := profiles[i]
+	changed.Prefill = []routing.MirrorPrefillEntry{{Type: "pypi", Spec: "numpy"}, {Type: "pypi", Spec: "scipy"}, {Type: "pypi", Spec: "extra"}}
+	if err := m.e.routes.UpdateMirrorProfile(m.e.ctx, changed); err != nil {
+		t.Fatal(err)
+	}
+
+	var docEntries []AgentMirrorPrefillEntryDTO
+	if sec := m.serveSection(t, run.ResolverServerID); sec != nil {
+		for _, r := range sec.Prefill {
+			if r.RunID == run.ID {
+				docEntries = r.Entries
+			}
+		}
+	}
+	wantDoc := []AgentMirrorPrefillEntryDTO{{Index: 0, Type: "pypi", Spec: "torch==2.8.0"}, {Index: 1, Type: "pypi", Spec: "legacy-pkg"}}
+	if !slices.Equal(docEntries, wantDoc) {
+		t.Fatalf("resolver document entries = %+v, want %+v", docEntries, wantDoc)
+	}
+
+	m.report(t, run.ResolverServerID, AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{
+		RunID: run.ID, State: "failed", Code: "mirror.prefill_resolve_failed",
+		Entries: []AgentMirrorPrefillEntryResult{
+			{Index: 0, State: "ok"},
+			{Index: 1, State: "failed", Code: "mirror.prefill_no_wheel"},
+			{Index: 2, State: "failed"}, // in the changed list, past the run's
+		},
+	}}})
+	want := []MirrorPrefillResultDTO{
+		{Position: 0, Type: "pypi", Spec: "torch==2.8.0", State: "ok"},
+		{Position: 1, Type: "pypi", Spec: "legacy-pkg", State: "failed", Code: "mirror.prefill_no_wheel"},
+		{Position: 2, State: "failed"},
+	}
+	for _, r := range m.runs(t, prof.ID) {
+		if r.ID == run.ID {
+			if !slices.Equal(r.Results, want) {
+				t.Fatalf("results = %+v, want %+v", r.Results, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("run %s gone", run.ID)
+}

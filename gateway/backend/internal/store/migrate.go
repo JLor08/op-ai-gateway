@@ -5821,6 +5821,7 @@ func migration133Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			state text not null,
 			code text not null default '',
 			trigger_kind text not null,
+			entries_json text not null default '[]',
 			created_at ` + ts + ` not null,
 			started_at ` + ts + `,
 			finished_at ` + ts + `,

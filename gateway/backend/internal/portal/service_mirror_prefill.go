@@ -120,7 +120,7 @@ func (s *Service) chooseMirrorResolver(ctx context.Context, in mirrorDocInputs, 
 	var best routing.AIServer
 	bestServed := 0
 	for _, id := range slices.Sorted(maps.Keys(in.servers)) {
-		served, err := s.mirrorResolverServes(ctx, in, serving, in.servers[id], prof, true)
+		served, err := s.mirrorResolverServes(ctx, in, serving, in.servers[id], prof, prof.Prefill, true)
 		if err != nil {
 			return routing.AIServer{}, false, err
 		}
@@ -136,14 +136,15 @@ func (s *Service) chooseMirrorResolver(ctx context.Context, in mirrorDocInputs, 
 //   - holds the storage role and declared mirror_serve (strict) or is not
 //     known to lack it (!strict: a reconcile right after a gateway restart,
 //     before the declaration is known, keeps the resolver);
-//   - reports a mirror block that lists every prefill entry's type with its
-//     prefill tool usable;
+//   - reports a mirror block that lists the type of every entry of entries
+//     (the profile's list for a new run, the run's snapshot for an active
+//     one) with its prefill tool usable;
 //   - has effective internet: its settings' internet AND the block's;
 //   - serves at least one of the profile's sources (only a serving server's
 //     document carries prefill runs);
 //   - reaches, for every profile source it does not serve, at least one
 //     other server serving it (the copy network rule).
-func (s *Service) mirrorResolverServes(ctx context.Context, in mirrorDocInputs, serving map[string][]mirrorServing, srv routing.AIServer, prof routing.MirrorProfile, strict bool) (int, error) {
+func (s *Service) mirrorResolverServes(ctx context.Context, in mirrorDocInputs, serving map[string][]mirrorServing, srv routing.AIServer, prof routing.MirrorProfile, entries []routing.MirrorPrefillEntry, strict bool) (int, error) {
 	if !srv.HasRole(routing.ServerRoleStorage) {
 		return 0, nil
 	}
@@ -155,7 +156,7 @@ func (s *Service) mirrorResolverServes(ctx context.Context, in mirrorDocInputs, 
 		return 0, nil
 	}
 	caps, _, err := s.mirrorCapsOf(ctx, srv.ID)
-	if err != nil || caps == nil || !caps.Internet || !mirrorCapsResolve(*caps, prof.Prefill) {
+	if err != nil || caps == nil || !caps.Internet || !mirrorCapsResolve(*caps, entries) {
 		return 0, err
 	}
 	served := 0
@@ -296,6 +297,9 @@ func (s *Service) startMirrorPrefillLocked(ctx context.Context, in mirrorDocInpu
 	now := s.clock().UTC()
 	run := routing.MirrorPrefillRun{
 		ID: "mpfr_" + compactRandomHex(16), ProfileID: prof.ID, TriggerKind: trigger, CreatedAt: now,
+		// The run's own copy of the list: its document and its results refer
+		// to it by position, whatever the profile's list becomes.
+		Entries: slices.Clone(prof.Prefill),
 		Results: []routing.MirrorPrefillResult{}, Fills: []routing.MirrorPrefillFill{},
 	}
 	switch {
@@ -479,22 +483,11 @@ func (s *Service) ingestMirrorReportLocked(ctx context.Context, serverID string,
 		for i := range runs {
 			byID[runs[i].ID] = &runs[i]
 		}
-		// in is loaded for the first run the resolver finished, lists (the
-		// profiles' prefill lists by profile id) for the first run reported.
-		var in *mirrorDocInputs
-		var lists map[string][]routing.MirrorPrefillEntry
+		var in *mirrorDocInputs // loaded for the first run the resolver finished
 		for _, res := range rep.Prefill {
 			run, ok := byID[res.RunID]
 			if !ok || run.ResolverServerID != serverID || (run.State != routing.MirrorPrefillQueued && run.State != routing.MirrorPrefillResolving) {
 				continue
-			}
-			if lists == nil {
-				loaded, err := s.mirrorPrefillLists(ctx)
-				if err != nil {
-					keep(err)
-					continue
-				}
-				lists = loaded
 			}
 			if res.State == mirrorReportDone && in == nil {
 				loaded, err := s.loadMirrorDocInputs(ctx)
@@ -504,7 +497,7 @@ func (s *Service) ingestMirrorReportLocked(ctx context.Context, serverID string,
 				}
 				in = &loaded
 			}
-			keep(s.ingestPrefillResult(ctx, in, run, lists[run.ProfileID], res, notify))
+			keep(s.ingestPrefillResult(ctx, in, run, res, notify))
 		}
 		filled := map[string]bool{}
 		for _, fr := range rep.Fills {
@@ -523,26 +516,14 @@ func (s *Service) ingestMirrorReportLocked(ctx context.Context, serverID string,
 	return firstErr
 }
 
-// mirrorPrefillLists are the profiles' prefill lists by profile id.
-func (s *Service) mirrorPrefillLists(ctx context.Context) (map[string][]routing.MirrorPrefillEntry, error) {
-	profiles, err := s.routes.MirrorProfiles(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string][]routing.MirrorPrefillEntry, len(profiles))
-	for _, p := range profiles {
-		out[p.ID] = p.Prefill
-	}
-	return out, nil
-}
-
 // ingestPrefillResult applies the resolver's report of one of its runs: the
 // first report makes it resolving, the entry results are stored as they
 // change, and a terminal report fails it or fans it out (fanOutPrefill). in
-// is set for a done report. list is the run's prefill list: the profile's
-// current one, since changing the list supersedes the active run
-// (UpdateMirrorProfile), so it is the list the run started with.
-func (s *Service) ingestPrefillResult(ctx context.Context, in *mirrorDocInputs, run *routing.MirrorPrefillRun, list []routing.MirrorPrefillEntry, res AgentMirrorPrefillResult, notify map[string]bool) error {
+// is set for a done report. Results are labelled from the run's own
+// snapshot of the list (run.Entries), never from the profile's current list:
+// a list change is stored before it supersedes the active run, and a failed
+// supersede leaves the run active, so the two can differ.
+func (s *Service) ingestPrefillResult(ctx context.Context, in *mirrorDocInputs, run *routing.MirrorPrefillRun, res AgentMirrorPrefillResult, notify map[string]bool) error {
 	if res.State != mirrorReportRunning && res.State != mirrorReportDone && res.State != mirrorReportFailed {
 		return nil
 	}
@@ -551,7 +532,7 @@ func (s *Service) ingestPrefillResult(ctx context.Context, in *mirrorDocInputs, 
 	// A running report never shrinks the results: the agent defers a
 	// result its report has no room for as a bare running one
 	// (transfer.BoundPrefillReport).
-	if results := mirrorPrefillResults(res.Entries, list); !slices.Equal(results, run.Results) &&
+	if results := mirrorPrefillResults(res.Entries, run.Entries); !slices.Equal(results, run.Results) &&
 		(res.State != mirrorReportRunning || len(results) > len(run.Results)) {
 		if err := s.routes.PutMirrorPrefillResults(ctx, run.ID, results); err != nil {
 			return err
@@ -584,7 +565,7 @@ func (s *Service) ingestPrefillResult(ctx context.Context, in *mirrorDocInputs, 
 // mirrorPrefillResults converts reported entry results: positions within the
 // list bound, each once, state ok or failed, code and message clamped; by
 // position. Each result takes its entry's type and spec from list, the run's
-// prefill list (both stay empty for a position past it).
+// snapshot of the prefill list (both stay empty for a position past it).
 func mirrorPrefillResults(entries []AgentMirrorPrefillEntryResult, list []routing.MirrorPrefillEntry) []routing.MirrorPrefillResult {
 	out := make([]routing.MirrorPrefillResult, 0, len(entries))
 	seen := map[int]bool{}
@@ -886,7 +867,7 @@ func (s *Service) reconcileMirrorPrefillLocked(ctx context.Context, notify map[s
 			}
 			served := 0
 			if resolver, ok := in.servers[run.ResolverServerID]; ok {
-				if served, err = s.mirrorResolverServes(ctx, in, serving, resolver, prof, false); err != nil {
+				if served, err = s.mirrorResolverServes(ctx, in, serving, resolver, prof, run.Entries, false); err != nil {
 					keep(err)
 					continue
 				}

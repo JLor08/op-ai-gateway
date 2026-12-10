@@ -394,10 +394,13 @@ func TestConformanceMirrorPrefillRunLifecycle(t *testing.T) {
 			return routing.MirrorPrefillRun{
 				ID: id, ProfileID: profile, ResolverServerID: "srv_r", State: routing.MirrorPrefillQueued,
 				TriggerKind: routing.MirrorPrefillTriggerManual, CreatedAt: created,
+				Entries: []routing.MirrorPrefillEntry{},
 				Results: []routing.MirrorPrefillResult{}, Fills: []routing.MirrorPrefillFill{},
 			}
 		}
 		r1 := run("mrun_1", "mprof_1", mirrorTestNow)
+		// The run's snapshot of the prefill list, in order.
+		r1.Entries = []routing.MirrorPrefillEntry{{Type: "pypi", Spec: "torch==2.5.1"}, {Type: "pypi", Spec: "numpy"}}
 		r2 := run("mrun_2", "mprof_1", mirrorTestNow.Add(time.Minute))
 		r2.TriggerKind = routing.MirrorPrefillTriggerListChanged
 		r3 := run("mrun_3", "mprof_2", mirrorTestNow.Add(2*time.Minute))
@@ -418,7 +421,10 @@ func TestConformanceMirrorPrefillRunLifecycle(t *testing.T) {
 		// resolving: the resolver's first report.
 		started := mirrorTestNow.Add(3 * time.Minute)
 		r1.State, r1.StartedAt, r1.ProgressAt = routing.MirrorPrefillResolving, &started, &started
-		if err := s.UpdateMirrorPrefillRun(ctx, r1); err != nil {
+		// An update never touches the snapshot.
+		upd := r1
+		upd.Entries = []routing.MirrorPrefillEntry{{Type: "pypi", Spec: "changed"}}
+		if err := s.UpdateMirrorPrefillRun(ctx, upd); err != nil {
 			t.Fatal(err)
 		}
 		results := []routing.MirrorPrefillResult{

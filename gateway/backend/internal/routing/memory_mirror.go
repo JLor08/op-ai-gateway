@@ -65,6 +65,7 @@ func cloneMirrorPrefillFill(f MirrorPrefillFill) MirrorPrefillFill {
 func cloneMirrorPrefillRun(r MirrorPrefillRun) MirrorPrefillRun {
 	r.CreatedAt = r.CreatedAt.UTC()
 	r.StartedAt, r.FinishedAt, r.ProgressAt = cloneTimePtr(r.StartedAt), cloneTimePtr(r.FinishedAt), cloneTimePtr(r.ProgressAt)
+	r.Entries = append([]MirrorPrefillEntry{}, r.Entries...)
 	r.Results = append([]MirrorPrefillResult{}, r.Results...)
 	slices.SortFunc(r.Results, func(a, b MirrorPrefillResult) int { return cmp.Compare(a.Position, b.Position) })
 	fills := make([]MirrorPrefillFill, 0, len(r.Fills))

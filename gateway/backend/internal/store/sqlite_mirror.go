@@ -487,7 +487,33 @@ func (s *SQLStore) DeleteMirrorIdentity(ctx context.Context, serverID, kind stri
 
 // --- prefill runs
 
-const mirrorPrefillRunColumns = `id, profile_id, resolver_server_id, state, code, trigger_kind, created_at, started_at, finished_at, progress_at`
+const mirrorPrefillRunColumns = `id, profile_id, resolver_server_id, state, code, trigger_kind, entries_json, created_at, started_at, finished_at, progress_at`
+
+// mirrorPrefillEntryJSON is one entry of mirror_prefill_runs.entries_json.
+type mirrorPrefillEntryJSON struct {
+	Type string `json:"type"`
+	Spec string `json:"spec"`
+}
+
+func encodeMirrorPrefillEntries(entries []routing.MirrorPrefillEntry) (string, error) {
+	out := make([]mirrorPrefillEntryJSON, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, mirrorPrefillEntryJSON{Type: e.Type, Spec: e.Spec})
+	}
+	return encodeMirrorJSON(out, "[]")
+}
+
+func decodeMirrorPrefillEntries(raw string) ([]routing.MirrorPrefillEntry, error) {
+	var in []mirrorPrefillEntryJSON
+	if err := json.Unmarshal([]byte(raw), &in); err != nil {
+		return nil, fmt.Errorf("decode mirror_prefill_runs.entries_json: %w", err)
+	}
+	out := make([]routing.MirrorPrefillEntry, 0, len(in))
+	for _, e := range in {
+		out = append(out, routing.MirrorPrefillEntry{Type: e.Type, Spec: e.Spec})
+	}
+	return out, nil
+}
 
 func (s *SQLStore) listMirrorPrefillRuns(ctx context.Context, q string, args ...any) ([]routing.MirrorPrefillRun, error) {
 	rows, err := s.query(ctx, q, args...)
@@ -498,12 +524,18 @@ func (s *SQLStore) listMirrorPrefillRuns(ctx context.Context, q string, args ...
 	for rows.Next() {
 		var (
 			r                           routing.MirrorPrefillRun
+			entries                     string
 			started, finished, progress sql.NullTime
 		)
-		if err := rows.Scan(&r.ID, &r.ProfileID, &r.ResolverServerID, &r.State, &r.Code, &r.TriggerKind, &r.CreatedAt,
+		if err := rows.Scan(&r.ID, &r.ProfileID, &r.ResolverServerID, &r.State, &r.Code, &r.TriggerKind, &entries, &r.CreatedAt,
 			&started, &finished, &progress); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scan mirror prefill run: %w", err)
+		}
+		var err error
+		if r.Entries, err = decodeMirrorPrefillEntries(entries); err != nil {
+			rows.Close()
+			return nil, err
 		}
 		r.CreatedAt = r.CreatedAt.UTC()
 		if started.Valid {
@@ -646,10 +678,14 @@ func (s *SQLStore) upsertMirrorPrefillFill(ctx context.Context, ex execer, runID
 // one transaction; a taken id (or a duplicate result position or fill key) is
 // ErrConflict.
 func (s *SQLStore) CreateMirrorPrefillRun(ctx context.Context, run routing.MirrorPrefillRun) error {
+	entries, err := encodeMirrorPrefillEntries(run.Entries)
+	if err != nil {
+		return fmt.Errorf("encode prefill entries: %w", err)
+	}
 	return s.inMirrorTx(ctx, "create mirror prefill run", func(tx *sql.Tx) error {
 		if _, err := s.execOn(ctx, tx, `insert into mirror_prefill_runs (`+mirrorPrefillRunColumns+`)
-			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			run.ID, run.ProfileID, run.ResolverServerID, run.State, run.Code, run.TriggerKind, run.CreatedAt,
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			run.ID, run.ProfileID, run.ResolverServerID, run.State, run.Code, run.TriggerKind, entries, run.CreatedAt,
 			run.StartedAt, run.FinishedAt, run.ProgressAt); err != nil {
 			if s.dl.isUniqueViolation(err) {
 				return ErrConflict

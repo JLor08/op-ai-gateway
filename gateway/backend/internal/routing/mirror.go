@@ -152,9 +152,11 @@ type MirrorPrefillFill struct {
 	ProgressAt *time.Time
 }
 
-// MirrorPrefillRun is one prefill run of a profile on its resolver. Results
-// are ordered by position and Fills by server id, then source name; both
-// read back non-nil. ProfileID and the server ids have no foreign key: a run
+// MirrorPrefillRun is one prefill run of a profile on its resolver. Entries
+// is the profile's prefill list as the run started (a snapshot: positions in
+// results and in the resolver's document refer to it, whatever the profile's
+// list became since). Results are ordered by position and Fills by server
+// id, then source name; Entries, Results and Fills read back non-nil. ProfileID and the server ids have no foreign key: a run
 // is history that outlives its profile and servers.
 type MirrorPrefillRun struct {
 	ID, ProfileID, ResolverServerID string
@@ -164,6 +166,7 @@ type MirrorPrefillRun struct {
 	// ProgressAt is when the run last changed (nil: never recorded); the
 	// service fails a run that stalls.
 	ProgressAt *time.Time
+	Entries    []MirrorPrefillEntry
 	Results    []MirrorPrefillResult
 	Fills      []MirrorPrefillFill
 }

@@ -394,7 +394,7 @@ func (s *Service) addMirrorWork(ctx context.Context, sec *AgentMirrorServeSectio
 func (s *Service) mirrorPrefillRunDoc(run routing.MirrorPrefillRun, prof routing.MirrorProfile, resolver routing.AIServer, in mirrorDocInputs, serving map[string][]mirrorServing, endpoint func(from, to routing.AIServer) (*AgentMirrorEndpointDTO, error)) (AgentMirrorPrefillRunDTO, error) {
 	item := AgentMirrorPrefillRunDTO{
 		RunID: run.ID, Target: maps.Clone(prof.Target),
-		Sources: []AgentMirrorRouteSourceDTO{}, Entries: make([]AgentMirrorPrefillEntryDTO, 0, len(prof.Prefill)),
+		Sources: []AgentMirrorRouteSourceDTO{}, Entries: make([]AgentMirrorPrefillEntryDTO, 0, len(run.Entries)),
 	}
 	if item.Target == nil {
 		item.Target = map[string]string{}
@@ -419,7 +419,9 @@ func (s *Service) mirrorPrefillRunDoc(run routing.MirrorPrefillRun, prof routing
 		}
 		item.Sources = append(item.Sources, route)
 	}
-	for i, e := range prof.Prefill {
+	// The run's snapshot, not the profile's current list: the results the
+	// resolver reports by index are labelled from the same snapshot.
+	for i, e := range run.Entries {
 		item.Entries = append(item.Entries, AgentMirrorPrefillEntryDTO{Index: i, Type: e.Type, Spec: e.Spec})
 	}
 	return item, nil
