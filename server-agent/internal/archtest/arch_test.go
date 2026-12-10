@@ -119,6 +119,11 @@ var allowedDeps = map[string][]string{
 		"internal/mirror/store",
 		"internal/sample",
 	},
+	"internal/mirror/pypi": {
+		"internal/mirror",
+		"internal/mirror/store",
+		"internal/sample",
+	},
 	"internal/mirror/store": {},
 	"internal/pkgfmt":       {},
 	"internal/resumable":    {},
