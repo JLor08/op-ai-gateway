@@ -168,12 +168,14 @@ type MirrorPrefillRun struct {
 
 // MirrorCacheDelete is a delete of a source's cache entries under Prefix (all
 // of the source when empty) on one storage server, with the counts the agent
-// reported when it finished.
+// reported when it finished and the gateway's code when it failed it.
+// ProgressAt is when its server's document first carried it or the agent
+// last reported on it (nil until then).
 type MirrorCacheDelete struct {
-	ID, ServerID, SourceName, Prefix, State string
-	Entries, Bytes                          int64
-	CreatedAt                               time.Time
-	FinishedAt                              *time.Time
+	ID, ServerID, SourceName, Prefix, State, Code string
+	Entries, Bytes                                int64
+	CreatedAt                                     time.Time
+	FinishedAt, ProgressAt                        *time.Time
 }
 
 // MirrorStore persists the storage mirror's desired state: sources, profiles,
@@ -244,8 +246,11 @@ type MirrorStore interface {
 	// store.ErrConflict.
 	CreateMirrorCacheDelete(ctx context.Context, d MirrorCacheDelete) error
 	// FinishMirrorCacheDelete gives the delete a terminal state (done or
-	// failed), its counts and its finish time.
-	FinishMirrorCacheDelete(ctx context.Context, id, state string, entries, bytes int64, at time.Time) error
+	// failed), its code, its counts and its finish time.
+	FinishMirrorCacheDelete(ctx context.Context, id, state, code string, entries, bytes int64, at time.Time) error
+	// MarkMirrorCacheDeleteProgress sets an unfinished delete's progress
+	// time; an unknown or finished delete is ErrMirrorNotFound.
+	MarkMirrorCacheDeleteProgress(ctx context.Context, id string, at time.Time) error
 	// ActiveMirrorCacheDeletes lists every unfinished delete, oldest first.
 	ActiveMirrorCacheDeletes(ctx context.Context) ([]MirrorCacheDelete, error)
 }

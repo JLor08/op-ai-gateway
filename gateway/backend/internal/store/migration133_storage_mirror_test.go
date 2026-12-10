@@ -26,7 +26,7 @@ var mirrorMigration133Columns = map[string][]string{
 	"mirror_prefill_runs":     {"code", "created_at", "finished_at", "id", "profile_id", "progress_at", "resolver_server_id", "started_at", "state", "trigger_kind"},
 	"mirror_prefill_results":  {"code", "message", "position", "run_id", "state"},
 	"mirror_prefill_fills":    {"code", "done", "failed", "holder_server_id", "paths_json", "progress_at", "run_id", "server_id", "source_name", "state"},
-	"mirror_cache_deletes":    {"bytes", "created_at", "entries", "finished_at", "id", "prefix", "server_id", "source_name", "state"},
+	"mirror_cache_deletes":    {"bytes", "code", "created_at", "entries", "finished_at", "id", "prefix", "progress_at", "server_id", "source_name", "state"},
 }
 
 // TestMigration133StorageMirror runs migration 133 over a genuine version-132

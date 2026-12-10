@@ -79,6 +79,7 @@ func cloneMirrorPrefillRun(r MirrorPrefillRun) MirrorPrefillRun {
 func cloneMirrorCacheDelete(d MirrorCacheDelete) MirrorCacheDelete {
 	d.CreatedAt = d.CreatedAt.UTC()
 	d.FinishedAt = cloneTimePtr(d.FinishedAt)
+	d.ProgressAt = cloneTimePtr(d.ProgressAt)
 	return d
 }
 
@@ -396,7 +397,7 @@ func (m *MemoryStore) CreateMirrorCacheDelete(_ context.Context, d MirrorCacheDe
 	return nil
 }
 
-func (m *MemoryStore) FinishMirrorCacheDelete(_ context.Context, id, state string, entries, bytes int64, at time.Time) error {
+func (m *MemoryStore) FinishMirrorCacheDelete(_ context.Context, id, state, code string, entries, bytes int64, at time.Time) error {
 	if !IsTerminalMirrorCacheDeleteState(state) {
 		return fmt.Errorf("finish mirror cache delete: %q is not a terminal state", state)
 	}
@@ -406,7 +407,19 @@ func (m *MemoryStore) FinishMirrorCacheDelete(_ context.Context, id, state strin
 	if !ok {
 		return ErrMirrorNotFound
 	}
-	d.State, d.Entries, d.Bytes, d.FinishedAt = state, entries, bytes, &at
+	d.State, d.Code, d.Entries, d.Bytes, d.FinishedAt = state, code, entries, bytes, &at
+	m.mirrorCacheDeletes[id] = cloneMirrorCacheDelete(d)
+	return nil
+}
+
+func (m *MemoryStore) MarkMirrorCacheDeleteProgress(_ context.Context, id string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, ok := m.mirrorCacheDeletes[id]
+	if !ok || d.FinishedAt != nil {
+		return ErrMirrorNotFound
+	}
+	d.ProgressAt = &at
 	m.mirrorCacheDeletes[id] = cloneMirrorCacheDelete(d)
 	return nil
 }

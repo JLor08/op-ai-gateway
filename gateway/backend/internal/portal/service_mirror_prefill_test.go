@@ -607,9 +607,9 @@ type finishRecorder struct {
 	finished []routing.MirrorCacheDelete
 }
 
-func (r *finishRecorder) FinishMirrorCacheDelete(ctx context.Context, id, state string, entries, bytes int64, at time.Time) error {
-	r.finished = append(r.finished, routing.MirrorCacheDelete{ID: id, State: state, Entries: entries, Bytes: bytes, FinishedAt: &at})
-	return r.Store.FinishMirrorCacheDelete(ctx, id, state, entries, bytes, at)
+func (r *finishRecorder) FinishMirrorCacheDelete(ctx context.Context, id, state, code string, entries, bytes int64, at time.Time) error {
+	r.finished = append(r.finished, routing.MirrorCacheDelete{ID: id, State: state, Code: code, Entries: entries, Bytes: bytes, FinishedAt: &at})
+	return r.Store.FinishMirrorCacheDelete(ctx, id, state, code, entries, bytes, at)
 }
 
 func TestCacheDeleteLifecycle(t *testing.T) {
@@ -652,14 +652,16 @@ func TestCacheDeleteLifecycle(t *testing.T) {
 	if len(rec.finished) != 1 {
 		t.Fatal("a repeated report finished the delete twice")
 	}
-	// A server serving nothing still receives its delete.
-	d2, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st2.ID, "old", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sec = m.serveSection(t, m.st2.ID)
-	if sec == nil || len(sec.Sources) != 0 || len(sec.CacheDeletes) != 1 || sec.CacheDeletes[0].ID != d2.ID || sec.Retention.Mode != routing.MirrorRetentionKeep {
-		t.Fatalf("section of a server serving nothing = %+v", sec)
+	// A source the server does not serve, and a server whose agent lacks
+	// mirror_serve, are refused: no agent would act on the delete.
+	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st2.ID, "a", "")
+	wantErr(t, "source not served", err, ErrMirrorConfigInvalid)
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole}
+	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "")
+	wantErr(t, "agent without mirror_serve", err, ErrMirrorConfigInvalid)
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe}
+	if active, _ := m.e.routes.ActiveMirrorCacheDeletes(m.e.ctx); len(active) != 0 {
+		t.Fatalf("refused deletes were recorded: %+v", active)
 	}
 	// Validation and rights.
 	_, err = m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "Bad Name", "")
@@ -948,18 +950,33 @@ func TestPrefillFillTargetGoneFailsAtOnce(t *testing.T) {
 	m := newPrefillFixture(t)
 	a := m.source(t, "a", "https://a.example.test/simple", "")
 	prof := m.prefillProfile(t, "p", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
-	// st serves a and resolves; both and st2 take fills.
+	// st serves a and resolves; both and st2 take fills; ai routes to all
+	// three.
 	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
 	m.serve(t, m.both.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
 	m.serve(t, m.st2.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
 	m.caps(m.both.ID, false, true)
 	m.caps(m.st2.ID, false, true)
+	m.assign(t, m.ai.ID, prof.ID, false)
+	routed := func() []string {
+		t.Helper()
+		doc := m.doc(t, m.ai.ID)
+		if doc.Mirror == nil || len(doc.Mirror.Sources) != 1 {
+			t.Fatalf("ai's mirror section = %+v", doc.Mirror)
+		}
+		ids := endpointIDs(doc.Mirror.Sources[0].Endpoints)
+		slices.Sort(ids)
+		return ids
+	}
+	if got, want := routed(), []string{m.both.ID, m.st.ID, m.st2.ID}; !slices.Equal(got, want) {
+		t.Fatalf("ai routes to %v, want %v", got, want)
+	}
 	run := m.start(t, prof.ID)
 	if run.ResolverServerID != m.st.ID {
 		t.Fatalf("resolver = %s", run.ResolverServerID)
 	}
 	m.report(t, m.st.ID, doneReport(run.ID, AgentMirrorArtifacts{Source: "a", Paths: []string{"p"}}))
-	// both loses mirror_serve: its fill fails on the next reconcile.
+	// both loses mirror_serve: its fill fails on the hook of that flip.
 	m.features[m.both.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorClient}
 	m.svc.NotifyMirrorDependents(m.e.ctx, m.both.ID)
 	cur := m.latest(t, prof.ID)
@@ -969,14 +986,91 @@ func TestPrefillFillTargetGoneFailsAtOnce(t *testing.T) {
 	if f := fillOf(t, cur, m.st2.ID); f.State != mirrorFillQueued {
 		t.Fatalf("other fill = %+v", f)
 	}
-	// st2 is deleted: its fill fails and the run ends.
-	if err := m.e.routes.DeleteAIServer(m.e.ctx, m.st2.ID); err != nil {
-		t.Fatal(err)
+	m.features[m.both.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe}
+	// st2 is deleted: its fill fails at once, the run ends, and ai's
+	// document is republished without st2.
+	m.notified = nil
+	if _, err := m.svc.DeleteServer(m.e.ctx, m.system, m.st2.ID, false); err != nil {
+		t.Fatalf("delete st2: %v", err)
 	}
-	m.svc.NotifyMirrorDependents(m.e.ctx, m.st2.ID)
 	cur = m.latest(t, prof.ID)
 	if f := fillOf(t, cur, m.st2.ID); f.State != mirrorFillFailed || f.Code != mirrorCodeSourceUnknown || cur.State != routing.MirrorPrefillDone {
 		t.Fatalf("run after the fill's server was deleted = %+v", cur)
+	}
+	if !slices.Contains(m.notified, m.ai.ID) {
+		t.Fatalf("ai not republished after st2's delete: %v", m.notified)
+	}
+	if got, want := routed(), []string{m.both.ID, m.st.ID}; !slices.Equal(got, want) {
+		t.Fatalf("ai routes to %v after st2's delete, want %v", got, want)
+	}
+	// The resolver is deleted: its run fails at once.
+	run = m.start(t, prof.ID)
+	if run.ResolverServerID != m.st.ID {
+		t.Fatalf("resolver = %s", run.ResolverServerID)
+	}
+	m.notified = nil
+	if _, err := m.svc.DeleteServer(m.e.ctx, m.system, m.st.ID, false); err != nil {
+		t.Fatalf("delete st: %v", err)
+	}
+	if cur := m.latest(t, prof.ID); cur.ID != run.ID || cur.State != routing.MirrorPrefillFailed || cur.Code != mirrorCodeResolverLost {
+		t.Fatalf("run after its resolver was deleted = %+v", cur)
+	}
+	if !slices.Contains(m.notified, m.ai.ID) {
+		t.Fatalf("ai not republished after st's delete: %v", m.notified)
+	}
+	if got, want := routed(), []string{m.both.ID}; !slices.Equal(got, want) {
+		t.Fatalf("ai routes to %v after st's delete, want %v", got, want)
+	}
+}
+
+// TestPrefillEndFailsOpenFills pins that a filling run's end takes its open
+// fills along with the run's code: a superseded run and an orphaned one
+// (its profile deleted) alike.
+func TestPrefillEndFailsOpenFills(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	prof := m.prefillProfile(t, "p", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.serve(t, m.st2.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	m.caps(m.st2.ID, false, true)
+	fill := func() MirrorPrefillRunDTO {
+		t.Helper()
+		run := m.latest(t, prof.ID)
+		m.report(t, run.ResolverServerID, doneReport(run.ID, AgentMirrorArtifacts{Source: "a", Paths: []string{"p"}}))
+		cur := m.latest(t, prof.ID)
+		if cur.State != routing.MirrorPrefillFilling || fillOf(t, cur, m.st2.ID).State != mirrorFillQueued {
+			t.Fatalf("run not filling: %+v", cur)
+		}
+		return cur
+	}
+	m.start(t, prof.ID)
+	first := fill()
+	m.notified = nil
+	m.setPrefill(t, prof, "numpy")
+	runs := m.runs(t, prof.ID)
+	if runs[1].ID != first.ID || runs[1].Code != mirrorCodePrefillSuperseded {
+		t.Fatalf("runs after a list change = %+v", runs)
+	}
+	if f := fillOf(t, runs[1], m.st2.ID); f.State != mirrorFillFailed || f.Code != mirrorCodePrefillSuperseded {
+		t.Fatalf("fill of a superseded run = %+v", f)
+	}
+	if !slices.Contains(m.notified, m.st2.ID) || len(m.serveSection(t, m.st2.ID).Fills) != 0 {
+		t.Fatalf("superseded fill still delivered (notified %v)", m.notified)
+	}
+	second := fill()
+	// The profile goes (the store keeps its runs): the run fails
+	// mirror.not_found and so does its fill.
+	if err := m.e.routes.DeleteMirrorProfile(m.e.ctx, prof.ID); err != nil {
+		t.Fatal(err)
+	}
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	stored, err := m.e.routes.MirrorPrefillRuns(m.e.ctx, prof.ID, 1)
+	if err != nil || len(stored) != 1 || stored[0].ID != second.ID || stored[0].Code != ErrMirrorNotFound.Error() ||
+		len(stored[0].Fills) != 1 || stored[0].Fills[0].State != mirrorFillFailed || stored[0].Fills[0].Code != ErrMirrorNotFound.Error() {
+		t.Fatalf("orphaned run = %+v, %v", stored, err)
+	}
+	if len(m.serveSection(t, m.st2.ID).Fills) != 0 {
+		t.Fatal("fill of an orphaned run still delivered")
 	}
 }
 
@@ -994,5 +1088,125 @@ func TestPrefillDeferredResultKeepsResults(t *testing.T) {
 	m.report(t, m.st.ID, AgentMirrorReport{Prefill: []AgentMirrorPrefillResult{{RunID: run.ID, State: "running"}}})
 	if cur := m.latest(t, prof.ID); len(cur.Results) != 2 || cur.FailedEntries != 1 {
 		t.Fatalf("results after a bare running report = %+v", cur.Results)
+	}
+}
+
+// TestMirrorDeliveredWorkKeepsItsPlace pins the document budget's priority:
+// a fill the document already carried keeps its place against a newer
+// prefill run that would come first, and the run the budget holds back does
+// not age toward the stall until a document carries it.
+func TestMirrorDeliveredWorkKeepsItsPlace(t *testing.T) {
+	m := newPrefillFixture(t)
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	small := m.prefillProfile(t, "small", []string{"torch"}, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	spec := "a" + strings.Repeat("b", maxMirrorPrefillSpecBytes-1)
+	specs := make([]string, (230<<10)/maxMirrorPrefillSpecBytes)
+	for i := range specs {
+		specs[i] = spec
+	}
+	big := m.prefillProfile(t, "big", specs, MirrorProfileSourceRequest{SourceID: a.ID, Primary: true})
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	// A 450 KiB fill on st, delivered by the next reconcile.
+	if err := m.e.routes.CreateMirrorPrefillRun(m.e.ctx, routing.MirrorPrefillRun{
+		ID: "mpfr_fill", ProfileID: small.ID, State: routing.MirrorPrefillFilling, TriggerKind: routing.MirrorPrefillTriggerManual,
+		CreatedAt: m.tick, ProgressAt: &m.tick,
+		Fills: []routing.MirrorPrefillFill{{ServerID: m.st.ID, SourceName: "a", HolderServerID: m.st2.ID, Paths: []string{strings.Repeat("y", 450<<10)}, State: mirrorFillQueued}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	if sec := m.serveSection(t, m.st.ID); len(sec.Fills) != 1 {
+		t.Fatalf("fill not delivered: %+v", sec.Fills)
+	}
+	// The big run (about 230 KiB) would come first and push the fill out;
+	// the delivered fill keeps its place and the run waits.
+	run := m.start(t, big.ID)
+	if run.ResolverServerID != m.st.ID {
+		t.Fatalf("resolver = %s", run.ResolverServerID)
+	}
+	sec := m.serveSection(t, m.st.ID)
+	if len(sec.Fills) != 1 || sec.Fills[0].RunID != "mpfr_fill" || len(sec.Prefill) != 0 {
+		t.Fatalf("delivered fill lost its place: fills %d, prefill %v", len(sec.Fills), prefillRunIDs(sec))
+	}
+	// Past the window the delivered fill stalls (its run with it), while
+	// the held-back run is not stalled: it is delivered now instead.
+	m.advance(mirrorPrefillStallAfter + time.Hour)
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	stored, err := m.e.routes.MirrorPrefillRuns(m.e.ctx, small.ID, 1)
+	if err != nil || len(stored) != 1 || stored[0].State != routing.MirrorPrefillFailed || stored[0].Code != mirrorCodePrefillStalled {
+		t.Fatalf("stalled fill run = %+v, %v", stored, err)
+	}
+	if cur := m.latest(t, big.ID); cur.ID != run.ID || cur.State != routing.MirrorPrefillQueued {
+		t.Fatalf("held-back run = %+v", cur)
+	}
+	if ids := prefillRunIDs(m.serveSection(t, m.st.ID)); !slices.Equal(ids, []string{run.ID}) {
+		t.Fatalf("run not delivered once room freed: %v", ids)
+	}
+	// Its clock started at that delivery.
+	m.advance(mirrorPrefillStallAfter - time.Minute)
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	if cur := m.latest(t, big.ID); cur.State != routing.MirrorPrefillQueued {
+		t.Fatalf("run inside its window = %+v", cur)
+	}
+	m.advance(2 * time.Minute)
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	if cur := m.latest(t, big.ID); cur.State != routing.MirrorPrefillFailed || cur.Code != mirrorCodePrefillStalled {
+		t.Fatalf("run past its window = %+v", cur)
+	}
+}
+
+// TestCacheDeleteStalled pins mirror.delete_stalled: a delete its agent has
+// not reported on for the window after its document carried it fails, a
+// report restarts the window, and a delete the document bound holds back
+// does not age.
+func TestCacheDeleteStalled(t *testing.T) {
+	m := newPrefillFixture(t)
+	rec := &finishRecorder{Store: m.svc.routes}
+	m.svc.routes = rec
+	a := m.source(t, "a", "https://a.example.test/simple", "")
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: a.ID})
+	var ids []string
+	for range maxMirrorDocDeletes + 1 {
+		d, err := m.svc.DeleteMirrorCache(m.e.ctx, m.system, m.st.ID, "a", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, d.ID)
+	}
+	if sec := m.serveSection(t, m.st.ID); len(sec.CacheDeletes) != maxMirrorDocDeletes {
+		t.Fatalf("deletes delivered = %d", len(sec.CacheDeletes))
+	}
+	// A report on the first one is its progress.
+	m.advance(5 * time.Hour)
+	m.report(t, m.st.ID, AgentMirrorReport{CacheDeletes: []AgentMirrorCacheDeleteResult{{ID: ids[0], State: "running"}}})
+	m.advance(time.Hour + time.Minute)
+	m.notified = nil
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	if len(rec.finished) != maxMirrorDocDeletes-1 || slices.ContainsFunc(rec.finished, func(d routing.MirrorCacheDelete) bool {
+		return d.ID == ids[0] || d.ID == ids[maxMirrorDocDeletes] || d.State != routing.MirrorCacheDeleteFailed || d.Code != mirrorCodeDeleteStalled
+	}) {
+		t.Fatalf("finished = %d %+v", len(rec.finished), rec.finished[:min(len(rec.finished), 2)])
+	}
+	if !slices.Equal(m.notified, []string{m.st.ID}) {
+		t.Fatalf("notified %v", m.notified)
+	}
+	// The held-back one is delivered now, beside the reported one.
+	sec := m.serveSection(t, m.st.ID)
+	got := []string{}
+	for _, d := range sec.CacheDeletes {
+		got = append(got, d.ID)
+	}
+	if !slices.Equal(got, []string{ids[0], ids[maxMirrorDocDeletes]}) {
+		t.Fatalf("deletes after the stall = %v", got)
+	}
+	m.advance(5 * time.Hour)
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	if len(rec.finished) != maxMirrorDocDeletes {
+		t.Fatalf("the reported delete did not stall alone: %d finished", len(rec.finished))
+	}
+	m.advance(time.Hour)
+	m.svc.reconcileMirrorPrefill(m.e.ctx)
+	if active, _ := m.e.routes.ActiveMirrorCacheDeletes(m.e.ctx); len(active) != 0 {
+		t.Fatalf("active after every window = %+v", active)
 	}
 }

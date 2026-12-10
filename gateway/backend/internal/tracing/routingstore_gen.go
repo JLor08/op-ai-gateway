@@ -820,7 +820,7 @@ func (_d *RoutingStoreWithTracing) EndClusterMemberRun(ctx context.Context, head
 	return _d.Store.EndClusterMemberRun(ctx, headSpecID, position, startedAt)
 }
 
-func (_d *RoutingStoreWithTracing) FinishMirrorCacheDelete(ctx context.Context, id string, state string, entries int64, bytes int64, at time.Time) (err error) {
+func (_d *RoutingStoreWithTracing) FinishMirrorCacheDelete(ctx context.Context, id string, state string, code string, entries int64, bytes int64, at time.Time) (err error) {
 	ctx, span := Start(ctx, "routing.Store.FinishMirrorCacheDelete")
 	defer span.End()
 	defer func() {
@@ -829,7 +829,7 @@ func (_d *RoutingStoreWithTracing) FinishMirrorCacheDelete(ctx context.Context, 
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.Store.FinishMirrorCacheDelete(ctx, id, state, entries, bytes, at)
+	return _d.Store.FinishMirrorCacheDelete(ctx, id, state, code, entries, bytes, at)
 }
 
 func (_d *RoutingStoreWithTracing) FinishStorageCopyJob(ctx context.Context, id string, out _sourceRouting.StorageJobOutcome) (err error) {
@@ -1022,6 +1022,18 @@ func (_d *RoutingStoreWithTracing) MappingsByServer(ctx context.Context, serverI
 		}
 	}()
 	return _d.Store.MappingsByServer(ctx, serverID)
+}
+
+func (_d *RoutingStoreWithTracing) MarkMirrorCacheDeleteProgress(ctx context.Context, id string, at time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.MarkMirrorCacheDeleteProgress")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.MarkMirrorCacheDeleteProgress(ctx, id, at)
 }
 
 func (_d *RoutingStoreWithTracing) MirrorIdentities(ctx context.Context) (ma1 []_sourceRouting.MirrorIdentity, err error) {

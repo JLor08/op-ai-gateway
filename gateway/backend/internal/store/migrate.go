@@ -5855,10 +5855,12 @@ func migration133Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			source_name text not null,
 			prefix text not null default '',
 			state text not null,
+			code text not null default '',
 			entries bigint not null default 0,
 			bytes bigint not null default 0,
 			created_at ` + ts + ` not null,
-			finished_at ` + ts + `
+			finished_at ` + ts + `,
+			progress_at ` + ts + `
 		)`,
 		`create index if not exists idx_mirror_cache_deletes_server on mirror_cache_deletes(server_id)`,
 	} {

@@ -172,8 +172,9 @@ func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
 			seeded: []string{"code", "done", "failed", "holder_server_id", "paths_json", "progress_at", "run_id", "server_id", "source_name", "state"},
 		},
 		"mirror_cache_deletes": {
-			seeded: []string{"created_at", "id", "prefix", "server_id", "source_name", "state"},
+			seeded: []string{"created_at", "id", "prefix", "progress_at", "server_id", "source_name", "state"},
 			ignored: map[string]string{
+				"code":        "written by FinishMirrorCacheDelete only; the one reader (ActiveMirrorCacheDeletes) lists unfinished deletes, whose code is always empty",
 				"entries":     "written by FinishMirrorCacheDelete only; the one reader (ActiveMirrorCacheDeletes) lists unfinished deletes, whose counts are always zero",
 				"bytes":       "written by FinishMirrorCacheDelete only; the one reader (ActiveMirrorCacheDeletes) lists unfinished deletes, whose counts are always zero",
 				"finished_at": "written by FinishMirrorCacheDelete only; the one reader (ActiveMirrorCacheDeletes) filters on it being NULL, which the conformance test pins by the finished delete leaving the list",

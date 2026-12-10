@@ -765,9 +765,9 @@ func (s *SQLStore) CreateMirrorCacheDelete(ctx context.Context, d routing.Mirror
 			return err
 		}
 		if _, err := s.execOn(ctx, tx, `insert into mirror_cache_deletes
-			(id, server_id, source_name, prefix, state, entries, bytes, created_at, finished_at)
-			values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			d.ID, d.ServerID, d.SourceName, d.Prefix, d.State, d.Entries, d.Bytes, d.CreatedAt, d.FinishedAt); err != nil {
+			(id, server_id, source_name, prefix, state, code, entries, bytes, created_at, finished_at, progress_at)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			d.ID, d.ServerID, d.SourceName, d.Prefix, d.State, d.Code, d.Entries, d.Bytes, d.CreatedAt, d.FinishedAt, d.ProgressAt); err != nil {
 			if s.dl.isUniqueViolation(err) {
 				return ErrConflict
 			}
@@ -777,23 +777,32 @@ func (s *SQLStore) CreateMirrorCacheDelete(ctx context.Context, d routing.Mirror
 	})
 }
 
-// FinishMirrorCacheDelete gives the delete a terminal state, its counts and
-// its finish time.
-func (s *SQLStore) FinishMirrorCacheDelete(ctx context.Context, id, state string, entries, bytes int64, at time.Time) error {
+// FinishMirrorCacheDelete gives the delete a terminal state, its code, its
+// counts and its finish time.
+func (s *SQLStore) FinishMirrorCacheDelete(ctx context.Context, id, state, code string, entries, bytes int64, at time.Time) error {
 	if !routing.IsTerminalMirrorCacheDeleteState(state) {
 		return fmt.Errorf("finish mirror cache delete: %q is not a terminal state", state)
 	}
-	res, err := s.exec(ctx, `update mirror_cache_deletes set state = ?, entries = ?, bytes = ?, finished_at = ? where id = ?`,
-		state, entries, bytes, at, id)
+	res, err := s.exec(ctx, `update mirror_cache_deletes set state = ?, code = ?, entries = ?, bytes = ?, finished_at = ? where id = ?`,
+		state, code, entries, bytes, at, id)
 	if err != nil {
 		return fmt.Errorf("finish mirror cache delete: %w", err)
 	}
 	return mirrorRequireAffected(res)
 }
 
+// MarkMirrorCacheDeleteProgress sets an unfinished delete's progress time.
+func (s *SQLStore) MarkMirrorCacheDeleteProgress(ctx context.Context, id string, at time.Time) error {
+	res, err := s.exec(ctx, `update mirror_cache_deletes set progress_at = ? where id = ? and finished_at is null`, at, id)
+	if err != nil {
+		return fmt.Errorf("mark mirror cache delete progress: %w", err)
+	}
+	return mirrorRequireAffected(res)
+}
+
 // ActiveMirrorCacheDeletes lists every unfinished delete, oldest first.
 func (s *SQLStore) ActiveMirrorCacheDeletes(ctx context.Context) ([]routing.MirrorCacheDelete, error) {
-	rows, err := s.query(ctx, `select id, server_id, source_name, prefix, state, entries, bytes, created_at, finished_at
+	rows, err := s.query(ctx, `select id, server_id, source_name, prefix, state, code, entries, bytes, created_at, finished_at, progress_at
 		from mirror_cache_deletes where finished_at is null`)
 	if err != nil {
 		return nil, fmt.Errorf("list mirror cache deletes: %w", err)
@@ -802,17 +811,14 @@ func (s *SQLStore) ActiveMirrorCacheDeletes(ctx context.Context) ([]routing.Mirr
 	out := []routing.MirrorCacheDelete{}
 	for rows.Next() {
 		var (
-			d        routing.MirrorCacheDelete
-			finished sql.NullTime
+			d                  routing.MirrorCacheDelete
+			finished, progress sql.NullTime
 		)
-		if err := rows.Scan(&d.ID, &d.ServerID, &d.SourceName, &d.Prefix, &d.State, &d.Entries, &d.Bytes, &d.CreatedAt, &finished); err != nil {
+		if err := rows.Scan(&d.ID, &d.ServerID, &d.SourceName, &d.Prefix, &d.State, &d.Code, &d.Entries, &d.Bytes, &d.CreatedAt, &finished, &progress); err != nil {
 			return nil, fmt.Errorf("scan mirror cache delete: %w", err)
 		}
 		d.CreatedAt = d.CreatedAt.UTC()
-		if finished.Valid {
-			at := finished.Time.UTC()
-			d.FinishedAt = &at
-		}
+		d.FinishedAt, d.ProgressAt = mirrorNullTime(finished), mirrorNullTime(progress)
 		out = append(out, d)
 	}
 	if err := rows.Err(); err != nil {

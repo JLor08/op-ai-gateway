@@ -566,7 +566,8 @@ func TestConformanceMirrorCacheDeletes(t *testing.T) {
 			t.Fatalf("empty = %#v, %v", list, err)
 		}
 		d2 := routing.MirrorCacheDelete{ID: "mdel_2", ServerID: "srv_a", SourceName: "pypi", Prefix: "", State: routing.MirrorCacheDeleteQueued, CreatedAt: mirrorTestNow.Add(time.Minute)}
-		d1 := routing.MirrorCacheDelete{ID: "mdel_1", ServerID: "srv_a", SourceName: "pypi", Prefix: "simple/torch/", State: routing.MirrorCacheDeleteQueued, CreatedAt: mirrorTestNow}
+		delivered := mirrorTestNow.Add(30 * time.Second)
+		d1 := routing.MirrorCacheDelete{ID: "mdel_1", ServerID: "srv_a", SourceName: "pypi", Prefix: "simple/torch/", State: routing.MirrorCacheDeleteQueued, CreatedAt: mirrorTestNow, ProgressAt: &delivered}
 		for _, d := range []routing.MirrorCacheDelete{d2, d1} {
 			if err := s.CreateMirrorCacheDelete(ctx, d); err != nil {
 				t.Fatalf("create %s: %v", d.ID, err)
@@ -589,20 +590,35 @@ func TestConformanceMirrorCacheDeletes(t *testing.T) {
 		if list, _ := s.ActiveMirrorCacheDeletes(ctx); !reflect.DeepEqual(list, []routing.MirrorCacheDelete{d1, d2}) {
 			t.Fatalf("active (oldest first) = %+v", list)
 		}
-		at := mirrorTestNow.Add(2 * time.Minute)
-		if err := s.FinishMirrorCacheDelete(ctx, "mdel_1", "running", 1, 2, at); err == nil {
-			t.Fatal("finishing with a non-terminal state must fail")
-		}
-		if err := s.FinishMirrorCacheDelete(ctx, "mdel_1", routing.MirrorCacheDeleteDone, 12, 5<<30, at); err != nil {
+		// The progress time moves on an unfinished delete only.
+		progressed := mirrorTestNow.Add(90 * time.Second)
+		if err := s.MarkMirrorCacheDeleteProgress(ctx, "mdel_2", progressed); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.FinishMirrorCacheDelete(ctx, "mdel_nope", routing.MirrorCacheDeleteDone, 0, 0, at); !errors.Is(err, routing.ErrMirrorNotFound) {
+		d2.ProgressAt = &progressed
+		if list, _ := s.ActiveMirrorCacheDeletes(ctx); !reflect.DeepEqual(list, []routing.MirrorCacheDelete{d1, d2}) {
+			t.Fatalf("active after a progress mark = %+v", list)
+		}
+		if err := s.MarkMirrorCacheDeleteProgress(ctx, "mdel_nope", progressed); !errors.Is(err, routing.ErrMirrorNotFound) {
+			t.Fatalf("mark unknown = %v, want ErrMirrorNotFound", err)
+		}
+		at := mirrorTestNow.Add(2 * time.Minute)
+		if err := s.FinishMirrorCacheDelete(ctx, "mdel_1", "running", "", 1, 2, at); err == nil {
+			t.Fatal("finishing with a non-terminal state must fail")
+		}
+		if err := s.FinishMirrorCacheDelete(ctx, "mdel_1", routing.MirrorCacheDeleteDone, "", 12, 5<<30, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FinishMirrorCacheDelete(ctx, "mdel_nope", routing.MirrorCacheDeleteDone, "", 0, 0, at); !errors.Is(err, routing.ErrMirrorNotFound) {
 			t.Fatalf("finish unknown = %v, want ErrMirrorNotFound", err)
+		}
+		if err := s.MarkMirrorCacheDeleteProgress(ctx, "mdel_1", progressed); !errors.Is(err, routing.ErrMirrorNotFound) {
+			t.Fatalf("mark finished = %v, want ErrMirrorNotFound", err)
 		}
 		if list, _ := s.ActiveMirrorCacheDeletes(ctx); !reflect.DeepEqual(list, []routing.MirrorCacheDelete{d2}) {
 			t.Fatalf("active after finish = %+v", list)
 		}
-		if err := s.FinishMirrorCacheDelete(ctx, "mdel_2", routing.MirrorCacheDeleteFailed, 0, 0, at); err != nil {
+		if err := s.FinishMirrorCacheDelete(ctx, "mdel_2", routing.MirrorCacheDeleteFailed, "mirror.delete_stalled", 0, 0, at); err != nil {
 			t.Fatal(err)
 		}
 		if list, _ := s.ActiveMirrorCacheDeletes(ctx); len(list) != 0 {

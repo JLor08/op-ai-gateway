@@ -5161,8 +5161,18 @@ func (s *Service) DeleteServer(ctx context.Context, principal auth.Token, id str
 			}
 		}
 	}
+	// The servers routing to its mirror are read before its mirror settings
+	// go with the row (ruling R-T13d).
+	mirrorDependents := s.mirrorDependents(ctx, server.ID)
 	if err := s.routes.DeleteAIServer(ctx, server.ID); err != nil {
 		return false, err
+	}
+	// Its prefill work ends at once (a run it resolved, the fills it was to
+	// take), and the documents routing to it drop its endpoint. Deletion is
+	// not refused, as with copies.
+	s.reconcileMirrorPrefill(ctx)
+	for _, sid := range mirrorDependents {
+		s.transferDocumentChanged(sid)
 	}
 	for _, sid := range clusterServers {
 		if sid != server.ID {
