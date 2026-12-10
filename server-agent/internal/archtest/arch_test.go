@@ -60,6 +60,7 @@ var allowedDeps = map[string][]string{
 		"internal/installhelper",
 		"internal/mirror",
 		"internal/mirror/clientcfg",
+		"internal/mirror/files",
 		"internal/mirror/forward",
 		"internal/mirror/prefill",
 		"internal/mirror/pypi",
@@ -131,6 +132,11 @@ var allowedDeps = map[string][]string{
 		"internal/sample",
 	},
 	"internal/mirror/clientcfg": {},
+	"internal/mirror/files": {
+		"internal/mirror",
+		"internal/mirror/store",
+		"internal/sample",
+	},
 	"internal/mirror/forward": {
 		"internal/mirror/clientcfg",
 		"internal/sample",

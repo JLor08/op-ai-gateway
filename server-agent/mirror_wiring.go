@@ -11,6 +11,7 @@ import (
 	"op-ai-server-agent/internal/install"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/clientcfg"
+	"op-ai-server-agent/internal/mirror/files"
 	"op-ai-server-agent/internal/mirror/forward"
 	"op-ai-server-agent/internal/mirror/prefill"
 	"op-ai-server-agent/internal/mirror/pypi"
@@ -40,7 +41,7 @@ func newMirrorService(cfg config.Config, roots *trust.Store) (*serve.Service, er
 		AllowInternet: cfg.MirrorAllowInternet,
 		LocalMax:      cfg.MirrorMaxBytes,
 		ToolUV:        cfg.MirrorToolUV,
-		Adapters:      []mirror.Adapter{pypi.New()},
+		Adapters:      []mirror.Adapter{pypi.New(), files.New()},
 		PeerTLS:       roots.LiveClientTLSConfig,
 		Prefill:       prefill.New(prefill.Options{UV: cfg.MirrorToolUV}),
 	})

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/files"
 	"op-ai-server-agent/internal/mirror/pypi"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/sample"
@@ -992,5 +993,72 @@ func TestOnlyUnverifiedTypesAllowUnverified(t *testing.T) {
 	}
 	if !c.sources["b"].src.AllowUnverified {
 		t.Error("an unverified type's source does not allow unverified content")
+	}
+}
+
+// TestFillCopiesUnverifiedMark: a fill takes a file from a holder as the
+// holder stores it: an unverified holder entry fills unverified (with the
+// same SHA-256), a verified one fills verified.
+func TestFillCopiesUnverifiedMark(t *testing.T) {
+	unverifiedBody, verifiedBody := []byte("unverified release asset"), []byte("verified release asset")
+	holder := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/mirror/gh/o/r/releases/download/v1/u.bin":
+			w.Header().Set(mirror.HeaderSHA256, hexSum(unverifiedBody))
+			w.Header().Set(mirror.HeaderUnverified, "1")
+			_, _ = w.Write(unverifiedBody)
+		case "/v1/mirror/gh/o/r/releases/download/v1/v.bin":
+			w.Header().Set(mirror.HeaderSHA256, hexSum(verifiedBody))
+			_, _ = w.Write(verifiedBody)
+		default:
+			w.Header().Set(mirror.HeaderMirror, mirror.MissOffline)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(holder.Close)
+	e := newSvc(t, func(o *Options) {
+		o.Adapters = []mirror.Adapter{files.New()}
+		o.PeerTLS = peerTLS(holder)
+	})
+	host, port, err := net.SplitHostPort(holder.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	portNum, _ := strconv.Atoi(port)
+	m := &transfer.MirrorServeSection{
+		Internet:  false,
+		Retention: transfer.MirrorRetention{Mode: "keep"},
+		Sources: []transfer.MirrorSourceSpec{{
+			Name: "gh", Type: "files",
+			Config: map[string]string{"base_url": "https://github.example.com"},
+		}},
+		Keys:    []transfer.MirrorKeyGrant{grant(aiKey, "ai", "gh")},
+		PeerKey: peerSecret,
+		Fills: []transfer.MirrorFill{{
+			RunID: "run-u", Source: "gh",
+			Holder: transfer.MirrorEndpoint{ServerID: "holder-1", Host: host, Port: portNum, TLS: true, ServerName: "example.com"},
+			Paths:  []string{"o/r/releases/download/v1/u.bin", "o/r/releases/download/v1/v.bin"},
+		}},
+	}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, fillDone("run-u"))
+	if f := fillOf(r, "run-u"); f.State != "done" || f.Done != 2 || f.Failed != 0 {
+		t.Fatalf("fill result %+v", f)
+	}
+	for _, tc := range []struct {
+		key        string
+		body       []byte
+		unverified bool
+	}{
+		{"o/r/releases/download/v1/u.bin", unverifiedBody, true},
+		{"o/r/releases/download/v1/v.bin", verifiedBody, false},
+	} {
+		ent, ok := e.s.st.Lookup("gh", tc.key)
+		if !ok || ent.SHA256 != hexSum(tc.body) || ent.Unverified != tc.unverified {
+			t.Errorf("%s: entry %+v %v, want unverified=%v", tc.key, ent, ok, tc.unverified)
+		}
+	}
+	if n := e.up.total(); n != 0 {
+		t.Errorf("upstream requests = %d", n)
 	}
 }
