@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"op-ai-gateway/internal/routing"
@@ -304,8 +305,9 @@ func TestCacheListingAnsweredBounds(t *testing.T) {
 	}
 }
 
-// An exact delete names one key: it is stored, travels in the document with
-// exact set, and a prefix delete keeps its shape (exact omitted).
+// An exact delete names one key: it is stored with exact set and travels in
+// the document's cache_entry_deletes {id, source, key} only; a prefix delete
+// keeps its cache_deletes shape.
 func TestCacheDeleteExactPassthrough(t *testing.T) {
 	m := newCacheListFixture(t)
 	ctx := m.e.ctx
@@ -320,17 +322,109 @@ func TestCacheDeleteExactPassthrough(t *testing.T) {
 		t.Fatalf("prefix delete = %+v, %v", prefix, err)
 	}
 	sec := m.serveSection(t, m.st.ID)
-	want := map[string]AgentMirrorCacheDeleteDTO{
-		exact.ID:  {ID: exact.ID, Source: "a", Prefix: "files/x.whl", Exact: true},
-		prefix.ID: {ID: prefix.ID, Source: "a", Prefix: "files/"},
+	if len(sec.CacheDeletes) != 1 || sec.CacheDeletes[0] != (AgentMirrorCacheDeleteDTO{ID: prefix.ID, Source: "a", Prefix: "files/"}) {
+		t.Fatalf("cache_deletes = %+v, want only the prefix delete", sec.CacheDeletes)
 	}
-	if len(sec.CacheDeletes) != 2 {
-		t.Fatalf("deletes = %+v", sec.CacheDeletes)
+	if len(sec.CacheEntryDeletes) != 1 || sec.CacheEntryDeletes[0] != (AgentMirrorCacheEntryDeleteDTO{ID: exact.ID, Source: "a", Key: "files/x.whl"}) {
+		t.Fatalf("cache_entry_deletes = %+v, want the exact delete", sec.CacheEntryDeletes)
 	}
-	for _, d := range sec.CacheDeletes {
-		if d != want[d.ID] {
-			t.Fatalf("document delete = %+v, want %+v", d, want[d.ID])
+}
+
+// What an agent before 0.31.0 reads of the document: its cache delete knows
+// only id, source and prefix, and it has no cache_entry_deletes. An exact
+// delete must not be among the deletes it sees (it would delete every key
+// starting with the named key), and no cache_deletes item carries a field
+// such an agent would drop.
+func TestCacheDeleteExactInvisibleToOldAgent(t *testing.T) {
+	m := newCacheListFixture(t)
+	ctx := m.e.ctx
+	exact, err := m.svc.DeleteMirrorCache(ctx, m.stCM, m.st.ID, "a", "files/x.whl", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix, err := m.svc.DeleteMirrorCache(ctx, m.stCM, m.st.ID, "a", "files/", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(m.serveSection(t, m.st.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The 0.30.0 MirrorCacheDelete, field for field.
+	var old struct {
+		CacheDeletes []struct {
+			ID     string `json:"id"`
+			Source string `json:"source"`
+			Prefix string `json:"prefix"`
+		} `json:"cache_deletes"`
+	}
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	if len(old.CacheDeletes) != 1 || old.CacheDeletes[0].ID != prefix.ID || old.CacheDeletes[0].ID == exact.ID {
+		t.Fatalf("an old agent sees deletes %+v", old.CacheDeletes)
+	}
+	var generic struct {
+		CacheDeletes []map[string]any `json:"cache_deletes"`
+	}
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range generic.CacheDeletes {
+		for k := range d {
+			if k != "id" && k != "source" && k != "prefix" {
+				t.Fatalf("cache_deletes item carries %q, unknown to a 0.30.0 agent: %v", k, d)
+			}
 		}
+	}
+}
+
+// An exact delete is held back from a server whose mirror_cache_list
+// declaration is not (or no longer) known: it is not in the document. One no
+// document carried yet (queued while the budget held it back) keeps waiting
+// without aging; one a document already carried ages like any delivered
+// delete. Once the server is known to lack the feature, the reconcile fails
+// it with mirror.cache_list_unsupported and publishes the document.
+func TestCacheDeleteExactHeldBackWithoutCacheListFeature(t *testing.T) {
+	m := newCacheListFixture(t)
+	rec := &finishRecorder{Store: m.svc.routes}
+	m.svc.routes = rec
+	ctx := m.e.ctx
+	delivered, err := m.svc.DeleteMirrorCache(ctx, m.stCM, m.st.ID, "a", "files/x.whl", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued := routing.MirrorCacheDelete{
+		ID: "mcdl_queued", ServerID: m.st.ID, SourceName: "a", Prefix: "files/y.whl", Exact: true,
+		State: routing.MirrorCacheDeleteQueued, CreatedAt: m.tick,
+	}
+	if err := m.e.routes.CreateMirrorCacheDelete(ctx, queued); err != nil {
+		t.Fatal(err)
+	}
+	delete(m.features, m.st.ID)
+	if sec := m.serveSection(t, m.st.ID); sec != nil && mirrorDeleteCount(sec) != 0 {
+		t.Fatalf("an exact delete travels to an unknown declaration: %+v %+v", sec.CacheEntryDeletes, sec.CacheDeletes)
+	}
+	m.advance(7 * time.Hour)
+	m.svc.reconcileMirrorPrefill(ctx)
+	if len(rec.finished) != 1 || rec.finished[0].ID != delivered.ID || rec.finished[0].Code != mirrorCodeDeleteStalled {
+		t.Fatalf("finished = %+v, want only the delivered one stalled", rec.finished)
+	}
+	active, err := m.e.routes.ActiveMirrorCacheDeletes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active[0].ID != queued.ID || active[0].ProgressAt != nil {
+		t.Fatalf("the held-back exact delete aged or ended: %+v", active)
+	}
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe}
+	m.notified = nil
+	m.svc.reconcileMirrorPrefill(ctx)
+	if len(rec.finished) != 2 || rec.finished[1].ID != queued.ID || rec.finished[1].State != routing.MirrorCacheDeleteFailed || rec.finished[1].Code != mirrorCodeCacheListUnsupported {
+		t.Fatalf("finished = %+v, want the exact delete failed with %s", rec.finished, mirrorCodeCacheListUnsupported)
+	}
+	if !slices.Equal(m.notified, []string{m.st.ID}) {
+		t.Fatalf("notified %v", m.notified)
 	}
 }
 
@@ -351,8 +445,8 @@ func TestCacheDeleteExactNeedsCacheListFeature(t *testing.T) {
 	if len(active) != 0 || len(m.notified) != 0 {
 		t.Fatalf("a refused exact delete was stored (%+v) or pushed (%v)", active, m.notified)
 	}
-	if sec := m.serveSection(t, m.st.ID); sec != nil && len(sec.CacheDeletes) != 0 {
-		t.Fatalf("a refused exact delete is in the document: %+v", sec.CacheDeletes)
+	if sec := m.serveSection(t, m.st.ID); sec != nil && len(sec.CacheDeletes)+len(sec.CacheEntryDeletes) != 0 {
+		t.Fatalf("a refused exact delete is in the document: %+v %+v", sec.CacheDeletes, sec.CacheEntryDeletes)
 	}
 	prefix, err := m.svc.DeleteMirrorCache(ctx, m.stCM, m.st.ID, "a", "files/", false)
 	if err != nil || prefix.Exact {

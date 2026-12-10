@@ -551,10 +551,11 @@ var Features = []Feature{
 	{Name: FeatureMirrorClient, Since: sinceStorageMirror},
 	// mirror_cache_list: this storage server lists its mirror cache on
 	// request (the document's storage.mirror.cache_lists, answered in the
-	// report's mirror.cache_lists) and deletes one exact entry (cache
-	// deletes with exact). Declared with mirror_serve, only while the mirror
-	// is configured: the gateway sends lists only to a server that declares
-	// it.
+	// report's mirror.cache_lists) and deletes one exact entry (the
+	// document's storage.mirror.cache_entry_deletes, answered in the
+	// report's mirror.cache_deletes by id). Declared with mirror_serve, only
+	// while the mirror is configured: the gateway sends lists and entry
+	// deletes only to a server that declares it.
 	//
 	// Since is 0.31.0 (the storage-mirror phase 2 bump).
 	{Name: FeatureMirrorCacheList, Since: sinceMirrorPhase2},
@@ -647,7 +648,8 @@ func FeatureNames() []string {
 
 // declaredFeatureNames is FeatureNames without the features whose role is
 // not configured: mirror_serve and mirror_cache_list without the serve role,
-// mirror_client without the client role. Every other registry entry is declared unconditionally.
+// mirror_client without the client role. Every other registry entry is
+// declared unconditionally.
 func declaredFeatureNames(serve, client bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
 		return ((name == FeatureMirrorServe || name == FeatureMirrorCacheList) && !serve) || (name == FeatureMirrorClient && !client)

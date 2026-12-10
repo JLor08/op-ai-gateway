@@ -6524,8 +6524,11 @@ paths:
         credential_env}], keys [{key_sha256, kind, server_id, sources}],
         peer_key, prefill [{run_id, target, sources, entries [{index, type,
         spec}]}], fills [{run_id, source, paths, holder}], cache_deletes [{id,
-        source, prefix, exact}], cache_lists [{id, source, prefix, after,
-        limit}]} (a prefill run's sources also carry each source's config),
+        source, prefix}], cache_entry_deletes [{id, source, key}] (exact
+        one-entry deletes, only to a server that declared mirror_cache_list;
+        an agent before 0.31.0 ignores the array), cache_lists [{id, source,
+        prefix, after, limit}]} (a prefill run's sources also carry each
+        source's config),
         and a server that declared mirror_client gets mirror
         {read_key, container_access, sources [{name, type, primary, endpoints
         [{server_id, host, port, tls, server_name}]}]}; see storage-mirror.md.
@@ -6554,8 +6557,8 @@ paths:
         the storage mirror's part mirror {prefill [{run_id, state, code,
         entries [{index, state, code, message}], artifacts [{source,
         holder_server_id, paths}]}], fills [{run_id, source, state, done,
-        failed, code}], cache_deletes [{id, state, entries, bytes}],
-        cache_lists [{id, state, code, entries [{key, size, kind, origin,
+        failed, code}], cache_deletes [{id, state, entries, bytes}] (the
+        results of both delete arrays, by id), cache_lists [{id, state, code, entries [{key, size, kind, origin,
         fetched_at, last_access, unverified}], next, matched}]}; a part beyond
         its bounds (64 runs, 256 fills, 64 deletes, 500 entries or 256
         artifact groups per run, 2 cache list results of at most 200 entries,

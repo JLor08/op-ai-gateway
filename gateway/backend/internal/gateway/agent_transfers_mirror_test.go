@@ -109,6 +109,16 @@ func TestFeatureFlipPushesDocument(t *testing.T) {
 	if len(fp.notified) != 2 || fp.notified[1] != transfersServerID {
 		t.Fatalf("a mirror_serve flip notified %v", fp.notified)
 	}
+	// mirror_cache_list decides whether exact cache deletes and cache
+	// lists travel (held back without it), so its flip pushes too.
+	sample(`["storage_role","mirror_client","mirror_serve","mirror_cache_list"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a mirror_cache_list flip did not push")
+	}
+	sample(`["storage_role","mirror_client","mirror_serve"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a mirror_cache_list drop did not push")
+	}
 }
 
 func TestValidMirrorCapsDropsPartsOnly(t *testing.T) {

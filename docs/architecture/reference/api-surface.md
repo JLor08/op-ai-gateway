@@ -2658,16 +2658,18 @@ delivered only while the gateway lists `storage_mirror`: a server with the stora
 declared `mirror_serve` gets `storage.mirror` = `{internet, retention:{mode, max_bytes},
 sources:[{name, type, config, redirect_hosts, credential_env?}], keys:[{key_sha256, kind,
 server_id, sources}], peer_key, prefill:[{run_id, target, sources, entries:[{index, type,
-spec}]}], fills:[{run_id, source, paths, holder}], cache_deletes:[{id, source, prefix, exact?}],
-cache_lists:[{id, source, prefix, after, limit}]}` (absent while it serves no source and has no
-work); a prefill run's `sources` also carry each source's decoded `config`, which a client
+spec}]}], fills:[{run_id, source, paths, holder}], cache_deletes:[{id, source, prefix}],
+cache_entry_deletes:[{id, source, key}], cache_lists:[{id, source, prefix, after, limit}]}`
+(absent while it serves no source and has no work; `cache_entry_deletes` are exact one-entry
+deletes, sent only to a server that declared `mirror_cache_list` and kept out of `cache_deletes`
+so an agent before 0.31.0 ignores them instead of running a prefix delete); a prefill run's `sources` also carry each source's decoded `config`, which a client
 section never does, and a fill path may carry a `?query` (a Hugging Face tree page key); a server that declared `mirror_client` gets
 the top-level `mirror` = `{read_key, container_access, sources:[{name, type, primary,
 endpoints:[{server_id, host, port, tls, server_name?}]}]}` (absent without a profile; an empty
 `endpoints` list means the source has no network path). A `holder` and a prefill source's
 endpoints have the endpoint shape. The keys travel in plaintext inside TLS; the agent seals them
 in its document cache. A document carries at most 64 prefill runs, 256 fills and 64 cache deletes
-and about 640 KiB of mirror work, delivered work first, then oldest first; the cache list requests
+(both delete arrays together) and about 640 KiB of mirror work, delivered work first, then oldest first; the cache list requests
 (at most two pending per storage server) are outside that budget.
 
 **`POST /api/agent/v1/transfer-report`** takes `{"jobs":[{job_id, phase, bytes_done,
@@ -2686,7 +2688,7 @@ a store error is logged, neither closes the connection.
 A report may carry the storage mirror's part `mirror` = `{prefill:[{run_id, state, code?,
 entries:[{index, state, code?, message?}], artifacts:[{source, holder_server_id, paths}]}],
 fills:[{run_id, source, state, done, failed, code?}], cache_deletes:[{id, state, entries,
-bytes}], cache_lists:[{id, state, code?, entries:[{key, size, kind, origin, fetched_at,
+bytes}] (the results of both delete arrays, by id), cache_lists:[{id, state, code?, entries:[{key, size, kind, origin, fetched_at,
 last_access, unverified}], next, matched}]}` (run states `running`, `done`, `failed`; entry
 states `ok`, `failed`; list states `done`, `failed`). A part beyond its bounds (64 runs, 256
 fills, 64 deletes, 500 entries or 256 artifact groups per run, 2 cache list results, 200 entries

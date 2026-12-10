@@ -204,7 +204,8 @@ func (s *Service) mirrorServeSection(ctx context.Context, srv routing.AIServer, 
 		Retention: AgentMirrorRetentionDTO{Mode: routing.MirrorRetentionKeep},
 		Sources:   []AgentMirrorSourceSpecDTO{}, Keys: []AgentMirrorKeyGrantDTO{},
 		Prefill: []AgentMirrorPrefillRunDTO{}, Fills: []AgentMirrorFillDTO{}, CacheDeletes: []AgentMirrorCacheDeleteDTO{},
-		CacheLists: s.pendingMirrorCacheLists(serverID),
+		CacheEntryDeletes: []AgentMirrorCacheEntryDeleteDTO{},
+		CacheLists:        s.pendingMirrorCacheLists(serverID),
 	}
 	set, ok := in.st.settingsOf(serverID)
 	if ok {
@@ -215,7 +216,7 @@ func (s *Service) mirrorServeSection(ctx context.Context, srv routing.AIServer, 
 	if err := s.addMirrorWork(ctx, sec, srv, in); err != nil {
 		return nil, err
 	}
-	if len(served) == 0 && len(sec.Prefill) == 0 && len(sec.Fills) == 0 && len(sec.CacheDeletes) == 0 && len(sec.CacheLists) == 0 {
+	if len(served) == 0 && len(sec.Prefill) == 0 && len(sec.Fills) == 0 && mirrorDeleteCount(sec) == 0 && len(sec.CacheLists) == 0 {
 		return nil, nil
 	}
 	for _, id := range in.st.identities {
@@ -453,21 +454,39 @@ func (w *mirrorWorkBuilder) fillItem(run routing.MirrorPrefillRun, f routing.Mir
 	return item, nil
 }
 
-// addDeletes appends the unfinished cache deletes of one delivery pass.
+// mirrorDeleteCount is the number of cache deletes sec carries, prefix and
+// exact together (their results share the report's cache_deletes).
+func mirrorDeleteCount(sec *AgentMirrorServeSectionDTO) int {
+	return len(sec.CacheDeletes) + len(sec.CacheEntryDeletes)
+}
+
+// addDeletes appends the unfinished cache deletes of one delivery pass: a
+// prefix delete to cache_deletes, an exact one to cache_entry_deletes. Both
+// arrays share the count bound (maxMirrorDocDeletes) and the byte budget.
+// An exact delete goes only to a server that declares mirror_cache_list
+// (never into cache_deletes, which an older agent reads as a prefix
+// delete); without the declaration it is held back -- not carried, so not
+// stamped -- until the declaration arrives or reconcileDeletes fails it.
 func (w *mirrorWorkBuilder) addDeletes(delivered bool) {
+	exactOK := w.s.agentHas(w.srv.ID, AgentFeatureMirrorCacheList)
 	for _, d := range w.in.deletes {
-		if w.deletesFull || len(w.sec.CacheDeletes) >= maxMirrorDocDeletes {
+		if w.deletesFull || mirrorDeleteCount(w.sec) >= maxMirrorDocDeletes {
 			return
 		}
-		if d.ServerID != w.srv.ID || (d.ProgressAt != nil) != delivered {
+		if d.ServerID != w.srv.ID || (d.ProgressAt != nil) != delivered || (d.Exact && !exactOK) {
 			continue
 		}
-		item := AgentMirrorCacheDeleteDTO{ID: d.ID, Source: d.SourceName, Prefix: d.Prefix, Exact: d.Exact}
-		if !w.budget.fits(item) {
-			w.deletesFull = true
-			return
+		if d.Exact {
+			item := AgentMirrorCacheEntryDeleteDTO{ID: d.ID, Source: d.SourceName, Key: d.Prefix}
+			if w.deletesFull = !w.budget.fits(item); !w.deletesFull {
+				w.sec.CacheEntryDeletes = append(w.sec.CacheEntryDeletes, item)
+			}
+			continue
 		}
-		w.sec.CacheDeletes = append(w.sec.CacheDeletes, item)
+		item := AgentMirrorCacheDeleteDTO{ID: d.ID, Source: d.SourceName, Prefix: d.Prefix}
+		if w.deletesFull = !w.budget.fits(item); !w.deletesFull {
+			w.sec.CacheDeletes = append(w.sec.CacheDeletes, item)
+		}
 	}
 }
 

@@ -501,13 +501,14 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 		ETag: "e",
 		Storage: &AgentStorageSectionDTO{Mirror: &AgentMirrorServeSectionDTO{
 			Internet: true, Retention: AgentMirrorRetentionDTO{Mode: "keep"},
-			Sources:      []AgentMirrorSourceSpecDTO{{Name: "a", Type: "pypi", Config: map[string]string{}, RedirectHosts: []string{}}},
-			Keys:         []AgentMirrorKeyGrantDTO{{KeySHA256: "h", Kind: "ai", ServerID: "s", Sources: []string{"a"}}},
-			PeerKey:      "p",
-			Prefill:      []AgentMirrorPrefillRunDTO{{RunID: "r", Target: map[string]string{}, Sources: []AgentMirrorRouteSourceDTO{{Name: "g", Type: "files", Endpoints: []AgentMirrorEndpointDTO{}, Config: map[string]string{"base_url": "https://x"}}}, Entries: []AgentMirrorPrefillEntryDTO{{Index: 0, Type: "pypi", Spec: "x"}}}},
-			Fills:        []AgentMirrorFillDTO{{RunID: "r", Source: "a", Paths: []string{}, Holder: AgentMirrorEndpointDTO{ServerID: "h", Host: "x", Port: 1}}},
-			CacheDeletes: []AgentMirrorCacheDeleteDTO{{ID: "d", Source: "a", Prefix: ""}, {ID: "e", Source: "a", Prefix: "k", Exact: true}},
-			CacheLists:   []AgentMirrorCacheListDTO{{ID: "l", Source: "a", Prefix: "p", After: "q", Limit: 5}},
+			Sources:           []AgentMirrorSourceSpecDTO{{Name: "a", Type: "pypi", Config: map[string]string{}, RedirectHosts: []string{}}},
+			Keys:              []AgentMirrorKeyGrantDTO{{KeySHA256: "h", Kind: "ai", ServerID: "s", Sources: []string{"a"}}},
+			PeerKey:           "p",
+			Prefill:           []AgentMirrorPrefillRunDTO{{RunID: "r", Target: map[string]string{}, Sources: []AgentMirrorRouteSourceDTO{{Name: "g", Type: "files", Endpoints: []AgentMirrorEndpointDTO{}, Config: map[string]string{"base_url": "https://x"}}}, Entries: []AgentMirrorPrefillEntryDTO{{Index: 0, Type: "pypi", Spec: "x"}}}},
+			Fills:             []AgentMirrorFillDTO{{RunID: "r", Source: "a", Paths: []string{}, Holder: AgentMirrorEndpointDTO{ServerID: "h", Host: "x", Port: 1}}},
+			CacheDeletes:      []AgentMirrorCacheDeleteDTO{{ID: "d", Source: "a", Prefix: ""}},
+			CacheEntryDeletes: []AgentMirrorCacheEntryDeleteDTO{{ID: "e", Source: "a", Key: "k"}},
+			CacheLists:        []AgentMirrorCacheListDTO{{ID: "l", Source: "a", Prefix: "p", After: "q", Limit: 5}},
 		}},
 		Mirror: &AgentMirrorClientSectionDTO{ReadKey: "k", Sources: []AgentMirrorRouteSourceDTO{{Name: "a", Type: "pypi", Primary: true, Endpoints: []AgentMirrorEndpointDTO{{ServerID: "s", Host: "h", Port: 2, TLS: true, ServerName: "n"}}}}},
 	}
@@ -521,7 +522,7 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 		`"keys":[{"key_sha256":"h","kind":"ai","server_id":"s","sources":["a"]}],"peer_key":"p",` +
 		`"prefill":[{"run_id":"r","target":{},"sources":[{"name":"g","type":"files","primary":false,"endpoints":[],"config":{"base_url":"https://x"}}],"entries":[{"index":0,"type":"pypi","spec":"x"}]}],` +
 		`"fills":[{"run_id":"r","source":"a","paths":[],"holder":{"server_id":"h","host":"x","port":1,"tls":false}}],` +
-		`"cache_deletes":[{"id":"d","source":"a","prefix":""},{"id":"e","source":"a","prefix":"k","exact":true}],` +
+		`"cache_deletes":[{"id":"d","source":"a","prefix":""}],"cache_entry_deletes":[{"id":"e","source":"a","key":"k"}],` +
 		`"cache_lists":[{"id":"l","source":"a","prefix":"p","after":"q","limit":5}]}},` +
 		`"mirror":{"read_key":"k","container_access":false,"sources":[{"name":"a","type":"pypi","primary":true,` +
 		`"endpoints":[{"server_id":"s","host":"h","port":2,"tls":true,"server_name":"n"}]}]}}`

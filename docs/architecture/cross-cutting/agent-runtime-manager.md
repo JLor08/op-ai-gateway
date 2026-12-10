@@ -6568,12 +6568,17 @@ so an older gateway never has keys or work applied.
 
 The **agent's** `mirror_cache_list` says this storage server answers the cache list requests of
 its document (`storage.mirror.cache_lists`, answered in the report's `mirror.cache_lists`) and
-deletes one exact entry (a cache delete with `exact`). It is declared with `mirror_serve`, only
-while `mirror_dir` is set. The gateway reads it as positive evidence: it accepts a cache listing
+deletes one exact entry (the document's `storage.mirror.cache_entry_deletes`, answered in the
+report's `mirror.cache_deletes` by id). It is declared with `mirror_serve`, only while
+`mirror_dir` is set. The gateway reads it as positive evidence: it accepts a cache listing
 request or an exact cache delete only for an agent known to declare it
-(`409 mirror.cache_list_unsupported` otherwise), so an older agent is never handed a list, nor an
-exact delete it would read as a prefix delete
-([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)).
+(`409 mirror.cache_list_unsupported` otherwise), sends `cache_entry_deletes` only to such an
+agent, fails a queued exact delete once the agent is known to lack it, and pushes the transfer
+document when it flips. An exact delete never travels in `cache_deletes`, so an older agent --
+also one downgraded after the delete was queued and restarting from its cached document --
+ignores it instead of running a prefix delete
+([Storage Mirror §3.5](storage-mirror.md#35-cache-deletes),
+[§3.8](storage-mirror.md#38-cache-listings)).
 
 `realtime_proxy` ([ADR-104](../09-architecture-decisions.md#adr-104--v1realtime-a-websocket-relayed-through-a-new-agent-realtimemodel-route-that-holds-the-spec-admitted-for-the-session-meters-one-usage-row-and-is-served-only-by-an-agent-that-declared-realtime_proxy)) is, like `fullduplex_proxy`, on the **agent's list
 only**: the agent gates nothing on it (the route is there or not), and the gateway reads it as positive
@@ -7545,7 +7550,7 @@ and the agent waits for `storage_mirror`, so no upgrade order is needed.
 `agent.Features` gained `mirror_cache_list` (§7, declared with `mirror_serve`); the storage mirror
 gained the `huggingface` and `files` adapters, the `primary` and `unverified` descriptor flags
 (pypi's adapter version is now 2), unverified store entries and git-blob checks; the transfer
-document gained `storage.mirror.cache_lists`, the cache delete's `exact` and a prefill route
+document gained `storage.mirror.cache_lists`, `storage.mirror.cache_entry_deletes` and a prefill route
 source's `config`, and the report the `mirror.cache_lists` part; the mirror environment gained
 `OP_MIRROR_HUGGINGFACE_URL`, `OP_MIRROR_FILES_URL`, `HF_ENDPOINT` and `HF_HUB_DISABLE_XET`; the
 `mirror_client` block's setup rows gained `flags`; `mirror-setup` gained `--hf` and `--no-pypi`;

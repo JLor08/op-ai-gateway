@@ -140,6 +140,13 @@ type AgentMirrorServeSectionDTO struct {
 	Prefill      []AgentMirrorPrefillRunDTO  `json:"prefill"`
 	Fills        []AgentMirrorFillDTO        `json:"fills"`
 	CacheDeletes []AgentMirrorCacheDeleteDTO `json:"cache_deletes"`
+	// CacheEntryDeletes are the exact (one-entry) cache deletes, only for a
+	// server that declares mirror_cache_list. They travel apart from
+	// CacheDeletes so an agent before 0.31.0 -- which knows only
+	// cache_deletes and would read the key as a prefix -- ignores them,
+	// also from its disk-cached document after a downgrade. Their results
+	// come back in the report's cache_deletes by id.
+	CacheEntryDeletes []AgentMirrorCacheEntryDeleteDTO `json:"cache_entry_deletes"`
 	// CacheLists are the pending cache list requests (outside the work
 	// budget, at most mirrorCacheListMaxPending).
 	CacheLists []AgentMirrorCacheListDTO `json:"cache_lists"`
@@ -220,14 +227,22 @@ type AgentMirrorFillDTO struct {
 }
 
 // AgentMirrorCacheDeleteDTO asks a storage server to delete a source's store
-// entries below Prefix ("" = all of the source).
+// entries below Prefix ("" = all of the source). Mirrors the agent's
+// MirrorCacheDelete byte for byte; it has no exact flag (an exact delete is
+// an AgentMirrorCacheEntryDeleteDTO).
 type AgentMirrorCacheDeleteDTO struct {
 	ID     string `json:"id"`
 	Source string `json:"source"`
 	Prefix string `json:"prefix"`
-	// Exact deletes the one entry whose key is Prefix instead of everything
-	// below it.
-	Exact bool `json:"exact,omitempty"`
+}
+
+// AgentMirrorCacheEntryDeleteDTO asks a storage server to delete the one
+// store entry of a source whose key is Key. Mirrors the agent's
+// MirrorCacheEntryDelete byte for byte.
+type AgentMirrorCacheEntryDeleteDTO struct {
+	ID     string `json:"id"`
+	Source string `json:"source"`
+	Key    string `json:"key"`
 }
 
 // AgentMirrorCacheListDTO asks a storage server to list a source's store

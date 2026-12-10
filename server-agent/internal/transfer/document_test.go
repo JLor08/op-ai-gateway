@@ -42,7 +42,7 @@ const mirrorDoc = `{"etag":"m1",` +
 	`"peer_key":"PEER-KEY-VALUE",` +
 	`"prefill":[{"run_id":"r1","target":{"platform":"linux-x86_64"},"sources":[{"name":"pypi","type":"pypi","primary":true,"endpoints":[]}],"entries":[{"index":0,"type":"pypi","spec":"torch==2.5"}]}],` +
 	`"fills":[{"run_id":"r1","source":"pypi","paths":["files/torch/x.whl"],"holder":{"server_id":"s2","host":"10.0.0.3","port":8700,"tls":true,"server_name":"s2.example"}}],` +
-	`"cache_deletes":[{"id":"d1","source":"pypi","prefix":"files/"}],"cache_lists":[]}},` +
+	`"cache_deletes":[{"id":"d1","source":"pypi","prefix":"files/"}],"cache_entry_deletes":[{"id":"e1","source":"pypi","key":"files/x.whl"}],"cache_lists":[]}},` +
 	`"mirror":{"read_key":"READ-KEY-VALUE","container_access":true,"sources":[{"name":"pypi","type":"pypi","primary":true,"endpoints":[{"server_id":"s2","host":"10.0.0.3","port":8700,"tls":false}]}]}}`
 
 // TestParseDocumentMirrorSections round-trips both mirror sections through
@@ -227,7 +227,7 @@ func TestRouteSourceConfigRoundTrip(t *testing.T) {
 }
 
 func TestParseDocumentCacheLists(t *testing.T) {
-	doc, err := parseDocument([]byte(`{"etag":"x","storage":{"mirror":{"retention":{"mode":"keep","max_bytes":0},"cache_lists":[{"id":"l1","source":"pypi","prefix":"files/","after":"files/a","limit":50}],"cache_deletes":[{"id":"d","source":"pypi","prefix":"k","exact":true}]}}}`))
+	doc, err := parseDocument([]byte(`{"etag":"x","storage":{"mirror":{"retention":{"mode":"keep","max_bytes":0},"cache_lists":[{"id":"l1","source":"pypi","prefix":"files/","after":"files/a","limit":50}],"cache_deletes":[{"id":"d","source":"pypi","prefix":"p/"}],"cache_entry_deletes":[{"id":"e","source":"pypi","key":"p/k"}]}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,16 +235,40 @@ func TestParseDocumentCacheLists(t *testing.T) {
 	if l := m.CacheLists[0]; l.ID != "l1" || l.Source != "pypi" || l.Prefix != "files/" || l.After != "files/a" || l.Limit != 50 {
 		t.Fatalf("cache list = %+v", l)
 	}
-	if !m.CacheDeletes[0].Exact {
-		t.Fatal("exact lost")
+	if d := m.CacheDeletes[0]; d.ID != "d" || d.Prefix != "p/" {
+		t.Fatalf("cache delete = %+v", d)
+	}
+	if d := m.CacheEntryDeletes[0]; d.ID != "e" || d.Source != "pypi" || d.Key != "p/k" {
+		t.Fatalf("cache entry delete = %+v", d)
 	}
 	doc, err = parseDocument([]byte(`{"etag":"x","storage":{"mirror":{"retention":{"mode":"keep","max_bytes":0}}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := marshalDocument(doc)
-	if !strings.Contains(string(raw), `"cache_lists":[]`) {
-		t.Fatalf("nil cache_lists not normalised: %s", raw)
+	if !strings.Contains(string(raw), `"cache_lists":[]`) || !strings.Contains(string(raw), `"cache_entry_deletes":[]`) {
+		t.Fatalf("nil cache_lists/cache_entry_deletes not normalised: %s", raw)
+	}
+}
+
+// TestCacheDeleteWireHasNoExact: a cache delete carries only id, source and
+// prefix -- the shape a 0.30.0 agent reads -- so an exact delete can never
+// reach an agent that would take it for a prefix delete. Exact deletes
+// travel only in cache_entry_deletes, which such an agent ignores.
+func TestCacheDeleteWireHasNoExact(t *testing.T) {
+	raw, err := json.Marshal(MirrorCacheDelete{ID: "d", Source: "pypi", Prefix: "p/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(raw), `{"id":"d","source":"pypi","prefix":"p/"}`; got != want {
+		t.Fatalf("encoded %s, want %s", got, want)
+	}
+	raw, err = json.Marshal(MirrorCacheEntryDelete{ID: "e", Source: "pypi", Key: "p/k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(raw), `{"id":"e","source":"pypi","key":"p/k"}`; got != want {
+		t.Fatalf("encoded %s, want %s", got, want)
 	}
 }
 

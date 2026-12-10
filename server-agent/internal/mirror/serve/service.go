@@ -226,7 +226,7 @@ func (s *Service) Apply(doc transfer.Document) {
 	s.cfg.Store(s.buildConfigLocked(m))
 	s.applyPrefillLocked(m.Prefill)
 	s.applyFillsLocked(m.Fills)
-	s.applyDeletesLocked(m.CacheDeletes)
+	s.applyDeletesLocked(m.CacheDeletes, m.CacheEntryDeletes)
 	s.applyListsLocked(m.CacheLists)
 }
 

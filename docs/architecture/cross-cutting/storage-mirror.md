@@ -286,13 +286,20 @@ on it. The source must be a valid name but need not be served any more, so a lef
 unserved source stays deletable. The request is refused (`400 mirror.config_invalid`) only when
 the agent is known to lack `mirror_serve` or the server serves no source at all. An exact delete
 also needs an agent known to declare `mirror_cache_list`, else
-`409 mirror.cache_list_unsupported` as for a listing, because an older agent ignores `exact` and
-would remove every key starting with the named key; a prefix delete needs only `mirror_serve`.
-The delete
-travels in the document; the agent runs it in the background and reports the entries and bytes
-removed (an exact delete of a missing key removes nothing and is done). A pending delete fails
-with `mirror.source_unknown` when its server loses the storage role or is known to lack
-`mirror_serve`, and with `mirror.delete_stalled` after 6 h without progress.
+`409 mirror.cache_list_unsupported` as for a listing; a prefix delete needs only `mirror_serve`.
+The delete travels in the document: a prefix delete in `cache_deletes {id, source, prefix}`, an
+exact one only in its own array `cache_entry_deletes {id, source, key}` and only to a server that
+declares `mirror_cache_list`. The split keeps a downgraded agent safe: an agent before 0.31.0
+knows only `cache_deletes`, would read any exact delete there as a prefix delete (every key
+starting with the named key), and ignores the unknown array, also when it restarts from its
+disk-cached document ([ADR-141](../09-architecture-decisions.md)). The agent runs a delete in the
+background, once per id, and reports the entries and bytes removed in the report's
+`cache_deletes` by id, for both arrays (an exact delete of a missing key removes nothing and is
+done). A pending delete fails with `mirror.source_unknown` when its server loses the storage role
+or is known to lack `mirror_serve`; an exact one fails with `mirror.cache_list_unsupported` when
+its server is known to lack `mirror_cache_list` (downgraded after the delete was queued), while an
+unknown declaration holds it back (not carried, its clock not started) until the declaration
+arrives. Any delete fails with `mirror.delete_stalled` after 6 h without progress.
 
 ### 3.6 The huggingface adapter
 
@@ -743,17 +750,21 @@ lists the feature `storage_mirror`; without it the agent applies no mirror secti
   role: `internet`, `retention {mode, max_bytes}`, `sources` (name, type, config,
   redirect_hosts, credential_env), `keys` (key_sha256, kind, server_id, sources), `peer_key`,
   and the work: `prefill` (whose route sources also carry each source's decoded `config`, in
-  prefill runs only), `fills`, `cache_deletes` (with `exact`) and `cache_lists` (id, source,
-  prefix, after, limit).
+  prefill runs only), `fills`, `cache_deletes` (id, source, prefix), `cache_entry_deletes` (id,
+  source, key: exact one-entry deletes, only to a server declaring `mirror_cache_list`,
+  [§3.5](#35-cache-deletes)) and `cache_lists` (id, source, prefix, after, limit). A flip of
+  `mirror_cache_list` pushes the document, like one of `mirror_serve`.
 - **`mirror`** to an AI server that declares `mirror_client`: `read_key`, `container_access`,
   `sources` (name, type, primary, endpoints `{server_id, host, port, tls, server_name}`); a client
   section never carries a config. The `transfer_config` push goes to agents that declare
   `storage_role`, `storage_target` or `mirror_client`.
 - **Report `mirror`**: `prefill` (run state, entry results, artifacts per source and holder),
-  `fills` (done, failed counts), `cache_deletes` (entries, bytes), `cache_lists` (per request: its
+  `fills` (done, failed counts), `cache_deletes` (entries, bytes; the results of both delete
+  arrays, by id), `cache_lists` (per request: its
   state `done` or `failed` with a code, the entries, `next` and `matched`, [§3.8](#38-cache-listings)).
 
-**Budgets.** A document carries at most 64 prefill runs, 256 fills and 64 cache deletes, and at
+**Budgets.** A document carries at most 64 prefill runs, 256 fills and 64 cache deletes (both
+delete arrays together), and at
 most 640 KiB of work; the first item always fits. Work already delivered (with progress) goes
 first, then the rest, each oldest first. Cache list requests are outside the work budget: at most
 two pending per storage server, each a few KiB at most. The agent caps a prefill run's artifacts at

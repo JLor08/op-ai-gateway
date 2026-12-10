@@ -76,7 +76,8 @@ type StorageSection struct {
 // mirror_allow_internet), its retention, the sources it serves, the read keys
 // that open them, this server's own peer key (the bearer it presents to other
 // mirror servers; sealed in the on-disk cache, never logged), and the prefill
-// runs, fills and cache deletes it has to perform.
+// runs, fills, cache deletes, cache entry deletes and cache lists it has to
+// perform.
 type MirrorServeSection struct {
 	Internet     bool                `json:"internet"`
 	Retention    MirrorRetention     `json:"retention"`
@@ -86,7 +87,12 @@ type MirrorServeSection struct {
 	Prefill      []MirrorPrefillRun  `json:"prefill"`
 	Fills        []MirrorFill        `json:"fills"`
 	CacheDeletes []MirrorCacheDelete `json:"cache_deletes"`
-	CacheLists   []MirrorCacheList   `json:"cache_lists"`
+	// CacheEntryDeletes are deletes of one exact entry. They travel apart
+	// from CacheDeletes so an agent before 0.31.0, which knows only
+	// cache_deletes, ignores them instead of reading the key as a prefix;
+	// their results are reported in the report's cache_deletes by id.
+	CacheEntryDeletes []MirrorCacheEntryDelete `json:"cache_entry_deletes"`
+	CacheLists        []MirrorCacheList        `json:"cache_lists"`
 }
 
 // MirrorRetention is the store's retention: Mode "keep" or "lru", MaxBytes
@@ -168,13 +174,19 @@ type MirrorFill struct {
 }
 
 // MirrorCacheDelete asks this server to delete a source's store entries
-// below Prefix ("" = all of the source). With Exact it deletes the one entry
-// whose key is Prefix instead.
+// below Prefix ("" = all of the source).
 type MirrorCacheDelete struct {
 	ID     string `json:"id"`
 	Source string `json:"source"`
 	Prefix string `json:"prefix"`
-	Exact  bool   `json:"exact,omitempty"`
+}
+
+// MirrorCacheEntryDelete asks this server to delete the one store entry of a
+// source whose key is Key (nothing when no entry has that very key).
+type MirrorCacheEntryDelete struct {
+	ID     string `json:"id"`
+	Source string `json:"source"`
+	Key    string `json:"key"`
 }
 
 // MirrorCacheList asks this server to list a source's store entries whose key
@@ -610,6 +622,7 @@ func normalizeMirrorServe(m *MirrorServeSection) {
 		m.Fills[i].Paths = orEmpty(m.Fills[i].Paths)
 	}
 	m.CacheDeletes = orEmpty(m.CacheDeletes)
+	m.CacheEntryDeletes = orEmpty(m.CacheEntryDeletes)
 	m.CacheLists = orEmpty(m.CacheLists)
 }
 

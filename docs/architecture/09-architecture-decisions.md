@@ -15976,13 +15976,25 @@ what a storage server's cache holds.
   (at most two results of at most 64 KiB held, the report's prefill budget shrinking by their
   size), and the gateway keeps requests and answers in memory for 2 minutes while the portal polls,
   the pattern of the Hugging Face listings. A row's delete is an **exact** cache delete
-  (`exact: true`, one key), persisted by migration 134 (`mirror_cache_deletes.exact`) because a
-  delete can wait in the document until the agent acts on it. The agent declares
-  `mirror_cache_list` with `mirror_serve`, and an exact delete needs it: an older agent would read
-  `exact` as a prefix delete and remove every key starting with the named key, so the gateway
-  refuses an exact delete to an agent not known to declare `mirror_cache_list`
+  (`exact: true` on the portal route, one key), persisted by migration 134
+  (`mirror_cache_deletes.exact`) because a delete can wait in the document until the agent acts on
+  it. The agent declares `mirror_cache_list` with `mirror_serve`, and an exact delete needs it, so
+  the gateway refuses an exact delete to an agent not known to declare `mirror_cache_list`
   (`409 mirror.cache_list_unsupported`, as for a listing); a prefix delete needs only
   `mirror_serve`.
+- **Exact deletes travel in their own document array.** On the wire an exact delete is never a
+  `cache_deletes` item with a flag: it travels only in `storage.mirror.cache_entry_deletes`
+  (`{id, source, key}`), and only to a server that declares `mirror_cache_list`; `cache_deletes`
+  keeps the 0.30.0 shape `{id, source, prefix}`. A 0.30.0 agent knows only `cache_deletes`: it
+  would read a flagged item as a prefix delete and remove every key starting with the named key,
+  and the refusal at creation does not cover an agent downgraded after the delete was queued --
+  least of all one that restarts from its disk-cached transfer document, which the gateway can no
+  longer change. An unknown array is ignored by every agent version, so a downgrade costs at most
+  a delete that does not run, never cached data. The results of both arrays come back in the
+  report's `cache_deletes` by id; the two arrays share the 64-delete bound. The gateway fails an
+  exact delete with `mirror.cache_list_unsupported` once its server is known to lack
+  `mirror_cache_list`, holds it back while the declaration is unknown, and pushes the document
+  when the feature flips.
 - **One agent bump**, `0.30.0 → 0.31.0`, for the two types, the integrity paths and the
   `mirror_cache_list` feature.
 
@@ -15992,6 +16004,9 @@ what a storage server's cache holds.
   the mirror, and fail offline.
 - **Refusing every file without a published hash:** release assets and similar downloads could
   never be mirrored; the descriptor gate keeps the exception to the one type that needs it.
+- **An `exact` flag on the `cache_deletes` item:** the first cut; an agent before 0.31.0 drops
+  the unknown flag and runs the delete as a prefix delete, also from its cached document after a
+  downgrade.
 - **A new WebSocket frame pair for the cache browser:** a second channel next to the transfer
   document; the runtime-log watch frame is a stream, not a request and answer; the full index in
   the capability report is unbounded.

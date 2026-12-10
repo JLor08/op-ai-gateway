@@ -1066,9 +1066,10 @@ func TestFillCopiesUnverifiedMark(t *testing.T) {
 	}
 }
 
-// TestCacheDeleteExact: an exact delete removes only the entry with that very
-// key; without it the key is a prefix.
-func TestCacheDeleteExact(t *testing.T) {
+// TestCacheEntryDelete: an entry delete (cache_entry_deletes) removes only
+// the entry with that very key -- a mere prefix of a key removes nothing --
+// and its result is reported in cache_deletes by id.
+func TestCacheEntryDelete(t *testing.T) {
 	e := newSvc(t, nil)
 	e.s.Apply(docOf(section(true)))
 	for _, v := range []string{"1.0", "1.1"} {
@@ -1077,22 +1078,56 @@ func TestCacheDeleteExact(t *testing.T) {
 		}
 	}
 	m := section(true)
-	m.CacheDeletes = []transfer.MirrorCacheDelete{{ID: "x1", Source: "pypi", Prefix: wheelPath("1.0")[:len(wheelPath("1.0"))-2], Exact: true}}
+	m.CacheEntryDeletes = []transfer.MirrorCacheEntryDelete{{ID: "x1", Source: "pypi", Key: wheelPath("1.0")[:len(wheelPath("1.0"))-2]}}
 	e.s.Apply(docOf(m))
 	r := waitReport(t, e.s, deleteDone("x1"))
 	if d, _ := deleteOf(r, "x1"); d.State != "done" || d.Entries != 0 || d.Bytes != 0 {
-		t.Fatalf("exact delete of a mere prefix: %+v", d)
+		t.Fatalf("entry delete of a mere prefix: %+v", d)
 	}
-	m.CacheDeletes = []transfer.MirrorCacheDelete{{ID: "x2", Source: "pypi", Prefix: wheelPath("1.0"), Exact: true}}
+	m.CacheEntryDeletes = []transfer.MirrorCacheEntryDelete{{ID: "x2", Source: "pypi", Key: wheelPath("1.0")}}
 	e.s.Apply(docOf(m))
 	r = waitReport(t, e.s, deleteDone("x2"))
 	if d, _ := deleteOf(r, "x2"); d.State != "done" || d.Entries != 1 || d.Bytes != int64(len(wheels["1.0"])) {
-		t.Fatalf("exact delete: %+v", d)
+		t.Fatalf("entry delete: %+v", d)
 	}
 	if _, ok := e.s.st.Lookup("pypi", wheelPath("1.0")); ok {
 		t.Fatal("entry still stored")
 	}
 	if _, ok := e.s.st.Lookup("pypi", wheelPath("1.1")); !ok {
-		t.Fatal("exact delete removed a neighbour")
+		t.Fatal("entry delete removed a neighbour")
+	}
+}
+
+// TestCacheEntryDeleteRunsOncePerID: an entry delete runs once per id; a
+// repeat of the id (in either delete array, or a re-applied document) does
+// not run it again, so a re-fetched entry stays.
+func TestCacheEntryDeleteRunsOncePerID(t *testing.T) {
+	e := newSvc(t, nil)
+	e.s.Apply(docOf(section(true)))
+	if a := e.get(t, "pypi/"+wheelPath("1.0"), aiKey); a.status != 200 {
+		t.Fatalf("get: %d", a.status)
+	}
+	m := section(true)
+	m.CacheEntryDeletes = []transfer.MirrorCacheEntryDelete{
+		{ID: "x1", Source: "pypi", Key: wheelPath("1.0")},
+		{ID: "x1", Source: "pypi", Key: wheelPath("1.1")},
+	}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, deleteDone("x1"))
+	if len(r.CacheDeletes) != 1 {
+		t.Fatalf("results = %+v, want one per id", r.CacheDeletes)
+	}
+	if a := e.get(t, "pypi/"+wheelPath("1.0"), aiKey); a.status != 200 {
+		t.Fatalf("re-get: %d", a.status)
+	}
+	m.CacheDeletes = []transfer.MirrorCacheDelete{{ID: "x1", Source: "pypi", Prefix: ""}}
+	e.s.Apply(docOf(m))
+	e.s.Apply(docOf(m))
+	r = waitReport(t, e.s, deleteDone("x1"))
+	if d, _ := deleteOf(r, "x1"); d.Entries != 1 {
+		t.Fatalf("result changed on a repeat: %+v", d)
+	}
+	if _, ok := e.s.st.Lookup("pypi", wheelPath("1.0")); !ok {
+		t.Fatal("a repeated id ran again")
 	}
 }

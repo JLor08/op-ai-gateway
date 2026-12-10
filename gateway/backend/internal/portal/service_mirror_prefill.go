@@ -78,6 +78,10 @@ const (
 	// mirrorCodeDeleteStalled is a cache delete its agent has not reported
 	// on for mirrorPrefillStallAfter after its document carried it.
 	mirrorCodeDeleteStalled = "mirror.delete_stalled"
+	// mirrorCodeCacheListUnsupported is an exact cache delete whose server
+	// is known not to declare mirror_cache_list (it was downgraded after the
+	// delete was queued): no document will carry it.
+	mirrorCodeCacheListUnsupported = "mirror.cache_list_unsupported"
 )
 
 // mirrorPrefillStallAfter is how long an active run, open fill or cache
@@ -1044,6 +1048,13 @@ func (s *Service) reconcileDeletes(ctx context.Context, rc *mirrorReconcile) []r
 			// was unknown) or without the storage role: no section will
 			// carry it, so it fails at once, as such a fill does.
 			code = mirrorCodeSourceUnknown
+		case ok && d.Exact && s.agentLacks(srv.ID, AgentFeatureMirrorCacheList):
+			// An exact delete travels only to a server declaring
+			// mirror_cache_list (addDeletes); one known to lack it --
+			// downgraded after the delete was queued -- never gets it.
+			// An unknown declaration keeps it waiting (held back, so
+			// its clock does not start).
+			code = mirrorCodeCacheListUnsupported
 		case mirrorStalled(rc.now, d.ProgressAt):
 			code = mirrorCodeDeleteStalled
 		}
@@ -1089,7 +1100,7 @@ func (s *Service) stampMirrorDelivery(ctx context.Context, in mirrorDocInputs, n
 		if !ok || !s.mirrorWorkAges(srv) {
 			continue
 		}
-		sec := &AgentMirrorServeSectionDTO{Prefill: []AgentMirrorPrefillRunDTO{}, Fills: []AgentMirrorFillDTO{}, CacheDeletes: []AgentMirrorCacheDeleteDTO{}}
+		sec := &AgentMirrorServeSectionDTO{Prefill: []AgentMirrorPrefillRunDTO{}, Fills: []AgentMirrorFillDTO{}, CacheDeletes: []AgentMirrorCacheDeleteDTO{}, CacheEntryDeletes: []AgentMirrorCacheEntryDeleteDTO{}}
 		if err := s.addMirrorWork(ctx, sec, srv, in); err != nil {
 			return err
 		}
@@ -1154,13 +1165,20 @@ func (s *Service) stampMirrorSection(ctx context.Context, in mirrorDocInputs, ru
 			return err
 		}
 	}
+	ids := make([]string, 0, mirrorDeleteCount(sec))
 	for _, item := range sec.CacheDeletes {
-		i := slices.IndexFunc(in.deletes, func(d routing.MirrorCacheDelete) bool { return d.ID == item.ID })
+		ids = append(ids, item.ID)
+	}
+	for _, item := range sec.CacheEntryDeletes {
+		ids = append(ids, item.ID)
+	}
+	for _, id := range ids {
+		i := slices.IndexFunc(in.deletes, func(d routing.MirrorCacheDelete) bool { return d.ID == id })
 		if i < 0 || in.deletes[i].ProgressAt != nil {
 			continue
 		}
 		in.deletes[i].ProgressAt = &now
-		if err := s.routes.MarkMirrorCacheDeleteProgress(ctx, item.ID, now); err != nil {
+		if err := s.routes.MarkMirrorCacheDeleteProgress(ctx, id, now); err != nil {
 			return err
 		}
 	}
