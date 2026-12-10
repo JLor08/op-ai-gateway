@@ -290,7 +290,7 @@ func TestIngestMirrorCapsReachPortal(t *testing.T) {
 	if len(rec.calls) != 1 || rec.calls[0][0] != nil || rec.calls[0][2] == nil || rec.calls[0][3] == nil {
 		t.Fatalf("calls = %+v", rec.calls)
 	}
-	if got := *rec.calls[0][2]; got != `{"types":[],"internet":false,"max_bytes":0,"tools":{},"usage":[],"listening":true}` {
+	if got := *rec.calls[0][2]; got != `{"types":[],"internet":false,"max_bytes":0,"tools":{},"usage":[],"listening":true,"space_exhausted":false}` {
 		t.Fatalf("mirror block = %s", got)
 	}
 	caps, ok, err := srv.Routes.TransferCapabilities(ctx, transfersServerID)
