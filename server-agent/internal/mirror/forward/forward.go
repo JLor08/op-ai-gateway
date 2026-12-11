@@ -48,6 +48,7 @@ const (
 	codeUpstreamFailed   = "mirror.upstream_failed"
 	codeMethodNotAllowed = "mirror.method_not_allowed"
 	codeBadRequest       = "mirror.bad_request"
+	codePortUnavailable  = "mirror.port_unavailable"
 )
 
 // Source states (sample.MirrorSourceStatus.State).

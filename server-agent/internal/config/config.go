@@ -348,6 +348,12 @@ type Config struct {
 	MirrorToolUV        string
 	MirrorClient        bool
 	MirrorClientPort    int
+	// MirrorClientOCIBasePort is the first port of the per-source OCI
+	// listeners (mirror_client_oci_base_port): an oci source whose route
+	// carries a port offset listens on 127.0.0.1 (and the bridge) at
+	// base+offset. Default 7481, 1024..65535, different from
+	// MirrorClientPort.
+	MirrorClientOCIBasePort int
 	// RuntimeCachePath is where the runtime process-state cache is
 	// persisted. Defaults to defaultRuntimeCacheName next to the binary. A
 	// relative value from the config file is anchored beside that config
@@ -623,6 +629,8 @@ type fileConfig struct {
 	MirrorClient        *bool  `json:"mirror_client"`
 	MirrorClientPort    *int   `json:"mirror_client_port"`
 
+	MirrorClientOCIBasePort *int `json:"mirror_client_oci_base_port"`
+
 	RuntimeLogBufferBytes      int `json:"runtime_log_buffer_bytes"`
 	RuntimeLogBufferTotalBytes int `json:"runtime_log_buffer_total_bytes"`
 }
@@ -783,6 +791,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		MirrorToolUV:                  resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_UV"), file.MirrorToolUV),
 		MirrorClient:                  resolveBool(false, false, getenv("OP_AGENT_MIRROR_CLIENT"), file.MirrorClient),
 		MirrorClientPort:              resolveOptInt(getenv("OP_AGENT_MIRROR_CLIENT_PORT"), file.MirrorClientPort, DefaultMirrorClientPort),
+		MirrorClientOCIBasePort:       resolveOptInt(getenv("OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT"), file.MirrorClientOCIBasePort, DefaultMirrorClientOCIBasePort),
 		RuntimeCachePath:              strings.TrimSpace(resolveStr("runtime-cache", *runtimeCachePath, "OP_AGENT_RUNTIME_CACHE", file.RuntimeCachePath)),
 		ConfigFilesDir:                strings.TrimSpace(resolveStr("config-files-dir", *configFilesDir, "OP_AGENT_CONFIG_FILES_DIR", file.ConfigFilesDir)),
 		RuntimeRouterBindHost:         strings.TrimSpace(resolveStr("runtime-router-bind", *runtimeRouterBindHost, "OP_AGENT_RUNTIME_ROUTER_BIND", file.RuntimeRouterBindHost)),
@@ -833,6 +842,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	}
 	if cfg.MirrorClientPort == 0 {
 		return Config{}, fmt.Errorf("mirror_client_port must be 1024..65535, got 0")
+	}
+	if cfg.MirrorClientOCIBasePort == 0 {
+		return Config{}, fmt.Errorf("mirror_client_oci_base_port must be 1024..65535 and differ from mirror_client_port, got 0")
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -1422,6 +1434,10 @@ const (
 // the docker0 bridge.
 const DefaultMirrorClientPort = 7480
 
+// DefaultMirrorClientOCIBasePort is the default first port of the mirror
+// client's per-source OCI listeners.
+const DefaultMirrorClientOCIBasePort = 7481
+
 // The install_script_timeout default and range.
 const (
 	DefaultInstallScriptTimeout = 2 * time.Hour
@@ -1757,6 +1773,11 @@ func (c Config) Validate() error {
 	if c.MirrorClient || c.MirrorClientPort != 0 {
 		if c.MirrorClientPort < 1024 || c.MirrorClientPort > 65535 {
 			return fmt.Errorf("mirror_client_port must be 1024..65535, got %d", c.MirrorClientPort)
+		}
+	}
+	if c.MirrorClient || c.MirrorClientOCIBasePort != 0 {
+		if c.MirrorClientOCIBasePort < 1024 || c.MirrorClientOCIBasePort > 65535 || c.MirrorClientOCIBasePort == c.MirrorClientPort {
+			return fmt.Errorf("mirror_client_oci_base_port must be 1024..65535 and differ from mirror_client_port, got %d", c.MirrorClientOCIBasePort)
 		}
 	}
 	if c.StorageHFTokenEnv != "" && !storageHFTokenEnvRE.MatchString(c.StorageHFTokenEnv) {

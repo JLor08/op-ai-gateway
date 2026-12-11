@@ -58,9 +58,10 @@ func newMirrorService(cfg config.Config, roots *trust.Store) (*serve.Service, er
 // the configured install roots through their helpers.
 func newMirrorClient(cfg config.Config, goos string, roots *trust.Store, wsl map[string]*install.WSLTarget) *forward.Client {
 	o := forward.Options{
-		Port: cfg.MirrorClientPort,
-		TLS:  roots.LiveClientTLSConfig,
-		WSL:  wslMirrorHelpers(wsl),
+		Port:        cfg.MirrorClientPort,
+		OCIBasePort: cfg.MirrorClientOCIBasePort,
+		TLS:         roots.LiveClientTLSConfig,
+		WSL:         wslMirrorHelpers(wsl),
 	}
 	if goos != "windows" {
 		o.Home = agentHome()

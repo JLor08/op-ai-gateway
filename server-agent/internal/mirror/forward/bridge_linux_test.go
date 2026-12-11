@@ -5,6 +5,7 @@ package forward
 
 import (
 	"net"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -54,5 +55,49 @@ func TestBridgePrefixesIPv4OnlyAndCapped(t *testing.T) {
 	got = bridgePrefixes(many)
 	if len(got) != maxBridgePrefixes || !got[len(got)-1].Addr().Is4() {
 		t.Fatalf("bridgePrefixes kept %d networks, want %d IPv4 ones", len(got), maxBridgePrefixes)
+	}
+}
+
+// TestBridgeListenerForOCIPort: with container access an OCI source's port
+// also listens on the bridge address (127.0.0.2 stands in for docker0 on
+// Linux) and refuses a peer outside the bridge networks.
+func TestBridgeListenerForOCIPort(t *testing.T) {
+	st := newStorage(t, ok("{}"))
+	for name, tc := range map[string]struct {
+		bridge  string
+		allowed bool
+	}{
+		"peer inside the bridge network":  {"127.0.0.2/8", true},
+		"peer outside the bridge network": {"127.0.0.2/32", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := freePort(t)
+			bridge := netip.MustParsePrefix(tc.bridge)
+			c := newTestClient(t, Options{
+				Port: freePort(t), OCIBasePort: base,
+				Bridge: func() (netip.Prefix, bool) { return bridge, true },
+			})
+			sec := ociSection(st.endpoint(t, "s1"))
+			sec.Sources = sec.Sources[:1]
+			sec.ContainerAccess = true
+			c.Apply(docWith(sec))
+			startClient(t, c)
+			if !reachable("127.0.0.1:" + strconv.Itoa(base)) {
+				t.Fatal("loopback OCI port not listening")
+			}
+			url := "http://" + net.JoinHostPort("127.0.0.2", strconv.Itoa(base)) + "/v2/"
+			resp, err := http.Get(url)
+			if tc.allowed {
+				if err != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("via the bridge: %v", err)
+				}
+				_ = resp.Body.Close()
+				return
+			}
+			if err == nil {
+				_ = resp.Body.Close()
+				t.Fatal("a peer outside the bridge networks was served")
+			}
+		})
 	}
 }

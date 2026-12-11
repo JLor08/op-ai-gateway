@@ -81,6 +81,9 @@ const (
 type Options struct {
 	// Port is mirror_client_port, the forwarder's port on every address.
 	Port int
+	// OCIBasePort is mirror_client_oci_base_port: an oci source with a
+	// port offset listens on OCIBasePort+offset.
+	OCIBasePort int
 	// TLS returns the client TLS config verifying a storage listener for
 	// serverName; it is asked once per new connection, so root changes
 	// apply to the next one. nil: the system roots.
@@ -160,6 +163,10 @@ type Client struct {
 	wsl             []*wslState
 	started         bool
 	lo, br          *boundListener
+	// oci are the per-source OCI listeners (oci.go); ociWant the ports the
+	// current document asks for.
+	oci     map[string]*ociBound
+	ociWant []ociWant
 	// bindFailed holds the addresses whose last bind failed: the first
 	// failure warns, retries log at debug, the recovery at info.
 	bindFailed map[string]bool
@@ -208,11 +215,13 @@ func (c *Client) Apply(doc transfer.Document) {
 	if sec == nil {
 		c.active, c.key, c.containerAccess = false, "", false
 		c.profile, c.pipConf, c.uvToml = clientcfg.Profile{}, nil, nil
+		c.ociWant = nil
 		c.fwd.configure("", nil)
 	} else {
 		c.active, c.key, c.containerAccess = true, sec.ReadKey, sec.ContainerAccess
 		c.profile = profileOf(sec.Sources, c.o.Port)
 		c.pipConf, c.uvToml = clientcfg.PipConf(c.profile), clientcfg.UVToml(c.profile)
+		c.ociWant = ociWanted(sec.Sources, c.o.OCIBasePort, c.o.Port)
 		c.fwd.configure(sec.ReadKey, sec.Sources)
 	}
 	if fp := c.fingerprintLocked(); c.gen == 0 || fp != c.fingerprint {
@@ -364,7 +373,8 @@ func (c *Client) Caps() *sample.MirrorClientCaps {
 		Listening:       c.lo != nil,
 		ContainerAccess: c.active && c.containerAccess,
 		KeyHeld:         c.active && c.key != "",
-		Sources:         c.fwd.sourceStatus(),
+		Sources:         c.overlayOCIStatusLocked(c.fwd.sourceStatus()),
+		OCIBasePort:     c.o.OCIBasePort,
 	}
 	if c.br != nil {
 		caps.BridgeAddr = c.br.ip.String()
@@ -608,8 +618,9 @@ func (c *Client) reconcileLocked() {
 			}
 		}
 	}
-	c.lo = c.ensureLocked(c.lo, wantLo, netip.AddrFrom4([4]byte{127, 0, 0, 1}), nil)
-	c.br = c.ensureLocked(c.br, wantBr, bridge.Addr(), c.bridgePeerAllowed(bridge))
+	c.lo = c.ensureLocked(c.lo, wantLo, netip.AddrFrom4([4]byte{127, 0, 0, 1}), nil, c.fwd)
+	c.br = c.ensureLocked(c.br, wantBr, bridge.Addr(), c.bridgePeerAllowed(bridge), c.fwd)
+	c.reconcileOCILocked(c.started && c.active, bridge)
 }
 
 // bridgePeerAllowed accepts a peer of bridge's network or of a local
@@ -646,8 +657,9 @@ func (c *Client) bridgePeers() []netip.Prefix {
 }
 
 // ensureLocked returns cur when it already listens on want, else closes it
-// and binds want (none for ""). allow, when set, filters the peers.
-func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr, allow func(netip.Addr) bool) *boundListener {
+// and binds want (none for ""), served by h. allow, when set, filters the
+// peers.
+func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr, allow func(netip.Addr) bool, h http.Handler) *boundListener {
 	if cur != nil && cur.addr != want {
 		cur.close()
 		cur = nil
@@ -676,7 +688,7 @@ func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr, al
 		ln = &peerFilter{Listener: ln, allow: allow}
 	}
 	b := &boundListener{addr: want, ip: ip, ln: ln, srv: &http.Server{
-		Handler:           c.fwd,
+		Handler:           h,
 		ReadHeaderTimeout: listenerReadHeaderTimeout,
 		IdleTimeout:       listenerIdleTimeout,
 		MaxHeaderBytes:    listenerMaxHeaderBytes,
@@ -723,4 +735,5 @@ func (c *Client) serve(b *boundListener, ln net.Listener) {
 	if c.br == b {
 		c.br = nil
 	}
+	c.dropOCIListenerLocked(b)
 }

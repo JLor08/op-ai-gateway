@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package forward
+
+import (
+	"net"
+	"net/http"
+	"net/netip"
+	"op-ai-server-agent/internal/mirror/clientcfg"
+	"op-ai-server-agent/internal/sample"
+	"op-ai-server-agent/internal/transfer"
+	"strconv"
+	"strings"
+)
+
+// typeOCI is the oci source type.
+const typeOCI = "oci"
+
+// ociPathPrefix is the root of the registry API every OCI listener serves.
+const ociPathPrefix = "/v2"
+
+// ociWant is the port one oci source of the document asks for: the base plus
+// its offset. Valid is false when the port is outside 1024..65535, equals
+// the main port or is already taken by an earlier source of the document.
+type ociWant struct {
+	Name  string
+	Port  int
+	Valid bool
+}
+
+// ociBound is one source's bound listeners (loopback, and the bridge with
+// container access).
+type ociBound struct {
+	port   int
+	lo, br *boundListener
+}
+
+// ociWanted lists the oci sources with a port offset (first of a name only,
+// valid names only, document order) with the port each gets.
+func ociWanted(sources []transfer.MirrorRouteSource, base, mainPort int) []ociWant {
+	var out []ociWant
+	seen := map[string]bool{}
+	taken := map[int]bool{}
+	for _, s := range sources {
+		if !clientcfg.ValidSourceName(s.Name) || seen[s.Name] {
+			continue
+		}
+		seen[s.Name] = true
+		if s.Type != typeOCI || s.PortOffset == nil || *s.PortOffset < 0 {
+			continue
+		}
+		w := ociWant{Name: s.Name}
+		if *s.PortOffset <= 65535 {
+			w.Port = base + *s.PortOffset
+		}
+		w.Valid = w.Port >= 1024 && w.Port <= 65535 && w.Port != mainPort && !taken[w.Port]
+		if w.Valid {
+			taken[w.Port] = true
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+// ociPort is a usable OCI port of one source.
+type ociPort struct {
+	Name string
+	Port int
+}
+
+// ociPortsLocked is the usable OCI ports of the current document: sources
+// whose port is within 1024..65535, differs from the main port and from an
+// earlier source's, and is not in use (its loopback bind has not failed).
+// The status rows and the Task 9 consumers read this one list. Called with
+// c.mu held.
+func (c *Client) ociPortsLocked() []ociPort {
+	var out []ociPort
+	for _, w := range c.ociWant {
+		if w.Valid && !c.ociBindFailedLocked(w) {
+			out = append(out, ociPort{Name: w.Name, Port: w.Port})
+		}
+	}
+	return out
+}
+
+// ociBindFailedLocked reports whether w's loopback port could not be bound
+// on the last attempt.
+func (c *Client) ociBindFailedLocked(w ociWant) bool {
+	return c.bindFailed[net.JoinHostPort("127.0.0.1", strconv.Itoa(w.Port))]
+}
+
+// overlayOCIStatusLocked adds each oci source's port to its status row: Port
+// when usable, else state down with Code mirror.port_unavailable.
+func (c *Client) overlayOCIStatusLocked(rows []sample.MirrorSourceStatus) []sample.MirrorSourceStatus {
+	if len(c.ociWant) == 0 {
+		return rows
+	}
+	want := map[string]ociWant{}
+	for _, w := range c.ociWant {
+		want[w.Name] = w
+	}
+	for i := range rows {
+		w, ok := want[rows[i].Name]
+		if !ok {
+			continue
+		}
+		if !w.Valid || c.ociBindFailedLocked(w) {
+			rows[i].State, rows[i].Code = stateDown, codePortUnavailable
+			continue
+		}
+		rows[i].Port = w.Port
+	}
+	return rows
+}
+
+// reconcileOCILocked brings the per-source listeners to the wanted state:
+// with listen set, every valid ociWant on loopback and, when bridge is
+// valid, on the bridge address; everything else is closed (a source that
+// left the document, a changed port).
+func (c *Client) reconcileOCILocked(listen bool, bridge netip.Prefix) {
+	wanted := map[string]ociWant{}
+	if listen {
+		for _, w := range c.ociWant {
+			if w.Valid {
+				wanted[w.Name] = w
+			}
+		}
+	}
+	for name, b := range c.oci {
+		if _, ok := wanted[name]; !ok {
+			b.closeAll()
+			delete(c.oci, name)
+		}
+	}
+	for name, w := range wanted {
+		b := c.oci[name]
+		if b == nil {
+			b = &ociBound{}
+			if c.oci == nil {
+				c.oci = map[string]*ociBound{}
+			}
+			c.oci[name] = b
+		}
+		b.port = w.Port
+		c.ensureOCILocked(b, name, bridge)
+	}
+}
+
+// ensureOCILocked binds (or keeps, or rebinds after a port change) b's
+// listeners.
+func (c *Client) ensureOCILocked(b *ociBound, name string, bridge netip.Prefix) {
+	port := strconv.Itoa(b.port)
+	h := c.fwd.ociHandler(name)
+	b.lo = c.ensureLocked(b.lo, net.JoinHostPort("127.0.0.1", port), netip.AddrFrom4([4]byte{127, 0, 0, 1}), nil, h)
+	var wantBr string
+	if bridge.IsValid() {
+		wantBr = net.JoinHostPort(bridge.Addr().String(), port)
+	}
+	b.br = c.ensureLocked(b.br, wantBr, bridge.Addr(), c.bridgePeerAllowed(bridge), h)
+}
+
+func (b *ociBound) closeAll() {
+	if b.lo != nil {
+		b.lo.close()
+	}
+	if b.br != nil {
+		b.br.close()
+	}
+}
+
+// dropOCIListenerLocked forgets a listener that stopped on its own, so the
+// next tick binds it again.
+func (c *Client) dropOCIListenerLocked(l *boundListener) {
+	for _, b := range c.oci {
+		if b.lo == l {
+			b.lo = nil
+		}
+		if b.br == l {
+			b.br = nil
+		}
+	}
+}
+
+// ociHandler serves one oci source at the root /v2/ of its own port.
+func (f *forwarder) ociHandler(name string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.serveOCI(w, r, name)
+	})
+}
+
+// serveOCI forwards GET and HEAD /v2[/...] to source name's endpoints with
+// the same failover, headers and bookkeeping as the main port.
+func (f *forwarder) serveOCI(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed)
+		return
+	}
+	if !localHost(r.Host) {
+		writeError(w, http.StatusMisdirectedRequest, codeBadRequest)
+		return
+	}
+	t := f.table.Load()
+	eps, routed := t.sources[name]
+	if !routed || !ociPath(r.URL.Path) {
+		writeError(w, http.StatusNotFound, codeSourceUnknown)
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.EscapedPath(), "/")
+	base, err := upstreamRequest(r, t.key, name, rest)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, codeBadRequest)
+		return
+	}
+	f.forward(w, r, base, t.key, name, eps)
+}
+
+// ociPath reports whether p is /v2 or below it with no "." or ".." segment
+// and no empty one but the last (the storage's router would clean those
+// into another route).
+func ociPath(p string) bool {
+	if p != ociPathPrefix && !strings.HasPrefix(p, ociPathPrefix+"/") {
+		return false
+	}
+	segs := strings.Split(p[1:], "/")
+	for i, seg := range segs {
+		if seg == "." || seg == ".." || (seg == "" && i < len(segs)-1) {
+			return false
+		}
+	}
+	return true
+}

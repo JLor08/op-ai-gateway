@@ -2991,7 +2991,7 @@ func mirrorBase(t *testing.T) Config {
 		GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second,
 		Transport: TransportWebSocket, CertMode: CertModeOff, StorageModelsDir: filepath.Join(t.TempDir(), "models"),
 		StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
-		MirrorClientPort: DefaultMirrorClientPort,
+		MirrorClientPort: DefaultMirrorClientPort, MirrorClientOCIBasePort: DefaultMirrorClientOCIBasePort,
 	}
 }
 
@@ -3145,6 +3145,34 @@ func TestMirrorClientPortRange(t *testing.T) {
 	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","mirror_client_port":0}`)
 	if _, err := Load([]string{"-config", path}, func(string) string { return "" }); err == nil || !strings.Contains(err.Error(), "mirror_client_port") {
 		t.Errorf("file port 0: err = %v, want an error naming mirror_client_port", err)
+	}
+}
+
+func TestMirrorClientOCIBasePort(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	load := func(env map[string]string) (Config, error) {
+		return Load(base, func(k string) string { return env[k] })
+	}
+	cfg, err := load(nil)
+	if err != nil || cfg.MirrorClientOCIBasePort != 7481 {
+		t.Fatalf("default: %d, %v; want 7481", cfg.MirrorClientOCIBasePort, err)
+	}
+	cfg, err = load(map[string]string{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "7600"})
+	if err != nil || cfg.MirrorClientOCIBasePort != 7600 {
+		t.Fatalf("env: %d, %v; want 7600", cfg.MirrorClientOCIBasePort, err)
+	}
+	for _, env := range []map[string]string{
+		{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "7480", "OP_AGENT_MIRROR_CLIENT_PORT": "7480"},
+		{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "80"},
+		{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "0"},
+	} {
+		if _, err := load(env); err == nil || !strings.Contains(err.Error(), "mirror_client_oci_base_port") {
+			t.Errorf("env %v: err = %v, want an error naming mirror_client_oci_base_port", env, err)
+		}
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","mirror_client_oci_base_port":7650}`)
+	if cfg, err := Load([]string{"-config", path}, func(string) string { return "" }); err != nil || cfg.MirrorClientOCIBasePort != 7650 {
+		t.Errorf("file: %d, %v; want 7650", cfg.MirrorClientOCIBasePort, err)
 	}
 }
 

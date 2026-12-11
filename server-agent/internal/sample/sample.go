@@ -318,6 +318,9 @@ type MirrorClientCaps struct {
 	Sources         []MirrorSourceStatus `json:"sources"`
 	Config          []MirrorConfigStatus `json:"config"`
 	Setup           []MirrorSetupStatus  `json:"setup"`
+	// OCIBasePort is the configured first port of the per-source OCI
+	// listeners.
+	OCIBasePort int `json:"oci_base_port,omitempty"`
 }
 
 // MirrorSourceStatus is the forwarder's view of one source: State ok,
@@ -326,6 +329,10 @@ type MirrorSourceStatus struct {
 	Name           string `json:"name"`
 	State          string `json:"state"`
 	ActiveServerID string `json:"active_server_id,omitempty"`
+	// Port is the source's own listener port (an oci source with a usable
+	// one); Code is "mirror.port_unavailable" while that port cannot serve.
+	Port int    `json:"port,omitempty"`
+	Code string `json:"code,omitempty"`
 }
 
 // MirrorConfigStatus is the generated user-level client config of one

@@ -894,14 +894,14 @@ func TestBindFailureLogsOnce(t *testing.T) {
 	c := newTestClient(t, Options{})
 	c.mu.Lock()
 	for range 3 {
-		if b := c.ensureLocked(nil, addr, netip.Addr{}, nil); b != nil {
+		if b := c.ensureLocked(nil, addr, netip.Addr{}, nil, c.fwd); b != nil {
 			t.Fatal("bound a taken port")
 		}
 	}
 	c.mu.Unlock()
 	_ = taken.Close()
 	c.mu.Lock()
-	b := c.ensureLocked(nil, addr, netip.Addr{}, nil)
+	b := c.ensureLocked(nil, addr, netip.Addr{}, nil, c.fwd)
 	c.mu.Unlock()
 	if b == nil {
 		t.Fatal("no bind after the port came free")
@@ -1034,5 +1034,12 @@ func TestSetupFlagsReported(t *testing.T) {
 	}
 	if row := setupRow(caps, "wsl:Old"); len(row.Flags) != 0 {
 		t.Errorf("wsl:Old flags = %v, want none", row.Flags)
+	}
+}
+
+func TestCapsReportOCIBasePort(t *testing.T) {
+	c := newTestClient(t, Options{Port: freePort(t), OCIBasePort: 7481})
+	if got := c.Caps().OCIBasePort; got != 7481 {
+		t.Fatalf("OCIBasePort = %d, want 7481", got)
 	}
 }

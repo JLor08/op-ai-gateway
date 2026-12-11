@@ -958,8 +958,8 @@ func TestMirrorFeaturesDeclaredOnlyWhenConfigured(t *testing.T) {
 		cfg  config.Config
 		want []string
 	}{
-		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient, FeatureMirrorCacheList)},
-		"serve only":  {serveOnly, without(FeatureMirrorClient)},
+		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient, FeatureMirrorCacheList, FeatureMirrorOCIPorts)},
+		"serve only":  {serveOnly, without(FeatureMirrorClient, FeatureMirrorOCIPorts)},
 		"client only": {clientOnly, without(FeatureMirrorServe, FeatureMirrorCacheList)},
 		"both":        {mirrorBothConfig(), FeatureNames()},
 	} {
@@ -994,5 +994,33 @@ func TestMirrorCacheListFeature(t *testing.T) {
 	}
 	if !has(config.Config{StorageModelsDir: "/srv/models", MirrorDir: "/srv/mirror"}) {
 		t.Error("not declared with the mirror configured")
+	}
+}
+
+// TestMirrorOCIPortsFeature pins mirror_oci_ports: its wire literal, its
+// Since (the phase 3 bump, 0.32.0) and that it is declared only with
+// mirror_client.
+func TestMirrorOCIPortsFeature(t *testing.T) {
+	if FeatureMirrorOCIPorts != "mirror_oci_ports" || sinceMirrorPhase3 != "0.32.0" {
+		t.Fatalf("FeatureMirrorOCIPorts/sinceMirrorPhase3 = %q/%q", FeatureMirrorOCIPorts, sinceMirrorPhase3)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureMirrorOCIPorts })
+	if i < 0 || Features[i].Since != "0.32.0" {
+		t.Fatalf("registry entry = %d", i)
+	}
+	has := func(cfg config.Config) bool {
+		var caps struct {
+			Features []string `json:"features"`
+		}
+		if err := json.Unmarshal(capabilitiesJSON(cfg), &caps); err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(caps.Features, FeatureMirrorOCIPorts)
+	}
+	if has(config.Config{StorageModelsDir: "/srv/models"}) || has(config.Config{StorageModelsDir: "/srv/models", MirrorDir: "/srv/mirror"}) {
+		t.Error("declared without mirror_client")
+	}
+	if !has(config.Config{MirrorClient: true}) {
+		t.Error("not declared with mirror_client")
 	}
 }

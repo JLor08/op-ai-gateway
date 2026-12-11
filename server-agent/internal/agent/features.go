@@ -53,6 +53,10 @@ const sinceStorageMirror = "0.30.0"
 // phase (cache listing and the further source types).
 const sinceMirrorPhase2 = "0.31.0"
 
+// sinceMirrorPhase3 is the release that shipped the storage mirror's third
+// phase (apt and oci sources, one forwarder port per oci source).
+const sinceMirrorPhase3 = "0.32.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -559,6 +563,14 @@ var Features = []Feature{
 	//
 	// Since is 0.31.0 (the storage-mirror phase 2 bump).
 	{Name: FeatureMirrorCacheList, Since: sinceMirrorPhase2},
+	// mirror_oci_ports: the client gives each oci source of the document's
+	// mirror section that carries a port_offset its own forwarder port
+	// (mirror_client_oci_base_port + offset) and reports it in the source's
+	// status row. Declared with mirror_client: the gateway sends offsets
+	// only to a client that declares it.
+	//
+	// Since is 0.32.0 (the storage-mirror phase 3 bump).
+	{Name: FeatureMirrorOCIPorts, Since: sinceMirrorPhase3},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -626,6 +638,10 @@ const FeatureMirrorServe = "mirror_serve"
 // entry): declared only while config.MirrorConfigured, like mirror_serve.
 const FeatureMirrorCacheList = "mirror_cache_list"
 
+// FeatureMirrorOCIPorts names the mirror_oci_ports feature (see its registry
+// entry): declared with mirror_client.
+const FeatureMirrorOCIPorts = "mirror_oci_ports"
+
 // FeatureMirrorClient names the mirror_client feature (see its registry
 // entry): declared only while config.MirrorClientEnabled.
 const FeatureMirrorClient = "mirror_client"
@@ -648,11 +664,11 @@ func FeatureNames() []string {
 
 // declaredFeatureNames is FeatureNames without the features whose role is
 // not configured: mirror_serve and mirror_cache_list without the serve role,
-// mirror_client without the client role. Every other registry entry is
+// mirror_client and mirror_oci_ports without the client role. Every other registry entry is
 // declared unconditionally.
 func declaredFeatureNames(serve, client bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
-		return ((name == FeatureMirrorServe || name == FeatureMirrorCacheList) && !serve) || (name == FeatureMirrorClient && !client)
+		return ((name == FeatureMirrorServe || name == FeatureMirrorCacheList) && !serve) || ((name == FeatureMirrorClient || name == FeatureMirrorOCIPorts) && !client)
 	})
 }
 
