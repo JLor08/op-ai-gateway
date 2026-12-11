@@ -199,15 +199,22 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-// replaceEnvironment atomically replaces /etc/environment with content (a
-// temp file in /etc, fsynced, renamed), keeping the mode, uid and gid of the
-// file it replaces (fi, nil for none: 0644, root).
+// replaceEnvironment atomically replaces /etc/environment with content,
+// keeping the mode, uid and gid of the file it replaces (fi, nil for none:
+// 0644, root).
 func (s *setup) replaceEnvironment(content string, fi os.FileInfo) error {
-	dir := path.Dir(environmentPath)
+	return s.replaceFile(environmentPath, content, fi, environmentMode)
+}
+
+// replaceFile atomically replaces the file at hostPath with content (a temp
+// file in its directory, fsynced, renamed), keeping the mode, uid and gid of
+// the file it replaces (fi; nil for none: mode, root).
+func (s *setup) replaceFile(hostPath, content string, fi os.FileInfo, mode os.FileMode) error {
+	dir := path.Dir(hostPath)
 	if _, err := s.ensureDir(dir, systemDirMode, false); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(s.abs(dir), ".environment.tmp-*")
+	tmp, err := os.CreateTemp(s.abs(dir), "."+path.Base(hostPath)+".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -218,7 +225,6 @@ func (s *setup) replaceEnvironment(content string, fi os.FileInfo) error {
 	if err := errors.Join(werr, serr, tmp.Close()); err != nil {
 		return err
 	}
-	mode := os.FileMode(environmentMode)
 	if fi != nil {
 		mode = fi.Mode().Perm()
 		if err := chownAs(name, fi); err != nil {
@@ -228,7 +234,7 @@ func (s *setup) replaceEnvironment(content string, fi os.FileInfo) error {
 	if err := os.Chmod(name, mode); err != nil {
 		return err
 	}
-	return os.Rename(name, s.abs(environmentPath))
+	return os.Rename(name, s.abs(hostPath))
 }
 
 // restoreEnvironment deletes the block from /etc/environment (every other
@@ -250,14 +256,22 @@ func (s *setup) restoreEnvironment(e envEntry) error {
 			return err
 		}
 	}
-	if e.Backup == "" {
+	return s.dropBackup(environmentPath, e.Backup, found, "mirror block")
+}
+
+// dropBackup deletes the backup of the file at hostPath after its restore
+// (found: the restore found what mirror-setup had added). Without that the
+// backup is kept when the file differs from it (what stands for the
+// operator's own edit). No backup ("") is fine, and so is a missing one.
+func (s *setup) dropBackup(hostPath, backup string, found bool, what string) error {
+	if backup == "" {
 		return nil
 	}
-	if !found && s.backupDiffers(e.Backup, dst) {
-		s.say("kept the earlier %s at %s (no mirror block found in %s)", environmentPath, e.Backup, environmentPath)
+	if !found && s.backupDiffers(backup, s.abs(hostPath)) {
+		s.say("kept the earlier %s at %s (no %s found in %s)", hostPath, backup, what, hostPath)
 		return nil
 	}
-	if err := os.Remove(s.abs(e.Backup)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(s.abs(backup)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

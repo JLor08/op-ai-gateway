@@ -27,15 +27,16 @@ import (
 )
 
 // TestMainDispatchesMirrorSetup: mirror-setup returns before config.Load, so
-// it runs without a gateway, token or config file. A later-phase flag is
-// refused before any host check, which keeps the test off the real /etc.
+// it runs without a gateway, token or config file. A usage error (--apt
+// without its value) is refused before any host check, which keeps the test
+// off the real /etc.
 func TestMainDispatchesMirrorSetup(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code, ok := runSubcommand([]string{"mirror-setup", "--apt"}, strings.NewReader(""), &stdout, &stderr)
 	if !ok || code != 2 {
 		t.Fatalf("runSubcommand = %d, %v; want the mirror-setup exit code 2", code, ok)
 	}
-	if got := stderr.String(); got != "mirror-setup: --apt is not supported by this agent version\n" {
+	if got := stderr.String(); got != "mirror-setup: flag needs an argument: -apt\n" {
 		t.Fatalf("stderr = %q", got)
 	}
 	if _, ok := runSubcommand([]string{"-interval", "10s"}, nil, io.Discard, io.Discard); ok {

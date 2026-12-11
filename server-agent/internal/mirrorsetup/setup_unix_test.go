@@ -212,3 +212,41 @@ func TestHFKeepsEnvironmentOwner(t *testing.T) {
 		t.Fatalf("owner = %d:%d, want 12345:23456", st.Uid, st.Gid)
 	}
 }
+
+// TestAptExclusiveKeepsOwnerAndMode: a 0640 root:adm sources file keeps its
+// mode and owner when --exclusive edits it and when --remove restores it.
+func TestAptExclusiveKeepsOwnerAndMode(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown")
+	}
+	const admGID = 4
+	o := testOptions(t)
+	p := rooted(o, ubuntuSourcesPath)
+	writeFile(t, p, []byte(ubuntuSources), 0o640)
+	if err := os.Chmod(p, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(p, 0, admGID); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string, want string) {
+		t.Helper()
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o640 {
+			t.Errorf("%s: mode = %v, want 0640", when, fi.Mode().Perm())
+		}
+		if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != admGID {
+			t.Errorf("%s: owner = %d:%d, want 0:%d", when, st.Uid, st.Gid, admGID)
+		}
+		if got := string(readFile(t, p)); (got == ubuntuSources) != (want == ubuntuSources) {
+			t.Errorf("%s: content = %q", when, got)
+		}
+	}
+	mustRun(t, o, "--apt", ubuntuArgs, "--exclusive")
+	check("after --exclusive", "edited")
+	mustRun(t, o, "--remove")
+	check("after --remove", ubuntuSources)
+}

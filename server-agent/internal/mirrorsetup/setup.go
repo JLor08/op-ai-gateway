@@ -3,7 +3,9 @@
 
 // Package mirrorsetup is the root-only `mirror-setup` subcommand: it points
 // the host's system-wide Python tools at the local mirror forwarder
-// (/etc/pip.conf, /etc/uv/uv.toml) and records what it did in
+// (/etc/pip.conf, /etc/uv/uv.toml) and apt at its apt sources
+// (/etc/apt/sources.list.d/op-ai-mirror.sources, the originals optionally
+// disabled in place) and records what it did in
 // /etc/op-ai-mirror/state.json, which the agent's mirror client reads for
 // its setup status. A file of the operator's is moved to
 // /etc/op-ai-mirror/backup/ first and put back by --remove (or by the next
@@ -41,11 +43,14 @@ const (
 )
 
 // managedPaths are the only files a state may name (in write order).
-var managedPaths = []string{pipConfPath, uvTomlPath}
+var managedPaths = []string{pipConfPath, uvTomlPath, aptSourcesPath}
+
+// pypiPaths are the files of a pypi source (--system-tools), in write order.
+var pypiPaths = []string{pipConfPath, uvTomlPath}
 
 // trackedDirs are the system directories whose creation a state records
 // (and the only ones it may name): /etc itself is never mirror-setup's.
-var trackedDirs = []string{path.Dir(uvTomlPath)}
+var trackedDirs = []string{path.Dir(uvTomlPath), aptSourcesDir}
 
 const (
 	// stateVersion is a state without the /etc/environment block;
@@ -54,9 +59,12 @@ const (
 	// would restore only half of (the files, not the block) instead.
 	stateVersion    = 1
 	stateVersionEnv = 2
-	defaultPort     = 7480
-	minPort         = 1024
-	maxPort         = 65535
+	// stateVersionV3 is a state that records Apt (or, later, Docker or
+	// OCI): an agent before them would restore only part of it.
+	stateVersionV3 = 3
+	defaultPort    = 7480
+	minPort        = 1024
+	maxPort        = 65535
 	// maxStateBytes bounds the state read.
 	maxStateBytes = 64 << 10
 	// maxBackupSuffix bounds the numbered backup names tried when a backup
@@ -74,7 +82,7 @@ const (
 
 // laterPhaseFlags are the flags of the full mirror-setup that this agent
 // version does not implement yet.
-var laterPhaseFlags = []string{"apt", "oci", "docker", "exclusive", "apt-ignore-valid-until"}
+var laterPhaseFlags = []string{"oci", "docker"}
 
 // Options are the host facts Run works against.
 type Options struct {
@@ -145,6 +153,11 @@ type flags struct {
 	pypiExtra   []string
 	hf          string
 	noPyPI      bool
+	// apt are the --apt sources in the order given; exclusive and
+	// aptIgnoreValidUntil each need one.
+	apt                 []aptSource
+	exclusive           bool
+	aptIgnoreValidUntil bool
 }
 
 // state is state.json. Paths are host paths (never below Options.Root).
@@ -164,7 +177,9 @@ type state struct {
 	// files (only /etc/uv), removed again when empty on restore. Absent in
 	// states of earlier runs.
 	CreatedDirs []string `json:"created_dirs,omitempty"`
-	At          string   `json:"at"`
+	// Apt is the --apt record (absent without --apt).
+	Apt *aptState `json:"apt,omitempty"`
+	At  string    `json:"at"`
 }
 
 // fileEntry is one file mirror-setup wrote and, when the operator had one
@@ -188,14 +203,19 @@ type envEntry struct {
 
 const usageText = `usage: server-agent mirror-setup [--port N] [--system-tools] [--containers]
                                  [--pypi NAME] [--pypi-extra A,B] [--no-pypi]
-                                 [--hf NAME]
+                                 [--hf NAME] [--apt NAME=URL[,NAME=URL]]...
+                                 [--exclusive] [--apt-ignore-valid-until]
        server-agent mirror-setup --remove
 
 Points the system-wide pip and uv at the local mirror forwarder
 (/etc/pip.conf, /etc/uv/uv.toml; not with --no-pypi) and, with --hf and
 --system-tools, HF_ENDPOINT at its Hugging Face source (a block in
-/etc/environment). The setup is recorded in /etc/op-ai-mirror/state.json.
-Run as root on Linux.
+/etc/environment). Each --apt source (NAME the profile's apt source, URL
+its upstream) gets a twin of every host apt entry for URL in
+/etc/apt/sources.list.d/op-ai-mirror.sources; --exclusive disables those
+entries in place, --apt-ignore-valid-until adds Check-Valid-Until: no to
+the twins. The setup is recorded in /etc/op-ai-mirror/state.json, and
+--remove restores every file. Run as root on Linux.
 `
 
 // Run is mirror-setup: parse args, check the preconditions, restore what a
@@ -247,6 +267,7 @@ func parseArgs(args []string, stdout io.Writer) (flags, error) {
 	}
 	var f flags
 	var extra string
+	var apt aptValues
 	fs := flag.NewFlagSet("mirror-setup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.IntVar(&f.port, "port", defaultPort, "the forwarder's port (mirror_client_port)")
@@ -257,6 +278,9 @@ func parseArgs(args []string, stdout io.Writer) (flags, error) {
 	fs.StringVar(&extra, "pypi-extra", "", "the profile's extra pypi sources, comma-separated, in profile order")
 	fs.BoolVar(&f.noPyPI, "no-pypi", false, "set up no pypi source (no pip.conf, no uv.toml)")
 	fs.StringVar(&f.hf, "hf", "", "the profile's Hugging Face source (HF_ENDPOINT in /etc/environment)")
+	fs.Var(&apt, "apt", "an apt source and its upstream URL, NAME=URL (repeatable, comma-separated, at most 16)")
+	fs.BoolVar(&f.exclusive, "exclusive", false, "disable the host's apt entries the --apt sources mirror")
+	fs.BoolVar(&f.aptIgnoreValidUntil, "apt-ignore-valid-until", false, "add Check-Valid-Until: no to the mirror's apt entries")
 	if err := parseFlagSet(fs, args, stdout); err != nil {
 		return flags{}, err
 	}
@@ -276,6 +300,9 @@ func parseArgs(args []string, stdout io.Writer) (flags, error) {
 		}
 	}
 	if err := f.validate(extra); err != nil {
+		return flags{}, err
+	}
+	if err := f.validateApt(apt); err != nil {
 		return flags{}, err
 	}
 	return f, nil
@@ -377,23 +404,38 @@ func (s *setup) readState() (*state, error) {
 		return nil, opErr("read the setup state", err)
 	}
 	var st state
-	if len(raw) > maxStateBytes || json.Unmarshal(raw, &st) != nil || (st.Version != stateVersion && st.Version != stateVersionEnv) {
+	if len(raw) > maxStateBytes || json.Unmarshal(raw, &st) != nil || st.Version < stateVersion || st.Version > stateVersionV3 {
 		return nil, failErr(msgPrefix + statePath + " is not a setup state of this agent; move it away to start over")
+	}
+	if err := st.validate(); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// validate refuses a state naming anything mirror-setup does not manage:
+// every path a restore would touch is checked before it starts.
+func (st *state) validate() error {
+	foreign := func(what string) error {
+		return failErr(msgPrefix + statePath + " names " + what + " mirror-setup does not manage; move it away to start over")
 	}
 	for _, e := range st.Files {
 		if !validEntry(e) {
-			return nil, failErr(msgPrefix + statePath + " names a file mirror-setup does not manage; move it away to start over")
+			return foreign("a file")
 		}
 	}
 	if st.Environment != nil && !validEnvironmentBackup(st.Environment.Backup) {
-		return nil, failErr(msgPrefix + statePath + " names a backup mirror-setup does not manage; move it away to start over")
+		return foreign("a backup")
 	}
 	for _, d := range st.CreatedDirs {
 		if !slices.Contains(trackedDirs, d) {
-			return nil, failErr(msgPrefix + statePath + " names a directory mirror-setup does not manage; move it away to start over")
+			return foreign("a directory")
 		}
 	}
-	return &st, nil
+	if !validAptState(st.Apt) {
+		return foreign("an apt file or backup")
+	}
+	return nil
 }
 
 // validEntry accepts only the managed paths and backups directly below the
@@ -438,6 +480,9 @@ func (s *setup) restore(prev *state) error {
 		} else {
 			prev.Environment = nil
 		}
+	}
+	if prev.Apt != nil {
+		errs = append(errs, s.restoreApt(prev.Apt)...)
 	}
 	if len(errs) == 0 {
 		s.removeCreatedDirs(prev.CreatedDirs)
@@ -599,18 +644,33 @@ func (s *setup) apply(f flags) error {
 		PyPI: f.pypi, PyPIExtra: f.pypiExtra, HF: f.hf, Files: []fileEntry{},
 		At: s.o.Now().UTC().Format(time.RFC3339),
 	}
-	if f.systemTools {
-		if err := s.applySystemTools(st, f); err != nil {
-			if serr := s.writeState(st, true); serr != nil {
-				return errors.Join(err, opErr("write the setup state", serr))
-			}
-			return err
+	if len(f.apt) > 0 {
+		st.Apt = &aptState{Requested: f.apt}
+	}
+	if err := s.applyChanges(st, f); err != nil {
+		if serr := s.writeState(st, true); serr != nil {
+			return errors.Join(err, opErr("write the setup state", serr))
 		}
+		return err
 	}
 	if err := s.writeState(st, true); err != nil {
 		return opErr("write the setup state", err)
 	}
 	s.say(msgPrefix+"done (port %d)", f.port)
+	return nil
+}
+
+// applyChanges writes the system files (--system-tools), then the apt
+// sources (--apt).
+func (s *setup) applyChanges(st *state, f flags) error {
+	if f.systemTools {
+		if err := s.applySystemTools(st, f); err != nil {
+			return err
+		}
+	}
+	if st.Apt != nil {
+		return s.applyApt(st, f)
+	}
 	return nil
 }
 
@@ -623,7 +683,7 @@ func (s *setup) applySystemTools(st *state, f flags) error {
 			profile.PyPI = append(profile.PyPI, clientcfg.PySource{Name: name})
 		}
 		contents := map[string][]byte{pipConfPath: clientcfg.PipConf(profile), uvTomlPath: clientcfg.UVToml(profile)}
-		for _, p := range managedPaths {
+		for _, p := range pypiPaths {
 			if err := s.writeManaged(st, p, contents[p]); err != nil {
 				return opErr("write "+p, err)
 			}
@@ -654,7 +714,10 @@ func (s *setup) writeManaged(st *state, hostPath string, content []byte) error {
 		return err
 	}
 	st.trackCreated(created)
-	s.warnUnsearchable(hostPath)
+	if hostPath != aptSourcesPath {
+		// apt reads its sources as root.
+		s.warnUnsearchable(hostPath)
+	}
 	st.Files = append(st.Files, e)
 	drop := func() { st.Files = st.Files[:len(st.Files)-1] }
 	if err := s.writeState(st, false); err != nil {
@@ -818,18 +881,23 @@ func (s *setup) warnUnsearchable(hostPath string) {
 var testHookWriteState func(final bool) error
 
 // writeState writes state.json atomically, mode 0644 in a 0755 directory
-// (the agent reads it as its own user), as version 2 when it records the
-// /etc/environment block and version 1 otherwise. final marks the run's
-// last write; the others are journal writes before a change.
+// (the agent reads it as its own user): version 3 when it records Apt, else
+// version 2 when it records the /etc/environment block, else version 1.
+// final marks the run's last write; the others are journal writes before a
+// change.
 func (s *setup) writeState(st *state, final bool) error {
 	if testHookWriteState != nil {
 		if err := testHookWriteState(final); err != nil {
 			return err
 		}
 	}
-	st.Version = stateVersion
-	if st.Environment != nil {
+	switch {
+	case st.Apt != nil:
+		st.Version = stateVersionV3
+	case st.Environment != nil:
 		st.Version = stateVersionEnv
+	default:
+		st.Version = stateVersion
 	}
 	raw, err := json.Marshal(st)
 	if err != nil {
