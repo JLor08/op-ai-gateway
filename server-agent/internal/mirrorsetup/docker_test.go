@@ -604,3 +604,78 @@ func TestDockerEmptyArrayKeyKept(t *testing.T) {
 		t.Fatalf("daemon.json after --remove = %q, want the operator's bytes", got)
 	}
 }
+
+// TestDockerReformattedFileKeptOnRerun: the operator reformats daemon.json
+// (and adds a key) after the setup; a re-run that wants the same entries
+// leaves the file's bytes alone, asks for no restart and keeps the record,
+// so --remove still takes the entries out.
+func TestDockerReformattedFileKeptOnRerun(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, daemonJSONPath), []byte(daemonWithMirror), 0o644)
+	args := []string{"--containers", "--oci", ociArg, "--docker", "dockerhub"}
+	mustRun(t, o, args...)
+	before := dockerFileState(t, o)
+	const reformatted = `{ "insecure-registries": [ "172.17.0.1:7481", "172.17.0.1:7482" ],` +
+		` "log-driver": "journald", "debug": true,` +
+		` "registry-mirrors": [ "http://127.0.0.1:7481", "https://m.example" ] }`
+	writeFile(t, rooted(o, daemonJSONPath), []byte(reformatted), 0o644)
+
+	out := mustRun(t, o, append(args, "--system-tools")...)
+	if got := string(readFile(t, rooted(o, daemonJSONPath))); got != reformatted {
+		t.Fatalf("daemon.json = %q, want the operator's bytes untouched", got)
+	}
+	if strings.Contains(out, "restart the Docker daemon") {
+		t.Fatalf("output %q asks for a restart", out)
+	}
+	if after := dockerFileState(t, o); !jsonEqual(before, after) {
+		t.Fatalf("docker_file = %v, want the kept record %v", after, before)
+	}
+	if got := string(readFile(t, rooted(o, dockerBackupPath))); got != daemonWithMirror {
+		t.Fatalf("backup = %q", got)
+	}
+
+	out = mustRun(t, o, "--remove")
+	obj := daemonObject(t, o)
+	if string(obj["debug"]) != "true" || !slices.Equal(daemonStrings(t, obj, keyMirrors), []string{"https://m.example"}) {
+		t.Fatalf("daemon.json after --remove = %v", obj)
+	}
+	if _, ok := obj[keyInsecure]; ok {
+		t.Fatal("insecure-registries kept after --remove")
+	}
+	if !strings.Contains(out, "restart the Docker daemon to stop using the mirror") {
+		t.Fatalf("--remove output %q lacks the restart message", out)
+	}
+}
+
+// TestDockerSemanticChangeOnly: sayDockerRestart compares the parsed
+// objects, so a daemon.json the run rewrote into the same object in
+// another formatting asks for no restart.
+func TestDockerSemanticChangeOnly(t *testing.T) {
+	o := testOptions(t)
+	const operator = `{"registry-mirrors": ["http://127.0.0.1:7481", "https://m.example"],   "log-driver": "journald"}`
+	const canonical = "{\n  \"log-driver\": \"journald\",\n  \"registry-mirrors\": [\n" +
+		"    \"http://127.0.0.1:7481\",\n    \"https://m.example\"\n  ]\n}\n"
+	writeFile(t, rooted(o, daemonJSONPath), []byte(operator), 0o644)
+	var out strings.Builder
+	s := &setup{o: o, out: &out}
+	s.daemonBefore = s.daemonSnapshot()
+	writeFile(t, rooted(o, daemonJSONPath), []byte(canonical), 0o644)
+	s.daemonWritten = true
+	s.sayDockerRestart(true)
+	if out.Len() != 0 {
+		t.Fatalf("output %q, want no restart for the same object", out.String())
+	}
+	// A different object does ask.
+	writeFile(t, rooted(o, daemonJSONPath), []byte(`{"log-driver":"journald"}`), 0o644)
+	s.sayDockerRestart(false)
+	if !strings.Contains(out.String(), "stop using the mirror") {
+		t.Fatalf("output %q lacks the restart message", out.String())
+	}
+}
+
+// jsonEqual compares two decoded JSON values by their encoding.
+func jsonEqual(a, b any) bool {
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return string(x) == string(y)
+}

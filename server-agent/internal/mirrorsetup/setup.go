@@ -286,6 +286,7 @@ func Run(o Options, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	s.keptDocker = s.keptDockerRecord(prev, f)
 	if prev != nil {
 		if err := s.restore(prev); err != nil {
 			s.sayDockerRestart(false)
@@ -440,6 +441,9 @@ type setup struct {
 	// (sayDockerRestart).
 	daemonBefore  daemonSnap
 	daemonWritten bool
+	// keptDocker is the previous run's daemon.json record this run carries
+	// over unchanged (keptDockerRecord); nil otherwise.
+	keptDocker *dockerState
 }
 
 // abs is the real path of a host path.
@@ -711,7 +715,10 @@ func (s *setup) apply(f flags) error {
 		Version: stateVersion, Port: f.port, SystemTools: f.systemTools, Containers: f.containers,
 		PyPI: f.pypi, PyPIExtra: f.pypiExtra, HF: f.hf, Files: []fileEntry{},
 		OCI: f.oci, Docker: f.docker,
-		At: s.o.Now().UTC().Format(time.RFC3339),
+		// Journaled from the first state write on: the entries stay in
+		// daemon.json throughout.
+		DockerFile: s.keptDocker,
+		At:         s.o.Now().UTC().Format(time.RFC3339),
 	}
 	if len(f.apt) > 0 {
 		st.Apt = &aptState{Requested: f.apt}

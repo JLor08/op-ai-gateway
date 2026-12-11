@@ -156,6 +156,10 @@ type daemonFile struct {
 // added and the keys created are recorded. Errors come back as ExitErrors
 // naming what failed (the state, the backup or daemon.json).
 func (s *setup) applyDocker(st *state, f flags) error {
+	if s.keptDocker != nil {
+		s.say("kept the mirror entries in %s", daemonJSONPath)
+		return nil
+	}
 	mirrors, insecure := s.dockerEntries(f)
 	if len(mirrors)+len(insecure) == 0 {
 		return nil
@@ -422,7 +426,7 @@ func (s *setup) createFile(hostPath, content string, mode os.FileMode) error {
 // non-regular file there now is the operator's and is not touched.
 func (s *setup) restoreDocker(st *state) error {
 	d := st.DockerFile
-	if d == nil {
+	if d == nil || d == s.keptDocker {
 		return nil
 	}
 	fi, err := os.Lstat(s.abs(daemonJSONPath))
@@ -504,10 +508,11 @@ func (s *setup) restoredDaemon(obj map[string]json.RawMessage, backup string) ([
 
 // daemonSnap is daemon.json as one run found it: whether something is
 // there, whether it is a regular file mirror-setup could read, and then its
-// bytes.
+// content -- the canonical encoding (encodeDaemon) of a JSON object, so the
+// same object in another formatting compares equal, else the raw bytes.
 type daemonSnap struct {
-	exists, read bool
-	content      string
+	exists, read, object bool
+	content              string
 }
 
 // daemonSnapshot is daemon.json's current daemonSnap.
@@ -524,13 +529,48 @@ func (s *setup) daemonSnapshot() daemonSnap {
 	if err != nil {
 		return daemonSnap{exists: true}
 	}
+	if obj, ok := parseDaemonObject(raw); ok {
+		if enc, err := encodeDaemon(obj); err == nil {
+			return daemonSnap{exists: true, read: true, object: true, content: string(enc)}
+		}
+	}
 	return daemonSnap{exists: true, read: true, content: string(raw)}
 }
 
+// keptDockerRecord is prev's daemon.json record when this run (f, not a
+// removal) wants exactly what it recorded and daemon.json still has it:
+// every recorded string is still wanted and every wanted string is in its
+// key. Such a record is carried over (restoreDocker and applyDocker leave
+// the file alone), so a re-run neither rewrites the operator's file nor
+// asks for a Docker restart. nil otherwise.
+func (s *setup) keptDockerRecord(prev *state, f flags) *dockerState {
+	if prev == nil || prev.DockerFile == nil || f.remove {
+		return nil
+	}
+	d := prev.DockerFile
+	mirrors, insecure := s.dockerEntries(f)
+	df, ok := s.readDaemon()
+	if !ok || df.fi == nil || !keyKeeps(df.obj, keyMirrors, d.AddedMirrors, mirrors) || !keyKeeps(df.obj, keyInsecure, d.AddedInsecure, insecure) {
+		return nil
+	}
+	return d
+}
+
+// keyKeeps reports whether every recorded added string is in wanted and
+// every wanted string is in obj[key] (an array of strings, readDaemon).
+func keyKeeps(obj map[string]json.RawMessage, key string, added, wanted []string) bool {
+	var cur []string
+	if raw, ok := obj[key]; ok && json.Unmarshal(raw, &cur) != nil {
+		return false
+	}
+	return allOf(added, func(v string) bool { return slices.Contains(wanted, v) }) &&
+		allOf(wanted, func(v string) bool { return slices.Contains(cur, v) })
+}
+
 // sayDockerRestart asks for a Docker restart when the run wrote daemon.json
-// and it is no longer what the run found before its restore (a re-run that
-// takes the entries out and puts the same ones back changes nothing and
-// asks for nothing; neither does a change made by someone else): to use the
+// and its JSON object is no longer the one the run found before its
+// restore (daemonSnap; a change made by someone else asks for nothing): to
+// use the
 // mirror when the run's final state records a daemon.json change (using),
 // else to stop using it.
 func (s *setup) sayDockerRestart(using bool) {
