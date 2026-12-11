@@ -163,6 +163,7 @@ func TestOCIPortCollision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = ln.Close() })
 	c = startOCIClient(t, Options{Port: freePort(t), OCIBasePort: base}, sec)
 	if row := ociRow(c.Caps(), "dockerhub"); row.State != stateDown || row.Code != codePortUnavailable || row.Port != 0 {
 		t.Fatalf("in-use row = %+v", row)
@@ -238,6 +239,35 @@ func TestOCIWithoutOffsetMainPortOnly(t *testing.T) {
 	}
 	if !strings.HasPrefix(st.lastRequest().Header.Get("Authorization"), "Bearer ") {
 		t.Fatal("no read key")
+	}
+}
+
+func TestOCIBindFailedForgottenWhenPortLeaves(t *testing.T) {
+	mainPort := freePort(t)
+	base := freePortPair(t, mainPort)
+	sec := func(off int) *transfer.MirrorClientSection {
+		return &transfer.MirrorClientSection{ReadKey: testKey, Sources: []transfer.MirrorRouteSource{
+			{Name: "dockerhub", Type: "oci", PortOffset: intp(off)},
+		}}
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(base)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	c := startOCIClient(t, Options{Port: mainPort, OCIBasePort: base}, sec(0))
+	c.mu.Lock()
+	failed := len(c.bindFailed)
+	c.mu.Unlock()
+	if failed != 1 {
+		t.Fatalf("bindFailed = %d, want 1", failed)
+	}
+	c.Apply(docWith(sec(1)))
+	c.mu.Lock()
+	failed = len(c.bindFailed)
+	c.mu.Unlock()
+	if failed != 0 {
+		t.Fatalf("bindFailed after the port moved = %d, want 0", failed)
 	}
 }
 

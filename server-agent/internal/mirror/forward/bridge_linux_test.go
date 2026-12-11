@@ -88,10 +88,13 @@ func TestBridgeListenerForOCIPort(t *testing.T) {
 			url := "http://" + net.JoinHostPort("127.0.0.2", strconv.Itoa(base)) + "/v2/"
 			resp, err := http.Get(url)
 			if tc.allowed {
-				if err != nil || resp.StatusCode != http.StatusOK {
+				if err != nil {
 					t.Fatalf("via the bridge: %v", err)
 				}
 				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("via the bridge: status %d", resp.StatusCode)
+				}
 				return
 			}
 			if err == nil {

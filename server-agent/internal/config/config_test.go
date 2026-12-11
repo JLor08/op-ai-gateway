@@ -3162,13 +3162,17 @@ func TestMirrorClientOCIBasePort(t *testing.T) {
 		t.Fatalf("env: %d, %v; want 7600", cfg.MirrorClientOCIBasePort, err)
 	}
 	for _, env := range []map[string]string{
-		{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "7480", "OP_AGENT_MIRROR_CLIENT_PORT": "7480"},
 		{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "80"},
 		{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "0"},
 	} {
 		if _, err := load(env); err == nil || !strings.Contains(err.Error(), "mirror_client_oci_base_port") {
 			t.Errorf("env %v: err = %v, want an error naming mirror_client_oci_base_port", env, err)
 		}
+	}
+	// Equal to the client port is not a startup error: the source goes down.
+	cfg, err = load(map[string]string{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "7480", "OP_AGENT_MIRROR_CLIENT_PORT": "7480"})
+	if err != nil || cfg.MirrorClientOCIBasePort != 7480 {
+		t.Fatalf("equal ports: %d, %v; want accepted", cfg.MirrorClientOCIBasePort, err)
 	}
 	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","mirror_client_oci_base_port":7650}`)
 	if cfg, err := Load([]string{"-config", path}, func(string) string { return "" }); err != nil || cfg.MirrorClientOCIBasePort != 7650 {

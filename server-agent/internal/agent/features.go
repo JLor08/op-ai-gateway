@@ -664,8 +664,8 @@ func FeatureNames() []string {
 
 // declaredFeatureNames is FeatureNames without the features whose role is
 // not configured: mirror_serve and mirror_cache_list without the serve role,
-// mirror_client and mirror_oci_ports without the client role. Every other registry entry is
-// declared unconditionally.
+// mirror_client and mirror_oci_ports without the client role. Every other
+// registry entry is declared unconditionally.
 func declaredFeatureNames(serve, client bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
 		return ((name == FeatureMirrorServe || name == FeatureMirrorCacheList) && !serve) || ((name == FeatureMirrorClient || name == FeatureMirrorOCIPorts) && !client)
@@ -675,8 +675,8 @@ func declaredFeatureNames(serve, client bool) []string {
 // capabilitiesTemplates holds the capabilities object's bytes, marshaled
 // ONCE at package initialization: Features is a compile-time registry and
 // the only per-host part is which of the conditional mirror features
-// (mirror_serve and mirror_cache_list with the serve role, mirror_client with
-// the client role) are declared, so there is one template per combination (index
+// (mirror_serve and mirror_cache_list with the serve role, mirror_client and
+// mirror_oci_ports with the client role) are declared, so there is one template per combination (index
 // capabilitiesIndex), each identical for the whole process lifetime, and
 // nothing per-sample about them.
 //

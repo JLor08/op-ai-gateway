@@ -351,8 +351,9 @@ type Config struct {
 	// MirrorClientOCIBasePort is the first port of the per-source OCI
 	// listeners (mirror_client_oci_base_port): an oci source whose route
 	// carries a port offset listens on 127.0.0.1 (and the bridge) at
-	// base+offset. Default 7481, 1024..65535, different from
-	// MirrorClientPort.
+	// base+offset. Default 7481, 1024..65535. A source whose port equals
+	// MirrorClientPort is reported down (mirror.port_unavailable), not refused
+	// at startup.
 	MirrorClientOCIBasePort int
 	// RuntimeCachePath is where the runtime process-state cache is
 	// persisted. Defaults to defaultRuntimeCacheName next to the binary. A
@@ -844,7 +845,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("mirror_client_port must be 1024..65535, got 0")
 	}
 	if cfg.MirrorClientOCIBasePort == 0 {
-		return Config{}, fmt.Errorf("mirror_client_oci_base_port must be 1024..65535 and differ from mirror_client_port, got 0")
+		return Config{}, fmt.Errorf("mirror_client_oci_base_port must be 1024..65535, got 0")
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -1776,8 +1777,8 @@ func (c Config) Validate() error {
 		}
 	}
 	if c.MirrorClient || c.MirrorClientOCIBasePort != 0 {
-		if c.MirrorClientOCIBasePort < 1024 || c.MirrorClientOCIBasePort > 65535 || c.MirrorClientOCIBasePort == c.MirrorClientPort {
-			return fmt.Errorf("mirror_client_oci_base_port must be 1024..65535 and differ from mirror_client_port, got %d", c.MirrorClientOCIBasePort)
+		if c.MirrorClientOCIBasePort < 1024 || c.MirrorClientOCIBasePort > 65535 {
+			return fmt.Errorf("mirror_client_oci_base_port must be 1024..65535, got %d", c.MirrorClientOCIBasePort)
 		}
 	}
 	if c.StorageHFTokenEnv != "" && !storageHFTokenEnvRE.MatchString(c.StorageHFTokenEnv) {

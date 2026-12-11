@@ -796,8 +796,9 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // with a port offset listens on 127.0.0.1 (and, with container access, the
   // docker0 bridge) at this port plus its offset, as a registry mirror for
   // docker. File or environment only (OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT),
-  // no flag. Default 7481 when absent; valid 1024..65535 and different from
-  // mirror_client_port (anything else, an explicit 0 included, is refused).
+  // no flag. Default 7481 when absent; valid 1024..65535 (anything else, an
+  // explicit 0 included, is refused). A source whose port equals
+  // mirror_client_port is reported down, not refused.
   "mirror_client_oci_base_port": 7481,
 
   // Skip TLS certificate verification. Self-signed dev gateways only. Default false.

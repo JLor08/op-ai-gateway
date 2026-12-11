@@ -72,8 +72,10 @@ type ociPort struct {
 // ociPortsLocked is the usable OCI ports of the current document: sources
 // whose port is within 1024..65535, differs from the main port and from an
 // earlier source's, and is not in use (its loopback bind has not failed).
-// The status rows and the Task 9 consumers read this one list. Called with
-// c.mu held.
+// "Usable" means range- and duplicate-checked with no failed bind recorded
+// yet, so a port counts as usable before Start too (nothing has tried to
+// bind it). The status rows and later consumers read this one list. Called
+// with c.mu held.
 func (c *Client) ociPortsLocked() []ociPort {
 	var out []ociPort
 	for _, w := range c.ociWant {
@@ -130,6 +132,7 @@ func (c *Client) reconcileOCILocked(listen bool, bridge netip.Prefix) {
 	for name, b := range c.oci {
 		if _, ok := wanted[name]; !ok {
 			b.closeAll()
+			c.forgetBindFailedLocked(b.port)
 			delete(c.oci, name)
 		}
 	}
@@ -141,6 +144,9 @@ func (c *Client) reconcileOCILocked(listen bool, bridge netip.Prefix) {
 				c.oci = map[string]*ociBound{}
 			}
 			c.oci[name] = b
+		}
+		if b.port != w.Port {
+			c.forgetBindFailedLocked(b.port)
 		}
 		b.port = w.Port
 		c.ensureOCILocked(b, name, bridge)
@@ -158,6 +164,21 @@ func (c *Client) ensureOCILocked(b *ociBound, name string, bridge netip.Prefix) 
 		wantBr = net.JoinHostPort(bridge.Addr().String(), port)
 	}
 	b.br = c.ensureLocked(b.br, wantBr, bridge.Addr(), c.bridgePeerAllowed(bridge), h)
+}
+
+// forgetBindFailedLocked clears the failed-bind marks of an OCI port that is
+// closed or moved, so the same port failing again later warns again. A zero
+// port (never bound) is a no-op.
+func (c *Client) forgetBindFailedLocked(port int) {
+	if port == 0 {
+		return
+	}
+	suffix := ":" + strconv.Itoa(port)
+	for addr := range c.bindFailed {
+		if strings.HasSuffix(addr, suffix) {
+			delete(c.bindFailed, addr)
+		}
+	}
 }
 
 func (b *ociBound) closeAll() {

@@ -588,6 +588,8 @@ func copyAnswerHeaders(dst, src http.Header, key string, ep endpoint) {
 			if key != "" && strings.Contains(v, key) {
 				continue
 			}
+			// The main port's /<source>/... path; it does not apply to an
+			// OCI port, whose adapter never answers with a Location.
 			if ck == "Location" {
 				v = forwarderLocation(v, ep)
 			}
