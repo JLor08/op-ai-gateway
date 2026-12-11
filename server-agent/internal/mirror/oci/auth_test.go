@@ -354,14 +354,49 @@ func TestTokenRedirectNotFollowed(t *testing.T) {
 	}
 }
 
-// blockingRig answers token requests only after release is closed and
-// signals each request on started; onJoin signals on joined.
-func blockingRig(t *testing.T) (r *testRig, started chan struct{}, joined chan struct{}, release chan struct{}) {
+// recvTimeout bounds every wait of the single-flight tests: a regression
+// fails fast and names the signal instead of hanging until go test's
+// timeout.
+const recvTimeout = 5 * time.Second
+
+// recv receives one value from ch, failing the test when none arrives
+// within recvTimeout.
+func recv[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
-	started, joined, release = make(chan struct{}, 16), make(chan struct{}, 16), make(chan struct{})
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(recvTimeout):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
+// waitGroup waits for wg within recvTimeout.
+func waitGroup(t *testing.T, wg *sync.WaitGroup, what string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	recv(t, done, what)
+}
+
+// blockingRig answers token requests only after release is called and
+// signals each request on started; onJoin signals on joined. release runs
+// at cleanup too, so a failed test never leaves the transport blocked.
+func blockingRig(t *testing.T) (r *testRig, started, joined chan struct{}, release func()) {
+	t.Helper()
+	started, joined = make(chan struct{}, 16), make(chan struct{}, 16)
+	gate := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
 	r = newRig(t, false, func(*http.Request) (int, string) {
 		started <- struct{}{}
-		<-release
+		<-gate
 		return 200, `{"token":"t"}`
 	})
 	r.a.onJoin = func() { joined <- struct{}{} }
@@ -379,16 +414,16 @@ func TestTokenSingleFlight(t *testing.T) {
 	}
 	wg.Add(1)
 	go call()
-	<-started
+	recv(t, started, "the leader's token request")
 	for range 4 {
 		wg.Add(1)
 		go call()
 	}
 	for range 4 {
-		<-joined
+		recv(t, joined, "a caller joining the flight")
 	}
-	close(release)
-	wg.Wait()
+	release()
+	waitGroup(t, &wg, "the callers to return")
 	if n := r.ft.count(); n != 1 {
 		t.Fatalf("token requests = %d, want 1", n)
 	}
@@ -402,19 +437,19 @@ func TestTokenSingleFlightLeaderCancelled(t *testing.T) {
 		_, err := r.a.refresh(lctx, r.env, "a", dockerChallenge)
 		leaderErr <- err
 	}()
-	<-started
+	recv(t, started, "the leader's token request")
 	waiter := make(chan string, 1)
 	go func() {
 		tok, _ := r.a.refresh(context.Background(), r.env, "a", dockerChallenge)
 		waiter <- tok
 	}()
-	<-joined
+	recv(t, joined, "the waiter joining the flight")
 	cancel()
-	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
+	if err := recv(t, leaderErr, "the cancelled leader"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("leader err = %v", err)
 	}
-	close(release)
-	if tok := <-waiter; tok != "t" {
+	release()
+	if tok := recv(t, waiter, "the waiter's token"); tok != "t" {
 		t.Fatalf("waiter token = %q", tok)
 	}
 	if n := r.ft.count(); n != 1 {
