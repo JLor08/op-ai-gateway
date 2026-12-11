@@ -59,6 +59,7 @@ var allowedDeps = map[string][]string{
 		"internal/install",
 		"internal/installhelper",
 		"internal/mirror",
+		"internal/mirror/apt",
 		"internal/mirror/clientcfg",
 		"internal/mirror/files",
 		"internal/mirror/forward",
@@ -129,6 +130,11 @@ var allowedDeps = map[string][]string{
 		"internal/pkgfmt",
 	},
 	"internal/mirror": {
+		"internal/mirror/store",
+		"internal/sample",
+	},
+	"internal/mirror/apt": {
+		"internal/mirror",
 		"internal/mirror/store",
 		"internal/sample",
 	},

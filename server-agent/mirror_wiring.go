@@ -10,6 +10,7 @@ import (
 	"op-ai-server-agent/internal/config"
 	"op-ai-server-agent/internal/install"
 	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/apt"
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/mirror/files"
 	"op-ai-server-agent/internal/mirror/forward"
@@ -31,7 +32,7 @@ import (
 const mirrorSetupStatePath = "/etc/op-ai-mirror/state.json"
 
 // newMirrorService builds the storage-side mirror (mirror_dir): the pypi,
-// files and huggingface adapters, the prefill runner with the operator's
+// files, huggingface and apt adapters, the prefill runner with the operator's
 // uv, and peer TLS that verifies another storage listener against the
 // agent's live trust roots (the service keeps one config per server name,
 // so it must follow a CA rotation by itself). The effective internet switch
@@ -42,7 +43,7 @@ func newMirrorService(cfg config.Config, roots *trust.Store) (*serve.Service, er
 		AllowInternet: cfg.MirrorAllowInternet,
 		LocalMax:      cfg.MirrorMaxBytes,
 		ToolUV:        cfg.MirrorToolUV,
-		Adapters:      []mirror.Adapter{pypi.New(), files.New(), huggingface.New()},
+		Adapters:      []mirror.Adapter{pypi.New(), files.New(), huggingface.New(), apt.New()},
 		PeerTLS:       roots.LiveClientTLSConfig,
 		Prefill:       prefill.New(prefill.Options{UV: cfg.MirrorToolUV}),
 	})

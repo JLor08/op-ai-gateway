@@ -160,8 +160,8 @@ func TestMirrorCapsListeningIsTheStorageListeners(t *testing.T) {
 	t.Cleanup(srv.Close)
 	m := mirrorCaps{serve: svc, storage: srv}
 	c := m.MirrorCaps()
-	if c == nil || c.Listening || len(c.Types) != 3 || c.Types[0].Type != "files" || c.Types[1].Type != "huggingface" || c.Types[2].Type != "pypi" {
-		t.Fatalf("before Start: %+v, want the files, huggingface and pypi types and not listening", c)
+	if c == nil || c.Listening || len(c.Types) != 4 || c.Types[0].Type != "apt" || c.Types[1].Type != "files" || c.Types[2].Type != "huggingface" || c.Types[3].Type != "pypi" {
+		t.Fatalf("before Start: %+v, want the apt, files, huggingface and pypi types and not listening", c)
 	}
 	if err := srv.Start(t.Context()); err != nil {
 		t.Skipf("storage listener did not bind: %v", err)
