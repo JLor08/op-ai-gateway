@@ -97,6 +97,7 @@ const (
 	codeMutablePath     = "mirror.mutable_path"
 	codeIntegrityFailed = "mirror.integrity_failed"
 	codeHostUnsupported = "mirror.prefill_host_unsupported"
+	codeNoPlatform      = "mirror.prefill_no_platform"
 )
 
 // messages are the fixed English entry messages per code.
@@ -114,6 +115,7 @@ var messages = map[string]string{
 	codeMutablePath:     "the path is a moving pointer",
 	codeIntegrityFailed: "a file failed its hash check",
 	codeHostUnsupported: "the storage server is not a Debian-family host",
+	codeNoPlatform:      "the image has no manifest for the target platform",
 }
 
 const (
@@ -121,6 +123,7 @@ const (
 	typeHF    = "huggingface"
 	typeFiles = "files"
 	typeAPT   = "apt"
+	typeOCI   = "oci"
 	// defaultTimeout bounds one uv or apt-get call.
 	defaultTimeout = 30 * time.Minute
 	// headerTimeout bounds the wait for an endpoint answer's header.
@@ -333,6 +336,8 @@ func (r *Runner) runEntry(ctx context.Context, e transfer.MirrorPrefillEntry, py
 		return r.filesEntry(ctx, env, e)
 	case typeAPT:
 		return r.aptEntry(ctx, env, e)
+	case typeOCI:
+		return r.ociEntry(ctx, env, e)
 	}
 	return codeTypeUnsupported
 }
@@ -389,15 +394,24 @@ func answerCode(resp *http.Response, body io.Reader) string {
 	return codeUpstreamFailed
 }
 
-// errorCode reads the code of a mirror error body {"code": …} ("" when the
-// body is not one).
+// errorCode reads the code of a mirror error body {"code": …}, or of an OCI
+// error body {"errors":[{"detail":{"mirror_code": …}}]} ("" when the body is
+// neither).
 func errorCode(body io.Reader) string {
 	var v struct {
-		Code string `json:"code"`
+		Code   string `json:"code"`
+		Errors []struct {
+			Detail struct {
+				MirrorCode string `json:"mirror_code"`
+			} `json:"detail"`
+		} `json:"errors"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(body, maxErrorBytes))
 	if err != nil || json.Unmarshal(raw, &v) != nil {
 		return ""
+	}
+	if v.Code == "" && len(v.Errors) > 0 {
+		return v.Errors[0].Detail.MirrorCode
 	}
 	return v.Code
 }
@@ -409,10 +423,10 @@ type docAnswer struct {
 	header http.Header
 }
 
-// fetchDoc reads a metadata document (at most maxPageBytes) and returns it,
-// or the entry code of the failure.
-func (r *Runner) fetchDoc(ctx context.Context, runID, u string) (docAnswer, string) {
-	resp, body, done, err := r.get(ctx, u, nil)
+// fetchDoc reads a metadata document (at most maxPageBytes), requested with
+// header, and returns it, or the entry code of the failure.
+func (r *Runner) fetchDoc(ctx context.Context, runID, u string, header http.Header) (docAnswer, string) {
+	resp, body, done, err := r.get(ctx, u, header)
 	if err != nil {
 		r.log.Debug("mirror: prefill document fetch failed", "run", runID, "error", redact(err.Error()))
 		return docAnswer{}, codeUpstreamFailed

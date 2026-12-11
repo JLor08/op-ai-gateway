@@ -166,6 +166,7 @@ var allowedDeps = map[string][]string{
 		"internal/mirror/clientcfg",
 		"internal/mirror/files",
 		"internal/mirror/huggingface",
+		"internal/mirror/oci",
 		"internal/mirror/pypi",
 		"internal/transfer",
 	},
