@@ -593,6 +593,50 @@ func TestAptAbandonedBackupNotKeptAsEarlierFile(t *testing.T) {
 	}
 }
 
+// TestAptRestoreKeepsTwinWhileOriginalDisabled: when re-enabling an
+// original fails (a full disk: writes fail, unlinks succeed), --remove
+// keeps op-ai-mirror.sources and both records, so apt still has the
+// mirrored repositories; the next --remove restores everything.
+func TestAptRestoreKeepsTwinWhileOriginalDisabled(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, ubuntuSourcesPath), []byte(ubuntuSources), 0o644)
+	mustRun(t, o, "--apt", ubuntuArgs, "--exclusive")
+	twin := string(readFile(t, rooted(o, aptSourcesPath)))
+	original := rooted(o, ubuntuSourcesPath)
+	renameFile = func(from, to string) error {
+		if to == original {
+			return errors.New("injected no space left on device")
+		}
+		return os.Rename(from, to)
+	}
+	defer func() { renameFile = os.Rename }()
+	var out bytes.Buffer
+	if err := Run(o, []string{"--remove"}, &out); err == nil {
+		t.Fatal("--remove succeeded although the re-enable failed")
+	}
+	renameFile = os.Rename
+	if got := string(readFile(t, rooted(o, aptSourcesPath))); got != twin {
+		t.Fatalf("op-ai-mirror.sources = %q, want the twin kept", got)
+	}
+	if got := string(readFile(t, original)); got != exclusiveUbuntuSources() {
+		t.Fatalf("ubuntu.sources = %q, want it still disabled", got)
+	}
+	st := readState(t, o)
+	if files, _ := st["files"].([]any); len(files) != 1 {
+		t.Fatalf("state files = %v, want the twin recorded", st["files"])
+	}
+	if apt, _ := st["apt"].(map[string]any); apt["disabled"] == nil {
+		t.Fatalf("state apt = %v, want the disabled original recorded", apt)
+	}
+
+	mustRun(t, o, "--remove")
+	if got := string(readFile(t, original)); got != ubuntuSources {
+		t.Fatalf("ubuntu.sources =\n%s\nwant the original", got)
+	}
+	absent(t, rooted(o, aptSourcesPath))
+	absent(t, rooted(o, statePath))
+}
+
 // TestCreateRootOnlyRemovesAPartialFile: a failed backup write leaves no
 // partial backup behind.
 func TestCreateRootOnlyRemovesAPartialFile(t *testing.T) {

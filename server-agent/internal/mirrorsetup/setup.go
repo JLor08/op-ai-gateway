@@ -533,10 +533,24 @@ func validBackup(backup string) bool {
 // file the operator took over (marker line removed) stays, and so does its
 // backup. Entries that fail stay recorded in the state, so a later run
 // retries them.
+//
+// The originals --exclusive disabled are re-enabled first, and the apt twin
+// (op-ai-mirror.sources) is removed only once none is left disabled: a
+// failed re-enable (a full disk, a read-only remount) keeps the twin, so
+// the host's apt never loses the mirrored repositories (apply's order in
+// reverse: a failure leaves duplicates, which apt tolerates, never a gap).
 func (s *setup) restore(prev *state) error {
-	var left []fileEntry
 	var errs []error
+	if prev.Apt != nil {
+		errs = append(errs, s.restoreApt(prev.Apt)...)
+	}
+	keepTwin := prev.Apt != nil && len(prev.Apt.Disabled) > 0
+	var left []fileEntry
 	for _, e := range prev.Files {
+		if keepTwin && e.Path == aptSourcesPath {
+			left = append(left, e)
+			continue
+		}
 		if err := s.restoreFile(e); err != nil {
 			left = append(left, e)
 			errs = append(errs, err)
@@ -548,9 +562,6 @@ func (s *setup) restore(prev *state) error {
 		} else {
 			prev.Environment = nil
 		}
-	}
-	if prev.Apt != nil {
-		errs = append(errs, s.restoreApt(prev.Apt)...)
 	}
 	if err := s.restoreDocker(prev); err != nil {
 		errs = append(errs, err)

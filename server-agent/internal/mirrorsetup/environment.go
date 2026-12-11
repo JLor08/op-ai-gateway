@@ -239,8 +239,12 @@ func (s *setup) replaceFile(hostPath, content string, fi os.FileInfo, mode os.Fi
 		return err
 	}
 	defer func() { _ = os.Remove(name) }()
-	return os.Rename(name, s.abs(hostPath))
+	return renameFile(name, s.abs(hostPath))
 }
+
+// renameFile is os.Rename; a test replaces it to make the replacement of a
+// file fail (a full disk, a read-only remount).
+var renameFile = os.Rename
 
 // writeTemp writes content to a new temp file next to hostPath (fsynced)
 // with the mode, uid and gid of fi (nil: mode, root) and returns its name;

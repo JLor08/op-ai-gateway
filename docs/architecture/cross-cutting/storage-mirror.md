@@ -934,7 +934,10 @@ Usage errors exit 2, other failures 1.
   after it was read is left alone (its journal entry and copy go again). A state may name only
   `/etc/apt/sources.list` and `/etc/apt/sources.list.d/<name>.list` or `.sources` as edited files.
   The restore removes exactly those markers, keeping every other line byte for byte, and deletes
-  the copy; the copy is kept when no marker was found and the file differs from it.
+  the copy; the copy is kept when no marker was found and the file differs from it. It re-enables
+  the originals **before** it removes `op-ai-mirror.sources`, and keeps that file (with its record)
+  while any original is still disabled, so a failed re-enable (a full disk, a read-only remount)
+  leaves apt with the mirror's entries instead of none.
 - **`daemon.json`** (with `--docker`, and with `--containers` and `--oci`): the Docker Hub mirror
   `http://127.0.0.1:<port>` is **prepended** to `registry-mirrors` (the operator's entries stay,
   after it) and `<docker0 address>:<port>` of every `--oci` source appended to
