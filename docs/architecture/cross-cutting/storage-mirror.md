@@ -952,20 +952,23 @@ Usage errors exit 2, other failures 1.
   added and the keys created are recorded. The file is left untouched, with a warning, when
   `/etc/docker` does not exist ("Docker not installed"), or when `daemon.json` is a link, not a
   regular file, unreadable, larger than 1 MiB, not a JSON object, or holds one of the two keys as
-  anything but an array of strings. Otherwise the change is journaled first, then a copy goes to
-  the backup directory, then the file is replaced atomically keeping its mode and owner (a new
-  file is 0644), every other key's value kept, with the keys sorted and indented by two spaces. A
-  rerun that asks for exactly the recorded entries while the file still holds them leaves file and
-  record as they are, so an operator's reordering of `registry-mirrors` stays and no restart is
-  asked for. The restore removes exactly the added strings (a key it created and left empty goes,
-  and a file it created goes when nothing else is left in it); when the copy holds the same JSON
-  object, the copy's bytes come back, the operator's formatting with them, and the copy is kept
-  when no added string was found and the file differs from it. **`mirror-setup` never restarts
-  Docker:** when a run changed `daemon.json`'s JSON object it prints "docker: restart the Docker
-  daemon to use the mirror (for example systemctl restart docker)" (after a removal: "to stop
-  using the mirror"); a restart stops the running containers. The `--oci` list itself changes no
-  file without `--docker` or `--containers`: other registries are pulled by their rewritten
-  reference `127.0.0.1:<port>/<image>`.
+  anything but an array of strings; the state then records no `--docker` source, so the setup
+  status reads outdated (not current) until a run can configure Docker. Otherwise the change is
+  journaled first, then a copy goes to the backup directory, then the file is replaced atomically
+  keeping its mode and owner (a new file is 0644), every other key's value kept, with the keys
+  sorted and indented by two spaces. A rerun that asks for exactly the recorded entries while the
+  file still holds them leaves file and record as they are, so an operator's reordering of
+  `registry-mirrors` stays and no restart is asked for. A `daemon.json` that is no longer a JSON
+  object when the restore comes fails the run and keeps the record, so the run after the operator
+  repaired it removes the entries. The restore removes exactly the added strings (a key it created
+  and left empty goes, and a file it created goes when nothing else is left in it); when the copy
+  holds the same JSON object, the copy's bytes come back, the operator's formatting with them, and
+  the copy is kept when no added string was found and the file differs from it. **`mirror-setup`
+  never restarts Docker:** when a run changed `daemon.json`'s JSON object it prints "docker:
+  restart the Docker daemon to use the mirror (for example systemctl restart docker)" (after a
+  removal: "to stop using the mirror"); a restart stops the running containers. The `--oci` list
+  itself changes no file without `--docker` or `--containers`: other registries are pulled by
+  their rewritten reference `127.0.0.1:<port>/<image>`.
 - **`--remove` restores** each backup to its path; keeps a file the operator took over (the
   marker line removed), together with its backup; removes a directory only if it created it and
   it is still an empty real directory, never an operator's link or file that replaced it; deletes

@@ -152,8 +152,10 @@ type daemonFile struct {
 // prepended to registry-mirrors, the bridge addresses appended to
 // insecure-registries, an entry already there not again. Without
 // /etc/docker, or with a daemon.json that is not a plain JSON object file
-// (readDaemon), nothing changes (with a warning). Only the strings actually
-// added and the keys created are recorded. Errors come back as ExitErrors
+// (readDaemon), nothing changes (with a warning), and the state records no
+// --docker source, so the setup status reads outdated rather than current
+// until a run can configure Docker. Only the strings actually added and the
+// keys created are recorded. Errors come back as ExitErrors
 // naming what failed (the state, the backup or daemon.json).
 func (s *setup) applyDocker(st *state, f flags) error {
 	if s.keptDocker != nil {
@@ -166,11 +168,13 @@ func (s *setup) applyDocker(st *state, f flags) error {
 	}
 	if fi, err := os.Stat(s.abs(dockerDir)); err != nil || !fi.IsDir() {
 		s.say(msgPrefix + "Docker not installed (no /etc/docker); daemon.json not changed")
+		st.Docker = ""
 		return nil
 	}
 	df, ok := s.readDaemon()
 	if !ok {
 		s.say(msgDaemonNotPlain)
+		st.Docker = ""
 		return nil
 	}
 	d := &dockerState{Created: df.fi == nil}
@@ -419,6 +423,10 @@ func (s *setup) createFile(hostPath, content string, mode os.FileMode) error {
 	return os.Rename(name, dst)
 }
 
+// errDaemonNotPlain: daemon.json is no longer a plain JSON object file
+// when a restore wants to take the mirror's entries out of it.
+var errDaemonNotPlain = errors.New(daemonJSONPath + " is not a plain JSON object file; the mirror entries in it stay recorded until it is repaired")
+
 // restoreDocker undoes st.DockerFile and clears it: the added strings go
 // from their keys (stripDocker), then the backup (dropBackup: kept when no
 // added string was found and the file differs from it). A missing file is
@@ -449,6 +457,8 @@ func (s *setup) restoreDocker(st *state) error {
 
 // stripDocker removes the added strings from daemon.json (fi), keeping
 // every other key's raw value, and reports whether there was any. A file
+// that is no longer a plain JSON object is errDaemonNotPlain: nothing is
+// changed and the record stays. A file
 // mirror-setup created goes when nothing else is left in it, also when the
 // operator already took the entries out.
 func (s *setup) stripDocker(d dockerState, fi os.FileInfo) (bool, error) {
@@ -458,8 +468,10 @@ func (s *setup) stripDocker(d dockerState, fi os.FileInfo) (bool, error) {
 	}
 	obj, ok := parseDaemonObject(raw)
 	if !ok {
-		s.say(msgDaemonNotPlain)
-		return false, nil
+		// Our entries may still be in it: keep the record (the caller keeps
+		// it on an error), so a run after the operator repaired the file
+		// removes them.
+		return false, errDaemonNotPlain
 	}
 	m := removeEntries(obj, keyMirrors, d.AddedMirrors, slices.Contains(d.CreatedKeys, keyMirrors))
 	i := removeEntries(obj, keyInsecure, d.AddedInsecure, slices.Contains(d.CreatedKeys, keyInsecure))

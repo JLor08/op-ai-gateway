@@ -4,6 +4,7 @@
 package mirrorsetup
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -395,11 +396,15 @@ func TestDockerBadFileLeftAlone(t *testing.T) {
 	})
 }
 
-// badFileChecks: the warning, no restart message, no docker_file record.
+// badFileChecks: the warning, no restart message, no docker_file record,
+// and no --docker source recorded (the setup status reads outdated).
 func badFileChecks(t *testing.T, o Options, out string) {
 	t.Helper()
 	if !strings.Contains(out, dockerBadFileMsg) {
 		t.Fatalf("output %q lacks the warning", out)
+	}
+	if st := readState(t, o); st["docker"] != nil || st["oci"] == nil {
+		t.Fatalf("state = %v, want the oci ports and no docker source", st)
 	}
 	if strings.Contains(out, "restart the Docker daemon") {
 		t.Fatalf("output %q asks for a restart", out)
@@ -417,10 +422,41 @@ func TestDockerNotInstalled(t *testing.T) {
 		t.Fatalf("output %q lacks the warning", out)
 	}
 	absent(t, rooted(o, "/etc/docker"))
+	// No --docker source is recorded: Docker was not configured, so the
+	// setup status must not read current.
 	st := readState(t, o)
-	if st["docker_file"] != nil || st["docker"] != "dockerhub" || st["version"] != float64(3) {
+	if st["docker_file"] != nil || st["docker"] != nil || st["oci"] == nil || st["version"] != float64(3) {
 		t.Fatalf("state = %v", st)
 	}
+}
+
+// TestDockerRestoreKeepsRecordOfUnparsableFile: when daemon.json is no
+// longer a JSON object at restore time (an operator mid-edit), --remove
+// fails and keeps the docker_file record, so a run after the repair takes
+// the mirror's entries out.
+func TestDockerRestoreKeepsRecordOfUnparsableFile(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, daemonJSONPath), []byte(daemonWithMirror), 0o644)
+	mustRun(t, o, "--oci", ociArg, "--docker", "dockerhub")
+	configured := string(readFile(t, rooted(o, daemonJSONPath)))
+	broken := strings.TrimSuffix(strings.TrimSpace(configured), "}")
+	writeFile(t, rooted(o, daemonJSONPath), []byte(broken), 0o644)
+	var out bytes.Buffer
+	if err := Run(o, []string{"--remove"}, &out); err == nil {
+		t.Fatalf("--remove succeeded on an unparsable daemon.json: %s", out.String())
+	}
+	if got := string(readFile(t, rooted(o, daemonJSONPath))); got != broken {
+		t.Fatalf("daemon.json = %q, want untouched", got)
+	}
+	if d := dockerFileState(t, o); d == nil {
+		t.Fatal("the docker_file record was dropped")
+	}
+	writeFile(t, rooted(o, daemonJSONPath), []byte(configured), 0o644)
+	mustRun(t, o, "--remove")
+	if got := string(readFile(t, rooted(o, daemonJSONPath))); got != daemonWithMirror {
+		t.Fatalf("daemon.json = %q, want the original", got)
+	}
+	absent(t, rooted(o, statePath))
 }
 
 // TestOCIRecordedWithoutDocker: --oci alone is recorded (version 3) and
