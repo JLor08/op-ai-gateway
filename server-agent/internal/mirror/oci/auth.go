@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-// Package oci is the OCI registry source type of the storage mirror. This
-// file is the upstream authentication: the registry's Bearer challenge, the
-// restriction of the token realm to the source's own hosts, and a bounded
-// cache of pull tokens.
+// This file is the upstream authentication of the oci source type: the
+// registry's Bearer challenge, the restriction of the token realm to the
+// source's own hosts, and a bounded cache of pull tokens.
+
 package oci
 
 import (

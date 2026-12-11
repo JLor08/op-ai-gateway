@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/files"
+	"op-ai-server-agent/internal/mirror/oci"
 	"op-ai-server-agent/internal/mirror/pypi"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/sample"
@@ -1129,5 +1130,123 @@ func TestCacheEntryDeleteRunsOncePerID(t *testing.T) {
 	}
 	if _, ok := e.s.st.Lookup("pypi", wheelPath("1.0")); !ok {
 		t.Fatal("a repeated id ran again")
+	}
+}
+
+// ociRegistry is an anonymous registry behind the holder's fetcher: one tag
+// manifest (with its digest), the same manifest by digest, and one blob.
+type ociRegistry struct {
+	manifest, blob []byte
+	mu             sync.Mutex
+	n              int
+}
+
+func (u *ociRegistry) RoundTrip(r *http.Request) (*http.Response, error) {
+	u.mu.Lock()
+	u.n++
+	u.mu.Unlock()
+	md, bd := "sha256:"+hexSum(u.manifest), "sha256:"+hexSum(u.blob)
+	resp := &http.Response{Request: r, Header: http.Header{}, StatusCode: http.StatusNotFound, Body: http.NoBody}
+	set := func(b []byte, ctype string) {
+		resp.StatusCode, resp.Body, resp.ContentLength = 200, io.NopCloser(bytes.NewReader(b)), int64(len(b))
+		resp.Header.Set("Content-Type", ctype)
+	}
+	switch r.URL.Path {
+	case "/v2/library/ubuntu/manifests/24.04", "/v2/library/ubuntu/manifests/" + md:
+		set(u.manifest, "application/vnd.oci.image.index.v1+json")
+		resp.Header.Set("Docker-Content-Digest", md)
+	case "/v2/library/ubuntu/blobs/" + bd:
+		set(u.blob, "application/octet-stream")
+	}
+	return resp, nil
+}
+
+func ociSpec() transfer.MirrorSourceSpec {
+	return transfer.MirrorSourceSpec{
+		Name: "hub", Type: "oci",
+		Config:        map[string]string{oci.BaseURLField: "https://registry.example.org", oci.LibraryPrefixField: "true"},
+		RedirectHosts: []string{},
+	}
+}
+
+// newOCIHolder is a holder service that stored the tag 24.04 of ubuntu
+// (meta), its digest copy and the blob from reg, through its own adapter.
+// The fill's peer key is a storage key there.
+func newOCIHolder(t *testing.T, reg *ociRegistry) *svcEnv {
+	t.Helper()
+	holder := newSvc(t, func(o *Options) {
+		o.Adapters = []mirror.Adapter{oci.New()}
+		o.upstream = reg
+	})
+	holder.s.Apply(docOf(&transfer.MirrorServeSection{
+		Internet: true, Retention: transfer.MirrorRetention{Mode: "keep"},
+		Sources: []transfer.MirrorSourceSpec{ociSpec()},
+		Keys:    []transfer.MirrorKeyGrant{grant(aiKey, "ai", "hub"), grant(peerSecret, "storage", "hub")},
+		PeerKey: "the-holders-own-peer-key",
+	}))
+	for _, p := range []string{"hub/v2/ubuntu/manifests/24.04", "hub/v2/ubuntu/blobs/sha256:" + hexSum(reg.blob)} {
+		if a := holder.get(t, p, aiKey); a.status != http.StatusOK {
+			t.Fatalf("holder %s: %d %s", p, a.status, a.body)
+		}
+	}
+	return holder
+}
+
+// ociFillSection is an offline serving section for the "hub" source with
+// one fill of paths from holder (plain HTTP).
+func ociFillSection(t *testing.T, holder *httptest.Server, paths ...string) *transfer.MirrorServeSection {
+	t.Helper()
+	host, port, err := net.SplitHostPort(holder.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := strconv.Atoi(port)
+	return &transfer.MirrorServeSection{
+		Retention: transfer.MirrorRetention{Mode: "keep"},
+		Sources:   []transfer.MirrorSourceSpec{ociSpec()},
+		Keys:      []transfer.MirrorKeyGrant{grant(aiKey, "ai", "hub")},
+		PeerKey:   peerSecret,
+		Fills: []transfer.MirrorFill{{
+			RunID: "run-oci", Source: "hub",
+			Holder: transfer.MirrorEndpoint{ServerID: "holder-1", Host: host, Port: p},
+			Paths:  paths,
+		}},
+	}
+}
+
+// TestFillOCITagAndBlobs: a holder service stores a tag (meta), its digest
+// copy and a blob from the registry; a fill of those three paths on a
+// second, offline service takes all three from the holder, the blob and the
+// digest copy verified against their digests, and then serves them with
+// the same Docker-Content-Digest.
+func TestFillOCITagAndBlobs(t *testing.T) {
+	reg := &ociRegistry{manifest: []byte(`{"schemaVersion":2,"manifests":[]}`), blob: []byte("layer bytes")}
+	md, bd := "sha256:"+hexSum(reg.manifest), "sha256:"+hexSum(reg.blob)
+	holder := newOCIHolder(t, reg)
+	tagKey, digestKey, blobKey := oci.ManifestKey("library/ubuntu", "24.04"), oci.ManifestKey("library/ubuntu", md), oci.BlobKey("library/ubuntu", bd)
+	e := newSvc(t, func(o *Options) { o.Adapters = []mirror.Adapter{oci.New()} })
+	e.s.Apply(docOf(ociFillSection(t, holder.srv, tagKey, digestKey, blobKey)))
+	r := waitReport(t, e.s, fillDone("run-oci"))
+	if f := fillOf(r, "run-oci"); f.State != "done" || f.Done != 3 || f.Failed != 0 {
+		t.Fatalf("fill result %+v", f)
+	}
+	tag, ok := e.s.st.Lookup("hub", tagKey)
+	if !ok || tag.Kind != store.KindMeta || tag.SHA256 != hexSum(reg.manifest) || tag.Meta[mirror.MetaContentType] != "application/vnd.oci.image.index.v1+json" {
+		t.Fatalf("tag entry %+v %v", tag, ok)
+	}
+	for k, want := range map[string]string{digestKey: hexSum(reg.manifest), blobKey: hexSum(reg.blob)} {
+		ent, ok := e.s.st.Lookup("hub", k)
+		if !ok || ent.Kind != store.KindArtifact || ent.Unverified || ent.SHA256 != want || ent.Origin != store.OriginPrefill {
+			t.Fatalf("entry %s: %+v %v", k, ent, ok)
+		}
+	}
+	if n := e.up.total(); n != 0 {
+		t.Fatalf("the filling server asked the upstream %d times", n)
+	}
+	for path, digest := range map[string]string{"manifests/24.04": md, "manifests/" + md: md, "blobs/" + bd: bd} {
+		a := e.get(t, "hub/v2/ubuntu/"+path, aiKey)
+		if a.status != http.StatusOK || a.header.Get("Docker-Content-Digest") != digest {
+			t.Fatalf("filled %s: %d %v", path, a.status, a.header)
+		}
 	}
 }
