@@ -329,7 +329,7 @@ func (h *handler) serveBlob(w http.ResponseWriter, r *http.Request, name, digest
 	var s mirror.Stream
 	err := h.withAuth(r.Context(), name, "", func(env mirror.Env) error {
 		var err error
-		s, err = env.Cache.ArtifactChecked(r.Context(), env.Source, key, upstream, mirror.Check{SHA256: digest[len("sha256:"):]}, env.Origin)
+		s, err = env.Cache.ArtifactChecked(r.Context(), env.Source, key, upstream, mirror.Check{SHA256: digest[len(digestPrefix):]}, env.Origin)
 		return err
 	})
 	if err != nil {

@@ -130,32 +130,9 @@ func (c *Client) overlayOCIStatusLocked(rows []sample.MirrorSourceStatus) []samp
 // valid, on the bridge address; everything else is closed (a source that
 // left the document, a changed port).
 func (c *Client) reconcileOCILocked(listen bool, bridge netip.Prefix) {
-	wanted := map[string]ociWant{}
-	if listen {
-		for _, w := range c.ociWant {
-			if w.Valid {
-				wanted[w.Name] = w
-			}
-		}
-	}
-	for name, b := range c.oci {
-		if _, ok := wanted[name]; !ok {
-			b.closeAll()
-			c.forgetBindFailedLocked(b.port)
-			delete(c.oci, name)
-		}
-	}
-	// Every listener whose port moved is closed before any is bound, so two
-	// sources that swap ports both bind in this pass (the map's order is
-	// random) instead of one waiting for the next tick.
-	for name, w := range wanted {
-		if b := c.oci[name]; b != nil && b.port != w.Port {
-			b.closeAll()
-			b.lo, b.br = nil, nil
-			c.forgetBindFailedLocked(b.port)
-			b.port = w.Port
-		}
-	}
+	wanted := c.wantedOCI(listen)
+	c.closeGoneOCILocked(wanted)
+	c.closeMovedOCILocked(wanted)
 	for name, w := range wanted {
 		b := c.oci[name]
 		if b == nil {
@@ -166,6 +143,45 @@ func (c *Client) reconcileOCILocked(listen bool, bridge netip.Prefix) {
 			c.oci[name] = b
 		}
 		c.ensureOCILocked(b, name, bridge)
+	}
+}
+
+// wantedOCI is the valid ociWant set by source name; empty unless listen.
+func (c *Client) wantedOCI(listen bool) map[string]ociWant {
+	wanted := map[string]ociWant{}
+	if !listen {
+		return wanted
+	}
+	for _, w := range c.ociWant {
+		if w.Valid {
+			wanted[w.Name] = w
+		}
+	}
+	return wanted
+}
+
+// closeGoneOCILocked closes and forgets every source that is no longer wanted.
+func (c *Client) closeGoneOCILocked(wanted map[string]ociWant) {
+	for name, b := range c.oci {
+		if _, ok := wanted[name]; !ok {
+			b.closeAll()
+			c.forgetBindFailedLocked(b.port)
+			delete(c.oci, name)
+		}
+	}
+}
+
+// closeMovedOCILocked closes every listener whose port moved, before any is
+// bound, so two sources that swap ports both bind in this pass (the map's
+// order is random) instead of one waiting for the next tick.
+func (c *Client) closeMovedOCILocked(wanted map[string]ociWant) {
+	for name, w := range wanted {
+		if b := c.oci[name]; b != nil && b.port != w.Port {
+			b.closeAll()
+			b.lo, b.br = nil, nil
+			c.forgetBindFailedLocked(b.port)
+			b.port = w.Port
+		}
 	}
 }
 

@@ -19,6 +19,9 @@ import (
 	"strings"
 )
 
+// digestPrefix is the algorithm prefix of every OCI digest this package handles.
+const digestPrefix = "sha256:"
+
 // upstreamAccept is the Accept of every manifest request to the registry.
 var upstreamAccept = strings.Join(ManifestMediaTypes, ", ")
 
@@ -50,7 +53,7 @@ func (h *handler) serveTag(w http.ResponseWriter, r *http.Request, name, tag str
 	}
 	// The digest of a tag is that of its body, stored unchanged, so a copy
 	// a peer fill took serves the same Docker-Content-Digest.
-	serveManifest(w, r, e.Meta[mirror.MetaContentType], "sha256:"+e.SHA256, body)
+	serveManifest(w, r, e.Meta[mirror.MetaContentType], digestPrefix+e.SHA256, body)
 }
 
 // staleTag reads the stored copy of a tag at any age, without a request
@@ -77,7 +80,7 @@ func (h *handler) tagTransform(name string) func([]byte, *http.Response) ([]byte
 		meta := map[string]string{mirror.MetaContentType: mt}
 		// The digest copy is content-addressed: one already stored is this
 		// body (Held touches it for retention, as the tag is in use).
-		digestKey := ManifestKey(name, "sha256:"+sum)
+		digestKey := ManifestKey(name, digestPrefix+sum)
 		if _, held := h.env.Held(digestKey); !held {
 			if _, err := h.env.PutArtifact(digestKey, body, sum, meta); err != nil {
 				return nil, nil, err
@@ -101,7 +104,7 @@ func checkManifest(body []byte, resp *http.Response) (mt, sum string, err error)
 	}
 	s := sha256.Sum256(body)
 	sum = hex.EncodeToString(s[:])
-	if d := resp.Header.Get(headerDigest); d != "" && d != "sha256:"+sum {
+	if d := resp.Header.Get(headerDigest); d != "" && d != digestPrefix+sum {
 		return "", "", store.ErrIntegrity
 	}
 	return mt, sum, nil
@@ -149,7 +152,7 @@ func (h *handler) serveDigestManifest(w http.ResponseWriter, r *http.Request, na
 // is removed and is an ErrUpstream.
 func (h *handler) readDigestManifest(ctx context.Context, name, key, upstream, digest string) (string, []byte, error) {
 	env := h.registryEnv(ctx, name, upstreamAccept, "")
-	chk := mirror.Check{SHA256: digest[len("sha256:"):], MaxSize: maxManifestBytes}
+	chk := mirror.Check{SHA256: digest[len(digestPrefix):], MaxSize: maxManifestBytes}
 	s, err := env.Cache.ArtifactChecked(ctx, env.Source, key, upstream, chk, env.Origin)
 	if err != nil {
 		return "", nil, err
@@ -190,7 +193,7 @@ func (h *handler) fetchDigestManifest(ctx context.Context, env mirror.Env, key, 
 	if err != nil {
 		return "", nil, err
 	}
-	if "sha256:"+sum != digest {
+	if digestPrefix+sum != digest {
 		return "", nil, store.ErrIntegrity
 	}
 	if _, err := h.env.PutArtifact(key, body, sum, map[string]string{mirror.MetaContentType: mt}); err != nil {
