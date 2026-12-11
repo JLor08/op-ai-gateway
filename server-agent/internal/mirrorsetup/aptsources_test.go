@@ -5,6 +5,7 @@ package mirrorsetup
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -108,6 +109,9 @@ func TestParseOneLineOptions(t *testing.T) {
 			t.Fatalf("%q: entries = %+v, want 1", c.line, got)
 		}
 		e := got[0]
+		if wantTrusted := strings.Contains(c.line, "trusted=yes"); (e.Trusted == "yes") != wantTrusted {
+			t.Errorf("%q: Trusted = %q", c.line, e.Trusted)
+		}
 		if e.Deb822 || e.Index != 0 || e.Archs != c.archs || e.SignedBy != c.signedBy || !slices.Equal(e.URIs, []string{c.uri}) ||
 			!slices.Equal(e.Suites, []string{c.suite}) || !slices.Equal(e.Components, c.components) {
 			t.Errorf("%q: entry = %+v", c.line, e)
@@ -154,6 +158,17 @@ func TestSameAptURL(t *testing.T) {
 	for _, c := range cases {
 		if got := sameAptURL(c.a, c.b); got != c.want {
 			t.Errorf("sameAptURL(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+func TestAptReadsName(t *testing.T) {
+	for name, want := range map[string]bool{
+		"ubuntu.sources": true, "pgdg_16-x.list": true, "a.b.list": true,
+		"my repo.list": false, "x~.list": false, "x.list.dpkg-old": false, "x.conf": false, "ümlaut.list": false,
+	} {
+		if got := aptReadsName(name); got != want {
+			t.Errorf("aptReadsName(%q) = %v, want %v", name, got, want)
 		}
 	}
 }

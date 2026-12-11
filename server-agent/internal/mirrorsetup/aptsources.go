@@ -41,6 +41,10 @@ type aptEntry struct {
 	SignedBy string
 	// Archs are the architectures, space-separated.
 	Archs string
+	// Trusted is the entry's Trusted value (deb822 Trusted:, one-line
+	// trusted=), "" without one: an unsigned repository needs it on the
+	// mirror's twin too.
+	Trusted string
 	// HasEnabled is set when the stanza has its own Enabled field.
 	HasEnabled bool
 }
@@ -55,8 +59,9 @@ type aptFile struct {
 }
 
 // readAptSources reads /etc/apt/sources.list and the *.list and *.sources
-// files of /etc/apt/sources.list.d (in name order, without mirror-setup's
-// own file). A file that cannot be read is skipped with a warning.
+// files of /etc/apt/sources.list.d that apt reads (aptReadsName; in name
+// order, without mirror-setup's own file). A file that cannot be read is
+// skipped with a warning.
 func (s *setup) readAptSources() []aptFile {
 	paths := []string{aptSourcesListPath}
 	entries, err := os.ReadDir(s.abs(aptSourcesDir))
@@ -65,7 +70,7 @@ func (s *setup) readAptSources() []aptFile {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if name != path.Base(aptSourcesPath) && (strings.HasSuffix(name, listSuffix) || strings.HasSuffix(name, sourcesSuffix)) {
+		if name != path.Base(aptSourcesPath) && aptReadsName(name) {
 			paths = append(paths, aptSourcesDir+"/"+name)
 		}
 	}
@@ -76,6 +81,21 @@ func (s *setup) readAptSources() []aptFile {
 		}
 	}
 	return files
+}
+
+// aptReadsName reports whether apt reads the sources.list.d file name: a
+// .list or .sources name of letters, digits, "_", "-" and "." only (apt
+// ignores the others, so an entry in them is never in use).
+func aptReadsName(name string) bool {
+	if !strings.HasSuffix(name, listSuffix) && !strings.HasSuffix(name, sourcesSuffix) {
+		return false
+	}
+	for _, c := range []byte(name) {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
 }
 
 // readAptFile reads one sources file, following a symlink; only a regular
@@ -145,7 +165,8 @@ func parseSources(name string, content []byte) []aptEntry {
 
 // parseOneLine parses `deb [opts] uri suite [components…]`. A comment runs
 // from "#" to the end of the line (apt's rule). The options may have spaces
-// inside the brackets; arch= and signed-by= are read, others skipped.
+// inside the brackets; arch=, signed-by= and trusted= are read, others
+// skipped.
 func parseOneLine(t string) (aptEntry, bool) {
 	if i := strings.IndexByte(t, '#'); i >= 0 {
 		t = t[:i]
@@ -171,7 +192,8 @@ func parseOneLine(t string) (aptEntry, bool) {
 	return e, true
 }
 
-// setOptions reads the options of a one-line entry; an option without "="
+// setOptions reads the options of a one-line entry (arch=, signed-by=,
+// trusted=); an option without "="
 // makes the line malformed.
 func (e *aptEntry) setOptions(opts string) bool {
 	for _, o := range strings.Fields(opts) {
@@ -184,6 +206,8 @@ func (e *aptEntry) setOptions(opts string) bool {
 			e.Archs = strings.Join(strings.Split(v, ","), " ")
 		case "signed-by":
 			e.SignedBy = v
+		case "trusted":
+			e.Trusted = v
 		}
 	}
 	return true
@@ -314,6 +338,7 @@ func deb822Entry(fields map[string]*field) (aptEntry, bool) {
 	e := aptEntry{
 		URIs: uris, Suites: suites, Components: fields["components"].words(),
 		Archs: strings.Join(fields["architectures"].words(), " "), HasEnabled: enabled != nil,
+		Trusted: strings.Join(fields["trusted"].words(), " "),
 	}
 	if sb := fields["signed-by"]; sb != nil {
 		e.SignedBy = sb.verbatim()

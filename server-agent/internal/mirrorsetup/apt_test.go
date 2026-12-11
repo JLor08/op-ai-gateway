@@ -6,6 +6,7 @@ package mirrorsetup
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"os"
@@ -44,6 +45,13 @@ const (
 	securityStanza = "Types: deb\nURIs: http://127.0.0.1:7480/ubuntu-security/\nSuites: noble-security\n" +
 		"Components: main restricted universe multiverse\nSigned-By: " + ubuntuKeyring + "\n"
 )
+
+// exclusiveUbuntuSources is ubuntuSources with both stanzas disabled by
+// --exclusive.
+func exclusiveUbuntuSources() string {
+	pair := stanzaMarker + "\nEnabled: no\n"
+	return strings.Replace(ubuntuSources, ubuntuKeyring+"\n\n", ubuntuKeyring+"\n"+pair+"\n", 1) + pair
+}
 
 // snapshot reads the files at the host paths.
 func snapshot(t *testing.T, o Options, paths ...string) map[string]string {
@@ -109,9 +117,7 @@ func TestAptExclusiveAndRestore(t *testing.T) {
 	if got, want := string(readFile(t, rooted(o, aptSourcesListPath))), "# main archive\n"+disabledMarker+"deb http://archive.ubuntu.com/ubuntu noble main\n"; got != want {
 		t.Fatalf("sources.list = %q, want %q", got, want)
 	}
-	pair := stanzaMarker + "\nEnabled: no\n"
-	disabled := strings.Replace(ubuntuSources, ubuntuKeyring+"\n\n", ubuntuKeyring+"\n"+pair+"\n", 1) + pair
-	if got := string(readFile(t, rooted(o, ubuntuSourcesPath))); got != disabled {
+	if got, disabled := string(readFile(t, rooted(o, ubuntuSourcesPath))), exclusiveUbuntuSources(); got != disabled {
 		t.Fatalf("ubuntu.sources =\n%s\nwant\n%s", got, disabled)
 	}
 	if got := strings.TrimSpace(string(readFile(t, rooted(o, statePath)))); got != goldenAptState {
@@ -441,5 +447,166 @@ func TestReadStateRefusesForeignAptPaths(t *testing.T) {
 		if got := readFile(t, rooted(o, "/etc/shadow")); !bytes.Equal(got, []byte("s\n")) {
 			t.Fatalf("%v: /etc/shadow touched", d)
 		}
+	}
+}
+
+// TestAptExclusiveMixedURIStanza: a stanza is disabled only when every one
+// of its URIs is mirrored by an --apt source; one naming a URI no source
+// mirrors stays enabled (with a warning), its twin is still written.
+func TestAptExclusiveMixedURIStanza(t *testing.T) {
+	const both = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/ http://security.ubuntu.com/ubuntu/\nSuites: noble\nComponents: main\n"
+	t.Run("all covered", func(t *testing.T) {
+		o := testOptions(t)
+		writeFile(t, rooted(o, ubuntuSourcesPath), []byte(both), 0o644)
+		mustRun(t, o, "--apt", ubuntuArgs, "--exclusive")
+		if got, want := string(readFile(t, rooted(o, ubuntuSourcesPath))), both+stanzaMarker+"\nEnabled: no\n"; got != want {
+			t.Fatalf("ubuntu.sources = %q, want %q", got, want)
+		}
+		mustRun(t, o, "--remove")
+		if got := string(readFile(t, rooted(o, ubuntuSourcesPath))); got != both {
+			t.Fatalf("ubuntu.sources = %q, want the original", got)
+		}
+	})
+	t.Run("one URI not mirrored", func(t *testing.T) {
+		o := testOptions(t)
+		mixed := "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/ http://repo.example.org/ubuntu/\nSuites: noble\nComponents: main\n"
+		writeFile(t, rooted(o, ubuntuSourcesPath), []byte(mixed), 0o644)
+		out := mustRun(t, o, "--apt", ubuntuArgs, "--exclusive")
+		if got := string(readFile(t, rooted(o, ubuntuSourcesPath))); got != mixed {
+			t.Fatalf("ubuntu.sources = %q, want unchanged", got)
+		}
+		if want := "mirror-setup: " + ubuntuSourcesPath + ": a matched entry also names URIs no --apt source mirrors; not disabled"; !strings.Contains(out, want) {
+			t.Fatalf("output %q lacks %q", out, want)
+		}
+		if strings.Contains(out, "repo.example.org") {
+			t.Fatalf("output %q names a URL", out)
+		}
+		want := mirrorSources("Types: deb\nURIs: http://127.0.0.1:7480/ubuntu/\nSuites: noble\nComponents: main\n")
+		if got := string(readFile(t, rooted(o, aptSourcesPath))); got != want {
+			t.Fatalf("op-ai-mirror.sources =\n%s\nwant\n%s", got, want)
+		}
+		absent(t, rooted(o, "/etc/op-ai-mirror/backup/ubuntu.sources"))
+	})
+}
+
+// TestAptFailureMidSetupRestores: a run that fails after the first original
+// was disabled (the journal write of the second fails) leaves a state from
+// which --remove restores every file byte for byte.
+func TestAptFailureMidSetupRestores(t *testing.T) {
+	o := testOptions(t)
+	list := "deb http://archive.ubuntu.com/ubuntu noble main\n"
+	writeFile(t, rooted(o, aptSourcesListPath), []byte(list), 0o644)
+	writeFile(t, rooted(o, ubuntuSourcesPath), []byte(ubuntuSources), 0o644)
+	journal := 0
+	testHookWriteState = func(final bool) error {
+		if final {
+			return nil
+		}
+		// 1: op-ai-mirror.sources, 2: sources.list, 3: ubuntu.sources.
+		if journal++; journal == 3 {
+			return errors.New("injected journal failure")
+		}
+		return nil
+	}
+	defer func() { testHookWriteState = nil }()
+	if err := Run(o, []string{"--apt", ubuntuArgs, "--exclusive"}, io.Discard); err == nil {
+		t.Fatal("Run succeeded, want the injected failure")
+	}
+	testHookWriteState = nil
+	if got := string(readFile(t, rooted(o, aptSourcesListPath))); got != disabledMarker+list {
+		t.Fatalf("sources.list = %q, want disabled before the failure", got)
+	}
+	if got := string(readFile(t, rooted(o, ubuntuSourcesPath))); got != ubuntuSources {
+		t.Fatal("ubuntu.sources changed though its journal write failed")
+	}
+	mustRun(t, o, "--remove")
+	sameFiles(t, o, map[string]string{aptSourcesListPath: list, ubuntuSourcesPath: ubuntuSources})
+	absent(t, rooted(o, aptSourcesPath))
+	absent(t, rooted(o, "/etc/op-ai-mirror/backup/sources.list"))
+	absent(t, rooted(o, statePath))
+}
+
+// TestAptFileChangedWhileEdited: a file that changes after it was read is
+// not edited; its backup and journal entry go again, and --remove leaves
+// the operator's change in place.
+func TestAptFileChangedWhileEdited(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, ubuntuSourcesPath), []byte(ubuntuSources), 0o644)
+	changed := ubuntuSources + "# edited meanwhile\n"
+	journal := 0
+	testHookWriteState = func(final bool) error {
+		// The second journal write is the one of ubuntu.sources, after it
+		// was read for matching.
+		if journal++; !final && journal == 2 {
+			writeFile(t, rooted(o, ubuntuSourcesPath), []byte(changed), 0o644)
+		}
+		return nil
+	}
+	defer func() { testHookWriteState = nil }()
+	out := mustRun(t, o, "--apt", ubuntuArgs, "--exclusive")
+	testHookWriteState = nil
+	if want := "mirror-setup: " + ubuntuSourcesPath + ": changed while mirror-setup was editing it; its matched entries are not disabled"; !strings.Contains(out, want) {
+		t.Fatalf("output %q lacks %q", out, want)
+	}
+	if got := string(readFile(t, rooted(o, ubuntuSourcesPath))); got != changed {
+		t.Fatalf("ubuntu.sources = %q, want the operator's change", got)
+	}
+	absent(t, rooted(o, "/etc/op-ai-mirror/backup/ubuntu.sources"))
+	if apt, _ := readState(t, o)["apt"].(map[string]any); apt["disabled"] != nil {
+		t.Fatalf("state records disabled files: %v", apt)
+	}
+	mustRun(t, o, "--remove")
+	if got := string(readFile(t, rooted(o, ubuntuSourcesPath))); got != changed {
+		t.Fatalf("ubuntu.sources = %q after --remove", got)
+	}
+}
+
+// TestCreateRootOnlyRemovesAPartialFile: a failed backup write leaves no
+// partial backup behind.
+func TestCreateRootOnlyRemovesAPartialFile(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "backup")
+	err := createRootOnly(dst, func(f *os.File) error {
+		_, _ = f.WriteString("half")
+		return errors.New("injected copy failure")
+	})
+	if err == nil {
+		t.Fatal("createRootOnly succeeded")
+	}
+	absent(t, dst)
+	if err := writeNewFile(dst, []byte("whole")); err != nil || string(readFile(t, dst)) != "whole" {
+		t.Fatalf("writeNewFile: %v", err)
+	}
+	if err := writeNewFile(dst, []byte("again")); err == nil || string(readFile(t, dst)) != "whole" {
+		t.Fatalf("writeNewFile replaced an existing file (err %v)", err)
+	}
+}
+
+func TestAptTrustedCopied(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, aptSourcesListPath), []byte("deb [trusted=yes] http://repo.example.org/debian bookworm main\n"), 0o644)
+	writeFile(t, rooted(o, "/etc/apt/sources.list.d/internal.sources"),
+		[]byte("Types: deb\nURIs: http://repo.example.org/debian\nSuites: bookworm-updates\nComponents: main\nTrusted: yes\n"), 0o644)
+	mustRun(t, o, "--apt", "internal=http://repo.example.org/debian/")
+	want := mirrorSources(
+		"Types: deb\nURIs: http://127.0.0.1:7480/internal/\nSuites: bookworm\nComponents: main\nTrusted: yes\n",
+		"Types: deb\nURIs: http://127.0.0.1:7480/internal/\nSuites: bookworm-updates\nComponents: main\nTrusted: yes\n")
+	if got := string(readFile(t, rooted(o, aptSourcesPath))); got != want {
+		t.Fatalf("op-ai-mirror.sources =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestAptIgnoresNamesAptIgnores: a sources.list.d file apt does not read
+// (a name outside its characters) is neither matched nor edited.
+func TestAptIgnoresNamesAptIgnores(t *testing.T) {
+	o := testOptions(t)
+	p := rooted(o, "/etc/apt/sources.list.d/my repo.list")
+	writeFile(t, p, []byte("deb http://archive.ubuntu.com/ubuntu noble main\n"), 0o644)
+	out := mustRun(t, o, "--apt", ubuntuArchiveArg, "--exclusive")
+	if !strings.Contains(out, "apt source ubuntu: no matching entry") {
+		t.Fatalf("output %q: the ignored file was matched", out)
+	}
+	absent(t, rooted(o, aptSourcesPath))
+	if got := string(readFile(t, p)); got != "deb http://archive.ubuntu.com/ubuntu noble main\n" {
+		t.Fatalf("ignored file changed: %q", got)
 	}
 }

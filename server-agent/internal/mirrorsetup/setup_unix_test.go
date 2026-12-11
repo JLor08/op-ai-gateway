@@ -223,13 +223,14 @@ func TestAptExclusiveKeepsOwnerAndMode(t *testing.T) {
 	o := testOptions(t)
 	p := rooted(o, ubuntuSourcesPath)
 	writeFile(t, p, []byte(ubuntuSources), 0o640)
+	// writeFile's mode is masked by the umask; set it exactly.
 	if err := os.Chmod(p, 0o640); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chown(p, 0, admGID); err != nil {
 		t.Fatal(err)
 	}
-	check := func(when string, want string) {
+	check := func(when, want string) {
 		t.Helper()
 		fi, err := os.Stat(p)
 		if err != nil {
@@ -241,12 +242,12 @@ func TestAptExclusiveKeepsOwnerAndMode(t *testing.T) {
 		if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != admGID {
 			t.Errorf("%s: owner = %d:%d, want 0:%d", when, st.Uid, st.Gid, admGID)
 		}
-		if got := string(readFile(t, p)); (got == ubuntuSources) != (want == ubuntuSources) {
-			t.Errorf("%s: content = %q", when, got)
+		if got := string(readFile(t, p)); got != want {
+			t.Errorf("%s: content =\n%s\nwant\n%s", when, got, want)
 		}
 	}
 	mustRun(t, o, "--apt", ubuntuArgs, "--exclusive")
-	check("after --exclusive", "edited")
+	check("after --exclusive", exclusiveUbuntuSources())
 	mustRun(t, o, "--remove")
 	check("after --remove", ubuntuSources)
 }

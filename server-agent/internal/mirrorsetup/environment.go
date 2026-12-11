@@ -177,26 +177,41 @@ func (s *setup) readEnvironment(dst string) (fi os.FileInfo, old []byte, ok bool
 	return fi, old, err == nil, err
 }
 
-// copyFile copies src to a new root-only file dst.
+// copyFile copies src to a new root-only file dst. A failed copy removes
+// dst again: a partial backup would later be kept as "the earlier file".
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+	return createRootOnly(dst, func(out *os.File) error {
+		_, err := io.Copy(out, in)
+		return err
+	})
+}
+
+// writeNewFile writes content to a new root-only file dst, removed again
+// when the write fails.
+func writeNewFile(dst string, content []byte) error {
+	return createRootOnly(dst, func(out *os.File) error {
+		_, err := out.Write(content)
+		return err
+	})
+}
+
+// createRootOnly creates dst (0600, never replacing a file there), fills it
+// with fill and fsyncs it; on any failure the file it created goes again.
+func createRootOnly(dst string, fill func(*os.File) error) error {
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
+	if err := errors.Join(fill(out), out.Sync(), out.Close()); err != nil {
+		_ = os.Remove(dst)
 		return err
 	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
+	return nil
 }
 
 // replaceEnvironment atomically replaces /etc/environment with content,
@@ -204,6 +219,12 @@ func copyFile(src, dst string) error {
 // 0644, root).
 func (s *setup) replaceEnvironment(content string, fi os.FileInfo) error {
 	return s.replaceFile(environmentPath, content, fi, environmentMode)
+}
+
+// replaceExisting is replaceFile for a file that exists (fi), which keeps
+// its own mode.
+func (s *setup) replaceExisting(hostPath, content string, fi os.FileInfo) error {
+	return s.replaceFile(hostPath, content, fi, fi.Mode().Perm())
 }
 
 // replaceFile atomically replaces the file at hostPath with content (a temp

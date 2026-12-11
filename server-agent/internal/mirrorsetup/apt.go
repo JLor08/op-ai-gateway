@@ -4,6 +4,7 @@
 package mirrorsetup
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/url"
@@ -23,9 +24,6 @@ const (
 	enabledNo    = "Enabled: no"
 	// maxAptSources bounds the --apt sources of one run.
 	maxAptSources = 16
-	// aptFileMode is unused for an existing file (it keeps its own mode)
-	// and only completes replaceFile's signature.
-	aptFileMode = 0o644
 )
 
 // aptSource is one --apt NAME=URL: the profile's apt source and the
@@ -129,6 +127,9 @@ func aptStanza(src aptSource, e aptEntry, port int, ignoreValidUntil bool) strin
 	if e.Archs != "" {
 		b.WriteString("Architectures: " + e.Archs + "\n")
 	}
+	if e.Trusted != "" {
+		b.WriteString("Trusted: " + e.Trusted + "\n")
+	}
 	if ignoreValidUntil {
 		b.WriteString("Check-Valid-Until: no\n")
 	}
@@ -194,7 +195,7 @@ func (s *setup) applyApt(st *state, f flags) error {
 	}
 	if f.exclusive {
 		for _, af := range files {
-			if err := s.disableFile(st, af, entriesOf(plan.matched, af.Path)); err != nil {
+			if err := s.disableFile(st, af, entriesOf(plan.matched, af.Path), f.apt); err != nil {
 				return opErr("disable the entries in "+af.Path, err)
 			}
 		}
@@ -214,12 +215,14 @@ func entriesOf(entries []aptEntry, hostPath string) []aptEntry {
 	return out
 }
 
-// disableFile disables the matched entries of one file in place: a stanza
-// with its own Enabled field is left as it is (with a warning), a link or a
-// file whose name a state could not record is not edited. The order is the
-// /etc/environment one: journal the file and its backup in the state, copy
-// the file to the backup, replace it atomically keeping mode and owner.
-func (s *setup) disableFile(st *state, af aptFile, entries []aptEntry) error {
+// disableFile disables the matched entries of one file in place (see
+// disableEntries); a link or a file whose name a state could not record is
+// not edited. The order is the /etc/environment one: journal the file and
+// its backup in the state, write the backup, replace the file atomically
+// keeping mode and owner. Backup and edit are both made from the bytes read
+// for matching (af.Content); a file that no longer has them when it is
+// replaced is left alone (abandonEdit).
+func (s *setup) disableFile(st *state, af aptFile, entries []aptEntry, srcs []aptSource) error {
 	switch {
 	case len(entries) == 0:
 		return nil
@@ -230,7 +233,7 @@ func (s *setup) disableFile(st *state, af aptFile, entries []aptEntry) error {
 		s.say(msgPrefix+"%s: a file name mirror-setup does not edit; its matched entries are not disabled", af.Path)
 		return nil
 	}
-	content, changed := s.disableEntries(af, entries)
+	content, changed := s.disableEntries(af, entries, srcs)
 	if !changed {
 		return nil
 	}
@@ -243,19 +246,40 @@ func (s *setup) disableFile(st *state, af aptFile, entries []aptEntry) error {
 		st.Apt.Disabled = st.Apt.Disabled[:len(st.Apt.Disabled)-1]
 		return err
 	}
-	if err := copyFile(s.abs(af.Path), s.abs(bk)); err != nil {
+	if err := writeNewFile(s.abs(bk), af.Content); err != nil {
 		return err
 	}
-	if err := s.replaceFile(af.Path, content, af.Info, aptFileMode); err != nil {
+	cur, err := os.ReadFile(s.abs(af.Path))
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(cur, af.Content) {
+		return s.abandonEdit(st, af.Path, bk)
+	}
+	if err := s.replaceExisting(af.Path, content, af.Info); err != nil {
 		return err
 	}
 	s.say("disabled the matched entries in %s (the earlier file is at %s)", af.Path, bk)
 	return nil
 }
 
+// abandonEdit leaves a file that changed after it was read as it is: its
+// backup goes and so does its journal entry (the last one).
+func (s *setup) abandonEdit(st *state, hostPath, backup string) error {
+	s.say(msgPrefix+"%s: changed while mirror-setup was editing it; its matched entries are not disabled", hostPath)
+	if err := os.Remove(s.abs(backup)); err != nil {
+		return err
+	}
+	st.Apt.Disabled = st.Apt.Disabled[:len(st.Apt.Disabled)-1]
+	return s.writeState(st, false)
+}
+
 // disableEntries returns the file's content with the entries disabled and
-// whether any was.
-func (s *setup) disableEntries(af aptFile, entries []aptEntry) (string, bool) {
+// whether any was. A stanza is left as it is (with a warning) when it has
+// its own Enabled field, or when one of its URIs is not mirrored by any of
+// srcs: setting it aside would drop that repository too. A one-line entry
+// has one URI, which matched.
+func (s *setup) disableEntries(af aptFile, entries []aptEntry, srcs []aptSource) (string, bool) {
 	lines := splitLines(af.Content)
 	changed := false
 	for _, e := range entries {
@@ -265,12 +289,25 @@ func (s *setup) disableEntries(af aptFile, entries []aptEntry) (string, bool) {
 		case e.HasEnabled:
 			s.say(msgPrefix+"%s: a matched entry has its own Enabled field; not disabled", af.Path)
 			continue
+		case !e.coveredBy(srcs):
+			s.say(msgPrefix+"%s: a matched entry also names URIs no --apt source mirrors; not disabled", af.Path)
+			continue
 		default:
 			lines[e.Index] = disableStanza(lines[e.Index])
 		}
 		changed = true
 	}
 	return strings.Join(lines, ""), changed
+}
+
+// coveredBy reports whether every URI of e is the upstream of one of srcs.
+func (e aptEntry) coveredBy(srcs []aptSource) bool {
+	for _, u := range e.URIs {
+		if !slices.ContainsFunc(srcs, func(src aptSource) bool { return sameAptURL(u, src.URL) }) {
+			return false
+		}
+	}
+	return true
 }
 
 // disableStanza appends the two marker lines to a stanza's last line l, in
@@ -359,7 +396,7 @@ func (s *setup) enableFile(hostPath string, fi os.FileInfo) (bool, error) {
 	if !found {
 		return false, nil
 	}
-	if err := s.replaceFile(hostPath, content, fi, aptFileMode); err != nil {
+	if err := s.replaceExisting(hostPath, content, fi); err != nil {
 		return false, err
 	}
 	s.say("restored the entries in %s", hostPath)
