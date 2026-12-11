@@ -287,6 +287,35 @@ func TestPortalMirrorValidationDetailReachesTheBody(t *testing.T) {
 	}
 }
 
+// TestPortalMirrorSourceRecheckNamesTheProfile: a source edit that breaks a
+// profile holding the source is refused with the service's wrapped error
+// (`profile "<name>": <sentinel>: <detail>`, as recheckSourceProfiles builds
+// it); the HTTP answer keeps the profile's name with the detail and drops
+// only the sentinel's text, which the code carries.
+func TestPortalMirrorSourceRecheckNamesTheProfile(t *testing.T) {
+	detail := fmt.Errorf("%w: more than 16 apt sources in one profile", portal.ErrMirrorProfileConflict)
+	fake := &fakePortalMirror{err: fmt.Errorf("profile %q: %w", "gpu-hosts", detail)}
+	rec := httptest.NewRecorder()
+	mirrorTestServer(fake).ServeHTTP(rec, newJSONRequest(http.MethodPut, "/api/portal/mirror/sources/msr_1",
+		`{"name":"debian","type":"apt","config":{"base_url":"https://deb.debian.org/debian"}}`))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, rec.Body.String())
+	}
+	want := `profile "gpu-hosts": more than 16 apt sources in one profile`
+	if body.Error.Code != "mirror.profile_conflict" || body.Error.Message != want {
+		t.Fatalf("error = %+v, want code mirror.profile_conflict message %q", body.Error, want)
+	}
+}
+
 // The cache listing routes: 202 for the request, 200 for the poll, 405 for
 // any other method, and the three sentinels with their codes.
 func TestPortalMirrorCacheListingEndpoints(t *testing.T) {

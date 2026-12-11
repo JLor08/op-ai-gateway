@@ -48,14 +48,17 @@ var portalMirrorErrRows = []errRow{
 
 // mirrorDetailRow is a 400 row whose message is the detail the service wraps
 // around the sentinel ("<sentinel>: <detail>"): the field, the entry index or
-// the reference at fault, built from request values only (never a key). A bare
-// sentinel answers with msg.
+// the reference at fault, built from request values only (never a key). The
+// context the service puts before the sentinel stays (a source recheck's
+// `profile "p": `, a stored profile name), so the refusal names the profile
+// it breaks; only the sentinel's own text goes, as the code carries it. A
+// bare sentinel answers with msg.
 func mirrorDetailRow(sentinel error, code, msg string) errRow {
 	prefix := sentinel.Error() + ": "
 	return errRow{err: sentinel, status: http.StatusBadRequest, code: code, msgFn: func(err error) string {
 		text := err.Error()
 		if i := strings.Index(text, prefix); i >= 0 && len(text) > i+len(prefix) {
-			return text[i+len(prefix):]
+			return text[:i] + text[i+len(prefix):]
 		}
 		return msg
 	}}
