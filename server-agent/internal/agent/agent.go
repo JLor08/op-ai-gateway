@@ -580,7 +580,10 @@ import (
 // 0.30.0 -> 0.31.0 is the single bump for storage mirror phase 2 (the
 // huggingface and files source types, integrity checks for git blobs and
 // unverified files).
-const Version = "0.31.0"
+//
+// 0.31.0 -> 0.32.0 is the single bump for storage mirror phase 3 (the apt
+// and oci source types).
+const Version = "0.32.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

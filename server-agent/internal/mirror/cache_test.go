@@ -1461,3 +1461,61 @@ func TestPrefillJoinerMarksFlightOrigin(t *testing.T) {
 func metaEnv(c *Cache, src Source) Env {
 	return Env{Source: src, Cache: c, Origin: store.OriginOnDemand}
 }
+
+func TestCacheGetIsUncached(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "body"), nil })
+	for range 2 {
+		resp, err := e.cache.Get(context.Background(), testSource(), "https://hub.example/simple/x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	if n := len(e.ft.requests()); n != 2 {
+		t.Fatalf("upstream requests = %d, want 2", n)
+	}
+	if got, _, matched := e.st.List("pypi", "", "", 10); len(got) != 0 || matched != 0 {
+		t.Fatalf("store holds %d entries, want none", matched)
+	}
+}
+
+func TestCacheGetOnPeerCache(t *testing.T) {
+	calls := 0
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	c := NewPeerCache(st, func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		calls++
+		return nil, errors.New("unexpected")
+	}, false)
+	_, err = c.Get(context.Background(), testSource(), "https://hub.example/x", nil)
+	if !errors.Is(err, ErrNoUpstream) || calls != 0 {
+		t.Fatalf("err = %v, peer calls = %d; want ErrNoUpstream and 0", err, calls)
+	}
+}
+
+func TestPutArtifact(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 404, ""), nil })
+	env := Env{Source: testSource(), Cache: e.cache, Origin: store.OriginPrefill}
+	body := []byte("manifest")
+	ent, err := env.PutArtifact("k/manifest", body, sum(body), map[string]string{MetaContentType: "application/json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ent.Kind != store.KindArtifact || ent.Meta["content-type"] != "application/json" || ent.Origin != store.OriginPrefill {
+		t.Fatalf("entry = %+v", ent)
+	}
+	if _, err := env.PutArtifact("k/bad", body, sum([]byte("other")), nil); !errors.Is(err, store.ErrIntegrity) {
+		t.Fatalf("wrong hash: err = %v, want ErrIntegrity", err)
+	}
+	if _, ok := e.st.Lookup("pypi", "k/bad"); ok {
+		t.Fatal("a mismatching put stored an entry")
+	}
+	other := []byte("other bytes")
+	again, err := env.PutArtifact("k/manifest", other, sum(other), nil)
+	if err != nil || again.SHA256 != sum(body) {
+		t.Fatalf("second put = %+v, %v; want the first entry", again, err)
+	}
+}

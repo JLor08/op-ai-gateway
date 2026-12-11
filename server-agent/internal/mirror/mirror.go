@@ -35,7 +35,19 @@ type Source struct {
 	// AllowUnverified lets ArtifactUnverified store content without a
 	// published hash (set from the adapter type's Unverified descriptor).
 	AllowUnverified bool
+	// UpstreamHeaders, when set, is called for every request to the base host
+	// (the first request and any redirect hop back to it), after the
+	// credential is set; it adds the call's headers (Accept, Authorization
+	// with a pull token). Never called for another host.
+	UpstreamHeaders func(h http.Header)
+	// CredentialScheme: "" sends the CredentialEnv value as "Bearer <v>";
+	// CredentialBasic sends a "user:token" value as "Basic base64(v)" (a value
+	// without ':' sends nothing and warns once per variable).
+	CredentialScheme string
 }
+
+// CredentialBasic is the CredentialScheme of a "user:token" credential.
+const CredentialBasic = "basic"
 
 // BaseHost returns the normalized host of the source's base URL: lower case,
 // with a default :443 port dropped. The base URL must be https.
@@ -111,6 +123,20 @@ func (e Env) MetaFresh(ctx context.Context, key, upstreamURL string, h http.Head
 	transform func(body []byte, resp *http.Response) ([]byte, map[string]string, error),
 ) (store.Entry, []byte, error) {
 	return e.Cache.meta(ctx, metaRequest{src: e.Source, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, origin: e.Origin})
+}
+
+// PutArtifact stores body as the KindArtifact entry of key with the env's
+// origin, after checking its SHA-256 against sha256Hex (a mismatch is
+// store.ErrIntegrity and nothing is stored). A key already stored returns
+// that entry unchanged: the first commit of an artifact wins.
+func (e Env) PutArtifact(key string, body []byte, sha256Hex string, meta map[string]string) (store.Entry, error) {
+	return e.Cache.putArtifact(e.Source.Name, key, body, sha256Hex, meta, e.Origin)
+}
+
+// Find returns the stored entries of the env's source whose key starts with
+// prefix and ends with suffix, sorted by key, at most limit of them.
+func (e Env) Find(prefix, suffix string, limit int) []store.Entry {
+	return e.Cache.st.Find(e.Source.Name, prefix, suffix, limit)
 }
 
 // Held returns the stored entry of key without reading its body -- for an

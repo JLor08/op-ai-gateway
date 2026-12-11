@@ -363,6 +363,36 @@ func (s *Store) List(source, prefix, after string, limit int) (entries []Entry, 
 	return entries, next, matched
 }
 
+// maxFindLimit bounds Find's result.
+const maxFindLimit = 4096
+
+// Find returns the entries of source whose key starts with prefix and ends
+// with suffix, sorted by key, at most limit of them (clamped to 1..4096).
+// Keys that are not ValidKeyText or over 1024 bytes are skipped, as List
+// does. An unknown source finds nothing.
+func (s *Store) Find(source, prefix, suffix string, limit int) []Entry {
+	limit = max(1, min(limit, maxFindLimit))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src := s.sources[source]
+	if src == nil {
+		return nil
+	}
+	var keys []string
+	for key := range src.entries {
+		if strings.HasPrefix(key, prefix) && strings.HasSuffix(key, suffix) && len(key) <= maxListKeyBytes && ValidKeyText(key) {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	keys = keys[:min(len(keys), limit)]
+	out := make([]Entry, len(keys))
+	for i, k := range keys {
+		out[i] = src.entries[k].clone()
+	}
+	return out
+}
+
 // Blob is an open blob. While it is open, retention never evicts the entries
 // naming it; Close releases that pin.
 type Blob struct {

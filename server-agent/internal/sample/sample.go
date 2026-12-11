@@ -266,6 +266,9 @@ type MirrorType struct {
 	// content without a published hash (its sources get AllowUnverified).
 	Primary    bool `json:"primary,omitempty"`
 	Unverified bool `json:"unverified,omitempty"`
+	// OwnPort marks a type whose sources are served on a listener of their
+	// own (a registry client addresses a host and port, not a path prefix).
+	OwnPort bool `json:"own_port,omitempty"`
 }
 
 // MirrorCaps describes this agent's storage-side mirror. Types are the

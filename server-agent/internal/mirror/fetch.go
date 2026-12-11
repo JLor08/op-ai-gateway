@@ -6,6 +6,7 @@ package mirror
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -226,19 +227,51 @@ func (f *Fetcher) checkRedirect(req *http.Request, via []*http.Request) error {
 // the OP_MIRROR_CRED_ namespace is never read.
 func (f *Fetcher) setCredential(req *http.Request, st *fetchState) {
 	req.Header.Del("Authorization")
-	if st.src.CredentialEnv == "" || normalizeHost(req.URL.Host) != st.base {
+	if normalizeHost(req.URL.Host) != st.base {
 		return
 	}
-	if !credentialEnvRE.MatchString(st.src.CredentialEnv) {
-		if _, seen := f.refusedEnv.LoadOrStore(st.src.CredentialEnv, true); !seen {
+	if st.src.CredentialEnv != "" {
+		f.setCredentialHeader(req, st.src)
+	}
+	if st.src.UpstreamHeaders != nil {
+		st.src.UpstreamHeaders(req.Header)
+	}
+}
+
+// setCredentialHeader sets src's credential on req. A variable outside the
+// OP_MIRROR_CRED_ namespace is never read.
+func (f *Fetcher) setCredentialHeader(req *http.Request, src Source) {
+	if !credentialEnvRE.MatchString(src.CredentialEnv) {
+		if _, seen := f.refusedEnv.LoadOrStore(src.CredentialEnv, true); !seen {
 			f.log.Warn("mirror: credential variable outside OP_MIRROR_CRED_ refused; no credential sent",
-				"source", st.src.Name, "variable", st.src.CredentialEnv)
+				"source", src.Name, "variable", src.CredentialEnv)
 		}
 		return
 	}
-	if tok := f.getenv(st.src.CredentialEnv); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	if v := f.credentialHeader(src); v != "" {
+		req.Header.Set("Authorization", v)
 	}
+}
+
+// credentialHeader is the Authorization value of src's credential, "" when
+// there is none. A basic credential without ':' sends nothing and warns once
+// per variable (the value is never logged).
+func (f *Fetcher) credentialHeader(src Source) string {
+	tok := f.getenv(src.CredentialEnv)
+	if tok == "" {
+		return ""
+	}
+	if src.CredentialScheme != CredentialBasic {
+		return "Bearer " + tok
+	}
+	if !strings.Contains(tok, ":") {
+		if _, seen := f.refusedEnv.LoadOrStore(src.CredentialEnv, true); !seen {
+			f.log.Warn("mirror: basic credential is not user:token; no credential sent",
+				"source", src.Name, "variable", src.CredentialEnv)
+		}
+		return ""
+	}
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(tok))
 }
 
 // refused logs a refused destination: the source and the host, never the
@@ -264,6 +297,20 @@ type StatusError struct {
 	Status  int
 	Header  http.Header
 	OffBase bool
+	// Challenge is the WWW-Authenticate value of a 401 from the base host
+	// (at most 1024 printable ASCII bytes); "" otherwise.
+	Challenge string
+}
+
+// maxChallenge bounds the kept WWW-Authenticate value.
+const maxChallenge = 1024
+
+// challenge returns the WWW-Authenticate header of a 401 resp.
+func challenge(resp *http.Response) string {
+	if resp.StatusCode != http.StatusUnauthorized {
+		return ""
+	}
+	return printableASCII(resp.Header.Get("WWW-Authenticate"), maxChallenge)
 }
 
 // maxErrHeader bounds a passed-through upstream error header value.

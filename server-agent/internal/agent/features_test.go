@@ -623,8 +623,8 @@ func TestFeaturesDeclareRuntimeStop(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_stop") {
 		t.Fatal("FeatureNames() does not carry runtime_stop, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.31.0" {
-		t.Fatalf("Version = %q, want 0.31.0; runtime_stop keeps Since 0.17.0", Version)
+	if Version != "0.32.0" {
+		t.Fatalf("Version = %q, want 0.32.0; runtime_stop keeps Since 0.17.0", Version)
 	}
 }
 
@@ -647,8 +647,8 @@ func TestFeaturesDeclareRPCCluster(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "rpc_cluster") {
 		t.Fatal("FeatureNames() does not carry rpc_cluster")
 	}
-	if Version != "0.31.0" {
-		t.Fatalf("Version = %q, want 0.31.0; rpc_cluster keeps Since 0.18.0", Version)
+	if Version != "0.32.0" {
+		t.Fatalf("Version = %q, want 0.32.0; rpc_cluster keeps Since 0.18.0", Version)
 	}
 }
 
@@ -704,8 +704,8 @@ func TestFeaturesDeclareRealtimeProxy(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "realtime_proxy") {
 		t.Fatal("FeatureNames() does not carry realtime_proxy, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.31.0" {
-		t.Fatalf("Version = %q, want 0.31.0; realtime_proxy keeps Since 0.20.0", Version)
+	if Version != "0.32.0" {
+		t.Fatalf("Version = %q, want 0.32.0; realtime_proxy keeps Since 0.20.0", Version)
 	}
 }
 
@@ -733,8 +733,8 @@ func TestFeaturesDeclareStrataFlags(t *testing.T) {
 			t.Fatalf("FeatureNames() does not carry %s", name)
 		}
 	}
-	if Version != "0.31.0" {
-		t.Fatalf("Version = %q, want 0.31.0", Version)
+	if Version != "0.32.0" {
+		t.Fatalf("Version = %q, want 0.32.0", Version)
 	}
 }
 
@@ -766,8 +766,8 @@ func TestAgentFeaturesDeclaresRuntimeLogFiles(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_log_files") {
 		t.Fatal("FeatureNames() does not carry runtime_log_files, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.31.0" {
-		t.Fatalf("Version = %q, want 0.31.0", Version)
+	if Version != "0.32.0" {
+		t.Fatalf("Version = %q, want 0.32.0", Version)
 	}
 }
 
@@ -880,8 +880,8 @@ func TestFeaturesDeclareInstallScripts(t *testing.T) {
 			if !slices.Contains(FeatureNames(), FeatureInstallScripts) {
 				t.Fatal("FeatureNames() does not carry install_scripts")
 			}
-			if Version != "0.31.0" {
-				t.Fatalf("Version = %q, want 0.31.0", Version)
+			if Version != "0.32.0" {
+				t.Fatalf("Version = %q, want 0.32.0", Version)
 			}
 			return
 		}
@@ -916,8 +916,8 @@ func TestMirrorFeaturesRegistered(t *testing.T) {
 	if FeatureMirrorServe != "mirror_serve" || FeatureMirrorClient != "mirror_client" {
 		t.Fatalf("FeatureMirrorServe/FeatureMirrorClient = %q/%q, want the wire literals mirror_serve/mirror_client", FeatureMirrorServe, FeatureMirrorClient)
 	}
-	if sinceStorageMirror != "0.30.0" || Version != "0.31.0" {
-		t.Fatalf("sinceStorageMirror/Version = %q/%q, want 0.30.0/0.31.0", sinceStorageMirror, Version)
+	if sinceStorageMirror != "0.30.0" || Version != "0.32.0" {
+		t.Fatalf("sinceStorageMirror/Version = %q/%q, want 0.30.0/0.32.0", sinceStorageMirror, Version)
 	}
 	for _, name := range []string{FeatureMirrorServe, FeatureMirrorClient} {
 		i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == name })

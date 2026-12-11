@@ -47,6 +47,8 @@ const (
 	HeaderUnverified   = "X-OP-Mirror-Unverified"
 	HeaderExpectSHA256 = "X-OP-Mirror-Expect-SHA256"
 	HeaderBase         = "X-OP-Mirror-Base"
+	// HeaderKey carries the store key a peer request asks for.
+	HeaderKey = "X-OP-Mirror-Key"
 )
 
 // Error codes of mirror answers. They are fixed per code; the message never
@@ -215,29 +217,43 @@ func failStream(w http.ResponseWriter, sent bool, err error) {
 	WriteError(w, err)
 }
 
-// WriteError answers err with the mirror's status and code. ErrMissOffline
-// (and ErrOffline) get a plain 404 with X-OP-Mirror: miss-offline; adapters
-// that have a native "not found" answer write that themselves.
-func WriteError(w http.ResponseWriter, err error) {
-	var status int
-	var code string
+// codeMissOffline is the ErrorStatus code of a miss with internet off; the
+// answer carries no JSON body (see WriteError).
+const codeMissOffline = "mirror.miss_offline"
+
+// ErrorStatus maps err to the mirror's HTTP status and error code. A miss
+// offline (ErrMissOffline, ErrOffline) is 404 with its own code; adapters
+// with a native error format (the oci registry) use it instead of copying
+// the mapping.
+func ErrorStatus(err error) (status int, code string) {
 	switch {
 	case errors.Is(err, ErrMissOffline), errors.Is(err, ErrOffline):
-		w.Header().Set(HeaderMirror, MissOffline)
-		http.Error(w, "not found", http.StatusNotFound)
-		return
+		return http.StatusNotFound, codeMissOffline
 	case errors.Is(err, ErrHostNotAllowed):
-		status, code = http.StatusBadGateway, codeHostNotAllowed
+		return http.StatusBadGateway, codeHostNotAllowed
 	case errors.Is(err, ErrIntegrityUnknown):
-		status, code = http.StatusConflict, codeIntegrityUnknown
+		return http.StatusConflict, codeIntegrityUnknown
 	case errors.Is(err, store.ErrIntegrity):
-		status, code = http.StatusBadGateway, codeIntegrityFailed
+		return http.StatusBadGateway, codeIntegrityFailed
 	case errors.Is(err, store.ErrSpaceExhausted):
-		status, code = http.StatusInsufficientStorage, codeSpaceExhausted
+		return http.StatusInsufficientStorage, codeSpaceExhausted
 	case errors.Is(err, ErrUpstream):
-		status, code = http.StatusBadGateway, codeUpstreamFailed
+		return http.StatusBadGateway, codeUpstreamFailed
 	default:
-		status, code = http.StatusInternalServerError, codeIOFailed
+		return http.StatusInternalServerError, codeIOFailed
+	}
+}
+
+// WriteError answers err with the mirror's status and code (ErrorStatus).
+// ErrMissOffline (and ErrOffline) get a plain 404 with X-OP-Mirror:
+// miss-offline; adapters that have a native "not found" answer write that
+// themselves.
+func WriteError(w http.ResponseWriter, err error) {
+	status, code := ErrorStatus(err)
+	if code == codeMissOffline {
+		w.Header().Set(HeaderMirror, MissOffline)
+		http.Error(w, "not found", status)
+		return
 	}
 	WriteCode(w, status, code)
 }

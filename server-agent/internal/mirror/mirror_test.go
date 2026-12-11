@@ -199,3 +199,21 @@ func TestValidBase(t *testing.T) {
 		t.Fatalf("test input is %d bytes, want > 512", len(long))
 	}
 }
+
+func TestErrorStatus(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{ErrMissOffline, 404, "mirror.miss_offline"},
+		{ErrHostNotAllowed, 502, "mirror.host_not_allowed"},
+		{&StatusError{Status: 503}, 502, "mirror.upstream_failed"},
+		{store.ErrSpaceExhausted, 507, "mirror.space_exhausted"},
+		{errors.New("disk"), 500, "mirror.io_failed"},
+	} {
+		if st, code := ErrorStatus(tc.err); st != tc.status || code != tc.code {
+			t.Errorf("ErrorStatus(%v) = %d %q, want %d %q", tc.err, st, code, tc.status, tc.code)
+		}
+	}
+}

@@ -1117,3 +1117,29 @@ func bytesOf(c byte, n int) []byte {
 	}
 	return b
 }
+
+func TestStoreFind(t *testing.T) {
+	s := openStore(t, t.TempDir(), Retention{Mode: "keep"}, 0, newClock())
+	for _, k := range []string{"dists/noble/InRelease", "dists/noble-updates/InRelease", "dists/noble/main/by-hash/SHA256/aa", "pool/x.deb"} {
+		w, err := s.Begin("s", k, KindArtifact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(k)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Commit(nil, OriginOnDemand, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := s.Find("s", "dists/", "/InRelease", 10)
+	if len(got) != 2 || got[0].Key != "dists/noble-updates/InRelease" || got[1].Key != "dists/noble/InRelease" {
+		t.Fatalf("Find = %v", got)
+	}
+	if got := s.Find("s", "dists/", "/InRelease", 1); len(got) != 1 {
+		t.Fatalf("limit 1 returned %d", len(got))
+	}
+	if got := s.Find("nope", "", "", 10); len(got) != 0 {
+		t.Fatalf("unknown source returned %d", len(got))
+	}
+}

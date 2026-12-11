@@ -33,9 +33,10 @@ const (
 	maxMetaBytes = 256 << 20
 	copyBufSize  = 32 << 10
 
-	// metaContentType and metaETag are the metadata keys a stored entry keeps
-	// of the upstream Content-Type and ETag headers.
-	metaContentType = "content-type"
+	// MetaContentType and metaETag are the metadata keys a stored entry keeps
+	// of the upstream Content-Type and ETag headers; adapters read the
+	// content type through the exported name.
+	MetaContentType = "content-type"
 	metaETag        = "etag"
 	// MetaLink is the stored meta key of the upstream's (or a peer's) Link
 	// header of a metadata document.
@@ -176,6 +177,36 @@ func (c *Cache) get(ctx context.Context, src Source, key, upstreamURL string, h 
 	return resp, nil
 }
 
+// ErrNoUpstream: Get on a peer cache, which has no upstream to ask.
+var ErrNoUpstream = errors.New("mirror: cache has no upstream")
+
+// Get requests rawURL of src from the upstream through the fetcher (no
+// store, no flight); the caller owns the body. A peer cache has no upstream:
+// it returns ErrNoUpstream and makes no request.
+func (c *Cache) Get(ctx context.Context, src Source, rawURL string, h http.Header) (*http.Response, error) {
+	if c.peer != nil {
+		return nil, ErrNoUpstream
+	}
+	return c.f.Get(ctx, src, rawURL, h)
+}
+
+// putArtifact stores body as a KindArtifact entry after the SHA-256 check.
+func (c *Cache) putArtifact(source, key string, body []byte, sha256Hex string, meta map[string]string, origin store.Origin) (store.Entry, error) {
+	w, err := c.st.Begin(source, key, store.KindArtifact)
+	if err != nil {
+		return store.Entry{}, err
+	}
+	if err := w.Expect(int64(len(body))); err != nil {
+		w.Abort()
+		return store.Entry{}, err
+	}
+	if _, err := w.Write(body); err != nil {
+		w.Abort()
+		return store.Entry{}, err
+	}
+	return w.Commit(meta, origin, sha256Hex)
+}
+
 // statusError is the StatusError of a non-200 answer to a request for src,
 // marked OffBase when an upstream answer came from another host than the
 // base host (a peer's answer is relayed as the peer gave it).
@@ -184,6 +215,9 @@ func (c *Cache) statusError(src Source, resp *http.Response) *StatusError {
 	if c.peer == nil {
 		base, err := src.BaseHost()
 		se.OffBase = err != nil || offBase(resp, base)
+		if !se.OffBase {
+			se.Challenge = challenge(resp)
+		}
 	}
 	return se
 }
@@ -432,7 +466,7 @@ func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL st
 		if c.commitHook != nil {
 			c.commitHook(fl.key.key)
 		}
-		entry, err = c.commitFlight(fl, w, map[string]string{metaContentType: ctype}, origin, written)
+		entry, err = c.commitFlight(fl, w, map[string]string{MetaContentType: ctype}, origin, written)
 	}
 	// Leave the map before reporting done: a caller that no longer finds
 	// the flight finds the committed entry, or fetches again after a
@@ -810,7 +844,7 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 	}
 	meta := map[string]string{}
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		meta[metaContentType] = ct
+		meta[MetaContentType] = ct
 	}
 	if etag := resp.Header.Get("ETag"); etag != "" {
 		meta[metaETag] = etag
@@ -922,7 +956,7 @@ type blobStream struct {
 }
 
 func newBlobStream(b *store.Blob, e store.Entry) *blobStream {
-	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[metaContentType], entry: e}
+	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[MetaContentType], entry: e}
 }
 
 // StreamEntry returns the stored entry s serves: true for a complete stored

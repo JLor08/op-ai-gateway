@@ -35,11 +35,9 @@ import (
 
 const (
 	// simplePath and filesPath are the store-key and request-path prefixes of
-	// project pages and files; metaContentType is the metadata key of a stored
-	// entry's content type, headerContentType the HTTP header.
+	// project pages and files; headerContentType the HTTP header.
 	simplePath        = "simple/"
 	filesPath         = "files/"
-	metaContentType   = "content-type"
 	headerContentType = "Content-Type"
 	// accept asks for the PEP 691 JSON form, HTML as the fallback. Every
 	// fetch of a key uses it, since concurrent callers share one fetch.
@@ -178,7 +176,7 @@ func (h *handler) serveProject(w http.ResponseWriter, r *http.Request, rest stri
 	// One stored page, two forms: a client that does not accept the PEP 691
 	// JSON form (pip before 22.2) gets the PEP 503 HTML rendered from it.
 	w.Header().Add("Vary", "Accept")
-	if isJSON(e.Meta[metaContentType]) && !acceptsJSON(r.Header.Get("Accept")) {
+	if isJSON(e.Meta[mirror.MetaContentType]) && !acceptsJSON(r.Header.Get("Accept")) {
 		page, err := renderHTML(body, norm)
 		if err == nil {
 			w.Header().Set(headerContentType, htmlPageType)
@@ -270,12 +268,12 @@ func (h *handler) lookupFile(ctx context.Context, project, want string) (upstrea
 	if err != nil {
 		return "", "", err
 	}
-	upstreamURL, sum, found := findFile(pageLinks(body, e.Meta[metaContentType]), project, want)
+	upstreamURL, sum, found := findFile(pageLinks(body, e.Meta[mirror.MetaContentType]), project, want)
 	if (!found || sum == "") && !h.env.Cache.Fresh(e, projectTTL) {
 		if e, body, err = h.env.MetaFresh(ctx, key, pageURL, acceptHeader(), projectTTL, tr); err != nil {
 			return "", "", err
 		}
-		upstreamURL, sum, found = findFile(pageLinks(body, e.Meta[metaContentType]), project, want)
+		upstreamURL, sum, found = findFile(pageLinks(body, e.Meta[mirror.MetaContentType]), project, want)
 	}
 	if !found {
 		return "", "", errNotListed
@@ -312,7 +310,7 @@ func findFile(links []pageLink, project, want string) (upstreamURL, sum string, 
 
 // servePage answers a stored metadata document with its stored content type.
 func servePage(w http.ResponseWriter, r *http.Request, e store.Entry, body []byte) {
-	ctype := e.Meta[metaContentType]
+	ctype := e.Meta[mirror.MetaContentType]
 	if ctype == "" {
 		ctype = "text/html; charset=utf-8"
 	}
