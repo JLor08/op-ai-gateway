@@ -164,8 +164,8 @@ func TestSameAptURL(t *testing.T) {
 
 func TestAptReadsName(t *testing.T) {
 	for name, want := range map[string]bool{
-		"ubuntu.sources": true, "pgdg_16-x.list": true, "a.b.list": true,
-		"my repo.list": false, "x~.list": false, "x.list.dpkg-old": false, "x.conf": false, "ümlaut.list": false,
+		"ubuntu.sources": true, "pgdg_16-x.list": true, "a.b.list": true, "a:b.list": true,
+		".list": false, ".hidden.sources": false, "my repo.list": false, "x~.list": false, "x.list.dpkg-old": false, "x.conf": false, "ümlaut.list": false,
 	} {
 		if got := aptReadsName(name); got != want {
 			t.Errorf("aptReadsName(%q) = %v, want %v", name, got, want)

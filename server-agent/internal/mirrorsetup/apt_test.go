@@ -561,6 +561,38 @@ func TestAptFileChangedWhileEdited(t *testing.T) {
 	}
 }
 
+// TestAptAbandonedBackupNotKeptAsEarlierFile: when the backup of an
+// abandoned edit cannot be removed, it is reported as unused and a later
+// --remove does not keep it as "the earlier file".
+func TestAptAbandonedBackupNotKeptAsEarlierFile(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, ubuntuSourcesPath), []byte(ubuntuSources), 0o644)
+	changed := ubuntuSources + "# edited meanwhile\n"
+	journal := 0
+	testHookWriteState = func(final bool) error {
+		if journal++; !final && journal == 2 {
+			writeFile(t, rooted(o, ubuntuSourcesPath), []byte(changed), 0o644)
+		}
+		return nil
+	}
+	removeBackup = func(string) error { return errors.New("injected remove failure") }
+	defer func() { testHookWriteState, removeBackup = nil, os.Remove }()
+	out := mustRun(t, o, "--apt", ubuntuArgs, "--exclusive")
+	testHookWriteState, removeBackup = nil, os.Remove
+	if want := "warning: the unused backup /etc/op-ai-mirror/backup/ubuntu.sources could not be removed"; !strings.Contains(out, want) {
+		t.Fatalf("output %q lacks %q", out, want)
+	}
+	if apt, _ := readState(t, o)["apt"].(map[string]any); apt["disabled"] != nil {
+		t.Fatalf("state records the abandoned file: %v", apt)
+	}
+	if out := mustRun(t, o, "--remove"); strings.Contains(out, "kept the earlier") {
+		t.Fatalf("--remove output %q keeps the unused backup as the earlier file", out)
+	}
+	if got := string(readFile(t, rooted(o, ubuntuSourcesPath))); got != changed {
+		t.Fatalf("ubuntu.sources = %q", got)
+	}
+}
+
 // TestCreateRootOnlyRemovesAPartialFile: a failed backup write leaves no
 // partial backup behind.
 func TestCreateRootOnlyRemovesAPartialFile(t *testing.T) {

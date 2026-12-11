@@ -83,15 +83,17 @@ func (s *setup) readAptSources() []aptFile {
 	return files
 }
 
-// aptReadsName reports whether apt reads the sources.list.d file name: a
-// .list or .sources name of letters, digits, "_", "-" and "." only (apt
-// ignores the others, so an entry in them is never in use).
+// aptReadsName reports whether apt reads the sources.list.d file name, the
+// rule of its GetListOfFilesInDir(dir, {"list", "sources"}, true): a .list
+// or .sources name of letters, digits, "_", "-", ":" and "." only, not
+// starting with "." (apt ignores the others, so an entry in them is never
+// in use).
 func aptReadsName(name string) bool {
-	if !strings.HasSuffix(name, listSuffix) && !strings.HasSuffix(name, sourcesSuffix) {
+	if strings.HasPrefix(name, ".") || (!strings.HasSuffix(name, listSuffix) && !strings.HasSuffix(name, sourcesSuffix)) {
 		return false
 	}
 	for _, c := range []byte(name) {
-		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' && c != '.' {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && !strings.ContainsRune("_-:.", rune(c)) {
 			return false
 		}
 	}

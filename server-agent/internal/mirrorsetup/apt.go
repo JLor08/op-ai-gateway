@@ -263,15 +263,22 @@ func (s *setup) disableFile(st *state, af aptFile, entries []aptEntry, srcs []ap
 	return nil
 }
 
+// removeBackup is os.Remove; a test replaces it to make the removal of an
+// unused backup fail.
+var removeBackup = os.Remove
+
 // abandonEdit leaves a file that changed after it was read as it is: its
-// backup goes and so does its journal entry (the last one).
+// journal entry (the last one) goes first, then its backup, so a backup
+// that cannot be removed is never taken for "the earlier file" by a later
+// restore; it is reported as unused instead.
 func (s *setup) abandonEdit(st *state, hostPath, backup string) error {
 	s.say(msgPrefix+"%s: changed while mirror-setup was editing it; its matched entries are not disabled", hostPath)
-	if err := os.Remove(s.abs(backup)); err != nil {
-		return err
-	}
 	st.Apt.Disabled = st.Apt.Disabled[:len(st.Apt.Disabled)-1]
-	return s.writeState(st, false)
+	serr := s.writeState(st, false)
+	if err := removeBackup(s.abs(backup)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.say("warning: the unused backup %s could not be removed: %v", backup, err)
+	}
+	return serr
 }
 
 // disableEntries returns the file's content with the entries disabled and
