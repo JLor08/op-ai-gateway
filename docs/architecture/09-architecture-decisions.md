@@ -16082,8 +16082,9 @@ must not write.
   every other file is bound to them by hash.
 - **OCI manifests pass unchanged and are negotiated; blobs are content-addressed.** The `oci`
   adapter serves `GET`/`HEAD` of `/v2/`, manifests by tag or digest and blobs, nothing else. A tag
-  manifest is refreshed after 10 min, falls back to the stored copy when the refresh fails, and is
-  also stored under its digest; a manifest must be one of the four manifest media types and at
+  manifest is refreshed after 10 min, falls back to the stored copy when the refresh fails for
+  another reason than a refused pull (a registry `401`/`403` or a refusing token realm reaches the
+  client, never hidden behind the stored copy), and is also stored under its digest; a manifest must be one of the four manifest media types and at
   most 4 MiB (by tag and by digest alike), else `502 mirror.upstream_failed` and nothing stored.
   A stored manifest is served only when the client's `Accept` allows its type (parameters ignored,
   `*/*`, `<type>/*` and an absent `Accept` accepted). Blobs and manifests by digest are verified

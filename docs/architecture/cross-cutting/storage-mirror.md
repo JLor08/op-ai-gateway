@@ -566,7 +566,7 @@ images; default `false`, at most one such source per profile). Every answer carr
 | Route | Behaviour |
 |---|---|
 | `v2/` | `200 {}`, the API check; never a challenge |
-| `v2/<name>/manifests/<tag>` | The tag's manifest: the stored copy while younger than 10 min, else refreshed; when the refresh fails (offline, or any upstream or token failure) the stored copy whatever its age, else the error. A fetched manifest is stored unchanged with its media type and **also under its digest**, so a pull by digest is a hit |
+| `v2/<name>/manifests/<tag>` | The tag's manifest: the stored copy while younger than 10 min, else refreshed; when the refresh fails for another reason than a refused pull (offline, an upstream outage, a `5xx`, an upstream `404`) the stored copy whatever its age, else the error. A refused pull is never hidden behind the stored copy: the registry's own `401` or `403`, a `Basic` challenge, a token realm that refuses the credential or lies outside the source's hosts answer as the refusal, so a revoked or mistyped pull credential shows at once. A fetched manifest is stored unchanged with its media type and **also under its digest**, so a pull by digest is a hit |
 | `v2/<name>/manifests/sha256:<hex>` | A manifest by digest, verified against the digest; stored as an artifact |
 | `v2/<name>/blobs/sha256:<hex>` | A blob (an image config or layer), verified against its digest; a `HEAD` of a blob that is not stored starts its download ([§3.4](#34-store-and-retention)) |
 | Anything else (`tags/list`, `_catalog`, referrers, uploads) | `404 UNSUPPORTED`; a method other than `GET` and `HEAD` is `405 UNSUPPORTED` |

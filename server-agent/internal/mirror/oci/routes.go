@@ -220,6 +220,35 @@ func writeErr(w http.ResponseWriter, err error, notFound string) {
 	writeOCI(w, status, codeUnknown, code)
 }
 
+// authFailure reports whether err is the registry or its token realm
+// refusing the pull: errUnauthorized, errAuthDenied, a realm the refresh
+// refused (realmRefusedError), or the registry's own 401 or 403 (an answer of
+// the base host, not of a redirect target). The client must see such an
+// error, never a stale copy. Outages (a transport error, a 5xx, a redirect
+// to a host outside the source's hosts) are not auth failures.
+func authFailure(err error) bool {
+	if errors.Is(err, errUnauthorized) || errors.Is(err, errAuthDenied) {
+		return true
+	}
+	var rr *realmRefusedError
+	if errors.As(err, &rr) {
+		return true
+	}
+	var se *mirror.StatusError
+	return errors.As(err, &se) && !se.OffBase &&
+		(se.Status == http.StatusUnauthorized || se.Status == http.StatusForbidden)
+}
+
+// realmRefusedError marks the refresh refusing the challenge's token realm
+// (a realm outside the source's hosts, mirror.ErrHostNotAllowed): part of
+// the auth flow, so an auth failure, unlike the same sentinel from a
+// manifest redirect. It unwraps to the refresh's error, so the answer stays
+// mirror.host_not_allowed.
+type realmRefusedError struct{ err error }
+
+func (e *realmRefusedError) Error() string { return e.err.Error() }
+func (e *realmRefusedError) Unwrap() error { return e.err }
+
 // upstreamCode maps the registry's own status (an answer of the base host)
 // to the client's.
 func upstreamCode(status int, notFound string) (int, string, bool) {
@@ -238,7 +267,8 @@ func upstreamCode(status int, notFound string) (int, string, bool) {
 
 // withAuth runs call with the registry-facing env of repo; when the
 // registry answers 401 with a Bearer challenge it fetches a fresh pull token
-// and runs call once more. A non-Bearer challenge is errUnauthorized.
+// and runs call once more. A non-Bearer challenge is errUnauthorized; a
+// realm the refresh refuses is a realmRefusedError.
 func (h *handler) withAuth(ctx context.Context, repo, accept string, call func(env mirror.Env) error) error {
 	err := call(h.registryEnv(ctx, repo, accept, ""))
 	var se *mirror.StatusError
@@ -250,6 +280,9 @@ func (h *handler) withAuth(ctx context.Context, repo, accept string, call func(e
 	}
 	// The unmodified env: the token source takes the credential from it.
 	tok, rerr := h.auth.refresh(ctx, h.env, repo, se.Challenge)
+	if errors.Is(rerr, mirror.ErrHostNotAllowed) {
+		return &realmRefusedError{rerr}
+	}
 	if rerr != nil {
 		return rerr
 	}

@@ -71,6 +71,10 @@ type fakeRegistry struct {
 	valid func(tok string) bool
 	// basic makes the registry challenge with Basic.
 	basic bool
+	// realm, when set, replaces the challenge's token realm.
+	realm string
+	// forbid makes the registry answer 403 to an accepted token.
+	forbid bool
 }
 
 func newFakeRegistry() *fakeRegistry {
@@ -121,11 +125,18 @@ func (f *fakeRegistry) registry(r *http.Request) *http.Response {
 		ok = bearer && f.valid(tok)
 	}
 	if !ok || p == "" {
-		ch := `Bearer realm="https://auth.docker.io/token",service="registry.docker.io"`
+		realm := "https://auth.docker.io/token"
+		if f.realm != "" {
+			realm = f.realm
+		}
+		ch := `Bearer realm="` + realm + `",service="registry.docker.io"`
 		if f.basic {
 			ch = `Basic realm="registry"`
 		}
 		return reply(r, 401, []byte(`{"errors":[{"code":"UNAUTHORIZED","message":"upstream secret text"}]}`), http.Header{"Www-Authenticate": {ch}})
+	}
+	if f.forbid {
+		return reply(r, 403, []byte(`{"errors":[{"code":"DENIED"}]}`), nil)
 	}
 	if d, found := f.manifests[p]; found {
 		h := http.Header{"Content-Type": {d.ctype}}
@@ -564,6 +575,51 @@ func TestTagStaleCopyNotHidingAuth(t *testing.T) {
 	if n := len(r.reg.requests()) - before; n != 0 {
 		t.Fatalf("%d requests offline", n)
 	}
+
+	// A registry or token realm that refuses the pull while a stale copy is
+	// held: the refusal, never the stale copy, and the stored copy as it was.
+	cases := []struct {
+		name          string
+		set           func(f *fakeRegistry)
+		status        int
+		code, mirror  string
+		manifestCalls int
+	}{
+		// Every token rejected: one refresh and retry, then 401.
+		{"tokens rejected", func(f *fakeRegistry) { f.valid = func(string) bool { return false } }, 401, "UNAUTHORIZED", "", 2},
+		// The registry denies the repository to an accepted token.
+		{"registry 403", func(f *fakeRegistry) { f.forbid = true }, 403, "DENIED", "", 1},
+		// A Basic challenge: no token can be got.
+		{"basic challenge", func(f *fakeRegistry) { f.valid = func(string) bool { return false }; f.basic = true }, 401, "UNAUTHORIZED", "", 1},
+		// The challenge names a realm outside the source's hosts.
+		{"realm refused", func(f *fakeRegistry) {
+			f.valid = func(string) bool { return false }
+			f.realm = "https://evil.example/token"
+		}, 502, "UNKNOWN", "mirror.host_not_allowed", 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRegRig(t, nil)
+			if a := r.get("v2/ubuntu/manifests/24.04"); a.status != 200 {
+				t.Fatalf("seed %d", a.status)
+			}
+			key := "v2/library/ubuntu/manifests/24.04"
+			r.age(key, 11*time.Minute)
+			held, _ := r.stored(key)
+			r.reg.set(c.set)
+			before := r.reg.count(regHost, "/manifests/")
+			wantError(t, r.get("v2/ubuntu/manifests/24.04"), c.status, c.code, c.mirror)
+			if n := r.reg.count(regHost, "/manifests/") - before; n != c.manifestCalls {
+				t.Fatalf("%d manifest requests, want %d: %+v", n, c.manifestCalls, r.reg.requests())
+			}
+			if e, ok := r.stored(key); !ok || !e.FetchedAt.Equal(held.FetchedAt) {
+				t.Fatalf("stored copy changed: %+v %v, held fetched at %v", e, ok, held.FetchedAt)
+			}
+			if n := r.reg.count("evil.example", ""); n != 0 {
+				t.Fatalf("the refused realm was contacted %d times", n)
+			}
+		})
+	}
 }
 
 func TestStaleTagServedWhenUpstreamFails(t *testing.T) {
@@ -905,4 +961,31 @@ func TestBadBaseURL(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/ubuntu/manifests/latest", http.NoBody))
 	a := answer{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}
 	wantError(t, a, 502, "UNKNOWN", "mirror.host_not_allowed")
+}
+
+// TestAuthFailureClassification: the registry's own 401/403 and the auth
+// flow's refusals are auth failures; outages, a redirect target's status and
+// a manifest redirect to a host outside the source's hosts are not.
+func TestAuthFailureClassification(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"unauthorized", errUnauthorized, true},
+		{"realm denied", fmt.Errorf("x: %w", errAuthDenied), true},
+		{"realm refused", &realmRefusedError{mirror.ErrHostNotAllowed}, true},
+		{"registry 401", &mirror.StatusError{Status: 401}, true},
+		{"registry 403", &mirror.StatusError{Status: 403}, true},
+		{"cdn 403", &mirror.StatusError{Status: 403, OffBase: true}, false},
+		{"registry 404", &mirror.StatusError{Status: 404}, false},
+		{"registry 503", &mirror.StatusError{Status: 503}, false},
+		{"redirect host", mirror.ErrHostNotAllowed, false},
+		{"upstream", mirror.ErrUpstream, false},
+		{"offline", mirror.ErrOffline, false},
+	} {
+		if got := authFailure(c.err); got != c.want {
+			t.Errorf("%s: authFailure = %v, want %v", c.name, got, c.want)
+		}
+	}
 }

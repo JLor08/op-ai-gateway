@@ -23,9 +23,11 @@ import (
 var upstreamAccept = strings.Join(ManifestMediaTypes, ", ")
 
 // serveTag answers a tag's manifest: the stored copy while younger than
-// tagTTL, else refreshed (through a token refresh on a 401); when the
-// refresh fails the stored copy at any age, else the error. A fetched
-// manifest is also stored under its digest.
+// tagTTL, else refreshed (through a token refresh on a 401). When the
+// refresh fails for another reason than the registry or its token realm
+// refusing the pull (authFailure), the stored copy at any age, else the
+// error: a refused pull reaches the client, never hidden behind a stale
+// copy. A fetched manifest is also stored under its digest.
 func (h *handler) serveTag(w http.ResponseWriter, r *http.Request, name, tag string) {
 	ctx := r.Context()
 	key := ManifestKey(name, tag)
@@ -37,7 +39,7 @@ func (h *handler) serveTag(w http.ResponseWriter, r *http.Request, name, tag str
 		e, body, err = env.MetaFresh(ctx, key, upstream, nil, tagTTL, h.tagTransform(name))
 		return err
 	})
-	if err != nil {
+	if err != nil && !authFailure(err) {
 		if se, sb, ok := h.staleTag(ctx, name, key, upstream); ok {
 			e, body, err = se, sb, nil
 		}
