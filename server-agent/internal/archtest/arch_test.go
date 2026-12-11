@@ -154,6 +154,9 @@ var allowedDeps = map[string][]string{
 		"internal/mirror/store",
 		"internal/sample",
 	},
+	"internal/mirror/oci": {
+		"internal/mirror",
+	},
 	"internal/mirror/prefill": {
 		"internal/mirror",
 		"internal/mirror/files",
