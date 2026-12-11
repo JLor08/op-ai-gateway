@@ -221,7 +221,8 @@ func (s *Service) mirrorProfileAssigned(ctx context.Context, serverID string) (b
 }
 
 // ServerMirror returns a server's mirror assignment, its agent's client
-// report and the setup commands, to anyone who may view the server. A
+// report, the setup commands and the oci routes, to anyone who may view the
+// server (all derived from this server's profile and report). A
 // source's active storage server the caller may not see is blanked
 // (mirrorServerView).
 func (s *Service) ServerMirror(ctx context.Context, p auth.Token, serverID string) (ServerMirrorDTO, error) {
@@ -253,7 +254,7 @@ func (s *Service) serverMirrorDTO(ctx context.Context, srv routing.AIServer, vie
 		}
 	}
 	dto := ServerMirrorDTO{
-		ServerID: srv.ID, Client: client, SetupCommands: []MirrorSetupCommandDTO{}, NoNetworkPath: []string{},
+		ServerID: srv.ID, Client: client, SetupCommands: []MirrorSetupCommandDTO{}, NoNetworkPath: []string{}, OCIRoutes: []MirrorOCIRouteDTO{},
 		Declared: s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureMirrorClient),
 	}
 	id, ok := st.identity(srv.ID, routing.MirrorIdentityAI)
@@ -268,7 +269,9 @@ func (s *Service) serverMirrorDTO(ctx context.Context, srv routing.AIServer, vie
 	}
 	pid := prof.ID
 	dto.ProfileID, dto.ProfileName = &pid, prof.Name
-	dto.SetupCommands = mirrorSetupCommands(prof, st.byID, client, id.ContainerAccess)
+	ociPorts := s.agentHas(srv.ID, AgentFeatureMirrorOCIPorts)
+	dto.SetupCommands = mirrorSetupCommands(prof, st.byID, client, id.ContainerAccess, ociPorts)
+	dto.OCIRoutes = mirrorOCIRoutes(prof, st.byID, client, ociPorts)
 	routes, err := s.mirrorClientRoutes(ctx, srv, prof, in)
 	if err != nil {
 		return ServerMirrorDTO{}, err

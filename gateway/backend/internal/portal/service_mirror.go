@@ -747,11 +747,19 @@ func checkMirrorSourceConfigRule(typ string, config map[string]string) error {
 }
 
 // mirrorProfileRules hold the rules a type sets on the configs of a
-// profile's sources of that type (in profile order): oci allows at most one
-// source with library_prefix "true" -- Docker Hub's, which the resolver and
-// the client's daemon.json mirror pick by that flag.
+// profile's sources of that type (in profile order): apt and oci allow at
+// most maxMirrorSetupListSources sources (mirror-setup's --apt and --oci
+// limits), and oci at most one source with library_prefix "true" -- Docker
+// Hub's, which the resolver and the client's daemon.json mirror pick by that
+// flag.
 var mirrorProfileRules = map[string]func(configs []map[string]string) error{
+	mirrorAptType: func(configs []map[string]string) error {
+		return checkMirrorSetupListCap(mirrorAptType, configs)
+	},
 	mirrorOCIType: func(configs []map[string]string) error {
+		if err := checkMirrorSetupListCap(mirrorOCIType, configs); err != nil {
+			return err
+		}
 		hubs := 0
 		for _, cfg := range configs {
 			if cfg[mirrorOCILibraryPrefixField] == "true" {
@@ -763,6 +771,15 @@ var mirrorProfileRules = map[string]func(configs []map[string]string) error{
 		}
 		return nil
 	},
+}
+
+// checkMirrorSetupListCap refuses more than maxMirrorSetupListSources
+// sources of typ in one profile: the setup command could not list them all.
+func checkMirrorSetupListCap(typ string, configs []map[string]string) error {
+	if len(configs) > maxMirrorSetupListSources {
+		return fmt.Errorf("more than %d %s sources in one profile (the mirror-setup limit)", maxMirrorSetupListSources, typ)
+	}
+	return nil
 }
 
 // checkMirrorProfileRules applies mirrorProfileRules to the profile's

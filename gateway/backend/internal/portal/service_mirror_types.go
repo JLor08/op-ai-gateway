@@ -499,9 +499,25 @@ type StorageMirrorRequest struct {
 }
 
 // MirrorSetupCommandDTO is the one-time system setup command of one target.
+// AptToggles is true when the command carries --apt (the portal offers
+// --exclusive and --apt-ignore-valid-until for it), DockerRestart when it
+// carries --docker (the Docker daemon needs a restart to use the mirror).
 type MirrorSetupCommandDTO struct {
-	Target  string `json:"target"`
-	Command string `json:"command"`
+	Target        string `json:"target"`
+	Command       string `json:"command"`
+	AptToggles    bool   `json:"apt_toggles"`
+	DockerRestart bool   `json:"docker_restart"`
+}
+
+// MirrorOCIRouteDTO is one oci source of an AI server's profile as its
+// clients reach it: the forwarder port on the server (0 while the agent
+// binds none for it), the upstream registry (the source's base_url host) and
+// whether it is Docker Hub's source (library_prefix).
+type MirrorOCIRouteDTO struct {
+	Source    string `json:"source"`
+	Port      int    `json:"port"`
+	Registry  string `json:"registry"`
+	DockerHub bool   `json:"docker_hub"`
 }
 
 // ServerMirrorDTO is an AI server's mirror: its profile (nil: none), container
@@ -509,8 +525,9 @@ type MirrorSetupCommandDTO struct {
 // mirror_client, the agent's client report (nil until one), the setup
 // commands (only while a profile is assigned), the names of the profile's
 // sources the server has no network path to (the document routes them with
-// endpoints: []; the portal shows mirror.no_network_path). The environment
-// containers pass is the agent's own (Client.ContainerEnv).
+// endpoints: []; the portal shows mirror.no_network_path) and the oci
+// routes (the profile's oci sources with their ports; empty without). The
+// environment containers pass is the agent's own (Client.ContainerEnv).
 type ServerMirrorDTO struct {
 	ServerID        string                  `json:"server_id"`
 	ProfileID       *string                 `json:"profile_id"`
@@ -521,6 +538,7 @@ type ServerMirrorDTO struct {
 	Client          *MirrorClientCaps       `json:"client"`
 	SetupCommands   []MirrorSetupCommandDTO `json:"setup_commands"`
 	NoNetworkPath   []string                `json:"no_network_path"`
+	OCIRoutes       []MirrorOCIRouteDTO     `json:"oci_routes"`
 }
 
 // ServerMirrorRequest assigns a profile (nil or "": none, which removes the

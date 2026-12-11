@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -926,7 +927,7 @@ func TestMirrorSetupCommandQuotesShellMetacharacters(t *testing.T) {
 		{Target: "wsl:A", Binary: "-u root /bin/sh"},
 		{Target: "wsl:B", Binary: "relative/agent"},
 	}}
-	cmds := mirrorSetupCommands(prof, map[string]routing.MirrorSource{src.ID: src}, client, false)
+	cmds := mirrorSetupCommands(prof, map[string]routing.MirrorSource{src.ID: src}, client, false, false)
 	want := `sudo '/opt/a $(id) ` + "`id`" + `; it'\''s "x"/agent' mirror-setup --port 7480 --system-tools --pypi pypi`
 	if len(cmds) != 1 || cmds[0].Target != "native" || cmds[0].Command != want {
 		t.Fatalf("commands = %#v, want only\n%s", cmds, want)
@@ -1092,7 +1093,7 @@ func TestSetupCommandsHF(t *testing.T) {
 		{"hf only, hf without no-pypi", hfOnly, client("hf"), ""},
 	}
 	for _, tc := range cases {
-		cmds := mirrorSetupCommands(tc.prof, sources, tc.c, false)
+		cmds := mirrorSetupCommands(tc.prof, sources, tc.c, false, false)
 		switch {
 		case tc.want == "" && len(cmds) != 0:
 			t.Errorf("%s: commands %#v, want none", tc.what, cmds)
@@ -1100,7 +1101,7 @@ func TestSetupCommandsHF(t *testing.T) {
 			t.Errorf("%s: commands %#v, want %q", tc.what, cmds, tc.want)
 		}
 	}
-	cmds := mirrorSetupCommands(hfOnly, sources, client("hf", "no-pypi"), true)
+	cmds := mirrorSetupCommands(hfOnly, sources, client("hf", "no-pypi"), true, false)
 	if len(cmds) != 1 || cmds[0].Command != "sudo /opt/a mirror-setup --port 7480 --system-tools --no-pypi --hf hf --containers" {
 		t.Fatalf("with containers: %#v", cmds)
 	}
@@ -1348,5 +1349,334 @@ func TestOwnPortTypeChangeUnknownCurrentType(t *testing.T) {
 	}
 	if err := checkOwnPortTypeChange(cur, cur, held, types); err != nil {
 		t.Fatalf("unchanged type = %v", err)
+	}
+}
+
+// setupSource is a stored source of typ with config, for the setup command
+// tests that call mirrorSetupCommands directly.
+func setupSource(t *testing.T, id, name, typ string, config map[string]string) routing.MirrorSource {
+	t.Helper()
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return routing.MirrorSource{ID: id, Name: name, Type: typ, ConfigJSON: string(raw)}
+}
+
+// setupSourcesAptOCI are pypi (primary), hf, the ubuntu and ubuntu-security
+// presets, dockerhub (offset 0) and ghcr (offset 1), with the profile listing
+// them in that order.
+func setupSourcesAptOCI(t *testing.T) (map[string]routing.MirrorSource, routing.MirrorProfile) {
+	t.Helper()
+	sources := map[string]routing.MirrorSource{}
+	for _, s := range []routing.MirrorSource{
+		setupSource(t, "p", "pypi", "pypi", map[string]string{"index_url": "https://pypi.org/simple"}),
+		setupSource(t, "h", "hf", "huggingface", map[string]string{"base_url": "https://huggingface.co"}),
+		setupSource(t, "u", "ubuntu", "apt", ubuntuAptConfig()),
+		setupSource(t, "us", "ubuntu-security", "apt", map[string]string{"base_url": "https://security.ubuntu.com/ubuntu/", "suite_suffixes": "-security", "components": "main,universe"}),
+		setupSource(t, "d", "dockerhub", "oci", dockerHubConfig()),
+		setupSource(t, "g", "ghcr", "oci", map[string]string{"base_url": "https://ghcr.io", "auth_host": "ghcr.io", "library_prefix": "false"}),
+	} {
+		sources[s.ID] = s
+	}
+	prof := routing.MirrorProfile{Sources: []routing.MirrorProfileSource{
+		{SourceID: "p", Primary: true, PortOffset: -1},
+		{SourceID: "h", PortOffset: -1},
+		{SourceID: "u", PortOffset: -1},
+		{SourceID: "us", PortOffset: -1},
+		{SourceID: "d", PortOffset: 0},
+		{SourceID: "g", PortOffset: 1},
+	}}
+	return sources, prof
+}
+
+// setupClient is a client report of port 7480 with OCI base port base and
+// one native target whose binary reports flags.
+func setupClient(base int, flags ...string) *MirrorClientCaps {
+	return &MirrorClientCaps{Port: 7480, OCIBasePort: base, Setup: []MirrorSetupStatus{{Target: "native", Binary: "/opt/a", Flags: flags}}}
+}
+
+var setupAllFlags = []string{"hf", "no-pypi", "apt", "oci", "docker"}
+
+// oneSetupCommand is the only command of cmds.
+func oneSetupCommand(t *testing.T, what string, cmds []MirrorSetupCommandDTO) MirrorSetupCommandDTO {
+	t.Helper()
+	if len(cmds) != 1 {
+		t.Fatalf("%s: commands = %#v, want one", what, cmds)
+	}
+	return cmds[0]
+}
+
+// TestSetupCommandsAptOCI: with every flag, the command lists the system
+// tools, the apt sources with their base URLs, the oci ports (base plus
+// offset) in profile order and the Docker Hub source; apt_toggles and
+// docker_restart follow --apt and --docker. A row without a flag, or an
+// agent without mirror_oci_ports, drops that part.
+func TestSetupCommandsAptOCI(t *testing.T) {
+	sources, prof := setupSourcesAptOCI(t)
+	got := oneSetupCommand(t, "all flags", mirrorSetupCommands(prof, sources, setupClient(7481, setupAllFlags...), false, true))
+	want := MirrorSetupCommandDTO{
+		Target:        "native",
+		Command:       "sudo /opt/a mirror-setup --port 7480 --system-tools --pypi pypi --hf hf --apt ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/ --oci dockerhub=7481,ghcr=7482 --docker dockerhub",
+		AptToggles:    true,
+		DockerRestart: true,
+	}
+	if got != want {
+		t.Fatalf("command = %#v\nwant %#v", got, want)
+	}
+	raw, _ := json.Marshal(got)
+	if !strings.Contains(string(raw), `"apt_toggles":true,"docker_restart":true`) {
+		t.Fatalf("JSON = %s", raw)
+	}
+	got = oneSetupCommand(t, "containers", mirrorSetupCommands(prof, sources, setupClient(7481, setupAllFlags...), true, true))
+	if !strings.HasSuffix(got.Command, " --docker dockerhub --containers") {
+		t.Fatalf("with containers: %q", got.Command)
+	}
+	cases := []struct {
+		what     string
+		flags    []string
+		declared bool
+		want     string
+		apt, dr  bool
+	}{
+		{"no docker flag", []string{"hf", "apt", "oci"}, true, "sudo /opt/a mirror-setup --port 7480 --system-tools --pypi pypi --hf hf --apt ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/ --oci dockerhub=7481,ghcr=7482", true, false},
+		{"no oci flag", []string{"hf", "apt", "docker"}, true, "sudo /opt/a mirror-setup --port 7480 --system-tools --pypi pypi --hf hf --apt ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/", true, false},
+		{"no apt flag", []string{"oci", "docker"}, true, "sudo /opt/a mirror-setup --port 7480 --system-tools --pypi pypi --oci dockerhub=7481,ghcr=7482 --docker dockerhub", false, true},
+		{"agent without mirror_oci_ports", setupAllFlags, false, "sudo /opt/a mirror-setup --port 7480 --system-tools --pypi pypi --hf hf --apt ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/", true, false},
+	}
+	for _, tc := range cases {
+		got := oneSetupCommand(t, tc.what, mirrorSetupCommands(prof, sources, setupClient(7481, tc.flags...), false, tc.declared))
+		if got.Command != tc.want || got.AptToggles != tc.apt || got.DockerRestart != tc.dr {
+			t.Errorf("%s: %#v\nwant %q apt_toggles=%v docker_restart=%v", tc.what, got, tc.want, tc.apt, tc.dr)
+		}
+	}
+}
+
+// TestSetupCommandsAptOnly: a profile of apt sources alone gets a command
+// without --system-tools on a row with the apt flag, and none without it;
+// an oci-only profile likewise needs the oci flag.
+func TestSetupCommandsAptOnly(t *testing.T) {
+	deb := setupSource(t, "deb", "debian", "apt", map[string]string{"base_url": "https://deb.debian.org/debian/", "components": "main"})
+	sources := map[string]routing.MirrorSource{deb.ID: deb}
+	prof := routing.MirrorProfile{Sources: []routing.MirrorProfileSource{{SourceID: deb.ID, PortOffset: -1}}}
+	got := oneSetupCommand(t, "apt only", mirrorSetupCommands(prof, sources, setupClient(7481, setupAllFlags...), false, true))
+	if got.Command != "sudo /opt/a mirror-setup --port 7480 --apt debian=https://deb.debian.org/debian/" || !got.AptToggles || got.DockerRestart {
+		t.Fatalf("apt only: %#v", got)
+	}
+	if cmds := mirrorSetupCommands(prof, sources, setupClient(7481, "hf", "no-pypi", "oci", "docker"), false, true); len(cmds) != 0 {
+		t.Fatalf("apt only without the apt flag: %#v", cmds)
+	}
+	hub := setupSource(t, "d", "dockerhub", "oci", dockerHubConfig())
+	sources[hub.ID] = hub
+	oci := routing.MirrorProfile{Sources: []routing.MirrorProfileSource{{SourceID: hub.ID, PortOffset: 0}}}
+	got = oneSetupCommand(t, "oci only", mirrorSetupCommands(oci, sources, setupClient(7481, setupAllFlags...), true, true))
+	if got.Command != "sudo /opt/a mirror-setup --port 7480 --oci dockerhub=7481 --docker dockerhub --containers" || got.AptToggles || !got.DockerRestart {
+		t.Fatalf("oci only: %#v", got)
+	}
+	if cmds := mirrorSetupCommands(oci, sources, setupClient(7481, "apt", "docker"), false, true); len(cmds) != 0 {
+		t.Fatalf("oci only without the oci flag: %#v", cmds)
+	}
+}
+
+// TestSetupCommandsOCIWithoutBasePort: an agent that reports no OCI base
+// port gets neither --oci nor --docker.
+func TestSetupCommandsOCIWithoutBasePort(t *testing.T) {
+	sources, prof := setupSourcesAptOCI(t)
+	got := oneSetupCommand(t, "no base port", mirrorSetupCommands(prof, sources, setupClient(0, setupAllFlags...), false, true))
+	if strings.Contains(got.Command, "--oci") || strings.Contains(got.Command, "--docker") || got.DockerRestart {
+		t.Fatalf("without a base port: %#v", got)
+	}
+	if !strings.HasSuffix(got.Command, "--apt ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/") {
+		t.Fatalf("without a base port: %q", got.Command)
+	}
+}
+
+// TestSetupCommandsOCIPortRule: the agent's static port rule (1024..65535,
+// not the client port, no port twice) leaves an unusable source out of
+// --oci, and out of --docker when it is the Docker Hub source.
+func TestSetupCommandsOCIPortRule(t *testing.T) {
+	sources, prof := setupSourcesAptOCI(t)
+	ociPart := func(c *MirrorClientCaps) MirrorSetupCommandDTO {
+		t.Helper()
+		got := oneSetupCommand(t, "port rule", mirrorSetupCommands(prof, sources, c, false, true))
+		_, part, _ := strings.Cut(got.Command, " --apt ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/")
+		got.Command = strings.TrimSpace(part)
+		return got
+	}
+	// Base 65535: offset 1 lands on 65536.
+	if got := ociPart(setupClient(65535, setupAllFlags...)); got.Command != "--oci dockerhub=65535 --docker dockerhub" || !got.DockerRestart {
+		t.Fatalf("base 65535: %#v", got)
+	}
+	// Base 7479: ghcr's offset 1 lands on the client port 7480.
+	if got := ociPart(setupClient(7479, setupAllFlags...)); got.Command != "--oci dockerhub=7479 --docker dockerhub" {
+		t.Fatalf("offset on the client port: %#v", got)
+	}
+	// Base 7480: Docker Hub's offset 0 is the client port, so no --docker.
+	if got := ociPart(setupClient(7480, setupAllFlags...)); got.Command != "--oci ghcr=7481" || got.DockerRestart {
+		t.Fatalf("Docker Hub on the client port: %#v", got)
+	}
+	// A base outside 1024..65535 names no port.
+	if got := ociPart(setupClient(1023, setupAllFlags...)); got.Command != "" {
+		t.Fatalf("base 1023: %#v", got)
+	}
+	// Two sources on one port (offsets the gateway never assigns): the
+	// first keeps it.
+	twice := prof
+	twice.Sources = slices.Clone(prof.Sources)
+	twice.Sources[5].PortOffset = 0
+	got := oneSetupCommand(t, "port twice", mirrorSetupCommands(twice, sources, setupClient(7481, "oci"), false, true))
+	if !strings.HasSuffix(got.Command, " --oci dockerhub=7481") {
+		t.Fatalf("port twice: %q", got.Command)
+	}
+	routes := mirrorOCIRoutes(twice, sources, setupClient(7481), true)
+	if len(routes) != 2 || routes[0].Port != 7481 || routes[1].Port != 0 {
+		t.Fatalf("routes with a port twice = %+v", routes)
+	}
+}
+
+// TestSetupCommandQuotesURL: an apt base URL holding a shell metacharacter
+// single-quotes the whole --apt value.
+func TestSetupCommandQuotesURL(t *testing.T) {
+	src := setupSource(t, "a", "local", "apt", map[string]string{"base_url": "https://apt.example.org/~ops/debian/", "components": "main"})
+	prof := routing.MirrorProfile{Sources: []routing.MirrorProfileSource{{SourceID: src.ID, PortOffset: -1}}}
+	got := oneSetupCommand(t, "quoted", mirrorSetupCommands(prof, map[string]routing.MirrorSource{src.ID: src}, setupClient(7481, "apt"), false, true))
+	if got.Command != "sudo /opt/a mirror-setup --port 7480 --apt 'local=https://apt.example.org/~ops/debian/'" {
+		t.Fatalf("command = %q", got.Command)
+	}
+}
+
+// TestSetupCommandsAptCap: mirror-setup takes at most 16 apt and 16 oci
+// sources; the command lists the first 16 of each in profile order (a
+// profile write refuses more, TestMirrorProfileSetupListCap).
+func TestSetupCommandsAptCap(t *testing.T) {
+	sources := map[string]routing.MirrorSource{}
+	var prof routing.MirrorProfile
+	var want []string
+	for i := range 17 {
+		name := "apt" + strconv.Itoa(i)
+		src := setupSource(t, name, name, "apt", map[string]string{"base_url": "https://apt.example.org/" + name + "/", "components": "main"})
+		sources[src.ID] = src
+		prof.Sources = append(prof.Sources, routing.MirrorProfileSource{SourceID: src.ID, PortOffset: -1})
+		if i < 16 {
+			want = append(want, name+"=https://apt.example.org/"+name+"/")
+		}
+	}
+	got := oneSetupCommand(t, "17 apt sources", mirrorSetupCommands(prof, sources, setupClient(7481, "apt"), false, true))
+	if got.Command != "sudo /opt/a mirror-setup --port 7480 --apt "+strings.Join(want, ",") {
+		t.Fatalf("command = %q", got.Command)
+	}
+	// --oci likewise: the first 16 usable ports.
+	prof, want = routing.MirrorProfile{}, nil
+	for i := range 17 {
+		name := "oci" + strconv.Itoa(i)
+		src := setupSource(t, name, name, "oci", map[string]string{"base_url": "https://" + name + ".example.org"})
+		sources[src.ID] = src
+		prof.Sources = append(prof.Sources, routing.MirrorProfileSource{SourceID: src.ID, PortOffset: i})
+		if i < 16 {
+			want = append(want, name+"="+strconv.Itoa(7481+i))
+		}
+	}
+	got = oneSetupCommand(t, "17 oci sources", mirrorSetupCommands(prof, sources, setupClient(7481, "oci"), false, true))
+	if got.Command != "sudo /opt/a mirror-setup --port 7480 --oci "+strings.Join(want, ",") {
+		t.Fatalf("command = %q", got.Command)
+	}
+}
+
+// TestMirrorProfileSetupListCap: a profile holds at most 16 apt and at most
+// 16 oci sources, mirror-setup's --apt and --oci limits.
+func TestMirrorProfileSetupListCap(t *testing.T) {
+	m := newMirrorFixture(t)
+	m.reportAptOCI(t)
+	create := func(typ string, n int) error {
+		var srcs []MirrorProfileSourceRequest
+		for range n {
+			name := typ + strconv.Itoa(len(srcs)) + "-" + strconv.Itoa(n)
+			cfg := map[string]string{"base_url": "https://" + name + ".example.org/", "components": "main"}
+			if typ == "oci" {
+				cfg = map[string]string{"base_url": "https://" + name + ".example.org"}
+			}
+			src := m.typedSource(t, name, typ, cfg)
+			srcs = append(srcs, MirrorProfileSourceRequest{SourceID: src.ID})
+		}
+		target := map[string]string{}
+		if typ == "apt" {
+			target["codename"] = "noble"
+		}
+		_, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{Name: typ + strconv.Itoa(n), Target: target, Sources: srcs})
+		return err
+	}
+	for _, typ := range []string{"apt", "oci"} {
+		if err := create(typ, 16); err != nil {
+			t.Fatalf("16 %s sources: %v", typ, err)
+		}
+		err := create(typ, 17)
+		if !errors.Is(err, ErrMirrorProfileConflict) || !strings.Contains(err.Error(), "more than 16 "+typ+" sources in one profile") {
+			t.Fatalf("17 %s sources = %v", typ, err)
+		}
+	}
+}
+
+// TestServerMirrorOCIRoutes: the server's mirror lists each oci source with
+// its forwarder port, upstream registry and Docker Hub flag, to a viewer of
+// the server; the port is 0 while the agent lacks mirror_oci_ports, and the
+// list is empty for a profile without oci sources.
+func TestServerMirrorOCIRoutes(t *testing.T) {
+	m := newMirrorFixture(t)
+	m.reportAptOCI(t)
+	hub := m.typedSource(t, "dockerhub", "oci", dockerHubConfig())
+	ghcr := m.typedSource(t, "ghcr", "oci", map[string]string{"base_url": "https://ghcr.io", "auth_host": "ghcr.io", "library_prefix": "false"})
+	prof, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{Name: "oci", Sources: []MirrorProfileSourceRequest{{SourceID: hub.ID}, {SourceID: ghcr.ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.svc.PutServerMirror(m.e.ctx, m.system, m.ai.ID, ServerMirrorRequest{ProfileID: &prof.ID}); err != nil {
+		t.Fatal(err)
+	}
+	m.reportClient(t, m.ai.ID, MirrorClientCaps{
+		Port: 7480, OCIBasePort: 7481, Sources: []MirrorSourceStatus{}, Config: []MirrorConfigStatus{},
+		Setup: []MirrorSetupStatus{{Target: "native", Binary: "/opt/a", State: "absent", Flags: []string{"oci", "docker"}}},
+	})
+	m.features[m.ai.ID] = []string{AgentFeatureMirrorClient, AgentFeatureMirrorOCIPorts}
+	dto, err := m.svc.ServerMirror(m.e.ctx, m.aiCM, m.ai.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []MirrorOCIRouteDTO{
+		{Source: "dockerhub", Port: 7481, Registry: "registry-1.docker.io", DockerHub: true},
+		{Source: "ghcr", Port: 7482, Registry: "ghcr.io", DockerHub: false},
+	}
+	if !slices.Equal(dto.OCIRoutes, want) {
+		t.Fatalf("oci routes = %+v", dto.OCIRoutes)
+	}
+	cmd := oneSetupCommand(t, "viewer", dto.SetupCommands)
+	if cmd.Command != "sudo /opt/a mirror-setup --port 7480 --oci dockerhub=7481,ghcr=7482 --docker dockerhub" || !cmd.DockerRestart {
+		t.Fatalf("setup command = %#v", cmd)
+	}
+	raw, _ := json.Marshal(dto.OCIRoutes[0])
+	if string(raw) != `{"source":"dockerhub","port":7481,"registry":"registry-1.docker.io","docker_hub":true}` {
+		t.Fatalf("route JSON = %s", raw)
+	}
+	// Without mirror_oci_ports the agent binds no oci port.
+	m.features[m.ai.ID] = []string{AgentFeatureMirrorClient}
+	if dto, err = m.svc.ServerMirror(m.e.ctx, m.aiCM, m.ai.ID); err != nil || len(dto.OCIRoutes) != 2 || dto.OCIRoutes[0].Port != 0 || dto.OCIRoutes[1].Port != 0 {
+		t.Fatalf("without mirror_oci_ports: %+v, %v", dto.OCIRoutes, err)
+	}
+	// A profile without oci sources lists none, as [].
+	pypi := m.source(t, "pypi", "https://pypi.org/simple", "")
+	plain := m.profile(t, "plain", MirrorProfileSourceRequest{SourceID: pypi.ID, Primary: true})
+	if _, err := m.svc.PutServerMirror(m.e.ctx, m.system, m.ai.ID, ServerMirrorRequest{ProfileID: &plain.ID}); err != nil {
+		t.Fatal(err)
+	}
+	dto, err = m.svc.ServerMirror(m.e.ctx, m.aiCM, m.ai.ID)
+	raw, _ = json.Marshal(dto)
+	if err != nil || dto.OCIRoutes == nil || len(dto.OCIRoutes) != 0 || !strings.Contains(string(raw), `"oci_routes":[]`) {
+		t.Fatalf("without oci sources: %s, %v", raw, err)
+	}
+	// An unassigned server lists none either.
+	if _, err := m.svc.PutServerMirror(m.e.ctx, m.system, m.ai.ID, ServerMirrorRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if dto, err = m.svc.ServerMirror(m.e.ctx, m.aiCM, m.ai.ID); err != nil || dto.OCIRoutes == nil || len(dto.OCIRoutes) != 0 {
+		t.Fatalf("unassigned: %+v, %v", dto.OCIRoutes, err)
 	}
 }

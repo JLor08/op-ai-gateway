@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"net/url"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"regexp"
@@ -102,11 +103,18 @@ func (s *Service) rotatedMirrorIdentities(st mirrorState, serverID string) ([]ro
 }
 
 // Optional mirror-setup flags a target's binary reports (MirrorSetupStatus
-// Flags): --hf, and --no-pypi for a profile without a pypi source (a binary
-// without it applies its --pypi default).
+// Flags): --hf, --no-pypi for a profile without a pypi source (a binary
+// without it applies its --pypi default), and --apt, --oci and --docker.
 const (
 	mirrorSetupFlagHF     = "hf"
 	mirrorSetupFlagNoPypi = "no-pypi"
+	mirrorSetupFlagApt    = "apt"
+	mirrorSetupFlagOCI    = "oci"
+	mirrorSetupFlagDocker = "docker"
+	// maxMirrorSetupListSources is mirror-setup's limit on the sources of
+	// --apt and of --oci (a profile write refuses more,
+	// mirrorProfileRules).
+	maxMirrorSetupListSources = 16
 )
 
 // mirrorSetupCommands builds the one-time system setup command of each
@@ -114,20 +122,18 @@ const (
 // the agent's order; a target without a binary, or whose binary is not an
 // absolute path (a leading dash would read as a sudo option), is skipped.
 // The binary is single-quoted against every shell metacharacter
-// (shellQuote). The flags come from the profile (mirrorPrimarySources) and
-// what the target's binary supports (mirrorSetupArgs); a target that cannot
-// express the profile, a client that never reported, or a port outside the
-// forwarder's range yields none.
-func mirrorSetupCommands(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, client *MirrorClientCaps, containers bool) []MirrorSetupCommandDTO {
+// (shellQuote). The flags come from the profile (mirrorPrimarySources,
+// mirrorSetupSources, the oci ports by mirrorOCIPorts, which needs an agent
+// declaring mirror_oci_ports: ociPorts) and what the target's binary
+// supports (mirrorSetupProfile.args); a target that cannot express the
+// profile, a client that never reported, or a port outside the forwarder's
+// range yields none.
+func mirrorSetupCommands(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, client *MirrorClientCaps, containers, ociPorts bool) []MirrorSetupCommandDTO {
 	out := []MirrorSetupCommandDTO{}
 	if client == nil || client.Port < minMirrorClientPort || client.Port > maxMirrorClientPort {
 		return out
 	}
-	p := mirrorSetupProfile{port: client.Port, containers: containers}
-	p.pypi, p.extras, p.hf = mirrorPrimarySources(prof, sources)
-	if p.pypi == "" && p.hf == "" {
-		return out
-	}
+	p := newMirrorSetupProfile(prof, sources, client, containers, ociPorts)
 	seen := map[string]bool{}
 	for _, set := range client.Setup {
 		native := set.Target == routing.StorageInstallTargetNative
@@ -137,7 +143,10 @@ func mirrorSetupCommands(prof routing.MirrorProfile, sources map[string]routing.
 		}
 		seen[set.Target] = true
 		if args, ok := p.args(set.Flags); ok {
-			out = append(out, MirrorSetupCommandDTO{Target: set.Target, Command: "sudo " + shellQuote(set.Binary) + " " + args})
+			out = append(out, MirrorSetupCommandDTO{
+				Target: set.Target, Command: "sudo " + shellQuote(set.Binary) + " " + args.text,
+				AptToggles: args.apt, DockerRestart: args.docker,
+			})
 		}
 	}
 	return out
@@ -149,19 +158,69 @@ type mirrorSetupProfile struct {
 	pypi       string   // the primary pypi source, "" for none
 	extras     []string // the other pypi sources, in profile order
 	hf         string   // the primary huggingface source, "" for none
+	apt        []mirrorSetupApt
+	oci        []mirrorSetupOCIPort // the usable oci ports, profile order
+	docker     string               // the Docker Hub source of oci, "" for none
 	containers bool
 }
 
-// args are the mirror-setup arguments for a binary supporting flags: --pypi
-// with the extras when the profile has pypi, else --no-pypi (none when the
-// binary lacks it); --hf when the profile has a huggingface source and the
-// binary supports it. ok is false when nothing of the profile can be set up.
-func (p mirrorSetupProfile) args(flags []string) (string, bool) {
+// newMirrorSetupProfile collects what the setup commands of client express
+// of prof: at most maxMirrorSetupListSources apt sources and oci ports
+// (mirror-setup refuses more), and the first oci source with a usable port
+// that is Docker Hub's (the agent's choice for --docker).
+func newMirrorSetupProfile(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, client *MirrorClientCaps, containers, ociPorts bool) mirrorSetupProfile {
+	p := mirrorSetupProfile{port: client.Port, containers: containers}
+	p.pypi, p.extras, p.hf = mirrorPrimarySources(prof, sources)
+	apt, oci := mirrorSetupSources(prof, sources)
+	p.apt = apt[:min(len(apt), maxMirrorSetupListSources)]
+	for i, port := range mirrorOCIPorts(oci, client, ociPorts) {
+		if port == 0 || len(p.oci) == maxMirrorSetupListSources {
+			continue
+		}
+		p.oci = append(p.oci, mirrorSetupOCIPort{name: oci[i].name, port: port})
+		if oci[i].dockerHub && p.docker == "" {
+			p.docker = oci[i].name
+		}
+	}
+	return p
+}
+
+// mirrorSetupArgs are the mirror-setup arguments of one target, with
+// whether they carry --apt and --docker.
+type mirrorSetupArgs struct {
+	text        string
+	apt, docker bool
+}
+
+// args are the mirror-setup arguments for a binary supporting flags, in
+// this order: --port; the system tools (systemToolsArgs); --apt (aptArgs);
+// --oci and --docker (ociArgs); --containers. ok is false when none of the
+// system tools, apt and oci parts can be set up.
+func (p mirrorSetupProfile) args(flags []string) (mirrorSetupArgs, bool) {
+	tools := p.systemToolsArgs(flags)
+	apt := p.aptArgs(flags)
+	oci, docker := p.ociArgs(flags)
+	if tools == "" && apt == "" && oci == "" {
+		return mirrorSetupArgs{}, false
+	}
+	text := "mirror-setup --port " + strconv.Itoa(p.port) + tools + apt + oci + docker
+	if p.containers {
+		text += " --containers"
+	}
+	return mirrorSetupArgs{text: text, apt: apt != "", docker: docker != ""}, true
+}
+
+// systemToolsArgs is the system-tools part: --system-tools with --pypi and
+// the extras when the profile has pypi, else --no-pypi (none when the binary
+// lacks it); --hf when the profile has a huggingface source and the binary
+// supports it. "" when the profile has neither pypi nor a huggingface source
+// the binary can set up.
+func (p mirrorSetupProfile) systemToolsArgs(flags []string) string {
 	hf := p.hf != "" && slices.Contains(flags, mirrorSetupFlagHF)
 	if p.pypi == "" && !hf {
-		return "", false
+		return ""
 	}
-	args := "mirror-setup --port " + strconv.Itoa(p.port) + " --system-tools"
+	args := " --system-tools"
 	switch {
 	case p.pypi != "":
 		args += " --pypi " + p.pypi
@@ -172,15 +231,146 @@ func (p mirrorSetupProfile) args(flags []string) (string, bool) {
 		args += " --no-pypi"
 	default:
 		// The binary would apply its --pypi default.
-		return "", false
+		return ""
 	}
 	if hf {
 		args += " --hf " + p.hf
 	}
-	if p.containers {
-		args += " --containers"
+	return args
+}
+
+// aptArgs is the apt part, --apt NAME=URL,... in profile order with the
+// whole value quoted (shellQuote), for a binary supporting the apt flag; ""
+// without apt sources.
+func (p mirrorSetupProfile) aptArgs(flags []string) string {
+	if len(p.apt) == 0 || !slices.Contains(flags, mirrorSetupFlagApt) {
+		return ""
 	}
-	return args, true
+	pairs := make([]string, 0, len(p.apt))
+	for _, a := range p.apt {
+		pairs = append(pairs, a.name+"="+a.url)
+	}
+	return " --apt " + shellQuote(strings.Join(pairs, ","))
+}
+
+// ociArgs are the oci part, --oci NAME=PORT,... in profile order (the order
+// the agent's setup status compares), for a binary supporting the oci flag,
+// and --docker with the Docker Hub source for one supporting the docker
+// flag; "" for each part that does not apply.
+func (p mirrorSetupProfile) ociArgs(flags []string) (oci, docker string) {
+	if len(p.oci) == 0 || !slices.Contains(flags, mirrorSetupFlagOCI) {
+		return "", ""
+	}
+	pairs := make([]string, 0, len(p.oci))
+	for _, o := range p.oci {
+		pairs = append(pairs, o.name+"="+strconv.Itoa(o.port))
+	}
+	oci = " --oci " + shellQuote(strings.Join(pairs, ","))
+	if p.docker != "" && slices.Contains(flags, mirrorSetupFlagDocker) {
+		docker = " --docker " + p.docker
+	}
+	return oci, docker
+}
+
+// mirrorSetupApt is one apt source of a setup command: its name and the
+// upstream base URL the host's apt entries name (the client route's
+// base_url, which the agent's setup status compares as is).
+type mirrorSetupApt struct {
+	name, url string
+}
+
+// mirrorSetupOCI is one oci source with a port offset: its name and offset,
+// the upstream registry (the base_url host) and whether it is Docker Hub's
+// (library_prefix "true").
+type mirrorSetupOCI struct {
+	name      string
+	offset    int
+	registry  string
+	dockerHub bool
+}
+
+// mirrorSetupOCIPort is one --oci NAME=PORT.
+type mirrorSetupOCIPort struct {
+	name string
+	port int
+}
+
+// mirrorSetupSources are prof's apt sources with a base URL mirror-setup
+// accepts (non-empty, no comma: --apt splits on it) and its oci sources with
+// a port offset, each in profile order. A source whose stored config cannot
+// be read is left out (the document routes it without config).
+func mirrorSetupSources(prof routing.MirrorProfile, sources map[string]routing.MirrorSource) (apt []mirrorSetupApt, oci []mirrorSetupOCI) {
+	for _, ps := range prof.Sources {
+		src, ok := sources[ps.SourceID]
+		if !ok || (src.Type != mirrorAptType && src.Type != mirrorOCIType) {
+			continue
+		}
+		cfg, err := decodeMirrorSourceConfig(src)
+		if err != nil {
+			continue
+		}
+		switch {
+		case src.Type == mirrorAptType:
+			if u := cfg[mirrorBaseURLField]; u != "" && !strings.Contains(u, ",") {
+				apt = append(apt, mirrorSetupApt{name: src.Name, url: u})
+			}
+		case ps.PortOffset >= 0:
+			oci = append(oci, mirrorSetupOCI{
+				name: src.Name, offset: ps.PortOffset, registry: mirrorURLHost(cfg[mirrorBaseURLField]),
+				dockerHub: cfg[mirrorOCILibraryPrefixField] == "true",
+			})
+		}
+	}
+	return apt, oci
+}
+
+// mirrorURLHost is the host (with its port, if any) of a URL, "" when it
+// has none.
+func mirrorURLHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
+// mirrorOCIPorts are the forwarder ports of oci on client's server, by the
+// agent's static rule (forward.ociWanted): the base port plus the offset,
+// usable when within the forwarder's port range, not the client port and
+// not an earlier source's; 0 for an unusable one. All are 0 without an
+// agent declaring mirror_oci_ports (ociPorts: it binds none) or without a
+// base port in range.
+func mirrorOCIPorts(oci []mirrorSetupOCI, client *MirrorClientCaps, ociPorts bool) []int {
+	out := make([]int, len(oci))
+	if !ociPorts || client == nil || client.OCIBasePort < minMirrorClientPort || client.OCIBasePort > maxMirrorClientPort {
+		return out
+	}
+	taken := map[int]bool{}
+	for i, o := range oci {
+		if o.offset > maxMirrorClientPort {
+			continue
+		}
+		port := client.OCIBasePort + o.offset
+		if port > maxMirrorClientPort || port == client.Port || taken[port] {
+			continue
+		}
+		taken[port] = true
+		out[i] = port
+	}
+	return out
+}
+
+// mirrorOCIRoutes are prof's oci sources with a port offset, in profile
+// order, with their port on client's server (mirrorOCIPorts, 0 when
+// unusable), registry and Docker Hub flag; empty without.
+func mirrorOCIRoutes(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, client *MirrorClientCaps, ociPorts bool) []MirrorOCIRouteDTO {
+	_, oci := mirrorSetupSources(prof, sources)
+	ports := mirrorOCIPorts(oci, client, ociPorts)
+	out := make([]MirrorOCIRouteDTO, 0, len(oci))
+	for i, o := range oci {
+		out = append(out, MirrorOCIRouteDTO{Source: o.name, Port: ports[i], Registry: o.registry, DockerHub: o.dockerHub})
+	}
+	return out
 }
 
 // mirrorPrimarySources are the names of prof's sources a setup command
