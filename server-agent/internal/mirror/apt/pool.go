@@ -15,10 +15,10 @@ import (
 	"sync/atomic"
 )
 
-// poolFile is what a Packages stanza says about a package file.
+// poolFile is what a Packages stanza says about a package file: its
+// SHA-256 (the Size the stanza must carry is implied by it and not kept).
 type poolFile struct {
-	sha  [32]byte
-	size int64
+	sha [32]byte
 }
 
 // poolIndex is a parsed Packages file: its package files by Filename. A
@@ -29,17 +29,22 @@ type poolIndex struct {
 }
 
 // poolLookup finds the package file p in the Packages files the source
-// holds: for each held release (InRelease, else Release, per suite), for
-// each listed Packages group, the first variant whose by-hash entry is held.
-// found reports a listing; anyHeld whether the source holds any Packages
-// file at all.
+// holds: for each suite with a stored release (the fresher of InRelease and
+// Release), for each listed Packages group, the first variant whose by-hash
+// entry is stored. found reports a listing; anyHeld whether the source holds
+// any Packages file at all.
+//
+// It reads the local store through localEntry, so it also works on a fill's
+// refetch handler (a peer cache whose Held is always false): a fill takes
+// the release and index keys before the pool paths, and a pool path the
+// plain handler found unlisted is looked up again in what the store holds
+// by then (a release not parsed yet is re-taken from the holder).
 func (h *handler) poolLookup(ctx context.Context, p string) (f poolFile, found, anyHeld bool) {
-	for _, key := range h.st.lists.get(h.env) {
-		rel := h.heldRelease(ctx, key)
+	for _, suite := range h.st.lists.get(h.env) {
+		rel := h.localRelease(ctx, suite)
 		if rel == nil {
 			continue
 		}
-		suite, _ := suiteOfRelease(key)
 		for _, g := range rel.groups {
 			idx := h.groupIndex(ctx, rel, suite, g)
 			if idx == nil {
@@ -66,13 +71,13 @@ func (h *handler) groupIndex(ctx context.Context, rel *release, suite string, g 
 	return nil
 }
 
-// packagesIndex returns the parsed Packages file held under key (named
-// name, which tells its compression): the cached index while the stored
-// entry's SHA-256 is the one parsed, else the stored file parsed now. Nil
-// when key is not held. upstream is the file's URL, should the entry go
-// away before it is opened.
+// packagesIndex returns the parsed Packages file stored under key
+// (localEntry; named name, which tells its compression): the cached index
+// while the stored entry's SHA-256 is the one parsed, else the stored file
+// parsed now. Nil when key is not stored. upstream is the file's URL,
+// should the entry go away before it is opened.
 func (s *state) packagesIndex(ctx context.Context, env mirror.Env, key, name, upstream string) *poolIndex {
-	e, ok := env.Held(key)
+	e, ok := localEntry(env, key)
 	if !ok {
 		return nil
 	}
@@ -173,15 +178,13 @@ func (s *stanza) addTo(files map[string]poolFile) {
 	if _, dup := files[s.filename]; dup {
 		return
 	}
-	size, err := strconv.ParseInt(s.size, 10, 64)
-	if err != nil || size < 0 {
+	if size, err := strconv.ParseInt(s.size, 10, 64); err != nil || size < 0 {
 		return
 	}
 	var f poolFile
 	if n, err := hex.Decode(f.sha[:], []byte(s.sha)); err != nil || n != len(f.sha) || len(s.sha) != 2*len(f.sha) {
 		return
 	}
-	f.size = size
 	files[s.filename] = f
 }
 

@@ -55,7 +55,7 @@ func TestParsePackages(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		f, ok := files[helloPath]
-		if len(files) != 1 || !ok || f.size != 12 || fmt.Sprintf("%x", f.sha[:]) != sha(helloDeb) {
+		if len(files) != 1 || !ok || fmt.Sprintf("%x", f.sha[:]) != sha(helloDeb) {
 			t.Fatalf("%s: %v", name, files)
 		}
 	}

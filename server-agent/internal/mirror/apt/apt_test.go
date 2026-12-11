@@ -6,6 +6,7 @@ package apt
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -731,5 +732,180 @@ func TestAptDescriptor(t *testing.T) {
 	}
 	if got := ByHashKey("noble", "", "ab"); got != "dists/noble/by-hash/SHA256/ab" {
 		t.Errorf("ByHashKey = %q", got)
+	}
+}
+
+// TestAptIndexUsesFresherRelease: with both an InRelease and a Release
+// stored, indexes are checked against the one fetched last.
+func TestAptIndexUsesFresherRelease(t *testing.T) {
+	e := newAptEnv(t, true)
+	wantStatus(t, e.get(inRelease), http.StatusOK)
+	e.age(inRelease, time.Hour)
+	de := gzipBytes([]byte("Package: hello\nDescription-de: Beispiel\n"))
+	newer := releaseText(true, map[string][]byte{
+		binDir + "/Packages.xz":       e.fx.xz,
+		"main/i18n/Translation-de.gz": de,
+	})
+	e.up.set(releaseKey, newer)
+	e.up.set(ByHashKey("noble", "main/i18n", sha(de)), de)
+	wantStatus(t, e.get(releaseKey), http.StatusOK)
+	a := e.get("dists/noble/main/i18n/Translation-de.gz")
+	wantStatus(t, a, http.StatusOK)
+	if !bytes.Equal(a.body, de) {
+		t.Fatal("Translation-de body differs")
+	}
+	// Listed only in the older InRelease: not listed any more.
+	wantPlain404(t, e.get("dists/noble/main/i18n/Translation-en.gz"))
+}
+
+// peerAnswers is a mirror.PeerFunc serving pages by key (else a 404 with
+// miss-offline, as a holder without the key answers), logging the keys.
+type peerAnswers struct {
+	mu    sync.Mutex
+	pages map[string][]byte
+	got   []string
+}
+
+func (p *peerAnswers) get(_ context.Context, _ mirror.Source, key string, _ http.Header) (*http.Response, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.got = append(p.got, key)
+	resp := &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}
+	if b, ok := p.pages[key]; ok {
+		resp.StatusCode, resp.Body, resp.ContentLength = http.StatusOK, io.NopCloser(bytes.NewReader(b)), int64(len(b))
+		return resp, nil
+	}
+	resp.Header.Set(mirror.HeaderMirror, mirror.MissOffline)
+	return resp, nil
+}
+
+func (p *peerAnswers) requests() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.got)
+}
+
+// TestAptRefetchPoolLookupReadsLocalStore: on a fill's refetch handler (a
+// peer cache whose Held is always false) the pool lookup still finds the
+// Packages listing the store holds, and takes the package file from the
+// holder, verified.
+func TestAptRefetchPoolLookupReadsLocalStore(t *testing.T) {
+	e := newAptEnv(t, true)
+	peer := &peerAnswers{pages: map[string][]byte{inRelease: e.fx.inRelease, helloPath: []byte("hello-deb-v2")}}
+	refetch := mirror.Env{Source: e.src, Cache: mirror.NewPeerCache(e.st, peer.get, true), Origin: store.OriginPrefill}
+	h := e.a.Handler(refetch)
+	serve := func(handler http.Handler) answer {
+		rec := httptest.NewRecorder()
+		aborted := false
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					aborted = p == http.ErrAbortHandler
+				}
+			}()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+helloPath, http.NoBody))
+		}()
+		return answer{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes(), aborted: aborted}
+	}
+	// Nothing stored yet: no Packages file at all.
+	if a := serve(h); a.status != http.StatusNotFound || a.header.Get(mirror.HeaderMirror) != mirror.MissOffline {
+		t.Fatalf("no Packages stored: status %d, header %v", a.status, a.header)
+	}
+	wantStatus(t, e.get(xzPath), http.StatusOK) // the release and the index are stored now
+	if a := serve(h); !a.aborted && a.status != http.StatusBadGateway {
+		t.Fatalf("tampered holder copy: status %d", a.status)
+	}
+	if e.stored(helloPath) {
+		t.Fatal("tampered holder copy stored")
+	}
+	peer.mu.Lock()
+	peer.pages[helloPath] = helloDeb
+	peer.mu.Unlock()
+	a := serve(h)
+	wantStatus(t, a, http.StatusOK)
+	if !bytes.Equal(a.body, helloDeb) || !e.stored(helloPath) {
+		t.Fatalf("pool file from the holder: body %q, stored %v", a.body, e.stored(helloPath))
+	}
+	if got := peer.requests(); !slices.Equal(got, []string{helloPath, helloPath}) {
+		t.Fatalf("holder requests %v, want the package file only (the release was parsed already)", got)
+	}
+	// A new adapter has nothing parsed: the release is re-taken from the
+	// holder (a refetch), the Packages file read from the store.
+	h2 := New().Handler(refetch)
+	if _, _, err := e.st.Remove(e.src.Name, helloPath); err != nil {
+		t.Fatal(err)
+	}
+	peer.mu.Lock()
+	peer.got = nil
+	peer.mu.Unlock()
+	wantStatus(t, serve(h2), http.StatusOK)
+	if got := peer.requests(); !slices.Equal(got, []string{inRelease, helloPath}) {
+		t.Fatalf("holder requests with empty caches %v", got)
+	}
+}
+
+func TestReleaseListsKeepNoStaleList(t *testing.T) {
+	e := newAptEnv(t, true)
+	l := newReleaseLists(time.Now)
+	calls := 0
+	l.find = func(env mirror.Env) []string {
+		calls++
+		// A release of a new suite is stored while the store is searched.
+		l.noteStored(env.Source.Name, "dists/jammy/InRelease")
+		return []string{"noble"}
+	}
+	if got := l.get(e.env()); !slices.Equal(got, []string{"noble"}) {
+		t.Fatalf("first get %v", got)
+	}
+	l.find = func(mirror.Env) []string { calls++; return []string{"jammy", "noble"} }
+	if got := l.get(e.env()); !slices.Equal(got, []string{"jammy", "noble"}) {
+		t.Fatalf("second get %v: the stale list was kept", got)
+	}
+	l.noteStored(e.src.Name, "dists/noble/Release") // listed: the list stays
+	l.get(e.env())
+	if calls != 2 {
+		t.Fatalf("store searched %d times, want 2", calls)
+	}
+	l.noteStored(e.src.Name, "dists/focal/InRelease")
+	if got := l.get(e.env()); calls != 3 || !slices.Equal(got, []string{"jammy", "noble"}) {
+		t.Fatalf("after a new suite: %d searches, %v", calls, got)
+	}
+}
+
+func TestReleaseCacheBound(t *testing.T) {
+	st := newState(maxCachedPackages)
+	for i := range maxCachedReleases + 1 {
+		st.releases.put("ubuntu", fmt.Sprintf("dists/s%03d/InRelease", i), "sha", &release{})
+	}
+	if _, ok := st.releases.get("ubuntu", "dists/s000/InRelease", "sha"); ok {
+		t.Error("the least recently used release was kept past the bound")
+	}
+	for _, i := range []int{1, maxCachedReleases} {
+		if _, ok := st.releases.get("ubuntu", fmt.Sprintf("dists/s%03d/InRelease", i), "sha"); !ok {
+			t.Errorf("release %d evicted", i)
+		}
+	}
+	if _, ok := st.releases.get("ubuntu", "dists/s001/InRelease", "other"); ok {
+		t.Error("a release returned for another SHA-256")
+	}
+}
+
+func TestFindSuitesBound(t *testing.T) {
+	e := newAptEnv(t, true)
+	for i := range maxFoundReleases + 44 {
+		w, err := e.st.Begin(e.src.Name, fmt.Sprintf("dists/s%03d/InRelease", i), store.KindMeta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Commit(nil, store.OriginOnDemand, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := findSuites(e.env())
+	if len(got) != maxFoundReleases || got[0] != "s000" || got[len(got)-1] != fmt.Sprintf("s%03d", maxFoundReleases-1) {
+		t.Fatalf("%d suites (%s..%s), want the first %d", len(got), got[0], got[len(got)-1], maxFoundReleases)
 	}
 }

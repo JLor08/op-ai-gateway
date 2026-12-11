@@ -150,6 +150,15 @@ func (e Env) Held(key string) (store.Entry, bool) {
 	return e.Cache.held(e.Source.Name, key, e.Origin)
 }
 
+// Stored returns the entry of key as the local store holds it, on every
+// cache -- also on a peer cache with refetchMeta, where Held is always false
+// -- without touching it. It is for an adapter that must see what is already
+// stored locally whatever the cache's metadata mode: the apt pool lookup on
+// a fill's refetch handler reads the Packages files the fill wrote.
+func (e Env) Stored(key string) (store.Entry, bool) {
+	return e.Cache.st.Lookup(e.Source.Name, key)
+}
+
 // maxBaseLen bounds a base URL taken from a request header.
 const maxBaseLen = 512
 

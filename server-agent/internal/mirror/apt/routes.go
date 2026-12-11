@@ -89,17 +89,20 @@ func (h *handler) serveRelease(w http.ResponseWriter, r *http.Request, suite str
 }
 
 // serveReleasePair answers Release or Release.gpg (asked), refreshing them
-// as a pair: Release first, then Release.gpg. The signature counts as fresh
-// only while it is younger than the Release it belongs to (and than
-// releaseTTL), so a renewed Release always comes with its signature.
+// as a pair: Release first, then Release.gpg. A stored signature fetched no
+// later than the Release it belongs to is refreshed whatever its age, so a
+// renewed Release always comes with its signature. The comparison is of the
+// two entries' FetchedAt stamps, both set by the store's clock; no clock is
+// read here.
 func (h *handler) serveReleasePair(w http.ResponseWriter, r *http.Request, suite, asked string) {
 	e, body, err := h.meta(r.Context(), releaseKeyName(suite, nameRelease), releaseTTL)
+	gpgKey := releaseKeyName(suite, nameGPG)
 	gpgTTL := releaseTTL
-	if err == nil {
-		gpgTTL = min(gpgTTL, time.Since(e.FetchedAt))
+	if g, ok := heldIf(err == nil, h.env, gpgKey); ok && !g.FetchedAt.After(e.FetchedAt) {
+		gpgTTL = 0 // older than its Release: refresh
 	}
 	if err == nil || asked == nameGPG {
-		ge, gb, gerr := h.meta(r.Context(), releaseKeyName(suite, nameGPG), gpgTTL)
+		ge, gb, gerr := h.meta(r.Context(), gpgKey, gpgTTL)
 		if asked == nameGPG {
 			e, body, err = ge, gb, gerr
 		}
@@ -166,8 +169,20 @@ func (h *handler) serveListed(w http.ResponseWriter, r *http.Request, rel *relea
 	}
 }
 
+// heldIf is Env.Held of key when cond holds, else nothing.
+func heldIf(cond bool, env mirror.Env, key string) (store.Entry, bool) {
+	if !cond {
+		return store.Entry{}, false
+	}
+	return env.Held(key)
+}
+
 // listedURL is the upstream URL of the file p of suite listed in rel, whose
-// by-hash key is key.
+// by-hash key is key: the by-hash URL when the release sets Acquire-By-Hash,
+// else the path URL. That holds for a by-hash request too: an archive
+// without Acquire-By-Hash need not publish a by-hash tree, while the listed
+// path is what the release vouches for, and the content is checked against
+// the listed hash either way.
 func (h *handler) listedURL(rel *release, suite, p, key string) string {
 	if rel.AcquireByHash {
 		return h.base + key

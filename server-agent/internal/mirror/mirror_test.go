@@ -217,3 +217,29 @@ func TestErrorStatus(t *testing.T) {
 		}
 	}
 }
+
+// TestEnvStoredOnRefetchCache: Held is false on a peer cache that refetches
+// metadata; Stored still reports the local entry.
+func TestEnvStoredOnRefetchCache(t *testing.T) {
+	st, err := store.Open(t.TempDir(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	get := func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		return nil, errors.New("no peer")
+	}
+	env := Env{Source: Source{Name: "src"}, Cache: NewPeerCache(st, get, true)}
+	if _, err := env.PutArtifact("k", []byte("body"), sum([]byte("body")), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := env.Held("k"); ok {
+		t.Fatal("Held true on a refetch cache")
+	}
+	if e, ok := env.Stored("k"); !ok || e.Key != "k" {
+		t.Fatalf("Stored = %+v, %v", e, ok)
+	}
+	if _, ok := env.Stored("other"); ok {
+		t.Fatal("Stored true for a missing key")
+	}
+}

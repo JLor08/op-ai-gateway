@@ -230,78 +230,106 @@ func suiteOfRelease(key string) (string, bool) {
 	return suite, true
 }
 
-// releaseLists keeps per source the keys of its held releases (one per
-// suite: InRelease, else Release), so a pool lookup does not search the
-// store each time. A list is renewed after releaseListTTL, and at once when
-// the adapter stores a release it does not hold.
+// releaseLists keeps per source the suites it holds a release of
+// (InRelease or Release), so a pool lookup does not search the store each
+// time. A list is renewed after releaseListTTL, and at once when the
+// adapter stores a release of a suite the list does not have.
+//
+// gen counts per source the stores of a release of an unlisted suite: a
+// list computed while gen changed is returned but not kept, so a lookup
+// that searched the store before such a store never puts back a list
+// without that suite.
 type releaseLists struct {
 	now func() time.Time
-	mu  sync.Mutex
-	by  map[string]heldList
+	// find searches the store (findSuites; a seam for tests).
+	find func(env mirror.Env) []string
+	mu   sync.Mutex
+	by   map[string]heldList
+	gen  map[string]uint64
 }
 
 type heldList struct {
-	keys []string
-	at   time.Time
+	suites []string
+	at     time.Time
 }
 
 func newReleaseLists(now func() time.Time) *releaseLists {
-	return &releaseLists{now: now, by: map[string]heldList{}}
+	return &releaseLists{now: now, find: findSuites, by: map[string]heldList{}, gen: map[string]uint64{}}
 }
 
-// get returns the held release keys of env's source.
+// get returns the suites env's source holds a release of, sorted.
 func (l *releaseLists) get(env mirror.Env) []string {
 	name := env.Source.Name
 	l.mu.Lock()
 	hl, ok := l.by[name]
+	gen := l.gen[name]
 	l.mu.Unlock()
 	if ok && l.now().Sub(hl.at) < releaseListTTL {
-		return hl.keys
+		return hl.suites
 	}
-	keys := findReleases(env)
+	suites := l.find(env)
 	l.mu.Lock()
-	l.by[name] = heldList{keys: keys, at: l.now()}
+	if l.gen[name] == gen {
+		l.by[name] = heldList{suites: suites, at: l.now()}
+	}
 	l.mu.Unlock()
-	return keys
+	return suites
 }
 
 // noteStored renews source's list when key (a release just served or
-// fetched) is not in it.
+// fetched) is of a suite the list does not have, or no list is kept (one
+// may be being computed).
 func (l *releaseLists) noteStored(source, key string) {
+	suite, ok := suiteOfRelease(key)
+	if !ok {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if hl, ok := l.by[source]; ok && !slices.Contains(hl.keys, key) {
-		delete(l.by, source)
+	if hl, ok := l.by[source]; ok && slices.Contains(hl.suites, suite) {
+		return
 	}
+	delete(l.by, source)
+	l.gen[source]++
 }
 
-// findReleases searches the store for env's source's releases: every
-// InRelease, then the Release of each suite without one.
-func findReleases(env mirror.Env) []string {
-	var keys []string
-	signed := map[string]bool{}
-	for _, e := range env.Find(distsPrefix, "/"+nameInRelease, maxFoundReleases) {
-		if suite, ok := suiteOfRelease(e.Key); ok {
-			keys = append(keys, e.Key)
-			signed[suite] = true
+// findSuites searches the store for the suites of env's source that have a
+// stored InRelease or Release, at most maxFoundReleases of each.
+func findSuites(env mirror.Env) []string {
+	seen := map[string]bool{}
+	for _, name := range []string{nameInRelease, nameRelease} {
+		for _, e := range env.Find(distsPrefix, "/"+name, maxFoundReleases) {
+			if suite, ok := suiteOfRelease(e.Key); ok {
+				seen[suite] = true
+			}
 		}
 	}
-	for _, e := range env.Find(distsPrefix, "/"+nameRelease, maxFoundReleases) {
-		if suite, ok := suiteOfRelease(e.Key); ok && !signed[suite] {
-			keys = append(keys, e.Key)
-		}
-	}
-	return keys
+	return slices.Sorted(maps.Keys(seen))
 }
 
-// suiteRelease returns the suite's release: the held InRelease, else the
-// held Release, else the InRelease (then the Release) fetched now.
-func (h *handler) suiteRelease(ctx context.Context, suite string) (*release, error) {
+// freshestRelease returns the key and entry of the suite's release as
+// lookup finds it: of a stored InRelease and Release the one fetched last
+// (InRelease on a tie), so a Release refreshed after a stale InRelease is
+// the one indexes are checked against.
+func freshestRelease(suite string, lookup func(key string) (store.Entry, bool)) (string, store.Entry, bool) {
+	var (
+		bestKey string
+		best    store.Entry
+	)
 	for _, name := range []string{nameInRelease, nameRelease} {
 		key := releaseKeyName(suite, name)
-		if e, ok := h.env.Held(key); ok {
-			return h.parsedRelease(ctx, key, e)
+		if e, ok := lookup(key); ok && (bestKey == "" || e.FetchedAt.After(best.FetchedAt)) {
+			bestKey, best = key, e
 		}
+	}
+	return bestKey, best, bestKey != ""
+}
+
+// suiteRelease returns the suite's release: the fresher held one of
+// InRelease and Release, else the InRelease (then the Release) fetched now.
+func (h *handler) suiteRelease(ctx context.Context, suite string) (*release, error) {
+	if key, e, ok := freshestRelease(suite, h.env.Held); ok {
+		return h.parsedRelease(ctx, key, e)
 	}
 	rel, err := h.loadRelease(ctx, releaseKeyName(suite, nameInRelease))
 	if err != nil && isNotFound(err) {
@@ -310,10 +338,10 @@ func (h *handler) suiteRelease(ctx context.Context, suite string) (*release, err
 	return rel, err
 }
 
-// heldRelease returns the parsed release stored under key, nil when it is
-// not held.
-func (h *handler) heldRelease(ctx context.Context, key string) *release {
-	e, ok := h.env.Held(key)
+// localRelease returns the suite's parsed release as the local store holds
+// it (localEntry), nil when none is stored or it cannot be read.
+func (h *handler) localRelease(ctx context.Context, suite string) *release {
+	key, e, ok := freshestRelease(suite, func(key string) (store.Entry, bool) { return localEntry(h.env, key) })
 	if !ok {
 		return nil
 	}
@@ -322,6 +350,17 @@ func (h *handler) heldRelease(ctx context.Context, key string) *release {
 		return nil
 	}
 	return rel
+}
+
+// localEntry is the local entry of key: Env.Held (which touches it for
+// retention), else Env.Stored. On the main cache both agree; on a fill's
+// peer cache that refetches metadata Held is always false, and Stored lets
+// the pool lookup still read what the fill already wrote.
+func localEntry(env mirror.Env, key string) (store.Entry, bool) {
+	if e, ok := env.Held(key); ok {
+		return e, true
+	}
+	return env.Stored(key)
 }
 
 // parsedRelease returns the release of key, held as e: the cached parse of
