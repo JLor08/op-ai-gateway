@@ -135,6 +135,20 @@ describe('ServerMirrorSection', () => {
     expect(writeText).toHaveBeenCalledWith(nativeCommand);
   });
 
+  it('shows a source port and the label of its code', async () => {
+    const base = mirror();
+    renderIt({
+      ...base,
+      client: {
+        ...base.client!,
+        sources: [{ name: 'ghcr', state: 'down', port: 7482, code: 'mirror.port_unavailable' }],
+      },
+    });
+    const sources = await screen.findByRole('table', { name: t.mirrorServerSources });
+    expect(within(sources).getByText('7482')).toBeInTheDocument();
+    expect(within(sources).getByText(t.errorMirrorPortUnavailable)).toBeInTheDocument();
+  });
+
   it('highlights an outdated setup only', async () => {
     renderIt(mirror());
     const outdated = await screen.findByTestId('server-mirror-setup-native');

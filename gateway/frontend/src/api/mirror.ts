@@ -256,6 +256,10 @@ export interface MirrorSourceStatus {
   name: string;
   state: string;
   active_server_id?: string;
+  // The own-port (oci) source's local port; 0 when it cannot be served.
+  port?: number;
+  // Why the source is not served ('mirror.port_unavailable', ...).
+  code?: string;
 }
 
 export interface MirrorConfigFile {
@@ -298,6 +302,19 @@ export interface MirrorSetupCommand {
   target: string;
   // Already shell-quoted by the gateway: shown and copied verbatim.
   command: string;
+  // The command carries --apt: the apt-only toggles apply.
+  apt_toggles?: boolean;
+  // The command carries --docker: the Docker daemon needs a restart.
+  docker_restart?: boolean;
+}
+
+// One oci source's route: the registry it replaces and the local port that
+// serves it (0 when unusable or the agent lacks mirror_oci_ports).
+export interface MirrorOCIRoute {
+  source: string;
+  port: number;
+  registry: string;
+  docker_hub: boolean;
 }
 
 export interface ServerMirror {
@@ -309,6 +326,7 @@ export interface ServerMirror {
   declared: boolean;
   client: MirrorClientCaps | null;
   setup_commands: MirrorSetupCommand[];
+  oci_routes?: MirrorOCIRoute[];
   // The profile's sources the server has no network path to.
   no_network_path: string[];
 }

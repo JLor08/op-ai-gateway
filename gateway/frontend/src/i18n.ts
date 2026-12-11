@@ -5611,6 +5611,21 @@ const de = {
   mirrorServerNoSetupCommands:
     'Kein Einrichtungsbefehl: Das Profil hat keine pypi-Quelle, oder der Agent meldet kein Einrichtungsprogramm.',
   mirrorCopyCommand: (a: string) => `Befehl für ${a} kopieren`,
+  mirrorSetupExclusive: 'Nur über den Mirror (apt-Quellen exklusiv)',
+  mirrorSetupExclusiveHelp:
+    'Entfernt die Standard-Paketquellen der Distribution, apt nutzt dann nur noch den Mirror.',
+  mirrorSetupIgnoreValidUntil: 'Valid-Until ignorieren',
+  mirrorSetupIgnoreValidUntilWarning:
+    'Signierte Paketlisten werden auch nach Ablauf ihrer Gültigkeit akzeptiert, solange der Mirror offline ist. Das schwächt den Schutz von apt vor veralteten Listen.',
+  mirrorSetupDockerRestart:
+    'Danach den Docker-Dienst neu starten, damit er den Mirror als Registry-Mirror übernimmt.',
+  mirrorServerPort: 'Port',
+  errorMirrorPortUnavailable: 'Port nicht verfügbar',
+  mirrorOciRoutesTitle: 'OCI-Images über den Mirror ziehen',
+  mirrorOciRouteRewrite: (a: string, b: number) => `${a}/<image> ziehen als 127.0.0.1:${b}/<image>`,
+  mirrorOciRouteDockerHub: (a: number) =>
+    `Docker Hub: Images über 127.0.0.1:${a} ziehen oder den Mirror im Docker-Daemon eintragen`,
+  mirrorOciRouteNoPort: 'Kein Port verfügbar (Quelle wird nicht bedient)',
   mirrorServerContainerEnv: 'Umgebung für Container',
   mirrorCopyContainerEnv: 'Umgebung kopieren',
 } satisfies Record<string, PortalMessageValue>;
@@ -10665,6 +10680,21 @@ const en: PortalMessages = {
   mirrorServerNoSetupCommands:
     'No setup command: the profile has no pypi source, or the agent reports no setup binary.',
   mirrorCopyCommand: (a: string) => `Copy the command for ${a}`,
+  mirrorSetupExclusive: 'Mirror only (exclusive apt sources)',
+  mirrorSetupExclusiveHelp:
+    "Removes the distribution's default package sources, so apt uses only the mirror.",
+  mirrorSetupIgnoreValidUntil: 'Ignore Valid-Until',
+  mirrorSetupIgnoreValidUntilWarning:
+    "Signed package lists keep being accepted after their validity period while the mirror is offline. This weakens apt's protection against stale lists.",
+  mirrorSetupDockerRestart:
+    'Restart the Docker service afterwards so that it picks up the mirror as a registry mirror.',
+  mirrorServerPort: 'Port',
+  errorMirrorPortUnavailable: 'Port unavailable',
+  mirrorOciRoutesTitle: 'Pulling OCI images through the mirror',
+  mirrorOciRouteRewrite: (a: string, b: number) => `Pull ${a}/<image> as 127.0.0.1:${b}/<image>`,
+  mirrorOciRouteDockerHub: (a: number) =>
+    `Docker Hub: pull images through 127.0.0.1:${a} or set the mirror in the Docker daemon`,
+  mirrorOciRouteNoPort: 'No port available (the source is not served)',
   mirrorServerContainerEnv: 'Environment for containers',
   mirrorCopyContainerEnv: 'Copy the environment',
 };
