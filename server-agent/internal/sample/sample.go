@@ -362,7 +362,7 @@ type MirrorSetupStatus struct {
 	SystemTools bool   `json:"system_tools"`
 	Containers  bool   `json:"containers"`
 	// Flags are the optional mirror-setup flags the target's binary
-	// supports: "hf", "no-pypi".
+	// supports: "hf", "no-pypi", "apt", "oci", "docker".
 	Flags []string `json:"flags,omitempty"`
 }
 
