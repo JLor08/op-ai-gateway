@@ -16121,9 +16121,10 @@ must not write.
   the host entries; this replaces the design's `--apt <names>`) and writes a deb822 twin of every
   matching host entry to `/etc/apt/sources.list.d/op-ai-mirror.sources`, copying `Signed-By`,
   `Architectures` and `Trusted`; `--exclusive` disables the matched originals in place with
-  markers the restore removes exactly, a deb822 stanza only when every URI of it is mirrored and it
-  has no `Enabled` field of its own (otherwise it is left enabled with a warning, so a repository
-  the mirror does not serve is never dropped); `--apt-ignore-valid-until` adds
+  markers the restore removes exactly (re-enabling the originals before the twin goes), a deb822
+  stanza only when every URI of it is mirrored, its `Types` has no `deb-src` and it has no
+  `Enabled` field of its own (otherwise it is left enabled with a warning, so a repository or
+  source packages the mirror does not serve are never dropped); `--apt-ignore-valid-until` adds
   `Check-Valid-Until: no`. `--oci NAME=PORT` records the OCI ports, and `--docker NAME` (naming
   the Docker Hub source rather than the design's bare `--docker`) prepends the loopback mirror to
   `registry-mirrors` in `/etc/docker/daemon.json`, keeping the operator's entries after it;

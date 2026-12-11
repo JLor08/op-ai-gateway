@@ -637,6 +637,78 @@ func TestAptRestoreKeepsTwinWhileOriginalDisabled(t *testing.T) {
 	absent(t, rooted(o, statePath))
 }
 
+// TestAptDebSrcStanzaNotDisabled: --exclusive leaves a matched stanza whose
+// Types also names deb-src enabled (with a warning): the twin carries deb
+// only, so disabling it would drop the source packages.
+func TestAptDebSrcStanzaNotDisabled(t *testing.T) {
+	o := testOptions(t)
+	orig := "Types: deb deb-src\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble\nComponents: main\n"
+	writeFile(t, rooted(o, ubuntuSourcesPath), []byte(orig), 0o644)
+	out := mustRun(t, o, "--apt", ubuntuArchiveArg, "--exclusive")
+	if got := string(readFile(t, rooted(o, ubuntuSourcesPath))); got != orig {
+		t.Fatalf("ubuntu.sources = %q, want unchanged", got)
+	}
+	if want := "mirror-setup: " + ubuntuSourcesPath + ": a matched entry also names deb-src, which the mirror does not serve; not disabled"; !strings.Contains(out, want) {
+		t.Fatalf("output %q lacks %q", out, want)
+	}
+	want := mirrorSources("Types: deb\nURIs: http://127.0.0.1:7480/ubuntu/\nSuites: noble\nComponents: main\n")
+	if got := string(readFile(t, rooted(o, aptSourcesPath))); got != want {
+		t.Fatalf("op-ai-mirror.sources = %q, want %q", got, want)
+	}
+	absent(t, rooted(o, "/etc/op-ai-mirror/backup/ubuntu.sources"))
+}
+
+// TestAptSchemeTwinsWithConflictingSignedBy: an http and an https original
+// of one repository (two sources to apt) with different Signed-By would
+// share one twin URI, and apt refuses a configuration whose entries of one
+// URI and suite differ in Signed-By. The later entry is skipped with a
+// message and, with --exclusive, stays enabled.
+func TestAptSchemeTwinsWithConflictingSignedBy(t *testing.T) {
+	o := testOptions(t)
+	list := "deb https://archive.ubuntu.com/ubuntu noble main\n"
+	writeFile(t, rooted(o, aptSourcesListPath), []byte(list), 0o644)
+	writeFile(t, rooted(o, ubuntuSourcesPath), []byte(ubuntuSources), 0o644)
+	out := mustRun(t, o, "--apt", ubuntuArgs, "--exclusive")
+	if want := "mirror-setup: apt source ubuntu: an entry in " + ubuntuSourcesPath + " differs in Signed-By or Trusted"; !strings.Contains(out, want) {
+		t.Fatalf("output %q lacks %q", out, want)
+	}
+	listStanza := "Types: deb\nURIs: http://127.0.0.1:7480/ubuntu/\nSuites: noble\nComponents: main\n"
+	if got, want := string(readFile(t, rooted(o, aptSourcesPath))), mirrorSources(listStanza, securityStanza); got != want {
+		t.Fatalf("op-ai-mirror.sources =\n%s\nwant\n%s", got, want)
+	}
+	// The skipped archive stanza stays enabled; the security one, mirrored,
+	// is disabled.
+	pair := stanzaMarker + "\nEnabled: no\n"
+	if got := string(readFile(t, rooted(o, ubuntuSourcesPath))); got != ubuntuSources+pair {
+		t.Fatalf("ubuntu.sources =\n%s", got)
+	}
+	if got := string(readFile(t, rooted(o, aptSourcesListPath))); got != disabledMarker+list {
+		t.Fatalf("sources.list = %q", got)
+	}
+	mustRun(t, o, "--remove")
+	sameFiles(t, o, map[string]string{aptSourcesListPath: list, ubuntuSourcesPath: ubuntuSources})
+}
+
+// TestValidDisabledPathNeedsANameAptReads: a state may name only files apt
+// reads as edited files.
+func TestValidDisabledPathNeedsANameAptReads(t *testing.T) {
+	for p, want := range map[string]bool{
+		aptSourcesListPath:                      true,
+		aptSourcesDir + "/ubuntu.sources":       true,
+		aptSourcesDir + "/a_b-c:d.list":         true,
+		aptSourcesDir + "/.hidden.sources":      false,
+		aptSourcesDir + "/my repo.list":         false,
+		aptSourcesDir + "/x~.list":              false,
+		aptSourcesDir + "/op-ai-mirror.sources": false,
+		aptSourcesDir + "/.list":                false,
+		aptSourcesDir + "/sub/x.list":           false,
+	} {
+		if got := validDisabledPath(p); got != want {
+			t.Errorf("validDisabledPath(%q) = %v, want %v", p, got, want)
+		}
+	}
+}
+
 // TestCreateRootOnlyRemovesAPartialFile: a failed backup write leaves no
 // partial backup behind.
 func TestCreateRootOnlyRemovesAPartialFile(t *testing.T) {

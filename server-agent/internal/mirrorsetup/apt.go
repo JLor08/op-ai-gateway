@@ -141,6 +141,45 @@ func aptStanza(src aptSource, e aptEntry, port int, ignoreValidUntil bool) strin
 type aptPlan struct {
 	stanzas []string
 	matched []aptEntry
+	// twins are the planned stanzas' keys, for the conflict check.
+	twins []aptTwin
+}
+
+// aptTwin is what apt compares between two entries of one URI and suite:
+// two that differ in Signed-By or Trusted make apt refuse its whole
+// configuration ("Conflicting values set for option ..."). origin is the
+// original's URI as apt tells sources apart (scheme and port included).
+type aptTwin struct {
+	name, origin      string
+	suites            []string
+	signedBy, trusted string
+}
+
+// conflicts reports whether t and o share a twin URI (one source name) and
+// a suite while their Signed-By or Trusted differs, coming from originals
+// apt sees as two sources (an http and an https URL, a default port spelled
+// out). Originals of one URI that already differ conflict on the host as
+// they are; their twins add nothing new and are not judged here.
+func (t aptTwin) conflicts(o aptTwin) bool {
+	if t.name != o.name || t.origin == o.origin || (t.signedBy == o.signedBy && t.trusted == o.trusted) {
+		return false
+	}
+	return slices.ContainsFunc(t.suites, func(su string) bool { return slices.Contains(o.suites, su) })
+}
+
+// aptOrigin is the URI of e that matches u as apt tells sources apart: the
+// scheme and host lower case, the port as written, the path's trailing "/"
+// trimmed.
+func aptOrigin(e aptEntry, u string) string {
+	for _, x := range e.URIs {
+		if !sameAptURL(x, u) {
+			continue
+		}
+		if p, err := url.Parse(x); err == nil {
+			return strings.ToLower(p.Scheme) + "://" + strings.ToLower(p.Host) + strings.TrimRight(p.Path, "/")
+		}
+	}
+	return ""
 }
 
 // planApt matches each --apt source, in order, against the host entries, in
@@ -152,30 +191,42 @@ func (s *setup) planApt(files []aptFile, f flags) aptPlan {
 	}
 	var plan aptPlan
 	for _, src := range f.apt {
-		if !plan.add(src, entries, f) {
+		found, skipped := plan.add(src, entries, f)
+		if !found {
 			s.say(msgPrefix+"apt source %s: no matching entry in the host's apt sources; skipped", src.Name)
+		}
+		for _, e := range skipped {
+			s.say(msgPrefix+"apt source %s: an entry in %s differs in Signed-By or Trusted from one already mirrored for the same suite (an http and an https original?); skipped and not disabled", src.Name, e.File)
 		}
 	}
 	return plan
 }
 
 // add adds the stanzas of src's matching entries, reporting whether there
-// was one.
-func (p *aptPlan) add(src aptSource, entries []aptEntry, f flags) bool {
-	found := false
+// was one. Originals that apt sees as two sources (an http and an https
+// URL, or a default port spelled out) share one twin URI; an entry whose
+// twin would conflict with a planned one for a common suite is skipped
+// and returned (never disabled), so apt keeps a valid configuration.
+func (p *aptPlan) add(src aptSource, entries []aptEntry, f flags) (found bool, skipped []aptEntry) {
 	for _, e := range entries {
 		if !e.matches(src.URL) {
 			continue
 		}
 		found = true
+		twin := aptTwin{name: src.Name, origin: aptOrigin(e, src.URL), suites: e.Suites, signedBy: e.SignedBy, trusted: e.Trusted}
+		if slices.ContainsFunc(p.twins, twin.conflicts) {
+			skipped = append(skipped, e)
+			continue
+		}
 		if st := aptStanza(src, e, f.port, f.aptIgnoreValidUntil); !slices.Contains(p.stanzas, st) {
 			p.stanzas = append(p.stanzas, st)
+			p.twins = append(p.twins, twin)
 		}
 		if !slices.ContainsFunc(p.matched, e.same) {
 			p.matched = append(p.matched, e)
 		}
 	}
-	return found
+	return found, skipped
 }
 
 // same reports whether o is the entry e (the same file and line).
@@ -283,9 +334,11 @@ func (s *setup) abandonEdit(st *state, hostPath, backup string) error {
 
 // disableEntries returns the file's content with the entries disabled and
 // whether any was. A stanza is left as it is (with a warning) when it has
-// its own Enabled field, or when one of its URIs is not mirrored by any of
-// srcs: setting it aside would drop that repository too. A one-line entry
-// has one URI, which matched.
+// its own Enabled field, when its Types also names deb-src (the twin
+// carries deb only, so disabling it would drop the source packages), or
+// when one of its URIs is not mirrored by any of srcs: setting it aside
+// would drop that repository too. A one-line entry has one URI, which
+// matched, and one type, deb.
 func (s *setup) disableEntries(af aptFile, entries []aptEntry, srcs []aptSource) (string, bool) {
 	lines := splitLines(af.Content)
 	changed := false
@@ -295,6 +348,9 @@ func (s *setup) disableEntries(af aptFile, entries []aptEntry, srcs []aptSource)
 			lines[e.Index] = disabledMarker + lines[e.Index]
 		case e.HasEnabled:
 			s.say(msgPrefix+"%s: a matched entry has its own Enabled field; not disabled", af.Path)
+			continue
+		case e.HasDebSrc:
+			s.say(msgPrefix+"%s: a matched entry also names deb-src, which the mirror does not serve; not disabled", af.Path)
 			continue
 		case !e.coveredBy(srcs):
 			s.say(msgPrefix+"%s: a matched entry also names URIs no --apt source mirrors; not disabled", af.Path)
@@ -412,7 +468,8 @@ func (s *setup) enableFile(hostPath string, fi os.FileInfo) (bool, error) {
 
 // validDisabledPath accepts the files --exclusive may edit:
 // /etc/apt/sources.list and /etc/apt/sources.list.d/<name>.list or
-// <name>.sources (no "/" or ".." in the name, not mirror-setup's own file).
+// <name>.sources (no "/" or ".." in the name, not mirror-setup's own file,
+// a name apt reads: aptReadsName).
 func validDisabledPath(p string) bool {
 	if p == aptSourcesListPath {
 		return true
@@ -425,7 +482,7 @@ func validDisabledPath(p string) bool {
 	if !ok {
 		stem, ok = strings.CutSuffix(name, sourcesSuffix)
 	}
-	return ok && stem != ""
+	return ok && stem != "" && aptReadsName(name)
 }
 
 // validAptState accepts an apt record whose edited files are all files

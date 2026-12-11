@@ -47,6 +47,10 @@ type aptEntry struct {
 	Trusted string
 	// HasEnabled is set when the stanza has its own Enabled field.
 	HasEnabled bool
+	// HasDebSrc is set when the stanza's Types also names deb-src: the
+	// mirror's twin carries deb only, so disabling the stanza would drop
+	// the source packages too.
+	HasDebSrc bool
 }
 
 // aptFile is one apt sources file read for matching.
@@ -340,7 +344,8 @@ func deb822Entry(fields map[string]*field) (aptEntry, bool) {
 	e := aptEntry{
 		URIs: uris, Suites: suites, Components: fields["components"].words(),
 		Archs: strings.Join(fields["architectures"].words(), " "), HasEnabled: enabled != nil,
-		Trusted: strings.Join(fields["trusted"].words(), " "),
+		Trusted:   strings.Join(fields["trusted"].words(), " "),
+		HasDebSrc: slices.Contains(fields["types"].words(), "deb-src"),
 	}
 	if sb := fields["signed-by"]; sb != nil {
 		e.SignedBy = sb.verbatim()

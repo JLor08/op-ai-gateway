@@ -922,17 +922,24 @@ Usage errors exit 2, other failures 1.
   copied from the original when it has them (without its architectures apt would fetch indexes
   the original never asked for and fail offline), and `--apt-ignore-valid-until` adds
   `Check-Valid-Until: no`. A source without a matching entry is reported and skipped (it stays in
-  the recorded list); without any match no file is written. A run that wrote the file ends with
+  the recorded list); without any match no file is written. Originals that apt sees as two
+  sources but that share one twin URI (an `http` and an `https` URL of one repository, or a
+  default port spelled out) must not differ in `Signed-By` or `Trusted` for a common suite, as
+  apt refuses its whole configuration on such a conflict: the later entry is reported and
+  skipped (no twin, never disabled). A run that wrote the file ends with
   "apt: run apt-get update".
 - **`--exclusive`** disables the matched originals in place: a one-line entry gets the prefix
   `# op-ai-server-agent mirror disabled: `, a deb822 stanza the two lines
   `# op-ai-server-agent mirror: disabled by mirror-setup --exclusive` and `Enabled: no` appended.
-  A stanza is left enabled, with a warning, when it has an `Enabled` field of its own or when one
-  of its URIs is not the URL of any `--apt` source (disabling it would also drop a repository the
-  mirror does not serve). Each edited file is journaled with its backup name in the state, copied
-  to the backup directory and replaced atomically keeping its mode and owner; a file that changed
-  after it was read is left alone (its journal entry and copy go again). A state may name only
-  `/etc/apt/sources.list` and `/etc/apt/sources.list.d/<name>.list` or `.sources` as edited files.
+  A stanza is left enabled, with a warning, when it has an `Enabled` field of its own, when its
+  `Types` also names `deb-src` (the twin carries `deb` only, so disabling it would drop the source
+  packages the mirror does not serve), or when one of its URIs is not the URL of any `--apt`
+  source (disabling it would also drop a repository the mirror does not serve). Each edited file
+  is journaled with its backup name in the state, copied to the backup directory and replaced
+  atomically keeping its mode and owner; a file that changed after it was read is left alone (its
+  journal entry and copy go again). A state may name only
+  `/etc/apt/sources.list` and `/etc/apt/sources.list.d/<name>.list` or `.sources` (a name apt
+  reads: letters, digits, `_`, `-`, `:` and `.`, not starting with `.`) as edited files.
   The restore removes exactly those markers, keeping every other line byte for byte, and deletes
   the copy; the copy is kept when no marker was found and the file differs from it. It re-enables
   the originals **before** it removes `op-ai-mirror.sources`, and keeps that file (with its record)
