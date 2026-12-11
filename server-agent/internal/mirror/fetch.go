@@ -154,6 +154,21 @@ func (f *Fetcher) Get(ctx context.Context, src Source, rawURL string, h http.Hea
 	return resp, nil
 }
 
+// ResponseError is the StatusError of resp, a non-200 upstream answer to a
+// request for src (Fetcher.Get, Cache.Get): OffBase when another host than
+// the base host answered (the last hop of a followed redirect), and the
+// Challenge of a 401 only from the base host. An adapter that reads a raw
+// answer builds its error with it, as the cache does.
+func ResponseError(src Source, resp *http.Response) *StatusError {
+	se := newStatusError(resp)
+	base, err := src.BaseHost()
+	se.OffBase = err != nil || offBase(resp, base)
+	if !se.OffBase {
+		se.Challenge = challenge(resp)
+	}
+	return se
+}
+
 // offBase reports whether resp was answered by a host other than base (the
 // normalized base host): the last hop of a followed redirect.
 func offBase(resp *http.Response, base string) bool {

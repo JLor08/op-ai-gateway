@@ -5,6 +5,7 @@ package oci
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 	"net/http/httptest"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/store"
+	"op-ai-server-agent/internal/sample"
 	"slices"
 	"strconv"
 	"strings"
@@ -593,13 +595,108 @@ func countIn(s []seen, host, part string) int {
 	return n
 }
 
+// TestUnknownRepoIs401: Docker Hub answers a repository that does not exist
+// with 401 even to a fresh token. On the digest route (the tag route's case
+// is in TestExpiredTokenRetriedOnce) that is 401 UNAUTHORIZED after exactly
+// one refresh and retry, and nothing is stored under the tag or the digest.
 func TestUnknownRepoIs401(t *testing.T) {
 	r := newRegRig(t, nil)
-	// Docker Hub answers an unknown repository with 401, even with a token.
-	r.reg.set(func(f *fakeRegistry) {
-		f.valid = func(string) bool { return false }
-	})
-	wantError(t, r.get("v2/nosuchorg/nosuchrepo/manifests/latest"), 401, "UNAUTHORIZED", "")
+	r.reg.set(func(f *fakeRegistry) { f.valid = func(string) bool { return false } })
+	dg := digestOf(indexBody)
+	wantError(t, r.get("v2/nosuchorg/nosuchrepo/manifests/"+dg), 401, "UNAUTHORIZED", "")
+	if n := r.reg.count(regHost, "/manifests/"); n != 2 {
+		t.Fatalf("%d manifest requests, want 2: %+v", n, r.reg.requests())
+	}
+	if n := r.reg.count(authHost, ""); n != 1 {
+		t.Fatalf("%d token requests, want 1", n)
+	}
+	if _, ok := r.stored(ManifestKey("nosuchorg/nosuchrepo", dg)); ok {
+		t.Fatal("an answer to an unknown repository was stored")
+	}
+}
+
+// TestUnusableStoredDigestManifestRemoved: a stored digest copy that is not
+// a manifest type answers 502 once and is removed, so the next request
+// fetches it again from the registry.
+func TestUnusableStoredDigestManifestRemoved(t *testing.T) {
+	r := newRegRig(t, nil)
+	dg := digestOf(indexBody)
+	key := ManifestKey("library/ubuntu", dg)
+	env := mirror.Env{Source: r.src, Cache: r.cache, Origin: store.OriginOnDemand}
+	if _, err := env.PutArtifact(key, indexBody, dg[len("sha256:"):], map[string]string{mirror.MetaContentType: "text/html"}); err != nil {
+		t.Fatal(err)
+	}
+	wantError(t, r.get("v2/ubuntu/manifests/"+dg), 502, "UNKNOWN", "mirror.upstream_failed")
+	if _, ok := r.stored(key); ok {
+		t.Fatal("the unusable copy stayed stored")
+	}
+	a := r.get("v2/ubuntu/manifests/" + dg)
+	if a.status != 200 || a.header.Get("Content-Type") != typeIndex || !bytes.Equal(a.body, indexBody) {
+		t.Fatalf("refetch %d %v", a.status, a.header)
+	}
+	if e, ok := r.stored(key); !ok || e.Meta[mirror.MetaContentType] != typeIndex {
+		t.Fatalf("refetched copy %+v %v", e, ok)
+	}
+}
+
+// peerAnswer is a peer's answer to a digest manifest request.
+type peerAnswer struct {
+	ctype  string
+	body   []byte
+	length int64 // Content-Length, -1 = unknown
+}
+
+// peerHandler is the adapter on a peer cache whose peer answers every key
+// with a.
+func peerHandler(t *testing.T, a peerAnswer) (http.Handler, *store.Store) {
+	t.Helper()
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	get := func(_ context.Context, _ mirror.Source, _ string, _ http.Header) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200, Header: http.Header{"Content-Type": {a.ctype}},
+			Body: io.NopCloser(bytes.NewReader(a.body)), ContentLength: a.length,
+		}, nil
+	}
+	env := mirror.Env{Source: hubSource(), Cache: mirror.NewPeerCache(st, get, false), Origin: store.OriginPrefill}
+	return New().Handler(env), st
+}
+
+// TestPeerDigestManifestBounded: a digest manifest from a peer is verified
+// and bounded like one from the registry: over 4 MiB (with or without a
+// Content-Length) or of another media type it answers 502 and is not kept;
+// a good one is stored and served.
+func TestPeerDigestManifestBounded(t *testing.T) {
+	big := bytes.Repeat([]byte("a"), 5<<20)
+	cases := map[string]peerAnswer{
+		"big with length":    {typeIndex, big, int64(len(big))},
+		"big without length": {typeIndex, big, -1},
+		"wrong type":         {"text/html", indexBody, -1},
+	}
+	for name, pa := range cases {
+		t.Run(name, func(t *testing.T) {
+			h, st := peerHandler(t, pa)
+			dg := digestOf(pa.body)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/ubuntu/manifests/"+dg, http.NoBody))
+			wantError(t, answer{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}, 502, "UNKNOWN", "mirror.upstream_failed")
+			if _, ok := st.Lookup("hub", ManifestKey("library/ubuntu", dg)); ok {
+				t.Fatal("an unusable peer manifest was kept")
+			}
+		})
+	}
+	h, st := peerHandler(t, peerAnswer{typeIndex, indexBody, -1})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/ubuntu/manifests/"+digestOf(indexBody), http.NoBody))
+	if rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), indexBody) || rec.Header().Get("Docker-Content-Digest") != digestOf(indexBody) {
+		t.Fatalf("good peer manifest %d %v", rec.Code, rec.Header())
+	}
+	if e, ok := st.Lookup("hub", ManifestKey("library/ubuntu", digestOf(indexBody))); !ok || e.Unverified {
+		t.Fatalf("good peer manifest entry %+v %v", e, ok)
+	}
 }
 
 func TestManifestMissOffline(t *testing.T) {
@@ -721,7 +818,9 @@ func TestCredentialNeverReachesRegistry(t *testing.T) {
 	if a := r2.get("v2/ubuntu/manifests/" + digestOf(indexBody)); a.status != 200 {
 		t.Fatalf("digest first %d %s", a.status, a.body)
 	}
-	credentialOnlyAtRealm(t, r2.reg.requests())
+	if !credentialOnlyAtRealm(t, r2.reg.requests()) {
+		t.Fatalf("digest first: the token realm did not get the credential: %+v", r2.reg.requests())
+	}
 }
 
 // credentialOnlyAtRealm fails when a request to another host than the token
@@ -771,15 +870,30 @@ func TestDescriptorPresets(t *testing.T) {
 			t.Fatalf("preset %s library_prefix %q", p.Name, p.Config[LibraryPrefixField])
 		}
 	}
-	if len(d.TargetFields) != 1 || d.TargetFields[0].Name != TargetPlatform || d.TargetFields[0].Default != "linux/amd64" {
-		t.Fatalf("target fields %+v", d.TargetFields)
-	}
-	if len(d.ConfigFields) != 3 || d.ConfigFields[0].Name != BaseURLField || !d.ConfigFields[0].Required ||
-		d.ConfigFields[1].Name != AuthHostField || d.ConfigFields[2].Name != LibraryPrefixField || d.ConfigFields[2].Default != "false" {
-		t.Fatalf("config fields %+v", d.ConfigFields)
-	}
+	wantFields(t, d.ConfigFields, []sample.MirrorField{
+		{Name: BaseURLField, Kind: "url", Required: true},
+		{Name: AuthHostField, Kind: "pattern", Pattern: `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+`},
+		{Name: LibraryPrefixField, Kind: "enum", Enum: []string{"true", "false"}, Default: "false"},
+	})
+	wantFields(t, d.TargetFields, []sample.MirrorField{
+		{Name: TargetPlatform, Kind: "pattern", Pattern: "[a-z0-9]+/[a-z0-9_]+(/[a-z0-9]+)?", Default: "linux/amd64"},
+	})
 	if len(ManifestMediaTypes) != 4 || ManifestMediaTypes[0] != typeIndex || ManifestMediaTypes[3] != typeV2 {
 		t.Fatalf("media types %v", ManifestMediaTypes)
+	}
+}
+
+// wantFields compares descriptor fields with want, field by field.
+func wantFields(t *testing.T, got, want []sample.MirrorField) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("fields %+v, want %+v", got, want)
+	}
+	for i := range want {
+		g, w := got[i], want[i]
+		if g.Name != w.Name || g.Kind != w.Kind || g.Required != w.Required || g.Pattern != w.Pattern || g.Default != w.Default || !slices.Equal(g.Enum, w.Enum) {
+			t.Fatalf("field %d %+v, want %+v", i, g, w)
+		}
 	}
 }
 

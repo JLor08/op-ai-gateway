@@ -220,7 +220,8 @@ func writeErr(w http.ResponseWriter, err error, notFound string) {
 	writeOCI(w, status, codeUnknown, code)
 }
 
-// upstreamCode maps the registry's own status to the client's.
+// upstreamCode maps the registry's own status (an answer of the base host)
+// to the client's.
 func upstreamCode(status int, notFound string) (int, string, bool) {
 	switch status {
 	case http.StatusUnauthorized:
@@ -228,6 +229,8 @@ func upstreamCode(status int, notFound string) (int, string, bool) {
 	case http.StatusForbidden:
 		return http.StatusForbidden, codeDenied, true
 	case http.StatusNotFound:
+		// By route, never NAME_UNKNOWN: the registry's 404 body (which may
+		// name the code) is not read, so the answer keeps to fixed texts.
 		return http.StatusNotFound, notFound, true
 	}
 	return 0, "", false

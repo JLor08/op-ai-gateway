@@ -1547,3 +1547,57 @@ func TestPeerCache401CarriesNoChallenge(t *testing.T) {
 		t.Fatalf("err = %v (%+v), want a 401 StatusError without Challenge", err, se)
 	}
 }
+
+// TestArtifactMaxSize: a body over Check.MaxSize -- by Content-Length or,
+// without one, by the bytes that arrive -- fails with ErrUpstream and is not
+// stored; a body within the bound is stored; a negative bound is refused.
+func TestArtifactMaxSize(t *testing.T) {
+	body := strings.Repeat("x", 100)
+	for name, length := range map[string]int64{"content-length": int64(len(body)), "unknown length": -1} {
+		t.Run(name, func(t *testing.T) {
+			e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+				resp := respond(r, 200, body)
+				resp.ContentLength = length
+				return resp, nil
+			})
+			get := func(key string, limit int64) ([]byte, error) {
+				s, err := e.cache.ArtifactChecked(context.Background(), testSource(), key, fileURL, Check{SHA256: sum([]byte(body)), MaxSize: limit}, store.OriginOnDemand)
+				return readAll(t, s, err)
+			}
+			if _, err := get("big", 99); !errors.Is(err, ErrUpstream) {
+				t.Fatalf("over the bound: err = %v, want ErrUpstream", err)
+			}
+			if _, ok := e.st.Lookup("pypi", "big"); ok {
+				t.Fatal("a body over the bound was stored")
+			}
+			if got, err := get("fits", 100); err != nil || string(got) != body {
+				t.Fatalf("within the bound: %q, %v", got, err)
+			}
+			if _, ok := e.st.Lookup("pypi", "fits"); !ok {
+				t.Fatal("a body within the bound was not stored")
+			}
+		})
+	}
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, body), nil })
+	if _, err := e.cache.ArtifactChecked(context.Background(), testSource(), "k", fileURL, Check{SHA256: sum([]byte(body)), MaxSize: -1}, store.OriginOnDemand); !errors.Is(err, ErrIntegrityUnknown) {
+		t.Fatalf("negative bound: err = %v", err)
+	}
+}
+
+// TestResponseError: the base host's 401 keeps its challenge; a redirect
+// host's answer is OffBase and keeps none.
+func TestResponseError(t *testing.T) {
+	src := testSource()
+	mk := func(rawURL string) *http.Response {
+		req := httptest.NewRequest(http.MethodGet, rawURL, http.NoBody)
+		return respond(req, http.StatusUnauthorized, "", "WWW-Authenticate", "Bearer realm=\"https://hub.example/token\"\x01")
+	}
+	se := ResponseError(src, mk("https://HUB.example:443/simple/x/"))
+	if se.Status != 401 || se.OffBase || se.Challenge != `Bearer realm="https://hub.example/token"` {
+		t.Fatalf("base host: %+v", se)
+	}
+	se = ResponseError(src, mk("https://cdn.hub.example/x"))
+	if !se.OffBase || se.Challenge != "" {
+		t.Fatalf("redirect host: %+v", se)
+	}
+}
