@@ -89,20 +89,22 @@ describe('apt and oci spec checks', () => {
 });
 
 describe('PrefillSpecFields', () => {
-  it('shows the oci platform of the target and flags an invalid apt spec', () => {
-    const onChange = vi.fn();
+  it('shows the oci platform of the target', () => {
     render(
       <PrefillSpecFields
         idPrefix="p"
         type="oci"
         spec=""
         target={{ oci_platform: 'linux/arm64' }}
-        onChange={onChange}
+        onChange={vi.fn()}
         t={t}
       />,
     );
     expect(screen.getByText(t.mirrorPrefillOciPlatform('linux/arm64'))).toBeTruthy();
-    cleanup();
+  });
+
+  it('passes an invalid apt spec on to onChange', () => {
+    const onChange = vi.fn();
     render(<PrefillSpecFields idPrefix="p" type="apt" spec="" onChange={onChange} t={t} />);
     fireEvent.change(screen.getByLabelText(t.mirrorPrefillAptPackage), {
       target: { value: 'foo=bar' },

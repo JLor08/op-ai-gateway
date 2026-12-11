@@ -285,8 +285,19 @@ describe('MirrorProfilesSection', () => {
     renderIt([withOci]);
     fireEvent.click(screen.getByRole('button', { name: t.mirrorEdit }));
     const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByText(/\+1/)).toBeTruthy();
+    expect(dialog.textContent).toContain(t.mirrorProfilePortOffset(1));
     expect(within(dialog).getByText(t.mirrorPrefillOciPlatform('linux/amd64'))).toBeTruthy();
+  });
+
+  it('fills the oci platform from the descriptor default, not a literal', async () => {
+    const api = renderIt([]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorProfileAdd }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'imgs' } });
+    addSource('dockerhub', 'oci');
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
+    expect(within(dialog).getByText(t.mirrorPrefillOciPlatform('linux/amd64'))).toBeTruthy();
+    expect(api.createMirrorProfile).not.toHaveBeenCalled();
   });
 
   it('saves an apt row as a plain spec', async () => {
