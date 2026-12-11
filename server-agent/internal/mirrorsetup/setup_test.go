@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"os"
 	"path/filepath"
@@ -20,7 +21,8 @@ import (
 
 var fixedNow = time.Date(2026, 12, 10, 9, 30, 0, 0, time.UTC)
 
-// testOptions is a root, Linux run below a temp root with docker0 present.
+// testOptions is a root, Linux run below a temp root with docker0 present
+// (172.17.0.1).
 func testOptions(t *testing.T) Options {
 	t.Helper()
 	return Options{
@@ -28,7 +30,13 @@ func testOptions(t *testing.T) Options {
 		Euid:      func() int { return 0 },
 		GOOS:      "linux",
 		Interface: func(name string) bool { return name == "docker0" },
-		Now:       func() time.Time { return fixedNow },
+		InterfaceAddr: func(name string) (netip.Addr, bool) {
+			if name != "docker0" {
+				return netip.Addr{}, false
+			}
+			return netip.MustParseAddr("172.17.0.1"), true
+		},
+		Now: func() time.Time { return fixedNow },
 	}
 }
 
@@ -109,23 +117,6 @@ func TestSetupRefusesNonLinux(t *testing.T) {
 			t.Fatalf("%s: err = %v, want the Linux-only refusal with exit 1", goos, err)
 		}
 		absent(t, rooted(o, statePath))
-	}
-}
-
-func TestSetupRefusesLaterPhaseFlags(t *testing.T) {
-	cases := map[string][]string{
-		"oci":    {"--oci=dockerhub"},
-		"docker": {"--system-tools", "--apt", "u=https://example.org/", "--docker"},
-	}
-	for flag, args := range cases {
-		o := testOptions(t)
-		err := Run(o, args, io.Discard)
-		want := "mirror-setup: --" + flag + " is not supported by this agent version"
-		if err == nil || err.Error() != want || exitCode(t, err) != 2 {
-			t.Fatalf("%v: err = %v, want %q with exit 2", args, err, want)
-		}
-		absent(t, rooted(o, statePath))
-		absent(t, rooted(o, pipConfPath))
 	}
 }
 
@@ -361,10 +352,10 @@ func TestSetupRefusesAStateNamingForeignPaths(t *testing.T) {
 
 func TestMainPrintsTheMessageAndExitCode(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if code := Main([]string{"--docker"}, &stdout, &stderr); code != 2 {
+	if code := Main([]string{"--docker", "dockerhub"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("exit %d, want 2", code)
 	}
-	if got := stderr.String(); got != "mirror-setup: --docker is not supported by this agent version\n" {
+	if got := stderr.String(); got != "mirror-setup: --docker needs --oci\n" {
 		t.Fatalf("stderr = %q", got)
 	}
 }

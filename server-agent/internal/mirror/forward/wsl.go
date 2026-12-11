@@ -51,12 +51,14 @@ type HelperCaller interface {
 
 // Helper features (install-helper version) the client relies on: mirror_env
 // (run-script accepts the clientcfg.EnvNamesV1 entries), mirror_config (the
-// mirror-config command) and mirror_env_hf (the Hugging Face and files
-// names of clientcfg.EnvNames, and the mirror-setup hf and no-pypi flags).
+// mirror-config command), mirror_env_hf (the Hugging Face and files names
+// of clientcfg.EnvNames, and the mirror-setup hf and no-pypi flags) and
+// mirror_setup_apt_oci (the mirror-setup apt, oci and docker flags).
 const (
-	featureMirrorEnv    = "mirror_env"
-	featureMirrorConfig = "mirror_config"
-	featureMirrorEnvHF  = "mirror_env_hf"
+	featureMirrorEnv         = "mirror_env"
+	featureMirrorConfig      = "mirror_config"
+	featureMirrorEnvHF       = "mirror_env_hf"
+	featureMirrorSetupAptOCI = "mirror_setup_apt_oci"
 )
 
 // wslCallTimeout bounds each helper call of the WSL pass.
@@ -91,6 +93,9 @@ type wslState struct {
 
 func (s *wslState) target() string { return "wsl:" + s.h.Distro() }
 
+// has reports whether the last reached helper listed feature.
+func (s *wslState) has(feature string) bool { return s.known && slices.Contains(s.features, feature) }
+
 // outdated reports whether the last reached helper lacks a feature the
 // client needs.
 func (s *wslState) outdated() bool {
@@ -112,12 +117,21 @@ func (s *wslState) configRow(gen uint64) sample.MirrorConfigStatus {
 	return row
 }
 
+// setupRow is the distro's setup status. The flags are the ones its
+// helper's mirror-setup supports (by feature); setupMatches compares only
+// the parts of those flags, and the part of want a missing flag would set
+// is cleared too.
 func (s *wslState) setupRow(want setupWant) sample.MirrorSetupStatus {
 	var flags []string
-	if s.known && slices.Contains(s.features, featureMirrorEnvHF) {
-		flags = setupFlags()
+	if s.has(featureMirrorEnvHF) {
+		flags = append(flags, setupFlagsHF()...)
 	} else {
 		want.HF = ""
+	}
+	if s.has(featureMirrorSetupAptOCI) {
+		flags = append(flags, setupFlagsAptOCI()...)
+	} else {
+		want.Apt, want.OCI, want.Docker = nil, nil, ""
 	}
 	if !s.setupSeen {
 		return sample.MirrorSetupStatus{Target: s.target(), Binary: s.h.HelperPath(), State: setupUnknown, Flags: flags}

@@ -916,8 +916,8 @@ func TestHelperStagingList(t *testing.T) {
 func TestHelperVersionFeatures(t *testing.T) {
 	r := call(t, nil, "version")
 	wantOK(t, r)
-	if got := strings.Join(r.Features, ","); got != "mirror_env,mirror_config,mirror_env_hf" {
-		t.Fatalf("features = %v, want [mirror_env mirror_config mirror_env_hf]", r.Features)
+	if got := strings.Join(r.Features, ","); got != "mirror_env,mirror_config,mirror_env_hf,mirror_setup_apt_oci" {
+		t.Fatalf("features = %v, want [mirror_env mirror_config mirror_env_hf mirror_setup_apt_oci]", r.Features)
 	}
 }
 

@@ -49,21 +49,21 @@ type editedFile struct {
 	Backup string `json:"backup"`
 }
 
-// aptValues collects the raw --apt values; they are validated after
-// parsing, so a URL (which may carry a credential) never shows in a flag
-// package error.
-type aptValues []string
+// listValues collects the raw values of a repeatable flag (--apt, --oci);
+// they are validated after parsing, so a URL (which may carry a credential)
+// never shows in a flag package error.
+type listValues []string
 
-func (a *aptValues) String() string { return strings.Join(*a, ",") }
+func (a *listValues) String() string { return strings.Join(*a, ",") }
 
-func (a *aptValues) Set(v string) error {
+func (a *listValues) Set(v string) error {
 	*a = append(*a, v)
 	return nil
 }
 
 // validateApt fills f.apt from the raw --apt values; --exclusive and
 // --apt-ignore-valid-until need at least one.
-func (f *flags) validateApt(raw aptValues) error {
+func (f *flags) validateApt(raw listValues) error {
 	if len(raw) == 0 {
 		switch {
 		case f.exclusive:
@@ -81,7 +81,7 @@ func (f *flags) validateApt(raw aptValues) error {
 // parseAptSources parses NAME=URL[,NAME=URL] values: at most maxAptSources,
 // names valid and unique, each URL http or https with a host and without
 // credentials. The messages never show a URL.
-func parseAptSources(raw aptValues) ([]aptSource, error) {
+func parseAptSources(raw listValues) ([]aptSource, error) {
 	var out []aptSource
 	for _, v := range raw {
 		for item := range strings.SplitSeq(v, ",") {

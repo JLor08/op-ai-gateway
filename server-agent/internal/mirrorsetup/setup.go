@@ -3,9 +3,10 @@
 
 // Package mirrorsetup is the root-only `mirror-setup` subcommand: it points
 // the host's system-wide Python tools at the local mirror forwarder
-// (/etc/pip.conf, /etc/uv/uv.toml) and apt at its apt sources
+// (/etc/pip.conf, /etc/uv/uv.toml), apt at its apt sources
 // (/etc/apt/sources.list.d/op-ai-mirror.sources, the originals optionally
-// disabled in place) and records what it did in
+// disabled in place) and the Docker daemon at its Docker Hub source
+// (/etc/docker/daemon.json), and records what it did in
 // /etc/op-ai-mirror/state.json, which the agent's mirror client reads for
 // its setup status. A file of the operator's is moved to
 // /etc/op-ai-mirror/backup/ first and put back by --remove (or by the next
@@ -20,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"os"
 	"path"
@@ -59,8 +61,8 @@ const (
 	// would restore only half of (the files, not the block) instead.
 	stateVersion    = 1
 	stateVersionEnv = 2
-	// stateVersionV3 is a state that records Apt (or, later, Docker or
-	// OCI): an agent before them would restore only part of it.
+	// stateVersionV3 is a state that records Apt, OCI, Docker or
+	// DockerFile: an agent before them would restore only part of it.
 	stateVersionV3 = 3
 	defaultPort    = 7480
 	minPort        = 1024
@@ -80,10 +82,6 @@ const (
 	backupDirMode = 0o700
 )
 
-// laterPhaseFlags are the flags of the full mirror-setup that this agent
-// version does not implement yet.
-var laterPhaseFlags = []string{"oci", "docker"}
-
 // Options are the host facts Run works against.
 type Options struct {
 	// Root is the file system root the host paths are below ("/" in Main).
@@ -94,6 +92,9 @@ type Options struct {
 	GOOS string
 	// Interface reports whether a network interface exists (docker0).
 	Interface func(name string) bool
+	// InterfaceAddr is a network interface's IPv4 address (docker0's, for
+	// the insecure-registries entries of --containers).
+	InterfaceAddr func(name string) (netip.Addr, bool)
 	// Now is the clock of the state's "at".
 	Now func() time.Time
 }
@@ -130,7 +131,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 			_, err := net.InterfaceByName(name)
 			return err == nil
 		},
-		Now: time.Now,
+		InterfaceAddr: interfaceIPv4,
+		Now:           time.Now,
 	}, args, stdout)
 	if err == nil {
 		return 0
@@ -141,6 +143,26 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return ee.Code
 	}
 	return 1
+}
+
+// interfaceIPv4 is the first IPv4 address of the network interface name.
+func interfaceIPv4(name string) (netip.Addr, bool) {
+	ifc, err := net.InterfaceByName(name)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(n.IP.To4()); ok {
+				return ip, true
+			}
+		}
+	}
+	return netip.Addr{}, false
 }
 
 // flags are the parsed command line.
@@ -158,6 +180,10 @@ type flags struct {
 	apt                 []aptSource
 	exclusive           bool
 	aptIgnoreValidUntil bool
+	// oci are the --oci sources in the order given; docker is the one of
+	// them that is Docker Hub's (--docker).
+	oci    []ociPort
+	docker string
 }
 
 // state is state.json. Paths are host paths (never below Options.Root).
@@ -179,7 +205,13 @@ type state struct {
 	CreatedDirs []string `json:"created_dirs,omitempty"`
 	// Apt is the --apt record (absent without --apt).
 	Apt *aptState `json:"apt,omitempty"`
-	At  string    `json:"at"`
+	// OCI are the --oci sources and Docker the --docker one, recorded with
+	// or without a daemon.json change; DockerFile is the daemon.json change
+	// (absent without one).
+	OCI        []ociPort    `json:"oci,omitempty"`
+	Docker     string       `json:"docker,omitempty"`
+	DockerFile *dockerState `json:"docker_file,omitempty"`
+	At         string       `json:"at"`
 }
 
 // fileEntry is one file mirror-setup wrote and, when the operator had one
@@ -205,6 +237,7 @@ const usageText = `usage: server-agent mirror-setup [--port N] [--system-tools] 
                                  [--pypi NAME] [--pypi-extra A,B] [--no-pypi]
                                  [--hf NAME] [--apt NAME=URL[,NAME=URL]]...
                                  [--exclusive] [--apt-ignore-valid-until]
+                                 [--oci NAME=PORT[,NAME=PORT]]... [--docker NAME]
        server-agent mirror-setup --remove
 
 Points the system-wide pip and uv at the local mirror forwarder
@@ -214,8 +247,13 @@ Points the system-wide pip and uv at the local mirror forwarder
 its upstream) gets a twin of every host apt entry for URL in
 /etc/apt/sources.list.d/op-ai-mirror.sources; --exclusive disables those
 entries in place, --apt-ignore-valid-until adds Check-Valid-Until: no to
-the twins. The setup is recorded in /etc/op-ai-mirror/state.json, and
---remove restores every file. Run as root on Linux.
+the twins. Each --oci source (NAME the profile's oci source, PORT its
+forwarder port) is recorded; --docker NAME, the Docker Hub source among
+them, prepends http://127.0.0.1:PORT to registry-mirrors in
+/etc/docker/daemon.json, and --containers adds every --oci port on
+docker0's address to insecure-registries (restart Docker afterwards). The
+setup is recorded in /etc/op-ai-mirror/state.json, and --remove restores
+every file. Run as root on Linux.
 `
 
 // Run is mirror-setup: parse args, check the preconditions, restore what a
@@ -228,15 +266,11 @@ func Run(o Options, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	switch {
-	case o.GOOS != "linux":
-		return failErr("mirror-setup runs on Linux only")
-	case o.Euid() != 0:
-		return failErr("mirror-setup must run as root (sudo)")
-	case f.containers && !o.Interface("docker0"):
-		return failErr("docker0 not found; is Docker installed?")
+	bridge, err := checkHost(o, f)
+	if err != nil {
+		return err
 	}
-	s := &setup{o: o, out: stdout}
+	s := &setup{o: o, out: stdout, bridge: bridge}
 	// Backups may carry index tokens: the directory is root-only on every
 	// run, whatever happened to it in between.
 	if s.exists(backupDir) {
@@ -259,28 +293,57 @@ func Run(o Options, args []string, stdout io.Writer) error {
 	return s.apply(f)
 }
 
-// parseArgs parses the command line; a later-phase flag is refused by name
-// before anything else.
-func parseArgs(args []string, stdout io.Writer) (flags, error) {
-	if err := refuseLaterPhaseFlags(args); err != nil {
-		return flags{}, err
+// checkHost checks the host preconditions and returns docker0's IPv4
+// address when --containers with --oci needs it.
+func checkHost(o Options, f flags) (netip.Addr, error) {
+	switch {
+	case o.GOOS != "linux":
+		return netip.Addr{}, failErr("mirror-setup runs on Linux only")
+	case o.Euid() != 0:
+		return netip.Addr{}, failErr("mirror-setup must run as root (sudo)")
+	case f.containers && !o.Interface("docker0"):
+		return netip.Addr{}, failErr("docker0 not found; is Docker installed?")
+	case !f.containers || len(f.oci) == 0:
+		return netip.Addr{}, nil
 	}
-	var f flags
-	var extra string
-	var apt aptValues
+	addr, ok := o.InterfaceAddr("docker0")
+	if !ok || !addr.Is4() {
+		return netip.Addr{}, failErr("docker0 has no IPv4 address; is Docker running?")
+	}
+	return addr, nil
+}
+
+// rawFlags are the flag values validated after parsing.
+type rawFlags struct {
+	extra    string
+	apt, oci listValues
+}
+
+// newFlagSet defines the flags into f and r.
+func newFlagSet(f *flags, r *rawFlags) *flag.FlagSet {
 	fs := flag.NewFlagSet("mirror-setup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.IntVar(&f.port, "port", defaultPort, "the forwarder's port (mirror_client_port)")
 	fs.BoolVar(&f.systemTools, "system-tools", false, "write /etc/pip.conf and /etc/uv/uv.toml")
-	fs.BoolVar(&f.containers, "containers", false, "record container access (needs docker0)")
+	fs.BoolVar(&f.containers, "containers", false, "record container access (needs docker0); with --oci, insecure-registries in daemon.json")
 	fs.BoolVar(&f.remove, "remove", false, "restore the backups and remove the setup")
 	fs.StringVar(&f.pypi, "pypi", "pypi", "the profile's primary pypi source")
-	fs.StringVar(&extra, "pypi-extra", "", "the profile's extra pypi sources, comma-separated, in profile order")
+	fs.StringVar(&r.extra, "pypi-extra", "", "the profile's extra pypi sources, comma-separated, in profile order")
 	fs.BoolVar(&f.noPyPI, "no-pypi", false, "set up no pypi source (no pip.conf, no uv.toml)")
 	fs.StringVar(&f.hf, "hf", "", "the profile's Hugging Face source (HF_ENDPOINT in /etc/environment)")
-	fs.Var(&apt, "apt", "an apt source and its upstream URL, NAME=URL (repeatable, comma-separated, at most 16)")
+	fs.Var(&r.apt, "apt", "an apt source and its upstream URL, NAME=URL (repeatable, comma-separated, at most 16)")
 	fs.BoolVar(&f.exclusive, "exclusive", false, "disable the host's apt entries the --apt sources mirror")
 	fs.BoolVar(&f.aptIgnoreValidUntil, "apt-ignore-valid-until", false, "add Check-Valid-Until: no to the mirror's apt entries")
+	fs.Var(&r.oci, "oci", "an oci source and its forwarder port, NAME=PORT (repeatable, comma-separated, at most 16)")
+	fs.StringVar(&f.docker, "docker", "", "the --oci source that is Docker Hub's (registry-mirrors in /etc/docker/daemon.json)")
+	return fs
+}
+
+// parseArgs parses the command line.
+func parseArgs(args []string, stdout io.Writer) (flags, error) {
+	var f flags
+	var r rawFlags
+	fs := newFlagSet(&f, &r)
 	if err := parseFlagSet(fs, args, stdout); err != nil {
 		return flags{}, err
 	}
@@ -299,30 +362,16 @@ func parseArgs(args []string, stdout io.Writer) (flags, error) {
 			return flags{}, usageErr("--no-pypi cannot be combined with --pypi or --pypi-extra")
 		}
 	}
-	if err := f.validate(extra); err != nil {
+	if err := f.validate(r.extra); err != nil {
 		return flags{}, err
 	}
-	if err := f.validateApt(apt); err != nil {
+	if err := f.validateApt(r.apt); err != nil {
+		return flags{}, err
+	}
+	if err := f.validateOCI(r.oci); err != nil {
 		return flags{}, err
 	}
 	return f, nil
-}
-
-// refuseLaterPhaseFlags refuses a flag of a later phase by name.
-func refuseLaterPhaseFlags(args []string) error {
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		if !strings.HasPrefix(a, "-") {
-			continue
-		}
-		name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
-		if slices.Contains(laterPhaseFlags, name) {
-			return usageErr("--%s is not supported by this agent version", name)
-		}
-	}
-	return nil
 }
 
 // parseFlagSet parses args into fs. -h prints the usage to stdout and
@@ -379,6 +428,11 @@ func (f *flags) validate(extra string) error {
 type setup struct {
 	o   Options
 	out io.Writer
+	// bridge is docker0's IPv4 address (only with --containers and --oci).
+	bridge netip.Addr
+	// dockerApplied and dockerRestored are set when this run added the
+	// mirror entries to daemon.json or took them out (sayDockerRestart).
+	dockerApplied, dockerRestored bool
 }
 
 // abs is the real path of a host path.
@@ -435,6 +489,9 @@ func (st *state) validate() error {
 	if !validAptState(st.Apt) {
 		return foreign("an apt file or backup")
 	}
+	if !validDockerState(st.DockerFile) {
+		return foreign("a Docker key or backup")
+	}
 	return nil
 }
 
@@ -483,6 +540,9 @@ func (s *setup) restore(prev *state) error {
 	}
 	if prev.Apt != nil {
 		errs = append(errs, s.restoreApt(prev.Apt)...)
+	}
+	if err := s.restoreDocker(prev); err != nil {
+		errs = append(errs, err)
 	}
 	if len(errs) == 0 {
 		s.removeCreatedDirs(prev.CreatedDirs)
@@ -629,6 +689,7 @@ func (s *setup) finishRemove(had bool) error {
 	// Kept backups keep their directory.
 	_ = os.Remove(s.abs(backupDir))
 	_ = os.Remove(s.abs(stateDir))
+	s.sayDockerRestart()
 	s.say(msgPrefix + "removed")
 	return nil
 }
@@ -642,6 +703,7 @@ func (s *setup) apply(f flags) error {
 	st := &state{
 		Version: stateVersion, Port: f.port, SystemTools: f.systemTools, Containers: f.containers,
 		PyPI: f.pypi, PyPIExtra: f.pypiExtra, HF: f.hf, Files: []fileEntry{},
+		OCI: f.oci, Docker: f.docker,
 		At: s.o.Now().UTC().Format(time.RFC3339),
 	}
 	if len(f.apt) > 0 {
@@ -656,12 +718,13 @@ func (s *setup) apply(f flags) error {
 	if err := s.writeState(st, true); err != nil {
 		return opErr("write the setup state", err)
 	}
+	s.sayDockerRestart()
 	s.say(msgPrefix+"done (port %d)", f.port)
 	return nil
 }
 
 // applyChanges writes the system files (--system-tools), then the apt
-// sources (--apt).
+// sources (--apt), then daemon.json (--docker, --containers with --oci).
 func (s *setup) applyChanges(st *state, f flags) error {
 	if f.systemTools {
 		if err := s.applySystemTools(st, f); err != nil {
@@ -669,7 +732,12 @@ func (s *setup) applyChanges(st *state, f flags) error {
 		}
 	}
 	if st.Apt != nil {
-		return s.applyApt(st, f)
+		if err := s.applyApt(st, f); err != nil {
+			return err
+		}
+	}
+	if err := s.applyDocker(st, f); err != nil {
+		return opErr("write "+daemonJSONPath, err)
 	}
 	return nil
 }
@@ -881,8 +949,9 @@ func (s *setup) warnUnsearchable(hostPath string) {
 var testHookWriteState func(final bool) error
 
 // writeState writes state.json atomically, mode 0644 in a 0755 directory
-// (the agent reads it as its own user): version 3 when it records Apt, else
-// version 2 when it records the /etc/environment block, else version 1.
+// (the agent reads it as its own user): version 3 when it records Apt, OCI,
+// Docker or DockerFile, else version 2 when it records the /etc/environment
+// block, else version 1.
 // final marks the run's last write; the others are journal writes before a
 // change.
 func (s *setup) writeState(st *state, final bool) error {
@@ -892,7 +961,7 @@ func (s *setup) writeState(st *state, final bool) error {
 		}
 	}
 	switch {
-	case st.Apt != nil:
+	case st.Apt != nil || len(st.OCI) > 0 || st.Docker != "" || st.DockerFile != nil:
 		st.Version = stateVersionV3
 	case st.Environment != nil:
 		st.Version = stateVersionEnv

@@ -231,31 +231,41 @@ func (s *setup) replaceExisting(hostPath, content string, fi os.FileInfo) error 
 // file in its directory, fsynced, renamed), keeping the mode, uid and gid of
 // the file it replaces (fi; nil for none: mode, root).
 func (s *setup) replaceFile(hostPath, content string, fi os.FileInfo, mode os.FileMode) error {
-	dir := path.Dir(hostPath)
-	if _, err := s.ensureDir(dir, systemDirMode, false); err != nil {
+	if _, err := s.ensureDir(path.Dir(hostPath), systemDirMode, false); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(s.abs(dir), "."+path.Base(hostPath)+".tmp-*")
+	name, err := s.writeTemp(hostPath, content, fi, mode)
 	if err != nil {
 		return err
 	}
-	name := tmp.Name()
 	defer func() { _ = os.Remove(name) }()
+	return os.Rename(name, s.abs(hostPath))
+}
+
+// writeTemp writes content to a new temp file next to hostPath (fsynced)
+// with the mode, uid and gid of fi (nil: mode, root) and returns its name;
+// the caller removes it (a failed write removes it itself).
+func (s *setup) writeTemp(hostPath, content string, fi os.FileInfo, mode os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(s.abs(path.Dir(hostPath)), "."+path.Base(hostPath)+".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	name := tmp.Name()
 	_, werr := tmp.WriteString(content)
 	serr := tmp.Sync()
-	if err := errors.Join(werr, serr, tmp.Close()); err != nil {
-		return err
-	}
-	if fi != nil {
+	err = errors.Join(werr, serr, tmp.Close())
+	if err == nil && fi != nil {
 		mode = fi.Mode().Perm()
-		if err := chownAs(name, fi); err != nil {
-			return err
-		}
+		err = chownAs(name, fi)
 	}
-	if err := os.Chmod(name, mode); err != nil {
-		return err
+	if err == nil {
+		err = os.Chmod(name, mode)
 	}
-	return os.Rename(name, s.abs(hostPath))
+	if err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 // restoreEnvironment deletes the block from /etc/environment (every other
