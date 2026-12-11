@@ -7,8 +7,8 @@
 // fields and sent as compact JSON in the gateway's canonical key order (the
 // gateway canonicalises and checks them again).
 
-import { useState } from 'react';
-import { Stack } from '@mui/material';
+import { useState, type ReactNode } from 'react';
+import { Stack, Typography } from '@mui/material';
 import type { MirrorType } from '../../api';
 import type { Translation } from '../shared/types';
 import { Field } from '../shared/Field';
@@ -80,6 +80,57 @@ export function primaryTypes(types: readonly MirrorType[]): string[] {
   return types.filter((ty) => ty.primary === true).map((ty) => ty.type);
 }
 
+// The gateway's apt package spec rule: a package name, optionally =version.
+const aptSpecRE = /^[a-z0-9][a-z0-9+.-]+(=[0-9][A-Za-z0-9.+~:-]{0,127})?$/;
+const maxAptSpecBytes = 200;
+const byteLength = (s: string): number => new TextEncoder().encode(s).length;
+
+export function validAptSpec(spec: string): boolean {
+  return byteLength(spec) <= maxAptSpecBytes && aptSpecRE.test(spec);
+}
+
+// The docker reference grammar of the gateway's oci check:
+// [domain/]name[:tag|@sha256:<hex>].
+const maxOciNameBytes = 255;
+const ociNameRE = /^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(\/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$/;
+const ociTagRE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+const ociDigestRE = /^sha256:[a-f0-9]{64}$/;
+const ociDomainRE =
+  /^(localhost|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*)(:[0-9]{1,5})?$/;
+
+// The tag after the last "/", split off; null when it is not a valid tag.
+function cutOciTag(s: string): { rest: string; tag: string } | null {
+  const i = s.lastIndexOf(':');
+  if (i <= s.lastIndexOf('/')) return { rest: s, tag: '' };
+  const tag = s.slice(i + 1);
+  return ociTagRE.test(tag) ? { rest: s.slice(0, i), tag } : null;
+}
+
+// The registry domain (lower-cased) of the first component, when it is one;
+// null when that domain is malformed.
+function cutOciDomain(s: string): { domain: string; name: string } | null {
+  const slash = s.indexOf('/');
+  if (slash < 0) return { domain: '', name: s };
+  const first = s.slice(0, slash);
+  const isDomain = /[.:]/.test(first) || first === 'localhost' || first.toLowerCase() !== first;
+  if (!isDomain) return { domain: '', name: s };
+  const domain = first.toLowerCase();
+  return ociDomainRE.test(domain) ? { domain, name: s.slice(slash + 1) } : null;
+}
+
+export function validOciSpec(spec: string): boolean {
+  const at = spec.indexOf('@');
+  const digest = at < 0 ? '' : spec.slice(at + 1);
+  if (at >= 0 && !ociDigestRE.test(digest)) return false;
+  const tagged = cutOciTag(at < 0 ? spec : spec.slice(0, at));
+  if (!tagged || (at >= 0 && tagged.tag !== '')) return false;
+  const split = cutOciDomain(tagged.rest);
+  if (!split) return false;
+  const { domain, name } = split;
+  if (byteLength(name) > maxOciNameBytes || !ociNameRE.test(name)) return false;
+  return domain === '' || byteLength(domain) + 1 + byteLength(name) <= maxOciNameBytes;
+}
+
 // Patterns split on commas, trimmed, empties dropped.
 const splitPatterns = (text: string): string[] =>
   text
@@ -92,6 +143,8 @@ type Props = Readonly<{
   type: string;
   spec: string;
   onChange: (spec: string) => void;
+  // The profile's target values (oci shows its platform).
+  target?: Readonly<Record<string, string>>;
   t: Translation;
 }>;
 
@@ -221,20 +274,86 @@ function FilesFields({ idPrefix, spec, onChange, t }: Omit<Props, 'type'>) {
   );
 }
 
+// One text line whose non-blank value is checked by valid; the gateway stays
+// the authority, so an invalid value is flagged but still passed on.
+function CheckedSpecField({
+  props,
+  label,
+  help,
+  invalidText,
+  valid,
+  children,
+}: Readonly<{
+  props: Omit<Props, 'type'>;
+  label: string;
+  help: string;
+  invalidText: string;
+  valid: (spec: string) => boolean;
+  children?: ReactNode;
+}>) {
+  const { idPrefix, spec, onChange } = props;
+  const bad = spec.trim() !== '' && !valid(spec.trim());
+  return (
+    <Stack spacing={0.5} sx={{ flexGrow: 1 }}>
+      <Field
+        id={`${idPrefix}-spec`}
+        label={label}
+        error={bad}
+        helperText={bad ? invalidText : help}
+        value={spec}
+        onChange={(ev) => onChange(ev.target.value)}
+      />
+      {children}
+    </Stack>
+  );
+}
+
 // Which editor a row gets: by its type, falling back to the plain text field
 // for a pypi (or unknown) type and for a stored spec the structured editor
 // cannot read (it stays editable as text). Decided once on mount, so typing
 // in the fallback never swaps the editor under the cursor.
 export function PrefillSpecFields(props: Props) {
   const { type, spec } = props;
-  const [mode] = useState<'huggingface' | 'files' | 'text'>(() => {
+  const [mode] = useState<'huggingface' | 'files' | 'apt' | 'oci' | 'text'>(() => {
     const blank = spec.trim() === '';
+    if (type === 'apt' || type === 'oci') return type;
     if (type === 'huggingface' && (blank || parseHFSpec(spec) !== null)) return 'huggingface';
     if (type === 'files' && (blank || parseFilesSpec(spec) !== null)) return 'files';
     return 'text';
   });
   if (mode === 'huggingface') return <HFFields {...props} />;
   if (mode === 'files') return <FilesFields {...props} />;
+  const { t } = props;
+  if (mode === 'apt') {
+    return (
+      <CheckedSpecField
+        props={props}
+        label={t.mirrorPrefillAptPackage}
+        help={t.mirrorPrefillAptPackageHelp}
+        invalidText={t.mirrorPrefillAptPackageInvalid}
+        valid={validAptSpec}
+      />
+    );
+  }
+  if (mode === 'oci') {
+    // The platform default comes from the descriptor's target field.
+    const platform = props.target?.oci_platform ?? '';
+    return (
+      <CheckedSpecField
+        props={props}
+        label={t.mirrorPrefillOciImage}
+        help={t.mirrorPrefillOciImageHelp}
+        invalidText={t.mirrorPrefillOciImageInvalid}
+        valid={validOciSpec}
+      >
+        {platform !== '' && (
+          <Typography variant="caption" color="text.secondary">
+            {t.mirrorPrefillOciPlatform(platform)}
+          </Typography>
+        )}
+      </CheckedSpecField>
+    );
+  }
   return (
     <Field
       id={`${props.idPrefix}-spec`}

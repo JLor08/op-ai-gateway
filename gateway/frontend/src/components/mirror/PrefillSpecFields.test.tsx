@@ -10,6 +10,8 @@ import {
   parseFilesSpec,
   parseHFSpec,
   primaryTypes,
+  validAptSpec,
+  validOciSpec,
 } from './PrefillSpecFields';
 import { messages } from '../../i18n';
 import { filesType, hfType } from './__fixtures__/mirrorFixtures';
@@ -65,7 +67,58 @@ describe('spec helpers', () => {
   });
 });
 
+describe('apt and oci spec checks', () => {
+  it('accepts the gateway apt grammar and refuses options', () => {
+    expect(validAptSpec('libc6')).toBe(true);
+    expect(validAptSpec('libc6=2.39-0ubuntu8')).toBe(true);
+    expect(validAptSpec('-o')).toBe(false);
+    expect(validAptSpec('foo=bar')).toBe(false);
+    expect(validAptSpec('curl:arm64')).toBe(false);
+  });
+
+  it('accepts the reference grammar', () => {
+    expect(validOciSpec('nvcr.io/nvidia/cuda:12.4.1-base-ubuntu22.04')).toBe(true);
+    expect(validOciSpec('ubuntu')).toBe(true);
+    expect(validOciSpec(`ubuntu@sha256:${'a'.repeat(64)}`)).toBe(true);
+    expect(validOciSpec('localhost:5000/app:1')).toBe(true);
+    expect(validOciSpec('Ubuntu')).toBe(false);
+    expect(validOciSpec(`ubuntu:1@sha256:${'a'.repeat(64)}`)).toBe(false);
+    expect(validOciSpec('ubuntu@sha512:abc')).toBe(false);
+    expect(validOciSpec('ubuntu:')).toBe(false);
+  });
+});
+
 describe('PrefillSpecFields', () => {
+  it('shows the oci platform of the target and flags an invalid apt spec', () => {
+    const onChange = vi.fn();
+    render(
+      <PrefillSpecFields
+        idPrefix="p"
+        type="oci"
+        spec=""
+        target={{ oci_platform: 'linux/arm64' }}
+        onChange={onChange}
+        t={t}
+      />,
+    );
+    expect(screen.getByText(t.mirrorPrefillOciPlatform('linux/arm64'))).toBeTruthy();
+    cleanup();
+    render(<PrefillSpecFields idPrefix="p" type="apt" spec="" onChange={onChange} t={t} />);
+    fireEvent.change(screen.getByLabelText(t.mirrorPrefillAptPackage), {
+      target: { value: 'foo=bar' },
+    });
+    expect(onChange).toHaveBeenCalledWith('foo=bar');
+  });
+
+  it('flags an invalid apt spec and an invalid oci reference', () => {
+    render(<PrefillSpecFields idPrefix="p" type="apt" spec="foo=bar" onChange={vi.fn()} t={t} />);
+    expect(screen.getByText(t.mirrorPrefillAptPackageInvalid)).toBeTruthy();
+    cleanup();
+    render(<PrefillSpecFields idPrefix="p" type="oci" spec="Ubuntu" onChange={vi.fn()} t={t} />);
+    expect(screen.getByText(t.mirrorPrefillOciImageInvalid)).toBeTruthy();
+    expect(screen.queryByText(/linux\/amd64/)).toBeNull();
+  });
+
   it('splits the include field on commas and emits the JSON spec', () => {
     const onChange = vi.fn();
     render(<PrefillSpecFields idPrefix="p" type="huggingface" spec="" onChange={onChange} t={t} />);

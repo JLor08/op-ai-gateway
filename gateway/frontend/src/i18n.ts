@@ -5456,6 +5456,16 @@ const de = {
   mirrorPrefillSha256: 'SHA-256 (optional)',
   mirrorPrefillIncludeHint: '1 bis 32 Muster, durch Kommas getrennt',
   mirrorPrefillSha256Invalid: 'Genau 64 Hex-Zeichen erwartet',
+  mirrorPrefillAptPackage: 'Paket',
+  mirrorPrefillAptPackageHelp:
+    'Paketname, optional mit =Version (z. B. curl oder libc6=2.39-0ubuntu8)',
+  mirrorPrefillAptPackageInvalid:
+    'Kein gültiger Paketname (Kleinbuchstaben, Ziffern, + . -; optional =Version)',
+  mirrorPrefillOciImage: 'Image',
+  mirrorPrefillOciImageHelp: 'Image-Referenz [Registry/]Name[:Tag|@sha256:Digest]',
+  mirrorPrefillOciImageInvalid: 'Keine gültige Image-Referenz',
+  mirrorPrefillOciPlatform: (a: string) => `Plattform: ${a}`,
+  mirrorProfilePortOffset: (a: number) => `Port +${a}`,
   mirrorPrefillUrlHttps: 'Die URL muss mit https:// beginnen',
   mirrorRepoTypeModel: 'Modell',
   mirrorRepoTypeDataset: 'Datensatz',
@@ -10503,6 +10513,16 @@ const en: PortalMessages = {
   mirrorPrefillSha256: 'SHA-256 (optional)',
   mirrorPrefillIncludeHint: '1 to 32 patterns, separated by commas',
   mirrorPrefillSha256Invalid: 'Expected exactly 64 hex digits',
+  mirrorPrefillAptPackage: 'Package',
+  mirrorPrefillAptPackageHelp:
+    'Package name, optionally with =version (e.g. curl or libc6=2.39-0ubuntu8)',
+  mirrorPrefillAptPackageInvalid:
+    'Not a valid package name (lower-case letters, digits, + . -; optional =version)',
+  mirrorPrefillOciImage: 'Image',
+  mirrorPrefillOciImageHelp: 'Image reference [registry/]name[:tag|@sha256:digest]',
+  mirrorPrefillOciImageInvalid: 'Not a valid image reference',
+  mirrorPrefillOciPlatform: (a: string) => `Platform: ${a}`,
+  mirrorProfilePortOffset: (a: number) => `port +${a}`,
   mirrorPrefillUrlHttps: 'The URL must start with https://',
   mirrorRepoTypeModel: 'Model',
   mirrorRepoTypeDataset: 'Dataset',

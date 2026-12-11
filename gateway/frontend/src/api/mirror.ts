@@ -36,6 +36,8 @@ export interface MirrorType {
   // The type may store files without a published hash (the mirror cannot
   // check them against one; a prefill SHA-256 pins a file).
   unverified?: boolean;
+  // The type's sources are served on a port of their own (an oci registry).
+  own_port?: boolean;
   config_fields: MirrorField[];
   target_fields: MirrorField[];
   presets: MirrorPreset[];
@@ -74,6 +76,8 @@ export interface MirrorProfileSource {
   name: string;
   type: string;
   primary: boolean;
+  // The own-port source's port offset from the mirror's base port.
+  port_offset?: number;
 }
 
 export interface MirrorPrefillEntry {

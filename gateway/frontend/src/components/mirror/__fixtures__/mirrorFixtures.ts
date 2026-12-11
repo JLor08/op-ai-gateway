@@ -68,3 +68,24 @@ export const filesType: MirrorType = {
     },
   ],
 };
+
+// The apt type: no primary, a codename target.
+export const aptType: MirrorType = {
+  type: 'apt',
+  adapter_version: 1,
+  config_fields: [{ name: 'base_url', kind: 'url', required: true }],
+  target_fields: [{ name: 'codename', kind: 'pattern', required: true, pattern: '[a-z]+' }],
+  presets: [],
+};
+
+// The oci type: its own port, a platform target field with a default.
+export const ociType: MirrorType = {
+  type: 'oci',
+  adapter_version: 1,
+  own_port: true,
+  config_fields: [{ name: 'base_url', kind: 'url', required: true }],
+  target_fields: [
+    { name: 'oci_platform', kind: 'string', required: false, default: 'linux/amd64' },
+  ],
+  presets: [],
+};
