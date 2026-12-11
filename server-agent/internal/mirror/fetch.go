@@ -157,7 +157,7 @@ func (f *Fetcher) Get(ctx context.Context, src Source, rawURL string, h http.Hea
 // offBase reports whether resp was answered by a host other than base (the
 // normalized base host): the last hop of a followed redirect.
 func offBase(resp *http.Response, base string) bool {
-	return resp.Request != nil && resp.Request.URL != nil && normalizeHost(resp.Request.URL.Host) != base
+	return resp.Request != nil && resp.Request.URL != nil && NormalizeHost(resp.Request.URL.Host) != base
 }
 
 // HostAllowed reports whether host is a source's normalized base host or
@@ -167,8 +167,8 @@ func offBase(resp *http.Response, base string) bool {
 // share this rule, so a host the fetcher would follow is never refused by an
 // adapter, nor the other way round.
 func HostAllowed(base string, redirectHosts []string, host string) bool {
-	host = normalizeHost(host)
-	return host == base || slices.ContainsFunc(redirectHosts, func(r string) bool { return RedirectHostMatches(normalizeHost(r), host) })
+	host = NormalizeHost(host)
+	return host == base || slices.ContainsFunc(redirectHosts, func(r string) bool { return RedirectHostMatches(NormalizeHost(r), host) })
 }
 
 // RedirectHostMatches reports whether the allowed host pattern matches host
@@ -211,6 +211,9 @@ func (f *Fetcher) checkRedirect(req *http.Request, via []*http.Request) error {
 	if st == nil {
 		return ErrHostNotAllowed
 	}
+	if st.src.NoRedirects {
+		return fmt.Errorf("%w: unexpected redirect", ErrUpstream)
+	}
 	if len(via) > maxRedirects {
 		return fmt.Errorf("%w: more than %d redirects", ErrUpstream, maxRedirects)
 	}
@@ -227,7 +230,7 @@ func (f *Fetcher) checkRedirect(req *http.Request, via []*http.Request) error {
 // the OP_MIRROR_CRED_ namespace is never read.
 func (f *Fetcher) setCredential(req *http.Request, st *fetchState) {
 	req.Header.Del("Authorization")
-	if normalizeHost(req.URL.Host) != st.base {
+	if NormalizeHost(req.URL.Host) != st.base {
 		return
 	}
 	if st.src.CredentialEnv != "" {

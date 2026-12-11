@@ -36,6 +36,7 @@ const (
 	minTokenTTL   = 60
 	tokenSkew     = 10 * time.Second
 	maxCacheItems = 1024
+	maxWarned     = 256
 	tokenBaseKey  = "base_url"
 )
 
@@ -102,25 +103,19 @@ func readAuthValue(s string) (val, rest string) {
 	return b.String(), ""
 }
 
-// normHost lower-cases a host and drops a default :443 port.
-func normHost(h string) string { return strings.TrimSuffix(strings.ToLower(h), ":443") }
-
 // realmAllowed reports whether realm may receive a request (and with it the
-// source's credential): https, no userinfo, no fragment, no port but 443,
-// and a host equal to the base host or the source's auth_host. A redirect
+// source's credential): https, no userinfo, no fragment, and a host:port
+// (a default :443 dropped) equal to the base host or the source's auth_host. A redirect
 // host is never a realm host.
 func realmAllowed(realm *url.URL, baseHost, authHost string) bool {
 	if realm == nil || realm.Scheme != "https" || realm.User != nil || realm.Fragment != "" || realm.Opaque != "" {
 		return false
 	}
-	if p := realm.Port(); p != "" && p != "443" {
-		return false
-	}
-	host := normHost(realm.Host)
+	host := mirror.NormalizeHost(realm.Host)
 	if host == "" || realm.Hostname() == "" {
 		return false
 	}
-	return host == normHost(baseHost) || (authHost != "" && host == normHost(authHost))
+	return host == mirror.NormalizeHost(baseHost) || (authHost != "" && host == mirror.NormalizeHost(authHost))
 }
 
 type tokenKey struct{ source, repo string }
@@ -140,13 +135,21 @@ type auth struct {
 	tokens   map[tokenKey]token
 	learned  map[string]challenge
 	warnedOn map[string]bool
+	flights  map[tokenKey]*tokenFlight
+}
+
+// tokenFlight is one in-progress token fetch the concurrent callers share.
+type tokenFlight struct {
+	done chan struct{}
+	tok  string
+	err  error
 }
 
 func newAuth(now func() time.Time) *auth {
 	if now == nil {
 		now = time.Now
 	}
-	return &auth{now: now, log: slog.Default(), tokens: map[tokenKey]token{}, learned: map[string]challenge{}, warnedOn: map[string]bool{}}
+	return &auth{now: now, log: slog.Default(), tokens: map[tokenKey]token{}, learned: map[string]challenge{}, warnedOn: map[string]bool{}, flights: map[tokenKey]*tokenFlight{}}
 }
 
 // bearer returns the cached, unexpired pull token of repo, or "".
@@ -219,7 +222,12 @@ func (a *auth) warnRefused(source string, realm *url.URL) {
 	a.mu.Lock()
 	key := source + "\x00" + host
 	seen := a.warnedOn[key]
-	a.warnedOn[key] = true
+	if !seen && len(a.warnedOn) >= maxWarned {
+		// Bounded: past the cap nothing more is recorded or logged.
+		seen = true
+	} else {
+		a.warnedOn[key] = true
+	}
 	a.mu.Unlock()
 	if !seen {
 		a.log.Warn("mirror: oci token realm refused: not the source's registry or auth host", "source", source, "host", host)
@@ -229,6 +237,32 @@ func (a *auth) warnRefused(source string, realm *url.URL) {
 // fetchToken requests the token of repo from the (already allowed) realm,
 // carrying the source's credential as Basic to the realm host alone.
 func (a *auth) fetchToken(ctx context.Context, env mirror.Env, repo string, ch challenge) (string, error) {
+	k := tokenKey{env.Source.Name, repo}
+	a.mu.Lock()
+	if fl, ok := a.flights[k]; ok {
+		a.mu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.tok, fl.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	fl := &tokenFlight{done: make(chan struct{})}
+	a.flights[k] = fl
+	a.mu.Unlock()
+	// The fetch runs under the leader's context; a waiter whose leader was
+	// cancelled gets that error and retries on its next request.
+	fl.tok, fl.err = a.requestToken(ctx, env, repo, ch)
+	a.mu.Lock()
+	delete(a.flights, k)
+	a.mu.Unlock()
+	close(fl.done)
+	return fl.tok, fl.err
+}
+
+// requestToken is the single fetch behind fetchToken.
+func (a *auth) requestToken(ctx context.Context, env mirror.Env, repo string, ch challenge) (string, error) {
 	src := env.Source
 	tsrc := mirror.Source{
 		Name: src.Name, Type: src.Type,
@@ -236,6 +270,7 @@ func (a *auth) fetchToken(ctx context.Context, env mirror.Env, repo string, ch c
 		BaseURLField:     tokenBaseKey,
 		CredentialEnv:    src.CredentialEnv,
 		CredentialScheme: mirror.CredentialBasic,
+		NoRedirects:      true,
 	}
 	q := ch.realm.Query()
 	if ch.service != "" {

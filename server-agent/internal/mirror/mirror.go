@@ -44,6 +44,10 @@ type Source struct {
 	// CredentialBasic sends a "user:token" value as "Basic base64(v)" (a value
 	// without ':' sends nothing and warns once per variable).
 	CredentialScheme string
+	// NoRedirects makes the fetcher refuse to follow any redirect (the
+	// answer is an ErrUpstream): for a token endpoint, which is never
+	// followed anywhere.
+	NoRedirects bool
 }
 
 // CredentialBasic is the CredentialScheme of a "user:token" credential.
@@ -62,12 +66,12 @@ func (s Source) BaseHost() (string, error) {
 	if u.Scheme != "https" || u.Hostname() == "" {
 		return "", errors.New("mirror: base URL must be an https URL with a host")
 	}
-	return normalizeHost(u.Host), nil
+	return NormalizeHost(u.Host), nil
 }
 
-// normalizeHost lower-cases a URL host and drops a default :443 port, so
+// NormalizeHost lower-cases a URL host and drops a default :443 port, so
 // "Hub.Example:443" and "hub.example" compare equal.
-func normalizeHost(h string) string {
+func NormalizeHost(h string) string {
 	return strings.TrimSuffix(strings.ToLower(h), ":443")
 }
 

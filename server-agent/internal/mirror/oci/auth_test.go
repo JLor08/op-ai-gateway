@@ -291,3 +291,96 @@ func TestPrefetchUsesLearnedChallenge(t *testing.T) {
 		t.Fatal("prefetched token not cached")
 	}
 }
+
+func TestRealmWithPortOnBaseHost(t *testing.T) {
+	r := newRig(t, false, okToken(`{"token":"t"}`))
+	r.env.Source.Config = map[string]string{"base_url": "https://registry.example:5000", AuthHostField: "auth.example:5001"}
+	for realm, want := range map[string]bool{
+		"https://registry.example:5000/auth": true,
+		"https://registry.example:5001/auth": false,
+		"https://registry.example/auth":      false,
+		"https://auth.example:5001/token":    true,
+		"https://auth.example:5002/token":    false,
+		"https://auth.example/token":         false,
+	} {
+		_, err := r.a.refresh(context.Background(), r.env, "a", fmt.Sprintf(`Bearer realm=%q,service="s"`, realm))
+		if got := !errors.Is(err, mirror.ErrHostNotAllowed); got != want {
+			t.Fatalf("%s: allowed = %v, want %v (%v)", realm, got, want, err)
+		}
+	}
+}
+
+func TestRealmQueryKept(t *testing.T) {
+	r := newRig(t, false, okToken(`{"token":"t"}`))
+	_, err := r.a.refresh(context.Background(), r.env, "a/b", `Bearer realm="https://auth.docker.io/token?account=acct",service="s"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := r.ft.reqs[0].URL.Query()
+	if q.Get("account") != "acct" || q.Get("service") != "s" || q.Get("scope") != "repository:a/b:pull" {
+		t.Fatalf("query = %v", q)
+	}
+}
+
+func TestTokenBodyTooLarge(t *testing.T) {
+	r := newRig(t, false, okToken(`{"token":"t","pad":"`+strings.Repeat("x", 70<<10)+`"}`))
+	if _, err := r.a.refresh(context.Background(), r.env, "a", dockerChallenge); !errors.Is(err, mirror.ErrUpstream) {
+		t.Fatalf("err = %v", err)
+	}
+	if r.a.bearer(r.env, "a") != "" {
+		t.Fatal("cached")
+	}
+}
+
+type redirectTransport struct{ loc string }
+
+func (rt *redirectTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	h := http.Header{"Location": {rt.loc}}
+	return &http.Response{StatusCode: 302, Header: h, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+}
+
+func TestTokenRedirectNotFollowed(t *testing.T) {
+	for _, loc := range []string{"https://auth.docker.io/other", "https://evil.example/t"} {
+		r := newRig(t, false, okToken(""))
+		rt := &redirectTransport{loc: loc}
+		st, _ := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+		t.Cleanup(func() { _ = st.Close() })
+		f := mirror.NewFetcher(mirror.FetcherOptions{Internet: func() bool { return true }, Transport: rt, Logger: slog.New(slog.DiscardHandler)})
+		r.env.Cache = mirror.NewCache(st, f)
+		_, err := r.a.refresh(context.Background(), r.env, "a", dockerChallenge)
+		if !errors.Is(err, mirror.ErrUpstream) || errors.Is(err, mirror.ErrHostNotAllowed) {
+			t.Fatalf("%s: err = %v", loc, err)
+		}
+	}
+}
+
+func TestTokenSingleFlight(t *testing.T) {
+	release := make(chan struct{})
+	r := newRig(t, false, func(*http.Request) (int, string) { <-release; return 200, `{"token":"t"}` })
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if tok, err := r.a.refresh(context.Background(), r.env, "a", dockerChallenge); err != nil || tok != "t" {
+				t.Errorf("tok=%q err=%v", tok, err)
+			}
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if n := r.ft.count(); n != 1 {
+		t.Fatalf("token requests = %d, want 1", n)
+	}
+}
+
+func TestWarnedSetBounded(t *testing.T) {
+	r := newRig(t, false, okToken(`{}`))
+	for i := range maxWarned + 50 {
+		r.a.warnRefused("hub", &url.URL{Host: fmt.Sprintf("h%d.example", i)})
+	}
+	if len(r.a.warnedOn) > maxWarned {
+		t.Fatalf("warnedOn = %d", len(r.a.warnedOn))
+	}
+}
