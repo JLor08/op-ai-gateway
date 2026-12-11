@@ -63,23 +63,24 @@ func ociWanted(sources []transfer.MirrorRouteSource, base, mainPort int) []ociWa
 	return out
 }
 
-// ociPort is a usable OCI port of one source.
+// ociPort is the OCI port of one source.
 type ociPort struct {
 	Name string
 	Port int
 }
 
-// ociPortsLocked is the usable OCI ports of the current document: sources
-// whose port is within 1024..65535, differs from the main port and from an
-// earlier source's, and is not in use (its loopback bind has not failed).
-// "Usable" means range- and duplicate-checked with no failed bind recorded
-// yet, so a port counts as usable before Start too (nothing has tried to
-// bind it). The status rows and later consumers read this one list. Called
-// with c.mu held.
-func (c *Client) ociPortsLocked() []ociPort {
+// ociPortsConfiguredLocked is the OCI ports the current document asks for
+// by the static rule: sources whose port is within 1024..65535, differs
+// from the main port and from an earlier source's. The bind state is
+// ignored -- a port in use stays in the list -- because this is the set the
+// portal's mirror-setup command names (the gateway applies the same rule),
+// which the setup status compares; a port that cannot be bound shows on
+// the source's status row instead (overlayOCIStatusLocked). Called with
+// c.mu held.
+func (c *Client) ociPortsConfiguredLocked() []ociPort {
 	var out []ociPort
 	for _, w := range c.ociWant {
-		if w.Valid && !c.ociBindFailedLocked(w) {
+		if w.Valid {
 			out = append(out, ociPort{Name: w.Name, Port: w.Port})
 		}
 	}

@@ -23,8 +23,8 @@ const (
 	ociArg           = "dockerhub=7481,ghcr=7482"
 )
 
-// readDaemon parses daemon.json as an object of raw values.
-func readDaemon(t *testing.T, o Options) map[string]json.RawMessage {
+// daemonObject parses daemon.json as an object of raw values.
+func daemonObject(t *testing.T, o Options) map[string]json.RawMessage {
 	t.Helper()
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(readFile(t, rooted(o, daemonJSONPath)), &obj); err != nil {
@@ -119,7 +119,7 @@ func TestDockerContainersInsecure(t *testing.T) {
 	o := testOptions(t)
 	writeFile(t, rooted(o, daemonJSONPath), []byte("{}\n"), 0o644)
 	mustRun(t, o, "--containers", "--oci", ociArg, "--docker", "dockerhub")
-	obj := readDaemon(t, o)
+	obj := daemonObject(t, o)
 	if got := daemonStrings(t, obj, keyInsecure); !slices.Equal(got, []string{"172.17.0.1:7481", "172.17.0.1:7482"}) {
 		t.Fatalf("insecure-registries = %v", got)
 	}
@@ -146,7 +146,7 @@ func TestDockerContainersInsecureWithoutDocker(t *testing.T) {
 	o := testOptions(t)
 	writeFile(t, rooted(o, daemonJSONPath), []byte(`{"insecure-registries":["172.17.0.1:7482"]}`), 0o644)
 	out := mustRun(t, o, "--containers", "--oci", "dockerhub=7481,ghcr=7482")
-	obj := readDaemon(t, o)
+	obj := daemonObject(t, o)
 	if got := daemonStrings(t, obj, keyInsecure); !slices.Equal(got, []string{"172.17.0.1:7482", "172.17.0.1:7481"}) {
 		t.Fatalf("insecure-registries = %v", got)
 	}
@@ -161,7 +161,7 @@ func TestDockerContainersInsecureWithoutDocker(t *testing.T) {
 		t.Fatalf("output %q lacks the restart message", out)
 	}
 	mustRun(t, o, "--remove")
-	if got := daemonStrings(t, readDaemon(t, o), keyInsecure); !slices.Equal(got, []string{"172.17.0.1:7482"}) {
+	if got := daemonStrings(t, daemonObject(t, o), keyInsecure); !slices.Equal(got, []string{"172.17.0.1:7482"}) {
 		t.Fatalf("insecure-registries after --remove = %v", got)
 	}
 }
@@ -185,7 +185,7 @@ func TestDockerRestoreKeepsOperatorEdits(t *testing.T) {
 	writeFile(t, rooted(o, daemonJSONPath), []byte(daemonWithMirror), 0o644)
 	mustRun(t, o, "--containers", "--oci", ociArg, "--docker", "dockerhub")
 
-	obj := readDaemon(t, o)
+	obj := daemonObject(t, o)
 	obj["debug"] = json.RawMessage("true")
 	mirrors := append(daemonStrings(t, obj, keyMirrors), "https://m2.example")
 	obj[keyMirrors], _ = json.Marshal(mirrors)
@@ -193,7 +193,7 @@ func TestDockerRestoreKeepsOperatorEdits(t *testing.T) {
 	writeFile(t, rooted(o, daemonJSONPath), raw, 0o644)
 
 	mustRun(t, o, "--remove")
-	obj = readDaemon(t, o)
+	obj = daemonObject(t, o)
 	if string(obj["debug"]) != "true" || string(obj["log-driver"]) != `"journald"` {
 		t.Fatalf("daemon.json lost the operator's keys: %v", obj)
 	}
@@ -225,13 +225,16 @@ func TestDockerRestoreKeepsBackupWithoutAddedEntries(t *testing.T) {
 	if !strings.Contains(out, "kept the earlier "+daemonJSONPath) {
 		t.Fatalf("output %q does not report the kept backup", out)
 	}
+	if strings.Contains(out, "restart the Docker daemon") {
+		t.Fatalf("output %q asks for a restart though nothing changed", out)
+	}
 }
 
 func TestDockerCreatedFileRemoved(t *testing.T) {
 	o := testOptions(t)
 	mkdirDocker(t, o)
 	mustRun(t, o, "--oci", "dockerhub=7481", "--docker", "dockerhub")
-	if got := daemonStrings(t, readDaemon(t, o), keyMirrors); !slices.Equal(got, []string{"http://127.0.0.1:7481"}) {
+	if got := daemonStrings(t, daemonObject(t, o), keyMirrors); !slices.Equal(got, []string{"http://127.0.0.1:7481"}) {
 		t.Fatalf("registry-mirrors = %v", got)
 	}
 	fi, err := os.Stat(rooted(o, daemonJSONPath))
@@ -249,13 +252,78 @@ func TestDockerCreatedFileRemoved(t *testing.T) {
 
 	// A key the operator added in between keeps the created file.
 	mustRun(t, o, "--oci", "dockerhub=7481", "--docker", "dockerhub")
-	obj := readDaemon(t, o)
+	obj := daemonObject(t, o)
 	obj["debug"] = json.RawMessage("true")
 	raw, _ := json.Marshal(obj)
 	writeFile(t, rooted(o, daemonJSONPath), raw, 0o644)
 	mustRun(t, o, "--remove")
-	if obj := readDaemon(t, o); len(obj) != 1 || string(obj["debug"]) != "true" {
+	if obj := daemonObject(t, o); len(obj) != 1 || string(obj["debug"]) != "true" {
 		t.Fatalf("daemon.json = %v, want only the operator's key", obj)
+	}
+
+	// Emptied by the operator, the created file goes on --remove.
+	if err := os.Remove(rooted(o, daemonJSONPath)); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, o, "--oci", "dockerhub=7481", "--docker", "dockerhub")
+	writeFile(t, rooted(o, daemonJSONPath), []byte("{}\n"), 0o644)
+	mustRun(t, o, "--remove")
+	absent(t, rooted(o, daemonJSONPath))
+}
+
+// TestDockerRestartOnlyWhenChanged: the restart message comes only with a
+// run that leaves daemon.json different from how it found it.
+func TestDockerRestartOnlyWhenChanged(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, daemonJSONPath), []byte(daemonWithMirror), 0o644)
+	steps := []struct {
+		args []string
+		want string // "" for no restart message
+	}{
+		{[]string{"--oci", ociArg, "--docker", "dockerhub"}, dockerRestartMsg},
+		{[]string{"--oci", ociArg, "--docker", "dockerhub"}, ""},
+		{[]string{"--oci", ociArg}, "restart the Docker daemon to stop using the mirror"},
+		{[]string{"--oci", ociArg}, ""},
+		{[]string{"--remove"}, ""},
+	}
+	for i, step := range steps {
+		out := mustRun(t, o, step.args...)
+		switch {
+		case step.want == "" && strings.Contains(out, "restart the Docker daemon"):
+			t.Fatalf("step %d %v: output %q asks for a restart", i, step.args, out)
+		case step.want != "" && !strings.Contains(out, step.want):
+			t.Fatalf("step %d %v: output %q lacks %q", i, step.args, out, step.want)
+		}
+	}
+	if got := string(readFile(t, rooted(o, daemonJSONPath))); got != daemonWithMirror {
+		t.Fatalf("daemon.json = %q", got)
+	}
+}
+
+// TestDockerFinalStateFailureStillAsksForRestart: daemon.json changed, so
+// the restart message comes even when the final state write fails.
+func TestDockerFinalStateFailureStillAsksForRestart(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, daemonJSONPath), []byte(daemonWithMirror), 0o644)
+	testHookWriteState = func(final bool) error {
+		if final {
+			return errors.New("injected final failure")
+		}
+		return nil
+	}
+	defer func() { testHookWriteState = nil }()
+	var out strings.Builder
+	err := Run(o, []string{"--oci", ociArg, "--docker", "dockerhub"}, &out)
+	testHookWriteState = nil
+	if err == nil || !strings.Contains(err.Error(), "write the setup state") {
+		t.Fatalf("err = %v, want the state write failure", err)
+	}
+	if !strings.Contains(out.String(), dockerRestartMsg) {
+		t.Fatalf("output %q lacks the restart message", out.String())
+	}
+	mustRun(t, o, "--remove")
+	if got := string(readFile(t, rooted(o, daemonJSONPath))); got != daemonWithMirror {
+		t.Fatalf("daemon.json after --remove = %q", got)
 	}
 }
 
@@ -265,7 +333,9 @@ func TestDockerRerunDoesNotStack(t *testing.T) {
 	args := []string{"--containers", "--oci", ociArg, "--docker", "dockerhub"}
 	mustRun(t, o, args...)
 	first := readFile(t, rooted(o, daemonJSONPath))
-	mustRun(t, o, args...)
+	if out := mustRun(t, o, args...); strings.Contains(out, "restart the Docker daemon") {
+		t.Fatalf("an unchanged re-run asks for a restart: %q", out)
+	}
 	if got := readFile(t, rooted(o, daemonJSONPath)); string(got) != string(first) {
 		t.Fatalf("second run =\n%s\nwant\n%s", got, first)
 	}
@@ -409,20 +479,17 @@ func TestOCIFlagValidation(t *testing.T) {
 // TestNoLaterPhaseFlagsLeft: no flag is refused by name as a later phase's;
 // each reaches its own validation.
 func TestNoLaterPhaseFlagsLeft(t *testing.T) {
-	for flag, args := range map[string][]string{
-		"apt":                    {"--apt"},
-		"oci":                    {"--oci"},
-		"docker":                 {"--docker"},
-		"exclusive":              {"--exclusive"},
-		"apt-ignore-valid-until": {"--apt-ignore-valid-until"},
+	for want, args := range map[string][]string{
+		"mirror-setup: --apt takes NAME=URL":                 {"--apt", "x"},
+		"mirror-setup: --oci takes NAME=PORT":                {"--oci", "x"},
+		"mirror-setup: --docker needs --oci":                 {"--docker", "x"},
+		"mirror-setup: --exclusive needs --apt":              {"--exclusive"},
+		"mirror-setup: --apt-ignore-valid-until needs --apt": {"--apt-ignore-valid-until"},
 	} {
 		o := testOptions(t)
 		err := Run(o, args, io.Discard)
-		if err == nil || exitCode(t, err) != 2 {
-			t.Fatalf("%v: err = %v, want a usage error", args, err)
-		}
-		if msg := err.Error(); strings.Contains(msg, "not supported") || !strings.Contains(msg, flag) {
-			t.Fatalf("%v: err = %q, want the flag's own validation", args, msg)
+		if err == nil || exitCode(t, err) != 2 || err.Error() != want {
+			t.Fatalf("%v: err = %v, want %q (exit 2)", args, err, want)
 		}
 	}
 }
@@ -436,6 +503,13 @@ func TestReadStateRefusesForeignDockerRecord(t *testing.T) {
 		{"backup": "/etc/shadow"},
 		{"backup": "/etc/op-ai-mirror/backup/../../shadow"},
 		{"created_keys": []string{"log-driver"}},
+		{"created": true, "backup": dockerBackupPath},
+		{"added_mirrors": []string{"https://m.example"}},
+		{"added_mirrors": []string{"http://127.0.0.1:80"}},
+		{"added_mirrors": []string{"http://127.0.0.1:07481"}},
+		{"added_insecure": []string{"registry.example:7481"}},
+		{"added_insecure": []string{"[::1]:7481"}},
+		{"added_insecure": []string{"172.17.0.1:80"}},
 	} {
 		o := testOptions(t)
 		writeFile(t, rooted(o, daemonJSONPath), []byte(victim), 0o644)
@@ -497,10 +571,12 @@ func TestDockerJournalFailureLeavesFile(t *testing.T) {
 		return nil
 	}
 	defer func() { testHookWriteState = nil }()
-	if err := Run(o, []string{"--oci", ociArg, "--docker", "dockerhub"}, io.Discard); err == nil {
-		t.Fatal("Run succeeded, want the injected failure")
-	}
+	err := Run(o, []string{"--oci", ociArg, "--docker", "dockerhub"}, io.Discard)
 	testHookWriteState = nil
+	if err == nil || !strings.Contains(err.Error(), "mirror-setup: write the setup state: injected journal failure") ||
+		strings.Contains(err.Error(), "write "+daemonJSONPath) {
+		t.Fatalf("err = %v, want the state write failure named", err)
+	}
 	if got := string(readFile(t, rooted(o, daemonJSONPath))); got != daemonWithMirror {
 		t.Fatalf("daemon.json = %q", got)
 	}

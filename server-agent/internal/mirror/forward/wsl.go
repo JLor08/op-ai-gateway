@@ -118,9 +118,10 @@ func (s *wslState) configRow(gen uint64) sample.MirrorConfigStatus {
 }
 
 // setupRow is the distro's setup status. The flags are the ones its
-// helper's mirror-setup supports (by feature); setupMatches compares only
-// the parts of those flags, and the part of want a missing flag would set
-// is cleared too.
+// helper's mirror-setup supports (by feature). setupMatches compares only
+// the parts of those flags, which is the gate; clearing the part of want a
+// missing flag would set is redundant with it and kept only so want never
+// holds a value the target cannot have set up.
 func (s *wslState) setupRow(want setupWant) sample.MirrorSetupStatus {
 	var flags []string
 	if s.has(featureMirrorEnvHF) {

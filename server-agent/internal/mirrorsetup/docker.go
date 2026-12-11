@@ -35,6 +35,12 @@ const (
 	msgDockerRestart        = msgPrefix + "docker: restart the Docker daemon to use the mirror (for example systemctl restart docker)"
 	msgDockerRestartRemoved = msgPrefix + "docker: restart the Docker daemon to stop using the mirror (for example systemctl restart docker)"
 	msgDaemonNotPlain       = msgPrefix + daemonJSONPath + " is not a plain JSON object file; not changed"
+
+	// loopbackMirror is the start of the registry-mirrors entry --docker
+	// adds; the port follows.
+	loopbackMirror   = "http://127.0.0.1:"
+	writeDaemonWhat  = "write " + daemonJSONPath
+	backUpDaemonWhat = "back up " + daemonJSONPath
 )
 
 // dockerKeys are the keys mirror-setup adds entries to, the only ones a
@@ -126,7 +132,7 @@ func parseOCIPort(item string, mainPort int) (ociPort, error) {
 func (s *setup) dockerEntries(f flags) (mirrors, insecure []string) {
 	for _, p := range f.oci {
 		if p.Name == f.docker {
-			mirrors = append(mirrors, "http://127.0.0.1:"+strconv.Itoa(p.Port))
+			mirrors = append(mirrors, loopbackMirror+strconv.Itoa(p.Port))
 		}
 		if f.containers {
 			insecure = append(insecure, netip.AddrPortFrom(s.bridge, uint16(p.Port)).String())
@@ -147,7 +153,8 @@ type daemonFile struct {
 // insecure-registries, an entry already there not again. Without
 // /etc/docker, or with a daemon.json that is not a plain JSON object file
 // (readDaemon), nothing changes (with a warning). Only the strings actually
-// added and the keys created are recorded.
+// added and the keys created are recorded. Errors come back as ExitErrors
+// naming what failed (the state, the backup or daemon.json).
 func (s *setup) applyDocker(st *state, f flags) error {
 	mirrors, insecure := s.dockerEntries(f)
 	if len(mirrors)+len(insecure) == 0 {
@@ -175,7 +182,7 @@ func (s *setup) applyDocker(st *state, f flags) error {
 	}
 	content, err := encodeDaemon(df.obj)
 	if err != nil {
-		return err
+		return opErr(writeDaemonWhat, err)
 	}
 	return s.writeDaemon(st, d, df, content)
 }
@@ -322,33 +329,33 @@ func (s *setup) writeDaemon(st *state, d *dockerState, df daemonFile, content []
 	if df.fi != nil {
 		bk, err := s.backupName(daemonJSONPath)
 		if err != nil {
-			return err
+			return opErr(backUpDaemonWhat, err)
 		}
 		d.Backup = bk
 	}
 	st.DockerFile = d
 	if err := s.writeState(st, false); err != nil {
 		st.DockerFile = nil
-		return err
+		return opErr(writeStateWhat, err)
 	}
 	if df.fi == nil {
 		return s.createDaemon(st, content)
 	}
 	if err := writeNewFile(s.abs(d.Backup), df.raw); err != nil {
-		return err
+		return opErr(backUpDaemonWhat, err)
 	}
 	cur, err := os.ReadFile(s.abs(daemonJSONPath))
 	if err != nil {
-		return err
+		return opErr(writeDaemonWhat, err)
 	}
 	if !bytes.Equal(cur, df.raw) {
 		return s.abandonDocker(st)
 	}
 	if err := s.replaceExisting(daemonJSONPath, string(content), df.fi); err != nil {
-		return err
+		return opErr(writeDaemonWhat, err)
 	}
+	s.daemonWritten = true
 	s.say("wrote %s (the earlier file is at %s)", daemonJSONPath, d.Backup)
-	s.dockerApplied = true
 	return nil
 }
 
@@ -360,10 +367,10 @@ func (s *setup) createDaemon(st *state, content []byte) error {
 		return s.abandonDocker(st)
 	}
 	if err != nil {
-		return err
+		return opErr(writeDaemonWhat, err)
 	}
+	s.daemonWritten = true
 	s.say("wrote %s", daemonJSONPath)
-	s.dockerApplied = true
 	return nil
 }
 
@@ -374,7 +381,10 @@ func (s *setup) abandonDocker(st *state) error {
 	s.say(msgPrefix + daemonJSONPath + " changed while mirror-setup was editing it; not changed")
 	bk := st.DockerFile.Backup
 	st.DockerFile = nil
-	serr := s.writeState(st, false)
+	var serr error
+	if err := s.writeState(st, false); err != nil {
+		serr = opErr(writeStateWhat, err)
+	}
 	if bk == "" {
 		return serr
 	}
@@ -435,7 +445,8 @@ func (s *setup) restoreDocker(st *state) error {
 
 // stripDocker removes the added strings from daemon.json (fi), keeping
 // every other key's raw value, and reports whether there was any. A file
-// mirror-setup created goes when nothing else is left in it.
+// mirror-setup created goes when nothing else is left in it, also when the
+// operator already took the entries out.
 func (s *setup) stripDocker(d dockerState, fi os.FileInfo) (bool, error) {
 	raw, err := readBounded(s.abs(daemonJSONPath), maxDaemonJSONBytes)
 	if err != nil {
@@ -448,16 +459,16 @@ func (s *setup) stripDocker(d dockerState, fi os.FileInfo) (bool, error) {
 	}
 	m := removeEntries(obj, keyMirrors, d.AddedMirrors, slices.Contains(d.CreatedKeys, keyMirrors))
 	i := removeEntries(obj, keyInsecure, d.AddedInsecure, slices.Contains(d.CreatedKeys, keyInsecure))
-	if !m && !i {
-		return false, nil
-	}
-	s.dockerRestored = true
 	if d.Created && len(obj) == 0 {
 		if err := os.Remove(s.abs(daemonJSONPath)); err != nil {
 			return false, err
 		}
+		s.daemonWritten = true
 		s.say("removed %s", daemonJSONPath)
 		return true, nil
+	}
+	if !m && !i {
+		return false, nil
 	}
 	content, err := s.restoredDaemon(obj, d.Backup)
 	if err != nil {
@@ -466,6 +477,7 @@ func (s *setup) stripDocker(d dockerState, fi os.FileInfo) (bool, error) {
 	if err := s.replaceExisting(daemonJSONPath, string(content), fi); err != nil {
 		return false, err
 	}
+	s.daemonWritten = true
 	s.say("removed the mirror entries from %s", daemonJSONPath)
 	return true, nil
 }
@@ -490,27 +502,84 @@ func (s *setup) restoredDaemon(obj map[string]json.RawMessage, backup string) ([
 	return content, nil
 }
 
-// sayDockerRestart asks for a Docker restart after daemon.json changed in
-// this run.
-func (s *setup) sayDockerRestart() {
-	switch {
-	case s.dockerApplied:
-		s.say(msgDockerRestart)
-	case s.dockerRestored:
-		s.say(msgDockerRestartRemoved)
-	}
+// daemonSnap is daemon.json as one run found it: whether something is
+// there, whether it is a regular file mirror-setup could read, and then its
+// bytes.
+type daemonSnap struct {
+	exists, read bool
+	content      string
 }
 
-// validDockerState accepts a daemon.json record whose backup is directly
-// below the backup directory and whose created keys are dockerKeys.
+// daemonSnapshot is daemon.json's current daemonSnap.
+func (s *setup) daemonSnapshot() daemonSnap {
+	p := s.abs(daemonJSONPath)
+	fi, err := os.Lstat(p)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return daemonSnap{}
+	case err != nil || !fi.Mode().IsRegular():
+		return daemonSnap{exists: true}
+	}
+	raw, err := readBounded(p, maxDaemonJSONBytes)
+	if err != nil {
+		return daemonSnap{exists: true}
+	}
+	return daemonSnap{exists: true, read: true, content: string(raw)}
+}
+
+// sayDockerRestart asks for a Docker restart when the run wrote daemon.json
+// and it is no longer what the run found before its restore (a re-run that
+// takes the entries out and puts the same ones back changes nothing and
+// asks for nothing; neither does a change made by someone else): to use the
+// mirror when the run's final state records a daemon.json change (using),
+// else to stop using it.
+func (s *setup) sayDockerRestart(using bool) {
+	if !s.daemonWritten || s.daemonSnapshot() == s.daemonBefore {
+		return
+	}
+	if using {
+		s.say(msgDockerRestart)
+		return
+	}
+	s.say(msgDockerRestartRemoved)
+}
+
+// validDockerState accepts a daemon.json record mirror-setup could have
+// written: a backup directly below the backup directory (none for a file it
+// created), created keys of dockerKeys, and added strings of the shapes
+// dockerEntries makes.
 func validDockerState(d *dockerState) bool {
-	if d == nil {
+	switch {
+	case d == nil:
 		return true
+	case d.Created && d.Backup != "",
+		len(d.AddedMirrors) > maxOCISources, len(d.AddedInsecure) > maxOCISources:
+		return false
 	}
 	for _, k := range d.CreatedKeys {
 		if !slices.Contains(dockerKeys, k) {
 			return false
 		}
 	}
-	return validBackup(d.Backup)
+	return validBackup(d.Backup) && allOf(d.AddedMirrors, validMirrorEntry) && allOf(d.AddedInsecure, validInsecureEntry)
+}
+
+// allOf reports whether valid holds for every element of list.
+func allOf(list []string, valid func(string) bool) bool {
+	return !slices.ContainsFunc(list, func(v string) bool { return !valid(v) })
+}
+
+// validMirrorEntry accepts http://127.0.0.1:<port> with a port of
+// 1024..65535 written as dockerEntries writes it.
+func validMirrorEntry(v string) bool {
+	num, ok := strings.CutPrefix(v, loopbackMirror)
+	port, err := strconv.Atoi(num)
+	return ok && err == nil && port >= minPort && port <= maxPort && strconv.Itoa(port) == num
+}
+
+// validInsecureEntry accepts <IPv4>:<port> with a port of 1024..65535
+// written as dockerEntries writes it.
+func validInsecureEntry(v string) bool {
+	ap, err := netip.ParseAddrPort(v)
+	return err == nil && ap.Addr().Is4() && ap.Port() >= minPort && ap.String() == v
 }

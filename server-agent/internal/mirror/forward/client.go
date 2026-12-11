@@ -612,7 +612,8 @@ type setupWant struct {
 	HF string
 	// Apt, OCI and Docker are only set for a target whose mirror-setup
 	// supports the apt, oci and docker flags: the apt sources in profile
-	// order with their base_url, the oci sources with a usable port, and
+	// order with their base_url, the oci sources with a valid port
+	// (ociPortsConfiguredLocked: the static rule, bind state ignored), and
 	// the first of those with library_prefix.
 	Apt    []setupApt
 	OCI    []setupOCI
@@ -630,7 +631,7 @@ func (c *Client) setupWantLocked() setupWant {
 	w.HF = c.profile.HF
 	w.Containers = c.containerAccess
 	w.Apt = slices.Clone(c.aptWant)
-	for _, p := range c.ociPortsLocked() {
+	for _, p := range c.ociPortsConfiguredLocked() {
 		w.OCI = append(w.OCI, setupOCI(p))
 		if w.Docker == "" && slices.Contains(c.dockerNames, p.Name) {
 			w.Docker = p.Name

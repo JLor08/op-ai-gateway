@@ -117,6 +117,9 @@ func usageErr(format string, args ...any) error {
 
 func failErr(msg string) error { return &ExitError{Code: 1, Msg: msg} }
 
+// writeStateWhat is the opErr subject of a failed state write.
+const writeStateWhat = "write the setup state"
+
 func opErr(what string, err error) error {
 	return &ExitError{Code: 1, Msg: msgPrefix + what + ": " + err.Error()}
 }
@@ -271,6 +274,7 @@ func Run(o Options, args []string, stdout io.Writer) error {
 		return err
 	}
 	s := &setup{o: o, out: stdout, bridge: bridge}
+	s.daemonBefore = s.daemonSnapshot()
 	// Backups may carry index tokens: the directory is root-only on every
 	// run, whatever happened to it in between.
 	if s.exists(backupDir) {
@@ -284,6 +288,7 @@ func Run(o Options, args []string, stdout io.Writer) error {
 	}
 	if prev != nil {
 		if err := s.restore(prev); err != nil {
+			s.sayDockerRestart(false)
 			return err
 		}
 	}
@@ -430,9 +435,11 @@ type setup struct {
 	out io.Writer
 	// bridge is docker0's IPv4 address (only with --containers and --oci).
 	bridge netip.Addr
-	// dockerApplied and dockerRestored are set when this run added the
-	// mirror entries to daemon.json or took them out (sayDockerRestart).
-	dockerApplied, dockerRestored bool
+	// daemonBefore is daemon.json as the run found it, before its restore;
+	// daemonWritten is set when the run wrote or removed it
+	// (sayDockerRestart).
+	daemonBefore  daemonSnap
+	daemonWritten bool
 }
 
 // abs is the real path of a host path.
@@ -689,7 +696,7 @@ func (s *setup) finishRemove(had bool) error {
 	// Kept backups keep their directory.
 	_ = os.Remove(s.abs(backupDir))
 	_ = os.Remove(s.abs(stateDir))
-	s.sayDockerRestart()
+	s.sayDockerRestart(false)
 	s.say(msgPrefix + "removed")
 	return nil
 }
@@ -709,16 +716,15 @@ func (s *setup) apply(f flags) error {
 	if len(f.apt) > 0 {
 		st.Apt = &aptState{Requested: f.apt}
 	}
-	if err := s.applyChanges(st, f); err != nil {
-		if serr := s.writeState(st, true); serr != nil {
-			return errors.Join(err, opErr("write the setup state", serr))
-		}
+	err := s.applyChanges(st, f)
+	if serr := s.writeState(st, true); serr != nil {
+		err = errors.Join(err, opErr(writeStateWhat, serr))
+	}
+	// A changed daemon.json needs the restart whatever failed after it.
+	s.sayDockerRestart(st.DockerFile != nil)
+	if err != nil {
 		return err
 	}
-	if err := s.writeState(st, true); err != nil {
-		return opErr("write the setup state", err)
-	}
-	s.sayDockerRestart()
 	s.say(msgPrefix+"done (port %d)", f.port)
 	return nil
 }
@@ -736,10 +742,7 @@ func (s *setup) applyChanges(st *state, f flags) error {
 			return err
 		}
 	}
-	if err := s.applyDocker(st, f); err != nil {
-		return opErr("write "+daemonJSONPath, err)
-	}
-	return nil
+	return s.applyDocker(st, f)
 }
 
 // applySystemTools writes pip.conf and uv.toml (only with a pypi source)

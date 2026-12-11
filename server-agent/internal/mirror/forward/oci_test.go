@@ -151,9 +151,11 @@ func TestOCIPortCollision(t *testing.T) {
 	if row := ociRow(c.Caps(), "dockerhub"); row.State != stateDown || row.Code != codePortUnavailable || row.Port != 0 {
 		t.Fatalf("in-use row = %+v", row)
 	}
+	// The configured set (what the setup status compares) ignores the bind
+	// state.
 	c.mu.Lock()
-	if got := c.ociPortsLocked(); len(got) != 0 {
-		t.Errorf("usable ports = %v, want none", got)
+	if got := c.ociPortsConfiguredLocked(); len(got) != 1 || got[0] != (ociPort{Name: "dockerhub", Port: base}) {
+		t.Errorf("configured ports = %v, want dockerhub despite the failed bind", got)
 	}
 	c.mu.Unlock()
 	_ = ln.Close()
@@ -162,11 +164,6 @@ func TestOCIPortCollision(t *testing.T) {
 	if row.State != stateOK || row.Code != "" || row.Port != base {
 		t.Fatalf("recovered row = %+v", row)
 	}
-	c.mu.Lock()
-	if got := c.ociPortsLocked(); len(got) != 1 || got[0] != (ociPort{Name: "dockerhub", Port: base}) {
-		t.Errorf("usable ports = %v", got)
-	}
-	c.mu.Unlock()
 }
 
 func TestOCIListenerFollowsDocument(t *testing.T) {

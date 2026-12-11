@@ -1251,3 +1251,27 @@ func TestSetupWSLAptGatedByHelperFeature(t *testing.T) {
 		t.Errorf("wsl:Full: %+v, want outdated with all flags", row)
 	}
 }
+
+// TestSetupIgnoresOCIBindState: a recorded oci port whose loopback bind
+// failed is still current: the portal's command names it all the same (the
+// static rule), so a re-run could not change anything; the source's row
+// reports the port instead.
+func TestSetupIgnoresOCIBindState(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	c := newTestClient(t, Options{Port: port, OCIBasePort: 7481, SetupStatePath: statePath})
+	c.Apply(docWith(dockerSection(st.endpoint(t, "s1"), 0)))
+	writeState(t, statePath, `{"version":3,"port":`+strconv.Itoa(port)+`,"files":[],`+
+		`"oci":[{"name":"dockerhub","port":7481},{"name":"ghcr","port":7486}],"docker":"dockerhub"}`)
+	c.mu.Lock()
+	c.bindFailed = map[string]bool{"127.0.0.1:7481": true}
+	c.mu.Unlock()
+	caps := c.Caps()
+	if row := ociRow(caps, "dockerhub"); row.State != stateDown || row.Code != codePortUnavailable {
+		t.Fatalf("dockerhub row = %+v, want the failed bind reported", row)
+	}
+	if row := setupRow(caps, TargetNative); row.State != setupCurrent {
+		t.Fatalf("setup with a bind-failed port: %+v, want current", row)
+	}
+}
