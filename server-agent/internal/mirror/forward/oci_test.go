@@ -14,26 +14,9 @@ import (
 	"testing"
 )
 
-// freePortPair is two consecutive loopback ports nothing listens on (best
-// effort), and neither is the port main (which the pair's callers give the
-// client as its own: freePort hands out ports in sequence).
-func freePortPair(t *testing.T, main int) int {
-	t.Helper()
-	for range 50 {
-		p := freePort(t)
-		if p == main || p+1 == main || p+2 == main {
-			continue
-		}
-		ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p+1)))
-		if err != nil {
-			continue
-		}
-		_ = ln.Close()
-		return p
-	}
-	t.Fatal("no two consecutive free ports")
-	return 0
-}
+// freePortPair is two consecutive free loopback ports (base and base+1),
+// reserved for t like freePort's.
+func freePortPair(t *testing.T) int { return reservePorts(t, 2) }
 
 func intp(n int) *int { return &n }
 
@@ -84,7 +67,7 @@ func ociRow(caps *sample.MirrorClientCaps, name string) sample.MirrorSourceStatu
 func TestOCIPortRoutesV2(t *testing.T) {
 	st := newStorage(t, ok("{}"))
 	mainPort := freePort(t)
-	base := freePortPair(t, mainPort)
+	base := freePortPair(t)
 	c := startOCIClient(t, Options{Port: mainPort, OCIBasePort: base}, ociSection(st.endpoint(t, "s1")))
 
 	resp := getURL(t, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(base+1)+"/v2/library/ubuntu/manifests/24.04", "")
@@ -116,7 +99,7 @@ func TestOCIPortRoutesV2(t *testing.T) {
 func TestOCIPortRefusals(t *testing.T) {
 	st := newStorage(t, ok("{}"))
 	mainPort := freePort(t)
-	base := freePortPair(t, mainPort)
+	base := freePortPair(t)
 	startOCIClient(t, Options{Port: mainPort, OCIBasePort: base}, ociSection(st.endpoint(t, "s1")))
 	root := "http://127.0.0.1:" + strconv.Itoa(base)
 	before := st.hits.Load()
@@ -189,7 +172,7 @@ func TestOCIPortCollision(t *testing.T) {
 func TestOCIListenerFollowsDocument(t *testing.T) {
 	st := newStorage(t, ok("{}"))
 	mainPort := freePort(t)
-	base := freePortPair(t, mainPort)
+	base := freePortPair(t)
 	eps := []transfer.MirrorEndpoint{st.endpoint(t, "s1")}
 	section := func(off int) *transfer.MirrorClientSection {
 		return &transfer.MirrorClientSection{ReadKey: testKey, Sources: []transfer.MirrorRouteSource{
@@ -222,7 +205,7 @@ func TestOCIListenerFollowsDocument(t *testing.T) {
 func TestOCIWithoutOffsetMainPortOnly(t *testing.T) {
 	st := newStorage(t, ok("{}"))
 	mainPort := freePort(t)
-	base := freePortPair(t, mainPort)
+	base := freePortPair(t)
 	sec := &transfer.MirrorClientSection{ReadKey: testKey, Sources: []transfer.MirrorRouteSource{
 		{Name: "dockerhub", Type: "oci", Endpoints: []transfer.MirrorEndpoint{st.endpoint(t, "s1")}},
 	}}
@@ -244,7 +227,7 @@ func TestOCIWithoutOffsetMainPortOnly(t *testing.T) {
 
 func TestOCIBindFailedForgottenWhenPortLeaves(t *testing.T) {
 	mainPort := freePort(t)
-	base := freePortPair(t, mainPort)
+	base := freePortPair(t)
 	sec := func(off int) *transfer.MirrorClientSection {
 		return &transfer.MirrorClientSection{ReadKey: testKey, Sources: []transfer.MirrorRouteSource{
 			{Name: "dockerhub", Type: "oci", PortOffset: intp(off)},

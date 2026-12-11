@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -48,16 +49,71 @@ func docWith(sec *transfer.MirrorClientSection) transfer.Document {
 	return transfer.Document{ETag: "e", Mirror: sec}
 }
 
-// freePort is a loopback port nothing listens on (best effort).
-func freePort(t *testing.T) int {
+// Test ports come from below every system's ephemeral port range (Linux
+// starts at 32768, macOS and Windows at 49152). The kernel never hands such
+// a port to a listener on port 0 or to an outgoing connection, so a port
+// found free here stays free until the test binds it. Ports picked from the
+// ephemeral range did not: under a full "go test ./..." other processes'
+// listeners took a port between the check and the bind (and after a
+// listener closed it), so a test reached a stranger's listener.
+const (
+	testPortLow  = 20000
+	testPortHigh = 32000
+)
+
+// testPorts are the ports handed out to running tests of this process.
+var testPorts = struct {
+	sync.Mutex
+	taken map[int]bool
+}{taken: map[int]bool{}}
+
+// freePort is a loopback port nothing listens on, reserved for t.
+func freePort(t *testing.T) int { return reservePorts(t, 1) }
+
+// reservePorts returns the first of n consecutive free loopback ports of
+// the test range, none handed out to another running test; they are
+// released when t ends.
+func reservePorts(t *testing.T, n int) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	testPorts.Lock()
+	defer testPorts.Unlock()
+	span := testPortHigh - testPortLow - n
+	start := rand.IntN(span)
+	for i := range span {
+		p := testPortLow + (start+i)%span
+		if !portsFree(p, n) {
+			continue
+		}
+		for k := range n {
+			testPorts.taken[p+k] = true
+		}
+		t.Cleanup(func() {
+			testPorts.Lock()
+			defer testPorts.Unlock()
+			for k := range n {
+				delete(testPorts.taken, p+k)
+			}
+		})
+		return p
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	t.Fatalf("no %d consecutive free test ports", n)
+	return 0
+}
+
+// portsFree reports whether ports p..p+n-1 are neither reserved nor bound.
+// Called with testPorts held.
+func portsFree(p, n int) bool {
+	for k := range n {
+		if testPorts.taken[p+k] {
+			return false
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p+k)))
+		if err != nil {
+			return false
+		}
+		_ = ln.Close()
+	}
+	return true
 }
 
 func newTestClient(t *testing.T, o Options) *Client {

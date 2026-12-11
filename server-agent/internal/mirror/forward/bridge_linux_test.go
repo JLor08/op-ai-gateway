@@ -71,7 +71,7 @@ func TestBridgeListenerForOCIPort(t *testing.T) {
 		"peer outside the bridge network": {"127.0.0.2/32", false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			base := freePort(t)
+			base := freePortPair(t) // ociSection uses offsets 0 and 1
 			bridge := netip.MustParsePrefix(tc.bridge)
 			c := newTestClient(t, Options{
 				Port: freePort(t), OCIBasePort: base,
