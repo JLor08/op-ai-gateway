@@ -28,9 +28,12 @@ const (
 	mirrorFilesType     = "files"
 	mirrorAptType       = "apt"
 	mirrorOCIType       = "oci"
-	// mirrorFilesBaseURLField is the files source config value its entries
-	// must lie below (mirrorFilesURLCovered).
-	mirrorFilesBaseURLField = "base_url"
+	// mirrorBaseURLField is the config value holding a source's upstream
+	// base URL in the files, apt and oci descriptors: a files entry must lie
+	// below it (mirrorFilesURLCovered), an oci reference's domain must be its
+	// host (mirrorOCIRefCovered), and an apt source's travels to the client
+	// (mirrorClientConfigKeys).
+	mirrorBaseURLField = "base_url"
 )
 
 // mirrorPrefillSpecCheckers check one trimmed, printable spec of their type
@@ -367,7 +370,7 @@ func mirrorFilesPath(p string) bool {
 func mirrorFilesURLCovered(fileURL string, configs []map[string]string) bool {
 	bases := make([]string, 0, len(configs))
 	for _, cfg := range configs {
-		if base := cfg[mirrorFilesBaseURLField]; base != "" {
+		if base := cfg[mirrorBaseURLField]; base != "" {
 			bases = append(bases, base)
 		}
 	}
@@ -419,9 +422,6 @@ const (
 	// mirrorOCILibraryPrefixField is the oci source config value that marks
 	// the Docker Hub source (it maps official image names to library/<name>).
 	mirrorOCILibraryPrefixField = "library_prefix"
-	// mirrorBaseURLField is the config value holding a source's upstream base
-	// URL in the apt and oci descriptors.
-	mirrorBaseURLField = "base_url"
 )
 
 var (

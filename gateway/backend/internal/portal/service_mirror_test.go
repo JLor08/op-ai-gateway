@@ -1319,3 +1319,34 @@ func TestPrefillRestartTriggerIgnoresPortOffsets(t *testing.T) {
 		t.Fatalf("primary change trigger = %q", got)
 	}
 }
+
+// checkOwnPortTypeChange reads a held link's offset as an own port when no
+// storage server reports the source's current type right now: changing it to
+// a type without an own port is refused, to an own-port type allowed; an
+// unheld source or an unchanged type is never refused.
+func TestOwnPortTypeChangeUnknownCurrentType(t *testing.T) {
+	types := map[string]MirrorTypeDTO{"oci": mirrorOCITypeDTO(), "files": mirrorFilesTypeDTO()}
+	cur := routing.MirrorSource{ID: "s", Name: "reg", Type: "gone"}
+	held := []routing.MirrorProfile{{Name: "p", Sources: []routing.MirrorProfileSource{{SourceID: "s", PortOffset: 2}}}}
+	toFiles, toOCI := cur, cur
+	toFiles.Type, toOCI.Type = "files", "oci"
+	if err := checkOwnPortTypeChange(cur, toFiles, held, types); !errors.Is(err, ErrMirrorProfileConflict) || !strings.Contains(err.Error(), `profile "p"`) {
+		t.Fatalf("unknown type with a held offset to files = %v", err)
+	}
+	if err := checkOwnPortTypeChange(cur, toOCI, held, types); err != nil {
+		t.Fatalf("unknown type with a held offset to oci = %v", err)
+	}
+	noOffset := []routing.MirrorProfile{{Name: "p", Sources: []routing.MirrorProfileSource{{SourceID: "s", PortOffset: -1}}}}
+	if err := checkOwnPortTypeChange(cur, toFiles, noOffset, types); err != nil {
+		t.Fatalf("unknown type without an offset to files = %v", err)
+	}
+	if err := checkOwnPortTypeChange(cur, toOCI, noOffset, types); !errors.Is(err, ErrMirrorProfileConflict) {
+		t.Fatalf("unknown type without an offset to oci = %v", err)
+	}
+	if err := checkOwnPortTypeChange(cur, toFiles, nil, types); err != nil {
+		t.Fatalf("unheld source = %v", err)
+	}
+	if err := checkOwnPortTypeChange(cur, cur, held, types); err != nil {
+		t.Fatalf("unchanged type = %v", err)
+	}
+}
