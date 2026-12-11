@@ -2467,6 +2467,7 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	hadMirrorServe := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorServe)
 	hadMirrorClient := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorClient)
 	hadMirrorCacheList := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorCacheList)
+	hadMirrorOCIPorts := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorOCIPorts)
 	if capsReadable {
 		s.AgentFeatures.Set(serverID, caps)
 	} else {
@@ -2499,14 +2500,17 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	// copy), and whether it has a storage, target or mirror section depends
 	// on storage_role, storage_target, mirror_serve and mirror_client, and
 	// whether its mirror section carries cache lists and exact cache deletes
-	// (cache_entry_deletes) on mirror_cache_list. So a sample that makes the
-	// declaration known pushes it, and so does one that flips any of them.
+	// (cache_entry_deletes) on mirror_cache_list, and whether its client
+	// section's route sources carry port offsets and client config on
+	// mirror_oci_ports. So a sample that makes the declaration known pushes
+	// it, and so does one that flips any of them.
 	// An unreadable sample pushes nothing: it holds the document.
 	mirrorServeFlip := slices.Contains(caps, portal.AgentFeatureMirrorServe) != hadMirrorServe
 	if capsReadable && (!knewFeatures || slices.Contains(caps, portal.AgentFeatureStorageRole) != hadStorageRole ||
 		slices.Contains(caps, portal.AgentFeatureStorageTarget) != hadStorageTarget ||
 		mirrorServeFlip || slices.Contains(caps, portal.AgentFeatureMirrorClient) != hadMirrorClient ||
-		slices.Contains(caps, portal.AgentFeatureMirrorCacheList) != hadMirrorCacheList) {
+		slices.Contains(caps, portal.AgentFeatureMirrorCacheList) != hadMirrorCacheList ||
+		slices.Contains(caps, portal.AgentFeatureMirrorOCIPorts) != hadMirrorOCIPorts) {
 		s.PushTransferDocument(serverID)
 	}
 	// The AI servers routing to this server's mirror list it as an endpoint

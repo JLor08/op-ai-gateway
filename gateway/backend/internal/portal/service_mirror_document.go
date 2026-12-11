@@ -495,8 +495,9 @@ func (w *mirrorWorkBuilder) addDeletes(delivered bool) {
 // its config and the OTHER servers serving it that the resolver reaches, in
 // failover order (the internal endpoint serves the resolver's own sources
 // locally and proxies the rest to these endpoints). The config lets the
-// resolver match a files URL to a source it does not serve itself; a client
-// section never carries one.
+// resolver match a files URL or an image reference to a source it does not
+// serve itself. A run carries the full config; a client section carries at
+// most the client subset (addMirrorClientExtras).
 func (s *Service) mirrorPrefillRunDoc(run routing.MirrorPrefillRun, prof routing.MirrorProfile, resolver routing.AIServer, in mirrorDocInputs, serving map[string][]mirrorServing, endpoint func(from, to routing.AIServer) (*AgentMirrorEndpointDTO, error)) (AgentMirrorPrefillRunDTO, error) {
 	item := AgentMirrorPrefillRunDTO{
 		RunID: run.ID, Target: maps.Clone(prof.Target),
@@ -673,10 +674,13 @@ func (s *Service) mirrorClientSection(ctx context.Context, srv routing.AIServer,
 // mirrorClientRoutes are prof's sources as srv routes them, in profile order,
 // each with every server serving it as an endpoint in failover order. An
 // endpoint without a network path is left out; a source left without any
-// keeps an empty list (the portal shows it as mirror.no_network_path).
+// keeps an empty list (the portal shows it as mirror.no_network_path). For
+// an agent declaring mirror_oci_ports a route also carries its port offset
+// and client config (addMirrorClientExtras); an older agent gets neither.
 func (s *Service) mirrorClientRoutes(ctx context.Context, srv routing.AIServer, prof routing.MirrorProfile, in mirrorDocInputs) ([]AgentMirrorRouteSourceDTO, error) {
 	out := []AgentMirrorRouteSourceDTO{}
 	serving := s.mirrorServers(in)
+	ociPorts := s.agentHas(srv.ID, AgentFeatureMirrorOCIPorts)
 	paths := map[string]*AgentMirrorEndpointDTO{} // per serving server; nil: no path
 	for _, ps := range prof.Sources {
 		src, ok := in.st.byID[ps.SourceID]
@@ -684,6 +688,9 @@ func (s *Service) mirrorClientRoutes(ctx context.Context, srv routing.AIServer, 
 			continue
 		}
 		route := AgentMirrorRouteSourceDTO{Name: src.Name, Type: src.Type, Primary: ps.Primary, Endpoints: []AgentMirrorEndpointDTO{}}
+		if ociPorts {
+			addMirrorClientExtras(&route, ps, in.configs[src.ID])
+		}
 		for _, sv := range serving[src.ID] {
 			ep, seen := paths[sv.srv.ID]
 			if !seen {
@@ -700,6 +707,44 @@ func (s *Service) mirrorClientRoutes(ctx context.Context, srv routing.AIServer, 
 		out = append(out, route)
 	}
 	return out, nil
+}
+
+// mirrorClientConfigKeys are, per type, the config values a client route
+// source carries (the subset of the source's config the client's setup
+// reads): an apt source's base_url (mirror-setup's --apt NAME=URL, which the
+// setup status compares as is) and an oci source's library_prefix (the
+// Docker Hub source, --docker NAME). A type without an entry carries none.
+var mirrorClientConfigKeys = map[string][]string{
+	mirrorAptType: {mirrorBaseURLField},
+	mirrorOCIType: {mirrorOCILibraryPrefixField},
+}
+
+// mirrorClientConfigTrueOnly are the client config keys that travel only
+// with the value "true" (the agent tests == "true"; any other value means
+// the same as none).
+var mirrorClientConfigTrueOnly = map[string]bool{mirrorOCILibraryPrefixField: true}
+
+// addMirrorClientExtras adds what an agent declaring mirror_oci_ports reads
+// on a client route source: the port offset of a source that has one (only
+// own-port sources do, assignMirrorPortOffsets) and the client config subset
+// of mirrorClientConfigKeys from the source's decoded config (nil: an
+// unreadable config travels without any). A route left without a value
+// carries no config.
+func addMirrorClientExtras(route *AgentMirrorRouteSourceDTO, ps routing.MirrorProfileSource, cfg map[string]string) {
+	if ps.PortOffset >= 0 {
+		offset := ps.PortOffset
+		route.PortOffset = &offset
+	}
+	for _, k := range mirrorClientConfigKeys[route.Type] {
+		v := cfg[k]
+		if v == "" || (mirrorClientConfigTrueOnly[k] && v != "true") {
+			continue
+		}
+		if route.Config == nil {
+			route.Config = map[string]string{}
+		}
+		route.Config[k] = v
+	}
 }
 
 // mirrorEndpoint is the storage listener of storage as client reaches it

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"op-ai-gateway/internal/routing"
 	"os/exec"
 	"runtime"
@@ -1102,5 +1103,219 @@ func TestSetupCommandsHF(t *testing.T) {
 	cmds := mirrorSetupCommands(hfOnly, sources, client("hf", "no-pypi"), true)
 	if len(cmds) != 1 || cmds[0].Command != "sudo /opt/a mirror-setup --port 7480 --system-tools --no-pypi --hf hf --containers" {
 		t.Fatalf("with containers: %#v", cmds)
+	}
+}
+
+// TestAssignPortOffsets: an own-port source keeps its offset across
+// reorders, a new one takes the lowest free offset, every other source gets
+// -1, and a request's own offsets are ignored.
+func TestAssignPortOffsets(t *testing.T) {
+	types := map[string]MirrorTypeDTO{"oci": mirrorOCITypeDTO(), "pypi": mirrorPypiType(1)}
+	sources := map[string]routing.MirrorSource{}
+	for id, typ := range map[string]string{"a": "oci", "b": "oci", "c": "oci", "d": "oci", "p": "pypi", "u": "unknown"} {
+		sources[id] = routing.MirrorSource{ID: id, Name: id, Type: typ}
+	}
+	links := func(ids ...string) []routing.MirrorProfileSource {
+		out := make([]routing.MirrorProfileSource, 0, len(ids))
+		for _, id := range ids {
+			// The zero offset and a forged one must both be overwritten.
+			out = append(out, routing.MirrorProfileSource{SourceID: id, PortOffset: 7})
+		}
+		return out
+	}
+	offsets := func(list []routing.MirrorProfileSource) map[string]int {
+		out := map[string]int{}
+		for _, ps := range list {
+			out[ps.SourceID] = ps.PortOffset
+		}
+		return out
+	}
+	want := func(what string, got []routing.MirrorProfileSource, exp map[string]int) {
+		t.Helper()
+		if g := offsets(got); !maps.Equal(g, exp) {
+			t.Fatalf("%s: offsets = %v, want %v", what, g, exp)
+		}
+	}
+	step1 := assignMirrorPortOffsets(nil, links("a", "b", "p"), sources, types)
+	want("create", step1, map[string]int{"a": 0, "b": 1, "p": -1})
+	step2 := assignMirrorPortOffsets(step1, links("b", "a", "p"), sources, types)
+	want("reorder", step2, map[string]int{"b": 1, "a": 0, "p": -1})
+	if step2[0].SourceID != "b" || step2[1].SourceID != "a" {
+		t.Fatalf("order not kept: %+v", step2)
+	}
+	step3 := assignMirrorPortOffsets(step2, links("b", "c", "p"), sources, types)
+	want("replace a by c", step3, map[string]int{"b": 1, "c": 0, "p": -1})
+	step4 := assignMirrorPortOffsets(step3, links("b", "c", "p", "d"), sources, types)
+	want("add d", step4, map[string]int{"b": 1, "c": 0, "p": -1, "d": 2})
+	// A source of a type no storage server reports right now keeps the
+	// offset it had (none when new): the gateway cannot tell its port rule.
+	held := []routing.MirrorProfileSource{{SourceID: "u", PortOffset: 4}}
+	want("unknown type kept", assignMirrorPortOffsets(held, links("u", "a"), sources, types), map[string]int{"u": 4, "a": 0})
+	want("unknown type new", assignMirrorPortOffsets(nil, links("u"), sources, types), map[string]int{"u": -1})
+	// Primary flags pass through.
+	in := []routing.MirrorProfileSource{{SourceID: "p", Primary: true}}
+	if got := assignMirrorPortOffsets(nil, in, sources, types); !got[0].Primary || got[0].PortOffset != -1 {
+		t.Fatalf("primary lost: %+v", got)
+	}
+}
+
+// storedProfile reads a profile as the store holds it.
+func (m *mirrorFixture) storedProfile(t *testing.T, id string) routing.MirrorProfile {
+	t.Helper()
+	list, err := m.e.routes.MirrorProfiles(m.e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range list {
+		if p.ID == id {
+			return p
+		}
+	}
+	t.Fatalf("profile %s not stored", id)
+	return routing.MirrorProfile{}
+}
+
+func profileDTOOffsets(dto MirrorProfileDTO) map[string]int {
+	out := map[string]int{}
+	for _, s := range dto.Sources {
+		if s.PortOffset != nil {
+			out[s.Name] = *s.PortOffset
+		}
+	}
+	return out
+}
+
+// TestMirrorProfilePortOffsetsPersisted: create and update assign the
+// offsets, the store keeps them (-1 for a source without an own port) and
+// the DTO shows port_offset only on own-port sources.
+func TestMirrorProfilePortOffsetsPersisted(t *testing.T) {
+	m := newMirrorFixture(t)
+	m.reportAptOCI(t)
+	pypi := m.source(t, "pypi", "https://pypi.org/simple", "")
+	hub := m.typedSource(t, "dockerhub", "oci", dockerHubConfig())
+	ghcr := m.typedSource(t, "ghcr", "oci", map[string]string{"base_url": "https://ghcr.io"})
+	nvcr := m.typedSource(t, "nvcr", "oci", map[string]string{"base_url": "https://nvcr.io"})
+	req := MirrorProfileRequest{Name: "p", Target: pypiTarget(), Sources: []MirrorProfileSourceRequest{
+		{SourceID: pypi.ID, Primary: true}, {SourceID: hub.ID}, {SourceID: ghcr.ID},
+	}}
+	dto, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := profileDTOOffsets(dto); !maps.Equal(got, map[string]int{"dockerhub": 0, "ghcr": 1}) {
+		t.Fatalf("created offsets = %v", got)
+	}
+	raw, _ := json.Marshal(dto.Sources[0])
+	if strings.Contains(string(raw), "port_offset") {
+		t.Fatalf("a pypi source shows a port offset: %s", raw)
+	}
+	if st := m.storedProfile(t, dto.ID); st.Sources[0].PortOffset != -1 || st.Sources[2].PortOffset != 1 {
+		t.Fatalf("stored = %+v", st.Sources)
+	}
+	// Drop dockerhub, add nvcr in front: ghcr keeps 1, nvcr takes 0.
+	req.Sources = []MirrorProfileSourceRequest{{SourceID: nvcr.ID}, {SourceID: pypi.ID, Primary: true}, {SourceID: ghcr.ID}}
+	dto, err = m.svc.UpdateMirrorProfile(m.e.ctx, m.system, dto.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := profileDTOOffsets(dto); !maps.Equal(got, map[string]int{"nvcr": 0, "ghcr": 1}) {
+		t.Fatalf("updated offsets = %v", got)
+	}
+}
+
+// A type change of a source between an own-port type and another is refused
+// while a profile holds it (its profiles' offsets would no longer fit); an
+// unheld source may change, and a held one may change between types without
+// an own port.
+func TestMirrorSourceOwnPortTypeChangeRefused(t *testing.T) {
+	m := newMirrorFixture(t)
+	m.reportServe(t, m.st.ID, mirrorPypiType(1), mirrorOCITypeDTO(), mirrorFilesTypeDTO())
+	ghcr := m.typedSource(t, "ghcr", "oci", map[string]string{"base_url": "https://ghcr.io"})
+	files := m.typedSource(t, "github", "files", map[string]string{"base_url": "https://github.com"})
+	toFiles := MirrorSourceRequest{Name: "ghcr", Type: "files", Config: map[string]string{"base_url": "https://ghcr.io"}}
+	// Unheld: allowed both ways.
+	if _, err := m.svc.UpdateMirrorSource(m.e.ctx, m.system, ghcr.ID, toFiles); err != nil {
+		t.Fatalf("an unheld type change refused: %v", err)
+	}
+	toOCI := MirrorSourceRequest{Name: "ghcr", Type: "oci", Config: map[string]string{"base_url": "https://ghcr.io"}}
+	if _, err := m.svc.UpdateMirrorSource(m.e.ctx, m.system, ghcr.ID, toOCI); err != nil {
+		t.Fatalf("an unheld type change back refused: %v", err)
+	}
+	if _, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{
+		Name: "p", Sources: []MirrorProfileSourceRequest{{SourceID: ghcr.ID}, {SourceID: files.ID, Primary: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := m.svc.UpdateMirrorSource(m.e.ctx, m.system, ghcr.ID, toFiles)
+	if !errors.Is(err, ErrMirrorProfileConflict) || !strings.Contains(err.Error(), "own port") {
+		t.Fatalf("a held oci source turned files = %v", err)
+	}
+	_, err = m.svc.UpdateMirrorSource(m.e.ctx, m.system, files.ID, MirrorSourceRequest{Name: "github", Type: "oci", Config: map[string]string{"base_url": "https://github.com"}})
+	if !errors.Is(err, ErrMirrorProfileConflict) {
+		t.Fatalf("a held files source turned oci = %v", err)
+	}
+}
+
+// The source recheck assigns offsets too: a profile written while its
+// source's type had no own port gets an offset once the type reports one
+// and the source is written again.
+func TestMirrorSourceRecheckAssignsPortOffsets(t *testing.T) {
+	m := newMirrorFixture(t)
+	plain := MirrorTypeDTO{Type: "reg", AdapterVersion: 1, ConfigFields: []MirrorFieldDTO{{Name: "base_url", Kind: "url", Required: true}}}
+	m.reportServe(t, m.st.ID, mirrorPypiType(1), plain)
+	src := m.typedSource(t, "reg", "reg", map[string]string{"base_url": "https://r.example.com"})
+	dto, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{Name: "p", Sources: []MirrorProfileSourceRequest{{SourceID: src.ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.storedProfile(t, dto.ID).Sources[0].PortOffset; got != -1 {
+		t.Fatalf("offset before = %d", got)
+	}
+	owned := plain
+	owned.AdapterVersion, owned.OwnPort = 2, true
+	m.reportServe(t, m.st.ID, mirrorPypiType(1), owned)
+	if _, err := m.svc.UpdateMirrorSource(m.e.ctx, m.system, src.ID, MirrorSourceRequest{Name: "reg", Type: "reg", Config: map[string]string{"base_url": "https://r2.example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.storedProfile(t, dto.ID).Sources[0].PortOffset; got != 0 {
+		t.Fatalf("offset after the recheck = %d, want 0", got)
+	}
+}
+
+// TestMirrorProfileTwoDockerHubSourcesRefused: a profile holds at most one
+// oci source with library_prefix true (Docker Hub's), on a profile write and
+// on a source edit that flips the flag.
+func TestMirrorProfileTwoDockerHubSourcesRefused(t *testing.T) {
+	m := newMirrorFixture(t)
+	m.reportAptOCI(t)
+	hub := m.typedSource(t, "dockerhub", "oci", dockerHubConfig())
+	hub2 := m.typedSource(t, "dockerhub2", "oci", dockerHubConfig())
+	other := m.typedSource(t, "mirror", "oci", map[string]string{"base_url": "https://mirror.example.com", "library_prefix": "false"})
+	_, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{Name: "two", Sources: []MirrorProfileSourceRequest{{SourceID: hub.ID}, {SourceID: hub2.ID}}})
+	if !errors.Is(err, ErrMirrorProfileConflict) || !strings.Contains(err.Error(), "two Docker Hub sources (library_prefix) in one profile") {
+		t.Fatalf("two Docker Hub sources = %v", err)
+	}
+	if _, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{Name: "one", Sources: []MirrorProfileSourceRequest{{SourceID: hub.ID}, {SourceID: other.ID}}}); err != nil {
+		t.Fatalf("one Docker Hub source refused: %v", err)
+	}
+	_, err = m.svc.UpdateMirrorSource(m.e.ctx, m.system, other.ID, MirrorSourceRequest{
+		Name: "mirror", Type: "oci", Config: map[string]string{"base_url": "https://mirror.example.com", "library_prefix": "true"},
+	})
+	if !errors.Is(err, ErrMirrorProfileConflict) || !strings.Contains(err.Error(), "Docker Hub") {
+		t.Fatalf("a source edit making a second Docker Hub source = %v", err)
+	}
+}
+
+// A port offset is no prefill input: a profile whose offsets alone differ
+// (one written before its source's type had an own port) restarts nothing.
+func TestPrefillRestartTriggerIgnoresPortOffsets(t *testing.T) {
+	cur := routing.MirrorProfile{Sources: []routing.MirrorProfileSource{{SourceID: "a", PortOffset: -1}}}
+	next := routing.MirrorProfile{Sources: []routing.MirrorProfileSource{{SourceID: "a", PortOffset: 0}}}
+	if got := prefillRestartTrigger(cur, next); got != "" {
+		t.Fatalf("offset change trigger = %q", got)
+	}
+	next.Sources[0].Primary = true
+	if got := prefillRestartTrigger(cur, next); got != routing.MirrorPrefillTriggerSourcesChanged {
+		t.Fatalf("primary change trigger = %q", got)
 	}
 }

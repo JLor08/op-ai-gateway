@@ -63,6 +63,14 @@ const AgentFeatureMirrorClient = "mirror_client"
 // handed a list.
 const AgentFeatureMirrorCacheList = "mirror_cache_list"
 
+// AgentFeatureMirrorOCIPorts is the feature a client agent declares (since
+// agent 0.32.0) when it serves each oci source of its profile on a listener of its own (its OCI
+// base port plus the source's port offset) and reads the client config of
+// the route sources (base_url of an apt source, library_prefix of the Docker
+// Hub source). Only an agent declaring it gets a route source's port_offset
+// and config in its client section.
+const AgentFeatureMirrorOCIPorts = "mirror_oci_ports"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent

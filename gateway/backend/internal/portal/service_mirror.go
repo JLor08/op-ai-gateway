@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -700,6 +701,9 @@ func validateMirrorSource(req MirrorSourceRequest, types map[string]MirrorTypeDT
 		return routing.MirrorSource{}, fmt.Errorf("%w: %q", ErrMirrorTypeUnknown, req.Type)
 	}
 	config, err := checkMirrorFields(typ.ConfigFields, req.Config, false)
+	if err == nil {
+		err = checkMirrorSourceConfigRule(req.Type, config)
+	}
 	if err != nil {
 		return routing.MirrorSource{}, fmt.Errorf("%w: %w", ErrMirrorConfigInvalid, err)
 	}
@@ -721,11 +725,67 @@ func validateMirrorSource(req MirrorSourceRequest, types map[string]MirrorTypeDT
 	}, nil
 }
 
+// mirrorSourceConfigRules hold the config rules of a type beyond its
+// descriptor's fields: an apt base URL must not hold a comma, because the
+// setup command lists the profile's apt sources as NAME=URL pairs separated
+// by commas.
+var mirrorSourceConfigRules = map[string]func(config map[string]string) error{
+	mirrorAptType: func(config map[string]string) error {
+		if strings.Contains(config[mirrorBaseURLField], ",") {
+			return fmt.Errorf("field %q holds a comma", mirrorBaseURLField)
+		}
+		return nil
+	},
+}
+
+// checkMirrorSourceConfigRule applies the type's config rule, if it has one.
+func checkMirrorSourceConfigRule(typ string, config map[string]string) error {
+	if rule, ok := mirrorSourceConfigRules[typ]; ok {
+		return rule(config)
+	}
+	return nil
+}
+
+// mirrorProfileRules hold the rules a type sets on the configs of a
+// profile's sources of that type (in profile order): oci allows at most one
+// source with library_prefix "true" -- Docker Hub's, which the resolver and
+// the client's daemon.json mirror pick by that flag.
+var mirrorProfileRules = map[string]func(configs []map[string]string) error{
+	mirrorOCIType: func(configs []map[string]string) error {
+		hubs := 0
+		for _, cfg := range configs {
+			if cfg[mirrorOCILibraryPrefixField] == "true" {
+				hubs++
+			}
+		}
+		if hubs > 1 {
+			return errors.New("two Docker Hub sources (library_prefix) in one profile")
+		}
+		return nil
+	},
+}
+
+// checkMirrorProfileRules applies mirrorProfileRules to the profile's
+// types, in first-use order; a refusal is ErrMirrorProfileConflict.
+func checkMirrorProfileRules(typeOrder []string, configs map[string][]map[string]string) error {
+	for _, t := range typeOrder {
+		rule, ok := mirrorProfileRules[t]
+		if !ok {
+			continue
+		}
+		if err := rule(configs[t]); err != nil {
+			return fmt.Errorf("%w: %w", ErrMirrorProfileConflict, err)
+		}
+	}
+	return nil
+}
+
 // validateMirrorProfileSources checks a profile's source list: the sources
 // exist, none twice, at most one per variant group, and for every type whose
 // descriptor in types sets primary, exactly one primary source of that type
 // when the profile holds any; a primary on a type whose descriptor does not
-// set it is refused. A type types does not know is not checked here
+// set it is refused, and the per-type rules (mirrorProfileRules) must hold.
+// A type types does not know is not checked here
 // (validateMirrorTarget refuses it on a profile write; a recheck after a
 // source write keeps a profile whose type no storage server reports right
 // now). It returns the links and the profile's types in first-use order.
@@ -740,12 +800,16 @@ func validateMirrorProfileSources(in []MirrorProfileSourceRequest, sources map[s
 		if err := chk.add(ps, src); err != nil {
 			return nil, nil, err
 		}
-		links = append(links, routing.MirrorProfileSource{SourceID: src.ID, Primary: ps.Primary})
+		// No port offset yet: assignMirrorPortOffsets assigns them.
+		links = append(links, routing.MirrorProfileSource{SourceID: src.ID, Primary: ps.Primary, PortOffset: -1})
 	}
 	for _, t := range chk.typeOrder {
 		if n := chk.primaries[t]; types[t].Primary && n != 1 {
 			return nil, nil, fmt.Errorf("%w: %d primary %s sources, want exactly one", ErrMirrorProfilePrimary, n, t)
 		}
+	}
+	if err := checkMirrorProfileRules(chk.typeOrder, mirrorProfileConfigs(links, sources)); err != nil {
+		return nil, nil, err
 	}
 	return links, chk.typeOrder, nil
 }
@@ -825,7 +889,7 @@ func validateMirrorPrefill(in []MirrorPrefillEntryDTO, typeOrder []string, confi
 			return nil, err
 		}
 		if covered, ok := mirrorPrefillCoverage[e.Type]; ok && !covered(subject, configs[e.Type]) {
-			return nil, fmt.Errorf("%w: prefill entry %d: no %s source of the profile covers the URL", ErrMirrorConfigInvalid, i, e.Type)
+			return nil, fmt.Errorf("%w: prefill entry %d: no %s source of the profile covers %s", ErrMirrorConfigInvalid, i, e.Type, mirrorPrefillCoverageSubject[e.Type])
 		}
 		if total += len(spec); total > maxMirrorPrefillListBytes {
 			// The list travels whole in the resolver's transfer document,
@@ -928,6 +992,45 @@ func profileSourceRequests(p routing.MirrorProfile) []MirrorProfileSourceRequest
 	return out
 }
 
+// assignMirrorPortOffsets gives next's sources their port offsets: a source
+// whose type has an own port (OwnPort) keeps its offset from prev (matched by
+// source id, at any position) and a new one takes the lowest offset >= 0 no
+// other source of next holds; every other source gets -1. A source of a type
+// types does not know right now keeps its offset from prev (-1 when new): its
+// port rule cannot be told. The offsets next carries are ignored. Order and
+// primary flags are kept; the result is a new slice.
+func assignMirrorPortOffsets(prev, next []routing.MirrorProfileSource, sources map[string]routing.MirrorSource, types map[string]MirrorTypeDTO) []routing.MirrorProfileSource {
+	held := make(map[string]int, len(prev))
+	for _, ps := range prev {
+		held[ps.SourceID] = ps.PortOffset
+	}
+	out := make([]routing.MirrorProfileSource, len(next))
+	taken := map[int]bool{}
+	var fresh []int // indexes of own-port sources without an offset
+	for i, ps := range next {
+		ps.PortOffset = -1
+		typ, known := types[sources[ps.SourceID].Type]
+		old, had := held[ps.SourceID]
+		switch {
+		case had && old >= 0 && (!known || typ.OwnPort):
+			ps.PortOffset = old
+			taken[old] = true
+		case known && typ.OwnPort:
+			fresh = append(fresh, i)
+		}
+		out[i] = ps
+	}
+	offset := 0
+	for _, i := range fresh {
+		for taken[offset] {
+			offset++
+		}
+		out[i].PortOffset = offset
+		taken[offset] = true
+	}
+	return out
+}
+
 // ---- DTOs ----
 
 func mirrorSourceConfig(src routing.MirrorSource) map[string]string {
@@ -978,7 +1081,12 @@ func mirrorProfileDTO(p routing.MirrorProfile, st mirrorState, view mirrorServer
 	}
 	for _, ps := range p.Sources {
 		src := st.byID[ps.SourceID]
-		dto.Sources = append(dto.Sources, MirrorProfileSourceDTO{SourceID: ps.SourceID, Name: src.Name, Type: src.Type, Primary: ps.Primary})
+		item := MirrorProfileSourceDTO{SourceID: ps.SourceID, Name: src.Name, Type: src.Type, Primary: ps.Primary}
+		if ps.PortOffset >= 0 {
+			offset := ps.PortOffset
+			item.PortOffset = &offset
+		}
+		dto.Sources = append(dto.Sources, item)
 	}
 	for _, e := range p.Prefill {
 		dto.Prefill = append(dto.Prefill, MirrorPrefillEntryDTO(e))
@@ -1120,17 +1228,68 @@ func (s *Service) UpdateMirrorSource(ctx context.Context, p auth.Token, id strin
 			return nil, err
 		}
 		src.ID, src.CreatedAt, src.UpdatedAt = id, cur.CreatedAt, s.clock().UTC()
+		if err := checkOwnPortTypeChange(cur, src, st.profiles, types); err != nil {
+			return nil, err
+		}
 		next := maps.Clone(st.byID)
 		next[id] = src
 		if err := recheckSourceProfiles(st.profiles, next, id, sourceChange(cur, src), types); err != nil {
 			return nil, err
 		}
-		return nil, mirrorStoreErr(s.routes.UpdateMirrorSource(ctx, src))
+		if err := s.routes.UpdateMirrorSource(ctx, src); err != nil {
+			return nil, mirrorStoreErr(err)
+		}
+		// The source is stored: a profile write failing from here on is a
+		// partial write.
+		return nil, partialMirrorWrite(s.reassignSourceProfileOffsets(ctx, st.profiles, next, id, types, src.UpdatedAt))
 	})
 	if err != nil {
 		return MirrorSourceDTO{}, err
 	}
 	return s.mirrorSourceByID(ctx, id)
+}
+
+// checkOwnPortTypeChange refuses a type change of a source between a type
+// with an own port and one without while a profile holds it: the profile's
+// port offsets (and the clients' listeners and setup) would no longer fit
+// the source. A held link with an offset counts as an own-port type even
+// when no storage server reports the current type right now.
+func checkOwnPortTypeChange(cur, next routing.MirrorSource, profiles []routing.MirrorProfile, types map[string]MirrorTypeDTO) error {
+	if cur.Type == next.Type {
+		return nil
+	}
+	for _, prof := range profiles {
+		i := slices.IndexFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == cur.ID })
+		if i < 0 {
+			continue
+		}
+		if was := types[cur.Type].OwnPort || prof.Sources[i].PortOffset >= 0; was != types[next.Type].OwnPort {
+			return fmt.Errorf("%w: profile %q holds source %q, which cannot change between a type with an own port and one without",
+				ErrMirrorProfileConflict, prof.Name, cur.Name)
+		}
+	}
+	return nil
+}
+
+// reassignSourceProfileOffsets assigns the port offsets of the profiles
+// holding source id again with the sources in next (the source recheck
+// path) and stores each profile whose offsets changed -- one written while
+// the type of one of its sources was not known to have an own port.
+func (s *Service) reassignSourceProfileOffsets(ctx context.Context, profiles []routing.MirrorProfile, next map[string]routing.MirrorSource, id string, types map[string]MirrorTypeDTO, now time.Time) error {
+	for _, prof := range profiles {
+		if !slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == id }) {
+			continue
+		}
+		links := assignMirrorPortOffsets(prof.Sources, prof.Sources, next, types)
+		if slices.Equal(links, prof.Sources) {
+			continue
+		}
+		prof.Sources, prof.UpdatedAt = links, now
+		if err := s.routes.UpdateMirrorProfile(ctx, prof); err != nil {
+			return mirrorStoreErr(err)
+		}
+	}
+	return nil
 }
 
 // mirrorSourceChange is what a source write changed that its profiles
@@ -1239,6 +1398,7 @@ func (s *Service) CreateMirrorProfile(ctx context.Context, p auth.Token, req Mir
 		if err != nil {
 			return nil, err
 		}
+		prof.Sources = assignMirrorPortOffsets(nil, prof.Sources, st.byID, types)
 		now := s.clock().UTC()
 		prof.ID, prof.CreatedAt, prof.UpdatedAt = id, now, now
 		return nil, mirrorStoreErr(s.routes.CreateMirrorProfile(ctx, prof))
@@ -1270,6 +1430,7 @@ func (s *Service) UpdateMirrorProfile(ctx context.Context, p auth.Token, id stri
 		if err != nil {
 			return nil, err
 		}
+		prof.Sources = assignMirrorPortOffsets(cur.Sources, prof.Sources, st.byID, types)
 		prof.ID, prof.CreatedAt, prof.UpdatedAt = id, cur.CreatedAt, s.clock().UTC()
 		if err := s.routes.UpdateMirrorProfile(ctx, prof); err != nil {
 			return nil, mirrorStoreErr(err)
@@ -1300,10 +1461,16 @@ func prefillRestartTrigger(cur, next routing.MirrorProfile) string {
 		return routing.MirrorPrefillTriggerListChanged
 	case !maps.Equal(cur.Target, next.Target):
 		return routing.MirrorPrefillTriggerTargetChanged
-	case !slices.Equal(cur.Sources, next.Sources):
+	case !slices.EqualFunc(cur.Sources, next.Sources, sameMirrorProfileSource):
 		return routing.MirrorPrefillTriggerSourcesChanged
 	}
 	return ""
+}
+
+// sameMirrorProfileSource compares two profile sources by id and primary
+// flag: a port offset is no prefill input (offsets follow the source set).
+func sameMirrorProfileSource(a, b routing.MirrorProfileSource) bool {
+	return a.SourceID == b.SourceID && a.Primary == b.Primary
 }
 
 // DeleteMirrorProfile removes a profile (system scope only); one assigned to

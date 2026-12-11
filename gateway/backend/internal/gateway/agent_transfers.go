@@ -561,6 +561,10 @@ const (
 // mirrorEnvNameRE is a container environment entry's name.
 var mirrorEnvNameRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 
+// mirrorSourceCodeRE is a source row's code (mirror.port_unavailable); the
+// portal shows it as a label, so anything else reads as none.
+var mirrorSourceCodeRE = regexp.MustCompile(`^[a-z0-9_.]+$`)
+
 // mirrorSetupFlagRE is one optional mirror-setup flag a setup row reports
 // ("hf", "no-pypi"); the portal only compares them with its own names.
 var mirrorSetupFlagRE = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
@@ -713,8 +717,9 @@ func normalizeMirrorCapsType(t portal.MirrorTypeDTO) portal.MirrorTypeDTO {
 type agentMirrorClientCaps = portal.MirrorClientCaps
 
 // validMirrorClientCaps parses the block; only a block that is not a JSON
-// object of the right shape is invalid. Within it, a port outside 0..65535
-// reads as 0 and a bridge address that is not an IP as none; a sources,
+// object of the right shape is invalid. Within it, a port (the main port,
+// the OCI base port, a source row's own port) outside 0..65535 reads as 0
+// and a bridge address that is not an IP as none; a sources,
 // config or setup list over its bound is dropped whole, and a row whose
 // strings are out of bounds on its own. A setup row is also dropped when its
 // binary is not an absolute path or holds a control character: the binary
@@ -725,9 +730,8 @@ func validMirrorClientCaps(raw json.RawMessage) (agentMirrorClientCaps, bool) {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return agentMirrorClientCaps{}, false
 	}
-	if c.Port < 0 || c.Port > 65535 {
-		c.Port = 0
-	}
+	c.Port = mirrorPortOrZero(c.Port)
+	c.OCIBasePort = mirrorPortOrZero(c.OCIBasePort)
 	if c.BridgeAddr != "" {
 		if _, err := netip.ParseAddr(c.BridgeAddr); err != nil {
 			c.BridgeAddr = ""
@@ -744,9 +748,23 @@ func validMirrorClientCaps(raw json.RawMessage) (agentMirrorClientCaps, bool) {
 	return c, true
 }
 
-// validMirrorClientSource keeps a source row whose strings are in bounds.
+// mirrorPortOrZero is p, or 0 outside 0..65535.
+func mirrorPortOrZero(p int) int {
+	if p < 0 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+// validMirrorClientSource keeps a source row whose strings are in bounds. Its
+// own port reads as 0 outside 0..65535, and its code as none unless it is a
+// token of mirrorSourceCodeRE within maxMirrorTokenLen.
 func validMirrorClientSource(src portal.MirrorSourceStatus) (portal.MirrorSourceStatus, bool) {
 	ok := src.Name != "" && len(src.Name) <= maxMirrorNameLen && len(src.State) <= maxMirrorTokenLen && len(src.ActiveServerID) <= maxMirrorTokenLen
+	src.Port = mirrorPortOrZero(src.Port)
+	if len(src.Code) > maxMirrorTokenLen || (src.Code != "" && !mirrorSourceCodeRE.MatchString(src.Code)) {
+		src.Code = ""
+	}
 	return src, ok
 }
 

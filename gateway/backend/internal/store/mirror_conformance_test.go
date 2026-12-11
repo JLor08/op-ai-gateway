@@ -759,3 +759,39 @@ func TestConformanceTransferCapabilitiesMirrorColumns(t *testing.T) {
 		}
 	})
 }
+
+// TestMirrorProfileSourcePortOffsetRoundTrip pins that a profile source's
+// port offset (an oci source's forwarder port, -1 for none) survives create,
+// update and a fresh listing on every driver.
+func TestMirrorProfileSourcePortOffsetRoundTrip(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		p := mirrorTestProfile("mprof_po", "ports")
+		p.Sources = []routing.MirrorProfileSource{
+			{SourceID: "msrc_hub", PortOffset: 0},
+			{SourceID: "msrc_pypi", Primary: true, PortOffset: -1},
+			{SourceID: "msrc_ghcr", PortOffset: 3},
+		}
+		if err := s.CreateMirrorProfile(ctx, p); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		list, err := s.MirrorProfiles(ctx)
+		if err != nil || len(list) != 1 || !reflect.DeepEqual(list[0].Sources, p.Sources) {
+			t.Fatalf("after create = %+v, %v", list, err)
+		}
+		upd := p
+		upd.Sources = []routing.MirrorProfileSource{
+			{SourceID: "msrc_ghcr", PortOffset: 3},
+			{SourceID: "msrc_quay", PortOffset: 1},
+			{SourceID: "msrc_pypi", Primary: true, PortOffset: -1},
+		}
+		upd.UpdatedAt = mirrorTestNow.Add(time.Minute)
+		if err := s.UpdateMirrorProfile(ctx, upd); err != nil {
+			t.Fatalf("update: %v", err)
+		}
+		list, err = s.MirrorProfiles(ctx)
+		if err != nil || len(list) != 1 || !reflect.DeepEqual(list[0].Sources, upd.Sources) {
+			t.Fatalf("after update = %+v, %v", list, err)
+		}
+	})
+}

@@ -167,6 +167,7 @@ var migrations = []migration{
 	{version: 132, name: "installed_package_witness", up: migration132Up},
 	{version: 133, name: "storage_mirror", up: migration133Up},
 	{version: 134, name: "mirror_cache_delete_exact", up: migration134Up},
+	{version: 135, name: "mirror_profile_source_port_offset", up: migration135Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5886,4 +5887,13 @@ func migration133Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // touched, so a fresh install gets the column by replaying this migration.
 func migration134Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "mirror_cache_deletes", "exact integer not null default 0")
+}
+
+// migration135Up adds mirror_profile_sources.port_offset: the gateway-assigned
+// offset of an oci source's own forwarder port on the profile's AI servers
+// (the agent's OCI base port plus the offset). Existing rows and every source
+// without an own port read -1 (none); the service assigns offsets on the next
+// profile write.
+func migration135Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "mirror_profile_sources", "port_offset integer not null default -1")
 }

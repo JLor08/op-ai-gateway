@@ -497,3 +497,70 @@ func TestMirrorReportBoundsCacheLists(t *testing.T) {
 		t.Fatalf("too many list results: %+v (jobs %d)", got, jobs)
 	}
 }
+
+// mirror_oci_ports decides whether the client section's route sources carry
+// their port offsets and client config (portal mirrorClientRoutes), so a
+// flip of it pushes the transfer document, both ways.
+func TestOCIPortsFeatureFlipPushesDocument(t *testing.T) {
+	ctx := context.Background()
+	srv := NewTestServer()
+	fp := &mirrorFlipPortal{API: srv.Portal}
+	srv.Portal = fp
+	conn := &agentStreamConn{out: make(chan []byte, agentStreamQueueCapacity)}
+	srv.AgentStreams.add(transfersServerID, conn)
+	sample := func(features string) {
+		t.Helper()
+		raw := `{"host":{"cpu_util_pct":1},"capabilities":{"features":` + features + `}}`
+		req, body := ingestReq(t, raw)
+		if err := srv.ingestTelemetrySample(ctx, transfersServerID, req, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sample(`["mirror_client"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("the first known declaration did not push")
+	}
+	sample(`["mirror_client","mirror_oci_ports"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a mirror_oci_ports flip did not push")
+	}
+	sample(`["mirror_client","mirror_oci_ports"]`)
+	if raw, ok := confirmNoFrameArrives(conn); ok {
+		t.Fatalf("an unchanged declaration pushed: %s", raw)
+	}
+	sample(`["mirror_client"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a mirror_oci_ports drop did not push")
+	}
+	if portal.AgentFeatureMirrorOCIPorts != "mirror_oci_ports" {
+		t.Fatalf("AgentFeatureMirrorOCIPorts = %q", portal.AgentFeatureMirrorOCIPorts)
+	}
+}
+
+// The OCI base port and a source row's own port read as 0 outside
+// 0..65535; a source row's code is kept only as a short token of
+// [a-z0-9_.] (the agent sends mirror.port_unavailable).
+func TestMirrorClientCapsOCIBounds(t *testing.T) {
+	c, ok := validMirrorClientCaps(json.RawMessage(`{"port":7480,"oci_base_port":70000,"sources":[` +
+		`{"name":"hub","state":"down","port":70001,"code":"x y"},` +
+		`{"name":"ghcr","state":"ok","port":7581,"code":"mirror.port_unavailable"},` +
+		`{"name":"quay","state":"ok","port":-1,"code":"` + strings.Repeat("a", maxMirrorTokenLen+1) + `"}],"config":[],"setup":[]}`))
+	if !ok {
+		t.Fatal("block refused")
+	}
+	if c.OCIBasePort != 0 {
+		t.Fatalf("oci_base_port = %d, want 0", c.OCIBasePort)
+	}
+	want := []portal.MirrorSourceStatus{
+		{Name: "hub", State: "down"},
+		{Name: "ghcr", State: "ok", Port: 7581, Code: "mirror.port_unavailable"},
+		{Name: "quay", State: "ok"},
+	}
+	if !reflect.DeepEqual(c.Sources, want) {
+		t.Fatalf("sources = %+v, want %+v", c.Sources, want)
+	}
+	c, ok = validMirrorClientCaps(json.RawMessage(`{"port":7480,"oci_base_port":7580,"sources":[],"config":[],"setup":[]}`))
+	if !ok || c.OCIBasePort != 7580 {
+		t.Fatalf("oci_base_port in range = %d ok=%v", c.OCIBasePort, ok)
+	}
+}

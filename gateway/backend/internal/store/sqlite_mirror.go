@@ -216,7 +216,7 @@ func (s *SQLStore) MirrorProfiles(ctx context.Context) ([]routing.MirrorProfile,
 }
 
 func (s *SQLStore) loadMirrorProfileSources(ctx context.Context, out []routing.MirrorProfile, byID map[string]int) error {
-	rows, err := s.query(ctx, `select profile_id, source_id, primary_source from mirror_profile_sources order by profile_id, position`)
+	rows, err := s.query(ctx, `select profile_id, source_id, primary_source, port_offset from mirror_profile_sources order by profile_id, position`)
 	if err != nil {
 		return fmt.Errorf("list mirror profile sources: %w", err)
 	}
@@ -226,11 +226,13 @@ func (s *SQLStore) loadMirrorProfileSources(ctx context.Context, out []routing.M
 			profileID string
 			ps        routing.MirrorProfileSource
 			primary   int64
+			offset    int64
 		)
-		if err := rows.Scan(&profileID, &ps.SourceID, &primary); err != nil {
+		if err := rows.Scan(&profileID, &ps.SourceID, &primary, &offset); err != nil {
 			return fmt.Errorf("scan mirror profile source: %w", err)
 		}
 		ps.Primary = primary != 0
+		ps.PortOffset = int(offset)
 		if i, ok := byID[profileID]; ok {
 			out[i].Sources = append(out[i].Sources, ps)
 		}
@@ -263,8 +265,8 @@ func (s *SQLStore) loadMirrorPrefillEntries(ctx context.Context, out []routing.M
 // their order; a source listed twice is ErrConflict.
 func (s *SQLStore) insertMirrorProfileParts(ctx context.Context, tx *sql.Tx, p routing.MirrorProfile) error {
 	for i, ps := range p.Sources {
-		if _, err := s.execOn(ctx, tx, `insert into mirror_profile_sources (profile_id, source_id, position, primary_source)
-			values (?, ?, ?, ?)`, p.ID, ps.SourceID, i, ps.Primary); err != nil {
+		if _, err := s.execOn(ctx, tx, `insert into mirror_profile_sources (profile_id, source_id, position, primary_source, port_offset)
+			values (?, ?, ?, ?, ?)`, p.ID, ps.SourceID, i, ps.Primary, ps.PortOffset); err != nil {
 			if s.dl.isUniqueViolation(err) {
 				return ErrConflict
 			}
