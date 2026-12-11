@@ -5609,7 +5609,7 @@ const de = {
   mirrorServerSetupCommandsHelp:
     'Einmal je Ziel als root ausführen; erneut, wenn die Einrichtung als veraltet markiert ist.',
   mirrorServerNoSetupCommands:
-    'Kein Einrichtungsbefehl: Das Profil hat keine pypi-Quelle, oder der Agent meldet kein Einrichtungsprogramm.',
+    'Kein Einrichtungsbefehl: Das Einrichtungsprogramm des Agents unterstützt nichts, was das Profil braucht (pypi, Hugging Face, apt oder einen nutzbaren OCI-Port), oder der Agent meldet kein Einrichtungsprogramm.',
   mirrorCopyCommand: (a: string) => `Befehl für ${a} kopieren`,
   mirrorSetupExclusive: 'Nur über den Mirror (apt-Quellen exklusiv)',
   mirrorSetupExclusiveHelp:
@@ -10678,7 +10678,7 @@ const en: PortalMessages = {
   mirrorServerSetupCommandsHelp:
     'Run once per target as root; again when the setup is marked outdated.',
   mirrorServerNoSetupCommands:
-    'No setup command: the profile has no pypi source, or the agent reports no setup binary.',
+    "No setup command: the agent's setup program supports nothing the profile needs (pypi, Hugging Face, apt or a usable OCI port), or the agent reports no setup program.",
   mirrorCopyCommand: (a: string) => `Copy the command for ${a}`,
   mirrorSetupExclusive: 'Mirror only (exclusive apt sources)',
   mirrorSetupExclusiveHelp:

@@ -1082,7 +1082,11 @@ adds these rights, all behind the `gateway:use` route gate:
 - **A storage server's mirror page and its cache listings** (the cache browser): its viewers and
   managers (`authorizeStorageCatalog`, `can_manage`); **cache deletes**, by prefix or of one exact
   entry: its managers (`authorizeStorageManage`, `403 storage.manage_forbidden` for a viewer).
-- **An AI server's mirror page**: whoever may view the server (`authorizeServerView`).
+- **An AI server's mirror page**: whoever may view the server (`authorizeServerView`). A server
+  viewer who may not read mirror sources still sees, in `setup_commands` and `oci_routes`, the
+  profile's apt upstream URLs (each `base_url`) and OCI registry hosts, because the setup command
+  cannot work without them: `https` URLs without credentials (a source's URL never carries
+  userinfo, `checkMirrorHTTPSURL`); a source's credential reference stays out of the view.
 - The portal's Mirror area is shown in system admin mode only.
 
 | Threat | Defence |

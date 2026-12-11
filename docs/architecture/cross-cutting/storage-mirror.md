@@ -820,9 +820,9 @@ target's binary supports, in this order:
   `--pypi` default); `--hf` with the profile's Hugging Face primary (else its first Hugging Face
   source, the forwarder's choice) when the binary supports `hf`. Without a pypi source and without
   a usable Hugging Face source this part is left out;
-- **`--apt`** with every apt source of the profile as `NAME=URL` (the source's `base_url` as
-  configured, the agent's setup status compares it as given), in profile order, the whole value
-  quoted, when the binary supports `apt`;
+- **`--apt`** with every apt source of the profile whose stored config is readable as `NAME=URL`
+  (the source's `base_url` as configured, the agent's setup status compares it as given), in
+  profile order, the whole value quoted, when the binary supports `apt`;
 - **`--oci`** with every oci source whose port is usable by the static rule ([§5](#5-the-forwarder):
   the AI server's `oci_base_port` plus the source's offset, within `1024`..`65535`, not the client
   port, not an earlier source's) as `NAME=PORT`, in profile order, when the binary supports `oci`

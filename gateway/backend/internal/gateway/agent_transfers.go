@@ -547,7 +547,7 @@ const (
 	maxMirrorClientSetups        = maxInstallTargets
 	maxMirrorClientBinaryLen     = 4096
 	// maxMirrorClientSetupFlags bounds a setup row's flags (the agent
-	// reports two today).
+	// reports five today: hf, no-pypi, apt, oci, docker).
 	maxMirrorClientSetupFlags = 8
 	// maxMirrorTargetLen bounds a client target: native or wsl:<distro>.
 	maxMirrorTargetLen = 128
@@ -566,7 +566,8 @@ var mirrorEnvNameRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 var mirrorSourceCodeRE = regexp.MustCompile(`^[a-z0-9_.]+$`)
 
 // mirrorSetupFlagRE is one optional mirror-setup flag a setup row reports
-// ("hf", "no-pypi"); the portal only compares them with its own names.
+// ("hf", "no-pypi", "apt", "oci", "docker"); the portal only compares them
+// with its own names.
 var mirrorSetupFlagRE = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 
 // agentMirrorCaps is the wire shape of the telemetry "mirror" block (mirrors
