@@ -654,7 +654,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -714,7 +714,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -883,7 +883,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1095,7 +1095,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1310,7 +1310,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-134-migrations),
+[§4](reference/data-model.md#4-migration-history-135-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1536,7 +1536,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-134-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-135-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1683,7 +1683,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-134-migrations),
+[§4](reference/data-model.md#4-migration-history-135-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3654,7 +3654,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-134-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-135-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3894,7 +3894,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-134-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-135-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4926,7 +4926,7 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
@@ -5054,7 +5054,7 @@ decisions with different authority.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
@@ -5201,7 +5201,7 @@ opt-in and owner-credentialed).
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-134-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-135-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7715,7 +7715,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-134-migrations),
+[Data Model](reference/data-model.md#4-migration-history-135-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7938,7 +7938,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-134-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-135-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8079,7 +8079,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-134-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-135-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8343,7 +8343,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-134-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-135-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12215,7 +12215,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13696,7 +13696,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-134-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-135-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13745,7 +13745,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-134-migrations).
+  [Data model](reference/data-model.md#4-migration-history-135-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14472,7 +14472,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-134-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-135-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14559,7 +14559,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-134-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-135-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14658,7 +14658,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-134-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-135-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14791,7 +14791,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14855,7 +14855,7 @@ counter) but no per-request cost, and the gateway sees only its own share of the
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations).
 
 ## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
 
@@ -14973,7 +14973,7 @@ value would refuse on a figure that may itself be off.
 [Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
 and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
 [HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations).
 
 ## ADR-128 — Comparison cost is priced at read time on the server, with the API cache split simulated per conversation chain
 
@@ -15082,7 +15082,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-134-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-135-migrations).
 
 ## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
 
@@ -15114,7 +15114,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels),
-[Data Model](reference/data-model.md#4-migration-history-134-migrations),
+[Data Model](reference/data-model.md#4-migration-history-135-migrations),
 [Building Block View](05-building-block-view.md),
 [Risks & Technical Debt](11-risks-and-technical-debt.md).
 
@@ -15192,7 +15192,7 @@ flag for everything would let an AI-server co-manager reach storage hosts.
 **Decision:**
 
 - **A role list on the server.** `ai_servers.roles` (`text not null default 'ai'`,
-  [migration 126](reference/data-model.md#4-migration-history-134-migrations)) holds
+  [migration 126](reference/data-model.md#4-migration-history-135-migrations)) holds
   a comma-joined subset of `ai`, `storage` in canonical order, at least one. Existing
   rows read as `ai`. Only `CreateAIServer` and the narrow `UpdateServerRoles` write
   it; the full-row `UpdateAIServer` never does, so no other edit can change it.
@@ -15229,7 +15229,7 @@ the server but cannot reconfigure it. Code that needs the role set must read
 
 → [Storage Servers §1-2](cross-cutting/storage-servers.md#1-server-roles),
 [Security, Authentication & Authorization §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-134-migrations),
+[Data Model](reference/data-model.md#4-migration-history-135-migrations),
 [HTTP API Surface](reference/api-surface.md).
 
 ## ADR-132 — Storage-access provisions are a separate set and never grant routing
@@ -15892,6 +15892,12 @@ assumes the non-mirror part of a report stays under about 380 KiB of the 1 MiB f
 marked unverified; the primary type is a descriptor flag rather than `pypi` by name; and the
 gateway keeps per-type prefill and setup rules with a generic fallback.
 
+**Amended by [ADR-142](#adr-142--apt-and-oci-join-the-storage-mirror-apt-index-files-are-verified-against-the-stored-release-and-kept-under-their-by-hash-key-pool-files-against-a-bounded-index-of-the-held-packages-files-each-oci-source-gets-its-own-forwarder-port-from-a-gateway-assigned-offset-and-the-mirror-fetches-registry-pull-tokens-itself)
+(apt and OCI).** `mirror-setup` takes the apt, OCI and Docker flags it refused in phase 1 and
+edits `/etc/apt` and `/etc/docker/daemon.json`, still only as a manual `sudo` command; an `oci`
+source's credential goes to its token realm rather than the base host; and an `oci` source is
+reached on a forwarder port of its own rather than below the forwarder's root.
+
 → [Storage Mirror](cross-cutting/storage-mirror.md),
 [Storage Servers §24](cross-cutting/storage-servers.md#24-storage-mirror),
 [Networking §14](cross-cutting/networking-mesh.md#14-storage-mirror-policies-op-gw-mirror),
@@ -16032,4 +16038,156 @@ feedback in the portal is a queued delete and one re-list, since no route reads 
 [Storage Mirror §3.6](cross-cutting/storage-mirror.md#36-the-huggingface-adapter),
 [Storage Mirror §3.7](cross-cutting/storage-mirror.md#37-the-files-adapter),
 [Storage Mirror §12](cross-cutting/storage-mirror.md#12-rights-and-the-portal),
+[Agent-Managed Model Runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).
+
+## ADR-142 — apt and OCI join the storage mirror: apt index files are verified against the stored release and kept under their by-hash key, pool files against a bounded index of the held Packages files; each OCI source gets its own forwarder port from a gateway-assigned offset, and the mirror fetches registry pull tokens itself
+
+**Context:** The storage mirror of
+[ADR-140](#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command)
+and
+[ADR-141](#adr-141--hugging-face-and-plain-files-join-the-storage-mirror-the-mirror-answers-hugging-face-resolve-itself-files-may-be-stored-unverified-only-through-a-descriptor-gated-core-path-and-the-cache-browser-is-a-requestresult-pair-of-the-transfer-document)
+served pypi, Hugging Face and plain files. An offline AI server also needs Debian and Ubuntu
+packages (`apt-get`) and container images (`docker pull`). Neither fits the earlier model as it
+was. An apt archive publishes hashes in signed release files, but the index files below
+`dists/<suite>/` keep their path while their content changes with every release, and a package
+file's hash is listed only in a `Packages` index, megabytes of compressed text per suite and
+architecture; `security.debian.org` publishes `Packages.xz` only. A registry client addresses a
+host and port, not a path prefix: Docker's `registry-mirrors` takes a root URL and applies only to
+Docker Hub. Registries answer pulls with a `Bearer` challenge whose token comes from another host
+(`auth.docker.io`), and blob downloads with a redirect to a CDN
+(`production.cloudfront.docker.com`, `pkg-containers.githubusercontent.com`, `layers.nvcr.io`).
+The system tools on an AI server, `apt` and the Docker daemon, read system files that the agent
+must not write.
+
+**Decision:**
+
+- **apt release files pass unchanged; index files are verified against the stored release and
+  kept under their by-hash key.** `InRelease`, `Release` and `Release.gpg` are passed through byte
+  for byte, fresh for 5 min; `Release` and `Release.gpg` are refreshed as a pair, so a client never
+  gets a signature of another state. An index lookup reads the suite's stored release without
+  refreshing it (fetched only when none is stored), so one `apt-get update` is checked against the
+  release it just received. A listed index file is stored under
+  `dists/<suite>/<dir>/by-hash/SHA256/<listed hex>`, fetched from the by-hash URL when the release
+  sets `Acquire-By-Hash`, and checked against the listed hash; the answer names the key in
+  `X-OP-Mirror-Key`. A path, or a by-hash hash, the release does not list is a plain `404` without
+  an upstream request.
+- **apt pool files are verified against a bounded index of the held `Packages` files.** A pool
+  lookup walks the suites the source holds a release of, and for each binary `Packages` group the
+  first variant whose by-hash entry is stored (xz, gzip, plain, bzip2), parsed on first use and
+  kept by the entry's SHA-256: at most 500 000 stanzas over all apt sources, least recently used
+  file first out, parsed again when needed. A pool path no held `Packages` file lists is a plain
+  `404`; when the source holds no `Packages` file at all it carries `X-OP-Mirror: miss-offline`,
+  so the forwarder tries another storage server. The mirror never verifies an apt signature: the
+  clients do, against their own keyrings, with the release files the mirror passes unchanged, and
+  every other file is bound to them by hash.
+- **OCI manifests pass unchanged and are negotiated; blobs are content-addressed.** The `oci`
+  adapter serves `GET`/`HEAD` of `/v2/`, manifests by tag or digest and blobs, nothing else. A tag
+  manifest is refreshed after 10 min, falls back to the stored copy when the refresh fails, and is
+  also stored under its digest; a manifest must be one of the four manifest media types and at
+  most 4 MiB (by tag and by digest alike), else `502 mirror.upstream_failed` and nothing stored.
+  A stored manifest is served only when the client's `Accept` allows its type (parameters ignored,
+  `*/*`, `<type>/*` and an absent `Accept` accepted). Blobs and manifests by digest are verified
+  against the digest. Registry `401`, `403` and `404` become fixed OCI errors (`UNAUTHORIZED`,
+  `DENIED`, and by route `MANIFEST_UNKNOWN` or `BLOB_UNKNOWN`, never `NAME_UNKNOWN`, because the
+  registry's body is never read), the mirror's code travels in `detail.mirror_code`, and no
+  `WWW-Authenticate` or `Location` reaches a client.
+- **The mirror fetches registry pull tokens itself.** On a `Bearer` challenge it asks the realm
+  for `repository:<name>:pull` (the challenge's scope ignored, since ghcr names a foreign one) and
+  repeats the request once; the realm must be `https` on the source's base host or its `auth_host`
+  (host and port), never a redirect host. Tokens are cached per source and repository (at most
+  1024, until `min(expires_in, 3600 s)` less 10 s), and a challenge learned per source lets later
+  requests fetch a token before they ask. A `Basic` challenge is not supported.
+- **Each OCI source gets its own forwarder port from a gateway-assigned offset.** A descriptor
+  flag `own_port` (only `oci` sets it) keeps the gateway generic: each profile source of such a
+  type gets a `port_offset` (migration 135), kept across profile writes, the lowest free one for a
+  new source, never set by a request. An agent declaring `mirror_oci_ports` (0.32.0) receives the
+  offsets and serves each source at `/v2/` of `mirror_client_oci_base_port` (default 7481) plus
+  the offset, on loopback and, with container access, on the `docker0` address. A source whose
+  port is outside `1024`..`65535`, equals the client port or an earlier source's, or cannot be
+  bound is `down` with `mirror.port_unavailable`; a base port equal to the client port is no
+  startup error, so an agent that uses no OCI source never fails on it.
+- **The client config subset.** To compute its setup status the agent needs an `apt` source's
+  `base_url` and the Docker Hub source (`library_prefix`), so an agent declaring
+  `mirror_oci_ports` gets exactly these values on its route sources (`library_prefix` only as
+  `"true"`), nothing else of a source's config, and an older agent nothing.
+- **apt and oci set no environment and write no client file.** Neither has a primary source: a
+  profile holds several apt sources, one per archive, and each OCI source has its own port, so an
+  `OP_MIRROR_APT_URL` or `OP_MIRROR_OCI_URL` would be arbitrary (a deviation from the design's
+  `OP_MIRROR_<TYPE>_URL` per type, which applies to the types with a primary). Programs reach them
+  through the system setup and the rewritten references the portal shows.
+- **System setup for apt and Docker, still a manual `sudo` command.** `mirror-setup` takes
+  `--apt NAME=URL` (the command never contacts the gateway, so it needs each source's URL to find
+  the host entries; this replaces the design's `--apt <names>`) and writes a deb822 twin of every
+  matching host entry to `/etc/apt/sources.list.d/op-ai-mirror.sources`, copying `Signed-By`,
+  `Architectures` and `Trusted`; `--exclusive` disables the matched originals in place with
+  markers the restore removes exactly, a deb822 stanza only when every URI of it is mirrored and it
+  has no `Enabled` field of its own (otherwise it is left enabled with a warning, so a repository
+  the mirror does not serve is never dropped); `--apt-ignore-valid-until` adds
+  `Check-Valid-Until: no`. `--oci NAME=PORT` records the OCI ports, and `--docker NAME` (naming
+  the Docker Hub source rather than the design's bare `--docker`) prepends the loopback mirror to
+  `registry-mirrors` in `/etc/docker/daemon.json`, keeping the operator's entries after it;
+  `--containers` adds every OCI port on the `docker0` address to `insecure-registries`. Only the
+  added strings are recorded and the restore removes exactly those; an identical rerun keeps the
+  file, an operator's reordering included. `mirror-setup` never restarts Docker; it says when a
+  restart is needed. A state that records any of this is version 3, which an older agent refuses
+  instead of restoring part of it; at most 16 sources each for `--apt` and `--oci`, which the
+  gateway enforces as a profile rule. The client's setup status compares the apt sources, the OCI
+  ports by the static port rule (bind state ignored, the rule the portal's command applies) and the
+  Docker Hub source.
+- **Prefill for both types.** An apt entry (one package spec) runs `apt-get` on a Debian-family
+  resolver in a private tree with its own `apt.conf` (through `APT_CONFIG`; the run token only in
+  private files), one `update` per run and one `install --download-only` per entry, with the cnf
+  and dep11 index targets a stock Ubuntu client requests enabled. Its fetches are invisible to the
+  runner, so the internal endpoint records every complete `200` it serves (the key from
+  `X-OP-Mirror-Key`, else the path) and the run reports them. An oci entry (an image reference) is
+  resolved by the agent itself to the target platform's manifest, its config and its layers. New
+  codes `mirror.prefill_host_unsupported` and `mirror.prefill_no_platform`.
+- **Per-type registries, extended under ADR-141's deviation.** The gateway's prefill spec checks
+  (the apt package rule, the docker reference grammar), the coverage rules (an OCI reference's
+  registry must be a profile source's base host, Docker Hub's spellings a source with
+  `library_prefix`), the source config rules (no comma in an apt `base_url`), the profile rules
+  (16 apt and 16 oci sources, one Docker Hub source) and the setup flags (`--apt`, `--oci`,
+  `--docker`) are registries keyed by type, re-implementing the agent's rules where the two
+  modules share no code.
+- **One agent bump**, `0.31.0 → 0.32.0`, for the two types, the OCI ports, the feature
+  `mirror_oci_ports` and the helper feature `mirror_setup_apt_oci`.
+
+**Recorded deviations from the design:** no `OP_MIRROR_APT_URL`/`OP_MIRROR_OCI_URL` (above);
+`--apt NAME=URL` and `--docker NAME` instead of `--apt <names>` and a bare `--docker`; the OCI
+credential goes as `Basic` to the token realm (the base host or `auth_host`) instead of "only to
+the base host", because registries issue tokens on a separate host, while the design's intent,
+never beyond the source's own configured hosts, holds; `registry-mirrors` gets the mirror
+prepended instead of replaced, and the restore removes only what was added, because the operator's
+configuration is never destroyed.
+
+**Rejected:**
+
+- **apt index files keyed by their path:** the path changes content with every release, breaking
+  the rule that an artifact key never changes, and modern apt's by-hash requests would miss.
+- **A rebuilt global pool map** (every pool path of every held `Packages` file): unbounded memory
+  and a full rebuild after every restart; the bounded per-file index is rebuilt lazily by
+  construction.
+- **Passing CDN redirects or registry tokens to clients:** the client would leave the mirror and
+  fail offline, and a token would expose the mirror's credential scope to every local process.
+- **One port with a path prefix for all OCI sources:** a registry client addresses a host and port,
+  and `registry-mirrors` takes only a root URL.
+- **Replacing `registry-mirrors`:** it would destroy the operator's own mirrors; prepending keeps
+  them as a fallback after ours.
+
+**Consequence:** Memory for the pool index is bounded (500 000 stanzas, a few hundred bytes each)
+and a `Packages` file is parsed again after eviction or a restart. The agent gains the
+`github.com/ulikunitz/xz` decoder (BSD-3-Clause), since `security.debian.org` publishes
+`Packages.xz` only. Registry rate limits (Docker Hub's anonymous pull limit) apply to the storage
+server's address; a `credential_env` (`OP_MIRROR_CRED_*`, `user:token`) raises them and reaches the
+token realm only. An older agent cannot restore a version 3 setup state and refuses it. A by-hash
+request for a superseded release's index is a `404` during a release roll-over, a newer `.deb` an
+older held `Packages` does not list is a `404` without failover, a fill copies no tag manifest,
+and `tags/list`, `_catalog`, referrers, pushes, `Basic` challenges, containerd and podman
+configuration and source packages are not covered.
+
+→ [Storage Mirror](cross-cutting/storage-mirror.md),
+[Storage Mirror §3.9](cross-cutting/storage-mirror.md#39-the-apt-adapter),
+[Storage Mirror §3.10](cross-cutting/storage-mirror.md#310-the-oci-adapter),
+[Storage Mirror §5](cross-cutting/storage-mirror.md#5-the-forwarder),
+[Storage Mirror §8](cross-cutting/storage-mirror.md#8-system-setup-mirror-setup),
 [Agent-Managed Model Runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).

@@ -23,8 +23,8 @@ install script and the entry points that may start. Under a second agent-local o
 resulting tree read-only and records a snapshot of it, natively on Linux and macOS or inside a
 WSL distro of a Windows agent through a stateless helper (the Linux agent binary); the start
 check runs off the runtime's event loop. A storage server with a mirror directory also serves
-**package indexes, Hugging Face repositories and plain file downloads** to the AI servers as a
-pull-through cache, reached through a
+**package indexes, Hugging Face repositories, plain file downloads, apt archives and OCI
+registries** to the AI servers as a pull-through cache, reached through a
 local forwarder on each AI server: the [Storage Mirror](storage-mirror.md) chapter describes it
 ([§24](#24-storage-mirror)).
 
@@ -98,7 +98,7 @@ wire and the portal hides what it cannot do. The security model as a whole is su
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-134-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-135-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -326,7 +326,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-134-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-135-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -385,7 +385,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-134-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-135-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -1509,7 +1509,7 @@ unknown state, a class outside the allowlist, a class with `ok`, no time), a pat
 absolute for its target (natively POSIX, a drive letter or UNC; in a distro POSIX only) or longer
 than 4096 bytes, a repeated job id; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-134-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-135-migrations)) wholesale. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -1766,7 +1766,7 @@ outside it (`helper.bad_path`), and computes every path inside the root from val
 
 | Command | Does |
 |---|---|
-| `version` | Answers the protocol (exactly `1` is required), the distro's platform (`linux-<arch>`) and the helper's `features` (`mirror_env`, `mirror_config`, `mirror_env_hf`; a helper that lacks one of the first two gives the storage mirror's config state `helper_outdated` and that distro no mirror environment, one that lacks `mirror_env_hf` gets the pypi names only and offers no `mirror-setup --hf`/`--no-pypi`) |
+| `version` | Answers the protocol (exactly `1` is required), the distro's platform (`linux-<arch>`) and the helper's `features` (`mirror_env`, `mirror_config`, `mirror_env_hf`, `mirror_setup_apt_oci`; a helper that lacks one of the first two gives the storage mirror's config state `helper_outdated` and that distro no mirror environment, one that lacks `mirror_env_hf` gets the pypi names only and offers no `mirror-setup --hf`/`--no-pypi`, and one that lacks `mirror_setup_apt_oci` offers no `mirror-setup --apt`/`--oci`/`--docker`; with it the binary's `mirror-setup` takes those flags and writes the version 3 state, [Storage Mirror §8](storage-mirror.md#8-system-setup-mirror-setup)) |
 | `statfs` | Total and free bytes of the root |
 | `extract`, `model-put`, `assemble` | Extract the streamed archive against the entry listing into `<root>/.staging/<job>/tree`, write a model file while hashing it, assemble the model tree |
 | `probe`, `rename` | Tell whether the final path or the staged tree exists; rename the tree onto the final path |
@@ -2033,8 +2033,8 @@ errors of the routes above. The listener's HTTP status is given where it answers
 
 ## 24. Storage mirror
 
-A storage server with `mirror_dir` set also serves package indexes, Hugging Face repositories
-and plain file downloads to the AI servers: a pull-through cache on its storage listener (`/v1/mirror/{source}/{path...}`), reached through a
+A storage server with `mirror_dir` set also serves package indexes, Hugging Face repositories,
+plain file downloads, apt archives and OCI registries to the AI servers: a pull-through cache on its storage listener (`/v1/mirror/{source}/{path...}`), reached through a
 forwarder of each AI server's agent, filled on demand or by prefill runs, configured from the
 portal's Mirror area and the mirror sections of the storage and AI server pages. It rides the
 transfer document of [§8](#8-the-transfer-document-and-reports) (sections `storage.mirror` and
@@ -2042,5 +2042,6 @@ transfer document of [§8](#8-the-transfer-document-and-reports) (sections `stor
 helper of [§20.4](#204-wsl-install-targets), and has its own NetBird family
 (`op-gw-mirror-<storage server id>`). Everything else, from keys and the forwarder to
 `mirror-setup`, the cache browser and the limits, is in [Storage Mirror](storage-mirror.md),
-[ADR-140](../09-architecture-decisions.md#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command)
-and [ADR-141](../09-architecture-decisions.md#adr-141--hugging-face-and-plain-files-join-the-storage-mirror-the-mirror-answers-hugging-face-resolve-itself-files-may-be-stored-unverified-only-through-a-descriptor-gated-core-path-and-the-cache-browser-is-a-requestresult-pair-of-the-transfer-document).
+[ADR-140](../09-architecture-decisions.md#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command),
+[ADR-141](../09-architecture-decisions.md#adr-141--hugging-face-and-plain-files-join-the-storage-mirror-the-mirror-answers-hugging-face-resolve-itself-files-may-be-stored-unverified-only-through-a-descriptor-gated-core-path-and-the-cache-browser-is-a-requestresult-pair-of-the-transfer-document)
+and [ADR-142](../09-architecture-decisions.md#adr-142--apt-and-oci-join-the-storage-mirror-apt-index-files-are-verified-against-the-stored-release-and-kept-under-their-by-hash-key-pool-files-against-a-bounded-index-of-the-held-packages-files-each-oci-source-gets-its-own-forwarder-port-from-a-gateway-assigned-offset-and-the-mirror-fetches-registry-pull-tokens-itself).

@@ -3632,7 +3632,11 @@ state is `helper_outdated` and its install scripts and specs get no mirror envir
 that also lists `mirror_env_hf` takes the Hugging Face and files variables and the `mirror-setup`
 flags `--hf` and `--no-pypi`; one without it gets the pypi variables only, for install scripts
 and runtime starts in that distro alike, and its setup row reports no flags
-([Storage Mirror §6](storage-mirror.md#6-client-configuration)).
+([Storage Mirror §6](storage-mirror.md#6-client-configuration)). A helper that lists
+`mirror_setup_apt_oci` also reports the `mirror-setup` flags `apt`, `oci` and `docker` for the
+distro's setup row (its binary writes the version 3 state), so the portal's command for that
+distro carries `--apt`, `--oci` and `--docker`; without it the row's apt, oci and Docker parts
+are neither offered nor compared ([Storage Mirror §8](storage-mirror.md#8-system-setup-mirror-setup)).
 `install-helper mirror-config` writes the marker-owned `pip.conf` and `uv.toml` under the
 running user's `$HOME` (`runtime_wsl_user`), or removes the owned ones, and answers each file's
 state plus the distro's `mirror-setup` state. A distro that only runtime specs use, with no
@@ -3689,7 +3693,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) are not counted. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-134-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-135-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -6443,7 +6447,7 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
 `rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target`,
 `runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve`,
-`mirror_client` and `mirror_cache_list`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`mirror_client`, `mirror_cache_list` and `mirror_oci_ports`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).
@@ -6500,7 +6504,8 @@ all `Since: "0.28.0"`, and `install_scripts` and `install_wsl_targets`
 ([Storage Servers §20](storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)),
 both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 ([Storage Mirror](storage-mirror.md#11-documents-reports-and-budgets)), both `Since: "0.30.0"`, and
-`mirror_cache_list` ([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)), `Since: "0.31.0"`
+`mirror_cache_list` ([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)), `Since: "0.31.0"`, and
+`mirror_oci_ports` ([Storage Mirror §5](storage-mirror.md#5-the-forwarder)), `Since: "0.32.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -6579,6 +6584,18 @@ also one downgraded after the delete was queued and restarting from its cached d
 ignores it instead of running a prefix delete
 ([Storage Mirror §3.5](storage-mirror.md#35-cache-deletes),
 [§3.8](storage-mirror.md#38-cache-listings)).
+
+The **agent's** `mirror_oci_ports` says this AI server's forwarder gives each `oci` source of its
+mirror section that carries a `port_offset` a listener of its own, on
+`mirror_client_oci_base_port` plus the offset (loopback, and the docker0 bridge with container
+access), reports the port or `mirror.port_unavailable` in the source's status row, and reads the
+client config subset of the route sources (an `apt` source's `base_url`, an `oci` source's
+`library_prefix`) for its `mirror-setup` status. It is declared with `mirror_client`, only while
+the local opt-in is on. The gateway reads it as positive evidence: it puts `port_offset` and the
+client config on the route sources only for an agent that declares it, so an older agent's
+document is unchanged, and the AI server page's `oci_routes` show port `0` and the setup commands
+carry no `--oci` without it; a flip of the feature pushes the document
+([Storage Mirror §5](storage-mirror.md#5-the-forwarder), [§11](storage-mirror.md#11-documents-reports-and-budgets)).
 
 `realtime_proxy` ([ADR-104](../09-architecture-decisions.md#adr-104--v1realtime-a-websocket-relayed-through-a-new-agent-realtimemodel-route-that-holds-the-spec-admitted-for-the-session-meters-one-usage-row-and-is-served-only-by-an-agent-that-declared-realtime_proxy)) is, like `fullduplex_proxy`, on the **agent's list
 only**: the agent gates nothing on it (the route is there or not), and the gateway reads it as positive
@@ -7559,6 +7576,23 @@ setting was added. The gateway reads a version-1 pypi descriptor as primary, ask
 that declares `mirror_cache_list` for a listing, and emits only the setup flags a target reports,
 so no upgrade order is needed; a Windows agent sends the new variables only to distros whose
 helper lists `mirror_env_hf`.
+
+**`0.31.0` → `0.32.0` (storage mirror phase 3) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `mirror_oci_ports` (§7, declared with `mirror_client`, constant
+`sinceMirrorPhase3`); the storage mirror gained the `apt` and `oci` adapters (with the `xz`
+decoder dependency), the `own_port` descriptor flag, apt and oci prefill and the internal
+endpoint's fetch records; the forwarder gained one listener per `oci` source; the transfer
+document's client route sources gained `port_offset` and a client `config` subset; the
+`mirror_client` block gained `oci_base_port` and per source `port` and `code`
+(`mirror.port_unavailable`), and its setup rows the flags `apt`, `oci` and `docker`;
+`mirror-setup` gained `--apt`, `--exclusive`, `--apt-ignore-valid-until`, `--oci` and `--docker`
+and writes a version 3 state when it records any of them; the install helper gained the
+`mirror_setup_apt_oci` feature; the configuration gained `mirror_tool_apt_get` and
+`mirror_client_oci_base_port`, both file and environment only ([Storage Mirror](storage-mirror.md)).
+With no `apt` or `oci` source in a profile nothing new is served, bound or written. The gateway
+sends port offsets and client config only to an agent declaring `mirror_oci_ports` and emits only
+the setup flags a target reports, so no upgrade order is needed; an older agent's `mirror-setup`
+refuses a version 3 state ("not a setup state of this agent") instead of restoring part of it.
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/

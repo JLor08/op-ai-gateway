@@ -3372,7 +3372,10 @@ paths:
         adapter_version per type over the storage servers' mirror capability
         blocks. primary (omitted when false) marks a type whose profile sources
         need exactly one primary; unverified (omitted when false) a type that
-        may store files without a published hash (files only). A pypi
+        may store files without a published hash (files only); own_port
+        (omitted when false) a type whose profile sources get a gateway-assigned
+        port_offset and a forwarder port of their own on the AI servers (oci
+        only). The five types are pypi, huggingface, files, apt and oci. A pypi
         descriptor of adapter version 1 reads as primary. System scope or a manager of
         at least one storage server (403 portal.principal_forbidden otherwise).
         See storage-mirror.md.
@@ -3400,7 +3403,8 @@ paths:
       summary: Create a storage mirror source
       description: >
         Body {name, type, config, redirect_hosts, variant_group, sync},
-        validated against the reported descriptor of its type. Answers 201 with
+        validated against the reported descriptor of its type (an apt base_url
+        must not hold a comma). Answers 201 with
         the source. System scope only, checked in the service: a caller without
         it gets 403 portal.principal_forbidden (a deliberate exception, see api-
         surface.md). 400 mirror.name_invalid, mirror.type_unknown,
@@ -3422,7 +3426,11 @@ paths:
       description: >
         Body as for the create; answers 200 with the source. System scope only
         (403 portal.principal_forbidden). 404 mirror.not_found, 400 and 409 as
-        for the create.
+        for the create; 400 mirror.profile_conflict (naming the profile) when
+        a profile holding the source would break a profile rule, or the type
+        changes between one with own_port and one without. The profiles'
+        port offsets are rewritten after the source: a failure there is a
+        partial write.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -3452,7 +3460,7 @@ paths:
       summary: List storage mirror profiles
       description: >
         Answers {"data": [profile]}, a profile being {id, name, target, sources
-        [{source_id, name, type, primary}], prefill [{type, spec}],
+        [{source_id, name, type, primary, port_offset}], prefill [{type, spec}],
         assigned_servers [{server_id, name}], created_at, updated_at}. System
         scope or a manager of at least one storage server.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
@@ -3474,8 +3482,18 @@ paths:
         comma); a files
         spec {url, sha256} (an absolute https URL of at most 2048 bytes without
         userinfo, query or fragment, below the base_url of one of the
-        profile's files sources; sha256 optional, 64 hex digits). JSON specs
-        are stored as canonical compact JSON. Answers 201 with the profile. System scope only (403
+        profile's files sources; sha256 optional, 64 hex digits); an apt spec
+        a package name, optionally =version, of at most 200 bytes; an oci spec
+        an image reference [registry/]name[:tag|@sha256:digest] whose registry
+        one of the profile's oci sources covers (Docker Hub's spellings need a
+        source with library_prefix true, any other registry a source whose
+        base_url host equals it). JSON specs
+        are stored as canonical compact JSON. A request carries no
+        port_offset: the gateway assigns one to each source of a type with
+        own_port (kept across writes, the lowest free offset for a new one).
+        At most 16 apt and 16 oci sources, and at most one oci source with
+        library_prefix true, per profile (400 mirror.profile_conflict).
+        Answers 201 with the profile. System scope only (403
         portal.principal_forbidden). 400 mirror.name_invalid,
         mirror.config_invalid (also an unknown source), mirror.profile_conflict,
         mirror.profile_primary, mirror.profile_target_invalid; 409
@@ -3688,9 +3706,16 @@ paths:
       description: >
         Answers {server_id, profile_id, profile_name, container_access,
         key_created_at, declared, client (the agent's mirror_client block),
-        setup_commands [{target, command}], no_network_path}. The client block
-        carries container_env, the environment a container passes (with
-        container access). Server view right. 404 server.not_found.
+        setup_commands [{target, command, apt_toggles, docker_restart}],
+        no_network_path, oci_routes [{source, port, registry, docker_hub}]}.
+        The client block carries container_env, the environment a container
+        passes (with container access), oci_base_port, and per source its own
+        port and code (mirror.port_unavailable). apt_toggles is true when the
+        command carries --apt (the portal offers --exclusive and
+        --apt-ignore-valid-until), docker_restart when it carries --docker. An
+        oci route's port is 0 without an agent declaring mirror_oci_ports or
+        when the port is unusable (outside 1024..65535, the client port, or
+        an earlier source's). Server view right. 404 server.not_found.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -6533,7 +6558,10 @@ paths:
         source's config),
         and a server that declared mirror_client gets mirror
         {read_key, container_access, sources [{name, type, primary, endpoints
-        [{server_id, host, port, tls, server_name}]}]}; see storage-mirror.md.
+        [{server_id, host, port, tls, server_name}], port_offset, config}]}
+        (port_offset and the client config subset, base_url of an apt source
+        and library_prefix "true" of an oci source, only to a server that
+        declared mirror_oci_ports); see storage-mirror.md.
       security: [{ agentToken: [] }]
       parameters:
         - { name: If-None-Match, in: header, required: false, schema: { type: string } }

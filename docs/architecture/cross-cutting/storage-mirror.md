@@ -1,22 +1,25 @@
 # Storage Mirror: Pull-Through Package and File Cache, Forwarder, Prefill and System Setup
 
 A storage server with a mirror directory also serves **package indexes, Hugging Face
-repositories and plain file downloads** to the AI servers: a pull-through cache inside the
+repositories, plain file downloads, apt archives and OCI registries** to the AI servers: a pull-through cache inside the
 storage agent that fetches from the upstream on a miss (while it may go online), verifies every
 file against the hash the upstream publishes, keeps it, and serves it from then on also when the
 internet is gone. AI servers reach it through a **forwarder** of their own agent on `127.0.0.1`,
-so `pip`, `uv`, `huggingface_hub`, install scripts and runtime children use the mirror without
-knowing where the storage servers are; the agent writes the user-level pip and uv configuration
-for it, and a one-time `sudo` command (`mirror-setup`) points the system-wide tools at it. An
+so `pip`, `uv`, `huggingface_hub`, `apt-get`, `docker`, install scripts and runtime children use
+the mirror without knowing where the storage servers are (each OCI source on a forwarder port of
+its own); the agent writes the user-level pip and uv configuration for it, and a one-time `sudo`
+command (`mirror-setup`) points the system-wide tools, apt and the Docker daemon at it. An
 administrator defines **sources** (an upstream of a source type) and **profiles** (the sources an
 AI server uses, their order and a prefill list); a **prefill run** resolves the list once and
 fills every storage server serving the profile's sources, so an AI server can install offline
 what was prefetched for it. A storage server's viewers can **browse its cache**, and its managers
 delete single entries or everything below a prefix.
 
-Three source types ship: `pypi` (a PEP 503/691 simple index, [§3.2](#32-source-types-and-the-pypi-adapter)),
-`huggingface` (the Hugging Face Hub as `huggingface_hub` uses it, [§3.6](#36-the-huggingface-adapter))
-and `files` (plain files below a base URL, such as GitHub release assets, [§3.7](#37-the-files-adapter)).
+Five source types ship: `pypi` (a PEP 503/691 simple index, [§3.2](#32-source-types-and-the-pypi-adapter)),
+`huggingface` (the Hugging Face Hub as `huggingface_hub` uses it, [§3.6](#36-the-huggingface-adapter)),
+`files` (plain files below a base URL, such as GitHub release assets, [§3.7](#37-the-files-adapter)),
+`apt` (a Debian or Ubuntu archive as `apt-get` uses it, [§3.9](#39-the-apt-adapter)) and `oci`
+(an OCI registry for image pulls, [§3.10](#310-the-oci-adapter)).
 What the mirror does not do is listed in [§14](#14-limits). The storage server, its listener,
 roles, rights and the transfer document are described in [Storage Servers](storage-servers.md);
 this chapter builds on them.
@@ -28,7 +31,12 @@ one-time manual `sudo` command) and
 [ADR-141](../09-architecture-decisions.md#adr-141--hugging-face-and-plain-files-join-the-storage-mirror-the-mirror-answers-hugging-face-resolve-itself-files-may-be-stored-unverified-only-through-a-descriptor-gated-core-path-and-the-cache-browser-is-a-requestresult-pair-of-the-transfer-document)
 (Hugging Face and plain files: the mirror answers Hugging Face `resolve` itself, files may be
 stored unverified only through a descriptor-gated core path, and the cache browser is a
-request/result pair of the transfer document). They build on
+request/result pair of the transfer document) and
+[ADR-142](../09-architecture-decisions.md#adr-142--apt-and-oci-join-the-storage-mirror-apt-index-files-are-verified-against-the-stored-release-and-kept-under-their-by-hash-key-pool-files-against-a-bounded-index-of-the-held-packages-files-each-oci-source-gets-its-own-forwarder-port-from-a-gateway-assigned-offset-and-the-mirror-fetches-registry-pull-tokens-itself)
+(apt and OCI: apt index files are verified against the stored release and kept under their
+by-hash key, pool files against a bounded index of the held `Packages` files; each OCI source gets
+its own forwarder port from a gateway-assigned offset, and the mirror fetches registry pull tokens
+itself). They build on
 [ADR-133](../09-architecture-decisions.md#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)
 (desired-state documents, results reported upward) and
 [ADR-136](../09-architecture-decisions.md#adr-136--storage-copy-reachability-is-a-gateway-managed-netbird-family-with-a-24-h-linger)
@@ -49,7 +57,8 @@ The design treats these as failures even if everything else works:
   is stored **marked unverified** unless a prefill entry names its SHA-256 ([§3.7](#37-the-files-adapter));
 - signed metadata changed on its way to a client, or a rewritten unsigned page that lost a hash;
 - a client sent away from the mirror: a Hugging Face client redirected to a CDN or handed a Xet
-  content address it would download from directly ([§3.6](#36-the-huggingface-adapter));
+  content address it would download from directly ([§3.6](#36-the-huggingface-adapter)), or a
+  registry client redirected to a blob CDN or handed a token challenge ([§3.10](#310-the-oci-adapter));
 - the storage server acting as an **open proxy**: fetching from a host that is neither the
   source's base host nor one of its listed redirect hosts, or for anyone without a key;
 - the gateway alone making a storage server go online, or making an AI server run a forwarder
@@ -66,6 +75,8 @@ The design treats these as failures even if everything else works:
 | How a Hugging Face download stays on the mirror | **The mirror answers `resolve` itself** with the file and the headers `huggingface_hub` reads, following the hub's redirects to its CDN on its own ([§3.6](#36-the-huggingface-adapter)) | Passing the CDN redirect to the client: the client would leave the mirror and fail offline |
 | How files without a published hash are handled | **Stored marked unverified**, only for a type whose descriptor sets `unverified`, through a separate cache entry point; a prefill entry's SHA-256 verifies them ([§3.7](#37-the-files-adapter)) | Refusing every unhashed file: GitHub releases and similar downloads could not be mirrored at all |
 | How the cache is browsed | **A list request in the transfer document and its result in the report**, held in gateway memory and polled by the portal ([§3.8](#38-cache-listings), [§12](#12-rights-and-the-portal)) | A new WebSocket frame pair: a second channel; the gateway reading the storage listener: it is not on the data path and has no key for it |
+| How apt index files are checked and kept | **Against the stored release, under their by-hash key**; a pool file against a bounded in-memory index of the held `Packages` files ([§3.9](#39-the-apt-adapter)) | Keying index files by path: the path changes content with every release; a rebuilt global pool map: unbounded memory and a rebuild after every restart |
+| How a registry client reaches an OCI source | **A forwarder port of its own per OCI source** (the agent's base port plus a gateway-assigned offset, [§5](#5-the-forwarder)), and the mirror fetches the registry's pull tokens itself ([§3.10](#310-the-oci-adapter)) | One port with a path prefix: a registry client addresses a host and port, and Docker's `registry-mirrors` takes only a root URL; passing tokens or CDN redirects to clients: they would leave the mirror and fail offline |
 | How system tools are pointed at it | **A one-time manual `sudo` command** that the portal prints ([§8](#8-system-setup-mirror-setup)) | The agent writing `/etc`: the agent must not run as root ([ADR-139](../09-architecture-decisions.md#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper)); a privileged helper doing it on the gateway's word: the gateway would then write system files |
 | How work reaches agents | **Sections of the existing transfer document** and parts of its report ([§11](#11-documents-reports-and-budgets)) | A second document and frame: a second delivery and acknowledgement path for the same agents |
 
@@ -76,19 +87,21 @@ agent that does not declare them is delivered nothing, and the portal hides what
 
 - **Gateway** (`portal/service_mirror*.go`): sources, profiles, per-storage-server settings,
   per-AI-server assignment and keys, prefill runs, fills, cache deletes and cache listings, the
-  documents, the NetBird family `op-gw-mirror-<storage server id>`. Persisted by migrations 133
-  and 134 ([data model](../reference/data-model.md#storage-mirror)); cache listings live in
-  memory only.
+  documents, the NetBird family `op-gw-mirror-<storage server id>`, the port offsets of the
+  profiles' OCI sources. Persisted by migrations 133 to 135
+  ([data model](../reference/data-model.md#storage-mirror)); cache listings live in memory only.
 - **Storage agent** (`server-agent/internal/mirror/...`): the store, the upstream fetcher, the
-  `pypi`, `huggingface` and `files` adapters, the `/v1/mirror/` routes on the storage listener,
-  the prefill runner, fills, cache deletes and cache listings. Active while `mirror_dir` is set;
+  `pypi`, `huggingface`, `files`, `apt` and `oci` adapters, the `/v1/mirror/` routes on the
+  storage listener, the prefill runner (with `uv` and `apt-get`), fills, cache deletes and cache
+  listings. Active while `mirror_dir` is set;
   it then declares `mirror_serve` and `mirror_cache_list`.
-- **AI server agent** (`server-agent/internal/mirror/forward`, `.../clientcfg`): the forwarder,
-  the user-level pip and uv files, the environment for install scripts and runtime children, the
-  WSL distros' files through the install helper. Active while `mirror_client` is on; it then
-  declares `mirror_client`.
+- **AI server agent** (`server-agent/internal/mirror/forward`, `.../clientcfg`): the forwarder
+  and its per-source OCI listeners, the user-level pip and uv files, the environment for install
+  scripts and runtime children, the WSL distros' files through the install helper. Active while
+  `mirror_client` is on; it then declares `mirror_client` and `mirror_oci_ports`.
 - **`mirror-setup`**, a subcommand of the agent binary that an operator runs once with `sudo`
-  on a Linux AI server ([§8](#8-system-setup-mirror-setup)).
+  on a Linux AI server: the system-wide pip, uv and Hugging Face settings, apt's sources and the
+  Docker daemon's `daemon.json` ([§8](#8-system-setup-mirror-setup)).
 - **Portal**: the Mirror area (sources, profiles with structured prefill editors, prefill runs),
   the mirror settings and the cache browser of a storage server, and the mirror status of an AI
   server ([§12](#12-rights-and-the-portal)).
@@ -114,9 +127,12 @@ Two agent settings are local opt-ins that nothing the gateway sends can turn on
 `mirror_dir` (the store; it needs a storage directory and must not overlap a storage or install
 directory) is what makes a storage server a mirror server at all. The other settings are
 `mirror_max_bytes` (a local size cap; the smaller of it and the portal's cap applies, `0` means
-none), `mirror_tool_uv` (the absolute `uv` path pypi prefill uses; the `huggingface` and `files`
-types need no tool) and `mirror_client_port` (the forwarder's port, default `7480`,
-`1024`..`65535`).
+none), `mirror_tool_uv` (the absolute `uv` path pypi prefill uses), `mirror_tool_apt_get` (the
+absolute `apt-get` path apt prefill uses; it counts only on a Debian-family storage server, whose
+`/etc/os-release` names `debian` in `ID` or `ID_LIKE`; the `huggingface`, `files` and `oci` types
+need no tool), `mirror_client_port` (the forwarder's port, default `7480`, `1024`..`65535`) and
+`mirror_client_oci_base_port` (the first port of the per-source OCI listeners, default `7481`,
+`1024`..`65535`, [§5](#5-the-forwarder)).
 
 ## 3. The storage side
 
@@ -131,7 +147,8 @@ The storage listener ([Storage Servers §9](storage-servers.md#9-the-storage-lis
 2. a source the server does not serve: `404 mirror.source_unknown`;
 3. a key whose scope does not include the source: `403 mirror.source_forbidden`.
 
-The source's adapter then answers. A `storage` key that sends `X-OP-Mirror-Origin: prefill`
+The source's adapter then answers (an `oci` source's registry API lies below
+`/v1/mirror/<source>/v2/`). A `storage` key that sends `X-OP-Mirror-Origin: prefill`
 records what it fetches as prefill ([§3.4](#34-store-and-retention)); any other read is
 on-demand. Two more request headers are read by the adapters: `X-OP-Mirror-Base` (the
 client-visible base URL of the source, which the forwarder and the internal prefill endpoint set,
@@ -142,19 +159,24 @@ client-visible base URL of the source, which the forwarder and the internal pref
 
 A source type is an **adapter** in the agent. Each reports a descriptor in the storage agent's
 `mirror` capability block: `type`, `adapter_version`, the prefill `tool` (empty for a type that
-needs none), its `config_fields`, `target_fields` and `presets`, and two flags: **`primary`** (a
+needs none), its `config_fields`, `target_fields` and `presets`, and three flags: **`primary`** (a
 profile holding sources of the type names exactly one of them primary, the source a target's
-setup points at) and **`unverified`** (the type may store artifacts without a published hash;
-only `files` sets it). The gateway's type list (`GET /api/portal/mirror/types`) is the union over
+setup points at), **`unverified`** (the type may store artifacts without a published hash;
+only `files` sets it) and **`own_port`** (a profile's sources of the type get a gateway-assigned
+port offset and a forwarder listener of their own on the AI servers, because a client of the type
+addresses a host and port, not a path prefix; only `oci` sets it, [§5](#5-the-forwarder),
+[§11](#11-documents-reports-and-budgets)). The gateway's type list (`GET /api/portal/mirror/types`) is the union over
 the storage servers, the highest `adapter_version` per type, and a source's config is validated
 against it; a stored source whose config no longer validates is not served. A `pypi` descriptor
 of adapter version 1 (from a 0.30.0 agent, which predates the flag) is read as `primary`.
 
-| Type | Adapter version | Tool | Base URL field | `primary` | `unverified` | Presets |
-|---|---|---|---|---|---|---|
-| `pypi` | 2 | `uv` | `index_url` | yes | no | `pypi`, `pytorch-cu126`, `pytorch-cu128`, `pytorch-cpu` |
-| `huggingface` | 1 | none | `endpoint` | yes | no | `hf` ([§3.6](#36-the-huggingface-adapter)) |
-| `files` | 1 | none | `base_url` (plus `mutable_paths`) | yes | yes | `github` ([§3.7](#37-the-files-adapter)) |
+| Type | Adapter version | Tool | Base URL field | `primary` | `unverified` | `own_port` | Presets |
+|---|---|---|---|---|---|---|---|
+| `pypi` | 2 | `uv` | `index_url` | yes | no | no | `pypi`, `pytorch-cu126`, `pytorch-cu128`, `pytorch-cpu` |
+| `huggingface` | 1 | none | `endpoint` | yes | no | no | `hf` ([§3.6](#36-the-huggingface-adapter)) |
+| `files` | 1 | none | `base_url` (plus `mutable_paths`) | yes | yes | no | `github` ([§3.7](#37-the-files-adapter)) |
+| `apt` | 1 | `apt-get` | `base_url` (plus `suite_suffixes`, `components`) | no | no | no | `ubuntu`, `ubuntu-security`, `debian`, `debian-security` ([§3.9](#39-the-apt-adapter)) |
+| `oci` | 1 | none | `base_url` (plus `auth_host`, `library_prefix`) | no | no | yes | `dockerhub`, `ghcr`, `nvcr` ([§3.10](#310-the-oci-adapter)) |
 
 The `pypi` adapter serves the PEP 503 and PEP 691 simple API below `/<source>/`:
 
@@ -172,13 +194,18 @@ the page. Offline, the last good copy of a page is served whatever its age. Pres
 `pytorch-cu128`, `pytorch-cpu` (`https://download.pytorch.org/whl/<variant>`, redirect host
 `download.pytorch.org`, variant group `pytorch`). A profile's target has `platform`
 (`linux-x86_64` or `linux-aarch64`), `python_version` (`3.N`) and `manylinux` (`2_17` to `2_40`,
-default `2_28`); the `huggingface` and `files` types have no target fields.
+default `2_28`); `apt` adds `codename` and `arch` ([§3.9](#39-the-apt-adapter)) and `oci` adds
+`oci_platform` ([§3.10](#310-the-oci-adapter)), named apart from pypi's `platform` because the
+gateway checks a field name against every type of a profile; the `huggingface` and `files` types
+have no target fields.
 
 **Signed metadata is never rewritten.** An adapter passes signed metadata to the client byte
 for byte; only unsigned pages are rewritten, and a rewrite keeps every hash. The pypi indexes
 publish no signed metadata, so the rule applies to the index root (stored as fetched) and the
 metadata files (served as published); the project pages are unsigned and rewritten. The Hugging
 Face tree pages are unsigned too; their rewrite drops only `xetHash` ([§3.6](#36-the-huggingface-adapter)).
+The apt release files (`InRelease`, `Release`, `Release.gpg`) and OCI manifests are passed
+through unchanged and never rewritten ([§3.9](#39-the-apt-adapter), [§3.10](#310-the-oci-adapter)).
 
 ### 3.3 The upstream fetcher: no open proxy
 
@@ -193,6 +220,9 @@ Face tree pages are unsigned too; their rewrite drops only `xetHash` ([§3.6](#3
   to a regional CDN host below `hf.co`, so a fixed list would break downloads by region.
 - A source's `credential_env` names an environment variable of the storage agent; its value is
   read per request and sent as `Authorization` to the base host only, never to a redirect host.
+  The one exception is `oci`: its value (`user:token`) goes as `Basic` to the registry's token
+  realm only, the base host or the source's `auth_host`, and the registry itself gets only the
+  pull token ([§3.10](#310-the-oci-adapter)).
   The gateway stores only the name, and shows it only to the storage server's managers. The name
   must start with **`OP_MIRROR_CRED_`**: the gateway chooses the variable and the base URL, so
   without a namespace a gateway administrator could make the agent send its own secrets
@@ -214,6 +244,10 @@ Face tree pages are unsigned too; their rewrite drops only `xetHash` ([§3.6](#3
 | `huggingface` | An LFS file | The SHA-256 in `lfs.oid` of its entry in the tree page of its directory at the commit, and its size |
 | `huggingface` | Any other file | The git blob id in `oid` of that entry (SHA-1 over `blob <size>\0` and the bytes) and its size |
 | `files` | Any file | The `sha256` of a prefill entry naming it; else nothing: it is stored and served **marked unverified** ([§3.7](#37-the-files-adapter)) |
+| `apt` | An index file below `dists/<suite>/` (`Packages`, `Translation`, …) | The SHA-256 the suite's stored release (`InRelease` or `Release`) lists for it ([§3.9](#39-the-apt-adapter)) |
+| `apt` | A package file below `pool/` (`.deb`, `.udeb`, `.ddeb`) | The SHA-256 a held `Packages` file of the source lists for it |
+| `oci` | A manifest by digest, a blob | Its `sha256` digest ([§3.10](#310-the-oci-adapter)) |
+| `oci` | A tag manifest | The registry's `Docker-Content-Digest` when it sends one; stored with its own SHA-256, the digest it is served with and the key of its digest copy |
 
 Adapter failures answer with a code:
 
@@ -224,10 +258,10 @@ Adapter failures answer with a code:
 | Hash mismatch | `502 mirror.integrity_failed`, or the connection is aborted once bytes were sent |
 | Quota reached under `keep` | `507 mirror.space_exhausted` |
 | Upstream unreachable or `5xx` | `502 mirror.upstream_failed` |
-| A malformed path or query (`huggingface`, `files`) | `400 mirror.bad_request` |
+| A malformed path or query (`huggingface`, `files`, `apt`) | `400 mirror.bad_request` (for `oci` the OCI errors of [§3.10](#310-the-oci-adapter)) |
 | A `files` path that names a moving pointer | `409 mirror.mutable_path` |
 | Anything else | `500 mirror.io_failed` |
-| A miss while effective internet is off | `404` with `X-OP-Mirror: miss-offline` (pypi's own `404`; for Hugging Face without `X-Error-Code`) |
+| A miss while effective internet is off | `404` with `X-OP-Mirror: miss-offline` (pypi's own `404`; for Hugging Face without `X-Error-Code`; for `oci` an OCI error body) |
 
 ### 3.4 Store and retention
 
@@ -442,7 +476,161 @@ gateway.
 
 The key layouts a prefix names: `simple/<project>/` and `files/<project>/` for `pypi`;
 `api/<kind>/<repo>…` (revision documents, tree pages with their query) and
-`[datasets/]<repo>/resolve/<commit>/<path>` for `huggingface`; the decoded path for `files`.
+`[datasets/]<repo>/resolve/<commit>/<path>` for `huggingface`; the decoded path for `files`;
+`dists/<suite>/` (the release files, and index files under
+`dists/<suite>/[<dir>/]by-hash/SHA256/<hex>`) and `pool/` for `apt`; `v2/<name>/manifests/<tag or
+digest>` and `v2/<name>/blobs/<digest>` for `oci` (`<name>` as the registry names it, Docker Hub's
+official images with `library/`).
+
+### 3.9 The apt adapter
+
+The `apt` adapter serves a Debian or Ubuntu archive as `apt-get` uses it. Its config: `base_url`
+(the archive root; a missing trailing `/` is added, and the gateway refuses a comma in it, since
+the setup command joins `NAME=URL` pairs with commas, [§8](#8-system-setup-mirror-setup)),
+`suite_suffixes` (optional: comma-separated suffixes of the suites per codename, each `-` and a
+lower-case word that may hold inner hyphens (the suite `bookworm-proposed-updates`), an empty entry standing
+for the codename itself; absent means the codename only) and `components` (required,
+comma-separated). A decoded request path is at most 1024 bytes of segments of `[A-Za-z0-9._+~-]`
+without an empty, `.` or `..` segment, and carries no query; anything else is
+`400 mirror.bad_request`. Its routes below `/<source>/`:
+
+| Route | Behaviour |
+|---|---|
+| `dists/<suite>/InRelease` | Passed through byte for byte; fresh for 5 min, then refreshed; offline, or when the refresh fails, the stored copy whatever its age |
+| `dists/<suite>/Release`, `dists/<suite>/Release.gpg` | The same, **refreshed as a pair**: a request for either refreshes `Release` first, then `Release.gpg`, and a stored signature fetched no later than its `Release` is refreshed whatever its age, so a renewed `Release` never goes out with an older signature |
+| `dists/<suite>/<path>` | An index file the suite's release lists in its `SHA256` section, served from its by-hash key (below) and checked against the listed hash. A path the release does not list (an architecture or component the client added, `Contents-*` of a release without them, `Packages.zst`) is a plain `404` without an upstream request, and nothing is stored |
+| `dists/<suite>/[<dir>/]by-hash/SHA256/<hex>` | The same content, when the suite's release lists a file of `<dir>` with that hash; any other hash is a plain `404` without an upstream request |
+| `pool/…/<file>.deb` (also `.udeb`, `.ddeb`) | A package file a held `Packages` file lists (below), checked against its SHA-256 |
+| Anything else | A plain `404` |
+
+**The suite's release.** Index lookups read the suite's stored release **without refreshing
+it**: of a stored `InRelease` and `Release` the one fetched last (`InRelease` on a tie); only when
+neither is stored is one fetched (`InRelease`, then `Release`). `apt-get update` fetches the
+release first, so one update has its index files checked against the release it just received.
+The release is parsed for its `Acquire-By-Hash` flag and its `SHA256` section, with a cleartext
+signature stripped, never verified; a release that does not parse is kept as one listing nothing.
+
+**Index files under their by-hash key.** A listed index file `P` is stored as the artifact
+`dists/<suite>/<dir of P>/by-hash/SHA256/<hex listed for P>`, fetched from the upstream by-hash URL
+when the release says `Acquire-By-Hash: yes`, else from `P` (also for a by-hash request: an archive
+without the flag need not publish a by-hash tree, while the listed path is what the release vouches
+for). `P` changes content with every release; a by-hash key never does, so the artifact rule holds
+and modern apt's by-hash requests hit the same entry. Every such answer names its store key in
+**`X-OP-Mirror-Key`**, which the internal prefill endpoint records ([§9](#9-prefill)).
+
+**The pool index.** A pool lookup walks the suites the source holds a release of (a list per
+source, reused for 1 min and renewed at once when the adapter stores a release of a suite it lacks;
+at most 256 suites), for each its fresher release, and for each binary `Packages` group that
+release lists (`<component>/binary-<arch>/` and `<component>/debian-installer/binary-<arch>/`) the
+first variant whose by-hash entry is stored, in the order `Packages.xz`, `Packages.gz`, `Packages`,
+`Packages.bz2`. Such a file is parsed on first use (xz, gzip, bzip2 or plain; each stanza's
+`Filename`, `SHA256` and `Size`, a stanza missing one skipped; a line over 1 MiB or more than
+512 MiB decompressed fails the file, which is then kept as an empty index) and kept in memory by
+the stored entry's SHA-256: **at most 500 000 stanzas over all apt sources**, the least recently
+used file first out and parsed again when needed; parses run one at a time, so concurrent lookups
+of one file parse it once. A `Packages` file served from its complete stored entry is parsed right
+away. The size the stanza states is implied by the SHA-256 and not checked apart.
+
+**Not listed, and cannot judge.** A pool path no held `Packages` file lists is a plain `404`
+without an upstream request. When the source holds **no** `Packages` file at all, the mirror
+cannot judge (the client's update may have gone to another storage server), and the `404` also
+carries `X-OP-Mirror: miss-offline`, so the forwarder tries the next server. An upstream `404` or
+`410` is a plain native `404` without that header.
+
+**No signature check.** The mirror never verifies an apt signature: the release files reach
+`apt-get` unchanged, and the client checks them against its own keyring (the entry's `Signed-By`);
+every other file is bound to that release by hash, an index file directly and a package file
+through a listed `Packages` file. `Valid-Until` stays the client's check as well
+([§8](#8-system-setup-mirror-setup), [§13](#13-netbird-and-the-trust-model)).
+
+**Target fields** (prefill only, [§9](#9-prefill)): `codename` (required, `[a-z][a-z0-9-]{1,31}`)
+and `arch` (`amd64`, the default, `arm64`, `armhf`, `i386`, `ppc64el`, `riscv64` or `s390x`).
+
+**Presets** (none has a redirect host): `ubuntu` (`https://archive.ubuntu.com/ubuntu/`, suffixes
+`,-updates,-backports`, components `main,restricted,universe,multiverse`), `ubuntu-security`
+(`https://security.ubuntu.com/ubuntu/`, `-security`, the same components), `debian`
+(`https://deb.debian.org/debian/`, `,-updates`, `main,contrib,non-free,non-free-firmware`) and
+`debian-security` (`https://security.debian.org/debian-security/`, `-security`, the same
+components). Ubuntu's ports archive for other architectures is no preset ([§14](#14-limits)).
+
+### 3.10 The oci adapter
+
+The `oci` adapter is a read-only registry for image pulls (`docker`, containerd, podman). A
+client reaches it at the root `/v2/` of the source's own forwarder port ([§5](#5-the-forwarder));
+on the storage listener its paths lie below `/v1/mirror/<source>/v2/`. Its config: `base_url` (the
+registry), `auth_host` (optional: the host of the token realm when it is not the base host) and
+`library_prefix` (`true` maps a one-component name to `library/<name>`, Docker Hub's official
+images; default `false`, at most one such source per profile). Every answer carries
+`Docker-Distribution-API-Version: registry/2.0`.
+
+| Route | Behaviour |
+|---|---|
+| `v2/` | `200 {}`, the API check; never a challenge |
+| `v2/<name>/manifests/<tag>` | The tag's manifest: the stored copy while younger than 10 min, else refreshed; when the refresh fails (offline, or any upstream or token failure) the stored copy whatever its age, else the error. A fetched manifest is stored unchanged with its media type and **also under its digest**, so a pull by digest is a hit |
+| `v2/<name>/manifests/sha256:<hex>` | A manifest by digest, verified against the digest; stored as an artifact |
+| `v2/<name>/blobs/sha256:<hex>` | A blob (an image config or layer), verified against its digest; a `HEAD` of a blob that is not stored starts its download ([§3.4](#34-store-and-retention)) |
+| Anything else (`tags/list`, `_catalog`, referrers, uploads) | `404 UNSUPPORTED`; a method other than `GET` and `HEAD` is `405 UNSUPPORTED` |
+
+A name follows the distribution grammar (at most 255 bytes, else `400 NAME_INVALID`), a tag
+`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}` (`TAG_INVALID`), and the only digest taken is `sha256` in
+lower-case hex (`DIGEST_INVALID`). A manifest the registry answers must be one of the four
+manifest media types (OCI index and image manifest, Docker manifest list and image manifest v2),
+at most 4 MiB, and match the registry's `Docker-Content-Digest` when it sends one; another type or
+a larger body is `502 mirror.upstream_failed` and not stored, a digest mismatch
+`502 mirror.integrity_failed`. A stored copy that breaks the type or size bound is removed, so the
+next request fetches it again.
+
+**`Accept`.** The mirror asks the registry with all four manifest types, and serves a stored
+manifest only when the client's `Accept` allows its type: no `Accept` at all, `*/*`, `<type>/*` or
+the type itself, each media range taken without its parameters (`q=` included); otherwise
+`404 MANIFEST_UNKNOWN`. A manifest is answered with its stored type, `Docker-Content-Digest` and
+`Content-Length`.
+
+**Pull tokens.** The mirror fetches the registry's pull tokens itself; a client never sees a
+challenge (no `WWW-Authenticate` is sent) or a redirect (the adapter never answers with a
+`Location`; a registry's blob redirect to its CDN is followed by the fetcher within the
+allowlist). A registry `401` with a `Bearer` challenge makes the mirror request a token from the
+challenge's realm, with its `service` and the scope `repository:<name>:pull` (the challenge's own
+scope is ignored: ghcr names a foreign one on `/v2/`), and repeat the request once with it. **The
+realm rule:** the realm must be `https` without userinfo or fragment, and its host and port (a
+default `:443` dropped) must equal the source's base host or its `auth_host`; a redirect host is
+never a realm. Any other realm is `502 mirror.host_not_allowed`: nothing is requested, the
+credential is not read, and the refusal is logged once per source and realm host. The realm request
+follows no redirect; its answer is at most 64 KiB, and its token (`token`, else `access_token`) 1
+to 8192 printable ASCII bytes. A realm answering `401` or `403` gives the client
+`401 UNAUTHORIZED`. Concurrent fetches for one source and repository share one request (bounded at
+60 s). A token is cached per source and repository until its issue time plus `min(expires_in,
+3600 s)` less 10 s (an absent `expires_in` or one under 60 s counts as 60 s), at most 1024 tokens,
+the soonest-expiring evicted first. A learned challenge is kept per source, so a later request for
+another repository fetches its token before it asks. A `Basic` challenge is not supported
+(`401 UNAUTHORIZED`).
+
+**The credential.** A source's `credential_env` value, `user:token`, is sent as
+`Authorization: Basic` **to the token realm only**; a value without `:` sends nothing and warns
+once per variable. Requests to the registry carry only the pull token, requests to a redirect host
+nothing.
+
+**OCI errors.** Every error answer is the registry error body
+`{"errors":[{"code", "message", "detail":{"mirror_code"}}]}` with a fixed message per code, never
+the registry's text. A registry `401` is `401 UNAUTHORIZED`, a `403` `403 DENIED`, a `404`
+`404 MANIFEST_UNKNOWN` or `404 BLOB_UNKNOWN` by route (never `NAME_UNKNOWN`: the registry's body is
+never read). A miss while effective internet is off is that route's `404` code with
+`X-OP-Mirror: miss-offline` and `detail.mirror_code` `mirror.miss_offline`. Every other failure
+answers the status of its mirror code ([§3.3](#33-the-upstream-fetcher-no-open-proxy)) with
+`UNKNOWN` and the code in `detail.mirror_code`, the field a prefill run reads; the same applies to
+a `401`, `403` or `404` from a redirect host, which is not the registry's own answer.
+
+**Target field** (prefill only, [§9](#9-prefill)): `oci_platform`, `os/architecture[/variant]`
+(`[a-z0-9]+/[a-z0-9_]+(/[a-z0-9]+)?`, default `linux/amd64`).
+
+**Presets**, with the blob redirect hosts observed for each registry: `dockerhub`
+(`https://registry-1.docker.io`, `auth_host` `auth.docker.io`, `library_prefix` `true`, redirect
+hosts `production.cloudfront.docker.com` and
+`docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com`, the latter listed
+by Docker for its CDN and included so a CDN switch does not break pulls), `ghcr` (`https://ghcr.io`,
+`auth_host` `ghcr.io`, redirect host `pkg-containers.githubusercontent.com`) and `nvcr`
+(`https://nvcr.io`, `auth_host` `nvcr.io`, redirect host `layers.nvcr.io`). No preset needs a
+wildcard.
 
 ## 4. Keys and scopes
 
@@ -490,8 +678,28 @@ and a `Location` under `/v1/mirror/` is rewritten back to the forwarder's path.
   else `502 mirror.upstream_failed`.
 - **Status** per source in the `mirror_client` block: `ok` (the first endpoint is not backed
   off), `degraded` (a later endpoint is the first healthy one), `down` (none healthy, or no
-  endpoint). A source the gateway sends with `endpoints: []` has no network path at all and is
-  down; the portal shows `mirror.no_network_path` for it.
+  endpoint, or an OCI port that cannot serve, below). A source the gateway sends with
+  `endpoints: []` has no network path at all and is down; the portal shows
+  `mirror.no_network_path` for it.
+
+**OCI ports.** A registry client addresses a host and port, not a path prefix, so an agent that
+declares `mirror_oci_ports` gives every `oci` source of its document that carries a
+`port_offset` ([§11](#11-documents-reports-and-budgets)) a listener of its own on
+`mirror_client_oci_base_port` (default `7481`) plus the offset: on `127.0.0.1`, and with container
+access also on the `docker0` address with the same peer filter. It serves only `/v2` and the paths
+below it (a `.`, `..` or empty inner segment is refused), forwarding `/v2/<rest>` to
+`/v1/mirror/<source>/v2/<rest>` with the same `Host` rule, methods, headers, failover, key handling
+and status bookkeeping as the main port; anything else is `404 mirror.source_unknown`. **A port is
+usable** when it lies within `1024`..`65535`, is not `mirror_client_port` and is not an earlier
+source's of the document (in document order). A source whose port breaks that rule, or whose
+loopback listener could not be bound (the bind is retried every 30 s), is `down` with
+`code: mirror.port_unavailable`; otherwise its status row carries its `port`. The block also
+reports `oci_base_port`. A base port equal to `mirror_client_port` is not a startup error (an agent
+that uses no OCI source must not fail on it); the source that lands on the client port is down.
+The listeners speak plain HTTP: Docker treats a registry on `127.0.0.0/8` as insecure by default,
+and a container that pulls through the `docker0` address needs that address in
+`insecure-registries` ([§8](#8-system-setup-mirror-setup)). The `apt` sources need no port of their
+own: apt reaches them on the main port below `/<source>/`.
 
 ## 6. Client configuration
 
@@ -499,6 +707,13 @@ The agent derives the configuration from the profile's sources, all pointing at 
 its pypi sources (primary first, then the extras in profile order), and for `huggingface` and
 `files` one source each, the type's primary (else its first source of the type).
 
+- **apt and oci write no client file and set no environment** ([ADR-142](../09-architecture-decisions.md#adr-142--apt-and-oci-join-the-storage-mirror-apt-index-files-are-verified-against-the-stored-release-and-kept-under-their-by-hash-key-pool-files-against-a-bounded-index-of-the-held-packages-files-each-oci-source-gets-its-own-forwarder-port-from-a-gateway-assigned-offset-and-the-mirror-fetches-registry-pull-tokens-itself)):
+  neither has a primary source (a profile holds several apt sources, each for its own archive,
+  and every oci source has its own port), so one `OP_MIRROR_APT_URL` or `OP_MIRROR_OCI_URL` would
+  be arbitrary. apt reaches its sources through the system setup's sources file, Docker through
+  `registry-mirrors` for Docker Hub, and any other pull through the rewritten image reference
+  `127.0.0.1:<port>/<image>` the portal shows ([§8](#8-system-setup-mirror-setup),
+  [§12](#12-rights-and-the-portal)).
 - **Files** (native, Linux and macOS): `$HOME/.config/pip/pip.conf` and
   `$HOME/.config/uv/uv.toml` of the agent's account. Every file the agent or `mirror-setup`
   writes starts with the marker line
@@ -543,12 +758,21 @@ The `mirror_client` block reports per target (`native`, `wsl:<distro>`) a config
 (`current`, `user_owned`, `helper_outdated`, `pending`, `failed`) with each file's state
 (`written`, `unchanged`, `user_owned`, `removed`), and a `mirror-setup` row read from
 `/etc/op-ai-mirror/state.json`: the state (`absent`, `current`, `outdated`, `unknown`) and the
-optional `mirror-setup` **flags** the target's binary supports (`hf`, `no-pypi`; the native
-binary always, a distro's helper only when it lists `mirror_env_hf`). **`outdated`** means what
-`mirror-setup` recorded no longer matches the client's document, which the portal's command would
-change: another port; with a mirror section, another container access; and when the system tools
-were set up, another pypi primary or other extras (in order), or, for a target whose binary
-supports `hf`, another Hugging Face source, since the system files name the sources. The status is
+optional `mirror-setup` **flags** the target's binary supports (`hf`, `no-pypi`, `apt`, `oci`,
+`docker`; the native binary all of them, a distro's helper `hf` and `no-pypi` only when it lists
+`mirror_env_hf`, and `apt`, `oci` and `docker` only when it lists `mirror_setup_apt_oci`).
+**`outdated`** means what `mirror-setup` recorded no longer matches the client's document, which
+the portal's command would change: another port; with a mirror section, another container access;
+when the system tools were set up, another pypi primary or other extras (in order), or, for a
+target whose binary supports `hf`, another Hugging Face source, since the system files name the
+sources; and, for a target whose binary supports the flag, other `apt` sources (names and their
+`base_url`, in profile order, compared as given), other OCI ports (names and ports, in profile
+order) or another Docker Hub source. The OCI ports compared are those of **the static port rule**:
+within `1024`..`65535`, not the client port, not an earlier source's; whether a port could be
+bound is ignored, since the portal's command names the ports by the same rule and a port that
+failed to bind could otherwise never become current (the source's own row shows
+`mirror.port_unavailable`). An absent recorded list reads as empty. The state may be of version 1,
+2 or 3 ([§8](#8-system-setup-mirror-setup)); anything else is `unknown`. The status is
 computed against the current document on every report, for the WSL rows too (from the setup state
 of the last pass), so a profile change shows at once. The portal highlights an outdated target and
 asks to run its command again.
@@ -558,7 +782,7 @@ asks to run its command again.
 A Windows AI server's WSL distros (the ones its `install_wsl_roots` name; a runtime-only distro
 gets no mirror configuration or environment) are configured through the install helper
 ([Storage Servers §20.4](storage-servers.md#204-wsl-install-targets)): `install-helper version`
-lists the features `mirror_env`, `mirror_config` and `mirror_env_hf`, and
+lists the features `mirror_env`, `mirror_config`, `mirror_env_hf` and `mirror_setup_apt_oci`, and
 `install-helper mirror-config` writes the pip and uv files under the running user's `$HOME` in
 the distro, or removes the owned ones
 ([Agent runtime §3.8](agent-runtime-manager.md#mirror-configuration-in-a-distro)). The entries
@@ -567,28 +791,49 @@ minute and addresses only distros that `wsl.exe --list --running` shows: **the m
 starts the WSL VM**; a stopped distro is configured at the first pass after it starts. Each
 helper call is bounded at 30 s. A helper without `mirror_env` and `mirror_config` gives the state
 `helper_outdated` and that distro no mirror environment; a helper without `mirror_env_hf` gives
-it the pypi names only and its setup row no flags ([§6](#6-client-configuration)).
+it the pypi names only and its setup row no `hf`/`no-pypi` flags, and one without
+`mirror_setup_apt_oci` no `apt`/`oci`/`docker` flags, so the portal's command for it has no such
+part and its status does not compare one ([§6](#6-client-configuration)).
 
 ## 8. System setup (`mirror-setup`)
 
-The agent never writes system files. For the system-wide tools the portal shows, per Linux
-target the agent reports (`native`, or `wsl:<distro>` with the helper binary inside the distro),
-a command to run once:
+The agent never writes system files. For the system-wide tools, apt and the Docker daemon the
+portal shows, per Linux target the agent reports (`native`, or `wsl:<distro>` with the helper
+binary inside the distro), a command to run once:
 
 ```
-sudo <agent binary> mirror-setup --port 7480 --system-tools --pypi pypi [--pypi-extra pytorch-cu128] [--hf hf] [--containers]
+sudo <agent binary> mirror-setup --port 7480 --system-tools --pypi pypi [--pypi-extra pytorch-cu128] [--hf hf] \
+  [--apt 'ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/'] \
+  [--oci 'dockerhub=7481,ghcr=7482'] [--docker dockerhub] [--containers]
 sudo <agent binary> mirror-setup --port 7480 --system-tools --no-pypi --hf hf
+sudo <agent binary> mirror-setup --port 7480 --apt 'debian=https://deb.debian.org/debian/'
 ```
 
 The binary path comes from the AI server's report (it must be absolute, and is single-quoted
 unless it is plainly safe). The portal builds the flags from the profile and the flags the
-target's binary supports: `--pypi` with the extras when the profile has a pypi source, else
-`--no-pypi`; `--hf` with the profile's Hugging Face primary (else its first Hugging Face source,
-the forwarder's choice) when the binary supports `hf`; `--containers` with container access. A
-target that cannot express the profile gets no command: a profile without a pypi source on a
-binary without `no-pypi` (it would apply its `--pypi` default), or a profile with neither a pypi
-nor a usable Hugging Face source. `mirror-setup` runs on Linux only, as root only, and never
-contacts the network.
+target's binary supports, in this order:
+
+- the **system tools**: `--system-tools` with `--pypi` and the extras when the profile has a pypi
+  source, else `--no-pypi` (only for a binary that supports it: one without would apply its
+  `--pypi` default); `--hf` with the profile's Hugging Face primary (else its first Hugging Face
+  source, the forwarder's choice) when the binary supports `hf`. Without a pypi source and without
+  a usable Hugging Face source this part is left out;
+- **`--apt`** with every apt source of the profile as `NAME=URL` (the source's `base_url` as
+  configured, the agent's setup status compares it as given), in profile order, the whole value
+  quoted, when the binary supports `apt`;
+- **`--oci`** with every oci source whose port is usable by the static rule ([§5](#5-the-forwarder):
+  the AI server's `oci_base_port` plus the source's offset, within `1024`..`65535`, not the client
+  port, not an earlier source's) as `NAME=PORT`, in profile order, when the binary supports `oci`
+  and the agent declares `mirror_oci_ports` (without it no source has a port); and **`--docker`**
+  with the first of those whose `library_prefix` is `true`, when the binary supports `docker`;
+- `--containers` with container access.
+
+A target gets a command only when at least one of the system tools, `--apt` and `--oci` applies.
+The answer marks a command that carries `--apt` with **`apt_toggles`**: the portal then offers
+two toggles that only append `--exclusive` and `--apt-ignore-valid-until` to the printed command
+(not persisted, the second with a warning), and one that carries `--docker` with
+**`docker_restart`**, for the restart hint ([§12](#12-rights-and-the-portal)). `mirror-setup` runs
+on Linux only, as root only, and never contacts the network.
 
 | Flag | Meaning |
 |---|---|
@@ -598,34 +843,40 @@ contacts the network.
 | `--pypi-extra A,B` | Extra pypi sources in order |
 | `--no-pypi` | Set up no pypi source: no `pip.conf`, no `uv.toml`; cannot be combined with `--pypi` or `--pypi-extra` |
 | `--hf NAME` | The profile's Hugging Face source: with `--system-tools`, `HF_ENDPOINT` and `HF_HUB_DISABLE_XET` in `/etc/environment` |
-| `--containers` | Record container access (needs `docker0`: "docker0 not found; is Docker installed?") |
+| `--apt NAME=URL[,NAME=URL]` | The profile's apt sources and the upstream URL of each (`http` or `https` with a host, no credentials; the messages never show a URL); repeatable, at most 16 sources, names unique. Every host apt entry for a URL gets a mirror twin in `/etc/apt/sources.list.d/op-ai-mirror.sources` |
+| `--exclusive` | With `--apt`: disable the matched host entries in place |
+| `--apt-ignore-valid-until` | With `--apt`: `Check-Valid-Until: no` on the twins |
+| `--oci NAME=PORT[,NAME=PORT]` | The profile's oci sources and the forwarder port of each (`1024`..`65535`, distinct, not `--port`); repeatable, at most 16 sources. Recorded for the setup status; with `--containers`, each port on the `docker0` IPv4 address goes into `insecure-registries` |
+| `--docker NAME` | The `--oci` source that is Docker Hub's: `http://127.0.0.1:<its port>` is prepended to `registry-mirrors` in `/etc/docker/daemon.json`; needs `--oci` naming it |
+| `--containers` | Record container access (needs `docker0`: "docker0 not found; is Docker installed?"); with `--oci` also its IPv4 address ("docker0 has no IPv4 address; is Docker running?") |
 | `--remove` | Undo everything recorded; takes no other flag |
 
-`--apt`, `--oci`, `--docker`, `--exclusive` and `--apt-ignore-valid-until` belong to later
-phases and exit with "--X is not supported by this agent version". Usage errors exit 2, other
-failures 1.
+Usage errors exit 2, other failures 1.
 
 **The contract:**
 
-- Every run first restores what the previous run recorded, then applies the new flags, so a
-  rerun with other flags never stacks changes.
+- Every run first restores what the previous run recorded, then applies the new flags (the
+  system tools, then apt, then `daemon.json`), so a rerun with other flags never stacks changes.
 - The state lives in `/etc/op-ai-mirror/state.json` (mode 0644 in a 0755 directory): port, flags,
-  sources (the pypi primary and extras, the Hugging Face source), each written file with its
-  backup, the `/etc/environment` change, and the directories it created. Each change is
-  journaled in the state **before** it is made, so an interrupted run is undone by the next.
-  A state that records the `/etc/environment` block is written as `version` 2, any other as
-  version 1; this agent (and the client's setup status) reads both, and an agent before the
-  block refuses a version 2 state ("not a setup state of this agent") instead of restoring the
-  files but leaving the block. The recorded sources are what the client's setup status compares
-  with the profile: a changed pypi primary or extras, or a changed Hugging Face primary, marks
-  the target's setup `outdated` ([§6](#6-client-configuration)).
+  sources (the pypi primary and extras, the Hugging Face source, the `--apt` list as given with
+  the files `--exclusive` edited, the `--oci` list, the `--docker` source), each written file with
+  its backup, the `/etc/environment` change, the `daemon.json` change, and the directories it
+  created. Each change is journaled in the state **before** it is made, so an interrupted run is
+  undone by the next. **The state version** is 3 when the state records apt, OCI ports, a Docker
+  source or a `daemon.json` change, else 2 when it records the `/etc/environment` block, else 1.
+  This agent (and the client's setup status) reads all three; an older agent refuses a version it
+  does not know ("not a setup state of this agent") instead of restoring only part of it. A state
+  is validated before anything is restored: a file, backup, directory, apt file or Docker entry it
+  names that `mirror-setup` could not have written refuses the run. The recorded sources are what
+  the client's setup status compares with the profile ([§6](#6-client-configuration)).
 - An existing file the operator owns (or a link) is **moved to a backup** in
   `/etc/op-ai-mirror/backup/` (0700) before the managed file is written; while an earlier backup
   is kept, the next one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves the
   older backup unreferenced in that directory.
-- Directories it creates (`/etc/uv`) are made world-readable (0755) regardless of the umask, and a
-  parent that other users cannot search is reported as a warning. A symlinked `/etc/uv` that
-  points to a directory is followed; links are refused only inside `/etc/op-ai-mirror`.
+- Directories it creates (`/etc/uv`, `/etc/apt/sources.list.d`) are made world-readable (0755)
+  regardless of the umask, and a parent that other users cannot search is reported as a warning
+  (not for apt, which reads its sources as root). A symlinked `/etc/uv` that points to a directory
+  is followed; links are refused only inside `/etc/op-ai-mirror`.
 - **`/etc/environment`** (with `--hf` and `--system-tools`) gets a marked block appended, every
   other line kept byte for byte:
 
@@ -643,12 +894,75 @@ failures 1.
   the block), then a copy of the file is made in the backup directory (`environment`, numbered
   when an earlier one is kept), then the file is replaced atomically (a temporary file in `/etc`,
   fsynced and renamed) keeping its mode, owner and group (a new file is 0644, root).
+- **apt twins** (with `--apt`). The host entries are read from `/etc/apt/sources.list` and the
+  files of `/etc/apt/sources.list.d` that apt reads (a `.list` or `.sources` name of letters,
+  digits, `_`, `-`, `:` and `.`, not starting with `.`), in name order, without `mirror-setup`'s
+  own file; an unreadable file is skipped with a warning, and a symlinked one is read but never
+  edited. Recognised are one-line entries `deb [options] URI suite [components…]` (the options
+  `arch=`, `signed-by=` and `trusted=` are read) in `.list` files and `sources.list`, and deb822
+  stanzas in `.sources` files whose `Types` names `deb`, whose `Enabled` is not false, whose
+  `URIs` are all `http` or `https` and that have `Suites` (a paragraph with a field given twice is
+  not recognised). `deb-src` entries, `cdrom:`, `file:` and `mirror+` URIs never match. An entry
+  matches an `--apt` source when one of its URIs names the source's URL: the same host (lower
+  case, default ports dropped) and path (trailing `/` trimmed), the scheme ignored. Each match,
+  in source and file order, gets a twin stanza (identical stanzas once), written as a managed
+  file:
+
+  ```
+  # Managed by op-ai-server-agent (mirror). Remove this line to take ownership.
+
+  Types: deb
+  URIs: http://127.0.0.1:7480/ubuntu/
+  Suites: noble noble-updates noble-backports
+  Components: main restricted universe multiverse
+  Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+  ```
+
+  `Components`, `Signed-By` (verbatim, an inline key included), `Architectures` and `Trusted` are
+  copied from the original when it has them (without its architectures apt would fetch indexes
+  the original never asked for and fail offline), and `--apt-ignore-valid-until` adds
+  `Check-Valid-Until: no`. A source without a matching entry is reported and skipped (it stays in
+  the recorded list); without any match no file is written. A run that wrote the file ends with
+  "apt: run apt-get update".
+- **`--exclusive`** disables the matched originals in place: a one-line entry gets the prefix
+  `# op-ai-server-agent mirror disabled: `, a deb822 stanza the two lines
+  `# op-ai-server-agent mirror: disabled by mirror-setup --exclusive` and `Enabled: no` appended.
+  A stanza is left enabled, with a warning, when it has an `Enabled` field of its own or when one
+  of its URIs is not the URL of any `--apt` source (disabling it would also drop a repository the
+  mirror does not serve). Each edited file is journaled with its backup name in the state, copied
+  to the backup directory and replaced atomically keeping its mode and owner; a file that changed
+  after it was read is left alone (its journal entry and copy go again). A state may name only
+  `/etc/apt/sources.list` and `/etc/apt/sources.list.d/<name>.list` or `.sources` as edited files.
+  The restore removes exactly those markers, keeping every other line byte for byte, and deletes
+  the copy; the copy is kept when no marker was found and the file differs from it.
+- **`daemon.json`** (with `--docker`, and with `--containers` and `--oci`): the Docker Hub mirror
+  `http://127.0.0.1:<port>` is **prepended** to `registry-mirrors` (the operator's entries stay,
+  after it) and `<docker0 address>:<port>` of every `--oci` source appended to
+  `insecure-registries`; an entry already there is not added again, and only the strings actually
+  added and the keys created are recorded. The file is left untouched, with a warning, when
+  `/etc/docker` does not exist ("Docker not installed"), or when `daemon.json` is a link, not a
+  regular file, unreadable, larger than 1 MiB, not a JSON object, or holds one of the two keys as
+  anything but an array of strings. Otherwise the change is journaled first, then a copy goes to
+  the backup directory, then the file is replaced atomically keeping its mode and owner (a new
+  file is 0644), every other key's value kept, with the keys sorted and indented by two spaces. A
+  rerun that asks for exactly the recorded entries while the file still holds them leaves file and
+  record as they are, so an operator's reordering of `registry-mirrors` stays and no restart is
+  asked for. The restore removes exactly the added strings (a key it created and left empty goes,
+  and a file it created goes when nothing else is left in it); when the copy holds the same JSON
+  object, the copy's bytes come back, the operator's formatting with them, and the copy is kept
+  when no added string was found and the file differs from it. **`mirror-setup` never restarts
+  Docker:** when a run changed `daemon.json`'s JSON object it prints "docker: restart the Docker
+  daemon to use the mirror (for example systemctl restart docker)" (after a removal: "to stop
+  using the mirror"); a restart stops the running containers. The `--oci` list itself changes no
+  file without `--docker` or `--containers`: other registries are pulled by their rewritten
+  reference `127.0.0.1:<port>/<image>`.
 - **`--remove` restores** each backup to its path; keeps a file the operator took over (the
   marker line removed), together with its backup; removes a directory only if it created it and
   it is still an empty real directory, never an operator's link or file that replaced it; deletes
   exactly the `/etc/environment` block (and the newline it added when the block was last, and the
   file when it created it and nothing else is left), then the copy, which is kept when no block
-  was found and the file differs from it; then removes the state.
+  was found and the file differs from it; restores the apt files and `daemon.json` as above; then
+  removes the state.
 
 ## 9. Prefill
 
@@ -660,14 +974,18 @@ A profile's prefill list holds entries `{type, spec}` (at most 500, 4 KiB per st
 | `pypi` | One requirement line, such as `vllm==0.11.0` | Only plain name-based requirements (no URL, path, option or second line) |
 | `huggingface` | `{"repo":"<id>","repo_type":"model","revision":"main","include":["*.json","*.safetensors"],"exclude":[]}` | `repo` a repo id ([§3.6](#36-the-huggingface-adapter)); `repo_type` `model` (default) or `dataset`; `revision` default `main`; 1 to 32 `include` and at most 32 `exclude` patterns of 1 to 200 bytes of printable text without a comma (the portal edits each list as one comma-separated field, so a comma would split a pattern; Hugging Face's fnmatch has no brace syntax; the agent accepts a superset) |
 | `files` | `{"url":"https://github.com/<owner>/<repo>/releases/download/<tag>/<file>","sha256":"<64 hex>"}` | `url` absolute `https` without userinfo, query or fragment, at most 2048 bytes, naming a file (no empty, `.` or `..` segment, no `?`), and **below the `base_url` of one of the profile's `files` sources**; `sha256` optional, stored lower-case |
+| `apt` | One package name, optionally pinned, such as `curl` or `libc6=2.39-0ubuntu8` | `^[a-z0-9][a-z0-9+.-]+(=[0-9][A-Za-z0-9.+~:-]{0,127})?$`, at most 200 bytes: no option, release or architecture qualifier, never starting with `-`; fetched with its dependencies from the profile's apt sources |
+| `oci` | One image reference `[registry/]name[:tag\|@sha256:<hex>]`, such as `nvcr.io/nvidia/k8s-device-plugin:v0.17.0` | Docker's reference grammar: the first component is the registry when it holds a `.` or `:`, is `localhost` or has an upper-case letter (it is lower-cased); no tag means `latest`; a tag together with a digest, or another digest algorithm, is refused. The registry must be **covered**: `docker.io`, `index.docker.io`, `registry-1.docker.io` or none need a profile `oci` source with `library_prefix` `true`, any other registry one whose `base_url` host equals it (lower case, without `:443`) |
 
 The gateway stores the `huggingface` and `files` specs in canonical form: compact JSON, every key
 in the order above (defaults filled in, `exclude` always present, `sha256` only when given), so a
 formatted object is accepted; the canonical spec must fit 4 KiB, and a raw spec longer than the
 whole list's bound is refused before it is parsed. Keys must be spelled exactly. The rules are
 the agent's own, so a spec the agent would refuse is refused when the list is saved
-(`400 mirror.config_invalid` naming the entry). A change to a `files` source's config rechecks
-the profiles holding it, so an entry is never left uncovered. The portal edits these entries as
+(`400 mirror.config_invalid` naming the entry; an uncovered one as "no files source of the
+profile covers the URL", or "no oci source … covers the registry"). A change to a `files` or
+`oci` source's config rechecks the profiles holding it, so an entry is never left uncovered. The
+`apt` and `oci` specs are stored as given. The portal edits these entries as
 fields.
 
 `POST .../profiles/{id}/prefill-runs` starts a run (`409 mirror.prefill_running` while the
@@ -680,7 +998,8 @@ the profile's current target and sources, and any change of them is a new run.
 
 **Resolver choice.** Eligible are storage servers with the storage role that declare
 `mirror_serve`, have effective internet, report every entry type (with its tool usable, for a type
-that names one), serve at least one of the profile's sources and reach the others; the one serving
+that names one: `uv` an absolute path to a file, `apt-get` the same on a Debian-family host only),
+serve at least one of the profile's sources and reach the others; the one serving
 the most sources wins, then the lowest id. None is `409 mirror.no_resolver` for a manual start; a
 run started by a profile change is recorded as failed with that code.
 
@@ -707,6 +1026,42 @@ reachable server serves answers `502 mirror.upstream_failed`. Each answer names 
   the first failure's code.
 - **`files`:** one `GET` below the `files` source whose `base_url` is the longest prefix of the
   URL, with the spec's hash in `X-OP-Mirror-Expect-SHA256`; it reports the decoded path.
+- **`apt`:** `apt-get` against the endpoint, on a Debian-family resolver only. The run's first apt
+  entry writes a private tree (a 0700 directory below the temporary directory, removed when the run
+  ends): an `apt.conf` that `apt-get` reads through `APT_CONFIG` and that points every `Dir::`
+  below the tree (so the host's apt configuration, sources, state and lock are never used), names
+  the target architecture only, `Acquire::Languages "en"` (the clients' default `Translation-en`),
+  no proxy, no retries and `APT::Update::Error-Mode "any"` (an index that fails fails the update),
+  as root `APT::Sandbox::User "root"` (the sandbox user could not write the tree), and enables
+  the optional index targets a stock Ubuntu client requests besides `Packages` and `Translation`
+  (command-not-found's `cnf/Commands-<arch>` and AppStream's `dep11/Components-<arch>.yml`,
+  `icons-48x48` and `icons-64x64`, as Ubuntu's own packages define them), so an offline client's
+  `apt-get update` finds them; a `sources.list` with one
+  `deb [trusted=yes arch=<arch>] <endpoint>/r/<token>/<source>/ <suite> <components>` line per suite
+  (the target's codename plus each suffix) of every apt source of the run; and an empty dpkg status.
+  The run token is only in these files and loopback URLs, never on a command line; `apt-get` gets
+  the environment `APT_CONFIG`, a `PATH` of the system directories, `LC_ALL=C` and `HOME` (the tree)
+  only. Then one `apt-get -q update` for the run and one
+  `apt-get -q install --download-only -y <spec>` per entry, each bounded at 30 min. A failed update
+  fails every apt entry of the run.
+- **`oci`:** from the source the reference selects (Docker Hub's spellings: the first `oci` source
+  with `library_prefix` `true`, the name mapped to `library/<name>` when it has one component; any
+  other registry: the first source whose base host equals it), the manifest of the tag or digest,
+  asked with the manifest media types; for an index, the first entry for the target's
+  `oci_platform` (operating system and architecture, and the variant when the target names one;
+  attestation entries and `unknown` platforms skipped; none is `mirror.prefill_no_platform`) and
+  that manifest by digest; then the image config and every layer blob, each once. Every blob is
+  tried, and the entry fails with the first failure's code. It reports each manifest under its
+  digest key (`v2/<name>/manifests/sha256:<hex>`, never the tag) and every blob stored.
+
+**The internal endpoint's records.** `apt-get`'s fetches are not seen by the runner, so the
+endpoint records every `GET` it answered `200` with its whole body (the source, the holder, and
+the key from the answer's `X-OP-Mirror-Key` when it is 1 to 1024 printable bytes without a `..`
+segment, else the decoded path below the source), each once, in request order, at most 20 000 per
+run. After each `apt-get` call the run reports the new records of its apt sources, per source and
+holder, and publishes progress; reading the records first waits (at most 10 s) for the endpoint's
+requests in flight, so every answer the tool received is in. A run's records, like any reported
+artifacts, count against the 512 KiB bound.
 
 Endpoint answers map to entry codes: a `404` with `X-OP-Mirror: miss-offline` is
 `mirror.upstream_failed` (not a missing item), another `404` `mirror.prefill_not_found`, a `401`
@@ -716,9 +1071,15 @@ or `403` `mirror.prefill_access_denied` (a gated or private repository), the end
 `mirror.prefill_resolve_failed`, `mirror.prefill_tool_missing`, `mirror.prefill_type_unsupported`,
 `mirror.prefill_spec_invalid`, `mirror.prefill_no_source` (no source of the profile serves the
 entry), `mirror.prefill_not_found`, `mirror.prefill_access_denied`, `mirror.prefill_no_match` (no
-listed file matches the patterns), `mirror.mutable_path`, `mirror.integrity_failed`,
-`mirror.upstream_failed`; messages are fixed texts, never tool output or upstream text. Bounds:
-uv 30 min, response header 120 s, idle 2 min, a project page or metadata document at most 64 MiB. A run
+listed file matches the patterns), `mirror.prefill_host_unsupported` (an apt entry on a resolver
+that is not a Debian-family host), `mirror.prefill_no_platform` (an image index without a manifest
+for the target platform), `mirror.mutable_path`, `mirror.integrity_failed`,
+`mirror.upstream_failed`; an `apt-get` failure, timeout included, is
+`mirror.prefill_resolve_failed`. An endpoint answer's code is read from the mirror's error body
+`{"code"}` or from an OCI error body's `errors[0].detail.mirror_code`. Messages are fixed texts,
+never tool output or upstream text; `apt-get` output is logged at debug only, with the run token
+removed (also from the list file names `apt-get` derives from the URL). Bounds:
+uv and each `apt-get` call 30 min, response header 120 s, idle 2 min, a project page or metadata document at most 64 MiB. A run
 fails only when it was cancelled, every entry failed, or it is too large.
 
 **Fills.** The resolver reports the artifacts per source and holder. The gateway then gives
@@ -727,7 +1088,11 @@ of the largest group. The filling agent takes each path through the source's ada
 holder (with its peer key), else from upstream when it is online. The adapter's own metadata
 reads go to the holder too, so a fill checks a `pypi` artifact against the **holder's** project
 page (which replaces the local one) and a Hugging Face file against the holder's tree page, and a
-`files` file against the holder's `X-OP-Mirror-SHA256`, copying its unverified mark. A path may
+`files` file against the holder's `X-OP-Mirror-SHA256`, copying its unverified mark. An apt fill
+takes the paths in the order the resolver recorded them, so the release and index files (by-hash
+keys) arrive before the pool files, and the filling server's pool lookups read the `Packages`
+files the fill already wrote; an OCI fill takes the manifests by digest and the blobs, each
+verified against its digest. A path may
 carry a query (a Hugging Face tree page key): it is split at the first `?` and sent as the query.
 A path already stored as **meta** (a revision document or tree page) is taken from the holder
 again, so the fill replicates the holder's copy; without a holder, or when the holder fails, the
@@ -783,13 +1148,37 @@ lists the feature `storage_mirror`; without it the agent applies no mirror secti
   [§3.5](#35-cache-deletes)) and `cache_lists` (id, source, prefix, after, limit). A flip of
   `mirror_cache_list` pushes the document, like one of `mirror_serve`.
 - **`mirror`** to an AI server that declares `mirror_client`: `read_key`, `container_access`,
-  `sources` (name, type, primary, endpoints `{server_id, host, port, tls, server_name}`); a client
-  section never carries a config. The `transfer_config` push goes to agents that declare
-  `storage_role`, `storage_target` or `mirror_client`.
+  `sources` (name, type, primary, endpoints `{server_id, host, port, tls, server_name}`). For an
+  agent that also declares `mirror_oci_ports` a route source carries its `port_offset` (an `oci`
+  source, below) and the **client config subset** the agent's setup status reads: `base_url` of
+  an `apt` source (compared with the recorded `--apt` URL) and `library_prefix` of an `oci` source,
+  sent only as `"true"` (the Docker Hub source, `--docker`); no other config value, and none to an
+  older agent, whose document stays as before. A source whose stored config cannot be read carries
+  none. The `transfer_config` push goes to agents that declare `storage_role`, `storage_target`
+  or `mirror_client`, and a flip of `mirror_oci_ports` pushes the document.
 - **Report `mirror`**: `prefill` (run state, entry results, artifacts per source and holder),
   `fills` (done, failed counts), `cache_deletes` (entries, bytes; the results of both delete
   arrays, by id), `cache_lists` (per request: its
   state `done` or `failed` with a code, the entries, `next` and `matched`, [§3.8](#38-cache-listings)).
+
+**Port offsets and profile rules.** The gateway gives every profile source of a type whose
+descriptor sets `own_port` (today `oci`) a **port offset** (`mirror_profile_sources.port_offset`,
+migration 135; the profile DTO's `port_offset`): a source keeps its offset across writes of the
+profile, wherever it moves in the order, and a new one takes the lowest offset (from 0) no other
+source of the profile holds; every other source has none (`-1`). A request cannot set an offset.
+A source of a type that no storage server reports right now keeps the offset it had, so ports stay
+stable while a storage server is offline. On an AI server a source's port is the agent's
+`oci_base_port` plus its offset ([§5](#5-the-forwarder)). A profile holds **at most 16 `apt` and
+16 `oci` sources** (the `mirror-setup` limits of `--apt` and `--oci`) and at most one `oci` source
+with `library_prefix` `true`; a profile write breaking a rule is `400 mirror.profile_conflict`. A
+source write rechecks the profiles holding it against these rules and the coverage rules of
+[§9](#9-prefill), naming the profile in the refusal, and refuses a type change between a type with
+`own_port` and one without while a profile holds the source (its offsets, the clients' listeners
+and their setup would no longer fit). The profiles' offsets are then assigned again and stored in
+a **second write** after the source, the partial-write pattern of the other source writes: when it
+fails, the source change stays stored, the documents of the affected servers are still published,
+and the error is answered. A port offset is no prefill input: a change of offsets alone starts no
+run.
 
 **Budgets.** A document carries at most 64 prefill runs, 256 fills and 64 cache deletes (both
 delete arrays together), and at
@@ -823,7 +1212,10 @@ is not known to lack `mirror_serve`; a document carries the section only when th
 declared. The agent's latest `mirror` and `mirror_client` blocks live in gateway memory and win
 over the stored copies (`server_transfer_capabilities.mirror_json`, `mirror_client_json`), which
 serve after a restart. The gateway checks a setup row's `flags` (at most 8, each 1 to 32 bytes of
-`[a-z0-9-]`) and drops a row that breaks them.
+`[a-z0-9-]`) and drops a row that breaks them. In the `mirror_client` block it reads
+`oci_base_port` and a source row's `port` as `0` outside `0`..`65535`, and keeps a source row's
+`code` only as a token of `[a-z0-9_.]` within the token bound (the agent sends
+`mirror.port_unavailable`), dropping it otherwise.
 
 **Deleting a server** reads its dependents first, then reconciles prefill work and the policies
 and notifies the dependents; it is never refused. Removing the `ai` role is refused
@@ -869,7 +1261,24 @@ include and exclude patterns) and a `files` entry (URL, optional SHA-256), sent 
 the source editor shows a note for a type whose descriptor sets `unverified`. A storage server's
 page has a mirror section (settings, usage, the cache browser, prefill for the profiles that
 include a source it serves); an AI server's page shows its profile, container access, per-source
-state, the config and setup states and the `mirror-setup` commands.
+state (with each OCI source's port, or the label of `mirror.port_unavailable`), the config and
+setup states, the `mirror-setup` commands and the OCI routes.
+
+The phase 3 additions: the profile editor shows the port offset of each source of an `own_port`
+type ("port +N, relative to the OCI base port"), and its prefill editor has an `apt` entry (a
+package field checked against the gateway's rule) and an `oci` entry (an image reference field,
+with the profile's target platform shown, the default taken from the descriptor's `oci_platform`
+field). A setup command marked `apt_toggles` gets two checkboxes, "Mirror only (exclusive apt
+sources)" (`--exclusive`, with its explanation) and "Ignore Valid-Until"
+(`--apt-ignore-valid-until`, with a warning that signed package lists are then accepted after
+their validity while the mirror is offline); they only append the flag to the printed command
+and are not stored. A command marked `docker_restart` gets the hint to restart Docker when
+`mirror-setup` reports that `daemon.json` changed, and that this stops running containers. The
+**OCI routes** (`oci_routes`: source, port, registry, Docker Hub flag, in profile order) say, per
+OCI source, how to pull through the mirror: for the Docker Hub source the port to pull through or
+to set as the daemon's mirror, for any other source the rewritten reference
+(`<registry>/<image>` pulled as `127.0.0.1:<port>/<image>`), and "no port available" for a route
+with port `0` (an agent that does not declare `mirror_oci_ports`, or an unusable port).
 
 **The cache browser** lists one of the sources the server serves, filtered by a key prefix, page
 by page (Next, Back), with each entry's key, size, origin, kind and an "unverified" mark, and the
@@ -912,15 +1321,51 @@ serves a source. There is no linger.
   peer key.
 - The Hugging Face `X-Error-Message` reaches the client's answer as the hub sent it (bounded to
   256 printable ASCII bytes); it is never logged or reported.
-- `--apt-ignore-valid-until` (a later phase) will be the operator's own trade-off.
-- Prefill lists are administrator input; `uv` runs with the storage agent's rights.
+- **apt signatures** are checked by the clients only, against their own keyrings: the mirror
+  passes the release files unchanged and binds every other file to them by hash
+  ([§3.9](#39-the-apt-adapter)). The resolver's private `apt-get` tree marks every source
+  `trusted=yes`, since `apt-get` there only fetches; nothing it fetches is installed, and every
+  file is still checked against the release by the adapter. An AI server's twins keep the
+  original's `Signed-By`.
+- **`--apt-ignore-valid-until`** is the operator's trade-off: with it, an AI server's apt accepts
+  a signed release after its `Valid-Until` (`security.debian.org` sets 7 days), so a long offline
+  period keeps working, at the cost of apt's protection against a stale or frozen release; the
+  portal warns before it adds the flag.
+- **The OCI credential** goes to the token realm only, which must be the source's base host or
+  its `auth_host` ([§3.10](#310-the-oci-adapter)); an administrator who sets `auth_host` sends the
+  credential to that host.
+- The OCI listeners ([§5](#5-the-forwarder)) are open to local processes and, with container
+  access, to containers on the Docker bridges, like the main port; `--containers` makes the
+  Docker daemon treat the `docker0` addresses of the OCI ports as insecure (plain HTTP) registries.
+- Prefill lists are administrator input; `uv` and `apt-get` run with the storage agent's rights.
 
 ## 14. Limits
 
-- **Three types.** The `apt`, `oci`, `conda`, `npm` and `maven` types are later phases; so are
-  their tool settings and client files. `mirror-setup` refuses the later flags (`--apt`,
-  `--oci`, `--docker`, `--exclusive`, `--apt-ignore-valid-until`) with "not supported by this
-  agent version".
+- **Five types.** The `conda`, `npm` and `maven` types are later phases; so are their tool
+  settings and client files.
+- **apt:** `deb-src` entries and source packages are not served (only binary `Packages` groups
+  are indexed, and a twin is `Types: deb`). Only `Packages`, `Translation` and the optional index
+  targets cnf `Commands-<arch>` and dep11 `Components-<arch>`, `icons-48x48` and `icons-64x64` are
+  prefilled; other optional targets (`Contents-*`) are fetched on demand only, so an offline
+  client that enables them fails its update on them. A by-hash request is served only for a hash
+  the suite's held release lists: during a release roll-over a client still on the superseded
+  release gets a plain `404` for its by-hash requests until it fetches the new release. A pool
+  file listed only in a superseded `Packages` file the store still holds, or a newer `.deb` that
+  an older held `Packages` does not list, is a plain `404` with no failover to another storage
+  server (failing over would need staleness heuristics). Apt prefill needs a Debian-family storage
+  server with `mirror_tool_apt_get`. `ports.ubuntu.com` (Ubuntu's archive for arm64 and other
+  architectures) is no preset; an administrator adds it as a source.
+- **OCI:** `tags/list`, `_catalog`, referrers and pushes are not served. A registry that
+  challenges with `Basic` is not supported. Only Docker Hub is configured through Docker's
+  `registry-mirrors` (Docker consults it for Docker Hub alone); every other registry is pulled by
+  its rewritten reference `127.0.0.1:<port>/<image>`. containerd's `hosts.toml` and podman's
+  `registries.conf` are not written. A prefill run reports an image's manifests by digest and its
+  blobs, not its tag, so a fill copies no tag manifest: offline, a pull by tag on a filled server
+  is a miss there and is answered by a server that holds the tag (the forwarder fails over on the
+  miss). Docker Hub's anonymous pull limits apply to the storage server's address; a
+  `credential_env` raises them.
+- **Setup:** a profile holds at most 16 `apt` and 16 `oci` sources. `mirror-setup` never restarts
+  Docker, and a `daemon.json` that is not a plain JSON object file is not changed.
 - No sync between storage servers: the `sync` column of `mirror_sources` exists unused (the
   portal shows it read-only as "phase 5, inactive"), and peers share artifacts only through
   prefill fills.
@@ -966,9 +1411,14 @@ Storage listener and forwarder: `mirror.unauthorized`, `mirror.source_unknown`,
 `mirror.integrity_failed`, `mirror.space_exhausted`, `mirror.upstream_failed`, `mirror.io_failed`,
 `mirror.method_not_allowed`, `mirror.bad_request` (a malformed Hugging Face or files path or
 query; the forwarder's `421` for a foreign `Host`), `mirror.mutable_path` (a files moving
-pointer). The Hugging Face adapter also passes the hub's own `401`, `403` and `404` with its
+pointer), `mirror.port_unavailable` (a source row of the `mirror_client` block: the source's OCI
+port cannot be used or bound, [§5](#5-the-forwarder)). The `oci` adapter answers in the OCI error
+format (`UNAUTHORIZED`, `DENIED`, `MANIFEST_UNKNOWN`, `BLOB_UNKNOWN`, `NAME_INVALID`,
+`TAG_INVALID`, `DIGEST_INVALID`, `UNSUPPORTED`, `UNKNOWN`), the mirror's code, `mirror.miss_offline`
+for a miss offline, in `detail.mirror_code` ([§3.10](#310-the-oci-adapter)). The Hugging Face adapter also passes the hub's own `401`, `403` and `404` with its
 `X-Error-Code` and answers `404 EntryNotFound` only for a listing that ended without the file
 ([§3.6](#36-the-huggingface-adapter)). Prefill,
-fills and deletes: see [§9](#9-prefill) and [§3.5](#35-cache-deletes); cache listings:
+fills and deletes: see [§9](#9-prefill) (among them `mirror.prefill_host_unsupported` and
+`mirror.prefill_no_platform`) and [§3.5](#35-cache-deletes); cache listings:
 `mirror.config_invalid` and `mirror.bad_response` ([§11](#11-documents-reports-and-budgets)).
 Portal API: see [API surface](../reference/api-surface.md#storage-mirror).
