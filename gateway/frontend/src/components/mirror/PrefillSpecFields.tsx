@@ -81,7 +81,7 @@ export function primaryTypes(types: readonly MirrorType[]): string[] {
 }
 
 // The gateway's apt package spec rule: a package name, optionally =version.
-const aptSpecRE = /^[a-z0-9][a-z0-9+.-]+(=[0-9][A-Za-z0-9.+~:-]{0,127})?$/;
+const aptSpecRE = /^[a-z0-9][a-z0-9+.-]+(=\d[A-Za-z0-9.+~:-]{0,127})?$/;
 const maxAptSpecBytes = 200;
 const byteLength = (s: string): number => new TextEncoder().encode(s).length;
 
@@ -92,11 +92,23 @@ export function validAptSpec(spec: string): boolean {
 // The docker reference grammar of the gateway's oci check:
 // [domain/]name[:tag|@sha256:<hex>].
 const maxOciNameBytes = 255;
-const ociNameRE = /^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(\/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$/;
-const ociTagRE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+const ociNameComponentRE = /^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*$/;
+const ociTagRE = /^\w[\w.-]{0,127}$/;
 const ociDigestRE = /^sha256:[a-f0-9]{64}$/;
-const ociDomainRE =
-  /^(localhost|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*)(:[0-9]{1,5})?$/;
+const ociDomainLabelRE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
+const ociPortRE = /^\d{1,5}$/;
+
+// One or more "/"-separated name components.
+const validOciName = (name: string): boolean =>
+  name.split('/').every((c) => ociNameComponentRE.test(c));
+
+// A registry domain: localhost or dot-separated labels, then an optional :port.
+function validOciDomain(domain: string): boolean {
+  const colon = domain.indexOf(':');
+  const host = colon < 0 ? domain : domain.slice(0, colon);
+  if (colon >= 0 && !ociPortRE.test(domain.slice(colon + 1))) return false;
+  return host === 'localhost' || host.split('.').every((l) => ociDomainLabelRE.test(l));
+}
 
 // The tag after the last "/", split off; null when it is not a valid tag.
 function cutOciTag(s: string): { rest: string; tag: string } | null {
@@ -115,7 +127,7 @@ function cutOciDomain(s: string): { domain: string; name: string } | null {
   const isDomain = /[.:]/.test(first) || first === 'localhost' || first.toLowerCase() !== first;
   if (!isDomain) return { domain: '', name: s };
   const domain = first.toLowerCase();
-  return ociDomainRE.test(domain) ? { domain, name: s.slice(slash + 1) } : null;
+  return validOciDomain(domain) ? { domain, name: s.slice(slash + 1) } : null;
 }
 
 export function validOciSpec(spec: string): boolean {
@@ -127,7 +139,7 @@ export function validOciSpec(spec: string): boolean {
   const split = cutOciDomain(tagged.rest);
   if (!split) return false;
   const { domain, name } = split;
-  if (byteLength(name) > maxOciNameBytes || !ociNameRE.test(name)) return false;
+  if (byteLength(name) > maxOciNameBytes || !validOciName(name)) return false;
   return domain === '' || byteLength(domain) + 1 + byteLength(name) <= maxOciNameBytes;
 }
 

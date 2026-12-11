@@ -86,6 +86,53 @@ describe('apt and oci spec checks', () => {
     expect(validOciSpec('ubuntu@sha512:abc')).toBe(false);
     expect(validOciSpec('ubuntu:')).toBe(false);
   });
+
+  it('pins the name, tag and domain grammar', () => {
+    for (const ok of [
+      'a/b/c',
+      'x/a.b_c__d--e/f',
+      'a-b',
+      'ubuntu:_x.y-z',
+      'Reg.IO/app',
+      'my-host.example.com:5/app:1',
+      'localhost/app',
+      'a.b/app',
+      'a-b.c/app',
+    ])
+      expect(validOciSpec(ok), ok).toBe(true);
+    for (const bad of [
+      '',
+      '/a',
+      'a/',
+      'a//b',
+      '.a',
+      'a.',
+      'a._b',
+      'a___b',
+      '_a',
+      '-a',
+      'ubuntu:-x',
+      'ubuntu:.x',
+      'localhost:/app',
+      'localhost:123456/app',
+      'localhost:1x/app',
+      'a:1:2/app',
+      'a..b:5/app',
+      '-a.b/app',
+      'a-.b/app',
+      '.b:5/app',
+      'a.b./app',
+    ])
+      expect(validOciSpec(bad), bad).toBe(false);
+  });
+
+  it('pins the apt version grammar', () => {
+    expect(validAptSpec('a+=1')).toBe(true);
+    expect(validAptSpec('ab=1:2.3+x~y-4')).toBe(true);
+    expect(validAptSpec('ab=_1')).toBe(false);
+    expect(validAptSpec('ab=1_')).toBe(false);
+    expect(validAptSpec('ab=')).toBe(false);
+  });
 });
 
 describe('PrefillSpecFields', () => {
