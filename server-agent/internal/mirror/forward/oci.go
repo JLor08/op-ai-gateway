@@ -34,6 +34,9 @@ type ociWant struct {
 type ociBound struct {
 	port   int
 	lo, br *boundListener
+	// brAddr is the bridge address last wanted ("" without container
+	// access or a bridge), so a failed bridge bind shows on the status row.
+	brAddr string
 }
 
 // ociWanted lists the oci sources with a port offset (first of a name only,
@@ -87,10 +90,15 @@ func (c *Client) ociPortsConfiguredLocked() []ociPort {
 	return out
 }
 
-// ociBindFailedLocked reports whether w's loopback port could not be bound
-// on the last attempt.
+// ociBindFailedLocked reports whether w's port could not be bound on the
+// last attempt: on loopback, or on the bridge address when container access
+// wants it there (containers could not reach the source otherwise).
 func (c *Client) ociBindFailedLocked(w ociWant) bool {
-	return c.bindFailed[net.JoinHostPort("127.0.0.1", strconv.Itoa(w.Port))]
+	if c.bindFailed[net.JoinHostPort("127.0.0.1", strconv.Itoa(w.Port))] {
+		return true
+	}
+	b := c.oci[w.Name]
+	return b != nil && b.port == w.Port && b.brAddr != "" && c.bindFailed[b.brAddr]
 }
 
 // overlayOCIStatusLocked adds each oci source's port to its status row: Port
@@ -137,19 +145,26 @@ func (c *Client) reconcileOCILocked(listen bool, bridge netip.Prefix) {
 			delete(c.oci, name)
 		}
 	}
+	// Every listener whose port moved is closed before any is bound, so two
+	// sources that swap ports both bind in this pass (the map's order is
+	// random) instead of one waiting for the next tick.
+	for name, w := range wanted {
+		if b := c.oci[name]; b != nil && b.port != w.Port {
+			b.closeAll()
+			b.lo, b.br = nil, nil
+			c.forgetBindFailedLocked(b.port)
+			b.port = w.Port
+		}
+	}
 	for name, w := range wanted {
 		b := c.oci[name]
 		if b == nil {
-			b = &ociBound{}
+			b = &ociBound{port: w.Port}
 			if c.oci == nil {
 				c.oci = map[string]*ociBound{}
 			}
 			c.oci[name] = b
 		}
-		if b.port != w.Port {
-			c.forgetBindFailedLocked(b.port)
-		}
-		b.port = w.Port
 		c.ensureOCILocked(b, name, bridge)
 	}
 }
@@ -164,6 +179,7 @@ func (c *Client) ensureOCILocked(b *ociBound, name string, bridge netip.Prefix) 
 	if bridge.IsValid() {
 		wantBr = net.JoinHostPort(bridge.Addr().String(), port)
 	}
+	b.brAddr = wantBr
 	b.br = c.ensureLocked(b.br, wantBr, bridge.Addr(), c.bridgePeerAllowed(bridge), h)
 }
 

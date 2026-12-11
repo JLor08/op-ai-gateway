@@ -251,6 +251,49 @@ func TestOCIBindFailedForgottenWhenPortLeaves(t *testing.T) {
 	}
 }
 
+// TestOCIPortSwapBindsAtOnce: two sources that swap ports both listen on
+// their new port after the one Apply, without waiting for a bind tick, and
+// the rows tell the truth (a failed bind's mark was once cleared by the
+// other source leaving that port, so a row read ok without a listener).
+func TestOCIPortSwapBindsAtOnce(t *testing.T) {
+	st := newStorage(t, ok("{}"))
+	base := freePortPair(t)
+	eps := []transfer.MirrorEndpoint{st.endpoint(t, "s1")}
+	sec := func(a, b int) *transfer.MirrorClientSection {
+		return &transfer.MirrorClientSection{ReadKey: testKey, Sources: []transfer.MirrorRouteSource{
+			{Name: "dockerhub", Type: "oci", Endpoints: eps, PortOffset: intp(a)},
+			{Name: "ghcr", Type: "oci", Endpoints: eps, PortOffset: intp(b)},
+		}}
+	}
+	c := startOCIClient(t, Options{Port: freePort(t), OCIBasePort: base}, sec(0, 1))
+	listening := func(what string) {
+		t.Helper()
+		for _, p := range []int{base, base + 1} {
+			if !reachable("127.0.0.1:" + strconv.Itoa(p)) {
+				t.Fatalf("%s: port %d not listening", what, p)
+			}
+		}
+	}
+	for range 3 { // the map order is random: swap a few times
+		c.Apply(docWith(sec(1, 0)))
+		if hub, gh := ociRow(c.Caps(), "dockerhub"), ociRow(c.Caps(), "ghcr"); hub.Port != base+1 || gh.Port != base || hub.Code != "" || gh.Code != "" {
+			t.Fatalf("after the swap: dockerhub %+v, ghcr %+v", hub, gh)
+		}
+		listening("after the swap")
+		c.Apply(docWith(sec(0, 1)))
+		if hub, gh := ociRow(c.Caps(), "dockerhub"), ociRow(c.Caps(), "ghcr"); hub.Port != base || gh.Port != base+1 || hub.Code != "" || gh.Code != "" {
+			t.Fatalf("after the swap back: dockerhub %+v, ghcr %+v", hub, gh)
+		}
+		listening("after the swap back")
+	}
+	c.mu.Lock()
+	failed := len(c.bindFailed)
+	c.mu.Unlock()
+	if failed != 0 {
+		t.Fatalf("bindFailed = %d after the swaps, want 0", failed)
+	}
+}
+
 func TestOCIDuplicatePortSecondUnavailable(t *testing.T) {
 	got := ociWanted([]transfer.MirrorRouteSource{
 		{Name: "a", Type: "oci", PortOffset: intp(2)},

@@ -692,8 +692,10 @@ below it (a `.`, `..` or empty inner segment is refused), forwarding `/v2/<rest>
 and status bookkeeping as the main port; anything else is `404 mirror.source_unknown`. **A port is
 usable** when it lies within `1024`..`65535`, is not `mirror_client_port` and is not an earlier
 source's of the document (in document order). A source whose port breaks that rule, or whose
-loopback listener could not be bound (the bind is retried every 30 s), is `down` with
-`code: mirror.port_unavailable`; otherwise its status row carries its `port`. The block also
+loopback listener (with container access, also its `docker0` listener) could not be bound (the
+bind is retried every 30 s), is `down` with `code: mirror.port_unavailable`; otherwise its status
+row carries its `port`. When ports move, every listener whose port changed is closed before any
+is bound, so two sources that swap ports both listen again at once. The block also
 reports `oci_base_port`. A base port equal to `mirror_client_port` is not a startup error (an agent
 that uses no OCI source must not fail on it); the source that lands on the client port is down.
 The listeners speak plain HTTP: Docker treats a registry on `127.0.0.0/8` as insecure by default,

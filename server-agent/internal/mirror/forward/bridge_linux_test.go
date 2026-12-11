@@ -104,3 +104,38 @@ func TestBridgeListenerForOCIPort(t *testing.T) {
 		})
 	}
 }
+
+// TestOCIBridgeBindFailureShowsOnTheRow: with container access, an OCI port
+// that binds on loopback but not on the bridge address marks the source down
+// with mirror.port_unavailable (containers could not reach it); once the
+// bridge port is free a bind tick brings the row back.
+func TestOCIBridgeBindFailureShowsOnTheRow(t *testing.T) {
+	st := newStorage(t, ok("{}"))
+	base := freePortPair(t)
+	blocker, err := net.Listen("tcp", net.JoinHostPort("127.0.0.2", strconv.Itoa(base)))
+	if err != nil {
+		t.Skip("127.0.0.2 not bindable:", err)
+	}
+	t.Cleanup(func() { _ = blocker.Close() })
+	bridge := netip.MustParsePrefix("127.0.0.2/8")
+	c := newTestClient(t, Options{
+		Port: freePort(t), OCIBasePort: base,
+		Bridge: func() (netip.Prefix, bool) { return bridge, true },
+	})
+	sec := ociSection(st.endpoint(t, "s1"))
+	sec.Sources = sec.Sources[:1]
+	sec.ContainerAccess = true
+	c.Apply(docWith(sec))
+	startClient(t, c)
+	if !reachable("127.0.0.1:" + strconv.Itoa(base)) {
+		t.Fatal("loopback OCI port not listening")
+	}
+	if row := ociRow(c.Caps(), "dockerhub"); row.State != stateDown || row.Code != codePortUnavailable || row.Port != 0 {
+		t.Fatalf("bridge bind failed: row = %+v", row)
+	}
+	_ = blocker.Close()
+	c.retryBinds()
+	if row := ociRow(c.Caps(), "dockerhub"); row.State != stateOK || row.Code != "" || row.Port != base {
+		t.Fatalf("recovered row = %+v", row)
+	}
+}
