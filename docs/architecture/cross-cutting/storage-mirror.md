@@ -1040,23 +1040,28 @@ reachable server serves answers `502 mirror.upstream_failed`. Each answer names 
 - **`files`:** one `GET` below the `files` source whose `base_url` is the longest prefix of the
   URL, with the spec's hash in `X-OP-Mirror-Expect-SHA256`; it reports the decoded path.
 - **`apt`:** `apt-get` against the endpoint, on a Debian-family resolver only. The run's first apt
-  entry writes a private tree (a 0700 directory below the temporary directory, removed when the run
-  ends): an `apt.conf` that `apt-get` reads through `APT_CONFIG` and that points every `Dir::`
+  entry writes a private tree (a 0700 directory below the temporary directory, removed when the
+  run ends): an `apt.conf` that `apt-get` reads through `APT_CONFIG` and that points every `Dir::`
   below the tree (so the host's apt configuration, sources, state and lock are never used), names
   the target architecture only, `Acquire::Languages "en"` (the clients' default `Translation-en`),
-  no proxy, no retries and `APT::Update::Error-Mode "any"` (an index that fails fails the update),
-  as root `APT::Sandbox::User "root"` (the sandbox user could not write the tree), and enables
-  the optional index targets a stock Ubuntu client requests besides `Packages` and `Translation`
-  (command-not-found's `cnf/Commands-<arch>` and AppStream's `dep11/Components-<arch>.yml`,
-  `icons-48x48` and `icons-64x64`, as Ubuntu's own packages define them), so an offline client's
-  `apt-get update` finds them; a `sources.list` with one
-  `deb [trusted=yes arch=<arch>] <endpoint>/r/<token>/<source>/ <suite> <components>` line per suite
-  (the target's codename plus each suffix) of every apt source of the run; and an empty dpkg status.
-  The run token is only in these files and loopback URLs, never on a command line; `apt-get` gets
-  the environment `APT_CONFIG`, a `PATH` of the system directories, `LC_ALL=C` and `HOME` (the tree)
-  only. Then one `apt-get -q update` for the run and one
-  `apt-get -q install --download-only -y <spec>` per entry, each bounded at 30 min. A failed update
-  fails every apt entry of the run.
+  no proxy, no retries, `APT::Update::Error-Mode "any"` (an index that fails fails the update) and
+  `APT::Cmd::Pattern-Only "true"` (a spec that names no package fails instead of being read as a
+  regular expression that downloads every package it matches), as root `APT::Sandbox::User "root"`
+  (the sandbox user could not write the tree), and enables the optional index targets a stock
+  Ubuntu client requests besides `Packages` and `Translation` (command-not-found's
+  `cnf/Commands-<arch>` and AppStream's `dep11/Components-<arch>.yml`, `icons-48x48` and
+  `icons-64x64`, as Ubuntu's own packages define them), so an offline client's `apt-get update`
+  finds them; a `sources.list` with one
+  `deb [trusted=yes arch=<arch>] <endpoint>/r/<token>/<source>/ <suite> <components>` line per
+  suite (the target's codename plus each suffix) of every apt source of the run; and an empty dpkg status. The run token is only in
+  these files and loopback URLs, never on a command line; `apt-get` gets the environment
+  `APT_CONFIG`, a `PATH` of the system directories, `LC_ALL=C` and `HOME` (the tree) only. Then
+  one `apt-get -q update` for the run and one `apt-get -q install --download-only -y <spec>` per
+  entry, each bounded at 30 min. A failed update fails every apt entry of the run. A tool's
+  buffered output is bounded (stdout 16 MiB, a larger one fails the call; the first 64 KiB of
+  stderr). The path runs unprivileged: the opt-in test `TestRealAptPrefill` (`OP_TEST_REAL_APT=1`,
+  Linux, a non-root user, internet access) drives the system `apt-get` against the real Debian
+  archive.
 - **`oci`:** from the source the reference selects (Docker Hub's spellings: the first `oci` source
   with `library_prefix` `true`, the name mapped to `library/<name>` when it has one component; any
   other registry: the first source whose base host equals it), the manifest of the tag or digest,

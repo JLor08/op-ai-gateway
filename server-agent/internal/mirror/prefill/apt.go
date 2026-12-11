@@ -237,6 +237,10 @@ func aptConf(tree, arch string, root bool) string {
 	// Without it "apt-get update" exits 0 when an index fails to download,
 	// and the run would go on with old or no lists.
 	b.WriteString("APT::Update::Error-Mode \"any\";\n")
+	// apt-get, unlike apt, falls back to a POSIX regular expression for a
+	// name that matches no package; a spec's "." or "+" must never widen
+	// the download to every package it matches (ignored by older apt).
+	b.WriteString("APT::Cmd::Pattern-Only \"true\";\n")
 	if root {
 		b.WriteString("APT::Sandbox::User \"root\";\n")
 	}

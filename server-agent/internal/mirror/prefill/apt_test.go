@@ -180,6 +180,7 @@ func TestAptEntryWritesPrivateTree(t *testing.T) {
 		`Acquire::http::Proxy "DIRECT";`,
 		`Acquire::Retries "0";`,
 		`APT::Update::Error-Mode "any";`,
+		`APT::Cmd::Pattern-Only "true";`,
 	} {
 		if !slices.Contains(strings.Split(c.conf, "\n"), line) {
 			t.Errorf("apt.conf lacks %q:\n%s", line, c.conf)

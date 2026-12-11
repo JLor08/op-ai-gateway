@@ -924,3 +924,34 @@ func TestPrefillTooLargeStops(t *testing.T) {
 		}
 	}
 }
+
+// TestExecRunBoundsOutput: execRun keeps the head of stderr only and fails
+// a run whose stdout exceeds its bound instead of returning a cut list.
+func TestExecRunBoundsOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	ctx := context.Background()
+	script := fmt.Sprintf("head -c %d /dev/zero >&2; echo ok", maxToolStderr+4096)
+	out, errOut, err := execRun(ctx, "sh", []string{"-c", script}, nil, nil)
+	if err != nil || string(out) != "ok\n" || len(errOut) != maxToolStderr {
+		t.Fatalf("stderr overflow: out %q, %d stderr bytes, err %v", out, len(errOut), err)
+	}
+	script = fmt.Sprintf("head -c %d /dev/zero", maxToolStdout+1)
+	out, _, err = execRun(ctx, "sh", []string{"-c", script}, nil, nil)
+	if !errors.Is(err, errToolOutputTooLarge) || len(out) != maxToolStdout {
+		t.Fatalf("stdout overflow: %d bytes, err %v", len(out), err)
+	}
+}
+
+func TestHeadWriter(t *testing.T) {
+	w := &headWriter{limit: 5}
+	for _, p := range []string{"abc", "defg", "hij"} {
+		if n, err := w.Write([]byte(p)); n != len(p) || err != nil {
+			t.Fatalf("Write(%q) = %d, %v", p, n, err)
+		}
+	}
+	if w.buf.String() != "abcde" || !w.cut {
+		t.Fatalf("buf %q cut %v", w.buf.String(), w.cut)
+	}
+}
